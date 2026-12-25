@@ -42,8 +42,16 @@ batch() {
     local sub=$1 i=0; shift
     while ((i < $#)); do "$blade" "$sub" "${@:i+1:60}"; i=$((i+60)); done
 }
-batch check "${fixtures[@]}"
-batch core "${fixtures[@]}"
+# The ordered accumulation fixture, like simd_dot, requires full S1.
+for file in "${fixtures[@]}"; do
+    if [[ $file == test/blade/loop_check.blade ]]; then
+        reject 4 check "$file"
+        reject 4 core "$file"
+        vectors=$((vectors+1))
+    else
+        core+=("$file")
+    fi
+done
 for file in "${files[@]}"; do
     "$blade" audit "$file" >"$tmp/view"
     grep -q '^module ' "$tmp/view"
@@ -56,7 +64,7 @@ for file in "${files[@]}"; do
         *) core+=("$file") ;;
     esac
 done
-[[ ${#files[@]} -ge 58 && ${#fixtures[@]} -ge 39 && $vectors == 4 ]]
+[[ ${#files[@]} -ge 58 && ${#fixtures[@]} -ge 39 && $vectors == 5 ]]
 batch check "${core[@]}"
 batch core "${core[@]}"
 "$blade" audit "${files[@]}" >"$tmp/all"

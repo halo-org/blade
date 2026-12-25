@@ -1,0 +1,220 @@
+(module LoopCheck
+  (export main)
+  (import load8 splat8 bits32)
+
+  (struct Row (layout 40 4)
+    (value (array u32 9) 0)
+    (used u32 36))
+
+  (fn first (params (row (ref Row)) (value u32)) u32
+    (uses (read row))
+    (bounds (stack 128) (heap 0) (steps 512))
+
+    (body
+      (var j u32 0)
+      (while (and (< j (field row used)) (< (at (field row value) j) value))
+        (body
+          (set! j (+ j 1))))
+      (return j)))
+
+  (fn check-first (params (row (ref Row)) (needle u32)) u32
+    (uses (read row))
+    (bounds (stack 512) (heap 0) (steps 2048))
+
+    (body
+      (let got (first row needle))
+      (for i 0 (field row used)
+        (body
+          (when (>= (at (field row value) i) needle)
+            (body
+              (assert (== got i))
+              (return got)))))
+      (assert (== got (field row used)))
+      (return got)))
+
+  (fn search-cases (params (trap bool)) unit
+    (uses)
+    (bounds (stack 1024) (heap 0) (steps 1048576))
+
+    (body
+      (var a Row)
+      (set! (field a used) 10)
+      (when trap
+        (body
+          (call check-first (ref a) 1)))
+      (assert (== (check-first (ref a) 0) 0))
+      (for n 0 10
+        (body
+          (set! (field a used) n)
+          (for j 0 9
+            (body
+              (put (field a value) j 0x80000000)
+              (call check-first (ref a) 0x80000000)
+              (call check-first (ref a) 0x80000001)
+              (put (field a value) j 0xffffffff)
+              (call check-first (ref a) 0xffffffff)
+              (put (field a value) j 1)))))
+      (return unit)))
+
+  (fn starts (params (source (slice u8)) (offset u32) (pattern (slice u8))) bool
+    (uses (read source pattern))
+    (bounds (stack 128) (heap 0) (steps 2048))
+
+    (body
+      (when (or (> offset (len source)) (> (len pattern) (- (len source) offset)))
+        (body
+          (return false)))
+      (for i 0 (len pattern)
+        (body
+          (when (!= (at source (+ offset i)) (at pattern i))
+            (body
+              (return false)))))
+      (return true)))
+
+  (fn prefix-cases (params (text (slice u8)) (pos u32)) unit
+    (uses (read text))
+    (bounds (stack 512) (heap 0) (steps 32768))
+
+    (body
+      (assert (starts text pos "a"))
+      (assert (starts text pos "abcdefghijklmnop"))
+      (assert (not (starts text pos "Xbcdefghijklmnop")))
+      (assert (not (starts text pos "abcdefghIjklmnop")))
+      (assert (not (starts text pos "abcdefghijklmnoX")))
+      (set! pos (+ pos 16))
+      (assert (starts text pos "\n\"\\"))
+      (assert (not (starts text pos "\n\"\\x")))
+      (set! pos 0xffffffff)
+      (assert (not (starts text pos "ab")))
+      (return unit)))
+
+  (fn mark (params (key u8)) u8
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 64))
+
+    (body
+      (let white (<= (u8 (- key 253)) 3))
+      (return (| (u8 white) (<< (u8 (== key 8)) 4)))))
+
+  (fn transform (params (xs (slice u8)) (ys (mut-slice u8))) unit
+    (uses (read xs) (write ys))
+    (bounds (stack 256) (heap 0) (steps 50000))
+
+    (body
+      (for k 0 256
+        (invariant (<= k 256))
+        (body
+          (put ys k (mark (at xs k)))))
+      (return unit)))
+
+  (fn accumulate (params (left (slice f32)) (right (slice f32))) unit
+    (uses (read left right))
+    (bounds (stack 2048) (heap 0) (steps 50000))
+
+    (body
+      (var even (vec f32 8) (splat8 (f32 (i32 0xffffffff))))
+      (var odd (vec f32 8) (splat8 (f32 2)))
+      (for group 0 2
+        (invariant (<= group 2))
+        (body
+          (let index (* group 16))
+          (set! even (+ even (* (load8 left index) (load8 right index))))
+          (set! odd (+ odd (* (load8 left (+ index 8)) (load8 right (+ index 8)))))))
+      (for lane 0 8
+        (invariant (<= lane 8))
+        (body
+          (assert (== (bits32 (at even lane)) 0))
+          (assert (== (bits32 (at odd lane)) 0x40800000))))
+      (return unit)))
+
+  (fn divide (params (x i32) (two i32) (three i32)) unit
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 128))
+
+    (body
+      (assert (== (/ x 2) (/ x two)))
+      (assert (== (% x 2) (% x two)))
+      (assert (== (/ x 3) (/ x three)))
+      (assert (== (% x 3) (% x three)))
+      (return unit)))
+
+  (fn byte-sum (params (xs (slice u8))) u64
+    (uses (read xs))
+    (bounds (stack 256) (heap 0) (steps 131072))
+
+    (body
+      (var sum u64 0)
+      (for i 0 (len xs)
+        (invariant (<= i (len xs)))
+        (body
+          (set! sum (+ sum (at xs i)))))
+      (return sum)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 4096) (heap 0) (steps 500000))
+    (spec
+      (requires (linux-argv))
+      (ensures (== result 0)))
+
+    (body
+      (call prefix-cases "#abcdefghijklmnop\n\"\\" 1)
+      (call search-cases (== (argc) 4))
+      (var input (array u8 257))
+      (var output (array u8 256))
+      (for i 0 256
+        (invariant (<= i 256))
+        (body
+          (let ch (u8 i))
+          (put input i ch)
+          (let low (and (< ch 48) (and (>= ch 4) (!= ch 9))))
+          (let other (or (== ch 9) (or (> ch 47) (<= ch 3))))
+          (assert (!= low other))
+          (assert (== (and (> ch 0) (!= ch 63)) (and (> i 0) (!= i 63))))
+          (call divide (- (i32 i) (i32 128)) 2 3)
+          (call divide (i32 (+ 0x7fffff80 i)) 2 3)))
+      (when (== (argc) 2)
+        (body
+          (call transform (window input 0 255) output)))
+      (assert (== (byte-sum input) 32640))
+      (assert (== (byte-sum (window input 0 0)) 0))
+      (when (== (argc) 5)
+        (body
+          (for i 0 256
+            (invariant (<= 0 i))
+            (body
+              (let i (+ (argc) 251))
+              (put output i 9)))))
+      (when (== (argc) 6)
+        (body
+          (for i 0 256
+            (invariant (<= 0 i))
+            (body
+              (set! i (+ (argc) 250))
+              (put output i 9)))))
+      (call transform input output)
+      (for i 0 256
+        (invariant (<= i 256))
+        (body
+          (assert (== (at output i) (mark (u8 i))))))
+      (call transform input (window input 1 256))
+      (for i 1 257
+        (invariant (<= i 257))
+        (body
+          (assert (== (at input i) (& i 1)))))
+      (var x (array u32 32))
+      (var y (array u32 32))
+      (for i 0 32
+        (invariant (<= i 32))
+        (body
+          (put x i 0x3f800001)
+          (put y i 0x3f7ffffe)))
+      (for i 16 24
+        (invariant (<= i 24))
+        (body
+          (put x i 0)))
+      (when (== (argc) 3)
+        (body
+          (call accumulate (view-as f32 x) (window (view-as f32 y) 0 31))))
+      (call accumulate (view-as f32 x) (view-as f32 y))
+      (return 0))))
