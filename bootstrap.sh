@@ -25,25 +25,27 @@ chmod +x "$D/lisp0"
 "$D/lisp0" boot/boot.lisp src/*.blade -o "$D/blade0"
 chmod +x "$D/blade0"
 
-# Start a Release chain alongside Dev. The extra image from blade0 must
-# match the one from blade1. Wait on failure too, so no compiler can
-# keep writing after the driver returns to its caller.
+# Build the first image of each tier in parallel. Wait on failure too,
+# so no background compiler can keep writing after the driver exits.
 trap 'wait' EXIT
-(
-    "$D/blade0" --mode=release src/*.blade -o "$D/blade_rel0"
-    "$D/blade_rel0" --mode=release src/*.blade -o "$D/blade_rel2"
-) &
+"$D/blade0" --mode=release src/*.blade -o "$D/blade_rel0" &
 release=$!
 "$D/blade0" --mode=dev src/*.blade -o "$D/blade1"
+wait "$release"
+
+# Verify both first images while rebuilding them. The extra Release
+# build from blade1 must also match the verified Release image.
+"$D/blade_rel0" --mode=release src/*.blade -o "$D/blade_rel2" &
+release=$!
 "$D/blade1" --mode=dev src/*.blade -o "$D/blade2" &
 dev=$!
-"$D/blade1" verify "$D/blade1" &
-verify_dev=$!
-"$D/blade1" --mode=release src/*.blade -o "$D/blade_rel"
+"$D/blade1" --mode=release src/*.blade -o "$D/blade_rel" &
+from_dev=$!
+"$D/blade1" verify "$D/blade1"
+"$D/blade_rel0" verify "$D/blade_rel0"
 wait "$dev"
-wait "$verify_dev"
 wait "$release"
+wait "$from_dev"
 cmp "$D/blade1" "$D/blade2"
 cmp "$D/blade_rel" "$D/blade_rel0"
 cmp "$D/blade_rel" "$D/blade_rel2"
-"$D/blade_rel" verify "$D/blade_rel"
