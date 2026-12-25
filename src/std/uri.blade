@@ -1,0 +1,701 @@
+(module Uri
+  (export UriParts UriSpan QueryItem UriError parse-uri uri-part query-next
+    percent-encode percent-decode remove-dot-segments normalize-path)
+  (import)
+
+  (meta grammar
+    "RFC 3986 ASCII URI references, including relative references. Maximum 4096 bytes. Offsets count bytes from the start of the supplied slice. Delimiters are excluded except for the brackets of an IP literal. A present span may be empty. Ports must fit u16 when nonempty. No scheme-specific validation or DNS lookup.")
+
+  (struct UriSpan (layout 24 8)
+    (offset u64 0)
+    (size u64 8)
+    (present bool 16))
+
+  (struct UriParts (layout 200 8)
+    (scheme UriSpan 0)
+    (authority UriSpan 24)
+    (userinfo UriSpan 48)
+    (host UriSpan 72)
+    (port UriSpan 96)
+    (path UriSpan 120)
+    (query UriSpan 144)
+    (fragment UriSpan 168)
+    (port-number u16 192)
+    (ok bool 194))
+
+  (struct QueryItem (layout 56 8)
+    (key UriSpan 0)
+    (value UriSpan 24)
+    (next u64 48))
+
+  (const UriError u64 0xffffffffffffffff)
+
+  (fn span (params (s (slice u8)) (lo u64) (hi u64)) UriSpan
+    (uses (read s))
+    (bounds (stack 104) (steps 24))
+    (spec
+      (requires (<= lo hi) (<= hi (len s)))
+      (ensures
+        (== result.offset lo)
+        (== result.size (- hi lo))
+        (<= result.offset (len s))
+        (<= result.size (- (len s) result.offset))))
+
+    (body
+      (assert (and (<= lo hi) (<= hi (len s))))
+      (let part (window s lo (- hi lo)))
+      (return (UriSpan lo (len part) true))))
+
+  (fn uri-part (params (s (slice u8)) (part UriSpan)) (slice u8)
+    (uses (read s part))
+    (bounds (stack 56) (steps 6))
+    (spec
+      (requires (fits-span s part))
+      (ensures (== (len result) part.size)))
+
+    (body
+      (return (window s part.offset part.size))))
+
+  (fn seek (params (s (slice u8)) (lo u64) (hi u64) (byte u8)) u64
+    (uses (read s))
+    (bounds (stack 56) (steps 106504))
+
+    (body
+      (for i 0 4096
+        (body
+          (let pos (+ lo i))
+          (when (== pos hi)
+            (body
+              (return hi)))
+          (when (== (at s pos) byte)
+            (body
+              (return pos)))))
+
+      (return hi)))
+
+  (fn alpha (params (b u8)) bool
+    (bounds (stack 32) (steps 14))
+
+    (body
+      (let lower (| b 32))
+      (return (and (>= lower 97) (<= lower 122)))))
+
+  (fn decimal (params (b u8)) bool
+    (bounds (stack 24) (steps 9))
+
+    (body
+      (return (and (>= b 48) (<= b 57)))))
+
+  (fn hex (params (b u8)) u64
+    (bounds (stack 56) (steps 38))
+
+    (body
+      (when (decimal b)
+        (body
+          (return (- b 48))))
+      (let lower (| b 32))
+      (when (and (>= lower 97) (<= lower 102))
+        (body
+          (return (- lower 87))))
+      (return 16)))
+
+  (fn escape (params (s (slice u8)) (pos u64) (end u64)) u64
+    (uses (read s))
+    (bounds (stack 96) (steps 119))
+
+    (body
+      (when (< (- end pos) 3)
+        (body
+          (return UriError)))
+      (let high (hex (at s (+ pos 1))))
+      (let low (hex (at s (+ pos 2))))
+      (when (or (> high 15) (> low 15))
+        (body
+          (return UriError)))
+      (return (+ (* high 16) low))))
+
+  (fn unreserved (params (b u8)) bool
+    (bounds (stack 56) (steps 46))
+
+    (body
+      (return
+        (or
+          (or (alpha b) (decimal b))
+          (or (or (== b 45) (== b 46)) (or (== b 95) (== b 126)))))))
+
+  (fn sub-delimiter (params (b u8)) bool
+    (bounds (stack 24) (steps 25))
+
+    (body
+      (return
+        (or
+          (and (>= b 38) (<= b 44))
+          (or (or (== b 33) (== b 36)) (or (== b 59) (== b 61)))))))
+
+  (meta classes
+    "The component alphabets are nested: reg-name, userinfo, path, query or fragment. IPvFuture allows the userinfo alphabet except percent escapes.")
+
+  (fn component (params (s (slice u8)) (lo u64) (hi u64) (level u64)) bool
+    (uses (read s))
+    (bounds (stack 192) (steps 1179662))
+
+    (body
+      (var pos u64 lo)
+      (for step 0 4096
+        (body
+          (when (== pos hi)
+            (body
+              (return true)))
+          (let b (at s pos))
+          (if (== b 37)
+            (body
+              (when (or (== level 4) (== (escape s pos hi) UriError))
+                (body
+                  (return false)))
+              (set! pos (+ pos 3)))
+            (body
+              (let colon (and (!= level 0) (== b 58)))
+              (let path (and (or (== level 2) (== level 3)) (or (== b 64) (== b 47))))
+              (let query (and (== level 3) (== b 63)))
+              (when
+                (not
+                  (or (or (unreserved b) (sub-delimiter b)) (or colon (or path query))))
+                (body
+                  (return false)))
+              (set! pos (+ pos 1))))))
+
+      (return (== pos hi))))
+
+  (fn scheme-name (params (s (slice u8)) (end u64)) bool
+    (uses (read s))
+    (bounds (stack 80) (steps 253925))
+
+    (body
+      (when (or (== end 0) (not (alpha (at s 0))))
+        (body
+          (return false)))
+      (for i 1 4096
+        (body
+          (when (== i end)
+            (body
+              (return true)))
+          (let b (at s i))
+          (when
+            (not
+              (or (or (alpha b) (decimal b)) (or (== b 43) (or (== b 45) (== b 46)))))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn ipv4-tail (params (s (slice u8)) (start u64)) bool
+    (uses (read s))
+    (bounds (stack 104) (steps 1505))
+
+    (body
+      (var pos u64 start)
+      (var dots u64 0)
+      (var value u64 0)
+      (var digits u64 0)
+      (for step 0 15
+        (body
+          (when (== pos (len s))
+            (body
+              (return (and (== dots 3) (> digits 0)))))
+          (let b (at s pos))
+          (if (== b 46)
+            (body
+              (when (== digits 0)
+                (body
+                  (return false)))
+              (set! dots (+ dots 1))
+              (set! digits 0)
+              (set! value 0))
+            (body
+              (when (or (not (decimal b)) (and (> digits 0) (== value 0)))
+                (body
+                  (return false)))
+              (set! value (+ (* value 10) (- b 48)))
+              (when (> value 255)
+                (body
+                  (return false)))
+              (set! digits (+ digits 1))))
+          (set! pos (+ pos 1))))
+
+      (return (and (== pos (len s)) (and (== dots 3) (> digits 0))))))
+
+  (fn ip-literal (params (s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 336) (steps 3453639))
+
+    (body
+      (let n (len s))
+      (when (< n 2)
+        (body
+          (return false)))
+      (when (== (| (at s 0) 32) 118)
+        (body
+          (let dot (seek s 1 n 46))
+          (when (or (== dot 1) (>= (+ dot 1) n))
+            (body
+              (return false)))
+          (for i 1 4096
+            (body
+              (when (and (< i dot) (== (hex (at s i)) 16))
+                (body
+                  (return false)))))
+
+          (return (component s (+ dot 1) n 4))))
+      (when (> n 45)
+        (body
+          (return false)))
+      (var pos u64 0)
+      (var groups u64 0)
+      (var compressed bool false)
+      (when (== (at s 0) 58)
+        (body
+          (when (!= (at s 1) 58)
+            (body
+              (return false)))
+          (set! compressed true)
+          (set! pos 2)))
+      (for step 0 9
+        (body
+          (when (== pos n)
+            (body
+              (return
+                (or
+                  (and compressed (< groups 8))
+                  (and (not compressed) (== groups 8))))))
+          (let end (seek s pos n 58))
+          (when (== end pos)
+            (body
+              (return false)))
+          (if (and (== end n) (< (seek s pos n 46) n))
+            (body
+              (when (not (ipv4-tail s pos))
+                (body
+                  (return false)))
+              (set! groups (+ groups 2)))
+            (body
+              (when (> (- end pos) 4)
+                (body
+                  (return false)))
+              (for i 0 4
+                (body
+                  (when (< (+ pos i) end)
+                    (body
+                      (when (== (hex (at s (+ pos i))) 16)
+                        (body
+                          (return false)))))))
+
+              (set! groups (+ groups 1))))
+          (set! pos end)
+          (when (< pos n)
+            (body
+              (set! pos (+ pos 1))
+              (when (== pos n)
+                (body
+                  (return false)))
+              (when (== (at s pos) 58)
+                (body
+                  (when compressed
+                    (body
+                      (return false)))
+                  (set! compressed true)
+                  (set! pos (+ pos 1))))))))
+
+      (return false)))
+
+  (fn authority (params (s (slice u8)) (lo u64) (hi u64) (out (ref UriParts))) bool
+    (uses (read s) (write out))
+    (bounds (stack 544) (steps 6370236))
+
+    (body
+      (set! out.authority (span s lo hi))
+      (var start u64 lo)
+      (let user-end (seek s lo hi 64))
+      (when (< user-end hi)
+        (body
+          (when (not (component s lo user-end 1))
+            (body
+              (return false)))
+          (set! out.userinfo (span s lo user-end))
+          (set! start (+ user-end 1))))
+      (var end u64 hi)
+      (if (and (< start hi) (== (at s start) 91))
+        (body
+          (let close (seek s (+ start 1) hi 93))
+          (when (== close hi)
+            (body
+              (return false)))
+          (when (not (ip-literal (window s (+ start 1) (- close (+ start 1)))))
+            (body
+              (return false)))
+          (set! end (+ close 1)))
+        (body
+          (set! end (seek s start hi 58))
+          (when (not (component s start end 0))
+            (body
+              (return false)))))
+      (set! out.host (span s start end))
+      (when (== end hi)
+        (body
+          (return true)))
+      (when (!= (at s end) 58)
+        (body
+          (return false)))
+      (set! out.port (span s (+ end 1) hi))
+      (var port u64 0)
+      (for i 1 4096
+        (body
+          (let pos (+ end i))
+          (when (== pos hi)
+            (body
+              (set! out.port-number (u16 port))
+              (return true)))
+          (let b (at s pos))
+          (when (not (decimal b))
+            (body
+              (return false)))
+          (set! port (+ (* port 10) (- b 48)))
+          (when (> port 65535)
+            (body
+              (return false)))))
+
+      (return false)))
+
+  (fn parse-parts (params (s (slice u8)) (out (ref UriParts))) bool
+    (uses (read s) (write out))
+    (bounds (stack 768) (steps 10695969))
+    (spec
+      (ensures (implies result (uri-reference-spans s out))))
+
+    (body
+      (let n (len s))
+      (when (> n 4096)
+        (body
+          (return false)))
+      (var empty UriSpan)
+      (set! out.scheme empty)
+      (set! out.authority empty)
+      (set! out.userinfo empty)
+      (set! out.host empty)
+      (set! out.port empty)
+      (set! out.query empty)
+      (set! out.fragment empty)
+      (set! out.port-number 0)
+      (let hash (seek s 0 n 35))
+      (when (< hash n)
+        (body
+          (when (not (component s (+ hash 1) n 3))
+            (body
+              (return false)))
+          (set! out.fragment (span s (+ hash 1) n))))
+      (let end (seek s 0 hash 63))
+      (when (< end hash)
+        (body
+          (when (not (component s (+ end 1) hash 3))
+            (body
+              (return false)))
+          (set! out.query (span s (+ end 1) hash))))
+      (var pos u64 0)
+      (let slash (seek s 0 end 47))
+      (let colon (seek s 0 slash 58))
+      (when (< colon slash)
+        (body
+          (when (not (scheme-name s colon))
+            (body
+              (return false)))
+          (set! out.scheme (span s 0 colon))
+          (set! pos (+ colon 1))))
+      (when (and (>= (- end pos) 2) (and (== (at s pos) 47) (== (at s (+ pos 1)) 47)))
+        (body
+          (let start (+ pos 2))
+          (set! pos (seek s start end 47))
+          (when (not (authority s start pos out))
+            (body
+              (return false)))))
+      (when (not (component s pos end 2))
+        (body
+          (return false)))
+      (set! out.path (span s pos end))
+      (return true)))
+
+  (meta result
+    "parse-uri returns the number of input bytes consumed. Check out.ok even for an empty reference. Other fields are valid only on success.")
+
+  (fn parse-uri (params (s (slice u8)) (out (ref UriParts))) u64
+    (uses (read s) (write out))
+    (bounds (stack 808) (steps 10695983))
+    (spec
+      (ensures (<= result (len s))))
+
+    (body
+      (set! out.ok (parse-parts s out))
+      (when out.ok
+        (body
+          (return (len s))))
+      (return 0)))
+
+  (meta iteration
+    "Pass the raw query slice and offset zero, then each returned next offset. Stop when key.present is false. Only literal ampersands and the first equals sign delimit fields. A trailing ampersand adds no item. Plus is literal.")
+
+  (fn query-next (params (query (slice u8)) (pos u64)) QueryItem
+    (uses (read query))
+    (bounds (stack 280) (steps 213124))
+    (spec
+      (requires (<= (len query) 4096))
+      (ensures (next-query-field query pos result) (<= result.next (len query))))
+
+    (body
+      (var item QueryItem)
+      (set! item.next (len query))
+      (when (or (> (len query) 4096) (>= pos (len query)))
+        (body
+          (return item)))
+      (let end (seek query pos (len query) 38))
+      (let split (seek query pos end 61))
+      (set! item.key (span query pos split))
+      (when (< split end)
+        (body
+          (set! item.value (span query (+ split 1) end))))
+      (when (< end (len query))
+        (body
+          (set! item.next (+ end 1))))
+      (return item)))
+
+  (meta output
+    "Transforms return bytes written or UriError, leaving the destination unchanged on failure. Input and output may overlap. Percent encoding accepts 4096 bytes and emits uppercase escapes except for unreserved bytes. Decoding accepts up to 12288 bytes and returns arbitrary octets, not validated text.")
+
+  (fn move-bytes (params (dst (mut-slice u8)) (src (slice u8))) unit
+    (uses (write dst) (read src))
+    (bounds (stack 56) (steps 233480))
+
+    (body
+      (for i 0 12288
+        (body
+          (when (== i (len src))
+            (body
+              (return unit)))
+          (put dst i (at src i))))
+
+      (return unit)))
+
+  (fn publish (params (src (slice u8)) (n u64) (dst (mut-slice u8))) u64
+    (uses (read src) (write dst))
+    (bounds (stack 104) (steps 233502))
+
+    (body
+      (when (> n (len dst))
+        (body
+          (return UriError)))
+      (assert (<= n 12288))
+      (call move-bytes dst (window src 0 n))
+      (return n)))
+
+  (fn encode-into (params (src (slice u8)) (text (mut-slice u8))) u64
+    (uses (read src) (write text))
+    (bounds (stack 128) (steps 438287))
+
+    (body
+      (let digits "0123456789ABCDEF")
+      (var n u64 0)
+      (for i 0 4096
+        (body
+          (when (== i (len src))
+            (body
+              (return n)))
+          (let b (at src i))
+          (if (unreserved b)
+            (body
+              (put text n b)
+              (set! n (+ n 1)))
+            (body
+              (put text n 37)
+              (put text (+ n 1) (at digits (>> b 4)))
+              (put text (+ n 2) (at digits (& b 15)))
+              (set! n (+ n 3))))))
+
+      (return n)))
+
+  (fn percent-encode (params (src (slice u8)) (dst (mut-slice u8))) u64
+    (uses (read src) (write dst))
+    (bounds (stack 12488) (steps 671813))
+    (spec
+      (ensures (or (== result UriError) (percent-encoded (old src) dst result))))
+
+    (body
+      (when (> (len src) 4096)
+        (body
+          (return UriError)))
+      (var text (array u8 12288))
+      (let n (encode-into src text))
+      (return (publish text n dst))))
+
+  (fn decode-into (params (src (slice u8)) (text (mut-slice u8)) (path bool)) u64
+    (uses (read src) (write text))
+    (bounds (stack 184) (steps 3194904))
+
+    (body
+      (when (> (len src) 12288)
+        (body
+          (return UriError)))
+      (var n u64 0)
+      (var pos u64 0)
+      (for i 0 12288
+        (body
+          (when (== pos (len src))
+            (body
+              (return n)))
+          (var b u8 (at src pos))
+          (when (== b 37)
+            (body
+              (let code (escape src pos (len src)))
+              (when (== code UriError)
+                (body
+                  (return UriError)))
+              (when path
+                (body
+                  (when
+                    (or
+                      (or (< code 32) (> code 126))
+                      (or (== code 37) (or (== code 47) (== code 92))))
+                    (body
+                      (return UriError)))))
+              (when (or (not path) (unreserved (u8 code)))
+                (body
+                  (set! b (u8 code))
+                  (set! pos (+ pos 2))))))
+          (put text n b)
+          (set! n (+ n 1))
+          (set! pos (+ pos 1))))
+
+      (return n)))
+
+  (fn percent-decode (params (src (slice u8)) (dst (mut-slice u8))) u64
+    (uses (read src) (write dst))
+    (bounds (stack 12552) (steps 3428430))
+    (spec
+      (ensures (or (== result UriError) (percent-decoded (old src) dst result))))
+
+    (body
+      (var text (array u8 12288))
+      (let n (decode-into src text false))
+      (when (== n UriError)
+        (body
+          (return UriError)))
+      (return (publish text n dst))))
+
+  (fn pop-segment (params (s (slice u8)) (n u64)) u64
+    (uses (read s))
+    (bounds (stack 48) (steps 106504))
+
+    (body
+      (for i 0 4096
+        (body
+          (when (== n 0)
+            (body
+              (return 0)))
+          (set! n (- n 1))
+          (when (== (at s n) 47)
+            (body
+              (return n)))))
+
+      (return 0)))
+
+  (meta dots
+    "RFC 3986 section 5.2.4. Move a segment together with its preceding slash. A terminal slash-dot or slash-dot-dot leaves a trailing slash. Dot segments without a leading slash consume the following slash instead.")
+
+  (fn remove-into (params (s (slice u8)) (text (mut-slice u8)) (strict bool)) u64
+    (uses (read s) (write text))
+    (bounds (stack 232) (steps 1829933264))
+
+    (body
+      (var used u64 0)
+      (var pos u64 0)
+      (let n (len s))
+      (for step 0 4097
+        (body
+          (when (== pos n)
+            (body
+              (return used)))
+          (let slash (== (at s pos) 47))
+          (when (and strict (and slash (and (> pos 0) (== (at s (- pos 1)) 47))))
+            (body
+              (return UriError)))
+          (let start (+ pos (u64 slash)))
+          (let end (seek s start n 47))
+          (let width (- end start))
+          (let dot (and (> width 0) (== (at s start) 46)))
+          (let parent (and dot (and (== width 2) (== (at s (+ start 1)) 46))))
+          (if (or parent (and dot (== width 1)))
+            (body
+              (when parent
+                (body
+                  (when (and strict (== used 0))
+                    (body
+                      (return UriError)))
+                  (set! used (pop-segment text used))))
+              (when (and slash (== end n))
+                (body
+                  (put text used 47)
+                  (set! used (+ used 1))))
+              (set! pos end)
+              (when (and (not slash) (< pos n))
+                (body
+                  (set! pos (+ pos 1)))))
+            (body
+              (let count (- end pos))
+              (call move-bytes (window text used count) (window s pos count))
+              (set! used (+ used count))
+              (set! pos end)))))
+
+      (return UriError)))
+
+  (fn dots (params (s (slice u8)) (dst (mut-slice u8)) (strict bool)) u64
+    (uses (read s) (write dst))
+    (bounds (stack 4424) (steps 1830400323))
+
+    (body
+      (var text (array u8 4096))
+      (let used (remove-into s text strict))
+      (when (== used UriError)
+        (body
+          (return UriError)))
+      (when (and strict (and (> used 0) (and (!= (at s 0) 47) (== (at text 0) 47))))
+        (body
+          (return (publish (window text 1 (- used 1)) (- used 1) dst))))
+      (return (publish text used dst))))
+
+  (fn remove-dot-segments (params (s (slice u8)) (dst (mut-slice u8))) u64
+    (uses (read s) (write dst))
+    (bounds (stack 4464) (steps 1831580007))
+    (spec
+      (ensures (or (== result UriError) (dot-segments-removed (old s) dst result))))
+
+    (body
+      (when (or (> (len s) 4096) (not (component s 0 (len s) 2)))
+        (body
+          (return UriError)))
+      (return (dots s dst false))))
+
+  (meta policy
+    "normalize-path additionally decodes unreserved bytes before dot removal and keeps relative paths relative. Reject above-root traversal, repeated slashes, escaped slashes, backslashes, percent signs, controls and non-ASCII octets. Treat the result as a URI path, not a filesystem authorization decision.")
+
+  (fn normalize-path (params (s (slice u8)) (dst (mut-slice u8))) u64
+    (uses (read s) (write dst))
+    (bounds (stack 8600) (steps 1834774932))
+    (spec
+      (ensures (or (== result UriError) (normalized-path (old s) dst result))))
+
+    (body
+      (when (or (> (len s) 4096) (not (component s 0 (len s) 2)))
+        (body
+          (return UriError)))
+      (var path (array u8 4096))
+      (let n (decode-into s path true))
+      (when (== n UriError)
+        (body
+          (return UriError)))
+      (return (dots (window path 0 n) dst true)))))

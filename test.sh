@@ -119,6 +119,7 @@ if [ "$full" -eq 1 ]; then
     run 'RFC 8949 CBOR' 'cbor_appendix cbor_mutations cbor_bound_controls' \
         ./test/blade/check_cbor.sh build
     run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
+    run 'URI references' 'uri_runs uri_controls' ./test/blade/check_uri.sh build
     run 'LZ77 blocks' 'compress_runs compress_audits compress_controls' \
         ./test/blade/check_compress.sh build
     run 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls' \
