@@ -42,6 +42,10 @@ for mode in dev release; do
         contains '\0153\0311\0171' test
         contains '\0017\0266\0074\0010\0201\0357\0101' test
         contains '\0200\0074\0010\0170\0017\0205' test
+        # Word stores guard the descriptor at offsets 16 + width - 1.
+        contains '\0110\0203\0376\0021\0017\0202' test
+        contains '\0110\0203\0376\0023\0017\0202' test
+        contains '\0110\0203\0376\0027\0017\0202' test
     fi
     "$d/test"
     checks=$((checks+2))
@@ -67,7 +71,7 @@ for mode in dev release; do
     # Prefix and cursor controls use argc 20 onward (including argv[0]).
     set --
     while [ "$#" -lt 19 ]; do set -- "$@" x; done
-    while [ "$#" -lt 36 ]; do
+    while [ "$#" -lt 39 ]; do
         status=0
         "$d/test" "$@" || status=$?
         if [ "$status" -ne 255 ]; then
