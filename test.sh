@@ -4,6 +4,12 @@ set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 unset S1
+full=0
+case $#:${1:-} in
+    0:) ;;
+    1:--full) full=1 ;;
+    *) echo "usage: ./test.sh [--full]" >&2; exit 1 ;;
+esac
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
 # time command. Prefix the fraction with 1 so 08 and 09 are not octal.
@@ -56,6 +62,14 @@ run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
 if [ -f test/blade/check_std.sh ]; then
     run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls' \
         ./test/blade/check_std.sh --built
+fi
+if [ "$full" -eq 1 ]; then
+    run 'grammar tables' 'grammar_bytes grammar_controls' ./test/blade/check_grammar_table.sh build
+    run 'DST replay' 'replay_deterministic replayed' ./test/blade/dst.sh --check
+    run 'seed simulator' 'undefined_flag_controls' ./test/blade/check_verify_seed.sh
+    run 'kernel self-check' 'replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected' \
+        ./test/blade/check_kernel_self.sh build
+    run 'ARM64' arm64_rejections ./test/arm64/check.sh
 fi
 
 # One complete input per benchmark. --check stops after checking the first
