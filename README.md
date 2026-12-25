@@ -1,67 +1,84 @@
 # Blade
 
 Blade is a systems language with a self-hosting compiler for x86-64 Linux.
-The compiler writes standalone ELF executables. It checks some operations,
-such as indexing, but does not prove every specification or resource bound.
+It writes standalone ELF executables. A native `build` checks the generated
+machine code before writing it. That check does not prove every source
+contract. See [Compiler architecture](docs/architecture.md) for the limits
+of each compiler interface and the ARM64 and WebAssembly subsets.
 
 ## Build from source
 
-From the repository root, run `./bootstrap.sh`. You need `/bin/bash`, `mkdir`,
-`chmod`, `cmp` and a writable directory that allows execution. The script builds
-and runs code from the checkout. It compares successive compiler binaries
-byte for byte in both development and release modes. The release compiler is
-`build/bootstrap/blade_rel`.
-
-## Run the native tests
-
-Run `./test.sh` for a cold build in `build/` followed by the CLI, seed,
-Lisp0, boot compiler, native compiler, x86-64, guest image and library
-tests. The runner verifies all eight full workload checksums once. It
-checks the Multiboot2 image without booting a guest. The summary counts
-reported checks and controls, not timing repetitions. Times come from
-`/proc/uptime` at 10 ms resolution.
-
-To run with only the required tools on `PATH`, use the following setup.
-The bootstrap and some suites also invoke `/bin/bash` by absolute path.
+Run these commands from the repository root on x86-64 Linux. Use a writable
+filesystem that permits execution. The bootstrap runs code from the checkout.
+It needs `/bin/bash`, `mkdir`, `chmod` and `cmp`, not a C compiler, assembler,
+linker, Python or a previous Blade installation.
 
 ```sh
-(
-  set -eu
-  tools=$(mktemp -d)
-  trap 'rm -rf "$tools"' EXIT
-  for name in sh mkdir rm chmod cmp mktemp grep wc; do
-    ln -s "$(command -v "$name")" "$tools/$name"
-  done
-  env -i PATH="$tools" ./test.sh
-)
+./bootstrap.sh build
+./check.sh --built build
 ```
+
+The two hex seeds decode to 1,599 bytes. They build the 8,856-byte Lisp0
+interpreter, which runs the boot compiler on the 19 modules in `src/*.blade`.
+The resulting compiler rebuilds itself. The script checks separate Dev and
+Release fixed points byte for byte. The commands here use `build/blade_rel`.
+If you omit the directory argument, the bootstrap writes to `build/bootstrap/`.
 
 ## Compile a program
 
 ```sh
-cat >build/demo.blade <<'EOF'
-(module Demo (export main) (import)
+cat >build/demo.blade <<'BLADE'
+(module Demo
+  (export main)
+  (import)
+
   (fn main (params) u64
-    (uses)
-    (bounds (stack 64) (heap 0) (steps 64))
-    (body (return (+ 3 6)))))
-EOF
-./build/bootstrap/blade_rel --mode=release build/demo.blade -o build/demo
+    (bounds (stack 64) (steps 64))
+    (spec
+      (ensures (== result 9)))
+
+    (body
+      (return 9))))
+BLADE
+./check.sh --built build build/demo.blade
+build/blade_rel build build/demo.blade -o build/demo
+build/blade_rel verify build/demo
 status=0
-./build/demo || status=$?
+build/demo || status=$?
 printf '%s\n' "$status"
 ```
 
-The program returns 9 as its exit status. Pass additional module files before
-`-o` to resolve imports. See [Architecture](docs/architecture.md) for the two
-compiler interfaces, their verification limits and the test dependencies.
+The program returns 9 as its exit status. For a multi-module program, pass
+all imported modules before `-o`. Use `build/blade_rel fmt FILE` to print
+canonical S1 without modifying the input. The [S1 guide](docs/architecture.md#compact-s1)
+explains the default clauses omitted from this example.
 
-## Run the host tests
+## Check, test and measure
+
+These commands use shell scripts, standard utilities and the native tools.
+They do not require a C compiler or Python. The workloads need about 800 MB
+of memory. The drivers use Linux `/proc` and can pin benchmarks with `taskset`.
 
 ```sh
-python3 test/run_all.py --quick --json
+./check.sh
+./test.sh --full
+./bench/run_native.sh --trials 1
+./bench/scoreboard.sh --samples 3 --json
 ```
 
-This separate test runner needs Python 3, Make, GCC, Clang, binutils and
-sanitizer runtimes. It exits nonzero if a suite fails. The JSON report lists
-the suites it ran. The WebAssembly tests in `test/wasm32_tval/` also use Node.js.
+- `check.sh` builds in a temporary directory by default. It checks syntax,
+  formatting and the public contract and trust view. It is not a proof run.
+- `test.sh` rebuilds in `build/` and includes all eight workload checksums.
+  `--full` adds compiler contract, grammar, replay, seed, kernel and ARM64
+  checks. Neither mode boots the Multiboot2 guest.
+- `run_native.sh` uses `build/blade_rel`. Each trial checks the workload
+  checksum and times five runs after a warmup. Add `--compare-c` to compare
+  with the independent GCC `-O3` baseline.
+- `scoreboard.sh` starts from the seeds in a private directory. It compares
+  every timed self-compile with the corresponding compiler. Add `--native`
+  to include the eight workloads.
+
+Optional host tests use external tools. Run `python3 test/run_all.py --quick --json`
+for the host suite or `make -C test/wasm32_native bench` for the WebAssembly
+size and checksum comparison. See [Independent tests](docs/architecture.md#independent-tests)
+for their dependencies.
