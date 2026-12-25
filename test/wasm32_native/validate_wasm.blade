@@ -1,0 +1,570 @@
+(module ValidateWasm
+  (export main)
+  (import)
+
+  (meta profile
+    "Structural checker for Blade's freestanding Wasm profile, not arbitrary host modules. No imports or custom sections. Functions take up to 127 i32 arguments and return at most one i32. Section and function boundaries constrain every read.")
+
+  (struct Reader (layout 560 8)
+    (data (slice u8) 0)
+    (pos u64 16)
+    (end u64 24)
+    (count u64 32)
+    (memory bool 40)
+    (sig (array u64 64) 48))
+
+  (fn need (params (ok bool)) unit
+    (uses linux)
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (when (not ok)
+        (body
+          (call exit-group 1)))
+      (return unit)))
+
+  (fn take (params (r (ref Reader))) u64
+    (uses linux (write r))
+    (bounds (stack 512) (steps 1024))
+
+    (body
+      (let p (field r pos))
+      (call need (< p (field r end)))
+      (set! (field r pos) (+ p 1))
+      (return (u64 (at (field r data) p)))))
+
+  (fn expect (params (r (ref Reader)) (value u64)) unit
+    (uses linux (write r))
+    (bounds (stack 1024) (steps 2048))
+
+    (body
+      (call need (== (take r) value))
+      (return unit)))
+
+  (meta integers
+    "At most five bytes for a 32-bit operand. Check terminal sign extension and reject redundant high groups. Signed values need only be consumed by this checker.")
+
+  (fn leb (params (r (ref Reader)) (signed bool)) u64
+    (uses linux (write r))
+    (bounds (stack 1024) (steps 16384))
+
+    (body
+      (var value u64 0)
+      (var prev u64 0)
+      (for j 0 5
+        (body
+          (let b (take r))
+          (when (== j 4)
+            (body
+              (if signed
+                (body
+                  (call need (or (< b 8) (and (>= b 120) (< b 128)))))
+                (body
+                  (call need (< b 16))))))
+          (set! value (| value (<< (& b 127) (* 7 j))))
+          (when (< b 128)
+            (body
+              (when (!= j 0)
+                (body
+                  (let sign (and signed (!= (& prev 64) 0)))
+                  (call need (or sign (!= b 0)))
+                  (call need (not (and sign (== b 127))))))
+              (return value)))
+          (set! prev b)))
+      (call exit-group 1)
+      (return 0)))
+
+  (fn nat (params (r (ref Reader))) u64
+    (uses linux (write r))
+    (bounds (stack 2048) (steps 32768))
+
+    (body
+      (return (leb r false))))
+
+  (fn size (params (r (ref Reader))) u64
+    (uses linux (write r))
+    (bounds (stack 4096) (steps 65536))
+
+    (body
+      (let n (nat r))
+      (let end (+ (field r pos) n))
+      (call need (<= end (field r end)))
+      (return end)))
+
+  (fn finish (params (r (ref Reader))) unit
+    (uses linux (write r))
+    (bounds (stack 512) (steps 2048))
+
+    (body
+      (call need (== (field r pos) (field r end)))
+      (set! (field r end) (len (field r data)))
+      (return unit)))
+
+  (fn section (params (r (ref Reader)) (id u64)) unit
+    (uses linux (write r))
+    (bounds (stack 8192) (steps 131072))
+
+    (body
+      (call expect r id)
+      (set! (field r end) (size r))
+      (return unit)))
+
+  (fn declarations (params (r (ref Reader))) unit
+    (uses linux (write r))
+    (bounds (stack 16384) (steps 1073741824))
+
+    (body
+      (var types (array u64 64))
+      (call section r 1)
+      (let n (nat r))
+      (call need (and (> n 0) (<= n 64)))
+      (for i 0 n
+        (body
+          (call expect r 96)
+          (let arity (nat r))
+          (call need (< arity 128))
+          (for k 0 arity
+            (body
+              (call expect r 127)))
+          (let result (nat r))
+          (call need (<= result 1))
+          (when (!= result 0)
+            (body
+              (call expect r 127)))
+          (let sig (+ (* 2 arity) result))
+          (for j 0 i
+            (body
+              (call need (!= (at types j) sig))))
+          (put types i sig)))
+      (call finish r)
+      (call section r 3)
+      (let count (nat r))
+      (call need (and (>= count n) (<= count 64)))
+      (set! (field r count) count)
+      (var used u64 0)
+      (for i 0 count
+        (body
+          (let id (nat r))
+          (call need (< id n))
+          (when (>= id used)
+            (body
+              (call need (== id used))
+              (set! used (+ used 1))))
+          (put (field r sig) i (at types id))))
+      (call need (== used n))
+      (call finish r)
+      (when
+        (and (< (field r pos) (field r end)) (== (at (field r data) (field r pos)) 5))
+        (body
+          (call section r 5)
+          (call expect r 1)
+          (call expect r 0)
+          (call expect r 2)
+          (call finish r)
+          (set! (field r memory) true)))
+      (return unit)))
+
+  (fn same (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 512) (steps 67108864))
+
+    (body
+      (when (!= (len a) (len b))
+        (body
+          (return false)))
+      (for i 0 (len a)
+        (body
+          (when (!= (at a i) (at b i))
+            (body
+              (return false)))))
+      (return true)))
+
+  (struct Name (layout 16 8)
+    (text (slice u8) 0))
+
+  (fn exports (params (r (ref Reader))) unit
+    (uses linux (write r))
+    (bounds (stack 16384) (steps 1099511627776))
+
+    (body
+      (call section r 7)
+      (let n (nat r))
+      (call need (<= n (+ (field r count) (u64 (field r memory)))))
+      (var names (array Name 65))
+      (var seen u64 0)
+      (var memory bool false)
+      (for i 0 n
+        (body
+          (let end (size r))
+          (let p (field r pos))
+          (call need (> end p))
+          (for j p end
+            (body
+              (let ch (take r))
+              (call need (and (>= ch 33) (< ch 127)))))
+          (let name (window (field r data) p (- end p)))
+          (for j 0 i
+            (body
+              (call need (not (same (field (at names j) text) name)))))
+          (put names i (Name name))
+          (let kind (take r))
+          (let index (nat r))
+          (if (== kind 0)
+            (body
+              (call need (< index (field r count)))
+              (let mask (<< 1 index))
+              (call need (== (& seen mask) 0))
+              (set! seen (| seen mask)))
+            (body
+              (call need (and (== kind 2) (and (field r memory) (not memory))))
+              (call need (and (== index 0) (same name "memory")))
+              (set! memory true)))))
+      (call need (== memory (field r memory)))
+      (call finish r)
+      (return unit)))
+
+  (meta values
+    "Operand tags 1=i32, 2=i64, 3=f32, 4=v128. Each control frame records its entry height, else state and single possible i32 result. Parent frames are inaccessible until end.")
+
+  (struct Frame (layout 16 8)
+    (height u64 0)
+    (has-else bool 8)
+    (must-else bool 9)
+    (result bool 10)
+    (dead bool 11))
+
+  (struct Stack (layout 49168 8)
+    (vals (array u8 32768) 0)
+    (frames (array Frame 1024) 32768)
+    (top u64 49152)
+    (depth u64 49160))
+
+  (fn active (params (s (ref Stack))) (ref Frame)
+    (uses (write s))
+    (bounds (stack 512) (steps 256))
+
+    (body
+      (return (ref (at (field s frames) (- (field s depth) 1))))))
+
+  (fn enter (params (s (ref Stack)) (conditional bool) (result bool)) unit
+    (uses linux (write s))
+    (bounds (stack 1024) (steps 1024))
+
+    (body
+      (call need (< (field s depth) 1024))
+      (set! (field s depth) (+ (field s depth) 1))
+      (let f (active s))
+      (set! (field f height) (field s top))
+      (set! (field f has-else) conditional)
+      (set! (field f must-else) (and conditional result))
+      (set! (field f result) result)
+      (set! (field f dead) false)
+      (return unit)))
+
+  (fn push (params (s (ref Stack)) (t u64)) unit
+    (uses linux (write s))
+    (bounds (stack 1024) (steps 1024))
+
+    (body
+      (call need (< (field s top) 32768))
+      (put (field s vals) (field s top) (u8 t))
+      (set! (field s top) (+ (field s top) 1))
+      (return unit)))
+
+  (fn pop (params (s (ref Stack)) (t u64)) unit
+    (uses linux (write s))
+    (bounds (stack 1024) (steps 2048))
+
+    (body
+      (let f (active s))
+      (when (== (field s top) (field f height))
+        (body
+          (call need (field f dead))
+          (return unit)))
+      (set! (field s top) (- (field s top) 1))
+      (call need (== t (u64 (at (field s vals) (field s top)))))
+      (return unit)))
+
+  (fn effect (params (s (ref Stack)) (arity u64) (t u64) (result u64)) unit
+    (uses linux (write s))
+    (bounds (stack 2048) (steps 1048576))
+
+    (body
+      (for k 0 arity
+        (body
+          (call pop s t)))
+      (when (!= result 0)
+        (body
+          (call push s result)))
+      (return unit)))
+
+  (fn control (params (r (ref Reader)) (s (ref Stack)) (op u64)) unit
+    (uses linux (write r s))
+    (bounds (stack 8192) (steps 4194304))
+
+    (body
+      (let f (active s))
+      (when (and (>= op 2) (<= op 4))
+        (body
+          (let ty (take r))
+          (call need (or (== ty 64) (and (== op 4) (== ty 127))))
+          (when (== op 4)
+            (body
+              (call pop s 1)))
+          (call enter s (== op 4) (== ty 127))
+          (return unit)))
+      (when (or (== op 5) (== op 11))
+        (body
+          (when (field f result)
+            (body
+              (call pop s 1)))
+          (call need (== (field s top) (field f height)))
+          (if (== op 5)
+            (body
+              (call need (field f has-else))
+              (set! (field f has-else) false)
+              (set! (field f must-else) false)
+              (set! (field f dead) false))
+            (body
+              (call need (not (field f must-else)))
+              (set! (field s depth) (- (field s depth) 1))
+              (when (field f result)
+                (body
+                  (call push s 1)))))
+          (return unit)))
+      (if (or (== op 12) (== op 13))
+        (body
+          (let level (nat r))
+          (call need (< level (field s depth)))
+          (let index (- (- (field s depth) 1) level))
+          (call need (not (field (at (field s frames) index) result)))
+          (when (== op 13)
+            (body
+              (call pop s 1)
+              (return unit))))
+        (body
+          (call need (or (== op 0) (== op 15)))
+          (when (and (== op 15) (field (at (field s frames) 0) result))
+            (body
+              (call pop s 1)))))
+      (set! (field s top) (field f height))
+      (set! (field f dead) true)
+      (return unit)))
+
+  (fn access (params (r (ref Reader)) (s (ref Stack)) (op u64)) unit
+    (uses linux (write r s))
+    (bounds (stack 8192) (steps 4194304))
+
+    (body
+      (call need (field r memory))
+      (var ty u64 1)
+      (var align u64 2)
+      (if (or (== op 45) (== op 58))
+        (body
+          (set! align 0))
+        (body
+          (if (or (== op 41) (== op 55))
+            (body
+              (set! ty 2)
+              (set! align 3))
+            (body
+              (if (== op 42)
+                (body
+                  (set! ty 3))
+                (body
+                  (if (or (== op 256) (== op 267))
+                    (body
+                      (set! ty 4)
+                      (set! align 4))
+                    (body
+                      (call need (or (== op 40) (== op 54)))))))))))
+      (call need (<= (nat r) align))
+      (call nat r)
+      (if (and (>= op 54) (!= op 256))
+        (body
+          (call pop s ty)
+          (call pop s 1))
+        (body
+          (call effect s 1 1 ty)))
+      (return unit)))
+
+  (fn instruction (params (r (ref Reader)) (s (ref Stack)) (locals u64)) unit
+    (uses linux (write r s))
+    (bounds (stack 16384) (steps 16777216))
+
+    (body
+      (let op (take r))
+      (when (< op 16)
+        (body
+          (call control r s op)
+          (return unit)))
+      (when (== op 16)
+        (body
+          (let i (nat r))
+          (call need (< i (field r count)))
+          (let sig (at (field r sig) i))
+          (call effect s (>> sig 1) 1 (& sig 1))
+          (return unit)))
+      (when (== op 26)
+        (body
+          (call pop s 1)
+          (return unit)))
+      (when (== op 27)
+        (body
+          (call effect s 3 1 1)
+          (return unit)))
+      (when (and (>= op 32) (<= op 34))
+        (body
+          (call need (< (nat r) locals))
+          (call effect s (u64 (!= op 32)) 1 (u64 (!= op 33)))
+          (return unit)))
+      (when (and (>= op 40) (<= op 58))
+        (body
+          (call access r s op)
+          (return unit)))
+      (when (== op 65)
+        (body
+          (call leb r true)
+          (call push s 1)
+          (return unit)))
+      (when (== op 69)
+        (body
+          (call effect s 1 1 1)
+          (return unit)))
+      (when (or (and (>= op 70) (<= op 79)) (and (>= op 106) (<= op 120)))
+        (body
+          (call effect s 2 1 1)
+          (return unit)))
+      (when (or (== op 84) (== op 86))
+        (body
+          (call effect s 2 2 1)
+          (return unit)))
+      (when (== op 146)
+        (body
+          (call effect s 2 3 3)
+          (return unit)))
+      (when (== op 188)
+        (body
+          (call effect s 1 3 1)
+          (return unit)))
+      (when (== op 190)
+        (body
+          (call effect s 1 1 3)
+          (return unit)))
+      (when (== op 252)
+        (body
+          (let sub (nat r))
+          (call need (and (field r memory) (or (== sub 10) (== sub 11))))
+          (call expect r 0)
+          (when (== sub 10)
+            (body
+              (call expect r 0)))
+          (call effect s 3 1 0)
+          (return unit)))
+      (call need (== op 253))
+      (let sub (nat r))
+      (if (or (== sub 0) (== sub 11))
+        (body
+          (call access r s (+ 256 sub)))
+        (body
+          (call need (or (== sub 228) (== sub 230)))
+          (call effect s 2 4 4)))
+      (return unit)))
+
+  (fn code (params (r (ref Reader))) unit
+    (uses linux (write r))
+    (bounds (stack 131072) (steps 140737488355328))
+
+    (body
+      (call section r 10)
+      (call need (== (nat r) (field r count)))
+      (let end (field r end))
+      (var stack Stack)
+      (let s (ref stack))
+      (for i 0 (field r count)
+        (body
+          (set! (field r end) (size r))
+          (let groups (nat r))
+          (call need (<= groups 1))
+          (let sig (at (field r sig) i))
+          (var locals u64 (>> sig 1))
+          (when (== groups 1)
+            (body
+              (let n (nat r))
+              (set! locals (+ locals n))
+              (call need (and (> n 0) (< locals 128)))
+              (call expect r 127)))
+          (set! (field s top) 0)
+          (call enter s false (!= (& sig 1) 0))
+          (while (!= (field s depth) 0)
+            (body
+              (call instruction r s locals)))
+          (call need (== (field r pos) (field r end)))
+          (set! (field r end) end)))
+      (call finish r)
+      (return unit)))
+
+  (fn validate (params (r (ref Reader))) unit
+    (uses linux (write r))
+    (bounds (stack 262144) (steps 281474976710656))
+
+    (body
+      (call expect r 0)
+      (call expect r 97)
+      (call expect r 115)
+      (call expect r 109)
+      (call expect r 1)
+      (for i 0 3
+        (body
+          (call expect r 0)))
+      (call declarations r)
+      (call exports r)
+      (call code r)
+      (when (< (field r pos) (field r end))
+        (body
+          (call need (field r memory))
+          (call section r 11)
+          (call expect r 1)
+          (call expect r 0)
+          (call expect r 65)
+          (call expect r 0)
+          (call expect r 11)
+          (let n (nat r))
+          (call need (and (<= n 65536) (== (& n 3) 0)))
+          (set! (field r pos) (+ (field r pos) n))
+          (call finish r)))
+      (call finish r)
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 524288) (heap 2101248) (steps 562949953421312))
+
+    (body
+      (when (!= (argc) 2)
+        (body
+          (return 2)))
+      (let fd (openat 4294967196 (argv 1) 0 0))
+      (let data (mmap 2097153))
+      (when (or (< fd 0) (== (len data) 0))
+        (body
+          (return 2)))
+      (var n u64 0)
+      (while (< n (len data))
+        (body
+          (let got (read fd (window data n (- (len data) n))))
+          (when (< got 0)
+            (body
+              (return 2)))
+          (when (== got 0)
+            (body
+              (when (!= (close fd) 0)
+                (body
+                  (return 2)))
+              (var state Reader)
+              (set! (field state data) (window data 0 n))
+              (set! (field state end) n)
+              (call validate (ref state))
+              (return 0)))
+          (set! n (+ n (u64 got)))))
+      (return 1))))
