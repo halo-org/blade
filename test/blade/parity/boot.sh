@@ -15,6 +15,21 @@ boot_image() {
     quiet 0 "$vm" boot/boot.lisp "$@" -o "$d/native"
     "$oracle" e 1 <"$d/native" >"$d/want"; cmp "$d/native" "$d/want"
 }
+# A tag-only enum is stored inline. Neither conversion to an integer nor
+# assignment to a byte may observe the address of that temporary.
+cat >"$d/tag.blade" <<'EOF'
+(module Tags (export main) (import)
+  (enum Flag u8 (Start 7) (Stop 251))
+  (fn main (params) u64 (bounds (stack 256) (steps 64))
+    (body
+      (var flag Flag Flag.Start)
+      (var byte u8 Flag.Stop)
+      (when (!= (u64 flag) 7) (body (return 1)))
+      (when (!= (cast u64 Flag.Stop) 251) (body (return 2)))
+      (return byte))))
+EOF
+boot_image "$d/tag.blade"; quiet 251 "$d/native"
+
 for mutation in base proof spec meta inv invariant decreases assert by all code; do
     add=40; if [ "$mutation" = code ]; then add=39; fi
     cat >"$d/ghost.blade" <<EOF
