@@ -58,7 +58,7 @@ for head in $heads; do
 done
 "$vm" "$project" erase "$fixture" >"$d/all.blade"
 
-# Payload constructors use (tag Enum Variant value) in boot and
+# Exercise the explicit boot spelling (tag Enum Variant value) and
 # (Variant value) in Direct. Both must carry the entire u64 payload.
 payload() {
     cat <<EOF
