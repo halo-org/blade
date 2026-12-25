@@ -100,6 +100,7 @@ if [ "$full" -eq 1 ]; then
         sha512_trace_pairs sha512_ct_images sha512_controls' ./test/blade/check_sha512.sh build
     run 'verified CLI examples' example_checks ./test/blade/check_examples.sh build
     run 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls' ./test/blade/check_utf8.sh build
+    run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
     run 'bounded collections' 'collection_runs collection_audits collection_controls' \
         ./test/blade/check_collections.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \

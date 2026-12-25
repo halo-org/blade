@@ -1,0 +1,214 @@
+(module Csv
+  (export CsvReader CsvState CsvKind CsvEvent csv-read csv-size csv-write)
+  (import)
+
+  (meta dialect
+    "RFC 4180 ASCII fields. Accept CRLF and LF records. Preserve spaces, CR and LF in quotes. Empty input has no rows. An empty line is one empty field. A comma starts another field, including at EOF. Header interpretation and column counts belong to the caller.")
+
+  (enum CsvState u8
+    (Start 0)
+    (Comma 1)
+    (Bare 2)
+    (Quoted 3)
+    (Closed 4)
+    (CR 5)
+    (Bad 6))
+
+  (struct CsvReader (layout 1 1)
+    (state CsvState 0))
+
+  (enum CsvKind u8
+    (More 0)
+    (Space 1)
+    (Field 2)
+    (Row 3)
+    (End 4)
+    (Malformed 5))
+
+  (struct CsvEvent (layout 24 8)
+    (consumed u64 0)
+    (written u64 8)
+    (kind CsvKind 16))
+
+  (fn allowed (params (c u8)) bool
+    (bounds (stack 16) (heap 0) (steps 17))
+
+    (body
+      (return (or (and (>= c 32) (<= c 126)) (or (== c 13) (== c 10))))))
+
+  (fn advance (params (state CsvState) (c u8)) CsvState
+    (bounds (stack 40) (heap 0) (steps 89))
+
+    (body
+      (when (== state CsvState.CR)
+        (body
+          (return (select (== c 10) CsvState.Start CsvState.Bad))))
+      (when (not (allowed c))
+        (body
+          (return CsvState.Bad)))
+      (when (== state CsvState.Quoted)
+        (body
+          (return (select (== c 34) CsvState.Closed CsvState.Quoted))))
+      (when (== c 44)
+        (body
+          (return CsvState.Comma)))
+      (when (== c 13)
+        (body
+          (return CsvState.CR)))
+      (when (== c 10)
+        (body
+          (return CsvState.Start)))
+      (when (== c 34)
+        (body
+          (return (select (== state CsvState.Bare) CsvState.Bad CsvState.Quoted))))
+      (return (select (== state CsvState.Closed) CsvState.Bad CsvState.Bare))))
+
+  (fn fragment
+    (params (r (ref CsvReader)) (src (slice u8)) (out (mut-slice u8)) (final bool))
+    CsvEvent
+    (uses (read src) (write r out))
+    (bounds (stack 360) (heap 0) (steps 15925285))
+
+    (body
+      (when (== r.state CsvState.Bad)
+        (body
+          (return (CsvEvent 0 0 CsvKind.Malformed))))
+      (var used u64 0)
+      (for i 0 65536
+        (invariant (<= i (len src)) (<= used i) (<= used (len out)))
+        (body
+          (let prior r.state)
+          (when (== i (len src))
+            (body
+              (when (not final)
+                (body
+                  (return (CsvEvent i used CsvKind.More))))
+              (when (== prior CsvState.Start)
+                (body
+                  (return (CsvEvent i used CsvKind.End))))
+              (when (or (== prior CsvState.Quoted) (== prior CsvState.CR))
+                (body
+                  (set! r.state CsvState.Bad)
+                  (return (CsvEvent i used CsvKind.Malformed))))
+              (set! r.state CsvState.Start)
+              (return (CsvEvent i used CsvKind.Row))))
+          (let c (at src i))
+          (let next (advance prior c))
+          (when
+            (or
+              (== next CsvState.Bare)
+              (and
+                (== next CsvState.Quoted)
+                (or (== prior CsvState.Quoted) (== prior CsvState.Closed))))
+            (body
+              (when (== used (len out))
+                (body
+                  (return (CsvEvent i used CsvKind.Space))))
+              (put out used c)
+              (set! used (+ used 1))))
+          (set! r.state next)
+          (when (== next CsvState.Bad)
+            (body
+              (return (CsvEvent i used CsvKind.Malformed))))
+          (when (== next CsvState.Comma)
+            (body
+              (return (CsvEvent (+ i 1) used CsvKind.Field))))
+          (when (== next CsvState.Start)
+            (body
+              (return (CsvEvent (+ i 1) used CsvKind.Row))))))
+
+      (return (CsvEvent 65536 used CsvKind.More))))
+
+  (meta reading
+    "Start with a zeroed reader. Pass final on the last chunk, including an empty one. Advance by consumed and append the written prefix to the current field. More requests the remaining input or a new chunk after at most 65536 bytes. Space leaves the next data byte unconsumed. Field closes a field, Row closes both field and record. End emits nothing. On Malformed discard the partial field and reset the reader before reuse.")
+
+  (fn csv-read
+    (params (r (ref CsvReader)) (src (slice u8)) (out (mut-slice u8)) (final bool))
+    CsvEvent
+    (uses (read src) (write r out))
+    (bounds (stack 464) (heap 0) (steps 15925305))
+    (spec
+      (requires (disjoint r src out))
+      (ensures
+        (<= result.consumed (len src))
+        (<= result.written (len out))
+        (preserved-suffix (old out) out result.written)
+        (csv-fragment (old r) src final out result r)))
+
+    (body
+      (let e (fragment r src out final))
+      (assert (<= e.consumed (len src)))
+      (assert (<= e.written (len out)))
+      (return e)))
+
+  (meta writing
+    "Write one fully quoted field followed by a comma, or CRLF if last. csv-size includes the separator. Zero means invalid data, more than 2^32-1 input bytes, or insufficient output space. A failed write never changes out.")
+
+  (fn csv-size (params (src (slice u8)) (last bool)) u64
+    (uses (read src))
+    (bounds (stack 72) (heap 0) (steps 279172874214))
+    (spec
+      (ensures (<= result 8589934594) (== result (csv-encoded-size src last))))
+
+    (body
+      (when (> (len src) 0xffffffff)
+        (body
+          (return 0)))
+      (var size u64 (+ (+ (len src) 3) (u64 last)))
+      (for i 0 4294967295
+        (invariant (<= i (len src)) (<= size (+ (+ (len src) 4) i)))
+        (body
+          (when (== i (len src))
+            (body
+              (return size)))
+          (let c (at src i))
+          (when (not (allowed c))
+            (body
+              (return 0)))
+          (when (== c 34)
+            (body
+              (set! size (+ size 1))))))
+
+      (return size)))
+
+  (fn csv-write (params (out (mut-slice u8)) (src (slice u8)) (last bool)) u64
+    (uses (read src) (write out))
+    (bounds (stack 144) (heap 0) (steps 665719930901))
+    (spec
+      (requires (disjoint src out))
+      (ensures
+        (<= result (len out))
+        (preserved-suffix (old out) out result)
+        (== result (select (<= (csv-size src last) (len out)) (csv-size src last) 0))
+        (or (== result 0) (csv-encoded-prefix out result src last))))
+
+    (body
+      (let size (csv-size src last))
+      (when (or (== size 0) (> size (len out)))
+        (body
+          (return 0)))
+      (put out 0 34)
+      (var used u64 1)
+      (for i 0 4294967296
+        (invariant (<= i (len src)) (<= (+ used 2) size) (<= size (len out)))
+        (body
+          (when (== i (len src))
+            (body
+              (assert (== size (+ (+ used 2) (u64 last))))
+              (put out used 34)
+              (if last
+                (body
+                  (put out (+ used 1) 13)
+                  (put out (+ used 2) 10))
+                (body
+                  (put out (+ used 1) 44)))
+              (return size)))
+          (let c (at src i))
+          (when (== c 34)
+            (body
+              (put out used 34)
+              (set! used (+ used 1))))
+          (put out used c)
+          (set! used (+ used 1))))
+
+      (return 0))))
