@@ -15,7 +15,7 @@ for mode in dev release; do
         grep -aqF $'\xc5\xfc\x58\xc4' "$d/test"
     fi
     "$d/test"
-    for args in 'short' 'short float' 'bad search count'; do
+    for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' 'write loop index past end'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
