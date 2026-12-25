@@ -1,5 +1,5 @@
 (module Direct
-  (export build-core mode-index)
+  (export build-core mode-index expand-control)
   (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal)
 
   (meta target
@@ -16,7 +16,8 @@
     (key u64 8))
 
   (struct Local (layout 24 8)
-    (key u64 0)
+    (key u32 0)
+    (nominal u32 4)
     (ty u64 8)
     (pos u64 16))
 
@@ -70,6 +71,7 @@
     (extensions bool 355)
     (invariants bool 356)
     (preserving bool 357)
+    (matches bool 358)
     (saves u64 360)
     (spills u64 368)
     (loop-id u64 376)
@@ -316,7 +318,7 @@
 
   (fn ingest (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 16120) (steps 91197892454252544))
+    (bounds (stack 10360) (steps 91197892454252544))
 
     (body
       (let fd (openat 4294967196 path 0 0))
@@ -356,6 +358,218 @@
       (set! (field c count) (+ start count))
       (return true)))
 
+  (meta control-flow
+    "After formatting and before verification, expand cond and match to ordinary nested if and let. Keep source spans; reuse flat only in the compiler tree. Pending list ends refer to input positions until closed. Bound both the expanded depth and the destination, including the invalid-tag trap.")
+
+  (struct Expansion (layout 56 8)
+    (out (mut-slice Node) 0)
+    (open (mut-slice u32) 16)
+    (count u64 32)
+    (depth u64 40)
+    (error bool 48))
+
+  (fn append-node (params (e (ref Expansion)) (src Node) (k u32) (end u64) (flat u64))
+    unit
+    (uses (write e))
+    (bounds (stack 48) (steps 1024))
+
+    (body
+      (let p e.count)
+      (when (or (>= p (len e.out)) (and (!= end 0) (>= e.depth 256)))
+        (body
+          (set! e.error true)
+          (return unit)))
+      (let dst (ref (at e.out p)))
+      (set! dst.kind k)
+      (set! dst.start (field src start))
+      (set! dst.size (field src size))
+      (set! dst.flat flat)
+      (set! e.count (+ p 1))
+      (if (== end 0)
+        (body
+          (set! dst.end (+ p 1)))
+        (body
+          (set! dst.end end)
+          (put e.open e.depth p)
+          (set! e.depth (+ e.depth 1))))
+      (return unit)))
+
+  (fn close-lists (params (e (ref Expansion)) (i u64)) unit
+    (uses (write e))
+    (bounds (stack 144) (steps 8388608))
+
+    (body
+      (while (and (> e.depth 0) (not e.error))
+        (decreases (+ (* 4 (- (len e.out) e.count)) e.depth))
+        (body
+          (let top (- e.depth 1))
+          (let n (ref (at e.out (at e.open top))))
+          (when (> n.end i)
+            (body
+              (return unit)))
+          (set! n.end e.count)
+          (set! e.depth top)
+          (when (and (== n.kind TokBody) (== n.flat 0xffffffff))
+            (body
+              (call append-node e (at e.out (at e.open top)) TokBody i 0)
+              (let h (at e.out (at e.open top)))
+              (call append-node e h 17 i 0xffffffff)
+              (call append-node e h TokFalse 0 0)))))
+
+      (return unit)))
+
+  (meta arms
+    "Each arm remembers its owner in scratch. A match snapshots the scrutinee once. The high bit marks unspellable local keys; on and case become internal tag and guarded payload expressions, never user-resolved calls.")
+
+  (fn start-arms (params (e (ref Expansion)) (src (mut-slice Node)) (i u64)) unit
+    (uses (write e src))
+    (bounds (stack 128) (steps 16777216))
+
+    (body
+      (let group (ref (at src i)))
+      (var arm u64 (+ i 1))
+      (when (== group.kind TokMatch)
+        (body
+          (set! arm (field (at src arm) end))
+          (call append-node e (at src i) 38 arm 0)
+          (set! group.flat (| 0x80000000 e.count))
+          (call append-node e (at src i) TokName 0 group.flat)))
+      (while (< arm group.end)
+        (decreases (- group.end arm))
+        (body
+          (let a (ref (at src arm)))
+          (when (== a.kind TokBody)
+            (body
+              (return unit)))
+          (set! a.flat i)
+          (set! arm a.end)))
+
+      (return unit)))
+
+  (fn expand-arm (params (e (ref Expansion)) (src (slice Node)) (i u64)) u64
+    (uses (write e) (read src))
+    (bounds (stack 304) (steps 16777216))
+
+    (body
+      (let a (at src i))
+      (let group (field a flat))
+      (let root (at src group))
+      (let end (field root end))
+      (var first u64 (+ group 1))
+      (when (== (field a kind) TokCase)
+        (body
+          (set! first (field (at src first) end))))
+      (when (!= first i)
+        (body
+          (call append-node e a TokBody end 0)))
+      (call append-node e a TokIf end 0)
+      (when (== (field a kind) TokOn)
+        (body
+          (return (+ i 1))))
+      (let temp (field root flat))
+      (let variant (at src (+ i 1)))
+      (var b u64 (+ i 2))
+      (let bind (== (field (at src b) kind) TokName))
+      (when bind
+        (body
+          (set! b (+ b 1))))
+      (call append-node e a TokOn b (u64 bind))
+      (call append-node e root TokName 0 temp)
+      (call append-node e variant TokName 0 0)
+      (call close-lists e b)
+      (var mark u64 0)
+      (when (== (field a end) end)
+        (body
+          (set! mark 0xffffffff)))
+      (call append-node e (at src b) TokBody (field a end) mark)
+      (when bind
+        (body
+          (call append-node e a 38 (+ b 1) 0)
+          (call append-node e (at src (+ i 2)) TokName 0 0)
+          (call append-node e a TokCase (+ b 1) 0)
+          (call append-node e root TokName 0 temp)
+          (call append-node e variant TokName 0 0)))
+      (return (+ b 1))))
+
+  (fn expand-control
+    (params (nodes (mut-slice Node)) (count u64) (scratch (mut-slice Node))) u64
+    (uses (write nodes scratch))
+    (bounds (stack 1584) (steps 35184372088832))
+    (spec
+      (requires (valid-tree nodes count) (disjoint nodes scratch))
+      (ensures
+        (<= result (len nodes))
+        (implies (!= result 0) (bounded-tree nodes result 256))))
+
+    (body
+      (var needed bool false)
+      (for i 0 count
+        (body
+          (let k (field (at nodes i) kind))
+          (when (or (== k TokCond) (== k TokMatch))
+            (body
+              (set! needed true)))))
+
+      (when (not needed)
+        (body
+          (return count)))
+      (when (> count (len scratch))
+        (body
+          (return 0)))
+      (for i 0 count
+        (body
+          (put scratch i (at nodes i))))
+
+      (var frames (array u32 256))
+      (var e Expansion)
+      (set! e.out nodes)
+      (set! e.open (window frames 0 256))
+      (var i u64 0)
+      (while (and (< i count) (not e.error))
+        (decreases (- count i))
+        (body
+          (call close-lists (ref e) i)
+          (let n (at scratch i))
+          (let k (field n kind))
+          (if (or (== k TokOn) (== k TokCase))
+            (body
+              (set! i (expand-arm (ref e) scratch i)))
+            (body
+              (if (or (== k TokCond) (== k TokMatch))
+                (body
+                  (call start-arms (ref e) scratch i))
+                (body
+                  (var end u64 0)
+                  (when (is-head k)
+                    (body
+                      (set! end (field n end))))
+                  (call append-node (ref e) n k end (field n flat))))
+              (set! i (+ i 1))))))
+
+      (call close-lists (ref e) count)
+      (var blank Node)
+      (for j 0 count
+        (body
+          (put scratch j blank)))
+
+      (when (or e.error (!= e.depth 0))
+        (body
+          (return 0)))
+      (return e.count)))
+
+  (fn lower-file (params (c (ref Driver)) (start u64)) bool
+    (uses (write c))
+    (bounds (stack 1664) (steps 70368744177664))
+
+    (body
+      (let n
+        (expand-control
+          (window c.nodes start (- (len c.nodes) start))
+          (- c.count start)
+          (view-as Node c.values)))
+      (set! c.count (+ start n))
+      (return (!= n 0))))
+
   (fn index-file (params (c (ref Driver)) (start u64) (base u64)) unit
     (uses (write c))
     (bounds (stack 368) (steps 562949953421312))
@@ -370,9 +584,12 @@
           (put (field c module-id) i start)
           (when (or (== (field node kind) TokName) (== (field node kind) TokHead))
             (body
-              (put
-                (field c symbol) i
-                (intern c i (field node start) (field node size)))))))
+              (if (>= node.flat 0x80000000)
+                (body
+                  (set! c.matches true)
+                  (put c.symbol i (+ start (& node.flat 0x7fffffff))))
+                (body
+                  (put c.symbol i (intern c i node.start node.size))))))))
 
       (return unit)))
 
@@ -394,12 +611,15 @@
 
   (fn file (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 16176) (steps 94575592174780416))
+    (bounds (stack 10416) (steps 94575592174780416))
 
     (body
       (let start (field c count))
       (let base (field c size))
       (when (not (ingest c path tokens))
+        (body
+          (return false)))
+      (when (not (lower-file c start))
         (body
           (return false)))
       (call index-file c start base)
@@ -1544,6 +1764,7 @@
           (call die c id 22)))
       (let slot (ref (at (field c locals) i)))
       (set! (field slot key) (at (field c symbol) id))
+      (set! (field slot nominal) 0)
       (set! (field slot ty) t)
       (set! (field slot pos) pos)
       (let key (field slot key))
@@ -2051,6 +2272,130 @@
 
       (return 0)))
 
+  (meta nominal-enums
+    "Payload enums already carry their declaration in the aggregate type. Keep an independent declaration on scalar locals for tag-only enums; never guess an enum from a tag's integer width or from the spelling of a case. A resolved field or dotted tag carries its declaration in the compiler-only flat slot.")
+
+  (fn nominal-type (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 304) (steps 70368744177664))
+
+    (body
+      (var item u64 id)
+      (when (!= (kind c id) TokName)
+        (body
+          (set! item (+ id 1))))
+      (when (!= (primitive (word c item)) 0)
+        (body
+          (return 0)))
+      (let d (find-decl c item))
+      (when (and (!= d 0) (== (kind c d) TokEnum))
+        (body
+          (return d)))
+      (return 0)))
+
+  (fn nominal-value (params (c (ref Driver)) (id u64) (t u64)) u64
+    (uses (read c))
+    (bounds (stack 408) (steps 281474976710656))
+
+    (body
+      (when (and (>= t 256) (== (shape t) 0))
+        (body
+          (return (- t 256))))
+      (var x u64 id)
+      (when (== (kind c x) 18)
+        (body
+          (set! x (+ x 1))))
+      (let mark (field (at c.nodes x) flat))
+      (when (!= (& mark 0x40000000) 0)
+        (body
+          (return (& mark 0x3ffff))))
+      (when (== (kind c x) TokName)
+        (body
+          (let slot (find-slot c x))
+          (when (!= slot 0)
+            (body
+              (return (field (at c.locals (- slot 1)) nominal))))
+          (let d (find-decl c x))
+          (when (and (!= d 0) (== (kind c d) 24))
+            (body
+              (return (nominal-type c (+ d 2)))))))
+      (when (== (kind c x) TokHead)
+        (body
+          (when (!= (primitive (word c x)) 0)
+            (body
+              (return 0)))
+          (let d (find-decl c x))
+          (when (and (!= d 0) (== (kind c d) TokFn))
+            (body
+              (return (nominal-type c (next c (+ d 2))))))
+          (when (equal (word c x) "tag")
+            (body
+              (return (find-decl c (+ x 1)))))))
+      (return 0)))
+
+  (fn next-arm (params (c (ref Driver)) (arm u64)) u64
+    (uses (read c))
+    (bounds (stack 72) (steps 1024))
+
+    (body
+      (return (+ (next c (next c (+ arm 1))) 1))))
+
+  (fn check-match (params (c (ref Driver)) (id u64) (d u64) (t u64)) unit
+    (uses (read c))
+    (bounds (stack 384) (steps 2251799813685248))
+
+    (body
+      (when (or (== d 0) (or (!= (kind c d) TokEnum) (!= (shape t) 0)))
+        (body
+          (call die c id 36)))
+      (let payload (has-payload c d))
+      (when (or (!= payload (>= t 256)) (and (not payload) (not (numeric (u32 t)))))
+        (body
+          (call die c id 36)))
+      (let first (next c id))
+      (var arm u64 first)
+      (var count u64 0)
+      (while (== (kind c arm) TokIf)
+        (decreases (- (next c first) arm))
+        (body
+          (let key (+ arm 3))
+          (let v (field-id c d key))
+          (let bind (!= (field (at c.nodes (+ arm 1)) flat) 0))
+          (when (!= bind (> (next c v) (+ v 2)))
+            (body
+              (call die c key 36)))
+          (let code (number c (+ v 1)))
+          (when (and (not payload) (> code (maximum (u32 t))))
+            (body
+              (call die c key 36)))
+          (var earlier u64 first)
+          (while (< earlier arm)
+            (decreases (- arm earlier))
+            (body
+              (let prev (field-id c d (+ earlier 3)))
+              (when (== code (number c (+ prev 1)))
+                (body
+                  (call die c key 36)))
+              (set! earlier (next-arm c earlier))))
+
+          (set! count (+ count 1))
+          (set! arm (next-arm c arm))))
+
+      (var v u64 (+ d 3))
+      (while (< v (next c d))
+        (decreases (- (next c d) v))
+        (body
+          (when (== count 0)
+            (body
+              (call die c id 36)))
+          (set! count (- count 1))
+          (set! v (next c v))))
+
+      (when (!= count 0)
+        (body
+          (call die c id 36)))
+      (return unit)))
+
   (fn initialize (params (c (ref Driver)) (id u64) (t u64) (zero bool)) unit
     (uses (write c))
     (bounds (stack 776) (steps 140737488355328))
@@ -2202,6 +2547,9 @@
       (let f (field-id c (- t 256) key))
       (let off (number c (last-child c f)))
       (let ft (resolve-type c (+ f 1)))
+      (when c.matches
+        (body
+          (set! (field (at c.nodes id) flat) (| 0x40000000 (nominal-type c (+ f 1))))))
       (when (and value (not (aggregate ft)))
         (body
           (call load-op o ft)
@@ -2226,6 +2574,9 @@
         (body
           (call die c id 36)))
       (let v (field-id c d key))
+      (when c.matches
+        (body
+          (set! (field (at c.nodes id) flat) (| 0x40000000 d))))
       (call literal c (number c (+ v 1)))
       (return (resolve-type c (+ d 2)))))
 
@@ -2665,7 +3016,7 @@
 
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 257440) (steps 72057594037927936))
+    (bounds (stack 263584) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -3366,7 +3717,7 @@
 
   (fn arith (params (c (ref Driver)) (id u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 257512) (steps 72057594037927936))
+    (bounds (stack 263656) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -3585,7 +3936,7 @@
 
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 257416) (steps 72057594037927936))
+    (bounds (stack 263560) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -4182,7 +4533,7 @@
 
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 257600) (steps 72057594037927936))
+    (bounds (stack 263744) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -4194,9 +4545,8 @@
           (call arity c id end argc)
           (let off (reserve c 16))
           (call clear-object c off 16)
-          (call address o off)
-          (call le o 0xc6 2)
-          (call byte o (number c (+ v 1)))
+          (call literal c (number c (+ v 1)))
+          (call store c 2 off)
           (when (!= argc 0)
             (body
               (call address o (+ off 8))
@@ -4464,7 +4814,7 @@
 
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 258040) (steps 72057594037927936))
+    (bounds (stack 264208) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -4662,10 +5012,21 @@
               (call die c a 44)))
           (call le o 0x1ba 5)
           (return (pack c (elem ty)))))
-      (when (or (equal s "is") (equal s "payload"))
+      (when
+        (or
+          (or (== (kind c id) TokOn) (== (kind c id) TokCase))
+          (or (equal s "is") (equal s "payload")))
         (body
           (call arity c id end 2)
           (let ty (expression c a))
+          (when (and (== (kind c id) TokOn) (< ty 256))
+            (body
+              (let d (field (at c.locals (- (find-slot c a) 1)) nominal))
+              (let v (field-id c d b))
+              (call byte o 0x50)
+              (call literal c (number c (+ v 1)))
+              (call le o 0xc8394859 4)
+              (return (flag o 0x94))))
           (when (or (< ty 256) (!= (shape ty) 0))
             (body
               (call die c id 36)))
@@ -4674,16 +5035,21 @@
             (body
               (call die c id 36)))
           (let v (field-id c d b))
-          (call le o 0x3880 2)
-          (call byte o (number c (+ v 1)))
-          (when (equal s "is")
+          (let test (or (== (kind c id) TokOn) (equal s "is")))
+          (when (not test)
+            (body
+              (call byte o 0x50)))
+          (call le o 0x5000b60f 4)
+          (call literal c (number c (+ v 1)))
+          (call le o 0xc8394859 4)
+          (when test
             (body
               (return (flag o 0x94))))
           (when (!= (next c v) (+ v 3))
             (body
               (call die c b 36)))
           (call trap-edge c 0x850f)
-          (call le o 0x8408b48 4)
+          (call le o 0x8408b4858 5)
           (return 5)))
       (when (equal s "tag")
         (body
@@ -4838,7 +5204,7 @@
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 258216) (steps 72057594037927936))
+    (bounds (stack 264384) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -4935,6 +5301,9 @@
               (call die c 0 20)))
           (call le o 0x08408b48 4)
           (return 5)))
+      (when (or (== k TokOn) (== k TokCase))
+        (body
+          (return (apply c id (next c id)))))
       (when (== k TokHead)
         (body
           (when (field c tuned)
@@ -5084,7 +5453,7 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 257584) (steps 144115188075855872))
+    (bounds (stack 263728) (steps 144115188075855872))
 
     (body
       (when (== (kind c a) TokName)
@@ -6056,7 +6425,7 @@
   (fn branch-if (params (c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (meta stack-fuel 4)
     (uses (write c))
-    (bounds (stack 294496) (steps 144115188075855872))
+    (bounds (stack 300640) (steps 144115188075855872))
 
     (body
       (let k (kind c id))
@@ -6358,7 +6727,7 @@
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 294856) (steps 288230376151711744))
+    (bounds (stack 301008) (steps 288230376151711744))
 
     (body
       (let o (field c out))
@@ -6379,6 +6748,15 @@
       (when (== k 38)
         (body
           (let t (expression c b))
+          (when c.matches
+            (body
+              (let d (nominal-value c b t))
+              (when (>= (field (at c.nodes a) flat) 0x80000000)
+                (body
+                  (call check-match c id d t)))
+              (call initialize c a t false)
+              (set! (field (at c.locals (- c.top 1)) nominal) d)
+              (return unit)))
           (call initialize c a t false)
           (return unit)))
       (when (== k 60)
@@ -6391,6 +6769,9 @@
             (body
               (call convert c t (expression c init) init)
               (call initialize c a t false)))
+          (when c.matches
+            (body
+              (set! (field (at c.locals (- c.top 1)) nominal) (nominal-type c b))))
           (return unit)))
       (when (== k 51)
         (body
@@ -6750,7 +7131,7 @@
   (fn block (params (c (ref Driver)) (id u64) (resume u64)) unit
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 294928) (steps 288230376151711744))
+    (bounds (stack 301080) (steps 288230376151711744))
 
     (body
       (when (!= (kind c id) TokBody)
@@ -6919,7 +7300,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 294264) (steps 576460752303423488))
+    (bounds (stack 300392) (steps 576460752303423488))
 
     (body
       (let o (field c out))
@@ -6938,6 +7319,11 @@
         (decreases (- ret p))
         (body
           (call local c p (resolve-type c (+ p 1)) 0)
+          (when c.matches
+            (body
+              (set!
+                (field (at c.locals (- c.top 1)) nominal)
+                (nominal-type c (+ p 1)))))
           (set! p (next c p))))
 
       (for j 0 (field c top)
@@ -8294,12 +8680,32 @@
 
   (fn span-value (params (c (ref Driver)) (id u64) (specifying bool)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 3432) (steps 2251799813685248))
+    (bounds (stack 3544) (steps 2251799813685248))
 
     (body
       (let k (kind c id))
       (let a (+ id 1))
       (let vals (field c values))
+      (when (== k TokOn)
+        (body
+          (return (ProofSpan 0 1 1 0))))
+      (when (== k TokCase)
+        (body
+          (let p (bound-local c a))
+          (when (!= p 0)
+            (body
+              (let x (+ p 1))
+              (when
+                (and
+                  (== (kind c x) TokHead)
+                  (and
+                    (same c x (+ a 1))
+                    (and
+                      (== (find-decl c x) 0)
+                      (and (< (+ x 1) (next c x)) (== (next c (+ x 1)) (next c x))))))
+                (body
+                  (return (as-type (at vals (+ x 1)) 5))))))
+          (return (ProofSpan 0 0xffffffffffffffff 5 p))))
       (when (== k TokInteger)
         (body
           (return (point-span (number c id) 11))))
@@ -8490,7 +8896,7 @@
 
   (fn evaluate-term (params (c (ref Driver)) (id u64) (post bool)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 3560) (steps 4503599627370496))
+    (bounds (stack 3672) (steps 4503599627370496))
 
     (body
       (let vals (field c values))
@@ -8538,7 +8944,7 @@
   (fn prove-list
     (params (c (ref Driver)) (list u64) (goal u64) (strict bool) (observe bool)) unit
     (uses linux (write c))
-    (bounds (stack 3784) (steps 9007199254740992))
+    (bounds (stack 3896) (steps 9007199254740992))
 
     (body
       (var i u64 (+ list 1))
@@ -8591,7 +8997,7 @@
 
   (fn refine-pre (params (c (ref Driver)) (pre u64)) unit
     (uses linux (write c))
-    (bounds (stack 3936) (steps 18014398509481984))
+    (bounds (stack 4048) (steps 18014398509481984))
 
     (body
       (var i u64 (+ pre 1))
@@ -8819,7 +9225,7 @@
 
   (fn check-call (params (c (ref Driver)) (id u64) (end u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4216) (steps 18014398509481984))
+    (bounds (stack 4328) (steps 18014398509481984))
 
     (body
       (when (!= (primitive (word c id)) 0)
@@ -8872,7 +9278,7 @@
 
   (fn inspect-expr (params (c (ref Driver)) (id u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4464) (steps 36028797018963968))
+    (bounds (stack 4576) (steps 36028797018963968))
 
     (body
       (let vals (field c values))
@@ -8901,7 +9307,7 @@
 
   (fn check-return (params (c (ref Driver)) (x ProofSpan)) unit
     (uses linux (write c))
-    (bounds (stack 3896) (steps 18014398509481984))
+    (bounds (stack 4008) (steps 18014398509481984))
 
     (body
       (let d (field c subject))
@@ -8932,13 +9338,82 @@
 
       (return unit)))
 
+  (meta branch-facts
+    "Only strict VCs need branch-local intervals. Raw mode checks ground expressions and retains dynamic trap edges for other operands. Drop the affine root on narrowing: translating the lower endpoint is not a derivation of a new equality. Restore before invalidating writes, and never assume an inconsistent interval, even on an unreachable arm.")
+
+  (fn guarded-slot (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 144) (steps 536870912))
+
+    (body
+      (when (and c.strict-vc (and (comparison (kind c id)) (== (next c id) (+ id 3))))
+        (body
+          (when (and (== (kind c (+ id 1)) TokName) (== (kind c (+ id 2)) TokInteger))
+            (body
+              (return (bound-local c (+ id 1)))))))
+      (return 0)))
+
+  (fn guarded-span
+    (params (c (ref Driver)) (id u64) (old-span ProofSpan) (positive bool)) ProofSpan
+    (uses (read c))
+    (bounds (stack 360) (steps 536870912))
+
+    (body
+      (let ty (field old-span ty))
+      (when (or (< ty 2) (> ty 5))
+        (body
+          (return old-span)))
+      (let n (number c (+ id 2)))
+      (when (> n (span-max ty))
+        (body
+          (return old-span)))
+      (var op u64 (opcode (u32 (kind c id))))
+      (when (not positive)
+        (body
+          (if (< op 15)
+            (body
+              (set! op (- 27 op)))
+            (body
+              (set! op (- 33 op))))))
+      (var lo u64 (field old-span lo))
+      (var hi u64 (field old-span hi))
+      (when (== op 13)
+        (body
+          (set! lo n)
+          (set! hi n)))
+      (when (and (== op 14) (== n lo))
+        (body
+          (set! lo (+ n 1))))
+      (when (and (== op 14) (== n hi))
+        (body
+          (set! hi (- n 1))))
+      (when (and (== op 15) (<= n hi))
+        (body
+          (set! hi (- n 1))))
+      (when (and (== op 16) (< n hi))
+        (body
+          (set! hi n)))
+      (when (and (== op 17) (>= n lo))
+        (body
+          (set! lo (+ n 1))))
+      (when (and (== op 18) (> n lo))
+        (body
+          (set! lo n)))
+      (when (or (> lo hi) (or (< lo (field old-span lo)) (> hi (field old-span hi))))
+        (body
+          (return old-span)))
+      (when (and (== lo (field old-span lo)) (== hi (field old-span hi)))
+        (body
+          (return old-span)))
+      (return (ProofSpan lo hi ty 0))))
+
   (meta loop-check
     "Unroll straight-line, decidable loops up to 4096 steps. Check entry and every back-edge; rank values are unsigned. Reject unresolved loops in strict functions. Else invalidate written slots and inspect one abstract iteration.")
 
   (fn scan-block (params (c (ref Driver)) (block-id u64)) bool
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 374560) (steps 288230376151711744))
+    (bounds (stack 393176) (steps 288230376151711744))
 
     (body
       (let saved (field c top))
@@ -9003,6 +9478,9 @@
               (when (!= (& (at (field c pc) (at (field c symbol) a)) 2) 0)
                 (body
                   (call check-call c a (next c id))))))
+          (when (and (== k 17) (== (field (at c.nodes id) flat) 0xffffffff))
+            (body
+              (set! returned true)))
           (when (== k 50)
             (body
               (call check-return c (inspect-expr c a))
@@ -9010,15 +9488,29 @@
           (when (or (== k TokIf) (== k TokWhen))
             (body
               (call inspect-expr c a)
-              (let yes (scan-block c b))
-              (call invalidate c b)
-              (when (== k TokIf)
+              (let p (guarded-slot c a))
+              (var all-return bool (== k TokIf))
+              (var arm u64 b)
+              (while (< arm (next c id))
+                (decreases (- (next c id) arm))
                 (body
-                  (let no (scan-block c (next c b)))
-                  (call invalidate c (next c b))
-                  (when (and yes no)
+                  (var prior ProofSpan)
+                  (when (!= p 0)
                     (body
-                      (set! returned true)))))))
+                      (set! prior (at vals p))
+                      (put vals p (guarded-span c a prior (== arm b)))))
+                  (when (not (scan-block c arm))
+                    (body
+                      (set! all-return false)))
+                  (when (!= p 0)
+                    (body
+                      (put vals p prior)))
+                  (call invalidate c arm)
+                  (set! arm (next c arm))))
+
+              (when all-return
+                (body
+                  (set! returned true)))))
           (when (or (== k TokFor) (== k TokWhile))
             (body
               (let frame (field c top))
@@ -9153,7 +9645,7 @@
 
   (fn check-body (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 374632) (steps 432345564227567616))
+    (bounds (stack 393248) (steps 432345564227567616))
 
     (body
       (set! (field c subject) d)
@@ -9177,7 +9669,7 @@
 
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 374776) (steps 576460752303423488))
+    (bounds (stack 393392) (steps 576460752303423488))
 
     (body
       (let pc (field c pc))
@@ -9700,12 +10192,18 @@
     (params (c (ref Driver)) (s (ref InvState)) (id u64) (end u64) (head bool))
     ProofSpan
     (uses linux (write c s))
-    (bounds (stack 28560) (steps 9007199254740992))
+    (bounds (stack 28624) (steps 9007199254740992))
 
     (body
       (let k (kind c id))
       (let a (+ id 1))
       (let vs c.values)
+      (when (== k TokOn)
+        (body
+          (return (inv-value 1 id))))
+      (when (== k TokCase)
+        (body
+          (return (inv-value 5 id))))
       (when (or head (== k TokHead))
         (body
           (let w (word c id))
@@ -9940,7 +10438,7 @@
     (params (c (ref Driver)) (s (ref InvState)) (first u64) (end u64) (stmt-call bool))
     unit
     (uses linux (write c s))
-    (bounds (stack 28848) (steps 18014398509481984))
+    (bounds (stack 28912) (steps 18014398509481984))
 
     (body
       (set! s.pure (not stmt-call))
@@ -9992,7 +10490,7 @@
 
   (fn inv-function (params (c (ref Driver)) (s (ref InvState)) (d u64)) unit
     (uses linux (write c s))
-    (bounds (stack 29216) (steps 36028797018963968))
+    (bounds (stack 29280) (steps 36028797018963968))
 
     (body
       (set! c.top 0)
@@ -10119,7 +10617,7 @@
 
   (fn inv-pass (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 29504) (steps 72057594037927936))
+    (bounds (stack 29568) (steps 72057594037927936))
 
     (body
       (var s InvState)
@@ -10327,7 +10825,7 @@
 
   (fn assemble (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 374912) (steps 1152921504606846976))
+    (bounds (stack 393528) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
@@ -10420,7 +10918,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 376568) (heap 62840832) (steps 7016608255950490064))
+    (bounds (stack 395184) (heap 62840832) (steps 7016608255950490064))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -11170,7 +11668,7 @@
 
   (fn clause-view (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 375000) (steps 864691128455135232))
+    (bounds (stack 393616) (steps 864691128455135232))
 
     (body
       (let o (field c out))
@@ -11236,7 +11734,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 375248) (steps 1152921504606846976))
+    (bounds (stack 393864) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
@@ -11274,6 +11772,9 @@
             (body
               (if view
                 (body
+                  (when (and (== first 3) (not (lower-file c start)))
+                    (body
+                      (return 9)))
                   (call index-file c start base))
                 (body
                   (for j start (field c count)

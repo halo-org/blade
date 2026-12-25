@@ -62,6 +62,14 @@ combines an opening parenthesis and its head into a single token.
   `Result.Ok`. A field can be assigned to, but a tag cannot. The explicit forms
   `(field a used)` and `(tag Result Ok)` remain available. A declared name
   containing a dot is not automatically a projection.
+- Use `(cond (on test body) ... fallback)` for a chain of boolean tests.
+  The first true test selects its body. The final `(body ...)` is required.
+- Use `(match expr (case Empty (body ...)) (case Value x (body ...)))`
+  to inspect an enum. The scrutinee runs once. Cover each variant exactly
+  once and bind a name for each payload. The name is local to that case.
+  An invalid runtime tag traps rather than selecting an arbitrary case.
+  Both statements expand to ordinary branches before resource checks.
+  See [the executable example](../test/blade/decisions.blade).
 - A struct can put `(inv ...)` after its layout and before its fields. In
   [Arena](../src/arena.blade), `(inv (<= self.used (len self.data)))` refers
   to the struct through `self`. The audit checks field names and retains the

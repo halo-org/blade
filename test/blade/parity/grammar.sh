@@ -93,6 +93,21 @@ while IFS= read -r stmt; do invalid "$(fn "$stmt")"; done <<'EOF'
 (while n)
 (if true (body))
 (when 1 (return n))
+(cond)
+(cond (body))
+(cond (on true (body)))
+(cond (on (body)) (body))
+(cond (on true 0 (body)) (body))
+(cond (on true (body)) (body) (body))
+(on true (body))
+(match)
+(match n)
+(match (case A (body)))
+(match n (case (body)))
+(match n (case A x y (body)))
+(match n (case A x))
+(match n (case A (body)) (body))
+(case A (body))
 (for i 0 (body))
 (for i 0 n (invariant) (body))
 (call)
@@ -160,10 +175,13 @@ valid "$(wrap "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (w
     (body (let fd (openat os 0 \"x\" 0 0)) (let p (mmap os 4096))
       (let n (read fd a)) (call write 1 a) (call close fd) (call munmap p 4096)
       (when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))")"
+valid "$(fn '(cond (on false (body)) (on (== n 1) (body (return 2))) (body (return 3)))')"
+valid "$(fn '(match (f n) (case None (body)) (case Some x (body (return x))))')"
+valid "$(fn '(match n (case A (body (cond (on true (body)) (body)))))')"
 valid "$(fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)')"
 valid "$(fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))')"
 valid "$(fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')"
-[ "$bad" = 121 ] && [ "$good" = 33 ] || fail "syntax vector counts: $bad $good"
+[ "$bad" = 136 ] && [ "$good" = 36 ] || fail "syntax vector counts: $bad $good"
 # Export just the table builder from a private copy. Core omits exactly
 # one token (vec), so relax the builder's full-vocabulary count only for it.
 while IFS= read -r line; do

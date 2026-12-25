@@ -75,6 +75,21 @@ def negatives():
         yield function(bounds=bad)
     for stmt in ['(let x)', '(var x)', '(set x 1)', '(set! 3 n)', '(set! (old n) n)',
                  '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1 (return n))',
+                 '(cond)',
+                 '(cond (body))',
+                 '(cond (on true (body)))',
+                 '(cond (on (body)) (body))',
+                 '(cond (on true 0 (body)) (body))',
+                 '(cond (on true (body)) (body) (body))',
+                 '(on true (body))',
+                 '(match)',
+                 '(match n)',
+                 '(match (case A (body)))',
+                 '(match n (case (body)))',
+                 '(match n (case A x y (body)))',
+                 '(match n (case A x))',
+                 '(match n (case A (body)) (body))',
+                 '(case A (body))',
                  '(for i 0 (body))', '(for i 0 n (invariant) (body))', '(call)', '(call 1)',
                  '(proof (by ok))', '(put n i)', '(assert)', '(by)', '(meta ct true)']:
         yield function(stmt)
@@ -87,6 +102,9 @@ def negatives():
 
 
 def positives():
+    yield function('(cond (on false (body)) (on (== n 1) (body (return 2))) (body (return 3)))')
+    yield function('(match (f n) (case None (body)) (case Some x (body (return x))))')
+    yield function('(match n (case A (body (cond (on true (body)) (body)))))')
     yield module('(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) '
                  '(fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) '
                  '(spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))')
