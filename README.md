@@ -1,24 +1,58 @@
 # Blade
 
-Blade is a zero-dependency, formally verified systems programming language and self-hosting compiler targeting x86-64 Linux.
+Blade is a systems language with a self-hosting compiler for x86-64 Linux.
+The compiler writes standalone ELF executables. It checks some operations,
+such as indexing, but does not prove every specification or resource bound.
 
-## Goals
+## Build from source
 
-- Formal verification is a hard gate in both development and release builds. Verified code proves memory safety, panic freedom, declared resource bounds, and declared specifications.
-- Specifications are concise and human-auditable. Implementations and proofs optimize for runtime performance, minimal binary size, and fast compilation.
-- Static bounds and explicit capabilities are the default. Dynamic allocation and effects are explicit.
-- The toolchain has zero external dependencies and bootstraps from a minimal auditable hex seed through a tiny Lisp runtime to the self-hosted compiler.
+From the repository root, run `./bootstrap.sh`. You need `/bin/bash`, `mkdir`,
+`chmod`, `cmp` and a writable directory that allows execution. The script builds
+and runs code from the checkout. It compares successive compiler binaries
+byte for byte in both development and release modes. The release compiler is
+`build/bootstrap/blade_rel`.
 
-## Repository layout
+To check that the bootstrap needs no C toolchain, Python or Make, use this
+instead. Only the setup and cleanup use additional utilities.
 
-- `seed/`: Raw x86-64 Linux hex bootstrap seed and minimal assembler.
-- `lisp/`: Minimal Lisp runtime built from `seed/`.
-- `boot/`: Bootstrap Blade compiler written in the minimal Lisp runtime.
-- `grammar/`: Unambiguous formal grammar specification for Blade.
-- `src/`: Self-hosted, verified Blade compiler.
-- `test/`: Bootstrap verification, property tests, deterministic simulation, and hardware differential tests.
-- `bench/`: Reproducible compilation and runtime benchmarks.
+```sh
+(
+  set -eu
+  tools=$(mktemp -d)
+  trap 'rm -rf "$tools"' EXIT
+  for name in mkdir chmod cmp; do
+    ln -s "$(command -v "$name")" "$tools/$name"
+  done
+  env -i PATH="$tools" ./bootstrap.sh
+)
+```
 
-## Status
+## Compile a program
 
-Blade is under active development. Build and verification commands will be documented here as each bootstrap stage lands.
+```sh
+cat >build/demo.blade <<'EOF'
+(module Demo (export main) (import)
+  (fn main (params) u64
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 64))
+    (body (return (+ 3 6)))))
+EOF
+./build/bootstrap/blade_rel --mode=release build/demo.blade -o build/demo
+status=0
+./build/demo || status=$?
+printf '%s\n' "$status"
+```
+
+The program returns 9 as its exit status. Pass additional module files before
+`-o` to resolve imports. See [Architecture](docs/architecture.md) for the two
+compiler interfaces, their verification limits and the test dependencies.
+
+## Run the host tests
+
+```sh
+python3 test/run_all.py --quick --json
+```
+
+This separate test runner needs Python 3, Make, GCC, Clang, binutils and
+sanitizer runtimes. It exits nonzero if a suite fails. The JSON report lists
+the suites it ran. The WebAssembly tests in `test/wasm32_tval/` also use Node.js.
