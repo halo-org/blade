@@ -1,0 +1,227 @@
+(module Timers
+  (export TimerQueue NextDeadline TimerEvent schedule cancel next-deadline pop-expired
+    VirtualClock clock-after clock-advance advance-to)
+  (import)
+
+  (meta ticks
+    "Deadlines are absolute unsigned ticks. Use one unit and epoch for the entire queue. A virtual clock starts at zero, never goes backwards and saturates instead of wrapping. An external monotonic clock can supply now directly to pop-expired.")
+
+  (struct VirtualClock (layout 8 8)
+    (now u64 0))
+
+  (fn clock-after (params (c (ref VirtualClock)) (delay u64)) u64
+    (uses (read c))
+    (bounds (stack 32) (heap 0) (steps 14))
+    (spec
+      (ensures (== result (min 0xffffffffffffffff (+ c.now delay)))))
+
+    (body
+      (when (> delay (- 0xffffffffffffffff c.now))
+        (body
+          (return 0xffffffffffffffff)))
+      (return (+ c.now delay))))
+
+  (fn clock-advance (params (c (ref VirtualClock)) (delay u64)) u64
+    (uses (write c))
+    (bounds (stack 72) (heap 0) (steps 22))
+    (spec
+      (ensures (== result c.now) (>= c.now (old c.now))))
+
+    (body
+      (set! c.now (clock-after c delay))
+      (return c.now)))
+
+  (fn advance-to (params (c (ref VirtualClock)) (target u64)) u64
+    (uses (write c))
+    (bounds (stack 24) (heap 0) (steps 11))
+    (spec
+      (ensures (== result c.now) (== c.now (max target (old c.now)))))
+
+    (body
+      (when (> target c.now)
+        (body
+          (set! c.now target)))
+      (return c.now)))
+
+  (meta storage
+    "Zero-initialize a queue and mutate it only through these operations. The first count entries of order form a min-heap of slot indices. The remaining entries up to allocated are reusable slots. Position is the inverse on the active prefix. Each mutation traverses at most six heap edges.")
+
+  (meta handles
+    "A handle belongs to one queue. Its low six bits select a slot and the high bits give a strictly increasing insertion number. This orders equal deadlines FIFO. Schedule returns zero without changing the queue if full or after 2^58 - 1 successful insertions. No handle is ever recycled within the queue.")
+
+  (struct TimerQueue (layout 1688 8)
+    (inv
+      (<= self.count self.allocated)
+      (<= self.allocated 64)
+      (<= self.serial 0x03ffffffffffffff))
+    (count u64 0)
+    (allocated u64 8)
+    (serial u64 16)
+    (order (array u8 64) 24)
+    (position (array u8 64) 88)
+    (handles (array u64 64) 152)
+    (deadlines (array u64 64) 664)
+    (tags (array u64 64) 1176))
+
+  (meta delivery
+    "Peek at the next deadline in constant time. Pop removes one timer if its deadline is at most now, including overdue insertions. Drain with the same now until has is false. Every deadline and tag is valid, including zero and the maximum tick.")
+
+  (struct NextDeadline (layout 16 8)
+    (has bool 0)
+    (deadline u64 8))
+
+  (struct TimerEvent (layout 16 8)
+    (has bool 0)
+    (tag u64 8))
+
+  (fn earlier (params (q (ref TimerQueue)) (i u64) (j u64)) bool
+    (uses (read q))
+    (bounds (stack 72) (heap 0) (steps 38))
+
+    (body
+      (let a (at q.order i))
+      (let b (at q.order j))
+      (let x (at q.deadlines a))
+      (let y (at q.deadlines b))
+      (when (== x y)
+        (body
+          (return (< (at q.handles a) (at q.handles b)))))
+      (return (< x y))))
+
+  (fn exchange (params (q (ref TimerQueue)) (i u64) (j u64)) unit
+    (uses (write q))
+    (bounds (stack 48) (heap 0) (steps 31))
+
+    (body
+      (let a (at q.order i))
+      (let b (at q.order j))
+      (put q.order i b)
+      (put q.order j a)
+      (put q.position a (u8 j))
+      (put q.position b (u8 i))
+      (return unit)))
+
+  (fn sift (params (q (ref TimerQueue)) (start u64) (up bool)) unit
+    (uses (write q))
+    (bounds (stack 160) (heap 0) (steps 1152))
+
+    (body
+      (var i u64 start)
+      (for level 0 6
+        (body
+          (var child u64 i)
+          (var parent u64 i)
+          (if up
+            (body
+              (when (== i 0)
+                (body
+                  (return unit)))
+              (set! parent (>> (- i 1) 1)))
+            (body
+              (set! child (+ (* i 2) 1))
+              (when (>= child q.count)
+                (body
+                  (return unit)))
+              (let right (+ child 1))
+              (when (and (< right q.count) (earlier q right child))
+                (body
+                  (set! child right)))))
+          (when (not (earlier q child parent))
+            (body
+              (return unit)))
+          (call exchange q child parent)
+          (set! i (select up parent child))))
+
+      (return unit)))
+
+  (fn schedule (params (q (ref TimerQueue)) (deadline u64) (tag u64)) u64
+    (uses (write q))
+    (bounds (stack 240) (heap 0) (steps 1250))
+    (spec
+      (ensures
+        (implies (== result 0) (unchanged q))
+        (implies (!= result 0) (scheduled q result deadline tag))))
+
+    (body
+      (when (or (== q.count 64) (== q.serial 0x03ffffffffffffff))
+        (body
+          (return 0)))
+      (let i q.count)
+      (when (== i q.allocated)
+        (body
+          (let capacity (+ q.allocated 1))
+          (assert (<= capacity 64))
+          (assert (<= q.count capacity))
+          (set! q.allocated capacity)
+          (put q.order i (u8 i))))
+      (let size (+ i 1))
+      (assert (<= size q.allocated))
+      (set! q.count size)
+      (assert (< q.serial 0x03ffffffffffffff))
+      (set! q.serial (+ q.serial 1))
+      (let slot (at q.order i))
+      (let handle (| (<< q.serial 6) slot))
+      (put q.handles slot handle)
+      (put q.position slot (u8 i))
+      (put q.deadlines slot deadline)
+      (put q.tags slot tag)
+      (call sift q i true)
+      (return handle)))
+
+  (fn cancel (params (q (ref TimerQueue)) (handle u64)) bool
+    (uses (write q))
+    (bounds (stack 232) (heap 0) (steps 1293))
+    (spec
+      (ensures (== result (pending (old q) handle)) (not (pending q handle))))
+
+    (body
+      (let slot (& handle 63))
+      (when (or (== handle 0) (!= (at q.handles slot) handle))
+        (body
+          (return false)))
+      (let i (u64 (at q.position slot)))
+      (let last (- q.count 1))
+      (call exchange q i last)
+      (put q.handles slot 0)
+      (assert (<= last q.allocated))
+      (set! q.count last)
+      (when (< i last)
+        (body
+          (let up (and (> i 0) (earlier q i (>> (- i 1) 1))))
+          (call sift q i up)))
+      (return true)))
+
+  (fn next-deadline (params (q (ref TimerQueue))) NextDeadline
+    (uses (read q))
+    (bounds (stack 80) (heap 0) (steps 18))
+    (spec
+      (ensures
+        (== result.has (!= q.count 0))
+        (implies result.has (== result.deadline (minimum-deadline q)))))
+
+    (body
+      (when (== q.count 0)
+        (body
+          (return (NextDeadline false 0))))
+      (return (NextDeadline true (at q.deadlines (at q.order 0))))))
+
+  (fn pop-expired (params (q (ref TimerQueue)) (now u64)) TimerEvent
+    (uses (write q))
+    (bounds (stack 336) (heap 0) (steps 1337))
+    (spec
+      (ensures
+        (== result.has (expired (old q) now))
+        (implies result.has (popped-first (old q) q result.tag))))
+
+    (body
+      (when (== q.count 0)
+        (body
+          (return (TimerEvent false 0))))
+      (let slot (at q.order 0))
+      (when (> (at q.deadlines slot) now)
+        (body
+          (return (TimerEvent false 0))))
+      (let tag (at q.tags slot))
+      (let removed (cancel q (at q.handles slot)))
+      (assert removed)
+      (return (TimerEvent true tag)))))
