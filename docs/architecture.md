@@ -115,8 +115,17 @@ a report, just as it stops compilation.
 - `requires` covers calls observed in these files, not future clients. The
   assumptions used to analyze the function body do not count as calls.
   `ensures` covers the returns Direct checks, including implicit fallthrough.
-  Loop `invariant` clauses need an entry check and all applicable back-edge
-  checks in a closed loop. They are internal, not exported obligations.
+  An unsigned `result` bound against a literal can be proved independently of
+  an opaque sibling clause. An unproved sibling never becomes a call fact.
+- Loop `invariant` clauses are internal. Direct checks entry and applicable
+  back edges of closed loops. For an abstract `(for i 0 n ...)` with a
+  stable unsigned local `n`, it can also prove exactly `(<= i n)`. The kernel
+  checks the initial value, preservation and increment safety under `i < n`.
+  Assignment, reference escape or shadowing of either name rules out this
+  induction. With ordered literal endpoints Direct also checks that adding
+  the start to the iteration count cannot overflow. Inside the loop the
+  cursor then ranges from the start up to, but not including, the limit.
+  This does not prove unrelated properties of the loop body.
 - Struct `inv` clauses get a field-name check, not a preservation proof.
   Uninterpreted predicates and proof hints do not supply evidence.
 - Explicit `stack`, `heap` and `steps` bounds are separate. They appear as
