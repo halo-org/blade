@@ -110,7 +110,10 @@ def inspect(data, core):
     raw = native('audit', data)
     headers = forms(raw)
     symbols = {}
+    prefix = True
     for d in decls:
+        require(prefix or d[0] != 'axiom', 'axiom after declaration')
+        prefix = d[0] == 'axiom'
         if d[0] == 'meta':
             continue
         require(d[1] not in symbols, 'duplicate '+d[1])
@@ -261,6 +264,8 @@ def regression():
         for prefix in [b'; prose\n', b'// prose\n', b'/* prose */\n']:
             sample.write_bytes(prefix+canonical)
             reject([root], 'fmt:')
+        sample.write_text(fn()[:-1]+ax+')')
+        reject([root], 'fmt:')
         sample.write_text(fn(''))
         reject([root], 'fmt:')
         # Trust through a private import and a cycle, plus a disconnected module.

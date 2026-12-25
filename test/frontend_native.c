@@ -24,7 +24,7 @@ static Slice_u8 v_mmap(u64 os, u64 n) {
 #include "translated.h"
 
 static void limits(void) {
-    for (unsigned state=0; state<69; ++state) for (unsigned k=0; k<72; ++k) {
+    for (unsigned state=0; state+1<v_Row.len/2; ++state) for (unsigned k=0; k<v_BadToken; ++k) {
         uint16_t expected;
         assert(fread(&expected,2,1,stdin)==1 && v_transition(state,k)==expected);
     }

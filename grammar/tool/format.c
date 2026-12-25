@@ -43,6 +43,8 @@ static void emit(Writer *w, uint32_t n, unsigned indent, unsigned tail) {
         bool pair = w->audit && h->rule == FN && child->rule == BOUNDS;
         bool split = (!pair && index >= keep) || w->col + 1 + child->flat + suffix > WIDTH;
         if (wide && keep == UINT32_MAX && child->flat > child->len) split = true;
+        if ((h->rule == MODULE && index >= 3) || (h->rule == FN && child->rule == BODY))
+            fputc('\n', w->out);  // Both boundaries already force a line break.
         if (split) newline(w, indent + 2);
         else {
             fputc(' ', w->out);

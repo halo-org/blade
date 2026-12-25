@@ -25,6 +25,12 @@ by optimization mode or file count. Both paths tokenize and parse source.
 The [S1 grammar](../grammar/blade.ebnf) and [Core grammar](../grammar/blade_core.ebnf)
 describe syntax. Neither guarantees that a program can be compiled.
 
+Declare all axioms together immediately after the module's import list.
+A later axiom is a syntax error, even after a metadata declaration.
+Run `build/bootstrap/blade_rel fmt FILE` to print canonical source. It leaves
+one blank line before each declaration and before each function body,
+with no blank lines inside the body.
+
 ### `--mode=dev|release MODULE... -o OUTPUT`
 
 This form selects [Direct](../src/direct.blade) even with a single input.

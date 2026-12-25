@@ -40,7 +40,10 @@ static inline unsigned atom(const char *s, unsigned n, bool list) {
 }
 
 /* One predictive action per fused token. Each frame saves a list node
- * and where to resume after the matching close. State zero accepts EOF. */
+ * and where to resume after the matching close. The table permits AXIOM
+ * after IMPORT or another AXIOM, but the resume state of any ordinary
+ * declaration accepts only more declarations or the module close.
+ * State zero accepts EOF. */
 bool parse(Tree *t, const char *src, size_t size) {
     if (size > S1_MAX_BYTES) return false;
     if (size/2+1 > t->capacity) {

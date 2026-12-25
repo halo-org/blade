@@ -86,6 +86,19 @@ if [[ -n ${S1:-} ]]; then
     "$S1" fmt "$c" >"$tmp/ref"
     cmp "$tmp/ref" "$tmp/fmt"
 fi
+# Move the module close after an otherwise well-formed, canonical late axiom.
+formatted=$(<"$tmp/fmt")
+printf '%s\n' "${formatted%?}" >"$tmp/late"
+printf '\n  (axiom hidden true))\n' >>"$tmp/late"
+reject 3 check "$tmp/late"
+reject 3 audit "$a" "$tmp/late"
+reject 3 fmt "$tmp/late"
+if [[ -n ${S1:-} ]]; then
+    status=0
+    "$S1" check "$tmp/late" 2>"$tmp/error" || status=$?
+    [[ $status == 1 ]]
+    grep -q 'invalid S1 syntax' "$tmp/error"
+fi
 reject 1 fmt "$a" "$b"
 reject 1 check
 reject 3 check "$tmp/missing"
