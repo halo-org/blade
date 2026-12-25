@@ -134,6 +134,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_trace.sh build
     run 'ordered B-tree' 'btree_ops btree_audits btree_controls' \
         ./test/blade/check_btree.sh build
+    run 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls' \
+        ./test/blade/check_mux.sh build
     run 'byte ring invariants' 'bytering_states bytering_audits bytering_controls' \
         ./test/blade/check_bytering.sh build
     run 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes' \

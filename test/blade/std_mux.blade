@@ -1,0 +1,447 @@
+(module TestMux
+  (export main)
+  (import Mux)
+
+  (fn pattern (params (buf (mut-slice u8)) (seed u64)) unit
+    (uses (write buf))
+    (bounds (stack 48) (steps 904))
+
+    (body
+      (for i 0 64
+        (body
+          (put buf i (u8 (+ seed (* i 97))))))
+
+      (return unit)))
+
+  (fn payload (params (m (ref Multiplexer)) (data (slice u8))) unit
+    (uses (read m data))
+    (bounds (stack 48) (steps 1485))
+
+    (body
+      (assert (<= (len data) 64))
+      (for j 0 64
+        (body
+          (when (== j (len data))
+            (body
+              (return unit)))
+          (assert (== (at m.inbox (+ j 3)) (at data j)))))
+
+      (return unit)))
+
+  (fn next-seed (params (seed u64)) u64
+    (bounds (stack 24) (steps 7))
+
+    (body
+      (return (+ (* seed 6364136223846793005) 1442695040888963407))))
+
+  (fn deliver (params (m (ref Multiplexer)) (frame (slice u8)) (seed u64)) unit
+    (uses (write m) (read frame))
+    (bounds (stack 544) (steps 1911796))
+
+    (body
+      (var pos u64 0)
+      (var entropy u64 seed)
+      (for j 0 67
+        (body
+          (let left (- (len frame) pos))
+          (let step (+ 1 (% (>> entropy 32) 67)))
+          (let n (select (< step left) step left))
+          (let r (mux-step m (window frame pos n)))
+          (assert (== r.used n))
+          (set! pos (+ pos n))
+          (when (== pos (len frame))
+            (body
+              (assert (== r.status MuxStatus.Accepted))
+              (assert (== r.kind (at frame 0)))
+              (assert (== r.id (at frame 1)))
+              (assert (== r.value (at frame 2)))
+              (assert (== m.buffered 0))
+              (return unit)))
+          (assert (== r.status MuxStatus.NeedInput))
+          (assert (== m.buffered pos))
+          (when (!= seed 0)
+            (body
+              (set! entropy (next-seed entropy))))))
+
+      (assert false)
+      (return unit)))
+
+  (fn send
+    (params
+      (a (ref Multiplexer))
+      (b (ref Multiplexer))
+      (kind u8)
+      (id u8)
+      (value u8)
+      (seed u64)) unit
+    (uses (write a b))
+    (bounds (stack 848) (steps 1916436))
+
+    (body
+      (var buf (array u8 64))
+      (var wire (array u8 69))
+      (call pattern buf seed)
+      (var n u64 0)
+      (when (== kind Data)
+        (body
+          (set! n value)))
+      (let width (+ n 3))
+      (put wire 0 91)
+      (put wire (+ 1 width) 47)
+      (let frame (window wire 1 width))
+      (let src (window buf 0 n))
+      (let r (mux-send a kind id value src frame))
+      (assert (== r.status MuxStatus.Accepted))
+      (assert (== r.used width))
+      (assert (== (at wire 0) 91))
+      (assert (== (at wire (+ 1 width)) 47))
+      (assert (== (at frame 0) kind))
+      (assert (== (at frame 1) id))
+      (assert (== (at frame 2) value))
+      (call deliver b frame seed)
+      (call payload b src)
+      (return unit)))
+
+  (fn refuse
+    (params (m (ref Multiplexer)) (kind u8) (id u8) (value u8) (expected MuxStatus))
+    unit
+    (uses (write m))
+    (bounds (stack 688) (steps 2924))
+
+    (body
+      (var out (array u8 67))
+      (var data (array u8 64))
+      (var n u64 0)
+      (when (== kind Data)
+        (body
+          (set! n value)))
+      (let w (mux-send m kind id value (window data 0 n) out))
+      (assert (== w.status expected))
+      (assert (== w.used 0))
+      (for i 0 67
+        (body
+          (assert (== (at out i) 0))))
+
+      (return unit)))
+
+  (meta replay
+    "The reference model counts payload bytes still awaiting credit in each direction, not available bytes. Recheck every stream after every delivery. The same schedule runs with random cuts and one-byte trickle.")
+
+  (fn transfer
+    (params
+      (a (ref Multiplexer))
+      (b (ref Multiplexer))
+      (used (mut-slice u8))
+      (index u64)
+      (random u64)
+      (cuts u64)) bool
+    (uses (write a b used))
+    (bounds (stack 944) (steps 3835894))
+
+    (body
+      (let id (u8 (+ 1 (& index 15))))
+      (let n (+ 1 (& (>> random 16) 63)))
+      (let pending (u64 (at used index)))
+      (when (and (> pending 0) (or (== pending 64) (== (& random 3) 0)))
+        (body
+          (let grant (select (< n pending) n pending))
+          (call send b a WindowUpdate id (u8 grant) cuts)
+          (put used index (- pending grant))
+          (return false)))
+      (when (> (+ pending n) 64)
+        (body
+          (call refuse a Data id (u8 n) MuxStatus.Blocked)
+          (return true)))
+      (call send a b Data id (u8 n) cuts)
+      (put used index (+ pending n))
+      (return false)))
+
+  (fn phase (params (m (ref Multiplexer)) (id u8) (expected MuxPhase)) unit
+    (uses (read m))
+    (bounds (stack 168) (steps 53))
+
+    (body
+      (let s (mux-stream m id))
+      (assert (== s.phase expected))
+      (return unit)))
+
+  (meta teardown
+    "Visit every live ID in permuted order. Mix resets and FINs from either side with randomized cuts and release any outstanding credit on the still-open half before sending a final reply.")
+
+  (fn finish-stream
+    (params (a (ref Multiplexer)) (b (ref Multiplexer)) (id u8) (reset bool) (cuts u64))
+    unit
+    (uses (write a b))
+    (bounds (stack 960) (steps 9588492))
+
+    (body
+      (when reset
+        (body
+          (call send a b Rst id 0 cuts)
+          (call phase a id MuxPhase.Reset)
+          (call phase b id MuxPhase.Reset)
+          (call refuse b Syn id 0 MuxStatus.Rejected)
+          (return unit)))
+      (call send a b Fin id 0 cuts)
+      (call phase a id MuxPhase.HalfClosedLocal)
+      (call phase b id MuxPhase.HalfClosedRemote)
+      (call refuse a Data id 1 MuxStatus.Rejected)
+      (let s (mux-stream a id))
+      (when (< s.rx 64)
+        (body
+          (call send a b WindowUpdate id (u8 (- 64 s.rx)) cuts)))
+      (call send b a Data id 64 cuts)
+      (call send b a Fin id 0 cuts)
+      (call phase a id MuxPhase.Closed)
+      (call phase b id MuxPhase.Closed)
+      (return unit)))
+
+  (fn replay (params (trickle bool)) u64
+    (bounds (stack 1584) (steps 31801064591))
+
+    (body
+      (var client Multiplexer)
+      (var server Multiplexer)
+      (let a (ref client))
+      (let b (ref server))
+      (call mux-init a true)
+      (call mux-init b false)
+      (var used (array u8 32))
+      (for i 1 17
+        (body
+          (if (== (& i 1) 1)
+            (body
+              (call send a b Syn (u8 i) 0 0))
+            (body
+              (call send b a Syn (u8 i) 0 0)))))
+
+      (var random u64 20261225)
+      (var stalls u64 0)
+      (for turn 0 4096
+        (body
+          (set! random (next-seed random))
+          (let index (& (>> random 32) 31))
+          (let cuts (select trickle (u64 0) random))
+          (var stalled bool false)
+          (if (< index 16)
+            (body
+              (set! stalled (transfer a b used index random cuts)))
+            (body
+              (set! stalled (transfer b a used index random cuts))))
+          (set! stalls (+ stalls (u64 stalled)))
+          (for j 0 16
+            (body
+              (let id (u8 (+ j 1)))
+              (let left (mux-stream a id))
+              (let right (mux-stream b id))
+              (assert (== left.phase MuxPhase.Open))
+              (assert (== right.phase MuxPhase.Open))
+              (assert (== left.tx right.rx))
+              (assert (== right.tx left.rx))
+              (assert (== (+ left.tx (at used j)) 64))
+              (assert (== (+ right.tx (at used (+ 16 j))) 64))))))
+
+      (for i 0 16
+        (body
+          (set! random (next-seed random))
+          (let id (u8 (+ 1 (& (+ 9 (* 7 i)) 15))))
+          (let cuts (select trickle (u64 0) random))
+          (let reset (== (& i 1) 0))
+          (if (== (& (>> random 32) 1) 0)
+            (body
+              (call finish-stream a b id reset cuts))
+            (body
+              (call finish-stream b a id reset cuts)))))
+
+      (assert (> stalls 0))
+      (assert (< stalls 4096))
+      (return stalls)))
+
+  (meta splits
+    "Every DATA length and cut, including a zero-length first chunk. Supply the preceding SYN and following PING together with other frames to check exact consumption without help from the encoder.")
+
+  (fn splits (params) unit
+    (bounds (stack 1024) (steps 496293488))
+
+    (body
+      (var receiver Multiplexer)
+      (let m (ref receiver))
+      (var wire (array u8 73))
+      (put wire 0 1)
+      (put wire 1 1)
+      (put wire 2 0)
+      (put wire 3 2)
+      (put wire 4 1)
+      (var cases u64 0)
+      (for n 1 65
+        (body
+          (put wire 5 n)
+          (call pattern (window wire 6 64) n)
+          (put wire (+ 6 n) 6)
+          (put wire (+ 7 n) 0)
+          (put wire (+ 8 n) 255)
+          (for cut 0 67
+            (body
+              (when (< cut (+ n 3))
+                (body
+                  (call mux-init m false)
+                  (let opened (mux-step m wire))
+                  (assert (== opened.status MuxStatus.Accepted))
+                  (assert (== opened.used 3))
+                  (let part (mux-step m (window wire 3 cut)))
+                  (assert (== part.status MuxStatus.NeedInput))
+                  (assert (== part.used cut))
+                  (assert (== m.buffered cut))
+                  (let prior (mux-stream m 1))
+                  (assert (== prior.rx 64))
+                  (let left (- (+ n 3) cut))
+                  (let data (mux-step m (window wire (+ 3 cut) (+ left 3))))
+                  (assert (== data.status MuxStatus.Accepted))
+                  (assert (== data.used left))
+                  (assert (== data.kind Data))
+                  (assert (== data.id 1))
+                  (assert (== data.value n))
+                  (call payload m (window wire 6 n))
+                  (let after (mux-stream m 1))
+                  (assert (== after.rx (- 64 n)))
+                  (let ping (mux-step m (window wire (+ 6 n) 3)))
+                  (assert (== ping.status MuxStatus.Accepted))
+                  (assert (== ping.kind Ping))
+                  (assert (== ping.value 255))
+                  (assert (== ping.used 3))
+                  (set! cases (+ cases 1))))))))
+
+      (assert (== cases 2272))
+      (return unit)))
+
+  (fn lifecycle (params) unit
+    (bounds (stack 1528) (steps 27017508))
+
+    (body
+      (var client Multiplexer)
+      (var server Multiplexer)
+      (let a (ref client))
+      (let b (ref server))
+      (call mux-init a true)
+      (call mux-init b false)
+      (call phase a 1 MuxPhase.Idle)
+      (call refuse a Syn 2 0 MuxStatus.Rejected)
+      (call refuse a Syn 17 0 MuxStatus.Rejected)
+      (call refuse a Data 1 3 MuxStatus.Rejected)
+      (call send a b Syn 1 0 0)
+      (call send b a Syn 2 0 0)
+      (call refuse a Syn 1 0 MuxStatus.Rejected)
+      (var buf (array u8 64))
+      (var dst (array u8 67))
+      (let wrong (mux-send a Data 1 1 buf dst))
+      (assert (== wrong.status MuxStatus.Rejected))
+      (for space 0 67
+        (body
+          (let partial (mux-send a Data 1 64 buf (window dst 0 space)))
+          (assert (== partial.used 0))
+          (assert (== partial.status MuxStatus.NoSpace))
+          (let s (mux-stream a 1))
+          (assert (== s.tx 64))))
+
+      (for i 0 67
+        (body
+          (assert (== (at dst i) 0))))
+
+      (call send a b Data 1 64 0)
+      (call refuse a Data 1 1 MuxStatus.Blocked)
+      (call send a b Data 2 64 0)
+      (call send b a WindowUpdate 1 63 0)
+      (call refuse b WindowUpdate 1 2 MuxStatus.Rejected)
+      (call refuse a Data 1 64 MuxStatus.Blocked)
+      (call send b a WindowUpdate 1 1 0)
+      (call send a b Data 1 64 0)
+      (call send a b Fin 1 0 0)
+      (call phase a 1 MuxPhase.HalfClosedLocal)
+      (call phase b 1 MuxPhase.HalfClosedRemote)
+      (call refuse a Data 1 1 MuxStatus.Rejected)
+      (call refuse a Fin 1 0 MuxStatus.Rejected)
+      (call send b a Data 1 48 0)
+      (call send a b WindowUpdate 1 48 0)
+      (call send b a Fin 1 0 0)
+      (call phase a 1 MuxPhase.Closed)
+      (call phase b 1 MuxPhase.Closed)
+      (call refuse a Syn 1 0 MuxStatus.Rejected)
+      (call send b a Rst 2 0 0)
+      (call phase a 2 MuxPhase.Reset)
+      (call phase b 2 MuxPhase.Reset)
+      (call refuse b Data 2 1 MuxStatus.Rejected)
+      (call refuse a Fin 2 0 MuxStatus.Rejected)
+      (call send a b Ping 0 197 0)
+      (call send b a Pong 0 197 0)
+      (return unit)))
+
+  (fn malformed (params (kind u8) (id u8) (value u8) (spend bool)) unit
+    (bounds (stack 1496) (steps 3921882))
+
+    (body
+      (var client Multiplexer)
+      (var server Multiplexer)
+      (let a (ref client))
+      (let b (ref server))
+      (call mux-init a true)
+      (call mux-init b false)
+      (call send a b Syn 1 0 0)
+      (when spend
+        (body
+          (call send a b Data 1 61 0)))
+      (let old-stream (mux-stream b 1))
+      (var bad (array u8 70))
+      (put bad 0 kind)
+      (put bad 1 id)
+      (put bad 2 value)
+      (let prefix (mux-step b (window bad 0 2)))
+      (assert (== prefix.status MuxStatus.NeedInput))
+      (let err (mux-step b (window bad 2 68)))
+      (assert (== err.status MuxStatus.Failed))
+      (assert (== err.used 1))
+      (assert b.failed)
+      (let now (mux-stream b 1))
+      (assert (== now.tx old-stream.tx))
+      (assert (== now.rx old-stream.rx))
+      (assert (== now.phase old-stream.phase))
+      (let again (mux-step b bad))
+      (assert (== again.status MuxStatus.Failed))
+      (assert (== again.used 0))
+      (call refuse b Ping 0 1 MuxStatus.Failed)
+      (return unit)))
+
+  (fn faults (params) unit
+    (bounds (stack 1544) (steps 70593987))
+
+    (body
+      (call malformed 0 1 0 false)
+      (call malformed 255 1 0 false)
+      (call malformed Syn 1 0 false)
+      (call malformed Syn 2 0 false)
+      (call malformed Syn 3 1 false)
+      (call malformed Syn 17 0 false)
+      (call malformed Data 0 1 false)
+      (call malformed Data 3 1 false)
+      (call malformed Data 1 0 false)
+      (call malformed Data 1 65 false)
+      (call malformed Data 1 255 false)
+      (call malformed Data 1 4 true)
+      (call malformed WindowUpdate 1 1 false)
+      (call malformed WindowUpdate 1 0 false)
+      (call malformed Fin 1 1 false)
+      (call malformed Rst 1 1 false)
+      (call malformed Ping 1 0 false)
+      (call malformed Pong 255 1 false)
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 1616) (steps 64196034180))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call splits)
+      (call lifecycle)
+      (call faults)
+      (assert (== (replay true) (replay false)))
+      (return 0))))
