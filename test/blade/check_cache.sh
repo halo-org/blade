@@ -152,11 +152,12 @@ done
 # BIF1: mode, import count, first dependency digest, framed syntax tree.
 for offset in 18 19 20 52; do mutate "$api" 8 flip "$offset"; done
 mutate "$api" 8 seal 20
-# BPROOF01: source key, interface binding, word count and first rule.
-for offset in 8 40 72 80; do mutate "$proof" 8 flip "$offset"; done
+# BPROOF02: source key, interface binding, u16 word count and first rule.
+for offset in 8 40 72 73 74; do mutate "$proof" 8 flip "$offset"; done
 mutate "$proof" 8 seal 40
 mutate "$proof" 6 seal 72
-mutate "$proof" 6 seal 80
+mutate "$proof" 6 seal 73
+mutate "$proof" 6 seal 74
 parity 42 hit hit hit hit
 # A mismatching but validly sealed source key is a miss, not a hit.
 "$edit" copy <"$proof" >"$d/good"
