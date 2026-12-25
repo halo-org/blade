@@ -1,0 +1,280 @@
+(module ARM64
+  (export arm64)
+  (import Lex Parse X64)
+  (meta input
+    "(module Name (export) (import) (meta arm64 (instruction ...) ... [(bytes u8...)|(words u32-as-u64...)]))")
+  (meta fields
+    "Rows: base word, four operand slots, mnemonic. d/n/m registers; k halfword; h shift; q/c conditions; i/x/y immediate scaled 1/8/16. a/b/j are word indices for ADR/B/B.cond; 32768 tokens fit signed 19-bit deltas.")
+  (const A64
+    (slice u8)
+    "d2800000dkh.movz f2800000dkh.movk 8b000000dnm.add cb000000dnm.sub ab000000dnm.adds eb000000dnm.subs 9b007c00dnm.mul 9ac00800dnm.udiv 9ac00c00dnm.sdiv 8a000000dnm.band aa000000dnm.orr ca000000dnm.eor 9ac02000dnm.lsl 9ac02400dnm.lsr 9ac02800dnm.asr eb00001fnm..cmp 9a800000dnmqcsel 91000000dni.addi d1000000dni.subi b1000000dni.addsi f1000000dni.subsi f100001fni..cmpi 10000000da..adr f9400000dnx.ldr f9000000dnx.str 39400000dni.ldrb 39000000dni.strb 14000000b...b 54000000cj..bcond 94000000b...bl d65f0000n...ret d4000001....svc 4ea08400dnm.vadd4s 6ea08400dnm.vsub4s 4ea09c00dnm.vmul4s 4e201c00dnm.vand16b 4ea01c00dnm.vorr16b 6e201c00dnm.veor16b 3dc00000dny.ldrq 3d800000dny.strq ")
+  (const Bad64 u64 4294967296)
+  (fn a64-name (params (src (slice u8)) (node Node)) (slice u8)
+    (uses (read src))
+    (bounds (stack 56) (heap 0) (steps 128))
+    (body
+      (return (window src (field node start) (field node size)))))
+  (fn a64-equal (params (lhs (slice u8)) (rhs (slice u8))) bool
+    (uses (read lhs rhs))
+    (bounds (stack 56) (heap 0) (steps 2048))
+    (body
+      (when (!= (len lhs) (len rhs))
+        (body
+          (return false)))
+      (for i 0 (len lhs)
+        (invariant (<= i (len lhs)))
+        (body
+          (when (!= (at lhs i) (at rhs i))
+            (body
+              (return false)))))
+      (return true)))
+  (fn a64-row (params (name (slice u8)) (table (slice u8))) u64
+    (uses (read name table))
+    (bounds (stack 136) (heap 0) (steps 2097152))
+    (body
+      (var base u64 0)
+      (for i 0 (len table)
+        (invariant (<= base i))
+        (body
+          (when (== (at table i) 32)
+            (body
+              (let start (+ base 12))
+              (when (a64-equal name (window table start (- i start)))
+                (body
+                  (return base)))
+              (set! base (+ i 1))))))
+      (return Bad64)))
+  (fn a64-uint (params (s (slice u8)) (base u64)) u64
+    (uses (read s))
+    (bounds (stack 88) (heap 0) (steps 2048))
+    (body
+      (when (> (len s) 10)
+        (body
+          (return Bad64)))
+      (var radix u64 base)
+      (var first u64 0)
+      (when (> (len s) 2)
+        (body
+          (when (== (at s 1) 120)
+            (body
+              (set! first 2)
+              (set! radix 16)))))
+      (var value u64 0)
+      (for i first (len s)
+        (invariant (<= value 4294967295))
+        (body
+          (let c (u64 (at s i)))
+          (var digit u64 (- c 48))
+          (when (> c 57)
+            (body
+              (set! digit (- (| c 32) 87))))
+          (set! value (+ (* value radix) digit))
+          (when (>= value Bad64)
+            (body
+              (return Bad64)))))
+      (return value)))
+  (fn a64-field (params (slot u8) (x u64) (pc u64) (count u64)) u64
+    (uses)
+    (bounds (stack 40) (heap 0) (steps 1024))
+    (body
+      (when (< x 32)
+        (body
+          (when (== slot 100)
+            (body
+              (return x)))
+          (when (== slot 110)
+            (body
+              (return (<< x 5))))
+          (when (== slot 109)
+            (body
+              (return (<< x 16))))))
+      (when (< x 16)
+        (body
+          (when (== slot 99)
+            (body
+              (return x)))
+          (when (== slot 113)
+            (body
+              (return (<< x 12))))))
+      (when (and (== slot 107) (< x 65536))
+        (body
+          (return (<< x 5))))
+      (when (and (== slot 104) (and (< x 64) (== (% x 16) 0)))
+        (body
+          (return (<< (/ x 16) 21))))
+      (var scale u64 0)
+      (when (== slot 105)
+        (body
+          (set! scale 1)))
+      (when (== slot 120)
+        (body
+          (set! scale 8)))
+      (when (== slot 121)
+        (body
+          (set! scale 16)))
+      (when (!= scale 0)
+        (body
+          (when (or (!= (% x scale) 0) (>= (/ x scale) 4096))
+            (body
+              (return Bad64)))
+          (return (<< (/ x scale) 10))))
+      (when (<= x count)
+        (body
+          (let delta (- (+ 67108864 x) pc))
+          (when (== slot 97)
+            (body
+              (return (<< (& delta 524287) 5))))
+          (when (< x count)
+            (body
+              (when (== slot 98)
+                (body
+                  (return (& delta 67108863))))
+              (when (== slot 106)
+                (body
+                  (return (<< (& delta 524287) 5))))))))
+      (return Bad64)))
+  (fn a64-word
+    (params (src (slice u8)) (nodes (slice Node)) (i u64) (pc u64) (count u64)) u64
+    (uses (read src nodes))
+    (bounds (stack 344) (heap 0) (steps 4194304))
+    (body
+      (let node (at nodes i))
+      (let table A64)
+      (let row (a64-row (a64-name src node) table))
+      (when (== row Bad64)
+        (body
+          (return Bad64)))
+      (var bits u64 (a64-uint (window table row 8) 16))
+      (var j u64 (+ i 1))
+      (for k 0 4
+        (invariant (<= j (field node end)))
+        (body
+          (let slot (at table (+ (+ row 8) k)))
+          (when (!= slot 46)
+            (body
+              (when (>= j (field node end))
+                (body
+                  (return Bad64)))
+              (let arg (at nodes j))
+              (when (!= (field arg kind) TokInteger)
+                (body
+                  (return Bad64)))
+              (let x (a64-uint (a64-name src arg) 10))
+              (let mask (a64-field slot x pc count))
+              (when (== mask Bad64)
+                (body
+                  (return Bad64)))
+              (set! bits (| bits mask))
+              (set! j (+ j 1))))))
+      (when (!= j (field node end))
+        (body
+          (return Bad64)))
+      (return bits)))
+  (fn a64-header (params (o (ref Buffer))) unit
+    (uses (write o))
+    (bounds (stack 128) (heap 0) (steps 16384))
+    (body
+      (call le o 0x10102464c457f 8)
+      (call le o 0 8)
+      (call le o 0x100b70002 8)
+      (call le o 0x400078 8)
+      (call le o 64 8)
+      (call le o 0 8)
+      (call le o 0x0038004000000000 8)
+      (call le o 1 8)
+      (call le o 0x500000001 8)
+      (call le o 0 8)
+      (call le o 0x400000 8)
+      (call le o 0x400000 8)
+      (call le o 0 8)
+      (call le o 0 8)
+      (call le o 65536 8)
+      (return unit)))
+  (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
+    (uses (read src) (write work o))
+    (bounds (stack 2752) (heap 0) (steps 2199023255552))
+    (spec
+      (requires (disjoint src work o) (<= (len src) 1048576))
+      (ensures
+        (implies result (aarch64-rx-image src o))
+        (<= (field o used) (len (field o data)))))
+    (body
+      (set! (field o used) 0)
+      (set! (field o error) false)
+      (when (< (len work) 1048576)
+        (body
+          (return false)))
+      (let tokens (view-as Token (window work 0 393216)))
+      (let nodes (view-as Node (window work 393216 655360)))
+      (let t (lex src tokens))
+      (when (== t 0)
+        (body
+          (return false)))
+      (let n (parse (window tokens 0 t) nodes))
+      (when (<= n 6)
+        (body
+          (return false)))
+      (when (or (!= (field (at nodes 2) end) 3) (!= (field (at nodes 3) end) 4))
+        (body
+          (return false)))
+      (when
+        (or
+          (!= (field (at nodes 4) end) n)
+          (not (a64-equal (a64-name src (at nodes 4)) "meta")))
+        (body
+          (return false)))
+      (when (not (a64-equal (a64-name src (at nodes 5)) "arm64"))
+        (body
+          (return false)))
+      (var pos u64 6)
+      (var count u64 0)
+      (var width u64 0)
+      (while (< pos n)
+        (decreases (- n pos))
+        (body
+          (let node (at nodes pos))
+          (when (or (!= width 0) (!= (field node kind) TokHead))
+            (body
+              (return false)))
+          (let name (a64-name src node))
+          (when (a64-equal name "bytes")
+            (body
+              (set! width 1)))
+          (when (a64-equal name "words")
+            (body
+              (set! width 8)))
+          (when (== width 0)
+            (body
+              (set! count (+ count 1))))
+          (set! pos (field node end))))
+      (when (== count 0)
+        (body
+          (return false)))
+      (call a64-header o)
+      (set! pos 6)
+      (for pc 0 count
+        (invariant (<= pos n))
+        (body
+          (let bits (a64-word src nodes pos pc count))
+          (when (>= bits Bad64)
+            (body
+              (return false)))
+          (call le o bits 4)
+          (set! pos (field (at nodes pos) end))))
+      (when (!= width 0)
+        (body
+          (for j (+ pos 1) n
+            (invariant (<= j n))
+            (body
+              (let item (at nodes j))
+              (when (!= (field item kind) TokInteger)
+                (body
+                  (return false)))
+              (let value (a64-uint (a64-name src item) 10))
+              (when (or (>= value Bad64) (and (== width 1) (> value 255)))
+                (body
+                  (return false)))
+              (call le o value width)))))
+      (call patch o 96 (field o used) 8)
+      (call patch o 104 (field o used) 8)
+      (return (not (field o error))))))
