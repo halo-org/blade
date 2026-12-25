@@ -221,8 +221,9 @@ are errors. Expansion shares the 262,143 usable nodes and 4,096
 declaration slots with the input. Boot and other backends reject these
 forms.
 
-Type arguments are unsigned integers or records of primitive scalars.
-Operations take those values or booleans by value and can also return
+Function type arguments are unsigned integers or records whose fields
+are primitive scalars or fixed arrays of primitive scalars. Operations
+take those values or booleans by value and can also return
 `unit`. Their signatures must match exactly. The read-only check follows
 calls and rejects effects other than `read`, mutation, references and
 unknown primitives. A `ct` instance requires `ct` operations.
@@ -240,6 +241,42 @@ ring, a bounded recursive sort and lower-bound search for `u32`, `u64`
 and `Item`. [The test](../test/blade/check_generics_fn.sh) formats the
 corresponding concrete functions, compares line counts and requires
 byte-identical Dev and Release images in each generic/concrete pair.
+
+#### Generic records and enums
+
+Name each concrete type before using it. A template has no layout or
+runtime value. An instance is a nominal declaration, not an alias for
+another instance with the same arguments.
+
+```lisp
+(struct Pair (generic L R) (left L) (right R))
+(enum Option (generic T) u8 (None 0) (Some 1 T))
+(instance Frame Pair u16 u64)
+(instance Event Option Frame)
+```
+
+Construct a value with `(Event.Some (Frame 7 42))`. Use `Event.Some` and
+`Event.None` in `case`, `is` and `payload` as well. Qualifying variants with
+the instance name lets several versions of `Option` coexist. An enum
+template must have at least one payload variant. Type arguments are
+scalar types or named records. There are no implicit instantiations or
+operation arguments on data templates.
+
+Generic records omit the layout and offsets. Direct aligns each field
+in declaration order, then rounds the total size up to the largest
+field alignment. Arrays inherit element alignment and slices align to
+eight bytes. `Frame` has offsets 0 and 8, size 16 and alignment 8. Use
+`audit --status` to inspect the generated declarations and enum sizes.
+Forward references between instances are valid. Inline cycles, fields
+outside the payload layout subset and records over 65,536 bytes fail.
+Generated tokens, including offsets and qualified names, share the
+ordinary node and source limits.
+
+The [ring fixture](../test/blade/generic_types_run.blade) passes both a
+concrete record and an element type to a generic function. Instances
+keep their `inv` clauses. As with written layouts, `--invariants` and
+`--nonfunc` check writes and reject invariant-bearing enum payloads.
+Boot rejects data templates even when no instance is requested.
 
 #### Payload enums
 

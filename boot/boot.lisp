@@ -77,7 +77,7 @@
   (if (assq (second m) modules) (fail "duplicate module" (second m)) nil)
   (let ((names nil))
     (each (lambda (d)
-      (if (if (= (car d) 'fn) (= (car (third d)) 'generic) (= (car d) 'instance))
+      (if (if (member (car d) '(fn struct enum)) (= (head (third d)) 'generic) (= (car d) 'instance))
         (fail "generic declarations require Direct" (second d)) nil)
       (if (member (car d) '(fn const struct enum type))
         (let ((key (second d)) (item (cons m d)))

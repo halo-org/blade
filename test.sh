@@ -58,6 +58,7 @@ run 'native dev/release' 'checks controls' ./test_native.sh build
 run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
 run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
 run 'generic functions' 'generic_image_comparisons generic_controls' ./test/blade/check_generics_fn.sh build
+run 'generic data types' 'datatype_comparisons datatype_controls' ./test/blade/check_generic_types.sh build
 run 'conditional compilation' 'manifest_checks manifest_controls' ./test/conditional/check.sh build
 run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
 run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
