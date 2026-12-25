@@ -1,0 +1,299 @@
+# asm0_a for x86-64 Linux. Feed to hex0 on stdin. Addresses are hex.
+# Each #= annotation replaces the preceding hex field (or defines a label)
+# for a second, symbolic build by asm0 itself. test.sh compares both images.
+
+# Raw pairs: 31c0 0f05. Strings: "text" (verbatim bytes, use 22 for quote).
+# Names and integers end at whitespace, # or semicolon. Both comment markers end at LF.
+# :name defines the current offset. References: %name rel32, <name rel8,
+# &name addr64 (base 400000), ^name file offset64. $hex dword, @hex qword.
+# Relatives count from the end of the field. Words are little endian.
+# Status: 1 malformed or >=4 MiB input, 2 missing symbol, 3 duplicate,
+# 4 rel8 out of range, 5 I/O error. Validate both passes before writing.
+
+# ELF64 executable. Two segments keep writable memory non-executable.
+7f454c46 02010100 0000000000000000 #=@0             # ELF64 LSB, current version, SYSV
+0200 3e00 01000000       # ET_EXEC, x86-64, version
+b000400000000000         #=&start         # entry
+4000000000000000         #=^phdr          # program header offset
+0000000000000000 00000000 # no sections or processor flags
+4000 3800 0200 0000 0000 0000 # sizes, two program headers, no sections
+#=:phdr
+01000000 05000000        # LOAD RX
+0000000000000000         #=@0             # file offset
+0000400000000000         #=@400000        # virtual address
+0000000000000000         #=@0             # physical address unused
+aa02000000000000         #=^end           # file size
+aa02000000000000         #=^end           # memory size
+0010000000000000         #=@1000          # page alignment
+01000000 06000000        # LOAD RW, initially all zero
+0000000000000000         #=@0             # file offset
+0000800000000000         #=@800000        # virtual address
+0000000000000000         #=@0             # physical address unused
+0000000000000000         #=@0             # file size
+0000800200000000         #=@2800000       # memory size: 40 MiB
+0010000000000000         #=@1000          # page alignment
+
+# [800000, c00000) input: leave a zero sentinel after the last byte.
+# [c00000,1800000) output: @0 emits 8 bytes for 3 input bytes.
+# [1800000,1840000) hash buckets. Remaining 24 MiB less buckets hold
+# 16-byte nodes. Minimum definition is :x plus a delimiter (possibly EOF).
+#=:start
+be 00008000              #=$800000        # mov esi,800000
+31ff                     # xor edi,edi (stdin)
+#=:read
+ba 0000c000              #=$c00000        # mov edx,c00000
+29f2                     # sub edx,esi
+74 4b                    #=<bad           # jz bad (full)
+31c0                     # xor eax,eax (read)
+0f05                     # syscall
+83f8fc                   # cmp eax,-EINTR
+74 ee                    #=<read          # je read
+85c0                     # test eax,eax
+78 42                    #=<io            # js io
+74 21                    #=<ready         # jz ready
+01c6                     # add esi,eax
+eb e4                    #=<read          # jmp read
+
+# Decode a single nibble in AL. Reject everything outside 0-9 A-F a-f.
+#=:hex
+2c30                     # sub al,'0'
+3c09                     # cmp al,9
+76 0a                    #=<ret           # jbe ret
+0c20                     # or al,20 (fold case)
+2c31                     # sub al,'a'-'0'
+3c05                     # cmp al,5
+77 2a                    #=<bad           # ja bad
+040a                     # add al,10 (decimal)
+#=:ret
+c3                       # ret
+
+# Token reader: CF or ZF set at delimiter.
+#=:token
+ac                       # lodsb
+3c23                     # cmp al,'#'
+74 fa                    #=<ret           # je ret
+3c3b                     # cmp al,semicolon
+74 f6                    #=<ret           # je ret
+3c20                     # cmp al,space
+c3                       # ret
+#=:ready
+4189f0                   # mov r8d,esi (sentinel)
+41b9 00008401            #=$1840000       # mov r9d,1840000 (next node)
+4189fa                   # mov r10d,edi (pass 0 binds, pass 1 emits)
+#=:pass
+be 00008000              #=$800000        # mov esi,800000
+bf 0000c000              #=$c00000        # mov edi,c00000
+e9 87000000              #=%next          # jmp next
+#=:bad
+6a01                     # push 1 (syntax or input limit)
+eb 02                    #=<die           # jmp die
+#=:io
+6a05                     # push 5 (I/O)
+#=:die
+5f                       # pop rdi
+#=:exit
+6a3c                     # push 60 (exit)
+58                       # pop rax
+0f05                     # syscall
+
+# No output until the second pass has succeeded. Retry short writes.
+#=:finish
+4439c6                   # cmp esi,r8d
+76 ef                    #=<bad           # jbe bad (embedded NUL outside string)
+4180f201                 # xor r10b,1
+75 da                    #=<pass          # jnz pass
+be 0000c000              #=$c00000        # mov esi,c00000
+29f7                     # sub edi,esi
+87d7                     # xchg edi,edx
+74 16                    #=<ok            # jz ok
+6a01                     # push 1 (stdout)
+5f                       # pop rdi
+#=:write
+89f8                     # mov eax,edi (write)
+0f05                     # syscall
+83f8fc                   # cmp eax,-EINTR
+74 f7                    #=<write         # je write
+85c0                     # test eax,eax
+7e d2                    #=<io            # jle io
+01c6                     # add esi,eax
+29c2                     # sub edx,eax
+75 ed                    #=<write         # jnz write
+#=:ok
+89d7                     # mov edi,edx (zero)
+eb cb                    #=<exit          # jmp exit
+#=:string
+4439c6                   # cmp esi,r8d
+73 bf                    #=<bad           # jae bad (unterminated)
+ac                       # lodsb
+3c22                     # cmp al,quote
+74 41                    #=<next          # je next
+aa                       # stosb
+eb f3                    #=<string        # jmp string
+#=:number
+31d2                     # xor edx,edx
+6a08                     # push 8
+59                       # pop rcx
+3c24                     # cmp al,'$'
+74 02                    #=<first         # je first
+01c9                     # add ecx,ecx
+#=:first
+31c0                     # xor eax,eax
+ac                       # lodsb
+#=:digit
+e8 6cffffff              #=%hex           # call hex
+48c1e204                 # shl rdx,4
+4809c2                   # or rdx,rax
+e8 71ffffff              #=%token         # call token
+76 04                    #=<literal       # jbe literal
+e2 eb                    #=<digit         # loop digit
+eb 92                    #=<bad           # jmp bad (too many digits)
+#=:literal
+ffce                     # dec esi
+4892                     # xchg rax,rdx
+80fb24                   # cmp bl,'$'
+74 04                    #=<emit          # je emit
+48ab                     # stosq
+eb 0c                    #=<next          # jmp next
+#=:emit
+ab                       # stosd
+eb 09                    #=<next          # jmp next
+#=:comment
+ac                       # lodsb
+84c0                     # test al,al
+74 89                    #=<finish        # jz finish
+3c0a                     # cmp al,LF
+75 f7                    #=<comment       # jne comment
+#=:next
+ac                       # lodsb
+84c0                     # test al,al
+74 80                    #=<finish        # jz finish
+3c20                     # cmp al,space
+76 f7                    #=<next          # jbe next
+3c23                     # cmp al,'#'
+74 ea                    #=<comment       # je comment
+3c3b                     # cmp al,semicolon
+74 e6                    #=<comment       # je comment
+3c22                     # cmp al,quote
+74 a0                    #=<string        # je string
+88c3                     # mov bl,al
+3c24                     # cmp al,'$'
+74 a7                    #=<number        # je number
+3c40                     # cmp al,'@'
+74 a3                    #=<number        # je number
+3c3a                     # cmp al,':'
+74 25                    #=<symbol        # je symbol
+3c25                     # cmp al,'%'
+74 21                    #=<symbol        # je symbol
+3c3c                     # cmp al,'<'
+74 1d                    #=<symbol        # je symbol
+3c26                     # cmp al,'&'
+74 19                    #=<symbol        # je symbol
+3c5e                     # cmp al,'^'
+74 15                    #=<symbol        # je symbol
+e8 09ffffff              #=%hex           # call hex
+88c3                     # mov bl,al
+c0e304                   # shl bl,4
+ac                       # lodsb
+e8 fefeffff              #=%hex           # call hex
+08d8                     # or al,bl
+aa                       # stosb
+eb b8                    #=<next          # jmp next
+
+# Hash selects a chain only. Equal length and all bytes must match.
+#=:symbol
+4189f3                   # mov r11d,esi (start)
+31d2                     # xor edx,edx
+#=:name
+e8 00ffffff              #=%token         # call token
+76 07                    #=<lookup        # jbe lookup
+6bd221                   # imul edx,edx,33 (decimal)
+30c2                     # xor dl,al
+eb f2                    #=<name          # jmp name
+#=:lookup
+ffce                     # dec esi
+4189f4                   # mov r12d,esi
+4529dc                   # sub r12d,r11d (length)
+0f84 10ffffff            #=%bad           # jz bad (empty)
+80fb3a                   # cmp bl,':'
+0f94c0                   # sete al
+4430d0                   # xor al,r10b (need lookup?)
+75 07                    #=<bucket        # jnz bucket
+4585d2                   # test r10d,r10d
+74 58                    #=<reserve       # jz reserve (pass 0 reference)
+eb 49                    #=<again         # jmp again (pass 1 definition)
+#=:bucket
+0fb7d2                   # movzx edx,dx
+8d1495 00008001          #=$1800000       # lea edx,[rdx*4+1800000]
+8b2a                     # mov ebp,[rdx]
+#=:probe
+85ed                     # test ebp,ebp
+74 1c                    #=<missing       # jz missing
+443b6508                 # cmp r12d,[rbp+8]
+75 11                    #=<chain         # jne chain
+56                       # push rsi
+57                       # push rdi
+4489de                   # mov esi,r11d
+8b7d04                   # mov edi,[rbp+4]
+4489e1                   # mov ecx,r12d
+f3a6                     # repe cmpsb
+5f                       # pop rdi
+5e                       # pop rsi
+74 27                    #=<found         # je found
+#=:chain
+8b6d00                   # mov ebp,[rbp]
+eb e0                    #=<probe         # jmp probe
+#=:missing
+80fb3a                   # cmp bl,':'
+75 5d                    #=<undefined     # jne undefined
+8b02                     # mov eax,[rdx]
+418901                   # mov [r9],eax (prior head)
+45895904                 # mov [r9+4],r11d (start)
+45896108                 # mov [r9+8],r12d (length)
+4189790c                 # mov [r9+12],edi (value)
+44890a                   # mov [rdx],r9d
+4183c110                 # add r9d,16 (decimal)
+#=:again
+e9 37ffffff              #=%next          # jmp next
+#=:found
+80fb3a                   # cmp bl,':'
+74 3f                    #=<duplicate     # je duplicate
+8b450c                   # mov eax,[rbp+12]
+#=:reserve
+80fb25                   # cmp bl,'%'
+74 18                    #=<rel           # je rel
+80fb3c                   # cmp bl,'<'
+74 1b                    #=<short         # je short
+2d 0000c000              #=$c00000        # sub eax,c00000 (file offset)
+80fb5e                   # cmp bl,'^'
+74 05                    #=<qword         # je qword
+05 00004000              #=$400000        # add eax,400000 (address)
+#=:qword
+48ab                     # stosq
+eb d6                    #=<again         # jmp again
+#=:rel
+29f8                     # sub eax,edi
+83e804                   # sub eax,4
+ab                       # stosd
+eb ce                    #=<again         # jmp again
+#=:short
+29f8                     # sub eax,edi
+ffc8                     # dec eax
+4585d2                   # test r10d,r10d
+74 07                    #=<byte          # jz byte
+0fbed0                   # movsx edx,al
+39d0                     # cmp eax,edx
+75 0b                    #=<far           # jne far
+#=:byte
+aa                       # stosb
+eb bb                    #=<again         # jmp again
+#=:undefined
+6a02                     # push 2
+eb 06                    #=<report        # jmp report
+#=:duplicate
+6a03                     # push 3
+eb 02                    #=<report        # jmp report
+#=:far
+6a04                     # push 4
+#=:report
+e9 67feffff              #=%die           # jmp die
+#=:end
