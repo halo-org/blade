@@ -1,0 +1,228 @@
+(module StdTest
+  (export main)
+  (import Linux Ct Sha256 Slab Ring Sort)
+  (const MAX u64 0xffffffffffffffff)
+  (const WORDS
+    (array u64 8)
+    (items 0 1 127 255 0x7fffffffffffffff 0x8000000000000000 0xfffffffffffffffe
+      0xffffffffffffffff))
+  (fn linux-io (params (name (slice u8))) unit
+    (uses linux)
+    (bounds (stack 8192) (heap 8193) (steps 100000))
+    (body
+      (var path (array u8 256))
+      (var buf (array u8 32))
+      (assert (< (len name) 256))
+      (for i 0 (len name)
+        (body
+          (put path i (at name i))))
+      (assert (== (payload (openat MAX "x" 0 0) Err) 22))
+      (assert (== (payload (openat MAX "" 0 0) Err) 22))
+      (assert (== (payload (read MAX buf 33) Err) 22))
+      (assert (== (payload (write MAX buf 33) Err) 22))
+      (assert (== (payload (read MAX buf 1) Err) 9))
+      (let cwd (sub64 0 100))
+      (let fd (payload (openat cwd path 193 384) Ok))
+      (let text "blade-io")
+      (assert (== (payload (write fd text (len text)) Ok) (len text)))
+      (assert (== (payload (close fd) Ok) 0))
+      (let rd (payload (openat cwd path 0 0) Ok))
+      (put buf (len text) 255)
+      (assert (== (payload (read rd buf 32) Ok) (len text)))
+      (assert (== (at buf (len text)) 255))
+      (assert (== (ct_eq_bytes text (window buf 0 (len text))) 1))
+      (assert (== (payload (read rd buf 1) Ok) 0))
+      (assert (== (payload (close rd) Ok) 0))
+      (assert (== (payload (mmap 0) Err) 22))
+      (assert (== (payload (munmap 1 1) Err) 22))
+      (for i 0 3
+        (body
+          (let bytes (+ (* i 4096) 1))
+          (let p (payload (mmap bytes) Ok))
+          (assert (and (!= p 0) (== (% p 4096) 0)))
+          (assert (== (payload (munmap p bytes) Ok) 0))))
+      (return unit)))
+  (fn check-message (params (msg (slice u8)) (expected (slice u32))) unit
+    (uses (read msg expected))
+    (bounds (stack 16384) (heap 0) (steps 200000))
+    (body
+      (var out (array u8 32))
+      (call digest msg out)
+      (for i 0 8
+        (body
+          (assert (== (be32 out (* i 4)) (at expected i)))))
+      (return unit)))
+  (fn check-sha (params) unit
+    (uses)
+    (bounds (stack 32768) (heap 0) (steps 1000000))
+    (body
+      (call check-message ""
+        (u32s 0xe3b0c442 0x98fc1c14 0x9afbf4c8 0x996fb924 0x27ae41e4 0x649b934c
+          0xa495991b 0x7852b855))
+      (call check-message "abc"
+        (u32s 0xba7816bf 0x8f01cfea 0x414140de 0x5dae2223 0xb00361a3 0x96177a9c
+          0xb410ff61 0xf20015ad))
+      (call check-message "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        (u32s 0x248d6a61 0xd20638b8 0xe5c02693 0x0c3e6039 0xa33ce459 0x64ff2167
+          0xf6ecedd4 0x19db06c1))
+      (call check-message
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        (u32s 0xcf5b16a7 0x78af8380 0x036ce59e 0x7b049237 0x0b249b11 0xe8f07a51
+          0xafac4503 0x7afee9d1))
+      (return unit)))
+  (fn check-ct (params) unit
+    (uses)
+    (bounds (stack 8192) (heap 0) (steps 1000000))
+    (body
+      (for i 0 8
+        (body
+          (let x (at WORDS i))
+          (for j 0 8
+            (body
+              (let y (at WORDS j))
+              (assert (== (ct_select_u64 1 x y) x))
+              (assert (== (ct_select_u64 0 x y) y))
+              (assert (== (ct_min_u64 x y) (select (< x y) x y)))
+              (assert (== (ct_max_u64 x y) (select (> x y) x y)))))))
+      (var x (array u8 128))
+      (var y (array u8 128))
+      (assert (== (ct_eq_bytes "" "") 1))
+      (for i 0 128
+        (body
+          (put y i 255)
+          (assert (== (ct_eq_bytes x y) 0))
+          (put x i 255)
+          (assert (== (ct_eq_bytes x y) 1))))
+      (return unit)))
+  (fn check-slab (params) unit
+    (uses)
+    (bounds (stack 8192) (heap 0) (steps 10000000))
+    (body
+      (var used (array u64 1))
+      (for round 0 16
+        (body
+          (for i 0 64
+            (body
+              (assert (== (payload (slab_alloc used) Allocated) i))))
+          (assert (is (slab_alloc used) Full))
+          (assert (== (at used 0) MAX))
+          (assert (not (slab_free used 64)))
+          (assert (not (slab_free used MAX)))
+          (for i 0 64
+            (body
+              (let p (& (+ (* i 37) round) 63))
+              (assert (slab_free used p))
+              (assert (not (slab_free used p)))))
+          (assert (== (at used 0) 0))))
+      (return unit)))
+  (fn check-ring (params) unit
+    (uses)
+    (bounds (stack 8192) (heap 0) (steps 10000000))
+    (body
+      (var r (array u64 66))
+      (for head 0 64
+        (body
+          (for size 0 65
+            (body
+              (put r 0 head)
+              (put r 1 size)
+              (put r (+ head 2) head)
+              (assert (== (push r MAX) (< size 64)))
+              (let front (pop r))
+              (assert (== (payload front Value) (select (== size 0) MAX head)))
+              (assert (== (at r 0) (& (+ head 1) 63)))
+              (if (== size 64)
+                (body
+                  (assert (== (at r 1) 63)))
+                (body
+                  (assert (== (at r 1) size))
+                  (assert (== (at r (+ 2 (& (+ head size) 63))) MAX))))))))
+      (call ring_init r)
+      (assert (is (pop r) Empty))
+      (for i 0 2048
+        (body
+          (assert (push r i))
+          (when (>= i 31)
+            (body
+              (assert (== (payload (pop r) Value) (- i 31)))))))
+      (for i 2017 2048
+        (body
+          (assert (== (payload (pop r) Value) i))))
+      (assert (is (pop r) Empty))
+      (return unit)))
+  (fn check-sort (params) unit
+    (uses)
+    (bounds (stack 65536) (heap 0) (steps 100000000))
+    (body
+      (var a (array u32 1024))
+      (call quicksort (window a 0 0))
+      (assert (== (binary_search (window a 0 0) 0) 0))
+      (for rank 0 720
+        (body
+          (for i 0 6
+            (body
+              (put a i (* i 2))))
+          (var q u64 rank)
+          (for i 0 6
+            (body
+              (let j (+ i (% q (- 6 i))))
+              (let tmp (at a j))
+              (put a j (at a i))
+              (put a i tmp)
+              (set! q (/ q (- 6 i)))))
+          (let short (window a 0 6))
+          (call quicksort short)
+          (for i 0 6
+            (body
+              (assert (== (at short i) (* i 2)))
+              (assert (== (binary_search short (* i 2)) i))
+              (assert (== (binary_search short (+ (* i 2) 1)) 6))))))
+      (for i 0 1024
+        (body
+          (put a i (& (* i 997) 63))))
+      (call quicksort a)
+      (for i 0 1024
+        (body
+          (assert (== (at a i) (/ i 16)))))
+      (for i 0 64
+        (body
+          (assert (== (binary_search a i) (* 16 i)))))
+      (assert (== (binary_search a 0xffffffff) 1024))
+      (return unit)))
+  (fn trace-fixture (params (data (slice u8))) unit
+    (uses (read data))
+    (bounds (stack 32768) (heap 0) (steps 1000000))
+    (body
+      (var reference (array u8 128))
+      (var out (array u8 32))
+      (for i 0 (len data)
+        (body
+          (put reference i 97)))
+      (assert
+        (==
+          (ct_eq_bytes data (window reference 0 (len data)))
+          (u64 (== (at data 0) 97))))
+      (assert (>= (ct_max_u64 (at data 0) 77) 77))
+      (call digest data out)
+      (return unit)))
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 131072) (heap 8193) (steps 150000000))
+    (spec
+      (requires (linux-process))
+      (ensures (== result 0)))
+    (body
+      (when (== (argc) 1)
+        (body
+          (call exit_group 298)))
+      (when (== (argc) 3)
+        (body
+          (call trace-fixture (argv 1))
+          (return 0)))
+      (call linux-io (argv 1))
+      (call check-sha)
+      (call check-ct)
+      (call check-slab)
+      (call check-ring)
+      (call check-sort)
+      (return 0))))
