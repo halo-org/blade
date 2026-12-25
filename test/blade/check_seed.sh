@@ -73,6 +73,6 @@ assemble b B
 native 42
 reject "$d/asm0" '' 'nop' 'ret0' 'MOV rax,1' 'push r16' 'pop RAX' 'mov r8z,rdx' \
     'mov rax,r00' 'inc rspx' 'lea rax,undefined' ':L ret :L' 'jmp missing' \
-    'mov rax,[rsp-2147483649]' 'shr rdx,64' 'db 256' 'dq 0x'
+    'mov rax,[rsp-2147483649]' 'shr rdx,64' 'db 256' 'dq 0x' 'dd 0x_' 'db .' 'dq 0xG'
 printf 'seed_checks=%d hex0_checks=%d asm0_checks=%d mnemonics=39 native_runs=4\n' \
     "$checks" "$hex" "$((checks - hex))"

@@ -51,14 +51,14 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "${samples[rounds/2]}"
 }
 
-[[ $(wc -c <build/hex0) == 261 && $(wc -c <build/asm0) == 1384 ]]
+[[ $(wc -c <build/hex0) == 261 && $(wc -c <build/asm0) == 1338 ]]
 trace hex_self build/hex0 seed/hex0.hex build/hex0 16392
 trace hex_asm build/hex0 seed/asm0.hex build/asm0 16392
 build/asm0 <test/fixtures/fib.asm >"$d/fib"
-trace asm_fib build/asm0 test/fixtures/fib.asm "$d/fib" 48
+trace asm_fib build/asm0 test/fixtures/fib.asm "$d/fib" 56
 chmod +x "$d/guest"
 [[ $(printf '10\n' | "$d/guest") == 'fib(10) = 55 (0x37)' ]]
-trace asm_lisp build/asm0 lisp/lisp0.asm build/lisp0 56
+trace asm_lisp build/asm0 lisp/lisp0.asm build/lisp0 64
 
 # Do not execute the altered ELF files. A zero counter alone cannot distinguish
 # real flag tracking from a model that assigns arbitrary bits to unknown flags.

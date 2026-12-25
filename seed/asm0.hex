@@ -18,8 +18,8 @@
 # .set BASE, 0x400000
 # .set INPUT, 0x800000
 # .set LIMIT, 0x900000
-# .set OUT, 0xa00000
-# .set TABLE, 0xd00000
+# .set OUT, 0x980000
+# .set TABLE, 0xc00000
 7f454c46                         # 000 start:       .ascii "\177ELF"
 02010100                         # 004              .byte 2, 1, 1, 0
 0000000000000000                 # 008              .quad 0
@@ -31,10 +31,10 @@
 400038000100000000000000         # 034              .short 64, 56, 1, 0, 0, 0
 0100000005000000                 # 040              .long 1, 5
 000000000000000000004000000000000000400000000000 # 048              .quad 0, BASE, BASE
-68050000000000006805000000000000 # 060              .quad end-start, end-start
+3a050000000000003a05000000000000 # 060              .quad end-start, end-start
 0010000000000000                 # 070              .quad 4096
 
-# mmap scratch: input <= 1 MiB + zero sentinel, output < 3 MiB,
+# mmap scratch: input <= 1 MiB + zero sentinel, output < 2.5 MiB,
 # 131072 16-byte symbol slots, all addresses fit positive int32.
 bf00008000       # 078 entry:       mov edi, INPUT
 be00007000       # 07d              mov esi, 0x700000
@@ -42,90 +42,93 @@ be00007000       # 07d              mov esi, 0x700000
 5a               # 084              pop rdx
 6a22             # 085              push 0x22
 415a             # 087              pop r10
-# As in SeedSim, Linux static entry zeros R9 (offset), R15 and RAX.
-# MAP_ANONYMOUS ignores fd.
+# As in SeedSim, Linux static entry clears RAX, R9 (offset) and R15.
+# MAP_ANONYMOUS ignores fd (R8).
 b009             # 089              mov al, 9
 0f05             # 08b              syscall
 # Parser calls: R13 peek, R8 token, R9 reg, R11 number; R10 jumps to fail.
-41bd7f034000     # 08d              mov r13d, BASE+peek-start
-# token = peek + 39 (verified by the annotation test).
+41bd55034000     # 08d              mov r13d, BASE+peek-start
+# token is within a signed byte of peek (checked by the annotation test).
 458d4527         # 093              lea r8d, [r13+39]
-41b970044000     # 097              mov r9d, BASE+reg-start
+41b943044000     # 097              mov r9d, BASE+reg-start
 4839f8           # 09d              cmp rax, rdi
-756a             # 0a0              jne fail
+7568             # 0a0              jne fail
 57               # 0a2              push rdi
 96               # 0a3              xchg eax, esi
 31ff             # 0a4              xor edi, edi
 ba01001000       # 0a6              mov edx, LIMIT-INPUT+1
-# Shared I/O: EDI=0 reads, EDI=1 drains writes. Reject errors, a full
-# read (the sentinel was consumed) and zero-byte writes.
+# Read and write share the same syscall and transfer loop.
+# Count exhaustion is success only on stdout. A zero transfer is EOF
+# only on stdin. Keep one pointer (INPUT or OUT) on both I/O paths.
 89f8             # 0ab io:          mov eax, edi
 0f05             # 0ad              syscall
 83f8fc           # 0af              cmp eax, -4
 74f7             # 0b2              je io
-29c2             # 0b4              sub edx, eax
-7254             # 0b6              jb fail
-744e             # 0b8              jz full
+85c0             # 0b4              test eax, eax
+7852             # 0b6              js fail
+740a             # 0b8              jz exhausted
 01c6             # 0ba              add esi, eax
-85c0             # 0bc              test eax, eax
+29c2             # 0bc              sub edx, eax
 75eb             # 0be              jnz io
-85ff             # 0c0              test edi, edi
-7548             # 0c2              jnz fail
-4189f4           # 0c4 read_done:   mov r12d, esi
-be00004000       # 0c7              mov esi, BASE
-bf0000a000       # 0cc              mov edi, OUT
-6a78             # 0d1              push 120
-59               # 0d3              pop rcx
-f3a4             # 0d4              rep movsb
-5e               # 0d6              pop rsi
-# number = reg - 91. Only initialize R11 after the last read syscall.
-458d59a5         # 0d7              lea r11d, [r9-91]
-41ba0c014000     # 0db              mov r10d, BASE+fail-start
-41be00000100     # 0e1              mov r14d, 65536
-eb57             # 0e7              jmp next
+ffcf             # 0c0              dec edi
+7449             # 0c2              jz exit
+85ff             # 0c4 exhausted:   test edi, edi
+7542             # 0c6              jnz fail
+4189f4           # 0c8              mov r12d, esi
+be00004000       # 0cb              mov esi, BASE
+bf00009800       # 0d0              mov edi, OUT
+58               # 0d5              pop rax
+57               # 0d6              push rdi
+6a78             # 0d7              push 120
+59               # 0d9              pop rcx
+f3a4             # 0da              rep movsb
+96               # 0dc              xchg eax, esi
+# Address number relative to reg, only after the last read syscall.
+458d59a4         # 0dd              lea r11d, [r9-92]
+41ba0a014000     # 0e1              mov r10d, BASE+fail-start
+41be00000100     # 0e7              mov r14d, 65536
+eb51             # 0ed              jmp next
 
-4585ff           # 0e9 finish:      test r15d, r15d
-751e             # 0ec              jnz fail
-be0000a000       # 0ee              mov esi, OUT
-89fa             # 0f3              mov edx, edi
-29f2             # 0f5              sub edx, esi
-83fa78           # 0f7              cmp edx, 120
-7410             # 0fa              je fail
-895660           # 0fc              mov [rsi+96], edx
-895668           # 0ff              mov [rsi+104], edx
-6a01             # 102              push 1
-5f               # 104              pop rdi
-# Balance the saved input pointer on both paths through the I/O loop.
-56               # 105              push rsi
-eba3             # 106              jmp io
-ffcf             # 108 full:        dec edi
-7403             # 10a              jz exit
-6a01             # 10c fail:        push 1
-5f               # 10e              pop rdi
-6a3c             # 10f exit:        push 60
-58               # 111              pop rax
-0f05             # 112              syscall
+4585ff           # 0ef finish:      test r15d, r15d
+7516             # 0f2              jnz fail
+5e               # 0f4              pop rsi
+56               # 0f5              push rsi
+89fa             # 0f6              mov edx, edi
+29f2             # 0f8              sub edx, esi
+83fa78           # 0fa              cmp edx, 120
+740b             # 0fd              je fail
+895660           # 0ff              mov [rsi+96], edx
+895668           # 102              mov [rsi+104], edx
+6a01             # 105              push 1
+5f               # 107              pop rdi
+eba1             # 108              jmp io
+6a01             # 10a fail:        push 1
+5f               # 10c              pop rdi
+6a3c             # 10d exit:        push 60
+58               # 10f              pop rax
+0f05             # 110              syscall
 
-# Colon definitions. slot+8: positive destination or negated head
+# Colon definitions. slot+8: positive destination minus 4, or negated head
 # of list of unresolved rel32 fields in the output itself (0 = nil).
-ac               # 114 define:      lodsb
-e8bc020000       # 115              call symbol
-7ff0             # 11a              jg fail
-897b08           # 11c              mov [rbx+8], edi
-f7d8             # 11f patch:       neg eax
-741d             # 121              jz next
-8d57fc           # 123              lea edx, [rdi-4]
-29c2             # 126              sub edx, eax
-8b08             # 128              mov ecx, [rax]
-8910             # 12a              mov [rax], edx
+ac               # 112 define:      lodsb
+e893020000       # 113              call symbol
+7ff0             # 118              jg fail
+8d57fc           # 11a              lea edx, [rdi-4]
+895308           # 11d              mov [rbx+8], edx
+f7d8             # 120 patch:       neg eax
+741c             # 122              jz next
+29c2             # 124              sub edx, eax
+8b08             # 126              mov ecx, [rax]
+8910             # 128              mov [rax], edx
+01c2             # 12a              add edx, eax
 91               # 12c              xchg eax, ecx
 41ffcf           # 12d              dec r15d
-ebed             # 130              jmp patch
+ebee             # 130              jmp patch
 
 # Copy a quoted byte string literally; use db for embedded double quotes.
 ac               # 132 string:      lodsb
 4439e6           # 133 copy:        cmp esi, r12d
-73d4             # 136              jae fail
+73d2             # 136              jae fail
 ac               # 138              lodsb
 3c22             # 139              cmp al, '"'
 7403             # 13b              je next
@@ -134,22 +137,22 @@ ebf3             # 13e              jmp copy
 
 # ESI source, EDI output, R12D EOF, R14D symbol budget, R15D fixup count.
 41ffd5           # 140 next:        call r13
-74a4             # 143              jz finish
+74aa             # 143              jz finish
 # Each instruction consumes at least as many source bytes as half
 # its encoded width (dq plus a numeral is at least four for eight).
 # Even a partial final instruction fits: 120 + 2*1 MiB + 16 < TABLE-OUT.
 3c3a             # 145              cmp al, ':'
-74cb             # 147              je define
+74c9             # 147              je define
 3c22             # 149              cmp al, '"'
 74e5             # 14b              je string
-bbc0044000       # 14d              mov ebx, BASE+verbs-start
-3c61             # 152              cmp al, 97
-72b6             # 154              jb fail
+3c61             # 14d              cmp al, 97
+72b9             # 14f              jb fail
+bb92044000       # 151              mov ebx, BASE+verbs-start
 # The first character is lowercase. Its five-bit alphabet position
 # occupies bits 7:3 of byte zero, length 1..7 occupies bits 2:0.
 41ffd0           # 156              call r8
 83f907           # 159              cmp ecx, 7
-77ae             # 15c              ja fail
+77ac             # 15c              ja fail
 488b12           # 15e              mov rdx, [rdx]
 c0e203           # 161              shl dl, 3
 08ca             # 164              or dl, cl
@@ -159,7 +162,7 @@ c0e203           # 161              shl dl, 3
 488b03           # 169 search:      mov rax, [rbx]
 89c5             # 16c              mov ebp, eax
 83e507           # 16e              and ebp, 7
-7499             # 171              jz fail
+7497             # 171              jz fail
 8d5c2b01         # 173              lea ebx, [rbx+rbp+1]
 4831d0           # 177              xor rax, rdx
 48d3e0           # 17a              shl rax, cl
@@ -171,470 +174,463 @@ c0e203           # 161              shl dl, 3
 89c3             # 182              mov ebx, eax
 e802000000       # 184              call operation
 ebb5             # 189              jmp next
-3c70             # 18b operation:   cmp al, 0x70
-7218             # 18d              jb lower
-3c80             # 18f              cmp al, 0x80
-7230             # 191              jb conditional
-3c8d             # 193              cmp al, 0x8d
-7279             # 195              jb binary
-3ce8             # 197              cmp al, 0xe8
-732e             # 199              jae branch
-3cc3             # 19b              cmp al, 0xc3
-7418             # 19d              je single
-3c99             # 19f              cmp al, 0x99
-7555             # 1a1              jne arg
+3c0f             # 18b operation:   cmp al, 0x0f
+7420             # 18d              je kernel
+3c50             # 18f              cmp al, 0x50
+720c             # 191              jb lower
+3c59             # 193              cmp al, 0x59
+7259             # 195              jb arg
+3c68             # 197              cmp al, 0x68
+7241             # 199              jb data
+# For remaining AL >= 68h, subtracting 68h sets SF exactly for E8/E9.
+7828             # 19b              js branch
+# Remaining IDs 70h..7Fh are the only signed values >= 68h.
+7d20             # 19d              jge conditional
+3c8d             # 19f lower:       cmp al, 0x8d
+7266             # 1a1              jb binary
+3cc3             # 1a3              cmp al, 0xc3
+740c             # 1a5              je single
+3c99             # 1a7              cmp al, 0x99
+7545             # 1a9              jne arg
 # Two-byte instructions: prefix in AL, second byte in BL.
-b048             # 1a3 sign:        mov al, 0x48
-eb0e             # 1a5              jmp prefix
-3c50             # 1a7 lower:       cmp al, 0x50
-734d             # 1a9              jae arg
-3c40             # 1ab              cmp al, 0x40
-7334             # 1ad              jae data
-3c0f             # 1af              cmp al, 0x0f
-755d             # 1b1              jne binary
-b305             # 1b3 kernel:      mov bl, 5
-aa               # 1b5 prefix:      stosb
-93               # 1b6              xchg eax, ebx
-aa               # 1b7 single:      stosb
-c3               # 1b8              ret
+b048             # 1ab sign:        mov al, 0x48
+eb02             # 1ad              jmp prefix
+b305             # 1af kernel:      mov bl, 5
+aa               # 1b1 prefix:      stosb
+93               # 1b2              xchg eax, ebx
+aa               # 1b3 single:      stosb
+c3               # 1b4              ret
 
 # Branches and lea share rel32 symbol fixups. Conditional IDs = short
 # jump opcodes; always emit the near form, independent of distance.
-# lea uses the same REX/ModRM path, mode 00 r/m 101 = RIP-relative.
-6a05             # 1b9 address:     push 5
-5d               # 1bb              pop rbp
-e83f010000       # 1bc              call encode
-eb07             # 1c1              jmp reference
-b00f             # 1c3 conditional: mov al, 0x0f
-aa               # 1c5              stosb
-8d4310           # 1c6              lea eax, [rbx+16]
-aa               # 1c9 branch:      stosb
-e807020000       # 1ca reference:   call symbol
-7f0b             # 1cf              jg known
-897b08           # 1d1              mov [rbx+8], edi
-f75b08           # 1d4              neg dword ptr [rbx+8]
-41ffc7           # 1d7              inc r15d
-eb05             # 1da              jmp rel
-29f8             # 1dc known:       sub eax, edi
-83e804           # 1de              sub eax, 4
-ab               # 1e1 rel:         stosd
-c3               # 1e2              ret
+6a05             # 1b5 address:     push 5
+5d               # 1b7              pop rbp
+e822010000       # 1b8              call encode
+eb07             # 1bd              jmp reference
+b00f             # 1bf conditional: mov al, 0x0f
+aa               # 1c1              stosb
+8d4310           # 1c2              lea eax, [rbx+16]
+aa               # 1c5 branch:      stosb
+e8e0010000       # 1c6 reference:   call symbol
+7f0b             # 1cb              jg known
+897b08           # 1cd              mov [rbx+8], edi
+f75b08           # 1d0              neg dword ptr [rbx+8]
+41ffc7           # 1d3              inc r15d
+eb02             # 1d6              jmp rel
+29f8             # 1d8 known:       sub eax, edi
+ab               # 1da rel:         stosd
+c3               # 1db              ret
 
 # Store a full word in scratch but advance by only the selected bytes.
-# Shift by width in bits to reject discarded high bits in db and dd.
-# The masked count is zero for dq, leaving ZF set from cmp.
-41ffd3           # 1e3 data:        call r11
-48ab             # 1e6              stosq
-8d7c1fb8         # 1e8              lea edi, [rdi+rbx-72]
-6bcb08           # 1ec              imul ecx, ebx, 8
-80fb48           # 1ef              cmp bl, 0x48
-48d3e8           # 1f2              shr rax, cl
-7550             # 1f5              jnz badarg
-c3               # 1f7 again:       ret
+# IDs are 58h + width. The low byte shifted by three is zero for dq.
+41ffd3           # 1dc data:        call r11
+48ab             # 1df              stosq
+8d7c1fa0         # 1e1              lea edi, [rdi+rbx-96]
+# Its zero count preserves ZF; db and dd check discarded bits.
+89d9             # 1e5              mov ecx, ebx
+c0e103           # 1e7              shl cl, 3
+48d3e8           # 1ea              shr rax, cl
+7559             # 1ed              jnz badarg
+c3               # 1ef again:       ret
 
-41ffd1           # 1f8 arg:         call r9
-80fb8d           # 1fb              cmp bl, 0x8d
-74b9             # 1fe              je address
-7748             # 200              ja unary
-3c08             # 202              cmp al, 8
-7206             # 204              jb low
-b041             # 206              mov al, 0x41
-aa               # 208              stosb
-8d41f8           # 209              lea eax, [rcx-8]
-09d8             # 20c low:         or eax, ebx
-eba7             # 20e              jmp single
+41ffd1           # 1f0 arg:         call r9
+80fb8d           # 1f3              cmp bl, 0x8d
+74bd             # 1f6              je address
+776c             # 1f8              ja unary
+80f908           # 1fa regop:       cmp cl, 8
+7203             # 1fd              jb low
+b041             # 1ff              mov al, 0x41
+aa               # 201              stosb
+91               # 202 low:         xchg eax, ecx
+2407             # 203              and al, 7
+09d8             # 205              or eax, ebx
+ebaa             # 207              jmp single
 
-41ffd5           # 210 binary:      call r13
-3c5b             # 213              cmp al, '['
-7413             # 215              je store
-41ffd1           # 217              call r9
-0cc0             # 21a              or al, 0xc0
-95               # 21c              xchg eax, ebp
-41ffd5           # 21d              call r13
-3c5b             # 220              cmp al, '['
-7412             # 222              je load
-3c72             # 224              cmp al, 'r'
-7565             # 226              jne immediate
-eb05             # 228              jmp pair
-e81c010000       # 22a store:       call memory
-52               # 22f pair:        push rdx
-41ffd1           # 230              call r9
-5a               # 233              pop rdx
-eb55             # 234              jmp both
-51               # 236 load:        push rcx
-e80f010000       # 237              call memory
-59               # 23c              pop rcx
-80fb85           # 23d              cmp bl, 0x85
-7449             # 240              je both
-80c302           # 242              add bl, 2
-eb44             # 245              jmp both
-
-# reg returns EAX and ECX. EBP = mod|rm, EDX = displacement.
-# d0..d7 select F7 /digit, d8..df select FF /digit. c4..c7 are shifts.
-41ffe2           # 247 badarg:      jmp r10
-80fbaf           # 24a unary:       cmp bl, 0xaf
-7434             # 24d              je multiply
-0cc0             # 24f              or al, 0xc0
-95               # 251              xchg eax, ebp
-80fbd0           # 252              cmp bl, 0xd0
-720a             # 255              jb count
-89d9             # 257              mov ecx, ebx
-80e107           # 259              and cl, 7
-80cb27           # 25c              or bl, 0x27
-eb2a             # 25f              jmp both
-41ffd3           # 261 count:       call r11
-4883f83f         # 264              cmp rax, 63
-77dd             # 268              ja badarg
-89d9             # 26a              mov ecx, ebx
-88dc             # 26c              mov ah, bl
-b3c1             # 26e              mov bl, 0xc1
-663d01c7         # 270              cmp ax, 0xc701
-7504             # 274              jne imm8
-b3d1             # 276              mov bl, 0xd1
-eb11             # 278              jmp both
-50               # 27a imm8:        push rax
-e880000000       # 27b              call encode
-58               # 280              pop rax
-aa               # 281              stosb
-c3               # 282              ret
-
-# imul reg,reg has its destination in ModRM.reg, unlike add and sub.
-51               # 283 multiply:    push rcx
-41ffd1           # 284              call r9
-0cc0             # 287              or al, 0xc0
-95               # 289              xchg eax, ebp
-59               # 28a              pop rcx
-eb73             # 28b both:        jmp encode
-
+41ffd5           # 209 binary:      call r13
+3c5b             # 20c              cmp al, '['
+744a             # 20e              je store
+41ffd1           # 210              call r9
+95               # 213              xchg eax, ebp
+41ffd5           # 214              call r13
+3c5b             # 217              cmp al, '['
+745f             # 219              je load
+3c72             # 21b              cmp al, 'r'
+7440             # 21d              je pair
 # Choose imm8, imm32, zero-extending mov r32 or movabs. No truncation.
-41ffd3           # 28d immediate:   call r11
-80fb88           # 290              cmp bl, 0x88
-74b2             # 293              je badarg
-772e             # 295              ja movi
-4839d0           # 297              cmp rax, rdx
-75ab             # 29a              jne badarg
-80fb85           # 29c              cmp bl, 0x85
-7412             # 29f              je mask
-89d9             # 2a1              mov ecx, ebx
-c1e903           # 2a3              shr ecx, 3
-b381             # 2a6              mov bl, 0x81
-0fbed0           # 2a8              movsx edx, al
-39c2             # 2ab              cmp edx, eax
-7526             # 2ad              jne imm32
-b383             # 2af              mov bl, 0x83
-ebc7             # 2b1              jmp imm8
-b3f7             # 2b3 mask:        mov bl, 0xf7
-40f6c50f         # 2b5              test bpl, 15
-7518             # 2b9              jne zeroext
-50               # 2bb              push rax
-66b848a9         # 2bc              mov ax, 0xa948
-66ab             # 2c0              stosw
-58               # 2c2              pop rax
-eb17             # 2c3              jmp emitimm
+41ffd3           # 21f immediate:   call r11
+80fb88           # 222              cmp bl, 0x88
+7421             # 225              je badarg
+7762             # 227              ja movi
+4839d0           # 229              cmp rax, rdx
+751a             # 22c              jne badarg
+80fb85           # 22e              cmp bl, 0x85
+7418             # 231              je mask
+c1eb03           # 233              shr ebx, 3
+39d1             # 236              cmp ecx, edx
+89d9             # 238              mov ecx, ebx
+b381             # 23a              mov bl, 0x81
+7560             # 23c              jne imm32
+b383             # 23e              mov bl, 0x83
+
+e89a000000       # 240 imm8:        call encode
+92               # 245              xchg eax, edx
+aa               # 246              stosb
+c3               # 247              ret
+
+# reg returns EAX = ID - 64, ECX = ID. EBP = mod|rm, EDX = displacement.
+# C4..C7 are shifts. D0/D1 and E2..E7 keep REX.R clear: bit 4 selects FF vs F7.
+41ffe2           # 248 badarg:      jmp r10
+
+b3f7             # 24b mask:        mov bl, 0xf7
+83fdc0           # 24d              cmp ebp, -64
+754a             # 250              jne zeroext
+66b848a9         # 252              mov ax, 0xa948
+66ab             # 256              stosw
+eb49             # 258              jmp restore
+
+e8c6000000       # 25a store:       call memory
+52               # 25f pair:        push rdx
+41ffd1           # 260              call r9
+5a               # 263              pop rdx
+eb79             # 264              jmp encode
+
+80fbaf           # 266 unary:       cmp bl, 0xaf
+746e             # 269              je multiply
+95               # 26b              xchg eax, ebp
+80fbd0           # 26c              cmp bl, 0xd0
+7235             # 26f              jb count
+89d9             # 271              mov ecx, ebx
+d0eb             # 273              shr bl, 1
+80cbf7           # 275              or bl, 0xf7
+eb65             # 278              jmp encode
+
+51               # 27a load:        push rcx
+e8a5000000       # 27b              call memory
+59               # 280              pop rcx
+80fb85           # 281              cmp bl, 0x85
+7459             # 284              je encode
+80c302           # 286              add bl, 2
+eb54             # 289              jmp encode
+
 # Compare the original value with both extensions of its low 32 bits:
 # EBX zero-extends, number already sign-extended into RDX.
-89c3             # 2c5 movi:        mov ebx, eax
-4839d8           # 2c7              cmp rax, rbx
-7412             # 2ca              je unsigned32
-4839d0           # 2cc              cmp rax, rdx
-7512             # 2cf              jne wide
-b3c7             # 2d1              mov bl, 0xc7
-31c9             # 2d3 zeroext:     xor ecx, ecx
-50               # 2d5 imm32:       push rax
-e825000000       # 2d6              call encode
-58               # 2db              pop rax
-ab               # 2dc emitimm:     stosd
-c3               # 2dd              ret
-50               # 2de unsigned32:  push rax
-b040             # 2df              mov al, 0x40
-eb03             # 2e1              jmp movprefix
-50               # 2e3 wide:        push rax
-b048             # 2e4              mov al, 0x48
-55               # 2e6 movprefix:   push rbp
-c1ed04           # 2e7              shr ebp, 4
-1400             # 2ea              adc al, 0
-3c40             # 2ec              cmp al, 0x40
-7401             # 2ee              je movop
-aa               # 2f0              stosb
-58               # 2f1 movop:       pop rax
-2407             # 2f2              and al, 7
-0cb8             # 2f4              or al, 0xb8
-aa               # 2f6              stosb
-58               # 2f7              pop rax
-4839d8           # 2f8              cmp rax, rbx
-74df             # 2fb              je emitimm
-48ab             # 2fd              stosq
-c3               # 2ff              ret
+8d4d40           # 28b movi:        lea ecx, [rbp+64]
+89c3             # 28e              mov ebx, eax
+4839d8           # 290              cmp rax, rbx
+742a             # 293              je unsigned32
+4839d0           # 295              cmp rax, rdx
+752e             # 298              jne wide
+b3c7             # 29a              mov bl, 0xc7
+31c9             # 29c zeroext:     xor ecx, ecx
+e83c000000       # 29e imm32:       call encode
+92               # 2a3 restore:     xchg eax, edx
+ab               # 2a4 emitimm:     stosd
+c3               # 2a5              ret
+
+41ffd3           # 2a6 count:       call r11
+4883f83f         # 2a9              cmp rax, 63
+7799             # 2ad              ja badarg
+89d9             # 2af              mov ecx, ebx
+88dc             # 2b1              mov ah, bl
+b3c1             # 2b3              mov bl, 0xc1
+663d01c7         # 2b5              cmp ax, 0xc701
+7585             # 2b9              jne imm8
+b3d1             # 2bb              mov bl, 0xd1
+eb20             # 2bd              jmp encode
+
+b3b8             # 2bf unsigned32:  mov bl, 0xb8
+e834ffffff       # 2c1              call regop
+ebdb             # 2c6              jmp restore
+50               # 2c8 wide:        push rax
+89c8             # 2c9              mov eax, ecx
+c0e803           # 2cb              shr al, 3
+0c48             # 2ce              or al, 0x48
+aa               # 2d0 movprefix:   stosb
+91               # 2d1 movop:       xchg eax, ecx
+0cb8             # 2d2              or al, 0xb8
+aa               # 2d4              stosb
+58               # 2d5              pop rax
+48ab             # 2d6              stosq
+c3               # 2d8              ret
+
+# imul reg,reg has its destination in ModRM.reg, unlike add and sub.
+51               # 2d9 multiply:    push rcx
+41ffd1           # 2da              call r9
+95               # 2dd              xchg eax, ebp
+59               # 2de              pop rcx
 
 # REX, opcode, ModRM, optional SIB and disp8/disp32. movb stores a
 # low byte; the reverse load (8a) becomes movzx r64, byte [base].
-# Split register into REX.R (AL) and ModRM.reg (CL). Carry from bit 3
-# of the base supplies REX.B.
-6bc108           # 300 encode:      imul eax, ecx, 8
-2438             # 303              and al, 56
-91               # 305              xchg eax, ecx
-2408             # 306              and al, 8
-d0e8             # 308              shr al, 1
-55               # 30a              push rbp
-c1ed04           # 30b              shr ebp, 4
-5d               # 30e              pop rbp
-1448             # 30f              adc al, 0x48
-80fb88           # 311              cmp bl, 0x88
-7502             # 314              jne opcode
-24f7             # 316              and al, 0xf7
-aa               # 318 opcode:      stosb
-93               # 319              xchg eax, ebx
-3caf             # 31a              cmp al, 0xaf
-7406             # 31c              je extended
-3c8a             # 31e              cmp al, 0x8a
-7507             # 320              jne modrm
-b0b6             # 322              mov al, 0xb6
-c6070f           # 324 extended:    mov byte ptr [rdi], 0x0f
-ffc7             # 327              inc edi
-aa               # 329 modrm:       stosb
-89e8             # 32a              mov eax, ebp
-24c7             # 32c              and al, 0xc7
-08c8             # 32e              or al, cl
-aa               # 330              stosb
-2c40             # 331              sub al, 0x40
-3c80             # 333              cmp al, 0x80
-7313             # 335              jae encoded
-2407             # 337              and al, 7
-3c04             # 339              cmp al, 4
-7503             # 33b              jne displacement
-b024             # 33d              mov al, 0x24
-aa               # 33f              stosb
-92               # 340 displacement: xchg eax, edx
-40f6c540         # 341              test bpl, 0x40
-7402             # 345              jz longdisp
-aa               # 347              stosb
-c3               # 348              ret
-ab               # 349 longdisp:    stosd
-c3               # 34a encoded:     ret
+# Carry from bit 3 of the base supplies REX.B.
+# Split register ID into REX.R in AL and ModRM.reg in CL.
+6bc108           # 2df encode:      imul eax, ecx, 8
+2438             # 2e2              and al, 56
+91               # 2e4              xchg eax, ecx
+2408             # 2e5              and al, 8
+d0e8             # 2e7              shr al, 1
+55               # 2e9              push rbp
+c1ed04           # 2ea              shr ebp, 4
+5d               # 2ed              pop rbp
+1448             # 2ee              adc al, 0x48
+80fb88           # 2f0              cmp bl, 0x88
+7502             # 2f3              jne opcode
+24f7             # 2f5              and al, 0xf7
+aa               # 2f7 opcode:      stosb
+93               # 2f8              xchg eax, ebx
+3caf             # 2f9              cmp al, 0xaf
+7406             # 2fb              je extended
+3c8a             # 2fd              cmp al, 0x8a
+7507             # 2ff              jne modrm
+b0b6             # 301              mov al, 0xb6
+c6070f           # 303 extended:    mov byte ptr [rdi], 0x0f
+ffc7             # 306              inc edi
+aa               # 308 modrm:       stosb
+89e8             # 309              mov eax, ebp
+24c7             # 30b              and al, 0xc7
+08c8             # 30d              or al, cl
+aa               # 30f              stosb
+# Adding 01 to Mod distinguishes displacement modes 01 and 10 by SF.
+0440             # 310              add al, 0x40
+7910             # 312              jns encoded
+2407             # 314              and al, 7
+3c04             # 316              cmp al, 4
+7503             # 318              jne displacement
+b024             # 31a              mov al, 0x24
+aa               # 31c              stosb
+92               # 31d displacement: xchg eax, edx
+83fd50           # 31e              cmp ebp, 0x50
+7381             # 321              jae emitimm
+aa               # 323              stosb
+c3               # 324 encoded:     ret
 
 # [base], [base+offset], [base-offset]. Always use a displacement,
 # even for zero, so rbp/r13 do not select RIP-relative addressing.
-ac               # 34b memory:      lodsb
-41ffd1           # 34c              call r9
-95               # 34f              xchg eax, ebp
-31d2             # 350              xor edx, edx
-41ffd5           # 352              call r13
-3c5d             # 355              cmp al, ']'
-741f             # 357              je shortdisp
-3c2d             # 359              cmp al, '-'
-7405             # 35b              je offsetnum
-3c2b             # 35d              cmp al, '+'
-7542             # 35f              jne badname
-ac               # 361              lodsb
-41ffd3           # 362 offsetnum:   call r11
-753c             # 365              jne badname
-41ffd5           # 367              call r13
-3c5d             # 36a              cmp al, ']'
-7535             # 36c              jne badname
-0fbec2           # 36e              movsx eax, dl
-39d0             # 371              cmp eax, edx
-7403             # 373              je shortdisp
-83c540           # 375              add ebp, 0x40
-83c540           # 378 shortdisp:   add ebp, 0x40
-ac               # 37b              lodsb
-c3               # 37c              ret
+ac               # 325 memory:      lodsb
+41ffd1           # 326              call r9
+95               # 329              xchg eax, ebp
+31d2             # 32a              xor edx, edx
+41ffd5           # 32c              call r13
+3c5d             # 32f              cmp al, ']'
+741c             # 331              je shortdisp
+3c2d             # 333              cmp al, '-'
+7405             # 335              je offsetnum
+3c2b             # 337              cmp al, '+'
+753e             # 339              jne badname
+ac               # 33b              lodsb
+41ffd3           # 33c offsetnum:   call r11
+7538             # 33f              jne badname
+41ffd5           # 341              call r13
+3c5d             # 344              cmp al, ']'
+7531             # 346              jne badname
+39d1             # 348              cmp ecx, edx
+7403             # 34a              je shortdisp
+83c540           # 34c              add ebp, 0x40
+# ID-64 plus 128 selects disp8, plus another 64 selects disp32.
+83ed80           # 34f shortdisp:   sub ebp, -128
+ac               # 352              lodsb
+c3               # 353              ret
 
 # Space, commas, # comments through LF. Reject interior NULs.
-ffc6             # 37d advance:     inc esi
-8a06             # 37f peek:        mov al, [rsi]
-84c0             # 381              test al, al
-7418             # 383              jz eof
-3c20             # 385              cmp al, ' '
-76f4             # 387              jbe advance
-3c2c             # 389              cmp al, ','
-74f0             # 38b              je advance
-3c23             # 38d              cmp al, '#'
-7511             # 38f              jne ready
-4439e6           # 391 comment:     cmp esi, r12d
-73e9             # 394              jae peek
-ac               # 396              lodsb
-3c0a             # 397              cmp al, 10
-75f6             # 399              jne comment
-ebe2             # 39b              jmp peek
-4439e6           # 39d eof:         cmp esi, r12d
-7501             # 3a0              jne badname
-c3               # 3a2 ready:       ret
+ac               # 354 advance:     lodsb
+8a06             # 355 peek:        mov al, [rsi]
+84c0             # 357              test al, al
+7418             # 359              jz eof
+3c20             # 35b              cmp al, ' '
+76f5             # 35d              jbe advance
+3c2c             # 35f              cmp al, ','
+74f1             # 361              je advance
+3c23             # 363              cmp al, '#'
+7511             # 365              jne ready
+4439e6           # 367 comment:     cmp esi, r12d
+730c             # 36a              jae ready
+ac               # 36c              lodsb
+3c0a             # 36d              cmp al, 10
+75f6             # 36f              jne comment
+ebe2             # 371              jmp peek
+4439e6           # 373 eof:         cmp esi, r12d
+7501             # 376              jne badname
+c3               # 378 ready:       ret
 
-41ffe2           # 3a3 badname:     jmp r10
+41ffe2           # 379 badname:     jmp r10
 
 # Word -> EDX start, ECX length, EAX rolling hash. No truncation.
 # Fold both letter cases to 0..25 for the hash only.
-89f2             # 3a6 token:       mov edx, esi
-31c9             # 3a8              xor ecx, ecx
-0fb606           # 3aa scan:        movzx eax, byte ptr [rsi]
-3c30             # 3ad              cmp al, '0'
-7219             # 3af              jb small
-3c39             # 3b1              cmp al, '9'
-760c             # 3b3              jbe include
-3c5f             # 3b5              cmp al, '_'
-7408             # 3b7              je include
-0c20             # 3b9              or al, 32
-2c61             # 3bb              sub al, 'a'
-3c19             # 3bd              cmp al, 25
-770d             # 3bf              ja scanned
-6bc921           # 3c1 include:     imul ecx, ecx, 33
-01c1             # 3c4              add ecx, eax
-ffc6             # 3c6              inc esi
-ebe0             # 3c8              jmp scan
-3c2e             # 3ca small:       cmp al, '.'
-74f3             # 3cc              je include
-91               # 3ce scanned:     xchg eax, ecx
-89f1             # 3cf              mov ecx, esi
-29d1             # 3d1              sub ecx, edx
-74ce             # 3d3              jz badname
-c3               # 3d5              ret
+89f2             # 37c token:       mov edx, esi
+31c9             # 37e              xor ecx, ecx
+0fb606           # 380 scan:        movzx eax, byte ptr [rsi]
+3c30             # 383              cmp al, '0'
+7218             # 385              jb small
+3c39             # 387              cmp al, '9'
+760c             # 389              jbe include
+3c5f             # 38b              cmp al, '_'
+7408             # 38d              je include
+0c20             # 38f              or al, 32
+2c61             # 391              sub al, 'a'
+3c19             # 393              cmp al, 25
+770c             # 395              ja scanned
+6bc921           # 397 include:     imul ecx, ecx, 33
+01c1             # 39a              add ecx, eax
+ac               # 39c              lodsb
+ebe1             # 39d              jmp scan
+3c2e             # 39f small:       cmp al, '.'
+74f4             # 3a1              je include
+91               # 3a3 scanned:     xchg eax, ecx
+89f1             # 3a4              mov ecx, esi
+29d1             # 3a6              sub ecx, edx
+74cf             # 3a8              jz badname
+c3               # 3aa              ret
 
 # Symbols are slices of input, not just hashes. Linear probing.
-# Return slot in RBX, destination or pending fixups in EAX, flags from TEST.
-41ffd5           # 3d6 symbol:      call r13
-41ffd0           # 3d9              call r8
-56               # 3dc              push rsi
-57               # 3dd              push rdi
-25ffff0100       # 3de probe:       and eax, 0x1ffff
-8d9800000d00     # 3e3              lea ebx, [rax+TABLE/16]
-c1e304           # 3e9              shl ebx, 4
-8b3b             # 3ec              mov edi, [rbx]
-85ff             # 3ee              test edi, edi
-7411             # 3f0              jz insert
-ffc0             # 3f2              inc eax
-394b04           # 3f4              cmp [rbx+4], ecx
-75e5             # 3f7              jne probe
-51               # 3f9              push rcx
-89d6             # 3fa              mov esi, edx
-f3a6             # 3fc              repe cmpsb
-59               # 3fe              pop rcx
-75dd             # 3ff              jne probe
-eb0a             # 401              jmp found
-41ffce           # 403 insert:      dec r14d
-789b             # 406              js badname
-8913             # 408              mov [rbx], edx
-894b04           # 40a              mov [rbx+4], ecx
-5f               # 40d found:       pop rdi
-5e               # 40e              pop rsi
-8b4308           # 40f              mov eax, [rbx+8]
-85c0             # 412              test eax, eax
-c3               # 414              ret
+# TABLE/16 has its bottom 17 bits clear so OR installs the base; the
+# next probe masks those base bits off again. Return slot in RBX, biased
+# destination or pending fixups in EAX, flags from TEST.
+41ffd5           # 3ab symbol:      call r13
+41ffd0           # 3ae              call r8
+56               # 3b1              push rsi
+57               # 3b2              push rdi
+25ffff0100       # 3b3 probe:       and eax, 0x1ffff
+0d00000c00       # 3b8              or eax, TABLE/16
+6bd810           # 3bd              imul ebx, eax, 16
+8b3b             # 3c0              mov edi, [rbx]
+ffc0             # 3c2              inc eax
+394b04           # 3c4              cmp [rbx+4], ecx
+7508             # 3c7              jne different
+51               # 3c9              push rcx
+89d6             # 3ca              mov esi, edx
+f3a6             # 3cc              repe cmpsb
+59               # 3ce              pop rcx
+740e             # 3cf              je found
+# Nonempty slices have positive pointers even after a partial CMPS.
+85ff             # 3d1 different:   test edi, edi
+75de             # 3d3              jnz probe
+41ffce           # 3d5 insert:      dec r14d
+789f             # 3d8              js badname
+8913             # 3da              mov [rbx], edx
+894b04           # 3dc              mov [rbx+4], ecx
+5f               # 3df found:       pop rdi
+5e               # 3e0              pop rsi
+8b4308           # 3e1              mov eax, [rbx+8]
+85c0             # 3e4              test eax, eax
+c3               # 3e6              ret
 
 # Read an optional minus, decimal or 0x hex. Check every bit of u64.
 # Return RAX and its sign-extended low 32 bits in RDX, ZF if they match.
+# RBX enters with just an opcode; BL temporarily holds the radix.
 # Save the leading character minus '-' so a zero CL means negate.
-53               # 415 number:      push rbx
-41ffd5           # 416              call r13
-2c2d             # 419              sub al, '-'
-50               # 41b              push rax
-7501             # 41c              jne positive
-ac               # 41e              lodsb
-6a0a             # 41f positive:    push 10
-5b               # 421              pop rbx
-66813e3078       # 422              cmp word ptr [rsi], 0x7830
-7505             # 427              jne digits
-83c602           # 429              add esi, 2
-b310             # 42c              mov bl, 16
-41ffd0           # 42e digits:      call r8
-57               # 431              push rdi
-89d7             # 432              mov edi, edx
-31c0             # 434              xor eax, eax
-0fb60f           # 436 parse:       movzx ecx, byte ptr [rdi]
-# token already limited candidates to letters, digits, '.' and '_'.
-# Dot wraps to 254, underscore folds to 127 then becomes 40.
-80f939           # 439              cmp cl, '9'
-7606             # 43c              jbe decimal
-80c920           # 43e              or cl, 32
-80e927           # 441              sub cl, 39
-80e930           # 444 decimal:     sub cl, 48
-39d9             # 447 digit:       cmp ecx, ebx
-734f             # 449              jae badnum
-48f7e3           # 44b              mul rbx
-704a             # 44e              jo badnum
-4801c8           # 450              add rax, rcx
-7245             # 453              jc badnum
-ffc7             # 455              inc edi
-39f7             # 457              cmp edi, esi
-75db             # 459              jne parse
-5f               # 45b              pop rdi
-59               # 45c              pop rcx
-84c9             # 45d              test cl, cl
-7507             # 45f              jne value
-48f7d8           # 461              neg rax
-7802             # 464              js value
-7532             # 466              jnz badnum
-4863d0           # 468 value:       movsxd rdx, eax
-4839d0           # 46b              cmp rax, rdx
-5b               # 46e              pop rbx
-c3               # 46f              ret
+53               # 3e7 number:      push rbx
+41ffd5           # 3e8              call r13
+2c2d             # 3eb              sub al, '-'
+50               # 3ed              push rax
+7501             # 3ee              jne positive
+ac               # 3f0              lodsb
+b30a             # 3f1 positive:    mov bl, 10
+66813e3078       # 3f3              cmp word ptr [rsi], 0x7830
+7504             # 3f8              jne digits
+ac               # 3fa              lodsb
+ac               # 3fb              lodsb
+b310             # 3fc              mov bl, 16
+41ffd0           # 3fe digits:      call r8
+57               # 401              push rdi
+89d7             # 402              mov edi, edx
+31c0             # 404              xor eax, eax
+# The token alphabet contains only digits, letters, dot and underscore.
+# Fold case first: dot and underscore map above 15 after subtraction.
+0fb60f           # 406 parse:       movzx ecx, byte ptr [rdi]
+80c920           # 409              or cl, 32
+80e930           # 40c              sub cl, 48
+80f909           # 40f              cmp cl, 9
+7603             # 412              jbe digit
+80e927           # 414              sub cl, 39
+39d9             # 417 digit:       cmp ecx, ebx
+7350             # 419              jae badnum
+48f7e3           # 41b              mul rbx
+704b             # 41e              jo badnum
+4801c8           # 420              add rax, rcx
+7246             # 423              jc badnum
+ffc7             # 425              inc edi
+39f7             # 427              cmp edi, esi
+75db             # 429              jne parse
+5f               # 42b              pop rdi
+59               # 42c              pop rcx
+84c9             # 42d              test cl, cl
+7507             # 42f              jne value
+48f7d8           # 431              neg rax
+7802             # 434              js value
+7533             # 436              jnz badnum
+# Both encoders test ECX against EDX to select short form.
+0fbec8           # 438 value:       movsx ecx, al
+4863d0           # 43b              movsxd rdx, eax
+4839d0           # 43e              cmp rax, rdx
+5b               # 441              pop rbx
+c3               # 442              ret
 
 # Require r and a one- or two-byte suffix. Pad r8 and r9 with zero.
-# Suffix index is the register ID, returned in EAX and ECX.
-41ffd5           # 470 reg:         call r13
-3c72             # 473              cmp al, 'r'
-7523             # 475              jne badnum
-ac               # 477              lodsb
-41ffd0           # 478              call r8
-83f902           # 47b              cmp ecx, 2
-771a             # 47e              ja badnum
-668b02           # 480              mov ax, [rdx]
-7402             # 483              je regsearch
-30e4             # 485              xor ah, ah
-31c9             # 487 regsearch:   xor ecx, ecx
-663b044da0044000 # 489 regloop:     cmp ax, [rcx*2+BASE+registers-start]
-740a             # 491              je hit
-ffc1             # 493              inc ecx
-80f910           # 495              cmp cl, 16
-72ef             # 498              jb regloop
-41ffe2           # 49a badnum:      jmp r10
-89c8             # 49d hit:         mov eax, ecx
-c3               # 49f              ret
+# Return register ID in ECX, plus a direct ModRM (ID-64) in EAX.
+41ffd5           # 443 reg:         call r13
+3c72             # 446              cmp al, 'r'
+7521             # 448              jne badnum
+ac               # 44a              lodsb
+41ffd0           # 44b              call r8
+83f902           # 44e              cmp ecx, 2
+7718             # 451              ja badnum
+668b02           # 453              mov ax, [rdx]
+7402             # 456              je regsearch
+30e4             # 458              xor ah, ah
+6a0f             # 45a regsearch:   push 15
+59               # 45c              pop rcx
+663b044d72044000 # 45d regloop:     cmp ax, [rcx*2+BASE+registers-start]
+7407             # 465              je hit
+ffc9             # 467              dec ecx
+79f2             # 469              jns regloop
+41ffe2           # 46b badnum:      jmp r10
+8d41c0           # 46e hit:         lea eax, [rcx-64]
+c3               # 471              ret
 # Two-byte suffixes indexed by register ID.
-61786378647862787370627073696469 # 4a0 registers:   .ascii "axcxdxbxspbpsidi"
-38003900313031313132313331343135 # 4b0              .ascii "8\0009\000101112131415"
+61786378647862787370627073696469 # 472 registers:   .ascii "axcxdxbxspbpsidi"
+38003900313031313132313331343135 # 482              .ascii "8\0009\000101112131415"
 
 # Packed first byte, remaining letters and opcode. Common verbs first.
-6b6f7689         # 4c0 verbs:       "mov" 0x89
-1b6d7039         # 4c4              "cmp" 0x39
-9b756229         # 4c8              "sub" 0x29
-6c6f766288       # 4cc              "movb" 0x88
-1c616c6ce8       # 4d1              "call" 0xe8
-0b646401         # 4d6              "add" 0x01
-526574           # 4da              "je" 0x74
-536e6575         # 4dd              "jne" 0x75
-c36f7231         # 4e1              "xor" 0x31
-936574c3         # 4e5              "ret" 0xc3
-536d70e9         # 4e9              "jmp" 0xe9
-6365618d         # 4ed              "lea" 0x8d
-9b686cc4         # 4f1              "shl" 0xc4
-9b6872c5         # 4f5              "shr" 0xc5
-526c7c           # 4f9              "jl" 0x7c
-52677f           # 4fc              "jg" 0x7f
-7a7209           # 4ff              "or" 0x09
-9f797363616c6c0f # 502              "syscall" 0x0f
-8475736850       # 50a              "push" 0x50
-836f7058         # 50f              "pop" 0x58
-536c657e         # 513              "jle" 0x7e
-0b6e6421         # 517              "and" 0x21
-526272           # 51b              "jb" 0x72
-526177           # 51e              "ja" 0x77
-5367657d         # 521              "jge" 0x7d
-53626576         # 525              "jbe" 0x76
-53616573         # 529              "jae" 0x73
-226241           # 52d              "db" 0x41
-226444           # 530              "dd" 0x44
-227148           # 533              "dq" 0x48
-a465737485       # 536              "test" 0x85
-4b6e63d8         # 53b              "inc" 0xd8
-236563d9         # 53f              "dec" 0xd9
-736f74d2         # 543              "not" 0xd2
-736567d3         # 547              "neg" 0xd3
-4c6d756caf       # 54b              "imul" 0xaf
-4c646976d7       # 550              "idiv" 0xd7
-1b716f99         # 555              "cqo" 0x99
-9b6172c7         # 559              "sar" 0xc7
-526f70           # 55d              "jo" 0x70
-527378           # 560              "js" 0x78
-536e7379         # 563              "jns" 0x79
-00               # 567              .byte 0
+6b6f7689         # 492 verbs:       "mov" 0x89
+1b6d7039         # 496              "cmp" 0x39
+9b756229         # 49a              "sub" 0x29
+6c6f766288       # 49e              "movb" 0x88
+1c616c6ce8       # 4a3              "call" 0xe8
+0b646401         # 4a8              "add" 0x01
+526574           # 4ac              "je" 0x74
+536e6575         # 4af              "jne" 0x75
+c36f7231         # 4b3              "xor" 0x31
+936574c3         # 4b7              "ret" 0xc3
+536d70e9         # 4bb              "jmp" 0xe9
+6365618d         # 4bf              "lea" 0x8d
+9b686cc4         # 4c3              "shl" 0xc4
+9b6872c5         # 4c7              "shr" 0xc5
+526c7c           # 4cb              "jl" 0x7c
+52677f           # 4ce              "jg" 0x7f
+7a7209           # 4d1              "or" 0x09
+9f797363616c6c0f # 4d4              "syscall" 0x0f
+8475736850       # 4dc              "push" 0x50
+836f7058         # 4e1              "pop" 0x58
+536c657e         # 4e5              "jle" 0x7e
+0b6e6421         # 4e9              "and" 0x21
+526272           # 4ed              "jb" 0x72
+526177           # 4f0              "ja" 0x77
+5367657d         # 4f3              "jge" 0x7d
+53626576         # 4f7              "jbe" 0x76
+53616573         # 4fb              "jae" 0x73
+226259           # 4ff              "db" 0x59
+22645c           # 502              "dd" 0x5c
+227160           # 505              "dq" 0x60
+a465737485       # 508              "test" 0x85
+4b6e63d0         # 50d              "inc" 0xd0
+236563d1         # 511              "dec" 0xd1
+736f74e2         # 515              "not" 0xe2
+736567e3         # 519              "neg" 0xe3
+4c6d756caf       # 51d              "imul" 0xaf
+4c646976e7       # 522              "idiv" 0xe7
+1b716f99         # 527              "cqo" 0x99
+9b6172c7         # 52b              "sar" 0xc7
+526f70           # 52f              "jo" 0x70
+527378           # 532              "js" 0x78
+536e7379         # 535              "jns" 0x79
+00               # 539              .byte 0
 # end:
