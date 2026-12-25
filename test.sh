@@ -90,6 +90,8 @@ if [ "$full" -eq 1 ]; then
     run 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls' ./test/blade/check_utf8.sh build
     run 'bounded collections' 'collection_runs collection_audits collection_controls' \
         ./test/blade/check_collections.sh build
+    run 'strict proof corpus' 'strict_exports strict_loops strict_images strict_runs strict_controls' \
+        ./test/blade/check_strict_corpus.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
     run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
