@@ -51,6 +51,7 @@ run 'hex0/asm0' seed_checks ./test/blade/check_seed.sh
 run 'Lisp0/boot' 'lisp_checks identical_erased native_runs' ./test/blade/check_lisp_boot.sh build/lisp0
 run 'native dev/release' 'checks controls' ./test_native.sh build
 run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
+run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
 run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
 run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
 if [ -f test/blade/check_std.sh ]; then
