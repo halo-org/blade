@@ -17,7 +17,7 @@ annotations() (
         done
         [ "$key" = 0 ] || fail "key too large: $1"
     }
-    pc=0 labels= targets= found= words= count=0 key_width=2 registers=
+    pc=0 labels= targets= found= words= count=0 key_width=1 registers=
     : >"$d/body"
     while IFS= read -r line; do
         set -- ${line%%#*}
@@ -37,7 +37,7 @@ annotations() (
             j*|call)
                 case "$1 $2" in
                     'call r8') op=41ffd0;; 'call r9') op=41ffd1;; 'call r11') op=41ffd3;;
-                    'call r13') op=41ffd5;; 'jmp r10') op=41ffe2;; *) op=;;
+                    'call r13') op=41ffd5;; 'call r10') op=41ffd2;; *) op=;;
                 esac
                 if [ -n "$op" ]; then
                     [ "$op" = "$code" ] || fail "$line"
@@ -85,7 +85,7 @@ annotations() (
     cmp "$d/image" "$d/$seed"
     if [ "$seed" = hex0 ]; then [ "$pc" -le 380 ]; exit; fi
     [ "$count" = 42 ]
-    for op in 41ffd0 41ffd1 41ffd3 41ffd5 41ffe2; do
+    for op in 41ffd0 41ffd1 41ffd3 41ffd5 41ffd2; do
         case $found in *" $op"*) ;; *) fail "missing indirect $op";; esac
     done
     location() { loc=${labels#*" $1="}; printf %d "${loc%% *}"; }
@@ -97,12 +97,13 @@ annotations() (
         n=$((4194304+$(location "$2")))
         instruction "$(printf '%s%02x%02x4000' "$1" $((n%256)) $((n/256%256)))" "$3"
     }
-    address 41bd peek 'mov r13d, BASE+peek-start'
-    address 41ba fail 'mov r10d, BASE+fail-start'
-    delta=$(($(location token)-$(location peek)))
-    instruction "$(printf '458d45%02x' "$delta")" "lea r8d, [r13+$delta]"
-    delta=$(($(location number)-$(location token)))
-    instruction "$(printf '458d58%02x' "$delta")" "lea r11d, [r8+$delta]"
+    address 41b8 token 'mov r8d, BASE+token-start'
+    delta=$(($(location peek)-$(location token)))
+    instruction "$(printf '458d68%02x' "$delta")" "lea r13d, [r8+$delta]"
+    delta=$(($(location number)-$(location peek)))
+    instruction "$(printf '458d5d%02x' "$delta")" "lea r11d, [r13+$delta]"
+    delta=$(($(location encode)-$(location token)))
+    instruction "$(printf '458d50%02x' $((256+delta)))" "lea r10d, [r8$delta]"
     delta=$(($(location reg)-$(location number)))
     instruction "$(printf '458d4b%02x' "$delta")" "lea r9d, [r11+$delta]"
     delta=$(($(location verbs)-$(location reg)))
@@ -233,6 +234,7 @@ push R8
 push r08
 Mov rax,1
 ret0
+jx 1
 avh9
 push avea
 push rAx

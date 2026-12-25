@@ -107,7 +107,7 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "$mid"
 }
 
-[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1292 ]
+[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1283 ]
 trace hex_self "$bin/hex0" seed/hex0.hex "$bin/hex0" 16392
 trace hex_asm "$bin/hex0" seed/asm0.hex "$bin/asm0" 16392
 "$bin/asm0" <test/fixtures/fib.asm >"$d/fib"
