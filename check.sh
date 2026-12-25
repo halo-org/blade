@@ -44,15 +44,39 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
-if [ "$count" = 0 ]; then walk "$root/src"; fi
-while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
 if [ -z "$build" ]; then
     build=$tmp
     "$root/bootstrap.sh" "$build"
 else
     cmp "$build/blade1" "$build/blade2" >&2
+    cmp "$build/blade_rel" "$build/blade_rel0" >&2
     cmp "$build/blade_rel" "$build/blade_rel2" >&2
 fi
+
+# Match the full size line in each document, including the combined seed.
+grouped() {
+    if [ "$1" -lt 1000 ]; then
+        printf '%d' "$1"
+    else
+        grouped "$(($1 / 1000))"
+        printf ',%03d' "$(($1 % 1000))"
+    fi
+}
+if [ "$count" = 0 ]; then
+    hex=$(wc -c <"$build/hex0")
+    asm=$(wc -c <"$build/asm0")
+    lisp=$(wc -c <"$build/lisp0")
+    sizes="Seed bytes: hex0 $(grouped "$hex") + asm0 $(grouped "$asm")"
+    sizes="$sizes = $(grouped "$((hex + asm))"). Lisp0: $(grouped "$lisp") bytes."
+    for doc in "$root/README.md" "$root/docs/architecture.md"; do
+        if [ "$(grep '^Seed bytes:' "$doc")" != "$sizes" ]; then
+            printf '%s: expected %s\n' "$doc" "$sizes" >&2
+            exit 1
+        fi
+    done
+    walk "$root/src"
+fi
+while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
 blade=$build/blade_rel
 if [ "$core" = yes ]; then
     "$blade" check "$@"
