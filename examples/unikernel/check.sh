@@ -5,35 +5,87 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 D=${1:-build}
 source=examples/unikernel/metal.blade
+fixture=test/blade/image_fixture.blade
 image=$D/metal.elf
 cmp "$D/blade1" "$D/blade2"
 cmp "$D/blade_rel" "$D/blade_rel2"
 "$D/blade_rel" check "$source"
-bad=$(mktemp)
-trap 'rm -f "$bad"' 0
+d=$(mktemp -d "$D/metal.XXXXXXXX")
+trap 'rm -rf "$d"' 0
+bad=$d/bad
 "$D/blade_rel" fmt "$source" >"$bad"; cmp "$bad" "$source"
 "$D/blade_rel" audit "$source" >"$D/metal.audit"
 for name in Multiboot2 LongMode CR3 GDT IDT COM1 VGA Host; do
     grep -Fq "(axiom $name " "$D/metal.audit"
     grep -q "^trust Metal .*Metal[.]$name" "$D/metal.audit"
 done
-"$D/blade1" --mode=dev "$source" -o "$D/metal-dev"
-"$D/blade_rel" --mode=release "$source" -o "$D/metal"
+# Check costs in both modes and audit the two host builds that use
+# the verifier's instruction set. Compare raw Release output as well.
+"$D/blade1" --mode=dev --nonfunc "$source" -o "$D/metal-dev"
+"$D/blade_rel" --mode=release --nonfunc "$source" -o "$D/metal"
+"$D/blade_rel" build "$source" -o "$d/audited"
+for verifier in "$D/blade1" "$D/blade_rel"; do
+    "$verifier" verify "$D/metal-dev"
+    "$verifier" verify "$d/audited"
+done
 "$D/metal" >"$image"
-"$D/metal-dev" >"$bad"; cmp "$bad" "$image"
 [ "$(wc -c <"$image")" -eq 24576 ]
+for host in "$D/metal-dev" "$d/audited"; do
+    "$host" >"$bad"
+    cmp "$bad" "$image"
+    "$host" "$image"
+done
 "$D/metal" "$image"
-"$D/metal-dev" "$image"
 
-"$D/blade1" --mode=dev test/blade/image_fixture.blade -o "$D/image-fixture"
+# Lower one actual declaration, not the output ELF. A stack shortfall is
+# diagnosed by TVal; steps and cumulative allocation by --nonfunc.
+undercut() (
+    selected=0
+    while IFS= read -r line; do
+        case $line in
+            "  (fn $1 "*) selected=1 ;;
+            *"($2 "*)
+                if [ "$selected" = 1 ]; then
+                    tail=${line#*"($2 "}
+                    value=${tail%%)*}
+                    line="${line%%"($2 "*}($2 $((value - $3))${tail#"$value"}"
+                    selected=2
+                fi ;;
+        esac
+        printf '%s\n' "$line"
+    done <"$source"
+    [ "$selected" = 2 ]
+)
+undercut emit stack 8 >"$d/small.blade"
+"$D/blade1" --mode=dev --nonfunc "$d/small.blade" -o "$d/small"
+status=0
+"$D/blade_rel" verify "$d/small" || status=$?
+[ "$status" = 8 ]
+for budget in heap steps; do
+    undercut main "$budget" 1 >"$d/small.blade"
+    expected=52
+    if [ "$budget" = steps ]; then expected=53; fi
+    status=0
+    "$D/blade_rel" --mode=release --nonfunc "$d/small.blade" -o "$d/rejected" 2>"$d/log" || status=$?
+    [ "$status" = "$expected" ] && [ ! -f "$d/rejected" ] || exit 1
+    grep -q "^$budget budget: main" "$d/log"
+done
+
+"$D/blade_rel" fmt "$fixture" >"$bad"; cmp "$bad" "$fixture"
+"$D/blade1" --mode=dev --nonfunc "$fixture" -o "$D/image-fixture"
+"$D/blade_rel" --mode=release --nonfunc "$fixture" -o "$d/fixture-rel"
+"$D/image-fixture" <"$image"
+"$d/fixture-rel" <"$image"
 count=0
 reject() {
-    status=0
-    "$D/metal" "$bad" || status=$?
-    if [ "$status" != "$1" ]; then
-        printf 'expected rejection %s, got %d for %s\n' "$1" "$status" "$2" >&2
-        exit 1
-    fi
+    for host in "$D/metal" "$D/metal-dev" "$d/audited"; do
+        status=0
+        "$host" "$bad" >"$d/out" || status=$?
+        if [ "$status" != "$1" ] || [ -s "$d/out" ]; then
+            printf '%s: expected rejection %s, got %d for %s\n' "$host" "$1" "$status" "$2" >&2
+            exit 1
+        fi
+    done
     count=$((count + 1))
 }
 change() {
@@ -43,16 +95,32 @@ change() {
 "$D/image-fixture" 24575 <"$image" >"$bad"; reject 3 short
 "$D/image-fixture" 24577 <"$image" >"$bad"; reject 3 long
 # ELF ident, machine, entry, program count, segment flags and sizes.
-for pos in 0 4 18 24 56 68 104 124 152 160; do change "$pos" ff; done
+for pos in 0 4 18 24 56 68 88 104 112 124 128 144 152 160 168; do change "$pos" ff; done
 # Multiboot2 magic, architecture, length, checksum, entry tag and end tag.
-for pos in 192 196 200 204 208 216 228; do change "$pos" ff; done
+for pos in 192 196 200 204 208 212 216 220 224 228; do change "$pos" ff; done
 # CR3 load, EFER, CR0, far transfer, IDTR fetch, VGA, UART and trap target.
-for pos in 0x11c 0x12c 0x138 0x141 0x213 0x219 0x229 0x26c 0x400; do change "$pos" ff; done
+for pos in 0x11c 0x12c 0x138 0x141 0x20c 0x213 0x219 0x21e 0x229 0x26c 0x276 0x320 0x322 0x400; do change "$pos" ff; done
 # Invalid root, extra PML4 entry, wrong PDPT, huge PD leaf and stray alias.
 change 0x1000 00; change 0x1008 03; change 0x2001 40; change 0x3000 83; change 0x4000 01
 # Cached VGA, writable code, executable table/stack, mapped stack guard.
 change 0x45c0 03; change 0x4800 03; change 0x480f 00; change 0x4857 00; change 0x4830 03
 # GDT, GDTR, IDTR, gate selector and the last IDT reserved byte.
 change 0x80d 00; change 0x818 00; change 0x820 00; change 0x5002 00; change 0x5fff 01
-printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d checks=%d\n' \
-    "$count" "$((2048 + 256 + 8 + count))"
+# Zero padding between the header and text, and after IDTR.
+for pos in 232 255 0x82a 0xfff; do change "$pos" 01; done
+# Recompute the checksum after raising the architecture field to one.
+# A checksum alone is insufficient to establish the required i386 entry.
+"$D/image-fixture" 196 1 <"$image" >"$d/arch"
+"$D/image-fixture" 204 1 <"$d/arch" >"$bad"
+reject 4 architecture
+
+# Check the independent guest probes too. Each altered operand must
+# trip a Blade assertion even when Metal is not involved in inspection.
+for pos in 204 0x20c 0x21e 0x276 0x320 0x4830; do
+    "$D/image-fixture" "$((pos))" 255 <"$image" >"$bad"
+    status=0
+    "$D/image-fixture" <"$bad" || status=$?
+    [ "$status" = 255 ] || exit 1
+done
+printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d host_audits=4 guest_controls=6 budget_controls=3 checks=%d\n' \
+    "$count" "$((2048 + 256 + 8 + count + 4 + 6 + 3))"
