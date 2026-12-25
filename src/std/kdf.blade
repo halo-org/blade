@@ -1,0 +1,258 @@
+(module Kdf
+  (export pbkdf2-hmac-sha256 hmac-sha512 hkdf-extract-sha512 hkdf-expand-sha512
+    hkdf-sha512)
+  (import Hmac Sha256 Sha512)
+
+  (meta interface
+    "Only lengths and the PBKDF2 iteration count are public. Use disjoint output storage. The output slice length selects the exact number of bytes to derive. Public parameter errors return false without writing any output.")
+
+  (meta pbkdf2
+    "RFC 2898 section 5.2 with HMAC-SHA256. Normalize the password once per derivation, not once per iteration. Each block starts with U1 = PRF(P, salt || INT(i)), then XORs in each subsequent U. The work bound charges every iteration of all 256 blocks. The iteration limit is a capacity, not a recommendation.")
+
+  (fn accumulate
+    (params
+      (key (slice u8))
+      (message (slice u8))
+      (iterations u64)
+      (block (array u8 32))) unit
+    (meta ct true)
+    (uses (read key message) (write block))
+    (bounds (stack 1696) (heap 0) (steps 622242614476454))
+
+    (body
+      (var previous (array u8 32))
+      (var next (array u8 32))
+      (call hmac-sha256 key message previous)
+      (for j 0 32
+        (body
+          (put block j (at previous j))))
+
+      (for round 1 16777216
+        (body
+          (when (== round iterations)
+            (body
+              (return unit)))
+          (call hmac-sha256 key previous next)
+          (for j 0 32
+            (body
+              (let byte (at next j))
+              (put block j (^ (at block j) byte))
+              (put previous j byte)))))
+
+      (return unit)))
+
+  (fn pbkdf2-hmac-sha256
+    (params
+      (password (slice u8))
+      (salt (slice u8))
+      (iterations u64)
+      (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read password salt) (write out))
+    (bounds (stack 3072) (heap 0) (steps 159294109318556064))
+    (spec
+      (requires
+        (public (len password) (len salt) iterations (len out))
+        (disjoint out password salt))
+      (ensures
+        (== result
+          (and
+            (and (<= (len password) 65536) (<= (len salt) 1024))
+            (and
+              (and (> iterations 0) (<= iterations 16777216))
+              (and (> (len out) 0) (<= (len out) 8192)))))
+        (select result
+          (== out (pbkdf2.sha256 password salt iterations (len out)))
+          (unchanged out))))
+
+    (body
+      (when (or (> (len password) 65536) (> (len salt) 1024))
+        (body
+          (return false)))
+      (when (or (== iterations 0) (> iterations 16777216))
+        (body
+          (return false)))
+      (when (or (== (len out) 0) (> (len out) 8192))
+        (body
+          (return false)))
+      (var key (array u8 64) (zeros8 64))
+      (var block (array u8 32))
+      (if (> (len password) 64)
+        (body
+          (call digest password block)
+          (for i 0 32
+            (body
+              (put key i (at block i)))))
+        (body
+          (for i 0 64
+            (body
+              (when (< i (len password))
+                (body
+                  (put key i (at password i))))))))
+      (var message (array u8 1028))
+      (for i 0 1024
+        (body
+          (when (< i (len salt))
+            (body
+              (put message i (at salt i))))))
+
+      (for i 0 256
+        (body
+          (let offset (* 32 i))
+          (when (>= offset (len out))
+            (body
+              (return true)))
+          (for j 0 4
+            (body
+              (put message (+ (len salt) j) (u8 (>> (+ i 1) (* 8 (- 3 j)))))))
+
+          (call accumulate key (window message 0 (+ (len salt) 4)) iterations block)
+          (for j 0 32
+            (body
+              (when (< (+ offset j) (len out))
+                (body
+                  (put out (+ offset j) (at block j))))))))
+
+      (return true)))
+
+  (meta hmac
+    "RFC 2104. Fold keys longer than 128 bytes before zero extension. Reuse the inner pad by XORing off ipad and XORing on opad. Each input is subject to the SHA-512 per-slice length limit.")
+
+  (fn hmac-sha512 (params (key (slice u8)) (message (slice u8)) (out (mut-slice u8)))
+    bool
+    (meta ct true)
+    (uses (read key message) (write out))
+    (bounds (stack 2088) (heap 0) (steps 5112487788512))
+    (spec
+      (requires (public-lengths key message out) (disjoint out key message))
+      (ensures
+        (== result
+          (and
+            (== (len out) 64)
+            (and (<= (len key) 4294967295) (<= (len message) 4294967295))))
+        (select result (== out (hmac.sha512 key message)) (unchanged out))))
+
+    (body
+      (when (!= (len out) 64)
+        (body
+          (return false)))
+      (when (or (> (len key) 4294967295) (> (len message) 4294967295))
+        (body
+          (return false)))
+      (var pad (array u8 128) (zeros8 128))
+      (var inner (array u8 64))
+      (if (> (len key) 128)
+        (body
+          (assert (sha512 key inner))
+          (for i 0 64
+            (body
+              (put pad i (at inner i)))))
+        (body
+          (for i 0 128
+            (body
+              (when (< i (len key))
+                (body
+                  (put pad i (at key i))))))))
+      (for i 0 128
+        (body
+          (put pad i (^ (at pad i) 0x36))))
+
+      (assert (sha512-prefixed pad message inner))
+      (for i 0 128
+        (body
+          (put pad i (^ (at pad i) (^ 0x36 0x5c)))))
+
+      (return (sha512-prefixed pad inner out))))
+
+  (fn hkdf-extract-sha512
+    (params (salt (slice u8)) (ikm (slice u8)) (prk (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read salt ikm) (write prk))
+    (bounds (stack 2128) (heap 0) (steps 5112487788518))
+    (spec
+      (requires (public-lengths salt ikm prk) (disjoint prk salt ikm))
+      (ensures
+        (== result
+          (and
+            (== (len prk) 64)
+            (and (<= (len salt) 4294967295) (<= (len ikm) 4294967295))))
+        (select result (== prk (hmac.sha512 salt ikm)) (unchanged prk))))
+
+    (body
+      (return (hmac-sha512 salt ikm prk))))
+
+  (meta hkdf
+    "RFC 5869. Empty salt and 64 zero bytes yield the same padded key. Expand only a pseudorandom key of at least 64 bytes. T(1) omits the previous block. Each following block is HMAC(PRK, T(i-1) || info || i) with a single counter byte.")
+
+  (fn hkdf-expand-sha512
+    (params (prk (slice u8)) (info (slice u8)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read prk info) (write out))
+    (bounds (stack 3392) (heap 0) (steps 1303684386542190))
+    (spec
+      (requires (public-lengths prk info out) (disjoint out prk info))
+      (ensures
+        (== result
+          (and
+            (and (>= (len prk) 64) (<= (len prk) 4294967295))
+            (and (<= (len info) 1024) (<= (len out) 16320))))
+        (select result (== out (hkdf.expand512 prk info (len out))) (unchanged out))))
+
+    (body
+      (when (or (< (len prk) 64) (> (len prk) 4294967295))
+        (body
+          (return false)))
+      (when (or (> (len info) 1024) (> (len out) 16320))
+        (body
+          (return false)))
+      (var message (array u8 1089))
+      (var block (array u8 64))
+      (for i 0 1024
+        (body
+          (when (< i (len info))
+            (body
+              (put message (+ 64 i) (at info i))))))
+
+      (let counter (+ 64 (len info)))
+      (var start u64 64)
+      (for i 0 255
+        (body
+          (let offset (* 64 i))
+          (when (>= offset (len out))
+            (body
+              (return true)))
+          (put message counter (u8 (+ i 1)))
+          (assert
+            (hmac-sha512 prk (window message start (- (+ counter 1) start)) block))
+          (for j 0 64
+            (body
+              (put message j (at block j))
+              (when (< (+ offset j) (len out))
+                (body
+                  (put out (+ offset j) (at block j))))))
+
+          (set! start 0)))
+
+      (return true)))
+
+  (fn hkdf-sha512
+    (params (salt (slice u8)) (ikm (slice u8)) (info (slice u8)) (out (mut-slice u8)))
+    bool
+    (meta ct true)
+    (uses (read salt ikm info) (write out))
+    (bounds (stack 3528) (heap 0) (steps 1308796874330728))
+    (spec
+      (requires (public-lengths salt ikm info out) (disjoint out salt ikm info))
+      (ensures
+        (== result
+          (and
+            (and (<= (len salt) 4294967295) (<= (len ikm) 4294967295))
+            (and (<= (len info) 1024) (<= (len out) 16320))))
+        (select result (== out (hkdf.sha512 salt ikm info (len out))) (unchanged out))))
+
+    (body
+      (var prk (array u8 64))
+      (when (not (hkdf-extract-sha512 salt ikm prk))
+        (body
+          (return false)))
+      (return (hkdf-expand-sha512 prk info out)))))
