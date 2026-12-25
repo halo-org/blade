@@ -13,6 +13,7 @@ for mode in dev release; do
         test/blade/loop_check.blade -o "$d/test"
     if [[ $mode == release ]]; then
         grep -aqF $'\x0f\x4d\xc2' "$d/leaf"
+        grep -aqF $'\x0f\x94\xc0\x08\xc2' "$d/test"
         grep -aqF $'\x80\x3c\x0e' "$d/test"
         grep -aqF $'\x0f\x50\xd3' "$d/test"
         grep -aqF $'\xc4\xe2\x75' "$d/test"
@@ -25,7 +26,10 @@ for mode in dev release; do
         'write loop index past end' 'bad tag in the lookup table' \
         'bad key in the lookup table range' 'one byte short in the lookup table case' \
         'starting after end of text in lookup table case' \
-        'scan past the slice before the limit in byte loop'; do
+        'scan past the slice before the limit in byte loop' \
+        'short common prefix cannot match any alternative even at position zero' \
+        'unknown key matches the first byte but none of the remaining bytes' \
+        'position outside the slice must fail even if its end would wrap around'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
