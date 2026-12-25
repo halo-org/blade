@@ -29,7 +29,12 @@ status() {
 }
 
 expose() {
-    sed -E "s/^(\s*\(export [^)]*)\)/\1 $2)/" "src/$1.blade" >"$d/${1##*/}.blade"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            '  (export '*')') printf '%s %s)\n' "${line%)}" "$2" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <"src/$1.blade" >"$d/${1##*/}.blade"
 }
 
 verify() {
