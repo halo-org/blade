@@ -42,12 +42,25 @@ for mode in dev release; do
     "$tmp/guarded"
     checks=$((checks+1))
     # Direct checks every declaration, not just functions reachable from main.
-    for module in arena std/chacha20 std/linux std/ring std/slab std/sort; do
+    modules=0
+    for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade; do
         entry=entry
-        if [ "$module" = std/sort ]; then entry=sort; fi
-        "$compiler" --nonfunc "--mode=$mode" "src/$module.blade" "$fixtures/$entry.blade" -o "$tmp/strict"
-        "$compiler" "--mode=$mode" "src/$module.blade" "$fixtures/$entry.blade" -o "$tmp/control"
+        set -- "$module"
+        case $module in
+            src/parse.blade) set -- "$@" src/lex.blade ;;
+            src/std/sort.blade) entry=sort ;;
+            src/std/hmac.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade ;;
+            src/std/hkdf.blade|src/std/aead_stream.blade)
+                set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade
+                if [ "$module" = src/std/aead_stream.blade ]; then
+                    set -- "$@" src/std/hkdf.blade src/std/chacha20.blade
+                fi ;;
+            src/std/ed25519.blade) set -- "$@" src/std/ct.blade src/std/sha512.blade ;;
+        esac
+        "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/strict"
+        "$compiler" "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/control"
         cmp "$tmp/strict" "$tmp/control"
+        modules=$((modules+1))
         checks=$((checks+1))
         if [ "$entry" = sort ]; then
             "$tmp/strict"
@@ -55,9 +68,12 @@ for mode in dev release; do
         fi
     done
     "$compiler" "--mode=$mode" --nonfunc src/arena.blade src/lex.blade src/parse.blade \
-        "$fixtures/frontend.blade" -o "$tmp/frontend"
+        src/std/*.blade "$fixtures/frontend.blade" -o "$tmp/frontend"
     "$tmp/frontend"
-    checks=$((checks+1))
+    "$compiler" "--mode=$mode" src/arena.blade src/lex.blade src/parse.blade \
+        src/std/*.blade "$fixtures/frontend.blade" -o "$tmp/control"
+    cmp "$tmp/frontend" "$tmp/control"
+    checks=$((checks+2))
     # Positivity is mandatory even without --nonfunc. Neither gate may
     # truncate a previously published executable on a failed recompile.
     for case in nested heap; do
@@ -105,7 +121,7 @@ for mode in dev release; do
     cmp "$tmp/reordered" "$tmp/plain"
     checks=$((checks+4))
     # Newer Direct versions resolve declared functions before builtins and
-    # support raw syscalls. Both examples compile when strict mode is off.
+    # support raw syscalls. These examples compile when strict mode is off.
     for case in shadow-call raw-heap unknown-syscall heap-changed heap-inside \
         heap-shadowed heap-short heap-sibling; do
         "$compiler" "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/plain"
@@ -155,6 +171,15 @@ for mode in dev release; do
     # Count rejections, native program exits, byte comparisons, cache hits
     # and the warm-cache rejection (not compilation or timing samples).
     checks=$((checks + count + 2 + 4 + 4 + 3 + 2))
-    printf '%s: 7 native programs, 4 rank claims, %s rejected modules\n' "$mode" "$count"
+    printf '%s: %s strict modules, 7 native programs, 4 rank claims, %s rejected modules\n' \
+        "$mode" "$modules" "$count"
 done
+
+# Exercise the audited profile independently of raw Release. This checks
+# command selection as well as the strict front end and sort declarations.
+"$bin/blade_rel" --nonfunc build src/arena.blade src/lex.blade src/parse.blade \
+    src/std/sort.blade "$fixtures/frontend.blade" -o "$tmp/audited"
+"$bin/blade_rel" verify "$tmp/audited"
+"$tmp/audited"
+checks=$((checks+2))
 printf 'nonfunc_checks=%s\n' "$checks"
