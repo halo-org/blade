@@ -2872,6 +2872,63 @@
       (call bind o done)
       (return true)))
 
+  (meta narrow-immediate
+    "A u32 value combined with a small literal is truncated after arithmetic. EAX and ECX writes do that truncation and clear the high half. Leave comparisons, divisors and shifts outside 0..31 on the ordinary checked path.")
+
+  (fn narrow-imm (params (o (ref Buffer)) (k u64) (n u64) (r u64)) bool
+    (uses (write o))
+    (bounds (stack 120) (steps 4096))
+
+    (body
+      (when (and (or (== k 8) (== k 13)) (< n 32))
+        (body
+          (call le o (+ 0xe0c1 (* (+ r (* 8 (u64 (== k 13)))) 256)) 2)
+          (call byte o n)
+          (return true)))
+      (let op (imm8-op k))
+      (when (or (== op 0) (or (== op 0xf88348) (> n 127)))
+        (body
+          (return false)))
+      (var m u64 r)
+      (when (== k 3)
+        (body
+          (set! m (* r 9))))
+      (call le o (+ (>> op 8) (* m 256)) 2)
+      (call byte o n)
+      (return true)))
+
+  (fn narrow-rhs (params (c (ref Driver)) (id u64)) u64
+    (uses (write c))
+    (bounds (stack 360) (steps 1073741824))
+
+    (body
+      (when (!= (next c id) (+ id 3))
+        (body
+          (return 0)))
+      (let name (+ id 1))
+      (when (or (!= (kind c name) TokName) (!= (kind c (+ id 2)) TokInteger))
+        (body
+          (return 0)))
+      (when (equal (word c name) "unit")
+        (body
+          (return 0)))
+      (let slot (find-slot c name))
+      (when (or (== slot 0) (!= (field (at (field c locals) (- slot 1)) ty) 4))
+        (body
+          (return 0)))
+      (let k (kind c id))
+      (when (and (> k 14) (!= k 64))
+        (body
+          (return 0)))
+      (let o (field c out))
+      (let saved (field o used))
+      (call read-location c name true 8)
+      (when (narrow-imm o k (number c (+ id 2)) 1)
+        (body
+          (return 4)))
+      (set! (field o used) saved)
+      (return 0)))
+
   (fn arith (params (c (ref Driver)) (id u64) (flags bool)) u64
     (uses (write c))
     (bounds (stack 257512) (steps 72057594037927936))
@@ -2934,6 +2991,9 @@
               (call le o 0x048d48 3)
               (call byte o (* 64 (+ 1 (+ (u64 (> n 3)) (u64 (> n 5))))))
               (return (cast-value o t))))
+          (when (and (field c tuned) (and (== t 4) (narrow-imm o k n 0)))
+            (body
+              (return 4)))
           (when
             (and
               (field c tuned)
@@ -2993,7 +3053,10 @@
                   (call le o 0xb948 2)
                   (call le o v 8))))
             (body
-              (set! rhs (simple-index c b))))
+              (set! rhs (simple-index c b))
+              (when (and (field c tuned) (== rhs 0))
+                (body
+                  (set! rhs (narrow-rhs c b))))))
           (when
             (and
               (== rhs 0)
