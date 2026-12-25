@@ -5,6 +5,12 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 unset S1
 
+case "$#:${1:-}" in
+    0:) full=0 ;;
+    1:--full) full=1 ;;
+    *) printf "usage: %s [--full]\n" "$0" >&2; exit 1 ;;
+esac
+
 # /proc/uptime supplies monotonic centiseconds without an external date or
 # time command. Prefix the fraction with 1 so 08 and 09 are not octal.
 now_ms() {
@@ -47,6 +53,7 @@ boot=$(now_ms)
 total=2
 printf 'ok  %-24s %6d\n' 'dev/release fixed points' "$total"
 run 'CLI' 'checks controls' ./test/test_cli_native.sh build
+run 'LL(1) grammar tables' 'table_bytes grammar_controls' ./test/blade/check_grammar_table.sh
 run 'hex0/asm0' seed_checks ./test/blade/check_seed.sh
 run 'Lisp0/boot' 'lisp_checks identical_erased native_runs' ./test/blade/check_lisp_boot.sh build/lisp0
 run 'native dev/release' 'checks controls' ./test_native.sh build
@@ -56,6 +63,14 @@ run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
 if [ -f test/blade/check_std.sh ]; then
     run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls' \
         ./test/blade/check_std.sh --built
+fi
+
+if [ "$full" -eq 1 ]; then
+    run "deterministic schedules" "replayed findings_minimized" ./test/blade/dst.sh --check
+    run "seed execution model" "traces undefined_flag_controls" ./test/blade/check_verify_seed.sh
+    run "kernel self-check" "replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected" \
+        ./test/blade/check_kernel_self.sh
+    run "ARM64" "headers instructions mutations rejections" ./test/arm64/check.sh
 fi
 
 # One complete input per benchmark. --check stops after checking the first

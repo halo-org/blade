@@ -70,8 +70,8 @@ for mode in dev release; do
     done
     # Ordinary, strict and cached builds have the same proof stream. Reuse a
     # single module pair in both flag orders, including a warm ordinary build.
-    cp "$fixtures/good.blade" "$tmp/app.blade"
-    cp "$fixtures/lib.blade" "$tmp/lib.blade"
+    "$bin/blade_rel" fmt "$fixtures/good.blade" >"$tmp/app.blade"
+    "$bin/blade_rel" fmt "$fixtures/lib.blade" >"$tmp/lib.blade"
     cached() {
         "$compiler" "--mode=$mode" "$@" "$tmp/app.blade" "$tmp/lib.blade" \
             -o "$tmp/replay" 2>"$tmp/cache-log"
@@ -89,7 +89,7 @@ for mode in dev release; do
     cached --cache --nonfunc
     cached --cache
     # A warm proof cache is not permission to bypass the stricter profile.
-    cp "$fixtures/heap.blade" "$tmp/app.blade"
+    "$bin/blade_rel" fmt "$fixtures/heap.blade" >"$tmp/app.blade"
     "$compiler" "--mode=$mode" --cache "$tmp/app.blade" "$tmp/lib.blade" \
         -o "$tmp/plain" 2>"$tmp/cache-log"
     code=0

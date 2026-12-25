@@ -21,6 +21,11 @@ checks the Multiboot2 image without booting a guest. The summary counts
 reported checks and controls, not timing repetitions. Times come from
 `/proc/uptime` at 10 ms resolution.
 
+Run `./test.sh --full` to also replay deterministic schedules, compare seed
+execution against the instruction model, check the proof kernel against
+mutations and verify ARM64 images. The ARM64 suite inspects the binaries
+on x86-64 Linux. It does not run them. Both modes use the same tools.
+
 To run with only the required tools on `PATH`, use the following setup.
 The bootstrap and some suites also invoke `/bin/bash` by absolute path.
 

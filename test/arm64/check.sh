@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")/../.."
+case $0 in */*) cd "${0%/*}/../.." ;; esac
 d=build/arm64
 mkdir -p "$d"
 for name in hello fib sum forms; do
@@ -17,7 +17,7 @@ reject() {
     status=0
     ./build/blade_rel build --target=arm64 "$1" -o "$d/rejected" || status=$?
     if [ "$status" -ne 7 ] || [ -e "$d/rejected" ]; then
-        echo "unexpected backend status $status for $(cat "$1")" >&2
+        echo "unexpected backend status $status for $1" >&2
         exit 1
     fi
 }
@@ -30,4 +30,4 @@ for words in '' '(bytes 1)' '(unknown)' '(ret)' '(ret 32)' '(svc 0)' \
     reject "$d/invalid.blade"
 done
 reject test/arm64/check.blade
-echo 'arm64: 4 ELF headers, 78 instructions, 70 payload bytes, 862 mutations, 20 rejections'
+echo 'arm64 headers=4 instructions=78 payload_bytes=70 mutations=862 rejections=20'

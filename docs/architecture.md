@@ -78,6 +78,14 @@ memory safety, termination, constant-time execution or all declared bounds.
 
 ## Retiring host tools
 
+Both native test modes run the [grammar table checker](../test/blade/check_grammar_table.blade).
+It expands postfix operators in `grammar/blade.ebnf`, computes nullable, FIRST and
+FOLLOW sets and rejects overlapping predictions. It then rebuilds the parser
+states and compares every byte of `Column`, `Row` and `Edges` in `src/parse.blade`.
+It checks token numbering against Lex but does not interpret the terminal
+regular expressions or check the separate Core grammar. Run
+`./test/blade/check_grammar_table.sh` to check the tables and their negative controls.
+
 None of the C, assembly or Python files under `grammar/`, `test/` or `bench/`
 are bootstrap inputs. Keep each check until its replacement covers the same
 positive and negative cases. Audit standalone targets as well as
