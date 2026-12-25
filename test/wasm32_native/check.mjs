@@ -258,3 +258,46 @@ assert.equal(load(compile(sample, 'offset')).run(10), 447);
 writeFileSync(sample, raw('(return (load8 62 4294967295))'));
 assert.throws(() => load(compile(sample, 'offset-trap')).run(0), WebAssembly.RuntimeError);
 console.log('signed_boundaries=true exact_memarg=true');
+
+// Checked slice arguments are address/length pairs, including on internal calls.
+const slices = load(compile('slices.blade', 'slices'));
+const memory = new Uint8Array(slices.memory.buffer);
+const end = memory.length;
+assert.equal(slices.sum(end, 0), 0);
+for (let n = 1; n <= 128; ++n) {
+    const base = end - n;
+    memory.set(bytes.subarray(0, n), base);
+    const i = n >> 1;
+    const sum = bytes.subarray(0, n).reduce((a, b) => a + b, 0);
+    assert.equal(slices.sum(base, n), sum);
+    assert.equal(slices.change(base, n, i, 0x15a), sum - bytes[i] + 0x5a);
+    assert.equal(memory[base + i], 0x5a);
+}
+for (let i = 0; i < 3; ++i) {
+    assert.equal(slices.literal(i), 97 + 10 + 34 + 92 + 5 + 65 + i);
+    assert.equal(slices.lookup(i), 3 ^ [5, 9, 0xfedcba98][i]);
+}
+const view = new DataView(memory.buffer);
+view.setUint32(71, 0xaabbccdd, true);
+assert.equal(slices.word(67, 2, 101, 3, 1) >>> 0, 0xaabbcce0);
+assert.equal(view.getUint32(105, true), 0xaabbcce0);
+const before = memory.slice();
+for (const trap of [() => slices.sum(-1, 0), () => slices.sum(end, 1),
+                    () => slices.change(100, 0, 0, 11), () => slices.change(100, 3, 3, 42),
+                    () => slices.change(100, 2, -1, 42), () => slices.literal(3),
+                    () => slices.lookup(3), () => slices.lookup(0x40000000),
+                    () => slices.word(end - 3, 1, 101, 1, 0),
+                    () => slices.word(67, 2, 101, 1, 1),
+                    () => slices.word(67, 0x40000001, 101, 1, 0)]) {
+    assert.throws(trap, WebAssembly.RuntimeError);
+    assert.deepEqual(memory, before);
+}
+const checked = body => fixture(body).replace('(import)', '(import) (meta checked-slices true)');
+reject(fixture('(return (len p))').replace('(p u32)', '(p (slice u8))'), 4);
+reject(checked('(return (len p))'), 4);
+reject(checked('(put "abc" 0 0) (return p)'), 4);
+reject(checked('(return (len "' + 'A'.repeat(65537) + '"))'), 4);
+reject(checked('(return (len p))').replace('(p u32)', '(p (slice u16))'), 4);
+reject(checked('(return (run "a"))').replace('(p u32)', '(p (mut-slice u8))'), 4);
+reject(checked('(return p)').replace('checked-slices true', 'checked-slices false'), 4);
+console.log('checked_slices=true bounds_traps=11 slice_rejections=7');
