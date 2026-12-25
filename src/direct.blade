@@ -54,6 +54,7 @@
     (traced bool 210)
     (strict bool 211)
     (caching bool 212)
+    (templates bool 213)
     (entry u64 216)
     (proof-code (mut-slice Inst) 224)
     (goals (mut-slice VC) 240)
@@ -599,7 +600,7 @@
 
     (body
       (var m u64 1)
-      (while (< m (field c count))
+      (while (and (< m (field c count)) (== (kind c m) TokModule))
         (decreases (- (field c count) m))
         (body
           (when (and (!= m skip) (same c id (+ m 1)))
@@ -627,7 +628,7 @@
 
   (fn declare-file (params (c (ref Driver)) (start u64)) bool
     (uses (write c))
-    (bounds (stack 168) (steps 1125899906842624))
+    (bounds (stack 184) (steps 1125899906842624))
 
     (body
       (when (!= (find-module c (+ start 1) start) 0)
@@ -641,11 +642,19 @@
           (when
             (or (== k TokInstance) (and (== k TokFn) (== (kind c (+ d 2)) TokGeneric)))
             (body
-              (return false)))
+              (set! c.templates true)
+              (when (== k TokFn)
+                (body
+                  (set! (field (at c.nodes d) kind) TokGeneric)
+                  (when (equal (word c (+ d 1)) "main")
+                    (body
+                      (return false)))))))
           (when
             (or
-              (or (== k TokFn) (== k TokStruct))
-              (or (== k TokEnum) (or (== k 58) (== k 24))))
+              (== k TokInstance)
+              (or
+                (or (== k TokFn) (== k TokStruct))
+                (or (== k TokEnum) (or (== k 58) (== k 24)))))
             (body
               (let key (at (field c symbol) (+ d 1)))
               (when (== (at (field c binding) key) start)
@@ -660,7 +669,9 @@
               (when
                 (and
                   (== (len (field c evidence)) 0)
-                  (and (== k TokFn) (equal (word c (+ d 1)) "main")))
+                  (and
+                    (or (== k TokFn) (== k TokInstance))
+                    (equal (word c (+ d 1)) "main")))
                 (body
                   (when (!= (field c entry) 0)
                     (body
@@ -701,7 +712,7 @@
     (body
       (var m u64 1)
       (let end (field c count))
-      (while (< m end)
+      (while (and (< m end) (== (kind c m) TokModule))
         (decreases (- end m))
         (body
           (let exports (+ m 2))
@@ -10665,7 +10676,7 @@
 
   (fn select-profile (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 472) (steps 18014398509481984))
+    (bounds (stack 480) (steps 18014398509481984))
 
     (body
       (when
@@ -10691,11 +10702,18 @@
                         (body
                           (set! (field c extensions) true)))))))))))
 
+      (var skip u64 0)
       (for i 1 (field c count)
         (invariant (<= i (field c count)))
         (body
           (let k (kind c i))
-          (when (or (field c extensions) (or (== k TokFor) (== k TokWhile)))
+          (when (and (>= i skip) (== k TokGeneric))
+            (body
+              (set! skip (next c i))))
+          (when
+            (or
+              (field c extensions)
+              (and (>= i skip) (or (== k TokFor) (== k TokWhile))))
             (body
               (set! (field c tuned) true)
               (return unit)))))
@@ -10818,6 +10836,618 @@
       (set! (field o used) (- n drop))
       (return (not (field o error)))))
 
+  (meta specialization
+    "Templates retain their source nodes and a non-callable declaration tag. Each instance occupies one declaration slot. Clone into the unused tail of the node arena, before proving or compiling any function. Only substituted names change resolution scope.")
+
+  (fn generic-error (params (c (ref Driver)) (i u64)) unit
+    (uses linux (read c))
+    (bounds (stack 168) (steps 4096))
+
+    (body
+      (call write 2 "Invalid generic declaration or instance: ")
+      (call die c i 4)
+      (return unit)))
+
+  (fn formal-name (params (c (ref Driver)) (f u64)) u64
+    (uses (read c))
+    (bounds (stack 72) (steps 512))
+
+    (body
+      (return (+ f (u64 (== (kind c f) TokNeeds))))))
+
+  (fn formal (params (c (ref Driver)) (t u64) (name u64)) u64
+    (uses (read c))
+    (bounds (stack 136) (steps 4294967296))
+
+    (body
+      (var f u64 (+ t 3))
+      (let end (next c (+ t 2)))
+      (while (< f end)
+        (decreases (- end f))
+        (body
+          (when (same c name (formal-name c f))
+            (body
+              (return f)))
+          (set! f (next c f))))
+
+      (return 0)))
+
+  (fn argument-for (params (c (ref Driver)) (t u64) (r u64) (f u64)) u64
+    (uses (read c))
+    (bounds (stack 88) (steps 4294967296))
+
+    (body
+      (var i u64 (+ t 3))
+      (var arg u64 (+ r 3))
+      (while (< i f)
+        (decreases (- f i))
+        (body
+          (set! i (next c i))
+          (set! arg (+ arg 1))))
+
+      (return arg)))
+
+  (meta actuals
+    "Actual types are unsigned integers or nominal records containing only primitive scalar fields. Operation signatures are by value. References, slices and nested aggregates are outside the initial needs fragment.")
+
+  (fn generic-type (params (c (ref Driver)) (id u64) (signature bool) (result-pos bool))
+    u64
+    (uses linux (read c))
+    (bounds (stack 344) (steps 562949953421312))
+
+    (body
+      (when (!= (kind c id) TokName)
+        (body
+          (call generic-error c id)))
+      (let v (primitive (word c id)))
+      (when (!= v 0)
+        (body
+          (when
+            (or
+              (and (>= v 2) (<= v 5))
+              (and signature (or (== v 1) (and result-pos (== v 10)))))
+            (body
+              (return v)))
+          (call generic-error c id)))
+      (let d (resolve c id))
+      (when (!= (kind c d) TokStruct)
+        (body
+          (call generic-error c id)))
+      (var f u64 (members c d))
+      (while (< f (next c d))
+        (decreases (- (next c d) f))
+        (body
+          (let x (primitive (word c (+ f 1))))
+          (when (or (!= (kind c (+ f 1)) TokName) (or (== x 0) (and (> x 9) (!= x 13))))
+            (body
+              (call generic-error c id)))
+          (set! f (next c f))))
+
+      (return (+ d 256))))
+
+  (fn needed-type (params (c (ref Driver)) (t u64) (r u64) (id u64) (result-pos bool))
+    u64
+    (uses linux (read c))
+    (bounds (stack 400) (steps 1125899906842624))
+
+    (body
+      (when (!= (kind c id) TokName)
+        (body
+          (call generic-error c id)))
+      (let f (formal c t id))
+      (when (== f 0)
+        (body
+          (return (generic-type c id true result-pos))))
+      (when (== (kind c f) TokNeeds)
+        (body
+          (call generic-error c id)))
+      (when (== r 0)
+        (body
+          (return 0)))
+      (return (generic-type c (argument-for c t r f) false false))))
+
+  (fn parameter-names (params (c (ref Driver)) (t u64) (params-id u64)) unit
+    (uses linux (read c))
+    (bounds (stack 216) (steps 281474976710656))
+
+    (body
+      (var p u64 (+ params-id 1))
+      (while (< p (next c params-id))
+        (decreases (- (next c params-id) p))
+        (body
+          (when (!= (formal c t p) 0)
+            (body
+              (call generic-error c p)))
+          (var q u64 (+ params-id 1))
+          (while (< q p)
+            (decreases (- p q))
+            (body
+              (when (same c p q)
+                (body
+                  (call generic-error c p)))
+              (set! q (next c q))))
+
+          (set! p (next c p))))
+
+      (return unit)))
+
+  (fn template-header (params (c (ref Driver)) (t u64)) unit
+    (uses linux (read c))
+    (bounds (stack 27136) (steps 4503599627370496))
+
+    (body
+      (let params-id (next c (+ t 2)))
+      (when (!= (primitive (word c (+ t 1))) 0)
+        (body
+          (call generic-error c (+ t 1))))
+      (call parameter-names c t params-id)
+      (for i (+ params-id 1) (next c (next c params-id))
+        (body
+          (when (== (kind c i) TokName)
+            (body
+              (let key (formal c t i))
+              (if (== key 0)
+                (body
+                  (call resolve-type c i))
+                (body
+                  (when (== (kind c key) TokNeeds)
+                    (body
+                      (call generic-error c i)))))))))
+
+      (var f u64 (+ t 3))
+      (while (< f params-id)
+        (decreases (- params-id f))
+        (body
+          (let id (formal-name c f))
+          (when
+            (or
+              (same c id (+ t 1))
+              (or (!= f (formal c t id)) (!= (primitive (word c id)) 0)))
+            (body
+              (call generic-error c id)))
+          (when (== (kind c f) TokNeeds)
+            (body
+              (let args (+ f 2))
+              (call parameter-names c t args)
+              (var p u64 (+ args 1))
+              (while (< p (next c args))
+                (decreases (- (next c args) p))
+                (body
+                  (call needed-type c t 0 (+ p 1) false)
+                  (set! p (next c p))))
+
+              (call needed-type c t 0 (next c args) true)))
+          (set! f (next c f))))
+
+      (for i (last-child c t) (next c t)
+        (body
+          (let k (kind c i))
+          (when (or (== k 38) (or (== k 60) (== k TokFor)))
+            (body
+              (when (!= (formal c t (+ i 1)) 0)
+                (body
+                  (call generic-error c (+ i 1))))))))
+
+      (return unit)))
+
+  (fn check-operation
+    (params (c (ref Driver)) (t u64) (r u64) (f u64) (actual u64) (ct bool)) unit
+    (uses linux (write c))
+    (bounds (stack 512) (steps 4503599627370496))
+
+    (body
+      (let d (resolve c actual))
+      (when (or (!= (kind c d) TokFn) (!= (primitive (word c actual)) 0))
+        (body
+          (call generic-error c actual)))
+      (when (and ct (!= (machine-policy c d) 8))
+        (body
+          (call generic-error c actual)))
+      (let expected (next c (+ f 2)))
+      (let ret (next c (+ d 2)))
+      (var a u64 (+ f 3))
+      (var b u64 (+ d 3))
+      (while (< a expected)
+        (decreases (- expected a))
+        (body
+          (when
+            (or
+              (>= b ret)
+              (!=
+                (needed-type c t r (+ a 1) false)
+                (generic-type c (+ b 1) true false)))
+            (body
+              (call generic-error c actual)))
+          (set! a (next c a))
+          (set! b (next c b))))
+
+      (when
+        (or
+          (!= b ret)
+          (!= (needed-type c t r expected true) (generic-type c ret true true)))
+        (body
+          (call generic-error c actual)))
+      (put c.pc d 2)
+      (return unit)))
+
+  (fn copy-token (params (c (ref Driver)) (out-id u64) (id u64) (value u64) (end u64))
+    unit
+    (uses (write c))
+    (bounds (stack 80) (steps 4096))
+
+    (body
+      (let node (ref (at c.nodes out-id)))
+      (put c.nodes out-id (at c.nodes value))
+      (set! node.kind (kind c id))
+      (set! node.end end)
+      (put c.module-id out-id (owner c value))
+      (put c.symbol out-id (at c.symbol value))
+      (return unit)))
+
+  (meta helper-instances
+    "A private helper can project a subset of its caller's formals by name and kind. Intern projected requests per consuming module, in first-use order. An unspellable fresh symbol for each private clone prevents consumer capture. Repeated edges reuse the same request, including on cycles.")
+
+  (fn helper-request (params (c (ref Driver)) (t u64) (r u64) (helper u64) (first u64))
+    u64
+    (uses linux (write c))
+    (bounds (stack 408) (steps 4503599627370496))
+
+    (body
+      (when
+        (or
+          (!= (owner c t) (owner c helper))
+          (contains c (+ (owner c helper) 2) (+ helper 1)))
+        (body
+          (call generic-error c (+ helper 1))))
+      (let requests (view-as u64 c.values))
+      (for j first c.globals
+        (body
+          (let q (at requests j))
+          (when (and (== (owner c q) (owner c r)) (== (resolve c (+ q 2)) helper))
+            (body
+              (var match bool true)
+              (var f u64 (+ helper 3))
+              (var a u64 (+ q 3))
+              (while (< f (next c (+ helper 2)))
+                (decreases (- (next c (+ helper 2)) f))
+                (body
+                  (let key (formal c t (formal-name c f)))
+                  (when (or (== key 0) (!= (kind c key) (kind c f)))
+                    (body
+                      (call generic-error c f)))
+                  (when (not (same c a (argument-for c t r key)))
+                    (body
+                      (set! match false)))
+                  (set! f (next c f))
+                  (set! a (+ a 1))))
+
+              (when match
+                (body
+                  (return (+ q 1))))))))
+
+      (let q c.count)
+      (when (or (>= c.globals (len c.decl)) (> (+ q 3) (len c.nodes)))
+        (body
+          (call generic-error c helper)))
+      (var f u64 (+ helper 3))
+      (var a u64 (+ q 3))
+      (while (< f (next c (+ helper 2)))
+        (decreases (- (next c (+ helper 2)) f))
+        (body
+          (let key (formal c t (formal-name c f)))
+          (when (or (== key 0) (or (!= (kind c key) (kind c f)) (>= a (len c.nodes))))
+            (body
+              (call generic-error c f)))
+          (let arg (argument-for c t r key))
+          (call copy-token c a arg arg (+ a 1))
+          (set! f (next c f))
+          (set! a (+ a 1))))
+
+      (call copy-token c q r r a)
+      (call copy-token c (+ q 1) (+ helper 1) (+ helper 1) (+ q 2))
+      (put c.symbol (+ q 1) (+ q 1))
+      (put c.module-id (+ q 1) (owner c r))
+      (call copy-token c (+ q 2) (+ helper 1) (+ helper 1) (+ q 3))
+      (set! c.count a)
+      (put requests c.globals q)
+      (put c.decl c.globals q)
+      (set! c.globals (+ c.globals 1))
+      (return (+ q 1))))
+
+  (fn specialized-name
+    (params
+      (c (ref Driver))
+      (t u64)
+      (r u64)
+      (id u64)
+      (first u64)
+      (type-pos bool)
+      (code bool)) u64
+    (uses linux (write c))
+    (bounds (stack 496) (steps 9007199254740992))
+
+    (body
+      (let k (kind c id))
+      (when (and (!= k TokName) (!= k TokHead))
+        (body
+          (return id)))
+      (let call-pos (or (== k TokHead) (== (kind c (- id 1)) 23)))
+      (let f (formal c t id))
+      (when (!= f 0)
+        (body
+          (when (== (kind c f) TokNeeds)
+            (body
+              (when (or type-pos (and code (not call-pos)))
+                (body
+                  (call generic-error c id)))))
+          (when
+            (and (== (kind c f) TokName) (and code (not (or type-pos (== k TokHead)))))
+            (body
+              (call generic-error c id)))
+          (return (argument-for c t r f))))
+      (when (or type-pos (not call-pos))
+        (body
+          (return id)))
+      (when (same c id (+ t 1))
+        (body
+          (return (+ r 1))))
+      (let d (find-decl c id))
+      (when (and (!= d 0) (== (kind c d) TokGeneric))
+        (body
+          (return (helper-request c t r d first))))
+      (return id)))
+
+  (fn specialize (params (c (ref Driver)) (r u64) (first u64)) u64
+    (uses linux (write c))
+    (bounds (stack 736) (steps 18014398509481984))
+
+    (body
+      (let t (resolve c (+ r 2)))
+      (when (!= (primitive (word c (+ r 1))) 0)
+        (body
+          (call generic-error c (+ r 1))))
+      (when (!= (kind c t) TokGeneric)
+        (body
+          (call generic-error c (+ r 2))))
+      (let params-id (next c (+ t 2)))
+      (var f u64 (+ t 3))
+      (var a u64 (+ r 3))
+      (while (< f params-id)
+        (decreases (- params-id f))
+        (body
+          (when (>= a (next c r))
+            (body
+              (call generic-error c (+ r 1))))
+          (when (== (kind c f) TokName)
+            (body
+              (call generic-type c a false false)))
+          (set! a (+ a 1))
+          (set! f (next c f))))
+
+      (when (!= a (next c r))
+        (body
+          (call generic-error c (+ r 1))))
+      (let d c.count)
+      (let delta (- (+ d 2) params-id))
+      (let end (+ delta (next c t)))
+      (when (> end (len c.nodes))
+        (body
+          (call generic-error c (+ r 1))))
+      (set! c.count end)
+      (call copy-token c d t t end)
+      (set! (field (at c.nodes d) kind) TokFn)
+      (put c.module-id d (owner c r))
+      (call copy-token c (+ d 1) (+ r 1) (+ r 1) (+ d 2))
+      (let body-id (last-child c t))
+      (var ghost-end u64 body-id)
+      (var type-end u64 (next c (next c params-id)))
+      (for i params-id (next c t)
+        (body
+          (when (or (== (kind c i) 35) (== (kind c i) 25))
+            (body
+              (set! ghost-end (next c i))))
+          (when (and (> i body-id) (== (kind c (- i 2)) 60))
+            (body
+              (set! type-end (next c i))))
+          (let type-pos
+            (or
+              (< i type-end)
+              (and (== (kind c (- i 1)) TokHead) (equal (word c (- i 1)) "view-as"))))
+          (let id (specialized-name c t r i first type-pos (>= i ghost-end)))
+          (call copy-token c (+ delta i) i id (+ delta (next c i)))))
+
+      (when (== c.entry r)
+        (body
+          (set! c.entry d)))
+      (for j 0 (len c.memo)
+        (body
+          (let row (ref (at c.memo j)))
+          (when (== row.root (owner c r))
+            (body
+              (set! row.extra (+ row.extra (- end d)))))))
+
+      (put c.pc d 1)
+      (return d)))
+
+  (fn read-only (params (c (ref Driver)) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 264) (steps 562949953421312))
+
+    (body
+      (let uses-id (slot c d 59))
+      (when (== uses-id 0)
+        (body
+          (return unit)))
+      (var i u64 (+ uses-id 1))
+      (while (< i (next c uses-id))
+        (decreases (- (next c uses-id) i))
+        (body
+          (when (or (!= (kind c i) TokHead) (not (equal (word c i) "read")))
+            (body
+              (call generic-error c i)))
+          (for j (+ i 1) (next c i)
+            (body
+              (var p u64 (+ d 3))
+              (let end (next c (+ d 2)))
+              (while (and (< p end) (not (same c p j)))
+                (decreases (- end p))
+                (body
+                  (set! p (next c p))))
+
+              (when (== p end)
+                (body
+                  (call generic-error c j)))))
+
+          (set! i (next c i))))
+
+      (return unit)))
+
+  (meta instance-closure
+    "Reachable functions start at 1, operation closures at 2. Add 2 once all callees have passed. An upgrade to read-only reopens a previously checked function. No progress means a call cycle. Only ordinary direct self-recursion bypasses this walk.")
+
+  (fn instance-edges
+    (params (c (ref Driver)) (d u64) (r u64) (mode u64) (changed (mut-slice u8))) bool
+    (uses linux (write c changed))
+    (bounds (stack 400) (steps 1125899906842624))
+
+    (body
+      (let pure (== mode 2))
+      (when pure
+        (body
+          (call read-only c d)))
+      (var ready bool true)
+      (when (!= r 0)
+        (body
+          (let t (resolve c (+ r 2)))
+          (var f u64 (+ t 3))
+          (var a u64 (+ r 3))
+          (while (< f (next c (+ t 2)))
+            (decreases (- (next c (+ t 2)) f))
+            (body
+              (when (and (== (kind c f) TokNeeds) (!= (at c.pc (resolve c a)) 4))
+                (body
+                  (set! ready false)))
+              (set! a (+ a 1))
+              (set! f (next c f))))))
+      (for i (last-child c d) (next c d)
+        (body
+          (let k (kind c i))
+          (when (and pure (or (== k 47) (or (== k 51) (== k 48))))
+            (body
+              (call generic-error c i)))
+          (when (or (== k TokHead) (== k 23))
+            (body
+              (let id (+ i (u64 (== k 23))))
+              (let target (find-decl c id))
+              (if (and (!= target 0) (== (kind c target) TokFn))
+                (body
+                  (when (or (!= target d) pure)
+                    (body
+                      (let state (at c.pc target))
+                      (when (or (== state 0) (and pure (!= (& state 1) 0)))
+                        (body
+                          (put changed 0 1)
+                          (put c.pc target mode)))
+                      (when (<= (at c.pc target) 2)
+                        (body
+                          (set! ready false))))))
+                (body
+                  (when (and pure (== (primitive (word c id)) 0))
+                    (body
+                      (call generic-error c id)))))))))
+
+      (return ready)))
+
+  (fn instance-graph (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 752) (steps 72057594037927936))
+
+    (body
+      (let requests (view-as u64 c.values))
+      (for j 0 c.globals
+        (body
+          (let r (at requests j))
+          (when (!= r 0)
+            (body
+              (let d (at c.decl j))
+              (let t (resolve c (+ r 2)))
+              (var f u64 (+ t 3))
+              (while (< f (next c (+ t 2)))
+                (decreases (- (next c (+ t 2)) f))
+                (body
+                  (when (== (kind c f) TokNeeds)
+                    (body
+                      (call check-operation c t r f
+                        (argument-for c t r f)
+                        (== (machine-policy c d) 8))))
+                  (set! f (next c f))))))))
+
+      (var pending u64 0)
+      (for pass 0 (+ 1 (* 4 c.globals))
+        (body
+          (var changed (array u8 1))
+          (put changed 0 0)
+          (set! pending 0)
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (let mode (at c.pc d))
+              (when (and (> mode 0) (<= mode 2))
+                (body
+                  (if (instance-edges c d (at requests j) mode changed)
+                    (body
+                      (put changed 0 1)
+                      (put c.pc d (+ mode 2)))
+                    (body
+                      (set! pending d)))))))
+
+          (when (== pending 0)
+            (body
+              (for j 0 c.globals
+                (body
+                  (put c.pc (at c.decl j) 0)))
+
+              (return unit)))
+          (when (== (at changed 0) 0)
+            (body
+              (call generic-error c (+ pending 1))))))
+
+      (call generic-error c (+ pending 1))
+      (return unit)))
+
+  (fn instantiate (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 27248) (steps 144115188075855872))
+
+    (body
+      (call bind-globals c)
+      (let first c.globals)
+      (let requests (view-as u64 c.values))
+      (for j 0 first
+        (body
+          (let d (at c.decl j))
+          (put requests j 0)
+          (when (== (kind c d) TokGeneric)
+            (body
+              (call template-header c d)))
+          (when (== (kind c d) TokInstance)
+            (body
+              (put requests j d)))))
+
+      (var j u64 0)
+      (while (< j c.globals)
+        (decreases (- (len c.decl) j))
+        (body
+          (let r (at requests j))
+          (when (!= r 0)
+            (body
+              (put c.decl j (specialize c r first))))
+          (set! j (+ j 1))))
+
+      (call bind-globals c)
+      (call instance-graph c)
+      (return unit)))
+
   (fn assemble (params (c (ref Driver))) bool
     (uses linux (write c))
     (bounds (stack 393528) (steps 1152921504606846976))
@@ -10913,7 +11543,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 395184) (heap 62840832) (steps 7016608255950490064))
+    (bounds (stack 395280) (heap 62840832) (steps 7016608255950490631))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -11031,6 +11661,9 @@
                 (field row src)
                 (window (field c source) start (- (field c size) start)))))))
 
+      (when c.templates
+        (body
+          (call instantiate c)))
       (when cache
         (body
           (when
@@ -11039,7 +11672,7 @@
                 (field c memo)
                 (field c nodes)
                 (field c symbol)
-                (field c source) release
+                (field c source) release c.count c.templates mode
                 (mmap 33554432)))
             (body
               (return 8)))))
@@ -11663,7 +12296,7 @@
 
   (fn clause-view (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 393616) (steps 864691128455135232))
+    (bounds (stack 393712) (steps 864691128455135232))
 
     (body
       (let o (field c out))
@@ -11682,12 +12315,37 @@
               (call die c (+ m 1) 4)))
           (set! m (next c m))))
 
+      (when c.templates
+        (body
+          (let raw c.count)
+          (call instantiate c)
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (and (>= d raw) (contains c (+ (owner c d) 2) (+ d 1)))
+                (body
+                  (when (not (contract c d))
+                    (body
+                      (call die c (+ d 1) 4)))))))
+
+          (for i raw c.count
+            (body
+              (put c.pc i 0)))
+
+          (set! c.evidence (window c.relocs 0 c.count))))
       (call bind-globals c)
       (call preflight c)
       (var counts ClauseCounts)
       (for j 0 (field c globals)
         (body
           (let d (u64 (at (field c decl) j)))
+          (when (== (kind c d) TokGeneric)
+            (body
+              (call text o "template ")
+              (call text o (word c (+ (owner c d) 1)))
+              (call byte o 46)
+              (call text o (word c (+ d 1)))
+              (call text o " (not verified)\n")))
           (when
             (or
               (== (kind c d) TokFn)
@@ -11729,7 +12387,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 393864) (steps 1152921504606846976))
+    (bounds (stack 393960) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
