@@ -1,0 +1,308 @@
+(module Consensus
+  (export Replica Entry Message Follower Candidate Leader RequestVote VoteReply
+    AppendEntries AppendReply raft-init raft-restart raft-timeout raft-propose raft-send
+    raft-receive)
+  (import)
+
+  (meta cluster
+    "Three fixed members numbered 1 to 3. Supply disjoint persistent logs of equal capacity (1 to 32 entries) and three volatile match slots per member. Full logs reject proposals; there is no compaction.")
+
+  (meta driver
+    "Persist term, vote, log and commit before sending any message. Restart only from this durable state. Supply election timeouts, poll each peer with raft-send and route unmodified messages between distinct members.")
+
+  (const Follower u64 0)
+
+  (const Candidate u64 1)
+
+  (const Leader u64 2)
+
+  (struct Entry (layout 16 8)
+    (term u64 0)
+    (value u64 8))
+
+  (struct Replica (layout 80 8)
+    (inv
+      (> self.id 0)
+      (<= self.id 3)
+      (<= self.role 2)
+      (<= self.vote 3)
+      (<= self.commit self.used)
+      (<= self.used (len self.log))
+      (> (len self.log) 0)
+      (<= (len self.log) 32)
+      (== (len self.matched) 3))
+    (id u64 0)
+    (role u64 8)
+    (term u64 16)
+    (vote u64 24)
+    (used u64 32)
+    (commit u64 40)
+    (log (mut-slice Entry) 48)
+    (matched (mut-slice u64) 64))
+
+  (const RequestVote u64 1)
+
+  (const VoteReply u64 2)
+
+  (const AppendEntries u64 3)
+
+  (const AppendReply u64 4)
+
+  (meta protocol
+    "Kind zero sends nothing. RequestVote carries the last index and term in index and prev. AppendEntries carries the preceding index and term, then at most one entry (stamp zero means heartbeat) and leader commit. Replies carry ok and the matched index. Indices start at one, zero denotes the empty prefix.")
+
+  (struct Message (layout 80 8)
+    (kind u64 0)
+    (sender u64 8)
+    (target u64 16)
+    (term u64 24)
+    (index u64 32)
+    (prev u64 40)
+    (stamp u64 48)
+    (value u64 56)
+    (commit u64 64)
+    (ok u64 72))
+
+  (fn raft-init (params (id u64) (log (mut-slice Entry)) (matched (mut-slice u64)))
+    Replica
+    (uses (read log matched))
+    (bounds (stack 104) (steps 34))
+    (spec
+      (ensures (== result (Replica id 0 0 0 0 0 log matched))))
+
+    (body
+      (assert (> id 0))
+      (assert (<= id 3))
+      (assert (> (len log) 0))
+      (assert (<= (len log) 32))
+      (assert (== (len matched) 3))
+      (return (Replica id 0 0 0 0 0 log matched))))
+
+  (fn raft-restart (params (r (ref Replica))) unit
+    (uses (write r))
+    (bounds (stack 40) (steps 38))
+    (spec
+      (ensures (== r.role Follower) (== r.term (old r.term)) (== r.vote (old r.vote))))
+
+    (body
+      (set! r.role 0)
+      (for i 0 3
+        (body
+          (put r.matched i 0)))
+
+      (return unit)))
+
+  (fn raft-timeout (params (r (ref Replica))) bool
+    (uses (write r))
+    (bounds (stack 24) (steps 25))
+    (spec
+      (ensures (>= r.term (old r.term)) (implies result (== r.vote r.id))))
+
+    (body
+      (when (or (== r.role Leader) (== r.term 0xffffffffffffffff))
+        (body
+          (return false)))
+      (set! r.term (+ r.term 1))
+      (set! r.role 1)
+      (set! r.vote r.id)
+      (return true)))
+
+  (fn log-term (params (r (ref Replica)) (index u64)) u64
+    (uses (read r))
+    (bounds (stack 32) (steps 16))
+
+    (body
+      (when (== index 0)
+        (body
+          (return 0)))
+      (return (field (at r.log (- index 1)) term))))
+
+  (fn extend (params (r (ref Replica)) (stamp u64) (value u64)) bool
+    (uses (write r))
+    (bounds (stack 56) (steps 37))
+
+    (body
+      (when (== r.used (len r.log))
+        (body
+          (return false)))
+      (let pos r.used)
+      (let next (+ pos 1))
+      (assert (>= next r.commit))
+      (assert (<= next (len r.log)))
+      (set! r.used next)
+      (put r.log pos (Entry stamp value))
+      (return true)))
+
+  (fn raft-propose (params (r (ref Replica)) (value u64)) bool
+    (uses (write r))
+    (bounds (stack 96) (steps 50))
+    (spec
+      (ensures (== result (and (== r.role Leader) (< (old r.used) (len r.log))))))
+
+    (body
+      (when (!= r.role Leader)
+        (body
+          (return false)))
+      (return (extend r r.term value))))
+
+  (meta replication
+    "Start each leadership with an empty confirmed prefix for each peer. Retry the first unacknowledged entry. A follower retains a longer suffix on duplicate appends and on heartbeats, but only acknowledges the prefix actually checked.")
+
+  (fn raft-send (params (r (ref Replica)) (peer u64)) Message
+    (uses (read r))
+    (bounds (stack 416) (steps 123))
+    (spec
+      (ensures (implies (== r.role Follower) (== result.kind 0))))
+
+    (body
+      (var none Message)
+      (when (or (== peer r.id) (or (== peer 0) (> peer 3)))
+        (body
+          (return none)))
+      (when (== r.role Candidate)
+        (body
+          (return
+            (Message RequestVote r.id peer r.term r.used (log-term r r.used) 0 0 0 0))))
+      (when (!= r.role Leader)
+        (body
+          (return none)))
+      (let i (at r.matched (- peer 1)))
+      (let prev (log-term r i))
+      (when (== i r.used)
+        (body
+          (return (Message AppendEntries r.id peer r.term i prev 0 0 r.commit 0))))
+      (let e (at r.log i))
+      (return
+        (Message AppendEntries r.id peer r.term i prev e.term e.value r.commit 0))))
+
+  (fn grant (params (r (ref Replica)) (m Message)) u64
+    (uses (write r) (read m))
+    (bounds (stack 80) (steps 63))
+
+    (body
+      (when (and (!= r.vote 0) (!= r.vote m.sender))
+        (body
+          (return 0)))
+      (let last (log-term r r.used))
+      (when (< m.prev last)
+        (body
+          (return 0)))
+      (when (and (== m.prev last) (< m.index r.used))
+        (body
+          (return 0)))
+      (let candidate m.sender)
+      (assert (<= candidate 3))
+      (set! r.vote candidate)
+      (return 1)))
+
+  (fn append-prefix (params (r (ref Replica)) (m Message)) bool
+    (uses (write r) (read m))
+    (bounds (stack 120) (steps 168))
+
+    (body
+      (let index m.index)
+      (set! r.role 0)
+      (when (> index r.used)
+        (body
+          (return false)))
+      (when (!= (log-term r index) m.prev)
+        (body
+          (return false)))
+      (var end u64 index)
+      (when (!= m.stamp 0)
+        (body
+          (set! end (+ end 1))
+          (when (and (<= end r.used) (!= (log-term r end) m.stamp))
+            (body
+              (when (< index r.commit)
+                (body
+                  (return false)))
+              (assert (<= index (len r.log)))
+              (set! r.used index)))
+          (when (> end r.used)
+            (body
+              (when (not (extend r m.stamp m.value))
+                (body
+                  (return false)))))))
+      (let upto (select (< m.commit end) m.commit end))
+      (when (> upto r.commit)
+        (body
+          (assert (<= upto r.used))
+          (set! r.commit upto)))
+      (return true)))
+
+  (meta quorum
+    "A vote or acknowledgement from one distinct peer plus the leader's own log is a majority of three. Only a current-term entry can advance the leader's commit point. Older entries commit with it.")
+
+  (fn acknowledge (params (r (ref Replica)) (m Message)) unit
+    (uses (write r) (read m))
+    (bounds (stack 80) (steps 62))
+
+    (body
+      (let index m.index)
+      (let slot (- m.sender 1))
+      (when (or (> index r.used) (<= index (at r.matched slot)))
+        (body
+          (return unit)))
+      (put r.matched slot index)
+      (when (and (> index r.commit) (== (log-term r index) r.term))
+        (body
+          (assert (<= index r.used))
+          (set! r.commit index)))
+      (return unit)))
+
+  (fn raft-receive (params (r (ref Replica)) (m Message)) Message
+    (uses (write r) (read m))
+    (bounds (stack 504) (steps 491))
+    (spec
+      (ensures
+        (>= r.term (old r.term))
+        (>= r.commit (old r.commit))
+        (implies
+          (and (== r.term (old r.term)) (!= (old r.vote) 0))
+          (== r.vote (old r.vote)))))
+
+    (body
+      (var none Message)
+      (when (or (!= m.target r.id) (== m.sender r.id))
+        (body
+          (return none)))
+      (when (or (< m.sender 1) (> m.sender 3))
+        (body
+          (return none)))
+      (when (or (< m.kind 1) (> m.kind 4))
+        (body
+          (return none)))
+      (when (> m.term r.term)
+        (body
+          (set! r.term m.term)
+          (set! r.role 0)
+          (set! r.vote 0)))
+      (when (== m.kind RequestVote)
+        (body
+          (var ok u64 0)
+          (when (== m.term r.term)
+            (body
+              (set! ok (grant r m))))
+          (return (Message VoteReply r.id m.sender r.term 0 0 0 0 0 ok))))
+      (when (== m.kind AppendEntries)
+        (body
+          (when (and (== m.term r.term) (append-prefix r m))
+            (body
+              (let index (+ m.index (u64 (!= m.stamp 0))))
+              (return (Message AppendReply r.id m.sender r.term index 0 0 0 0 1))))
+          (return (Message AppendReply r.id m.sender r.term 0 0 0 0 0 0))))
+      (when (or (!= m.term r.term) (== m.ok 0))
+        (body
+          (return none)))
+      (when (and (== m.kind VoteReply) (== r.role Candidate))
+        (body
+          (for i 0 3
+            (body
+              (put r.matched i 0)))
+
+          (set! r.role 2)))
+      (when (and (== m.kind AppendReply) (== r.role Leader))
+        (body
+          (call acknowledge r m)))
+      (return none))))
