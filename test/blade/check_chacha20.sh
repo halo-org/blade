@@ -37,11 +37,21 @@ done
 "$boot/blade1" audit "$lib" "$test" >"$d/dev.audit"
 cmp "$d/dev.audit" "$d/rel.audit"
 
+# Report the native verifier separately. A matching event trace is not
+# a certificate. Refusal (8) is informative; any other error is fatal.
+audit() {
+    rc=0
+    "$boot/blade_rel" verify "$2" || rc=$?
+    case $rc in 0|8) ;; *) exit "$rc";; esac
+    printf "chacha20_%s_verify_exit=%d\n" "$1" "$rc"
+}
+
 if [ "$trace_only" -eq 0 ]; then
     for mode in dev release; do
         case $mode in dev) cc=$boot/blade1 ;; release) cc=$boot/blade_rel ;; esac
         "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
         "$d/$mode"
+        audit "$mode" "$d/$mode"
         printf '%s rfc8439_vectors=6 edge_lengths=130 tamper_bits=1136\n' "$mode"
     done
 fi

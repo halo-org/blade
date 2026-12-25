@@ -1,6 +1,6 @@
-#!/bin/bash
+#!/bin/sh
 # After ./bootstrap.sh build. Emit and inspect the guest, never execute it on the host.
-set -euo pipefail
+set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 D=${1:-build}
@@ -9,7 +9,9 @@ image=$D/metal.elf
 cmp "$D/blade1" "$D/blade2"
 cmp "$D/blade_rel" "$D/blade_rel2"
 "$D/blade_rel" check "$source"
-"$D/blade_rel" fmt "$source" | cmp - "$source"
+bad=$(mktemp)
+trap 'rm -f "$bad"' 0
+"$D/blade_rel" fmt "$source" >"$bad"; cmp "$bad" "$source"
 "$D/blade_rel" audit "$source" >"$D/metal.audit"
 for name in Multiboot2 LongMode CR3 GDT IDT COM1 VGA Host; do
     grep -Fq "(axiom $name " "$D/metal.audit"
@@ -18,26 +20,24 @@ done
 "$D/blade1" --mode=dev "$source" -o "$D/metal-dev"
 "$D/blade_rel" --mode=release "$source" -o "$D/metal"
 "$D/metal" >"$image"
-"$D/metal-dev" | cmp - "$image"
-[[ $(wc -c <"$image") == 24576 ]]
+"$D/metal-dev" >"$bad"; cmp "$bad" "$image"
+[ "$(wc -c <"$image")" -eq 24576 ]
 "$D/metal" "$image"
 "$D/metal-dev" "$image"
 
 "$D/blade1" --mode=dev test/blade/image_fixture.blade -o "$D/image-fixture"
-bad=$(mktemp)
-trap 'rm -f "$bad"' EXIT
 count=0
 reject() {
-    local status=0
+    status=0
     "$D/metal" "$bad" || status=$?
-    if [[ $status != "$1" ]]; then
+    if [ "$status" != "$1" ]; then
         printf 'expected rejection %s, got %d for %s\n' "$1" "$status" "$2" >&2
         exit 1
     fi
     count=$((count + 1))
 }
 change() {
-    "$D/image-fixture" "$(($1))" "$((16#$2))" <"$image" >"$bad"
+    "$D/image-fixture" "$(($1))" "$((0x$2))" <"$image" >"$bad"
     reject 4 "$1"
 }
 "$D/image-fixture" 24575 <"$image" >"$bad"; reject 3 short

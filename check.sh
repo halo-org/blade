@@ -1,35 +1,52 @@
-#!/bin/bash
+#!/bin/sh
 # Usage: ./check.sh [--built DIR] [--full] [--external NAME]... [FILE|DIRECTORY]...
 # Audit a closed set. External imports require explicit opt-in.
-set -euo pipefail
+set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) root=$(cd -- "${0%/*}" && pwd) ;; *) root=$PWD ;; esac
+case $0 in */*) root=$(cd "${0%/*}" && pwd) ;; *) root=$PWD ;; esac
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-shopt -s globstar nullglob
-files=()
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
 external=' '
 core=yes
 build=
-while (($#)); do
+# Keep one path per line. Don't descend through directory symlinks.
+record() {
+    case $1 in *'
+'*) echo 'newline in source path' >&2; exit 1;; esac
+    printf '%s\n' "$1" >>"$tmp/files"
+    count=$((count+1))
+}
+walk() {
+    for path in "$1"/*; do
+        if [ -d "$path" ]; then
+            if [ ! -L "$path" ]; then walk "$path"; fi
+        elif [ -f "$path" ]; then
+            case $path in *.blade) record "$path";; esac
+        fi
+    done
+}
+count=0
+while [ "$#" -gt 0 ]; do
     case $1 in
         --built) shift; build=${1:?missing bootstrap directory} ;;
         --full) core=no ;;
         --external)
             shift
-            [[ ${1:?missing module name} != *[[:space:]]* ]] || exit 1
-            external+="$1 " ;;
+            case ${1:?missing module name} in *[[:space:]]*) exit 1;; esac
+            external="$external$1 " ;;
         -*) echo "unknown option: $1" >&2; exit 1 ;;
-        *) if [[ -d $1 ]]; then
-               paths=("$1"/**/*.blade)
-               if (( ! ${#paths[@]} )); then echo "no Blade files in $1" >&2; exit 1; fi
-               files+=("${paths[@]}")
-           else files+=("$1"); fi ;;
+        *) if [ -d "$1" ]; then
+               start=$count
+               walk "$1"
+               if [ "$start" = "$count" ]; then echo "no Blade files in $1" >&2; exit 1; fi
+           else record "$1"; fi ;;
     esac
     shift
 done
-if (( ! ${#files[@]} )); then files=("$root"/src/**/*.blade); fi
-if [[ -z $build ]]; then
+if [ "$count" = 0 ]; then walk "$root/src"; fi
+while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
+if [ -z "$build" ]; then
     build=$tmp
     "$root/bootstrap.sh" "$build"
 else
@@ -37,31 +54,34 @@ else
     cmp "$build/blade_rel" "$build/blade_rel2" >&2
 fi
 blade=$build/blade_rel
-if [[ $core == yes ]]; then
-    "$blade" check "${files[@]}"
-    "$blade" core "${files[@]}"
+if [ "$core" = yes ]; then
+    "$blade" check "$@"
+    "$blade" core "$@"
 fi
-for file in "${files[@]}"; do
+for file do
     "$blade" fmt "$file" >"$tmp/fmt"
     cmp "$file" "$tmp/fmt" >&2 || { echo "not canonical: $file" >&2; exit 1; }
 done
-"$blade" audit "${files[@]}" >"$tmp/view"
+"$blade" audit "$@" >"$tmp/view"
 # Require identical compact headers, invariants and trust in both modes.
-"$build/blade1" audit "${files[@]}" >"$tmp/dev-view"
+"$build/blade1" audit "$@" >"$tmp/dev-view"
 cmp "$tmp/view" "$tmp/dev-view" >&2
 seen=' '
-missing='[(]external ([^)]+)[)]'
 while read -r tag name rest; do
     case $tag in
         module)
-            if [[ $seen == *" $name "* ]]; then echo "duplicate module: $name" >&2; exit 1; fi
-            seen+="$name " ;;
+            case $seen in *" $name "*) echo "duplicate module: $name" >&2; exit 1;; esac
+            seen="$seen$name " ;;
         trust)
-            while [[ $rest =~ $missing ]]; do
-                dep=${BASH_REMATCH[1]}
-                if [[ $external != *" $dep "* ]]; then echo "missing import: $dep" >&2; exit 1; fi
-                rest=${rest#*\)}
+            while :; do
+                case $rest in *'(external '*) rest=${rest#*'(external '};; *) break;; esac
+                dep=${rest%%')'*}
+                case $external in
+                    *" $dep "*) ;;
+                    *) echo "missing import: $dep" >&2; exit 1;;
+                esac
+                rest=${rest#*')'}
             done ;;
     esac
 done <"$tmp/view"
-printf '%s\n' "$(<"$tmp/view")"
+cat "$tmp/view"

@@ -59,27 +59,54 @@ run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
 run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
 run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
 run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
-if [ -f test/blade/check_std.sh ]; then
-    run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls' \
-        ./test/blade/check_std.sh --built
-fi
+set -- --built
+if [ "$full" -eq 1 ]; then set -- "$@" --require-ct; fi
+run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls
+    hmac_rfc4231 hmac_extra_vectors hmac_tag_mutations hmac_trace_pairs
+    native_ct_scalar_verified native_ct_full_verified' ./test/blade/check_std.sh "$@"
 if [ "$full" -eq 1 ]; then
+    for field in $output; do
+        case $field in native_ct_full_verified=*) printf '    %s\n' "$field";; esac
+    done
+    run 'native CT verification' 'ct_verified_images ct_rejected_images' ./test/blade/check_ct_verify.sh build
+    printf '    %s\n' "$output"
+    # Report native verification separately from the RFC and trace checks.
+    # A refusal is not a certificate, and does not count as a passing test.
+    run 'ChaCha20-Poly1305' 'rfc8439_vectors edge_lengths tamper_bits ct_trace_pairs' \
+        ./test/blade/check_chacha20.sh --built build
+    for field in $output; do
+        case $field in
+            chacha20_*_verify_exit=8) printf '    %s (not certified)\n' "$field";;
+            chacha20_*_verify_exit=0) printf '    %s (certified)\n' "$field";;
+        esac
+    done
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
     run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
     run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
     run 'proof cache' 'cache_checks cache_controls' ./test/proof_cache.sh --check build
+    run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
     run 'grammar tables' 'grammar_bytes grammar_controls' ./test/blade/check_grammar_table.sh build
-    run 'DST replay' 'replay_deterministic replayed' ./test/blade/dst.sh --check
-    run 'seed simulator' 'undefined_flag_controls' ./test/blade/check_verify_seed.sh
+    run 'DST replay' 'replay_deterministic replayed replay_controls' ./test/blade/check_dst.sh build
+    run 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls' \
+        ./test/blade/check_dst_dag.sh --built build
+    run 'seed simulator' undefined_flag_controls ./test/blade/check_verify_seed.sh build
+    run 'seed ELF audit' 'seed_elf_checks seed_elf_controls' ./test/blade/check_seed_elf_audit.sh build
+    run 'frontend controls' 'table_and_arena_checks frontend_rejections frontend_positives
+        depth_controls frontend_roundtrips erasure_checks' ./test/blade/check_frontend_controls.sh build
+    run 'compiler units' 'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches
+        proof_checks boot_proof_matches backend_checks boot_cli_cases boot_backend_runs
+        backend_interface_checks library_checks digest_pairs byte_comparisons
+        library_checked_replays library_precondition_rejections' ./test/blade/check_compiler_units.sh build
+    run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build
     run 'kernel self-check' 'replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected' \
         ./test/blade/check_kernel_self.sh build
-    run 'ARM64' arm64_rejections ./test/arm64/check.sh
+    run 'ARM64' 'arm64_checksums arm64_rejections' ./test/arm64/check.sh build
+    run 'Wasm32 validation' 'wasm_pure_checks wasm_pure_controls' ./test/wasm32_native/check_pure.sh build
 fi
 
-# One complete input per benchmark. --check stops after checking the first
-# result instead of running five more passes for a timing median.
+# Use one full-scale input per benchmark without collecting timing samples.
 tmp=$(mktemp -d build/checksums.XXXXXXXX)
 trap 'rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM

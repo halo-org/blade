@@ -1,21 +1,36 @@
-#!/bin/bash
+#!/bin/sh
 set -eu
-export LC_ALL=C
-if [[ $0 == */* ]]; then cd -- "${0%/*}"; fi
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}";; esac
 D=${1:-build/bootstrap}
-if [[ $# -gt 1 || -z $D ]]; then
+if [ "$#" -gt 1 ] || [ -z "$D" ]; then
     printf 'usage: %s [output-directory]\n' "$0" >&2
     exit 1
 fi
 
+# Keep binary bytes (especially NUL) out of shell variables. POSIX printf
+# accepts octal escapes in %b and hex integer operands for %o.
+decode() (
+    set -f; set --
+    IFS=$(printf ' \t\v\f\r')
+    digits=
+    while IFS= read -r line || [ -n "$line" ]; do
+        for group in ${line%%#*}; do
+            case $group in *[!0-9A-Fa-f]*) echo 'invalid hex seed' >&2; exit 1;; esac
+            digits=$digits$group
+            while [ "${#digits}" -ge 2 ]; do
+                tail=${digits#??}
+                set -- "$@" "0x${digits%"$tail"}"
+                digits=$tail
+            done
+        done
+    done
+    [ -z "$digits" ] && [ "$#" -gt 0 ] || { echo 'incomplete hex seed' >&2; exit 1; }
+    octets=$(printf '\\0%03o' "$@")
+    printf '%b' "$octets"
+)
 mkdir -p "$D"
-hex=
-while IFS= read -r line || [[ -n $line ]]; do
-    line=${line%%#*}
-    hex+=${line//[[:space:]]/}
-done <seed/hex0.hex
-[[ $hex =~ ^([0-9a-fA-F]{2})+$ ]]
-for ((i=0;i<${#hex};i+=2)); do printf '%b' "\\x${hex:i:2}"; done > "$D/hex0"
+decode <seed/hex0.hex >"$D/hex0"
 chmod +x "$D/hex0"
 "$D/hex0" < seed/asm0.hex > "$D/asm0"
 chmod +x "$D/asm0"
@@ -27,7 +42,7 @@ chmod +x "$D/blade0"
 
 # Build the first image of each tier in parallel. Wait on failure too,
 # so no background compiler can keep writing after the driver exits.
-trap 'wait' EXIT
+trap 'wait' 0
 "$D/blade0" --mode=release src/*.blade -o "$D/blade_rel0" &
 release=$!
 "$D/blade0" --mode=dev src/*.blade -o "$D/blade1"

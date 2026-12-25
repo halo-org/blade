@@ -3,18 +3,20 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
-if [ ! -x build/blade_rel ] || [ ! -x build/blade0 ] || [ ! -x build/blade1 ]; then
-    ./bootstrap.sh build
+bin=${1:-build}
+if [ "$#" -eq 0 ] && { [ ! -x "$bin/blade_rel" ] || [ ! -x "$bin/blade0" ] || [ ! -x "$bin/blade1" ]; }; then
+    ./bootstrap.sh "$bin"
 fi
 umask 077
-d=build/wasm-check.$$
+d=$bin/wasm-check.$$
 mkdir "$d"
 trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
 src=test/wasm32_native
 v=$src/validate_wasm.blade
-build/blade_rel fmt "$v" | cmp - "$v"
-build/blade_rel --mode=release "$v" -o "$d/check"
+"$bin/blade_rel" fmt "$v" >"$d/formatted"
+cmp "$d/formatted" "$v"
+"$bin/blade_rel" --mode=release "$v" -o "$d/check"
 checks=0
 controls=0
 accept() {
@@ -23,10 +25,10 @@ accept() {
 }
 for path in "$src"/canonical/*.blade "$src"/*.blade; do
     [ "$path" != "$v" ] || continue
-    build/blade0 build --target=wasm32 "$path" -o "$d/reference"
+    "$bin/blade0" build --target=wasm32 "$path" -o "$d/reference"
     accept "$d/reference"
     for tier in blade1 blade_rel; do
-        "build/$tier" build --target=wasm32 "$path" -o "$d/rebuilt"
+        "$bin/$tier" build --target=wasm32 "$path" -o "$d/rebuilt"
         cmp "$d/reference" "$d/rebuilt"
         checks=$((checks + 1))
     done

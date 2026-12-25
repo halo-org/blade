@@ -1,77 +1,88 @@
-#!/bin/bash
+#!/bin/sh
 # No arguments: cold bootstrap. Pass an existing bootstrap directory to reuse it.
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
 D=${1:-$tmp/build}
-if [[ $# == 0 ]]; then ./bootstrap.sh "$D"; fi
+if [ "$#" -eq 0 ]; then ./bootstrap.sh "$D"; fi
 blade=$D/blade_rel
 cmp "$D/blade1" "$D/blade2"
 cmp "$blade" "$D/blade_rel2"
 
 controls=0
 reject() {
-    local status=$1 rc=0
+    status=$1 rc=0
     shift
-    local cmd=("$blade")
-    if [[ $1 == gate ]]; then shift; cmd=(./check.sh --built "$D"); fi
-    "${cmd[@]}" "$@" >"$tmp/out" 2>"$tmp/error" || rc=$?
-    if [[ $rc != "$status" || -s $tmp/out ]]; then
+    if [ "$1" = gate ]; then
+        shift; set -- ./check.sh --built "$D" "$@"
+    else
+        set -- "$blade" "$@"
+    fi
+    "$@" >"$tmp/out" 2>"$tmp/error" || rc=$?
+    if [ "$rc" != "$status" ] || [ -s "$tmp/out" ]; then
         printf 'expected rc=%d, no output; got rc=%d for %s\n' "$status" "$rc" "$*" >&2
         exit 1
     fi
     controls=$((controls + 1))
 }
 
-shopt -s globstar nullglob
-files=(src/**/*.blade bench/blade/**/*.blade grammar/examples/*.blade examples/**/*.blade)
-fixtures=(test/**/*.blade)
-core=()
-vectors=0
+# Collect regular sources in C-locale order, without following directory
+# symlinks or relying on globstar. Keep whitespace inside each path.
+sources() {
+    for path in "$1"/*; do
+        if [ -d "$path" ]; then
+            if [ ! -L "$path" ]; then sources "$path"; fi
+        elif [ -f "$path" ]; then
+            case $path in *.blade) printf '%s\n' "$path";; esac
+        fi
+    done
+}
+for tree in src bench/blade grammar/examples examples test; do sources "$tree"; done >"$tmp/paths"
+: >"$tmp/core"
+set --
+fixtures=0 vectors=0
 # Some fixtures deliberately lack export contracts. All sources must
 # still round-trip byte for byte through both native compiler stages.
-for file in "${files[@]}" "${fixtures[@]}"; do
+while IFS= read -r file; do
     "$blade" fmt "$file" >"$tmp/fmt"
     cmp "$file" "$tmp/fmt"
     "$D/blade1" fmt "$file" >"$tmp/dev"
     cmp "$tmp/dev" "$tmp/fmt"
-done
-batch() {
-    local sub=$1 i=0; shift
-    while ((i < $#)); do "$blade" "$sub" "${@:i+1:60}"; i=$((i+60)); done
-}
-# The ordered accumulation fixture, like simd_dot, requires full S1.
-for file in "${fixtures[@]}"; do
-    if [[ $file == test/blade/loop_check.blade ]]; then
-        reject 4 check "$file"
-        reject 4 core "$file"
-        vectors=$((vectors+1))
-    else
-        core+=("$file")
-    fi
-done
-for file in "${files[@]}"; do
-    "$blade" audit "$file" >"$tmp/view"
-    grep -q '^module ' "$tmp/view"
-    grep -q '^trust ' "$tmp/view"
     case $file in
-        bench/blade/simd_dot.blade|bench/blade/lib/load8.blade|bench/blade/lib/splat8.blade|grammar/examples/sha256.blade)
+        test/*) fixtures=$((fixtures+1)) ;;
+        *)
+            set -- "$@" "$file"
+            "$blade" audit "$file" >"$tmp/view"
+            grep -q '^module ' "$tmp/view"
+            grep -q '^trust ' "$tmp/view" ;;
+    esac
+    case $file in
+        test/blade/loop_check.blade|bench/blade/simd_dot.blade|bench/blade/lib/load8.blade|bench/blade/lib/splat8.blade|grammar/examples/sha256.blade)
             reject 4 check "$file"
             reject 4 core "$file"
             vectors=$((vectors+1)) ;;
-        *) core+=("$file") ;;
+        *) printf '%s\n' "$file" >>"$tmp/core" ;;
     esac
-done
-[[ ${#files[@]} -ge 58 && ${#fixtures[@]} -ge 39 && $vectors == 5 ]]
-batch check "${core[@]}"
-batch core "${core[@]}"
-"$blade" audit "${files[@]}" >"$tmp/all"
-"$D/blade1" audit "${files[@]}" >"$tmp/dev"
+done <"$tmp/paths"
+[ "$#" -ge 58 ]; [ "$fixtures" -ge 39 ]; [ "$vectors" -eq 5 ]
+batch() {
+    sub=$1; shift
+    while IFS= read -r file; do
+        set -- "$@" "$file"
+        if [ "$#" = 60 ]; then "$blade" "$sub" "$@"; set --; fi
+    done <"$tmp/core"
+    if [ "$#" -gt 0 ]; then "$blade" "$sub" "$@"; fi
+}
+batch check
+batch core
+"$blade" audit "$@" >"$tmp/all"
+"$D/blade1" audit "$@" >"$tmp/dev"
 cmp "$tmp/all" "$tmp/dev"
-[[ $(grep -c '^module ' "$tmp/all") == "${#files[@]}" ]]
-[[ $(grep -c '^trust ' "$tmp/all") == "${#files[@]}" ]]
+[ "$(grep -c '^module ' "$tmp/all")" = "$#" ]
+[ "$(grep -c '^trust ' "$tmp/all")" = "$#" ]
 if grep -Eq '[(](body|proof|field) |[(]tag [A-Za-z_][A-Za-z0-9_]* [A-Za-z_][A-Za-z0-9_]*[)]|[(](meta ct false|heap 0|requires true|uses)[)]' "$tmp/all"; then
     echo 'unprojected audit form' >&2
     exit 1
@@ -79,9 +90,9 @@ fi
 grep -Fq 'Result.Ok' "$tmp/all"
 grep -Fq 'a.used' "$tmp/all"
 grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/all"
-count=$((${#files[@]} + ${#fixtures[@]}))
+count=$(($# + fixtures))
 printf 'native_files=%d core_files=%d full_s1_only=%d audit_files=%d\n' \
-    "$count" "$((count - vectors))" "$vectors" "${#files[@]}"
+    "$count" "$((count - vectors))" "$vectors" "$#"
 printf 'compact (lines words bytes): '; wc -lwc <"$tmp/all"
 
 # Closed developer sets reject unknown imports and noncanonical bytes.
@@ -91,6 +102,15 @@ grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/public"
 grep -Fq 'trust Elf64 Elf64.put8' "$tmp/view"
 reject 1 gate --full --external std grammar/examples
 reject 1 gate src/lex.blade src/lex.blade
+# Exercise recursive discovery with whitespace, a symlink loop and an
+# empty subtree. The canonical bytes must not depend on path spelling.
+mkdir -p "$tmp/source set/nested dir"
+reject 1 gate "$tmp/source set"
+cp grammar/examples/kernel.blade "$tmp/source set/nested dir/one file.blade"
+ln -s .. "$tmp/source set/nested dir/cycle"
+./check.sh --built "$D" "$tmp/source set" >"$tmp/recursive"
+"$blade" audit grammar/examples/kernel.blade >"$tmp/single"
+cmp "$tmp/single" "$tmp/recursive"
 
 # Private axioms, cyclic imports and references from a proof-only slot.
 a=$tmp/a.blade
@@ -110,12 +130,12 @@ grep -Fxq '(fn run (params (x u64)) u64 (bounds (stack 32) (steps 8)) (spec (ens
 "$blade" fmt "$tmp/fmt" >"$tmp/again"
 cmp "$tmp/fmt" "$tmp/again"
 # Even syntactically valid whitespace changes are not canonical.
-formatted=$(<"$tmp/fmt")
+formatted=$(cat "$tmp/fmt")
 printf '%s' "$formatted" >"$tmp/changed"
 reject 1 gate --external Mid "$tmp/changed"
 printf '%s\n ' "$formatted" >"$tmp/changed"
 reject 1 gate --external Mid "$tmp/changed"
-printf '%s\r\n' "${formatted//$'\n'/$'\r\n'}" >"$tmp/changed"
+while IFS= read -r line; do printf '%s\r\n' "$line"; done <"$tmp/fmt" >"$tmp/changed"
 reject 1 gate --external Mid "$tmp/changed"
 for prefix in '; prose' '// prose' '/* prose */'; do
     printf '%s\n%s\n' "$prefix" "$formatted" >"$tmp/bad"
@@ -134,7 +154,7 @@ reject 4 audit "$c"
 compact='(module C (export main) (import) (fn main (params) u64 (bounds (stack 64) (steps 64))'
 printf '%s %s\n' "$compact" '(spec (ensures (== result 2))) (body (return 1))))' >"$c"
 reject 6 --mode=release "$c" -o "$tmp/impossible"
-[[ ! -e $tmp/impossible ]]
+[ ! -e "$tmp/impossible" ]
 # Move the module close after an otherwise well-formed, canonical late axiom.
 printf '%s\n' "${formatted%?}" >"$tmp/late"
 printf '\n  (axiom hidden true))\n' >>"$tmp/late"
@@ -172,12 +192,12 @@ printf '%s\n' '(module Private (export) (import) (fn helper (params) u64 (uses) 
 printf 'module Private\ntrust Private\n' >"$tmp/private.expected"
 cmp "$tmp/view" "$tmp/private.expected"
 # No implicit exemption for a tiny body or an explicit waiver.
-printf '%s %s\n' "${head/ct false/audit-waiver \"reason\"}" "$tail" >"$c"
+printf '%s %s\n' "${head%%ct false*}audit-waiver \"reason\"${head#*ct false}" "$tail" >"$c"
 reject 4 audit "$c"
-printf '%s %s %s\n' "${head/(uses)/(uses (trust ghost))}" "$spec" "$tail" >"$c"
+printf '%s %s %s\n' "${head%%(uses)*}(uses (trust ghost))${head#*(uses)}" "$spec" "$tail" >"$c"
 reject 4 audit "$c"
 large=
-for ((i=0; i<80; i++)); do large+=' (> result x)'; done
+i=0; while [ "$i" -lt 80 ]; do large="$large (> result x)"; i=$((i+1)); done
 printf '%s (spec (requires true) (ensures%s)) %s\n' "$head" "$large" "$tail" >"$c"
 reject 4 audit "$c"
 # One canonical comparison per file and one status/output test per rejection.
