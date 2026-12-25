@@ -53,6 +53,102 @@ for pc in 153 157 166 173 175 181 185 197; do
     patch "$pc" '\220' # corrupt a pop, compare or return in the index guard
 done
 
+# Never execute patched images or compile-only syscall probes.
+verify_both() {
+    expect "$1" "$d/blade1" verify "$2"
+    expect "$1" "$compiler" verify "$2"
+}
+mutate() {
+    cp "$tmp/good" "$tmp/image"
+    patch "$1" "$2"
+    expect 8 "$d/blade1" verify "$tmp/image"
+}
+bytes_at() {
+    printf '%b' "$3" >"$tmp/expected"
+    dd if="$tmp/good" bs=1 skip="$1" count="$2" 2>/dev/null | cmp - "$tmp/expected"
+}
+
+# Force the exact maximum stack depth. The entry frame starts at 16
+# bytes and every zero argument is xor eax,eax followed by push rax.
+for n in 4 5 6; do
+    case $n in
+        4) call=epoll_wait; nr=232; args='fd events count timeout'; zero='0 0 0 0'
+           pop='\101\132' ;;
+        5) call=ppoll; nr=271; args='fds count timeout mask size'; zero='0 0 0 0 0'
+           pop='\101\130' ;;
+        6) call=io_uring_enter; nr=426; args='fd submit complete flags sig size'; zero='0 0 0 0 0 0'
+           pop='\101\131' ;;
+    esac
+    peak=$((16+8*n))
+    cat >"$tmp/input" <<BLADE
+(module Probe (export main) (import)
+  (axiom $call (nr $nr) (args $args))
+  (fn main (params) u64 (uses (syscall $call))
+    (bounds (stack $peak) (steps 64))
+    (body (call syscall$n $nr $zero) (return 0))))
+BLADE
+    expect 0 "$compiler" build "$tmp/input" -o "$tmp/good"
+    verify_both 0 "$tmp/good"
+    pc=$((206+3*n))
+    bytes_at "$pc" 2 "$pop"
+    mutate "$pc" '\101\133' # unlisted REX.B pop r11
+    mutate "$pc" '\101\134' # pop r12 would clobber stack fuel
+    mutate "$pc" '\061\300' # no pop, live word at leave
+    mutate 206 "$pop"       # pop before the first push
+    mutate 205 '\010'       # larger local frame exceeds the peak
+    mutate "$(( $(wc -c < "$tmp/good") - 24 ))" "$(printf '\\%03o' "$((peak-1))")"
+done
+
+# A real be32 check needs both SUB RDX,imm8 and BSWAP EAX. Changing
+# the destination to RSP or extending the register set is not allowed.
+cat >"$tmp/input" <<'BLADE'
+(module Network (export main) (import)
+  (fn main (params) u64 (bounds (stack 128) (steps 256))
+    (body (var octets (array u8 8)) (return (be32 octets 0)))))
+BLADE
+expect 0 "$compiler" build "$tmp/input" -o "$tmp/good"
+verify_both 0 "$tmp/good"
+bytes_at 226 4 '\110\203\352\003'
+bytes_at 251 2 '\017\310'
+mutate 228 '\354'
+mutate 252 '\311'
+# Model the sentinel's single-byte clear at the frame address in RAX.
+# Keep the following instruction boundaries intact. This is decode only.
+bytes_at 210 7 '\110\211\307\061\300\110\253'
+printf '\306\000\000\061\300\061\300' | dd of="$tmp/good" bs=1 seek=210 conv=notrunc 2>/dev/null
+verify_both 0 "$tmp/good"
+mutate 211 '\001'
+mutate 212 '\001'
+
+# Only the exact raw exit_group sequence can include UD2. The ordinary
+# epilogue is still checked even though the syscall does not return.
+cat >"$tmp/input" <<'BLADE'
+(module Quit (export main) (import) (axiom leave (nr 231) (args status))
+  (fn quit (params) never (uses (syscall leave)) (bounds (stack 24) (steps 8))
+    (body (return (syscall1 231 0))))
+  (fn main (params) u64 (bounds (stack 24) (steps 8)) (body (return 0))))
+BLADE
+expect 0 "$compiler" build "$tmp/input" -o "$tmp/good"
+verify_both 0 "$tmp/good"
+bytes_at 210 9 '\270\347\000\000\000\017\005\017\013'
+mutate 211 '\346'
+mutate 218 '\014'
+mutate 219 '\120'
+
+# Exercise unmodified callers, including syscall4 and syscall6 in Linux
+# and the full HMAC vectors. Raw tuned Release has a different ABI.
+for tier in --mode=dev build; do
+    expect 0 "$compiler" "$tier" --nonfunc test/blade/nonfunc_syscalls.blade -o "$tmp/async"
+    verify_both 0 "$tmp/async"
+    expect 0 "$compiler" "$tier" src/std/linux.blade src/std/ct.blade src/std/sha256.blade \
+        src/std/slab.blade src/std/ring.blade src/std/sort.blade test/blade/std_test.blade -o "$tmp/lib"
+    verify_both 0 "$tmp/lib"
+    expect 0 "$compiler" "$tier" --nonfunc src/std/ct.blade src/std/sha256.blade \
+        src/std/hmac.blade test/blade/std_hmac.blade -o "$tmp/hmac"
+    verify_both 0 "$tmp/hmac"
+    expect 0 "$tmp/hmac"
+done
+
 probe() {
     cat >"$tmp/input" <<BLADE
 (module Probe (export main) (import)
