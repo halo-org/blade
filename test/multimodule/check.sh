@@ -44,11 +44,100 @@ for file in src/*.blade; do
 done
 "$boot/blade1" --mode=dev "$@" -o "$tmp/tampered"
 
+# Confirm a complete miss or hit for each input in order, not just a total.
+packet_cached() {
+    state=$1; shift
+    printf "cache $state: %s\n" "$@" >"$tmp/expected"
+    "$compiler" --mode="$mode" --invariants --cache "$@" -o "$tmp/replay" 2>"$tmp/log" || {
+        cat "$tmp/log" >&2
+        exit 1
+    }
+    cmp "$tmp/expected" "$tmp/log"
+    "$tmp/replay"
+    checks=$((checks + 2))
+}
+
+packet_order() {
+    # Source audit proves the exported contracts and both loop invariants.
+    # The private Tally invariant is checked separately by --invariants.
+    "$compiler" audit --strict "$@" >"$tmp/audit"
+    grep -Fq 'proved_clauses=14 unproved_clauses=1 unproved_export_clauses=0' "$tmp/audit"
+    [ "$(grep -Fc 'invariant [proved]' "$tmp/audit")" -eq 2 ]
+    "$compiler" --mode="$mode" --invariants "$@" -o "$tmp/plain"
+    "$tmp/plain"
+    packet_cached hit "$@"
+    cmp "$tmp/plain" "$tmp/replay"
+    checks=$((checks + 4))
+    orders=$((orders + 1))
+}
+
+# Edit one module in place beside its valid sidecars, then restore it.
+packet_mutation() {
+    while IFS= read -r line; do
+        case $line in
+            *"$2"*) line=${line%%"$2"*}$3${line#*"$2"} ;;
+        esac
+        printf '%s\n' "$line"
+    done <"$cases/packet/$1.blade" >"$packet/$1.blade"
+    reject "$4" "$compiler" --mode="$mode" --invariants --cache "$packet"/*.blade
+    cp "$cases/packet/$1.blade" "$packet"
+}
+
+packet_suite() {
+    packet=$tmp/$mode
+    mkdir "$packet"
+    cp "$cases"/packet/*.blade "$packet"
+    set -- "$packet"/*.blade
+    packet_cached miss "$@"
+    orders=0
+    for a do
+        for b do
+            [ "$a" != "$b" ] || continue
+            for c do
+                [ "$c" != "$a" ] && [ "$c" != "$b" ] || continue
+                for d do
+                    [ "$d" != "$a" ] && [ "$d" != "$b" ] && [ "$d" != "$c" ] || continue
+                    packet_order "$a" "$b" "$c" "$d"
+                done
+            done
+        done
+    done
+    [ "$orders" -eq 24 ]
+    reject 'certificate replay' "$tmp/tampered" --mode="$mode" --invariants "$@"
+
+    # Weaken true postconditions without changing executable code. Callers
+    # must lose, respectively, the index, trip count and accumulator proofs.
+    packet_mutation layout '(< result n)' '(<= result n)' 'ensures trailer-position:'
+    packet_mutation layout '(== result 4)' '(<= result 4)' 'loop bound header-sum:'
+    packet_mutation bytes '(<= result 255)' '(<= result 256)' 'invariant step header-sum:'
+    packet_mutation bytes '(at bytes index)' '(at bytes (len bytes))' 'slice index octet:'
+    packet_mutation packet 'batch.accepted accepted' 'batch.accepted 5' 'struct invariant main:'
+
+    neg=$cases/packet-controls
+    set -- "$compiler" --mode="$mode" --invariants
+    reject ensures "$@" "$neg"/cycle-*.blade
+    set -- "$@" "$packet/layout.blade" "$packet/bytes.blade"
+    # Neither caller-local n nor the first branch of an OR binds a result.
+    reject 'requires main:' "$@" "$neg/shadow.blade"
+    reject 'requires main:' "$@" "$neg/disjunction.blade"
+    reject 'requires tail:' "$@" "$neg/reassign.blade"
+    reject 'ensures size:' "$@" "$neg/partial.blade"
+    # -1 < 2 as i64 is not an unsigned upper bound. The current unsigned
+    # fragment rejects the signed postcondition at the definition itself.
+    reject 'ensures offset:' "$@" "$neg/signed.blade"
+}
+
+for file in "$cases"/packet/*.blade "$cases"/packet-controls/*.blade; do
+    "$boot/blade_rel" fmt "$file" >"$tmp/fmt"
+    cmp "$file" "$tmp/fmt"
+done
+
 # Keep sidecars out of the fixture directory. List the facade first, then
 # replay with both libraries before it in the input order.
 cp "$cases/facade.blade" "$cases/bounds.blade" "$cases/checked.blade" "$tmp"
 for mode in dev release; do
     case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
+    packet_suite
     lib=$cases/checked.blade
     "$compiler" --mode="$mode" "$lib" "$cases/good.blade" -o "$tmp/good"
     status=0
