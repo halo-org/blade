@@ -17,11 +17,15 @@
     (result u64 16)
     (sig u64 24))
 
-  (struct WSlot (layout 16 8)
+  (struct WSlot (layout 32 8)
     (name u64 0)
-    (ty u64 8))
+    (ty u64 8)
+    (pending u32 16)
+    (start u32 20)
+    (scope u32 24)
+    (read-back bool 28))
 
-  (struct Wasm (layout 160 8)
+  (struct Wasm (layout 152 8)
     (src (slice u8) 0)
     (nodes (slice Node) 16)
     (out (ref Buffer) 32)
@@ -36,10 +40,8 @@
     (words u64 120)
     (memory bool 128)
     (linear bool 129)
-    (fused bool 130)
-    (pending u64 136)
-    (start u64 144)
-    (scope u64 152))
+    (barrier u64 136)
+    (start u64 144))
 
   (fn w-kind (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
@@ -297,6 +299,7 @@
       (let slot (ref (at (field c slots) j)))
       (set! (field slot name) i)
       (set! (field slot ty) ty)
+      (set! (field slot pending) 0)
       (set! (field c top) (+ j 1))
       (when (> (field c top) (field c peak))
         (body
@@ -333,14 +336,13 @@
       (return unit)))
 
   (meta forwarding
-    "pending ends a local.set with a one-byte index. A following read can instead take the value off the stack. For a fresh binding with no remaining reads we need neither instruction. Assignments retain local.tee: the slot might be live across a back edge.")
+    "Each local tracks its last set in the current straight-line region. Leave its value on the operand stack for the first read. Omit even the tee for a fresh binding with no remaining use. A reassignment might be live across a back edge.")
 
-  (fn w-last-use (params (c (ref Wasm)) (i u64)) bool
+  (fn w-last-use (params (c (ref Wasm)) (i u64) (end u64)) bool
     (uses (read c))
-    (bounds (stack 264) (steps 2199023255552))
+    (bounds (stack 256) (steps 2199023255552))
 
     (body
-      (let end (field c scope))
       (when (<= end i)
         (body
           (return false)))
@@ -354,11 +356,11 @@
       (return true)))
 
   (meta scheduling
-    "Only move nontrapping expressions on other locals and constants ahead of an assignment. Never cross a control edge, trap or effect. After forwarding, the combined statement may write other locals, so only adjacent forwarding remains valid.")
+    "Move either the producer or the consumer prefix if it cannot trap and reads no changed locals. Merge their interval into a single statement, invalidating all displaced positions.")
 
-  (fn w-pushes (params (xs (slice u8)) (j u64)) bool
-    (uses (read xs))
-    (bounds (stack 48) (steps 268435456))
+  (fn w-pushes (params (c (ref Wasm)) (xs (slice u8)) (start u64)) bool
+    (uses (read c xs))
+    (bounds (stack 64) (steps 268435456))
 
     (body
       (var p u64 0)
@@ -369,7 +371,7 @@
           (set! p (+ p 1))
           (if (== op 32)
             (body
-              (when (== (at xs p) j)
+              (when (> (field (at (field c slots) (at xs p)) pending) start)
                 (body
                   (return false)))
               (set! p (+ p 1)))
@@ -412,48 +414,76 @@
 
   (fn w-read (params (c (ref Wasm)) (i u64) (j u64)) unit
     (uses (write c))
-    (bounds (stack 360) (steps 4398046511104))
+    (bounds (stack 464) (steps 4398046511104))
 
     (body
       (let o (field c out))
-      (let p (field c pending))
-      (let end (field o used))
-      (let xs (field o data))
-      (when (and (and (!= p 0) (not (field o error))) (== (at xs (- p 1)) j))
+      (let slot (ref (at (field c slots) j)))
+      (let p (u64 (field slot pending)))
+      (when (and (> p (field c barrier)) (not (field slot read-back)))
         (body
-          (let start (field c start))
-          (when (or (== p end) (and (!= start 0) (w-pushes (window xs p (- end p)) j)))
+          (set! (field slot read-back) true)
+          (let start (u64 (field slot start)))
+          (let cur (field c start))
+          (let end (field o used))
+          (let xs (field o data))
+          (when (field o error)
             (body
-              (when (!= p end)
+              (return unit)))
+          (let sink (w-pushes c (window xs start (- (- p 2) start)) start))
+          (when (or sink (w-pushes c (window xs cur (- end cur)) start))
+            (body
+              (var mid u64 cur)
+              (var at-set u64 (- (+ p (- end cur)) 2))
+              (when sink
                 (body
-                  (call w-reverse xs start p)
-                  (call w-reverse xs p end)
+                  (set! mid p)
+                  (set! at-set (- end 2))))
+              (when (!= mid end)
+                (body
+                  (call w-reverse xs start mid)
+                  (call w-reverse xs mid end)
                   (call w-reverse xs start end)))
-              (if (w-last-use c i)
+              (if (w-last-use c i (field slot scope))
                 (body
+                  (for k (+ at-set 2) end
+                    (body
+                      (put xs (- k 2) (at xs k))))
+
                   (set! (field o used) (- end 2)))
                 (body
-                  (put xs (- end 2) 34)))
-              (set! (field c pending) 0)
-              (set! (field c fused) true)
-              (return unit)))
-          (set! (field c pending) 0)))
+                  (put xs at-set 34)))
+              (set! (field c start) (+ start (- cur mid)))
+              (for k 0 (field c top)
+                (body
+                  (let other (ref (at (field c slots) k)))
+                  (when (> (field other pending) start)
+                    (body
+                      (if (and sink (> (field other pending) p))
+                        (body
+                          (let delta (u32 (- p start)))
+                          (set! (field other pending) (- (field other pending) delta))
+                          (set! (field other start) (- (field other start) delta)))
+                        (body
+                          (set! (field other pending) (u32 (field o used)))
+                          (set! (field other read-back) true)))))))
+
+              (return unit)))))
       (call w-pair o 32 j)
       (return unit)))
 
-  (fn w-set (params (c (ref Wasm)) (j u64) (start u64) (scope u64)) unit
+  (fn w-set (params (c (ref Wasm)) (j u64) (scope u64)) unit
     (uses (write c))
-    (bounds (stack 120) (steps 2048))
+    (bounds (stack 128) (steps 2048))
 
     (body
       (let o (field c out))
       (call w-pair o 33 j)
-      (set! (field c pending) (field o used))
-      (set! (field c start) start)
-      (when (field c fused)
-        (body
-          (set! (field c start) 0)))
-      (set! (field c scope) scope)
+      (let slot (ref (at (field c slots) j)))
+      (set! (field slot pending) (u32 (field o used)))
+      (set! (field slot start) (u32 (field c start)))
+      (set! (field slot scope) (u32 scope))
+      (set! (field slot read-back) false)
       (return unit)))
 
   (meta addressing
@@ -461,10 +491,9 @@
 
   (fn w-base (params (c (ref Wasm)) (i u64) (store bool)) u64
     (uses linux (write c))
-    (bounds (stack 448) (steps 8796093022208))
+    (bounds (stack 544) (steps 8796093022208))
 
     (body
-      (let o (field c out))
       (call w-require c i (== (w-kind c i) TokName))
       (let key (field c table))
       (when (and (!= key 0) (w-is c key (w-name c i)))
@@ -698,7 +727,7 @@
   (fn w-expr (params (c (ref Wasm)) (i u64) (expected u64)) unit
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 58016) (steps 2251799813685248))
+    (bounds (stack 58112) (steps 2251799813685248))
 
     (body
       (let o (field c out))
@@ -837,6 +866,7 @@
         (body
           (call w-expr c a 1)
           (call w-pair o 4 127)
+          (set! (field c barrier) (field o used))
           (if (== k 15)
             (body
               (call w-expr c b 1)
@@ -871,7 +901,7 @@
 
   (fn w-test (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 58064) (steps 4503599627370496))
+    (bounds (stack 58160) (steps 4503599627370496))
 
     (body
       (let a (+ i 1))
@@ -884,14 +914,12 @@
 
   (fn w-simple (params (c (ref Wasm)) (i u64) (outer bool) (tail bool) (end u64)) unit
     (uses linux (write c))
-    (bounds (stack 58128) (steps 9007199254740992))
+    (bounds (stack 58216) (steps 9007199254740992))
 
     (body
       (let o (field c out))
       (let k (w-kind c i))
       (let a (+ i 1))
-      (let start (field o used))
-      (set! (field c fused) false)
       (when (== k 50)
         (body
           (if (== (field c result) 0)
@@ -923,7 +951,7 @@
           (let j (w-slot c a))
           (call w-require c a (== (field (at (field c slots) j) ty) 1))
           (call w-expr c b 1)
-          (call w-set c j start 0)
+          (call w-set c j 0)
           (return unit)))
       (call w-require c i (or (== k 38) (== k 60)))
       (var value u64 b)
@@ -943,7 +971,7 @@
           (call w-const o 0))
         (body
           (call w-expr c value 1)))
-      (call w-set c (w-bind c a 1) start end)
+      (call w-set c (w-bind c a 1) end)
       (return unit)))
 
   (meta loops
@@ -969,7 +997,7 @@
 
   (fn w-guards (params (c (ref Wasm)) (i u64)) u64
     (uses linux (write c))
-    (bounds (stack 58128) (steps 9007199254740992))
+    (bounds (stack 58224) (steps 9007199254740992))
 
     (body
       (let o (field c out))
@@ -991,10 +1019,11 @@
   (fn w-block (params (c (ref Wasm)) (id u64) (outer bool)) unit
     (meta stack-fuel 3)
     (uses linux (write c))
-    (bounds (stack 101320) (steps 36028797018963968))
+    (bounds (stack 101408) (steps 36028797018963968))
 
     (body
       (let o (field c out))
+      (set! (field c barrier) (field o used))
       (let saved (field c top))
       (let end (w-next c id))
       (var i u64 (+ id 1))
@@ -1005,6 +1034,7 @@
           (let k (w-kind c i))
           (let a (+ i 1))
           (let after (w-next c i))
+          (set! (field c start) (field o used))
           (if (or (== k TokIf) (== k TokWhen))
             (body
               (call w-test c a)
@@ -1027,6 +1057,7 @@
             (body
               (if (or (== k TokFor) (== k TokWhile))
                 (body
+                  (set! (field c barrier) (field o used))
                   (let j (field c top))
                   (var limit u64 0)
                   (var depth u64 1)
@@ -1086,12 +1117,14 @@
                 (body
                   (set! returned (and (== k 50) (== after end)))
                   (call w-simple c i outer (and outer returned) end)))))
+          (when (not (or (or (== k 38) (== k 60)) (== k 51)))
+            (body
+              (set! (field c barrier) (field o used))))
           (set! i after)))
 
       (when (and outer (== (field c result) 1))
         (body
           (call w-require c id returned)))
-      (set! (field c pending) 0)
       (set! (field c top) saved)
       (return unit)))
 
@@ -1234,7 +1267,7 @@
 
   (fn w-function (params (c (ref Wasm)) (j u64)) unit
     (uses linux (write c))
-    (bounds (stack 101456) (steps 72057594037927936))
+    (bounds (stack 101544) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -1268,7 +1301,7 @@
 
   (fn w-module (params (c (ref Wasm))) unit
     (uses linux (write c))
-    (bounds (stack 101592) (steps 144115188075855872))
+    (bounds (stack 101680) (steps 144115188075855872))
 
     (body
       (let imports (w-next c 2))
@@ -1326,7 +1359,7 @@
 
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 101992) (heap 2105344) (steps 288230376151711744))
+    (bounds (stack 102072) (heap 2105344) (steps 288230376151711744))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures
@@ -1340,7 +1373,7 @@
       (var state Wasm)
       (let c (ref state))
       (set! (field c procs) (view-as WProc (mmap 2048)))
-      (set! (field c slots) (view-as WSlot (mmap 2048)))
+      (set! (field c slots) (view-as WSlot (mmap 4096)))
       (when (or (== (len tokens) 0) (== (len nodes) 0))
         (body
           (return 9)))
