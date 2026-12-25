@@ -68,6 +68,10 @@ static u32 check(u32 kind,u32 site,bool expected) {
     return n;
 }
 static void logic(void) {
+    for (u32 i=1;i<=30;++i) {
+        assert(v_klit(i,false)==(UINT64_C(1)<<(i-1)));
+        assert(v_klit(i,true)==(UINT64_C(1)<<(i+29)));
+    }
     // All two-input Boolean gates, including identities requiring decisions.
     for (u8 left=10;left<=14;++left) for (u8 right=10;right<=14;++right) {
         reset();
@@ -144,7 +148,9 @@ static void congruence(void) {
     check(10,pc-1,false);
 }
 static void bits(void) {
+    const u64 masks[]={UINT8_MAX,UINT16_MAX,UINT32_MAX,UINT64_MAX};
     for (u8 ty=2;ty<=5;++ty) {
+        assert(v_kmask(ty)==masks[ty-2]);
         reset();
         u32 a=emit(1,ty,0,0), b=emit(1,ty,1,0);
         u32 mask=emit(11,ty,a,b), fast=emit(10,ty,a,mask);
