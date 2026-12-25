@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from test_audit_gate import ROOT, S1, constant, forms, gate, native, require, size, walk
 from test_lisp0 import build, check_elf
 
-MODULES = 'arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval direct main'.split()
+MODULES = 'arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval direct wasm32 main'.split()
 
 
 def audit(files):
@@ -121,10 +121,14 @@ def resources(functions):
     require(compile_heap == bound('compile', 'heap'), 'compile mmap budget')
     core_heap = mapped(get('build-core', 'body'))
     require(core_heap == bound('build-core', 'heap'), f'build-core mmap budget {core_heap}')
-    # Only one of the two CLI forms allocates its working set.
+    wasm_heap = mapped(get('wasm-build', 'body'))
+    require(wasm_heap == bound('wasm-build', 'heap'), 'wasm-build mmap budget')
+    # Single-module paths share input and image, only native needs a certificate.
     core_cli = mapped(get('main', 'body')[0])
     single_cli = mapped(get('main', 'body')) - core_cli
-    total = max(compile_heap + single_cli, core_heap + core_cli)
+    wasm_cli = sum(mapped(stmt) for stmt in get('main', 'body')
+                   if stmt[0] == 'let' or stmt[:2] == ('set!', ('field', 'image', 'data')))
+    total = max(compile_heap + single_cli, core_heap + core_cli, wasm_heap + wasm_cli)
     require(total == bound('main', 'heap'), f'main mmap budget {total}')
 
     # Four words/record, <=30 decision literals. Each new clause can
@@ -149,7 +153,8 @@ def resources(functions):
     # At most 62 input files plus mode and output checks. Include the
     # argument-dispatch overhead even on the single-module path.
     core = 62*(cost('file') + local('build-core')) + cost('assemble') + local('build-core')
-    main = max(main, core + cost('save')) + 65*cost('equal-bytes') + 66*local('main')
+    wasm = cost('wasm-build', 'save') + 5*cost('equal-bytes') + (1+1048577)*local('main')
+    main = max(main, wasm, core + cost('save')) + 65*cost('equal-bytes') + 66*local('main')
     for name, total in [('build-core', core), ('verify', verify), ('solve', solve), ('verify-body', body),
                         ('backend', backend), ('compile', compile_cost), ('main', main)]:
         require(bound(name) == total, f'{name}: {bound(name)} steps vs structural budget {total}')
@@ -206,7 +211,8 @@ def native_stacks(image, declarations):
                 target = int(arg, 0)
                 if target == start and names[start] != ('Direct','expression'):
                     require(names[start] in {('Fmt','emit'), ('Direct','width'),
-                                             ('Direct','resolve-type')},
+                                             ('Direct','resolve-type'), ('Wasm32','w-block'),
+                                             ('Wasm32','w-expr')},
                             f'unbounded recursion at {names[start]}')
                     recursion = max(recursion, depth)
                 else:

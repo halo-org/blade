@@ -16,7 +16,7 @@ def interface(modules):
     arity = {'lex': 2, 'parse': 2, 'check': 3, 'lower': 4, 'vcgen': 3,
              'solve': 5, 'verify': 6, 'u32': 1, 'u64': 1, 'window': 3,
              'argc': 0, 'argv': 1, 'mmap': 1, 'view-as': 2, 'read': 2,
-             'write': 2, 'openat': 4, 'close': 1, 'build-core': 3, 'arm64': 3}
+             'write': 2, 'openat': 4, 'close': 1, 'build-core': 3, 'arm64': 3, 'wasm-build': 2}
     for m in modules:
         exports = {f[1] for f in m[4:]}
         assert set(m[2][1:]) <= exports
