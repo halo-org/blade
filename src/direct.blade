@@ -808,7 +808,7 @@
       (return (and (>= t 256) (!= (shape t) 1)))))
 
   (meta enum-layout
-    "Tag-only enums retain their scalar ABI. Payload enums use a tag byte and one aligned u64 at offset 8, passed by the existing aggregate ABI.")
+    "Tag-only enums retain their scalar ABI. After positivity, pc[TokEnum] holds the aggregate size above the low byte. The low byte is both the maximum alignment and the offset of the shared payload.")
 
   (fn has-payload (params (c (ref Driver)) (d u64)) bool
     (uses (read c))
@@ -826,27 +826,65 @@
 
       (return false)))
 
-  (fn check-union (params (c (ref Driver)) (d u64)) bool
+  (fn payload-align (params (c (ref Driver)) (ty u64)) u64
     (uses (read c))
-    (bounds (stack 344) (steps 281474976710656))
+    (bounds (stack 368) (steps 8589934592))
 
     (body
-      (when (not (equal (word c (+ d 2)) "u8"))
+      (let t (elem ty))
+      (when (or (== (shape ty) 1) (> (shape ty) 4))
+        (body
+          (return 0)))
+      (when (and (>= t 10) (and (< t 256) (!= t 13)))
+        (body
+          (return 0)))
+      (when (descriptor ty)
+        (body
+          (return 8)))
+      (when (>= t 256)
+        (body
+          (when (!= (kind c (- t 256)) TokStruct)
+            (body
+              (return 0)))
+          (return (number c (- t 252)))))
+      (return (width c t))))
+
+  (fn check-union (params (c (ref Driver)) (d u64)) bool
+    (uses linux (write c))
+    (bounds (stack 27112) (steps 1125899906842624))
+
+    (body
+      (let tag-type (primitive (word c (+ d 2))))
+      (when (or (< tag-type 2) (> tag-type 4))
         (body
           (return false)))
+      (var align u64 (width c tag-type))
+      (var size u64 0)
       (var v u64 (+ d 3))
       (while (< v (next c d))
         (decreases (- (next c d) v))
         (body
           (let code (number c (+ v 1)))
-          (when (or (!= (kind c v) TokHead) (> code 255))
+          (when (or (!= (kind c v) TokHead) (> code (maximum (u32 tag-type))))
             (body
               (return false)))
           (when (!= (next c v) (+ v 2))
             (body
-              (when (or (!= (next c v) (+ v 3)) (not (equal (word c (+ v 2)) "u64")))
+              (let ty (resolve-type c (+ v 2)))
+              (let a (payload-align c ty))
+              (when (or (== a 0) (> a 8))
                 (body
-                  (return false)))))
+                  (return false)))
+              (when (and (or c.invariants c.strict) (!= (inv-decl c ty) 0))
+                (body
+                  (call proof-error c v 43)))
+              (let w (width c ty))
+              (when (> a align)
+                (body
+                  (set! align a)))
+              (when (> w size)
+                (body
+                  (set! size w)))))
           (var earlier u64 (+ d 3))
           (while (< earlier v)
             (decreases (- v earlier))
@@ -858,6 +896,11 @@
 
           (set! v (next c v))))
 
+      (when (> size (- 1048576 align))
+        (body
+          (return false)))
+      (let total (* align (+ 1 (/ (+ size (- align 1)) align))))
+      (put c.pc d (| (<< total 8) align))
       (return true)))
 
   (fn constructor-owner (params (c (ref Driver)) (id u64)) u64
@@ -897,6 +940,44 @@
         (body
           (call die c id 12)))
       (return found)))
+
+  (fn case-payload-node (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 192) (steps 281474976710656))
+
+    (body
+      (let mod (owner c id))
+      (var found u64 0)
+      (for j 0 (field c globals)
+        (invariant (<= j (field c globals)))
+        (body
+          (let d (u64 (at (field c decl) j)))
+          (let m (owner c d))
+          (when (and (== (kind c d) TokEnum) (has-payload c d))
+            (body
+              (when
+                (or
+                  (== mod m)
+                  (and
+                    (contains c (+ m 2) (+ d 1))
+                    (contains c (next c (+ mod 2)) (+ m 1))))
+                (body
+                  (var v u64 (+ d 3))
+                  (while (< v (next c d))
+                    (decreases (- (next c d) v))
+                    (body
+                      (when (same c v id)
+                        (body
+                          (when (!= found 0)
+                            (body
+                              (return 0)))
+                          (set! found v)))
+                      (set! v (next c v))))))))))
+
+      (when (or (== found 0) (>= (+ found 2) (next c found)))
+        (body
+          (return 0)))
+      (return (+ found 2))))
 
   (fn resolve-type (params (c (ref Driver)) (id u64)) u64
     (meta stack-fuel 3)
@@ -970,7 +1051,7 @@
         (body
           (when (== (kind c (- t 256)) TokEnum)
             (body
-              (return 16)))
+              (return (>> (at c.pc (- t 256)) 8))))
           (return (number c (- t 253)))))
       (when (or (<= t 2) (== t 6))
         (body
@@ -4546,9 +4627,63 @@
           (return t)))
       (return 0)))
 
+  (fn store-payload (params (c (ref Driver)) (t u64) (from u64) (arg u64) (pos u64))
+    unit
+    (uses (write c))
+    (bounds (stack 416) (steps 17179869184))
+
+    (body
+      (when (and (!= t from) (not (descriptor t)))
+        (body
+          (when (or (!= from 11) (or (< t 2) (> t 9)))
+            (body
+              (call die c arg 21)))
+          (when
+            (and
+              (!= t 5)
+              (or (!= (kind c arg) TokInteger) (> (number c arg) (maximum (u32 t)))))
+            (body
+              (call die c arg 21)))))
+      (call convert c t from arg)
+      (call store c t pos)
+      (return unit)))
+
+  (fn variant (params (c (ref Driver)) (ty u64) (key u64) (test bool)) u64
+    (uses (write c))
+    (bounds (stack 27064) (steps 1125899906842624))
+
+    (body
+      (when (or (< ty 256) (!= (shape ty) 0))
+        (body
+          (call die c key 36)))
+      (let d (- ty 256))
+      (when (or (!= (kind c d) TokEnum) (!= (kind c key) TokName))
+        (body
+          (call die c key 36)))
+      (let o c.out)
+      (let v (field-id c d key))
+      (when (not test)
+        (body
+          (when (== (next c v) (+ v 2))
+            (body
+              (call die c key 36)))
+          (call byte o 0x50)))
+      (call load o (primitive (word c (+ d 2))))
+      (call byte o 0xb9)
+      (call le o (number c (+ v 1)) 4)
+      (call le o 0xc83948 3)
+      (when test
+        (body
+          (return (flag o 0x94))))
+      (call byte o 0x58)
+      (call trap-edge c 0x850f)
+      (call le o 0xc08348 3)
+      (call byte o (& (at c.pc d) 255))
+      (return (load o (resolve-type c (+ v 2))))))
+
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 263744) (steps 72057594037927936))
+    (bounds (stack 263768) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -4556,18 +4691,19 @@
         (body
           (let parent (constructor-owner c id))
           (let v (field-id c parent id))
-          (let argc (- (next c v) (+ v 2)))
-          (call arity c id end argc)
-          (let off (reserve c 16))
-          (call clear-object c off 16)
+          (let present (< (+ v 2) (next c v)))
+          (call arity c id end (u64 present))
+          (let layout (at c.pc parent))
+          (let off (reserve c (>> layout 8)))
+          (call clear-object c off (>> layout 8))
           (call literal c (number c (+ v 1)))
-          (call store c 2 off)
-          (when (!= argc 0)
+          (call store c (primitive (word c (+ parent 2))) off)
+          (when present
             (body
-              (call address o (+ off 8))
-              (call byte o 0x50)
-              (call convert c 5 (expression c arg) arg)
-              (call store c 5 0)))
+              (call store-payload c
+                (resolve-type c (+ v 2))
+                (expression c arg) arg
+                (+ off (& layout 255)))))
           (call address o off)
           (return (+ parent 256))))
       (var x u64 arg)
@@ -5042,30 +5178,7 @@
               (call literal c (number c (+ v 1)))
               (call le o 0xc8394859 4)
               (return (flag o 0x94))))
-          (when (or (< ty 256) (!= (shape ty) 0))
-            (body
-              (call die c id 36)))
-          (let d (- ty 256))
-          (when (!= (kind c d) TokEnum)
-            (body
-              (call die c id 36)))
-          (let v (field-id c d b))
-          (let test (or (== (kind c id) TokOn) (equal s "is")))
-          (when (not test)
-            (body
-              (call byte o 0x50)))
-          (call le o 0x5000b60f 4)
-          (call literal c (number c (+ v 1)))
-          (call le o 0xc8394859 4)
-          (when test
-            (body
-              (return (flag o 0x94))))
-          (when (!= (next c v) (+ v 3))
-            (body
-              (call die c b 36)))
-          (call trap-edge c 0x850f)
-          (call le o 0x8408b4858 5)
-          (return 5)))
+          (return (variant c ty b (or (== (kind c id) TokOn) (equal s "is"))))))
       (when (equal s "tag")
         (body
           (call arity c id end 2)
@@ -8227,7 +8340,7 @@
 
   (fn check-types (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 528) (steps 288230376151711744))
+    (bounds (stack 27200) (steps 288230376151711744))
 
     (body
       (for j 0 (field c globals)
@@ -8238,6 +8351,16 @@
           (when (or (== k TokStruct) (or (== k TokEnum) (== k 58)))
             (body
               (call positive c d)))))
+
+      (for j 0 (field c globals)
+        (invariant (<= j (field c globals)))
+        (body
+          (let d (u64 (at (field c decl) j)))
+          (when (and (== (kind c d) TokEnum) (has-payload c d))
+            (body
+              (when (not (check-union c d))
+                (body
+                  (call die c d 42)))))))
 
       (return unit)))
 
@@ -8695,7 +8818,7 @@
 
   (fn span-value (params (c (ref Driver)) (id u64) (specifying bool)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 3544) (steps 2251799813685248))
+    (bounds (stack 3656) (steps 2251799813685248))
 
     (body
       (let k (kind c id))
@@ -8706,6 +8829,14 @@
           (return (ProofSpan 0 1 1 0))))
       (when (== k TokCase)
         (body
+          (let tn (case-payload-node c (+ a 1)))
+          (when (== tn 0)
+            (body
+              (return (unknown-span))))
+          (let ty (span-type c tn))
+          (when (== ty 0)
+            (body
+              (return (unknown-span))))
           (let p (bound-local c a))
           (when (!= p 0)
             (body
@@ -8719,8 +8850,11 @@
                       (== (find-decl c x) 0)
                       (and (< (+ x 1) (next c x)) (== (next c (+ x 1)) (next c x))))))
                 (body
-                  (return (as-type (at vals (+ x 1)) 5))))))
-          (return (ProofSpan 0 0xffffffffffffffff 5 p))))
+                  (return (as-type (at vals (+ x 1)) ty))))))
+          (when (<= ty 5)
+            (body
+              (return (ProofSpan 0 (span-max ty) ty p))))
+          (return (unknown-span))))
       (when (== k TokInteger)
         (body
           (return (point-span (number c id) 11))))
@@ -8911,7 +9045,7 @@
 
   (fn evaluate-term (params (c (ref Driver)) (id u64) (post bool)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 3672) (steps 4503599627370496))
+    (bounds (stack 3784) (steps 4503599627370496))
 
     (body
       (let vals (field c values))
@@ -8959,7 +9093,7 @@
   (fn prove-list
     (params (c (ref Driver)) (list u64) (goal u64) (strict bool) (observe bool)) unit
     (uses linux (write c))
-    (bounds (stack 3896) (steps 9007199254740992))
+    (bounds (stack 4008) (steps 9007199254740992))
 
     (body
       (var i u64 (+ list 1))
@@ -9012,7 +9146,7 @@
 
   (fn refine-pre (params (c (ref Driver)) (pre u64)) unit
     (uses linux (write c))
-    (bounds (stack 4048) (steps 18014398509481984))
+    (bounds (stack 4160) (steps 18014398509481984))
 
     (body
       (var i u64 (+ pre 1))
@@ -9240,7 +9374,7 @@
 
   (fn check-call (params (c (ref Driver)) (id u64) (end u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4328) (steps 18014398509481984))
+    (bounds (stack 4440) (steps 18014398509481984))
 
     (body
       (when (!= (primitive (word c id)) 0)
@@ -9293,7 +9427,7 @@
 
   (fn inspect-expr (params (c (ref Driver)) (id u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4576) (steps 36028797018963968))
+    (bounds (stack 4688) (steps 36028797018963968))
 
     (body
       (let vals (field c values))
@@ -9322,7 +9456,7 @@
 
   (fn check-return (params (c (ref Driver)) (x ProofSpan)) unit
     (uses linux (write c))
-    (bounds (stack 4008) (steps 18014398509481984))
+    (bounds (stack 4120) (steps 18014398509481984))
 
     (body
       (let d (field c subject))
@@ -9428,7 +9562,7 @@
   (fn scan-block (params (c (ref Driver)) (block-id u64)) bool
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 393176) (steps 288230376151711744))
+    (bounds (stack 393288) (steps 288230376151711744))
 
     (body
       (let saved (field c top))
@@ -9660,7 +9794,7 @@
 
   (fn check-body (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 393248) (steps 432345564227567616))
+    (bounds (stack 393360) (steps 432345564227567616))
 
     (body
       (set! (field c subject) d)
@@ -9684,7 +9818,7 @@
 
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 393392) (steps 576460752303423488))
+    (bounds (stack 393504) (steps 576460752303423488))
 
     (body
       (let pc (field c pc))
@@ -10207,7 +10341,7 @@
     (params (c (ref Driver)) (s (ref InvState)) (id u64) (end u64) (head bool))
     ProofSpan
     (uses linux (write c s))
-    (bounds (stack 28624) (steps 9007199254740992))
+    (bounds (stack 28664) (steps 9007199254740992))
 
     (body
       (let k (kind c id))
@@ -10218,7 +10352,11 @@
           (return (inv-value 1 id))))
       (when (== k TokCase)
         (body
-          (return (inv-value 5 id))))
+          (let tn (case-payload-node c (+ a 1)))
+          (when (== tn 0)
+            (body
+              (return (inv-value 0 id))))
+          (return (inv-value (inv-type c tn) id))))
       (when (or head (== k TokHead))
         (body
           (let w (word c id))
@@ -10453,7 +10591,7 @@
     (params (c (ref Driver)) (s (ref InvState)) (first u64) (end u64) (stmt-call bool))
     unit
     (uses linux (write c s))
-    (bounds (stack 28912) (steps 18014398509481984))
+    (bounds (stack 28952) (steps 18014398509481984))
 
     (body
       (set! s.pure (not stmt-call))
@@ -10505,7 +10643,7 @@
 
   (fn inv-function (params (c (ref Driver)) (s (ref InvState)) (d u64)) unit
     (uses linux (write c s))
-    (bounds (stack 29280) (steps 36028797018963968))
+    (bounds (stack 29320) (steps 36028797018963968))
 
     (body
       (set! c.top 0)
@@ -10632,7 +10770,7 @@
 
   (fn inv-pass (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 29568) (steps 72057594037927936))
+    (bounds (stack 29608) (steps 72057594037927936))
 
     (body
       (var s InvState)
@@ -11459,7 +11597,7 @@
 
   (fn assemble (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 393528) (steps 1152921504606846976))
+    (bounds (stack 393640) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
@@ -11505,11 +11643,6 @@
         (invariant (<= j (field c globals)))
         (body
           (let d (u64 (at (field c decl) j)))
-          (when (and (== (kind c d) TokEnum) (has-payload c d))
-            (body
-              (when (not (check-union c d))
-                (body
-                  (call die c d 42)))))
           (when (== (kind c d) TokStruct)
             (body
               (when (not (check-layout c d))
@@ -11552,7 +11685,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 395280) (heap 62840832) (steps 7016608255950490631))
+    (bounds (stack 395392) (heap 62840832) (steps 7016608255950490631))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -12305,7 +12438,7 @@
 
   (fn clause-view (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 393712) (steps 864691128455135232))
+    (bounds (stack 393824) (steps 864691128455135232))
 
     (body
       (let o (field c out))
@@ -12396,7 +12529,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 393960) (steps 1152921504606846976))
+    (bounds (stack 394072) (steps 1152921504606846976))
 
     (body
       (let o (field c out))

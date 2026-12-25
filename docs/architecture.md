@@ -241,6 +241,35 @@ and `Item`. [The test](../test/blade/check_generics_fn.sh) formats the
 corresponding concrete functions, compares line counts and requires
 byte-identical Dev and Release images in each generic/concrete pair.
 
+#### Payload enums
+
+[Wire](../test/blade/rich_protocol.blade) represents a protocol state as
+an idle marker, a pending request header or a reply slice. Construct a
+state with `(Idle)`, `(Waiting header)` or `(Reply bytes)`. Test it with
+`(is state Waiting)`. The expression `(payload state Waiting)` yields a
+`Header` or exits with status 255 if the tag differs. A unit variant has no
+payload to extract. Importing an exported payload enum brings its variant
+constructors into scope. Use distinct constructor names across such enums.
+
+Direct and boot store the `u8`, `u16` or `u32` tag at offset zero. The shared
+payload starts at the largest alignment of the tag and its payloads. Add
+the largest payload size and round up to that same alignment to get the
+array stride. For example, a `u8` tag with a `u64` payload occupies 16 bytes,
+with the payload at offset 8. An enum with only tags needs no payload area.
+
+Payloads can be booleans, integers, `f32`, structs, fixed arrays or slices.
+Use the declared type or an in-range integer literal. Constructors copy
+structs and arrays inline. A slice copies only its address and length, so
+its backing storage must outlive every use. A mutable slice can supply a
+read-only slice, not the reverse. Both `--invariants` and `--nonfunc` reject
+payloads that directly carry an invariant-bearing struct or use one as an
+array or slice element. Neither mode assumes an invariant after extraction.
+
+Run [the enum suite](../test/blade/check_rich_enums.sh) to check the ABI
+and wrong-tag trap. It executes the boot image directly and runs both
+native verifiers on the Dev, Release and audited protocol images. The
+boot image does not carry Direct's audit metadata.
+
 #### Struct invariants
 
 Direct checks the whole input, including functions that `main` never calls.
