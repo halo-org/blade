@@ -306,10 +306,20 @@ constant u32 array starts at address zero. Decoded strings follow in
 source order without terminators. The data segment is padded to a word
 and limited to 65,536 bytes. The host must keep writable buffers disjoint
 from static data. Raw linear-memory operations do not check slice bounds.
-See [the slice example](../test/wasm32_native/slices.blade) and its
-[V8 tests](../test/wasm32_native/check.mjs). The [native validator](../test/wasm32_native/check_pure.sh)
-checks module structure and compares bytes across three compiler stages.
-It does not run WebAssembly.
+
+A `(ref T)` parameter takes one i32 byte address. The complete struct must
+fit in the initial memory. Layouts have alignment 1 or 4 and ordered,
+nonoverlapping u8 or u32 fields at naturally aligned offsets. Access a
+field as `p.x` or `(field p x)`. Calls require the same named struct, not
+just a matching layout. Nested fields, struct invariants, by-value
+aggregates, local arrays and slice results are not supported.
+
+See [slices](../test/wasm32_native/slices.blade),
+[records](../test/wasm32_native/records.blade) and their
+[V8 tests](../test/wasm32_native/check.mjs).
+The [native validator](../test/wasm32_native/check_pure.sh) checks module
+structure and compares bytes across three compiler stages. It does not
+run WebAssembly.
 
 [ARM64](../src/arm64.blade) accepts two input forms:
 

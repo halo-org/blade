@@ -301,3 +301,44 @@ reject(checked('(return (len p))').replace('(p u32)', '(p (slice u16))'), 4);
 reject(checked('(return (run "a"))').replace('(p u32)', '(p (mut-slice u8))'), 4);
 reject(checked('(return p)').replace('checked-slices true', 'checked-slices false'), 4);
 console.log('checked_slices=true bounds_traps=11 slice_rejections=7');
+
+// A reference is one address, even alongside a two-slot slice.
+const records = load(compile('records.blade', 'records'));
+const data = new DataView(records.memory.buffer);
+assert.equal(records.update.length, 4);
+for (const base of [3, data.byteLength - 12]) {
+    data.setUint32(base, 0x55667788, true);
+    data.setUint32(base + 4, 0, true);
+    let total = 0xffffffff;
+    data.setUint32(base + 8, total, true);
+    for (let i = 0; i < 64; ++i) {
+        data.setUint32(256 + 4*i, words[i], true);
+        assert.equal(records.sample(base, 256, i + 1) >>> 0, words[i]);
+        total = (total + words[i]) >>> 0;
+        assert.equal(records.update(base, 256, i + 1, i + 256), total ^ i);
+        assert.equal(data.getUint32(base, true), 0x55667700 + i);
+        assert.equal(data.getUint32(base + 4, true), i + 1);
+        assert.equal(data.getUint32(base + 8, true), total);
+    }
+    assert.throws(() => records.sample(base, 256, 64), WebAssembly.RuntimeError);
+}
+for (const addr of [data.byteLength - 11, -1])
+    assert.throws(() => records.update(addr, 256, 64, 1), WebAssembly.RuntimeError);
+const record = (layout, body) => fixture(body).replace('(p u32)', '(p (ref T))')
+    .replace('(import)', '(import) (struct T ' + layout + ')');
+const scalar = '(layout 4 4) (x u32 0)';
+writeFileSync(sample, record(scalar, '(set! (field p x) 123) (return (field p x))'));
+assert.equal(load(compile(sample, 'field')).run(9), 123);
+for (const layout of ['(layout 4 4) (x u32 4)', '(layout 8 4) (x u32 2)',
+                      '(layout 8 4) (x u32 0) (x u32 4)', '(layout 8 4) (x u32 0) (y u8 1)',
+                      '(layout 8 4) (x u64 0)', '(layout 8 1) (x u32 0)',
+                      '(layout 4 4) (inv true) (x u32 0)'])
+    reject(record(layout, '(return 1)'), 4);
+for (const body of ['(return p.y)', '(return p.x.y)', '(return p)', '(return (at p 0))',
+                    '(set! p.y 8) (return 0)', '(return (run p.x))'])
+    reject(record(scalar, body), 4);
+reject(record(scalar, '(return p.x)').replace('(ref T)', '(ref U)'), 4);
+reject(record(scalar, '(return p.x)').replace('(import)', '(import) (struct T ' + scalar + ')'), 4);
+reject(record(scalar, '(return (other p))').replace('(import)', '(import) (struct U ' + scalar +
+    ') (fn other (params (q (ref U))) u32 ' + prefix + ' (body (return q.x)))'), 4);
+console.log('struct_calls=128 struct_traps=4 struct_rejections=16');
