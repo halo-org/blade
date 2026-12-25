@@ -19,13 +19,11 @@
 (define head (lambda (x) (if (pair? x) (car x) x)))
 (define copy (lambda (to at from i end) (if (< i end)
   (begin (bytes-set! to at (bytes-ref from i)) (copy to (+ at 1) from (+ i 1) end)) at)))
-; Keep Module.name as bytes. Interning it via read would collect the whole
-; live AST for every export. Only dotted references need the byte lookup.
 (define qualify (lambda (mod name)
   (let ((a (symbol->bytes mod)) (b (symbol->bytes name)))
     (let ((out (make-bytes (+ 1 (+ (length a) (length b))))))
       (copy out 0 a 0 (length a)) (bytes-set! out (length a) 46)
-      (copy out (+ 1 (length a)) b 0 (length b)) out))))
+      (copy out (+ 1 (length a)) b 0 (length b)) (read out)))))
 
 ; Long unsigned literals come from read-s1 as @<digits>.
 (define wide-words (lambda (s i base hi lo)
@@ -72,7 +70,6 @@
 (define addresses nil)
 (define calls nil)
 (define exports (lambda (m) (cdr (third m))))
-(define imports (lambda (m) (cdr (fourth m))))
 (define register-module (lambda (m)
   (if (not (= (car m) 'module)) (error "expected module") nil)
   (if (assq (second m) modules) (fail "duplicate module" (second m)) nil)
@@ -94,25 +91,19 @@
   (if (null? ms) #f
     (let ((p (assq key (lookup (car ms) modules))))
       (if (if p (member key (exports (second p))) #f) p (imported key (cdr ms)))))))
-(define qualified (lambda (s ps)
-  (if (null? ps) #f
-    (if (bytes-eq? s (car (car ps))) (car ps) (qualified s (cdr ps))))))
-(define dotted (lambda (s i)
-  (if (= i (length s)) #f
-    (if (= (bytes-ref s i) 46) (qualified s public) (dotted s (+ i 1))))))
-(define find-name (lambda (key)
-  (let ((p (assq key (lookup (second active) modules))))
-    (if p p (let ((q (dotted (symbol->bytes key) 0)))
-      (if q q (imported key (imports active))))))))
-; A slot is a hint: check both the declaring context and the full symbol.
+; Cache misses too: dotted field references also need exact lookup first.
 (define resolutions (vector 1024))
+(define find (lambda (key p)
+  (if p p (let ((q (assq key public)))
+    (if q q (imported key (cdr (fourth active))))))))
 (define resolve-slot (lambda (key cached)
   (if (if (pair? cached) (if (= active (car cached)) (= key (second cached)) #f) #f)
     (rest2 cached)
-    (let ((p (find-name key)))
-      (if p (begin (vector-set! resolutions (symbol-slot key) (cons active (cons key (cdr p)))) (cdr p))
-        (fail "unknown declaration" key))))))
-(define resolve (lambda (key) (resolve-slot key (vector-ref resolutions (symbol-slot key)))))
+    (let ((p (find key (assq key (lookup (second active) modules)))))
+      (vector-set! resolutions (symbol-slot key) (cons active (cons key p))) p))))
+(define find-name (lambda (key) (resolve-slot key (vector-ref resolutions (symbol-slot key)))))
+(define resolve (lambda (key)
+  (let ((p (find-name key))) (if p (cdr p) (fail "unknown declaration" key)))))
 (define in-module (lambda (m f)
   (let ((saved active)) (set! active m) (let ((v (f))) (set! active saved) v))))
 (define ref-call (lambda (item) (set! calls (bind (jump 0xe8 1) item calls))))
@@ -329,13 +320,18 @@
 
 ; Stack ABI: source-order pushes; aggregate results use a final hidden
 ; caller-owned destination. Callees may recurse or reference later modules.
-(define formal (lambda (item t)
-  (if (assq t widths) t (in-module (car item) (lambda () (canonical t))))))
-(define arguments (lambda (item params xs)
+; Resolve parameter and return types once, in the declaring module, after
+; indexing all modules but before lowering calls (including forward calls).
+(define signature (lambda (item)
+  (set! active (car item))
+  (let ((d (cdr item)))
+    (set-car! (rest3 d) (canonical (fourth d)))
+    (each (lambda (p) (set-car! (cdr p) (canonical (second p)))) (cdr (third d))))))
+(define arguments (lambda (params xs)
   (if (null? params) (if (null? xs) 0 (error "too many arguments"))
     (begin (if (null? xs) (error "missing argument") nil)
-      (typed (formal item (second (car params))) (car xs)) (byte 0x50)
-      (+ 8 (arguments item (cdr params) (cdr xs)))))))
+      (typed (second (car params)) (car xs)) (byte 0x50)
+      (+ 8 (arguments (cdr params) (cdr xs)))))))
 (define init-fields (lambda (t fields xs base)
   (if (null? fields) (if (null? xs) nil (error "too many fields"))
     (let ((f (car fields)))
@@ -352,7 +348,7 @@
 (define invoke (lambda (item xs)
   (let ((decl (cdr item)))
     (if (not (= (car decl) 'fn)) (fail "expected function" (second decl)) nil)
-    (let ((t (formal item (fourth decl))) (n (arguments item (cdr (third decl)) xs)))
+    (let ((t (fourth decl)) (n (arguments (cdr (third decl)) xs)))
       (if (aggregate t) (begin (frame (reserve (width t))) (byte 0x50) (set! n (+ n 8))) nil)
       (ref-call item)
       (if (> n 0) (begin (le 0xc48148 3) (dword n)) nil) t))))
@@ -515,12 +511,12 @@
 (define params (lambda (xs base)
   (if (null? xs) base
     (let ((pos (params (cdr xs) base)))
-      (local (car (car xs)) (canonical (second (car xs))) pos) (+ 8 pos)))))
+      (local (car (car xs)) (second (car xs)) pos) (+ 8 pos)))))
 (define function (lambda (item)
   (let ((d (cdr item)))
     (set! active (car item)) (set! env nil) (set! frame-size 0)
     (set! addresses (bind item pc addresses))
-    (set! result-type (canonical (fourth d)))
+    (set! result-type (fourth d))
     (params (cdr (third d)) (if (aggregate result-type) 24 16))
     (le 0xec8148e5894855 7)
     (let ((size (hole)))
@@ -551,6 +547,7 @@
 (each (lambda (file) (each register-module (read-s1 (read-file file)))) files)
 (set! image (make-bytes 4194304))
 (startup)
+(each signature functions)
 (each function functions)
 ; All bodies have been lowered. Replace each function item's module with
 ; its final address so forward and backward calls patch in constant time.
