@@ -93,6 +93,7 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_checksum.sh build
     run 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls' \
         ./test/blade/check_sexpr.sh build
+    run 'byte slices' 'bytes_runs bytes_controls' ./test/blade/check_bytes.sh build
     run 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths' ./test/blade/check_blake2s.sh build
     run 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
