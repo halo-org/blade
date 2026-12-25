@@ -829,7 +829,8 @@
   (struct FrameInfo (layout 80 8)
     (start u64 0)
     (limit u64 8)
-    (policy u64 16)
+    (policy u32 16)
+    (cleanup u32 20)
     (bound u64 24)
     (local u64 32)
     (extra u64 40)
@@ -1009,6 +1010,9 @@
       (when (or (== w 0x0789) (== w 0x0788))
         (body
           (return (flow a 2 0 0 8))))
+      (when (== w 0x9148)
+        (body
+          (return (flow a 2 3 3 0))))
       (when (== t 0xc18948)
         (body
           (return (flow a 3 2 1 0))))
@@ -1203,7 +1207,7 @@
   (fn audit-call (params (a (ref Machine)) (i u64) (p u64) (level u64) (guarded bool))
     u64
     (uses (write a))
-    (bounds (stack 280) (steps 8388608))
+    (bounds (stack 288) (steps 8388608))
 
     (body
       (let d (field a data))
@@ -1242,6 +1246,7 @@
         (body
           (return 0)))
       (let callee (field (at fs j) policy))
+      (let drop (<< (u64 (field (at fs j) cleanup)) 8))
       (when (!= fuel (& callee 7))
         (body
           (return 0)))
@@ -1269,15 +1274,15 @@
           (set! (field a used) (+ (field a used) 1))))
       (when guarded
         (body
-          (return 17)))
-      (return 5)))
+          (return (| drop 17))))
+      (return (| drop 5))))
 
   (meta thunk
-    "core-header checks all 15 bytes of the shared guard at PC 153. CALL temporarily adds one word, then consumes the saved length. Popped data may be secret so the guarded branch is not CT.")
+    "core-header checks all 22 bytes of the shared guard at PC 153. CALL temporarily adds one word, then consumes the saved length. Popped data may be secret so the guarded branch is not CT.")
 
   (fn frame-cfg (params (a (ref Machine)) (i u64)) bool
     (uses (write a))
-    (bounds (stack 592) (steps 70368744177664))
+    (bounds (stack 608) (steps 70368744177664))
 
     (body
       (let f (ref (at (field a fs) i)))
@@ -1344,13 +1349,34 @@
                   (var n u64 0)
                   (var dest u64 0)
                   (var jump bool false)
-                  (when (== w 0xc3c9)
+                  (when (or (== w 0xc3c9) (== w 0xc2c9))
                     (body
                       (when (!= level base)
                         (body
                           (return false)))
                       (set! active false)
-                      (set! n 2)))
+                      (if (== (field f cleanup) 0)
+                        (body
+                          (when (!= w 0xc3c9)
+                            (body
+                              (return false)))
+                          (set! n 2))
+                        (body
+                          (when (or (!= w 0xc2c9) (!= (>> v 16) (field f cleanup)))
+                            (body
+                              (return false)))
+                          (set! n 4)))))
+                  (when (== b 0x68)
+                    (body
+                      (set! level (+ level 8))
+                      (set! n 5)))
+                  (when (or (== w 0x30ff) (== t 0x0870ff))
+                    (body
+                      (set! level (+ level 8))
+                      (set! n (flow a (+ 2 (u64 (== t 0x0870ff))) 0 0 1))
+                      (when (== n 0)
+                        (body
+                          (return false)))))
                   (when (or (== b 0x6a) (== w 0xb5ff))
                     (body
                       (set! level (+ level 8))
@@ -1399,7 +1425,13 @@
                           (set! level (- level 8))
                           (set! n 5))
                         (body
-                          (set! n (audit-call a i pc level (!= b 232)))))
+                          (let event (audit-call a i pc level (!= b 232)))
+                          (let drop (>> event 8))
+                          (when (< level (+ base drop))
+                            (body
+                              (return false)))
+                          (set! level (- level drop))
+                          (set! n (& event 255))))
                       (when (== n 0)
                         (body
                           (return false)))))
@@ -1572,6 +1604,7 @@
       (call expect r 0x5f 1)
       (call expect r 0xd139485a9148 6)
       (call expect r 0xffffffe7830f 6)
+      (call expect r 0xc80148ceaf0f48 7)
       (call expect r 0xc357 2)
       (set! (field scan pc) stub)
       (call expect r 0x101bb 5)
@@ -1583,7 +1616,7 @@
 
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
     (uses (read d) (write work))
-    (bounds (stack 1072) (steps 576460752303423488))
+    (bounds (stack 1096) (steps 576460752303423488))
     (spec
       (requires (disjoint d work))
       (ensures
@@ -1621,7 +1654,7 @@
       (set! (field a edges) (view-as CallEdge (window work 327680 1048576)))
       (set! (field a seen) (view-as u64 (window work 1376256 524288)))
       (set! (field a pending) (view-as u64 (window work 1900544 524288)))
-      (var first u64 168)
+      (var first u64 175)
       (for i 0 n
         (invariant (<= i n))
         (body
@@ -1629,7 +1662,11 @@
           (when (!= first (fetch d row 4))
             (body
               (return false)))
-          (let policy (fetch d (+ row 4) 4))
+          (let policy (fetch d (+ row 4) 2))
+          (let drop (fetch d (+ row 6) 2))
+          (when (or (> drop 8200) (!= (& drop 7) 0))
+            (body
+              (return false)))
           (when (and (> policy 4) (!= policy 8))
             (body
               (return false)))
@@ -1641,10 +1678,13 @@
           (when (or (<= end first) (> end stub))
             (body
               (return false)))
-          (put fs i (FrameInfo first end policy bound 0 0 0 0 0 0))
+          (put fs i (FrameInfo first end (u32 policy) (u32 drop) bound 0 0 0 0 0 0))
           (set! first end)))
       (let entry (find-pc fs (relpc d (+ stub 24) 4)))
       (when (>= entry n)
+        (body
+          (return false)))
+      (when (!= (field (at fs entry) cleanup) 0)
         (body
           (return false)))
       (when (!= (& 7 (field (at fs entry) policy)) 0)

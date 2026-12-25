@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run after ./bootstrap.sh. Mutations target Core PC 168 and the audit trailer.
+# Run after ./bootstrap.sh. Mutations target Core PC 175 and the audit trailer.
 set -eu
 cd "$(dirname "$0")/.."
 d=${1:-build/bootstrap}
@@ -38,12 +38,12 @@ expect 42 "$tmp/positive"
 cp "$tmp/positive" "$tmp/image"
 patch "$(( $(wc -c < "$tmp/image") - 24 ))" '\001'
 cp "$tmp/positive" "$tmp/image"
-patch 179 '\110\211\304\211\300' # mov rsp,rax
+patch 186 '\110\211\304\211\300' # mov rsp,rax
 cp "$tmp/positive" "$tmp/image"
-patch 179 '\120\211\300\211\300' # unmatched push before leave
+patch 186 '\120\211\300\211\300' # unmatched push before leave
 cp "$tmp/positive" "$tmp/image"
 patch 64 '\002' # not PT_LOAD
-for pc in 153 157 166; do
+for pc in 153 157 166 173; do
     cp "$tmp/positive" "$tmp/image"
     patch "$pc" '\220' # corrupt a pop, compare or return in the index guard
 done
@@ -68,8 +68,13 @@ for mode in --mode=dev --mode=release; do
     expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
     expect 0 "$compiler" verify "$tmp/image"
     expect 34 "$tmp/image"
+    cp "$tmp/image" "$tmp/good"
+    patch "$(( $(wc -c < "$tmp/image") - 42 ))" '\020' # mismatched cleanup
+    cp "$tmp/good" "$tmp/image"
+    patch "$(( $(wc -c < "$tmp/image") - 26 ))" '\010' # entry cannot drop arguments
+    cp "$tmp/good" "$tmp/image"
     # Load secret stack argument, then dereference it, without a branch.
-    patch 179 '\110\213\105\020\110\213\000\311\303'
+    patch 186 '\110\213\105\020\110\213\000\311\302\010\000'
     for body in '(when (< s 3) (body (return 2))) (return 1)' '(return (/ 100 s))'; do
         probe '(meta ct false)' "$body" 2048
         expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
