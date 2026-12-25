@@ -1,5 +1,5 @@
 (module X64
-  (export Buffer byte le patch rel simd encode relocate)
+  (export Buffer byte le patch rel simd intrinsic encode relocate)
   (import Mir Opt)
   (struct Buffer (layout 32 8)
     (data (mut-slice u8) 0)
@@ -224,6 +224,418 @@
       (call byte o cc)
       (call le o 0x0b0f02 3)
       (return unit)))
+  (fn vex-op (params (o (ref Buffer)) (op u64) (reg u64) (left u64) (mode u64)) unit
+    (uses (write o))
+    (bounds (stack 128) (heap 0) (steps 1024))
+    (spec
+      (requires (<= (>> op 12) 1) (< reg 8) (< left 8) (< mode 256))
+      (ensures (or (field o error) (vex256-instruction o op reg left mode))))
+    (body
+      (if (>= op 4096)
+        (body
+          (call le o 0xe2c4 2))
+        (body
+          (call byte o 0xc5)))
+      (call byte o (+ (- (- 252 (* 128 (>> op 12))) (* left 8)) (& (>> op 8) 3)))
+      (call byte o op)
+      (call byte o (+ mode (* reg 8)))
+      (return unit)))
+  (fn vreg (params (o (ref Buffer)) (op u64) (dst u64) (a u64) (b u64)) unit
+    (uses (write o))
+    (bounds (stack 184) (heap 0) (steps 1536))
+    (body
+      (call vex-op o op dst a (+ 192 b))
+      (return unit)))
+  (fn vmem (params (o (ref Buffer)) (op u64) (dst u64) (a u64) (base u64) (disp u64))
+    unit
+    (uses (write o))
+    (bounds (stack 184) (heap 0) (steps 1536))
+    (body
+      (call vex-op o op dst a (+ 64 base))
+      (when (== base 4)
+        (body
+          (call byte o 0x24)))
+      (call byte o disp)
+      (return unit)))
+  (fn vzeroupper (params (o (ref Buffer))) unit
+    (uses (write o))
+    (bounds (stack 128) (heap 0) (steps 1024))
+    (body
+      (call le o 0x77f8c5 3)
+      (return unit)))
+  (fn vector-skip (params (o (ref Buffer))) u64
+    (uses (write o))
+    (bounds (stack 136) (heap 0) (steps 2048))
+    (body
+      (call le o 0x840fc98548 5)
+      (let atpc (field o used))
+      (call le o 0 4)
+      (return atpc)))
+  (fn vector-next (params (o (ref Buffer)) (top u64) (skip u64)) unit
+    (uses (write o))
+    (bounds (stack 160) (heap 0) (steps 8192))
+    (body
+      (call le o 0x850f 2)
+      (let pos (field o used))
+      (call le o 0 4)
+      (call rel o pos top)
+      (call patch o skip (- (field o used) (+ skip 4)) 4)
+      (return unit)))
+  (fn find-byte (params (o (ref Buffer)) (lanes u64)) unit
+    (uses (write o))
+    (bounds (stack 288) (heap 0) (steps 65536))
+    (spec
+      (requires (or (== lanes 16) (== lanes 32)))
+      (ensures (or (field o error) (first-matching-byte-or-length o lanes))))
+    (body
+      (let vpbroadcastb 0x1178)
+      (let vmovdqu 0x26f)
+      (let vpcmpeqb 0x174)
+      (let vpmovmskb 0x1d7)
+      (let bsf-or-length 0xc1440fc0bc0f)
+      (call le o 0xfa83485a5e58 6)
+      (call byte o lanes)
+      (call guard o 0x73)
+      (call le o 0xc0b60f 3)
+      (if (== lanes 32)
+        (body
+          (call le o 0xc06e0f66 4)
+          (call vreg o vpbroadcastb 0 0 0)
+          (call vmem o vmovdqu 1 0 6 0)
+          (call vreg o vpcmpeqb 1 1 0)
+          (call vreg o vpmovmskb 0 0 1)
+          (call vzeroupper o))
+        (body
+          (call le o 0x01010101c069 6)
+          (call le o 0xc06e0f66 4)
+          (call le o 0xc0700f66 5)
+          (call le o 0x0e6f0ff3 4)
+          (call le o 0xc8740f66 4)
+          (call le o 0xc1d70f66 4)))
+      (call byte o 0xb9)
+      (call le o lanes 4)
+      (call le o bsf-or-length 6)
+      (return unit)))
+  (fn horizontal (params (o (ref Buffer))) unit
+    (uses (write o))
+    (bounds (stack 264) (heap 0) (steps 65536))
+    (body
+      (let vmovdqu 0x26f)
+      (let vhaddps 0x37c)
+      (call le o 0x08fa83485a5e 6)
+      (call guard o 0x73)
+      (call vmem o vmovdqu 0 0 6 0)
+      (call vreg o vhaddps 0 0 0)
+      (call vreg o vhaddps 0 0 0)
+      (call le o 0x01c1197de3c4 6)
+      (call vzeroupper o)
+      (call le o 0xc07e0f66c1580ff3 8)
+      (return unit)))
+  (fn vector-dot (params (o (ref Buffer)) (fused bool)) unit
+    (uses (write o))
+    (bounds (stack 384) (heap 0) (steps 1048576))
+    (spec
+      (requires (<= (field o used) (len (field o data))))
+      (ensures (or (field o error) (dot-with-32-ordered-lanes o fused))))
+    (body
+      (let vxorps 0x57)
+      (let vmovdqu 0x26f)
+      (let vfmadd231ps 0x11b8)
+      (let vmulps 0x59)
+      (let vaddps 0x58)
+      (let vmovdqu-store 0x27f)
+      (call le o 0xf939485f5e595a 7)
+      (call guard o 0x74)
+      (call le o 0x1fc1f6 3)
+      (call guard o 0x74)
+      (for i 0 4
+        (body
+          (call vreg o vxorps i i i)))
+      (let skip (vector-skip o))
+      (let top (field o used))
+      (for i 0 4
+        (body
+          (let temp (+ 4 i))
+          (call vmem o vmovdqu temp 0 6 (* i 32))
+          (if fused
+            (body
+              (call vmem o vfmadd231ps i temp 2 (* i 32)))
+            (body
+              (call vmem o vmulps temp temp 2 (* i 32))
+              (call vreg o vaddps i i temp)))))
+      (call le o 0x80ea834880ee8348 8)
+      (call le o 0x20e98348 4)
+      (call vector-next o top skip)
+      (call le o 0x80ec8148 7)
+      (for i 0 4
+        (body
+          (call vmem o vmovdqu-store i 0 4 (* i 32))))
+      (call vzeroupper o)
+      (call le o 0xc0570f 3)
+      (for i 0 32
+        (body
+          (call le o 0x2444580ff3 5)
+          (call byte o (* i 4))))
+      (call le o 0x80ec8348 4)
+      (call le o 0xc07e0f66 4)
+      (return unit)))
+  (fn classify-bytes (params (o (ref Buffer))) unit
+    (uses (write o))
+    (bounds (stack 328) (heap 0) (steps 1048576))
+    (spec
+      (requires (<= (field o used) (len (field o data))))
+      (ensures (or (field o error) (fold-nibble-lookup o))))
+    (body
+      (let vbroadcasti128 0x115a)
+      (let vpbroadcastb 0x1178)
+      (let vmovdqu 0x26f)
+      (let vpsrlw 0x171)
+      (let vpand 0x1db)
+      (let vpshufb 0x1100)
+      (let vpor 0x1eb)
+      (let vmovdqu-store 0x27f)
+      (call le o 0x20fa8348 4)
+      (call guard o 0x73)
+      (call le o 0xc1394c 3)
+      (call guard o 0x76)
+      (call le o 0x1fc1f6 3)
+      (call guard o 0x74)
+      (call vmem o vbroadcasti128 1 0 0 0)
+      (call vmem o vbroadcasti128 2 0 0 16)
+      (call le o 0x0fb8 5)
+      (call le o 0xd86e0f66 4)
+      (call vreg o vpbroadcastb 3 0 3)
+      (let skip (vector-skip o))
+      (let top (field o used))
+      (call vmem o vmovdqu 0 0 6 0)
+      (call vreg o vpsrlw 2 4 0)
+      (call byte o 4)
+      (call vreg o vpand 0 0 3)
+      (call vreg o vpand 4 4 3)
+      (call vreg o vpshufb 0 1 0)
+      (call vreg o vpshufb 4 2 4)
+      (call vreg o vpand 0 0 4)
+      (call vreg o vpsrlw 2 4 0)
+      (call byte o 4)
+      (call vreg o vpor 0 0 4)
+      (call vreg o vpand 0 0 3)
+      (call vmem o vmovdqu-store 0 0 7 0)
+      (call le o 0x20c7834820c68348 8)
+      (call le o 0x20e98348 4)
+      (call vector-next o top skip)
+      (call vzeroupper o)
+      (return unit)))
+  (fn reg32 (params (o (ref Buffer)) (opcode u64) (dst u64) (src u64)) unit
+    (uses (write o))
+    (bounds (stack 80) (heap 0) (steps 1024))
+    (body
+      (let hi (+ (>> dst 3) (* 4 (>> src 3))))
+      (when (!= hi 0)
+        (body
+          (call byte o (+ 64 hi))))
+      (call byte o opcode)
+      (call byte o (+ 192 (+ (& dst 7) (* 8 (& src 7)))))
+      (return unit)))
+  (fn mem32 (params (o (ref Buffer)) (opcode u64) (reg u64) (base u64) (offset u64))
+    unit
+    (uses (write o))
+    (bounds (stack 136) (heap 0) (steps 4096))
+    (body
+      (when (>= reg 8)
+        (body
+          (call byte o 0x44)))
+      (call byte o opcode)
+      (var mode u64 64)
+      (when (>= offset 128)
+        (body
+          (set! mode 128)))
+      (call byte o (+ mode (+ (* 8 (& reg 7)) base)))
+      (when (== base 4)
+        (body
+          (call byte o 0x24)))
+      (if (== mode 64)
+        (body
+          (call byte o offset))
+        (body
+          (call le o offset 4)))
+      (return unit)))
+  (fn rorx (params (o (ref Buffer)) (dst u64) (src u64) (bits u64)) unit
+    (uses (write o))
+    (bounds (stack 128) (heap 0) (steps 2048))
+    (spec
+      (requires (< dst 16) (< src 16) (< bits 32))
+      (ensures (or (field o error) (rotate-right-dword o dst src bits))))
+    (body
+      (call byte o 0xc4)
+      (call byte o (- 227 (+ (* 128 (>> dst 3)) (* 32 (>> src 3)))))
+      (call le o 0xf07b 2)
+      (call byte o (+ 192 (+ (* 8 (& dst 7)) (& src 7))))
+      (call byte o bits)
+      (return unit)))
+  (fn schedule-word (params (o (ref Buffer)) (i u64)) unit
+    (uses (write o))
+    (bounds (stack 200) (heap 0) (steps 131072))
+    (spec
+      (requires (< i 64))
+      (ensures (or (field o error) (schedule-ring-slot o (& i 15) i))))
+    (body
+      (let off (* 4 (& i 15)))
+      (if (< i 16)
+        (body
+          (call mem32 o 0x8b 12 6 off)
+          (call le o 0xcc0f41 3))
+        (body
+          (call mem32 o 0x8b 12 4 (& (+ off 4) 63))
+          (call mem32 o 0x8b 13 4 (& (+ off 56) 63))
+          (call rorx o 14 12 7)
+          (call rorx o 15 12 18)
+          (call le o 0x03ecc141 4)
+          (call reg32 o 0x31 14 15)
+          (call reg32 o 0x31 12 14)
+          (call mem32 o 3 12 4 (& (+ off 36) 63))
+          (call rorx o 14 13 17)
+          (call rorx o 15 13 19)
+          (call le o 0x0aedc141 4)
+          (call reg32 o 0x31 13 14)
+          (call reg32 o 0x31 13 15)
+          (call mem32 o 3 12 4 off)
+          (call reg32 o 1 12 13)))
+      (call mem32 o 0x89 12 4 off)
+      (return unit)))
+  (fn round-reg (params (i u64)) u64
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 64))
+    (body
+      (return (+ (& i 7) (& i 4)))))
+  (fn sha-round (params (o (ref Buffer)) (i u64)) unit
+    (uses (write o))
+    (bounds (stack 304) (heap 0) (steps 524288))
+    (spec
+      (requires (< i 64))
+      (ensures (or (field o error) (sha256-round-code o i))))
+    (body
+      (let t (- 64 i))
+      (let a (round-reg t))
+      (let b (round-reg (+ t 1)))
+      (let c (round-reg (+ t 2)))
+      (let d (round-reg (+ t 3)))
+      (let e (round-reg (+ t 4)))
+      (let f (round-reg (+ t 5)))
+      (let g (round-reg (+ t 6)))
+      (let h (round-reg (+ t 7)))
+      (call schedule-word o i)
+      (call reg32 o 1 h 12)
+      (call mem32 o 3 h 5 (* 4 i))
+      (call rorx o 12 e 6)
+      (call rorx o 13 e 11)
+      (call reg32 o 0x89 14 f)
+      (call reg32 o 0x31 14 g)
+      (call reg32 o 0x21 14 e)
+      (call reg32 o 0x31 14 g)
+      (call reg32 o 0x31 12 13)
+      (call rorx o 13 e 25)
+      (call reg32 o 0x31 12 13)
+      (call reg32 o 1 h 14)
+      (call reg32 o 1 h 12)
+      (call reg32 o 1 d h)
+      (call rorx o 12 a 2)
+      (call rorx o 13 a 13)
+      (call reg32 o 0x89 14 b)
+      (call reg32 o 0x31 14 c)
+      (call reg32 o 0x21 14 a)
+      (call reg32 o 0x89 15 b)
+      (call reg32 o 0x21 15 c)
+      (call reg32 o 0x31 14 15)
+      (call reg32 o 1 h 14)
+      (call reg32 o 0x31 12 13)
+      (call rorx o 13 a 22)
+      (call reg32 o 0x31 12 13)
+      (call reg32 o 1 h 12)
+      (return unit)))
+  (fn sha-blocks (params (o (ref Buffer))) unit
+    (uses (write o))
+    (bounds (stack 416) (heap 0) (steps 67108864))
+    (spec
+      (requires (<= (field o used) (len (field o data))))
+      (ensures (or (field o error) (sha256-compress-complete-blocks o))))
+    (body
+      (call le o 0x40fa8348 4)
+      (call guard o 0x74)
+      (call le o 0x08f88349 4)
+      (call guard o 0x74)
+      (call le o 0x3fc1f6 3)
+      (call guard o 0x74)
+      (let skip (vector-skip o))
+      (call le o 0x554154415355 6)
+      (call le o 0x57415641 4)
+      (call le o 0xf10148c58948 6)
+      (call le o 0x40ec834851 5)
+      (for j 0 8
+        (body
+          (call mem32 o 0x8b (round-reg j) 7 (* 4 j))))
+      (let top (field o used))
+      (for i 0 64
+        (body
+          (call sha-round o i)))
+      (for j 0 8
+        (body
+          (let r (round-reg j))
+          (call mem32 o 3 r 7 (* 4 j))
+          (call mem32 o 0x89 r 7 (* 4 j))))
+      (call le o 0x40c68348 4)
+      (call le o 0x4024743b48 5)
+      (call le o 0x850f 2)
+      (let pos (field o used))
+      (call le o 0 4)
+      (call rel o pos top)
+      (call le o 0x48c48348 4)
+      (call le o 0x5c415d415e415f41 8)
+      (call le o 0x5d5b 2)
+      (call patch o skip (- (field o used) (+ skip 4)) 4)
+      (return unit)))
+  (fn intrinsic (params (o (ref Buffer)) (op u64)) u64
+    (uses (write o))
+    (bounds (stack 440) (heap 0) (steps 134217728))
+    (spec
+      (requires (<= 1 op) (<= op 11) (<= (field o used) (len (field o data))))
+      (ensures (or (field o error) (checked-x64-intrinsic o op result))))
+    (body
+      (when (<= op 4)
+        (body
+          (call le o 0x5859 2)
+          (when (>= op 3)
+            (body
+              (call byte o 0x48)))
+          (call byte o 0xd3)
+          (call byte o (+ 192 (* 8 (& op 1))))
+          (when (>= op 3)
+            (body
+              (return 5)))
+          (return 4)))
+      (when (== op 5)
+        (body
+          (call find-byte o 16)
+          (return 5)))
+      (when (== op 6)
+        (body
+          (call find-byte o 32)
+          (return 5)))
+      (when (<= op 8)
+        (body
+          (call vector-dot o (== op 8))
+          (return 4)))
+      (when (== op 11)
+        (body
+          (call horizontal o)
+          (return 4)))
+      (call le o 0x58415f595e5a58 7)
+      (if (== op 9)
+        (body
+          (call classify-bytes o))
+        (body
+          (call sha-blocks o)))
+      (call le o 0xc031 2)
+      (return 10)))
   (fn binary (params (o (ref Buffer)) (op u64) (checked bool)) unit
     (uses (write o))
     (bounds (stack 168) (heap 0) (steps 4096))
