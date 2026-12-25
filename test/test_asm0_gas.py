@@ -19,7 +19,7 @@ def assemble(directory, source):
 
 def seed_annotations():
     # Reassemble the human-readable column, independently of hex digits,
-    # offsets, branch distances and the packed first bytes of verb names.
+    # offsets, branch distances and the packed verb keys.
     for line in ASM.read_text().splitlines():
         digits, _, comment = line.partition('#')
         if not digits.strip():
@@ -30,8 +30,10 @@ def seed_annotations():
         entry = re.fullmatch(r'(.*)"(\w+)"\s+(\S+)', instruction)
         if entry:
             label, name, value = entry.groups()
-            packed = ((ord(name[0]) & 31) << 3) | len(name)
-            yield f'{label} .byte {packed}; .ascii "{name[1:]}"; .byte {value}'
+            packed = sum((ord(c) & 31) * 39**i for i, c in enumerate(reversed(name)))
+            width = max(2, (packed.bit_length() + 7) // 8)
+            key = ', '.join(map(str, packed.to_bytes(width, 'little')))
+            yield f'{label} .byte {key}, {value}'
         else:
             yield instruction
 
