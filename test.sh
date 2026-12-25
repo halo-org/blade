@@ -68,6 +68,8 @@ if [ "$full" -eq 1 ]; then
     for field in $output; do
         case $field in native_ct_full_verified=*) printf '    %s\n' "$field";; esac
     done
+    run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
+    printf '%s\n' "$output"
     run 'native CT verification' 'ct_verified_images ct_rejected_images' ./test/blade/check_ct_verify.sh build
     printf '    %s\n' "$output"
     # Report native verification separately from the RFC and trace checks.
