@@ -1,0 +1,470 @@
+(module NetAddr
+  (export Address parse-ip parse-cidr format-ip format-cidr cidr-contains Route
+    RouteTable routes-init route-put route-lookup)
+  (import)
+
+  (meta representation
+    "Read hi then lo from most significant bit to least. IPv4 occupies only the low 32 bits of lo. Family 0 indicates failure. A host has 32 or 128 prefix bits. CIDR parsing clears host bits. Use decimal octets and prefix lengths without leading zeros. IPv6 accepts a final dotted quad but no zone or brackets.")
+
+  (struct Address (layout 32 8)
+    (family u64 0)
+    (bits u64 8)
+    (hi u64 16)
+    (lo u64 24))
+
+  (fn find (params (s (slice u8)) (pos u64) (c u8)) u64
+    (uses (read s))
+    (bounds (stack 40) (steps 1184))
+
+    (body
+      (for i 0 49
+        (body
+          (when (or (== pos (len s)) (== (at s pos) c))
+            (body
+              (return pos)))
+          (set! pos (+ pos 1))))
+
+      (return pos)))
+
+  (fn number (params (s (slice u8)) (base u64)) u64
+    (uses (read s))
+    (bounds (stack 72) (steps 311))
+
+    (body
+      (when (or (== (len s) 0) (> (len s) 4))
+        (body
+          (return 65536)))
+      (when (and (== base 10) (and (> (len s) 1) (== (at s 0) 48)))
+        (body
+          (return 65536)))
+      (var value u64 0)
+      (for i 0 4
+        (body
+          (when (== i (len s))
+            (body
+              (return value)))
+          (let byte (u64 (at s i)))
+          (if (and (>= byte 48) (<= byte 57))
+            (body
+              (set! value (+ (* value base) (- byte 48))))
+            (body
+              (let lower (| byte 32))
+              (when (or (== base 10) (or (< lower 97) (> lower 102)))
+                (body
+                  (return 65536)))
+              (set! value (+ (* value base) (- lower 87)))))))
+
+      (return value)))
+
+  (fn dotted (params (s (slice u8))) u64
+    (uses (read s))
+    (bounds (stack 168) (steps 6204))
+
+    (body
+      (var pos u64 0)
+      (var value u64 0)
+      (for i 0 4
+        (body
+          (let end (find s pos 46))
+          (when (!= (== i 3) (== end (len s)))
+            (body
+              (return 0x100000000)))
+          (let part (number (window s pos (- end pos)) 10))
+          (when (> part 255)
+            (body
+              (return 0x100000000)))
+          (set! value (| (<< value 8) part))
+          (set! pos (+ end 1))))
+
+      (return value)))
+
+  (meta expansion
+    "Collect explicit words in order. gap marks the position of the only double colon, or 9 if absent. After checking the count, fill the omitted words while packing the two halves.")
+
+  (fn ipv6 (params (s (slice u8))) Address
+    (uses (read s))
+    (bounds (stack 576) (steps 72781))
+
+    (body
+      (var words (array u16 8))
+      (var n u64 0)
+      (var pos u64 0)
+      (var gap u64 9)
+      (when (== (at s 0) 58)
+        (body
+          (when (!= (at s 1) 58)
+            (body
+              (return (Address 0 0 0 0))))
+          (set! pos 2)
+          (set! gap 0)))
+      (for i 0 8
+        (body
+          (when (< pos (len s))
+            (body
+              (let end (find s pos 58))
+              (let part (window s pos (- end pos)))
+              (if (and (== end (len s)) (< (find part 0 46) (len part)))
+                (body
+                  (let v4 (dotted part))
+                  (when (or (> n 6) (> v4 0xffffffff))
+                    (body
+                      (return (Address 0 0 0 0))))
+                  (put words n (>> v4 16))
+                  (put words (+ n 1) (u16 v4))
+                  (set! n (+ n 2)))
+                (body
+                  (let word (number part 16))
+                  (when (> word 65535)
+                    (body
+                      (return (Address 0 0 0 0))))
+                  (put words n word)
+                  (set! n (+ n 1))))
+              (set! pos end)
+              (when (< pos (len s))
+                (body
+                  (set! pos (+ pos 1))
+                  (when (== pos (len s))
+                    (body
+                      (return (Address 0 0 0 0))))
+                  (when (== (at s pos) 58)
+                    (body
+                      (when (!= gap 9)
+                        (body
+                          (return (Address 0 0 0 0))))
+                      (set! gap n)
+                      (set! pos (+ pos 1))))))))))
+
+      (when (or (!= pos (len s)) (!= (== gap 9) (== n 8)))
+        (body
+          (return (Address 0 0 0 0))))
+      (var hi u64 0)
+      (var lo u64 0)
+      (let zeros (- 8 n))
+      (for i 0 8
+        (body
+          (var word u64 0)
+          (when (< i gap)
+            (body
+              (set! word (at words i))))
+          (when (>= i (+ gap zeros))
+            (body
+              (set! word (at words (- i zeros)))))
+          (set! hi (| (<< hi 16) (>> lo 48)))
+          (set! lo (| (<< lo 16) word))))
+
+      (return (Address 6 128 hi lo))))
+
+  (fn parse-ip (params (text (slice u8))) Address
+    (uses (read text))
+    (bounds (stack 744) (steps 80220))
+    (spec
+      (ensures (== result (address-or-invalid text))))
+
+    (body
+      (when (or (< (len text) 2) (> (len text) 45))
+        (body
+          (return (Address 0 0 0 0))))
+      (when (< (find text 0 58) (len text))
+        (body
+          (return (ipv6 text))))
+      (let ip (dotted text))
+      (when (> ip 0xffffffff)
+        (body
+          (return (Address 0 0 0 0))))
+      (return (Address 4 32 0 ip))))
+
+  (fn valid (params (a (ref Address))) bool
+    (uses (read a))
+    (bounds (stack 24) (steps 26))
+
+    (body
+      (when (== a.family 4)
+        (body
+          (return (and (<= a.bits 32) (and (== a.hi 0) (<= a.lo 0xffffffff))))))
+      (return (and (== a.family 6) (<= a.bits 128)))))
+
+  (fn mask (params (word u64) (bits u64)) u64
+    (bounds (stack 24) (steps 26))
+
+    (body
+      (when (== bits 0)
+        (body
+          (return 0)))
+      (when (>= bits 64)
+        (body
+          (return word)))
+      (let shift (- 64 bits))
+      (return (<< (>> word shift) shift))))
+
+  (fn network (params (a (ref Address)) (bits u64)) Address
+    (uses (read a))
+    (bounds (stack 128) (steps 118))
+
+    (body
+      (when (== a.family 4)
+        (body
+          (return (Address 4 bits 0 (mask a.lo (+ 32 bits))))))
+      (var lo u64 0)
+      (when (> bits 64)
+        (body
+          (set! lo (mask a.lo (- bits 64)))))
+      (return (Address 6 bits (mask a.hi bits) lo))))
+
+  (fn parse-cidr (params (text (slice u8))) Address
+    (uses (read text))
+    (bounds (stack 1024) (steps 81907))
+    (spec
+      (ensures (== result (network-or-invalid text))))
+
+    (body
+      (when (> (len text) 49)
+        (body
+          (return (Address 0 0 0 0))))
+      (let slash (find text 0 47))
+      (when (== slash (len text))
+        (body
+          (return (Address 0 0 0 0))))
+      (let a (parse-ip (window text 0 slash)))
+      (let start (+ slash 1))
+      (let bits (number (window text start (- (len text) start)) 10))
+      (when (or (== a.family 0) (> bits a.bits))
+        (body
+          (return (Address 0 0 0 0))))
+      (return (network (ref a) bits))))
+
+  (fn cidr-contains (params (outer (ref Address)) (inner (ref Address))) bool
+    (uses (read outer inner))
+    (bounds (stack 296) (steps 328))
+    (spec
+      (ensures (== result (subnet-of inner outer))))
+
+    (body
+      (when (or (!= outer.family inner.family) (> outer.bits inner.bits))
+        (body
+          (return false)))
+      (when (not (and (valid outer) (valid inner)))
+        (body
+          (return false)))
+      (let x (network outer outer.bits))
+      (let y (network inner outer.bits))
+      (return (and (== x.hi y.hi) (== x.lo y.lo)))))
+
+  (meta formatting
+    "Format without a terminator. Return zero and leave out untouched if the address is invalid or the text does not fit. Use the leftmost longest run of at least two zero groups. Only IPv4-mapped IPv6 addresses use mixed notation.")
+
+  (fn digits (params (buf (mut-slice u8)) (pos u64) (value u64) (base u64)) u64
+    (uses (write buf))
+    (bounds (stack 96) (steps 240))
+
+    (body
+      (var tmp (array u8 4))
+      (var n u64 0)
+      (for i 0 4
+        (body
+          (when (or (== i 0) (!= value 0))
+            (body
+              (put tmp i (at "0123456789abcdef" (% value base)))
+              (set! value (/ value base))
+              (set! n (+ n 1))))))
+
+      (for i 0 4
+        (body
+          (when (< i n)
+            (body
+              (put buf (+ pos i) (at tmp (- n (+ i 1))))))))
+
+      (return (+ pos n))))
+
+  (fn write-v4 (params (buf (mut-slice u8)) (pos u64) (value u64)) u64
+    (uses (write buf))
+    (bounds (stack 168) (steps 1116))
+
+    (body
+      (for i 0 4
+        (body
+          (when (!= i 0)
+            (body
+              (put buf pos 46)
+              (set! pos (+ pos 1))))
+          (let byte (& (>> value (- 24 (* i 8))) 255))
+          (set! pos (digits buf pos byte 10))))
+
+      (return pos)))
+
+  (fn write-v6 (params (buf (mut-slice u8)) (hi u64) (lo u64)) u64
+    (uses (write buf))
+    (bounds (stack 328) (steps 4101))
+
+    (body
+      (when (and (== hi 0) (== (>> lo 32) 65535))
+        (body
+          (for i 0 7
+            (body
+              (put buf i (at "::ffff:" i))))
+
+          (return (write-v4 buf 7 lo))))
+      (var words (array u16 8))
+      (var start u64 8)
+      (var best u64 1)
+      (var run u64 0)
+      (for i 0 8
+        (body
+          (let half (select (< i 4) hi lo))
+          (let word (u16 (>> half (- 48 (* (& i 3) 16)))))
+          (put words i word)
+          (set! run (select (== word 0) (+ run 1) (u64 0)))
+          (when (> run best)
+            (body
+              (set! best run)
+              (set! start (- (+ i 1) run))))))
+
+      (let end (+ start best))
+      (var pos u64 0)
+      (for i 0 8
+        (body
+          (when (== i start)
+            (body
+              (put buf pos 58)
+              (put buf (+ pos 1) 58)
+              (set! pos (+ pos 2))))
+          (when (or (< i start) (>= i end))
+            (body
+              (when (and (!= i 0) (!= i end))
+                (body
+                  (put buf pos 58)
+                  (set! pos (+ pos 1))))
+              (set! pos (digits buf pos (at words i) 16))))))
+
+      (return pos)))
+
+  (fn render (params (a (ref Address)) (cidr bool) (out (mut-slice u8))) u64
+    (uses (read a) (write out))
+    (bounds (stack 552) (steps 6369))
+
+    (body
+      (when (not (valid a))
+        (body
+          (return 0)))
+      (var buf (array u8 43))
+      (let b (network a (select cidr a.bits (u64 (select (== a.family 4) 32 128)))))
+      (var n u64 0)
+      (if (== b.family 4)
+        (body
+          (set! n (write-v4 buf 0 b.lo)))
+        (body
+          (set! n (write-v6 buf b.hi b.lo))))
+      (when cidr
+        (body
+          (put buf n 47)
+          (set! n (digits buf (+ n 1) b.bits 10))))
+      (when (> n (len out))
+        (body
+          (return 0)))
+      (for i 0 43
+        (body
+          (when (< i n)
+            (body
+              (put out i (at buf i))))))
+
+      (return n)))
+
+  (fn format-ip (params (a (ref Address)) (out (mut-slice u8))) u64
+    (uses (read a) (write out))
+    (bounds (stack 592) (steps 6375))
+    (spec
+      (ensures
+        (<= result (len out))
+        (<= result 39)
+        (ip-text-or-unchanged a (old out) out result)))
+
+    (body
+      (return (render a false out))))
+
+  (fn format-cidr (params (a (ref Address)) (out (mut-slice u8))) u64
+    (uses (read a) (write out))
+    (bounds (stack 592) (steps 6375))
+    (spec
+      (ensures
+        (<= result (len out))
+        (<= result 43)
+        (cidr-text-or-unchanged a (old out) out result)))
+
+    (body
+      (return (render a true out))))
+
+  (meta routing
+    "Keep the backing slots live and exclusive to this table. Initialization traps above 256 slots. A new prefix fails at capacity. Invalid prefixes leave the table unchanged. An exact prefix replaces its value even when full. Lookup returns the longest covering route or a zero-family prefix on a miss. All values, including zero, are usable.")
+
+  (struct Route (layout 40 8)
+    (prefix Address 0)
+    (value u64 32))
+
+  (struct RouteTable (layout 24 8)
+    (inv (<= self.size (len self.slots)) (<= (len self.slots) 256))
+    (slots (mut-slice Route) 0)
+    (size u64 16))
+
+  (fn routes-init (params (slots (mut-slice Route))) RouteTable
+    (uses (read slots))
+    (bounds (stack 48) (steps 10))
+    (spec
+      (ensures (== result (RouteTable slots 0))))
+
+    (body
+      (assert (<= (len slots) 256))
+      (return (RouteTable slots 0))))
+
+  (fn route-put (params (table (ref RouteTable)) (prefix (ref Address)) (value u64))
+    bool
+    (uses (read prefix) (write table))
+    (bounds (stack 464) (steps 99748))
+    (spec
+      (ensures (upsert-or-unchanged (old table) table prefix value result)))
+
+    (body
+      (when (not (valid prefix))
+        (body
+          (return false)))
+      (let key (network prefix prefix.bits))
+      (for i 0 256
+        (body
+          (when (== i table.size)
+            (body
+              (when (== i (len table.slots))
+                (body
+                  (return false)))
+              (put table.slots i (Route key value))
+              (assert (< i (len table.slots)))
+              (set! table.size (+ i 1))
+              (return true)))
+          (let row (ref (at table.slots i)))
+          (let p (ref row.prefix))
+          (when (and (== p.bits key.bits) (cidr-contains p (ref key)))
+            (body
+              (set! row.value value)
+              (return true)))))
+
+      (return false)))
+
+  (fn route-lookup (params (table (ref RouteTable)) (ip (ref Address))) Route
+    (uses (read table ip))
+    (bounds (stack 408) (steps 94479))
+    (spec
+      (ensures (== result (longest-covering-route-or-empty table ip))))
+
+    (body
+      (var best Route)
+      (var score u64 0)
+      (for i 0 256
+        (body
+          (when (== i table.size)
+            (body
+              (return best)))
+          (let row (ref (at table.slots i)))
+          (let p (ref row.prefix))
+          (when (and (>= p.bits score) (cidr-contains p ip))
+            (body
+              (set! best (at table.slots i))
+              (set! score (+ p.bits 1))))))
+
+      (return best))))
