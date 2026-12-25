@@ -7,6 +7,14 @@
 `lisp0`, which runs `boot/boot.lisp` on `src/*.blade` to produce `blade0`.
 The Lisp compiler erases proof annotations. It does not verify them.
 
+The two seed images total 1,590 bytes (257 for `hex0`, 1,333 for `asm0`).
+They depend on Linux x86-64 static process entry, including initially zero
+RDX for `hex0`'s buffer size. `test/blade/check_verify_seed.sh` replays both
+seeds and checks their output, stack use and condition flag reads. Assembling
+`lisp0` uses 48 bytes of stack. The all-path bound is 56 bytes, including
+failure inside the operand parser. `make -C test/elf_audit check` checks
+this bound against a native run and pins both images by digest.
+
 Each subsequent build compiles the same source files. The library modules in
 `src/std/` are separate inputs, not part of this glob.
 
