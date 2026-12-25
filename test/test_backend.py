@@ -5,7 +5,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from test_frontend import ROOT, TOOL, read, translate
+from native_cli import Blade
+from test_frontend import ROOT, read, translate
 from test_lisp0 import build, check_elf
 
 FILES = [ROOT/'src'/f'{name}.blade' for name in ('opt','x64','elf64','tval','main')]
@@ -73,11 +74,8 @@ def pipeline(tmp, vm, boot):
 
 def run(tmp):
     cc = os.environ.get('CC', 'cc')
-    s1 = tmp/'s1'
-    subprocess.run([cc, '-O2', TOOL/'parse.c', TOOL/'format.c', TOOL/'main.c', '-o', s1], check=True)
     probe = [ROOT/'test/boot/inst.blade',ROOT/'test/boot/backend.blade']
-    for mode in ('core','check'):
-        subprocess.run([s1,mode,*FILES,*probe], check=True)
+    Blade(tmp).canonical(FILES + probe)
     modules = [read(p) for p in FILES]
     interface(modules)
     # Main.backend is the verified-MIR entry. Neither a solver nor a mock

@@ -1,15 +1,12 @@
 """Check EBNF predictions, native acceptance, erasure slots and canonical output."""
-import os
-from pathlib import Path
 from random import Random
 import re
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import perf_counter
+from statistics import median
 
-ROOT = Path(__file__).resolve().parents[1]
-TOOL = ROOT/'grammar/tool'
-sys.path.insert(0, str(TOOL))
+from native_cli import Blade, ROOT, forms
 import predict
 import grammar_examples
 
@@ -108,17 +105,16 @@ def positives():
     yield function('(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')
 
 
-def run_cli(exe, *args, data='', expected=0):
-    r = subprocess.run([exe, *args], input=data.encode(), capture_output=True, timeout=12)
-    assert r.returncode == expected, (args, r.returncode, data[:250], r.stderr)
-    return r.stdout.decode()
+def run_cli(blade, mode, *paths, data=None, expected=0):
+    encoded = data.encode() if data is not None else None
+    return blade.run(mode, *paths, data=encoded, expected=expected).decode()
 
 
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
     assert full.count <= 45 and core.count <= 45
-    assert predict.header(full) == (TOOL/'table.h').read_text(), 'regenerate: python3 grammar/tool/predict.py'
+    predict.check_tables([forms((ROOT/'src'/f'{m}.blade').read_bytes())[0] for m in ('lex', 'parse')])
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
     bad = list(negatives())
@@ -126,16 +122,16 @@ def verify(exe, bench):
     good = list(positives())
     for source in bad+good:
         ok = source in good
-        for mode, grammar in [('parse',full),('core',core)]:
+        for mode, grammar in [('fmt',full),('core',core)]:
             assert grammar.accepts(tokens(source))==ok, (mode,source)
-            run_cli(exe, mode, '-', data=source, expected=0 if ok else 1)
-    run_cli(exe,'parse','-',data=function('(return '+'(not '*260+'true'+')'*261),expected=1)
-    run_cli(exe,'check','-',data=function(),expected=1)
-    run_cli(exe,'check',*FILES)
+            run_cli(exe, mode, data=source, expected=0 if ok else 3)
+    run_cli(exe,'fmt',data=function('(return '+'(not '*260+'true'+')'*261),expected=3)
+    assert run_cli(exe, 'fmt', data=function()) != function()
+    exe.canonical(FILES, core=False)
     # Only direct module declarations and the function body get a blank line.
     src = function('(when true (body (assert true))) (return n)', SPEC+PROOF)
     src = src.replace('(import io)', '(import io) (axiom hw true) (meta note true)')
-    formatted = run_cli(exe, 'fmt', '-', data=src.replace(' ', '\n\n\n'))
+    formatted = run_cli(exe, 'fmt', data=src.replace(' ', '\n\n\n'))
     assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body']
     assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
     rng = Random(17)
@@ -147,34 +143,31 @@ def verify(exe, bench):
         assert full.accepts(ts)
         in_core = f.stem!='sha256'
         assert core.accepts(ts)==in_core
-        run_cli(exe,'core',f,expected=0 if in_core else 1)
+        run_cli(exe,'core',f,expected=0 if in_core else 4)
         fmt=run_cli(exe,'fmt',f)
-        assert fmt==src==run_cli(exe,'fmt','-',data=fmt)
+        assert fmt==src==run_cli(exe,'fmt',data=fmt)
         perturbed = ''.join(rng.choice([' ', '\r\n', '\t']) +
                             ('( '+t[1:] if t.startswith('(') else t) for t in ts)
-        assert run_cli(exe,'fmt','-',data=perturbed)==src
-        assert run_cli(exe,'audit','-',data=perturbed)==run_cli(exe,'audit',f)
+        assert run_cli(exe,'fmt',data=perturbed)==src
+        assert run_cli(exe,'audit',data=perturbed)==run_cli(exe,'audit',f)
     audit=run_cli(exe,'audit',*FILES)
     assert audit.count('(fn ')==audit.count('(spec')==6 and '(axiom put8 ' in audit
     assert not any(t in audit for t in ['(proof','(body','(invariant'])
-    assert run_cli(exe,'audit','-',data=function())==run_cli(exe,'audit','-',data=function(slots=PROOF))
+    assert run_cli(exe, 'audit', data=function(slots=SPEC)) == run_cli(exe, 'audit', data=function(slots=SPEC+PROOF))
     print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)} spec_audit_lines={len(audit.splitlines())}')
     grammar_examples.run()
     if bench:
-        metrics = run_cli(exe,'bench',*FILES)
-        assert f'total_tokens_5_progs={total}\n' in metrics
-        print(metrics,end='')
+        samples = []
+        for _ in range(11):
+            start = perf_counter()
+            exe.canonical(FILES, core=False)
+            samples.append(1000 * (perf_counter() - start))
+        print(f'total_tokens_5_progs={total} native_fmt_5_files_ms={median(samples):.3f}')
 
 
 def main():
     with TemporaryDirectory() as temp:
-        exe = Path(temp)/'s1'
-        flags = ['-std=c11','-Wall','-Wextra','-Werror','-pedantic','-O3']
-        if '--sanitize' in sys.argv:
-            flags += ['-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all']
-        subprocess.run([os.environ.get('CC','cc'),*flags,'main.c','format.c','parse.c','-o',exe],
-                       cwd=TOOL,check=True)
-        verify(exe, '--bench' in sys.argv)
+        verify(Blade(temp), '--bench' in sys.argv)
 
 
 if __name__ == '__main__':
