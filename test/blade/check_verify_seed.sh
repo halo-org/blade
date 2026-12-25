@@ -107,7 +107,7 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "$mid"
 }
 
-[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1333 ]
+[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1318 ]
 trace hex_self "$bin/hex0" seed/hex0.hex "$bin/hex0" 16392
 trace hex_asm "$bin/hex0" seed/asm0.hex "$bin/asm0" 16392
 "$bin/asm0" <test/fixtures/fib.asm >"$d/fib"
@@ -116,6 +116,22 @@ chmod +x "$d/guest"
 answer=$(printf '10\n' | "$d/guest")
 [ "$answer" = 'fib(10) = 55 (0x37)' ]
 trace asm_lisp "$bin/asm0" lisp/lisp0.asm "$bin/lisp0" 48
+
+# Replay the digit loop through its final byte without a delimiter. Compare
+# its payload independently, including both limits and a mixed-case literal.
+printf '%s' 'db 000000000001 dd 0xaBcDeF01 dq 18446744073709551615 dq -0x8000000000000000 mov r15,0xABCdEFFF11112222' >"$d/numbers"
+"$bin/asm0" <"$d/numbers" >"$d/numelf"
+trace asm_numbers "$bin/asm0" "$d/numbers" "$d/numelf" 40
+printf '%s\n' '01 01efcdab ffffffffffffffff 0000000000000080 49bf22221111ffefcdab' | "$bin/hex0" >"$d/payload"
+dd if="$d/numelf" of="$d/actual" bs=1 skip=120 2>/dev/null
+cmp "$d/payload" "$d/actual"
+# Reject overflowing products, then overflowing addition with a valid product.
+for v in 0x10000000000000000 18446744073709551620 18446744073709551616 0x. 0x_ 0xg 0xZ 0x0_1; do
+    rc=0
+    printf 'dq %s\n' "$v" | "$bin/asm0" >"$d/out" || rc=$?
+    [ "$rc" -eq 1 ] && [ ! -s "$d/out" ] || { echo "bad numeral accepted: $v" >&2; exit 1; }
+done
+printf '%s\n' 'asm_numeric_rejections=8'
 
 # Never execute the altered images. Only the guest instruction changes.
 # A zero counter alone cannot distinguish real flag tracking from a model

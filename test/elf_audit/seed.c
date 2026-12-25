@@ -27,7 +27,7 @@ static unsigned neutral(const uint8_t *p, size_t n, int *rex_out) {
     case 0x91: case 0x92: case 0x93: case 0x95: case 0x96: case 0x97:
     case 0xa6: case 0xaa: case 0xab: case 0xac: break;
     case 0x04: case 0x0c: case 0x14: case 0x24: case 0x2c: case 0x3c:
-    case 0xb0: case 0xb3: case 0xb5: case 0xb6: case 0xb7: take(&c,1); break;
+    case 0xb0: case 0xb1: case 0xb3: case 0xb5: case 0xb6: case 0xb7: take(&c,1); break;
     case 0x66:
         b = take(&c,1);
         if (b == 0x3b || b == 0x8b) { modrm(&c,&field); break; }
@@ -186,10 +186,10 @@ static int graph(Image *img, Proof *out) {
 }
 
 int seed_proof(Image *img, Proof *out) {
-    /* seed/hex0.hex (257 B) and seed/asm0.hex (1333 B). No other
+    /* seed/hex0.hex (257 B) and seed/asm0.hex (1318 B). No other
        image can opt into these axioms via the command line or manifest. */
     if (!pinned(img->hash,"fdd5c3e4b6bafcc4e50c6daca796c0dedbe43759e9a68011cf8d39baa9cd0d81") &&
-        !pinned(img->hash,"fe36959e9ba43b4a0fef679b3f03e4da17a0c98fd35247bd83445412e7e31b09")) return 0;
+        !pinned(img->hash,"5a9ea826bfd58a10bf54c397c87cf615269ad17f1e20dcacac0bbbe518ee6537")) return 0;
     if (!graph(img,out)) out->error = UNSUPPORTED;
     else out->error_pc = 0;
     return 1;
