@@ -13,7 +13,8 @@
     (pc (mut-slice u64) 16)
     (pos u64 32)
     (image (slice u32) 40)
-    (failed bool 56))
+    (failed bool 56)
+    (process bool 57))
 
   (fn emit (params (c (ref Code)) (word u64) (n u64)) unit
     (uses (write c))
@@ -37,7 +38,7 @@
       (return unit)))
 
   (meta startup
-    "Entry at file offset 120. Exit 65 on any failed range or short transfer. Read six little-endian u32 fields p,n,out,input_size,result_start,result_size, then input_size bytes at p. Write w0 then result_size bytes from result_start after a balanced return. The guest starts with x3=0 and SP=1 MiB in a separate address space.")
+    "Entry at file offset 120. In callable mode, exit 65 on any failed range or short transfer. Read six little-endian u32 fields p,n,out,input_size,result_start,result_size, then input_size bytes at p. Write w0 then result_size bytes from result_start after a balanced return. The guest starts with x3=0 and SP=1 MiB in a separate address space.")
 
   (fn start (params (c (ref Code))) unit
     (uses (write c))
@@ -60,7 +61,7 @@
       (call emit c 0 8)
       (call emit c 4096 8)
       (call emit c 0x20eb 2)
-      (call emit c 0x41bf 5)
+      (call emit c (select (field c process) 0x42bf 0x41bf) 5)
       (call emit c 0xe7b8 5)
       (call emit c 0x50f 2)
       (call emit c 0xb0f 2)
@@ -73,7 +74,7 @@
       (call emit c 0xef75 2)
       (call emit c 0xc3 1)
       (call emit c 0xff31 2)
-      (call emit c 0x40200000be 5)
+      (call emit c (select (field c process) 0x220000be 0x40200000be) 5)
       (call emit c 0x3ba 5)
       (call emit c 0x22ba41 6)
       (call emit c 0xffffffffc0c749 7)
@@ -87,6 +88,12 @@
       (call emit c 0x200000bd8d4c 7)
       (call emit c 0xf885c748 7)
       (call emit c 0x100000 4)
+      (when (field c process)
+        (body
+          (call emit c 0xdb31 2)
+          (call emit c 0x5e8 5)
+          (call jump c 0xe9 122)
+          (return unit)))
       (call emit c 0x200b58d48 7)
       (call emit c 0x18ba 5)
       (call emit c 0xffffff99e8 5)
@@ -342,7 +349,11 @@
       (let store (== (& w 0x400000) 0))
       (var off u64 (* size (& (>> w 10) 4095)))
       (let stack (== n 31))
-      (let limit (select stack 1048576 1073741824))
+      (let limit (select stack 1048576 (select (field c process) 131072 1073741824)))
+      (when (and (field c process) (not stack))
+        (body
+          (call emit c 0xdb85 2)
+          (call jump c 0x840f 122)))
       (let simd (!= (& w 0x4000000) 0))
       (call read-reg c n true false)
       (when (== (& w 0x1000000) 0)
@@ -390,17 +401,113 @@
               (call write-reg c d)))))
       (return unit)))
 
+  (meta linux
+    "Linux mode accepts SVC only with a literal syscall number and checks x8 again at runtime. The one anonymous mapping is preallocated; EBX records whether it is live. Only stdin, stdout and exit status are exposed. Host pointers, syscall numbers and file descriptors never come from the guest. Exit 66 on simulator failures to distinguish them from the filter status 65. Cap writes at 4096 bytes to exercise partial transfers.")
+
+  (fn expect-reg (params (c (ref Code)) (r u64) (v u64)) unit
+    (uses (write c))
+    (bounds (stack 1024) (steps 16384))
+
+    (body
+      (call read-reg c r true false)
+      (call emit c 0x3d48 2)
+      (call emit c v 4)
+      (call jump c 0x850f 122)
+      (return unit)))
+
+  (fn in-mapping (params (c (ref Code))) unit
+    (uses (write c))
+    (bounds (stack 1024) (steps 16384))
+
+    (body
+      (call emit c 0x200003d48 6)
+      (call jump c 0x870f 122)
+      (return unit)))
+
+  (fn supervisor (params (c (ref Code)) (i u64)) bool
+    (uses (write c))
+    (bounds (stack 2048) (steps 262144))
+
+    (body
+      (when (or (not (field c process)) (== i 0))
+        (body
+          (return false)))
+      (let prev (at (field c image) (- i 1)))
+      (when (!= (& prev 0xffe0001f) 0x52800008)
+        (body
+          (return false)))
+      (let nr (& (>> prev 5) 65535))
+      (call expect-reg c 8 nr)
+      (when (== nr 94)
+        (body
+          (call expect-reg c 31 1048576)
+          (call read-reg c 0 false false)
+          (call emit c 0xc789 2)
+          (call emit c 0xe7b8 5)
+          (call emit c 0x50f 2)
+          (call emit c 0xb0f 2)
+          (return true)))
+      (call emit c 0xdb85 2)
+      (when (== nr 222)
+        (body
+          (call jump c 0x850f 122)
+          (call expect-reg c 0 0)
+          (call expect-reg c 1 131072)
+          (call expect-reg c 2 3)
+          (call expect-reg c 3 34)
+          (call expect-reg c 4 0xffffffff)
+          (call expect-reg c 5 0)
+          (call emit c 0x1bb 5)
+          (call emit c 0xc031 2)
+          (call write-reg c 0)
+          (return true)))
+      (when (and (!= nr 63) (!= nr 64))
+        (body
+          (return false)))
+      (call jump c 0x840f 122)
+      (let op (- nr 63))
+      (call expect-reg c 0 op)
+      (call read-reg c 1 true false)
+      (call in-mapping c)
+      (call emit c 0xc68948 3)
+      (call read-reg c 2 true false)
+      (call in-mapping c)
+      (call emit c 0xc28948 3)
+      (call emit c 0xf00148 3)
+      (call in-mapping c)
+      (when (== nr 64)
+        (body
+          (call emit c 0x1000b9 5)
+          (call emit c 0xca39 2)
+          (call emit c 0xd1470f 3)))
+      (call emit c 0xfe014c 3)
+      (call emit c (+ 0xbf (<< op 8)) 5)
+      (call emit c 0xf889 2)
+      (call emit c 0x50f 2)
+      (call write-reg c 0)
+      (return true)))
+
   (fn immediate (params (c (ref Code)) (w u64) (d u64) (n u64)) bool
     (uses (write c))
     (bounds (stack 1024) (steps 16384))
 
     (body
       (let key (>> w 22))
-      (when (or (== key 580) (== key 836))
+      (when (== w 0xf100001f)
+        (body
+          (call read-reg c 0 true false)
+          (call emit c 0xc08548 3)
+          (return true)))
+      (when (== (& w 0xffffffe0) 0x92800000)
+        (body
+          (call emit c 0xffffffffc0c748 7)
+          (call write-reg c d)
+          (return true)))
+      (when (or (or (== key 580) (== key 581)) (== key 836))
         (body
           (call read-reg c n true false)
-          (call emit c (select (== key 580) 0x0548 0x2d48) 2)
-          (call emit c (& (>> w 10) 4095) 4)
+          (call emit c (select (== key 836) 0x2d48 0x0548) 2)
+          (call emit c (<< (& (>> w 10) 4095) (* 12 (& key 1))) 4)
           (call write-reg c d)
           (return true)))
       (when (or (== key 68) (== key 324))
@@ -410,11 +517,11 @@
           (call emit c (& (>> w 10) 4095) 4)
           (call write-reg c d)
           (return true)))
-      (when (== key 452)
+      (when (or (== key 452) (== key 453))
         (body
           (call read-reg c n false false)
           (call emit c 0x2d 1)
-          (call emit c (& (>> w 10) 4095) 4)
+          (call emit c (<< (& (>> w 10) 4095) (* 12 (& key 1))) 4)
           (when (!= d 31)
             (body
               (call write-reg c d)))
@@ -647,6 +754,9 @@
               (call emit c (at (field c image) (+ at-word j)) 4)))
 
           (return true)))
+      (when (== w 0xd4000001)
+        (body
+          (return (supervisor c i))))
       (when (branch c i w d)
         (body
           (return true)))
@@ -702,6 +812,22 @@
       (call write 1 (window bytes p (- 20 p)))
       (return unit)))
 
+  (fn same (params (arg (slice u8)) (name (slice u8))) bool
+    (uses (read arg name))
+    (bounds (stack 128) (steps 4096))
+
+    (body
+      (when (!= (len arg) (len name))
+        (body
+          (return false)))
+      (for i 0 (len name)
+        (body
+          (when (!= (at arg i) (at name i))
+            (body
+              (return false)))))
+
+      (return true)))
+
   (fn main (params) u64
     (uses linux)
     (bounds (stack 8192) (heap 4194304) (steps 17179869184))
@@ -710,20 +836,9 @@
       (ensures (<= result 9)))
 
     (body
-      (let count (== (argc) 4))
-      (when count
-        (body
-          (let flag (argv 3))
-          (let option "--count")
-          (when (!= (len flag) (len option))
-            (body
-              (return 1)))
-          (for i 0 (len flag)
-            (body
-              (when (!= (at flag i) (at option i))
-                (body
-                  (return 1)))))))
-      (when (and (not count) (!= (argc) 3))
+      (let count (and (== (argc) 4) (same (argv 3) "--count")))
+      (let process (and (== (argc) 4) (same (argv 3) "--linux")))
+      (when (and (!= (argc) 3) (not (or count process)))
         (body
           (return 1)))
       (let fd (openat 4294967196 (argv 1) 0 0))
@@ -772,6 +887,7 @@
           (return 5)))
       (var code Code)
       (let c (ref code))
+      (set! (field c process) process)
       (set! (field c image) ops)
       (set! (field c pc) (view-as u64 (mmap 131072)))
       (set! (field c pc) (window (field c pc) 0 limit))

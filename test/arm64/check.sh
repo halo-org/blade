@@ -61,7 +61,8 @@ test "$answer" = 'OK!'
 # Reject calls to the supervisor and do not allow branch targets in literal data.
 reject_image() {
     status=0
-    guest=$1; shift
+    guest=$1
+    shift
     "$d/sim" "$guest" "$d/rejected" "$@" 2>/dev/null || status=$?
     test "$status" -eq 5 && test ! -e "$d/rejected" || exit 1
     rejections=$((rejections+1))
@@ -109,6 +110,57 @@ for op in / %; do
     printf '(module Divide (export run) (import) (meta linear-memory true) (fn run (params (p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 64) (heap 0) (steps 16)) (body (return (%s 7 n)))))\n' "$op" >"$d/invalid.blade"
     trap_guest
 done
+
+# Only the explicit Linux mode accepts the filter syscall subset.
+compile filter test/arm64/filter.blade
+reject_image "$d/filter"
+"$d/sim" "$d/filter" "$d/filter.host" --linux >/dev/null
+printf 'Blade:\nHELLO, WORLD!\n' >"$d/expected"
+printf 'Hello, World!\n' | "$d/filter.host" >"$d/actual"
+cmp "$d/expected" "$d/actual"
+"$d/filter.host" </dev/null >"$d/actual"
+test ! -s "$d/actual"
+dd if=/dev/zero of="$d/chunk" bs=32768 count=1 2>/dev/null
+cat "$d/chunk" "$d/chunk" >"$d/input"
+for i in 1 2; do printf 'Blade:\n'; cat "$d/chunk"; done >"$d/expected"
+"$d/filter.host" <"$d/input" >"$d/actual"
+cmp "$d/expected" "$d/actual"
+
+# The guest cannot select a different syscall or request a different mapping.
+cp "$d/filter" "$d/invalid"
+printf '\250\033\200\122' | dd of="$d/invalid" bs=1 seek=144 conv=notrunc 2>/dev/null
+reject_image "$d/invalid" --linux
+cp "$d/filter" "$d/invalid"
+printf '\003\000\200\122' | dd of="$d/invalid" bs=1 seek=132 conv=notrunc 2>/dev/null
+reject_run() {
+    "$d/sim" "$1" "$d/invalid.host" --linux >/dev/null
+    status=0
+    printf x | "$d/invalid.host" >"$d/actual" || status=$?
+    test "$status" -eq "$2" && test ! -s "$d/actual" || exit 1
+    rejections=$((rejections+1))
+}
+reject_run "$d/invalid" 66
+
+# A count beyond the 64 KiB output area must fail before writing any bytes.
+filter_source() {
+    printf '(module Size (export run) (import) (meta linear-memory true) %s (fn run (params (p u32) (n u32) (q u32)) u32 (uses) (bounds (stack 64) (heap 0) (steps 16)) (body (return 65537))))\n' "$1" >"$d/invalid.blade"
+}
+filter_source '(meta arm64-linux true)'
+compile oversized "$d/invalid.blade"
+reject_run "$d/oversized" 65
+
+# Independently exercise the simulator range check: read at the end of RAM.
+cp "$d/oversized" "$d/invalid"
+printf '\341\201\100\221' | dd of="$d/invalid" bs=1 seek=184 conv=notrunc 2>/dev/null
+reject_run "$d/invalid" 66
+for spec in '(meta arm64-linux)' '(meta arm64-linux false)' '(meta arm64-linux true 0)' \
+            '(meta arm64-linux true) (meta arm64-linux true)'; do
+    filter_source "$spec"
+    reject "$d/invalid.blade"
+done
+filter_source "(meta arm64-linux true \"$(printf '%016381d' 0)\")"
+reject "$d/invalid.blade"
+echo 'arm64: Linux filter, EOF, repeated reads, short writes, syscall and output bounds'
 
 passed=0
 while read -r name expected; do

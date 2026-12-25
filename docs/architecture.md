@@ -327,14 +327,46 @@ run WebAssembly.
   bytes or words into a Linux ELF.
 - An exported `run` function with three i32 arguments and one i32 result
   can use the linear-memory subset. The backend lowers the Wasm32 stack
-  instructions to AArch64. The ELF entry is a callable function, not a
+  instructions to AArch64, ranking locals by use and nesting depth, keeping
+  expression operands in registers and saving live values across nested calls. The ELF entry is a callable function, not a
   Linux startup routine. Supply the arguments in `w0` through `w2` and
   the memory base in `x3`. The result is in `w0`.
 
-[The ARM64 tests](../test/arm64/check.sh) compare output from three compiler
-stages and check headers, instructions, data and rejected inputs. They run
-the eight linear-memory workloads through an [ELF simulator](../test/arm64/sim.blade)
-on x86-64, not on ARM hardware.
+### AArch64 Linux filters
+
+For a standalone stdin-to-stdout filter, add `(meta arm64-linux true)` to a
+`(meta linear-memory true)` module with a three-argument `run` export.
+The [example](../test/arm64/filter.blade) also supplies an optional byte
+string after `true`. The startup code maps 128 KiB and initializes it once:
+
+| Byte offset | Contents |
+| ---: | --- |
+| 0 | Optional word table, up to 16 KiB |
+| 16384 | Little-endian u32 string length followed by up to 16380 bytes |
+| 32768 | Input chunk, up to 32768 bytes |
+| 65536 | Output space, up to 65536 bytes |
+
+For each nonempty read the entry calls `run(32768, count, 65536)`. Return the
+number of bytes to write. Chunk boundaries depend on the input stream.
+Startup retries short writes and exits with status 0 at EOF or 65 on an I/O
+error, mapping failure or oversized result. These are native accesses, not
+sandboxed Wasm. The program must respect the layout and buffer extents.
+
+```sh
+build/blade_rel build --target=arm64 test/arm64/filter.blade -o build/filter
+build/blade_rel --mode=dev test/arm64/sim.blade -o build/sim
+build/sim build/filter build/filter.host --linux
+printf 'Hello!\n' | build/filter.host
+```
+
+The [translator](../test/arm64/sim.blade) decodes the ELF independently on
+x86-64. Its normal callable mode rejects system calls. `--linux` emulates one
+fixed anonymous mapping and permits only bounded stdin reads, stdout writes
+and process exit. It limits writes to 4096 bytes to exercise the retry loop
+and exits with 66 on runtime checks, distinct from the filter error code.
+The [ARM64 tests](../test/arm64/check.sh) count dynamic
+AArch64 instructions for all eight callable workloads. Code sizes exclude
+the ELF header and trailing literal pool.
 
 ## Independent tests
 
