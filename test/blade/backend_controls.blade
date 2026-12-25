@@ -1,0 +1,501 @@
+(module BackendControls
+  (export main)
+  (import Mir Opt X64 Elf64 TVal Backend NativeTest)
+
+  (struct Suite (layout 80 8)
+    (fs (mut-slice Proc) 0)
+    (out (ref Buffer) 16)
+    (cert (ref Buffer) 24)
+    (runner (ref Buffer) 32)
+    (score (ref Score) 40)
+    (entry u64 48)
+    (validated u64 56)
+    (mutations u64 64)
+    (calls u64 72))
+
+  (fn init (params (s (ref Suite)) (count u64)) unit
+    (uses linux (write s))
+    (bounds (stack 512) (heap 102400) (steps 65536))
+
+    (body
+      (set! s.fs (view-as Proc (mmap (* 72 count))))
+      (for i 0 count
+        (body
+          (let p (ref (at s.fs i)))
+          (set! p.code (view-as Inst (mmap 3084)))
+          (set! p.plan (view-as Step (mmap 26728)))
+          (set! p.node (+ 10 i))
+          (set! p.end 1)
+          (set! p.verified true)))
+      (return unit)))
+
+  (fn row (params (s (ref Suite)) (id u64) (op u64) (ty u64) (aux u64) (a u64) (b u64))
+    unit
+    (uses (write s))
+    (bounds (stack 512) (steps 1024))
+
+    (body
+      (let p (ref (at s.fs id)))
+      (put p.code p.end (Inst (u8 op) (u8 ty) (u16 aux) (u32 a) (u32 b)))
+      (set! p.end (+ p.end 1))
+      (return unit)))
+
+  (fn op (params (s (ref Suite)) (k u64) (a u64) (b u64)) unit
+    (uses (write s))
+    (bounds (stack 1024) (steps 2048))
+
+    (body
+      (call row s 0 k 5 0 a b)
+      (return unit)))
+
+  (meta execution
+    "Run the actual lowered bodies in one standalone RX ELF, not in the compiler. Jump over each body group in the test stream; keep all intra-group relative calls and branch distances. The launcher owns 64 stack bytes for two packed vectors.")
+
+  (fn append (params (s (ref Suite)) (offset u64) (start u64)) unit
+    (uses (write s))
+    (bounds (stack 512) (steps 4194304))
+
+    (body
+      (let run s.runner)
+      (let o s.out)
+      (when (== run.used 0)
+        (body
+          (for i 0 120
+            (body
+              (call byte run (at o.data i))))
+          (call le run 0x40ec8348 4)))
+      (call byte run 0xe9)
+      (call le run (- o.used offset) 4)
+      (set! s.entry (+ run.used (- start offset)))
+      (for i offset o.used
+        (body
+          (call byte run (at o.data i))))
+      (return unit)))
+
+  (fn build (params (s (ref Suite)) (release bool)) unit
+    (uses linux (write s))
+    (bounds (stack 8192) (steps 17592186044416))
+
+    (body
+      (call expect s.score (== (backend s.fs 0 release s.out s.cert) 0) 70)
+      (call expect s.score (> (field s.out used) 141) 71)
+      (call expect s.score (> (field s.cert used) 0) 72)
+      (set! s.validated (+ s.validated 1))
+      (call append s 141 (field (at s.fs 0) base))
+      (return unit)))
+
+  (fn expect-rax (params (r (ref Buffer)) (value u64)) unit
+    (uses (write r))
+    (bounds (stack 512) (steps 4096))
+
+    (body
+      (call le r 0x3d48 2)
+      (call le r value 4)
+      (call le r 0x0b0f0274 4)
+      (return unit)))
+
+  (fn invoke (params (s (ref Suite))) unit
+    (uses (write s))
+    (bounds (stack 512) (steps 4096))
+
+    (body
+      (let r s.runner)
+      (let patchpoint (+ r.used 1))
+      (call le r 0xe8 5)
+      (call rel r patchpoint s.entry)
+      (set! s.calls (+ s.calls 1))
+      (return unit)))
+
+  (fn scalar (params (s (ref Suite)) (a u64) (b u64) (value u64)) unit
+    (uses (write s))
+    (bounds (stack 1024) (steps 16384))
+
+    (body
+      (call byte s.runner 0xbf)
+      (call le s.runner a 4)
+      (call byte s.runner 0xbe)
+      (call le s.runner b 4)
+      (call invoke s)
+      (call expect-rax s.runner value)
+      (return unit)))
+
+  (fn mutate (params (s (ref Suite))) unit
+    (uses linux (write s))
+    (bounds (stack 8192) (steps 1152921504606846976))
+
+    (body
+      (let o s.out)
+      (let cert s.cert)
+      (for i 0 o.used
+        (body
+          (let saved (at o.data i))
+          (put o.data i (^ saved 1))
+          (call expect s.score (not (image-proof s.fs 0 o)) 73)
+          (put o.data i saved)
+          (set! s.mutations (+ s.mutations 1))))
+      (for i 0 cert.used
+        (body
+          (let saved (at cert.data i))
+          (put cert.data i (^ saved 1))
+          (call expect s.score (not (replay-image s.fs 0 o cert)) 74)
+          (put cert.data i saved)
+          (set! s.mutations (+ s.mutations 1))))
+      (call expect s.score (replay-image s.fs 0 o cert) 75)
+      (return unit)))
+
+  (fn strength (params (s (ref Suite)) (release bool)) unit
+    (uses linux (write s))
+    (bounds (stack 16384) (heap 102400) (steps 35184372088832))
+
+    (body
+      (call init s 1)
+      (call op s 1 0 0)
+      (call op s 2 8 0)
+      (call op s 5 1 2)
+      (call op s 2 2 0)
+      (call op s 2 3 0)
+      (call op s 5 4 5)
+      (call op s 3 3 6)
+      (call op s 3 3 6)
+      (call op s 2 123 0)
+      (call op s 27 8 0)
+      (call build s release)
+      (when release
+        (body
+          (let plan (field (at s.fs 0) plan))
+          (call expect s.score (== (field (at plan 3) op) 34) 76)
+          (call expect s.score (== (field (at plan 6) op) 2) 77)
+          (call expect s.score (== (field (at plan 8) root) 7) 78)
+          (call expect s.score (not (field (at plan 9) live)) 79)
+          (call expect s.score (>= (field (at plan 1) loc) 8) 80)
+          (let v (ref (at plan 3)))
+          (set! v.imm (+ v.imm 1))
+          (call expect s.score (not (image-proof s.fs 0 s.out)) 81)
+          (set! v.imm (- v.imm 1))))
+      (return unit)))
+
+  (fn arithmetic (params (s (ref Suite)) (release bool)) unit
+    (uses linux (write s))
+    (bounds (stack 32768) (heap 2097152) (steps 2305843009213693952))
+
+    (body
+      (call strength s release)
+      (call scalar s 19 0 158)
+      (call mutate s)
+      (var values (array u64 16))
+      (put values 0 44)
+      (put values 1 38)
+      (put values 2 123)
+      (put values 3 13)
+      (put values 4 2)
+      (put values 5 328)
+      (put values 6 5)
+      (put values 7 1)
+      (put values 8 43)
+      (put values 9 42)
+      (put values 10 0)
+      (put values 11 1)
+      (put values 12 0)
+      (put values 13 0)
+      (put values 14 1)
+      (put values 15 1)
+      (for i 3 19
+        (body
+          (call init s 1)
+          (call op s 1 0 0)
+          (call op s 1 1 0)
+          (call op s i 1 2)
+          (call op s 27 3 0)
+          (call build s release)
+          (call scalar s 41 3 (at values (- i 3)))))
+      (return unit)))
+
+  (fn loop-test (params (s (ref Suite)) (release bool)) unit
+    (uses linux (write s))
+    (bounds (stack 16384) (heap 102400) (steps 2305843009213693952))
+
+    (body
+      (call init s 1)
+      (call op s 1 0 0)
+      (call op s 2 0 0)
+      (call op s 25 4 0)
+      (call op s 23 0 0)
+      (call op s 26 2 10)
+      (call op s 26 2 11)
+      (call op s 15 5 1)
+      (call op s 24 7 13)
+      (call op s 2 1 0)
+      (call op s 3 5 9)
+      (call op s 3 6 10)
+      (call op s 25 4 0)
+      (call op s 23 0 0)
+      (call op s 27 6 0)
+      (call build s release)
+      (let plan (field (at s.fs 0) plan))
+      (call expect s.score (== (field (at plan 9) lift) release) 82)
+      (for n 0 64
+        (body
+          (call scalar s n 0 (/ (* n (+ n 1)) 2))))
+      (call mutate s)
+      (return unit)))
+
+  (fn calls (params (s (ref Suite)) (release bool)) unit
+    (uses linux (write s))
+    (bounds (stack 16384) (heap 307200) (steps 4611686018427387904))
+
+    (body
+      (call init s 3)
+      (call op s 1 0 0)
+      (call op s 1 1 0)
+      (call op s 33 1 0)
+      (call op s 33 2 0)
+      (call row s 0 22 5 2 11 3)
+      (call op s 27 5 0)
+      (call row s 1 1 5 0 0 0)
+      (call row s 1 1 5 0 1 0)
+      (call row s 1 4 5 0 1 2)
+      (call row s 1 27 5 0 3 0)
+      (call row s 2 2 5 0 23 0)
+      (call row s 2 27 5 0 1 0)
+      (call build s release)
+      (call expect s.score (not (field (at s.fs 2) live)) 83)
+      (call expect s.score (!= (field (at s.fs 1) live) release) 84)
+      (call scalar s 99 25 74)
+      (call mutate s)
+      (call init s 2)
+      (for i 0 6
+        (body
+          (call op s 2 (+ i 1) 0)
+          (call row s 1 1 5 0 i 0)))
+      (for i 0 6
+        (body
+          (call op s 33 (+ i 1) 0)))
+      (call row s 0 22 5 6 11 7)
+      (call op s 27 13 0)
+      (for i 0 5
+        (body
+          (call row s 1 3 5 0 (select (== i 0) (u64 1) (+ 6 i)) (+ 2 i))))
+      (call row s 1 27 5 0 11 0)
+      (call build s release)
+      (call scalar s 0 0 21)
+      (call mutate s)
+      (call init s 1)
+      (call op s 1 0 0)
+      (call op s 2 512 0)
+      (call op s 15 1 2)
+      (call op s 28 3 0)
+      (call op s 27 1 0)
+      (call build s release)
+      (call scalar s 47 0 47)
+      (call mutate s)
+      (return unit)))
+
+  (fn store32 (params (r (ref Buffer)) (offset u64) (value u64)) unit
+    (uses (write r))
+    (bounds (stack 512) (steps 2048))
+
+    (body
+      (call le r 0x2444c7 3)
+      (call byte r offset)
+      (call le r value 4)
+      (return unit)))
+
+  (fn memory (params (s (ref Suite)) (release bool)) unit
+    (uses linux (write s))
+    (bounds (stack 16384) (heap 409600) (steps 2305843009213693952))
+
+    (body
+      (let r s.runner)
+      (for ty 2 6
+        (body
+          (call init s 1)
+          (call row s 0 1 11 0 0 0)
+          (call op s 2 1 0)
+          (call row s 0 19 ty 0 1 2)
+          (call row s 0 3 ty 0 3 2)
+          (call row s 0 21 0 4 1 2)
+          (call op s 20 1 0)
+          (call op s 3 4 6)
+          (call op s 27 7 0)
+          (call build s release)
+          (let stride (<< 1 (- ty 2)))
+          (for i 0 8
+            (body
+              (call store32 r (* 4 i) 0)))
+          (call store32 r stride 17)
+          (call le r 0x04bee78948 8)
+          (call invoke s)
+          (call expect-rax r 22)
+          (call le r 0x24448b 3)
+          (call byte r stride)
+          (call expect-rax r 18)
+          (when (== ty 2)
+            (body
+              (call mutate s)))))
+      (return unit)))
+
+  (fn spill (params (s (ref Suite))) unit
+    (uses linux (write s))
+    (bounds (stack 16384) (heap 102400) (steps 1125899906842624))
+
+    (body
+      (call init s 1)
+      (call op s 1 0 0)
+      (for i 1 9
+        (body
+          (call op s 2 i 0)))
+      (for i 0 8
+        (body
+          (call op s 3 (select (== i 0) (u64 1) (+ i 9)) (+ i 2))))
+      (call op s 27 17 0)
+      (call build s true)
+      (let p (ref (at s.fs 0)))
+      (let plan p.plan)
+      (call expect s.score (== (field (at plan 6) loc) 0) 85)
+      (call scalar s 19 0 55)
+      (let loc (field (at plan 2) loc))
+      (set! (field (at plan 2) loc) (field (at plan 1) loc))
+      (call expect s.score (not (image-proof s.fs 0 s.out)) 86)
+      (set! (field (at plan 2) loc) loc)
+      (set! p.verified false)
+      (call expect s.score (== (backend s.fs 0 true s.out s.cert) 7) 87)
+      (set! p.verified true)
+      (let o s.out)
+      (let m s.cert)
+      (let image o.data)
+      (let cert m.data)
+      (set! o.data (window image 0 140))
+      (call expect s.score (== (backend s.fs 0 false o m) 7) 88)
+      (set! o.data image)
+      (set! m.data (window cert 0 17))
+      (call expect s.score (== (backend s.fs 0 true o m) 8) 89)
+      (set! m.data cert)
+      (return unit)))
+
+  (fn packed-add (params (s (ref Suite)) (avx bool)) unit
+    (uses linux (write s))
+    (bounds (stack 4096) (steps 16777216))
+
+    (body
+      (let o s.out)
+      (let r s.runner)
+      (set! o.used 0)
+      (set! o.error false)
+      (call le o (select avx 0x0e6ffec5076ffec5 0x0e6f0ff3076f0ff3) 8)
+      (call expect s.score (simd o avx 254 0 0 1) 90)
+      (call le o (select avx 0x077ffec5 0x077f0ff3) 4)
+      (when avx
+        (body
+          (call le o 0x77f8c5 3)))
+      (call byte o 195)
+      (call append s 0 0)
+      (for i 0 8
+        (body
+          (call store32 r (* 4 i) i)
+          (call store32 r (+ 32 (* 4 i)) (+ (* 2 i) 3))))
+      (call le r 0x2024748d48e78948 8)
+      (call invoke s)
+      (for i 0 8
+        (body
+          (call le r 0x24448b 3)
+          (call byte r (* 4 i))
+          (call expect-rax r (select (or avx (< i 4)) (+ (* 3 i) 3) i))))
+      (return unit)))
+
+  (fn vectors (params (s (ref Suite))) unit
+    (uses linux (write s))
+    (bounds (stack 8192) (steps 67108864))
+
+    (body
+      (let o s.out)
+      (set! o.used 0)
+      (set! o.error false)
+      (call expect s.score (simd o false 254 0 0 1) 91)
+      (call expect s.score (simd o true 254 0 1 2) 92)
+      (call expect s.score (simd o false 239 9 9 8) 93)
+      (call expect s.score (simd o true 250 10 9 8) 94)
+      (call expect s.score (== o.used 19) 95)
+      (var bytes (array u8 19))
+      (var expected Buffer)
+      (set! expected.data (window bytes 0 19))
+      (call le (ref expected) 0xc1fe0f66 4)
+      (call le (ref expected) 0xc2fe75e1c4 5)
+      (call le (ref expected) 0xc8ef0f4566 5)
+      (call le (ref expected) 0xd0fa3541c4 5)
+      (call expect s.score (same bytes (window o.data 0 o.used)) 96)
+      (call expect s.score (not (simd o false 254 0 1 2)) 97)
+      (call expect s.score (not (simd o true 254 16 0 1)) 98)
+      (call packed-add s false)
+      (call packed-add s true)
+      (return unit)))
+
+  (fn patch-bounds (params (score (ref Score))) unit
+    (uses linux (write score))
+    (bounds (stack 512) (steps 16384))
+
+    (body
+      (var storage (array u8 4))
+      (var test Buffer)
+      (let b (ref test))
+      (set! b.data (window storage 0 4))
+      (set! b.used 4)
+      (call patch b 2 0xfedc 2)
+      (call expect score (and (not b.error) (== b.used 4)) 100)
+      (call expect score (and (== (at storage 2) 0xdc) (== (at storage 3) 0xfe)) 101)
+      (call patch b 3 0 2)
+      (call expect score (and b.error (and (== b.used 4) (== (at storage 3) 0xfe))) 102)
+      (set! b.error false)
+      (call patch b 0xffffffffffffffff 0 2)
+      (call expect score (and b.error (and (== b.used 4) (== (at storage 0) 0))) 103)
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 8388608) (steps 9223372036854775807))
+
+    (body
+      (var suite Suite)
+      (var score Score)
+      (var out Buffer)
+      (var cert Buffer)
+      (var runner Buffer)
+      (let s (ref suite))
+      (set! s.score (ref score))
+      (set! s.out (ref out))
+      (set! s.cert (ref cert))
+      (set! s.runner (ref runner))
+      (set! out.data (mmap 65536))
+      (set! cert.data (mmap 131072))
+      (set! runner.data (mmap 1048576))
+      (when (== (argc) 2)
+        (body
+          (call strength s (same (argv 1) "release"))
+          (call expect s.score (== (write 1 (window out.data 0 out.used)) out.used) 104)
+          (return 0)))
+      (call patch-bounds s.score)
+      (for mode 0 2
+        (body
+          (let release (!= mode 0))
+          (call arithmetic s release)
+          (call loop-test s release)
+          (call calls s release)
+          (call memory s release)))
+      (call spill s)
+      (call vectors s)
+      (let r s.runner)
+      (call le r 0xe7b8ff31 7)
+      (call le r 0x050f 2)
+      (call patch r 96 r.used 8)
+      (call patch r 104 r.used 8)
+      (call expect s.score (not r.error) 105)
+      (call expect s.score (== (write 2 (window r.data 0 r.used)) r.used) 106)
+      (call write 1 "validated_images=")
+      (call report s.validated)
+      (call write 1 " native_calls=")
+      (call report s.calls)
+      (call write 1 " byte_mutations_rejected=")
+      (call report s.mutations)
+      (call write 1 " backend_checks=")
+      (call report score.checks)
+      (call write 1 "\n")
+      (return 0))))

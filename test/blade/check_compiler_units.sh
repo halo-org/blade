@@ -28,3 +28,64 @@ cmp "$d/proof.corpus" "$d/boot-proof.corpus"
 cmp "$d/proof.stats" "$d/boot-proof.stats"
 IFS= read -r stats <"$d/proof.stats"
 printf '%s boot_proof_matches=136\n' "$stats"
+
+# Compile Main.backend verbatim without the CLI's competing main symbol.
+expose tval 'image-proof'
+{
+    printf '%s\n' '(module Backend (export backend) (import Opt X64 Elf64 TVal)'
+    copying=no
+    while IFS= read -r line; do
+        case $line in '  (fn backend') copying=yes ;; '  (fn '*) [ "$copying" = no ] || break ;; esac
+        if [ "$copying" = yes ]; then printf '%s\n' "$line"; fi
+    done <src/main.blade
+    printf ')\n'
+} >"$d/backend.blade"
+set -- src/opt.blade src/x64.blade src/elf64.blade
+"$blade" --mode=release src/lex.blade src/parse.blade src/check.blade src/mir.blade "$@" \
+    "$d/tval.blade" "$d/backend.blade" test/blade/support.blade test/blade/backend_controls.blade -o "$d/images"
+"$d/images" >"$d/backend.stats" 2>"$d/run" || fail "backend test failed: $?"
+chmod +x "$d/run"
+"$d/run"
+IFS= read -r stats <"$d/backend.stats"
+printf '%s\n' "$stats"
+
+"$blade" --mode=release test/blade/support.blade test/blade/image_controls.blade -o "$d/elf"
+"$bin/lisp0" boot/boot.lisp test/boot/inst.blade test/boot/backend.blade "$@" src/tval.blade -o "$d/probe"
+chmod +x "$d/probe"
+"$d/elf" "$d/probe"
+"$d/elf" "$d/run"
+"$d/elf" "$bin/blade0"
+cli=0
+probe=0
+for mode in dev release; do
+    "$d/images" "$mode" >"$d/reference"
+    if [ "$mode" = release ]; then "$d/probe" release >"$d/out"; else "$d/probe" >"$d/out"; fi
+    cmp "$d/reference" "$d/out"
+    "$d/elf" "$d/out"
+    chmod +x "$d/out"
+    set --
+    for n in 0 1 5 17; do
+        while [ "$#" -lt "$n" ]; do set -- "$@" x; done
+        status "$((n*8+6))" "$d/out" "$@"
+        probe=$((probe+1))
+    done
+    for expr in '42' '(+ 3 6)' 'missing' '(/ 3 0)' '(+ 18446744073709551615 1)'; do
+        case $expr in
+            42) rc=0; result=42 ;;
+            '(+ 3 6)') rc=0; result=9 ;;
+            missing) rc=4 ;;
+            *) rc=6 ;;
+        esac
+        target=$d/program$cli
+        printf '(module Demo (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return %s))))\n' "$expr" >"$d/demo"
+        status "$rc" "$bin/blade0" "$mode" "$d/demo" "$target" "$target.btv"
+        if [ "$rc" = 0 ]; then
+            "$d/elf" "$target" "$target.btv"
+            status "$result" "$target"
+        else
+            [ ! -e "$target" ] && [ ! -e "$target.btv" ] || fail 'rejected source produced an artifact'
+        fi
+        cli=$((cli+1))
+    done
+done
+printf 'boot_cli_cases=%d boot_backend_runs=%d\n' "$cli" "$probe"
