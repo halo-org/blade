@@ -1,0 +1,146 @@
+(module Rpc
+  (export Cursor State Event Action Transition tick)
+  (import)
+
+  (meta protocol
+    "Echo a length byte and 1 to 63 payload bytes after one timer. Start at Header and offer exactly one byte. The caller owns a disjoint 64-byte frame and may not change it while a Write window is live. A wrong event, zero progress or oversized completion closes the exchange.")
+
+  (struct Cursor (layout 16 8)
+    (pos u64 0)
+    (end u64 8))
+
+  (enum State u8
+    (Header 0)
+    (Receiving 1 Cursor)
+    (Delay 2 u64)
+    (Sending 3 Cursor)
+    (Done 4)
+    (Closed 5))
+
+  (enum Event u8
+    (Bytes 0 (slice u8))
+    (Sent 1 u64)
+    (Timer 2)
+    (Failed 3))
+
+  (enum Action u8
+    (Read 0 u64)
+    (Wait 1)
+    (Write 2 (slice u8))
+    (Ready 3)
+    (Close 4))
+
+  (struct Transition (layout 48 8)
+    (state State 0)
+    (action Action 24))
+
+  (struct Progress (layout 16 8)
+    (inv (<= self.pos self.end) (<= self.end 64))
+    (pos u64 0)
+    (end u64 8))
+
+  (fn advance (params (start u64) (end u64) (n u64)) Progress
+    (bounds (stack 96) (heap 0) (steps 43))
+
+    (body
+      (when (> end 64)
+        (body
+          (return (Progress 0 0))))
+      (when (or (>= start end) (> n (- end start)))
+        (body
+          (return (Progress 0 0))))
+      (let pos (+ start n))
+      (when (> pos end)
+        (body
+          (return (Progress 0 0))))
+      (return (Progress pos end))))
+
+  (fn stop (params) Transition
+    (bounds (stack 120) (heap 0) (steps 5))
+
+    (body
+      (return (Transition (Closed) (Close)))))
+
+  (fn send (params (frame (slice u8)) (pos u64) (end u64)) Transition
+    (uses (read frame))
+    (bounds (stack 320) (heap 0) (steps 31))
+
+    (body
+      (when (or (>= pos end) (> end (len frame)))
+        (body
+          (return (stop))))
+      (return
+        (Transition
+          (Sending (Cursor pos end))
+          (Write (window frame pos (- end pos)))))))
+
+  (fn tick (params (state State) (event Event) (frame (mut-slice u8))) Transition
+    (uses (read state event) (write frame))
+    (bounds (stack 1360) (heap 0) (steps 1526))
+    (spec
+      (requires (disjoint event frame))
+      (ensures (echo-step state event (old frame) frame result)))
+
+    (body
+      (when (!= (len frame) 64)
+        (body
+          (return (stop))))
+      (match event
+        (case Bytes input
+          (body
+            (let n (len input))
+            (cond
+              (on (and (is state Header) (== n 1))
+                (body
+                  (let size (at input 0))
+                  (when (or (== size 0) (> size 63))
+                    (body
+                      (return (stop))))
+                  (put frame 0 size)
+                  (return
+                    (Transition
+                      (Receiving (Cursor 1 (+ 1 (u64 size))))
+                      (Read (u64 size))))))
+              (on (and (is state Receiving) (> n 0))
+                (body
+                  (let r (payload state Receiving))
+                  (let progress (advance r.pos r.end n))
+                  (when (or (== r.pos 0) (== progress.end 0))
+                    (body
+                      (return (stop))))
+                  (for i 0 63
+                    (body
+                      (when (< i n)
+                        (body
+                          (put frame (+ r.pos i) (at input i))))))
+
+                  (let pos progress.pos)
+                  (when (== pos r.end)
+                    (body
+                      (return (Transition (Delay pos) (Wait)))))
+                  (return
+                    (Transition (Receiving (Cursor pos r.end)) (Read (- r.end pos))))))
+              (body
+                (return (stop))))))
+        (case Timer
+          (body
+            (when (is state Delay)
+              (body
+                (return (send frame 0 (payload state Delay)))))))
+        (case Sent n
+          (body
+            (when (and (is state Sending) (> n 0))
+              (body
+                (let r (payload state Sending))
+                (let progress (advance r.pos r.end n))
+                (when (== progress.end 0)
+                  (body
+                    (return (stop))))
+                (let pos progress.pos)
+                (when (== pos r.end)
+                  (body
+                    (return (Transition (Done) (Ready)))))
+                (return (send frame pos r.end))))))
+        (case Failed
+          (body)))
+      (return (stop)))))

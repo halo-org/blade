@@ -202,6 +202,38 @@ For native builds, put these optional flags before or after `build` or
   condition and replays the certificate. Corrupt records are errors, not
   cache misses.
 
+#### Checking a sans-I/O boundary
+
+Pass `--sans-io Module` after the native build command or after `audit`
+(and its optional `--status` or `--strict`), before source files or
+`--manifest`. For example, run the [framed RPC](../examples/sans_io/rpc.blade)
+against a [deterministic driver](../examples/sans_io/replay.blade):
+
+```sh
+build/blade_rel build --sans-io Rpc --nonfunc --invariants examples/sans_io/*.blade -o build/rpc
+build/blade1 verify build/rpc
+build/blade_rel audit --sans-io Replay examples/sans_io/*.blade
+build/rpc
+```
+
+Direct checks every concrete function in the named module, including
+private functions, and follows resolved calls through all branches after
+specialization. Checking `Rpc` leaves the caller free to do I/O. Checking
+`Replay` includes both modules. Audit lists the checked functions on a
+`sans-io` line separate from declared trust. Each selected manifest row
+must pass. The cache key includes the policy, root name and complete
+module bodies. A cache hit does not skip the check.
+
+The policy admits pure primitives, explicit storage and traps. It rejects
+ambient operations, tracing, nonzero heap budgets, axioms in participating
+modules, reachable trust, unknown calls and call cycles. A policy failure
+exits with status 56 before publication. Declare aggregate arguments in
+`uses`. Write through a local variable or a named `write` parameter, not
+through a computed alias. Distinct argument roots are not a runtime test
+for overlapping memory. Callers must provide disjoint mutable storage and
+respect slice lifetimes. The check does not prove termination, successful
+I/O, or the opaque protocol postcondition. It does not apply to boot.
+
 #### Function instances
 
 Use a named instance to call a template. Supply type names first, then

@@ -1,0 +1,110 @@
+(module Replay
+  (export main)
+  (import Rpc)
+
+  (meta schedules
+    "Replay every payload length and every first read and write count. At most two completions per direction. The mock owns a separate input buffer. Check each write offer against the unsplit frame, not against the protocol's storage.")
+
+  (fn offered (params (a Action) (want (slice u8)) (offset u64)) unit
+    (uses (read a want))
+    (bounds (stack 72) (heap 0) (steps 1369))
+
+    (body
+      (assert (is a Write))
+      (let bytes (payload a Write))
+      (assert (== (len bytes) (- (len want) offset)))
+      (for i 0 64
+        (body
+          (when (< i (len bytes))
+            (body
+              (assert (== (at bytes i) (at want (+ offset i))))))))
+
+      (return unit)))
+
+  (fn exchange (params (wire (slice u8)) (read-count u64) (sent u64)) unit
+    (uses (read wire))
+    (bounds (stack 2224) (heap 0) (steps 13550))
+
+    (body
+      (var frame (array u8 64))
+      (let size (- (len wire) 1))
+      (var t Transition (tick (Header) (Bytes (window wire 0 1)) frame))
+      (assert (== (payload t.action Read) size))
+      (set! t (tick t.state (Bytes (window wire 1 read-count)) frame))
+      (when (< read-count size)
+        (body
+          (let left (- size read-count))
+          (assert (== (payload t.action Read) left))
+          (set! t (tick t.state (Bytes (window wire (+ 1 read-count) left)) frame))))
+      (assert (is t.action Wait))
+      (set! t (tick t.state (Timer) frame))
+      (call offered t.action wire 0)
+      (set! t (tick t.state (Sent sent) frame))
+      (when (< sent (len wire))
+        (body
+          (call offered t.action wire sent)
+          (set! t (tick t.state (Sent (- (len wire) sent)) frame))))
+      (assert (is t.state Done))
+      (assert (is t.action Ready))
+      (set! t (tick t.state (Timer) frame))
+      (assert (is t.action Close))
+      (return unit)))
+
+  (fn reject (params (state State) (event Event)) unit
+    (uses (read state event))
+    (bounds (stack 1584) (heap 0) (steps 1548))
+
+    (body
+      (var frame (array u8 64))
+      (let t (tick state event frame))
+      (assert (is t.state Closed))
+      (assert (is t.action Close))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 2960) (heap 0) (steps 3450254563))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (var input (array u8 64))
+      (for i 1 64
+        (body
+          (put input i (u8 (* 17 i)))))
+
+      (var count u64 0)
+      (for n 1 64
+        (body
+          (put input 0 (u8 n))
+          (for received 1 64
+            (body
+              (for written 1 65
+                (body
+                  (when (and (<= received n) (<= written (+ n 1)))
+                    (body
+                      (call exchange (window input 0 (+ n 1)) received written)
+                      (set! count (+ count 1))))))))))
+
+      (assert (== count 87360))
+      (for h 0 256
+        (body
+          (when (or (== h 0) (> h 63))
+            (body
+              (put input 0 (u8 h))
+              (call reject (Header) (Bytes (window input 0 1)))))))
+
+      (let rx (Receiving (Cursor 1 4)))
+      (let tx (Sending (Cursor 2 4)))
+      (call reject (Header) (Timer))
+      (call reject rx (Timer))
+      (call reject rx (Sent 1))
+      (call reject rx (Bytes ""))
+      (call reject rx (Bytes "long"))
+      (call reject rx (Failed))
+      (call reject (Delay 4) (Sent 1))
+      (call reject tx (Timer))
+      (call reject tx (Bytes "x"))
+      (call reject tx (Sent 0))
+      (call reject tx (Sent 3))
+      (call reject tx (Sent 0xffffffffffffffff))
+      (return 0))))
