@@ -8,6 +8,10 @@ import {baseline} from './clang.mjs';
 import {workloads, satisfied} from './inputs.mjs';
 
 const [dir, ...only] = process.argv.slice(2);
+const compare = only[0] === '--compare';
+if (compare) only.shift();
+const trials = compare ? 9 : 5;
+const warmups = compare ? 3 : 1;
 const expected = new Map(readFileSync('../../bench/blade/checksums.txt', 'utf8')
     .trim().split('\n').map(line => line.split(' ')));
 assert.deepEqual([...expected.keys()], Object.keys(workloads));
@@ -130,52 +134,77 @@ function edges(name, wasm) {
 }
 
 function check(name) {
-    const blade = compile(name), clang = baseline(dir, name);
+    assert(expected.has(name), 'unknown workload: ' + name);
+    const blade = compile(name), oz = baseline(dir, name);
     const [n, capacity, prepare] = workloads[name];
     const dot = name === 'simd_dot';
     const input = dot ? undefined : prepare(n);
     const out = src + (dot ? n*4 : input.length+128);
-    const a = load(blade, out+capacity), b = load(clang, out+capacity);
-    // Time only run(), not generation, copies or checksum checks. Use a separate
-    // instance to keep the full-output comparison independent of timing.
-    const timed = load(blade, out+capacity);
-    const samples = Array(5).fill(0);
-    let result;
-    for (const part of dot ? prepare(n) : [input]) {
-        const lanes = dot && Buffer.from(a.data.subarray(src-128, src));
-        a.data.set(part, src); b.data.set(part, src);
-        result = a.run(src, n, out) >>> 0;
-        assert.equal(result, b.run(src, n, out) >>> 0, name + ': return value');
-        for (let j = 0; j < samples.length; ++j) {
-            timed.data.set(part, src);
-            // Each dot chunk continues from the previous chunk's 32 lanes.
-            if (dot) timed.data.set(lanes, src-128);
-            const start = performance.now();
-            const ret = timed.run(src, n, out) >>> 0;
-            samples[j] += performance.now()-start;
-            assert.equal(ret, result);
-        }
-    }
-    // Compare the actual live bytes, not just the folded 64-bit oracle.
     const base = name === 'quicksort' ? src : dot ? src-128 : out;
-    const length = {quicksort:n*8, sexpr_parse:(result+1)*16, btree_ops:n*4,
-                    simd_dot:128, mini_compile:result}[name] ?? capacity;
-    assert.equal(a.data.compare(b.data, base, base+length, base, base+length), 0, name + ': output');
-    const checksum = digest(name, a.data, out, input, n, result);
+    const reference = load(blade, out+capacity);
+    const variant = (label, bytes) => ({label, bytes:bytes.length,
+        ...load(bytes, out+capacity), samples:Array(trials).fill(0)});
+    const versions = [variant('Blade', blade), variant('clang -Oz', oz)];
+    if (compare) versions.push(variant('clang -O3', baseline(dir, name, 'O3')));
+    const measured = compare ? versions : [versions[0]];
+    let result, chunk = 0;
+    for (const part of dot ? prepare(n) : [input]) {
+        // Advance an independent, untimed instance once per chunk. All runs
+        // of that chunk start with the same 32 incoming dot-product lanes.
+        const lanes = dot && Buffer.from(reference.data.subarray(src-128, src));
+        reference.data.set(part, src);
+        result = reference.run(src, n, out) >>> 0;
+        const length = {quicksort:n*8, sexpr_parse:(result+1)*16, btree_ops:n*4,
+                        simd_dot:128, mini_compile:result}[name] ?? capacity;
+        function run(v, trial) {
+            v.data.set(part, src);
+            if (dot) v.data.set(lanes, src-128);
+            const start = performance.now();
+            const ret = v.run(src, n, out);
+            const elapsed = performance.now() - start;
+            if (trial >= 0) v.samples[trial] += elapsed;
+            assert.equal(ret >>> 0, result, name + ': ' + v.label + ' return value');
+            assert.equal(reference.data.compare(v.data, base, base+length, base, base+length),
+                0, name + ': ' + v.label + ' output');
+        }
+        // Validate every variant before timing. In comparison mode each
+        // variant takes each position in the execution order equally often.
+        for (let j = 0; j < warmups; ++j) {
+            for (const v of versions) run(v, -1);
+        }
+        for (let j = 0; j < trials; ++j) {
+            for (let i = 0; i < measured.length; ++i)
+                run(measured[(chunk+j+i) % measured.length], j);
+        }
+        ++chunk;
+    }
+    const checksum = digest(name, reference.data, out, input, n, result);
     assert.equal(checksum, expected.get(name), name);
-    edges(name, a);
-    const median_ms = Number(samples.sort((x,y) => x-y)[2].toFixed(3));
-    console.log(JSON.stringify({name, checksum, bytes:blade.length, clang_Oz_bytes:clang.length,
-        median_ms}));
-    assert(blade.length < clang.length, name + ': no size win');
-    return [blade.length, clang.length];
+    edges(name, reference);
+    const medians = measured.map(v => v.samples.sort((a,b) => a-b)[trials >> 1]);
+    const ms = x => Number(x.toFixed(3));
+    const record = {name, checksum, bytes:blade.length, clang_Oz_bytes:oz.length,
+        median_ms:ms(medians[0])};
+    if (compare) {
+        record.clang_O3_bytes = versions[2].bytes;
+        record.clang_Oz_median_ms = ms(medians[1]);
+        record.clang_O3_median_ms = ms(medians[2]);
+    }
+    console.log(JSON.stringify(record));
+    assert(blade.length < oz.length, name + ': no size win');
+    return record;
 }
 
 const names = only.length ? only : Object.keys(workloads);
-let total = 0, baselineBytes = 0;
-for (const name of names) {
-    const [size, ref] = check(name);
-    total += size; baselineBytes += ref;
+const rows = names.map(check);
+const sum = field => rows.reduce((total, row) => total+row[field], 0);
+const summary = {v8_checksums:names.length, smaller_than_Oz:names.length,
+    stage0_dev_release_equal:true, bytes:sum('bytes'), clang_Oz_bytes:sum('clang_Oz_bytes')};
+if (compare) {
+    Object.assign(summary, {v8:process.versions.v8, trials, warmups_per_chunk:warmups,
+        clang_O3_bytes:sum('clang_O3_bytes'),
+        smaller_than_O3:rows.filter(r => r.bytes < r.clang_O3_bytes).length,
+        faster_than_Oz:rows.filter(r => r.median_ms < r.clang_Oz_median_ms).length,
+        faster_than_O3:rows.filter(r => r.median_ms < r.clang_O3_median_ms).length});
 }
-console.log(JSON.stringify({v8_checksums:names.length, smaller_than_Oz:names.length,
-    stage0_dev_release_equal:true, bytes:total, clang_Oz_bytes:baselineBytes}));
+console.log(JSON.stringify(summary));
