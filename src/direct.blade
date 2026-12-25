@@ -30,7 +30,7 @@
     (ty u64 16)
     (root u64 24))
 
-  (struct Driver (layout 464 8)
+  (struct Driver (layout 472 8)
     (source (mut-slice u8) 0)
     (nodes (mut-slice Node) 16)
     (module-id (mut-slice u32) 32)
@@ -79,7 +79,8 @@
     (unit-name u64 416)
     (relocs (mut-slice u8) 424)
     (evidence (mut-slice u8) 440)
-    (halves u64 456))
+    (halves u64 456)
+    (fresh u64 464))
 
   (fn kind (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -1443,9 +1444,18 @@
       (call store c t off)
       (return off)))
 
-  (fn pack (params (c (ref Driver)) (t u64)) u64
+  (fn result-slot (params (c (ref Driver)) (id u64) (off u64)) unit
     (uses (write c))
-    (bounds (stack 216) (steps 8192))
+    (bounds (stack 176) (steps 4096))
+
+    (body
+      (call address (field c out) off)
+      (set! (field c fresh) (| (<< id 32) off))
+      (return unit)))
+
+  (fn pack (params (c (ref Driver)) (id u64) (t u64)) u64
+    (uses (write c))
+    (bounds (stack 232) (steps 8192))
 
     (body
       (let o (field c out))
@@ -1454,7 +1464,7 @@
       (call offset o 5 off)
       (call le o 0x8948 2)
       (call offset o 0x15 (+ off 8))
-      (call address o off)
+      (call result-slot c id off)
       (return (+ 0x300000 t))))
 
   (fn unpack (params (c (ref Driver)) (t u64)) u64
@@ -1507,7 +1517,7 @@
 
   (fn convert (params (c (ref Driver)) (t u64) (from u64) (id u64)) u64
     (uses (write c))
-    (bounds (stack 248) (steps 32768))
+    (bounds (stack 272) (steps 32768))
 
     (body
       (when (== t from)
@@ -1520,7 +1530,7 @@
         (body
           (when (== (shape from) 4)
             (body
-              (call pack c (unpack c from))
+              (call pack c id (unpack c from))
               (return t)))
           (when (and (== (shape t) 2) (descriptor from))
             (body
@@ -2051,9 +2061,12 @@
 
       (return 0)))
 
-  (fn initialize (params (c (ref Driver)) (id u64) (t u64) (zero bool)) unit
+  (meta fresh-result
+    "Constructors, slice packs and hidden return slots produce private temporaries. Only the exact producing node can transfer its slot to a frame binding. Keep the register allocator's home layout unchanged. In particular, a select arm never owns the entire select result.")
+
+  (fn initialize (params (c (ref Driver)) (id u64) (t u64) (init u64)) unit
     (uses (write c))
-    (bounds (stack 776) (steps 140737488355328))
+    (bounds (stack 784) (steps 140737488355328))
 
     (body
       (var r u64 (home c id))
@@ -2062,6 +2075,7 @@
           (set! r (inherit-home c id))))
       (let o (field c out))
       (var pos u64 0)
+      (let zero (== init 0))
       (when (or (== r 0) (aggregate t))
         (body
           (if zero
@@ -2070,7 +2084,14 @@
               (set! pos (reserve c n))
               (call clear-object c pos n))
             (body
-              (set! pos (stash c t))))))
+              (if
+                (and
+                  (not (field c tuned))
+                  (and (aggregate t) (== init (>> (field c fresh) 32))))
+                (body
+                  (set! pos (& (field c fresh) 0xffffffff)))
+                (body
+                  (set! pos (stash c t))))))))
       (when (!= r 0)
         (body
           (if (aggregate t)
@@ -4180,6 +4201,16 @@
           (return t)))
       (return 0)))
 
+  (fn ends-in-return (params (c (ref Driver)) (body-id u64)) bool
+    (uses (read c))
+    (bounds (stack 128) (steps 33554432))
+
+    (body
+      (return
+        (and
+          (< (+ body-id 1) (next c body-id))
+          (== (kind c (last-child c body-id)) 50)))))
+
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
     (bounds (stack 257600) (steps 72057594037927936))
@@ -4203,7 +4234,7 @@
               (call byte o 0x50)
               (call convert c 5 (expression c arg) arg)
               (call store c 5 0)))
-          (call address o off)
+          (call result-slot c id off)
           (return (+ parent 256))))
       (var x u64 arg)
       (when (== (kind c d) TokStruct)
@@ -4228,7 +4259,7 @@
           (when (!= x end)
             (body
               (call die c id 29)))
-          (call address o off)
+          (call result-slot c id off)
           (return t)))
       (when (!= (kind c d) TokFn)
         (body
@@ -4259,7 +4290,11 @@
           (call die c id 32)))
       (when (aggregate t)
         (body
-          (call address o (reserve c (width c t)))
+          (if (ends-in-return c (last-child c d))
+            (body
+              (call result-slot c id (reserve c (width c t))))
+            (body
+              (call address o (reserve c (width c t)))))
           (call byte o 0x50)
           (set! bytes (+ bytes 8))))
       (let link (field c links))
@@ -4606,7 +4641,7 @@
           (let bytes (* n (width c elem-type)))
           (let off (reserve c bytes))
           (call clear-object c off bytes)
-          (call address o off)
+          (call result-slot c id off)
           (return (+ (+ 0x400000 elem-type) (<< n 24)))))
       (when (equal s "u32s")
         (body
@@ -4616,7 +4651,7 @@
               (call die c id 17)))
           (let ty (+ 0x400004 (<< n 24)))
           (call unpack c (table-value c id ty))
-          (call address o (stash c ty))
+          (call result-slot c id (stash c ty))
           (return ty)))
       (when (equal s "select")
         (body
@@ -4661,7 +4696,7 @@
             (body
               (call die c a 44)))
           (call le o 0x1ba 5)
-          (return (pack c (elem ty)))))
+          (return (pack c id (elem ty)))))
       (when (or (equal s "is") (equal s "payload"))
         (body
           (call arity c id end 2)
@@ -4700,7 +4735,7 @@
           (call le o 0xb9d231d0894850 7)
           (call le o (width c ty) 4)
           (call le o 0x58c28948f1f748 7)
-          (let packed (pack c ty))
+          (let packed (pack c id ty))
           (when (== (shape base) 2)
             (body
               (return (+ 0x200000 ty))))
@@ -4720,7 +4755,7 @@
           (call le o 0xd63948 3)
           (call trap-edge c 0x820f)
           (call advance o (width c item) (field c tuned))
-          (let packed (pack c item))
+          (let packed (pack c id item))
           (when (== (shape base) 2)
             (body
               (return base)))
@@ -4740,7 +4775,7 @@
           (call le o 0xffffffffc2c748 7)
           (call le o 0x103c80c2ff48 7)
           (call le o 0xf775 2)
-          (return (pack c 2))))
+          (return (pack c id 2))))
       (when (equal s "mmap")
         (body
           (if (< b end)
@@ -4762,7 +4797,7 @@
           (call syscall o 9)
           (call le o 0x0479c08548f28948 8)
           (call le o 0xd231c031 4)
-          (return (pack c 2))))
+          (return (pack c id 2))))
       (when (or (equal s "read") (equal s "write"))
         (body
           (call arity c id end 2)
@@ -6379,7 +6414,7 @@
       (when (== k 38)
         (body
           (let t (expression c b))
-          (call initialize c a t false)
+          (call initialize c a t b)
           (return unit)))
       (when (== k 60)
         (body
@@ -6387,10 +6422,10 @@
           (let init (next c b))
           (if (== init (next c id))
             (body
-              (call initialize c a t true))
+              (call initialize c a t 0))
             (body
               (call convert c t (expression c init) init)
-              (call initialize c a t false)))
+              (call initialize c a t init)))
           (return unit)))
       (when (== k 51)
         (body
@@ -6742,7 +6777,7 @@
           (call le o 0xc208c0940f 5)
           (when (< j count)
             (body
-              (call initialize c (+ (+ first 1) (* j 6)) 1 false)))))
+              (call initialize c (+ (+ first 1) (* j 6)) 1 first)))))
 
       (call trap-edge c 0x840f)
       (return (| after (<< enter 32)))))
@@ -7024,8 +7059,7 @@
             (body
               (set! peak (+ peak (* 8 (& (>> (field c saves) bit) 1))))))))
       (call prove-arithmetic c d 4 1048576 peak)
-      (when
-        (or (== (+ body-id 1) (next c body-id)) (!= (kind c (last-child c body-id)) 50))
+      (when (not (ends-in-return c body-id))
         (body
           (when (!= (field c saves) 0)
             (body
@@ -10230,7 +10264,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 376616) (heap 62840832) (steps 1292533093055367695))
+    (bounds (stack 376624) (heap 62840832) (steps 1292533093055367695))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
