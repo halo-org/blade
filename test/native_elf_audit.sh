@@ -192,6 +192,9 @@ for mode in --mode=dev --mode=release; do
       (var pad (array u8 128)) (let u (u32 0xffffffff)) (let x (i32 u))
       (assert (> u 0x7fffffff)) (assert (< x 128))
       (assert (< x 127)) (assert (> u 127))
+      (var byte u8 u) (var neg i8 u)
+      (assert (== byte 255)) (assert (< byte 256))
+      (assert (< neg 0)) (assert (< neg 128))
       (assert (< s 0x7fffffff)) (return 42)' 2048
     expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/good"
     expect 0 "$compiler" verify "$tmp/good"
