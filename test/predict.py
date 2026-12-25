@@ -187,12 +187,12 @@ def check_tables(programs):
     unique=list(dict.fromkeys(columns))
     labels=bytes(unique.index(col) for col in columns)
     edges=bytearray()
-    offsets=bytearray([0])
+    offsets=bytearray(2)
     for row in zip(*unique):
         for i,action in enumerate(row):
             if action:
                 edges.extend((i,action>>8,action&255))
-        offsets.append(len(edges)//3)
+        offsets.extend((len(edges)//3).to_bytes(2,'big'))
     for key,data in [('Column',labels),('Row',offsets),('Edges',edges)]:
         assert data.hex()==constants[key],key
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
