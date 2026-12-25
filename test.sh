@@ -118,6 +118,8 @@ if [ "$full" -eq 1 ]; then
     run 'DNS wire codec' 'dns_wire_cases dns_posts dns_audits dns_controls' ./test/blade/check_dns.sh build
     run 'RFC 8949 CBOR' 'cbor_appendix cbor_mutations cbor_bound_controls' \
         ./test/blade/check_cbor.sh build
+    run 'RFC 6455 WebSocket' 'ws_splits ws_roundtrips ws_rejections ws_controls' \
+        ./test/blade/check_websocket.sh build
     run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
     run 'URI references' 'uri_runs uri_controls' ./test/blade/check_uri.sh build
     run 'LZ77 blocks' 'compress_runs compress_audits compress_controls' \

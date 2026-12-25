@@ -1,0 +1,426 @@
+(module TestWebSocket
+  (export main)
+  (import WebSocket)
+
+  (fn equal-bytes (params (a (slice u8)) (b (slice u8))) unit
+    (uses (read a b))
+    (bounds (stack 40) (heap 0) (steps 1376275))
+
+    (body
+      (assert (and (== (len a) (len b)) (<= (len a) 65536)))
+      (for i 0 65536
+        (body
+          (when (== i (len a))
+            (body
+              (return unit)))
+          (assert (== (at a i) (at b i)))))
+
+      (return unit)))
+
+  (fn digit (params (b u8)) u8
+    (bounds (stack 16) (heap 0) (steps 26))
+
+    (body
+      (when (and (>= b 48) (<= b 57))
+        (body
+          (return (- b 48))))
+      (assert (and (>= b 97) (<= b 102)))
+      (return (- b 87))))
+
+  (fn bytes-from-hex (params (hex (slice u8)) (out (mut-slice u8))) u64
+    (uses (read hex) (write out))
+    (bounds (stack 80) (heap 0) (steps 2910))
+
+    (body
+      (let n (/ (len hex) 2))
+      (assert (and (== (* 2 n) (len hex)) (and (<= n 32) (<= n (len out)))))
+      (for i 0 32
+        (body
+          (when (== i n)
+            (body
+              (return n)))
+          (let hi (digit (at hex (* 2 i))))
+          (let lo (digit (at hex (+ (* 2 i) 1))))
+          (put out i (| (<< hi 4) lo))))
+
+      (return n)))
+
+  (meta examples
+    "RFC 6455 section 5.7. Check the exact masked wire bytes, not just the result of applying the same XOR routine twice.")
+
+  (fn hello (params) unit
+    (bounds (stack 2384) (heap 0) (steps 9096486288))
+
+    (body
+      (var client Ws (ws-open false))
+      (var expected (array u8 11))
+      (var wire (array u8 11))
+      (let key (u32 0x37fa213d))
+      (assert (== (bytes-from-hex "818537fa213d7f9f4d5158" expected) 11))
+      (assert (ws-start (ref client) 1 true "Hello" key))
+      (assert (not (ws-start (ref client) 2 true "" key)))
+      (assert (== (ws-write (ref client) "" wire) 0))
+      (assert (== client.pending 11))
+      (assert (== (ws-write (ref client) "Hello" wire) 11))
+      (call equal-bytes wire expected)
+      (assert (ws-mask (window wire 6 3) key 0))
+      (assert (ws-mask (window wire 9 2) key 3))
+      (call equal-bytes (window wire 6 5) "Hello")
+      (assert (ws-mask (window wire 6 5) key 0))
+      (call equal-bytes wire expected)
+      (var reader Ws (ws-open false))
+      (var data (array u8 8))
+      (let n (bytes-from-hex "810548656c6c6f8900" wire))
+      (let e (ws-read (ref reader) (window wire 0 n) data))
+      (assert (and (== e.consumed 7) (== e.kind WsKind.Text)))
+      (call equal-bytes (window data 0 e.size) "Hello")
+      (let ping (ws-read (ref reader) (window wire 7 2) data))
+      (assert (and (== ping.kind WsKind.Ping) (== ping.size 0)))
+      (return unit)))
+
+  (meta splits
+    "Split both the masked writer and the decoder at every boundary of a 16-bit-length frame. Include zero-length chunks and verify the untouched destination suffix.")
+
+  (fn splits (params) unit
+    (bounds (stack 2656) (heap 0) (steps 1022518276219))
+
+    (body
+      (var msg (array u8 126))
+      (var wire (array u8 135))
+      (var data (array u8 127))
+      (for i 0 126
+        (body
+          (put msg i (+ i 128))))
+
+      (for cut 0 135
+        (body
+          (var client Ws (ws-open false))
+          (var server Ws (ws-open true))
+          (put wire 134 85)
+          (put data 126 170)
+          (assert (ws-start (ref client) 2 true msg 0x7efedc31))
+          (assert (== (ws-write (ref client) msg (window wire 0 cut)) cut))
+          (assert
+            (== (ws-write (ref client) msg (window wire cut (- 135 cut))) (- 134 cut)))
+          (assert (== (at wire 134) 85))
+          (let first (ws-read (ref server) (window wire 0 cut) data))
+          (assert (== first.consumed cut))
+          (if (== cut 134)
+            (body
+              (assert (and (== first.kind WsKind.Binary) (== first.size 126))))
+            (body
+              (assert (== first.kind WsKind.More))
+              (let last (ws-read (ref server) (window wire cut (- 134 cut)) data))
+              (assert (== last.consumed (- 134 cut)))
+              (assert (and (== last.kind WsKind.Binary) (== last.size 126)))))
+          (call equal-bytes (window data 0 126) msg)
+          (assert (== (at data 126) 170))))
+
+      (return unit)))
+
+  (meta schedule
+    "Each seed selects a deterministic sequence of chunk sizes. A zero seed forces a single-byte transport, even across all 65536 payload bytes. Check canonical network-order length octets separately from round trips.")
+
+  (fn roundtrip (params (n u64) (server bool) (seed u64)) unit
+    (bounds (stack 133656) (heap 0) (steps 198695322372410))
+
+    (body
+      (var tx Ws (ws-open server))
+      (var rx Ws (ws-open (not server)))
+      (var src (array u8 65536))
+      (var dst (array u8 65536))
+      (var wire (array u8 256))
+      (let data (window src 0 n))
+      (for i 0 65536
+        (body
+          (when (< i n)
+            (body
+              (put src i (^ i (>> i 8)))))))
+
+      (var header u64 2)
+      (when (>= n 126)
+        (body
+          (set! header (select (< n 65536) 4 10))))
+      (let head (+ header (* 4 (u64 (not server)))))
+      (assert (ws-start (ref tx) 2 true data 0x1234abcd))
+      (assert (== tx.pending (+ head n)))
+      (for i 0 14
+        (body
+          (when (< i head)
+            (body
+              (let slot (window wire i 1))
+              (assert (== (ws-write (ref tx) data slot) 1))
+              (let e (ws-read (ref rx) slot dst))
+              (assert (== e.consumed 1))
+              (if (and (== n 0) (== (+ i 1) head))
+                (body
+                  (assert (and (== e.kind WsKind.Binary) (== e.size 0))))
+                (body
+                  (assert (== e.kind WsKind.More))))))))
+
+      (assert (== (at wire 0) 130))
+      (assert (== (>= (at wire 1) 128) (not server)))
+      (let marker (& (at wire 1) 127))
+      (if (< n 126)
+        (body
+          (assert (== marker n)))
+        (body
+          (assert (== marker (select (< n 65536) 126 127)))
+          (var length u64 0)
+          (for i 2 10
+            (body
+              (when (< i header)
+                (body
+                  (set! length (+ (<< length 8) (at wire i)))))))
+
+          (assert (== length n))))
+      (var remaining u64 n)
+      (var rng u64 seed)
+      (for turn 0 65536
+        (body
+          (when (> remaining 0)
+            (body
+              (set! rng (& (+ (* rng 1664525) 1013904223) 0xffffffff))
+              (var room u64 1)
+              (when (!= seed 0)
+                (body
+                  (set! room (+ 1 (& (>> rng 16) 255)))))
+              (let k (ws-write (ref tx) data (window wire 0 room)))
+              (assert (and (!= k 0) (and (<= k room) (<= k remaining))))
+              (let e (ws-read (ref rx) (window wire 0 k) dst))
+              (assert (== e.consumed k))
+              (set! remaining (- remaining k))
+              (if (== remaining 0)
+                (body
+                  (assert (and (== e.kind WsKind.Binary) (== e.size n))))
+                (body
+                  (assert (== e.kind WsKind.More))))))))
+
+      (assert (and (== remaining 0) (== tx.pending 0)))
+      (call equal-bytes (window dst 0 n) data)
+      (return unit)))
+
+  (fn transfer
+    (params
+      (tx (ref Ws))
+      (rx (ref Ws))
+      (op u8)
+      (final bool)
+      (msg (slice u8))
+      (data (mut-slice u8))) WsEvent
+    (uses (write tx rx data) (read msg))
+    (bounds (stack 1232) (heap 0) (steps 4541653749))
+
+    (body
+      (var wire (array u8 144))
+      (assert (ws-start tx op final msg 0x10203040))
+      (let n (ws-write tx msg wire))
+      (assert (== tx.pending 0))
+      (let e (ws-read rx (window wire 0 n) data))
+      (assert (== e.consumed n))
+      (return e)))
+
+  (fn fragments (params) unit
+    (bounds (stack 2856) (heap 0) (steps 36328507706))
+
+    (body
+      (var tx Ws (ws-open false))
+      (var rx Ws (ws-open true))
+      (var data (array u8 8))
+      (var msg (array u8 4))
+      (call bytes-from-hex "f09f9880" msg)
+      (let first (transfer (ref tx) (ref rx) 1 false (window msg 0 2) data))
+      (assert (== first.kind WsKind.Fragment))
+      (assert (not (ws-start (ref tx) 2 true "x" 0)))
+      (assert (not (ws-start (ref tx) 0 true "x" 0)))
+      (let ping (transfer (ref tx) (ref rx) 9 true "ping" data))
+      (assert (== ping.kind WsKind.Ping))
+      (call equal-bytes (window rx.control 0 ping.size) "ping")
+      (let pong (transfer (ref tx) (ref rx) 10 true "pong" data))
+      (assert (== pong.kind WsKind.Pong))
+      (call equal-bytes (window rx.control 0 pong.size) "pong")
+      (let mid (transfer (ref tx) (ref rx) 0 false "" data))
+      (assert (== mid.kind WsKind.Fragment))
+      (let last (transfer (ref tx) (ref rx) 0 true (window msg 2 2) data))
+      (assert (== last.kind WsKind.Text))
+      (call equal-bytes (window data 0 last.size) msg)
+      (assert (not (ws-start (ref tx) 0 true "" 0)))
+      (let prefix (transfer (ref tx) (ref rx) 2 false "abc" data))
+      (assert (== prefix.kind WsKind.Fragment))
+      (let suffix (transfer (ref tx) (ref rx) 0 true "def" data))
+      (assert (== suffix.kind WsKind.Binary))
+      (call equal-bytes (window data 0 suffix.size) "abcdef")
+      (return unit)))
+
+  (fn closing (params) unit
+    (bounds (stack 2552) (heap 0) (steps 16642438698))
+
+    (body
+      (var client Ws (ws-open false))
+      (var server Ws (ws-open true))
+      (var data (array u8 8))
+      (var reason (array u8 5))
+      (call bytes-from-hex "03e8627965" reason)
+      (let close (transfer (ref client) (ref server) 8 true reason data))
+      (assert (and (== close.kind WsKind.Close) (== close.code 1000)))
+      (call equal-bytes (window server.control 0 close.size) reason)
+      (assert (not (ws-closed (ref client))))
+      (assert (not (ws-closed (ref server))))
+      (assert (not (ws-start (ref client) 2 true "" 0)))
+      (assert (not (ws-start (ref server) 2 true "" 0)))
+      (let stopped (ws-read (ref server) "abc" data))
+      (assert (and (== stopped.kind WsKind.Closed) (== stopped.consumed 0)))
+      (let reply (transfer (ref server) (ref client) 8 true reason data))
+      (assert (and (== reply.kind WsKind.Close) (== reply.code 1000)))
+      (assert (and (ws-closed (ref client)) (ws-closed (ref server))))
+      (assert (not (ws-start (ref client) 8 true "" 0)))
+      (return unit)))
+
+  (fn malformed (params (hex (slice u8)) (server bool) (status u16)) unit
+    (uses (read hex))
+    (bounds (stack 1760) (heap 0) (steps 299606534993))
+
+    (body
+      (var wire (array u8 32))
+      (var data (array u8 8))
+      (let n (bytes-from-hex hex wire))
+      (for cut 0 33
+        (body
+          (when (<= cut n)
+            (body
+              (var s Ws (ws-open server))
+              (var e WsEvent (ws-read (ref s) (window wire 0 cut) data))
+              (when (== e.kind WsKind.More)
+                (body
+                  (assert (== e.consumed cut))
+                  (set! e (ws-read (ref s) (window wire cut (- n cut)) data))))
+              (assert (and (== e.kind WsKind.Error) (== e.code status)))
+              (assert (== e.size 0))
+              (assert (ws-closed (ref s)))
+              (let again (ws-read (ref s) "later" data))
+              (assert (and (== again.kind WsKind.Error) (== again.consumed 0)))
+              (assert (== again.code status))))))
+
+      (return unit)))
+
+  (fn invalid (params) unit
+    (bounds (stack 1800) (heap 0) (steps 10486228724933))
+
+    (body
+      (call malformed "8100" true 1002)
+      (call malformed "818000000000" false 1002)
+      (call malformed "c100" false 1002)
+      (call malformed "a100" false 1002)
+      (call malformed "9100" false 1002)
+      (call malformed "8300" false 1002)
+      (call malformed "8700" false 1002)
+      (call malformed "8b00" false 1002)
+      (call malformed "8f00" false 1002)
+      (call malformed "8000" false 1002)
+      (call malformed "0800" false 1002)
+      (call malformed "0900" false 1002)
+      (call malformed "0a00" false 1002)
+      (call malformed "897e007e" false 1002)
+      (call malformed "827e007d" false 1002)
+      (call malformed "827f000000000000ffff" false 1002)
+      (call malformed "827f8000000000000000" false 1002)
+      (call malformed "827f0000000000010001" false 1009)
+      (call malformed "8209" false 1009)
+      (call malformed "810180" false 1007)
+      (call malformed "8102c080" false 1007)
+      (call malformed "8103eda080" false 1007)
+      (call malformed "8104f4908080" false 1007)
+      (call malformed "8102e282" false 1007)
+      (call malformed "818101020304fe" true 1007)
+      (call malformed "880100" false 1002)
+      (call malformed "880203e7" false 1002)
+      (call malformed "880203ec" false 1002)
+      (call malformed "880203ed" false 1002)
+      (call malformed "880203ee" false 1002)
+      (call malformed "880203f2" false 1002)
+      (call malformed "880203f7" false 1002)
+      (call malformed "880207d0" false 1002)
+      (call malformed "88021388" false 1002)
+      (call malformed "880403e8c080" false 1007)
+      (return unit)))
+
+  (fn sequences (params) unit
+    (bounds (stack 2904) (heap 0) (steps 28731304205))
+
+    (body
+      (var wire (array u8 32))
+      (var data (array u8 3))
+      (var s Ws (ws-open false))
+      (let n (bytes-from-hex "0102f09f8000" wire))
+      (let first (ws-read (ref s) (window wire 0 n) data))
+      (assert (and (== first.kind WsKind.Fragment) (== first.consumed 4)))
+      (let bad (ws-read (ref s) (window wire 4 2) data))
+      (assert (and (== bad.kind WsKind.Error) (== bad.code 1007)))
+      (set! s (ws-open false))
+      (call bytes-from-hex "02008100" wire)
+      (call ws-read (ref s) (window wire 0 2) data)
+      (let restart (ws-read (ref s) (window wire 2 2) data))
+      (assert (and (== restart.kind WsKind.Error) (== restart.code 1002)))
+      (set! s (ws-open false))
+      (call bytes-from-hex "0202616280026364" wire)
+      (call ws-read (ref s) (window wire 0 4) data)
+      (let cap (ws-read (ref s) (window wire 4 4) data))
+      (assert (and (== cap.kind WsKind.Error) (== cap.code 1009)))
+      (var large (array u8 126))
+      (assert (not (ws-start (ref s) 2 true "" 0)))
+      (set! s (ws-open false))
+      (assert (not (ws-start (ref s) 9 true large 0)))
+      (assert (not (ws-start (ref s) 9 false "" 0)))
+      (assert (not (ws-start (ref s) 11 true "" 0)))
+      (assert (not (ws-start (ref s) 8 true "x" 0)))
+      (call bytes-from-hex "03ed" wire)
+      (assert (not (ws-start (ref s) 8 true (window wire 0 2) 0)))
+      (assert (ws-start (ref s) 8 true "" 0))
+      (return unit)))
+
+  (fn limits (params) unit
+    (bounds (stack 68800) (heap 0) (steps 18163143596))
+
+    (body
+      (var client Ws (ws-open false))
+      (var server Ws (ws-open true))
+      (var data (array u8 65536))
+      (var wire (array u8 32))
+      (var ping (array u8 125))
+      (put ping 124 255)
+      (let full (transfer (ref client) (ref server) 9 true ping data))
+      (assert (and (== full.kind WsKind.Ping) (== full.size 125)))
+      (call equal-bytes server.control ping)
+      (let end (transfer (ref server) (ref client) 8 true "" data))
+      (assert (and (== end.kind WsKind.Close) (and (== end.code 0) (== end.size 0))))
+      (set! client (ws-open false))
+      (set! server (ws-open true))
+      (let first (transfer (ref server) (ref client) 2 false "x" data))
+      (assert (== first.kind WsKind.Fragment))
+      (assert (not (ws-start (ref server) 0 true data 0)))
+      (let n (bytes-from-hex "807f0000000000010000" wire))
+      (let oversized (ws-read (ref client) (window wire 0 n) data))
+      (assert (and (== oversized.kind WsKind.Error) (== oversized.code 1009)))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 133696) (heap 0) (steps 1402484965488567))
+    (spec
+      (ensures (== result 0) (websocket-tests-passed)))
+
+    (body
+      (call hello)
+      (call splits)
+      (call roundtrip 0 true 1)
+      (call roundtrip 1 false 2)
+      (call roundtrip 125 true 3)
+      (call roundtrip 126 false 4)
+      (call roundtrip 65535 true 5)
+      (call roundtrip 65536 true 6)
+      (call roundtrip 65536 false 0)
+      (call fragments)
+      (call closing)
+      (call invalid)
+      (call sequences)
+      (call limits)
+      (return 0))))
