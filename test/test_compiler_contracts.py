@@ -197,7 +197,8 @@ def native_stacks(image, declarations):
                 target = int(arg, 0)
                 if target == start and names[start] != ('Direct','expression'):
                     require(names[start] in {('Fmt','emit'), ('Direct','width'),
-                                             ('Direct','resolve-type')},
+                                             ('Direct','resolve-type'),
+                                             ('Direct','branch-if')},
                             f'unbounded recursion at {names[start]}')
                     recursion = max(recursion, depth)
                 else:
