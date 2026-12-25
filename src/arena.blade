@@ -1,0 +1,140 @@
+(module Arena
+  (export Arena Pool Span Result arena-map arena-take pool-init pool-push)
+  (import)
+  (struct Arena (layout 24 8)
+    (data (mut-slice u8) 0)
+    (used u64 16))
+  (struct Span (layout 16 8)
+    (offset u64 0)
+    (size u64 8))
+  (struct Pool (layout 32 8)
+    (offset u64 0)
+    (stride u64 8)
+    (capacity u64 16)
+    (count u64 24))
+  (enum Result u32
+    (Ok 0)
+    (Oom 1)
+    (Invalid 2))
+  (axiom mmap (linux.anonymous-private-zeroed) (failure-empty-slice))
+  (fn arena-map (params (os linux) (a (ref Arena)) (bytes-count u64)) Result
+    (uses linux (write a))
+    (bounds (stack 128) (heap 0) (steps 64))
+    (spec
+      (requires (empty-arena a) (<= bytes-count 1073741824))
+      (ensures
+        (implies
+          (== result (tag Result Ok))
+          (and (== (len (field a data)) bytes-count) (== (field a used) 0)))
+        (implies (!= result (tag Result Ok)) (unchanged a))))
+    (body
+      (when (or (== bytes-count 0) (> bytes-count 1073741824))
+        (body
+          (return (tag Result Invalid))))
+      (let mapping (mmap os bytes-count))
+      (when (!= (len mapping) bytes-count)
+        (body
+          (return (tag Result Oom))))
+      (set! (field a data) mapping)
+      (set! (field a used) 0)
+      (return (tag Result Ok))))
+  (fn arena-take (params (a (ref Arena)) (n u64) (align u64) (out (ref Span))) Result
+    (uses (write a) (write out))
+    (bounds (stack 128) (heap 0) (steps 128))
+    (spec
+      (requires (disjoint a out) (<= (field a used) (len (field a data))))
+      (ensures
+        (implies
+          (== result (tag Result Ok))
+          (all
+            (>= (field out offset) (field (old a) used))
+            (== (% (field out offset) align) 0)
+            (== (field out size) n)
+            (== (field a used) (+ (field out offset) n))
+            (<= (field a used) (len (field a data)))))
+        (implies (!= result (tag Result Ok)) (and (unchanged a) (unchanged out)))))
+    (body
+      (when (or (== n 0) (== align 0))
+        (body
+          (return (tag Result Invalid))))
+      (let mask (- align 1))
+      (when (or (> align 4096) (!= (& align mask) 0))
+        (body
+          (return (tag Result Invalid))))
+      (let capacity (len (field a data)))
+      (let used (field a used))
+      (when (> used capacity)
+        (body
+          (return (tag Result Invalid))))
+      (let pad (& (- align (& used mask)) mask))
+      (when (> pad (- capacity used))
+        (body
+          (return (tag Result Oom))))
+      (let start (+ used pad))
+      (when (> n (- capacity start))
+        (body
+          (return (tag Result Oom))))
+      (set! (field out offset) start)
+      (set! (field out size) n)
+      (set! (field a used) (+ start n))
+      (return (tag Result Ok))))
+  (fn pool-init (params (a (ref Arena)) (p (ref Pool)) (stride u64) (capacity u64))
+    Result
+    (uses (write a) (write p))
+    (bounds (stack 256) (heap 0) (steps 256))
+    (spec
+      (requires (disjoint a p) (<= (field a used) (len (field a data))))
+      (ensures
+        (implies
+          (== result (tag Result Ok))
+          (all
+            (== (field p count) 0)
+            (== (field p stride) stride)
+            (== (field p capacity) capacity)
+            (<= (+ (field p offset) (* stride capacity)) (len (field a data)))))
+        (implies (!= result (tag Result Ok)) (and (unchanged a) (unchanged p)))))
+    (body
+      (when (or (== capacity 0) (== stride 0))
+        (body
+          (return (tag Result Invalid))))
+      (when (> capacity (/ (len (field a data)) stride))
+        (body
+          (return (tag Result Oom))))
+      (var chunk Span)
+      (let status (arena-take a (* capacity stride) 8 (ref chunk)))
+      (when (!= status (tag Result Ok))
+        (body
+          (return status)))
+      (set! (field p offset) (field chunk offset))
+      (set! (field p stride) stride)
+      (set! (field p capacity) capacity)
+      (set! (field p count) 0)
+      (return (tag Result Ok))))
+  (fn pool-push (params (p (ref Pool)) (out (ref Span))) Result
+    (uses (write p) (write out))
+    (bounds (stack 64) (heap 0) (steps 48))
+    (spec
+      (requires
+        (disjoint p out)
+        (pool-valid p)
+        (<= (+ (field p offset) (* (field p stride) (field p capacity))) 1073741824))
+      (ensures
+        (implies
+          (== result (tag Result Ok))
+          (all
+            (== (field p count) (+ 1 (field (old p) count)))
+            (<= (field p count) (field p capacity))
+            (== (field out size) (field p stride))
+            (==
+              (field out offset)
+              (+ (field p offset) (* (field p stride) (field (old p) count))))))
+        (implies (!= result (tag Result Ok)) (and (unchanged p) (unchanged out)))))
+    (body
+      (let i (field p count))
+      (when (>= i (field p capacity))
+        (body
+          (return (tag Result Oom))))
+      (set! (field out offset) (+ (field p offset) (* i (field p stride))))
+      (set! (field out size) (field p stride))
+      (set! (field p count) (+ i 1))
+      (return (tag Result Ok)))))

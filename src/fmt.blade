@@ -1,0 +1,230 @@
+(module Fmt
+  (export fmt audit)
+  (import Lex Parse)
+  (struct Writer (layout 72 8)
+    (source (slice u8) 0)
+    (nodes (slice Node) 16)
+    (output (mut-slice u8) 32)
+    (count u64 48)
+    (column u64 56)
+    (audit-only bool 64))
+  (const Unlimited u64 16777217)
+  (fn header (params (k u32)) u64
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 96))
+    (body
+      (when (or (or (== k TokModule) (== k TokIf)) (or (== k TokWhen) (== k TokWhile)))
+        (body
+          (return 1)))
+      (when (or (== k TokStruct) (== k TokEnum))
+        (body
+          (return 2)))
+      (when (or (== k TokFn) (== k TokFor))
+        (body
+          (return 3)))
+      (when (or (== k TokSpec) (or (== k TokProof) (== k TokBody)))
+        (body
+          (return 0)))
+      (return Unlimited)))
+  (fn emit-byte (params (w (ref Writer)) (c u8)) bool
+    (uses (write w))
+    (bounds (stack 32) (heap 0) (steps 64))
+    (spec
+      (requires (valid-writer w))
+      (ensures
+        (valid-writer w)
+        (implies result (== (field w count) (+ (field (old w) count) 1)))
+        (implies (not result) (unchanged w))))
+    (body
+      (let n (field w count))
+      (when (>= n (len (field w output)))
+        (body
+          (return false)))
+      (put (field w output) n c)
+      (set! (field w count) (+ n 1))
+      (if (== c 10)
+        (body
+          (set! (field w column) 0))
+        (body
+          (set! (field w column) (+ (field w column) 1))))
+      (return true)))
+  (fn line (params (w (ref Writer)) (indent u64)) bool
+    (uses (write w))
+    (bounds (stack 128) (heap 0) (steps 65536))
+    (spec
+      (requires (valid-writer w) (<= indent 512))
+      (ensures (valid-writer w) (implies result (== (field w column) indent))))
+    (body
+      (when (not (emit-byte w 10))
+        (body
+          (return false)))
+      (for i 0 indent
+        (invariant (== i (field w column)))
+        (body
+          (when (not (emit-byte w 32))
+            (body
+              (return false)))))
+      (return true)))
+  (fn emit (params (w (ref Writer)) (n u64) (indent u64) (tail u64)) bool
+    (uses (write w))
+    (bounds (stack 262144) (heap 0) (steps 2199023255552))
+    (spec
+      (requires
+        (valid-writer w)
+        (< n (len (field w nodes)))
+        (<= indent 512)
+        (<= tail 256)
+        (valid-subtree w n indent))
+      (ensures
+        (valid-writer w)
+        (implies result (rendered w n indent tail))
+        (linear-work (subtree-bytes w n) 131072)))
+    (proof
+      (decreases (- (len (field w nodes)) n))
+      (by preorder-subtree))
+    (body
+      (let nodes (field w nodes))
+      (let source (field w source))
+      (when (or (>= n (len nodes)) (> indent 512))
+        (body
+          (return false)))
+      (let h (at nodes n))
+      (let last (field h end))
+      (when (or (<= last n) (> last (len nodes)))
+        (body
+          (return false)))
+      (let start (field h start))
+      (let size (field h size))
+      (when (> start (len source))
+        (body
+          (return false)))
+      (when (> size (- (len source) start))
+        (body
+          (return false)))
+      (let list (is-head (field h kind)))
+      (let wide (> (+ (+ (field w column) (field h flat)) tail) 88))
+      (let keep (header (field h kind)))
+      (when list
+        (body
+          (when (not (emit-byte w 40))
+            (body
+              (return false)))))
+      (for j 0 size
+        (invariant (<= (+ start j) (len source)))
+        (body
+          (when (not (emit-byte w (at source (+ start j))))
+            (body
+              (return false)))))
+      (var i u64 (+ n 1))
+      (var index u64 0)
+      (while (< i last)
+        (invariant (> i n) (<= i last) (<= last (len nodes)) (valid-writer w))
+        (decreases (- last i))
+        (body
+          (let child (at nodes i))
+          (let k (field child kind))
+          (let next (field child end))
+          (when (or (<= next i) (> next last))
+            (body
+              (return false)))
+          (if (and (field w audit-only) (or (== k TokProof) (== k TokBody)))
+            (body
+              (set! i last))
+            (body
+              (var suffix u64 0)
+              (when (== next last)
+                (body
+                  (set! suffix (+ tail 1))))
+              (let over (> (+ (+ (+ (field w column) 1) (field child flat)) suffix) 88))
+              (let split
+                (or
+                  (>= index keep)
+                  (or over (and wide (and (== keep Unlimited) (is-head k))))))
+              (if split
+                (body
+                  (when (not (line w (+ indent 2)))
+                    (body
+                      (return false))))
+                (body
+                  (when (not (emit-byte w 32))
+                    (body
+                      (return false)))))
+              (when (not (emit w i (+ indent 2) suffix))
+                (body
+                  (return false)))
+              (set! index (+ index 1))
+              (set! i next)))))
+      (when list
+        (body
+          (return (emit-byte w 41))))
+      (return true)))
+  (fn render
+    (params (src (slice u8)) (nodes (slice Node)) (out (mut-slice u8)) (specs bool)) u64
+    (uses (read src) (read nodes) (write out))
+    (bounds (stack 263168) (heap 0) (steps 4398046511104))
+    (spec
+      (requires (ast-of src nodes) (disjoint src nodes out))
+      (ensures
+        (<= result (len out))
+        (implies (> result 0) (canonical-output src nodes out result specs))))
+    (body
+      (when (== (len nodes) 0)
+        (body
+          (return 0)))
+      (var w Writer)
+      (set! (field w source) src)
+      (set! (field w nodes) nodes)
+      (set! (field w output) out)
+      (set! (field w count) 0)
+      (set! (field w column) 0)
+      (set! (field w audit-only) specs)
+      (if specs
+        (body
+          (var i u64 1)
+          (while (< i (len nodes))
+            (invariant (<= i (len nodes)))
+            (decreases (- (len nodes) i))
+            (body
+              (let h (at nodes i))
+              (let k (field h kind))
+              (let next (field h end))
+              (when (or (<= next i) (> next (len nodes)))
+                (body
+                  (return 0)))
+              (when (or (== k TokFn) (== k TokAxiom))
+                (body
+                  (when (not (emit (ref w) i 0 0))
+                    (body
+                      (return 0)))
+                  (when (not (emit-byte (ref w) 10))
+                    (body
+                      (return 0)))))
+              (set! i next))))
+        (body
+          (when (not (emit (ref w) 0 0 0))
+            (body
+              (return 0)))
+          (when (not (emit-byte (ref w) 10))
+            (body
+              (return 0)))))
+      (return (field w count))))
+  (fn fmt (params (src (slice u8)) (nodes (slice Node)) (out (mut-slice u8))) u64
+    (uses (read src) (read nodes) (write out))
+    (bounds (stack 264192) (heap 0) (steps 8796093022208))
+    (spec
+      (requires (ast-of src nodes) (disjoint src nodes out))
+      (ensures
+        (<= result (len out))
+        (implies (> result 0) (canonical-format src out result))))
+    (body
+      (return (render src nodes out false))))
+  (fn audit (params (src (slice u8)) (nodes (slice Node)) (out (mut-slice u8))) u64
+    (uses (read src) (read nodes) (write out))
+    (bounds (stack 264192) (heap 0) (steps 8796093022208))
+    (spec
+      (requires (ast-of src nodes) (disjoint src nodes out))
+      (ensures
+        (<= result (len out))
+        (implies (> result 0) (only-specs-and-axioms src out result))))
+    (body
+      (return (render src nodes out true)))))
