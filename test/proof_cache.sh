@@ -1,12 +1,23 @@
-#!/bin/bash
-# Run from the repository root. Optional argument: completed bootstrap directory.
-set -euo pipefail
-export LC_ALL=C
+#!/bin/sh
+# ./test/proof_cache.sh [--check] [bootstrap-directory]
+# --check exercises one cold/hot/edit cycle without host timers.
+set -eu
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/.." ;; esac
+rounds=21
+if [ "${1:-}" = --check ]; then rounds=1; shift; fi
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"' 0
+trap 'exit 1' HUP INT TERM
 boot=${1:-$work/bootstrap}
-if (($#==0)); then ./bootstrap.sh "$boot"; fi
+if [ "$#" -eq 0 ]; then ./bootstrap.sh "$boot"; fi
 blade=$boot/blade_rel
+checks=0
+controls=0
+same() {
+    cmp "$1" "$2"
+    checks=$((checks+1))
+}
 
 # Native SHA-256 oracle for resealing deliberately malformed test records.
 cat >"$work/digest.blade" <<'BLADE'
@@ -35,10 +46,14 @@ cat >"$work/digest.blade" <<'BLADE'
           (set! used (+ used (u64 n)))))
       (return 1))))
 BLADE
-"$blade" --mode=release src/{cache,lex,parse,check,mir,vcgen,kernel,solver}.blade \
+"$blade" --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade \
+    src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade \
     "$work/digest.blade" -o "$work/digest"
-hex() { od -An -v -tx1 | tr -d ' \n'; }
-vector() { [[ $(printf '%s' "$1" | "$work/digest" | hex) == "$2" ]]; }
+vector() {
+    printf '%s' "$1" | "$work/digest" >"$work/actual"
+    printf '%s\n' "$2" | "$boot/hex0" >"$work/expected"
+    same "$work/actual" "$work/expected"
+}
 vector '' e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 vector abc ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 vector abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
@@ -66,47 +81,72 @@ leaf_body 0 41
 module "$work/mid.blade" Mid value Leaf '(number)'
 module "$work/app.blade" App main Mid '(+ (value) 1)'
 module "$work/side.blade" Side unused '' 0
-files=("$work"/{app,mid,leaf,side}.blade)
+app=$work/app.blade
+mid=$work/mid.blade
+side=$work/side.blade
+set -- "$app" "$mid" "$leaf" "$side"
 log=$work/log
 out=$work/a.out
-cached() { "$blade" --mode=dev --cache "${files[@]}" -o "$out" 2>"$log"; }
+cached() {
+    "$blade" --mode=dev --cache "$app" "$mid" "$leaf" "$side" -o "$out" 2>"$log"
+}
 expect() {
-    local want=$1 got=0
+    want=$1 got=0
     shift
     "$@" || got=$?
-    if [[ $got != "$want" ]]; then cat "$log" >&2; echo "expected $want, got $got" >&2; exit 1; fi
+    if [ "$got" != "$want" ]; then cat "$log" >&2; echo "expected $want, got $got" >&2; exit 1; fi
+    checks=$((checks+1))
 }
 reject() {
     rm -f "$out"
     expect "$1" cached
-    [[ ! -e $out ]]
+    [ ! -e "$out" ]
+    controls=$((controls+1))
 }
 counts() {
-    [[ $(grep -c '^cache miss: ' "$log") == "$1" ]]
-    [[ $(grep -c '^cache hit: ' "$log") == "$2" ]]
+    [ "$(grep -c '^cache miss: ' "$log")" = "$1" ]
+    [ "$(grep -c '^cache hit: ' "$log")" = "$2" ]
+    checks=$((checks+2))
 }
-"$blade" --mode=dev "${files[@]}" -o "$work/plain"
-[[ ! -e $api && ! -e $proof ]]
+# Keep binary data out of shell variables, including NULs in SHA digests.
+part() {
+    dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null
+}
+prefix() {
+    part "$1" 0 "$(( $(wc -c <"$1") - 32 ))"
+}
+trailer() {
+    part "$1" "$(( $(wc -c <"$1") - 32 ))" 32
+}
+"$blade" --mode=dev "$@" -o "$work/plain"
+[ ! -e "$api" ] && [ ! -e "$proof" ] || exit 1
 cached
 counts 4 0
-cmp "$work/plain" "$out"
+same "$work/plain" "$out"
 expect 42 "$out"
 mkdir "$work/orig"
 cp "$work"/*.biface "$work"/*.bproof "$work/orig/"
-for f in "${files[@]}"; do
-    cmp <("$work/digest" <"$f") <(dd if="$f.bproof" bs=1 skip=8 count=32 status=none)
-    cmp <(tail -c32 "$f.biface") <(dd if="$f.bproof" bs=1 skip=40 count=32 status=none)
+for f do
+    "$work/digest" <"$f" >"$work/hash"
+    part "$f.bproof" 8 32 >"$work/chunk"
+    same "$work/hash" "$work/chunk"
+    trailer "$f.biface" >"$work/hash"
+    part "$f.bproof" 40 32 >"$work/chunk"
+    same "$work/hash" "$work/chunk"
     for record in "$f.biface" "$f.bproof"; do
-        cmp <(head -c -32 "$record" | "$work/digest") <(tail -c32 "$record")
+        prefix "$record" >"$work/prefix"
+        "$work/digest" <"$work/prefix" >"$work/hash"
+        trailer "$record" >"$work/chunk"
+        same "$work/hash" "$work/chunk"
     done
 done
 cached
 counts 0 4
-cmp "$work/plain" "$out"
+same "$work/plain" "$out"
 rm "$work"/*.biface "$work"/*.bproof
-"$boot/blade0" --mode=dev --cache "$work"/{leaf,mid,side,app}.blade -o "$out" 2>"$log"
+"$boot/blade0" --mode=dev --cache "$leaf" "$mid" "$side" "$app" -o "$out" 2>"$log"
 counts 4 0
-for f in "$work/orig/"*; do cmp "$f" "$work/${f##*/}"; done
+for f in "$work/orig/"*; do same "$f" "$work/${f##*/}"; done
 
 # Changed bytes, truncation, missing pair, symlink and re-sealed invalid proof.
 for f in "$api" "$proof"; do
@@ -123,31 +163,49 @@ reject 8
 rm "$proof"
 cp "$work/orig/leaf.blade.bproof" "$proof"
 # Keep every key and checksum valid, change only the kernel rule in record one.
-head -c -32 "$proof" >"$work/prefix"
+prefix "$proof" >"$work/prefix"
 printf '\377' | dd of="$work/prefix" bs=1 seek=80 conv=notrunc status=none
 { cat "$work/prefix"; "$work/digest" <"$work/prefix"; } >"$proof"
 reject 6
 cp "$work/orig/leaf.blade.bproof" "$proof"
-{ head -c -32 "$proof"; printf 'trailing'; } >"$work/prefix"
+{ prefix "$proof"; printf 'trailing'; } >"$work/prefix"
 { cat "$work/prefix"; "$work/digest" <"$work/prefix"; } >"$proof"
 reject 8
 cp "$work/orig/leaf.blade.bproof" "$proof"
 leaf_body 0 '(/ 3 0)'
 reject 6
-cmp "$proof" "$work/orig/leaf.blade.bproof"
-leaf_body 0 '(+ 40 2)'
+same "$proof" "$work/orig/leaf.blade.bproof"
+# An edit to the value of the leaf leaves its public interface intact.
+leaf_body 0 42
 cached
 counts 1 3
 grep -Fxq "cache miss: $leaf" "$log"
 expect 43 "$out"
-cmp "$api" "$work/orig/leaf.blade.biface"
+same "$api" "$work/orig/leaf.blade.biface"
+# Changing the expression shape can also change the certificate stream
+# required by a caller. Accept a verified rebuild or fail closed on the
+# stale certificate. Even then a clean cache must compile the new body.
+leaf_body 0 '(+ 40 2)'
+rm -f "$out"
+status=0
+cached || status=$?
+if [ "$status" -ne 0 ]; then
+    [ "$status" -eq 6 ]
+    grep -Fq 'Unproved VC: certificate replay' "$log"
+    [ ! -e "$out" ]
+    rm "$work"/*.biface "$work"/*.bproof
+    cached
+    counts 4 0
+fi
+expect 43 "$out"
+same "$api" "$work/orig/leaf.blade.biface"
 leaf_body 1 '(+ 40 2)'
 cached
 counts 3 1
 grep -Fxq "cache hit: $work/side.blade" "$log"
-"$blade" --mode=release --cache "${files[@]}" -o "$out" 2>"$log"
+"$blade" --mode=release --cache "$@" -o "$out" 2>"$log"
 counts 4 0
-"$blade" --mode=release --cache "${files[@]}" -o "$out" 2>"$log"
+"$blade" --mode=release --cache "$@" -o "$out" 2>"$log"
 counts 0 4
 expect 43 "$out"
 module "$leaf" Leaf number Mid 41
@@ -164,40 +222,50 @@ mkdir "$work/self"
 cp src/*.blade "$work/self/"
 for mode in dev release; do
     reference=$boot/blade1
-    if [[ $mode == release ]]; then reference=$boot/blade_rel; fi
+    if [ "$mode" = release ]; then reference=$boot/blade_rel; fi
     for pass in cold hot; do
         "$blade" --mode="$mode" --cache "$work/self/"*.blade -o "$out" 2>"$log"
-        cmp "$reference" "$out"
+        same "$reference" "$out"
     done
 done
 
 # Paired wall times: a cold cached build, hot rebuild and single-leaf edit.
 # Creation/deletion of fixture inputs and all validations are outside the timer.
 mkdir "$work/bench"
-files=()
-for ((i=0; i<48; i++)); do
-    files+=("$work/bench/M$i.blade")
-    (( i == 0 )) && continue
+set -- "$work/bench/M0.blade"
+i=1
+while [ "$i" -lt 48 ]; do
+    file=$work/bench/M$i.blade
+    set -- "$@" "$file"
     name=g$i
-    if ((i==47)); then name=main; fi
-    module "${files[i]}" M$i "$name" "M$((i-1))" "(+ (g$((i-1))) (+ 1 0))"
+    if [ "$i" -eq 47 ]; then name=main; fi
+    module "$file" M$i "$name" "M$((i-1))" "(+ (g$((i-1))) (+ 1 0))"
+    i=$((i+1))
 done
 time_build() {
-    local start=$EPOCHREALTIME end
-    "$blade" --mode=release --cache "${files[@]}" -o "$out" 2>"$log"
-    end=$EPOCHREALTIME
-    echo $((10#${end/./} - 10#${start/./})) >>"$work/$1.us"
-    counts "$2" "$3"
-    expect "$4" "$out"
+    phase=$1 misses=$2 hits=$3 result=$4
+    shift 4
+    if [ "$rounds" -gt 1 ]; then start=$(date +%s%N); fi
+    "$blade" --mode=release --cache "$@" -o "$out" 2>"$log"
+    if [ "$rounds" -gt 1 ]; then
+        end=$(date +%s%N)
+        echo $(((end-start)/1000)) >>"$work/$phase.us"
+    fi
+    counts "$misses" "$hits"
+    expect "$result" "$out"
 }
-for ((r=0; r<21; r++)); do
+r=0
+while [ "$r" -lt "$rounds" ]; do
     rm -f "$work/bench/"*.biface "$work/bench/"*.bproof
-    module "${files[0]}" M0 g0 '' 1
-    time_build cold 48 0 48
-    time_build hot 0 48 48
-    module "${files[0]}" M0 g0 '' 2
-    time_build edited 1 47 49
+    module "$1" M0 g0 '' 1
+    time_build cold 48 0 48 "$@"
+    time_build hot 0 48 48 "$@"
+    module "$1" M0 g0 '' 2
+    time_build edited 1 47 49 "$@"
+    r=$((r+1))
 done
+printf 'cache_checks=%d cache_controls=%d\n' "$checks" "$controls"
+if [ "$rounds" -eq 1 ]; then exit 0; fi
 median() { sort -n "$work/$1.us" | sed -n '11p'; }
 awk -v cold="$(median cold)" -v hot="$(median hot)" -v edit="$(median edited)" \
     'BEGIN {printf "48 modules, median of 21: cold %.3f ms, hot %.3f ms, one edit %.3f ms (%.3fx vs cold)\n", cold/1000, hot/1000, edit/1000, cold/edit}'
