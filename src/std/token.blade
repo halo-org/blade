@@ -1,0 +1,156 @@
+(module Capability
+  (export TokenBytes TokenInvalid token-issue token-verify)
+  (import Ct Ed25519 Encoding)
+
+  (meta wire
+    "Version 1. Standard Base64 of exactly 363 bytes, without padding. Byte 0 is 1. Five little-endian u64s at offsets 1, 9, 17, 25 and 33 hold key id, issued-at, expires-at, subject and scope. A little-endian u16 at 41 gives the payload size. The 256 bytes at 43 contain the payload and zero padding. At 299 is the 64-byte Ed25519 signature over BladeCap/Ed25519 followed by the first 299 bytes.")
+
+  (meta policy
+    "Use a dedicated random 32-byte signing seed. Supply a trusted verification key and expected target, never values selected by the token alone. Subject and scope must match exactly. Time is caller-supplied in a common unit, with issued-at inclusive and expires-at exclusive. Tokens are readable and replayable within that interval. Slice lengths are public. Outputs must be disjoint from inputs. Stack temporaries are not securely erased.")
+
+  (const TokenBytes u64 484)
+
+  (const TokenInvalid u64 257)
+
+  (meta interface
+    "Target words in order: key id, subject, scope. Verification returns the payload size (0..256) on success. On failure it returns TokenInvalid and clears the entire output. Check for TokenInvalid before using the size. A valid empty token returns zero.")
+
+  (meta transcript
+    "The local frame starts with the 16-byte domain. Wire offsets are therefore shifted by 16. The signed prefix ends at 315, just before the signature. Issue leaves text untouched on a shape error. For a non-increasing time interval it clears text and returns false.")
+
+  (fn domain (params (frame (array u8 379))) unit
+    (meta ct true)
+    (uses (write frame))
+    (bounds (stack 48) (heap 0) (steps 184))
+
+    (body
+      (for i 0 16
+        (body
+          (put frame i (at "BladeCap/Ed25519" i))))
+
+      (return unit)))
+
+  (fn header
+    (params (target (array u64 3)) (issued u64) (expires u64) (dst (mut-slice u8))) unit
+    (meta ct true)
+    (uses (read target) (write dst))
+    (bounds (stack 64) (heap 0) (steps 460))
+
+    (body
+      (put dst 0 1)
+      (for i 0 8
+        (body
+          (let shift (* 8 i))
+          (put dst (+ 1 i) (>> (at target 0) shift))
+          (put dst (+ 9 i) (>> issued shift))
+          (put dst (+ 17 i) (>> expires shift))
+          (put dst (+ 25 i) (>> (at target 1) shift))
+          (put dst (+ 33 i) (>> (at target 2) shift))))
+
+      (return unit)))
+
+  (fn timestamp (params (bytes (slice u8))) u64
+    (meta ct true)
+    (uses (read bytes))
+    (bounds (stack 56) (heap 0) (steps 148))
+
+    (body
+      (var value u64 0)
+      (for i 0 8
+        (body
+          (set! value (| value (<< (u64 (at bytes i)) (* i 8))))))
+
+      (return value)))
+
+  (fn token-issue
+    (params
+      (seed (slice u8))
+      (target (array u64 3))
+      (issued u64)
+      (expires u64)
+      (payload (slice u8))
+      (text (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read seed target payload) (write text))
+    (bounds (stack 4384) (heap 0) (steps 5112616306227))
+    (spec
+      (requires (public-lengths seed payload text) (disjoint text seed target payload))
+      (ensures
+        (== result
+          (and
+            (< issued expires)
+            (and
+              (== (len seed) 32)
+              (and (<= (len payload) 256) (== (len text) TokenBytes)))))
+        (implies result (signed-token text seed target issued expires payload))))
+
+    (body
+      (when
+        (or (!= (len seed) 32) (or (> (len payload) 256) (!= (len text) TokenBytes)))
+        (body
+          (return false)))
+      (var frame (array u8 379))
+      (call domain frame)
+      (call header target issued expires (window frame 16 41))
+      (put frame 57 (len payload))
+      (put frame 58 (>> (len payload) 8))
+      (for i 0 256
+        (body
+          (when (< i (len payload))
+            (body
+              (put frame (+ 59 i) (at payload i))))))
+
+      (assert (ed25519-sign seed (window frame 0 315) (window frame 315 64)))
+      (assert (base64-encode (window frame 16 363) text))
+      (let ok (< issued expires))
+      (let mask (sub64 0 (u64 ok)))
+      (for i 0 484
+        (body
+          (put text i (& mask (at text i)))))
+
+      (return ok)))
+
+  (fn token-verify
+    (params
+      (key (slice u8))
+      (target (array u64 3))
+      (now u64)
+      (text (slice u8))
+      (out (array u8 256))) u64
+    (meta ct true)
+    (uses (read key target text) (write out))
+    (bounds (stack 5592) (heap 0) (steps 1704365755624))
+    (spec
+      (requires (public-lengths key text) (disjoint out key target text))
+      (ensures
+        (== (!= result TokenInvalid) (valid-capability key target now text))
+        (select
+          (== result TokenInvalid)
+          (zeroed out)
+          (and (<= result 256) (token-payload text out result)))))
+
+    (body
+      (var frame (array u8 379))
+      (call domain frame)
+      (let decoded (base64-decode text (window frame 16 363)))
+      (let signed (ed25519-verify key (window frame 0 315) (window frame 315 64)))
+      (let issued (timestamp (window frame 25 8)))
+      (let expires (timestamp (window frame 33 8)))
+      (var expected (array u8 41))
+      (call header target issued expires expected)
+      (let matches (ct_eq_bytes expected (window frame 16 41)))
+      (let live (& (u64 (<= issued now)) (u64 (< now expires))))
+      (let size (| (u64 (at frame 57)) (<< (u64 (at frame 58)) 8)))
+      (var padding u64 0)
+      (for i 0 256
+        (body
+          (set! padding (| padding (* (u64 (>= i size)) (at frame (+ 59 i)))))))
+
+      (let canonical (& (u64 (<= size 256)) (u64 (== padding 0))))
+      (let ok (& (& (u64 decoded) (u64 signed)) (& matches (& live canonical))))
+      (let mask (sub64 0 ok))
+      (for i 0 256
+        (body
+          (put out i (& mask (at frame (+ 59 i))))))
+
+      (return (ct_select_u64 ok size TokenInvalid)))))
