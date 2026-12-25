@@ -10,11 +10,12 @@ for mode in dev release; do
     "$cc" --mode="$mode" bench/blade/lib/{bits32,load8,splat8}.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [[ $mode == release ]]; then
+        grep -aqF $'\x0f\x50\xd3' "$d/test"
         grep -aqF $'\xc4\xe2\x75' "$d/test"
         grep -aqF $'\xc5\xfc\x58\xc4' "$d/test"
     fi
     "$d/test"
-    for args in 'short' 'short float'; do
+    for args in 'short' 'short float' 'bad search count'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
