@@ -120,6 +120,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_cbor.sh build
     run 'RFC 6455 WebSocket' 'ws_splits ws_roundtrips ws_rejections ws_controls' \
         ./test/blade/check_websocket.sh build
+    run 'RESP2 and RESP3' 'resp_splits resp_schedules resp_truncations resp_octets resp_audits resp_controls' \
+        ./test/blade/check_resp.sh build
     run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
     run 'URI references' 'uri_runs uri_controls' ./test/blade/check_uri.sh build
     run 'LZ77 blocks' 'compress_runs compress_audits compress_controls' \

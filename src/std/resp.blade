@@ -1,0 +1,446 @@
+(module Resp
+  (export RespKind RespReader RespValue resp-read resp-size resp-write)
+  (import)
+
+  (meta limits
+    "RESP2 and RESP3 subset. At most 65535 wire bytes per top-level frame, 32768 bytes per string or error, 4096 entries per array, set or map, and 16 nested aggregates including empty ones. Decimal fields allow up to 19 digits. Only integers allow an optional sign, except for the exact null lengths -1 on bulk and array. Map counts are pairs. Key and member uniqueness belong to the application.")
+
+  (enum RespKind u8
+    (More 0)
+    (Done 1)
+    (Bad 2)
+    (Boolean 35)
+    (Bulk 36)
+    (Map 37)
+    (Array 42)
+    (Simple 43)
+    (Error 45)
+    (Integer 58)
+    (Null 95)
+    (Set 126))
+
+  (enum Phase u8
+    (Tag 0)
+    (Line 1)
+    (Truth 2)
+    (First 3)
+    (Signed 4)
+    (Digits 5)
+    (CR 6)
+    (LF 7)
+    (Payload 8)
+    (BulkLF 9))
+
+  (struct RespReader (layout 96 8)
+    (inv (<= self.depth 16) (<= self.frame 65535) (<= self.count 32768))
+    (left (array u16 16) 0)
+    (depth u64 32)
+    (frame u64 40)
+    (magnitude u64 48)
+    (count u64 56)
+    (value i64 64)
+    (start u64 72)
+    (size u64 80)
+    (phase Phase 88)
+    (tag RespKind 89)
+    (event RespKind 90)
+    (negative bool 91))
+
+  (meta values
+    "One event per scalar or aggregate header. Value is the signed integer, boolean (0 or 1), aggregate count or -1 for null array or null bulk, otherwise 0. Only Simple, Error and non-null Bulk carry data. A RESP3 Null has neither data nor a count.")
+
+  (struct RespValue (layout 32 8)
+    (kind RespKind 0)
+    (value i64 8)
+    (data (slice u8) 16))
+
+  (fn aggregate (params (k RespKind)) bool
+    (bounds (stack 24) (heap 0) (steps 13))
+
+    (body
+      (return (or (== k RespKind.Array) (or (== k RespKind.Set) (== k RespKind.Map))))))
+
+  (meta nesting
+    "Each stack entry counts children not yet complete. Push a nonempty aggregate without charging its parent. Completing a leaf can finish all sixteen levels. A null array is a scalar.")
+
+  (fn accept (params (r (ref RespReader)) (k RespKind) (v i64)) bool
+    (uses (write r))
+    (bounds (stack 80) (heap 0) (steps 740))
+
+    (body
+      (when (and (aggregate k) (>= v 0))
+        (body
+          (when (or (>= r.depth 16) (> v 4096))
+            (body
+              (return false)))
+          (when (> v 0)
+            (body
+              (put r.left r.depth (* (u64 v) (select (== k RespKind.Map) 2 1)))
+              (assert (< r.depth 16))
+              (set! r.depth (+ r.depth 1))
+              (return true)))))
+      (for i 0 16
+        (body
+          (when (== r.depth 0)
+            (body
+              (return true)))
+          (let top (- r.depth 1))
+          (let n (at r.left top))
+          (when (> n 1)
+            (body
+              (put r.left top (- n 1))
+              (return true)))
+          (assert (< top 16))
+          (set! r.depth top)))
+
+      (return true)))
+
+  (fn begin (params (r (ref RespReader)) (k u8)) bool
+    (uses (write r))
+    (bounds (stack 48) (heap 0) (steps 77))
+
+    (body
+      (set! r.tag k)
+      (set! r.value 0)
+      (set! r.count 0)
+      (set! r.negative false)
+      (set! r.magnitude 0)
+      (when (or (== k RespKind.Simple) (== k RespKind.Error))
+        (body
+          (set! r.phase Phase.Line)
+          (return true)))
+      (when (== k RespKind.Boolean)
+        (body
+          (set! r.phase Phase.Truth)
+          (return true)))
+      (when (== k RespKind.Null)
+        (body
+          (set! r.phase Phase.CR)
+          (return true)))
+      (set! r.phase Phase.First)
+      (return (or (aggregate k) (or (== k RespKind.Bulk) (== k RespKind.Integer))))))
+
+  (fn decimal (params (r (ref RespReader)) (b u8)) bool
+    (uses (write r))
+    (bounds (stack 72) (heap 0) (steps 181))
+
+    (body
+      (let integer (== r.tag RespKind.Integer))
+      (when (and (== r.phase Phase.First) (or (== b 45) (== b 43)))
+        (body
+          (set! r.negative (== b 45))
+          (set! r.phase Phase.Signed)
+          (return
+            (or integer
+              (and r.negative
+                (or (== r.tag RespKind.Array) (== r.tag RespKind.Bulk)))))))
+      (when (and (== r.phase Phase.Digits) (== b 13))
+        (body
+          (var bits u64 r.magnitude)
+          (when (and r.negative (> bits 0))
+            (body
+              (set! bits (^ (- bits 1) 0xffffffffffffffff))))
+          (set! r.value (i64 bits))
+          (set! r.phase
+            (select
+              (and (== r.tag RespKind.Bulk) (not r.negative)) Phase.BulkLF Phase.LF))
+          (return true)))
+      (when (or (or (< b 48) (> b 57)) (>= r.count 19))
+        (body
+          (return false)))
+      (when (and (not integer) r.negative)
+        (body
+          (when (or (!= r.count 0) (!= b 49))
+            (body
+              (return false)))))
+      (let digit (- (u64 b) 48))
+      (let m r.magnitude)
+      (when
+        (or
+          (> m 922337203685477580)
+          (and (== m 922337203685477580) (> digit (+ 7 (u64 r.negative)))))
+        (body
+          (return false)))
+      (let next (+ (* m 10) digit))
+      (when (and (not integer) (> next (select (== r.tag RespKind.Bulk) 32768 4096)))
+        (body
+          (return false)))
+      (set! r.magnitude next)
+      (assert (< r.count 19))
+      (set! r.count (+ r.count 1))
+      (set! r.phase Phase.Digits)
+      (return true)))
+
+  (fn consume (params (r (ref RespReader)) (b u8) (i u64)) bool
+    (uses (write r))
+    (bounds (stack 128) (heap 0) (steps 1172))
+
+    (body
+      (let p r.phase)
+      (when (== p Phase.Tag)
+        (body
+          (return (begin r b))))
+      (when (== p Phase.Truth)
+        (body
+          (set! r.value (i64 (== b 116)))
+          (set! r.phase Phase.CR)
+          (return (or (== b 116) (== b 102)))))
+      (when (or (== p Phase.CR) (and (== p Phase.Line) (== b 13)))
+        (body
+          (set! r.phase Phase.LF)
+          (return (== b 13))))
+      (when (or (== p Phase.Line) (== p Phase.Payload))
+        (body
+          (when (and (== p Phase.Line) (== b 10))
+            (body
+              (return false)))
+          (when (>= r.count 32768)
+            (body
+              (return false)))
+          (set! r.count (+ r.count 1))
+          (when (== r.size 0)
+            (body
+              (set! r.start i)))
+          (set! r.size (+ r.size 1))
+          (when (and (== p Phase.Payload) (== r.count r.magnitude))
+            (body
+              (set! r.phase Phase.CR)))
+          (return true)))
+      (when (or (== p Phase.LF) (== p Phase.BulkLF))
+        (body
+          (when (!= b 10)
+            (body
+              (return false)))
+          (when (== p Phase.BulkLF)
+            (body
+              (when (> (+ (+ r.frame r.magnitude) 2) 65535)
+                (body
+                  (return false)))
+              (set! r.value 0)
+              (set! r.count 0)
+              (set! r.phase (select (== r.magnitude 0) Phase.CR Phase.Payload))
+              (return true)))
+          (set! r.phase Phase.Tag)
+          (return (accept r r.tag r.value))))
+      (return (decimal r b))))
+
+  (fn scan (params (r (ref RespReader)) (src (slice u8))) u16
+    (uses (write r) (read src))
+    (bounds (stack 184) (heap 0) (steps 81656618))
+
+    (body
+      (for i 0 65535
+        (body
+          (when (== i (len src))
+            (body
+              (return (u16 i))))
+          (assert (< r.frame 65535))
+          (set! r.frame (+ r.frame 1))
+          (when (not (consume r (at src i) i))
+            (body
+              (set! r.event RespKind.Bad)
+              (return (u16 (+ i 1)))))
+          (when (== r.phase Phase.Tag)
+            (body
+              (set! r.event r.tag)
+              (when (== r.depth 0)
+                (body
+                  (set! r.frame 0)))))
+          (when (== r.frame 65535)
+            (body
+              (set! r.event RespKind.Bad)))
+          (when (!= r.event RespKind.More)
+            (body
+              (return (u16 (+ i 1)))))))
+
+      (return 65535)))
+
+  (meta pull
+    "Start with a zeroed reader and disjoint input. Advance by the return value and inspect event. Append size bytes at start in this chunk to the current string, even on More. More needs another chunk. Each wire tag finishes a scalar or aggregate header. Depth zero after a tag commits one frame. Keep pulling the suffix with final true at EOF until Done. Bad rejects the whole current frame, including earlier events. Bad and Done are sticky.")
+
+  (fn resp-read (params (r (ref RespReader)) (src (slice u8)) (final bool)) u64
+    (uses (write r) (read src))
+    (bounds (stack 224) (heap 0) (steps 81656672))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (set! r.start 0)
+      (set! r.size 0)
+      (when (or (== r.event RespKind.Bad) (== r.event RespKind.Done))
+        (body
+          (return 0)))
+      (set! r.event RespKind.More)
+      (let used (scan r src))
+      (when (and final (== r.event RespKind.More))
+        (body
+          (set! r.event (select (== r.frame 0) RespKind.Done RespKind.Bad))))
+      (assert (<= used (len src)))
+      (assert (<= (+ r.start r.size) used))
+      (return used)))
+
+  (fn valid (params (v RespValue)) bool
+    (uses (read v))
+    (bounds (stack 64) (heap 0) (steps 105))
+
+    (body
+      (let k v.kind)
+      (let n (len v.data))
+      (when (or (== k RespKind.Simple) (== k RespKind.Error))
+        (body
+          (return (and (== v.value 0) (<= n 32768)))))
+      (when (and (== k RespKind.Bulk) (== v.value 0))
+        (body
+          (return (<= n 32768))))
+      (when (!= n 0)
+        (body
+          (return false)))
+      (when (== k RespKind.Integer)
+        (body
+          (return true)))
+      (when (== k RespKind.Boolean)
+        (body
+          (return (<= (u64 v.value) 1))))
+      (when (== k RespKind.Null)
+        (body
+          (return (== v.value 0))))
+      (when (== v.value (i64 0xffffffffffffffff))
+        (body
+          (return (or (== k RespKind.Bulk) (== k RespKind.Array)))))
+      (return (and (aggregate k) (>= v.value 0)))))
+
+  (meta header
+    "Stage digits in reverse order to count or emit from the same conversion. Complement the unsigned representation to handle the minimum i64 without signed negation.")
+
+  (fn digits (params (tmp (array u8 20)) (value i64)) u64
+    (uses (write tmp))
+    (bounds (stack 72) (heap 0) (steps 769))
+
+    (body
+      (let negative (< value 0))
+      (var n u64 (u64 value))
+      (when negative
+        (body
+          (set! n (+ (^ n 0xffffffffffffffff) 1))))
+      (for i 0 19
+        (body
+          (put tmp i (+ 48 (% n 10)))
+          (set! n (/ n 10))
+          (when (== n 0)
+            (body
+              (when negative
+                (body
+                  (put tmp (+ i 1) 45)))
+              (return (+ (+ i 1) (u64 negative)))))))
+
+      (return 0)))
+
+  (fn item (params (v RespValue) (out (mut-slice u8)) (base u64) (writing bool)) u64
+    (uses (read v) (write out))
+    (bounds (stack 240) (heap 0) (steps 1279269))
+
+    (body
+      (let k v.kind)
+      (let data v.data)
+      (let n (len data))
+      (let line (or (== k RespKind.Simple) (== k RespKind.Error)))
+      (let bulk (and (== k RespKind.Bulk) (== v.value 0)))
+      (var tmp (array u8 20))
+      (var width u64 0)
+      (if (== k RespKind.Boolean)
+        (body
+          (put tmp 0 (select (== v.value 0) 102 116))
+          (set! width 1))
+        (body
+          (when (not (or line (== k RespKind.Null)))
+            (body
+              (set! width (digits tmp (select bulk (i64 n) v.value)))))))
+      (let size (+ (+ (+ 3 width) n) (* 2 (u64 bulk))))
+      (when writing
+        (body
+          (put out base k)
+          (for i 0 20
+            (body
+              (when (< i width)
+                (body
+                  (put out (+ base (- width i)) (at tmp i))))))
+
+          (when bulk
+            (body
+              (put out (+ base (+ width 1)) 13)
+              (put out (+ base (+ width 2)) 10)))
+          (put out (- (+ base size) 2) 13)
+          (put out (- (+ base size) 1) 10)))
+      (let start (- (- (+ base size) 2) n))
+      (for i 0 32768
+        (body
+          (when (== i n)
+            (body
+              (return size)))
+          (let c (at data i))
+          (when (and line (or (== c 13) (== c 10)))
+            (body
+              (return 0)))
+          (when writing
+            (body
+              (put out (+ start i) c)))))
+
+      (return size)))
+
+  (meta writing
+    "Pass exactly one frame in preorder, without closing events. Keep values and all payloads stable and disjoint from out. Validate the entire frame before writing. Zero means invalid or too large, or not enough space. On failure out is unchanged. On success the result is the prefix length, including all CRLF pairs. Each item needs at least three bytes, so at most 21845 items fit.")
+
+  (fn encode (params (values (slice RespValue)) (out (mut-slice u8)) (writing bool)) u16
+    (uses (read values) (write out))
+    (bounds (stack 448) (heap 0) (steps 27965706875))
+
+    (body
+      (var r RespReader)
+      (var total u64 0)
+      (for i 0 21845
+        (body
+          (when (== i (len values))
+            (body
+              (return 0)))
+          (let v (at values i))
+          (when (not (and (valid v) (accept (ref r) v.kind v.value)))
+            (body
+              (return 0)))
+          (let n (item v out total writing))
+          (when (or (== n 0) (> (+ total n) 65535))
+            (body
+              (return 0)))
+          (set! total (+ total n))
+          (when (== r.depth 0)
+            (body
+              (when (!= (+ i 1) (len values))
+                (body
+                  (return 0)))
+              (return (u16 total))))))
+
+      (return 0)))
+
+  (fn resp-size (params (values (slice RespValue))) u64
+    (uses (read values))
+    (bounds (stack 512) (heap 0) (steps 27965706886))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (var dummy (array u8 1))
+      (return (encode values dummy false))))
+
+  (fn resp-write (params (out (mut-slice u8)) (values (slice RespValue))) u64
+    (uses (read values) (write out))
+    (bounds (stack 552) (heap 0) (steps 55931413790))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let n (resp-size values))
+      (when (or (== n 0) (> n (len out)))
+        (body
+          (return 0)))
+      (let written (encode values out true))
+      (assert (== written n))
+      (return written))))
