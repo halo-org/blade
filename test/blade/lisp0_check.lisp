@@ -96,8 +96,10 @@
 ; Erase complete annotation subtrees, not text matches. Re-quote bytes and
 ; undo read-s1's @ marker so boot.lisp reads real S1, including u64 literals.
 (define removed 0)
+(define only #f)
 (define ghost (lambda (x)
-  (assq x '((spec) (proof) (meta) (invariant) (decreases) (assert) (by)))))
+  (if only (= x only)
+    (assq x '((spec) (proof) (meta) (inv) (invariant) (decreases) (assert) (by))))))
 (define quoted (lambda (s i)
   (if (= i (length s)) (emit-byte 34)
     (let ((c (bytes-ref s i)))
@@ -122,5 +124,7 @@
 
 (if (argv 1)
   (if (bytes-eq? (argv 1) "erase") (erase 2)
-    (if (bytes-eq? (argv 1) "elf") (elf (read-file (argv 2))) (error "unknown mode")))
+    (if (bytes-eq? (argv 1) "omit")
+      (begin (set! only (read (argv 2))) (erase 3))
+      (if (bytes-eq? (argv 1) "elf") (elf (read-file (argv 2))) (error "unknown mode"))))
   (unit))
