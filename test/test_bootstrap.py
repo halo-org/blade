@@ -205,6 +205,60 @@ def regalloc_cases(tmp, compiler):
     assert b'\x0f\x82' in image[153:]      # rel32 jb beyond signed byte range
 
 
+def byte_table_cases(tmp, compiler):
+    # A different function, evaluated on the entire u8 domain. Earlier calls
+    # must still work through the normal ABI; later calls can load directly.
+    src, out = tmp / 'domain.blade', tmp / 'domain'
+    program = f'''(module Domain (export main) (import)
+      (fn earlier (params (x u8)) u8 (uses) {BOUNDS} (body (return (mix x))))
+      (fn mix (params (x u8)) u8 (uses) {BOUNDS}
+        (body (let y (+ x 247)) (let y (^ y 165)) (let a (- y 10))
+          (let high (| (>= a 204) (< x 9)))
+          (let odd (== (& x 1) 1)) (let edge (| (> x 212) (<= x 13)))
+          (let both (& odd (!= x y)))
+          (return (u8 (| (| (u8 high) (<< (u8 both) 1))
+                         (| (<< (u8 edge) 2) (<< (>> a 3) 3)))))))
+      (fn main (params) u64 (uses linux) {BOUNDS}
+        (body (let dst (mmap 256))
+          (for i 0 256 (body (let b (mix (u8 i)))
+            (when (!= (earlier (u8 i)) b) (body (return 1)))
+            (put dst i b))) (call write 1 dst) (return 0))))'''
+
+    def ref(x):
+        y = ((x + 247) & 255) ^ 165
+        a = (y - 10) & 255
+        return (a & 248) | (a >= 204 or x < 9) | (((x & 1) and x != y) << 1) | (
+            (x > 212 or x <= 13) << 2)
+
+    oracle = bytes(map(ref, range(256)))
+    stub = bytes.fromhex('0fb64424080fb680')
+    variants = [program, program.replace('(import)', '(import) (meta ct true)'),
+                program.replace('(uses)', '(uses linux)')]
+    for code in variants:
+        src.write_text(code)
+        for mode in ('dev', 'release'):
+            run(compiler, '--mode=' + mode, src, '-o', out)
+            assert subprocess.check_output([out], timeout=5) == oracle
+            data = elf(out)
+            if mode == 'release' and code == program:
+                pc = data.index(stub, 153)
+                assert data[pc + 13:pc + 269] == oracle
+                assert bytes.fromhex('0fb6c00fb680') in data[pc + 269:]
+            else:
+                assert stub not in data[153:]
+
+    # Do not erase traps, even if their result is dead. Shifts >= 8 are
+    # outside this u8 operation's domain. Both checked paths must still fire.
+    src.write_text(program.replace('(let a ', '(let dead (<< x x)) (let a '))
+    for mode in ('dev', 'release'):
+        run(compiler, '--mode=' + mode, src, '-o', out)
+        assert stub not in elf(out)[153:]
+        run(out, expected=255)
+    for bad, status in [('(mix)', 31), ('(mix 1 2)', 32), ('(mix true)', 21)]:
+        src.write_text(program.replace('(mix (u8 i))', bad))
+        run(compiler, '--mode=release', src, '-o', out, expected=status)
+
+
 def check_replay(tmp, compiler):
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'src/kernel.blade'
@@ -278,6 +332,7 @@ def test_bootstrap(samples=1):
                 module_cases(tmp, root / name, mode)
         operand_cases(tmp, root / 'blade_rel')
         regalloc_cases(tmp, root / 'blade_rel')
+        byte_table_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
