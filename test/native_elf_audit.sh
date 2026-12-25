@@ -143,6 +143,10 @@ cat >"$tmp/input" <<'BLADE'
   (fn main (params) u64 (bounds (stack 512) (steps 1024))
     (body (var p Pair (make 19)) (let q p)
       (let a (select true p (make 25))) (let b (select false (make 25) p))
+      (var pairs (array Pair 2))
+      (put pairs 0 (make 38)) (put pairs 1 (Pair 13 17))
+      (assert (== (field (at pairs 0) b) 39))
+      (assert (== (field (at pairs 1) a) 13))
       (set! p.a 0) (set! p.b 0) (set! a.a 2) (set! b.b 1)
       (return (+ (+ q.a q.b) (+ a.a b.b))))))
 BLADE
