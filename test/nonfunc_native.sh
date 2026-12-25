@@ -38,6 +38,13 @@ for mode in dev release; do
     cmp "$tmp/good" "$tmp/reordered"
     "$compiler" "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/plain"
     cmp "$tmp/good" "$tmp/plain"
+    # Direct checks every declaration, not just functions reachable from main.
+    for module in arena std/chacha20 std/linux std/ring std/slab; do
+        "$compiler" --nonfunc "--mode=$mode" "src/$module.blade" "$fixtures/entry.blade" -o "$tmp/strict"
+        "$compiler" "--mode=$mode" "src/$module.blade" "$fixtures/entry.blade" -o "$tmp/control"
+        cmp "$tmp/strict" "$tmp/control"
+        checks=$((checks+1))
+    done
     # Positivity is mandatory even without --nonfunc. Neither gate may
     # truncate a previously published executable on a failed recompile.
     for case in nested heap; do
@@ -86,7 +93,8 @@ for mode in dev release; do
     checks=$((checks+4))
     # Newer Direct versions resolve declared functions before builtins and
     # support raw syscalls. Both examples compile when strict mode is off.
-    for case in shadow-call raw-heap; do
+    for case in shadow-call raw-heap unknown-syscall heap-changed heap-inside \
+        heap-shadowed heap-short heap-sibling; do
         "$compiler" "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/plain"
         reject "$case" 52 'heap budget'
     done
