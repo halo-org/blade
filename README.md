@@ -21,7 +21,12 @@ checks the Multiboot2 image without booting a guest. The summary counts
 reported checks and controls, not timing repetitions. Times come from
 `/proc/uptime` at 10 ms resolution.
 
-To run with only the required tools on `PATH`, use the following setup.
+Run `./test.sh --full` to add compiler contracts, Release intrinsics and
+loops, proof cache replay, ELF audits, grammar tables, deterministic
+simulation, seed simulation, kernel self-checks and ARM64 encoding checks.
+Neither mode needs Python, Make or a C compiler.
+
+To test the full suite with a minimal `PATH`, use the following setup.
 The bootstrap and some suites also invoke `/bin/bash` by absolute path.
 
 ```sh
@@ -29,10 +34,10 @@ The bootstrap and some suites also invoke `/bin/bash` by absolute path.
   set -eu
   tools=$(mktemp -d)
   trap 'rm -rf "$tools"' EXIT
-  for name in sh mkdir rm chmod cmp mktemp grep wc; do
+  for name in sh mkdir rm chmod cmp mktemp grep wc cp cat ln dd; do
     ln -s "$(command -v "$name")" "$tools/$name"
   done
-  env -i PATH="$tools" ./test.sh
+  env -i PATH="$tools" ./test.sh --full
 )
 ```
 
@@ -64,4 +69,5 @@ python3 test/run_all.py --quick --json
 
 This separate test runner needs Python 3, Make, GCC, Clang, binutils and
 sanitizer runtimes. It exits nonzero if a suite fails. The JSON report lists
-the suites it ran. The WebAssembly tests in `test/wasm32_tval/` also use Node.js.
+the suites it ran. Run `make -C test/wasm32_native bench` separately to compare
+WebAssembly sizes and checksums with Node.js, Clang and a WebAssembly linker.

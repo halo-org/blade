@@ -81,31 +81,22 @@ Unknown results and failed replay stop compilation. These checks depend on
 the compiler generating the right conditions. They do not establish general
 memory safety, termination, constant-time execution or all declared bounds.
 
-## Retiring host tools
+## Independent tests
 
-None of the C, assembly or Python files under `grammar/`, `test/` or `bench/`
-are bootstrap inputs. Keep each check until its replacement covers the same
-positive and negative cases. Audit standalone targets as well as
-[test/run_all.py](../test/run_all.py) before deleting a helper.
+[The native runner](../test.sh) builds the compiler from the seeds. Its
+`--full` suites test the compiler itself, including Release code generation,
+proof cache invalidation and ELF checks. Run `sh test/native_elf_audit.sh build`
+to audit the compiler just built by `test.sh`. Without an argument the
+audit builds a fresh compiler.
 
-- [ ] Replace `grammar/tool/` and the grammar and audit tests once native tools
-  match syntax rejection, canonical formatting and audit coverage. Preserve
-  grammar conflict checks and the examples used by other tests.
-- [ ] Replace `test/*_native.c` and the frontend, middle, proof, backend and
-  library Python tests with native tests that retain mutation and differential
-  coverage. Keep the `test/test_*.py` seed, bootstrap and contract checks until
-  the native runner covers them. Replace `test/run_all.py` only with equivalent
-  suite coverage, failure status and JSON reporting.
-- [ ] Replace `bench/blade/check.py`, its C headers and `bench/self_compile.py`
-  once native runs cover all eight workloads, input and output comparisons,
-  checksums and compile timings. Keep `bench/ref_c/` as the independent baseline.
-  The separate `test/bench_lisp0_boot.py` compares Lisp runtimes and compilers.
-- [ ] Retire `test/proof_kernel/` and `test/solver/` only after independent replay
-  covers their proof formats, wide traces and invalid certificates.
-- [ ] Retire `test/elf_audit/` and `test/trans_val/` only after independent binary
-  checks cover their stack, secret-flow and translation counterexamples.
+C and Python are not bootstrap inputs. The optional
+[host runner](../test/run_all.py) reports which suites it ran. Independent
+checks include the [x86-64 model](../test/isa_x86_64/), the
+[ELF auditor](../test/elf_audit/) and [kernel tests](../test/proof_kernel/)
+with sanitizers and x86-64 hardware comparisons. The [C simulator](../test/dst/)
+also exercises cache, dependency and trust failures outside the native
+write-ahead log replay tests.
 
-The suites in `test/agent_cli`, `test/dst`, `test/isa_x86_64`, `test/nonfunc` and
-`test/wasm32_tval` exercise separate protocols, simulations, machine models,
-resource checks and WebAssembly translation. A native compiler build does not
-replace these tests.
+Use `sh bench/scoreboard.sh` to measure self-compilation. Use
+`sh bench/run_native.sh --trials 1` to time all eight native workloads.
+Add `--compare-c` for the independent [C baseline](../bench/ref_c/).
