@@ -24,9 +24,16 @@ static Slice_u8 v_mmap(u64 os, u64 n) {
 #include "translated.h"
 
 static void limits(void) {
+    for (unsigned i=0; i<65; ++i) {
+        u64 n=0;
+        while (n<10 && v_Heads.ptr[10*i+n]!=' ') ++n;
+        assert(v_keyword(v_Heads,10*i,10*i+n)==i);
+    }
+    Slice_u32 actions={(u32[3381]){0},3381}, columns={(u32[72]){0},72};
+    v_predict(actions,columns);
     for (unsigned state=0; state<69; ++state) for (unsigned k=0; k<72; ++k) {
         uint16_t expected;
-        assert(fread(&expected,2,1,stdin)==1 && v_transition(state,k)==expected);
+        assert(fread(&expected,2,1,stdin)==1 && v_transition(actions,columns,state,k)==expected);
     }
     assert(fgetc(stdin)==EOF);
     v_Arena a={0}; v_Span span={0}; v_Pool pool={0};
