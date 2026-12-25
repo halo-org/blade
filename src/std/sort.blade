@@ -4,7 +4,7 @@
 
   (fn swap (params (a (mut-slice u32)) (i u64) (j u64)) unit
     (uses (write a))
-    (bounds (stack 32) (steps 24))
+    (bounds (stack 40) (steps 24))
     (spec
       (requires (< i (len a)) (< j (len a)))
       (ensures
@@ -20,73 +20,106 @@
       (put a j saved)
       (return unit)))
 
-  (fn sort_range (params (a (mut-slice u32)) (start u64) (end u64)) unit
+  (struct Range (layout 16 8)
+    (lo u64 0)
+    (hi u64 8))
+
+  (fn split-range (params (a (mut-slice u32)) (lo u64) (hi u64)) Range
     (uses (write a))
-    (bounds (stack 4096) (steps 67108864))
+    (bounds (stack 168) (steps 131072))
     (spec
-      (requires (<= start end) (<= end (len a)) (<= (len a) 1024))
-      (ensures (sorted_range a start end) (range_permutation (old a) a start end)))
+      (requires (< lo hi) (<= hi (len a)) (<= (len a) 1024))
+      (ensures
+        (< result.lo result.hi)
+        (three_way a lo result.lo result.hi hi)
+        (range_permutation (old a) a lo hi)))
     (proof
-      (decreases (- end start))
-      (by partition_three_way)
-      (by recurse_smaller_half))
+      (by partition_three_way))
 
     (body
-      (var lo u64 start)
-      (var hi u64 end)
-      (while (> (- hi lo) 1)
-        (invariant (sort_window (old a) a start lo hi end))
-        (decreases (- hi lo))
+      (let pivot (at a (+ lo (/ (- hi lo) 2))))
+      (var left u64 lo)
+      (var scan u64 lo)
+      (var right u64 hi)
+      (for step 0 1024
+        (invariant
+          (partition a lo left scan right hi pivot)
+          (== (+ step (- right scan)) (- hi lo)))
         (body
-          (let pivot (at a (+ lo (/ (- hi lo) 2))))
-          (var left u64 lo)
-          (var scan u64 lo)
-          (var right u64 hi)
-          (while (< scan right)
-            (invariant (partition a lo left scan right hi pivot))
-            (decreases (- right scan))
+          (when (== scan right)
             (body
-              (let x (at a scan))
-              (if (< x pivot)
+              (return (Range left right))))
+          (let x (at a scan))
+          (if (< x pivot)
+            (body
+              (call swap a left scan)
+              (set! left (+ left 1))
+              (set! scan (+ scan 1)))
+            (body
+              (if (> x pivot)
                 (body
-                  (call swap a left scan)
-                  (set! left (+ left 1))
-                  (set! scan (+ scan 1)))
+                  (set! right (- right 1))
+                  (call swap a scan right))
                 (body
-                  (if (> x pivot)
-                    (body
-                      (set! right (- right 1))
-                      (call swap a scan right))
-                    (body
-                      (set! scan (+ scan 1))))))))
+                  (set! scan (+ scan 1))))))))
 
-          (assert (< left right))
-          (if (< (- left lo) (- hi right))
-            (body
-              (call sort_range a lo left)
-              (set! lo right))
-            (body
-              (call sort_range a right hi)
-              (set! hi left)))))
+      (assert (== scan right))
+      (return (Range left right))))
 
-      (return unit)))
+  (meta worklist
+    "Every partition retires at least the pivot. Defer only nontrivial ranges, always processing the smaller side first. Each push at least halves the active size, so 10 slots cover 1024 elements. Budget a full partition and 128 local steps per round, even for a small range.")
 
   (fn quicksort (params (a (mut-slice u32))) unit
     (uses (write a))
-    (bounds (stack 4128) (steps 67108880))
+    (bounds (stack 512) (steps 134348800))
     (spec
       (requires (<= (len a) 1024))
       (ensures (sorted a) (permutation (old a) a) (no_index_overflow (len a))))
     (proof
-      (by sort_range))
+      (by partition_three_way)
+      (by defer_larger_half))
 
     (body
-      (call sort_range a 0 (len a))
+      (assert (<= (len a) 1024))
+      (var starts (array u64 10))
+      (var ends (array u64 10))
+      (var top u64 0)
+      (var lo u64 0)
+      (var hi u64 (len a))
+      (for step 0 1024
+        (invariant (<= top 10) (sort_windows (old a) a lo hi starts ends top step))
+        (body
+          (when (<= (- hi lo) 1)
+            (body
+              (when (== top 0)
+                (body
+                  (return unit)))
+              (set! top (- top 1))
+              (set! lo (at starts top))
+              (set! hi (at ends top))))
+          (let width (- hi lo))
+          (let equal (split-range a lo hi))
+          (assert (< equal.lo equal.hi))
+          (var later Range (Range lo equal.lo))
+          (if (< (- equal.lo lo) (- hi equal.hi))
+            (body
+              (set! later (Range equal.hi hi))
+              (set! hi equal.lo))
+            (body
+              (set! lo equal.hi)))
+          (assert (< (* 2 (- hi lo)) width))
+          (when (> (- later.hi later.lo) 1)
+            (body
+              (put starts top later.lo)
+              (put ends top later.hi)
+              (set! top (+ top 1))))))
+
+      (assert (and (== top 0) (<= (- hi lo) 1)))
       (return unit)))
 
   (fn binary_search (params (a (slice u32)) (key u32)) u64
     (uses (read a))
-    (bounds (stack 64) (steps 2048))
+    (bounds (stack 72) (steps 2048))
     (spec
       (requires (sorted a) (<= (len a) 1024))
       (ensures
@@ -103,22 +136,26 @@
     (body
       (var lo u64 0)
       (var hi u64 (len a))
-      (while (< lo hi)
+      (assert (<= hi 1024))
+      (for step 0 11
         (invariant
           (<= lo hi)
+          (<= (- hi lo) (>> (len a) step))
           (<= hi (len a))
           (all_lt a 0 lo key)
           (all_ge a hi (len a) key))
-        (decreases (- hi lo))
         (body
-          (let mid (+ lo (/ (- hi lo) 2)))
-          (assert (and (<= lo mid) (< mid hi)))
-          (if (< (at a mid) key)
+          (when (< lo hi)
             (body
-              (set! lo (+ mid 1)))
-            (body
-              (set! hi mid)))))
+              (let mid (+ lo (/ (- hi lo) 2)))
+              (assert (and (<= lo mid) (< mid hi)))
+              (if (< (at a mid) key)
+                (body
+                  (set! lo (+ mid 1)))
+                (body
+                  (set! hi mid)))))))
 
+      (assert (== lo hi))
       (when (< lo (len a))
         (body
           (when (== (at a lo) key)
