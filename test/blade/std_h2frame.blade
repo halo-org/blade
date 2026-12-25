@@ -1,0 +1,569 @@
+(module TestH2Frame
+  (export main)
+  (import H2Frame)
+
+  (fn write32 (params (p (mut-slice u8)) (i u64) (x u64)) unit
+    (uses (write p))
+    (bounds (stack 32) (heap 0) (steps 31))
+
+    (body
+      (put p i (>> x 24))
+      (put p (+ i 1) (>> x 16))
+      (put p (+ i 2) (>> x 8))
+      (put p (+ i 3) x)
+      (return unit)))
+
+  (fn raw (params (p (mut-slice u8)) (n u64) (t u8) (flags u8) (stream u64)) unit
+    (uses (write p))
+    (bounds (stack 72) (heap 0) (steps 83))
+
+    (body
+      (call write32 p 0 (+ (* n 256) t))
+      (put p 4 flags)
+      (call write32 p 5 stream)
+      (return unit)))
+
+  (fn same (params (a (slice u8)) (b (slice u8))) unit
+    (uses (read a b))
+    (bounds (stack 40) (heap 0) (steps 5395))
+
+    (body
+      (assert (== (len a) (len b)))
+      (assert (<= (len a) 256))
+      (for i 0 256
+        (body
+          (when (>= i (len a))
+            (body
+              (return unit)))
+          (assert (== (at a i) (at b i)))))
+
+      (return unit)))
+
+  (fn append
+    (params
+      (w (ref H2State))
+      (wire (mut-slice u8))
+      (i u64)
+      (t u8)
+      (f u8)
+      (s u64)
+      (p (slice u8))) u64
+    (uses (write w wire) (read p))
+    (bounds (stack 576) (heap 0) (steps 693477645))
+
+    (body
+      (let j (+ i (select (and w.first w.client) 24 0)))
+      (let n (h2-write w (window wire i (- (len wire) i)) t f s p 65535 1000))
+      (assert (== w.status H2Status.Ok))
+      (assert (== (+ i n) (+ (+ j 9) (len p))))
+      (var expected (array u8 9))
+      (call raw expected (len p) t f s)
+      (call same (window wire j 9) expected)
+      (call same (window wire (+ j 9) (len p)) p)
+      (return (+ i n))))
+
+  (fn build-wire (params (wire (mut-slice u8))) u64
+    (uses (write wire))
+    (bounds (stack 1152) (heap 0) (steps 7628265565))
+
+    (body
+      (var w H2State)
+      (call h2-init (ref w) true)
+      (var p (array u8 12))
+      (put p 1 4)
+      (call write32 p 2 65535)
+      (put p 7 5)
+      (call write32 p 8 65536)
+      (var i u64 (append (ref w) wire 0 4 0 0 p))
+      (call same (window wire 0 14) "PRI * HTTP/2.0")
+      (var magic (array u8 10))
+      (call write32 magic 0 0x0d0a0d0a)
+      (put magic 4 83)
+      (put magic 5 77)
+      (call write32 magic 6 0x0d0a0d0a)
+      (call same (window wire 14 10) magic)
+      (set! i (append (ref w) wire i 6 0 0 "abcdefgh"))
+      (put p 0 1)
+      (call write32 p 1 0)
+      (put p 5 10)
+      (call write32 p 6 0x61626300)
+      (set! i (append (ref w) wire i 1 40 1 (window p 0 10)))
+      (set! i (append (ref w) wire i 9 4 1 "cd"))
+      (call write32 p 1 0x78797a00)
+      (set! i (append (ref w) wire i 0 9 1 (window p 0 5)))
+      (assert (== w.credit 995))
+      (call write32 p 0 123)
+      (set! i (append (ref w) wire i 8 0 0 (window p 0 4)))
+      (call write32 p 0 256)
+      (set! i (append (ref w) wire i 8 0 1 (window p 0 4)))
+      (call write32 p 0 8)
+      (set! i (append (ref w) wire i 3 0 1 (window p 0 4)))
+      (set! i (append (ref w) wire i 239 204 3 "x"))
+      (call write32 p 0 0)
+      (call write32 p 4 0)
+      (set! i (append (ref w) wire i 7 0 0 (window p 0 10)))
+      (return (append (ref w) wire i 4 1 0 ""))))
+
+  (fn observe (params (r (ref H2State)) (p (slice u8)) (frame u64)) unit
+    (uses (read r p))
+    (bounds (stack 136) (heap 0) (steps 21796))
+
+    (body
+      (assert (== r.used r.length))
+      (when (== frame 0)
+        (body
+          (assert (== r.kind 4))
+          (assert (== r.length 12))
+          (assert (== (at p 7) 5))))
+      (when (== frame 1)
+        (body
+          (assert (== r.kind 6))
+          (call same (window p 0 r.length) "abcdefgh")))
+      (when (== frame 2)
+        (body
+          (assert (== r.kind 1))
+          (assert (== r.continuation 1))
+          (call same (window p r.start r.count) "abc")))
+      (when (== frame 3)
+        (body
+          (assert (== r.kind 9))
+          (assert (== r.continuation 0))
+          (call same (window p 0 r.length) "cd")))
+      (when (== frame 4)
+        (body
+          (assert (== r.kind 0))
+          (assert (== r.stream 1))
+          (assert (== r.flags 9))
+          (assert (== r.connection 65530))
+          (assert (== r.credit 995))
+          (call same (window p r.start r.count) "xyz")))
+      (when (== frame 5)
+        (body
+          (assert (== r.kind 8))
+          (assert (== r.connection 65658))
+          (assert (== r.credit 1000))))
+      (when (== frame 6)
+        (body
+          (assert (== r.kind 8))
+          (assert (== r.connection 65535))
+          (assert (== r.credit 1256))))
+      (when (== frame 7)
+        (body
+          (assert (== r.kind 3))
+          (assert (== r.code 8))))
+      (when (== frame 8)
+        (body
+          (assert (== r.kind 239))
+          (assert (== r.flags 204))
+          (assert (== r.stream 3))))
+      (when (== frame 9)
+        (body
+          (assert (== r.kind 7))
+          (assert (== r.last 0))
+          (assert (== r.code 0))
+          (assert (== r.length 10))))
+      (when (== frame 10)
+        (body
+          (assert (== r.kind 4))
+          (assert (== r.flags 1))
+          (assert (== r.length 0))))
+      (return unit)))
+
+  (meta schedule
+    "Split at every wire position with an empty read at the boundary. Use seed one for single bytes, larger seeds for deterministic irregular chunks. A chunk can cross frame boundaries.")
+
+  (fn schedule (params (wire (slice u8)) (split u64) (seed u64)) unit
+    (uses (read wire))
+    (bounds (stack 712) (heap 0) (steps 382799722323))
+
+    (body
+      (var r H2State)
+      (call h2-init (ref r) true)
+      (var p (array u8 13))
+      (put p 12 0xa5)
+      (var frame u64 0)
+      (var pos u64 0)
+      (var end u64 split)
+      (var x u64 seed)
+      (for i 0 184
+        (body
+          (when (== pos end)
+            (body
+              (assert (== (h2-read (ref r) "" (window p 0 12)) 0))
+              (when (== pos (len wire))
+                (body
+                  (assert (== frame 11))
+                  (assert (== (h2-end (ref r)) H2Status.Ok))
+                  (return unit)))
+              (set! end (len wire))
+              (when (== seed 1)
+                (body
+                  (set! end (+ pos 1))))
+              (when (> seed 1)
+                (body
+                  (set! x (^ x (<< x 13)))
+                  (set! x (^ x (>> x 7)))
+                  (set! x (^ x (<< x 17)))
+                  (let limit (+ pos (+ 1 (% x 37))))
+                  (when (< limit end)
+                    (body
+                      (set! end limit)))))))
+          (let n (h2-read (ref r) (window wire pos (- end pos)) (window p 0 12)))
+          (assert (and (> n 0) (<= n (- end pos))))
+          (set! pos (+ pos n))
+          (when (== r.status H2Status.Credit)
+            (body
+              (assert (== (h2-read (ref r) "blocked" p) 0))
+              (assert (== (h2-credit (ref r) 65535 1000) H2Status.Ok))
+              (assert (== (h2-credit (ref r) 0 0) H2Status.Ok))))
+          (assert (== (at p 12) 0xa5))
+          (if (== r.status H2Status.More)
+            (body
+              (assert (== pos end)))
+            (body
+              (assert (== r.status H2Status.Ok))
+              (call observe (ref r) p frame)
+              (set! frame (+ frame 1))))))
+
+      (assert false)
+      (return unit)))
+
+  (fn open (params (r (ref H2State)) (w (ref H2State))) unit
+    (uses (write r w))
+    (bounds (stack 536) (heap 0) (steps 1386937144))
+
+    (body
+      (var setup (array u8 9))
+      (var empty (array u8 1))
+      (call h2-init r false)
+      (call h2-init w false)
+      (assert (== (h2-write w setup 4 0 0 "" 0 0) 9))
+      (assert (== (h2-read r setup empty) 9))
+      (assert (== r.status H2Status.Ok))
+      (return unit)))
+
+  (meta malformed
+    "Bypass the encoder for malformed wire inputs. Require the same error code and scope when attempting to serialize, with the whole destination untouched.")
+
+  (fn bad
+    (params
+      (t u8)
+      (f u8)
+      (s u64)
+      (p (slice u8))
+      (conn i64)
+      (credit i64)
+      (want H2Status)
+      (local bool)) unit
+    (uses (read p))
+    (bounds (stack 1072) (heap 0) (steps 4160816053))
+
+    (body
+      (var r H2State)
+      (var w H2State)
+      (call open (ref r) (ref w))
+      (var raw-frame (array u8 25))
+      (var out (array u8 25))
+      (var buf (array u8 16))
+      (call raw raw-frame (len p) t f s)
+      (for i 0 16
+        (body
+          (when (< i (len p))
+            (body
+              (put raw-frame (+ i 9) (at p i))))))
+
+      (let n (h2-read (ref r) (window raw-frame 0 (+ 9 (len p))) buf))
+      (assert (or (== n 9) (== n (+ 9 (len p)))))
+      (when (== r.status H2Status.Credit)
+        (body
+          (call h2-credit (ref r) conn credit)))
+      (assert (== r.status want))
+      (assert (== r.stream-error local))
+      (if local
+        (body
+          (call raw raw-frame 0 4 1 0)
+          (assert (== (h2-read (ref r) raw-frame buf) 9))
+          (assert (== r.status H2Status.Ok)))
+        (body
+          (assert (== (h2-read (ref r) raw-frame buf) 0))
+          (assert (== r.status want))))
+      (for i 0 25
+        (body
+          (put out i 0xaa)))
+
+      (assert (== (h2-write (ref w) out t f s p conn credit) 0))
+      (assert (== w.status want))
+      (assert (== w.stream-error local))
+      (for i 0 25
+        (body
+          (assert (== (at out i) 0xaa))))
+
+      (return unit)))
+
+  (fn errors (params) unit
+    (bounds (stack 1432) (heap 0) (steps 149789378521))
+
+    (body
+      (call bad 0 0 0 "data" 5 5 H2Status.Protocol false)
+      (call bad 1 4 0 "" 0 0 H2Status.Protocol false)
+      (call bad 2 0 0 "12345" 0 0 H2Status.Protocol false)
+      (call bad 3 0 0 "code" 0 0 H2Status.Protocol false)
+      (call bad 4 0 1 "" 0 0 H2Status.Protocol false)
+      (call bad 5 4 0 "abcd" 0 0 H2Status.Protocol false)
+      (call bad 6 0 3 "abcdefgh" 0 0 H2Status.Protocol false)
+      (call bad 7 0 1 "12345678" 0 0 H2Status.Protocol false)
+      (call bad 9 4 1 "" 0 0 H2Status.Protocol false)
+      (call bad 0 8 1 "" 0 0 H2Status.FrameSize false)
+      (call bad 1 32 3 "1234" 0 0 H2Status.FrameSize false)
+      (call bad 1 40 1 "12345" 0 0 H2Status.FrameSize false)
+      (call bad 2 0 1 "1234" 0 0 H2Status.FrameSize true)
+      (call bad 3 0 1 "short" 0 0 H2Status.FrameSize false)
+      (call bad 4 0 0 "12345" 0 0 H2Status.FrameSize false)
+      (call bad 4 1 0 "123456" 0 0 H2Status.FrameSize false)
+      (call bad 5 4 1 "123" 0 0 H2Status.FrameSize false)
+      (call bad 6 1 0 "1234567" 0 0 H2Status.FrameSize false)
+      (call bad 6 0 0 "123456789" 0 0 H2Status.FrameSize false)
+      (call bad 7 0 0 "1234567" 0 0 H2Status.FrameSize false)
+      (call bad 8 0 0 "" 0 0 H2Status.FrameSize false)
+      (call bad 8 0 1 "abc" 0 0 H2Status.FrameSize false)
+      (call bad 0 8 3 "bad" 10 10 H2Status.Protocol false)
+      (call bad 1 40 3 "badpad" 0 0 H2Status.Protocol false)
+      (call bad 0 0 1 "abc" 2 3 H2Status.FlowControl false)
+      (call bad 0 0 1 "abc" 3 2 H2Status.FlowControl true)
+      (var b (array u8 4))
+      (call bad 8 0 0 b 0 0 H2Status.Protocol false)
+      (call write32 b 0 0x80000000)
+      (call bad 8 0 1 b 0 0 H2Status.Protocol true)
+      (call write32 b 0 1)
+      (call bad 8 0 0 b 0x7fffffff 0 H2Status.FlowControl false)
+      (call bad 5 4 1 b 0 0 H2Status.Protocol false)
+      (call write32 b 0 0x7fffffff)
+      (call bad 8 0 1 b 0 1 H2Status.FlowControl true)
+      (var cfg (array u8 12))
+      (put cfg 1 255)
+      (put cfg 7 2)
+      (put cfg 11 1)
+      (call bad 4 0 0 cfg 0 0 H2Status.Protocol false)
+      (put cfg 11 2)
+      (call bad 4 0 0 cfg 0 0 H2Status.Protocol false)
+      (put cfg 7 4)
+      (call write32 cfg 8 0x80000000)
+      (call bad 4 0 0 cfg 0 0 H2Status.FlowControl false)
+      (put cfg 7 5)
+      (call write32 cfg 8 16383)
+      (call bad 4 0 0 cfg 0 0 H2Status.Protocol false)
+      (call write32 cfg 8 16777216)
+      (call bad 4 0 0 cfg 0 0 H2Status.Protocol false)
+      (return unit)))
+
+  (fn prefaces (params (wire (mut-slice u8))) unit
+    (uses (write wire))
+    (bounds (stack 888) (heap 0) (steps 22191037923))
+
+    (body
+      (var r H2State)
+      (var p (array u8 16))
+      (for i 0 24
+        (body
+          (call h2-init (ref r) true)
+          (let c (at wire i))
+          (put wire i (^ c 1))
+          (assert (== (h2-read (ref r) wire p) (+ i 1)))
+          (assert (== r.status H2Status.Protocol))
+          (put wire i c)))
+
+      (call h2-init (ref r) true)
+      (assert (== (h2-read (ref r) (window wire 0 24) p) 24))
+      (assert (== (h2-end (ref r)) H2Status.Protocol))
+      (assert (== (h2-read (ref r) (window wire 45 17) p) 9))
+      (assert (== r.status H2Status.Protocol))
+      (call h2-init (ref r) false)
+      (assert (== (h2-read (ref r) (window wire 174 9) p) 9))
+      (assert (== r.status H2Status.Protocol))
+      (call h2-init (ref r) true)
+      (assert (== (h2-write (ref r) p 6 0 0 "abcdefgh" 1 1) 0))
+      (assert (== r.status H2Status.Protocol))
+      (assert (== (h2-write (ref r) p 4 0 0 "" 1 1) 0))
+      (assert (== r.status H2Status.Space))
+      (var setup (array u8 39))
+      (var enable (array u8 6))
+      (put enable 1 2)
+      (put enable 5 1)
+      (assert (== (h2-write (ref r) setup 4 0 0 enable 1 1) 39))
+      (assert (== (h2-write (ref r) p 5 4 1 "abcd" 1 1) 0))
+      (assert (== r.status H2Status.Protocol))
+      (call h2-init (ref r) true)
+      (assert (== (h2-read (ref r) setup p) 39))
+      (assert (== r.status H2Status.Ok))
+      (return unit)))
+
+  (fn sizes (params) unit
+    (bounds (stack 197792) (heap 0) (steps 10402037878))
+
+    (body
+      (var r H2State)
+      (var w H2State)
+      (call open (ref r) (ref w))
+      (var p (array u8 65526))
+      (var wire (array u8 65536))
+      (var out (array u8 65536))
+      (put p 65525 89)
+      (put wire 65535 90)
+      (put out 65526 91)
+      (assert (not (h2-limit (ref r) 16383)))
+      (assert (not (h2-limit (ref r) 16777216)))
+      (assert (== r.limit 16384))
+      (call raw wire 16385 0 0 1)
+      (assert (== (h2-read (ref r) wire out) 9))
+      (assert (== r.status H2Status.FrameSize))
+      (assert (== (h2-write (ref w) wire 0 0 1 p 65526 65526) 0))
+      (assert (== w.status H2Status.FrameSize))
+      (call open (ref r) (ref w))
+      (assert (h2-limit (ref w) 65526))
+      (assert (h2-limit (ref r) 16777215))
+      (assert (== (h2-write (ref w) wire 0 255 0x80000000 p 65526 65526) 0))
+      (assert (== w.status H2Status.Protocol))
+      (assert (== (h2-write (ref w) wire 0 247 0x7fffffff p 65526 65526) 65535))
+      (assert (== (at wire 0) 0))
+      (assert (== (at wire 1) 255))
+      (assert (== (at wire 2) 246))
+      (assert (== (at wire 4) 1))
+      (assert (== (at wire 5) 127))
+      (assert (== (at wire 65535) 90))
+      (put wire 5 255)
+      (assert (== (h2-read (ref r) wire (window out 0 0)) 9))
+      (assert (== r.status H2Status.Space))
+      (assert (== r.length 65526))
+      (assert (== r.stream 0x7fffffff))
+      (assert (== (h2-read (ref r) (window wire 9 60001) out) 60001))
+      (assert (== r.status H2Status.More))
+      (assert (== (h2-end (ref r)) H2Status.Protocol))
+      (assert (== (h2-read (ref r) (window wire 60010 5525) (window out 0 65525)) 0))
+      (assert (== r.status H2Status.Space))
+      (assert (== (h2-read (ref r) (window wire 60010 5526) out) 5525))
+      (assert (== r.status H2Status.Credit))
+      (assert (== (h2-credit (ref r) 65526 65526) H2Status.Ok))
+      (assert (== r.connection 0))
+      (assert (== r.credit 0))
+      (assert (== (at out 65525) 89))
+      (assert (== (at out 65526) 91))
+      (call raw wire 65536 0 0 1)
+      (assert (== (h2-read (ref r) (window wire 0 9) out) 9))
+      (assert (== r.length 65536))
+      (assert (== (h2-read (ref r) wire out) 65536))
+      (assert (== (h2-credit (ref r) 65536 65536) H2Status.Ok))
+      (assert (== (at out 65535) 90))
+      (call raw wire 16777215 0 0 1)
+      (assert (== (h2-read (ref r) wire out) 9))
+      (assert (== r.status H2Status.Space))
+      (assert (== r.length 16777215))
+      (return unit)))
+
+  (fn sequence (params) unit
+    (bounds (stack 1264) (heap 0) (steps 13175900629))
+
+    (body
+      (var r H2State)
+      (var w H2State)
+      (call open (ref r) (ref w))
+      (var b (array u8 24))
+      (var p (array u8 10))
+      (var out (array u8 10))
+      (assert (== (h2-write (ref w) b 1 0 1 "a" 0 0) 10))
+      (assert (== (h2-read (ref r) b out) 10))
+      (assert (== (h2-end (ref r)) H2Status.Protocol))
+      (assert (== (h2-write (ref w) b 9 4 3 "b" 0 0) 0))
+      (assert (== w.status H2Status.Protocol))
+      (assert (== (h2-write (ref w) b 6 1 0 "abcdefgh" 0 0) 0))
+      (assert (== w.status H2Status.Protocol))
+      (assert (== (h2-write (ref w) b 9 4 1 "c" 0 0) 10))
+      (put b 8 3)
+      (assert (== (h2-read (ref r) b out) 9))
+      (assert (== r.status H2Status.Protocol))
+      (call open (ref r) (ref w))
+      (call write32 p 0 2)
+      (assert (== (h2-write (ref w) b 5 0 1 (window p 0 4) 0 0) 13))
+      (assert (== (h2-read (ref r) b out) 13))
+      (assert (== r.value 2))
+      (assert (== r.continuation 1))
+      (call raw b 0 255 0 0)
+      (assert (== (h2-read (ref r) b out) 9))
+      (assert (== r.status H2Status.Protocol))
+      (call open (ref r) (ref w))
+      (call write32 p 0 3)
+      (call write32 p 4 11)
+      (assert (== (h2-write (ref w) b 7 0 0 p 0 0) 19))
+      (put b 9 128)
+      (assert (== (h2-read (ref r) b out) 19))
+      (assert (== r.last 3))
+      (assert (== r.code 11))
+      (put b 12 5)
+      (put p 3 5)
+      (assert (== (h2-read (ref r) b out) 19))
+      (assert (== r.status H2Status.Protocol))
+      (assert (== (h2-write (ref w) b 7 0 0 p 0 0) 0))
+      (assert (== w.status H2Status.Protocol))
+      (return unit)))
+
+  (fn windows (params) unit
+    (bounds (stack 1136) (heap 0) (steps 7628152799))
+
+    (body
+      (var r H2State)
+      (var w H2State)
+      (call open (ref r) (ref w))
+      (var b (array u8 15))
+      (var p (array u8 4))
+      (var out (array u8 4))
+      (call write32 p 0 0xffffffff)
+      (assert (== (h2-write (ref w) b 8 0 0 p 0 0) 13))
+      (assert (== (at b 9) 127))
+      (put b 9 255)
+      (assert (== (h2-read (ref r) b out) 13))
+      (assert (== r.value 0x7fffffff))
+      (assert (== (h2-credit (ref r) 0 0) H2Status.Ok))
+      (assert (== r.connection 0x7fffffff))
+      (let neg (i64 0xfffffffffffffffd))
+      (call write32 p 0 2)
+      (assert (== (h2-write (ref w) b 8 0 5 p 1 neg) 13))
+      (assert (== (h2-read (ref r) b out) 13))
+      (assert (== (h2-credit (ref r) 1 neg) H2Status.Ok))
+      (assert (== r.credit (i64 0xffffffffffffffff)))
+      (assert (== (h2-write (ref w) b 0 1 5 "" 0 neg) 9))
+      (assert (== (h2-read (ref r) b out) 9))
+      (assert (== (h2-credit (ref r) 0 neg) H2Status.Ok))
+      (assert (== r.credit neg))
+      (put p 0 1)
+      (put p 3 1)
+      (assert (== (h2-write (ref w) b 0 8 5 p 9 9) 0))
+      (assert (== w.status H2Status.Protocol))
+      (put p 3 0)
+      (assert (== (h2-write (ref w) b 0 8 5 p 9 9) 13))
+      (assert (== (h2-read (ref r) b out) 13))
+      (assert (== (h2-credit (ref r) 9 3) H2Status.FlowControl))
+      (assert r.stream-error)
+      (assert (== r.connection 5))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 198088) (heap 0) (steps 169025492322202))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (var wire (array u8 183))
+      (assert (== (build-wire wire) 183))
+      (for i 0 184
+        (body
+          (call schedule wire i 0)))
+
+      (for seed 1 258
+        (body
+          (call schedule wire 0 seed)))
+
+      (call prefaces wire)
+      (call errors)
+      (call sizes)
+      (call sequence)
+      (call windows)
+      (return 0))))
