@@ -77,7 +77,7 @@ check_rel8() (
 check_rel8
 
 trace() {
-    name=$1 image=$2 input=$3 expected=$4 peak=$5 count=0
+    name=$1 image=$2 input=$3 expected=$4 peak=$5 count=${6:-0}
     "$image" <"$input" >"$d/native"
     cmp "$d/native" "$expected"
     set --
@@ -116,6 +116,21 @@ chmod +x "$d/guest"
 answer=$(printf '10\n' | "$d/guest")
 [ "$answer" = 'fib(10) = 55 (0x37)' ]
 trace asm_lisp "$bin/asm0" lisp/lisp0.asm "$bin/lisp0" 48
+
+# Replay the assembler over the independent 39-mnemonic, backward-call and
+# boundary encodings. A common native/guest encoding error must fail cmp too.
+"$bin/blade_rel" --mode=release test/blade/seed_check.blade -o "$d/gen"
+for pair in aA bB cC; do
+    "$d/gen" "${pair%?}" >"$d/vector"
+    "$d/gen" "${pair#?}" >"$d/expected"
+    trace "asm_$pair" "$bin/asm0" "$d/vector" "$d/expected" 48
+done
+# C executes both signed rel8 endpoints and a rel32 call. A displacement
+# off by one into the NOP padding may still exit zero, but not in ten steps.
+cp "$d/guest" "$d/limits"
+chmod +x "$d/limits"
+: >"$d/empty"
+trace branch_limits "$d/limits" "$d/empty" "$d/empty" 520 10
 
 # Replay the digit loop through its final byte without a delimiter. Compare
 # its payload independently, including both limits and a mixed-case literal.

@@ -71,8 +71,16 @@ native 96 a
 native 93 a b
 assemble b B
 native 42
+assemble c C
+native 0
 reject "$d/asm0" '' 'nop' 'ret0' 'MOV rax,1' 'push r16' 'pop RAX' 'mov r8z,rdx' \
     'mov rax,r00' 'inc rspx' 'lea rax,undefined' ':L ret :L' 'jmp missing' \
     'mov rax,[rsp-2147483649]' 'shr rdx,64' 'db 256' 'dq 0x' 'dd 0x_' 'db .' 'dq 0xG'
-printf 'seed_checks=%d hex0_checks=%d asm0_checks=%d mnemonics=39 native_runs=4\n' \
+# An error after a valid instruction must still publish no ELF prefix.
+reject "$d/asm0" 'ret mov rax,-9223372036854775809' 'ret mov rbx,18446744073709551616' \
+    'ret movb rax,[rsp+2147483648]' 'ret movb [r8-2147483649],rsi' \
+    'ret test rax,0xffffffff' 'ret or r10,2147483648' 'ret sub r14,-2147483649' \
+    'ret shl r13,64' 'ret shr r14,-1' 'ret sar r15,0x40' 'ret db -1' 'ret dd -1' \
+    'ret dq +1' 'ret jmp :' 'ret call ;missing' 'ret dq 0x10000000000000000'
+printf 'seed_checks=%d hex0_checks=%d asm0_checks=%d mnemonics=39 native_runs=5\n' \
     "$checks" "$hex" "$((checks - hex))"
