@@ -35,6 +35,7 @@ for mode in dev release; do
         contains '\0110\0017\0243\0376' test
         contains '\0017\0224\0300\0010\0302' test
         contains '\0205\0322\0110\0017\0105\0301' test
+        contains '\0017\0266\0201' test
         contains '\0200\0074\0010\0056' test
         contains '\0153\0311\0171' test
         contains '\0017\0266\0074\0010\0201\0357\0101' test
@@ -64,7 +65,7 @@ for mode in dev release; do
     # Prefix and cursor controls use argc 20 onward (including argv[0]).
     set --
     while [ "$#" -lt 19 ]; do set -- "$@" x; done
-    while [ "$#" -lt 31 ]; do
+    while [ "$#" -lt 32 ]; do
         status=0
         "$d/test" "$@" || status=$?
         if [ "$status" -ne 255 ]; then
