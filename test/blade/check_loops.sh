@@ -66,7 +66,7 @@ for mode in dev release; do
     # Prefix and cursor controls use argc 20 onward (including argv[0]).
     set --
     while [ "$#" -lt 19 ]; do set -- "$@" x; done
-    while [ "$#" -lt 34 ]; do
+    while [ "$#" -lt 35 ]; do
         status=0
         "$d/test" "$@" || status=$?
         if [ "$status" -ne 255 ]; then
