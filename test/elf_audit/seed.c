@@ -1,0 +1,146 @@
+#include "decode.h"
+
+/* Two pinned, public-input seed contracts. The exact bytes authorize
+   stack-neutral scalar summaries, non-aliasing output stores, and the
+   Linux syscall ABI. They do not supply a stack bound. Compute it over
+   the finite graph of (PC, stack depth, live return frames), following
+   both branch successors. Native tests witness the maximum of each graph. */
+static int pinned(Digest digest, const char *hex) {
+    const char *digits = "0123456789abcdef";
+    for (unsigned i = 0; i < 32; ++i) {
+        uint8_t b = digest.bytes[i];
+        if (digits[b>>4] != hex[2*i] || digits[b&15] != hex[2*i+1]) return 0;
+    }
+    return 1;
+}
+
+/* Only for the pinned public seeds. Mark these additional instruction
+   summaries as AXIOM_SEED, never as instructions checked by the CT pass. */
+static unsigned neutral(const uint8_t *p, size_t n) {
+    Cursor c = {p,n > 15 ? 15 : (unsigned)n,0,0};
+    unsigned b = take(&c,1);
+    if ((b & 0xf0) == 0x40) { c.rex = b; b = take(&c,1); }
+    int field;
+    switch (b) {
+    case 0x91: case 0x93: case 0xa6: case 0xaa: case 0xab: case 0xac: break;
+    case 0x04: case 0x0c: case 0x24: case 0x2c: case 0x3c:
+    case 0xb0: case 0xb3: case 0xb5: case 0xb6: case 0xb7: take(&c,1); break;
+    case 0x66:
+        b = take(&c,2);
+        if (b != 0x3e81 && b != 0x07c7) return 0;
+        take(&c,2);
+        break;
+    case 0xf3:
+        b = take(&c,1);
+        if (b != 0xa4 && b != 0xa6) return 0;
+        break;
+    case 0x0f:
+        if (take(&c,1) != 0xbe) return 0;
+        modrm(&c,&field);
+        break;
+    case 0x08: case 0x63: case 0x84: case 0x8a: case 0xd0: case 0xd3:
+    case 0xf7: modrm(&c,&field); break;
+    case 0xf6: case 0x6b: case 0x80: case 0xc0: case 0xc1:
+        modrm(&c,&field);
+        take(&c,1);
+        break;
+    default: return 0;
+    }
+    return c.n <= c.left ? c.n : 0;
+}
+
+enum { MAX_STATES=4096, MAX_SEED=2048, MAX_NEST=12 };
+typedef struct { uint16_t ret, floor; } Return;
+typedef struct {
+    uint16_t pc, depth, level, link;
+    Return frame[MAX_NEST];
+} Node;
+static Node queue[MAX_STATES];
+static uint16_t head[MAX_SEED];
+
+static int enqueue(Node s, uint64_t pc, size_t len, unsigned *count) {
+    if (pc >= len || s.depth > 32768) return 0;
+    for (unsigned j = head[pc]; j; j = queue[j].link) {
+        const Node *t = &queue[j];
+        if (s.depth == t->depth && s.level == t->level &&
+            !memcmp(s.frame,t->frame,s.level*sizeof(Return))) return 1;
+    }
+    if (*count == MAX_STATES-1) return 0;
+    s.pc = (uint16_t)pc;
+    s.link = head[pc];
+    head[pc] = ++*count;
+    queue[*count] = s;
+    return 1;
+}
+
+static int graph(Image *img, Proof *out) {
+    const uint8_t *p = img->data;
+    size_t n = img->length;
+    uint64_t start = img->entry - img->rx[0].va;
+    unsigned count = 0;
+    memset(head,0,sizeof head);
+    if (n > MAX_SEED || !enqueue((Node){0},start,n,&count)) return 0;
+    for (unsigned j = 1; j <= count; ++j) {
+        Node s = queue[j];
+        uint64_t pc = s.pc;
+        out->error_pc = img->rx[0].va + pc;
+        if (s.depth > out->peak) out->peak = s.depth;
+        ++out->instructions;
+        /* xor edx,edx; mov dh,imm8; sub rsp,rdx */
+        if (pc == start && n-pc >= 7 && le(p+pc,3) == 0xb6d231 &&
+            le(p+pc+4,3) == 0xd42948) {
+            s.depth = (unsigned)p[pc+3] << 8;
+            memset(img->mark+pc,VERIFIED,7);
+            if (!enqueue(s,pc+7,n,&count)) return 0;
+            continue;
+        }
+        Ins i = decode(p+pc,n-pc);
+        int trusted = i.op == BAD || i.op == SYSCALL ||
+                      (i.d.r == MEMORY && i.op != TEST && i.op != CMP);
+        if (i.op == BAD) i.len = neutral(p+pc,n-pc);
+        if (!i.len) return 0;
+        memset(img->mark+pc,trusted ? AXIOM_SEED : VERIFIED,i.len);
+        uint64_t next = pc+i.len;
+        unsigned floor = s.level ? s.frame[s.level-1].floor : 0;
+        switch (i.op) {
+        case PUSH: s.depth += 8; break;
+        case POP:
+            if (s.depth <= floor || i.d.r == SP) return 0;
+            s.depth -= 8;
+            break;
+        case CALL:
+            if (s.level == MAX_NEST || i.d.r != IMMEDIATE) return 0;
+            s.depth += 8;
+            s.frame[s.level++] = (Return){next,s.depth};
+            next += i.d.val;
+            break;
+        case RET:
+            if (!s.level || s.depth != floor) return 0;
+            next = s.frame[--s.level].ret;
+            s.depth -= 8;
+            break;
+        case JMP: case JCC:
+            if (i.d.r != IMMEDIATE) return 0;
+            if (i.op == JCC && !enqueue(s,next,n,&count)) return 0;
+            next += i.d.val;
+            break;
+        case SYSCALL:
+            if (pc >= 3 && le(p+pc-3,3) == 0x583c6a) { ++out->paths; continue; }
+            break;
+        case LEAVE: return 0;
+        default: if (i.d.r == SP) return 0;
+        }
+        if (!enqueue(s,next,n,&count)) return 0;
+    }
+    return out->paths > 0;
+}
+
+int seed_proof(Image *img, Proof *out) {
+    /* seed/hex0.hex at 926caab, seed/asm0.hex at d714530. No other
+       image can opt into these axioms via the command line or manifest. */
+    if (!pinned(img->hash,"3232009a92b88c7230a9ddcf86839f2c4c9e6fafb5c483ccdb4694740d027628") &&
+        !pinned(img->hash,"3a25206add66576873b5a1b40ec4dd6a0b40f6befb1741da5db4af64f727acc0")) return 0;
+    if (!graph(img,out)) out->error = UNSUPPORTED;
+    else out->error_pc = 0;
+    return 1;
+}
