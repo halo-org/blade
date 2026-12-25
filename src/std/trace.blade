@@ -1,0 +1,317 @@
+(module Trace
+  (export TraceRing TraceEvent trace-init trace-record trace-decode trace-pop
+    trace-digest)
+  (import)
+
+  (meta ownership
+    "Keep 64..65535 bytes of exclusive storage alive for the ring. Use a single owner. Do not edit the fields, copy the ring or overlap the output with its storage.")
+
+  (meta format
+    "Version 1 has a 32-byte little-endian header: FNV-1a-64 of the rest of the frame, sequence u64, virtual time u64, actor ID u32, kind u16, payload length u8, version u8. Exactly 0..32 payload bytes follow. Checksums detect accidental corruption, not malicious modification.")
+
+  (meta sequence
+    "Sequence numbers start at zero and advance only on successful records. A full ring either rejects the newest event or discards the fewest oldest frames that make room. Never wrap sequence numbers. The caller supplies virtual time.")
+
+  (meta reading
+    "Decode one exact frame or pop the oldest. Pop fails for an empty ring or an invalid front frame. On success the unused payload suffix is zero. The digest covers queued bytes in FIFO order, independent of capacity and stale storage.")
+
+  (struct TraceRing (layout 56 8)
+    (inv
+      (>= (len self.buf) 64)
+      (<= (len self.buf) 65535)
+      (< self.head (len self.buf))
+      (<= self.used (len self.buf))
+      (<= self.first self.next))
+    (buf (mut-slice u8) 0)
+    (head u64 16)
+    (used u64 24)
+    (first u64 32)
+    (next u64 40)
+    (overwrite bool 48))
+
+  (struct TraceEvent (layout 56 8)
+    (inv (<= self.size 32))
+    (seq u64 0)
+    (virtual-time u64 8)
+    (actor-id u32 16)
+    (kind u16 20)
+    (size u8 22)
+    (payload (array u8 32) 24))
+
+  (fn trace-init (params (buf (mut-slice u8)) (overwrite bool)) TraceRing
+    (uses (read buf))
+    (bounds (stack 80) (heap 0) (steps 19))
+    (spec
+      (ensures (== result (TraceRing buf 0 0 0 0 overwrite))))
+
+    (body
+      (assert (>= (len buf) 64))
+      (assert (<= (len buf) 65535))
+      (return (TraceRing buf 0 0 0 0 overwrite))))
+
+  (fn advance (params (index u64) (n u64) (capacity u64)) u64
+    (bounds (stack 24) (heap 0) (steps 17))
+
+    (body
+      (let end (+ index n))
+      (when (>= end capacity)
+        (body
+          (return (- end capacity))))
+      (return end)))
+
+  (fn transfer
+    (params (dst (mut-slice u8)) (to u64) (src (slice u8)) (from u64) (n u64)) unit
+    (uses (read src) (write dst))
+    (bounds (stack 80) (heap 0) (steps 4232))
+
+    (body
+      (for i 0 64
+        (body
+          (when (== i n)
+            (body
+              (return unit)))
+          (put dst to (at src from))
+          (set! to (advance to 1 (len dst)))
+          (set! from (advance from 1 (len src)))))
+
+      (return unit)))
+
+  (meta hashing
+    "Use a separate 64-byte ceiling for frame checksums. Recording one event need not budget a scan of the entire ring.")
+
+  (const Basis u64 0xcbf29ce484222325)
+
+  (fn mix (params (h u64) (b u8)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (body
+      (return (* (^ h b) 0x100000001b3))))
+
+  (fn frame-checksum (params (wire (slice u8)) (size u64)) u64
+    (uses (read wire))
+    (bounds (stack 80) (heap 0) (steps 1468))
+
+    (body
+      (var h u64 Basis)
+      (for i 8 64
+        (body
+          (when (== i size)
+            (body
+              (return h)))
+          (set! h (mix h (at wire i)))))
+
+      (return h)))
+
+  (fn trace-digest (params (r (ref TraceRing))) u64
+    (uses (read r))
+    (bounds (stack 96) (heap 0) (steps 3276766))
+    (spec
+      (ensures (== result (fnv1a64 (queued-bytes r)))))
+
+    (body
+      (var h u64 Basis)
+      (var pos u64 r.head)
+      (for i 0 65535
+        (body
+          (when (== i r.used)
+            (body
+              (return h)))
+          (set! h (mix h (at r.buf pos)))
+          (set! pos (advance pos 1 (len r.buf)))))
+
+      (return h)))
+
+  (fn store (params (buf (mut-slice u8)) (pos u64) (n u64) (x u64)) unit
+    (uses (write buf))
+    (bounds (stack 48) (heap 0) (steps 168))
+
+    (body
+      (for i 0 8
+        (body
+          (when (< i n)
+            (body
+              (put buf (+ pos i) (>> x (* i 8)))))))
+
+      (return unit)))
+
+  (fn load (params (buf (slice u8)) (pos u64) (n u64)) u64
+    (uses (read buf))
+    (bounds (stack 64) (heap 0) (steps 204))
+
+    (body
+      (var x u64 0)
+      (for i 0 8
+        (body
+          (when (< i n)
+            (body
+              (set! x (| x (<< (u64 (at buf (+ pos i))) (* i 8))))))))
+
+      (return x)))
+
+  (fn valid (params (wire (slice u8))) bool
+    (uses (read wire))
+    (bounds (stack 128) (heap 0) (steps 1928))
+
+    (body
+      (let n (len wire))
+      (when (or (< n 32) (> n 64))
+        (body
+          (return false)))
+      (when (or (!= (at wire 31) 1) (!= (at wire 30) (- n 32)))
+        (body
+          (return false)))
+      (when (== (load wire 8 8) 0xffffffffffffffff)
+        (body
+          (return false)))
+      (return (== (load wire 0 8) (frame-checksum wire n)))))
+
+  (fn unpack (params (wire (slice u8)) (out (ref TraceEvent))) unit
+    (uses (read wire) (write out))
+    (bounds (stack 136) (heap 0) (steps 1598))
+
+    (body
+      (set! out.seq (load wire 8 8))
+      (set! out.virtual-time (load wire 16 8))
+      (set! out.actor-id (u32 (load wire 24 4)))
+      (set! out.kind (u16 (load wire 28 2)))
+      (let size (at wire 30))
+      (assert (<= size 32))
+      (set! out.size size)
+      (for i 0 32
+        (body
+          (if (< i size)
+            (body
+              (put out.payload i (at wire (+ 32 i))))
+            (body
+              (put out.payload i 0)))))
+
+      (return unit)))
+
+  (fn trace-decode (params (wire (slice u8)) (out (ref TraceEvent))) bool
+    (uses (read wire) (write out))
+    (bounds (stack 168) (heap 0) (steps 3540))
+    (spec
+      (requires (disjoint wire out))
+      (ensures
+        (== result (valid-trace-frame wire))
+        (implies (not result) (unchanged out))))
+
+    (body
+      (when (not (valid wire))
+        (body
+          (return false)))
+      (call unpack wire out)
+      (return true)))
+
+  (fn front
+    (params (r (ref TraceRing)) (head u64) (used u64) (seq u64) (wire (mut-slice u8)))
+    u64
+    (uses (read r) (write wire))
+    (bounds (stack 176) (heap 0) (steps 6455))
+
+    (body
+      (when (or (< used 32) (>= seq r.next))
+        (body
+          (return 0)))
+      (let n (+ 32 (u64 (at r.buf (advance head 30 (len r.buf))))))
+      (when (or (> n 64) (> n used))
+        (body
+          (return 0)))
+      (when (!= (== used n) (== (+ seq 1) r.next))
+        (body
+          (return 0)))
+      (call transfer wire 0 r.buf head n)
+      (when (or (!= (load wire 8 8) seq) (not (valid (window wire 0 n))))
+        (body
+          (return 0)))
+      (return n)))
+
+  (fn commit (params (r (ref TraceRing)) (head u64) (used u64) (first u64)) unit
+    (uses (write r))
+    (bounds (stack 24) (heap 0) (steps 26))
+
+    (body
+      (assert (< head (len r.buf)))
+      (set! r.head head)
+      (assert (<= used (len r.buf)))
+      (set! r.used used)
+      (assert (<= first r.next))
+      (set! r.first first)
+      (return unit)))
+
+  (fn trace-pop (params (r (ref TraceRing)) (out (ref TraceEvent))) bool
+    (uses (write r out))
+    (bounds (stack 336) (heap 0) (steps 8137))
+    (spec
+      (requires (disjoint r out))
+      (ensures
+        (implies result (consumed-oldest (old r) r out))
+        (implies (not result) (and (unchanged r) (unchanged out)))))
+
+    (body
+      (var wire (array u8 64))
+      (let n (front r r.head r.used r.first wire))
+      (when (== n 0)
+        (body
+          (return false)))
+      (call unpack wire out)
+      (call commit r (advance r.head n (len r.buf)) (- r.used n) (+ r.first 1))
+      (return true)))
+
+  (meta eviction
+    "Two minimum frames free enough space for the largest frame. Validate all victims into scratch before changing storage or indices. Failed reads and writes leave the ring unchanged.")
+
+  (fn trace-record
+    (params
+      (r (ref TraceRing))
+      (kind u16)
+      (actor-id u32)
+      (virtual-time u64)
+      (payload (slice u8))) bool
+    (uses (write r) (read payload))
+    (bounds (stack 512) (heap 0) (steps 23989))
+    (spec
+      (ensures
+        (implies result (queued-event (old r) r kind actor-id virtual-time payload))
+        (implies (not result) (unchanged r))))
+
+    (body
+      (when (or (> (len payload) 32) (== r.next 0xffffffffffffffff))
+        (body
+          (return false)))
+      (let size (+ 32 (len payload)))
+      (let cap (len r.buf))
+      (var wire (array u8 64))
+      (var head u64 r.head)
+      (var used u64 r.used)
+      (var first u64 r.first)
+      (for i 0 2
+        (body
+          (when (> size (- cap used))
+            (body
+              (when (not r.overwrite)
+                (body
+                  (return false)))
+              (let n (front r head used first wire))
+              (when (== n 0)
+                (body
+                  (return false)))
+              (set! head (advance head n cap))
+              (set! used (- used n))
+              (set! first (+ first 1))))))
+
+      (assert (<= size (- cap used)))
+      (call store wire 8 8 r.next)
+      (call store wire 16 8 virtual-time)
+      (call store wire 24 4 actor-id)
+      (call store wire 28 2 kind)
+      (put wire 30 (len payload))
+      (put wire 31 1)
+      (call transfer wire 32 payload 0 (len payload))
+      (call store wire 0 8 (frame-checksum wire size))
+      (call transfer r.buf (advance head used cap) wire 0 size)
+      (call commit r head (+ used size) first)
+      (let next (+ r.next 1))
+      (assert (<= r.first next))
+      (set! r.next next)
+      (return true))))

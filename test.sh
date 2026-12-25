@@ -116,6 +116,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_collections.sh build
     run 'virtual clock and timers' 'timer_images timer_audits timer_controls' \
         ./test/blade/check_timer.sh build
+    run 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls' \
+        ./test/blade/check_trace.sh build
     run 'byte ring invariants' 'bytering_states bytering_audits bytering_controls' \
         ./test/blade/check_bytering.sh build
     run 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes' \
