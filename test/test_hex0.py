@@ -1,0 +1,119 @@
+"""Build the buffered seed, run native checks, and time dense hex input."""
+
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+import tempfile
+from time import perf_counter_ns
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "seed/hex0.hex"
+BLOCK = 16384
+
+
+def bootstrap():
+    lines = SOURCE.read_text("ascii").splitlines()
+    return bytes.fromhex(" ".join(line.partition("#")[0] for line in lines))
+
+
+def check_annotations(image):
+    offset = 0
+    labels = {}
+    branches = []
+    lines = SOURCE.read_text("ascii").splitlines()
+    for line in lines:
+        digits, _, note = line.partition("#")
+        if not digits.strip():
+            continue
+        code = bytes.fromhex(digits)
+        where, *words = note.split()
+        if int(where, 16) != offset:
+            raise AssertionError(line)
+        if words[0].endswith(":"):
+            labels[words.pop(0)[:-1]] = offset
+        offset += len(code)
+        if len(code) == 2 and (0x70 <= code[0] <= 0x7f or code[0] == 0xeb):
+            branches.append((offset + int.from_bytes(code[1:], "little", signed=True), words[1]))
+    for target, name in branches:
+        if labels[name] != target:
+            raise AssertionError((name, target, labels[name]))
+    if offset != len(image) or len(image) > 380:
+        raise AssertionError((offset, len(image)))
+    print(f"binary_bytes={len(image)}")
+    print(f"hex_source_lines={len(lines)}")
+
+
+def check(exe, data, expected, status=0):
+    p = subprocess.run([exe], input=data, capture_output=True, timeout=5)
+    if (p.returncode, p.stdout, p.stderr) != (status, expected, b""):
+        raise AssertionError((data[:40], status, p.returncode, expected[:40], p.stdout[:40], p.stderr))
+
+
+def verify(exe):
+    check(exe, SOURCE.read_bytes(), exe.read_bytes())
+    print("self_host_exact_match=1")
+    check(exe, b"", b"")
+    check(exe, b"# dead\n;beef", b"")
+    check(exe, b"00abF# no last digit", b"\x00\xab", 1)
+    check(exe, b"1 ;\xff\x00\r\n2#Z\r3\v\f4", b"\x12\x34")
+    for value in range(256):
+        ch = bytes([value])
+        if ch in b"0123456789abcdefABCDEF":
+            check(exe, ch + ch, bytes([17 * int(ch, 16)]))
+        elif ch in b"#;":
+            check(exe, b"f" + ch + b"deadz\n0", b"\xf0")
+        elif ch in b" \t\r\n\v\f":
+            check(exe, b"f" + ch + b"0", b"\xf0")
+        else:
+            check(exe, b"12" + ch + b"34", b"\x12", 1)
+            check(exe, b"12a" + ch + b"4", b"\x12", 1)
+
+    # Align each token in turn with a full read, including the comment end.
+    pattern = b"d#" + b"x" * (2 * BLOCK) + b"\ra ;99\nB\tC01"
+    for pad in range(-12, 3):
+        data = b" " * (BLOCK + pad) + pattern
+        path = exe.with_suffix(".boundary")
+        path.write_bytes(data)
+        with path.open("rb") as inp:
+            if subprocess.check_output([exe], stdin=inp, timeout=5) != b"\xda\xbc\x01":
+                raise AssertionError(pad)
+    check(exe, b"A0" * BLOCK + b"Z", b"\xa0" * BLOCK, 1)
+    check(exe, b"ff" * BLOCK + b"#" * BLOCK, b"\xff" * BLOCK)
+    with open("/dev/null", "wb") as sink, open("/dev/full", "wb") as full:
+        if subprocess.run([exe], stdin=sink, timeout=5).returncode != 1:
+            raise AssertionError("ignored read error")
+        if subprocess.run([exe], input=b"ff", stdout=full, timeout=5).returncode != 1:
+            raise AssertionError("ignored write error")
+
+
+def benchmark(exe):
+    expected = bytes(range(256)) * 512
+    source = exe.with_suffix(".input")
+    output = exe.with_suffix(".output")
+    source.write_bytes(expected.hex().encode("ascii"))
+    times = []
+    for _ in range(51):
+        with source.open("rb") as inp, output.open("wb") as out:
+            start = perf_counter_ns()
+            subprocess.run([exe], stdin=inp, stdout=out, check=True)
+            times.append(perf_counter_ns() - start)
+        if output.read_bytes() != expected:
+            raise AssertionError("bad conversion of 256 KiB dense hex")
+    rate = source.stat().st_size / 1024 * 1e9 / median(times)
+    print(f"throughput_kb_s={rate:.3f} (input KiB/s, median of {len(times)})")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--bootstrap"]:
+        sys.stdout.buffer.write(bootstrap())
+    elif sys.argv[1:]:
+        sys.exit("usage: python3 test/hex0_b.py [--bootstrap]")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "hex0"
+            exe.write_bytes(bootstrap())
+            exe.chmod(0o700)
+            check_annotations(exe.read_bytes())
+            verify(exe)
+            benchmark(exe)
