@@ -184,6 +184,22 @@ for mode in --mode=dev --mode=release; do
         probe '(meta ct true)' "$body" 2048
         reject_build
     done
+    # The first instruction after the 11-byte prologue compares a qword
+    # argument with imm8. Force disp32 and both immediate widths for
+    # dword locals. A different group-1 operation or base is not a CMP
+    # on the frame, even if its encoded length happens to match.
+    probe '' '(when (!= s 37) (body (return 0)))
+      (var pad (array u8 128)) (let u (u32 0xffffffff)) (let x (i32 u))
+      (assert (> u 0x7fffffff)) (assert (< x 128))
+      (assert (< x 127)) (assert (> u 127))
+      (assert (< s 0x7fffffff)) (return 42)' 2048
+    expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/good"
+    expect 0 "$compiler" verify "$tmp/good"
+    expect 42 "$tmp/good"
+    for modrm in '\165' '\170'; do
+        cp "$tmp/good" "$tmp/image"
+        patch 211 "$modrm"
+    done
     probe '' '(return s)' 32
     reject_build
     probe '' '(return (mix s))' 2048
