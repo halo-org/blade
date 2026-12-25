@@ -66,6 +66,9 @@ fi
 if [ "$full" -eq 1 ]; then
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
+    run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
+    run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
+    run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
     run 'grammar tables' 'grammar_bytes grammar_controls' ./test/blade/check_grammar_table.sh build
     run 'DST replay' 'replay_deterministic replayed' ./test/blade/dst.sh --check
     run 'seed simulator' 'undefined_flag_controls' ./test/blade/check_verify_seed.sh

@@ -1,26 +1,37 @@
-#!/bin/bash
+#!/bin/sh
 # Exercise the emitted code and its checked scalar versions.
 set -eu
-cd "$(dirname "$0")/../.."
+case $0 in */*) cd "${0%/*}/../.." ;; esac
 export LC_ALL=C
 cc=${1:-build/blade_rel}
 d=$(mktemp -d)
-trap 'rm -rf "$d"' EXIT
+trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
+checks=0
+controls=0
+# Convert octal opcode bytes with the shell builtin. No pattern contains
+# a NUL or newline, so the whole pattern fits in one grep argument.
+contains() {
+    grep -aqF "$(printf '%b' "$1")" "$d/$2"
+    checks=$((checks+1))
+}
 for mode in dev release; do
     "$cc" --mode="$mode" test/blade/leaf_ops.blade -o "$d/leaf"
     "$d/leaf"
-    "$cc" --mode="$mode" bench/blade/lib/{bits32,load8,splat8}.blade \
+    "$cc" --mode="$mode" bench/blade/lib/bits32.blade bench/blade/lib/load8.blade \
+        bench/blade/lib/splat8.blade \
         test/blade/loop_check.blade -o "$d/test"
-    if [[ $mode == release ]]; then
-        grep -aqF $'\x0f\x4d\xc2' "$d/leaf"
-        grep -aqF $'\x80\x3c\x0e' "$d/test"
-        grep -aqF $'\x0f\x50\xd3' "$d/test"
-        grep -aqF $'\xc4\xe2\x75' "$d/test"
-        grep -aqF $'\xc5\xfc\x58\xc4' "$d/test"
-        grep -aqF $'\x48\xb8\xff\x5a\x33\x84\x07' "$d/test"
-        grep -aqF $'\x48\x0f\xa3\xfe' "$d/test"
+    if [ "$mode" = release ]; then
+        contains '\0017\0115\0302' leaf
+        contains '\0200\0074\0016' test
+        contains '\0017\0120\0323' test
+        contains '\0304\0342\0165' test
+        contains '\0305\0374\0130\0304' test
+        contains '\0110\0270\0377\0132\0063\0204\0007' test
+        contains '\0110\0017\0243\0376' test
     fi
     "$d/test"
+    checks=$((checks+2))
     for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' \
         'write loop index past end' 'bad tag in the lookup table' \
         'bad key in the lookup table range' 'one byte short in the lookup table case' \
@@ -28,6 +39,11 @@ for mode in dev release; do
         'scan past the slice before the limit in byte loop'; do
         status=0
         "$d/test" $args || status=$?
-        [[ $status -eq 255 ]]
+        if [ "$status" -ne 255 ]; then
+            echo "$mode: expected trap (255), got $status for $args" >&2
+            exit 1
+        fi
+        controls=$((controls+1))
     done
 done
+printf 'loop_checks=%d loop_controls=%d\n' "$checks" "$controls"
