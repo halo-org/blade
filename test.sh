@@ -63,6 +63,7 @@ set -- --built
 if [ "$full" -eq 1 ]; then set -- "$@" --require-ct; fi
 run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls
     hmac_rfc4231 hmac_extra_vectors hmac_tag_mutations hmac_trace_pairs
+    hkdf_rfc5869 hkdf_prk_mutations hkdf_rejected_lengths hkdf_prefixes hkdf_trace_pairs
     native_ct_scalar_verified native_ct_full_verified' ./test/blade/check_std.sh "$@"
 if [ "$full" -eq 1 ]; then
     for field in $output; do
