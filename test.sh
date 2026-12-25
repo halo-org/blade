@@ -139,6 +139,7 @@ if [ "$full" -eq 1 ]; then
         library_checked_replays library_precondition_rejections' ./test/blade/check_compiler_units.sh build
     run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build
     run 'boot erasure parity' 'erased_images erasure_runs erasure_controls' ./test/blade/check_boot_erasure.sh build
+    run "cond and match" "decision_checks decision_controls" ./test/blade/check_decisions.sh build
     run 'kernel self-check' 'replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected' \
         ./test/blade/check_kernel_self.sh build
     run 'kernel property tests' 'fuzz_proofs fuzz_words fuzz_false_goals' ./test/blade/check_kernel_fuzz.sh build

@@ -88,8 +88,9 @@ class Grammar:
     def __init__(self, filename):
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
-        # Append the invariant head without renumbering the existing Core tokens.
-        self.terms = sorted(terms, key=lambda t: (t == '"(inv"', t))
+        # Append heads without renumbering existing Core tokens.
+        extra = ['"(inv"', '"(cond"', '"(on"', '"(match"', '"(case"']
+        self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
     def advance(self, pending, token):
@@ -167,14 +168,14 @@ def tag(t):
 def check_tables(programs):
     grammar=Grammar('blade.ebnf')
     constants={d[1]:d[3][1:-1] for module in programs for d in module[4:] if d[0]=='const' and d[3].startswith('"')}
-    # Token 72 uses keyword row 65 to preserve the existing Core token IDs.
-    heads = [x[2:-1] for x in grammar.terms[:65]] + [grammar.terms[72][2:-1]]
-    assert heads[:-1] == sorted(heads[:-1]) and heads[-1] == "inv" and all(len(h) < 10 for h in heads)
+    # Keyword rows 65 and up skip close, literals and general identifiers.
+    heads = [x[2:-1] for x in grammar.terms[:65]] + [x[2:-1] for x in grammar.terms[72:]]
+    assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 10 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
-    slots = [chr(48+69)]*256
+    slots = ['~']*256
     for i, word in enumerate(heads):
-        h = (8*len(word)+106*ord(word[0])+ord(word[-1])) & 255
-        assert slots[h] == chr(48+69)
+        h = (54*len(word)+((244*ord(word[0])) ^ ord(word[-1]))) & 255
+        assert slots[h] == '~'
         slots[h] = chr(48+i)
     assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
     lex, = [m for m in programs if m[1] == 'Lex']
