@@ -97,6 +97,8 @@ if [ "$full" -eq 1 ]; then
     run 'streaming checksums' 'checksum_vectors checksum_prefixes checksum_splits checksum_controls' \
         ./test/blade/check_checksum.sh build
     run 'streaming JSON' 'json_images json_step_controls json_stack_controls' ./test/blade/check_json.sh build
+    run 'HTTP/2 binary framing' 'h2frame_splits h2frame_schedules h2frame_preface_errors
+        h2frame_invalid h2frame_verifications h2frame_controls' ./test/blade/check_h2frame.sh build
     run 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls' \
         ./test/blade/check_sexpr.sh build
     run 'byte slices' 'bytes_runs bytes_controls' ./test/blade/check_bytes.sh build
