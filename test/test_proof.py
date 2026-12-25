@@ -5,7 +5,8 @@ import os
 import subprocess
 import sys
 
-from test_frontend import ROOT, TOOL, read, translate
+from native_cli import Blade
+from test_frontend import ROOT, read, translate
 
 MODULES = [ROOT / 'src' / f'{m}.blade' for m in ('kernel', 'solver')]
 SHAPES = [ROOT / 'test/proof' / f'{m}.blade' for m in ('mir', 'vc')]
@@ -44,9 +45,8 @@ def check_boot(tmp, boot, corpus):
 
 def check(tmp):
     flags = [os.environ.get('CC', 'gcc'), '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror']
-    s1 = tmp / 's1'
-    subprocess.run([*flags, 'parse.c', 'format.c', 'main.c', '-o', s1], cwd=TOOL, check=True)
-    subprocess.run([s1, 'core', *MODULES, *SHAPES, ROOT / 'test/proof/run.blade'], check=True)
+    blade = Blade(tmp)
+    blade.canonical([*MODULES, *SHAPES, ROOT / 'test/proof/run.blade'])
     programs = [read(path) for path in MODULES]
     specs = 0
     for path, program in zip(MODULES, programs):
@@ -59,8 +59,8 @@ def check(tmp):
                 depth += line.count('(') - line.count(')')
         assert depth == 0
         out = tmp / path.name
-        out.write_bytes(subprocess.check_output([s1, 'fmt', path]))
-        subprocess.run([s1, 'check', out], check=True)
+        out.write_bytes(blade.run('fmt', path))
+        blade.canonical([out])
         assert read(out) == program
     programs = [read(path) for path in SHAPES] + programs
     (tmp / 'translated.h').write_text('\n'.join(line for p in programs for line in translate(lower(p))))

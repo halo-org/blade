@@ -17,15 +17,15 @@ run dev reference
 run release native
 cmp "$tmp/reference" "$tmp/native"
 for body in \
-    '(let x (ror32 1 0))' '(let x (ror32 1 32))' '(let x (be32 b 61))' \
-    '(for i 0 9 (body (put s i 1)))' \
-    '(for i 0 8 (body (let i 8) (put s i 1)))' \
-    '(for i 0 8 (body (set! i 8) (put s i 1)))' \
-    '(call compress (window s 0 7) b K)' '(call compress s (window b 0 63) K)' \
-    '(call compress s b (window K 0 63))' '(let x (split a 0 17 1))'; do
+    '(let x (ror32 1 (u32 (- (argc) 1))))' '(let x (ror32 1 (u32 (+ (argc) 31))))' '(let x (be32 b (u32 (+ (argc) 60))))' \
+    '(for i 0 (+ (argc) 8) (body (put s i 1)))' \
+    '(for i 0 8 (body (let i (+ (argc) 7)) (put s i 1)))' \
+    '(for i 0 8 (body (set! i (+ (argc) 7)) (put s i 1)))' \
+    '(call compress (window s 0 (+ (argc) 6)) b K)' '(call compress s (window b 0 (+ (argc) 62)) K)' \
+    '(call compress s b (window K 0 (+ (argc) 62)))' '(let x (split a 0 (u32 (+ (argc) 16)) 1))'; do
     cat >"$tmp/trap.blade" <<BLADE
 (module Trap (export main) (import QuickSort Sha256 ror32 be32)
-  (fn main (params) u64 (uses) (bounds (stack 8192) (heap 0) (steps 200000))
+  (fn main (params) u64 (uses linux) (bounds (stack 8192) (heap 0) (steps 200000))
     (body (var s (array u32 8)) (var b (array u8 64)) (var a (array u64 16))
           $body (return 0))))
 BLADE

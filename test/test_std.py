@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 from grammar_examples import read, ops, K
-from test_audit_gate import gate, S1
+from native_cli import Blade
 
 if not __debug__:
     raise RuntimeError('Tests require Python assertions')
@@ -35,12 +35,17 @@ def expect(ok):
 
 
 def check_sources():
-    subprocess.run(['make', '-s', '-C', S1.parent, 's1'], check=True)
     paths = sorted(STD.glob('*.blade'))
     assert {p.stem for p in paths} == {'linux', 'ct', 'sha256', 'slab', 'ring', 'sort'}
     # Includes byte-exact fmt, Core, public specs, and transitive trust.
-    view = gate([STD])
-    assert view.count('  (axiom Linux ') == view.count('  (axiom ') == 8
+    with tempfile.TemporaryDirectory() as tmp:
+        blade = Blade(tmp)
+        blade.canonical(paths)
+        view = blade.run('audit', *paths).decode()
+        audit = b''.join(blade.headers(p) for p in paths)
+    assert view.count('(axiom ') == 8 and '(external ' not in view
+    trust, = [line.split()[2:] for line in view.splitlines() if line.startswith('trust Linux ')]
+    assert len(trust) == 8 and 'Linux.linux_x86_64' in trust
     for path in paths:
         _, module, _, _, *decls = read(path)
         assert module.lower() == path.stem
@@ -63,9 +68,8 @@ def check_sources():
                 ax = 'sys_' + op
                 assert ['nr', nr] in axioms[ax] and ['depends', 'linux_x86_64'] in axioms[ax]
                 assert ['by', 'trust', ax] in functions['Linux.' + op][-2]
-                assert f'(axiom Linux {ax} ' in view
+                assert f'Linux.{ax}' in trust and f'(axiom {ax} ' in view
     assert constants['K'] == K
-    audit = subprocess.check_output([S1, 'audit', *paths])
     assert audit.count(b'(fn ') == audit.count(b'(spec') == len(functions)
     print(f'std_modules_count={len(paths)} audit_gate_pass=1 '
           f'total_std_loc={sum(len(p.read_bytes().splitlines()) for p in paths)} '

@@ -1,10 +1,11 @@
 #!/bin/sh
-# From any directory, after ./bootstrap.sh build. No host compiler by default.
+# From any directory, after ./bootstrap.sh build or with BLADE_REL set.
 set -eu
-export LC_ALL=C
-cd "$(dirname "$0")/.."
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 
 die() { echo "run_native: $*" >&2; exit 1; }
+compiler=${BLADE_REL:-build/blade_rel}
 trials=${TRIALS:-1}
 cpu=${CPU:-auto}
 compare=no
@@ -25,7 +26,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 case $trials in ''|0*|*[!0-9]*) die 'expected a positive trial count' ;; esac
-[ -x build/blade_rel ] || die 'run ./bootstrap.sh build first'
+[ -x "$compiler" ] || die 'run ./bootstrap.sh build first'
 case $cpu in
     auto)
         cpu=$(awk '/^Cpus_allowed_list:/ {sub(/[-,].*/, "", $2); print $2}' /proc/self/status)
@@ -35,7 +36,7 @@ case $cpu in
 esac
 
 tmp=$(mktemp -d build/bench.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 
 # Keep failed subprocesses visible (no pipelines). Compare checksums as strings,
@@ -73,7 +74,7 @@ else
 fi
 passed=0
 while read -r name expected; do
-    build/blade_rel --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
+    "$compiler" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
         bench/blade/lib/*.blade -o "$tmp/$name" || die "$name: compilation failed"
     ms=$(measure "$tmp/$name")
     set -- "$name" "$(wc -c <"$tmp/$name")" "$ms" "$expected"

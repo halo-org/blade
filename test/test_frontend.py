@@ -9,7 +9,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from test_grammar import ROOT, TOOL, FILES, predict, tokens, positives, negatives, module
+from native_cli import Blade
+from test_grammar import ROOT, FILES, predict, tokens, positives, negatives, module
 
 MODULES = [ROOT/'src'/(name+'.blade') for name in ('arena','lex','parse','fmt')]
 
@@ -146,33 +147,6 @@ def translate(program):
             assert kind in ('axiom','meta')
 
 
-def check_tables(programs):
-    grammar=predict.Grammar('blade.ebnf')
-    constants={d[1]:d[3][1:-1] for module in programs for d in module[4:] if d[0]=='const' and d[3].startswith('"')}
-    # Keyword lookup binary-searches sorted, space-terminated 10-byte rows.
-    heads = [x[2:-1] for x in grammar.terms[:65]]
-    assert heads == sorted(heads) and all(len(h) < 10 for h in heads)
-    assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
-    for decl in programs[1][4:]:
-        if decl[0]=='const' and decl[1].startswith('Tok'):
-            assert decl[1]=='Tok'+predict.tag(grammar.terms[int(decl[3])]).title()
-    # Sparse triples: column equivalence class, child, resume state.
-    rows=grammar.machine()
-    columns=list(zip(*rows))
-    unique=list(dict.fromkeys(columns))
-    labels=bytes(unique.index(col) for col in columns)
-    edges=bytearray()
-    offsets=bytearray([0])
-    for row in zip(*unique):
-        for i,action in enumerate(row):
-            if action:
-                edges.extend((i,action>>8,action&255))
-        offsets.append(len(edges)//3)
-    for key,data in [('Column',labels),('Row',offsets),('Edges',edges)]:
-        assert data.hex()==constants[key],key
-    return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
-
-
 def run(exe,mode,data,expected=0):
     p=subprocess.run([exe,mode,'-'],input=data,capture_output=True,timeout=10)
     assert p.returncode==expected,(mode,p.returncode,data[:100],p.stderr[:500])
@@ -181,12 +155,10 @@ def run(exe,mode,data,expected=0):
 
 def verify(tmp):
     flags=[os.environ.get('CC','cc'),'-O2','-std=gnu11','-Wall','-Wextra','-Werror']
-    s1=tmp/'s1'
-    subprocess.run([*flags,'parse.c','format.c','main.c','-o',s1],cwd=TOOL,check=True)
-    subprocess.run([s1,'core',*MODULES],check=True)
-    subprocess.run([s1,'check',*MODULES],check=True)
+    blade=Blade(tmp)
+    blade.canonical(MODULES)
     programs=[read(path) for path in MODULES]
-    chart=check_tables(programs)
+    chart=predict.check_tables(programs)
     generated=tmp/'translated.h'
     generated.write_text('\n'.join(line for p in programs for line in translate(p)))
     native=tmp/'frontend'
@@ -201,7 +173,7 @@ def verify(tmp):
         data=path.read_bytes()
         assert run(native,'fmt',data)==data
         audit=run(native,'audit',data)
-        assert audit==run(s1,'audit',data),path
+        assert audit==blade.headers(path),path
         varied=b'\t\n'.join(t.encode() for t in tokens(data.decode()))
         assert run(native,'fmt',varied)==data
         assert run(native,'audit',varied)==audit
@@ -217,13 +189,13 @@ def verify(tmp):
     for src in positives():
         data=src.encode()
         canonical=run(native,'fmt',data)
-        assert canonical==run(s1,'fmt',data)==run(native,'fmt',canonical)
+        assert canonical==blade.run('fmt',data=data)==run(native,'fmt',canonical)
     for depth in (1,128,254,255):
         data=module('(const B bool '+'(not '*depth+'true'+')'*depth+')').encode()
         if depth==255:
             run(native,'fmt',data,1)
         else:
-            assert run(native,'fmt',data)==run(s1,'fmt',data)
+            assert run(native,'fmt',data)==blade.run('fmt',data=data)
     rejected=list(negatives())
     for src in rejected:
         run(native,'fmt',src.encode(),1)

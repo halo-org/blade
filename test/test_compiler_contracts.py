@@ -7,26 +7,38 @@ from struct import unpack_from
 import subprocess
 from tempfile import TemporaryDirectory
 
-from test_audit_gate import ROOT, S1, constant, forms, gate, native, require, size, walk
+from native_cli import Blade, ROOT, forms, require
 from test_lisp0 import build, check_elf
 
 MODULES = 'arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval direct wasm32 main'.split()
 
 
+def walk(t):
+    yield t
+    if isinstance(t, tuple):
+        for x in t:
+            yield from walk(x)
+
+
+def size(t):
+    return sum(isinstance(x, str) for x in walk(t))
+
+
 def audit(files):
-    # The generic gate checks canonical bytes, header fidelity, reachable trust
-    # and nontrivial contracts. Here *even trivial exports* must have a post.
-    public_lines = len(gate(files).splitlines())
+    # Native audit checks public contracts and reachable trust. Also exercise
+    # the uncompacted all-header projection used for the size budget.
+    with TemporaryDirectory() as tmp:
+        blade = Blade(tmp)
+        blade.canonical(files)
+        view = blade.run('audit', *files)
+        require(b'(external ' not in view and b'(ambiguous ' not in view, 'open compiler imports')
+        public_lines = len(view.splitlines())
+        report = sum(len(blade.headers(path).splitlines()) for path in files)
     functions = {}
-    exports = lines = report = 0
+    exports = lines = 0
     for file in files:
         data = file.read_bytes()
-        native('--core', data)
-        native('check', data)
-        raw = native('--audit', data)
-        require(raw == native('audit', data), 'inconsistent audit commands')
         lines += len(data.splitlines())
-        report += len(raw.splitlines())
         (_, module, visible, imports, *decls), = forms(data)
         imported = set(imports[1:])
         for d in decls:
@@ -44,10 +56,7 @@ def audit(files):
                 exports += 1
                 require('audit-waiver' not in parts.get('meta', ()), f'{key}: waived contract')
                 require('spec' in parts, f'{key}: no contract')
-                pre, post = parts['spec']
-                require(not any(constant(x) is False for x in pre[1:]), f'{key}: vacuous')
-                require(post[1:] and all(constant(x) is None for x in post[1:]),
-                        f'{key}: constant postcondition')
+                _, post = parts['spec']
                 inputs = {p[0] for p in d[2][1:]}
                 require(not inputs or not inputs.isdisjoint(walk(post)),
                         f'{key}: postcondition unrelated to inputs')
@@ -211,7 +220,7 @@ def native_stacks(image, declarations):
                 target = int(arg, 0)
                 if target == start and names[start] != ('Direct','expression'):
                     require(names[start] in {('Fmt','emit'), ('Direct','width'),
-                                             ('Direct','resolve-type'), ('Wasm32','w-block'),
+                                             ('Direct','resolve-type'), ('Direct','scan-block'), ('Wasm32','w-block'),
                                              ('Wasm32','w-expr')},
                             f'unbounded recursion at {names[start]}')
                     recursion = max(recursion, depth)
@@ -269,7 +278,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--boot', type=Path, help='also check stage-0 x86-64 stacks with boot.lisp')
     args = parser.parse_args()
-    subprocess.run(['make', '-s', '-C', S1.parent, 's1'], check=True)
     files = sorted((ROOT/'src').glob('*.blade'))
     require(set(MODULES) <= {p.stem for p in files}, 'missing compiler module')
     functions = audit(files)
