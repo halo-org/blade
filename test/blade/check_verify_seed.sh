@@ -49,7 +49,7 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "${samples[rounds/2]}"
 }
 
-[[ $(wc -c <build/hex0) == 266 && $(wc -c <build/asm0) == 1447 ]]
+[[ $(wc -c <build/hex0) == 265 && $(wc -c <build/asm0) == 1433 ]]
 trace hex_self build/hex0 seed/hex0.hex build/hex0 16392
 trace hex_asm build/hex0 seed/asm0.hex build/asm0 16392
 build/asm0 <test/fixtures/fib.asm >"$d/fib"
