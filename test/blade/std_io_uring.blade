@@ -1,0 +1,262 @@
+(module UringTest
+  (export main)
+  (import IoUring)
+
+  (axiom pipes (nr 293) (args fds flags))
+
+  (axiom shrink-pipe (nr 72) (args fd cmd size))
+
+  (axiom create (nr 291) (args flags))
+
+  (axiom add-watch (nr 233) (args epoll op fd event))
+
+  (axiom wait-read (nr 232) (args epoll events count timeout))
+
+  (fn now (params) u64
+    (uses linux)
+    (bounds (stack 256) (steps 1024))
+
+    (body
+      (var t (array u64 2))
+      (assert (== (clock_gettime 1 t) 0))
+      (return (+ (* (at t 0) 1000000000) (at t 1)))))
+
+  (fn report (params (name (slice u8)) (ns u64)) unit
+    (uses linux (read name))
+    (bounds (stack 512) (steps 65536))
+
+    (body
+      (assert (> ns 0))
+      (var digits (array u8 21))
+      (put digits 20 10)
+      (var pos u64 20)
+      (var rest u64 ns)
+      (while (> rest 0)
+        (decreases rest)
+        (body
+          (set! pos (- pos 1))
+          (put digits pos (+ 48 (% rest 10)))
+          (set! rest (/ rest 10))))
+
+      (assert (== (write 1 name) (len name)))
+      (assert (== (write 1 (window digits pos (- 21 pos))) (- 21 pos)))
+      (return unit)))
+
+  (fn partial (params (input u32) (output u32)) unit
+    (uses linux (syscall shrink-pipe))
+    (bounds (stack 131072) (steps 2199023255552))
+
+    (body
+      (var data (array u8 8192))
+      (var copy (array u8 8192))
+      (for i 0 8192
+        (body
+          (put data i (+ 1 i))
+          (put copy i 123)))
+
+      (assert (== (syscall3 72 output 1031 4096) 4096))
+      (var jobs (array UringJob 2))
+      (put jobs 0 (UringJob UringOp.Write output (window data 0 8192) 0))
+      (put jobs 1 (UringJob UringOp.Read input (window copy 0 8192) 0))
+      (assert (== (uring-run (window jobs 0 2) 1) 0))
+      (assert (== (field (at jobs 0) result) 4096))
+      (assert (== (field (at jobs 1) result) 4096))
+      (for i 0 4096
+        (body
+          (assert (== (at data i) (at copy i)))
+          (assert (== (at copy (+ i 4096)) 123))))
+
+      (return unit)))
+
+  (fn scatter (params) unit
+    (uses linux (syscall pipes))
+    (bounds (stack 81920) (steps 1099511627776))
+
+    (body
+      (var jobs (array UringJob 16))
+      (var src (array u8 8))
+      (var dst (array u8 16))
+      (var fds (array u32 2))
+      (for i 0 8
+        (body
+          (assert (== (syscall2 293 (ptr (view-as u8 fds)) 0x80800) 0))
+          (put src i (+ 17 i))
+          (put jobs i (UringJob UringOp.Write (at fds 1) (window src i 1) 0))
+          (put jobs
+            (- 15 i)
+            (UringJob UringOp.Read (at fds 0) (window dst (* i 2) 2) 0))))
+
+      (assert (== (uring-run (window jobs 0 16) 8) 0))
+      (for i 0 16
+        (body
+          (let job (at jobs i))
+          (assert (== job.result 1))
+          (assert (== (close job.fd) 0))))
+
+      (for i 0 8
+        (body
+          (assert (== (at dst (* i 2)) (+ 17 i)))
+          (assert (== (at dst (+ (* i 2) 1)) 0))))
+
+      (return unit)))
+
+  (fn cancel (params (input u32)) unit
+    (uses linux)
+    (bounds (stack 81920) (steps 2199023255552))
+
+    (body
+      (var jobs (array UringJob 4))
+      (var data (array u8 1))
+      (put data 0 67)
+      (put jobs 0 (UringJob UringOp.PollIn input (window data 0 0) 0))
+      (put jobs 1 (UringJob UringOp.Cancel 0 (window data 0 0) 1))
+      (put jobs 2 (UringJob UringOp.Read 0xffffffff (window data 0 1) 0))
+      (assert (== (uring-run (window jobs 0 4) 4) 0))
+      (assert (== (u32 (field (at jobs 0) result)) 0xffffff83))
+      (assert (== (field (at jobs 1) result) 0))
+      (assert (== (u32 (field (at jobs 2) result)) 0xfffffff7))
+      (assert (== (field (at jobs 3) result) 0))
+      (assert (== (at data 0) 67))
+      (return unit)))
+
+  (fn controls (params) unit
+    (uses linux)
+    (bounds (stack 98304) (steps 2199023255552))
+
+    (body
+      (var jobs (array UringJob 3))
+      (var buf (array u8 8193))
+      (let all (window jobs 0 3))
+      (assert (== (uring-run all 0) 22))
+      (assert (== (uring-run all 9) 22))
+      (assert (== (uring-run (window jobs 0 0) 1) 22))
+      (put jobs 2 (UringJob UringOp.Read 0 (window buf 0 8193) 20))
+      (assert (== (uring-run all 2) 22))
+      (assert (== (field (at jobs 2) result) 20))
+      (put jobs 2 (UringJob UringOp.Cancel 0 (window buf 0 0) 0))
+      (assert (== (uring-run all 2) 22))
+      (put jobs 1 (UringJob UringOp.PollIn 0 (window buf 0 0) 0))
+      (assert (== (uring-run all 2) 22))
+      (return unit)))
+
+  (meta workload
+    "Sixty-four rounds on an initially empty nonblocking pipe. Each round writes eight individual bytes and reads eight individual bytes. epoll waits once per readable batch. The ring measurement includes setup, mapping, staging, draining and teardown; epoll includes watch registration and close. No formatting or result inspection in the ring timing.")
+
+  (fn bench-ring (params (input u32) (output u32)) u64
+    (uses linux)
+    (bounds (stack 131072) (steps 2199023255552))
+
+    (body
+      (var jobs (array UringJob 1024))
+      (var sent (array u8 512))
+      (var got (array u8 512))
+      (for i 0 512
+        (body
+          (put sent i (+ 1 (/ i 8)))
+          (let k (+ (* (/ i 8) 16) (% i 8)))
+          (put jobs k (UringJob UringOp.Write output (window sent i 1) 0))
+          (put jobs (+ k 8) (UringJob UringOp.Read input (window got i 1) 0))))
+
+      (let start (now))
+      (let status (uring-run (window jobs 0 1024) 8))
+      (let ns (- (now) start))
+      (assert (== status 0))
+      (for k 0 1024
+        (body
+          (assert (== (field (at jobs k) result) 1))))
+
+      (for j 0 512
+        (body
+          (assert (== (at sent j) (at got j)))))
+
+      (return ns)))
+
+  (fn bench-sync (params (input u32) (output u32) (epoll bool)) u64
+    (uses linux (syscall create) (syscall add-watch) (syscall wait-read))
+    (bounds (stack 4096) (steps 16777216))
+
+    (body
+      (var sent (array u8 512))
+      (var got (array u8 512))
+      (var event (array u32 3))
+      (var ep u64 0)
+      (for i 0 512
+        (body
+          (put sent i (+ 1 (/ i 8)))))
+
+      (let start (now))
+      (when epoll
+        (body
+          (set! ep (syscall1 291 0))
+          (assert (< ep 0x80000000))
+          (put event 0 1)
+          (assert (== (syscall4 233 ep 1 input (ptr (view-as u8 event))) 0))))
+      (for i 0 64
+        (body
+          (let k (* i 8))
+          (for j 0 8
+            (body
+              (assert (== (write output (window sent (+ k j) 1)) 1))))
+
+          (when epoll
+            (body
+              (assert (== (syscall4 232 ep (ptr (view-as u8 event)) 1 1000) 1))
+              (assert (== (& (at event 0) 1) 1))))
+          (for j 0 8
+            (body
+              (assert (== (read input (window got (+ k j) 1)) 1))))))
+
+      (when epoll
+        (body
+          (assert (== (close ep) 0))))
+      (let ns (- (now) start))
+      (for i 0 512
+        (body
+          (assert (== (at sent i) (at got i)))))
+
+      (return ns)))
+
+  (fn run (params) unit
+    (uses linux (syscall pipes))
+    (bounds (stack 196608) (steps 35184372088832))
+
+    (body
+      (call controls)
+      (var jobs (array UringJob 34))
+      (for i 0 34
+        (body
+          (set! (field (at jobs i) result) 1)))
+
+      (let rc (uring-run (window jobs 0 34) 8))
+      (when (or (== rc 1) (== rc 38))
+        (body
+          (call report "setup_errno=" rc)
+          (return unit)))
+      (assert (== rc 0))
+      (for i 0 34
+        (body
+          (assert (== (field (at jobs i) result) 0))))
+
+      (var fds (array u32 2))
+      (assert (== (syscall2 293 (ptr (view-as u8 fds)) 0x80800) 0))
+      (let input (at fds 0))
+      (let output (at fds 1))
+      (call scatter)
+      (call partial input output)
+      (call cancel input)
+      (call report "uring_ns=" (bench-ring input output))
+      (call report "syscall_ns=" (bench-sync input output false))
+      (call report "epoll_ns=" (bench-sync input output true))
+      (assert (== (close input) 0))
+      (assert (== (close output) 0))
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 262144) (steps 70368744177664))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call run)
+      (return 0))))
