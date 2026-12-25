@@ -43,6 +43,13 @@ if [ "$trace_only" -eq 0 ]; then
         "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
         "$d/$mode"
         printf '%s rfc8439_vectors=6 edge_lengths=130 tamper_bits=1136\n' "$mode"
+        # BLADETV1 has no public annotations. Prove the entire unmodified
+        # module with real calls supplying public indices and counter.
+        "$cc" --mode="$mode" --nonfunc "$lib" test/blade/ct_verify_chacha20.blade -o "$d/proof"
+        "$boot/blade1" verify "$d/proof"
+        "$boot/blade_rel" verify "$d/proof"
+        "$d/proof"
+        printf '%s chacha20_ct_verifiers=2\n' "$mode"
     done
 fi
 

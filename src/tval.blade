@@ -1558,7 +1558,7 @@
     "Bounded forward must analysis. A row holds 16 x86 registers, flags, then frame and evaluation words in order of increasing stack depth. Tag 0 is secret, 1 public arithmetic, 3 a literal descriptor, 4 a public data address, 17..383 precise frame addresses. Callee-save identities begin at 512. Joins retain only identical facts.")
 
   (meta ct-work
-    "Rows of 512 words in pending. Row zero holds the live machine and control cells: 384 block count, 385 depth, 386 base, 387 pc, 388 stop, 389 frame index. Other rows store a block input with PC, depth, dirty bit at 384..386. Revisit a block whenever any fact is lost.")
+    "Rows of 512 words in pending. Row zero holds the live machine and control cells: 384 block count, 385 depth, 386 base, 387 pc, 388 stop, 389 frame index. Other rows store a block input with PC, depth, dirty bit at 384..386. Revisit a block whenever any fact is lost. Cell 393 holds scalar claims, 394 summarizes exits (0 unseen, 1 all public, 2 secret).")
 
   (fn ct-join (params (s (mut-slice u64)) (target u64)) bool
     (uses (write s))
@@ -1648,6 +1648,9 @@
       (let base (at s 386))
       (when (or (== w 0xc3c9) (== w 0xc2c9))
         (body
+          (when (!= (at s 394) 2)
+            (body
+              (put s 394 (- 2 (u64 (== (at s 0) 1))))))
           (when (or (!= level base) (!= (at s 3) 515))
             (body
               (return 0)))
@@ -1816,6 +1819,10 @@
       (when (and (and (>= disp 16) (< disp (>> scale 1))) (< disp 528))
         (body
           (set! tag (+ 1022 (>> disp 3)))))
+      (when
+        (and (and (>= tag 1024) (< tag 1055)) (!= 0 (& (at s 393) (<< 1 (- tag 1024)))))
+        (body
+          (set! tag 1)))
       (when (>= disp (>> scale 1))
         (body
           (let offset (- scale disp))
@@ -1878,7 +1885,7 @@
       (return 0)))
 
   (meta ct-address
-    "The stack ABI passes aggregates by address. Only a direct, unmodified argument may stand for an incoming descriptor in the length and unpack forms. A scalar argument is secret, including when used as an index. Address-only facts cannot justify a branch, divisor or index. No load of a payload element conveys a public bit.")
+    "The stack ABI passes aggregates by address. Only a direct, unmodified argument may stand for an incoming descriptor in the length and unpack forms. A scalar formal stays secret unless every incoming call proves a public value. Address-only facts cannot justify a branch, divisor or index. No load of a payload element conveys a public bit.")
 
   (fn ct-memory (params (s (mut-slice u64)) (v u64)) u64
     (uses (write s))
@@ -2024,14 +2031,20 @@
           (when (or (== op 0x89) (== op 0x88))
             (body
               (return (+ p 2))))
+          (when (and (== p 0) (and (== op 0xc7) (< mode 8)))
+            (body
+              (return 6)))
           (when (and (== op 0xc6) (< mode 8))
             (body
               (return (+ p 3))))))
       (return 0)))
 
+  (meta ct-lea
+    "Scaled self-LEA and base plus disp8 are arithmetic, not loads. Preserve flags and only the public bit of the source. Do not infer an address tag.")
+
   (fn ct-alu (params (s (mut-slice u64)) (v u64)) u64
     (uses (write s))
-    (bounds (stack 208) (steps 262144))
+    (bounds (stack 216) (steps 262144))
 
     (body
       (let b (& v 255))
@@ -2093,6 +2106,24 @@
       (let rm (+ (& m 7) (* 8 (& rex 1))))
       (let reg (+ (& (>> m 3) 7) (* 2 (& rex 4))))
       (let n (+ p 2))
+      (when (and (== op 0x8d) (!= (& rex 8) 0))
+        (body
+          (let sib (& (>> x 16) 255))
+          (when
+            (and
+              (and (== rex 8) (== m 4))
+              (or (== sib 0x40) (or (== sib 0x80) (== sib 0xc0))))
+            (body
+              (put s 0 (u64 (ct-public (at s 0))))
+              (return 4)))
+          (when
+            (and
+              (and (>= m 64) (< m 128))
+              (and (and (!= (& rm 7) 4) (!= rm 5)) (and (!= reg 4) (!= reg 5))))
+            (body
+              (put s reg (u64 (ct-public (at s rm))))
+              (return 4)))
+          (return 0)))
       (when (and (>= op 184) (< op 192))
         (body
           (let dst (+ (- op 184) (* (& rex 1) 8)))
@@ -2215,7 +2246,7 @@
       (return 0)))
 
   (meta ct-signatures
-    "BLADETV1 erases parameter types. Reading offset 8 alone cannot distinguish a length from a secret struct field. Require independent evidence from the same formal's complete descriptor unpack in this function or a checked CT callee. No evidence is inferred from bare pointer loads, arithmetic or the value of a payload.")
+    "BLADETV1 erases parameter types. Reading offset 8 alone cannot distinguish a length from a secret struct field. Require independent evidence from the same formal's complete descriptor unpack in this function, a checked CT callee, or every forwarding caller. No evidence is inferred from bare pointer loads, arithmetic or the value of a payload.")
 
   (meta ct-arguments
     "Argument tags 1024..1087 number the ABI slots in reverse order. Reserve the top of pending for length obligations, unpack witnesses and call-site mappings. Ordinary frames can enqueue at most one edge per conditional instruction of at least two bytes in a 65536-byte frame; CT rows end before word 49152.")
@@ -2241,32 +2272,90 @@
               (put s 65535 (+ next 1))))))
       (return true)))
 
+  (meta ct-summary
+    "BLADETV1 erases public parameters. Infer bits 0..30 only by intersecting the actual evaluation-stack tags at every reachable CT call. An ordinary caller or external entry contributes no public arguments. Bits 32..62 track arguments forwarded unchanged from a formal. Bit 63 marks a nonempty set of incoming calls.")
+
+  (fn ct-site (params (s (mut-slice u64)) (callee (ref FrameInfo))) unit
+    (uses (read s) (write callee))
+    (bounds (stack 96) (steps 262144))
+
+    (body
+      (var mask u64 0x8000000000000000)
+      (let height (>> (- (at s 385) (at s 386)) 3))
+      (let last (+ 14 (>> (at s 385) 3)))
+      (for i 0 31
+        (body
+          (when (< i height)
+            (body
+              (let tag (at s (- last i)))
+              (when (== tag 1)
+                (body
+                  (set! mask (| mask (<< 1 i)))))
+              (when (>= tag 1024)
+                (body
+                  (set! mask (| mask (<< 1 (+ i 32))))))))))
+      (when (!= (field callee extra) 0)
+        (body
+          (set! mask (& mask (field callee extra)))))
+      (set! (field callee extra) mask)
+      (return unit)))
+
+  (meta ct-lengths
+    "An unpack witness follows the exact forwarded formal back through calls. For length-only helpers require the same slot to be forwarded on every incoming edge and backed by an independent unpack in each caller. No bare length or arithmetic creates evidence.")
+
   (fn ct-evidence (params (a (ref Machine))) bool
     (uses (write a))
-    (bounds (stack 128) (steps 4194304))
+    (bounds (stack 232) (steps 4294967296))
 
     (body
       (let s (field a pending))
+      (let fs (field a fs))
+      (var changed bool true)
+      (var work u64 32)
+      (while (and changed (> work 0))
+        (decreases work)
+        (body
+          (set! work (- work 1))
+          (set! changed false)
+          (for j 57344 (at s 65535)
+            (body
+              (let edge (at s j))
+              (let dest (+ 53248 (& (>> edge 16) 4095)))
+              (when (!= 0 (& (at s dest) (<< 1 (& edge 63))))
+                (body
+                  (let i (+ 53248 (>> edge 32)))
+                  (let bit (<< 1 (& (>> edge 8) 63)))
+                  (when (== 0 (& (at s i) bit))
+                    (body
+                      (set! changed true)
+                      (put s i (| (at s i) bit))))))))))
+      (for i 0 (len fs)
+        (body
+          (let f (ref (at fs i)))
+          (when (== (field f policy) 8)
+            (body
+              (let missing
+                (& (at s (+ 49152 i)) (^ 0xffffffffffffffff (at s (+ 53248 i)))))
+              (put s (+ 49152 i) missing)
+              (let forwarded (& (>> (field f extra) 32) 0x7fffffff))
+              (when (!= (& missing forwarded) missing)
+                (body
+                  (return false)))))))
       (for j 57344 (at s 65535)
         (body
           (let edge (at s j))
-          (let dest (+ 53248 (& (>> edge 16) 4095)))
-          (when (!= 0 (& (at s dest) (<< 1 (& edge 63))))
+          (let missing (at s (+ 49152 (& (>> edge 16) 4095))))
+          (when (!= 0 (& missing (<< 1 (& edge 63))))
             (body
-              (let i (+ 49152 (>> edge 32)))
-              (let bit (<< 1 (& (>> edge 8) 63)))
-              (put s i (& (at s i) (^ bit 0xffffffffffffffff)))))))
-      (for i 0 (len (field a fs))
-        (body
-          (when
-            (and (== (field (at (field a fs) i) policy) 8) (!= (at s (+ 49152 i)) 0))
-            (body
-              (return false)))))
+              (let seen (at s (+ 53248 (>> edge 32))))
+              (when (== 0 (& seen (<< 1 (& (>> edge 8) 63))))
+                (body
+                  (return false)))))))
       (return true)))
 
   (fn ct-cfg (params (a (ref Machine)) (i u64)) bool
     (uses (write a))
-    (bounds (stack 640) (steps 70368744177664))
+    (bounds (stack 656) (steps 70368744177664))
 
     (body
       (let f (ref (at (field a fs) i)))
@@ -2316,6 +2405,8 @@
       (put s 390 (+ 0x400000 (len d)))
       (put s 391 0)
       (put s 392 0)
+      (put s 393 (field f prev))
+      (put s 394 0)
       (when (not (ct-join s entry))
         (body
           (return false)))
@@ -2347,12 +2438,13 @@
                   (when (or (== n 0) (< depth (+ base drop)))
                     (body
                       (return false)))
-                  (when
-                    (not
-                      (ct-mapping s
-                        (field (at (field a edges) (- (field a used) 1)) dest)))
+                  (let dest (field (at (field a edges) (- (field a used) 1)) dest))
+                  (when (not (ct-mapping s dest))
                     (body
                       (return false)))
+                  (let callee (ref (at (field a fs) dest)))
+                  (call ct-site s callee)
+                  (put s 0 (>> (field callee prev) 31))
                   (put s 385 (- depth drop))))
               (when (== n 0)
                 (body
@@ -2376,10 +2468,89 @@
                 (body
                   (set! (field f local) (at s 385))))
               (put s 387 (+ pc n))))))
+      (set! (field f peak) (u64 (== (at s 394) 1)))
       (put s (+ 49152 i) (& (at s 391) (^ 0xffffffffffffffff (at s 392))))
       (put s (+ 53248 i) (at s 392))
       (set! (field f last) (field a used))
       (return true)))
+
+  (meta ct-fixpoint
+    "prev holds candidate scalar facts and a public-return bit at 31. extra collects incoming intersections; peak temporarily holds the all-exits return fact. Start with no facts. An incomplete round can only suggest candidates: accept only a complete CFG replay validating every fact used. Cycles still fail in peaks. Reset CT scratch before computing stack peaks.")
+
+  (fn ct-scan (params (a (ref Machine)) (entry u64)) bool
+    (uses (write a))
+    (bounds (stack 896) (steps 360287970189639680))
+
+    (body
+      (let fs (field a fs))
+      (let base (field a used))
+      (let n (len fs))
+      (var rounds u64 1)
+      (when (<= n 256)
+        (body
+          (set! rounds 16)))
+      (for pass 0 rounds
+        (body
+          (set! (field a used) base)
+          (put (field a pending) 65535 57344)
+          (for i 0 n
+            (body
+              (let f (ref (at fs i)))
+              (when (== (field f policy) 8)
+                (body
+                  (set! (field f extra) 0)
+                  (set! (field f peak) 0)))))
+          (for j 0 (+ base 1)
+            (body
+              (var dest u64 entry)
+              (when (< j base)
+                (body
+                  (set! dest (field (at (field a edges) j) dest))))
+              (let f (ref (at fs dest)))
+              (when (== (field f policy) 8)
+                (body
+                  (set! (field f extra) 0x8000000000000000)))))
+          (var complete bool true)
+          (for i 0 n
+            (body
+              (when (== (field (at fs i) policy) 8)
+                (body
+                  (when (not (ct-cfg a i))
+                    (body
+                      (set! complete false)))))))
+          (var changed bool false)
+          (for i 0 n
+            (body
+              (let f (ref (at fs i)))
+              (when (== (field f policy) 8)
+                (body
+                  (let claim (field f prev))
+                  (let facts (| (& (field f extra) 0x7fffffff) (<< (field f peak) 31)))
+                  (when (!= (& facts claim) claim)
+                    (body
+                      (set! complete false)))
+                  (when (!= facts claim)
+                    (body
+                      (set! changed true)))
+                  (set! (field f prev) facts)))))
+          (when complete
+            (body
+              (when (not (ct-evidence a))
+                (body
+                  (return false)))
+              (for i 0 n
+                (body
+                  (let f (ref (at fs i)))
+                  (when (== (field f policy) 8)
+                    (body
+                      (set! (field f prev) 0)
+                      (set! (field f extra) 0)
+                      (set! (field f peak) 0)))))
+              (return true)))
+          (when (not changed)
+            (body
+              (return false)))))
+      (return false)))
 
   (meta machine-stack
     "Drop guarded edges into counter 1 to obtain a DAG. Iterate once per available unit of that shared budget. Direct self-edges on counters 2..4 are summarized separately. Any remaining cycle is unbounded.")
@@ -2516,7 +2687,7 @@
 
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
     (uses (read d) (write work))
-    (bounds (stack 1136) (steps 576460752303423488))
+    (bounds (stack 1392) (steps 576460752303423488))
     (spec
       (requires (disjoint d work))
       (ensures
@@ -2601,13 +2772,9 @@
       (for i 0 n
         (invariant (<= i n))
         (body
-          (if (== (field (at fs i) policy) 8)
-            (body
-              (when (not (ct-cfg a i))
-                (body
-                  (return false))))
+          (when (!= (field (at fs i) policy) 8)
             (body
               (when (not (frame-cfg a i))
                 (body
                   (return false)))))))
-      (return (and (ct-evidence a) (peaks a))))))
+      (return (and (ct-scan a entry) (peaks a))))))
