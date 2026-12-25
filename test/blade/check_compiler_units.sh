@@ -27,7 +27,7 @@ done
 cmp "$d/proof.corpus" "$d/boot-proof.corpus"
 cmp "$d/proof.stats" "$d/boot-proof.stats"
 IFS= read -r stats <"$d/proof.stats"
-printf '%s boot_proof_matches=136\n' "$stats"
+printf '%s boot_proof_matches=197\n' "$stats"
 
 # Compile Main.backend verbatim without the CLI's competing main symbol.
 expose tval 'image-proof'
@@ -69,9 +69,10 @@ for mode in dev release; do
         status "$((n*8+6))" "$d/out" "$@"
         probe=$((probe+1))
     done
-    for expr in '42' '(+ 3 6)' 'missing' '(/ 3 0)' '(+ 18446744073709551615 1)'; do
+    for expr in '42' '(+ 3 6)' '(<< 21 1)' '(<< 0x8000000000000000 1)' '(<< 1 64)' \
+        'missing' '(/ 3 0)' '(+ 18446744073709551615 1)'; do
         case $expr in
-            42) rc=0; result=42 ;;
+            42|'(<< 21 1)') rc=0; result=42 ;;
             '(+ 3 6)') rc=0; result=9 ;;
             missing) rc=4 ;;
             *) rc=6 ;;
