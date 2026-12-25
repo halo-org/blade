@@ -51,7 +51,7 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "${samples[rounds/2]}"
 }
 
-[[ $(wc -c <build/hex0) == 265 && $(wc -c <build/asm0) == 1433 ]]
+[[ $(wc -c <build/hex0) == 261 && $(wc -c <build/asm0) == 1384 ]]
 trace hex_self build/hex0 seed/hex0.hex build/hex0 16392
 trace hex_asm build/hex0 seed/asm0.hex build/asm0 16392
 build/asm0 <test/fixtures/fib.asm >"$d/fib"
@@ -81,5 +81,5 @@ undefined_read 0x78 7400         # JZ at entry
 undefined_read 0x78 ffc07200     # INC preserves unknown CF
 undefined_read 0x78 1401         # ADC consumes CF
 undefined_read 0x78 48f7e37400   # MUL leaves ZF undefined
-undefined_read 0xbb 70           # SHL by 4 leaves OF undefined
+undefined_read 0xb7 70           # SHL by 4 leaves OF undefined
 echo 'undefined_flag_controls=5'
