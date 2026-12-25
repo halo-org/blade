@@ -10,7 +10,7 @@ of each compiler interface and the ARM64 and WebAssembly subsets.
 
 Run these commands from the repository root on x86-64 Linux. Use a writable
 filesystem that permits execution. The bootstrap runs code from the checkout.
-It needs `/bin/bash`, `mkdir`, `chmod` and `cmp`, not a C compiler, assembler,
+It needs POSIX `/bin/sh`, `mkdir`, `chmod` and `cmp`, not a C compiler, assembler,
 linker, Python or a previous Blade installation.
 
 ```sh
@@ -18,11 +18,13 @@ linker, Python or a previous Blade installation.
 ./check.sh --built build
 ```
 
-The two hex seeds decode to 1,599 bytes. They build the 8,856-byte Lisp0
-interpreter, which runs the boot compiler on the 19 modules in `src/*.blade`.
-The resulting compiler rebuilds itself. The script checks separate Dev and
-Release fixed points byte for byte. The commands here use `build/blade_rel`.
-If you omit the directory argument, the bootstrap writes to `build/bootstrap/`.
+Seed bytes: hex0 257 + asm0 1,318 = 1,575. Lisp0: 7,999 bytes.
+
+The seeds build the Lisp0 interpreter. It runs the boot compiler on
+`src/*.blade`. The resulting compiler rebuilds itself. The script verifies
+the Dev and Release images and checks each fixed point byte for byte.
+The commands here use `build/blade_rel`. Without a directory argument,
+the bootstrap writes to `build/bootstrap/`.
 
 ## Compile a program
 
@@ -67,12 +69,13 @@ of memory. The drivers use Linux `/proc` and can pin benchmarks with `taskset`.
 ```
 
 - `check.sh` builds in a temporary directory by default. It checks syntax,
-  formatting and the public contract and trust view. It reports proved and
+  formatting and the public contract and trust view. With no source paths,
+  it also checks the documented executable sizes. It reports proved and
   unproved clauses. Use [`audit --status`](docs/architecture.md#contract-proof-status)
   to inspect each clause. An accepted contract need not be proved.
 - `test.sh` rebuilds in `build/` and includes all eight workload checksums.
-  `--full` adds compiler contract, grammar, replay, seed, kernel and ARM64
-  checks. Neither mode boots the Multiboot2 guest.
+  `--full` adds compiler contract, grammar, replay, seed, kernel, constant-time,
+  ARM64 and WebAssembly checks. Neither mode boots the Multiboot2 guest.
 - `run_native.sh` uses `build/blade_rel`. Each trial checks the workload
   checksum and times five runs after a warmup. Add `--compare-c` to compare
   with the independent GCC `-O3` baseline.

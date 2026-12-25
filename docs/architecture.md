@@ -2,12 +2,14 @@
 
 ## From hex seeds to a fixed point
 
-[bootstrap.sh](../bootstrap.sh) needs no installed compiler. The two seed
-sizes below count decoded executable bytes, not the text in the hex files.
+Seed bytes: hex0 257 + asm0 1,318 = 1,575. Lisp0: 7,999 bytes.
 
-1. The shell decodes [hex0](../seed/hex0.hex) into 257 bytes. `hex0` reads
-   [asm0](../seed/asm0.hex) to produce a 1,318-byte assembler.
-2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the 7,999-byte Lisp0
+[bootstrap.sh](../bootstrap.sh) needs no installed compiler. The sizes
+count executable bytes, not the text in the hex and assembly files.
+
+1. The shell decodes [hex0](../seed/hex0.hex). `hex0` reads
+   [asm0](../seed/asm0.hex) to produce the assembler.
+2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the Lisp0
    interpreter. Lisp0 runs [boot.lisp](../boot/boot.lisp) to compile the 19
    top-level `src/*.blade` modules into `blade0`. The boot compiler erases
    proof annotations. It does not verify them.
@@ -27,15 +29,14 @@ of those compilers produced it. Success means the audits and comparisons
 passed for these inputs. A compiler that reproduces its own bug can reach a
 fixed point. The seed code, host and compiler implementations remain trusted.
 
-The two seeds total 1,575 bytes.
-They depend on Linux x86-64 static process entry, including initially zero
-RDX for `hex0`'s buffer size. `test/blade/check_verify_seed.sh` replays both
+The seeds depend on Linux x86-64 static process entry, including initially
+zero RDX for `hex0`'s buffer size. `test/blade/check_verify_seed.sh` replays both
 seeds and checks their output, stack use and condition flag reads. Assembling
 `lisp0` uses 48 bytes of stack. The all-path bound is 56 bytes, including
 failure inside the operand parser. `make -C test/elf_audit check` checks
 this bound against a native run and pins both images by digest.
 
-The 7,999-byte Lisp0 image uses short jumps for nearby labels. A line
+The Lisp0 image uses short jumps for nearby labels. A line
 such as `db 0x75 db 238  # rel8 jne install_dispatch` encodes a signed
 displacement from the end of that instruction (238 means -18). Run
 `test/blade/check_verify_seed.sh` after moving code. It labels each site
@@ -75,7 +76,9 @@ contracts. It prints a compact view of exports, axioms and transitive trust
 dependencies. Private assumptions can appear through imports. A missing
 dependency is reported as external.
 
-[check.sh](../check.sh) checks `src/` by default. It compares each file with
+With no source paths, [check.sh](../check.sh) checks `src/` and compares the
+size lines here and in the README with the built executables. For both
+default and explicit source paths, it compares each file with
 its formatted bytes, compares Dev and Release audits, and rejects duplicate
 modules or undeclared external imports. Use `--external NAME` for an intended
 external dependency. Use `--full` for full S1 instead of Core. To inspect
@@ -121,7 +124,10 @@ clauses. `unproved_export_clauses` is the subset that fails `--strict`.
 ## Native x86-64 interfaces
 
 [Main](../src/main.blade) chooses the pipeline by command syntax. The number
-of files does not select the verifier.
+of files does not select the verifier. Direct compilation accepts up to 62
+input files without flags. Each optional flag takes one input slot. The
+combined source must be smaller than 2 MiB. `verify` rejects images over
+4 MiB.
 
 | Command after `blade_rel` | Result |
 | --- | --- |
@@ -163,17 +169,19 @@ by `and`. It can keep one symbolic upper bound against an unshifted parameter
 or its length. Ground-only checks, opaque predicates and circular dependencies
 do not supply postconditions.
 
-Two optional flags precede the input files:
+Two optional flags go after `build` or `--mode=...` and before the input
+files. Use each at most once, in either order:
 
 - `--nonfunc` checks a restricted cost and termination model. It counts
   cumulative mapping requests and structural steps, including declared
   callee costs. Unsupported costs or rankings fail this check. These are not
   measurements of resident memory or elapsed time.
 - `--cache` uses [interface and proof records](../src/cache.blade) beside the
-  source files. Interface hashes include dependency digests and headers,
-  including private assumptions. A proof hit supplies a certificate, not a
-  verdict. The compiler regenerates the condition and replays the certificate.
-  Corrupt records are errors, not cache misses.
+  source files (`.biface` and `.bproof`). Interface hashes include
+  dependency digests and headers, including private assumptions. A proof
+  hit supplies a certificate, not a verdict. The compiler regenerates the
+  condition and replays the certificate. Corrupt records are errors, not
+  cache misses.
 
 ### Native audit
 
@@ -189,6 +197,15 @@ not a hardware timing guarantee. Trace comparisons cover only the inputs
 run. Standalone `verify` checks the image and its embedded policy, not a
 correspondence to a supplied source program. It does not authenticate the
 image or validate other architectures.
+
+[The native CT tests](../test/blade/check_ct_verify.sh) verify Dev and
+Release images of `ct`, `sha256` and `hmac` with their dependencies.
+`chacha20` passes with a [closed harness](../test/blade/ct_verify_chacha20.blade)
+that calls all six APIs with public indices and initial counters. The
+verifier infers these facts from the calls. It rejects an uncalled
+`chacha20-xor` whose counter has no such evidence. In both modes, `verify` also
+rejects the separate RFC 8439 vector harness with status 8. Passing its
+vectors and trace comparisons does not certify that image.
 
 ### Single-module certificate
 
@@ -217,31 +234,47 @@ are part of the trust boundary.
 
 ## Cross-target writers
 
-These commands take one source file and use neither the x86-64 audit nor
-the single-module certificate pipeline.
+These commands take one source file of at most 1 MiB. Neither uses the
+x86-64 audit or the single-module certificate pipeline.
 
 ```sh
 build/blade_rel build --target=arm64 test/arm64/hello.blade -o build/hello.arm64
 build/blade_rel build --target=wasm32 test/wasm32_native/fib.blade -o build/fib.wasm
 ```
 
-- [ARM64](../src/arm64.blade) encodes an explicit `(meta arm64 ...)`
-  instruction list and optional bytes or words into a Linux ELF. This is
-  not general Core cross-compilation. The [native tests](../test/arm64/check.sh)
-  check headers, instructions, data and rejected inputs without running an
-  ARM guest.
-- [Wasm32](../src/wasm32.blade) emits freestanding WebAssembly for a subset
-  with i32 operations and named calls. Slice parameters are byte addresses.
-  The host supplies sufficient disjoint storage. `(meta linear-memory true)`
-  enables additional memory operations and stack-only i64, f32 and v128
-  values. Memory bounds are not individual slice bounds.
+[Wasm32](../src/wasm32.blade) emits freestanding WebAssembly for a subset
+with i32 operations and named calls. It supports up to 64 functions and
+127 live locals per function, including parameters. Slice parameters are
+byte addresses. The host supplies sufficient disjoint storage.
+`(meta linear-memory true)` enables additional memory operations and
+stack-only i64, f32 and v128 values. Memory bounds are not individual
+slice bounds. [The native validator](../test/wasm32_native/check_pure.sh)
+checks the module structure and compares bytes across three compiler
+stages. It does not run WebAssembly.
+
+[ARM64](../src/arm64.blade) accepts two input forms:
+
+- `(meta arm64 ...)` encodes an explicit instruction list and optional
+  bytes or words into a Linux ELF.
+- An exported `run` function with three i32 arguments and one i32 result
+  can use the linear-memory subset. The backend lowers the Wasm32 stack
+  instructions to AArch64. The ELF entry is a callable function, not a
+  Linux startup routine. Supply the arguments in `w0` through `w2` and
+  the memory base in `x3`. The result is in `w0`.
+
+[The ARM64 tests](../test/arm64/check.sh) compare output from three compiler
+stages and check headers, instructions, data and rejected inputs. They run
+the eight linear-memory workloads through an [ELF simulator](../test/arm64/sim.blade)
+on x86-64, not on ARM hardware.
 
 ## Independent tests
 
 The native test runner needs neither Python nor a C compiler. Separate host
 oracles compare results against other implementations. The optional
-[test runner](../test/run_all.py) uses Python 3, Make, GCC, Clang, binutils
-and sanitizer runtimes. Its JSON output lists the suites actually run.
+[test runner](../test/run_all.py) uses Python 3.10 or later, Make, GCC,
+Clang, binutils and sanitizer runtimes. Its JSON output lists the suites
+actually run. Run `python3 test/test_asm0_gas.py` separately to compare
+the assembler and its instruction encodings against GNU `as`.
 The native benchmark comparison uses [reference C](../bench/ref_c/) only
 when `--compare-c` is requested.
 
@@ -250,5 +283,5 @@ linker. The [harness](../test/wasm32_native/canonical.mjs) compares bytes
 from three Blade compiler stages, runs dedicated WebAssembly kernels in V8
 and checks full workload outputs. With Clang 21, all eight Blade modules
 were smaller than the corresponding stripped `-Oz` reference modules
-(4,700 versus 6,629 bytes total). This compares module size, not speed or
+(4,449 versus 6,629 bytes total). This compares module size, not speed or
 coverage of the native language.
