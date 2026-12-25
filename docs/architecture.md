@@ -193,6 +193,54 @@ For native builds, put these optional flags before or after `build` or
   condition and replays the certificate. Corrupt records are errors, not
   cache misses.
 
+#### Function instances
+
+Use a named instance to call a template. Supply type names first, then
+function names in `needs` order. There is no inferred argument, global
+operation search or runtime function table.
+
+```text
+(fn earlier (generic T (needs lt (params (x T) (y T)) bool))
+  (params (a T) (b T)) bool
+  (bounds (stack 256) (steps 128))
+  (body (return (lt a b))))
+
+(fn less32 (params (a u32) (b u32)) bool
+  (bounds (stack 32) (steps 16))
+  (body (return (< a b))))
+
+(instance earlier32 earlier u32 less32)
+```
+
+Direct resolves free names in the defining module and actuals in the
+instantiating module. An exported template can use a private generic
+helper whose formals match a subset of its own by name and kind. Each
+consumer reuses private helper instances. Direct self-calls target the
+same instance. Cycles through other instances or operation arguments
+are errors. Expansion shares the 262,143 usable nodes and 4,096
+declaration slots with the input. Boot and other backends reject these
+forms.
+
+Type arguments are unsigned integers or records of primitive scalars.
+Operations take those values or booleans by value and can also return
+`unit`. Their signatures must match exactly. The read-only check follows
+calls and rejects effects other than `read`, mutation, references and
+unknown primitives. A `ct` instance requires `ct` operations.
+
+Each instance enters the ordinary checks with unchanged contracts and
+limits. Use `build --nonfunc` to check costs and gate native publication.
+`audit --status` distinguishes unverified templates from concrete
+clauses. A comparator signature does not prove a strict weak order.
+With templates, `--cache` hashes complete module bodies and the ordered
+requests, including private functions in the import closure. This can
+invalidate more clients than the ordinary opaque-body policy.
+
+[The collection fixture](../test/blade/generics_fn.blade) uses a 64-cell
+ring, a bounded recursive sort and lower-bound search for `u32`, `u64`
+and `Item`. [The test](../test/blade/check_generics_fn.sh) formats the
+corresponding concrete functions, compares line counts and requires
+byte-identical Dev and Release images in each generic/concrete pair.
+
 #### Struct invariants
 
 Direct checks the whole input, including functions that `main` never calls.

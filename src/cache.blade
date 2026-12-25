@@ -221,7 +221,8 @@
     (records (mut-slice u8) 56)
     (index u64 72)
     (hit bool 80)
-    (same-api bool 81))
+    (same-api bool 81)
+    (extra u32 84))
 
   (fn same-bytes (params (a (slice u8)) (b (slice u8))) bool
     (uses (read a b))
@@ -423,7 +424,8 @@
       (pos u64)
       (nodes (slice Node))
       (source (slice u8))
-      (root u64)) u64
+      (root u64)
+      (templates bool)) u64
     (uses (read nodes source) (write dst))
     (bounds (stack 1304) (steps 42949672960))
 
@@ -436,7 +438,7 @@
         (body
           (let node (at nodes i))
           (let k (field node kind))
-          (if (and (== k TokBody) (opaque-body nodes i))
+          (if (and (not templates) (and (== k TokBody) (opaque-body nodes i)))
             (body
               (set! i (field node end)))
             (body
@@ -522,28 +524,37 @@
 
   (const MetaKind u32 39)
 
-  (fn profile (params (nodes (slice Node)) (source (slice u8)) (end u64) (release bool))
-    u8
-    (uses linux (read nodes source))
-    (bounds (stack 248) (steps 42949672960))
+  (fn profile
+    (params
+      (nodes (slice Node))
+      (source (slice u8))
+      (end u64)
+      (release bool)
+      (command (slice u8))) u8
+    (uses (read nodes source command))
+    (bounds (stack 224) (steps 42949672960))
 
     (body
       (when (not release)
         (body
           (return 0)))
-      (when (same-bytes (argv 1) "--mode=trace")
+      (when (same-bytes command "--mode=trace")
         (body
           (return 2)))
-      (when (same-bytes (argv 1) "build")
+      (when (same-bytes command "build")
         (body
           (return 3)))
+      (var skip u64 0)
       (var loop bool false)
       (var intrinsic bool false)
       (for i 1 end
         (invariant (<= i end))
         (body
           (let k (field (at nodes i) kind))
-          (when (or (== k TokFor) (== k TokWhile))
+          (when (and (>= i skip) (== k TokGeneric))
+            (body
+              (set! skip (field (at nodes i) end))))
+          (when (and (>= i skip) (or (== k TokFor) (== k TokWhile)))
             (body
               (set! loop true)))
           (when (== k TokFn)
@@ -572,6 +583,9 @@
           (return 4)))
       (return 1)))
 
+  (meta specialization
+    "Mode bit 4 identifies expansion policy 1. In a template build, retain complete bodies in every dependency digest, including private helpers and operations. Original requests encode the ordered keys. Expanded nodes count against the same arena and their consuming module's proof capacity.")
+
   (meta capacity
     "The first 16 MiB holds at most 2 MiB text + 262144 nodes x (9 header + 40 proof) bytes + 64 modules x (64 dependency hashes + 160 header bytes). Another 16 MiB guarantees a full read window at every cursor.")
 
@@ -582,16 +596,22 @@
       (symbols (slice u32))
       (source (slice u8))
       (release bool)
+      (end u64)
+      (templates bool)
+      (command (slice u8))
       (memory (mut-slice u8))) bool
-    (uses linux (read nodes symbols source) (write rows memory))
-    (bounds (stack 4936) (steps 281474976710656))
+    (uses linux (read nodes symbols source command) (write rows memory))
+    (bounds (stack 4928) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
+        (<= end (len nodes))
         (<= (len rows) 64)
         (<= (len nodes) 262144)
         (<= (len source) 2097152))
-      (ensures (implies result (validated-module-keys rows nodes source release))))
+      (ensures
+        (implies result
+          (validated-module-keys rows nodes source release templates command))))
 
     (body
       (when (!= (len memory) 33554432)
@@ -600,8 +620,10 @@
       (when (== (len rows) 0)
         (body
           (return true)))
-      (let last (field (at rows (- (len rows) 1)) root))
-      (let mode (profile nodes source (field (at nodes last) end) release))
+      (var mode u8 (profile nodes source end release command))
+      (when templates
+        (body
+          (set! mode (| mode 16))))
       (var pos u64 0)
       (var ready u64 0)
       (while (< ready (len rows))
@@ -622,8 +644,10 @@
                       (return false)))
                   (when (> p 1)
                     (body
-                      (let n (headers dst p nodes source root))
-                      (let cap (+ 104 (* 40 (- (field (at nodes root) end) root))))
+                      (let n (headers dst p nodes source root templates))
+                      (let cap
+                        (+ 104
+                          (* 40 (+ row.extra (- (field (at nodes root) end) root)))))
                       (set! row.iface (window dst 0 n))
                       (when (not (lookup row (window dst n 16777216) cap))
                         (body
