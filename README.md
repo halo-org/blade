@@ -18,7 +18,7 @@ compiler, assembler, linker, Python or a previous Blade installation.
 ./check.sh --built build
 ```
 
-Seed bytes: hex0 257 + asm0 1,318 = 1,575. Lisp0: 7,999 bytes.
+Seed bytes: hex0 257 + asm0 1,318 = 1,575. Lisp0: 7,425 bytes.
 
 The seeds build the Lisp0 interpreter. It runs the boot compiler on
 `src/*.blade`. The resulting compiler rebuilds itself. The script verifies
