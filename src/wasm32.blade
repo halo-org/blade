@@ -11,6 +11,12 @@
   (meta limits
     "64 routines, 127 simultaneously live locals including parameters. Expressions use the operand stack; nested scopes reuse local slots.")
 
+  (const InitialBytes u64 131072)
+
+  (const RecordBase u64 16)
+
+  (const FieldBase u64 128)
+
   (struct WProc (layout 32 8)
     (node u64 0)
     (arity u64 8)
@@ -268,6 +274,83 @@
       (call w-require c t (w-is c (+ t 1) "u8"))
       (return code)))
 
+  (meta records
+    "A ref parameter is an i32 byte address. Its type code is 16 plus the nominal struct declaration. Accept only flat, ordered, nonoverlapping byte and word fields.")
+
+  (fn w-record (params (c (ref Wasm)) (name u64)) u64
+    (uses linux (read c))
+    (bounds (stack 248) (steps 34359738368))
+
+    (body
+      (let s (w-name c name))
+      (var i u64 (w-next c (w-next c 2)))
+      (while (< i (w-next c 0))
+        (decreases (- (w-next c 0) i))
+        (body
+          (when (and (== (w-kind c i) TokStruct) (w-is c (+ i 1) s))
+            (body
+              (return i)))
+          (set! i (w-next c i))))
+
+      (call w-require c name false)
+      (return 0)))
+
+  (fn w-param (params (c (ref Wasm)) (t u64)) u64
+    (uses linux (read c))
+    (bounds (stack 288) (steps 68719476736))
+
+    (body
+      (when (== (w-kind c t) 48)
+        (body
+          (return (+ RecordBase (w-record c (+ t 1))))))
+      (return (w-type c t))))
+
+  (fn w-width (params (c (ref Wasm)) (f u64)) u64
+    (uses linux (read c))
+    (bounds (stack 232) (steps 134217728))
+
+    (body
+      (let t (+ f 1))
+      (call w-require c t (== (w-kind c t) TokName))
+      (when (w-is c t "u8")
+        (body
+          (return 1)))
+      (call w-require c t (w-is c t "u32"))
+      (return 4)))
+
+  (fn w-layout (params (c (ref Wasm)) (i u64)) unit
+    (uses linux (read c))
+    (bounds (stack 384) (steps 281474976710656))
+
+    (body
+      (call w-require c i (== (w-record c (+ i 1)) i))
+      (let size (w-number c (+ i 3)))
+      (let align (w-number c (+ i 4)))
+      (call w-require c i (or (== align 1) (== align 4)))
+      (call w-require c i (and (<= size InitialBytes) (== (% size align) 0)))
+      (let first (+ i 5))
+      (var cursor u64 0)
+      (var f u64 first)
+      (while (< f (w-next c i))
+        (decreases (- (w-next c i) f))
+        (body
+          (call w-require c f (== (w-kind c f) TokHead))
+          (let width (w-width c f))
+          (let offset (w-number c (+ f 2)))
+          (call w-require c f (and (<= width align) (== (% offset width) 0)))
+          (call w-require c f (and (<= cursor offset) (<= (+ offset width) size)))
+          (set! cursor (+ offset width))
+          (var prior u64 first)
+          (while (< prior f)
+            (decreases (- f prior))
+            (body
+              (call w-require c f (not (w-is c prior (w-name c f))))
+              (set! prior (w-next c prior))))
+
+          (set! f (w-next c f))))
+
+      (return unit)))
+
   (fn w-find (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
     (bounds (stack 256) (steps 4294967296))
@@ -311,13 +394,11 @@
           (set! (field c peak) (field c top))))
       (return j)))
 
-  (fn w-slot (params (c (ref Wasm)) (i u64)) u64
-    (uses linux (read c))
-    (bounds (stack 256) (steps 8589934592))
+  (fn w-lookup (params (c (ref Wasm)) (s (slice u8))) u64
+    (uses (read c s))
+    (bounds (stack 224) (steps 4294967296))
 
     (body
-      (call w-require c i (== (w-kind c i) TokName))
-      (let s (w-name c i))
       (var j u64 (field c top))
       (while (> j 0)
         (decreases j)
@@ -328,8 +409,7 @@
             (body
               (return j)))))
 
-      (call w-require c i false)
-      (return 0)))
+      (return (field c top))))
 
   (fn w-pair (params (o (ref Buffer)) (op u64) (index u64)) unit
     (uses (write o))
@@ -515,10 +595,10 @@
 
     (body
       (call w-pair o 32 j)
-      (call w-const o 131072)
+      (call w-const o InitialBytes)
       (call w-trap-if o 75)
       (call w-pair o 32 (+ j 1))
-      (call w-const o 131072)
+      (call w-const o InitialBytes)
       (call w-pair o 32 j)
       (call byte o 107)
       (when (== (& ty 1) 1)
@@ -539,7 +619,7 @@
 
   (fn w-length (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 304) (steps 17179869184))
+    (bounds (stack 296) (steps 17179869184))
 
     (body
       (let o (field c out))
@@ -551,9 +631,71 @@
         (body
           (call w-const o (field c words))
           (return unit)))
-      (let j (w-slot c i))
+      (call w-require c i (== (w-kind c i) TokName))
+      (let j (w-lookup c (w-name c i)))
+      (call w-require c i (< j (field c top)))
       (call w-require c i (w-slice (field (at (field c slots) j) ty)))
       (call w-pair o 32 (+ j 1))
+      (return unit)))
+
+  (meta places
+    "Return a local slot or 128 plus a field node. For a field, leave the record address on the stack for the following load or store. An exact local name takes priority over a dotted field.")
+
+  (fn w-member (params (c (ref Wasm)) (i u64) (j u64) (name (slice u8))) u64
+    (uses linux (write c) (read name))
+    (bounds (stack 232) (steps 2199023255552))
+
+    (body
+      (call w-require c i (< j (field c top)))
+      (let ty (field (at (field c slots) j) ty))
+      (call w-require c i (>= ty RecordBase))
+      (let d (- ty RecordBase))
+      (var f u64 (+ d 5))
+      (while (< f (w-next c d))
+        (decreases (- (w-next c d) f))
+        (body
+          (when (w-is c f name)
+            (body
+              (call w-pair (field c out) 32 j)
+              (return (+ FieldBase f))))
+          (set! f (w-next c f))))
+
+      (call w-require c i false)
+      (return 0)))
+
+  (fn w-place (params (c (ref Wasm)) (i u64)) u64
+    (uses linux (write c))
+    (bounds (stack 416) (steps 4398046511104))
+
+    (body
+      (when (== (w-kind c i) 29)
+        (body
+          (call w-require c i (== (w-next c i) (+ i 3)))
+          (call w-require c i (== (w-kind c (+ i 1)) TokName))
+          (return (w-member c i (w-lookup c (w-name c (+ i 1))) (w-name c (+ i 2))))))
+      (call w-require c i (== (w-kind c i) TokName))
+      (let name (w-name c i))
+      (let j (w-lookup c name))
+      (when (< j (field c top))
+        (body
+          (return j)))
+      (for p 1 (len name)
+        (body
+          (when (== (at name p) 46)
+            (body
+              (let key (window name (+ p 1) (- (len name) (+ p 1))))
+              (return (w-member c i (w-lookup c (window name 0 p)) key))))))
+
+      (call w-require c i false)
+      (return 0)))
+
+  (fn w-field-op (params (c (ref Wasm)) (place u64) (store bool)) unit
+    (uses linux (write c))
+    (bounds (stack 328) (steps 2147483648))
+
+    (body
+      (let f (- place FieldBase))
+      (call w-memory (field c out) (w-width c f) (w-number c (+ f 2)) store)
       (return unit)))
 
   (fn w-value (params (c (ref Wasm)) (i u64) (expected u64)) unit
@@ -573,7 +715,12 @@
           (call w-const (field c out) 0)
           (call w-const (field c out) (field c words))
           (return unit)))
-      (let j (w-slot c i))
+      (let j (w-place c i))
+      (when (>= j FieldBase)
+        (body
+          (call w-require c i (== expected 1))
+          (call w-field-op c j false)
+          (return unit)))
       (let ty (field (at (field c slots) j) ty))
       (call w-require c i
         (or (== ty expected) (and (or (== ty 4) (== ty 5)) (== (- ty 2) expected))))
@@ -588,7 +735,7 @@
 
   (fn w-base (params (c (ref Wasm)) (i u64) (store bool)) u64
     (uses linux (write c))
-    (bounds (stack 520) (steps 8796093022208))
+    (bounds (stack 296) (steps 8796093022208))
 
     (body
       (when (== (w-kind c i) TokBytes)
@@ -601,10 +748,11 @@
         (body
           (call w-require c i (not store))
           (return 0)))
-      (let j (w-slot c i))
+      (let j (w-lookup c (w-name c i)))
+      (call w-require c i (< j (field c top)))
       (let ty (field (at (field c slots) j) ty))
       (call w-require c i (and (w-slice ty) (or (not store) (>= ty 4))))
-      (call w-read c i j)
+      (call w-pair (field c out) 32 j)
       (when (== (& ty 1) 0)
         (body
           (return 1)))
@@ -612,17 +760,18 @@
 
   (fn w-scaled (params (c (ref Wasm)) (i u64)) bool
     (uses linux (read c))
-    (bounds (stack 304) (steps 17179869184))
+    (bounds (stack 280) (steps 17179869184))
 
     (body
-      (return
-        (and
-          (== (w-kind c i) TokName)
-          (field (at (field c slots) (w-slot c i)) scaled)))))
+      (when (!= (w-kind c i) TokName)
+        (body
+          (return false)))
+      (let j (w-lookup c (w-name c i)))
+      (return (and (< j (field c top)) (field (at (field c slots) j) scaled)))))
 
   (fn w-offset (params (c (ref Wasm)) (width u64) (i u64)) u64
     (uses linux (write c))
-    (bounds (stack 352) (steps 34359738368))
+    (bounds (stack 328) (steps 34359738368))
 
     (body
       (let o (field c out))
@@ -643,7 +792,7 @@
 
   (fn w-index (params (c (ref Wasm)) (width u64) (base u64) (i u64)) u64
     (uses linux (write c))
-    (bounds (stack 408) (steps 68719476736))
+    (bounds (stack 384) (steps 68719476736))
 
     (body
       (let o (field c out))
@@ -860,7 +1009,7 @@
       (let k (w-kind c i))
       (let a (+ i 1))
       (let end (w-next c i))
-      (when (or (== k TokName) (== k TokBytes))
+      (when (or (== k 29) (or (== k TokName) (== k TokBytes)))
         (body
           (call w-value c i expected)
           (return unit)))
@@ -882,7 +1031,7 @@
                 (decreases (- end p))
                 (body
                   (call w-require c key (< arg (w-next c params-id)))
-                  (call w-expr c p (w-type c (+ arg 1)))
+                  (call w-expr c p (w-param c (+ arg 1)))
                   (set! p (w-next c p))
                   (set! arg (w-next c arg))))
 
@@ -1105,7 +1254,13 @@
           (return unit)))
       (when (== k 51)
         (body
-          (let j (w-slot c a))
+          (let j (w-place c a))
+          (when (>= j FieldBase)
+            (body
+              (call w-expr c b 1)
+              (call w-field-op c j true)
+              (set! (field c barrier) (field o used))
+              (return unit)))
           (call w-require c a (== (field (at (field c slots) j) ty) 1))
           (when (and (and outer (field c spare)) (w-zero c b))
             (body
@@ -1346,7 +1501,7 @@
 
   (fn w-declare (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 416) (steps 137438953472))
+    (bounds (stack 408) (steps 137438953472))
 
     (body
       (let n (field c count))
@@ -1363,7 +1518,7 @@
       (while (< p ret)
         (decreases (- ret p))
         (body
-          (let ty (w-type c (+ p 1)))
+          (let ty (w-param c (+ p 1)))
           (call w-require c p (and (< arity 127) (!= ty 0)))
           (when (> ty 1)
             (body
@@ -1380,7 +1535,7 @@
       (for j 0 n
         (invariant (<= j n))
         (body
-          (let g (at (field c procs) j))
+          (let g (ref (at (field c procs) j)))
           (when (and (== arity (field g arity)) (== result (field g result)))
             (body
               (set! (field f sig) (field g sig))
@@ -1503,8 +1658,13 @@
       (while (< p end)
         (decreases (- end p))
         (body
-          (let ty (w-type c (+ p 1)))
+          (let ty (w-param c (+ p 1)))
           (let j (w-bind c p ty))
+          (when (>= ty RecordBase)
+            (body
+              (call w-pair o 32 j)
+              (call w-const o (- InitialBytes (w-number c (+ (- ty RecordBase) 3))))
+              (call w-trap-if o 75)))
           (when (and (field c checked) (w-slice ty))
             (body
               (call w-bind c 0 1)
@@ -1597,21 +1757,23 @@
         (decreases (- end i))
         (body
           (let k (w-kind c i))
-          (if (== k TokFn)
+          (when (== k TokStruct)
             (body
-              (call w-declare c i))
+              (call w-layout c i)))
+          (when (== k TokFn)
             (body
-              (if (== k 24)
-                (body
-                  (call w-table c i))
-                (body
-                  (call w-require c i (== k 39))
-                  (when (w-is c (+ i 1) "linear-memory")
-                    (body
-                      (call w-require c i
-                        (and (== (w-kind c (+ i 2)) TokTrue) (== (w-next c i) (+ i 3))))
-                      (set! (field c linear) true)
-                      (set! (field c memory) true)))))))
+              (call w-declare c i)))
+          (when (== k 24)
+            (body
+              (call w-table c i)))
+          (call w-require c i
+            (or (or (== k TokStruct) (== k TokFn)) (or (== k 24) (== k 39))))
+          (when (and (== k 39) (w-is c (+ i 1) "linear-memory"))
+            (body
+              (call w-require c i
+                (and (== (w-kind c (+ i 2)) TokTrue) (== (w-next c i) (+ i 3))))
+              (set! (field c linear) true)
+              (set! (field c memory) true)))
           (set! i (w-next c i))))
 
       (let n (field c count))
