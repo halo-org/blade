@@ -1,0 +1,72 @@
+#!/bin/sh
+# Run from any directory. The only external utilities after bootstrap are
+# mkdir and rm; the checker reads the stage-0 ELF, never executes it.
+set -eu
+export LC_ALL=C
+case $0 in */*) cd "${0%/*}/../..";; *) cd ../..;; esac
+boot=boot/boot.lisp
+if [ "$#" -ne 0 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != --boot ]; then
+        printf 'usage: %s [--boot boot/boot.lisp]\n' "$0" >&2
+        exit 2
+    fi
+    boot=$2
+fi
+for name in arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval direct wasm32 main; do
+    [ -f "src/$name.blade" ] || { printf 'missing compiler module: %s\n' "$name" >&2; exit 1; }
+done
+blade=build/blade_rel
+[ -x "$blade" ] && [ -x build/lisp0 ] || ./bootstrap.sh build
+umask 077
+d=build/contracts.$$
+mkdir "$d"
+trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
+set -- src/*.blade
+"$blade" core "$@"
+"$blade" audit "$@" >/dev/null
+"$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade \
+    test/blade/support.blade test/blade/contract_source.blade \
+    test/blade/contract_budgets.blade test/blade/contract_stack.blade \
+    test/blade/check_contracts.blade -o "$d/check"
+# Always rebuild from precisely this ordered list, even with a warm bootstrap.
+build/lisp0 "$boot" "$@" -o "$d/blade0"
+"$d/check" "$d/blade0" "$@"
+
+# Use the real CLI on formatted exports. Keep the code bytes identical
+# between the positive control and the inflated stack/irrelevant post tests.
+probe() {
+    printf '(module Probe (export pass) (import) (fn pass (params (n u64)) u64 (uses) (bounds (stack %s) (heap 0) (steps 32)) %s (body (return n))))\n' \
+        "$1" "$2" >"$d/raw"
+    "$blade" fmt "$d/raw" >"$d/probe.blade"
+}
+reject() {
+    expected=$1
+    shift
+    status=0
+    "$@" >"$d/out" 2>"$d/error" || status=$?
+    if [ "$status" -ne "$expected" ]; then
+        printf 'contract control: expected exit %s, got %s\n' "$expected" "$status" >&2
+        exit 1
+    fi
+}
+valid='(spec (requires true) (ensures (== result n)))'
+probe 16 "$valid"
+"$blade" audit "$d/probe.blade" >/dev/null
+build/lisp0 "$boot" "$@" "$d/probe.blade" -o "$d/control"
+"$d/check" "$d/control" "$@" "$d/probe.blade" >/dev/null
+probe 24 "$valid"
+reject 1 "$d/check" "$d/control" "$@" "$d/probe.blade"
+IFS= read -r why <"$d/error"
+[ "$why" = 'contracts: stack mismatch' ]
+probe 16 '(spec (requires true) (ensures (> result 0)))'
+reject 1 "$d/check" "$d/control" "$@" "$d/probe.blade"
+IFS= read -r why <"$d/error"
+[ "$why" = 'contracts: pass' ]
+for spec in '' '(spec (requires false) (ensures (== result n)))' \
+    '(spec (requires true) (ensures (== n n)))' \
+    '(spec (requires true) (ensures (or (> result n) (not (> result n)))))'; do
+    probe 16 "$spec"
+    reject 4 "$blade" audit "$d/probe.blade"
+done
+printf 'contract_negative_controls=6\n'
