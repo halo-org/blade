@@ -93,3 +93,4 @@ printf 'boot_cli_cases=%d boot_backend_runs=%d\n' "$cli" "$probe"
 "$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade test/blade/support.blade \
     test/blade/contract_source.blade test/blade/backend_interface.blade -o "$d/interface"
 "$d/interface" src/opt.blade src/x64.blade src/elf64.blade src/tval.blade src/main.blade
+. test/blade/library_cases.sh

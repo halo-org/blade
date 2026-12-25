@@ -1,0 +1,284 @@
+(module LibraryMonitor
+  (export main)
+  (import Lex Parse NativeTest ContractSource)
+
+  (meta scope
+    "Instrument only disposable copies. Emit one extra assertion iteration at the final for index. Check while invariants before entry and after each back edge. Trace comparisons always use the original uninstrumented modules.")
+
+  (fn slot (params (f Source) (p u64) (name (slice u8))) u64
+    (uses (read f name))
+    (bounds (stack 1024) (steps 1073741824))
+
+    (body
+      (var i u64 (+ p 1))
+      (while (< i (end f p))
+        (body
+          (when (and (is-head (kind f i)) (same name (word f i)))
+            (body
+              (return i)))
+          (set! i (end f i))))
+      (return 0)))
+
+  (meta special
+    "The source language has no runtime disjoint/public primitives. Check these declarations against the calling convention: the harness supplies a distinct output buffer, and only lengths are public.")
+
+  (fn convention (params (f Source) (clause u64)) unit
+    (uses linux (read f))
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (call need (== (end f clause) (+ clause 3)) "ghost convention")
+      (let x (word f (+ clause 1)))
+      (let y (word f (+ clause 2)))
+      (if (same (word f clause) "public")
+        (body
+          (call need
+            (and
+              (same x "len")
+              (or
+                (or (same y "x") (same y "y"))
+                (or (same y "input") (same y "prefix")))) "public length"))
+        (body
+          (call need
+            (or
+              (and (same x "state") (same y "block"))
+              (and (or (same x "input") (same x "prefix")) (same y "out")))
+            "separate buffers")))
+      (return unit)))
+
+  (fn emit (params (f Source) (node u64) (ghost bool)) unit
+    (uses linux (read f))
+    (bounds (stack 131072) (steps 4294967296))
+
+    (body
+      (let name (word f node))
+      (call text " ")
+      (when (not (is-head (kind f node)))
+        (body
+          (call text name)
+          (return unit)))
+      (var i u64 (+ node 1))
+      (when ghost
+        (body
+          (when (same name "old")
+            (body
+              (call need (same (word f i) "a") "snapshot operand")
+              (call text "ghost-copy")
+              (return unit)))
+          (when (same name "prefix_eq")
+            (body
+              (call need
+                (and (same (word f i) "x") (same (word f (+ i 1)) "y"))
+                "prefix operands")
+              (call text "(<=")
+              (call emit f (+ i 2) true)
+              (call text " mismatch)")
+              (return unit)))
+          (when (same name "sha256.schedule_prefix")
+            (body
+              (call need (same (word f (+ i 1)) "block") "schedule input")
+              (call text "(schedule history")
+              (call emit f i false)
+              (call emit f (+ i 2) false)
+              (call text ")")
+              (return unit)))
+          (when (same name "sha256.round_state")
+            (body
+              (call need
+                (and (same (word f i) "state") (same (word f (+ i 1)) "w"))
+                "state and schedule")
+              (call text "(round-matches history")
+              (for arg (+ i 2) (end f node)
+                (body
+                  (call emit f arg false)))
+              (call text ")")
+              (return unit)))))
+      (call text "(")
+      (call text name)
+      (while (< i (end f node))
+        (body
+          (call emit f i ghost)
+          (set! i (end f i))))
+      (call text ")")
+      (return unit)))
+
+  (fn invariant-checks (params (f Source) (loop u64)) unit
+    (uses linux (read f))
+    (bounds (stack 262144) (steps 1099511627776))
+
+    (body
+      (let inv (slot f loop "invariant"))
+      (call need (!= inv 0) "missing loop invariant")
+      (var j u64 (+ inv 1))
+      (while (< j (end f inv))
+        (body
+          (call text " (assert")
+          (call emit f j true)
+          (call text ")")
+          (set! j (end f j))))
+      (return unit)))
+
+  (fn statements (params (f Source) (body-id u64) (name (slice u8))) unit
+    (uses linux (read f name))
+    (bounds (stack 524288) (steps 1125899906842624))
+
+    (body
+      (var i u64 (+ body-id 1))
+      (while (< i (end f body-id))
+        (body
+          (let k (kind f i))
+          (let p (+ i 1))
+          (if (== k TokFor)
+            (body
+              (let start (+ p 1))
+              (let stop (end f start))
+              (call text " (for")
+              (call emit f p false)
+              (call emit f start false)
+              (call text " (+ 1")
+              (call emit f stop false)
+              (call text ") (body")
+              (call invariant-checks f i)
+              (call text " (when (<")
+              (call emit f p false)
+              (call emit f stop false)
+              (call text ") (body")
+              (call statements f (slot f i "body") name)
+              (call text "))))"))
+            (body
+              (if (== k TokWhile)
+                (body
+                  (let dec (slot f i "decreases"))
+                  (call need (!= dec 0) "missing measure")
+                  (call invariant-checks f i)
+                  (call text " (while")
+                  (call emit f p false)
+                  (call text " (body (let before-")
+                  (call report i)
+                  (call emit f (+ 1 dec) true)
+                  (call text ")")
+                  (call statements f (slot f i "body") name)
+                  (call text " (assert (<")
+                  (call emit f (+ 1 dec) true)
+                  (call text " before-")
+                  (call report i)
+                  (call text "))")
+                  (call invariant-checks f i)
+                  (call text "))"))
+                (body
+                  (if (or (== k TokIf) (== k TokWhen))
+                    (body
+                      (call text " (")
+                      (call text (word f i))
+                      (call emit f p false)
+                      (var j u64 (end f p))
+                      (while (< j (end f i))
+                        (body
+                          (call text " (body")
+                          (call statements f j name)
+                          (call text ")")
+                          (set! j (end f j))))
+                      (call text ")"))
+                    (body
+                      (when
+                        (and
+                          (same name "sort_range")
+                          (and (same (word f i) "call") (same (word f p) name)))
+                        (body
+                          (call text " (assert (< (* 2 (-")
+                          (call emit f (+ p 3) false)
+                          (call emit f (+ p 2) false)
+                          (call text ")) (- end start)))")))
+                      (when (same (word f i) "return")
+                        (body
+                          (when (same name "sort_range")
+                            (body
+                              (call text
+                                " (assert (sort_window ghost-copy a start end end end))")))
+                          (when (same name "swap")
+                            (body
+                              (call text " (assert (swapped ghost-copy a i j))")))
+                          (when (same name "compress")
+                            (body
+                              (call text
+                                " (for index 0 8 (body (assert (== (at state index) (at expected index)))))")))))
+                      (call emit f i false)))))))
+          (set! i (end f i))))
+      (return unit)))
+
+  (fn instrument (params (f Source) (d u64)) unit
+    (uses linux (read f))
+    (bounds (stack 1048576) (steps 1152921504606846976))
+
+    (body
+      (let name (word f (+ d 1)))
+      (let b (slot f d "body"))
+      (let spec (slot f d "spec"))
+      (let proof (slot f d "proof"))
+      (call need
+        (and
+          (and (!= spec 0) (!= proof 0))
+          (and (== (end f spec) proof) (== (end f proof) b))) name)
+      (call text " (fn")
+      (var j u64 (+ d 1))
+      (while (< j b)
+        (body
+          (call emit f j false)
+          (set! j (end f j))))
+      (call text " (body")
+      (let pre (slot f spec "requires"))
+      (when (!= pre 0)
+        (body
+          (set! j (+ pre 1))
+          (while (< j (end f pre))
+            (body
+              (let op (word f j))
+              (if (or (same op "public") (same op "disjoint"))
+                (body
+                  (call convention f j))
+                (body
+                  (call text " (when (not")
+                  (call emit f j true)
+                  (call text ") (body (call exit-group 89)))")))
+              (set! j (end f j))))))
+      (when (same name "ct_eq_bytes")
+        (body
+          (call text " (let mismatch (first-change x y))")))
+      (when (or (same name "sort_range") (same name "swap"))
+        (body
+          (call text
+            " (var ghost-copy (array u32 1024)) (call snapshot a ghost-copy)")))
+      (when (same name "compress")
+        (body
+          (call text
+            " (var history (array u32 584)) (var expected (array u32 8)) (call snapshot state expected) (call capture expected K block history)")))
+      (call statements f b name)
+      (call text "))\n")
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 2097152) (heap 4194304) (steps 4611686018427387904))
+
+    (body
+      (let raw (load (argv 1) 65536))
+      (let ts (view-as Token (mmap 786432)))
+      (let ns (view-as Node (mmap 1310720)))
+      (let nn (parse (window ts 0 (lex raw ts)) ns))
+      (call need (> nn 0) (argv 1))
+      (let f (Source raw (window ns 0 nn)))
+      (call text "(module ")
+      (call text (word f 1))
+      (call emit f 2 false)
+      (call text " (import Predicates Reference)\n")
+      (var i u64 (end f (end f 2)))
+      (while (< i nn)
+        (body
+          (if (== (kind f i) TokFn)
+            (body
+              (call instrument f i))
+            (body
+              (call emit f i false)))
+          (set! i (end f i))))
+      (call text ")\n")
+      (return 0))))
