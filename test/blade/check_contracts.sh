@@ -26,7 +26,12 @@ trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
 set -- src/*.blade
 "$blade" core "$@"
-"$blade" audit "$@" >/dev/null
+"$blade" audit "$@" >"$d/view"
+while IFS= read -r line; do
+    case $line in
+        *'(external '*|*'(ambiguous '*) echo 'open compiler imports' >&2; exit 1 ;;
+    esac
+done <"$d/view"
 compile() {
     "$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade \
         test/blade/support.blade test/blade/contract_source.blade \
