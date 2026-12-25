@@ -321,35 +321,61 @@ The [native validator](../test/wasm32_native/check_pure.sh) checks module
 structure and compares bytes across three compiler stages. It does not
 run WebAssembly.
 
-[ARM64](../src/arm64.blade) accepts two input forms:
+[ARM64](../src/arm64.blade) accepts an explicit instruction list under
+`(meta arm64 ...)` or a Core module with one export named `run`. The first form
+encodes instructions and optional bytes or words into a Linux ELF. The
+second lowers the in-process Wasm32 stack instructions directly to AArch64.
+No Wasm runtime is linked. The default ELF entry is a callable function.
 
-- `(meta arm64 ...)` encodes an explicit instruction list and optional
-  bytes or words into a Linux ELF.
-- An exported `run` function with three i32 arguments and one i32 result
-  can use the linear-memory subset. The backend lowers the Wasm32 stack
-  instructions to AArch64, ranking locals by use and nesting depth, keeping
-  expression operands in registers and saving live values across nested calls. The ELF entry is a callable function, not a
-  Linux startup routine. Supply the arguments in `w0` through `w2` and
-  the memory base in `x3`. The result is in `w0`.
+### AArch64 Core calling convention
+
+Pass byte offsets relative to a caller-supplied linear memory base. The
+result is one i32 in `w0`. Each scalar or struct reference uses one word.
+With `(meta checked-slices true)`, each slice uses two words, a byte offset
+and an element count. Otherwise a slice uses only its byte offset.
+
+| `run` arguments | Argument registers | Memory base |
+| --- | --- | --- |
+| Three words (for example, a checked slice and a record reference) | `w0` through `w2` | `x3` |
+| Two checked slices | `w0` through `w3` | `x4` |
+
+The checked ABI requires at least 131,072 bytes of word-aligned memory.
+The optional u32 table and decoded byte strings occupy at most the first
+65,536 bytes. The entry code initializes this data on each invocation.
+Keep caller buffers disjoint from it. Slice extents, element indices and
+record extents use the same checks as Wasm32. A record reference must
+also meet its declared alignment. A failed check executes `BRK #1`.
+Raw linear-memory operations still rely on caller preconditions.
+
+Internal calls accept up to eight argument words and return one i32 or
+unit. The backend keeps operands in registers and saves live values across
+calls. It supports eight operand slots in leaves and twelve in callers,
+with floating-point and vector values restricted to the first eight.
+See the [byte slice](../test/arm64/slices.blade),
+[word slice](../test/arm64/words.blade) and
+[record](../test/arm64/records.blade) examples.
 
 ### AArch64 Linux filters
 
-For a standalone stdin-to-stdout filter, add `(meta arm64-linux true)` to a
-`(meta linear-memory true)` module with a three-argument `run` export.
-The [example](../test/arm64/filter.blade) also supplies an optional byte
-string after `true`. The startup code maps 128 KiB and initializes it once:
+For a standalone stdin-to-stdout filter, add `(meta arm64-linux true)`.
+The [raw memory example](../test/arm64/filter.blade) also supplies an
+optional byte string after `true`. The startup code maps 128 KiB of linear
+memory and initializes it once:
 
 | Byte offset | Contents |
 | ---: | --- |
-| 0 | Optional word table, up to 16 KiB |
+| 0 | Optional word table and static strings, up to 16 KiB combined |
 | 16384 | Little-endian u32 string length followed by up to 16380 bytes |
 | 32768 | Input chunk, up to 32768 bytes |
 | 65536 | Output space, up to 65536 bytes |
 
-For each nonempty read the entry calls `run(32768, count, 65536)`. Return the
-number of bytes to write. Chunk boundaries depend on the input stream.
-Startup retries short writes and exits with status 0 at EOF or 65 on an I/O
-error, mapping failure or oversized result. These are native accesses, not
+For each nonempty read the entry calls `run(32768, count, 65536)`. A checked
+input slice receives the byte offset and count. A checked output slice
+must be mutable and receives a fourth word, its 65,536-byte capacity.
+Checked filter slices must have byte elements. Return the number
+of bytes to write. Chunk boundaries depend on the input stream. Startup
+retries short writes and exits with status 0 at EOF or 65 on an I/O error,
+mapping failure or oversized result. These are native accesses, not
 sandboxed Wasm. The program must respect the layout and buffer extents.
 
 ```sh
@@ -360,7 +386,12 @@ printf 'Hello!\n' | build/filter.host
 ```
 
 The [translator](../test/arm64/sim.blade) decodes the ELF independently on
-x86-64. Its normal callable mode rejects system calls. `--linux` emulates one
+x86-64. Callable mode rejects system calls. Feed it six little-endian u32
+words (three argument words, input byte count, result address, result byte
+count) followed by the bytes to place at the first address. For two checked
+slices use `--slices` and append the second element count as a seventh word
+before the input bytes. The simulator returns 67 for a checked bounds or
+alignment trap. `--linux` emulates one
 fixed anonymous mapping and permits only bounded stdin reads, stdout writes
 and process exit. It limits writes to 4096 bytes to exercise the retry loop
 and exits with 66 on runtime checks, distinct from the filter error code.
