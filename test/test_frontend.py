@@ -64,6 +64,8 @@ def expr(x, refs):
         symbol='->' if args[0] in refs else '.'
         return '('+expr(args[0],refs)+')'+symbol+name(args[1])
     a=[expr(y,refs) for y in args]
+    if op=='u64':
+        return '(u64)('+a[0]+')'
     if op=='len':
         return '('+a[0]+').len'
     if op=='at':
