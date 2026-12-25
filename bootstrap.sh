@@ -24,11 +24,26 @@ chmod +x "$D/lisp0"
 
 "$D/lisp0" boot/boot.lisp src/*.blade -o "$D/blade0"
 chmod +x "$D/blade0"
+
+# Start a Release chain alongside Dev. The extra image from blade0 must
+# match the one from blade1. Wait on failure too, so no compiler can
+# keep writing after the driver returns to its caller.
+trap 'wait' EXIT
+(
+    "$D/blade0" --mode=release src/*.blade -o "$D/blade_rel0"
+    "$D/blade_rel0" --mode=release src/*.blade -o "$D/blade_rel2"
+) &
+release=$!
 "$D/blade0" --mode=dev src/*.blade -o "$D/blade1"
-"$D/blade1" --mode=dev src/*.blade -o "$D/blade2"
-cmp "$D/blade1" "$D/blade2"
-"$D/blade1" verify "$D/blade1"
+"$D/blade1" --mode=dev src/*.blade -o "$D/blade2" &
+dev=$!
+"$D/blade1" verify "$D/blade1" &
+verify_dev=$!
 "$D/blade1" --mode=release src/*.blade -o "$D/blade_rel"
-"$D/blade_rel" --mode=release src/*.blade -o "$D/blade_rel2"
+wait "$dev"
+wait "$verify_dev"
+wait "$release"
+cmp "$D/blade1" "$D/blade2"
+cmp "$D/blade_rel" "$D/blade_rel0"
 cmp "$D/blade_rel" "$D/blade_rel2"
 "$D/blade_rel" verify "$D/blade_rel"

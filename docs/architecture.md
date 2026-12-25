@@ -13,7 +13,11 @@ Each subsequent build compiles the same source files. The library modules in
 | Mode | Compiler chain | Required byte equality |
 | --- | --- | --- |
 | Dev | `blade0` builds `blade1` which builds `blade2` | `blade1` and `blade2` |
-| Release | `blade1` builds `blade_rel` which builds `blade_rel2` | `blade_rel` and `blade_rel2` |
+| Release | `blade0` builds `blade_rel0` which builds `blade_rel2`. `blade1` builds `blade_rel`. | All three Release images |
+
+The Dev and Release chains run in parallel. The extra Release build checks
+that both `blade0` and `blade1` produce the same compiler. The driver runs up
+to three compilers at once, trading CPU time and memory for lower latency.
 
 These comparisons establish fixed points for these inputs. A compiler that
 reproduces a bug can also reach a fixed point.
