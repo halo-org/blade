@@ -76,6 +76,7 @@
     (invariants bool 356)
     (preserving bool 357)
     (matches bool 358)
+    (sans u8 359)
     (saves u64 360)
     (spills u64 368)
     (loop-id u64 376)
@@ -944,9 +945,6 @@
                           (set! found d)))
                       (set! v (next c v))))))))))
 
-      (when (== found 0)
-        (body
-          (call die c id 12)))
       (return found)))
 
   (fn case-payload-node (params (c (ref Driver)) (id u64)) u64
@@ -4698,6 +4696,9 @@
       (when (== d 0)
         (body
           (let parent (constructor-owner c id))
+          (when (== parent 0)
+            (body
+              (call die c id 12)))
           (let v (field-id c parent id))
           (let present (< (+ v 2) (next c v)))
           (call arity c id end (u64 present))
@@ -4971,6 +4972,26 @@
       (call le o 0xc1450f48d285 6)
       (return t)))
 
+  (fn ambient (params (s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 104) (steps 1099511627776))
+
+    (body
+      (when
+        (or
+          (equal s "clock_gettime")
+          (and (== (len s) 8) (equal (window s 0 7) "syscall")))
+        (body
+          (return true)))
+      (return
+        (or
+          (or (equal s "argc") (equal s "argv"))
+          (or
+            (or (equal s "read") (equal s "write"))
+            (or
+              (or (equal s "openat") (equal s "close"))
+              (or (equal s "exit-group") (equal s "mmap"))))))))
+
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
     (bounds (stack 264208) (steps 72057594037927936))
@@ -5230,15 +5251,7 @@
             (body
               (return base)))
           (return packed)))
-      (when
-        (and c.web
-          (or
-            (or (equal s "argc") (equal s "argv"))
-            (or
-              (or (equal s "read") (equal s "write"))
-              (or
-                (or (equal s "openat") (equal s "close"))
-                (or (equal s "exit-group") (equal s "mmap"))))))
+      (when (and c.web (ambient s))
         (body
           (call die c id 46)))
       (when (equal s "argc")
@@ -8423,7 +8436,7 @@
       (for i 1 n
         (invariant (<= i n))
         (body
-          (when (!= i mode)
+          (when (and (!= i mode) (!= i c.sans))
             (body
               (let flag (argv i))
               (if (equal flag "--cache")
@@ -8440,13 +8453,20 @@
                           (return n)))
                       (set! c.invariants true))
                     (body
-                      (when (not (equal flag "--nonfunc"))
+                      (if (equal flag "--sans-io")
                         (body
-                          (return i)))
-                      (when (field c strict)
+                          (when (!= c.sans 0)
+                            (body
+                              (return n)))
+                          (set! c.sans (u8 (+ i 1))))
                         (body
-                          (return n)))
-                      (set! (field c strict) true)))))))))
+                          (when (not (equal flag "--nonfunc"))
+                            (body
+                              (return i)))
+                          (when (field c strict)
+                            (body
+                              (return n)))
+                          (set! (field c strict) true)))))))))))
 
       (return n)))
 
@@ -12039,12 +12059,336 @@
       (call instance-graph c)
       (return unit)))
 
-  (fn assemble (params (c (ref Driver)) (checking bool)) bool
+  (fn effect-error (params (c (ref Driver)) (d u64) (op (slice u8))) unit
+    (uses linux (read c op))
+    (bounds (stack 144) (steps 1099511627776))
+
+    (body
+      (call write 2 "sans-io: ")
+      (when (!= d 0)
+        (body
+          (call write 2 (word c (+ (owner c d) 1)))
+          (call write 2 ".")
+          (call write 2 (word c (+ d 1)))
+          (call write 2 ": ")))
+      (call write 2 op)
+      (call write 2 "\n")
+      (call exit-group 56)
+      (return unit)))
+
+  (fn capability (params (c (ref Driver)) (d u64) (p u64)) u64
+    (uses linux (read c))
+    (bounds (stack 264) (steps 4398046511104))
+
+    (body
+      (let uses-id (slot c d 59))
+      (var mode u64 0)
+      (when (!= uses-id 0)
+        (body
+          (var i u64 (+ uses-id 1))
+          (while (< i (next c uses-id))
+            (decreases (- (next c uses-id) i))
+            (body
+              (let s (word c i))
+              (let writing (equal s "write"))
+              (when (or (!= (kind c i) TokHead) (not (or writing (equal s "read"))))
+                (body
+                  (call effect-error c d s)))
+              (for j (+ i 1) (next c i)
+                (body
+                  (when (or (== p d) (same c p j))
+                    (body
+                      (set! mode (| mode (+ 1 (u64 writing))))))))
+
+              (set! i (next c i))))))
+      (return mode)))
+
+  (fn check-axioms (params (c (ref Driver)) (m u64) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 192) (steps 4398046511104))
+
+    (body
+      (var decl u64 (next c (next c (+ m 2))))
+      (while (< decl (next c m))
+        (decreases (- (next c m) decl))
+        (body
+          (when (== (kind c decl) TokAxiom)
+            (body
+              (call effect-error c d "axiom")))
+          (set! decl (next c decl))))
+
+      (return unit)))
+
+  (fn effect-header (params (c (ref Driver)) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 408) (steps 281474976710656))
+
+    (body
+      (let m (owner c d))
+      (call check-axioms c m d)
+      (when (!= m (owner c (last-child c d)))
+        (body
+          (call check-axioms c (owner c (last-child c d)) d)))
+      (when (!= (budget-heap c (slot c d TokBounds)) 0)
+        (body
+          (call effect-error c d "heap")))
+      (call capability c d d)
+      (for i (next c (next c (+ d 2))) (last-child c d)
+        (body
+          (when (equal (word c i) "trust")
+            (body
+              (call effect-error c d "trust")))))
+
+      (var p u64 (+ d 3))
+      (let end (next c (+ d 2)))
+      (while (< p end)
+        (decreases (- end p))
+        (body
+          (when (and (== (primitive (word c (+ p 1))) 0) (== (capability c d p) 0))
+            (body
+              (call effect-error c d (word c p))))
+          (set! p (next c p))))
+
+      (return unit)))
+
+  (meta mutable-roots
+    "Follow explicit places back to a writable parameter or a local variable. A computed alias is not evidence of ownership. Calls that write require a distinct root for every borrowed argument.")
+
+  (fn borrow-root (params (c (ref Driver)) (d u64) (id u64) (writing bool)) u64
+    (uses linux (read c))
+    (bounds (stack 496) (steps 281474976710656))
+
+    (body
+      (var x u64 id)
+      (while (!= (kind c x) TokName)
+        (decreases (- (next c id) x))
+        (body
+          (let k (kind c x))
+          (when
+            (not
+              (or
+                (or (== k 18) (== k 29))
+                (or
+                  (== k 48)
+                  (and (equal (word c x) "window") (== (find-decl c x) 0)))))
+            (body
+              (call effect-error c d (word c x))))
+          (set! x (+ x 1))
+          (when (>= x (next c id))
+            (body
+              (call effect-error c d "place")))))
+
+      (var p u64 (+ d 3))
+      (let end (next c (+ d 2)))
+      (while (< p end)
+        (decreases (- end p))
+        (body
+          (when (or (same c x p) (prefixed (word c x) (word c p)))
+            (body
+              (when (and writing (< (capability c d p) 2))
+                (body
+                  (call effect-error c d (word c p))))
+              (return p)))
+          (set! p (next c p))))
+
+      (for i (last-child c d) x
+        (body
+          (when (== (kind c i) 60)
+            (body
+              (let name (+ i 1))
+              (when (or (same c x name) (prefixed (word c x) (word c name)))
+                (body
+                  (let ty (kind c (+ i 2)))
+                  (when (or (== ty 41) (== ty 48))
+                    (body
+                      (call effect-error c d "alias")))
+                  (return name)))))))
+
+      (call effect-error c d (word c x))
+      (return 0)))
+
+  (fn call-access (params (c (ref Driver)) (d u64) (target u64) (first u64) (stop u64))
+    unit
+    (uses linux (read c))
+    (bounds (stack 632) (steps 1125899906842624))
+
+    (body
+      (let end (next c (+ target 2)))
+      (when (< (capability c target target) 2)
+        (body
+          (return unit)))
+      (var p u64 (+ target 3))
+      (var x u64 first)
+      (while (and (< p end) (< x stop))
+        (decreases (- end p))
+        (body
+          (let ty (kind c (+ p 1)))
+          (if (>= (capability c target p) 2)
+            (body
+              (let root (borrow-root c d x true))
+              (for i first stop
+                (body
+                  (when
+                    (and
+                      (or (< i x) (>= i (next c x)))
+                      (or (same c i root) (prefixed (word c i) (word c root))))
+                    (body
+                      (call effect-error c d "alias"))))))
+            (body
+              (when
+                (and
+                  (!= (kind c x) TokBytes)
+                  (or (or (== ty 16) (== ty 41)) (or (== ty 48) (== ty 53))))
+                (body
+                  (call borrow-root c d x false)))))
+          (set! p (next c p))
+          (set! x (next c x))))
+
+      (return unit)))
+
+  (fn pure-call (params (c (ref Driver)) (d u64) (node u64)) u64
+    (uses linux (read c))
+    (bounds (stack 744) (steps 4503599627370496))
+
+    (body
+      (let id (+ node (u64 (== (kind c node) 23))))
+      (let s (word c id))
+      (let cast (primitive s))
+      (when (!= cast 0)
+        (body
+          (when (== cast 12)
+            (body
+              (call effect-error c d s)))
+          (return 0)))
+      (let target (find-decl c id))
+      (when (!= target 0)
+        (body
+          (when (== (kind c target) TokStruct)
+            (body
+              (return 0)))
+          (when (!= (kind c target) TokFn)
+            (body
+              (call effect-error c d s)))
+          (call call-access c d target (+ id 1) (next c node))
+          (return target)))
+      (when
+        (or
+          (or (equal s "is") (equal s "payload"))
+          (or (equal s "tag") (equal s "select")))
+        (body
+          (return 0)))
+      (when
+        (or
+          (or (equal s "window") (equal s "ref-window"))
+          (or (equal s "be32") (equal s "u32s")))
+        (body
+          (return 0)))
+      (when
+        (or
+          (or (equal s "not32") (equal s "not64"))
+          (or (equal s "add32") (equal s "sub64")))
+        (body
+          (return 0)))
+      (when (or (equal s "ror32") (or (equal s "zeros8") (equal s "zeros32")))
+        (body
+          (return 0)))
+      (when (or (ambient s) (or (equal s "view-as") (== (constructor-owner c id) 0)))
+        (body
+          (call effect-error c d s)))
+      (return 0)))
+
+  (meta sans-closure
+    "Walk each resolved body in preorder, including untaken branches. Declaration slots in the idle proof arena hold the next node, completion bit and caller. An edge to an active slot closes a cycle. No call uses compiler recursion.")
+
+  (fn check-closure (params (c (ref Driver)) (root u64)) unit
     (uses linux (write c))
-    (bounds (stack 385432) (steps 1152921504606846976))
+    (bounds (stack 848) (steps 18014398509481984))
+
+    (body
+      (var d u64 root)
+      (for step 0 (+ c.count 1)
+        (body
+          (let mark (ref (at c.values d)))
+          (when (== mark.lo 0)
+            (body
+              (call effect-header c d)
+              (set! mark.lo (last-child c d))))
+          (let i mark.lo)
+          (if (== i (next c d))
+            (body
+              (set! mark.hi 1)
+              (when (== d root)
+                (body
+                  (return unit)))
+              (set! d mark.root))
+            (body
+              (set! mark.lo (+ i 1))
+              (let k (kind c i))
+              (when (or (== k 35) (== k 25))
+                (body
+                  (set! mark.lo (next c i))))
+              (when (or (== k 47) (== k 51))
+                (body
+                  (call borrow-root c d (+ i 1) true)))
+              (when (or (== k TokHead) (== k 23))
+                (body
+                  (let target (pure-call c d i))
+                  (when (!= target 0)
+                    (body
+                      (let child (ref (at c.values target)))
+                      (when (== child.hi 0)
+                        (body
+                          (when (!= child.lo 0)
+                            (body
+                              (call effect-error c d "cycle")))
+                          (set! child.root d)
+                          (set! d target)))))))))))
+
+      (call effect-error c root "closure limit")
+      (return unit)))
+
+  (fn check-sans (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 1008) (steps 72057594037927936))
+
+    (body
+      (let name (argv c.sans))
+      (var m u64 1)
+      (while (and (< m c.count) (== (kind c m) TokModule))
+        (decreases (- c.count m))
+        (body
+          (when (equal (word c (+ m 1)) name)
+            (body
+              (when c.trace
+                (body
+                  (call effect-error c 0 "trace")))
+              (call check-axioms c m 0)
+              (for j 0 c.globals
+                (body
+                  (put c.values (at c.decl j) (ProofSpan 0 0 0 0))))
+
+              (for j 0 c.globals
+                (body
+                  (let d (at c.decl j))
+                  (when (and (== (kind c d) TokFn) (== (owner c d) m))
+                    (body
+                      (when (== (field (at c.values d) hi) 0)
+                        (body
+                          (call check-closure c d)))))))
+
+              (return unit)))
+          (set! m (next c m))))
+
+      (call effect-error c 0 name)
+      (return unit)))
+
+  (fn assemble (params (c (ref Driver)) (checked (mut-slice u8))) bool
+    (uses linux (write c checked))
+    (bounds (stack 385456) (steps 1224979098644774912))
 
     (body
       (let o (field c out))
+      (let checking (!= (len checked) 0))
       (let root (field c entry))
       (when (and (not checking) (== root 0))
         (body
@@ -12062,6 +12406,14 @@
           (when (not (contains c (+ (owner c root) 2) (+ root 1)))
             (body
               (return false)))))
+      (when (!= c.sans 0)
+        (body
+          (call check-sans c)
+          (when checking
+            (body
+              (for j 0 c.globals
+                (body
+                  (put checked j (field (at c.values (at c.decl j)) hi))))))))
       (call check-types c)
       (call select-profile c)
       (when (field c strict)
@@ -12351,16 +12703,21 @@
       (p (ref Plan))
       (tokens (mut-slice Token))
       (marks (mut-slice u8))
-      (report bool)) u64
+      (report bool)
+      (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 385584) (steps 2055048805501395776))
+    (bounds (stack 385736) (steps 2127106399539329408))
 
     (body
       (let o c.out)
       (set! c.web (equal p.target "wasm32"))
       (set! c.trace (equal p.mode "trace"))
       (set! c.release (not (equal p.mode "dev")))
-      (when (not (inputs c tokens p 0 p.count))
+      (var count u64 p.count)
+      (when (== count 0)
+        (body
+          (set! count (- (argc) first))))
+      (when (not (inputs c tokens p first count))
         (body
           (return 3)))
       (when c.templates
@@ -12372,7 +12729,8 @@
           (for i 0 c.count
             (body
               (put marks i 0)))))
-      (when (not (assemble c true))
+      (let checked (window (view-as u8 tokens) 262144 (len c.decl)))
+      (when (not (assemble c checked))
         (body
           (call write 2 "Manifest check failed\n")
           (return 4)))
@@ -12390,7 +12748,24 @@
               (set! module-id (next c module-id))))))
       (when (equal (argv 1) "audit")
         (body
-          (call show-row p o)
+          (when (!= p.count 0)
+            (body
+              (call show-row p o)))
+          (when (!= c.sans 0)
+            (body
+              (call text o "sans-io ")
+              (call text o (argv c.sans))
+              (for j 0 c.globals
+                (body
+                  (when (!= (at checked j) 0)
+                    (body
+                      (let d (at c.decl j))
+                      (call byte o 32)
+                      (call text o (word c (+ (owner c d) 1)))
+                      (call byte o 46)
+                      (call text o (word c (+ d 1)))))))
+
+              (call byte o 10)))
           (var status u64 0)
           (when report
             (body
@@ -12417,7 +12792,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 388520) (heap 63766528) (steps 17165188682987288141))
+    (bounds (stack 388640) (heap 63766528) (steps 17741649435290757629))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -12504,6 +12879,14 @@
           (return 9)))
       (set! (field c trace) trace)
       (var first u64 (- (argc) n))
+      (let report (== first 3))
+      (when
+        (and
+          (and (equal mode "audit") (< first (argc)))
+          (equal (argv first) "--sans-io"))
+        (body
+          (set! c.sans (u8 (+ first 1)))
+          (set! first (+ first 2))))
       (var stop u64 (argc))
       (when (not inspect)
         (body
@@ -12554,8 +12937,7 @@
                   (let code
                     (inspect-row
                       (ref row) p tokens
-                      (window memory 663552 262144)
-                      (== first 3)))
+                      (window memory 663552 262144) report 0))
                   (when (!= code 0)
                     (body
                       (when (!= code 6)
@@ -12586,6 +12968,9 @@
               (set! selection digest)))))
       (when inspect
         (body
+          (when (!= c.sans 0)
+            (body
+              (return (inspect-row c p tokens (view-as u8 tokens) report first))))
           (return (inspect-files c tokens first))))
       (let cache c.caching)
       (when cache
@@ -12609,11 +12994,11 @@
                 (field c memo)
                 (field c nodes)
                 (field c symbol)
-                (field c source) release c.count c.templates mode selection
+                (field c source) release c.count c.templates mode selection c.sans
                 (mmap 33554432)))
             (body
               (return 8)))))
-      (when (not (assemble c false))
+      (when (not (assemble c (window c.relocs 0 0)))
         (body
           (return 4)))
       (when (equal mode "build")
