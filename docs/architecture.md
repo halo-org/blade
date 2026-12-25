@@ -10,7 +10,7 @@ count executable bytes, not the text in the hex and assembly files.
 1. The shell decodes [hex0](../seed/hex0.hex). `hex0` reads
    [asm0](../seed/asm0.hex) to produce the assembler.
 2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the Lisp0
-   interpreter. Lisp0 runs [boot.lisp](../boot/boot.lisp) to compile the 19
+   interpreter. Lisp0 runs [boot.lisp](../boot/boot.lisp) to compile the 20
    top-level `src/*.blade` modules into `blade0`. The boot compiler erases
    proof annotations. It does not verify them.
 3. Every subsequent stage compiles the same ordered list of Blade modules.
@@ -133,7 +133,7 @@ clauses. `unproved_export_clauses` is the subset that fails `--strict`.
 
 [Main](../src/main.blade) chooses the pipeline by command syntax. The number
 of files does not select the verifier. Direct compilation accepts up to 62
-input files without flags. Each optional flag takes one input slot. The
+explicit input files without flags. Each optional flag takes one input slot. The
 combined source must be smaller than 2 MiB. `verify` rejects images over
 4 MiB.
 
@@ -269,6 +269,35 @@ Run [the enum suite](../test/blade/check_rich_enums.sh) to check the ABI
 and wrong-tag trap. It executes the boot image directly and runs both
 native verifiers on the Dev, Release and audited protocol images. The
 boot image does not carry Direct's audit metadata.
+
+#### Conditional compilation
+
+Use an [S1 manifest](conditional_compilation_rfc.md) in place of the file
+list. The manifest describes rows of target, mode, CPU features and flags.
+It is not the translation certificate written by the single-module driver.
+
+```sh
+m=test/conditional/platforms.blade
+build/blade_rel check --manifest "$m" --all-targets
+build/blade_rel audit --status --manifest "$m" --row web
+build/blade_rel build --manifest "$m" --row native -o build/portable
+```
+
+[Manifest](../src/manifest.blade) validates every predicate on the parsed
+metadata tree. Each predicate yields a bit mask of matching rows. For a
+single row, Direct opens only the matching files, in declaration order.
+Each module name has at most one provider and every import needs one.
+Selection happens before symbol interning, entry point selection, trust
+analysis and cache lookup. A manifest cache key also binds the complete
+manifest bytes, path, row index and checking options.
+
+Unlike plain syntax checking, manifest inspection runs Direct's checks on
+the selected modules without publishing code. Each row gets a fresh name
+and proof context. Use `--all-targets` to check coverage and compare public
+headers. Single-row success says nothing about inactive providers.
+ARM64 and Wasm rows support source inspection only. Native manifest builds
+require Linux x86-64. See the [selection rules](conditional_compilation_rfc.md#selection-rules)
+for limits and the distinction between inspection and backend validation.
 
 #### Struct invariants
 
