@@ -8,10 +8,12 @@
   (meta machine
     "RBP points to X[32], V[16], then six u32 transport fields. W writes clear the high word. X31 is SP for base addressing and zero for register logic. R14 and R15 are separate bounds-checked stack and linear-memory bases. Calls keep a host return stack and check the simulated link register on return.")
 
-  (struct Code (layout 40 8)
+  (struct Code (layout 64 8)
     (buf (mut-slice u8) 0)
     (pc (mut-slice u64) 16)
-    (pos u64 32))
+    (pos u64 32)
+    (image (slice u32) 40)
+    (failed bool 56))
 
   (fn emit (params (c (ref Code)) (word u64) (n u64)) unit
     (uses (write c))
@@ -265,6 +267,10 @@
     (body
       (let high (<< 1 (- bits 1)))
       (let target (- (+ i (^ (& ins (- (* high 2) 1)) high)) high))
+      (when (>= target (len (field c pc)))
+        (body
+          (set! (field c failed) true)
+          (return unit)))
       (call jump c op (at (field c pc) target))
       (return unit)))
 
@@ -587,6 +593,39 @@
       (call write-reg c d)
       (return true)))
 
+  (meta literals
+    "Only a contiguous tail covered exactly by forward LDR Q literal references may be data. Exclude that tail from the guest PC map, so no branch can target it.")
+
+  (fn code-limit (params (ops (slice u32))) u64
+    (uses (read ops))
+    (bounds (stack 256) (steps 16777216))
+
+    (body
+      (var limit u64 (len ops))
+      (var after u64 limit)
+      (var i u64 0)
+      (while (< i limit)
+        (decreases (- limit i))
+        (body
+          (let word (at ops i))
+          (when (== (>> word 24) 0x9c)
+            (body
+              (let target (+ i (& (>> word 5) 524287)))
+              (when (== limit (len ops))
+                (body
+                  (set! limit target)
+                  (set! after target)))
+              (when (or (<= limit i) (or (!= target after) (> (+ target 4) (len ops))))
+                (body
+                  (return 0)))
+              (set! after (+ target 4))))
+          (set! i (+ i 1))))
+
+      (when (!= after (len ops))
+        (body
+          (return 0)))
+      (return limit)))
+
   (fn instruction (params (c (ref Code)) (i u64) (w u64)) bool
     (uses (write c))
     (bounds (stack 4096) (steps 524288))
@@ -595,6 +634,19 @@
       (let d (& w 31))
       (let n (& (>> w 5) 31))
       (let m (& (>> w 16) 31))
+      (when (== (>> w 24) 0x9c)
+        (body
+          (when (>= d 16)
+            (body
+              (return false)))
+          (let at-word (+ i (& (>> w 5) 524287)))
+          (for j 0 4
+            (body
+              (call emit c 0x85c7 2)
+              (call emit c (+ (+ 256 (* d 16)) (* j 4)) 4)
+              (call emit c (at (field c image) (+ at-word j)) 4)))
+
+          (return true)))
       (when (branch c i w d)
         (body
           (return true)))
@@ -714,10 +766,15 @@
         (body
           (return 4)))
       (let ops (view-as u32 (window raw 120 (- n 120))))
+      (let limit (code-limit ops))
+      (when (== limit 0)
+        (body
+          (return 5)))
       (var code Code)
       (let c (ref code))
+      (set! (field c image) ops)
       (set! (field c pc) (view-as u64 (mmap 131072)))
-      (set! (field c pc) (window (field c pc) 0 (len ops)))
+      (set! (field c pc) (window (field c pc) 0 limit))
       (set! (field c buf) (mmap 2097152))
       (call start c)
       (call guard-callee-saves c)
@@ -728,13 +785,13 @@
       (for pass 0 2
         (body
           (set! (field c pos) entry)
-          (for i 0 (len ops)
+          (for i 0 limit
             (body
               (put (field c pc) i (field c pos))
               (when count
                 (body
                   (call emit c 0x016d8d4d 4)))
-              (when (not (instruction c i (at ops i)))
+              (when (or (not (instruction c i (at ops i))) (field c failed))
                 (body
                   (call write 2 "unsupported AArch64 word\n")
                   (return 5)))))
@@ -754,4 +811,8 @@
         (body
           (return 7)))
       (call decimal n)
+      (when count
+        (body
+          (call write 1 " ")
+          (call decimal (* 4 limit))))
       (return 0))))

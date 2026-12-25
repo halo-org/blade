@@ -58,12 +58,29 @@ compile probe test/arm64/probe.blade
 answer=$(empty_record | "$d/probe.host")
 test "$answer" = 'OK!'
 
-# An instruction-form executable is not a linear-memory function. In
-# particular, guest system calls must never be passed to the host.
-status=0
-"$d/sim" "$d/forms" "$d/rejected" 2>/dev/null || status=$?
-test "$status" -eq 5 && test ! -e "$d/rejected" || exit 1
-rejections=$((rejections+1))
+# Reject calls to the supervisor and do not allow branch targets in literal data.
+reject_image() {
+    status=0
+    guest=$1; shift
+    "$d/sim" "$guest" "$d/rejected" "$@" 2>/dev/null || status=$?
+    test "$status" -eq 5 && test ! -e "$d/rejected" || exit 1
+    rejections=$((rejections+1))
+}
+reject_image "$d/forms"
+compile table test/arm64/table.blade
+"$d/sim" "$d/table" "$d/table.host" >/dev/null
+answer=$(empty_record | "$d/table.host")
+test "$answer" = 'OK!'
+
+# The last four words form a Q literal. A misplaced reference
+# or a branch to that pool must not be translated as guest code.
+cp "$d/table" "$d/invalid"
+printf '\040\000\000\234' | dd of="$d/invalid" bs=1 seek=124 conv=notrunc 2>/dev/null
+reject_image "$d/invalid"
+cp "$d/table" "$d/invalid"
+last=$(($(wc -c <"$d/invalid") - 20))
+printf '\001\000\000\024' | dd of="$d/invalid" bs=1 seek="$last" conv=notrunc 2>/dev/null
+reject_image "$d/invalid"
 for params in '' '(x u32)' '(x u32) (y u32) (z u32) (extra u32)'; do
     printf '(module Invalid (export run) (import) (meta linear-memory true) (fn run (params %s) u32 (uses) (bounds (stack 64) (heap 0) (steps 16)) (body (return 0))))\n' "$params" > "$d/invalid.blade"
     reject "$d/invalid.blade"
@@ -101,7 +118,7 @@ while read -r name expected; do
         *) exit 1 ;;
     esac
     compile "$name" "test/wasm32_native/canonical/$name.blade"
-    size=$("$d/sim" "$d/$name" "$d/$name.host" --count)
+    sizes=$("$d/sim" "$d/$name" "$d/$name.host" --count)
     actual=$("$d/corpus" "$id" input | "$d/$name.host" 2>"$d/$name.count" | "$d/corpus" "$id" check)
     if [ "$actual" != "$expected" ]; then
         printf '%s: expected %s but got %s\n' "$name" "$expected" "$actual" >&2
@@ -109,7 +126,7 @@ while read -r name expected; do
     fi
     instructions=$(cat "$d/$name.count")
     case $instructions in ''|*[!0-9]*|0) exit 1 ;; esac
-    printf '%s code_bytes=%d elf_bytes=%d instructions=%s checksum=%s\n' "$name" "$((size-120))" "$size" "$instructions" "$actual"
+    printf '%s code_bytes=%d elf_bytes=%d instructions=%s checksum=%s\n' "$name" "${sizes#* }" "${sizes% *}" "$instructions" "$actual"
     passed=$((passed+1))
 done <bench/blade/checksums.txt
 test "$passed" -eq 8
