@@ -40,9 +40,9 @@ def annotated(source):
     image, labels, targets = bytearray(), {}, []
     instructions = {}
     verbs = bytearray()
-    width = 2
+    width = 1
     indirect = {'call r8': '41ffd0', 'call r9': '41ffd1', 'call r11': '41ffd3',
-                'call r13': '41ffd5', 'jmp r10': '41ffe2'}
+                'call r13': '41ffd5', 'call r10': '41ffd2'}
     for line in source.decode('ascii').splitlines():
         digits, _, comment = line.partition('#')
         if not digits.strip():
@@ -71,18 +71,18 @@ def annotated(source):
             while value >= 1 << (width * 8):
                 verbs.append(0)
                 width += 1
-            assert 2 <= width <= 5 and value & 255 > 1
+            assert 1 <= width <= 5 and value & 255 > 1
             assert op == value.to_bytes(width, 'little') + bytes([int(words[1], 0)])
             verbs.extend(op)
     for name, pc, rel in targets:
         assert labels[name] == pc + int.from_bytes(rel, 'little', signed=True), name
     # Check every indirect branch above and the five entry points it uses.
     assert indirect.keys() <= instructions.keys()
-    for reg, opcode, name in [('r13d', '41bd', 'peek'), ('r10d', '41ba', 'fail')]:
-        target = pack('<I', 0x400000 + labels[name])
-        assert instructions[f'mov {reg}, BASE+{name}-start'] == bytes.fromhex(opcode) + target
-    for reg, base, opcode, name, anchor in [('r8d', 'r13', '458d45', 'token', 'peek'),
-                                            ('r11d', 'r8', '458d58', 'number', 'token'),
+    target = pack('<I', 0x400000 + labels['token'])
+    assert instructions['mov r8d, BASE+token-start'] == bytes.fromhex('41b8') + target
+    for reg, base, opcode, name, anchor in [('r13d', 'r8', '458d68', 'peek', 'token'),
+                                            ('r11d', 'r13', '458d5d', 'number', 'peek'),
+                                            ('r10d', 'r8', '458d50', 'encode', 'token'),
                                             ('r9d', 'r11', '458d4b', 'reg', 'number'),
                                             ('ebx', 'r9', '418d59', 'verbs', 'reg')]:
         delta = labels[name] - labels[anchor]
@@ -167,10 +167,11 @@ def encodings(asm):
 
 
 def boundaries(asm):
-    # Equal low words are not equal keys. Case folding is only for probing symbols.
+    # Equal low bytes or words are not equal keys. Case folding is only for probing symbols.
+    assert key('jx') == key('db') + 256
     assert key('avh9') == key('ret') + 65536
     assert key('avea') == key('rax') + 65536
-    for source in [b'avh9', b'push avea', b'push rAx', b'push raX', b'push R15',
+    for source in [b'jx 1', b'avh9', b'push avea', b'push rAx', b'push raX', b'push R15',
                    b'rEt', b'reT', b'ret_', b'ret.', b'sysCall', b'syscall0']:
         assert run(asm, source, 1) == b'', source
     for source in [b'', b'#', b'mov rax', b'mov r16,rax', b'push ra', b'push rax0',
