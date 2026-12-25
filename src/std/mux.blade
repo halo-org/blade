@@ -1,0 +1,282 @@
+(module Mux
+  (export Multiplexer MuxStream MuxPhase MuxAction MuxStatus Syn Data WindowUpdate Fin
+    Rst Ping Pong mux-init mux-stream mux-send mux-step)
+  (import)
+
+  (meta wire
+    "One reliable ordered connection. Frames are three octets: kind, stream, value. SYN, FIN and RST carry zero. DATA carries a byte count followed by that many octets. WINDOW_UPDATE carries a byte credit increment. Counts and increments are 1..64. PING and PONG use stream zero and an opaque byte. Answer a Ping action with a Pong carrying the same byte.")
+
+  (const Syn u8 1)
+
+  (const Data u8 2)
+
+  (const WindowUpdate u8 3)
+
+  (const Fin u8 4)
+
+  (const Rst u8 5)
+
+  (const Ping u8 6)
+
+  (const Pong u8 7)
+
+  (enum MuxPhase u8
+    (Idle 0)
+    (Open 1)
+    (HalfClosedLocal 2)
+    (HalfClosedRemote 3)
+    (Reset 4)
+    (Closed 5))
+
+  (enum MuxStatus u8
+    (Accepted 0)
+    (NeedInput 1)
+    (NoSpace 2)
+    (Blocked 3)
+    (Rejected 4)
+    (Failed 5))
+
+  (struct MuxAction (layout 16 8)
+    (used u64 0)
+    (status MuxStatus 8)
+    (kind u8 9)
+    (id u8 10)
+    (value u8 11))
+
+  (struct MuxStream (layout 24 8)
+    (inv (<= self.tx 64) (<= self.rx 64))
+    (tx u64 0)
+    (rx u64 8)
+    (phase MuxPhase 16))
+
+  (struct Multiplexer (layout 128 8)
+    (inv (<= self.buffered 66))
+    (buffered u64 0)
+    (odd bool 8)
+    (failed bool 9)
+    (phase (array MuxPhase 16) 10)
+    (tx (array u8 16) 26)
+    (rx (array u8 16) 42)
+    (inbox (array u8 67) 58))
+
+  (meta connection
+    "Initialize the two endpoints with opposite odd flags. The odd endpoint opens odd IDs, the other opens even IDs. Stream IDs 1..16 are single-use until the next connection. Keep state private. Buffers passed to either operation must be disjoint from state and each other.")
+
+  (fn mux-init (params (m (ref Multiplexer)) (odd bool)) unit
+    (uses (write m))
+    (bounds (stack 48) (steps 289))
+    (spec
+      (ensures (== m.buffered 0) (== m.odd odd) (not m.failed) (all-idle m)))
+
+    (body
+      (set! m.buffered 0)
+      (set! m.odd odd)
+      (set! m.failed false)
+      (for i 0 16
+        (body
+          (put m.phase i MuxPhase.Idle)
+          (put m.tx i 0)
+          (put m.rx i 0)))
+
+      (return unit)))
+
+  (fn mux-stream (params (m (ref Multiplexer)) (id u8)) MuxStream
+    (uses (read m))
+    (bounds (stack 80) (steps 41))
+    (spec
+      (requires (> id 0) (<= id 16))
+      (ensures (== result (snapshot m id))))
+
+    (body
+      (assert (and (> id 0) (<= id 16)))
+      (let i (- id 1))
+      (let tx (u64 (at m.tx i)))
+      (let rx (u64 (at m.rx i)))
+      (assert (<= tx 64))
+      (assert (<= rx 64))
+      (return (MuxStream tx rx (at m.phase i)))))
+
+  (meta flow
+    "Each direction starts with 64 bytes of credit. DATA spends the sender's tx and the receiver's rx. Return credit only after draining bytes: a WINDOW_UPDATE increases the sender's rx and the receiver's tx. FIN stops just the sender's data. A reset or both FINs terminate the stream.")
+
+  (fn advance (params (s (ref MuxStream)) (kind u8) (value u8) (sending bool)) MuxStatus
+    (uses (write s))
+    (bounds (stack 72) (steps 179))
+
+    (body
+      (when (== kind Syn)
+        (body
+          (when (or (!= value 0) (!= s.phase MuxPhase.Idle))
+            (body
+              (return MuxStatus.Rejected)))
+          (set! s.tx 64)
+          (set! s.rx 64)
+          (set! s.phase MuxPhase.Open)
+          (return MuxStatus.Accepted)))
+      (when
+        (or
+          (== s.phase MuxPhase.Idle)
+          (or (== s.phase MuxPhase.Reset) (== s.phase MuxPhase.Closed)))
+        (body
+          (return MuxStatus.Rejected)))
+      (when (== kind Rst)
+        (body
+          (when (!= value 0)
+            (body
+              (return MuxStatus.Rejected)))
+          (set! s.phase MuxPhase.Reset)
+          (return MuxStatus.Accepted)))
+      (let side (select sending MuxPhase.HalfClosedLocal MuxPhase.HalfClosedRemote))
+      (when (and (== s.phase side) (!= kind WindowUpdate))
+        (body
+          (return MuxStatus.Rejected)))
+      (when (== kind Fin)
+        (body
+          (when (!= value 0)
+            (body
+              (return MuxStatus.Rejected)))
+          (set! s.phase (select (== s.phase MuxPhase.Open) side MuxPhase.Closed))
+          (return MuxStatus.Accepted)))
+      (let debit (== kind Data))
+      (when (or (and (not debit) (!= kind WindowUpdate)) (or (== value 0) (> value 64)))
+        (body
+          (return MuxStatus.Rejected)))
+      (let outbound (== sending debit))
+      (let available (select outbound s.tx s.rx))
+      (when (and debit (> value available))
+        (body
+          (return MuxStatus.Blocked)))
+      (let next (select debit (- available value) (+ available value)))
+      (when (> next 64)
+        (body
+          (return MuxStatus.Rejected)))
+      (if outbound
+        (body
+          (assert (<= next 64))
+          (set! s.tx next))
+        (body
+          (assert (<= next 64))
+          (set! s.rx next)))
+      (return MuxStatus.Accepted)))
+
+  (fn apply-frame
+    (params
+      (m (ref Multiplexer))
+      (kind u8)
+      (id u8)
+      (value u8)
+      (sending bool)
+      (commit bool)) MuxStatus
+    (uses (write m))
+    (bounds (stack 192) (steps 309))
+
+    (body
+      (when (or (== kind Ping) (== kind Pong))
+        (body
+          (return (select (== id 0) MuxStatus.Accepted MuxStatus.Rejected))))
+      (when (or (== id 0) (> id 16))
+        (body
+          (return MuxStatus.Rejected)))
+      (let owner (== (!= (& id 1) 0) m.odd))
+      (when (and (== kind Syn) (!= owner sending))
+        (body
+          (return MuxStatus.Rejected)))
+      (let s (mux-stream m id))
+      (let status (advance (ref s) kind value sending))
+      (when (and commit (== status MuxStatus.Accepted))
+        (body
+          (let i (- id 1))
+          (put m.phase i s.phase)
+          (put m.tx i (u8 s.tx))
+          (put m.rx i (u8 s.rx))))
+      (return status)))
+
+  (meta send
+    "Provide exactly value bytes for DATA and an empty slice otherwise. Accepted writes one complete frame to out. Transmit the used prefix in order before discarding it. NoSpace, Blocked on credit, Rejected for invalid commands and Failed leave both out and state untouched.")
+
+  (fn mux-send
+    (params
+      (m (ref Multiplexer))
+      (kind u8)
+      (id u8)
+      (value u8)
+      (data (slice u8))
+      (out (mut-slice u8))) MuxAction
+    (uses (read data) (write m out))
+    (bounds (stack 392) (steps 2137))
+    (spec
+      (ensures (mux-emitted (old m) m kind id value data out result)))
+
+    (body
+      (when m.failed
+        (body
+          (return (MuxAction 0 MuxStatus.Failed kind id value))))
+      (var size u64 0)
+      (when (== kind Data)
+        (body
+          (set! size value)))
+      (when (!= size (len data))
+        (body
+          (return (MuxAction 0 MuxStatus.Rejected kind id value))))
+      (let fits (<= (+ 3 size) (len out)))
+      (let status (apply-frame m kind id value true fits))
+      (when (!= status MuxStatus.Accepted)
+        (body
+          (return (MuxAction 0 status kind id value))))
+      (when (not fits)
+        (body
+          (return (MuxAction 0 MuxStatus.NoSpace kind id value))))
+      (put out 0 kind)
+      (put out 1 id)
+      (put out 2 value)
+      (for i 0 64
+        (body
+          (when (== i size)
+            (body
+              (return (MuxAction (+ 3 i) MuxStatus.Accepted kind id value))))
+          (put out (+ 3 i) (at data i))))
+
+      (return (MuxAction 67 MuxStatus.Accepted kind id value))))
+
+  (meta receive
+    "Advance the input by used bytes. NeedInput retains a partial frame. Accepted consumes exactly through one frame. Its DATA payload is inbox[3..3+value) until the next step. An invalid header, unknown stream or excess credit use fails the connection permanently. Never commit a partial frame.")
+
+  (fn mux-step (params (m (ref Multiplexer)) (src (slice u8))) MuxAction
+    (uses (write m) (read src))
+    (bounds (stack 400) (steps 28431))
+    (spec
+      (ensures (mux-consumed (old m) m src result)))
+
+    (body
+      (when m.failed
+        (body
+          (return (MuxAction 0 MuxStatus.Failed 0 0 0))))
+      (for i 0 67
+        (body
+          (when (== i (len src))
+            (body
+              (return (MuxAction i MuxStatus.NeedInput 0 0 0))))
+          (put m.inbox m.buffered (at src i))
+          (let n (+ m.buffered 1))
+          (when (>= n 3)
+            (body
+              (let kind (at m.inbox 0))
+              (let id (at m.inbox 1))
+              (let value (at m.inbox 2))
+              (let complete (or (!= kind Data) (== n (+ 3 value))))
+              (when (or (== n 3) complete)
+                (body
+                  (let status (apply-frame m kind id value false complete))
+                  (when (!= status MuxStatus.Accepted)
+                    (body
+                      (set! m.failed true)
+                      (return (MuxAction (+ i 1) MuxStatus.Failed kind id value))))
+                  (when complete
+                    (body
+                      (set! m.buffered 0)
+                      (return
+                        (MuxAction (+ i 1) MuxStatus.Accepted kind id value))))))))
+          (assert (<= n 66))
+          (set! m.buffered n)))
+
+      (return (MuxAction 67 MuxStatus.NeedInput 0 0 0)))))
