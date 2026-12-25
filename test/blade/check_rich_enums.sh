@@ -102,4 +102,116 @@ for shape in S '(array S 2)' '(slice S)' '(mut-slice S)'; do
         controls=$((controls+1))
     done
 done
+# Match binds typed scalar, struct, slice and fixed-array payloads across tiers.
+cat >"$d/match_rich.blade" <<'EOF'
+(module MatchRich
+  (export main)
+  (import)
+
+  (struct Header (layout 8 4)
+    (kind u32 0)
+    (size u32 4))
+
+  (enum Event u16
+    (Idle 0)
+    (Byte 1 u8)
+    (Head 2 Header)
+    (Chunk 3 (slice u8))
+    (Quad 4 (array u8 4)))
+
+  (fn score (params (e Event)) u64
+    (bounds (stack 256) (steps 128))
+
+    (body
+      (match e
+        (case Idle
+          (body
+            (return 1)))
+        (case Byte b
+          (body
+            (return (+ (u64 b) 10))))
+        (case Head h
+          (body
+            (return (+ (u64 h.kind) (u64 h.size)))))
+        (case Chunk s
+          (body
+            (return (+ (len s) (u64 (at s 0))))))
+        (case Quad q
+          (body
+            (return (+ (u64 (at q 0)) (u64 (at q 3)))))))))
+
+  (fn main (params) u64
+    (bounds (stack 512) (steps 256))
+
+    (body
+      (var total u64 0)
+      (set! total (+ total (score (Idle))))
+      (set! total (+ total (score (Byte 5))))
+      (set! total (+ total (score (Head (Header 7 13)))))
+      (set! total (+ total (score (Chunk "AB"))))
+      (var arr (array u8 4))
+      (put arr 0 3)
+      (put arr 3 9)
+      (set! total (+ total (score (Quad arr))))
+      (when (== total 115)
+        (body
+          (return 0)))
+      (return 1))))
+EOF
+for tier in boot dev audited release; do
+    rm -f "$d/image"
+    case $tier in
+        boot) "$bin/lisp0" boot/boot.lisp "$d/match_rich.blade" -o "$d/image" ;;
+        dev) "$bin/blade1" --mode=dev "$d/match_rich.blade" -o "$d/image" ;;
+        audited) "$bin/blade_rel" build "$d/match_rich.blade" -o "$d/image" ;;
+        release) "$bin/blade_rel" --mode=release "$d/match_rich.blade" -o "$d/image" ;;
+    esac
+    chmod +x "$d/image"
+    "$d/image" || fail "rich match failed on $tier"
+    runs=$((runs+1))
+    if [ "$tier" = dev ] || [ "$tier" = audited ]; then
+        "$bin/blade1" verify "$d/image"
+        "$bin/blade_rel" verify "$d/image"
+        audits=$((audits+2))
+    fi
+done
+
+# Narrow match payload binders must keep their declared unsigned width in proofs.
+cat >"$d/bad_narrow_match.blade" <<'EOF'
+(module BadNarrowMatch
+  (export main)
+  (import)
+
+  (enum OptByte u8
+    (None 0)
+    (Some 1 u8))
+
+  (fn bump (params) u64
+    (bounds (stack 128) (steps 64))
+    (spec
+      (ensures (== result 256)))
+
+    (body
+      (match (Some 255)
+        (case Some x
+          (body
+            (return (u64 (+ x 1)))))
+        (case None
+          (body
+            (return 0))))))
+
+  (fn main (params) u64
+    (bounds (stack 256) (steps 128))
+
+    (body
+      (return (bump)))))
+EOF
+for flag in --mode=dev --mode=release; do
+    rm -f "$d/image"
+    status=0
+    "$bin/blade_rel" "$flag" "$d/bad_narrow_match.blade" -o "$d/image" >"$d/out" 2>&1 || status=$?
+    [ "$status" -eq 6 ] && [ ! -e "$d/image" ] && grep -Fq 'Unproved VC: arithmetic' "$d/out" ||
+        fail "narrow match binder overflow not rejected under $flag (status $status)"
+    controls=$((controls+1))
+done
 printf 'enum_runs=%d enum_audits=%d enum_controls=%d\n' "$runs" "$audits" "$controls"
