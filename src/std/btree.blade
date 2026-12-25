@@ -1,0 +1,409 @@
+(module BTrees
+  (export BTree BEntry btree-init btree-capacity btree-len btree-get btree-lower-bound
+    btree-min btree-max btree-range btree-insert btree-remove)
+  (import)
+
+  (meta storage
+    "Initialize with exactly 560 words or trap. Keep this pool live and exclusive to one tree. Do not modify fields directly. Range outputs must be disjoint from each other and from the tree. Removal does not erase the old data.")
+
+  (meta layout
+    "A B+ tree stores entries only in the leaves. The root holds 16 minima and 16 leaf offsets. The active prefix is in key order and the remaining offsets are a free list. Each leaf uses 33 words: count, 16 keys and 16 values. A single leaf is the root at height one.")
+
+  (meta capacity
+    "Split a temporary 16-entry leaf into two eights. After removal, merge or borrow to keep at least eight entries per leaf unless it is the only one. With fewer than 128 entries there are at most 15 leaves, so a split always has a free slot.")
+
+  (struct BTree (layout 40 8)
+    (inv
+      (== (len self.pool) 560)
+      (<= self.size 128)
+      (>= self.leaves 1)
+      (<= self.leaves 16)
+      (>= self.height 1)
+      (<= self.height 2))
+    (pool (mut-slice u64) 0)
+    (size u64 16)
+    (leaves u64 24)
+    (height u64 32))
+
+  (struct Leaf (layout 40 8)
+    (inv (<= self.count 16))
+    (keys (mut-slice u64) 0)
+    (values (mut-slice u64) 16)
+    (count u64 32))
+
+  (meta lookup
+    "Every u64 key and value is valid. A missing result has found false and both numbers zero. Lower bound returns the first entry with key greater than or equal to the search key.")
+
+  (struct BEntry (layout 24 8)
+    (found bool 0)
+    (key u64 8)
+    (value u64 16))
+
+  (fn btree-init (params (pool (mut-slice u64))) BTree
+    (uses (write pool))
+    (bounds (stack 136) (heap 0) (steps 372))
+    (spec
+      (ensures (== result (BTree pool 0 1 1))))
+
+    (body
+      (assert (== (len pool) 560))
+      (let tree (BTree pool 0 1 1))
+      (for i 0 16
+        (body
+          (let base (+ 32 (* i 33)))
+          (put pool (+ 16 i) base)
+          (put pool base 0)))
+
+      (return tree)))
+
+  (fn btree-capacity (params) u64
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result 128)))
+
+    (body
+      (return 128)))
+
+  (fn btree-len (params (t (ref BTree))) u64
+    (uses (read t))
+    (bounds (stack 16) (heap 0) (steps 3))
+    (spec
+      (ensures (== result (cardinality t))))
+
+    (body
+      (return t.size)))
+
+  (fn leaf-at (params (t (ref BTree)) (slot u64)) Leaf
+    (uses (read t))
+    (bounds (stack 128) (heap 0) (steps 32))
+
+    (body
+      (let base (at t.pool (+ 16 slot)))
+      (let n (at t.pool base))
+      (assert (< n 16))
+      (return (Leaf (window t.pool (+ base 1) 16) (window t.pool (+ base 17) 16) n))))
+
+  (fn publish (params (t (ref BTree)) (slot u64) (node (ref Leaf))) unit
+    (uses (write t) (read node))
+    (bounds (stack 48) (heap 0) (steps 26))
+
+    (body
+      (assert (< node.count 16))
+      (put t.pool (at t.pool (+ 16 slot)) node.count)
+      (when (> node.count 0)
+        (body
+          (put t.pool slot (at node.keys 0))))
+      (return unit)))
+
+  (meta search
+    "Four bisections suffice for 15 separators or 15 live keys. Skip the first minimum: its child also receives keys below the minimum. Equal separators go right; equal leaf keys stay in the candidate interval.")
+
+  (fn partition (params (keys (slice u64)) (lo u64) (hi u64) (key u64) (upper bool)) u64
+    (uses (read keys))
+    (bounds (stack 56) (heap 0) (steps 184))
+
+    (body
+      (for i 0 4
+        (body
+          (when (== lo hi)
+            (body
+              (return lo)))
+          (let mid (>> (+ lo hi) 1))
+          (let k (at keys mid))
+          (if (or (< k key) (and upper (== k key)))
+            (body
+              (set! lo (+ mid 1)))
+            (body
+              (set! hi mid)))))
+
+      (return lo)))
+
+  (fn child (params (t (ref BTree)) (key u64)) u64
+    (uses (read t))
+    (bounds (stack 112) (heap 0) (steps 194))
+
+    (body
+      (return (- (partition t.pool 1 t.leaves key true) 1))))
+
+  (fn btree-lower-bound (params (t (ref BTree)) (key u64)) BEntry
+    (uses (read t))
+    (bounds (stack 416) (heap 0) (steps 503))
+    (spec
+      (ensures (== result (first-at-least t key))))
+
+    (body
+      (let slot (child t key))
+      (let a (leaf-at t slot))
+      (let i (partition a.keys 0 a.count key false))
+      (when (< i a.count)
+        (body
+          (return (BEntry true (at a.keys i) (at a.values i)))))
+      (when (< (+ slot 1) t.leaves)
+        (body
+          (let b (leaf-at t (+ slot 1)))
+          (return (BEntry true (at b.keys 0) (at b.values 0)))))
+      (return (BEntry false 0 0))))
+
+  (fn btree-get (params (t (ref BTree)) (key u64)) BEntry
+    (uses (read t))
+    (bounds (stack 528) (heap 0) (steps 521))
+    (spec
+      (ensures (== result (lookup t key))))
+
+    (body
+      (let e (btree-lower-bound t key))
+      (when (== e.key key)
+        (body
+          (return e)))
+      (return (BEntry false 0 0))))
+
+  (fn btree-min (params (t (ref BTree))) BEntry
+    (uses (read t))
+    (bounds (stack 480) (heap 0) (steps 508))
+    (spec
+      (ensures (== result (first-at-least t 0))))
+
+    (body
+      (return (btree-lower-bound t 0))))
+
+  (fn btree-max (params (t (ref BTree))) BEntry
+    (uses (read t))
+    (bounds (stack 304) (heap 0) (steps 64))
+    (spec
+      (ensures (== result (last-entry t))))
+
+    (body
+      (when (== t.size 0)
+        (body
+          (return (BEntry false 0 0))))
+      (let a (leaf-at t (- t.leaves 1)))
+      (let i (- a.count 1))
+      (return (BEntry true (at a.keys i) (at a.values i)))))
+
+  (meta scan
+    "Return the number of entries copied from the inclusive interval [lo, hi]. Copy the longest ascending prefix that fits both outputs. Leave both tails untouched. A reversed interval is empty.")
+
+  (fn btree-range
+    (params
+      (t (ref BTree))
+      (lo u64)
+      (hi u64)
+      (keys (mut-slice u64))
+      (values (mut-slice u64))) u64
+    (uses (read t) (write keys values))
+    (bounds (stack 312) (heap 0) (steps 13635))
+    (spec
+      (requires (disjoint t keys values))
+      (ensures (range-prefix t lo hi keys values result)))
+
+    (body
+      (let first (child t lo))
+      (var n u64 0)
+      (for s 0 16
+        (body
+          (let slot (+ first s))
+          (when (>= slot t.leaves)
+            (body
+              (return n)))
+          (let a (leaf-at t slot))
+          (for i 0 15
+            (body
+              (when (< i a.count)
+                (body
+                  (let key (at a.keys i))
+                  (when (or (> key hi) (or (== n (len keys)) (== n (len values))))
+                    (body
+                      (return n)))
+                  (when (>= key lo)
+                    (body
+                      (put keys n key)
+                      (put values n (at a.values i))
+                      (set! n (+ n 1))))))))))
+
+      (return n)))
+
+  (fn insert-entry (params (node (ref Leaf)) (index u64) (key u64) (value u64)) unit
+    (uses (write node))
+    (bounds (stack 64) (heap 0) (steps 520))
+
+    (body
+      (for i 0 15
+        (body
+          (when (< i (- node.count index))
+            (body
+              (let to (- node.count i))
+              (put node.keys to (at node.keys (- to 1)))
+              (put node.values to (at node.values (- to 1)))))))
+
+      (put node.keys index key)
+      (put node.values index value)
+      (assert (< node.count 16))
+      (set! node.count (+ node.count 1))
+      (return unit)))
+
+  (fn delete-entry (params (node (ref Leaf)) (index u64)) unit
+    (uses (write node))
+    (bounds (stack 56) (heap 0) (steps 512))
+
+    (body
+      (for i 0 15
+        (body
+          (let from (+ (+ index i) 1))
+          (when (< from node.count)
+            (body
+              (put node.keys (- from 1) (at node.keys from))
+              (put node.values (- from 1) (at node.values from))))))
+
+      (assert (> node.count 0))
+      (set! node.count (- node.count 1))
+      (return unit)))
+
+  (fn split (params (t (ref BTree)) (slot u64) (left (ref Leaf))) unit
+    (uses (write t left))
+    (bounds (stack 312) (heap 0) (steps 814))
+
+    (body
+      (let next (+ slot 1))
+      (let free (at t.pool (+ 16 t.leaves)))
+      (for i 0 15
+        (body
+          (when (< i (- t.leaves next))
+            (body
+              (let to (- t.leaves i))
+              (put t.pool to (at t.pool (- to 1)))
+              (put t.pool (+ 16 to) (at t.pool (+ 15 to)))))))
+
+      (put t.pool (+ 16 next) free)
+      (let b (leaf-at t next))
+      (let right (ref b))
+      (for i 0 8
+        (body
+          (put right.keys i (at left.keys (+ i 8)))
+          (put right.values i (at left.values (+ i 8)))))
+
+      (set! left.count 8)
+      (set! right.count 8)
+      (call publish t next right)
+      (assert (< t.leaves 16))
+      (set! t.leaves (+ t.leaves 1))
+      (set! t.height 2)
+      (return unit)))
+
+  (meta updates
+    "Insert returns true on insertion or replacement and false when a new key would exceed capacity. Remove returns true only for an existing key. A failed update leaves the tree unchanged.")
+
+  (fn btree-insert (params (t (ref BTree)) (key u64) (value u64)) bool
+    (uses (write t))
+    (bounds (stack 456) (heap 0) (steps 1849))
+    (spec
+      (ensures
+        (== result (or (member (old t) key) (< (old t.size) 128)))
+        (implies result (== t (upsert (old t) key value)))
+        (implies (not result) (== t (old t)))))
+
+    (body
+      (let slot (child t key))
+      (let a (leaf-at t slot))
+      (let node (ref a))
+      (let i (partition node.keys 0 node.count key false))
+      (when (and (< i node.count) (== (at node.keys i) key))
+        (body
+          (put node.values i value)
+          (return true)))
+      (when (== t.size 128)
+        (body
+          (return false)))
+      (call insert-entry node i key value)
+      (when (== node.count 16)
+        (body
+          (call split t slot node)))
+      (call publish t slot node)
+      (assert (< t.size 128))
+      (set! t.size (+ t.size 1))
+      (return true)))
+
+  (fn release-leaf (params (t (ref BTree)) (slot u64)) unit
+    (uses (write t))
+    (bounds (stack 72) (heap 0) (steps 567))
+
+    (body
+      (let base (at t.pool (+ 16 slot)))
+      (put t.pool base 0)
+      (for i 0 15
+        (body
+          (let to (+ i slot))
+          (when (< (+ to 1) t.leaves)
+            (body
+              (put t.pool to (at t.pool (+ to 1)))
+              (put t.pool (+ 16 to) (at t.pool (+ 17 to)))))))
+
+      (put t.pool (+ 15 t.leaves) base)
+      (assert (> t.leaves 1))
+      (set! t.leaves (- t.leaves 1))
+      (when (== t.leaves 1)
+        (body
+          (set! t.height 1)))
+      (return unit)))
+
+  (meta balance
+    "Repair a seven-entry leaf with its left neighbor, or with its right neighbor at the left edge. Merge into the left leaf if both fit. Otherwise transfer one boundary entry from the larger leaf.")
+
+  (fn balance (params (t (ref BTree)) (slot u64)) unit
+    (uses (write t))
+    (bounds (stack 384) (heap 0) (steps 3089))
+
+    (body
+      (let next (+ slot 1))
+      (let a (leaf-at t slot))
+      (let b (leaf-at t next))
+      (let left (ref a))
+      (let right (ref b))
+      (let total (+ left.count right.count))
+      (when (<= total 15)
+        (body
+          (for i 0 8
+            (body
+              (when (< i right.count)
+                (body
+                  (put left.keys (+ left.count i) (at right.keys i))
+                  (put left.values (+ left.count i) (at right.values i))))))
+
+          (assert (<= total 15))
+          (set! left.count total)
+          (call publish t slot left)
+          (call release-leaf t next)
+          (return unit)))
+      (if (< left.count 8)
+        (body
+          (call insert-entry left left.count (at right.keys 0) (at right.values 0))
+          (call delete-entry right 0))
+        (body
+          (let i (- left.count 1))
+          (call insert-entry right 0 (at left.keys i) (at left.values i))
+          (call delete-entry left i)))
+      (call publish t slot left)
+      (call publish t next right)
+      (return unit)))
+
+  (fn btree-remove (params (t (ref BTree)) (key u64)) bool
+    (uses (write t))
+    (bounds (stack 520) (heap 0) (steps 4111))
+    (spec
+      (ensures (== result (member (old t) key)) (== t (exclude (old t) key))))
+
+    (body
+      (let slot (child t key))
+      (let a (leaf-at t slot))
+      (let node (ref a))
+      (let i (partition node.keys 0 node.count key false))
+      (when (or (== i node.count) (!= (at node.keys i) key))
+        (body
+          (return false)))
+      (call delete-entry node i)
+      (call publish t slot node)
+      (when (and (< node.count 8) (> t.leaves 1))
+        (body
+          (call balance t (- slot (u64 (!= slot 0))))))
+      (assert (> t.size 0))
+      (set! t.size (- t.size 1))
+      (return true))))
