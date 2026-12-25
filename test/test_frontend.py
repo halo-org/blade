@@ -88,6 +88,8 @@ def block(form,refs):
             line=f'AT({e(a[0])},{e(a[1])})={e(a[2])};'
         elif op=='set!':
             line=f'{e(a[0])}={e(a[1])};'
+        elif op=='call':
+            line=e(a)+';'
         elif op=='return':
             line='return '+e(a[0])+';'
         elif op in ('when','if'):
