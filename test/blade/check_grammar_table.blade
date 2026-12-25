@@ -1,0 +1,580 @@
+(module GrammarTable
+  (export main)
+  (import Lex)
+
+  (meta scope
+    "EBNF single-symbol postfix operators, quoted tokens and one lexical regexp per line. Lex supplies token codes, not the parser or predictive table. This checks the parser, not regexp equivalence.")
+
+  (struct Symbol (layout 32 8)
+    (word (slice u8) 0)
+    (suffix u32 16)
+    (class u32 20)
+    (rules u32 24)
+    (token u32 28))
+
+  (struct Choice (layout 8 4)
+    (link u32 0)
+    (size u32 4))
+
+  (struct Grammar (layout 64 8)
+    (symbols (mut-slice Symbol) 0)
+    (choices (mut-slice Choice) 16)
+    (parts (mut-slice u32) 32)
+    (count u64 48)
+    (rules u64 56))
+
+  (struct Machine (layout 56 8)
+    (grammar (ref Grammar) 0)
+    (pool (mut-slice u32) 8)
+    (actions (mut-slice u32) 24)
+    (states u64 40)
+    (fuel u64 48))
+
+  (fn demand (params (ok bool) (code u64)) unit
+    (uses linux)
+    (bounds (stack 64) (heap 0) (steps 16))
+
+    (body
+      (when (not ok)
+        (body
+          (call exit-group code)))
+      (return unit)))
+
+  (fn contents (params (path (slice u8))) (slice u8)
+    (uses linux (read path))
+    (bounds (stack 1024) (heap 65536) (steps 16777216))
+
+    (body
+      (let data (mmap 65536))
+      (let fd (openat 4294967196 path 0 0))
+      (call demand (>= fd 0) 2)
+      (var n u64 0)
+      (while (< n (len data))
+        (decreases (- (len data) n))
+        (body
+          (let amount (read fd (window data n (- (len data) n))))
+          (call demand (>= amount 0) 2)
+          (when (== amount 0)
+            (body
+              (call demand (== (close fd) 0) 2)
+              (return (window data 0 n))))
+          (set! n (+ n (u64 amount)))))
+      (call exit-group 2)
+      (return data)))
+
+  (fn equal (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 128) (heap 0) (steps 4194304))
+
+    (body
+      (when (!= (len a) (len b))
+        (body
+          (return false)))
+      (for i 0 (len a)
+        (body
+          (when (!= (at a i) (at b i))
+            (body
+              (return false)))))
+      (return true)))
+
+  (fn intern (params (g (ref Grammar)) (word (slice u8)) (suffix u32)) u64
+    (uses linux (write g) (read word))
+    (bounds (stack 1024) (heap 0) (steps 2147483648))
+
+    (body
+      (let items (field g symbols))
+      (for i 1 (+ (field g count) 1)
+        (body
+          (let s (ref (at items i)))
+          (when (and (== (field s suffix) suffix) (equal (field s word) word))
+            (body
+              (return i)))))
+      (let id (+ (field g count) 1))
+      (call demand (< id (len items)) 3)
+      (put items id (Symbol word suffix (u32 (== (at word 0) 34)) 0 0))
+      (set! (field g count) id)
+      (return id)))
+
+  (fn alternative (params (g (ref Grammar)) (lhs u64)) u64
+    (uses linux (write g))
+    (bounds (stack 512) (heap 0) (steps 256))
+
+    (body
+      (let id (+ (field g rules) 1))
+      (call demand (< id (len (field g choices))) 3)
+      (let sym (ref (at (field g symbols) lhs)))
+      (put (field g choices) id (Choice (field sym rules) 0))
+      (set! (field sym class) 2)
+      (set! (field sym rules) id)
+      (set! (field g rules) id)
+      (return id)))
+
+  (fn append (params (g (ref Grammar)) (r u64) (id u64)) unit
+    (uses linux (write g))
+    (bounds (stack 512) (heap 0) (steps 256))
+
+    (body
+      (let row (ref (at (field g choices) r)))
+      (call demand (and (> r 0) (< (field row size) 32)) 3)
+      (put (field g parts) (+ (* r 32) (field row size)) id)
+      (set! (field row size) (+ (field row size) 1))
+      (return unit)))
+
+  (fn postfix (params (g (ref Grammar)) (r u64) (id u64) (op u32)) unit
+    (uses linux (write g))
+    (bounds (stack 2048) (heap 0) (steps 4294967296))
+
+    (body
+      (when (== op 43)
+        (body
+          (call append g r id)
+          (set! op 42)))
+      (let more (intern g (field (at (field g symbols) id) word) op))
+      (when (== (field (at (field g symbols) more) class) 0)
+        (body
+          (let take (alternative g more))
+          (call append g take id)
+          (when (== op 42)
+            (body
+              (call append g take more)))
+          (call alternative g more)))
+      (call append g r more)
+      (return unit)))
+
+  (fn skip (params (src (slice u8)) (start u64)) u64
+    (uses (read src))
+    (bounds (stack 128) (heap 0) (steps 2097152))
+
+    (body
+      (for i start (len src)
+        (body
+          (when (> (at src i) 32)
+            (body
+              (return i)))))
+      (return (len src))))
+
+  (fn scan (params (g (ref Grammar)) (src (slice u8))) unit
+    (uses linux (write g) (read src))
+    (bounds (stack 4096) (heap 0) (steps 1125899906842624))
+
+    (body
+      (var lhs u64 0)
+      (var rule u64 0)
+      (var i u64 (skip src 0))
+      (let n (len src))
+      (while (< i n)
+        (decreases (- n i))
+        (body
+          (let start i)
+          (let c (at src i))
+          (if (== c 40)
+            (body
+              (set! i (+ i 1))
+              (call demand (and (< i n) (== (at src i) 42)) 3)
+              (set! i (+ i 1))
+              (while
+                (and (< (+ i 1) n) (or (!= (at src i) 42) (!= (at src (+ i 1)) 41)))
+                (decreases (- n i))
+                (body
+                  (set! i (+ i 1))))
+              (call demand (< (+ i 1) n) 3)
+              (set! i (+ i 2)))
+            (body
+              (if (== c 124)
+                (body
+                  (call demand (> (field (at (field g choices) rule) size) 0) 3)
+                  (set! rule (alternative g lhs))
+                  (set! i (+ i 1)))
+                (body
+                  (if (== c 34)
+                    (body
+                      (set! i (+ i 1))
+                      (while (and (< i n) (!= (at src i) 34))
+                        (decreases (- n i))
+                        (body
+                          (set! i (+ i 1))))
+                      (call demand (and (> i (+ start 1)) (< i n)) 3)
+                      (set! i (+ i 1)))
+                    (body
+                      (while (and (< i n) (and (>= (at src i) 97) (<= (at src i) 122)))
+                        (decreases (- n i))
+                        (body
+                          (set! i (+ i 1))))
+                      (call demand (> i start) 3)))
+                  (let word (window src start (- i start)))
+                  (let id (intern g word 0))
+                  (let j (skip src i))
+                  (if (and (<= (+ j 3) n) (equal (window src j 3) "::="))
+                    (body
+                      (when (!= rule 0)
+                        (body
+                          (call demand
+                            (> (field (at (field g choices) rule) size) 0) 3)))
+                      (let sym (ref (at (field g symbols) id)))
+                      (call demand (== (field sym class) 0) 3)
+                      (when (== lhs 0)
+                        (body
+                          (call demand (equal word "module") 3)))
+                      (set! lhs id)
+                      (set! i (skip src (+ j 3)))
+                      (call demand (< i n) 3)
+                      (if (== (at src i) 47)
+                        (body
+                          (let begin i)
+                          (while (and (< i n) (> (at src i) 13))
+                            (decreases (- n i))
+                            (body
+                              (set! i (+ i 1))))
+                          (call demand
+                            (and (> i (+ begin 2)) (== (at src (- i 1)) 47)) 3)
+                          (set! (field sym class) 1)
+                          (set! rule 0))
+                        (body
+                          (set! rule (alternative g lhs)))))
+                    (body
+                      (var op u32 0)
+                      (when (< i n)
+                        (body
+                          (set! op (at src i))))
+                      (if (or (== op 42) (or (== op 43) (== op 63)))
+                        (body
+                          (call postfix g rule id op)
+                          (set! i (+ i 1)))
+                        (body
+                          (call append g rule id)))))))))
+          (set! i (skip src i))))
+      (when (!= rule 0)
+        (body
+          (call demand (> (field (at (field g choices) rule) size) 0) 3)))
+      (return unit)))
+
+  (fn token-code (params (word (slice u8))) u32
+    (uses linux (read word))
+    (bounds (stack 2048) (heap 0) (steps 2199023255552))
+
+    (body
+      (when (equal word "name")
+        (body
+          (return TokName)))
+      (when (equal word "integer")
+        (body
+          (return TokInteger)))
+      (when (equal word "bytes")
+        (body
+          (return TokBytes)))
+      (when (equal word "head")
+        (body
+          (return TokHead)))
+      (call demand (== (at word 0) 34) 4)
+      (var out (array Token 1))
+      (call demand (== (lex (window word 1 (- (len word) 2)) out) 1) 4)
+      (let k (field (at out 0) kind))
+      (call demand (< k TokBytes) 4)
+      (return k)))
+
+  (fn label (params (g (ref Grammar))) unit
+    (uses linux (write g))
+    (bounds (stack 4096) (heap 0) (steps 1125899906842624))
+
+    (body
+      (var seen (array u8 72))
+      (var total u64 0)
+      (for i 1 (+ 1 (field g count))
+        (body
+          (let sym (ref (at (field g symbols) i)))
+          (call demand (!= (field sym class) 0) 4)
+          (when (== (field sym class) 1)
+            (body
+              (let k (token-code (field sym word)))
+              (call demand (and (< k BadToken) (== (at seen k) 0)) 4)
+              (put seen k 1)
+              (set! (field sym token) k)
+              (set! total (+ total 1))))))
+      (call demand (== total BadToken) 4)
+      (return unit)))
+
+  (meta residuals
+    "Each state is a pending symbol sequence ending at its list boundary. Expand only the leftmost symbol; nullable alternatives expose the actual continuation. Two predictions on one lookahead are a conflict. Preserve token order when interning child and resume states.")
+
+  (meta storage
+    "64-word slots: length then symbols. States 0..255, expansion frames 256..319 and one prediction per token starting at 320. Fail closed on excessive depth, work or sequence length.")
+
+  (fn slot (params (m (ref Machine)) (i u64)) (mut-slice u32)
+    (uses (read m))
+    (bounds (stack 128) (heap 0) (steps 64))
+
+    (body
+      (return (window (field m pool) (* i 64) 64))))
+
+  (fn state (params (m (ref Machine)) (seq (slice u32))) u64
+    (uses linux (write m) (read seq))
+    (bounds (stack 512) (heap 0) (steps 4194304))
+
+    (body
+      (let size (len seq))
+      (for i 0 (field m states)
+        (body
+          (let entry (slot m i))
+          (when (== (at entry 0) size)
+            (body
+              (var same bool true)
+              (for j 0 size
+                (body
+                  (when (!= (at seq j) (at entry (+ j 1)))
+                    (body
+                      (set! same false)))))
+              (when same
+                (body
+                  (return i)))))))
+      (let id (field m states))
+      (call demand (and (< id 256) (< size 64)) 5)
+      (let entry (slot m id))
+      (put entry 0 size)
+      (for j 0 size
+        (body
+          (put entry (+ j 1) (at seq j))))
+      (set! (field m states) (+ id 1))
+      (return id)))
+
+  (fn expand (params (m (ref Machine)) (input (slice u32)) (depth u64)) unit
+    (uses linux (write m) (read input))
+    (bounds (stack 65536) (heap 0) (steps 1099511627776))
+
+    (body
+      (let g (field m grammar))
+      (let size (at input 0))
+      (call demand (and (> size 0) (> (field m fuel) 0)) 5)
+      (set! (field m fuel) (- (field m fuel) 1))
+      (let s (ref (at (field g symbols) (at input 1))))
+      (when (== (field s class) 1)
+        (body
+          (let prediction (slot m (+ 320 (field s token))))
+          (call demand (== (at prediction 0) 0) 6)
+          (for i 0 (+ size 1)
+            (body
+              (put prediction i (at input i))))
+          (return unit)))
+      (call demand (< depth 64) 5)
+      (let frame (slot m (+ 256 depth)))
+      (var r u32 (field s rules))
+      (while (!= r 0)
+        (decreases r)
+        (body
+          (let rhs (at (field g choices) r))
+          (let prefix (field rhs size))
+          (let n (+ prefix (- size 1)))
+          (call demand (< n 64) 5)
+          (put frame 0 n)
+          (for i 0 prefix
+            (body
+              (put frame (+ i 1) (at (field g parts) (+ (* r 32) i)))))
+          (for i 2 (+ size 1)
+            (body
+              (put frame (+ prefix (- i 1)) (at input i))))
+          (call expand m frame (+ depth 1))
+          (set! r (field rhs link))))
+      (return unit)))
+
+  (fn action (params (m (ref Machine)) (k u32) (tail (slice u32))) u64
+    (uses linux (write m) (read tail))
+    (bounds (stack 1024) (heap 0) (steps 33554432))
+
+    (body
+      (let n (len tail))
+      (when (== k TokClose)
+        (body
+          (call demand (== n 0) 7)
+          (return 1)))
+      (when (not (is-head k))
+        (body
+          (call demand (!= n 0) 7)
+          (return (state m tail))))
+      (let symbols (field (field m grammar) symbols))
+      (var depth u64 1)
+      (for i 0 n
+        (body
+          (let s (ref (at symbols (at tail i))))
+          (when (== (field s class) 1)
+            (body
+              (when (< (field s token) TokClose)
+                (body
+                  (set! depth (+ depth 1))))
+              (when (== (field s token) TokClose)
+                (body
+                  (set! depth (- depth 1))))))
+          (when (== depth 0)
+            (body
+              (let cut (+ i 1))
+              (let child (state m (window tail 0 cut)))
+              (let resume (state m (window tail cut (- n cut))))
+              (return (+ (* child 256) resume))))))
+      (call exit-group 7)
+      (return 0)))
+
+  (fn generate (params (m (ref Machine))) unit
+    (uses linux (write m))
+    (bounds (stack 131072) (heap 0) (steps 4503599627370496))
+
+    (body
+      (set! (field m states) 2)
+      (set! (field m fuel) 65536)
+      (let initial (slot m 1))
+      (put initial 0 1)
+      (put initial 1 1)
+      (var i u64 1)
+      (while (< i (field m states))
+        (decreases (- 256 i))
+        (body
+          (call expand m (slot m i) 0)
+          (for k 0 BadToken
+            (body
+              (let prediction (slot m (+ 320 k)))
+              (let size (at prediction 0))
+              (when (> size 0)
+                (body
+                  (let tail (window prediction 2 (- size 1)))
+                  (put (field m actions) (+ (* i BadToken) k) (action m k tail))
+                  (put prediction 0 0)))))
+          (set! i (+ i 1))))
+      (return unit)))
+
+  (fn constant (params (src (slice u8)) (tokens (slice Token)) (key (slice u8)))
+    (slice u8)
+    (uses linux (read src tokens key))
+    (bounds (stack 1024) (heap 0) (steps 137438953472))
+
+    (body
+      (var pos u64 0)
+      (for i 0 (len tokens)
+        (body
+          (when (and (== (field (at tokens i) kind) 24) (< (+ i 6) (len tokens)))
+            (body
+              (let t (at tokens (+ i 1)))
+              (when (equal key (window src (field t start) (field t size)))
+                (body
+                  (call demand
+                    (and (== pos 0) (== (field (at tokens (+ i 6)) kind) TokClose)) 11)
+                  (set! pos (+ i 5))))))))
+      (call demand (!= pos 0) 11)
+      (let literal (at tokens pos))
+      (call demand (== (field literal kind) TokBytes) 11)
+      (return (window src (+ (field literal start) 1) (- (field literal size) 2)))))
+
+  (fn check-cell (params (hex (slice u8)) (i u64) (value u64) (code u64)) unit
+    (uses linux (read hex))
+    (bounds (stack 256) (heap 0) (steps 512))
+
+    (body
+      (let digits "0123456789abcdef")
+      (let pos (* 2 i))
+      (call demand (and (< value 256) (< (+ pos 1) (len hex))) code)
+      (call demand (== (at hex pos) (at digits (>> value 4))) code)
+      (call demand (== (at hex (+ pos 1)) (at digits (& value 15))) code)
+      (return unit)))
+
+  (fn equivalent (params (m (ref Machine)) (a u64) (b u64)) bool
+    (uses (read m))
+    (bounds (stack 256) (heap 0) (steps 32768))
+
+    (body
+      (let data (field m actions))
+      (for i 0 (field m states)
+        (body
+          (let base (* i BadToken))
+          (when (!= (at data (+ base a)) (at data (+ base b)))
+            (body
+              (return false)))))
+      (return true)))
+
+  (fn report (params (name (slice u8)) (x u64)) unit
+    (uses linux (read name))
+    (bounds (stack 512) (heap 0) (steps 2048))
+
+    (body
+      (var digits (array u8 32))
+      (put digits 31 10)
+      (var p u64 30)
+      (put digits p (+ 48 (% x 10)))
+      (while (>= x 10)
+        (decreases x)
+        (body
+          (set! x (/ x 10))
+          (set! p (- p 1))
+          (put digits p (+ 48 (% x 10)))))
+      (call write 1 name)
+      (call write 1 (window digits p (- 32 p)))
+      (return unit)))
+
+  (fn check-table (params (m (ref Machine)) (src (slice u8))) unit
+    (uses linux (read m src))
+    (bounds (stack 8192) (heap 196608) (steps 4398046511104))
+
+    (body
+      (let out (view-as Token (mmap 196608)))
+      (let tokens (window out 0 (lex src out)))
+      (let column (constant src tokens "Column"))
+      (let rows (constant src tokens "Row"))
+      (let edges (constant src tokens "Edges"))
+      (var rep (array u32 72))
+      (var unique u64 0)
+      (call demand (== (len column) (* 2 BadToken)) 8)
+      (for k 0 BadToken
+        (body
+          (var label u64 unique)
+          (for j 0 unique
+            (body
+              (when (equivalent m k (at rep j))
+                (body
+                  (set! label j)))))
+          (when (== label unique)
+            (body
+              (put rep unique k)
+              (set! unique (+ unique 1))))
+          (call check-cell column k label 8)))
+      (let n (field m states))
+      (call demand (== (len rows) (* 2 (+ n 1))) 9)
+      (var count u64 0)
+      (for i 0 n
+        (body
+          (call check-cell rows i count 9)
+          (for j 0 unique
+            (body
+              (let value (at (field m actions) (+ (* i BadToken) (at rep j))))
+              (when (!= value 0)
+                (body
+                  (let slot-id (* count 3))
+                  (call check-cell edges slot-id j 10)
+                  (call check-cell edges (+ slot-id 1) (>> value 8) 10)
+                  (call check-cell edges (+ slot-id 2) (& value 255) 10)
+                  (set! count (+ count 1))))))))
+      (call check-cell rows n count 9)
+      (call demand (== (len edges) (* 6 count)) 10)
+      (call report "states=" n)
+      (call report "tokens=" BadToken)
+      (call report "columns=" unique)
+      (call report "edges=" count)
+      (call report "grammar_bytes=" (+ BadToken (+ (+ n 1) (* count 3))))
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 262144) (heap 1048576) (steps 72057594037927936))
+    (spec
+      (requires (linux-process))
+      (ensures (implies (== result 0) (matches-parser-table))))
+
+    (body
+      (call demand (== (argc) 3) 1)
+      (var g Grammar)
+      (set! (field g symbols) (view-as Symbol (mmap 8192)))
+      (set! (field g choices) (view-as Choice (mmap 2048)))
+      (set! (field g parts) (view-as u32 (mmap 32768)))
+      (call scan (ref g) (contents (argv 1)))
+      (call label (ref g))
+      (var m Machine)
+      (set! (field m grammar) (ref g))
+      (set! (field m pool) (view-as u32 (mmap 131072)))
+      (set! (field m actions) (view-as u32 (mmap 73728)))
+      (call generate (ref m))
+      (call check-table (ref m) (contents (argv 2)))
+      (return 0))))

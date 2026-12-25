@@ -1,0 +1,498 @@
+(module ContractStack
+  (export stacks)
+  (import NativeTest ContractSource)
+
+  (meta target
+    "Only the stack ABI and encodings emitted by boot/boot.lisp. Unrecognized instructions, unaligned CFG edges and unknown calls are errors. This checker never executes the input ELF.")
+
+  (const Plain u64 1)
+
+  (const Push u64 2)
+
+  (const Pop u64 3)
+
+  (const Leave u64 4)
+
+  (const Ret u64 5)
+
+  (const Jump u64 6)
+
+  (const Branch u64 7)
+
+  (const Invoke u64 8)
+
+  (struct Op (layout 40 8)
+    (tag u64 0)
+    (after u64 8)
+    (arg u64 16)
+    (depth u64 24)
+    (label u64 32))
+
+  (struct Encoding (layout 24 8)
+    (prefix u64 0)
+    (mask u64 8)
+    (size u64 16))
+
+  (struct Edge (layout 24 8)
+    (callee u64 0)
+    (depth u64 8)
+    (next u64 16))
+
+  (struct Frame (layout 72 8)
+    (start u64 0)
+    (stop u64 8)
+    (high u64 16)
+    (extra u64 24)
+    (calls u64 32)
+    (root bool 40)
+    (previous u64 48)
+    (memo u64 56)
+    (busy bool 64))
+
+  (struct Graph (layout 80 8)
+    (ops (mut-slice Op) 0)
+    (frames (mut-slice Frame) 16)
+    (edges (mut-slice Edge) 32)
+    (pending (mut-slice u64) 48)
+    (count u64 64)
+    (tail u64 72))
+
+  (fn le (params (image (slice u8)) (pc u64) (n u64)) u64
+    (uses (read image))
+    (bounds (stack 256) (heap 0) (steps 2048))
+
+    (body
+      (var w u64 0)
+      (for i 0 n
+        (body
+          (set! w (| w (<< (u64 (at image (+ pc i))) (* i 8))))))
+      (return w)))
+
+  (fn header (params (a (slice u8))) unit
+    (uses linux (read a))
+    (bounds (stack 1024) (heap 0) (steps 65536))
+
+    (body
+      (call need (>= (len a) 160) "short stage-0 ELF")
+      (call need
+        (and (== (le a 0 7) 0x010102464c457f) (== (le a 16 4) 0x003e0002))
+        "ELF64 x86-64")
+      (call need (and (== (le a 24 8) 0x400078) (== (le a 32 8) 64)) "entry point")
+      (call need
+        (and (== (le a 54 4) 0x10038) (== (le a 64 8) 0x500000001)) "single RX segment")
+      (call need (and (== (le a 72 8) 0) (== (le a 80 8) 0x400000)) "load address")
+      (call need (and (== (le a 96 8) (len a)) (== (le a 104 8) (len a))) "ELF size")
+      (call need
+        (and (== (le a 120 4) 0xe8e78949) (== (le a 128 2) 0xc789))
+        "zero-argument compiler entry")
+      (call need
+        (and (== (le a 130 7) 0x050f000000e7b8) (== (le a 137 5) 0x000000ffbf))
+        "exit and trap")
+      (call need (== (le a 142 7) 0x050f000000e7b8) "trap exit")
+      (return unit)))
+
+  (meta neutral
+    "Prefixes are written in memory order. Only the indicated number of constant/displacement bytes may follow. None of these neutral forms writes RSP, branches, pushes or pops.")
+
+  (fn nibble (params (c u64)) u64
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 128))
+
+    (body
+      (when (<= c 57)
+        (body
+          (return (- c 48))))
+      (return (- c 87))))
+
+  (fn add (params (table (mut-slice Encoding)) (start u64) (imm u64) (s (slice u8))) u64
+    (uses (write table) (read s))
+    (bounds (stack 512) (heap 0) (steps 1048576))
+
+    (body
+      (var n u64 start)
+      (var i u64 0)
+      (while (< i (len s))
+        (decreases (- (len s) i))
+        (body
+          (var bits u64 0)
+          (var w u64 0)
+          (while (and (< i (len s)) (!= (at s i) 32))
+            (decreases (- (len s) i))
+            (body
+              (let b (+ (* (nibble (at s i)) 16) (nibble (at s (+ i 1)))))
+              (set! w (| w (<< b bits)))
+              (set! bits (+ bits 8))
+              (set! i (+ i 2))))
+          (put table n (Encoding w (- (<< 1 bits) 1) (+ (/ bits 8) imm)))
+          (set! n (+ n 1))
+          (set! i (+ i 1))))
+      (return n)))
+
+  (fn encodings (params (table (mut-slice Encoding))) u64
+    (uses (write table))
+    (bounds (stack 2048) (heap 0) (steps 16777216))
+
+    (body
+      (var n u64
+        (add table 0 0
+          "4889e5 488b00 8b00 486300 0fb600 0fb700 480fbe00 480fbf00 8807 668907 8907 488907"))
+      (set! n
+        (add table n 0
+          "0fb6c0 0fb7c0 89c0 4863c0 480fbec0 480fbfc0 4889c7 4889c6 4889c1 4889c2 4889d0 4889d6 4889f2 488b5008 488b4510 488d4108 f3a4 f3aa"))
+      (set! n
+        (add table n 0
+          "4801c8 4829c8 4829ce 480fafc1 4821c8 4809c8 4831c8 4839c8 4839d1 4839d6 4885c0 4885c9 85c0 4899 48f7f9 48f7f1 48f7da 48d3e0 48d3e8 48d3f8"))
+      (set! n
+        (add table n 0
+          "0f92c0 0f93c0 0f94c0 0f95c0 0f96c0 0f97c0 0f9cc0 0f9dc0 0f9ec0 0f9fc0 31c0 31d2 31ff 4531c9 0f05 498b07 493b07 498b44c708 48ffc2 803c1000 f7d0 89c1 d3c8 d3c0"))
+      (set! n (add table n 1 "4883f9"))
+      (set! n
+        (add table n 4
+          "b8 b9 ba 41ba 49c7c0 48c7c2 488d85 488dbd 488985 488995 488b85 483b85 48ff85 4869c9 4869d2 4805 483d"))
+      (return (add table n 8 "48b8"))))
+
+  (fn target (params (after u64) (disp u64) (modulus u64)) u64
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 128))
+
+    (body
+      (when (>= disp (/ modulus 2))
+        (body
+          (return (- (+ after disp) modulus))))
+      (return (+ after disp))))
+
+  (fn decode (params (w u64) (pc u64) (table (slice Encoding))) Op
+    (uses linux (read table))
+    (bounds (stack 16384) (heap 0) (steps 65536))
+
+    (body
+      (let b (& w 255))
+      (let pair (& w 65535))
+      (let triple (& w 0xffffff))
+      (when (or (or (== b 0x50) (== b 0x52)) (or (== b 0x55) (== b 0x57)))
+        (body
+          (return (Op Push (+ pc 1) 8 0 0))))
+      (when (and (>= b 0x58) (and (<= b 0x5f) (!= b 0x5c)))
+        (body
+          (return (Op Pop (+ pc 1) 8 0 0))))
+      (when (or (== pair 0x5841) (or (== pair 0x5941) (== pair 0x5a41)))
+        (body
+          (return (Op Pop (+ pc 2) 8 0 0))))
+      (when (== triple 0x1075ff)
+        (body
+          (return (Op Push (+ pc 3) 8 0 0))))
+      (when (or (== triple 0xec8148) (== triple 0xc48148))
+        (body
+          (let n (& (>> w 24) 0xffffffff))
+          (call need (and (< n 0x80000000) (== (% n 8) 0)) "invalid RSP adjustment")
+          (when (== triple 0xec8148)
+            (body
+              (return (Op Push (+ pc 7) n 0 0))))
+          (return (Op Pop (+ pc 7) n 0 0))))
+      (when (== b 0xc9)
+        (body
+          (return (Op Leave (+ pc 1) 0 0 0))))
+      (when (== b 0xc3)
+        (body
+          (return (Op Ret (+ pc 1) 0 0 0))))
+      (when (or (== b 0xe8) (== b 0xe9))
+        (body
+          (let dest (target (+ pc 5) (& (>> w 8) 0xffffffff) 0x100000000))
+          (when (== b 0xe9)
+            (body
+              (return (Op Jump (+ pc 5) dest 0 0))))
+          (return (Op Invoke (+ pc 5) dest 0 0))))
+      (when (== (& pair 0xf0ff) 0x800f)
+        (body
+          (return
+            (Op Branch
+              (+ pc 6)
+              (target (+ pc 6) (& (>> w 16) 0xffffffff) 0x100000000) 0 0))))
+      (when (or (== b 0x79) (== b 0x75))
+        (body
+          (return (Op Branch (+ pc 2) (target (+ pc 2) (>> pair 8) 256) 0 0))))
+      (for i 0 (len table)
+        (body
+          (let item (at table i))
+          (when (== (& w (field item mask)) (field item prefix))
+            (body
+              (return (Op Plain (+ pc (field item size)) 0 0 0))))))
+      (call field-count "unknown_instruction_at=" pc)
+      (call text "\n")
+      (call need false "unsupported stage-0 instruction")
+      (return (Op 0 0 0 0 0))))
+
+  (meta order
+    "boot.lisp prepends each declaration in argv order. Decode on instruction boundaries, skipping only verified inline string descriptors and NUL-terminated data.")
+
+  (fn index-image (params (image (slice u8)) (g (ref Graph))) unit
+    (uses linux (read image) (write g))
+    (bounds (stack 32768) (heap 4096) (steps 1099511627776))
+
+    (body
+      (call header image)
+      (let scratch (view-as Encoding (mmap 3072)))
+      (call need (== (len scratch) 128) "decode table")
+      (let table (window scratch 0 (encodings scratch)))
+      (let fs (field g frames))
+      (let ops (field g ops))
+      (let size (len image))
+      (var left u64 (len fs))
+      (var pc u64 149)
+      (while (< pc size)
+        (decreases (- size pc))
+        (body
+          (var n u64 8)
+          (when (< (- size pc) n)
+            (body
+              (set! n (- size pc))))
+          (let w (le image pc n))
+          (var op Op (decode w pc table))
+          (when (== (& w 0xffffffffffffff) 0xec8148e5894855)
+            (body
+              (call need (> left 0) "extra stage-0 function")
+              (when (< left (len fs))
+                (body
+                  (set! (field (at fs left) stop) pc)))
+              (set! (field op label) left)
+              (set! left (- left 1))
+              (set! (field (at fs left) start) pc)))
+          (put ops pc op)
+          (var next u64 (field op after))
+          (call need (<= next size) "truncated instruction")
+          (when (and (== (field op tag) Jump) (<= (+ pc 21) size))
+            (body
+              (when (== (le image next 8) (+ 0x400015 pc))
+                (body
+                  (let bytes (le image (+ next 8) 8))
+                  (call need (< bytes (- size (+ pc 21))) "string bounds")
+                  (set! next (+ (+ pc 22) bytes))
+                  (call need
+                    (and (== next (field op arg)) (== (at image (- next 1)) 0))
+                    "string descriptor")))))
+          (set! pc next)))
+      (call need
+        (and (== left 0) (!= (field (at ops 149) label) 0)) "stage-0 function count")
+      (set! (field (at fs 0) stop) size)
+      (return unit)))
+
+  (fn named (params (d Decl) (module-name (slice u8)) (name (slice u8))) bool
+    (uses (read d module-name name))
+    (bounds (stack 1024) (heap 0) (steps 4194304))
+
+    (body
+      (return (and (same (field d owner) module-name) (same (field d name) name)))))
+
+  (fn recursion-limit (params (d Decl)) u64
+    (uses linux (read d))
+    (bounds (stack 2048) (heap 0) (steps 33554432))
+
+    (body
+      (when (named d "Direct" "width")
+        (body
+          (return 1)))
+      (when (or (named d "Fmt" "emit") (named d "Direct" "resolve-type"))
+        (body
+          (return 256)))
+      (when (or (named d "Wasm32" "w-block") (named d "Wasm32" "w-expr"))
+        (body
+          (return 256)))
+      (when (or (named d "Direct" "scan-block") (named d "Direct" "branch-if"))
+        (body
+          (return 256)))
+      (call need false (field d name))
+      (return 0)))
+
+  (meta walk
+    "Every instruction has a unique incoming stack depth. Count the return address but not caller-owned arguments. Guards can exit to the shared trap; all other branch targets must be instructions within this function.")
+
+  (fn enqueue (params (g (ref Graph)) (f (ref Frame)) (pc u64) (depth u64)) unit
+    (uses linux (write g) (read f))
+    (bounds (stack 1024) (heap 0) (steps 4096))
+
+    (body
+      (call need
+        (and (>= pc (field f start)) (< pc (field f stop))) "branch outside function")
+      (let op (ref (at (field g ops) pc)))
+      (call need (!= (field op tag) 0) "not an instruction boundary")
+      (when (!= (field op depth) 0)
+        (body
+          (call need (== (field op depth) depth) "unbalanced CFG join")
+          (return unit)))
+      (set! (field op depth) depth)
+      (put (field g pending) (field g tail) pc)
+      (set! (field g tail) (+ (field g tail) 1))
+      (return unit)))
+
+  (fn site (params (g (ref Graph)) (f (ref Frame)) (d Decl) (target-pc u64) (depth u64))
+    unit
+    (uses linux (write g f) (read d))
+    (bounds (stack 4096) (heap 0) (steps 67108864))
+
+    (body
+      (when (and (== target-pc (field f start)) (not (named d "Direct" "expression")))
+        (body
+          (let extra (* depth (recursion-limit d)))
+          (when (> extra (field f extra))
+            (body
+              (set! (field f extra) extra)))
+          (return unit)))
+      (call need (< target-pc (len (field g ops))) "call outside image")
+      (let label (field (at (field g ops) target-pc) label))
+      (call need (!= label 0) "call without prologue")
+      (let i (+ (field g count) 1))
+      (put (field g edges) i (Edge (- label 1) depth (field f calls)))
+      (set! (field f calls) i)
+      (set! (field g count) i)
+      (return unit)))
+
+  (fn walk (params (g (ref Graph)) (i u64) (d Decl)) unit
+    (uses linux (write g) (read d))
+    (bounds (stack 8192) (heap 0) (steps 1125899906842624))
+
+    (body
+      (let f (ref (at (field g frames) i)))
+      (set!
+        (field f root)
+        (or (named d "Direct" "expression") (named d "Direct" "block")))
+      (set! (field g tail) 0)
+      (call enqueue g f (field f start) 8)
+      (var head u64 0)
+      (while (< head (field g tail))
+        (decreases (- (len (field g ops)) head))
+        (body
+          (let pc (at (field g pending) head))
+          (set! head (+ head 1))
+          (let op (at (field g ops) pc))
+          (let tag-id (field op tag))
+          (let arg (field op arg))
+          (var depth u64 (field op depth))
+          (when (== tag-id Ret)
+            (body
+              (call need (== depth 8) "unbalanced return")))
+          (when (== tag-id Leave)
+            (body
+              (set! depth 8)))
+          (when (== tag-id Push)
+            (body
+              (set! depth (+ depth arg))))
+          (when (== tag-id Pop)
+            (body
+              (call need (>= depth (+ arg 8)) "stack underflow")
+              (set! depth (- depth arg))))
+          (when (== tag-id Invoke)
+            (body
+              (call site g f d arg depth)))
+          (when (or (== tag-id Branch) (== tag-id Jump))
+            (body
+              (when (!= arg 137)
+                (body
+                  (call enqueue g f arg depth)))))
+          (when (> depth (field f high))
+            (body
+              (set! (field f high) depth)))
+          (when (and (!= tag-id Ret) (!= tag-id Jump))
+            (body
+              (call enqueue g f (field op after) depth)))))
+      (return unit)))
+
+  (meta paths
+    "Removing edges into Direct.expression and Direct.block leaves a DAG. Evaluate it with the previous round's root peaks. Permit 256 open lists plus one constant-to-literal expansion. Bounded self-edges add their worst call-site depth separately.")
+
+  (fn peak (params (g (ref Graph)) (i u64)) u64
+    (uses linux (write g))
+    (bounds (stack 1048576) (heap 0) (steps 1099511627776))
+
+    (body
+      (let f (ref (at (field g frames) i)))
+      (when (!= (field f memo) 0)
+        (body
+          (return (field f memo))))
+      (call need (not (field f busy)) "unexpected recursion cycle")
+      (set! (field f busy) true)
+      (var high u64 (field f high))
+      (var index u64 (field f calls))
+      (while (!= index 0)
+        (decreases index)
+        (body
+          (let edge (at (field g edges) index))
+          (let child (ref (at (field g frames) (field edge callee))))
+          (var cost u64 (field child previous))
+          (when (not (field child root))
+            (body
+              (set! cost (peak g (field edge callee)))))
+          (let total (+ (field edge depth) cost))
+          (when (> total high)
+            (body
+              (set! high total)))
+          (set! index (field edge next))))
+      (set! (field f busy) false)
+      (set! (field f memo) (+ high (field f extra)))
+      (return (field f memo))))
+
+  (fn verify (params (g (ref Graph)) (ds (slice Decl))) unit
+    (uses linux (write g) (read ds))
+    (bounds (stack 1310720) (heap 0) (steps 2305843009213693952))
+
+    (body
+      (let fs (field g frames))
+      (for i 0 (len ds)
+        (body
+          (call walk g i (at ds i))))
+      (for pass 0 257
+        (body
+          (for i 0 (len fs)
+            (body
+              (when (field (at fs i) root)
+                (body
+                  (call peak g i)))))
+          (for i 0 (len fs)
+            (body
+              (let f (ref (at fs i)))
+              (set! (field f previous) (field f memo))
+              (set! (field f memo) 0)))))
+      (var main-bytes u64 0)
+      (for i 0 (len ds)
+        (body
+          (let d (at ds i))
+          (let measured (peak g i))
+          (when (!= measured (field d stack-limit))
+            (body
+              (call text (field d owner))
+              (call text ".")
+              (call text (field d name))
+              (call field-count " declared=" (field d stack-limit))
+              (call field-count " stage0_cfg_peak=" measured)
+              (call text "\n")
+              (call need false "stack mismatch")))
+          (when (named d "Main" "main")
+            (body
+              (set! main-bytes measured)))))
+      (call need (> main-bytes 0) "missing Main.main")
+      (call field-count "stage0_stack_checks=" (len ds))
+      (call field-count " main_bytes=" main-bytes)
+      (call text "\n")
+      (return unit)))
+
+  (fn stacks (params (ds (slice Decl)) (image (slice u8))) unit
+    (uses linux (read ds image))
+    (bounds (stack 1572864) (heap 268435456) (steps 3458764513820540928))
+
+    (body
+      (let n (len image))
+      (let ops (view-as Op (mmap (* n 40))))
+      (let fs (view-as Frame (mmap (* (len ds) 72))))
+      (let edges (view-as Edge (mmap (* 24 (+ 1 (/ n 5))))))
+      (let pending (view-as u64 (mmap (* n 8))))
+      (call need (and (== (len ops) n) (== (len pending) n)) "instruction buffers")
+      (call need (and (== (len fs) (len ds)) (> (len edges) 0)) "call graph buffers")
+      (var g Graph (Graph ops fs edges pending 0 0))
+      (call index-image image (ref g))
+      (let entry (target 128 (le image 124 4) 0x100000000))
+      (call need (< entry n) "entry call outside image")
+      (let label (field (at ops entry) label))
+      (call need
+        (and (> label 0) (named (at ds (- label 1)) "Main" "main"))
+        "entry call is not Main.main")
+      (call verify (ref g) ds)
+      (return unit))))

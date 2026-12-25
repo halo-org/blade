@@ -1,0 +1,356 @@
+(module ContractSource
+  (export Source Decl load need text field-count end kind word contains number collect)
+  (import Lex Parse Fmt NativeTest)
+
+  (meta boundary
+    "The driver first runs blade_rel core and audit on the complete import graph. Direct checks trust, resolves exports and rejects syntactically constant contracts. This pass additionally checks input dependence and header fidelity.")
+
+  (struct Source (layout 32 8)
+    (data (slice u8) 0)
+    (tree (slice Node) 16))
+
+  (struct Decl (layout 104 8)
+    (file Source 0)
+    (name (slice u8) 32)
+    (owner (slice u8) 48)
+    (visible bool 64)
+    (stack-limit u64 72)
+    (heap-limit u64 80)
+    (step-limit u64 88)
+    (code u64 96))
+
+  (struct Stats (layout 40 8)
+    (lines u64 0)
+    (headers u64 8)
+    (view u64 16)
+    (exports u64 24)
+    (count u64 32))
+
+  (fn need (params (ok bool) (what (slice u8))) unit
+    (uses linux (read what))
+    (bounds (stack 256) (heap 0) (steps 512))
+
+    (body
+      (when (not ok)
+        (body
+          (call write 2 "contracts: ")
+          (call write 2 what)
+          (call write 2 "\n")
+          (call exit-group 1)))
+      (return unit)))
+
+  (fn text (params (s (slice u8))) unit
+    (uses linux (read s))
+    (bounds (stack 512) (heap 0) (steps 1024))
+
+    (body
+      (call need (== (write 1 s) (len s)) "stdout")
+      (return unit)))
+
+  (fn field-count (params (label (slice u8)) (n u64)) unit
+    (uses linux (read label))
+    (bounds (stack 8192) (heap 0) (steps 4096))
+
+    (body
+      (call text label)
+      (call report n)
+      (return unit)))
+
+  (fn load (params (path (slice u8)) (capacity u64)) (slice u8)
+    (uses linux (read path))
+    (bounds (stack 1024) (heap 4194305) (steps 4294967296))
+
+    (body
+      (let data (mmap (+ capacity 1)))
+      (let fd (openat 4294967196 path 0 0))
+      (call need (and (>= fd 0) (> (len data) capacity)) path)
+      (var size u64 0)
+      (while (< size (len data))
+        (decreases (- (len data) size))
+        (body
+          (let n (read fd (window data size (- (len data) size))))
+          (call need (>= n 0) path)
+          (when (== n 0)
+            (body
+              (call need (== (close fd) 0) path)
+              (return (window data 0 size))))
+          (set! size (+ size (u64 n)))))
+      (call need false path)
+      (return data)))
+
+  (fn end (params (f Source) (i u64)) u64
+    (uses (read f))
+    (bounds (stack 128) (heap 0) (steps 128))
+
+    (body
+      (return (field (at (field f tree) i) end))))
+
+  (fn kind (params (f Source) (i u64)) u64
+    (uses (read f))
+    (bounds (stack 128) (heap 0) (steps 128))
+
+    (body
+      (return (field (at (field f tree) i) kind))))
+
+  (fn word (params (f Source) (i u64)) (slice u8)
+    (uses (read f))
+    (bounds (stack 256) (heap 0) (steps 256))
+
+    (body
+      (let node (at (field f tree) i))
+      (return (window (field f data) (field node start) (field node size)))))
+
+  (fn contains (params (f Source) (i u64) (s (slice u8))) bool
+    (uses (read f s))
+    (bounds (stack 512) (heap 0) (steps 1099511627776))
+
+    (body
+      (for j (+ i 1) (end f i)
+        (body
+          (when (same (word f j) s)
+            (body
+              (return true)))))
+      (return false)))
+
+  (fn number (params (f Source) (i u64)) u64
+    (uses linux (read f))
+    (bounds (stack 1024) (heap 0) (steps 1073741824))
+
+    (body
+      (let s (word f i))
+      (var n u64 0)
+      (for j 0 (len s)
+        (body
+          (let digit (- (u64 (at s j)) 48))
+          (call need (and (<= digit 9) (<= n (/ (- 0xffffffffffffffff digit) 10))) s)
+          (set! n (+ (* n 10) digit))))
+      (return n)))
+
+  (fn slot (params (f Source) (d u64) (key (slice u8))) u64
+    (uses (read f key))
+    (bounds (stack 1024) (heap 0) (steps 1099511627776))
+
+    (body
+      (var i u64 (+ d 1))
+      (while (< i (end f d))
+        (decreases (- (end f d) i))
+        (body
+          (when (and (is-head (kind f i)) (same (word f i) key))
+            (body
+              (return i)))
+          (set! i (end f i))))
+      (return 0)))
+
+  (fn declaration (params (f Source) (d u64) (visible bool)) Decl
+    (uses linux (read f))
+    (bounds (stack 4096) (heap 0) (steps 10995116277760))
+
+    (body
+      (let name (word f (+ d 1)))
+      (let bounds-id (slot f d "bounds"))
+      (let code (slot f d "body"))
+      (call need (and (!= (slot f d "uses") 0) (and (!= bounds-id 0) (!= code 0))) name)
+      (let stack (number f (+ (slot f bounds-id "stack") 1)))
+      (let heap (number f (+ (slot f bounds-id "heap") 1)))
+      (let steps (number f (+ (slot f bounds-id "steps") 1)))
+      (call need (and (> stack 0) (> steps 0)) name)
+      (when visible
+        (body
+          (let meta-id (slot f d "meta"))
+          (when (!= meta-id 0)
+            (body
+              (call need (not (contains f meta-id "audit-waiver")) name)))
+          (let spec-id (slot f d "spec"))
+          (call need (!= spec-id 0) name)
+          (let post (slot f spec-id "ensures"))
+          (let params-id (+ d 2))
+          (var p u64 (+ params-id 1))
+          (var related bool (== p (end f params-id)))
+          (while (< p (end f params-id))
+            (decreases (- (end f params-id) p))
+            (body
+              (when (contains f post (word f p))
+                (body
+                  (set! related true)))
+              (set! p (end f p))))
+          (call need related name)))
+      (return (Decl f name (word f 1) visible stack heap steps code))))
+
+  (fn lines (params (data (slice u8)) (start u64) (stop u64)) u64
+    (uses (read data))
+    (bounds (stack 256) (heap 0) (steps 1073741824))
+
+    (body
+      (var n u64 0)
+      (for i start stop
+        (body
+          (when (== (at data i) 10)
+            (body
+              (set! n (+ n 1))))))
+      (return n)))
+
+  (meta fidelity
+    "Compare the separately lexed header stream with the source tree, including all closing delimiters but excluding proof and body subtrees.")
+
+  (fn match-header
+    (params (f Source) (i u64) (raw (slice u8)) (ts (slice Token)) (at-token u64)) u64
+    (uses linux (read f raw ts))
+    (bounds (stack 131072) (heap 0) (steps 1099511627776))
+
+    (body
+      (call need (< at-token (len ts)) "missing audit header")
+      (let t (at ts at-token))
+      (call need
+        (and
+          (== (field t kind) (kind f i))
+          (same (word f i) (window raw (field t start) (field t size)))) "audit token")
+      (var n u64 (+ at-token 1))
+      (when (is-head (kind f i))
+        (body
+          (var j u64 (+ i 1))
+          (while (< j (end f i))
+            (decreases (- (end f i) j))
+            (body
+              (when (and (!= (kind f j) TokBody) (!= (kind f j) TokProof))
+                (body
+                  (set! n (match-header f j raw ts n))))
+              (set! j (end f j))))
+          (call need
+            (and (< n (len ts)) (== (field (at ts n) kind) TokClose)) "audit delimiter")
+          (set! n (+ n 1))))
+      (return n)))
+
+  (fn inspect (params (path (slice u8)) (ds (mut-slice Decl)) (stats (ref Stats)))
+    Source
+    (uses linux (read path) (write ds stats))
+    (bounds (stack 262144) (heap 41943040) (steps 1125899906842624))
+
+    (body
+      (let data (load path 1048576))
+      (let n (len data))
+      (let tokens (view-as Token (mmap (* 12 n))))
+      (let nodes (view-as Node (mmap (* 20 n))))
+      (let buf (mmap n))
+      (let nt (lex data tokens))
+      (let nn (parse (window tokens 0 nt) nodes))
+      (call need (> nn 0) path)
+      (let tree (window nodes 0 nn))
+      (let f (Source data tree))
+      (call need (and (== (fmt data tree buf) n) (same buf data)) path)
+      (set! (field stats lines) (+ (field stats lines) (lines data 0 n)))
+      (let size (audit data tree buf))
+      (let raw (window buf 0 size))
+      (let ts (window tokens 0 (lex raw tokens)))
+      (let imports (end f 2))
+      (var d u64 (end f imports))
+      (var pos u64 0)
+      (var offset u64 0)
+      (var prefix bool true)
+      (while (< d nn)
+        (decreases (- nn d))
+        (body
+          (let k (kind f d))
+          (let visible (contains f 2 (word f (+ d 1))))
+          (call need (or prefix (!= k TokAxiom)) "late axiom")
+          (set! prefix (== k TokAxiom))
+          (if (or (== k TokFn) (== k TokAxiom))
+            (body
+              (set! pos (match-header f d raw ts pos))
+              (var stop u64 size)
+              (when (< pos (len ts))
+                (body
+                  (set! stop (- (field (at ts pos) start) 1))))
+              (let rows (lines raw offset stop))
+              (set! (field stats headers) (+ (field stats headers) rows))
+              (set! offset stop)
+              (when (== k TokFn)
+                (body
+                  (when visible
+                    (body
+                      (set! (field stats view) (+ (field stats view) rows))
+                      (set! (field stats exports) (+ (field stats exports) 1))))
+                  (let count (field stats count))
+                  (call need (< count (len ds)) "too many functions")
+                  (put ds count (declaration f d visible))
+                  (set! (field stats count) (+ count 1)))))
+            (body
+              (when (and visible (!= k 39))
+                (body
+                  (set! (field stats view) (+ (field stats view) 1))))))
+          (set! d (end f d))))
+      (call need (== pos (len ts)) "extra audit headers")
+      (return f)))
+
+  (fn reachable (params (files (slice Source)) (root u64)) u64
+    (uses linux (read files))
+    (bounds (stack 4096) (heap 0) (steps 1125899906842624))
+
+    (body
+      (var seen u64 0)
+      (var todo u64 (<< 1 root))
+      (var count u64 0)
+      (while (!= todo 0)
+        (body
+          (var i u64 0)
+          (while (== (& todo (<< 1 i)) 0)
+            (body
+              (set! i (+ i 1))))
+          (set! todo (^ todo (<< 1 i)))
+          (set! seen (| seen (<< 1 i)))
+          (let f (at files i))
+          (let imports (end f 2))
+          (for j (+ imports 1) (end f imports)
+            (body
+              (var found bool false)
+              (for k 0 (len files)
+                (body
+                  (when (same (word f j) (word (at files k) 1))
+                    (body
+                      (call need (not found) "duplicate import target")
+                      (set! found true)
+                      (when (== (& seen (<< 1 k)) 0)
+                        (body
+                          (set! todo (| todo (<< 1 k)))))))))
+              (call need found (word f j))))
+          (var d u64 (end f imports))
+          (while (< d (end f 0))
+            (decreases (- (end f 0) d))
+            (body
+              (when (== (kind f d) TokAxiom)
+                (body
+                  (set! count (+ count 1))))
+              (set! d (end f d))))))
+      (return count)))
+
+  (fn collect (params (ds (mut-slice Decl))) u64
+    (uses linux (write ds))
+    (bounds (stack 524288) (heap 2684354560) (steps 288230376151711744))
+
+    (body
+      (call need
+        (and (>= (argc) 3) (<= (argc) 66)) "expected stage-0 ELF and Core sources")
+      (let count (- (argc) 2))
+      (let files (view-as Source (mmap (* count 32))))
+      (call need (== (len files) count) "file table")
+      (var totals Stats)
+      (for i 0 count
+        (body
+          (put files i (inspect (argv (+ i 2)) ds (ref totals)))))
+      (for i 0 count
+        (body
+          (for j 0 i
+            (body
+              (call need
+                (not (same (word (at files i) 1) (word (at files j) 1)))
+                "duplicate module")))
+          (set! (field totals view) (+ (field totals view) (+ 2 (reachable files i))))))
+      (call need
+        (< (* 100 (field totals headers)) (* 15 (field totals lines)))
+        "audit exceeds 15%")
+      (call field-count "modules=" count)
+      (call field-count " exported_contracts=" (field totals exports))
+      (call field-count " total_src_loc=" (field totals lines))
+      (call field-count " spec_audit_lines=" (field totals headers))
+      (call field-count " public_trust_view_lines=" (field totals view))
+      (call text " core_canon_pass=1\n")
+      (return (field totals count)))))

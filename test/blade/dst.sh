@@ -3,10 +3,14 @@
 # Inspect a replay: build/dst-release replay 32 | od -An -v -w80 -tu8
 set -euo pipefail
 export LC_ALL=C
-cd "$(dirname "$0")/../.."
+case $0 in */*) cd "${0%/*}/../.." ;; esac
 cpu=${CPU:-0}
-[[ -x build/blade_rel ]] || bash bootstrap.sh build
+[[ -x build/blade_rel ]] || ./bootstrap.sh build
 files=(test/blade/dst.blade test/blade/dst_test.blade)
+case ${1:-} in
+    --check|"") ;;
+    *) echo "usage: dst.sh [--check]" >&2; exit 1 ;;
+esac
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 build/blade_rel check "${files[@]}"
@@ -23,10 +27,9 @@ exe=build/dst-release
 "$exe" >"$scratch/repeat"
 cmp "$scratch/release" "$scratch/repeat"
 cmp "$scratch/release" "$scratch/dev"
-# test/dst discover WAL: 38 original and 8 minimized Choice/Event records,
-# packed as ten little-endian u64 words per turn (see DstTest.usage).
-printf '%s  %s\n' df903fa73d539dc498eefd057c9f8e6d594d9e98a281c92cf6744e0e1b45c53f \
-    "$scratch/release" | sha256sum --check --status
+./build/blade_rel --mode=release src/{lex,parse,check,mir,vcgen,kernel,solver,cache}.blade \
+    test/blade/check_dst_trace.blade -o "$scratch/check-trace"
+"$scratch/check-trace" <"$scratch/release"
 for seed in 32 0 18446744073709551615; do
     "$exe" replay "$seed" >"$scratch/first"
     "$exe" replay "$seed" >"$scratch/second"
@@ -44,6 +47,7 @@ for seed in '' -1 18446744073709551616; do
     [[ $status == 2 ]]
 done
 echo 'replay_deterministic=1 replayed=16384 findings_minimized=486 seed=32 turns=38 shrunk=8'
+if [[ ${1:-} == --check ]]; then exit 0; fi
 
 # End-to-end schedule generation + faulted WAL (mutant off) + trace writes
 # in memory. One warm-up, then seven wall-clock samples including startup.

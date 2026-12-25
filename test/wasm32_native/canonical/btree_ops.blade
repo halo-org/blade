@@ -1,0 +1,201 @@
+(module BTree
+  (export run)
+  (import)
+
+  (meta linear-memory true)
+
+  (meta nodes
+    "128-byte degree-eight nodes: key bytes at 0, 15 keys at 4, 16 child addresses at 64. Slot indices are byte offsets. The bump pointer at 128 starts just past the lookup buffer.")
+
+  (fn alloc (params) u32
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 256))
+
+    (body
+      (let p (load32 0 128))
+      (call store32 0 128 (+ p 128))
+      (call memory-fill p 0 128)
+      (return p)))
+
+  (fn slot (params (p u32) (key u32)) u32
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 512))
+
+    (body
+      (var i u32 0)
+      (while (and (< i (load32 p 0)) (< (load32 (+ p i) 4) key))
+        (body
+          (set! i (+ i 4))))
+      (return i)))
+
+  (fn split (params (p u32) (i u32)) unit
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 2048))
+
+    (body
+      (let t (+ p i))
+      (let a (load32 t 64))
+      (let b (alloc))
+      (call store32 a 0 28)
+      (call store32 b 0 28)
+      (call memory-copy (+ b 4) (+ a 36) 28)
+      (call memory-copy (+ b 64) (+ a 96) 32)
+      (let size (- (load32 p 0) i))
+      (call memory-copy (+ t 8) (+ t 4) size)
+      (call memory-copy (+ t 72) (+ t 68) size)
+      (call store32 t 4 (load32 a 32))
+      (call store32 t 68 b)
+      (call store32 p 0 (+ (load32 p 0) 4))
+      (return unit)))
+
+  (fn insert (params (root u32) (key u32)) u32
+    (uses)
+    (bounds (stack 256) (heap 0) (steps 1048576))
+
+    (body
+      (when (== (load32 root 0) 60)
+        (body
+          (let parent (alloc))
+          (call store32 parent 64 root)
+          (set! root parent)
+          (call split root 0)))
+      (var p u32 root)
+      (while (!= (load32 p 64) 0)
+        (body
+          (let i (slot p key))
+          (var t u32 (+ p i))
+          (when (== (load32 (load32 t 64) 0) 60)
+            (body
+              (call split p i)
+              (set! t (+ t (<< (< (load32 t 4) key) 2)))))
+          (set! p (load32 t 64))))
+      (let i (slot p key))
+      (let t (+ p i))
+      (call memory-copy (+ t 8) (+ t 4) (- (load32 p 0) i))
+      (call store32 t 4 key)
+      (call store32 p 0 (+ (load32 p 0) 4))
+      (return root)))
+
+  (fn lookup (params (p u32) (key u32)) u32
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 65536))
+
+    (body
+      (while (!= p 0)
+        (body
+          (let i (slot p key))
+          (let t (+ p i))
+          (when (& (< i (load32 p 0)) (== (load32 t 4) key))
+            (body
+              (return (load32 t 4))))
+          (set! p (load32 t 64))))
+      (return 0)))
+
+  (fn repair (params (p u32) (i u32)) unit
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 4096))
+
+    (body
+      (when (== i (load32 p 0))
+        (body
+          (set! i (- i 4))))
+      (let t (+ p i))
+      (let a (load32 t 64))
+      (let b (load32 t 68))
+      (let x (load32 a 0))
+      (let y (load32 b 0))
+      (when (> x 28)
+        (body
+          (call memory-copy (+ b 8) (+ b 4) y)
+          (call memory-copy (+ b 68) (+ b 64) (+ y 4))
+          (call store32 b 64 (load32 (+ a x) 64))
+          (call store32 b 4 (load32 t 4))
+          (call store32 t 4 (load32 (+ a x) 0))
+          (call store32 a 0 (- x 4))
+          (call store32 b 0 (+ y 4))
+          (return unit)))
+      (call store32 (+ a x) 4 (load32 t 4))
+      (when (> y 28)
+        (body
+          (call store32 (+ a x) 68 (load32 b 64))
+          (call store32 t 4 (load32 b 4))
+          (call memory-copy (+ b 4) (+ b 8) (- y 4))
+          (call memory-copy (+ b 64) (+ b 68) y)
+          (call store32 a 0 (+ x 4))
+          (call store32 b 0 (- y 4))
+          (return unit)))
+      (call memory-copy (+ (+ a x) 8) (+ b 4) y)
+      (call memory-copy (+ (+ a x) 68) (+ b 64) (+ y 4))
+      (call store32 a 0 (+ (+ x y) 4))
+      (let size (- (- (load32 p 0) i) 4))
+      (call memory-copy (+ t 4) (+ t 8) size)
+      (call memory-copy (+ t 68) (+ t 72) size)
+      (call store32 p 0 (- (load32 p 0) 4))
+      (return unit)))
+
+  (fn erase (params (p u32) (key u32)) unit
+    (uses)
+    (bounds (stack 4096) (heap 0) (steps 1048576))
+
+    (body
+      (let i (slot p key))
+      (let t (+ p i))
+      (let hit (& (< i (load32 p 0)) (== (load32 t 4) key)))
+      (when (== (load32 p 64) 0)
+        (body
+          (when (not hit)
+            (body
+              (call trap)))
+          (call memory-copy (+ t 4) (+ t 8) (- (- (load32 p 0) i) 4))
+          (call store32 p 0 (- (load32 p 0) 4))
+          (return unit)))
+      (let child (load32 t 64))
+      (when hit
+        (body
+          (var pred u32 child)
+          (while (!= (load32 pred 64) 0)
+            (body
+              (set! pred (load32 (+ pred (load32 pred 0)) 64))))
+          (set! key (load32 (+ pred (load32 pred 0)) 0))
+          (call store32 t 4 key)))
+      (call erase child key)
+      (when (< (load32 child 0) 28)
+        (body
+          (call repair p i)))
+      (return unit)))
+
+  (fn run (params (p u32) (n u32) (out u32)) u32
+    (uses)
+    (bounds (stack 8192) (heap 0) (steps 2199023255552))
+    (spec
+      (requires (permutations p n 3) (> n 0) (separate-arena p n out))
+      (ensures (lookup-results p n out) (== result 0)))
+
+    (body
+      (let size (<< n 2))
+      (call store32 0 128 (+ out size))
+      (var root u32 (alloc))
+      (var i u32 0)
+      (while (< i size)
+        (decreases (- size i))
+        (body
+          (set! root (insert root (load32 (+ p i) 0)))
+          (set! i (+ i 4))))
+      (set! p (+ p size))
+      (set! i 0)
+      (while (< i size)
+        (decreases (- size i))
+        (body
+          (call store32 (+ out i) 0 (lookup root (load32 (+ p i) 0)))
+          (set! i (+ i 4))))
+      (set! p (+ p size))
+      (set! i 0)
+      (while (< i size)
+        (decreases (- size i))
+        (body
+          (call erase root (load32 (+ p i) 0))
+          (when (== (load32 root 0) 0)
+            (body
+              (set! root (load32 root 64))))
+          (set! i (+ i 4))))
+      (return root))))

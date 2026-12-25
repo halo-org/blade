@@ -2,7 +2,7 @@
 # Compare the interpreter's stdout with a native run of each exact input.
 set -euo pipefail
 export LC_ALL=C
-cd "$(dirname "$0")/../.."
+case $0 in */*) cd "${0%/*}/../.." ;; esac
 [[ -x build/blade_rel ]] || ./bootstrap.sh build
 d=$(mktemp -d build/sim.XXXXXXXX)
 trap 'rm -rf "$d"' EXIT
@@ -26,7 +26,7 @@ trace() {
     cmp "$d/native" "$expected"
     for ((i=0; i<rounds; i++)); do
         "$d/sim" "$image" "$input" >"$d/guest" 2>"$d/stats" || {
-            cat "$d/stats" >&2; exit 1;
+            printf "%s\n" "$(<"$d/stats")" >&2; exit 1;
         }
         cmp "$d/native" "$d/guest"
         instructions= stack= touch= undefined= output= ns=
@@ -44,12 +44,14 @@ trace() {
         samples+=("$ns")
     done
     # Nanoseconds cover the guest execution loop, not file setup or cmp.
-    mapfile -t samples < <(printf '%s\n' "${samples[@]}" | sort -n)
+    if ((rounds > 1)); then
+        mapfile -t samples < <(printf '%s\n' "${samples[@]}" | sort -n)
+    fi
     printf '%s instructions=%d stack=%d touch=%d undefined=%d bytes=%d samples=%d median_ns=%d\n' \
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "${samples[rounds/2]}"
 }
 
-[[ $(wc -c <build/hex0) == 265 && $(wc -c <build/asm0) == 1433 ]]
+[[ $(wc -c <build/hex0) == 261 && $(wc -c <build/asm0) == 1384 ]]
 trace hex_self build/hex0 seed/hex0.hex build/hex0 16392
 trace hex_asm build/hex0 seed/asm0.hex build/asm0 16392
 build/asm0 <test/fixtures/fib.asm >"$d/fib"
@@ -60,17 +62,24 @@ trace asm_lisp build/asm0 lisp/lisp0.asm build/lisp0 56
 
 # Do not execute the altered ELF files. A zero counter alone cannot distinguish
 # real flag tracking from a model that assigns arbitrary bits to unknown flags.
+# Rebuild the byte string using the same hex source as bootstrap.sh. Compare
+# the unchanged input first, then patch only the specified guest instruction.
+hex=
+while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    hex+=${line//[[:space:]]/}
+done <seed/hex0.hex
+printf '%s\n' "$hex" | build/hex0 | cmp - build/hex0
 undefined_read() {
-    local rc=0
-    cp build/hex0 "$d/adjusted"
-    printf '%b' "$2" | dd of="$d/adjusted" bs=1 seek="$(($1))" conv=notrunc status=none
+    local rc=0 start=$((2*$1))
+    printf '%s%s%s\n' "${hex:0:start}" "$2" "${hex:start+${#2}}" | build/hex0 >"$d/adjusted"
     "$d/sim" "$d/adjusted" seed/hex0.hex >"$d/out" 2>"$d/err" || rc=$?
     [[ $rc == 65 && ! -s $d/out ]]
     grep -qx 'undefined=1' "$d/err"
 }
-undefined_read 0x78 '\x74\x00'                 # JZ at entry
-undefined_read 0x78 '\xff\xc0\x72\x00'         # INC preserves unknown CF
-undefined_read 0x78 '\x14\x01'                 # ADC consumes CF
-undefined_read 0x78 '\x48\xf7\xe3\x74\x00'     # MUL leaves ZF undefined
-undefined_read 0xbb '\x70'                     # SHL by 4 leaves OF undefined
+undefined_read 0x78 7400         # JZ at entry
+undefined_read 0x78 ffc07200     # INC preserves unknown CF
+undefined_read 0x78 1401         # ADC consumes CF
+undefined_read 0x78 48f7e37400   # MUL leaves ZF undefined
+undefined_read 0xb7 70           # SHL by 4 leaves OF undefined
 echo 'undefined_flag_controls=5'

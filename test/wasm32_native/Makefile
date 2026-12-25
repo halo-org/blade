@@ -1,22 +1,19 @@
-# check builds the compiler from the raw seed. Only the optional size oracle
-# needs the external test/wasm32 directory from exp/P2_15-wasm32-main.
+# Cold bootstrap needs only the repository seed. The V8 size comparison
+# additionally uses clang and wasm-ld (or the linker bundled with rustc).
 NODE ?= node
-REFERENCE ?= ../wasm32
 OUT := ../../build/wasm32_native
-CLANG_OUT := $(abspath $(OUT)/clang)
-KERNELS := fib qsort byte_scan sha256 simd_dot
 
 .PHONY: check bench bootstrap clean
 bootstrap:
 	../../bootstrap.sh build/wasm32_native
-	$(OUT)/blade_rel core *.blade
+	$(OUT)/blade_rel core *.blade canonical/*.blade
 
 check: bootstrap
 	$(NODE) check.mjs $(OUT)
+	$(NODE) canonical.mjs $(OUT)
 
 bench: bootstrap
-	$(MAKE) -C $(REFERENCE) BUILD=$(CLANG_OUT) $(KERNELS:%=$(CLANG_OUT)/clang_%.wasm)
-	$(NODE) check.mjs $(OUT) $(CLANG_OUT)
+	$(NODE) canonical.mjs $(OUT)
 
 clean:
 	rm -rf $(OUT)

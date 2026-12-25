@@ -170,6 +170,12 @@ def check_tables(programs):
     heads = [x[2:-1] for x in grammar.terms[:65]]
     assert heads == sorted(heads) and all(len(h) < 10 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
+    slots = [chr(48+69)]*256
+    for i, word in enumerate(heads):
+        h = (8*len(word)+106*ord(word[0])+ord(word[-1])) & 255
+        assert slots[h] == chr(48+69)
+        slots[h] = chr(48+i)
+    assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
     lex, = [m for m in programs if m[1] == 'Lex']
     for decl in lex[4:]:
         if decl[0]=='const' and decl[1].startswith('Tok'):
