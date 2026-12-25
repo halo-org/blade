@@ -1,0 +1,380 @@
+(module OptEdges
+  (export main)
+  (import)
+
+  (meta division
+    "Use unsigned magnitudes as an oracle for signed quotient and remainder. Two's complement negation in u64 also covers the magnitude of INT64_MIN.")
+
+  (fn magnitude (params (x i64)) u64
+    (uses)
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (when (< x 0)
+        (body
+          (return (- (u64 0) (u64 x)))))
+      (return (u64 x))))
+
+  (fn division (params (x i64) (y i64) (q i64) (r i64)) unit
+    (uses linux)
+    (bounds (stack 512) (steps 2048))
+
+    (body
+      (let a (magnitude x))
+      (let b (magnitude y))
+      (assert (== (magnitude q) (/ a b)))
+      (assert (== (magnitude r) (% a b)))
+      (when (!= q 0)
+        (body
+          (assert (== (< q 0) (!= (< x 0) (< y 0))))))
+      (when (!= r 0)
+        (body
+          (assert (== (< r 0) (< x 0)))))
+      (var pair (array u64 2))
+      (put pair 0 q)
+      (put pair 1 r)
+      (assert (== (write 1 pair) 16))
+      (return unit)))
+
+  (const divisors
+    (array u32 8)
+    (items 2 3 4 32 0xfffffffe 0xfffffffd 0xfffffffc 0xffffffe0))
+
+  (fn quotients (params (x i64) (a i32)) unit
+    (uses linux)
+    (bounds (stack 1024) (steps 65536))
+
+    (body
+      (call division a 2 (/ a 2) (% a 2))
+      (call division a 3 (/ a 3) (% a 3))
+      (for i 0 8
+        (body
+          (let b (i32 (at divisors i)))
+          (let y (i64 b))
+          (call division a b (/ a b) (% a b))
+          (call division x y (/ x y) (% x y))))
+
+      (return unit)))
+
+  (meta branches
+    "The low two bits test signed parity with a negative target. The high two bits test a fused sign check and its complement.")
+
+  (fn branches (params (x i32) (y i32) (minus-one i32) (zero i32)) u32
+    (uses)
+    (bounds (stack 256) (steps 2048))
+
+    (body
+      (var flags u32 0)
+      (when (and (== minus-one (% x 2)) (!= zero (% y 2)))
+        (body
+          (set! flags (| flags 1))))
+      (when (or (== minus-one (% x 2)) (!= zero (% y 2)))
+        (body
+          (set! flags (| flags 2))))
+      (when (and (< x 0) (< y 0))
+        (body
+          (set! flags (| flags 4))))
+      (when (or (>= x 0) (>= y 0))
+        (body
+          (set! flags (| flags 8))))
+      (return flags)))
+
+  (fn wrap (params (x u32) (s u32)) unit
+    (uses)
+    (bounds (stack 256) (steps 2048))
+
+    (body
+      (assert (== (u64 (+ x 1)) 0))
+      (assert (== (+ (u64 x) 1) 0x100000000))
+      (assert (== (u64 (* x 9)) 0xfffffff7))
+      (assert (== (u64 (+ (* x 5) 5)) 0))
+      (assert (== (u64 (<< x 31)) 0x80000000))
+      (assert (== (u64 (>> x s)) 1))
+      (assert (== (<< (u64 x) 32) 0xffffffff00000000))
+      (assert (== (<< (u64 x) 63) 0x8000000000000000))
+      (return unit)))
+
+  (fn toggle (params (x u8)) u8
+    (uses)
+    (bounds (stack 64) (steps 64))
+
+    (body
+      (return (u8 (== x 0)))))
+
+  (fn block32 (params (src (slice u8)) (dst (mut-slice u8))) unit
+    (uses (read src) (write dst))
+    (bounds (stack 256) (steps 8192))
+
+    (body
+      (for i 0 32
+        (invariant (<= i 32))
+        (body
+          (put dst i (toggle (at src i)))))
+
+      (return unit)))
+
+  (fn map (params (src (slice u8)) (dst (mut-slice u8))) unit
+    (uses (read src) (write dst))
+    (bounds (stack 512) (steps 65536))
+
+    (body
+      (var p u64 0)
+      (while (<= (+ p 32) (len src))
+        (decreases (- (len src) p))
+        (body
+          (call block32 (window src p 32) (window dst p 32))
+          (set! p (+ p 32))))
+
+      (for i p (len src)
+        (invariant (<= i (len src)))
+        (body
+          (put dst i (toggle (at src i)))))
+
+      (return unit)))
+
+  (meta overlap
+    "Compare the entire backing array, including guards. The scalar oracle reads the previous stores, not a snapshot of the input.")
+
+  (fn overlap (params (n u64) (src u64) (dst u64)) unit
+    (uses linux)
+    (bounds (stack 2048) (steps 131072))
+
+    (body
+      (var data (array u8 100))
+      (var expected (array u8 100))
+      (for j 0 100
+        (body
+          (put data j (% j 7))
+          (put expected j (% j 7))))
+
+      (call map (window data src n) (window data dst n))
+      (for j 0 n
+        (body
+          (put expected (+ dst j) (select (!= (at expected (+ src j)) 0) 0 1))))
+
+      (for j 0 100
+        (body
+          (assert (== (at data j) (at expected j)))))
+
+      (assert (== (write 1 data) 100))
+      (return unit)))
+
+  (fn accumulate (params (src (slice u8)) (dst (mut-slice u8))) unit
+    (uses (read src) (write dst))
+    (bounds (stack 256) (steps 8192))
+
+    (body
+      (for i 0 (len src)
+        (invariant (<= i (len src)))
+        (body
+          (put dst i (+ (at src i) (at src 0)))))
+
+      (return unit)))
+
+  (fn sentinel (params (s (slice u8)) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 128) (steps 4096))
+
+    (body
+      (while (and (< i 33) (!= (at s i) 0))
+        (body
+          (set! i (+ i (select (== (at s i) 255) 2 1)))))
+
+      (return i)))
+
+  (fn prefix (params (s (slice u8)) (pos u32) (pat (slice u8))) bool
+    (uses (read s pat))
+    (bounds (stack 128) (steps 4096))
+
+    (body
+      (when (or (> pos (len s)) (> (len pat) (- (len s) pos)))
+        (body
+          (return false)))
+      (for i 0 (len pat)
+        (body
+          (when (!= (at s (+ pos i)) (at pat i))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn scans (params (n u64)) unit
+    (uses)
+    (bounds (stack 1024) (steps 65536))
+
+    (body
+      (var data (array u8 66))
+      (for i 0 n
+        (body
+          (put data (+ i 1) 65)))
+
+      (let s (window data 1 n))
+      (let start (u32 0))
+      (let half (u32 16))
+      (let past (u32 0xffffffff))
+      (assert (== (prefix s start "AAAAAAAAAAAAAAAA") (>= n 16)))
+      (assert (== (prefix s half "AAAAAAAAAAAAAAAA") (>= n 32)))
+      (assert (not (prefix s past "A")))
+      (when (== n 0)
+        (body
+          (assert (== (sentinel s 33) 33))
+          (return unit)))
+      (put data n 0)
+      (when (== n 16)
+        (body
+          (assert (not (prefix s start "AAAAAAAAAAAAAAAA")))))
+      (when (== n 32)
+        (body
+          (assert (not (prefix s half "AAAAAAAAAAAAAAAA")))))
+      (assert (== (sentinel s 0) (select (> n 33) (u64 33) (- n 1))))
+      (when (and (>= n 3) (<= n 33))
+        (body
+          (put data (- n 2) 255)
+          (put data (- n 1) 0)
+          (assert (== (sentinel s 0) (- n 1)))
+          (put data n 255)))
+      (when (== n 33)
+        (body
+          (assert (== (sentinel s 0) 34))))
+      (return unit)))
+
+  (fn decimal (params (s (slice u8)) (p u32)) u64
+    (uses (read s))
+    (bounds (stack 256) (steps 4096))
+
+    (body
+      (var value u64 0)
+      (while (and (>= (at s p) 48) (<= (at s p) 57))
+        (body
+          (set! value (+ (* value 10) (- (at s p) 48)))
+          (assert (<= value 0xffffffff))
+          (set! p (+ p 1))))
+
+      (return value)))
+
+  (fn record (params (log (mut-slice u8)) (digit u8)) u8
+    (uses (write log))
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (put log 0 (+ (* (at log 0) 10) digit))
+      (return digit)))
+
+  (fn choices (params (a bool) (b bool) (x u64) (y u64) (z u64)) u64
+    (uses)
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (return (select a x (select b y z)))))
+
+  (fn effects (params (x u64) (y u64) (expected u8)) unit
+    (uses linux)
+    (bounds (stack 512) (steps 4096))
+
+    (body
+      (var log (array u8 1))
+      (let picked
+        (select
+          (and (== (record log 1) 1) (!= x 0))
+          (record log 2)
+          (select (and (== (record log 3) 3) (!= y 0)) (record log 4) (record log 5))))
+      (assert (== picked (choices (!= x 0) (!= y 0) 2 4 5)))
+      (assert (== (at log 0) expected))
+      (assert (== (write 1 log) 1))
+      (return unit)))
+
+  (fn boundary (params (n u64) (zero u64)) unit
+    (uses)
+    (bounds (stack 1024) (steps 65536))
+
+    (body
+      (var bytes (array u8 32))
+      (let x (u32 n))
+      (let neg (- (i64 0) (i64 n)))
+      (when (== n 1)
+        (body
+          (let y (/ neg (i64 zero)))))
+      (when (== n 2)
+        (body
+          (let y (% (i32 neg) (i32 zero)))))
+      (when (== n 3)
+        (body
+          (let y (/ (i64 0x8000000000000000) (i64 (- zero 1))))))
+      (when (== n 4)
+        (body
+          (let y (<< x (+ x 28)))))
+      (when (== n 5)
+        (body
+          (let y (>> x (+ x 58)))))
+      (when (== n 6)
+        (body
+          (let y (<< n (+ n 58)))))
+      (when (== n 7)
+        (body
+          (call block32 (window bytes 1 31) bytes)))
+      (when (== n 8)
+        (body
+          (call block32 bytes (window bytes 0 31))))
+      (when (== n 9)
+        (body
+          (call accumulate bytes (window bytes 0 31))))
+      (when (== n 10)
+        (body
+          (call sentinel "" 0)))
+      (when (== n 11)
+        (body
+          (call decimal "4294967296!" 0)))
+      (when (== n 12)
+        (body
+          (call decimal "123" 0)))
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 8192) (steps 536870912))
+    (spec
+      (requires (linux-argv))
+      (ensures (<= result 1)))
+
+    (body
+      (when (> (argc) 1)
+        (body
+          (call boundary (- (argc) 1) 0)
+          (return 1)))
+      (for i 0 9
+        (body
+          (let delta (- (i64 i) 4))
+          (call quotients delta (i32 delta))
+          (call quotients
+            (i64 (+ delta 0x8000000000000000))
+            (i32 (+ delta 0x80000000)))))
+
+      (assert (== (branches 0x80000001 0xffffffff 0xffffffff 0) 7))
+      (assert (== (branches 0x80000000 0x80000000 0xffffffff 0) 4))
+      (assert (== (branches 0x7fffffff 1 0xffffffff 0) 10))
+      (assert (== (branches 0xffffffff 0 0xffffffff 0) 10))
+      (assert (== (branches 0 0 0xffffffff 0) 8))
+      (call wrap 0xffffffff 31)
+      (for n 0 66
+        (body
+          (call scans n)
+          (call overlap n 1 1)
+          (call overlap n 1 2)
+          (call overlap n 2 1)
+          (call overlap n 1 32)
+          (call overlap n 1 33)))
+
+      (var data (array u8 33))
+      (put data 0 7)
+      (call accumulate data data)
+      (for i 0 33
+        (body
+          (assert (== (at data i) 14))))
+
+      (assert (== (decimal "!" 0) 0))
+      (assert (== (decimal "#04294967295;" 1) 0xffffffff))
+      (call effects 0 0 135)
+      (call effects 0 0x100000000 134)
+      (call effects 0x8000000000000000 0 12)
+      (call effects 1 1 12)
+      (return 0))))
