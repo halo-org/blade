@@ -30,7 +30,8 @@
     (start u32 20)
     (scope u32 24)
     (read-back bool 28)
-    (scaled bool 29))
+    (scaled bool 29)
+    (index u8 30))
 
   (struct Wasm (layout 168 8)
     (src (slice u8) 0)
@@ -49,6 +50,7 @@
     (linear bool 129)
     (spare bool 130)
     (checked bool 131)
+    (loops u32 132)
     (barrier u64 136)
     (start u64 144)
     (strings (mut-slice Token) 152))
@@ -388,6 +390,7 @@
       (set! (field slot ty) ty)
       (set! (field slot pending) 0)
       (set! (field slot scaled) false)
+      (set! (field slot index) (u8 j))
       (set! (field c top) (+ j 1))
       (when (> (field c top) (field c peak))
         (body
@@ -441,7 +444,7 @@
       (return true)))
 
   (meta scheduling
-    "Move either the producer or the consumer prefix if it cannot trap and reads no changed locals. Merge their interval into a single statement, invalidating all displaced positions.")
+    "Move either the producer or the consumer prefix if it cannot trap and reads no changed locals. Calls cannot change Wasm locals. Keep them in the region but never move them or reorder them with memory accesses. Merge each forwarded interval into one statement.")
 
   (fn w-pushes (params (c (ref Wasm)) (xs (slice u8)) (start u64)) bool
     (uses (read c xs))
@@ -473,7 +476,7 @@
                   (when
                     (not
                       (or
-                        (and (>= op 69) (<= op 79))
+                        (or (== op 27) (and (>= op 69) (<= op 79)))
                         (or
                           (and (>= op 106) (<= op 108))
                           (and (>= op 113) (<= op 120)))))
@@ -724,7 +727,7 @@
       (let ty (field (at (field c slots) j) ty))
       (call w-require c i
         (or (== ty expected) (and (or (== ty 4) (== ty 5)) (== (- ty 2) expected))))
-      (call w-read c i j)
+      (call w-read c i (field (at (field c slots) j) index))
       (when (and (field c checked) (w-slice ty))
         (body
           (call w-pair (field c out) 32 (+ j 1))))
@@ -999,10 +1002,111 @@
       (call byte o op)
       (return unit)))
 
+  (meta membership
+    "An aligned interval of 2^k words is a masked equality. Two literal alternatives a and a+2^k on one local are the same test after subtracting a. Limit the mask to one signed LEB byte. Do not merge calls or loads.")
+
+  (fn w-membership (params (c (ref Wasm)) (k u64) (a u64) (b u64)) bool
+    (uses linux (write c))
+    (bounds (stack 600) (steps 35184372088832))
+
+    (body
+      (let o (field c out))
+      (let x (+ a 1))
+      (let lit (+ x 1))
+      (when (or (!= b (+ lit 1)) (!= (w-kind c lit) TokInteger))
+        (body
+          (return false)))
+      (when (!= (w-kind c x) TokName)
+        (body
+          (return false)))
+      (var lo u64 (w-number c lit))
+      (var mask u64 0)
+      (if (== k 64)
+        (body
+          (when (not (and (== (w-kind c a) 10) (== (w-kind c b) 10)))
+            (body
+              (return false)))
+          (let y (+ b 1))
+          (when
+            (not
+              (and
+                (and (== (w-kind c y) TokName) (w-is c y (w-name c x)))
+                (== (w-kind c (+ y 1)) TokInteger)))
+            (body
+              (return false)))
+          (let n (w-number c (+ y 1)))
+          (if (> lo n)
+            (body
+              (set! mask (- lo n))
+              (set! lo n))
+            (body
+              (set! mask (- n lo))))
+          (when (or (== mask 0) (!= (& mask (- mask 1)) 0))
+            (body
+              (return false))))
+        (body
+          (when (not (and (== (w-kind c a) 5) (== (w-kind c b) TokInteger)))
+            (body
+              (return false)))
+          (set! mask (- (w-number c b) (u64 (== k 7))))
+          (when (or (!= (& mask (+ mask 1)) 0) (!= (& lo mask) 0))
+            (body
+              (return false)))))
+      (when (or (== mask 0) (> mask 63))
+        (body
+          (return false)))
+      (let j (w-lookup c (w-name c x)))
+      (when (or (== j (field c top)) (!= (field (at (field c slots) j) ty) 1))
+        (body
+          (return false)))
+      (call w-read c x (field (at (field c slots) j) index))
+      (when (!= (& lo mask) 0)
+        (body
+          (call w-immediate o 107 lo)
+          (set! lo 0)))
+      (call w-immediate o 113 (- 4294967295 mask))
+      (if (== lo 0)
+        (body
+          (call byte o 69))
+        (body
+          (call w-immediate o 70 lo)))
+      (return true)))
+
+  (meta flags
+    "Inside loops spend two bytes on select(1, left, right) for bitwise OR of comparison flags. V8 can use the right comparison directly for a conditional move. Both inputs must produce 0 or 1 and still run left to right. Limit extra stack operands to two per OR tree.")
+
+  (fn w-flags (params (c (ref Wasm)) (i u64)) bool
+    (uses (read c))
+    (bounds (stack 112) (steps 33554432))
+
+    (body
+      (let end (w-next c i))
+      (var p u64 i)
+      (var joins u64 0)
+      (while (< p end)
+        (decreases (- end p))
+        (body
+          (let k (w-kind c p))
+          (if (== k 64)
+            (body
+              (when (== joins 2)
+                (body
+                  (return false)))
+              (set! joins (+ joins 1))
+              (set! p (+ p 1)))
+            (body
+              (let op (w-op k))
+              (when (or (< op 70) (> op 79))
+                (body
+                  (return false)))
+              (set! p (w-next c p))))))
+
+      (return true)))
+
   (fn w-expr (params (c (ref Wasm)) (i u64) (expected u64)) unit
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 53992) (steps 2251799813685248))
+    (bounds (stack 54064) (steps 2251799813685248))
 
     (body
       (let o (field c out))
@@ -1154,6 +1258,16 @@
               (call w-expr c b 1)))
           (call byte o 11)
           (return unit)))
+      (when (and (or (== k 64) (or (== k 7) (== k 9))) (w-membership c k a b))
+        (body
+          (return unit)))
+      (when (and (and (== k 64) (!= (field c loops) 0)) (w-flags c i))
+        (body
+          (call w-const o 1)
+          (call w-expr c a 1)
+          (call w-expr c b 1)
+          (call byte o 27)
+          (return unit)))
       (let op (w-op k))
       (call w-require c i (!= op 0))
       (call w-expr c a 1)
@@ -1180,7 +1294,7 @@
 
   (fn w-test (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 54040) (steps 4503599627370496))
+    (bounds (stack 54112) (steps 4503599627370496))
 
     (body
       (let a (+ i 1))
@@ -1218,9 +1332,47 @@
 
       (return (<= n 127))))
 
+  (meta copies
+    "Outside loops transfer a dead local only if the emitted get still names that source slot. Forwarding may have substituted a different, live local. Scaled induction variables are read-only until the back edge, so a read-only copy can also share the index. Keep types and scaling attached to the lexical binding.")
+
+  (fn w-copy (params (c (ref Wasm)) (j u64) (value u64) (outer bool) (end u64)) bool
+    (uses (write c))
+    (bounds (stack 408) (steps 17592186044416))
+
+    (body
+      (let o (field c out))
+      (let pos (field c start))
+      (let xs (field o data))
+      (when (or (field o error) (or (!= (field o used) (+ pos 2)) (!= (at xs pos) 32)))
+        (body
+          (return false)))
+      (let index (at xs (+ pos 1)))
+      (let slot (ref (at (field c slots) j)))
+      (if (field (at (field c slots) index) scaled)
+        (body
+          (let name (w-name c (field slot name)))
+          (for k (w-next c value) end
+            (body
+              (when (and (== (w-kind c k) 51) (w-is c (+ k 1) name))
+                (body
+                  (return false))))))
+        (body
+          (when
+            (not
+              (and
+                (and outer (== (w-kind c value) TokName))
+                (and
+                  (== index (w-lookup c (w-name c value)))
+                  (w-last-use c value end))))
+            (body
+              (return false)))))
+      (set! (field o used) pos)
+      (set! (field slot index) index)
+      (return true)))
+
   (fn w-simple (params (c (ref Wasm)) (i u64) (outer bool) (tail bool) (end u64)) unit
     (uses linux (write c))
-    (bounds (stack 54096) (steps 9007199254740992))
+    (bounds (stack 54176) (steps 9007199254740992))
 
     (body
       (let o (field c out))
@@ -1267,7 +1419,7 @@
               (call w-bind c a 1)
               (return unit)))
           (call w-expr c b 1)
-          (call w-set c j 0)
+          (call w-set c (field (at (field c slots) j) index) 0)
           (return unit)))
       (call w-require c i (or (== k 38) (== k 60)))
       (var value u64 b)
@@ -1287,7 +1439,10 @@
           (call w-const o 0))
         (body
           (call w-expr c value 1)))
-      (call w-set c (w-bind c a 1) end)
+      (let j (w-bind c a 1))
+      (when (not (w-copy c j value outer end))
+        (body
+          (call w-set c j end)))
       (return unit)))
 
   (meta loops
@@ -1354,7 +1509,7 @@
 
   (fn w-guards (params (c (ref Wasm)) (i u64)) u64
     (uses linux (write c))
-    (bounds (stack 54104) (steps 9007199254740992))
+    (bounds (stack 54176) (steps 9007199254740992))
 
     (body
       (let o (field c out))
@@ -1376,7 +1531,7 @@
   (fn w-block (params (c (ref Wasm)) (id u64) (outer bool)) unit
     (meta stack-fuel 3)
     (uses linux (write c))
-    (bounds (stack 99344) (steps 36028797018963968))
+    (bounds (stack 99424) (steps 36028797018963968))
 
     (body
       (let o (field c out))
@@ -1421,6 +1576,7 @@
               (if (or (== k TokFor) (== k TokWhile))
                 (body
                   (set! (field c barrier) (field o used))
+                  (set! (field c loops) (+ (field c loops) 1))
                   (let j (field c top))
                   (var limit u64 0)
                   (var step u64 1)
@@ -1484,11 +1640,12 @@
                         (body
                           (call byte o 11)))))
                   (call byte o 11)
+                  (set! (field c loops) (- (field c loops) 1))
                   (set! (field c top) j))
                 (body
                   (set! returned (and (== k 50) (== after end)))
                   (call w-simple c i outer (and outer returned) end)))))
-          (when (not (w-local k))
+          (when (not (or (w-local k) (== k 23)))
             (body
               (set! (field c barrier) (field o used))))
           (set! i after)))
@@ -1642,7 +1799,7 @@
 
   (fn w-function (params (c (ref Wasm)) (j u64)) unit
     (uses linux (write c))
-    (bounds (stack 99496) (steps 72057594037927936))
+    (bounds (stack 99576) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -1735,7 +1892,7 @@
 
   (fn w-module (params (c (ref Wasm))) unit
     (uses linux (write c))
-    (bounds (stack 99656) (steps 144115188075855872))
+    (bounds (stack 99736) (steps 144115188075855872))
 
     (body
       (let imports (w-next c 2))
@@ -1810,7 +1967,7 @@
 
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 100064) (heap 2105344) (steps 288230376151711744))
+    (bounds (stack 100144) (heap 2105344) (steps 288230376151711744))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures

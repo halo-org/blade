@@ -244,6 +244,51 @@ writeFileSync(sample, fixture('(for i 0 5 (body (set! p (+ p (<< i 2))) ' +
 assert.equal(load(compile(sample, 'mutating')).run(0), 24);
 console.log('fresh_locals=true scaled_induction=true');
 
+// Bit tests must agree with wrapping unsigned arithmetic. Include unaligned
+// ranges, the gap crossing a power of two and pairs we must not fold.
+const probes = [...Array(257).keys(), 0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff];
+for (const [lo, span] of [[0,0], [8,8], [12,3], [9,4], [63,1], [64,32],
+                          [120,16], [0x7fffffff,2], [0xfffffffe,4]]) {
+    const hi = (lo + span) >>> 0;
+    writeFileSync(sample, fixture('(var bits u32 0) (for i 0 1 (body (set! bits (| ' +
+        '(| (== p ' + hi + ') (== p ' + lo + ')) ' +
+        '(| (<< (< (- p ' + lo + ') ' + span + ') 1) ' +
+        '(<< (<= (- p ' + lo + ') ' + span + ') 2)))))) (return bits)'));
+    const {run} = load(compile(sample, 'masks'));
+    for (const x of [...probes, lo, hi, (hi-1) >>> 0]) {
+        const delta = (x-lo) >>> 0;
+        assert.equal(run(x), (x === hi || x === lo) | ((delta < span) << 1) | ((delta <= span) << 2));
+    }
+}
+// A bitwise union of predicates evaluates both sides exactly once, left
+// first. The final OR with an arbitrary word must keep all its high bits.
+writeFileSync(sample, raw('(call store32 0 0 0) (var x u32 0) (for i 0 1 (body ' +
+    '(set! x (| (| (== (next) 0) (== (next) 1)) p)))) (return x)').replace('(fn run ', '(fn next (params) u32 ' + prefix +
+    ' (body (let v (load32 0 0)) (call store32 0 0 (+ v 1)) (return v))) (fn run '));
+const flags = load(compile(sample, 'flags'));
+assert.equal(flags.run(256), 257);
+assert.equal(new DataView(flags.memory.buffer).getUint32(0, true), 2);
+console.log('masked_membership=true eager_flags=true');
+
+// A shared physical index must not give a copy the original counter's
+// scaling or let writes to the copy change the next loop iteration.
+for (const update of [false, true]) {
+    writeFileSync(sample, fixture('(var acc u32 0) (for i 0 19 (body (var x u32 (<< i 2)) ' +
+        (update ? '(set! x (+ x 1)) ' : '') +
+        '(set! acc (+ acc (+ x (<< x 2)))))) (return acc)'));
+    assert.equal(load(compile(sample, 'coalesced')).run(0), 5*(4*171 + (update ? 19 : 0)));
+}
+writeFileSync(sample, fixture('(var copy u32 p) (set! copy (+ copy 1)) (return (+ p copy))'));
+assert.equal(load(compile(sample, 'still-live')).run(9), 19);
+// The intermediate alias dies, but its forwarded source is still live.
+writeFileSync(sample, fixture('(let first p) (var copy u32 first) ' +
+    '(set! copy 7) (return (+ p copy))'));
+assert.equal(load(compile(sample, 'live-origin')).run(9), 16);
+writeFileSync(sample, fixture('(var copy u32 p) (for i 0 3 (body ' +
+    '(set! copy (+ copy 1)))) (return (| (== copy 12) (== copy 16)))'));
+assert.equal(load(compile(sample, 'dead-source')).run(9), 1);
+console.log('coalesced_locals=true');
+
 // Positive SLEB boundaries are one byte wider than their negatives.
 for (const n of [64, 8192, 1048576, 134217728]) {
     writeFileSync(sample, fixture('(return (^ (+ p ' + n + ') (| (<< (>= p ' + n +
