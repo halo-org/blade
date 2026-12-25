@@ -12,6 +12,7 @@ for mode in dev release; do
     "$cc" --mode="$mode" bench/blade/lib/{bits32,load8,splat8}.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [[ $mode == release ]]; then
+        grep -aqF $'\xc4\xc1\x40\x58\xff' "$d/test"
         grep -aqF $'\x0f\x4d\xc2' "$d/leaf"
         grep -aqF $'\x80\x3c\x0e' "$d/test"
         grep -aqF $'\x0f\x50\xd3' "$d/test"
@@ -25,7 +26,8 @@ for mode in dev release; do
         'write loop index past end' 'bad tag in the lookup table' \
         'bad key in the lookup table range' 'one byte short in the lookup table case' \
         'starting after end of text in lookup table case' \
-        'scan past the slice before the limit in byte loop'; do
+        'scan past the slice before the limit in byte loop' \
+        'one short float at the end of the last split group'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
