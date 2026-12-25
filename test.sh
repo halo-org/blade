@@ -94,6 +94,7 @@ if [ "$full" -eq 1 ]; then
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
     run 'streaming checksums' 'checksum_vectors checksum_prefixes checksum_splits checksum_controls' \
         ./test/blade/check_checksum.sh build
+    run 'streaming JSON' 'json_images json_step_controls json_stack_controls' ./test/blade/check_json.sh build
     run 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls' \
         ./test/blade/check_sexpr.sh build
     run 'byte slices' 'bytes_runs bytes_controls' ./test/blade/check_bytes.sh build
