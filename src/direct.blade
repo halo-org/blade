@@ -1123,9 +1123,33 @@
           (call le o 0xc96948 3)
           (call le o w 4)))
       (return unit)))
+  (meta ordered-index
+    "When the base is a simple local and the subscript contains only arithmetic on scalars, compute the index before loading the base. No calls or writes may intervene. Loading a local, its field or its descriptor leaves RCX untouched.")
+  (fn index-first (params (c (ref Driver)) (base u64) (idx u64)) bool
+    (uses (read c))
+    (bounds (stack 136) (heap 0) (steps 35184372088832))
+    (body
+      (when (or (not (field c release)) (>= (kind c idx) 15))
+        (body
+          (return false)))
+      (var name u64 base)
+      (when (== (kind c base) 29)
+        (body
+          (set! name (+ base 1))))
+      (when (or (!= (kind c name) TokName) (== (find-slot c name) 0))
+        (body
+          (return false)))
+      (for i idx (next c idx)
+        (invariant (<= i (next c idx)))
+        (body
+          (let k (kind c i))
+          (when (and (and (>= k 15) (!= k 64)) (and (!= k TokName) (!= k TokInteger)))
+            (body
+              (return false)))))
+      (return true)))
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 187448) (heap 0) (steps 72057594037927936))
+    (bounds (stack 191576) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let o (field c out))
@@ -1138,6 +1162,13 @@
           (return t)))
       (let base (+ id 1))
       (let idx (next c base))
+      (let early (and (== k 18) (index-first c base idx)))
+      (when early
+        (body
+          (when (>= (expression c idx) 256)
+            (body
+              (call die c idx 27)))
+          (call le o 0xc18948 3)))
       (let ty (expression c base))
       (when (== k 29)
         (body
@@ -1147,16 +1178,31 @@
               (call die c id 25)))
           (let f (field-id c (- t 256) idx))
           (let off (number c (last-child c f)))
+          (let field-type (resolve-type c (+ f 1)))
+          (when (and reading (and (field c release) (not (aggregate field-type))))
+            (body
+              (call load-op o field-type)
+              (if (< off 128)
+                (body
+                  (call byte o 0x40)
+                  (call byte o off))
+                (body
+                  (call byte o 0x80)
+                  (call le o off 4)))
+              (return field-type)))
           (when (!= off 0)
             (body
               (call le o 0x0548 2)
               (call le o off 4)))
-          (return (resolve-type c (+ f 1)))))
+          (when reading
+            (body
+              (call load o field-type)))
+          (return field-type)))
       (when (!= k 18)
         (body
           (call die c id 26)))
       (let item (unpack c ty))
-      (let fast (!= (simple-index c idx) 0))
+      (let fast (or early (!= (simple-index c idx) 0)))
       (when (not fast)
         (body
           (call le o 0x5052 2)
@@ -1515,13 +1561,42 @@
         (body
           (call reg-op o opcode 0 r)))
       (return t)))
+  (meta symmetric-ops
+    "A literal or non-escaping integer register on the left of a commutative operator can be consumed after its right side. Keep type selection in source order for mixed-width integer operations.")
+  (fn reversible (params (c (ref Driver)) (k u64) (a u64) (b u64)) bool
+    (uses (read c))
+    (bounds (stack 120) (heap 0) (steps 35184372088832))
+    (body
+      (when (or (not (field c release)) (== (kind c b) TokInteger))
+        (body
+          (return false)))
+      (when (not (or (or (== k 0) (== k 10)) (or (== k 3) (== k 4))))
+        (body
+          (return false)))
+      (when (== (kind c a) TokInteger)
+        (body
+          (return true)))
+      (when (or (!= (kind c a) TokName) (== (kind c b) TokName))
+        (body
+          (return false)))
+      (let ix (find-slot c a))
+      (when (== ix 0)
+        (body
+          (return false)))
+      (let slot (ref (at (field c locals) (- ix 1))))
+      (return (and (> (field slot pos) 0xffffffff) (< (field slot ty) 10)))))
   (fn arith (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 187496) (heap 0) (steps 72057594037927936))
+    (bounds (stack 191624) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
-      (let a (+ id 1))
-      (let b (next c a))
+      (var a u64 (+ id 1))
+      (var b u64 (next c a))
+      (let swap (reversible c k a b))
+      (when swap
+        (body
+          (set! a b)
+          (set! b (+ id 1))))
       (let o (field c out))
       (when (and (== (kind c a) TokInteger) (== (kind c b) TokInteger))
         (body
@@ -1618,6 +1693,11 @@
               (call byte o 0x50)
               (set! rhs (expression c b))
               (call le o 0x58c18948 4)))))
+      (when (and swap (== (kind c b) TokName))
+        (body
+          (let tmp t)
+          (set! t rhs)
+          (set! rhs tmp)))
       (when (or (== t 13) (== (shape t) 5))
         (body
           (when (!= t rhs)
@@ -1721,14 +1801,14 @@
       (return (cast-value o t))))
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 187376) (heap 0) (steps 72057594037927936))
+    (bounds (stack 191488) (heap 0) (steps 72057594037927936))
     (body
       (call convert c t (expression c id) id)
       (call byte (field c out) 0x50)
       (return unit)))
   (fn invoke (params (c (ref Driver)) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 187528) (heap 0) (steps 72057594037927936))
+    (bounds (stack 191640) (heap 0) (steps 72057594037927936))
     (body
       (let o (field c out))
       (let d (resolve c id))
@@ -1808,7 +1888,7 @@
       (return unit)))
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 187792) (heap 0) (steps 72057594037927936))
+    (bounds (stack 191904) (heap 0) (steps 72057594037927936))
     (body
       (let o (field c out))
       (let s (word c id))
@@ -1852,8 +1932,7 @@
           (when (!= (expression c a) 1)
             (body
               (call die c a 45)))
-          (call le o 0xc08548 3)
-          (let no (branch o 0x840f))
+          (let no (branch o (| 0x800f (<< (^ (fallthrough-cc c a) 1) 8))))
           (let ty (expression c b))
           (let done (branch o 0xe9))
           (call bind o no)
@@ -2028,7 +2107,7 @@
       (return unit)))
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 187952) (heap 0) (steps 72057594037927936))
+    (bounds (stack 192080) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let o (field c out))
@@ -2105,12 +2184,9 @@
       (when (== k 48)
         (body
           (return (+ 0x100000 (place c a false)))))
-      (when (== k 18)
+      (when (or (== k 18) (== k 29))
         (body
           (return (place c id true))))
-      (when (== k 29)
-        (body
-          (return (load o (place c id false)))))
       (when (== k 37)
         (body
           (call unpack c (expression c a))
@@ -2119,7 +2195,10 @@
       (when (== k TokHead)
         (body
           (var mask u64 (field c spills))
-          (when (and (!= mask 0) (!= (primitive (word c id)) 0))
+          (when
+            (and
+              (!= mask 0)
+              (or (!= (primitive (word c id)) 0) (equal (word c id) "select")))
             (body
               (set! mask 0)))
           (when (!= mask 0)
@@ -2134,7 +2213,7 @@
       (return 0)))
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 187552) (heap 0) (steps 144115188075855872))
+    (bounds (stack 191680) (heap 0) (steps 144115188075855872))
     (body
       (when (and (field c release) (== (kind c a) TokName))
         (body
@@ -2699,7 +2778,7 @@
       (return done)))
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 188072) (heap 0) (steps 288230376151711744))
+    (bounds (stack 192216) (heap 0) (steps 288230376151711744))
     (body
       (let o (field c out))
       (let k (kind c id))
@@ -2710,8 +2789,7 @@
           (when (!= (expression c a) 1)
             (body
               (call die c a 45)))
-          (call le o 0xc08548 3)
-          (call guard o 0x840f)
+          (call guard o (| 0x800f (<< (^ (fallthrough-cc c a) 1) 8)))
           (return unit)))
       (when (== k 38)
         (body
@@ -2811,10 +2889,24 @@
                   (call bind o skip)))
               (return unit)))
           (let top (field o used))
-          (when (!= (expression c a) 1)
+          (var test u64 a)
+          (var skip u64 0)
+          (let op (kind c a))
+          (when (and (field c release) (or (== op 15) (== op 44)))
+            (body
+              (when (!= (expression c (+ a 1)) 1)
+                (body
+                  (call die c a 45)))
+              (let cc (fallthrough-cc c (+ a 1)))
+              (set! skip (branch o (| 0x800f (<< (^ cc (u64 (== op 15))) 8))))
+              (set! test (next c (+ a 1)))))
+          (when (!= (expression c test) 1)
             (body
               (call die c id 45)))
-          (let no (branch o (| 0x800f (<< (^ (fallthrough-cc c a) 1) 8))))
+          (let no (branch o (| 0x800f (<< (^ (fallthrough-cc c test) 1) 8))))
+          (when (and (!= skip 0) (== op 44))
+            (body
+              (call bind o skip)))
           (if (== k TokWhile)
             (body
               (call block c (last-child c id))
@@ -2824,10 +2916,16 @@
           (if (== k TokIf)
             (body
               (let finish (branch o 0xe9))
+              (when (and (!= skip 0) (== op 15))
+                (body
+                  (call bind o skip)))
               (call bind o no)
               (call block c (next c b))
               (call bind o finish))
             (body
+              (when (and (!= skip 0) (== op 15))
+                (body
+                  (call bind o skip)))
               (call bind o no)))
           (return unit)))
       (when (== k TokFor)
@@ -2888,7 +2986,7 @@
       (return unit)))
   (fn block (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 188128) (heap 0) (steps 288230376151711744))
+    (bounds (stack 192272) (heap 0) (steps 288230376151711744))
     (body
       (when (!= (kind c id) TokBody)
         (body
@@ -2905,7 +3003,7 @@
       (return unit)))
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 187680) (heap 0) (steps 576460752303423488))
+    (bounds (stack 191808) (heap 0) (steps 576460752303423488))
     (body
       (let o (field c out))
       (set! (field c top) 0)
@@ -2974,7 +3072,7 @@
       (return unit)))
   (fn assemble (params (c (ref Driver))) bool
     (uses (write c))
-    (bounds (stack 187816) (heap 0) (steps 1152921504606846976))
+    (bounds (stack 191944) (heap 0) (steps 1152921504606846976))
     (body
       (let o (field c out))
       (let root (field c entry))
@@ -3028,7 +3126,7 @@
       (return (not (field o error)))))
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 188672) (heap 16105472) (steps 1292533093055352512))
+    (bounds (stack 192800) (heap 16105472) (steps 1292533093055352512))
     (spec
       (requires (<= n 64) (== (field o used) 0))
       (ensures
