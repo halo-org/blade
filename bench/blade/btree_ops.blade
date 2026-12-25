@@ -1,0 +1,261 @@
+(module BTreeOps
+  (export benchmark)
+  (import random64 fold)
+  (struct Node (layout 128 4)
+    (n u32 0)
+    (key (array u32 15) 4)
+    (child (array u32 16) 64))
+  (struct Tree (layout 8 4)
+    (root u32 0)
+    (used u32 4))
+  (fn permute (params (a (mut-slice u32)) (seed (ref u64))) unit
+    (uses (write a seed))
+    (bounds (stack 96) (heap 0) (steps 50000000))
+    (spec
+      (requires (== (len a) 500000))
+      (ensures (permutation_of_range a 1 500000)))
+    (body
+      (for i 0 500000
+        (body
+          (let j (% (random64 seed) (+ i 1)))
+          (when (!= j i)
+            (body
+              (put a i (at a j))))
+          (put a j (+ i 1))))
+      (return unit)))
+  (fn allocate (params (t (ref Tree)) (pool (mut-slice Node))) u32
+    (uses (write t pool))
+    (bounds (stack 128) (heap 0) (steps 256))
+    (spec
+      (requires (< (+ (field t used) 1) (len pool)))
+      (ensures (fresh_leaf pool result) (== result (field t used))))
+    (body
+      (let id (+ 1 (field t used)))
+      (assert (< id 71431))
+      (set! (field t used) id)
+      (let p (ref (at pool id)))
+      (set! (field p n) 0)
+      (for i 0 15
+        (body
+          (put (field p key) i 0)))
+      (for i 0 16
+        (body
+          (put (field p child) i 0)))
+      (return id)))
+  (fn slot (params (p (ref Node)) (key u32)) u32
+    (uses (read p))
+    (bounds (stack 32) (heap 0) (steps 256))
+    (spec
+      (requires (sorted_node p) (<= (field p n) 15))
+      (ensures (lower_bound p key result)))
+    (body
+      (var i u32 0)
+      (while (and (< i (field p n)) (< (at (field p key) i) key))
+        (body
+          (set! i (+ i 1))))
+      (return i)))
+  (fn lookup (params (pool (slice Node)) (id u32) (key u32)) u32
+    (uses (read pool))
+    (bounds (stack 128) (heap 0) (steps 4096))
+    (spec
+      (requires (btree pool id 8) (> key 0))
+      (ensures (== result (select (contains pool id key) key 0))))
+    (body
+      (while (!= id 0)
+        (decreases (height pool id))
+        (body
+          (let p (ref (at pool id)))
+          (let i (slot p key))
+          (when (and (< i (field p n)) (== (at (field p key) i) key))
+            (body
+              (return key)))
+          (set! id (at (field p child) i))))
+      (return 0)))
+  (fn split (params (t (ref Tree)) (pool (mut-slice Node)) (p (ref Node)) (i u32)) unit
+    (uses (write t pool p))
+    (bounds (stack 384) (heap 0) (steps 2048))
+    (spec
+      (requires (splittable t pool p i 8))
+      (ensures (median_promoted (old pool) pool p i)))
+    (body
+      (let left (ref (at pool (at (field p child) i))))
+      (let id (allocate t pool))
+      (let right (ref (at pool id)))
+      (set! (field left n) 7)
+      (set! (field right n) 7)
+      (for j 0 7
+        (body
+          (put (field right key) j (at (field left key) (+ 8 j)))))
+      (for j 0 8
+        (body
+          (put (field right child) j (at (field left child) (+ 8 j)))))
+      (var j u32 (field p n))
+      (while (> j i)
+        (body
+          (put (field p key) j (at (field p key) (- j 1)))
+          (put (field p child) (+ j 1) (at (field p child) j))
+          (set! j (- j 1))))
+      (put (field p key) i (at (field left key) 7))
+      (put (field p child) (+ i 1) id)
+      (set! (field p n) (+ (field p n) 1))
+      (return unit)))
+  (fn insert (params (t (ref Tree)) (pool (mut-slice Node)) (key u32)) unit
+    (uses (write t pool))
+    (bounds (stack 640) (heap 0) (steps 32768))
+    (spec
+      (requires (insertable t pool key 8))
+      (ensures (btree pool (field t root) 8) (added (old pool) pool key)))
+    (body
+      (var p (ref Node) (ref (at pool (field t root))))
+      (when (== (field p n) 15)
+        (body
+          (let previous (field t root))
+          (set! (field t root) (allocate t pool))
+          (set! p (ref (at pool (field t root))))
+          (put (field p child) 0 previous)
+          (call split t pool p 0)))
+      (while (!= (at (field p child) 0) 0)
+        (body
+          (var i u32 (slot p key))
+          (let child (ref (at pool (at (field p child) i))))
+          (when (== (field child n) 15)
+            (body
+              (call split t pool p i)
+              (when (< (at (field p key) i) key)
+                (body
+                  (set! i (+ i 1))))))
+          (set! p (ref (at pool (at (field p child) i))))))
+      (var j u32 (field p n))
+      (set! (field p n) (+ j 1))
+      (while (and (> j 0) (> (at (field p key) (- j 1)) key))
+        (body
+          (put (field p key) j (at (field p key) (- j 1)))
+          (set! j (- j 1))))
+      (put (field p key) j key)
+      (return unit)))
+  (fn repair (params (pool (mut-slice Node)) (p (ref Node)) (i u32)) unit
+    (uses (write pool p))
+    (bounds (stack 256) (heap 0) (steps 2048))
+    (spec
+      (requires (underfull_child pool p i 8))
+      (ensures (rebalanced_children pool p 8)))
+    (body
+      (let s (select (== i (field p n)) (- i 1) i))
+      (let a (ref (at pool (at (field p child) s))))
+      (let b (ref (at pool (at (field p child) (+ s 1)))))
+      (when (> (field a n) 7)
+        (body
+          (var j u32 (field b n))
+          (while (> j 0)
+            (body
+              (put (field b key) j (at (field b key) (- j 1)))
+              (put (field b child) (+ j 1) (at (field b child) j))
+              (set! j (- j 1))))
+          (put (field b child) 1 (at (field b child) 0))
+          (put (field b child) 0 (at (field a child) (field a n)))
+          (put (field b key) 0 (at (field p key) s))
+          (set! (field a n) (- (field a n) 1))
+          (put (field p key) s (at (field a key) (field a n)))
+          (set! (field b n) (+ (field b n) 1))
+          (return unit)))
+      (put (field a key) (field a n) (at (field p key) s))
+      (set! (field a n) (+ (field a n) 1))
+      (when (> (field b n) 7)
+        (body
+          (put (field a child) (field a n) (at (field b child) 0))
+          (put (field p key) s (at (field b key) 0))
+          (for j 1 (field b n)
+            (body
+              (put (field b key) (- j 1) (at (field b key) j))
+              (put (field b child) (- j 1) (at (field b child) j))))
+          (put (field b child) (- (field b n) 1) (at (field b child) (field b n)))
+          (set! (field b n) (- (field b n) 1))
+          (return unit)))
+      (for j 0 (field b n)
+        (body
+          (put (field a key) (+ (field a n) j) (at (field b key) j))))
+      (for j 0 (+ (field b n) 1)
+        (body
+          (put (field a child) (+ (field a n) j) (at (field b child) j))))
+      (set! (field a n) (+ (field a n) (field b n)))
+      (for j (+ s 1) (field p n)
+        (body
+          (put (field p key) (- j 1) (at (field p key) j))
+          (put (field p child) j (at (field p child) (+ j 1)))))
+      (set! (field p n) (- (field p n) 1))
+      (return unit)))
+  (fn erase (params (pool (mut-slice Node)) (p (ref Node)) (key u32)) unit
+    (uses (write pool p))
+    (bounds (stack 4096) (heap 0) (steps 32768))
+    (spec
+      (requires (member_subtree pool p key 8))
+      (ensures (removed (old pool) pool (old key))))
+    (proof
+      (decreases (subtree_height pool p)))
+    (body
+      (let i (slot p key))
+      (let hit (and (< i (field p n)) (== (at (field p key) i) key)))
+      (when (== (at (field p child) 0) 0)
+        (body
+          (assert hit)
+          (for j (+ i 1) (field p n)
+            (body
+              (put (field p key) (- j 1) (at (field p key) j))))
+          (set! (field p n) (- (field p n) 1))
+          (return unit)))
+      (let child (ref (at pool (at (field p child) i))))
+      (when hit
+        (body
+          (var pred (ref Node) child)
+          (while (!= (at (field pred child) 0) 0)
+            (body
+              (set! pred (ref (at pool (at (field pred child) (field pred n)))))))
+          (set! key (at (field pred key) (- (field pred n) 1)))
+          (put (field p key) i key)))
+      (call erase pool child key)
+      (when (< (field child n) 7)
+        (body
+          (call repair pool p i)))
+      (return unit)))
+  (fn benchmark
+    (params
+      (t (ref Tree))
+      (pool (mut-slice Node))
+      (ins (mut-slice u32))
+      (query (mut-slice u32))
+      (del (mut-slice u32))
+      (out (mut-slice u32))) u64
+    (uses (write t pool ins query del out))
+    (bounds (stack 4608) (heap 0) (steps 40000000000))
+    (spec
+      (requires
+        (== (len pool) 71431)
+        (each_length 500000 ins query del out)
+        (disjoint t pool ins query del out))
+      (ensures (== (field t root) 0) (== query out) (== result 0xf6db51fbaddc45a4)))
+    (body
+      (var seed u64 4)
+      (call permute ins (ref seed))
+      (call permute query (ref seed))
+      (call permute del (ref seed))
+      (set! (field t used) 0)
+      (set! (field t root) (allocate t pool))
+      (for i 0 500000
+        (body
+          (call insert t pool (at ins i))))
+      (for i 0 500000
+        (body
+          (put out i (lookup pool (field t root) (at query i)))))
+      (for i 0 500000
+        (body
+          (let root (ref (at pool (field t root))))
+          (call erase pool root (at del i))
+          (when (== (field root n) 0)
+            (body
+              (set! (field t root) (at (field root child) 0))))))
+      (assert (== (field t root) 0))
+      (var h u64 0)
+      (for i 0 500000
+        (body
+          (set! h (fold h (at out i)))))
+      (return h))))

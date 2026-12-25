@@ -1,0 +1,122 @@
+(module MiniCompile
+  (export prepare benchmark)
+  (import random64 append_text append_u32 fold matches)
+  (const registers (array u8 8) (items 0 1 2 6 7 8 9 10))
+  (fn register_id (params (src (slice u8)) (i u32)) u32
+    (uses (read src))
+    (bounds (stack 32) (heap 0) (steps 32))
+    (spec
+      (requires (register_token src i))
+      (ensures (mapped_register src i result) (< result 11)))
+    (body
+      (assert (== (at src i) 114))
+      (let digit (at src (+ i 1)))
+      (assert (and (>= digit 48) (< digit 56)))
+      (return (at registers (- digit 48)))))
+  (fn prepare (params (src (mut-slice u8))) unit
+    (uses (write src))
+    (bounds (stack 256) (heap 0) (steps 50000000))
+    (spec
+      (requires (== (len src) 1200000))
+      (ensures (toy_ir src 6 50000 100)))
+    (body
+      (var seed u64 6)
+      (var p u32 0)
+      (for i 0 50000
+        (invariant (<= p (* i 24)))
+        (body
+          (let j (% i 100))
+          (let r (u32 (random64 (ref seed))))
+          (if (< j 8)
+            (body
+              (set! p (append_text src p "mov r"))
+              (set! p (append_u32 src p j))
+              (put src p 32)
+              (set! p (append_u32 src (+ p 1) r)))
+            (body
+              (if (== j 99)
+                (body
+                  (set! p (append_text src p "ret")))
+                (body
+                  (let k (% r 4))
+                  (let op
+                    (select
+                      (== k 0) "add r"
+                      (select (== k 1) "sub r" (select (== k 2) "xor r" "mul r"))))
+                  (set! p (append_text src p op))
+                  (set! p (append_u32 src p (% (>> r 2) 8)))
+                  (set! p (append_text src p " r"))
+                  (set! p (append_u32 src p (% (>> r 5) 8)))))))
+          (put src p 10)
+          (set! p (+ p 1))))
+      (put src p 0)
+      (return unit)))
+  (fn benchmark (params (src (slice u8)) (out (mut-slice u8))) u64
+    (uses (read src) (write out))
+    (bounds (stack 512) (heap 0) (steps 100000000))
+    (spec
+      (requires (toy_ir src 6 50000 100) (== (len out) 300000) (disjoint src out))
+      (ensures (sysv_translation src out 500) (== result 0xc8e78958eef6414b)))
+    (body
+      (var p u32 0)
+      (var q u32 0)
+      (for i 0 50000
+        (invariant (<= q (* i 6)) (translated_prefix src p out q i))
+        (body
+          (let op p)
+          (set! p (+ p 4))
+          (if (matches src op "ret\n")
+            (body
+              (put out q 0xc3)
+              (set! q (+ q 1)))
+            (body
+              (assert (== (at src (+ op 3)) 32))
+              (let dst (register_id src p))
+              (assert (== (at src (+ p 2)) 32))
+              (set! p (+ p 3))
+              (if (matches src op "mov")
+                (body
+                  (var v u64 0)
+                  (let begin p)
+                  (while (and (>= (at src p) 48) (<= (at src p) 57))
+                    (body
+                      (set! v (+ (* v 10) (- (at src p) 48)))
+                      (assert (<= v 0xffffffff))
+                      (set! p (+ p 1))))
+                  (assert (> p begin))
+                  (when (>= dst 8)
+                    (body
+                      (put out q 0x41)
+                      (set! q (+ q 1))))
+                  (put out q (u8 (| 0xb8 (& dst 7))))
+                  (set! q (+ q 1))
+                  (for j 0 4
+                    (body
+                      (put out (+ q j) (u8 (>> v (* 8 j))))))
+                  (set! q (+ q 4)))
+                (body
+                  (let src_reg (register_id src p))
+                  (set! p (+ p 2))
+                  (put out q (u8 (| 0x48 (| (<< (>> dst 3) 2) (>> src_reg 3)))))
+                  (set! q (+ q 1))
+                  (if (matches src op "mul")
+                    (body
+                      (put out q 0x0f)
+                      (set! q (+ q 1))
+                      (put out q 0xaf))
+                    (body
+                      (let add (matches src op "add"))
+                      (let sub (matches src op "sub"))
+                      (assert (or add (or sub (matches src op "xor"))))
+                      (put out q (select add 0x03 (select sub 0x2b 0x33)))))
+                  (set! q (+ q 1))
+                  (put out q (u8 (| 0xc0 (| (<< (& dst 7) 3) (& src_reg 7)))))
+                  (set! q (+ q 1))))
+              (assert (== (at src p) 10))
+              (set! p (+ p 1))))))
+      (assert (== (at src p) 0))
+      (var h u64 q)
+      (for i 0 q
+        (body
+          (set! h (fold h (at out i)))))
+      (return h))))
