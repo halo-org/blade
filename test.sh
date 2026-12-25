@@ -124,6 +124,7 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_resp.sh build
     run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
     run 'URI references' 'uri_runs uri_controls' ./test/blade/check_uri.sh build
+    run 'bounded configuration' 'config_runs config_audits config_raw_bytes config_controls' ./test/blade/check_config.sh build
     run 'LZ77 blocks' 'compress_runs compress_audits compress_controls' \
         ./test/blade/check_compress.sh build
     run 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls' \
