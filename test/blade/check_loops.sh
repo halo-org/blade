@@ -17,9 +17,13 @@ for mode in dev release; do
         grep -aqF $'\x0f\x50\xd3' "$d/test"
         grep -aqF $'\xc4\xe2\x75' "$d/test"
         grep -aqF $'\xc5\xfc\x58\xc4' "$d/test"
+        grep -aqF $'\x48\xb8\xff\x5a\x33\x84\x07' "$d/test"
     fi
     "$d/test"
-    for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' 'write loop index past end'; do
+    for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' \
+        'write loop index past end' 'bad tag in the lookup table' \
+        'bad key in the lookup table range' 'one byte short in the lookup table case' \
+        'starting after end of text in lookup table case'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
