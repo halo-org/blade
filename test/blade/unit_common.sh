@@ -13,7 +13,7 @@ expose() {
     while IFS= read -r line; do
         case $line in '  (export '*) line="  (export $2 ${line#*export }" ;; esac
         printf '%s\n' "$line"
-    done <"src/$1.blade" >"$d/$1.blade"
+    done <"src/$1.blade" >"$d/${1##*/}.blade"
 }
 fail() { echo "$*" >&2; exit 1; }
 status() {
