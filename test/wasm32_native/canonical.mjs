@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {performance} from 'node:perf_hooks';
 import {baseline} from './clang.mjs';
 import {workloads, satisfied} from './inputs.mjs';
 
@@ -135,11 +136,25 @@ function check(name) {
     const input = dot ? undefined : prepare(n);
     const out = src + (dot ? n*4 : input.length+128);
     const a = load(blade, out+capacity), b = load(clang, out+capacity);
+    // Time only run(), not generation, copies or checksum checks. Use a separate
+    // instance to keep the full-output comparison independent of timing.
+    const timed = load(blade, out+capacity);
+    const samples = Array(5).fill(0);
     let result;
     for (const part of dot ? prepare(n) : [input]) {
+        const lanes = dot && Buffer.from(a.data.subarray(src-128, src));
         a.data.set(part, src); b.data.set(part, src);
         result = a.run(src, n, out) >>> 0;
         assert.equal(result, b.run(src, n, out) >>> 0, name + ': return value');
+        for (let j = 0; j < samples.length; ++j) {
+            timed.data.set(part, src);
+            // Each dot chunk continues from the previous chunk's 32 lanes.
+            if (dot) timed.data.set(lanes, src-128);
+            const start = performance.now();
+            const ret = timed.run(src, n, out) >>> 0;
+            samples[j] += performance.now()-start;
+            assert.equal(ret, result);
+        }
     }
     // Compare the actual live bytes, not just the folded 64-bit oracle.
     const base = name === 'quicksort' ? src : dot ? src-128 : out;
@@ -149,7 +164,9 @@ function check(name) {
     const checksum = digest(name, a.data, out, input, n, result);
     assert.equal(checksum, expected.get(name), name);
     edges(name, a);
-    console.log(JSON.stringify({name, checksum, bytes:blade.length, clang_Oz_bytes:clang.length}));
+    const median_ms = Number(samples.sort((x,y) => x-y)[2].toFixed(3));
+    console.log(JSON.stringify({name, checksum, bytes:blade.length, clang_Oz_bytes:clang.length,
+        median_ms}));
     assert(blade.length < clang.length, name + ': no size win');
     return [blade.length, clang.length];
 }
