@@ -175,30 +175,18 @@ cp "$work/orig/leaf.blade.bproof" "$proof"
 leaf_body 0 '(/ 3 0)'
 reject 6
 same "$proof" "$work/orig/leaf.blade.bproof"
-# An edit to the value of the leaf leaves its public interface intact.
-leaf_body 0 42
-cached
-counts 1 3
-grep -Fxq "cache miss: $leaf" "$log"
-expect 43 "$out"
-same "$api" "$work/orig/leaf.blade.biface"
-# Changing the expression shape can also change the certificate stream
-# required by a caller. Accept a verified rebuild or fail closed on the
-# stale certificate. Even then a clean cache must compile the new body.
-leaf_body 0 '(+ 40 2)'
-rm -f "$out"
-status=0
-cached || status=$?
-if [ "$status" -ne 0 ]; then
-    [ "$status" -eq 6 ]
-    grep -Fq 'Unproved VC: certificate replay' "$log"
-    [ ! -e "$out" ]
-    rm "$work"/*.biface "$work"/*.bproof
+# The caller can specialize a single-return body. Even a same-shape
+# change can affect proofs about the result. The second edit also adds
+# a new arithmetic obligation in Mid. Neither may replay stale proofs.
+for value in 42 '(+ 40 2)'; do
+    leaf_body 0 "$value"
     cached
-    counts 4 0
-fi
-expect 43 "$out"
-same "$api" "$work/orig/leaf.blade.biface"
+    counts 3 1
+    grep -Fxq "cache hit: $work/side.blade" "$log"
+    expect 43 "$out"
+    cached
+    counts 0 4
+done
 leaf_body 1 '(+ 40 2)'
 cached
 counts 3 1
@@ -229,7 +217,27 @@ for mode in dev release; do
     done
 done
 
-# Paired wall times: a cold cached build, hot rebuild and single-leaf edit.
+# Stack fuel in an independent module disables intrinsic guards across
+# the whole image. Release proof streams from the two profiles differ.
+profile=$work/profile
+mkdir "$profile"
+cp bench/blade/sha256.blade bench/blade/lib/be32.blade bench/blade/lib/not32.blade \
+    bench/blade/lib/ror32.blade "$profile/"
+module "$profile/main.blade" Entry main '' 42
+for policy in '' '(meta stack-fuel 1)' ''; do
+    printf '(module Extra (export zed) (import) (fn zed (params) u64 %s (bounds (stack 64) (steps 64)) (body (return 0))))\n' \
+        "$policy" >"$profile/side.blade"
+    "$blade" --mode=release "$profile/"*.blade -o "$work/plain"
+    "$blade" --mode=release --cache "$profile/"*.blade -o "$out" 2>"$log"
+    counts 6 0
+    same "$work/plain" "$out"
+    "$blade" --mode=release --cache "$profile/"*.blade -o "$out" 2>"$log"
+    counts 0 6
+    same "$work/plain" "$out"
+done
+
+# Wall times include process launch and the external date timer.
+# Report uncached too: these tiny proofs may cost less than cache I/O.
 # Creation/deletion of fixture inputs and all validations are outside the timer.
 mkdir "$work/bench"
 set -- "$work/bench/M0.blade"
@@ -242,30 +250,45 @@ while [ "$i" -lt 48 ]; do
     module "$file" M$i "$name" "M$((i-1))" "(+ (g$((i-1))) (+ 1 0))"
     i=$((i+1))
 done
+# Multiple statements keep an implementation detail out of caller VCs.
+private_edit() {
+    printf '(module M0 (export g0) (import) (fn g0 (params) u64 (bounds (stack 256) (steps 256)) (body (let x %s) (return x))))\n' "$2" >"$1"
+}
 time_build() {
     phase=$1 misses=$2 hits=$3 result=$4
     shift 4
+    if [ "$phase" != plain ]; then set -- --cache "$@"; fi
     if [ "$rounds" -gt 1 ]; then start=$(date +%s%N); fi
-    "$blade" --mode=release --cache "$@" -o "$out" 2>"$log"
+    "$blade" --mode=release "$@" -o "$out" 2>"$log"
     if [ "$rounds" -gt 1 ]; then
         end=$(date +%s%N)
         echo $(((end-start)/1000)) >>"$work/$phase.us"
     fi
     counts "$misses" "$hits"
+    case $phase in
+        plain) cp "$out" "$work/plain" ;;
+        cold|hot) same "$work/plain" "$out" ;;
+    esac
     expect "$result" "$out"
 }
 r=0
 while [ "$r" -lt "$rounds" ]; do
     rm -f "$work/bench/"*.biface "$work/bench/"*.bproof
-    module "$1" M0 g0 '' 1
+    private_edit "$1" 1
+    time_build plain 0 0 48 "$@"
     time_build cold 48 0 48 "$@"
     time_build hot 0 48 48 "$@"
-    module "$1" M0 g0 '' 2
+    cp "$1.biface" "$work/opaque"
+    private_edit "$1" 2
     time_build edited 1 47 49 "$@"
+    same "$work/opaque" "$1.biface"
     r=$((r+1))
 done
 printf 'cache_checks=%d cache_controls=%d\n' "$checks" "$controls"
 if [ "$rounds" -eq 1 ]; then exit 0; fi
 median() { sort -n "$work/$1.us" | sed -n '11p'; }
-awk -v cold="$(median cold)" -v hot="$(median hot)" -v edit="$(median edited)" \
-    'BEGIN {printf "48 modules, median of 21: cold %.3f ms, hot %.3f ms, one edit %.3f ms (%.3fx vs cold)\n", cold/1000, hot/1000, edit/1000, cold/edit}'
+awk -v plain="$(median plain)" -v cold="$(median cold)" -v hot="$(median hot)" -v edit="$(median edited)" '
+    BEGIN {
+        printf "48 modules, median of 21: uncached %.3f ms, cold %.3f ms, hot %.3f ms, one edit %.3f ms (%.3fx cold/hot)\n", \
+            plain/1000, cold/1000, hot/1000, edit/1000, cold/hot
+    }'
