@@ -1,6 +1,6 @@
 (module ARM64
   (export arm64)
-  (import Arena Lex Parse X64 Wasm32)
+  (import Arena Lex Parse X64 Wasm32 Diag)
 
   (meta input
     "(module Name (export) (import) (meta arm64 (instruction ...) ... [(bytes u8...)|(words u32-as-u64...)]))")
@@ -1367,7 +1367,7 @@
       (literal (slice u8))
       (profile u64)) bool
     (uses linux (read src literal) (write work o) (trust Arena.mmap))
-    (bounds (stack 100760) (heap 2105344) (steps 576460752303423488))
+    (bounds (stack 101168) (heap 2105344) (steps 576460752303423488))
 
     (body
       (var tmp Buffer)
@@ -1543,9 +1543,33 @@
 
       (return option)))
 
+  (fn a64-path (params) (slice u8)
+    (uses linux)
+    (bounds (stack 40) (steps 64))
+
+    (body
+      (when (>= (argc) 4) (body (return (argv 3))))
+      (return "<arm64>")))
+
+  (fn a64-err
+    (params
+      (src (slice u8))
+      (node Node)
+      (msg (slice u8))
+      (label (slice u8))
+      (help (slice u8))) unit
+    (uses linux (read src msg label help))
+    (bounds (stack 528) (steps 1073741824))
+
+    (body
+      (call diag-header 7 msg)
+      (call diag-span (a64-path) src (u64 node.start) (u64 node.size) label)
+      (when (> (len help) 0) (body (call diag-help help)))
+      (return unit)))
+
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 101312) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 101776) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
@@ -1553,17 +1577,38 @@
     (body
       (set! (field o used) 0)
       (set! (field o error) false)
-      (when (< (len work) 1048576) (body (return false)))
+      (when (< (len work) 1048576)
+        (body
+          (call diag-header 7 "ARM64 workspace buffer is smaller than 1 MiB")
+          (return false)))
       (let tokens (view-as Token (window work 0 393216)))
       (let nodes (view-as Node (window work 393216 655360)))
       (let t (lex src tokens))
-      (when (== t 0) (body (return false)))
+      (when (== t 0)
+        (body
+          (call explain-lex (a64-path) src)
+          (return false)))
       (let n (parse (window tokens 0 t) nodes))
-      (when (<= n 6) (body (return false)))
+      (when (== n 0)
+        (body
+          (call explain-parse (a64-path) src (window tokens 0 t) t)
+          (return false)))
+      (when (<= n 6)
+        (body
+          (call a64-err src
+            (at nodes 0) "incomplete ARM64 module" "missing ARM64 declarations"
+            "ARM64 modules must export 'run' or declare '(meta arm64 (instruction ...) ...)'")
+          (return false)))
       (for i 0 n
         (body
           (let k (field (at nodes i) kind))
-          (when (or (== k TokGeneric) (== k TokInstance)) (body (return false)))))
+          (when (or (== k TokGeneric) (== k TokInstance))
+            (body
+              (call a64-err src
+                (at nodes i)
+                "generic declarations and instances are not supported on the ARM64 backend"
+                "unsupported generic form" "")
+              (return false)))))
 
       (when (== (field (at nodes 2) end) 4)
         (body
@@ -1573,26 +1618,57 @@
               (== (field (at nodes 4) end) 5))
             (body
               (let option (linux-option src (window nodes 0 n)))
-              (when (== option Bad64) (body (return false)))
+              (when (== option Bad64)
+                (body
+                  (call a64-err src
+                    (at nodes 1) "invalid '(meta linux ...)' option in ARM64 module"
+                    "invalid Linux filter option" "")
+                  (return false)))
               (let process (!= option 0))
               (var literal (slice u8) (window src 0 0))
               (when (and process (== (field (at nodes option) end) (+ option 4)))
                 (body
                   (set! literal (a64-name src (at nodes (+ option 3))))))
               (let profile (entry-profile src (window nodes 0 n) process))
-              (when (== profile Bad64) (body (return false)))
-              (return
-                (a64-linear src (window work 0 1048576) o process literal profile))))))
+              (when (== profile Bad64)
+                (body
+                  (call a64-err src
+                    (at nodes 3) "invalid 'run' entry signature for ARM64 target"
+                    "unsupported 'run' signature"
+                    "check parameter and return types for the ARM64 linear Core ABI")
+                  (return false)))
+              (let ok
+                (a64-linear src (window work 0 1048576) o process literal profile))
+              (when (not ok)
+                (body
+                  (call a64-err src
+                    (at nodes 1) "ARM64 linear Core lowering failed"
+                    "unsupported operation, register pressure, or branch displacement"
+                    "")))
+              (return ok)))))
       (when (or (!= (field (at nodes 2) end) 3) (!= (field (at nodes 3) end) 4))
         (body
+          (call a64-err src
+            (at nodes 2)
+            "ARM64 module must export 'run' (with empty imports) or use empty '(export)'/'(import)' with '(meta arm64 ...)'"
+            "unexpected export or import list" "")
           (return false)))
       (when
         (or
           (!= (field (at nodes 4) end) n)
           (not (a64-equal (a64-name src (at nodes 4)) "meta")))
         (body
+          (call a64-err src
+            (at nodes 4)
+            "expected a single '(meta arm64 ...)' block in ARM64 assembly module"
+            "expected '(meta arm64 ...)'" "")
           (return false)))
-      (when (not (a64-equal (a64-name src (at nodes 5)) "arm64")) (body (return false)))
+      (when (not (a64-equal (a64-name src (at nodes 5)) "arm64"))
+        (body
+          (call a64-err src
+            (at nodes 5) "expected '(meta arm64 ...)' block"
+            "expected 'arm64' meta topic" "")
+          (return false)))
       (var pos u64 6)
       (var count u64 0)
       (var width u64 0)
@@ -1600,21 +1676,38 @@
         (decreases (- n pos))
         (body
           (let node (at nodes pos))
-          (when (or (!= width 0) (!= (field node kind) TokHead)) (body (return false)))
+          (when (or (!= width 0) (!= (field node kind) TokHead))
+            (body
+              (call a64-err src node "invalid item inside '(meta arm64 ...)'"
+                "expected instruction form or trailing '(bytes ...)' / '(words ...)'"
+                "")
+              (return false)))
           (let name (a64-name src node))
           (when (a64-equal name "bytes") (body (set! width 1)))
           (when (a64-equal name "words") (body (set! width 8)))
           (when (== width 0) (body (set! count (+ count 1))))
           (set! pos (field node end))))
 
-      (when (== count 0) (body (return false)))
+      (when (== count 0)
+        (body
+          (call a64-err src
+            (at nodes 5) "'(meta arm64 ...)' contains no instructions"
+            "empty instruction list" "")
+          (return false)))
       (call a64-header o)
       (set! pos 6)
       (for pc 0 count
         (invariant (<= pos n))
         (body
           (let bits (a64-word src nodes pos pc count))
-          (when (>= bits Bad64) (body (return false)))
+          (when (>= bits Bad64)
+            (body
+              (call a64-err src
+                (at nodes pos)
+                "invalid ARM64 instruction, register, immediate, or branch target"
+                "cannot encode instruction"
+                "check mnemonic spelling, register index (0..31), immediate range, and branch target")
+              (return false)))
           (call le o bits 4)
           (set! pos (field (at nodes pos) end))))
 
@@ -1624,12 +1717,23 @@
             (invariant (<= j n))
             (body
               (let item (at nodes j))
-              (when (!= (field item kind) TokInteger) (body (return false)))
+              (when (!= (field item kind) TokInteger)
+                (body
+                  (call a64-err src item
+                    "expected integer literal in ARM64 data section"
+                    "non-integer data element" "")
+                  (return false)))
               (let value (a64-uint (a64-name src item) 10))
               (when (or (>= value Bad64) (and (== width 1) (> value 255)))
                 (body
+                  (call a64-err src item
+                    "data literal out of range for '(bytes ...)' or '(words ...)'"
+                    "literal out of range" "")
                   (return false)))
               (call le o value width)))))
       (call patch o 96 (field o used) 8)
       (call patch o 104 (field o used) 8)
+      (when (field o error)
+        (body
+          (call diag-header 7 "ARM64 output ELF exceeded buffer capacity")))
       (return (not (field o error))))))

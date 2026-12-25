@@ -1,5 +1,5 @@
 (module TVal
-  (export prove replay-image audit-native)
+  (export prove replay-image audit-native audit-diagnose)
   (import Mir Opt X64 Elf64)
 
   (meta relation
@@ -2304,4 +2304,240 @@
             (body
               (when (not (frame-cfg a i)) (body (return false)))))))
 
-      (return (and (ct-scan a entry) (peaks a))))))
+      (return (and (ct-scan a entry) (peaks a)))))
+
+  (fn peaks-diag (params (a (ref Machine)) (info (mut-slice u64))) u64
+    (uses (write a info))
+    (bounds (stack 312) (steps 72057594037927936))
+
+    (body
+      (let fs (field a fs))
+      (let order (field a pending))
+      (let ready (field a seen))
+      (let n (len fs))
+      (var rounds u64 1)
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (put ready i 0)
+          (when (== (field (at fs i) policy) 1) (body (set! rounds 258)))))
+
+      (var placed u64 0)
+      (while (< placed n)
+        (decreases (- n placed))
+        (body
+          (let before placed)
+          (for i 0 n
+            (invariant (<= i n))
+            (body
+              (when (== (at ready i) 0)
+                (body
+                  (let f (ref (at fs i)))
+                  (var wait bool false)
+                  (for j (field f first) (field f last)
+                    (invariant (<= j (field f last)))
+                    (body
+                      (let k (field (at (field a edges) j) dest))
+                      (when (and (== (at ready k) 0) (!= (field (at fs k) policy) 1))
+                        (body
+                          (set! wait true)))))
+
+                  (when (not wait)
+                    (body
+                      (put order placed i)
+                      (put ready i 1)
+                      (set! placed (+ placed 1))))))))
+
+          (when (== before placed)
+            (body
+              (put info 0 9)
+              (put info 1 (- n placed))
+              (return 9)))))
+
+      (for pass 0 rounds
+        (invariant (<= pass rounds))
+        (body
+          (for i 0 n
+            (invariant (<= i n))
+            (body
+              (let idx (at order i))
+              (let f (ref (at fs idx)))
+              (var high u64 (field f local))
+              (for j (field f first) (field f last)
+                (invariant (<= j (field f last)))
+                (body
+                  (let edge (ref (at (field a edges) j)))
+                  (let g (ref (at fs (field edge dest))))
+                  (var cost u64 (field g peak))
+                  (when (== (field g policy) 1) (body (set! cost (field g prev))))
+                  (let size (+ cost (field edge level)))
+                  (when (> size high) (body (set! high size)))))
+
+              (set! (field f peak) (+ high (field f extra)))
+              (when (> (field f peak) (field f bound))
+                (body
+                  (put info 0 10)
+                  (put info 1 idx)
+                  (put info 2 (field f bound))
+                  (put info 3 (field f peak))
+                  (return 10)))))
+
+          (for i 0 n
+            (invariant (<= i n))
+            (body
+              (set! (field (at fs i) prev) (field (at fs i) peak))))))
+
+      (return 0)))
+
+  (fn audit-diagnose
+    (params (d (slice u8)) (work (mut-slice u8)) (info (mut-slice u64))) u64
+    (uses (read d) (write work info))
+    (bounds (stack 1456) (steps 1152921504606846976))
+    (spec
+      (requires (disjoint d work info) (>= (len info) 4))
+      (ensures (<= result 11) (diagnosed-native-audit d work info result)))
+
+    (body
+      (put info 0 0)
+      (put info 1 0)
+      (put info 2 0)
+      (put info 3 0)
+      (let size (len d))
+      (when (or (< size 224) (> size 4194304))
+        (body
+          (put info 0 1)
+          (put info 1 size)
+          (return 1)))
+      (when (< (len work) 2424832)
+        (body
+          (put info 0 1)
+          (put info 1 size)
+          (return 1)))
+      (let magic (fetch d (- size 8) 8))
+      (when (!= magic 0x3156544544414c42)
+        (body
+          (put info 0 2)
+          (put info 1 magic)
+          (put info 2 (- size 8))
+          (return 2)))
+      (let n (fetch d (- size 16) 8))
+      (when (or (== n 0) (or (> n 4096) (< size (+ 223 (* n 16)))))
+        (body
+          (put info 0 3)
+          (put info 1 n)
+          (put info 2 size)
+          (return 3)))
+      (let table (- (- size 16) (* n 16)))
+      (let stub (- table 28))
+      (var first u64 (fetch d table 4))
+      (when (and (!= first 168) (!= first 198))
+        (body
+          (put info 0 4)
+          (put info 1 first)
+          (return 4)))
+      (let extended (== first 198))
+      (when (not (core-header d stub extended))
+        (body
+          (put info 0 4)
+          (put info 1 stub)
+          (return 4)))
+      (var state Machine)
+      (let a (ref state))
+      (let fs (view-as FrameInfo (window work 0 (* n 80))))
+      (set! (field a data) d)
+      (set! (field a fs) fs)
+      (set! (field a edges) (view-as CallEdge (window work 327680 1048576)))
+      (set! (field a seen) (view-as u64 (window work 1376256 524288)))
+      (set! (field a pending) (view-as u64 (window work 1900544 524288)))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (let row (+ table (* i 16)))
+          (let row-pc (fetch d row 4))
+          (when (!= first row-pc)
+            (body
+              (put info 0 5)
+              (put info 1 i)
+              (put info 2 first)
+              (put info 3 row-pc)
+              (return 5)))
+          (let policy (fetch d (+ row 4) 2))
+          (let drop (fetch d (+ row 6) 2))
+          (when
+            (or
+              (and (not extended) (!= drop 0))
+              (or
+                (or (> drop 8200) (!= (& drop 7) 0))
+                (and (> policy 4) (!= policy 8))))
+            (body
+              (put info 0 5)
+              (put info 1 i)
+              (put info 2 policy)
+              (put info 3 drop)
+              (return 5)))
+          (let bound (fetch d (+ row 8) 8))
+          (var end u64 stub)
+          (when (< (+ i 1) n) (body (set! end (fetch d (+ row 16) 4))))
+          (when (or (<= end first) (> end stub))
+            (body
+              (put info 0 5)
+              (put info 1 i)
+              (put info 2 first)
+              (put info 3 end)
+              (return 5)))
+          (put fs i (FrameInfo first end (u32 policy) (u32 drop) bound 0 0 0 0 0 0))
+          (set! first end)))
+
+      (put (field a pending) 65535 57344)
+      (let entry (find-pc fs (relpc d (+ stub 24) 4)))
+      (when
+        (or
+          (>= entry n)
+          (or
+            (!= (field (at fs entry) cleanup) 0)
+            (!= (& 7 (field (at fs entry) policy)) 0)))
+        (body
+          (put info 0 6)
+          (put info 1 entry)
+          (return 6)))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (when (!= (field (at fs i) policy) 8)
+            (body
+              (when (not (frame-cfg a i))
+                (body
+                  (let f (ref (at fs i)))
+                  (put info 0 7)
+                  (put info 1 i)
+                  (put info 2 (field f start))
+                  (put info 3 (field f limit))
+                  (return 7)))))))
+
+      (when (not (ct-scan a entry))
+        (body
+          (var bad-fn u64 entry)
+          (var found-bad bool false)
+          (for i 0 n
+            (invariant (<= i n))
+            (body
+              (when (and (not found-bad) (== (field (at fs i) policy) 8))
+                (body
+                  (when (not (ct-cfg a i))
+                    (body
+                      (set! bad-fn i)
+                      (set! found-bad true)))))))
+
+          (if found-bad
+            (body
+              (let f (ref (at fs bad-fn)))
+              (put info 0 8)
+              (put info 1 bad-fn)
+              (put info 2 (field f start))
+              (put info 3 (field f limit))
+              (return 8))
+            (body
+              (put info 0 11)
+              (put info 1 entry)
+              (return 11)))))
+      (return (peaks-diag a info)))))
