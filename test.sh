@@ -115,6 +115,7 @@ if [ "$full" -eq 1 ]; then
     run 'proof cache' 'cache_checks cache_controls' ./test/proof_cache.sh --check build
     run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
     run 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips' ./test/blade/check_cache_dag.sh build
+    run 'scoreboard schema' scoreboard_rows ./test/blade/check_scoreboard.sh build
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
     run 'native audit units' tval_unit_checks ./test/blade/check_tval_units.sh build
     run 'grammar tables' 'grammar_bytes grammar_controls' ./test/blade/check_grammar_table.sh build

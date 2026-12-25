@@ -1,0 +1,96 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/../.." ;; esac
+mkdir -p build
+d=$(mktemp -d build/scoreboard.XXXXXXXX)
+trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
+
+# Exercise the unpinned path even on developer hosts with taskset installed.
+mkdir "$d/bin"
+for cmd in sh mkdir rm chmod cmp mktemp cp cat dd grep ln wc; do
+    ln -s "$(command -v "$cmd")" "$d/bin/$cmd"
+done
+export PATH="$PWD/$d/bin" CPU=auto
+bin=${1:-$d/boot}
+if [ "$#" -eq 0 ]; then ./bootstrap.sh "$bin"; fi
+
+fail() { printf 'scoreboard %s: %s\n' "$format" "$*" >&2; exit 1; }
+expect() {
+    IFS= read -r actual || fail "missing row: $1"
+    printf '%s\n' "$actual" | grep -Eq "^$1$" || fail "unexpected row: $actual"
+}
+
+# Match the full wire format, including the types of present fields, the
+# spelling of absent fields and the comma after every non-final JSON row.
+json='  [{]"section":"%s","name":"%s","bytes":%s,"ms":%s,"checksum":null,'
+json=$json'"samples":%s,"cpu":"unpinned","count":%s,"fixed_point":%s,'
+json=$json'"gcc_O3_ms":null,"speedup":null,"clang_Oz_bytes":null[}]%s'
+positive='[1-9][0-9]*'
+rows=0
+row() {
+    bytes= ms= samples= count= fixed=
+    case $1 in
+        bootstrap) ms=$positive samples=1 ;;
+        stage) bytes=$3 ;;
+        self_compile) bytes=$3 ms='(0|[1-9][0-9]*)[.][0-9]{6}' samples=1 fixed=true ;;
+        audit|loc) count=${3:-$positive} ;;
+    esac
+    case $format in
+        json) expect "$(printf "$json" "$1" "$2" "${bytes:-null}" "${ms:-null}" \
+                  "${samples:-null}" "${count:-null}" "${fixed:-null}" "$comma")" ;;
+        csv) expect "$1,$2,$bytes,$ms,,$samples,unpinned,$count,$fixed,,," ;;
+        table) expect "$1 +$2 +${count:--} +${bytes:--} +${ms:--} +- +${samples:--}" ;;
+    esac
+    case $actual in
+        *:0.000000,*|*,0.000000,*|*' 0.000000 '*) fail "zero interval: $actual" ;;
+    esac
+    rows=$((rows + 1))
+}
+
+validate() {
+    comma=,
+    case $format in
+        json) expect '\[' ;;
+        csv) expect 'section,name,bytes,ms,checksum,samples,cpu,count,fixed_point,gcc_O3_ms,speedup,clang_Oz_bytes' ;;
+        table)
+            expect 'Blade scoreboard  CPU: unpinned  Dev/Release fixed points: exact'
+            expect 'section +name +count +bytes +ms +checksum +samples' ;;
+    esac
+    row bootstrap cold
+    for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
+        [ -s "$bin/$stage" ] || fail "missing or empty reference stage: $stage"
+        row stage "$stage" "$(wc -c <"$bin/$stage")"
+    done
+    row stage 'hex0[+]asm0' "$(($(wc -c <"$bin/hex0") + $(wc -c <"$bin/asm0")))"
+    row self_compile dev "$(wc -c <"$bin/blade1")"
+    release=$(wc -c <"$bin/blade_rel")
+    row self_compile release "$release"
+    if [ "$cache" = yes ]; then row self_compile release_cached "$release"; fi
+    set -- src/*.blade
+    row audit total_src_loc
+    row audit modules "$#"
+    row audit exported_contracts
+    row audit public_trust_view_lines
+    row audit spec_audit_lines
+    row loc 'boot[.]lisp' "$(wc -l <boot/boot.lisp)"
+    for ext in blade lisp asm hex ebnf c h; do row loc "$ext"; done
+    comma=
+    row loc python
+    if [ "$format" = json ]; then expect '\]'; fi
+    if IFS= read -r extra || [ -n "$extra" ]; then fail 'trailing data'; fi
+}
+
+for cache in no yes; do
+    set -- --samples 1
+    if [ "$cache" = yes ]; then set -- "$@" --cache; fi
+    for format in json csv; do
+        ./bench/scoreboard.sh "$@" "--$format" >"$d/output"
+        validate <"$d/output"
+    done
+done
+format=table cache=yes
+./bench/scoreboard.sh --samples 1 --cache >"$d/output"
+validate <"$d/output"
+printf 'scoreboard_rows=%d\n' "$rows"
