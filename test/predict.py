@@ -88,7 +88,8 @@ class Grammar:
     def __init__(self, filename):
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
-        self.terms = sorted(terms)
+        # Append the invariant head without renumbering the existing Core tokens.
+        self.terms = sorted(terms, key=lambda t: (t == '"(inv"', t))
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
     def advance(self, pending, token):
@@ -166,9 +167,9 @@ def tag(t):
 def check_tables(programs):
     grammar=Grammar('blade.ebnf')
     constants={d[1]:d[3][1:-1] for module in programs for d in module[4:] if d[0]=='const' and d[3].startswith('"')}
-    # Keyword lookup binary-searches sorted, space-terminated 10-byte rows.
-    heads = [x[2:-1] for x in grammar.terms[:65]]
-    assert heads == sorted(heads) and all(len(h) < 10 for h in heads)
+    # Token 72 uses keyword row 65 to preserve the existing Core token IDs.
+    heads = [x[2:-1] for x in grammar.terms[:65]] + [grammar.terms[72][2:-1]]
+    assert heads[:-1] == sorted(heads[:-1]) and heads[-1] == "inv" and all(len(h) < 10 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
     slots = [chr(48+69)]*256
     for i, word in enumerate(heads):

@@ -24,12 +24,12 @@ static Slice_u8 v_mmap(u64 os, u64 n) {
 #include "translated.h"
 
 static void limits(void) {
-    for (unsigned i=0; i<65; ++i) {
+    for (unsigned i=0; i<66; ++i) {
         u64 n=0;
         while (n<10 && v_Heads.ptr[10*i+n]!=' ') ++n;
-        assert(v_keyword(v_Heads,10*i,10*i+n)==i);
+        assert(v_keyword(v_Heads,10*i,10*i+n)==(i==65 ? v_TokInv : i));
     }
-    Slice_u32 actions={(u32[3430]){0},3430}, columns={(u32[72]){0},72};
+    Slice_u32 actions={(u32[3550]){0},3550}, columns={(u32[73]){0},73};
     v_predict(actions,columns);
     for (unsigned state=0; state+1<v_Row.len/2; ++state) for (unsigned k=0; k<v_BadToken; ++k) {
         uint16_t expected;

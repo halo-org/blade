@@ -55,6 +55,7 @@ def negatives():
     for decl in ['(axiom)', '(axiom hw)', '(axiom "mmio" true)', '(meta "description")',
                  '(meta target)', '(type T)', '(const N 0)', '(record X (a u8))',
                  '(struct S (a u64 0))', '(struct S (layout 8 8) (a u64))',
+                 '(struct S (layout 8 8) (inv) (x u64 0))', '(struct S (layout 8 8) (inv true))',
                  '(struct S (layout 8) (a u64 0))', '(enum E u8 (A))', '(enum E u8)',
                  '(type S (slice u32 64))', '(type A (array u8))', '(type S (mut-slice))',
                  '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (body))',
@@ -86,6 +87,9 @@ def negatives():
 
 
 def positives():
+    yield module('(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) '
+                 '(fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) '
+                 '(spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))')
     for slots in ['', SPEC, PROOF, SPEC+PROOF]:
         yield function(slots=slots)
     for op in '+ - * / % == != < <= > >= & | ^ << >> and or at'.split():

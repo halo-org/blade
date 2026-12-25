@@ -36,7 +36,7 @@ build/lisp0 "$boot" "$@" -o "$d/blade0"
 # Use the real CLI on formatted exports. Keep the code bytes identical
 # between the positive control and the inflated stack/irrelevant post tests.
 probe() {
-    printf '(module Probe (export pass) (import) (fn pass (params (n u64)) u64 (uses) (bounds (stack %s) (heap 0) (steps 32)) %s (body (return n))))\n' \
+    printf '(module Probe (export pass) (import) (fn pass (params (n u64)) u64 (bounds (stack %s) (steps 32)) %s (body (return n))))\n' \
         "$1" "$2" >"$d/raw"
     "$blade" fmt "$d/raw" >"$d/probe.blade"
 }
@@ -50,7 +50,7 @@ reject() {
         exit 1
     fi
 }
-valid='(spec (requires true) (ensures (== result n)))'
+valid='(spec (ensures (== result n)))'
 probe 16 "$valid"
 "$blade" audit "$d/probe.blade" >/dev/null
 build/lisp0 "$boot" "$@" "$d/probe.blade" -o "$d/control"

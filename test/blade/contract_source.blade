@@ -3,7 +3,7 @@
   (import Lex Parse Fmt NativeTest)
 
   (meta boundary
-    "The driver first runs blade_rel core and audit on the complete import graph. Direct checks trust, resolves exports and rejects syntactically constant contracts. This pass additionally checks input dependence and header fidelity.")
+    "The driver first runs blade_rel core and audit on the complete import graph. Direct checks trust, resolves exports and rejects syntactically constant contracts. This pass additionally checks input dependence and header fidelity. Compact public audit emits one line per export or axiom and two per module including the transitive trust line.")
 
   (struct Source (layout 32 8)
     (data (slice u8) 0)
@@ -141,6 +141,25 @@
           (set! i (end f i))))
       (return 0)))
 
+  (fn mentions-input (params (f Source) (post u64) (name (slice u8))) bool
+    (uses (read f name))
+    (bounds (stack 1024) (heap 0) (steps 1099511627776))
+
+    (body
+      (let n (len name))
+      (for i (+ post 1) (end f post)
+        (body
+          (let token (word f i))
+          (when (same token name)
+            (body
+              (return true)))
+          (when (and (== (kind f i) TokName) (> (len token) (+ n 1)))
+            (body
+              (when (and (== (at token n) 46) (same name (window token 0 n)))
+                (body
+                  (return true)))))))
+      (return false)))
+
   (fn declaration (params (f Source) (d u64) (visible bool)) Decl
     (uses linux (read f))
     (bounds (stack 4096) (heap 0) (steps 10995116277760))
@@ -149,9 +168,13 @@
       (let name (word f (+ d 1)))
       (let bounds-id (slot f d "bounds"))
       (let code (slot f d "body"))
-      (call need (and (!= (slot f d "uses") 0) (and (!= bounds-id 0) (!= code 0))) name)
+      (call need (and (!= bounds-id 0) (!= code 0)) name)
       (let stack (number f (+ (slot f bounds-id "stack") 1)))
-      (let heap (number f (+ (slot f bounds-id "heap") 1)))
+      (let heap-id (slot f bounds-id "heap"))
+      (var heap u64 0)
+      (when (!= heap-id 0)
+        (body
+          (set! heap (number f (+ heap-id 1)))))
       (let steps (number f (+ (slot f bounds-id "steps") 1)))
       (call need (and (> stack 0) (> steps 0)) name)
       (when visible
@@ -169,7 +192,7 @@
           (while (< p (end f params-id))
             (decreases (- (end f params-id) p))
             (body
-              (when (contains f post (word f p))
+              (when (mentions-input f post (word f p))
                 (body
                   (set! related true)))
               (set! p (end f p))))
@@ -253,7 +276,11 @@
           (let visible (contains f 2 (word f (+ d 1))))
           (call need (or prefix (!= k TokAxiom)) "late axiom")
           (set! prefix (== k TokAxiom))
-          (if (or (== k TokFn) (== k TokAxiom))
+          (let has-inv (and (== k TokStruct) (== (kind f (+ d 5)) TokInv)))
+          (when (and (!= k 39) (or visible (== k TokAxiom)))
+            (body
+              (set! (field stats view) (+ (field stats view) 1))))
+          (when (or has-inv (or (== k TokFn) (== k TokAxiom)))
             (body
               (set! pos (match-header f d raw ts pos))
               (var stop u64 size)
@@ -267,60 +294,32 @@
                 (body
                   (when visible
                     (body
-                      (set! (field stats view) (+ (field stats view) rows))
                       (set! (field stats exports) (+ (field stats exports) 1))))
                   (let count (field stats count))
                   (call need (< count (len ds)) "too many functions")
                   (put ds count (declaration f d visible))
-                  (set! (field stats count) (+ count 1)))))
-            (body
-              (when (and visible (!= k 39))
-                (body
-                  (set! (field stats view) (+ (field stats view) 1))))))
+                  (set! (field stats count) (+ count 1))))))
           (set! d (end f d))))
       (call need (== pos (len ts)) "extra audit headers")
       (return f)))
 
-  (fn reachable (params (files (slice Source)) (root u64)) u64
-    (uses linux (read files))
+  (fn check-imports (params (files (slice Source)) (f Source)) unit
+    (uses linux (read files f))
     (bounds (stack 4096) (heap 0) (steps 1125899906842624))
 
     (body
-      (var seen u64 0)
-      (var todo u64 (<< 1 root))
-      (var count u64 0)
-      (while (!= todo 0)
+      (let imports (end f 2))
+      (for j (+ imports 1) (end f imports)
         (body
-          (var i u64 0)
-          (while (== (& todo (<< 1 i)) 0)
+          (var found bool false)
+          (for k 0 (len files)
             (body
-              (set! i (+ i 1))))
-          (set! todo (^ todo (<< 1 i)))
-          (set! seen (| seen (<< 1 i)))
-          (let f (at files i))
-          (let imports (end f 2))
-          (for j (+ imports 1) (end f imports)
-            (body
-              (var found bool false)
-              (for k 0 (len files)
+              (when (same (word f j) (word (at files k) 1))
                 (body
-                  (when (same (word f j) (word (at files k) 1))
-                    (body
-                      (call need (not found) "duplicate import target")
-                      (set! found true)
-                      (when (== (& seen (<< 1 k)) 0)
-                        (body
-                          (set! todo (| todo (<< 1 k)))))))))
-              (call need found (word f j))))
-          (var d u64 (end f imports))
-          (while (< d (end f 0))
-            (decreases (- (end f 0) d))
-            (body
-              (when (== (kind f d) TokAxiom)
-                (body
-                  (set! count (+ count 1))))
-              (set! d (end f d))))))
-      (return count)))
+                  (call need (not found) "duplicate import target")
+                  (set! found true)))))
+          (call need found (word f j))))
+      (return unit)))
 
   (fn collect (params (ds (mut-slice Decl))) u64
     (uses linux (write ds))
@@ -343,7 +342,8 @@
               (call need
                 (not (same (word (at files i) 1) (word (at files j) 1)))
                 "duplicate module")))
-          (set! (field totals view) (+ (field totals view) (+ 2 (reachable files i))))))
+          (call check-imports files (at files i))
+          (set! (field totals view) (+ (field totals view) 2))))
       (call need
         (< (* 100 (field totals headers)) (* 15 (field totals lines)))
         "audit exceeds 15%")
