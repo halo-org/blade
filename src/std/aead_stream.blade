@@ -1,0 +1,225 @@
+(module AeadStream
+  (export stream-init stream-seal stream-open stream-finish)
+  (import ChaCha20 Hkdf Ct)
+
+  (meta protocol
+    "Blade AEAD stream v1. Each frame is LE32(payload length), LE32(2 * index + FINAL), ciphertext, 16-byte tag. Both words are AAD. The 96-bit nonce is an eight-byte derived prefix followed by the second word. Payloads are 0..65536 bytes. The last possible index, 0x7fffffff, must be FINAL.")
+
+  (meta ownership
+    "Use a unique 32-byte salt for every stream under a 32-byte master key, including across directions. Keep state private. Never copy, rewind or concurrently use the same writer. The caller owns one disjoint 45-byte state per endpoint. Bytes 0..31 hold the key, 32..39 the prefix, 40..43 the next index and 44 the mode (1 writer, 2 reader, 3 complete, 0 invalid). Only lengths are public.")
+
+  (meta completion
+    "Send a FINAL frame even for an empty stream. At EOF call stream-finish and require success before accepting the stream as complete. Failed or trailing frames invalidate the state. A valid frame authenticates its payload, not the existence of later frames. Whole-stream replay protection requires the receiver to enforce salt freshness.")
+
+  (fn mask-bytes (params (out (mut-slice u8)) (keep u64)) unit
+    (meta ct true)
+    (uses (write out))
+    (bounds (stack 56) (heap 0) (steps 1376773))
+
+    (body
+      (let mask (sub64 0 keep))
+      (for i 0 65560
+        (body
+          (when (== i (len out))
+            (body
+              (return unit)))
+          (put out i (& mask (at out i)))))
+
+      (return unit)))
+
+  (fn stream-init
+    (params (state (array u8 45)) (master (slice u8)) (salt (slice u8)) (writing bool))
+    bool
+    (meta ct true)
+    (uses (read master salt) (write state))
+    (bounds (stack 2928) (heap 0) (steps 9496150164))
+    (spec
+      (requires
+        (disjoint state master salt)
+        (public-lengths master salt)
+        (fresh-for-encryption master salt writing))
+      (ensures
+        (== result (and (== (len master) 32) (== (len salt) 32)))
+        (select result (initial-state state master salt writing) (zeroed state))))
+
+    (body
+      (call mask-bytes state 0)
+      (when (or (!= (len master) 32) (!= (len salt) 32))
+        (body
+          (return false)))
+      (when
+        (not
+          (hkdf-sha256 salt master "Blade/ChaCha20Poly1305/stream/v1"
+            (window state 0 40)))
+        (body
+          (return false)))
+      (put state 44 (ct_select_u64 (u64 writing) 1 2))
+      (return true)))
+
+  (fn index-of (params (state (array u8 45))) u64
+    (meta ct true)
+    (uses (read state))
+    (bounds (stack 64) (heap 0) (steps 88))
+
+    (body
+      (var index u64 0)
+      (for i 0 4
+        (body
+          (set! index (| index (<< (u64 (at state (+ 40 i))) (* i 8))))))
+
+      (return index)))
+
+  (meta preparation
+    "Derive the expected header from local position, not an untrusted index. An invalid mode or exhausted counter selects a dummy key and cannot release output. The final flag and all state bytes remain data, never branch conditions or addresses.")
+
+  (fn prepare
+    (params
+      (state (array u8 45))
+      (mode u64)
+      (n u64)
+      (final u64)
+      (header (mut-slice u8))
+      (key (array u8 32))
+      (nonce (array u8 12))) u64
+    (meta ct true)
+    (uses (read state) (write header key nonce))
+    (bounds (stack 192) (heap 0) (steps 816))
+
+    (body
+      (let index (index-of state))
+      (let active (u64 (== (at state 44) mode)))
+      (let ok (& active (u64 (< index (+ 0x7fffffff final)))))
+      (let mask (sub64 0 ok))
+      (let control (| (<< index 1) final))
+      (for i 0 32
+        (body
+          (put key i (& mask (at state i)))))
+
+      (for i 0 8
+        (body
+          (put nonce i (& mask (at state (+ i 32))))))
+
+      (for i 0 4
+        (body
+          (let shift (* i 8))
+          (let b (u8 (>> control shift)))
+          (put header i (u8 (>> n shift)))
+          (put header (+ i 4) b)
+          (put nonce (+ i 8) b)))
+
+      (return ok)))
+
+  (fn advance (params (state (array u8 45)) (final u64) (ok u64)) bool
+    (meta ct true)
+    (uses (write state))
+    (bounds (stack 152) (heap 0) (steps 1376979))
+
+    (body
+      (let next (+ (index-of state) 1))
+      (let mode (ct_select_u64 final 3 (at state 44)))
+      (for i 0 4
+        (body
+          (put state (+ 40 i) (u8 (>> next (* i 8))))))
+
+      (call mask-bytes state (& ok (^ final 1)))
+      (put state 44 (& mode (sub64 0 ok)))
+      (return (== ok 1))))
+
+  (fn valid-size (params (n u64) (size u64)) bool
+    (meta ct true)
+    (bounds (stack 24) (heap 0) (steps 11))
+
+    (body
+      (return (and (<= n 65536) (== size (+ n 24))))))
+
+  (fn invalid-size (params (state (array u8 45)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (write state out))
+    (bounds (stack 120) (heap 0) (steps 2753563))
+
+    (body
+      (call mask-bytes state 0)
+      (when (<= (len out) 65560)
+        (body
+          (call mask-bytes out 0)))
+      (return false)))
+
+  (meta sizes
+    "Provide exactly 24 more frame bytes than plaintext bytes. Parse the public little-endian size before passing one complete frame to stream-open. A size error clears the state and any output at most 65560 bytes long. Never use the output on failure.")
+
+  (fn stream-seal
+    (params
+      (state (array u8 45))
+      (plain (slice u8))
+      (final bool)
+      (frame (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read plain) (write state frame))
+    (bounds (stack 1296) (heap 0) (steps 128634276021173))
+    (spec
+      (requires
+        (disjoint state plain frame)
+        (public-lengths plain frame)
+        (<= (len frame) 65560))
+      (ensures
+        (implies result (sealed-frame (old state) state plain final frame))
+        (implies (not result) (zeroed state frame))))
+
+    (body
+      (let n (len plain))
+      (when (not (valid-size n (len frame)))
+        (body
+          (return (invalid-size state frame))))
+      (var key (array u8 32))
+      (var nonce (array u8 12))
+      (let header (window frame 0 8))
+      (let ready (prepare state 1 n (u64 final) header key nonce))
+      (let sealed
+        (aead-seal key nonce header plain (window frame 8 n) (window frame (+ n 8) 16)))
+      (let ok (& ready (u64 sealed)))
+      (call mask-bytes frame ok)
+      (return (advance state (u64 final) ok))))
+
+  (fn stream-open
+    (params (state (array u8 45)) (frame (slice u8)) (plain (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read frame) (write state plain))
+    (bounds (stack 1392) (heap 0) (steps 128634278577484))
+    (spec
+      (requires
+        (disjoint state frame plain)
+        (public-lengths frame plain)
+        (<= (len plain) 65536))
+      (ensures
+        (implies result (authenticated-frame (old state) state frame plain))
+        (implies (not result) (zeroed state plain))))
+
+    (body
+      (let n (len plain))
+      (when (not (valid-size n (len frame)))
+        (body
+          (return (invalid-size state plain))))
+      (var key (array u8 32))
+      (var nonce (array u8 12))
+      (var expected (array u8 8))
+      (let final (& (at frame 4) 1))
+      (let ready (prepare state 2 n final expected key nonce))
+      (let header (window frame 0 8))
+      (let matched (ct_eq_bytes header expected))
+      (let opened
+        (aead-open key nonce header (window frame 8 n) (window frame (+ n 8) 16) plain))
+      (let ok (& ready (& matched (u64 opened))))
+      (call mask-bytes plain ok)
+      (return (advance state final ok))))
+
+  (fn stream-finish (params (state (array u8 45))) bool
+    (meta ct true)
+    (uses (write state))
+    (bounds (stack 120) (heap 0) (steps 1376787))
+    (spec
+      (ensures (== result (complete (old state))) (zeroed state)))
+
+    (body
+      (let complete (== (at state 44) 3))
+      (call mask-bytes state 0)
+      (return complete))))

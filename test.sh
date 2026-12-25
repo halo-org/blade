@@ -88,6 +88,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_x25519.sh --built build
     run 'RFC 4648 Hex and Base64' 'encoding_rfc_vectors encoding_alphabet_bytes encoding_ct_verified encoding_trace_pairs' \
         ./test/blade/check_encoding.sh build
+    run 'framed AEAD stream' 'stream_vectors stream_sizes stream_bit_flips stream_trace_pairs
+        stream_verifications stream_step_controls' ./test/blade/check_aead_stream.sh build
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
     run 'streaming checksums' 'checksum_vectors checksum_prefixes checksum_splits checksum_controls' \
         ./test/blade/check_checksum.sh build
