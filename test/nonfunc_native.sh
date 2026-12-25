@@ -39,11 +39,17 @@ for mode in dev release; do
     "$compiler" "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/plain"
     cmp "$tmp/good" "$tmp/plain"
     # Direct checks every declaration, not just functions reachable from main.
-    for module in arena std/chacha20 std/linux std/ring std/slab; do
-        "$compiler" --nonfunc "--mode=$mode" "src/$module.blade" "$fixtures/entry.blade" -o "$tmp/strict"
-        "$compiler" "--mode=$mode" "src/$module.blade" "$fixtures/entry.blade" -o "$tmp/control"
+    for module in arena std/chacha20 std/linux std/ring std/slab std/sort; do
+        entry=entry
+        if [ "$module" = std/sort ]; then entry=sort; fi
+        "$compiler" --nonfunc "--mode=$mode" "src/$module.blade" "$fixtures/$entry.blade" -o "$tmp/strict"
+        "$compiler" "--mode=$mode" "src/$module.blade" "$fixtures/$entry.blade" -o "$tmp/control"
         cmp "$tmp/strict" "$tmp/control"
         checks=$((checks+1))
+        if [ "$entry" = sort ]; then
+            "$tmp/strict"
+            checks=$((checks+1))
+        fi
     done
     # Positivity is mandatory even without --nonfunc. Neither gate may
     # truncate a previously published executable on a failed recompile.
