@@ -95,6 +95,23 @@ for mode in --mode=dev --mode=release; do
     expect 255 "$tmp/image"
     test ! -e "$tmp/bad"
 done
+# Lookup must recover the outer dotted local after the inner binding dies.
+# The two long names also collide in the base-33 hash.
+cat >"$tmp/input" <<'BLADE'
+(module Shadow (export main) (import)
+  (struct S (layout 8 8) (x u64 0))
+  (fn main (params) u64 (bounds (stack 512) (steps 512))
+    (body (var r S) (set! r.x 5) (let r.x 7)
+      (when true (body (let r.x 99) (assert (== r.x 99))))
+      (let originalAx 11) (let originalBW 19)
+      (return (+ (+ (field r x) r.x) (+ originalAx originalBW))))))
+BLADE
+for mode in --mode=dev --mode=release; do
+    expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
+    expect 0 "$compiler" verify "$tmp/image"
+    expect 42 "$tmp/image"
+done
+
 # Cross-target builds still use their own writers, not the x86 audit.
 expect 0 "$compiler" build --target=arm64 test/arm64/hello.blade -o "$tmp/arm"
 expect 0 "$compiler" build --target=wasm32 test/wasm32_native/fib.blade -o "$tmp/wasm"
