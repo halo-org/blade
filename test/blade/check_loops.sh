@@ -18,12 +18,14 @@ for mode in dev release; do
         grep -aqF $'\xc4\xe2\x75' "$d/test"
         grep -aqF $'\xc5\xfc\x58\xc4' "$d/test"
         grep -aqF $'\x48\xb8\xff\x5a\x33\x84\x07' "$d/test"
+        grep -aqF $'\x48\x0f\xa3\xfe' "$d/test"
     fi
     "$d/test"
     for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' \
         'write loop index past end' 'bad tag in the lookup table' \
         'bad key in the lookup table range' 'one byte short in the lookup table case' \
-        'starting after end of text in lookup table case'; do
+        'starting after end of text in lookup table case' \
+        'scan past the slice before the limit in byte loop'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
