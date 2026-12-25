@@ -10,8 +10,8 @@ of each compiler interface and the ARM64 and WebAssembly subsets.
 
 Run these commands from the repository root on x86-64 Linux. Use a writable
 filesystem that permits execution. The bootstrap runs code from the checkout.
-It needs POSIX `/bin/sh`, `mkdir`, `chmod` and `cmp`, not a C compiler, assembler,
-linker, Python or a previous Blade installation.
+It needs POSIX `/bin/sh`, `mkdir`, `chmod` and `cmp`. It does not need a C
+compiler, assembler, linker, Python or a previous Blade installation.
 
 ```sh
 ./bootstrap.sh build
@@ -57,9 +57,10 @@ explains the default clauses omitted from this example.
 
 ## Check, test and measure
 
-These commands use shell scripts, standard utilities and the native tools.
-They do not require a C compiler or Python. The workloads need about 800 MB
-of memory. The drivers use Linux `/proc` and can pin benchmarks with `taskset`.
+In addition to the bootstrap tools, these commands use `rm`, `mktemp`,
+`cp`, `cat`, `dd`, `grep`, `ln` and `wc`. They do not need a C compiler or
+Python. The workloads need about 800 MB of memory. The drivers use Linux
+`/proc` and pin benchmarks to the first allowed CPU when `taskset` permits.
 
 ```sh
 ./check.sh

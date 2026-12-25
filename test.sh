@@ -70,14 +70,14 @@ if [ "$full" -eq 1 ]; then
     done
     run 'native CT verification' 'ct_verified_images ct_rejected_images' ./test/blade/check_ct_verify.sh build
     printf '    %s\n' "$output"
-    # Report native verification separately from the RFC and trace checks.
-    # A refusal is not a certificate, and does not count as a passing test.
+    # The closed CT harness above and the RFC vector harness below are
+    # different images. Never count a refused image as certified.
     run 'ChaCha20-Poly1305' 'rfc8439_vectors edge_lengths tamper_bits ct_trace_pairs' \
         ./test/blade/check_chacha20.sh --built build
     for field in $output; do
         case $field in
-            chacha20_*_verify_exit=8) printf '    %s (not certified)\n' "$field";;
-            chacha20_*_verify_exit=0) printf '    %s (certified)\n' "$field";;
+            chacha20_*_verify_exit=8) printf '    RFC vector harness: %s (not certified)\n' "$field";;
+            chacha20_*_verify_exit=0) printf '    RFC vector harness: %s (certified)\n' "$field";;
         esac
     done
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
