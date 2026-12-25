@@ -22,6 +22,7 @@ for mode in dev release; do
         grep -aqF $'\x48\xb8\xff\x5a\x33\x84\x07' "$d/test"
         grep -aqF $'\x0f\xb6\x81' "$d/test"
         grep -aqF $'\x81\xffrun' "$d/test"
+        grep -aqF $'\x40\x0f\x94\xc7\x8d\x4c\x39\x02' "$d/test"
         grep -aqF $'\x48\x0f\xa3\xfe' "$d/test"
         grep -aqF $'\x80\x3c\x08\x2e' "$d/test"
         grep -aqF $'\x6b\xc9\x79' "$d/test"
@@ -44,8 +45,8 @@ for mode in dev release; do
     done
     # Short scans, shift past width, wrapped index and prefix misses.
     # Radix ceiling, missing terminator and below-base table key.
-    # Guarded prefix misses and a wrapping u32 index.
-    for n in {15..26}; do
+    # Guarded prefix misses, wrapping index and unterminated sentinel.
+    for n in {15..27}; do
         args=()
         for ((i=0;i<n;i++)); do args+=(x); done
         status=0
