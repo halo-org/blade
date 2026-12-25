@@ -1,6 +1,6 @@
 (module Direct
   (export build-core)
-  (import Arena Lex Parse Fmt X64 Elf64 Mir Vcgen Solver Kernel)
+  (import Arena Lex Parse Fmt X64 Elf64 Mir Vcgen Kernel Cache)
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
   (meta checks
@@ -14,7 +14,7 @@
   (struct Fixup (layout 16 8)
     (atpc u64 0)
     (dest u64 8))
-  (struct Driver (layout 312 8)
+  (struct Driver (layout 328 8)
     (source (mut-slice u8) 0)
     (nodes (mut-slice Node) 16)
     (module-id (mut-slice u32) 32)
@@ -38,9 +38,10 @@
     (goals (mut-slice VC) 240)
     (cert (mut-slice u64) 256)
     (scratch (mut-slice u64) 272)
-    (saves u64 288)
-    (process-args bool 296)
-    (spills u64 304))
+    (memo (mut-slice CacheEntry) 288)
+    (saves u64 304)
+    (process-args bool 312)
+    (spills u64 320))
   (fn kind (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 32) (heap 0) (steps 64))
@@ -487,7 +488,7 @@
     "Core projects field extents, frame limits, literal arithmetic and guarded element accesses to short SSA blocks. Verification covers these obligations only.")
   (fn discharge (params (c (ref Driver)) (id u64) (end u64) (expected u64)) unit
     (uses linux (write c))
-    (bounds (stack 1240) (heap 0) (steps 281474976710656))
+    (bounds (stack 1464) (heap 0) (steps 281474976710656))
     (body
       (let code (window (field c proof-code) 0 end))
       (let goals (field c goals))
@@ -499,7 +500,8 @@
         (body
           (let cert (field c cert))
           (let scratch (field c scratch))
-          (let n (solve code goals (u32 i) cert scratch))
+          (let n
+            (cache-search (field c memo) (owner c id) code goals (u32 i) cert scratch))
           (when (or (== n 0) (> n (len cert)))
             (body
               (call die c id 6)))
@@ -509,7 +511,7 @@
       (return unit)))
   (fn prove-arithmetic (params (c (ref Driver)) (id u64) (op u8) (x u64) (y u64)) unit
     (uses linux (write c))
-    (bounds (stack 1368) (heap 0) (steps 562949953421312))
+    (bounds (stack 1592) (heap 0) (steps 562949953421312))
     (body
       (let code (field c proof-code))
       (put code 1 (Inst 23 0 0 0 0))
@@ -539,7 +541,7 @@
       (fast bool)
       (reading bool)) unit
     (uses linux (write c))
-    (bounds (stack 1488) (heap 0) (steps 562949953421312))
+    (bounds (stack 1712) (heap 0) (steps 562949953421312))
     (body
       (let o (field c out))
       (let start (field o used))
@@ -1149,7 +1151,7 @@
       (return true)))
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 191576) (heap 0) (steps 72057594037927936))
+    (bounds (stack 208024) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let o (field c out))
@@ -1587,7 +1589,7 @@
       (return (and (> (field slot pos) 0xffffffff) (< (field slot ty) 10)))))
   (fn arith (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 191624) (heap 0) (steps 72057594037927936))
+    (bounds (stack 208072) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (var a u64 (+ id 1))
@@ -1801,14 +1803,14 @@
       (return (cast-value o t))))
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 191488) (heap 0) (steps 72057594037927936))
+    (bounds (stack 207936) (heap 0) (steps 72057594037927936))
     (body
       (call convert c t (expression c id) id)
       (call byte (field c out) 0x50)
       (return unit)))
   (fn invoke (params (c (ref Driver)) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 191640) (heap 0) (steps 72057594037927936))
+    (bounds (stack 208088) (heap 0) (steps 72057594037927936))
     (body
       (let o (field c out))
       (let d (resolve c id))
@@ -1886,9 +1888,42 @@
       (call le o nr 4)
       (call le o 0x050f 2)
       (return unit)))
+  (meta linux-abi
+    "Only the seven declared Linux calls. Save arguments before touching syscall registers.")
+  (fn linux-call (params (c (ref Driver)) (id u64) (args u64) (nr u64)) unit
+    (uses (write c))
+    (bounds (stack 192) (heap 0) (steps 1048576))
+    (body
+      (let o (field c out))
+      (when
+        (not
+          (or
+            (or
+              (and (== args 1) (or (== nr 3) (== nr 231)))
+              (and (== args 2) (== nr 11)))
+            (or
+              (and (== args 3) (<= nr 1))
+              (or (and (== args 4) (== nr 257)) (and (== args 6) (== nr 9))))))
+        (body
+          (call die c id 44)))
+      (when (== args 6)
+        (body
+          (call le o 0x58415941 4)))
+      (when (>= args 4)
+        (body
+          (call le o 0x5a41 2)))
+      (when (>= args 3)
+        (body
+          (call byte o 0x5a)))
+      (when (>= args 2)
+        (body
+          (call byte o 0x5e)))
+      (call byte o 0x5f)
+      (call syscall o nr)
+      (return unit)))
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 191904) (heap 0) (steps 72057594037927936))
+    (bounds (stack 208416) (heap 0) (steps 72057594037927936))
     (body
       (let o (field c out))
       (let s (word c id))
@@ -1951,6 +1986,28 @@
               (call die c a 44)))
           (call le o 0x1ba 5)
           (return (pack c (elem ty)))))
+      (when (equal (word c (+ (owner c id) 1)) "Linux")
+        (body
+          (when (equal s "ptr")
+            (body
+              (call arity c id end 1)
+              (call unpack c (expression c a))
+              (return 5)))
+          (when (and (== (len s) 8) (equal (window s 0 7) "syscall"))
+            (body
+              (let args (- (u64 (at s 7)) 48))
+              (when (> args 6)
+                (body
+                  (call die c id 44)))
+              (call arity c id end (+ args 1))
+              (var x u64 b)
+              (for i 0 args
+                (invariant (<= i args))
+                (body
+                  (call argument c x 5)
+                  (set! x (next c x))))
+              (call linux-call c id args (number c a))
+              (return 5)))))
       (when (equal s "tag")
         (body
           (call arity c id end 2)
@@ -2107,7 +2164,7 @@
       (return unit)))
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 192080) (heap 0) (steps 72057594037927936))
+    (bounds (stack 208592) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let o (field c out))
@@ -2213,7 +2270,7 @@
       (return 0)))
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 191680) (heap 0) (steps 144115188075855872))
+    (bounds (stack 208128) (heap 0) (steps 144115188075855872))
     (body
       (when (and (field c release) (== (kind c a) TokName))
         (body
@@ -2337,9 +2394,12 @@
       (return (and (== i end) (== depth 0)))))
   (fn loop-helper (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 312) (heap 0) (steps 17592186044416))
+    (bounds (stack 328) (heap 0) (steps 17592186044416))
     (body
       (let name (word c id))
+      (when (equal (word c (+ (owner c id) 1)) "Linux")
+        (body
+          (return 0)))
       (when (or (equal name "argc") (equal name "openat"))
         (body
           (return 0)))
@@ -2778,7 +2838,7 @@
       (return done)))
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 192216) (heap 0) (steps 288230376151711744))
+    (bounds (stack 208728) (heap 0) (steps 288230376151711744))
     (body
       (let o (field c out))
       (let k (kind c id))
@@ -2986,7 +3046,7 @@
       (return unit)))
   (fn block (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 192272) (heap 0) (steps 288230376151711744))
+    (bounds (stack 208784) (heap 0) (steps 288230376151711744))
     (body
       (when (!= (kind c id) TokBody)
         (body
@@ -3003,7 +3063,7 @@
       (return unit)))
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 191808) (heap 0) (steps 576460752303423488))
+    (bounds (stack 208256) (heap 0) (steps 576460752303423488))
     (body
       (let o (field c out))
       (set! (field c top) 0)
@@ -3072,7 +3132,7 @@
       (return unit)))
   (fn assemble (params (c (ref Driver))) bool
     (uses (write c))
-    (bounds (stack 191944) (heap 0) (steps 1152921504606846976))
+    (bounds (stack 208392) (heap 0) (steps 1152921504606846976))
     (body
       (let o (field c out))
       (let root (field c entry))
@@ -3126,7 +3186,7 @@
       (return (not (field o error)))))
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 192800) (heap 16105472) (steps 1292533093055352512))
+    (bounds (stack 209472) (heap 49668096) (steps 1292533093055362025))
     (spec
       (requires (<= n 64) (== (field o used) 0))
       (ensures
@@ -3134,6 +3194,14 @@
           (!= result 0)
           (and (not (field o error)) (<= (field o used) (len (field o data)))))))
     (body
+      (let inspect
+        (and
+          (not (equal (argv 1) "--mode=dev"))
+          (not (equal (argv 1) "--mode=release"))))
+      (let cache (and (not inspect) (equal (argv 2) "--cache")))
+      (when (and cache (== n 3))
+        (body
+          (return 1)))
       (var state Driver)
       (let c (ref state))
       (set! (field c release) release)
@@ -3201,15 +3269,51 @@
           (not (equal (argv 1) "--mode=release")))
         (body
           (return (inspect-files c tokens))))
-      (for i 2 n
+      (var first u64 2)
+      (when cache
+        (body
+          (set! first 3)
+          (let rows (view-as CacheEntry (mmap 8192)))
+          (when (< (len rows) (- n first))
+            (body
+              (return 9)))
+          (set! (field c memo) (window rows 0 (- n first)))))
+      (for i first n
         (invariant (<= i n))
         (body
+          (let root (field c count))
+          (let start (field c size))
           (when (not (file c (argv i) tokens))
             (body
-              (return 3)))))
+              (return 3)))
+          (when cache
+            (body
+              (let row (ref (at (field c memo) (- i first))))
+              (set! (field row root) root)
+              (set! (field row path) (argv i))
+              (set!
+                (field row src)
+                (window (field c source) start (- (field c size) start)))))))
+      (when cache
+        (body
+          (when
+            (not
+              (cache-prepare
+                (field c memo)
+                (field c nodes)
+                (field c symbol)
+                (field c source) release
+                (mmap 33554432)))
+            (body
+              (return 8)))))
       (when (not (assemble c))
         (body
           (return 4)))
+      (when cache
+        (body
+          (when (not (cache-finish (field c memo)))
+            (body
+              (return 8)))))
       (return 0)))
   (meta inspection
     "Syntax and Core checking are not proof checking. Audit uses the full S1 grammar; nonlocal modules are reported as external trust dependencies.")

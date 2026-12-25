@@ -261,6 +261,27 @@ def extensions(vm, temp):
         (print ((lambda (op x) (op x)) car '(7)))
         (print ((lambda (n) (if (< n 5) 2 1)) 6))
     ''', b'3\n15\n#t\n#f\n5\n5\n7\n1\n')
+    # A guarded return can consume a computed unary argument directly,
+    # but the same expression must also honor a changed callee or body.
+    check('''
+        (define sum (lambda (x) (if (< x -1) x (+ 2 (sum (+ x -3))))))
+        (print (sum 5))
+        (define step (lambda (n) (if (< n 1) n
+          (begin (set! step (lambda (x) 99)) (+ 2 (step (- n 1)))))))
+        (print (step 1))
+        (define size (lambda (n) (if (< n 1) 10 (+ 1 (size (- n 1))))))
+        (print (size 2))
+        (define choose (lambda (x y) (begin (lambda () y) (gc)
+          (if (pair? x) 1 (if (null? y) 2 (if (number? y) y 3))))))
+        (print (choose nil 42)) (print (choose 1 nil)) (print (choose 1 #f))
+    ''', b'2\n101\n12\n42\n2\n3\n')
+    # Short names can begin at the very first payload byte. Test all
+    # padding widths, delimiter lookalikes and comments ending at EOF.
+    check('''
+        (print (read-all-from-bytes ";done"))
+        (print (read-all-from-bytes "a ab abc abcd abcde abcdef abcdefg abcdefgh abcdefghi;end"))
+        (print (eq? (read "a@~!") 'a@~!))
+    ''', b'()\n(a ab abc abcd abcde abcdef abcdefg abcdefgh abcdefghi)\n#t\n')
     check('''
         (define b (make-bytes 9))
         (print (store-le! b 1 -258 8))
@@ -298,6 +319,7 @@ def extensions(vm, temp):
     for program, message in [
         ("(assq 'a '(1))", 'wrong type'), ("(assq 'a 3)", 'wrong type'),
         ('(read-s1 1)', 'wrong type'), ('(nil 1)', 'wrong type'),
+        ('(define f (lambda (x y) (+ x (f (- x 1))))) (f 3 0)', 'wrong arity'),
         ('(define f (lambda (x y) (f x))) (f 1 2)', 'wrong arity'),
         ('(store-le! "x" 1 0 1)', 'out of bounds'), ('(store-le! "" -1 0 0)', 'out of bounds'),
         ('(store-le! (make-bytes 9) 0 1 9)', 'out of bounds'), ('(symbol-slot 1)', 'wrong type'),
