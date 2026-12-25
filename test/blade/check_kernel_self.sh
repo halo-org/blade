@@ -47,4 +47,16 @@ for mutation in stride range conjunction pivot suffix passes; do
         reject "$d/$mutation" "$kernel" "$expected"
     fi
 done
-printf 'source_mutants_rejected=6 linked_kernel_mutants_rejected=5\n'
+# Test every constant column across 8-, 16-, 32- and 64-bit operands.
+# Reading only bit zero makes the verifier accept a changed high bit.
+lanes() {
+    "$boot/blade_rel" --mode=release test/proof/mir.blade test/proof/vc.blade \
+        "$1" test/proof/lanes.blade -o "$d/lanes"
+}
+lanes "$kernel"
+"$d/lanes"
+"$d/replay" column <"$kernel" >"$d/column.blade"
+reject "$d/replay" "$d/column.blade" 9
+lanes "$d/column.blade"
+reject "$d/lanes" /dev/null 2
+printf 'bit_columns=120 source_mutants_rejected=7 linked_kernel_mutants_rejected=6\n'
