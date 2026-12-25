@@ -248,6 +248,22 @@ for mode in --mode=dev --mode=release; do
     expect 42 "$tmp/image"
 done
 
+# Decimal and hexadecimal digits share an overflow check. Leading hex
+# zeros do not consume significant digits.
+for n in 18446744073709551615 0x000fFffFfffFfffFfff 18446744073709551616 18446744073709551620 0x10000000000000000; do
+    cat >"$tmp/input" <<BLADE
+(module Number (export main) (import)
+  (fn main (params) u64 (bounds (stack 64) (steps 32))
+    (body (return $n))))
+BLADE
+    case $n in
+        18446744073709551615|0x000fFffFfffFfffFfff)
+            expect 0 "$compiler" build "$tmp/input" -o "$tmp/image"
+            expect 255 "$tmp/image" ;;
+        *) expect 14 "$compiler" build "$tmp/input" -o "$tmp/overflow" 2>"$tmp/log" ;;
+    esac
+done
+
 # Cross-target builds still use their own writers, not the x86 audit.
 expect 0 "$compiler" build --target=arm64 test/arm64/hello.blade -o "$tmp/arm"
 expect 0 "$compiler" build --target=wasm32 test/wasm32_native/fib.blade -o "$tmp/wasm"
