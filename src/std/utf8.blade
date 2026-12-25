@@ -1,0 +1,121 @@
+(module Utf8
+  (export Scalar decode-scalar count-scalars validate-utf8 InvalidCount)
+  (import)
+
+  (meta decoding
+    "RFC 3629 section 4. Width zero means invalid input or an offset past the last byte. U+0000 has width one. A BOM is an ordinary scalar.")
+
+  (struct Scalar (layout 8 4)
+    (value u32 0)
+    (width u32 4))
+
+  (meta limits
+    "The bounded scan accepts up to 2^32-1 bytes. It returns InvalidCount for malformed or larger inputs. Decoding at an offset has no length cap.")
+
+  (const InvalidCount u64 0xffffffffffffffff)
+
+  (meta tail
+    "The leading pair determines the scalar range. Fold the remaining one or two continuation bytes from left to right. The caller supplies at most one extra byte, so two frames suffice.")
+
+  (fn append-tail (params (extra u8) (s (slice u8)) (start u64) (prefix u32)) u32
+    (meta stack-fuel 2)
+    (uses (read s))
+    (bounds (stack 112) (heap 0) (steps 11264))
+    (proof
+      (decreases extra))
+
+    (body
+      (when (> extra 0)
+        (body
+          (set! prefix (append-tail (- extra 1) s start prefix))))
+      (let b (at s (+ start (u64 extra))))
+      (when (or (== prefix 0xffffffff) (!= (& b 0xc0) 0x80))
+        (body
+          (return 0xffffffff)))
+      (return (| (<< prefix 6) (& b 63)))))
+
+  (fn decode-scalar (params (s (slice u8)) (offset u64)) Scalar
+    (uses (read s))
+    (bounds (stack 224) (heap 0) (steps 11425))
+    (spec
+      (ensures
+        (== result (rfc3629.first-scalar s offset))
+        (<= result.width 4)
+        (<= result.value 0x10ffff)
+        (implies (== result.width 0) (== result.value 0))))
+
+    (body
+      (var invalid Scalar)
+      (when (>= offset (len s))
+        (body
+          (return invalid)))
+      (let lead (at s offset))
+      (when (< lead 0x80)
+        (body
+          (return (Scalar lead 1))))
+      (when (or (< lead 0xc2) (> lead 0xf4))
+        (body
+          (return invalid)))
+      (let width (+ 2 (+ (u64 (>= lead 0xe0)) (u64 (>= lead 0xf0)))))
+      (when (> width (- (len s) offset))
+        (body
+          (return invalid)))
+      (let second (at s (+ offset 1)))
+      (when (!= (& second 0xc0) 0x80)
+        (body
+          (return invalid)))
+      (when
+        (or (and (== lead 0xe0) (< second 0xa0)) (and (== lead 0xed) (> second 0x9f)))
+        (body
+          (return invalid)))
+      (when
+        (or (and (== lead 0xf0) (< second 0x90)) (and (== lead 0xf4) (> second 0x8f)))
+        (body
+          (return invalid)))
+      (let high (& (u32 lead) (>> (u32 127) width)))
+      (var value u32 (| (<< high 6) (& second 63)))
+      (when (> width 2)
+        (body
+          (set! value (append-tail (u8 (- width 3)) s (+ offset 2) value))
+          (when (== value 0xffffffff)
+            (body
+              (return invalid)))))
+      (return (Scalar value width))))
+
+  (fn count-scalars (params (s (slice u8))) u64
+    (uses (read s))
+    (bounds (stack 304) (heap 0) (steps 49258979917856))
+    (spec
+      (ensures
+        (== (== result InvalidCount) (or (> (len s) 0xffffffff) (not (rfc3629.utf8 s))))
+        (implies
+          (!= result InvalidCount)
+          (and (<= result (len s)) (== result (rfc3629.length s))))))
+
+    (body
+      (when (> (len s) 0xffffffff)
+        (body
+          (return InvalidCount)))
+      (var pos u64 0)
+      (for n 0 4294967296
+        (invariant (<= n pos) (<= pos (len s)) (scalar-prefix s pos n))
+        (body
+          (when (== pos (len s))
+            (body
+              (return n)))
+          (let width (field (decode-scalar s pos) width))
+          (when (== width 0)
+            (body
+              (return InvalidCount)))
+          (set! pos (+ pos width))))
+
+      (return InvalidCount)))
+
+  (fn validate-utf8 (params (s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 328) (heap 0) (steps 49258979917862))
+    (spec
+      (ensures (== result (and (<= (len s) 0xffffffff) (rfc3629.utf8 s)))))
+
+    (body
+      (return (!= (count-scalars s) InvalidCount)))))
