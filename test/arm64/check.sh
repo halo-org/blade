@@ -1,13 +1,14 @@
 #!/bin/sh
 set -eu
 case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=build/arm64
+bin=${1:-build}
+d=$bin/arm64
 mkdir -p "$d"
 compile() {
     name=$1 src=$2
-    ./build/blade0 build --target=arm64 "$src" -o "$d/$name.stage0"
-    ./build/blade_rel build --target=arm64 "$src" -o "$d/$name"
-    ./build/blade1 build --target=arm64 "$src" -o "$d/$name.dev"
+    "$bin/blade0" build --target=arm64 "$src" -o "$d/$name.stage0"
+    "$bin/blade_rel" build --target=arm64 "$src" -o "$d/$name"
+    "$bin/blade1" build --target=arm64 "$src" -o "$d/$name.dev"
     cmp "$d/$name" "$d/$name.dev"
     cmp "$d/$name" "$d/$name.stage0"
     test -x "$d/$name"
@@ -15,13 +16,13 @@ compile() {
 for name in hello fib sum forms; do
     compile "$name" "test/arm64/$name.blade"
 done
-./build/blade_rel --mode=release test/arm64/check.blade -o "$d/check"
+"$bin/blade_rel" --mode=release test/arm64/check.blade -o "$d/check"
 "$d/check" "$d/hello" "$d/fib" "$d/sum" "$d/forms"
 
 rejections=0
 reject() {
     status=0
-    ./build/blade_rel build --target=arm64 "$1" -o "$d/rejected" || status=$?
+    "$bin/blade_rel" build --target=arm64 "$1" -o "$d/rejected" || status=$?
     if [ "$status" -ne 7 ] || [ -e "$d/rejected" ]; then
         echo "unexpected backend status $status for $1" >&2
         exit 1
@@ -41,8 +42,8 @@ echo 'arm64: 4 ELF headers, 78 instructions, 70 payload bytes, 862 mutations, 20
 
 # The simulator consumes only the ELF. It translates the decoded instructions
 # to x86-64 register-file operations so the full inputs can run on every host.
-./build/blade_rel --mode=dev test/arm64/sim.blade -o "$d/sim"
-./build/blade_rel --mode=release test/arm64/corpus.blade test/arm64/*-input.blade \
+"$bin/blade_rel" --mode=dev test/arm64/sim.blade -o "$d/sim"
+"$bin/blade_rel" --mode=release test/arm64/corpus.blade test/arm64/*-input.blade \
     bench/blade/byte_scan.blade bench/blade/sexpr_parse.blade bench/blade/btree_ops.blade \
     bench/blade/sat_tiny.blade bench/blade/simd_dot.blade bench/blade/mini_compile.blade \
     bench/blade/lib/*.blade -o "$d/corpus"

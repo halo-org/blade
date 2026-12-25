@@ -98,10 +98,8 @@ for n in 1 20 55 56 63 64 65 131; do
     done
 done
 
-# Run the native verifier on every unmodified module. TVal currently treats
-# even public lengths and array addresses loaded from memory as secret. It
-# cannot certify the array loops. Do not remove CT metadata or count these
-# refusals as positive proofs. --require-ct makes this limitation fatal.
+# Verify every unmodified library image. Do not remove CT metadata or
+# count refusals as positive proofs. --require-ct makes refusal fatal.
 printf '%s\n' '(module Entry (export main) (import) (fn main (params) u64
   (bounds (stack 64) (steps 16)) (body (return 0))))' >"$d/entry.blade"
 certified=0
