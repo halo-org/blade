@@ -1,0 +1,295 @@
+(module ElfProfile
+  (export main)
+  (import)
+
+  (meta format
+    "Direct ELF64, BLADETV1. Offsets and sizes are file bytes. Code includes startup and the entry thunk. Function sizes include inline data. Stack bounds are declarations, not measured or verified peaks.")
+
+  (struct Row (layout 16 8)
+    (start u32 0)
+    (policy u16 4)
+    (cleanup u16 6)
+    (declared u64 8))
+
+  (struct Layout (layout 32 8)
+    (size u64 0)
+    (stub u64 8)
+    (entry u32 16)
+    (peak u64 24))
+
+  (const ElfPrefix
+    (array u64 12)
+    (items 0x10102464c457f 0 0x1003e0002 0x400078 64 0 0x38004000000000 1 0x500000001 0
+      0x400000 0x400000))
+
+  (fn fill (params (fd u64) (data (mut-slice u8))) bool
+    (uses linux (write data))
+    (bounds (stack 256) (steps 4194304))
+
+    (body
+      (var used u64 0)
+      (for i 0 65536
+        (body
+          (let n (read fd (window data used (- (len data) used))))
+          (when (<= n 0)
+            (body
+              (return false)))
+          (set! used (+ used (u64 n)))
+          (when (== used (len data))
+            (body
+              (return true)))))
+
+      (return false)))
+
+  (meta stream
+    "The call displacement at 128 locates the final thunk. Infer the row count from the load segment length, then check the footer and EOF. Reuse the row buffer to skip the function bodies.")
+
+  (fn load (params (fd u64) (image (ref Layout)) (rows (mut-slice Row))) u64
+    (uses linux (write image rows))
+    (bounds (stack 1024) (steps 536870912))
+
+    (body
+      (var h (array u64 17))
+      (when (not (fill fd (view-as u8 h)))
+        (body
+          (return 0)))
+      (for i 0 12
+        (body
+          (when (!= (at h i) (at ElfPrefix i))
+            (body
+              (return 0)))))
+
+      (let size (at h 12))
+      (when (or (> size 4194304) (!= size (at h 13)))
+        (body
+          (return 0)))
+      (when (or (!= (at h 14) 4096) (!= (at h 15) 0xe890909090e78949))
+        (body
+          (return 0)))
+      (let stub (+ 132 (u64 (u32 (at h 16)))))
+      (when (or (<= stub 168) (< size (+ stub 60)))
+        (body
+          (return 0)))
+      (let bytes (- size (+ stub 44)))
+      (when (or (> bytes 65536) (!= (% bytes 16) 0))
+        (body
+          (return 0)))
+      (let data (view-as u8 rows))
+      (var skip u64 (- stub 136))
+      (for i 0 64
+        (body
+          (when (> skip 0)
+            (body
+              (let n (select (> skip 65536) (u64 65536) skip))
+              (when (not (fill fd (window data 0 n)))
+                (body
+                  (return 0)))
+              (set! skip (- skip n))))))
+
+      (var thunk (array u32 7))
+      (when (not (fill fd (view-as u8 thunk)))
+        (body
+          (return 0)))
+      (when (or (!= (at thunk 0) 0x101bb) (!= (at thunk 1) 0x2bc4100))
+        (body
+          (return 0)))
+      (when (or (!= (at thunk 2) 0x41000000) (!= (at thunk 3) 0x101bd))
+        (body
+          (return 0)))
+      (when (or (!= (at thunk 4) 0x1be4100) (!= (at thunk 5) 0xe9000001))
+        (body
+          (return 0)))
+      (when (not (fill fd (window data 0 bytes)))
+        (body
+          (return 0)))
+      (var end (array u64 2))
+      (when (not (fill fd (view-as u8 end)))
+        (body
+          (return 0)))
+      (let count (/ bytes 16))
+      (when (or (!= (at end 0) count) (!= (at end 1) 0x3156544544414c42))
+        (body
+          (return 0)))
+      (when (!= (read fd h) 0)
+        (body
+          (return 0)))
+      (set! image.size size)
+      (set! image.stub stub)
+      (set! image.entry (u32 (+ (+ stub 28) (at thunk 6))))
+      (return count)))
+
+  (meta order
+    "The high word is the function size. Invert the ordinal for a stable tie break. A binary heap with at most 4096 keys has at most 12 edges on any path.")
+
+  (fn sift (params (keys (mut-slice u64)) (n u64) (p u64)) unit
+    (uses (write keys))
+    (bounds (stack 192) (steps 2048))
+
+    (body
+      (for level 0 12
+        (body
+          (var child u64 (+ (* p 2) 1))
+          (when (>= child n)
+            (body
+              (return unit)))
+          (let right (+ child 1))
+          (when (and (< right n) (> (at keys right) (at keys child)))
+            (body
+              (set! child right)))
+          (let key (at keys p))
+          (when (>= key (at keys child))
+            (body
+              (return unit)))
+          (put keys p (at keys child))
+          (put keys child key)
+          (set! p child)))
+
+      (return unit)))
+
+  (fn prepare (params (image (ref Layout)) (rows (slice Row)) (keys (mut-slice u64)))
+    bool
+    (uses (read rows) (write image keys))
+    (bounds (stack 512) (steps 16777216))
+
+    (body
+      (let first (field (at rows 0) start))
+      (when (and (!= first 168) (!= first 198))
+        (body
+          (return false)))
+      (var found bool false)
+      (var stop u64 image.stub)
+      (for j 0 4096
+        (body
+          (when (>= j (len rows))
+            (body
+              (return found)))
+          (let i (- (len rows) (+ j 1)))
+          (let r (ref (at rows i)))
+          (when (>= r.start stop)
+            (body
+              (return false)))
+          (when (and (> r.policy 4) (!= r.policy 8))
+            (body
+              (return false)))
+          (when (or (> r.cleanup 8200) (!= (& r.cleanup 7) 0))
+            (body
+              (return false)))
+          (when (and (== first 168) (!= r.cleanup 0))
+            (body
+              (return false)))
+          (when (> r.declared image.peak)
+            (body
+              (set! image.peak r.declared)))
+          (when (== r.start image.entry)
+            (body
+              (set! found (and (== r.cleanup 0) (== (& r.policy 7) 0)))))
+          (put keys i (| (<< (- stop r.start) 32) (- 4096 i)))
+          (call sift keys (len rows) i)
+          (set! stop r.start)))
+
+      (return found)))
+
+  (fn text (params (s (slice u8))) unit
+    (uses linux (read s))
+    (bounds (stack 96) (steps 64))
+
+    (body
+      (when (!= (write 1 s) (len s))
+        (body
+          (call exit-group 4)))
+      (return unit)))
+
+  (fn number (params (prefix (slice u8)) (value u64)) unit
+    (uses linux (read prefix))
+    (bounds (stack 256) (steps 3072))
+
+    (body
+      (var digits (array u8 20))
+      (call text prefix)
+      (for i 0 20
+        (body
+          (put digits (- 19 i) (+ 48 (% value 10)))
+          (set! value (/ value 10))
+          (when (== value 0)
+            (body
+              (call text (window digits (- 19 i) (+ i 1)))
+              (return unit)))))
+
+      (return unit)))
+
+  (fn report (params (image (ref Layout)) (rows (slice Row)) (limit u64)) u64
+    (uses linux (read rows) (write image))
+    (bounds (stack 33792) (steps 100663296))
+
+    (body
+      (var keys (array u64 4096))
+      (when (not (prepare image rows keys))
+        (body
+          (return 3)))
+      (let table (+ image.stub 28))
+      (call number "total_bytes=" image.size)
+      (call number " code_bytes=" (- table 120))
+      (call number " trailer_bytes=" (- image.size table))
+      (call number " fn_count=" (len rows))
+      (call number " function_bytes=" (- image.stub (field (at rows 0) start)))
+      (call number " max_declared_stack=" image.peak)
+      (call text "\nrank id start size declared_stack\n")
+      (for i 0 4096
+        (body
+          (when (or (>= i limit) (>= i (len rows)))
+            (body
+              (return 0)))
+          (let key (at keys 0))
+          (let id (- 4096 (& key 0xffffffff)))
+          (let r (ref (at rows id)))
+          (call number "" (+ i 1))
+          (call number " " (+ id 1))
+          (call number " " r.start)
+          (call number " " (>> key 32))
+          (call number " " r.declared)
+          (call text "\n")
+          (let n (- (len rows) (+ i 1)))
+          (put keys 0 (at keys n))
+          (call sift keys n 0)))
+
+      (return 0)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 100352) (heap 0) (steps 1073741824))
+    (spec
+      (requires (linux-process))
+      (ensures (implies (== result 0) (reported-largest-functions))))
+
+    (body
+      (var limit u64 20)
+      (when (!= (argc) 2)
+        (body
+          (when (!= (argc) 3)
+            (body
+              (return 1)))
+          (let arg (argv 2))
+          (when (!= (len arg) 5)
+            (body
+              (return 1)))
+          (for i 0 5
+            (body
+              (when (!= (at arg i) (at "--all" i))
+                (body
+                  (return 1)))))
+
+          (set! limit 4096)))
+      (let fd (openat 4294967196 (argv 1) 0 0))
+      (when (< fd 0)
+        (body
+          (return 2)))
+      (var image Layout)
+      (var rows (array Row 4096))
+      (let count (load (u64 fd) (ref image) rows))
+      (when (!= (close fd) 0)
+        (body
+          (return 2)))
+      (when (== count 0)
+        (body
+          (return 3)))
+      (return (report (ref image) (window rows 0 count) limit)))))
