@@ -120,6 +120,11 @@ def operand_cases(tmp, compiler):
         '(or (and false (== (at "a" 1) 0)) (not false))',
         '(and (or true (== (at "a" 1) 0)) (not (and true false)))',
         '(== (len buf) 4)', '(== (at buf 3) 65535)',
+        '(== (at buf x3) 65535)', '(== (at "abc" x2) 99)',
+        '(== (at (view-as u16 "abcd") x1) 25699)',
+        '(== (<< x1 63) 9223372036854775808)', '(== (>> a 7) a)',
+        '(== (>> (<< x1 32) 31) 2)', '(== (<< d 1) 65534)',
+        '(== (+ (u32 4294967295) 1) 0)',
         '(== (at (view-as u32 buf) 1) 4294901760)',
         '(== (at (view-as u64 buf) 0) 18446462598732840960)',
     ]
@@ -130,6 +135,8 @@ def operand_cases(tmp, compiler):
       (fn test (params {params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
         (body {copies} (var a i8 255) (var b i16 65535) (var c i32 4294967295)
               (var d u16 65535) (var buf (array u16 4)) (put buf 3 d)
+              (when true (body (var x1 u64 42) (when (!= x1 42) (body (return 88)))))
+              (when true (body (var other u64 2) (when (!= x1 1) (body (return 89)))))
               {checks} (return 0)))
       (fn main (params) u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
         (body (return (test {args})))))''')
@@ -140,7 +147,7 @@ def operand_cases(tmp, compiler):
         sizes.append(len(elf(out)))
         run(out)
     assert sizes[1] < sizes[0]
-    for expr in ('(/ (argc) 0)', '(>> (argc) 64)'):
+    for expr in ('(/ (argc) 0)', '(>> (argc) 64)', '(<< (u8 (argc)) 8)'):
         source.write_text(demo(expr))
         run(compiler, '--mode=release', source, '-o', out)
         run(out, expected=255)
@@ -170,10 +177,16 @@ def check_replay(tmp, compiler):
     sources = [mutated if p == direct else p for p in SOURCES]
     altered = tmp / 'altered'
     source = tmp / 'indexed.blade'
-    source.write_text(demo('(at "abc" 1)'))
-    for old, new in [('0xd139485a58c18948', '0xd139485a58c08948'),
-                     ('(branch o 0xe8) 153', '(branch o 0xe8) 154'),
-                     ('(call le o 0xc357 2)', '(call le o 0xc356 2)')]:
+    generic = demo('(at "abc" 1)')
+    byte = demo('(at "abc" i)').replace('(body ', '(body (let i 1) ')
+    wide = demo('(at (view-as u16 "abcd") i)').replace('(body ', '(body (let i 1) ')
+    for old, new, program in [
+            ('0xd139485a58c18948', '0xd139485a58c08948', generic),
+            ('(branch o 0xe8) 153', '(branch o 0xe8) 154', generic),
+            ('(call le o 0xc357 2)', '(call le o 0xc356 2)', generic),
+            ('(call le o 0x08483b48 4)', '(call le o 0x08483a48 4)', byte),
+            ('(call le o 0x830f08483b48 6)', '(call le o 0x830f08483a48 6)', wide)]:
+        source.write_text(program)
         assert text.count(old) == 1
         mutated.write_text(text.replace(old, new))
         run(compiler, '--mode=dev', *sources, '-o', altered)
