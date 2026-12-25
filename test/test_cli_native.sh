@@ -40,7 +40,11 @@ sources() {
         fi
     done
 }
-for tree in src bench/blade grammar/examples examples test; do sources "$tree"; done >"$tmp/paths"
+# Keep examples with their library imports. The benchmarks have their own
+# modules (including another Sha256), separate from the standard library.
+{ sources src; sources examples; } >"$tmp/native"
+{ sources bench/blade; sources grammar/examples; } >"$tmp/samples"
+{ cat "$tmp/native" "$tmp/samples"; sources test; } >"$tmp/paths"
 : >"$tmp/core"
 set --
 fixtures=0 vectors=0
@@ -69,17 +73,22 @@ while IFS= read -r file; do
 done <"$tmp/paths"
 [ "$#" -ge 58 ]; [ "$fixtures" -ge 39 ]; [ "$vectors" -eq 5 ]
 batch() {
-    sub=$1; shift
+    compiler=$1 sub=$2
+    set --
     while IFS= read -r file; do
         set -- "$@" "$file"
-        if [ "$#" = 60 ]; then "$blade" "$sub" "$@"; set --; fi
-    done <"$tmp/core"
-    if [ "$#" -gt 0 ]; then "$blade" "$sub" "$@"; fi
+        if [ "$#" = 60 ]; then "$compiler" "$sub" "$@"; set --; fi
+    done
+    if [ "$#" -gt 0 ]; then "$compiler" "$sub" "$@"; fi
 }
-batch check
-batch core
-"$blade" audit "$@" >"$tmp/all"
-"$D/blade1" audit "$@" >"$tmp/dev"
+batch "$blade" check <"$tmp/core"
+batch "$blade" core <"$tmp/core"
+audit() {
+    batch "$1" audit <"$tmp/native"
+    batch "$1" audit <"$tmp/samples"
+}
+audit "$blade" >"$tmp/all"
+audit "$D/blade1" >"$tmp/dev"
 cmp "$tmp/all" "$tmp/dev"
 [ "$(grep -c '^module ' "$tmp/all")" = "$#" ]
 [ "$(grep -c '^trust ' "$tmp/all")" = "$#" ]
