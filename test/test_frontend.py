@@ -34,6 +34,8 @@ def name(s):
 
 def ctype(t):
     if isinstance(t,str):
+        if t=='unit':
+            return 'void'
         if t=='linux':
             return 'u64'
         return t if t in ('u8','u32','u64','bool') else name(t)
@@ -49,6 +51,8 @@ def expr(x, refs):
             return '((Slice_u8){(u8*)'+x+',sizeof('+x+')-1})'
         if x[0].isdigit():
             return x+'ULL'
+        if x=='unit':
+            return '((void)0)'
         if x in ('true','false'):
             return x
         return name(x)
@@ -72,6 +76,7 @@ def expr(x, refs):
 
 def block(form,refs):
     assert form[0]=='body'
+    refs=list(refs)
     out=['{']
     def e(x):
         return expr(x,refs)
@@ -84,6 +89,10 @@ def block(form,refs):
             line=f'{ctype(t)} {name(n)}={init};'
         elif op=='let':
             line=f'__auto_type {name(a[0])}={e(a[1])};'
+            if isinstance(a[1],list) and a[1][0]=='ref':
+                refs.append(a[0])
+        elif op=='call':
+            line=e(a)+';'
         elif op=='put':
             line=f'AT({e(a[0])},{e(a[1])})={e(a[2])};'
         elif op=='set!':
