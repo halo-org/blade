@@ -189,9 +189,11 @@
     "BIF1: mode, arity, ordered dependency digests, framed contract tree, SHA-256. BPROOF01: source SHA-256, BIF1 digest, counted little-endian u64 certificates, SHA-256.")
 
   (meta policy
-    "Hash every header including private uses/trust, axioms, proofs, specs and layouts. Only bodies are implementation details. Bump BIF version when changing proof policy.")
+    "Hash all headers and single-return bodies. Direct.check-call may specialize these into callers' verification conditions. Only opaque bodies stay private. Accept sealed policy 1 only as a stale pair.")
 
-  (const InterfaceMagic (slice u8) "BIF1/Core-Kernel-1")
+  (const InterfaceMagic (slice u8) "BIF1/Core-Kernel-2")
+
+  (const PreviousMagic (slice u8) "BIF1/Core-Kernel-1")
 
   (const ProofMagic (slice u8) "BPROOF01")
 
@@ -338,7 +340,8 @@
           (let prior (window tmp 0 n))
           (when (not (same-bytes api prior))
             (body
-              (when (not (sealed prior InterfaceMagic))
+              (when
+                (not (or (sealed prior InterfaceMagic) (sealed prior PreviousMagic)))
                 (body
                   (return false)))))
           (call copy-in old 0 (trailer prior))))
@@ -346,7 +349,7 @@
       (when (or (== n 0) (== m 0))
         (body
           (return (== n m))))
-      (when (or (< m 104) (> m (len tmp)))
+      (when (or (or (< m 104) (> m (len tmp))) (!= (% m 8) 0))
         (body
           (return false)))
       (let prior (window tmp 0 m))
@@ -369,6 +372,21 @@
   (meta framing
     "Each interface token has kind:u8 size:u32 span:u32 and the raw atom. Subtree spans use relative counts; module/function spans are implicit to exclude body sizes.")
 
+  (const ReturnKind u32 50)
+
+  (fn opaque-body (params (nodes (slice Node)) (id u64)) bool
+    (uses (read nodes))
+    (bounds (stack 72) (steps 128))
+
+    (body
+      (let end (field (at nodes id) end))
+      (let r (+ id 1))
+      (when (>= r end)
+        (body
+          (return true)))
+      (let first (at nodes r))
+      (return (or (!= (field first kind) ReturnKind) (!= (field first end) end)))))
+
   (fn headers
     (params
       (dst (mut-slice u8))
@@ -388,7 +406,7 @@
         (body
           (let node (at nodes i))
           (let k (field node kind))
-          (if (== k TokBody)
+          (if (and (== k TokBody) (opaque-body nodes i))
             (body
               (set! i (field node end)))
             (body
@@ -416,7 +434,7 @@
       (nodes (slice Node))
       (symbols (slice u32))
       (root u64)
-      (release bool)) u64
+      (mode u8)) u64
     (uses (read rows nodes symbols) (write dst))
     (bounds (stack 248) (steps 42949672960))
 
@@ -428,7 +446,7 @@
         (body
           (return 0)))
       (let n (copy-in dst 0 InterfaceMagic))
-      (put dst n (u8 release))
+      (put dst n mode)
       (put dst (+ n 1) (- end start))
       (var p u64 (+ n 2))
       (var seen u64 0)
@@ -458,6 +476,60 @@
               (return 0)))))
       (return p)))
 
+  (meta profile
+    "Mirror Direct.select-profile. Trace and audited builds never tune. In raw Release, an unrelated function with stack fuel disables tuning for the entire image, including proof-producing intrinsic guards.")
+
+  (const MetaKind u32 39)
+
+  (fn profile (params (nodes (slice Node)) (source (slice u8)) (end u64) (release bool))
+    u8
+    (uses linux (read nodes source))
+    (bounds (stack 248) (steps 42949672960))
+
+    (body
+      (when (not release)
+        (body
+          (return 0)))
+      (when (same-bytes (argv 1) "--mode=trace")
+        (body
+          (return 2)))
+      (when (same-bytes (argv 1) "build")
+        (body
+          (return 3)))
+      (var loop bool false)
+      (var intrinsic bool false)
+      (for i 1 end
+        (invariant (<= i end))
+        (body
+          (let k (field (at nodes i) kind))
+          (when (or (== k TokFor) (== k TokWhile))
+            (body
+              (set! loop true)))
+          (when (== k TokFn)
+            (body
+              (let ret (field (at nodes (+ i 2)) end))
+              (let m (field (at nodes ret) end))
+              (when (== (field (at nodes m) kind) MetaKind)
+                (body
+                  (for j (+ m 1) (field (at nodes m) end)
+                    (invariant (<= j end))
+                    (body
+                      (let item (at nodes j))
+                      (let text (window source (field item start) (field item size)))
+                      (when (and (== j (+ m 1)) (same-bytes text "stack-fuel"))
+                        (body
+                          (return 1)))
+                      (when (same-bytes text "intrinsic")
+                        (body
+                          (set! intrinsic true)))))))))))
+      (when intrinsic
+        (body
+          (return 5)))
+      (when loop
+        (body
+          (return 4)))
+      (return 1)))
+
   (meta capacity
     "One 16 MiB file scratch, plus a 16 MiB arena: 2 MiB text + (9 header + 40 proof) bytes/node x 262144 + at most 64 x (64 dependency hashes + 160 header bytes).")
 
@@ -470,7 +542,7 @@
       (release bool)
       (memory (mut-slice u8))) bool
     (uses linux (read nodes symbols source) (write rows memory))
-    (bounds (stack 4936) (steps 281474976710656))
+    (bounds (stack 4952) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
@@ -483,6 +555,11 @@
       (when (!= (len memory) 33554432)
         (body
           (return false)))
+      (when (== (len rows) 0)
+        (body
+          (return true)))
+      (let last (field (at rows (- (len rows) 1)) root))
+      (let mode (profile nodes source (field (at nodes last) end) release))
       (let tmp (window memory 0 16777216))
       (var pos u64 16777216)
       (var ready u64 0)
@@ -498,7 +575,7 @@
                 (body
                   (let root (field row root))
                   (let dst (window memory pos (- (len memory) pos)))
-                  (let p (dependencies dst rows nodes symbols root release))
+                  (let p (dependencies dst rows nodes symbols root mode))
                   (when (== p 0)
                     (body
                       (return false)))
