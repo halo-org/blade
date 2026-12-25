@@ -1374,6 +1374,95 @@
           (set! (field c spills) (| (field c spills) (<< 1 r)))))
       (return unit)))
 
+  (meta live-homes
+    "The planner gives each volatile home one symbol for the entire function. At a call include the enclosing expression and each enclosing body's suffix. Skip mutually exclusive sibling bodies. For a loop also include all references to homes defined before the loop and its implicit iterator. New locals are initialized again on each iteration.")
+
+  (fn volatile-bit (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 56) (heap 0) (steps 256))
+
+    (body
+      (let r (at (field c pc) (at (field c symbol) id)))
+      (when (or (< r 0x40000008) (> r 0x4000000b))
+        (body
+          (return 0)))
+      (return (<< (u64 1) (& r 15)))))
+
+  (fn referenced (params (c (ref Driver)) (lo u64) (hi u64)) u64
+    (uses (read c))
+    (bounds (stack 128) (heap 0) (steps 1048576))
+
+    (body
+      (var result u64 0)
+      (for i lo hi
+        (invariant (<= i hi))
+        (body
+          (when (== (kind c i) TokName)
+            (body
+              (set! result (| result (volatile-bit c i)))))))
+      (return result)))
+
+  (fn call-spills (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 280) (heap 0) (steps 34359738368))
+
+    (body
+      (let all (field c spills))
+      (when (== all 0)
+        (body
+          (return 0)))
+      (let d (field c current))
+      (when (or (< id d) (or (>= id (next c d)) (> (- (next c d) d) 768)))
+        (body
+          (return all)))
+      (var scope u64 (last-child c d))
+      (var defined u64 0)
+      (var param u64 (+ d 3))
+      (while (< param (next c (+ d 2)))
+        (decreases (- (next c (+ d 2)) param))
+        (body
+          (set! defined (| defined (volatile-bit c param)))
+          (set! param (next c param))))
+      (var live u64 0)
+      (while (< scope id)
+        (decreases (- id scope))
+        (body
+          (var stmt u64 (+ scope 1))
+          (while (<= (next c stmt) id)
+            (decreases (- id stmt))
+            (body
+              (when (or (== (kind c stmt) 38) (== (kind c stmt) 60))
+                (body
+                  (set! defined (| defined (volatile-bit c (+ stmt 1))))))
+              (set! stmt (next c stmt))))
+          (let end (next c stmt))
+          (let k (kind c stmt))
+          (set! live (| live (referenced c end (next c scope))))
+          (when (or (== k TokFor) (== k TokWhile))
+            (body
+              (when (== k TokFor)
+                (body
+                  (let iter (volatile-bit c (+ stmt 1)))
+                  (set! live (| live iter))
+                  (set! defined (| defined iter))))
+              (set! live (| live (& defined (referenced c stmt end))))))
+          (when (== (& live all) all)
+            (body
+              (return all)))
+          (when (or (== stmt id) (and (== k 38) (== (+ stmt 2) id)))
+            (body
+              (return (& live all))))
+          (var child u64 (+ stmt 1))
+          (while (and (< child end) (<= (next c child) id))
+            (decreases (- end child))
+            (body
+              (set! child (next c child))))
+          (when (or (>= child end) (!= (kind c child) TokBody))
+            (body
+              (return (& all (| live (referenced c stmt end))))))
+          (set! scope child)))
+      (return all)))
+
   (fn home (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
     (bounds (stack 160) (heap 0) (steps 268435456))
@@ -3616,7 +3705,7 @@
               (when (!= result 0)
                 (body
                   (return result)))))
-          (var mask u64 (field c spills))
+          (var mask u64 (call-spills c id))
           (when
             (and
               (!= mask 0)
@@ -4599,7 +4688,7 @@
           (return unit)))
       (when (== k 23)
         (body
-          (let mask (field c spills))
+          (let mask (call-spills c id))
           (when (!= mask 0)
             (body
               (call preserve o mask false)))
