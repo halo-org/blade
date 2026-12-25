@@ -162,14 +162,41 @@ ln -s "$work/orig/leaf.blade.bproof" "$proof"
 reject 8
 rm "$proof"
 cp "$work/orig/leaf.blade.bproof" "$proof"
+# BPROOF02 stores this four-word certificate in six bytes. Re-encode
+# the same words at full width, then corrupt a high byte of the rule.
+seal_proof() {
+    { cat "$work/prefix"; "$work/digest" <"$work/prefix"; } >"$proof"
+}
+[ "$(wc -c <"$proof")" -eq 110 ]
+{
+    part "$proof" 0 72
+    printf '\004\200'
+    for pos in 74 75 76 77; do
+        part "$proof" "$pos" 1
+        printf '\000\000\000\000\000\000\000'
+    done
+} >"$work/prefix"
+seal_proof
+cached
+counts 0 4
+same "$work/plain" "$out"
+printf '\001' | dd of="$work/prefix" bs=1 seek=81 conv=notrunc status=none
+seal_proof
+reject 6
+cp "$work/orig/leaf.blade.bproof" "$proof"
+# A re-sealed short record must not read into the trailer or next module.
+part "$proof" 0 76 >"$work/prefix"
+seal_proof
+reject 6
+cp "$work/orig/leaf.blade.bproof" "$proof"
 # Keep every key and checksum valid, change only the kernel rule in record one.
 prefix "$proof" >"$work/prefix"
-printf '\377' | dd of="$work/prefix" bs=1 seek=80 conv=notrunc status=none
-{ cat "$work/prefix"; "$work/digest" <"$work/prefix"; } >"$proof"
+printf '\377' | dd of="$work/prefix" bs=1 seek=74 conv=notrunc status=none
+seal_proof
 reject 6
 cp "$work/orig/leaf.blade.bproof" "$proof"
 { prefix "$proof"; printf 'trailing'; } >"$work/prefix"
-{ cat "$work/prefix"; "$work/digest" <"$work/prefix"; } >"$proof"
+seal_proof
 reject 8
 cp "$work/orig/leaf.blade.bproof" "$proof"
 leaf_body 0 '(/ 3 0)'
@@ -252,7 +279,7 @@ while [ "$i" -lt 48 ]; do
 done
 # Multiple statements keep an implementation detail out of caller VCs.
 private_edit() {
-    printf '(module M0 (export g0) (import) (fn g0 (params) u64 (bounds (stack 256) (steps 256)) (body (let x %s) (return x))))\n' "$2" >"$1"
+    printf '(module M0 (export g0) (import) (fn g0 (params) u64 (bounds (stack 256) (steps %s)) (body (let x %s) (return x))))\n' "${3:-256}" "$2" >"$1"
 }
 time_build() {
     phase=$1 misses=$2 hits=$3 result=$4
@@ -282,13 +309,15 @@ while [ "$r" -lt "$rounds" ]; do
     private_edit "$1" 2
     time_build edited 1 47 49 "$@"
     same "$work/opaque" "$1.biface"
+    private_edit "$1" 2 257
+    time_build interface 48 0 49 "$@"
     r=$((r+1))
 done
 printf 'cache_checks=%d cache_controls=%d\n' "$checks" "$controls"
 if [ "$rounds" -eq 1 ]; then exit 0; fi
 median() { sort -n "$work/$1.us" | sed -n '11p'; }
-awk -v plain="$(median plain)" -v cold="$(median cold)" -v hot="$(median hot)" -v edit="$(median edited)" '
+awk -v plain="$(median plain)" -v cold="$(median cold)" -v hot="$(median hot)" -v edit="$(median edited)" -v api="$(median interface)" '
     BEGIN {
-        printf "48 modules, median of 21: uncached %.3f ms, cold %.3f ms, hot %.3f ms, one edit %.3f ms (%.3fx cold/hot)\n", \
-            plain/1000, cold/1000, hot/1000, edit/1000, cold/hot
+        printf "48 modules, median of 21: uncached %.3f ms, cold %.3f ms, hot %.3f ms, one body edit %.3f ms, one interface edit %.3f ms (%.3fx cold/hot)\n", \
+            plain/1000, cold/1000, hot/1000, edit/1000, api/1000, cold/hot
     }'

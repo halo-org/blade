@@ -200,16 +200,14 @@
       (return unit)))
 
   (meta format
-    "BIF1: mode, arity, ordered dependency digests, framed contract tree, SHA-256. BPROOF01: source SHA-256, BIF1 digest, counted little-endian u64 certificates, SHA-256.")
+    "BIF1: mode, arity, ordered dependency digests, framed contract tree, SHA-256. BPROOF02: source SHA-256, BIF1 digest, counted certificates, SHA-256.")
 
   (meta policy
-    "Hash all headers and single-return bodies. Direct.check-call may specialize these into callers' verification conditions. Only opaque bodies stay private. Accept sealed policy 1 only as a stale pair.")
+    "Hash all headers and single-return bodies. Direct.check-call may specialize these into callers' verification conditions. Only opaque bodies stay private. Sealed policy 1 and 2 pairs are stale, never hits.")
 
-  (const InterfaceMagic (slice u8) "BIF1/Core-Kernel-2")
+  (const InterfaceMagic (slice u8) "BIF1/Core-Kernel-3")
 
-  (const PreviousMagic (slice u8) "BIF1/Core-Kernel-1")
-
-  (const ProofMagic (slice u8) "BPROOF01")
+  (const ProofMagic (slice u8) "BPROOF02")
 
   (const ApiSuffix (slice u8) ".biface")
 
@@ -222,7 +220,8 @@
     (iface (mut-slice u8) 40)
     (records (mut-slice u8) 56)
     (index u64 72)
-    (hit bool 80))
+    (hit bool 80)
+    (same-api bool 81))
 
   (fn same-bytes (params (a (slice u8)) (b (slice u8))) bool
     (uses (read a b))
@@ -334,60 +333,74 @@
           (return error)))
       (return used)))
 
-  (fn lookup (params (row (ref CacheEntry)) (tmp (mut-slice u8))) bool
+  (meta scratch
+    "Read each sidecar at the start of the unallocated arena. A hit retains the proof in place. Even a stale pair larger than the current module budget must pass seal and binding checks.")
+
+  (fn lookup (params (row (ref CacheEntry)) (tmp (mut-slice u8)) (cap u64)) bool
     (uses linux (write row tmp))
-    (bounds (stack 4728) (steps 103079215104))
+    (bounds (stack 4736) (steps 103079215104))
 
     (body
-      (let path (field row path))
-      (let api (field row iface))
-      (let proof (field row records))
-      (call copy-in proof 0 ProofMagic)
-      (call sha256 (field row src) (window proof 8 32))
-      (call copy-in proof 40 (trailer api))
-      (set! (field row index) 72)
-      (set! (field row hit) false)
-      (let n (transfer path ApiSuffix tmp false))
+      (let n (transfer row.path ApiSuffix tmp false))
       (when (> n (len tmp))
         (body
           (return false)))
       (var old (array u8 32))
+      (var magic (slice u8) ProofMagic)
+      (var alignment u64 2)
+      (set! row.same-api false)
       (when (!= n 0)
         (body
           (let prior (window tmp 0 n))
-          (when (not (same-bytes api prior))
+          (set! row.same-api (same-bytes row.iface prior))
+          (when (and (not row.same-api) (not (sealed prior InterfaceMagic)))
             (body
               (when
-                (not (or (sealed prior InterfaceMagic) (sealed prior PreviousMagic)))
+                (not
+                  (or
+                    (sealed prior "BIF1/Core-Kernel-2")
+                    (sealed prior "BIF1/Core-Kernel-1")))
                 (body
-                  (return false)))))
+                  (return false)))
+              (set! magic "BPROOF01")
+              (set! alignment 8)))
           (call copy-in old 0 (trailer prior))))
-      (let m (transfer path ProofSuffix tmp false))
-      (when (or (== n 0) (== m 0))
-        (body
-          (return (== n m))))
-      (when (or (or (< m 104) (> m (len tmp))) (!= (% m 8) 0))
+      (let m (transfer row.path ProofSuffix tmp false))
+      (when (or (> m (len tmp)) (!= (== n 0) (== m 0)))
         (body
           (return false)))
-      (let prior (window tmp 0 m))
-      (when (not (same-bytes old (window prior 40 32)))
+      (var key (array u8 32))
+      (call sha256 row.src key)
+      (set! row.index 72)
+      (set! row.hit false)
+      (when (!= m 0)
         (body
-          (return false)))
-      (when (not (sealed prior ProofMagic))
-        (body
-          (return false)))
-      (when (same-bytes (window proof 0 72) (window prior 0 72))
-        (body
-          (when (> m (len proof))
+          (when (or (< m 104) (!= (% m alignment) 0))
             (body
               (return false)))
-          (call copy-in proof 72 (window prior 72 (- m 72)))
-          (set! (field row records) (window proof 0 m))
-          (set! (field row hit) true)))
+          (let prior (window tmp 0 m))
+          (when (not (same-bytes old (window prior 40 32)))
+            (body
+              (return false)))
+          (when (not (sealed prior magic))
+            (body
+              (return false)))
+          (when (and row.same-api (same-bytes key (window prior 8 32)))
+            (body
+              (when (> m cap)
+                (body
+                  (return false)))
+              (set! row.records prior)
+              (set! row.hit true)
+              (return true)))))
+      (call copy-in tmp 0 ProofMagic)
+      (call copy-in tmp 8 key)
+      (call copy-in tmp 40 (trailer row.iface))
+      (set! row.records (window tmp 0 cap))
       (return true)))
 
   (meta framing
-    "Each interface token has kind:u8 size:u32 span:u32 and the raw atom. Subtree spans use relative counts; module/function spans are implicit to exclude body sizes.")
+    "Each token stores kind:u8, size and relative subtree span, then raw bytes. Bit 7 of kind selects two u32 fields instead of two bytes. Module and function spans are implicit to exclude body sizes.")
 
   (const ReturnKind u32 50)
 
@@ -428,15 +441,23 @@
               (set! i (field node end)))
             (body
               (let n (field node size))
-              (put dst p k)
-              (let header (view-as u32 (window dst (+ p 1) 8)))
-              (put header 0 n)
               (var span u64 0)
               (when (and (!= k TokFn) (!= k TokModule))
                 (body
                   (set! span (- (field node end) i))))
-              (put header 1 span)
-              (set! p (copy-in dst (+ p 9) (window source (field node start) n)))
+              (if (and (<= n 255) (<= span 255))
+                (body
+                  (put dst p k)
+                  (put dst (+ p 1) n)
+                  (put dst (+ p 2) span)
+                  (set! p (+ p 3)))
+                (body
+                  (put dst p (| k 128))
+                  (let header (view-as u32 (window dst (+ p 1) 8)))
+                  (put header 0 n)
+                  (put header 1 span)
+                  (set! p (+ p 9))))
+              (set! p (copy-in dst p (window source (field node start) n)))
               (set! i (+ i 1))))))
 
       (call sha256 (window dst 0 p) (window dst p 32))
@@ -552,7 +573,7 @@
       (return 1)))
 
   (meta capacity
-    "One 16 MiB file scratch, plus a 16 MiB arena: 2 MiB text + (9 header + 40 proof) bytes/node x 262144 + at most 64 x (64 dependency hashes + 160 header bytes).")
+    "The first 16 MiB holds at most 2 MiB text + 262144 nodes x (9 header + 40 proof) bytes + 64 modules x (64 dependency hashes + 160 header bytes). Another 16 MiB guarantees a full read window at every cursor.")
 
   (fn cache-prepare
     (params
@@ -563,7 +584,7 @@
       (release bool)
       (memory (mut-slice u8))) bool
     (uses linux (read nodes symbols source) (write rows memory))
-    (bounds (stack 4952) (steps 281474976710656))
+    (bounds (stack 4936) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
@@ -581,8 +602,7 @@
           (return true)))
       (let last (field (at rows (- (len rows) 1)) root))
       (let mode (profile nodes source (field (at nodes last) end) release))
-      (let tmp (window memory 0 16777216))
-      (var pos u64 16777216)
+      (var pos u64 0)
       (var ready u64 0)
       (while (< ready (len rows))
         (decreases (- (len rows) ready))
@@ -592,9 +612,9 @@
             (invariant (<= i (len rows)))
             (body
               (let row (ref (at rows i)))
-              (when (== (len (field row iface)) 0)
+              (when (== (len row.iface) 0)
                 (body
-                  (let root (field row root))
+                  (let root row.root)
                   (let dst (window memory pos (- (len memory) pos)))
                   (let p (dependencies dst rows nodes symbols root mode))
                   (when (== p 0)
@@ -604,15 +624,14 @@
                     (body
                       (let n (headers dst p nodes source root))
                       (let cap (+ 104 (* 40 (- (field (at nodes root) end) root))))
-                      (set! (field row iface) (window dst 0 n))
-                      (set! (field row records) (window dst n cap))
-                      (set! pos (+ pos (+ n cap)))
-                      (when (not (lookup row tmp))
+                      (set! row.iface (window dst 0 n))
+                      (when (not (lookup row (window dst n 16777216) cap))
                         (body
                           (call write 2 "Invalid cache pair: ")
-                          (call write 2 (field row path))
+                          (call write 2 row.path)
                           (call write 2 "\n")
                           (return false)))
+                      (set! pos (+ pos (+ n (len row.records))))
                       (set! ready (+ ready 1))))))))
 
           (when (== before ready)
@@ -621,6 +640,66 @@
               (return false)))))
 
       (return true)))
+
+  (meta certificates
+    "A little-endian u16 counts words. Bit 15 selects u64 words when any word exceeds 255. The solver emits at most 4096 words per certificate.")
+
+  (fn word-tag (params (cert (slice u64)) (n u32)) u32
+    (uses (read cert))
+    (bounds (stack 48) (steps 1048576))
+
+    (body
+      (when (or (> n (len cert)) (> n 4096))
+        (body
+          (return 0)))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (when (> (at cert i) 255)
+            (body
+              (return (| n 32768))))))
+
+      (return n)))
+
+  (fn record (params (row (ref CacheEntry)) (cert (mut-slice u64)) (n u32) (wide bool))
+    u32
+    (uses (write row cert))
+    (bounds (stack 152) (steps 1048576))
+
+    (body
+      (let buf row.records)
+      (let p (+ row.index 2))
+      (var size u64 n)
+      (when wide
+        (body
+          (set! size (* 8 n))))
+      (when (> (+ p size) (- (len buf) 32))
+        (body
+          (return 0)))
+      (let bytes (window buf p size))
+      (let words (view-as u64 bytes))
+      (for j 0 n
+        (invariant (<= j n))
+        (body
+          (if row.hit
+            (body
+              (if wide
+                (body
+                  (put cert j (at words j)))
+                (body
+                  (put cert j (at bytes j)))))
+            (body
+              (if wide
+                (body
+                  (put words j (at cert j)))
+                (body
+                  (put bytes j (at cert j))))))))
+
+      (set! row.index (+ p size))
+      (return n)))
+
+  (meta search
+    "Rows follow parse order, so their root offsets increase even when imports point forward. Find the owning module by binary search for each VC.")
 
   (meta replay
     "Certificate records are untrusted hints. Direct.discharge must regenerate VCs and replay the returned words through Kernel.verify even on a hit.")
@@ -650,42 +729,37 @@
       (when (== (len rows) 0)
         (body
           (return (solve code goals id cert scratch))))
-      (for i 0 (len rows)
-        (invariant (<= i (len rows)))
+      (var lo u64 0)
+      (var hi u64 (len rows))
+      (while (< lo hi)
+        (decreases (- hi lo))
         (body
+          (let i (>> (+ lo hi) 1))
           (let row (ref (at rows i)))
-          (when (== (field row root) root)
+          (let key row.root)
+          (when (== key root)
             (body
-              (let p (field row index))
-              (let buf (field row records))
+              (let p row.index)
+              (let buf row.records)
               (let end (- (len buf) 32))
-              (when (> (+ p 8) end)
+              (when (> (+ p 2) end)
                 (body
                   (return 0)))
-              (let words (view-as u64 (window buf p (- end p))))
-              (var n u64 0)
-              (if (field row hit)
+              (let tag (view-as u16 (window buf p 2)))
+              (when (not row.hit)
                 (body
-                  (set! n (at words 0)))
-                (body
-                  (set! n (solve code goals id cert scratch))))
-              (when (or (or (== n 0) (> n (len cert))) (>= n (len words)))
+                  (put tag 0 (word-tag cert (solve code goals id cert scratch)))))
+              (let n (& (u32 (at tag 0)) 32767))
+              (let wide (>= (at tag 0) 32768))
+              (when (or (or (== n 0) (> n (len cert))) (> n 4096))
                 (body
                   (return 0)))
-              (if (field row hit)
-                (body
-                  (for j 0 n
-                    (invariant (<= j n))
-                    (body
-                      (put cert j (at words (+ j 1))))))
-                (body
-                  (put words 0 n)
-                  (for j 0 n
-                    (invariant (<= j n))
-                    (body
-                      (put words (+ j 1) (at cert j))))))
-              (set! (field row index) (+ p (* 8 (+ n 1))))
-              (return (u32 n))))))
+              (return (record row cert n wide))))
+          (if (< key root)
+            (body
+              (set! lo (+ i 1)))
+            (body
+              (set! hi i)))))
 
       (return 0)))
 
@@ -701,10 +775,7 @@
         (invariant (<= i (len rows)))
         (body
           (let row (ref (at rows i)))
-          (when
-            (and
-              (field row hit)
-              (!= (+ (field row index) 32) (len (field row records))))
+          (when (and row.hit (!= (+ row.index 32) (len row.records)))
             (body
               (return false)))))
 
@@ -712,17 +783,20 @@
         (invariant (<= i (len rows)))
         (body
           (let row (ref (at rows i)))
-          (let path (field row path))
-          (if (field row hit)
+          (let path row.path)
+          (if row.hit
             (body
               (call write 2 "cache hit: "))
             (body
-              (let api (field row iface))
-              (let records (field row records))
-              (let used (field row index))
+              (let api row.iface)
+              (let records row.records)
+              (let used row.index)
               (call sha256 (window records 0 used) (window records used 32))
               (let proof (window records 0 (+ used 32)))
-              (when (!= (transfer path ApiSuffix api true) (len api))
+              (when
+                (and
+                  (not row.same-api)
+                  (!= (transfer path ApiSuffix api true) (len api)))
                 (body
                   (return false)))
               (when (!= (transfer path ProofSuffix proof true) (len proof))
