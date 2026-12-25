@@ -95,6 +95,42 @@ def module_cases(tmp, compiler, mode):
     assert not out.exists()
 
 
+def operand_cases(tmp, compiler):
+    # Cross both signed-disp8 boundaries with parameters and local copies.
+    ns = range(1, 19)
+    params = ' '.join(f'(p{i} u64)' for i in ns)
+    args = ' '.join(map(str, ns))
+    copies = ' '.join(f'(var x{i} u64 p{i})' for i in ns)
+    tests = [f'(== x{i} {i})' for i in ns] + [
+        '(== (+ x1 127) 128)', '(== (- x5 4) 1)', '(== (* x3 42) 126)',
+        '(== (& x7 5) 5)', '(== (| x5 2) 7)', '(== (^ x7 5) 2)',
+        '(> x2 1)', '(>= x2 2)', '(<= x3 3)', '(!= x1 2)',
+        '(== (+ x1 128) 129)', '(== (+ x1 255) 256)',
+        '(== (+ x1 4294967295) 4294967296)',
+        '(< a 0)', '(<= b 0)', '(== (+ c 2) 1)', '(== d 65535)',
+    ]
+    checks = ' '.join(f'(when (not {expr}) (body (return {i})))'
+                      for i, expr in enumerate(tests, 1))
+    source = tmp / 'operands.blade'
+    source.write_text(f'''(module Operands (export main) (import)
+      (fn test (params {params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
+        (body {copies} (var a i8 255) (var b i16 65535) (var c i32 4294967295)
+              (var d u16 65535) {checks} (return 0)))
+      (fn main (params) u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
+        (body (return (test {args})))))''')
+    sizes = []
+    for mode in ('dev', 'release'):
+        out = tmp / f'operands-{mode}'
+        run(compiler, '--mode=' + mode, source, '-o', out)
+        sizes.append(len(elf(out)))
+        run(out)
+    assert sizes[1] < sizes[0]
+    for expr in ('(/ (argc) 0)', '(>> (argc) 64)'):
+        source.write_text(demo(expr))
+        run(compiler, '--mode=release', source, '-o', out)
+        run(out, expected=255)
+
+
 def check_replay(tmp, compiler):
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'src/kernel.blade'
@@ -166,6 +202,7 @@ def test_bootstrap(samples=1):
             for mode in ('dev', 'release'):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)
+        operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
