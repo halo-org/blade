@@ -21,6 +21,7 @@ for mode in dev release; do
         grep -aqF $'\xc5\xfc\x58\xc4' "$d/test"
         grep -aqF $'\x48\xb8\xff\x5a\x33\x84\x07' "$d/test"
         grep -aqF $'\x48\x0f\xa3\xfe' "$d/test"
+        grep -aqF $'\x80\x3c\x08\x2e' "$d/test"
     fi
     "$d/test"
     for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' \
@@ -34,6 +35,14 @@ for mode in dev release; do
         'nested condition chooses a trapping slice read when neither safe alternative has been selected'; do
         status=0
         "$d/test" $args || status=$?
+        [[ $status -eq 255 ]]
+    done
+    # Reach the real end before the source cap in each scan loop.
+    for n in 15 16; do
+        args=()
+        for ((i=0;i<n;i++)); do args+=(x); done
+        status=0
+        "$d/test" "${args[@]}" || status=$?
         [[ $status -eq 255 ]]
     done
 done
