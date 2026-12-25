@@ -1,5 +1,5 @@
 (module Sha256
-  (export compress digest)
+  (export compress digest digest-prefixed)
   (import)
 
   (const K
@@ -15,10 +15,22 @@
       0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 0x90befffa 0xa4506ceb 0xbef9a3f7
       0xc67178f2))
 
+  (fn sha-choose (params (x u32) (y u32) (z u32)) u32
+    (meta ct true)
+    (bounds (stack 32) (steps 9))
+    (spec
+      (ensures (== result (| (& x y) (& (not32 x) z)))))
+    (proof
+      (by bit_cases x)
+      (by xor_cancel))
+
+    (body
+      (return (^ z (& x (^ y z))))))
+
   (fn compress (params (state (array u32 8)) (block (array u8 64))) unit
     (meta ct true)
     (uses (write state) (read block))
-    (bounds (stack 512) (steps 16384))
+    (bounds (stack 776) (steps 11104))
     (spec
       (requires (disjoint state block))
       (ensures (== state (sha256.compress (old state) block))))
@@ -53,7 +65,7 @@
         (invariant (sha256.round_state state w i a b c d e f g h))
         (body
           (let sigma1 (^ (ror32 e 6) (^ (ror32 e 11) (ror32 e 25))))
-          (let choose (^ (& e f) (& (not32 e) g)))
+          (let choose (sha-choose e f g))
           (let t1 (add32 h sigma1 choose (at K i) (at w i)))
           (let sigma0 (^ (ror32 a 2) (^ (ror32 a 13) (ror32 a 22))))
           (let majority (^ (& a b) (^ (& a c) (& b c))))
@@ -76,13 +88,23 @@
       (put state 7 (add32 (at state 7) h))
       (return unit)))
 
-  (fn digest (params (input (slice u8)) (out (array u8 32))) unit
+  (meta prefix
+    "An optional full block is compressed before input. Padding must include the prefix length even though no combined buffer is allocated.")
+
+  (fn digest-prefixed
+    (params (prefix (slice u8)) (input (slice u8)) (out (array u8 32))) unit
     (meta ct true)
-    (uses (read input) (write out))
-    (bounds (stack 1024) (steps 25165824))
+    (uses (read prefix input) (write out))
+    (bounds (stack 1176) (steps 12679002))
     (spec
-      (requires (public (len input)) (<= (len input) 65536) (disjoint input out))
-      (ensures (== out (sha256.digest input))))
+      (requires
+        (public (len prefix))
+        (or (== (len prefix) 0) (== (len prefix) 64))
+        (public (len input))
+        (<= (len input) 65536)
+        (disjoint prefix out)
+        (disjoint input out))
+      (ensures (== out (sha256.digest (concat prefix input)))))
     (proof
       (by full_block_induction)
       (by sha256_padding)
@@ -94,6 +116,13 @@
         (u32s 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c
           0x1f83d9ab 0x5be0cd19))
       (var block (array u8 64) (zeros8 64))
+      (when (== (len prefix) 64)
+        (body
+          (for j 0 64
+            (invariant (<= j 64))
+            (body
+              (put block j (at prefix j))))
+          (call compress state block)))
       (let n (len input))
       (let full (/ n 64))
       (let tail (% n 64))
@@ -121,7 +150,7 @@
             (invariant (<= j 56))
             (body
               (put block j 0)))))
-      (let bits (* n 8))
+      (let bits (* (+ (len prefix) n) 8))
       (for i 0 8
         (invariant (<= i 8))
         (body
@@ -133,4 +162,19 @@
         (body
           (let shift (* 8 (- 3 (% i 4))))
           (put out i (u8 (& 255 (>> (at state (/ i 4)) shift))))))
+      (return unit)))
+
+  (fn digest (params (input (slice u8)) (out (array u8 32))) unit
+    (meta ct true)
+    (uses (read input) (write out))
+    (bounds (stack 1216) (steps 12679010))
+    (spec
+      (requires (public (len input)) (<= (len input) 65536) (disjoint input out))
+      (ensures (== out (sha256.digest input))))
+    (proof
+      (by digest-prefixed)
+      (by public_address_trace))
+
+    (body
+      (call digest-prefixed "" input out)
       (return unit))))

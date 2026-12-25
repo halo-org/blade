@@ -1,0 +1,126 @@
+(module Hmac
+  (export hmac-sha256 hmac-verify hmac-verify-128)
+  (import Ct Sha256)
+
+  (meta domain
+    "RFC 2104 HMAC-SHA256. Only lengths are public. Fold keys longer than one block before zero extension and reuse the inner pad for the outer hash. No key or message sized scratch space.")
+
+  (meta budgets
+    "Stacks are maxima across Dev, Release and Trace, including return PCs, saved frame pointers, live arguments and callees. Steps use Direct account-fn with structural maxima: add both branches, 32 and 64 key bytes, two 64-byte pad loops, one digest and two prefixed digests. SHA has at most 1024 full input blocks and 63 tail bytes. Verification charges the full ct_eq_bytes ceiling.")
+
+  (fn outer-byte (params (inner u8)) u8
+    (meta ct true)
+    (bounds (stack 32) (steps 7))
+    (spec
+      (ensures (== (^ result 0x5c) (^ inner 0x36))))
+    (proof
+      (by xor_cancel))
+
+    (body
+      (return (^ inner (^ 0x36 0x5c)))))
+
+  (fn hmac-sha256 (params (key (slice u8)) (message (slice u8)) (out (array u8 32)))
+    unit
+    (meta ct true)
+    (uses (read key message) (write out))
+    (bounds (stack 1520) (steps 38041151))
+    (spec
+      (requires
+        (public (len key))
+        (public (len message))
+        (<= (len key) 65536)
+        (<= (len message) 65536)
+        (disjoint key out)
+        (disjoint message out))
+      (ensures (== out (hmac.sha256 key message))))
+    (proof
+      (by key_normalization)
+      (by digest-prefixed)
+      (by public_address_trace))
+
+    (body
+      (var pad (array u8 64) (zeros8 64))
+      (var inner (array u8 32))
+      (if (> (len key) 64)
+        (body
+          (call digest key inner)
+          (for i 0 32
+            (invariant (<= i 32))
+            (body
+              (put pad i (at inner i)))))
+        (body
+          (for i 0 (len key)
+            (invariant (<= i 64))
+            (body
+              (put pad i (at key i))))))
+      (for i 0 64
+        (invariant (<= i 64))
+        (body
+          (put pad i (^ (at pad i) 0x36))))
+      (call digest-prefixed pad message inner)
+      (for i 0 64
+        (invariant (<= i 64))
+        (body
+          (put pad i (outer-byte (at pad i)))))
+      (call digest-prefixed pad inner out)
+      (return unit)))
+
+  (meta verification
+    "The full-length verifier never accepts a truncated tag. Only protocols explicitly requesting 128-bit tags use the second entry point.")
+
+  (fn hmac-verify (params (key (slice u8)) (message (slice u8)) (tag (slice u8))) u64
+    (meta ct true)
+    (uses (read key message tag))
+    (bounds (stack 1608) (steps 39941749))
+    (spec
+      (requires
+        (public (len key))
+        (public (len message))
+        (public (len tag))
+        (<= (len key) 65536)
+        (<= (len message) 65536))
+      (ensures
+        (<= result 1)
+        (== (== result 1) (and (== (len tag) 32) (== tag (hmac.sha256 key message))))))
+    (proof
+      (by hmac-sha256)
+      (by ct_eq_bytes)
+      (by public_address_trace))
+
+    (body
+      (when (!= (len tag) 32)
+        (body
+          (return 0)))
+      (var actual (array u8 32))
+      (call hmac-sha256 key message actual)
+      (return (ct_eq_bytes actual tag))))
+
+  (fn hmac-verify-128 (params (key (slice u8)) (message (slice u8)) (tag (slice u8)))
+    u64
+    (meta ct true)
+    (uses (read key message tag))
+    (bounds (stack 1608) (steps 39941752))
+    (spec
+      (requires
+        (public (len key))
+        (public (len message))
+        (public (len tag))
+        (<= (len key) 65536)
+        (<= (len message) 65536))
+      (ensures
+        (<= result 1)
+        (==
+          (== result 1)
+          (and (== (len tag) 16) (== tag (prefix (hmac.sha256 key message) 16))))))
+    (proof
+      (by hmac-sha256)
+      (by ct_eq_bytes)
+      (by public_address_trace))
+
+    (body
+      (when (!= (len tag) 16)
+        (body
+          (return 0)))
+      (var actual (array u8 32))
+      (call hmac-sha256 key message actual)
+      (return (ct_eq_bytes (window actual 0 16) tag)))))
