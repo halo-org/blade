@@ -121,6 +121,20 @@ for prefix in '; prose' '// prose' '/* prose */'; do
     printf '%s\n%s\n' "$prefix" "$formatted" >"$tmp/bad"
     reject 3 fmt "$tmp/bad"
 done
+# Omitting defaults must preserve the audit and must not skip post checks.
+compact='(module App (export run) (import Mid) (fn run (params (x u64)) u64 (bounds (stack 32) (steps 8))'
+printf '%s (spec (ensures (== result x))) (proof (by trust Device.io)) %s\n' "$compact" "$tail" >"$c"
+"$blade" audit "$c" "$a" "$b" >"$tmp/compact"
+cmp "$tmp/view" "$tmp/compact"
+printf '%s (spec (ensures true)) %s\n' "$compact" "$tail" >"$c"
+reject 4 audit "$a" "$b" "$c"
+printf '%s\n' '(module Bad (export S) (import) (struct S (layout 8 8) (inv (< self.missing 3)) (x u64 0)))' >"$c"
+reject 4 audit "$c"
+# An omitted precondition means true, not permission to assume the post.
+compact='(module C (export main) (import) (fn main (params) u64 (bounds (stack 64) (steps 64))'
+printf '%s %s\n' "$compact" '(spec (ensures (== result 2))) (body (return 1))))' >"$c"
+reject 6 --mode=release "$c" -o "$tmp/impossible"
+[[ ! -e $tmp/impossible ]]
 # Move the module close after an otherwise well-formed, canonical late axiom.
 printf '%s\n' "${formatted%?}" >"$tmp/late"
 printf '\n  (axiom hidden true))\n' >>"$tmp/late"

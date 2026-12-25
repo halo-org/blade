@@ -46,6 +46,9 @@ for file in "${files[@]}"; do
     cmp "$file" "$tmp/fmt" >&2 || { echo "not canonical: $file" >&2; exit 1; }
 done
 "$blade" audit "${files[@]}" >"$tmp/view"
+# Require identical compact headers, invariants and trust in both modes.
+"$build/blade1" audit "${files[@]}" >"$tmp/dev-view"
+cmp "$tmp/view" "$tmp/dev-view" >&2
 seen=' '
 missing='[(]external ([^)]+)[)]'
 while read -r tag name rest; do

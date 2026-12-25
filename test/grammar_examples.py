@@ -107,6 +107,8 @@ def execute(fn, *args, trace=None):
         if isinstance(x, int):
             return x
         if isinstance(x, str):
+            if '.' in x and x not in env:
+                return expr(['field', *x.split('.')])
             return env[x]
         op = x[0]
         if op == 'field':
@@ -128,8 +130,8 @@ def execute(fn, *args, trace=None):
                 raise Return(expr(a[0]))
             elif op == 'put':
                 expr(['put', *a])
-            elif op == 'set!' and isinstance(a[0], list):
-                field, obj, key = a[0]
+            elif op == 'set!' and (isinstance(a[0], list) or '.' in a[0]):
+                field, obj, key = a[0] if isinstance(a[0], list) else ['field', *a[0].split('.')]
                 assert field == 'field'
                 expr(obj)[key] = expr(a[1])
             elif op in ('var', 'let', 'set!'):

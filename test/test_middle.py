@@ -61,7 +61,7 @@ def examples():
     yield module(fn('(return x)', name='id', stack=8, steps=8), fn('(return (id x))')), [], False
     yield module(fn('(var v u32 0) (when true (body (let r (ref v)))) (set! v x) (return v)')), [], False
     yield module(fn('(let b (move a)) (return (at b i))', MUT, uses='(read a)')), [2], True
-    yield module('(struct Pair (layout 8 4) (a u32 0) (b u32 4))', fn('(return (+ 1 2))')), [1], False
+    yield module('(struct Pair (layout 8 4) (inv (<= self.a (field self b))) (a u32 0) (b u32 4))', fn('(return (+ 1 2))')), [1], False
     yield module(fn('(return 0xffffffffffffffff)', result='u64')), [], False
 
 
@@ -80,6 +80,7 @@ def rejected():
     yield module(fn('(for i i 4 (body)) (return x)'))
     yield module(fn('(return x)', heap=8))
     yield module(fn('(return x)', steps=1))
+    yield module('(struct S (layout 8 8) (inv (< self.typo 1)) (x u64 0))', fn('(return x)'))
     yield module(fn(LOOP, result='u64', steps=100))
     yield module(fn(LOOP.replace('(decreases (- 10 i))', ''), result='u64'))
     yield module(fn('(return (at a i))', ARRAY))

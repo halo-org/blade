@@ -50,15 +50,16 @@ def audit(files):
             parts['_imports'] = imported
             functions[key] = parts
             bounds = dict(parts['bounds'])
-            require('uses' in parts and int(bounds['stack']) > 0 and int(bounds['steps']) > 0,
+            require(int(bounds['stack']) > 0 and int(bounds['steps']) > 0,
                     f'{key}: missing resources')
             if d[1] in visible:
                 exports += 1
                 require('audit-waiver' not in parts.get('meta', ()), f'{key}: waived contract')
                 require('spec' in parts, f'{key}: no contract')
-                _, post = parts['spec']
+                post = parts['spec'][-1]
                 inputs = {p[0] for p in d[2][1:]}
-                require(not inputs or not inputs.isdisjoint(walk(post)),
+                require(not inputs or any(t == name or t.startswith(name + '.')
+                                          for t in walk(post) if isinstance(t, str) for name in inputs),
                         f'{key}: postcondition unrelated to inputs')
     require(100*report < 15*lines, f'audit too large: {report}/{lines}')
     print(f'modules={len(files)} exported_contracts={exports} total_src_loc={lines} '
@@ -107,7 +108,7 @@ def resources(functions):
         return value
 
     def bound(name, field='steps'):
-        return int(dict(get(name, 'bounds'))[field])
+        return int(dict(get(name, 'bounds')).get(field, 0))
 
     def cost(*names):
         return sum(map(bound, names))

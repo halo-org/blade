@@ -327,12 +327,13 @@ def run(name, *args, trace=None):
                 raise ValueError(op)
 
     spec = form[-3]
-    verify(spec[1])
+    if len(spec) == 3:
+        verify(spec[1])
     try:
         block(form[-1])
     except Return as ret:
         env['result'] = ret.args[0]
-        verify(spec[2])
+        verify(spec[-1])
         return env['result']
     raise AssertionError('missing return: ' + name)
 

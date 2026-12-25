@@ -60,6 +60,6 @@ class Blade:
             data = subprocess.check_output([self.reader], stdin=src, timeout=12)
         (_, _, _, _, *decls), = forms(path.read_bytes())
         expected = [tuple(x for x in d if not isinstance(x, tuple) or x[0] not in ('proof', 'body'))
-                    for d in decls if d[0] in ('fn', 'axiom')]
+                    for d in decls if d[0] in ('fn', 'axiom') or d[0] == 'struct' and d[3][0] == 'inv']
         require(forms(data) == expected, f'{path}: header omission or implementation leak')
         return data
