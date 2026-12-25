@@ -11,119 +11,98 @@
 01000000 05000000                  # 040 PT_LOAD, read + execute
 0000000000000000                   # 048 file offset
 0000400000000000 0000400000000000  # 050 virtual and physical base 0x400000
-6401000000000000 6401000000000000  # 060 file and memory size 0x164
+1701000000000000 1701000000000000  # 060 file and memory size 0x117
 0010000000000000                   # 070 page alignment 4096
 
-# Build a 256-byte stack lookup: 0 for non-hex, 0x80 + value for hex.
-31c9            # 078 start:   xor ecx,ecx
-b501            # 07a          mov ch,1             ; rcx = 256
-4829cc          # 07c          sub rsp,rcx
-4889e5          # 07f          mov rbp,rsp          ; table base
-4889ef          # 082          mov rdi,rbp
-31c0            # 085          xor eax,eax
-f3aa            # 087          rep stosb
-b080            # 089          mov al,0x80
-884405b0        # 08b number:  mov [rbp+rax-0x50],al  ; '0'..'9'
-ffc0            # 08f          inc eax
-3c8a            # 091          cmp al,0x8a
-72f6            # 093          jb number
-884405b7        # 095 letter:  mov [rbp+rax-0x49],al  ; 'A'..'F'
-884405d7        # 099          mov [rbp+rax-0x29],al  ; 'a'..'f'
-ffc0            # 09d          inc eax
-3c90            # 09f          cmp al,0x90
-72f2            # 0a1          jb letter
+# In-place 16 KiB buffer. BL = 0 or 0x10 + high nibble, BH = 1 inside comments, 0 outside.
+31d2            # 078          xor  edx,edx
+b640            # 07a          mov  dh,64          ; 0x4000
+4829d4          # 07c          sub  rsp,rdx
+31db            # 07f          xor  ebx,ebx
+31ff            # 081 read:    xor  edi,edi        ; stdin
+31c0            # 083          xor  eax,eax        ; read
+54              # 085          push rsp
+5e              # 086          pop  rsi
+b640            # 087          mov  dh,64          ; EDX is zero after flush, unchanged on EINTR
+0f05            # 089          syscall
+83f8fc          # 08b          cmp  eax,-4         ; EINTR
+74f1            # 08e          je   read
+85c0            # 090          test eax,eax
+7e56            # 092          jle  done
+91              # 094          xchg eax,ecx        ; remaining input bytes
+56              # 095          push rsi
+5f              # 096          pop  rdi            ; output begins at the same address
 
-# Across reads: BL = pending high digit or zero, BH = comment marker or zero.
-4881ec00400000  # 0a3          sub rsp,16384
-31db            # 0aa          xor ebx,ebx
-31ff            # 0ac read:    xor edi,edi          ; stdin
-31c0            # 0ae          xor eax,eax          ; read = 0
-54              # 0b0          push rsp
-5e              # 0b1          pop rsi
-31d2            # 0b2          xor edx,edx
-b640            # 0b4          mov dh,0x40          ; count = 16384
-0f05            # 0b6          syscall
-83f8fc          # 0b8          cmp eax,-4           ; EINTR
-74ef            # 0bb          je read
-85c0            # 0bd          test eax,eax
-7e66            # 0bf          jle done
-488d0c06        # 0c1          lea rcx,[rsi+rax]    ; end of input
-4889f7          # 0c5          mov rdi,rsi          ; output at buffer start
-84ff            # 0c8          test bh,bh
-756b            # 0ca          jne scan
-84db            # 0cc resume:  test bl,bl
-7514            # 0ce          jne low
+# Bias by '0'. Letters become 17..22 or 49..54; setting bit 5 merges them.
+31c0            # 097 next:    xor  eax,eax        ; zero-extend input byte for the later xchg
+ac              # 099          lodsb
+84ff            # 09a          test bh,bh
+755a            # 09c          jne  scan
+2c30            # 09e          sub  al,48          ; '0'
+7263            # 0a0          jb   symbol
+3c09            # 0a2          cmp  al,9
+760e            # 0a4          jbe  digit
+3c0b            # 0a6          cmp  al,11          ; ';' - '0'
+7456            # 0a8          je   toggle
+0c20            # 0aa          or   al,32
+2c31            # 0ac          sub  al,49          ; 'a' - '0'
+3c05            # 0ae          cmp  al,5
+7761            # 0b0          ja   invalid
+040a            # 0b2          add  al,10
 
-# Decode pairs directly; a separator can interrupt either digit.
-0fb606          # 0d0 high:    movzx eax,byte [rsi]
-48ffc6          # 0d3          inc rsi
-0fb65c0500      # 0d6          movzx ebx,byte [rbp+rax]
-85db            # 0db          test ebx,ebx
-746f            # 0dd          je symbol
-4839ce          # 0df          cmp rsi,rcx
-7420            # 0e2          je flush
-0fb606          # 0e4 low:     movzx eax,byte [rsi]
-48ffc6          # 0e7          inc rsi
-0fb6540500      # 0ea          movzx edx,byte [rbp+rax]
-85d2            # 0ef          test edx,edx
-745b            # 0f1          je symbol
-89d0            # 0f3          mov eax,edx
-c0e304          # 0f5          shl bl,4
-240f            # 0f8          and al,15
-08d8            # 0fa          or al,bl
-aa              # 0fc          stosb                ; rdi < rsi before store
-31db            # 0fd          xor ebx,ebx
-4839ce          # 0ff          cmp rsi,rcx
-72cc            # 102          jb high
+# Shifting the high nibble into place sends its bit-4 presence flag to CF.
+c0e304          # 0b4 digit:   shl  bl,4
+7205            # 0b7          jc   emit
+0c10            # 0b9          or   al,16          ; mark the first nibble, even if zero
+93              # 0bb          xchg eax,ebx        ; save it across separators and reads
+eb05            # 0bc          jmp  advance
+08d8            # 0be emit:    or   al,bl
+aa              # 0c0          stosb               ; rdi < rsi before store
+31db            # 0c1          xor  ebx,ebx
+ffc9            # 0c3 advance: dec  ecx
+75d0            # 0c5          jne  next
 
-# Flush all complete bytes, even on invalid input. Retry partial writes.
-54              # 104 flush:   push rsp
-5e              # 105          pop rsi
-89fa            # 106          mov edx,edi
-29f2            # 108          sub edx,esi          ; distance fits in 32 bits
-7417            # 10a          je again
-6a01            # 10c          push 1
-5f              # 10e          pop rdi              ; stdout
-89f8            # 10f write:   mov eax,edi          ; write = 1
-0f05            # 111          syscall
-83f8fc          # 113          cmp eax,-4           ; EINTR
-74f7            # 116          je write
-85c0            # 118          test eax,eax
-7e11            # 11a          jle bad
-4801c6          # 11c          add rsi,rax
-29c2            # 11f          sub edx,eax
-75ec            # 121          jne write
-84ff            # 123 again:   test bh,bh
-7985            # 125          jns read
-7c04            # 127 done:    jl bad               ; read error or negative BH
-84db            # 129          test bl,bl           ; EOF after a whole byte?
-7403            # 12b          je exit              ; edi = 0 from read
-6a01            # 12d bad:     push 1
-5f              # 12f          pop rdi
-6a3c            # 130 exit:    push 60
-58              # 132          pop rax
-0f05            # 133          syscall
+# Flush the valid prefix even on a bad character. Retry interrupted/short writes.
+54              # 0c7 flush:   push rsp
+5e              # 0c8          pop  rsi
+89fa            # 0c9          mov  edx,edi
+29f2            # 0cb          sub  edx,esi        ; distance fits in 32 bits
+7417            # 0cd          je   again
+6a01            # 0cf          push 1
+5f              # 0d1          pop  rdi            ; stdout
+89f8            # 0d2 write:   mov  eax,edi        ; write
+0f05            # 0d4          syscall
+83f8fc          # 0d6          cmp  eax,-4         ; EINTR
+74f7            # 0d9          je   write
+85c0            # 0db          test eax,eax
+7e14            # 0dd          jle  exit           ; edi already 1
+4801c6          # 0df          add  rsi,rax
+29c2            # 0e2          sub  edx,eax
+75ec            # 0e4          jne  write
+84ff            # 0e6 again:   test bh,bh
+7997            # 0e8          jns  read
+7c04            # 0ea done:    jl   bad            ; read error or negative BH
+84db            # 0ec          test bl,bl          ; EOF after a whole byte?
+7403            # 0ee          je   exit           ; edi is zero from read
+6a01            # 0f0 bad:     push 1
+5f              # 0f2          pop  rdi
+6a3c            # 0f3 exit:    push 60
+58              # 0f5          pop  rax
+0f05            # 0f6          syscall
 
-88c7            # 135 comment: mov bh,al
-4839ce          # 137 scan:    cmp rsi,rcx
-74c8            # 13a          je flush
-ac              # 13c          lodsb
-3c0a            # 13d          cmp al,10            ; LF
-7404            # 13f          je eol
-3c0d            # 141          cmp al,13            ; CR
-75f2            # 143          jne scan
-30ff            # 145 eol:     xor bh,bh
-4839ce          # 147 next:    cmp rsi,rcx
-7280            # 14a          jb resume
-ebb6            # 14c          jmp flush
-3c20            # 14e symbol:  cmp al,32            ; space
-74f5            # 150          je next
-3c23            # 152          cmp al,35            ; '#'
-74df            # 154          je comment
-3c3b            # 156          cmp al,59            ; ';'
-74db            # 158          je comment
-2c09            # 15a          sub al,9
-3c04            # 15c          cmp al,4             ; HT, LF, VT, FF, CR
-76e7            # 15e          jbe next
-b780            # 160          mov bh,0x80          ; invalid, fail after flush
-eba0            # 162          jmp flush
+# Only CR/LF leave a comment. Outside a comment only '#' and ';' enter one.
+3c0a            # 0f8 scan:    cmp  al,10          ; LF
+7404            # 0fa          je   toggle
+3c0d            # 0fc          cmp  al,13          ; CR
+75c3            # 0fe          jne  advance
+80f701          # 100 toggle:  xor  bh,1
+ebbe            # 103          jmp  advance
+3cf0            # 105 symbol:  cmp  al,32-48       ; space - '0'
+74ba            # 107          je   advance
+3cf3            # 109          cmp  al,35-48       ; '#' - '0'
+74f3            # 10b          je   toggle
+0427            # 10d          add  al,39          ; change bias from '0' to tab
+3c04            # 10f          cmp  al,4           ; HT, LF, VT, FF, CR
+76b0            # 111          jbe  advance
+b780            # 113 invalid: mov  bh,128         ; fail after flush
+ebb0            # 115          jmp  flush
