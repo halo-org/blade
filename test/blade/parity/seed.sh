@@ -2,7 +2,22 @@
 # Relative targets are resolved only after recording all forward labels.
 annotations() (
     set -f
-    pc=0 labels= targets= found= words= count=0
+    # Rebuild each base-39 key from its spelling, not the annotated value.
+    packed() {
+        key=0 left=$1
+        while [ -n "$left" ]; do
+            ch=$(printf %d "'${left%"${left#?}"}")
+            if [ "$ch" -lt 97 ]; then digit=$((ch-21)); else digit=$((ch-96)); fi
+            key=$((key*39+digit)); left=${left#?}
+        done
+        n=$2 actual=
+        while [ "$n" -gt 0 ]; do
+            actual=$actual$(printf %02x $((key%256)))
+            key=$((key/256)); n=$((n-1))
+        done
+        [ "$key" = 0 ] || fail "key too large: $1"
+    }
+    pc=0 labels= targets= found= words= count=0 key_width=2 registers=
     : >"$d/body"
     while IFS= read -r line; do
         set -- ${line%%#*}
@@ -34,10 +49,22 @@ annotations() (
                 case $name in ''|*[!a-z]*|????????*) fail "$line";; esac
                 case " $words " in *" $name "*) fail "duplicate $name";; esac
                 words="$words $name"; count=$((count+1))
-                first=$(printf %d "'${name%"${name#?}"}")
-                printf '%s\n' "$code" | hex >"$d/word"
-                { bytes $(((first-96)*8+${#name})); printf %s "${name#?}"; bytes "$2"; } >"$d/dict"
-                cmp "$d/word" "$d/dict"; continue;;
+                packed "$name" "$key_width"
+                case $actual in 00*|01*) fail "reserved key prefix: $name";; esac
+                [ "$code" = "$actual$(printf %02x "$2")" ] || fail "$line"
+                continue;;
+            .short)
+                case " $labels" in *' registers='*) registers=$registers$code;; esac
+                continue;;
+            .byte)
+                if [ "$count" -gt 0 ]; then
+                    case "$code:$2" in
+                        00:0) key_width=$((key_width+1));;
+                        01:1) [ "$count" = 42 ] && [ "$key_width" = 5 ] || fail "$line";;
+                        *) fail "$line";;
+                    esac
+                fi
+                continue;;
             *) case $* in
                 *'[rip+'*) dest=${*##*rip+}; dest=${dest%\]}; width=4;;
                 *) continue;;
@@ -71,17 +98,24 @@ annotations() (
         instruction "$(printf '%s%02x%02x4000' "$1" $((n%256)) $((n/256%256)))" "$3"
     }
     address 41bd peek 'mov r13d, BASE+peek-start'
-    address 41b9 reg 'mov r9d, BASE+reg-start'
     address 41ba fail 'mov r10d, BASE+fail-start'
-    address bb verbs 'mov ebx, BASE+verbs-start'
-    address 663b044d registers 'cmp ax, [rcx*2+BASE+registers-start]'
     delta=$(($(location token)-$(location peek)))
     instruction "$(printf '458d45%02x' "$delta")" "lea r8d, [r13+$delta]"
-    delta=$(($(location number)-$(location reg)))
-    instruction "$(printf '458d59%02x' $((256+delta)))" "lea r11d, [r9$delta]"
+    delta=$(($(location number)-$(location token)))
+    instruction "$(printf '458d58%02x' "$delta")" "lea r11d, [r8+$delta]"
+    delta=$(($(location reg)-$(location number)))
+    instruction "$(printf '458d4b%02x' "$delta")" "lea r9d, [r11+$delta]"
+    delta=$(($(location verbs)-$(location reg)))
+    instruction "$(printf '418d59%02x' "$delta")" "lea ebx, [r9+$delta]"
     [ "$(($(location verbs)-$(location registers)))" = 32 ]
-    instruction 61786378647862787370627073696469 'registers:   .ascii'
-    instruction 38003900313031313132313331343135 '101112131415'
+    instruction "$(printf '410fb75449%02x' "$delta")" "movzx edx, word ptr [r9+rcx*2+$delta]"
+    expected=
+    for reg in rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15; do
+        packed "$reg" 2
+        expected=$expected$actual
+    done
+    [ "$registers" = "$expected" ] || fail 'register keys'
+    [ "$code" = 01 ] || fail 'missing dictionary terminator'
 )
 for seed in hex0 asm0; do annotations; checks=$((checks+1)); done
 
@@ -199,6 +233,11 @@ push R8
 push r08
 Mov rax,1
 ret0
+avh9
+push avea
+push rAx
+rEt
+syscall0
 syscalL
 db -1
 dd -1

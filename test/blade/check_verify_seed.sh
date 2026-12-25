@@ -107,7 +107,7 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "$mid"
 }
 
-[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1318 ]
+[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1292 ]
 trace hex_self "$bin/hex0" seed/hex0.hex "$bin/hex0" 16392
 trace hex_asm "$bin/hex0" seed/asm0.hex "$bin/asm0" 16392
 "$bin/asm0" <test/fixtures/fib.asm >"$d/fib"
@@ -150,4 +150,7 @@ undefined_read 0x78 ffc07200     # INC preserves unknown CF
 undefined_read 0x78 1401         # ADC consumes CF
 undefined_read 0x78 48f7e37400   # MUL leaves ZF undefined
 undefined_read 0xb5 70           # SHL by 4 leaves OF undefined
-echo 'undefined_flag_controls=5'
+undefined_read 0x78 31c00fbae50378   # BT leaves SF undefined
+undefined_read 0x78 31c0480fbae93f70 # BTS leaves OF undefined
+undefined_read 0x78 31c0486bc92774   # IMUL leaves ZF undefined
+echo 'undefined_flag_controls=8'
