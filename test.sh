@@ -49,6 +49,7 @@ printf 'ok  %-24s %6d\n' 'dev/release fixed points' "$total"
 run 'CLI' 'checks controls' ./test/test_cli_native.sh build
 run 'hex0/asm0' seed_checks ./test/blade/check_seed.sh
 run 'Lisp0/boot' 'lisp_checks identical_erased native_runs' ./test/blade/check_lisp_boot.sh build/lisp0
+run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_controls' ./test/blade/check_contracts.sh build
 run 'native dev/release' 'checks controls' ./test_native.sh build
 run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
 run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
