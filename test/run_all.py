@@ -15,7 +15,7 @@ REF = ROOT / 'bench' / 'ref_c'
 
 def suites(bench):
     # Required suites must fail visibly if deleted, not vanish from discovery.
-    for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot', 'bootstrap'):
+    for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot', 'bootstrap', 'release'):
         script = TEST / f'test_{stage}.py'
         if stage in ('hex0', 'asm0') or script.is_file():
             extra = ['--bench'] if bench and stage in ('grammar', 'bootstrap') else []
