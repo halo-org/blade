@@ -1,0 +1,975 @@
+(module SeedElfAudit
+  (export main)
+  (import)
+
+  (meta profile
+    "Linux raw seeds only: one RX segment, no holes or loader. Structural paths, not a proof about guest input, memory aliasing, or syscall behavior. No code in the images is executed.")
+
+  (const Base u64 0x400000)
+
+  (const Entry u64 120)
+
+  (const Push u64 1)
+
+  (const Pop u64 2)
+
+  (const Call u64 3)
+
+  (const Ret u64 4)
+
+  (const Jump u64 5)
+
+  (const Branch u64 6)
+
+  (const Halt u64 7)
+
+  (const Alloc u64 8)
+
+  (const Dispatch u64 9)
+
+  (const Pointer u64 10)
+
+  (const Derive u64 11)
+
+  (const Sys u64 12)
+
+  (struct Instruction (layout 40 8)
+    (tag u64 0)
+    (end u64 8)
+    (arg u64 16)
+    (reg u64 24)
+    (src u64 32))
+
+  (meta stack
+    "Depth is bytes below initial RSP. Low 8 bits of slots count local pushes, bit 8 marks the return-address floor. A pop may never consume the floor. parent names the caller state for exact, non-VM returns.")
+
+  (struct State (layout 48 8)
+    (pc u64 0)
+    (depth u64 8)
+    (slots u64 16)
+    (known u64 24)
+    (parent u64 32)
+    (prev u64 40))
+
+  (struct Graph (layout 160 8)
+    (image (slice u8) 0)
+    (mark (mut-slice u8) 16)
+    (head (mut-slice u32) 32)
+    (work (mut-slice State) 48)
+    (address (array u32 8) 64)
+    (count u64 96)
+    (peak u64 104)
+    (insns u64 112)
+    (covered u64 120)
+    (exits u64 128)
+    (table u64 136)
+    (guard u64 144)
+    (guards u64 152))
+
+  (fn le (params (s (slice u8)) (p u64) (width u64)) u64
+    (uses (read s))
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (when (or (> p (len s)) (> width (- (len s) p)))
+        (body
+          (return 0)))
+      (var v u64 0)
+      (for i 0 width
+        (body
+          (set! v (| v (<< (u64 (at s (+ p i))) (* 8 i))))))
+      (return v)))
+
+  (fn header (params (s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 512) (steps 32768))
+
+    (body
+      (let n (len s))
+      (when (or (<= n Entry) (> n 16384))
+        (body
+          (return false)))
+      (when (or (!= (le s 0 8) 0x10102464c457f) (!= (le s 8 8) 0))
+        (body
+          (return false)))
+      (when (or (!= (le s 16 8) 0x1003e0002) (!= (le s 24 8) (+ Base Entry)))
+        (body
+          (return false)))
+      (when (or (!= (le s 32 8) 64) (!= (le s 40 8) 0))
+        (body
+          (return false)))
+      (when (or (!= (le s 48 8) 0x0038004000000000) (!= (le s 56 8) 1))
+        (body
+          (return false)))
+      (when (or (!= (le s 64 8) 0x500000001) (!= (le s 72 8) 0))
+        (body
+          (return false)))
+      (when (or (!= (le s 80 8) Base) (!= (le s 88 8) Base))
+        (body
+          (return false)))
+      (return
+        (and (== (le s 112 8) 4096) (and (== (le s 96 8) n) (== (le s 104 8) n))))))
+
+  (fn relative (params (pc u64) (offset u64) (width u64)) u64
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (let span (<< (u64 1) (* 8 width)))
+      (let sum (+ pc offset))
+      (when (< offset (/ span 2))
+        (body
+          (return sum)))
+      (when (< sum span)
+        (body
+          (return 0)))
+      (return (- sum span))))
+
+  (fn between (params (v u64) (lo u64) (hi u64)) bool
+    (bounds (stack 64) (steps 64))
+
+    (body
+      (return (and (>= v lo) (<= v hi)))))
+
+  (meta modrm
+    "For 0x0f escapes, add 0x100 to the second opcode byte. Register 16 means no GPR written. Decode address bytes even on stack-neutral instructions. Only allow the seed-specific arithmetic on RSP. AH is not SPL without a REX prefix.")
+
+  (fn operand
+    (params (s (slice u8)) (pc u64) (op u64) (rex u64) (wide u64) (i (ref Instruction)))
+    bool
+    (uses (read s) (write i))
+    (bounds (stack 1024) (steps 32768))
+
+    (body
+      (let p i.end)
+      (let m (le s p 1))
+      (let mode (>> m 6))
+      (let group (& (>> m 3) 7))
+      (let reg (+ group (* 2 (& rex 4))))
+      (let rm (+ (& m 7) (* 8 (& rex 1))))
+      (var end u64 (+ p 1))
+      (when (!= mode 3)
+        (body
+          (var base u64 (& m 7))
+          (when (== base 4)
+            (body
+              (set! base (& (le s end 1) 7))
+              (set! end (+ end 1))))
+          (when (== mode 1)
+            (body
+              (set! end (+ end 1))))
+          (when (or (== mode 2) (and (== mode 0) (== base 5)))
+            (body
+              (set! end (+ end 4))))))
+      (var dst u64 16)
+      (var byte bool false)
+      (var imm u64 0)
+      (when (== mode 3)
+        (body
+          (set! dst rm)))
+      (when (== op 0xff)
+        (body
+          (when (or (== group 3) (> group 4))
+            (body
+              (return false)))
+          (when (or (== group 2) (== group 4))
+            (body
+              (when (== (le s pc 4) 0xc224ff41)
+                (body
+                  (set! i.tag Dispatch)
+                  (set! i.end end)
+                  (return true)))
+              (when (or (!= mode 3) (< rm 8))
+                (body
+                  (return false)))
+              (set! i.tag (select (== group 2) Call Jump))
+              (set! i.src rm)
+              (set! dst 16)))))
+      (when (or (== op 0x80) (or (== op 0x81) (== op 0x83)))
+        (body
+          (set! byte (== op 0x80))
+          (set! imm (select (== op 0x81) wide (u64 1)))
+          (when (== group 7)
+            (body
+              (set! dst 16)))
+          (when (== (le s pc 4) 0x08c48348)
+            (body
+              (set! i.tag Pop)
+              (set! dst 16)))))
+      (when (or (== op 0xf6) (== op 0xf7))
+        (body
+          (when (== group 1)
+            (body
+              (return false)))
+          (set! byte (== op 0xf6))
+          (when (== group 0)
+            (body
+              (set! imm (select byte (u64 1) wide))))
+          (when (or (== group 0) (>= group 4))
+            (body
+              (set! dst 16)))))
+      (when (or (== op 0xc6) (== op 0xc7))
+        (body
+          (when (!= group 0)
+            (body
+              (return false)))
+          (set! imm (select (== op 0xc6) (u64 1) wide))))
+      (when (or (== op 0xc0) (== op 0xc1))
+        (body
+          (set! imm 1)))
+      (when (or (== op 0x6b) (== op 0x1ba))
+        (body
+          (set! imm 1)))
+      (when (and (== op 0x1ba) (< group 4))
+        (body
+          (return false)))
+      (when
+        (or (or (== op 0x84) (== op 0x85)) (or (== op 0x1a3) (between op 0x38 0x3b)))
+        (body
+          (set! dst 16)))
+      (when
+        (or
+          (or (between op 0x8a 0x8d) (or (== op 0x6b) (== op 0x63)))
+          (or (or (== op 0x1af) (== op 0x1b6)) (== op 0x1be)))
+        (body
+          (set! dst reg)))
+      (when (and (< op 0x38) (>= (& op 0x7) 2))
+        (body
+          (set! dst reg)))
+      (when (and (or (< op 0x40) (between op 0x88 0x8b)) (== (& op 0x1) 0))
+        (body
+          (set! byte true)))
+      (when (== op 0x8d)
+        (body
+          (when (== mode 3)
+            (body
+              (return false)))
+          (when (and (== mode 1) (and (>= rm 8) (and (!= rm 12) (>= reg 8))))
+            (body
+              (set! i.tag Derive)
+              (set! i.src rm)
+              (set! i.arg (le s (+ p 1) 1))))))
+      (when (== dst 4)
+        (body
+          (if (and byte (== rex 0))
+            (body
+              (set! dst 0))
+            (body
+              (when
+                (or
+                  (!= pc 124)
+                  (or (!= (le s 120 3) 0xb6d231) (!= (le s pc 3) 0xd42948)))
+                (body
+                  (return false)))
+              (set! i.tag Alloc)
+              (set! i.arg (<< (le s 123 1) 8))))))
+      (set! i.reg dst)
+      (set! i.end (+ end imm))
+      (return true)))
+
+  (fn decode (params (s (slice u8)) (pc u64) (i (ref Instruction))) bool
+    (uses (read s) (write i))
+    (bounds (stack 2048) (steps 131072))
+
+    (body
+      (var p u64 pc)
+      (var op u64 (le s p 1))
+      (var prefix u64 0)
+      (var wide u64 4)
+      (when (or (== op 0x66) (between op 0xf2 0xf3))
+        (body
+          (set! prefix op)
+          (when (== prefix 0x66)
+            (body
+              (set! wide 2)))
+          (set! p (+ p 1))
+          (set! op (le s p 1))))
+      (var rex u64 0)
+      (when (between op 0x40 0x4f)
+        (body
+          (set! rex op)
+          (set! p (+ p 1))
+          (set! op (le s p 1))))
+      (when (and (== prefix 0x66) (!= (& rex 8) 0))
+        (body
+          (return false)))
+      (when
+        (and (>= prefix 0xf2) (not (or (between op 0xa4 0xa6) (between op 0xaa 0xae))))
+        (body
+          (return false)))
+      (when
+        (and
+          (== prefix 0x66)
+          (not
+            (or
+              (or (== op 0x3b) (== op 0x3d))
+              (or
+                (or (== op 0x81) (== op 0x8b))
+                (or (== op 0xab) (or (== op 0xb8) (== op 0xc7)))))))
+        (body
+          (return false)))
+      (when (== op 0xf)
+        (body
+          (set! p (+ p 1))
+          (set! op (+ 256 (le s p 1)))))
+      (set! p (+ p 1))
+      (set! i.end p)
+      (set! i.reg 16)
+      (let r (+ (& op 0x7) (* 8 (& rex 1))))
+      (when (or (between op 0x50 0x5f) (or (== op 0x68) (== op 0x6a)))
+        (body
+          (set! i.tag Push)
+          (when (between op 0x58 0x5f)
+            (body
+              (set! i.reg r)
+              (set! i.tag Pop)
+              (return (!= r 4))))
+          (when (>= op 0x68)
+            (body
+              (set! i.end (+ p (select (== op 0x68) 4 1)))))
+          (return true)))
+      (when (== op 0xc3)
+        (body
+          (set! i.tag Ret)
+          (return true)))
+      (when (between op 0xf8 0xf9)
+        (body
+          (return true)))
+      (when (== op 0x105)
+        (body
+          (set! i.tag Sys)
+          (when (or (== (le s (- pc 3) 3) 0x583c6a) (== (le s (- pc 5) 5) 0x3cb8))
+            (body
+              (set! i.tag Halt)))
+          (return true)))
+      (let short (or (between op 0x70 0x7f) (== op 0xeb)))
+      (when (or short (or (between op 0xe8 0xe9) (between op 0x180 0x18f)))
+        (body
+          (let w (select short 1 4))
+          (set! i.end (+ p w))
+          (set! i.tag Branch)
+          (when (== op 0xe8)
+            (body
+              (set! i.tag Call)))
+          (when (or (== op 0xe9) (== op 0xeb))
+            (body
+              (set! i.tag Jump)))
+          (set! i.arg (relative (+ p w) (le s p w) w))
+          (return true)))
+      (when (between op 0xb0 0xbf)
+        (body
+          (let w (select (< op 0xb8) (u64 1) (select (== (& rex 8) 8) (u64 8) wide)))
+          (when (and (== r 4) (or (> w 1) (!= rex 0)))
+            (body
+              (return false)))
+          (set! i.end (+ p w))
+          (set! i.reg r)
+          (when (and (>= r 8) (>= w 4))
+            (body
+              (let v (le s p w))
+              (when (and (>= v Base) (< v (+ Base (len s))))
+                (body
+                  (set! i.tag Pointer)
+                  (set! i.arg (- v Base))))))
+          (return true)))
+      (when (or (== op 0xa8) (and (< op 0x40) (between (& op 0x7) 4 5)))
+        (body
+          (set! i.end (+ p (select (== (& op 0x1) 0) (u64 1) wide)))
+          (return true)))
+      (when (between op 0x90 0x97)
+        (body
+          (set! i.reg r)
+          (return (!= r 4))))
+      (when
+        (or
+          (== op 0x99)
+          (or (between op 0xa4 0xa6) (or (between op 0xaa 0xac) (== op 0xae))))
+        (body
+          (return true)))
+      (when
+        (or
+          (or (and (< op 0x40) (< (& op 0x7) 4)) (or (== op 0x63) (== op 0x6b)))
+          (or
+            (or
+              (or (between op 0x80 0x81) (between op 0x83 0x85))
+              (or (between op 0x88 0x8b) (== op 0x8d)))
+            (or
+              (or (between op 0xc0 0xc1) (between op 0xc6 0xc7))
+              (or
+                (or (between op 0xd0 0xd3) (between op 0xf6 0xf7))
+                (or
+                  (or (== op 0xff) (== op 0x1a3))
+                  (or
+                    (or (== op 0x1af) (== op 0x1b6))
+                    (or (== op 0x1ba) (== op 0x1be))))))))
+        (body
+          (return (operand s pc op rex wide i))))
+      (return false)))
+
+  (meta worklist
+    "Indices are 1-based. Join only equal PC, live slots, return context and known code registers. Revisit a joined node on an increased depth. Back edges cannot create unlimited pushes.")
+
+  (fn queue (params (g (ref Graph)) (state State) (pc u64)) bool
+    (uses (write g))
+    (bounds (stack 512) (steps 16777216))
+
+    (body
+      (let s g.image)
+      (when (or (< pc Entry) (>= pc (len s)))
+        (body
+          (return false)))
+      (when (and (!= g.table 0) (>= pc g.table))
+        (body
+          (return false)))
+      (when (or (> state.depth (+ g.guard 32768)) (> state.slots 512))
+        (body
+          (return false)))
+      (when (and (== (le s (- pc 4) 6) 0x820fb0623b49) (!= state.pc (- pc 4)))
+        (body
+          (return false)))
+      (when (and (== (le s (- pc 3) 5) 0x820fec3948) (!= state.pc (- pc 3)))
+        (body
+          (return false)))
+      (when (== (le s pc 2) 0x050f)
+        (body
+          (when (and (== (le s (- pc 5) 5) 0x3cb8) (!= state.pc (- pc 5)))
+            (body
+              (return false)))
+          (when (and (== (le s (- pc 3) 3) 0x583c6a) (!= state.pc (- pc 1)))
+            (body
+              (return false)))))
+      (let head (at g.head pc))
+      (var k u64 head)
+      (while (!= k 0)
+        (decreases k)
+        (body
+          (let prior (at g.work k))
+          (when
+            (and
+              (and (== prior.parent state.parent) (== prior.slots state.slots))
+              (== prior.known state.known))
+            (body
+              (when (>= prior.depth state.depth)
+                (body
+                  (return true)))
+              (set! k 0)))
+          (when (!= k 0)
+            (body
+              (set! k prior.prev)))))
+      (let j (+ g.count 1))
+      (when (>= j (len g.work))
+        (body
+          (return false)))
+      (put g.work j state)
+      (set! (field (at g.work j) pc) pc)
+      (set! (field (at g.work j) prev) head)
+      (put g.head pc j)
+      (set! g.count j)
+      (return true)))
+
+  (fn mark (params (g (ref Graph)) (pc u64) (end u64)) bool
+    (uses (write g))
+    (bounds (stack 512) (steps 4096))
+
+    (body
+      (when (or (> end (len g.image)) (or (<= end pc) (> (- end pc) 15)))
+        (body
+          (return false)))
+      (when (and (!= g.table 0) (> end g.table))
+        (body
+          (return false)))
+      (let used (at g.mark pc))
+      (when (!= used 0)
+        (body
+          (return (== used (- end pc)))))
+      (for p (+ pc 1) end
+        (body
+          (when (!= (at g.mark p) 0)
+            (body
+              (return false)))
+          (put g.mark p 255)))
+      (put g.mark pc (- end pc))
+      (set! g.insns (+ g.insns 1))
+      (set! g.covered (+ g.covered (- end pc)))
+      (return true)))
+
+  (meta pointers
+    "asm0 initializes its code pointers once, via MOV rNd,imm32 and LEA rNd,[rMd+disp8]. A clobber kills the fact. Every invocation retains its own exact return context.")
+
+  (fn track (params (g (ref Graph)) (st (ref State)) (ins Instruction)) bool
+    (uses (write g st))
+    (bounds (stack 512) (steps 4096))
+
+    (body
+      (let tag ins.tag)
+      (var r u64 ins.reg)
+      (when (== tag Sys)
+        (body
+          (set! r 11)))
+      (when (not (between r 8 15))
+        (body
+          (return true)))
+      (let bit (<< (u64 1) r))
+      (let known st.known)
+      (set! st.known (& known (^ bit 0xffffffffffffffff)))
+      (when (and (!= tag Derive) (!= tag Pointer))
+        (body
+          (return true)))
+      (var target u64 ins.arg)
+      (when (== tag Derive)
+        (body
+          (let src ins.src)
+          (when (== (& known (<< 1 src)) 0)
+            (body
+              (return true)))
+          (set! target (relative (at g.address (- src 8)) target 1))))
+      (when (or (< target Entry) (>= target (len g.image)))
+        (body
+          (return false)))
+      (let prior (at g.address (- r 8)))
+      (when (and (!= prior 0) (!= prior target))
+        (body
+          (return false)))
+      (put g.address (- r 8) target)
+      (set! st.known (| st.known bit))
+      (return true)))
+
+  (meta dispatch
+    "Lisp0 decodes the rel32 handler table once. Enumerate all 73 handler edges with one abstract return frame (r15,r14); this is a structural model of well-formed VM dispatch, not a proof that arbitrary memory contains a legal opcode.")
+
+  (fn install (params (g (ref Graph))) bool
+    (uses (write g))
+    (bounds (stack 512) (steps 327680))
+
+    (body
+      (let s g.image)
+      (when (!= (le s 183 3) 0x358d48)
+        (body
+          (return false)))
+      (let table (relative 190 (le s 186 4) 4))
+      (when (or (< table 263) (!= (+ table (* 73 5)) (len s)))
+        (body
+          (return false)))
+      (when (!= (le s 190 8) 0x49b9d7894c)
+        (body
+          (return false)))
+      (when (!= (le s 198 8) 0x05c6834801466348)
+        (body
+          (return false)))
+      (when (!= (le s 206 8) 0xc9ff48ab48f00148)
+        (body
+          (return false)))
+      (when (!= (le s 214 6) 0xffffffea850f)
+        (body
+          (return false)))
+      (when (!= (le s 249 6) 0xe88148e08948)
+        (body
+          (return false)))
+      (when (!= (le s 259 4) 0xb0428949)
+        (body
+          (return false)))
+      (set! g.guard (le s 255 4))
+      (set! g.table table)
+      (return (== g.guard 2097152))))
+
+  (fn dispatch (params (g (ref Graph)) (state State)) bool
+    (uses (write g))
+    (bounds (stack 1024) (steps 2147483648))
+
+    (body
+      (let s g.image)
+      (let slots state.slots)
+      (when (or (== g.table 0) (or (> slots 4) (!= (& slots 1) 0)))
+        (body
+          (return false)))
+      (when (> state.depth (+ g.guard 16))
+        (body
+          (return false)))
+      (var vm State state)
+      (set! vm.slots 2)
+      (when (< vm.depth 16)
+        (body
+          (set! vm.depth 16)))
+      (for j 0 73
+        (body
+          (let p (+ g.table (* 5 j)))
+          (when (!= (at s p) 233)
+            (body
+              (return false)))
+          (let dst (relative (+ p 5) (le s (+ p 1) 4) 4))
+          (when (not (queue g vm dst))
+            (body
+              (return false)))))
+      (return true)))
+
+  (fn fatal (params (s (slice u8)) (target u64)) bool
+    (uses (read s))
+    (bounds (stack 512) (steps 8192))
+
+    (body
+      (return
+        (and
+          (== (le s target 8) 0x358d4800000002bf)
+          (== (le s (+ target 22) 4) 0xe85f050f)))))
+
+  (meta pairs
+    "The display loop saves rbp at slot 258. Collapse its guarded list of pushed pairs to one representative slot (259) at each guard. The cmp rsp,rbp / jb back edge drains one more; only the exit restores the two saved registers.")
+
+  (meta frames
+    "Lisp0 has input-dependent recursion. Analyze call targets with a fresh local floor and check balanced returns. Continue callers with zero net effect, except fatal, which consumes its return address as text and exits. A passing stack guard bounds incoming depth by the decoded limit. The maximum with this guard abstraction is a ceiling, not a concrete execution trace.")
+
+  (fn step (params (g (ref Graph)) (j u64)) bool
+    (uses (write g))
+    (bounds (stack 4096) (steps 4294967296))
+
+    (body
+      (let s g.image)
+      (let vm (!= g.table 0))
+      (var st State (at g.work j))
+      (let pc st.pc)
+      (when (> st.depth g.peak)
+        (body
+          (set! g.peak st.depth)))
+      (var ins Instruction)
+      (when (not (decode s pc (ref ins)))
+        (body
+          (return false)))
+      (let fresh (== (at g.mark pc) 0))
+      (let end ins.end)
+      (when (not (mark g pc end))
+        (body
+          (return false)))
+      (let tag ins.tag)
+      (when (== tag Halt)
+        (body
+          (set! g.exits (+ g.exits 1))
+          (return true)))
+      (when (== tag Dispatch)
+        (body
+          (return (dispatch g st))))
+      (when (not vm)
+        (body
+          (when (not (track g (ref st) ins))
+            (body
+              (return false)))))
+      (when (== tag Alloc)
+        (body
+          (when (or (== ins.arg 0) (!= st.depth 0))
+            (body
+              (return false)))
+          (set! st.depth ins.arg)))
+      (when (== tag Push)
+        (body
+          (when (== (& st.slots 255) 255)
+            (body
+              (return false)))
+          (set! st.depth (+ st.depth 8))
+          (set! st.slots (+ st.slots 1))))
+      (when (== tag Pop)
+        (body
+          (when (or (< st.depth 8) (== (& st.slots 255) 0))
+            (body
+              (return false)))
+          (set! st.depth (- st.depth 8))
+          (set! st.slots (- st.slots 1))))
+      (when (== tag Ret)
+        (body
+          (when (!= st.slots 256)
+            (body
+              (return false)))
+          (when vm
+            (body
+              (return true)))
+          (when (== st.parent 0)
+            (body
+              (return false)))
+          (var caller State (at g.work st.parent))
+          (when (!= (+ caller.depth 8) st.depth)
+            (body
+              (return false)))
+          (set! caller.known st.known)
+          (let prev caller.pc)
+          (return (queue g caller (+ prev (at g.mark prev))))))
+      (var target u64 ins.arg)
+      (when (and (or (== tag Call) (== tag Jump)) (!= ins.src 0))
+        (body
+          (let src ins.src)
+          (when (== (& st.known (<< 1 src)) 0)
+            (body
+              (return false)))
+          (set! target (at g.address (- src 8)))))
+      (when (== tag Call)
+        (body
+          (when (== pc target)
+            (body
+              (return false)))
+          (var callee State st)
+          (set! callee.depth (+ st.depth 8))
+          (set! callee.slots 256)
+          (if vm
+            (body
+              (if (fatal s target)
+                (body
+                  (set! callee.slots 1))
+                (body
+                  (when (not (queue g st end))
+                    (body
+                      (return false))))))
+            (body
+              (set! callee.parent j)))
+          (return (queue g callee target))))
+      (when (== tag Jump)
+        (body
+          (return (queue g st target))))
+      (when (== tag Branch)
+        (body
+          (when (and vm (== (le s (- pc 3) 5) 0x820fec3948))
+            (body
+              (when (or (!= st.slots 258) (!= (le s target 1) 91))
+                (body
+                  (return false)))
+              (var again State st)
+              (set! again.slots 259)
+              (when (not (queue g again target))
+                (body
+                  (return false)))
+              (return (queue g st end))))
+          (when (not (queue g st target))
+            (body
+              (return false)))
+          (when (and vm (== (le s (- pc 4) 6) 0x820fb0623b49))
+            (body
+              (when (!= (le s target 1) 0xe8)
+                (body
+                  (return false)))
+              (when (not (fatal s (relative (+ target 5) (le s (+ target 1) 4) 4)))
+                (body
+                  (return false)))
+              (when fresh
+                (body
+                  (set! g.guards (+ g.guards 1))))
+              (set! st.depth g.guard)
+              (when (and (== st.slots 259) (== (le s end 1) 83))
+                (body
+                  (set! st.slots 258)))))))
+      (return (queue g st end))))
+
+  (fn number (params (name (slice u8)) (value u64)) unit
+    (uses linux (read name))
+    (bounds (stack 256) (steps 8192))
+
+    (body
+      (var buf (array u8 22))
+      (var p u64 21)
+      (var v u64 value)
+      (put buf 21 10)
+      (while (or (== p 21) (> v 0))
+        (decreases p)
+        (body
+          (set! p (- p 1))
+          (put buf p (+ 48 (% v 10)))
+          (set! v (/ v 10))))
+      (assert (== (write 1 name) (len name)))
+      (assert (== (write 1 (window buf p (- 22 p))) (- 22 p)))
+      (return unit)))
+
+  (struct Counter (layout 8 8)
+    (controls u64 0))
+
+  (struct Report (layout 40 8)
+    (insns u64 0)
+    (covered u64 8)
+    (peak u64 16)
+    (guard u64 24)
+    (states u64 32))
+
+  (fn inspect (params (s (slice u8)) (vm bool) (budget u64) (out (ref Report))) bool
+    (uses (read s) (write out))
+    (bounds (stack 524288) (steps 70368744177664))
+
+    (body
+      (when (not (header s))
+        (body
+          (return false)))
+      (var graph Graph)
+      (let g (ref graph))
+      (set! g.image s)
+      (var work (array State 8192))
+      (var mark (array u8 16384))
+      (var head (array u32 16384))
+      (set! g.work (window work 0 8192))
+      (set! g.mark (window mark 0 16384))
+      (set! g.head (window head 0 16384))
+      (when vm
+        (body
+          (when (not (install g))
+            (body
+              (return false)))))
+      (var start State)
+      (when (not (queue g start Entry))
+        (body
+          (return false)))
+      (var j u64 1)
+      (while (<= j g.count)
+        (decreases (- (len g.work) j))
+        (body
+          (when (not (step g j))
+            (body
+              (return false)))
+          (set! j (+ j 1))))
+      (when (or (== g.exits 0) (and vm (!= g.guards 6)))
+        (body
+          (return false)))
+      (set! out.insns g.insns)
+      (set! out.covered g.covered)
+      (set! out.guard g.guard)
+      (set! out.states g.count)
+      (set! out.peak g.peak)
+      (return (<= g.peak budget))))
+
+  (fn limit (params (n u64)) u64
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (when (== n 261)
+        (body
+          (return 16392)))
+      (when (== n 1338)
+        (body
+          (return 72)))
+      (return 2097264)))
+
+  (fn patch (params (s (mut-slice u8)) (p u64) (width u64) (v u64)) unit
+    (uses (write s))
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (for i 0 width
+        (body
+          (put s (+ p i) (& (>> v (* i 8)) 255))))
+      (return unit)))
+
+  (meta controls
+    "Mutate one field, re-run the graph on the bytes (never execute them), then restore. Malformed cases must fail analysis itself. The larger DH allocation must instead decode successfully and exceed the stack budget.")
+
+  (fn reject
+    (params (s (mut-slice u8)) (p u64) (width u64) (v u64) (count (ref Counter))) unit
+    (uses (write s count))
+    (bounds (stack 532480) (steps 140737488355328))
+
+    (body
+      (let old (le s p width))
+      (assert (!= old v))
+      (call patch s p width v)
+      (var r Report)
+      (let ok (inspect s (> (len s) 2048) (limit (len s)) (ref r)))
+      (call patch s p width old)
+      (assert (not ok))
+      (assert (== r.peak (select (== p 123) 16648 0)))
+      (set! count.controls (+ count.controls 1))
+      (return unit)))
+
+  (meta inputs
+    "Read hex0 on fd 0, asm0 on fd 3, lisp0 on fd 4. No allocator, filesystem, extra modules or external decoder. A short read is not EOF.")
+
+  (fn load (params (fd u64) (buf (mut-slice u8))) u64
+    (uses linux (write buf))
+    (bounds (stack 256) (steps 4194304))
+
+    (body
+      (var n u64 0)
+      (while (< n (len buf))
+        (decreases (- (len buf) n))
+        (body
+          (let got (read fd (window buf n (- (len buf) n))))
+          (when (< got 0)
+            (body
+              (return 0)))
+          (when (== got 0)
+            (body
+              (return n)))
+          (set! n (+ n (u64 got)))))
+      (return 0)))
+
+  (meta cases
+    "hex0: truncation, magic, entry, extra PHDR, missing X, overrun, UD2, self-call and a recursive cycle through NOP, POP underflow, unbalanced RET, DH overrun, jump into an operand, jump outside RX. asm0: unknown indirect call. lisp0: bad dispatch opcode, changed limit, reversed stack check.")
+
+  (fn audit (params (fd u64) (out (ref Report)) (count (ref Counter))) bool
+    (uses linux (write out count))
+    (bounds (stack 589824) (steps 4503599627370496))
+
+    (body
+      (var buf (array u8 16385))
+      (let n (load fd buf))
+      (let s (window buf 0 n))
+      (when (not (inspect s (== fd 4) (limit n) out))
+        (body
+          (return false)))
+      (when (== fd 0)
+        (body
+          (when (or (!= n 261) (or (!= out.covered 141) (!= out.peak 16392)))
+            (body
+              (return false)))
+          (var scratch Report)
+          (assert (not (inspect (window s 0 (- n 1)) false 16392 (ref scratch))))
+          (set! count.controls (+ count.controls 1))
+          (call reject s 0 1 0 count)
+          (call reject s 24 8 (+ Base n) count)
+          (call reject s 56 2 2 count)
+          (call reject s 68 4 4 count)
+          (call reject s 96 8 (+ n 1) count)
+          (call reject s 120 2 0x0b0f count)
+          (call reject s 120 5 0xfffffffbe8 count)
+          (call reject s 120 6 0xfffffffae890 count)
+          (call reject s 120 1 0x58 count)
+          (call reject s 120 7 0xc35000000000e8 count)
+          (call reject s 123 1 0x41 count)
+          (call reject s 141 1 0xfc count)
+          (call reject s 120 5 0x01000000e9 count)
+          (return true)))
+      (when (== fd 3)
+        (body
+          (when (or (!= n 1338) (or (!= out.covered 1018) (!= out.peak 72)))
+            (body
+              (return false)))
+          (call reject s 0x142 1 0xd6 count)
+          (return true)))
+      (when (or (!= out.covered 7649) (!= out.peak 2097264))
+        (body
+          (return false)))
+      (call reject s (- n 365) 1 0 count)
+      (call reject s 255 4 2097160 count)
+      (call reject s 0x4e6 1 0x83 count)
+      (return true)))
+
+  (meta results
+    "checks counts distinct reachable instructions that pass decode and boundary checks, states includes revisits in different contexts. Stack values are bytes, not words. The VM ceiling is the guard plus the maximum unguarded excursion.")
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 1048576) (steps 18014398509481984))
+    (spec
+      (requires (linux-process))
+      (ensures (<= result 3)))
+
+    (body
+      (var hex Report)
+      (var asm Report)
+      (var lisp Report)
+      (var count Counter)
+      (when (not (audit 0 (ref hex) (ref count)))
+        (body
+          (return 1)))
+      (when (not (audit 3 (ref asm) (ref count)))
+        (body
+          (return 2)))
+      (when (not (audit 4 (ref lisp) (ref count)))
+        (body
+          (return 3)))
+      (call number "hex0_stack=" hex.peak)
+      (call number "asm0_stack=" asm.peak)
+      (call number "lisp0_guard=" lisp.guard)
+      (call number "lisp0_stack_ceiling=" lisp.peak)
+      (call number "seed_elf_states=" (+ hex.states (+ asm.states lisp.states)))
+      (call number "seed_elf_checks=" (+ hex.insns (+ asm.insns lisp.insns)))
+      (call number "seed_elf_controls=" count.controls)
+      (return 0))))
