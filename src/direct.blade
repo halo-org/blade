@@ -2285,7 +2285,7 @@
 
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 257288) (steps 72057594037927936))
+    (bounds (stack 257448) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -2874,7 +2874,7 @@
 
   (fn arith (params (c (ref Driver)) (id u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 257352) (steps 72057594037927936))
+    (bounds (stack 257512) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -3123,7 +3123,7 @@
 
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 257264) (steps 72057594037927936))
+    (bounds (stack 257424) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -3474,20 +3474,187 @@
       (call le o 0xc0b60fe8d348 6)
       (return true)))
 
+  (meta scan-span
+    "Inline a pure cursor helper over a byte class, optionally with a delimited run. The inner loop stops before the terminator, so test its membership at compile time. Hoist the descriptor but keep both source-limit and runtime length checks for each byte. Scratch: RAX base, RCX cursor, RDX length, RSI mask, RDI byte.")
+
+  (fn span-code (params (c (ref Driver)) (limit u64) (mask u64) (mark u64) (stop u64))
+    unit
+    (uses (write c))
+    (bounds (stack 304) (steps 1048576))
+
+    (body
+      (let o (field c out))
+      (call le o 0xbe48 2)
+      (call le o mask 8)
+      (let top (field o used))
+      (call le o 0xf981 2)
+      (call le o limit 4)
+      (let full (jump c 0x830f))
+      (call le o 0xd13948 3)
+      (call trap-edge c 0x830f)
+      (call le o 0x40ff83083cb60f 7)
+      (let high (jump c 0x830f))
+      (call le o 0xfea30f48 4)
+      (let miss (jump c 0x830f))
+      (let step (field o used))
+      (call le o 0xc1ff 2)
+      (call back-edge c top)
+      (call bind o miss)
+      (when (< mark 64)
+        (body
+          (call le o 0xff83 2)
+          (call byte o mark)
+          (let different (jump c 0x850f))
+          (let run (field o used))
+          (call le o 0xf981c1ff 4)
+          (call le o limit 4)
+          (let end (jump c 0x830f))
+          (call le o 0xd13948 3)
+          (call trap-edge c 0x830f)
+          (call le o 0x083c80 3)
+          (call byte o stop)
+          (call rel o (jump c 0x850f) run)
+          (when (and (< stop 64) (!= (& mask (<< (u64 1) stop)) 0))
+            (body
+              (call back-edge c step)))
+          (call bind o end)
+          (call bind o different)))
+      (call bind o high)
+      (call bind o full)
+      (call le o 0xc889 2)
+      (return unit)))
+
+  (fn scan-span (params (c (ref Driver)) (d u64) (arg u64) (end u64)) bool
+    (uses (write c))
+    (bounds (stack 27688) (steps 2251799813685248))
+
+    (body
+      (let p (+ arg 1))
+      (when (or (!= (next c p) end) (equal (word c arg) "unit"))
+        (body
+          (return false)))
+      (let source (find-slot c arg))
+      (when (== source 0)
+        (body
+          (return false)))
+      (let t (field (at (field c locals) (- source 1)) ty))
+      (when (or (not (descriptor t)) (!= (elem t) 2))
+        (body
+          (return false)))
+      (var vars (array u64 26))
+      (when (not (fits c (+ d 2) "(params (S (slice u8)) (I u32))" vars 0))
+        (body
+          (return false)))
+      (let body-id (last-child c d))
+      (let loop (+ body-id 1))
+      (when (!= (kind c loop) TokWhile)
+        (body
+          (return false)))
+      (let ret (next c loop))
+      (when (or (>= ret (next c body-id)) (!= (next c ret) (next c body-id)))
+        (body
+          (return false)))
+      (when
+        (or
+          (not (fits c ret "(return I)" vars 0))
+          (not (fits c (+ loop 1) "(< I #N)" vars 0)))
+        (body
+          (return false)))
+      (let limit (number c (at vars 13)))
+      (when (> limit 0xffffffff)
+        (body
+          (return false)))
+      (let first (+ (last-child c loop) 1))
+      (when (or (>= first ret) (not (fits c first "(let C (at S I))" vars 0)))
+        (body
+          (return false)))
+      (var test u64 (next c first))
+      (var mark u64 64)
+      (var stop u64 0)
+      (when (and (< test ret) (== (kind c test) TokIf))
+        (body
+          (when (or (!= (next c test) ret) (not (fits c (+ test 1) "(== C #M)" vars 0)))
+            (body
+              (return false)))
+          (let nested (next c (+ test 1)))
+          (when
+            (not
+              (fits c nested
+                "(body (while (and (< I #N) (!= (at S I) #T)) (body (set! I (+ I 1)))))"
+                vars 0))
+            (body
+              (return false)))
+          (set! mark (number c (at vars 12)))
+          (set! stop (number c (at vars 19)))
+          (when (or (>= mark 64) (or (> stop 255) (== mark stop)))
+            (body
+              (return false)))
+          (set! test (+ 1 (next c nested)))))
+      (when (or (>= test ret) (!= (kind c test) TokWhen))
+        (body
+          (return false)))
+      (let step (next c test))
+      (when (or (>= step ret) (!= (next c step) ret))
+        (body
+          (return false)))
+      (when (not (fits c step "(set! I (+ I 1))" vars 0))
+        (body
+          (return false)))
+      (when
+        (or
+          (!= (kind c (+ test 1)) 42)
+          (not (fits c (last-child c test) "(body (return I))" vars 0)))
+        (body
+          (return false)))
+      (var result (array u64 2))
+      (when (not (classify c (+ test 2) (at vars 2) result))
+        (body
+          (return false)))
+      (when (!= (at result 1) 0)
+        (body
+          (return false)))
+      (let mask (at result 0))
+      (when (and (< mark 64) (!= (& mask (<< (u64 1) mark)) 0))
+        (body
+          (return false)))
+      (let o (field c out))
+      (let saved (field o used))
+      (var ty u64 0)
+      (when (and (== (kind c p) TokName) (not (equal (word c p) "unit")))
+        (body
+          (set! ty (read-location c p true 8))))
+      (when (and (== (kind c p) 29) (== (+ p 3) end))
+        (body
+          (let base (+ p 1))
+          (when (and (== (kind c base) TokName) (not (equal (word c base) "unit")))
+            (body
+              (let bt (location c base true))
+              (when (!= bt 0)
+                (body
+                  (set! ty (field-slot c p bt (+ p 2) true))
+                  (call le o 0xc189 2)))))))
+      (when (!= ty 4)
+        (body
+          (set! (field o used) saved)
+          (return false)))
+      (call unpack c (location c arg true))
+      (call span-code c limit mask mark stop)
+      (return true)))
+
   (meta scratch-only
     "Try leaf substitutions before the call-site spill mask. The substitutions read local arguments and clobber only RAX/RCX/RDX/RSI/RDI and scratch vectors.")
 
   (fn local-call (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 27536) (steps 9007199254740992))
+    (bounds (stack 27784) (steps 9007199254740992))
 
     (body
       (let arg (+ id 1))
       (let end (next c id))
-      (when (or (< end (+ arg 2)) (> end (+ arg 3)))
+      (when (or (< end (+ arg 2)) (> end (+ arg 4)))
         (body
           (return 0)))
-      (when (or (!= (kind c arg) TokName) (!= (kind c (+ arg 1)) TokName))
+      (when (!= (kind c arg) TokName)
         (body
           (return 0)))
       (when (!= (primitive (word c id)) 0)
@@ -3498,6 +3665,12 @@
         (body
           (return 0)))
       (let t (resolve-type c (next c (+ d 2))))
+      (when (and (== t 4) (scan-span c d arg end))
+        (body
+          (return t)))
+      (when (or (> end (+ arg 3)) (!= (kind c (+ arg 1)) TokName))
+        (body
+          (return 0)))
       (when (and (== t 4) (byte-lookup c d arg end))
         (body
           (return t)))
@@ -3511,7 +3684,7 @@
 
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 257448) (steps 72057594037927936))
+    (bounds (stack 257608) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -3782,7 +3955,7 @@
 
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 257888) (steps 72057594037927936))
+    (bounds (stack 258048) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -4154,7 +4327,7 @@
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 258064) (steps 72057594037927936))
+    (bounds (stack 258224) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -4340,7 +4513,7 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 257392) (steps 144115188075855872))
+    (bounds (stack 257552) (steps 144115188075855872))
 
     (body
       (when (== (kind c a) TokName)
@@ -5131,7 +5304,7 @@
   (fn branch-if (params (c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (meta stack-fuel 4)
     (uses (write c))
-    (bounds (stack 292280) (steps 144115188075855872))
+    (bounds (stack 292440) (steps 144115188075855872))
 
     (body
       (let k (kind c id))
@@ -5320,7 +5493,7 @@
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 292592) (steps 288230376151711744))
+    (bounds (stack 292752) (steps 288230376151711744))
 
     (body
       (let o (field c out))
@@ -5665,7 +5838,7 @@
   (fn block (params (c (ref Driver)) (id u64)) unit
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 292664) (steps 288230376151711744))
+    (bounds (stack 292824) (steps 288230376151711744))
 
     (body
       (when (!= (kind c id) TokBody)
@@ -5825,7 +5998,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 291944) (steps 576460752303423488))
+    (bounds (stack 292104) (steps 576460752303423488))
 
     (body
       (let o (field c out))
