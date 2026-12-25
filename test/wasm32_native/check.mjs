@@ -194,6 +194,22 @@ writeFileSync(sample, fixture('(let x (+ p 7)) (let y (+ x x)) (return (+ x y))'
 assert.equal(load(compile(sample, 'chain')).run(5), 36);
 writeFileSync(sample, fixture('(let x (+ p 7)) (return (- 32768 x))'));
 assert.equal(load(compile(sample, 'once')).run(5), 32756);
+// A read can consume any pending set in a straight-line region. Both
+// directions of motion must account for intervening writes, even in chains.
+writeFileSync(sample, fixture('(let x (+ p 2)) (let y (* x x)) (let z (^ y p)) ' +
+    '(set! p (+ p 9)) (return (- (+ p z) (+ x y)))'));
+const scheduled = load(compile(sample, 'scheduled'));
+for (const p of [0, 127, 65536, -1]) {
+    const x = p+2, y = Math.imul(x, x);
+    assert.equal(scheduled.run(p), (p+9+(y^p)-x-y)|0);
+}
+writeFileSync(sample, raw('(let x (load32 p 0)) (let y (+ p 4)) (call store32 p 0 y) ' +
+    '(return (- (load32 p 0) x))'));
+const reload = load(compile(sample, 'reload'));
+new DataView(reload.memory.buffer).setUint32(5, 91, true);
+assert.equal(reload.run(5), 9-91);
+writeFileSync(sample, fixture('(let x (/ 7 p)) (let y (+ 5 p)) (return (and (!= p 0) (+ x y)))'));
+assert.throws(() => load(compile(sample, 'eager')).run(0), WebAssembly.RuntimeError);
 writeFileSync(sample, fixture('(var s u32 0) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
     '(body (var z u32 0) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
 const guards = load(compile(sample, 'guards'));
