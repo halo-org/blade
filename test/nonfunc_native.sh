@@ -54,6 +54,10 @@ for mode in dev release; do
             checks=$((checks+1))
         fi
     done
+    "$compiler" "--mode=$mode" --nonfunc src/arena.blade src/lex.blade src/parse.blade \
+        "$fixtures/frontend.blade" -o "$tmp/frontend"
+    "$tmp/frontend"
+    checks=$((checks+1))
     # Positivity is mandatory even without --nonfunc. Neither gate may
     # truncate a previously published executable on a failed recompile.
     for case in nested heap; do
@@ -122,6 +126,6 @@ for mode in dev release; do
     # Count rejections, native program exits, byte comparisons, cache hits
     # and the warm-cache rejection (not compilation or timing samples).
     checks=$((checks + count + 2 + 4 + 4 + 3 + 2))
-    printf '%s: 2 native programs, 4 rank claims, %s rejected modules\n' "$mode" "$count"
+    printf '%s: 5 native programs, 4 rank claims, %s rejected modules\n' "$mode" "$count"
 done
 printf 'nonfunc_checks=%s\n' "$checks"
