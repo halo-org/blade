@@ -1,0 +1,367 @@
+diff --git a/build/blade_ref_c/backend.h b/build/blade_ref_c/backend.h
+index 7d4c3cf..f03772d 100644
+--- a/build/blade_ref_c/backend.h
++++ b/build/blade_ref_c/backend.h
+@@ -13,5 +13,5 @@ typedef uint64_t Word;
+ typedef Word (*Entry)(Word, Word, Word);
+-enum { NF = 4, NB = 16, NV = 192, FIELDS = 4 };
++enum { NF = 4, NB = 16, NV = 768, FIELDS = 4 };
+ typedef enum {
+-    ARG, PHI, LIT, COPY, ADD, SUB, MUL, XOR, SHL, ADD32, ROR32,
++    ARG, PHI, LIT, COPY, ADD, SUB, MUL, XOR, BAND, SHR, SHL, ADD32, ROR32,
+     LOAD8, LOAD32, LOAD64, STORE64, GET, PUT, BOUNDS, CAN_INC,
+diff --git a/build/blade_ref_c/internal.h b/build/blade_ref_c/internal.h
+index 05c5220..fef7796 100644
+--- a/build/blade_ref_c/internal.h
++++ b/build/blade_ref_c/internal.h
+@@ -26,3 +26,3 @@ static inline bool dominates(const CFG *g, int a, int b) {
+ static inline bool commutes(Op op) {
+-    return op == ADD || op == ADD32 || op == MUL || op == XOR;
++    return op == ADD || op == ADD32 || op == MUL || op == XOR || op == BAND;
+ }
+diff --git a/build/blade_ref_c/mir.c b/build/blade_ref_c/mir.c
+index 5ee1326..dfdf3a0 100644
+--- a/build/blade_ref_c/mir.c
++++ b/build/blade_ref_c/mir.c
+@@ -19,3 +19,3 @@ static int arity(Op op) {
+     case ARG: case LIT: case JMP: case GET: return 0;
+-    case COPY: case SHL: case ROR32: case PUT: case CAN_INC: case RET: return 1;
++    case COPY: case SHL: case SHR: case ROR32: case PUT: case CAN_INC: case RET: return 1;
+     case STORE64: case CALL: return 3;
+@@ -44,3 +44,3 @@ bool inspect(const Fn *f, CFG *g, int nf) {
+             if (i.op != ARG && i.op != PHI) prefix = false;
+-            if ((i.op == SHL && i.k >= 64) || (i.op == ROR32 && i.k >= 32)) return false;
++            if (((i.op == SHL || i.op == SHR) && i.k >= 64) || (i.op == ROR32 && i.k >= 32)) return false;
+             if (i.op == CALL && i.k >= (unsigned)nf) return false;
+@@ -182,2 +182,4 @@ static Word eval(Op op, Word a, Word b, Word k) {
+     case XOR: return a ^ b;
++    case BAND: return a & b;
++    case SHR: return a >> k;
+     case SHL: return a << k;
+diff --git a/build/blade_ref_c/x64.c b/build/blade_ref_c/x64.c
+index ea144ab..7178df3 100644
+--- a/build/blade_ref_c/x64.c
++++ b/build/blade_ref_c/x64.c
+@@ -240,4 +240,4 @@ static void arith(Buf *a, Ins i, int d, int x, int y) {
+         move(a,r,x);
+-        if (i.op == SHL || i.op == ROR32) {
+-            rr(a,i.op == SHL,0xc1,i.op == SHL ? 4 : 1,r);
++        if (i.op == SHL || i.op == SHR || i.op == ROR32) {
++            rr(a,i.op != ROR32,0xc1,i.op == SHL ? 4 : i.op == SHR ? 5 : 1,r);
+             byte(a,i.k);
+@@ -249,3 +249,3 @@ static void arith(Buf *a, Ins i, int d, int x, int y) {
+         } else {
+-            int ext = i.op == SUB ? 5 : i.op == XOR ? 6 : 0;
++            int ext = i.op == SUB ? 5 : i.op == XOR ? 6 : i.op == BAND ? 4 : 0;
+             if (y < 0 && fits32(literal(a,y))) {
+@@ -387,3 +387,3 @@ static void emit(Buf *a, const Fn *f, const CFG *g, Tier tier, int index) {
+             case COPY: move(a,d,x); break;
+-            case ADD: case SUB: case MUL: case XOR: case SHL: case ADD32: case ROR32:
++            case ADD: case SUB: case MUL: case XOR: case BAND: case SHR: case SHL: case ADD32: case ROR32:
+                 arith(a,i,d,x,y); break;
+diff --git a/proto/blade_ref_c/Makefile b/proto/blade_ref_c/Makefile
+index 4537c21..26cfb8f 100644
+--- a/proto/blade_ref_c/Makefile
++++ b/proto/blade_ref_c/Makefile
+@@ -12,2 +12,5 @@ blade: $(SRC) common.h ir.h Makefile deps.sh ../../bench/ref_c/sha256.c
+
++extended:
++	$(CC) $(FLAGS) $(CFLAGS) $(SRC) $(addprefix $(OUT)/,$(LIB)) -Wl,--gc-sections -o $@
++
+ $(OUT)/mutation: blade validator_test.c
+diff --git a/proto/blade_ref_c/common.h b/proto/blade_ref_c/common.h
+index 8274546..e7f3942 100644
+--- a/proto/blade_ref_c/common.h
++++ b/proto/blade_ref_c/common.h
+@@ -7,3 +7,3 @@
+
+-enum { SOURCE_MAX = 65536, NODE_MAX = 8192, INPUTS = 16, CELLS = 64,
++enum { SOURCE_MAX = 65536, NODE_MAX = 8192, INPUTS = 16, CELLS = 136,
+        MAX_STEPS = 100000, STACK_MAX = 131072, IMAGE_MAX = 131072 };
+@@ -18,2 +18,4 @@ extern unsigned witness;
+ extern int domain, cells;
++extern unsigned output_bytes;
++extern bool output_file;
+ extern uint64_t stack_limit, helper_limit;
+diff --git a/proto/blade_ref_c/elf.c b/proto/blade_ref_c/elf.c
+index 9f43c59..5242641 100644
+--- a/proto/blade_ref_c/elf.c
++++ b/proto/blade_ref_c/elf.c
+@@ -3,2 +3,13 @@
+
++static void syscall_nr(XCode *c, int nr) {
++    x_imm(c, X_MOV, 32, xr(X_AX), nr);
++    x_simple(c, X_SYSCALL);
++}
++
++static void write_output(XCode *c) {
++    x_alu(c, X_MOV, 64, X_SI, xr(X_SP), 0);
++    x_imm(c, X_MOV, 32, xr(X_DX), output_bytes);
++    syscall_nr(c, 1);
++}
++
+ size_t pack_elf(uint8_t *elf, const void *machine, size_t size) {
+@@ -15,2 +26,22 @@ size_t pack_elf(uint8_t *elf, const void *machine, size_t size) {
+     x_branch(&c, X_CALL, &entry, 0);
++    if (output_bytes) {
++        x_alu(&c, X_MOV, 64, X_R12, xr(X_AX), 0);
++        if (output_file) {
++            x_imm(&c, X_MOV, 32, xr(X_DI), 4294967196);
++            x_imm(&c, X_SUB, 64, xr(X_SP), 8);
++            x_imm(&c, X_MOV, 64, xr(X_AX), 0x746c75736572); /* result */
++            x_alu(&c, X_MOV, 64, X_AX, xm(X_SP, 0), 1);
++            x_alu(&c, X_MOV, 64, X_SI, xr(X_SP), 0);
++            x_imm(&c, X_MOV, 32, xr(X_DX), 577);
++            x_imm(&c, X_MOV, 32, xr(X_R10), 420);
++            syscall_nr(&c, 257);
++            x_imm(&c, X_ADD, 64, xr(X_SP), 8);
++            x_alu(&c, X_MOV, 64, X_DI, xr(X_AX), 0);
++            write_output(&c);
++            syscall_nr(&c, 3);
++        }
++        x_imm(&c, X_MOV, 32, xr(X_DI), 1);
++        write_output(&c);
++        x_alu(&c, X_MOV, 64, X_AX, xr(X_R12), 0);
++    }
+     x_bind(&c, &exit);
+diff --git a/proto/blade_ref_c/lower.c b/proto/blade_ref_c/lower.c
+index 8a21c1f..4703f1c 100644
+--- a/proto/blade_ref_c/lower.c
++++ b/proto/blade_ref_c/lower.c
+@@ -17,2 +17,6 @@ static int block, base, result;
+ static bool ghost;
++static int record, first_owner;
++static bool records[NV], views[NV], stdout_cap;
++unsigned output_bytes;
++bool output_file;
+
+@@ -101,2 +105,14 @@ static int checked_index(int n, Binding *a, int index) {
+
++/* Word-aligned records and static windows lower to checked regions.
++   These additional forms are local to a single function, never passed. */
++static int field(int n, int *ptr) {
++    Binding *b = array_at(child(n, 0));
++    int key = child(n, 1);
++    if (!records[b->id]) reject(n, "record.required", 0, 0);
++    *ptr = b->id;
++    for (int i = 0; i < extent(b->type); i++)
++        if (same_name(child(record, i+2), key)) return literal(n, U64, i);
++    reject(key, "unknown.field", 0, 0);
++}
++
+ static int expression(int n, int want) {
+@@ -110,2 +126,3 @@ static int expression(int n, int want) {
+         Binding *a = array_at(child(n, 0));
++        if (records[a->id]) reject(n, "array.required", 0, 0);
+         if (is(n, "len")) return literal(n, U64, extent(a->type));
+@@ -114,2 +131,11 @@ static int expression(int n, int want) {
+     }
++    if (is(n, "field")) {
++        int ptr, i = field(n, &ptr);
++        return emit(n, U64, (Ins){LOAD64, {ptr, i}, 0});
++    }
++    if (is(n, ">>") || is(n, "ror32")) {
++        int x = expr(child(n, 0), U64), last = child(n, 1);
++        if (ast[last].end != ast[n].end) reject(n, "arity", 0, 0);
++        return emit(n, U64, (Ins){is(n, ">>") ? SHR : ROR32, {x}, numeric(last)});
++    }
+     Op op;
+@@ -118,2 +144,3 @@ static int expression(int n, int want) {
+     else if (is(n, "*")) op = MUL;
++    else if (is(n, "&")) op = BAND;
+     else if (is(n, "^")) op = XOR;
+@@ -237,4 +264,22 @@ static void loop(int n) {
+ static void variable(int n) {
+-    int name = child(n, 0), ty = type_of(child(n, 1));
+-    int init = child(n, 2);
++    int name = child(n, 0), type = child(n, 1), init = child(n, 2);
++    if (is(type, "slice") || is(type, "mut-slice")) {
++        if (mir.n != 1 || !is(child(type, 0), "u64") || !is(init, "window"))
++            reject(n, "unsupported.view", 0, 0);
++        Binding *a = array_at(child(init, 0));
++        uint64_t start = numeric(child(init, 1)), len = numeric(child(init, 2));
++        if (!a->mutable || element(a->type) != U64 || records[a->id] || views[a->id] ||
++            ast[child(init, 2)].end != ast[init].end || !len)
++            reject(n, "unsupported.view", 0, 0);
++        require_order(n, "window.start", start, extent(a->type), false);
++        require_order(n, "window.length", len, extent(a->type) - start, false);
++        int offset = literal(n, U64, 8 * start);
++        int ptr = emit(n, ARRAY_TYPE + len, (Ins){ADD, {a->id, offset}, 0});
++        a->mutable = false;
++        views[ptr] = true;
++        bind(name, value_type(ptr), ptr, is(type, "mut-slice"));
++        return;
++    }
++    bool rec = record && same_name(type, child(record, 0));
++    int ty = rec ? ARRAY_TYPE + (int)numeric(child(child(record, 1), 0))/8 : type_of(type);
+     if (ty < ARRAY_TYPE) {
+@@ -245,3 +290,3 @@ static void variable(int n) {
+     int length = extent(ty);
+-    if (fn != function || !is(init, "values") || !ast[init].list)
++    if (fn != function || (rec ? !same_name(init, type) : !is(init, "values")) || !ast[init].list)
+         reject(init, "array.owner.required", 0, 0);
+@@ -250,2 +295,4 @@ static void variable(int n) {
+     int ptr = emit(n, ty, (Ins){ADD, {base, off}, 0});
++    if (!cells) first_owner = ptr;
++    records[ptr] = rec;
+     cells += length;
+@@ -262,2 +309,36 @@ static void variable(int n) {
+
++/* A closed output effect: write a complete first u64 array to stdout,
++   optionally also to a freshly created local file. Parse the whole suffix
++   before committing to codegen. No early returns or effects in helpers. */
++static int output(int n) {
++    int owner = 0;
++    if (output_file) {
++        int fd = child(n, 0), open = child(n, 1), write = ast[n].end;
++        if (write >= ast[fn->body].end) reject(n, "file.effect", 0, 0);
++        int close = ast[write].end;
++        if (close >= ast[fn->body].end) reject(n, "file.effect", 0, 0);
++        for (int i = 0; i < env.n; i++) if (same_name(fd, env.slot[i].name))
++            reject(fd, "duplicate.local", 0, 0);
++        if (!is(n, "let") || !is(open, "openat") || numeric(child(open, 0)) != 4294967196 ||
++            !is(child(open, 1), "\"result\"") || numeric(child(open, 2)) != 577 ||
++            numeric(child(open, 3)) != 420 || ast[child(open, 3)].end != ast[open].end ||
++            !is(write, "call") || !is(child(write, 0), "write") || !same_name(fd, child(write, 1)) ||
++            ast[child(write, 2)].end != ast[write].end || !is(close, "call") ||
++            !is(child(close, 0), "close") || !same_name(fd, child(close, 1)) ||
++            ast[child(close, 1)].end != ast[close].end) reject(n, "file.effect", 0, 0);
++        owner = array_at(child(write, 2))->id;
++        n = ast[close].end;
++    }
++    if (n >= ast[fn->body].end) reject(n, "stdout.effect", 0, 0);
++    int ret = ast[n].end;
++    if (ret >= ast[fn->body].end || !is(n, "call") || !is(child(n, 0), "write") || numeric(child(n, 1)) != 1 ||
++        ast[child(n, 2)].end != ret || !is(ret, "return") || ast[child(ret, 0)].list ||
++        ast[ret].end != ast[fn->body].end) reject(n, "stdout.effect", 0, 0);
++    Binding *b = array_at(child(n, 2));
++    if (b->id != first_owner || (owner && owner != b->id) || records[b->id] ||
++        element(b->type) != U64) reject(n, "output.region", 0, 0);
++    output_bytes = 8 * extent(b->type);
++    return n;
++}
++
+ static void body(int node) {
+@@ -267,2 +348,7 @@ static void body(int node) {
+         int name = child(n, 0);
++        if (node == fn->body && stdout_cap &&
++            ((is(n, "let") && is(child(n, 1), "openat")) || is(n, "call"))) {
++            n = output(n);
++            continue;
++        }
+         if (is(n, "var")) variable(n);
+@@ -273,2 +359,8 @@ static void body(int node) {
+         } else if (is(n, "set!")) {
++            if (ast[name].list && is(name, "field")) {
++                int ptr, i = field(name, &ptr);
++                int v = expr(child(n, 1), U64);
++                emit(n, 0, (Ins){STORE64, {ptr, i, v}, 0});
++                continue;
++            }
+             Binding *b = lookup(name);
+@@ -278,2 +370,3 @@ static void body(int node) {
+             Binding *a = array_at(name);
++            if (records[a->id]) reject(n, "array.required", 0, 0);
+             if (!a->mutable) reject(n, "capability.write", 0, 0);
+@@ -283,2 +376,3 @@ static void body(int node) {
+         } else if (is(n, "return")) {
++            if (stdout_cap && !output_bytes) reject(n, "missing.output", 0, 0);
+             result = expr(name, fn->result);
+@@ -311,2 +405,8 @@ static void signature(Function *f) {
+     CHILDREN(effect, uses) {
++        if (f == function && !ast[effect].list) {
++            if (is(effect, "stdout") && !stdout_cap) stdout_cap = true;
++            else if (is(effect, "files") && !output_file) output_file = true;
++            else reject(effect, "ambient.effect", 0, 0);
++            continue;
++        }
+         if (!ast[effect].list || (!is(effect, "write") && !is(effect, "read")))
+@@ -349,2 +449,16 @@ void derive(void) {
+     for (int n = ast[imports].end; n < ast[1].end; n = ast[n].end) {
++        if (is(n, "struct")) {
++            int layout = child(n, 1), count = 0;
++            if (record || numeric(child(layout, 1)) != 8) reject(n, "layout", 0, 0);
++            record = n;
++            for (int f = ast[layout].end; f < ast[n].end; f = ast[f].end) {
++                for (int i = 0; i < count; i++)
++                    if (same_name(f, child(n, i+2))) reject(f, "duplicate.field", 0, 0);
++                if (!is(child(f, 0), "u64") || numeric(child(f, 1)) != 8u*count++)
++                    reject(f, "field.layout", 0, 0);
++            }
++            if (count > CELLS || numeric(child(layout, 0)) != 8u*count)
++                reject(n, "record.size", count, CELLS);
++            continue;
++        }
+         if (!is(n, "fn")) reject(n, "unsupported.declaration", 0, 0);
+@@ -359,2 +473,4 @@ void derive(void) {
+     }
++    if (((record || stdout_cap) && mir.n != 1) || (output_file && !stdout_cap))
++        reject(1, "closed.effects", 0, 0);
+     if (!function[0].node || function[0].arity > 1 ||
+diff --git a/proto/blade_ref_c/main.c b/proto/blade_ref_c/main.c
+index 0ed3f91..b260305 100644
+--- a/proto/blade_ref_c/main.c
++++ b/proto/blade_ref_c/main.c
+@@ -69,3 +69,3 @@ int main(int argc, char **argv) {
+         "\"trusted\":[\"S1 lowering\",\"finite VCGen\",\"T20 checker\",\"K3\","
+-        "\"x86 model\",\"Linux stack and exit ABI\",\"SHA256\"]}\n",
++        "\"x86 model\",\"Linux stack and closed file ABI\",\"SHA256\"]}\n",
+         audit ? "audit" : "trust-manifest", tier == RELEASE ? "release" : "dev", src, binary,
+diff --git a/proto/blade_ref_c/validate.c b/proto/blade_ref_c/validate.c
+index e33e86e..ee0ba5c 100644
+--- a/proto/blade_ref_c/validate.c
++++ b/proto/blade_ref_c/validate.c
+@@ -4,3 +4,3 @@
+ /* Replay the actual linked bytes under the independent ISA model. Validate
+-   every legal input plus the ABI rejection edge. Only exit is permitted. */
++   every legal input plus the ABI rejection edge. Check the entire effect trace. */
+ enum { BASE = 0x400000, RAM = IMAGE_MAX + PAGE + STACK_MAX + PAGE };
+@@ -26,2 +26,4 @@ void validate_elf(const uint8_t *elf, size_t size) {
+         uint64_t child_sp = 0;
++        bool outside = witness == (unsigned)domain;
++        unsigned next = outside || !output_bytes ? 4 : output_file ? 0 : 3;
+         while (limit--) {
+@@ -30,2 +32,3 @@ void validate_elf(const uint8_t *elf, size_t size) {
+             if (pc < BASE + 120 || pc >= BASE + size) reject(0, "tval.pc", pc, size);
++            uint64_t *r = vm.cpu.gpr, nr = r[RAX];
+             enum X86Result status = x86_step(&vm, &op);
+@@ -42,5 +45,21 @@ void validate_elf(const uint8_t *elf, size_t size) {
+             if (status == HALT && vm.os.exited) break;
+-            if (status != STEP || op == SYSCALL) reject(0, "tval.decode", pc, status);
++            if (status != STEP) reject(0, "tval.decode", pc, status);
++            if (op == SYSCALL) {
++                if (next == 0) {
++                    if (nr != 257 || r[RAX] != 3 || r[RDI] != 4294967196 || r[RDX] != 577 ||
++                        r[R10] != 420 || strcmp(vm.os.files[3].path, "result"))
++                        reject(0, "tval.open", nr, r[RAX]);
++                } else if (next == 1 || next == 3) {
++                    int fd = next == 1 ? 3 : 1;
++                    File *file = &vm.os.files[fd];
++                    if (nr != 1 || r[RDI] != (unsigned)fd || r[RSI] != workspace ||
++                        r[RDX] != output_bytes || file->size != output_bytes ||
++                        memcmp(file->bytes, expected[witness].words, output_bytes))
++                        reject(0, "tval.write", nr, r[RAX]);
++                } else if (next != 2 || nr != 3 || r[RAX] || r[RDI] != 3)
++                    reject(0, "tval.syscall", nr, next);
++                next++;
++            }
+         }
+-        bool outside = witness == (unsigned)domain;
++        if (next != 4) reject(0, "tval.missing.output", next, 4);
+         uint64_t answer = outside ? 125 : expected[witness].result;
+diff --git a/proto/blade_ref_c/verify.c b/proto/blade_ref_c/verify.c
+index 52008b3..eca9fed 100644
+--- a/proto/blade_ref_c/verify.c
++++ b/proto/blade_ref_c/verify.c
+@@ -63,2 +63,11 @@ static Word execute(int f, Word arg[3], unsigned depth) {
+                 break;
++            case BAND: v[id] = x & y; break;
++            case SHR:
++                require_order(s.node, "shift", i.k, 64, true);
++                v[id] = x >> i.k;
++                break;
++            case ROR32:
++                require_order(s.node, "rotate", i.k, 32, true);
++                v[id] = ((uint32_t)x >> i.k) | ((uint32_t)x << ((32-i.k)&31));
++                break;
+             case XOR: v[id] = x ^ y; break;
