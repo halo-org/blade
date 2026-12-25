@@ -111,6 +111,7 @@ if [ "$full" -eq 1 ]; then
     run 'portable filters' 'portable_checks portable_runs portable_v8_runs' ./test/blade/check_portable.sh build
     printf '    %s\n' "$output"
     run 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls' ./test/blade/check_utf8.sh build
+    run 'sans-IO HTTP/1.1' 'http1_images http1_audits http1_controls' ./test/blade/check_http1.sh build
     run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
     run 'LZ77 blocks' 'compress_runs compress_audits compress_controls' \
         ./test/blade/check_compress.sh build

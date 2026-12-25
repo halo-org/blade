@@ -1,0 +1,420 @@
+(module TestHttp1
+  (export main)
+  (import Http1)
+
+  (meta fixtures
+    "Caret and tilde stand for CR and HTAB, which cannot appear literally in Blade strings.")
+
+  (fn unpack (params (out (mut-slice u8)) (text (slice u8))) unit
+    (uses (write out) (read text))
+    (bounds (stack 48) (heap 0) (steps 8723))
+
+    (body
+      (assert (<= (len text) (len out)))
+      (assert (<= (len text) 256))
+      (for i 0 256
+        (body
+          (when (== i (len text))
+            (body
+              (return unit)))
+          (let c (at text i))
+          (put out i (select (== c 94) (u8 13) (select (== c 126) (u8 9) c)))))
+
+      (return unit)))
+
+  (fn same (params (a (slice u8)) (b (slice u8))) unit
+    (uses (read a b))
+    (bounds (stack 40) (heap 0) (steps 5395))
+
+    (body
+      (assert (== (len a) (len b)))
+      (assert (<= (len a) 256))
+      (for i 0 256
+        (body
+          (when (== i (len a))
+            (body
+              (return unit)))
+          (assert (== (at a i) (at b i)))))
+
+      (return unit)))
+
+  (meta splits
+    "Schedule zero delivers the suffix in one piece, schedule one trickles bytes and other seeds vary chunk lengths deterministically. Redeliver unconsumed bytes before advancing the receive window.")
+
+  (fn replay
+    (params
+      (src (slice u8))
+      (first u64)
+      (schedule u64)
+      (valid bool)
+      (payload (slice u8))) unit
+    (uses (read src payload))
+    (bounds (stack 1848) (heap 0) (steps 15699182497))
+
+    (body
+      (var r HttpReader)
+      (var seed u64 schedule)
+      (var pos u64 0)
+      (var stop u64 first)
+      (var bytes u64 0)
+      (var request bool false)
+      (var headers bool false)
+      (for step 0 260
+        (body
+          (let chunk (window src pos (- stop pos)))
+          (let e (http-read (ref r) chunk (== stop (len src))))
+          (assert (<= e.consumed (len chunk)))
+          (set! pos (+ pos e.consumed))
+          (when (== e.kind HttpKind.Bad)
+            (body
+              (assert (not valid))
+              (assert (not (http-next (ref r))))
+              (let again (http-read (ref r) "ignored" false))
+              (assert (and (== again.consumed 0) (== again.kind HttpKind.Bad)))
+              (return unit)))
+          (when (== e.kind HttpKind.Done)
+            (body
+              (assert (and valid headers))
+              (assert (== pos (len src)))
+              (assert (and (== bytes (len payload)) (== r.size bytes)))
+              (assert (http-next (ref r)))
+              (return unit)))
+          (when (== e.kind HttpKind.More)
+            (body
+              (assert (== pos stop))
+              (assert (< stop (len src)))))
+          (when (== e.kind HttpKind.Request)
+            (body
+              (assert (not request))
+              (assert (> r.name 0))
+              (assert (and (> r.end r.start) (== (at r.line r.start) 47)))
+              (set! request true)))
+          (when (== e.kind HttpKind.Header)
+            (body
+              (assert (and request (not headers)))
+              (assert (and (> r.name 0) (== (at r.line r.name) 58)))
+              (assert (and (> r.start r.name) (>= r.end r.start)))))
+          (when (== e.kind HttpKind.Headers)
+            (body
+              (assert (and (and request r.host) (not headers)))
+              (set! headers true)))
+          (when (== e.kind HttpKind.Data)
+            (body
+              (assert (and headers (> e.consumed 0)))
+              (when valid
+                (body
+                  (assert (<= (+ bytes e.consumed) (len payload)))
+                  (call same
+                    (window chunk 0 e.consumed)
+                    (window payload bytes e.consumed))))
+              (set! bytes (+ bytes e.consumed))))
+          (when (and (== pos stop) (< pos (len src)))
+            (body
+              (set! seed (+ (* 1664525 seed) 1013904223))
+              (let size
+                (select
+                  (== schedule 0)
+                  (u64 256)
+                  (select (== schedule 1) (u64 1) (+ 1 (% (>> seed 16) 19)))))
+              (set! stop (select (> (+ pos size) (len src)) (len src) (+ pos size)))))))
+
+      (assert false)
+      (return unit)))
+
+  (fn exercise (params (wire (slice u8)) (valid bool) (payload (slice u8))) unit
+    (uses (read wire payload))
+    (bounds (stack 2240) (heap 0) (steps 4301576017760))
+
+    (body
+      (var input (array u8 256))
+      (call unpack input wire)
+      (let src (window input 0 (len wire)))
+      (for i 0 257
+        (body
+          (when (<= i (len wire))
+            (body
+              (call replay src i 0 valid payload)))))
+
+      (for seed 1 18
+        (body
+          (call replay src 0 seed valid payload)))
+
+      (return unit)))
+
+  (fn valid-cases (params) unit
+    (bounds (stack 2280) (heap 0) (steps 21507880088828))
+
+    (body
+      (call exercise "GET / HTTP/1.1^\nHost: a^\n^\n" true "")
+      (call exercise
+        "HEAD /a%2F?a=1&b=x HTTP/1.1^\nhOSt:~www.example.org:8080~^\nX-Empty:^\nContent-Length: 000^\n^\n"
+        true "")
+      (call exercise "POST / HTTP/1.1^\nContent-Length:~5 ^\nHost: a^\n^\na\nbcd" true
+        "a\nbcd")
+      (call exercise
+        "PUT / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n0^\n^\n" true "")
+      (call exercise
+        "PATCH /b HTTP/1.1^\nHOST: a^\nTRANSFER-Encoding:~ChUnKeD ^\n^\nA^\n0123456789^\n00b^\nhello world^\n00^\n^\n"
+        true "0123456789hello world")
+      (return unit)))
+
+  (fn reject (params (wire (slice u8))) unit
+    (uses (read wire))
+    (bounds (stack 2280) (heap 0) (steps 4301576017768))
+
+    (body
+      (call exercise wire false "")
+      (return unit)))
+
+  (fn invalid-cases (params) unit
+    (bounds (stack 2304) (heap 0) (steps 167761464693072))
+
+    (body
+      (call reject "")
+      (call reject "CONNECT / HTTP/1.1^\nHost: a^\n^\n")
+      (call reject "GET / HTTP/1.1^")
+      (call reject "GET / HTTP/1.1^\nHost: a^\n")
+      (call reject "GET / HTTP/1.1\nHost: a^\n^\n")
+      (call reject "GET / HTTP/1.1^xHost: a^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: a\n^\n")
+      (call reject "G(T / HTTP/1.1^\nHost: a^\n^\n")
+      (call reject "GET  / HTTP/1.1^\nHost: a^\n^\n")
+      (call reject "GET / HTTP/1.0^\nHost: a^\n^\n")
+      (call reject "GET /#bad HTTP/1.1^\nHost: a^\n^\n")
+      (call reject "GET /%ff%2 HTTP/1.1^\nHost: a^\n^\n")
+      (call reject "GET / HTTP/1.1^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost:^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: a^\nHost: b^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: x:65536^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: a^\n continuation^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: a^\n~X: y^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: a^\nb@d: x^\n^\n")
+      (call reject "GET / HTTP/1.1^\nHost: a^\nContent-Length : 0^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nContent-Length: 0^\ncontent-length: 0^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nContent-Length: 1^\nContent-Length: 0^\n^\nx")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nContent-Length: 0^\nTransfer-Encoding: chunked^\n^\n0^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\nCONTENT-LENGTH: 0^\n^\n0^\n^\n")
+      (call reject "POST / HTTP/1.1^\nHost: a^\nContent-Length: 0,0^\n^\n")
+      (call reject "POST / HTTP/1.1^\nHost: a^\nContent-Length: +1^\n^\nx")
+      (call reject "POST / HTTP/1.1^\nHost: a^\nContent-Length:^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nContent-Length: 18446744073709551616^\n^\n")
+      (call reject "POST / HTTP/1.1^\nHost: a^\nContent-Length: 2^\n^\nx")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: gzip, chunked^\n^\n0^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\nTransfer-Encoding: chunked^\n^\n0^\n^\n")
+      (call reject "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\ng^\n")
+      (call reject "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n 0^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n0;foo^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n1^\nxy^\n0^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n1^\nx^\n0^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n0^\nX: y^\n^\n")
+      (call reject
+        "POST / HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n10000000000000000^\n")
+      (return unit)))
+
+  (fn pipeline (params) unit
+    (bounds (stack 2168) (heap 0) (steps 966377342))
+
+    (body
+      (let first
+        "POST /x HTTP/1.1^\nHost: a^\nTransfer-Encoding: chunked^\n^\n2^\nab^\n0^\n^\n")
+      (let second "GET /y HTTP/1.1^\nHost: b^\n^\n")
+      (var bytes (array u8 256))
+      (call unpack bytes first)
+      (call unpack (window bytes (len first) (len second)) second)
+      (let n (+ (len first) (len second)))
+      (var pos u64 0)
+      (var done u64 0)
+      (var r HttpReader)
+      (assert (not (http-next (ref r))))
+      (for i 0 16
+        (body
+          (let e (http-read (ref r) (window bytes pos (- n pos)) true))
+          (assert (!= e.kind HttpKind.Bad))
+          (set! pos (+ pos e.consumed))
+          (when (== e.kind HttpKind.Request)
+            (body
+              (if (== done 0)
+                (body
+                  (call same (window r.line 0 r.name) "POST")
+                  (call same (window r.line r.start (- r.end r.start)) "/x"))
+                (body
+                  (call same (window r.line 0 r.name) "GET")
+                  (call same (window r.line r.start (- r.end r.start)) "/y")))))
+          (when (== e.kind HttpKind.Done)
+            (body
+              (let again (http-read (ref r) (window bytes pos (- n pos)) true))
+              (assert (and (== again.kind HttpKind.Done) (== again.consumed 0)))
+              (when (== done 1)
+                (body
+                  (assert (and (== pos n) (== r.size 0)))
+                  (return unit)))
+              (assert (and (== pos (len first)) (== r.size 2)))
+              (assert (http-next (ref r)))
+              (set! done 1)))))
+
+      (assert false)
+      (return unit)))
+
+  (fn event (params (r (ref HttpReader)) (line (slice u8)) (kind HttpKind)) unit
+    (uses (write r) (read line))
+    (bounds (stack 880) (heap 0) (steps 30196635))
+
+    (body
+      (var bytes (array u8 256))
+      (call unpack bytes line)
+      (let e (http-read r (window bytes 0 (len line)) false))
+      (assert (== e.kind kind))
+      (when (!= kind HttpKind.Bad)
+        (body
+          (assert (== e.consumed (len line)))))
+      (return unit)))
+
+  (fn limits (params) unit
+    (bounds (stack 8608) (heap 0) (steps 31697448777))
+
+    (body
+      (var a HttpReader)
+      (call event (ref a) "GET / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref a) "Content-Length: 1048577^\n" HttpKind.Bad)
+      (var b HttpReader)
+      (call event (ref b) "POST / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref b) "Host: a^\n" HttpKind.Header)
+      (call event (ref b) "Content-Length: 1048576^\n" HttpKind.Header)
+      (call event (ref b) "^\n" HttpKind.Headers)
+      (assert (== b.remaining 1048576))
+      (var block (array u8 1024))
+      (put block 0 255)
+      (put block 1 13)
+      (put block 2 10)
+      (for i 0 1024
+        (body
+          (let body-part (http-read (ref b) block false))
+          (assert
+            (and (== body-part.kind HttpKind.Data) (== body-part.consumed 1024)))))
+
+      (call event (ref b) "" HttpKind.Done)
+      (var c HttpReader)
+      (call event (ref c) "POST / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref c) "Host: a^\n" HttpKind.Header)
+      (call event (ref c) "Transfer-Encoding: chunked^\n" HttpKind.Header)
+      (call event (ref c) "^\n" HttpKind.Headers)
+      (call event (ref c) "1^\n" HttpKind.Frame)
+      (call event (ref c) "a" HttpKind.Data)
+      (call event (ref c) "^\n" HttpKind.Frame)
+      (call event (ref c) "100000^\n" HttpKind.Bad)
+      (var d HttpReader)
+      (var field-bytes (array u8 1027))
+      (put field-bytes 0 88)
+      (put field-bytes 1 58)
+      (for i 2 1024
+        (body
+          (put field-bytes i 97)))
+
+      (put field-bytes 1024 13)
+      (put field-bytes 1025 10)
+      (call event (ref d) "GET / HTTP/1.1^\n" HttpKind.Request)
+      (for i 0 8
+        (body
+          (let e (http-read (ref d) (window field-bytes 0 1026) false))
+          (assert (== e.kind (select (== i 7) HttpKind.Bad HttpKind.Header)))))
+
+      (assert (== d.framing 8192))
+      (var f HttpReader)
+      (call event (ref f) "GET / HTTP/1.1^\n" HttpKind.Request)
+      (put field-bytes 1024 97)
+      (put field-bytes 1025 13)
+      (put field-bytes 1026 10)
+      (let over (http-read (ref f) field-bytes false))
+      (assert (== over.kind HttpKind.Bad))
+      (return unit)))
+
+  (fn writing
+    (params (response bool) (chunked bool) (payload (slice u8)) (wire (slice u8))) unit
+    (uses (read payload wire))
+    (bounds (stack 3032) (heap 0) (steps 4053035585897))
+
+    (body
+      (var buf (array u8 258))
+      (var expected (array u8 256))
+      (call unpack expected wire)
+      (for i 0 258
+        (body
+          (put buf i 0xa5)))
+
+      (for i 0 257
+        (body
+          (let out (window buf 1 i))
+          (var n u64 0)
+          (if response
+            (body
+              (set! n (http-response out 200 "OK" payload chunked)))
+            (body
+              (set! n (http-request out "POST" "/x" "a:80" payload chunked))))
+          (when (== i (len wire))
+            (body
+              (assert (== n i))
+              (call same out (window expected 0 n))
+              (assert (and (== (at buf 0) 0xa5) (== (at buf (+ n 1)) 0xa5)))
+              (when (not response)
+                (body
+                  (call replay out 0 1 true payload)))
+              (return unit)))
+          (assert (== n 0))
+          (for k 0 258
+            (body
+              (assert (== (at buf k) 0xa5))))))
+
+      (assert false)
+      (return unit)))
+
+  (fn writers (params) unit
+    (bounds (stack 3320) (heap 0) (steps 20265392057853))
+
+    (body
+      (call writing false false "hello world!"
+        "POST /x HTTP/1.1^\nHost: a:80^\nContent-Length: 12^\n^\nhello world!")
+      (call writing false true "hello world!"
+        "POST /x HTTP/1.1^\nHost: a:80^\nTransfer-Encoding: chunked^\n^\nc^\nhello world!^\n0^\n^\n")
+      (call writing false true ""
+        "POST /x HTTP/1.1^\nHost: a:80^\nTransfer-Encoding: chunked^\n^\n0^\n^\n")
+      (call writing true false "" "HTTP/1.1 200 OK^\nContent-Length: 0^\n^\n")
+      (call writing true true "0123456789abcdef"
+        "HTTP/1.1 200 OK^\nTransfer-Encoding: chunked^\n^\n10^\n0123456789abcdef^\n0^\n^\n")
+      (var out (array u8 128))
+      (assert (== (http-request out "G T" "/" "a" "" false) 0))
+      (assert (== (http-request out "GET" "/\n" "a" "" true) 0))
+      (assert (== (http-request out "GET" "/" "a\n" "" false) 0))
+      (assert (== (http-response out 99 "no" "" false) 0))
+      (assert (== (http-response out 204 "No Content" "x" false) 0))
+      (assert (== (http-response out 200 "OK\n" "x" false) 0))
+      (for i 0 128
+        (body
+          (assert (== (at out i) 0))))
+
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 8624) (heap 0) (steps 209567400665885))
+    (spec
+      (ensures (== result 0) (http1-simulations-passed)))
+
+    (body
+      (call valid-cases)
+      (call invalid-cases)
+      (call pipeline)
+      (call limits)
+      (call writers)
+      (return 0))))
