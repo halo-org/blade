@@ -34,6 +34,8 @@ for mode in dev release; do
     if [ "$mode" = release ]; then compiler=$bin/blade_rel; fi
     "$compiler" "--mode=$mode" --nonfunc "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/good"
     "$tmp/good"
+    "$compiler" --nonfunc "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/reordered"
+    cmp "$tmp/good" "$tmp/reordered"
     "$compiler" "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/plain"
     cmp "$tmp/good" "$tmp/plain"
     # Positivity is mandatory even without --nonfunc. Neither gate may
@@ -79,7 +81,9 @@ for mode in dev release; do
     "$tmp/arena"
     "$compiler" "--mode=$mode" "$fixtures/arena.blade" src/arena.blade -o "$tmp/plain"
     cmp "$tmp/arena" "$tmp/plain"
-    checks=$((checks+3))
+    "$compiler" --invariants "--mode=$mode" "$fixtures/arena.blade" src/arena.blade -o "$tmp/reordered"
+    cmp "$tmp/reordered" "$tmp/plain"
+    checks=$((checks+4))
     # Newer Direct versions resolve declared functions before builtins and
     # support raw syscalls. Both examples compile when strict mode is off.
     for case in shadow-call raw-heap; do
@@ -106,6 +110,10 @@ for mode in dev release; do
     cached --nonfunc --cache
     cached --cache --nonfunc
     cached --cache
+    code=0
+    "$compiler" --cache --nonfunc "--mode=$mode" --nonfunc "$tmp/app.blade" "$tmp/lib.blade" \
+        -o "$tmp/rejected" 2>"$tmp/err" || code=$?
+    [ "$code" = 1 ] && [ ! -e "$tmp/rejected" ] || exit 1
     # A warm proof cache is not permission to bypass the stricter profile.
     "$compiler" fmt "$fixtures/heap.blade" >"$tmp/app.blade"
     "$compiler" "--mode=$mode" --cache "$tmp/app.blade" "$tmp/lib.blade" \
@@ -125,7 +133,7 @@ for mode in dev release; do
     checks=$((checks+1))
     # Count rejections, native program exits, byte comparisons, cache hits
     # and the warm-cache rejection (not compilation or timing samples).
-    checks=$((checks + count + 2 + 3 + 4 + 3 + 1))
+    checks=$((checks + count + 2 + 4 + 4 + 3 + 2))
     printf '%s: 4 native programs, 4 rank claims, %s rejected modules\n' "$mode" "$count"
 done
 printf 'nonfunc_checks=%s\n' "$checks"
