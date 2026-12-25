@@ -94,6 +94,10 @@ for mode in dev release; do
                 set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/sha512.blade ;;
             src/std/token.blade)
                 set -- "$@" src/std/ct.blade src/std/sha512.blade src/std/ed25519.blade src/std/encoding.blade ;;
+            src/std/cbor.blade|src/std/json.blade|src/std/websocket.blade)
+                set -- "$@" src/std/utf8.blade ;;
+            src/std/noise.blade)
+                set -- "$@" src/std/ct.blade src/std/x25519.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.blade src/std/chacha20.blade ;;
         esac
         "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/strict"
         "$compiler" "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/control"
