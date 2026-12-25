@@ -3,12 +3,17 @@ set -eu
 case $0 in */*) cd "${0%/*}/../.." ;; esac
 d=build/arm64
 mkdir -p "$d"
-for name in hello fib sum forms; do
-    src=test/arm64/$name.blade
+compile() {
+    name=$1 src=$2
+    ./build/blade0 build --target=arm64 "$src" -o "$d/$name.stage0"
     ./build/blade_rel build --target=arm64 "$src" -o "$d/$name"
     ./build/blade1 build --target=arm64 "$src" -o "$d/$name.dev"
     cmp "$d/$name" "$d/$name.dev"
+    cmp "$d/$name" "$d/$name.stage0"
     test -x "$d/$name"
+}
+for name in hello fib sum forms; do
+    compile "$name" "test/arm64/$name.blade"
 done
 ./build/blade_rel --mode=release test/arm64/check.blade -o "$d/check"
 "$d/check" "$d/hello" "$d/fib" "$d/sum" "$d/forms"
@@ -33,4 +38,49 @@ for words in '' '(bytes 1)' '(unknown)' '(ret)' '(ret 32)' '(svc 0)' \
 done
 reject test/arm64/check.blade
 echo 'arm64: 4 ELF headers, 78 instructions, 70 payload bytes, 862 mutations, 20 rejections'
-echo "arm64_rejections=$rejections"
+
+# The simulator consumes only the ELF. It translates the decoded instructions
+# to x86-64 register-file operations so the full inputs can run on every host.
+./build/blade_rel --mode=dev test/arm64/sim.blade -o "$d/sim"
+./build/blade_rel --mode=release test/arm64/corpus.blade test/arm64/*-input.blade \
+    bench/blade/byte_scan.blade bench/blade/sexpr_parse.blade bench/blade/btree_ops.blade \
+    bench/blade/sat_tiny.blade bench/blade/simd_dot.blade bench/blade/mini_compile.blade \
+    bench/blade/lib/*.blade -o "$d/corpus"
+
+# Exercise the callable ABI, including overlapping copies, independently of
+# the large workloads. The six fields of the transport record are all zero.
+compile probe test/arm64/probe.blade
+"$d/sim" "$d/probe" "$d/probe.host" >/dev/null
+answer=$(printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | "$d/probe.host")
+test "$answer" = 'OK!'
+
+# An instruction-form executable is not a linear-memory function. In
+# particular, guest system calls must never be passed to the host.
+status=0
+"$d/sim" "$d/forms" "$d/rejected" 2>/dev/null || status=$?
+test "$status" -eq 5 && test ! -e "$d/rejected" || exit 1
+rejections=$((rejections+1))
+for params in '' '(x u32)' '(x u32) (y u32) (z u32) (extra u32)'; do
+    printf '(module Invalid (export run) (import) (meta linear-memory true) (fn run (params %s) u32 (uses) (bounds (stack 64) (heap 0) (steps 16)) (body (return 0))))\n' "$params" > "$d/invalid.blade"
+    reject "$d/invalid.blade"
+done
+
+passed=0
+while read -r name expected; do
+    case $name in
+        quicksort) id=1 ;; sha256) id=2 ;; byte_scan) id=3 ;; sexpr_parse) id=4 ;;
+        btree_ops) id=5 ;; simd_dot) id=6 ;; sat_tiny) id=7 ;; mini_compile) id=8 ;;
+        *) exit 1 ;;
+    esac
+    compile "$name" "test/wasm32_native/canonical/$name.blade"
+    size=$("$d/sim" "$d/$name" "$d/$name.host")
+    actual=$("$d/corpus" "$id" input | "$d/$name.host" | "$d/corpus" "$id" check)
+    if [ "$actual" != "$expected" ]; then
+        printf '%s: expected %s but got %s\n' "$name" "$expected" "$actual" >&2
+        exit 1
+    fi
+    printf '%s code_bytes=%d elf_bytes=%d checksum=%s\n' "$name" "$((size-120))" "$size" "$actual"
+    passed=$((passed+1))
+done <bench/blade/checksums.txt
+test "$passed" -eq 8
+echo "arm64_checksums=$passed arm64_rejections=$rejections"
