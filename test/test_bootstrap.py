@@ -131,6 +131,80 @@ def operand_cases(tmp, compiler):
         run(out, expected=255)
 
 
+def regalloc_cases(tmp, compiler):
+    source, out = tmp / 'registers.blade', tmp / 'registers'
+
+    def check(body, expected=0, helpers='', args=()):
+        source.write_text(f'''(module Registers (export main) (import)
+          {helpers}
+          (fn main (params) u64 (uses linux) {BOUNDS}
+            (body {body})))''')
+        images = []
+        for mode in ('dev', 'release'):
+            run(compiler, '--mode=' + mode, source, '-o', out)
+            run(out, *args, expected=expected)
+            images.append(elf(out))
+        return images
+
+    # More simultaneously live names than physical registers; the nested calls
+    # overwrite caller-saved GPRs, and Linux mmap also uses R8, R9, R10, R11.
+    ids = range(1, 15)
+    init = ' '.join(f'(var n{i} u64 {i})' for i in ids)
+    updates = ' '.join(f'(set! n{i} (+ n{i} {i}))' for i in ids)
+    tests = ' '.join(f'(when (!= n{i} {10*i}) (body (return {i})))' for i in ids)
+    helper = f'''(fn rec (params (x u64)) u64 (uses) {BOUNDS}
+        (body (when (== x 0) (body (return 0)))
+          (let a (+ x 1)) (let b (+ x 2)) (let c (+ x 3))
+          (return (+ (- (+ a b) c) (rec (- x 1))))))'''
+    dev, release = check(f'''{init}
+        (for j 1 (rec 4) (body {updates}
+          (let buf (mmap 8)) (put buf 0 (rec (rec 2)))
+          (when (!= (at buf 0) 6) (body (return 111)))))
+        {tests} (return 42)''', 42, helper)
+    for opcode in ('53', '4154', '4155', '4156', '4157', '4150', '4151', '4152', '4153'):
+        assert bytes.fromhex(opcode) in release[153:]
+    assert len(release) < len(dev)
+
+    # Keep the process stack in R15 even if argc/argv occur only in a callee.
+    helper = f'''(fn arguments (params) u64 (uses linux) {BOUNDS}
+        (body (return (+ (argc) (at (argv 1) 0)))))'''
+    check(f'''{init} (for j 0 9 (body {updates} (call arguments)))
+              {tests} (return (arguments))''', 67, helper, ('A',))
+
+    # Shadow an enregistered parameter, take a scalar address, and wrap a
+    # u32 induction variable through zero. The inner and outer x must not alias.
+    helper = f'''(fn add (params (x u32)) u32 (uses) {BOUNDS}
+        (body (set! x (+ x 1))
+          (when true (body (var x u32 0) (set! x (+ x 9))))
+          (return x)))'''
+    check('''(var x u64 7) (let addr (ref x)) (set! x (+ x 5))
+             (var y u32 4294967295) (set! y (+ y 1))
+             (when (!= y 0) (body (return 99)))
+             (var z i8 127) (set! z (+ z 1))
+             (when (>= z 0) (body (return 98)))
+             (return (+ x (add y)))''', 13, helper)
+
+    # Scale 1/2/4/8 SIB reads, writes and signed-disp8 index expressions.
+    for width, load in [(8, '0fb60408'), (16, '0fb70448'),
+                        (32, '8b0488'), (64, '488b04c8')]:
+        _, image = check(f'''(var a (array u{width} 12)) (var h u64 0)
+            (for i 0 11 (body (put a (+ i 1) (+ i 2))
+                (set! h (+ h (at a (+ i 1)))))) (return h)''', 77)
+        assert bytes.fromhex(load) in image[153:]
+    for idx in ('(+ i 1)', '(- i 4)'):
+        for op in (f'(return (at a {idx}))', f'(put a {idx} 1) (return 0)'):
+            check(f'(var a (array u32 4)) (var i u32 3) {op}', 255)
+
+    _, image = check('''(var i u64 0)
+        (while (and (< i 9) (< i 7)) (body (set! i (+ i 1))))
+        (return i)''', 7)
+    assert b'\x49\xff\xc0' in image[153:]  # inc r8
+    assert b'\x72' in image[153:]          # rel8 jb on short back edge
+    long_body = '(set! i (+ i 1)) ' * 50
+    _, image = check(f'(var i u64 0) (while (< i 99) (body {long_body})) (return i)', 100)
+    assert b'\x0f\x82' in image[153:]      # rel32 jb beyond signed byte range
+
+
 def check_replay(tmp, compiler):
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'src/kernel.blade'
@@ -203,6 +277,7 @@ def test_bootstrap(samples=1):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)
         operand_cases(tmp, root / 'blade_rel')
+        regalloc_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
