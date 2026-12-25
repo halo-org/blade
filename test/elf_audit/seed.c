@@ -180,10 +180,10 @@ static int graph(Image *img, Proof *out) {
 }
 
 int seed_proof(Image *img, Proof *out) {
-    /* seed/hex0.hex (266 B) and seed/asm0.hex (1447 B). No other
+    /* seed/hex0.hex (265 B) and seed/asm0.hex (1433 B). No other
        image can opt into these axioms via the command line or manifest. */
-    if (!pinned(img->hash,"fa71c0606c6710ca21991a3f8dc3fa372fea319bddcfb56076e216c93f7357fe") &&
-        !pinned(img->hash,"ec101361be31c3f2729ef39ebbae7854d8c608306c373dfaa8a135e7a8316108")) return 0;
+    if (!pinned(img->hash,"978988ba23806e68dd92f84d9de0f5ba39b0eab24d6a373e39ccc9cf062f7e36") &&
+        !pinned(img->hash,"cc8d6aad4ea759a658c2aae985cc73ae6af98f6a26d4f28ad342c02296dd46a1")) return 0;
     if (!graph(img,out)) out->error = UNSUPPORTED;
     else out->error_pc = 0;
     return 1;
