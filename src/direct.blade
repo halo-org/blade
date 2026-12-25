@@ -2460,35 +2460,26 @@
       (call literal c (+ first 0x400000))
       (return (+ 0x200000 item))))
 
-  (meta imm8
-    "REX.W + group 1 or IMUL + ModR/M for RAX. Exclude division and shifts: these must still reach the dynamic guards.")
-
-  (fn imm8-op (params (k u64)) u64
-    (bounds (stack 24) (steps 128))
+  (fn comparison (params (k u64)) bool
+    (bounds (stack 24) (steps 64))
 
     (body
-      (when (== k 4)
-        (body
-          (return 0xc08348)))
-      (when (== k 5)
-        (body
-          (return 0xe88348)))
+      (return (or (or (== k 0) (== k 7)) (and (>= k 9) (<= k 12))))))
+
+  (meta imm8
+    "REX.W + group 1 or IMUL + ModR/M for RAX. Division and shifts must reach their dynamic guards.")
+
+  (fn imm8-op (params (k u64) (alu u64)) u64
+    (bounds (stack 32) (steps 64))
+
+    (body
       (when (== k 3)
         (body
           (return 0xc06b48)))
-      (when (== k 2)
+      (when (== alu 0)
         (body
-          (return 0xe08348)))
-      (when (== k 64)
-        (body
-          (return 0xc88348)))
-      (when (== k 14)
-        (body
-          (return 0xf08348)))
-      (when (or (or (== k 0) (== k 7)) (and (>= k 9) (<= k 12)))
-        (body
-          (return 0xf88348)))
-      (return 0)))
+          (return 0)))
+      (return (| 0xc08348 (<< (& alu 56) 16)))))
 
   (meta membership
     "Combine right-deep AND or OR chains comparing the same local byte with constants below 64. BT selects bits for 0..63; bytes 64..255 share an explicit outside result. No memory lookups or skipped effects.")
@@ -2518,7 +2509,7 @@
             (body
               (set! pos (+ pos 1))))
           (let k (kind c pos))
-          (when (!= (imm8-op k) 0xf88348)
+          (when (not (comparison k))
             (body
               (return false)))
           (let name (+ pos 1))
@@ -2651,7 +2642,7 @@
       (let o (field c out))
       (let k (kind c id))
       (let pc (field o used))
-      (when (or (== k 42) (== (imm8-op k) 0xf88348))
+      (when (or (== k 42) (comparison k))
         (body
           (when (and (not (field o error)) (== (read-le o (- pc 4) 4) 0xc0b60fc0))
             (body
@@ -2728,9 +2719,9 @@
       (call byte o disp)
       (return t)))
 
-  (fn reg-rhs (params (c (ref Driver)) (id u64) (k u64)) u64
+  (fn reg-rhs (params (c (ref Driver)) (id u64) (k u64) (alu u64)) u64
     (uses (write c))
-    (bounds (stack 192) (steps 268435456))
+    (bounds (stack 184) (steps 268435456))
 
     (body
       (let ix (find-slot c id))
@@ -2747,26 +2738,10 @@
         (body
           (return 0)))
       (let o (field c out))
-      (var opcode u64 0x39)
-      (when (== k 4)
-        (body
-          (set! opcode 1)))
-      (when (== k 5)
-        (body
-          (set! opcode 0x29)))
-      (when (== k 2)
-        (body
-          (set! opcode 0x21)))
-      (when (== k 14)
-        (body
-          (set! opcode 0x31)))
-      (when (== k 64)
-        (body
-          (set! opcode 9)))
       (when (== r 0)
         (body
           (call byte o 0x48)
-          (call byte o (+ opcode 2))
+          (call byte o (+ alu 2))
           (call offset o 5 (field slot pos))
           (return t)))
       (if (== k 3)
@@ -2775,7 +2750,7 @@
           (call le o 0xaf0f 2)
           (call byte o (+ 192 (& r 7))))
         (body
-          (call reg-op o opcode 0 r)))
+          (call reg-op o alu 0 r)))
       (return t)))
 
   (meta symmetric-ops
@@ -2921,7 +2896,7 @@
       (return true)))
 
   (meta narrow-immediate
-    "A u32 value combined with a register or any 32-bit literal is truncated after arithmetic. The immediate group selector also supplies opcode bits 3..5 for two-register ALU operations except multiply. EAX and ECX writes do that truncation and clear the high half. Leave comparisons, divisors and shifts outside 0..31 on the ordinary checked path.")
+    "A u32 value combined with a register or any 32-bit literal is truncated after arithmetic. EAX and ECX writes do that truncation and clear the high half. Leave comparisons, divisors and shifts outside 0..31 on the ordinary checked path.")
 
   (fn narrow-imm (params (o (ref Buffer)) (k u64) (n u64) (r u64)) bool
     (uses (write o))
@@ -2933,7 +2908,7 @@
           (call le o (+ 0xe0c1 (* (+ r (* 8 (u64 (== k 13)))) 256)) 2)
           (call byte o n)
           (return true)))
-      (let op (imm8-op k))
+      (let op (imm8-op k (alu-op (opcode (u32 k)))))
       (when (or (== op 0) (or (== op 0xf88348) (> n 0xffffffff)))
         (body
           (return false)))
@@ -3000,40 +2975,25 @@
           (set! a b)
           (set! b (+ id 1))))
       (let o (field c out))
-      (when (and (== (kind c a) TokInteger) (== (kind c b) TokInteger))
+      (let op (opcode (u32 k)))
+      (when
+        (and
+          (and (>= op 3) (<= op 9))
+          (and (== (kind c a) TokInteger) (== (kind c b) TokInteger)))
         (body
-          (var op u8 0)
-          (when (== k 4)
-            (body
-              (set! op 3)))
-          (when (== k 5)
-            (body
-              (set! op 4)))
-          (when (== k 3)
-            (body
-              (set! op 5)))
-          (when (== k 6)
-            (body
-              (set! op 6)))
-          (when (== k 1)
-            (body
-              (set! op 7)))
-          (when (== k 13)
-            (body
-              (set! op 9)))
-          (when (== k 8)
+          (if (== op 8)
             (body
               (call prove-arithmetic c id 9 (number c a) (number c b))
-              (call prove-arithmetic c id 5 (number c a) (<< 1 (number c b)))))
-          (when (!= op 0)
+              (call prove-arithmetic c id 5 (number c a) (<< 1 (number c b))))
             (body
               (call prove-arithmetic c id op (number c a) (number c b))))))
+      (let alu (alu-op op))
       (var t u64 (expression c a))
       (var rhs u64 11)
       (var immediate bool false)
       (when (== (kind c b) TokInteger)
         (body
-          (let op (imm8-op k))
+          (let imm (imm8-op k alu))
           (let n (number c b))
           (when
             (and
@@ -3055,18 +3015,18 @@
             (body
               (call small-divisor o k n)
               (return (cast-value o t))))
-          (when (and (and (!= op 0) (>= n 128)) (< n 2147483648))
+          (when (and (and (!= imm 0) (>= n 128)) (< n 2147483648))
             (body
-              (call le o (- op 512) 3)
+              (call le o (- imm 512) 3)
               (call le o n 4)
               (set! immediate true)))
-          (when (and (!= op 0) (< n 128))
+          (when (and (!= imm 0) (< n 128))
             (body
-              (if (and (== n 0) (== op 0xf88348))
+              (if (and (== n 0) (== alu 0x39))
                 (body
                   (call le o 0xc08548 3))
                 (body
-                  (call le o op 3)
+                  (call le o imm 3)
                   (call byte o n)))
               (set! immediate true)))
           (when (and (or (== k 8) (== k 13)) (and (< t 256) (< n (* 8 (width c t)))))
@@ -3087,9 +3047,9 @@
           (and
             (!= t 13)
             (or (field c tuned) (!= (at (field c symbol) b) (field c unit-name))))
-          (and (== (kind c b) TokName) (!= (imm8-op k) 0)))
+          (and (== (kind c b) TokName) (or (== k 3) (!= alu 0))))
         (body
-          (let ty (reg-rhs c b k))
+          (let ty (reg-rhs c b k alu))
           (when (!= ty 0)
             (body
               (set! rhs ty)
@@ -3149,33 +3109,9 @@
         (body
           (set! t rhs)))
       (let signed (and (>= t 6) (<= t 9)))
-      (var cc u64 0)
-      (when (== k 0)
+      (when (== alu 0x39)
         (body
-          (set! cc 0x95)))
-      (when (== k 10)
-        (body
-          (set! cc 0x94)))
-      (when (== k 7)
-        (body
-          (set! cc 0x92)))
-      (when (== k 9)
-        (body
-          (set! cc 0x96)))
-      (when (== k 11)
-        (body
-          (set! cc 0x97)))
-      (when (== k 12)
-        (body
-          (set! cc 0x93)))
-      (when (!= cc 0)
-        (body
-          (when (and signed (and (!= k 0) (!= k 10)))
-            (body
-              (set! cc (+ cc 8))
-              (when (or (== k 7) (== k 12))
-                (body
-                  (set! cc (+ cc 2))))))
+          (let cc (setcc-op op signed))
           (when (not immediate)
             (body
               (call le o 0xc83948 3)))
@@ -3186,35 +3122,21 @@
       (when immediate
         (body
           (return (cast-value o t))))
-      (when (and (field c tuned) (== t 4))
+      (when (or (== k 3) (!= alu 0))
         (body
-          (let op (imm8-op k))
-          (when (and (!= op 0) (!= op 0xf88348))
+          (when (and (field c tuned) (== t 4))
             (body
               (if (== k 3)
                 (body
                   (call le o 0xc1af0f 3))
                 (body
-                  (call le o (| 0xc801 (& (>> op 16) 56)) 2)))
-              (return t)))))
-      (when (== k 4)
-        (body
-          (call le o 0xc80148 3)))
-      (when (== k 5)
-        (body
-          (call le o 0xc82948 3)))
-      (when (== k 3)
-        (body
-          (call le o 0xc1af0f48 4)))
-      (when (== k 2)
-        (body
-          (call le o 0xc82148 3)))
-      (when (== k 64)
-        (body
-          (call le o 0xc80948 3)))
-      (when (== k 14)
-        (body
-          (call le o 0xc83148 3)))
+                  (call le o (| 0xc800 alu) 2)))
+              (return t)))
+          (if (== k 3)
+            (body
+              (call le o 0xc1af0f48 4))
+            (body
+              (call reg-op o alu 0 1)))))
       (when (or (== k 1) (== k 6))
         (body
           (call le o 0xc98548 3)
@@ -4467,7 +4389,7 @@
 
     (body
       (let k (kind c id))
-      (when (or (== k 42) (== (imm8-op k) 0xf88348))
+      (when (or (== k 42) (comparison k))
         (body
           (return unit)))
       (call cast-value (field c out) 1)
@@ -5558,7 +5480,7 @@
               (call bind-chain o skip false)
               (return last))))
         (body
-          (if (or (or (== k 0) (== k 7)) (and (>= k 9) (<= k 12)))
+          (if (comparison k)
             (body
               (set! cc (arith c id true)))
             (body
