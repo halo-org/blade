@@ -1,0 +1,395 @@
+(module Report
+  (export main)
+  (import Io)
+
+  (meta input
+    "Run bench/check_report.sh to reproduce the self-compiles before labeling functions. Arguments are hex0, asm0, lisp0, blade0, blade1 and blade_rel. Stdin concatenates audit --status for the compiler and all src, then the default Dev and Release elf_profile outputs. Reject malformed counts, rankings or trailing data before printing any rows.")
+
+  (meta limits
+    "Up to 16 MiB per stage, less than 512 KiB of text, 4096 compiler functions. Exit 1 for usage, 2 for input failures, 3 for inconsistent reports and 4 for output failures.")
+
+  (struct Cursor (layout 24 8)
+    (data (slice u8) 0)
+    (pos u64 16))
+
+  (struct Audit (layout 24 8)
+    (summary (slice u8) 0)
+    (functions u64 16))
+
+  (struct Label (layout 16 8)
+    (name (slice u8) 0))
+
+  (struct Entry (layout 16 8)
+    (id u64 0)
+    (bytes u64 8))
+
+  (fn demand (params (ok bool)) unit
+    (uses linux)
+    (bounds (stack 24) (steps 10))
+
+    (body
+      (when (not ok)
+        (body
+          (call exit-group 3)))
+      (return unit)))
+
+  (fn stage (params (path (slice u8))) u64
+    (uses linux (read path))
+    (bounds (stack 16464) (steps 3342371))
+
+    (body
+      (let fd (openat 4294967196 path 0 0))
+      (when (< fd 0)
+        (body
+          (call exit-group 2)))
+      (var buf (array u8 16384))
+      (var size u64 0)
+      (for i 0 65536
+        (body
+          (let n (read fd buf))
+          (when (== n 0)
+            (body
+              (when (or (!= (close fd) 0) (== size 0))
+                (body
+                  (call exit-group 2)))
+              (return size)))
+          (when (or (< n 0) (> (+ size (u64 n)) 16777216))
+            (body
+              (call exit-group 2)))
+          (set! size (+ size (u64 n)))))
+
+      (call exit-group 2)
+      (return 0)))
+
+  (fn load (params (dst (mut-slice u8))) u64
+    (uses linux (write dst))
+    (bounds (stack 96) (steps 3014671))
+
+    (body
+      (var used u64 0)
+      (for i 0 65536
+        (body
+          (let n (read 0 (window dst used (- (len dst) used))))
+          (when (== n 0)
+            (body
+              (return used)))
+          (when (< n 0)
+            (body
+              (call exit-group 2)))
+          (set! used (+ used (u64 n)))
+          (when (== used (len dst))
+            (body
+              (call exit-group 2)))))
+
+      (call exit-group 2)
+      (return 0)))
+
+  (fn take (params (c (ref Cursor)) (prefix (slice u8))) bool
+    (uses (read prefix) (write c))
+    (bounds (stack 48) (steps 2034))
+
+    (body
+      (when (> (len prefix) (- (len c.data) c.pos))
+        (body
+          (return false)))
+      (for i 0 65
+        (body
+          (when (== i (len prefix))
+            (body
+              (set! c.pos (+ c.pos i))
+              (return true)))
+          (when (!= (at c.data (+ c.pos i)) (at prefix i))
+            (body
+              (return false)))))
+
+      (return false)))
+
+  (fn digits (params (s (slice u8)) (start u64)) u64
+    (uses (read s))
+    (bounds (stack 56) (steps 688))
+
+    (body
+      (for i 0 20
+        (body
+          (let pos (+ start i))
+          (when (== pos (len s))
+            (body
+              (return i)))
+          (let b (at s pos))
+          (when (or (< b 48) (> b 57))
+            (body
+              (return i)))))
+
+      (return 20)))
+
+  (fn number (params (c (ref Cursor)) (key (slice u8))) u64
+    (uses linux (read key) (write c))
+    (bounds (stack 376) (steps 4661))
+
+    (body
+      (call demand (take c key))
+      (let n (digits c.data c.pos))
+      (let arg (window c.data c.pos n))
+      (set! c.pos (+ c.pos n))
+      (let value (parse-u64-dec arg))
+      (call demand value.ok)
+      (call demand (or (== (len arg) 1) (!= (at arg 0) 48)))
+      (return value.value)))
+
+  (fn rest-of-line (params (c (ref Cursor))) (slice u8)
+    (uses linux (write c))
+    (bounds (stack 88) (steps 2686990))
+
+    (body
+      (let start c.pos)
+      (for i 0 65536
+        (body
+          (call demand (< c.pos (len c.data)))
+          (let b (at c.data c.pos))
+          (set! c.pos (+ c.pos 1))
+          (when (== b 10)
+            (body
+              (return (window c.data start i))))))
+
+      (call exit-group 3)
+      (return "")))
+
+  (fn check-name (params (name (slice u8))) unit
+    (uses linux (read name))
+    (bounds (stack 72) (steps 37917))
+
+    (body
+      (call demand (and (> (len name) 0) (<= (len name) 1024)))
+      (for i 0 1024
+        (body
+          (when (== i (len name))
+            (body
+              (return unit)))
+          (let b (at name i))
+          (call demand (and (> b 32) (< b 127)))))
+
+      (return unit)))
+
+  (meta status
+    "The status view visits every function in declaration order, including private ones. Collect those names only for the compiler image. Loop invariants contribute to clause totals but not to the exported obligations; bounds are separate.")
+
+  (fn status (params (c (ref Cursor)) (labels (mut-slice Label)) (compiler bool)) Audit
+    (uses linux (write c labels))
+    (bounds (stack 656) (steps 357781995557))
+
+    (body
+      (var count u64 0)
+      (var proved u64 0)
+      (var unproved u64 0)
+      (var public u64 0)
+      (var bounds-count u64 0)
+      (var exported bool false)
+      (for i 0 65536
+        (body
+          (let start c.pos)
+          (when (take c "proved_clauses=")
+            (body
+              (call demand (> count 0))
+              (call demand (== (number c "") proved))
+              (call demand (== (number c " unproved_clauses=") unproved))
+              (call demand (== (number c " unproved_export_clauses=") public))
+              (call demand (== (number c " unproved_bounds=") bounds-count))
+              (call demand (take c "\n"))
+              (return (Audit (window c.data start (- c.pos start)) count))))
+          (if (take c "  ")
+            (body
+              (let bound (take c "bounds "))
+              (let loop (and (not bound) (take c "invariant ")))
+              (call demand
+                (or
+                  (or bound loop)
+                  (or (take c "inv ") (or (take c "requires ") (take c "ensures ")))))
+              (if (take c "[proved] ")
+                (body
+                  (set! proved (+ proved 1)))
+                (body
+                  (call demand (take c "[unproved] "))
+                  (if bound
+                    (body
+                      (set! bounds-count (+ bounds-count 1)))
+                    (body
+                      (set! unproved (+ unproved 1))
+                      (when (and exported (not loop))
+                        (body
+                          (set! public (+ public 1))))))))
+              (call rest-of-line c))
+            (body
+              (set! exported (take c "export "))
+              (call demand (or exported (take c "private ")))
+              (let fn-row (take c "fn "))
+              (call demand (or fn-row (take c "struct ")))
+              (let name (rest-of-line c))
+              (call check-name name)
+              (when fn-row
+                (body
+                  (when compiler
+                    (body
+                      (call demand (< count (len labels)))
+                      (put labels count (Label name))))
+                  (set! count (+ count 1))))))))
+
+      (call exit-group 3)
+      (return (Audit "" 0))))
+
+  (meta ranking
+    "The default profiler prints at most 20 functions, descending by size with the lower declaration id first on ties. Include only the five largest in the summary. The trailer is a 16-byte footer plus one 16-byte entry per function.")
+
+  (fn profile
+    (params (c (ref Cursor)) (size u64) (functions u64) (rows (mut-slice Entry)))
+    (slice u8)
+    (uses linux (write c rows))
+    (bounds (stack 4704) (steps 542685))
+
+    (body
+      (let start c.pos)
+      (call demand (== (number c "total_bytes=") size))
+      (let code (number c " code_bytes="))
+      (let trailer (number c " trailer_bytes="))
+      (let count (number c " fn_count="))
+      (let bytes (number c " function_bytes="))
+      (let peak (number c " max_declared_stack="))
+      (call demand (take c "\n"))
+      (let summary (window c.data start (- c.pos start)))
+      (call demand (== count functions))
+      (call demand (== trailer (* 16 (+ count 1))))
+      (call demand (and (<= code size) (== size (+ 120 (+ code trailer)))))
+      (call demand (and (> bytes 0) (<= bytes code)))
+      (let stop (- (+ 120 code) 28))
+      (let first (- stop bytes))
+      (call demand (or (== first 168) (== first 198)))
+      (call demand (take c "rank id start size declared_stack\n"))
+      (var seen (array u8 4096))
+      (var last u64 bytes)
+      (var previous u64 0)
+      (for i 0 20
+        (body
+          (when (< i count)
+            (body
+              (call demand (== (number c "") (+ i 1)))
+              (let id (number c " "))
+              (let offset (number c " "))
+              (let width (number c " "))
+              (let stack (number c " "))
+              (call demand (take c "\n"))
+              (call demand (and (> id 0) (<= id count)))
+              (call demand (== (at seen (- id 1)) 0))
+              (put seen (- id 1) 1)
+              (call demand
+                (and
+                  (> width 0)
+                  (or (< width last) (and (== width last) (> id previous)))))
+              (call demand (and (>= offset first) (<= offset (- stop width))))
+              (call demand (<= stack peak))
+              (set! last width)
+              (set! previous id)
+              (put rows i (Entry id width))))))
+
+      (return summary)))
+
+  (fn text (params (s (slice u8))) unit
+    (uses linux (read s))
+    (bounds (stack 216) (steps 150323855370))
+
+    (body
+      (when (not (write-str 1 s))
+        (body
+          (call exit-group 4)))
+      (return unit)))
+
+  (fn field-number (params (key (slice u8)) (value u64)) unit
+    (uses linux (read key))
+    (bounds (stack 320) (steps 300647711708))
+
+    (body
+      (call text key)
+      (when (not (write-u64 1 value))
+        (body
+          (call exit-group 4)))
+      (return unit)))
+
+  (fn render
+    (params
+      (mode (slice u8))
+      (header (slice u8))
+      (labels (slice Label))
+      (rows (slice Entry))) unit
+    (uses linux (read mode header labels rows))
+    (bounds (stack 400) (steps 8869107481620))
+
+    (body
+      (call text "profile=")
+      (call text mode)
+      (call text " ")
+      (call text header)
+      (for i 0 5
+        (body
+          (let r (at rows i))
+          (when (!= r.id 0)
+            (body
+              (call text "tier=")
+              (call text mode)
+              (call field-number " rank=" (+ i 1))
+              (call field-number " id=" r.id)
+              (call text " function=")
+              (call text (field (at labels (- r.id 1)) name))
+              (call field-number " bytes=" r.bytes)
+              (call text "\n")))))
+
+      (return unit)))
+
+  (fn run (params) unit
+    (uses linux)
+    (bounds (stack 607504) (steps 21159632512227))
+
+    (body
+      (let hex (stage (argv 1)))
+      (let asm (stage (argv 2)))
+      (let lisp (stage (argv 3)))
+      (let zero (stage (argv 4)))
+      (let one (stage (argv 5)))
+      (let rel (stage (argv 6)))
+      (var storage (array u64 65536))
+      (let input (view-as u8 storage))
+      (var labels (array Label 4096))
+      (var dev (array Entry 20))
+      (var release (array Entry 20))
+      (let data (window input 0 (load input)))
+      (let cursor (Cursor data 0))
+      (let c (ref cursor))
+      (let core (status c labels true))
+      (let all (status c labels false))
+      (let first (profile c one core.functions dev))
+      (let second (profile c rel core.functions release))
+      (call demand (== c.pos (len data)))
+      (call field-number "hex0_bytes=" hex)
+      (call field-number " asm0_bytes=" asm)
+      (call field-number " seed_bytes=" (+ hex asm))
+      (call field-number " lisp0_bytes=" lisp)
+      (call field-number " blade0_bytes=" zero)
+      (call field-number " blade1_bytes=" one)
+      (call field-number " blade_rel_bytes=" rel)
+      (call text "\naudit=compiler ")
+      (call text core.summary)
+      (call text "audit=src ")
+      (call text all.summary)
+      (call render "dev" first labels dev)
+      (call render "release" second labels release)
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 607520) (steps 21159632512239))
+    (spec
+      (ensures (<= result 1)))
+
+    (body
+      (when (!= (argc) 7)
+        (body
+          (return 1)))
+      (call run)
+      (return 0))))
