@@ -1,0 +1,170 @@
+(module ScanOps
+  (export main)
+  (import)
+
+  (struct Entry (layout 16 8)
+    (count u64 0)
+    (code u32 8)
+    (word u16 12)
+    (low u8 14)
+    (high u8 15))
+
+  (fn advance (params (s (slice u8)) (i u32)) u32
+    (uses (read s))
+    (bounds (stack 128) (steps 65536))
+
+    (body
+      (while (< i 512)
+        (body
+          (let ch (at s i))
+          (if (== ch 63)
+            (body
+              (while (and (< i 512) (!= (at s i) 4))
+                (body
+                  (set! i (+ i 1)))))
+            (body
+              (when (not (or (< ch 6) (== ch 44)))
+                (body
+                  (return i)))
+              (set! i (+ i 1))))))
+
+      (return i)))
+
+  (fn take (params (s (slice u8)) (i u32) (ok bool)) u32
+    (uses (read s))
+    (bounds (stack 128) (steps 65536))
+
+    (body
+      (while (and ok (< i 512))
+        (body
+          (let ch (at s i))
+          (set! ok (and (> ch 13) (!= ch 36)))
+          (when ok
+            (body
+              (set! i (+ i 1))))))
+
+      (when ok
+        (body
+          (return (+ i 512))))
+      (return i)))
+
+  (fn probe (params (s (slice u8)) (p u32)) u32
+    (uses (read s))
+    (bounds (stack 256) (steps 131072))
+
+    (body
+      (return (advance s p))))
+
+  (fn write-entry (params (e (ref Entry)) (n u64)) unit
+    (uses (write e))
+    (bounds (stack 64) (steps 128))
+
+    (body
+      (set! (field e count) n)
+      (set! (field e code) 0xfedcba98)
+      (set! (field e word) n)
+      (set! (field e low) 0xc8)
+      (set! (field e high) n)
+      (return unit)))
+
+  (fn descend (params (e (ref Entry)) (a u64) (b u64)) u64
+    (uses (write e))
+    (bounds (stack 8192) (steps 65536))
+
+    (body
+      (let d (field e count))
+      (let x (+ d a))
+      (let y (+ d b))
+      (var value u64 7)
+      (var total u64 x)
+      (when (> d 0)
+        (body
+          (set! (field e count) (- d 1))
+          (let inner (descend e a b))
+          (when (== (& d 1) 0)
+            (body
+              (let sum (+ x y))
+              (assert (== sum (+ (* d 2) (+ a b))))))
+          (set! value inner)
+          (set! total (+ total (+ y value)))))
+      (return (+ total value))))
+
+  (fn drain (params (e (ref Entry))) u64
+    (uses (write e))
+    (bounds (stack 4096) (steps 4096))
+
+    (body
+      (var n u64 (field e count))
+      (when (> n 0)
+        (body
+          (set! (field e count) (- n 1))
+          (let v (drain e))
+          (set! n (+ v 3))))
+      (return n)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 16384) (steps 4000000000))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (var bytes (array u8 512))
+      (var rows (array Entry 4))
+      (let s (window bytes 0 512))
+      (when (== (argc) 2)
+        (body
+          (return (probe (window s 0 1) 0))))
+      (when (== (argc) 3)
+        (body
+          (put bytes 0 63)
+          (return (probe (window s 0 1) 0))))
+      (when (== (argc) 4)
+        (body
+          (put bytes 0 254)
+          (return (take (window s 0 1) 0 true))))
+      (assert (== (probe s 0) 512))
+      (assert (== (probe s 800) 800))
+      (assert (== (take (window s 0 0) 1 false) 1))
+      (put bytes 1 4)
+      (put bytes 2 127)
+      (for i 0 256
+        (body
+          (put bytes 0 (u8 i))
+          (let skipped (probe s 0))
+          (if (or (or (< i 6) (== i 44)) (== i 63))
+            (body
+              (assert (== skipped 2)))
+            (body
+              (assert (== skipped 0))))
+          (let taken (take s 0 true))
+          (if (and (> i 13) (!= i 36))
+            (body
+              (assert (== taken 1)))
+            (body
+              (assert (== taken 0))))
+          (let p (ref (at rows (% i 4))))
+          (let v (+ 0x123456789000 i))
+          (call write-entry p v)
+          (assert (== p.count v))
+          (assert (== p.code 0xfedcba98))
+          (assert (== p.word (u16 v)))
+          (assert (== p.low 0xc8))
+          (assert (== p.high i))))
+
+      (for j 0 512
+        (body
+          (put bytes j 255)))
+
+      (assert (== (take s 0 true) 1024))
+      (let e (ref (at rows 0)))
+      (set! (field e count) 10)
+      (assert (== (drain e) 30))
+      (var expected u64 10)
+      (for d 1 13
+        (body
+          (set! expected (+ (* expected 2) (+ (* d 2) 7)))
+          (set! (field e count) d)
+          (assert (== (descend e 3 4) expected))))
+
+      (return 0))))

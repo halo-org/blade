@@ -16,6 +16,20 @@ contains() {
     checks=$((checks+1))
 }
 for mode in dev release; do
+    "$cc" --mode="$mode" test/blade/scan_ops.blade -o "$d/scans"
+    "$d/scans"
+    checks=$((checks+1))
+    if [ "$mode" = release ]; then
+        contains '\0017\0266\0074\0010\0200\0277' scans
+        contains '\0110\0301\0341\0004' scans
+        contains '\0146\0146\0146\0017\0037\0204' scans
+    fi
+    for args in 'short' 'short run' 'short active scan'; do
+        status=0
+        "$d/scans" $args || status=$?
+        [ "$status" -eq 255 ] || { echo "$mode: missing scan trap: $args" >&2; exit 1; }
+        controls=$((controls+1))
+    done
     "$cc" --mode="$mode" test/blade/recursive_homes.blade -o "$d/recur"
     "$d/recur"
     checks=$((checks+1))
