@@ -20,7 +20,7 @@ def suites(bench):
         if stage in ('hex0', 'asm0') or script.is_file():
             extra = ['--bench'] if bench and stage == 'grammar' else []
             yield stage, [sys.executable, script, *extra]
-    for stage in ('isa_x86_64', 'dst'):
+    for stage in ('isa_x86_64', 'dst', 'proof_kernel'):
         path = TEST / stage
         if path.is_file():
             yield stage, [path]
