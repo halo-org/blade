@@ -30,7 +30,7 @@
     (ty u64 16)
     (root u64 24))
 
-  (struct Driver (layout 456 8)
+  (struct Driver (layout 464 8)
     (source (mut-slice u8) 0)
     (nodes (mut-slice Node) 16)
     (module-id (mut-slice u32) 32)
@@ -78,7 +78,8 @@
     (cleanup u64 408)
     (unit-name u64 416)
     (relocs (mut-slice u8) 424)
-    (evidence (mut-slice u8) 440))
+    (evidence (mut-slice u8) 440)
+    (halves u64 456))
 
   (fn kind (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -2353,14 +2354,91 @@
 
       (return found)))
 
+  (meta half-lifetime
+    "A checked fixed field load with a signed half index leaves trunc(I / 2) in RCX. A scalar let saves its result without touching RCX or RDI. Mark the next statement only, keyed by its node and the source register, and save the older quotient in RDI before a second adjacent load. Consume these only at the root of a following let, return or branch. Clear both at block boundaries: source adjacency alone does not imply dominance across a join.")
+
+  (fn remember-half (params (c (ref Driver)) (access u64) (r u64)) unit
+    (uses (write c))
+    (bounds (stack 200) (steps 17179869184))
+
+    (body
+      (when (or (<= access 2) (!= (kind c access) 18))
+        (body
+          (return unit)))
+      (let stmt (- access 2))
+      (when (or (!= (kind c stmt) 38) (!= (next c stmt) (next c access)))
+        (body
+          (return unit)))
+      (let result (home c (+ stmt 1)))
+      (when (or (== result 0) (== result r))
+        (body
+          (return unit)))
+      (let prev (field c halves))
+      (let older (& prev 15))
+      (var mark u64 (| (<< (next c stmt) 8) r))
+      (when (and (== (>> prev 8) stmt) (!= result older))
+        (body
+          (call mov (field c out) 7 1)
+          (set! mark (| mark (<< older 4)))))
+      (set! (field c halves) mark)
+      (return unit)))
+
+  (fn half-reg (params (mark u64) (r u64)) u64
+    (bounds (stack 24) (steps 256))
+
+    (body
+      (when (== (& mark 15) r)
+        (body
+          (return 1)))
+      (when (== (& (>> mark 4) 15) r)
+        (body
+          (return 7)))
+      (return 0)))
+
+  (fn saved-remainder (params (c (ref Driver)) (id u64)) bool
+    (uses (write c))
+    (bounds (stack 328) (steps 4294967296))
+
+    (body
+      (let mark (field c halves))
+      (let stmt (>> mark 8))
+      (when (or (== mark 0) (!= (next c id) (+ id 3)))
+        (body
+          (return false)))
+      (when
+        (not
+          (or
+            (and (== (+ stmt 1) id) (== (kind c stmt) 50))
+            (and (== (+ stmt 2) id) (== (kind c stmt) 38))))
+        (body
+          (return false)))
+      (when (or (!= (kind c (+ id 1)) TokName) (!= (kind c (+ id 2)) TokInteger))
+        (body
+          (return false)))
+      (let r (scalar-home c (+ id 1) 8))
+      (when (or (== r 0) (!= (number c (+ id 2)) 2))
+        (body
+          (return false)))
+      (let q (half-reg mark r))
+      (when (== q 0)
+        (body
+          (return false)))
+      (let o (field c out))
+      (call mov o 0 r)
+      (call le o 0x148d48 3)
+      (call byte o (* 9 q))
+      (call reg-op o 0x29 0 2)
+      (return true)))
+
   (meta inline-field-index
     "Keep the struct pointer in its home while indexing a fixed i32 or u32 array. Use the declared capacity as an immediate unsigned limit and encode the field offset in the load or store address. Read a sibling index field before checking the limit. For signed division by two, SAR sets carry to the low bit. Only a negative quotient needs ADC to round up if the low bit was set. Keep the branchless CDQ bias in functions with a machine policy.")
 
-  (fn field-subscript (params (c (ref Driver)) (i u64)) bool
+  (fn field-subscript (params (c (ref Driver)) (access u64)) bool
     (uses (write c))
-    (bounds (stack 424) (steps 2199023255552))
+    (bounds (stack 432) (steps 2199023255552))
 
     (body
+      (let i (+ access 4))
       (when (!= (kind c i) 6)
         (body
           (return (!= (simple-index c i) 0))))
@@ -2377,6 +2455,7 @@
       (let o (field c out))
       (if (== (machine-policy c (field c current)) 0)
         (body
+          (call remember-half c access r)
           (call mov o 1 r)
           (call le o 0x0479f9d148 5)
           (call le o 0xd18348 4))
@@ -2458,7 +2537,7 @@
           (call load-op o slot)
           (call offset o 8 (number c (last-child c key))))
         (body
-          (when (not (field-subscript c index))
+          (when (not (field-subscript c id))
             (body
               (return 0)))))
       (call fixed-limit c id (>> t 24) writing)
@@ -3244,6 +3323,9 @@
         (body
           (return 8)))
       (when (and (and (field c tuned) (== k 3)) (rounded-multiple c id))
+        (body
+          (return 8)))
+      (when (and (and (field c tuned) (== k 1)) (saved-remainder c id))
         (body
           (return 8)))
       (let swap (reversible c k a b))
@@ -5655,7 +5737,7 @@
       (return (>> (field local-var pos) 32))))
 
   (meta parity
-    "Two equalities against signed i32 remainders by two can share one conditional branch. Match only total, register-only comparisons. CDQ supplies the sign for (low bit XOR sign) - sign. Pack left and right register numbers into nibbles; bit 8 selects equality rather than inequality. Any other operand keeps the normal short-circuit path.")
+    "Two equalities against signed i32 remainders by two can share one conditional branch. Match only total, register-only comparisons. Given a cached quotient Q, compare X + 2Q to Y modulo 2^32 instead of X to Y % 2. Otherwise CDQ supplies the sign for (low bit XOR sign) - sign. Pack left and right register numbers into nibbles; bit 8 selects equality rather than inequality. Any other operand keeps the normal short-circuit path.")
 
   (fn parity-args (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
@@ -5679,14 +5761,24 @@
           (return 0)))
       (return (| (<< (u64 (== k 10)) 8) (| (<< x 4) y)))))
 
-  (fn parity-test (params (o (ref Buffer)) (args u64) (r u64)) unit
+  (fn parity-test (params (o (ref Buffer)) (args u64) (r u64) (mark u64)) unit
     (uses (write o))
-    (bounds (stack 168) (steps 32768))
+    (bounds (stack 184) (steps 32768))
 
     (body
-      (let x (& (>> args 4) 15))
-      (call mov o 0 (& args 15))
-      (call le o 0xd029d03101e08399 8)
+      (var x u64 (& (>> args 4) 15))
+      (let y (& args 15))
+      (let q (half-reg mark y))
+      (if (== q 0)
+        (body
+          (call mov o 0 y)
+          (call le o 0xd029d03101e08399 8))
+        (body
+          (call byte o (+ 0x40 (>> x 3)))
+          (call le o 0x448d 2)
+          (call byte o (+ 0x40 (+ (* 8 q) (& x 7))))
+          (call byte o 0)
+          (set! x y)))
       (call byte o (+ 0x40 (* 4 (>> x 3))))
       (call byte o 0x39)
       (call byte o (+ 0xc0 (* 8 (& x 7))))
@@ -5697,7 +5789,7 @@
 
   (fn parity-pair (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 368) (steps 4294967296))
+    (bounds (stack 392) (steps 4294967296))
 
     (body
       (let a (parity-args c (+ id 1)))
@@ -5709,8 +5801,14 @@
         (body
           (return 0)))
       (let o (field c out))
-      (call parity-test o a 6)
-      (call parity-test o b 0)
+      (var mark u64 (field c halves))
+      (let prev (- id 1))
+      (let k (kind c prev))
+      (when (or (!= (>> mark 8) prev) (and (!= k 17) (and (!= k TokWhen) (!= k TokIf))))
+        (body
+          (set! mark 0)))
+      (call parity-test o a 6 mark)
+      (call parity-test o b 0 mark)
       (if (== (kind c id) 15)
         (body
           (call le o 0xc68440 3))
@@ -6485,6 +6583,7 @@
           (call die c id 41)))
       (let saved (field c top))
       (let caller (field c spills))
+      (set! (field c halves) 0)
       (var i u64 (+ id 1))
       (when (!= resume 0)
         (body
@@ -6504,6 +6603,7 @@
               (call statement c i)
               (set! i (next c i))))))
 
+      (set! (field c halves) 0)
       (set! (field c top) saved)
       (set! (field c spills) caller)
       (return unit)))
@@ -9933,7 +10033,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 376608) (heap 62840832) (steps 1292533093055367695))
+    (bounds (stack 376616) (heap 62840832) (steps 1292533093055367695))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
