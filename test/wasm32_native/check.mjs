@@ -221,6 +221,29 @@ writeFileSync(sample, fixture('(var n u32 0) (while (> p 0) ' +
 assert.equal(load(compile(sample, 'normalized')).run(7), 1);
 console.log('local_forwarding=true loop_guards=true');
 
+// Splitting a zero assignment must not exceed the local limit or change the
+// value carried by a loop. A new outer local must not inherit a dead slot.
+writeFileSync(sample, fixture('(var acc u32 p) (for i 0 3 (body (let tmp (+ i acc)) ' +
+    '(set! acc tmp))) (let old acc) (set! acc 0) (return (+ old acc))'));
+assert.equal(load(compile(sample, 'split')).run(15), 18);
+writeFileSync(sample, fixture('(let x 0)'.repeat(126) + '(set! p 0) (return p)'));
+assert.equal(load(compile(sample, 'full')).run(7), 0);
+
+// Compare shifted indices with ordinary wrapping i32 arithmetic, including
+// ranges where scaling would wrap the limit or skip a mixed use.
+for (const [lo, hi, shift, mixed] of [[0, 23, 3, false], [7, 11, 34, false],
+        [1073741821, 1073741825, 2, false], [4, 17, 2, true]]) {
+    const use = mixed ? '(+ i (<< i ' +shift+ '))' : '(<< i ' +shift+ ')';
+    writeFileSync(sample, fixture('(for i ' +lo+ ' ' +hi+ ' (body (set! p (+ p ' +use+ ')))) (return p)'));
+    let expected = 123;
+    for (let i = lo; i < hi; ++i) expected = (expected + (i << shift) + (mixed ? i : 0))|0;
+    assert.equal(load(compile(sample, 'stride')).run(123), expected);
+}
+writeFileSync(sample, fixture('(for i 0 5 (body (set! p (+ p (<< i 2))) ' +
+    '(set! i (+ i 1)))) (return p)'));
+assert.equal(load(compile(sample, 'mutating')).run(0), 24);
+console.log('fresh_locals=true scaled_induction=true');
+
 // Positive SLEB boundaries are one byte wider than their negatives.
 for (const n of [64, 8192, 1048576, 134217728]) {
     writeFileSync(sample, fixture('(return (^ (+ p ' + n + ') (| (<< (>= p ' + n +
