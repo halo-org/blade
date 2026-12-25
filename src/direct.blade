@@ -1436,8 +1436,8 @@
       (return unit)))
 
   (fn interfaces (params (c (ref Driver))) bool
-    (uses (read c))
-    (bounds (stack 1240) (steps 281474976710656))
+    (uses linux (read c))
+    (bounds (stack 1352) (steps 281474976710656))
 
     (body
       (var m u64 1)
@@ -1450,12 +1450,42 @@
           (for i (+ exports 1) imports
             (invariant (<= i imports))
             (body
-              (when (!= (owner c (resolve c i)) m) (body (return false)))))
+              (when (!= (owner c (resolve c i)) m)
+                (body
+                  (call diag-header-item 4 "exported symbol "
+                    (word c i) " is not declared in this module")
+                  (call diag-node c i "cannot re-export symbol from another module")
+                  (call diag-help
+                    "define this symbol in this module or remove it from '(export ...)'")
+                  (return false)))))
 
           (for i (+ imports 1) (next c imports)
             (invariant (<= i (next c imports)))
             (body
-              (when (== (find-module c i m) 0) (body (return false)))))
+              (when (== (find-module c i m) 0)
+                (body
+                  (call diag-header-item 4 "imported module "
+                    (word c i) " was not provided")
+                  (call diag-node c i "no input file defines this module")
+                  (var best-d u64 3)
+                  (var best-m u64 0)
+                  (var cand u64 1)
+                  (while (and (< cand end) (== (kind c cand) TokModule))
+                    (decreases (- end cand))
+                    (body
+                      (let dist (edit-distance (word c i) (word c (+ cand 1))))
+                      (when (and (> dist 0) (< dist best-d))
+                        (body
+                          (set! best-d dist)
+                          (set! best-m cand)))
+                      (set! cand (next c cand))))
+
+                  (when (!= best-m 0)
+                    (body
+                      (call diag-did-you-mean (word c (+ best-m 1)))))
+                  (call diag-help
+                    "pass the file defining this module on the command line or remove the unused import")
+                  (return false)))))
 
           (set! m (next c m))))
 
@@ -12322,7 +12352,12 @@
       (let o (field c out))
       (let checking (!= (len checked) 0))
       (let root (field c entry))
-      (when (and (not checking) (== root 0)) (body (return false)))
+      (when (and (not checking) (== root 0))
+        (body
+          (call diag-header 4 "missing entry point function 'main'")
+          (call diag-help
+            "define and export '(fn main (params) u64 ...)' in one of the input modules")
+          (return false)))
       (call bind-globals c)
       (when (not (interfaces c)) (body (return false)))
       (when (!= root 0)
@@ -12330,9 +12365,19 @@
           (when
             (or (!= (next c (+ root 2)) (+ root 3)) (!= (resolve-type c (+ root 3)) 5))
             (body
+              (call diag-header 4 "invalid signature for entry point 'main'")
+              (call diag-node c
+                (+ root 1) "entry point must take no parameters and return 'u64'")
+              (call diag-help "use '(fn main (params) u64 (bounds ...) (body ...))'")
               (return false)))
           (when (not (contains c (+ (owner c root) 2) (+ root 1)))
             (body
+              (call diag-header 4 "entry point 'main' must be exported")
+              (call diag-node c
+                (+ root 1) "'main' is not listed in module '(export ...)'")
+              (call diag-node-sec c
+                (+ (owner c root) 2) "add 'main' to this export list")
+              (call diag-help "add 'main' to '(export ...)'")
               (return false)))))
       (when (!= c.sans 0)
         (body
@@ -12405,7 +12450,7 @@
 
   (fn closed-row (params (c (ref Driver)) (p (ref Plan))) bool
     (uses linux (read c p))
-    (bounds (stack 784) (steps 1125899906842624))
+    (bounds (stack 1312) (steps 1125899906842624))
 
     (body
       (var deps (array u64 64))
@@ -12429,6 +12474,18 @@
                   (call write 2 "Missing provider or duplicate import: ")
                   (call write 2 name)
                   (call write 2 "\n")
+                  (if (== edge 0)
+                    (body
+                      (call diag-header-item 4 "missing provider for imported module "
+                        name "")
+                      (call diag-node c j
+                        "no provider selected for this module in the current manifest row")
+                      (call diag-help
+                        "add a matching '(meta source ...)' entry in the manifest"))
+                    (body
+                      (call diag-header-item 4 "duplicate import of module " name "")
+                      (call diag-node c j "module imported more than once")
+                      (call diag-help "remove the duplicate name from '(import ...)'")))
                   (return false)))
               (set! mask (| mask edge))))
 
@@ -12453,6 +12510,21 @@
           (when (== before ready)
             (body
               (call write 2 "Cyclic module imports\n")
+              (call diag-header 4 "cyclic module imports detected")
+              (call write 2 "  = note: modules involved in cycle: ")
+              (var shown u64 0)
+              (for ci 0 p.count
+                (body
+                  (when (== (& ready (<< (u64 1) ci)) 0)
+                    (body
+                      (when (> shown 0) (body (call write 2 ", ")))
+                      (call write 2 "'")
+                      (call write 2 (field (at p.selected ci) name))
+                      (call write 2 "'")
+                      (set! shown (+ shown 1))))))
+
+              (call write 2 "\n")
+              (call diag-help "break the import cycle among these modules")
               (return false)))))
 
       (return true)))
@@ -12465,7 +12537,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (write c tokens) (read p))
-    (bounds (stack 14304) (steps 181269885001675584))
+    (bounds (stack 14320) (steps 181269885001677824))
 
     (body
       (for i 0 count
@@ -12493,6 +12565,14 @@
                   (call write 2 "Provider module name mismatch: ")
                   (call write 2 path)
                   (call write 2 "\n")
+                  (call write 2 "error[E003]: manifest expects module '")
+                  (call write 2 (field (at p.selected i) name))
+                  (call write 2 "', found '")
+                  (call write 2 (word c (+ root 1)))
+                  (call write 2 "'\n")
+                  (call diag-node c
+                    (+ root 1)
+                    "module name does not match manifest '(meta source ...)'")
                   (return false)))
               (var d u64 (next c (next c (+ root 2))))
               (while (< d c.count)
@@ -12619,7 +12699,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 385736) (steps 2127106399539329152))
+    (bounds (stack 385768) (steps 2127106399539333568))
 
     (body
       (let o c.out)
@@ -12651,7 +12731,18 @@
               (when (not (compatible c p module-id))
                 (body
                   (call write 2 "Incompatible provider exports: ")
-                  (call die c (+ module-id 1) 4)))
+                  (call write 2 (word c (+ module-id 1)))
+                  (call write 2 "\n")
+                  (call diag-header-item 4 "provider "
+                    (word c (+ module-id 1))
+                    " exports differ from another row's provider for the same logical module")
+                  (call diag-node c
+                    (+ module-id 1)
+                    "incompatible public signature in this manifest row")
+                  (call diag-help
+                    "ensure all providers of a logical module export the exact same names and signatures")
+                  (call die-note-core c (+ module-id 1))
+                  (call exit-group 4)))
               (set! module-id (next c module-id))))))
       (when (equal (argv 1) "audit")
         (body
@@ -12693,7 +12784,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 388792) (heap 63770624) (steps 17741649435290755815))
+    (bounds (stack 388840) (heap 63770624) (steps 17741649435290791143))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
