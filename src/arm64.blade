@@ -218,7 +218,7 @@
   (meta registers
     "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Locals used most often get x19..28, saved at entry. Leaves prefer x8..11, x14, x16 and x17. Other locals use SP-relative slots.")
 
-  (struct AState (layout 248 8)
+  (struct AState (layout 272 8)
     (ir (slice u8) 0)
     (out (ref Buffer) 16)
     (cur u64 24)
@@ -242,7 +242,9 @@
     (arg u64 216)
     (saved u64 224)
     (branch u64 232)
-    (leaf bool 240))
+    (leaf bool 240)
+    (epilogues (mut-slice u64) 248)
+    (exit-pc u64 264))
 
   (fn pick-byte (params (a (ref AState))) u64
     (uses (write a))
@@ -426,6 +428,20 @@
       (put (field a values-map) i d)
       (return d)))
 
+  (fn save-count (params (a (ref AState))) u64
+    (uses (read a))
+    (bounds (stack 24) (steps 128))
+
+    (body
+      (return (+ (field a saved) (u64 (not (field a leaf)))))))
+
+  (fn slot-word (params (a (ref AState)) (index u64)) u64
+    (uses (read a))
+    (bounds (stack 64) (steps 256))
+
+    (body
+      (return (+ 0xb90003e0 (<< (+ (* 2 (save-count a)) index) 10)))))
+
   (fn local-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
     (bounds (stack 336) (steps 524288))
@@ -435,7 +451,7 @@
       (let home (at (field a homes) index))
       (let slots (field a values-map))
       (let top (field a top))
-      (let word (+ 0xb900e3e0 (<< index 10)))
+      (let word (slot-word a index))
       (when (== op 32)
         (body
           (if (== home 0)
@@ -641,29 +657,39 @@
       (return unit)))
 
   (meta frames
-    "At SP+0 save LR in callers, at +8 save used callee-saved registers, at +96 reserve eight 16-byte operand spills, at +224 store uncached locals. Only canonical registers in the live prefix need spilling across calls. Arguments move in increasing order, so no source is destroyed early.")
+    "The 16-byte aligned frame holds pairs of callee-saved registers, then LR for callers, then uncached locals. Reserve operand spill space only around calls with live canonical values. Deferred literals and register locals survive calls without spilling. Arguments move in increasing order so no source is destroyed early.")
 
   (fn spill-prefix (params (a (ref AState)) (n u64) (restore bool)) unit
     (uses (write a))
-    (bounds (stack 168) (steps 65536))
+    (bounds (stack 184) (steps 65536))
 
     (body
       (let load (<< (u64 restore) 22))
+      (var needed bool false)
       (for i 0 n
         (body
           (let v (at (field a values-map) i))
-          (when (== v i)
+          (when (or (== v i) (== v 31))
             (body
-              (call put-word a (+ (+ (+ 0xf90033e0 load) i) (<< i 11)))))
-          (when (== v 31)
-            (body
-              (call put-word a (+ (+ (+ 0x3d801be0 load) i) (<< i 10)))))))
+              (when (and (not restore) (not needed))
+                (body
+                  (call put-word a (+ 0xd10003ff (<< n 14)))))
+              (set! needed true)
+              (let store
+                (choose-word
+                  (== v i)
+                  (+ 0xf90003e0 (<< i 11))
+                  (+ 0x3d8003e0 (<< i 10))))
+              (call put-word a (+ (+ store load) i))))))
 
+      (when (and restore needed)
+        (body
+          (call put-word a (+ 0x910003ff (<< n 14)))))
       (return unit)))
 
   (fn call-op (params (a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 256) (steps 1048576))
+    (bounds (stack 264) (steps 1048576))
 
     (body
       (let signature (at (field a params-map) id))
@@ -880,17 +906,23 @@
 
   (fn save-regs (params (a (ref AState)) (restore bool)) unit
     (uses (write a))
-    (bounds (stack 160) (steps 65536))
+    (bounds (stack 208) (steps 65536))
 
     (body
       (let load (<< (u64 restore) 22))
-      (when (not (field a leaf))
+      (let n (save-count a))
+      (let saved (field a saved))
+      (for pair 0 (/ n 2)
         (body
-          (call put-word a (+ 0xf90003fe load))))
-      (for i 0 (field a saved)
-        (body
-          (call put-word a (+ (+ 0xf90007f3 load) (* i 1025)))))
+          (let i (* pair 2))
+          (let second (choose-word (== (+ i 1) saved) 30 (+ i 20)))
+          (let regs (+ (+ 19 i) (<< second 10)))
+          (call put-word a (+ (+ (+ 0xa90003e0 load) regs) (<< i 15)))))
 
+      (when (!= (% n 2) 0)
+        (body
+          (let last (choose-word (field a leaf) (+ n 18) 30))
+          (call put-word a (+ (+ (+ 0xf90003e0 load) last) (<< (- n 1) 10)))))
       (return unit)))
 
   (fn arm-op (params (a (ref AState)) (op u64)) unit
@@ -911,11 +943,12 @@
           (when (!= (field a top) 0)
             (body
               (call to-reg a 0 (at (field a values-map) 0))))
-          (call save-regs a true)
-          (when (!= (field a frame) 0)
+          (if (== (field a frame) 0)
             (body
-              (call put-word a (+ 0x910003ff (<< (field a frame) 10)))))
-          (call put-word a 0xd65f03c0)
+              (call put-word a 0xd65f03c0))
+            (body
+              (call put-word a
+                (+ 0x14000000 (delta (field a exit-pc) (field (field a out) used))))))
           (set! (field a top) 0)
           (return unit)))
       (when (== op 16)
@@ -1022,23 +1055,18 @@
 
   (fn enter-frame (params (a (ref AState)) (params-n u64) (count u64)) unit
     (uses (write a))
-    (bounds (stack 304) (steps 16777216))
+    (bounds (stack 336) (steps 16777216))
 
     (body
       (let homes (field a homes))
       (let scores (field a scores))
-      (var frame u64 0)
-      (when (!= (field a saved) 0)
-        (body
-          (set! frame (+ 8 (* (field a saved) 8)))))
-      (when (not (field a leaf))
-        (body
-          (set! frame 224)))
+      (let size (* 8 (save-count a)))
+      (var frame u64 size)
       (for i 0 count
         (body
           (when (and (== (at homes i) 0) (!= (at scores i) 0))
             (body
-              (set! frame (+ 228 (* i 4)))))))
+              (set! frame (+ size (* (+ i 1) 4)))))))
 
       (set! (field a frame) (* 16 (/ (+ frame 15) 16)))
       (when (!= frame 0)
@@ -1054,7 +1082,7 @@
               (if (== home 0)
                 (body
                   (call put-word a
-                    (+ (+ 0xb900e3e0 (<< i 10)) (choose-word (< i params-n) i 31))))
+                    (+ (slot-word a i) (choose-word (< i params-n) i 31))))
                 (body
                   (call to-reg a home (choose-word (< i params-n) i A64Imm))))))))
 
@@ -1079,6 +1107,7 @@
         (body
           (return unit)))
       (call enter-frame a params-n count)
+      (set! (field a exit-pc) (at (field a epilogues) id))
       (set! (field a top) 0)
       (set! (field a depth) 0)
       (set! (field a branch) 0)
@@ -1094,7 +1123,15 @@
       (when (or (!= (pick-byte a) 11) (!= (field a depth) 0))
         (body
           (set! (field a failed) true)))
-      (call arm-op a 15)
+      (when (!= (field a top) 0)
+        (body
+          (call to-reg a 0 (at (field a values-map) 0))))
+      (put (field a epilogues) id (field (field a out) used))
+      (call save-regs a true)
+      (when (!= (field a frame) 0)
+        (body
+          (call put-word a (+ 0x910003ff (<< (field a frame) 10)))))
+      (call put-word a 0xd65f03c0)
       (return unit)))
 
   (meta bulk
@@ -1228,7 +1265,7 @@
 
   (fn a64-linear (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 102576) (heap 2105344) (steps 576460752303423488))
+    (bounds (stack 102632) (heap 2105344) (steps 576460752303423488))
 
     (body
       (var tmp Buffer)
@@ -1249,6 +1286,11 @@
       (set! (field a values-map) (window slots 1220 9))
       (set! (field a homes) (window slots 1229 128))
       (set! (field a scores) (window slots 1357 128))
+      (set! (field a epilogues) (window slots 1485 64))
+      (for i 0 64
+        (body
+          (put (field a epilogues) i 0)))
+
       (put (field a params-map) 64 3)
       (put (field a params-map) 65 3)
       (for i 0 66
@@ -1263,8 +1305,10 @@
         (body
           (set! (field o used) entry)
           (set! (field a cur) (field a start))
-          (call put-word a
-            (+ 0x14000000 (delta (at (field a pc) (field a entry)) entry)))
+          (when (!= (field a entry) 0)
+            (body
+              (call put-word a
+                (+ 0x14000000 (delta (at (field a pc) (field a entry)) entry)))))
           (for i 0 (field a count)
             (body
               (call lower-body a i)
@@ -1280,7 +1324,7 @@
 
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 102976) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 103032) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
