@@ -1,11 +1,13 @@
 #!/bin/sh
-# Run after ./bootstrap.sh. Mutations target Core PC 168 and the audit trailer.
+# Use a supplied bootstrap directory or build fresh, never a stale compiler.
 set -eu
-cd "$(dirname "$0")/.."
-d=${1:-build/bootstrap}
-compiler="$d/blade_rel"
+case $0 in */*) cd "${0%/*}/.." ;; esac
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+d=${1:-$tmp/build}
+if [ "$#" -eq 0 ]; then ./bootstrap.sh "$d"; fi
+compiler=$d/blade_rel
 checks=0
 expect() {
     wanted=$1; shift
