@@ -1,0 +1,351 @@
+(module ContractBudgets
+  (export resources)
+  (import Lex NativeTest ContractSource)
+
+  (meta units
+    "Step costs are structural, not timings. One atom per preorder node for local work; only nested lists count towards the necessary direct-call margin. All arithmetic on declared budgets is checked.")
+
+  (fn plus (params (a u64) (b u64)) u64
+    (uses linux)
+    (bounds (stack 512) (heap 0) (steps 1024))
+
+    (body
+      (call need (<= b (- 0xffffffffffffffff a)) "step sum overflow")
+      (return (+ a b))))
+
+  (fn times (params (a u64) (b u64)) u64
+    (uses linux)
+    (bounds (stack 512) (heap 0) (steps 1024))
+
+    (body
+      (when (!= b 0)
+        (body
+          (call need (<= a (/ 0xffffffffffffffff b)) "budget product overflow")))
+      (return (* a b))))
+
+  (fn max2 (params (a u64) (b u64)) u64
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 32))
+
+    (body
+      (when (> a b)
+        (body
+          (return a)))
+      (return b)))
+
+  (fn group (params (s (slice u8))) u64
+    (uses (read s))
+    (bounds (stack 512) (heap 0) (steps 16777216))
+
+    (body
+      (when (or (same s "expression") (same s "place"))
+        (body
+          (return 1)))
+      (when (or (same s "apply") (same s "invoke"))
+        (body
+          (return 1)))
+      (when (or (same s "argument") (same s "arith"))
+        (body
+          (return 1)))
+      (when (or (same s "block") (same s "statement"))
+        (body
+          (return 2)))
+      (return 0)))
+
+  (fn resolve (params (ds (slice Decl)) (d Decl) (callee (slice u8))) u64
+    (uses (read ds d callee))
+    (bounds (stack 2048) (heap 0) (steps 1099511627776))
+
+    (body
+      (let f (field d file))
+      (var imported u64 (len ds))
+      (for j 0 (len ds)
+        (body
+          (when (same (field (at ds j) name) callee)
+            (body
+              (let child (at ds j))
+              (when (same (field child owner) (field d owner))
+                (body
+                  (return j)))
+              (when
+                (and (field child visible) (contains f (end f 2) (field child owner)))
+                (body
+                  (set! imported j)))))))
+      (return imported)))
+
+  (fn margins (params (ds (slice Decl)) (d Decl)) unit
+    (uses linux (read ds d))
+    (bounds (stack 8192) (heap 0) (steps 1125899906842624))
+
+    (body
+      (let f (field d file))
+      (let first (+ (field d code) 1))
+      (let stop (end f (field d code)))
+      (var nodes u64 0)
+      (for i first stop
+        (body
+          (when (is-head (kind f i))
+            (body
+              (set! nodes (+ nodes 1))))))
+      (let name (field d name))
+      (let ceiling (field d step-limit))
+      (for i first stop
+        (body
+          (when (is-head (kind f i))
+            (body
+              (var callee (slice u8) (word f i))
+              (when (same callee "call")
+                (body
+                  (set! callee (word f (+ i 1)))))
+              (when (not (same callee name))
+                (body
+                  (let j (resolve ds d callee))
+                  (when (< j (len ds))
+                    (body
+                      (let child (at ds j))
+                      (let needed (field child step-limit))
+                      (let recursive
+                        (and
+                          (and
+                            (same (field d owner) "Direct")
+                            (same (field child owner) "Direct"))
+                          (and (!= (group name) 0) (== (group name) (group callee)))))
+                      (if recursive
+                        (body
+                          (call need
+                            (and (== ceiling needed) (>= ceiling (* 257 nodes))) name))
+                        (body
+                          (when (> (plus needed nodes) ceiling)
+                            (body
+                              (call text name)
+                              (call text " -> ")
+                              (call text callee)
+                              (call text "\n")
+                              (call need false "direct call exceeds steps")))))))))))))
+      (return unit)))
+
+  (fn get (params (ds (slice Decl)) (name (slice u8))) Decl
+    (uses linux (read ds name))
+    (bounds (stack 2048) (heap 0) (steps 1099511627776))
+
+    (body
+      (var best u64 0)
+      (var matches u64 0)
+      (var exported u64 0)
+      (for i 0 (len ds)
+        (body
+          (let d (at ds i))
+          (when (same (field d name) name)
+            (body
+              (set! matches (+ matches 1))
+              (when (or (field d visible) (same name "main"))
+                (body
+                  (set! exported (+ exported 1))
+                  (set! best i)))
+              (when (== exported 0)
+                (body
+                  (set! best i)))))))
+      (call need (or (== matches 1) (== exported 1)) name)
+      (return (at ds best))))
+
+  (fn budget (params (ds (slice Decl)) (name (slice u8))) u64
+    (uses linux (read ds name))
+    (bounds (stack 4096) (heap 0) (steps 2199023255552))
+
+    (body
+      (return (field (get ds name) step-limit))))
+
+  (fn local (params (ds (slice Decl)) (name (slice u8))) u64
+    (uses linux (read ds name))
+    (bounds (stack 4096) (heap 0) (steps 2199023255552))
+
+    (body
+      (let d (get ds name))
+      (return (- (end (field d file) (field d code)) (+ (field d code) 1)))))
+
+  (fn exact (params (ds (slice Decl)) (name (slice u8)) (expected u64)) unit
+    (uses linux (read ds name))
+    (bounds (stack 16384) (heap 0) (steps 4398046511104))
+
+    (body
+      (let declared (budget ds name))
+      (when (!= declared expected)
+        (body
+          (call text name)
+          (call field-count " declared=" declared)
+          (call field-count " structural=" expected)
+          (call text "\n")
+          (call need false "step ceiling")))
+      (return unit)))
+
+  (meta heap-accounting
+    "Anonymous mappings are charged in whole pages. The only allocating loop builds procedures: 4608 bytes / 72 bytes per Proc limits it to 64 successes.")
+
+  (fn mapped (params (f Source) (i u64)) u64
+    (uses linux (read f))
+    (bounds (stack 262144) (heap 0) (steps 1099511627776))
+
+    (body
+      (when (not (is-head (kind f i)))
+        (body
+          (return 0)))
+      (when (same (word f i) "mmap")
+        (body
+          (return (times 4096 (/ (plus (number f (+ i 1)) 4095) 4096)))))
+      (var bytes u64 0)
+      (var j u64 (+ i 1))
+      (while (< j (end f i))
+        (decreases (- (end f i) j))
+        (body
+          (set! bytes (plus bytes (mapped f j)))
+          (set! j (end f j))))
+      (when (== (kind f i) TokFor)
+        (body
+          (return (times 64 bytes))))
+      (return bytes)))
+
+  (fn heap-bytes (params (d Decl)) u64
+    (uses linux (read d))
+    (bounds (stack 524288) (heap 0) (steps 2199023255552))
+
+    (body
+      (let actual (mapped (field d file) (field d code)))
+      (call need (== actual (field d heap-limit)) (field d name))
+      (return actual)))
+
+  (fn mappings (params (ds (slice Decl))) u64
+    (uses linux (read ds))
+    (bounds (stack 524288) (heap 0) (steps 1125899906842624))
+
+    (body
+      (let d (get ds "main"))
+      (let f (field d file))
+      (let first (+ (field d code) 1))
+      (let core (plus (heap-bytes (get ds "build-core")) (mapped f first)))
+      (var single u64 0)
+      (var wasm u64 0)
+      (var i u64 first)
+      (while (< i (end f (field d code)))
+        (body
+          (let bytes (mapped f i))
+          (when (!= i first)
+            (body
+              (set! single (plus single bytes))))
+          (let target (+ i 1))
+          (let image
+            (and
+              (same (word f i) "set!")
+              (and
+                (same (word f target) "field")
+                (and
+                  (same (word f (+ target 1)) "image")
+                  (same (word f (+ target 2)) "data")))))
+          (when (or (same (word f i) "let") image)
+            (body
+              (set! wasm (plus wasm bytes))))
+          (set! i (end f i))))
+      (let native (plus single (heap-bytes (get ds "compile"))))
+      (let web (plus wasm (heap-bytes (get ds "wasm-build"))))
+      (let total (max2 core (max2 native web)))
+      (call need (== total (field d heap-limit)) "main mmap budget")
+      (return total)))
+
+  (meta search
+    "4096 certificate words at four per record. Up to 30 literals and 31 decision rounds per record, including the terminating round.")
+
+  (fn verifier (params (ds (slice Decl))) u64
+    (uses linux (read ds))
+    (bounds (stack 16384) (heap 0) (steps 1125899906842624))
+
+    (body
+      (let per (local ds "verify"))
+      (let replay
+        (max2
+          (plus (budget ds "kprop") (budget ds "kflip"))
+          (max2 (budget ds "kbit") (budget ds "kderive"))))
+      (let worst (max2 (budget ds "kdirect") (times 1024 (plus replay per))))
+      (return
+        (plus (plus (budget ds "kcontext") (budget ds "kbit")) (plus per worst)))))
+
+  (fn solver (params (ds (slice Decl)) (verify u64)) u64
+    (uses linux (read ds))
+    (bounds (stack 16384) (heap 0) (steps 1125899906842624))
+
+    (body
+      (let per (local ds "solve"))
+      (let flip (budget ds "kflip"))
+      (let cycle (budget ds "scycle"))
+      (let seed (times 180 (plus (plus (budget ds "kderive") (budget ds "semit")) per)))
+      (let jump (plus (plus (budget ds "sanalyze") (budget ds "sjump")) (times 2 flip)))
+      (let pick
+        (max2
+          (plus (budget ds "sequalities") (budget ds "kderive"))
+          (budget ds "spick")))
+      (let conflict (plus cycle (plus (budget ds "sconflict") pick)))
+      (let branch (max2 jump (max2 (plus cycle flip) conflict)))
+      (let decision
+        (plus
+          (plus (budget ds "kprop") (budget ds "semit"))
+          (plus (times 31 per) branch)))
+      (let setup
+        (plus (budget ds "kcontext") (plus (budget ds "kdirect") (budget ds "kbit"))))
+      (return
+        (plus
+          (plus setup verify)
+          (plus (plus per seed) (times (* 31 1024) decision))))))
+
+  (meta paths
+    "Two goals per MIR row, 256 rows; up to 64 procedures, 62 source files or one 1048577-byte CLI input. Include argument dispatch on all paths.")
+
+  (fn resources (params (ds (slice Decl))) unit
+    (uses linux (read ds))
+    (bounds (stack 786432) (heap 0) (steps 4611686018427387904))
+
+    (body
+      (for i 0 (len ds)
+        (body
+          (call margins ds (at ds i))))
+      (let heap (mappings ds))
+      (let verify (verifier ds))
+      (let solve (solver ds verify))
+      (let per (local ds "verify-body"))
+      (let body-cost
+        (plus
+          (plus (budget ds "vcgen") per)
+          (times 512 (plus (plus solve verify) per))))
+      (let backend
+        (plus
+          (plus (budget ds "link") (budget ds "prove"))
+          (plus (budget ds "replay-image") (local ds "backend"))))
+      (let eq (budget ds "equal-bytes"))
+      (let save (budget ds "save"))
+      (let front
+        (plus (plus (budget ds "lex") (budget ds "parse")) (budget ds "check")))
+      (let compile-cost
+        (plus
+          (plus front backend)
+          (plus
+            (times (+ 65536 256) (local ds "compile"))
+            (times 64 (plus (plus eq (budget ds "lower")) body-cost)))))
+      (let main-local (local ds "main"))
+      (let io (times 1048578 main-local))
+      (let native (plus compile-cost (plus (times 3 eq) (plus (times 2 save) io))))
+      (let build (local ds "build-core"))
+      (let core
+        (plus
+          (times 62 (plus (budget ds "file") build))
+          (plus (budget ds "assemble") build)))
+      (let wasm (plus (plus (budget ds "wasm-build") save) (plus (times 5 eq) io)))
+      (let worst (max2 native (max2 wasm (plus core save))))
+      (let main-cost (plus worst (plus (times 65 eq) (times 66 main-local))))
+      (call exact ds "build-core" core)
+      (call exact ds "verify" verify)
+      (call exact ds "solve" solve)
+      (call exact ds "verify-body" body-cost)
+      (call exact ds "backend" backend)
+      (call exact ds "compile" compile-cost)
+      (call exact ds "main" main-cost)
+      (call field-count "main_heap=" heap)
+      (call field-count " main_step_ceiling=" main-cost)
+      (call text "\n")
+      (return unit))))
