@@ -1152,11 +1152,11 @@
     "Only TokFn nodes are relocation targets. Reuse disjoint pc slots keyed by interned TokName/TokHead for per-function heat, escape flags and assigned registers. Local.pos stores the register above the low 32 displacement bits.")
 
   (meta ranking
-    "The pc map has disjoint indices for function nodes and interned names. Rank names by loop depth. Mark candidates with bit 28, escapes with 29 and selected registers with 30. Never share a register across overlapping shadows.")
+    "The pc map has disjoint indices for function nodes and interned names. Rank names by use count across the procedure so a nested scope cannot crowd out loop-carried values purely by depth. Mark candidates with bit 28, escapes with 29 and selected registers with 30. Never share a register across overlapping shadows.")
 
   (fn plan-regs (params (c (ref Driver)) (d u64) (body-id u64)) unit
     (uses (write c))
-    (bounds (stack 2416) (heap 0) (steps 281474976710656))
+    (bounds (stack 352) (heap 0) (steps 281474976710656))
 
     (body
       (let rank (field c pc))
@@ -1174,20 +1174,10 @@
           (put rank (at sym p) 0x10000000)
           (set! p (next c p))))
       (var leaf bool true)
-      (var ends (array u64 256))
-      (var depth u64 0)
       (for i body-id end
-        (invariant (<= depth 256))
+        (invariant (<= i end))
         (body
-          (while (and (> depth 0) (>= i (at ends (- depth 1))))
-            (decreases depth)
-            (body
-              (set! depth (- depth 1))))
           (let k (kind c i))
-          (when (or (== k TokWhile) (== k TokFor))
-            (body
-              (put ends depth (next c i))
-              (set! depth (+ depth 1))))
           (when (or (== k 23) (and (== k TokHead) (== (primitive (word c i)) 0)))
             (body
               (set! leaf false)))
@@ -1202,17 +1192,7 @@
               (when (== before 48)
                 (body
                   (set! score (| score 0x20000000))))
-              (var weight u64 1)
-              (when (> depth 0)
-                (body
-                  (set! weight 8)))
-              (when (> depth 1)
-                (body
-                  (set! weight 64)))
-              (when (> depth 2)
-                (body
-                  (set! weight 512)))
-              (put rank key (+ score weight))))))
+              (put rank key (+ score 1))))))
       (var limit u64 9)
       (when (field c process-args)
         (body
@@ -1235,7 +1215,7 @@
                 (body
                   (set! best key)
                   (set! max-score score)))))
-          (when (or (== best 0) (and (and (not leaf) (< j 4)) (< max-score 0x10000008)))
+          (when (or (== best 0) (and (and (not leaf) (< j 4)) (< max-score 0x10000002)))
             (body
               (return unit)))
           (var r u64 (+ 8 j))
@@ -1246,12 +1226,22 @@
             (body
               (set! r (+ 7 j))))
           (put rank best (+ 0x40000000 r))
-          (when (and (not leaf) (< j 4))
-            (body
-              (set! (field c spills) (| (field c spills) (<< 1 r)))))
           (when (>= j 4)
             (body
               (set! (field c saves) (| (field c saves) (<< 1 r)))))))
+      (return unit)))
+
+  (meta active-spills
+    "Protect caller-saved homes from initialization to scope exit, not for the whole procedure. The loop iterator is live while evaluating the upper bound, before its name enters the body scope.")
+
+  (fn activate (params (c (ref Driver)) (r u64)) unit
+    (uses (write c))
+    (bounds (stack 40) (heap 0) (steps 128))
+
+    (body
+      (when (and (>= r 8) (< r 12))
+        (body
+          (set! (field c spills) (| (field c spills) (<< 1 r)))))
       (return unit)))
 
   (fn home (params (c (ref Driver)) (id u64)) u64
@@ -1318,6 +1308,7 @@
                 (body
                   (call literal c 0)))))
           (call mov o r 0)))
+      (call activate c r)
       (call local c id t (| pos (<< r 32)))
       (return unit)))
 
@@ -3860,7 +3851,7 @@
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 245880) (heap 0) (steps 288230376151711744))
+    (bounds (stack 245888) (heap 0) (steps 288230376151711744))
 
     (body
       (let o (field c out))
@@ -4022,8 +4013,10 @@
         (body
           (let fast (loop-version c id))
           (let saved (field c top))
+          (let caller (field c spills))
           (call expression c b)
           (let r (home c a))
+          (call activate c r)
           (var pos u64 (<< r 32))
           (if (== r 0)
             (body
@@ -4079,6 +4072,7 @@
           (call back-edge c top)
           (call bind o end)
           (set! (field c top) saved)
+          (set! (field c spills) caller)
           (when (!= fast 0)
             (body
               (call bind o fast)))
@@ -4089,13 +4083,14 @@
   (fn block (params (c (ref Driver)) (id u64)) unit
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 245936) (heap 0) (steps 288230376151711744))
+    (bounds (stack 245952) (heap 0) (steps 288230376151711744))
 
     (body
       (when (!= (kind c id) TokBody)
         (body
           (call die c id 41)))
       (let saved (field c top))
+      (let caller (field c spills))
       (var i u64 (+ id 1))
       (let end (next c id))
       (while (< i end)
@@ -4104,6 +4099,7 @@
           (call statement c i)
           (set! i (next c i))))
       (set! (field c top) saved)
+      (set! (field c spills) caller)
       (return unit)))
 
   (fn prove-prefix (params (c (ref Driver)) (id u64) (n u64) (extent u64)) unit
@@ -4239,7 +4235,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 245264) (heap 0) (steps 576460752303423488))
+    (bounds (stack 245280) (heap 0) (steps 576460752303423488))
 
     (body
       (let o (field c out))
@@ -4299,6 +4295,7 @@
                   (when (aggregate ty)
                     (body
                       (set! item 5)))
+                  (call activate c r)
                   (call frame-load o item (field slot pos))
                   (call mov o r 0)
                   (set! (field slot pos) (| (field slot pos) (<< r 32)))))))))
@@ -4984,7 +4981,7 @@
 
   (fn assemble (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 245400) (heap 0) (steps 1152921504606846976))
+    (bounds (stack 245416) (heap 0) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
@@ -5050,7 +5047,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 246560) (heap 52092928) (steps 1292533093055364230))
+    (bounds (stack 246576) (heap 52092928) (steps 1292533093055364230))
     (spec
       (requires (<= n 64) (== (field o used) 0))
       (ensures (implies (== result 0) (and (not (field o error)) (buffer-bounded o)))))
