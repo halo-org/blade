@@ -64,11 +64,7 @@
       (ensures (unchanged o.used) (or o.error (patched-le o.data pc width value))))
 
     (body
-      (when (> pc (field o used))
-        (body
-          (set! (field o error) true)
-          (return unit)))
-      (when (> width (- (field o used) pc))
+      (when (or (> pc o.used) (> width (- o.used pc)))
         (body
           (set! (field o error) true)
           (return unit)))
@@ -222,11 +218,7 @@
 
     (body
       (call byte o (+ 72 (* 4 (>> r 3))))
-      (if load
-        (body
-          (call byte o 139))
-        (body
-          (call byte o 137)))
+      (call byte o (+ 0x89 (* 2 (u64 load))))
       (call byte o (+ 133 (* 8 (& r 7))))
       (call le o (- (+ 4294967296 offset) (* 16 id)) 4)
       (return unit)))
@@ -264,43 +256,34 @@
           (call mov o loc 0)))
       (return unit)))
 
+  (meta live-intervals
+    "In straight-line code, row i reads all operands before writing its result. An operand with last use i can therefore share its register with that result.")
+
   (fn allocate (params (p (ref Proc))) unit
     (uses (write p))
-    (bounds (stack 88) (steps 32768))
+    (bounds (stack 96) (steps 32768))
     (spec
       (requires (simulation-plan p))
       (ensures (nonoverlapping-live-locations p)))
 
     (body
-      (var r8 u64 0)
-      (var r9 u64 0)
-      (var r10 u64 0)
-      (var r11 u64 0)
-      (for i 1 (field p end)
-        (invariant (<= i (field p end)))
+      (var last (array u64 4))
+      (for i 1 p.end
+        (invariant (<= i p.end))
         (body
-          (let s (ref (at (field p plan) i)))
-          (when (and (field s live) (or (< (field s op) 21) (== (field s op) 34)))
+          (let s (ref (at p.plan i)))
+          (when (and s.live (or (< s.op 21) (== s.op 34)))
             (body
-              (if (< r8 i)
+              (var slot u64 0)
+              (while (and (< slot 4) (> (at last slot) i))
+                (decreases (- 4 slot))
                 (body
-                  (set! (field s loc) 8)
-                  (set! r8 (field s last)))
+                  (set! slot (+ slot 1))))
+
+              (when (< slot 4)
                 (body
-                  (if (< r9 i)
-                    (body
-                      (set! (field s loc) 9)
-                      (set! r9 (field s last)))
-                    (body
-                      (if (< r10 i)
-                        (body
-                          (set! (field s loc) 10)
-                          (set! r10 (field s last)))
-                        (body
-                          (when (< r11 i)
-                            (body
-                              (set! (field s loc) 11)
-                              (set! r11 (field s last))))))))))))))
+                  (set! s.loc (+ 8 slot))
+                  (put last slot s.last)))))))
 
       (return unit)))
 
@@ -403,11 +386,8 @@
             (body
               (call le o 0x40f98348 4)
               (call guard o 114)))
-          (if (== op 8)
-            (body
-              (call le o 0xe0d348 3))
-            (body
-              (call le o 0xe8d348 3)))))
+          (call le o 0xd348 2)
+          (call byte o (+ 0xe0 (* 8 (- op 8))))))
       (when (>= op 13)
         (body
           (call byte o 15)
@@ -456,9 +436,12 @@
 
       (return unit)))
 
+  (meta indexed-memory
+    "Use [RAX + RCX * width] for every slice element. Types 2..5 select SIB scale 0..3. Stores take RDX. Loads zero-extend bytes and words to RAX.")
+
   (fn memory (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
     (uses (read p) (write o))
-    (bounds (stack 256) (steps 8192))
+    (bounds (stack 264) (steps 8192))
     (spec
       (requires (simulation-plan p) (< i p.end))
       (ensures (or o.error (slice-access p i))))
@@ -474,39 +457,34 @@
           (call le o 0x8d3b48 3)
           (call le o (- 4294967304 (* 16 s.a)) 4)
           (call guard o 114)))
-      (if (== s.op 21)
+      (let store (== s.op 21))
+      (when store
         (body
           (set! ty (field (at code s.aux) ty))
-          (call read-id o p s.aux 2)
-          (when (== ty 2)
-            (body
-              (call le o 0x081488 3)))
-          (when (== ty 3)
-            (body
-              (call le o 0x48148966 4)))
-          (when (== ty 4)
-            (body
-              (call le o 0x881489 3)))
-          (when (== ty 5)
-            (body
-              (call le o 0xc8148948 4))))
-        (body
-          (when (== ty 2)
-            (body
-              (call le o 0x0804b60f48 5)))
-          (when (== ty 3)
-            (body
-              (call le o 0x4804b70f48 5)))
-          (when (== ty 4)
-            (body
-              (call le o 0x88048b 3)))
-          (when (== ty 5)
-            (body
-              (call le o 0xc8048b48 4)))
-          (call write-id o p i)))
+          (call read-id o p s.aux 2)))
       (when (or (< ty 2) (> ty 5))
         (body
-          (set! o.error true)))
+          (set! o.error true)
+          (return unit)))
+      (when (== ty 5)
+        (body
+          (call byte o 0x48)))
+      (if store
+        (body
+          (when (== ty 3)
+            (body
+              (call byte o 0x66)))
+          (call byte o (+ 0x88 (u64 (!= ty 2))))
+          (call byte o 0x14))
+        (body
+          (if (< ty 4)
+            (body
+              (call le o 0x0f48 2)
+              (call byte o (+ 0xb6 (- ty 2))))
+            (body
+              (call byte o 0x8b)))
+          (call byte o 4)))
+      (call byte o (+ 8 (<< (- ty 2) 6)))
       (return unit)))
 
   (fn arg-reg (params (slot u64)) u64
@@ -526,98 +504,91 @@
 
   (fn row (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
     (uses (write o) (write p))
-    (bounds (stack 408) (steps 4194304))
+    (bounds (stack 416) (steps 4194304))
     (spec
       (requires (simulation-plan p) (< i p.end))
       (ensures (or o.error (encoded-row p i))))
 
     (body
-      (let plan (field p plan))
+      (let plan p.plan)
       (let s (ref (at plan i)))
-      (let op (field s op))
-      (let a (field s a))
-      (let b (field s b))
+      (let op s.op)
+      (let a s.a)
+      (let b s.b)
       (when (== op 1)
         (body
-          (when (> a 5)
+          (let pair (>= (field (at p.code i) ty) 10))
+          (when (>= (+ a (u64 pair)) 6)
             (body
-              (set! (field o error) true)
+              (set! o.error true)
               (return unit)))
           (call mov o 0 (arg-reg a))
           (call write-id o p i)
-          (when (>= (field (at (field p code) i) ty) 10)
+          (when pair
             (body
-              (when (> a 4)
-                (body
-                  (set! (field o error) true)))
               (call stack-op o false (arg-reg (+ a 1)) i 8)))))
       (when (== op 2)
         (body
           (call le o 0xb848 2)
-          (call le o (field s imm) 8)
-          (call write-id o p i)))
+          (call le o s.imm 8)))
       (when (and (>= op 3) (<= op 18))
         (body
           (call read-id o p a 0)
           (call read-id o p b 1)
-          (call binary o op (not (field p release)))
-          (call write-id o p i)))
+          (call binary o op (not p.release))))
       (when (== op 34)
         (body
           (call read-id o p a 0)
           (call le o 0xe0c148 3)
-          (call byte o (field s imm))
-          (call write-id o p i)))
+          (call byte o s.imm)))
       (when (or (== op 19) (== op 21))
         (body
           (call memory o p i)))
       (when (== op 20)
         (body
-          (call stack-op o true 0 a 8)
-          (call write-id o p i)))
+          (call stack-op o true 0 a 8)))
       (when (== op 22)
         (body
           (var slot u64 0)
-          (for j 0 (field s aux)
+          (for j 0 s.aux
             (invariant (<= j 6))
             (body
               (when (>= slot 6)
                 (body
-                  (set! (field o error) true)
+                  (set! o.error true)
                   (return unit)))
               (let arg (field (at plan (+ b j)) a))
               (call read-id o p arg (arg-reg slot))
               (set! slot (+ slot 1))
-              (when (>= (field (at (field p code) arg) ty) 10)
+              (when (>= (field (at p.code arg) ty) 10)
                 (body
                   (when (>= slot 6)
                     (body
-                      (set! (field o error) true)
+                      (set! o.error true)
                       (return unit)))
                   (call stack-op o true (arg-reg slot) arg 8)
                   (set! slot (+ slot 1))))))
 
-          (call byte o 232)
-          (set! (field s patch) (field o used))
-          (call le o 0 4)
-          (call write-id o p i)))
+          (call byte o 232)))
       (when (== op 24)
         (body
           (call edge-copy o p i b)
           (call edge-copy o p i (+ i 1))
           (call read-id o p a 0)
-          (call le o 0x840fc08548 5)
-          (set! (field s patch) (field o used))
-          (call le o 0 4)))
+          (call le o 0x840fc08548 5)))
       (when (== op 25)
         (body
           (call edge-copy o p i a)
-          (call byte o 233)
-          (set! (field s patch) (field o used))
+          (call byte o 233)))
+      (when (or (== op 22) (or (== op 24) (== op 25)))
+        (body
+          (set! s.patch o.used)
           (call le o 0 4)))
       (when (== op 26)
         (body
-          (call stack-op o true 0 i 8)
+          (call stack-op o true 0 i 8)))
+      (when (or (and (>= op 2) (<= op 20)) (or (== op 22) (or (== op 26) (== op 34))))
+        (body
           (call write-id o p i)))
       (when (== op 28)
         (body
@@ -636,7 +607,7 @@
 
   (fn encode (params (o (ref Buffer)) (p (ref Proc))) bool
     (uses (write o p))
-    (bounds (stack 528) (steps 2147483648))
+    (bounds (stack 536) (steps 2147483648))
     (spec
       (requires (simulation-plan p) (buffer-bounded o))
       (ensures
@@ -645,12 +616,12 @@
           (all (encoded-function p o) (== p.base (old o.used)) (== p.tail o.used)))))
 
     (body
-      (let end (field p end))
-      (let plan (field p plan))
-      (when (and (field p release) (not (field p flow)))
+      (let end p.end)
+      (let plan p.plan)
+      (when (and p.release (not p.flow))
         (body
           (call allocate p)))
-      (set! (field p base) (field o used))
+      (set! p.base o.used)
       (call le o 0xec8148e5894855 7)
       (call le o (* 16 end) 4)
       (for phase 0 2
@@ -660,23 +631,23 @@
             (invariant (<= i end))
             (body
               (let s (ref (at plan i)))
-              (let pre (or (== (field s op) 1) (field s lift)))
+              (let pre (or (== s.op 1) s.lift))
               (when (== pre (== phase 0))
                 (body
-                  (when (and (== (field s op) 23) (> i 1))
+                  (when (and (== s.op 23) (> i 1))
                     (body
                       (let prev (field (at plan (- i 1)) op))
                       (when (or (== prev 26) (or (< prev 24) (> prev 27)))
                         (body
                           (call edge-copy o p (- i 1) i)))))
-                  (set! (field s pc) (field o used))
-                  (when (field s live)
+                  (set! s.pc o.used)
+                  (when s.live
                     (body
                       (call row o p i)))
-                  (set! (field s stop) (field o used))))))))
+                  (set! s.stop o.used)))))))
 
-      (set! (field p tail) (field o used))
-      (return (not (field o error)))))
+      (set! p.tail o.used)
+      (return (not o.error))))
 
   (fn relocate (params (o (ref Buffer)) (p (ref Proc)) (fs (slice Proc))) bool
     (uses (write o) (read fs p))
