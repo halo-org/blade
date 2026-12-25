@@ -114,6 +114,14 @@ def operand_cases(tmp, compiler):
         '(== (+ x1 128) 129)', '(== (+ x1 255) 256)',
         '(== (+ x1 4294967295) 4294967296)',
         '(< a 0)', '(<= b 0)', '(== (+ c 2) 1)', '(== d 65535)',
+        '(== a b)', '(== b c)', '(== (+ x1 c) 0)', '(== (+ x1 d) 65536)',
+        '(and (< a x1) (and (>= x2 x1) (== x1 p1)))',
+        '(not (or (not (== x18 p18)) (or (> a b) (!= p17 x17))))',
+        '(or (and false (== (at "a" (argc)) 0)) (not false))',
+        '(and (or true (== (at "a" (argc)) 0)) (not (and true false)))',
+        '(== (len buf) 4)', '(== (at buf 3) 65535)',
+        '(== (at (view-as u32 buf) 1) 4294901760)',
+        '(== (at (view-as u64 buf) 0) 18446462598732840960)',
     ]
     checks = ' '.join(f'(when (not {expr}) (body (return {i})))'
                       for i, expr in enumerate(tests, 1))
@@ -121,7 +129,8 @@ def operand_cases(tmp, compiler):
     source.write_text(f'''(module Operands (export main) (import)
       (fn test (params {params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
         (body {copies} (var a i8 255) (var b i16 65535) (var c i32 4294967295)
-              (var d u16 65535) {checks} (return 0)))
+              (var d u16 65535) (var buf (array u16 4)) (put buf 3 d)
+              {checks} (return 0)))
       (fn main (params) u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
         (body (return (test {args})))))''')
     sizes = []
@@ -153,22 +162,24 @@ def check_replay(tmp, compiler):
         run(reject, '--mode=' + mode, *SOURCES, '-o', out, expected=6)
         assert not out.exists()
 
-    # A changed compare must invalidate the index VC projection. The check
-    # must run before accepting an assumption about the fall-through path.
+    # A changed call target, guard, or return sequence must invalidate
+    # the projection before accepting the checked fall-through assumption.
     direct = ROOT / 'src/direct.blade'
-    old, new = '0xd139485a58c18948', '0xd139485a58c08948'
     text = direct.read_text()
-    assert text.count(old) == 1
     mutated = tmp / direct.name
-    mutated.write_text(text.replace(old, new))
     sources = [mutated if p == direct else p for p in SOURCES]
     altered = tmp / 'altered'
-    run(compiler, '--mode=dev', *sources, '-o', altered)
     source = tmp / 'indexed.blade'
     source.write_text(demo('(at "abc" 1)'))
-    for mode in ('dev', 'release'):
-        run(altered, '--mode=' + mode, source, '-o', out, expected=8)
-        assert not out.exists()
+    for old, new in [('0xd139485a9148', '0xc139485a9148'),
+                     ('(branch o 0xe8) 153', '(branch o 0xe8) 154'),
+                     ('(call le o 0xc357 2)', '(call le o 0xc356 2)')]:
+        assert text.count(old) == 1
+        mutated.write_text(text.replace(old, new))
+        run(compiler, '--mode=dev', *sources, '-o', altered)
+        for mode in ('dev', 'release'):
+            run(altered, '--mode=' + mode, source, '-o', out, expected=8)
+            assert not out.exists()
 
 
 def test_bootstrap(samples=1):

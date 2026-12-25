@@ -130,12 +130,14 @@
     (bounds (stack 264) (heap 0) (steps 281474976710656))
 
     (body
-      (let s (word c i))
+      (let node (ref (at (field c nodes) i)))
+      (let start (u64 (field node start)))
+      (let n (field node size))
       (var slot u64 0)
-      (for j 0 (len s)
+      (for j 0 n
         (invariant (< slot 65536))
         (body
-          (set! slot (& (+ (* slot 33) (at s j)) 65535))))
+          (set! slot (& (+ (* slot 33) (at (field c source) (+ start j))) 65535))))
       (for j 0 65536
         (invariant (< slot 65536))
         (body
@@ -144,9 +146,24 @@
             (body
               (put (field c names) slot i)
               (return i)))
-          (when (equal s (word c k))
+          (let other (ref (at (field c nodes) k)))
+          (when (== (field other size) n)
             (body
-              (return k)))
+              (let offset (u64 (field other start)))
+              (var x u64 0)
+              (while
+                (and
+                  (< x n)
+                  (==
+                    (at (field c source) (+ start x))
+                    (at (field c source) (+ offset x))))
+                (invariant (<= x n))
+                (decreases (- n x))
+                (body
+                  (set! x (+ x 1))))
+              (when (== x n)
+                (body
+                  (return k)))))
           (set! slot (& (+ slot 1) 65535))))
       (call die c i 10)
       (return 0)))
@@ -247,7 +264,7 @@
 
   (fn ingest (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 16640) (heap 0) (steps 562949953421312))
+    (bounds (stack 16624) (heap 0) (steps 562949953421312))
 
     (body
       (let fd (openat 4294967196 path 0 0))
@@ -305,7 +322,7 @@
 
   (fn file (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 16760) (heap 0) (steps 2251799813685248))
+    (bounds (stack 16744) (heap 0) (steps 2251799813685248))
 
     (body
       (let start (field c count))
@@ -834,34 +851,44 @@
   (meta index-vc
     "Erase payload to u8. Index witnesses use a matching formal requires clause or the decoded fall-through of cmp rcx,rdx; jae trap.")
 
+  (meta index-guard
+    "Pop the base into RCX before CALL to avoid increasing the stack peak. The guard at 153 saves the return PC in RDI, exchanges index and base, pops length, checks the index, then restores the PC. Decode both ends before assuming fall-through.")
+
   (fn indexed (params (c (ref Driver)) (id u64) (item u64) (writing bool)) unit
     (uses linux (write c))
-    (bounds (stack 1920) (heap 0) (steps 562949953421312))
+    (bounds (stack 1928) (heap 0) (steps 562949953421312))
 
     (body
       (let o (field c out))
       (call trace-point c id)
-      (let pos (field o used))
-      (call le o 0xd139485a58c18948 8)
-      (call guard o 0x830f)
-      (when (or (field o error) (!= (field o used) (+ pos 14)))
+      (let site (field o used))
+      (call byte o 0x59)
+      (call rel o (branch o 0xe8) 153)
+      (when (or (field o error) (!= (field o used) (+ site 6)))
         (body
           (call die c id 8)))
       (when
         (or
-          (!= (read-le o pos 5) 0x5a58c18948)
-          (!= (read-le o (+ pos 5) 5) 0x830fd13948))
+          (!= (read-le o site 2) 0xe859)
+          (!= (+ (field o used) (read-le o (+ site 2) 4)) 4294967449))
         (body
           (call die c id 8)))
-      (when (!= (+ (field o used) (read-le o (+ pos 10) 4)) 4294967437)
+      (let pos 154)
+      (when (or (!= (read-le o 153 1) 0x5f) (!= (read-le o 166 2) 0xc357))
+        (body
+          (call die c id 8)))
+      (when
+        (or (!= (read-le o pos 3) 0x5a9148) (!= (read-le o (+ pos 3) 5) 0x830fd13948))
+        (body
+          (call die c id 8)))
+      (when (!= (+ 166 (read-le o (+ pos 8) 4)) 4294967437)
         (body
           (call die c id 8)))
       (when (or (!= (read-le o 141 5) 0xffbf) (!= (read-le o 146 7) 0x050f000000e7b8))
         (body
           (call die c id 8)))
       (call index-witness c id writing)
-      (call scale o (width c item))
-      (call le o 0xc80148 3)
+      (call advance o (width c item))
       (return unit)))
 
   (fn check-layout (params (c (ref Driver)) (d u64)) bool
@@ -903,18 +930,35 @@
       (set! (field c frame) (+ (field c frame) (* 8 (/ (+ n 7) 8))))
       (return (- 4294967296 (field c frame)))))
 
-  (fn address (params (o (ref Buffer)) (pos u64)) unit
+  (meta displacement
+    "Base RBP requires a displacement even for zero. Use disp8 only if sign extension matches the 32-bit displacement.")
+
+  (fn offset (params (o (ref Buffer)) (base u64) (pos u64)) unit
     (uses (write o))
-    (bounds (stack 112) (heap 0) (steps 2048))
+    (bounds (stack 112) (heap 0) (steps 1024))
 
     (body
-      (call le o 0x858d48 3)
-      (call le o pos 4)
+      (if (or (< pos 128) (>= pos 0xffffff80))
+        (body
+          (call byte o (+ base 0x40))
+          (call byte o pos))
+        (body
+          (call byte o (+ base 0x80))
+          (call le o pos 4)))
+      (return unit)))
+
+  (fn address (params (o (ref Buffer)) (pos u64)) unit
+    (uses (write o))
+    (bounds (stack 152) (heap 0) (steps 2048))
+
+    (body
+      (call le o 0x8d48 2)
+      (call offset o 5 pos)
       (return unit)))
 
   (fn clear-object (params (o (ref Buffer)) (pos u64) (n u64)) unit
     (uses (write o))
-    (bounds (stack 144) (heap 0) (steps 4096))
+    (bounds (stack 184) (heap 0) (steps 4096))
 
     (body
       (call address o pos)
@@ -929,9 +973,14 @@
 
     (body
       (let o (field c out))
-      (when (and (field c release) (== n 0))
+      (when (== n 0)
         (body
           (call le o 0xc031 2)
+          (return unit)))
+      (when (and (field c release) (< n 256))
+        (body
+          (call le o 0xb0c031 3)
+          (call byte o n)
           (return unit)))
       (if (< n 4294967296)
         (body
@@ -1054,50 +1103,46 @@
           (call byte o 0)))
       (return t)))
 
-  (meta frame-load
-    "RAX <- [RBP + disp]. Frame positions are 32-bit two's complement. Keep extension opcodes for narrow values and use disp8 only when sign extension is exact.")
+  (meta store
+    "Nonzero frame offsets are direct destinations. Zero denotes an address pushed before the RHS. Aggregates still copy exactly their declared byte length.")
 
-  (fn frame-load (params (o (ref Buffer)) (t u64) (pos u64)) unit
-    (uses (write o))
-    (bounds (stack 144) (heap 0) (steps 4096))
-
-    (body
-      (call load-op o t)
-      (if (or (< pos 128) (>= pos 0xffffff80))
-        (body
-          (call byte o 0x45)
-          (call byte o pos))
-        (body
-          (call byte o 0x85)
-          (call le o pos 4)))
-      (return unit)))
-
-  (fn store (params (c (ref Driver)) (t u64)) unit
+  (fn store (params (c (ref Driver)) (t u64) (pos u64)) unit
     (uses (write c))
     (bounds (stack 376) (heap 0) (steps 8589934592))
 
     (body
       (let o (field c out))
       (let n (width c t))
-      (call byte o 0x5f)
+      (when (== pos 0)
+        (body
+          (call byte o 0x5f)))
       (when (aggregate t)
         (body
+          (when (!= pos 0)
+            (body
+              (call le o 0x8d48 2)
+              (call offset o 0x3d pos)))
           (call le o 0xb9c68948 4)
           (call le o n 4)
           (call le o 0xa4f3 2)
           (return unit)))
       (when (== n 1)
         (body
-          (call le o 0x788 2)))
+          (call byte o 0x88)))
       (when (== n 2)
         (body
-          (call le o 0x78966 3)))
+          (call le o 0x8966 2)))
       (when (== n 4)
         (body
-          (call le o 0x789 2)))
+          (call byte o 0x89)))
       (when (== n 8)
         (body
-          (call le o 0x78948 3)))
+          (call le o 0x8948 2)))
+      (if (== pos 0)
+        (body
+          (call byte o 7))
+        (body
+          (call offset o 5 pos)))
       (return unit)))
 
   (fn stash (params (c (ref Driver)) (t u64)) u64
@@ -1105,12 +1150,8 @@
     (bounds (stack 424) (heap 0) (steps 17179869184))
 
     (body
-      (let o (field c out))
       (let off (reserve c (width c t)))
-      (call le o 0xbd8d48 3)
-      (call le o off 4)
-      (call byte o 0x57)
-      (call store c t)
+      (call store c t off)
       (return off)))
 
   (fn pack (params (c (ref Driver)) (t u64)) u64
@@ -1120,10 +1161,10 @@
     (body
       (let o (field c out))
       (let off (reserve c 16))
-      (call le o 0x858948 3)
-      (call le o off 4)
-      (call le o 0x958948 3)
-      (call le o (+ off 8) 4)
+      (call le o 0x8948 2)
+      (call offset o 5 off)
+      (call le o 0x8948 2)
+      (call offset o 0x15 (+ off 8))
       (call address o off)
       (return (+ 0x300000 t))))
 
@@ -1188,41 +1229,49 @@
       (set! (field c top) (+ i 1))
       (return unit)))
 
-  (fn location (params (c (ref Driver)) (id u64) (value bool)) u64
-    (uses (write c))
-    (bounds (stack 248) (heap 0) (steps 134217728))
+  (fn local-index (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 80) (heap 0) (steps 67108864))
 
     (body
       (let key (at (field c symbol) id))
       (for j 0 (field c top)
         (invariant (<= j (field c top)))
         (body
-          (let slot (ref (at (field c locals) (- (field c top) (+ j 1)))))
-          (when (== key (field slot key))
+          (let index (- (field c top) j))
+          (when (== key (field (at (field c locals) (- index 1)) key))
             (body
-              (let t (field slot ty))
-              (let pos (field slot pos))
-              (let o (field c out))
-              (let indirect (and (< pos 1048576) (aggregate t)))
-              (when (field c release)
-                (body
-                  (when indirect
-                    (body
-                      (call frame-load o 5 pos)
-                      (return t)))
-                  (when (and value (not (aggregate t)))
-                    (body
-                      (call frame-load o t pos)
-                      (return t)))))
-              (call address o pos)
-              (when indirect
-                (body
-                  (call le o 0x8b48 3)))
-              (when value
-                (body
-                  (call load o t)))
-              (return t)))))
+              (return index)))))
       (return 0)))
+
+  (fn location (params (c (ref Driver)) (id u64) (value bool) (reg u64)) u64
+    (uses (write c))
+    (bounds (stack 192) (heap 0) (steps 134217728))
+
+    (body
+      (let index (local-index c id))
+      (when (== index 0)
+        (body
+          (return 0)))
+      (let slot (ref (at (field c locals) (- index 1))))
+      (let t (field slot ty))
+      (let pos (field slot pos))
+      (let o (field c out))
+      (if (aggregate t)
+        (body
+          (if (< pos 1048576)
+            (body
+              (call le o 0x8b48 2))
+            (body
+              (call le o 0x8d48 2))))
+        (body
+          (if value
+            (body
+              (call load-op o t))
+            (body
+              (call le o 0x8d48 2)))))
+      (call offset o (+ 5 reg) pos)
+      (return t)))
 
   (fn field-id (params (c (ref Driver)) (d u64) (key u64)) u64
     (uses (read c))
@@ -1240,27 +1289,45 @@
       (call die c key 23)
       (return 0)))
 
-  (fn scale (params (o (ref Buffer)) (w u64)) unit
+  (fn advance (params (o (ref Buffer)) (w u64)) unit
     (uses (write o))
-    (bounds (stack 112) (heap 0) (steps 2048))
+    (bounds (stack 112) (heap 0) (steps 4096))
 
     (body
+      (when (== w 2)
+        (body
+          (call le o 0x48048d48 4)
+          (return unit)))
+      (when (== w 4)
+        (body
+          (call le o 0x88048d48 4)
+          (return unit)))
+      (when (== w 8)
+        (body
+          (call le o 0xc8048d48 4)
+          (return unit)))
       (when (!= w 1)
         (body
-          (call le o 0xc96948 3)
-          (call le o w 4)))
+          (if (< w 128)
+            (body
+              (call le o 0xc96b48 3)
+              (call byte o w))
+            (body
+              (call le o 0xc96948 3)
+              (call le o w 4)))))
+      (call le o 0xc80148 3)
       (return unit)))
 
-  (fn place (params (c (ref Driver)) (id u64)) u64
+  (fn place (params (c (ref Driver)) (id u64) (value bool)) u64
     (uses (write c))
-    (bounds (stack 224432) (heap 0) (steps 72057594037927936))
+    (bounds (stack 244936) (heap 0) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
       (let o (field c out))
       (when (== k TokName)
         (body
-          (let t (location c id false))
+          (let t (location c id value 0))
           (when (== t 0)
             (body
               (call die c id 24)))
@@ -1279,11 +1346,21 @@
               (call die c id 25)))
           (let f (field-id c (- t 256) idx))
           (let off (number c (last-child c f)))
+          (let ft (resolve-type c (+ f 1)))
+          (when (and value (not (aggregate ft)))
+            (body
+              (call load-op o ft)
+              (if (== off 0)
+                (body
+                  (call byte o 0))
+                (body
+                  (call offset o 0 off)))
+              (return ft)))
           (when (!= off 0)
             (body
-              (call le o 0x0548 2)
-              (call le o off 4)))
-          (return (resolve-type c (+ f 1)))))
+              (call le o 0x8d48 2)
+              (call offset o 0 off)))
+          (return ft)))
       (when (!= k 18)
         (body
           (call die c id 26)))
@@ -1293,6 +1370,9 @@
         (body
           (call die c idx 27)))
       (call indexed c id item false)
+      (when value
+        (body
+          (call load o item)))
       (return item)))
 
   (fn string-value (params (c (ref Driver)) (id u64)) u64
@@ -1442,9 +1522,9 @@
       (call le o 0x1048110f00110f 7)
       (return t)))
 
-  (fn arith (params (c (ref Driver)) (id u64)) u64
+  (fn arith (params (c (ref Driver)) (id u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 224464) (heap 0) (steps 72057594037927936))
+    (bounds (stack 244976) (heap 0) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -1482,7 +1562,7 @@
       (var t u64 (expression c a))
       (var rhs u64 11)
       (var immediate bool false)
-      (when (and (field c release) (== (kind c b) TokInteger))
+      (when (== (kind c b) TokInteger)
         (body
           (let op (imm8-op k))
           (let n (number c b))
@@ -1493,9 +1573,15 @@
               (set! immediate true)))))
       (when (not immediate)
         (body
-          (call byte o 0x50)
-          (set! rhs (expression c b))
-          (call le o 0x58c18948 4)))
+          (set! rhs 0)
+          (when (and (== (kind c b) TokName) (not (equal (word c b) "unit")))
+            (body
+              (set! rhs (location c b true 8))))
+          (when (== rhs 0)
+            (body
+              (call byte o 0x50)
+              (set! rhs (expression c b))
+              (call le o 0x58c18948 4)))))
       (when (or (== t 13) (== (shape t) 5))
         (body
           (when (!= t rhs)
@@ -1542,6 +1628,9 @@
           (when (not immediate)
             (body
               (call le o 0xc83948 3)))
+          (when flags
+            (body
+              (return cc)))
           (return (flag o cc))))
       (when immediate
         (body
@@ -1600,11 +1689,34 @@
 
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 224368) (heap 0) (steps 72057594037927936))
+    (bounds (stack 244928) (heap 0) (steps 72057594037927936))
 
     (body
+      (let o (field c out))
+      (let k (kind c id))
+      (when (and (== k TokInteger) (and (>= t 2) (<= t 9)))
+        (body
+          (let n (number c id))
+          (when (< n 128)
+            (body
+              (call byte o 0x6a)
+              (call byte o n)
+              (return unit)))))
+      (when (and (== k TokName) (or (or (== t 5) (== t 9)) (>= t 256)))
+        (body
+          (let index (local-index c id))
+          (when (and (!= index 0) (not (equal (word c id) "unit")))
+            (body
+              (let slot (ref (at (field c locals) (- index 1))))
+              (let pos (field slot pos))
+              (when
+                (and (== (field slot ty) t) (or (not (aggregate t)) (< pos 1048576)))
+                (body
+                  (call byte o 0xff)
+                  (call offset o 0x35 pos)
+                  (return unit)))))))
       (call convert c t (expression c id) id)
-      (call byte (field c out) 0x50)
+      (call byte o 0x50)
       (return unit)))
 
   (meta recursion
@@ -1656,7 +1768,7 @@
 
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 224544) (heap 0) (steps 72057594037927936))
+    (bounds (stack 245112) (heap 0) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -1676,7 +1788,7 @@
               (call address o (+ off 8))
               (call byte o 0x50)
               (call convert c 5 (expression c arg) arg)
-              (call store c 5)))
+              (call store c 5 0)))
           (call address o off)
           (return (+ parent 256))))
       (var x u64 arg)
@@ -1692,11 +1804,10 @@
               (when (>= x end)
                 (body
                   (call die c id 29)))
-              (call address o (+ off (number c (last-child c f))))
-              (call byte o 0x50)
+              (let dest (+ off (number c (last-child c f))))
               (let ft (resolve-type c (+ f 1)))
               (call convert c ft (expression c x) x)
-              (call store c ft)
+              (call store c ft dest)
               (set! f (next c f))
               (set! x (next c x))))
           (when (!= x end)
@@ -1735,9 +1846,13 @@
           (call die c id 33)))
       (put (field c calls) link (Fixup (checked-call c d) d))
       (set! (field c links) (+ link 1))
+      (when (and (< bytes 32) (field c release))
+        (body
+          (call le o 0x595959 (>> bytes 3))
+          (return t)))
       (when (!= bytes 0)
         (body
-          (if (and (field c release) (< bytes 128))
+          (if (< bytes 128)
             (body
               (call le o 0xc48348 3)
               (call byte o bytes))
@@ -1848,7 +1963,7 @@
 
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 224960) (heap 0) (steps 72057594037927936))
+    (bounds (stack 245528) (heap 0) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -2086,8 +2201,7 @@
           (call guard o 0x820f)
           (call le o 0xd63948 3)
           (call guard o 0x820f)
-          (call scale o (width c item))
-          (call le o 0xc80148 3)
+          (call advance o (width c item))
           (let packed (pack c item))
           (when (== (shape base) 2)
             (body
@@ -2194,7 +2308,7 @@
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 225088) (heap 0) (steps 72057594037927936))
+    (bounds (stack 245664) (heap 0) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -2206,7 +2320,7 @@
             (body
               (call literal c 0)
               (return 10)))
-          (let t (location c id true))
+          (let t (location c id true 0))
           (when (!= t 0)
             (body
               (return t)))
@@ -2240,15 +2354,14 @@
           (return 1)))
       (when (or (< k 15) (== k 64))
         (body
-          (return (arith c id))))
+          (return (arith c id false))))
       (when (or (== k 15) (== k 44))
         (body
           (when (!= (expression c a) 1)
             (body
               (call die c id 45)))
           (call trace-point c id)
-          (call cast-value o 1)
-          (call le o 0xc085 2)
+          (call le o 0xc08548 3)
           (var op u64 0x840f)
           (when (== k 44)
             (body
@@ -2257,8 +2370,8 @@
           (when (!= (expression c (next c a)) 1)
             (body
               (call die c id 45)))
-          (call cast-value o 1)
           (call bind o skip)
+          (call cast-value o 1)
           (return 1)))
       (when (== k 42)
         (body
@@ -2269,14 +2382,21 @@
           (return (flag o 0x94))))
       (when (== k 48)
         (body
-          (return (+ 0x100000 (place c a)))))
+          (return (+ 0x100000 (place c a false)))))
       (when (or (== k 29) (== k 18))
         (body
-          (return (load o (place c id)))))
+          (return (place c id true))))
       (when (== k 37)
         (body
-          (call unpack c (expression c a))
-          (call le o 0xd08948 3)
+          (let t (expression c a))
+          (when (== (shape t) 4)
+            (body
+              (call literal c (>> t 24))
+              (return 5)))
+          (when (not (descriptor t))
+            (body
+              (call die c 0 20)))
+          (call le o 0x08408b48 4)
           (return 5)))
       (when (== k TokHead)
         (body
@@ -2286,18 +2406,79 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 224472) (heap 0) (steps 144115188075855872))
+    (bounds (stack 244984) (heap 0) (steps 144115188075855872))
 
     (body
-      (let t (place c a))
+      (let t (place c a false))
       (call byte (field c out) 0x50)
       (call convert c t (expression c v) v)
-      (call store c t)
+      (call store c t 0)
       (return unit)))
+
+  (meta control
+    "Pending rel32 fields form a backwards chain. Each recursive branch descends the parsed tree. Comparisons use flags directly; other booleans retain the nonzero test.")
+
+  (fn bind-chain (params (o (ref Buffer)) (head u64)) unit
+    (uses (write o))
+    (bounds (stack 160) (heap 0) (steps 17179869184))
+
+    (body
+      (var pos u64 head)
+      (while (and (!= pos 0) (not (field o error)))
+        (decreases pos)
+        (body
+          (let prev (read-le o pos 4))
+          (when (>= prev pos)
+            (body
+              (set! (field o error) true)
+              (return unit)))
+          (call bind o pos)
+          (set! pos prev)))
+      (return unit)))
+
+  (fn branch-if (params (c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
+    (meta stack-fuel 4)
+    (uses (write c))
+    (bounds (stack 279904) (heap 0) (steps 144115188075855872))
+
+    (body
+      (let k (kind c id))
+      (let a (+ id 1))
+      (let o (field c out))
+      (when (== k 42)
+        (body
+          (return (branch-if c a (not yes) chain))))
+      (when (or (== k 15) (== k 44))
+        (body
+          (let b (next c a))
+          (when (== yes (== k 44))
+            (body
+              (return (branch-if c b yes (branch-if c a yes chain)))))
+          (let skip (branch-if c a (not yes) 0))
+          (let last (branch-if c b yes chain))
+          (call bind-chain o skip)
+          (return last)))
+      (var cc u64 0x95)
+      (if (or (or (== k 0) (== k 7)) (and (>= k 9) (<= k 12)))
+        (body
+          (set! cc (arith c id true)))
+        (body
+          (when (!= (expression c id) 1)
+            (body
+              (call die c id 45)))
+          (call le o 0xc08548 3)))
+      (when (not yes)
+        (body
+          (set! cc (^ cc 1))))
+      (call byte o 15)
+      (call byte o (- cc 16))
+      (let pos (field o used))
+      (call le o chain 4)
+      (return pos)))
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 225168) (heap 0) (steps 288230376151711744))
+    (bounds (stack 280128) (heap 0) (steps 288230376151711744))
 
     (body
       (let o (field c out))
@@ -2350,7 +2531,7 @@
           (call byte o 0x50)
           (let value (next c b))
           (call convert c t (expression c value) value)
-          (call store c t)
+          (call store c t 0)
           (return unit)))
       (when (== k 23)
         (body
@@ -2363,19 +2544,24 @@
           (when (aggregate t)
             (body
               (call le o 0x1075ff 3)
-              (call store c t)
+              (call store c t 0)
               (call le o 0x10458b48 4)))
           (call le o 0xc3c9 2)
           (return unit)))
       (when (or (or (== k TokWhen) (== k TokIf)) (== k TokWhile))
         (body
           (let top (field o used))
-          (when (!= (expression c a) 1)
+          (var no u64 0)
+          (if (field c traced)
             (body
-              (call die c id 45)))
-          (call trace-point c id)
-          (call le o 0xc08548 3)
-          (let no (branch o 0x840f))
+              (when (!= (expression c a) 1)
+                (body
+                  (call die c id 45)))
+              (call trace-point c id)
+              (call le o 0xc08548 3)
+              (set! no (branch o 0x840f)))
+            (body
+              (set! no (branch-if c a false 0))))
           (if (== k TokWhile)
             (body
               (call block c (last-child c id))
@@ -2385,11 +2571,11 @@
           (if (== k TokIf)
             (body
               (let finish (branch o 0xe9))
-              (call bind o no)
+              (call bind-chain o no)
               (call block c (next c b))
               (call bind o finish))
             (body
-              (call bind o no)))
+              (call bind-chain o no)))
           (return unit)))
       (when (== k TokFor)
         (body
@@ -2400,15 +2586,15 @@
           (let limit (stash c 5))
           (call local c a 5 pos)
           (let top (field o used))
-          (call le o 0x858b48 3)
-          (call le o pos 4)
-          (call le o 0x853b48 3)
-          (call le o limit 4)
+          (call le o 0x8b48 2)
+          (call offset o 5 pos)
+          (call le o 0x3b48 2)
+          (call offset o 5 limit)
           (let end (branch o 0x830f))
           (call trace-point c id)
           (call block c (last-child c id))
-          (call le o 0x85ff48 3)
-          (call le o pos 4)
+          (call le o 0xff48 2)
+          (call offset o 5 pos)
           (call rel o (branch o 0xe9) top)
           (call bind o end)
           (set! (field c top) saved)
@@ -2419,7 +2605,7 @@
   (fn block (params (c (ref Driver)) (id u64)) unit
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 225224) (heap 0) (steps 288230376151711744))
+    (bounds (stack 280184) (heap 0) (steps 288230376151711744))
 
     (body
       (when (!= (kind c id) TokBody)
@@ -2438,7 +2624,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 224552) (heap 0) (steps 576460752303423488))
+    (bounds (stack 279440) (heap 0) (steps 576460752303423488))
 
     (body
       (let o (field c out))
@@ -2473,9 +2659,13 @@
         (body
           (call literal c 0)
           (call trace-point c d)))
-      (call block c (last-child c d))
+      (let body-id (last-child c d))
+      (call block c body-id)
       (call prove-arithmetic c d 4 1048576 (field c frame))
-      (call le o 0xc3c9c031 4)
+      (when
+        (or (== (+ body-id 1) (next c body-id)) (!= (kind c (last-child c body-id)) 50))
+        (body
+          (call le o 0xc3c9c031 4)))
       (call patch o hole (field c frame) 4)
       (return unit)))
 
@@ -4208,6 +4398,10 @@
       (call patch o 120 0x90909090e78949 7)
       (call le o 0xffbf 5)
       (call syscall o 231)
+      (call byte o 0x5f)
+      (call le o 0xd139485a9148 6)
+      (call guard o 0x830f)
+      (call le o 0xc357 2)
       (for j 0 (field c globals)
         (invariant (<= j (field c globals)))
         (body
@@ -4238,7 +4432,7 @@
         (body
           (let f (at (field c calls) i))
           (let target (at (field c pc) (field f dest)))
-          (when (< target 153)
+          (when (< target 168)
             (body
               (return false)))
           (call rel o (field f atpc) target)))
