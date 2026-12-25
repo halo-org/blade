@@ -171,6 +171,40 @@ report 6 "$checked"
 line '  requires [unproved] (and (> x 0) (< x 42))'
 line '  requires [unproved] (< i (len s))'
 line 'proved_clauses=4 unproved_clauses=2 unproved_export_clauses=2 unproved_bounds=6'
+# A proved byte count advances the caller's cursor to the last valid
+# offset. Moving that last write by one byte must fail both audits.
+offsets=test/blade/audit_offsets.blade
+report 0 "$offsets"
+line '  requires [proved] (<= offset 12)'
+line '  ensures [proved] (<= (+ offset result) (len out))'
+line '  invariant [proved] (== pos (* j 4))'
+line 'proved_clauses=8 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=4'
+for mode in dev release; do
+    "$blade" --mode="$mode" --nonfunc "$offsets" -o "$tmp/store"
+    rc=0
+    "$tmp/store" || rc=$?
+    [ "$rc" -eq 16 ]
+done
+cat >"$tmp/past" <<'BLADE'
+(module BadOffset (export) (import AuditBlocks)
+  (fn past (params) u64 (bounds (stack 512) (steps 1024))
+    (body (var bytes (array u8 16)) (return (store bytes 13 0)))))
+BLADE
+reject 6 audit --status "$offsets" "$tmp/past"
+reject 6 audit --strict "$offsets" "$tmp/past"
+grep -Fq 'Unproved VC: requires past:' "$tmp/error"
+# A closed-loop bound is not evidence of the functional specification.
+report 6 src/std/chacha20.blade
+line '  invariant [proved] (<= (+ 13 i) (len input))'
+line '  invariant [proved] (<= (+ 16 (* 4 i)) 32)'
+line '  ensures [unproved] (== out (rfc8439.block key counter nonce))'
+# The standard library harness supplies a concrete 66-word queue.
+report 6 src/std/ring.blade
+line '  requires [unproved] (== (len r) 66)'
+report 6 src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade \
+    src/std/ring.blade src/std/sort.blade test/blade/std_test.blade
+line '  requires [proved] (== (len r) 66)'
+line '  ensures [unproved] (ring_valid r)'
 # Mixed clauses, one missed call or return, and an abstract loop.
 report 6 test/blade/audit_partial.blade
 line '  inv [unproved] (<= self.used 32)'
