@@ -147,6 +147,16 @@ for mode in dev release; do
     cached --nonfunc --cache
     cached --cache --nonfunc
     cached --cache
+    # All three optional flags can precede the command. A fourth cannot.
+    "$compiler" --cache --invariants --nonfunc "--mode=$mode" "$tmp/app.blade" "$tmp/lib.blade" \
+        -o "$tmp/replay" 2>"$tmp/cache-log"
+    cmp "$tmp/good" "$tmp/replay"
+    grep '^cache hit: ' "$tmp/cache-log" >/dev/null
+    code=0
+    "$compiler" --cache --invariants --nonfunc --cache "--mode=$mode" \
+        "$tmp/app.blade" "$tmp/lib.blade" -o "$tmp/rejected" 2>"$tmp/err" || code=$?
+    [ "$code" = 1 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    checks=$((checks+3))
     code=0
     "$compiler" --cache --nonfunc "--mode=$mode" --nonfunc "$tmp/app.blade" "$tmp/lib.blade" \
         -o "$tmp/rejected" 2>"$tmp/err" || code=$?

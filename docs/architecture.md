@@ -169,8 +169,8 @@ by `and`. It can keep one symbolic upper bound against an unshifted parameter
 or its length. Ground-only checks, opaque predicates and circular dependencies
 do not supply postconditions.
 
-Optional flags go after `build` or `--mode=...` and before the input files.
-Use each at most once, in either order:
+For native builds, put these optional flags before or after `build` or
+`--mode=...`. Use each flag at most once, before the first input file:
 
 - `--invariants` checks struct invariants without requiring cost bounds to be
   provable.
