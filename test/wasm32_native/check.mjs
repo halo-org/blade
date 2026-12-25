@@ -166,3 +166,19 @@ for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(when true (body (let x 7))) (return x)'),
         fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source, 4);
 console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
+
+// Linear operations require an explicit memory ABI and exact operand types.
+const raw = body => fixture(body).replace('(import)', '(import) (meta linear-memory true)');
+writeFileSync(sample, raw('(call store32 p 1 0x89abcdef) (call memory-copy (+ p 2) (+ p 1) 4) ' +
+                          '(return (signed-lt (load32 p 2) 0))'));
+const linear = load(compile(sample, 'linear'));
+assert.equal(linear.run(13), 1);
+assert.deepEqual([...new Uint8Array(linear.memory.buffer, 14, 5)], [239,239,205,171,137]);
+assert.throws(() => linear.run(-1), WebAssembly.RuntimeError);
+for (const source of [fixture('(return (load32 p 0))'),
+        raw('(return (load32 p p))'), raw('(return (load32 p 1 2))'),
+        raw('(return (load64 p 0))'), raw('(call store64 p 0 3) (return 1)'),
+        raw('(return (f32-bits (load-v128 p 0)))'), raw('(return (select 1 p))'),
+        raw('(return (memory-fill p 0 5))'), raw('(call trap p) (return 0)'),
+        raw('(return 0)').replace('linear-memory true', 'linear-memory false')]) reject(source, 4);
+console.log('linear_memory=true typed_rejections=10');
