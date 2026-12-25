@@ -96,11 +96,12 @@ function linker() {
           '-flavor', 'wasm'];
 }
 const [ld, ...flags] = linker();
-export function baseline(dir, name) {
-  const obj = join(dir, name + '.o');
-  const dest = join(dir, name + '.Oz.wasm');
+export function baseline(dir, name, opt = 'Oz') {
+  if (opt !== 'Oz' && opt !== 'O3') throw Error('invalid optimization: ' + opt);
+  const obj = join(dir, name + '.' + opt + '.o');
+  const dest = join(dir, name + '.' + opt + '.wasm');
   execFileSync(process.env.CLANG || 'clang', ['--target=wasm32-unknown-unknown',
-    '-Oz', '-msimd128', '-mbulk-memory', '-ffreestanding', '-ffunction-sections',
+    '-' + opt, '-msimd128', '-mbulk-memory', '-ffreestanding', '-ffunction-sections',
     '-fdata-sections', '-x', 'c', '-c', '-', '-o', obj], {input: clang(name)});
   execFileSync(ld, [...flags, '--no-entry', '--strip-all', '--gc-sections',
     '--compress-relocations', '--export-memory', '--export=run',
