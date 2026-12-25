@@ -1,6 +1,6 @@
 (module Direct
   (export build-core)
-  (import Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal)
+  (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal)
 
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
@@ -742,7 +742,7 @@
       (while (< p stop)
         (decreases (- stop p))
         (body
-          (when (and (== (kind c p) 39) (== (next c p) (+ p 3)))
+          (when (and (== (kind c p) 39) (>= (next c p) (+ p 3)))
             (body
               (when (and (equal (word c (+ p 1)) "ct") (== (kind c (+ p 2)) TokTrue))
                 (body
@@ -909,36 +909,6 @@
         (body
           (call le o 0xb848 2)
           (call le o n 8)))
-      (return unit)))
-
-  (fn branch (params (o (ref Buffer)) (op u64)) u64
-    (uses (write o))
-    (bounds (stack 136) (heap 0) (steps 2048))
-
-    (body
-      (if (< op 256)
-        (body
-          (call byte o op))
-        (body
-          (call le o op 2)))
-      (let pos (field o used))
-      (call le o 0 4)
-      (return pos)))
-
-  (fn bind (params (o (ref Buffer)) (pos u64)) unit
-    (uses (write o))
-    (bounds (stack 112) (heap 0) (steps 2048))
-
-    (body
-      (call patch o pos (- (field o used) (+ pos 4)) 4)
-      (return unit)))
-
-  (fn guard (params (o (ref Buffer)) (op u64)) unit
-    (uses (write o))
-    (bounds (stack 176) (heap 0) (steps 4096))
-
-    (body
-      (call rel o (branch o op) 141)
       (return unit)))
 
   (fn flag (params (o (ref Buffer)) (cc u64)) u64
@@ -1236,6 +1206,9 @@
       (when (field c process-args)
         (body
           (set! limit 8)))
+      (when (field c extensions)
+        (body
+          (set! limit 7)))
       (for pick 0 limit
         (invariant (<= pick limit))
         (body
@@ -1604,34 +1577,6 @@
         (body
           (return 0xf88348)))
       (return 0)))
-
-  (meta i32-divisor
-    "Signed i32 / 2 and / 3 round toward zero, not floor. For / 3 use the high word of the product with ceil(2^32 / 3), plus one for negative dividends. Remainder is x minus three times this signed quotient.")
-
-  (fn small-divisor (params (o (ref Buffer)) (k u64) (n u64)) unit
-    (uses (write o))
-    (bounds (stack 128) (heap 0) (steps 16384))
-
-    (body
-      (call le o 0x1fe9c1c189 5)
-      (if (== n 2)
-        (body
-          (call le o 0xc801 2)
-          (if (== k 1)
-            (body
-              (call le o 0xc82901e083 5))
-            (body
-              (call le o 0xf8d1 2))))
-        (body
-          (when (== k 1)
-            (body
-              (call le o 0xc289 2)))
-          (call le o 0x55555556c06948 7)
-          (call le o 0xc80120e8c148 6)
-          (when (== k 1)
-            (body
-              (call le o 0xd089c22940048d 7)))))
-      (return unit)))
 
   (meta membership
     "Combine right-deep AND or OR chains comparing the same local byte with constants below 64. BT selects bits for 0..63; bytes 64..255 share an explicit outside result. No memory lookups or skipped effects.")
@@ -3164,42 +3109,6 @@
   (meta fast-loops
     "Two versioned loops. Check OSXSAVE, AVX, XCR0, AVX2 and both slice lengths before using YMM. With positive constant trip counts <= 2^31 bytes, the 32-bit byte cursor cannot wrap. All failed preconditions jump to the ordinary checked loop.")
 
-  (fn shuffle-loop (params (o (ref Buffer)) (table (slice u8))) u64
-    (uses (write o) (read table))
-    (bounds (stack 224) (heap 0) (steps 1048576))
-
-    (body
-      (let skip (branch o 0xe9))
-      (let data (field o used))
-      (call le o 0x0f0f0f0f0f0f0f0f 8)
-      (call le o 0x0f0f0f0f0f0f0f0f 8)
-      (for i 0 64
-        (invariant (<= i 64))
-        (body
-          (call byte o (at table i))))
-      (call bind o skip)
-      (for i 0 5
-        (invariant (<= i 5))
-        (body
-          (call le o 0x5a7de2c4 4)
-          (call byte o (+ 5 (* i 8)))
-          (call le o (- (+ data (* i 16)) (+ (field o used) 4)) 4)))
-      (call le o 0xc931 2)
-      (let top (field o used))
-      (call le o 0x0e2c6ffec5 5)
-      (call le o 0x04d571cdc5 5)
-      (call le o 0xf0dbcdc5e8dbd5c5 8)
-      (call le o 0xfd0075e2c4 5)
-      (call le o 0xc6006d62c4 5)
-      (call le o 0xf8db45c1c4 5)
-      (call le o 0xcd006562c4 5)
-      (call le o 0xd6005d62c4 5)
-      (call le o 0xcadb3541c4 5)
-      (call le o 0xf9eb45c1c4 5)
-      (call le o 0x0f3c7ffec5 5)
-      (call le o 0x20c183 3)
-      (return top)))
-
   (fn load-helper (params (c (ref Driver)) (id u64)) bool
     (uses (read c))
     (bounds (stack 880) (heap 0) (steps 70368744177664))
@@ -3669,6 +3578,137 @@
       (set! (field c top) saved)
       (return unit)))
 
+  (fn prove-prefix (params (c (ref Driver)) (id u64) (n u64) (extent u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1736) (heap 0) (steps 562949953421312))
+
+    (body
+      (let code (field c proof-code))
+      (put code 1 (Inst 23 0 0 0 0))
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (Inst 2 4 0 (u32 n) 0))
+      (if (== extent 0)
+        (body
+          (put code 4 (Inst 1 4 0 1 0))
+          (put code 5 (Inst 16 1 0 3 4))
+          (put code 6 (Inst 28 1 0 5 0)))
+        (body
+          (put code 4 (Inst 2 4 0 (u32 extent) 0))
+          (put code 5 (Inst 2 1 0 1 0))
+          (put code 6 (Inst 28 1 0 5 0))))
+      (put code 7 (Inst 15 1 0 2 3))
+      (put code 8 (Inst 28 1 0 7 0))
+      (put code 9 (Inst 15 1 0 2 4))
+      (put code 10 (Inst 32 1 0 9 0))
+      (call discharge c id 11 1)
+      (return unit)))
+
+  (meta prefix-guard
+    "CMP qword [descriptor+8], n; JB trap. Decode the guard and its edge before using n <= length as the prefix proof premise.")
+
+  (fn prefix-guard (params (c (ref Driver)) (id u64) (reg u64) (n u64)) unit
+    (uses (write c))
+    (bounds (stack 1800) (heap 0) (steps 1125899906842624))
+
+    (body
+      (let o (field c out))
+      (let p (field o used))
+      (call le o 0x8348 2)
+      (call byte o (+ 0x78 reg))
+      (call byte o 8)
+      (call byte o n)
+      (call guard o 0x820f)
+      (when (or (field o error) (or (>= n 128) (> reg 2)))
+        (body
+          (call die c id 8)))
+      (when
+        (or
+          (!= (read-le o p 4) (+ 0x08788348 (<< reg 16)))
+          (!= (read-le o (+ p 4) 3) (+ 0x820f00 n)))
+        (body
+          (call die c id 8)))
+      (when (!= (+ (field o used) (read-le o (+ p 7) 4)) 4294967437)
+        (body
+          (call die c id 8)))
+      (call prove-prefix c id n 0)
+      (return unit)))
+
+  (meta sha-isa
+    "One arbitrary block, chaining state and caller-provided round words. xmm1:2 = ABEF:CDGH, xmm8:9 saved state, xmm4..7 circular message schedule. xmm0 is implicit in SHA256RNDS2.")
+
+  (fn sha-block (params (c (ref Driver)) (id u64)) unit
+    (uses (write c))
+    (bounds (stack 1864) (heap 0) (steps 4503599627370496))
+
+    (body
+      (let o (field c out))
+      (call le o 0x20000000c6f741 7)
+      (let slow (branch o 0x840f))
+      (call le o 0x18558b4820458b48 8)
+      (call le o 0x104d8b48 4)
+      (call prefix-guard c id 0 8)
+      (call prefix-guard c id 2 64)
+      (call prefix-guard c id 1 64)
+      (call message-rounds o)
+      (call bind o slow)
+      (return unit)))
+
+  (meta intrinsic
+    "Explicit Release ISA binding, never inferred from a procedure name. Typed signature and feature dispatch precede the portable fallback, which is also checked and emitted.")
+
+  (fn acceleration (params (c (ref Driver)) (ret u64)) unit
+    (uses (write c))
+    (bounds (stack 2024) (heap 0) (steps 9007199254740992))
+
+    (body
+      (let m (next c ret))
+      (when (not (equal (word c m) "meta"))
+        (body
+          (return unit)))
+      (var key u64 (+ m 1))
+      (when (and (equal (word c key) "ct") (== (kind c (+ key 1)) TokTrue))
+        (body
+          (set! key (+ key 2))))
+      (when (or (!= (next c m) (+ key 2)) (not (equal (word c key) "intrinsic")))
+        (body
+          (return unit)))
+      (let op (word c (+ key 1)))
+      (let args (field c locals))
+      (let n (field c top))
+      (let t (field c result-type))
+      (when (equal op "sha256-block")
+        (body
+          (when (or (!= n 3) (!= t 10))
+            (body
+              (call die c m 21)))
+          (when
+            (or
+              (!= (field (at args 0) ty) 0x300004)
+              (or
+                (!= (field (at args 1) ty) 0x200002)
+                (!= (field (at args 2) ty) 0x200004)))
+            (body
+              (call die c m 21)))
+          (call sha-block c m)
+          (set! (field c extensions) true)
+          (return unit)))
+      (when (equal op "split-lt-u64")
+        (body
+          (when (or (!= n 4) (!= t 4))
+            (body
+              (call die c m 21)))
+          (when
+            (or
+              (or (!= (field (at args 0) ty) 0x300005) (!= (field (at args 1) ty) 4))
+              (or (!= (field (at args 2) ty) 4) (!= (field (at args 3) ty) 5)))
+            (body
+              (call die c m 21)))
+          (call split-range (field c out))
+          (set! (field c extensions) true)
+          (return unit)))
+      (call die c m 38)
+      (return unit)))
+
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 232952) (heap 0) (steps 576460752303423488))
@@ -3711,6 +3751,10 @@
       (let body-id (last-child c d))
       (when (field c tuned)
         (body
+          (when (and (field c extensions) (== d (field c entry)))
+            (body
+              (call features o)))
+          (call acceleration c ret)
           (call plan-regs c d body-id)
           (when (!= (field c saves) 0)
             (body
