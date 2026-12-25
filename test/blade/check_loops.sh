@@ -45,6 +45,8 @@ for mode in dev release; do
     if [ "$mode" = release ]; then
         contains '\0110\0215\0004\0200' leaf
         contains '\0100\0204\0306' leaf
+        # SAR/JNS/ADC and its branchless CDQ counterpart in public-stride.
+        contains '\0110\0321\0371\0171\0004\0110\0203\0321' test
         contains '\0231\0051\0320\0321\0370\0110\0143\0310' test
         contains '\0304\0301\0100\0130\0377' test
         contains '\0017\0115\0302' leaf
