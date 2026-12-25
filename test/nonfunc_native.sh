@@ -3,12 +3,13 @@ set -eu
 case $0 in */*) cd "${0%/*}/.." ;; esac
 bin=${1:-build/bootstrap}
 fixtures=test/blade/nonfunc
+syscalls=test/blade/nonfunc_syscalls.blade
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/blade-nonfunc.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 reject() {
     status=0
-    "$compiler" "--mode=$mode" --nonfunc "$fixtures/$1.blade" "$fixtures/lib.blade" \
+    "$compiler" "--mode=$mode" --nonfunc "${4:-$fixtures/$1.blade}" "$fixtures/lib.blade" \
         -o "$tmp/rejected" 2>"$tmp/err" || status=$?
     IFS= read -r message <"$tmp/err" || message=missing
     if [ "$status" != "$2" ] || [ -f "$tmp/rejected" ]; then
@@ -22,8 +23,32 @@ reject() {
     count=$((count+1))
 }
 
+# A local axiom can agree with a bogus arity. Compile these probes but
+# never execute them or require host support for the syscalls.
+raw_probe() {
+    cat >"$tmp/probe.blade" <<END
+(module Probe (export main) (import)
+  (axiom raw (nr $1) (args $2))
+  (fn main (params) u64 (uses linux (syscall raw))
+    (bounds (stack 128) (heap $3) (steps ${5:-128}))
+    (body (call $4) (return 0))))
+END
+}
+
+accept_raw() {
+    "$compiler" "--mode=$mode" --nonfunc "$1" -o "$tmp/strict"
+    "$compiler" "--mode=$mode" "$1" -o "$tmp/plain"
+    cmp "$tmp/strict" "$tmp/plain"
+    checks=$((checks+1))
+}
+
+reject_raw() {
+    "$compiler" "--mode=$mode" "$tmp/probe.blade" -o "$tmp/probe"
+    reject "$1" 52 'heap budget' "$tmp/probe.blade"
+}
+
 checks=0
-for f in "$fixtures"/*.blade; do
+for f in "$syscalls" "$fixtures"/*.blade; do
     "$bin/blade_rel" fmt "$f" >"$tmp/canonical"
     cmp "$f" "$tmp/canonical"
     checks=$((checks + 1))
@@ -48,6 +73,7 @@ for mode in dev release; do
         set -- "$module"
         case $module in
             src/parse.blade) set -- "$@" src/lex.blade ;;
+            src/std/reactor.blade) set -- "$@" src/std/frames.blade ;;
             src/std/sort.blade) entry=sort ;;
             src/std/hmac.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade ;;
             src/std/hkdf.blade|src/std/aead_stream.blade)
@@ -127,6 +153,41 @@ for mode in dev release; do
         "$compiler" "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/plain"
         reject "$case" 52 'heap budget'
     done
+    # Only exact (number, arity) pairs are mapping-free. Try every other
+    # arity with the corresponding declaration, so ABI checks alone pass.
+    accept_raw "$syscalls"
+    for pair in 291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 426:6; do
+        nr=${pair%:*}
+        args= zeros=
+        for n in 1 2 3 4 5 6; do
+            args="$args a$n"
+            zeros="$zeros 0"
+            if [ "$n" != "${pair#*:}" ]; then
+                raw_probe "$nr" "$args" 0 "syscall$n $nr$zeros"
+                reject_raw "syscall$n $nr"
+            fi
+        done
+    done
+    raw_probe 425 'entries params' 0 'syscall2 425 0 0'
+    reject_raw io_uring_setup
+    # Nonliteral numbers also fail ordinary codegen. Check the strict
+    # heap diagnostic independently, before code generation.
+    raw_probe 291 flags 0 'syscall1 (argc) 0'
+    reject dynamic-syscall 52 'heap budget' "$tmp/probe.blade"
+    # No mapping charge does not waive steps or the cost of arguments.
+    raw_probe 291 flags 0 'syscall1 291 0' 6
+    reject short-steps 53 'steps budget' "$tmp/probe.blade"
+    raw_probe 72 'fd cmd arg' 0 'syscall3 72 0 0 (len (mmap 1))'
+    reject_raw fcntl-arg
+    # The arity-six additions must not hide mmap or its length.
+    args='base size prot flags fd off'
+    mmap='syscall6 9 0 4096 3 0x22 0xffffffffffffffff 0'
+    raw_probe 9 "$args" 4096 "$mmap"
+    accept_raw "$tmp/probe.blade"
+    raw_probe 9 "$args" 4095 "$mmap"
+    reject_raw short-mmap
+    raw_probe 9 "$args" 4096 'syscall6 9 0 (argc) 3 0x22 0xffffffffffffffff 0'
+    reject_raw dynamic-size
     # Ordinary, strict and cached builds have the same proof stream. Reuse a
     # single module pair in both flag orders, including a warm ordinary build.
     "$compiler" fmt "$fixtures/good.blade" >"$tmp/app.blade"
