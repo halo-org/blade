@@ -1,0 +1,399 @@
+(module StdStress
+  (export main)
+  (import Linux Ct Sha256 Hmac ChaCha20 Ring Slab Sort Io)
+
+  (meta method
+    "Fixed-seed xorshift64 test data, not a source of keys. Binary results go to stdout for an exact cross-tier comparison. Rates on stderr include the reference checks and writes, not just library calls.")
+
+  (const Max u64 0xffffffffffffffff)
+
+  (fn advance (params (x u64)) u64
+    (bounds (stack 64) (steps 64))
+
+    (body
+      (let y (^ x (<< x 13)))
+      (let z (^ y (>> y 7)))
+      (return (^ z (<< z 17)))))
+
+  (meta scheduler
+    "Each cycle mixes random requests, then fills and drains past capacity. The reference FIFO slides rather than wrapping. Slab pages hold the queued values.")
+
+  (fn schedule (params (turns u64)) unit
+    (uses linux)
+    (bounds (stack 8192) (steps 10000000000000000))
+
+    (body
+      (var arena (array u64 70))
+      (put arena 0 Max)
+      (put arena 67 12345)
+      (put arena 69 Max)
+      (let ring (window arena 1 66))
+      (let used (window arena 68 1))
+      (var pages (array u64 64))
+      (var model (array u64 64))
+      (var count u64 0)
+      (var x u64 1234567)
+      (call ring_init ring)
+      (for turn 0 turns
+        (body
+          (set! x (advance x))
+          (let phase (& turn 255))
+          (let mask (at used 0))
+          (if (and (< phase 191) (or (>= phase 126) (== (& x 1) 1)))
+            (body
+              (let p (slab_alloc used))
+              (if (== count 64)
+                (body
+                  (assert (is p Full))
+                  (assert (and (== mask Max) (== (at used 0) mask)))
+                  (assert (not (push ring x))))
+                (body
+                  (let page (payload p Allocated))
+                  (assert (< page 64))
+                  (let bit (<< 1 page))
+                  (assert (== (& mask bit) 0))
+                  (assert (== (& mask (- bit 1)) (- bit 1)))
+                  (assert (== (at used 0) (| mask bit)))
+                  (put pages page x)
+                  (put model count x)
+                  (assert (push ring page))
+                  (set! count (+ count 1)))))
+            (body
+              (let p (pop ring))
+              (if (== count 0)
+                (body
+                  (assert (is p Empty))
+                  (assert (== mask 0))
+                  (assert (not (slab_free used Max)))
+                  (assert (== (at used 0) mask)))
+                (body
+                  (let page (payload p Value))
+                  (assert (== (at pages page) (at model 0)))
+                  (assert (slab_free used page))
+                  (assert (not (slab_free used page)))
+                  (assert (== (at used 0) (^ mask (<< 1 page))))
+                  (set! count (- count 1))
+                  (for i 0 count
+                    (body
+                      (put model i (at model (+ i 1)))))))))
+          (assert (== count (at ring 1)))
+          (assert (< (at ring 0) 64))
+          (assert (and (== (at arena 0) Max) (== (at arena 67) 12345)))
+          (assert (== (at arena 69) Max))
+          (when (== phase 255)
+            (body
+              (assert (write-hex 1 (at ring 0)))))))
+
+      (assert (== count 0))
+      (return unit)))
+
+  (fn sort-case (params (n u64) (seed u64) (pattern u64)) unit
+    (uses linux)
+    (bounds (stack 65536) (steps 151000000000))
+
+    (body
+      (var padded (array u32 1026))
+      (let data (window padded 1 n))
+      (put padded 0 12345)
+      (put padded (+ n 1) 54321)
+      (var sorted (array u32 1024))
+      (var x u64 seed)
+      (for i 0 n
+        (body
+          (set! x (advance x))
+          (var v u32 (& x 0xfffffffe))
+          (when (== pattern 0)
+            (body
+              (set! v 0xffffffff)))
+          (when (== pattern 1)
+            (body
+              (set! v (- n i))))
+          (when (== pattern 2)
+            (body
+              (set! v (& x 15))))
+          (put data i v)
+          (var j u64 i)
+          (while (and (> j 0) (> (at sorted (- j 1)) v))
+            (decreases j)
+            (body
+              (put sorted j (at sorted (- j 1)))
+              (set! j (- j 1))))
+
+          (put sorted j v)))
+
+      (call quicksort data)
+      (assert (== (at padded 0) 12345))
+      (assert (== (at padded (+ n 1)) 54321))
+      (for i 0 n
+        (body
+          (let expected (at sorted i))
+          (assert (== (at data i) expected))
+          (when (or (== i 0) (!= (at sorted (- i 1)) expected))
+            (body
+              (assert (== (binary_search data expected) i))))))
+
+      (assert (== (binary_search data 0x80000001) n))
+      (assert (write-all 1 (view-as u8 data) (* n 4)))
+      (return unit)))
+
+  (fn sorting (params (cases u64)) unit
+    (uses linux)
+    (bounds (stack 66000) (steps 8000000000000))
+
+    (body
+      (var seed u64 7711)
+      (for i 0 cases
+        (body
+          (set! seed (advance seed))
+          (var n u64 (& seed 1023))
+          (when (< i 6)
+            (body
+              (set! n (select (< i 4) (u64 1024) (- i 4)))))
+          (call sort-case n seed (& i 3))))
+
+      (return unit)))
+
+  (fn encode (params (out (mut-slice u8)) (value u64) (style u64)) u64
+    (uses (write out))
+    (bounds (stack 256) (steps 1200))
+
+    (body
+      (when (== style 0)
+        (body
+          (return (u64-to-dec out value))))
+      (when (== style 1)
+        (body
+          (return (i64-to-dec out (i64 value)))))
+      (return (u64-to-hex out value))))
+
+  (fn format-case (params (value u64) (style u64) (capacity u64)) unit
+    (uses linux)
+    (bounds (stack 1024) (steps 150323866000))
+
+    (body
+      (var text (array u8 20))
+      (let size (encode text value style))
+      (let neg (and (== style 1) (>= value 0x8000000000000000)))
+      (let start (u64 neg))
+      (let base (select (== style 2) 16 10))
+      (assert (> size start))
+      (assert (== (== (at text 0) 45) neg))
+      (assert (or (== size (+ start 1)) (!= (at text start) 48)))
+      (var decoded u64 0)
+      (for i start size
+        (body
+          (let ch (at text i))
+          (var digit u64 (- ch 48))
+          (when (>= ch 97)
+            (body
+              (set! digit (- ch 87))))
+          (assert (or (and (>= ch 48) (<= ch 57)) (and (>= ch 97) (<= ch 102))))
+          (assert (< digit base))
+          (assert (<= decoded (/ (- Max digit) base)))
+          (set! decoded (+ (* decoded base) digit))))
+
+      (when neg
+        (body
+          (set! decoded (sub64 0 decoded))))
+      (assert (== decoded value))
+      (var frame (array u8 22))
+      (for i 0 22
+        (body
+          (put frame i 165)))
+
+      (let n (encode (window frame 1 capacity) value style))
+      (assert (== n (* size (u64 (<= size capacity)))))
+      (assert (== (at frame 0) 165))
+      (assert (== 1 (ct_eq_bytes (window frame 1 n) (window text 0 n))))
+      (for i (+ n 1) 22
+        (body
+          (assert (== (at frame i) 165))))
+
+      (assert (write-all 1 text size))
+      (return unit)))
+
+  (fn numbers (params (cases u64)) unit
+    (uses linux)
+    (bounds (stack 2048) (steps 1000000000000000))
+
+    (body
+      (var seed u64 0xabcd1234)
+      (for i 0 cases
+        (body
+          (let y seed)
+          (set! seed (advance seed))
+          (var x u64 seed)
+          (when (< i 2)
+            (body
+              (set! x i)))
+          (when (== i 2)
+            (body
+              (set! x Max)))
+          (when (== i 3)
+            (body
+              (set! x 0x8000000000000000)))
+          (let less (< x y))
+          (assert (== (ct_select_u64 (u64 less) x y) (select less x y)))
+          (assert (== (ct_min_u64 x y) (select less x y)))
+          (assert (== (ct_max_u64 x y) (select less y x)))
+          (for style 0 3
+            (body
+              (call format-case x style (% i 21))))))
+
+      (return unit)))
+
+  (struct DigestBox (layout 34 1)
+    (left u8 0)
+    (data (array u8 32) 1)
+    (right u8 33))
+
+  (fn packet-case (params (key (slice u8)) (msg (slice u8)) (aad (slice u8)) (id u64))
+    unit
+    (uses linux (read key msg aad))
+    (bounds (stack 160000) (steps 500000000000000))
+
+    (body
+      (let n (len msg))
+      (var hash DigestBox)
+      (set! hash.left 11)
+      (set! hash.right 22)
+      (call digest msg hash.data)
+      (when (>= n 64)
+        (body
+          (var split (array u8 32))
+          (call digest-prefixed (window msg 0 64) (window msg 64 (- n 64)) split)
+          (assert (== (ct_eq_bytes hash.data split) 1))))
+      (assert (== (payload (write 1 hash.data 32) Ok) 32))
+      (var mac DigestBox)
+      (set! mac.left 33)
+      (set! mac.right 44)
+      (call hmac-sha256 key msg mac.data)
+      (assert (== (hmac-verify key msg mac.data) 1))
+      (assert (== (hmac-verify-128 key msg (window mac.data 0 16)) 1))
+      (assert (== (hmac-verify key msg (window mac.data 0 16)) 0))
+      (assert (write-all 1 mac.data 32))
+      (let pos (& id 31))
+      (put mac.data pos (^ 1 (at mac.data pos)))
+      (assert (== (hmac-verify key msg mac.data) 0))
+      (assert (and (== mac.left 33) (== mac.right 44)))
+      (var nonce (array u8 12))
+      (put nonce 0 id)
+      (var backing (array u32 16385))
+      (let packet (view-as u8 backing))
+      (put packet 0 55)
+      (put packet (+ n 1) 66)
+      (let cipher (window packet 1 n))
+      (var tagbuf (array u8 18))
+      (put tagbuf 0 88)
+      (put tagbuf 17 99)
+      (let tag (window tagbuf 1 16))
+      (assert (aead-seal hash.data nonce aad msg cipher tag))
+      (assert (write-all 1 cipher n))
+      (assert (write-all 1 tag 16))
+      (var rejected (array u32 16385))
+      (let checked (view-as u8 rejected))
+      (put checked 0 77)
+      (put checked (+ n 1) 111)
+      (let bad (window checked 1 n))
+      (for i 0 n
+        (body
+          (put bad i 170)))
+
+      (put tag 15 (^ (at tag 15) 1))
+      (assert (not (aead-open hash.data nonce aad cipher tag bad)))
+      (for i 0 n
+        (body
+          (assert (== (at bad i) 0))))
+
+      (put tag 15 (^ (at tag 15) 1))
+      (assert (and (== (at checked 0) 77) (== (at checked (+ n 1)) 111)))
+      (assert (aead-open hash.data nonce aad cipher tag cipher))
+      (assert (== (ct_eq_bytes cipher msg) 1))
+      (assert (and (== (at packet 0) 55) (== (at packet (+ n 1)) 66)))
+      (assert (and (== (at tagbuf 0) 88) (== (at tagbuf 17) 99)))
+      (assert (and (== hash.left 11) (== hash.right 22)))
+      (return unit)))
+
+  (const Lengths
+    (array u32 16)
+    (items 0 1 15 16 17 31 32 33 55 56 63 64 65 127 65535 65536))
+
+  (fn packets (params (cases u64)) unit
+    (uses linux)
+    (bounds (stack 250000) (steps 40000000000000000))
+
+    (body
+      (var data (array u8 65536))
+      (var seed u64 1979)
+      (for i 0 65536
+        (body
+          (set! seed (advance seed))
+          (put data i seed)))
+
+      (for i 0 cases
+        (body
+          (set! seed (advance seed))
+          (var n u64 (& seed 4095))
+          (when (< i 16)
+            (body
+              (set! n (at Lengths i))))
+          (call packet-case
+            (window data 0 (at Lengths (& (+ i 5) 15)))
+            (window data 0 n)
+            (window data 0 (& (>> seed 16) 127)) i)))
+
+      (set! seed 1979)
+      (for i 0 65536
+        (body
+          (set! seed (advance seed))
+          (assert (== (at data i) (u8 seed)))))
+
+      (return unit)))
+
+  (fn now (params) u64
+    (uses linux)
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (var ts (array u64 2))
+      (assert (== (clock_gettime 1 ts) 0))
+      (return (+ (* (at ts 0) 1000000000) (at ts 1)))))
+
+  (fn rate (params (label (slice u8)) (count u64) (start u64)) unit
+    (uses linux (read label))
+    (bounds (stack 512) (steps 400000000000))
+
+    (body
+      (let elapsed (- (now) start))
+      (assert (> elapsed 0))
+      (assert (write-str 2 label))
+      (assert (write-u64 2 (/ (* count 1000000000) elapsed)))
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 260000) (steps 60000000000000000))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (let turns 16384)
+      (let sorts 48)
+      (let values 1024)
+      (let records 32)
+      (assert (write-u64 1 (+ (+ turns sorts) (+ values records))))
+      (assert (write-line 1 ""))
+      (var start u64 (now))
+      (call schedule turns)
+      (call rate "queue_turns/s=" turns start)
+      (set! start (now))
+      (call sorting sorts)
+      (call rate " sort_cases/s=" sorts start)
+      (set! start (now))
+      (call numbers values)
+      (call rate " numbers/s=" values start)
+      (set! start (now))
+      (call packets records)
+      (call rate " packets/s=" records start)
+      (assert (write-line 2 ""))
+      (return 0))))
