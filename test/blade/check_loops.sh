@@ -16,6 +16,13 @@ contains() {
     checks=$((checks+1))
 }
 for mode in dev release; do
+    "$cc" --mode="$mode" test/blade/recursive_homes.blade -o "$d/recur"
+    "$d/recur"
+    checks=$((checks+1))
+    if [ "$mode" = release ]; then
+        # The wrapper restores its three argument registers before the body.
+        contains '\0101\0135\0101\0134\0133\0311\0303\0125' recur
+    fi
     "$cc" --mode="$mode" test/blade/leaf_ops.blade -o "$d/leaf"
     "$d/leaf"
     "$cc" --mode="$mode" bench/blade/lib/bits32.blade bench/blade/lib/load8.blade \

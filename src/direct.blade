@@ -1562,9 +1562,37 @@
   (meta ranking
     "The pc map has disjoint indices for function nodes and interned names. Rank names by use count across the procedure so a nested scope cannot crowd out loop-carried values purely by depth. Mark candidates with bit 28, escapes with 29 and selected registers with 30. Never share a register across overlapping shadows.")
 
+  (meta recursive-entry
+    "When all arguments are invariant and fit in nonvolatile homes, save and load them once in a wrapper. Recheck argument slots at each self-call to reject shadows and permutations. The TokParams pc slot holds the wrapper save mask during planning and the internal entry address during emission. Fuelled programs never use this ABI.")
+
+  (fn forwards (params (c (ref Driver)) (d u64) (arg u64) (end u64)) bool
+    (uses (read c))
+    (bounds (stack 136) (steps 1099511627776))
+
+    (body
+      (var p u64 (+ d 3))
+      (let ret (next c (+ d 2)))
+      (var n u64 0)
+      (while (< p ret)
+        (decreases (- ret p))
+        (body
+          (let a (+ arg n))
+          (when
+            (or
+              (>= a end)
+              (or
+                (== (at (field c symbol) a) (field c unit-name))
+                (or (!= (kind c a) TokName) (!= (find-slot c a) (+ n 1)))))
+            (body
+              (return false)))
+          (set! p (next c p))
+          (set! n (+ n 1))))
+
+      (return (== (+ arg n) end))))
+
   (fn plan-regs (params (c (ref Driver)) (d u64) (body-id u64)) unit
     (uses (write c))
-    (bounds (stack 384) (steps 281474976710656))
+    (bounds (stack 664) (steps 281474976710656))
 
     (body
       (let rank (field c pc))
@@ -1583,6 +1611,17 @@
           (put rank (at sym p) 0x10000000)
           (set! p (next c p))))
 
+      (var limit u64 9)
+      (when (field c process-args)
+        (body
+          (set! limit 8)))
+      (when (field c extensions)
+        (body
+          (set! limit 7)))
+      (let n (field c top))
+      (var forwarding bool
+        (and (and (> n 0) (<= n (- limit 4))) (not (aggregate (field c result-type)))))
+      (var recurse bool false)
       (var leaf bool true)
       (for i body-id end
         (invariant (<= i end))
@@ -1591,6 +1630,19 @@
           (when (or (== k 23) (and (== k TokHead) (== (primitive (word c i)) 0)))
             (body
               (set! leaf false)))
+          (when forwarding
+            (body
+              (when (or (== k TokHead) (== k 23))
+                (body
+                  (let name (+ i (u64 (== k 23))))
+                  (when (and (same c name (+ d 1)) (forwards c d (+ name 1) (next c i)))
+                    (body
+                      (set! recurse true)))))
+              (when (and (or (== k 51) (== k 48)) (== (kind c (+ i 1)) TokName))
+                (body
+                  (when (!= (find-slot c (+ i 1)) 0)
+                    (body
+                      (set! forwarding false)))))))
           (when (== k TokName)
             (body
               (let key (at sym i))
@@ -1604,13 +1656,15 @@
                   (set! score (| score 0x20000000))))
               (put rank key (+ score 1))))))
 
-      (var limit u64 9)
-      (when (field c process-args)
+      (let shared
+        (and (and forwarding recurse) (and (not leaf) (== (machine-policy c d) 0))))
+      (put rank (+ d 2) 0)
+      (when shared
         (body
-          (set! limit 8)))
-      (when (field c extensions)
-        (body
-          (set! limit 7)))
+          (for i 0 n
+            (body
+              (let key (field (at (field c locals) i) key))
+              (put rank key (| (at rank key) 0x08000000))))))
       (for pick 0 limit
         (invariant (<= pick limit))
         (body
@@ -1621,7 +1675,10 @@
             (invariant (<= i end))
             (body
               (let key (at sym i))
-              (let score (at rank key))
+              (var score u64 (at rank key))
+              (when (and shared (and (> score 0x10000002) (< score 0x18000000)))
+                (body
+                  (set! score 0x10000002)))
               (when (and (> score max-score) (< score 0x20000000))
                 (body
                   (set! best key)
@@ -1640,7 +1697,10 @@
           (put rank best (+ 0x40000000 r))
           (when (>= j 4)
             (body
-              (set! (field c saves) (| (field c saves) (<< 1 r)))))))
+              (set! (field c saves) (| (field c saves) (<< 1 r)))
+              (when (and shared (< pick n))
+                (body
+                  (put rank (+ d 2) (| (at rank (+ d 2)) (<< (u64 1) r)))))))))
 
       (return unit)))
 
@@ -1658,7 +1718,7 @@
       (return unit)))
 
   (meta live-homes
-    "The planner gives each volatile home one symbol for the entire function. At a call include the enclosing expression and each enclosing body's suffix. Skip mutually exclusive sibling bodies. For a loop also include all references to homes defined before the loop and its implicit iterator. New locals are initialized again on each iteration.")
+    "A volatile home has one live owner at a time. At a call include the enclosing expression and each enclosing body's suffix. Skip mutually exclusive sibling bodies. For a loop also include all references to homes defined before the loop and its implicit iterator. New locals are initialized again on each iteration.")
 
   (fn volatile-bit (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
@@ -1832,12 +1892,57 @@
 
       (return 0)))
 
-  (fn initialize (params (c (ref Driver)) (id u64) (t u64) (zero bool)) unit
+  (meta reuse
+    "With argument registers pinned across recursion, prefer earlier locals with uses over raw frequency. A local defined once can inherit a dead volatile home. Use the same suffix and enclosing-loop liveness as call spills, including later bindings of the previous owner. Keep shadows and address-taken names on the stack.")
+
+  (fn inherit-home (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 496) (steps 34359738368))
+    (bounds (stack 592) (steps 70368744177664))
 
     (body
-      (let r (home c id))
+      (let active (field c spills))
+      (when (or (== active 0) (== (at (field c pc) (+ (field c current) 2)) 0))
+        (body
+          (return 0)))
+      (let key (at (field c symbol) id))
+      (let rank (at (field c pc) key))
+      (when
+        (or (< rank 0x10000000) (or (>= rank 0x20000000) (== key (field c unit-name))))
+        (body
+          (return 0)))
+      (let live (call-spills c (- id 1)))
+      (when (== active live)
+        (body
+          (return 0)))
+      (let d (field c current))
+      (for i (+ d 3) (next c d)
+        (body
+          (when (and (!= i id) (== key (at (field c symbol) i)))
+            (body
+              (let k (kind c (- i 1)))
+              (when
+                (or (< i (next c (+ d 2))) (or (== k TokFor) (or (== k 38) (== k 60))))
+                (body
+                  (return 0)))))))
+
+      (for r 8 12
+        (body
+          (when (!= (& (^ active live) (<< (u64 1) r)) 0)
+            (body
+              (put (field c pc) key (+ 0x40000000 r))
+              (return r)))))
+
+      (return 0)))
+
+  (fn initialize (params (c (ref Driver)) (id u64) (t u64) (zero bool)) unit
+    (uses (write c))
+    (bounds (stack 664) (steps 140737488355328))
+
+    (body
+      (var r u64 (home c id))
+      (when (and (== r 0) (field c tuned))
+        (body
+          (set! r (inherit-home c id))))
       (let o (field c out))
       (var pos u64 0)
       (when (or (== r 0) (aggregate t))
@@ -3879,6 +3984,12 @@
           (call die c id 30)))
       (let ret (next c (+ d 2)))
       (let t (resolve-type c ret))
+      (when (and (field c tuned) (== d (field c current)))
+        (body
+          (when (and (!= (at (field c pc) (+ d 2)) 0) (forwards c d arg end))
+            (body
+              (call rel o (checked-call c d) (at (field c pc) (+ d 2)))
+              (return t)))))
       (var p u64 (+ d 3))
       (var bytes u64 0)
       (while (< p ret)
@@ -6487,7 +6598,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 294224) (steps 576460752303423488))
+    (bounds (stack 294248) (steps 576460752303423488))
 
     (body
       (let o (field c out))
@@ -6521,7 +6632,7 @@
       (put (field c pc) d (| (field o used) (<< (field c cleanup) 32)))
       (call mark-site c 11)
       (call le o 0xec8148e5894855 7)
-      (let hole (field o used))
+      (var hole u64 (field o used))
       (call le o 0 4)
       (set! (field c traced) (trace-function c d))
       (when (field c traced)
@@ -6538,14 +6649,23 @@
               (call features o)))
           (call acceleration c ret)
           (call plan-regs c d body-id)
-          (when (!= (field c saves) 0)
+          (let keep (at (field c pc) (+ d 2)))
+          (let inner (!= keep 0))
+          (if inner
             (body
-              (call preserve o (field c saves) false)))
+              (call preserve o keep false))
+            (body
+              (when (!= (field c saves) 0)
+                (body
+                  (call preserve o (field c saves) false)))))
           (for i 0 (field c top)
             (invariant (<= i (field c top)))
             (body
               (let slot (ref (at (field c locals) i)))
               (let r (home c (field slot key)))
+              (when (and inner (== (& keep (<< (u64 1) r)) 0))
+                (body
+                  (call die c d 8)))
               (when (!= r 0)
                 (body
                   (let ty (field slot ty))
@@ -6557,9 +6677,25 @@
                   (call load-op o item)
                   (call offset o 5 (field slot pos))
                   (call mov o r 0)
-                  (set! (field slot pos) (| (field slot pos) (<< r 32)))))))))
+                  (set! (field slot pos) (| (field slot pos) (<< r 32)))))))
+
+          (when inner
+            (body
+              (let enter (checked-call c d))
+              (call preserve o keep true)
+              (call finish-frame c)
+              (call bind o enter)
+              (put (field c pc) (+ d 2) (field o used))
+              (call le o 0xec8148e5894855 7)
+              (set! hole (field o used))
+              (call le o 0 4)
+              (set! (field c saves) (^ keep (field c saves)))
+              (call preserve o (field c saves) false)))))
       (call block c body-id 0)
       (var peak u64 (field c frame))
+      (when (and (field c tuned) (!= (at (field c pc) (+ d 2)) 0))
+        (body
+          (set! peak (+ peak (+ 16 (* 8 (field c top)))))))
       (when (!= (field c saves) 0)
         (body
           (for bit 0 16
