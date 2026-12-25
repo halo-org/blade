@@ -2174,7 +2174,7 @@
       (return found)))
 
   (meta inline-field-index
-    "Keep the struct pointer in its home while indexing a fixed i32 or u32 array. Use the declared capacity as an immediate unsigned limit and encode the field offset in the load's SIB addressing mode. For signed division by two, CDQ supplies the bias for truncation toward zero, including -1.")
+    "Keep the struct pointer in its home while indexing a fixed i32 or u32 array. Use the declared capacity as an immediate unsigned limit and encode the field offset in the load or store address. Read a sibling index field before checking the limit. For signed division by two, CDQ supplies the bias for truncation toward zero, including -1.")
 
   (fn field-subscript (params (c (ref Driver)) (i u64)) bool
     (uses (write c))
@@ -2199,7 +2199,7 @@
       (call le o 0xc86348f8d1d02999 8)
       (return true)))
 
-  (fn fixed-limit (params (c (ref Driver)) (id u64) (n u64)) unit
+  (fn fixed-limit (params (c (ref Driver)) (id u64) (n u64) (writing bool)) unit
     (uses linux (write c))
     (bounds (stack 1976) (steps 562949953421312))
 
@@ -2224,12 +2224,12 @@
       (when (or (!= (read-le o 141 5) 0xffbf) (!= (read-le o 146 7) 0x050f000000e7b8))
         (body
           (call die c id 8)))
-      (call index-witness c id false)
+      (call index-witness c id writing)
       (return unit)))
 
-  (fn fixed-read (params (c (ref Driver)) (id u64)) u64
+  (fn fixed-access (params (c (ref Driver)) (id u64) (writing bool)) u64
     (uses linux (write c))
-    (bounds (stack 27112) (steps 1125899906842624))
+    (bounds (stack 27144) (steps 1125899906842624))
 
     (body
       (let name (+ id 2))
@@ -2256,17 +2256,35 @@
       (when (or (!= (shape t) 4) (and (!= item 8) (!= item 4)))
         (body
           (return 0)))
-      (when (not (field-subscript c (+ id 4)))
-        (body
-          (return 0)))
-      (call fixed-limit c id (>> t 24))
       (let o (field c out))
+      (let index (+ id 4))
+      (if
+        (and
+          (== (kind c index) 29)
+          (and (== (kind c (+ index 1)) TokName) (same c name (+ index 1))))
+        (body
+          (let key (field-id c d (+ index 2)))
+          (let slot (resolve-type c (+ key 1)))
+          (when (and (!= slot 8) (!= slot 4))
+            (body
+              (return 0)))
+          (call mov o 0 r)
+          (call load-op o slot)
+          (call offset o 8 (number c (last-child c key))))
+        (body
+          (when (not (field-subscript c index))
+            (body
+              (return 0)))))
+      (call fixed-limit c id (>> t 24) writing)
       (let off (number c (last-child c f)))
-      (if (== item 8)
+      (var op u64 0x8b40)
+      (when (== item 8)
         (body
-          (call le o (+ 0x6348 (>> r 3)) 2))
+          (set! op 0x6348)))
+      (when writing
         (body
-          (call le o (+ 0x8b40 (>> r 3)) 2)))
+          (set! op 0x8d48)))
+      (call le o (+ op (>> r 3)) 2)
       (let sib (+ 0x88 (& r 7)))
       (if (< off 128)
         (body
@@ -2281,15 +2299,15 @@
 
   (fn proven-access (params (c (ref Driver)) (id u64) (writing bool)) u64
     (uses linux (write c))
-    (bounds (stack 27224) (steps 2251799813685248))
+    (bounds (stack 27264) (steps 2251799813685248))
 
     (body
       (let loop (field c loop-id))
       (let base (+ id 1))
       (let idx (+ id 2))
-      (when (and (and (field c tuned) (not writing)) (== (kind c base) 29))
+      (when (and (field c tuned) (== (kind c base) 29))
         (body
-          (return (fixed-read c id))))
+          (return (fixed-access c id writing))))
       (when (or (== loop 0) (!= (kind c base) TokName))
         (body
           (return 0)))
@@ -4660,9 +4678,12 @@
       (call byte o (* 8 (& r 7)))
       (return true)))
 
+  (meta field-step
+    "A field of a named object is stable across its own load and a literal. Use a memory add or subtract at the field width. Re-evaluate computed addresses and larger immediates on the ordinary path.")
+
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 257552) (steps 144115188075855872))
+    (bounds (stack 257592) (steps 144115188075855872))
 
     (body
       (when (== (kind c a) TokName)
@@ -4701,6 +4722,29 @@
                   (call mov o r 0)
                   (return unit)))))))
       (let t (place c a false))
+      (when (and (field c tuned) (and (== (kind c a) 29) (== (kind c (+ a 1)) TokName)))
+        (body
+          (let k (kind c v))
+          (when (and (and (>= t 2) (<= t 9)) (or (== k 4) (== k 5)))
+            (body
+              (let arg (next c (+ v 1)))
+              (when (and (== (kind c arg) TokInteger) (equivalent c a (+ v 1)))
+                (body
+                  (let n (number c arg))
+                  (when (< n 128)
+                    (body
+                      (let size (width c t))
+                      (let o (field c out))
+                      (when (== size 8)
+                        (body
+                          (call byte o 0x48)))
+                      (when (== size 2)
+                        (body
+                          (call byte o 0x66)))
+                      (call byte o (+ 0x80 (* 3 (u64 (!= size 1)))))
+                      (call byte o (* 40 (u64 (== k 5))))
+                      (call byte o n)
+                      (return unit)))))))))
       (when (leaf-store c t v)
         (body
           (return unit)))

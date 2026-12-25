@@ -64,9 +64,9 @@ for mode in dev release; do
         fi
         controls=$((controls+1))
     done
-    # Prefix and cursor controls use argc 20 onward (including argv[0]).
+    # Fixed field stores use argc 18-19, prefix and cursor controls 20 onward.
     set --
-    while [ "$#" -lt 19 ]; do set -- "$@" x; done
+    while [ "$#" -lt 17 ]; do set -- "$@" x; done
     while [ "$#" -lt 36 ]; do
         status=0
         "$d/test" "$@" || status=$?
