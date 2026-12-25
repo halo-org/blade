@@ -43,6 +43,50 @@ def interface(modules):
                 visit(f[-1])
 
 
+def pipeline(tmp, vm, boot):
+    sources = [ROOT/'src'/f'{m}.blade' for m in ('arena','lex','parse','fmt')]
+    # Use local modules after integration; prior to that, run the actual
+    # concurrent checker and proof implementations from the named git objects.
+    stages = [
+        ('731708e2ea7a5d13e7cffecece1c6004208ed709f0fdb534e604bade2345ddea',
+         ('check','mir','vcgen')),
+        ('504eab023530ee01fe3bb34b7b2205f2924f61756f80024afa551eb84bb5949f',
+         ('kernel','solver')),
+    ]
+    for revision,names in stages:
+        for name in names:
+            path = ROOT/'src'/f'{name}.blade'
+            if not path.exists():
+                path = tmp/f'{name}.blade'
+                data = subprocess.check_output(['git','show',revision+':src/'+path.name],cwd=ROOT)
+                path.write_bytes(data)
+            sources.append(path)
+    compiler = tmp/'blade'
+    subprocess.run([vm,boot,*sources,*FILES,'-o',compiler],check=True,timeout=30)
+    check_elf(compiler)
+    compiler.chmod(0o700)
+    cases = [('42',0,42), ('(+ 3 6)',0,9), ('missing',4,None),
+             ('(/ 3 0)',6,None), ('(+ 18446744073709551615 1)',6,None)]
+    source = tmp/'input.blade'
+    for mode in ('dev','release'):
+        for i,(expr,status,result) in enumerate(cases):
+            source.write_text('(module Demo (export main) (import) (fn main (params) u64 '
+                              '(uses) (bounds (stack 64) (heap 0) (steps 64)) '
+                              f'(body (return {expr}))))')
+            out,proof = tmp/f'{mode}{i}',tmp/f'{mode}{i}.btv'
+            p = subprocess.run([compiler,mode,source,out,proof],timeout=10)
+            assert p.returncode == status,(mode,expr,p.returncode)
+            if status:
+                assert not out.exists() and not proof.exists()
+            else:
+                check_elf(out)
+                data = out.read_bytes()
+                cert = proof.read_bytes()
+                assert cert[:4] == b'BTV1' and cert[16:16+len(data)] == data
+                assert subprocess.run([out],timeout=5).returncode == result
+    print(f'compiler_bytes={compiler.stat().st_size} cli_cases={2*len(cases)}')
+
+
 def run(tmp):
     cc = os.environ.get('CC', 'cc')
     s1 = tmp/'s1'
@@ -72,6 +116,7 @@ def run(tmp):
         revision = 'd6678f6dc5f7599b614706ae15d28febbbae273b1f3772150e74a3682c056071'
         boot = tmp/'boot.lisp'
         boot.write_bytes(subprocess.check_output(['git','show',revision+':boot/boot.lisp'],cwd=ROOT))
+    pipeline(tmp, vm, boot)
     backend = tmp/'probe'
     subprocess.run([vm,boot,*probe,*FILES[:-1],'-o',backend],check=True,timeout=20)
     check_elf(backend)

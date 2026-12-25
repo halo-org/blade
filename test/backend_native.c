@@ -63,11 +63,11 @@ static void reject_changes(void) {
     }
     for(u64 i=0;i<cert.v_used;++i) {
         proof[i]^=1;
-        assert(!v_replay(fs,0,&out,&cert));
+        assert(!v_replay_image(fs,0,&out,&cert));
         proof[i]^=1;
         ++mutations;
     }
-    assert(v_replay(fs,0,&out,&cert));
+    assert(v_replay_image(fs,0,&out,&cert));
 }
 static void arithmetic(bool release) {
     init(1);
