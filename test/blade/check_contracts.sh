@@ -68,12 +68,13 @@ build/lisp0 "$boot" "$@" "$d/probe.blade" -o "$d/control"
 # Test the verifier independently of contract parsing. Require the intended
 # rejection, not a trap, input error, or a different downstream stack peak.
 compile test/blade/contract_controls.blade "$d/mutate"
-for fault in heap steps frame join unaligned; do
+for fault in heap steps frame join unaligned negative misaligned; do
     case $fault in
         heap) expected_reason='main mmap budget' ;;
         steps) expected_reason='step ceiling' ;;
         frame) expected_reason='stack mismatch' ;;
         join) expected_reason='unbalanced CFG join' ;;
+        negative|misaligned) expected_reason='invalid RSP adjustment' ;;
         unaligned) expected_reason='not an instruction boundary' ;;
     esac
     reject 1 "$d/mutate" "$fault" "$d/control" "$@" "$d/probe.blade"
@@ -97,4 +98,4 @@ for spec in '' '(spec (requires false) (ensures (== result n)))' \
     probe 16 "$spec"
     reject 4 "$blade" audit "$d/probe.blade"
 done
-printf 'contract_negative_controls=11\n'
+printf 'contract_negative_controls=13\n'
