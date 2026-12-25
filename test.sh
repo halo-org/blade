@@ -81,6 +81,8 @@ if [ "$full" -eq 1 ]; then
             chacha20_*_verify_exit=0) printf '    %s (certified)\n' "$field";;
         esac
     done
+    run 'RFC 4648 Hex and Base64' 'encoding_rfc_vectors encoding_alphabet_bytes encoding_ct_verified encoding_trace_pairs' \
+        ./test/blade/check_encoding.sh build
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
