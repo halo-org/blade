@@ -1,0 +1,622 @@
+(module Ed25519
+  (export ed25519-public-key ed25519-sign ed25519-verify)
+  (import Ct Sha512)
+
+  (meta interface
+    "Pure Ed25519, not Ed25519ctx or Ed25519ph. Supply a uniformly random 32-byte private seed. Public keys are 32 bytes and signatures 64 bytes. The message length limit is 2^32 - 1. Only lengths are public. Keep output disjoint from inputs. Stack temporaries are not securely erased.")
+
+  (meta field
+    "Edwards25519 field elements have sixteen little-endian radix-65536 limbs. Carry bounds the top limb to 15 bits. Values may represent p through p+18 until encoding.")
+
+  (const Zero (array u32 8) (u32s 0 0 0 0 0 0 0 0))
+
+  (const One (array u32 8) (u32s 1 0 0 0 0 0 0 0))
+
+  (const D
+    (array u32 8)
+    (u32s 0x135978a3 0x75eb4dca 0x4141d8ab 0x00700a4d 0x7779e898 0x8cc74079 0x2b6ffe73
+      0x52036cee))
+
+  (const I
+    (array u32 8)
+    (u32s 0x4a0ea0b0 0xc4ee1b27 0xad2fe478 0x2f431806 0x3dfbd7a7 0x2b4d0099 0x4fc1df0b
+      0x2b832480))
+
+  (const BaseX
+    (array u32 8)
+    (u32s 0x8f25d51a 0xc9562d60 0x9525a7b2 0x692cc760 0xfdd6dc5c 0xc0a4e231 0xcd6e53fe
+      0x216936d3))
+
+  (const BaseY
+    (array u32 8)
+    (u32s 0x66666658 0x66666666 0x66666666 0x66666666 0x66666666 0x66666666 0x66666666
+      0x66666666))
+
+  (struct Coordinate (layout 128 8)
+    (limbs (array u64 16) 0))
+
+  (const X u64 0)
+
+  (const Y u64 1)
+
+  (const Z u64 2)
+
+  (const T u64 3)
+
+  (fn expand (params (words (slice u32)) (out (array u64 16))) unit
+    (meta ct true)
+    (uses (read words) (write out))
+    (bounds (stack 128) (steps 232))
+
+    (body
+      (for i 0 8
+        (body
+          (let v (at words i))
+          (put out (* 2 i) (& v 65535))
+          (put out (+ (* 2 i) 1) (>> v 16))))
+
+      (return unit)))
+
+  (meta reduction
+    "After folding products at 2^256 = 38 each limb is below 2^42. The first pass leaves a low limb below 2^34. The second can fold at most one more bit at 2^255 = 19. If that bit carries, the high limbs are clear for the last pass.")
+
+  (fn carry (params (x (array u64 16))) unit
+    (meta ct true)
+    (uses (write x))
+    (bounds (stack 128) (steps 1160))
+
+    (body
+      (for pass 0 3
+        (body
+          (var c u64 0)
+          (for i 0 15
+            (body
+              (let t (+ (at x i) c))
+              (put x i (& t 65535))
+              (set! c (>> t 16))))
+
+          (let high (+ (at x 15) c))
+          (put x 15 (& high 32767))
+          (put x 0 (+ (at x 0) (* 19 (>> high 15))))))
+
+      (return unit)))
+
+  (fn sum (params (a (array u64 16)) (b (array u64 16)) (out (array u64 16))) unit
+    (meta ct true)
+    (uses (read a b) (write out))
+    (bounds (stack 224) (steps 1411))
+
+    (body
+      (for i 0 16
+        (body
+          (put out i (+ (at a i) (at b i)))))
+
+      (call carry out)
+      (return unit)))
+
+  (meta subtraction
+    "Bias by two copies of p digit by digit so no unsigned limb underflows.")
+
+  (fn difference (params (a (array u64 16)) (b (array u64 16)) (out (array u64 16)))
+    unit
+    (meta ct true)
+    (uses (read a b) (write out))
+    (bounds (stack 224) (steps 1763))
+
+    (body
+      (for i 0 16
+        (body
+          (var bias u64 131070)
+          (when (== i 0)
+            (body
+              (set! bias 131034)))
+          (when (== i 15)
+            (body
+              (set! bias 65534)))
+          (put out i (- (+ (at a i) bias) (at b i)))))
+
+      (call carry out)
+      (return unit)))
+
+  (fn product (params (a (array u64 16)) (b (array u64 16)) (out (array u64 16))) unit
+    (meta ct true)
+    (uses (read a b) (write out))
+    (bounds (stack 512) (steps 7776))
+
+    (body
+      (var t (array u64 31))
+      (for i 0 16
+        (body
+          (for j 0 16
+            (body
+              (let k (+ i j))
+              (put t k (+ (at t k) (* (at a i) (at b j))))))))
+
+      (for i 0 15
+        (body
+          (put out i (+ (at t i) (* 38 (at t (+ i 16)))))))
+
+      (put out 15 (at t 15))
+      (call carry out)
+      (return unit)))
+
+  (fn choose (params (bit u64) (yes (array u64 16)) (no (array u64 16))) unit
+    (meta ct true)
+    (uses (read yes) (write no))
+    (bounds (stack 160) (steps 488))
+
+    (body
+      (for i 0 16
+        (body
+          (put no i (ct_select_u64 bit (at yes i) (at no i)))))
+
+      (return unit)))
+
+  (fn canonical (params (x (array u64 16))) unit
+    (meta ct true)
+    (uses (write x))
+    (bounds (stack 384) (steps 893))
+
+    (body
+      (var t (array u64 16))
+      (var c u64 19)
+      (for i 0 16
+        (body
+          (let v (+ (at x i) c))
+          (put t i (& v 65535))
+          (set! c (>> v 16))))
+
+      (let reduce (>> (at t 15) 15))
+      (put t 15 (& (at t 15) 32767))
+      (call choose reduce t x)
+      (return unit)))
+
+  (meta inverse "Fermat inversion by p-2. Only exponent bits 2 and 4 are zero.")
+
+  (fn inverse (params (a (array u64 16)) (out (array u64 16))) unit
+    (meta ct true)
+    (uses (read a) (write out))
+    (bounds (stack 768) (steps 3972124))
+
+    (body
+      (call expand One out)
+      (for i 0 255
+        (body
+          (call product out out out)
+          (when (and (!= i 250) (!= i 252))
+            (body
+              (call product out a out)))))
+
+      (return unit)))
+
+  (meta extended
+    "RFC 8032 section 5.1.4. Complete addition in extended coordinates. Finish all input reads before writing out so doubling and in-place addition need no copies.")
+
+  (fn point-add
+    (params
+      (p (array Coordinate 4))
+      (q (array Coordinate 4))
+      (out (array Coordinate 4))) unit
+    (meta ct true)
+    (uses (read p q) (write out))
+    (bounds (stack 1792) (steps 85940))
+
+    (body
+      (var a (array u64 16))
+      (var b (array u64 16))
+      (var c (array u64 16))
+      (var d (array u64 16))
+      (var e (array u64 16))
+      (var f (array u64 16))
+      (var g (array u64 16))
+      (var h (array u64 16))
+      (call difference (field (at p Y) limbs) (field (at p X) limbs) e)
+      (call difference (field (at q Y) limbs) (field (at q X) limbs) f)
+      (call product e f a)
+      (call sum (field (at p Y) limbs) (field (at p X) limbs) e)
+      (call sum (field (at q Y) limbs) (field (at q X) limbs) f)
+      (call product e f b)
+      (call expand D e)
+      (call product (field (at p T) limbs) (field (at q T) limbs) c)
+      (call product c e c)
+      (call sum c c c)
+      (call product (field (at p Z) limbs) (field (at q Z) limbs) d)
+      (call sum d d d)
+      (call difference b a e)
+      (call difference d c f)
+      (call sum d c g)
+      (call sum b a h)
+      (call product e f (field (at out X) limbs))
+      (call product g h (field (at out Y) limbs))
+      (call product f g (field (at out Z) limbs))
+      (call product e h (field (at out T) limbs))
+      (return unit)))
+
+  (meta scalar-multiplication
+    "Scan all 256 bits from high to low. Compute both possible updates and select all four coordinates with an arithmetic mask.")
+
+  (fn multiply
+    (params (p (array Coordinate 4)) (scalar (slice u8)) (out (array Coordinate 4)))
+    unit
+    (meta ct true)
+    (uses (read p scalar) (write out))
+    (bounds (stack 2560) (steps 44523725))
+
+    (body
+      (var plus (array Coordinate 4))
+      (call expand Zero (field (at out X) limbs))
+      (call expand One (field (at out Y) limbs))
+      (call expand One (field (at out Z) limbs))
+      (call expand Zero (field (at out T) limbs))
+      (for j 0 256
+        (body
+          (let i (- 255 j))
+          (let bit (& (>> (at scalar (>> i 3)) (& i 7)) 1))
+          (call point-add out out out)
+          (call point-add out p plus)
+          (call choose bit (field (at plus X) limbs) (field (at out X) limbs))
+          (call choose bit (field (at plus Y) limbs) (field (at out Y) limbs))
+          (call choose bit (field (at plus Z) limbs) (field (at out Z) limbs))
+          (call choose bit (field (at plus T) limbs) (field (at out T) limbs))))
+
+      (return unit)))
+
+  (fn base (params (scalar (slice u8)) (out (array Coordinate 4))) unit
+    (meta ct true)
+    (uses (read scalar) (write out))
+    (bounds (stack 3200) (steps 44532251))
+
+    (body
+      (var p (array Coordinate 4))
+      (call expand BaseX (field (at p X) limbs))
+      (call expand BaseY (field (at p Y) limbs))
+      (call expand One (field (at p Z) limbs))
+      (call product
+        (field (at p X) limbs)
+        (field (at p Y) limbs)
+        (field (at p T) limbs))
+      (call multiply p scalar out)
+      (return unit)))
+
+  (fn encode (params (p (array Coordinate 4)) (out (mut-slice u8))) unit
+    (meta ct true)
+    (uses (read p) (write out))
+    (bounds (stack 1280) (steps 3989963))
+
+    (body
+      (var z (array u64 16))
+      (var x (array u64 16))
+      (var y (array u64 16))
+      (call inverse (field (at p Z) limbs) z)
+      (call product (field (at p X) limbs) z x)
+      (call product (field (at p Y) limbs) z y)
+      (call canonical x)
+      (call canonical y)
+      (for i 0 16
+        (body
+          (put out (* 2 i) (u8 (at y i)))
+          (put out (+ (* 2 i) 1) (u8 (>> (at y i) 8)))))
+
+      (put out 31 (| (at out 31) (<< (& (at x 0) 1) 7)))
+      (return unit)))
+
+  (meta scalar
+    "Subgroup order L in little-endian bytes. The borrow is one iff x is canonical. Each subtraction is in [-256,255] before wrapping to 64 bits.")
+
+  (const Order
+    (array u8 32)
+    (items 0xed 0xd3 0xf5 0x5c 0x1a 0x63 0x12 0x58 0xd6 0x9c 0xf7 0xa2 0xde 0xf9 0xde
+      0x14 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0x10))
+
+  (fn subtract-order (params (x (slice u8)) (out (array u8 32))) u64
+    (meta ct true)
+    (uses (read x) (write out))
+    (bounds (stack 128) (steps 844))
+
+    (body
+      (var borrow u64 0)
+      (for i 0 32
+        (body
+          (let d (sub64 (at x i) (+ borrow (at Order i))))
+          (put out i (u8 d))
+          (set! borrow (>> d 63))))
+
+      (return borrow)))
+
+  (meta scalar-reduction
+    "Shift in one bit at a time. Each intermediate is below 2L, so a single masked subtraction restores the invariant.")
+
+  (fn reduce (params (wide (array u8 64)) (out (array u8 32))) unit
+    (meta ct true)
+    (uses (read wide) (write out))
+    (bounds (stack 384) (steps 1369975))
+
+    (body
+      (var rem (array u8 32))
+      (var diff (array u8 32))
+      (for n 0 512
+        (body
+          (let k (- 511 n))
+          (var bit u64 (& (>> (at wide (>> k 3)) (& k 7)) 1))
+          (for i 0 32
+            (body
+              (let v (+ bit (* 2 (u64 (at rem i)))))
+              (put rem i (u8 v))
+              (set! bit (>> v 8))))
+
+          (let keep (subtract-order rem diff))
+          (for i 0 32
+            (body
+              (put rem i (u8 (ct_select_u64 keep (at rem i) (at diff i))))))))
+
+      (for i 0 32
+        (body
+          (put out i (at rem i))))
+
+      (return unit)))
+
+  (fn response
+    (params (r (array u8 32)) (k (array u8 32)) (a (array u8 64)) (out (array u8 32)))
+    unit
+    (meta ct true)
+    (uses (read r k a) (write out))
+    (bounds (stack 1280) (steps 1398678))
+
+    (body
+      (var t (array u64 64))
+      (for i 0 32
+        (body
+          (put t i (+ (at t i) (at r i)))
+          (for j 0 32
+            (body
+              (let pos (+ i j))
+              (put t pos (+ (at t pos) (* (u64 (at k i)) (u64 (at a j)))))))))
+
+      (var wide (array u8 64))
+      (var c u64 0)
+      (for i 0 64
+        (body
+          (let v (+ (at t i) c))
+          (put wide i (u8 v))
+          (set! c (>> v 8))))
+
+      (call reduce wide out)
+      (return unit)))
+
+  (fn encoded-base (params (scalar (slice u8)) (out (mut-slice u8))) unit
+    (meta ct true)
+    (uses (read scalar) (write out))
+    (bounds (stack 3840) (steps 48522230))
+
+    (body
+      (var point (array Coordinate 4))
+      (call base scalar point)
+      (call encode point out)
+      (return unit)))
+
+  (fn derive (params (seed (slice u8)) (h (array u8 64)) (key (mut-slice u8))) unit
+    (meta ct true)
+    (uses (read seed) (write h key))
+    (bounds (stack 4096) (steps 1704211116254))
+
+    (body
+      (assert (sha512 seed h))
+      (put h 0 (& (at h 0) 248))
+      (put h 31 (| (& (at h 31) 63) 64))
+      (call encoded-base h key)
+      (return unit)))
+
+  (fn ed25519-public-key (params (seed (slice u8)) (key (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read seed) (write key))
+    (bounds (stack 4352) (steps 1704211116280))
+    (spec
+      (requires (public (len seed) (len key)) (disjoint seed key))
+      (ensures
+        (== result (and (== (len seed) 32) (== (len key) 32)))
+        (select result (== key (ed25519.public-key seed)) (unchanged key))))
+
+    (body
+      (when (or (!= (len seed) 32) (!= (len key) 32))
+        (body
+          (return false)))
+      (var h (array u8 64))
+      (call derive seed h key)
+      (return true)))
+
+  (meta signing
+    "RFC 8032 pure Ed25519. Derive the public key from the same 32-byte private seed on every signature. The public length checks precede all output writes.")
+
+  (fn ed25519-sign (params (seed (slice u8)) (msg (slice u8)) (sig (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read seed msg) (write sig))
+    (bounds (stack 4864) (steps 5112588965796))
+    (spec
+      (requires
+        (public (len seed) (len msg) (len sig))
+        (disjoint seed sig)
+        (disjoint msg sig))
+      (ensures
+        (== result
+          (and (== (len seed) 32) (and (== (len sig) 64) (<= (len msg) 4294967295))))
+        (select result (== sig (ed25519.signature seed msg)) (unchanged sig))))
+
+    (body
+      (when (or (!= (len seed) 32) (or (!= (len sig) 64) (> (len msg) 4294967295)))
+        (body
+          (return false)))
+      (var h (array u8 64))
+      (var prefix (array u8 64))
+      (var wide (array u8 64))
+      (var r (array u8 32))
+      (var k (array u8 32))
+      (var s (array u8 32))
+      (call derive seed h (window prefix 32 32))
+      (assert (sha512-prefixed (window h 32 32) msg wide))
+      (call reduce wide r)
+      (call encoded-base r (window prefix 0 32))
+      (assert (sha512-prefixed prefix msg wide))
+      (call reduce wide k)
+      (call response r k h s)
+      (for i 0 32
+        (body
+          (put sig i (at prefix i))
+          (put sig (+ i 32) (at s i))))
+
+      (return true)))
+
+  (fn is-zero (params (x (array u64 16))) u64
+    (meta ct true)
+    (uses (write x))
+    (bounds (stack 512) (steps 1103))
+
+    (body
+      (call canonical x)
+      (var bits u64 0)
+      (for i 0 16
+        (body
+          (set! bits (| bits (at x i)))))
+
+      (return (u64 (== bits 0)))))
+
+  (meta square-root
+    "For p = 5 mod 8, a^((p+3)/8) squares to either a or -a for a square a. Multiply by sqrt(-1) in the second case and always check the square. The exponent is 2^252 - 2.")
+
+  (fn square-root (params (a (array u64 16)) (x (array u64 16))) u64
+    (meta ct true)
+    (uses (read a) (write x))
+    (bounds (stack 1024) (steps 3945170))
+
+    (body
+      (var t (array u64 16))
+      (var other (array u64 16))
+      (call expand One x)
+      (for i 0 251
+        (body
+          (call product x x x)
+          (call product x a x)))
+
+      (call product x x x)
+      (call product x x t)
+      (call difference t a t)
+      (call expand I other)
+      (call product x other other)
+      (call choose (^ 1 (is-zero t)) other x)
+      (call product x x t)
+      (call difference t a t)
+      (return (is-zero t))))
+
+  (meta decoding
+    "Recover x from x^2 = (y^2 - 1)/(d*y^2 + 1). Round-tripping the encoding rejects y >= p and a sign bit on x = 0.")
+
+  (fn recover (params (key (slice u8)) (x (array u64 16)) (y (array u64 16))) u64
+    (meta ct true)
+    (uses (read key) (write x y))
+    (bounds (stack 2048) (steps 7948245))
+
+    (body
+      (for i 0 16
+        (body
+          (let low (u64 (at key (* 2 i))))
+          (let high (u64 (at key (+ (* 2 i) 1))))
+          (put y i (| low (<< high 8)))))
+
+      (let sign (>> (at y 15) 15))
+      (put y 15 (& (at y 15) 32767))
+      (var one (array u64 16))
+      (var d (array u64 16))
+      (var u (array u64 16))
+      (var v (array u64 16))
+      (var t (array u64 16))
+      (call expand One one)
+      (call expand D d)
+      (call product y y u)
+      (call product d u v)
+      (call difference u one u)
+      (call sum v one v)
+      (call inverse v t)
+      (call product u t u)
+      (let ok (square-root u x))
+      (call canonical x)
+      (call expand Zero t)
+      (call difference t x t)
+      (call choose (^ sign (& (at x 0) 1)) t x)
+      (return ok)))
+
+  (fn neutral (params (p (array Coordinate 4))) u64
+    (meta ct true)
+    (uses (write p))
+    (bounds (stack 768) (steps 3998))
+
+    (body
+      (var tmp (array u64 16))
+      (call difference (field (at p Y) limbs) (field (at p Z) limbs) tmp)
+      (return (& (is-zero (field (at p X) limbs)) (is-zero tmp)))))
+
+  (fn decode-key (params (key (slice u8)) (p (array Coordinate 4))) u64
+    (meta ct true)
+    (uses (read key) (write p))
+    (bounds (stack 4096) (steps 59033962))
+
+    (body
+      (var ok u64 (recover key (field (at p X) limbs) (field (at p Y) limbs)))
+      (call expand One (field (at p Z) limbs))
+      (call product
+        (field (at p X) limbs)
+        (field (at p Y) limbs)
+        (field (at p T) limbs))
+      (var encoded (array u8 32))
+      (call encode p encoded)
+      (set! ok (& ok (ct_eq_bytes key encoded)))
+      (set! ok (& ok (^ 1 (neutral p))))
+      (var check (array Coordinate 4))
+      (call multiply p Order check)
+      (return (& ok (neutral check)))))
+
+  (meta verification
+    "Require a canonical nonidentity key of order L and S < L. Reconstruct R = [S]B - [k]A and compare its canonical encoding byte for byte. This checks the uncofactored equation and rejects malformed or noncanonical R without a separate decode.")
+
+  (fn check-equation (params (key (slice u8)) (sig (slice u8)) (k (array u8 32))) u64
+    (meta ct true)
+    (uses (read key sig k))
+    (bounds (stack 6144) (steps 154726253))
+
+    (body
+      (var a (array Coordinate 4))
+      (var ka (array Coordinate 4))
+      (var sb (array Coordinate 4))
+      (var zero (array u64 16))
+      (var encoded (array u8 32))
+      (let ok (decode-key key a))
+      (let small (subtract-order (window sig 32 32) encoded))
+      (call multiply a k ka)
+      (call difference zero (field (at ka X) limbs) (field (at ka X) limbs))
+      (call difference zero (field (at ka T) limbs) (field (at ka T) limbs))
+      (call base (window sig 32 32) sb)
+      (call point-add sb ka sb)
+      (call encode sb encoded)
+      (return (& (& ok small) (ct_eq_bytes encoded (window sig 0 32))))))
+
+  (fn ed25519-verify (params (key (slice u8)) (msg (slice u8)) (sig (slice u8))) bool
+    (meta ct true)
+    (uses (read key msg sig))
+    (bounds (stack 6656) (steps 1704318690880))
+    (spec
+      (requires (public (len key) (len msg) (len sig)))
+      (ensures (== result (ed25519.strict-valid key msg sig))))
+
+    (body
+      (when (or (!= (len key) 32) (or (!= (len sig) 64) (> (len msg) 4294967295)))
+        (body
+          (return false)))
+      (var prefix (array u8 64))
+      (for i 0 32
+        (body
+          (put prefix i (at sig i))
+          (put prefix (+ i 32) (at key i))))
+
+      (var wide (array u8 64))
+      (var k (array u8 32))
+      (assert (sha512-prefixed prefix msg wide))
+      (call reduce wide k)
+      (return (== (check-equation key sig k) 1)))))
