@@ -110,6 +110,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: s1 parse|core|fmt|check|audit|bench file ...\n");
         return 2;
     }
+    if (!strcmp(argv[1], "--audit") || !strcmp(argv[1], "--core")) argv[1] += 2;
     bool fmt = !strcmp(argv[1], "fmt"), spec = !strcmp(argv[1], "audit") || !strcmp(argv[1], "spec");
     bool bench = !strcmp(argv[1], "bench"), check = !strcmp(argv[1], "check");
     bool core = !strcmp(argv[1], "core");
