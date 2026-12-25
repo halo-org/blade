@@ -246,7 +246,66 @@ def extensions(vm, temp):
                   (loop (- n 1) (bytes-slice (get) 0 17))))))
         (print (loop 5000 (read "\\\"abcdefghijklmnopq\\\"")))
     ''', b'99\n')
+    # Local superinstructions must dereference captured boxes, preserve
+    # lexical shadowing, and distinguish predicates from ordinary values.
+    check('''
+        (define calc (lambda (x)
+          (begin (lambda () x) (set! x (+ x 2)) (gc)
+            (if (< x 10) (- x 1) (+ x 1)))))
+        (print (calc 2)) (print (calc 12))
+        (print ((lambda (x) (< x 3)) 2))
+        (print ((lambda (x) (pair? x)) #t))
+        (print ((lambda (x) (begin (lambda () x) (gc)
+          (if (pair? x) (+ (car x) (cdr x)) 0))) (cons 2 3)))
+        (print ((lambda (+ x) (+ x 2)) - 7))
+        (print ((lambda (op x) (op x)) car '(7)))
+        (print ((lambda (n) (if (< n 5) 2 1)) 6))
+    ''', b'3\n15\n#t\n#f\n5\n5\n7\n1\n')
+    check('''
+        (define b (make-bytes 9))
+        (print (store-le! b 1 -258 8))
+        (print (store-le! b 9 0 0))
+        (print (bytes-ref b 0)) (print (bytes-ref b 1))
+        (print (bytes-ref b 2)) (print (bytes-ref b 8))
+        (print (store-le! b 0 0x12345678 3))
+        (print (bytes-ref b 0)) (print (bytes-ref b 2))
+        (define key (symbol-slot 'key)) (gc)
+        (print (= key (symbol-slot (read "key"))))
+        (print (< key 1024)) (print (>= key 0))
+    ''', b'9\n9\n0\n254\n254\n255\n3\n120\n52\n#t\n#t\n#t\n')
+    check(r'''
+        (define src "(const n u64 0xffffffffffffffff) 1234567890123456")
+        (define module (read-s1 src)) (gc)
+        (print module) (print src)
+        (print (read-all-from-bytes "1234567890123456"))
+        (print (read "1234567890123456"))
+        (print (read-s1 "(a 0x1234 123456789012345 \"1234567890123456\")"))
+        (print ((lambda (r) (r "1234567890123456")) read-s1))
+        (print (eq? (car (cdr module)) '@1234567890123456))
+        (define pairs '((a 1) (b 2) (a 3)))
+        (print (assq 'a pairs)) (print (assq 'c pairs))
+        (print (eq? (assq 'b pairs) (car (cdr pairs))))
+    ''', b'((const n u64 @0xffffffffffffffff) @1234567890123456)\n'
+         b'(const n u64 0xffffffffffffffff) 1234567890123456\n'
+         b'(1234567890123456)\n1234567890123456\n((a 4660 123456789012345 1234567890123456))\n'
+         b'(@1234567890123456)\n#t\n(a 1)\n#f\n#t\n')
+    # Vary symbol lengths over padding boundaries. Collections must find
+    # every global cell without visiting the sparse hash table.
+    names = ['prefix' + 'x'*i for i in range(40)]
+    check(''.join(f'(define {name} (cons {i} nil))' for i, name in enumerate(names))
+          + '(gc)(gc)' + ''.join(f'(print (car {name}))' for name in names),
+          ''.join(f'{i}\n' for i in range(len(names))).encode())
     for program, message in [
+        ("(assq 'a '(1))", 'wrong type'), ("(assq 'a 3)", 'wrong type'),
+        ('(read-s1 1)', 'wrong type'), ('(nil 1)', 'wrong type'),
+        ('(define f (lambda (x y) (f x))) (f 1 2)', 'wrong arity'),
+        ('(store-le! "x" 1 0 1)', 'out of bounds'), ('(store-le! "" -1 0 0)', 'out of bounds'),
+        ('(store-le! (make-bytes 9) 0 1 9)', 'out of bounds'), ('(symbol-slot 1)', 'wrong type'),
+        ('(store-le! "" 0 #f 0)', 'wrong type'), ('(store-le! "" 0 0 #f)', 'wrong type'),
+        ('((lambda (x) (+ x 2)) #t)', 'wrong type'), ('((lambda (x) (< x 1)) nil)', 'wrong type'),
+        ('((lambda (x) (- x 1)) -4611686018427387904)', 'arithmetic error'),
+        ('((lambda (x) (+ x 1)) 4611686018427387903)', 'arithmetic error'),
+        ('((lambda (x) (cdr x)) 1)', 'wrong type'),
         ('(bytes-slice "abc" 1 0)', 'out of bounds'), ('(bytes-slice "abc" -1 2)', 'out of bounds'),
         ('(bytes-slice "abc" 0 4)', 'out of bounds'), ('(bytes-len (vector 1))', 'wrong type'),
         ('(bytes-eq? "" 1)', 'wrong type'), ('(set-car! 7 2)', 'wrong type'),
@@ -281,6 +340,45 @@ def check_blade(vm, temp):
             raise AssertionError((path, result))
 
 
+def walk_fixture(temp):
+    # 499 steps x ten canonical S1 lines, a seven-line main and the
+    # module/export/import lines. Thousands of distinct numbered names
+    # stress symbol collisions. Independently checksum every atom in Python.
+    lines = ['(module Scale', '  (export main)', '  (import)']
+    for i in range(499):
+        op = f'step{i-1}' if i else '+'
+        lines.extend(f'''  (fn step{i} (params (x{i} u64) (y{i} u64)) u64
+    (uses)
+    (bounds (stack 65536) (heap 0) (steps 8192))
+    (body
+      (let a{i} ({op} x{i} y{i}))
+      (let b{i} (^ a{i} {i}))
+      (let c{i} (+ b{i} x{i}))
+      (let d{i} (* c{i} 9))
+      (let e{i} (^ d{i} y{i}))
+      (return e{i})))'''.splitlines())
+    lines.extend('''  (fn main (params) u64
+    (uses)
+    (bounds (stack 65536) (heap 0) (steps 8192))
+    (body
+      (let x (step498 1 2))
+      (let y (& x 255))
+      (return y)))'''.splitlines())
+    text = '\n'.join(lines) + ')\n'
+    assert len(text.splitlines()) == 5000
+    atoms = re.findall(r'[^()\s]+', text)
+    expected = sum(int(t) if t.isdecimal() else 1 for t in atoms)
+    blade, script = temp/'scale.blade', temp/'walk.lisp'
+    blade.write_text(text)
+    script.write_text('''
+        (define walk (lambda (x)
+          (if (pair? x) (+ (walk (car x)) (walk (cdr x)))
+            (if (null? x) 0 (if (number? x) x 1)))))
+        (print (walk (read (read-file (argv 1)))))
+    ''')
+    return (script, blade), f'{expected}\n'.encode()
+
+
 def bench(vm, temp):
     fib = FIXTURES / 'fib.lisp'
     times = []
@@ -291,6 +389,14 @@ def bench(vm, temp):
         if result.stdout != b'317811\n':
             raise AssertionError(result.stdout)
     print(f'fib28_ms={median(times)/1e6:.6f}')
+    args, expected = walk_fixture(temp)
+    times = []
+    for _ in range(11):
+        start = perf_counter_ns()
+        result = run(vm, *args)
+        times.append(perf_counter_ns() - start)
+        assert result.stdout == expected, (result.stdout, expected)
+    print(f'read_5kloc_blade_ms={median(times)/1e6:.6f}')
     # Linux wait4 can inherit the pre-exec Python high-water mark. The VM
     # never unmaps: sample its own resident pages at the end of each run.
     resident = []
@@ -310,6 +416,7 @@ def test(temp):
         times.append(perf_counter_ns() - start)
     print(f'bootstrap_hex0_asm0_lisp0_ms={median(times)/1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
+    assert vm.stat().st_size <= 10240
     asm = SOURCE.read_bytes()
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
