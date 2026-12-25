@@ -125,7 +125,7 @@ def operand_cases(tmp, compiler):
         sizes.append(len(elf(out)))
         run(out)
     assert sizes[1] < sizes[0]
-    for expr in ('(/ (argc) 0)', '(>> (argc) 64)'):
+    for expr in ('(/ 8 (- (argc) 1))', '(>> 1 (+ 63 (argc)))'):
         source.write_text(demo(expr))
         run(compiler, '--mode=release', source, '-o', out)
         run(out, expected=255)
