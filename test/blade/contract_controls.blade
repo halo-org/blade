@@ -1,0 +1,77 @@
+(module ContractControls
+  (export main)
+  (import NativeTest ContractSource ContractBudgets ContractStack)
+
+  (meta faults
+    "Change an already parsed claim or a copy of the stage-0 image, never both. A missed rejection returns success so the shell fails. Mutated images are never executed.")
+
+  (fn overclaim (params (ds (mut-slice Decl)) (heap-fault bool)) unit
+    (uses linux (write ds))
+    (bounds (stack 1048576) (heap 0) (steps 4611686018427387904))
+
+    (body
+      (for i 0 (len ds)
+        (body
+          (let d (ref (at ds i)))
+          (when (and (same (field d owner) "Main") (same (field d name) "main"))
+            (body
+              (if heap-fault
+                (body
+                  (set! (field d heap-limit) (+ (field d heap-limit) 4096)))
+                (body
+                  (set! (field d step-limit) (+ (field d step-limit) 1))))
+              (call resources ds)
+              (return unit)))))
+      (call need false "missing Main.main")
+      (return unit)))
+
+  (meta first
+    "Last module Probe emits its sole function first, at 149. Change sub rsp,0 to sub rsp,8. Or replace its three-byte load before leave with jne +1; push rax (unequal join) or jne -1; push rax (target inside displacement).")
+
+  (fn corrupt (params (image (mut-slice u8)) (fault (slice u8))) unit
+    (uses linux (write image) (read fault))
+    (bounds (stack 2048) (heap 0) (steps 8388608))
+
+    (body
+      (call need (and (> (len image) 171) (== (at image 149) 0x55)) "probe prologue")
+      (when (same fault "frame")
+        (body
+          (call need (and (== (at image 155) 0xec) (== (at image 156) 0)) "probe frame")
+          (put image 156 8)
+          (return unit)))
+      (call need
+        (and
+          (and (== (at image 167) 0x48) (== (at image 168) 0x8b))
+          (and (== (at image 169) 0) (== (at image 170) 0xc9))) "probe load")
+      (put image 167 0x75)
+      (if (same fault "join")
+        (body
+          (put image 168 1))
+        (body
+          (call need (same fault "unaligned") "unknown fault")
+          (put image 168 0xff)))
+      (put image 169 0x50)
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 2097152) (heap 3221225472) (steps 8070450532247928832))
+
+    (body
+      (let table (view-as Decl (mmap 106496)))
+      (let n (collect table 3))
+      (let ds (window table 0 n))
+      (let fault (argv 1))
+      (let heap-fault (same fault "heap"))
+      (when (or heap-fault (same fault "steps"))
+        (body
+          (call overclaim ds heap-fault)
+          (return 0)))
+      (let data (load (argv 2) 4194304))
+      (let image (mmap (len data)))
+      (for i 0 (len data)
+        (body
+          (put image i (at data i))))
+      (call corrupt image fault)
+      (call stacks ds image false)
+      (return 0))))
