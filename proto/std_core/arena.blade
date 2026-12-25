@@ -1,0 +1,86 @@
+(module Arena
+  (export Pool create remaining alloc destroy)
+  (import Linux)
+  (const ENOMEM u64 12)
+  (struct Pool (layout 24 8)
+    (base u64 0)
+    (capacity u64 8)
+    (used u64 16))
+  (fn create (params (pool (ref Pool)) (capacity u64)) Linux.SysResult
+    (uses (write pool) (syscall sys_mmap))
+    (bounds (stack 192) (heap 0) (steps 128))
+    (spec
+      (requires (== (field pool capacity) 0))
+      (ensures
+        (or (is_ok result) (== pool (old pool)))
+        (or (is_err result) (and (valid_pool pool) (== (remaining pool) capacity)))))
+    (proof
+      (by Linux.mmap)
+      (by initialized_empty_pool))
+    (body
+      (let page (Linux.mmap capacity))
+      (when (is_err page)
+        (body
+          (return page)))
+      (set! (field pool base) (payload page))
+      (set! (field pool capacity) capacity)
+      (set! (field pool used) 0)
+      (return page)))
+  (fn remaining (params (pool (ref Pool))) u64
+    (uses (read pool))
+    (bounds (stack 16) (heap 0) (steps 8))
+    (spec
+      (requires (<= (field pool used) (field pool capacity)))
+      (ensures (== result (- (field pool capacity) (field pool used)))))
+    (proof
+      (by sub_no_underflow))
+    (body
+      (return (- (field pool capacity) (field pool used)))))
+  (fn alloc (params (pool (ref Pool)) (count u64)) Linux.SysResult
+    (uses (write pool))
+    (bounds (stack 80) (heap 0) (steps 64))
+    (spec
+      (requires (valid_pool pool) (> count 0))
+      (ensures
+        (valid_pool pool)
+        (== (is_ok result) (<= count (remaining (old pool))))
+        (or
+          (is_err result)
+          (and
+            (== (payload result) (+ (field (old pool) base) (field (old pool) used)))
+            (== (remaining pool) (- (remaining (old pool)) count))))
+        (or (is_ok result) (and (== result (Linux.Err ENOMEM)) (== pool (old pool))))))
+    (proof
+      (by remaining)
+      (by bounded_offset)
+      (by disjoint_bump_range))
+    (body
+      (when (> count (remaining pool))
+        (body
+          (return (Linux.Err ENOMEM))))
+      (let address (+ (field pool base) (field pool used)))
+      (set! (field pool used) (+ (field pool used) count))
+      (return (Linux.Ok address))))
+  (fn destroy (params (pool (ref Pool))) Linux.SysResult
+    (uses (write pool) (syscall sys_munmap))
+    (bounds (stack 128) (heap 0) (steps 128))
+    (spec
+      (requires
+        (valid_pool pool)
+        (exclusive_mapping (field pool base) (field pool capacity)))
+      (ensures
+        (or (is_ok result) (== pool (old pool)))
+        (or
+          (is_err result)
+          (and (== (field pool capacity) 0) (== (field pool used) 0)))))
+    (proof
+      (by Linux.munmap)
+      (by clear_after_success))
+    (body
+      (let released (Linux.munmap (field pool base) (field pool capacity)))
+      (when (is_ok released)
+        (body
+          (set! (field pool base) 0)
+          (set! (field pool capacity) 0)
+          (set! (field pool used) 0)))
+      (return released))))
