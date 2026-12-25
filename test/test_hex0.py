@@ -1,7 +1,10 @@
 """Build the buffered seed, run native checks, and time dense hex input."""
 
 from pathlib import Path
+import resource
+import signal
 from statistics import median
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +18,18 @@ BLOCK = 16384
 def bootstrap():
     lines = SOURCE.read_text("ascii").splitlines()
     return bytes.fromhex(" ".join(line.partition("#")[0] for line in lines))
+
+
+def check_headers(image):
+    # Keep code outside the standard headers even when minimizing the seed.
+    base = 0x400000
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", image)
+    ident = b"ELF" + bytes(9)
+    if header != (ident, 2, 62, 1, base + 120, 64, 0, 0, 64, 56, 1, 0, 0, 0):
+        raise AssertionError(header)
+    segment = struct.unpack_from("<IIQQQQQQ", image, 64)
+    if segment != (1, 5, 0, base, base, len(image), len(image), 4096):
+        raise AssertionError(segment)
 
 
 def check_annotations(image):
@@ -86,6 +101,20 @@ def verify(exe):
         if subprocess.run([exe], input=b"ff", stdout=full, timeout=5).returncode != 1:
             raise AssertionError("ignored write error")
 
+    # The kernel clips the first write, then returns EFBIG on the retry.
+    def clip_write():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (129, 129))
+
+    path = exe.with_suffix(".partial")
+    data = bytes(range(256))
+    with path.open("wb") as out:
+        p = subprocess.run(
+            [exe], input=data.hex().encode(), stdout=out, preexec_fn=clip_write, timeout=5
+        )
+    if p.returncode != 1 or path.read_bytes() != data[:129]:
+        raise AssertionError("lost prefix or failed to retry short write")
+
 
 def benchmark(exe):
     expected = bytes(range(256)) * 512
@@ -114,6 +143,7 @@ if __name__ == "__main__":
             exe = Path(tmp) / "hex0"
             exe.write_bytes(bootstrap())
             exe.chmod(0o700)
+            check_headers(exe.read_bytes())
             check_annotations(exe.read_bytes())
             verify(exe)
             benchmark(exe)
