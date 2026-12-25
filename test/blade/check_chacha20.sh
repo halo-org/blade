@@ -27,7 +27,8 @@ cmp "$boot/blade1" "$boot/blade2"
 cmp "$boot/blade_rel" "$boot/blade_rel2"
 lib=src/std/chacha20.blade
 test=test/blade/std_chacha20.blade
-for file in "$lib" "$test"; do
+entry=test/blade/ct_verify_chacha20.blade
+for file in "$lib" "$test" "$entry"; do
     "$boot/blade_rel" fmt "$file" >"$d/fmt"
     cmp "$file" "$d/fmt"
 done
@@ -37,13 +38,19 @@ done
 "$boot/blade1" audit "$lib" "$test" >"$d/dev.audit"
 cmp "$d/dev.audit" "$d/rel.audit"
 
-# Report the native verifier separately. A matching event trace is not
-# a certificate. Refusal (8) is informative; any other error is fatal.
-audit() {
-    rc=0
-    "$boot/blade_rel" verify "$2" || rc=$?
-    case $rc in 0|8) ;; *) exit "$rc";; esac
-    printf "chacha20_%s_verify_exit=%d\n" "$1" "$rc"
+# Only CT callers can establish public arguments across a native call.
+# The RFC runner makes calls from ordinary test code. The closed entry
+# calls all six APIs with public positions and initial counters.
+verify() {
+    for verifier in "$boot/blade1" "$boot/blade_rel"; do
+        rc=0
+        "$verifier" verify "$2" || rc=$?
+        if [ "$rc" != "$1" ]; then
+            echo "$verifier verify $2: expected $1, got $rc" >&2
+            exit 1
+        fi
+    done
+    printf 'chacha20_%s_verify_exit=%d\n' "$3" "$rc"
 }
 
 if [ "$trace_only" -eq 0 ]; then
@@ -51,16 +58,17 @@ if [ "$trace_only" -eq 0 ]; then
         case $mode in dev) cc=$boot/blade1 ;; release) cc=$boot/blade_rel ;; esac
         "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
         "$d/$mode"
-        audit "$mode" "$d/$mode"
+        verify 8 "$d/$mode" "${mode}_rfc"
         printf '%s rfc8439_vectors=6 edge_lengths=130 tamper_bits=1136\n' "$mode"
-        # BLADETV1 has no public annotations. Prove the entire unmodified
-        # module with real calls supplying public indices and counter.
-        "$cc" --mode="$mode" --nonfunc "$lib" test/blade/ct_verify_chacha20.blade -o "$d/proof"
-        "$boot/blade1" verify "$d/proof"
-        "$boot/blade_rel" verify "$d/proof"
+
+        "$cc" --mode="$mode" --nonfunc "$lib" "$entry" -o "$d/proof"
+        verify 0 "$d/proof" "$mode"
         "$d/proof"
         printf '%s chacha20_ct_verifiers=2\n' "$mode"
     done
+    "$boot/blade_rel" build --nonfunc "$lib" "$entry" -o "$d/audited"
+    verify 0 "$d/audited" audited
+    "$d/audited"
 fi
 
 # --ct-trace compares native trace mode's predicate and memory-index events,
