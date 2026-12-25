@@ -57,13 +57,14 @@ for n in 1 3 55 56 63 64 65 112 128; do
     previous=$d/left.$n
 done
 
-# The standalone HMAC harness has no I/O module, test macro or host oracle.
+# Both vector suites run in Blade without any host crypto implementation.
 set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade
-for src in "$@" test/blade/std_hmac.blade; do
+hkdf=src/std/hkdf.blade
+for src in "$@" "$hkdf" test/blade/std_hmac.blade test/blade/std_hkdf.blade; do
     build/blade_rel fmt "$src" >"$d/fmt"
     cmp "$src" "$d/fmt"
 done
-build/blade_rel audit "$@" >"$d/contracts"
+build/blade_rel audit "$@" "$hkdf" >"$d/contracts"
 while IFS= read -r line; do
     case $line in
         '(fn '*'(meta ct true)'*) ;;
@@ -74,41 +75,66 @@ while IFS= read -r line; do
 done <"$d/contracts"
 for mode in dev release trace; do
     build/blade_rel --mode="$mode" --nonfunc "$@" test/blade/std_hmac.blade -o "$d/hmac.$mode"
-    if [ "$mode" != trace ]; then "$d/hmac.$mode"; fi
+    build/blade_rel --mode="$mode" --nonfunc "$@" "$hkdf" test/blade/std_hkdf.blade -o "$d/hkdf.$mode"
+    if [ "$mode" != trace ]; then
+        "$d/hmac.$mode"
+        "$d/hkdf.$mode"
+    fi
 done
+
+trace_base() {
+    "$@" 2>"$d/base"
+    bytes=$(wc -c <"$d/base")
+    [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
+}
+
+trace_match() {
+    "$@" 2>"$d/other"
+    cmp "$d/base" "$d/other"
+    pairs=$((pairs + 1))
+}
 
 # Change only one secret at a time: key contents, message contents, then
 # the first byte of both tags. Verify equal nonempty traces in each pair.
-hmac_pairs=0
+pairs=0
 for n in 1 20 55 56 63 64 65 131; do
     a=$(repeat "$n" a)
     b=$(repeat "$n" b)
-    "$d/hmac.trace" "$a" "$a" 0 2>"$d/base"
-    bytes=$(wc -c <"$d/base")
-    [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
-    for vary in key message tag; do
-        case $vary in
-            key)     set -- "$b" "$a" 0 ;;
-            message) set -- "$a" "$b" 0 ;;
-            tag)     set -- "$a" "$a" 1 ;;
-        esac
-        "$d/hmac.trace" "$@" 2>"$d/other"
-        cmp "$d/base" "$d/other"
-        hmac_pairs=$((hmac_pairs + 1))
-    done
+    trace_base  "$d/hmac.trace" "$a" "$a" 0
+    trace_match "$d/hmac.trace" "$b" "$a" 0
+    trace_match "$d/hmac.trace" "$a" "$b" 0
+    trace_match "$d/hmac.trace" "$a" "$a" 1
 done
+hmac_pairs=$pairs
+
+# Vary salt, input key material and context independently. Changing only
+# the requested output length across a block boundary must change the trace.
+pairs=0
+for n in 1 32 33 65; do
+    a=$(repeat "$n" a)
+    b=$(repeat "$n" b)
+    trace_base  "$d/hkdf.trace" "$a" "$a" "$a" "$a"
+    trace_match "$d/hkdf.trace" "$b" "$a" "$a" "$a"
+    trace_match "$d/hkdf.trace" "$a" "$b" "$a" "$a"
+    trace_match "$d/hkdf.trace" "$a" "$a" "$b" "$a"
+    if [ "$n" = 65 ]; then
+        "$d/hkdf.trace" "$a" "$a" "$a" "$(repeat 64 a)" 2>"$d/other"
+        expect 1 cmp -s "$d/base" "$d/other"
+    fi
+done
+hkdf_pairs=$pairs
 
 # Verify every unmodified library image. Do not remove CT metadata or
 # count refusals as positive proofs. --require-ct makes refusal fatal.
-printf '%s\n' '(module Entry (export main) (import) (fn main (params) u64
-  (bounds (stack 64) (steps 16)) (body (return 0))))' >"$d/entry.blade"
 certified=0
-for lib in ct sha256 hmac; do
+for lib in ct sha256 hmac hkdf; do
     case $lib in
-        hmac) set -- src/std/hmac.blade src/std/ct.blade src/std/sha256.blade ;;
+        hmac|hkdf)
+            set -- src/std/hmac.blade src/std/ct.blade src/std/sha256.blade
+            if [ "$lib" = hkdf ]; then set -- "$@" "$hkdf"; fi ;;
         *) set -- "src/std/$lib.blade" ;;
     esac
-    build/blade_rel --mode=dev "$@" "$d/entry.blade" -o "$d/$lib.full"
+    build/blade_rel --mode=dev --nonfunc "$@" test/blade/ct_verify_entry.blade -o "$d/$lib.full"
     status=0
     build/blade_rel verify "$d/$lib.full" || status=$?
     case $status in
@@ -147,9 +173,10 @@ scalar ct ct_select_u64 '(ct_select_u64 1 19 23)' 19
 scalar sha256 sha-choose '(sha-choose 15 85 170)' 165
 scalar hmac outer-byte '(outer-byte 54)' 92
 printf 'hmac_rfc4231=7 hmac_extra_vectors=3 hmac_tag_mutations=432 hmac_trace_pairs=%d\n' "$hmac_pairs"
+printf 'hkdf_rfc5869=3 hkdf_prk_mutations=96 hkdf_rejected_lengths=11 hkdf_prefixes=66 hkdf_trace_pairs=%d\n' "$hkdf_pairs"
 printf 'native_ct_scalar_verified=3 native_ct_full_verified=%d native_ct_full_refused=%d\n' \
-    "$certified" "$((3 - certified))"
-if [ "$require_ct" = 1 ] && [ "$certified" != 3 ]; then exit 8; fi
+    "$certified" "$((4 - certified))"
+if [ "$require_ct" = 1 ] && [ "$certified" != 4 ]; then exit 8; fi
 
 # A missing syscall axiom or an ill-typed variant must fail at compile time;
 # valid operations with out-of-range operands must hit a runtime guard.
@@ -179,4 +206,4 @@ control run 255 '(be32 "abcd" 1)'
 control run 255 '(ror32 1 32)'
 # A declared helper takes precedence over the built-in with the same name.
 control run 17 '(not32 17)'
-printf 'native_std_modules=7 sha_vectors=4 slab_cycles=16 ring_states=4160 permutations=720 trace_pairs=9 negative_controls=6\n'
+printf 'native_std_modules=8 sha_vectors=4 slab_cycles=16 ring_states=4160 permutations=720 trace_pairs=9 negative_controls=6\n'

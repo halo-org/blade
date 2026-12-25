@@ -102,6 +102,23 @@ for mode in dev release; do
     case=hmac
     compile --nonfunc "$std/hmac.blade" "$std/ct.blade" "$std/sha256.blade"
     check 0
+    case=hkdf
+    set -- "$std/ct.blade" "$std/sha256.blade" "$std/hmac.blade" "$std/hkdf.blade"
+    hkdf_entry=test/blade/ct_verify_hkdf.blade
+    "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$hkdf_entry" -o "$tmp/image"
+    check 0
+    "$tmp/image"
+    # The outputs agree, but branching on even one derived byte is forbidden.
+    case=hkdf-secret
+    while IFS= read -r line; do
+        case $line in
+            *'(return 0)'*) printf '%s\n' '      (assert (== (at split 0) (at together 0)))' ;;
+        esac
+        printf '%s\n' "$line"
+    done <"$hkdf_entry" >"$tmp/secret.blade"
+    "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$tmp/secret.blade" -o "$tmp/image"
+    check 8
+    "$tmp/image"
     # The erased counter on an uncalled chacha20-xor cannot be certified.
     case=unconstrained-counter
     compile "$std/chacha20.blade"
@@ -112,4 +129,4 @@ for mode in dev release; do
     check 0
     summary_controls
 done
-printf 'ct_verified_images=%d ct_rejected_images=%d crypto_modules=4\n' "$verified" "$rejected"
+printf 'ct_verified_images=%d ct_rejected_images=%d crypto_modules=5\n' "$verified" "$rejected"

@@ -1,0 +1,155 @@
+(module StdHkdf
+  (export main)
+  (import Hkdf Ct Sha256)
+
+  (meta vectors
+    "RFC 5869 Appendix A.1 through A.3 are the SHA-256 cases. Compare all PRK and OKM bytes in publication order. A modified PRK is a valid input but must not reproduce the published output in these cases.")
+
+  (fn check-hex (params (data (slice u8)) (hex (slice u8))) unit
+    (uses (read data hex))
+    (bounds (stack 256) (steps 10000))
+
+    (body
+      (assert (== (len hex) (* 2 (len data))))
+      (assert (<= (len data) 82))
+      (let digits "0123456789abcdef")
+      (for i 0 82
+        (body
+          (when (== i (len data))
+            (body
+              (return unit)))
+          (let x (at data i))
+          (assert (== (at hex (* i 2)) (at digits (>> x 4))))
+          (assert (== (at hex (+ (* i 2) 1)) (at digits (& x 15))))))
+
+      (return unit)))
+
+  (fn vector
+    (params
+      (salt (slice u8))
+      (ikm (slice u8))
+      (info (slice u8))
+      (prk-hex (slice u8))
+      (okm-hex (slice u8))) unit
+    (uses (read salt ikm info prk-hex okm-hex))
+    (bounds (stack 4096) (steps 400000000000))
+
+    (body
+      (var prk (array u8 32))
+      (var first (array u8 82))
+      (var second (array u8 82))
+      (let n (/ (len okm-hex) 2))
+      (let expanded (window first 0 n))
+      (let combined (window second 0 n))
+      (assert (hkdf-extract salt ikm prk))
+      (call check-hex prk prk-hex)
+      (assert (hkdf-expand prk info expanded))
+      (call check-hex expanded okm-hex)
+      (assert (hkdf-sha256 salt ikm info combined))
+      (assert (== (ct_eq_bytes combined expanded) 1))
+      (for i 0 32
+        (body
+          (let saved (at prk i))
+          (put prk i (^ saved 1))
+          (assert (hkdf-expand prk info expanded))
+          (assert (== (ct_eq_bytes combined expanded) 0))
+          (put prk i saved)))
+
+      (return unit)))
+
+  (fn vectors (params) unit
+    (bounds (stack 8192) (steps 1500000000000))
+
+    (body
+      (var short (array u8 22))
+      (var salt (array u8 80))
+      (var ikm (array u8 80))
+      (var info (array u8 80))
+      (for i 0 22
+        (body
+          (put short i 11)))
+
+      (for i 0 80
+        (body
+          (put salt i (+ 96 i))
+          (put ikm i i)
+          (put info i (+ 176 i))))
+
+      (call vector
+        (window ikm 0 13) short
+        (window info 64 10)
+        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+      (call vector salt ikm info
+        "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
+        "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87")
+      (call vector "" short ""
+        "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
+        "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8")
+      (return unit)))
+
+  (meta boundaries
+    "Initialize outputs with known answers before rejecting invalid lengths. The digest of all 255 blocks checks the maximum case with zero salt, IKM and context. Shorter outputs must match its prefixes and leave the next byte untouched.")
+
+  (fn limits (params) unit
+    (bounds (stack 81920) (steps 1000000000000))
+
+    (body
+      (var words (array u16 32769))
+      (let zero (window (view-as u8 words) 0 65537))
+      (var prk (array u8 32))
+      (var out (array u8 8161))
+      (var short (array u8 66))
+      (let key (window zero 0 65536))
+      (let info (window zero 0 1024))
+      (let long-info (window zero 0 1025))
+      (let full (window out 0 8160))
+      (assert (hkdf-expand key "" prk))
+      (assert (not (hkdf-extract zero "" prk)))
+      (assert (not (hkdf-extract "" zero prk)))
+      (call check-hex prk
+        "47142d8dfe7e07ba2e2542b40023f994fc7d7f6afab471ceae30fe6002973b53")
+      (put out 8160 165)
+      (assert (hkdf-sha256 key key info full))
+      (assert (not (hkdf-expand "" "" full)))
+      (assert (not (hkdf-expand (window prk 0 31) "" full)))
+      (assert (not (hkdf-expand zero "" full)))
+      (assert (not (hkdf-expand prk long-info full)))
+      (assert (not (hkdf-expand prk "" out)))
+      (assert (not (hkdf-sha256 zero "" "" full)))
+      (assert (not (hkdf-sha256 "" zero "" full)))
+      (assert (not (hkdf-sha256 "" "" long-info full)))
+      (assert (not (hkdf-sha256 "" "" "" out)))
+      (assert (== (at out 8160) 165))
+      (call digest full prk)
+      (call check-hex prk
+        "d3c089026d2d0560170ec5fef121fa59fbf6ceda6eecd6819caa838cbf597810")
+      (assert (hkdf-extract key key prk))
+      (for n 0 66
+        (body
+          (let prefix (window short 0 n))
+          (put short n 165)
+          (assert (hkdf-expand prk info prefix))
+          (assert (== (at short n) 165))
+          (assert (== (ct_eq_bytes prefix (window out 0 n)) 1))))
+
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 98304) (steps 3000000000000))
+    (spec
+      (requires (linux-process))
+      (ensures (== result 0)))
+
+    (body
+      (if (== (argc) 5)
+        (body
+          (var out (array u8 128))
+          (assert
+            (hkdf-sha256 (argv 1) (argv 2) (argv 3) (window out 0 (len (argv 4))))))
+        (body
+          (assert (== (argc) 1))
+          (call vectors)
+          (call limits)))
+      (return 0))))

@@ -1,0 +1,111 @@
+(module Hkdf
+  (export hkdf-extract hkdf-expand hkdf-sha256)
+  (import Hmac Sha256 Ct)
+
+  (meta domain
+    "RFC 5869 with HMAC-SHA256. Only lengths are public. Empty salt and 32 zero bytes produce the same HMAC key block. Use extract before expand unless the input is already a pseudorandom key.")
+
+  (fn hkdf-extract (params (salt (slice u8)) (ikm (slice u8)) (prk (array u8 32))) bool
+    (meta ct true)
+    (uses (read salt ikm) (write prk))
+    (bounds (stack 1560) (steps 37087845))
+    (spec
+      (requires (public-lengths salt ikm) (disjoint prk salt ikm))
+      (ensures
+        (== result (and (<= (len salt) 65536) (<= (len ikm) 65536)))
+        (select result (== prk (hmac.sha256 salt ikm)) (unchanged prk))))
+    (proof
+      (by hmac-sha256)
+      (by public_address_trace))
+
+    (body
+      (when (or (> (len salt) 65536) (> (len ikm) 65536))
+        (body
+          (return false)))
+      (call hmac-sha256 salt ikm prk)
+      (return true)))
+
+  (meta expansion
+    "The output length selects up to 255 blocks of 32 bytes. One buffer holds the previous block, up to 1024 bytes of context and a one-byte counter. Skip the first 32 bytes for T(1).")
+
+  (fn hkdf-expand (params (prk (slice u8)) (info (slice u8)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read prk info) (write out))
+    (bounds (stack 2744) (steps 9457685471))
+    (spec
+      (requires (public-lengths prk info out) (disjoint out prk info))
+      (ensures
+        (== result
+          (and
+            (and (>= (len prk) 32) (<= (len prk) 65536))
+            (and (<= (len info) 1024) (<= (len out) 8160))))
+        (select result (== out (hkdf.expand prk info (len out))) (unchanged out))))
+    (proof
+      (by hmac-sha256)
+      (by block_induction)
+      (by public_address_trace))
+
+    (body
+      (when (or (< (len prk) 32) (> (len prk) 65536))
+        (body
+          (return false)))
+      (when (or (> (len info) 1024) (> (len out) 8160))
+        (body
+          (return false)))
+      (var message (array u8 1057))
+      (var block (array u8 32))
+      (for i 0 1024
+        (invariant (<= i 1024))
+        (body
+          (when (< i (len info))
+            (body
+              (put message (+ 32 i) (at info i))))))
+
+      (let counter (+ 32 (len info)))
+      (var start u64 32)
+      (for i 0 255
+        (invariant (hkdf.prefix prk info out i))
+        (body
+          (let offset (* i 32))
+          (when (>= offset (len out))
+            (body
+              (return true)))
+          (put message counter (+ i 1))
+          (call hmac-sha256 prk (window message start (- (+ counter 1) start)) block)
+          (for j 0 32
+            (invariant (<= j 32))
+            (body
+              (put message j (at block j))
+              (when (< (+ offset j) (len out))
+                (body
+                  (put out (+ offset j) (at block j))))))
+
+          (set! start 0)))
+
+      (return true)))
+
+  (fn hkdf-sha256
+    (params (salt (slice u8)) (ikm (slice u8)) (info (slice u8)) (out (mut-slice u8)))
+    bool
+    (meta ct true)
+    (uses (read salt ikm info) (write out))
+    (bounds (stack 2832) (steps 9494773336))
+    (spec
+      (requires (public-lengths salt ikm info out) (disjoint out salt ikm info))
+      (ensures
+        (== result
+          (and
+            (and (<= (len salt) 65536) (<= (len ikm) 65536))
+            (and (<= (len info) 1024) (<= (len out) 8160))))
+        (select result (== out (hkdf.sha256 salt ikm info (len out))) (unchanged out))))
+    (proof
+      (by hkdf-extract)
+      (by hkdf-expand)
+      (by public_address_trace))
+
+    (body
+      (var prk (array u8 32))
+      (when (not (hkdf-extract salt ikm prk))
+        (body
+          (return false)))
+      (return (hkdf-expand prk info out)))))
