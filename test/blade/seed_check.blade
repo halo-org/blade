@@ -1,0 +1,190 @@
+(module SeedCheck
+  (export main)
+  (import)
+  (meta modes
+    "h/a/b: emit seed inputs. H/A/B: independently emit the expected binary outputs.")
+  (struct Output (layout 32 8)
+    (data (mut-slice u8) 0)
+    (used u64 16)
+    (binary bool 24))
+  (fn byte (params (o (ref Output)) (x u64)) unit
+    (uses (write o))
+    (bounds (stack 64) (heap 0) (steps 32))
+    (body
+      (put (field o data) (field o used) (u8 x))
+      (set! (field o used) (+ (field o used) 1))
+      (return unit)))
+  (fn text (params (o (ref Output)) (s (slice u8))) unit
+    (uses (write o) (read s))
+    (bounds (stack 256) (heap 0) (steps 65536))
+    (body
+      (for i 0 (len s)
+        (body
+          (call byte o (at s i))))
+      (return unit)))
+  (meta hex-test
+    "Carry a high nibble over two 16KiB reads and a # comment, then a ; comment."
+    "Exercise every byte in each case, separating nibbles by all six whitespace bytes.")
+  (fn hex-test (params (o (ref Output))) unit
+    (uses (write o))
+    (bounds (stack 512) (heap 0) (steps 16777216))
+    (body
+      (if (field o binary)
+        (body
+          (call byte o 0xda)
+          (for i 0 512
+            (body
+              (call byte o (& i 255)))))
+        (body
+          (for i 0 16383
+            (body
+              (call byte o 32)))
+          (call text o "D#")
+          (for i 0 16384
+            (body
+              (call byte o 48)))
+          (call byte o 13)
+          (call text o ";ignored deadbeef\na")
+          (let digits "0123456789abcdef0123456789ABCDEF")
+          (for i 0 512
+            (body
+              (call byte o (at digits (>> i 4)))
+              (call byte o (+ 9 (% i 5)))
+              (call byte o (at digits (| (& i 15) (>> (& i 256) 4))))))
+          (call text o "# EOF without newline")))
+      (return unit)))
+  (fn nibble (params (x u8)) u64
+    (uses linux)
+    (bounds (stack 64) (heap 0) (steps 64))
+    (body
+      (when (and (>= x 48) (<= x 57))
+        (body
+          (return (- x 48))))
+      (when (and (>= x 97) (<= x 102))
+        (body
+          (return (- x 87))))
+      (call exit-group 3)
+      (return 0)))
+  (fn row (params (o (ref Output)) (source (slice u8)) (code (slice u8))) unit
+    (uses linux (write o) (read source code))
+    (bounds (stack 512) (heap 0) (steps 131072))
+    (body
+      (when (not (field o binary))
+        (body
+          (call text o source)
+          (call byte o 10)
+          (return unit)))
+      (when (!= (% (len code) 2) 0)
+        (body
+          (call exit-group 3)))
+      (for i 0 (/ (len code) 2)
+        (body
+          (let hi (nibble (at code (* 2 i))))
+          (let lo (nibble (at code (+ (* 2 i) 1))))
+          (call byte o (| (<< hi 4) lo))))
+      (return unit)))
+  (meta asm-test
+    "First executable, 39 mnemonics + db/dd/dq. Compute 42 with signed arithmetic;"
+    "round trip via disp32/disp8, add a RIP-relative byte and count a backwards loop."
+    "Compare argc to 2: less/equal/greater add 48/46/43 to 50 via untaken branches.")
+  (fn asm-test (params (o (ref Output))) unit
+    (uses linux (write o))
+    (bounds (stack 2048) (heap 0) (steps 16777216))
+    (body
+      (call row o "mov r11,[rsp]" "4c8b5c2400")
+      (call row o "mov rax,-126 cqo mov r8,-3" "48c7c082ffffff489949c7c0fdffffff")
+      (call row o "idiv r8 mov r9,2 imul rax,r9" "49f7f841b902000000490fafc1")
+      (call row o "neg rax not rax inc rax dec rax" "48f7d848f7d048ffc048ffc8")
+      (call row o "shl rax,2 shr rax,1 sar rax,1" "48c1e00248c1e80148d1f8")
+      (call row o "and rax,15 or rax,40 xor rax,1" "4883e00f4883c8284883f001")
+      (call row o "push rax pop rdi sub rsp,512" "505f4881ec00020000")
+      (call row o "mov [rsp+128],rdi xor rdi,rdi" "4889bc24800000004831ff")
+      (call row o "mov r13,rsp add r13,256" "4989e54981c500010000")
+      (call row o "mov rdi,[r13-128]" "498b7d80")
+      (call row o "call load jmp begin" "e805000000e91e000000")
+      (call row o ":load lea r12,value" "4c8d250a000000")
+      (call row o "movb rcx,[r12] add rdi,rcx ret" "490fb64c24004801cfc3")
+      (call row o ":value db 5 dd 0x1234abcd dq -2" "05cdab3412feffffffffffffff")
+      (call row o ":begin mov r9,3" "41b903000000")
+      (call row o ":loop inc rdi dec r9 jne loop" "48ffc749ffc90f85f4ffffff")
+      (call row o "test rdi,rdi jne ok dec rdi :ok" "4885ff0f850300000048ffcf")
+      (call row o "mov rax,0x7fffffffffffffff" "48b8ffffffffffffff7f")
+      (call row o "add rax,1 jo flag dec rdi :flag" "4883c0010f800300000048ffcf")
+      (call row o "cmp r11,2 jo A add rdi,1 :A" "4983fb020f80040000004883c701")
+      (call row o "cmp r11,2 jb B add rdi,2 :B" "4983fb020f82040000004883c702")
+      (call row o "cmp r11,2 jae C add rdi,3 :C" "4983fb020f83040000004883c703")
+      (call row o "cmp r11,2 je D add rdi,4 :D" "4983fb020f84040000004883c704")
+      (call row o "cmp r11,2 jne E add rdi,5 :E" "4983fb020f85040000004883c705")
+      (call row o "cmp r11,2 jbe F add rdi,6 :F" "4983fb020f86040000004883c706")
+      (call row o "cmp r11,2 ja G add rdi,7 :G" "4983fb020f87040000004883c707")
+      (call row o "cmp r11,2 js H add rdi,8 :H" "4983fb020f88040000004883c708")
+      (call row o "cmp r11,2 jns I add rdi,9 :I" "4983fb020f89040000004883c709")
+      (call row o "cmp r11,2 jl J add rdi,10 :J" "4983fb020f8c040000004883c70a")
+      (call row o "cmp r11,2 jge K add rdi,11 :K" "4983fb020f8d040000004883c70b")
+      (call row o "cmp r11,2 jle L add rdi,12 :L" "4983fb020f8e040000004883c70c")
+      (call row o "cmp r11,2 jg M add rdi,13 :M" "4983fb020f8f040000004883c70d")
+      (call row o "mov rax,60 syscall" "b83c0000000f05")
+      (return unit)))
+  (fn elf (params (o (ref Output)) (small bool)) unit
+    (uses linux (write o))
+    (bounds (stack 3072) (heap 0) (steps 33554432))
+    (body
+      (when (field o binary)
+        (body
+          (call row o "" "7f454c4602010100000000000000000002003e0001000000")
+          (call row o "" "780040000000000040000000000000000000000000000000")
+          (call row o "" "000000004000380001000000000000000100000005000000")
+          (call row o "" "000000000000000000004000000000000000400000000000")
+          (call row o "" "000000000000000000000000000000000010000000000000")))
+      (if small
+        (body
+          (call row o "jmp run :twice add rdi,rdi ret" "e9040000004801ffc3")
+          (call row o ":run mov rdi,21 call twice" "bf15000000e8f2ffffff")
+          (call row o "mov rax,60 syscall" "b83c0000000f05"))
+        (body
+          (call asm-test o)))
+      (when (field o binary)
+        (body
+          (let words (view-as u64 (field o data)))
+          (put words 12 (field o used))
+          (put words 13 (field o used))))
+      (return unit)))
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 4096) (heap 65536) (steps 67108864))
+    (spec
+      (requires true)
+      (ensures (implies (== result 0) (complete-seed-vector-on-stdout))))
+    (body
+      (when (!= (argc) 2)
+        (body
+          (return 1)))
+      (let mode (argv 1))
+      (when (!= (len mode) 1)
+        (body
+          (return 1)))
+      (let k (at mode 0))
+      (let buf (mmap 65536))
+      (when (!= (len buf) 65536)
+        (body
+          (return 2)))
+      (var o Output (Output buf 0 (< k 97)))
+      (if (== (| k 32) 104)
+        (body
+          (call hex-test (ref o)))
+        (body
+          (let small (== (| k 32) 98))
+          (when (and (not small) (!= (| k 32) 97))
+            (body
+              (return 1)))
+          (call elf (ref o) small)))
+      (var done u64 0)
+      (while (< done (field o used))
+        (decreases (- (field o used) done))
+        (body
+          (let n (write 1 (window buf done (- (field o used) done))))
+          (when (<= n 0)
+            (body
+              (return 2)))
+          (set! done (+ done (u64 n)))))
+      (return 0))))
