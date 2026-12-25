@@ -127,8 +127,53 @@ def operand_cases(tmp, compiler):
     assert sizes[1] < sizes[0]
     for expr in ('(/ (argc) 0)', '(>> (argc) 64)'):
         source.write_text(demo(expr))
+        out.unlink(missing_ok=True)
+        run(compiler, '--mode=release', source, '-o', out, expected=6)
+        assert not out.exists()
+    for expr in ('(/ 8 (- (argc) 1))', '(>> 1 (+ 63 (argc)))'):
+        source.write_text(demo(expr))
         run(compiler, '--mode=release', source, '-o', out)
         run(out, expected=255)
+
+
+def multimodule_proofs(tmp, compiler):
+    cases = ROOT / 'test/multimodule'
+    lib = cases / 'checked.blade'
+    out = tmp / 'checked'
+    failures = {'requires': 'requires', 'unknown': 'requires', 'preindex': 'requires',
+                'ensures': 'ensures', 'index': 'slice index', 'write': 'slice index',
+                'divisor': 'arithmetic', 'overflow': 'arithmetic', 'shift': 'arithmetic',
+                'range': 'arithmetic',
+                'init': 'invariant entry', 'step': 'invariant step', 'rank': 'decreases'}
+    proof = [ROOT / 'src' / f'{m}.blade' for m in
+             ('arena', 'lex', 'parse', 'check', 'mir', 'vcgen', 'solver', 'kernel')]
+    for mode in ('--mode=dev', '--mode=release'):
+        run(compiler, mode, lib, cases / 'good.blade', '-o', out)
+        run(out, expected=42)
+        run(compiler, mode, *proof, cases / 'corrupt.blade', '-o', out)
+        run(out)  # Flip all 256 bits one at a time, then change the interval.
+        out.unlink()
+        for case, reason in failures.items():
+            p = subprocess.run([compiler, mode, cases / f'{case}.blade', lib, '-o', out],
+                               cwd=ROOT, capture_output=True, timeout=10)
+            assert p.returncode == 6 and not out.exists(), (case, p.returncode, p.stderr)
+            assert ('Unproved VC: ' + reason).encode() in p.stderr, (case, p.stderr)
+
+    # Corrupt the proof *after* the solver's internal replay. Only Direct's
+    # independent check can catch the change before the image is published.
+    solver = ROOT / 'src/solver.blade'
+    data = solver.read_text()
+    marker = data.index('(return 4)', data.index('(fn solve'))
+    bad = tmp / solver.name
+    bad.write_text(data[:marker] + '(when (> (field v kind) 10) (body (put cert 1 0))) '
+                   + data[marker:])
+    altered = tmp / 'bad-solver'
+    run(compiler, '--mode=dev', *(bad if p == solver else p for p in SOURCES), '-o', altered)
+    for mode in ('--mode=dev', '--mode=release'):
+        p = subprocess.run([altered, mode, lib, cases / 'good.blade', '-o', out],
+                           cwd=ROOT, capture_output=True, timeout=10)
+        assert p.returncode == 6 and b'certificate replay' in p.stderr, p.stderr
+        assert not out.exists()
 
 
 def check_replay(tmp, compiler):
@@ -203,6 +248,7 @@ def test_bootstrap(samples=1):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)
         operand_cases(tmp, root / 'blade_rel')
+        multimodule_proofs(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):

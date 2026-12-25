@@ -197,6 +197,7 @@ def native_stacks(image, declarations):
                 target = int(arg, 0)
                 if target == start and names[start] != ('Direct','expression'):
                     require(names[start] in {('Fmt','emit'), ('Direct','width'),
+                                             ('Direct','scan-block'),
                                              ('Direct','resolve-type')},
                             f'unbounded recursion at {names[start]}')
                     recursion = max(recursion, depth)
@@ -211,7 +212,8 @@ def native_stacks(image, declarations):
                     continue
             high = max(high, depth)
             pending.append((after[pc], depth))
-        # Array elements are scalar or named records; other self-recursion
+        # Array elements are scalar or named records. scan-block descends
+        # only into syntactically nested bodies; all other self-recursion
         # is bounded by the parser's 256 open lists followed by one leaf.
         count = 1 if names[start] == ('Direct','width') else 256
         return high, calls, count*recursion
