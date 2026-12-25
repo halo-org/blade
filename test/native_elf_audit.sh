@@ -1,0 +1,106 @@
+#!/bin/sh
+# Run after ./bootstrap.sh. Mutations target Core PC 153 and the audit trailer.
+set -eu
+cd "$(dirname "$0")/.."
+d=${1:-build/bootstrap}
+compiler="$d/blade_rel"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+checks=0
+expect() {
+    wanted=$1; shift
+    status=0
+    "$@" || status=$?
+    if [ "$status" -ne "$wanted" ]; then
+        echo "expected $wanted, got $status: $*" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
+}
+patch() {
+    printf '%b' "$2" | dd of="$tmp/image" bs=1 seek="$1" conv=notrunc 2>/dev/null
+    expect 8 "$compiler" verify "$tmp/image"
+}
+for host in "$d/blade1" "$compiler"; do
+    for f in blade1 blade2 blade_rel blade_rel2; do
+        expect 0 "$host" verify "$d/$f"
+    done
+done
+expect 0 "$compiler" build src/*.blade -o "$tmp/image"
+cmp "$compiler" "$tmp/image"
+cat >"$tmp/input" <<'BLADE'
+(module Probe (export main) (import)
+  (fn main (params) u64 (uses)
+    (bounds (stack 16) (heap 0) (steps 4)) (body (return 42))))
+BLADE
+expect 0 "$compiler" build "$tmp/input" -o "$tmp/positive"
+expect 42 "$tmp/positive"
+cp "$tmp/positive" "$tmp/image"
+patch "$(( $(wc -c < "$tmp/image") - 24 ))" '\001'
+cp "$tmp/positive" "$tmp/image"
+patch 164 '\110\211\304\211\300' # mov rsp,rax
+cp "$tmp/positive" "$tmp/image"
+patch 164 '\120\211\300\211\300' # unmatched push before leave
+cp "$tmp/positive" "$tmp/image"
+patch 64 '\002' # not PT_LOAD
+
+probe() {
+    cat >"$tmp/input" <<BLADE
+(module Probe (export main) (import)
+  (fn mix (params (s u64)) u64 $1 (uses)
+    (bounds (stack 1024) (heap 0) (steps 256)) (body $2))
+  (fn main (params) u64 (uses)
+    (bounds (stack $3) (heap 0) (steps 512)) (body (return (mix 37)))))
+BLADE
+}
+reject_build() {
+    expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/candidate"
+    expect 8 "$compiler" verify "$tmp/candidate"
+    expect 8 "$compiler" build "$tmp/input" -o "$tmp/bad"
+    test ! -e "$tmp/bad"
+}
+for mode in --mode=dev --mode=release; do
+    probe '(meta ct true)' '(return (^ s 7))' 2048
+    expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
+    expect 0 "$compiler" verify "$tmp/image"
+    expect 34 "$tmp/image"
+    # Load secret stack argument, then dereference it, without a branch.
+    patch 164 '\110\213\105\020\110\213\000\311\303'
+    for body in '(when (< s 3) (body (return 2))) (return 1)' '(return (/ 100 s))'; do
+        probe '(meta ct false)' "$body" 2048
+        expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
+        expect 0 "$compiler" verify "$tmp/image"
+        patch "$(( $(wc -c < "$tmp/image") - 44 ))" '\010'
+        probe '(meta ct true)' "$body" 2048
+        reject_build
+    done
+    probe '' '(return s)' 32
+    reject_build
+    probe '' '(return (mix s))' 2048
+    reject_build
+    probe '(meta stack-fuel 2)' '(return (mix s))' 2048
+    expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
+    expect 255 "$tmp/image"
+    test ! -e "$tmp/bad"
+done
+# Cross-target builds still use their own writers, not the x86 audit.
+expect 0 "$compiler" build --target=arm64 test/arm64/hello.blade -o "$tmp/arm"
+expect 0 "$compiler" build --target=wasm32 test/wasm32_native/fib.blade -o "$tmp/wasm"
+expect 8 "$compiler" verify "$tmp/arm"
+expect 8 "$compiler" verify "$tmp/wasm"
+expect 1 "$compiler" build --target=unknown "$tmp/input" -o "$tmp/bad"
+
+# Trace is raw, but cache hits must not bypass the build gate.
+probe '(meta ct true)' '(return (^ s 7))' 2048
+expect 0 "$compiler" --mode=trace "$tmp/input" -o "$tmp/traced"
+expect 34 "$tmp/traced" 2>"$tmp/log"
+test -s "$tmp/log"
+expect 0 "$compiler" build --cache "$tmp/input" -o "$tmp/plain" 2>"$tmp/log"
+expect 0 "$compiler" verify "$tmp/plain"
+expect 34 "$tmp/plain" 2>"$tmp/log"
+test ! -s "$tmp/log"
+probe '(meta ct true)' '(return (/ 100 s))' 2048
+expect 0 "$compiler" --mode=release --cache "$tmp/input" -o "$tmp/raw" 2>"$tmp/log"
+expect 8 "$compiler" build --cache "$tmp/input" -o "$tmp/plain" 2>"$tmp/log"
+expect 34 "$tmp/plain"
+printf 'native_audit_checks=%s\n' "$checks"
