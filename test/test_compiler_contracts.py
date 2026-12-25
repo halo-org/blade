@@ -255,7 +255,8 @@ def main():
     parser.add_argument('--boot', type=Path, help='also check stage-0 x86-64 stacks with boot.lisp')
     args = parser.parse_args()
     subprocess.run(['make', '-s', '-C', S1.parent, 's1'], check=True)
-    files = sorted(ROOT/'src'/f'{name}.blade' for name in MODULES)
+    files = sorted((ROOT/'src').glob('*.blade'))
+    require(set(MODULES) <= {p.stem for p in files}, 'missing compiler module')
     functions = audit(files)
     resources(functions)
     if args.boot:

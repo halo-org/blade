@@ -44,26 +44,9 @@ def interface(modules):
 
 
 def pipeline(tmp, vm, boot):
-    sources = [ROOT/'src'/f'{m}.blade' for m in ('arena','lex','parse','fmt')]
-    # Use local modules after integration; prior to that, run the actual
-    # concurrent checker and proof implementations from the named git objects.
-    stages = [
-        ('731708e2ea7a5d13e7cffecece1c6004208ed709f0fdb534e604bade2345ddea',
-         ('check','mir','vcgen')),
-        ('504eab023530ee01fe3bb34b7b2205f2924f61756f80024afa551eb84bb5949f',
-         ('kernel','solver')),
-    ]
-    for revision,names in stages:
-        for name in names:
-            path = ROOT/'src'/f'{name}.blade'
-            if not path.exists():
-                path = tmp/f'{name}.blade'
-                data = subprocess.check_output(['git','show',revision+':src/'+path.name],cwd=ROOT)
-                path.write_bytes(data)
-            sources.append(path)
-    sources.append(ROOT/'src'/'direct.blade')
+    sources = sorted((ROOT/'src').glob('*.blade'))
     compiler = tmp/'blade'
-    subprocess.run([vm,boot,*sources,*FILES,'-o',compiler],check=True,timeout=30)
+    subprocess.run([vm,boot,*sources,'-o',compiler],check=True,timeout=30)
     check_elf(compiler)
     compiler.chmod(0o700)
     cases = [('42',0,42), ('(+ 3 6)',0,9), ('missing',4,None),
@@ -112,11 +95,6 @@ def run(tmp):
     # The raw seed chain must independently produce byte-identical programs.
     vm = build(tmp)
     boot = Path(os.environ.get('BLADE_BOOT', ROOT/'boot/boot.lisp'))
-    if not boot.exists() and 'BLADE_BOOT' not in os.environ:
-        # For the parallel P1_04 branch before integration. Never download code.
-        revision = 'd6678f6dc5f7599b614706ae15d28febbbae273b1f3772150e74a3682c056071'
-        boot = tmp/'boot.lisp'
-        boot.write_bytes(subprocess.check_output(['git','show',revision+':boot/boot.lisp'],cwd=ROOT))
     pipeline(tmp, vm, boot)
     backend = tmp/'probe'
     subprocess.run([vm,boot,*probe,*FILES[:-1],'-o',backend],check=True,timeout=20)
