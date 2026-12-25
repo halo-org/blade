@@ -64,6 +64,11 @@ vector '' e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 vector abc ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 vector abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
 
+# Full input blocks and a partial final block exercise the rolling schedule.
+block=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+vector "$block" a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e
+vector "$block${block}0123456789abcdef" 1fc1b51f3c500f5d67f8c3552975f29c33a0b5ed41d91ddef45f763c11973811
+
 # App -> Mid -> Leaf in reverse topological order, plus unrelated Side.
 app=$d/app mid=$d/mid leaf=$d/leaf side=$d/side log=$d/log
 api=$mid.biface proof=$mid.bproof

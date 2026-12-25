@@ -5,35 +5,22 @@
   (meta digest
     "FIPS 180-4 SHA-256 as in std/sha256, using Core scalars and slices for bootstrap.")
 
+  (meta schedule
+    "After the first 16 words, slot i mod 16 holds W[i-16]. Read it before overwriting it with W[i]. Carry W[i-2] and W[i-1] across rounds.")
+
   (meta rotations
-    "Duplicate each u32 into both halves of a u64; the low 32 bits of its shifts are the fixed SHA-256 rotations. Narrow once after the XORs.")
+    "Multiplying a u32 by 2^32 + 1 duplicates it in a u64 without overflow. The low half of each shift is the corresponding SHA-256 rotation.")
 
   (fn compress (params (state (mut-slice u32)) (k (slice u32)) (block (slice u8))) unit
     (uses (write state) (read k block))
-    (bounds (stack 552) (steps 65536))
+    (bounds (stack 392) (steps 65536))
 
     (body
-      (var w (array u32 64))
-      (for i 0 16
-        (invariant (<= i 16))
-        (body
-          (let j (* 4 i))
-          (put w i
-            (|
-              (| (<< (u32 (at block j)) 24) (<< (u32 (at block (+ j 1))) 16))
-              (| (<< (u32 (at block (+ j 2))) 8) (u32 (at block (+ j 3))))))))
-
-      (for i 16 64
-        (invariant (<= i 64))
-        (body
-          (let x (at w (- i 15)))
-          (let y (at w (- i 2)))
-          (let xx (| (u64 x) (<< (u64 x) 32)))
-          (let yy (| (u64 y) (<< (u64 y) 32)))
-          (let s0 (u32 (^ (>> xx 7) (^ (>> xx 18) (>> x 3)))))
-          (let s1 (u32 (^ (>> yy 17) (^ (>> yy 19) (>> y 10)))))
-          (put w i (u32 (+ (+ (u64 (at w (- i 16))) s0) (+ (u64 (at w (- i 7))) s1))))))
-
+      (let repeat (u64 0x100000001))
+      (var w (array u32 16))
+      (let words (view-as u32 block))
+      (var penultimate u32 0)
+      (var last u32 0)
       (var a u32 (at state 0))
       (var b u32 (at state 1))
       (var c u32 (at state 2))
@@ -45,13 +32,31 @@
       (for i 0 64
         (invariant (<= i 64))
         (body
-          (let ee (| (u64 e) (<< (u64 e) 32)))
+          (let slot (& i 15))
+          (var next u32 0)
+          (if (< i 16)
+            (body
+              (let word (at words i))
+              (let swapped (| (<< (& word 0x00ff00ff) 8) (& (>> word 8) 0x00ff00ff)))
+              (set! next (| (<< swapped 16) (>> swapped 16))))
+            (body
+              (let x (at w (& (- i 15) 15)))
+              (let xx (* (u64 x) repeat))
+              (let yy (* (u64 penultimate) repeat))
+              (let s0 (u32 (^ (>> xx 7) (^ (>> xx 18) (>> x 3)))))
+              (let s1 (u32 (^ (>> yy 17) (^ (>> yy 19) (>> penultimate 10)))))
+              (set! next
+                (u32 (+ (+ (+ (u64 (at w slot)) (at w (& (- i 7) 15))) s0) s1)))))
+          (put w slot next)
+          (set! penultimate last)
+          (set! last next)
+          (let ee (* (u64 e) repeat))
           (let sigma1 (u32 (^ (>> ee 6) (^ (>> ee 11) (>> ee 25)))))
-          (let choose (^ g (& e (^ f g))))
-          (let t1 (+ (+ (+ (u64 h) sigma1) choose) (+ (u64 (at k i)) (at w i))))
-          (let aa (| (u64 a) (<< (u64 a) 32)))
+          (let choose (^ (& (^ f g) e) g))
+          (let t1 (+ (+ (+ (+ (u64 (at k i)) next) h) sigma1) choose))
+          (let aa (* (u64 a) repeat))
           (let sigma0 (u32 (^ (>> aa 2) (^ (>> aa 13) (>> aa 22)))))
-          (let majority (| (& a b) (& c (^ a b))))
+          (let majority (| (& (^ a b) c) (& a b)))
           (let t2 (+ (u64 sigma0) majority))
           (set! h g)
           (set! g f)
@@ -74,7 +79,7 @@
 
   (fn sha256 (params (input (slice u8)) (out (mut-slice u8))) unit
     (uses (read input) (write out))
-    (bounds (stack 1264) (steps 34359738368))
+    (bounds (stack 1104) (steps 34359738368))
     (spec
       (requires (<= (len input) 16777216) (== (len out) 32) (disjoint input out))
       (ensures (== out (sha256.digest input))))
@@ -173,11 +178,6 @@
           (put block j (at input (+ (* full 64) j)))))
 
       (put block tail 128)
-      (for j (+ tail 1) (- size 8)
-        (invariant (< j size))
-        (body
-          (put block j 0)))
-
       (for i 0 8
         (invariant (<= i 8))
         (body
@@ -187,10 +187,15 @@
       (when (== size 128)
         (body
           (call compress state k (window block 64 64))))
-      (for i 0 32
-        (invariant (<= i 32))
+      (for i 0 8
+        (invariant (<= i 8))
         (body
-          (put out i (u8 (>> (at state (/ i 4)) (* 8 (- 3 (% i 4))))))))
+          (let word (at state i))
+          (let j (* i 4))
+          (put out j (>> word 24))
+          (put out (+ j 1) (>> word 16))
+          (put out (+ j 2) (>> word 8))
+          (put out (+ j 3) word)))
 
       (return unit)))
 
@@ -257,7 +262,7 @@
 
   (fn sealed (params (buf (slice u8)) (magic (slice u8))) bool
     (uses (read buf magic))
-    (bounds (stack 1408) (steps 38654705664))
+    (bounds (stack 1248) (steps 38654705664))
 
     (body
       (when (< (len buf) (+ (len magic) 32))
@@ -407,7 +412,7 @@
       (source (slice u8))
       (root u64)) u64
     (uses (read nodes source) (write dst))
-    (bounds (stack 1464) (steps 42949672960))
+    (bounds (stack 1304) (steps 42949672960))
 
     (body
       (let end (field (at nodes root) end))
