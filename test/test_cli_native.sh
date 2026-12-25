@@ -1,8 +1,8 @@
 #!/bin/bash
 # Run after ./bootstrap.sh build. S1, if supplied, is a differential oracle only.
 set -eu
-export LC_ALL=C
-cd "$(dirname "$0")/.."
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 D=${1:-build}
 blade=$D/blade_rel
 cmp "$D/blade1" "$D/blade2"
@@ -10,6 +10,7 @@ cmp "$blade" "$D/blade_rel2"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+controls=0
 reject() {
     local status=$1 rc=0
     shift
@@ -18,6 +19,7 @@ reject() {
         printf 'expected rc=%d, no output; got rc=%d for %s\n' "$status" "$rc" "$*" >&2
         exit 1
     fi
+    controls=$((controls + 1))
 }
 
 files=(src/*.blade src/std/*.blade bench/blade/*.blade grammar/examples/*.blade)
@@ -114,3 +116,5 @@ printf '%s\n' '(module Private (export) (import) (fn helper (params) u64 (uses) 
 "$blade" audit "$c" >"$tmp/view"
 printf 'module Private\ntrust Private\n' >"$tmp/private.expected"
 cmp "$tmp/view" "$tmp/private.expected"
+# One canonical comparison per file and one status/output test per rejection.
+printf 'cli checks=%d controls=%d\n' "${#files[@]}" "$controls"

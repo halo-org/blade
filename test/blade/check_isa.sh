@@ -1,8 +1,8 @@
 #!/bin/bash
 # Generate native code with Blade, then let Linux execute the self-checking ELF.
 set -eu
-export LC_ALL=C
-cd "$(dirname "$0")/../.."
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 [[ -x build/blade_rel ]] || ./bootstrap.sh build
 d=$(mktemp -d build/isa.XXXXXXXX)
 trap 'rm -rf "$d"' EXIT
@@ -31,6 +31,10 @@ for group in {1..8}; do
         exit 1
     fi
 done
+if [[ ${1:-} == --check ]]; then
+    printf 'isa checks=%s negative_controls=8\n' "$checks"
+    exit 0
+fi
 # Include process startup, exclude compilation, generation and controls.
 runs=100
 start=$(date +%s%N)
