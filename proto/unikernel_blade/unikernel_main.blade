@@ -1,0 +1,73 @@
+(module unikernel_main
+  (export kernel_entry)
+  (import boot_axioms serial_com1 page_table)
+  (fn take_tables (params (used (mut-slice u64))) u64
+    (uses (write used))
+    (bounds (stack 64) (heap 0) (steps 1024))
+    (spec
+      (requires (== (len used) 1))
+      (ensures
+        (== result (first_free_quartet (old used) 0x100000))
+        (== used (mark_quartet (old used) result))))
+    (proof
+      (by disjoint_quartets))
+    (body
+      (let mask (at used 0))
+      (for i 0 16
+        (invariant (busy_quartets mask i))
+        (body
+          (let pages (<< 15 (* 4 i)))
+          (when (== (& mask pages) 0)
+            (body
+              (put used 0 (| mask pages))
+              (return (+ 0x100000 (* i 0x4000)))))))
+      (return 0)))
+  (fn kernel_entry
+    (params (pool (mut-slice u64)) (used (mut-slice u64)) (tx (mut-slice u8))) bool
+    (uses ring0 com1 (write pool) (write used) (write tx))
+    (bounds (stack 512) (heap 0) (steps 262144))
+    (spec
+      (requires
+        (== (len pool) 32768)
+        (== (len used) 1)
+        (== (len tx) 65)
+        (physical_slab pool 0x100000)
+        (live_code 0x10000 0x20000)
+        (live_data_stack used tx 0x20000 0x30000)
+        (bootstrap_disjoint pool used tx) ring0 paging4 phys52 nxe write_protect
+        (not pcide)
+        (not global_pages) uart16550 dlab_clear)
+      (ensures
+        (not interrupts_enabled)
+        (halt_requested)
+        (or (not result) (and (safe_identity_map cr3) (sent_ok_line)))))
+    (proof
+      (by fresh_tables)
+      (by boot_map)
+      (by checked_activation))
+    (body
+      (call cli)
+      (call uart_init)
+      (put tx 0 0)
+      (let root (take_tables used))
+      (when (== root 0)
+        (body
+          (call hlt)
+          (return false)))
+      (let start (>> (- root 0x100000) 3))
+      (let tables (window pool start 2048))
+      (call boot_map tables root)
+      (let code (translate tables root 0x10000 false false true))
+      (let stack (translate tables root 0x2ffff true false false))
+      (let self (translate tables root root true false false))
+      (when (or (!= code 0x10000) (or (!= stack 0x2ffff) (!= self root)))
+        (body
+          (call hlt)
+          (return false)))
+      (call load_cr3 root)
+      (call enqueue tx 79)
+      (call enqueue tx 75)
+      (call enqueue tx 10)
+      (let sent (drain tx))
+      (call hlt)
+      (return (== sent 3)))))

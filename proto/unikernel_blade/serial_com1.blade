@@ -1,0 +1,87 @@
+(module serial_com1
+  (export uart_init enqueue drain)
+  (import boot_axioms)
+  (fn uart_init (params) unit
+    (uses com1)
+    (bounds (stack 16) (heap 0) (steps 64))
+    (spec
+      (requires uart16550 dlab_clear)
+      (ensures (configured 0x3f8 38400 8 0 1)))
+    (proof
+      (by divisor_latch_sequence))
+    (body
+      (call outb 0x3f9 0)
+      (call outb 0x3fb 0x80)
+      (call outb 0x3f8 3)
+      (call outb 0x3f9 0)
+      (call outb 0x3fb 3)
+      (call outb 0x3fa 0xc7)
+      (call outb 0x3fc 0x0b)
+      (return unit)))
+  (fn enqueue (params (q (mut-slice u8)) (value u8)) bool
+    (uses (write q))
+    (bounds (stack 48) (heap 0) (steps 64))
+    (spec
+      (requires (== (len q) 65) (<= (at q 0) 64))
+      (ensures
+        (== result (< (at (old q) 0) 64))
+        (== (queued q) (take (append (queued (old q)) value) 64))))
+    (proof
+      (by bounded_append))
+    (body
+      (let count (at q 0))
+      (when (== count 64)
+        (body
+          (return false)))
+      (let next (+ count 1))
+      (put q next value)
+      (put q 0 next)
+      (return true)))
+  (fn send_byte (params (value u8)) bool
+    (uses com1)
+    (bounds (stack 32) (heap 0) (steps 2048))
+    (spec
+      (requires com1_ready)
+      (ensures (<= (polls 0x3fd) 64) (== result (sent_after_thre value))))
+    (proof
+      (by bounded_poll))
+    (body
+      (for i 0 64
+        (invariant (== (polls 0x3fd) i))
+        (body
+          (let status (inb 0x3fd))
+          (when (== status 255)
+            (body
+              (return false)))
+          (when (!= (& status 0x20) 0)
+            (body
+              (call outb 0x3f8 value)
+              (return true)))))
+      (return false)))
+  (fn drain (params (q (mut-slice u8))) u64
+    (uses com1 (write q))
+    (bounds (stack 128) (heap 0) (steps 147456))
+    (spec
+      (requires com1_ready (== (len q) 65) (<= (at q 0) 64))
+      (ensures
+        (== (sent_bytes) (take (queued (old q)) result))
+        (== (queued q) (drop (queued (old q)) result))))
+    (proof
+      (by transmit_prefix)
+      (by compact_suffix))
+    (body
+      (let count (u64 (at q 0)))
+      (for i 0 count
+        (invariant (== (sent_bytes) (take (queued (old q)) i)))
+        (body
+          (when (not (send_byte (at q (+ i 1))))
+            (body
+              (let left (- count i))
+              (for j 0 left
+                (invariant (prefix_shifted (old q) q i j))
+                (body
+                  (put q (+ j 1) (at q (+ (+ j 1) i)))))
+              (put q 0 (u8 left))
+              (return i)))))
+      (put q 0 0)
+      (return count))))
