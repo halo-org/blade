@@ -84,6 +84,8 @@ if [ "$full" -eq 1 ]; then
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
     run 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths' ./test/blade/check_blake2s.sh build
+    run 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
+        sha512_trace_pairs sha512_ct_images sha512_controls' ./test/blade/check_sha512.sh build
     run 'verified CLI examples' example_checks ./test/blade/check_examples.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
