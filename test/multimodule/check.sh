@@ -18,7 +18,7 @@ reject() {
     "$@" -o "$tmp/rejected" 2>"$tmp/error" || status=$?
     if [ "$status" -ne 6 ] || [ -e "$tmp/rejected" ] ||
        ! grep -Fq "Unproved VC: $reason " "$tmp/error"; then
-        cat "$tmp/error" >&2
+        while IFS= read -r line; do printf '%s\n' "$line" >&2; done <"$tmp/error"
         printf 'Expected rejection (%s), got exit %d: %s\n' "$reason" "$status" "$*" >&2
         exit 1
     fi
@@ -27,8 +27,16 @@ reject() {
 
 # Tamper *after* Solver's internal replay, leaving Direct's independent
 # verification as the only check between this result and publication.
-sed 's/(return 4)/(when (> (field v kind) 10) (body (put cert 1 0))) (return 4)/' \
-    src/solver.blade >"$tmp/solver.blade"
+changed=0
+while IFS= read -r line; do
+    case $line in
+        *'(return 4)))')
+            printf '%s\n' '              (when (> (field v kind) 10) (body (put cert 1 0)))'
+            changed=$((changed + 1)) ;;
+    esac
+    printf '%s\n' "$line"
+done <src/solver.blade >"$tmp/solver.blade"
+[ "$changed" -eq 1 ]
 set --
 for file in src/*.blade; do
     if [ "$file" = src/solver.blade ]; then file=$tmp/solver.blade; fi
