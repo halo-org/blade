@@ -31,8 +31,8 @@ def elf(path):
 
 
 def demo(expr):
-    return (f'(module Demo (export main) (import) (fn main (params) u64 (uses) '
-            f'{BOUNDS} (body (return {expr}))))')
+    return ('(module Demo (export main) (import) (fn main (params) u64 '
+            f'(bounds (stack 64) (steps 64)) (body (return {expr}))))')
 
 
 def verified_cases(tmp, compiler, mode):
@@ -78,6 +78,13 @@ def module_cases(tmp, compiler, mode):
         run(out, expected=12 + n)
         run(out, *['x'] * 7, expected=255)  # guard traps before the read
         out.unlink()
+    # Compact and explicit equivalents must emit the same machine code.
+    app.write_text(app.read_text().replace('(field p left)', 'p.left').replace('(field p right)', 'p.right'))
+    lib.write_text(lib.read_text().replace('(left u64 0)', '(inv (> self.left 0)) (left u64 0)')
+                   .replace('(uses) ', '').replace('(heap 0) ', ''))
+    run(*cmd, app, lib, '-o', out)
+    assert elf(out) == previous
+    out.unlink()
     run(*cmd, app, '-o', out, expected=4)  # unresolved import
     run(*cmd, app, lib, app, '-o', out, expected=3)  # duplicate module
     run(*cmd, app, lib, '-o', app, expected=1)
@@ -89,6 +96,10 @@ def module_cases(tmp, compiler, mode):
         app.write_text(demo(expr))
         run(*cmd, app, lib, '-o', out, expected=status)
         assert not out.exists()
+    app.write_text(demo('Answer.Yes').replace('(import)', '(import) (enum Answer u64 (Yes 42))'))
+    run(*cmd, app, '-o', out)
+    run(out, expected=42)
+    out.unlink()
     app.write_text(demo('9'))
     lib.write_text('(module Bad (export) (import) (struct Bad (layout 8 8) (x u64 4)))')
     run(*cmd, app, lib, '-o', out, expected=6)

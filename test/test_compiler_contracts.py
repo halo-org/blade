@@ -35,18 +35,18 @@ def audit(files):
             parts = {item[0]:item[1:] for item in d[4:]}
             functions[key] = parts
             bounds = dict(parts['bounds'])
-            require('uses' in parts and int(bounds['stack']) > 0 and int(bounds['steps']) > 0,
+            require(int(bounds['stack']) > 0 and int(bounds['steps']) > 0,
                     f'{key}: missing resources')
             if d[1] in visible:
                 exports += 1
                 require('audit-waiver' not in parts.get('meta', ()), f'{key}: waived contract')
                 require('spec' in parts, f'{key}: no contract')
-                pre, post = parts['spec']
-                require(not any(constant(x) is False for x in pre[1:]), f'{key}: vacuous')
+                *pre, post = parts['spec']
+                require(not any(constant(x) is False for clause in pre for x in clause[1:]), f'{key}: vacuous')
                 require(post[1:] and all(constant(x) is None for x in post[1:]),
                         f'{key}: constant postcondition')
                 inputs = {p[0] for p in d[2][1:]}
-                require(not inputs or not inputs.isdisjoint(walk(post)),
+                require(not inputs or any(t.split('.')[0] in inputs for t in walk(post) if isinstance(t, str)),
                         f'{key}: postcondition unrelated to inputs')
     require(100*report < 15*lines, f'audit too large: {report}/{lines}')
     print(f'modules={len(files)} exported_contracts={exports} total_src_loc={lines} '

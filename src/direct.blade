@@ -1,6 +1,6 @@
 (module Direct
   (export build-core)
-  (import Arena Lex Parse X64 Elf64 Mir Vcgen Solver Kernel)
+  (import Arena Lex Parse Check X64 Elf64 Mir Vcgen Solver Kernel)
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
   (meta checks
@@ -85,11 +85,10 @@
             (body
               (return false)))))
       (return true)))
-  (fn intern (params (c (ref Driver)) (i u64)) u64
+  (fn intern (params (c (ref Driver)) (i u64) (s (slice u8))) u64
     (uses (write c))
-    (bounds (stack 280) (heap 0) (steps 281474976710656))
+    (bounds (stack 248) (heap 0) (steps 281474976710656))
     (body
-      (let s (word c i))
       (var slot u64 0)
       (for j 0 (len s)
         (invariant (< slot 65536))
@@ -101,7 +100,9 @@
           (let k (at (field c names) slot))
           (when (== k 0)
             (body
-              (put (field c names) slot i)
+              (when (!= i 0)
+                (body
+                  (put (field c names) slot i)))
               (return i)))
           (when (equal s (word c k))
             (body
@@ -130,12 +131,11 @@
     (bounds (stack 32) (heap 0) (steps 256))
     (body
       (return (at (field c module-id) id))))
-  (fn resolve (params (c (ref Driver)) (id u64)) u64
+  (fn resolve-key (params (c (ref Driver)) (id u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 240) (heap 0) (steps 8796093022208))
+    (bounds (stack 232) (heap 0) (steps 8796093022208))
     (body
       (let mod (owner c id))
-      (let key (at (field c symbol) id))
       (var match u64 0)
       (for j 0 (field c globals)
         (invariant (<= j (field c globals)))
@@ -148,12 +148,18 @@
                 (body
                   (return d)))
               (when
-                (and (contains c (+ m 2) id) (contains c (next c (+ mod 2)) (+ m 1)))
+                (and (contains c (+ m 2) key) (contains c (next c (+ mod 2)) (+ m 1)))
                 (body
                   (when (!= match 0)
                     (body
                       (call die c id 11)))
                   (set! match d)))))))
+      (return match)))
+  (fn resolve (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 280) (steps 8796093023232))
+    (body
+      (let match (resolve-key c id (at (field c symbol) id)))
       (when (== match 0)
         (body
           (call die c id 12)))
@@ -188,7 +194,7 @@
       (return value)))
   (fn file (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 2640) (heap 0) (steps 1125899906842624))
+    (bounds (stack 2656) (heap 0) (steps 1125899906842624))
     (body
       (let fd (openat 4294967196 path 0 0))
       (when (< fd 0)
@@ -233,7 +239,7 @@
           (put (field c module-id) i start)
           (when (or (== (kind c i) TokName) (== (kind c i) TokHead))
             (body
-              (put (field c symbol) i (intern c i))))))
+              (put (field c symbol) i (intern c i (word c i)))))))
       (var m u64 1)
       (while (< m start)
         (decreases (- start m))
@@ -271,7 +277,7 @@
       (return true)))
   (fn interfaces (params (c (ref Driver))) bool
     (uses (read c))
-    (bounds (stack 360) (heap 0) (steps 281474976710656))
+    (bounds (stack 400) (heap 0) (steps 281474976710656))
     (body
       (var m u64 1)
       (let end (field c count))
@@ -379,7 +385,7 @@
       (return (and (>= t 256) (!= (shape t) 1)))))
   (fn resolve-type (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 27000) (heap 0) (steps 281474976710656))
+    (bounds (stack 27008) (heap 0) (steps 281474976710656))
     (body
       (let k (kind c id))
       (when (== k TokName)
@@ -532,9 +538,18 @@
       (call scale o (width c item))
       (call le o 0xc80148 3)
       (return unit)))
+  (fn members (params (c (ref Driver)) (d u64)) u64
+    (uses (read c))
+    (bounds (stack 72) (steps 256))
+    (body
+      (let start (next c (+ d 2)))
+      (when (== (kind c start) TokInv)
+        (body
+          (return (next c start))))
+      (return start)))
   (fn check-layout (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 27088) (heap 0) (steps 1125899906842624))
+    (bounds (stack 27096) (heap 0) (steps 1125899906842624))
     (body
       (let size (number c (+ d 3)))
       (let align (number c (+ d 4)))
@@ -544,7 +559,10 @@
       (when (or (!= (% size align) 0) (!= (& align (- align 1)) 0))
         (body
           (return false)))
-      (var j u64 (+ d 5))
+      (when (not (invariant-fields (field c source) (field c nodes) d))
+        (body
+          (return false)))
+      (var j u64 (members c d))
       (var end u64 0)
       (while (< j (next c d))
         (decreases (- (next c d) j))
@@ -852,7 +870,7 @@
     (uses (read c))
     (bounds (stack 192) (heap 0) (steps 268435456))
     (body
-      (var f u64 (next c (+ d 2)))
+      (var f u64 (members c d))
       (while (< f (next c d))
         (decreases (- (next c d) f))
         (body
@@ -871,9 +889,72 @@
           (call le o 0xc96948 3)
           (call le o w 4)))
       (return unit)))
+  (fn field-slot (params (c (ref Driver)) (id u64) (ty u64) (key u64)) u64
+    (uses (write c))
+    (bounds (stack 27072) (steps 1125899906842624))
+    (body
+      (let o (field c out))
+      (let t (elem ty))
+      (when (or (< t 256) (> (shape ty) 1))
+        (body
+          (call die c id 25)))
+      (let f (field-id c (- t 256) key))
+      (let off (number c (last-child c f)))
+      (when (!= off 0)
+        (body
+          (call le o 0x0548 2)
+          (call le o off 4)))
+      (return (resolve-type c (+ f 1)))))
+  (fn tag-value (params (c (ref Driver)) (id u64) (d u64) (key u64)) u64
+    (uses (write c))
+    (bounds (stack 27048) (steps 1125899906842624))
+    (body
+      (when (!= (kind c d) TokEnum)
+        (body
+          (call die c id 36)))
+      (let v (field-id c d key))
+      (call literal c (number c (+ v 1)))
+      (return (resolve-type c (+ d 2)))))
+  (fn dotted (params (c (ref Driver)) (id u64) (value bool)) u64
+    (uses (write c))
+    (bounds (stack 27224) (steps 4503599627370496))
+    (body
+      (let s (word c id))
+      (var start u64 0)
+      (var t u64 0)
+      (var root u64 0)
+      (for i 0 (+ 1 (len s))
+        (invariant (<= start i))
+        (body
+          (when (or (== i (len s)) (== (at s i) 46))
+            (body
+              (let key (intern c 0 (window s start (- i start))))
+              (when (== key 0)
+                (body
+                  (call die c id 12)))
+              (if (== start 0)
+                (body
+                  (when (== i (len s))
+                    (body
+                      (call die c id 12)))
+                  (set! root key)
+                  (set! t (location c key true)))
+                (body
+                  (when (== t 0)
+                    (body
+                      (when (or (not value) (!= i (len s)))
+                        (body
+                          (call die c id 24)))
+                      (return (tag-value c id (resolve-key c id root) key))))
+                  (set! t (field-slot c id t key))
+                  (when (or value (< i (len s)))
+                    (body
+                      (call load (field c out) t)))))
+              (set! start (+ i 1))))))
+      (return t)))
   (fn place (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 164824) (heap 0) (steps 72057594037927936))
+    (bounds (stack 160696) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let o (field c out))
@@ -882,24 +963,14 @@
           (let t (location c id false))
           (when (== t 0)
             (body
-              (call die c id 24)))
+              (return (dotted c id false))))
           (return t)))
       (let base (+ id 1))
       (let idx (next c base))
       (let ty (expression c base))
       (when (== k 29)
         (body
-          (let t (elem ty))
-          (when (or (< t 256) (> (shape ty) 1))
-            (body
-              (call die c id 25)))
-          (let f (field-id c (- t 256) idx))
-          (let off (number c (last-child c f)))
-          (when (!= off 0)
-            (body
-              (call le o 0x0548 2)
-              (call le o off 4)))
-          (return (resolve-type c (+ f 1)))))
+          (return (field-slot c id ty idx))))
       (when (!= k 18)
         (body
           (call die c id 26)))
@@ -974,7 +1045,7 @@
       (return 0)))
   (fn arith (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 164856) (heap 0) (steps 72057594037927936))
+    (bounds (stack 160752) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let a (+ id 1))
@@ -1119,14 +1190,14 @@
       (return (cast-value o t))))
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 164760) (heap 0) (steps 72057594037927936))
+    (bounds (stack 160656) (heap 0) (steps 72057594037927936))
     (body
       (call convert c t (expression c id) id)
       (call byte (field c out) 0x50)
       (return unit)))
   (fn invoke (params (c (ref Driver)) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 164912) (heap 0) (steps 72057594037927936))
+    (bounds (stack 160808) (heap 0) (steps 72057594037927936))
     (body
       (let o (field c out))
       (let d (resolve c id))
@@ -1136,7 +1207,7 @@
           (let t (+ d 256))
           (let off (reserve c (width c t)))
           (call clear-object o off (width c t))
-          (var f u64 (+ d 5))
+          (var f u64 (members c d))
           (while (< f (next c d))
             (decreases (- (next c d) f))
             (body
@@ -1206,7 +1277,7 @@
       (return unit)))
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 165120) (heap 0) (steps 72057594037927936))
+    (bounds (stack 161000) (heap 0) (steps 72057594037927936))
     (body
       (let o (field c out))
       (let s (word c id))
@@ -1228,13 +1299,7 @@
       (when (equal s "tag")
         (body
           (call arity c id end 2)
-          (let d (resolve c a))
-          (when (!= (kind c d) TokEnum)
-            (body
-              (call die c a 36)))
-          (let v (field-id c d b))
-          (call literal c (number c (+ v 1)))
-          (return (resolve-type c (+ d 2)))))
+          (return (tag-value c a (resolve c a) b))))
       (when (equal s "view-as")
         (body
           (call arity c id end 2)
@@ -1357,7 +1422,7 @@
       (return (invoke c id a end))))
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 165248) (heap 0) (steps 72057594037927936))
+    (bounds (stack 161128) (heap 0) (steps 72057594037927936))
     (body
       (let k (kind c id))
       (let o (field c out))
@@ -1372,7 +1437,10 @@
           (when (!= t 0)
             (body
               (return t)))
-          (let d (resolve c id))
+          (let d (resolve-key c id (at (field c symbol) id)))
+          (when (== d 0)
+            (body
+              (return (dotted c id true))))
           (when (!= (kind c d) 24)
             (body
               (call die c id 37)))
@@ -1443,7 +1511,7 @@
       (return 0)))
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 164864) (heap 0) (steps 144115188075855872))
+    (bounds (stack 160736) (heap 0) (steps 144115188075855872))
     (body
       (let t (place c a))
       (call byte (field c out) 0x50)
@@ -1452,7 +1520,7 @@
       (return unit)))
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 165328) (heap 0) (steps 288230376151711744))
+    (bounds (stack 161208) (heap 0) (steps 288230376151711744))
     (body
       (let o (field c out))
       (let k (kind c id))
@@ -1561,7 +1629,7 @@
       (return unit)))
   (fn block (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 165384) (heap 0) (steps 288230376151711744))
+    (bounds (stack 161264) (heap 0) (steps 288230376151711744))
     (body
       (when (!= (kind c id) TokBody)
         (body
@@ -1578,7 +1646,7 @@
       (return unit)))
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 164944) (heap 0) (steps 576460752303423488))
+    (bounds (stack 160840) (heap 0) (steps 576460752303423488))
     (body
       (let o (field c out))
       (set! (field c top) 0)
@@ -1613,7 +1681,7 @@
       (return unit)))
   (fn assemble (params (c (ref Driver))) bool
     (uses (write c))
-    (bounds (stack 165080) (heap 0) (steps 1152921504606846976))
+    (bounds (stack 160976) (heap 0) (steps 1152921504606846976))
     (body
       (let o (field c out))
       (let root (field c entry))
@@ -1667,7 +1735,7 @@
       (return (not (field o error)))))
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 165880) (heap 16105472) (steps 1222727298831108753))
+    (bounds (stack 161776) (heap 16105472) (steps 1222727298831108753))
     (spec
       (requires (<= n 64) (== (field o used) 0))
       (ensures

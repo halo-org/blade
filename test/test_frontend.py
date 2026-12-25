@@ -55,6 +55,8 @@ def expr(x, refs):
             return '((void)0)'
         if x in ('true','false'):
             return x
+        if '.' in x:
+            return expr(['tag' if x[0].isupper() else 'field', *x.split('.')],refs)
         return name(x)
     op,*args=x
     if op=='tag':
@@ -121,6 +123,7 @@ def translate(program):
         ident=name(n)
         if kind=='struct':
             (_,size,align),*fields=parts
+            if fields[0][0]=='inv': fields=fields[1:]
             yield 'typedef struct {'
             for key,t,_ in fields:
                 yield f'{ctype(t)} {name(key)};'

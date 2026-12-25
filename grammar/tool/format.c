@@ -63,7 +63,8 @@ void format(const Tree *t, FILE *out, bool specs_only) {
     if (specs_only) {
         for (uint32_t i = 1; i < t->count; i = t->nodes[i].end) {
             const Node *n = &t->nodes[i];
-            if (n->rule != FN && n->rule != AXIOM) continue;
+            if (n->rule != FN && n->rule != AXIOM &&
+                !(n->rule == STRUCT && t->nodes[i+5].rule == INV)) continue;
             w.col = 0;
             emit(&w, i, 0, 0);
             fputc('\n', out);
