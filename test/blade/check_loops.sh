@@ -23,6 +23,7 @@ for mode in dev release; do
         grep -aqF $'\x48\x0f\xa3\xfe' "$d/test"
         grep -aqF $'\x80\x3c\x08\x2e' "$d/test"
         grep -aqF $'\x6b\xc9\x79' "$d/test"
+        grep -aqF $'\x0f\xb6\x3c\x08\x81\xef\x41' "$d/test"
         grep -aqF $'\x80\x3c\x08x\x0f\x85' "$d/test"
     fi
     "$d/test"
@@ -40,7 +41,8 @@ for mode in dev release; do
         [[ $status -eq 255 ]]
     done
     # Short scans, shift past width, wrapped index and prefix misses.
-    for n in 15 16 17 18 19 20; do
+    # Radix ceiling and missing terminator.
+    for n in {15..22}; do
         args=()
         for ((i=0;i<n;i++)); do args+=(x); done
         status=0
