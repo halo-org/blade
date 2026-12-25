@@ -192,7 +192,7 @@ done
 printf %s "$base" >"$src"; pass 0 "$blade" fmt "$src"
 if cmp -s "$src" "$d/out"; then fail 'fmt passed noncanonical text through'; fi
 # Insert three newlines at every token gap, check exact blank-line slots.
-text=$(fn '(when true (body (assert true))) (return n)' "$spec$proof")
+text=$(fn '(when true (body (assert true) (for i 0 n (body (assert true))))) (for i 0 n (body (assert true))) (while false (body (assert true))) (return n)' "$spec$proof")
 text="${text%%(fn*}(axiom hw true) (meta note true) (fn${text#*(fn}"
 while [ -n "$text" ]; do
     printf '%s\n\n\n' "${text%% *}"
@@ -203,14 +203,14 @@ prev=first slots= nested=no
 while IFS= read -r line; do
     if [ -z "$prev" ]; then
         case $line in
-            '  (axiom '*|'  (meta '*|'  (fn '*|'    (body') head=${line#*(}; slots="$slots ${head%% *}";;
+            '  (axiom '*|'  (meta '*|'  (fn '*|'    (body'|'      (while '*|'      (return '*) head=${line#*(}; slots="$slots ${head%% *}";;
             *) fail "unexpected blank line before: $line";;
         esac
     fi
     if [ "$prev" = '      (when true' ] && [ "$line" = '        (body' ]; then nested=yes; fi
     prev=$line
 done <"$d/out"
-[ "$slots" = ' axiom meta fn body' ] && [ "$nested" = yes ] && [ -n "$prev" ] || fail 'blank lines'
+[ "$slots" = ' axiom meta fn body while return' ] && [ "$nested" = yes ] && [ -n "$prev" ] || fail 'blank lines'
 files=0
 for path in grammar/examples/*.blade; do
     files=$((files+1)); "$oracle" j <"$path" >"$src"

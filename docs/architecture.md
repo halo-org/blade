@@ -67,7 +67,8 @@ combines an opening parenthesis and its head into a single token.
   invariant. Its presence does not prove preservation by every write.
 
 `blade_rel fmt FILE` prints canonical source with one blank line before each
-declaration and function body. It does not rewrite files in place.
+declaration and function body, and after each `for` or `while` loop followed
+by another statement in the same body. It does not rewrite files in place.
 `check` and `core` check Core syntax, not types or proofs. `audit` accepts full
 S1. It requires a `spec` on every exported function and rejects some vacuous
 contracts. It prints a compact view of exports, axioms and transitive trust

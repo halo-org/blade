@@ -132,12 +132,16 @@ def verify(exe, bench):
     run_cli(exe,'fmt',data=function('(return '+'(not '*260+'true'+')'*261),expected=3)
     assert run_cli(exe, 'fmt', data=function()) != function()
     exe.canonical(FILES, core=False)
-    # Only direct module declarations and the function body get a blank line.
-    src = function('(when true (body (assert true))) (return n)', SPEC+PROOF)
+    # Blank lines appear before declarations, function bodies, and after loops followed by statements.
+    src = function(
+        '(when true (body (assert true) (for i 0 n (body (assert true))))) '
+        '(for i 0 n (body (assert true))) (while false (body (assert true))) (return n)',
+        SPEC+PROOF)
     src = src.replace('(import io)', '(import io) (axiom hw true) (meta note true)')
     formatted = run_cli(exe, 'fmt', data=src.replace(' ', '\n\n\n'))
-    assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body']
+    assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body', 'while', 'return']
     assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
+    assert '          (assert true)\n          (for i 0 n\n' in formatted
     rng = Random(17)
     total=0
     for f in FILES:
