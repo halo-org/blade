@@ -155,6 +155,29 @@ def verify(exe, bench):
         print(metrics,end='')
 
 
+def verify_scanners(temp, flags, bench):
+    # Compile the same parser with each scanner backend. Compare full
+    # preorder nodes and rejection offsets, not just exit statuses.
+    def build(*args):
+        subprocess.run([os.environ.get('CC','cc'), *flags, *args], cwd=TOOL, check=True)
+
+    objects = []
+    for mode in ('scalar', 'sse2'):
+        obj = temp/f'{mode}.o'
+        name = f'-Dparse=parse_{mode}'
+        build(name, f'-DS1_{mode.upper()}', '-c', 'parse.c', '-o', obj)
+        objects.append(obj)
+        if bench:
+            exe = temp/mode
+            build(name, 'main.c', 'format.c', obj, '-o', exe)
+            metrics = run_cli(exe, 'bench', *FILES)
+            rate = re.search(r'^parse_mb_s=([\d.]+)$', metrics, re.M).group(1)
+            print(f'parse_mb_s_{mode}={rate}')
+    probe = temp/'compare'
+    build('-I.', ROOT/'test/grammar_scanners.c', 'parse.c', *objects, '-o', probe)
+    subprocess.run([probe, *FILES], check=True, timeout=90)
+
+
 def main():
     with TemporaryDirectory() as temp:
         exe = Path(temp)/'s1'
@@ -164,6 +187,7 @@ def main():
         subprocess.run([os.environ.get('CC','cc'),*flags,'main.c','format.c','parse.c','-o',exe],
                        cwd=TOOL,check=True)
         verify(exe, '--bench' in sys.argv)
+        verify_scanners(Path(temp), flags, '--bench' in sys.argv)
 
 
 if __name__ == '__main__':

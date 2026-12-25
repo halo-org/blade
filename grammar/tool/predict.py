@@ -188,6 +188,26 @@ def header(g):
         if len(group[0][0])>1:
             out.append('        break;')
     out.extend(['    }', '    return HEAD;', '}', ''])
+    # Include length so even embedded NULs cannot alias a shorter word.
+    # Find an injective index; the parser still checks all 64 key bits.
+    short = {}
+    for t in g.terms:
+        if t.startswith('"(') and len(t[2:-1]) <= 7:
+            s = t[2:-1].encode('ascii')
+            key = int.from_bytes(s, 'little') << (64 - 8*len(s)) | len(s)
+            short[key] = tag(t)
+    magic = 0x9adfe9816ab19e15
+    for _ in range(100000):
+        slots = {key*magic >> 56 & 255: key for key in short}
+        if len(slots) == len(short):
+            break
+        magic = (magic*6364136223846793005 + 2) & ((1 << 64)-1)
+    else:
+        raise ValueError('short head hash exhausted')
+    out.append('static const struct { uint64_t key; unsigned token; } fast_keys[256] = {')
+    for slot, key in slots.items():
+        out.append(f'    [{slot}] = {{UINT64_C(0x{key:016x}), {short[key]}}},')
+    out.extend(['};', f'#define S1_HEAD_MAGIC UINT64_C(0x{magic:x})', ''])
     return '\n'.join(out)
 
 

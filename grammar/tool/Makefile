@@ -4,7 +4,7 @@ WARN = -std=c11 -Wall -Wextra -Werror -pedantic
 SOURCES = parse.c format.c main.c
 TEST = ../../test/test_grammar.py
 
-s1: $(SOURCES) table.h s1.h
+s1: $(SOURCES) table.h s1.h scan.h
 	$(CC) $(WARN) $(CFLAGS) $(SOURCES) -o $@
 
 .PHONY: test bench sanitize regenerate clean
