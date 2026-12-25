@@ -147,7 +147,10 @@ def translate(program):
 def check_tables(programs):
     grammar=predict.Grammar('blade.ebnf')
     constants={d[1]:d[3][1:-1] for module in programs for d in module[4:] if d[0]=='const' and d[3].startswith('"')}
-    assert constants['Heads'].split()==[x[2:-1] for x in grammar.terms[:65]]
+    # Keyword lookup binary-searches sorted, space-terminated 10-byte rows.
+    heads = [x[2:-1] for x in grammar.terms[:65]]
+    assert heads == sorted(heads) and all(len(h) < 10 for h in heads)
+    assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
     for decl in programs[1][4:]:
         if decl[0]=='const' and decl[1].startswith('Tok'):
             assert decl[1]=='Tok'+predict.tag(grammar.terms[int(decl[3])]).title()
