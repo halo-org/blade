@@ -1,0 +1,378 @@
+(module Opt
+  (export Step Proc lookup optimize first-edge is-edge)
+  (import Mir)
+  (meta ids
+    "One-based Mir.Inst PCs; op 34 is shift by an immediate from strength reduction")
+  (struct Step (layout 104 8)
+    (op u64 0)
+    (a u64 8)
+    (b u64 16)
+    (aux u64 24)
+    (imm u64 32)
+    (root u64 40)
+    (last u64 48)
+    (loc u64 56)
+    (pc u64 64)
+    (stop u64 72)
+    (block u64 80)
+    (patch u64 88)
+    (live bool 96)
+    (lift bool 97))
+  (struct Proc (layout 72 8)
+    (code (mut-slice Inst) 0)
+    (plan (mut-slice Step) 16)
+    (node u64 32)
+    (end u64 40)
+    (base u64 48)
+    (tail u64 56)
+    (live bool 64)
+    (verified bool 65)
+    (release bool 66)
+    (flow bool 67)
+    (obligations u32 68))
+  (fn lookup (params (fs (slice Proc)) (node u64)) u64
+    (uses (read fs))
+    (bounds (stack 64) (heap 0) (steps 1024))
+    (spec
+      (requires (<= (len fs) 64))
+      (ensures (or (== result (len fs)) (== (field (at fs result) node) node))))
+    (body
+      (for i 0 (len fs)
+        (invariant (<= i (len fs)))
+        (body
+          (when (== node (field (at fs i) node))
+            (body
+              (return i)))))
+      (return (len fs))))
+  (fn is-edge (params (code (slice Inst)) (i u64) (target u64)) bool
+    (uses (read code))
+    (bounds (stack 64) (heap 0) (steps 64))
+    (spec
+      (requires (< i (len code)))
+      (ensures (== result (successor code i target))))
+    (body
+      (let t (at code i))
+      (when (== (field t op) 25)
+        (body
+          (return (== (field t a) target))))
+      (when (== (field t op) 27)
+        (body
+          (return false)))
+      (return
+        (or (== (+ i 1) target) (and (== (field t op) 24) (== (field t b) target))))))
+  (fn first-edge (params (code (slice Inst)) (end u64) (target u64)) u64
+    (uses (read code))
+    (bounds (stack 144) (heap 0) (steps 32768))
+    (spec
+      (requires (<= end (len code)) (<= end 257))
+      (ensures (or (== result 0) (< result end))))
+    (body
+      (for j 1 end
+        (invariant (<= j end))
+        (body
+          (when (is-edge code j target)
+            (body
+              (return j)))))
+      (return 0)))
+  (fn foldable (params (op u64) (a u64) (b u64)) bool
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 128))
+    (spec
+      (requires (<= 3 op) (<= op 5))
+      (ensures (or (not result) (checked-arithmetic op a b))))
+    (body
+      (let max (| (<< 4294967295 32) 4294967295))
+      (when (== op 3)
+        (body
+          (return (<= a (- max b)))))
+      (when (== op 4)
+        (body
+          (return (>= a b))))
+      (when (== b 0)
+        (body
+          (return true)))
+      (return (<= a (/ max b)))))
+  (fn fold (params (op u64) (a u64) (b u64)) u64
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 64))
+    (spec
+      (requires (<= 3 op) (<= op 5) (checked-arithmetic op a b))
+      (ensures (== result (eval-binary op a b))))
+    (body
+      (when (== op 3)
+        (body
+          (return (+ a b))))
+      (when (== op 4)
+        (body
+          (return (- a b))))
+      (return (* a b))))
+  (fn inline-small (params (fs (slice Proc)) (p (ref Proc)) (i u64)) unit
+    (uses (read fs) (write p))
+    (bounds (stack 256) (heap 0) (steps 2048))
+    (spec
+      (requires (verified-body p) (< i (field p end)))
+      (ensures (equivalent-site p i)))
+    (body
+      (let t (at (field p code) i))
+      (when (!= (field t aux) 2)
+        (body
+          (return unit)))
+      (let id (lookup fs (field t a)))
+      (when (>= id (len fs))
+        (body
+          (return unit)))
+      (let g (at fs id))
+      (when (not (field g verified))
+        (body
+          (return unit)))
+      (let code (field g code))
+      (var j u64 1)
+      (when (== (field (at code j) op) 23)
+        (body
+          (set! j 2)))
+      (when (!= (field g end) (+ j 4))
+        (body
+          (return unit)))
+      (let x (at code j))
+      (let y (at code (+ j 1)))
+      (let v (at code (+ j 2)))
+      (let ret (at code (+ j 3)))
+      (when (or (!= (field x op) 1) (!= (field y op) 1))
+        (body
+          (return unit)))
+      (when (or (!= (field x a) 0) (!= (field y a) 1))
+        (body
+          (return unit)))
+      (when (or (< (field v op) 3) (> (field v op) 5))
+        (body
+          (return unit)))
+      (when (or (!= (field v a) j) (!= (field v b) (+ j 1)))
+        (body
+          (return unit)))
+      (when (or (!= (field ret op) 27) (!= (field ret a) (+ j 2)))
+        (body
+          (return unit)))
+      (let s (ref (at (field p plan) i)))
+      (set! (field s op) (field v op))
+      (set! (field s a) (field (at (field p code) (field t b)) a))
+      (set! (field s b) (field (at (field p code) (+ (field t b) 1)) a))
+      (return unit)))
+  (fn simplify (params (p (ref Proc)) (i u64)) unit
+    (uses (write p))
+    (bounds (stack 256) (heap 0) (steps 65536))
+    (spec
+      (requires (verified-body p) (< i (field p end)))
+      (ensures (equivalent-site p i)))
+    (body
+      (let plan (field p plan))
+      (let s (ref (at plan i)))
+      (let op (field s op))
+      (when (and (>= op 3) (<= op 5))
+        (body
+          (let a (at plan (field s a)))
+          (let b (at plan (field s b)))
+          (when
+            (and
+              (and (== (field a op) 2) (== (field b op) 2))
+              (foldable op (field a imm) (field b imm)))
+            (body
+              (set! (field s imm) (fold op (field a imm) (field b imm)))
+              (set! (field s op) 2)))
+          (when (and (== (field s op) 5) (== (field b op) 2))
+            (body
+              (let m (field b imm))
+              (when (and (> m 0) (== (& m (- m 1)) 0))
+                (body
+                  (var k u64 0)
+                  (while (> (>> m k) 1)
+                    (decreases (- 63 k))
+                    (body
+                      (set! k (+ k 1))))
+                  (set! (field s op) 34)
+                  (set! (field s imm) k)))))))
+      (when (and (>= op 2) (<= op 18))
+        (body
+          (for j 1 i
+            (invariant (<= j i))
+            (body
+              (let oldrow (at plan j))
+              (when
+                (and
+                  (== (field oldrow block) (field s block))
+                  (== (field oldrow op) (field s op)))
+                (body
+                  (when
+                    (and
+                      (== (field oldrow a) (field s a))
+                      (== (field oldrow b) (field s b)))
+                    (body
+                      (when (== (field oldrow imm) (field s imm))
+                        (body
+                          (set! (field s root) (field oldrow root))
+                          (return unit)))))))))))
+      (return unit)))
+  (fn mark (params (plan (mut-slice Step)) (id u64) (use u64)) unit
+    (uses (write plan))
+    (bounds (stack 64) (heap 0) (steps 64))
+    (spec
+      (requires (< id (len plan)))
+      (ensures (or (== id 0) (live-representative plan id))))
+    (body
+      (when (== id 0)
+        (body
+          (return unit)))
+      (let s (ref (at plan (field (at plan id) root))))
+      (set! (field s live) true)
+      (when (> use (field s last))
+        (body
+          (set! (field s last) use)))
+      (return unit)))
+  (fn demand (params (p (ref Proc))) unit
+    (uses (write p))
+    (bounds (stack 256) (heap 0) (steps 67108864))
+    (spec
+      (requires (verified-body p))
+      (ensures (all-live-operands-defined p)))
+    (body
+      (let plan (field p plan))
+      (var passes u64 1)
+      (when (field p flow)
+        (body
+          (set! passes (field p end))))
+      (for pass 0 passes
+        (invariant (<= pass passes))
+        (body
+          (var i u64 (field p end))
+          (while (> i 1)
+            (decreases i)
+            (body
+              (set! i (- i 1))
+              (let s (at plan i))
+              (when (field s live)
+                (body
+                  (let op (field s op))
+                  (when (or (and (>= op 3) (<= op 21)) (or (== op 26) (== op 34)))
+                    (body
+                      (call mark plan (field s a) i)
+                      (when (and (!= op 20) (!= op 34))
+                        (body
+                          (call mark plan (field s b) i)))))
+                  (when (== op 21)
+                    (body
+                      (call mark plan (field s aux) i)))
+                  (when (or (== op 24) (or (== op 27) (== op 28)))
+                    (body
+                      (call mark plan (field s a) i)))
+                  (when (== op 22)
+                    (body
+                      (for j 0 (field s aux)
+                        (invariant (<= j (field s aux)))
+                        (body
+                          (call mark plan
+                            (field (at plan (+ (field s b) j)) a) i)))))))))))
+      (return unit)))
+  (fn hoist (params (p (ref Proc))) unit
+    (uses (write p))
+    (bounds (stack 256) (heap 0) (steps 16777216))
+    (spec
+      (requires (verified-body p))
+      (ensures (only-total-invariant-lifts p)))
+    (body
+      (let plan (field p plan))
+      (let code (field p code))
+      (for latch 1 (field p end)
+        (invariant (< latch 258))
+        (body
+          (let t (at code latch))
+          (when (and (== (field t op) 25) (< (field t a) latch))
+            (body
+              (for i (field t a) latch
+                (invariant (<= i latch))
+                (body
+                  (let s (ref (at plan i)))
+                  (let op (field s op))
+                  (when (== op 2)
+                    (body
+                      (set! (field s lift) true)))
+                  (when (and (>= op 10) (<= op 18))
+                    (body
+                      (when
+                        (and
+                          (== (field (at code (field s a)) op) 1)
+                          (== (field (at code (field s b)) op) 1))
+                        (body
+                          (set! (field s lift) true)))))))))))
+      (return unit)))
+  (fn optimize (params (fs (slice Proc)) (p (ref Proc)) (release bool)) bool
+    (uses (read fs) (write p))
+    (bounds (stack 1024) (heap 0) (steps 134217728))
+    (spec
+      (requires (<= (len fs) 64) (verified-body p))
+      (ensures (or (not result) (simulation-plan p))))
+    (body
+      (let end (field p end))
+      (let code (field p code))
+      (let plan (field p plan))
+      (when (or (not (field p verified)) (or (< end 2) (> end 257)))
+        (body
+          (return false)))
+      (when (or (> end (len code)) (> end (len plan)))
+        (body
+          (return false)))
+      (set! (field p release) release)
+      (set! (field p flow) false)
+      (var block u64 0)
+      (for i 1 end
+        (invariant (<= i end))
+        (body
+          (let t (at code i))
+          (let s (ref (at plan i)))
+          (let op (field t op))
+          (when (or (== op 0) (> op 33))
+            (body
+              (return false)))
+          (when (and (>= (field t ty) 6) (<= (field t ty) 9))
+            (body
+              (return false)))
+          (when (== op 23)
+            (body
+              (set! block i)))
+          (set! (field s block) block)
+          (set! (field s root) i)
+          (set! (field s last) i)
+          (set! (field s loc) 0)
+          (set! (field s lift) false)
+          (set! (field s patch) 0)
+          (set! (field s op) op)
+          (set! (field s a) (field t a))
+          (set! (field s b) (field t b))
+          (set! (field s aux) (field t aux))
+          (set! (field s imm) 0)
+          (when (== op 2)
+            (body
+              (set! (field s imm) (| (field t a) (<< (u64 (field t b)) 32)))))
+          (when (== op 22)
+            (body
+              (when (> (field t aux) 6)
+                (body
+                  (return false)))
+              (when release
+                (body
+                  (call inline-small fs p i)))))
+          (when (and release (!= op 22))
+            (body
+              (call simplify p i)))
+          (when
+            (or
+              (and (== op 1) (>= (field t a) 3))
+              (or (== (field s op) 22) (and (>= op 24) (<= op 26))))
+            (body
+              (set! (field p flow) true)))
+          (set!
+            (field s live)
+            (and (<= op 28) (or (not release) (and (>= op 21) (!= op 26)))))))
+      (when release
+        (body
+          (call demand p)
+          (call hoist p)))
+      (return true))))

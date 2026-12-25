@@ -1,0 +1,240 @@
+(module Main
+  (export main compile backend)
+  (import Lex Parse Check Mir Vcgen Solver Kernel Opt X64 Elf64 TVal)
+  (meta cli "blade dev|release INPUT OUTPUT MANIFEST")
+  (meta status
+    "0 ok; 1 usage; 2 IO; 3 syntax; 4 check; 5 MIR; 6 unproven; 7 backend; 8 validation; 9 capacity")
+  (fn equal-bytes (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 64) (heap 0) (steps 33554432))
+    (spec
+      (requires (<= (len a) 1048576))
+      (ensures (== result (same-contents a b))))
+    (body
+      (when (!= (len a) (len b))
+        (body
+          (return false)))
+      (for i 0 (len a)
+        (invariant (<= i (len a)))
+        (body
+          (when (!= (at a i) (at b i))
+            (body
+              (return false)))))
+      (return true)))
+  (fn backend
+    (params
+      (fs (mut-slice Proc))
+      (entry u64)
+      (release bool)
+      (o (ref Buffer))
+      (cert (ref Buffer))) u64
+    (uses (write fs o cert))
+    (bounds (stack 8192) (heap 0) (steps 8796093022208))
+    (spec
+      (requires (verified-program fs) (disjoint o cert))
+      (ensures
+        (or
+          (!= result 0)
+          (and (static-rx-elf o entry fs) (simulation-certificate cert fs entry o)))))
+    (body
+      (when (not (link fs entry release o))
+        (body
+          (return 7)))
+      (when (not (prove fs entry o cert))
+        (body
+          (return 8)))
+      (when (not (replay fs entry o cert))
+        (body
+          (return 8)))
+      (return 0)))
+  (fn verify-body
+    (params
+      (p (ref Proc))
+      (vcs (mut-slice VC))
+      (proofs (mut-slice u64))
+      (scratch (mut-slice u64))) bool
+    (uses (write p vcs proofs scratch))
+    (bounds (stack 131072) (heap 0) (steps 281474976710656))
+    (spec
+      (requires (lowered-body p) (>= (len proofs) 4096) (>= (len scratch) 4096))
+      (ensures (== result (field p verified)) (or (not result) (verified-body p))))
+    (body
+      (set! (field p verified) false)
+      (let code (window (field p code) 0 (field p end)))
+      (let end (vcgen code (u32 (field p end)) vcs))
+      (when (or (== end 0) (> end (len vcs)))
+        (body
+          (return false)))
+      (let goals (window vcs 0 end))
+      (for i 1 end
+        (invariant (<= i end))
+        (body
+          (let n (solve code goals (u32 i) proofs scratch))
+          (when (or (== n 0) (> n (len proofs)))
+            (body
+              (return false)))
+          (when (not (verify code goals (u32 i) proofs n scratch))
+            (body
+              (return false)))))
+      (set! (field p obligations) (- end 1))
+      (set! (field p verified) true)
+      (return true)))
+  (fn compile
+    (params (source (slice u8)) (release bool) (o (ref Buffer)) (cert (ref Buffer))) u64
+    (uses linux (read source) (write o cert))
+    (bounds (stack 262144) (heap 16777216) (steps 72057594037927936))
+    (spec
+      (requires (<= (len source) 1048576) (disjoint o cert))
+      (ensures (or (!= result 0) (verified-translation source o cert))))
+    (body
+      (let tokens (view-as Token (mmap 786432)))
+      (let raw (view-as Node (mmap 1310720)))
+      (let count (lex source tokens))
+      (when (== count 0)
+        (body
+          (return 3)))
+      (let n (parse (window tokens 0 count) raw))
+      (when (== n 0)
+        (body
+          (return 3)))
+      (let nodes (window raw 0 n))
+      (let facts (view-as Fact (mmap 6291456)))
+      (when (< (len facts) n)
+        (body
+          (return 9)))
+      (when (not (check source nodes facts))
+        (body
+          (return 4)))
+      (let fs (view-as Proc (mmap 4608)))
+      (let vcs (view-as VC (mmap 20500)))
+      (let proofs (view-as u64 (mmap 32768)))
+      (let scratch (view-as u64 (mmap 32768)))
+      (when (or (< (len proofs) 4096) (< (len scratch) 4096))
+        (body
+          (return 9)))
+      (var entry u64 64)
+      (var used u64 0)
+      (for i 0 n
+        (invariant (<= used 64))
+        (body
+          (when (== (field (at nodes i) kind) TokFn)
+            (body
+              (when (or (>= used (len fs)) (>= (+ i 1) n))
+                (body
+                  (return 9)))
+              (let name (at nodes (+ i 1)))
+              (when
+                (equal-bytes
+                  (window source (field name start) (field name size)) "main")
+                (body
+                  (when (!= entry 64)
+                    (body
+                      (return 4)))
+                  (set! entry used)))
+              (let p (ref (at fs used)))
+              (set! (field p node) i)
+              (set! (field p code) (view-as Inst (mmap 3084)))
+              (set! (field p plan) (view-as Step (mmap 26728)))
+              (let end (lower nodes facts (u32 i) (field p code)))
+              (when (or (< end 2) (> end 257))
+                (body
+                  (return 5)))
+              (set! (field p end) end)
+              (when (not (verify-body p vcs proofs scratch))
+                (body
+                  (return 6)))
+              (set! used (+ used 1))))))
+      (when (>= entry used)
+        (body
+          (return 5)))
+      (let root (at fs entry))
+      (for i 1 (field root end)
+        (invariant (<= i (field root end)))
+        (body
+          (let row (at (field root code) i))
+          (when
+            (and (== (field row op) 1) (or (!= (field row a) 0) (!= (field row ty) 5)))
+            (body
+              (return 5)))))
+      (return (backend (window fs 0 used) entry release o cert))))
+  (fn save (params (path (slice u8)) (o (ref Buffer)) (mode u64)) bool
+    (uses linux (read path o))
+    (bounds (stack 256) (heap 0) (steps 268435456))
+    (spec
+      (requires (<= (field o used) (len (field o data))))
+      (ensures (or (not result) (wrote-file path o))))
+    (body
+      (let fd (openat 4294967196 path 577 mode))
+      (when (< fd 0)
+        (body
+          (return false)))
+      (var done u64 0)
+      (while (< done (field o used))
+        (decreases (- (field o used) done))
+        (body
+          (let n (write fd (window (field o data) done (- (field o used) done))))
+          (when (<= n 0)
+            (body
+              (call close fd)
+              (return false)))
+          (set! done (+ done (u64 n)))))
+      (return (== (close fd) 0))))
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 524288) (heap 25165824) (steps 144115188075855872))
+    (spec
+      (requires (linux-argv))
+      (ensures (or (!= result 0) (published-verified-output))))
+    (body
+      (when (!= (argc) 5)
+        (body
+          (return 1)))
+      (let release (equal-bytes (argv 1) "release"))
+      (when (and (not release) (not (equal-bytes (argv 1) "dev")))
+        (body
+          (return 1)))
+      (when (equal-bytes (argv 3) (argv 4))
+        (body
+          (return 1)))
+      (let source (mmap 1048577))
+      (when (< (len source) 1048577)
+        (body
+          (return 9)))
+      (let fd (openat 4294967196 (argv 2) 0 0))
+      (when (< fd 0)
+        (body
+          (return 2)))
+      (var used u64 0)
+      (var eof bool false)
+      (while (not eof)
+        (decreases (- (len source) used))
+        (body
+          (let n (read fd (window source used (- (len source) used))))
+          (when (< n 0)
+            (body
+              (call close fd)
+              (return 2)))
+          (set! used (+ used (u64 n)))
+          (when (> used 1048576)
+            (body
+              (call close fd)
+              (return 9)))
+          (set! eof (== n 0))))
+      (when (!= (close fd) 0)
+        (body
+          (return 2)))
+      (var image Buffer)
+      (var cert Buffer)
+      (set! (field image data) (mmap 2097152))
+      (set! (field cert data) (mmap 3145728))
+      (let status (compile (window source 0 used) release (ref image) (ref cert)))
+      (when (!= status 0)
+        (body
+          (return status)))
+      (when (not (save (argv 4) (ref cert) 420))
+        (body
+          (return 2)))
+      (when (not (save (argv 3) (ref image) 493))
+        (body
+          (return 2)))
+      (return 0))))
