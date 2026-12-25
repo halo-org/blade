@@ -76,8 +76,8 @@ for tier in --mode=dev build --mode=release; do
         steps_count=$((steps_count+1))
     done
     # Stacks bound the maximum across all three code generators. Check
-    # one exact peak for each: the DH helper and the larger tuned receiver.
-    fn=mix-dh
+    # one exact peak for each: the nonce helper and the larger tuned receiver.
+    fn=prepare
     if [ "$tier" = --mode=release ]; then fn=noise-accept; fi
     reduce "$fn" stack
     status=0

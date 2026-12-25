@@ -66,7 +66,7 @@ done <"$lib"
 [ "$controls" -eq 22 ]
 mutate '(steps 491)' '(steps 490)'
 reject --nonfunc 53 'steps budget: raft-receive'
-mutate '(stack 504)' '(stack 496)'
+mutate '(stack 496)' '(stack 488)'
 reject --nonfunc 8 ''
 
 # Temporal safety is checked by execution, not the struct proof. These
