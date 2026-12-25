@@ -215,10 +215,82 @@ line '  ensures [proved] (== result 9)'
 line '  ensures [unproved] (and (<= result 9) (published w))'
 line '  requires [unproved] (<= x 9)'
 line '  ensures [unproved] (== result 9)'
-line '  invariant [unproved] (<= i n)'
-line 'proved_clauses=2 unproved_clauses=10 unproved_export_clauses=9 unproved_bounds=8'
+line '  invariant [proved] (<= i n)'
+line 'proved_clauses=3 unproved_clauses=9 unproved_export_clauses=9 unproved_bounds=8'
 report 6 src/cache.blade
 line '  ensures [unproved] (== out (sha256.digest input))'
+# A symbolic endpoint is captured once. The source invariant still names
+# the live local, so writes and escapes rule out the cursor proof.
+cursor() {
+    cat >"$tmp/cursor" <<BLADE
+(module Counter (export) (import)
+  (fn probe (params (n u64) (other u64)) u64 (bounds (stack 512) (steps 100000))
+    (body $4
+      (for i 0 n (invariant $2) (body $3))
+      (return 0))))
+BLADE
+    report 0 "$tmp/cursor"
+    line "  invariant [$1] $2"
+    if [ "$1" = unproved ]; then controls=$((controls + 1)); fi
+}
+cursor proved '(<= i n)' '(when (< i other) (body (set! other i)))' ''
+for action in '(set! n 0)' '(set! i n)' '(let p (ref i))' '(let p (ref n))' \
+    '(when (< i other) (body (set! n i)))' '(let i other)' '(let n other)'; do
+    cursor unproved '(<= i n)' "$action" ''
+done
+cursor unproved '(<= i n)' '(let x i)' '(let p (ref n))'
+cursor unproved '(< i n)' '(let x i)' ''
+cursor unproved '(<= i other)' '(let x i)' ''
+cursor unproved '(and (<= i n) (opaque i))' '(let x i)' ''
+
+# A later escape may reach the same loop on the next outer iteration.
+cat >"$tmp/nested" <<'BLADE'
+(module Nested (export) (import)
+  (fn probe (params (n u64) (other u64)) u64 (bounds (stack 512) (steps 100000))
+    (body
+      (var p (ref u64) (ref other))
+      (for k 0 42 (body
+        (for i 0 n (invariant (<= i n)) (body (let x p)))
+        (set! p (ref n))))
+      (return 0))))
+BLADE
+report 0 "$tmp/nested"
+line '  invariant [unproved] (<= i n)'
+controls=$((controls + 1))
+
+# Even with an opaque sibling, both bounds must hold at every return.
+# Reject an overflowing ground expression rather than using its wrap.
+width() {
+    cat >"$tmp/width" <<BLADE
+(module Range (export probe) (import)
+  (fn probe (params (n u64)) u64 (bounds (stack 512) (steps 100000))
+    (spec (ensures (>= result 1) (<= result 20) (opaque result)))
+    (body
+      (for width 1 20 (invariant (<= width 20))
+        (body (when (< n width) (body (return $1)))))
+      (return $2))))
+BLADE
+}
+width width 20
+report 6 "$tmp/width"
+line '  invariant [proved] (<= width 20)'
+line '  ensures [proved] (>= result 1)'
+line '  ensures [proved] (<= result 20)'
+line '  ensures [unproved] (opaque result)'
+for value in n '(+ width n)'; do
+    width "$value" 20
+    report 6 "$tmp/width"
+    line '  ensures [unproved] (>= result 1)'
+    line '  ensures [unproved] (<= result 20)'
+done
+width width 21
+reject 6 audit --status "$tmp/width"
+reject 6 audit --strict "$tmp/width"
+grep -Fq 'Unproved VC: ensures probe:' "$tmp/error"
+width '(+ 0xffffffffffffffff 1)' 20
+reject 6 audit --status "$tmp/width"
+reject 6 audit --strict "$tmp/width"
+grep -Fq 'Unproved VC: arithmetic ' "$tmp/error"
 # Struct invariants alone affect strict, but private claims do not.
 probe="$tmp/contract"
 printf '%s\n' '(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))' >"$probe"
