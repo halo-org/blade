@@ -15,10 +15,10 @@ REF = ROOT / 'bench' / 'ref_c'
 
 def suites(bench):
     # Required suites must fail visibly if deleted, not vanish from discovery.
-    for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot'):
+    for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot', 'bootstrap'):
         script = TEST / f'test_{stage}.py'
         if stage in ('hex0', 'asm0') or script.is_file():
-            extra = ['--bench'] if bench and stage == 'grammar' else []
+            extra = ['--bench'] if bench and stage in ('grammar', 'bootstrap') else []
             yield stage, [sys.executable, script, *extra]
     for stage in ('isa_x86_64', 'dst', 'proof_kernel'):
         path = TEST / stage

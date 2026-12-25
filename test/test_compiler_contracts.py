@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from test_audit_gate import ROOT, S1, constant, forms, gate, native, require, size, walk
 from test_lisp0 import build, check_elf
 
-MODULES = 'arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval main'.split()
+MODULES = 'arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval direct main'.split()
 
 
 def audit(files):
@@ -60,6 +60,11 @@ def resources(functions):
     # callee budgets separately. These are structural ceilings, not timings.
     # A necessary (not sufficient) check for *all* procedures: even one
     # direct call must fit alongside the local expression tree.
+    # The syntax-directed emitter has two mutually recursive components.
+    # Members share a budget; charging the full component again on an
+    # internal edge would demand a strictly decreasing cycle of integers.
+    components = [{'expression', 'place', 'apply', 'invoke', 'argument', 'arith'},
+                  {'block', 'statement'}]
     for (module, name), parts in functions.items():
         nodes = [node for node in walk(parts['body']) if isinstance(node, tuple)]
         for node in nodes:
@@ -70,7 +75,13 @@ def resources(functions):
             if candidates:
                 key = (module, callee) if (module, callee) in functions else candidates[0]
                 steps = int(dict(functions[key]['bounds'])['steps'])
-                require(steps + len(nodes) <= int(dict(parts['bounds'])['steps']),
+                ceiling = int(dict(parts['bounds'])['steps'])
+                if module == key[0] == 'Direct' and any(
+                        {callee, name} <= group for group in components):
+                    require(ceiling == steps and ceiling >= 257 * len(nodes),
+                            f'{module}.{name}: inconsistent recursive budget for {callee}')
+                    continue
+                require(steps + len(nodes) <= ceiling,
                         f'{module}.{name}: inadequate steps for {callee}')
 
     def get(name, field):
@@ -99,7 +110,13 @@ def resources(functions):
 
     compile_heap = mapped(get('compile', 'body'))
     require(compile_heap == bound('compile', 'heap'), 'compile mmap budget')
-    require(compile_heap + mapped(get('main', 'body')) == bound('main', 'heap'), 'main mmap budget')
+    core_heap = mapped(get('build-core', 'body'))
+    require(core_heap == bound('build-core', 'heap'), f'build-core mmap budget {core_heap}')
+    # Only one of the two CLI forms allocates its working set.
+    core_cli = mapped(get('main', 'body')[0])
+    single_cli = mapped(get('main', 'body')) - core_cli
+    total = max(compile_heap + single_cli, core_heap + core_cli)
+    require(total == bound('main', 'heap'), f'main mmap budget {total}')
 
     # Four words/record, <=30 decision literals. Each new clause can
     # restart up to 30 decisions; solving also replays the final certificate.
@@ -120,7 +137,11 @@ def resources(functions):
                     + 64*(cost('equal-bytes', 'lower') + body))
     main = (compile_cost + 3*cost('equal-bytes') + 2*cost('save')
             + (1+1048577)*local('main'))
-    for name, total in [('verify', verify), ('solve', solve), ('verify-body', body),
+    # At most 62 input files plus mode and output checks. Include the
+    # argument-dispatch overhead even on the single-module path.
+    core = 62*(cost('file') + local('build-core')) + cost('assemble') + local('build-core')
+    main = max(main, core + cost('save')) + 65*cost('equal-bytes') + 66*local('main')
+    for name, total in [('build-core', core), ('verify', verify), ('solve', solve), ('verify-body', body),
                         ('backend', backend), ('compile', compile_cost), ('main', main)]:
         require(bound(name) == total, f'{name}: {bound(name)} steps vs structural budget {total}')
     print(f'main_heap={bound("main", "heap")} main_step_ceiling={main}')
@@ -149,8 +170,8 @@ def native_stacks(image, declarations):
     after = dict(zip(asm, list(asm)[1:]))
     # Each function includes the return address and excludes caller-owned
     # arguments. Compute maximum simultaneous consumption, not a frame sum.
-    @cache
-    def peak(start):
+    def frame(start):
+        calls = {}
         pending, seen, high, recursion = [(start, 8)], {}, 0, 0
         while pending:
             pc, depth = pending.pop()
@@ -174,12 +195,14 @@ def native_stacks(image, declarations):
                 depth += (1 if op == 'sub' else -1)*int(arg.split(',')[0][1:], 0)
             elif op == 'call':
                 target = int(arg, 0)
-                if target == start:
-                    require(names[start] == ('Fmt','emit'), 'unbounded recursion')
+                if target == start and names[start] != ('Direct','expression'):
+                    require(names[start] in {('Fmt','emit'), ('Direct','width'),
+                                             ('Direct','resolve-type')},
+                            f'unbounded recursion at {names[start]}')
                     recursion = max(recursion, depth)
                 else:
                     require(target in names, f'missing call target {target:x}')
-                    high = max(high, depth + peak(target))
+                    calls[target] = max(depth, calls.get(target, 0))
             elif op.startswith('j'):
                 target = int(arg, 0)
                 if target >= starts[0]:
@@ -188,9 +211,30 @@ def native_stacks(image, declarations):
                     continue
             high = max(high, depth)
             pending.append((after[pc], depth))
-        # Up to 256 open lists followed by one leaf, starting at indent 0.
-        return high + 256*recursion
+        # Array elements are scalar or named records; other self-recursion
+        # is bounded by the parser's 256 open lists followed by one leaf.
+        count = 1 if names[start] == ('Direct','width') else 256
+        return high, calls, count*recursion
 
+    frames = {pc: frame(pc) for pc in names}
+    # Removing calls into expression and block breaks the two emitter
+    # cycles. Each re-entry descends a syntax level, except resolving a
+    # constant name to its literal (at most once, always a leaf).
+    roots = {pc for pc, name in names.items()
+             if name in {('Direct','expression'), ('Direct','block')}}
+    previous = dict.fromkeys(roots, 0)
+
+    @cache
+    def peak(pc):
+        high, calls, extra = frames[pc]
+        for target, depth in calls.items():
+            child = previous[target] if target in roots else peak(target)
+            high = max(high, depth + child)
+        return high + extra
+
+    for _ in range(257):
+        previous = {pc: peak(pc) for pc in roots}
+        peak.cache_clear()
     return {name: peak(pc) for pc, name in names.items()}
 
 
