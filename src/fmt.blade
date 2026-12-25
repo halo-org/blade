@@ -8,7 +8,8 @@
     (output (mut-slice u8) 32)
     (count u64 48)
     (column u64 56)
-    (audit-only bool 64))
+    (audit-only bool 64)
+    (inline-body bool 65))
 
   (const Unlimited u64 16777217)
 
@@ -16,24 +17,14 @@
     (bounds (stack 24) (steps 96))
 
     (body
-      (when (== k TokCond)
-        (body
-          (return 0)))
-      (when (or (== k TokOn) (== k TokMatch))
-        (body
-          (return 1)))
+      (when (== k TokCond) (body (return 0)))
+      (when (or (== k TokOn) (== k TokMatch)) (body (return 1)))
       (when (or (or (== k TokModule) (== k TokIf)) (or (== k TokWhen) (== k TokWhile)))
         (body
           (return 1)))
-      (when (or (== k TokStruct) (== k TokEnum))
-        (body
-          (return 2)))
-      (when (or (== k TokFn) (== k TokFor))
-        (body
-          (return 3)))
-      (when (or (== k TokSpec) (or (== k TokProof) (== k TokBody)))
-        (body
-          (return 0)))
+      (when (or (== k TokStruct) (== k TokEnum)) (body (return 2)))
+      (when (or (== k TokFn) (== k TokFor)) (body (return 3)))
+      (when (or (== k TokSpec) (or (== k TokProof) (== k TokBody))) (body (return 0)))
       (return Unlimited)))
 
   (fn emit-byte (params (w (ref Writer)) (c u8)) bool
@@ -48,9 +39,7 @@
 
     (body
       (let n w.count)
-      (when (>= n (len w.output))
-        (body
-          (return false)))
+      (when (>= n (len w.output)) (body (return false)))
       (put w.output n c)
       (set! w.count (+ n 1))
       (if (== c 10)
@@ -69,9 +58,7 @@
 
     (body
       (let pos w.count)
-      (when (>= indent (- (len w.output) pos))
-        (body
-          (return false)))
+      (when (>= indent (- (len w.output) pos)) (body (return false)))
       (put w.output pos 10)
       (let end (+ (+ pos 1) indent))
       (for i (+ pos 1) end
@@ -113,6 +100,24 @@
       (set! w.column (+ w.column size))
       (return true)))
 
+  (meta guard-layout
+    "Keep a when, on or case body inline when it holds one return, call, set!, put or assert and the whole form fits within 88 columns.")
+
+  (fn single-action (params (nodes (slice Node)) (parent u32) (first u64) (end u64))
+    bool
+    (uses (read nodes))
+    (bounds (stack 48) (steps 64))
+
+    (body
+      (when (and (!= parent TokWhen) (and (!= parent TokOn) (!= parent TokCase)))
+        (body
+          (return false)))
+      (when (>= first end) (body (return false)))
+      (let action (ref (at nodes first)))
+      (when (!= action.end end) (body (return false)))
+      (let k action.kind)
+      (return (or (== k 50) (or (== k 23) (or (== k 51) (or (== k 47) (== k 17))))))))
+
   (fn emit (params (w (ref Writer)) (n u64) (indent u64) (tail u64)) bool
     (meta stack-fuel 4)
     (uses (write w))
@@ -133,22 +138,20 @@
       (by preorder-subtree))
 
     (body
-      (when (or (>= n (len w.nodes)) (> indent 512))
-        (body
-          (return false)))
+      (when (or (>= n (len w.nodes)) (> indent 512)) (body (return false)))
       (let h (ref (at w.nodes n)))
       (let last h.end)
-      (when (or (<= last n) (> last (len w.nodes)))
-        (body
-          (return false)))
+      (when (or (<= last n) (> last (len w.nodes))) (body (return false)))
       (when (not (is-head h.kind))
         (body
           (return (and (== last (+ n 1)) (emit-text w h)))))
       (let wide (> (+ (+ w.column h.flat) tail) 88))
-      (when (not (and (emit-byte w 40) (emit-text w h)))
-        (body
-          (return false)))
+      (when (not (and (emit-byte w 40) (emit-text w h))) (body (return false)))
       (var keep u64 (header h.kind))
+      (when w.inline-body
+        (body
+          (set! w.inline-body false)
+          (set! keep Unlimited)))
       (when (== h.kind TokCase)
         (body
           (set! keep 1)
@@ -161,9 +164,7 @@
           (and (< (+ n 2) last) (== (field (at w.nodes (+ n 2)) kind) TokGeneric)))
         (body
           (set! keep (+ 3 (u64 (== h.kind TokFn))))))
-      (when (and w.audit-only (== h.kind TokSpec))
-        (body
-          (set! keep 2)))
+      (when (and w.audit-only (== h.kind TokSpec)) (body (set! keep 2)))
       (var i u64 (+ n 1))
       (var index u64 0)
       (var prev u32 0)
@@ -174,17 +175,18 @@
           (let child (ref (at w.nodes i)))
           (let k child.kind)
           (let next child.end)
-          (when (or (<= next i) (> next last))
-            (body
-              (return false)))
+          (when (or (<= next i) (> next last)) (body (return false)))
           (when (and w.audit-only (or (== k TokProof) (== k TokBody)))
             (body
               (return (emit-byte w 41))))
           (var suffix u64 0)
-          (when (== next last)
-            (body
-              (set! suffix (+ tail 1))))
-          (let pair (and w.audit-only (and (== h.kind TokFn) (== k TokBounds))))
+          (when (== next last) (body (set! suffix (+ tail 1))))
+          (let pair
+            (or
+              (and w.audit-only (and (== h.kind TokFn) (== k TokBounds)))
+              (and
+                (and (not wide) (== k TokBody))
+                (single-action w.nodes h.kind (+ i 1) next))))
           (let split
             (or
               (and (not pair) (>= index keep))
@@ -200,19 +202,12 @@
                     (and (== h.kind TokFn) (== k TokBody)))
                   (and (== h.kind TokBody) (or (== prev TokFor) (== prev TokWhile))))
                 (body
-                  (when (not (emit-byte w 10))
-                    (body
-                      (return false)))))
-              (when (not (line w (+ indent 2)))
-                (body
-                  (return false))))
+                  (when (not (emit-byte w 10)) (body (return false)))))
+              (when (not (line w (+ indent 2))) (body (return false))))
             (body
-              (when (not (emit-byte w 32))
-                (body
-                  (return false)))))
-          (when (not (emit w i (+ indent 2) suffix))
-            (body
-              (return false)))
+              (when (not (emit-byte w 32)) (body (return false)))))
+          (set! w.inline-body (and pair (== k TokBody)))
+          (when (not (emit w i (+ indent 2) suffix)) (body (return false)))
           (set! prev k)
           (set! index (+ index 1))
           (set! i next)))
@@ -230,9 +225,7 @@
         (implies (> result 0) (canonical-output src nodes out result specs))))
 
     (body
-      (when (== (len nodes) 0)
-        (body
-          (return 0)))
+      (when (== (len nodes) 0) (body (return 0)))
       (var w Writer)
       (set! w.source src)
       (set! w.nodes nodes)
@@ -240,6 +233,7 @@
       (set! w.count 0)
       (set! w.column 0)
       (set! w.audit-only specs)
+      (set! w.inline-body false)
       (if specs
         (body
           (var i u64 1)
@@ -250,9 +244,7 @@
               (let h (ref (at nodes i)))
               (let k h.kind)
               (let next h.end)
-              (when (or (<= next i) (> next (len nodes)))
-                (body
-                  (return 0)))
+              (when (or (<= next i) (> next (len nodes))) (body (return 0)))
               (when
                 (or
                   (or (== k TokFn) (== k TokAxiom))

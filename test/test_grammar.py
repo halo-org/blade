@@ -166,6 +166,38 @@ def verify(exe, bench):
     assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body', 'while', 'return']
     assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
     assert '          (assert true)\n          (for i 0 n\n' in formatted
+    # Flat single-action guards stay on one line up to 88 columns including closes.
+    guard_src = function(
+        '(when true (body (call step n))) '
+        '(when true (body (set! n 1))) '
+        '(when true (body (put a 0 1))) '
+        '(when true (body (assert true))) '
+        '(when true (body (let k 1))) '
+        '(when true (body (return 1) (return 2))) '
+        '(cond (on (== n 0) (body (return 0))) (body (return n))) '
+        '(match x (case A (body (return 1))) (case B v (body (return v)))) '
+        '(when (== n 0) (body (return n)))')
+    guard_fmt = run_cli(exe, 'fmt', data=guard_src)
+    assert guard_fmt == run_cli(exe, 'fmt', data=guard_fmt)
+    for flat in [
+        '      (when true (body (call step n)))',
+        '      (when true (body (set! n 1)))',
+        '      (when true (body (put a 0 1)))',
+        '      (when true (body (assert true)))',
+        '        (on (== n 0) (body (return 0)))',
+        '        (case A (body (return 1)))',
+        '        (case B v (body (return v))))',
+        '      (when (== n 0) (body (return n))))))',
+    ]:
+        assert flat in guard_fmt, flat
+    assert '      (when true\n        (body\n          (let k 1)))' in guard_fmt
+    assert '      (when true\n        (body\n          (return 1)\n          (return 2)))' in guard_fmt
+    # Exact 88 vs 89 column boundary, including indent and trailing closes.
+    fit88 = run_cli(exe, 'fmt', data=function(f'(when x (body (return {"a" * 54})))'))
+    over89 = run_cli(exe, 'fmt', data=function(f'(when x (body (return {"a" * 55})))'))
+    line88 = f'      (when x (body (return {"a" * 54})))))' + ')'
+    assert len(line88) == 88 and line88 in fit88
+    assert f'      (when x\n        (body\n          (return {"a" * 55}))))))' in over89
     rng = Random(17)
     total=0
     for f in FILES:

@@ -153,4 +153,15 @@ cmp "$d/view" "$d/other"
 [ "$(grep -c '(spec' "$d/view")" -eq 6 ]
 grep -q '(axiom put8 ' "$d/view"
 if grep -Eq '[(](proof|body|invariant)' "$d/view"; then fail 'audit leaked erased terms'; fi
-printf 'erasure_checks=5\n'
+# Flat single-action guards stay inline up to 88 columns including closes.
+fn '(when x (body (return aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)))' >"$d/fit88"
+"$blade" fmt "$d/fit88" >"$d/fmt"
+grep -Fxq '      (when x (body (return aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa))))))' "$d/fmt"
+fn '(when x (body (return aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)))' >"$d/over89"
+"$blade" fmt "$d/over89" >"$d/fmt"
+grep -Fxq '      (when x' "$d/fmt"
+fn '(cond (on ok (body (return 1))) (body (return 2))) (match x (case A v (body (return v))))' >"$d/arms"
+"$blade" fmt "$d/arms" >"$d/fmt"
+grep -Fxq '        (on ok (body (return 1)))' "$d/fmt"
+grep -Fxq '        (case A v (body (return v)))))))' "$d/fmt"
+printf 'erasure_checks=9\n'

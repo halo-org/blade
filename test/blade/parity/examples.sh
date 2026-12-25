@@ -6,10 +6,12 @@ for example in quicksort slab elf64; do
             "  (type Page u32)") continue;;
             *") Page") line="${line%Page}u32";;
             '  (import)') line='  (import Primitives)';;
-            '      (when (<= (len a) 1)') printf '      (let before (bag a))\n';;
+            '      (when (<= (len a) 1) (body (return unit)))')
+                printf '      (let before (bag a))\n'
+                line='      (when (<= (len a) 1) (body (call verify-sorted a before) (return unit)))';;
             '          (when (<= (at a j) pivot)') printf '          (call partition a split j pivot before)\n';;
             '      (call swap a last split)') printf '      (call partition a split last pivot before)\n';;
-            *'(return unit)'*)
+            '      (return unit))))')
                 if [ "$example" = quicksort ]; then printf '      (call verify-sorted a before)\n'; fi;;
         esac
         printf '%s\n' "$line"

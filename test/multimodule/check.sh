@@ -30,8 +30,8 @@ reject() {
 changed=0
 while IFS= read -r line; do
     case $line in
-        *'(return 4)))')
-            printf '%s\n' '              (when (> (field v kind) 10) (body (put cert 1 0)))'
+        *'(body (return 4)))')
+            line="${line%' (return 4)))'} (when (> (field v kind) 10) (body (put cert 1 0))) (return 4)))"
             changed=$((changed + 1)) ;;
     esac
     printf '%s\n' "$line"
