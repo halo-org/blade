@@ -14,6 +14,7 @@ for mode in dev release; do
     if [[ $mode == release ]]; then
         grep -aqF $'\x0f\x4d\xc2' "$d/leaf"
         grep -aqF $'\x0f\x94\xc0\x08\xc2' "$d/test"
+        grep -aqF $'\x85\xd2\x48\x0f\x45\xc1' "$d/test"
         grep -aqF $'\x80\x3c\x0e' "$d/test"
         grep -aqF $'\x0f\x50\xd3' "$d/test"
         grep -aqF $'\xc4\xe2\x75' "$d/test"
@@ -29,7 +30,8 @@ for mode in dev release; do
         'scan past the slice before the limit in byte loop' \
         'short common prefix cannot match any alternative even at position zero' \
         'unknown key matches the first byte but none of the remaining bytes' \
-        'position outside the slice must fail even if its end would wrap around'; do
+        'position outside the slice must fail even if its end would wrap around' \
+        'nested condition chooses a trapping slice read when neither safe alternative has been selected'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
