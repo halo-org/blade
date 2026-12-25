@@ -46,7 +46,7 @@ function exercise(name, exports) {
         }
         return count;
     }
-if (exports.memory.buffer.byteLength < 131072) exports.memory.grow(1);
+    if (exports.memory.buffer.byteLength < 131072) exports.memory.grow(1);
     const u8 = new Uint8Array(exports.memory.buffer), u32 = new Uint32Array(u8.buffer);
     if (name === 'qsort') {
         const inputs = [[], [3], [9,2], [0xffffffff, 5, 0, 5], Array(96).fill(7),
@@ -165,4 +165,32 @@ for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(put p 0 0) (return 0)').replace('(p u32)', '(p (slice u8))'),
         fixture('(when true (body (let x 7))) (return x)'),
         fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source, 4);
-console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
+
+const linear = (body, pages = '1') => fixture(body).replace('(import)', '(import) (meta pages '+pages+')');
+writeFileSync(sample, linear('(assert (!= p 0)) (call fill p 255 16) ' +
+    '(call store32 p 0x12345678 1) (call copy (+ p 2) (+ p 1) 8) ' +
+    '(call store64 p (load64 p 2) 8) (return (load32 p 8))'));
+const memoryOps = load(compile(sample, 'linear'));
+assert.equal(memoryOps.memory.buffer.byteLength, 65536);
+assert.equal(memoryOps.run(3), 0x12345678);
+assert.deepEqual([...new Uint8Array(memoryOps.memory.buffer,3,16)],
+    [255,120,120,86,52,18,255,255,120,86,52,18,255,255,255,255]);
+assert.throws(() => memoryOps.run(0), WebAssembly.RuntimeError);
+assert.throws(() => memoryOps.run(65521), WebAssembly.RuntimeError);
+writeFileSync(sample, linear('(return (load32 p 4))'));
+assert.throws(() => load(compile(sample, 'offset')).run(-4), WebAssembly.RuntimeError);
+writeFileSync(sample, linear('(return (choose (shr-s p 5) 7 (gt64 (load64 0) (load64 8))))'));
+const typed = load(compile(sample, 'typed'));
+const wideValues = new BigUint64Array(typed.memory.buffer, 0, 2);
+wideValues.set([1n << 63n, (1n << 63n)-1n]);
+assert.equal(typed.run(-128), -4);
+wideValues.reverse();
+assert.equal(typed.run(-128), 7);
+for (const source of [fixture('(return (load32 p))'), linear('(return p)', '0'),
+        linear('(return p)', '65537'), linear('(return p)', '1) (meta pages 2'),
+        linear('(return (load32 p p))'), linear('(return (load32 p 4294967296))'),
+        linear('(return (load8 p 0 0))'), linear('(return (load64 p))'),
+        linear('(call store64 p (load32 p)) (return p)'),
+        linear('(call store128 p (loadf p)) (return p)'),
+        linear('(call copy p p) (return p)'), linear('(return (choose p 0))')]) reject(source, 4);
+console.log('stage0_dev_release_equal=true wide_leb=true typed_linear_memory=true negative_cases=26');

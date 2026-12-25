@@ -1,0 +1,199 @@
+(module TreeOps
+  (export run)
+  (import)
+
+  (meta pages 280)
+
+  (meta layout
+    "Nodes are 128 bytes. Key counts and slots are byte offsets: keys at 4, children at 64, minimum 28, maximum 60. Store allocation cursor at 0, nodes above input and result arrays.")
+
+  (fn alloc-node (params) u32
+    (uses linear)
+    (bounds (stack 64) (heap 0) (steps 512))
+
+    (body
+      (let p (load32 0))
+      (call store32 0 (+ p 128))
+      (call fill p 0 128)
+      (return p)))
+
+  (fn slot (params (p u32) (key u32)) u32
+    (uses linear)
+    (bounds (stack 64) (heap 0) (steps 1024))
+
+    (body
+      (var i u32 0)
+      (let n (load32 p))
+      (while (and (< i n) (< (load32 (+ p i) 4) key))
+        (body
+          (set! i (+ i 4))))
+      (return i)))
+
+  (fn lookup (params (root u32) (key u32)) u32
+    (uses linear)
+    (bounds (stack 128) (heap 0) (steps 16384))
+
+    (body
+      (var p u32 root)
+      (while p
+        (body
+          (let i (slot p key))
+          (let a (+ p i))
+          (when (& (< i (load32 p)) (== (load32 a 4) key))
+            (body
+              (return key)))
+          (set! p (load32 a 64))))
+      (return 0)))
+
+  (fn split (params (p u32) (i u32)) unit
+    (uses linear)
+    (bounds (stack 256) (heap 0) (steps 4096))
+
+    (body
+      (let a (+ p i))
+      (let left (load32 a 64))
+      (let right (alloc-node))
+      (call store32 left 28)
+      (call store32 right 28)
+      (call copy (+ right 4) (+ left 36) 28)
+      (call copy (+ right 64) (+ left 96) 32)
+      (let n (load32 p))
+      (let shift (- n i))
+      (call copy (+ a 8) (+ a 4) shift)
+      (call copy (+ a 72) (+ a 68) shift)
+      (call store32 a (load32 left 32) 4)
+      (call store32 a right 68)
+      (call store32 p (+ n 4))
+      (return unit)))
+
+  (fn insert (params (root u32) (key u32)) u32
+    (uses linear)
+    (bounds (stack 512) (heap 0) (steps 131072))
+
+    (body
+      (var top u32 root)
+      (when (== (load32 root) 60)
+        (body
+          (set! top (alloc-node))
+          (call store32 top root 64)
+          (call split top 0)))
+      (var p u32 top)
+      (while (load32 p 64)
+        (body
+          (let i (slot p key))
+          (var a u32 (+ p i))
+          (when (== (load32 (load32 a 64)) 60)
+            (body
+              (call split p i)
+              (when (< (load32 a 4) key)
+                (body
+                  (set! a (+ a 4))))))
+          (set! p (load32 a 64))))
+      (let j (slot p key))
+      (let b (+ p j))
+      (let n (load32 p))
+      (call copy (+ b 8) (+ b 4) (- n j))
+      (call store32 b key 4)
+      (call store32 p (+ n 4))
+      (return top)))
+
+  (fn repair (params (p u32) (i u32)) unit
+    (uses linear)
+    (bounds (stack 256) (heap 0) (steps 4096))
+
+    (body
+      (let n (load32 p))
+      (let s (choose (- i 4) i (== i n)))
+      (let sep (+ p s))
+      (let a (load32 sep 64))
+      (let b (load32 sep 68))
+      (let left (load32 a))
+      (let right (load32 b))
+      (let end (+ a left))
+      (when (> left 28)
+        (body
+          (call copy (+ b 8) (+ b 4) right)
+          (call copy (+ b 68) (+ b 64) (+ right 4))
+          (call store32 b (load32 end 64) 64)
+          (call store32 b (load32 sep 4) 4)
+          (call store32 sep (load32 end) 4)
+          (call store32 a (- left 4))
+          (call store32 b (+ right 4))
+          (return unit)))
+      (call store32 end (load32 sep 4) 4)
+      (if (> right 28)
+        (body
+          (call store32 end (load32 b 64) 68)
+          (call store32 sep (load32 b 4) 4)
+          (call copy (+ b 4) (+ b 8) (- right 4))
+          (call copy (+ b 64) (+ b 68) right)
+          (call store32 a (+ left 4))
+          (call store32 b (- right 4)))
+        (body
+          (call copy (+ end 8) (+ b 4) right)
+          (call copy (+ end 68) (+ b 64) (+ right 4))
+          (call store32 a (+ (+ left right) 4))
+          (let shift (- (- n s) 4))
+          (call copy (+ sep 4) (+ sep 8) shift)
+          (call copy (+ sep 68) (+ sep 72) shift)
+          (call store32 p (- n 4))))
+      (return unit)))
+
+  (fn erase (params (p u32) (key u32)) unit
+    (uses linear)
+    (bounds (stack 16384) (heap 0) (steps 262144))
+
+    (body
+      (let i (slot p key))
+      (let a (+ p i))
+      (let n (load32 p))
+      (let hit (& (< i n) (== (load32 a 4) key)))
+      (when (== (load32 p 64) 0)
+        (body
+          (assert hit)
+          (call copy (+ a 4) (+ a 8) (- (- n i) 4))
+          (call store32 p (- n 4))
+          (return unit)))
+      (let child (load32 a 64))
+      (var target u32 key)
+      (when hit
+        (body
+          (var pred u32 child)
+          (while (load32 pred 64)
+            (body
+              (set! pred (load32 (+ pred (load32 pred)) 64))))
+          (set! target (load32 (+ pred (load32 pred))))
+          (call store32 a target 4)))
+      (call erase child target)
+      (when (< (load32 child) 28)
+        (body
+          (call repair p i)))
+      (return unit)))
+
+  (fn run (params (ins u32) (queries u32) (removes u32) (found u32) (root u32)) unit
+    (uses linear)
+    (bounds (stack 32768) (heap 0) (steps 1099511627776))
+    (spec
+      (requires
+        (permutations ins queries removes 500000)
+        (disjoint-arrays-between ins queries removes found root 4 8100000))
+      (ensures (equal-arrays queries found 500000) (empty-tree root)))
+
+    (body
+      (call store32 0 8100000)
+      (var top u32 (alloc-node))
+      (for i 0 500000
+        (body
+          (set! top (insert top (load32 (+ ins (<< i 2)))))))
+      (for j 0 500000
+        (body
+          (let off (<< j 2))
+          (call store32 (+ found off) (lookup top (load32 (+ queries off))))))
+      (for k 0 500000
+        (body
+          (call erase top (load32 (+ removes (<< k 2))))
+          (when (== (load32 top) 0)
+            (body
+              (set! top (load32 top 64))))))
+      (call store32 root top)
+      (return unit))))
