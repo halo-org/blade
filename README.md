@@ -67,7 +67,9 @@ of memory. The drivers use Linux `/proc` and can pin benchmarks with `taskset`.
 ```
 
 - `check.sh` builds in a temporary directory by default. It checks syntax,
-  formatting and the public contract and trust view. It is not a proof run.
+  formatting and the public contract and trust view. It reports proved and
+  unproved clauses. Use [`audit --status`](docs/architecture.md#contract-proof-status)
+  to inspect each clause. An accepted contract need not be proved.
 - `test.sh` rebuilds in `build/` and includes all eight workload checksums.
   `--full` adds compiler contract, grammar, replay, seed, kernel and ARM64
   checks. Neither mode boots the Multiboot2 guest.

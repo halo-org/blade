@@ -84,4 +84,9 @@ while read -r tag name rest; do
             done ;;
     esac
 done <"$tmp/view"
+# Keep stdout byte-identical to the public trust view.
+"$blade" audit --status "$@" >"$tmp/status"
+"$build/blade1" audit --status "$@" >"$tmp/dev-status"
+cmp "$tmp/status" "$tmp/dev-status" >&2
+grep '^proved_clauses=' "$tmp/status" >&2
 cat "$tmp/view"
