@@ -1,0 +1,265 @@
+(module AsyncDst
+  (export main)
+  (import Frames FrameCorpus)
+
+  (meta boundaries
+    "Check every length byte, including maximum frames split into one-byte reads, backpressure, drain after FIN, truncated input, bad acknowledgements and sticky terminal actions.")
+
+  (fn boundary (params (length u64)) unit
+    (bounds (stack 1064) (steps 361391))
+
+    (body
+      (var s FrameState)
+      (let r (ref s))
+      (var buf (array u8 64))
+      (put buf 0 length)
+      (let header (frame-step r FrameEvent.Input (window buf 0 1) 0))
+      (assert (== header.consumed 1))
+      (when (or (== length 0) (> length 63))
+        (body
+          (assert (== header.action FrameAction.Malformed))
+          (return unit)))
+      (assert (== header.action FrameAction.Read))
+      (assert (== header.end (+ length 1)))
+      (for i 1 64
+        (body
+          (when (<= i length)
+            (body
+              (put buf i (+ 31 i))
+              (let p (frame-step r FrameEvent.Input (window buf i 1) 0))
+              (assert (== p.consumed 1))
+              (assert (== (at s.data i) (at buf i)))))))
+
+      (let blocked (frame-step r FrameEvent.Input buf 0))
+      (assert (== blocked.action FrameAction.Write))
+      (assert (== blocked.consumed 0))
+      (let fin (frame-step r FrameEvent.Eof "" 0))
+      (assert (== fin.action FrameAction.Write))
+      (let partial (frame-step r FrameEvent.Sent "" 1))
+      (assert (== partial.start 1))
+      (assert (== partial.end (+ length 1)))
+      (let done (frame-step r FrameEvent.Sent "" length))
+      (assert (== done.action FrameAction.Closed))
+      (let sticky (frame-step r FrameEvent.Reset "" 0))
+      (assert (== sticky.action FrameAction.Closed))
+      (return unit)))
+
+  (fn errors (params) unit
+    (bounds (stack 872) (steps 20877))
+
+    (body
+      (var a FrameState)
+      (var b FrameState)
+      (var buf (array u8 4))
+      (put buf 0 1)
+      (put buf 2 1)
+      (let start (frame-step (ref a) FrameEvent.Input (window buf 0 1) 0))
+      (assert (== start.action FrameAction.Read))
+      (let short (frame-step (ref a) FrameEvent.Eof "" 0))
+      (assert (== short.action FrameAction.Malformed))
+      (let first (frame-step (ref b) FrameEvent.Input buf 0))
+      (assert (== first.consumed 2))
+      (let bad (frame-step (ref b) FrameEvent.Sent "" 0xffffffffffffffff))
+      (assert (== bad.action FrameAction.Malformed))
+      (return unit)))
+
+  (struct Peer (layout 48 8)
+    (off u64 0)
+    (end u64 8)
+    (out u64 16)
+    (burst u64 24)
+    (replies u64 32)
+    (deadline u64 40))
+
+  (meta scheduler
+    "Use the high bits of a 32-bit LCG for delivery order. Streams 0..3 must finish. Peers 4 and 5 send only a prefix and then reset or reach a virtual idle deadline. Ordinary peers retain coalesced input until consumed.")
+
+  (fn choose (params (id u64) (p (ref Peer)) (s (ref FrameState)) (now u64) (rand u64))
+    FrameEvent
+    (uses (write p) (read s))
+    (bounds (stack 56) (steps 115))
+
+    (body
+      (when (>= id 4)
+        (body
+          (when (== p.off 0)
+            (body
+              (set! p.end 1)
+              (set! p.deadline (+ now (+ 30 (% rand 23))))
+              (return FrameEvent.Input)))
+          (when (== id 4)
+            (body
+              (return FrameEvent.Reset)))
+          (when (>= now p.deadline)
+            (body
+              (return FrameEvent.Timeout)))
+          (return FrameEvent.Again)))
+      (when (and (== p.burst 0) (== (% rand 8) 0))
+        (body
+          (set! p.burst (+ 2 (% (>> rand 3) 4)))))
+      (when (> p.burst 0)
+        (body
+          (set! p.burst (- p.burst 1))
+          (return FrameEvent.Again)))
+      (when (== s.action FrameAction.Write)
+        (body
+          (return FrameEvent.Sent)))
+      (when (== p.off 256)
+        (body
+          (return FrameEvent.Eof)))
+      (when (== p.off p.end)
+        (body
+          (let stop (+ p.off (+ 1 (% (>> rand 3) 96))))
+          (set! p.end (select (<= stop 256) (u64 stop) (u64 256)))))
+      (return FrameEvent.Input)))
+
+  (meta record
+    "Trace each delivered event as ten bytes: slot, little-endian virtual time, event, offered bytes, acknowledged bytes, consumed bytes, action, start, end. Check echoed bytes directly against the immutable request stream before acknowledging them. Each seed must cover short sends, coalesced input and both directions of EAGAIN bursts.")
+
+  (fn tick
+    (params
+      (s (ref FrameState))
+      (p (ref Peer))
+      (event FrameEvent)
+      (rand u64)
+      (wire (slice u8))
+      (log (mut-slice u8))) u64
+    (uses (read wire) (write p s log))
+    (bounds (stack 584) (steps 5734))
+
+    (body
+      (let before (frame-plan s))
+      (var offer u64 0)
+      (var sent u64 0)
+      (var flags u64 0)
+      (when (== event FrameEvent.Input)
+        (body
+          (set! offer (- p.end p.off))))
+      (when (== event FrameEvent.Sent)
+        (body
+          (let pending (- before.end before.start))
+          (let count (+ 1 (% rand 13)))
+          (set! sent (select (< count pending) count pending))
+          (assert (> sent 0))
+          (when (< sent pending)
+            (body
+              (set! flags 1)))
+          (for i 0 13
+            (body
+              (when (< i sent)
+                (body
+                  (assert (== (at s.data (+ before.start i)) (at wire (+ p.out i))))))))
+
+          (set! p.out (+ p.out sent))))
+      (let next (frame-step s event (window wire p.off offer) sent))
+      (assert (<= next.consumed offer))
+      (set! p.off (+ p.off next.consumed))
+      (when (< next.consumed offer)
+        (body
+          (set! flags 2)))
+      (when (== event FrameEvent.Again)
+        (body
+          (assert (== next.action before.action))
+          (assert (== next.start before.start))
+          (assert (== next.end before.end))
+          (when (> p.burst 0)
+            (body
+              (set! flags (select (== next.action FrameAction.Write) 4 8))))))
+      (when (and (== event FrameEvent.Sent) (== next.action FrameAction.Read))
+        (body
+          (set! p.replies (+ p.replies 1))))
+      (put log 0 (u8 event))
+      (put log 1 offer)
+      (put log 2 sent)
+      (put log 3 next.consumed)
+      (put log 4 (u8 next.action))
+      (put log 5 next.start)
+      (put log 6 next.end)
+      (return flags)))
+
+  (fn simulate (params (seed u64) (trace (mut-slice u8))) u64
+    (uses (write trace))
+    (bounds (stack 3080) (steps 24704022))
+
+    (body
+      (var peers (array Peer 6))
+      (var slots (array FrameState 6))
+      (var src (array u8 1536))
+      (for id 0 6
+        (body
+          (call requests (window src (* id 256) 256) id)))
+
+      (var complete u64 0)
+      (var flags u64 0)
+      (var time u64 0)
+      (var used u64 0)
+      (for turn 0 4096
+        (body
+          (when (== complete 6)
+            (body
+              (assert (== flags 15))
+              (return used)))
+          (set! seed (& (+ (* seed 1664525) 1013904223) 0xffffffff))
+          (let id (% (>> seed 16) 6))
+          (let delta (+ 1 (& (>> seed 8) 7)))
+          (set! time (+ time delta))
+          (let s (ref (at slots id)))
+          (let p (ref (at peers id)))
+          (when (<= s.action FrameAction.Write)
+            (body
+              (let rand (& (>> seed 3) 8191))
+              (let event (choose id p s time rand))
+              (put trace used id)
+              (put trace (+ used 1) (u8 time))
+              (put trace (+ used 2) (u8 (>> time 8)))
+              (let seen
+                (tick s p event rand
+                  (window src (* id 256) 256)
+                  (window trace (+ used 3) 7)))
+              (set! used (+ used 10))
+              (set! flags (| flags seen))
+              (when (> s.action FrameAction.Write)
+                (body
+                  (when (< id 4)
+                    (body
+                      (assert (== s.action FrameAction.Closed))
+                      (assert (== p.out 256))
+                      (assert (== p.replies 8))))
+                  (when (== id 4)
+                    (body
+                      (assert (== s.action FrameAction.Reset))))
+                  (when (== id 5)
+                    (body
+                      (assert (== s.action FrameAction.Expired))
+                      (assert (>= time p.deadline))))
+                  (set! complete (+ complete 1))))))))
+
+      (return 0)))
+
+  (fn seed-arg (params) u64
+    (uses linux)
+    (bounds (stack 64) (steps 18))
+
+    (body
+      (assert (== (argc) 2))
+      (let seed (argv 1))
+      (assert (== (len seed) 1))
+      (return (at seed 0))))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 44128) (steps 117243095))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call errors)
+      (for length 0 256
+        (body
+          (call boundary length)))
+
+      (var trace (array u8 40960))
+      (let n (simulate (seed-arg) trace))
+      (assert (> n 0))
+      (assert (== (u64 (write 1 (window trace 0 n))) n))
+      (return 0))))

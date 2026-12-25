@@ -114,6 +114,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_collections.sh build
     run 'byte ring invariants' 'bytering_states bytering_audits bytering_controls' \
         ./test/blade/check_bytering.sh build
+    run 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes' \
+        ./test/blade/check_async_io.sh build
     run 'strict proof corpus' 'strict_exports strict_loops strict_images strict_runs strict_controls' \
         ./test/blade/check_strict_corpus.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
