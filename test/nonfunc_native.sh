@@ -62,6 +62,24 @@ for mode in dev release; do
     for case in steps overflow recursion-cost; do reject "$case" 53 'steps budget'; done
     reject cycle 54 'recursive call cycle'
     for case in stagnant overshoot recurse; do reject "$case" 55 'decreases certificate rejected'; done
+    # The ordinary verifier deliberately leaves struct clauses as metadata.
+    # Require the additional proof gate to reject the intended obligation.
+    for bad in "$fixtures"/inv-*.blade; do
+        "$compiler" "--mode=$mode" "$bad" -o "$tmp/plain"
+        name=${bad##*/}
+        reject "${name%.blade}" 6 'Unproved VC'
+        case $message in
+            'Unproved VC: struct invariant '*) ;;
+            *) printf 'wrong invariant diagnostic: %s\n' "$message" >&2; exit 1 ;;
+        esac
+    done
+    "$compiler" "--mode=$mode" --nonfunc "$fixtures/structs.blade" -o "$tmp/structs"
+    "$tmp/structs"
+    "$compiler" "--mode=$mode" --invariants "$fixtures/arena.blade" src/arena.blade -o "$tmp/arena"
+    "$tmp/arena"
+    "$compiler" "--mode=$mode" "$fixtures/arena.blade" src/arena.blade -o "$tmp/plain"
+    cmp "$tmp/arena" "$tmp/plain"
+    checks=$((checks+3))
     # Newer Direct versions resolve declared functions before builtins and
     # support raw syscalls. Both examples compile when strict mode is off.
     for case in shadow-call raw-heap; do
@@ -96,9 +114,18 @@ for mode in dev release; do
     "$compiler" "--mode=$mode" --cache --nonfunc "$tmp/app.blade" "$tmp/lib.blade" \
         -o "$tmp/rejected" 2>"$tmp/err" || code=$?
     [ "$code" = 52 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    # An ordinary proof record never substitutes for a preservation proof.
+    cp "$fixtures/inv-alias.blade" "$tmp/app.blade"
+    "$compiler" "--mode=$mode" --cache "$tmp/app.blade" -o "$tmp/plain" 2>"$tmp/cache-log"
+    code=0
+    "$compiler" "--mode=$mode" --cache --invariants "$tmp/app.blade" \
+        -o "$tmp/rejected" 2>"$tmp/err" || code=$?
+    [ "$code" = 6 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    grep 'Unproved VC: struct invariant bad:' "$tmp/err" >/dev/null
+    checks=$((checks+1))
     # Count rejections, native program exits, byte comparisons, cache hits
     # and the warm-cache rejection (not compilation or timing samples).
     checks=$((checks + count + 2 + 3 + 4 + 3 + 1))
-    printf '%s: 2 native programs, 4 rank claims, %s rejected modules\n' "$mode" "$count"
+    printf '%s: 4 native programs, 4 rank claims, %s rejected modules\n' "$mode" "$count"
 done
 printf 'nonfunc_checks=%s\n' "$checks"

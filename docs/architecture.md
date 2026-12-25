@@ -65,7 +65,7 @@ combines an opening parenthesis and its head into a single token.
 - A struct can put `(inv ...)` after its layout and before its fields. In
   [Arena](../src/arena.blade), `(inv (<= self.used (len self.data)))` refers
   to the struct through `self`. The audit checks field names and retains the
-  invariant. Its presence does not prove preservation by every write.
+  invariant. Use [Direct's preservation check](#struct-invariants) to prove it.
 
 `blade_rel fmt FILE` prints canonical source with one blank line before each
 declaration and function body, and after each `for` or `while` loop followed
@@ -169,19 +169,61 @@ by `and`. It can keep one symbolic upper bound against an unshifted parameter
 or its length. Ground-only checks, opaque predicates and circular dependencies
 do not supply postconditions.
 
-Two optional flags go after `build` or `--mode=...` and before the input
-files. Use each at most once, in either order:
+Optional flags go after `build` or `--mode=...` and before the input files.
+Use each at most once, in either order:
 
-- `--nonfunc` checks a restricted cost and termination model. It counts
-  cumulative mapping requests and structural steps, including declared
-  callee costs. Unsupported costs or rankings fail this check. These are not
-  measurements of resident memory or elapsed time.
+- `--invariants` checks struct invariants without requiring cost bounds to be
+  provable.
+- `--nonfunc` checks struct invariants and a restricted cost and termination
+  model. It counts cumulative mapping requests and structural steps,
+  including declared callee costs. Unsupported costs or rankings fail this
+  check. These are not measurements of resident memory or elapsed time.
 - `--cache` uses [interface and proof records](../src/cache.blade) beside the
   source files (`.biface` and `.bproof`). Interface hashes include
   dependency digests and headers, including private assumptions. A proof
   hit supplies a certificate, not a verdict. The compiler regenerates the
   condition and replays the certificate. Corrupt records are errors, not
   cache misses.
+
+#### Struct invariants
+
+Direct checks the whole input, including functions that `main` never calls.
+To check the allocator and a small client without the separate cost model:
+
+```sh
+build/blade_rel --mode=release --invariants src/arena.blade \
+    test/blade/nonfunc/arena.blade -o build/arena
+build/arena
+```
+
+Each clause compares unsigned fields, integer literals or lengths of slice
+fields with `==`, `!=`, `<`, `<=`, `>` or `>=`. Use `self.count` or
+`(field self count)`. Multiple clauses and `and` require all comparisons.
+Unsupported clauses fail the check. Without either flag, Direct checks the
+field names but does not require a preservation proof.
+
+Constructors and zero initialization must establish every clause. A field
+store must immediately preserve each clause that mentions that field. For
+example, reset a pool's count to zero **before** shrinking its capacity.
+Whole-value copies preserve validity. Every function may therefore assume
+valid struct arguments, including references, and rely on validity after a
+call. The check does not infer that a call left a field unchanged.
+
+Direct tracks unsigned intervals, local aliases and simple guards. For
+example, `i < capacity` permits storing `i + 1`, and `n <= capacity - start`
+permits `start + n` only when `start <= capacity` is also established. Direct
+projects these bounds into interval obligations for kernel replay. Calls,
+stores and loop boundaries discard path facts. The pass runs even on a
+proof cache hit. It may reject valid programs when it loses a needed bound.
+
+The check assumes well-typed storage and valid lifetimes. It is not a
+memory safety proof. It rejects unsupported routes to mutable storage,
+including taking a reference to an invariant field, exposing a checked
+object through `ref-window`, or reinterpreting bytes as checked objects.
+Aggregate arguments use a pointer ABI, so the check also rejects replacing
+a slice parameter that could refer to a caller's descriptor. Use standalone
+structs and local references, not nested checked objects, arrays of them
+or functions returning references to them.
 
 ### Native audit
 
