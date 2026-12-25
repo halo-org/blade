@@ -71,7 +71,7 @@
     (extensions bool 355)
     (invariants bool 356)
     (preserving bool 357)
-    (frame-cmp bool 358)
+    (frame-ops bool 358)
     (saves u64 360)
     (spills u64 368)
     (loop-id u64 376)
@@ -1023,7 +1023,7 @@
       (when (> (width c (elem ty)) 255)
         (body
           (return false)))
-      (let t (read-location c idx true 8))
+      (let t (read-location c idx true 8 false))
       (when (>= t 256)
         (body
           (call die c idx 27)))
@@ -2131,7 +2131,11 @@
       (call local c id t (| pos (<< r 32)))
       (return unit)))
 
-  (fn read-location (params (c (ref Driver)) (id u64) (value bool) (reg u64)) u64
+  (meta frame-field
+    "A local struct lives inline at a negative RBP displacement. Carry that displacement above the plain struct type until the first field access. Parameters, references and computed bases still use RAX. Keep CT and register code unchanged.")
+
+  (fn read-location
+    (params (c (ref Driver)) (id u64) (value bool) (reg u64) (project bool)) u64
     (uses (write c))
     (bounds (stack 208) (steps 268435456))
 
@@ -2153,6 +2157,11 @@
           (return t)))
       (if (aggregate t)
         (body
+          (when
+            (and project
+              (and (field c frame-ops) (and (>= pos 1048576) (< t 0x100000))))
+            (body
+              (return (| t (<< pos 32)))))
           (if (< pos 1048576)
             (body
               (call le o 0x8b48 2))
@@ -2169,10 +2178,10 @@
 
   (fn location (params (c (ref Driver)) (id u64) (value bool)) u64
     (uses (write c))
-    (bounds (stack 256) (steps 1073741824))
+    (bounds (stack 264) (steps 1073741824))
 
     (body
-      (return (read-location c id value 0))))
+      (return (read-location c id value 0 false))))
 
   (fn field-id (params (c (ref Driver)) (d u64) (key u64)) u64
     (uses (read c))
@@ -2248,6 +2257,15 @@
       (let f (field-id c (- t 256) key))
       (let off (number c (last-child c f)))
       (let ft (resolve-type c (+ f 1)))
+      (when (!= (>> ty 32) 0)
+        (body
+          (if (and value (not (aggregate ft)))
+            (body
+              (call load-op o ft)
+              (call offset o 5 (+ (>> ty 32) off)))
+            (body
+              (call address o (+ (>> ty 32) off))))
+          (return ft)))
       (when (and value (not (aggregate ft)))
         (body
           (call load-op o ft)
@@ -2300,7 +2318,7 @@
                     (body
                       (call die c id 12)))
                   (set! root key)
-                  (set! t (location c key true)))
+                  (set! t (read-location c key true 0 true)))
                 (body
                   (when (== t 0)
                     (body
@@ -2711,7 +2729,7 @@
 
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 257440) (steps 72057594037927936))
+    (bounds (stack 257448) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -2738,7 +2756,18 @@
             (body
               (call die c idx 27)))
           (call le o 0xc18948 3)))
-      (let ty (expression c base))
+      (var ty u64 0)
+      (when
+        (and
+          (== k 29)
+          (and
+            (== (kind c base) TokName)
+            (!= (at (field c symbol) base) (field c unit-name))))
+        (body
+          (set! ty (read-location c base true 0 true))))
+      (when (== ty 0)
+        (body
+          (set! ty (expression c base))))
       (when (== k 29)
         (body
           (return (field-slot c id ty idx reading))))
@@ -3024,7 +3053,7 @@
     (bounds (stack 104) (steps 2048))
 
     (body
-      (if (field c frame-cmp)
+      (if (field c frame-ops)
         (body
           (call le (field c out) 0xc085 2))
         (body
@@ -3418,7 +3447,7 @@
           (return 0)))
       (let o (field c out))
       (let saved (field o used))
-      (call read-location c name true 8)
+      (call read-location c name true 8 false)
       (when (narrow-imm o k (number c (+ id 2)) 1)
         (body
           (return 4)))
@@ -3533,7 +3562,7 @@
               (call prove-arithmetic c id op (number c a) (number c b))))))
       (let alu (alu-op op))
       (var t u64 0)
-      (when (and (field c frame-cmp) (and (== (kind c a) TokName) (== alu 0x39)))
+      (when (and (field c frame-ops) (and (== (kind c a) TokName) (== alu 0x39)))
         (body
           (set! t (frame-compare c a b))))
       (var rhs u64 11)
@@ -3634,7 +3663,7 @@
                 (== (kind c b) TokName)
                 (not (== (at (field c symbol) b) (field c unit-name)))))
             (body
-              (set! rhs (read-location c b true 8))))
+              (set! rhs (read-location c b true 8 false))))
           (when (== rhs 0)
             (body
               (call byte o 0x50)
@@ -3953,7 +3982,7 @@
           (return false)))
       (let p (+ arg 1))
       (let o (field c out))
-      (call read-location c p true 8)
+      (call read-location c p true 8 false)
       (call unpack c (location c arg true))
       (call le o 0x798d48c68948 6)
       (call byte o n)
@@ -4041,7 +4070,7 @@
           (set! bits (| bits (<< value (* 8 i))))))
 
       (let o (field c out))
-      (call read-location c p true 8)
+      (call read-location c p true 8 false)
       (call unpack c (location c arg true))
       (call le o 0xd13948 3)
       (call trap-edge c 0x830f)
@@ -4263,7 +4292,7 @@
       (var ty u64 0)
       (when (and (== (kind c p) TokName) (not (equal (word c p) "unit")))
         (body
-          (set! ty (read-location c p true 8))))
+          (set! ty (read-location c p true 8 false))))
       (when (and (== (kind c p) 29) (== (+ p 3) end))
         (body
           (let base (+ p 1))
@@ -5247,7 +5276,7 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 257584) (steps 144115188075855872))
+    (bounds (stack 257592) (steps 144115188075855872))
 
     (body
       (when (== (kind c a) TokName)
@@ -5768,7 +5797,7 @@
   (fn product-loop (params (c (ref Driver)) (vars (slice u64)) (lanes u64) (bytes u64))
     u64
     (uses (write c) (read vars))
-    (bounds (stack 368) (steps 1099511627776))
+    (bounds (stack 376) (steps 1099511627776))
 
     (body
       (let o (field c out))
@@ -6202,7 +6231,7 @@
         (body
           (return 0)))
       (let o (field c out))
-      (call read-location c (+ id 2) true 8)
+      (call read-location c (+ id 2) true 8 false)
       (call unpack c (location c (+ id 1) true))
       (call le o 0x798d48 3)
       (call byte o n)
@@ -6894,7 +6923,7 @@
             (body
               (set! key (| key (<< (u64 (at data i)) (* i 8))))))))
       (let o (field c out))
-      (call read-location c pos true 8)
+      (call read-location c pos true 8 false)
       (call unpack c (location c arg true))
       (call le o 0x798d48 3)
       (call byte o n)
@@ -7134,7 +7163,7 @@
       (var hole u64 (field o used))
       (call le o 0 4)
       (set! (field c traced) (trace-function c d))
-      (set! (field c frame-cmp) (and (not (field c tuned)) (!= (machine-policy c d) 8)))
+      (set! (field c frame-ops) (and (not (field c tuned)) (!= (machine-policy c d) 8)))
       (when (field c traced)
         (body
           (call literal c 0)
