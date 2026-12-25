@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-blade=./build/blade_rel
+blade=${1:-./build/blade_rel}
 src=bench/blade
 sed 's/(export digest benchmark)/(export digest benchmark initial K compress)/' "$src/sha256.blade" > "$tmp/sha.blade"
 sed 's/(export benchmark sort_range)/(export benchmark sort_range split)/' "$src/quicksort.blade" > "$tmp/sort.blade"

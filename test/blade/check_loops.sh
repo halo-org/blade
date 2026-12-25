@@ -12,6 +12,7 @@ for mode in dev release; do
     "$cc" --mode="$mode" bench/blade/lib/{bits32,load8,splat8}.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [[ $mode == release ]]; then
+        grep -aqF $'\x0f\x4d\xc2' "$d/leaf"
         grep -aqF $'\x80\x3c\x0e' "$d/test"
         grep -aqF $'\x0f\x50\xd3' "$d/test"
         grep -aqF $'\xc4\xe2\x75' "$d/test"
