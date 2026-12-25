@@ -104,6 +104,8 @@ if [ "$full" -eq 1 ]; then
     run 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
         sha512_trace_pairs sha512_ct_images sha512_controls' ./test/blade/check_sha512.sh build
     run 'verified CLI examples' example_checks ./test/blade/check_examples.sh build
+    run 'portable filters' 'portable_checks portable_runs portable_v8_runs' ./test/blade/check_portable.sh build
+    printf '    %s\n' "$output"
     run 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls' ./test/blade/check_utf8.sh build
     run 'RFC 4180 CSV' 'csv_values csv_splits csv_controls' ./test/blade/check_csv.sh build
     run 'LZ77 blocks' 'compress_runs compress_audits compress_controls' \
