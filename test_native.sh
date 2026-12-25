@@ -70,7 +70,7 @@ for mode in dev release; do
     program Bad '(+ 18446744073709551615 1)'
     reject 6
     program Linux '(syscall1 257 0)'
-    expect 44 "$compiler" --mode="$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
+    expect 46 "$compiler" --mode="$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
     test ! -f "$d/rejected"
     program Good '(+ 3 6)'
     "$compiler" "$mode" "$d/input" "$d/good" "$d/good.btv"
