@@ -344,7 +344,7 @@
       (return true)))
 
   (meta scheduling
-    "Only move reads of other locals and literal pushes ahead of an assignment. Never cross a control edge, trap or effect. After forwarding, the combined statement may write other locals, so only adjacent forwarding remains valid.")
+    "Only move nontrapping expressions on other locals and constants ahead of an assignment. Never cross a control edge, trap or effect. After forwarding, the combined statement may write other locals, so only adjacent forwarding remains valid.")
 
   (fn w-pushes (params (xs (slice u8)) (j u64)) bool
     (uses (read xs))
@@ -361,16 +361,26 @@
             (body
               (when (== (at xs p) j)
                 (body
-                  (return false))))
-            (body
-              (when (!= op 65)
-                (body
                   (return false)))
-              (while (>= (at xs p) 128)
-                (decreases (- (len xs) p))
+              (set! p (+ p 1)))
+            (body
+              (if (== op 65)
                 (body
-                  (set! p (+ p 1))))))
-          (set! p (+ p 1))))
+                  (while (>= (at xs p) 128)
+                    (decreases (- (len xs) p))
+                    (body
+                      (set! p (+ p 1))))
+                  (set! p (+ p 1)))
+                (body
+                  (when
+                    (not
+                      (or
+                        (and (>= op 69) (<= op 79))
+                        (or
+                          (and (>= op 106) (<= op 108))
+                          (and (>= op 113) (<= op 120)))))
+                    (body
+                      (return false)))))))))
       (return true)))
 
   (fn w-reverse (params (xs (mut-slice u8)) (lo u64) (hi u64)) unit
@@ -623,6 +633,55 @@
           (== (w-kind c i) TokFalse)
           (and (== (w-kind c i) TokInteger) (== (w-number c i) 0))))))
 
+  (meta immediates
+    "For a small literal base, shifting up to 63 offset bytes into its one-byte signed immediate can shorten the unsigned memarg. Keep the exact 33-bit effective address, including out-of-bounds accesses. Never fold a wrapping i32.add into a memarg.")
+
+  (fn w-address-constant (params (o (ref Buffer)) (base u64) (offset u64)) u64
+    (uses (write o))
+    (bounds (stack 144) (steps 4096))
+
+    (body
+      (when (and (< base 63) (>= offset 128))
+        (body
+          (call w-const o 63)
+          (return (- offset (- 63 base)))))
+      (call w-const o base)
+      (return offset)))
+
+  (fn w-byte-constant (params (o (ref Buffer)) (n u64)) unit
+    (uses (write o))
+    (bounds (stack 152) (steps 4096))
+
+    (body
+      (let b (& n 255))
+      (if (>= b 192)
+        (body
+          (call w-const o (| b 0xffffff00)))
+        (body
+          (call w-const o b)))
+      (return unit)))
+
+  (fn w-immediate (params (o (ref Buffer)) (op u64) (n u64)) unit
+    (uses (write o))
+    (bounds (stack 144) (steps 8192))
+
+    (body
+      (when (or (== n 64) (or (== n 8192) (or (== n 1048576) (== n 134217728))))
+        (body
+          (when (or (== op 106) (== op 107))
+            (body
+              (call w-const o (- 4294967296 n))
+              (call byte o (^ op 1))
+              (return unit)))
+          (when (or (== op 73) (== op 79))
+            (body
+              (call w-const o (- n 1))
+              (call byte o (^ op 4))
+              (return unit)))))
+      (call w-const o n)
+      (call byte o op)
+      (return unit)))
+
   (fn w-expr (params (c (ref Wasm)) (i u64) (expected u64)) unit
     (meta stack-fuel 4)
     (uses linux (write c))
@@ -682,6 +741,17 @@
                   (call w-require c key (== expected (& encoded 15)))
                   (var sig u64 (& (>> encoded 4) 4095))
                   (var offset u64 0)
+                  (when
+                    (and
+                      (and (== (& sig 255) 0x91) (< (+ p 1) end))
+                      (and
+                        (== (w-kind c p) TokInteger)
+                        (== (w-kind c (+ p 1)) TokInteger)))
+                    (body
+                      (set! offset
+                        (w-address-constant o (w-number c p) (w-number c (+ p 1))))
+                      (set! sig (>> sig 8))
+                      (set! p (+ p 2))))
                   (while (!= sig 0)
                     (decreases sig)
                     (body
@@ -692,7 +762,16 @@
                           (call w-require c key (== (w-kind c p) TokInteger))
                           (set! offset (w-number c p)))
                         (body
-                          (call w-expr c p t)))
+                          (if
+                            (and
+                              (== (w-kind c p) TokInteger)
+                              (or
+                                (and (== encoded 0x3a1910) (== sig 1))
+                                (and (== encoded 0xfc0b1110) (== sig 17))))
+                            (body
+                              (call w-byte-constant o (w-number c p)))
+                            (body
+                              (call w-expr c p t)))))
                       (set! sig (>> sig 4))
                       (set! p (w-next c p))))
                   (call w-require c key (== p end))
@@ -763,6 +842,10 @@
           (when (== op 71)
             (body
               (call byte o 69)))
+          (return unit)))
+      (when (== (w-kind c b) TokInteger)
+        (body
+          (call w-immediate o op (w-number c b))
           (return unit)))
       (call w-expr c b 1)
       (call byte o op)
@@ -973,8 +1056,7 @@
                           (call w-pair o 33 j))
                         (body
                           (call w-pair o 34 j)
-                          (call w-const o limit)
-                          (call byte o 73)
+                          (call w-immediate o 73 limit)
                           (call w-pair o 13 0)))))
                   (when (== limit 0)
                     (body

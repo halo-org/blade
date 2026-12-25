@@ -204,3 +204,18 @@ writeFileSync(sample, fixture('(var n u32 0) (while (> p 0) ' +
     '(body (set! n (+ n 1)) (set! p (- p 1)))) (return (!= n 0))'));
 assert.equal(load(compile(sample, 'normalized')).run(7), 1);
 console.log('local_forwarding=true loop_guards=true');
+
+// Positive SLEB boundaries are one byte wider than their negatives.
+for (const n of [64, 8192, 1048576, 134217728]) {
+    writeFileSync(sample, fixture('(return (^ (+ p ' + n + ') (| (<< (>= p ' + n +
+        ') 1) (< p ' + n + '))))'));
+    const {run} = load(compile(sample, 'signed-boundary'));
+    for (const x of [0, n-1, n, n+1, 0xffffffff])
+        assert.equal(run(x), (x + n) ^ (x >= n ? 2 : 1));
+}
+writeFileSync(sample, raw('(call memory-fill p 511 1) (call store8 0 128 448) ' +
+    '(return (+ (load8 1 127) (load8 p 0)))'));
+assert.equal(load(compile(sample, 'offset')).run(10), 447);
+writeFileSync(sample, raw('(return (load8 62 4294967295))'));
+assert.throws(() => load(compile(sample, 'offset-trap')).run(0), WebAssembly.RuntimeError);
+console.log('signed_boundaries=true exact_memarg=true');
