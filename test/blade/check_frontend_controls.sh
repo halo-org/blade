@@ -19,7 +19,9 @@ mod() { printf '(module Sys (export run) (import io) %s)' "$1"; }
 fn() { mod "(fn run (params (n u64)) u64 (uses) ${3-$bounds} ${2-} (body ${1-(return n)}))"; }
 reject_file() {
     for mode in fmt core; do
-        status 3 "$blade" "$mode" "$d/input" >"$d/out" 2>"$d/log" || exit 1
+        rc=0
+        "$blade" "$mode" "$d/input" >"$d/out" 2>"$d/log" || rc=$?
+        [ "$rc" = 3 ] || fail "$mode on rejected input $rejected: expected 3, got $rc"
         [ ! -s "$d/out" ] || fail "output on rejected input $rejected"
     done
     status 3 "$d/front" fmt <"$d/input" >"$d/out"
@@ -129,6 +131,12 @@ for f in src/arena.blade src/lex.blade src/parse.blade src/fmt.blade src/check.b
     cmp "$d/audit" "$d/headers.out"
     "$blade" fmt "$d/varied" >"$d/fmt"
     cmp "$d/fmt" "$f"
+    case $f in
+        grammar/examples/*)
+            "$blade" audit "$f" >"$d/view"
+            "$blade" audit "$d/varied" >"$d/other"
+            cmp "$d/view" "$d/other" ;;
+    esac
     files=$((files+1))
 done
 [ "$files" -eq 19 ]
