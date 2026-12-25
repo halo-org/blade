@@ -12,18 +12,27 @@ and runs code from the checkout. It compares successive compiler binaries
 byte for byte in both development and release modes. The release compiler is
 `build/bootstrap/blade_rel`.
 
-To check that the bootstrap needs no C toolchain, Python or Make, use this
-instead. Only the setup and cleanup use additional utilities.
+## Run the native tests
+
+Run `./test.sh` for a cold build in `build/` followed by the CLI, seed,
+Lisp0, boot compiler, native compiler, x86-64, guest image and library
+tests. The runner verifies all eight full workload checksums once. It
+checks the Multiboot2 image without booting a guest. The summary counts
+reported checks and controls, not timing repetitions. Times come from
+`/proc/uptime` at 10 ms resolution.
+
+To run with only the required tools on `PATH`, use the following setup.
+The bootstrap and some suites also invoke `/bin/bash` by absolute path.
 
 ```sh
 (
   set -eu
   tools=$(mktemp -d)
   trap 'rm -rf "$tools"' EXIT
-  for name in mkdir chmod cmp; do
+  for name in sh mkdir rm chmod cmp mktemp grep wc; do
     ln -s "$(command -v "$name")" "$tools/$name"
   done
-  env -i PATH="$tools" ./bootstrap.sh
+  env -i PATH="$tools" ./test.sh
 )
 ```
 
