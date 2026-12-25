@@ -15,8 +15,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "seed/hex0.hex"
 BLOCK = 16384
 
 
-def bootstrap():
-    lines = SOURCE.read_text("ascii").splitlines()
+def bootstrap(source=SOURCE):
+    lines = source.read_text("ascii").splitlines()
     return bytes.fromhex(" ".join(line.partition("#")[0] for line in lines))
 
 
@@ -69,6 +69,9 @@ def verify(exe):
     check(exe, SOURCE.read_bytes(), exe.read_bytes())
     print("self_host_exact_match=1")
     check(exe, b"", b"")
+    check(exe, b"?", b"", 1)
+    check(exe, b"f?", b"", 1)
+    check(exe, b"0f#ignored\n 0", b"\x0f", 1)
     check(exe, b"# dead\n;beef", b"")
     check(exe, b"00abF# no last digit", b"\x00\xab", 1)
     check(exe, b"1 ;\xff\x00\r\n2#Z\r3\v\f4", b"\x12\x34")
@@ -116,28 +119,41 @@ def verify(exe):
         raise AssertionError("lost prefix or failed to retry short write")
 
 
-def benchmark(exe):
+def benchmark(exe, baseline=None):
     expected = bytes(range(256)) * 512
     source = exe.with_suffix(".input")
     output = exe.with_suffix(".output")
     source.write_bytes(expected.hex().encode("ascii"))
-    times = []
-    for _ in range(51):
-        with source.open("rb") as inp, output.open("wb") as out:
-            start = perf_counter_ns()
-            subprocess.run([exe], stdin=inp, stdout=out, check=True)
-            times.append(perf_counter_ns() - start)
-        if output.read_bytes() != expected:
-            raise AssertionError("bad conversion of 256 KiB dense hex")
-    rate = source.stat().st_size / 1024 * 1e9 / median(times)
-    print(f"throughput_kb_s={rate:.3f} (input KiB/s, median of {len(times)})")
+    # Alternate launch order to share short-term load and frequency changes.
+    runs = {exe: []}
+    if baseline:
+        previous = exe.with_name("baseline")
+        image = bootstrap(baseline)
+        check_headers(image)
+        previous.write_bytes(image)
+        previous.chmod(0o700)
+        check(previous, baseline.read_bytes(), image)
+        runs[previous] = []
+        print(f"baseline_bytes={len(image)}")
+    for trial in range(51):
+        for program in (runs if trial % 2 == 0 else reversed(runs)):
+            with source.open("rb") as inp, output.open("wb") as out:
+                start = perf_counter_ns()
+                subprocess.run([program], stdin=inp, stdout=out, check=True)
+                runs[program].append(perf_counter_ns() - start)
+            if output.read_bytes() != expected:
+                raise AssertionError("bad conversion of 256 KiB dense hex")
+    for program, times in runs.items():
+        rate = source.stat().st_size / 1024 * 1e9 / median(times)
+        prefix = "" if program == exe else "baseline_"
+        print(f"{prefix}throughput_kb_s={rate:.3f} (input KiB/s, median of {len(times)})")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--bootstrap"]:
         sys.stdout.buffer.write(bootstrap())
-    elif sys.argv[1:]:
-        sys.exit("usage: python3 test/hex0_b.py [--bootstrap]")
+    elif sys.argv[1:] and not (len(sys.argv) == 3 and sys.argv[1] == "--compare"):
+        sys.exit("usage: python3 test/test_hex0.py [--bootstrap | --compare previous.hex]")
     else:
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "hex0"
@@ -146,4 +162,4 @@ if __name__ == "__main__":
             check_headers(exe.read_bytes())
             check_annotations(exe.read_bytes())
             verify(exe)
-            benchmark(exe)
+            benchmark(exe, Path(sys.argv[2]) if sys.argv[1:] else None)
