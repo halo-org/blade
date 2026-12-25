@@ -63,6 +63,10 @@ def negatives():
                  '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (body))',
                  '(fn run (params) u64 (bounds) (uses) (body))']:
         yield module(decl)
+    for decl in ['(meta note true)', '(const N u64 0)', '(type U u64)',
+                 '(struct S (layout 8 8) (x u64 0))', '(enum E u8 (A 0))']:
+        yield module(decl+' (axiom late true)')
+    yield function()[:-1]+' (axiom late true))'
     for slot in [SPEC+SPEC, PROOF+PROOF, PROOF+SPEC, '(spec)', '(proof)',
                  '(spec (requires true))', '(spec (requires) (ensures true))',
                  '(spec (ensures true) (requires true))', '(proof (return n))', '(proof (by))',
@@ -91,7 +95,8 @@ def positives():
         yield function(f'(return ({op} n 0x1F))')
     yield function(r'(return "a (b); \"ok\"\\\n")')
     yield module('(const heap-size u64 0x1000) (type io.byte_slice (slice u8))')
-    yield module('(enum Value u32 (Nil 0) (Number 1 u64)) (axiom clock (monotone ticks))')
+    yield module('(axiom clock (monotone ticks))')
+    yield module('(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))')
     yield module('(struct S (layout 16 8) (ptr u64 0) (size u64 8))')
     yield module('(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) '
                  +BOUNDS+' (body (let fd (openat os 0 "x" 0 0)) (let p (mmap os 4096)) '
@@ -127,6 +132,12 @@ def verify(exe, bench):
     run_cli(exe,'parse','-',data=function('(return '+'(not '*260+'true'+')'*261),expected=1)
     run_cli(exe,'check','-',data=function(),expected=1)
     run_cli(exe,'check',*FILES)
+    # Only direct module declarations and the function body get a blank line.
+    src = function('(when true (body (assert true))) (return n)', SPEC+PROOF)
+    src = src.replace('(import io)', '(import io) (axiom hw true) (meta note true)')
+    formatted = run_cli(exe, 'fmt', '-', data=src.replace(' ', '\n\n\n'))
+    assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body']
+    assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
     rng = Random(17)
     total=0
     for f in FILES:
