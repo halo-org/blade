@@ -69,6 +69,13 @@ for mode in dev release; do
     # Direct checks every declaration, not just functions reachable from main.
     modules=0
     for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade; do
+        if [ "$module" = src/std/io_uring.blade ]; then
+            code=0
+            "$compiler" --nonfunc "--mode=$mode" "$module" "$fixtures/entry.blade"                 -o "$tmp/rejected" 2>"$tmp/err" || code=$?
+            [ "$code" = 52 ] && [ ! -f "$tmp/rejected" ]
+            checks=$((checks+1))
+            continue
+        fi
         entry=entry
         set -- "$module"
         case $module in
@@ -82,6 +89,10 @@ for mode in dev release; do
                     set -- "$@" src/std/hkdf.blade src/std/chacha20.blade
                 fi ;;
             src/std/ed25519.blade) set -- "$@" src/std/ct.blade src/std/sha512.blade ;;
+            src/std/kdf.blade)
+                set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/sha512.blade ;;
+            src/std/token.blade)
+                set -- "$@" src/std/ct.blade src/std/sha512.blade src/std/ed25519.blade src/std/encoding.blade ;;
         esac
         "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/strict"
         "$compiler" "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/control"
@@ -93,11 +104,15 @@ for mode in dev release; do
             checks=$((checks+1))
         fi
     done
-    "$compiler" "--mode=$mode" --nonfunc src/arena.blade src/lex.blade src/parse.blade \
-        src/std/*.blade "$fixtures/frontend.blade" -o "$tmp/frontend"
+    set -- src/arena.blade src/lex.blade src/parse.blade
+    for module in src/std/*.blade; do
+        if [ "$module" != src/std/io_uring.blade ]; then
+            set -- "$@" "$module"
+        fi
+    done
+    "$compiler" "--mode=$mode" --nonfunc "$@" "$fixtures/frontend.blade" -o "$tmp/frontend"
     "$tmp/frontend"
-    "$compiler" "--mode=$mode" src/arena.blade src/lex.blade src/parse.blade \
-        src/std/*.blade "$fixtures/frontend.blade" -o "$tmp/control"
+    "$compiler" "--mode=$mode" "$@" "$fixtures/frontend.blade" -o "$tmp/control"
     cmp "$tmp/frontend" "$tmp/control"
     checks=$((checks+2))
     # Positivity is mandatory even without --nonfunc. Neither gate may
