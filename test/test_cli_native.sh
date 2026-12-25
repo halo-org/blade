@@ -78,8 +78,33 @@ batch() {
 }
 batch check
 batch core
-"$blade" audit "$@" >"$tmp/all"
-"$D/blade1" audit "$@" >"$tmp/dev"
+# Audit closed source groups separately so total tracked files can exceed 64.
+audit_all() {
+    tool=$1; out=$2; shift 2
+    : >"$out"
+    for prefix in 'src/*|examples/*' 'bench/*' 'grammar/*'; do
+        : >"$tmp/group"
+        for f do
+            case $prefix:$f in
+                'src/*|examples/*':src/*|'src/*|examples/*':examples/*) printf '%s
+' "$f" >>"$tmp/group" ;;
+                'bench/*':bench/*) printf '%s
+' "$f" >>"$tmp/group" ;;
+                'grammar/*':grammar/*) printf '%s
+' "$f" >>"$tmp/group" ;;
+            esac
+        done
+        if [ -s "$tmp/group" ]; then
+            (
+                set --
+                while IFS= read -r gf; do set -- "$@" "$gf"; done <"$tmp/group"
+                "$tool" audit "$@"
+            ) >>"$out"
+        fi
+    done
+}
+audit_all "$blade" "$tmp/all" "$@"
+audit_all "$D/blade1" "$tmp/dev" "$@"
 cmp "$tmp/all" "$tmp/dev"
 [ "$(grep -c '^module ' "$tmp/all")" = "$#" ]
 [ "$(grep -c '^trust ' "$tmp/all")" = "$#" ]
