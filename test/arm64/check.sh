@@ -76,6 +76,23 @@ compile count "$d/count.blade"
 empty_record | "$d/count.host" >/dev/null 2>"$d/count.txt"
 test "$(cat "$d/count.txt")" = 3
 
+# Clobbering a saved register or executing integer division by zero
+# must fail in the translated image, not produce a plausible result.
+trap_guest() {
+    compile invalid "$d/invalid.blade"
+    "$d/sim" "$d/invalid" "$d/invalid.host" >/dev/null
+    status=0
+    empty_record | "$d/invalid.host" >/dev/null || status=$?
+    test "$status" -eq 65
+    rejections=$((rejections+1))
+}
+printf '%s\n' '(module Clobber (export) (import) (meta arm64 (add 19 0 0) (ret 30)))' >"$d/invalid.blade"
+trap_guest
+for op in / %; do
+    printf '(module Divide (export run) (import) (meta linear-memory true) (fn run (params (p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 64) (heap 0) (steps 16)) (body (return (%s 7 n)))))\n' "$op" >"$d/invalid.blade"
+    trap_guest
+done
+
 passed=0
 while read -r name expected; do
     case $name in
