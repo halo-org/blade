@@ -1,0 +1,452 @@
+(module ChaCha20
+  (export quarter-round chacha20-block chacha20-xor poly1305 aead-seal aead-open)
+  (import)
+
+  (meta interface
+    "RFC 8439. Byte strings use little endian encoding. Use a unique 96-bit nonce for each encryption under a key. Never reuse a standalone Poly1305 key.")
+
+  (meta timing
+    "Only lengths and positions are public. Tag validity is returned after a full masked write, not used for control flow. No heap allocation.")
+
+  (meta limits
+    "Public loop ceilings: 2^32 ChaCha blocks for counter zero and 4*(2^32-1) Poly1305 blocks per AEAD segment. Steps count the full ceiling even on shorter inputs.")
+
+  (const MaxBytes u64 274877906880)
+
+  (const Mask26 u64 0x3ffffff)
+
+  (fn word32 (params (bytes (slice u8)) (pos u64)) u64
+    (meta ct true)
+    (uses (read bytes))
+    (bounds (stack 64) (steps 33))
+
+    (body
+      (return
+        (|
+          (| (u64 (at bytes pos)) (<< (u64 (at bytes (+ pos 1))) 8))
+          (| (<< (u64 (at bytes (+ pos 2))) 16) (<< (u64 (at bytes (+ pos 3))) 24))))))
+
+  (fn put32 (params (bytes (mut-slice u8)) (pos u64) (value u64)) unit
+    (meta ct true)
+    (uses (write bytes))
+    (bounds (stack 64) (steps 72))
+
+    (body
+      (for i 0 4
+        (body
+          (put bytes (+ pos i) (u8 (>> value (* i 8))))))
+      (return unit)))
+
+  (fn quarter-round (params (state (mut-slice u32)) (a u64) (b u64) (c u64) (d u64))
+    unit
+    (meta ct true)
+    (uses (write state))
+    (bounds (stack 88) (steps 91))
+    (spec
+      (requires (distinct-indices (len state) a b c d) (public a b c d))
+      (ensures (== state (rfc8439.quarter-round (old state) a b c d))))
+
+    (body
+      (var w u32 (at state a))
+      (var x u32 (at state b))
+      (var y u32 (at state c))
+      (var z u32 (at state d))
+      (set! w (add32 w x))
+      (set! z (ror32 (^ z w) 16))
+      (set! y (add32 y z))
+      (set! x (ror32 (^ x y) 20))
+      (set! w (add32 w x))
+      (set! z (ror32 (^ z w) 24))
+      (set! y (add32 y z))
+      (set! x (ror32 (^ x y) 25))
+      (put state a w)
+      (put state b x)
+      (put state c y)
+      (put state d z)
+      (return unit)))
+
+  (fn chacha20-block
+    (params (key (slice u8)) (counter u32) (nonce (slice u8)) (out (mut-slice u8))) unit
+    (meta ct true)
+    (uses (read key nonce) (write out))
+    (bounds (stack 472) (steps 10162))
+    (spec
+      (requires
+        (== (len key) 32)
+        (== (len nonce) 12)
+        (== (len out) 64)
+        (disjoint out key nonce))
+      (ensures (== out (rfc8439.block key counter nonce))))
+
+    (body
+      (assert (and (== (len key) 32) (and (== (len nonce) 12) (== (len out) 64))))
+      (var input (array u32 16))
+      (var work (array u32 16))
+      (put input 0 0x61707865)
+      (put input 1 0x3320646e)
+      (put input 2 0x79622d32)
+      (put input 3 0x6b206574)
+      (for i 0 8
+        (body
+          (put input (+ 4 i) (word32 key (* 4 i)))))
+      (put input 12 counter)
+      (for i 0 3
+        (body
+          (put input (+ 13 i) (word32 nonce (* 4 i)))))
+      (for i 0 16
+        (body
+          (put work i (at input i))))
+      (for round 0 10
+        (invariant (rfc8439.double-rounds input work round))
+        (body
+          (call quarter-round work 0 4 8 12)
+          (call quarter-round work 1 5 9 13)
+          (call quarter-round work 2 6 10 14)
+          (call quarter-round work 3 7 11 15)
+          (call quarter-round work 0 5 10 15)
+          (call quarter-round work 1 6 11 12)
+          (call quarter-round work 2 7 8 13)
+          (call quarter-round work 3 4 9 14)))
+      (for i 0 16
+        (body
+          (call put32 out (* i 4) (add32 (at work i) (at input i)))))
+      (return unit)))
+
+  (fn stream
+    (params
+      (key (slice u8))
+      (counter u32)
+      (nonce (slice u8))
+      (input (slice u8))
+      (out (mut-slice u8))
+      (mask u64)) unit
+    (meta ct true)
+    (uses (read key nonce input) (write out))
+    (bounds (stack 664) (steps 51299089383452))
+
+    (body
+      (var pad (array u8 64))
+      (let blocks (>> (+ (len input) 63) 6))
+      (for j 0 4294967296
+        (invariant (<= (+ (u64 counter) j) 4294967296))
+        (body
+          (when (>= j blocks)
+            (body
+              (return unit)))
+          (call chacha20-block key (u32 (+ (u64 counter) j)) nonce pad)
+          (let start (* 64 j))
+          (var n u64 (- (len input) start))
+          (when (> n 64)
+            (body
+              (set! n 64)))
+          (for i 0 64
+            (body
+              (when (< i n)
+                (body
+                  (let k (+ start i))
+                  (put out k (& mask (^ (at input k) (at pad i))))))))))
+      (return unit)))
+
+  (fn chacha20-xor
+    (params
+      (key (slice u8))
+      (counter u32)
+      (nonce (slice u8))
+      (input (slice u8))
+      (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read key nonce input) (write out))
+    (bounds (stack 736) (steps 51299089383495))
+    (spec
+      (requires
+        (public counter (len input))
+        (same-or-disjoint input out)
+        (disjoint out key nonce))
+      (ensures
+        (== result (valid-stream-shape key counter nonce input out))
+        (select result
+          (== out (rfc8439.xor key counter nonce (old input)))
+          (unchanged out))))
+
+    (body
+      (when (or (!= (len key) 32) (!= (len nonce) 12))
+        (body
+          (return false)))
+      (when
+        (or
+          (!= (len out) (len input))
+          (> (len input) (* 64 (- 4294967296 (u64 counter)))))
+        (body
+          (return false)))
+      (call stream key counter nonce input out 255)
+      (return true)))
+
+  (meta limbs
+    "Little endian radix 2^26. r is clamped by masks across limb boundaries. Each product sum fits in 59 bits including the factor 5 from 2^130 = 5 mod p.")
+
+  (fn clamp (params (key (slice u8)) (r (mut-slice u64))) unit
+    (meta ct true)
+    (uses (read key) (write r))
+    (bounds (stack 104) (steps 216))
+
+    (body
+      (put r 0 (& (word32 key 0) Mask26))
+      (put r 1 (& (>> (word32 key 3) 2) 0x3ffff03))
+      (put r 2 (& (>> (word32 key 6) 4) 0x3ffc0ff))
+      (put r 3 (& (>> (word32 key 9) 6) 0x3f03fff))
+      (put r 4 (& (>> (word32 key 12) 8) 0x00fffff))
+      (return unit)))
+
+  (fn carry (params (h (mut-slice u64))) unit
+    (meta ct true)
+    (uses (write h))
+    (bounds (stack 88) (steps 137))
+
+    (body
+      (var c u64 0)
+      (for i 0 5
+        (body
+          (let x (+ c (at h i)))
+          (put h i (& x Mask26))
+          (set! c (>> x 26))))
+      (put h 0 (+ (at h 0) (* 5 c)))
+      (return unit)))
+
+  (fn absorb (params (h (mut-slice u64)) (r (slice u64)) (m (slice u8))) unit
+    (meta ct true)
+    (uses (write h) (read r m))
+    (bounds (stack 240) (steps 1696))
+
+    (body
+      (var sum (array u64 5))
+      (for i 0 5
+        (body
+          (let limb (& (>> (word32 m (* i 3)) (* i 2)) Mask26))
+          (put h i (+ (at h i) limb))))
+      (put h 4 (+ (at h 4) (<< (u64 (at m 16)) 24)))
+      (for i 0 5
+        (body
+          (for j 0 5
+            (body
+              (var k u64 (+ i j))
+              (var p u64 (* (at h i) (at r j)))
+              (when (>= k 5)
+                (body
+                  (set! k (- k 5))
+                  (set! p (* 5 p))))
+              (put sum k (+ (at sum k) p))))))
+      (for i 0 5
+        (body
+          (put h i (at sum i))))
+      (call carry h)
+      (put h 1 (+ (at h 1) (>> (at h 0) 26)))
+      (put h 0 (& (at h 0) Mask26))
+      (return unit)))
+
+  (meta marker
+    "Raw Poly1305 appends one immediately after the final byte. AEAD first pads that segment to 16 bytes. An empty segment contributes no blocks.")
+
+  (fn absorb-bytes
+    (params (h (mut-slice u64)) (r (slice u64)) (input (slice u8)) (pad bool)) unit
+    (meta ct true)
+    (uses (write h) (read r input))
+    (bounds (stack 376) (steps 35064112996396))
+
+    (body
+      (let blocks (>> (+ (len input) 15) 4))
+      (for j 0 17179869180
+        (body
+          (when (>= j blocks)
+            (body
+              (return unit)))
+          (var m (array u8 17))
+          (let start (* j 16))
+          (var n u64 (- (len input) start))
+          (when (> n 16)
+            (body
+              (set! n 16)))
+          (for i 0 16
+            (body
+              (when (< i n)
+                (body
+                  (put m i (at input (+ start i)))))))
+          (when pad
+            (body
+              (set! n 16)))
+          (put m n 1)
+          (call absorb h r m)))
+      (return unit)))
+
+  (meta finish
+    "Normalize twice, then use the carry from h+5 to select h or h-p without branching. Add s to the low 128 bits in four words.")
+
+  (fn finish (params (h (mut-slice u64)) (key (slice u8)) (tag-out (mut-slice u8))) unit
+    (meta ct true)
+    (uses (write h tag-out) (read key))
+    (bounds (stack 264) (steps 1180))
+
+    (body
+      (call carry h)
+      (call carry h)
+      (var g (array u64 5))
+      (var c u64 5)
+      (for i 0 5
+        (body
+          (let x (+ (at h i) c))
+          (put g i (& x Mask26))
+          (set! c (>> x 26))))
+      (let mask (sub64 0 c))
+      (for i 0 5
+        (body
+          (let x (at h i))
+          (put h i (^ x (& mask (^ x (at g i)))))))
+      (set! c 0)
+      (for i 0 4
+        (body
+          (let pos (* 4 i))
+          (let shift (* i 6))
+          (let w (| (>> (at h i) shift) (<< (at h (+ i 1)) (- 26 shift))))
+          (let v (+ (+ (& w 0xffffffff) (word32 key (+ 16 pos))) c))
+          (call put32 tag-out pos v)
+          (set! c (>> v 32))))
+      (return unit)))
+
+  (fn poly1305 (params (key (slice u8)) (message (slice u8)) (tag-out (mut-slice u8)))
+    unit
+    (meta ct true)
+    (uses (read key message) (write tag-out))
+    (bounds (stack 568) (steps 35064112997835))
+    (spec
+      (requires
+        (== (len key) 32)
+        (== (len tag-out) 16)
+        (<= (len message) MaxBytes)
+        (public (len message))
+        (disjoint tag-out key message))
+      (ensures (== tag-out (rfc8439.poly1305 key message))))
+
+    (body
+      (assert
+        (and (== (len key) 32) (and (== (len tag-out) 16) (<= (len message) MaxBytes))))
+      (var h (array u64 5))
+      (var r (array u64 5))
+      (call clamp key r)
+      (call absorb-bytes h r message false)
+      (call finish h key tag-out)
+      (return unit)))
+
+  (fn authenticate
+    (params
+      (key (slice u8))
+      (nonce (slice u8))
+      (aad (slice u8))
+      (cipher (slice u8))
+      (out (mut-slice u8))) unit
+    (meta ct true)
+    (uses (read key nonce aad cipher) (write out))
+    (bounds (stack 912) (steps 70128226006326))
+
+    (body
+      (var one (array u8 64))
+      (var h (array u64 5))
+      (var r (array u64 5))
+      (var sizes (array u8 17))
+      (call chacha20-block key 0 nonce one)
+      (call clamp one r)
+      (call absorb-bytes h r aad true)
+      (call absorb-bytes h r cipher true)
+      (for i 0 8
+        (body
+          (put sizes i (u8 (>> (len aad) (* i 8))))
+          (put sizes (+ i 8) (u8 (>> (len cipher) (* i 8))))))
+      (put sizes 16 1)
+      (call absorb h r sizes)
+      (call finish h one out)
+      (return unit)))
+
+  (fn valid
+    (params
+      (key (slice u8))
+      (nonce (slice u8))
+      (aad (slice u8))
+      (input (slice u8))
+      (out (slice u8))
+      (mac (slice u8))) bool
+    (meta ct true)
+    (uses (read key nonce aad input out mac))
+    (bounds (stack 40) (steps 32))
+
+    (body
+      (return
+        (and
+          (and (== (len key) 32) (== (len nonce) 12))
+          (and
+            (and (== (len mac) 16) (== (len input) (len out)))
+            (and (<= (len input) MaxBytes) (<= (len aad) MaxBytes)))))))
+
+  (fn aead-seal
+    (params
+      (key (slice u8))
+      (nonce (slice u8))
+      (aad (slice u8))
+      (plain (slice u8))
+      (cipher (mut-slice u8))
+      (mac (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read key nonce aad plain) (write cipher mac))
+    (bounds (stack 1000) (steps 121427315389840))
+    (spec
+      (requires
+        (public-lengths key nonce aad plain cipher mac)
+        (same-or-disjoint plain cipher)
+        (separate-outputs cipher mac key nonce aad))
+      (ensures
+        (== result (valid key nonce aad plain cipher mac))
+        (select result
+          (rfc8439.sealed key nonce aad (old plain) cipher mac)
+          (unchanged cipher mac))))
+
+    (body
+      (when (not (valid key nonce aad plain cipher mac))
+        (body
+          (return false)))
+      (call stream key 1 nonce plain cipher 255)
+      (call authenticate key nonce aad cipher mac)
+      (return true)))
+
+  (fn aead-open
+    (params
+      (key (slice u8))
+      (nonce (slice u8))
+      (aad (slice u8))
+      (cipher (slice u8))
+      (mac (slice u8))
+      (plain (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read key nonce aad cipher mac) (write plain))
+    (bounds (stack 1040) (steps 121427315390189))
+    (spec
+      (requires
+        (public-lengths key nonce aad cipher mac plain)
+        (same-or-disjoint cipher plain)
+        (disjoint plain key nonce aad mac))
+      (ensures
+        (== result (rfc8439.accepts key nonce aad (old cipher) mac plain))
+        (select result
+          (rfc8439.opened key nonce (old cipher) plain)
+          (no-plaintext-release plain))))
+
+    (body
+      (when (not (valid key nonce aad cipher plain mac))
+        (body
+          (return false)))
+      (var expected (array u8 16))
+      (call authenticate key nonce aad cipher expected)
+      (var diff u8 0)
+      (for i 0 16
+        (invariant (<= diff 255))
+        (body
+          (set! diff (| diff (^ (at expected i) (at mac i))))))
+      (let ok (>> (sub64 diff 1) 63))
+      (call stream key 1 nonce cipher plain (sub64 0 ok))
+      (return (== ok 1)))))
