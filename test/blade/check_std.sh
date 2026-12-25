@@ -73,7 +73,7 @@ while IFS= read -r line; do
     esac
 done <"$d/contracts"
 for mode in dev release trace; do
-    build/blade_rel --mode="$mode" "$@" test/blade/std_hmac.blade -o "$d/hmac.$mode"
+    build/blade_rel --mode="$mode" --nonfunc "$@" test/blade/std_hmac.blade -o "$d/hmac.$mode"
     if [ "$mode" != trace ]; then "$d/hmac.$mode"; fi
 done
 

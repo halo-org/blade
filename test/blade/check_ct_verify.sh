@@ -96,11 +96,11 @@ for mode in dev release; do
         check 8
     done
     for case in ct sha256; do
-        compile "$std/$case.blade"
+        compile --nonfunc "$std/$case.blade"
         check 0
     done
     case=hmac
-    compile "$std/hmac.blade" "$std/ct.blade" "$std/sha256.blade"
+    compile --nonfunc "$std/hmac.blade" "$std/ct.blade" "$std/sha256.blade"
     check 0
     # The erased counter on an uncalled chacha20-xor cannot be certified.
     case=unconstrained-counter

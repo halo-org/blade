@@ -30,7 +30,7 @@
   (fn compress (params (state (array u32 8)) (block (array u8 64))) unit
     (meta ct true)
     (uses (write state) (read block))
-    (bounds (stack 776) (steps 11104))
+    (bounds (stack 776) (steps 10784))
     (spec
       (requires (disjoint state block))
       (ensures (== state (sha256.compress (old state) block))))
@@ -67,10 +67,9 @@
         (invariant (sha256.round_state state w i a b c d e f g h))
         (body
           (let sigma1 (^ (ror32 e 6) (^ (ror32 e 11) (ror32 e 25))))
-          (let choose (sha-choose e f g))
-          (let t1 (add32 h sigma1 choose (at K i) (at w i)))
+          (let t1 (add32 h sigma1 (sha-choose e f g) (at K i) (at w i)))
           (let sigma0 (^ (ror32 a 2) (^ (ror32 a 13) (ror32 a 22))))
-          (let majority (^ (& a b) (^ (& a c) (& b c))))
+          (let majority (^ (& a b) (& c (^ a b))))
           (let t2 (add32 sigma0 majority))
           (set! h g)
           (set! g f)
@@ -91,6 +90,37 @@
       (put state 7 (add32 (at state 7) h))
       (return unit)))
 
+  (meta scratch
+    "Only digest-prefixed calls compress-input. Its fresh state and block do not overlap the input. The public early return lets short messages skip unused iterations without an open-ended work bound.")
+
+  (fn compress-input
+    (params (state (array u32 8)) (block (array u8 64)) (input (slice u8))) unit
+    (meta ct true)
+    (uses (write state block) (read input))
+    (bounds (stack 840) (steps 12323855))
+    (spec
+      (requires (public (len input)) (<= (len input) 65536) (disjoint state block))
+      (ensures (== state (sha256.full-blocks (old state) input))))
+    (proof
+      (by full_block_induction)
+      (by public_address_trace))
+
+    (body
+      (for i 0 1024
+        (invariant (<= (* i 64) (len input)))
+        (body
+          (when (>= i (/ (len input) 64))
+            (body
+              (return unit)))
+          (for j 0 64
+            (invariant (<= j 64))
+            (body
+              (put block j (at input (+ (* i 64) j)))))
+
+          (call compress state block)))
+
+      (return unit)))
+
   (meta prefix
     "An optional full block is compressed before input. Padding must include the prefix length even though no combined buffer is allocated.")
 
@@ -98,7 +128,7 @@
     (params (prefix (slice u8)) (input (slice u8)) (out (array u8 32))) unit
     (meta ct true)
     (uses (read prefix input) (write out))
-    (bounds (stack 1176) (steps 12679002))
+    (bounds (stack 1176) (steps 12361120))
     (spec
       (requires
         (public (len prefix))
@@ -127,30 +157,19 @@
               (put block j (at prefix j))))
 
           (call compress state block)))
-      (let n (len input))
-      (let full (/ n 64))
-      (let tail (% n 64))
-      (for i 0 full
-        (invariant (<= (* i 64) n))
-        (body
-          (for j 0 64
-            (invariant (<= j 64))
-            (body
-              (put block j (at input (+ (* i 64) j)))))
-
-          (call compress state block)))
-
-      (for j 0 tail
-        (invariant (<= (+ (* full 64) j) n))
-        (body
-          (put block j (at input (+ (* full 64) j)))))
-
-      (put block tail 128)
-      (for j (+ tail 1) 64
+      (assert (<= (len input) 65536))
+      (call compress-input state block input)
+      (let tail (% (len input) 64))
+      (for j 0 64
         (invariant (<= j 64))
         (body
-          (put block j 0)))
+          (if (< j tail)
+            (body
+              (put block j (at input (+ (- (len input) tail) j))))
+            (body
+              (put block j 0)))))
 
+      (put block tail 128)
       (when (>= tail 56)
         (body
           (call compress state block)
@@ -158,12 +177,11 @@
             (invariant (<= j 56))
             (body
               (put block j 0)))))
-      (let bits (* (+ (len prefix) n) 8))
+      (let bits (* (+ (len prefix) (len input)) 8))
       (for i 0 8
         (invariant (<= i 8))
         (body
-          (let shift (* 8 (- 7 i)))
-          (put block (+ 56 i) (u8 (& 255 (>> bits shift))))))
+          (put block (+ 56 i) (u8 (& 255 (>> bits (* 8 (- 7 i))))))))
 
       (call compress state block)
       (for i 0 32
@@ -177,7 +195,7 @@
   (fn digest (params (input (slice u8)) (out (array u8 32))) unit
     (meta ct true)
     (uses (read input) (write out))
-    (bounds (stack 1216) (steps 12679010))
+    (bounds (stack 1216) (steps 12361128))
     (spec
       (requires (public (len input)) (<= (len input) 65536) (disjoint input out))
       (ensures (== out (sha256.digest input))))
