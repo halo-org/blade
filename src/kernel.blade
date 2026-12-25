@@ -2,23 +2,50 @@
   (export verify kcontext kdirect kbit kflip kprop kedge kderive)
   (import Mir Vcgen)
   (meta encoding
-    "Unsigned word clauses: positive PCs 1..30 in bits 0..29, negative in 30..59. Bit 60 denotes conflict.")
-  (meta certificates
-    "Four words per step: rule and three operands. No caller-supplied axioms or preinitialized scratch.")
+    "PCs 1..30 occupy bits 0..29, negations 30..59; bit 60 signals conflict.")
+  (meta workspace
+    "Four words per instruction. Clauses grow from 0, theory scratch from 2048. No trusted initial contents.")
+  (fn kin (params (x u64) (lo u64) (hi u64)) bool
+    (uses)
+    (bounds (stack 24) (heap 0) (steps 8))
+    (body
+      (return (and (>= x lo) (<= x hi)))))
+  (fn kref (params (i u64) (end u64)) bool
+    (uses)
+    (bounds (stack 24) (heap 0) (steps 8))
+    (body
+      (return (and (> i 0) (< i end)))))
+  (fn kpair (params (x u64) (y u64) (i u64)) bool
+    (uses)
+    (bounds (stack 56) (heap 0) (steps 24))
+    (body
+      (return (and (kref x i) (kref y i)))))
+  (fn kop (params (ir (slice Inst)) (i u64)) u64
+    (uses (read ir))
+    (bounds (stack 32) (heap 0) (steps 16))
+    (body
+      (return (field (at ir i) op))))
+  (fn kty (params (ir (slice Inst)) (i u64)) u64
+    (uses (read ir))
+    (bounds (stack 32) (heap 0) (steps 16))
+    (body
+      (return (field (at ir i) ty))))
+  (fn kget (params (s (slice u64)) (i u64)) u64
+    (uses (read s))
+    (bounds (stack 40) (heap 0) (steps 16))
+    (body
+      (return (at s (+ 2048 i)))))
   (fn kbit (params (i u64)) u64
     (uses)
     (bounds (stack 32) (heap 0) (steps 8))
     (spec
-      (requires (>= i 1) (<= i 30))
+      (requires (kref i 31))
       (ensures (== result (<< (u64 1) (- i 1)))))
     (body
       (return (<< (u64 1) (- i 1)))))
   (fn klit (params (i u64) (negative bool)) u64
     (uses)
     (bounds (stack 56) (heap 0) (steps 32))
-    (spec
-      (requires (>= i 1) (<= i 30))
-      (ensures (literal_bit i negative result)))
     (body
       (return (<< (kbit i) (* 30 (u64 negative))))))
   (fn kflip (params (m u64)) u64
@@ -29,23 +56,20 @@
       (ensures (== result (| (>> m 30) (<< (& m 0x3fffffff) 30)))))
     (body
       (return (| (>> m 30) (<< (& m 0x3fffffff) 30)))))
-  (fn kprop (params (s (slice u64)) (n u64) (assumptions u64)) u64
+  (fn kprop (params (s (slice u64)) (n u64) (base u64)) u64
     (uses (read s))
     (bounds (stack 136) (heap 0) (steps 3000000))
     (spec
-      (requires
-        (<= n (len s))
-        (<= n 1024)
-        (clause_prefix s n)
-        (< assumptions (<< 1 60)))
+      (requires (<= n (len s)) (<= n 1024) (clause_prefix s n) (< base (<< 1 60)))
       (ensures
-        (unit_consequence s n assumptions result)
+        (unit_consequence s n base result)
         (<= result (<< 1 60))
-        (implies (!= result (<< 1 60)) (== (& assumptions result) assumptions))))
+        (implies (!= result (<< 1 60)) (== (& base result) base))))
     (body
-      (var facts u64 assumptions)
+      (var facts u64 base)
+      (var dead u64 (kflip base))
       (for pass 0 31
-        (invariant (unit_consequence s n assumptions facts))
+        (invariant (unit_consequence s n base facts))
         (decreases (- 31 pass))
         (body
           (let before facts)
@@ -54,310 +78,241 @@
               (let c (at s i))
               (when (== (& c facts) 0)
                 (body
-                  (let free (^ c (& c (kflip facts))))
+                  (let free (^ c (& c dead)))
                   (when (== free 0)
                     (body
                       (return (<< 1 60))))
                   (when (== (& free (- free 1)) 0)
                     (body
-                      (set! facts (| facts free))))))))
+                      (set! facts (| facts free))
+                      (set! dead (kflip facts))))))))
           (when (== before facts)
             (body
               (return facts)))))
       (return facts)))
-  (fn kcontext (params (code (slice Inst)) (vcs (slice VC)) (id u32)) bool
-    (uses (read code) (read vcs))
-    (bounds (stack 136) (heap 0) (steps 1000000))
+  (fn kcontext (params (ir (slice Inst)) (vs (slice VC)) (id u32)) bool
+    (uses (read ir) (read vs))
+    (bounds (stack 264) (heap 0) (steps 1000000))
     (spec
-      (requires (typed_mir code))
+      (requires (typed_mir ir))
       (ensures
-        (implies result
-          (all
-            (> id 0)
-            (< id (len vcs))
-            (<= (len code) 65536)
-            (anchored code vcs id)))))
+        (implies result (and (kref id (len vs)) (anchored ir vs id)))
+        (implies result (<= (len ir) 65536))))
     (body
-      (when (or (== id 0) (>= id (len vcs)))
+      (when (or (not (kref id (len vs))) (> (len ir) 65536))
         (body
           (return false)))
-      (let v (at vcs id))
+      (let v (at vs id))
       (let p (field v path))
       (let end (field v site))
-      (when (or (== p 0) (>= p end))
-        (body
-          (return false)))
-      (when (or (>= end (len code)) (> (len code) 65536))
-        (body
-          (return false)))
-      (when (!= (field (at code p) op) 23)
+      (let a (field v a))
+      (let b (field v b))
+      (let k (field v kind))
+      (let valid (and (kpair p a end) (< end (len ir))))
+      (when (or (not valid) (!= (kop ir p) 23))
         (body
           (return false)))
       (for i (+ p 1) end
         (body
-          (let op (field (at code i) op))
-          (when (or (== op 27) (and (>= op 23) (<= op 25)))
+          (let op (kop ir i))
+          (when (or (kin op 23 25) (== op 27))
             (body
               (return false)))))
-      (let inst (at code end))
-      (let op (field inst op))
-      (let k (field v kind))
-      (when (or (== (field v a) 0) (>= (field v a) end))
-        (body
-          (return false)))
-      (when (!= (field v a) (field inst a))
+      (let t (at ir end))
+      (let op (field t op))
+      (when (!= a (field t a))
         (body
           (return false)))
       (when (<= k 4)
         (body
-          (let b (field v b))
-          (when (or (== b 0) (or (>= b end) (!= b (field inst b))))
-            (body
-              (return false)))
-          (when (== k 1)
-            (body
-              (return (and (>= op 3) (<= op 5)))))
-          (when (== k 2)
-            (body
-              (return (or (== op 19) (== op 21)))))
-          (when (== k 3)
-            (body
-              (return (or (== op 6) (== op 7)))))
-          (return (and (== k 4) (or (== op 8) (== op 9))))))
+          (let rhs (and (kref b end) (== b (field t b))))
+          (let math (and (== k 1) (kin op 3 5)))
+          (let index (and (== k 2) (or (== op 19) (== op 21))))
+          (let div (and (== k 3) (kin op 6 7)))
+          (let shift (and (== k 4) (kin op 8 9)))
+          (return (and rhs (or (or math index) (or div shift))))))
       (when (<= k 8)
         (body
-          (when (!= p (field v b))
-            (body
-              (return false)))
-          (if (<= k 6)
-            (body
-              (return (== op 30)))
-            (body
-              (return (== op 31))))))
-      (when (!= (field (at code (field v a)) ty) 1)
-        (body
-          (return false)))
-      (return (or (and (== k 9) (== op 29)) (and (== k 10) (== op 32))))))
-  (fn kvalue (params (code (slice Inst)) (i u64)) u64
-    (uses (read code))
+          (return (and (== b p) (== op (+ 30 (u64 (> k 6))))))))
+      (let goal (or (and (== k 9) (== op 29)) (and (== k 10) (== op 32))))
+      (return (and goal (== (kty ir a) 1)))))
+  (fn kvalue (params (ir (slice Inst)) (i u64)) u64
+    (uses (read ir))
     (bounds (stack 48) (heap 0) (steps 16))
-    (spec
-      (requires (< i (len code)))
-      (ensures (constant_bits code i result)))
     (body
-      (let x (at code i))
+      (let x (at ir i))
       (return (| (u64 (field x a)) (<< (u64 (field x b)) 32)))))
   (fn kmask (params (ty u64)) u64
     (uses)
-    (bounds (stack 40) (heap 0) (steps 24))
-    (spec
-      (requires (>= ty 2) (<= ty 5))
-      (ensures (unsigned_max ty result)))
+    (bounds (stack 48) (heap 0) (steps 24))
     (body
-      (let bits (<< 8 (- ty 2)))
-      (return (>> (u64 0xffffffffffffffff) (- 64 bits)))))
-  (fn kentry (params (code (slice Inst)) (path u64)) u64
-    (uses (read code))
-    (bounds (stack 96) (heap 0) (steps 2000000))
+      (return (>> (u64 0xffffffffffffffff) (- 64 (<< 8 (- ty 2)))))))
+  (fn kentry (params (ir (slice Inst)) (p u64)) u64
+    (uses (read ir))
+    (bounds (stack 128) (heap 0) (steps 2000000))
     (spec
-      (requires (> path 0) (< path (len code)) (<= (len code) 65536))
-      (ensures (implies (!= result 0) (true_on_entry code path result))))
+      (requires (kref p (len ir)) (<= (len ir) 65536))
+      (ensures (implies (!= result 0) (true_on_entry ir p result))))
     (body
-      (let br (at code (- path 1)))
-      (let value (field br a))
-      (when (or (!= (field br op) 24) (or (== value 0) (>= value (- path 1))))
+      (let br (at ir (- p 1)))
+      (let x (field br a))
+      (when (or (!= (field br op) 24) (not (kref x (- p 1))))
         (body
           (return 0)))
-      (for j 1 (len code)
+      (for i 1 (len ir)
         (body
-          (let t (at code j))
-          (when (and (== (field t op) 24) (== (field t b) path))
-            (body
-              (return 0)))
-          (when (and (== (field t op) 25) (== (field t a) path))
+          (let t (at ir i))
+          (let branch (and (== (field t op) 24) (== (field t b) p)))
+          (let jump (and (== (field t op) 25) (== (field t a) p)))
+          (when (or branch jump)
             (body
               (return 0)))))
-      (return value)))
-  (fn kloop (params (code (slice Inst)) (vcs (slice VC)) (id u32)) bool
-    (uses (read code) (read vcs))
-    (bounds (stack 368) (heap 0) (steps 8000000))
+      (return x)))
+  (meta induction
+    "i <= n starts at zero. The unique i < n branch guards i + 1; n - i decreases on that latch.")
+  (fn kloop (params (ir (slice Inst)) (vs (slice VC)) (id u32)) bool
+    (uses (read ir) (read vs))
+    (bounds (stack 528) (heap 0) (steps 8000000))
     (spec
-      (requires (anchored code vcs id))
-      (ensures (implies result (inductive_obligation code vcs id))))
+      (requires (anchored ir vs id))
+      (ensures (implies result (inductive_obligation ir vs id))))
     (body
-      (let v (at vcs id))
+      (let v (at vs id))
       (let k (field v kind))
       (let h (field v path))
-      (let pred (at code (field v a)))
+      (let pred (at ir (field v a)))
       (when (== k 7)
         (body
-          (return (and (>= (field pred ty) 2) (<= (field pred ty) 5)))))
+          (return (kin (field pred ty) 2 5))))
       (var i u32 (field pred a))
       (var n u32 (field pred b))
-      (if (== k 8)
+      (let sub (== k 8))
+      (when sub
         (body
-          (when (!= (field pred op) 4)
-            (body
-              (return false)))
           (set! i (field pred b))
-          (set! n (field pred a)))
-        (body
-          (when (!= (field pred op) 16)
-            (body
-              (return false)))))
-      (when (or (<= i h) (>= i (field v a)))
-        (body
-          (return false)))
-      (when (or (== n 0) (>= n h))
+          (set! n (field pred a))))
+      (let op (field pred op))
+      (let shape (or (and sub (== op 4)) (and (not sub) (== op 16))))
+      (let refs (and (kref n h) (and (> i h) (< i (field v a)))))
+      (when (not (and shape refs))
         (body
           (return false)))
-      (let phi (at code i))
+      (let phi (at ir i))
       (let ty (field phi ty))
-      (when (or (!= (field phi op) 26) (or (< ty 2) (> ty 5)))
-        (body
-          (return false)))
-      (when (!= ty (field (at code n) ty))
-        (body
-          (return false)))
-      (let bound-op (field (at code n) op))
-      (when (or (< bound-op 1) (> bound-op 2))
-        (body
-          (return false)))
       (let init (field phi a))
       (let next (field phi b))
-      (when (or (== init 0) (>= init h))
+      (let bound (at ir n))
+      (let stable (and (kin (field bound op) 1 2) (== (field bound ty) ty)))
+      (let header (and (== (field phi op) 26) (kin ty 2 5)))
+      (when (not (and stable (and header (kref init h))))
         (body
           (return false)))
       (when (== k 5)
         (body
-          (return (and (== (field (at code init) op) 2) (== (kvalue code init) 0)))))
-      (when (or (<= next (field v site)) (>= next (len code)))
+          (return (and (== (kop ir init) 2) (== (kvalue ir init) 0)))))
+      (let start (+ (field v site) 1))
+      (when (not (kin next start (- (len ir) 2)))
         (body
           (return false)))
-      (let inc (at code next))
+      (let inc (at ir next))
       (let one (field inc b))
-      (when (!= (field inc ty) ty)
+      (let add (and (== (field inc op) 3) (== (field inc ty) ty)))
+      (let args (and (== (field inc a) i) (kref one next)))
+      (when (not (and add args))
         (body
           (return false)))
-      (when (or (!= (field inc op) 3) (!= (field inc a) i))
+      (let is-one (and (== (kop ir one) 2) (== (kvalue ir one) 1)))
+      (let jump (at ir (+ next 1)))
+      (let latch (and (== (field jump op) 25) (== (field jump a) h)))
+      (when (not (and is-one latch))
         (body
           (return false)))
-      (when (or (== one 0) (>= one next))
+      (for j start next
         (body
-          (return false)))
-      (when (or (!= (field (at code one) op) 2) (!= (kvalue code one) 1))
-        (body
-          (return false)))
-      (for j (+ (field v site) 1) next
-        (body
-          (let branch (at code j))
-          (let cond (field branch a))
-          (when (== (field branch op) 24)
+          (let t (at ir j))
+          (let op (field t op))
+          (when (kin op 23 27)
             (body
-              (when (or (<= cond i) (>= cond j))
+              (when (!= op 24)
                 (body
                   (return false)))
-              (when (!= (field (at code (+ j 1)) op) 23)
+              (let c (field t a))
+              (let label (+ j 1))
+              (let fall (and (== (kop ir label) 23) (== (kentry ir label) c)))
+              (let exits (and (> (field t b) (+ next 1)) (and (> c i) (< c j))))
+              (when (not (and fall exits))
                 (body
                   (return false)))
-              (when (!= (kentry code (+ j 1)) cond)
+              (let cmp (at ir c))
+              (let pair (and (== (field cmp a) i) (== (field cmp b) n)))
+              (when (or (not pair) (!= (field cmp op) 15))
                 (body
                   (return false)))
               (for m (+ j 2) next
                 (body
-                  (let tag (field (at code m) op))
-                  (when (and (>= tag 23) (<= tag 27))
+                  (when (kin (kop ir m) 23 27)
                     (body
                       (return false)))))
-              (let test (at code cond))
-              (when
-                (or
-                  (!= (field test op) 15)
-                  (or (!= (field test a) i) (!= (field test b) n)))
-                (body
-                  (return false)))
-              (when (>= (+ next 1) (len code))
-                (body
-                  (return false)))
-              (let latch (at code (+ next 1)))
-              (return
-                (and
-                  (> (field branch b) (+ next 1))
-                  (and (== (field latch op) 25) (== (field latch a) h))))))
-          (when (and (>= (field branch op) 23) (<= (field branch op) 27))
-            (body
-              (return false)))))
+              (return true)))))
       (return false)))
-  (fn kdirect (params (code (slice Inst)) (vcs (slice VC)) (id u32)) bool
-    (uses (read code) (read vcs))
-    (bounds (stack 664) (heap 0) (steps 16000000))
+  (fn kdirect (params (ir (slice Inst)) (vs (slice VC)) (id u32)) bool
+    (uses (read ir) (read vs))
+    (bounds (stack 800) (heap 0) (steps 16000000))
     (spec
-      (requires (anchored code vcs id))
-      (ensures
-        (implies result (and (valid_vc code vcs id) (direct-rule code (at vcs id))))))
+      (requires (anchored ir vs id))
+      (ensures (implies result (and (valid_vc ir vs id) (direct-rule ir (at vs id))))))
     (body
-      (let v (at vcs id))
+      (let v (at vs id))
       (let k (field v kind))
-      (let site (field v site))
+      (let end (field v site))
       (let a (field v a))
       (let b (field v b))
-      (let x (at code a))
-      (when (and (>= k 5) (<= k 8))
+      (let x (at ir a))
+      (let literal (== (field x op) 2))
+      (when (kin k 5 8)
         (body
-          (return (kloop code vcs id))))
-      (when (>= k 9)
+          (return (kloop ir vs id))))
+      (when (or (== k 2) (>= k 9))
         (body
-          (when (and (== (field x op) 2) (== (kvalue code a) 1))
+          (let goal (>= k 9))
+          (when (and goal (and literal (== (kvalue ir a) 1)))
             (body
               (return true)))
-          (when (== (kentry code (field v path)) a)
+          (when (and (not goal) (not (kin (kty ir b) 2 5)))
             (body
-              (return true)))
-          (for j (+ (field v path) 1) site
+              (return false)))
+          (let p (field v path))
+          (var fact u64 (kentry ir p))
+          (for i p end
             (body
-              (let h (at code j))
-              (when (and (== (field h op) 28) (== (field h a) a))
+              (let t (at ir i))
+              (when (== (field t op) 28)
                 (body
-                  (return true)))))
+                  (set! fact (field t a))))
+              (when (and goal (== fact a))
+                (body
+                  (return true)))
+              (when (and (not goal) (kref fact i))
+                (body
+                  (let cmp (at ir fact))
+                  (let lt (and (== (field cmp op) 15) (== (field cmp a) b)))
+                  (let r (field cmp b))
+                  (when (and lt (< r fact))
+                    (body
+                      (let size (at ir r))
+                      (when (and (== (field size op) 20) (== (field size a) a))
+                        (body
+                          (return true)))))))
+              (set! fact 0)))
           (return false)))
-      (let y (at code b))
-      (let op (field (at code site) op))
+      (let op (kop ir end))
       (let ty (field x ty))
-      (let imm (== (field y op) 2))
-      (let c (kvalue code b))
+      (let imm (== (kop ir b) 2))
+      (let c (kvalue ir b))
       (when (== k 3)
         (body
           (return (and imm (!= c 0)))))
-      (when (== k 2)
-        (body
-          (when (or (< (field y ty) 2) (> (field y ty) 5))
-            (body
-              (return false)))
-          (for i (field v path) site
-            (body
-              (let req (at code i))
-              (var j u64 0)
-              (when (== (field req op) 28)
-                (body
-                  (set! j (field req a))))
-              (when (== i (field v path))
-                (body
-                  (set! j (kentry code i))))
-              (when (and (> j 0) (< j i))
-                (body
-                  (let bound (at code j))
-                  (let right (field bound b))
-                  (when
-                    (and
-                      (== (field bound op) 15)
-                      (and (== (field bound a) b) (< right j)))
-                    (body
-                      (let size (at code right))
-                      (when (and (== (field size op) 20) (== (field size a) a))
-                        (body
-                          (return true)))))))))
-          (return false)))
-      (when (or (< ty 2) (> ty 5))
+      (when (not (kin ty 2 5))
         (body
           (return false)))
       (when (== k 4)
@@ -366,98 +321,84 @@
       (when (and (== op 4) (== a b))
         (body
           (return true)))
-      (when (not imm)
+      (let limit (kmask ty))
+      (when (or (not imm) (> c limit))
         (body
           (return false)))
       (when (== c 0)
         (body
           (return true)))
-      (let limit (kmask ty))
-      (when (> c limit)
+      (when (not literal)
         (body
-          (return false)))
-      (var hi u64 limit)
-      (var lo u64 0)
-      (when (== (field x op) 2)
-        (body
-          (set! hi (kvalue code a))
-          (set! lo hi)))
+          (return (and (== op 5) (== c 1)))))
+      (let value (kvalue ir a))
       (when (== op 3)
         (body
-          (return (<= hi (- limit c)))))
+          (return (<= value (- limit c)))))
       (when (== op 4)
         (body
-          (return (>= lo c))))
-      (return (<= hi (/ limit c)))))
+          (return (>= value c))))
+      (return (<= value (/ limit c)))))
   (meta edge
-    "x-y <= k encoded source y at bit 43, target x at bit 36, weight k+2^33. Zero vertex for constants.")
-  (fn kedge (params (code (slice Inst)) (i u64) (negative bool)) u64
-    (uses (read code))
-    (bounds (stack 112) (heap 0) (steps 256))
+    "x-y <= k: source y at bit 43, target x at 36, weight k+2^33. Vertex 0 is constant.")
+  (fn kedge (params (ir (slice Inst)) (i u64) (negative bool)) u64
+    (uses (read ir))
+    (bounds (stack 160) (heap 0) (steps 256))
     (spec
-      (requires (< i 31) (< i (len code)))
+      (requires (< i 31) (< i (len ir)))
       (ensures
-        (difference_edge code i negative result)
+        (difference_edge ir i negative result)
         (implies (!= result 0) (and (< (>> result 43) i) (< (& (>> result 36) 31) i)))))
     (body
-      (let t (at code i))
+      (let t (at ir i))
       (let op (field t op))
       (var x u64 (field t a))
       (var y u64 (field t b))
-      (when (or (< op 15) (> op 18))
+      (when (not (and (kin op 15 18) (kpair x y i)))
         (body
           (return 0)))
-      (when (or (or (== x 0) (>= x i)) (or (== y 0) (>= y i)))
-        (body
-          (return 0)))
-      (let ty (field (at code x) ty))
-      (when (or (!= ty (field (at code y) ty)) (or (< ty 2) (> ty 4)))
+      (let ty (kty ir x))
+      (when (or (!= ty (kty ir y)) (not (kin ty 2 4)))
         (body
           (return 0)))
       (when (!= negative (>= op 17))
         (body
-          (let tmp x)
-          (set! x y)
-          (set! y tmp)))
-      (var w u64 0x200000000)
-      (when (!= negative (or (== op 15) (== op 17)))
+          (set! x (field t b))
+          (set! y (field t a))))
+      (let strict (!= negative (== (& op 1) 1)))
+      (var w u64 (- 0x200000000 (u64 strict)))
+      (when (== (kop ir x) 2)
         (body
-          (set! w (- w 1))))
-      (when (== (field (at code x) op) 2)
-        (body
-          (set! w (- w (u64 (field (at code x) a))))
+          (set! w (- w (u64 (field (at ir x) a))))
           (set! x 0)))
-      (when (== (field (at code y) op) 2)
+      (when (== (kop ir y) 2)
         (body
-          (set! w (+ w (u64 (field (at code y) a))))
+          (set! w (+ w (u64 (field (at ir y) a))))
           (set! y 0)))
       (return (| (<< y 43) (| (<< x 36) w)))))
-  (fn kcycle (params (code (slice Inst)) (end u64) (m u64) (s (mut-slice u64))) bool
-    (uses (read code) (write s))
-    (bounds (stack 272) (heap 0) (steps 32768))
+  (fn kcycle (params (ir (slice Inst)) (end u64) (m u64) (s (mut-slice u64))) bool
+    (uses (read ir) (write s))
+    (bounds (stack 320) (heap 0) (steps 32768))
     (spec
-      (requires (<= end 31) (< end (len code)) (>= (len s) 4096))
-      (ensures (implies result (inconsistent code m))))
+      (requires (<= end 31) (< end (len ir)) (>= (len s) 4096))
+      (ensures (implies result (inconsistent ir m))))
     (body
       (for j 0 end
         (body
           (put s (+ 2048 j) 32)))
       (var sum u64 0)
       (var total u64 0)
-      (var seen u64 0)
+      (var left u64 m)
       (for i 1 end
-        (invariant (balanced_prefix s code m i))
+        (invariant (balanced_prefix s ir m i))
         (body
           (let pos (kbit i))
           (let neg (<< pos 30))
           (let bits (& m (| pos neg)))
           (when (!= bits 0)
             (body
-              (when (== bits (| pos neg))
-                (body
-                  (return false)))
-              (let edge (kedge code i (== bits neg)))
-              (when (== edge 0)
+              (let edge (kedge ir i (== bits neg)))
+              (when (or (== edge 0) (== bits (| pos neg)))
                 (body
                   (return false)))
               (let x (+ 2048 (& (>> edge 36) 31)))
@@ -466,330 +407,298 @@
               (put s y (- (at s y) 1))
               (set! sum (+ sum (& edge 0xfffffffff)))
               (set! total (+ total 0x200000000))
-              (set! seen (| seen bits))))))
+              (set! left (^ left bits))))))
       (for j 0 end
         (body
-          (when (!= (at s (+ 2048 j)) 32)
+          (when (!= (kget s j) 32)
             (body
               (return false)))))
-      (return (and (== seen m) (< sum total)))))
+      (return (and (== left 0) (< sum total)))))
   (fn kmerge (params (s (mut-slice u64)) (end u64) (x u64) (y u64)) bool
     (uses (write s))
-    (bounds (stack 72) (heap 0) (steps 1024))
-    (spec
-      (requires (< x end) (< y end) (<= end 31) (>= (len s) 4096))
-      (ensures (merged_classes (old s) s end x y)))
+    (bounds (stack 104) (heap 0) (steps 1024))
     (body
-      (let a (at s (+ 2048 x)))
-      (let b (at s (+ 2048 y)))
+      (let a (kget s x))
+      (let b (kget s y))
       (when (== a b)
         (body
           (return false)))
       (for i 1 end
         (body
-          (when (== (at s (+ 2048 i)) a)
+          (when (== (kget s i) a)
             (body
               (put s (+ 2048 i) b)))))
       (return true)))
   (fn keuf
-    (params
-      (code (slice Inst))
-      (path u64)
-      (end u64)
-      (goal u64)
-      (m u64)
-      (s (mut-slice u64))) bool
-    (uses (read code) (write s))
-    (bounds (stack 360) (heap 0) (steps 33554432))
+    (params (ir (slice Inst)) (p u64) (end u64) (goal u64) (m u64) (s (mut-slice u64)))
+    bool
+    (uses (read ir) (write s))
+    (bounds (stack 448) (heap 0) (steps 33554432))
     (spec
-      (requires (< goal end) (<= end 31) (< end (len code)) (>= (len s) 4096))
-      (ensures (implies result (equivalent_under code goal m))))
+      (requires (< goal end) (<= end 31) (< end (len ir)) (>= (len s) 4096))
+      (ensures (implies result (equivalent_under ir goal m))))
     (body
-      (let g (at code goal))
-      (when (or (< (field g op) 13) (> (field g op) 14))
+      (let g (at ir goal))
+      (when (not (kin (field g op) 13 14))
         (body
           (return false)))
       (for i 0 end
         (body
           (put s (+ 2048 i) i)))
-      (var seen u64 0)
+      (var left u64 m)
       (for i 1 end
         (body
-          (let t (at code i))
+          (let t (at ir i))
           (let op (field t op))
           (let x (field t a))
           (let y (field t b))
-          (when (and (>= op 3) (<= op 19))
+          (when (and (kin op 3 19) (not (kpair x y i)))
             (body
-              (when (or (or (== x 0) (>= x i)) (or (== y 0) (>= y i)))
-                (body
-                  (return false)))))
+              (return false)))
           (let lit (klit i (== op 14)))
-          (when (and (or (== op 13) (== op 14)) (!= (& m lit) 0))
+          (when (and (kin op 13 14) (!= (& m lit) 0))
             (body
-              (set! seen (| seen lit))
+              (set! left (^ left lit))
               (call kmerge s end x y)))))
-      (when (!= seen m)
+      (when (!= left 0)
         (body
           (return false)))
       (for pass 0 end
-        (invariant (equality_closure_prefix code s m))
+        (invariant (equality_closure_prefix ir s m))
         (decreases (- end pass))
         (body
           (var store u64 0)
           (var changed bool false)
           (for i 1 end
             (body
-              (let t (at code i))
+              (let t (at ir i))
               (let op (field t op))
-              (when (or (== op 22) (== op 23))
+              (let x (field t a))
+              (let y (field t b))
+              (when (kin op 22 23)
                 (body
                   (set! store 0)))
-              (when (and (== op 21) (> i path))
+              (when (and (== op 21) (> i p))
                 (body
                   (set! store i)))
               (when (and (== op 19) (!= store 0))
                 (body
-                  (let write (at code store))
-                  (let value (field write aux))
-                  (let index (field write b))
-                  (when
-                    (or
-                      (or (== value 0) (>= value store))
-                      (or (== index 0) (>= index store)))
+                  (let w (at ir store))
+                  (let value (field w aux))
+                  (let index (field w b))
+                  (when (not (kpair value index store))
                     (body
                       (return false)))
-                  (when
-                    (and
-                      (== (field write a) (field t a))
-                      (== (at s (+ 2048 index)) (at s (+ 2048 (field t b)))))
+                  (let same (== (kget s index) (kget s y)))
+                  (when (and (== (field w a) x) same)
                     (body
-                      (when (kmerge s end i value)
-                        (body
-                          (set! changed true)))))))
-              (when (and (>= op 3) (<= op 12))
+                      (set! changed (or (kmerge s end i value) changed))))))
+              (when (kin op 3 12)
                 (body
                   (for j 1 i
                     (body
-                      (let u (at code j))
-                      (when (and (== (field u op) op) (== (field u ty) (field t ty)))
+                      (let u (at ir j))
+                      (let same
+                        (and (== (field u op) op) (== (field u ty) (field t ty))))
+                      (when same
                         (body
-                          (when
-                            (and
-                              (==
-                                (at s (+ 2048 (field u a)))
-                                (at s (+ 2048 (field t a))))
-                              (==
-                                (at s (+ 2048 (field u b)))
-                                (at s (+ 2048 (field t b)))))
+                          (let lhs (== (kget s (field u a)) (kget s x)))
+                          (let rhs (== (kget s (field u b)) (kget s y)))
+                          (when (and lhs rhs)
                             (body
-                              (when (kmerge s end i j)
-                                (body
-                                  (set! changed true)))))))))))))
+                              (set! changed (or (kmerge s end i j) changed))))))))))))
           (when (not changed)
             (body
-              (return (== (at s (+ 2048 (field g a))) (at s (+ 2048 (field g b)))))))))
+              (return (== (kget s (field g a)) (kget s (field g b))))))))
       (return false)))
   (meta bitproof
-    "Three independent bit variables and one shared carry per cut. Check every carry-in and closure of all outgoing carries below the MSB.")
-  (fn kbv (params (code (slice Inst)) (i u64) (s (mut-slice u64))) bool
-    (uses (read code) (write s))
-    (bounds (stack 288) (heap 0) (steps 500000))
+    "One 16-lane truth table per column: inputs AAAA, CCCC, F0F0; carry FF00. Without constants, all columns are identical and the low column also checks carry closure.")
+  (fn kbv (params (ir (slice Inst)) (i u64) (s (mut-slice u64))) bool
+    (uses (read ir) (write s))
+    (bounds (stack 360) (heap 0) (steps 500000))
     (spec
-      (requires (< i 31) (< i (len code)) (>= (len s) 4096))
-      (ensures (implies result (word_equality code i))))
+      (requires (< i 31) (< i (len ir)) (>= (len s) 4096))
+      (ensures (implies result (word_equality ir i))))
     (body
-      (let g (at code i))
+      (let g (at ir i))
       (let a (field g a))
       (let b (field g b))
-      (when (or (!= (field g op) 13) (or (>= a i) (>= b i)))
+      (when (or (!= (field g op) 13) (not (kpair a b i)))
         (body
           (return false)))
-      (let ty (field (at code a) ty))
-      (when (or (< ty 2) (> ty 5))
-        (body
-          (return false)))
-      (when (or (== a 0) (== b 0))
+      (let ty (kty ir a))
+      (when (not (kin ty 2 5))
         (body
           (return false)))
       (let required (| (kbit a) (kbit b)))
-      (let mask (kmask ty))
-      (for v 0 16
-        (invariant (all_bit_assignments_checked code i v))
+      (let width (<< 8 (- (u64 ty) 2)))
+      (var uniform bool true)
+      (for col 0 64
+        (invariant (checked_columns ir i col))
         (body
-          (let carry (* (>> v 3) mask))
-          (var first bool true)
-          (var outgoing u64 0)
+          (let mask (* (u64 (< col width)) 0xffff))
+          (let carry (& mask 0xff00))
+          (var out u64 0x10000)
           (var known u64 0)
-          (var vars u64 0)
+          (var inputs u64 0xf0f0ccccaaaa)
           (for j 1 i
             (body
-              (let t (at code j))
+              (let t (at ir j))
               (let op (field t op))
               (let x (field t a))
               (let y (field t b))
+              (let bit (kbit j))
+              (let pos (+ 2048 j))
               (when (== (field t ty) ty)
                 (body
-                  (when (and (== op 1) (< vars 3))
+                  (when (and (== op 1) (!= inputs 0))
                     (body
-                      (put s (+ 2048 j) (* (& (>> v vars) 1) mask))
-                      (set! known (| known (kbit j)))
-                      (set! vars (+ vars 1))))
+                      (put s pos (& inputs mask))
+                      (set! known (| known bit))
+                      (set! inputs (>> inputs 16))))
                   (when (== op 2)
                     (body
-                      (put s (+ 2048 j) (kvalue code j))
-                      (set! known (| known (kbit j)))))
-                  (when (or (or (== op 3) (== op 4)) (and (>= op 10) (<= op 12)))
+                      (set! uniform false)
+                      (let bit-value (& (>> (kvalue ir j) col) 1))
+                      (put s pos (* bit-value 0xffff))
+                      (set! known (| known bit))))
+                  (when (or (kin op 3 4) (kin op 10 12))
                     (body
-                      (when (or (or (== x 0) (>= x j)) (or (== y 0) (>= y j)))
+                      (when (not (kpair x y j))
                         (body
                           (return false)))
-                      (when (and (!= (& known (kbit x)) 0) (!= (& known (kbit y)) 0))
+                      (let need (| (kbit x) (kbit y)))
+                      (when (== (& known need) need)
                         (body
-                          (let l (at s (+ 2048 x)))
-                          (let r (at s (+ 2048 y)))
+                          (let l (kget s x))
+                          (let r (kget s y))
+                          (var z u64 (^ l r))
                           (when (<= op 4)
                             (body
-                              (var lhs u64 l)
-                              (when (== op 4)
-                                (body
-                                  (set! lhs (^ mask l))))
-                              (let next
-                                (& (>> mask 1) (| (& lhs r) (& (^ lhs r) carry))))
-                              (when (and (not first) (!= outgoing next))
+                              (let lhs (^ l (* mask (u64 (== op 4)))))
+                              (let gen (| (& lhs r) (& (^ lhs r) carry)))
+                              (let next (* gen (u64 (< (+ col 1) width))))
+                              (when (and (!= out 0x10000) (!= out next))
                                 (body
                                   (return false)))
-                              (set! first false)
-                              (set! outgoing next)
-                              (put s (+ 2048 j) (^ carry (^ l r)))))
+                              (set! out next)
+                              (set! z (^ z carry))))
                           (when (== op 10)
                             (body
-                              (put s (+ 2048 j) (& l r))))
+                              (set! z (& l r))))
                           (when (== op 11)
                             (body
-                              (put s (+ 2048 j) (| l r))))
-                          (when (== op 12)
-                            (body
-                              (put s (+ 2048 j) (^ l r))))
-                          (set! known (| known (kbit j)))))))))))
-          (when (!= (& known required) required)
+                              (set! z (| l r))))
+                          (put s pos z)
+                          (set! known (| known bit))))))))))
+          (let full (== (& known required) required))
+          (when (not (and full (== (kget s a) (kget s b))))
             (body
               (return false)))
-          (when (!= (at s (+ 2048 a)) (at s (+ 2048 b)))
+          (when uniform
             (body
-              (return false)))))
+              (return true)))))
       (return true)))
+  (meta gates
+    "Nibble per opcode 10..14, low to high: AND=8 OR=E XOR=6 EQ=9 NE=6. Row x+2y.")
+  (meta rules
+    "Push 1 assumption, 2 Boolean gate, 3 constant/BV, 4 negative cycle, 5 congruence. 6 RUP, 7 resolve; 9 direct must stand alone.")
   (fn kderive
     (params
-      (code (slice Inst))
-      (path u64)
+      (ir (slice Inst))
+      (p u64)
       (end u64)
       (rule u64)
       (i u64)
       (arg u64)
       (s (mut-slice u64))) u64
-    (uses (read code) (write s))
-    (bounds (stack 496) (heap 0) (steps 34000000))
+    (uses (read ir) (write s))
+    (bounds (stack 608) (heap 0) (steps 34000000))
     (spec
-      (requires
-        (<= end 31)
-        (< end (len code))
-        (>= (len s) 4096)
-        (straight_line code path end))
+      (requires (<= end 31) (< end (len ir)) (>= (len s) 4096) (straight_line ir p end))
       (ensures
-        (implies (!= result 0) (entailed_clause code path end result))
+        (implies (!= result 0) (entailed_clause ir p end result))
         (< result (<< 1 60))))
     (body
       (when (== rule 4)
         (body
-          (when (kcycle code end i s)
+          (when (kcycle ir end i s)
             (body
               (return (kflip i))))
           (return 0)))
-      (when (or (== i 0) (>= i end))
+      (when (not (kref i end))
         (body
           (return 0)))
-      (let t (at code i))
+      (let t (at ir i))
       (let op (field t op))
       (let x (field t a))
       (let y (field t b))
       (when (== rule 1)
         (body
-          (when (== i path)
+          (var fact u64 0)
+          (when (== i p)
             (body
-              (let entry (kentry code path))
-              (when (!= entry 0)
-                (body
-                  (return (kbit entry))))))
-          (when (and (and (> i path) (== op 28)) (and (> x 0) (< x i)))
+              (set! fact (kentry ir p))))
+          (let hypothesis (and (> i p) (and (== op 28) (kref x i))))
+          (when (and hypothesis (== (kty ir x) 1))
             (body
-              (when (== (field (at code x) ty) 1)
-                (body
-                  (return (kbit x))))))
+              (set! fact x)))
+          (when (!= fact 0)
+            (body
+              (return (kbit fact))))
           (return 0)))
       (when (!= (field t ty) 1)
         (body
           (return 0)))
       (when (== rule 2)
         (body
-          (when (or (> arg 3) (or (< op 10) (> op 14)))
+          (let gate (and (kin op 10 14) (<= arg 3)))
+          (when (not (and gate (kpair x y i)))
             (body
               (return 0)))
-          (when (or (or (== x 0) (>= x i)) (or (== y 0) (>= y i)))
+          (when (or (!= (kty ir x) 1) (!= (kty ir y) 1))
             (body
               (return 0)))
-          (when (or (!= (field (at code x) ty) 1) (!= (field (at code y) ty) 1))
-            (body
-              (return 0)))
-          (let a (!= (& arg 1) 0))
-          (let b (!= (& arg 2) 0))
-          (var value bool (!= a b))
-          (when (== op 10)
-            (body
-              (set! value (and a b))))
-          (when (== op 11)
-            (body
-              (set! value (or a b))))
-          (when (== op 13)
-            (body
-              (set! value (== a b))))
-          (return (| (klit i (not value)) (| (klit x a) (klit y b))))))
+          (let row (+ (* 4 (- (u64 op) 10)) arg))
+          (let neg (== (& (>> (u64 0x696e8) row) 1) 0))
+          (let lhs (klit x (!= (& arg 1) 0)))
+          (let rhs (klit y (!= (& arg 2) 0)))
+          (return (| (klit i neg) (| lhs rhs)))))
       (when (== rule 3)
         (body
           (when (== op 2)
             (body
-              (return (klit i (== (kvalue code i) 0)))))
-          (when (kbv code i s)
+              (return (klit i (== (kvalue ir i) 0)))))
+          (when (kbv ir i s)
             (body
               (return (kbit i))))))
-      (when (and (== rule 5) (keuf code path end i arg s))
+      (when (and (== rule 5) (keuf ir p end i arg s))
         (body
           (return (| (klit i (== op 14)) (kflip arg)))))
       (return 0)))
   (fn verify
     (params
-      (code (slice Inst))
-      (vcs (slice VC))
+      (ir (slice Inst))
+      (vs (slice VC))
       (id u32)
       (cert (slice u64))
       (count u32)
       (s (mut-slice u64))) bool
-    (uses (read code) (read vcs) (read cert) (write s))
-    (bounds (stack 824) (heap 0) (steps 34817360808))
+    (uses (read ir) (read vs) (read cert) (write s))
+    (bounds (stack 1016) (heap 0) (steps 34817343383))
     (spec
-      (requires (typed_mir code) (generated_vcs code vcs) (disjoint s code vcs cert))
+      (requires (typed_mir ir) (generated_vcs ir vs) (disjoint s ir vs cert))
       (ensures
         (implies result
           (all
-            (valid_vc code vcs id)
-            (> count 0)
+            (valid_vc ir vs id)
+            (kin count 1 4096)
             (== (% count 4) 0)
-            (<= count 4096)
             (<= count (len cert))
             (>= (len s) 4096)))
-        (unchanged code)
+        (unchanged ir)
         (unchanged cert)
-        (unchanged vcs)))
+        (unchanged vs)))
     (proof
       (by induction_on_prefix)
       (by unit_refutation_sound)
@@ -797,80 +706,65 @@
       (by congruence_and_last_write)
       (by bit_lane_extensionality))
     (body
-      (when (or (< (len s) 4096) (or (> count 4096) (> count (len cert))))
+      (let size (and (kin count 1 4096) (== (% count 4) 0)))
+      (let fits (and (<= count (len cert)) (>= (len s) 4096)))
+      (when (not (and size (and fits (kcontext ir vs id))))
         (body
           (return false)))
-      (when (or (== count 0) (!= (% count 4) 0))
-        (body
-          (return false)))
-      (when (not (kcontext code vcs id))
-        (body
-          (return false)))
-      (let v (at vcs id))
+      (let v (at vs id))
       (let end (field v site))
       (when (== (at cert 0) 9)
         (body
-          (when (or (!= count 4) (!= (at cert 1) id))
-            (body
-              (return false)))
-          (when (or (!= (at cert 2) end) (!= (at cert 3) (field v kind)))
-            (body
-              (return false)))
-          (return (kdirect code vcs id))))
+          (let single (and (== count 4) (== (at cert 1) id)))
+          (let bound (and (== (at cert 2) end) (== (at cert 3) (field v kind))))
+          (return (and single (and bound (kdirect ir vs id))))))
       (when (or (< (field v kind) 9) (> end 31))
         (body
           (return false)))
       (put s 0 (<< (kbit (field v a)) 30))
       (var n u64 1)
       (for j 0 (/ count 4)
-        (invariant (<= n (+ j 1)) (entailed_or_negated_goal code v s n))
+        (invariant (<= n (+ j 1)) (entailed_or_negated_goal ir v s n))
         (decreases (- (/ count 4) j))
         (body
           (let p (* 4 j))
           (let r (at cert p))
           (let x (at cert (+ p 1)))
           (let y (at cert (+ p 2)))
-          (when (!= (at cert (+ p 3)) 0)
+          (let unused (and (!= y 0) (and (!= r 2) (!= r 5))))
+          (when (or unused (!= (at cert (+ p 3)) 0))
             (body
               (return false)))
-          (when (and (!= y 0) (and (!= r 2) (!= r 5)))
+          (var c u64 x)
+          (when (== r 6)
             (body
-              (return false)))
-          (var c u64 0)
-          (if (== r 6)
+              (let stop (<< (u64 1) 60))
+              (when (or (>= x stop) (!= (kprop s n (kflip x)) stop))
+                (body
+                  (return false)))))
+          (when (== r 7)
             (body
-              (when (or (!= y 0) (>= x (<< 1 60)))
+              (when (or (< n 2) (not (kref x end)))
                 (body
                   (return false)))
-              (when (!= (kprop s n (kflip x)) (<< 1 60))
+              (set! n (- n 2))
+              (let a (at s n))
+              (let b (at s (+ n 1)))
+              (let pos (kbit x))
+              (let neg (<< pos 30))
+              (when (or (== (& a pos) 0) (== (& b neg) 0))
                 (body
                   (return false)))
-              (when (== x 0)
-                (body
-                  (return (== (+ p 4) count))))
-              (set! c x))
+              (set! c (| (^ a pos) (^ b neg)))))
+          (when (and (!= r 6) (!= r 7))
             (body
-              (if (== r 7)
+              (set! c (kderive ir (field v path) end r x y s))
+              (when (== c 0)
                 (body
-                  (when (or (< n 2) (or (== x 0) (>= x end)))
-                    (body
-                      (return false)))
-                  (set! n (- n 2))
-                  (let a (at s n))
-                  (let b (at s (+ n 1)))
-                  (let pivot (kbit x))
-                  (when (or (== (& a pivot) 0) (== (& b (<< pivot 30)) 0))
-                    (body
-                      (return false)))
-                  (set! c (| (^ a pivot) (^ b (<< pivot 30))))
-                  (when (== c 0)
-                    (body
-                      (return (== (+ p 4) count)))))
-                (body
-                  (set! c (kderive code (field v path) end r x y s))
-                  (when (== c 0)
-                    (body
-                      (return false)))))))
+                  (return false)))))
+          (when (== c 0)
+            (body
+              (return (== (+ p 4) count))))
           (put s n c)
           (set! n (+ n 1))))
       (return false))))
