@@ -91,6 +91,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_encoding.sh build
     run 'framed AEAD stream' 'stream_vectors stream_sizes stream_bit_flips stream_trace_pairs
         stream_verifications stream_step_controls' ./test/blade/check_aead_stream.sh build
+    run 'Noise KK transport' 'noise_vectors noise_flips noise_truncations noise_ct_images
+        noise_dst_images noise_step_controls noise_stack_controls' ./test/blade/check_noise.sh build
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
     run 'streaming checksums' 'checksum_vectors checksum_prefixes checksum_splits checksum_controls' \
         ./test/blade/check_checksum.sh build

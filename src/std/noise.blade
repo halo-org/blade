@@ -1,0 +1,392 @@
+(module Noise
+  (export noise-init noise-first noise-accept noise-reply noise-complete noise-seal
+    noise-open noise-close)
+  (import Ct X25519 Sha256 Hkdf ChaCha20)
+
+  (meta protocol
+    "Noise_KK_25519_ChaChaPoly_SHA256 with empty handshake payloads. Pin both static public keys externally. The initiator sends noise-first and receives noise-complete. The responder receives noise-accept and sends noise-reply. Each handshake flight is a 32-byte ephemeral public key followed by a 16-byte tag. Both endpoints must supply the same fresh 32-byte prologue. Enforce single use externally: the responder cannot detect a first flight replayed across sessions with the same prologue.")
+
+  (meta ownership
+    "Initialize a private, disjoint 193-byte state per endpoint. Provide a private static scalar, the canonical pinned peer public key and a fresh random 32-byte ephemeral scalar for every handshake. Initialization consumes and clears it. Never copy, rewind, share or persist a live state. Phase 0 is closed, 1/2 await sending/receiving flight one, 3/4 await receiving/sending flight two and 5 permits transport. Failure destroys the state. Explicit clearing covers the caller-owned state and ephemeral input, not register or compiler-generated stack copies.")
+
+  (meta layout
+    "Handshake bytes: chaining key 0, transcript hash 32, local static secret 64, local ephemeral secret 96, peer static public 128, peer ephemeral public 160. Transport: send and receive keys at 0 and 32, LE64 counters at 64 and 72. Phase at byte 192. Only lengths are public. Validity, phase and direction select values by masks, never branches or addresses.")
+
+  (const Protocol (slice u8) "Noise_KK_25519_ChaChaPoly_SHA256")
+
+  (fn keep (params (data (mut-slice u8)) (ok u64)) unit
+    (meta ct true)
+    (uses (write data))
+    (bounds (stack 56) (steps 1376248))
+
+    (body
+      (let mask (sub64 0 ok))
+      (for i 0 65535
+        (body
+          (when (== i (len data))
+            (body
+              (return unit)))
+          (put data i (& mask (at data i)))))
+
+      (return unit)))
+
+  (fn noise-close (params (s (array u8 193))) unit
+    (meta ct true)
+    (uses (write s))
+    (bounds (stack 112) (steps 1376255))
+    (spec
+      (ensures (zeroed s)))
+
+    (body
+      (call keep s 0)
+      (return unit)))
+
+  (fn reject (params (s (array u8 193)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (write s out))
+    (bounds (stack 152) (steps 2752519))
+
+    (body
+      (call noise-close s)
+      (when (<= (len out) 65535)
+        (body
+          (call keep out 0)))
+      (return false)))
+
+  (fn ready (params (s (array u8 193)) (phase u64)) u64
+    (meta ct true)
+    (uses (write s))
+    (bounds (stack 128) (steps 1376263))
+
+    (body
+      (let ok (u64 (== (at s 192) phase)))
+      (call keep s ok)
+      (return ok)))
+
+  (fn mix-hash (params (s (array u8 193)) (input (slice u8))) unit
+    (meta ct true)
+    (uses (write s) (read input))
+    (bounds (stack 1392) (steps 12362441))
+
+    (body
+      (var data (array u8 64))
+      (var h (array u8 32))
+      (for i 0 32
+        (body
+          (put data i (at s (+ 32 i)))
+          (when (< i (len input))
+            (body
+              (put data (+ 32 i) (at input i))))))
+
+      (call digest (window data 0 (+ 32 (len input))) h)
+      (for i 0 32
+        (body
+          (put s (+ 32 i) (at h i))))
+
+      (return unit)))
+
+  (fn noise-init
+    (params
+      (s (array u8 193))
+      (initiator bool)
+      (secret (slice u8))
+      (peer (slice u8))
+      (ephemeral (array u8 32))
+      (prologue (slice u8))) bool
+    (meta ct true)
+    (uses (read secret peer prologue) (write s ephemeral))
+    (bounds (stack 3960) (steps 129636254))
+    (spec
+      (requires
+        (disjoint s secret peer ephemeral prologue)
+        (fresh ephemeral prologue)
+        (pinned peer))
+      (ensures
+        (zeroed ephemeral)
+        (select result
+          (kk-initial s initiator secret peer (old ephemeral) prologue)
+          (zeroed s))))
+
+    (body
+      (call noise-close s)
+      (when (or (!= (len secret) 32) (or (!= (len peer) 32) (!= (len prologue) 32)))
+        (body
+          (call keep ephemeral 0)
+          (return false)))
+      (var public (array u8 32))
+      (var first (array u8 32))
+      (var second (array u8 32))
+      (var zero (array u8 32))
+      (var shared (array u8 32))
+      (var temporary (array u8 32))
+      (call x25519-base secret public)
+      (call x25519-base ephemeral temporary)
+      (call x25519 secret peer shared)
+      (let role (u64 initiator))
+      (let same (ct_eq_bytes public peer))
+      (let blank (| (ct_eq_bytes secret zero) (ct_eq_bytes ephemeral zero)))
+      (let low-order (ct_eq_bytes shared zero))
+      (let reused (| (ct_eq_bytes temporary public) (ct_eq_bytes temporary peer)))
+      (let ok (^ 1 (| (| same blank) (| low-order reused))))
+      (call keep shared 0)
+      (for i 0 32
+        (body
+          (put s i (at Protocol i))
+          (put s (+ i 32) (at Protocol i))
+          (put s (+ i 64) (at secret i))
+          (put s (+ i 96) (at ephemeral i))
+          (put s (+ i 128) (at peer i))
+          (put first i (ct_select_u64 role (at public i) (at peer i)))
+          (put second i (ct_select_u64 role (at peer i) (at public i)))
+          (put ephemeral i 0)))
+
+      (call mix-hash s prologue)
+      (call mix-hash s first)
+      (call mix-hash s second)
+      (put s 192 (- 2 role))
+      (call keep s ok)
+      (return (== ok 1))))
+
+  (fn mix-dh
+    (params
+      (s (array u8 193))
+      (scalar (slice u8))
+      (public (slice u8))
+      (key (array u8 32))) u64
+    (meta ct true)
+    (uses (read scalar public) (write s key))
+    (bounds (stack 3552) (steps 9523984100))
+
+    (body
+      (var shared (array u8 32))
+      (var zero (array u8 32))
+      (var material (array u8 64))
+      (call x25519 scalar public shared)
+      (let valid (^ 1 (ct_eq_bytes shared zero)))
+      (let derived (hkdf-sha256 (window s 0 32) shared "" material))
+      (for i 0 32
+        (body
+          (put s i (at material i))
+          (put key i (at material (+ i 32)))))
+
+      (call keep shared 0)
+      (call keep material 0)
+      (return (& valid (u64 derived)))))
+
+  (meta flights
+    "Each flight hashes e, mixes two DH results, then authenticates the empty payload at nonce zero with the transcript as AAD. Flight one uses es and ss; flight two uses ee and se. Recompute the tag on receive and combine equality with both nonzero checks before committing any state.")
+
+  (fn flight
+    (params
+      (s (array u8 193))
+      (e (slice u8))
+      (sk1 (slice u8))
+      (pk1 (slice u8))
+      (sk2 (slice u8))
+      (pk2 (slice u8))
+      (mac (mut-slice u8))) u64
+    (meta ct true)
+    (uses (read e sk1 pk1 sk2 pk2) (write s mac))
+    (bounds (stack 3768) (steps 128653344582344))
+
+    (body
+      (var key (array u8 32))
+      (var nonce (array u8 12))
+      (call mix-hash s e)
+      (let a (mix-dh s sk1 pk1 key))
+      (let b (mix-dh s sk2 pk2 key))
+      (let sealed (aead-seal key nonce (window s 32 32) "" (window mac 0 0) mac))
+      (call mix-hash s mac)
+      (call keep key 0)
+      (return (& (u64 sealed) (& a b)))))
+
+  (fn noise-first (params (s (array u8 193)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (write s out))
+    (bounds (stack 4032) (steps 128653375365373))
+    (spec
+      (requires (disjoint s out))
+      (ensures (select result (kk-first (old s) s out) (zeroed s))))
+
+    (body
+      (when (!= (len out) 48)
+        (body
+          (return (reject s out))))
+      (let active (ready s 1))
+      (let e (window out 0 32))
+      (let local (window s 96 32))
+      (let remote (window s 128 32))
+      (call x25519-base local e)
+      (let sent (flight s e local remote (window s 64 32) remote (window out 32 16)))
+      (let ok (& active sent))
+      (put s 192 3)
+      (call keep s ok)
+      (call keep out ok)
+      (return (== ok 1))))
+
+  (fn noise-accept (params (s (array u8 193)) (input (slice u8))) bool
+    (meta ct true)
+    (uses (read input) (write s))
+    (bounds (stack 4048) (steps 128653351267547))
+    (spec
+      (requires (disjoint s input))
+      (ensures (select result (kk-accepted (old s) s input) (zeroed s))))
+
+    (body
+      (when (!= (len input) 48)
+        (body
+          (call noise-close s)
+          (return false)))
+      (let active (ready s 2))
+      (let e (window input 0 32))
+      (let local (window s 64 32))
+      (var mac (array u8 16))
+      (let valid (flight s e local e local (window s 128 32) mac))
+      (let ok (& active (& valid (ct_eq_bytes mac (window input 32 16)))))
+      (for i 0 32
+        (body
+          (put s (+ i 160) (at input i))))
+
+      (put s 192 4)
+      (call keep s ok)
+      (return (== ok 1))))
+
+  (fn split (params (s (array u8 193)) (initiator u64) (valid u64)) u64
+    (meta ct true)
+    (uses (write s))
+    (bounds (stack 3056) (steps 9498904083))
+
+    (body
+      (var material (array u8 64))
+      (let derived (hkdf-sha256 (window s 0 32) "" "" material))
+      (let ok (& valid (u64 derived)))
+      (call noise-close s)
+      (for i 0 32
+        (body
+          (let a (at material i))
+          (let b (at material (+ i 32)))
+          (put s i (ct_select_u64 initiator a b))
+          (put s (+ i 32) (ct_select_u64 initiator b a))))
+
+      (put s 192 5)
+      (call keep material 0)
+      (call keep s ok)
+      (return ok)))
+
+  (fn noise-reply (params (s (array u8 193)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (write s out))
+    (bounds (stack 4000) (steps 128662872893200))
+    (spec
+      (requires (disjoint s out))
+      (ensures (select result (kk-replied (old s) s out) (zeroed s))))
+
+    (body
+      (when (!= (len out) 48)
+        (body
+          (return (reject s out))))
+      (let active (ready s 4))
+      (let e (window out 0 32))
+      (let local (window s 96 32))
+      (call x25519-base local e)
+      (let sent
+        (flight s e local (window s 160 32) local (window s 128 32) (window out 32 16)))
+      (let ok (split s 0 (& active sent)))
+      (call keep out ok)
+      (return (== ok 1))))
+
+  (fn noise-complete (params (s (array u8 193)) (input (slice u8))) bool
+    (meta ct true)
+    (uses (read input) (write s))
+    (bounds (stack 4008) (steps 128662848794953))
+    (spec
+      (requires (disjoint s input))
+      (ensures (select result (kk-completed (old s) s input) (zeroed s))))
+
+    (body
+      (when (!= (len input) 48)
+        (body
+          (call noise-close s)
+          (return false)))
+      (let active (ready s 3))
+      (let e (window input 0 32))
+      (var mac (array u8 16))
+      (let valid (flight s e (window s 96 32) e (window s 64 32) e mac))
+      (let matched (ct_eq_bytes mac (window input 32 16)))
+      (return (== (split s 1 (& active (& valid matched))) 1))))
+
+  (meta transport
+    "Supply one complete ordered Noise message per call. Ciphertext is plaintext plus its 16-byte tag, at most 65535 bytes total. No framing, EOF marker or rekey. Counter 2^64-1 is reserved. Use output only on success. A size error clears outputs of at most 65535 bytes.")
+
+  (fn prepare (params (counter (mut-slice u8)) (nonce (array u8 12))) u64
+    (meta ct true)
+    (uses (write counter nonce))
+    (bounds (stack 88) (steps 351))
+
+    (body
+      (var n u64 0)
+      (for i 0 8
+        (body
+          (let b (at counter i))
+          (put nonce (+ 4 i) b)
+          (set! n (| n (<< (u64 b) (* 8 i))))))
+
+      (let ok (u64 (!= n 0xffffffffffffffff)))
+      (for i 0 8
+        (body
+          (put counter i (>> (+ n ok) (* 8 i)))))
+
+      (return ok)))
+
+  (fn noise-seal (params (s (array u8 193)) (plain (slice u8)) (out (mut-slice u8)))
+    bool
+    (meta ct true)
+    (uses (read plain) (write s out))
+    (bounds (stack 1272) (steps 128634278770913))
+    (spec
+      (requires (disjoint s plain out))
+      (ensures (select result (noise-sent (old s) s plain out) (zeroed s))))
+
+    (body
+      (let n (len plain))
+      (when (or (> n 65519) (!= (+ n 16) (len out)))
+        (body
+          (return (reject s out))))
+      (let active (ready s 5))
+      (var nonce (array u8 12))
+      (let fresh (prepare (window s 64 8) nonce))
+      (call keep s fresh)
+      (let sealed
+        (aead-seal (window s 0 32) nonce "" plain (window out 0 n) (window out n 16)))
+      (let ok (& active (& fresh (u64 sealed))))
+      (call keep s ok)
+      (call keep out ok)
+      (return (== ok 1))))
+
+  (fn noise-open (params (s (array u8 193)) (input (slice u8)) (out (mut-slice u8)))
+    bool
+    (meta ct true)
+    (uses (read input) (write s out))
+    (bounds (stack 1312) (steps 128634278771262))
+    (spec
+      (requires (disjoint s input out))
+      (ensures (select result (noise-received (old s) s input out) (zeroed s))))
+
+    (body
+      (let n (len out))
+      (when (or (> n 65519) (!= (+ n 16) (len input)))
+        (body
+          (return (reject s out))))
+      (let active (ready s 5))
+      (var nonce (array u8 12))
+      (let fresh (prepare (window s 72 8) nonce))
+      (call keep s fresh)
+      (let opened
+        (aead-open
+          (window s 32 32) nonce ""
+          (window input 0 n)
+          (window input n 16) out))
+      (let ok (& active (& fresh (u64 opened))))
+      (call keep s ok)
+      (call keep out ok)
+      (return (== ok 1)))))
