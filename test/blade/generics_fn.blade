@@ -1,0 +1,201 @@
+(module GenericCollections
+  (export Cursor Item push32 pop32 sort32 search32 push64 pop64 sort64 search64 pushItem
+    popItem sortItem searchItem)
+  (import)
+
+  (struct Cursor (layout 16 8)
+    (head u64 0)
+    (size u64 8))
+
+  (struct Item (layout 16 8)
+    (key u64 0)
+    (ticket u64 8))
+
+  (fn lt32 (params (x u32) (y u32)) bool
+    (bounds (stack 32) (steps 16))
+
+    (body
+      (return (< x y))))
+
+  (fn lt64 (params (x u64) (y u64)) bool
+    (bounds (stack 32) (steps 16))
+
+    (body
+      (return (< x y))))
+
+  (fn ltItem (params (x Item) (y Item)) bool
+    (uses (read x y))
+    (bounds (stack 64) (steps 32))
+
+    (body
+      (return (< x.key y.key))))
+
+  (fn push (generic T) (params (r (ref Cursor)) (cells (mut-slice T)) (x T)) bool
+    (uses (write r cells))
+    (bounds (stack 256) (steps 128))
+    (spec
+      (requires (valid_cursor r) (== (len cells) 64))
+      (ensures
+        (valid_cursor r)
+        (== result (< (old r.size) 64))
+        (appended_if_space (old cells) cells x)))
+    (proof
+      (by mask_mod_64)
+      (by fifo_append))
+
+    (body
+      (when (== r.size 64)
+        (body
+          (return false)))
+      (put cells (& (+ r.head r.size) 63) x)
+      (set! r.size (+ r.size 1))
+      (return true)))
+
+  (fn pop (generic T) (params (r (ref Cursor)) (cells (slice T)) (out (mut-slice T)))
+    bool
+    (uses (read cells) (write r out))
+    (bounds (stack 256) (steps 128))
+    (spec
+      (requires
+        (valid_cursor r)
+        (== (len cells) 64)
+        (== (len out) 1)
+        (disjoint cells out))
+      (ensures
+        (valid_cursor r)
+        (== result (> (old r.size) 0))
+        (removed_if_nonempty (old r) r cells out)))
+    (proof
+      (by mask_mod_64)
+      (by fifo_remove))
+
+    (body
+      (when (== r.size 0)
+        (body
+          (return false)))
+      (put out 0 (at cells r.head))
+      (set! r.head (& (+ r.head 1) 63))
+      (set! r.size (- r.size 1))
+      (return true)))
+
+  (fn swap (generic T) (params (a (mut-slice T)) (i u64) (j u64)) unit
+    (uses (write a))
+    (bounds (stack 256) (steps 64))
+    (spec
+      (requires (< i (len a)) (< j (len a)))
+      (ensures
+        (== (at a i) (at (old a) j))
+        (== (at a j) (at (old a) i))
+        (permutation (old a) a)))
+    (proof
+      (by exchange_preserves_multiset))
+
+    (body
+      (var saved T (at a i))
+      (put a i (at a j))
+      (put a j saved)
+      (return unit)))
+
+  (fn sort_prefix (generic T (needs lt (params (x T) (y T)) bool))
+    (params (end u8) (a (mut-slice T))) unit
+    (meta stack-fuel 3)
+    (uses (write a))
+    (bounds (stack 65536) (steps 4194304))
+    (spec
+      (requires (<= end (len a)) (<= (len a) 64) (strict_weak_order lt))
+      (ensures (sorted_prefix lt a end) (permutation (old a) a)))
+    (proof
+      (decreases end)
+      (by adjacent_exchange)
+      (by inductive_prefix))
+
+    (body
+      (when (== end 0)
+        (body
+          (return unit)))
+      (for j 1 64
+        (invariant (prefix_maximum lt a j end))
+        (body
+          (when (< j end)
+            (body
+              (let i (- j 1))
+              (when (lt (at a j) (at a i))
+                (body
+                  (call swap a i j)))))))
+
+      (call sort_prefix (- end 1) a)
+      (return unit)))
+
+  (fn sort (generic T (needs lt (params (x T) (y T)) bool)) (params (a (mut-slice T)))
+    unit
+    (uses (write a))
+    (bounds (stack 65664) (steps 4194432))
+    (spec
+      (requires (<= (len a) 64) (strict_weak_order lt))
+      (ensures (sorted lt a) (permutation (old a) a)))
+    (proof
+      (by sort_prefix))
+
+    (body
+      (assert (<= (len a) 64))
+      (call sort_prefix (u8 (len a)) a)
+      (return unit)))
+
+  (fn binary_search (generic T (needs lt (params (x T) (y T)) bool))
+    (params (a (slice T)) (key T)) u64
+    (uses (read a))
+    (bounds (stack 512) (steps 2048))
+    (spec
+      (requires (sorted lt a) (<= (len a) 64) (strict_weak_order lt))
+      (ensures
+        (or
+          (and (== result (len a)) (absent lt a key))
+          (and
+            (< result (len a))
+            (and (equivalent lt key (at a result)) (all_lt lt a 0 result key))))))
+    (proof
+      (by half_open_lower_bound))
+
+    (body
+      (var lo u64 0)
+      (var hi u64 (len a))
+      (for i 0 7
+        (invariant (<= lo hi) (<= hi (len a)) (lower_bound_window lt a key lo hi))
+        (body
+          (when (< lo hi)
+            (body
+              (let mid (+ lo (/ (- hi lo) 2)))
+              (if (lt (at a mid) key)
+                (body
+                  (set! lo (+ mid 1)))
+                (body
+                  (set! hi mid)))))))
+
+      (when (and (< lo (len a)) (not (lt key (at a lo))))
+        (body
+          (return lo)))
+      (return (len a))))
+
+  (instance push32 push u32)
+
+  (instance pop32 pop u32)
+
+  (instance sort32 sort u32 lt32)
+
+  (instance search32 binary_search u32 lt32)
+
+  (instance push64 push u64)
+
+  (instance pop64 pop u64)
+
+  (instance sort64 sort u64 lt64)
+
+  (instance search64 binary_search u64 lt64)
+
+  (instance pushItem push Item)
+
+  (instance popItem pop Item)
+
+  (instance sortItem sort Item ltItem)
+
+  (instance searchItem binary_search Item ltItem))

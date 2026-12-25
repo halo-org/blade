@@ -57,6 +57,7 @@ run 'Lisp0/boot' 'lisp_checks identical_erased native_runs' ./test/blade/check_l
 run 'native dev/release' 'checks controls' ./test_native.sh build
 run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
 run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
+run 'generic functions' 'generic_image_comparisons generic_controls' ./test/blade/check_generics_fn.sh build
 run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
 run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
 set -- --built
