@@ -347,6 +347,7 @@
     pop rax
     pop rcx
     ret
+:escapes "ntr0" db 10 db 9 db 13 db 0
 :Lstring
     db 0x48 db 0x8d db 0x7b db 8  # lea rdi,[rbx+8]
 :Lchar
@@ -368,28 +369,17 @@
     je Lsave_char
     cmp rax, 34
     je Lsave_char
-    cmp rax, 110
-    jne Ltab
-    mov rax, 10
-    jmp Lsave_char
-:Ltab
-    cmp rax, 116
-    jne Lcr
-    mov rax, 9
-    jmp Lsave_char
-:Lcr
-    cmp rax, 114
-    jne Lnul
-    mov rax, 13
-    jmp Lsave_char
-:Lnul
-    cmp rax, 48
-    jne Lescape
-    xor rax, rax
-    jmp Lsave_char
-:Lescape
     cmp rax, 120
-    jne syntax
+    je Lescape
+    push rdi
+    lea rdi, escapes
+    mov rcx, 4
+    db 0xf2 db 0xae  # repne scasb; values follow the four keys
+    movb rax, [rdi+3]
+    pop rdi
+    je Lsave_char
+    jmp syntax
+:Lescape
     movb rdx, [rsi]
     call hex_digit
     mov rax, rdx
@@ -593,6 +583,7 @@
     jmp replace
 # Compiler: rax datum, rdx tail flag, rbp lexical scopes, r15 code cursor.
 # Branch targets, constants and symbol-cell addresses are inline u64s.
+# Only r11b is read: 41 b3 xx sets just the opcode byte.
 :emit
     cmp r15, 0x20ffff0
     ja full
@@ -675,7 +666,7 @@
     jae Lglobal
     test rdx, rdx
     jne Lfree
-    mov r11, 4  # emit local
+    db 0x41 db 0xb3 db 4  # emit local
     call emit
     movb [r15], rcx
     inc r15
@@ -683,7 +674,7 @@
 :Lfree
     cmp rdx, 255
     ja full
-    mov r11, 5  # emit outer
+    db 0x41 db 0xb3 db 5  # emit outer
 :emit_slot
     call emit
     movb [r15], rdx
@@ -694,11 +685,11 @@
     mov r11, [rax+7]
     cmp r11, 121  # FORM_MIN
     jae syntax
-    mov r11, 2  # emit get
+    db 0x41 db 0xb3 db 2  # emit get
     add rax, 7  # PAY
     jmp emit_word
 :literal
-    mov r11, 1  # emit const
+    db 0x41 db 0xb3 db 1  # emit const
 :emit_word
     call emit
     mov [r15], rax
@@ -764,7 +755,7 @@
     je Lindirect
     lea r11, arity
     add r11, rcx
-    movb r11, [r11]
+    movb r11, [r11-13]
     cmp rax, r11
     jne arity_error
 # Fuse exact shapes only. A local is two bytes; an immediate is nine.
@@ -824,7 +815,7 @@
     call lookup
     jb bind_slot
     call Lglobal  # verify the old binding exists
-    mov r11, 7  # emit pop
+    db 0x41 db 0xb3 db 7  # emit pop
     call emit
     sub rax, 7
 :bind_global
@@ -837,7 +828,7 @@
     xor rdx, rdx
     call compile
     pop rax
-    mov r11, 3  # emit put
+    db 0x41 db 0xb3 db 3  # emit put
     jmp emit_word
 :bind_slot
     cmp rdx, 255
@@ -849,7 +840,7 @@
     call compile
     pop rcx
     pop rdx
-    mov r11, 55  # emit assign
+    db 0x41 db 0xb3 db 55  # emit assign
     jmp emit_slot
 :Lif
     call take
@@ -858,7 +849,7 @@
     xor rdx, rdx
     call compile
     pop rdx
-    mov r11, 9  # emit jf
+    db 0x41 db 0xb3 db 9  # emit jf
     call emit
     push r15
     add r15, 8
@@ -866,7 +857,7 @@
     call compile
     test rdx, rdx
     jne then_return
-    mov r11, 8  # emit jmp
+    db 0x41 db 0xb3 db 8  # emit jmp
     call emit
     pop rax
     pop rsi
@@ -879,7 +870,7 @@
     mov [rax], r15
     ret
 :then_return
-    mov r11, 12
+    db 0x41 db 0xb3 db 12  # emit ret
     call emit
     pop rax
     mov [rax], r15
@@ -915,7 +906,7 @@
     xor rdx, rdx
     call compile
     pop rdx
-    mov r11, 7  # emit pop
+    db 0x41 db 0xb3 db 7  # emit pop
     call emit
     jmp Lbegin
 
@@ -978,7 +969,7 @@
     mov rax, [rbp+7]
 :Louter_count
     call count_params
-    mov r11, 6  # emit lambda
+    db 0x41 db 0xb3 db 6  # emit lambda
     call emit
     push r15
     movb [r15+8], rcx  # captured frame width
@@ -993,7 +984,7 @@
     mov rbp, rax
     mov rdx, 1
     call Lbegin
-    mov r11, 12  # emit ret
+    db 0x41 db 0xb3 db 12  # emit ret
     call emit
     mov rbp, [rbp+15]
     pop rax
@@ -1208,7 +1199,12 @@
     movb rdi, [r15]
     inc r15
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
-    call kind
+    mov r11, rax
+    and r11, 1
+    je slot_ready
+    cmp rax, 512
+    jb slot_ready
+    movb r11, [rax-1]
     cmp r11, 12
     jne slot_ready
     mov rax, [rax+7]
@@ -1539,7 +1535,7 @@
     shr rdx, 1
     lea r11, arity
     add r11, rdx
-    movb r11, [r11]
+    movb r11, [r11-13]
     cmp rcx, r11
     jne arity_error
     mov rdi, rsi
@@ -1567,11 +1563,17 @@
     mov rcx, [r13]
     mov rdx, rax
     or rdx, rcx
-    test rdx, 1
+    db 0xf6 db 0xc2 db 1  # test dl, 1
     jne type_error
     ret
 :do_add
-    call numbers
+    sub r13, 8
+    mov rax, [r13-8]
+    mov rcx, [r13]
+    mov rdx, rax
+    or rdx, rcx
+    db 0xf6 db 0xc2 db 1  # test dl, 1
+    jne type_error
     add rax, rcx
     jo arithmetic
     movb r11, [r15]
@@ -1937,8 +1939,7 @@
 
 :do_gc
     call collect
-    mov rax, 5  # TRUE
-    jmp push_result
+    jmp local_yes
 # Linux x86-64 only. Paths supplied by Lisp are bytevectors with a
 # guaranteed trailing NUL. Reject embedded terminators before openat.
 :filename
@@ -2107,7 +2108,7 @@
 :do_print
     mov rax, [r13-8]
     call display
-    mov rax, 10
+    db 0xb0 db 10  # mov al, character
     call char
     mov rax, 1  # NIL
     jmp replace
@@ -2181,7 +2182,7 @@
     push rbp
     mov rbp, rsp
     mov rbx, rax
-    mov rax, 40
+    db 0xb0 db 40  # mov al, character
     call char
 :Lprint_item
     cmp rsp, [r10-80]  # guard
@@ -2194,7 +2195,7 @@
     mov rbx, [rbx+15]
     cmp rbx, 1  # NIL
     je unmark_pairs
-    mov rax, 32
+    db 0xb0 db 32  # mov al, character
     call char
     mov rax, rbx
     call kind
@@ -2204,9 +2205,9 @@
     test r11, r11
     jge Lprint_item
 :Ldotted
-    mov rax, 46
+    db 0xb0 db 46  # mov al, character
     call char
-    mov rax, 32
+    db 0xb0 db 32  # mov al, character
     call char
     mov rax, rbx
     call display
@@ -2219,7 +2220,7 @@
     pop rbp
 :Lclose
     pop rbx
-    mov rax, 41
+    db 0xb0 db 41  # mov al, character
     jmp char
 :Lprint_vector
 # Display cannot allocate. Mark and restore the header around recursion.
@@ -2238,9 +2239,9 @@
     mov rbp, rdx
     shl rbp, 3
     add rbp, rbx
-    mov rax, 35
+    db 0xb0 db 35  # mov al, character
     call char
-    mov rax, 40
+    db 0xb0 db 40  # mov al, character
     call char
 :Lvec_item
     cmp rbx, rbp
@@ -2250,7 +2251,7 @@
     add rbx, 8
     cmp rbx, rbp
     jae Lvec_done
-    mov rax, 32
+    db 0xb0 db 32  # mov al, character
     call char
     jmp Lvec_item
 :Lvec_done
@@ -2266,8 +2267,7 @@
 
 # Parallel tables: arity by opcode, then tagged builtin and form names.
 :arity
-    db 0 db 0 db 0 db 0 db 0 db 0 db 0 db 0  # 0
-    db 0 db 0 db 0 db 0 db 0 db 2 db 2 db 2  # 8
+    db 2 db 2 db 2  # 13 (first primitive)
     db 2 db 2 db 2 db 2 db 2 db 1 db 1 db 1  # 16
     db 1 db 1 db 1 db 1 db 1 db 1 db 2 db 3  # 24
     db 1 db 2 db 3 db 1 db 1 db 2 db 1 db 1  # 32
