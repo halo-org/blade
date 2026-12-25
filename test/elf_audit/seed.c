@@ -17,7 +17,7 @@ static int pinned(Digest digest, const char *hex) {
 
 /* Only for the pinned public seeds. Mark these additional instruction
    summaries as AXIOM_SEED, never as instructions checked by the CT pass. */
-static unsigned neutral(const uint8_t *p, size_t n, int *rex_out) {
+static unsigned neutral(const uint8_t *p, size_t n, int *rex_out, int *written) {
     Cursor c = {p,n > 15 ? 15 : (unsigned)n,0,0};
     unsigned b = take(&c,1);
     if ((b & 0xf0) == 0x40) { c.rex = b; b = take(&c,1); }
@@ -27,7 +27,7 @@ static unsigned neutral(const uint8_t *p, size_t n, int *rex_out) {
     case 0x91: case 0x92: case 0x93: case 0x95: case 0x96: case 0x97:
     case 0xa6: case 0xaa: case 0xab: case 0xac: break;
     case 0x04: case 0x0c: case 0x14: case 0x24: case 0x2c: case 0x3c:
-    case 0xb0: case 0xb1: case 0xb3: case 0xb5: case 0xb6: case 0xb7: take(&c,1); break;
+    case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb5: case 0xb6: case 0xb7: take(&c,1); break;
     case 0x66:
         b = take(&c,1);
         if (b == 0x3b || b == 0x8b) { modrm(&c,&field); break; }
@@ -42,8 +42,20 @@ static unsigned neutral(const uint8_t *p, size_t n, int *rex_out) {
         if (b != 0xa4 && b != 0xa6) return 0;
         break;
     case 0x0f:
-        if (take(&c,1) != 0xbe) return 0;
-        modrm(&c,&field);
+        b = take(&c,1);
+        if (b == 0xba) {
+            Arg dst = modrm(&c,&field);
+            if ((field != 4 && field != 5) || dst.r < 0 || dst.r == SP) return 0;
+            /* /4 tests a bit, /5 also sets it. The field is not a GPR. */
+            *written = field == 4 ? NO_REG : dst.r;
+            take(&c,1);
+        } else if (b == 0xb7) {
+            Arg src = modrm(&c,&field);
+            if (src.r != MEMORY || field != DX) return 0;
+            /* MOVZX into EDX: REX.B extends only the source address. */
+            *rex_out = 0;
+        } else if (b == 0xbe) modrm(&c,&field);
+        else return 0;
         break;
     case 0x08: case 0x30: case 0x63: case 0x84: case 0x88: case 0x8a: case 0xd0: case 0xd3:
     case 0xf7: modrm(&c,&field); break;
@@ -118,7 +130,7 @@ static int graph(Image *img, Proof *out) {
         int trusted = i.op == BAD || i.op == SYSCALL ||
                       (i.d.r == MEMORY && i.op != TEST && i.op != CMP);
         int rex = 0;
-        if (i.op == BAD) i.len = neutral(p+pc,n-pc,&rex);
+        if (i.op == BAD) i.len = neutral(p+pc,n-pc,&rex,&i.d.r);
         if (!i.len) return 0;
         memset(img->mark+pc,trusted ? AXIOM_SEED : VERIFIED,i.len);
         uint64_t next = pc+i.len;
@@ -186,10 +198,10 @@ static int graph(Image *img, Proof *out) {
 }
 
 int seed_proof(Image *img, Proof *out) {
-    /* seed/hex0.hex (257 B) and seed/asm0.hex (1318 B). No other
+    /* seed/hex0.hex (257 B) and seed/asm0.hex (1292 B). No other
        image can opt into these axioms via the command line or manifest. */
     if (!pinned(img->hash,"fdd5c3e4b6bafcc4e50c6daca796c0dedbe43759e9a68011cf8d39baa9cd0d81") &&
-        !pinned(img->hash,"5a9ea826bfd58a10bf54c397c87cf615269ad17f1e20dcacac0bbbe518ee6537")) return 0;
+        !pinned(img->hash,"c0f743497bb8dda1182b44e116ff6b6b05c4f2c0fc4f72990b269a9db067d5c2")) return 0;
     if (!graph(img,out)) out->error = UNSUPPORTED;
     else out->error_pc = 0;
     return 1;

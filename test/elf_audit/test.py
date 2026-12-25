@@ -133,7 +133,7 @@ def seeds(tmp):
         report = audit(path, '--emit='+str(manifest))
         totals = check_report(data, report, peak, manifest)
         assert totals[1] and totals[2]
-        assert totals[0] == 120 + (200 if name == 'asm0' else 0)
+        assert totals[0] == 120 + (171 if name == 'asm0' else 0)
         match = audit(path, '--manifest='+str(manifest))
         assert 'trust=matched' in match[0]
         assert report[1:] == match[1:]

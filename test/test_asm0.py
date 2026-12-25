@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / 'seed/hex0.hex'
 ASM = ROOT / 'seed/asm0.hex'
 PROGRAM = ROOT / 'test/fixtures/fib.asm'
+REGS = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
 
 
 def run(exe, data, status=0, error=b''):
@@ -28,9 +29,18 @@ def write_exe(path, image):
     return path
 
 
+def key(name):
+    value = 0
+    for ch in name:
+        value = value * 39 + 'abcdefghijklmnopqrstuvwxyz0123456789'.index(ch) + 1
+    return value
+
+
 def annotated(source):
     image, labels, targets = bytearray(), {}, []
     instructions = {}
+    verbs = bytearray()
+    width = 2
     indirect = {'call r8': '41ffd0', 'call r9': '41ffd1', 'call r11': '41ffd3',
                 'call r13': '41ffd5', 'jmp r10': '41ffe2'}
     for line in source.decode('ascii').splitlines():
@@ -55,25 +65,33 @@ def annotated(source):
         elif '[rip+' in comment:
             targets.append((words[-1][5:-1], len(image), op[-4:]))
         elif words[0].startswith('"'):
-            name = words[0].strip('"').encode()
+            name = words[0].strip('"')
             assert name.isalpha() and name.islower() and 1 <= len(name) <= 7
-            first = (name[0] - ord('a') + 1) * 8 + len(name)
-            assert op == bytes([first]) + name[1:] + bytes([int(words[1], 0)])
+            value = key(name)
+            while value >= 1 << (width * 8):
+                verbs.append(0)
+                width += 1
+            assert 2 <= width <= 5 and value & 255 > 1
+            assert op == value.to_bytes(width, 'little') + bytes([int(words[1], 0)])
+            verbs.extend(op)
     for name, pc, rel in targets:
         assert labels[name] == pc + int.from_bytes(rel, 'little', signed=True), name
     # Check every indirect branch above and the five entry points it uses.
     assert indirect.keys() <= instructions.keys()
-    for reg, opcode, name in [('r13d', '41bd', 'peek'), ('r9d', '41b9', 'reg'),
-                              ('r10d', '41ba', 'fail'), ('ebx', 'bb', 'verbs')]:
+    for reg, opcode, name in [('r13d', '41bd', 'peek'), ('r10d', '41ba', 'fail')]:
         target = pack('<I', 0x400000 + labels[name])
         assert instructions[f'mov {reg}, BASE+{name}-start'] == bytes.fromhex(opcode) + target
     for reg, base, opcode, name, anchor in [('r8d', 'r13', '458d45', 'token', 'peek'),
-                                            ('r11d', 'r9', '458d59', 'number', 'reg')]:
+                                            ('r11d', 'r8', '458d58', 'number', 'token'),
+                                            ('r9d', 'r11', '458d4b', 'reg', 'number'),
+                                            ('ebx', 'r9', '418d59', 'verbs', 'reg')]:
         delta = labels[name] - labels[anchor]
         assert instructions[f'lea {reg}, [{base}{delta:+}]'] == bytes.fromhex(opcode) + pack('b', delta)
-    suffix = pack('<I', 0x400000 + labels['registers'])
-    assert instructions['cmp ax, [rcx*2+BASE+registers-start]'] == bytes.fromhex('663b044d') + suffix
-    assert image[labels['registers']:labels['verbs']] == b'axcxdxbxspbpsidi8\0009\000101112131415'
+    delta = labels['registers'] + 32 - labels['reg']
+    lookup = instructions[f'movzx edx, word ptr [r9+rcx*2{delta:+}]']
+    assert lookup == bytes.fromhex('410fb75449') + pack('b', delta)
+    assert image[labels['registers']:labels['verbs']] == b''.join(pack('<H', key(r)) for r in REGS)
+    assert image[labels['verbs']:] == verbs + bytes([1])
     return bytes(image)
 
 
@@ -104,15 +122,14 @@ def elf(code):
 
 def encodings(asm):
     # Exhaustive register pairs, including the three REX extension bits.
-    regs = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
     source, code = [], bytearray()
-    for i, dst in enumerate(regs):
+    for i, dst in enumerate(REGS):
         for name, opcode in [('push', 80), ('pop', 88)]:
             source.append(f'{name} {dst}')
             if i >= 8:
                 code.append(0x41)
             code.append(opcode + i % 8)
-        for j, src in enumerate(regs):
+        for j, src in enumerate(REGS):
             for name, op in [('mov', 0x89), ('movb', 0x88), ('cmp', 0x39),
                              ('xor', 0x31), ('add', 1), ('sub', 0x29),
                              ('and', 0x21), ('or', 9)]:
@@ -150,6 +167,12 @@ def encodings(asm):
 
 
 def boundaries(asm):
+    # Equal low words are not equal keys. Case folding is only for probing symbols.
+    assert key('avh9') == key('ret') + 65536
+    assert key('avea') == key('rax') + 65536
+    for source in [b'avh9', b'push avea', b'push rAx', b'push raX', b'push R15',
+                   b'rEt', b'reT', b'ret_', b'ret.', b'sysCall', b'syscall0']:
+        assert run(asm, source, 1) == b'', source
     for source in [b'', b'#', b'mov rax', b'mov r16,rax', b'push ra', b'push rax0',
                    b'push r8z', b'push R8', b'push r08', b'Mov rax,1', b'ret0', b'syscalL',
                    b'db -1', b'dd -1', b'test rax,2147483648', b'test rax,-2147483649', b'test rbx',
