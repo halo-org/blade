@@ -73,7 +73,7 @@ invariant btree-remove '(assert (> t.size 0))'
 mutate btree-insert '(steps 1849)' '(steps 1848)'
 reject --nonfunc 53
 grep -Fxq 'steps budget: btree-insert' "$d/error"
-mutate btree-insert '(stack 456)' '(stack 448)'
+mutate btree-insert '(stack 376)' '(stack 368)'
 reject --nonfunc 8
 
 # These changes preserve the declared bounds. The differential oracle, not

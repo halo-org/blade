@@ -210,6 +210,25 @@ for mode in --mode=dev --mode=release; do
     expect 42 "$tmp/image"
 done
 
+# A direct aggregate result has a private slot. Copies from locals or
+# conditional results still need distinct storage, whichever arm runs.
+cat >"$tmp/input" <<'BLADE'
+(module Aggregate (export main) (import)
+  (struct Pair (layout 16 8) (a u64 0) (b u64 8))
+  (fn make (params (n u64)) Pair (bounds (stack 128) (steps 128))
+    (body (return (Pair n (+ n 1)))))
+  (fn main (params) u64 (bounds (stack 512) (steps 1024))
+    (body (var p Pair (make 19)) (let q p)
+      (let a (select true p (make 25))) (let b (select false (make 25) p))
+      (set! p.a 0) (set! p.b 0) (set! a.a 2) (set! b.b 1)
+      (return (+ (+ q.a q.b) (+ a.a b.b))))))
+BLADE
+for mode in --mode=dev --mode=release; do
+    expect 0 "$compiler" "$mode" "$tmp/input" -o "$tmp/image"
+    expect 0 "$compiler" verify "$tmp/image"
+    expect 42 "$tmp/image"
+done
+
 # Cross-target builds still use their own writers, not the x86 audit.
 expect 0 "$compiler" build --target=arm64 test/arm64/hello.blade -o "$tmp/arm"
 expect 0 "$compiler" build --target=wasm32 test/wasm32_native/fib.blade -o "$tmp/wasm"
