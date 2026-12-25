@@ -7,7 +7,7 @@ sizes below count decoded executable bytes, not the text in the hex files.
 
 1. The shell decodes [hex0](../seed/hex0.hex) into 257 bytes. `hex0` reads
    [asm0](../seed/asm0.hex) to produce a 1,333-byte assembler.
-2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the 8,856-byte Lisp0
+2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the 7,999-byte Lisp0
    interpreter. Lisp0 runs [boot.lisp](../boot/boot.lisp) to compile the 19
    top-level `src/*.blade` modules into `blade0`. The boot compiler erases
    proof annotations. It does not verify them.
@@ -34,6 +34,14 @@ seeds and checks their output, stack use and condition flag reads. Assembling
 `lisp0` uses 48 bytes of stack. The all-path bound is 56 bytes, including
 failure inside the operand parser. `make -C test/elf_audit check` checks
 this bound against a native run and pins both images by digest.
+
+The 7,999-byte Lisp0 image uses short jumps for nearby labels. A line
+such as `db 0x75 db 238  # rel8 jne install_dispatch` encodes a signed
+displacement from the end of that instruction (238 means -18). Run
+`test/blade/check_verify_seed.sh` after moving code. It labels each site
+and prepends a checker that compares the opcode and displacement with
+addresses resolved by `asm0`. If the target no longer fits, use the
+ordinary symbolic jump. The dispatch table always uses near jumps.
 
 ## Compact S1
 

@@ -31,6 +31,51 @@ median() {
     done
     exit 1
 }
+# Verify short branches against their symbolic targets without parsing
+# instruction lengths. Prefix the unchanged layout with a checker that
+# compares each encoded jump to a pair of asm0-resolved addresses.
+check_rel8() (
+    set -f
+    n=0
+    while IFS= read -r line; do
+        case $line in
+            *'# rel8 '*)
+                set -- $line
+                [ "$1 $3 $5 $6" = 'db db # rel8' ] || exit 1
+                case $7 in
+                    jo) op=112 ;; jb) op=114 ;; jae) op=115 ;;
+                    je) op=116 ;; jne) op=117 ;; jbe) op=118 ;; ja) op=119 ;;
+                    js) op=120 ;; jns) op=121 ;; jl) op=124 ;; jge) op=125 ;;
+                    jle) op=126 ;; jg) op=127 ;; jmp) op=235 ;; *) exit 1 ;;
+                esac
+                n=$((n+1))
+                printf ':site_%d\n' "$n"
+                msg="bad rel8 #$n: $7 $8"
+                printf ':msg_%d "%s" db 10\n' "$n" "$msg" >&4
+                printf 'lea rsi, msg_%d mov r8, %d\n' "$n" "$((${#msg}+1))" >&3
+                printf 'lea rax, site_%d lea rdx, %s mov rbx, %d call check_rel8\n' \
+                    "$n" "$8" "$op" >&3
+                ;;
+        esac
+        printf '%s\n' "$line"
+    done <lisp/lisp0.asm >"$d/body" 3>"$d/prefix" 4>"$d/errors"
+    [ "$n" -gt 0 ]
+    {
+        cat "$d/prefix"
+        printf '%s\n' 'xor rdi, rdi' ':exit_rel8 mov rax, 60 syscall' \
+            ':check_rel8 movb rcx, [rax] cmp rcx, rbx jne bad_rel8' \
+            'movb rcx, [rax+1] shl rcx, 56 sar rcx, 56' \
+            'add rax, 2 add rax, rcx cmp rax, rdx je valid_rel8' \
+            ':bad_rel8 mov rdi, 2 mov rdx, r8 mov rax, 1 syscall' \
+            'mov rdi, 1 jmp exit_rel8' ':valid_rel8 ret'
+        cat "$d/errors" "$d/body"
+    } | "$bin/asm0" >"$d/layout"
+    chmod +x "$d/layout"
+    "$d/layout"
+    printf 'rel8_checked=%d\n' "$n"
+)
+check_rel8
+
 trace() {
     name=$1 image=$2 input=$3 expected=$4 peak=$5 count=0
     "$image" <"$input" >"$d/native"
