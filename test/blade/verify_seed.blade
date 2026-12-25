@@ -1,0 +1,774 @@
+(module SeedSim
+  (export main)
+  (import)
+  (meta scope
+    "Concrete x86-64 traces for the seed instruction subset. No guest address is a host pointer. One REP instruction counts once. Unsupported encodings stop.")
+  (axiom linux
+    (little-endian x86-64)
+    (anonymous-maps-zeroed)
+    (clock-monotonic)
+    (bounded-file-io))
+  (axiom guest
+    (initial-direction-forward)
+    (initial-gprs-zero-except-rsp)
+    (syscall-clobber-rcx-next-r11-zero-unknown-flags)
+    (anonymous-hint-available 0x800000)
+    (full-read-until-eof)
+    (full-write))
+  (const Base u64 0x400000)
+  (const Top u64 0x1010000)
+  (struct Cpu (layout 280 8)
+    (r (array u64 16) 0)
+    (ram (mut-slice u8) 128)
+    (input (slice u8) 144)
+    (output (mut-slice u8) 160)
+    (pc u64 176)
+    (limit u64 184)
+    (flags u64 192)
+    (known u64 200)
+    (taken u64 208)
+    (sent u64 216)
+    (peak u64 224)
+    (count u64 232)
+    (undefined u64 240)
+    (mapped bool 248)
+    (halt bool 249)
+    (start u64 256)
+    (op u64 264)
+    (touch u64 272))
+  (fn print-int (params (key (slice u8)) (x u64)) unit
+    (uses linux (read key))
+    (bounds (stack 256) (heap 0) (steps 2048))
+    (body
+      (var buf (array u8 22))
+      (var i u64 21)
+      (var v u64 x)
+      (put buf 21 10)
+      (while (or (== i 21) (> v 0))
+        (decreases i)
+        (body
+          (set! i (- i 1))
+          (put buf i (+ 48 (% v 10)))
+          (set! v (/ v 10))))
+      (call write 2 key)
+      (call write 2 (window buf i (- 22 i)))
+      (return unit)))
+  (fn stop (params (c (ref Cpu)) (status u64)) unit
+    (uses linux (read c))
+    (bounds (stack 512) (heap 0) (steps 16384))
+    (body
+      (call print-int "pc=" (field c start))
+      (call print-int "opcode=" (field c op))
+      (call print-int "steps=" (field c count))
+      (call print-int "undefined=" (field c undefined))
+      (call exit-group status)
+      (return unit)))
+  (fn mask (params (n u64)) u64
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 32))
+    (body
+      (return (>> 0xffffffffffffffff (- 64 (* 8 n))))))
+  (fn sign (params (x u64) (n u64)) u64
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 64))
+    (body
+      (let bit (<< 1 (- (* n 8) 1)))
+      (return (- (^ x bit) bit))))
+  (fn permitted (params (c (ref Cpu)) (p u64) (n u64) (store bool)) bool
+    (uses (write c))
+    (bounds (stack 64) (heap 0) (steps 128))
+    (body
+      (when (> n Top)
+        (body
+          (return false)))
+      (when (and (>= p 0x1000000) (<= p (- Top n)))
+        (body
+          (when (and (> n 0) (> (- Top p) (field c touch)))
+            (body
+              (set! (field c touch) (- Top p))))
+          (return true)))
+      (when (and (field c mapped) (and (>= p 0x800000) (<= p 0xf00000)))
+        (body
+          (return (<= n (- 0xf00000 p)))))
+      (return
+        (and
+          (not store)
+          (and (and (>= p Base) (<= p 0x401000)) (<= n (- 0x401000 p)))))))
+  (fn mem (params (c (ref Cpu)) (p u64) (n u64)) u64
+    (uses (write c))
+    (bounds (stack 256) (heap 0) (steps 2048))
+    (body
+      (assert (permitted c p n false))
+      (var x u64 0)
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (set! x (| x (<< (u64 (at (field c ram) (+ p i))) (* i 8))))))
+      (return x)))
+  (fn poke (params (c (ref Cpu)) (p u64) (n u64) (v u64)) unit
+    (uses (write c))
+    (bounds (stack 256) (heap 0) (steps 2048))
+    (body
+      (assert (permitted c p n true))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (put (field c ram) (+ p i) (>> v (* i 8)))))
+      (return unit)))
+  (fn fetch (params (c (ref Cpu)) (n u64)) u64
+    (uses (write c))
+    (bounds (stack 512) (heap 0) (steps 4096))
+    (body
+      (let p (field c pc))
+      (assert (and (>= p (+ Base 120)) (<= p (- (field c limit) n))))
+      (set! (field c pc) (+ p n))
+      (when (== n 1)
+        (body
+          (return (at (field c ram) p))))
+      (return (mem c p n))))
+  (meta operands
+    "0..15 general registers, 16..19 legacy high bytes, otherwise a checked virtual address. Writes to 32-bit registers zero the upper half.")
+  (fn slot (params (r u64) (rex u64) (n u64)) u64
+    (uses)
+    (bounds (stack 64) (heap 0) (steps 64))
+    (body
+      (when (and (and (== n 1) (== rex 0)) (>= r 4))
+        (body
+          (return (+ r 12))))
+      (return r)))
+  (fn get (params (c (ref Cpu)) (a u64) (n u64)) u64
+    (uses (write c))
+    (bounds (stack 512) (heap 0) (steps 4096))
+    (body
+      (when (< a 16)
+        (body
+          (return (& (at (field c r) a) (mask n)))))
+      (when (< a 20)
+        (body
+          (return (& (>> (at (field c r) (- a 16)) 8) 255))))
+      (return (mem c a n))))
+  (fn set-reg (params (c (ref Cpu)) (a u64) (n u64) (v u64)) unit
+    (uses (write c))
+    (bounds (stack 512) (heap 0) (steps 4096))
+    (body
+      (when (>= a 20)
+        (body
+          (call poke c a n v)
+          (return unit)))
+      (var r u64 a)
+      (var s u64 0)
+      (when (>= a 16)
+        (body
+          (set! r (- a 16))
+          (set! s 8)))
+      (let m (mask n))
+      (var keep u64 0)
+      (when (< n 4)
+        (body
+          (set! keep (& (at (field c r) r) (^ (<< m s) 0xffffffffffffffff)))))
+      (put (field c r) r (| keep (<< (& v m) s)))
+      (return unit)))
+  (fn push (params (c (ref Cpu)) (value u64)) unit
+    (uses (write c))
+    (bounds (stack 512) (heap 0) (steps 4096))
+    (body
+      (let sp (- (at (field c r) 4) 8))
+      (call poke c sp 8 value)
+      (put (field c r) 4 sp)
+      (return unit)))
+  (fn pop (params (c (ref Cpu))) u64
+    (uses (write c))
+    (bounds (stack 512) (heap 0) (steps 4096))
+    (body
+      (let sp (at (field c r) 4))
+      (let value (mem c sp 8))
+      (put (field c r) 4 (+ sp 8))
+      (return value)))
+  (fn rm (params (c (ref Cpu)) (modrm u64) (rex u64) (n u64) (lea bool)) u64
+    (uses (write c))
+    (bounds (stack 1024) (heap 0) (steps 32768))
+    (body
+      (let mode (>> modrm 6))
+      (let ext (* 8 (& rex 1)))
+      (var base u64 (& modrm 7))
+      (when (== mode 3)
+        (body
+          (assert (not lea))
+          (return (slot (+ base ext) rex n))))
+      (var a u64 0)
+      (let sib (== base 4))
+      (when sib
+        (body
+          (let s (fetch c 1))
+          (set! base (& s 7))
+          (let i (+ (& (>> s 3) 7) (* 4 (& rex 2))))
+          (when (!= i 4)
+            (body
+              (set! a (<< (at (field c r) i) (>> s 6)))))))
+      (if (and (== mode 0) (== base 5))
+        (body
+          (assert sib)
+          (set! a (+ a (sign (fetch c 4) 4))))
+        (body
+          (set! a (+ a (at (field c r) (+ base ext))))))
+      (when (== mode 1)
+        (body
+          (set! a (+ a (sign (fetch c 1) 1)))))
+      (when (== mode 2)
+        (body
+          (set! a (+ a (sign (fetch c 4) 4)))))
+      (assert (or lea (>= a Base)))
+      (return a)))
+  (meta flags
+    "Tracked consumers: CF=1, ZF=2, SF=4, OF=8. Reject an undefined read, including ADC and REP predicates; parity branches are outside this subset.")
+  (fn require-flags (params (c (ref Cpu)) (need u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1024) (heap 0) (steps 32768))
+    (body
+      (when (!= (& need (field c known)) need)
+        (body
+          (set! (field c undefined) (+ 1 (field c undefined)))
+          (call stop c 65)))
+      (return (& need (field c flags)))))
+  (fn branch (params (c (ref Cpu)) (cc u64)) bool
+    (uses (write c))
+    (bounds (stack 2048) (heap 0) (steps 131072))
+    (body
+      (let group (>> cc 1))
+      (var taken bool false)
+      (when (== group 0)
+        (body
+          (set! taken (!= (require-flags c 8) 0))))
+      (when (== group 1)
+        (body
+          (set! taken (!= (require-flags c 1) 0))))
+      (when (== group 2)
+        (body
+          (set! taken (!= (require-flags c 2) 0))))
+      (when (== group 3)
+        (body
+          (set! taken (!= (require-flags c 3) 0))))
+      (when (== group 4)
+        (body
+          (set! taken (!= (require-flags c 4) 0))))
+      (assert (!= group 5))
+      (when (>= group 6)
+        (body
+          (let bits (require-flags c 12))
+          (set! taken (or (== bits 4) (== bits 8)))
+          (when (== group 7)
+            (body
+              (set! taken (or (!= (require-flags c 2) 0) taken))))))
+      (return (!= taken (!= (& cc 1) 0)))))
+  (fn flags
+    (params (c (ref Cpu)) (z u64) (msb u64) (carry bool) (overflow bool) (defined u64))
+    unit
+    (uses (write c))
+    (bounds (stack 96) (heap 0) (steps 256))
+    (body
+      (var f u64 (u64 carry))
+      (when (== z 0)
+        (body
+          (set! f (| f 2))))
+      (when (!= (& z msb) 0)
+        (body
+          (set! f (| f 4))))
+      (when overflow
+        (body
+          (set! f (| f 8))))
+      (set! (field c flags) f)
+      (set! (field c known) defined)
+      (return unit)))
+  (fn alu (params (c (ref Cpu)) (op u64) (x u64) (y u64) (n u64)) u64
+    (uses (write c))
+    (bounds (stack 2048) (heap 0) (steps 131072))
+    (body
+      (let m (mask n))
+      (let s (<< 1 (- (* 8 n) 1)))
+      (var z u64 0)
+      (var carry bool false)
+      (var overflow bool false)
+      (when (or (== op 0) (== op 2))
+        (body
+          (var extra u64 0)
+          (when (== op 2)
+            (body
+              (set! extra (require-flags c 1))))
+          (set! z (& (+ (+ x y) extra) m))
+          (set! carry (or (< z x) (and (== z x) (!= extra 0))))
+          (set! overflow (!= (& s (& (^ x z) (^ y z))) 0))))
+      (when (or (== op 5) (== op 7))
+        (body
+          (set! z (& (- x y) m))
+          (set! carry (< x y))
+          (set! overflow (!= (& s (& (^ x z) (^ x y))) 0))))
+      (when (== op 1)
+        (body
+          (set! z (| x y))))
+      (when (== op 4)
+        (body
+          (set! z (& x y))))
+      (when (== op 6)
+        (body
+          (set! z (^ x y))))
+      (assert (!= op 3))
+      (call flags c z s carry overflow 15)
+      (return z)))
+  (fn adjust (params (c (ref Cpu)) (a u64) (n u64) (dec bool)) unit
+    (uses (write c))
+    (bounds (stack 4096) (heap 0) (steps 262144))
+    (body
+      (let carry (& (field c flags) 1))
+      (let old (& (field c known) 1))
+      (let z (alu c (* 5 (u64 dec)) (get c a n) 1 n))
+      (set! (field c flags) (| (& (field c flags) 14) carry))
+      (set! (field c known) (| 14 old))
+      (call set-reg c a n z)
+      (return unit)))
+  (fn shift (params (c (ref Cpu)) (a u64) (n u64) (sub u64) (amount u64)) unit
+    (uses (write c))
+    (bounds (stack 1024) (heap 0) (steps 16384))
+    (body
+      (let bits (* n 8))
+      (let s (<< 1 (- bits 1)))
+      (let x (get c a n))
+      (var k u64 (& amount 31))
+      (when (== n 8)
+        (body
+          (set! k (& amount 63))))
+      (when (== k 0)
+        (body
+          (return unit)))
+      (assert (or (== sub 4) (== sub 5)))
+      (var defined u64 6)
+      (var carry bool false)
+      (var overflow bool false)
+      (var z u64 0)
+      (when (< k bits)
+        (body
+          (set! defined 7)))
+      (when (== k 1)
+        (body
+          (set! defined 15)))
+      (if (== sub 4)
+        (body
+          (set! z (& (<< x k) (mask n)))
+          (when (< k bits)
+            (body
+              (set! carry (!= (& (>> x (- bits k)) 1) 0))))
+          (set! overflow (!= carry (!= (& z s) 0))))
+        (body
+          (set! z (>> x k))
+          (set! carry (!= (& (>> x (- k 1)) 1) 0))
+          (set! overflow (!= (& x s) 0))))
+      (call flags c z s carry overflow defined)
+      (call set-reg c a n z)
+      (return unit)))
+  (fn mul64 (params (c (ref Cpu)) (y u64)) unit
+    (uses (write c))
+    (bounds (stack 256) (heap 0) (steps 1024))
+    (body
+      (let x (at (field c r) 0))
+      (let lo (& x 0xffffffff))
+      (let hi (>> x 32))
+      (let a (& y 0xffffffff))
+      (let b (>> y 32))
+      (let mid (+ (* hi a) (>> (* lo a) 32)))
+      (let top (+ (+ (* hi b) (>> mid 32)) (>> (+ (* lo b) (& mid 0xffffffff)) 32)))
+      (put (field c r) 0 (* x y))
+      (put (field c r) 2 top)
+      (call flags c 0 0 (!= top 0) (!= top 0) 9)
+      (return unit)))
+  (fn strings (params (c (ref Cpu)) (op u64) (n u64) (rep bool)) unit
+    (uses (write c))
+    (bounds (stack 4096) (heap 0) (steps 68719476736))
+    (body
+      (var left u64 1)
+      (when rep
+        (body
+          (set! left (at (field c r) 1))))
+      (assert (<= left 1048576))
+      (while (> left 0)
+        (decreases left)
+        (body
+          (let src (at (field c r) 6))
+          (let dst (at (field c r) 7))
+          (var x u64 (get c 0 n))
+          (when (or (== op 0xac) (or (== op 0xa4) (== op 0xa6)))
+            (body
+              (set! x (mem c src n))
+              (put (field c r) 6 (+ src n))))
+          (if (== op 0xac)
+            (body
+              (call set-reg c 0 n x))
+            (body
+              (if (== op 0xa6)
+                (body
+                  (call alu c 7 x (mem c dst n) n))
+                (body
+                  (call poke c dst n x)))
+              (put (field c r) 7 (+ dst n))))
+          (set! left (- left 1))
+          (when rep
+            (body
+              (put (field c r) 1 left)
+              (when (and (== op 0xa6) (== (require-flags c 2) 0))
+                (body
+                  (return unit)))))))
+      (return unit)))
+  (fn linux-call (params (c (ref Cpu))) unit
+    (uses (write c))
+    (bounds (stack 512) (heap 0) (steps 1073741824))
+    (body
+      (let nr (at (field c r) 0))
+      (let fd (at (field c r) 7))
+      (let ptr (at (field c r) 6))
+      (var n u64 (at (field c r) 2))
+      (put (field c r) 1 (field c pc))
+      (put (field c r) 11 0)
+      (set! (field c known) 0)
+      (when (== nr 60)
+        (body
+          (assert (== fd 0))
+          (set! (field c halt) true)
+          (return unit)))
+      (when (== nr 9)
+        (body
+          (assert (and (not (field c mapped)) (and (== fd 0x800000) (== ptr 0x700000))))
+          (assert
+            (and (== n 3) (and (== (at (field c r) 10) 34) (== (at (field c r) 9) 0))))
+          (set! (field c mapped) true)
+          (put (field c r) 0 fd)
+          (return unit)))
+      (assert (and (<= nr 1) (== fd nr)))
+      (assert (permitted c ptr n true))
+      (if (== nr 0)
+        (body
+          (let remaining (- (len (field c input)) (field c taken)))
+          (when (> n remaining)
+            (body
+              (set! n remaining)))
+          (for i 0 n
+            (invariant (<= i n))
+            (body
+              (put (field c ram) (+ ptr i) (at (field c input) (+ (field c taken) i)))))
+          (set! (field c taken) (+ (field c taken) n)))
+        (body
+          (assert (<= n (- (len (field c output)) (field c sent))))
+          (for i 0 n
+            (invariant (<= i n))
+            (body
+              (put (field c output) (+ (field c sent) i) (at (field c ram) (+ ptr i)))))
+          (set! (field c sent) (+ (field c sent) n))))
+      (put (field c r) 0 n)
+      (return unit)))
+  (fn binary (params (c (ref Cpu)) (op u64) (d u64) (n u64) (y u64)) unit
+    (uses (write c))
+    (bounds (stack 4096) (heap 0) (steps 262144))
+    (body
+      (let z (alu c op (get c d n) (& y (mask n)) n))
+      (when (!= op 7)
+        (body
+          (call set-reg c d n z)))
+      (return unit)))
+  (fn step (params (c (ref Cpu))) unit
+    (uses linux (write c))
+    (bounds (stack 8192) (heap 0) (steps 137438953472))
+    (body
+      (set! (field c start) (field c pc))
+      (var op u64 (fetch c 1))
+      (var n u64 4)
+      (var rex u64 0)
+      (let rep (== op 0xf3))
+      (when rep
+        (body
+          (set! op (fetch c 1))))
+      (when (== op 0x66)
+        (body
+          (set! n 2)
+          (set! op (fetch c 1))))
+      (when (== (& op 0xf0) 0x40)
+        (body
+          (set! rex op)
+          (set! op (fetch c 1))
+          (when (!= (& rex 8) 0)
+            (body
+              (set! n 8)))))
+      (set! (field c op) op)
+      (let reg (+ (& op 7) (* 8 (& rex 1))))
+      (when (or (or (== op 0xa4) (== op 0xa6)) (and (>= op 0xaa) (<= op 0xac)))
+        (body
+          (when (!= op 0xab)
+            (body
+              (set! n 1)))
+          (call strings c op n rep)
+          (return unit)))
+      (assert (not rep))
+      (when (== (& op 0xf8) 0x50)
+        (body
+          (call push c (at (field c r) reg))
+          (return unit)))
+      (when (== (& op 0xf8) 0x58)
+        (body
+          (let val (pop c))
+          (put (field c r) reg val)
+          (return unit)))
+      (when (== op 0x6a)
+        (body
+          (call push c (sign (fetch c 1) 1))
+          (return unit)))
+      (when (== (& op 0xf0) 0x70)
+        (body
+          (let delta (sign (fetch c 1) 1))
+          (when (branch c (& op 15))
+            (body
+              (set! (field c pc) (+ (field c pc) delta))))
+          (return unit)))
+      (when (or (== op 0xe8) (== op 0xeb))
+        (body
+          (var size u64 1)
+          (when (== op 0xe8)
+            (body
+              (set! size 4)))
+          (let delta (sign (fetch c size) size))
+          (when (== op 0xe8)
+            (body
+              (call push c (field c pc))))
+          (set! (field c pc) (+ (field c pc) delta))
+          (return unit)))
+      (when (== op 0xc3)
+        (body
+          (set! (field c pc) (pop c))
+          (return unit)))
+      (when (== (& op 0xf8) 0x90)
+        (body
+          (let x (get c reg n))
+          (call set-reg c reg n (get c 0 n))
+          (call set-reg c 0 n x)
+          (return unit)))
+      (when (== (& op 0xf0) 0xb0)
+        (body
+          (when (< op 0xb8)
+            (body
+              (set! n 1)))
+          (call set-reg c (slot reg rex n) n (fetch c n))
+          (return unit)))
+      (when (== op 0x0f)
+        (body
+          (let ext (fetch c 1))
+          (when (== ext 5)
+            (body
+              (call linux-call c)
+              (return unit)))
+          (assert (or (== ext 0xb6) (== ext 0xbe)))
+          (let m (fetch c 1))
+          (let src (rm c m rex 1 false))
+          (var val u64 (get c src 1))
+          (when (== ext 0xbe)
+            (body
+              (set! val (sign val 1))))
+          (call set-reg c (+ (& (>> m 3) 7) (* 2 (& rex 4))) n val)
+          (return unit)))
+      (when (and (< op 64) (>= (& op 7) 4))
+        (body
+          (assert (<= (& op 7) 5))
+          (when (== (& op 1) 0)
+            (body
+              (set! n 1)))
+          (assert (<= n 4))
+          (call binary c (>> op 3) 0 n (fetch c n))
+          (return unit)))
+      (when
+        (and
+          (== (& op 1) 0)
+          (or
+            (< op 64)
+            (or
+              (and (>= op 0x80) (<= op 0x8a))
+              (or (== op 0xc0) (or (== op 0xd0) (or (== op 0xc6) (== op 0xf6)))))))
+        (body
+          (set! n 1)))
+      (let m (fetch c 1))
+      (let sub (& (>> m 3) 7))
+      (let r (slot (+ sub (* 2 (& rex 4))) rex n))
+      (let a (rm c m rex n (== op 0x8d)))
+      (when (== op 0x8d)
+        (body
+          (call set-reg c r n a)
+          (return unit)))
+      (when (< op 64)
+        (body
+          (if (== (& op 2) 0)
+            (body
+              (call binary c (>> op 3) a n (get c r n)))
+            (body
+              (call binary c (>> op 3) r n (get c a n))))
+          (return unit)))
+      (when (or (== op 0x84) (== op 0x85))
+        (body
+          (call alu c 4 (get c a n) (get c r n) n)
+          (return unit)))
+      (when (or (== op 0x88) (== op 0x89))
+        (body
+          (call set-reg c a n (get c r n))
+          (return unit)))
+      (when (or (== op 0x8a) (== op 0x8b))
+        (body
+          (call set-reg c r n (get c a n))
+          (return unit)))
+      (when (== op 0x63)
+        (body
+          (assert (== n 8))
+          (call set-reg c r 8 (sign (get c a 4) 4))
+          (return unit)))
+      (when (or (or (== op 0x80) (== op 0x81)) (== op 0x83))
+        (body
+          (var size u64 n)
+          (when (== size 8)
+            (body
+              (set! size 4)))
+          (when (== op 0x83)
+            (body
+              (set! size 1)))
+          (call binary c sub a n (sign (fetch c size) size))
+          (return unit)))
+      (when (== op 0xc6)
+        (body
+          (assert (== sub 0))
+          (call set-reg c a 1 (fetch c 1))
+          (return unit)))
+      (when (or (== (& op 0xfe) 0xc0) (== (& op 0xfc) 0xd0))
+        (body
+          (var count u64 1)
+          (when (< op 0xd0)
+            (body
+              (set! count (fetch c 1))))
+          (when (>= op 0xd2)
+            (body
+              (set! count (get c 1 1))))
+          (call shift c a n sub count)
+          (return unit)))
+      (when (== op 0xff)
+        (body
+          (when (< sub 2)
+            (body
+              (call adjust c a n (== sub 1))
+              (return unit)))
+          (assert (or (== sub 2) (== sub 4)))
+          (let target (get c a 8))
+          (when (== sub 2)
+            (body
+              (call push c (field c pc))))
+          (set! (field c pc) target)
+          (return unit)))
+      (when (== op 0x6b)
+        (body
+          (assert (== n 4))
+          (let product (* (sign (get c a 4) 4) (sign (fetch c 1) 1)))
+          (let over (!= product (sign (& product 0xffffffff) 4)))
+          (call flags c 0 0 over over 9)
+          (call set-reg c r 4 product)
+          (return unit)))
+      (when (or (== op 0xf6) (== op 0xf7))
+        (body
+          (let x (get c a n))
+          (when (== sub 0)
+            (body
+              (assert (== n 1))
+              (call alu c 4 x (fetch c 1) n)
+              (return unit)))
+          (when (== sub 2)
+            (body
+              (call set-reg c a n (^ x (mask n)))
+              (return unit)))
+          (when (== sub 3)
+            (body
+              (call set-reg c a n (alu c 5 0 x n))
+              (return unit)))
+          (when (and (== sub 4) (== n 8))
+            (body
+              (call mul64 c x)
+              (return unit)))))
+      (call stop c 66)
+      (return unit)))
+  (fn now (params) u64
+    (uses linux)
+    (bounds (stack 128) (heap 0) (steps 512))
+    (body
+      (var t (array u64 2))
+      (assert (== (clock_gettime 1 t) 0))
+      (return (+ (* (at t 0) 1000000000) (at t 1)))))
+  (fn load-file (params (path (slice u8)) (dst (mut-slice u8))) u64
+    (uses linux (read path) (write dst))
+    (bounds (stack 512) (heap 0) (steps 536870912))
+    (body
+      (let fd (openat 4294967196 path 0 0))
+      (assert (>= fd 0))
+      (var used u64 0)
+      (while (< used (len dst))
+        (decreases (- (len dst) used))
+        (body
+          (let n (read fd (window dst used (- (len dst) used))))
+          (assert (>= n 0))
+          (when (== n 0)
+            (body
+              (assert (== (close fd) 0))
+              (return used)))
+          (set! used (+ used (u64 n)))))
+      (call exit-group 2)
+      (return 0)))
+  (fn main (params) u64
+    (uses linux (trust guest linux))
+    (bounds (stack 16384) (heap 22020096) (steps 2305843009213693952))
+    (spec
+      (requires (linux-argv))
+      (ensures (implies (== result 0) (concrete-trace-halted-with-defined-branches))))
+    (body
+      (when (!= (argc) 3)
+        (body
+          (return 1)))
+      (var cpu Cpu)
+      (let c (ref cpu))
+      (let ram (mmap Top))
+      (let input (mmap 1048577))
+      (set! (field c ram) ram)
+      (set! (field c output) (mmap 3145728))
+      (let size (load-file (argv 1) (window ram Base 4096)))
+      (assert (and (> size 120) (== (mem c Base 8) 0x10102464c457f)))
+      (assert
+        (and (== (mem c (+ Base 16) 8) 0x1003e0002) (== (mem c (+ Base 32) 8) 64)))
+      (assert (and (== (mem c (+ Base 64) 8) 0x500000001) (== (mem c (+ Base 72) 8) 0)))
+      (assert (and (== (mem c (+ Base 80) 8) Base) (== (mem c (+ Base 96) 8) size)))
+      (assert (== (mem c (+ Base 104) 8) size))
+      (set! (field c input) (window input 0 (load-file (argv 2) input)))
+      (set! (field c pc) (mem c (+ Base 24) 8))
+      (set! (field c limit) (+ Base size))
+      (put (field c r) 4 Top)
+      (let begin (now))
+      (while (not (field c halt))
+        (decreases (- 10000000 (field c count)))
+        (body
+          (assert (< (field c count) 10000000))
+          (set! (field c count) (+ (field c count) 1))
+          (call step c)
+          (let sp (at (field c r) 4))
+          (assert (and (>= sp 0x1000000) (<= sp Top)))
+          (when (> (- Top sp) (field c peak))
+            (body
+              (set! (field c peak) (- Top sp))))))
+      (let elapsed (- (now) begin))
+      (assert (== (field c taken) (len (field c input))))
+      (call print-int "instructions=" (field c count))
+      (call print-int "stack=" (field c peak))
+      (call print-int "touch=" (field c touch))
+      (call print-int "undefined=" (field c undefined))
+      (call print-int "output=" (field c sent))
+      (call print-int "ns=" elapsed)
+      (var pos u64 0)
+      (while (< pos (field c sent))
+        (decreases (- (field c sent) pos))
+        (body
+          (let n (write 1 (window (field c output) pos (- (field c sent) pos))))
+          (assert (> n 0))
+          (set! pos (+ pos (u64 n)))))
+      (return 0))))
