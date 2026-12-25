@@ -22,6 +22,7 @@ for mode in dev release; do
         bench/blade/lib/splat8.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [ "$mode" = release ]; then
+        contains '\0231\0051\0320\0321\0370\0110\0143\0310' test
         contains '\0304\0301\0100\0130\0377' test
         contains '\0017\0115\0302' leaf
         contains '\0200\0074\0016' test
@@ -38,7 +39,10 @@ for mode in dev release; do
         'bad key in the lookup table range' 'one byte short in the lookup table case' \
         'starting after end of text in lookup table case' \
         'scan past the slice before the limit in byte loop' \
-        'one short float at the end of the last split group'; do
+        'one short float at the end of the last split group' \
+        'field lower 3 4 5 6 7 8 9 10 11 12' \
+        'field wide 3 4 5 6 7 8 9 10 11 12 13' \
+        'field upper 3 4 5 6 7 8 9 10 11 12 13 14'; do
         status=0
         "$d/test" $args || status=$?
         if [ "$status" -ne 255 ]; then
