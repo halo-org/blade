@@ -164,6 +164,8 @@ if [ "$full" -eq 1 ]; then
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
     run 'native audit units' tval_unit_checks ./test/blade/check_tval_units.sh build
+    run 'native audit sweep' 'certified_images gap_cases tampered_images' \
+        ./test/blade/check_verify_sweep.sh build
     run 'grammar tables' 'grammar_bytes grammar_controls' ./test/blade/check_grammar_table.sh build
     run 'consensus DST' 'consensus_ticks consensus_audits consensus_controls' \
         ./test/blade/check_consensus.sh build
