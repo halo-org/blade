@@ -65,6 +65,10 @@ def build(directory):
     assert image == annotated(source)
     print(f'asm0_binary_bytes={len(image)} total_seed_bytes={len(seed) + len(image)}')
     print(f'asm0_source_lines={len(source.splitlines())}')
+    verbs = source.decode().split(' verbs:')[1]
+    names = re.findall(r'"(\w+)"\s+0x', verbs)
+    assert len(names) == len(set(names))
+    print(f'ops_supported_count={len(set(names) - {"db", "dd", "dq"})}')
     return write_exe(directory / 'asm0', image)
 
 
