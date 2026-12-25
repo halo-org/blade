@@ -1,8 +1,10 @@
 (module Direct
   (export build-core)
-  (import Arena Lex Parse Fmt X64 Elf64 Mir Vcgen Solver Kernel)
+  (import Arena Lex Parse Fmt X64 Elf64 Mir Vcgen Solver Kernel TVal)
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
+  (meta publication
+    "build gates publication on native audit; --mode emits a raw audit candidate in either tier.")
   (meta checks
     "Layout, resolution, arity, scalar and aggregate types, dynamic bounds guards and rel32 fixups. Not a proof of opaque source specifications.")
   (struct Local (layout 24 8)
@@ -398,6 +400,7 @@
     (body
       (return (and (>= t 256) (!= (shape t) 1)))))
   (fn resolve-type (params (c (ref Driver)) (id u64)) u64
+    (meta stack-fuel 3)
     (uses (read c))
     (bounds (stack 27000) (heap 0) (steps 281474976710656))
     (body
@@ -445,6 +448,7 @@
       (call die c id 18)
       (return 0)))
   (fn width (params (c (ref Driver)) (t u64)) u64
+    (meta stack-fuel 2)
     (uses (read c))
     (bounds (stack 344) (heap 0) (steps 4294967296))
     (body
@@ -1235,6 +1239,48 @@
       (call convert c t (expression c id) id)
       (call byte (field c out) 0x50)
       (return unit)))
+  (meta recursion
+    "Fuel is machine-enforced. Counter 1 is shared by expression and block; 2, 3 and 4 guard direct self-recursion. Only a matched decrement/check/call/increment may enter a fuelled function.")
+  (fn machine-policy (params (c (ref Driver)) (d u64)) u64
+    (uses (read c))
+    (bounds (stack 352) (heap 0) (steps 1099511627776))
+    (body
+      (let m (next c (next c (+ d 2))))
+      (when (!= (kind c m) 39)
+        (body
+          (return 0)))
+      (when (equal (word c (+ m 1)) "ct")
+        (body
+          (when (== (kind c (+ m 2)) TokFalse)
+            (body
+              (return 0)))
+          (return 8)))
+      (when (equal (word c (+ m 1)) "stack-fuel")
+        (body
+          (let n (number c (+ m 2)))
+          (when (or (< n 1) (> n 4))
+            (body
+              (call die c d 44)))
+          (return n)))
+      (return 0)))
+  (fn checked-call (params (c (ref Driver)) (d u64)) u64
+    (uses (write c))
+    (bounds (stack 416) (heap 0) (steps 2199023255552))
+    (body
+      (let o (field c out))
+      (let fuel (& (machine-policy c d) 7))
+      (when (== fuel 0)
+        (body
+          (return (branch o 0xe8))))
+      (var dec u64 0xcbff40)
+      (when (> fuel 1)
+        (body
+          (set! dec (+ 0xcaff41 (<< fuel 16)))))
+      (call le o dec 3)
+      (call guard o 0x880f)
+      (let patchpoint (branch o 0xe8))
+      (call le o (- dec 0x80000) 3)
+      (return patchpoint)))
   (fn invoke (params (c (ref Driver)) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
     (bounds (stack 179304) (heap 0) (steps 72057594037927936))
@@ -1295,7 +1341,7 @@
       (when (>= link (len (field c calls)))
         (body
           (call die c id 33)))
-      (put (field c calls) link (Fixup (branch o 0xe8) d))
+      (put (field c calls) link (Fixup (checked-call c d) d))
       (set! (field c links) (+ link 1))
       (when (!= bytes 0)
         (body
@@ -1526,6 +1572,7 @@
           (return 9)))
       (return (invoke c id a end))))
   (fn expression (params (c (ref Driver)) (id u64)) u64
+    (meta stack-fuel 1)
     (uses (write c))
     (bounds (stack 179696) (heap 0) (steps 72057594037927936))
     (body
@@ -1741,6 +1788,7 @@
       (call die c id 40)
       (return unit)))
   (fn block (params (c (ref Driver)) (id u64)) unit
+    (meta stack-fuel 1)
     (uses (write c))
     (bounds (stack 179832) (heap 0) (steps 288230376151711744))
     (body
@@ -1792,6 +1840,41 @@
       (call le o 0xc3c9c031 4)
       (call patch o hole (field c frame) 4)
       (return unit)))
+  (meta audit-format
+    "Code then 28 byte entry thunk then <pc32,policy32,stack64> per function, row count and BLADETV1. All offsets are file-relative.")
+  (fn seal-core (params (c (ref Driver)) (root u64)) unit
+    (uses (write c))
+    (bounds (stack 440) (heap 0) (steps 18014398509481984))
+    (body
+      (let o (field c out))
+      (call bind o 128)
+      (call le o 0x101bb 5)
+      (call le o 0x2bc41 6)
+      (call le o 0x101bd41 6)
+      (call le o 0x101be41 6)
+      (call rel o (branch o 0xe9) (at (field c pc) root))
+      (var count u64 0)
+      (for j 0 (field c globals)
+        (invariant (<= j (field c globals)))
+        (body
+          (let d (u64 (at (field c decl) j)))
+          (when (== (kind c d) TokFn)
+            (body
+              (var b u64 (next c (next c (+ d 2))))
+              (when (== (kind c b) 39)
+                (body
+                  (set! b (next c b))))
+              (set! b (next c b))
+              (when (!= (kind c b) TokBounds)
+                (body
+                  (call die c d 45)))
+              (call le o (at (field c pc) d) 4)
+              (call le o (machine-policy c d) 4)
+              (call le o (number c (+ b 2)) 8)
+              (set! count (+ count 1))))))
+      (call le o count 8)
+      (call le o 0x3156544544414c42 8)
+      (return unit)))
   (fn assemble (params (c (ref Driver))) bool
     (uses (write c))
     (bounds (stack 179472) (heap 0) (steps 1152921504606846976))
@@ -1833,7 +1916,7 @@
           (when (field o error)
             (body
               (return false)))))
-      (call rel o 128 (at (field c pc) root))
+      (call seal-core c root)
       (for i 0 (field c links)
         (invariant (<= i (field c links)))
         (body
@@ -1848,7 +1931,7 @@
       (return (not (field o error)))))
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 180304) (heap 16105472) (steps 1292533093055352512))
+    (bounds (stack 180384) (heap 18530304) (steps 1292533093055355158))
     (spec
       (requires (<= n 64) (== (field o used) 0))
       (ensures
@@ -1920,7 +2003,7 @@
       (when
         (and
           (not (equal (argv 1) "--mode=dev"))
-          (not (equal (argv 1) "--mode=release")))
+          (and (not (equal (argv 1) "build")) (not (equal (argv 1) "--mode=release"))))
         (body
           (return (inspect-files c tokens))))
       (for i 2 n
@@ -1932,6 +2015,16 @@
       (when (not (assemble c))
         (body
           (return 4)))
+      (when (not (equal (argv 1) "build"))
+        (body
+          (return 0)))
+      (let scratch (mmap 2424832))
+      (when (< (len scratch) 2424832)
+        (body
+          (return 9)))
+      (when (not (audit-native (window (field o data) 0 (field o used)) scratch))
+        (body
+          (return 8)))
       (return 0)))
   (meta inspection
     "Syntax and Core checking are not proof checking. Audit uses the full S1 grammar; nonlocal modules are reported as external trust dependencies.")
