@@ -11,8 +11,8 @@ if [ "$#" -gt 1 ] || [ ! -x "$d/blade1" ] || [ ! -x "$d/blade_rel" ]; then
 fi
 
 # The only inputs to the native auditor are these three byte streams.
-# The reference static analysis covers hex0 and asm0 (16392 and 72 B).
-# 56 and 64 are asm0 traces on fib.asm and lisp0.asm, not static bounds.
+# The reference static analysis covers hex0 and asm0 (16392 and 56 B).
+# Assembling fib.asm and lisp0.asm touches 48 B, less than the static bound.
 # Lisp0 itself recurses; report its guarded ceiling separately.
 audit() {
     "$1" <"$d/hex0" 3<"$d/asm0" 4<"$d/lisp0"

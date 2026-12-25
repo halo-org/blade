@@ -100,12 +100,18 @@ static int graph(Image *img, Proof *out) {
         out->error_pc = base + pc;
         if (s.depth > out->peak) out->peak = s.depth;
         ++out->instructions;
-        /* xor edx,edx; mov dh,imm8; sub rsp,rdx */
-        if (pc == start && n-pc >= 7 && le(p+pc,3) == 0xb6d231 &&
-            le(p+pc+4,3) == 0xd42948) {
-            s.depth = (unsigned)p[pc+3] << 8;
-            memset(img->mark+pc,VERIFIED,7);
-            if (!enqueue(s,pc+7,n,&count)) return 0;
+        /* Linux static entry supplies zero RDX. mov dh,imm8; sub rsp,rdx */
+        if (pc == start && n-pc >= 5 && p[pc] == 0xb6 && le(p+pc+2,3) == 0xd42948) {
+            s.depth = (unsigned)p[pc+1] << 8;
+            memset(img->mark+pc,AXIOM_SEED,5);
+            if (!enqueue(s,pc+5,n,&count)) return 0;
+            continue;
+        }
+        /* LOOP changes only RCX. Explore both outcomes without assuming a trip count. */
+        if (p[pc] == 0xe2 && n-pc >= 2) {
+            memset(img->mark+pc,AXIOM_SEED,2);
+            if (!enqueue(s,pc+2,n,&count) ||
+                !enqueue(s,pc+2+(int8_t)p[pc+1],n,&count)) return 0;
             continue;
         }
         Ins i = decode(p+pc,n-pc);
@@ -180,10 +186,10 @@ static int graph(Image *img, Proof *out) {
 }
 
 int seed_proof(Image *img, Proof *out) {
-    /* seed/hex0.hex (261 B) and seed/asm0.hex (1338 B). No other
+    /* seed/hex0.hex (257 B) and seed/asm0.hex (1333 B). No other
        image can opt into these axioms via the command line or manifest. */
-    if (!pinned(img->hash,"c153c5b5f4aa2efa08d62664cc432fdf851f37b2c09b6f33ef9625bdedfcb585") &&
-        !pinned(img->hash,"bdcdc7dd83c84e8fcedb470510272ce512699b9035e6fcdf2647833661b207f1")) return 0;
+    if (!pinned(img->hash,"fdd5c3e4b6bafcc4e50c6daca796c0dedbe43759e9a68011cf8d39baa9cd0d81") &&
+        !pinned(img->hash,"fe36959e9ba43b4a0fef679b3f03e4da17a0c98fd35247bd83445412e7e31b09")) return 0;
     if (!graph(img,out)) out->error = UNSUPPORTED;
     else out->error_pc = 0;
     return 1;

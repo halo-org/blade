@@ -62,15 +62,15 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "$mid"
 }
 
-[ "$(wc -c <"$bin/hex0")" -eq 261 ]; [ "$(wc -c <"$bin/asm0")" -eq 1338 ]
+[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1333 ]
 trace hex_self "$bin/hex0" seed/hex0.hex "$bin/hex0" 16392
 trace hex_asm "$bin/hex0" seed/asm0.hex "$bin/asm0" 16392
 "$bin/asm0" <test/fixtures/fib.asm >"$d/fib"
-trace asm_fib "$bin/asm0" test/fixtures/fib.asm "$d/fib" 56
+trace asm_fib "$bin/asm0" test/fixtures/fib.asm "$d/fib" 48
 chmod +x "$d/guest"
 answer=$(printf '10\n' | "$d/guest")
 [ "$answer" = 'fib(10) = 55 (0x37)' ]
-trace asm_lisp "$bin/asm0" lisp/lisp0.asm "$bin/lisp0" 64
+trace asm_lisp "$bin/asm0" lisp/lisp0.asm "$bin/lisp0" 48
 
 # Never execute the altered images. Only the guest instruction changes.
 # A zero counter alone cannot distinguish real flag tracking from a model
@@ -88,5 +88,5 @@ undefined_read 0x78 7400         # JZ at entry
 undefined_read 0x78 ffc07200     # INC preserves unknown CF
 undefined_read 0x78 1401         # ADC consumes CF
 undefined_read 0x78 48f7e37400   # MUL leaves ZF undefined
-undefined_read 0xb7 70           # SHL by 4 leaves OF undefined
+undefined_read 0xb5 70           # SHL by 4 leaves OF undefined
 echo 'undefined_flag_controls=5'

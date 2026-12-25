@@ -5,8 +5,8 @@
 [bootstrap.sh](../bootstrap.sh) needs no installed compiler. The two seed
 sizes below count decoded executable bytes, not the text in the hex files.
 
-1. Bash decodes [hex0](../seed/hex0.hex) to a 261-byte executable. `hex0` reads
-   [asm0](../seed/asm0.hex) to produce a 1,338-byte assembler.
+1. The shell decodes [hex0](../seed/hex0.hex) into 257 bytes. `hex0` reads
+   [asm0](../seed/asm0.hex) to produce a 1,333-byte assembler.
 2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the 8,856-byte Lisp0
    interpreter. Lisp0 runs [boot.lisp](../boot/boot.lisp) to compile the 19
    top-level `src/*.blade` modules into `blade0`. The boot compiler erases
@@ -26,6 +26,14 @@ extra Release build from Dev checks that the result does not depend on which
 of those compilers produced it. Success means the audits and comparisons
 passed for these inputs. A compiler that reproduces its own bug can reach a
 fixed point. The seed code, host and compiler implementations remain trusted.
+
+The two seeds total 1,590 bytes.
+They depend on Linux x86-64 static process entry, including initially zero
+RDX for `hex0`'s buffer size. `test/blade/check_verify_seed.sh` replays both
+seeds and checks their output, stack use and condition flag reads. Assembling
+`lisp0` uses 48 bytes of stack. The all-path bound is 56 bytes, including
+failure inside the operand parser. `make -C test/elf_audit check` checks
+this bound against a native run and pins both images by digest.
 
 ## Compact S1
 
