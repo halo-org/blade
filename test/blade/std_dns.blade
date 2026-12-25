@@ -1,0 +1,368 @@
+(module DnsTest
+  (export main)
+  (import Dns)
+
+  (const Query
+    (array u8 28)
+    (items 0x12 0x34 1 0 0 1 0 0 0 0 0 0 1 70 3 73 83 73 4 65 82 80 65 0 0 1 0 1))
+
+  (const Response
+    (array u8 44)
+    (items 0x12 0x34 0x81 0x80 0 1 0 1 0 0 0 0 1 102 3 105 115 105 4 97 114 112 97 0 0 1
+      0 1 192 12 0 1 0 1 0x01 0x23 0x45 0x67 0 4 192 0 2 1))
+
+  (fn copy (params (dst (mut-slice u8)) (offset u64) (src (slice u8))) unit
+    (uses (read src) (write dst))
+    (bounds (stack 128) (heap 0) (steps 16384))
+
+    (body
+      (assert (<= (len src) 256))
+      (for i 0 256
+        (body
+          (when (< i (len src))
+            (body
+              (put dst (+ offset i) (at src i))))))
+
+      (return unit)))
+
+  (fn equal (params (a (slice u8)) (b (slice u8))) unit
+    (uses (read a b))
+    (bounds (stack 128) (heap 0) (steps 16384))
+
+    (body
+      (assert (and (== (len a) (len b)) (<= (len a) 256)))
+      (for i 0 256
+        (body
+          (when (< i (len a))
+            (body
+              (assert (== (at a i) (at b i)))))))
+
+      (return unit)))
+
+  (meta compression
+    "RFC 1035 section 4.1.4: F.ISI.ARPA at 20, FOO.F.ISI.ARPA at 40, ARPA at 64 and the root at 92. Add a second pointer at 94 to the compressed name.")
+
+  (fn names (params) unit
+    (bounds (stack 2048) (heap 0) (steps 134217728))
+
+    (body
+      (var src (array u8 96))
+      (call copy src 20 (window Query 12 12))
+      (put src 40 3)
+      (call copy src 41 "FOO")
+      (put src 44 192)
+      (put src 45 20)
+      (put src 64 192)
+      (put src 65 26)
+      (put src 94 192)
+      (put src 95 40)
+      (var name DnsName)
+      (assert (== (dns-read-name src 20 (ref name)) 12))
+      (call equal (window name.labels 0 name.size) (window Query 12 12))
+      (assert (== (dns-read-name src 40 (ref name)) 6))
+      (assert (== name.size 16))
+      (assert (== (dns-read-name src 64 (ref name)) 2))
+      (call equal (window name.labels 0 name.size) (window Query 18 6))
+      (assert (== (dns-read-name src 92 (ref name)) 1))
+      (assert (and (== name.size 1) (== (at name.labels 0) 0)))
+      (assert (== (dns-read-name src 94 (ref name)) 2))
+      (assert (== name.size 16))
+      (call equal (window name.labels 0 4) (window src 40 4))
+      (call equal (window name.labels 4 12) (window Query 12 12))
+      (var out (array u8 16))
+      (assert (== (dns-write-name (window out 0 15) (ref name)) 0))
+      (assert (== (at out 0) 0))
+      (assert (== (dns-write-name out (ref name)) 16))
+      (call equal out (window name.labels 0 16))
+      (put name.labels 0 64)
+      (assert (== (dns-write-name out (ref name)) 0))
+      (put name.labels 0 0)
+      (assert (== (dns-write-name out (ref name)) 0))
+      (put name.labels 0 3)
+      (set! name.size 15)
+      (assert (== (dns-write-name out (ref name)) 0))
+      (assert (== (dns-read-name src 0xffffffffffffffff (ref name)) 0))
+      (assert (== (dns-read-name (window src 0 95) 94 (ref name)) 0))
+      (put src 45 94)
+      (assert (== (dns-read-name src 94 (ref name)) 0))
+      (put src 45 40)
+      (assert (== (dns-read-name src 40 (ref name)) 0))
+      (put src 45 39)
+      (put src 39 4)
+      (assert (== (dns-read-name src 40 (ref name)) 0))
+      (return unit)))
+
+  (meta pair
+    "Exhaust the first two bytes of a name with only two bytes remaining. Only an immediate root or a backward pointer to the root at 12 can succeed. Offset 13 is a reserved tag.")
+
+  (fn pairs (params) unit
+    (bounds (stack 1024) (heap 0) (steps 68719476736))
+
+    (body
+      (var src (array u8 16))
+      (var name DnsName)
+      (put src 13 128)
+      (for word 0 65536
+        (body
+          (put src 14 (>> word 8))
+          (put src 15 word)
+          (let used (dns-read-name src 14 (ref name)))
+          (assert (== used (select (< word 256) 1 (select (== word 0xc00c) 2 0))))
+          (when (!= used 0)
+            (body
+              (assert (and (== name.size 1) (== (at name.labels 0) 0)))))))
+
+      (return unit)))
+
+  (fn limits (params) unit
+    (bounds (stack 2048) (heap 0) (steps 268435456))
+
+    (body
+      (var packet (array u8 305))
+      (var name DnsName)
+      (for i 0 17
+        (body
+          (let p (+ 13 (* 2 i)))
+          (put packet p 192)
+          (put packet (+ p 1) (select (== i 0) (u64 12) (- p 2)))
+          (assert (== (dns-read-name packet p (ref name)) (select (< i 16) 2 0)))))
+
+      (for i 0 127
+        (body
+          (put packet (+ 47 (* i 2)) 1)))
+
+      (put packet 301 192)
+      (put packet 302 41)
+      (assert (== (dns-read-name packet 47 (ref name)) 256))
+      (assert (== name.size 255))
+      (var out (array u8 255))
+      (assert (== (dns-write-name out (ref name)) 255))
+      (assert (== (at out 254) 0))
+      (put packet 301 1)
+      (assert (== (dns-read-name packet 47 (ref name)) 0))
+      (for i 0 4
+        (body
+          (put packet (* i 64) 63)))
+
+      (assert (== (dns-read-name packet 0 (ref name)) 0))
+      (put packet 192 61)
+      (put packet 254 0)
+      (assert (== (dns-read-name packet 0 (ref name)) 255))
+      (put packet 192 62)
+      (put packet 255 0)
+      (assert (== (dns-read-name packet 0 (ref name)) 0))
+      (put packet 260 0)
+      (put packet 270 193)
+      (put packet 271 4)
+      (assert (== (dns-read-name packet 270 (ref name)) 2))
+      (assert (== name.size 1))
+      (return unit)))
+
+  (fn transaction (params) unit
+    (bounds (stack 4096) (heap 0) (steps 1099511627776))
+
+    (body
+      (var buf (array u8 44))
+      (var h DnsHeader)
+      (var q DnsQuestion)
+      (var r DnsRecord)
+      (assert (== (dns-match Query Response) 28))
+      (assert (== (dns-match Response Query) 0))
+      (assert (== (dns-match Query Query) 0))
+      (for n 0 28
+        (body
+          (assert (== (dns-match (window Query 0 n) Response) 0))
+          (assert (== (dns-match Query (window Response 0 n)) 0))
+          (when (< n 12)
+            (body
+              (assert (== (dns-read-header (window Query 0 n) (ref h)) 0))
+              (assert (== (dns-write-header (window buf 0 n) (ref h)) 0))))))
+
+      (assert (== (dns-read-header Query (ref h)) 12))
+      (assert (and (== h.id 0x1234) (== h.flags 256)))
+      (assert (and (== h.questions 1) (== h.answers 0)))
+      (assert (== (dns-write-header buf (ref h)) 12))
+      (assert (== (dns-read-question Query 12 (ref q)) 16))
+      (assert (and (== q.kind 1) (== q.class 1)))
+      (assert (== (dns-write-question (window buf 12 15) (ref q)) 0))
+      (assert (== (dns-write-question (window buf 12 16) (ref q)) 16))
+      (call equal (window buf 0 28) Query)
+      (assert (== (dns-read-question Response 28 (ref q)) 6))
+      (assert (== (field q.name size) 12))
+      (assert (== (dns-read-record Response 28 (ref r)) 16))
+      (assert (== r.ttl 0x01234567))
+      (assert (and (== r.kind 1) (== r.class 1)))
+      (call equal r.data (window Response 40 4))
+      (assert (== (dns-write-record (window buf 0 26) (ref r)) 26))
+      (call equal (window buf 0 12) (window Response 12 12))
+      (call equal (window buf 12 14) (window Response 30 14))
+      (call copy buf 0 Response)
+      (for i 0 65536
+        (body
+          (put buf 0 (>> i 8))
+          (put buf 1 i)
+          (assert (== (dns-match Query buf) (select (== i 0x1234) 28 0)))))
+
+      (call copy buf 0 Response)
+      (for i 2 28
+        (body
+          (when (or (== i 2) (or (and (>= i 4) (< i 6)) (>= i 12)))
+            (body
+              (put buf i (^ (at buf i) (select (== i 2) 8 1)))
+              (assert (== (dns-match Query buf) 0))
+              (put buf i (at Response i))))))
+
+      (put buf 2 1)
+      (assert (== (dns-match Query buf) 0))
+      (return unit)))
+
+  (const A (array u8 15) (items 0 0 1 0 1 0 0 0 1 0 4 192 0 2 1))
+
+  (const AAAA
+    (array u8 27)
+    (items 0 0 28 0 1 1 2 3 4 0 16 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1))
+
+  (const TXT (array u8 17) (items 0 0 16 0 1 0 0 0 0 0 6 5 0 32 255 64 65))
+
+  (const CNAME (array u8 14) (items 0 0 5 0 1 0 0 0 0 0 3 1 65 0))
+
+  (const SRV (array u8 20) (items 0 0 33 0 1 0 0 0 0 0 9 0 10 1 2 1 187 1 65 0))
+
+  (meta lengths
+    "None of these five records has a valid shorter RDATA prefix. Exhaust every 16-bit RDLENGTH, every truncated input and every short output buffer.")
+
+  (fn record (params (src (slice u8))) unit
+    (uses (read src))
+    (bounds (stack 2048) (heap 0) (steps 1099511627776))
+
+    (body
+      (let size (len src))
+      (var buf (array u8 29))
+      (var rec DnsRecord)
+      (let dst (window buf 1 size))
+      (put buf 0 77)
+      (put buf (+ size 1) 88)
+      (for i 0 27
+        (body
+          (when (< i size)
+            (body
+              (assert (== (dns-read-record (window src 0 i) 0 (ref rec)) 0))))))
+
+      (assert (== (dns-read-record src 0 (ref rec)) size))
+      (assert (== rec.kind (at src 2)))
+      (when (== rec.kind 33)
+        (body
+          (assert (and (== rec.priority 10) (== rec.weight 258)))
+          (assert (== rec.port 443))))
+      (when (or (== rec.kind 33) (== rec.kind 5))
+        (body
+          (assert (== (field rec.target size) 3))
+          (assert (== (at (field rec.target labels) 1) 65))))
+      (for i 0 27
+        (body
+          (when (< i size)
+            (body
+              (assert (== (dns-write-record (window dst 0 i) (ref rec)) 0))
+              (assert (== (at dst i) 0))))))
+
+      (assert (== (dns-write-record dst (ref rec)) size))
+      (call equal dst src)
+      (assert (and (== (at buf 0) 77) (== (at buf (+ size 1)) 88)))
+      (for n 0 65536
+        (body
+          (put dst 9 (>> n 8))
+          (put dst 10 n)
+          (let used (dns-read-record dst 0 (ref rec)))
+          (assert (== used (select (== n (- size 11)) size (u64 0))))))
+
+      (return unit)))
+
+  (fn resources (params) unit
+    (bounds (stack 4096) (heap 0) (steps 8796093022208))
+
+    (body
+      (call record A)
+      (call record AAAA)
+      (call record TXT)
+      (call record CNAME)
+      (call record SRV)
+      (var buf (array u8 64))
+      (var r DnsRecord)
+      (call copy buf 0 Response)
+      (put buf 31 5)
+      (put buf 39 2)
+      (put buf 40 192)
+      (put buf 41 12)
+      (assert (== (dns-read-record buf 28 (ref r)) 14))
+      (assert (== (field r.target size) 12))
+      (var out (array u8 34))
+      (assert (== (dns-write-record out (ref r)) 34))
+      (call equal (window out 22 12) (window Response 12 12))
+      (put buf 39 1)
+      (assert (== (dns-read-record buf 28 (ref r)) 0))
+      (put buf 39 3)
+      (assert (== (dns-read-record buf 28 (ref r)) 0))
+      (put buf 31 33)
+      (put buf 39 8)
+      (put buf 46 192)
+      (put buf 47 12)
+      (assert (== (dns-read-record buf 28 (ref r)) 0))
+      (put buf 39 7)
+      (put buf 46 0)
+      (assert (== (dns-read-record buf 28 (ref r)) 19))
+      (put buf 31 2)
+      (assert (== (dns-read-record buf 28 (ref r)) 0))
+      (put buf 31 16)
+      (put buf 39 4)
+      (put buf 40 1)
+      (put buf 42 1)
+      (assert (== (dns-read-record buf 28 (ref r)) 16))
+      (put buf 42 2)
+      (assert (== (dns-write-record out (ref r)) 0))
+      (assert (== (dns-read-record buf 28 (ref r)) 0))
+      (put buf 40 0)
+      (put buf 39 1)
+      (assert (== (dns-read-record buf 28 (ref r)) 13))
+      (put buf 33 2)
+      (assert (== (dns-read-record buf 28 (ref r)) 0))
+      (return unit)))
+
+  (fn wide (params) unit
+    (bounds (stack 133120) (heap 0) (steps 268435456))
+
+    (body
+      (var buf (array u8 65536))
+      (var out (array u8 65535))
+      (var r DnsRecord)
+      (var name DnsName)
+      (let wire (window buf 0 65535))
+      (put buf 2 16)
+      (put buf 4 1)
+      (put buf 9 255)
+      (put buf 10 244)
+      (assert (== (dns-read-record buf 0 (ref r)) 0))
+      (assert (== (dns-read-record wire 0 (ref r)) 65535))
+      (assert (== (len r.data) 65524))
+      (assert (== (dns-write-record out (ref r)) 65535))
+      (assert (and (== (at out 9) 255) (== (at out 10) 244)))
+      (set! r.data (window buf 11 65525))
+      (assert (== (dns-write-record out (ref r)) 0))
+      (put buf 65533 255)
+      (put buf 65534 255)
+      (assert (== (dns-read-name wire 65533 (ref name)) 2))
+      (assert (== (dns-read-record wire 0xffffffffffffffff (ref r)) 0))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 135168) (heap 0) (steps 17592186044416))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call names)
+      (call pairs)
+      (call limits)
+      (call transaction)
+      (call resources)
+      (call wide)
+      (return 0))))
