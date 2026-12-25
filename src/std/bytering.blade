@@ -1,0 +1,186 @@
+(module ByteRings
+  (export ByteRing ring-init ring-push-byte ring-peek ring-pop-byte ring-skip ring-clear
+    ring-write ring-read)
+  (import)
+
+  (meta storage
+    "Initialize with 1 to 65535 bytes or trap. Keep the buffer live and exclusive to this ring. Read and write slices must be disjoint from it. Removing bytes does not erase the storage.")
+
+  (meta fifo
+    "Push returns 1 on success or 0 when full. Pop and zero-based peek return 256 for a missing byte. Write and read transfer the largest prefix that fits. They never overwrite queued data or the unread suffix of the destination. Write, read, skip and clear return the number of bytes transferred or discarded.")
+
+  (struct ByteRing (layout 32 8)
+    (inv
+      (<= self.size (len self.buf))
+      (< self.head (len self.buf))
+      (<= (len self.buf) 65535))
+    (buf (mut-slice u8) 0)
+    (head u64 16)
+    (size u64 24))
+
+  (fn ring-init (params (buf (mut-slice u8))) ByteRing
+    (uses (read buf))
+    (bounds (stack 64) (steps 16))
+    (spec
+      (ensures (== result (ByteRing buf 0 0))))
+
+    (body
+      (assert (> (len buf) 0))
+      (assert (<= (len buf) 65535))
+      (return (ByteRing buf 0 0))))
+
+  (fn position (params (r (ref ByteRing)) (offset u64)) u64
+    (uses (read r))
+    (bounds (stack 32) (steps 19))
+
+    (body
+      (let pos (+ r.head offset))
+      (when (>= pos (len r.buf))
+        (body
+          (return (- pos (len r.buf)))))
+      (return pos)))
+
+  (fn portion (params (requested u64) (available u64)) u16
+    (bounds (stack 32) (steps 9))
+
+    (body
+      (return (u16 (select (< requested available) requested available)))))
+
+  (fn reserve (params (r (ref ByteRing)) (requested u64)) u16
+    (uses (write r))
+    (bounds (stack 80) (steps 32))
+
+    (body
+      (let n (portion requested (- (len r.buf) r.size)))
+      (assert (<= n (- (len r.buf) r.size)))
+      (set! r.size (+ r.size n))
+      (return n)))
+
+  (fn ring-push-byte (params (r (ref ByteRing)) (x u8)) u64
+    (uses (write r))
+    (bounds (stack 136) (steps 72))
+    (spec
+      (ensures (<= result 1) (== result (u64 (< (old r.size) (len r.buf))))))
+
+    (body
+      (let tail (position r r.size))
+      (when (== (reserve r 1) 0)
+        (body
+          (return 0)))
+      (put r.buf tail x)
+      (return 1)))
+
+  (fn byte-at (params (r (ref ByteRing)) (offset u64)) u8
+    (uses (read r))
+    (bounds (stack 88) (steps 26))
+
+    (body
+      (return (at r.buf (position r offset)))))
+
+  (fn ring-peek (params (r (ref ByteRing)) (offset u64)) u64
+    (uses (read r))
+    (bounds (stack 136) (steps 38))
+    (spec
+      (ensures (<= result 256)))
+
+    (body
+      (when (>= offset r.size)
+        (body
+          (return 256)))
+      (return (byte-at r offset))))
+
+  (fn advance (params (r (ref ByteRing)) (n u64)) unit
+    (uses (write r))
+    (bounds (stack 88) (steps 48))
+
+    (body
+      (let start (position r n))
+      (assert (< start (len r.buf)))
+      (set! r.head start)
+      (let rest (- r.size n))
+      (assert (<= rest (len r.buf)))
+      (set! r.size rest)
+      (return unit)))
+
+  (fn ring-skip (params (r (ref ByteRing)) (count u64)) u64
+    (uses (write r))
+    (bounds (stack 144) (steps 69))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let n (portion count r.size))
+      (call advance r n)
+      (return n)))
+
+  (fn ring-clear (params (r (ref ByteRing))) u64
+    (uses (write r))
+    (bounds (stack 32) (steps 13))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let n r.size)
+      (set! r.size 0)
+      (set! r.head 0)
+      (return (u16 n))))
+
+  (fn ring-pop-byte (params (r (ref ByteRing))) u64
+    (uses (write r))
+    (bounds (stack 184) (steps 103))
+    (spec
+      (ensures (<= result 256)))
+
+    (body
+      (let b (ring-peek r 0))
+      (when (!= b 256)
+        (body
+          (call advance r 1)))
+      (return b)))
+
+  (fn copy (params (dst (mut-slice u8)) (to u64) (src (slice u8)) (from u64) (n u64))
+    unit
+    (uses (read src) (write dst))
+    (bounds (stack 40) (steps 3014618))
+
+    (body
+      (for i 0 65535
+        (body
+          (when (== i n)
+            (body
+              (return unit)))
+          (put dst to (at src from))
+          (set! from (+ from 1))
+          (set! to (+ to 1))
+          (when (== from (len src))
+            (body
+              (set! from 0)))
+          (when (== to (len dst))
+            (body
+              (set! to 0)))))
+
+      (return unit)))
+
+  (fn ring-write (params (r (ref ByteRing)) (src (slice u8))) u64
+    (uses (read src) (write r))
+    (bounds (stack 144) (steps 3014690))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let tail (position r r.size))
+      (let n (reserve r (len src)))
+      (call copy r.buf tail src 0 n)
+      (return n)))
+
+  (fn ring-read (params (r (ref ByteRing)) (dst (mut-slice u8))) u64
+    (uses (write r dst))
+    (bounds (stack 144) (steps 3014695))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let n (portion (len dst) r.size))
+      (call copy dst 0 r.buf r.head n)
+      (call advance r n)
+      (return n))))
