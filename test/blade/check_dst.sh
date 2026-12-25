@@ -45,4 +45,8 @@ for seed in '' -1 18446744073709551616; do
     "$exe" replay "$seed" >/dev/null || status=$?
     [ "$status" = 2 ]
 done
-printf 'replay_deterministic=1 replayed=16384 replay_controls=3\n'
+if [ "${2:-}" = --keep ]; then
+    # The benchmark and replay CLI use these exact checked images.
+    cp "$d/dst-dev" "$d/dst-release" "$bin/"
+fi
+printf 'replay_deterministic=1 replayed=16384 findings_minimized=486 seed=32 turns=38 shrunk=8 replay_controls=3\n'

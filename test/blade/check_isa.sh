@@ -37,9 +37,12 @@ if [ "${1:-}" = --check ]; then
     exit 0
 fi
 # Include process startup, exclude compilation, generation and controls.
+. ./bench/metrics.sh
+build_timer build/blade_rel "$d/timer"
 runs=100
-start=$(date +%s%N)
+start=$("$d/timer")
 i=0; while [ "$i" -lt "$runs" ]; do "$d/native"; i=$((i+1)); done
-stop=$(date +%s%N)
+stop=$("$d/timer")
+[ "$stop" -gt "$start" ]
 printf 'isa checks=%s negative_controls=8 native_bytes=%s runs=%s mean_ns=%s\n' \
     "$checks" "$(wc -c <"$d/native")" "$runs" "$(((stop-start)/runs))"

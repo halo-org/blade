@@ -263,9 +263,13 @@ for policy in '' '(meta stack-fuel 1)' ''; do
     same "$work/plain" "$out"
 done
 
-# Wall times include process launch and the external date timer.
+# Wall times include process launch and the native monotonic timer.
 # Report uncached too: these tiny proofs may cost less than cache I/O.
 # Creation/deletion of fixture inputs and all validations are outside the timer.
+if [ "$rounds" -gt 1 ]; then
+    . ./bench/metrics.sh
+    build_timer "$blade" "$work/timer"
+fi
 mkdir "$work/bench"
 set -- "$work/bench/M0.blade"
 i=1
@@ -285,11 +289,12 @@ time_build() {
     phase=$1 misses=$2 hits=$3 result=$4
     shift 4
     if [ "$phase" != plain ]; then set -- --cache "$@"; fi
-    if [ "$rounds" -gt 1 ]; then start=$(date +%s%N); fi
+    if [ "$rounds" -gt 1 ]; then start=$("$work/timer"); fi
     "$blade" --mode=release "$@" -o "$out" 2>"$log"
     if [ "$rounds" -gt 1 ]; then
-        end=$(date +%s%N)
-        echo $(((end-start)/1000)) >>"$work/$phase.us"
+        end=$("$work/timer")
+        [ "$end" -gt "$start" ]
+        echo $((end-start)) >>"$work/$phase.ns"
     fi
     counts "$misses" "$hits"
     case $phase in
@@ -315,9 +320,17 @@ while [ "$r" -lt "$rounds" ]; do
 done
 printf 'cache_checks=%d cache_controls=%d\n' "$checks" "$controls"
 if [ "$rounds" -eq 1 ]; then exit 0; fi
-median() { sort -n "$work/$1.us" | sed -n '11p'; }
-awk -v plain="$(median plain)" -v cold="$(median cold)" -v hot="$(median hot)" -v edit="$(median edited)" -v api="$(median interface)" '
-    BEGIN {
-        printf "48 modules, median of 21: uncached %.3f ms, cold %.3f ms, hot %.3f ms, one body edit %.3f ms, one interface edit %.3f ms (%.3fx cold/hot)\n", \
-            plain/1000, cold/1000, hot/1000, edit/1000, api/1000, cold/hot
-    }'
+median_us() {
+    set -- $(cat "$work/$1.ns")
+    [ "$#" = "$rounds" ] || exit 1
+    ns=$(median_ns "$@")
+    printf '%d\n' "$((ns / 1000))"
+}
+plain=$(median_us plain)
+cold=$(median_us cold)
+hot=$(median_us hot)
+edit=$(median_us edited)
+api=$(median_us interface)
+printf '48 modules, median of %d: uncached %s ms, cold %s ms, hot %s ms, one body edit %s ms, one interface edit %s ms (%sx cold/hot)\n' \
+    "$rounds" "$(decimal3 "$plain")" "$(decimal3 "$cold")" "$(decimal3 "$hot")" \
+    "$(decimal3 "$edit")" "$(decimal3 "$api")" "$(ratio3 "$cold" "$hot")"
