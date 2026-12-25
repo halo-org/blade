@@ -7215,13 +7215,44 @@
       (return (ProofSpan (field x lo) (field x hi) ty (field x root)))))
 
   (meta affine-alias
-    "A nonzero root is an immutable parameter plus a constant translation. Two translations of one root have a constant difference; compare their lower endpoints. Drop the root on joins, narrowing casts or nonlinear operations.")
+    "An untagged nonzero root denotes an affine alias. Two translations of one root have a constant difference. The high bits above the 18-bit node index distinguish a verified upper bound from equality. Never cancel two such bounds as affine aliases.")
 
-  (fn correlated (params (x ProofSpan) (y ProofSpan)) bool
+  (const UpperRoot u64 0x40000)
+
+  (const StrictRoot u64 0x80000)
+
+  (fn affine-root (params (x ProofSpan)) u64
     (bounds (stack 24) (steps 32))
 
     (body
-      (return (and (!= (field x root) 0) (== (field x root) (field y root))))))
+      (when (< (field x root) UpperRoot)
+        (body
+          (return (field x root))))
+      (return 0)))
+
+  (fn correlated (params (x ProofSpan) (y ProofSpan)) bool
+    (bounds (stack 48) (steps 128))
+
+    (body
+      (return (and (!= (affine-root x) 0) (== (field x root) (field y root))))))
+
+  (fn parameter-root (params (c (ref Driver)) (x ProofSpan)) u64
+    (uses (read c))
+    (bounds (stack 120) (steps 512))
+
+    (body
+      (let root (affine-root x))
+      (let d (field c subject))
+      (when (and (> root d) (< root (next c (+ d 2))))
+        (body
+          (let param (at (field c values) root))
+          (when (and (== (field param root) root) (== (field param lo) (field x lo)))
+            (body
+              (return root)))))
+      (return 0)))
+
+  (meta upper-projection
+    "For a verified x <= y or x < y, shift both operands by y.hi - y. The right operand is then y.hi. The left cannot exceed y.hi minus the guaranteed gap. Use only that gap, not a possibly tighter unrelated interval bound. Replay the resulting comparison as usual.")
 
   (fn projection
     (params
@@ -7233,7 +7264,7 @@
       (x ProofSpan)
       (y ProofSpan)) unit
     (uses linux (write c))
-    (bounds (stack 1888) (steps 562949953421312))
+    (bounds (stack 1912) (steps 562949953421312))
 
     (body
       (when (or (== (field x ty) 0) (== (field y ty) 0))
@@ -7242,14 +7273,27 @@
       (let code (field c proof-code))
       (put code 1 (Inst 23 0 0 0 0))
       (var xx u64 (field x hi))
+      (var b u64 (field y lo))
       (var yy u64 (field y hi))
+      (when
+        (and (and (>= xx b) (>= (field x root) UpperRoot)) (or (== op 15) (== op 16)))
+        (body
+          (let root (parameter-root c y))
+          (when (and (!= root 0) (== (& (field x root) 0x3ffff) root))
+            (body
+              (let gap (u64 (>= (field x root) StrictRoot)))
+              (when (< yy gap)
+                (body
+                  (call proof-error c id goal)))
+              (set! b yy)
+              (set! xx (- yy gap))))))
       (when (and (or (>= op 13) (== op 4)) (correlated x y))
         (body
           (set! xx (field x lo))
           (set! yy (field y lo))))
       (put code 2 (Inst 2 5 0 (u32 (field x lo)) (u32 (>> (field x lo) 32))))
       (put code 3 (Inst 2 5 0 (u32 xx) (u32 (>> xx 32))))
-      (put code 4 (Inst 2 5 0 (u32 (field y lo)) (u32 (>> (field y lo) 32))))
+      (put code 4 (Inst 2 5 0 (u32 b) (u32 (>> b 32))))
       (put code 5 (Inst 2 5 0 (u32 yy) (u32 (>> yy 32))))
       (put code 6 (Inst (u8 goal) (u8 ty) (u16 op) 2 4))
       (call discharge c id 7 1)
@@ -7333,7 +7377,7 @@
   (fn span-math (params (c (ref Driver)) (id u64) (op u64) (x ProofSpan) (y ProofSpan))
     ProofSpan
     (uses linux (write c))
-    (bounds (stack 2600) (steps 1125899906842624))
+    (bounds (stack 2624) (steps 1125899906842624))
 
     (body
       (var ty u64 (field x ty))
@@ -7387,12 +7431,12 @@
       (var root u64 0)
       (when (singleton y)
         (body
-          (set! root (field x root))))
+          (set! root (affine-root x))))
       (when (== op 3)
         (body
           (when (singleton x)
             (body
-              (set! root (field y root))))
+              (set! root (affine-root y))))
           (return (ProofSpan (+ a b) (+ aa bb) ty root))))
       (when (== op 4)
         (body
@@ -7470,7 +7514,7 @@
 
   (fn index-proof (params (c (ref Driver)) (id u64) (x ProofSpan) (i ProofSpan)) unit
     (uses linux (write c))
-    (bounds (stack 1960) (steps 1125899906842624))
+    (bounds (stack 1984) (steps 1125899906842624))
 
     (body
       (when (and (field c strict-vc) (index-assumed c x i))
@@ -7491,7 +7535,7 @@
 
   (fn span-value (params (c (ref Driver)) (id u64) (specifying bool)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 3456) (steps 2251799813685248))
+    (bounds (stack 3480) (steps 2251799813685248))
 
     (body
       (let k (kind c id))
@@ -7703,7 +7747,7 @@
 
   (fn evaluate-term (params (c (ref Driver)) (id u64) (post bool)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 3584) (steps 4503599627370496))
+    (bounds (stack 3608) (steps 4503599627370496))
 
     (body
       (let vals (field c values))
@@ -7747,7 +7791,7 @@
 
   (fn prove-list (params (c (ref Driver)) (list u64) (goal u64) (strict bool)) unit
     (uses linux (write c))
-    (bounds (stack 3784) (steps 9007199254740992))
+    (bounds (stack 3808) (steps 9007199254740992))
 
     (body
       (var i u64 (+ list 1))
@@ -7777,9 +7821,21 @@
 
       (return unit)))
 
+  (fn reverse-relation (params (op u64)) u64
+    (bounds (stack 24) (steps 32))
+
+    (body
+      (when (>= op 17)
+        (body
+          (return (- op 2))))
+      (when (>= op 15)
+        (body
+          (return (+ op 2))))
+      (return op)))
+
   (fn refine-pre (params (c (ref Driver)) (pre u64)) unit
     (uses linux (write c))
-    (bounds (stack 3928) (steps 18014398509481984))
+    (bounds (stack 3952) (steps 18014398509481984))
 
     (body
       (var i u64 (+ pre 1))
@@ -7803,13 +7859,7 @@
                 (body
                   (set! x y)
                   (set! y (+ i 1))
-                  (when (>= op 15)
-                    (body
-                      (if (>= op 17)
-                        (body
-                          (set! op (- op 2)))
-                        (body
-                          (set! op (+ op 2))))))))
+                  (set! op (reverse-relation op))))
               (when (== (kind c x) 37)
                 (body
                   (set! x (+ x 1))))
@@ -7883,20 +7933,149 @@
           (call die c (+ d 1) 34)))
       (return unit)))
 
+  (meta post-bounds
+    "Read only unsigned literals, actual parameters or their lengths from the call frame. In particular result is a reserved postcondition variable, not a formal or a caller local.")
+
+  (fn post-operand (params (c (ref Driver)) (id u64)) ProofSpan
+    (uses (read c))
+    (bounds (stack 528) (steps 8589934592))
+
+    (body
+      (when (== (kind c id) TokInteger)
+        (body
+          (return (point-span (number c id) 11))))
+      (let length (== (kind c id) 37))
+      (let name (+ id (u64 length)))
+      (when (and (== (kind c name) TokName) (not (equal (word c name) "result")))
+        (body
+          (let p (bound-local c name))
+          (when (!= p 0)
+            (body
+              (let v (at (field c values) p))
+              (when (and length (== (field v ty) 12))
+                (body
+                  (return (as-type v 5))))
+              (when (and (not length) (and (>= (field v ty) 2) (<= (field v ty) 5)))
+                (body
+                  (return v)))))))
+      (return (unknown-span))))
+
+  (fn intersect-result
+    (params (c (ref Driver)) (id u64) (op u64) (value ProofSpan) (v ProofSpan))
+    ProofSpan
+    (uses linux (read c))
+    (bounds (stack 304) (steps 2251799813685248))
+
+    (body
+      (when (== (field v ty) 0)
+        (body
+          (return value)))
+      (var x ProofSpan value)
+      (when (or (== op 13) (>= op 17))
+        (body
+          (let gap (u64 (== op 17)))
+          (when (> (field v lo) (- 0xffffffffffffffff gap))
+            (body
+              (call proof-error c id 35)))
+          (let lo (+ (field v lo) gap))
+          (when (> lo (field x lo))
+            (body
+              (set! (field x lo) lo)))))
+      (let upper (or (== op 13) (or (== op 15) (== op 16))))
+      (when upper
+        (body
+          (let gap (u64 (== op 15)))
+          (when (< (field v hi) gap)
+            (body
+              (call proof-error c id 35)))
+          (let hi (- (field v hi) gap))
+          (when (< hi (field x hi))
+            (body
+              (set! (field x hi) hi)))))
+      (when (> (field x lo) (field x hi))
+        (body
+          (call proof-error c id 35)))
+      (when
+        (and
+          (== op 13)
+          (and (== (field x lo) (field v lo)) (== (field x hi) (field v hi))))
+        (body
+          (set! (field x root) (field v root))
+          (return x)))
+      (when
+        (and
+          (!= (affine-root x) 0)
+          (or (!= (field x lo) (field value lo)) (!= (field x hi) (field value hi))))
+        (body
+          (set! (field x root) 0)))
+      (when (and upper (== (affine-root x) 0))
+        (body
+          (let root (parameter-root c v))
+          (when (!= root 0)
+            (body
+              (if (== op 15)
+                (body
+                  (set! (field x root) (| root StrictRoot)))
+                (body
+                  (when (< (field x root) StrictRoot)
+                    (body
+                      (set! (field x root) (| root UpperRoot))))))))))
+      (return x)))
+
+  (fn result-name (params (c (ref Driver)) (id u64)) bool
+    (uses (read c))
+    (bounds (stack 120) (steps 8589934592))
+
+    (body
+      (return (and (== (kind c id) TokName) (equal (word c id) "result")))))
+
+  (fn refine-result (params (c (ref Driver)) (post u64) (value ProofSpan)) ProofSpan
+    (uses linux (read c))
+    (bounds (stack 800) (steps 4503599627370496))
+
+    (body
+      (var x ProofSpan value)
+      (var i u64 (+ post 1))
+      (while (< i (next c post))
+        (decreases (- (next c post) i))
+        (body
+          (let op (opcode (u32 (kind c i))))
+          (when (and (>= op 13) (<= op 18))
+            (body
+              (let a (+ i 1))
+              (let b (next c a))
+              (if (result-name c a)
+                (body
+                  (set! x (intersect-result c i op x (post-operand c b))))
+                (body
+                  (when (result-name c b)
+                    (body
+                      (set! x
+                        (intersect-result c i
+                          (reverse-relation op) x
+                          (post-operand c a)))))))))
+          (set! i (next-conjunct c i))))
+
+      (return x)))
+
   (meta specialization
-    "Substitute already evaluated actuals, never caller locals, into requires. A single return without nested calls can be specialized once; no recursive inlining or reliance on assumed postconditions.")
+    "Substitute already evaluated actuals, never caller locals, into requires and verified result bounds. A single return without nested calls can also be specialized once.")
 
   (fn check-call (params (c (ref Driver)) (id u64) (end u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4120) (steps 18014398509481984))
+    (bounds (stack 4232) (steps 18014398509481984))
 
     (body
+      (when (!= (primitive (word c id)) 0)
+        (body
+          (return (span-value c id false))))
       (let d (find-decl c id))
       (when (or (== d 0) (!= (kind c d) TokFn))
         (body
           (return (unknown-span))))
       (let spec-id (contract-at c d))
-      (let strict (strict-spec c d))
+      (let state (at (field c pc) d))
+      (let strict (!= state 0))
       (let block-id (last-child c d))
       (let r (+ block-id 1))
       (var inline bool
@@ -7928,13 +8107,16 @@
               (set! (field c strict-vc) strict)
               (set! value (as-type (evaluate-term c (+ r 1) false) ty))
               (set! (field c strict-vc) was)))
+          (when (and (> state 1) (and (>= ty 2) (<= ty 5)))
+            (body
+              (set! value (refine-result c (last-child c spec-id) value))))
           (set! (field c top) saved)
           (set! (field c base) base)))
       (return value)))
 
   (fn inspect-expr (params (c (ref Driver)) (id u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4368) (steps 36028797018963968))
+    (bounds (stack 4480) (steps 36028797018963968))
 
     (body
       (let vals (field c values))
@@ -7963,7 +8145,7 @@
 
   (fn check-return (params (c (ref Driver)) (x ProofSpan)) unit
     (uses linux (write c))
-    (bounds (stack 3888) (steps 18014398509481984))
+    (bounds (stack 3912) (steps 18014398509481984))
 
     (body
       (let d (field c subject))
@@ -8000,7 +8182,7 @@
   (fn scan-block (params (c (ref Driver)) (block-id u64)) bool
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 374464) (steps 288230376151711744))
+    (bounds (stack 374576) (steps 288230376151711744))
 
     (body
       (let saved (field c top))
@@ -8188,44 +8370,99 @@
       (set! (field c top) saved)
       (return returned)))
 
-  (fn preflight (params (c (ref Driver))) unit
-    (uses linux (write c))
-    (bounds (stack 374592) (steps 576460752303423488))
+  (meta checked-contracts
+    "Preflight uses pc at function declarations separately from canonical names. Zero means ground-only, one means strict but unproved. Publish a round number only after all explicit and implicit returns pass. Waiting for earlier rounds keeps per-module replay order independent of file order. Check cycles without circular assumptions.")
+
+  (fn ready-posts (params (c (ref Driver)) (d u64) (round u64)) bool
+    (uses (read c))
+    (bounds (stack 304) (steps 2251799813685248))
 
     (body
+      (for i (last-child c d) (next c d)
+        (body
+          (when
+            (and
+              (== (kind c i) TokHead)
+              (!= (& (at (field c pc) (at (field c symbol) i)) 2) 0))
+            (body
+              (let target (find-decl c i))
+              (when (and (!= target 0) (== (kind c target) TokFn))
+                (body
+                  (let state (at (field c pc) target))
+                  (when (or (== state 1) (== state round))
+                    (body
+                      (return false)))))))))
+
+      (return true)))
+
+  (fn check-body (params (c (ref Driver)) (d u64)) unit
+    (uses linux (write c))
+    (bounds (stack 374648) (steps 432345564227567616))
+
+    (body
+      (set! (field c subject) d)
+      (set! (field c top) 0)
+      (set! (field c base) 0)
+      (set! (field c strict-vc) (!= (at (field c pc) d) 0))
+      (call bind-params c d 0 0)
+      (set! (field c parameters) (field c top))
+      (let spec-id (contract-at c d))
+      (when (has-pre c spec-id)
+        (body
+          (if (field c strict-vc)
+            (body
+              (call refine-pre c (+ spec-id 1)))
+            (body
+              (call prove-list c (+ spec-id 1) 34 false)))))
+      (when (not (scan-block c (last-child c d)))
+        (body
+          (call check-return c (point-span 0 5))))
+      (return unit)))
+
+  (fn preflight (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 374792) (steps 576460752303423488))
+
+    (body
+      (let pc (field c pc))
       (for j 0 (field c globals)
         (body
           (let d (u64 (at (field c decl) j)))
           (let key (at (field c symbol) (+ d 1)))
           (when (== (kind c d) TokFn)
             (body
-              (put (field c pc) key (| 2 (at (field c pc) key)))))
+              (put pc d (u64 (strict-spec c d)))
+              (put pc key (| 2 (at pc key)))))
           (when (== (kind c d) 24)
             (body
-              (put (field c pc) key (| 1 (at (field c pc) key)))))))
+              (put pc key (| 1 (at pc key)))))))
+
+      (var progress bool true)
+      (var round u64 2)
+      (while progress
+        (decreases (- (+ (field c globals) 3) round))
+        (body
+          (set! progress false)
+          (for j 0 (field c globals)
+            (body
+              (let d (u64 (at (field c decl) j)))
+              (when
+                (and
+                  (and (== (kind c d) TokFn) (== (at pc d) 1))
+                  (ready-posts c d round))
+                (body
+                  (call check-body c d)
+                  (put pc d round)
+                  (set! progress true)))))
+
+          (set! round (+ round 1))))
 
       (for j 0 (field c globals)
         (body
           (let d (u64 (at (field c decl) j)))
-          (when (== (kind c d) TokFn)
+          (when (and (== (kind c d) TokFn) (<= (at pc d) 1))
             (body
-              (set! (field c subject) d)
-              (set! (field c top) 0)
-              (set! (field c base) 0)
-              (set! (field c strict-vc) (strict-spec c d))
-              (call bind-params c d 0 0)
-              (set! (field c parameters) (field c top))
-              (let spec-id (contract-at c d))
-              (when (has-pre c spec-id)
-                (body
-                  (if (field c strict-vc)
-                    (body
-                      (call refine-pre c (+ spec-id 1)))
-                    (body
-                      (call prove-list c (+ spec-id 1) 34 false)))))
-              (when (not (scan-block c (last-child c d)))
-                (body
-                  (call check-return c (point-span 0 5))))))))
+              (call check-body c d)))))
 
       (set! (field c subject) 0)
       (set! (field c top) 0)
@@ -8391,7 +8628,7 @@
 
   (fn assemble (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 374728) (steps 1152921504606846976))
+    (bounds (stack 374928) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
@@ -8481,7 +8718,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 376056) (heap 62840832) (steps 1292533093055367506))
+    (bounds (stack 376256) (heap 62840832) (steps 1292533093055367506))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))

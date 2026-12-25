@@ -113,9 +113,19 @@ guarded index it checks the emitted comparison and trap path before assuming
 that the index is in range on fall-through. A failing guard exits with status
 255. Checking the guard does not prove that it will never fire.
 
-For example, [the multi-module fixtures](../test/multimodule/) exercise
-an unsigned successor function and an indexed read. The tests include
-invalid callers as well as a compiler with altered proof certificates.
+After checking the actual arguments against a callee's preconditions,
+Direct can use its verified postconditions even across modules. For example,
+[the facade](../test/multimodule/facade.blade) indexes a slice using the
+[helper](../test/multimodule/bounds.blade) that guarantees
+`(< result (len s))`. The guarantee applies to that slice, not to any slice
+with the same interval of possible lengths.
+
+Direct publishes result bounds only for strict contracts after checking all
+returns, including fall-through. It intersects unsigned result comparisons
+against literals, parameters or their lengths, including comparisons joined
+by `and`. It can keep one symbolic upper bound against an unshifted parameter
+or its length. Ground-only checks, opaque predicates and circular dependencies
+do not supply postconditions.
 
 Two optional flags precede the input files:
 

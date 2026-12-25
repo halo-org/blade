@@ -44,6 +44,9 @@ for file in src/*.blade; do
 done
 "$boot/blade1" --mode=dev "$@" -o "$tmp/tampered"
 
+# Keep sidecars out of the fixture directory. List the facade first, then
+# replay with both libraries before it in the input order.
+cp "$cases/facade.blade" "$cases/bounds.blade" "$cases/checked.blade" "$tmp"
 for mode in dev release; do
     case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
     lib=$cases/checked.blade
@@ -61,6 +64,25 @@ for mode in dev release; do
     checks=$((checks + 1))
     flips=$((flips + 256))
     controls=$((controls + 2))
+    set -- "$tmp/facade.blade" "$tmp/bounds.blade" "$tmp/checked.blade"
+    "$compiler" --mode="$mode" --cache "$@" -o "$tmp/cold" 2>"$tmp/log"
+    "$compiler" --mode="$mode" --cache "$2" "$3" "$1" -o "$tmp/warm" 2>"$tmp/log"
+    [ "$(grep -c '^cache hit: ' "$tmp/log")" -eq 3 ]
+    for image in cold warm; do
+        status=0
+        "$tmp/$image" || status=$?
+        [ "$status" -eq 42 ]
+        checks=$((checks + 1))
+    done
+    for fixture in bad-return fallthrough circular-post opaque-post vacuous-post                    different-slice loose-index shifted-index distinct-results; do
+        case $fixture in
+            bad-return|fallthrough|circular-post) reason=ensures ;;
+            distinct-results) reason=arithmetic ;;
+            opaque-post|vacuous-post|different-slice) reason=requires ;;
+            loose-index|shifted-index) reason='slice index' ;;
+        esac
+        reject "$reason" "$compiler" --mode="$mode" "$cases/$fixture.blade" "$lib" "$cases/bounds.blade"
+    done
     for fixture in requires unknown preindex ensures index write divisor overflow shift range init step rank; do
         case $fixture in
             requires|unknown|preindex) reason=requires ;;
