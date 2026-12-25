@@ -1,0 +1,506 @@
+(module Dst
+  (export Choice Event Replica Machine generate run shrink minimal Action Channel
+    linear)
+  (import)
+  (meta replay
+    "Each turn resolves its actor, time advance, fault mask and input before execution. A subsequence therefore needs no RNG state.")
+  (const Turns u64 64)
+  (const Invalid u64 65)
+  (const Writer u64 0)
+  (const SyncA u64 1)
+  (const Reboot u64 4)
+  (const IoError u64 1)
+  (const Drop u64 2)
+  (const Oom u64 4)
+  (const Idle u64 0)
+  (const Append u64 1)
+  (const Start u64 2)
+  (const Synced u64 3)
+  (const Recover u64 4)
+  (const Failed u64 9)
+  (const Backoff u64 10)
+  (const Dropped u64 11)
+  (const NoMemory u64 12)
+  (struct Choice (layout 32 8)
+    (actor u64 0)
+    (ticks u64 8)
+    (faults u64 16)
+    (value u64 24))
+  (struct Event (layout 48 8)
+    (now u64 0)
+    (outcome u64 8)
+    (end u64 16)
+    (durable u64 24)
+    (ack u64 32)
+    (last u64 40))
+  (struct Replica (layout 32 8)
+    (durable u64 0)
+    (reported u64 8)
+    (cutoff u64 16)
+    (retry u64 24))
+  (meta storage
+    "Caller supplies disjoint scratch: three replicas, four 64-word logs (proposal then replicas A/B/C), and one event per choice. Only the current prefix of each log is live.")
+  (struct Machine (layout 48 8)
+    (disks (mut-slice Replica) 0)
+    (logs (mut-slice u64) 16)
+    (events (mut-slice Event) 32))
+  (fn mix (params (state u64)) u64
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 128))
+    (body
+      (let a (* (^ state (>> state 30)) 0xbf58476d1ce4e5b9))
+      (let b (* (^ a (>> a 27)) 0x94d049bb133111eb))
+      (return (^ b (>> b 31)))))
+  (fn generate (params (seed u64) (schedule (mut-slice Choice))) bool
+    (uses (write schedule))
+    (bounds (stack 1024) (heap 0) (steps 65536))
+    (spec
+      (requires true)
+      (ensures (== result (== (len schedule) Turns))))
+    (body
+      (when (!= (len schedule) Turns)
+        (body
+          (return false)))
+      (var state u64 seed)
+      (for i 0 Turns
+        (body
+          (set! state (+ state 0x9e3779b97f4a7c15))
+          (let x (mix state))
+          (let r (& x 15))
+          (var actor u64 Writer)
+          (when (>= r 5)
+            (body
+              (set! actor Reboot)))
+          (when (>= r 7)
+            (body
+              (set! actor (+ SyncA (/ (- r 7) 3)))))
+          (var faults u64 0)
+          (when (== (& (>> x 6) 7) 0)
+            (body
+              (set! faults (| faults IoError))))
+          (when (== (& (>> x 9) 7) 0)
+            (body
+              (set! faults (| faults Drop))))
+          (when (== (& (>> x 12) 7) 0)
+            (body
+              (set! faults (| faults Oom))))
+          (put schedule i (Choice actor (+ 1 (& (>> x 4) 3)) faults (>> x 32)))))
+      (return true)))
+  (fn quorum (params (a u64) (b u64) (c u64)) u64
+    (uses)
+    (bounds (stack 128) (heap 0) (steps 128))
+    (body
+      (var low u64 a)
+      (var high u64 b)
+      (when (> a b)
+        (body
+          (set! low b)
+          (set! high a)))
+      (when (< c low)
+        (body
+          (return low)))
+      (when (> c high)
+        (body
+          (return high)))
+      (return c)))
+  (meta sync
+    "Each replica snapshots its own cutoff. Actor order determines completion order. The mutant reports the live tail on retry instead of the snapshot actually flushed.")
+  (fn sync-disk
+    (params (d (ref Replica)) (end u64) (now u64) (faults u64) (inject bool)) u64
+    (uses (write d))
+    (bounds (stack 256) (heap 0) (steps 512))
+    (body
+      (when (and (== (field d cutoff) 0) (< (field d durable) end))
+        (body
+          (set! (field d cutoff) end)
+          (return Start)))
+      (when (< now (field d retry))
+        (body
+          (return Backoff)))
+      (var reply u64 (field d durable))
+      (if (!= (field d cutoff) 0)
+        (body
+          (when (!= (& faults IoError) 0)
+            (body
+              (set! (field d retry) (+ now 2))
+              (return Failed)))
+          (set! (field d durable) (field d cutoff))
+          (set! reply (field d cutoff))
+          (when (and inject (!= (field d retry) 0))
+            (body
+              (set! reply end)))
+          (set! (field d cutoff) 0)
+          (set! (field d retry) 0))
+        (body
+          (when (>= (field d reported) reply)
+            (body
+              (return Idle)))))
+      (when (!= (& faults Drop) 0)
+        (body
+          (return Dropped)))
+      (set! (field d reported) reply)
+      (return Synced)))
+  (fn propose (params (logs (mut-slice u64)) (end u64) (c Choice)) u64
+    (uses (write logs))
+    (bounds (stack 256) (heap 0) (steps 512))
+    (body
+      (when (!= (& (field c faults) Drop) 0)
+        (body
+          (return Dropped)))
+      (when (!= (& (field c faults) Oom) 0)
+        (body
+          (return NoMemory)))
+      (when (!= (& (field c faults) IoError) 0)
+        (body
+          (return Failed)))
+      (for j 0 4
+        (body
+          (put logs (+ (* j Turns) end) (field c value))))
+      (return Append)))
+  (meta recovery
+    "Crash loses unflushed tails and pending completions. Check surviving prefixes before repairing laggards from A or B (at least one has the quorum prefix).")
+  (fn recover
+    (params (disks (mut-slice Replica)) (logs (mut-slice u64)) (end u64) (ack u64)) bool
+    (uses (write disks) (write logs))
+    (bounds (stack 512) (heap 0) (steps 65536))
+    (body
+      (var intact bool (<= ack end))
+      (var source u64 Turns)
+      (when (< (field (at disks 0) durable) end)
+        (body
+          (set! source (* 2 Turns))))
+      (for j 0 3
+        (body
+          (let base (* (+ j 1) Turns))
+          (if (>= (field (at disks j) durable) end)
+            (body
+              (for k 0 end
+                (body
+                  (when (!= (at logs (+ base k)) (at logs k))
+                    (body
+                      (set! intact false))))))
+            (body
+              (for k 0 end
+                (body
+                  (put logs (+ base k) (at logs (+ source k)))))))
+          (put disks j (Replica end end 0 0))))
+      (return intact)))
+  (meta finding
+    "run returns 0 for holds, 1..64 for the length of a lost-prefix trace (including the reboot), and 65 for invalid input or insufficient storage.")
+  (fn run (params (s (slice Choice)) (inject bool) (m (ref Machine))) u64
+    (uses (read s) (write m))
+    (bounds (stack 4096) (heap 0) (steps 8388608))
+    (spec
+      (requires (disjoint s m))
+      (ensures (or (== result Invalid) (<= result (len s)))))
+    (body
+      (let disks (field m disks))
+      (let logs (field m logs))
+      (let events (field m events))
+      (when (or (> (len s) Turns) (< (len events) (len s)))
+        (body
+          (return Invalid)))
+      (when (or (< (len disks) 3) (< (len logs) (* 4 Turns)))
+        (body
+          (return Invalid)))
+      (for i 0 (len s)
+        (body
+          (let c (at s i))
+          (when (or (> (field c actor) Reboot) (> (field c faults) 7))
+            (body
+              (return Invalid)))
+          (when (or (== (field c ticks) 0) (> (field c ticks) 4))
+            (body
+              (return Invalid)))
+          (when (> (field c value) 0xffffffff)
+            (body
+              (return Invalid)))))
+      (for j 0 3
+        (body
+          (put disks j (Replica 0 0 0 0))))
+      (var now u64 0)
+      (var end u64 0)
+      (var ack u64 0)
+      (var durable u64 0)
+      (for i 0 (len s)
+        (body
+          (let c (at s i))
+          (let actor (field c actor))
+          (set! now (+ now (field c ticks)))
+          (var intact bool true)
+          (var outcome u64 Idle)
+          (if (== actor Writer)
+            (body
+              (set! outcome (propose logs end c))
+              (when (== outcome Append)
+                (body
+                  (set! end (+ end 1)))))
+            (body
+              (if (== actor Reboot)
+                (body
+                  (set! outcome Recover)
+                  (set! end durable)
+                  (set! intact (recover disks logs end ack)))
+                (body
+                  (let d (ref (at disks (- actor SyncA))))
+                  (set! outcome (sync-disk d end now (field c faults) inject))
+                  (let a (at disks 0))
+                  (let b (at disks 1))
+                  (let z (at disks 2))
+                  (set! durable
+                    (quorum (field a durable) (field b durable) (field z durable)))
+                  (let reply
+                    (quorum (field a reported) (field b reported) (field z reported)))
+                  (when (> reply ack)
+                    (body
+                      (set! ack reply)))))))
+          (var last u64 0)
+          (when (> end 0)
+            (body
+              (set! last (at logs (- end 1)))))
+          (put events i (Event now outcome end durable ack last))
+          (when (not intact)
+            (body
+              (return (+ i 1))))))
+      (return 0)))
+  (fn witness (params (s (slice Choice)) (m (ref Machine))) bool
+    (uses (read s) (write m))
+    (bounds (stack 4608) (heap 0) (steps 18000000))
+    (body
+      (let n (run s true m))
+      (when (or (== n 0) (== n Invalid))
+        (body
+          (return false)))
+      (return (== (run s false m) 0))))
+  (fn cut (params (s (slice Choice)) (i u64) (n u64) (out (mut-slice Choice))) u64
+    (uses (read s) (write out))
+    (bounds (stack 512) (heap 0) (steps 16384))
+    (spec
+      (requires
+        (<= (+ i n) (len s))
+        (<= (len s) Turns)
+        (>= (len out) (len s))
+        (disjoint s out))
+      (ensures (== result (- (len s) n))))
+    (body
+      (for j 0 i
+        (body
+          (put out j (at s j))))
+      (for j (+ i n) (len s)
+        (body
+          (put out (- j n) (at s j))))
+      (return (- (len s) n))))
+  (fn replace
+    (params (s (mut-slice Choice)) (i u64) (candidate Choice) (m (ref Machine))) bool
+    (uses (write s) (write m))
+    (bounds (stack 5120) (heap 0) (steps 19000000))
+    (body
+      (let original (at s i))
+      (put s i candidate)
+      (when (witness s m)
+        (body
+          (return true)))
+      (put s i original)
+      (return false)))
+  (fn simplify (params (s (mut-slice Choice)) (m (ref Machine))) bool
+    (uses (write s) (write m))
+    (bounds (stack 6144) (heap 0) (steps 7000000000))
+    (body
+      (var changed bool false)
+      (for i 0 (len s)
+        (body
+          (for shift 0 3
+            (body
+              (let bit (<< 1 shift))
+              (var c Choice (at s i))
+              (when (!= (& (field c faults) bit) 0)
+                (body
+                  (set! (field c faults) (^ (field c faults) bit))
+                  (when (replace s i c m)
+                    (body
+                      (set! changed true)))))))
+          (var faster Choice (at s i))
+          (when (> (field faster ticks) 1)
+            (body
+              (set! (field faster ticks) (- (field faster ticks) 1))
+              (when (replace s i faster m)
+                (body
+                  (set! changed true)))))
+          (var zero Choice (at s i))
+          (when (!= (field zero value) 0)
+            (body
+              (set! (field zero value) 0)
+              (when (replace s i zero m)
+                (body
+                  (set! changed true)))))))
+      (return changed)))
+  (meta reduction
+    "Keep a candidate only if the retry mutant loses a prefix and the unmodified algorithm holds. Every change removes a turn, a fault bit, a tick or a nonzero payload: at most eight reductions per original turn.")
+  (fn shrink (params (s (mut-slice Choice)) (tmp (mut-slice Choice)) (m (ref Machine)))
+    u64
+    (uses (write s) (write tmp) (write m))
+    (bounds (stack 8192) (heap 0) (steps 10000000000000))
+    (spec
+      (requires (disjoint s tmp) (disjoint s m) (disjoint tmp m))
+      (ensures (or (== result Invalid) (<= result (len s)))))
+    (body
+      (when (< (len tmp) (len s))
+        (body
+          (return Invalid)))
+      (when (not (witness s m))
+        (body
+          (return (run s true m))))
+      (var count u64 (len s))
+      (for pass 0 (+ 1 (* 8 (len s)))
+        (body
+          (var changed bool false)
+          (var n u64 count)
+          (while (> n 0)
+            (decreases n)
+            (body
+              (var i u64 0)
+              (while (<= (+ i n) count)
+                (decreases (- count i))
+                (body
+                  (let next (cut (window s 0 count) i n tmp))
+                  (if (witness (window tmp 0 next) m)
+                    (body
+                      (set! count next)
+                      (for j 0 count
+                        (body
+                          (put s j (at tmp j))))
+                      (set! changed true))
+                    (body
+                      (set! i (+ i 1))))))
+              (set! n (/ n 2))))
+          (when (simplify (window s 0 count) m)
+            (body
+              (set! changed true)))
+          (when (not changed)
+            (body
+              (return count)))))
+      (return Invalid)))
+  (fn minimal (params (s (slice Choice)) (tmp (mut-slice Choice)) (m (ref Machine)))
+    bool
+    (uses (read s) (write tmp) (write m))
+    (bounds (stack 6144) (heap 0) (steps 700000000))
+    (body
+      (when (or (< (len tmp) (len s)) (not (witness s m)))
+        (body
+          (return false)))
+      (for i 0 (len s)
+        (body
+          (let n (cut s i 1 tmp))
+          (when (!= (run (window tmp 0 n) true m) 0)
+            (body
+              (return false)))))
+      (return true)))
+  (struct Channel (layout 16 8)
+    (sender u64 0)
+    (receiver u64 8))
+  (struct Action (layout 32 8)
+    (op u64 0)
+    (actor u64 8)
+    (channel u64 16)
+    (token u64 24))
+  (const Use u64 0)
+  (const Send u64 1)
+  (const Receive u64 2)
+  (meta protocol
+    "Initial bit masks must be pairwise disjoint. SEND moves one bit into a FIFO, RECEIVE takes only the head, USE requires local ownership. At most 32 distinct bits exist, so a 32-slot ring per channel cannot overflow.")
+  (fn linear
+    (params
+      (initial (slice u64))
+      (links (slice Channel))
+      (code (slice Action))
+      (tmp (mut-slice u64))) bool
+    (uses (read initial) (read links) (read code) (write tmp))
+    (bounds (stack 2048) (heap 0) (steps 262144))
+    (spec
+      (requires (disjoint tmp initial) (disjoint tmp links) (disjoint tmp code))
+      (ensures (implies result (<= (len code) 128))))
+    (body
+      (let actors (len initial))
+      (let channels (len links))
+      (when (or (== actors 0) (> actors 8))
+        (body
+          (return false)))
+      (when (or (> channels 16) (> (len code) 128))
+        (body
+          (return false)))
+      (when (< (len tmp) 552)
+        (body
+          (return false)))
+      (let owned (window tmp 0 8))
+      (let head (window tmp 8 16))
+      (let tail (window tmp 24 16))
+      (let fifo (window tmp 40 512))
+      (var universe u64 0)
+      (for i 0 actors
+        (body
+          (let bits (at initial i))
+          (when (or (> bits 0xffffffff) (!= (& universe bits) 0))
+            (body
+              (return false)))
+          (put owned i bits)
+          (set! universe (| universe bits))))
+      (for i 0 channels
+        (body
+          (let link (at links i))
+          (when (or (>= (field link sender) actors) (>= (field link receiver) actors))
+            (body
+              (return false)))
+          (when (== (field link sender) (field link receiver))
+            (body
+              (return false)))
+          (put head i 0)
+          (put tail i 0)))
+      (for i 0 (len code)
+        (body
+          (let a (at code i))
+          (let id (field a actor))
+          (let token (field a token))
+          (when (or (>= id actors) (>= token 32))
+            (body
+              (return false)))
+          (let bit (<< 1 token))
+          (let local (at owned id))
+          (let has (!= (& local bit) 0))
+          (if (== (field a op) Use)
+            (body
+              (when (not has)
+                (body
+                  (return false))))
+            (body
+              (let n (field a channel))
+              (when (>= n channels)
+                (body
+                  (return false)))
+              (let link (at links n))
+              (let base (* n 32))
+              (if (== (field a op) Send)
+                (body
+                  (when (or (!= id (field link sender)) (not has))
+                    (body
+                      (return false)))
+                  (put owned id (^ local bit))
+                  (put fifo (+ base (% (at tail n) 32)) token)
+                  (put tail n (+ (at tail n) 1)))
+                (body
+                  (when (or (!= (field a op) Receive) (!= id (field link receiver)))
+                    (body
+                      (return false)))
+                  (when (or has (== (at head n) (at tail n)))
+                    (body
+                      (return false)))
+                  (when (!= (at fifo (+ base (% (at head n) 32))) token)
+                    (body
+                      (return false)))
+                  (put head n (+ (at head n) 1))
+                  (put owned id (| local bit))))))))
+      (for n 0 channels
+        (body
+          (when (!= (at head n) (at tail n))
+            (body
+              (return false)))))
+      (return true))))
