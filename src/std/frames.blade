@@ -1,0 +1,166 @@
+(module Frames
+  (export FrameState FrameEvent FrameAction FramePlan frame-plan frame-step)
+  (import)
+
+  (meta wire
+    "Allocate a zeroed FrameState per stream. The server echoes binary frames: one length byte (1..63) followed by that many bytes. The response includes the length. Keep input disjoint from the state. Only frame-step changes the state.")
+
+  (enum FrameEvent u8
+    (Input 0)
+    (Sent 1)
+    (Again 2)
+    (Eof 3)
+    (Reset 4)
+    (Timeout 5))
+
+  (enum FrameAction u8
+    (Read 0)
+    (Write 1)
+    (Closed 2)
+    (Malformed 3)
+    (Reset 4)
+    (Expired 5))
+
+  (struct FrameState (layout 72 8)
+    (data (array u8 64) 0)
+    (have u8 64)
+    (sent u8 65)
+    (action FrameAction 66)
+    (eof bool 67))
+
+  (meta plan
+    "Read requests end-start bytes to the next boundary (length or payload). Input may span multiple frames: keep the unconsumed suffix until the next Read. Write offers data[start:end] and inhibits reads until acknowledged. Other actions are terminal.")
+
+  (struct FramePlan (layout 32 8)
+    (inv (<= self.consumed 64) (<= self.start self.end) (<= self.end 64))
+    (action FrameAction 0)
+    (consumed u64 8)
+    (start u64 16)
+    (end u64 24))
+
+  (fn needed (params (s (ref FrameState))) u64
+    (uses (read s))
+    (bounds (stack 40) (steps 15))
+
+    (body
+      (when (== s.have 0)
+        (body
+          (return 1)))
+      (return (+ 1 (u64 (at s.data 0))))))
+
+  (fn plan (params (s (ref FrameState)) (used u64)) FramePlan
+    (uses (read s))
+    (bounds (stack 112) (steps 65))
+
+    (body
+      (var start u64 0)
+      (var end u64 0)
+      (when (== s.action FrameAction.Read)
+        (body
+          (set! start s.have)
+          (set! end (needed s))))
+      (when (== s.action FrameAction.Write)
+        (body
+          (set! start s.sent)
+          (set! end s.have)))
+      (assert (<= used 64))
+      (assert (<= start end))
+      (assert (<= end 64))
+      (return (FramePlan s.action used start end))))
+
+  (fn frame-plan (params (s (ref FrameState))) FramePlan
+    (uses (read s))
+    (bounds (stack 184) (steps 70))
+    (spec
+      (ensures
+        (== result.action s.action)
+        (== result.consumed 0)
+        (frame-interest s result)))
+
+    (body
+      (return (plan s 0))))
+
+  (fn accept (params (s (ref FrameState)) (src (slice u8))) u64
+    (uses (read src) (write s))
+    (bounds (stack 96) (steps 4872))
+
+    (body
+      (for i 0 64
+        (body
+          (when (== i (len src))
+            (body
+              (return i)))
+          (let b (at src i))
+          (when (and (== s.have 0) (or (== b 0) (> b 63)))
+            (body
+              (set! s.action FrameAction.Malformed)
+              (return (+ i 1))))
+          (put s.data s.have b)
+          (set! s.have (u8 (+ 1 s.have)))
+          (when (== s.have (needed s))
+            (body
+              (set! s.action FrameAction.Write)
+              (return (+ i 1))))))
+
+      (return 64)))
+
+  (fn acknowledge (params (s (ref FrameState)) (n u64)) unit
+    (uses (write s))
+    (bounds (stack 32) (steps 45))
+
+    (body
+      (when (or (!= s.action FrameAction.Write) (> n (- s.have s.sent)))
+        (body
+          (set! s.action FrameAction.Malformed)
+          (return unit)))
+      (set! s.sent (u8 (+ n s.sent)))
+      (when (== s.sent s.have)
+        (body
+          (set! s.sent 0)
+          (set! s.have 0)
+          (set! s.action FrameAction.Read)
+          (when s.eof
+            (body
+              (set! s.action FrameAction.Closed)))))
+      (return unit)))
+
+  (meta events
+    "Pass src for Input and the acknowledged byte count n for Sent. Again changes nothing. Signal Eof after delivering all input, including any retained suffix. A pending reply drains before close. Reset and Timeout abort immediately.")
+
+  (fn frame-step
+    (params (s (ref FrameState)) (event FrameEvent) (src (slice u8)) (n u64)) FramePlan
+    (uses (read src) (write s))
+    (bounds (stack 352) (steps 5201))
+    (spec
+      (ensures
+        (== result.action s.action)
+        (<= result.consumed (len src))
+        (frame-transition (old s) event src n s result)))
+
+    (body
+      (when (> s.action FrameAction.Write)
+        (body
+          (return (frame-plan s))))
+      (when (and (== event FrameEvent.Input) (== s.action FrameAction.Read))
+        (body
+          (let used (accept s src))
+          (return (plan s used))))
+      (when (== event FrameEvent.Sent)
+        (body
+          (call acknowledge s n)))
+      (when (== event FrameEvent.Reset)
+        (body
+          (set! s.action FrameAction.Reset)))
+      (when (== event FrameEvent.Timeout)
+        (body
+          (set! s.action FrameAction.Expired)))
+      (when (== event FrameEvent.Eof)
+        (body
+          (set! s.eof true)
+          (when (== s.action FrameAction.Read)
+            (body
+              (set! s.action FrameAction.Closed)
+              (when (!= s.have 0)
+                (body
+                  (set! s.action FrameAction.Malformed)))))))
+      (return (frame-plan s)))))

@@ -1,0 +1,186 @@
+(module Reactor
+  (export StreamPair reactor-pair reactor-finish reactor-send reactor-open reactor-watch
+    reactor-poll reactor-drive)
+  (import Frames)
+
+  (axiom sys_socketpair
+    (nr 53)
+    (args domain kind protocol pair)
+    (pre (writable pair 8))
+    (post (or (negative_errno rax 1 4095) (two_owned_fds pair))))
+
+  (axiom sys_shutdown
+    (nr 48)
+    (args fd how)
+    (post (or (negative_errno rax 1 4095) (write_end_closed fd))))
+
+  (axiom sys_sendto
+    (nr 44)
+    (args fd src size flags dest addrlen)
+    (pre (readable src size))
+    (post (or (negative_errno rax 1 4095) (sent_prefix fd src rax))))
+
+  (axiom sys_epoll_create1
+    (nr 291)
+    (args flags)
+    (post (or (negative_errno rax 1 4095) (owned_fd rax))))
+
+  (axiom sys_epoll_ctl
+    (nr 233)
+    (args ep op fd event)
+    (pre (readable event 12))
+    (post (or (negative_errno rax 1 4095) (updated ep fd op))))
+
+  (axiom sys_epoll_wait
+    (nr 232)
+    (args ep event maxevents timeout)
+    (pre (writable event (* maxevents 12)))
+    (post (or (negative_errno rax 1 4095) (returned_events event rax))))
+
+  (meta abi
+    "Linux x86-64. Return raw negative errno as u64. All descriptors are close-on-exec. The caller owns both socket endpoints and the epoll descriptor; release each once with close. Use only nonblocking streams.")
+
+  (struct StreamPair (layout 16 8)
+    (server u64 0)
+    (client u64 8))
+
+  (meta pair
+    "Use AF_UNIX and SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC. Both fields hold the same error on failure. Finish calls shutdown with SHUT_WR, leaving the read end open.")
+
+  (fn reactor-pair (params) StreamPair
+    (uses (syscall sys_socketpair))
+    (bounds (stack 144) (steps 37))
+    (spec
+      (ensures
+        (or
+          (negative_errno result.server 1 4095)
+          (nonblocking-unix-streams result.server result.client))))
+
+    (body
+      (var raw (array u8 8))
+      (let rc (syscall4 53 1 0x80801 0 (ptr raw)))
+      (when (!= rc 0)
+        (body
+          (return (StreamPair rc rc))))
+      (let fds (view-as u32 raw))
+      (return (StreamPair (at fds 0) (at fds 1)))))
+
+  (fn reactor-finish (params (fd u64)) u64
+    (uses (syscall sys_shutdown))
+    (bounds (stack 40) (steps 6))
+    (spec
+      (ensures (or (negative_errno result 1 4095) (write_end_closed fd))))
+
+    (body
+      (return (syscall2 48 fd 1))))
+
+  (meta send
+    "MSG_NOSIGNAL lets a broken stream reach frame-step as Reset rather than terminating the process with SIGPIPE.")
+
+  (fn reactor-send (params (fd u64) (src (slice u8))) u64
+    (uses (syscall sys_sendto) (read src))
+    (bounds (stack 80) (steps 12))
+    (spec
+      (ensures (or (negative_errno result 1 4095) (sent_prefix fd src result))))
+
+    (body
+      (return (syscall6 44 fd (ptr src) (len src) 0x4000 0 0))))
+
+  (fn reactor-open (params) u64
+    (uses (syscall sys_epoll_create1))
+    (bounds (stack 24) (steps 5))
+    (spec
+      (ensures (or (negative_errno result 1 4095) (owned_epoll result))))
+
+    (body
+      (return (syscall1 291 0x80000))))
+
+  (meta readiness
+    "Level-triggered. Add each live stream with a nonzero token, then modify interest on action changes. A terminal action removes the stream. The packed epoll_event is a mask followed by eight bytes of user data; only the low token word is used.")
+
+  (fn reactor-watch
+    (params (ep u64) (fd u64) (token u32) (action FrameAction) (add bool)) u64
+    (uses (syscall sys_epoll_ctl))
+    (bounds (stack 136) (steps 51))
+    (spec
+      (requires (!= token 0))
+      (ensures (or (negative_errno result 1 4095) (watching ep fd token action))))
+
+    (body
+      (assert (!= token 0))
+      (var raw (array u8 12))
+      (let words (view-as u32 raw))
+      (put words 0 (select (== action FrameAction.Read) 1 4))
+      (put words 1 token)
+      (var op u64 (select add 1 3))
+      (when (> action FrameAction.Write)
+        (body
+          (set! op 2)))
+      (return (syscall4 233 ep op fd (ptr raw)))))
+
+  (meta polling
+    "Return a token, zero for timeout, or negative errno. The caller must keep each token unique until removal. Use timeout-ms zero to poll without sleeping.")
+
+  (fn reactor-poll (params (ep u64) (timeout-ms u16)) u64
+    (uses (syscall sys_epoll_wait))
+    (bounds (stack 112) (steps 28))
+    (spec
+      (ensures
+        (or (negative_errno result 1 4095) (or (== result 0) (ready_token ep result)))))
+
+    (body
+      (var raw (array u8 12))
+      (let rc (syscall4 232 ep (ptr raw) 1 timeout-ms))
+      (when (!= rc 1)
+        (body
+          (return rc)))
+      (return (at (view-as u32 raw) 1))))
+
+  (const AgainErrno u64 0xfffffffffffffff5)
+
+  (const InterruptedErrno u64 0xfffffffffffffffc)
+
+  (fn failed (params (s (ref FrameState)) (rc u64)) FramePlan
+    (uses (write s))
+    (bounds (stack 488) (steps 10424))
+
+    (body
+      (when (or (== rc AgainErrno) (== rc InterruptedErrno))
+        (body
+          (return (frame-step s FrameEvent.Again "" 0))))
+      (return (frame-step s FrameEvent.Reset "" 0))))
+
+  (meta dispatch
+    "Service one readiness token with at most one syscall and at most limit bytes. The read cap respects frame boundaries so no suffix queue is needed. Even on HUP, try the requested operation to drain buffered data or discover EOF. Retry EAGAIN and EINTR on the next wakeup.")
+
+  (fn reactor-drive (params (fd u64) (s (ref FrameState)) (limit u64)) FramePlan
+    (uses linux (write s))
+    (bounds (stack 928) (steps 36637))
+    (spec
+      (requires (> limit 0))
+      (ensures (== result.action s.action) (serviced-once fd (old s) s limit)))
+
+    (body
+      (assert (> limit 0))
+      (let p (frame-plan s))
+      (let remaining (- p.end p.start))
+      (let n (select (< remaining limit) remaining limit))
+      (when (== p.action FrameAction.Read)
+        (body
+          (var buf (array u8 64))
+          (let count (u64 (read fd (window buf 0 n))))
+          (when (> count n)
+            (body
+              (return (failed s count))))
+          (when (== count 0)
+            (body
+              (return (frame-step s FrameEvent.Eof "" 0))))
+          (return (frame-step s FrameEvent.Input (window buf 0 count) 0))))
+      (when (== p.action FrameAction.Write)
+        (body
+          (let sent (reactor-send fd (window s.data p.start n)))
+          (when (or (== sent 0) (> sent n))
+            (body
+              (return (failed s sent))))
+          (return (frame-step s FrameEvent.Sent "" sent))))
+      (return p))))
