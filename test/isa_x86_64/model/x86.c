@@ -117,6 +117,19 @@ static int vector(Decode *d, unsigned code)
             pair(d, vex ? VPSHUFD : PSHUFD, 0);
             d->extra = byte(d);
             return 1;
+        case 0x72: { /* Immediate dword shift, destination in VEX.vvvv. */
+            unsigned m = byte(d), ext = (m >> 3) & 7;
+            if ((m >> 6) != 3 || (ext != 2 && ext != 6)) return 0;
+            Arg input = rm(d, m, 128);
+            d->dst = vex ? reg(d->vvvv) : input;
+            d->vvvv = input.value;
+            d->src = imm(byte(d));
+            d->op = ext == 2 ? (vex ? VPSRLD : PSRLD) : (vex ? VPSLLD : PSLLD);
+            return 1;
+        }
+        case 0xd2: op = vex ? VPSRLD : PSRLD; break;
+        case 0xf2: op = vex ? VPSLLD : PSLLD; break;
+        case 0xfa: op = vex ? VPSUBD : PSUBD; break;
         case 0xf5: op = vex ? VPMADDWD : PMADDWD; break;
         case 0xfe: op = vex ? VPADDD : PADDD; break;
         case 0xd4: op = vex ? VPADDQ : PADDQ; break;
@@ -147,7 +160,18 @@ static int extended(Decode *d, unsigned code)
         d->dst = rm(d, byte(d), 8);
         return 1;
     }
+    if ((code & 0xf8) == 0xc8) {
+        if (d->bits == 16 || d->prefix) return 0;
+        d->op = BSWAP;
+        d->src = d->dst = reg((code & 7) | ((d->rex & 1) << 3));
+        return 1;
+    }
     switch (code) {
+    case 0x38: {
+        unsigned sha = byte(d);
+        if (d->prefix || sha < 0xcb || sha > 0xcd) return 0;
+        return pair(d, SHA256RNDS2 + sha - 0xcb, 0);
+    }
     case 0x05: d->op = SYSCALL; return 1;
     case 0xaf: d->factors = 2; return pair(d, IMUL, 0);
     case 0xb6: case 0xb7: case 0xbe: case 0xbf:
@@ -159,11 +183,13 @@ static int extended(Decode *d, unsigned code)
 
 static int decode(Decode *d)
 {
-    unsigned code;
+    unsigned code, has_f3 = 0, has_66 = 0;
     d->vector_bytes = 16;
     for (;;) {
         code = byte(d);
         if (code == 0x66 || code == 0xf3) {
+            has_f3 |= code == 0xf3;
+            has_66 |= code == 0x66;
             d->prefix = code == 0x66 ? 1 : 2;
             d->rex = 0;
         } else if ((code & 0xf0) == 0x40) d->rex = code;
@@ -172,7 +198,14 @@ static int decode(Decode *d)
     unsigned stack = d->prefix == 1 ? 16 : 64;
     unsigned w = d->bits = d->rex & 8 ? 64 : d->prefix == 1 ? 16 : 32;
     unsigned r = (code & 7) | ((d->rex & 1) << 3);
-    if (code == 0x0f) return extended(d, byte(d));
+    if (code == 0x0f) {
+        unsigned op = byte(d);
+        if (has_f3 && (op == 0xbc || op == 0xbd || op == 0xb8)) {
+            d->bits = d->rex & 8 ? 64 : has_66 ? 16 : 32;
+            return pair(d, op == 0xbc ? TZCNT : op == 0xbd ? LZCNT : POPCNT, 0);
+        }
+        return extended(d, op);
+    }
     if (code == 0xc5 || code == 0xc4) {
         if (d->prefix || d->rex) return 0;
         unsigned v = byte(d), map = 1;
@@ -188,7 +221,20 @@ static int decode(Decode *d)
         d->prefix = v & 3;
         unsigned op = byte(d);
         if (map == 1) return vector(d, op);
+        if (map == 2 && op == 0xf7 && d->prefix && d->vector_bytes == 16) {
+            d->bits = (v & 128) ? 64 : 32;
+            return pair(d, d->prefix == 1 ? SHLX : d->prefix == 2 ? SARX : SHRX, 0);
+        }
+        if (map == 3 && op == 0xf0 && d->prefix == 3 && !d->vvvv && d->vector_bytes == 16) {
+            d->bits = (v & 128) ? 64 : 32;
+            pair(d, RORX, 0);
+            d->extra = byte(d);
+            return 1;
+        }
         if (d->prefix != 1) return 0;
+        if (map == 2 && op == 0xb8 && !(v & 128)) return pair(d, VFMADD231PS, 0);
+        if (map == 2 && (op == 0x78 || op == 0x58) && !d->vvvv && !(v & 128))
+            return pair(d, op == 0x78 ? VPBROADCASTB : VPBROADCASTD, 0);
         if (map == 2 && op == 0x40) return pair(d, VPMULLD, 0);
         if (map == 3 && op == 0x39 && d->vector_bytes == 32 && !d->vvvv && !(v & 128)) {
             pair(d, VEXTRACTI128, 1);
@@ -458,6 +504,39 @@ static enum X86Result divide(Decode *d, U b)
     return STEP;
 }
 
+static uint32_t rotr32(uint32_t v, unsigned k) { return (v >> k) | (v << (32 - k)); }
+
+/* Legacy SHA instructions consume low XMM lanes only. RNDS2 receives
+   {H,G,D,C}, {F,E,B,A} from low to high and two round terms from XMM0. */
+static Vector sha256(enum X86Op op, Vector dst, Vector src, Vector terms)
+{
+    Vector out = {0};
+    if (op == SHA256MSG1 || op == SHA256MSG2) {
+        for (unsigned i = 0; i < 4; ++i) {
+            if (op == SHA256MSG1) {
+                uint32_t t = i == 3 ? src.d[0] : dst.d[i + 1];
+                out.d[i] = dst.d[i] + (rotr32(t, 7) ^ rotr32(t, 18) ^ (t >> 3));
+            } else {
+                uint32_t t = i < 2 ? src.d[i + 2] : out.d[i - 2];
+                out.d[i] = dst.d[i] + (rotr32(t, 17) ^ rotr32(t, 19) ^ (t >> 10));
+            }
+        }
+        return out;
+    }
+    uint32_t a = src.d[3], b = src.d[2], c = dst.d[3], d = dst.d[2];
+    uint32_t e = src.d[1], f = src.d[0], g = dst.d[1], h = dst.d[0];
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t t1 = h + s1 + ((e & f) ^ (~e & g)) + terms.d[i];
+        uint32_t t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    out.d[0] = f; out.d[1] = e; out.d[2] = b; out.d[3] = a;
+    return out;
+}
+
 static enum X86Result simd(Decode *d)
 {
     X86 *x = d->x;
@@ -473,11 +552,17 @@ static enum X86Result simd(Decode *d)
         return STEP;
     }
     Vector right = {0};
-    if (d->src.kind == MEM) {
+    if (d->src.kind == IMM) {
+        right.q[0] = d->src.value;
+    } else if (d->src.kind == MEM) {
         if (!d->vex && d->op != MOVDQU && d->src.value % 16) return GENERAL_PROTECTION;
-        void *p = x86_ptr(x, d->src.value, n, READ);
+        unsigned size = n;
+        if (d->op == VPBROADCASTB) size = 1;
+        if (d->op == VPBROADCASTD) size = 4;
+        if (d->op == VPSLLD || d->op == VPSRLD) size = 16;
+        void *p = x86_ptr(x, d->src.value, size, READ);
         if (!p) return PAGE_FAULT;
-        memcpy(right.b, p, n);
+        memcpy(right.b, p, size);
     } else if (d->op == VEXTRACTI128) {
         n = 16;
         memcpy(right.b, cpu->ymm[d->src.value].b + n * d->extra, n);
@@ -491,6 +576,30 @@ static enum X86Result simd(Decode *d)
     unsigned dest = d->dst.value;
     Vector left = cpu->ymm[d->vex ? d->vvvv : dest], out = {0};
     switch (d->op) {
+    case SHA256RNDS2: case SHA256MSG1: case SHA256MSG2:
+        out = sha256(d->op, left, right, cpu->ymm[0]);
+        break;
+    case VPBROADCASTB:
+        memset(out.b, right.b[0], n);
+        break;
+    case VPBROADCASTD:
+        for (unsigned i = 0; i < n / 4; ++i) out.d[i] = right.d[0];
+        break;
+    case PSLLD: case PSRLD: case VPSLLD: case VPSRLD:
+        if (right.q[0] < 32) {
+            int lshift = d->op == VPSLLD || d->op == PSLLD;
+            for (unsigned i = 0; i < n / 4; ++i)
+                out.d[i] = lshift ? left.d[i] << right.q[0] : left.d[i] >> right.q[0];
+        }
+        break;
+    case PSUBD: case VPSUBD:
+        for (unsigned i = 0; i < n / 4; ++i) out.d[i] = left.d[i] - right.d[i];
+        break;
+    case VFMADD231PS:
+        if ((cpu->mxcsr & ~63u) != 0x1f80) return UNSUPPORTED;
+        for (unsigned i = 0; i < n / 4; ++i)
+            out.d[i] = fma32(left.d[i], right.d[i], cpu->ymm[dest].d[i], &cpu->mxcsr);
+        break;
     case PMOVMSKB: case VPMOVMSKB:
         cpu->gpr[dest] = 0;
         for (unsigned i = 0; i < n; ++i) cpu->gpr[dest] |= (U)(right.b[i] >> 7) << i;
@@ -555,6 +664,24 @@ static enum X86Result scalar(Decode *d, U *next)
     U b = op == LEA ? d->src.value : load(x, d->src, sw);
     U z = 0, *sp = &x->cpu.gpr[RSP];
     switch (op) {
+    case TZCNT: case LZCNT:
+        while (z < w && !(b & (op == TZCNT ? (U)1 << z : top(w) >> z))) ++z;
+        update_flags(x, STATUS, (!b ? CF : 0) | (!z ? ZF : 0), STATUS & ~(CF | ZF));
+        break;
+    case POPCNT:
+        for (U v = b; v; v &= v - 1) ++z;
+        update_flags(x, STATUS, b ? 0 : ZF, 0);
+        break;
+    case BSWAP:
+        for (unsigned i = 0; i < w; i += 8) z = (z << 8) | ((b >> i) & 255);
+        break;
+    case SHLX: case SHRX: case SARX: case RORX: {
+        unsigned count = (op == RORX ? d->extra : x->cpu.gpr[d->vvvv]) & (w - 1);
+        z = op == SHLX ? b << count : b >> count;
+        if (op == RORX && count) z |= b << (w - count);
+        if (op == SARX && count && (b & top(w))) z |= mask(w) << (w - count);
+        break;
+    }
     case MOV: case MOVZX: case LEA: z = b; break;
     case MOVSX: z = sx(b, sw); break;
     case ADD: case ADC: case SUB: case SBB: case CMP:

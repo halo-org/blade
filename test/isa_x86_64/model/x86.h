@@ -20,11 +20,13 @@ enum X86Op {
     MOV, MOVZX, MOVSX, LEA, ADD, OR, ADC, SBB, AND, SUB, XOR, CMP, TEST,
     NOT, NEG, MUL, IMUL, DIV, IDIV, ROL, ROR, SHL, SHR, SAR, SETCC, CMOVCC,
     JMP, JCC, CALL, RET, PUSH, POP, SYSCALL, NOP, INC, DEC,
+    TZCNT, LZCNT, POPCNT, RORX, SHLX, SHRX, SARX, BSWAP,
     MOVDQU, PADDD, PADDQ, PXOR, PAND, POR, PCMPEQB, PMOVMSKB,
     VMOVDQU, VPADDD, VPADDQ, VPXOR, VPAND, VPOR, VPCMPEQB, VPMOVMSKB,
     ADDPS, MULPS, VADDPS, VMULPS,
     MOVD, VMOVD, PMADDWD, VPMADDWD, PSHUFD, VPSHUFD, VPMULLD, VEXTRACTI128,
-    VZEROUPPER, OP_COUNT
+    PSUBD, VPSUBD, PSLLD, VPSLLD, PSRLD, VPSRLD, VPBROADCASTB, VPBROADCASTD,
+    VFMADD231PS, SHA256RNDS2, SHA256MSG1, SHA256MSG2, VZEROUPPER, OP_COUNT
 };
 
 typedef union {
@@ -74,6 +76,7 @@ int x86_init(X86 *x, uint64_t base, size_t size, uint8_t *memory,
 void *x86_ptr(X86 *x, uint64_t address, size_t bytes, unsigned access);
 enum X86Result x86_step(X86 *x, enum X86Op *executed);
 enum X86Result x86_syscall(X86 *x);
+uint32_t fma32(uint32_t a, uint32_t b, uint32_t c, uint32_t *mxcsr);
 uint32_t binary32(uint32_t a, uint32_t b, int multiply, uint32_t *mxcsr);
 
 #endif

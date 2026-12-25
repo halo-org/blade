@@ -234,6 +234,31 @@ static inline void x_pushi(XCode *c, int32_t v) {
     x_put(c, x_i8(v) ? 0x6a : 0x68, 1);
     x_put(c, v, x_i8(v) ? 1 : 4);
 }
+enum XCount { X_TZCNT = 0xbc, X_LZCNT = 0xbd, X_POPCNT = 0xb8 };
+X_ENCODE void x_count(XCode *c, enum XCount op, int w, int r, XRM m) {
+    if (!x_bits(w) || w == 8 || (op != X_TZCNT && op != X_LZCNT && op != X_POPCNT)) {
+        c->error = X_BAD; return;
+    }
+    /* F3 is mandatory even when the 16-bit size override is present. */
+    if (w == 16) x_put(c, 0x66, 1);
+    x_form(c, 0x900 | op, w == 16 ? 32 : w, r, w, m, -1, 0, 0);
+}
+X_ENCODE void x_bswap(XCode *c, int w, int r) {
+    if ((w != 32 && w != 64) || !x_reg(r, w)) { c->error = X_BAD; return; }
+    if (w == 64 || r >= 8) x_put(c, 0x40 | ((w == 64) << 3) | (r >> 3), 1);
+    x_put(c, 0x0f, 1);
+    x_put(c, 0xc8 | (r & 7), 1);
+}
+/* BMI2 shifts encode a GPR count in VEX.vvvv. RORX takes imm8 instead. */
+enum XBitShift { X_SHLX = 0x6f7, X_SHRX = 0xef7, X_SARX = 0xaf7, X_RORX = 0xff0 };
+X_ENCODE void x_bit_shift(XCode *c, enum XBitShift op, int w, int r, XRM src, unsigned count) {
+    if ((w != 32 && w != 64) || count > (op == X_RORX ? 255u : 15u) ||
+        (op != X_SHLX && op != X_SHRX && op != X_SARX && op != X_RORX)) {
+        c->error = X_BAD; return;
+    }
+    x_form(c, op, w, r, w, src, op == X_RORX ? 0 : (int)count, count, op == X_RORX);
+}
+
 enum XSimple { X_RET = 0xc3, X_LEAVE = 0xc9, X_SYSCALL = 0x050f, X_NOP = 0x90,
     X_UD2 = 0x0b0f, X_CLC = 0xf8, X_STC = 0xf9, X_CBW = 0x9866, X_CWDE = 0x98,
     X_CDQE = 0x9848, X_CWD = 0x9966, X_CDQ = 0x99, X_CQO = 0x9948, X_VZEROUPPER = 0x77f8c5 };

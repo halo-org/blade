@@ -20,7 +20,9 @@ check:
 test: check
 
 bench: check
-	@awk 'END { print "total_loc=" NR }' *.c *.S enc/*.[ch] model/*.[ch]
+	@awk 'END { print "model_loc=" NR }' model/x86.[ch] model/binary32.c model/linux.c
+	@awk 'END { print "encoder_loc=" NR }' $(ENC)
+	@awk 'END { print "total_loc=" NR }' *.c *.h *.S enc/*.[ch] model/*.[ch]
 	$(MAKE) measure $(GCC)
 	$(MAKE) measure $(CLANG)
 
@@ -46,13 +48,13 @@ $(OUT)/model-test: model/test.c $(MODEL)
 $(OUT)/simulate: model/bench.c $(MODEL)
 	$(CC) $(CFLAGS) $^ -o $@
 
-$(OUT)/diff: diff.c native.S $(MODEL) $(ENC)
+$(OUT)/diff: diff.c native.S host.h $(MODEL) $(ENC)
 	$(CC) $(CFLAGS) diff.c native.S $(MODEL) -o $@
 
 $(OUT)/examples.o: enc/examples.c $(ENC) | $(OUT)
 	$(CC) $(CFLAGS) -ffreestanding -fno-stack-protector -c $< -o $@
 
-$(OUT)/elf-test: elf_test.c $(OUT)/examples.o $(MODEL) $(ENC)
+$(OUT)/elf-test: elf_test.c host.h $(OUT)/examples.o $(MODEL) $(ENC)
 	$(CC) $(CFLAGS) $< $(OUT)/examples.o $(MODEL) -o $@
 
 $(OUT)/bounds: enc/bounds.c $(ENC) | $(OUT)

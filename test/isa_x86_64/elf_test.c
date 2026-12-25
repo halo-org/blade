@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "host.h"
 #include "enc/elf64.h"
 #include "model/x86.h"
 
@@ -49,6 +50,10 @@ static void check(const char *name, uint32_t (*gen)(XCode *), const char *expect
     uint32_t n = gen(&c);
     if (!n || c.error) { fprintf(stderr, "%s: encode error %d\n", name, c.error); exit(1); }
     simulate(name, buf, n, expected, status);
+    if (gen == dot_avx2 && !host_features().avx2) {
+        printf("%s: model verified, AVX2 unavailable for native execution\n", name);
+        return;
+    }
     FILE *f = fopen(name, "wb");
     if (!f || fwrite(buf, 1, n, f) != n || fclose(f) || chmod(name, 0700)) {
         perror(name); exit(1);

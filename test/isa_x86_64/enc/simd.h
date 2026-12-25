@@ -6,6 +6,8 @@
    legacy and the first source on VEX. Pass left=0 for two-operand ops.
    Stores and extracts put the r/m operand first, with r the source. */
 enum XVec {
+    XV_LEGACY = 0x20000, XV_VFMADD231PS = 0x46b8,
+    XV_SHA256RNDS2 = 0x202cb, XV_SHA256MSG1 = 0x202cc, XV_SHA256MSG2 = 0x202cd,
     XV_TWO = 0x1000, XV_IMM = 0x2000, XV_VEX = 0x4000, XV_128 = 0x8000, XV_256 = 0x10000,
     XV_MOVUPS = 0x1110, XV_MOVUPS_ST = 0x1111, XV_MOVAPS = 0x1128, XV_MOVAPS_ST = 0x1129,
     XV_MOVUPD = 0x1510, XV_MOVUPD_ST = 0x1511, XV_MOVAPD = 0x1528, XV_MOVAPD_ST = 0x1529,
@@ -41,7 +43,8 @@ enum XVec {
 static inline int x_vl(int vl) { return vl == 0 || vl == 128 || vl == 256; }
 X_ENCODE void x_vec(XCode *c, enum XVec op, int vl, int r, int left, XRM m, unsigned imm) {
     int two = op & XV_TWO;
-    if (!x_vl(vl) || ((op & XV_VEX) && !vl) || ((op & XV_128) && vl == 256) ||
+    if (!x_vl(vl) || ((op & XV_VEX) && !vl) || ((op & XV_LEGACY) && vl) ||
+        ((op & XV_128) && vl == 256) ||
         ((op & XV_256) && vl != 256) || !x_reg(left, 128) || (two && left) ||
         (!two && !vl && left != r) || imm > ((op & XV_IMM) ? 255u : 0u) ||
         (m.scale && (op == XV_PMOVMSKB || op == XV_MOVMSKPS || op == XV_MOVMSKPD))) {

@@ -1,4 +1,5 @@
 #include "model/x86.h"
+#include "host.h"
 #include "enc/simd.h"
 
 #include <errno.h>
@@ -14,6 +15,9 @@ _Static_assert(offsetof(Cpu, rip) == 128 && offsetof(Cpu, rflags) == 136 &&
                offsetof(Cpu, ymm) == 144 && offsetof(Cpu, mxcsr) == 656,
                "native.S layout");
 Cpu initial, actual;
+int native_avx;
+static Features host;
+enum { FAMILIES = 24 };
 extern uint8_t arena[2 * PAGE], snapshot[];
 extern void run_native(void);
 static X86 x;
@@ -52,7 +56,7 @@ static void inputs(void)
     initial.mxcsr = 0x1f80;
     for (unsigned i = 0; i < 16; ++i) {
         initial.gpr[i] = sample();
-        for (unsigned k = 0; k < 8; ++k)
+        for (unsigned k = 0; k < (host.avx ? 8u : 4u); ++k)
             initial.ymm[i].d[k] = random64() % 4 ? random64() : PICK(fp);
     }
     initial.gpr[RSP] = (uintptr_t)arena + PAGE - 128;
@@ -83,6 +87,7 @@ static void vector_op(Sequence *s, XCode *c, unsigned vl)
         enum XVec encoding;
         enum X86Op legacy, vex;
     } forms[] = {
+        {XV_PSUBD, PSUBD, VPSUBD},
         {XV_PADDD, PADDD, VPADDD}, {XV_PADDQ, PADDQ, VPADDQ}, {XV_PXOR, PXOR, VPXOR},
         {XV_PAND, PAND, VPAND}, {XV_POR, POR, VPOR}, {XV_PCMPEQB, PCMPEQB, VPCMPEQB},
         {XV_PMOVMSKB, PMOVMSKB, VPMOVMSKB}, {XV_ADDPS, ADDPS, VADDPS},
@@ -98,6 +103,95 @@ static void vector_op(Sequence *s, XCode *c, unsigned vl)
     PUT(vl ? forms[i].vex : forms[i].legacy, x_vec(c, enc, vl, dst, left, xr(src), imm));
 }
 
+/* An extension may be absent even if another one from the same generation
+   is present. Exercise all available families and account for them below. */
+static int supported(enum X86Op op)
+{
+    switch (op) {
+    case TZCNT: return host.bmi;
+    case LZCNT: return host.lzcnt;
+    case POPCNT: return host.popcnt;
+    case RORX: case SHLX: case SHRX: case SARX: return host.bmi2;
+    case VFMADD231PS: return host.fma;
+    case SHA256RNDS2: case SHA256MSG1: case SHA256MSG2: return host.sha;
+    case VPBROADCASTB: case VPBROADCASTD: case VEXTRACTI128: return host.avx2;
+    case VMOVDQU: case VPADDD: case VPADDQ: case VPXOR: case VPAND: case VPOR:
+    case VPCMPEQB: case VPMOVMSKB: case VADDPS: case VMULPS: case VMOVD:
+    case VPMADDWD: case VPSHUFD: case VPMULLD: case VPSUBD: case VPSLLD:
+    case VPSRLD: case VZEROUPPER: return host.avx;
+    default: return 1;
+    }
+}
+
+static void bit_ops(Sequence *s, XCode *c, unsigned r, unsigned t, int shift)
+{
+    unsigned w = random64() & 1 ? 64 : 32;
+    initial.gpr[RDI] = (uintptr_t)arena + random64() % (PAGE - 8);
+    XRM source = random64() & 1 ? xm(X_DI, 0) : xr(t);
+    if (shift && host.bmi2) {
+        static const enum XBitShift enc[] = {X_RORX, X_SHLX, X_SHRX, X_SARX};
+        static const enum X86Op ops[] = {RORX, SHLX, SHRX, SARX};
+        unsigned k = random64() % LENGTH(ops);
+        unsigned count = k ? random64() % 16 : (uint8_t)sample();
+        PUT(ops[k], x_bit_shift(c, enc[k], w, r, source, count));
+        /* Check that shifts do not modify flags, including carry. */
+        PUT(SETCC, x_set(c, X_B, xr(r == R8 ? R9 : R8)));
+    } else if (!shift && (host.bmi || host.lzcnt || host.popcnt)) {
+        static const enum XCount enc[] = {X_TZCNT, X_LZCNT, X_POPCNT};
+        static const enum X86Op ops[] = {TZCNT, LZCNT, POPCNT};
+        unsigned k = random64() % LENGTH(ops);
+        while (!supported(ops[k])) k = (k + 1) % LENGTH(ops);
+        if (random64() % 3 == 0) w = 16;
+        PUT(ops[k], x_count(c, enc[k], w, r, source));
+    } else PUT(BSWAP, x_bswap(c, w, r));
+}
+
+static void packed_shift(Sequence *s, XCode *c, unsigned r, unsigned t)
+{
+    unsigned vl = !host.avx ? 0 : random64() % (host.avx2 ? 3 : 2) * 128;
+    unsigned left = vl ? random64() % 16 : r;
+    int right = random64() & 1;
+    enum XVec encoding = right ? XV_PSRLD : XV_PSLLD;
+    enum X86Op op = right ? (vl ? VPSRLD : PSRLD) : (vl ? VPSLLD : PSLLD);
+    unsigned count = random64() % 40;
+    if (random64() & 1) {
+        PUT(op, x_vshift(c, encoding, vl, r, left, count));
+    } else {
+        initial.ymm[t].q[0] = random64() % 3 ? count : sample();
+        initial.gpr[RDI] = (uintptr_t)arena + PAGE - 16;
+        XRM src = random64() % 3 ? xr(t) : xm(X_DI, 0);
+        PUT(op, x_vec(c, encoding, vl, r, left, src, 0));
+    }
+}
+
+static void extra_vectors(Sequence *s, XCode *c, unsigned family, unsigned r, unsigned t)
+{
+    unsigned vl = random64() & 1 ? 128 : 256;
+    int mem = random64() & 1;
+    XRM src = mem ? xm(X_DI, 0) : xr(t);
+    if (family == 19 && host.avx2) {
+        int word = random64() & 1;
+        initial.gpr[RDI] = (uintptr_t)arena + PAGE - (word ? 4 : 1);
+        enum XVec enc = word ? XV_VPBROADCASTD : XV_VPBROADCASTB;
+        PUT(word ? VPBROADCASTD : VPBROADCASTB, x_vec(c, enc, vl, r, 0, src, 0));
+    } else if ((family == 20 || family == 21) && host.fma) {
+        initial.gpr[RDI] = (uintptr_t)arena + 1 + random64() % (PAGE - 32);
+        unsigned left = random64() % 16;
+        PUT(VFMADD231PS, x_vec(c, XV_VFMADD231PS, vl, r, left, src, 0));
+        if (family == 21) {
+            PUT(VFMADD231PS, x_vec(c, XV_VFMADD231PS, vl, t, r, xr(left), 0));
+        }
+    } else if (family == 22 && host.sha) {
+        static const enum XVec enc[] = {XV_SHA256RNDS2, XV_SHA256MSG1, XV_SHA256MSG2};
+        static const enum X86Op ops[] = {SHA256RNDS2, SHA256MSG1, SHA256MSG2};
+        unsigned i = random64() % LENGTH(ops);
+        initial.gpr[RDI] = (uintptr_t)arena + 16 * (random64() % (PAGE / 16));
+        PUT(ops[i], x_vec(c, enc[i], 0, r, r, src, 0));
+    } else {
+        PUT(BSWAP, x_bswap(c, (random64() & 1) ? 64 : 32, r));
+    }
+}
+
 /* Addresses and branch targets are bounded by construction. The harness
    never executes instructions supplied by a file or another program. */
 static void generate(Sequence *s, unsigned index)
@@ -108,7 +202,7 @@ static void generate(Sequence *s, unsigned index)
     unsigned w = 8u << (random64() % 4), r = random64() % 16, t = random64() % 16;
     unsigned cc = random64() % 16;
     uint64_t *g = initial.gpr;
-    switch (index % 16) {
+    switch (index % FAMILIES) {
     case 0: case 1: case 2: {
         static const enum X86Op alu[] = {ADD, OR, ADC, SBB, AND, SUB, XOR, CMP};
         unsigned n = 2 + random64() % 7;
@@ -188,10 +282,11 @@ static void generate(Sequence *s, unsigned index)
         x_bind(c, &done);
         break;
     case 10: case 11: case 12: {
-        unsigned vl = (index % 16 - 10) * 128;
+        unsigned vl = host.avx ? (index % FAMILIES - 10) * 128 : 0;
+        if (vl == 256 && !host.avx2) vl = 128;
         for (unsigned i = 0; i < 4; ++i) vector_op(s, c, vl);
+        if (vl) PUT(VPMULLD, x_vec(c, XV_VPMULLD, vl, 8, r, xr(t), 0));
         if (vl == 256) {
-            PUT(VPMULLD, x_vec(c, XV_VPMULLD, 256, 8, r, xr(t), 0));
             PUT(VEXTRACTI128, x_vec(c, XV_VEXTRACTI128, 256, 8, 0, xr(9), random64() & 1));
         }
         PUT(vl ? VMOVD : MOVD, x_movd(c, vl != 0, 32, r, xr(t), 1));
@@ -201,6 +296,10 @@ static void generate(Sequence *s, unsigned index)
         g[RDI] = (uintptr_t)arena + 1 + random64() % 3600;
         PUT(MOVDQU, x_vec(c, XV_MOVDQU, 0, 8, 0, xm(X_DI, 0), 0));
         PUT(MOVDQU, x_vec(c, XV_MOVDQU_ST, 0, 8, 0, xm(X_DI, 16), 0));
+        if (!host.avx2) {
+            if (host.avx) PUT(VZEROUPPER, x_simple(c, X_VZEROUPPER));
+            break;
+        }
         PUT(VMOVDQU, x_vec(c, XV_MOVDQU, 256, 2, 0, xm(X_DI, 0), 0));
         PUT(VPADDD, x_vec(c, XV_PADDD, 256, 1, 2, xm(X_DI, 32), 0));
         PUT(VMOVDQU, x_vec(c, XV_MOVDQU_ST, 256, 1, 0, xm(X_DI, 64), 0));
@@ -228,6 +327,15 @@ static void generate(Sequence *s, unsigned index)
             PUT(ADC, x_alu(c, X_ADC, 64, X_R9, xr(X_DX), 0));
             PUT(SBB, x_alu(c, X_SBB, 64, X_AX, xr(X_SI), 0));
         }
+        break;
+    case 16: case 17:
+        bit_ops(s, c, r, t, index % FAMILIES == 17);
+        break;
+    case 18:
+        packed_shift(s, c, r, t);
+        break;
+    default:
+        extra_vectors(s, c, index % FAMILIES, r, t);
         break;
     }
     if (!x_link(c)) abort();
@@ -286,7 +394,7 @@ static void compare(unsigned index, Sequence *s)
 static void operands(unsigned index, Sequence *s, const uint8_t *data)
 {
     uint64_t *before = initial.gpr, *after = actual.gpr;
-    switch (index % 16) {
+    switch (index % FAMILIES) {
     case 7: {
         uint64_t addr = before[RDI] + 8 * before[R12] - 31, value;
         memcpy(&value, arena + (addr - (uintptr_t)arena), 8);
@@ -306,6 +414,10 @@ static void operands(unsigned index, Sequence *s, const uint8_t *data)
     }
     case 13: {
         size_t off = before[RDI] - (uintptr_t)arena;
+        if (!host.avx2) {
+            if (memcmp(arena + off + 16, data + off, 16)) fail(index, s, "SSE store");
+            break;
+        }
         uint32_t words[8], second[8];
         memcpy(words, data + off, 16);
         memcpy(words + 4, data + off, 16);
@@ -371,22 +483,26 @@ static void differential(unsigned count)
         }
         ++passed;
     }
+    unsigned tested = 0;
     for (unsigned op = 0; op < OP_COUNT; ++op) {
-        if (!coverage[op]) {
+        if (coverage[op]) ++tested;
+        if (!coverage[op] && supported(op)) {
             fprintf(stderr, "untested opcode %u\n", op);
             exit(1);
         }
     }
+    printf("native_families=%u unavailable=%u\n", tested, OP_COUNT - tested);
     printf("instructions_modeled=%u diff_sequences=%u diff_mismatches=%u\n",
            (unsigned)OP_COUNT, passed, mismatches);
 }
 
 int main(int argc, char **argv)
 {
-    if (!__builtin_cpu_supports("avx2")) {
-        fprintf(stderr, "AVX2 hardware required\n");
-        return 1;
-    }
+    host = host_features();
+    native_avx = host.avx;
+    printf("avx=%d avx2=%d fma=%d bmi=%d bmi2=%d lzcnt=%d popcnt=%d sha=%d\n",
+           host.avx, host.avx2, host.fma, host.bmi, host.bmi2, host.lzcnt, host.popcnt, host.sha);
+    fflush(stdout);
     unsigned count = argc > 1 ? strtoul(argv[1], NULL, 0) : 262144;
     if (count < 10000) return 1;
     pid_t child = fork();

@@ -204,6 +204,94 @@ static void test_extensions(void)
     assert(v[2].d[0] == 3 && !v[2].q[2] && !v[2].q[3]);
 }
 
+static void test_bits(void)
+{
+    reset();
+    r[RAX] = UINT64_MAX;
+    RUN(0x66, 0xf3, 0x0f, 0xbc, 0xc1); /* tzcnt ax, cx */
+    assert(r[RAX] == UINT64_C(0xffffffffffff0010));
+    assert((x.cpu.rflags & (CF | ZF)) == CF && x.defined == (CF | ZF));
+    r[R9] = UINT64_C(1) << 63;
+    RUN(0xf3, 0x4d, 0x0f, 0xbd, 0xc1); /* lzcnt r8, r9 */
+    assert(!r[R8] && (x.cpu.rflags & (CF | ZF)) == ZF);
+    r[R11] = UINT64_MAX;
+    RUN(0xf3, 0x45, 0x0f, 0xb8, 0xd3); /* popcnt r10d, r11d */
+    assert(r[R10] == 32 && x.defined == STATUS && !(x.cpu.rflags & STATUS));
+    uint64_t flags = x.cpu.rflags |= CF | OF;
+    r[R13] = 1;
+    RUN(0xc4, 0x43, 0xfb, 0xf0, 0xe5, 65); /* rorx r12, r13, 65 */
+    assert(r[R12] == (UINT64_C(1) << 63));
+    r[RBX] = UINT64_MAX;
+    r[RCX] = 32;
+    RUN(0xc4, 0xe2, 0x71, 0xf7, 0xc3);
+    assert(r[RAX] == UINT32_MAX); /* masked 32-bit count */
+    r[R10] = 63;
+    RUN(0xc4, 0x42, 0xaa, 0xf7, 0xc1);
+    assert(r[R8] == UINT64_MAX && x.cpu.rflags == flags);
+    CODE(0xc4, 0xe2, 0x75, 0xf7, 0xc3); /* invalid VEX.L */
+    fault(INVALID);
+}
+
+static void test_packed(void)
+{
+    reset();
+    Vector *v = x.cpu.ymm;
+    r[RDI] = DATA + PAGE - 1;
+    data[PAGE - 1] = 0xab;
+    RUN(0xc4, 0xe2, 0x7d, 0x78, 0x27); /* vpbroadcastb ymm4, [rdi] */
+    for (unsigned i = 0; i < 32; ++i) assert(v[4].b[i] == 0xab);
+    CODE(0xc4, 0xe2, 0x7d, 0x58, 0x2f); /* vpbroadcastd needs four bytes */
+    fault(PAGE_FAULT);
+    r[RDI] = DATA + PAGE - 16;
+    data[PAGE - 16] = 31;
+    for (unsigned i = 0; i < 8; i++) v[2].d[i] = UINT32_MAX;
+    RUN(0xc5, 0xed, 0xd2, 0x1f); /* count = low 64 bits of m128 */
+    for (unsigned i = 0; i < 8; i++) assert(v[3].d[i] == 1);
+    data[PAGE - 16] = 32;
+    RUN(0xc5, 0xed, 0xd2, 0x1f);
+    for (unsigned i = 0; i < 8; i++) assert(!v[3].d[i]);
+    ++r[RDI];
+    CODE(0xc5, 0xed, 0xd2, 0x1f);
+    fault(PAGE_FAULT);
+    CODE(0x0f, 0x38, 0xcc, 0x07); /* legacy SHA operand alignment */
+    fault(GENERAL_PROTECTION);
+
+    reset();
+    v[0].d[1] = 1;
+    v[1].q[3] = UINT64_MAX;
+    RUN(0x0f, 0x38, 0xcb, 0xca);
+    assert(!v[1].d[0] && v[1].d[1] == 1 && !v[1].d[2] && v[1].d[3] == 1);
+    assert(v[1].q[3] == UINT64_MAX); /* legacy SSE preserves the high half */
+    v[4].d[0] = 1;
+    RUN(0x0f, 0x38, 0xcc, 0xdc);
+    assert(v[3].d[3] == 0x02004000);
+    v[6].d[2] = 1;
+    RUN(0x0f, 0x38, 0xcd, 0xee);
+    assert(v[5].d[0] == 0xa000 && v[5].d[2] != 0);
+}
+
+static void test_fma(void)
+{
+    reset();
+    Vector *v = x.cpu.ymm;
+    /* (1 + 2^-23) * (1 - 2^-23) - 1 is exactly -2^-46, not zero. */
+    v[1].d[0] = 0x3f800001;
+    v[3].d[0] = 0x3f7ffffe;
+    v[2].d[0] = 0xbf800000;
+    RUN(0xc4, 0xe2, 0x75, 0xb8, 0xd3);
+    assert(v[2].d[0] == 0xa8800000 && x.cpu.mxcsr == 0x1f80);
+    uint32_t csr = 0;
+    assert(fma32(0x80000000, 0x3f800000, 0x80000000, &csr) == 0x80000000);
+    assert(fma32(0x7fc00001, 0x7f800002, 1, &csr) == 0x7fc00001 && csr == 1);
+    csr = 0;
+    assert(fma32(0x7f800000, 0, 1, &csr) == 0xffc00000 && csr == 1);
+    csr = 0;
+    assert(fma32(1, 0x3f000000, 0, &csr) == 0 && csr == (2 | 16 | 32));
+    x.cpu.mxcsr |= 0x8000;
+    CODE(0xc4, 0xe2, 0x75, 0xb8, 0xd3);
+    fault(UNSUPPORTED);
+}
+
 static int64_t syscall6(uint64_t no, uint64_t a, uint64_t b, uint64_t c,
                         uint64_t d, uint64_t e, uint64_t f)
 {
@@ -284,6 +372,9 @@ int main(void)
     test_faults();
     test_scalar();
     test_extensions();
+    test_bits();
+    test_packed();
+    test_fma();
     exhaustive_byte_flags();
     test_files();
     test_mapping();

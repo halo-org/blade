@@ -18,9 +18,17 @@ run_native:
     mov %rsp, host_rsp(%rip)
     stmxcsr host_mxcsr(%rip)
     ldmxcsr initial+656(%rip)
+    cmpl $0, native_avx(%rip)
+    je .Lload_sse
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         vmovdqu initial+144+32*\n(%rip), %ymm\n
     .endr
+    jmp .Lload_done
+.Lload_sse:
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movdqu initial+144+32*\n(%rip), %xmm\n
+    .endr
+.Lload_done:
     pushq initial+136(%rip)
     popfq
     .set offset, 0
@@ -49,12 +57,20 @@ snapshot:
     mov host_rsp(%rip), %rsp
     pushfq
     popq actual+136(%rip)
+    cmpl $0, native_avx(%rip)
+    je .Lsave_sse
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         vmovdqu %ymm\n, actual+144+32*\n(%rip)
     .endr
+    vzeroupper
+    jmp .Lsave_done
+.Lsave_sse:
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movdqu %xmm\n, actual+144+32*\n(%rip)
+    .endr
+.Lsave_done:
     stmxcsr actual+656(%rip)
     ldmxcsr host_mxcsr(%rip)
-    vzeroupper
     pop %r15
     pop %r14
     pop %r13
