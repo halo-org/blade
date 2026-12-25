@@ -284,15 +284,32 @@ build/blade_rel build --target=arm64 test/arm64/hello.blade -o build/hello.arm64
 build/blade_rel build --target=wasm32 test/wasm32_native/fib.blade -o build/fib.wasm
 ```
 
-[Wasm32](../src/wasm32.blade) emits freestanding WebAssembly for a subset
-with i32 operations and named calls. It supports up to 64 functions and
-127 live locals per function, including parameters. Slice parameters are
-byte addresses. The host supplies sufficient disjoint storage.
-`(meta linear-memory true)` enables additional memory operations and
-stack-only i64, f32 and v128 values. Memory bounds are not individual
-slice bounds. [The native validator](../test/wasm32_native/check_pure.sh)
-checks the module structure and compares bytes across three compiler
-stages. It does not run WebAssembly.
+[Wasm32](../src/wasm32.blade) emits a freestanding module with no imports.
+A source file can define up to 64 named functions and export several of
+them. Each function has at most 127 live i32 slots, including parameters
+and temporaries. Scalars are u32 or bool, with explicit u8 casts and
+unit results. `(meta linear-memory true)` enables additional memory
+operations and stack-only i64, f32 and v128 values. There are no general
+64-bit, signed or floating-point locals or enum tags.
+
+A slice of u8 or u32 normally takes one i32 byte address. The caller
+supplies its extent. To use `len` and enforce element bounds, put
+`(meta checked-slices true)` at module scope. In this ABI every slice
+argument takes two consecutive i32 values: the byte address and the
+element count. Each function checks the entire extent against the initial
+two memory pages (131,072 bytes), even after memory growth. Each `at` and
+`put` checks the unsigned index before scaling it. Invalid accesses trap.
+A mutable slice can be passed to a read-only parameter, not vice versa.
+
+In checked mode, byte strings are read-only byte slices. The optional
+constant u32 array starts at address zero. Decoded strings follow in
+source order without terminators. The data segment is padded to a word
+and limited to 65,536 bytes. The host must keep writable buffers disjoint
+from static data. Raw linear-memory operations do not check slice bounds.
+See [the slice example](../test/wasm32_native/slices.blade) and its
+[V8 tests](../test/wasm32_native/check.mjs). The [native validator](../test/wasm32_native/check_pure.sh)
+checks module structure and compares bytes across three compiler stages.
+It does not run WebAssembly.
 
 [ARM64](../src/arm64.blade) accepts two input forms:
 
@@ -325,5 +342,5 @@ linker. The [harness](../test/wasm32_native/canonical.mjs) compares bytes
 from three Blade compiler stages, runs dedicated WebAssembly kernels in V8
 and checks full workload outputs. With Clang 21, all eight Blade modules
 were smaller than the corresponding stripped `-Oz` reference modules
-(4,449 versus 6,629 bytes total). This compares module size, not speed or
+(4,381 versus 6,629 bytes total). This compares module size, not speed or
 coverage of the native language.
