@@ -1,0 +1,453 @@
+(module ProofControls
+  (export main)
+  (import NativeTest Mir Vcgen Kernel Solver)
+
+  (struct Corpus (layout 96 8)
+    (code (mut-slice Inst) 0)
+    (vcs (mut-slice VC) 16)
+    (cert (mut-slice u64) 32)
+    (scratch (mut-slice u64) 48)
+    (score (ref Score) 64)
+    (proved u64 72)
+    (unknown u64 80)
+    (prefixes u64 88))
+
+  (fn reset (params (c (ref Corpus))) unit
+    (uses (write c))
+    (bounds (stack 256) (steps 65536))
+
+    (body
+      (for i 0 128
+        (body
+          (put c.code i (Inst 0 0 0 0 0))))
+      (put c.code 1 (Inst 23 0 0 0 0))
+      (return unit)))
+
+  (fn accepts (params (c (ref Corpus)) (n u32)) bool
+    (uses (write c))
+    (bounds (stack 4096) (steps 68719476736))
+
+    (body
+      (return (verify c.code c.vcs 1 c.cert n c.scratch))))
+
+  (meta transcript
+    "Write the typed MIR, VC, count and certificate to fd 2. Both bootstrap and self-hosted executables must agree byte for byte, even for UNKNOWN.")
+
+  (fn trial (params (c (ref Corpus)) (kind u32) (site u32) (path u32) (expected bool))
+    u32
+    (uses linux (write c))
+    (bounds (stack 8192) (steps 1125899906842624))
+
+    (body
+      (let inst (at c.code site))
+      (var b u32 0)
+      (when (<= kind 8)
+        (body
+          (set! b path)))
+      (when (<= kind 4)
+        (body
+          (set! b inst.b)))
+      (put c.vcs 1 (VC kind site path inst.a b))
+      (for i 0 4096
+        (body
+          (put c.scratch i 0xa5a5a5a5a5a5a5a5)))
+      (let n (solve c.code c.vcs 1 c.cert c.scratch))
+      (let s c.score)
+      (call expect s (== (!= n 0) expected) 40)
+      (var count (array u32 1))
+      (put count 0 n)
+      (call expect s (== (write 2 c.code) 1536) 41)
+      (call expect s (== (write 2 c.vcs) 40) 42)
+      (call expect s (== (write 2 count) 4) 43)
+      (call expect s (== (write 2 (window c.cert 0 n)) (* 8 n)) 44)
+      (when (== n 0)
+        (body
+          (set! c.unknown (+ c.unknown 1))
+          (return 0)))
+      (set! c.proved (+ c.proved 1))
+      (for i 0 4096
+        (body
+          (put c.scratch i 0xffffffffffffffff)))
+      (call expect s (accepts c n) 45)
+      (for j 0 n
+        (body
+          (call expect s (not (accepts c j)) 46)
+          (set! c.prefixes (+ c.prefixes 1))
+          (when (== (% j 4) 0)
+            (body
+              (let saved (at c.cert j))
+              (put c.cert j 0xffffffffffffffff)
+              (call expect s (not (accepts c n)) 47)
+              (put c.cert j saved)))))
+      (return n)))
+
+  (fn logic (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 72057594037927936))
+
+    (body
+      (let s c.score)
+      (for i 1 31
+        (body
+          (call expect s (== (klit i false) (<< 1 (- i 1))) 48)
+          (call expect s (== (klit i true) (<< 1 (+ i 29))) 49)))
+      (let code c.code)
+      (for a 10 15
+        (body
+          (for b 10 15
+            (body
+              (call reset c)
+              (put code 2 (Inst 1 1 0 0 0))
+              (put code 3 (Inst 1 1 0 1 0))
+              (put code 4 (Inst (u8 a) 1 0 2 3))
+              (put code 5 (Inst (u8 b) 1 0 3 2))
+              (put code 6 (Inst 13 1 0 4 5))
+              (put code 7 (Inst 32 0 0 6 0))
+              (let equal
+                (or (== a b) (or (and (== a 12) (== b 14)) (and (== a 14) (== b 12)))))
+              (let n (trial c 10 7 1 equal))
+              (when equal
+                (body
+                  (var learned bool false)
+                  (for j 0 n
+                    (body
+                      (when
+                        (and
+                          (== (% j 4) 0)
+                          (and (== (at c.cert j) 6) (!= (at c.cert (+ j 1)) 0)))
+                        (body
+                          (set! learned true)))))
+                  (call expect s learned 50)))))))
+      (call reset c)
+      (put code 2 (Inst 1 1 0 0 0))
+      (put code 3 (Inst 28 0 0 2 0))
+      (put code 4 (Inst 29 0 0 2 0))
+      (call trial c 9 4 1 true)
+      (call expect s (not (verify code c.vcs 0 c.cert 4 c.scratch)) 51)
+      (call expect s (not (verify code c.vcs 1 c.cert 4 (window c.scratch 0 4095))) 52)
+      (call expect s (not (accepts c 0xffffffff)) 53)
+      (return unit)))
+
+  (fn compare (params (op u64) (a u64) (b u64)) bool
+    (bounds (stack 128) (steps 64))
+
+    (body
+      (when (== op 15)
+        (body
+          (return (< a b))))
+      (when (== op 16)
+        (body
+          (return (<= a b))))
+      (when (== op 17)
+        (body
+          (return (> a b))))
+      (return (>= a b))))
+
+  (meta preorders "Three representatives suffice for every total preorder of x, y, z.")
+
+  (fn transitive (params (p u64) (q u64) (r u64)) bool
+    (bounds (stack 512) (steps 32768))
+
+    (body
+      (for x 0 3
+        (body
+          (for y 0 3
+            (body
+              (for z 0 3
+                (body
+                  (when
+                    (and (compare p x y) (and (compare q y z) (not (compare r x z))))
+                    (body
+                      (return false)))))))))
+      (return true)))
+
+  (fn chain (params (c (ref Corpus)) (p u64) (q u64) (r u64) (desired bool)) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 2251799813685248))
+
+    (body
+      (call reset c)
+      (let code c.code)
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (Inst 1 4 0 1 0))
+      (put code 4 (Inst 1 4 0 2 0))
+      (put code 5 (Inst (u8 p) 1 0 2 3))
+      (put code 6 (Inst 28 0 0 5 0))
+      (put code 7 (Inst (u8 q) 1 0 3 4))
+      (put code 8 (Inst 28 0 0 7 0))
+      (put code 9 (Inst (u8 r) 1 0 2 4))
+      (put code 10 (Inst 32 0 0 9 0))
+      (call trial c 10 10 1 desired)
+      (return unit)))
+
+  (fn difference (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 32768) (steps 288230376151711744))
+
+    (body
+      (for p 15 19
+        (body
+          (for q 15 19
+            (body
+              (for r 15 19
+                (body
+                  (call chain c p q r (transitive p q r))))))))
+      (call chain c 16 16 15 false)
+      (call chain c 16 15 15 true)
+      (call reset c)
+      (let code c.code)
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (Inst 2 4 0 5 0))
+      (put code 4 (Inst 2 4 0 6 0))
+      (put code 5 (Inst 16 1 0 2 3))
+      (put code 6 (Inst 28 0 0 5 0))
+      (put code 7 (Inst 17 1 0 4 2))
+      (put code 8 (Inst 29 0 0 7 0))
+      (call trial c 9 8 1 true)
+      (set! (field (at code 4) a) 5)
+      (call trial c 9 8 1 false)
+      (return unit)))
+
+  (fn congruence (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 9007199254740992))
+
+    (body
+      (call reset c)
+      (let code c.code)
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (Inst 1 4 0 1 0))
+      (put code 4 (Inst 1 4 0 2 0))
+      (put code 5 (Inst 13 1 0 2 3))
+      (put code 6 (Inst 28 0 0 5 0))
+      (put code 7 (Inst 13 1 0 3 4))
+      (put code 8 (Inst 28 0 0 7 0))
+      (put code 9 (Inst 3 4 0 2 3))
+      (put code 10 (Inst 3 4 0 4 3))
+      (put code 11 (Inst 13 1 0 9 10))
+      (put code 12 (Inst 32 0 0 11 0))
+      (call trial c 10 12 1 true)
+      (set! (field (at code 10) op) 4)
+      (call trial c 10 12 1 false)
+      (call reset c)
+      (put code 2 (Inst 1 11 0 0 0))
+      (put code 3 (Inst 1 4 0 1 0))
+      (put code 4 (Inst 1 4 0 2 0))
+      (put code 5 (Inst 1 4 0 3 0))
+      (put code 6 (Inst 13 1 0 3 4))
+      (put code 7 (Inst 28 0 0 6 0))
+      (put code 8 (Inst 21 0 5 2 3))
+      (put code 9 (Inst 19 4 0 2 4))
+      (put code 10 (Inst 13 1 0 9 5))
+      (put code 11 (Inst 32 0 0 10 0))
+      (call trial c 10 11 1 true)
+      (set! (field (at code 6) op) 14)
+      (call trial c 10 11 1 false)
+      (return unit)))
+
+  (fn bit-identities (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 36028797018963968))
+
+    (body
+      (let code c.code)
+      (var masks (array u64 6))
+      (put masks 2 255)
+      (put masks 3 65535)
+      (put masks 4 0xffffffff)
+      (put masks 5 0xffffffffffffffff)
+      (for ty 2 6
+        (body
+          (call expect c.score (== (kmask ty) (at masks ty)) 54)
+          (call reset c)
+          (put code 2 (Inst 1 (u8 ty) 0 0 0))
+          (put code 3 (Inst 1 (u8 ty) 0 1 0))
+          (put code 4 (Inst 11 (u8 ty) 0 2 3))
+          (put code 5 (Inst 10 (u8 ty) 0 2 4))
+          (put code 6 (Inst 13 1 0 2 5))
+          (put code 7 (Inst 32 0 0 6 0))
+          (call trial c 10 7 1 true)
+          (set! (field (at code 4) op) 12)
+          (call trial c 10 7 1 false)
+          (put code 4 (Inst 3 (u8 ty) 0 2 3))
+          (put code 5 (Inst 4 (u8 ty) 0 4 3))
+          (put code 6 (Inst 13 1 0 5 2))
+          (call trial c 10 7 1 true)
+          (set! (field (at code 5) op) 3)
+          (call trial c 10 7 1 false)))
+      (return unit)))
+
+  (fn safety (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 18014398509481984))
+
+    (body
+      (call reset c)
+      (let code c.code)
+      (put code 2 (Inst 2 2 0 254 0))
+      (put code 3 (Inst 2 2 0 1 0))
+      (put code 4 (Inst 3 2 0 2 3))
+      (call trial c 1 4 1 true)
+      (set! (field (at code 3) a) 2)
+      (call trial c 1 4 1 false)
+      (put code 5 (Inst 6 2 0 2 3))
+      (call trial c 3 5 1 true)
+      (set! (field (at code 3) a) 0)
+      (call trial c 3 5 1 false)
+      (put code 6 (Inst 8 2 0 2 3))
+      (call trial c 4 6 1 true)
+      (set! (field (at code 3) a) 8)
+      (call trial c 4 6 1 false)
+      (call reset c)
+      (put code 2 (Inst 1 10 0 0 0))
+      (put code 3 (Inst 1 4 0 1 0))
+      (put code 4 (Inst 20 4 0 2 0))
+      (put code 5 (Inst 15 1 0 3 4))
+      (put code 6 (Inst 28 0 0 5 0))
+      (put code 7 (Inst 19 4 0 2 3))
+      (call trial c 2 7 1 true)
+      (set! (field (at code 5) op) 16)
+      (call trial c 2 7 1 false)
+      (set! (field (at code 5) op) 15)
+      (put code 6 (Inst 24 0 0 5 9))
+      (set! (field (at code 7) op) 23)
+      (put code 8 (Inst 19 4 0 2 3))
+      (call trial c 2 8 7 true)
+      (put code 9 (Inst 23 0 0 0 0))
+      (put code 10 (Inst 25 0 0 7 0))
+      (call trial c 2 8 7 false)
+      (return unit)))
+
+  (fn induction (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 18014398509481984))
+
+    (body
+      (call reset c)
+      (let code c.code)
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (Inst 2 4 0 0 0))
+      (put code 4 (Inst 2 4 0 1 0))
+      (put code 5 (Inst 23 0 0 0 0))
+      (put code 6 (Inst 26 4 0 3 14))
+      (put code 7 (Inst 16 1 0 6 2))
+      (put code 8 (Inst 30 0 0 7 0))
+      (put code 9 (Inst 4 4 0 2 6))
+      (put code 10 (Inst 31 0 0 9 0))
+      (put code 11 (Inst 15 1 0 6 2))
+      (put code 12 (Inst 24 0 0 11 16))
+      (put code 13 (Inst 23 0 0 0 0))
+      (put code 14 (Inst 3 4 0 6 4))
+      (put code 15 (Inst 25 0 0 5 0))
+      (put code 16 (Inst 23 0 0 0 0))
+      (call trial c 5 8 5 true)
+      (call trial c 6 8 5 true)
+      (call trial c 7 10 5 true)
+      (call trial c 8 10 5 true)
+      (put code 17 (Inst 25 0 0 13 0))
+      (call trial c 6 8 5 false)
+      (call trial c 8 10 5 false)
+      (set! (field (at code 17) a) 1)
+      (set! (field (at code 3) a) 1)
+      (call trial c 5 8 5 false)
+      (set! (field (at code 11) op) 16)
+      (call trial c 6 8 5 false)
+      (call trial c 8 10 5 false)
+      (return unit)))
+
+  (fn forged (params (c (ref Corpus))) unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 9007199254740992))
+
+    (body
+      (let code c.code)
+      (let proof-data c.cert)
+      (let s c.score)
+      (call reset c)
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (Inst 1 4 0 1 0))
+      (put code 4 (Inst 15 1 0 2 3))
+      (put code 5 (Inst 32 0 0 4 0))
+      (call trial c 10 5 1 false)
+      (for i 0 8
+        (body
+          (put proof-data i 0)))
+      (put proof-data 4 6)
+      (for op 0 11
+        (body
+          (for arg 0 10
+            (body
+              (put proof-data 0 op)
+              (put proof-data 1 arg)
+              (call expect s (not (accepts c 8)) 55)
+              (put proof-data 1 0xffffffffffffffff)
+              (call expect s (not (accepts c 8)) 56)))))
+      (set! (field (at c.vcs 1) site) 128)
+      (call expect s (not (accepts c 8)) 57)
+      (call reset c)
+      (put code 2 (Inst 2 1 0 1 0))
+      (put code 3 (Inst 2 1 0 0 0))
+      (put code 4 (Inst 32 0 0 2 0))
+      (call trial c 10 4 1 true)
+      (for i 0 12
+        (body
+          (put proof-data i 0)))
+      (put proof-data 0 3)
+      (put proof-data 1 2)
+      (put proof-data 4 3)
+      (put proof-data 5 3)
+      (put proof-data 8 7)
+      (put proof-data 9 2)
+      (call expect s (not (accepts c 12)) 58)
+      (call expect s (not (verify code c.vcs 1 (window proof-data 8 4) 4 c.scratch)) 59)
+      (call reset c)
+      (put code 2 (Inst 2 1 0 0 0))
+      (put code 3 (Inst 28 0 0 2 0))
+      (put code 4 (Inst 1 1 0 0 0))
+      (put code 5 (Inst 32 0 0 4 0))
+      (call trial c 10 5 1 true)
+      (for i 0 12
+        (body
+          (put proof-data i 0)))
+      (put proof-data 0 1)
+      (put proof-data 1 3)
+      (put proof-data 4 3)
+      (put proof-data 5 2)
+      (put proof-data 8 7)
+      (put proof-data 9 2)
+      (call expect s (accepts c 12) 60)
+      (set! (field (at code 3) op) 32)
+      (call expect s (not (accepts c 12)) 61)
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 131072) (heap 73728) (steps 1152921504606846976))
+
+    (body
+      (var score Score)
+      (var corpus Corpus)
+      (let c (ref corpus))
+      (set! c.score (ref score))
+      (set! c.code (view-as Inst (mmap 1536)))
+      (set! c.vcs (view-as VC (mmap 40)))
+      (set! c.cert (view-as u64 (mmap 32768)))
+      (set! c.scratch (view-as u64 (mmap 32768)))
+      (call logic c)
+      (call difference c)
+      (call congruence c)
+      (call bit-identities c)
+      (call safety c)
+      (call induction c)
+      (call forged c)
+      (call expect c.score (== (+ c.proved c.unknown) 136) 62)
+      (call write 1 "proved=")
+      (call report c.proved)
+      (call write 1 " unknown=")
+      (call report c.unknown)
+      (call write 1 " proof_prefixes_rejected=")
+      (call report c.prefixes)
+      (call write 1 " proof_checks=")
+      (call report (field c.score checks))
+      (call write 1 "\n")
+      (return 0))))
