@@ -1,0 +1,134 @@
+(module NativeCompiler
+  (export main)
+  (import NativeTest Lex Parse Fmt Check Mir Vcgen Solver Kernel Opt X64 Elf64 TVal)
+  (fn tree (params (s (ref Score)) (src (slice u8))) (slice Node)
+    (uses linux (read src) (write s))
+    (bounds (stack 8192) (heap 917504) (steps 4294967296))
+    (body
+      (let tokens (view-as Token (mmap 393216)))
+      (let nodes (view-as Node (mmap 524288)))
+      (let count (lex src tokens))
+      (call expect s (> count 0) 50)
+      (let size (parse (window tokens 0 count) nodes))
+      (call expect s (> size 0) 51)
+      (return (window nodes 0 size))))
+  (fn roundtrip (params (s (ref Score)) (src (slice u8))) unit
+    (uses linux (read src) (write s))
+    (bounds (stack 131072) (heap 2097152) (steps 17592186044416))
+    (body
+      (let nodes (tree s src))
+      (let output (mmap 65536))
+      (let n (fmt src nodes output))
+      (call expect s (> n 0) 52)
+      (let canonical (window output 0 n))
+      (let again (tree s canonical))
+      (call expect s (== (len again) (len nodes)) 53)
+      (for i 0 (len nodes)
+        (body
+          (let a (at nodes i))
+          (let b (at again i))
+          (call expect s (== (field a kind) (field b kind)) 54)
+          (call expect s (== (field a end) (field b end)) 55)
+          (call expect s
+            (same
+              (window src (field a start) (field a size))
+              (window canonical (field b start) (field b size))) 56)))
+      (let final (mmap 65536))
+      (let m (fmt canonical again final))
+      (call expect s (same canonical (window final 0 m)) 57)
+      (return unit)))
+  (fn translate (params (s (ref Score)) (fs (mut-slice Proc)) (release bool)) unit
+    (uses linux (write fs s))
+    (bounds (stack 8192) (heap 131072) (steps 4398046511104))
+    (body
+      (var image Buffer)
+      (var proof Buffer)
+      (let o (ref image))
+      (let cert (ref proof))
+      (set! (field o data) (mmap 65536))
+      (set! (field cert data) (mmap 65536))
+      (call expect s (link fs 0 release o) 58)
+      (call expect s (== (field (at fs 0) release) release) 59)
+      (call expect s (> (field o used) 140) 60)
+      (call expect s (same (window (field o data) 1 3) "ELF") 61)
+      (call expect s (prove fs 0 o cert) 62)
+      (call expect s (same (window (field cert data) 0 4) "BTV1") 63)
+      (call expect s (replay-image fs 0 o cert) 64)
+      (let end (- (field cert used) 1))
+      (let saved (at (field cert data) end))
+      (put (field cert data) end (^ saved 1))
+      (call expect s (not (replay-image fs 0 o cert)) 65)
+      (put (field cert data) end saved)
+      (put (field o data) 120 (^ (at (field o data) 120) 1))
+      (call expect s (not (replay-image fs 0 o cert)) 66)
+      (return unit)))
+  (fn pipeline (params (s (ref Score)) (src (slice u8)) (valid bool)) unit
+    (uses linux (read src) (write s))
+    (bounds (stack 65536) (heap 4194304) (steps 72057594037927936))
+    (body
+      (let nodes (tree s src))
+      (let facts (view-as Fact (mmap 131072)))
+      (let info (window facts 0 (len nodes)))
+      (call expect s (check src nodes info) 67)
+      (var fn-id u32 0)
+      (for i 0 (len nodes)
+        (body
+          (when (== (field (at nodes i) kind) TokFn)
+            (body
+              (set! fn-id i)))))
+      (let storage (view-as Inst (mmap 3084)))
+      (let end (lower nodes info fn-id storage))
+      (call expect s (> end 1) 68)
+      (let code (window storage 0 end))
+      (let vcs (view-as VC (mmap 20500)))
+      (let stop (vcgen code end vcs))
+      (call expect s (> stop 1) 69)
+      (let goals (window vcs 0 stop))
+      (let cert (view-as u64 (mmap 32768)))
+      (let scratch (view-as u64 (mmap 32768)))
+      (var failed bool false)
+      (for i 1 stop
+        (body
+          (let count (solve code goals i cert scratch))
+          (if (== count 0)
+            (body
+              (set! failed true))
+            (body
+              (call expect s (verify code goals i cert count scratch) 70)
+              (put cert 0 0xffffffffffffffff)
+              (call expect s (not (verify code goals i cert count scratch)) 71)
+              (call expect s
+                (not (verify code goals i cert (- count 1) scratch)) 72)))))
+      (call expect s (!= valid failed) 73)
+      (when failed
+        (body
+          (return unit)))
+      (let fs (view-as Proc (mmap 72)))
+      (let p (ref (at fs 0)))
+      (set! (field p code) storage)
+      (set! (field p plan) (view-as Step (mmap 26728)))
+      (set! (field p end) end)
+      (set! (field p node) fn-id)
+      (set! (field p obligations) (- stop 1))
+      (set! (field p verified) true)
+      (call translate s fs false)
+      (call translate s fs true)
+      (return unit)))
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 262144) (heap 16777216) (steps 144115188075855872))
+    (body
+      (var score Score)
+      (let s (ref score))
+      (let source (mmap 65536))
+      (let n (read 0 source))
+      (call expect s (and (> n 0) (< n 65536)) 74)
+      (call roundtrip s (window source 0 n))
+      (call pipeline s
+        "(module Good (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return (+ 3 6)))))"
+        true)
+      (call pipeline s
+        "(module Bad (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return (/ 3 0)))))"
+        false)
+      (call report (field s checks))
+      (return 0))))
