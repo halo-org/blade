@@ -13,6 +13,14 @@
       (ensures (== result (<< (u64 1) (- i 1)))))
     (body
       (return (<< (u64 1) (- i 1)))))
+  (fn klit (params (i u64) (negative bool)) u64
+    (uses)
+    (bounds (stack 56) (heap 0) (steps 32))
+    (spec
+      (requires (>= i 1) (<= i 30))
+      (ensures (literal_bit i negative result)))
+    (body
+      (return (<< (kbit i) (* 30 (u64 negative))))))
   (fn kflip (params (m u64)) u64
     (uses)
     (bounds (stack 32) (heap 0) (steps 12))
@@ -141,21 +149,13 @@
       (return (| (u64 (field x a)) (<< (u64 (field x b)) 32)))))
   (fn kmask (params (ty u64)) u64
     (uses)
-    (bounds (stack 24) (heap 0) (steps 24))
+    (bounds (stack 40) (heap 0) (steps 24))
     (spec
       (requires (>= ty 2) (<= ty 5))
       (ensures (unsigned_max ty result)))
     (body
-      (when (== ty 2)
-        (body
-          (return 255)))
-      (when (== ty 3)
-        (body
-          (return 65535)))
-      (when (== ty 4)
-        (body
-          (return 0xffffffff)))
-      (return (| (<< (u64 0xffffffff) 32) 0xffffffff))))
+      (let bits (<< 8 (- ty 2)))
+      (return (>> (u64 0xffffffffffffffff) (- 64 bits)))))
   (fn kentry (params (code (slice Inst)) (path u64)) u64
     (uses (read code))
     (bounds (stack 96) (heap 0) (steps 2000000))
@@ -524,10 +524,7 @@
               (when (or (or (== x 0) (>= x i)) (or (== y 0) (>= y i)))
                 (body
                   (return false)))))
-          (var lit u64 (kbit i))
-          (when (== op 14)
-            (body
-              (set! lit (<< lit 30))))
+          (let lit (klit i (== op 14)))
           (when (and (or (== op 13) (== op 14)) (!= (& m lit) 0))
             (body
               (set! seen (| seen lit))
@@ -597,7 +594,7 @@
     "Three independent bit variables and one shared carry per cut. Check every carry-in and closure of all outgoing carries below the MSB.")
   (fn kbv (params (code (slice Inst)) (i u64) (s (mut-slice u64))) bool
     (uses (read code) (write s))
-    (bounds (stack 280) (heap 0) (steps 500000))
+    (bounds (stack 288) (heap 0) (steps 500000))
     (spec
       (requires (< i 31) (< i (len code)) (>= (len s) 4096))
       (ensures (implies result (word_equality code i))))
@@ -612,6 +609,10 @@
       (when (or (< ty 2) (> ty 5))
         (body
           (return false)))
+      (when (or (== a 0) (== b 0))
+        (body
+          (return false)))
+      (let required (| (kbit a) (kbit b)))
       (let mask (kmask ty))
       (for v 0 16
         (invariant (all_bit_assignments_checked code i v))
@@ -631,7 +632,7 @@
                 (body
                   (when (and (== op 1) (< vars 3))
                     (body
-                      (put s (+ 2048 j) (* (& (>> v vars) 1) (kmask ty)))
+                      (put s (+ 2048 j) (* (& (>> v vars) 1) mask))
                       (set! known (| known (kbit j)))
                       (set! vars (+ vars 1))))
                   (when (== op 2)
@@ -671,10 +672,7 @@
                             (body
                               (put s (+ 2048 j) (^ l r))))
                           (set! known (| known (kbit j)))))))))))
-          (when (or (== a 0) (== b 0))
-            (body
-              (return false)))
-          (when (or (== (& known (kbit a)) 0) (== (& known (kbit b)) 0))
+          (when (!= (& known required) required)
             (body
               (return false)))
           (when (!= (at s (+ 2048 a)) (at s (+ 2048 b)))
@@ -691,7 +689,7 @@
       (arg u64)
       (s (mut-slice u64))) u64
     (uses (read code) (write s))
-    (bounds (stack 520) (heap 0) (steps 34000000))
+    (bounds (stack 496) (heap 0) (steps 34000000))
     (spec
       (requires
         (<= end 31)
@@ -732,7 +730,6 @@
       (when (!= (field t ty) 1)
         (body
           (return 0)))
-      (var out u64 (kbit i))
       (when (== rule 2)
         (body
           (when (or (> arg 3) (or (< op 10) (> op 14)))
@@ -746,14 +743,6 @@
               (return 0)))
           (let a (!= (& arg 1) 0))
           (let b (!= (& arg 2) 0))
-          (var left u64 (kbit x))
-          (var right u64 (kbit y))
-          (when a
-            (body
-              (set! left (<< left 30))))
-          (when b
-            (body
-              (set! right (<< right 30))))
           (var value bool (!= a b))
           (when (== op 10)
             (body
@@ -764,30 +753,18 @@
           (when (== op 13)
             (body
               (set! value (== a b))))
-          (when (not value)
-            (body
-              (set! out (<< out 30))))
-          (return (| out (| left right)))))
+          (return (| (klit i (not value)) (| (klit x a) (klit y b))))))
       (when (== rule 3)
         (body
           (when (== op 2)
             (body
-              (if (== (kvalue code i) 0)
-                (body
-                  (return (<< out 30)))
-                (body
-                  (return out)))))
+              (return (klit i (== (kvalue code i) 0)))))
           (when (kbv code i s)
             (body
-              (return out)))))
-      (when (== rule 5)
+              (return (kbit i))))))
+      (when (and (== rule 5) (keuf code path end i arg s))
         (body
-          (when (keuf code path end i arg s)
-            (body
-              (when (== op 14)
-                (body
-                  (set! out (<< out 30))))
-              (return (| out (kflip arg)))))))
+          (return (| (klit i (== op 14)) (kflip arg)))))
       (return 0)))
   (fn verify
     (params
