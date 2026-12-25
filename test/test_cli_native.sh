@@ -82,11 +82,14 @@ batch core
 audit_all() {
     tool=$1; out=$2; shift 2
     : >"$out"
-    for prefix in 'src/*|examples/*' 'bench/*' 'grammar/*'; do
+    for prefix in 'src/compiler' 'src/std/*|examples/*' 'bench/*' 'grammar/*'; do
         : >"$tmp/group"
         for f do
             case $prefix:$f in
-                'src/*|examples/*':src/*|'src/*|examples/*':examples/*) printf '%s
+                'src/compiler':src/std/*) ;;
+                'src/compiler':src/*) printf '%s
+' "$f" >>"$tmp/group" ;;
+                'src/std/*|examples/*':src/std/*|'src/std/*|examples/*':examples/*) printf '%s
 ' "$f" >>"$tmp/group" ;;
                 'bench/*':bench/*) printf '%s
 ' "$f" >>"$tmp/group" ;;

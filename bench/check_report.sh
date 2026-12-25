@@ -39,7 +39,23 @@ cmp "$bin/blade1" "$d/self" >&2
 "$cc" --mode=release src/*.blade -o "$d/self"
 cmp "$bin/blade_rel" "$d/self" >&2
 "$cc" audit --status src/*.blade >"$d/compiler"
-"$cc" audit --status src/*.blade src/std/*.blade >"$d/src"
+"$cc" audit --status src/std/*.blade >"$d/std"
+sum_status() {
+    p=0 u=0 e=0 b=0
+    for f do
+        summary=$(grep '^proved_clauses=' "$f")
+        old_ifs=$IFS
+        IFS='= '
+        set -- $summary
+        IFS=$old_ifs
+        p=$((p + $2)) u=$((u + $4)) e=$((e + $6)) b=$((b + $8))
+    done
+    printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d
+'         "$p" "$u" "$e" "$b"
+}
+grep -v '^proved_clauses=' "$d/compiler" >"$d/src"
+grep -v '^proved_clauses=' "$d/std" >>"$d/src"
+sum_status "$d/compiler" "$d/std" >>"$d/src"
 "$d/profile" "$bin/blade1" >"$d/dev"
 "$d/profile" "$bin/blade_rel" >"$d/release"
 cat "$d/compiler" "$d/src" "$d/dev" "$d/release" >"$d/input"

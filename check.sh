@@ -14,7 +14,8 @@ build=
 record() {
     case $1 in *'
 '*) echo 'newline in source path' >&2; exit 1;; esac
-    printf '%s\n' "$1" >>"$tmp/files"
+    printf '%s
+' "$1" >>"$tmp/files"
     count=$((count+1))
 }
 walk() {
@@ -62,6 +63,61 @@ grouped() {
         printf ',%03d' "$(($1 % 1000))"
     fi
 }
+blade=$build/blade_rel
+seen=' '
+proved=0
+unproved=0
+unproved_export=0
+unproved_bounds=0
+: >"$tmp/all-view"
+
+check_group() {
+    if [ "$core" = yes ]; then
+        "$blade" check "$@"
+        "$blade" core "$@"
+    fi
+    for file do
+        "$blade" fmt "$file" >"$tmp/fmt"
+        cmp "$file" "$tmp/fmt" >&2 || { echo "not canonical: $file" >&2; exit 1; }
+    done
+    "$blade" audit "$@" >"$tmp/view"
+    # Require identical compact headers, invariants and trust in both modes.
+    "$build/blade1" audit "$@" >"$tmp/dev-view"
+    cmp "$tmp/view" "$tmp/dev-view" >&2
+    while read -r tag name rest; do
+        case $tag in
+            module)
+                case $seen in *" $name "*) echo "duplicate module: $name" >&2; exit 1;; esac
+                seen="$seen$name " ;;
+            trust)
+                while :; do
+                    case $rest in *'(external '*) rest=${rest#*'(external '};; *) break;; esac
+                    dep=${rest%%')'*}
+                    case $external in
+                        *" $dep "*) ;;
+                        *) echo "missing import: $dep" >&2; exit 1;;
+                    esac
+                    rest=${rest#*')'}
+                done ;;
+        esac
+    done <"$tmp/view"
+    # Keep stdout byte-identical to the public trust view.
+    "$blade" audit --status "$@" >"$tmp/status"
+    "$build/blade1" audit --status "$@" >"$tmp/dev-status"
+    cmp "$tmp/status" "$tmp/dev-status" >&2
+    summary=$(grep '^proved_clauses=' "$tmp/status")
+    old_ifs=$IFS
+    IFS='= '
+    set -- $summary
+    IFS=$old_ifs
+    [ "$1" = proved_clauses ] && [ "$3" = unproved_clauses ] &&         [ "$5" = unproved_export_clauses ] && [ "$7" = unproved_bounds ]
+    proved=$((proved + $2))
+    unproved=$((unproved + $4))
+    unproved_export=$((unproved_export + $6))
+    unproved_bounds=$((unproved_bounds + $8))
+    cat "$tmp/view" >>"$tmp/all-view"
+}
+
 if [ "$count" = 0 ]; then
     hex=$(wc -c <"$build/hex0")
     asm=$(wc -c <"$build/asm0")
@@ -70,47 +126,27 @@ if [ "$count" = 0 ]; then
     sizes="$sizes = $(grouped "$((hex + asm))"). Lisp0: $(grouped "$lisp") bytes."
     for doc in "$root/README.md" "$root/docs/architecture.md"; do
         if [ "$(grep '^Seed bytes:' "$doc")" != "$sizes" ]; then
-            printf '%s: expected %s\n' "$doc" "$sizes" >&2
+            printf '%s: expected %s
+' "$doc" "$sizes" >&2
             exit 1
         fi
     done
-    walk "$root/src"
+    # Audit the compiler and stdlib as separate closed groups when src/ exceeds 64 files.
+    set --
+    for path in "$root/src"/*.blade; do
+        if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    done
+    check_group "$@"
+    set --
+    for path in "$root/src/std"/*.blade; do
+        if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    done
+    if [ "$#" -gt 0 ]; then check_group "$@"; fi
+else
+    set --
+    while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
+    check_group "$@"
 fi
-while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
-blade=$build/blade_rel
-if [ "$core" = yes ]; then
-    "$blade" check "$@"
-    "$blade" core "$@"
-fi
-for file do
-    "$blade" fmt "$file" >"$tmp/fmt"
-    cmp "$file" "$tmp/fmt" >&2 || { echo "not canonical: $file" >&2; exit 1; }
-done
-"$blade" audit "$@" >"$tmp/view"
-# Require identical compact headers, invariants and trust in both modes.
-"$build/blade1" audit "$@" >"$tmp/dev-view"
-cmp "$tmp/view" "$tmp/dev-view" >&2
-seen=' '
-while read -r tag name rest; do
-    case $tag in
-        module)
-            case $seen in *" $name "*) echo "duplicate module: $name" >&2; exit 1;; esac
-            seen="$seen$name " ;;
-        trust)
-            while :; do
-                case $rest in *'(external '*) rest=${rest#*'(external '};; *) break;; esac
-                dep=${rest%%')'*}
-                case $external in
-                    *" $dep "*) ;;
-                    *) echo "missing import: $dep" >&2; exit 1;;
-                esac
-                rest=${rest#*')'}
-            done ;;
-    esac
-done <"$tmp/view"
-# Keep stdout byte-identical to the public trust view.
-"$blade" audit --status "$@" >"$tmp/status"
-"$build/blade1" audit --status "$@" >"$tmp/dev-status"
-cmp "$tmp/status" "$tmp/dev-status" >&2
-grep '^proved_clauses=' "$tmp/status" >&2
-cat "$tmp/view"
+printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d
+'     "$proved" "$unproved" "$unproved_export" "$unproved_bounds" >&2
+cat "$tmp/all-view"
