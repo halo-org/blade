@@ -121,7 +121,8 @@ printf 'native_files=%d core_files=%d full_s1_only=%d audit_files=%d\n' \
 printf 'compact (lines words bytes): '; wc -lwc <"$tmp/all"
 
 # Closed developer sets reject unknown imports and noncanonical bytes.
-./check.sh --built "$D" >"$tmp/public"
+./check.sh --built "$D" >"$tmp/public" 2>"$tmp/summary"
+grep -Eq '^proved_clauses=[0-9]+ unproved_clauses=[0-9]+ ' "$tmp/summary"
 grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/public"
 ./check.sh --built "$D" --full --external std --external vec grammar/examples >"$tmp/view"
 grep -Fq 'trust Elf64 Elf64.put8' "$tmp/view"
@@ -136,6 +137,68 @@ ln -s .. "$tmp/source set/nested dir/cycle"
 ./check.sh --built "$D" "$tmp/source set" >"$tmp/recursive"
 "$blade" audit grammar/examples/kernel.blade >"$tmp/single"
 cmp "$tmp/single" "$tmp/recursive"
+
+# Actual Direct preflight, including cross-module calls. Status and strict
+# report the same clauses, but only strict rejects unproved public claims.
+reject 1 audit --status
+reject 1 audit --strict
+report() {
+    expected=$1
+    shift
+    "$D/blade1" audit --status "$@" >"$tmp/dev"
+    "$blade" audit --status "$@" >"$tmp/status"
+    cmp "$tmp/dev" "$tmp/status"
+    rc=0
+    "$blade" audit --strict "$@" >"$tmp/strict" || rc=$?
+    [ "$rc" = "$expected" ]
+    cmp "$tmp/status" "$tmp/strict"
+    if [ "$expected" != 0 ]; then controls=$((controls + 1)); fi
+}
+line() { grep -Fxq "$1" "$tmp/status"; }
+checked=test/multimodule/checked.blade
+report 0 test/blade/audit_proved.blade "$checked"
+line '  ensures [proved] (== result 9)'
+line '  ensures [proved] (<= result (len a))'
+line '  invariant [proved] (<= i n)'
+line '  requires [proved] (and (> x 0) (< x 42))'
+line '  requires [proved] (< i (len s))'
+line '  bounds [unproved] (stack 64)'
+line '  bounds [unproved] (heap 0)'
+line '  bounds [unproved] (steps 64)'
+line 'proved_clauses=10 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=12'
+# Refining parameters at definition time is not proof at a call site.
+report 6 "$checked"
+line '  requires [unproved] (and (> x 0) (< x 42))'
+line '  requires [unproved] (< i (len s))'
+line 'proved_clauses=4 unproved_clauses=2 unproved_export_clauses=2 unproved_bounds=6'
+# Mixed clauses, one missed call or return, and an abstract loop.
+report 6 test/blade/audit_partial.blade
+line '  inv [unproved] (<= self.used 32)'
+line '  ensures [unproved] (sorted a)'
+line '  ensures [unproved] (permutation (old a) a)'
+line '  requires [unproved] (valid-writer w)'
+line '  ensures [proved] (== result 9)'
+line '  ensures [unproved] (and (<= result 9) (published w))'
+line '  requires [unproved] (<= x 9)'
+line '  ensures [unproved] (== result 9)'
+line '  invariant [unproved] (<= i n)'
+line 'proved_clauses=2 unproved_clauses=10 unproved_export_clauses=9 unproved_bounds=8'
+report 6 src/cache.blade
+line '  ensures [unproved] (== out (sha256.digest input))'
+# Struct invariants alone affect strict, but private claims do not.
+probe="$tmp/contract"
+printf '%s\n' '(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))' >"$probe"
+report 6 "$probe"
+line 'proved_clauses=0 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=0'
+printf '%s\n' '(module Private (export) (import) (fn hidden (params) u64 (bounds (stack 32) (steps 16)) (spec (ensures (opaque result))) (body (return 1))))' >"$probe"
+report 0 "$probe"
+line 'private fn Private.hidden'
+line '  ensures [unproved] (opaque result)'
+# A failed VC remains fatal even when the clause has a supported form.
+printf '%s\n' '(module Wrong (export main) (import) (fn main (params) u64 (bounds (stack 32) (steps 16)) (spec (ensures (== result 9))) (body (return 8))))' >"$probe"
+"$blade" audit "$probe" >"$tmp/plain"
+reject 6 audit --status "$probe"
+reject 6 audit --strict "$probe"
 
 # Private axioms, cyclic imports and references from a proof-only slot.
 a=$tmp/a.blade

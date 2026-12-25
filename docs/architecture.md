@@ -82,6 +82,42 @@ external dependency. Use `--full` for full S1 instead of Core. To inspect
 all function headers, including private ones, the compiler contract tests
 use [Fmt.audit](../src/fmt.blade), not the compact public view.
 
+### Contract proof status
+
+```sh
+build/blade_rel audit --status test/blade/audit_proved.blade test/multimodule/checked.blade
+build/blade_rel audit --strict grammar/examples/quicksort.blade
+```
+
+Both commands apply the usual source audit checks, then run Direct's
+[preflight](../src/direct.blade) on the supplied files. They report each
+public and private clause once. For example, the first command reports
+`ensures [proved] (== result 9)`. The second reports
+`ensures [unproved] (sorted a)`. Only `--strict` exits 6 for unproved
+exported `requires`, `ensures` or struct `inv` clauses. It prints the report
+before exiting. A failed verification condition stops either command without
+a report, just as it stops compilation.
+
+- `[proved]` means that the kernel replayed every generated obligation for
+  that expression, including each part of an `and`. A skipped check at any
+  observed site or no checks at all means `[unproved]`.
+- `requires` covers calls observed in these files, not future clients. The
+  assumptions used to analyze the function body do not count as calls.
+  `ensures` covers the returns Direct checks, including implicit fallthrough.
+  Loop `invariant` clauses need an entry check and all applicable back-edge
+  checks in a closed loop. They are internal, not exported obligations.
+- Struct `inv` clauses get a field-name check, not a preservation proof.
+  Uninterpreted predicates and proof hints do not supply evidence.
+- Explicit `stack`, `heap` and `steps` bounds are separate. They appear as
+  `[unproved]` and do not affect `--strict`. This source audit does not emit
+  an ELF for TVal or run `--nonfunc`. It is not a build or a type check.
+
+`check.sh` compares the two native compilers' reports and prints their totals
+on stderr, keeping the compact trust view on stdout. `proved_clauses` and
+`unproved_clauses` count explicit logical clauses, including private and loop
+clauses. `unproved_export_clauses` is the subset that fails `--strict`.
+`unproved_bounds` counts explicit resource bounds separately.
+
 ## Native x86-64 interfaces
 
 [Main](../src/main.blade) chooses the pipeline by command syntax. The number
