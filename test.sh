@@ -174,6 +174,8 @@ if [ "$full" -eq 1 ]; then
     run 'seed ELF audit' 'seed_elf_checks seed_elf_controls' ./test/blade/check_seed_elf_audit.sh build
     run 'frontend controls' 'table_and_arena_checks frontend_rejections frontend_positives
         depth_controls frontend_roundtrips erasure_checks' ./test/blade/check_frontend_controls.sh build
+    run 'frontend properties' 'frontend_valid frontend_invalid frontend_fuzz_controls' \
+        ./test/blade/check_frontend_fuzz.sh build
     run 'compiler units' 'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches
         proof_checks boot_proof_matches backend_checks boot_cli_cases boot_backend_runs
         backend_interface_checks library_checks digest_pairs byte_comparisons
