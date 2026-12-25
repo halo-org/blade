@@ -7,6 +7,8 @@ cc=${1:-build/blade_rel}
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 for mode in dev release; do
+    "$cc" --mode="$mode" test/blade/leaf_ops.blade -o "$d/leaf"
+    "$d/leaf"
     "$cc" --mode="$mode" bench/blade/lib/{bits32,load8,splat8}.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [[ $mode == release ]]; then
