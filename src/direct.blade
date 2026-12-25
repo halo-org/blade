@@ -4608,7 +4608,52 @@
       (return n)))
 
   (meta ordered-f32
-    "YMM0..3 hold distinct local accumulators. YMM4..7 carry independent products. Advance RSI and RDI by subtracting a signed byte (-32 through -128) and compare RSI with the checked end address in RDX. Source descriptors are borrowed parameters. Keep every lane's add and multiply separate and in order; FMA contraction would change roundoff.")
+    "For three or four groups, split each 8-wide accumulator into adjacent XMM halves. XMM0..7 hold sums and XMM8..15 hold products. Shorter loops use YMM0..3 and YMM4..7. Never combine the two halves or change any lane's multiply and add order. Advance both pointers by subtracting the same signed byte (-32 through -128).")
+
+  (fn sum-slot (params (o (ref Buffer)) (i u64) (lanes u64) (store bool)) unit
+    (uses (write o))
+    (bounds (stack 112) (steps 4096))
+
+    (body
+      (let op (+ 0x10f8c5 (<< (u64 store) 16)))
+      (if (< lanes 3)
+        (body
+          (call le o (+ op 0x400) 3)
+          (call byte o (* i 8)))
+        (body
+          (call le o op 3)
+          (call byte o (* i 16))
+          (call le o op 3)
+          (call byte o (+ 0x48 (* i 16)))
+          (call byte o 16)))
+      (return unit)))
+
+  (fn products (params (o (ref Buffer)) (lanes u64)) unit
+    (uses (write o))
+    (bounds (stack 152) (steps 65536))
+
+    (body
+      (when (< lanes 3)
+        (body
+          (for i 0 lanes
+            (invariant (<= i lanes))
+            (body
+              (call le o (+ 0x6610fcc5 (* i 0x8000000)) 4)
+              (call byte o (* i 32))
+              (call le o (+ 0x6759dcc5 (* i 0x7fff800)) 4)
+              (call byte o (* i 32))))
+          (return unit)))
+      (for i 0 (* 2 lanes)
+        (invariant (<= i 8))
+        (body
+          (call le o (+ 0x461078c5 (* i 0x8000000)) 4)
+          (call byte o (* i 16))))
+      (for i 0 (* 2 lanes)
+        (invariant (<= i 8))
+        (body
+          (call le o (+ 0x475938c5 (* i 0x7fff800)) 4)
+          (call byte o (* i 16))))
+      (return unit)))
 
   (fn product-loop (params (c (ref Driver)) (vars (slice u64)) (lanes u64) (bytes u64))
     u64
@@ -4625,26 +4670,26 @@
             (or (< (local-position c id) 1048576) (!= (location c id false) 0x850000d))
             (body
               (return 0)))
-          (call le o 0x10fcc5 3)
-          (call byte o (* i 8))))
+          (call sum-slot o i lanes false)))
       (call le o 0x968d48 3)
       (call le o bytes 4)
       (let top (field o used))
-      (for i 0 lanes
-        (invariant (<= i lanes))
-        (body
-          (call le o (+ 0x6610fcc5 (* i 0x8000000)) 4)
-          (call byte o (* i 32))
-          (call le o (+ 0x6759dcc5 (* i 0x7fff800)) 4)
-          (call byte o (* i 32))))
+      (call products o lanes)
       (call le o 0xee8348 3)
       (call byte o (- 256 (* lanes 32)))
       (call le o 0xef8348 3)
       (call byte o (- 256 (* lanes 32)))
-      (for i 0 lanes
-        (invariant (<= i lanes))
+      (if (< lanes 3)
         (body
-          (call le o (+ 0xc458fcc5 (* i 0x8fff800)) 4)))
+          (for i 0 lanes
+            (invariant (<= i lanes))
+            (body
+              (call le o (+ 0xc458fcc5 (* i 0x8fff800)) 4))))
+        (body
+          (for i 0 (* 2 lanes)
+            (invariant (<= i 8))
+            (body
+              (call le o (+ 0xc05878c1c4 (* i 0x8fff80000)) 5)))))
       (call le o 0xd63948 3)
       (return top)))
 
@@ -4738,8 +4783,7 @@
             (invariant (<= i lanes))
             (body
               (call location c (at vars (+ 16 i)) false)
-              (call le o 0x11fcc5 3)
-              (call byte o (* i 8))))))
+              (call sum-slot o i lanes true)))))
       (call le o 0x77f8c5 3)
       (let done (jump c 0xe9))
       (call bind o no-leaf)
