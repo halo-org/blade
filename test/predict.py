@@ -89,7 +89,7 @@ class Grammar:
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
-        extra = ['"(inv"', '"(cond"', '"(on"', '"(match"', '"(case"']
+        extra = ['"(inv"', '"(cond"', '"(on"', '"(match"', '"(case"', '"(generic"', '"(needs"', '"(instance"']
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
