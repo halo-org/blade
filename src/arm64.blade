@@ -213,10 +213,10 @@
       (return unit)))
 
   (meta freestanding
-    "A second input form is (export run) with linear-memory true. Reuse Wasm32's checked stack IR; no Wasm runtime or external tool is linked. By default the ELF entry is a callable AAPCS64 function: w0=p, w1=n, w2=out, x3=base of caller-managed memory, w0=result. Offsets are u32. The caller supplies disjoint buffers and scratch satisfying the source preconditions.")
+    "A second input form is (export run) with memory operations. Reuse Wasm32's checked stack IR; no Wasm runtime or external tool is linked. By default the ELF entry is a callable AAPCS64 function: w0=p, w1=n, w2=out, x3=base of caller-managed memory, w0=result. Two checked slices take w0..3 for address/count pairs and x4 for the base. Offsets are u32. The caller supplies disjoint buffers and scratch satisfying the source preconditions.")
 
   (meta registers
-    "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Locals used most often get x19..28, saved at entry. Leaves prefer x8..11, x14, x16 and x17. Other locals use SP-relative slots.")
+    "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Callers also use x8..11 for deeper scalar expressions, including nested calls with address/count pairs. Locals used most often get x19..28, saved at entry. Leaves prefer x8..11, x14, x16 and x17. Other locals use SP-relative slots.")
 
   (struct AState (layout 304 8)
     (ir (slice u8) 0)
@@ -236,6 +236,8 @@
     (copy bool 160)
     (fill bool 161)
     (failed bool 162)
+    (align-mask u8 163)
+    (checked bool 164)
     (values-map (mut-slice u64) 168)
     (homes (mut-slice u64) 184)
     (scores (mut-slice u64) 200)
@@ -645,10 +647,10 @@
               (set! base (- base 0x1000000))
               (set! mode (+ 0x204800 (<< r 16))))
             (body
-              (when (or (< r 8) (!= r (field a base-reg)))
+              (when (or (== r address) (!= r (field a base-reg)))
                 (body
                   (call put-word a (+ 0x8b0001ec (<< r 16)))
-                  (set! (field a base-reg) (choose-word (< r 8) 0 r))))
+                  (set! (field a base-reg) (choose-word (== r address) 0 r))))
               (set! rn 12)
               (when (or (>= (/ offset size) 4096) (!= (% offset size) 0))
                 (body
@@ -763,6 +765,30 @@
           (return 9)))
       (return 2)))
 
+  (meta checked-edge
+    "Wasm32 generates an unsigned comparison, if void, unreachable, end for each slice or record guard. Consume exactly this sequence at an instruction boundary. Invert the comparison to skip BRK #1 on success, preserving all operands below the comparison, including the address of a pending store.")
+
+  (fn checked-edge (params (a (ref AState)) (op u64) (cc u64)) bool
+    (uses (write a))
+    (bounds (stack 160) (steps 16384))
+
+    (body
+      (let p (field a cur))
+      (let ir (field a ir))
+      (when (or (and (!= op 75) (!= op 79)) (> (+ p 4) (len ir)))
+        (body
+          (return false)))
+      (when (or (!= (at ir p) 4) (!= (at ir (+ p 1)) 64))
+        (body
+          (return false)))
+      (when (or (!= (at ir (+ p 2)) 0) (!= (at ir (+ p 3)) 11))
+        (body
+          (return false)))
+      (call put-word a (+ 0x54000040 (^ cc 1)))
+      (call put-word a 0xd4200020)
+      (set! (field a cur) (+ p 4))
+      (return true)))
+
   (fn compare-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
     (bounds (stack 416) (steps 1048576))
@@ -789,6 +815,10 @@
         (body
           (let cmp (choose-word (> op 79) 0xeb00001f 0x6b00001f))
           (call put-word a (+ (+ cmp (<< x 5)) (<< (operand-reg a y) 16)))))
+      (when (and (field a checked) (checked-edge a op cc))
+        (body
+          (set! (field a top) i)
+          (return unit)))
       (if branch
         (body
           (set! (field a branch) (+ 0x54000000 cc)))
@@ -1130,7 +1160,7 @@
 
   (fn lower-body (params (a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 648) (steps 17592186044416))
+    (bounds (stack 680) (steps 17592186044416))
 
     (body
       (let size (leb32 a false))
@@ -1146,18 +1176,33 @@
       (when (field a failed)
         (body
           (return unit)))
+      (when (== id (field a entry))
+        (body
+          (for i 0 params-n
+            (body
+              (when (!= (& (field a align-mask) (<< 1 i)) 0)
+                (body
+                  (call load-imm a 12 3)
+                  (call put-word a (+ 0x0a0c000c (<< i 5)))
+                  (call put-word a 0x3400004c)
+                  (call put-word a 0xd4200020)))))))
       (call enter-frame a params-n count)
       (set! (field a exit-pc) (at (field a epilogues) id))
       (set! (field a base-reg) 0)
       (set! (field a top) 0)
       (set! (field a depth) 0)
       (set! (field a branch) 0)
+      (let limit (choose-word (field a leaf) 8 12))
       (while (and (< (+ (field a cur) 1) end) (not (field a failed)))
         (decreases (- end (field a cur)))
         (body
           (let op (read-op a))
           (call arm-op a op)
-          (when (or (> (field a top) 8) (field (field a out) error))
+          (let depth (field a top))
+          (when
+            (or
+              (or (> depth limit) (field (field a out) error))
+              (and (> depth 8) (== (at (field a values-map) (- depth 1)) 31)))
             (body
               (set! (field a failed) true)))))
 
@@ -1242,7 +1287,12 @@
               (set! x (| x (<< (pick-byte a) (* 8 j))))))
 
           (call load-imm a 12 x)
-          (call put-word a (+ 0xb90001ec (<< i 10)))))
+          (if (< i 4096)
+            (body
+              (call put-word a (+ 0xb90001ec (<< i 10))))
+            (body
+              (call put-word a (+ 0x914001ed (<< (/ i 1024) 10)))
+              (call put-word a (+ 0xb90001ac (<< (% i 1024) 10)))))))
 
       (return unit)))
 
@@ -1271,7 +1321,7 @@
       (return (not (field a failed)))))
 
   (meta linux-filter
-    "Optional (meta arm64-linux true [string]) supplies a process entry. Map 128 KiB of linear memory. Keep the word table below 16 KiB and a counted byte string at 16 KiB. Pass each read to run(32768, count, 65536) and write its result bytes. Exit 65 on an error or a result longer than 64 KiB.")
+    "Optional (meta arm64-linux true [string]) supplies a process entry. Map 128 KiB of linear memory. Keep static data below 16 KiB and a counted byte string at 16 KiB. Pass each read to run(32768, count, 65536) and write its result bytes. A two-slice entry adapter sets w3 to the output capacity and tail-branches to run. Exit 65 on an error or a result longer than 64 KiB.")
 
   (fn linux-svc (params (a (ref AState)) (number u64)) unit
     (uses (write a))
@@ -1384,9 +1434,9 @@
       (return unit)))
 
   (meta sections
-    "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. Signatures pack a parameter count and an optional u32 result. Recreate the immutable word table at linear offset zero before entering run.")
+    "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. Signatures pack a parameter count and an optional u32 result. Recreate the word table and decoded strings at linear offset zero before entering run.")
 
-  (fn linear-header (params (a (ref AState)) (process bool)) bool
+  (fn linear-header (params (a (ref AState)) (process bool) (pair bool)) bool
     (uses (write a))
     (bounds (stack 360) (steps 1099511627776))
 
@@ -1398,7 +1448,7 @@
         (body
           (call linux-map a))
         (body
-          (call put-word a 0xaa0303ef)))
+          (call put-word a (choose-word pair 0xaa0403ef 0xaa0303ef))))
       (while (and (not (field a failed)) (< (field a cur) (len (field a ir))))
         (decreases (- (len (field a ir)) (field a cur)))
         (body
@@ -1450,7 +1500,7 @@
             (body
               (set! (field a cur) (+ (field a cur) 4))
               (let bytes (leb32 a false))
-              (when (> bytes 16384)
+              (when (> bytes (choose-word process 16384 65536))
                 (body
                   (return false)))
               (call store-table a (/ bytes 4))))
@@ -1462,7 +1512,7 @@
       (return
         (and
           (not (field a failed))
-          (== (at (field a params-map) (field a entry)) 259)))))
+          (== (at (field a params-map) (field a entry)) (choose-word pair 260 259))))))
 
   (fn a64-linear
     (params
@@ -1470,9 +1520,10 @@
       (work (mut-slice u8))
       (o (ref Buffer))
       (process bool)
-      (literal (slice u8))) bool
+      (literal (slice u8))
+      (profile u64)) bool
     (uses linux (read src literal) (write work o) (trust Arena.mmap))
-    (bounds (stack 100744) (heap 2105344) (steps 576460752303423488))
+    (bounds (stack 100760) (heap 2105344) (steps 576460752303423488))
 
     (body
       (var tmp Buffer)
@@ -1490,7 +1541,7 @@
       (set! (field a pc) (window slots 130 66))
       (set! (field a label) (window slots 196 512))
       (set! (field a levels) (window slots 708 512))
-      (set! (field a values-map) (window slots 1220 9))
+      (set! (field a values-map) (window slots 1549 13))
       (set! (field a homes) (window slots 1229 128))
       (set! (field a scores) (window slots 1357 128))
       (set! (field a epilogues) (window slots 1485 64))
@@ -1504,13 +1555,17 @@
         (body
           (put (field a pc) i 0)))
 
-      (when (not (linear-header a process))
+      (let pair (!= (& profile 256) 0))
+      (set! (field a checked) (!= (& profile 512) 0))
+      (set! (field a align-mask) (u8 profile))
+      (when (not (linear-header a process pair))
         (body
           (return false)))
       (when (not (linux-string a literal))
         (body
           (return false)))
       (let entry (field o used))
+      (var adapter u64 0)
       (for pass 0 2
         (body
           (set! (field o used) entry)
@@ -1518,7 +1573,12 @@
           (let target (at (field a pc) (field a entry)))
           (if process
             (body
-              (call linux-io a target))
+              (call linux-io a (choose-word pair adapter target))
+              (when pair
+                (body
+                  (set! adapter (field o used))
+                  (call load-imm a 3 65536)
+                  (call put-word a (+ 0x14000000 (delta target (field o used)))))))
             (body
               (when (!= (field a entry) 0)
                 (body
@@ -1538,6 +1598,101 @@
       (call patch o 96 (field o used) 8)
       (call patch o 104 (field o used) 8)
       (return (not (field o error)))))
+
+  (meta entry-layout
+    "Recover only the information lost when Wasm flattens arguments to i32. A pair of checked slices uses four argument registers rather than three. The low byte of the profile marks word-aligned record arguments. Bit 8 marks two slices and bit 9 selects checked memory guards. Records can only enter through run: helpers may forward a nominal reference but cannot construct one from an integer. Wasm32 validates alignment as 1 or 4, so the final digit distinguishes them for decimal and arbitrarily zero-padded hex spellings.")
+
+  (fn word-record (params (src (slice u8)) (nodes (slice Node)) (name u64)) bool
+    (uses (read src nodes))
+    (bounds (stack 176) (steps 1099511627776))
+
+    (body
+      (var i u64 5)
+      (while (< i (len nodes))
+        (decreases (- (len nodes) i))
+        (body
+          (when (== (field (at nodes i) kind) TokStruct)
+            (body
+              (when (>= (+ i 4) (field (at nodes i) end))
+                (body
+                  (return false)))
+              (when
+                (a64-equal
+                  (a64-name src (at nodes (+ i 1)))
+                  (a64-name src (at nodes name)))
+                (body
+                  (let align (a64-name src (at nodes (+ i 4))))
+                  (return (== (at align (- (len align) 1)) 52))))))
+          (set! i (field (at nodes i) end))))
+
+      (return false)))
+
+  (fn entry-profile (params (src (slice u8)) (nodes (slice Node)) (process bool)) u64
+    (uses (read src nodes))
+    (bounds (stack 336) (steps 17592186044416))
+
+    (body
+      (var checked bool false)
+      (var entry u64 0)
+      (var i u64 5)
+      (while (< i (len nodes))
+        (decreases (- (len nodes) i))
+        (body
+          (let k (field (at nodes i) kind))
+          (when (or (== k 39) (== k TokFn))
+            (body
+              (when (>= (+ i 1) (field (at nodes i) end))
+                (body
+                  (return Bad64)))
+              (let name (a64-name src (at nodes (+ i 1))))
+              (when (and (== k 39) (a64-equal name "checked-slices"))
+                (body
+                  (set! checked true)))
+              (when (and (== k TokFn) (a64-equal name "run"))
+                (body
+                  (set! entry i)))))
+          (set! i (field (at nodes i) end))))
+
+      (when (== entry 0)
+        (body
+          (return Bad64)))
+      (var mask u64 0)
+      (var count u64 0)
+      (var slices u64 0)
+      (let end (field (at nodes (+ entry 2)) end))
+      (set! i (+ entry 3))
+      (while (< i end)
+        (decreases (- end i))
+        (body
+          (when (>= count 4)
+            (body
+              (return Bad64)))
+          (let k (field (at nodes (+ i 1)) kind))
+          (when (and (== k 48) (word-record src nodes (+ i 2)))
+            (body
+              (set! mask (| mask (<< 1 count)))))
+          (when (and checked (or (== k 41) (== k 53)))
+            (body
+              (when process
+                (body
+                  (when
+                    (or
+                      (and (!= count 0) (or (!= count 2) (!= k 41)))
+                      (not (a64-equal (a64-name src (at nodes (+ i 2))) "u8")))
+                    (body
+                      (return Bad64)))))
+              (set! slices (+ slices 1))
+              (set! count (+ count 1))))
+          (set! count (+ count 1))
+          (set! i (field (at nodes i) end))))
+
+      (when (and (== count 4) (== slices 2))
+        (body
+          (return 768)))
+      (when (!= count 3)
+        (body
+          (return Bad64)))
+      (return (| mask (<< (u64 checked) 9)))))
 
   (fn linux-option (params (src (slice u8)) (nodes (slice Node))) u64
     (uses (read src nodes))
@@ -1572,7 +1727,7 @@
 
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 101264) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 101312) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
@@ -1616,7 +1771,12 @@
               (when (and process (== (field (at nodes option) end) (+ option 4)))
                 (body
                   (set! literal (a64-name src (at nodes (+ option 3))))))
-              (return (a64-linear src (window work 0 1048576) o process literal))))))
+              (let profile (entry-profile src (window nodes 0 n) process))
+              (when (== profile Bad64)
+                (body
+                  (return false)))
+              (return
+                (a64-linear src (window work 0 1048576) o process literal profile))))))
       (when (or (!= (field (at nodes 2) end) 3) (!= (field (at nodes 3) end) 4))
         (body
           (return false)))
