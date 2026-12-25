@@ -6,6 +6,7 @@ case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 
 die() { printf 'scoreboard: %s\n' "$*" >&2; exit 1; }
 samples=3
+cache=no
 native=no
 compare=no
 wasm=no
@@ -15,6 +16,7 @@ while [ "$#" -gt 0 ]; do
     case $1 in
         --cpu) shift; cpu=${1:-} ;;
         --samples) shift; samples=${1:-} ;;
+        --cache) cache=yes ;;
         --native) native=yes ;;
         --compare-c) native=yes; compare=yes ;;
         --wasm32) wasm=yes ;;
@@ -22,10 +24,11 @@ while [ "$#" -gt 0 ]; do
         --json) format=json ;;
         -h|--help)
             printf '%s\n' \
-                'Usage: bench/scoreboard.sh [--cpu ID] [--samples N] [--native] [--compare-c] [--wasm32] [--csv|--json]' \
+                'Usage: bench/scoreboard.sh [--cpu ID] [--samples N] [--cache] [--native] [--compare-c] [--wasm32] [--csv|--json]' \
                 'Rebuild from seeds in a new directory. Pin to first allowed CPU if possible.' \
                 'Cold bootstrap: one run (Linux uptime, 10 ms resolution), both fixed points.' \
                 'Self-compile: median of N runs per mode (default 3), monotonic wall clock.' \
+                '--cache: time Release rebuilds after priming a private proof cache.' \
                 '--native: run 8 checksum-checked workloads (warmup + 5 samples; 800 MB).' \
                 '--compare-c: include native workloads, GCC -O3 times and GCC ms / Blade ms.' \
                 '--wasm32: compare 8 canonical modules with Clang -Oz in V8 (Node, Wasm linker).' \
@@ -38,16 +41,8 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 case $samples in ''|0*|*[!0-9]*|???*) die 'expected 1..99 self-compile samples' ;; esac
-case $cpu in
-    auto)
-        cpu=unpinned
-        if command -v taskset >/dev/null 2>&1; then
-            first=$(awk '/^Cpus_allowed_list:/ {sub(/[-,].*/, "", $2); print $2}' /proc/self/status)
-            if taskset -pc "$first" $$ >/dev/null 2>&1; then cpu=$first; fi
-        fi ;;
-    ''|0?*|*[!0-9]*) die 'expected a CPU number' ;;
-    *) taskset -pc "$cpu" $$ >/dev/null || die "cannot pin CPU $cpu" ;;
-esac
+. ./bench/metrics.sh
+pin_cpu
 
 require() { command -v "$1" >/dev/null 2>&1 || die "missing executable: $1"; }
 if [ "$compare" = yes ]; then require gcc; fi
@@ -73,24 +68,25 @@ end=$(uptime_ms)
 # Median wall time including process startup and output. Compare every
 # image against the same-mode compiler, outside the measured interval.
 self_compile() {
-    i=0
-    : >"$tmp/ns"
+    mode=$1 image=$2
+    shift 2
+    times= i=0
     while [ "$i" -lt "$samples" ]; do
         t0=$("$tmp/timer")
-        "$tmp/$2" --mode="$1" src/*.blade -o "$tmp/output-$1-$i"
+        "$image" "$@" -o "$tmp/output-$mode-$i" 2>"$tmp/log" || {
+            cat "$tmp/log" >&2
+            die "$mode self-compile failed"
+        }
         t1=$("$tmp/timer")
-        cmp "$tmp/$2" "$tmp/output-$1-$i" >&2
+        cmp "$image" "$tmp/output-$mode-$i" >&2
+        if [ "$mode" = release_cached ]; then cmp "$tmp/hits" "$tmp/log" >&2; fi
         [ "$t1" -gt "$t0" ] || die 'invalid self-compile interval'
-        printf '%s\n' "$((t1 - t0))" >>"$tmp/ns"
+        times="$times $((t1 - t0))"
         i=$((i+1))
     done
-    awk -v mode="$1" -v size="$(wc -c <"$tmp/$2")" '{
-        for (j=NR; j>1 && t[j-1]>$1; --j) t[j]=t[j-1]
-        t[j]=$1+0
-    } END {
-        median=(t[int((NR+1)/2)]+t[int((NR+2)/2)])/2000000
-        printf "self_compile %s %s %.6f - %d\n", mode, size, median, NR
-    }' "$tmp/ns" >>"$tmp/rows"
+    elapsed=$(median_ns $times)
+    printf 'self_compile %s %s %s - %d\n' "$mode" "$(wc -c <"$image")" \
+        "$(ms "$elapsed")" "$samples" >>"$tmp/rows"
 }
 
 # Collect first, so a bad image, nonzero benchmark exit or truncated
@@ -103,8 +99,19 @@ for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
 done
 seed_bytes=$(($(wc -c <"$tmp/hex0") + $(wc -c <"$tmp/asm0")))
 printf 'stage hex0+asm0 %s - - -\n' "$seed_bytes" >>"$tmp/rows"
-self_compile dev blade1
-self_compile release blade_rel
+self_compile dev "$tmp/blade1" --mode=dev src/*.blade
+self_compile release "$tmp/blade_rel" --mode=release src/*.blade
+if [ "$cache" = yes ]; then
+    mkdir "$tmp/src"
+    cp src/*.blade "$tmp/src/"
+    set -- "$tmp"/src/*.blade
+    printf 'cache miss: %s\n' "$@" >"$tmp/misses"
+    printf 'cache hit: %s\n' "$@" >"$tmp/hits"
+    "$tmp/blade_rel" --mode=release --cache "$@" -o "$tmp/cold" 2>"$tmp/log"
+    cmp "$tmp/misses" "$tmp/log" >&2
+    cmp "$tmp/blade_rel" "$tmp/cold" >&2
+    self_compile release_cached "$tmp/blade_rel" --mode=release --cache "$@"
+fi
 
 # Count the same two projections as the compiler contract audit. Only the
 # public view compacts headers and includes the transitive trust lines.
@@ -114,22 +121,40 @@ set -- src/*.blade
 "$tmp/blade_rel" --mode=release src/lex.blade src/parse.blade src/fmt.blade \
     test/blade/headers.blade -o "$tmp/headers"
 for src do "$tmp/headers" <"$src"; done >"$tmp/specs"
-awk 'END {print "audit total_src_loc - - - -", NR}' "$@" >>"$tmp/rows"
-awk -v modules="$#" '
-    $1=="module" { n++ }
-    $1=="trust" { trust++ }
-    $1=="(fn" { if (/[(]spec /) contracts++; else bad=1 }
-    $1=="trust" && /[(](external|ambiguous) / { bad=1 }
-    END {
-        if (bad || n!=modules || trust!=n || !contracts) exit 1
-        print "audit modules - - - -", n
-        print "audit exported_contracts - - - -", contracts
-        print "audit public_trust_view_lines - - - -", NR
-    }' "$tmp/public" >>"$tmp/rows" || die 'invalid public audit'
-printf 'audit spec_audit_lines - - - - %s\n' "$(wc -l <"$tmp/specs")" >>"$tmp/rows"
+count() { printf '%s %s - - - - %s\n' "$@" >>"$tmp/rows"; }
+count_lines() {
+    section=$1 key=$2 total=0
+    shift 2
+    if [ "$#" -gt 0 ]; then
+        wc -l "$@" >"$tmp/lines"
+        # The last row is the total for multiple inputs, or the sole file.
+        while read -r n path; do total=$n; done <"$tmp/lines"
+    fi
+    count "$section" "$key" "$total"
+}
+count_lines audit total_src_loc "$@"
+modules=0 trusts=0 contracts=0
+while read -r tag rest; do
+    case $tag in
+        module) modules=$((modules+1)) ;;
+        trust)
+            case $rest in *'(external '*|*'(ambiguous '*) die "invalid trust: $rest" ;; esac
+            trusts=$((trusts+1)) ;;
+        '(fn')
+            case $rest in
+                *'(spec '*) contracts=$((contracts+1)) ;;
+                *) die "missing spec: $rest" ;;
+            esac ;;
+    esac
+done <"$tmp/public"
+[ "$modules:$trusts" = "$#:$#" ] && [ "$contracts" -gt 0 ] || die 'invalid public audit'
+count audit modules "$modules"
+count audit exported_contracts "$contracts"
+count_lines audit public_trust_view_lines "$tmp/public"
+count_lines audit spec_audit_lines "$tmp/specs"
 
-# Count physical lines in the checkout without git, find or a generated
-# manifest. Skip symlinks and hidden directories. Include assembly fixtures.
+# Group source paths for wc. Skip symlinks and hidden directories.
+# Both .S and .asm count as assembly.
 sources() {
     for path in "$1"/*; do
         case $path in ./build|./tmp) continue ;; esac
@@ -138,25 +163,26 @@ sources() {
             sources "$path"
         elif [ -f "$path" ]; then
             case $path in
-                *.blade|*.lisp|*.asm|*.S|*.hex|*.ebnf|*.c|*.h|*.py) printf '%s\n' "$path" ;;
+                *.S) ext=asm ;;
+                *.py) ext=python ;;
+                *.blade|*.lisp|*.asm|*.hex|*.ebnf|*.c|*.h) ext=${path##*.} ;;
+                *) continue ;;
             esac
+            case $path in *'
+'*) die 'newline in source path' ;; esac
+            printf '%s\n' "$path" >>"$tmp/files-$ext"
         fi
     done
 }
-sources . >"$tmp/files"
-awk -F '[.]' '
-    {
-        file=$0; ext=($NF=="S" ? "asm" : $NF); n=0
-        while ((status=getline line <file)>0) n++
-        if (status<0) exit 1
-        close(file)
-        if (file=="./boot/boot.lisp") print "loc boot.lisp - - - -", n
-        lines[ext]+=n
-    }
-    END {
-        k=split("blade lisp asm hex ebnf c h py", keys, " ")
-        for (i=1; i<=k; i++) print "loc", (keys[i]=="py" ? "python" : keys[i]), "- - - -", lines[keys[i]]+0
-    }' "$tmp/files" >>"$tmp/rows"
+sources .
+count_lines loc boot.lisp boot/boot.lisp
+for ext in blade lisp asm hex ebnf c h python; do
+    set --
+    if [ -f "$tmp/files-$ext" ]; then
+        while IFS= read -r path; do set -- "$@" "$path"; done <"$tmp/files-$ext"
+    fi
+    count_lines loc "$ext" "$@"
+done
 
 if [ "$native" = yes ]; then
     # Auto inherits our single-CPU affinity when pinned.
@@ -202,52 +228,53 @@ fi
 
 # Keep the original seven CSV columns first. Counts represent contracts,
 # modules or physical lines, not bytes or timings. Missing JSON values are null.
-awk -v fmt="$format" -v cpu="$cpu" -v native="$native" -v compare="$compare" -v wasm="$wasm" '
-    function missing(v) { return v=="-" || v=="" }
-    function json(v, key) {
-        if (missing(v)) return "null"
-        if (key=="section" || key=="name" || key=="checksum" || key=="cpu") return "\"" v "\""
-        return v
-    }
-    function emit(header,    i,k,v) {
-        if (fmt=="json") printf "%s\n  {", NR==1 ? "" : ","
-        for (i=1; i<=n; i++) {
-            k=keys[i]; v=header ? k : values[k]
-            if (fmt=="json") printf "%s\"%s\":%s", i==1 ? "" : ",", k, json(v,k)
-            else printf "%s%s", i==1 ? "" : ",", missing(v) ? "" : v
-        }
-        if (fmt=="json") printf "}"
-        else print ""
-    }
-    BEGIN {
-        n=split("section name bytes ms checksum samples cpu count fixed_point gcc_O3_ms speedup clang_Oz_bytes", keys)
-        row="%-13s %-23s %8s %8s %13s %16s %7s"
-        if (fmt=="json") printf "["
-        else if (fmt=="csv") emit(1)
-        else {
-            print "Blade scoreboard  CPU: " cpu "  Dev/Release fixed points: exact"
-            printf row, "section", "name", "count", "bytes", "ms", "checksum", "samples"
-            if (compare=="yes") printf " %13s %9s", "gcc-O3-ms", "speedup"
-            if (wasm=="yes") printf " %14s", "clang-Oz-bytes"
-            print ""
-        }
-    }
-    {
-        if (fmt=="table") {
-            printf row, $1,$2,(missing($7) ? "-" : $7),$3,$4,$5,$6
-            if (compare=="yes") printf " %13s %9s", (missing($8) ? "-" : $8), (missing($9) ? "-" : $9 "x")
-            if (wasm=="yes") printf " %14s", (missing($10) ? "-" : $10)
-            print ""
-        } else {
-            for (i=1; i<=6; i++) values[keys[i]]=$i
-            values["cpu"]=cpu; values["count"]=$7
-            values["fixed_point"]=($1=="self_compile" ? "true" : "-")
-            values["gcc_O3_ms"]=$8; values["speedup"]=$9; values["clang_Oz_bytes"]=$10
-            emit(0)
-        }
-    }
-    END {
-        if (fmt=="json") print "\n]"
-        if (fmt=="table" && native=="yes") print "8/8 checksums verified"
-        if (fmt=="table" && wasm=="yes") print "V8: 8/8 checksums and stage-0/Dev/Release encodings verified"
-    }' "$tmp/rows"
+columns='section name bytes ms checksum samples cpu count fixed_point gcc_O3_ms speedup clang_Oz_bytes'
+row='%-13s %-23s %8s %8s %13s %16s %7s'
+case $format in
+    json) printf '[' ;;
+    csv) (set -- $columns; IFS=,; printf '%s\n' "$*") ;;
+    table)
+        printf 'Blade scoreboard  CPU: %s  Dev/Release fixed points: exact\n' "$cpu"
+        printf "$row" section name count bytes ms checksum samples
+        if [ "$compare" = yes ]; then printf ' %13s %9s' gcc-O3-ms speedup; fi
+        if [ "$wasm" = yes ]; then printf ' %14s' clang-Oz-bytes; fi
+        printf '\n' ;;
+esac
+sep=
+while read -r section name bytes elapsed hash n total gcc ratio clang; do
+    if [ "$format" = table ]; then
+        printf "$row" "$section" "$name" "${total:--}" "$bytes" "$elapsed" "$hash" "$n"
+        if [ "$compare" = yes ]; then
+            case $ratio in ''|-) ratio=- ;; *) ratio=${ratio}x ;; esac
+            printf ' %13s %9s' "${gcc:--}" "$ratio"
+        fi
+        if [ "$wasm" = yes ]; then printf ' %14s' "${clang:--}"; fi
+        printf '\n'
+        continue
+    fi
+    fixed=-
+    if [ "$section" = self_compile ]; then fixed=true; fi
+    set -- "$section" "$name" "$bytes" "$elapsed" "$hash" "$n" "$cpu" "$total" \
+        "$fixed" "$gcc" "$ratio" "$clang"
+    if [ "$format" = json ]; then printf '%s\n  {' "$sep"; sep=,; fi
+    comma=
+    for key in $columns; do
+        value=$1; shift
+        if [ "$value" = - ]; then value=; fi
+        if [ "$format" = json ]; then
+            case $key in
+                section|name|checksum|cpu) if [ -n "$value" ]; then value="\"$value\""; fi ;;
+            esac
+            printf '%s"%s":%s' "$comma" "$key" "${value:-null}"
+        else
+            printf '%s%s' "$comma" "$value"
+        fi
+        comma=,
+    done
+    if [ "$format" = json ]; then printf '}'; else printf '\n'; fi
+done <"$tmp/rows"
+if [ "$format" = json ]; then printf '\n]\n'; fi
+if [ "$format" = table ]; then
+    if [ "$native" = yes ]; then printf '8/8 checksums verified\n'; fi
+    if [ "$wasm" = yes ]; then printf 'V8: 8/8 checksums and stage-0/Dev/Release encodings verified\n'; fi
+fi
