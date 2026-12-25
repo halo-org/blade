@@ -6,7 +6,7 @@
     "Independent instruction decoder for freestanding AArch64 function images. Each word turns into register-file operations on x86-64, then executes at native speed. Recompute branch targets by guest PC on a second pass. Neither IR nor source is an input. Unsupported encodings fail closed.")
 
   (meta machine
-    "RBP points to X[32], V[16], then six u32 transport fields. W writes clear the high word. X31 is SP for base addressing and zero for register logic. R14 and R15 are separate bounds-checked stack and linear-memory bases. Calls keep a host return stack and check the simulated link register on return.")
+    "RBP points to X[32], V[16], then six or seven u32 transport fields. W writes clear the high word. X31 is SP for base addressing and zero for register logic. R14 and R15 are separate bounds-checked stack and linear-memory bases. Calls keep a host return stack and check the simulated link register on return.")
 
   (struct Code (layout 64 8)
     (buf (mut-slice u8) 0)
@@ -14,13 +14,18 @@
     (pos u64 32)
     (image (slice u32) 40)
     (failed bool 56)
-    (process bool 57))
+    (process bool 57)
+    (slices bool 58))
 
   (fn emit (params (c (ref Code)) (word u64) (n u64)) unit
     (uses (write c))
     (bounds (stack 128) (steps 256))
 
     (body
+      (when (> (+ (field c pos) n) (len (field c buf)))
+        (body
+          (set! (field c failed) true)
+          (return unit)))
       (for i 0 n
         (body
           (put (field c buf) (+ (field c pos) i) (>> word (* i 8)))))
@@ -38,7 +43,7 @@
       (return unit)))
 
   (meta startup
-    "Entry at file offset 120. In callable mode, exit 65 on any failed range or short transfer. Read six little-endian u32 fields p,n,out,input_size,result_start,result_size, then input_size bytes at p. Write w0 then result_size bytes from result_start after a balanced return. The guest starts with x3=0 and SP=1 MiB in a separate address space.")
+    "Entry at file offset 120. In callable mode, exit 65 on any failed range or short transfer. Read six little-endian u32 fields p,n,out,input_size,result_start,result_size, then input_size bytes at p. Write w0 then result_size bytes from result_start after a balanced return. With --slices, a seventh u32 gives the second slice length in w3. The memory base is zero in x4 for that ABI or x3 otherwise. SP starts at 1 MiB in a separate address space.")
 
   (fn start (params (c (ref Code))) unit
     (uses (write c))
@@ -95,7 +100,7 @@
           (call jump c 0xe9 122)
           (return unit)))
       (call emit c 0x200b58d48 7)
-      (call emit c 0x18ba 5)
+      (call emit c (select (field c slices) 0x1cba 0x18ba) 5)
       (call emit c 0xffffff99e8 5)
       (call emit c 0x200b58b 6)
       (call emit c 0x758948 4)
@@ -289,6 +294,12 @@
       (when (== w 0xd65f03c0)
         (body
           (call emit c 0xc3 1)
+          (return true)))
+      (when (== w 0xd4200020)
+        (body
+          (call emit c 0x43bf 5)
+          (call emit c 0xe7b8 5)
+          (call emit c 0x50f 2)
           (return true)))
       (when (== w 0xd4200000)
         (body
@@ -701,7 +712,7 @@
       (return true)))
 
   (meta literals
-    "Only a contiguous tail covered exactly by forward LDR Q literal references may be data. Exclude that tail from the guest PC map, so no branch can target it.")
+    "Only a contiguous tail covered exactly by forward LDR Q literal references may be data. Exclude that tail from the guest PC map, so no branch can target it. The image can include 64 KiB of static bytes while the translation budget stays at 16384 instructions.")
 
   (fn code-limit (params (ops (slice u32))) u64
     (uses (read ops))
@@ -838,17 +849,18 @@
     (body
       (let count (and (== (argc) 4) (same (argv 3) "--count")))
       (let process (and (== (argc) 4) (same (argv 3) "--linux")))
-      (when (and (!= (argc) 3) (not (or count process)))
+      (let slices (and (== (argc) 4) (same (argv 3) "--slices")))
+      (when (and (!= (argc) 3) (not (or slices (or count process))))
         (body
           (return 1)))
       (let fd (openat 4294967196 (argv 1) 0 0))
       (when (< fd 0)
         (body
           (return 2)))
-      (let raw (mmap 65536))
+      (let raw (mmap 131072))
       (let used (read fd raw))
       (call close fd)
-      (when (or (<= used 120) (>= used 65536))
+      (when (or (<= used 120) (>= used 131072))
         (body
           (return 3)))
       (let n (u64 used))
@@ -882,18 +894,23 @@
           (return 4)))
       (let ops (view-as u32 (window raw 120 (- n 120))))
       (let limit (code-limit ops))
-      (when (== limit 0)
+      (when (or (== limit 0) (> limit 16384))
         (body
           (return 5)))
       (var code Code)
       (let c (ref code))
       (set! (field c process) process)
+      (set! (field c slices) slices)
       (set! (field c image) ops)
       (set! (field c pc) (view-as u64 (mmap 131072)))
       (set! (field c pc) (window (field c pc) 0 limit))
       (set! (field c buf) (mmap 2097152))
       (call start c)
       (call guard-callee-saves c)
+      (when slices
+        (body
+          (call emit c 0x218858b 6)
+          (call write-reg c 3)))
       (when count
         (body
           (call counter c)))
@@ -914,6 +931,9 @@
 
           (call jump c 0xe9 122)))
 
+      (when (field c failed)
+        (body
+          (return 5)))
       (let out (view-as u64 (field c buf)))
       (put out 12 (field c pos))
       (put out 13 (field c pos))
