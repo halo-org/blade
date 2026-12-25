@@ -824,7 +824,7 @@
       (return (and (not (field r bad)) (== (field r pc) (field r limit))))))
 
   (meta machine-policy
-    "Core stack ABI: eight-byte return PC then saved RBP then a constant frame. A work item packs file PC:32, depth:24 and may-secret bits A,C,D,DI,SI,flags:8. Nonliteral memory and popped data are conservatively secret. Unknown opcodes fail closed.")
+    "Core stack ABI: eight-byte return PC then saved RBP then a constant frame. frame-cfg handles ordinary functions. Policy 8 uses ct-cfg with a full register and frame state per reachable branch target. Unknown opcodes fail closed.")
 
   (struct FrameInfo (layout 80 8)
     (start u64 0)
@@ -1457,6 +1457,706 @@
       (set! (field f last) (field a used))
       (return true)))
 
+  (meta ct-state
+    "Bounded forward must analysis. A row holds 16 x86 registers, flags, then frame and evaluation words in order of increasing stack depth. Tag 0 is secret, 1 public arithmetic, 3 a literal descriptor, 4 a public data address, 17..383 precise frame addresses. Callee-save identities begin at 512. Joins retain only identical facts.")
+
+  (meta ct-work
+    "Rows of 512 words in pending. Row zero holds the live machine and control cells: 384 block count, 385 depth, 386 base, 387 pc, 388 stop, 389 frame index. Other rows store a block input with PC, depth, dirty bit at 384..386. Revisit a block whenever any fact is lost.")
+
+  (fn ct-join (params (s (mut-slice u64)) (target u64)) bool
+    (uses (write s))
+    (bounds (stack 136) (steps 262144))
+
+    (body
+      (let count (at s 384))
+      (let depth (at s 385))
+      (let end (+ 15 (>> depth 3)))
+      (when (> end 384)
+        (body
+          (return false)))
+      (for j 1 (+ count 1)
+        (body
+          (let pos (* 512 j))
+          (when (== (at s (+ pos 384)) target)
+            (body
+              (when (!= (at s (+ pos 385)) depth)
+                (body
+                  (return false)))
+              (for k 0 end
+                (body
+                  (let v (at s (+ pos k)))
+                  (when (and (!= v 0) (!= v (at s k)))
+                    (body
+                      (put s (+ pos k) 0)
+                      (put s (+ pos 386) 1)))))
+              (return true)))))
+      (when (>= count 95)
+        (body
+          (return false)))
+      (put s 384 (+ count 1))
+      (let pos (* 512 (+ count 1)))
+      (for k 0 end
+        (body
+          (put s (+ pos k) (at s k))))
+      (put s (+ pos 384) target)
+      (put s (+ pos 385) depth)
+      (put s (+ pos 386) 1)
+      (return true)))
+
+  (fn ct-next (params (s (mut-slice u64))) bool
+    (uses (write s))
+    (bounds (stack 88) (steps 262144))
+
+    (body
+      (for j 1 (+ (at s 384) 1)
+        (body
+          (let pos (* 512 j))
+          (when (!= (at s (+ pos 386)) 0)
+            (body
+              (put s (+ pos 386) 0)
+              (put s 387 (at s (+ pos 384)))
+              (put s 385 (at s (+ pos 385)))
+              (put s 388 0)
+              (for k 0 (+ 15 (>> (at s 385) 3))
+                (body
+                  (put s k (at s (+ pos k)))))
+              (return true)))))
+      (return false)))
+
+  (fn ct-public (params (tag u64)) bool
+    (bounds (stack 24) (steps 128))
+
+    (body
+      (return (or (== tag 1) (== tag 3)))))
+
+  (fn ct-address-tag (params (tag u64)) bool
+    (bounds (stack 24) (steps 128))
+
+    (body
+      (return (or (== tag 4) (and (>= tag 17) (< tag 384))))))
+
+  (meta ct-transfer
+    "The shared PC 153 guard restores the array base, consumes a saved length and compares it against the index. Both must be public. For a regular call return 256 to have ct-cfg record the checked call edge, with all volatile registers and flags killed.")
+
+  (fn ct-control (params (a (ref Machine)) (s (mut-slice u64)) (v u64)) u64
+    (uses (write a s))
+    (bounds (stack 312) (steps 16777216))
+
+    (body
+      (let pc (at s 387))
+      (let b (& v 255))
+      (let w (& v 65535))
+      (let t (& v 0xffffff))
+      (let level (at s 385))
+      (let base (at s 386))
+      (when (== w 0xc3c9)
+        (body
+          (when (or (!= level base) (!= (at s 3) 515))
+            (body
+              (return 0)))
+          (for j 12 16
+            (body
+              (when (!= (at s j) (+ j 512))
+                (body
+                  (return 0)))))
+          (put s 388 1)
+          (return 2)))
+      (when (or (== t 0xc48148) (== t 0xc48348))
+        (body
+          (var count u64 (& (>> v 24) 0xffffffff))
+          (var size u64 7)
+          (when (== t 0xc48348)
+            (body
+              (set! size 4)
+              (set! count (& count 255))
+              (when (>= count 128)
+                (body
+                  (return 0)))))
+          (when (or (!= (& count 7) 0) (> (+ base count) level))
+            (body
+              (return 0)))
+          (put s 385 (- level count))
+          (put s 16 1)
+          (return size)))
+      (when
+        (or
+          (== b 233)
+          (or (== b 235) (or (and (>= b 112) (< b 128)) (== (& w 0xf0ff) 0x800f))))
+        (body
+          (if (or (== b 233) (== b 235))
+            (body
+              (put s 388 1))
+            (body
+              (when (!= (at s 16) 1)
+                (body
+                  (return 0)))))
+          (var n u64 1)
+          (var h u64 1)
+          (when (or (== b 233) (== b 15))
+            (body
+              (set! n 4)))
+          (when (== b 15)
+            (body
+              (set! h 2)))
+          (let dest (relpc (field a data) (+ pc h) n))
+          (when (and (or (!= dest 141) (!= (at s 388) 0)) (not (ct-join s dest)))
+            (body
+              (return 0)))
+          (return (+ n h))))
+      (when (== b 232)
+        (body
+          (when (== (relpc (field a data) (+ pc 1) 4) 153)
+            (body
+              (when (< level (+ base 8))
+                (body
+                  (return 0)))
+              (let length (at s (+ 14 (>> level 3))))
+              (when (or (!= (at s 0) 1) (!= length 1))
+                (body
+                  (return 0)))
+              (let f (ref (at (field a fs) (at s 389))))
+              (when (> (+ level 8) (field f local))
+                (body
+                  (set! (field f local) (+ level 8))))
+              (let ptr (at s 1))
+              (when (not (or (ct-address-tag ptr) (>= ptr 1024)))
+                (body
+                  (return 0)))
+              (put s 0 4)
+              (put s 1 1)
+              (put s 2 1)
+              (put s 7 1)
+              (put s 16 1)
+              (put s 385 (- level 8))
+              (return 5)))
+          (for r 0 12
+            (body
+              (when (!= r 3)
+                (body
+                  (put s r 0)))))
+          (put s 16 0)
+          (return 256)))
+      (return 0)))
+
+  (fn ct-frame-op (params (s (mut-slice u64)) (x u64) (rex u64)) u64
+    (uses (write s))
+    (bounds (stack 136) (steps 16777216))
+
+    (body
+      (let op (& x 255))
+      (let modrm (& (>> x 8) 255))
+      (let reg (+ (& (>> modrm 3) 7) (* 2 (& rex 4))))
+      (when (or (== reg 4) (== reg 5))
+        (body
+          (return 0)))
+      (when (or (!= (& modrm 7) 5) (!= (& rex 1) 0))
+        (body
+          (return 0)))
+      (var n u64 3)
+      (var scale u64 256)
+      (when (>= modrm 128)
+        (body
+          (set! n 6)
+          (set! scale 0x100000000)))
+      (let disp (& (>> x 16) (- scale 1)))
+      (when (or (< modrm 64) (or (>= modrm 192) (!= (& disp 7) 0)))
+        (body
+          (return 0)))
+      (var slot u64 0)
+      (var tag u64 0)
+      (when (and (and (>= disp 16) (< disp (>> scale 1))) (< disp 528))
+        (body
+          (set! tag (+ 1022 (>> disp 3)))))
+      (when (>= disp (>> scale 1))
+        (body
+          (let offset (- scale disp))
+          (when (> (+ offset 16) (at s 386))
+            (body
+              (return 0)))
+          (set! slot (+ 16 (>> offset 3)))
+          (set! tag (at s slot))))
+      (when (== op 0x8b)
+        (body
+          (when (== (& rex 8) 0)
+            (body
+              (set! tag (u64 (ct-public tag)))))
+          (put s reg tag)
+          (return n)))
+      (when (== op 0x3b)
+        (body
+          (put s 16 (u64 (and (ct-public tag) (ct-public (at s reg)))))
+          (return n)))
+      (when (and (== op 0xff) (== reg 6))
+        (body
+          (let j (+ 15 (>> (at s 385) 3)))
+          (when (>= j 384)
+            (body
+              (return 0)))
+          (put s j tag)
+          (put s 385 (+ (at s 385) 8))
+          (return n)))
+      (when (== slot 0)
+        (body
+          (return 0)))
+      (when (and (== op 0x8d) (== (& rex 8) 8))
+        (body
+          (put s reg slot)
+          (return n)))
+      (when (or (== op 0x89) (== op 0x88))
+        (body
+          (if (and (== op 0x89) (== (& rex 8) 8))
+            (body
+              (put s slot (at s reg)))
+            (body
+              (put s slot 0)))
+          (return n)))
+      (when (and (== op 0xff) (< reg 2))
+        (body
+          (put s slot (u64 (ct-public tag)))
+          (put s 16 0)
+          (return n)))
+      (return 0)))
+
+  (meta ct-address
+    "The stack ABI passes aggregates by address. Only a direct, unmodified argument may stand for an incoming descriptor in the length and unpack forms. A scalar argument is secret, including when used as an index. Address-only facts cannot justify a branch, divisor or index. No load of a payload element conveys a public bit.")
+
+  (fn ct-memory (params (s (mut-slice u64)) (v u64)) u64
+    (uses (write s))
+    (bounds (stack 280) (steps 67108864))
+
+    (body
+      (let ax (at s 0))
+      (when
+        (or
+          (== (& v 0xffffffff) 0x08408b48)
+          (== (& v 0xffffffffffffff) 0x008b4808508b48))
+        (body
+          (when (and (< ax 1024) (!= ax 3))
+            (body
+              (return 0)))
+          (when (>= ax 1024)
+            (body
+              (let idx (+ 391 (u64 (!= (& v 0xffffffff) 0x08408b48))))
+              (put s idx (| (at s idx) (<< 1 (- ax 1024))))))
+          (when (== (& v 0xffffffff) 0x08408b48)
+            (body
+              (put s 0 1)
+              (return 4)))
+          (put s 0 4)
+          (put s 2 1)
+          (return 7)))
+      (when
+        (and
+          (== (& v 255) 185)
+          (or (== (& (>> v 40) 65535) 0xa4f3) (== (& (>> v 40) 65535) 0xaaf3)))
+        (body
+          (let dst (at s 7))
+          (let size (& (>> v 8) 0xffffffff))
+          (when (or (< dst 17) (or (>= dst 384) (> size (* (- dst 16) 8))))
+            (body
+              (return 0)))
+          (when (== (& (>> v 40) 65535) 0xa4f3)
+            (body
+              (when (not (ct-address-tag (at s 6)))
+                (body
+                  (return 0)))
+              (put s 6 0)))
+          (for i 0 (>> (+ size 7) 3)
+            (body
+              (put s (- dst i) 0)))
+          (put s 1 1)
+          (put s 7 0)
+          (return 7)))
+      (var x u64 v)
+      (var rex u64 0)
+      (var p u64 0)
+      (when (== (& x 0xf0) 0x40)
+        (body
+          (set! rex (& x 15))
+          (set! x (>> x 8))
+          (set! p 1)))
+      (when (or (== (& x 65535) 0xb60f) (== (& x 65535) 0xb70f))
+        (body
+          (set! x (| (& (>> x 8) 0xffffffffffffff00) 0x8b))
+          (set! p (+ p 1))
+          (set! rex (& rex 7))))
+      (let op (& x 255))
+      (let mode (& (>> x 8) 255))
+      (when (>= mode 64)
+        (body
+          (let n (ct-frame-op s x rex))
+          (when (== n 0)
+            (body
+              (return 0)))
+          (return (+ n p))))
+      (when (and (== mode 4) (and (== (& rex 7) 0) (== (& (>> x 16) 63) 8)))
+        (body
+          (when (or (!= (at s 1) 1) (not (or (>= ax 1024) (ct-address-tag ax))))
+            (body
+              (return 0)))
+          (when (== op 0x8d)
+            (body
+              (put s 0 4)
+              (return (+ p 3))))
+          (when (== op 0x8b)
+            (body
+              (put s 0 0)
+              (return (+ p 3))))))
+      (when (and (== op 0x8b) (and (== mode 0) (== (& rex 7) 0)))
+        (body
+          (when (not (ct-address-tag ax))
+            (body
+              (return 0)))
+          (put s 0 0)
+          (return (+ p 2))))
+      (when (and (== (& rex 1) 0) (or (== (& mode 7) 7) (== (& mode 7) 0)))
+        (body
+          (let dst (at s (& mode 7)))
+          (when (not (ct-address-tag dst))
+            (body
+              (return 0)))
+          (when (and (>= dst 17) (< dst 384))
+            (body
+              (if (and (== op 0x89) (!= (& rex 8) 0))
+                (body
+                  (put s dst (at s (+ (>> mode 3) (* 2 (& rex 4))))))
+                (body
+                  (put s dst 0)))))
+          (when (or (== op 0x89) (== op 0x88))
+            (body
+              (return (+ p 2))))
+          (when (and (== op 0xc6) (< mode 8))
+            (body
+              (return (+ p 3))))))
+      (return 0)))
+
+  (fn ct-alu (params (s (mut-slice u64)) (v u64)) u64
+    (uses (write s))
+    (bounds (stack 200) (steps 262144))
+
+    (body
+      (let b (& v 255))
+      (let w (& v 65535))
+      (when (or (== w 0xc80f) (or (== w 0xd0f7) (== (& v 0xffffff) 0xd0f748)))
+        (body
+          (put s 0 (u64 (ct-public (at s 0))))
+          (return (+ 2 (u64 (== b 72))))))
+      (when
+        (or
+          (== w 0xc8d3)
+          (or (== (& v 0xffffff) 0xe0d348) (== (& v 0xffffff) 0xe8d348)))
+        (body
+          (when (!= (at s 1) 1)
+            (body
+              (return 0)))
+          (put s 16 0)
+          (put s 0 (u64 (ct-public (at s 0))))
+          (return (+ 2 (u64 (== b 72))))))
+      (when (== (& v 0xffffff) 0xf1f748)
+        (body
+          (when (not (and (== (at s 0) 1) (and (== (at s 1) 1) (== (at s 2) 1))))
+            (body
+              (return 0)))
+          (put s 16 0)
+          (return 3)))
+      (when (and (== b 15) (and (>= (>> w 8) 144) (< (>> w 8) 160)))
+        (body
+          (when (!= (& (>> v 16) 255) 192)
+            (body
+              (return 0)))
+          (put s 0 (u64 (and (ct-public (at s 0)) (== (at s 16) 1))))
+          (return 3)))
+      (when
+        (or (== b 176) (or (== (& v 0xffffff) 0xc0b60f) (== (& v 0xffffff) 0xc0b70f)))
+        (body
+          (put s 0 (u64 (ct-public (at s 0))))
+          (return (- 3 (u64 (== b 176))))))
+      (var p u64 0)
+      (var rex u64 0)
+      (var x u64 v)
+      (when (== (& b 240) 64)
+        (body
+          (set! rex (& b 15))
+          (set! x (>> v 8))
+          (set! p 1)))
+      (let op (& x 255))
+      (let m (& (>> x 8) 255))
+      (let rm (+ (& m 7) (* 8 (& rex 1))))
+      (let reg (+ (& (>> m 3) 7) (* 2 (& rex 4))))
+      (let n (+ p 2))
+      (when (and (>= op 184) (< op 192))
+        (body
+          (let dst (+ (- op 184) (* (& rex 1) 8)))
+          (when (or (== dst 4) (== dst 5))
+            (body
+              (return 0)))
+          (put s dst 1)
+          (when (!= (& rex 8) 0)
+            (body
+              (return (+ p 9))))
+          (let imm (& (>> x 8) 0xffffffff))
+          (when (and (>= imm 0x400000) (< imm (at s 390)))
+            (body
+              (put s dst 3)))
+          (return (+ p 5))))
+      (when (or (and (>= op 80) (< op 96)) (== b 106))
+        (body
+          (let r (+ (& op 7) (* (& rex 1) 8)))
+          (when (or (== r 4) (== r 5))
+            (body
+              (return 0)))
+          (let k (+ 14 (>> (at s 385) 3)))
+          (if (and (>= op 88) (< op 96))
+            (body
+              (when (<= (at s 385) (at s 386))
+                (body
+                  (return 0)))
+              (put s r (at s k))
+              (put s 385 (- (at s 385) 8)))
+            (body
+              (when (>= k 383)
+                (body
+                  (return 0)))
+              (put s 385 (+ (at s 385) 8))
+              (when (== b 106)
+                (body
+                  (put s (+ k 1) 1)
+                  (return 2)))
+              (put s (+ k 1) (at s r))))
+          (return (+ p 1))))
+      (when (or (== op 5) (or (== op 37) (or (== op 45) (or (== op 53) (== op 61)))))
+        (body
+          (put s 16 (u64 (ct-public (at s 0))))
+          (when (!= op 61)
+            (body
+              (put s 0 (at s 16))))
+          (return (+ p 5))))
+      (when (== (& x 65535) 0xaf0f)
+        (body
+          (let arg (& (>> x 16) 255))
+          (when (or (!= (& arg 248) 192) (!= (& rex 4) 0))
+            (body
+              (return 0)))
+          (put s 0
+            (u64
+              (and
+                (ct-public (at s 0))
+                (ct-public (at s (+ (& arg 7) (* 8 (& rex 1))))))))
+          (put s 16 0)
+          (return (+ n 1))))
+      (when (or (< m 192) (or (== rm 4) (== rm 5)))
+        (body
+          (return 0)))
+      (let clean (u64 (ct-public (at s rm))))
+      (when (== op 137)
+        (body
+          (if (!= (& rex 8) 0)
+            (body
+              (put s rm (at s reg)))
+            (body
+              (put s rm (u64 (ct-public (at s reg))))))
+          (return n)))
+      (when (and (== op 255) (< reg 2))
+        (body
+          (put s rm clean)
+          (put s 16 0)
+          (return n)))
+      (when (and (== op 193) (or (== reg 4) (== reg 5)))
+        (body
+          (put s rm clean)
+          (put s 16 0)
+          (return (+ n 1))))
+      (when (or (== op 131) (== op 129))
+        (body
+          (when (or (>= reg 8) (or (== reg 2) (== reg 3)))
+            (body
+              (return 0)))
+          (put s 16 clean)
+          (when (!= reg 7)
+            (body
+              (put s rm clean)))
+          (return (+ n (+ 1 (* 3 (u64 (== op 129))))))))
+      (when (or (== op 107) (== op 105))
+        (body
+          (when (or (== reg 4) (== reg 5))
+            (body
+              (return 0)))
+          (put s reg clean)
+          (put s 16 0)
+          (return (+ n (+ 1 (* 3 (u64 (== op 105))))))))
+      (let both (* clean (u64 (ct-public (at s reg)))))
+      (when (or (== op 57) (or (== op 59) (== op 133)))
+        (body
+          (put s 16 both)
+          (return n)))
+      (when (and (== op 49) (== rm reg))
+        (body
+          (put s rm 1)
+          (put s 16 1)
+          (return n)))
+      (when (or (== op 1) (or (== op 9) (or (== op 33) (or (== op 41) (== op 49)))))
+        (body
+          (put s 16 both)
+          (if (and (== op 1) (and (ct-address-tag (at s rm)) (== (at s reg) 1)))
+            (body
+              (put s rm 4))
+            (body
+              (put s rm both)))
+          (return n)))
+      (return 0)))
+
+  (meta ct-signatures
+    "BLADETV1 erases parameter types. Reading offset 8 alone cannot distinguish a length from a secret struct field. Require independent evidence from the same formal's complete descriptor unpack in this function or a checked CT callee. No evidence is inferred from bare pointer loads, arithmetic or the value of a payload.")
+
+  (meta ct-arguments
+    "Argument tags 1024..1087 number the ABI slots in reverse order. Reserve the top of pending for length obligations, unpack witnesses and call-site mappings. Ordinary frames can enqueue at most one edge per conditional instruction of at least two bytes in a 65536-byte frame; CT rows end before word 49152.")
+
+  (fn ct-mapping (params (s (mut-slice u64)) (callee u64)) bool
+    (uses (write s))
+    (bounds (stack 96) (steps 262144))
+
+    (body
+      (let height (>> (- (at s 385) (at s 386)) 3))
+      (let last (+ 14 (>> (at s 385) 3)))
+      (for i 0 height
+        (body
+          (let value (at s (- last i)))
+          (when (and (>= value 1024) (< i 64))
+            (body
+              (let next (at s 65535))
+              (when (>= next 65535)
+                (body
+                  (return false)))
+              (put s next
+                (| (<< (at s 389) 32) (| (<< callee 16) (| (<< (- value 1024) 8) i))))
+              (put s 65535 (+ next 1))))))
+      (return true)))
+
+  (fn ct-evidence (params (a (ref Machine))) bool
+    (uses (write a))
+    (bounds (stack 128) (steps 4194304))
+
+    (body
+      (let s (field a pending))
+      (for j 57344 (at s 65535)
+        (body
+          (let edge (at s j))
+          (let dest (+ 53248 (& (>> edge 16) 4095)))
+          (when (!= 0 (& (at s dest) (<< 1 (& edge 63))))
+            (body
+              (let i (+ 49152 (>> edge 32)))
+              (let bit (<< 1 (& (>> edge 8) 63)))
+              (put s i (& (at s i) (^ bit 0xffffffffffffffff)))))))
+      (for i 0 (len (field a fs))
+        (body
+          (when
+            (and (== (field (at (field a fs) i) policy) 8) (!= (at s (+ 49152 i)) 0))
+            (body
+              (return false)))))
+      (return true)))
+
+  (fn ct-cfg (params (a (ref Machine)) (i u64)) bool
+    (uses (write a))
+    (bounds (stack 552) (steps 70368744177664))
+
+    (body
+      (let f (ref (at (field a fs) i)))
+      (let start (field f start))
+      (let limit (field f limit))
+      (let seen (field a seen))
+      (let s (field a pending))
+      (let d (field a data))
+      (when (or (>= (+ start 11) limit) (> limit (+ start (len seen))))
+        (body
+          (return false)))
+      (when (!= (fetch d start 7) 0xec8148e5894855)
+        (body
+          (return false)))
+      (let base (+ 16 (fetch d (+ start 7) 4)))
+      (when (or (> base 2944) (!= (& base 7) 0))
+        (body
+          (return false)))
+      (set! (field f local) base)
+      (set! (field f first) (field a used))
+      (set! (field a ct) true)
+      (for j 0 (- limit start)
+        (body
+          (put seen j 0)))
+      (for j 0 385
+        (body
+          (put s j 0)))
+      (put s 3 515)
+      (for j 12 16
+        (body
+          (put s j (+ 512 j))))
+      (put s 385 base)
+      (put s 386 base)
+      (put s 389 i)
+      (put s 390 (+ 0x400000 (len d)))
+      (put s 391 0)
+      (put s 392 0)
+      (when (not (ct-join s (+ start 11)))
+        (body
+          (return false)))
+      (var work u64 524288)
+      (while (ct-next s)
+        (decreases work)
+        (body
+          (while (== (at s 388) 0)
+            (decreases work)
+            (body
+              (let pc (at s 387))
+              (let depth (at s 385))
+              (when (or (== work 0) (or (< pc (+ start 11)) (>= pc limit)))
+                (body
+                  (return false)))
+              (set! work (- work 1))
+              (let k (- pc start))
+              (let old (at seen k))
+              (when (and (!= old 0) (!= old depth))
+                (body
+                  (return false)))
+              (let v (fetch d pc 8))
+              (var n u64 (ct-control a s v))
+              (when (== n 256)
+                (body
+                  (set! n (audit-call a i pc depth false))
+                  (when (== n 0)
+                    (body
+                      (return false)))
+                  (when
+                    (not
+                      (ct-mapping s
+                        (field (at (field a edges) (- (field a used) 1)) dest)))
+                    (body
+                      (return false)))))
+              (when (== n 0)
+                (body
+                  (set! n (ct-memory s v))))
+              (when (== n 0)
+                (body
+                  (set! n (ct-alu s v))))
+              (when (or (== n 0) (> (+ pc n) limit))
+                (body
+                  (return false)))
+              (when (== old 0)
+                (body
+                  (put seen k depth)
+                  (for j 1 n
+                    (body
+                      (when (!= (at seen (+ k j)) 0)
+                        (body
+                          (return false)))
+                      (put seen (+ k j) 1)))))
+              (when (> (at s 385) (field f local))
+                (body
+                  (set! (field f local) (at s 385))))
+              (put s 387 (+ pc n))))))
+      (put s (+ 49152 i) (& (at s 391) (^ 0xffffffffffffffff (at s 392))))
+      (put s (+ 53248 i) (at s 392))
+      (set! (field f last) (field a used))
+      (return true)))
+
   (meta machine-stack
     "Drop guarded edges into counter 1 to obtain a DAG. Iterate once per available unit of that shared budget. Direct self-edges on counters 2..4 are summarized separately. Any remaining cycle is unbounded.")
 
@@ -1643,6 +2343,7 @@
               (return false)))
           (put fs i (FrameInfo first end policy bound 0 0 0 0 0 0))
           (set! first end)))
+      (put (field a pending) 65535 57344)
       (let entry (find-pc fs (relpc d (+ stub 24) 4)))
       (when (>= entry n)
         (body
@@ -1653,7 +2354,13 @@
       (for i 0 n
         (invariant (<= i n))
         (body
-          (when (not (frame-cfg a i))
+          (if (== (field (at fs i) policy) 8)
             (body
-              (return false)))))
-      (return (peaks a)))))
+              (when (not (ct-cfg a i))
+                (body
+                  (return false))))
+            (body
+              (when (not (frame-cfg a i))
+                (body
+                  (return false)))))))
+      (return (and (ct-evidence a) (peaks a))))))
