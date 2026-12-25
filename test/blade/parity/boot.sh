@@ -72,6 +72,24 @@ unknown declaration|(module X (export main) (import) (fn main (params) u64 (body
 main arity|(module X (export main) (import) (fn main (params (a u64) (b u64) (c u64)) u64 (body (return 0))))
 expected body|(module X (export main) (import) (fn main (params) u64 (return 0)))
 EOF
+# Cross the signed-byte limits on frame displacements (both directions),
+# argument cleanup and literals. The local at -128 still fits disp8.
+cat >"$d/edges.blade" <<'EOF'
+(module Edges (export main) (import)
+  (fn probe (params (a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64)
+                    (i u64) (j u64) (k u64) (l u64) (m u64) (n u64) (o u64) (p u64))
+    u64 (bounds (stack 512) (steps 256))
+    (body
+      (var pad (array u8 120)) (let low a) (var high u32 (u32 b))
+      (put pad 119 (u8 p))
+      (when (!= low 127) (body (return 1)))
+      (when (!= high 128) (body (return 2)))
+      (when (>= (i32 (- 0 1)) 0) (body (return 3)))
+      (return (+ c (at pad 119)))))
+  (fn main (params) u64 (bounds (stack 4096) (steps 4096))
+    (body (return (probe 127 128 23 0 0 0 0 0 0 0 0 0 0 0 0 19)))))
+EOF
+boot_image "$d/edges.blade"; quiet 42 "$d/native"
 boot_image test/boot/features.blade
 many_args() {
     set --; while [ "$#" -lt 31 ]; do set -- "$@" arg; done
