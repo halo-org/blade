@@ -83,6 +83,9 @@ if [ "$full" -eq 1 ]; then
             chacha20_*_verify_exit=0) printf '    RFC vector harness: %s (certified)\n' "$field";;
         esac
     done
+    run 'X25519' 'rfc7748_vectors x25519_edges x25519_step_controls
+        x25519_ct_checks x25519_trace_pairs' \
+        ./test/blade/check_x25519.sh --built build
     run 'RFC 4648 Hex and Base64' 'encoding_rfc_vectors encoding_alphabet_bytes encoding_ct_verified encoding_trace_pairs' \
         ./test/blade/check_encoding.sh build
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
