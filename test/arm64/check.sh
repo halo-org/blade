@@ -50,9 +50,12 @@ echo 'arm64: 4 ELF headers, 78 instructions, 70 payload bytes, 862 mutations, 20
 
 # Exercise the callable ABI, including overlapping copies, independently of
 # the large workloads. The six fields of the transport record are all zero.
+empty_record() {
+    printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+}
 compile probe test/arm64/probe.blade
 "$d/sim" "$d/probe" "$d/probe.host" >/dev/null
-answer=$(printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' | "$d/probe.host")
+answer=$(empty_record | "$d/probe.host")
 test "$answer" = 'OK!'
 
 # An instruction-form executable is not a linear-memory function. In
@@ -66,6 +69,13 @@ for params in '' '(x u32)' '(x u32) (y u32) (z u32) (extra u32)'; do
     reject "$d/invalid.blade"
 done
 
+# The taken branch skips one word. Counting must not clobber CMP flags.
+printf '%s\n' '(module Count (export) (import) (meta arm64 (cmp 0 1) (bcond 0 3) (b 3) (ret 30)))' >"$d/count.blade"
+compile count "$d/count.blade"
+"$d/sim" "$d/count" "$d/count.host" --count >/dev/null
+empty_record | "$d/count.host" >/dev/null 2>"$d/count.txt"
+test "$(cat "$d/count.txt")" = 3
+
 passed=0
 while read -r name expected; do
     case $name in
@@ -74,13 +84,15 @@ while read -r name expected; do
         *) exit 1 ;;
     esac
     compile "$name" "test/wasm32_native/canonical/$name.blade"
-    size=$("$d/sim" "$d/$name" "$d/$name.host")
-    actual=$("$d/corpus" "$id" input | "$d/$name.host" | "$d/corpus" "$id" check)
+    size=$("$d/sim" "$d/$name" "$d/$name.host" --count)
+    actual=$("$d/corpus" "$id" input | "$d/$name.host" 2>"$d/$name.count" | "$d/corpus" "$id" check)
     if [ "$actual" != "$expected" ]; then
         printf '%s: expected %s but got %s\n' "$name" "$expected" "$actual" >&2
         exit 1
     fi
-    printf '%s code_bytes=%d elf_bytes=%d checksum=%s\n' "$name" "$((size-120))" "$size" "$actual"
+    instructions=$(cat "$d/$name.count")
+    case $instructions in ''|*[!0-9]*|0) exit 1 ;; esac
+    printf '%s code_bytes=%d elf_bytes=%d instructions=%s checksum=%s\n' "$name" "$((size-120))" "$size" "$instructions" "$actual"
     passed=$((passed+1))
 done <bench/blade/checksums.txt
 test "$passed" -eq 8
