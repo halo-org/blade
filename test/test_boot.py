@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOOT = ROOT / 'boot' / 'boot.lisp'
 PROGRAMS = ROOT / 'test' / 'boot'
 FRONTEND = [ROOT / 'src' / f'{name}.blade' for name in ('arena', 'lex', 'parse', 'fmt')]
-GHOST = {'spec', 'proof', 'meta', 'invariant', 'decreases', 'assert', 'by'}
+GHOST = {'spec', 'proof', 'meta', 'inv', 'invariant', 'decreases', 'assert', 'by'}
 
 
 def run(*argv, data=b'', status=0):

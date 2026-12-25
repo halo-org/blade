@@ -81,7 +81,7 @@ def contract(fn):
     waived = (len(meta) == 2 and meta[0] == 'audit-waiver' and
               isinstance(meta[1], str) and meta[1].startswith('"') and meta[1][1:-1].strip())
     # A pure projection, literal or small boolean predicate is trivial.
-    simple = (not parts['uses'] and len(body) == 1 and body[0][0] == 'return'
+    simple = (not parts.get('uses') and len(body) == 1 and body[0][0] == 'return'
               and size(body) <= 10 and all(t[0] in ('not', 'or', 'and', '==', '!=', '<', '<=', '>=', '>')
                                           for t in walk(body[0][1]) if isinstance(t, tuple)))
     spec = parts.get('spec')
@@ -93,7 +93,7 @@ def contract(fn):
                 fn[1]+': oversized spec/header ratio')
     if not (simple or waived):
         require(spec, fn[1]+': missing spec')
-        pre, post = spec
+        pre, post = spec if len(spec) == 2 else ((), spec[0])
         require(not any(constant(x) is False for x in pre[1:]), fn[1]+': impossible precondition')
         terms = [constant(x) for x in post[1:]]
         require(False not in terms and None in terms, fn[1]+': constant postcondition')
@@ -124,7 +124,7 @@ def inspect(data, core):
         if symbols[key][0] == 'fn':
             contract(symbols[key])
     expected = [tuple(x for x in d if not isinstance(x, tuple) or x[0] not in ('proof', 'body'))
-                for d in decls if d[0] in ('fn', 'axiom')]
+                for d in decls if d[0] in ('fn', 'axiom') or (d[0]=='struct' and d[3][0]=='inv')]
     require(headers == expected, 'S1 audit omitted or leaked a declaration slot')
     view = [render(d) for d in decls if d[0] in ('struct', 'enum', 'type', 'const') and d[1] in visible]
     chunks = re.split(r'(?m)(?=^\()', raw.decode('ascii'))[1:]

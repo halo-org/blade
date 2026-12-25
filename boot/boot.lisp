@@ -188,10 +188,13 @@
 (define effective (lambda (t)
   (if (= (head t) 'ref) (second t) t)))
 (define add-offset (lambda (n) (if (= n 0) nil (begin (le 0x0548 2) (dword n)))))
+; inv belongs to the contract, not the record's runtime layout.
+(define fields (lambda (t)
+  (if (= (head (fourth t)) 'inv) (cdr (rest3 t)) (rest3 t))))
 (define field-address (lambda (x)
   (let ((t (effective (expr (second x)))))
     (if (not (= (head t) 'struct)) (fail "field of non-struct" x) nil)
-    (let ((f (lookup (third x) (rest3 t))))
+    (let ((f (lookup (third x) (fields t))))
       (let ((ft (member-type t (car f))) (off (second f)))
         (if (> (+ off (width ft)) (width t)) (fail "field beyond layout" x) nil)
         (add-offset off) ft)))))
@@ -213,8 +216,20 @@
     (le 0x5052 2) (expr (third x))
     (le 0x58c18948 4) (le 0xd139485a 4) (guard 0x83) ; index >= count
     (scale (width elem)) (le 0xc80148 3) elem)))
+; Lisp0 already reads dotted names as symbols. Only expand expressions
+; after exact lookup, never module names or declaration/binding names.
+(define split-member (lambda (s i)
+  (if (= i 0) (fail "unknown declaration" s)
+    (if (= (bytes-ref s i) 46)
+      (let ((base (read (bytes-slice s 0 i))) (key (read (bytes-slice s (+ i 1) (length s)))))
+        (let ((item (if (assq base env) #f (find-name base))))
+          (cons (if (if item (= (third item) 'enum) #f) 'tag 'field) (pair base key))))
+      (split-member s (- i 1))))))
+(define member-form (lambda (s) (split-member s (- (length s) 1))))
 (define address (lambda (x)
-  (if (symbol? x) (slot (lookup x env))
+  (if (symbol? x)
+    (let ((b (assq x env)))
+      (if b (slot (cdr b)) (address (member-form (symbol->bytes x)))))
     (if (= (car x) 'field) (field-address x)
       (if (= (car x) 'at) (index-address x) (fail "not assignable" x))))))
 (define window (lambda (x)
@@ -333,7 +348,7 @@
       (init-fields t (cdr fields) (cdr xs) base)))))
 (define construct (lambda (t xs)
   (let ((off (reserve (width t))))
-    (clear off (width t)) (init-fields t (rest3 t) xs off) (frame off) t)))
+    (clear off (width t)) (init-fields t (fields t) xs off) (frame off) t)))
 (define application (lambda (item xs)
   (if (= (second item) 'struct) (construct (cdr item) xs) (invoke item xs))))
 (define invoke (lambda (item xs)
@@ -355,7 +370,9 @@
     (let ((b (assq x env)))
       (if b (load (slot (cdr b)))
         (let ((s (symbol->bytes x)))
-          (if (= (bytes-ref s 0) 64) (wide s) (constant (resolve x)))))))))
+          (if (= (bytes-ref s 0) 64) (wide s)
+            (let ((item (find-name x)))
+              (if item (constant (cdr item)) (expr (member-form s)))))))))))
 
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
 ; The two-argument I/O forms take their byte count from a slice or array.

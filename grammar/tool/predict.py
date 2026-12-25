@@ -89,7 +89,8 @@ class Grammar:
     def __init__(self, filename):
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
-        self.terms = sorted(terms)
+        # Append new heads without renumbering the Core token ABI.
+        self.terms = sorted(terms, key=lambda t: (t == '"(inv"', t))
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
     def advance(self, pending, token):
