@@ -16,6 +16,10 @@ pin_cpu() {
     esac
 }
 
+build_timer() {
+    "$1" --mode=release bench/blade/timer.blade bench/blade/lib/timing.blade -o "$2"
+}
+
 # Small samples. Find the middle ranks without an external sort. For
 # even counts round the mean of the two middle samples to the nearest ns.
 median_ns() {
@@ -34,3 +38,7 @@ median_ns() {
 }
 
 ms() { printf '%d.%06d' "$(($1 / 1000000))" "$(($1 % 1000000))"; }
+
+# Format thousandths as decimal, including ratios rounded to three places.
+decimal3() { printf '%d.%03d' "$(($1 / 1000))" "$(($1 % 1000))"; }
+ratio3() { decimal3 "$((($1 * 1000 + $2 / 2) / $2))"; }

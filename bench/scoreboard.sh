@@ -63,7 +63,7 @@ start=$(uptime_ms)
 ./bootstrap.sh "$tmp" >&2
 end=$(uptime_ms)
 [ "$end" -gt "$start" ] || die 'invalid bootstrap interval'
-"$tmp/blade_rel" --mode=release bench/blade/timer.blade bench/blade/lib/timing.blade -o "$tmp/timer"
+build_timer "$tmp/blade_rel" "$tmp/timer"
 
 # Median wall time including process startup and output. Compare every
 # image against the same-mode compiler, outside the measured interval.

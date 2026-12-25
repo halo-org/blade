@@ -91,9 +91,7 @@ while read -r name expected; do
     if [ "$compare" = yes ]; then
         gcc -O3 -std=c11 bench/ref_c/main.c "bench/ref_c/$name.c" -o "$tmp/ref"
         ref=$(measure "$tmp/ref" "$name" gcc-O3 0 --csv)
-        ratio=$(((ref * 1000 + elapsed / 2) / elapsed))
-        speedup=$(printf '%d.%03dx' "$((ratio / 1000))" "$((ratio % 1000))")
-        set -- "$@" "$(ms "$ref")" "$speedup"
+        set -- "$@" "$(ms "$ref")" "$(ratio3 "$ref" "$elapsed")x"
     fi
     printf "$row\n" "$@"
     passed=$((passed+1))
