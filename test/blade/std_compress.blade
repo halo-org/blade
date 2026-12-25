@@ -1,0 +1,217 @@
+(module CompressTest
+  (export main)
+  (import Compress)
+
+  (fn round-trip (params (input (slice u8)) (limit u64)) unit
+    (uses (read input))
+    (bounds (stack 24576) (heap 0) (steps 4294967296))
+
+    (body
+      (let n (len input))
+      (assert (<= n 4096))
+      (var encoded (array u8 4132))
+      (var decoded (array u8 4098))
+      (let cap (+ 2 (+ n (/ (+ n 127) 128))))
+      (put encoded 0 41)
+      (put encoded (+ cap 1) 42)
+      (put decoded 0 43)
+      (put decoded (+ n 1) 44)
+      (let bytes (window encoded 1 cap))
+      (let packed (compress-block input bytes))
+      (assert (== packed.status BlockStatus.Ok))
+      (assert (and (<= packed.size limit) (<= packed.size cap)))
+      (let block (window bytes 0 packed.size))
+      (let dst (window decoded 1 n))
+      (let restored (decompress-block block dst))
+      (assert (== restored.status BlockStatus.Ok))
+      (assert (== restored.size n))
+      (for i 0 4096
+        (body
+          (when (< i n)
+            (body
+              (assert (== (at input i) (at dst i)))))))
+
+      (when (> n 0)
+        (body
+          (put dst (- n 1) 99)
+          (let short (decompress-block block (window dst 0 (- n 1))))
+          (assert (== short.status BlockStatus.NoSpace))
+          (assert (== short.size 0))
+          (assert (== (at dst (- n 1)) 99))))
+      (let exact (compress-block input block))
+      (assert (== exact.status BlockStatus.Ok))
+      (assert (== exact.size packed.size))
+      (let edge (- packed.size 1))
+      (put bytes edge 99)
+      (let short (compress-block input (window bytes 0 edge)))
+      (assert (== short.status BlockStatus.NoSpace))
+      (assert (== short.size 0))
+      (assert (== (at bytes edge) 99))
+      (assert (== (at encoded 0) 41))
+      (assert (== (at encoded (+ cap 1)) 42))
+      (assert (== (at decoded 0) 43))
+      (assert (== (at decoded (+ n 1)) 44))
+      (return unit)))
+
+  (fn malformed (params (block (slice u8))) unit
+    (uses (read block))
+    (bounds (stack 1024) (heap 0) (steps 536870912))
+
+    (body
+      (var guard (array u8 18))
+      (put guard 0 41)
+      (put guard 17 42)
+      (let error (decompress-block block (window guard 1 16)))
+      (assert (== error.status BlockStatus.Malformed))
+      (assert (== error.size 0))
+      (assert (== (at guard 0) 41))
+      (assert (== (at guard 17) 42))
+      (return unit)))
+
+  (meta sample
+    "One literal run abc and a nine-byte overlapping match at distance three. Check the exact bytes and every proper prefix.")
+
+  (fn sample (params) unit
+    (bounds (stack 12288) (heap 0) (steps 17179869184))
+
+    (body
+      (var buf (array u8 10))
+      (let packed (compress-block "abcabcabcabc" buf))
+      (assert (== packed.status BlockStatus.Ok))
+      (assert (== packed.size 9))
+      (assert (and (== (at buf 0) 12) (== (at buf 1) 0)))
+      (assert (== (at buf 2) 2))
+      (assert (and (== (at buf 3) 97) (== (at buf 4) 98)))
+      (assert (== (at buf 5) 99))
+      (assert (== (at buf 6) 133))
+      (assert (and (== (at buf 7) 3) (== (at buf 8) 0)))
+      (for i 0 9
+        (body
+          (call malformed (window buf 0 i))))
+
+      (call malformed buf)
+      (put buf 0 11)
+      (call malformed (window buf 0 9))
+      (put buf 0 2)
+      (call malformed (window buf 0 6))
+      (put buf 0 4)
+      (put buf 2 128)
+      (call malformed (window buf 0 5))
+      (return unit)))
+
+  (meta distance
+    "One literal byte followed by a minimum length match. Of all 65536 distance words only one is valid.")
+
+  (fn distance (params) unit
+    (bounds (stack 1024) (heap 0) (steps 35184372088832))
+
+    (body
+      (var buf (array u8 7))
+      (put buf 0 5)
+      (put buf 3 97)
+      (put buf 4 128)
+      (var dst (array u8 6))
+      (put dst 5 111)
+      (for i 0 65536
+        (body
+          (put buf 5 i)
+          (put buf 6 (>> i 8))
+          (let result (decompress-block buf (window dst 0 5)))
+          (if (== i 1)
+            (body
+              (assert (== result.status BlockStatus.Ok))
+              (assert (== result.size 5))
+              (for j 0 5
+                (body
+                  (assert (== (at dst j) 97)))))
+            (body
+              (assert (== result.status BlockStatus.Malformed))
+              (assert (== result.size 0))))
+          (assert (== (at dst 5) 111))))
+
+      (return unit)))
+
+  (meta binary "Two full literal runs followed by a match at distance 256.")
+
+  (fn binary (params) unit
+    (bounds (stack 2048) (heap 0) (steps 536870912))
+
+    (body
+      (var buf (array u8 263))
+      (put buf 0 4)
+      (put buf 1 1)
+      (put buf 2 127)
+      (put buf 131 127)
+      (for i 0 128
+        (body
+          (put buf (+ i 3) i)
+          (put buf (+ i 132) (+ i 128))))
+
+      (put buf 260 128)
+      (put buf 262 1)
+      (var dst (array u8 260))
+      (let result (decompress-block buf dst))
+      (assert (== result.status BlockStatus.Ok))
+      (assert (== result.size 260))
+      (for i 0 260
+        (body
+          (assert (== (at dst i) (& i 255)))))
+
+      (return unit)))
+
+  (fn maximum (params) unit
+    (bounds (stack 147456) (heap 0) (steps 1073741824))
+
+    (body
+      (var src (array u8 65536))
+      (var encoded (array u8 1507))
+      (let large (compress-block src encoded))
+      (assert (== large.status BlockStatus.TooLarge))
+      (assert (== large.size 0))
+      (let packed (compress-block (window src 0 65535) encoded))
+      (assert (== packed.status BlockStatus.Ok))
+      (assert (== packed.size 1507))
+      (assert (== (at encoded 4) 255))
+      (var decoded (array u8 65536))
+      (for i 0 65536
+        (body
+          (put decoded i 77)))
+
+      (let restored (decompress-block encoded decoded))
+      (assert (== restored.status BlockStatus.Ok))
+      (assert (== restored.size 65535))
+      (for i 0 65535
+        (body
+          (assert (== (at decoded i) 0))))
+
+      (assert (== (at decoded 65535) 77))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 163840) (heap 0) (steps 70368744177664))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call sample)
+      (call distance)
+      (call binary)
+      (call maximum)
+      (call round-trip "" 2)
+      (call round-trip "x" 4)
+      (call round-trip "abcabcabcabc" 9)
+      (call round-trip "a long repeated phrase and a long repeated phrase" 40)
+      (var data (array u8 4096))
+      (call round-trip data 100)
+      (var seed u64 42)
+      (for i 0 4096
+        (body
+          (set! seed (& (+ (* seed 1664525) 1013904223) 0xffffffff))
+          (put data i (>> seed 24))))
+
+      (call round-trip data 4130)
+      (for n 0 260
+        (body
+          (call round-trip (window data 0 n) 265)))
+
+      (return 0))))
