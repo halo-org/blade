@@ -1,0 +1,781 @@
+(module TVal
+  (export prove replay-image)
+  (import Mir Opt X64 Elf64)
+  (meta relation
+    "Verified input PCs name symbolic words. At every cut their live representatives occupy a unique private slot or a tracked caller register. Control edges carry parallel phi inputs in shadow slots.")
+  (struct Reader (layout 72 8)
+    (data (slice u8) 0)
+    (pc u64 16)
+    (bad bool 24)
+    (control bool 25)
+    (r8 u64 32)
+    (r9 u64 40)
+    (r10 u64 48)
+    (r11 u64 56)
+    (limit u64 64))
+  (fn expect (params (r (ref Reader)) (value u64) (n u64)) unit
+    (uses (write r))
+    (bounds (stack 96) (heap 0) (steps 512))
+    (spec
+      (requires (<= n 8) (<= (field r limit) (len (field r data))))
+      (ensures (or (field r bad) (consumed-le r (old (field r pc)) value n))))
+    (body
+      (when (> (+ (field r pc) n) (field r limit))
+        (body
+          (set! (field r bad) true)
+          (return unit)))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (when (!= (at (field r data) (field r pc)) (& (>> value (* 8 i)) 255))
+            (body
+              (set! (field r bad) true)))
+          (set! (field r pc) (+ (field r pc) 1))))
+      (return unit)))
+  (fn target (params (r (ref Reader)) (pc u64)) unit
+    (uses (write r))
+    (bounds (stack 192) (heap 0) (steps 1024))
+    (spec
+      (requires (< (field r limit) 2147483648))
+      (ensures (or (field r bad) (relative-edge r pc))))
+    (body
+      (when (>= pc (field r limit))
+        (body
+          (set! (field r bad) true)
+          (return unit)))
+      (call expect r (- (+ pc 4294967296) (+ (field r pc) 4)) 4)
+      (return unit)))
+  (fn inline-ok (params (p (ref Proc)) (fs (slice Proc)) (i u64)) bool
+    (uses (read p fs))
+    (bounds (stack 512) (heap 0) (steps 2048))
+    (spec
+      (requires (verified-body p) (< i (field p end)))
+      (ensures (or (not result) (substituted-return p i))))
+    (body
+      (let t (at (field p code) i))
+      (let s (at (field p plan) i))
+      (when (or (!= (field t aux) 2) (or (< (field s op) 3) (> (field s op) 5)))
+        (body
+          (return false)))
+      (let id (lookup fs (field t a)))
+      (when (>= id (len fs))
+        (body
+          (return false)))
+      (let g (at fs id))
+      (let bodycode (field g code))
+      (when (or (< (field g end) 5) (> (field g end) 6))
+        (body
+          (return false)))
+      (let start (- (field g end) 4))
+      (when (and (== start 2) (!= (field (at bodycode 1) op) 23))
+        (body
+          (return false)))
+      (for j 0 2
+        (invariant (<= j 2))
+        (body
+          (let param (at bodycode (+ start j)))
+          (when (or (!= (field param op) 1) (!= (field param a) j))
+            (body
+              (return false)))))
+      (let binary (at bodycode (+ start 2)))
+      (let ret (at bodycode (+ start 3)))
+      (when (or (!= (field binary op) (field s op)) (!= (field binary a) start))
+        (body
+          (return false)))
+      (when (or (!= (field binary b) (+ start 1)) (!= (field ret op) 27))
+        (body
+          (return false)))
+      (when (!= (field ret a) (+ start 2))
+        (body
+          (return false)))
+      (let args (field t b))
+      (return
+        (and
+          (== (field s a) (field (at (field p code) args) a))
+          (== (field s b) (field (at (field p code) (+ args 1)) a))))))
+  (fn rewrite-ok (params (p (ref Proc)) (fs (slice Proc)) (i u64)) bool
+    (uses (read p fs))
+    (bounds (stack 768) (heap 0) (steps 65536))
+    (spec
+      (requires (verified-body p) (< i (field p end)))
+      (ensures (or (not result) (equivalent-site p i))))
+    (body
+      (let plan (field p plan))
+      (let code (field p code))
+      (let s (at plan i))
+      (let t (at code i))
+      (let op (field t op))
+      (let k (field s root))
+      (when (or (== k 0) (> k i))
+        (body
+          (return false)))
+      (when (or (== op 0) (> op 33))
+        (body
+          (return false)))
+      (when (and (>= op 21) (and (<= op 28) (!= op 26)))
+        (body
+          (when (not (field s live))
+            (body
+              (return false)))))
+      (when (!= (field t aux) (field s aux))
+        (body
+          (return false)))
+      (when (!= k i)
+        (body
+          (when (or (field s live) (or (< op 2) (> op 18)))
+            (body
+              (return false)))
+          (let v (at plan k))
+          (when (or (!= (field v root) k) (!= (field v op) (field s op)))
+            (body
+              (return false)))
+          (when (or (!= (field v a) (field s a)) (!= (field v b) (field s b)))
+            (body
+              (return false)))
+          (when (!= (field v imm) (field s imm))
+            (body
+              (return false)))
+          (for j (+ k 1) i
+            (invariant (<= j i))
+            (body
+              (when (== (field (at code j) op) 23)
+                (body
+                  (return false)))))))
+      (when (and (field s lift) (!= (field s op) 2))
+        (body
+          (when (or (< op 10) (> op 18))
+            (body
+              (return false)))
+          (when
+            (or
+              (!= (field (at code (field t a)) op) 1)
+              (!= (field (at code (field t b)) op) 1))
+            (body
+              (return false)))))
+      (when (and (== op 22) (!= (field s op) 22))
+        (body
+          (return (inline-ok p fs i))))
+      (when (or (!= (field s a) (field t a)) (!= (field s b) (field t b)))
+        (body
+          (return false)))
+      (when (== op 2)
+        (body
+          (return (== (field s imm) (+ (field t a) (* (field t b) 4294967296))))))
+      (when (== op (field s op))
+        (body
+          (return true)))
+      (when (or (< op 3) (> op 5))
+        (body
+          (return false)))
+      (let a (at plan (field t a)))
+      (let b (at plan (field t b)))
+      (when (!= (field b op) 2)
+        (body
+          (return false)))
+      (when (== (field s op) 34)
+        (body
+          (when (or (!= op 5) (>= (field s imm) 64))
+            (body
+              (return false)))
+          (return (== (field b imm) (<< 1 (field s imm))))))
+      (when (or (!= (field s op) 2) (!= (field a op) 2))
+        (body
+          (return false)))
+      (when (== op 3)
+        (body
+          (return (== (field s imm) (+ (field a imm) (field b imm))))))
+      (when (== op 4)
+        (body
+          (return (== (field a imm) (+ (field s imm) (field b imm))))))
+      (return (== (field s imm) (* (field a imm) (field b imm))))))
+  (fn operand
+    (params (r (ref Reader)) (p (ref Proc)) (id u64) (reg u64) (store bool) (extra u64))
+    unit
+    (uses (read p) (write r))
+    (bounds (stack 384) (heap 0) (steps 4096))
+    (spec
+      (requires (< reg 16) (or (== extra 0) (== extra 8)))
+      (ensures (or (field r bad) (symbolic-move id reg store))))
+    (body
+      (when (or (== id 0) (>= id (field p end)))
+        (body
+          (set! (field r bad) true)
+          (return unit)))
+      (let plan (field p plan))
+      (let k (field (at plan id) root))
+      (let s (at plan k))
+      (when (not (field s live))
+        (body
+          (set! (field r bad) true)))
+      (let loc (field s loc))
+      (when (or (== loc 0) (!= extra 0))
+        (body
+          (if (>= reg 8)
+            (body
+              (call expect r 76 1))
+            (body
+              (call expect r 72 1)))
+          (if store
+            (body
+              (call expect r 137 1))
+            (body
+              (call expect r 139 1)))
+          (call expect r (+ 133 (* (% reg 8) 8)) 1)
+          (call expect r (- (+ 4294967296 extra) (* 16 k)) 4)
+          (return unit)))
+      (when (or (field r control) (or (< loc 8) (> loc 11)))
+        (body
+          (set! (field r bad) true)
+          (return unit)))
+      (if store
+        (body
+          (call expect r 0x8949 2)
+          (call expect r (+ 184 loc) 1)
+          (when (== loc 8)
+            (body
+              (set! (field r r8) k)))
+          (when (== loc 9)
+            (body
+              (set! (field r r9) k)))
+          (when (== loc 10)
+            (body
+              (set! (field r r10) k)))
+          (when (== loc 11)
+            (body
+              (set! (field r r11) k))))
+        (body
+          (call expect r 0x894c 2)
+          (call expect r (+ 128 (+ (* 8 loc) reg)) 1)
+          (var held u64 (field r r8))
+          (when (== loc 9)
+            (body
+              (set! held (field r r9))))
+          (when (== loc 10)
+            (body
+              (set! held (field r r10))))
+          (when (== loc 11)
+            (body
+              (set! held (field r r11))))
+          (when (!= held k)
+            (body
+              (set! (field r bad) true)))))
+      (return unit)))
+  (fn alu-proof (params (r (ref Reader)) (op u64) (release bool)) unit
+    (uses (write r))
+    (bounds (stack 384) (heap 0) (steps 4096))
+    (spec
+      (requires (<= 3 op) (<= op 18))
+      (ensures (or (field r bad) (rax-binary op (not release)))))
+    (body
+      (when (<= op 5)
+        (body
+          (call expect r 72 1)
+          (when (== op 3)
+            (body
+              (call expect r 0xc801 2)))
+          (when (== op 4)
+            (body
+              (call expect r 0xc829 2)))
+          (when (== op 5)
+            (body
+              (call expect r 0xe1f7 2)))
+          (when (not release)
+            (body
+              (call expect r 0x0b0f0273 4)))))
+      (when (or (== op 6) (== op 7))
+        (body
+          (when (not release)
+            (body
+              (call expect r 0x0b0f0275c98548 7)))
+          (call expect r 0xd231 2)
+          (call expect r 0xf1f748 3)
+          (when (== op 7)
+            (body
+              (call expect r 0xd08948 3)))))
+      (when (or (== op 8) (== op 9))
+        (body
+          (when (not release)
+            (body
+              (call expect r 0x0b0f027240f98348 8)))
+          (call expect r 0xd348 2)
+          (call expect r (+ 160 (* op 8)) 1)))
+      (when (== op 10)
+        (body
+          (call expect r 0xc82148 3)))
+      (when (== op 11)
+        (body
+          (call expect r 0xc80948 3)))
+      (when (== op 12)
+        (body
+          (call expect r 0xc83148 3)))
+      (when (>= op 13)
+        (body
+          (call expect r 0xc83948 3)
+          (let flags (>> 0x939796929594 (* 8 (- op 13))))
+          (call expect r 15 1)
+          (call expect r flags 1)
+          (call expect r 192 1)
+          (call expect r 0xc0b60f48 4)))
+      (return unit)))
+  (fn edge-proof (params (r (ref Reader)) (p (ref Proc)) (i u64) (dest u64)) unit
+    (uses (read p) (write r))
+    (bounds (stack 768) (heap 0) (steps 4194304))
+    (spec
+      (requires (verified-body p))
+      (ensures (or (field r bad) (established-edge p i dest))))
+    (body
+      (let code (field p code))
+      (when (>= dest (field p end))
+        (body
+          (set! (field r bad) true)
+          (return unit)))
+      (when (!= (field (at code dest) op) 23)
+        (body
+          (return unit)))
+      (let first (first-edge code (field p end) dest))
+      (var j u64 (+ dest 1))
+      (while (< j (field p end))
+        (decreases (- (field p end) j))
+        (body
+          (let t (at code j))
+          (when (!= (field t op) 26)
+            (body
+              (return unit)))
+          (when (field (at (field p plan) j) live)
+            (body
+              (var from u64 (field t a))
+              (when (!= first i)
+                (body
+                  (set! from (field t b))))
+              (call operand r p from 0 false 0)
+              (call operand r p j 0 true 8)))
+          (set! j (+ j 1))))
+      (return unit)))
+  (fn memory-proof (params (r (ref Reader)) (p (ref Proc)) (i u64)) unit
+    (uses (read p) (write r))
+    (bounds (stack 640) (heap 0) (steps 32768))
+    (spec
+      (requires (verified-body p))
+      (ensures (or (field r bad) (equal-memory-event p i))))
+    (body
+      (let code (field p code))
+      (let t (at code i))
+      (let store (== (field t op) 21))
+      (var ty u64 (field t ty))
+      (call operand r p (field t a) 0 false 0)
+      (call operand r p (field t b) 1 false 0)
+      (when (not (field p release))
+        (body
+          (call expect r 0x8d3b48 3)
+          (call expect r (- 4294967304 (* 16 (field t a))) 4)
+          (call expect r 0x0b0f0272 4)))
+      (when store
+        (body
+          (set! ty (field (at code (field t aux)) ty))
+          (call operand r p (field t aux) 2 false 0)))
+      (when (or (< ty 2) (> ty 5))
+        (body
+          (set! (field r bad) true)
+          (return unit)))
+      (if store
+        (body
+          (when (== ty 3)
+            (body
+              (call expect r 102 1)))
+          (when (== ty 5)
+            (body
+              (call expect r 72 1)))
+          (if (== ty 2)
+            (body
+              (call expect r 0x1488 2))
+            (body
+              (call expect r 0x1489 2))))
+        (body
+          (when (!= ty 4)
+            (body
+              (call expect r 72 1)))
+          (if (< ty 4)
+            (body
+              (call expect r 15 1)
+              (call expect r (+ 180 ty) 1))
+            (body
+              (call expect r 139 1)))
+          (call expect r 4 1)))
+      (call expect r (+ 8 (* 64 (- ty 2))) 1)
+      (when (not store)
+        (body
+          (call operand r p i 0 true 0)))
+      (return unit)))
+  (fn formal-reg (params (slot u64)) u64
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 64))
+    (spec
+      (requires (< slot 6))
+      (ensures (sysv-argument slot result)))
+    (body
+      (return (& 255 (>> 0x090801020607 (* slot 8))))))
+  (fn step-proof (params (r (ref Reader)) (p (ref Proc)) (fs (slice Proc)) (i u64)) unit
+    (uses (read p fs) (write r))
+    (bounds (stack 1280) (heap 0) (steps 16777216))
+    (spec
+      (requires (verified-body p) (equivalent-site p i))
+      (ensures (or (field r bad) (simulates-row p i))))
+    (body
+      (let plan (field p plan))
+      (let s (at plan i))
+      (let code (field p code))
+      (let op (field s op))
+      (let a (field s a))
+      (let b (field s b))
+      (when (== op 1)
+        (body
+          (when (> a 5)
+            (body
+              (set! (field r bad) true)
+              (return unit)))
+          (let src (formal-reg a))
+          (if (< src 8)
+            (body
+              (call expect r 0x8948 2))
+            (body
+              (call expect r 0x894c 2)))
+          (call expect r (+ 192 (* (% src 8) 8)) 1)
+          (call operand r p i 0 true 0)
+          (when (>= (field (at code i) ty) 10)
+            (body
+              (when (> a 4)
+                (body
+                  (set! (field r bad) true)
+                  (return unit)))
+              (call operand r p i (formal-reg (+ a 1)) true 8)))))
+      (when (== op 2)
+        (body
+          (call expect r 0xb848 2)
+          (call expect r (field s imm) 8)
+          (call operand r p i 0 true 0)))
+      (when (and (>= op 3) (<= op 18))
+        (body
+          (call operand r p a 0 false 0)
+          (call operand r p b 1 false 0)
+          (call alu-proof r op (field p release))
+          (call operand r p i 0 true 0)))
+      (when (== op 34)
+        (body
+          (call operand r p a 0 false 0)
+          (call expect r 0xe0c148 3)
+          (call expect r (field s imm) 1)
+          (call operand r p i 0 true 0)))
+      (when (or (== op 19) (== op 21))
+        (body
+          (call memory-proof r p i)))
+      (when (== op 20)
+        (body
+          (call operand r p a 0 false 8)
+          (call operand r p i 0 true 0)))
+      (when (== op 22)
+        (body
+          (let callee (lookup fs a))
+          (when (>= callee (len fs))
+            (body
+              (set! (field r bad) true)
+              (return unit)))
+          (when (not (field (at fs callee) live))
+            (body
+              (set! (field r bad) true)))
+          (var slot u64 0)
+          (for j 0 (field s aux)
+            (invariant (<= j 6))
+            (body
+              (when (>= slot 6)
+                (body
+                  (set! (field r bad) true)
+                  (return unit)))
+              (let arg (field (at code (+ b j)) a))
+              (call operand r p arg (formal-reg slot) false 0)
+              (set! slot (+ slot 1))
+              (when (>= (field (at code arg) ty) 10)
+                (body
+                  (when (>= slot 6)
+                    (body
+                      (set! (field r bad) true)
+                      (return unit)))
+                  (call operand r p arg (formal-reg slot) false 8)
+                  (set! slot (+ slot 1))))))
+          (call expect r 232 1)
+          (call target r (field (at fs callee) base))
+          (call operand r p i 0 true 0)))
+      (when (== op 24)
+        (body
+          (call edge-proof r p i b)
+          (call edge-proof r p i (+ i 1))
+          (call operand r p a 0 false 0)
+          (call expect r 0xc08548 3)
+          (call expect r 0x840f 2)
+          (call target r (field (at plan b) pc))))
+      (when (== op 25)
+        (body
+          (call edge-proof r p i a)
+          (call expect r 233 1)
+          (call target r (field (at plan a) pc))))
+      (when (== op 26)
+        (body
+          (call operand r p i 0 false 8)
+          (call operand r p i 0 true 0)))
+      (when (== op 28)
+        (body
+          (call operand r p a 0 false 0)
+          (call expect r 0x0b0f0275c08548 7)))
+      (when (== op 27)
+        (body
+          (if (== a 0)
+            (body
+              (call expect r 0xc031 2))
+            (body
+              (call operand r p a 0 false 0)))
+          (call expect r 201 1)
+          (call expect r 195 1)))
+      (return unit)))
+  (fn edges-ok (params (code (slice Inst)) (end u64)) bool
+    (uses (read code))
+    (bounds (stack 256) (heap 0) (steps 16777216))
+    (spec
+      (requires (<= end (len code)) (<= end 257))
+      (ensures (or (not result) (all-phi-edges-covered code end))))
+    (body
+      (var block u64 0)
+      (var terminates bool false)
+      (for i 1 end
+        (invariant (<= i end))
+        (body
+          (let t (at code i))
+          (let op (field t op))
+          (when (<= op 27)
+            (body
+              (set! terminates (or (== op 25) (== op 27)))))
+          (when (== op 23)
+            (body
+              (set! block i)))
+          (when (== op 26)
+            (body
+              (when (< block 2)
+                (body
+                  (return false)))
+              (let prev (field (at code (- i 1)) op))
+              (when (and (!= prev 23) (!= prev 26))
+                (body
+                  (return false)))
+              (when (== prev 23)
+                (body
+                  (var incoming u64 0)
+                  (for j 1 end
+                    (invariant (<= incoming j))
+                    (body
+                      (when (is-edge code j block)
+                        (body
+                          (set! incoming (+ incoming 1))))))
+                  (when (!= incoming 2)
+                    (body
+                      (return false)))))))
+          (when (or (== op 24) (== op 25))
+            (body
+              (var dest u64 (field t a))
+              (when (== op 24)
+                (body
+                  (set! dest (field t b))))
+              (when (or (== dest 0) (>= dest end))
+                (body
+                  (return false)))
+              (when (!= (field (at code dest) op) 23)
+                (body
+                  (return false)))))))
+      (return terminates)))
+  (fn body-proof (params (r (ref Reader)) (p (ref Proc)) (fs (slice Proc))) bool
+    (uses (write r) (read p fs))
+    (bounds (stack 2048) (heap 0) (steps 8589934592))
+    (spec
+      (requires (verified-body p))
+      (ensures (or (not result) (function-simulation p fs))))
+    (body
+      (let end (field p end))
+      (let plan (field p plan))
+      (when (or (!= (field p base) (field r pc)) (> end (len plan)))
+        (body
+          (return false)))
+      (when (not (edges-ok (field p code) end))
+        (body
+          (return false)))
+      (set! (field r control) false)
+      (set! (field r r8) 0)
+      (set! (field r r9) 0)
+      (set! (field r r10) 0)
+      (set! (field r r11) 0)
+      (for i 1 end
+        (invariant (<= i end))
+        (body
+          (when (not (rewrite-ok p fs i))
+            (body
+              (return false)))
+          (let op (field (at plan i) op))
+          (when
+            (or
+              (and (== op 1) (>= (field (at plan i) a) 3))
+              (or (== op 22) (and (>= op 24) (<= op 26))))
+            (body
+              (set! (field r control) true)))))
+      (call expect r 85 1)
+      (call expect r 0xe58948 3)
+      (call expect r 0xec8148 3)
+      (call expect r (* end 16) 4)
+      (for phase 0 2
+        (invariant (<= phase 2))
+        (body
+          (for i 1 end
+            (invariant (<= i end))
+            (body
+              (let s (at plan i))
+              (when (== (== phase 0) (or (== (field s op) 1) (field s lift)))
+                (body
+                  (when (and (> i 1) (== (field s op) 23))
+                    (body
+                      (let prev (field (at (field p code) (- i 1)) op))
+                      (when (or (== prev 26) (or (< prev 24) (> prev 27)))
+                        (body
+                          (call edge-proof r p (- i 1) i)))))
+                  (when (!= (field s pc) (field r pc))
+                    (body
+                      (return false)))
+                  (when (field s live)
+                    (body
+                      (call step-proof r p fs i)))
+                  (when (or (field r bad) (!= (field s stop) (field r pc)))
+                    (body
+                      (return false)))))))))
+      (return (== (field r pc) (field p tail)))))
+  (fn image-proof (params (fs (slice Proc)) (entry u64) (o (ref Buffer))) bool
+    (uses (read fs o))
+    (bounds (stack 3072) (heap 0) (steps 1099511627776))
+    (spec
+      (requires (verified-program fs))
+      (ensures (or (not result) (simulates-program fs entry o))))
+    (body
+      (when (or (>= entry (len fs)) (> (len fs) 64))
+        (body
+          (return false)))
+      (when (or (field o error) (> (field o used) (len (field o data))))
+        (body
+          (return false)))
+      (when (not (field (at fs entry) live))
+        (body
+          (return false)))
+      (var scan Reader)
+      (set! (field scan data) (field o data))
+      (set! (field scan limit) (field o used))
+      (set! (field scan pc) 0)
+      (set! (field scan bad) false)
+      (let r (ref scan))
+      (call expect r 0x464c457f 4)
+      (call expect r 0x10102 4)
+      (call expect r 0 8)
+      (call expect r 2 2)
+      (call expect r 62 2)
+      (call expect r 1 4)
+      (call expect r 4194424 8)
+      (call expect r 64 8)
+      (call expect r 0 8)
+      (call expect r 0 4)
+      (call expect r 0x380040 4)
+      (call expect r 1 8)
+      (call expect r 1 4)
+      (call expect r 5 4)
+      (call expect r 0 8)
+      (call expect r 4194304 8)
+      (call expect r 4194304 8)
+      (call expect r (field o used) 8)
+      (call expect r (field o used) 8)
+      (call expect r 4096 8)
+      (call expect r 0x243c8b48 4)
+      (call expect r 0xcfff48 3)
+      (call expect r 232 1)
+      (call target r (field (at fs entry) base))
+      (call expect r 0xc789 2)
+      (call expect r 184 1)
+      (call expect r 231 4)
+      (call expect r 1295 2)
+      (when (field r bad)
+        (body
+          (return false)))
+      (for i 0 (len fs)
+        (invariant (<= i (len fs)))
+        (body
+          (let p (ref (at fs i)))
+          (when (not (field p verified))
+            (body
+              (return false)))
+          (when (field p live)
+            (body
+              (when (not (body-proof r p fs))
+                (body
+                  (return false)))))))
+      (return (and (not (field r bad)) (== (field r pc) (field o used))))))
+  (fn prove (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer)))
+    bool
+    (uses (read fs o) (write cert))
+    (bounds (stack 4096) (heap 0) (steps 2199023255552))
+    (spec
+      (requires (verified-program fs) (disjoint o cert))
+      (ensures (or (not result) (simulation-certificate cert fs entry o))))
+    (body
+      (set! (field cert used) 0)
+      (when (not (image-proof fs entry o))
+        (body
+          (return false)))
+      (return (manifest fs entry o cert))))
+  (fn replay-image
+    (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (cert (ref Buffer))) bool
+    (uses (read fs o cert))
+    (bounds (stack 4096) (heap 0) (steps 2199023255552))
+    (spec
+      (requires (verified-program fs))
+      (ensures (or (not result) (simulates-program fs entry o))))
+    (body
+      (when (or (field cert error) (> (field cert used) (len (field cert data))))
+        (body
+          (return false)))
+      (when (not (image-proof fs entry o))
+        (body
+          (return false)))
+      (var scan Reader)
+      (set! (field scan data) (field cert data))
+      (set! (field scan limit) (field cert used))
+      (set! (field scan pc) 0)
+      (set! (field scan bad) false)
+      (let r (ref scan))
+      (call expect r 0x31565442 4)
+      (call expect r (field o used) 4)
+      (call expect r (field (at fs entry) node) 4)
+      (call expect r (len fs) 4)
+      (for i 0 (field o used)
+        (invariant (<= i (field o used)))
+        (body
+          (call expect r (at (field o data) i) 1)))
+      (for i 0 (len fs)
+        (invariant (<= i (len fs)))
+        (body
+          (let f (at fs i))
+          (call expect r (field f node) 4)
+          (call expect r (field f obligations) 4)
+          (if (field f live)
+            (body
+              (call expect r (field f base) 4)
+              (call expect r (field f tail) 4)
+              (call expect r (- (field f end) 1) 4)
+              (for j 1 (field f end)
+                (invariant (<= j (field f end)))
+                (body
+                  (let s (at (field f plan) j))
+                  (call expect r (field s pc) 4)
+                  (call expect r (field s root) 4)
+                  (call expect r (field s loc) 4))))
+            (body
+              (call expect r 0 4)))))
+      (return (and (not (field r bad)) (== (field r pc) (field r limit)))))))
