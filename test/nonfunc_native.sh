@@ -38,6 +38,9 @@ for mode in dev release; do
     cmp "$tmp/good" "$tmp/reordered"
     "$compiler" "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/plain"
     cmp "$tmp/good" "$tmp/plain"
+    "$compiler" "--mode=$mode" --nonfunc "$fixtures/guarded-for.blade" "$fixtures/lib.blade" -o "$tmp/guarded"
+    "$tmp/guarded"
+    checks=$((checks+1))
     # Direct checks every declaration, not just functions reachable from main.
     for module in arena std/chacha20 std/linux std/ring std/slab std/sort; do
         entry=entry
@@ -70,11 +73,11 @@ for mode in dev release; do
     "$tmp/claims"
     count=0
     for case in negative nested alias inline; do reject "$case" 50 'non-positive recursive type'; done
-    for case in missing growing escape shadow wrap mutate-index wrong-rank unguarded; do
+    for case in missing growing escape shadow wrap mutate-index wrong-rank unguarded guarded-rank; do
         reject "$case" 51 'unproved decreases'
     done
-    for case in heap product dynamic; do reject "$case" 52 'heap budget'; done
-    for case in steps overflow recursion-cost; do reject "$case" 53 'steps budget'; done
+    for case in heap product dynamic guarded-product; do reject "$case" 52 'heap budget'; done
+    for case in steps overflow recursion-cost header-call; do reject "$case" 53 'steps budget'; done
     reject cycle 54 'recursive call cycle'
     for case in stagnant overshoot recurse; do reject "$case" 55 'decreases certificate rejected'; done
     # Newer Direct versions resolve declared functions before builtins and
