@@ -14,12 +14,14 @@ good=$d/source
 ct=test/blade/ct_verify_branch.blade
 nf=test/blade/nonfunc
 cp test/blade/ct_verify_entry.blade "$good"
+ln -s source "$d/link"
 
 # Invalid source files live outside the canonical fixture set.
 program() {
     printf '(module Demo (export %s) (import) (fn %s (params) u64 (bounds (stack 128) (steps 64)) (body (return %s))))\n' \
         "$2" "$2" "$3" >"$d/$1"
 }
+program previous main 7
 program type main true
 program scope main unknown
 program no-main helper 0
@@ -72,19 +74,20 @@ reject() {
                 exit 1
             fi
         else
-            cmp "$d/blade1.elf" "$elf"
-            cmp "$d/blade1.release.btv" "$btv"
+            cmp "$d/old.elf" "$elf"
+            cmp "$d/old.btv" "$btv"
         fi
     done
     cmp "$d/blade1.err" "$d/blade_rel.err"
     controls=$((controls + 1))
 }
 
+"$bin/blade1" dev "$d/previous" "$d/old.elf" "$d/old.btv"
 controls=0
 for state in fresh existing; do
     if [ "$state" = existing ]; then
-        cp "$d/blade1.elf" "$elf"
-        cp "$d/blade1.release.btv" "$btv"
+        cp "$d/old.elf" "$elf"
+        cp "$d/old.btv" "$btv"
     fi
     reject 1
     reject 1 --mode=unknown "$good" -o "$elf"
@@ -105,6 +108,7 @@ for state in fresh existing; do
     reject 2 verify "$d/missing"
     reject 2 build --target=arm64 "$d/missing" -o "$elf"
     reject 2 build "$good" -o "$d"
+    reject 2 build "$good" -o "$d/link"
     reject 4 build --target=wasm32 "$good" -o "$elf"
     reject 7 build --target=arm64 "$good" -o "$elf"
     reject 8 verify "$d/corrupt"
@@ -114,6 +118,12 @@ for state in fresh existing; do
     # The certificate pipeline checks types at 4 and lowers to MIR at 5.
     for mode in dev release; do
         reject 1 "$mode" "$good" "$elf" "$elf"
+        reject 1 "$mode" "$good" "$good" "$btv"
+        reject 1 "$mode" "$good" "$elf" "$good"
+        reject 2 "$mode" "$good" "$d/link" "$btv"
+        reject 2 "$mode" "$good" "$elf" "$d/link"
+        reject 2 "$mode" "$good" "$d" "$btv"
+        reject 2 "$mode" "$good" "$d/missing/image" "$btv"
         reject 2 "$mode" "$good" "$elf" "$d"
         reject 2 "$mode" "$d/missing" "$elf" "$btv"
         reject 3 "$mode" "$d/parse" "$elf" "$btv"
@@ -138,4 +148,8 @@ for state in fresh existing; do
     done
     cmp test/blade/ct_verify_entry.blade "$good"
 done
+# Preflight must also allow a successful rebuild over the previous pair.
+"$bin/blade_rel" release "$good" "$elf" "$btv"
+cmp "$d/blade1.release" "$elf"
+cmp "$d/blade1.release.btv" "$btv"
 printf 'cli_exit_controls=%d\n' "$controls"
