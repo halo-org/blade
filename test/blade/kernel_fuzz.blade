@@ -1,0 +1,392 @@
+(module KernelFuzz
+  (export main)
+  (import Mir Vcgen Solver Kernel NativeTest)
+
+  (meta corpus
+    "Each trial pairs a true VC with a false one of the same shape. Generate both from the same typed instructions, changing one operand or predicate. Solver and verifier have separate, reused workspaces.")
+
+  (struct Cases (layout 128 8)
+    (code (mut-slice Inst) 0)
+    (vcs (mut-slice VC) 16)
+    (cert (mut-slice u64) 32)
+    (work (mut-slice u64) 48)
+    (scratch (mut-slice u64) 64)
+    (proofs u64 80)
+    (words u64 88)
+    (false-goals u64 96)
+    (rules u64 104)
+    (fingerprint u64 112)
+    (kinds u64 120))
+
+  (fn mix (params (seed u64)) u64
+    (bounds (stack 128) (steps 64))
+
+    (body
+      (let x (^ seed (<< seed 13)))
+      (let y (^ x (>> x 7)))
+      (return (^ y (<< y 17)))))
+
+  (fn literal (params (ty u8) (x u64)) Inst
+    (bounds (stack 128) (steps 32))
+
+    (body
+      (return (Inst 2 ty 0 (u32 x) (u32 (>> x 32))))))
+
+  (fn fail-case (params (c (ref Cases)) (stage (slice u8)) (detail u64)) unit
+    (uses linux (read c stage))
+    (bounds (stack 8192) (steps 8192))
+
+    (body
+      (call write 1 "kernel fuzz after ")
+      (call report c.false-goals)
+      (call write 1 " pairs: ")
+      (call write 1 stage)
+      (call report detail)
+      (call write 1 "\n")
+      (call exit-group 1)
+      (return unit)))
+
+  (meta mutation
+    "Proofs are not unique. Replacing a redundant step with another valid one need not invalidate the proof. Flip one bit at every word position, choosing invalid rule tags, references, rows or masks. Direct records and reserved fields must match exactly, so vary the bit across all 64 positions.")
+
+  (fn flip (params (rule u64) (slot u64) (word u64) (seed u64)) u64
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (when (or (== rule 9) (== slot 3))
+        (body
+          (return (<< (u64 1) (& seed 63)))))
+      (when (== slot 0)
+        (body
+          (return 8)))
+      (when (and (== slot 2) (== rule 2))
+        (body
+          (return 4)))
+      (when (== slot 1)
+        (body
+          (when (== rule 4)
+            (body
+              (return (^ word (& word (- word 1))))))
+          (when (or (== rule 7) (and (== rule 6) (== word 0)))
+            (body
+              (return 1)))
+          (when (!= rule 6)
+            (body
+              (return 32)))))
+      (return (<< (u64 1) (+ 60 (& seed 3))))))
+
+  (fn replay-proof (params (c (ref Cases)) (code (slice Inst)) (id u32) (n u32)) unit
+    (uses linux (write c) (read code))
+    (bounds (stack 16384) (steps 10000000000000))
+
+    (body
+      (let cert c.cert)
+      (when (not (verify code c.vcs id cert n c.scratch))
+        (body
+          (call fail-case c "replay failed for VC " id)))
+      (set! c.proofs (+ c.proofs 1))
+      (for i 0 n
+        (body
+          (let old (at cert i))
+          (let rule (at cert (- i (% i 4))))
+          (set! c.rules (| c.rules (<< (u64 1) rule)))
+          (set! c.fingerprint (mix (^ old c.fingerprint)))
+          (let bit (flip rule (% i 4) old c.fingerprint))
+          (assert (!= bit 0))
+          (put cert i (^ old bit))
+          (when (verify code c.vcs id cert n c.scratch)
+            (body
+              (call fail-case c "accepted edited word " i)))
+          (put cert i old)
+          (set! c.words (+ c.words 1))))
+
+      (let goal (at c.vcs id))
+      (set! c.kinds (| c.kinds (<< (u64 1) goal.kind)))
+      (set! (field (at c.vcs id) a) 0)
+      (when (verify code c.vcs id cert n c.scratch)
+        (body
+          (call fail-case c "accepted unbound goal of kind " goal.kind)))
+      (put c.vcs id goal)
+      (return unit)))
+
+  (fn trial (params (c (ref Cases)) (end u32) (kind u32) (index u32) (bad Inst)) unit
+    (uses linux (write c))
+    (bounds (stack 20480) (steps 84000000000000))
+
+    (body
+      (let code (window c.code 0 end))
+      (let count (vcgen code end c.vcs))
+      (var id u32 1)
+      (while (< id count)
+        (body
+          (when (== (field (at c.vcs id) kind) kind)
+            (body
+              (let n (solve code c.vcs id c.cert c.work))
+              (when (== n 0)
+                (body
+                  (call fail-case c "solver missed VC kind " kind)))
+              (assert (<= n 256))
+              (call replay-proof c code id n)
+              (put code index bad)
+              (assert (kcontext code c.vcs id))
+              (when (verify code c.vcs id c.cert n c.scratch)
+                (body
+                  (call fail-case c "kernel accepted false VC kind " kind)))
+              (when (!= (solve code c.vcs id c.cert c.work) 0)
+                (body
+                  (call fail-case c "solver proved false VC kind " kind)))
+              (set! c.false-goals (+ c.false-goals 1))
+              (return unit)))
+          (set! id (+ id 1))))
+
+      (call fail-case c "VCGen missed kind " kind)
+      (return unit)))
+
+  (meta arithmetic
+    "Construct the maximum safe right operand for each arithmetic operation, then step one past it. Test division and remainder by zero and shift distances exactly at the word width.")
+
+  (fn arithmetic (params (c (ref Cases)) (ty u8) (seed u64) (mask u64) (width u64)) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 700000000000000))
+
+    (body
+      (let code c.code)
+      (let x (| 2 (& seed (- mask 1))))
+      (put code 2 (literal ty x))
+      (for op 3 6
+        (body
+          (var y u64 (- mask x))
+          (when (== op 4)
+            (body
+              (set! y x)))
+          (when (== op 5)
+            (body
+              (set! y (/ mask x))))
+          (put code 3 (literal ty y))
+          (put code 4 (Inst (u8 op) ty 0 2 3))
+          (call trial c 5 1 3 (literal ty (+ y 1)))))
+
+      (let distance (% (>> seed 16) width))
+      (for op 6 10
+        (body
+          (put code 4 (Inst (u8 op) ty 0 2 3))
+          (if (< op 8)
+            (body
+              (put code 3 (literal ty (| 1 (& (mix seed) mask))))
+              (call trial c 5 3 3 (literal ty 0)))
+            (body
+              (put code 2 (literal ty (>> x distance)))
+              (put code 3 (literal ty distance))
+              (call trial c 5 4 3 (literal ty width))))))
+
+      (let shift (+ 1 (% seed (- width 1))))
+      (let safe (>> mask shift))
+      (put code 2 (literal 5 (& seed safe)))
+      (put code 3 (literal 5 safe))
+      (put code 4 (literal 5 0))
+      (put code 5 (literal 5 shift))
+      (put code 6 (Inst 40 ty 8 2 4))
+      (call trial c 7 17 3 (literal 5 (+ safe 1)))
+      (return unit)))
+
+  (meta bounds
+    "Check both an actual slice access under i < len and the Cartesian product [lo,hi] x [hi+1,max]. Equality at the shared endpoint violates the strict comparison.")
+
+  (fn bounds-cases (params (c (ref Cases)) (seed u64)) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 340000000000000))
+
+    (body
+      (let code c.code)
+      (put code 2 (Inst 1 10 0 0 0))
+      (put code 3 (literal 5 (& seed 0xffff)))
+      (put code 4 (Inst 20 5 0 2 0))
+      (put code 5 (Inst 15 1 0 3 4))
+      (put code 6 (Inst 28 0 0 5 0))
+      (put code 7 (Inst 19 4 0 2 3))
+      (call trial c 8 2 5 (Inst 16 1 0 3 4))
+      (let hi (& seed 0xfffffffffffffffe))
+      (put code 2 (literal 5 (& hi (mix seed))))
+      (put code 3 (literal 5 hi))
+      (put code 4 (literal 5 (+ hi 1)))
+      (put code 5 (literal 5 0xffffffffffffffff))
+      (put code 6 (Inst 39 5 15 2 4))
+      (call trial c 7 16 4 (literal 5 hi))
+      (let kind (u32 (+ 11 (% seed 5))))
+      (put code 4 (literal 5 (+ hi 1)))
+      (put code 6 (Inst (u8 (+ kind 23)) 5 15 2 4))
+      (call trial c 7 kind 4 (literal 5 hi))
+      (return unit)))
+
+  (fn induction (params (c (ref Cases)) (seed u64)) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 340000000000000))
+
+    (body
+      (let fuel (>> seed 1))
+      (assert (rank-claims c.code c.vcs fuel 1))
+      (call trial c 17 5 3 (literal 5 (+ fuel 1)))
+      (put c.code 3 (literal 5 0))
+      (call trial c 17 6 11 (Inst 16 1 0 6 2))
+      (put c.code 11 (Inst 15 1 0 6 2))
+      (call trial c 17 8 4 (literal 5 0))
+      (put c.code 3 (Inst 31 0 0 2 1))
+      (call trial c 4 7 2 (literal 9 0xffffffffffffffff))
+      (return unit)))
+
+  (meta columns
+    "The two masks partition every bit of x. Toggle a single column of the second mask to make x with just that bit set a counterexample.")
+
+  (fn columns (params (c (ref Cases)) (ty u8) (seed u64) (mask u64) (width u64)) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 170000000000000))
+
+    (body
+      (let code c.code)
+      (let left (& seed mask))
+      (let right (^ mask left))
+      (let bit (<< (u64 1) (% (>> seed 16) width)))
+      (put code 2 (Inst 1 ty 0 0 0))
+      (put code 3 (literal ty left))
+      (put code 4 (literal ty right))
+      (put code 5 (Inst 10 ty 0 2 3))
+      (put code 6 (Inst 10 ty 0 2 4))
+      (put code 7 (Inst 12 ty 0 5 6))
+      (put code 8 (Inst 13 1 0 2 7))
+      (put code 9 (Inst 32 0 0 8 0))
+      (call trial c 10 10 4 (literal ty (^ right bit)))
+      (return unit)))
+
+  (meta premises
+    "x <= k entails x < k+1, but x >= k admits k+1. Equal inputs remain equal after XOR with the same mask, while distinct inputs never do.")
+
+  (fn premises (params (c (ref Cases)) (seed u64)) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 170000000000000))
+
+    (body
+      (let code c.code)
+      (let k (& seed 0xfffffffe))
+      (put code 2 (Inst 1 4 0 0 0))
+      (put code 3 (literal 4 k))
+      (put code 4 (literal 4 (+ k 1)))
+      (put code 5 (Inst 16 1 0 2 3))
+      (put code 6 (Inst 28 0 0 5 0))
+      (put code 7 (Inst 15 1 0 2 4))
+      (put code 8 (Inst 29 0 0 7 0))
+      (call trial c 9 9 5 (Inst 18 1 0 2 3))
+      (put code 3 (Inst 1 4 0 1 0))
+      (put code 5 (Inst 13 1 0 2 3))
+      (put code 7 (Inst 12 4 0 2 4))
+      (put code 8 (Inst 12 4 0 3 4))
+      (put code 9 (Inst 13 1 0 7 8))
+      (put code 10 (Inst 32 0 0 9 0))
+      (call trial c 11 10 5 (Inst 14 1 0 2 3))
+      (return unit)))
+
+  (fn commutes (params (c (ref Cases)) (op u8)) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 170000000000000))
+
+    (body
+      (let code c.code)
+      (put code 2 (Inst 1 1 0 0 0))
+      (put code 3 (Inst 1 1 0 1 0))
+      (put code 4 (Inst op 1 0 2 3))
+      (put code 5 (Inst op 1 0 3 2))
+      (put code 6 (Inst 13 1 0 4 5))
+      (put code 7 (Inst 32 0 0 6 0))
+      (call trial c 8 10 6 (Inst 14 1 0 4 5))
+      (return unit)))
+
+  (meta resolution
+    "Solver learns RUP clauses but never emits rule 7. For x implies x OR y, also prove the goal by resolving the two rows with x true on y, then on the assumed x. The resulting unit refutes the negated goal.")
+
+  (const Resolution
+    (array u64 24)
+    (items 1 4 0 0 2 5 1 0 2 5 3 0 7 3 0 0 7 2 0 0 6 0 0 0))
+
+  (fn resolution (params (c (ref Cases))) unit
+    (uses linux (write c))
+    (bounds (stack 24576) (steps 170000000000000))
+
+    (body
+      (let code (window c.code 0 7))
+      (put code 2 (Inst 1 1 0 0 0))
+      (put code 3 (Inst 1 1 0 1 0))
+      (put code 4 (Inst 28 0 0 2 0))
+      (put code 5 (Inst 11 1 0 2 3))
+      (put code 6 (Inst 32 0 0 5 0))
+      (call trial c 7 10 5 (Inst 10 1 0 2 3))
+      (put code 5 (Inst 11 1 0 2 3))
+      (let cert c.cert)
+      (for i 0 24
+        (body
+          (put cert i (at Resolution i))))
+
+      (call replay-proof c code 1 24)
+      (put code 5 (Inst 10 1 0 2 3))
+      (assert (not (verify code c.vcs 1 cert 24 c.scratch)))
+      (set! c.false-goals (+ c.false-goals 1))
+      (return unit)))
+
+  (meta coverage
+    "Advance a fixed xorshift64 seed. Cycle widths every four seeds, including one complete width cycle per 32 seeds for the more expensive theory proofs. Bit k of each coverage mask records VC kind k or certificate rule k.")
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 131072) (steps 9223372036854775808))
+
+    (body
+      (var state Cases)
+      (let c (ref state))
+      (var code (array Inst 17))
+      (var vcs (array VC 16))
+      (var cert (array u64 4096))
+      (var work (array u64 4096))
+      (var scratch (array u64 4096))
+      (set! c.code (window code 0 17))
+      (set! c.vcs (window vcs 0 16))
+      (set! c.cert (window cert 0 4096))
+      (set! c.work (window work 0 4096))
+      (set! c.scratch (window scratch 0 4096))
+      (put c.code 1 (Inst 23 0 0 0 0))
+      (var seed u64 0x1a3ef78123a5bc47)
+      (for i 0 6144
+        (body
+          (set! seed (mix seed))
+          (set! c.fingerprint (^ c.fingerprint seed))
+          (let ty (u8 (+ 2 (% i 4))))
+          (let width (<< (u64 8) (% i 4)))
+          (let mask (>> 0xffffffffffffffff (- 64 width)))
+          (call arithmetic c ty seed mask width)
+          (call bounds-cases c seed)
+          (call induction c seed)
+          (when (< (% i 32) 4)
+            (body
+              (call columns c ty seed mask width)
+              (call premises c seed)))))
+
+      (for op 10 15
+        (body
+          (call commutes c (u8 op))))
+
+      (call resolution c)
+      (assert (>= c.proofs 50000))
+      (assert (== c.proofs c.false-goals))
+      (assert (== c.kinds 0x3fffe))
+      (assert (== c.rules 0x2fe))
+      (call write 1 "fuzz_proofs=")
+      (call report c.proofs)
+      (call write 1 " fuzz_words=")
+      (call report c.words)
+      (call write 1 " fuzz_false_goals=")
+      (call report c.false-goals)
+      (call write 1 " fuzz_rules=")
+      (call report c.rules)
+      (call write 1 " fuzz_kinds=")
+      (call report c.kinds)
+      (call write 1 " fuzz_fingerprint=")
+      (call report c.fingerprint)
+      (call write 1 "\n")
+      (return 0))))

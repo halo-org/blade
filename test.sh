@@ -109,6 +109,7 @@ if [ "$full" -eq 1 ]; then
     run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build
     run 'kernel self-check' 'replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected' \
         ./test/blade/check_kernel_self.sh build
+    run 'kernel property tests' 'fuzz_proofs fuzz_words fuzz_false_goals' ./test/blade/check_kernel_fuzz.sh build
     run 'ARM64' 'arm64_checksums arm64_rejections' ./test/arm64/check.sh build
     run 'Wasm32 validation' 'wasm_pure_checks wasm_pure_controls' ./test/wasm32_native/check_pure.sh build
 fi
