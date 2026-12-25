@@ -195,7 +195,19 @@ static void vectors(void) {
     assert(!v_simd(&out,false,254,0,1,2));
     assert(!v_simd(&out,true,254,16,0,1));
 }
+static void patch_bounds(void) {
+    u8 storage[4]={0};
+    v_Buffer b={{storage,sizeof storage},sizeof storage,false};
+    v_patch(&b,2,0xfedc,2);
+    assert(!b.v_error && b.v_used==4 && storage[2]==0xdc && storage[3]==0xfe);
+    v_patch(&b,3,0,2);
+    assert(b.v_error && b.v_used==4 && storage[3]==0xfe);
+    b.v_error=false;
+    v_patch(&b,UINT64_MAX,0,2);
+    assert(b.v_error && b.v_used==4 && storage[0]==0);
+}
 int main(void) {
+    patch_bounds();
     for(unsigned mode=0;mode<2;++mode) {
         arithmetic(mode); loop(mode); calls(mode); six_args(mode); requires_guard(mode); memory(mode);
     }

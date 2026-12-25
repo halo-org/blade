@@ -30,6 +30,8 @@ static void emit(Writer *w, uint32_t n, unsigned indent, unsigned tail) {
     bool list = h->flat != h->len;
     bool wide = w->col + h->flat + tail > WIDTH;
     unsigned keep = header(h);
+    // Audit keeps short contracts together; source formatting is unchanged.
+    if (w->audit && h->rule == SPEC) keep = 2;
     if (list) fputc('(', w->out);
     fwrite(w->t->src + h->pos, 1, h->len, w->out);
     w->col += h->len + list;
@@ -38,7 +40,8 @@ static void emit(Writer *w, uint32_t n, unsigned indent, unsigned tail) {
         const Node *child = w->t->nodes + i;
         if (w->audit && (child->rule == PROOF || child->rule == BODY)) break;
         unsigned suffix = child->end == h->end ? tail + 1 : 0;
-        bool split = index >= keep || w->col + 1 + child->flat + suffix > WIDTH;
+        bool pair = w->audit && h->rule == FN && child->rule == BOUNDS;
+        bool split = (!pair && index >= keep) || w->col + 1 + child->flat + suffix > WIDTH;
         if (wide && keep == UINT32_MAX && child->flat > child->len) split = true;
         if (split) newline(w, indent + 2);
         else {
