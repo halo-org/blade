@@ -213,7 +213,7 @@
       (return unit)))
 
   (meta freestanding
-    "A second input form is (export run) with linear-memory true. Reuse Wasm32's checked stack IR; no Wasm runtime or external tool is linked. The ELF entry is a callable AAPCS64 function, not a process startup: w0=p, w1=n, w2=out, x3=base of caller-managed memory, w0=result. Offsets are u32. The caller supplies disjoint buffers and scratch satisfying the source preconditions.")
+    "A second input form is (export run) with linear-memory true. Reuse Wasm32's checked stack IR; no Wasm runtime or external tool is linked. By default the ELF entry is a callable AAPCS64 function: w0=p, w1=n, w2=out, x3=base of caller-managed memory, w0=result. Offsets are u32. The caller supplies disjoint buffers and scratch satisfying the source preconditions.")
 
   (meta registers
     "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Locals used most often get x19..28, saved at entry. Leaves prefer x8..11, x14, x16 and x17. Other locals use SP-relative slots.")
@@ -1270,10 +1270,123 @@
 
       (return (not (field a failed)))))
 
+  (meta linux-filter
+    "Optional (meta arm64-linux true [string]) supplies a process entry. Map 128 KiB of linear memory. Keep the word table below 16 KiB and a counted byte string at 16 KiB. Pass each read to run(32768, count, 65536) and write its result bytes. Exit 65 on an error or a result longer than 64 KiB.")
+
+  (fn linux-svc (params (a (ref AState)) (number u64)) unit
+    (uses (write a))
+    (bounds (stack 176) (steps 16384))
+
+    (body
+      (call load-imm a 8 number)
+      (call put-word a 0xd4000001)
+      (return unit)))
+
+  (fn linux-exit (params (a (ref AState))) unit
+    (uses (write a))
+    (bounds (stack 208) (steps 32768))
+
+    (body
+      (call load-imm a 0 65)
+      (call linux-svc a 94)
+      (call put-word a 0xd4200000)
+      (return unit)))
+
+  (fn linux-map (params (a (ref AState))) unit
+    (uses (write a))
+    (bounds (stack 232) (steps 131072))
+
+    (body
+      (call load-imm a 0 0)
+      (call load-imm a 1 131072)
+      (call load-imm a 2 3)
+      (call load-imm a 3 34)
+      (call put-word a 0x92800004)
+      (call load-imm a 5 0)
+      (call linux-svc a 222)
+      (call put-word a 0xf100001f)
+      (call put-word a 0x540000aa)
+      (call linux-exit a)
+      (call put-word a 0xaa0003ef)
+      (return unit)))
+
+  (fn linux-string (params (a (ref AState)) (s (slice u8))) bool
+    (uses (write a) (read s))
+    (bounds (stack 232) (steps 1073741824))
+
+    (body
+      (when (== (len s) 0)
+        (body
+          (return true)))
+      (call put-word a 0x914011ed)
+      (var escaped bool false)
+      (var n u64 0)
+      (var word u64 0)
+      (for i 1 (- (len s) 1)
+        (body
+          (let b (at s i))
+          (if (and (not escaped) (== b 92))
+            (body
+              (set! escaped true))
+            (body
+              (when (>= n 16380)
+                (body
+                  (return false)))
+              (let c (choose-word (and escaped (== b 110)) 10 b))
+              (set! escaped false)
+              (set! word (| word (<< c (* 8 (% n 4)))))
+              (set! n (+ n 1))
+              (when (or (== (% n 4) 0) (== (+ i 2) (len s)))
+                (body
+                  (call load-imm a 12 word)
+                  (call put-word a (+ 0xb90001ac (<< (/ (+ n 3) 4) 10)))
+                  (set! word 0)))))))
+
+      (call load-imm a 12 n)
+      (call put-word a 0xb90001ac)
+      (return true)))
+
+  (meta linux-io
+    "The read and write loops use only the Linux AArch64 syscall ABI. Only the BL displacement depends on function layout. Keep the remaining write count in w19 and advance x20 on each short write.")
+
+  (fn linux-io (params (a (ref AState)) (target u64)) unit
+    (uses (write a))
+    (bounds (stack 232) (steps 524288))
+
+    (body
+      (call load-imm a 0 0)
+      (call put-word a 0x914021e1)
+      (call load-imm a 2 32768)
+      (call linux-svc a 63)
+      (call put-word a 0x7100001f)
+      (call put-word a 0x540002cb)
+      (call put-word a 0x340002c0)
+      (call put-word a 0x2a0003e1)
+      (call load-imm a 0 32768)
+      (call load-imm a 2 65536)
+      (call put-word a (+ 0x94000000 (delta target (field (field a out) used))))
+      (call put-word a 0x7140401f)
+      (call put-word a 0x540001e8)
+      (call put-word a 0x34fffe40)
+      (call put-word a 0x2a0003f3)
+      (call put-word a 0x914041f4)
+      (call load-imm a 0 1)
+      (call put-word a 0xaa1403e1)
+      (call put-word a 0x2a1303e2)
+      (call linux-svc a 64)
+      (call put-word a 0x7100001f)
+      (call put-word a 0x540000ad)
+      (call put-word a 0x8b000294)
+      (call put-word a 0x4b000273)
+      (call put-word a 0x35fffef3)
+      (call put-word a 0x17ffffe5)
+      (call linux-exit a)
+      (return unit)))
+
   (meta sections
     "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. Signatures pack a parameter count and an optional u32 result. Recreate the immutable word table at linear offset zero before entering run.")
 
-  (fn linear-header (params (a (ref AState))) bool
+  (fn linear-header (params (a (ref AState)) (process bool)) bool
     (uses (write a))
     (bounds (stack 360) (steps 1099511627776))
 
@@ -1281,7 +1394,11 @@
       (set! (field a cur) 8)
       (set! (field a entry) 64)
       (call a64-header (field a out))
-      (call put-word a 0xaa0303ef)
+      (if process
+        (body
+          (call linux-map a))
+        (body
+          (call put-word a 0xaa0303ef)))
       (while (and (not (field a failed)) (< (field a cur) (len (field a ir))))
         (decreases (- (len (field a ir)) (field a cur)))
         (body
@@ -1347,9 +1464,15 @@
           (not (field a failed))
           (== (at (field a params-map) (field a entry)) 259)))))
 
-  (fn a64-linear (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
-    (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 102664) (heap 2105344) (steps 576460752303423488))
+  (fn a64-linear
+    (params
+      (src (slice u8))
+      (work (mut-slice u8))
+      (o (ref Buffer))
+      (process bool)
+      (literal (slice u8))) bool
+    (uses linux (read src literal) (write work o) (trust Arena.mmap))
+    (bounds (stack 102672) (heap 2105344) (steps 576460752303423488))
 
     (body
       (var tmp Buffer)
@@ -1381,7 +1504,10 @@
         (body
           (put (field a pc) i 0)))
 
-      (when (not (linear-header a))
+      (when (not (linear-header a process))
+        (body
+          (return false)))
+      (when (not (linux-string a literal))
         (body
           (return false)))
       (let entry (field o used))
@@ -1389,10 +1515,14 @@
         (body
           (set! (field o used) entry)
           (set! (field a cur) (field a start))
-          (when (!= (field a entry) 0)
+          (let target (at (field a pc) (field a entry)))
+          (if process
             (body
-              (call put-word a
-                (+ 0x14000000 (delta (at (field a pc) (field a entry)) entry)))))
+              (call linux-io a target))
+            (body
+              (when (!= (field a entry) 0)
+                (body
+                  (call put-word a (+ 0x14000000 (delta target entry)))))))
           (for i 0 (field a count)
             (body
               (call lower-body a i)
@@ -1409,9 +1539,40 @@
       (call patch o 104 (field o used) 8)
       (return (not (field o error)))))
 
+  (fn linux-option (params (src (slice u8)) (nodes (slice Node))) u64
+    (uses (read src nodes))
+    (bounds (stack 160) (steps 1073741824))
+
+    (body
+      (var option u64 0)
+      (var j u64 5)
+      (while (< j (len nodes))
+        (decreases (- (len nodes) j))
+        (body
+          (let node (at nodes j))
+          (let end (field node end))
+          (when
+            (and
+              (and (== (field node kind) 39) (< (+ j 1) end))
+              (a64-equal (a64-name src (at nodes (+ j 1))) "arm64-linux"))
+            (body
+              (when (or (!= option 0) (or (< end (+ j 3)) (> end (+ j 4))))
+                (body
+                  (return Bad64)))
+              (when (!= (field (at nodes (+ j 2)) kind) TokTrue)
+                (body
+                  (return Bad64)))
+              (when (and (== end (+ j 4)) (!= (field (at nodes (+ j 3)) kind) TokBytes))
+                (body
+                  (return Bad64)))
+              (set! option j)))
+          (set! j end)))
+
+      (return option)))
+
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 103064) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 103168) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
@@ -1439,7 +1600,16 @@
               (a64-equal (a64-name src (at nodes 3)) "run")
               (== (field (at nodes 4) end) 5))
             (body
-              (return (a64-linear src (window work 0 1048576) o))))))
+              (let option (linux-option src (window nodes 0 n)))
+              (when (== option Bad64)
+                (body
+                  (return false)))
+              (let process (!= option 0))
+              (var literal (slice u8) (window src 0 0))
+              (when (and process (== (field (at nodes option) end) (+ option 4)))
+                (body
+                  (set! literal (a64-name src (at nodes (+ option 3))))))
+              (return (a64-linear src (window work 0 1048576) o process literal))))))
       (when (or (!= (field (at nodes 2) end) 3) (!= (field (at nodes 3) end) 4))
         (body
           (return false)))

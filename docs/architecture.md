@@ -225,16 +225,54 @@ build/blade_rel build --target=arm64 test/arm64/hello.blade -o build/hello.arm64
 build/blade_rel build --target=wasm32 test/wasm32_native/fib.blade -o build/fib.wasm
 ```
 
-- [ARM64](../src/arm64.blade) encodes an explicit `(meta arm64 ...)`
-  instruction list and optional bytes or words into a Linux ELF. This is
-  not general Core cross-compilation. The [native tests](../test/arm64/check.sh)
-  check headers, instructions, data and rejected inputs without running an
-  ARM guest.
+- [ARM64](../src/arm64.blade) accepts explicit instructions in `(meta arm64 ...)`
+  or a module exporting one three-argument `run` function. The latter uses the
+  Wasm32 frontend below. The default ELF entry is callable, not process startup.
+  Pass the three arguments in `w0..w2` and the linear-memory base in `x3`. The
+  result is in `w0`. The caller supplies valid buffers and scratch space.
+  The backend ranks locals by use and nesting depth, keeps expression operands
+  in registers and saves live values across nested calls.
 - [Wasm32](../src/wasm32.blade) emits freestanding WebAssembly for a subset
   with i32 operations and named calls. Slice parameters are byte addresses.
   The host supplies sufficient disjoint storage. `(meta linear-memory true)`
   enables additional memory operations and stack-only i64, f32 and v128
   values. Memory bounds are not individual slice bounds.
+
+### AArch64 Linux filters
+
+For a standalone stdin-to-stdout filter, add `(meta arm64-linux true)` to a
+`(meta linear-memory true)` module with a three-argument `run` export.
+The [example](../test/arm64/filter.blade) also supplies an optional byte
+string after `true`. The startup code maps 128 KiB and initializes it once:
+
+| Byte offset | Contents |
+| ---: | --- |
+| 0 | Optional word table, up to 16 KiB |
+| 16384 | Little-endian u32 string length followed by up to 16380 bytes |
+| 32768 | Input chunk, up to 32768 bytes |
+| 65536 | Output space, up to 65536 bytes |
+
+For each nonempty read the entry calls `run(32768, count, 65536)`. Return the
+number of bytes to write. Chunk boundaries depend on the input stream.
+Startup retries short writes and exits with status 0 at EOF or 65 on an I/O
+error, mapping failure or oversized result. These are native accesses, not
+sandboxed Wasm. The program must respect the layout and buffer extents.
+
+```sh
+build/blade_rel build --target=arm64 test/arm64/filter.blade -o build/filter
+build/blade_rel --mode=dev test/arm64/sim.blade -o build/sim
+build/sim build/filter build/filter.host --linux
+printf 'Hello!\n' | build/filter.host
+```
+
+The [translator](../test/arm64/sim.blade) decodes the ELF independently on
+x86-64. Its normal callable mode rejects system calls. `--linux` emulates one
+fixed anonymous mapping and permits only bounded stdin reads, stdout writes
+and process exit. It limits writes to 4096 bytes to exercise the retry loop
+and exits with 66 on runtime checks, distinct from the filter error code.
+The [ARM64 tests](../test/arm64/check.sh) count dynamic
+AArch64 instructions for all eight callable workloads. Code sizes exclude
+the ELF header and trailing literal pool.
 
 ## Independent tests
 
