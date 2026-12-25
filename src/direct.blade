@@ -573,7 +573,7 @@
       (return (and (>= t 256) (!= (shape t) 1)))))
 
   (meta enum-layout
-    "Tag-only enums retain their scalar ABI. Payload enums use a tag byte and one aligned u64 at offset 8, passed by the existing aggregate ABI.")
+    "Tag-only enums retain their scalar ABI. After positivity, pc[TokEnum] holds the aggregate size above the low byte. The low byte is both the maximum alignment and the offset of the shared payload.")
 
   (fn has-payload (params (c (ref Driver)) (d u64)) bool
     (uses (read c))
@@ -591,27 +591,65 @@
 
       (return false)))
 
-  (fn check-union (params (c (ref Driver)) (d u64)) bool
+  (fn payload-align (params (c (ref Driver)) (ty u64)) u64
     (uses (read c))
-    (bounds (stack 344) (steps 281474976710656))
+    (bounds (stack 368) (steps 8589934592))
 
     (body
-      (when (not (equal (word c (+ d 2)) "u8"))
+      (let t (elem ty))
+      (when (or (== (shape ty) 1) (> (shape ty) 4))
+        (body
+          (return 0)))
+      (when (and (>= t 10) (and (< t 256) (!= t 13)))
+        (body
+          (return 0)))
+      (when (descriptor ty)
+        (body
+          (return 8)))
+      (when (>= t 256)
+        (body
+          (when (!= (kind c (- t 256)) TokStruct)
+            (body
+              (return 0)))
+          (return (number c (- t 252)))))
+      (return (width c t))))
+
+  (fn check-union (params (c (ref Driver)) (d u64)) bool
+    (uses linux (write c))
+    (bounds (stack 27112) (steps 1125899906842624))
+
+    (body
+      (let tag-type (primitive (word c (+ d 2))))
+      (when (or (< tag-type 2) (> tag-type 4))
         (body
           (return false)))
+      (var align u64 (width c tag-type))
+      (var size u64 0)
       (var v u64 (+ d 3))
       (while (< v (next c d))
         (decreases (- (next c d) v))
         (body
           (let code (number c (+ v 1)))
-          (when (or (!= (kind c v) TokHead) (> code 255))
+          (when (or (!= (kind c v) TokHead) (> code (maximum (u32 tag-type))))
             (body
               (return false)))
           (when (!= (next c v) (+ v 2))
             (body
-              (when (or (!= (next c v) (+ v 3)) (not (equal (word c (+ v 2)) "u64")))
+              (let ty (resolve-type c (+ v 2)))
+              (let a (payload-align c ty))
+              (when (or (== a 0) (> a 8))
                 (body
-                  (return false)))))
+                  (return false)))
+              (when (and (or c.invariants c.strict) (!= (inv-decl c ty) 0))
+                (body
+                  (call proof-error c v 43)))
+              (let w (width c ty))
+              (when (> a align)
+                (body
+                  (set! align a)))
+              (when (> w size)
+                (body
+                  (set! size w)))))
           (var earlier u64 (+ d 3))
           (while (< earlier v)
             (decreases (- v earlier))
@@ -623,6 +661,11 @@
 
           (set! v (next c v))))
 
+      (when (> size (- 1048576 align))
+        (body
+          (return false)))
+      (let total (* align (+ 1 (/ (+ size (- align 1)) align))))
+      (put c.pc d (| (<< total 8) align))
       (return true)))
 
   (fn constructor-owner (params (c (ref Driver)) (id u64)) u64
@@ -735,7 +778,7 @@
         (body
           (when (== (kind c (- t 256)) TokEnum)
             (body
-              (return 16)))
+              (return (>> (at c.pc (- t 256)) 8))))
           (return (number c (- t 253)))))
       (when (or (<= t 2) (== t 6))
         (body
@@ -4180,9 +4223,63 @@
           (return t)))
       (return 0)))
 
+  (fn store-payload (params (c (ref Driver)) (t u64) (from u64) (arg u64) (pos u64))
+    unit
+    (uses (write c))
+    (bounds (stack 416) (steps 17179869184))
+
+    (body
+      (when (and (!= t from) (not (descriptor t)))
+        (body
+          (when (or (!= from 11) (or (< t 2) (> t 9)))
+            (body
+              (call die c arg 21)))
+          (when
+            (and
+              (!= t 5)
+              (or (!= (kind c arg) TokInteger) (> (number c arg) (maximum (u32 t)))))
+            (body
+              (call die c arg 21)))))
+      (call convert c t from arg)
+      (call store c t pos)
+      (return unit)))
+
+  (fn variant (params (c (ref Driver)) (ty u64) (key u64) (test bool)) u64
+    (uses (write c))
+    (bounds (stack 27064) (steps 1125899906842624))
+
+    (body
+      (when (or (< ty 256) (!= (shape ty) 0))
+        (body
+          (call die c key 36)))
+      (let d (- ty 256))
+      (when (or (!= (kind c d) TokEnum) (!= (kind c key) TokName))
+        (body
+          (call die c key 36)))
+      (let o c.out)
+      (let v (field-id c d key))
+      (when (not test)
+        (body
+          (when (== (next c v) (+ v 2))
+            (body
+              (call die c key 36)))
+          (call byte o 0x50)))
+      (call load o (primitive (word c (+ d 2))))
+      (call byte o 0xb9)
+      (call le o (number c (+ v 1)) 4)
+      (call le o 0xc83948 3)
+      (when test
+        (body
+          (return (flag o 0x94))))
+      (call byte o 0x58)
+      (call trap-edge c 0x850f)
+      (call le o 0xc08348 3)
+      (call byte o (& (at c.pc d) 255))
+      (return (load o (resolve-type c (+ v 2))))))
+
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 257600) (steps 72057594037927936))
+    (bounds (stack 257624) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -4190,19 +4287,19 @@
         (body
           (let parent (constructor-owner c id))
           (let v (field-id c parent id))
-          (let argc (- (next c v) (+ v 2)))
-          (call arity c id end argc)
-          (let off (reserve c 16))
-          (call clear-object c off 16)
-          (call address o off)
-          (call le o 0xc6 2)
-          (call byte o (number c (+ v 1)))
-          (when (!= argc 0)
+          (let present (< (+ v 2) (next c v)))
+          (call arity c id end (u64 present))
+          (let layout (at c.pc parent))
+          (let off (reserve c (>> layout 8)))
+          (call clear-object c off (>> layout 8))
+          (call literal c (number c (+ v 1)))
+          (call store c (primitive (word c (+ parent 2))) off)
+          (when present
             (body
-              (call address o (+ off 8))
-              (call byte o 0x50)
-              (call convert c 5 (expression c arg) arg)
-              (call store c 5 0)))
+              (call store-payload c
+                (resolve-type c (+ v 2))
+                (expression c arg) arg
+                (+ off (& layout 255)))))
           (call address o off)
           (return (+ parent 256))))
       (var x u64 arg)
@@ -4665,26 +4762,7 @@
       (when (or (equal s "is") (equal s "payload"))
         (body
           (call arity c id end 2)
-          (let ty (expression c a))
-          (when (or (< ty 256) (!= (shape ty) 0))
-            (body
-              (call die c id 36)))
-          (let d (- ty 256))
-          (when (!= (kind c d) TokEnum)
-            (body
-              (call die c id 36)))
-          (let v (field-id c d b))
-          (call le o 0x3880 2)
-          (call byte o (number c (+ v 1)))
-          (when (equal s "is")
-            (body
-              (return (flag o 0x94))))
-          (when (!= (next c v) (+ v 3))
-            (body
-              (call die c b 36)))
-          (call trap-edge c 0x850f)
-          (call le o 0x8408b48 4)
-          (return 5)))
+          (return (variant c (expression c a) b (equal s "is")))))
       (when (equal s "tag")
         (body
           (call arity c id end 2)
@@ -7665,7 +7743,7 @@
 
   (fn check-types (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 528) (steps 288230376151711744))
+    (bounds (stack 27200) (steps 288230376151711744))
 
     (body
       (for j 0 (field c globals)
@@ -7676,6 +7754,16 @@
           (when (or (== k TokStruct) (or (== k TokEnum) (== k 58)))
             (body
               (call positive c d)))))
+
+      (for j 0 (field c globals)
+        (invariant (<= j (field c globals)))
+        (body
+          (let d (u64 (at (field c decl) j)))
+          (when (and (== (kind c d) TokEnum) (has-payload c d))
+            (body
+              (when (not (check-union c d))
+                (body
+                  (call die c d 42)))))))
 
       (return unit)))
 
@@ -10183,11 +10271,6 @@
         (invariant (<= j (field c globals)))
         (body
           (let d (u64 (at (field c decl) j)))
-          (when (and (== (kind c d) TokEnum) (has-payload c d))
-            (body
-              (when (not (check-union c d))
-                (body
-                  (call die c d 42)))))
           (when (== (kind c d) TokStruct)
             (body
               (when (not (check-layout c d))

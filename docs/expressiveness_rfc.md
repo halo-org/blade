@@ -379,10 +379,10 @@ Use an explicit list until several APIs need exactly the same set.
 
 [Slab.Page](../src/std/slab.blade) and Ring.Pop resemble options. Linux's
 [SysResult](../src/std/linux.blade) carries a value on both paths. Arena's
-`Result` is a tag-only `u32` status. Direct's `check-union` requires a `u8`
-tag and `u64` payloads at offset 8 in a 16-byte aggregate. A generic
-`(enum Outcome (generic T E) u8 (Ok 0 T) (Err 1 E))` needs payload layout,
-constructor disambiguation, copying and ABI agreement with boot. Likewise
+`Result` is a tag-only `u32` status. Direct and boot agree on the
+[layout of concrete payloads](architecture.md#payload-enums). A generic
+`(enum Outcome (generic T E) u8 (Ok 0 T) (Err 1 E))` would need to resolve
+constructor types and compute that layout for each instantiation. Likewise
 `(struct Ring (generic T) …)` cannot assume one literal layout for inline
 cells of every width. Keep explicit layouts, separate slices and distinct
 status types until a concrete user needs more.
@@ -405,7 +405,7 @@ and reassess if a small change needs its own proof or emission pipeline.
 | 1 | Shared I/O and flat one-action guards | No grammar or Direct changes. Aim for under 60 lines in Fmt. Measure review churn before migrating. |
 | 2 | `cond`, then exhaustive `match` | One rule each. Target under 150 and 300 Direct lines respectively, reusing a common lowering to `if`. Preserve origin spans and recheck expanded depth. |
 | 3 | Named generic function instances plus static operations | Two rules. Budget 600–1,000 lines for binding, cloning and checks, plus 150–300 for cache and audit. Compare against two handwritten instances before adding to boot. |
-| 4 | Generic records and enums | No further named rules in the sketch. Budget another 500–1,000 lines across layout, constructors, ABI and boot. Wait for a real non-`u64` payload consumer. |
+| 4 | Generic records and enums | No further named rules in the sketch. Budget another 500–1,000 lines across layout, constructors, ABI and boot. Wait for users of multiple instantiations of the same type. |
 | Defer | Reusable `Ord`, `Hash` or `Display` concepts | Limit a first proposal to named bundles of `needs`, under 300 extra lines. Associated types and laws need separate checks. Avoid global instance search and runtime tables. |
 | Defer | ML-style module parameters, e.g. `(instantiate Sorted Sort U32Order)` | Useful for a family of types and operations. Adds module identity, export substitution, private names and dependency cycles. Allow 1,200–2,000 lines for a resolver and expansion, instead of function instances. |
 | Reject for now | Zig-style `comptime` types, e.g. `(Ring T capacity)` | Fits the function budget only if limited to substitution. General evaluation needs termination, memory limits, deterministic inputs and an evaluator in boot too. |
