@@ -2,7 +2,7 @@
 
 ## From hex seeds to a fixed point
 
-Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 7,999 bytes.
+Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 7,425 bytes.
 
 [bootstrap.sh](../bootstrap.sh) needs no installed compiler. The sizes
 count executable bytes, not the text in the hex and assembly files.
