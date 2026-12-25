@@ -110,6 +110,8 @@ if [ "$full" -eq 1 ]; then
         ./test/blade/check_compress.sh build
     run 'bounded collections' 'collection_runs collection_audits collection_controls' \
         ./test/blade/check_collections.sh build
+    run 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls' \
+        ./test/blade/check_trace.sh build
     run 'byte ring invariants' 'bytering_states bytering_audits bytering_controls' \
         ./test/blade/check_bytering.sh build
     run 'strict proof corpus' 'strict_exports strict_loops strict_images strict_runs strict_controls' \

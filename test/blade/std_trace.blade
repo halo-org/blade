@@ -1,0 +1,247 @@
+(module TraceTest
+  (export main)
+  (import Trace)
+
+  (meta positions
+    "67 is prime. Cycling one frame through the ring visits every starting position for every width from 32 to 64. The second ring stores the same history without wrapping.")
+
+  (fn positions (params (payload (slice u8))) unit
+    (uses (read payload))
+    (bounds (stack 5328) (heap 0) (steps 443564837))
+
+    (body
+      (var data (array u8 69))
+      (put data 0 0x92)
+      (put data 68 0x57)
+      (let small (trace-init (window data 1 67) true))
+      (let r (ref small))
+      (var flat (array u8 4288))
+      (let large (trace-init flat false))
+      (let ref-ring (ref large))
+      (var event TraceEvent)
+      (let width (+ 32 (len payload)))
+      (for turn 0 67
+        (body
+          (let start (* turn width))
+          (let t (+ 0x8000000000000000 turn))
+          (assert (== r.head (% start 67)))
+          (assert (trace-record r 0xfffe 0xdeadbeef t payload))
+          (assert (trace-record ref-ring 0xfffe 0xdeadbeef t payload))
+          (assert (== r.used width))
+          (assert (== (trace-digest r) (trace-digest ref-ring)))
+          (for i 0 64
+            (body
+              (when (< i width)
+                (body
+                  (assert
+                    (== (at flat (+ start i)) (at data (+ 1 (% (+ start i) 67)))))))))
+
+          (assert (trace-pop ref-ring (ref event)))
+          (set! event.seq 0xffffffffffffffff)
+          (assert (trace-pop r (ref event)))
+          (assert (== event.seq turn))
+          (assert (== event.virtual-time t))
+          (assert (== event.actor-id 0xdeadbeef))
+          (assert (== event.kind 0xfffe))
+          (assert (== event.size (len payload)))
+          (for i 0 32
+            (body
+              (if (< i (len payload))
+                (body
+                  (assert (== (at event.payload i) (at payload i))))
+                (body
+                  (assert (== (at event.payload i) 0))))))))
+
+      (assert (== r.head 0))
+      (assert (== r.used 0))
+      (assert (== (at data 0) 0x92))
+      (assert (== (at data 68) 0x57))
+      (return unit)))
+
+  (fn checksum (params (data (mut-slice u8)) (sum u64)) unit
+    (uses (write data))
+    (bounds (stack 48) (heap 0) (steps 112))
+
+    (body
+      (for i 0 8
+        (body
+          (put data i (>> sum (* 8 i)))))
+
+      (return unit)))
+
+  (meta frame
+    "Pin the digest of a known frame. Flip each bit and test every truncation. The last mutations supply the correct independent FNV checksum for the altered header, so rejection cannot rely solely on checksum mismatches.")
+
+  (fn corrupt (params (payload (slice u8))) unit
+    (uses (read payload))
+    (bounds (stack 960) (heap 0) (steps 9564039))
+
+    (body
+      (var data (array u8 65))
+      (let raw (window data 0 64))
+      (let ring (trace-init data true))
+      (let r (ref ring))
+      (var event TraceEvent)
+      (assert (trace-record r 0x2345 0x89abcdef 0xfedcba9876543210 payload))
+      (assert (== (trace-digest r) 0xc581d2723525ff7a))
+      (assert (trace-decode raw (ref event)))
+      (assert (== event.virtual-time 0xfedcba9876543210))
+      (assert (== event.kind 0x2345))
+      (assert (== event.actor-id 0x89abcdef))
+      (assert (== event.size 32))
+      (assert (not (trace-decode data (ref event))))
+      (for i 0 64
+        (body
+          (assert (not (trace-decode (window raw 0 i) (ref event))))))
+
+      (set! event.seq 42)
+      (for bit 0 512
+        (body
+          (let i (>> bit 3))
+          (let saved (at raw i))
+          (put raw i (^ saved (<< 1 (& bit 7))))
+          (assert (not (trace-decode raw (ref event))))
+          (assert (not (trace-pop r (ref event))))
+          (assert (== event.seq 42))
+          (assert (== r.head 0))
+          (assert (== r.used 64))
+          (put raw i saved)))
+
+      (put raw 31 2)
+      (call checksum raw 0x9c6c05749ddf87e3)
+      (assert (not (trace-decode raw (ref event))))
+      (put raw 31 1)
+      (put raw 30 31)
+      (call checksum raw 0xc5fb7072b0b4ffe1)
+      (assert (not (trace-decode raw (ref event))))
+      (put raw 30 32)
+      (put raw 8 1)
+      (call checksum raw 0x259407fddf5da33b)
+      (assert (trace-decode raw (ref event)))
+      (assert (== event.seq 1))
+      (assert (not (trace-pop r (ref event))))
+      (for i 8 16
+        (body
+          (put raw i 255)))
+
+      (call checksum raw 0xa07065193777920e)
+      (assert (not (trace-decode raw (ref event))))
+      (return unit)))
+
+  (fn policies (params (payload (slice u8))) unit
+    (uses (read payload))
+    (bounds (stack 1112) (heap 0) (steps 16672819))
+
+    (body
+      (var data (array u8 96))
+      (let ring (trace-init data false))
+      (let r (ref ring))
+      (var event TraceEvent)
+      (assert (not (trace-pop r (ref event))))
+      (assert (== (trace-digest r) 0xcbf29ce484222325))
+      (assert (not (trace-record r 0 0 0 "012345678901234567890123456789012")))
+      (assert (trace-record r 1 2 55 ""))
+      (assert (trace-record r 3 4 33 payload))
+      (let full (trace-digest r))
+      (assert (not (trace-record r 5 6 22 "")))
+      (assert (== full (trace-digest r)))
+      (assert (== r.next 2))
+      (assert (trace-pop r (ref event)))
+      (assert (== event.seq 0))
+      (assert (trace-record r 5 6 22 ""))
+      (assert (trace-pop r (ref event)))
+      (assert (== event.seq 1))
+      (assert (== event.size 32))
+      (assert (trace-pop r (ref event)))
+      (assert (== event.seq 2))
+      (assert (== event.size 0))
+      (assert (== (at event.payload 1) 0))
+      (var storage (array u8 96))
+      (let queue (trace-init storage true))
+      (let q (ref queue))
+      (assert (trace-record q 1 0 0 ""))
+      (assert (trace-record q 2 0 0 ""))
+      (assert (trace-record q 3 0 0 payload))
+      (assert (== q.used 96))
+      (assert (== q.first 1))
+      (let byte (at storage 64))
+      (put storage 64 (^ byte 1))
+      (let bad (trace-digest q))
+      (assert (not (trace-record q 4 0 0 payload)))
+      (assert (== bad (trace-digest q)))
+      (assert (== q.first 1))
+      (assert (== q.next 3))
+      (put storage 64 byte)
+      (assert (trace-record q 4 0 0 payload))
+      (assert (== q.first 3))
+      (assert (== q.used 64))
+      (assert (trace-pop q (ref event)))
+      (assert (== event.seq 3))
+      (assert (== event.kind 4))
+      (assert (not (trace-pop q (ref event))))
+      (return unit)))
+
+  (fn exhaustion (params) unit
+    (bounds (stack 824) (heap 0) (steps 80164))
+
+    (body
+      (var data (array u8 64))
+      (let ring (TraceRing data 0 0 0xfffffffffffffffe 0xfffffffffffffffe true))
+      (let r (ref ring))
+      (assert (trace-record r 0xffff 0xffffffff 0xffffffffffffffff ""))
+      (assert (not (trace-record r 1 1 1 "")))
+      (var event TraceEvent)
+      (assert (trace-pop r (ref event)))
+      (assert (== event.seq 0xfffffffffffffffe))
+      (assert (== event.virtual-time 0xffffffffffffffff))
+      (assert (not (trace-record r 1 1 1 "")))
+      (return unit)))
+
+  (meta replay
+    "The 1024th full-width event wraps by one byte and evicts sequence zero. Pin the hash of the remaining 1023 frames in FIFO order, then drain them.")
+
+  (fn replay (params (payload (slice u8))) unit
+    (uses (read payload))
+    (bounds (stack 66328) (heap 0) (steps 36208654))
+
+    (body
+      (var storage (array u8 65535))
+      (let ring (trace-init storage true))
+      (let r (ref ring))
+      (for i 0 1024
+        (body
+          (assert (trace-record r 19 7 (* i 13) payload))))
+
+      (assert (== r.first 1))
+      (assert (== r.used 65472))
+      (assert (== (trace-digest r) 0x70d7fc0c158bb50b))
+      (var event TraceEvent)
+      (for i 1 1024
+        (body
+          (assert (trace-pop r (ref event)))
+          (assert (== event.seq i))
+          (assert (== event.virtual-time (* i 13)))))
+
+      (assert (not (trace-pop r (ref event))))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 66480) (heap 0) (steps 14700166041))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (var payload (array u8 32))
+      (for i 0 32
+        (body
+          (put payload i (* i 17))))
+
+      (call corrupt payload)
+      (call policies payload)
+      (call replay payload)
+      (call exhaustion)
+      (for i 0 33
+        (body
+          (call positions (window payload 0 i))))
+
+      (return 0))))
