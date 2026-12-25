@@ -1,0 +1,263 @@
+(module SexprTest
+  (export main)
+  (import Sexpr)
+
+  (meta partitions
+    "All 8192 partitions of a 14-byte stream. Expected rows hold kind, start, end and enclosing depth. The comment ends at LF. The last atom ends at EOF.")
+
+  (const Expected
+    (array u8 28)
+    (items 1 0 1 0 3 1 3 1 1 3 4 1 4 4 8 2 2 8 9 1 2 9 10 0 3 13 14 0))
+
+  (fn drain (params (r (ref SexprReader)) (src (slice u8)) (end u64) (index u64)) u64
+    (uses (read src) (write r))
+    (bounds (stack 288) (steps 192942081))
+
+    (body
+      (let final (== end (len src)))
+      (var e SexprEvent)
+      (for j 0 8
+        (body
+          (let before r.offset)
+          (set! e.end 999)
+          (let k (sexpr-next r (window src before (- end before)) final (ref e)))
+          (assert (and (<= before r.offset) (<= r.offset end)))
+          (when (or (== k SexprKind.Done) (== k SexprKind.More))
+            (body
+              (assert (== (== k SexprKind.Done) final))
+              (assert (== r.offset end))
+              (assert (== e.end 999))
+              (return index)))
+          (assert (< index 7))
+          (let i (* index 4))
+          (assert (== k e.kind))
+          (assert (== e.kind (at Expected i)))
+          (assert (== e.begin (at Expected (+ i 1))))
+          (assert (== e.end (at Expected (+ i 2))))
+          (assert (== e.depth (at Expected (+ i 3))))
+          (assert (== e.end r.offset))
+          (set! index (+ index 1))))
+
+      (return 999)))
+
+  (fn partitions (params) unit
+    (bounds (stack 432) (steps 22128144990227))
+
+    (body
+      (let src "(ab(\"\\n\"));x\nq")
+      (assert (== (len src) 14))
+      (var r SexprReader)
+      (for mask 0 8192
+        (body
+          (call sexpr-init (ref r) 2)
+          (var index u64 0)
+          (for i 0 14
+            (body
+              (when (or (== i 13) (!= (& mask (<< 1 i)) 0))
+                (body
+                  (set! index (drain (ref r) src (+ i 1) index))))))
+
+          (assert (== index 7))
+          (assert (== r.depth 0))))
+
+      (return unit)))
+
+  (fn first (params (bytes (slice u8)) (kind SexprKind) (offset u64)) unit
+    (uses (read bytes))
+    (bounds (stack 264) (steps 48235373))
+
+    (body
+      (var r SexprReader)
+      (var e SexprEvent)
+      (call sexpr-init (ref r) 1)
+      (set! e.begin 999)
+      (assert (== (sexpr-next (ref r) bytes true (ref e)) kind))
+      (assert (== r.offset offset))
+      (when (>= kind SexprKind.Done)
+        (body
+          (assert (== (sexpr-next (ref r) "x" true (ref e)) kind))
+          (assert (== e.begin 999))
+          (assert (== r.offset offset))))
+      (return unit)))
+
+  (fn byte-classes (params) unit
+    (bounds (stack 496) (steps 98786099737))
+
+    (body
+      (var bytes (array u8 4))
+      (put bytes 0 34)
+      (put bytes 1 92)
+      (put bytes 3 34)
+      (for b 0 256
+        (body
+          (put bytes 2 b)
+          (let printable (and (>= b 32) (< b 127)))
+          (if printable
+            (body
+              (var escaped SexprKind SexprKind.BadEscape)
+              (when
+                (or (or (== b 34) (== b 92)) (or (== b 110) (or (== b 114) (== b 116))))
+                (body
+                  (set! escaped SexprKind.String)))
+              (call first bytes escaped (select (== escaped SexprKind.String) 4 2))
+              (var raw SexprKind SexprKind.String)
+              (when (== b 34)
+                (body
+                  (set! raw SexprKind.MissingSeparator)))
+              (when (== b 92)
+                (body
+                  (set! raw SexprKind.UnclosedString)))
+              (put bytes 1 34)
+              (call first (window bytes 1 3) raw (select (== b 34) 2 3)))
+            (body
+              (call first bytes SexprKind.BadByte 2)
+              (put bytes 1 34)
+              (call first (window bytes 1 3) SexprKind.BadByte 1)))
+          (put bytes 1 59)
+          (let white (or (or (== b 9) (== b 10)) (or (== b 13) (== b 32))))
+          (if (or printable white)
+            (body
+              (call first (window bytes 1 2) SexprKind.Done 2)
+              (var token SexprKind SexprKind.Atom)
+              (when (or white (== b 59))
+                (body
+                  (set! token SexprKind.Done)))
+              (when (== b 34)
+                (body
+                  (set! token SexprKind.UnclosedString)))
+              (when (== b 40)
+                (body
+                  (set! token SexprKind.Open)))
+              (when (== b 41)
+                (body
+                  (set! token SexprKind.UnexpectedClose)))
+              (call first (window bytes 2 1) token (u64 (!= b 41))))
+            (body
+              (call first (window bytes 1 2) SexprKind.BadByte 1)
+              (call first (window bytes 2 1) SexprKind.BadByte 0)))
+          (put bytes 1 92)))
+
+      (return unit)))
+
+  (meta nesting
+    "Every ten-parenthesis stream at every limit from zero to five. Count opens separately and compare to the number of closes in each prefix.")
+
+  (fn nesting (params (bits u64) (limit u64)) unit
+    (bounds (stack 328) (steps 265295281))
+
+    (body
+      (var r SexprReader)
+      (var e SexprEvent)
+      (call sexpr-init (ref r) limit)
+      (var opens u64 0)
+      (for i 0 10
+        (body
+          (let closes (- i opens))
+          (let depth (- opens closes))
+          (let open (!= (& bits (<< 1 i)) 0))
+          (let tag (sexpr-next (ref r) (select open "(" ")") false (ref e)))
+          (when (and open (== depth limit))
+            (body
+              (assert (== tag SexprKind.TooDeep))
+              (assert (== r.offset i))
+              (return unit)))
+          (when (and (not open) (== opens closes))
+            (body
+              (assert (== tag SexprKind.UnexpectedClose))
+              (assert (== r.offset i))
+              (return unit)))
+          (if open
+            (body
+              (assert (== tag SexprKind.Open))
+              (set! opens (+ opens 1))
+              (assert (== e.depth depth)))
+            (body
+              (assert (== tag SexprKind.Close))
+              (assert (== e.depth (- depth 1)))))
+          (assert (== e.begin i))
+          (assert (== e.end (+ i 1)))))
+
+      (let status (sexpr-next (ref r) "" true (ref e)))
+      (assert (== status (select (== opens 5) SexprKind.Done SexprKind.UnclosedList)))
+      (return unit)))
+
+  (fn split-error (params (src (slice u8)) (expected SexprKind) (offset u64)) unit
+    (uses (read src))
+    (bounds (stack 336) (steps 434118484))
+
+    (body
+      (assert (<= (len src) 8))
+      (var r SexprReader)
+      (var e SexprEvent)
+      (for split 0 9
+        (body
+          (when (> split (len src))
+            (body
+              (return unit)))
+          (call sexpr-init (ref r) 3)
+          (let tag (sexpr-next (ref r) (window src 0 split) false (ref e)))
+          (when (<= split offset)
+            (body
+              (assert (== tag SexprKind.More))
+              (assert (== r.offset split))))
+          (let tail (window src split (- (len src) split)))
+          (assert (== (sexpr-next (ref r) tail true (ref e)) expected))
+          (assert (== r.offset offset))))
+
+      (return unit)))
+
+  (fn limits (params) unit
+    (bounds (stack 66000) (steps 193531253))
+
+    (body
+      (var buf (array u64 8193))
+      (let bytes (view-as u8 buf))
+      (call first bytes SexprKind.TooLong 0)
+      (for i 0 65536
+        (body
+          (put bytes i 97)))
+
+      (let chunk (window bytes 0 65536))
+      (var r SexprReader)
+      (var e SexprEvent)
+      (call sexpr-init (ref r) 0)
+      (assert (== (sexpr-next (ref r) "" false (ref e)) SexprKind.More))
+      (assert (== (sexpr-next (ref r) chunk false (ref e)) SexprKind.More))
+      (assert (== (sexpr-next (ref r) chunk false (ref e)) SexprKind.More))
+      (assert (== (sexpr-next (ref r) "" true (ref e)) SexprKind.Atom))
+      (assert (and (== e.begin 0) (== e.end 131072)))
+      (assert (== (sexpr-next (ref r) "" true (ref e)) SexprKind.Done))
+      (call sexpr-init (ref r) 1)
+      (set! r.offset 0xffffffffffffffff)
+      (assert (== (sexpr-next (ref r) "x" false (ref e)) SexprKind.TooLong))
+      (assert (== r.offset 0xffffffffffffffff))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 66048) (steps 23859607123142))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call first "" SexprKind.Done 0)
+      (call first "\"\"" SexprKind.String 2)
+      (call first "a\"" SexprKind.MissingSeparator 1)
+      (call first "\"\"z" SexprKind.MissingSeparator 2)
+      (call first "\"a\\" SexprKind.BadEscape 3)
+      (call first ";()\nx" SexprKind.Atom 5)
+      (call first "\";()\"" SexprKind.String 5)
+      (call split-error "\"bad\\v\"" SexprKind.BadEscape 5)
+      (call split-error "\"bad\\" SexprKind.BadEscape 5)
+      (call split-error "\"bad" SexprKind.UnclosedString 4)
+      (call split-error "\"ok\"\"no\"" SexprKind.MissingSeparator 4)
+      (call split-error "no\"quote" SexprKind.MissingSeparator 2)
+      (call partitions)
+      (call byte-classes)
+      (for limit 0 6
+        (body
+          (for bits 0 1024
+            (body
+              (call nesting bits limit)))))
+
+      (call limits)
+      (return 0))))

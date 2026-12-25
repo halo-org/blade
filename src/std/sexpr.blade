@@ -1,0 +1,235 @@
+(module Sexpr
+  (export SexprReader SexprEvent SexprKind sexpr-init sexpr-next)
+  (import)
+
+  (meta syntax
+    "A stream contains zero or more forms. Atoms are nonempty printable ASCII runs excluding space, parentheses, double quote and semicolon. Separators are space, TAB, CR and LF. Semicolon starts a line comment. Strings accept printable ASCII and escapes for double quote, backslash, n, r and t. A string cannot touch another string or atom.")
+
+  (enum SexprKind u8
+    (More 0)
+    (Open 1)
+    (Close 2)
+    (Atom 3)
+    (String 4)
+    (Done 5)
+    (BadByte 6)
+    (BadEscape 7)
+    (MissingSeparator 8)
+    (UnexpectedClose 9)
+    (UnclosedList 10)
+    (UnclosedString 11)
+    (TooDeep 12)
+    (TooLong 13))
+
+  (enum State u8
+    (Idle 0)
+    (Symbol 1)
+    (Quoted 2)
+    (Escape 3)
+    (AfterQuote 4)
+    (Comment 5))
+
+  (struct SexprReader (layout 40 8)
+    (offset u64 0)
+    (start u64 8)
+    (depth u64 16)
+    (limit u64 24)
+    (state State 32)
+    (status SexprKind 33))
+
+  (meta spans
+    "Half-open byte offsets include delimiters and quotes. Depth counts enclosing lists, so matching parentheses have equal depth. A token can span chunks. Retain the source separately if token contents are needed.")
+
+  (struct SexprEvent (layout 32 8)
+    (begin u64 0)
+    (end u64 8)
+    (depth u64 16)
+    (kind SexprKind 24))
+
+  (fn sexpr-init (params (r (ref SexprReader)) (limit u64)) unit
+    (uses (write r))
+    (bounds (stack 24) (steps 21))
+    (spec
+      (ensures (== r.offset 0) (== r.depth 0) (== r.limit limit) (reader-ready r)))
+
+    (body
+      (set! r.offset 0)
+      (set! r.start 0)
+      (set! r.depth 0)
+      (set! r.limit limit)
+      (set! r.state State.Idle)
+      (set! r.status SexprKind.More)
+      (return unit)))
+
+  (fn quoted (params (r (ref SexprReader)) (ch u8)) SexprKind
+    (uses (write r))
+    (bounds (stack 24) (steps 64))
+
+    (body
+      (when (or (< ch 32) (> ch 126))
+        (body
+          (return SexprKind.BadByte)))
+      (when (== r.state State.Escape)
+        (body
+          (when
+            (not
+              (or
+                (or (== ch 34) (== ch 92))
+                (or (== ch 110) (or (== ch 114) (== ch 116)))))
+            (body
+              (return SexprKind.BadEscape)))
+          (set! r.state State.Quoted)
+          (return SexprKind.More)))
+      (when (== ch 92)
+        (body
+          (set! r.state State.Escape)))
+      (when (== ch 34)
+        (body
+          (set! r.state State.AfterQuote)))
+      (return SexprKind.More)))
+
+  (fn scan-byte (params (r (ref SexprReader)) (ch u8)) SexprKind
+    (uses (write r))
+    (bounds (stack 88) (steps 235))
+
+    (body
+      (let state r.state)
+      (when (or (== state State.Quoted) (== state State.Escape))
+        (body
+          (return (quoted r ch))))
+      (let line (or (== ch 10) (== ch 13)))
+      (let space (or line (or (== ch 9) (== ch 32))))
+      (when (and (not space) (or (< ch 32) (> ch 126)))
+        (body
+          (return SexprKind.BadByte)))
+      (when (== state State.Comment)
+        (body
+          (when line
+            (body
+              (set! r.state State.Idle)))
+          (return SexprKind.More)))
+      (let delimiter (or space (or (== ch 59) (or (== ch 40) (== ch 41)))))
+      (when (== state State.AfterQuote)
+        (body
+          (when (not delimiter)
+            (body
+              (return SexprKind.MissingSeparator)))
+          (return SexprKind.String)))
+      (when (== state State.Symbol)
+        (body
+          (when (== ch 34)
+            (body
+              (return SexprKind.MissingSeparator)))
+          (when delimiter
+            (body
+              (return SexprKind.Atom)))
+          (return SexprKind.More)))
+      (when space
+        (body
+          (return SexprKind.More)))
+      (when (== ch 59)
+        (body
+          (set! r.state State.Comment)
+          (return SexprKind.More)))
+      (set! r.start r.offset)
+      (when (== ch 40)
+        (body
+          (when (>= r.depth r.limit)
+            (body
+              (return SexprKind.TooDeep)))
+          (return SexprKind.Open)))
+      (when (== ch 41)
+        (body
+          (when (== r.depth 0)
+            (body
+              (return SexprKind.UnexpectedClose)))
+          (return SexprKind.Close)))
+      (if (== ch 34)
+        (body
+          (set! r.state State.Quoted))
+        (body
+          (set! r.state State.Symbol)))
+      (return SexprKind.More)))
+
+  (fn finish (params (r (ref SexprReader))) SexprKind
+    (uses (read r))
+    (bounds (stack 24) (steps 38))
+
+    (body
+      (when (== r.state State.Symbol)
+        (body
+          (return SexprKind.Atom)))
+      (when (== r.state State.AfterQuote)
+        (body
+          (return SexprKind.String)))
+      (when (== r.state State.Escape)
+        (body
+          (return SexprKind.BadEscape)))
+      (when (== r.state State.Quoted)
+        (body
+          (return SexprKind.UnclosedString)))
+      (when (!= r.depth 0)
+        (body
+          (return SexprKind.UnclosedList)))
+      (return SexprKind.Done)))
+
+  (meta pull
+    "Initialize once. Supply up to 65536 unread bytes and set final only at end of stream. Advance by the change in r.offset, not by event width. A delimiter can finish a token without being consumed. More requests another chunk. Done and errors are sticky until reinitialization. Errors leave the offending byte unread. Only Open, Close, Atom and String write out.")
+
+  (fn sexpr-next
+    (params
+      (r (ref SexprReader))
+      (bytes (slice u8))
+      (final bool)
+      (out (ref SexprEvent))) SexprKind
+    (uses (read bytes) (write r out))
+    (bounds (stack 144) (steps 24117649))
+    (spec
+      (requires (reader-state r) (disjoint r bytes out))
+      (ensures
+        (<= r.depth r.limit)
+        (<= (- r.offset (old r.offset)) (len bytes))
+        (reader-transition (old r) bytes final r out result)))
+
+    (body
+      (when (!= r.status SexprKind.More)
+        (body
+          (return r.status)))
+      (when (or (> (len bytes) 65536) (> (len bytes) (- 0xffffffffffffffff r.offset)))
+        (body
+          (set! r.status SexprKind.TooLong)
+          (return r.status)))
+      (for i 0 65537
+        (body
+          (var kind SexprKind SexprKind.More)
+          (if (== i (len bytes))
+            (body
+              (when (not final)
+                (body
+                  (return SexprKind.More)))
+              (set! kind (finish r)))
+            (body
+              (set! kind (scan-byte r (at bytes i)))))
+          (when (>= kind SexprKind.Done)
+            (body
+              (set! r.status kind)
+              (return kind)))
+          (when (<= kind SexprKind.Close)
+            (body
+              (set! r.offset (+ r.offset 1))))
+          (when (!= kind SexprKind.More)
+            (body
+              (when (== kind SexprKind.Close)
+                (body
+                  (set! r.depth (- r.depth 1))))
+              (set! out.begin r.start)
+              (set! out.end r.offset)
+              (set! out.depth r.depth)
+              (set! out.kind kind)
+              (when (== kind SexprKind.Open)
+                (body
+                  (set! r.depth (+ r.depth 1))))
+              (set! r.state State.Idle)
+              (return kind)))))
+
+      (return SexprKind.More))))
