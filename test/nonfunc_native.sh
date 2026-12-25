@@ -42,11 +42,16 @@ for mode in dev release; do
     "$tmp/guarded"
     checks=$((checks+1))
     # Direct checks every declaration, not just functions reachable from main.
-    for module in arena std/chacha20 std/linux std/ring std/slab std/sort; do
+    for module in src/arena.blade src/std/*.blade; do
         entry=entry
-        if [ "$module" = std/sort ]; then entry=sort; fi
-        "$compiler" --nonfunc "--mode=$mode" "src/$module.blade" "$fixtures/$entry.blade" -o "$tmp/strict"
-        "$compiler" "--mode=$mode" "src/$module.blade" "$fixtures/$entry.blade" -o "$tmp/control"
+        set -- "$module"
+        case $module in
+            src/std/sort.blade) entry=sort ;;
+            src/std/hmac.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade ;;
+            src/std/hkdf.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade ;;
+        esac
+        "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/strict"
+        "$compiler" "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/control"
         cmp "$tmp/strict" "$tmp/control"
         checks=$((checks+1))
         if [ "$entry" = sort ]; then
@@ -55,7 +60,7 @@ for mode in dev release; do
         fi
     done
     "$compiler" "--mode=$mode" --nonfunc src/arena.blade src/lex.blade src/parse.blade \
-        "$fixtures/frontend.blade" -o "$tmp/frontend"
+        src/std/*.blade "$fixtures/frontend.blade" -o "$tmp/frontend"
     "$tmp/frontend"
     checks=$((checks+1))
     # Positivity is mandatory even without --nonfunc. Neither gate may
@@ -85,7 +90,7 @@ for mode in dev release; do
     reject cycle 54 'recursive call cycle'
     for case in stagnant overshoot recurse; do reject "$case" 55 'decreases certificate rejected'; done
     # Newer Direct versions resolve declared functions before builtins and
-    # support raw syscalls. Both examples compile when strict mode is off.
+    # support raw syscalls. These examples compile when strict mode is off.
     for case in shadow-call raw-heap unknown-syscall heap-changed heap-inside \
         heap-shadowed heap-short heap-sibling; do
         "$compiler" "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/plain"
