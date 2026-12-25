@@ -182,3 +182,25 @@ for (const source of [fixture('(return (load32 p 0))'),
         raw('(return (memory-fill p 0 5))'), raw('(call trap p) (return 0)'),
         raw('(return 0)').replace('linear-memory true', 'linear-memory false')]) reject(source, 4);
 console.log('linear_memory=true typed_rejections=10');
+
+// A forwarded local can cross pushes of other locals, but never a trap,
+// memory access, branch, or a set of one of its dependencies.
+writeFileSync(sample, raw('(let x (load32 p 0)) (call store32 p 4 x) (return (+ x 3))'));
+const forwarded = load(compile(sample, 'forwarded'));
+new DataView(forwarded.memory.buffer).setUint32(5, 91, true);
+assert.equal(forwarded.run(5), 94);
+assert.equal(new DataView(forwarded.memory.buffer).getUint32(9, true), 91);
+writeFileSync(sample, fixture('(let x (+ p 7)) (let y (+ x x)) (return (+ x y))'));
+assert.equal(load(compile(sample, 'chain')).run(5), 36);
+writeFileSync(sample, fixture('(let x (+ p 7)) (return (- 32768 x))'));
+assert.equal(load(compile(sample, 'once')).run(5), 32756);
+writeFileSync(sample, fixture('(var s u32 0) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
+    '(body (var z u32 0) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
+const guards = load(compile(sample, 'guards'));
+assert.equal(guards.run(0), 0);
+assert.equal(guards.run(5), 15);
+assert.equal(guards.run(60), 0);
+writeFileSync(sample, fixture('(var n u32 0) (while (> p 0) ' +
+    '(body (set! n (+ n 1)) (set! p (- p 1)))) (return (!= n 0))'));
+assert.equal(load(compile(sample, 'normalized')).run(7), 1);
+console.log('local_forwarding=true loop_guards=true');
