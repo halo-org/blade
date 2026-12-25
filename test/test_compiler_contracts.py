@@ -27,12 +27,15 @@ def audit(files):
         require(raw == native('audit', data), 'inconsistent audit commands')
         lines += len(data.splitlines())
         report += len(raw.splitlines())
-        (_, module, visible, _, *decls), = forms(data)
+        (_, module, visible, imports, *decls), = forms(data)
+        imported = set(imports[1:])
         for d in decls:
             if d[0] != 'fn':
                 continue
             key = (module, d[1])
             parts = {item[0]:item[1:] for item in d[4:]}
+            parts['_exported'] = d[1] in visible
+            parts['_imports'] = imported
             functions[key] = parts
             bounds = dict(parts['bounds'])
             require('uses' in parts and int(bounds['stack']) > 0 and int(bounds['steps']) > 0,
@@ -71,9 +74,12 @@ def resources(functions):
             callee = node[1] if node[0] == 'call' else node[0]
             if not isinstance(callee, str) or callee == name:
                 continue
-            candidates = [key for key in functions if key[1] == callee]
-            if candidates:
-                key = (module, callee) if (module, callee) in functions else candidates[0]
+            if (module, callee) in functions:
+                key = (module, callee)
+            else:
+                candidates = [k for k in functions if k[1] == callee and functions[k]['_exported'] and k[0] in parts['_imports']]
+                key = candidates[0] if candidates else None
+            if key is not None:
                 steps = int(dict(functions[key]['bounds'])['steps'])
                 ceiling = int(dict(parts['bounds'])['steps'])
                 if module == key[0] == 'Direct' and any(
@@ -85,7 +91,10 @@ def resources(functions):
                         f'{module}.{name}: inadequate steps for {callee}')
 
     def get(name, field):
-        value, = (parts[field] for (_, f), parts in functions.items() if f == name)
+        matches = [parts[field] for (_, f), parts in functions.items() if f == name and (parts['_exported'] or f == 'main')]
+        if not matches:
+            matches = [parts[field] for (_, f), parts in functions.items() if f == name]
+        value, = matches
         return value
 
     def bound(name, field='steps'):
