@@ -83,6 +83,12 @@ def module_cases(tmp, compiler, mode):
     run(*cmd, app, lib, '-o', app, expected=1)
     run(*cmd, lib, app, '--out', out, expected=1)
     assert not out.exists()
+    other = tmp / 'other.blade'
+    other.write_text(lib.read_text().replace('PairLib', 'Other'))
+    app.write_text(app.read_text().replace('import PairLib', 'import PairLib Other'))
+    for libs in ((lib, other), (other, lib)):
+        run(*cmd, app, *libs, '-o', out, expected=11)  # ambiguous import
+        assert not out.exists()
     for expr, status in [('(/ 1 0)', 6), ('(- 0 1)', 6), ('(>> 1 64)', 6),
                          ('(+ 18446744073709551615 1)', 6), ('(argc 2)', 34),
                          ('missing', 12), ('true', 21), ('(+ 1)', 3)]:
