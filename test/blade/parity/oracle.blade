@@ -1,0 +1,311 @@
+(module ParityOracle
+  (export main)
+  (import)
+
+  (meta purpose
+    "Emit independent byte vectors, never machine code from a host assembler. All numbers use unsigned decimal arguments.")
+
+  (struct Stream (layout 24 8)
+    (bytes (mut-slice u8) 0)
+    (size u64 16))
+
+  (fn append (params (s (ref Stream)) (b u64)) unit
+    (uses (write s))
+    (bounds (stack 64) (steps 32))
+
+    (body
+      (put s.bytes s.size (u8 b))
+      (set! s.size (+ s.size 1))
+      (return unit)))
+
+  (fn copy (params (s (ref Stream)) (text (slice u8))) unit
+    (uses (write s) (read text))
+    (bounds (stack 128) (steps 268435456))
+
+    (body
+      (for i 0 (len text)
+        (body
+          (call append s (at text i))))
+      (return unit)))
+
+  (fn number (params (src (slice u8))) u64
+    (uses (read src))
+    (bounds (stack 64) (steps 8192))
+
+    (body
+      (var n u64 0)
+      (for i 0 (len src)
+        (body
+          (set! n (+ (* n 10) (- (at src i) 48)))))
+      (return n)))
+
+  (fn digits (params (s (ref Stream)) (value u64) (base u64)) unit
+    (uses (write s))
+    (bounds (stack 4096) (steps 8192))
+
+    (body
+      (when (>= value base)
+        (body
+          (call digits s (/ value base) base)))
+      (call append s (at "0123456789abcdef" (% value base)))
+      (return unit)))
+
+  (fn little (params (s (ref Stream)) (v u64) (n u64)) unit
+    (uses (write s))
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (for i 0 n
+        (body
+          (call append s (>> v (* 8 i)))))
+      (return unit)))
+
+  (fn header (params (s (ref Stream)) (size u64)) unit
+    (uses (write s))
+    (bounds (stack 256) (steps 65536))
+
+    (body
+      (call little s 0x010102464c457f 8)
+      (call little s 0 8)
+      (call little s 0x1003e0002 8)
+      (call little s 0x400078 8)
+      (call little s 64 8)
+      (call little s 0 8)
+      (call little s 0x0038004000000000 8)
+      (call little s 1 8)
+      (call little s 0x500000001 8)
+      (call little s 0 8)
+      (call little s 0x400000 8)
+      (call little s 0x400000 8)
+      (call little s size 8)
+      (call little s size 8)
+      (call little s 4096 8)
+      (return unit)))
+
+  (fn reg (params (s (ref Stream)) (i u64)) unit
+    (uses (write s))
+    (bounds (stack 8192) (steps 32768))
+
+    (body
+      (if (< i 8)
+        (body
+          (call copy s (window "raxrcxrdxrbxrsprbprsirdi" (* 3 i) 3)))
+        (body
+          (call append s 114)
+          (call digits s i 10)))
+      (return unit)))
+
+  (fn pairs (params (s (ref Stream)) (binary bool)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 8589934592))
+
+    (body
+      (when binary
+        (body
+          (call header s (+ 120 (+ 48 (* 2048 3))))))
+      (for i 0 16
+        (body
+          (for k 0 2
+            (body
+              (if binary
+                (body
+                  (when (>= i 8)
+                    (body
+                      (call append s 65)))
+                  (call append s (+ (+ 80 (* 8 k)) (% i 8))))
+                (body
+                  (call copy s (window "push pop  " (* 5 k) 5))
+                  (call reg s i)
+                  (call append s 32)))))
+          (for j 0 16
+            (body
+              (for op 0 8
+                (body
+                  (if binary
+                    (body
+                      (var rex u64 72)
+                      (when (== op 1)
+                        (body
+                          (set! rex 64)))
+                      (call append s (+ rex (+ (* 4 (/ j 8)) (/ i 8))))
+                      (call append s (>> 0x0921290131398889 (* 8 op)))
+                      (call append s (+ 192 (+ (* 8 (% j 8)) (% i 8)))))
+                    (body
+                      (call copy s
+                        (window "mov  movb cmp  xor  add  sub  and  or   " (* 5 op) 5))
+                      (call reg s i)
+                      (call append s 44)
+                      (call reg s j)
+                      (call append s 32)))))))))
+      (return unit)))
+
+  (fn jitter (params (s (ref Stream))) unit
+    (uses linux (write s))
+    (bounds (stack 512) (heap 65536) (steps 1073741824))
+
+    (body
+      (let b (mmap 65536))
+      (let n (read 0 b))
+      (var quoted bool false)
+      (var escaped bool false)
+      (for i 0 (u64 n)
+        (body
+          (let x (at b i))
+          (if quoted
+            (body
+              (call append s x)
+              (if escaped
+                (body
+                  (set! escaped false))
+                (body
+                  (set! escaped (== x 92))
+                  (set! quoted (!= x 34)))))
+            (body
+              (if (<= x 32)
+                (body
+                  (call append s 9))
+                (body
+                  (call append s x)))
+              (when (== x 40)
+                (body
+                  (call append s 13)
+                  (call append s 10)))
+              (set! quoted (== x 34))))))
+      (return unit)))
+
+  (fn certificate (params (p (slice u8)) (q (slice u8))) u64
+    (uses linux (read p q))
+    (bounds (stack 512) (heap 131072) (steps 1073741824))
+
+    (body
+      (let a (mmap 65536))
+      (let b (mmap 65536))
+      (let n (read (openat 4294967196 p 0 0) a))
+      (let m (read (openat 4294967196 q 0 0) b))
+      (when (or (< n 120) (< m (+ n 16)))
+        (body
+          (return 1)))
+      (for i 0 4
+        (body
+          (when (!= (at b i) (at "BTV1" i))
+            (body
+              (return 2)))))
+      (for i 0 (u64 n)
+        (body
+          (when (!= (at a i) (at b (+ i 16)))
+            (body
+              (return 3)))))
+      (return 0)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 32768) (heap 8585216) (steps 17592186044416))
+    (spec
+      (requires (fixture-arguments))
+      (ensures (parity-vector-status result)))
+
+    (body
+      (let cmd (at (argv 1) 0))
+      (when (== cmd (at "c" 0))
+        (body
+          (return (certificate (argv 2) (argv 3)))))
+      (var state Stream)
+      (let s (ref state))
+      (set! s.bytes (mmap 8388608))
+      (var n u64 0)
+      (when (> (argc) 2)
+        (body
+          (set! n (number (argv 2)))))
+      (when (== cmd (at "e" 0))
+        (body
+          (let img (mmap 65536))
+          (let used (read 0 img))
+          (when (< used 120)
+            (body
+              (return 1)))
+          (let body-size (- (u64 used) 120))
+          (call header s (+ 120 (* n body-size)))
+          (for i 0 n
+            (body
+              (call copy s (window img 120 body-size))))))
+      (when (or (== cmd (at "s" 0)) (== cmd (at "u" 0)))
+        (body
+          (var bins (array u64 256))
+          (for k 0 256
+            (body
+              (put bins k 0)))
+          (var x u64 4194424)
+          (for i 0 n
+            (body
+              (set! x (% (+ (* 1664525 x) 1013904223) 4294967296))
+              (let b (/ x 16777216))
+              (if (== cmd (at "u" 0))
+                (body
+                  (call append s b))
+                (body
+                  (put bins b (+ (at bins b) 1))))))
+          (for b 0 256
+            (body
+              (for i 0 (at bins b)
+                (body
+                  (call append s b)))))))
+      (when (== cmd (at "h" 0))
+        (body
+          (call header s n)))
+      (when (== cmd (at "j" 0))
+        (body
+          (call jitter s)))
+      (when (== cmd (at "p" 0))
+        (body
+          (call pairs s (!= n 0))))
+      (when (== cmd (at "l" 0))
+        (body
+          (for i 0 n
+            (body
+              (call copy s ":l")
+              (call digits s i 10)
+              (call append s 32)))
+          (call copy s "ret")))
+      (when (== cmd (at "r" 0))
+        (body
+          (let text (argv 3))
+          (for i 0 n
+            (body
+              (call copy s text)))))
+      (when (== cmd (at "b" 0))
+        (body
+          (let value (number (argv 3)))
+          (for i 0 n
+            (body
+              (call append s value)))))
+      (when (== cmd (at "a" 0))
+        (body
+          (for i 0 n
+            (body
+              (call append s i)))))
+      (when (== cmd (at "f" 0))
+        (body
+          (var a u64 0)
+          (var b u64 1)
+          (for i 0 n
+            (body
+              (let tmp a)
+              (set! a b)
+              (set! b (+ tmp b))))
+          (call copy s "fib(")
+          (call digits s n 10)
+          (call copy s ") = ")
+          (call digits s a 10)
+          (call copy s " (0x")
+          (call digits s a 16)
+          (call copy s ")\n")))
+      (var sent u64 0)
+      (while (< sent s.size)
+        (decreases (- s.size sent))
+        (body
+          (let amount (write 1 (window s.bytes sent (- s.size sent))))
+          (when (<= amount 0)
+            (body
+              (return 90)))
+          (set! sent (+ sent (u64 amount)))))
+      (return 0))))
