@@ -1,0 +1,141 @@
+#!/bin/sh
+# Compare Dev and Release compiler exits, diagnostics and output preservation.
+set -eu
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/../.." ;; esac
+bin=${1:-build}
+if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
+d=$(mktemp -d "$bin/cli-errors.XXXXXXXX")
+trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
+elf=$d/image
+btv=$d/manifest
+good=$d/source
+ct=test/blade/ct_verify_branch.blade
+nf=test/blade/nonfunc
+cp test/blade/ct_verify_entry.blade "$good"
+
+# Invalid source files live outside the canonical fixture set.
+program() {
+    printf '(module Demo (export %s) (import) (fn %s (params) u64 (bounds (stack 128) (steps 64)) (body (return %s))))\n' \
+        "$2" "$2" "$3" >"$d/$1"
+}
+program type main true
+program scope main unknown
+program no-main helper 0
+program divisor main '(/ 1 0)'
+printf '\377' >"$d/lex"
+printf '(module Broken' >"$d/parse"
+printf '%s\n' '(module App (export main) (import Lib) (fn main (params) u64
+  (bounds (stack 128) (steps 64)) (body (return 0))))' >"$d/app"
+printf '%s\n' '(module Lib (export) (import App) (type Item u32))' >"$d/lib"
+# One byte beyond the verifier input cap, also over the single-source cap.
+dd if=/dev/zero bs=1048576 count=4 >"$d/large" 2>/dev/null
+printf x >>"$d/large"
+
+# Start with usable outputs. A valid import cycle is allowed without the
+# cache, which needs a topological order for its dependency digests.
+for cc in blade1 blade_rel; do
+    "$bin/$cc" build "$good" -o "$d/$cc.elf"
+    "$bin/$cc" verify "$d/$cc.elf"
+    "$d/$cc.elf"
+    "$bin/$cc" build "$d/app" "$d/lib" -o "$d/cycle"
+    "$d/cycle"
+    for mode in dev release; do
+        "$bin/$cc" "$mode" "$good" "$d/$cc.$mode" "$d/$cc.$mode.btv"
+        [ -s "$d/$cc.$mode.btv" ]
+        "$d/$cc.$mode"
+    done
+done
+for suffix in elf dev dev.btv release release.btv; do
+    cmp "$d/blade1.$suffix" "$d/blade_rel.$suffix"
+done
+# Raw compilation may emit a CT candidate that the build gate must reject.
+"$bin/blade_rel" --mode=dev "$good" "$ct" -o "$d/secret-branch"
+cp "$d/blade1.elf" "$d/corrupt"
+printf x >>"$d/corrupt"
+
+reject() {
+    expected=$1
+    shift
+    for cc in blade1 blade_rel; do
+        status=0
+        "$bin/$cc" "$@" >"$d/stdout" 2>"$d/$cc.err" || status=$?
+        if [ "$status" != "$expected" ] || [ -s "$d/stdout" ]; then
+            cat "$d/$cc.err" >&2
+            printf '%s: expected exit %s and no stdout, got %s: %s\n' "$cc" "$expected" "$status" "$*" >&2
+            exit 1
+        fi
+        if [ "$state" = fresh ]; then
+            if [ -e "$elf" ] || [ -e "$btv" ]; then
+                echo "$cc published output on failure: $*" >&2
+                exit 1
+            fi
+        else
+            cmp "$d/blade1.elf" "$elf"
+            cmp "$d/blade1.release.btv" "$btv"
+        fi
+    done
+    cmp "$d/blade1.err" "$d/blade_rel.err"
+    controls=$((controls + 1))
+}
+
+controls=0
+for state in fresh existing; do
+    if [ "$state" = existing ]; then
+        cp "$d/blade1.elf" "$elf"
+        cp "$d/blade1.release.btv" "$btv"
+    fi
+    reject 1
+    reject 1 --mode=unknown "$good" -o "$elf"
+    reject 1 build "$good" --output "$elf"
+    reject 1 build --target=unknown "$good" -o "$elf"
+    reject 1 build "$good" -o "$good"
+    reject 1 fmt "$good" "$good"
+    reject 1 audit --strict
+    for flag in --cache --invariants --nonfunc; do
+        reject 1 build "$flag" "$flag" "$good" -o "$elf"
+    done
+
+    # Inspection and direct compilation group input failures under 3.
+    reject 3 check "$d/missing"
+    reject 3 fmt "$d/lex"
+    reject 3 audit "$d/parse"
+    reject 4 core bench/blade/simd_dot.blade
+    reject 2 verify "$d/missing"
+    reject 2 build --target=arm64 "$d/missing" -o "$elf"
+    reject 2 build "$good" -o "$d"
+    reject 4 build --target=wasm32 "$good" -o "$elf"
+    reject 7 build --target=arm64 "$good" -o "$elf"
+    reject 8 verify "$d/corrupt"
+    reject 8 verify "$d/secret-branch"
+    reject 9 verify "$d/large"
+
+    # The certificate pipeline checks types at 4 and lowers to MIR at 5.
+    for mode in dev release; do
+        reject 1 "$mode" "$good" "$elf" "$elf"
+        reject 2 "$mode" "$good" "$elf" "$d"
+        reject 2 "$mode" "$d/missing" "$elf" "$btv"
+        reject 3 "$mode" "$d/parse" "$elf" "$btv"
+        reject 4 "$mode" "$d/type" "$elf" "$btv"
+        reject 4 "$mode" "$d/scope" "$elf" "$btv"
+        reject 5 "$mode" "$d/no-main" "$elf" "$btv"
+        reject 6 "$mode" "$d/divisor" "$elf" "$btv"
+        reject 9 "$mode" "$d/large" "$elf" "$btv"
+    done
+
+    reject 3 build "$d/missing" -o "$elf"
+    reject 3 build "$good" "$good" -o "$elf"
+    reject 4 build "$d/app" -o "$elf"
+    reject 6 build test/multimodule/bad-return.blade -o "$elf"
+    reject 6 build --invariants "$nf/inv-literal.blade" -o "$elf"
+    reject 8 build --cache "$d/app" "$d/lib" -o "$elf"
+    reject 8 build "$good" "$ct" -o "$elf"
+    reject 12 build "$d/scope" -o "$elf"
+    reject 21 build "$d/type" -o "$elf"
+    for case in 50:negative 51:missing 52:heap 53:steps 54:cycle 55:stagnant; do
+        reject "${case%:*}" build --nonfunc "$nf/${case#*:}.blade" "$nf/lib.blade" -o "$elf"
+    done
+    cmp test/blade/ct_verify_entry.blade "$good"
+done
+printf 'cli_exit_controls=%d\n' "$controls"

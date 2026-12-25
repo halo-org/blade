@@ -69,6 +69,7 @@ if [ "$full" -eq 1 ]; then
     for field in $output; do
         case $field in native_ct_full_verified=*) printf '    %s\n' "$field";; esac
     done
+    run 'CLI exit contracts' cli_exit_controls ./test/blade/check_cli_errors.sh build
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
     run 'native CT verification' 'ct_verified_images ct_rejected_images' ./test/blade/check_ct_verify.sh build
