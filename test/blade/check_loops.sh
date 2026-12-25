@@ -47,6 +47,8 @@ for mode in dev release; do
         contains '\0100\0204\0306' leaf
         # Guarded quotient goes straight from SAR to LEA, without a sign fixup.
         contains '\0110\0301\0370\0040\0110\0215\0004\0100' leaf
+        # Reconstruct the remainder from a checked half index in RCX.
+        contains '\0110\0215\0024\0011\0110\0051\0320' test
         # SAR/JNS/ADC and its branchless CDQ counterpart in public-stride.
         contains '\0110\0321\0371\0171\0004\0110\0203\0321' test
         contains '\0231\0051\0320\0321\0370\0110\0143\0310' test
