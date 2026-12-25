@@ -3,7 +3,6 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
-unset S1
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
 # time command. Prefix the fraction with 1 so 08 and 09 are not octal.

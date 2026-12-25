@@ -5,7 +5,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from test_frontend import ROOT, TOOL, read, translate
+from native_cli import Blade
+from test_frontend import ROOT, read, translate
 from test_lisp0 import build, check_elf
 
 FILES = [ROOT/'src'/f'{name}.blade' for name in ('opt','x64','elf64','tval','main')]
@@ -24,6 +25,8 @@ def interface(modules):
             if f[0] == 'fn':
                 assert f[1] not in arity, f[1]
                 arity[f[1]] = len(f[2])-1
+            elif f[0] == 'struct':
+                arity[f[1]] = len(f)-3
     forms = set('let var set! put for return when if while body invariant decreases at field ref len'.split())
     forms.update('+ - * / % ^ | & == != >> << < > <= >= and or not'.split())
 
@@ -73,15 +76,15 @@ def pipeline(tmp, vm, boot):
 
 def run(tmp):
     cc = os.environ.get('CC', 'cc')
-    s1 = tmp/'s1'
-    subprocess.run([cc, '-O2', TOOL/'parse.c', TOOL/'format.c', TOOL/'main.c', '-o', s1], check=True)
     probe = [ROOT/'test/boot/inst.blade',ROOT/'test/boot/backend.blade']
-    for mode in ('core','check'):
-        subprocess.run([s1,mode,*FILES,*probe], check=True)
+    Blade(tmp).canonical(FILES + probe)
     modules = [read(p) for p in FILES]
     interface(modules)
     # Main.backend is the verified-MIR entry. Neither a solver nor a mock
     # source verifier is linked in this backend-only executable.
+    tval = modules[-2]
+    cut = next((i for i, f in enumerate(tval[4:], 4) if f[1] == 'FrameInfo'), len(tval))
+    modules[-2] = tval[:cut]
     main = modules[-1]
     modules[-1] = main[:4] + [f for f in main[4:] if f[1] in ('backend','equal-bytes')]
     text = '\n'.join(line for m in modules for line in translate(m))

@@ -7,12 +7,14 @@ cd "$(dirname "$0")/../.."
 cpu=${CPU:-0}
 [[ -x build/blade_rel ]] || bash bootstrap.sh build
 files=(test/blade/dst.blade test/blade/dst_test.blade)
-if [[ -x grammar/tool/s1 ]]; then
-    grammar/tool/s1 check "${files[@]}"
-    grammar/tool/s1 core "${files[@]}"
-fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+build/blade_rel check "${files[@]}"
+build/blade_rel core "${files[@]}"
+for file in "${files[@]}"; do
+    build/blade_rel fmt "$file" >"$scratch/fmt"
+    cmp "$file" "$scratch/fmt"
+done
 for mode in dev release; do
     ./build/blade_rel --mode="$mode" "${files[@]}" -o "build/dst-$mode"
     "build/dst-$mode" >"$scratch/$mode"

@@ -10,15 +10,17 @@ import re
 import shlex
 import subprocess
 import tempfile
+import sys
 
 HERE = Path(__file__).resolve().parent
-TOOL = HERE.parents[1] / 'grammar/tool'
+sys.path.insert(0, str(HERE.parents[1] / 'test'))
+from native_cli import Blade
 REF = HERE.parent / 'ref_c'
 FILES = 'quicksort sha256 byte_scan sexpr_parse btree_ops simd_dot sat_tiny mini_compile'.split()
 
 
 def read(src):
-    # Only called on input already validated by the grammar tool.
+    # Only called on input already validated by the native compiler.
     stack = [[]]
     for tok in re.findall(r'"(?:[^"\\]|\\.)*"|[()]|[^()\s]+', src):
         if tok == '(':
@@ -157,16 +159,14 @@ def compare(path, tmp):
 
 
 def main():
-    subprocess.run(['make', '-C', TOOL, 's1'], check=True)
     files = [HERE / (name + '.blade') for name in FILES]
-    tool = TOOL / 's1'
-    subprocess.run([tool, 'check', *files], check=True)
     lines = audit = 0
     with tempfile.TemporaryDirectory() as d:
+        blade = Blade(d)
+        blade.canonical(files, core=False)
         for path in files:
             data = path.read_bytes()
-            assert subprocess.check_output([tool, 'fmt', path]) == data
-            spec = subprocess.check_output([tool, 'audit', path])
+            spec = blade.run('audit', path)
             assert b'(spec' in spec and b'(body' not in spec
             audit += len(spec.splitlines())
             lines += len(data.splitlines())

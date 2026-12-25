@@ -5,7 +5,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from test_frontend import MODULES, ROOT, TOOL, read, run, translate
+from native_cli import Blade
+from test_frontend import MODULES, ROOT, read, run, translate
 
 MIDDLE = [ROOT / 'src' / (s + '.blade') for s in ('check', 'mir', 'vcgen')]
 
@@ -110,10 +111,9 @@ def bootstrap(tmp, boot, positive, negative):
 
 def verify(tmp):
     flags = [os.environ.get('CC', 'cc'), '-O2', '-std=gnu11', '-Wall', '-Wextra', '-Werror']
-    s1, native = tmp / 's1', tmp / 'middle'
-    subprocess.run([*flags, 'parse.c', 'format.c', 'main.c', '-o', s1], cwd=TOOL, check=True)
-    for mode in ('core', 'check'):
-        subprocess.run([s1, mode, *MIDDLE], check=True)
+    native = tmp / 'middle'
+    blade = Blade(tmp)
+    blade.canonical(MIDDLE)
     translated = ['SLICE(u64); typedef uint16_t v_u16;']
     for path in MODULES + MIDDLE:
         translated.extend(translate(read(path)))
@@ -127,7 +127,7 @@ def verify(tmp):
     for path in MIDDLE:
         data = path.read_bytes()
         assert run(native, 'fmt', data) == data
-        assert run(native, 'audit', data) == run(s1, 'audit', data)
+        assert run(native, 'audit', data) == blade.headers(path)
         nesting = 0
         for line in data.decode().splitlines():
             loc += 1
