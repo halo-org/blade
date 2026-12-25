@@ -44,8 +44,8 @@ for mode in dev release; do
     done
     # Short scans, shift past width, wrapped index and prefix misses.
     # Radix ceiling, missing terminator and below-base table key.
-    # Short or invalid key in a guarded prefix set.
-    for n in {15..25}; do
+    # Guarded prefix misses and a wrapping u32 index.
+    for n in {15..26}; do
         args=()
         for ((i=0;i<n;i++)); do args+=(x); done
         status=0
