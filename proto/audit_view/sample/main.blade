@@ -1,0 +1,58 @@
+(module main
+  (export accept)
+  (import sys parser crypto arena)
+  (axiom tag ffi "Device MAC returns the authentic 32-byte tag of its input")
+
+  (fn authenticate (params (packet (slice u8)) (n u32)) bool
+    (uses (trust tag))
+    (bounds (stack 160) (heap 0) (steps 1024))
+    (spec
+      (requires (<= (len packet) 4096) (== (+ n 40) (len packet)))
+      (ensures (== result (authenticated packet))))
+    (proof
+      (show (< n (len packet)))
+      (show (== (- (len packet) (+ 8 n)) 32)))
+    (body
+      (let signed-length (+ 8 n))
+      (let message (window packet 0 signed-length))
+      (let provided (window packet signed-length 32))
+      (let expected (device-mac message))
+      (return (call crypto.verify expected provided))))
+
+  (fn copy-payload (params (dst (mut-slice u8)) (at-index u64) (packet (slice u8)) (n u32)) bool
+    (uses (write dst))
+    (bounds (stack 32) (heap 0) (steps 65536))
+    (spec
+      (requires (<= (+ at-index n) (len dst)) (<= (+ 8 n) (len packet)) (<= n 4096))
+      (ensures (== (window dst at-index n) (window packet 8 n))))
+    (proof
+      (show (<= n (len packet)))
+      (show (<= n (len dst))))
+    (body
+      (for i 0 n
+        (invariant (== (window dst at-index i) (window packet 8 i)))
+        (body
+          (let input-index (+ i 8))
+          (let output-index (+ i at-index))
+          (put dst output-index (at packet input-index))))
+      (return true)))
+
+  (fn accept (params (p arena.Pool) (scratch (mut-slice u8))) u64
+    (uses (write p) (write scratch))
+    (bounds (stack 256) (heap 0) (steps 660000))
+    (spec
+      (requires (pool-ok p) (<= (len scratch) 4096) (disjoint p scratch))
+      (ensures (or (and (== result 0) (== (old p) p)) (authenticated-copy (old p) p scratch result))))
+    (proof (show (<= (len scratch) 4096)))
+    (body
+      (let count (call sys.receive scratch))
+      (when (== count 0) (body (return 0)))
+      (let wire (window scratch 0 count))
+      (let length (call parser.payload-size wire))
+      (when (== length 0) (body (return 0)))
+      (let valid (call authenticate wire length))
+      (when (not valid) (body (return 0)))
+      (let location (call arena.reserve p length))
+      (when (== location 0) (body (return 0)))
+      (let copied (call copy-payload (field p bytes) location wire length))
+      (return location))))

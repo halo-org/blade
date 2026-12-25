@@ -1,0 +1,70 @@
+(module sys
+  (export receive)
+  (import)
+  (axiom ordering hardware "Device reads observe posted data after acquire")
+  (axiom status mmio "Bit 0 of port 8 signals data ready" (depends ordering))
+  (axiom read syscall "read writes only the returned prefix; errors write nothing")
+
+  (fn poll (params (budget u32)) bool
+    (uses (trust status))
+    (bounds (stack 16) (heap 0) (steps 256))
+    (spec
+      (requires (<= budget 16))
+      (ensures (=> result (> budget 0))))
+    (proof (show (<= (* 8 budget) 128)))
+    (body
+      (for attempt 0 budget
+        (invariant (<= attempt budget))
+        (body
+          (let word (mmio-load 8))
+          (when (!= (& word 1) 0)
+            (body (return true)))))
+      (return false)))
+
+  (fn read-once (params (buf (mut-slice u8)) (count u32)) i64
+    (uses (write buf) (trust read))
+    (bounds (stack 32) (heap 0) (steps 64))
+    (spec
+      (requires (<= count (len buf)) (<= count 4096))
+      (ensures (<= result count) (=> (< result 0) (== buf (old buf)))))
+    (proof (show (<= count 4096)))
+    (body
+      (when (== count 0) (body (return 0)))
+      (let code (linux-read 0 buf count))
+      (when (< code 0) (body (return code)))
+      (return code)))
+
+  (fn finish-read (params (code i64) (capacity u32)) u32
+    (bounds (stack 16) (heap 0) (steps 32))
+    (spec
+      (requires (<= capacity 4096))
+      (ensures (<= result capacity)
+               (=> (or (<= code 0) (> code capacity)) (== result 0))
+               (=> (and (> code 0) (<= code capacity)) (== result code))))
+    (proof
+      (show (<= capacity 0xffffffff))
+      (show (=> (and (>= code 0) (<= code capacity)) (<= code 4096))))
+    (body
+      (when (< code 0) (body (return 0)))
+      (when (> code capacity) (body (return 0)))
+      (return code)))
+
+  (fn receive (params (buf (mut-slice u8))) u32
+    (uses (write buf))
+    (bounds (stack 64) (heap 0) (steps 640))
+    (spec
+      (requires (<= (len buf) 4096))
+      (ensures (<= result (len buf)) (unchanged-from (old buf) buf result)))
+    (proof (show (<= (len buf) 4096)))
+    (body
+      (let capacity (len buf))
+      (when (== capacity 0) (body (return 0)))
+      (let ready (call poll 16))
+      (when (not ready) (body (return 0)))
+      (for retry 0 4
+        (invariant (<= retry 4))
+        (body
+          (let code (call read-once buf capacity))
+          (when (!= code -4)
+            (body (return (call finish-read code capacity))))))
+      (return 0))))
