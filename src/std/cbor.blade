@@ -1,0 +1,348 @@
+(module Cbor
+  (export CborState CborEvent CborStatus cbor-next cbor-write cbor-complete cbor-valid)
+  (import Utf8)
+
+  (meta profile
+    "RFC 8949 section 4.2.1, core deterministic subset. One item, at most 1048576 bytes and 32 nested containers. Major 0 is unsigned, 1 means -1-arg, 2 bytes, 3 UTF-8, 4 array, 5 map. Major 7 permits only false (20), true (21) and null (22). Map counts are pairs. Other counts are bytes or elements.")
+
+  (const MaxBytes u64 1048576)
+
+  (enum CborStatus u8
+    (More 0)
+    (Item 1)
+    (Done 2)
+    (Space 3)
+    (Bad 4))
+
+  (struct CborEvent (layout 32 8)
+    (major u64 0)
+    (arg u64 8)
+    (payload u64 16)
+    (status CborStatus 24))
+
+  (struct Frame (layout 40 8)
+    (start u64 0)
+    (left u64 8)
+    (key u64 16)
+    (end u64 24)
+    (map bool 32))
+
+  (meta cursor
+    "Use a zeroed state per message and direction. Supply a growing buffer and preserve its prefix through pos across calls. Do not edit the state. Bad is sticky. Discard the message on Bad, including any tentative output.")
+
+  (struct CborState (layout 1304 8)
+    (inv (<= self.pos 1048576) (<= self.depth 32))
+    (pos u64 0)
+    (depth u64 8)
+    (bad bool 16)
+    (frames (array Frame 32) 24))
+
+  (fn cbor-complete (params (s (ref CborState))) bool
+    (uses (read s))
+    (bounds (stack 16) (steps 12))
+    (spec
+      (ensures (== result (and (not s.bad) (and (> s.pos 0) (== s.depth 0))))))
+
+    (body
+      (return (and (not s.bad) (and (> s.pos 0) (== s.depth 0))))))
+
+  (fn reject (params (s (ref CborState))) CborStatus
+    (uses (write s))
+    (bounds (stack 24) (steps 6))
+
+    (body
+      (set! s.bad true)
+      (return CborStatus.Bad)))
+
+  (fn info (params (arg u64)) u64
+    (bounds (stack 24) (steps 31))
+
+    (body
+      (when (< arg 24)
+        (body
+          (return arg)))
+      (when (<= arg 255)
+        (body
+          (return 24)))
+      (when (<= arg 65535)
+        (body
+          (return 25)))
+      (when (<= arg 0xffffffff)
+        (body
+          (return 26)))
+      (return 27)))
+
+  (fn extra (params (ai u64)) u64
+    (bounds (stack 24) (steps 15))
+
+    (body
+      (when (< ai 24)
+        (body
+          (return 0)))
+      (return (<< (u64 1) (- ai 24)))))
+
+  (fn text (params (data (slice u8))) bool
+    (uses (read data))
+    (bounds (stack 304) (steps 12021923863))
+
+    (body
+      (var pos u64 0)
+      (for i 0 1048576
+        (invariant (<= i pos) (<= pos (len data)))
+        (body
+          (when (== pos (len data))
+            (body
+              (return true)))
+          (let width (field (decode-scalar data pos) width))
+          (when (== width 0)
+            (body
+              (return false)))
+          (set! pos (+ pos width))))
+
+      (return (== pos (len data)))))
+
+  (meta order
+    "Compare entire encoded keys after the last descendant closes. No complete item is a proper prefix of another. Equal encodings are duplicate keys.")
+
+  (fn ordered (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 40) (steps 36700168))
+
+    (body
+      (for i 0 1048576
+        (body
+          (when (or (== i (len a)) (== i (len b)))
+            (body
+              (return false)))
+          (when (!= (at a i) (at b i))
+            (body
+              (return (< (at a i) (at b i)))))))
+
+      (return false)))
+
+  (fn commit
+    (params
+      (s (ref CborState))
+      (wire (slice u8))
+      (major u64)
+      (arg u64)
+      (body-pos u64)
+      (end u64)) CborStatus
+    (uses (write s) (read wire))
+    (bounds (stack 472) (steps 13196332234))
+
+    (body
+      (when (or (== major 6) (and (== major 7) (or (< arg 20) (> arg 22))))
+        (body
+          (return (reject s))))
+      (when (and (== major 3) (not (text (window wire body-pos arg))))
+        (body
+          (return (reject s))))
+      (var start u64 s.pos)
+      (assert (<= end 1048576))
+      (set! s.pos end)
+      (when (or (== major 4) (== major 5))
+        (body
+          (when (or (>= s.depth 32) (> arg MaxBytes))
+            (body
+              (return (reject s))))
+          (let map (== major 5))
+          (let count (select map (* 2 arg) arg))
+          (when (> count (- MaxBytes end))
+            (body
+              (return (reject s))))
+          (when (> count 0)
+            (body
+              (put s.frames s.depth (Frame start count 0 0 map))
+              (assert (< s.depth 32))
+              (set! s.depth (+ s.depth 1))
+              (return CborStatus.Item)))))
+      (for i 0 32
+        (body
+          (when (== s.depth 0)
+            (body
+              (return CborStatus.Item)))
+          (let top (- s.depth 1))
+          (let f (ref (at s.frames top)))
+          (when (and f.map (== (% f.left 2) 0))
+            (body
+              (when
+                (and
+                  (!= f.end 0)
+                  (not
+                    (ordered
+                      (window wire f.key (- f.end f.key))
+                      (window wire start (- end start)))))
+                (body
+                  (return (reject s))))
+              (set! f.key start)
+              (set! f.end end)))
+          (set! f.left (- f.left 1))
+          (when (!= f.left 0)
+            (body
+              (return CborStatus.Item)))
+          (set! start f.start)
+          (assert (< top 32))
+          (set! s.depth top)))
+
+      (return CborStatus.Item)))
+
+  (fn incomplete (params (s (ref CborState)) (last bool)) CborEvent
+    (uses (write s))
+    (bounds (stack 112) (steps 23))
+
+    (body
+      (when last
+        (body
+          (return (CborEvent 0 0 0 (reject s)))))
+      (return (CborEvent 0 0 0 CborStatus.More))))
+
+  (meta reading
+    "Read one preorder token. Item advances pos past a scalar, a whole string or a container head. String data spans arg bytes at payload. More leaves the cursor unchanged. Only Item carries token data. Continue through Done with last true to exclude truncation and trailing bytes.")
+
+  (fn cbor-next (params (s (ref CborState)) (src (slice u8)) (last bool)) CborEvent
+    (uses (write s) (read src))
+    (bounds (stack 944) (steps 13196332755))
+    (spec
+      (requires (cbor-cursor s src))
+      (ensures
+        (implies
+          (== result.status CborStatus.Item)
+          (and (> s.pos (old s.pos)) (<= s.pos (len src))))
+        (implies
+          (== result.status CborStatus.Done)
+          (and last (cbor-profile-item src 32)))
+        (implies (== result.status CborStatus.More) (unchanged s))))
+
+    (body
+      (when (or s.bad (or (> (len src) MaxBytes) (> s.pos (len src))))
+        (body
+          (return (CborEvent 0 0 0 (reject s)))))
+      (when (cbor-complete s)
+        (body
+          (when (!= s.pos (len src))
+            (body
+              (return (CborEvent 0 0 0 (reject s)))))
+          (return (CborEvent 0 0 0 (select last CborStatus.Done CborStatus.More)))))
+      (when (== s.pos (len src))
+        (body
+          (return (incomplete s last))))
+      (let header (u64 (at src s.pos)))
+      (let major (>> header 5))
+      (let ai (& header 31))
+      (when (> ai 27)
+        (body
+          (return (CborEvent 0 0 0 (reject s)))))
+      (let n (extra ai))
+      (let begin (+ s.pos 1))
+      (let body-pos (+ begin n))
+      (when (> body-pos (len src))
+        (body
+          (return (incomplete s last))))
+      (var arg u64 ai)
+      (when (!= n 0)
+        (body
+          (set! arg 0)
+          (for j 0 8
+            (body
+              (when (< j n)
+                (body
+                  (set! arg (| (<< arg 8) (at src (+ begin j))))))))
+
+          (when (!= ai (info arg))
+            (body
+              (return (CborEvent 0 0 0 (reject s)))))))
+      (var end u64 body-pos)
+      (when (or (== major 2) (== major 3))
+        (body
+          (when (> arg (- MaxBytes end))
+            (body
+              (return (CborEvent 0 0 0 (reject s)))))
+          (set! end (+ end arg))
+          (when (> end (len src))
+            (body
+              (return (incomplete s last))))))
+      (let status (commit s src major arg body-pos end))
+      (return (CborEvent major arg body-pos status))))
+
+  (fn copy (params (dst (mut-slice u8)) (data (slice u8))) unit
+    (uses (write dst) (read data))
+    (bounds (stack 40) (steps 19922952))
+
+    (body
+      (for i 0 1048576
+        (body
+          (when (== i (len data))
+            (body
+              (return unit)))
+          (put dst i (at data i))))
+
+      (return unit)))
+
+  (meta writing
+    "Write preorder tokens with the same major and argument as cbor-next. Supply exactly arg bytes for strings and no data otherwise. Space leaves state and output unchanged. Retry that token with a larger buffer. The message is ready only when cbor-complete succeeds.")
+
+  (fn cbor-write
+    (params
+      (s (ref CborState))
+      (dst (mut-slice u8))
+      (major u64)
+      (arg u64)
+      (data (slice u8))) CborStatus
+    (uses (write s dst) (read data))
+    (bounds (stack 608) (steps 13216255556))
+    (spec
+      (requires (cbor-cursor s dst) (disjoint dst data))
+      (ensures
+        (implies
+          (== result CborStatus.Item)
+          (and
+            (and (> s.pos (old s.pos)) (<= s.pos (len dst)))
+            (preferred-encoding dst (old s.pos) major arg data)))
+        (implies (== result CborStatus.Space) (unchanged s dst))
+        (implies (== result CborStatus.Bad) s.bad)))
+
+    (body
+      (when (or s.bad (or (cbor-complete s) (or (> major 7) (> s.pos (len dst)))))
+        (body
+          (return (reject s))))
+      (let count (select (or (== major 2) (== major 3)) arg (u64 0)))
+      (when (or (!= count (len data)) (> count MaxBytes))
+        (body
+          (return (reject s))))
+      (let ai (info arg))
+      (let n (extra ai))
+      (let body-pos (+ (+ s.pos 1) n))
+      (let end (+ body-pos count))
+      (when (> end MaxBytes)
+        (body
+          (return (reject s))))
+      (when (> end (len dst))
+        (body
+          (return CborStatus.Space)))
+      (put dst s.pos (u8 (| (<< major 5) ai)))
+      (for j 0 8
+        (body
+          (when (< j n)
+            (body
+              (put dst (- body-pos (+ j 1)) (u8 (>> arg (* j 8))))))))
+
+      (call copy (window dst body-pos count) data)
+      (return (commit s dst major arg body-pos end))))
+
+  (fn cbor-valid (params (src (slice u8))) bool
+    (uses (read src))
+    (bounds (stack 2376) (steps 13837371033259763))
+    (spec
+      (ensures (== result (and (<= (len src) 1048576) (cbor-profile-item src 32)))))
+
+    (body
+      (var s CborState)
+      (for i 0 1048577
+        (body
+          (let next (cbor-next (ref s) src true))
+          (when (!= next.status CborStatus.Item)
+            (body
+              (return (== next.status CborStatus.Done))))))
+
+      (return false))))
