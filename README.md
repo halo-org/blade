@@ -80,8 +80,10 @@ of memory. The drivers use Linux `/proc` and can pin benchmarks with `taskset`.
   checksum and times five runs after a warmup. Add `--compare-c` to compare
   with the independent GCC `-O3` baseline.
 - `scoreboard.sh` starts from the seeds in a private directory. It compares
-  every timed self-compile with the corresponding compiler. Add `--native`
-  to include the eight workloads.
+  every timed self-compile with the corresponding compiler. Add `--cache`
+  to measure a warm Release rebuild on a private source copy. Each timed
+  rebuild must hit every module in the cache. Add `--native` to include the
+  eight workloads.
 
 Optional host tests use external tools. Run `python3 test/run_all.py --quick --json`
 for the host suite or `make -C test/wasm32_native bench` for the WebAssembly
