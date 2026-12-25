@@ -1,0 +1,32 @@
+#!/bin/sh
+# Exercise the public audit API on two small compiler outputs. Invalid inputs
+# exist only as in-memory test data and are never written or executed.
+. "${0%/*}/unit_common.sh"
+cat >"$d/fixture" <<'BLADE'
+(module Pair
+  (export main)
+  (import)
+
+  (fn leaf (params) u64
+    (bounds (stack 16) (steps 8))
+
+    (body
+      (return 1)))
+
+  (fn main (params) u64
+    (bounds (stack 32) (steps 32))
+
+    (body
+      (return (leaf)))))
+BLADE
+checks=0
+for mode in dev release; do
+    "$blade" --mode="$mode" "$d/fixture" -o "$d/image"
+    "$blade" --mode="$mode" src/lex.blade src/parse.blade src/check.blade src/mir.blade \
+        src/opt.blade src/x64.blade src/elf64.blade src/tval.blade \
+        test/blade/support.blade test/blade/tval_unit_controls.blade -o "$d/units"
+    n=$("$d/units" <"$d/image") || fail "$mode audit-native unit failed: $?"
+    [ "$n" = 13 ] || fail "$mode: expected 13 audit-native checks, got $n"
+    checks=$((checks+n))
+done
+printf 'tval_unit_checks=%s\n' "$checks"
