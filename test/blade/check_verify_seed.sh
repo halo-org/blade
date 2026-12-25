@@ -132,6 +132,23 @@ chmod +x "$d/limits"
 : >"$d/empty"
 trace branch_limits "$d/limits" "$d/empty" "$d/empty" 520 10
 
+# Every branch must skip a three-byte INC or the guest exits nonzero.
+# INC/DEC preserve carry, a zero shift preserves ZF, SHR by one defines
+# overflow, and signed JGE must compare SF with OF after ADD overflows.
+"$bin/asm0" >"$d/flags" <<'EOF'
+mov rdi,0 mov rax,0 sub rax,1 inc rax
+db 0x72 db 3 inc rdi
+shl rax,0 db 0x74 db 3 inc rdi
+dec rax db 0x72 db 3 inc rdi
+mov rax,0x8000000000000000 shr rax,1
+db 0x70 db 3 inc rdi
+mov rax,0x7fffffffffffffff add rax,1
+db 0x7d db 3 inc rdi
+mov rax,60 syscall
+EOF
+chmod +x "$d/flags"
+trace defined_flags "$d/flags" "$d/empty" "$d/empty" 0 17
+
 # Replay the digit loop through its final byte without a delimiter. Compare
 # its payload independently, including both limits and a mixed-case literal.
 printf '%s' 'db 000000000001 dd 0xaBcDeF01 dq 18446744073709551615 dq -0x8000000000000000 mov r15,0xABCdEFFF11112222' >"$d/numbers"
@@ -151,6 +168,7 @@ printf '%s\n' 'asm_numeric_rejections=8'
 # Never execute the altered images. Only the guest instruction changes.
 # A zero counter alone cannot distinguish real flag tracking from a model
 # that assigns arbitrary bits to unknown flags.
+undefined_flag_controls=0
 undefined_read() {
     rc=0
     cat "$bin/hex0" >"$d/adjusted"
@@ -159,10 +177,20 @@ undefined_read() {
     "$d/sim" "$d/adjusted" seed/hex0.hex >"$d/out" 2>"$d/err" || rc=$?
     [ "$rc" = 65 ]; [ ! -s "$d/out" ]
     grep -qx 'undefined=1' "$d/err"
+    grep -qx "pc=$((0x400000 + $1 + $3))" "$d/err"
+    undefined_flag_controls=$((undefined_flag_controls + 1))
 }
-undefined_read 0x78 7400         # JZ at entry
-undefined_read 0x78 ffc07200     # INC preserves unknown CF
-undefined_read 0x78 1401         # ADC consumes CF
-undefined_read 0x78 48f7e37400   # MUL leaves ZF undefined
-undefined_read 0xb5 70           # SHL by 4 leaves OF undefined
-echo 'undefined_flag_controls=5'
+# Patch position, bytes, offset of the first invalid flag read.
+undefined_read 0x78 7400 0             # JZ at entry
+undefined_read 0x78 ffc07200 2         # INC preserves unknown CF
+undefined_read 0x78 1401 0             # ADC consumes CF
+undefined_read 0x78 48f7e37400 3       # MUL leaves ZF undefined
+undefined_read 0xb5 70 0               # SHL by 4 leaves OF undefined
+undefined_read 0x78 ffc87300 2         # DEC preserves unknown CF
+undefined_read 0x78 48c1e0007400 4     # SHL by zero preserves unknown ZF
+undefined_read 0x78 c0e0087300 3       # SHL byte by 8 leaves CF undefined
+undefined_read 0x78 48c1e0027c00 4     # JL needs OF as well as SF
+undefined_read 0x78 48f7e37700 3       # JA needs ZF as well as CF
+undefined_read 0x78 48f7e37800 3       # JS needs SF after MUL
+undefined_read 0x78 31c04889e60f057400 7  # SYSCALL clobbers known flags
+printf 'undefined_flag_controls=%d\n' "$undefined_flag_controls"
