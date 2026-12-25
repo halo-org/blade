@@ -82,6 +82,8 @@ if [ "$full" -eq 1 ]; then
         esac
     done
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
+    run 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
+        blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths' ./test/blade/check_blake2s.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
     run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
