@@ -30,6 +30,9 @@ def write_exe(path, image):
 
 def annotated(source):
     image, labels, targets = bytearray(), {}, []
+    instructions = {}
+    indirect = {'call r8': '41ffd0', 'call r9': '41ffd1', 'call r11': '41ffd3',
+                'call r13': '41ffd5', 'jmp r10': '41ffe2'}
     for line in source.decode('ascii').splitlines():
         digits, _, comment = line.partition('#')
         if not digits.strip():
@@ -42,16 +45,35 @@ def annotated(source):
             assert name not in labels
             labels[name] = len(image)
         image.extend(op)
-        if words[0].startswith('j') or words[0] == 'call':
+        text = ' '.join(words)
+        instructions[text] = op
+        if text in indirect:
+            assert op.hex() == indirect[text], line
+        elif words[0].startswith('j') or words[0] == 'call':
             rel = op[-1:] if len(op) == 2 else op[-4:]
             targets.append((words[1], len(image), rel))
         elif '[rip+' in comment:
             targets.append((words[-1][5:-1], len(image), op[-4:]))
         elif words[0].startswith('"'):
             name = words[0].strip('"').encode()
-            assert op == bytes([len(name)]) + name + bytes([int(words[1], 0)])
+            assert name.isalpha() and name.islower() and 1 <= len(name) <= 7
+            first = (name[0] - ord('a') + 1) * 8 + len(name)
+            assert op == bytes([first]) + name[1:] + bytes([int(words[1], 0)])
     for name, pc, rel in targets:
         assert labels[name] == pc + int.from_bytes(rel, 'little', signed=True), name
+    # Check every indirect branch above and the five entry points it uses.
+    assert indirect.keys() <= instructions.keys()
+    for reg, opcode, name in [('r13d', '41bd', 'peek'), ('r9d', '41b9', 'reg'),
+                              ('r10d', '41ba', 'fail'), ('ebx', 'bb', 'verbs')]:
+        target = pack('<I', 0x400000 + labels[name])
+        assert instructions[f'mov {reg}, BASE+{name}-start'] == bytes.fromhex(opcode) + target
+    for reg, base, opcode, name, anchor in [('r8d', 'r13', '458d45', 'token', 'peek'),
+                                            ('r11d', 'r9', '458d59', 'number', 'reg')]:
+        delta = labels[name] - labels[anchor]
+        assert instructions[f'lea {reg}, [{base}{delta:+}]'] == bytes.fromhex(opcode) + pack('b', delta)
+    suffix = pack('<I', 0x400000 + labels['registers'])
+    assert instructions['cmp ax, [rcx*2+BASE+registers-start]'] == bytes.fromhex('663b044d') + suffix
+    assert image[labels['registers']:labels['verbs']] == b'axcxdxbxspbpsidi8\0009\000101112131415'
     return bytes(image)
 
 
@@ -67,7 +89,7 @@ def build(directory):
     print(f'asm0_source_lines={len(source.splitlines())}')
     verbs = source.decode().split(' verbs:')[1]
     names = re.findall(r'"(\w+)"\s+0x', verbs)
-    assert len(names) == len(set(names))
+    assert len(names) == len(set(names)) == 42
     print(f'ops_supported_count={len(set(names) - {"db", "dd", "dq"})}')
     return write_exe(directory / 'asm0', image)
 
@@ -129,7 +151,8 @@ def encodings(asm):
 
 def boundaries(asm):
     for source in [b'', b'#', b'mov rax', b'mov r16,rax', b'push ra', b'push rax0',
-                   b'test rax,2147483648', b'test rax,-2147483649', b'test rbx',
+                   b'push r8z', b'push R8', b'push r08', b'Mov rax,1', b'ret0', b'syscalL',
+                   b'db -1', b'dd -1', b'test rax,2147483648', b'test rax,-2147483649', b'test rbx',
                    b'inc r16', b'dec', b'neg 1', b'not [rsp]', b'jo missing', b'js', b'jns',
                    b'imul rax', b'imul rdx,4', b'idiv', b'sar rax,64', b'sar rcx,-1',
                    b'mul', b'mov rax,1x', b'add rax,2147483648', b'and rax,-2147483649',
@@ -140,6 +163,9 @@ def boundaries(asm):
                    b'ret\0ret', b'ret' + b' ' * (2**20 - 2)]:
         assert run(asm, source, 1) == b'', source[:80]
     assert run(asm, b'ret' + b' ' * (2**20 - 3)) == elf(b'\xc3')
+    # Dense output and a final speculatively stored qword at the input limit.
+    count = (2**20 - 6) // 5
+    assert run(asm, b'dq-1 ' * count + b'db 123') == elf(b'\xff' * (8 * count) + b'{')
     names = b''.join(f':l{i} '.encode() for i in range(65536)) + b'ret'
     assert run(asm, names) == elf(b'\xc3')
     assert run(asm, names + b' :many', 1) == b''
