@@ -1,6 +1,6 @@
 (module Direct
   (export build-core)
-  (import Arena Lex Parse X64 Elf64 Mir Vcgen Solver Kernel)
+  (import Arena Lex Parse X64 Elf64 Mir Vcgen Kernel Cache)
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
   (meta checks
@@ -12,7 +12,7 @@
   (struct Fixup (layout 16 8)
     (atpc u64 0)
     (dest u64 8))
-  (struct Driver (layout 288 8)
+  (struct Driver (layout 304 8)
     (source (mut-slice u8) 0)
     (nodes (mut-slice Node) 16)
     (module-id (mut-slice u32) 32)
@@ -35,7 +35,8 @@
     (proof-code (mut-slice Inst) 224)
     (goals (mut-slice VC) 240)
     (cert (mut-slice u64) 256)
-    (scratch (mut-slice u64) 272))
+    (scratch (mut-slice u64) 272)
+    (memo (mut-slice CacheEntry) 288))
   (fn kind (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 32) (heap 0) (steps 64))
@@ -448,7 +449,7 @@
     "Core projects field extents, frame limits, literal arithmetic and guarded element accesses to short SSA blocks. Verification covers these obligations only.")
   (fn discharge (params (c (ref Driver)) (id u64) (end u64) (expected u64)) unit
     (uses linux (write c))
-    (bounds (stack 1240) (heap 0) (steps 281474976710656))
+    (bounds (stack 1464) (heap 0) (steps 281474976710656))
     (body
       (let code (window (field c proof-code) 0 end))
       (let goals (field c goals))
@@ -460,7 +461,8 @@
         (body
           (let cert (field c cert))
           (let scratch (field c scratch))
-          (let n (solve code goals (u32 i) cert scratch))
+          (let n
+            (cache-search (field c memo) (owner c id) code goals (u32 i) cert scratch))
           (when (or (== n 0) (> n (len cert)))
             (body
               (call die c id 6)))
@@ -470,7 +472,7 @@
       (return unit)))
   (fn prove-arithmetic (params (c (ref Driver)) (id u64) (op u8) (x u64) (y u64)) unit
     (uses linux (write c))
-    (bounds (stack 1368) (heap 0) (steps 562949953421312))
+    (bounds (stack 1592) (heap 0) (steps 562949953421312))
     (body
       (let code (field c proof-code))
       (put code 1 (Inst 23 0 0 0 0))
@@ -493,7 +495,7 @@
     "Erase element payload to u8 for the logical index VC. Assume unsigned index < length only after decoding the fall-through of cmp rcx,rdx; jae trap.")
   (fn indexed (params (c (ref Driver)) (id u64) (item u64) (writing bool)) unit
     (uses linux (write c))
-    (bounds (stack 1464) (heap 0) (steps 562949953421312))
+    (bounds (stack 1688) (heap 0) (steps 562949953421312))
     (body
       (let o (field c out))
       (let pos (field o used))
@@ -1667,7 +1669,7 @@
       (return (not (field o error)))))
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 165880) (heap 16105472) (steps 1222727298831108753))
+    (bounds (stack 166064) (heap 49668096) (steps 1222727298831117258))
     (spec
       (requires (<= n 64) (== (field o used) 0))
       (ensures
@@ -1675,6 +1677,10 @@
           (!= result 0)
           (and (not (field o error)) (<= (field o used) (len (field o data)))))))
     (body
+      (let cache (equal (argv 2) "--cache"))
+      (when (and cache (== n 3))
+        (body
+          (return 1)))
       (var state Driver)
       (let c (ref state))
       (set! (field c release) release)
@@ -1736,13 +1742,49 @@
       (when (== (len (field c scratch)) 0)
         (body
           (return 9)))
-      (for i 2 n
+      (var first u64 2)
+      (when cache
+        (body
+          (set! first 3)
+          (let rows (view-as CacheEntry (mmap 8192)))
+          (when (< (len rows) (- n first))
+            (body
+              (return 9)))
+          (set! (field c memo) (window rows 0 (- n first)))))
+      (for i first n
         (invariant (<= i n))
         (body
+          (let root (field c count))
+          (let start (field c size))
           (when (not (file c (argv i) tokens))
             (body
-              (return 3)))))
+              (return 3)))
+          (when cache
+            (body
+              (let row (ref (at (field c memo) (- i first))))
+              (set! (field row root) root)
+              (set! (field row path) (argv i))
+              (set!
+                (field row src)
+                (window (field c source) start (- (field c size) start)))))))
+      (when cache
+        (body
+          (when
+            (not
+              (cache-prepare
+                (field c memo)
+                (field c nodes)
+                (field c symbol)
+                (field c source) release
+                (mmap 33554432)))
+            (body
+              (return 8)))))
       (when (not (assemble c))
         (body
           (return 4)))
+      (when cache
+        (body
+          (when (not (cache-finish (field c memo)))
+            (body
+              (return 8)))))
       (return 0))))
