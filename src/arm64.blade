@@ -218,7 +218,7 @@
   (meta registers
     "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Locals used most often get x19..28, saved at entry. Leaves prefer x8..11, x14, x16 and x17. Other locals use SP-relative slots.")
 
-  (struct AState (layout 280 8)
+  (struct AState (layout 304 8)
     (ir (slice u8) 0)
     (out (ref Buffer) 16)
     (cur u64 24)
@@ -245,7 +245,10 @@
     (leaf bool 240)
     (epilogues (mut-slice u64) 248)
     (exit-pc u64 264)
-    (base-reg u64 272))
+    (base-reg u64 272)
+    (table u64 280)
+    (quads u64 288)
+    (loads u64 296))
 
   (fn pick-byte (params (a (ref AState))) u64
     (uses (write a))
@@ -1216,44 +1219,63 @@
           (call put-word a 0xd65f03c0)))
       (return unit)))
 
-  (meta tables
-    "Store two table words at a time. The positive signed STP displacement covers 64 words. Advance a temporary base by 256 bytes on each boundary and use STR for an unpaired tail.")
-
   (fn store-table (params (a (ref AState)) (words u64)) unit
     (uses (write a))
-    (bounds (stack 232) (steps 1073741824))
+    (bounds (stack 240) (steps 1073741824))
 
     (body
-      (var base u64 15)
-      (for i 0 words
+      (let n (/ words 4))
+      (set! (field a quads) n)
+      (set! (field a table) (field a cur))
+      (set! (field a loads) (field (field a out) used))
+      (for i 0 n
+        (body
+          (call put-word a 0)
+          (call put-word a (+ 0x3d8001e0 (<< i 10)))))
+
+      (set! (field a cur) (+ (field a cur) (* n 16)))
+      (for i (* n 4) words
         (body
           (var x u64 0)
           (for j 0 4
             (body
               (set! x (| x (<< (pick-byte a) (* 8 j))))))
 
-          (call load-imm a (+ 12 (% i 2)) x)
-          (if (== (% i 2) 0)
-            (body
-              (when (== (+ i 1) words)
-                (body
-                  (call put-word a (+ 0xb90001ec (<< i 10))))))
-            (body
-              (let index (% (- i 1) 64))
-              (when (and (== index 0) (> i 1))
-                (body
-                  (call put-word a (+ 0x9104000e (<< base 5)))
-                  (set! base 14)))
-              (call put-word a (+ (+ 0x2900340c (<< base 5)) (<< index 15)))))))
+          (call load-imm a 12 x)
+          (call put-word a (+ 0xb90001ec (<< i 10)))))
 
       (return unit)))
+
+  (meta literals
+    "Copy whole 16-byte groups from a trailing literal pool with PC-relative LDR Q and STR Q. Emit remaining words as scalars. Check the signed 19-bit displacement after final code layout.")
+
+  (fn append-literals (params (a (ref AState))) bool
+    (uses (write a))
+    (bounds (stack 160) (steps 1073741824))
+
+    (body
+      (let o (field a out))
+      (set! (field a cur) (field a table))
+      (for i 0 (field a quads)
+        (body
+          (let pc (+ (field a loads) (* i 8)))
+          (let distance (delta (field o used) pc))
+          (when (>= distance 262144)
+            (body
+              (return false)))
+          (call patch o pc (+ 0x9c000000 (<< distance 5)) 4)
+          (for j 0 16
+            (body
+              (call byte o (pick-byte a))))))
+
+      (return (not (field a failed)))))
 
   (meta sections
     "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. Signatures pack a parameter count and an optional u32 result. Recreate the immutable word table at linear offset zero before entering run.")
 
   (fn linear-header (params (a (ref AState))) bool
     (uses (write a))
-    (bounds (stack 352) (steps 1099511627776))
+    (bounds (stack 360) (steps 1099511627776))
 
     (body
       (set! (field a cur) 8)
@@ -1327,7 +1349,7 @@
 
   (fn a64-linear (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 102640) (heap 2105344) (steps 576460752303423488))
+    (bounds (stack 102664) (heap 2105344) (steps 576460752303423488))
 
     (body
       (var tmp Buffer)
@@ -1380,13 +1402,16 @@
 
           (call memory-leaves a)))
 
+      (when (not (append-literals a))
+        (body
+          (return false)))
       (call patch o 96 (field o used) 8)
       (call patch o 104 (field o used) 8)
       (return (not (field o error)))))
 
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 103040) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 103064) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
