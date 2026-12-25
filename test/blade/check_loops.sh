@@ -22,6 +22,7 @@ for mode in dev release; do
         bench/blade/lib/splat8.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [ "$mode" = release ]; then
+        contains '\0110\0215\0004\0200' leaf
         contains '\0100\0204\0306' leaf
         contains '\0231\0051\0320\0321\0370\0110\0143\0310' test
         contains '\0304\0301\0100\0130\0377' test
@@ -44,7 +45,8 @@ for mode in dev release; do
         'field lower 3 4 5 6 7 8 9 10 11 12' \
         'field wide 3 4 5 6 7 8 9 10 11 12 13' \
         'field upper 3 4 5 6 7 8 9 10 11 12 13 14' \
-        'lazy divisor 3 4 5 6 7 8 9 10 11 12 13 14 15'; do
+        'lazy divisor 3 4 5 6 7 8 9 10 11 12 13 14 15' \
+        'scale upper 3 4 5 6 7 8 9 10 11 12 13 14 15 16'; do
         status=0
         "$d/test" $args || status=$?
         if [ "$status" -ne 255 ]; then
