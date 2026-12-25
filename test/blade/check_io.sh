@@ -25,13 +25,17 @@ while [ "$n" -le 100 ]; do
 done >"$d/fizzbuzz"
 
 outputs=0 controls=0
-for mode in --mode=dev build --mode=release; do
+for mode in --mode=dev build --mode=trace --mode=release; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     for source in "$test" "$example"; do
         "$cc" "$mode" --nonfunc "$lib" "$source" -o "$d/program"
-        # Dev and audited Release must verify. Raw Release also runs for output parity.
-        if [ "$mode" != --mode=release ]; then "$bin/blade_rel" verify "$d/program"; fi
+        # Both fixed points check Dev, audited Release and Trace. Raw Release
+        # also runs the canary and round-trip tests for execution parity.
+        if [ "$mode" != --mode=release ]; then
+            "$bin/blade1" verify "$d/program"
+            "$bin/blade_rel" verify "$d/program"
+        fi
         "$d/program" >"$d/actual"
         if [ "$source" = "$test" ]; then
             cmp "$d/numbers" "$d/actual"
