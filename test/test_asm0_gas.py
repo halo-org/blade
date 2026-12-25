@@ -5,7 +5,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from test_asm0 import ASM, build
+from test_asm0 import ASM, build, elf, run
 
 
 def assemble(directory, source):
@@ -35,10 +35,40 @@ def seed_annotations():
             yield instruction
 
 
+def instructions():
+    regs = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
+    yield 'cqo'
+    for dst in regs:
+        for op in ('inc', 'dec', 'neg', 'not', 'idiv'):
+            yield f'{op} {dst}'
+        for count in range(64):
+            yield f'sar {dst}, {count}'
+        for immediate in (-2**31, -129, -1, 0, 1, 127, 128, 2**31 - 1):
+            yield f'test {dst}, {immediate}'
+        for src in regs:
+            yield f'imul {dst}, {src}'
+            yield f'test {dst}, {src}'
+            for disp in (-2**31, -129, -128, 1, 127, 128, 2**31 - 1):
+                yield f'test {dst}, [{src}{disp:+}]'
+                yield f'test [{src}{disp:+}], {dst}'
+
+
+def differential(asm):
+    directory = asm.parent
+    assert assemble(directory, '\n'.join(seed_annotations())) == asm.read_bytes()
+    batch = list(instructions())
+    text = '\n'.join(batch)
+    assert run(asm, text.encode()) == elf(assemble(directory, text))
+    # Force near branches in both directions; asm0 always emits rel32.
+    for op in ('jo', 'js', 'jns'):
+        source = f':back {op} forward "' + 'x' * 128 + f'" :forward {op} back'
+        reference = f'back: {op} forward\n.fill 128, 1, 120\nforward: {op} back'
+        assert run(asm, source.encode()) == elf(assemble(directory, reference)), op
+    print(f'GNU as: exact seed match and {len(batch) + 6} instruction encodings')
+
+
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('Run without -O to enable assertions')
     with TemporaryDirectory() as tmp:
-        asm = build(Path(tmp))
-        assert assemble(asm.parent, '\n'.join(seed_annotations())) == asm.read_bytes()
-        print('GNU as: exact seed match')
+        differential(build(Path(tmp)))
