@@ -1,0 +1,306 @@
+(module StreamTest
+  (export main)
+  (import AeadStream ChaCha20 Ct)
+
+  (const Master (slice u8) "0123456789abcdef0123456789abcdef")
+
+  (const Salt (slice u8) "abcdefghijklmnopqrstuvwxyz012345")
+
+  (const Other (slice u8) "ABCDEFGHIJKLMNOPQRSTUVWXYZ987654")
+
+  (const HighSalt (slice u8) "high-0123456789abcdef0123456789a")
+
+  (const EmptySalt (slice u8) "none-0123456789abcdef0123456789a")
+
+  (meta answers
+    "Independent vectors generated with Node crypto.hkdfSync using SHA-256 and createCipheriv using chacha20-poly1305. The first eight bytes of each frame are AAD. The 40-byte HKDF result splits at byte 32, with the remaining bytes prefixed to the control word for the nonce.")
+
+  (fn hex (params (bytes (slice u8)) (expected (slice u8))) unit
+    (uses (read bytes expected))
+    (bounds (stack 256) (heap 0) (steps 4096))
+
+    (body
+      (assert (<= (len bytes) 40))
+      (assert (== (len expected) (* 2 (len bytes))))
+      (let digits "0123456789abcdef")
+      (for i 0 40
+        (body
+          (when (== i (len bytes))
+            (body
+              (return unit)))
+          (let b (at bytes i))
+          (assert (== (at digits (>> b 4)) (at expected (* i 2))))
+          (assert (== (at digits (& b 15)) (at expected (+ (* i 2) 1))))))
+
+      (return unit)))
+
+  (fn zero (params (bytes (slice u8))) unit
+    (uses (read bytes))
+    (bounds (stack 128) (heap 0) (steps 2048))
+
+    (body
+      (assert (<= (len bytes) 45))
+      (for i 0 45
+        (body
+          (when (< i (len bytes))
+            (body
+              (assert (== (at bytes i) 0))))))
+
+      (return unit)))
+
+  (meta raw-check
+    "Decrypt the first ciphertext directly with ChaCha20 starting at public block counter one. The initial non-final control word is zero. This also supplies a real CT caller for the standalone chacha20-xor API.")
+
+  (fn raw-check (params (writer (array u8 45)) (first (array u8 29))) u64
+    (meta ct true)
+    (uses (read writer first))
+    (bounds (stack 1024) (heap 0) (steps 60000000000000))
+
+    (body
+      (var nonce (array u8 12))
+      (var recovered (array u8 5))
+      (for i 0 8
+        (body
+          (put nonce i (at writer (+ i 32)))))
+
+      (let ok (chacha20-xor (window writer 0 32) 1 nonce (window first 8 5) recovered))
+      (return (& (u64 ok) (ct_eq_bytes recovered "hello")))))
+
+  (fn rejected (params (reader (array u8 45)) (frame (slice u8))) unit
+    (uses (read frame) (write reader))
+    (bounds (stack 2048) (heap 0) (steps 130000000000000))
+
+    (body
+      (var out (array u8 5))
+      (for i 0 5
+        (body
+          (put out i 255)))
+
+      (assert (not (stream-open reader frame out)))
+      (call zero out)
+      (call zero reader)
+      (assert (not (stream-finish reader)))
+      (return unit)))
+
+  (fn mutations (params (first (array u8 29))) unit
+    (uses (write first))
+    (bounds (stack 4096) (heap 0) (steps 40000000000000000))
+
+    (body
+      (var reader (array u8 45))
+      (for bit 0 232
+        (body
+          (let i (>> bit 3))
+          (let b (at first i))
+          (put first i (^ b (<< 1 (& bit 7))))
+          (assert (stream-init reader Master Salt false))
+          (call rejected reader first)
+          (put first i b)))
+
+      (return unit)))
+
+  (fn ordering (params (first (slice u8)) (second (slice u8)) (last (slice u8))) unit
+    (uses (read first second last))
+    (bounds (stack 4096) (heap 0) (steps 4000000000000000))
+
+    (body
+      (var reader (array u8 45))
+      (var out (array u8 5))
+      (let empty (window out 0 0))
+      (assert (stream-init reader Master Salt false))
+      (assert (not (stream-finish reader)))
+      (assert (stream-init reader Master Salt false))
+      (assert (stream-open reader first out))
+      (assert (not (stream-finish reader)))
+      (call zero reader)
+      (assert (stream-init reader Master Salt false))
+      (assert (stream-open reader first out))
+      (assert (stream-open reader second out))
+      (assert (not (stream-finish reader)))
+      (assert (stream-init reader Master Salt false))
+      (call rejected reader second)
+      (call rejected reader first)
+      (assert (stream-init reader Master Salt false))
+      (assert (stream-open reader first out))
+      (call rejected reader first)
+      (assert (stream-init reader Master Salt false))
+      (assert (stream-open reader first out))
+      (assert (not (stream-open reader last empty)))
+      (assert (not (stream-finish reader)))
+      (assert (stream-init reader Master Salt false))
+      (assert (stream-open reader first out))
+      (assert (stream-open reader second out))
+      (assert (stream-open reader last empty))
+      (call rejected reader first)
+      (assert (stream-init reader Master Other false))
+      (call rejected reader first)
+      (assert (stream-init reader Other Salt false))
+      (call rejected reader first)
+      (assert (stream-init reader Master Salt false))
+      (call rejected reader (window first 0 28))
+      (assert (stream-init reader Master Salt false))
+      (assert (not (stream-open reader (window first 0 28) (window out 0 4))))
+      (call zero (window out 0 4))
+      (call zero reader)
+      (return unit)))
+
+  (fn vectors (params) unit
+    (bounds (stack 8192) (heap 0) (steps 60000000000000000))
+
+    (body
+      (var writer (array u8 45))
+      (var reader (array u8 45))
+      (var first (array u8 29))
+      (var second (array u8 29))
+      (var last (array u8 24))
+      (var out (array u8 5))
+      (assert (stream-init writer Master Salt true))
+      (assert (stream-init reader Master Salt false))
+      (call hex
+        (window writer 0 40)
+        "300f1dc58a391d92121e4146d41a924542ce9e959b20b16184c1151aa00a80a0c1214bc332a78094")
+      (assert (stream-seal writer "hello" false first))
+      (call hex first "050000000000000033f5aff20bcb56f3e9e9f0180be2052b0824f178bb")
+      (assert (== (raw-check writer first) 1))
+      (assert (stream-seal writer "world" false second))
+      (call hex second "05000000020000003a7fe3b1d8c428f4ebc55a592a8b2c267b65f74639")
+      (assert (stream-seal writer "" true last))
+      (call hex last "000000000500000054c58c7a53a47089797838228253c78b")
+      (call zero (window writer 0 44))
+      (assert (stream-finish writer))
+      (call zero writer)
+      (assert (not (stream-finish writer)))
+      (assert (stream-open reader first out))
+      (assert (== (ct_eq_bytes out "hello") 1))
+      (assert (stream-open reader second out))
+      (assert (== (ct_eq_bytes out "world") 1))
+      (assert (stream-open reader last (window out 0 0)))
+      (call zero (window reader 0 44))
+      (assert (stream-finish reader))
+      (call zero reader)
+      (call ordering first second last)
+      (call mutations first)
+      (return unit)))
+
+  (fn limits (params) unit
+    (bounds (stack 4096) (heap 0) (steps 2000000000000000))
+
+    (body
+      (var writer (array u8 45))
+      (var reader (array u8 45))
+      (var frame (array u8 27))
+      (var out (array u8 3))
+      (assert (not (stream-init reader (window Master 0 31) Salt false)))
+      (assert (not (stream-init writer Master (window Salt 0 31) true)))
+      (assert (stream-init reader Master Salt false))
+      (assert (not (stream-seal reader "end" true frame)))
+      (call zero frame)
+      (assert (stream-init writer Master Other true))
+      (assert (not (stream-seal writer "" true frame)))
+      (call zero writer)
+      (assert (stream-init writer Master EmptySalt true))
+      (assert (stream-init reader Master EmptySalt false))
+      (let empty (window frame 0 24))
+      (assert (stream-seal writer "" true empty))
+      (call hex empty "00000000010000000ea9287cd5b85b815c3aa2b28d85b0c6")
+      (assert (stream-open reader empty (window out 0 0)))
+      (assert (stream-finish writer))
+      (assert (stream-finish reader))
+      (assert (stream-init writer Master HighSalt true))
+      (assert (stream-init reader Master HighSalt false))
+      (for i 40 43
+        (body
+          (put writer i 255)
+          (put reader i 255)))
+
+      (put writer 43 127)
+      (put reader 43 127)
+      (assert (stream-seal writer "end" true frame))
+      (call hex frame "03000000ffffffffdf71c5d0e5b333d225e031a0c7bf1908e92939")
+      (assert (stream-open reader frame out))
+      (assert (== (ct_eq_bytes out "end") 1))
+      (assert (stream-finish reader))
+      (assert (not (stream-seal writer "end" true frame)))
+      (call zero frame)
+      (assert (not (stream-finish writer)))
+      (assert (stream-init writer Other Salt true))
+      (for i 40 43
+        (body
+          (put writer i 255)))
+
+      (put writer 43 127)
+      (assert (not (stream-seal writer "end" false frame)))
+      (call zero frame)
+      (call zero writer)
+      (return unit)))
+
+  (fn sizes (params) unit
+    (bounds (stack 262144) (heap 0) (steps 40000000000000000))
+
+    (body
+      (var writer (array u8 45))
+      (var reader (array u8 45))
+      (var message (array u8 65536))
+      (var frame-data (array u64 8195))
+      (let frame (view-as u8 (window frame-data 0 8195)))
+      (var plain (array u8 65536))
+      (for i 0 65536
+        (body
+          (put message i (u8 i))))
+
+      (assert (stream-init writer Other HighSalt true))
+      (assert (stream-init reader Other HighSalt false))
+      (for i 0 132
+        (body
+          (var n u64 i)
+          (when (>= i 130)
+            (body
+              (set! n (+ 65405 i))))
+          (let input (window message 0 n))
+          (let wire (window frame 0 (+ n 24)))
+          (let output (window plain 0 n))
+          (assert (stream-seal writer input (== i 131) wire))
+          (assert (stream-open reader wire output))
+          (assert (== (ct_eq_bytes input output) 1))))
+
+      (assert (stream-finish writer))
+      (assert (stream-finish reader))
+      (return unit)))
+
+  (fn trace (params (key (slice u8)) (payload (slice u8)) (change u64)) unit
+    (uses (read key payload))
+    (bounds (stack 4096) (heap 0) (steps 500000000000000))
+
+    (body
+      (var writer (array u8 45))
+      (var reader (array u8 45))
+      (var wire (array u8 153))
+      (var output (array u8 129))
+      (let frame (window wire 0 (+ 24 (len payload))))
+      (assert (stream-init writer key Salt true))
+      (assert (stream-init reader key Salt false))
+      (let final (!= change 2))
+      (assert (stream-seal writer payload final frame))
+      (let last (- (len frame) 1))
+      (put frame last (^ (at frame last) (& change 1)))
+      (let ok (stream-open reader frame (window output 0 (len payload))))
+      (assert (== ok (!= change 1)))
+      (assert (== (stream-finish reader) (and ok final)))
+      (assert (== (stream-finish writer) final))
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 270336) (heap 0) (steps 120000000000000000))
+    (spec
+      (ensures (stream-tests-passed result)))
+
+    (body
+      (when (== (argc) 4)
+        (body
+          (call trace (argv 1) (argv 2) (- (at (argv 3) 0) 48))
+          (return 0)))
+      (call vectors)
+      (call limits)
+      (call sizes)
+      (return 0))))

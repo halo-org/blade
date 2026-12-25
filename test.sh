@@ -83,6 +83,8 @@ if [ "$full" -eq 1 ]; then
             chacha20_*_verify_exit=0) printf '    RFC vector harness: %s (certified)\n' "$field";;
         esac
     done
+    run 'framed AEAD stream' 'stream_vectors stream_sizes stream_bit_flips stream_trace_pairs
+        stream_verifications stream_step_controls' ./test/blade/check_aead_stream.sh build
     run 'number formatting and I/O' 'io_outputs io_controls' ./test/blade/check_io.sh build
     run 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths' ./test/blade/check_blake2s.sh build
