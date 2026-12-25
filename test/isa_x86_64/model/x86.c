@@ -159,11 +159,13 @@ static int extended(Decode *d, unsigned code)
 
 static int decode(Decode *d)
 {
-    unsigned code;
+    unsigned code, rep = 0, word = 0;
     d->vector_bytes = 16;
     for (;;) {
         code = byte(d);
         if (code == 0x66 || code == 0xf3) {
+            rep |= code == 0xf3;
+            word |= code == 0x66;
             d->prefix = code == 0x66 ? 1 : 2;
             d->rex = 0;
         } else if ((code & 0xf0) == 0x40) d->rex = code;
@@ -274,7 +276,18 @@ static int decode(Decode *d)
             d->dst = rm(d, m, stack);
         }
         return 1;
-    case 0x90: d->op = NOP; return !(d->rex & 1);
+    case 0x90: case 0x91: case 0x92: case 0x93:
+    case 0x94: case 0x95: case 0x96: case 0x97:
+        d->op = r ? XCHG : NOP;
+        d->dst = reg(RAX);
+        d->src = reg(r);
+        return 1;
+    case 0xa4: case 0xa5: case 0xa6: case 0xa7:
+    case 0xaa: case 0xab: case 0xac: case 0xad:
+        d->op = code < 0xa6 ? MOVS : code < 0xaa ? CMPS : code < 0xac ? STOS : LODS;
+        d->bits = !(code & 1) ? 8 : d->rex & 8 ? 64 : word ? 16 : 32;
+        d->extra = rep;
+        return 1;
     case 0xa8: case 0xa9:
         d->op = TEST;
         if (!(code & 1)) d->bits = 8;
@@ -539,11 +552,36 @@ static enum X86Result simd(Decode *d)
     return STEP;
 }
 
+/* One element per step. REP restarts at this RIP with the remaining
+   count; a fault never commits the failing iteration. DF selects stride. */
+static enum X86Result string_step(Decode *d, U *next)
+{
+    X86 *x = d->x;
+    U *r = x->cpu.gpr;
+    if (d->extra && !r[RCX]) return STEP;
+    unsigned bytes = d->bits / 8;
+    Arg src = {MEM, r[RSI]}, dst = {MEM, r[RDI]};
+    int source = d->op != STOS, target = d->op != LODS;
+    if (source && !x86_ptr(x, src.value, bytes, READ)) return PAGE_FAULT;
+    if (target && !x86_ptr(x, dst.value, bytes, d->op == CMPS ? READ : WRITE))
+        return PAGE_FAULT;
+    U a = load(x, source ? src : reg(RAX), d->bits);
+    if (d->op == CMPS) arithmetic(x, CMP, a, load(x, dst, d->bits), d->bits);
+    else store(x, target ? dst : reg(RAX), d->bits, a);
+    U delta = x->cpu.rflags & DF ? -(U)bytes : bytes;
+    if (source) r[RSI] += delta;
+    if (target) r[RDI] += delta;
+    if (d->extra && --r[RCX] && (d->op != CMPS || (x->cpu.rflags & ZF)))
+        *next = x->cpu.rip;
+    return STEP;
+}
+
 static enum X86Result scalar(Decode *d, U *next)
 {
     X86 *x = d->x;
     unsigned w = d->bits, sw = d->src_bits ? d->src_bits : w;
     enum X86Op op = d->op;
+    if (op >= LODS && op <= CMPS) return string_step(d, next);
     int reads = op != MOV && op != SETCC && op != POP && d->factors != 3;
     int writes = op != CMP && op != TEST && op != PUSH && d->factors != 1;
     if (d->dst.kind == MEM && !x86_ptr(x, d->dst.value, w / 8,
@@ -551,10 +589,16 @@ static enum X86Result scalar(Decode *d, U *next)
         return PAGE_FAULT;
     if (d->src.kind == MEM && op != LEA && !x86_ptr(x, d->src.value, sw / 8, READ))
         return PAGE_FAULT;
+    if (op == ADC || op == SBB) x->undefined_reads |= CF & ~x->defined;
+    if (op == SETCC || op == JCC || op == CMOVCC) {
+        static const unsigned flags[] = {OF, CF, ZF, CF|ZF, SF, PF, SF|OF, ZF|SF|OF};
+        x->undefined_reads |= flags[d->cc >> 1] & ~x->defined;
+    }
     U a = reads ? load(x, d->dst, w) : 0;
     U b = op == LEA ? d->src.value : load(x, d->src, sw);
     U z = 0, *sp = &x->cpu.gpr[RSP];
     switch (op) {
+    case XCHG: store(x, d->src, w, a); z = b; break;
     case MOV: case MOVZX: case LEA: z = b; break;
     case MOVSX: z = sx(b, sw); break;
     case ADD: case ADC: case SUB: case SBB: case CMP:
@@ -611,7 +655,7 @@ enum X86Result x86_step(X86 *x, enum X86Op *executed)
     /* Validate execute permission once on the common single-page path. */
     U off = x->cpu.rip - x->base;
     if (off >= x->size || !(x->permissions[off / PAGE] & EXEC)) return PAGE_FAULT;
-    Decode d = { .x = x, .fetch = x->memory + off, .available = PAGE - off % PAGE };
+    Decode d = { .x = x, .fetch = x->memory + off, .available = x->allow ? 0 : PAGE - off % PAGE };
     int valid = decode(&d);
     if (d.fault) return d.fault;
     if (!valid) return INVALID;

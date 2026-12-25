@@ -9,7 +9,7 @@ enum X86Reg {
     R8, R9, R10, R11, R12, R13, R14, R15
 };
 enum X86Flag {
-    CF = 1, PF = 4, AF = 16, ZF = 64, SF = 128, OF = 2048,
+    CF = 1, PF = 4, AF = 16, ZF = 64, SF = 128, DF = 1024, OF = 2048,
     STATUS = CF | PF | AF | ZF | SF | OF
 };
 enum { PAGE = 4096, READ = 1, WRITE = 2, EXEC = 4, MAPPED = 8 };
@@ -20,6 +20,7 @@ enum X86Op {
     MOV, MOVZX, MOVSX, LEA, ADD, OR, ADC, SBB, AND, SUB, XOR, CMP, TEST,
     NOT, NEG, MUL, IMUL, DIV, IDIV, ROL, ROR, SHL, SHR, SAR, SETCC, CMOVCC,
     JMP, JCC, CALL, RET, PUSH, POP, SYSCALL, NOP, INC, DEC,
+    XCHG, LODS, STOS, MOVS, CMPS,
     MOVDQU, PADDD, PADDQ, PXOR, PAND, POR, PCMPEQB, PMOVMSKB,
     VMOVDQU, VPADDD, VPADDQ, VPXOR, VPAND, VPOR, VPCMPEQB, VPMOVMSKB,
     ADDPS, MULPS, VADDPS, VMULPS,
@@ -41,7 +42,10 @@ typedef struct {
 } Cpu;
 
 /* A closed, deterministic Linux environment, not a host syscall proxy. */
-enum { FILES = 16, FDS = 32, PATH_SIZE = 128, CAPACITY = 8192 };
+#ifndef X86_FILE_CAPACITY
+#define X86_FILE_CAPACITY 8192
+#endif
+enum { FILES = 16, FDS = 32, PATH_SIZE = 128, CAPACITY = X86_FILE_CAPACITY };
 typedef struct {
     char path[PATH_SIZE];
     uint8_t bytes[CAPACITY];
@@ -66,6 +70,10 @@ typedef struct {
     size_t size;
     uint8_t *memory, *permissions;      /* Caller-owned, one tag per 4 KiB. */
     Linux os;
+    /* Optional byte-level policy beyond the page permissions, including
+       instruction fetches. Return zero to fault the attempted access. */
+    int (*allow)(uint64_t address, size_t bytes, unsigned access);
+    unsigned undefined_reads; /* Sticky mask of consumed undefined flags. */
 } X86;
 
 /* base, size and heap must be page-aligned. All pages start unmapped. */

@@ -49,6 +49,7 @@ snapshot:
     mov host_rsp(%rip), %rsp
     pushfq
     popq actual+136(%rip)
+    cld  /* Guest string operations may leave DF set. */
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         vmovdqu %ymm\n, actual+144+32*\n(%rip)
     .endr

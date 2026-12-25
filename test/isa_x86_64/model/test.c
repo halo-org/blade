@@ -87,6 +87,42 @@ static void test_faults(void)
     fault(UNSUPPORTED);
 }
 
+static void test_strings(void)
+{
+    reset();
+    r[RCX] = 0;
+    RUN(0xf3, 0xa4); /* Zero repeat count must not touch either pointer. */
+    r[RSI] = DATA;
+    r[RDI] = DATA + PAGE - 1;
+    r[RCX] = 2;
+    data[0] = 42;
+    data[1] = 17;
+    RUN(0xf3, 0xa4);
+    assert(x.cpu.rip == BASE && r[RCX] == 1 && data[PAGE-1] == 42);
+    fault(PAGE_FAULT); /* Only the first element has committed. */
+    perm[2] = READ | WRITE;
+    assert(x86_step(&x, NULL) == STEP && x.cpu.rip == BASE+2);
+    assert(!r[RCX] && data[PAGE] == 17);
+    x.cpu.rflags |= DF;
+    r[RSI] = DATA + 1;
+    r[RDI] = DATA + PAGE;
+    r[RCX] = 3;
+    data[PAGE-1]++;
+    RUN(0xf3, 0xa6);
+    assert(x.cpu.rip == BASE && (x.cpu.rflags & ZF));
+    assert(x86_step(&x, NULL) == STEP && x.cpu.rip == BASE+2);
+    assert(!(x.cpu.rflags & ZF) && r[RCX] == 1 && r[RSI] == DATA-1);
+    r[RDI] = DATA + 2*PAGE - 4;
+    CODE(0x48, 0xab);
+    fault(PAGE_FAULT);
+    reset();
+    RUN(0xc0, 0xe3, 4); /* shl bl,4 defines CF but not OF */
+    RUN(0x72, 0);
+    assert(!x.undefined_reads);
+    RUN(0x70, 0);
+    assert(x.undefined_reads == OF);
+}
+
 /* Independent truth table: signed range tests, unsigned carry/borrow and
    nibble arithmetic, rather than the decoder's sign-bit identities. */
 static void exhaustive_byte_flags(void)
@@ -282,6 +318,7 @@ static void test_mapping(void)
 int main(void)
 {
     test_faults();
+    test_strings();
     test_scalar();
     test_extensions();
     exhaustive_byte_flags();

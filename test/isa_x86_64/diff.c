@@ -98,6 +98,30 @@ static void vector_op(Sequence *s, XCode *c, unsigned vl)
     PUT(vl ? forms[i].vex : forms[i].legacy, x_vec(c, enc, vl, dst, left, xr(src), imm));
 }
 
+/* Seed encodings not emitted by the compiler. Keep even the longest
+   repeated access inside the data page in either direction. */
+static void seed_instruction(Sequence *s, XCode *c, unsigned index, unsigned w)
+{
+    static const enum X86Op ops[] = {XCHG, LODS, STOS, MOVS, CMPS};
+    static const uint8_t codes[] = {0x91, 0xac, 0xaa, 0xa4, 0xa6};
+    unsigned form = (index >> 5) % LENGTH(ops), n = 0;
+    uint8_t bytes[4];
+    if (form) {
+        uint64_t *g = initial.gpr;
+        if (random64() & 1) initial.rflags |= DF;
+        g[RCX] = random64() % 32;
+        g[RSI] = (uintptr_t)arena + 1025;
+        g[RDI] = (uintptr_t)arena + 2046;
+        if (random64() & 1) g[RDI] = g[RSI] + (form == 4 ? 0 : 1);
+        if (random64() & 1) bytes[n++] = 0xf3;
+    }
+    if (w == 16) bytes[n++] = 0x66;
+    unsigned ext = !form && (random64() & 1);
+    if (w == 64 || ext) bytes[n++] = 0x40 | (w == 64 ? 8 : 0) | ext;
+    bytes[n++] = form ? codes[form] + (w != 8) : ext ? 0x90 : (random64() & 1 ? 0x91 : 0x93);
+    PUT(ops[form], x_bytes(c, bytes, n));
+}
+
 /* Addresses and branch targets are bounded by construction. The harness
    never executes instructions supplied by a file or another program. */
 static void generate(Sequence *s, unsigned index)
@@ -210,6 +234,7 @@ static void generate(Sequence *s, unsigned index)
         PUT(VZEROUPPER, x_simple(c, X_VZEROUPPER));
         break;
     case 14:
+        if (index & 16) { seed_instruction(s, c, index, w); break; }
         PUT(NOP, x_simple(c, X_NOP));
         PUT(MOVZX, x_extend(c, 0, 32, t, 8, xr(r)));
         PUT(MOVSX, x_extend(c, 1, 64, r, 16, xr(t)));

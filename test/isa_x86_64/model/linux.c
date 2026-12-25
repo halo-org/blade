@@ -37,6 +37,7 @@ void *x86_ptr(X86 *x, uint64_t address, size_t bytes, unsigned access)
     for (size_t p = off / PAGE; p <= (off + bytes - 1) / PAGE; ++p)
         if ((x->permissions[p] & access) != access)
             return NULL;
+    if (x->allow && !x->allow(address, bytes, access)) return NULL;
     return x->memory + off;
 }
 
