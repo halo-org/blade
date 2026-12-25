@@ -10,10 +10,10 @@ check: $(TESTS)
 test: check
 
 bench: check bench.bin
-	@awk 'END { print "model_loc=" NR }' $(MODEL) x86.h
+	@awk 'END { print "model_loc=" NR }' $(MODEL) x86.h decode.h
 	./bench.bin
 
-%.bin: %.c $(MODEL) x86.h
+%.bin: %.c $(MODEL) x86.h decode.h
 	$(CC) $(CFLAGS) $(MODEL) $< $(filter %.S,$^) $(LDFLAGS) -o $@
 
 diff.bin: native.S

@@ -1,4 +1,4 @@
-#include "x86.h"
+#include "decode.h"
 
 #include <string.h>
 
@@ -6,23 +6,6 @@
    The decoder is side-effect free and only fetches bytes of this instruction. */
 typedef uint64_t U;
 typedef __uint128_t Wide;
-typedef struct {
-    enum { REG, HIGH, MEM, REL, IMM } kind;
-    U value;
-} Arg;
-
-typedef struct {
-    X86 *x;
-    const uint8_t *fetch;
-    unsigned available;
-    unsigned length, rex, prefix, vex, vvvv, vector_bytes;
-    enum X86Result fault;
-    enum X86Op op;
-    Arg dst, src;
-    unsigned bits, src_bits, cc, factors;
-    U extra;
-} Decode;
-
 static U mask(unsigned w) { return UINT64_MAX >> (64 - w); }
 static U top(unsigned w) { return UINT64_C(1) << (w - 1); }
 static U sx(U v, unsigned w) { return (v ^ top(w)) - top(w); }
@@ -95,6 +78,10 @@ static int vector(Decode *d, unsigned code)
 {
     int vex = d->vex;
     enum X86Op op;
+    if (code == 0x77 && vex && !d->prefix && !d->vvvv && d->vector_bytes == 16) {
+        d->op = VZEROUPPER;
+        return 1;
+    }
     if (code == 0x6f || code == 0x7f) {
         if (d->prefix != 2 || d->vvvv) return 0;
         op = vex ? VMOVDQU : MOVDQU;
@@ -227,10 +214,19 @@ static int decode(Decode *d)
     case 0x84: case 0x85: case 0x88: case 0x89: case 0x8a: case 0x8b:
         if (!(code & 1)) d->bits = 8;
         return pair(d, code & 8 ? MOV : TEST, !(code & 2));
+    case 0x86: case 0x87:
+        if (code == 0x86) d->bits = 8;
+        return pair(d, XCHG, 1);
     case 0x8d: return pair(d, LEA, 0);
-    case 0x8f: case 0xff:
+    case 0x8f: case 0xfe: case 0xff:
         m = byte(d);
         group = (m >> 3) & 7;
+        if (code != 0x8f && group <= 1) {
+            if (code == 0xfe) d->bits = 8;
+            d->op = group ? DEC : INC;
+            d->dst = rm(d, m, d->bits);
+            return 1;
+        }
         if (code == 0x8f && !group) d->op = POP;
         else if (code == 0xff && group == 6) d->op = PUSH;
         else if (code == 0xff && group == 2) d->op = CALL;
@@ -245,6 +241,16 @@ static int decode(Decode *d)
         }
         return 1;
     case 0x90: d->op = NOP; return !(d->rex & 1);
+    case 0x98:
+        d->op = MOVSX;
+        d->src_bits = w / 2;
+        d->dst = d->src = reg(RAX);
+        return 1;
+    case 0x99:
+        d->op = SIGN_HIGH;
+        d->dst = reg(RDX);
+        d->src = reg(RAX);
+        return 1;
     case 0xa8: case 0xa9:
         d->op = TEST;
         if (!(code & 1)) d->bits = 8;
@@ -257,6 +263,8 @@ static int decode(Decode *d)
         switch ((m >> 3) & 7) {
         case 0: d->op = ROL; break;
         case 1: d->op = ROR; break;
+        case 2: d->op = RCL; break;
+        case 3: d->op = RCR; break;
         case 4: d->op = SHL; break;
         case 5: d->op = SHR; break;
         case 7: d->op = SAR; break;
@@ -277,6 +285,15 @@ static int decode(Decode *d)
         if (m & 56) return 0;
         d->dst = rm(d, m, d->bits);
         d->src = imm(literal(d, d->bits));
+        return 1;
+    case 0xc9:
+        d->op = LEAVE;
+        d->bits = stack;
+        d->dst = reg(RBP);
+        d->src = (Arg){MEM, d->x->cpu.gpr[RBP]};
+        return 1;
+    case 0xf8: case 0xf9:
+        d->op = code == 0xf8 ? CLC : STC;
         return 1;
     case 0xe8: case 0xe9: case 0xeb:
         d->op = code == 0xe8 ? CALL : JMP;
@@ -360,7 +377,18 @@ static U shift(X86 *x, enum X86Op op, U a, U count, unsigned w)
     if (!n) return a;
     U z;
     unsigned c, o, undefined = n == 1 ? 0 : OF;
-    if (op == ROL || op == ROR) {
+    if (op == RCL || op == RCR) {
+        /* Carry is the extra high bit in a 9/17/33/65-bit rotation. */
+        unsigned count = n % (w + 1);
+        if (!count) return a;
+        unsigned left = op == RCL ? count : w + 1 - count;
+        Wide u = a | ((Wide)(x->cpu.rflags & CF) << w);
+        Wide rotated = (u << left) | (u >> (w + 1 - left));
+        z = (U)rotated & mask(w);
+        c = (rotated >> w) & 1;
+        o = (z >> (w - 1)) ^ (op == RCL ? c : (z >> (w - 2)) & 1);
+        update_flags(x, CF | OF, c | (o ? OF : 0), undefined);
+    } else if (op == ROL || op == ROR) {
         unsigned left = (op == ROL ? n : w - n) % w;
         z = left ? ((a << left) | (a >> (w - left))) & mask(w) : a;
         c = op == ROL ? z & 1 : z >> (w - 1);
@@ -433,6 +461,10 @@ static enum X86Result simd(Decode *d)
     X86 *x = d->x;
     Cpu *cpu = &x->cpu;
     unsigned n = d->vector_bytes;
+    if (d->op == VZEROUPPER) {
+        for (unsigned i = 0; i < 16; ++i) memset(cpu->ymm[i].b + 16, 0, 16);
+        return STEP;
+    }
     Vector right = {0};
     if (d->src.kind == MEM) {
         if (!d->vex && d->op != MOVDQU && d->src.value % 16) return GENERAL_PROTECTION;
@@ -503,6 +535,20 @@ static enum X86Result scalar(Decode *d, U *next)
     switch (op) {
     case MOV: case MOVZX: case LEA: z = b; break;
     case MOVSX: z = sx(b, sw); break;
+    case SIGN_HIGH: z = b & top(w) ? mask(w) : 0; break;
+    case LEAVE: *sp = d->src.value + w / 8; z = b; break;
+    case XCHG: store(x, d->src, w, a); z = b; break;
+    case CLC: case STC:
+        update_flags(x, CF, op == STC ? CF : 0, 0);
+        return STEP;
+    case INC: case DEC: {
+        U carry = x->cpu.rflags & CF;
+        unsigned defined = x->defined & CF;
+        z = arithmetic(x, op == INC ? ADD : SUB, a, 1, w);
+        x->cpu.rflags = (x->cpu.rflags & ~(U)CF) | carry;
+        x->defined = (x->defined & ~CF) | defined;
+        break;
+    }
     case ADD: case ADC: case SUB: case SBB: case CMP:
         z = arithmetic(x, op, a, b, w);
         if (op == CMP) return STEP;
@@ -514,7 +560,7 @@ static enum X86Result scalar(Decode *d, U *next)
         break;
     case NOT: z = ~a; break;
     case NEG: z = arithmetic(x, SUB, 0, a, w); break;
-    case ROL: case ROR: case SHL: case SHR: case SAR:
+    case ROL: case ROR: case RCL: case RCR: case SHL: case SHR: case SAR:
         z = shift(x, op, a, b, w);
         break;
     case MUL: case IMUL: multiply(d, a, b); return STEP;
@@ -545,7 +591,7 @@ static enum X86Result scalar(Decode *d, U *next)
     return STEP;
 }
 
-enum X86Result x86_step(X86 *x, enum X86Op *executed)
+enum X86Result x86_decode(X86 *x, Decode *decoded)
 {
     if (x->os.exited) return HALT;
     /* Validate execute permission once on the common single-page path. */
@@ -562,6 +608,16 @@ enum X86Result x86_step(X86 *x, enum X86Op *executed)
         d.src = (Arg){branch ? IMM : MEM, next + d.src.value};
         if (branch) d.src_bits = 64;
     }
+    *decoded = d;
+    return STEP;
+}
+
+enum X86Result x86_step(X86 *x, enum X86Op *executed)
+{
+    Decode d;
+    enum X86Result status = x86_decode(x, &d);
+    if (status != STEP) return status;
+    U next = x->cpu.rip + d.length;
     enum X86Result result = d.op >= MOVDQU ? simd(&d) : scalar(&d, &next);
     if (result != STEP) return result;
     if (executed) *executed = d.op;

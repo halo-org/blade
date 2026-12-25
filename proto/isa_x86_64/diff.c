@@ -116,6 +116,12 @@ static void generate(Sequence *s, unsigned index)
     unsigned w = 8u << (random64() % 4), r = random64() % 16, t = random64() % 16;
     unsigned cc = random64() % 16;
     uint64_t *g = initial.gpr;
+    switch (index % 4096) {
+    case 40: B(0xf9, 0x48, 0xff, 0xc0, 0x41, 0xfe, 0xc9, 0x4c, 0x87, 0xc0); return;
+    case 41: B(0xf8, 0x48, 0xd3, 0xd0, 0xd0, 0xdf); return;
+    case 42: B(0x48, 0x98, 0x48, 0x99, 0xc5, 0xf8, 0x77); return;
+    case 43: g[RBP] = (uintptr_t)arena + 2048; B(0xc9); return;
+    }
     switch (index % 16) {
     case 0: case 1: case 2: {
         unsigned n = 2 + random64() % 7;
