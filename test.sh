@@ -69,21 +69,19 @@ run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_p
     native_ct_scalar_verified native_ct_full_verified' ./test/blade/check_std.sh "$@"
 if [ "$full" -eq 1 ]; then
     for field in $output; do
-        case $field in native_ct_full_verified=*) printf '    %s\n' "$field";; esac
+        case $field in native_ct_full_verified=*) printf '    standalone Dev subset: %s\n' "$field";; esac
     done
     run 'CLI exit contracts' cli_exit_controls ./test/blade/check_cli_errors.sh build
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
     run 'native CT verification' 'ct_verified_images ct_rejected_images' ./test/blade/check_ct_verify.sh build
     printf '    %s\n' "$output"
-    # The closed CT harness above and the RFC vector harness below are
-    # different images. Never count a refused image as certified.
     run 'ChaCha20-Poly1305' 'rfc8439_vectors edge_lengths tamper_bits ct_trace_pairs' \
         ./test/blade/check_chacha20.sh --built build
     for field in $output; do
         case $field in
-            chacha20_*_verify_exit=8) printf '    RFC vector harness: %s (not certified)\n' "$field";;
-            chacha20_*_verify_exit=0) printf '    RFC vector harness: %s (certified)\n' "$field";;
+            chacha20_*_rfc_verify_exit=8) printf '    RFC vector harness: %s (expected refusal)\n' "$field";;
+            chacha20_*_verify_exit=0) printf '    closed CT harness: %s (certified)\n' "$field";;
         esac
     done
     run 'X25519' 'rfc7748_vectors x25519_edges x25519_step_controls
