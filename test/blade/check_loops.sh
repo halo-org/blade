@@ -33,6 +33,7 @@ for mode in dev release; do
         contains '\0305\0374\0130\0304' test
         contains '\0110\0270\0377\0132\0063\0204\0007' test
         contains '\0110\0017\0243\0376' test
+        contains '\0017\0224\0300\0010\0302' test
     fi
     "$d/test"
     checks=$((checks+2))
@@ -54,6 +55,19 @@ for mode in dev release; do
             exit 1
         fi
         controls=$((controls+1))
+    done
+    # Prefix and cursor controls use argc 20 onward (including argv[0]).
+    set --
+    while [ "$#" -lt 19 ]; do set -- "$@" x; done
+    while [ "$#" -lt 22 ]; do
+        status=0
+        "$d/test" "$@" || status=$?
+        if [ "$status" -ne 255 ]; then
+            echo "$mode: expected trap (255), got $status for argc $(($# + 1))" >&2
+            exit 1
+        fi
+        controls=$((controls+1))
+        set -- "$@" x
     done
 done
 printf 'loop_checks=%d loop_controls=%d\n' "$checks" "$controls"
