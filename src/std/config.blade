@@ -1,0 +1,586 @@
+(module Config
+  (export ConfigTable ConfigEntry ConfigKind ConfigStatus config-init config-find
+    config-parse config-write)
+  (import Io Utf8)
+
+  (meta dialect
+    "UTF-8 up to 4096 bytes, LF or CRLF, optional final newline. A line is blank, a [section] or key=value. Ignore surrounding spaces and tabs and # comments outside quotes. Section and key names are 1 to 64 ASCII letters, digits, underscores or hyphens. Each section/key pair must be unique, even across repeated headers.")
+
+  (meta values
+    "Lowercase true and false use bits 1 and 0. Decimal digits select unsigned; a minus sign selects signed two's-complement bits, including signed zero. Io checks digit counts and overflow. Strings use double quotes and escape quote, backslash, tab, LF and CR. No raw control bytes in strings.")
+
+  (enum ConfigKind u8
+    (Unsigned 0)
+    (Signed 1)
+    (Boolean 2)
+    (String 3))
+
+  (enum ConfigStatus u8
+    (Ok 0)
+    (Invalid 1)
+    (Duplicate 2)
+    (EntriesFull 3)
+    (TextFull 4)
+    (TooLong 5))
+
+  (struct ConfigEntry (layout 64 8)
+    (section (slice u8) 0)
+    (key (slice u8) 16)
+    (text (slice u8) 32)
+    (bits u64 48)
+    (kind ConfigKind 56))
+
+  (meta lifetime
+    "Keep caller-owned entries, string pool, input and output live and disjoint. Names borrow the input. String values borrow the decoded prefix of pool. Parse replaces the table and invalidates old entries. On error count and used are zero; scratch contents are unspecified.")
+
+  (struct ConfigTable (layout 48 8)
+    (inv
+      (<= self.count (len self.entries))
+      (<= self.count 64)
+      (<= self.used (len self.pool))
+      (<= self.used 4096))
+    (entries (mut-slice ConfigEntry) 0)
+    (pool (mut-slice u8) 16)
+    (count u64 32)
+    (used u64 40))
+
+  (fn config-init (params (entries (mut-slice ConfigEntry)) (pool (mut-slice u8)))
+    ConfigTable
+    (uses (read entries pool))
+    (bounds (stack 72) (steps 7))
+    (spec
+      (ensures (== result (ConfigTable entries pool 0 0))))
+
+    (body
+      (return (ConfigTable entries pool 0 0))))
+
+  (fn name-ok (params (s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 72) (steps 3669))
+
+    (body
+      (when (or (== (len s) 0) (> (len s) 64))
+        (body
+          (return false)))
+      (for i 0 64
+        (body
+          (when (== i (len s))
+            (body
+              (return true)))
+          (let c (at s i))
+          (let lower (| c 32))
+          (let alpha (and (>= lower 97) (<= lower 122)))
+          (let digit (and (>= c 48) (<= c 57)))
+          (when (not (or (or alpha digit) (or (== c 45) (== c 95))))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn same-name (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 40) (steps 1558))
+
+    (body
+      (when (or (!= (len a) (len b)) (> (len a) 64))
+        (body
+          (return false)))
+      (for i 0 64
+        (body
+          (when (== i (len a))
+            (body
+              (return true)))
+          (when (!= (at a i) (at b i))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (meta lookup
+    "Look up a case-sensitive pair, using the empty slice for the root section. Return 64 if absent.")
+
+  (fn config-find (params (t (ref ConfigTable)) (section (slice u8)) (key (slice u8)))
+    u64
+    (uses (read t section key))
+    (bounds (stack 96) (steps 201288))
+    (spec
+      (ensures (<= result 64)))
+
+    (body
+      (for i 0 64
+        (body
+          (when (== i t.count)
+            (body
+              (return 64)))
+          (let e (ref (at t.entries i)))
+          (when (and (same-name e.key key) (same-name e.section section))
+            (body
+              (return i)))))
+
+      (return 64)))
+
+  (fn trim (params (s (slice u8))) (slice u8)
+    (uses (read s))
+    (bounds (stack 112) (steps 184341))
+
+    (body
+      (var start u64 0)
+      (var end u64 0)
+      (for i 0 4096
+        (body
+          (when (== i (len s))
+            (body
+              (return (window s start (- end start)))))
+          (let c (at s i))
+          (when (and (!= c 32) (!= c 9))
+            (body
+              (when (== end 0)
+                (body
+                  (set! start i)))
+              (set! end (+ i 1))))))
+
+      (return (window s start (- end start)))))
+
+  (fn unescape (params (c u8)) u8
+    (bounds (stack 16) (steps 35))
+
+    (body
+      (when (or (== c 34) (== c 92))
+        (body
+          (return c)))
+      (when (== c 116)
+        (body
+          (return 9)))
+      (when (== c 110)
+        (body
+          (return 10)))
+      (when (== c 114)
+        (body
+          (return 13)))
+      (return 0)))
+
+  (fn quoted (params (t (ref ConfigTable)) (raw (slice u8))) ConfigStatus
+    (uses (write t) (read raw))
+    (bounds (stack 88) (steps 536480))
+
+    (body
+      (let last (- (len raw) 1))
+      (when (or (== last 0) (!= (at raw last) 34))
+        (body
+          (return ConfigStatus.Invalid)))
+      (var pos u64 t.used)
+      (var escaped bool false)
+      (for i 1 4096
+        (body
+          (when (== i last)
+            (body
+              (when escaped
+                (body
+                  (return ConfigStatus.Invalid)))
+              (assert (<= pos (len t.pool)))
+              (assert (<= pos 4096))
+              (set! t.used pos)
+              (return ConfigStatus.Ok)))
+          (var c u8 (at raw i))
+          (when (or (< c 32) (== c 34))
+            (body
+              (when (not escaped)
+                (body
+                  (return ConfigStatus.Invalid)))))
+          (if (and (not escaped) (== c 92))
+            (body
+              (set! escaped true))
+            (body
+              (when escaped
+                (body
+                  (set! c (unescape c))
+                  (when (== c 0)
+                    (body
+                      (return ConfigStatus.Invalid)))
+                  (set! escaped false)))
+              (when (>= pos (len t.pool))
+                (body
+                  (return ConfigStatus.TextFull)))
+              (put t.pool pos c)
+              (set! pos (+ pos 1))))))
+
+      (return ConfigStatus.Invalid)))
+
+  (fn read-value (params (t (ref ConfigTable)) (raw (slice u8)) (e (ref ConfigEntry)))
+    ConfigStatus
+    (uses (write t e) (read raw))
+    (bounds (stack 472) (steps 543489))
+
+    (body
+      (when (== (len raw) 0)
+        (body
+          (return ConfigStatus.Invalid)))
+      (let first (at raw 0))
+      (when (== first 34)
+        (body
+          (let start t.used)
+          (let status (quoted t raw))
+          (when (!= status ConfigStatus.Ok)
+            (body
+              (return status)))
+          (set! e.kind ConfigKind.String)
+          (set! e.text (window t.pool start (- t.used start)))
+          (return ConfigStatus.Ok)))
+      (let truth (same-name raw "true"))
+      (when (or truth (same-name raw "false"))
+        (body
+          (set! e.kind ConfigKind.Boolean)
+          (set! e.bits (u64 truth))
+          (return ConfigStatus.Ok)))
+      (when (== first 45)
+        (body
+          (let signed (parse-i64-dec raw))
+          (when (not signed.ok)
+            (body
+              (return ConfigStatus.Invalid)))
+          (set! e.kind ConfigKind.Signed)
+          (set! e.bits (u64 signed.value))
+          (return ConfigStatus.Ok)))
+      (let number (parse-u64-dec raw))
+      (when (not number.ok)
+        (body
+          (return ConfigStatus.Invalid)))
+      (set! e.kind ConfigKind.Unsigned)
+      (set! e.bits number.value)
+      (return ConfigStatus.Ok)))
+
+  (fn separator (params (line (slice u8))) u64
+    (uses (read line))
+    (bounds (stack 40) (steps 98312))
+
+    (body
+      (for i 0 4096
+        (body
+          (when (== i (len line))
+            (body
+              (return 0)))
+          (when (== (at line i) 61)
+            (body
+              (return (+ i 1))))))
+
+      (return 0)))
+
+  (fn assignment (params (t (ref ConfigTable)) (section (slice u8)) (line (slice u8)))
+    ConfigStatus
+    (uses (write t) (read section line))
+    (bounds (stack 688) (steps 1215543))
+
+    (body
+      (let pos (separator line))
+      (when (== pos 0)
+        (body
+          (return ConfigStatus.Invalid)))
+      (let key (trim (window line 0 (- pos 1))))
+      (when (not (name-ok key))
+        (body
+          (return ConfigStatus.Invalid)))
+      (when (!= (config-find t section key) 64)
+        (body
+          (return ConfigStatus.Duplicate)))
+      (when (or (== t.count 64) (== t.count (len t.entries)))
+        (body
+          (return ConfigStatus.EntriesFull)))
+      (let raw (trim (window line pos (- (len line) pos))))
+      (var e ConfigEntry)
+      (set! e.section section)
+      (set! e.key key)
+      (let status (read-value t raw (ref e)))
+      (when (!= status ConfigStatus.Ok)
+        (body
+          (return status)))
+      (put t.entries t.count e)
+      (assert (< t.count (len t.entries)))
+      (assert (< t.count 64))
+      (set! t.count (+ t.count 1))
+      (return ConfigStatus.Ok)))
+
+  (fn lines (params (t (ref ConfigTable)) (src (slice u8))) ConfigStatus
+    (uses (write t) (read src))
+    (bounds (stack 888) (steps 5751200656))
+
+    (body
+      (var section (slice u8) "")
+      (var start u64 0)
+      (var end u64 0)
+      (var comment bool false)
+      (var inside bool false)
+      (var escaped bool false)
+      (for i 0 4097
+        (body
+          (var c u8 10)
+          (when (< i (len src))
+            (body
+              (set! c (at src i))))
+          (when (== c 13)
+            (body
+              (when (or (>= (+ i 1) (len src)) (!= (at src (+ i 1)) 10))
+                (body
+                  (return ConfigStatus.Invalid)))
+              (set! c 10)))
+          (if (== c 10)
+            (body
+              (when inside
+                (body
+                  (return ConfigStatus.Invalid)))
+              (let line (trim (window src start (- end start))))
+              (let n (len line))
+              (when (!= n 0)
+                (body
+                  (if (== (at line 0) 91)
+                    (body
+                      (when (or (< n 3) (!= (at line (- n 1)) 93))
+                        (body
+                          (return ConfigStatus.Invalid)))
+                      (set! section (window line 1 (- n 2)))
+                      (when (not (name-ok section))
+                        (body
+                          (return ConfigStatus.Invalid))))
+                    (body
+                      (let status (assignment t section line))
+                      (when (!= status ConfigStatus.Ok)
+                        (body
+                          (return status)))))))
+              (when (== i (len src))
+                (body
+                  (return ConfigStatus.Ok)))
+              (set! start (+ i 1))
+              (set! end start)
+              (set! comment false))
+            (body
+              (when (or (== c 127) (and (< c 32) (!= c 9)))
+                (body
+                  (return ConfigStatus.Invalid)))
+              (when (and (not inside) (== c 35))
+                (body
+                  (set! comment true)))
+              (when (not comment)
+                (body
+                  (set! end (+ i 1))
+                  (if escaped
+                    (body
+                      (set! escaped false))
+                    (body
+                      (when (and inside (== c 92))
+                        (body
+                          (set! escaped true)))
+                      (when (== c 34)
+                        (body
+                          (set! inside (not inside))))))))))))
+
+      (return ConfigStatus.Invalid)))
+
+  (fn config-parse (params (t (ref ConfigTable)) (src (slice u8))) u64
+    (uses (write t) (read src))
+    (bounds (stack 928) (steps 49264731118581))
+    (spec
+      (ensures (<= result 5)))
+
+    (body
+      (set! t.count 0)
+      (set! t.used 0)
+      (when (> (len src) 4096)
+        (body
+          (return 5)))
+      (when (not (validate-utf8 src))
+        (body
+          (return 1)))
+      (let status (lines t src))
+      (when (== status ConfigStatus.Ok)
+        (body
+          (return 0)))
+      (set! t.count 0)
+      (set! t.used 0)
+      (when (== status ConfigStatus.Duplicate)
+        (body
+          (return 2)))
+      (when (== status ConfigStatus.EntriesFull)
+        (body
+          (return 3)))
+      (when (== status ConfigStatus.TextFull)
+        (body
+          (return 4)))
+      (return 1)))
+
+  (meta canonical
+    "Write entries in order with LF separators, no surrounding spaces, and no final newline. Emit a header only when the section changes. Empty sections disappear. The result is the required byte count, or 4097 for an invalid or oversized table. Output is unchanged on error or insufficient capacity.")
+
+  (struct Sink (layout 24 8)
+    (data (mut-slice u8) 0)
+    (size u64 16))
+
+  (fn emit (params (w (ref Sink)) (c u8)) unit
+    (uses (write w))
+    (bounds (stack 32) (steps 18))
+
+    (body
+      (when (< w.size (len w.data))
+        (body
+          (put w.data w.size c)))
+      (set! w.size (+ w.size 1))
+      (return unit)))
+
+  (fn literal (params (w (ref Sink)) (s (slice u8))) unit
+    (uses (write w) (read s))
+    (bounds (stack 80) (steps 2376))
+
+    (body
+      (for i 0 64
+        (body
+          (when (== i (len s))
+            (body
+              (return unit)))
+          (call emit w (at s i))))
+
+      (return unit)))
+
+  (fn escape (params (c u8)) u8
+    (bounds (stack 16) (steps 35))
+
+    (body
+      (when (or (== c 34) (== c 92))
+        (body
+          (return c)))
+      (when (== c 9)
+        (body
+          (return 116)))
+      (when (== c 10)
+        (body
+          (return 110)))
+      (when (== c 13)
+        (body
+          (return 114)))
+      (return 0)))
+
+  (fn write-text (params (w (ref Sink)) (s (slice u8))) bool
+    (uses (write w) (read s))
+    (bounds (stack 96) (steps 663590))
+
+    (body
+      (when (> (len s) 4096)
+        (body
+          (return false)))
+      (call emit w 34)
+      (for i 0 4096
+        (body
+          (when (== i (len s))
+            (body
+              (call emit w 34)
+              (return true)))
+          (let c (at s i))
+          (let code (escape c))
+          (if (!= code 0)
+            (body
+              (call emit w 92)
+              (call emit w code))
+            (body
+              (when (or (< c 32) (== c 127))
+                (body
+                  (return false)))
+              (call emit w c)))))
+
+      (return false)))
+
+  (fn write-value (params (w (ref Sink)) (e (ref ConfigEntry))) bool
+    (uses (write w) (read e))
+    (bounds (stack 272) (steps 672754))
+
+    (body
+      (when (== e.kind ConfigKind.String)
+        (body
+          (return (write-text w e.text))))
+      (when (== e.kind ConfigKind.Boolean)
+        (body
+          (when (> e.bits 1)
+            (body
+              (return false)))
+          (if (== e.bits 1)
+            (body
+              (call literal w "true"))
+            (body
+              (call literal w "false")))
+          (return true)))
+      (var buffer (array u8 20))
+      (var n u64 0)
+      (if (== e.kind ConfigKind.Unsigned)
+        (body
+          (set! n (u64-to-dec buffer e.bits)))
+        (body
+          (when (or (!= e.kind ConfigKind.Signed) (> (i64 e.bits) 0))
+            (body
+              (return false)))
+          (when (== e.bits 0)
+            (body
+              (call emit w 45)))
+          (set! n (i64-to-dec buffer (i64 e.bits)))))
+      (call literal w (window buffer 0 n))
+      (return true)))
+
+  (fn render (params (t (ref ConfigTable)) (w (ref Sink))) bool
+    (uses (read t) (write w))
+    (bounds (stack 344) (steps 56823629))
+
+    (body
+      (var section (slice u8) "")
+      (for i 0 64
+        (body
+          (when (== i t.count)
+            (body
+              (return true)))
+          (let e (ref (at t.entries i)))
+          (when (or (not (name-ok e.key)) (!= (config-find t e.section e.key) i))
+            (body
+              (return false)))
+          (when (!= i 0)
+            (body
+              (call emit w 10)))
+          (when (not (same-name section e.section))
+            (body
+              (when (not (name-ok e.section))
+                (body
+                  (return false)))
+              (call emit w 91)
+              (call literal w e.section)
+              (call emit w 93)
+              (call emit w 10)
+              (set! section e.section)))
+          (call literal w e.key)
+          (call emit w 61)
+          (when (not (write-value w e))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn config-write (params (t (ref ConfigTable)) (out (mut-slice u8))) u64
+    (uses (read t) (write out))
+    (bounds (stack 4576) (steps 49259036815273))
+    (spec
+      (ensures (<= result 4097)))
+
+    (body
+      (var scratch (array u8 4096))
+      (var w Sink (Sink scratch 0))
+      (when (not (render t (ref w)))
+        (body
+          (return 4097)))
+      (let n w.size)
+      (when (> n 4096)
+        (body
+          (return 4097)))
+      (when (not (validate-utf8 (window scratch 0 n)))
+        (body
+          (return 4097)))
+      (when (<= n (len out))
+        (body
+          (for i 0 4096
+            (body
+              (when (== i n)
+                (body
+                  (return n)))
+              (put out i (at scratch i))))))
+      (return n))))
