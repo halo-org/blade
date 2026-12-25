@@ -54,6 +54,8 @@ def negatives():
                 '/* note */'+function(), '(module X (export a) (import ;bad\n) (meta a 1))']
     for decl in ['(axiom)', '(axiom hw)', '(axiom "mmio" true)', '(meta "description")',
                  '(meta target)', '(type T)', '(const N 0)', '(record X (a u8))',
+                 '(struct S (generic T) (v T 0))', '(struct S (generic) (v T))',
+                 '(enum E (generic T) (Some 0 T))', '(enum E (generic) u8 (V 0))',
                  '(struct S (a u64 0))', '(struct S (layout 8 8) (a u64))',
                  '(struct S (layout 8 8) (inv) (x u64 0))', '(struct S (layout 8 8) (inv true))',
                  '(struct S (layout 8) (a u64 0))', '(enum E u8 (A))', '(enum E u8)',
@@ -102,6 +104,10 @@ def negatives():
 
 
 def positives():
+    yield module('(struct R (generic T) (inv (<= self.n 4)) (n u8) (items (array T 4))) '
+                 '(instance Bytes R u8)')
+    yield module('(enum Result (generic T E) u16 (Ok 0 T) (Err 1 E)) '
+                 '(instance Outcome Result u64 u32)')
     yield function('(cond (on false (body)) (on (== n 1) (body (return 2))) (body (return 3)))')
     yield function('(match (f n) (case None (body)) (case Some x (body (return x))))')
     yield function('(match n (case A (body (cond (on true (body)) (body)))))')

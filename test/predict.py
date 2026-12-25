@@ -184,6 +184,9 @@ def check_tables(programs):
             assert decl[1]=='Tok'+tag(grammar.terms[int(decl[3])]).title()
     # Sparse triples: column equivalence class, child, resume state.
     rows=grammar.machine()
+    parser, = [m for m in programs if m[1] == 'Parse']
+    prediction, = [d for d in parser[4:] if d[:2] == ('meta', 'prediction')]
+    assert prediction[2:] == ('"blade.ebnf"', str(len(rows)), str(len(grammar.terms)))
     columns=list(zip(*rows))
     unique=list(dict.fromkeys(columns))
     labels=bytes(unique.index(col) for col in columns)
