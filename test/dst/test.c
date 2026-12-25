@@ -1,0 +1,189 @@
+#include "dst.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned checks;
+#define CHECK(x) do { \
+    ++checks; \
+    if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } \
+} while (0)
+
+static void ownership(void)
+{
+    const Protocol ok = {
+        .actors = 2, .channels = 2, .owns = {3, 0}, .links = {{0, 1}, {1, 0}},
+        .count = 8, .code = {
+            {SEND, 0, 0, 1}, {SEND, 0, 0, 0}, {RECEIVE, 1, 0, 1}, {USE, 1, 0, 1},
+            {RECEIVE, 1, 0, 0}, {SEND, 1, 1, 1}, {RECEIVE, 0, 1, 1}, {USE, 0, 0, 1}
+        }
+    };
+    CHECK(check_dag() && linear(&ok));
+    Protocol p;
+#define BAD(edit) do { p = ok; edit; CHECK(!linear(&p)); } while (0)
+    BAD(p.owns[1] = 2);               /* aliased owner */
+    BAD(p.code[1].token = 1);         /* duplicate send */
+    BAD(p.code[2].token = 0);         /* reordered receive */
+    BAD(p.code[3].actor = 0);         /* use after send */
+    BAD(p.code[5].channel = 0);       /* wrong direction */
+    BAD(p.links[1].receiver = 1);
+    BAD(p.links[1].sender = 2);
+    BAD(p.code[4].actor = ACTORS);
+    BAD(p.code[1].token = TOKENS);
+    BAD(p.code[0].op = RECEIVE);
+    BAD(p.count = 6);                 /* token still in flight */
+#undef BAD
+}
+
+static void trust(void)
+{
+    Graph g = {
+        .nodes = 4, .axioms = 4,
+        .graph = {{2, 0}, {4, 1}, {2, 6}, {0, 8}}, /* cycle; node 3 unreachable */
+        .trust = {{ISA, "x86", 0, 0}, {MMIO, "nic", 0x1000, 256},
+                  {DMA, "nic", 0x1100, 256}, {IRQ, "nic", 0, 0}}
+    };
+    uint32_t used;
+    CHECK(check_trust());
+    CHECK(manifest(&g, 0, 15, &used) && used == 7);
+    CHECK(manifest(&g, 3, 8, &used) && used == 8);
+    CHECK(!manifest(&g, 0, 3, &used) && !used); /* transitive DMA denied */
+    CHECK(!manifest(&g, 4, 15, &used));
+    Graph t;
+#define BAD(edit) do { t = g; edit; CHECK(!manifest(&t, 0, 15, &used) && !used); } while (0)
+    BAD(t.graph[1].calls |= 16);
+    BAD(t.graph[2].uses |= 16);
+    BAD(t.trust[1].bytes = 0);
+    BAD(t.trust[2].base--);                /* one byte of overlap */
+    BAD(t.trust[2].base = UINT64_MAX);
+    BAD(t.trust[0].bytes = 1);
+    BAD(t.trust[1].name = NULL);
+    BAD(t.trust[1].kind = DMA);            /* same identity, different range */
+#undef BAD
+    g.trust[2].base = UINT64_MAX - 255;
+    CHECK(manifest(&g, 0, 7, &used));
+}
+
+static void invalid(void)
+{
+    Schedule s = {.count = STEPS + 1};
+    Trace t;
+    CHECK(run(WAL, true, &s, &t) == INVALID);
+    s.count = 1;
+    CHECK(run(WAL, false, &s, &t) == INVALID); /* ticks == 0 */
+    s.steps[0] = (Choice){MODULES, 1, 0, 0};
+    CHECK(run(CACHE, false, &s, &t) == INVALID);
+    s.steps[0] = (Choice){0, 1, 8, 0};
+    CHECK(run(CACHE, false, &s, &t) == INVALID && !minimal(CACHE, &s));
+    s.count = 0;
+    CHECK(run(WAL, true, &s, &t) == HOLDS && !t.count);
+}
+
+static void replication(void)
+{
+    Schedule s = {9, {
+        {WRITER, 1, 0, 42}, {SYNC_A, 1, 0, 0}, {SYNC_A, 1, 0, 0},
+        {SYNC_B, 1, 0, 0}, {SYNC_B, 1, DROP, 0}, {SYNC_B, 1, 0, 0},
+        {WRITER, 1, 0, 13}, {REBOOT, 1, 0, 0}, {REBOOT, 1, 0, 0}
+    }};
+    Trace t;
+    CHECK(run(WAL, false, &s, &t) == HOLDS);
+    CHECK(t.events[2].state[1] == 0); /* one disk is not a quorum */
+    CHECK(t.events[4].state[1] == 1 && t.events[4].state[2] == 0);
+    CHECK(t.events[5].state[2] == 1 && t.events[6].state[0] == 2);
+    CHECK(t.events[8].state[0] == 1 && t.events[8].state[3] == 42);
+}
+
+static void parallel_cache(void)
+{
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+        Schedule s = {.count = STEPS};
+        for (unsigned i = 0; i < STEPS; ++i) {
+            unsigned actor = (reverse ? STEPS - i - 1 : i) % MODULES;
+            s.steps[i] = (Choice){actor, 1, 0, 0};
+        }
+        Trace t;
+        CHECK(run(CACHE, false, &s, &t) == HOLDS);
+        Event root = t.events[STEPS - (reverse ? MODULES : 1)];
+        CHECK(root.state[0] == 255 && root.state[1] == 76);
+    }
+}
+
+static void regression(enum Workload w)
+{
+    Schedule s;
+    Trace t;
+    uint64_t seed;
+    CHECK(discover(w, 1000, &seed, &s));
+    CHECK(seed == (w == WAL ? 32u : 4u));
+    CHECK(!minimal(w, &s));
+    shrink(w, &s);
+    CHECK(s.count == (w == WAL ? 8u : 17u));
+    CHECK(minimal(w, &s));
+    CHECK(run(w, true, &s, &t) == (w == WAL ? LOST_PREFIX : STALE_PROOF));
+    for (unsigned j = 0; j < s.count; ++j) {
+        CHECK(s.steps[j].ticks == 1 && !s.steps[j].value);
+        if (s.steps[j].faults) {
+            Schedule clean = s;
+            clean.steps[j].faults = 0;
+            CHECK(run(w, true, &clean, &t) == HOLDS);
+        }
+    }
+}
+
+static void corpus(void)
+{
+    enum { SEEDS = 8192 };
+    unsigned coverage = 0, replayed = 0;
+    for (enum Workload w = WAL; w <= CACHE; ++w) {
+        unsigned findings = 0;
+        for (uint64_t i = 0; i < SEEDS; ++i) {
+            uint64_t seed = i == SEEDS - 1 ? UINT64_MAX : i;
+            Schedule s, again;
+            generate(w, seed, &s);
+            generate(w, seed, &again);
+            CHECK(s.count == again.count && !memcmp(s.steps, again.steps, sizeof s.steps));
+            for (int inject = 0; inject <= 1; ++inject) {
+                Trace a, b;
+                enum Finding f = run(w, inject, &s, &a);
+                CHECK(f == run(w, inject, &again, &b));
+                CHECK(a.count == b.count && !memcmp(a.events, b.events, a.count * sizeof(Event)));
+                ++replayed;
+                if (inject) {
+                    CHECK(f == HOLDS || f == (w == WAL ? LOST_PREFIX : STALE_PROOF));
+                    findings += f != HOLDS;
+                    continue;
+                }
+                CHECK(f == HOLDS && a.count == STEPS);
+                unsigned now = 0;
+                for (unsigned j = 0; j < a.count; ++j) {
+                    Event e = a.events[j];
+                    now += s.steps[j].ticks;
+                    CHECK(e.now == now && e.outcome < OUTCOMES);
+                    coverage |= 1u << e.outcome;
+                    if (w == WAL) CHECK(e.state[2] <= e.state[1] && e.state[1] <= e.state[0]);
+                    else if (j) CHECK((a.events[j - 1].state[0] & ~e.state[0]) == 0);
+                }
+            }
+        }
+        CHECK(findings);
+    }
+    CHECK(coverage == (1u << OUTCOMES) - 1);
+    printf("replay_deterministic=%u replayed=%u\n", replayed == 4 * SEEDS, replayed);
+}
+
+int main(void)
+{
+    unsigned passed = 0;
+#define TEST(expr) do { expr; ++passed; } while (0)
+    TEST(ownership());
+    TEST(trust());
+    TEST(invalid());
+    TEST(replication());
+    TEST(parallel_cache());
+    TEST(regression(WAL));
+    TEST(regression(CACHE));
+    TEST(corpus());
+    printf("tests_passed=%u checks=%u\n", passed, checks);
+}
