@@ -1,111 +1,191 @@
 # Compiler architecture
 
-## Bootstrap
+## From hex seeds to a fixed point
 
-[bootstrap.sh](../bootstrap.sh) decodes `seed/hex0.hex` with Bash. The resulting
-`hex0` decodes `seed/asm0.hex`. The `asm0` assembler builds `lisp/lisp0.asm` into
-`lisp0`, which runs `boot/boot.lisp` on `src/*.blade` to produce `blade0`.
-The Lisp compiler erases proof annotations. It does not verify them.
+[bootstrap.sh](../bootstrap.sh) needs no installed compiler. The two seed
+sizes below count decoded executable bytes, not the text in the hex files.
 
-Each subsequent build compiles the same source files. The library modules in
-`src/std/` are separate inputs, not part of this glob.
+1. Bash decodes [hex0](../seed/hex0.hex) to a 261-byte executable. `hex0` reads
+   [asm0](../seed/asm0.hex) to produce a 1,338-byte assembler.
+2. `asm0` assembles [lisp0.asm](../lisp/lisp0.asm) into the 8,856-byte Lisp0
+   interpreter. Lisp0 runs [boot.lisp](../boot/boot.lisp) to compile the 19
+   top-level `src/*.blade` modules into `blade0`. The boot compiler erases
+   proof annotations. It does not verify them.
+3. Every subsequent stage compiles the same ordered list of Blade modules.
+   [The standard library](../src/std/) is a separate input, not part of this
+   self-compile.
 
-| Mode | Compiler chain | Required byte equality |
+| Mode | Builds | Required byte equality |
 | --- | --- | --- |
-| Dev | `blade0` builds `blade1` which builds `blade2` | `blade1` and `blade2` |
-| Release | `blade0` builds `blade_rel0` which builds `blade_rel2`. `blade1` builds `blade_rel`. | All three Release images |
+| Dev | `blade0 → blade1 → blade2` | `blade1 = blade2` |
+| Release | `blade0 → blade_rel0 → blade_rel2` and `blade1 → blade_rel` | `blade_rel0 = blade_rel2 = blade_rel` |
 
-The Dev and Release chains run in parallel. The extra Release build checks
-that both `blade0` and `blade1` produce the same compiler. While three compiler
-processes rebuild the images, the driver runs each first image's `verify`
-command on itself. Both checks and all byte comparisons must pass.
+The driver starts the first Dev and Release builds in parallel. It runs each
+first image's `verify` command on itself while the next images compile. The
+extra Release build from Dev checks that the result does not depend on which
+of those compilers produced it. Success means the audits and comparisons
+passed for these inputs. A compiler that reproduces its own bug can reach a
+fixed point. The seed code, host and compiler implementations remain trusted.
 
-These comparisons establish fixed points for these inputs. A compiler that
-reproduces a bug can also reach a fixed point.
+## Compact S1
 
-## Compilation and verification
+The [S1 grammar](../grammar/blade.ebnf) describes the source syntax. The
+[Core grammar](../grammar/blade_core.ebnf) excludes vector types. Neither
+specifies which programs a backend can compile. [Lex](../src/lex.blade)
+combines an opening parenthesis and its head into a single token.
+[Parse](../src/parse.blade) uses LL(1) tables to produce a preorder tree.
 
-[Main](../src/main.blade) selects the compilation path by command syntax, not
-by optimization mode or file count. Both paths tokenize and parse source.
-The [S1 grammar](../grammar/blade.ebnf) and [Core grammar](../grammar/blade_core.ebnf)
-describe syntax. Neither guarantees that a program can be compiled.
+- Put all axioms immediately after `(import ...)`. Even a metadata declaration
+  ends the axiom section. Axioms describe assumptions, not proved results.
+- Omitted `(uses)` means no declared capabilities. The default heap bound is
+  zero. The stack and step bounds are required. In a `spec`, omitting
+  `(requires true)` leaves the precondition unrestricted. An `ensures` clause
+  is still required. Constant-time checking is opt-in with `(meta ct true)`.
+- A dotted atom can name a field such as `a.used` or an enum tag such as
+  `Result.Ok`. A field can be assigned to, but a tag cannot. The explicit forms
+  `(field a used)` and `(tag Result Ok)` remain available. A declared name
+  containing a dot is not automatically a projection.
+- A struct can put `(inv ...)` after its layout and before its fields. In
+  [Arena](../src/arena.blade), `(inv (<= self.used (len self.data)))` refers
+  to the struct through `self`. The audit checks field names and retains the
+  invariant. Its presence does not prove preservation by every write.
 
-Declare all axioms together immediately after the module's import list.
-A later axiom is a syntax error, even after a metadata declaration.
-Run `build/bootstrap/blade_rel fmt FILE` to print canonical source. It leaves
-one blank line before each declaration and before each function body,
-with no blank lines inside the body.
+`blade_rel fmt FILE` prints canonical source with one blank line before each
+declaration and function body. It does not rewrite files in place.
+`check` and `core` check Core syntax, not types or proofs. `audit` accepts full
+S1. It requires a `spec` on every exported function and rejects some vacuous
+contracts. It prints a compact view of exports, axioms and transitive trust
+dependencies. Private assumptions can appear through imports. A missing
+dependency is reported as external.
 
-### `--mode=dev|release MODULE... -o OUTPUT`
+[check.sh](../check.sh) checks `src/` by default. It compares each file with
+its formatted bytes, compares Dev and Release audits, and rejects duplicate
+modules or undeclared external imports. Use `--external NAME` for an intended
+external dependency. Use `--full` for full S1 instead of Core. To inspect
+all function headers, including private ones, the compiler contract tests
+use [Fmt.audit](../src/fmt.blade), not the compact public view.
 
-This form selects [Direct](../src/direct.blade) even with a single input.
-The bootstrap uses this interface to rebuild the compiler.
-Supply all imported modules and one exported `main` with no parameters and a
-`u64` result. Direct resolves names, checks layouts and types, and emits x86-64
-code with a stack calling convention. It patches calls and writes an ELF file.
+## Native x86-64 interfaces
 
-Direct generates verification conditions for field extents, the internal
-frame limit, selected literal arithmetic and guarded indexing. For an index
-it checks the emitted comparison and trap branch before assuming the index is
-in range. A failed guard exits the program with status 255. This is not a
-proof that the guard will succeed. Direct does not verify arbitrary function
-contracts or replay a translation certificate for the whole program.
+[Main](../src/main.blade) chooses the pipeline by command syntax. The number
+of files does not select the verifier.
 
-### `dev|release INPUT OUTPUT MANIFEST`
+| Command after `blade_rel` | Result |
+| --- | --- |
+| `build MODULE... -o ELF` | Native Release build gated on machine-code audit |
+| `--mode=dev MODULE... -o ELF` or `--mode=release MODULE... -o ELF` | Direct compilation without the final audit gate |
+| `--mode=trace MODULE... -o ELF` | Direct compilation with selected trace events on stderr |
+| `verify ELF` | Standalone audit of a supported native image |
+| `dev INPUT ELF MANIFEST` or `release INPUT ELF MANIFEST` | Single-module translation with certificate replay |
 
-This interface accepts a single module with unsigned integers, booleans and
-slices. It limits input to 1 MiB, 64 functions and 256 intermediate instructions
-per function. The entry point `main` can take one `u64` argument, the number of
-command-line arguments excluding the program name, or no arguments.
+### Direct compilation
 
-[Check](../src/check.blade) checks types and effects. [Mir](../src/mir.blade)
-lowers functions to numbered instructions. [Vcgen](../src/vcgen.blade) generates
-conditions from these instructions, including arithmetic, indexing and
-supported assertions, postconditions and loop annotations.
+[Direct](../src/direct.blade) resolves modules, checks layouts, types and
+recursive type positivity, and emits a stack-ABI ELF. Supply every imported
+module and one exported `main` with no parameters and a `u64` result. The
+bootstrap uses `--mode` and performs separate audits. The native benchmarks
+use raw Release output. [Release optimizations](../src/relopt.blade) can use
+instructions outside the audit decoder's subset. A successful `--mode` build
+therefore need not pass `verify`.
 
-The backend optimizes, encodes and links the program. [TVal](../src/tval.blade)
-builds and replays a translation certificate before Main writes either file.
-The `BTV1` manifest contains the exact ELF image and maps instruction locations.
-Replay also needs the intermediate instructions and code generation plans.
-To use this interface on the [example](../README.md#compile-a-program), run:
+Direct checks selected arithmetic and field extents. Its contract checker
+handles a restricted unsigned interval fragment, including literal bounds,
+index preconditions and some affine results. It checks supported calls,
+returns and loop obligations. It does not prove arbitrary predicates. For a
+guarded index it checks the emitted comparison and trap path before assuming
+that the index is in range on fall-through. A failing guard exits with status
+255. Checking the guard does not prove that it will never fire.
+
+For example, [the multi-module fixtures](../test/multimodule/) exercise
+an unsigned successor function and an indexed read. The tests include
+invalid callers as well as a compiler with altered proof certificates.
+
+Two optional flags precede the input files:
+
+- `--nonfunc` checks a restricted cost and termination model. It counts
+  cumulative mapping requests and structural steps, including declared
+  callee costs. Unsupported costs or rankings fail this check. These are not
+  measurements of resident memory or elapsed time.
+- `--cache` uses [interface and proof records](../src/cache.blade) beside the
+  source files. Interface hashes include dependency digests and headers,
+  including private assumptions. A proof hit supplies a certificate, not a
+  verdict. The compiler regenerates the condition and replays the certificate.
+  Corrupt records are errors, not cache misses.
+
+### Native audit
+
+[TVal](../src/tval.blade) checks the supported ELF layout, code and embedded
+`BLADETV1` function table. It decodes control flow and checks frame use,
+stack depths, calls and declared stack bounds. Unsupported instructions and
+unbounded call cycles are rejected. A stack-fuel guard bounds recursive
+entry by trapping on exhaustion. It is not a termination proof.
+
+For functions marked `ct`, the decoder also tracks possible secret flow to
+branches, addresses and restricted instructions. This is a machine policy,
+not a hardware timing guarantee. Trace comparisons cover only the inputs
+run. Standalone `verify` checks the image and its embedded policy, not a
+correspondence to a supplied source program. It does not authenticate the
+image or validate other architectures.
+
+### Single-module certificate
+
+This interface accepts a smaller subset with unsigned integers, booleans
+and slices. It limits source to 1 MiB, functions to 64 and intermediate
+instructions to 256 per function. `main` accepts no arguments or a `u64`
+argument count excluding the program name. With the [README example](../README.md#compile-a-program):
 
 ```sh
-./build/bootstrap/blade_rel release build/demo.blade build/checked build/demo.btv
+build/blade_rel release build/demo.blade build/checked build/demo.btv
 ```
 
-### Shared proof checks
+[Check](../src/check.blade) checks types and effects. [Mir](../src/mir.blade)
+lowers the program. [Vcgen](../src/vcgen.blade) generates conditions for
+arithmetic, indexing and supported annotations. After optimization and
+linking, TVal constructs and replays a translation certificate before Main
+writes the ELF and `BTV1` manifest. The manifest records the image and
+instruction locations. Replay also needs the intermediate instructions and
+code generation plans. It is not the input to `verify`.
 
-In both modes, each generated condition needs a certificate from
-[Solver](../src/solver.blade) that [Kernel](../src/kernel.blade) accepts.
-Unknown results and failed replay stop compilation. These checks depend on
-the compiler generating the right conditions. They do not establish general
-memory safety, termination, constant-time execution or all declared bounds.
+Both pipelines rely on [Kernel](../src/kernel.blade) to check certificates
+for the proof obligations they generate. A failed proof or replay stops
+compilation. This does not check that every necessary obligation was
+generated. The frontend, obligation generation, kernel and machine models
+are part of the trust boundary.
 
-## Retiring host tools
+## Cross-target writers
 
-None of the C, assembly or Python files under `grammar/`, `test/` or `bench/`
-are bootstrap inputs. Keep each check until its replacement covers the same
-positive and negative cases. Audit standalone targets as well as
-[test/run_all.py](../test/run_all.py) before deleting a helper.
+These commands take one source file and use neither the x86-64 audit nor
+the single-module certificate pipeline.
 
-- [ ] Replace `grammar/tool/` and the grammar and audit tests once native tools
-  match syntax rejection, canonical formatting and audit coverage. Preserve
-  grammar conflict checks and the examples used by other tests.
-- [ ] Replace `test/*_native.c` and the frontend, middle, proof, backend and
-  library Python tests with native tests that retain mutation and differential
-  coverage. Keep the `test/test_*.py` seed, bootstrap and contract checks until
-  the native runner covers them. Replace `test/run_all.py` only with equivalent
-  suite coverage, failure status and JSON reporting.
-- [ ] Replace `bench/blade/check.py`, its C headers and `bench/self_compile.py`
-  once native runs cover all eight workloads, input and output comparisons,
-  checksums and compile timings. Keep `bench/ref_c/` as the independent baseline.
-  The separate `test/bench_lisp0_boot.py` compares Lisp runtimes and compilers.
-- [ ] Retire `test/proof_kernel/` and `test/solver/` only after independent replay
-  covers their proof formats, wide traces and invalid certificates.
-- [ ] Retire `test/elf_audit/` and `test/trans_val/` only after independent binary
-  checks cover their stack, secret-flow and translation counterexamples.
+```sh
+build/blade_rel build --target=arm64 test/arm64/hello.blade -o build/hello.arm64
+build/blade_rel build --target=wasm32 test/wasm32_native/fib.blade -o build/fib.wasm
+```
 
-The suites in `test/agent_cli`, `test/dst`, `test/isa_x86_64`, `test/nonfunc` and
-`test/wasm32_tval` exercise separate protocols, simulations, machine models,
-resource checks and WebAssembly translation. A native compiler build does not
-replace these tests.
+- [ARM64](../src/arm64.blade) encodes an explicit `(meta arm64 ...)`
+  instruction list and optional bytes or words into a Linux ELF. This is
+  not general Core cross-compilation. The [native tests](../test/arm64/check.sh)
+  check headers, instructions, data and rejected inputs without running an
+  ARM guest.
+- [Wasm32](../src/wasm32.blade) emits freestanding WebAssembly for a subset
+  with i32 operations and named calls. Slice parameters are byte addresses.
+  The host supplies sufficient disjoint storage. `(meta linear-memory true)`
+  enables additional memory operations and stack-only i64, f32 and v128
+  values. Memory bounds are not individual slice bounds.
+
+## Independent tests
+
+The native test runner needs neither Python nor a C compiler. Separate host
+oracles compare results against other implementations. The optional
+[test runner](../test/run_all.py) uses Python 3, Make, GCC, Clang, binutils
+and sanitizer runtimes. Its JSON output lists the suites actually run.
+The native benchmark comparison uses [reference C](../bench/ref_c/) only
+when `--compare-c` is requested.
+
+`make -C test/wasm32_native bench` uses Node.js, Clang and a WebAssembly
+linker. The [harness](../test/wasm32_native/canonical.mjs) compares bytes
+from three Blade compiler stages, runs dedicated WebAssembly kernels in V8
+and checks full workload outputs. With Clang 21, all eight Blade modules
+were smaller than the corresponding stripped `-Oz` reference modules
+(4,700 versus 6,629 bytes total). This compares module size, not speed or
+coverage of the native language.
