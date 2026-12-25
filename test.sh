@@ -74,7 +74,7 @@ if [ "$full" -eq 1 ]; then
     run 'CLI exit contracts' cli_exit_controls ./test/blade/check_cli_errors.sh build
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
-    run 'native CT verification' 'ct_verified_images ct_rejected_images' ./test/blade/check_ct_verify.sh build
+    run 'native CT verification' 'ct_verified_images ct_rejected_images ct_rejected_builds' ./test/blade/check_ct_verify.sh build
     printf '    %s\n' "$output"
     run 'ChaCha20-Poly1305' 'rfc8439_vectors edge_lengths tamper_bits ct_trace_pairs' \
         ./test/blade/check_chacha20.sh --built build

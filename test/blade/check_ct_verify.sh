@@ -129,4 +129,79 @@ for mode in dev release; do
     check 0
     summary_controls
 done
-printf 'ct_verified_images=%d ct_rejected_images=%d crypto_modules=5\n' "$verified" "$rejected"
+
+# Verify the linked image with both verifiers. A rejected Release build
+# must fail in the audit (8), not earlier, and publish no executable.
+crypto_image() {
+    want=$1
+    shift
+    for mode in dev release; do
+        case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
+        "$cc" --mode="$mode" --nonfunc "$@" -o "$tmp/image"
+        check "$want"
+        if [ "$want" = 0 ]; then "$tmp/image"; fi
+    done
+    mode=build
+    rm -f "$tmp/image"
+    rc=0
+    "$bin/blade_rel" build --nonfunc "$@" -o "$tmp/image" || rc=$?
+    if [ "$rc" != "$want" ]; then
+        printf '%s: expected build exit %d, got %d\n' "$case" "$want" "$rc" >&2
+        exit 1
+    fi
+    if [ "$want" = 0 ]; then
+        check 0
+        "$tmp/image"
+    else
+        [ ! -e "$tmp/image" ] || { echo "$case: published rejected image" >&2; exit 1; }
+        refused=$((refused+1))
+    fi
+}
+
+set -- "$std/ct.blade" "$std/sha256.blade" "$std/hmac.blade" "$std/hkdf.blade" \
+    "$std/blake2s.blade" "$std/sha512.blade" "$std/chacha20.blade" \
+    "$std/x25519.blade" "$std/ed25519.blade" "$std/aead_stream.blade"
+driver=test/blade/ct_verify_crypto.blade
+for source in "$@" "$driver"; do
+    functions=$(grep -c '^  (fn ' "$source")
+    if [ "$functions" -ne "$(grep -Fxc '    (meta ct true)' "$source")" ]; then
+        printf '%s: expected CT metadata on every function\n' "$source" >&2
+        exit 1
+    fi
+done
+case=crypto
+refused=0
+crypto_image 0 "$@" "$driver"
+
+# Change one public argument at a time. A branch or table index derived
+# from any module's output must fail with the libraries left untouched.
+for source in "$@"; do
+    case $source in
+        */ct.blade)          arg='(u8 equal)' ;;
+        */sha256.blade)      arg='(at hash 0)' ;;
+        */hmac.blade)        arg='(at tag 0)' ;;
+        */hkdf.blade)        arg='(at derived 0)' ;;
+        */blake2s.blade)     arg='(at blake 0)' ;;
+        */sha512.blade)      arg='(at wide 0)' ;;
+        */chacha20.blade)    arg='(at cipher 0)' ;;
+        */x25519.blade)      arg='(at point 0)' ;;
+        */ed25519.blade)     arg='(at signature 0)' ;;
+        */aead_stream.blade) arg='(at frame 8)' ;;
+        *) echo "missing secret control for $source" >&2; exit 1 ;;
+    esac
+    for op in branch lookup; do
+        case=$source/$op
+        matches=0
+        while IFS= read -r line; do
+            if [ "$line" = "      (call $op 0)" ]; then
+                line="      (call $op $arg)"
+                matches=$((matches+1))
+            fi
+            printf '%s\n' "$line"
+        done <"$driver" >"$tmp/control.blade"
+        [ "$matches" = 1 ] || { echo "$case: expected one control site" >&2; exit 1; }
+        crypto_image 8 "$@" "$tmp/control.blade"
+    done
+done
+printf 'ct_verified_images=%d ct_rejected_images=%d crypto_modules=%d ct_rejected_builds=%d\n' \
+    "$verified" "$rejected" "$#" "$refused"
