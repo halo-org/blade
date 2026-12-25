@@ -1,0 +1,223 @@
+(module Compress
+  (export BlockStatus BlockResult compress-block decompress-block)
+  (import)
+
+  (meta format
+    "Tagged LZ77. A little-endian u16 gives the exact decoded size. Tags 0..127 introduce tag+1 literal bytes. Tags 128..255 copy tag-124 bytes forward from a positive little-endian u16 distance behind the output cursor. The block ends exactly at the declared size, with no padding or checksum.")
+
+  (meta buffers
+    "Use disjoint input and output. On success size counts bytes written. On failure size is zero and the output may contain a partial prefix. A short decode buffer takes precedence over malformed payload data. The encoder needs at most 2+n+ceil(n/128) bytes for n input bytes. A match saves at least one byte, covering a split literal run.")
+
+  (enum BlockStatus u32
+    (Ok 0)
+    (NoSpace 1)
+    (TooLarge 2)
+    (Malformed 3))
+
+  (struct BlockResult (layout 16 8)
+    (size u64 0)
+    (status BlockStatus 8))
+
+  (fn little16 (params (input (slice u8)) (i u64)) u64
+    (uses (read input))
+    (bounds (stack 40) (heap 0) (steps 15))
+    (spec
+      (requires (< i (len input)) (>= (- (len input) i) 2))
+      (ensures (<= result 65535) (== result (little-endian-word input i))))
+
+    (body
+      (return (| (u64 (at input i)) (<< (u64 (at input (+ i 1))) 8)))))
+
+  (fn prefix (params (input (slice u8)) (a u64) (b u64)) u64
+    (uses (read input))
+    (bounds (stack 56) (heap 0) (steps 3545))
+    (spec
+      (requires (< a b) (< b (len input)) (<= (len input) 65535))
+      (ensures
+        (<= result 131)
+        (<= result (- (len input) b))
+        (equal-prefix input a b result)))
+
+    (body
+      (for i 0 131
+        (body
+          (when (or (== (+ b i) (len input)) (!= (at input (+ a i)) (at input (+ b i))))
+            (body
+              (return i)))))
+
+      (return 131)))
+
+  (meta dictionary
+    "Hash four bytes to the most recent position plus one. Zero means unseen. The last possible insertion is at 65531. A collision can only lose a match because prefix compares every byte.")
+
+  (fn compress-block (params (input (slice u8)) (out (mut-slice u8))) BlockResult
+    (uses (read input) (write out))
+    (bounds (stack 8504) (heap 0) (steps 247787910))
+    (spec
+      (requires (disjoint input out))
+      (ensures
+        (<= result.size (len out))
+        (implies (== result.status BlockStatus.Ok) (tagged-lz77 out result.size input))
+        (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
+
+    (body
+      (let n (len input))
+      (when (> n 65535)
+        (body
+          (return (BlockResult 0 BlockStatus.TooLarge))))
+      (when (< (len out) 2)
+        (body
+          (return (BlockResult 0 BlockStatus.NoSpace))))
+      (put out 0 n)
+      (put out 1 (>> n 8))
+      (var table (array u16 4096))
+      (var pos u64 0)
+      (var used u64 2)
+      (var run u64 0)
+      (var tag u64 0)
+      (for step 0 65535
+        (invariant (<= pos n) (<= used (len out)) (< run 128))
+        (body
+          (when (== pos n)
+            (body
+              (return (BlockResult used BlockStatus.Ok))))
+          (var length u64 0)
+          (var distance u64 0)
+          (when (>= (- n pos) 4)
+            (body
+              (let key (| (little16 input pos) (<< (little16 input (+ pos 2)) 16)))
+              (let slot (& (>> (* key 2654435761) 20) 4095))
+              (let saved (u64 (at table slot)))
+              (put table slot (+ pos 1))
+              (when (!= saved 0)
+                (body
+                  (let previous (- saved 1))
+                  (set! length (prefix input previous pos))
+                  (set! distance (- pos previous))))))
+          (if (>= length 4)
+            (body
+              (when (< (- (len out) used) 3)
+                (body
+                  (return (BlockResult 0 BlockStatus.NoSpace))))
+              (put out used (+ length 124))
+              (put out (+ used 1) distance)
+              (put out (+ used 2) (>> distance 8))
+              (set! used (+ used 3))
+              (set! pos (+ pos length))
+              (set! run 0))
+            (body
+              (when (== run 0)
+                (body
+                  (when (== used (len out))
+                    (body
+                      (return (BlockResult 0 BlockStatus.NoSpace))))
+                  (set! tag used)
+                  (set! used (+ used 1))))
+              (when (== used (len out))
+                (body
+                  (return (BlockResult 0 BlockStatus.NoSpace))))
+              (put out tag run)
+              (put out used (at input pos))
+              (set! used (+ used 1))
+              (set! pos (+ pos 1))
+              (set! run (& (+ run 1) 127))))))
+
+      (return (BlockResult used BlockStatus.Ok))))
+
+  (meta overlap
+    "Copy in increasing order, not as a snapshot. When distance is less than length, each read still precedes its destination and may use a byte just written by the same match.")
+
+  (fn expand
+    (params
+      (input (slice u8))
+      (out (mut-slice u8))
+      (source u64)
+      (dest u64)
+      (length u64)
+      (match bool)) unit
+    (uses (read input) (write out))
+    (bounds (stack 56) (heap 0) (steps 4724))
+    (spec
+      (requires
+        (<= length 131)
+        (<= dest (len out))
+        (<= length (- (len out) dest))
+        (select match
+          (< source dest)
+          (and (<= source (len input)) (<= length (- (len input) source)))))
+      (ensures (expanded-run input (old out) out source dest length match)))
+
+    (body
+      (for i 0 131
+        (body
+          (when (== i length)
+            (body
+              (return unit)))
+          (if match
+            (body
+              (put out (+ dest i) (at out (+ source i))))
+            (body
+              (put out (+ dest i) (at input (+ source i)))))))
+
+      (return unit)))
+
+  (fn decompress-block (params (input (slice u8)) (out (mut-slice u8))) BlockResult
+    (uses (read input) (write out))
+    (bounds (stack 360) (heap 0) (steps 321126470))
+    (spec
+      (requires (disjoint input out))
+      (ensures
+        (<= result.size (len out))
+        (implies (== result.status BlockStatus.Ok) (decoded-lz77 input out result.size))
+        (implies (!= result.status BlockStatus.Ok) (== result.size 0))))
+
+    (body
+      (when (< (len input) 2)
+        (body
+          (return (BlockResult 0 BlockStatus.Malformed))))
+      (let size (little16 input 0))
+      (when (> size (len out))
+        (body
+          (return (BlockResult 0 BlockStatus.NoSpace))))
+      (var pos u64 2)
+      (var used u64 0)
+      (for step 0 65536
+        (invariant (<= pos (len input)) (<= used size) (<= size (len out)))
+        (body
+          (when (== used size)
+            (body
+              (when (!= pos (len input))
+                (body
+                  (return (BlockResult 0 BlockStatus.Malformed))))
+              (return (BlockResult used BlockStatus.Ok))))
+          (when (== pos (len input))
+            (body
+              (return (BlockResult 0 BlockStatus.Malformed))))
+          (let tag (u64 (at input pos)))
+          (set! pos (+ pos 1))
+          (let match (>= tag 128))
+          (let length (+ (& tag 127) (select match 4 1)))
+          (when (> length (- size used))
+            (body
+              (return (BlockResult 0 BlockStatus.Malformed))))
+          (var source u64 pos)
+          (if match
+            (body
+              (when (< (- (len input) pos) 2)
+                (body
+                  (return (BlockResult 0 BlockStatus.Malformed))))
+              (let distance (little16 input pos))
+              (when (or (== distance 0) (> distance used))
+                (body
+                  (return (BlockResult 0 BlockStatus.Malformed))))
+              (set! source (- used distance))
+              (set! pos (+ pos 2)))
+            (body
+              (when (> length (- (len input) pos))
+                (body
+                  (return (BlockResult 0 BlockStatus.Malformed))))
+              (set! pos (+ pos length))))
+          (call expand input out source used length match)
+          (set! used (+ used length))))
+
+      (return (BlockResult 0 BlockStatus.Malformed)))))
