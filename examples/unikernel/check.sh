@@ -1,7 +1,8 @@
 #!/bin/bash
 # After ./bootstrap.sh build. Emit and inspect the guest, never execute it on the host.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 D=${1:-build}
 source=examples/unikernel/metal.blade
 image=$D/metal.elf
@@ -22,6 +23,7 @@ done
 "$D/metal" "$image"
 "$D/metal-dev" "$image"
 
+"$D/blade1" --mode=dev test/blade/image_fixture.blade -o "$D/image-fixture"
 bad=$(mktemp)
 trap 'rm -f "$bad"' EXIT
 count=0
@@ -35,12 +37,11 @@ reject() {
     count=$((count + 1))
 }
 change() {
-    cp "$image" "$bad"
-    printf '%b' "\\x$2" | dd of="$bad" bs=1 seek="$(($1))" conv=notrunc status=none
+    "$D/image-fixture" "$(($1))" "$((16#$2))" <"$image" >"$bad"
     reject 4 "$1"
 }
-head -c 24575 "$image" >"$bad"; reject 3 short
-cp "$image" "$bad"; printf X >>"$bad"; reject 3 long
+"$D/image-fixture" 24575 <"$image" >"$bad"; reject 3 short
+"$D/image-fixture" 24577 <"$image" >"$bad"; reject 3 long
 # ELF ident, machine, entry, program count, segment flags and sizes.
 for pos in 0 4 18 24 56 68 104 124 152 160; do change "$pos" ff; done
 # Multiboot2 magic, architecture, length, checksum, entry tag and end tag.
@@ -53,4 +54,5 @@ change 0x1000 00; change 0x1008 03; change 0x2001 40; change 0x3000 83; change 0
 change 0x45c0 03; change 0x4800 03; change 0x480f 00; change 0x4857 00; change 0x4830 03
 # GDT, GDTR, IDTR, gate selector and the last IDT reserved byte.
 change 0x80d 00; change 0x818 00; change 0x820 00; change 0x5002 00; change 0x5fff 01
-printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d\n' "$count"
+printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d checks=%d\n' \
+    "$count" "$((2048 + 256 + 8 + count))"
