@@ -12,6 +12,7 @@ for mode in dev release; do
     "$cc" --mode="$mode" bench/blade/lib/{bits32,load8,splat8}.blade \
         test/blade/loop_check.blade -o "$d/test"
     if [[ $mode == release ]]; then
+        grep -aqF $'\x40\x84\xc6' "$d/leaf"
         grep -aqF $'\x99\x29\xd0\xd1\xf8\x48\x63\xc8' "$d/test"
         grep -aqF $'\xc4\xc1\x40\x58\xff' "$d/test"
         grep -aqF $'\x0f\x4d\xc2' "$d/leaf"
@@ -31,7 +32,8 @@ for mode in dev release; do
         'one short float at the end of the last split group' \
         'field lower 3 4 5 6 7 8 9 10 11 12' \
         'field wide 3 4 5 6 7 8 9 10 11 12 13' \
-        'field upper 3 4 5 6 7 8 9 10 11 12 13 14'; do
+        'field upper 3 4 5 6 7 8 9 10 11 12 13 14' \
+        'lazy divisor 3 4 5 6 7 8 9 10 11 12 13 14 15'; do
         status=0
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
