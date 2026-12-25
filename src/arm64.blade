@@ -218,7 +218,7 @@
   (meta registers
     "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Locals used most often get x19..28, saved at entry. Leaves prefer x8..11, x14, x16 and x17. Other locals use SP-relative slots.")
 
-  (struct AState (layout 272 8)
+  (struct AState (layout 280 8)
     (ir (slice u8) 0)
     (out (ref Buffer) 16)
     (cur u64 24)
@@ -244,7 +244,8 @@
     (branch u64 232)
     (leaf bool 240)
     (epilogues (mut-slice u64) 248)
-    (exit-pc u64 264))
+    (exit-pc u64 264)
+    (base-reg u64 272))
 
   (fn pick-byte (params (a (ref AState))) u64
     (uses (write a))
@@ -296,7 +297,7 @@
         (body
           (call put-word a (+ (+ 0x12800000 d) (<< (^ v 0xffffffff) 5)))
           (return unit)))
-      (when (== (& v 65535) 0)
+      (when (and (!= v 0) (== (& v 65535) 0))
         (body
           (call put-word a (+ (+ 0x52a00000 d) (<< (>> v 16) 5)))
           (return unit)))
@@ -463,6 +464,9 @@
           (set! (field a top) (+ top 1))
           (return unit)))
       (let i (- top 1))
+      (when (== home (field a base-reg))
+        (body
+          (set! (field a base-reg) 0)))
       (if (== home 0)
         (body
           (call put-word a (+ word (operand-reg a i))))
@@ -570,6 +574,9 @@
           (call put-word a (+ branch (<< (& (delta target here) 524287) 5)))))
       (return unit)))
 
+  (meta addresses
+    "An unmodified register local can reuse x12 = x15 + local across a straight-line sequence of accesses with scaled offsets. Drop this fact on control edges, calls, local writes, and scratch uses of x12. Fold literal addresses only if the full nonwrapping sum fits the addressing mode.")
+
   (fn emit-memory (params (a (ref AState)) (op u64)) unit
     (uses (write a))
     (bounds (stack 448) (steps 1048576))
@@ -635,17 +642,29 @@
               (set! base (- base 0x1000000))
               (set! mode (+ 0x204800 (<< r 16))))
             (body
-              (call put-word a (+ 0x8b0001ec (<< r 16)))
+              (when (or (< r 8) (!= r (field a base-reg)))
+                (body
+                  (call put-word a (+ 0x8b0001ec (<< r 16)))
+                  (set! (field a base-reg) (choose-word (< r 8) 0 r))))
               (set! rn 12)
               (when (or (>= (/ offset size) 4096) (!= (% offset size) 0))
                 (body
-                  (call load-imm a 13 offset)
-                  (call put-word a 0x8b0d018c)
+                  (set! (field a base-reg) 0)
+                  (if (< offset 4096)
+                    (body
+                      (call put-word a (+ 0x9100018c (<< offset 10))))
+                    (body
+                      (call load-imm a 13 offset)
+                      (call put-word a 0x8b0d018c)))
                   (set! offset 0)))))))
       (var d u64 i)
       (if store
         (body
-          (set! d (operand-reg a i))
+          (if (== (at (field a values-map) i) A64Imm)
+            (body
+              (set! d 31))
+            (body
+              (set! d (operand-reg a i))))
           (set! (field a top) address))
         (body
           (if (or (== op 42) (== op 256))
@@ -930,6 +949,9 @@
     (bounds (stack 576) (steps 8388608))
 
     (body
+      (when (or (<= op 16) (== op 112))
+        (body
+          (set! (field a base-reg) 0)))
       (when (== op 0)
         (body
           (call put-word a 0xd4200000)
@@ -976,11 +998,11 @@
       (return unit)))
 
   (meta allocation
-    "Rank locals by references, weighting each nested loop by four up to three levels. A first unconditional write at function scope kills the implicit zero. Keep this fact above the score. Unused slots need no initialization. The same allocation is reconstructed in both layout passes.")
+    "Rank locals by references, weighting each nested loop by four up to three levels. While scanning, homes holds the one-based depth of a dominating write. Forget nested writes at else and end. A read with no dominating write sets bit 32 of the score to request initialization from the parameter or implicit zero. The same allocation is reconstructed in both layout passes.")
 
   (fn assign-locals (params (a (ref AState)) (count u64) (end u64)) unit
     (uses (write a))
-    (bounds (stack 344) (steps 137438953472))
+    (bounds (stack 376) (steps 137438953472))
 
     (body
       (let start (field a cur))
@@ -1013,6 +1035,13 @@
               (when (and (== op 3) (< loops 3))
                 (body
                   (set! loops (+ loops 1))))))
+          (when (or (== op 5) (== op 11))
+            (body
+              (for i 0 count
+                (body
+                  (when (> (at homes i) depth)
+                    (body
+                      (put homes i 0)))))))
           (when (== op 11)
             (body
               (set! depth (- depth 1))
@@ -1021,12 +1050,20 @@
             (body
               (let slot (field a arg))
               (var rank u64 (at scores slot))
-              (when (and (== rank 0) (and (== depth 0) (!= op 32)))
+              (when (== (at homes slot) 0)
                 (body
-                  (set! rank A64Imm)))
+                  (if (== op 32)
+                    (body
+                      (set! rank (| rank A64Imm)))
+                    (body
+                      (put homes slot (+ depth 1))))))
               (put scores slot (+ rank (<< 1 (* loops 2))))))))
 
       (set! (field a cur) start)
+      (for i 0 count
+        (body
+          (put homes i 0)))
+
       (let free (choose-word (field a leaf) 7 0))
       (for r 0 (+ free 10)
         (body
@@ -1076,7 +1113,7 @@
       (for i 0 count
         (body
           (let score (at scores i))
-          (when (and (> score 0) (< score A64Imm))
+          (when (>= score A64Imm)
             (body
               (let home (at homes i))
               (if (== home 0)
@@ -1108,6 +1145,7 @@
           (return unit)))
       (call enter-frame a params-n count)
       (set! (field a exit-pc) (at (field a epilogues) id))
+      (set! (field a base-reg) 0)
       (set! (field a top) 0)
       (set! (field a depth) 0)
       (set! (field a branch) 0)
@@ -1178,12 +1216,44 @@
           (call put-word a 0xd65f03c0)))
       (return unit)))
 
+  (meta tables
+    "Store two table words at a time. The positive signed STP displacement covers 64 words. Advance a temporary base by 256 bytes on each boundary and use STR for an unpaired tail.")
+
+  (fn store-table (params (a (ref AState)) (words u64)) unit
+    (uses (write a))
+    (bounds (stack 232) (steps 1073741824))
+
+    (body
+      (var base u64 15)
+      (for i 0 words
+        (body
+          (var x u64 0)
+          (for j 0 4
+            (body
+              (set! x (| x (<< (pick-byte a) (* 8 j))))))
+
+          (call load-imm a (+ 12 (% i 2)) x)
+          (if (== (% i 2) 0)
+            (body
+              (when (== (+ i 1) words)
+                (body
+                  (call put-word a (+ 0xb90001ec (<< i 10))))))
+            (body
+              (let index (% (- i 1) 64))
+              (when (and (== index 0) (> i 1))
+                (body
+                  (call put-word a (+ 0x9104000e (<< base 5)))
+                  (set! base 14)))
+              (call put-word a (+ (+ 0x2900340c (<< base 5)) (<< index 15)))))))
+
+      (return unit)))
+
   (meta sections
     "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. Signatures pack a parameter count and an optional u32 result. Recreate the immutable word table at linear offset zero before entering run.")
 
   (fn linear-header (params (a (ref AState))) bool
     (uses (write a))
-    (bounds (stack 304) (steps 1099511627776))
+    (bounds (stack 352) (steps 1099511627776))
 
     (body
       (set! (field a cur) 8)
@@ -1244,15 +1314,7 @@
               (when (> bytes 16384)
                 (body
                   (return false)))
-              (for i 0 (/ bytes 4)
-                (body
-                  (var x u64 0)
-                  (for j 0 4
-                    (body
-                      (set! x (| x (<< (pick-byte a) (* 8 j))))))
-
-                  (call load-imm a 12 x)
-                  (call put-word a (+ 0xb90001ec (<< i 10)))))))
+              (call store-table a (/ bytes 4))))
           (set! (field a cur) end)))
 
       (when (or (>= (field a entry) (field a count)) (== (field a start) 0))
@@ -1265,7 +1327,7 @@
 
   (fn a64-linear (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 102632) (heap 2105344) (steps 576460752303423488))
+    (bounds (stack 102640) (heap 2105344) (steps 576460752303423488))
 
     (body
       (var tmp Buffer)
@@ -1324,7 +1386,7 @@
 
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 103032) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 103040) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
