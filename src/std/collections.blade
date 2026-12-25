@@ -1,0 +1,285 @@
+(module Collections
+  (export bit-get bit-set bit-clear bit-count bit-first-zero Map Lookup map-init map-get
+    map-put map-delete map-count)
+  (import)
+
+  (meta bits
+    "Bit zero is the least significant bit of the first word. Reading beyond the slice yields false. A write returns true only when it changes a bit. bit-first-zero returns the capacity in bits if every bit is set. Whole-slice queries accept up to 1048576 words, the literal loop bound used for cost checking.")
+
+  (fn bit-get (params (words (slice u64)) (index u64)) bool
+    (uses (read words))
+    (bounds (stack 40) (heap 0) (steps 23))
+    (spec
+      (ensures (== result (and (< (>> index 6) (len words)) (member words index)))))
+
+    (body
+      (let i (>> index 6))
+      (return (and (< i (len words)) (!= (& (at words i) (<< 1 (& index 63))) 0)))))
+
+  (fn bit-set (params (words (mut-slice u64)) (index u64)) bool
+    (uses (write words))
+    (bounds (stack 48) (heap 0) (steps 38))
+    (spec
+      (ensures
+        (== words (include-if-in-range (old words) index))
+        (== result (!= words (old words)))))
+
+    (body
+      (let i (>> index 6))
+      (when (>= i (len words))
+        (body
+          (return false)))
+      (let mask (<< 1 (& index 63)))
+      (let word (at words i))
+      (put words i (| word mask))
+      (return (== (& word mask) 0))))
+
+  (fn bit-clear (params (words (mut-slice u64)) (index u64)) bool
+    (uses (write words))
+    (bounds (stack 64) (heap 0) (steps 40))
+    (spec
+      (ensures
+        (== words (exclude (old words) index))
+        (== result (!= words (old words)))))
+
+    (body
+      (let i (>> index 6))
+      (when (>= i (len words))
+        (body
+          (return false)))
+      (let mask (<< 1 (& index 63)))
+      (let word (at words i))
+      (put words i (& word (^ mask 0xffffffffffffffff)))
+      (return (!= (& word mask) 0))))
+
+  (meta population
+    "Accumulate two-bit, four-bit and byte counts in parallel. The final three additions sum the bytes without carrying between them.")
+
+  (fn population (params (x u64)) u64
+    (bounds (stack 72) (heap 0) (steps 52))
+    (spec
+      (ensures (<= result 64) (== result (ones x))))
+
+    (body
+      (let pairs (- x (& (>> x 1) 0x5555555555555555)))
+      (let groups (+ (& pairs 0x3333333333333333) (& (>> pairs 2) 0x3333333333333333)))
+      (let bytes (& (+ groups (>> groups 4)) 0x0f0f0f0f0f0f0f0f))
+      (let half (+ bytes (>> bytes 8)))
+      (let full (+ half (>> half 16)))
+      (return (& (+ full (>> full 32)) 127))))
+
+  (fn bit-count (params (words (slice u64))) u64
+    (uses (read words))
+    (bounds (stack 128) (heap 0) (steps 82837527))
+    (spec
+      (requires (<= (len words) 1048576))
+      (ensures (<= result (* (len words) 64)) (== result (cardinality words))))
+
+    (body
+      (assert (<= (len words) 1048576))
+      (var count u64 0)
+      (for i 0 1048576
+        (invariant (<= count (* i 64)))
+        (body
+          (when (== i (len words))
+            (body
+              (return count)))
+          (set! count (+ count (population (at words i))))))
+
+      (return count)))
+
+  (meta first-zero
+    "Adding one to a non-full word sets its first zero. Mask out the original ones to isolate that bit. Subtracting one produces a prefix of ones whose population is the index.")
+
+  (fn bit-first-zero (params (words (slice u64))) u64
+    (uses (read words))
+    (bounds (stack 136) (heap 0) (steps 105906198))
+    (spec
+      (requires (<= (len words) 1048576))
+      (ensures
+        (<= result (* (len words) 64))
+        (occupied-prefix words result)
+        (not (member words result))))
+
+    (body
+      (assert (<= (len words) 1048576))
+      (for i 0 1048576
+        (invariant (occupied-prefix words (* i 64)))
+        (body
+          (when (== i (len words))
+            (body
+              (return (* i 64))))
+          (let word (at words i))
+          (when (!= word 0xffffffffffffffff)
+            (body
+              (let low (& (+ word 1) (^ word 0xffffffffffffffff)))
+              (return (+ (* i 64) (population (- low 1))))))))
+
+      (return (* (len words) 64))))
+
+  (meta storage
+    "The caller keeps the three disjoint slices alive and exclusive to the map. Initialize before use. Invalid lengths leave the map and buffers unchanged. Capacity is a power of two from 1 through 1048576. State 0 is empty, 1 is occupied, 2 is deleted. No key or value is reserved. Deletion does not erase the backing key and value.")
+
+  (struct Map (layout 56 8)
+    (keys (mut-slice u64) 0)
+    (values (mut-slice u64) 16)
+    (states (mut-slice u64) 32)
+    (size u64 48))
+
+  (meta lookup
+    "map-get returns a found flag and a value, zero on a miss. map-put returns true on insertion or replacement, false when a new key would exceed capacity. map-delete returns true only for an existing key.")
+
+  (struct Lookup (layout 16 8)
+    (found bool 0)
+    (value u64 8))
+
+  (fn map-init
+    (params
+      (m (ref Map))
+      (keys (mut-slice u64))
+      (values (mut-slice u64))
+      (states (mut-slice u64))) bool
+    (uses (read keys values) (write m states))
+    (bounds (stack 48) (heap 0) (steps 16777283))
+    (spec
+      (requires (disjoint m keys values states))
+      (ensures
+        (== result (valid-capacity keys values states))
+        (implies result (and (map-valid m) (== m.size 0)))
+        (implies (not result) (== m (old m)))))
+
+    (body
+      (let cap (len states))
+      (when (or (== cap 0) (> cap 1048576))
+        (body
+          (return false)))
+      (when (or (!= cap (len keys)) (!= cap (len values)))
+        (body
+          (return false)))
+      (when (!= (& cap (- cap 1)) 0)
+        (body
+          (return false)))
+      (set! (field m keys) keys)
+      (set! (field m values) values)
+      (set! (field m states) states)
+      (set! (field m size) 0)
+      (for i 0 1048576
+        (body
+          (when (== i cap)
+            (body
+              (return true)))
+          (put states i 0)))
+
+      (return true)))
+
+  (meta probing
+    "Probe consecutive slots for at most one circuit. An empty slot ends the search. Remember the first tombstone but continue past it to avoid duplicating a live key. Return the matching slot, a reusable slot, or capacity if neither exists.")
+
+  (fn map-slot (params (m (ref Map)) (key u64)) u64
+    (uses (read m))
+    (bounds (stack 104) (heap 0) (steps 62914599))
+    (spec
+      (requires (map-valid m))
+      (ensures (<= result (len m.states)) (slot-for m key result)))
+
+    (body
+      (let states (field m states))
+      (let cap (len states))
+      (let mask (- cap 1))
+      (let start (& (^ key (>> key 32)) mask))
+      (var free u64 cap)
+      (for probe 0 1048576
+        (invariant (<= free cap))
+        (body
+          (when (== probe cap)
+            (body
+              (return free)))
+          (let i (& (+ start probe) mask))
+          (let state (at states i))
+          (if (== state 1)
+            (body
+              (when (== (at (field m keys) i) key)
+                (body
+                  (return i))))
+            (body
+              (when (== free cap)
+                (body
+                  (set! free i)))
+              (when (== state 0)
+                (body
+                  (return free)))))))
+
+      (return free)))
+
+  (fn map-get (params (m (ref Map)) (key u64)) Lookup
+    (uses (read m))
+    (bounds (stack 192) (heap 0) (steps 62914634))
+    (spec
+      (requires (map-valid m))
+      (ensures
+        (== result.found (contains-key m key))
+        (implies result.found (== result.value (lookup m key)))
+        (implies (not result.found) (== result.value 0))))
+
+    (body
+      (let i (map-slot m key))
+      (let states (field m states))
+      (when (and (< i (len states)) (== (at states i) 1))
+        (body
+          (return (Lookup true (at (field m values) i)))))
+      (return (Lookup false 0))))
+
+  (fn map-put (params (m (ref Map)) (key u64) (value u64)) bool
+    (uses (write m))
+    (bounds (stack 160) (heap 0) (steps 62914652))
+    (spec
+      (requires (map-valid m))
+      (ensures
+        (map-valid m)
+        (== result (or (contains-key (old m) key) (< (old m.size) (len m.states))))
+        (implies result (== (contents m) (bind (contents (old m)) key value)))
+        (implies (not result) (== m (old m)))))
+
+    (body
+      (let i (map-slot m key))
+      (let states (field m states))
+      (when (== i (len states))
+        (body
+          (return false)))
+      (when (!= (at states i) 1)
+        (body
+          (put states i 1)
+          (put (field m keys) i key)
+          (set! (field m size) (+ (field m size) 1))))
+      (put (field m values) i value)
+      (return true)))
+
+  (fn map-delete (params (m (ref Map)) (key u64)) bool
+    (uses (write m))
+    (bounds (stack 160) (heap 0) (steps 62914639))
+    (spec
+      (requires (map-valid m))
+      (ensures
+        (map-valid m)
+        (== result (contains-key (old m) key))
+        (== (contents m) (remove (contents (old m)) key))))
+
+    (body
+      (let i (map-slot m key))
+      (let states (field m states))
+      (when (or (== i (len states)) (!= (at states i) 1))
+        (body
+          (return false)))
+      (put states i 2)
+      (set! (field m size) (- (field m size) 1))
+      (return true)))
+
+  (fn map-count (params (m (ref Map))) u64
+    (uses (read m))
+    (bounds (stack 16) (heap 0) (steps 5))
+    (spec
+      (requires (map-valid m))
+      (ensures (<= result (len m.states)) (== result (cardinality (contents m)))))
+
+    (body
+      (return (field m size)))))

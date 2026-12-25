@@ -88,6 +88,8 @@ if [ "$full" -eq 1 ]; then
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths' ./test/blade/check_blake2s.sh build
     run 'verified CLI examples' example_checks ./test/blade/check_examples.sh build
     run 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls' ./test/blade/check_utf8.sh build
+    run 'bounded collections' 'collection_runs collection_audits collection_controls' \
+        ./test/blade/check_collections.sh build
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
     run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
