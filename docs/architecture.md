@@ -138,6 +138,38 @@ on stderr, keeping the compact trust view on stdout. `proved_clauses` and
 clauses. `unproved_export_clauses` is the subset that fails `--strict`.
 `unproved_bounds` counts explicit resource bounds separately.
 
+### Structured diagnostics
+
+[Diag](../src/diag.blade) renders compiler and verifier diagnostics to
+stderr with zero heap allocation. Every diagnostic reports an exit-aligned
+error code (`error[E001]` through `error[E056]`), the primary source
+location (`file:line:col`), a source excerpt with caret underline, optional
+secondary context spans (`:::`), and actionable notes or help. When an
+identifier, struct field, enum variant, keyword, or imported module name is
+not found, a bounded Levenshtein matcher (`edit-distance <= 2`) suggests the
+closest in-scope candidate.
+
+The pure analysis and verification modules stay free of Linux I/O and do not
+import `Diag`:
+
+- [Lex](../src/lex.blade) exports `token-label` for readable token names.
+- [Parse](../src/parse.blade) exports `parse-diagnose`, which reports the
+  failing token index, enclosing form open token, and expected token set.
+- [Check](../src/check.blade) exports `check-diagnose`, which reports the
+  failing node index, failure category, and declared versus required budgets
+  for the single-module certified pipeline.
+- [TVal](../src/tval.blade) exports `audit-diagnose`, which reports the
+  failing check, function index, code range, or declared versus measured
+  stack peak for ELF verification.
+
+[Main](../src/main.blade) and [Direct](../src/direct.blade) call these pure
+diagnostic functions only after a check fails, so successful compilations
+pay no diagnostic formatting cost. Direct records per-file byte spans in
+`Driver.files`, allowing semantic, contract, generic, proof, budget,
+sans-I/O, manifest, and native audit failures to map back to the exact
+source file and declaration across multi-module builds. Dev (`blade1`) and
+Release (`blade_rel`) emit byte-identical diagnostics for every error path.
+
 ## Native x86-64 interfaces
 
 [Main](../src/main.blade) chooses the pipeline by command syntax. The number

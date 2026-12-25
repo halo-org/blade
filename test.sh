@@ -195,6 +195,7 @@ if [ "$full" -eq 1 ]; then
     run 'kernel property tests' 'fuzz_proofs fuzz_words fuzz_false_goals' ./test/blade/check_kernel_fuzz.sh build
     run 'ARM64' 'arm64_checksums arm64_rejections' ./test/arm64/check.sh build
     run 'Wasm32 validation' 'wasm_pure_checks wasm_pure_controls' ./test/wasm32_native/check_pure.sh build
+    run 'diagnostics' 'diag_checks diag_controls' ./test/blade/check_diagnostics.sh build
 fi
 
 # Use one full-scale input per benchmark without collecting timing samples.
