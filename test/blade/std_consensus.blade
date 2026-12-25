@@ -1,0 +1,456 @@
+(module ConsensusTest
+  (export main)
+  (import Consensus)
+
+  (struct Network (layout 152 8)
+    (mail (mut-slice Message) 0)
+    (leaders (mut-slice u64) 16)
+    (ledger (mut-slice Entry) 32)
+    (deadlines (mut-slice u64) 48)
+    (pending u64 64)
+    (committed u64 72)
+    (random u64 80)
+    (tick u64 88)
+    (cut u64 96)
+    (down u64 104)
+    (drops u64 112)
+    (duplicates u64 120)
+    (reorders u64 128)
+    (elections u64 136)
+    (highest u64 144))
+
+  (fn choice (params (n (ref Network))) u64
+    (uses (write n))
+    (bounds (stack 32) (steps 14))
+
+    (body
+      (set! n.random (& (+ (* n.random 1664525) 1013904223) 0xffffffff))
+      (return (>> n.random 16))))
+
+  (fn deadline (params (n (ref Network)) (id u64)) unit
+    (uses (write n))
+    (bounds (stack 64) (steps 35))
+
+    (body
+      (let jitter (& (choice n) 1))
+      (put n.deadlines id (+ n.tick (+ (+ 6 (* id 3)) jitter)))
+      (return unit)))
+
+  (fn blocked (params (n (ref Network)) (m Message)) bool
+    (uses (read n m))
+    (bounds (stack 24) (steps 17))
+
+    (body
+      (return
+        (or
+          (or (== n.cut m.sender) (== n.cut m.target))
+          (or (== n.down m.sender) (== n.down m.target))))))
+
+  (fn enqueue (params (n (ref Network)) (m Message)) unit
+    (uses (write n) (read m))
+    (bounds (stack 72) (steps 117))
+
+    (body
+      (when (== m.kind 0)
+        (body
+          (return unit)))
+      (let noisy (and (>= n.tick 128) (< n.tick 184)))
+      (let draw (% (choice n) 5))
+      (when (or (blocked n m) (== n.pending (len n.mail)))
+        (body
+          (return unit)))
+      (when (and noisy (== draw 0))
+        (body
+          (set! n.drops (+ n.drops 1))
+          (return unit)))
+      (put n.mail n.pending m)
+      (set! n.pending (+ n.pending 1))
+      (when (and (and noisy (== draw 1)) (< n.pending (len n.mail)))
+        (body
+          (put n.mail n.pending m)
+          (set! n.pending (+ n.pending 1))
+          (set! n.duplicates (+ n.duplicates 1))))
+      (return unit)))
+
+  (fn take (params (n (ref Network))) Message
+    (uses (write n))
+    (bounds (stack 144) (steps 49))
+
+    (body
+      (let slot (% (choice n) n.pending))
+      (when (!= slot 0)
+        (body
+          (set! n.reorders (+ n.reorders 1))))
+      (let m (at n.mail slot))
+      (set! n.pending (- n.pending 1))
+      (put n.mail slot (at n.mail n.pending))
+      (return m)))
+
+  (meta history
+    "Observe every promotion, not just the leader at the end of a tick. Compare newly committed entries against a permanent global history, and require each new highest-term leader to contain that history before it can send messages.")
+
+  (fn equal-entry (params (a Entry) (b Entry)) unit
+    (uses (read a b))
+    (bounds (stack 24) (steps 11))
+
+    (body
+      (assert (== a.term b.term))
+      (assert (== a.value b.value))
+      (return unit)))
+
+  (fn elected (params (n (ref Network)) (r (ref Replica))) unit
+    (uses (write n) (read r))
+    (bounds (stack 80) (steps 508))
+
+    (body
+      (let prior (at n.leaders r.term))
+      (assert (or (== prior 0) (== prior r.id)))
+      (put n.leaders r.term r.id)
+      (set! n.elections (+ n.elections 1))
+      (when (< r.term n.highest)
+        (body
+          (return unit)))
+      (set! n.highest r.term)
+      (assert (>= r.used n.committed))
+      (for i 0 16
+        (body
+          (when (< i n.committed)
+            (body
+              (call equal-entry (at n.ledger i) (at r.log i))))))
+
+      (return unit)))
+
+  (fn committed (params (n (ref Network)) (r (ref Replica))) unit
+    (uses (write n) (read r))
+    (bounds (stack 72) (steps 776))
+
+    (body
+      (for i 0 16
+        (body
+          (when (>= i r.commit)
+            (body
+              (return unit)))
+          (if (< i n.committed)
+            (body
+              (call equal-entry (at n.ledger i) (at r.log i)))
+            (body
+              (put n.ledger i (at r.log i))
+              (set! n.committed (+ n.committed 1))))))
+
+      (return unit)))
+
+  (fn deliver (params (n (ref Network)) (r (ref Replica)) (m Message)) unit
+    (uses (write n r) (read m))
+    (bounds (stack 736) (steps 2010))
+
+    (body
+      (let term r.term)
+      (let vote r.vote)
+      (let role r.role)
+      (let commit r.commit)
+      (let reply (raft-receive r m))
+      (assert (>= r.term term))
+      (when (and (== r.term term) (!= vote 0))
+        (body
+          (assert (== r.vote vote))))
+      (assert (>= r.commit commit))
+      (when (and (== r.role Leader) (!= role Leader))
+        (body
+          (call elected n r)))
+      (call committed n r)
+      (when
+        (or
+          (and (== m.kind AppendEntries) (>= m.term term))
+          (and (== reply.kind VoteReply) (== reply.ok 1)))
+        (body
+          (call deadline n r.id)))
+      (call enqueue n reply)
+      (return unit)))
+
+  (fn tick (params (n (ref Network)) (r (ref Replica)) (value u64)) unit
+    (uses (write n r))
+    (bounds (stack 568) (steps 946))
+
+    (body
+      (when (== r.id n.down)
+        (body
+          (return unit)))
+      (when (and (!= r.role Leader) (>= n.tick (at n.deadlines r.id)))
+        (body
+          (let term r.term)
+          (assert (raft-timeout r))
+          (assert (== r.term (+ term 1)))
+          (assert (== r.vote r.id))
+          (call deadline n r.id)))
+      (when (and (== r.role Leader) (!= value 0))
+        (body
+          (assert (raft-propose r (+ (* 4 value) r.id)))))
+      (when (!= r.role Follower)
+        (body
+          (for id 1 4
+            (body
+              (when (!= id r.id)
+                (body
+                  (call enqueue n (raft-send r id))))))))
+      (return unit)))
+
+  (fn prefix (params (a (ref Replica)) (b (ref Replica))) unit
+    (uses (read a b))
+    (bounds (stack 80) (steps 825))
+
+    (body
+      (assert
+        (not (and (== a.term b.term) (and (== a.role Leader) (== b.role Leader)))))
+      (var diverged bool false)
+      (for i 0 16
+        (body
+          (when (or (>= i a.used) (>= i b.used))
+            (body
+              (return unit)))
+          (let x (at a.log i))
+          (let y (at b.log i))
+          (if (== x.term y.term)
+            (body
+              (assert (not diverged))
+              (assert (== x.value y.value)))
+            (body
+              (assert (or (>= i a.commit) (>= i b.commit)))
+              (set! diverged true)))))
+
+      (return unit)))
+
+  (fn leader (params (a (ref Replica)) (b (ref Replica)) (c (ref Replica))) u64
+    (uses (read a b c))
+    (bounds (stack 56) (steps 37))
+
+    (body
+      (let x (u64 (== a.role Leader)))
+      (let y (u64 (== b.role Leader)))
+      (let z (u64 (== c.role Leader)))
+      (assert (== (+ x (+ y z)) 1))
+      (return (+ x (+ (* 2 y) (* 3 z))))))
+
+  (fn recover (params (n (ref Network)) (r (ref Replica))) unit
+    (uses (write n r))
+    (bounds (stack 128) (steps 120))
+
+    (body
+      (when (== n.down r.id)
+        (body
+          (let term r.term)
+          (let vote r.vote)
+          (let used r.used)
+          (let commit r.commit)
+          (call raft-restart r)
+          (assert (== r.term term))
+          (assert (== r.vote vote))
+          (assert (== r.used used))
+          (assert (== r.commit commit))
+          (assert (== r.role Follower))
+          (call deadline n r.id)))
+      (return unit)))
+
+  (meta schedule
+    "First commit normally. Isolate the leader and let both sides accept different proposals. Heal and overwrite its uncommitted suffix. Crash the leader, elect another and restart the old one. Then inject loss, duplication, delays and a second partition. After tick 183, increase the delivery budget from 2 to 20: even 3 candidates can generate at most 6 requests and 6 replies per tick, so the backlog drains before the last proposal.")
+
+  (fn simulate
+    (params (n (ref Network)) (a (ref Replica)) (b (ref Replica)) (c (ref Replica)))
+    unit
+    (uses (write n a b c))
+    (bounds (stack 984) (steps 45810541))
+
+    (body
+      (for t 0 256
+        (body
+          (set! n.tick t)
+          (when (== t 16)
+            (body
+              (assert (== n.committed 1))
+              (set! n.cut (leader a b c))))
+          (when (== t 52)
+            (body
+              (assert (== n.committed 2))
+              (assert (== (/ (field (at n.ledger 1) value) 4) 42))
+              (set! n.cut 0)))
+          (when (== t 72)
+            (body
+              (set! n.down (leader a b c))))
+          (when (== t 110)
+            (body
+              (assert (== n.committed 3))
+              (call recover n a)
+              (call recover n b)
+              (call recover n c)
+              (set! n.down 0)))
+          (when (== t 142)
+            (body
+              (set! n.cut (+ 1 (% (choice n) 3)))))
+          (when (== t 163)
+            (body
+              (set! n.cut 0)))
+          (var value u64 0)
+          (when (or (or (== t 8) (== t 16)) (or (== t 42) (== t 100)))
+            (body
+              (set! value t)))
+          (when (or (or (== t 143) (== t 156)) (or (== t 175) (== t 228)))
+            (body
+              (set! value t)))
+          (call tick n a value)
+          (call tick n b value)
+          (call tick n c value)
+          (for i 0 20
+            (body
+              (when (and (> n.pending 0) (or (< i 2) (or (< t 128) (>= t 184))))
+                (body
+                  (let m (take n))
+                  (when (not (blocked n m))
+                    (body
+                      (when (== m.target 1)
+                        (body
+                          (call deliver n a m)))
+                      (when (== m.target 2)
+                        (body
+                          (call deliver n b m)))
+                      (when (== m.target 3)
+                        (body
+                          (call deliver n c m)))
+                      (when (== m.kind AppendEntries)
+                        (body
+                          (call prefix a b)
+                          (call prefix a c)
+                          (call prefix b c)))))))))
+
+          (when (>= t 220)
+            (body
+              (assert (== n.pending 0))))
+          (call prefix a b)
+          (call prefix a c)
+          (call prefix b c)))
+
+      (let final (leader a b c))
+      (assert (>= n.elections 3))
+      (assert (> n.drops 0))
+      (assert (> n.duplicates 0))
+      (assert (> n.reorders 0))
+      (assert (>= n.committed 4))
+      (assert (== a.commit n.committed))
+      (assert (== b.commit n.committed))
+      (assert (== c.commit n.committed))
+      (assert (== a.used n.committed))
+      (assert (== b.used n.committed))
+      (assert (== c.used n.committed))
+      (assert (== (field (at n.ledger (- n.committed 1)) value) (+ (* 228 4) final)))
+      (return unit)))
+
+  (fn run-seed (params (seed u64)) unit
+    (bounds (stack 10288) (steps 45810798))
+
+    (body
+      (var la (array Entry 16))
+      (var lb (array Entry 16))
+      (var lc (array Entry 16))
+      (var ma (array u64 3))
+      (var mb (array u64 3))
+      (var mc (array u64 3))
+      (let a (raft-init 1 la ma))
+      (let b (raft-init 2 lb mb))
+      (let c (raft-init 3 lc mc))
+      (var mail (array Message 64))
+      (var leaders (array u64 256))
+      (var ledger (array Entry 16))
+      (var deadlines (array u64 4))
+      (for i 1 4
+        (body
+          (put deadlines i (+ 1 (* 3 (% (+ seed i) 3))))))
+
+      (let net (Network mail leaders ledger deadlines 0 0 seed 0 0 0 0 0 0 0 0))
+      (call simulate (ref net) (ref a) (ref b) (ref c))
+      (return unit)))
+
+  (meta delayed
+    "Two candidates compete, including a retry after a voter restart. Delay the first append reply. The next leader inherits that entry but cannot commit it until a current-term entry reaches a majority.")
+
+  (fn delayed (params) unit
+    (bounds (stack 4600) (steps 11984))
+
+    (body
+      (var la (array Entry 2))
+      (var lb (array Entry 2))
+      (var lc (array Entry 2))
+      (var ma (array u64 3))
+      (var mb (array u64 3))
+      (var mc (array u64 3))
+      (let one (raft-init 1 la ma))
+      (let two (raft-init 2 lb mb))
+      (let three (raft-init 3 lc mc))
+      (let a (ref one))
+      (let b (ref two))
+      (let c (ref three))
+      (assert (not (raft-propose a 10)))
+      (assert (raft-timeout a))
+      (assert (raft-timeout c))
+      (let request (raft-send a 2))
+      (let yes (raft-receive b request))
+      (assert (== yes.ok 1))
+      (call raft-restart b)
+      (let no (raft-receive b (raft-send c 2)))
+      (assert (== no.ok 0))
+      (call raft-receive c no)
+      (assert (== c.role Candidate))
+      (assert (== (field (raft-receive b request) ok) 1))
+      (call raft-receive a yes)
+      (assert (== a.role Leader))
+      (assert (not (raft-timeout a)))
+      (assert (raft-propose a 11))
+      (let first (raft-send a 2))
+      (let delayed-ack (raft-receive b first))
+      (assert (== delayed-ack.index 1))
+      (assert (== a.commit 0))
+      (assert (raft-timeout b))
+      (call raft-receive b (raft-receive c (raft-send b 3)))
+      (assert (== b.role Leader))
+      (let old (raft-send b 3))
+      (let reply (raft-receive c old))
+      (call raft-receive b reply)
+      (assert (== b.commit 0))
+      (assert (raft-propose b 22))
+      (assert (not (raft-propose b 33)))
+      (let current (raft-send b 3))
+      (call raft-receive b (raft-receive c current))
+      (assert (== b.commit 2))
+      (call raft-receive b reply)
+      (assert (== (field (raft-send b 3) index) 2))
+      (call raft-receive c old)
+      (assert (== c.used 2))
+      (call raft-receive c (raft-send b 3))
+      (assert (== c.commit 2))
+      (assert (== (field (raft-receive b first) ok) 0))
+      (assert (== b.role Leader))
+      (call raft-receive a (raft-send b 1))
+      (call raft-receive a delayed-ack)
+      (assert (== a.role Follower))
+      (assert (== a.commit 1))
+      (assert (== (field (at c.log 0) value) 11))
+      (assert (== (field (at c.log 1) value) 22))
+      (assert (raft-timeout a))
+      (let stale (raft-receive b (raft-send a 2)))
+      (assert (== stale.ok 0))
+      (assert (== b.role Follower))
+      (assert (== b.vote 0))
+      (assert (raft-timeout c))
+      (let current-vote (raft-receive b (raft-send c 2)))
+      (assert (== current-vote.ok 1))
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 10328) (steps 46910277338))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call delayed)
+      (for seed 0 1024
+        (body
+          (call run-seed seed)))
+
+      (return 0))))

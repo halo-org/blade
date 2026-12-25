@@ -163,6 +163,8 @@ if [ "$full" -eq 1 ]; then
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
     run 'native audit units' tval_unit_checks ./test/blade/check_tval_units.sh build
     run 'grammar tables' 'grammar_bytes grammar_controls' ./test/blade/check_grammar_table.sh build
+    run 'consensus DST' 'consensus_ticks consensus_audits consensus_controls' \
+        ./test/blade/check_consensus.sh build
     run 'DST replay' 'replay_deterministic replayed replay_controls' ./test/blade/check_dst.sh build
     run 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls' \
         ./test/blade/check_dst_dag.sh --built build
