@@ -1,7 +1,7 @@
 (module Direct
   (export build-core mode-index expand-control)
   (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal
-    Manifest)
+    Manifest Diag)
 
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
@@ -33,7 +33,7 @@
     (ty u64 16)
     (root u64 24))
 
-  (struct Driver (layout 480 8)
+  (struct Driver (layout 504 8)
     (source (mut-slice u8) 0)
     (nodes (mut-slice Node) 16)
     (module-id (mut-slice u32) 32)
@@ -89,7 +89,9 @@
     (evidence (mut-slice u8) 440)
     (halves u64 456)
     (fresh u64 464)
-    (frame-ops bool 472))
+    (frame-ops bool 472)
+    (files (mut-slice SourceFile) 480)
+    (file-count u64 496))
 
   (fn kind (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -310,11 +312,14 @@
 
   (fn ingest (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 12208) (steps 1970324836974592))
+    (bounds (stack 14056) (steps 1970324836974592))
 
     (body
       (let fd (openat 4294967196 path 0 0))
-      (when (< fd 0) (body (return false)))
+      (when (< fd 0)
+        (body
+          (call explain-io 3 "could not open input file" path (neg-errno fd))
+          (return false)))
       (let base (field c size))
       (var end u64 base)
       (var eof bool false)
@@ -325,21 +330,39 @@
           (when (< n 0)
             (body
               (call close fd)
+              (call explain-io 3 "could not read input file" path (neg-errno n))
               (return false)))
           (set! end (+ end (u64 n)))
           (set! eof (== n 0))))
 
-      (when (or (!= (close fd) 0) (== end (len (field c source))))
+      (let crc (close fd))
+      (when (!= crc 0)
         (body
+          (call explain-io 3 "could not close input file" path (neg-errno crc))
           (return false)))
-      (let n (lex (window (field c source) base (- end base)) tokens))
-      (when (== n 0) (body (return false)))
+      (when (== end (len (field c source)))
+        (body
+          (call explain-io 9 "source input exceeds 2 MiB compiler buffer" path 0)
+          (return false)))
+      (let slice-src (window (field c source) base (- end base)))
+      (let n (lex slice-src tokens))
+      (when (== n 0)
+        (body
+          (call explain-lex path slice-src)
+          (return false)))
       (let start (field c count))
       (let count
         (parse
           (window tokens 0 n)
           (window (field c nodes) start (- (len (field c nodes)) start))))
-      (when (== count 0) (body (return false)))
+      (when (== count 0)
+        (body
+          (call explain-parse path slice-src (window tokens 0 n) n)
+          (return false)))
+      (when (< c.file-count (len c.files))
+        (body
+          (put c.files c.file-count (SourceFile path base end))
+          (set! c.file-count (+ c.file-count 1))))
       (set! (field c size) end)
       (set! (field c count) (+ start count))
       (return true)))
@@ -571,7 +594,7 @@
 
   (fn file (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 12264) (steps 2814749767106560))
+    (bounds (stack 14112) (steps 2814749767106560))
 
     (body
       (let start (field c count))
@@ -7536,7 +7559,7 @@
 
   (fn first-input (params (c (ref Driver)) (n u64)) u64
     (uses linux (write c))
-    (bounds (stack 208) (steps 34359738368))
+    (bounds (stack 256) (steps 34359738368))
 
     (body
       (let mode (mode-index))
@@ -7548,21 +7571,33 @@
               (let flag (argv i))
               (if (equal flag "--cache")
                 (body
-                  (when (field c caching) (body (return n)))
+                  (when (field c caching)
+                    (body
+                      (call explain-cli-arg "duplicate option " flag)
+                      (return (+ n 1))))
                   (set! (field c caching) true))
                 (body
                   (if (equal flag "--invariants")
                     (body
-                      (when c.invariants (body (return n)))
+                      (when c.invariants
+                        (body
+                          (call explain-cli-arg "duplicate option " flag)
+                          (return (+ n 1))))
                       (set! c.invariants true))
                     (body
                       (if (equal flag "--sans-io")
                         (body
-                          (when (!= c.sans 0) (body (return n)))
+                          (when (!= c.sans 0)
+                            (body
+                              (call explain-cli-arg "duplicate option " flag)
+                              (return (+ n 1))))
                           (set! c.sans (u8 (+ i 1))))
                         (body
                           (when (not (equal flag "--nonfunc")) (body (return i)))
-                          (when (field c strict) (body (return n)))
+                          (when (field c strict)
+                            (body
+                              (call explain-cli-arg "duplicate option " flag)
+                              (return (+ n 1))))
                           (set! (field c strict) true)))))))))))
 
       (return n)))
@@ -11199,7 +11234,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (write c tokens) (read p))
-    (bounds (stack 12464) (steps 181269885001675584))
+    (bounds (stack 14312) (steps 181269885001675584))
 
     (body
       (for i 0 count
@@ -11427,7 +11462,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 388688) (heap 63766528) (steps 17741649435290757629))
+    (bounds (stack 388792) (heap 63770624) (steps 17741649435290757863))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -11460,7 +11495,9 @@
       (set! (field c scratch) (view-as u64 (mmap 32768)))
       (set! (field c values) (view-as ProofSpan (mmap 8388608)))
       (set! (field c relocs) (mmap 524288))
+      (set! (field c files) (view-as SourceFile (mmap 4096)))
       (when (== (len (field c relocs)) 0) (body (return 9)))
+      (when (== (len (field c files)) 0) (body (return 9)))
       (when (== (len (field c values)) 0) (body (return 9)))
       (let tokens (view-as Token (mmap 3145728)))
       (when (or (== (len tokens) 0) (== (len (field o data)) 0)) (body (return 9)))
@@ -11493,7 +11530,10 @@
         (body
           (set! first (first-input c n))
           (set! stop n)))
-      (when (>= first stop) (body (return 1)))
+      (when (>= first stop)
+        (body
+          (when (== first stop) (body (call explain-cli "no input files specified")))
+          (return 1)))
       (var plan Plan)
       (let p (ref plan))
       (var count u64 (- stop first))
@@ -12245,18 +12285,20 @@
       (let mode (argv 1))
       (let format (equal mode "fmt"))
       (let view (equal mode "audit"))
-      (when (and format (!= (argc) 3)) (body (return 1)))
-      (when (>= first (argc)) (body (return 1)))
+      (when (and format (!= (argc) 3))
+        (body
+          (call explain-cli "'fmt' expects exactly one input file")
+          (return 1)))
+      (when (>= first (argc))
+        (body
+          (call explain-cli "no input files specified")
+          (return 1)))
       (for i first (argc)
         (invariant (<= i (argc)))
         (body
           (let start (field c count))
           (let base (field c size))
-          (when (not (ingest c (argv i) tokens))
-            (body
-              (call write 2 (argv i))
-              (call write 2 "\n")
-              (return 3)))
+          (when (not (ingest c (argv i) tokens)) (body (return 3)))
           (if format
             (body
               (let size
@@ -12278,13 +12320,16 @@
                     (body
                       (when (== (kind c j) 61)
                         (body
-                          (call write 2 "Not Core: ")
-                          (call write 2 (argv i))
-                          (call write 2 "\n")
+                          (call explain-not-core
+                            (argv i)
+                            (window (field c source) base (- (field c size) base))
+                            (u64 (field (at (field c nodes) j) start))
+                            (u64 (field (at (field c nodes) j) size)))
                           (return 4)))))
 
                   (set! (field c size) 0)
-                  (set! (field c count) 1)))))))
+                  (set! (field c count) 1)
+                  (set! c.file-count 0)))))))
 
       (when view
         (body

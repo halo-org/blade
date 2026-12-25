@@ -6,7 +6,7 @@ cmp "$f" "$d/fmt"
 "$blade" build src/arena.blade src/lex.blade src/parse.blade src/fmt.blade \
     src/check.blade src/mir.blade src/vcgen.blade src/solver.blade src/kernel.blade \
     src/opt.blade src/x64.blade src/elf64.blade src/tval.blade src/cache.blade \
-    src/manifest.blade src/relopt.blade src/direct.blade src/std/bytes.blade \
+    src/manifest.blade src/relopt.blade src/diag.blade src/direct.blade src/std/bytes.blade \
     "$f" -o "$d/fuzz"
 
 # Manifest consumes the selector from argv. In-process trials need no files.

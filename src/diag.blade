@@ -1,0 +1,1102 @@
+(module Diag
+  (export SourceFile write-u64 write-hex neg-errno write-errno diag-header
+    diag-header-item diag-span diag-secondary diag-note diag-help diag-did-you-mean
+    diag-find-file edit-distance explain-lex explain-parse explain-io explain-cli
+    explain-cli-arg explain-not-core)
+  (import Lex Parse)
+
+  (meta purpose
+    "Structured compiler diagnostics. Every error renders an error code, message, file:line:col location, source line, caret underline, optional secondary span, and actionable help. Cold error-path code with zero heap allocation.")
+
+  (struct SourceFile (layout 32 8)
+    (path (slice u8) 0)
+    (start u64 16)
+    (end u64 24))
+
+  (fn write-u64 (params (v u64)) unit
+    (uses linux)
+    (bounds (stack 128) (steps 2048))
+    (spec
+      (ensures (wrote-decimal v)))
+
+    (body
+      (var buf (array u8 20))
+      (var x u64 v)
+      (var pos u64 20)
+      (for i 0 20
+        (body
+          (set! pos (- pos 1))
+          (put buf pos (u8 (+ 48 (% x 10))))
+          (set! x (/ x 10))
+          (when (== x 0)
+            (body
+              (call write 2 (window buf pos (- 20 pos)))
+              (return unit)))))
+
+      (return unit)))
+
+  (fn write-hex (params (v u64) (digits u64)) unit
+    (uses linux)
+    (bounds (stack 144) (steps 2048))
+    (spec
+      (requires (<= digits 16))
+      (ensures (wrote-hex v digits)))
+
+    (body
+      (var buf (array u8 18))
+      (let hex "0123456789abcdef")
+      (var m u64 digits)
+      (when (== m 0) (body (set! m 1)))
+      (when (> m 16) (body (set! m 16)))
+      (put buf 0 48)
+      (put buf 1 120)
+      (for i 0 16
+        (body
+          (when (< i m)
+            (body
+              (let shift (* (- (- m 1) i) 4))
+              (put buf (+ 2 i) (at hex (& (>> v shift) 15)))))))
+
+      (call write 2 (window buf 0 (+ m 2)))
+      (return unit)))
+
+  (fn neg-errno (params (rc i64)) u64
+    (bounds (stack 24) (steps 32))
+    (spec
+      (ensures (== result (errno-from-status rc))))
+
+    (body
+      (when (< rc 0) (body (return (+ (^ (u64 rc) 0xffffffffffffffff) 1))))
+      (return 0)))
+
+  (fn write-errno (params (err u64)) unit
+    (uses linux)
+    (bounds (stack 152) (steps 4096))
+    (spec
+      (ensures (wrote-errno err)))
+
+    (body
+      (when (== err 2)
+        (body
+          (call write 2 "no such file or directory (ENOENT)")
+          (return unit)))
+      (when (== err 13)
+        (body
+          (call write 2 "permission denied (EACCES)")
+          (return unit)))
+      (when (== err 17)
+        (body
+          (call write 2 "file already exists (EEXIST)")
+          (return unit)))
+      (when (== err 20)
+        (body
+          (call write 2 "not a directory (ENOTDIR)")
+          (return unit)))
+      (when (== err 21)
+        (body
+          (call write 2 "is a directory (EISDIR)")
+          (return unit)))
+      (when (== err 22)
+        (body
+          (call write 2 "invalid argument (EINVAL)")
+          (return unit)))
+      (when (== err 24)
+        (body
+          (call write 2 "too many open files (EMFILE)")
+          (return unit)))
+      (when (== err 28)
+        (body
+          (call write 2 "no space left on device (ENOSPC)")
+          (return unit)))
+      (when (== err 30)
+        (body
+          (call write 2 "read-only file system (EROFS)")
+          (return unit)))
+      (when (== err 36)
+        (body
+          (call write 2 "file name too long (ENAMETOOLONG)")
+          (return unit)))
+      (when (== err 40)
+        (body
+          (call write 2 "refusing to follow symbolic link (ELOOP)")
+          (return unit)))
+      (call write 2 "OS error ")
+      (call write-u64 err)
+      (return unit)))
+
+  (fn write-code3 (params (code u64)) unit
+    (uses linux)
+    (bounds (stack 72) (steps 512))
+
+    (body
+      (var buf (array u8 4))
+      (put buf 0 69)
+      (put buf 1 (u8 (+ 48 (% (/ code 100) 10))))
+      (put buf 2 (u8 (+ 48 (% (/ code 10) 10))))
+      (put buf 3 (u8 (+ 48 (% code 10))))
+      (call write 2 (window buf 0 4))
+      (return unit)))
+
+  (fn write-repeat (params (ch u8) (n u64)) unit
+    (uses linux)
+    (bounds (stack 184) (steps 4096))
+
+    (body
+      (var buf (array u8 64))
+      (var rem u64 n)
+      (when (> rem 256) (body (set! rem 256)))
+      (var fill u64 rem)
+      (when (> fill 64) (body (set! fill 64)))
+      (for fi 0 64
+        (body
+          (when (< fi fill) (body (put buf fi ch)))))
+
+      (for k 0 4
+        (body
+          (when (> rem 0)
+            (body
+              (var take u64 rem)
+              (when (> take 64) (body (set! take 64)))
+              (call write 2 (window buf 0 take))
+              (set! rem (- rem take))))))
+
+      (return unit)))
+
+  (fn num-digits (params (n u64)) u64
+    (bounds (stack 64) (steps 128))
+
+    (body
+      (var x u64 n)
+      (var d u64 1)
+      (for k 0 20
+        (body
+          (when (>= x 10)
+            (body
+              (set! x (/ x 10))
+              (set! d (+ d 1))))))
+
+      (return d)))
+
+  (fn diag-header (params (code u64) (msg (slice u8))) unit
+    (uses linux (read msg))
+    (bounds (stack 96) (steps 2048))
+    (spec
+      (ensures (wrote-header code msg)))
+
+    (body
+      (call write 2 "error[")
+      (call write-code3 code)
+      (call write 2 "]: ")
+      (call write 2 msg)
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn diag-header-item
+    (params (code u64) (prefix (slice u8)) (item (slice u8)) (suffix (slice u8))) unit
+    (uses linux (read prefix item suffix))
+    (bounds (stack 120) (steps 4096))
+    (spec
+      (ensures (wrote-header-item code prefix item suffix)))
+
+    (body
+      (call write 2 "error[")
+      (call write-code3 code)
+      (call write 2 "]: ")
+      (call write 2 prefix)
+      (when (> (len item) 0)
+        (body
+          (call write 2 "'")
+          (var n u64 (len item))
+          (when (> n 48) (body (set! n 48)))
+          (call write 2 (window item 0 n))
+          (when (> (len item) 48) (body (call write 2 "...")))
+          (call write 2 "'")))
+      (call write 2 suffix)
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn diag-note (params (msg (slice u8))) unit
+    (uses linux (read msg))
+    (bounds (stack 24) (steps 256))
+    (spec
+      (ensures (wrote-note msg)))
+
+    (body
+      (call write 2 "  = note: ")
+      (call write 2 msg)
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn diag-help (params (msg (slice u8))) unit
+    (uses linux (read msg))
+    (bounds (stack 24) (steps 256))
+    (spec
+      (ensures (wrote-help msg)))
+
+    (body
+      (call write 2 "  = help: ")
+      (call write 2 msg)
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn diag-did-you-mean (params (suggestion (slice u8))) unit
+    (uses linux (read suggestion))
+    (bounds (stack 24) (steps 256))
+    (spec
+      (ensures (wrote-suggestion suggestion)))
+
+    (body
+      (call write 2 "  = help: did you mean '")
+      (call write 2 suggestion)
+      (call write 2 "'?\n")
+      (return unit)))
+
+  (fn diag-find-file (params (files (slice SourceFile)) (n u64) (pos u64)) u64
+    (uses (read files))
+    (bounds (stack 56) (steps 4096))
+    (spec
+      (requires (<= n (len files)))
+      (ensures (<= result n)))
+
+    (body
+      (for i 0 n
+        (body
+          (let f (ref (at files i)))
+          (when (and (>= pos f.start) (< pos f.end)) (body (return i)))))
+
+      (return n)))
+
+  (fn line-info (params (src (slice u8)) (offset u64) (out (mut-slice u64))) unit
+    (uses (read src) (write out))
+    (bounds (stack 96) (steps 134217728))
+
+    (body
+      (let n (len src))
+      (var stop u64 offset)
+      (when (> stop n) (body (set! stop n)))
+      (var line u64 1)
+      (var line-start u64 0)
+      (for li 0 n
+        (body
+          (when (and (< li stop) (== (at src li) 10))
+            (body
+              (set! line (+ line 1))
+              (set! line-start (+ li 1))))))
+
+      (var line-end u64 stop)
+      (while (and (< line-end n) (!= (at src line-end) 10))
+        (decreases (- n line-end))
+        (body
+          (set! line-end (+ line-end 1))))
+
+      (when (and (> line-end line-start) (== (at src (- line-end 1)) 13))
+        (body
+          (set! line-end (- line-end 1))))
+      (put out 0 line)
+      (put out 1 (+ (- stop line-start) 1))
+      (put out 2 line-start)
+      (put out 3 line-end)
+      (return unit)))
+
+  (fn emit-snippet
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (offset u64)
+      (span u64)
+      (marker u8)
+      (label (slice u8))
+      (arrow (slice u8))) unit
+    (uses linux (read path src label arrow))
+    (bounds (stack 384) (steps 268435456))
+
+    (body
+      (var info (array u64 4))
+      (call line-info src offset (window info 0 4))
+      (let line (at info 0))
+      (let col (at info 1))
+      (let line-start (at info 2))
+      (let line-end (at info 3))
+      (var width u64 (num-digits line))
+      (when (< width 2) (body (set! width 2)))
+      (call write-repeat 32 width)
+      (call write 2 arrow)
+      (call write 2 path)
+      (call write 2 ":")
+      (call write-u64 line)
+      (call write 2 ":")
+      (call write-u64 col)
+      (call write 2 "\n")
+      (call write-repeat 32 (+ width 1))
+      (call write 2 "|\n")
+      (let pad (- width (num-digits line)))
+      (when (> pad 0) (body (call write-repeat 32 pad)))
+      (call write-u64 line)
+      (call write 2 " | ")
+      (var shown u64 (- line-end line-start))
+      (when (> shown 120) (body (set! shown 120)))
+      (for si 0 120
+        (body
+          (when (< si shown)
+            (body
+              (let pos (+ line-start si))
+              (let b (at src pos))
+              (if (or (< b 32) (> b 126))
+                (body
+                  (call write 2 " "))
+                (body
+                  (call write 2 (window src pos 1))))))))
+
+      (call write 2 "\n")
+      (call write-repeat 32 (+ width 1))
+      (call write 2 "| ")
+      (var col-pad u64 (- col 1))
+      (when (> col-pad 120) (body (set! col-pad 120)))
+      (when (> col-pad 0) (body (call write-repeat 32 col-pad)))
+      (var marks u64 span)
+      (when (== marks 0) (body (set! marks 1)))
+      (when (> (+ col-pad marks) 120)
+        (body
+          (if (< col-pad 120)
+            (body
+              (set! marks (- 120 col-pad)))
+            (body
+              (set! marks 1)))))
+      (call write-repeat marker marks)
+      (when (> (len label) 0)
+        (body
+          (call write 2 " ")
+          (call write 2 label)))
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn diag-span
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (offset u64)
+      (span u64)
+      (label (slice u8))) unit
+    (uses linux (read path src label))
+    (bounds (stack 456) (steps 536870912))
+    (spec
+      (ensures (wrote-span path src offset span label)))
+
+    (body
+      (call emit-snippet path src offset span 94 label "--> ")
+      (return unit)))
+
+  (fn diag-secondary
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (offset u64)
+      (span u64)
+      (label (slice u8))) unit
+    (uses linux (read path src label))
+    (bounds (stack 456) (steps 536870912))
+    (spec
+      (ensures (wrote-secondary path src offset span label)))
+
+    (body
+      (call emit-snippet path src offset span 45 label "::: ")
+      (return unit)))
+
+  (fn edit-distance (params (a (slice u8)) (b (slice u8))) u64
+    (uses (read a b))
+    (bounds (stack 304) (steps 65536))
+    (spec
+      (ensures (<= result 3) (== result (bounded-edit-distance a b))))
+
+    (body
+      (let la (len a))
+      (let lb (len b))
+      (when (or (> la 63) (> lb 63)) (body (return 3)))
+      (assert (<= la 63))
+      (assert (<= lb 63))
+      (var diff u64 0)
+      (if (>= la lb)
+        (body
+          (set! diff (- la lb)))
+        (body
+          (set! diff (- lb la))))
+      (when (> diff 2) (body (return 3)))
+      (var prev (array u8 64))
+      (var curr (array u8 64))
+      (for j 0 (+ lb 1)
+        (body
+          (put prev j (u8 j))))
+
+      (for i 0 la
+        (body
+          (put curr 0 (u8 (+ i 1)))
+          (let ca (at a i))
+          (var row-min u64 3)
+          (for j 0 lb
+            (body
+              (let cost (u64 (!= ca (at b j))))
+              (var best u64 (+ (u64 (at prev (+ j 1))) 1))
+              (let ins (+ (u64 (at curr j)) 1))
+              (when (< ins best) (body (set! best ins)))
+              (let sub (+ (u64 (at prev j)) cost))
+              (when (< sub best) (body (set! best sub)))
+              (when (> best 3) (body (set! best 3)))
+              (put curr (+ j 1) (u8 best))
+              (when (< best row-min) (body (set! row-min best)))))
+
+          (when (>= row-min 3) (body (return 3)))
+          (for j 0 (+ lb 1)
+            (body
+              (put prev j (at curr j))))))
+
+      (return (u64 (at prev lb)))))
+
+  (fn lex-space (params (c u8)) bool
+    (bounds (stack 24) (steps 32))
+
+    (body
+      (return (or (== c 32) (or (== c 9) (or (== c 10) (== c 13)))))))
+
+  (fn lex-delim (params (c u8)) bool
+    (bounds (stack 48) (steps 64))
+
+    (body
+      (return (or (lex-space c) (or (== c 40) (== c 41))))))
+
+  (fn lex-atom-end (params (src (slice u8)) (pos u64)) u64
+    (uses (read src))
+    (bounds (stack 88) (steps 134217728))
+
+    (body
+      (let n (len src))
+      (var i u64 pos)
+      (while (and (< i n) (not (lex-delim (at src i))))
+        (decreases (- n i))
+        (body
+          (set! i (+ i 1))))
+
+      (return i)))
+
+  (fn lex-equal (params (src (slice u8)) (lo u64) (hi u64) (s (slice u8))) bool
+    (uses (read src s))
+    (bounds (stack 56) (steps 1024))
+
+    (body
+      (when (!= (- hi lo) (len s)) (body (return false)))
+      (for j 0 (len s)
+        (body
+          (when (!= (at src (+ lo j)) (at s j)) (body (return false)))))
+
+      (return true)))
+
+  (fn lex-numeral-ok (params (src (slice u8)) (lo u64) (hi u64)) bool
+    (uses (read src))
+    (bounds (stack 88) (steps 104857600))
+
+    (body
+      (var start u64 lo)
+      (var hex bool false)
+      (when (== (at src lo) 48)
+        (body
+          (when (== (- hi lo) 1) (body (return true)))
+          (when (or (< (- hi lo) 3) (!= (at src (+ lo 1)) 120)) (body (return false)))
+          (set! hex true)
+          (set! start (+ lo 2))))
+      (for i start hi
+        (body
+          (let c (at src i))
+          (let lower (| c 32))
+          (when (not (or (<= (- c 48) 9) (and hex (and (>= lower 97) (<= lower 102)))))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn lex-ident-byte (params (c u8)) bool
+    (bounds (stack 32) (steps 64))
+
+    (body
+      (let lower (| c 32))
+      (return (or (and (>= lower 97) (<= lower 122)) (or (== c 95) (<= (- c 48) 9))))))
+
+  (fn lex-name-ok (params (src (slice u8)) (lo u64) (hi u64)) bool
+    (uses (read src))
+    (bounds (stack 96) (steps 134217728))
+
+    (body
+      (when (>= lo hi) (body (return false)))
+      (let c0 (at src lo))
+      (let l0 (| c0 32))
+      (when (not (or (and (>= l0 97) (<= l0 122)) (== c0 95))) (body (return false)))
+      (for i (+ lo 1) hi
+        (body
+          (let c (at src i))
+          (when (not (lex-ident-byte c))
+            (body
+              (when (not (or (== c 45) (== c 46))) (body (return false)))
+              (when (or (== (+ i 1) hi) (not (lex-ident-byte (at src (+ i 1)))))
+                (body
+                  (return false)))))))
+
+      (return true)))
+
+  (fn lex-is-op-head (params (src (slice u8)) (lo u64) (hi u64)) bool
+    (uses (read src))
+    (bounds (stack 112) (steps 4096))
+
+    (body
+      (when (== (- hi lo) 1)
+        (body
+          (let c (at src lo))
+          (return
+            (or
+              (or (== c 43) (or (== c 45) (or (== c 42) (== c 47))))
+              (or
+                (or (== c 37) (or (== c 38) (or (== c 124) (== c 94))))
+                (or (== c 60) (== c 62)))))))
+      (when (== (- hi lo) 2)
+        (body
+          (return
+            (or
+              (or
+                (lex-equal src lo hi "!=")
+                (or (lex-equal src lo hi "==") (lex-equal src lo hi "<=")))
+              (or
+                (lex-equal src lo hi ">=")
+                (or (lex-equal src lo hi "<<") (lex-equal src lo hi ">>")))))))
+      (when (lex-equal src lo hi "set!") (body (return true)))
+      (return false)))
+
+  (fn explain-lex (params (path (slice u8)) (src (slice u8))) unit
+    (uses linux (read path src))
+    (bounds (stack 608) (steps 1073741824))
+    (spec
+      (ensures (explained-lex path src)))
+
+    (body
+      (let n (len src))
+      (when (== n 0)
+        (body
+          (call diag-header 3 "empty source file")
+          (call write 2 "  --> ")
+          (call write 2 path)
+          (call write 2 ":1:1\n")
+          (call diag-help
+            "a Blade file must contain a top-level '(module Name (export ...) (import ...) ...)'")
+          (return unit)))
+      (when (> n 2097152)
+        (body
+          (call diag-header 9 "source file exceeds 2 MiB limit")
+          (call write 2 "  --> ")
+          (call write 2 path)
+          (call write 2 "\n  = note: file size is ")
+          (call write-u64 n)
+          (call write 2 " bytes (maximum is 2097152 bytes)\n")
+          (return unit)))
+      (var i u64 0)
+      (while (< i n)
+        (decreases (- n i))
+        (body
+          (while (and (< i n) (lex-space (at src i)))
+            (decreases (- n i))
+            (body
+              (set! i (+ i 1))))
+
+          (when (>= i n)
+            (body
+              (call diag-header 3 "source file contains only whitespace")
+              (call diag-span path src 0 1 "no tokens found")
+              (call diag-help
+                "add a '(module Name (export ...) (import ...) ...)' declaration")
+              (return unit)))
+          (let c (at src i))
+          (when (== c 41) (body (set! i (+ i 1))))
+          (when (== c 59)
+            (body
+              (call diag-header 3 "comments are not allowed in Blade S1")
+              (call diag-span path src i 1 "unexpected ';'")
+              (call diag-help
+                "Blade S1 is comment-free; use '(meta name \"...\")' for structured notes")
+              (return unit)))
+          (when
+            (and
+              (== c 47)
+              (and
+                (< (+ i 1) n)
+                (or (== (at src (+ i 1)) 47) (== (at src (+ i 1)) 42))))
+            (body
+              (call diag-header 3 "comments are not allowed in Blade S1")
+              (call diag-span path src i 2 "unexpected comment syntax")
+              (call diag-help
+                "Blade S1 is comment-free; use '(meta name \"...\")' for structured notes")
+              (return unit)))
+          (when (== c 34)
+            (body
+              (var j u64 (+ i 1))
+              (var esc bool false)
+              (var closed bool false)
+              (while (and (< j n) (not closed))
+                (invariant (<= j n))
+                (decreases (- n j))
+                (body
+                  (let ch (at src j))
+                  (when (or (< ch 32) (> ch 126))
+                    (body
+                      (if (or (== ch 10) (== ch 13))
+                        (body
+                          (call diag-header 3 "raw newline inside string literal")
+                          (call diag-span path src j 1 "unescaped newline here")
+                          (call diag-secondary path src i 1 "string started here")
+                          (call diag-help "use '\\n' instead of a literal newline"))
+                        (body
+                          (call diag-header 3
+                            "invalid control or non-ASCII byte in string literal")
+                          (call diag-span path src j 1 "invalid byte")
+                          (call write 2 "  = note: found byte ")
+                          (call write-hex (u64 ch) 2)
+                          (call write 2
+                            " (only printable ASCII 0x20..0x7e is allowed in strings)\n")))
+                      (return unit)))
+                  (if esc
+                    (body
+                      (when (not (or (== ch 110) (or (== ch 34) (== ch 92))))
+                        (body
+                          (call diag-header 3
+                            "invalid escape sequence in string literal")
+                          (call diag-span path src (- j 1) 2 "unknown escape sequence")
+                          (call diag-help
+                            "valid escapes in Blade strings are '\\n', '\\\"', and '\\\\'")
+                          (return unit)))
+                      (set! esc false))
+                    (body
+                      (if (== ch 34)
+                        (body
+                          (set! closed true))
+                        (body
+                          (set! esc (== ch 92))))))
+                  (set! j (+ j 1))))
+
+              (when (not closed)
+                (body
+                  (call diag-header 3 "unterminated string literal")
+                  (call diag-span path src i 1 "string opened here is never closed")
+                  (call diag-help "add a closing '\"' before the end of the line")
+                  (return unit)))
+              (when (and (< j n) (not (lex-delim (at src j))))
+                (body
+                  (call diag-header 3 "missing whitespace after string literal")
+                  (call diag-span path src j 1
+                    "unexpected character immediately after closing '\"'")
+                  (call diag-help "separate tokens with whitespace or ')'")
+                  (return unit)))
+              (set! i j)))
+          (when (== c 40)
+            (body
+              (var start u64 (+ i 1))
+              (while (and (< start n) (lex-space (at src start)))
+                (invariant (<= start n))
+                (decreases (- n start))
+                (body
+                  (set! start (+ start 1))))
+
+              (when (>= start n)
+                (body
+                  (call diag-header 3 "unclosed '(' at end of file")
+                  (call diag-span path src i 1 "expected form head after '('")
+                  (return unit)))
+              (when (== (at src start) 41)
+                (body
+                  (call diag-header 3 "empty list '()' is not allowed")
+                  (call diag-span path src i (+ (- start i) 1) "empty form")
+                  (call diag-help
+                    "every parenthesized form must begin with a keyword, operator, or function name")
+                  (return unit)))
+              (when (or (== (at src start) 40) (== (at src start) 34))
+                (body
+                  (call diag-header 3 "expected form head name after '('")
+                  (call diag-span path src start 1 "unexpected token in head position")
+                  (call diag-help
+                    "a list must start with a keyword, operator, or identifier")
+                  (return unit)))
+              (let end (lex-atom-end src start))
+              (let span (- end start))
+              (when
+                (or (lex-equal src start end "true") (lex-equal src start end "false"))
+                (body
+                  (call diag-header 3 "boolean literal cannot be used as a form head")
+                  (call diag-span path src start span
+                    "boolean literal in call position")
+                  (return unit)))
+              (when (lex-equal src start end "nil")
+                (body
+                  (call diag-header 3 "'nil' is reserved and not a valid form head")
+                  (call diag-span path src start span "reserved word 'nil'")
+                  (return unit)))
+              (when (<= (- (at src start) 48) 9)
+                (body
+                  (call diag-header 3 "integer literal cannot be used as a form head")
+                  (call diag-span path src start span "number in call position")
+                  (call diag-help
+                    "a list must start with a keyword, operator, or function name")
+                  (return unit)))
+              (when
+                (and
+                  (not (lex-is-op-head src start end))
+                  (not (lex-name-ok src start end)))
+                (body
+                  (call diag-header 3 "invalid form head")
+                  (call diag-span path src start span
+                    "not a valid keyword, operator, or identifier")
+                  (call diag-help
+                    "identifiers start with a letter or '_' and cannot contain '--', '..', or trailing '-'")
+                  (return unit)))
+              (set! i end)))
+          (when (and (!= c 41) (and (!= c 34) (and (!= c 40) (!= c 59))))
+            (body
+              (let end (lex-atom-end src i))
+              (let span (- end i))
+              (when (and (== c 45) (and (> span 1) (<= (- (at src (+ i 1)) 48) 9)))
+                (body
+                  (call diag-header 3 "negative integer literals are not supported")
+                  (call diag-span path src i span "invalid negative literal")
+                  (call diag-help
+                    "use an explicit signed cast such as '(i64 ...)' or subtract from a non-zero base")
+                  (return unit)))
+              (when (<= (- c 48) 9)
+                (body
+                  (when (not (lex-numeral-ok src i end))
+                    (body
+                      (if (and (== c 48) (> span 1))
+                        (body
+                          (if (!= (at src (+ i 1)) 120)
+                            (body
+                              (call diag-header 3
+                                "leading zeros are not allowed in integer literals")
+                              (call diag-span path src i span "invalid integer literal")
+                              (call diag-help
+                                "remove leading zeros or use '0x...' for hexadecimal"))
+                            (body
+                              (if (< span 3)
+                                (body
+                                  (call diag-header 3
+                                    "incomplete hexadecimal literal '0x'")
+                                  (call diag-span path src i span
+                                    "expected hex digits after '0x'"))
+                                (body
+                                  (call diag-header 3
+                                    "invalid digit in hexadecimal literal")
+                                  (call diag-span path src i span
+                                    "contains non-hexadecimal character"))))))
+                        (body
+                          (call diag-header 3
+                            "invalid character in decimal integer literal")
+                          (call diag-span path src i span "expected digits '0-9'")))
+                      (return unit)))
+                  (set! i end)))
+              (when (> (- c 48) 9)
+                (body
+                  (when (lex-equal src i end "nil")
+                    (body
+                      (call diag-header 3
+                        "'nil' is reserved and not a valid identifier")
+                      (call diag-span path src i span "reserved word 'nil'")
+                      (return unit)))
+                  (when (not (lex-name-ok src i end))
+                    (body
+                      (if (or (< c 32) (> c 126))
+                        (body
+                          (call diag-header 3 "unexpected non-ASCII or control byte")
+                          (call diag-span path src i 1 "invalid byte")
+                          (call write 2 "  = note: found byte ")
+                          (call write-hex (u64 c) 2)
+                          (call write 2 "\n"))
+                        (body
+                          (if (lex-is-op-head src i end)
+                            (body
+                              (call diag-header 3
+                                "operator must appear at the start of a parenthesized form")
+                              (call diag-span path src i span
+                                "bare operator outside '('")
+                              (call diag-help
+                                "wrap the operation in parentheses, e.g. '(+ a b)'"))
+                            (body
+                              (call diag-header 3
+                                "invalid token or malformed identifier")
+                              (call diag-span path src i span "cannot lex token")
+                              (call diag-help
+                                "identifiers start with a letter or '_' and cannot contain '--', '..', or trailing '-'")))))
+                      (return unit)))
+                  (set! i end)))))))
+
+      (call diag-header 3 "lexical error (token buffer limit reached)")
+      (call write 2 "  --> ")
+      (call write 2 path)
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn has-kind (params (exp (slice u32)) (n u64) (k u32)) bool
+    (uses (read exp))
+    (bounds (stack 48) (steps 1024))
+
+    (body
+      (for i 0 n
+        (body
+          (when (== (at exp i) k) (body (return true)))))
+
+      (return false)))
+
+  (fn write-expected (params (exp (slice u32)) (n u64)) unit
+    (uses linux (read exp))
+    (bounds (stack 232) (steps 8192))
+
+    (body
+      (when (== n 0) (body (return unit)))
+      (call write 2 "  = note: expected ")
+      (let close (has-kind exp n TokClose))
+      (when
+        (and
+          (has-kind exp n TokInteger)
+          (and (has-kind exp n TokName) (has-kind exp n TokTrue)))
+        (body
+          (call write 2 "an expression")
+          (when close (body (call write 2 " or ')'")))
+          (call write 2 "\n")
+          (return unit)))
+      (when (and (has-kind exp n 50) (and (has-kind exp n 38) (has-kind exp n TokIf)))
+        (body
+          (call write 2 "a statement")
+          (when close (body (call write 2 " or ')'")))
+          (call write 2 "\n")
+          (return unit)))
+      (when (and (has-kind exp n 16) (and (has-kind exp n 53) (has-kind exp n TokName)))
+        (body
+          (call write 2 "a type")
+          (when close (body (call write 2 " or ')'")))
+          (call write 2 "\n")
+          (return unit)))
+      (when
+        (and
+          (has-kind exp n TokFn)
+          (and (has-kind exp n TokStruct) (has-kind exp n TokEnum)))
+        (body
+          (call write 2
+            "a module declaration ('fn', 'struct', 'enum', 'const', 'type', 'meta', 'instance')")
+          (when close (body (call write 2 " or ')'")))
+          (call write 2 "\n")
+          (return unit)))
+      (var shown u64 0)
+      (for i 0 n
+        (body
+          (when (< shown 6)
+            (body
+              (when (> shown 0)
+                (body
+                  (if (or (== (+ i 1) n) (== shown 5))
+                    (body
+                      (call write 2 " or "))
+                    (body
+                      (call write 2 ", ")))))
+              (let k (at exp i))
+              (call write 2 "'")
+              (when (and (is-head k) (!= k TokHead)) (body (call write 2 "(")))
+              (call write 2 (token-label k))
+              (when (and (is-head k) (!= k TokHead)) (body (call write 2 " ...)")))
+              (call write 2 "'")
+              (set! shown (+ shown 1))))))
+
+      (when (> n 6)
+        (body
+          (call write 2 " (and ")
+          (call write-u64 (- n 6))
+          (call write 2 " more)")))
+      (call write 2 "\n")
+      (return unit)))
+
+  (fn explain-parse
+    (params (path (slice u8)) (src (slice u8)) (tokens (slice Token)) (count u64)) unit
+    (uses linux (read path src tokens))
+    (bounds (stack 13808) (steps 274877906944))
+    (spec
+      (requires (<= count (len tokens)))
+      (ensures (explained-parse path src tokens count)))
+
+    (body
+      (var info (array u32 96))
+      (let reason (parse-diagnose (window tokens 0 count) (window info 0 96)))
+      (when (== reason 1)
+        (body
+          (call diag-header 3 "empty token stream")
+          (call diag-span path src 0 1 "no tokens found")
+          (return unit)))
+      (when (== reason 2)
+        (body
+          (call diag-header 9 "input exceeds parser token limit")
+          (call write 2 "  --> ")
+          (call write 2 path)
+          (call write 2 "\n")
+          (return unit)))
+      (let idx (u64 (at info 1)))
+      (let open-idx (u64 (at info 2)))
+      (let exp-n (u64 (at info 4)))
+      (when (== reason 4)
+        (body
+          (call diag-header 3 "unexpected closing ')' with no matching '('")
+          (when (< idx count)
+            (body
+              (let t (ref (at tokens idx)))
+              (call diag-span path src (u64 t.start) (u64 t.size) "unmatched ')'")))
+          (return unit)))
+      (when (== reason 5)
+        (body
+          (call diag-header 3 "syntax nesting depth exceeds maximum of 256")
+          (when (< idx count)
+            (body
+              (let t (ref (at tokens idx)))
+              (call diag-span path src
+                (u64 t.start)
+                (u64 t.size) "nesting too deep here")))
+          (call diag-help
+            "simplify deeply nested expressions or split into helper functions")
+          (return unit)))
+      (when (== reason 6)
+        (body
+          (call diag-header 3 "unexpected end of file")
+          (var eof-pos u64 (len src))
+          (when (> eof-pos 0) (body (set! eof-pos (- eof-pos 1))))
+          (call diag-span path src eof-pos 1 "reached end of file before closing form")
+          (when (< open-idx count)
+            (body
+              (let ot (ref (at tokens open-idx)))
+              (var open-pos u64 (u64 ot.start))
+              (when (and (> open-pos 0) (== (at src (- open-pos 1)) 40))
+                (body
+                  (set! open-pos (- open-pos 1))))
+              (call diag-secondary path src open-pos
+                (+ (u64 ot.size) 1) "unclosed form started here")))
+          (call write-expected (window info 5 80) exp-n)
+          (call diag-help "add the missing closing ')'")
+          (return unit)))
+      (when (== reason 7)
+        (body
+          (call diag-header 3 "unexpected tokens after top-level module")
+          (when (< idx count)
+            (body
+              (let t (ref (at tokens idx)))
+              (call diag-span path src
+                (u64 t.start)
+                (u64 t.size) "trailing token after closing ')' of module")))
+          (call diag-help
+            "a Blade source file must contain exactly one top-level '(module ...)' form")
+          (return unit)))
+      (if (< idx count)
+        (body
+          (let t (ref (at tokens idx)))
+          (let tok-text (window src (u64 t.start) (u64 t.size)))
+          (call diag-header-item 3 "syntax error: unexpected " tok-text "")
+          (call diag-span path src (u64 t.start) (u64 t.size) "unexpected here")
+          (when (and (< open-idx count) (!= open-idx idx))
+            (body
+              (let ot (ref (at tokens open-idx)))
+              (var open-pos u64 (u64 ot.start))
+              (when (and (> open-pos 0) (== (at src (- open-pos 1)) 40))
+                (body
+                  (set! open-pos (- open-pos 1))))
+              (call diag-secondary path src open-pos
+                (+ (u64 ot.size) 1) "while parsing this form")))
+          (call write-expected (window info 5 80) exp-n)
+          (when
+            (and
+              (> (len tok-text) 1)
+              (or (== t.kind TokName) (or (== t.kind TokHead) (< t.kind TokClose))))
+            (body
+              (var best-dist u64 3)
+              (var best-k u32 BadToken)
+              (for ei 0 exp-n
+                (body
+                  (let ek (at info (+ 5 ei)))
+                  (when (and (is-head ek) (!= ek TokHead))
+                    (body
+                      (let lbl (token-label ek))
+                      (let d (edit-distance tok-text lbl))
+                      (when (and (> d 0) (< d best-dist))
+                        (body
+                          (set! best-dist d)
+                          (set! best-k ek)))))))
+
+              (when (< best-k BadToken)
+                (body
+                  (call write 2 "  = help: did you mean '(")
+                  (call write 2 (token-label best-k))
+                  (call write 2 " ...)'?\n"))))))
+        (body
+          (call diag-header 3 "syntax error: unexpected token")
+          (call write-expected (window info 5 80) exp-n)))
+      (return unit)))
+
+  (fn explain-io (params (code u64) (what (slice u8)) (path (slice u8)) (err u64)) unit
+    (uses linux (read what path))
+    (bounds (stack 176) (steps 8192))
+    (spec
+      (ensures (explained-io code what path err)))
+
+    (body
+      (call write 2 "error[")
+      (call write-code3 code)
+      (call write 2 "]: ")
+      (call write 2 what)
+      (call write 2 " '")
+      (call write 2 path)
+      (call write 2 "'")
+      (when (!= err 0)
+        (body
+          (call write 2 ": ")
+          (call write-errno err)))
+      (call write 2 "\n")
+      (when (== err 21)
+        (body
+          (call diag-help "specify a file path rather than a directory")))
+      (when (== err 40)
+        (body
+          (call diag-help "compiler output paths must not be symbolic links")))
+      (return unit)))
+
+  (fn explain-cli (params (msg (slice u8))) unit
+    (uses linux (read msg))
+    (bounds (stack 128) (steps 4096))
+    (spec
+      (ensures (explained-cli msg)))
+
+    (body
+      (call diag-header 1 msg)
+      (call diag-help
+        "usage: blade <build|--mode=dev|--mode=release|--mode=trace> [flags] FILE... -o OUT | blade <fmt|check|core|audit> FILE... | blade verify IMAGE")
+      (return unit)))
+
+  (fn explain-cli-arg (params (msg (slice u8)) (arg (slice u8))) unit
+    (uses linux (read msg arg))
+    (bounds (stack 168) (steps 8192))
+    (spec
+      (ensures (explained-cli-arg msg arg)))
+
+    (body
+      (call diag-header-item 1 msg arg "")
+      (call diag-help
+        "usage: blade <build|--mode=dev|--mode=release|--mode=trace> [flags] FILE... -o OUT | blade <fmt|check|core|audit> FILE... | blade verify IMAGE")
+      (return unit)))
+
+  (fn explain-not-core
+    (params (path (slice u8)) (src (slice u8)) (offset u64) (span u64)) unit
+    (uses linux (read path src))
+    (bounds (stack 512) (steps 1073741824))
+    (spec
+      (ensures (explained-not-core path src offset span)))
+
+    (body
+      (call write 2 "Not Core: ")
+      (call write 2 path)
+      (call write 2 "\n")
+      (call diag-header 4 "vector type '(vec ...)' is outside Blade Core")
+      (call diag-span path src offset span "non-Core vector form")
+      (call diag-help
+        "use fixed arrays '(array T N)' or slices '(slice T)' for Blade Core")
+      (return unit))))
