@@ -23,6 +23,7 @@ for mode in dev release; do
         grep -aqF $'\x48\x0f\xa3\xfe' "$d/test"
         grep -aqF $'\x80\x3c\x08\x2e' "$d/test"
         grep -aqF $'\x6b\xc9\x79' "$d/test"
+        grep -aqF $'\x80\x3c\x08x\x0f\x85' "$d/test"
     fi
     "$d/test"
     for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' \
@@ -38,8 +39,8 @@ for mode in dev release; do
         "$d/test" $args || status=$?
         [[ $status -eq 255 ]]
     done
-    # Truncated plain/delimited scans, shift past width, wrapped index.
-    for n in 15 16 17 18; do
+    # Short scans, shift past width, wrapped index and prefix misses.
+    for n in 15 16 17 18 19 20; do
         args=()
         for ((i=0;i<n;i++)); do args+=(x); done
         status=0
