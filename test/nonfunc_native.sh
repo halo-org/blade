@@ -82,6 +82,7 @@ for mode in dev release; do
             src/parse.blade) set -- "$@" src/lex.blade ;;
             src/std/reactor.blade) set -- "$@" src/std/frames.blade ;;
             src/std/sort.blade) entry=sort ;;
+            src/std/config.blade) set -- "$@" src/std/io.blade src/std/utf8.blade ;;
             src/std/hmac.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade ;;
             src/std/hkdf.blade|src/std/aead_stream.blade)
                 set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade
