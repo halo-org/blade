@@ -99,6 +99,11 @@ def encodings(asm):
                 code.extend([rex, op, 0xc0 | (j % 8) * 8 | i % 8])
     assert run(asm, ' '.join(source).encode()) == elf(code)
     examples = {
+        'test rax,-1 test r10,1': '48a9ffffffff49f7c201000000',
+        'test r15,r9 test [r12-8],r10': '4d85cf4d855424f8',
+        'imul r8,r10 cqo idiv rcx': '4d0fafc2489948f7f9',
+        'inc r13 dec rbx not r9 neg rsi': '49ffc548ffcb49f7d148f7de',
+        'sar r11,1 sar rdx,0 sar r8,63': '49d1fb48c1fa0049c1f83f',
         'mov r8,[r12+128]': '4d8b842480000000',
         'mov [rbp-128],r9': '4c894d80',
         'movb r15,[r13]': '4d0fb67d00',
@@ -117,13 +122,16 @@ def encodings(asm):
     }
     for text, digits in examples.items():
         assert run(asm, text.encode()) == elf(bytes.fromhex(digits)), text
-    for op, condition in zip('jb jae je jne jbe ja jl jge jle jg'.split(),
-                             [2, 3, 4, 5, 6, 7, 12, 13, 14, 15]):
+    for op, condition in zip('jo jb jae je jne jbe ja js jns jl jge jle jg'.split(),
+                             [0, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15]):
         assert run(asm, f'{op} .L :.L ret'.encode()) == elf(bytes([15, 128 + condition, 0, 0, 0, 0, 195]))
 
 
 def boundaries(asm):
     for source in [b'', b'#', b'mov rax', b'mov r16,rax', b'push ra', b'push rax0',
+                   b'test rax,2147483648', b'test rax,-2147483649', b'test rbx',
+                   b'inc r16', b'dec', b'neg 1', b'not [rsp]', b'jo missing', b'js', b'jns',
+                   b'imul rax', b'imul rdx,4', b'idiv', b'sar rax,64', b'sar rcx,-1',
                    b'mul', b'mov rax,1x', b'add rax,2147483648', b'and rax,-2147483649',
                    b'shl rax,64', b'shr rax,-1', b'dq 0x', b'db 256', b'dd 4294967296',
                    b'dq -9223372036854775809', b'dq 18446744073709551616', b'movb rax,1',
@@ -138,6 +146,25 @@ def boundaries(asm):
     with open('/dev/null', 'wb') as bad_input, open('/dev/full', 'wb') as bad_output:
         assert subprocess.run([asm], stdin=bad_input, timeout=5).returncode == 1
         assert subprocess.run([asm], input=b'ret', stdout=bad_output, timeout=5).returncode == 1
+
+
+def signed_arithmetic(asm):
+    # Exercise the Lisp arithmetic and tag tests, including signed overflow.
+    source = b"""
+        mov rax,-37 cqo mov r9,5 idiv r9
+        cmp rax,-7 jne fail cmp rdx,-2 jne fail
+        test rax,rax jns fail sar rax,1 neg rax
+        imul rax,r9 jo fail cmp rax,20 jne fail
+        inc rax test rax,1 je fail dec rax not rax
+        test rax,rax js negative
+        :fail mov rdi,1 jmp exit
+        :negative not rax test rax,rax jns positive jmp fail
+        :positive mov rax,0x4000000000000000 imul rax,r9 jo overflow jmp fail
+        :overflow xor rdi,rdi
+        :exit mov rax,60 syscall
+    """
+    program = write_exe(asm.parent / 'signed', run(asm, source))
+    assert run(program, b'') == b''
 
 
 def fibonacci(asm):
@@ -182,4 +209,5 @@ if __name__ == '__main__':
         assembler = build(Path(tmp))
         encodings(assembler)
         boundaries(assembler)
+        signed_arithmetic(assembler)
         benchmark(assembler, fibonacci(assembler))
