@@ -1,6 +1,7 @@
 (module Direct
   (export build-core)
-  (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal)
+  (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal
+    Manifest)
 
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
@@ -53,6 +54,8 @@
     (traced bool 210)
     (strict bool 211)
     (caching bool 212)
+    (web bool 213)
+    (signature bool 214)
     (entry u64 216)
     (proof-code (mut-slice Inst) 224)
     (goals (mut-slice VC) 240)
@@ -4509,6 +4512,9 @@
           (return (invoke c target id a end))))
       (when (and (== (len s) 8) (equal (window s 0 7) "syscall"))
         (body
+          (when c.web
+            (body
+              (call die c id 46)))
           (let n (- (u64 (at s 7)) 48))
           (when (or (< n 1) (> n 6))
             (body
@@ -4725,6 +4731,17 @@
             (body
               (return base)))
           (return packed)))
+      (when
+        (and c.web
+          (or
+            (or (equal s "argc") (equal s "argv"))
+            (or
+              (or (equal s "read") (equal s "write"))
+              (or
+                (or (equal s "openat") (equal s "close"))
+                (or (equal s "exit-group") (equal s "mmap"))))))
+        (body
+          (call die c id 46)))
       (when (equal s "argc")
         (body
           (call arity c id end 0)
@@ -10135,26 +10152,29 @@
       (set! (field o used) (- n drop))
       (return (not (field o error)))))
 
-  (fn assemble (params (c (ref Driver))) bool
+  (fn assemble (params (c (ref Driver)) (checking bool)) bool
     (uses linux (write c))
     (bounds (stack 374912) (steps 1152921504606846976))
 
     (body
       (let o (field c out))
       (let root (field c entry))
-      (when (or (== root 0) (!= (next c (+ root 2)) (+ root 3)))
+      (when (and (not checking) (== root 0))
         (body
           (return false)))
       (call bind-globals c)
       (when (not (interfaces c))
         (body
           (return false)))
-      (when (!= (resolve-type c (+ root 3)) 5)
+      (when (!= root 0)
         (body
-          (return false)))
-      (when (not (contains c (+ (owner c root) 2) (+ root 1)))
-        (body
-          (return false)))
+          (when
+            (or (!= (next c (+ root 2)) (+ root 3)) (!= (resolve-type c (+ root 3)) 5))
+            (body
+              (return false)))
+          (when (not (contains c (+ (owner c root) 2) (+ root 1)))
+            (body
+              (return false)))))
       (call check-types c)
       (call select-profile c)
       (when (field c strict)
@@ -10208,6 +10228,9 @@
             (body
               (return false)))))
 
+      (when checking
+        (body
+          (return (not (field o error)))))
       (for i 0 (field c links)
         (invariant (<= i (field c links)))
         (body
@@ -10228,9 +10251,288 @@
       (call patch o 104 (field o used) 8)
       (return (not (field o error)))))
 
+  (meta closure
+    "The selection has at most 64 uniquely named modules. Track each import as a bit and repeatedly remove modules whose dependencies are ready. No unresolved or cyclic graph can reach the cache or audit worklist.")
+
+  (fn closed-row (params (c (ref Driver)) (p (ref Plan))) bool
+    (uses linux (read c p))
+    (bounds (stack 784) (steps 1125899906842624))
+
+    (body
+      (var deps (array u64 64))
+      (var root u64 1)
+      (for i 0 p.count
+        (body
+          (let imports (next c (+ root 2)))
+          (var mask u64 0)
+          (for j (+ imports 1) (next c imports)
+            (body
+              (let name (word c j))
+              (var edge u64 0)
+              (for k 0 p.count
+                (body
+                  (when (equal name (field (at p.selected k) name))
+                    (body
+                      (set! edge (<< (u64 1) k))))))
+
+              (when (or (== edge 0) (!= (& mask edge) 0))
+                (body
+                  (call write 2 "Missing provider or duplicate import: ")
+                  (call write 2 name)
+                  (call write 2 "\n")
+                  (return false)))
+              (set! mask (| mask edge))))
+
+          (put deps i mask)
+          (set! root (next c root))))
+
+      (var ready u64 0)
+      (var left u64 p.count)
+      (while (!= left 0)
+        (decreases left)
+        (body
+          (let before ready)
+          (for i 0 p.count
+            (body
+              (let bit (<< (u64 1) i))
+              (let need (at deps i))
+              (when (and (== (& bit ready) 0) (== (& need ready) need))
+                (body
+                  (set! ready (| ready bit))
+                  (set! left (- left 1))))))
+
+          (when (== before ready)
+            (body
+              (call write 2 "Cyclic module imports\n")
+              (return false)))))
+
+      (return true)))
+
+  (fn inputs
+    (params
+      (c (ref Driver))
+      (tokens (mut-slice Token))
+      (p (ref Plan))
+      (first u64)
+      (count u64)) bool
+    (uses linux (write c tokens) (read p))
+    (bounds (stack 16320) (steps 145241087982711616))
+
+    (body
+      (for i 0 count
+        (body
+          (var path (slice u8) "")
+          (if (== p.count 0)
+            (body
+              (set! path (argv (+ first i))))
+            (body
+              (set! path (field (at p.selected i) path))))
+          (let root c.count)
+          (let start c.size)
+          (when (not (file c path tokens))
+            (body
+              (when (!= p.count 0)
+                (body
+                  (call write 2 "Invalid provider: ")
+                  (call write 2 path)
+                  (call write 2 "\n")))
+              (return false)))
+          (when (!= p.count 0)
+            (body
+              (when (not (equal (word c (+ root 1)) (field (at p.selected i) name)))
+                (body
+                  (call write 2 "Provider module name mismatch: ")
+                  (call write 2 path)
+                  (call write 2 "\n")
+                  (return false)))
+              (var d u64 (next c (next c (+ root 2))))
+              (while (< d c.count)
+                (decreases (- c.count d))
+                (body
+                  (when (and (== (kind c d) 39) (equal (word c (+ d 1)) "rows"))
+                    (body
+                      (call write 2 "Nested or cyclic manifest: ")
+                      (call write 2 path)
+                      (call write 2 "\n")
+                      (return false)))
+                  (set! d (next c d))))
+
+              (when c.web
+                (body
+                  (for j root c.count
+                    (body
+                      (when (and (== (kind c j) TokName) (equal (word c j) "linux"))
+                        (body
+                          (call write 2 "Linux capability unavailable on wasm32\n")
+                          (return false)))))))))
+          (when c.caching
+            (body
+              (let row (ref (at c.memo i)))
+              (set! row.root root)
+              (set! row.path path)
+              (set! row.src (window c.source start (- c.size start)))))))
+
+      (return (or (== p.count 0) (closed-row c p)))))
+
+  (fn show-row (params (p (ref Plan)) (o (ref Buffer))) unit
+    (uses (read p) (write o))
+    (bounds (stack 232) (steps 281474976710656))
+
+    (body
+      (call text o "row")
+      (for i (+ p.row 1) (field (at p.tree p.row) end)
+        (body
+          (call byte o 32)
+          (let node (at p.tree i))
+          (call text o (window p.source node.start node.size))))
+
+      (call byte o 10)
+      (for i 0 p.count
+        (body
+          (let provider (at p.selected i))
+          (call text o "source ")
+          (call text o provider.name)
+          (call byte o 32)
+          (call text o provider.path)
+          (call byte o 10)))
+
+      (return unit)))
+
+  (meta reuse
+    "Copy the empty driver for each inspection. Forget intern keys and zero node-indexed state and relocation tags before the next row. Input bytes, declarations, fixups and other append-only tables are overwritten before use.")
+
+  (fn clear-row (params (c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 120) (steps 4294967296))
+
+    (body
+      (for i 0 (len c.names)
+        (body
+          (set! (field (at c.names i) id) 0)))
+
+      (for i 0 c.count
+        (body
+          (put c.symbol i 0)
+          (put c.binding i 0)
+          (put c.pc i 0)
+          (put c.values i (ProofSpan 0 0 0 0))))
+
+      (for i 0 (len c.relocs)
+        (body
+          (put c.relocs i 0)))
+
+      (let o c.out)
+      (set! o.used 0)
+      (return unit)))
+
+  (meta signatures
+    "Hash the resolved exports in export order using the compact header projection without concrete bounds. The first source for each logical name owns one presence byte and one digest across all inspected rows.")
+
+  (fn compatible (params (c (ref Driver)) (p (ref Plan)) (m u64)) bool
+    (uses linux (write c p))
+    (bounds (stack 4768) (steps 4503599627370496))
+
+    (body
+      (let o c.out)
+      (let name (word c (+ m 1)))
+      (set! c.signature true)
+      (for i (+ m 3) (next c (+ m 2))
+        (body
+          (call compact c (resolve c i))))
+
+      (set! c.signature false)
+      (when o.error
+        (body
+          (return false)))
+      (let header (window o.data 0 o.used))
+      (set! o.used 0)
+      (for j 0 (len p.files)
+        (body
+          (when (equal name (field (at p.files j) name))
+            (body
+              (let base (* j 33))
+              (let saved (window p.headers (+ base 1) 32))
+              (when (== (at p.headers base) 0)
+                (body
+                  (call sha256 header saved)
+                  (put p.headers base 1)
+                  (return true)))
+              (var current (array u8 32))
+              (call sha256 header current)
+              (return (equal saved current))))))
+
+      (return false)))
+
+  (fn inspect-row
+    (params
+      (c (ref Driver))
+      (p (ref Plan))
+      (tokens (mut-slice Token))
+      (marks (mut-slice u8))
+      (report bool)) u64
+    (uses linux (write c tokens marks p))
+    (bounds (stack 375064) (steps 2019020008482431424))
+
+    (body
+      (let o c.out)
+      (set! c.web (equal p.target "wasm32"))
+      (set! c.trace (equal p.mode "trace"))
+      (set! c.release (not (equal p.mode "dev")))
+      (when (not (inputs c tokens p 0 p.count))
+        (body
+          (return 3)))
+      (when report
+        (body
+          (set! c.evidence (window marks 0 c.count))
+          (for i 0 c.count
+            (body
+              (put marks i 0)))))
+      (when (not (assemble c true))
+        (body
+          (call write 2 "Manifest check failed\n")
+          (return 4)))
+      (set! o.used 0)
+      (when (> (- p.stop p.start) 1)
+        (body
+          (var module-id u64 1)
+          (while (< module-id c.count)
+            (decreases (- c.count module-id))
+            (body
+              (when (not (compatible c p module-id))
+                (body
+                  (call write 2 "Incompatible provider exports: ")
+                  (call die c (+ module-id 1) 4)))
+              (set! module-id (next c module-id))))))
+      (when (equal (argv 1) "audit")
+        (body
+          (call show-row p o)
+          (var status u64 0)
+          (when report
+            (body
+              (set! status (emit-clauses c (equal (argv 2) "--strict")))))
+          (for i 0 c.count
+            (body
+              (put c.pc i 0)))
+
+          (var m u64 1)
+          (while (< m c.count)
+            (decreases (- c.count m))
+            (body
+              (when (not (public-view c m))
+                (body
+                  (call die c (+ m 1) 4)))
+              (set! m (next c m))))
+
+          (let code (send-output o))
+          (when (!= code 0)
+            (body
+              (return code)))
+          (return status)))
+      (return 0)))
+
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 376616) (heap 62840832) (steps 1292533093055367695))
+    (bounds (stack 377984) (heap 63766528) (steps 16875550895444797957))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -10317,38 +10619,101 @@
         (body
           (return 9)))
       (set! (field c trace) trace)
-      (when inspect
+      (var first u64 (- (argc) n))
+      (var stop u64 (argc))
+      (when (not inspect)
         (body
-          (return (inspect-files c tokens (- (argc) n)))))
-      (let first (first-input c n))
-      (when (>= first n)
+          (set! first (first-input c n))
+          (set! stop n)))
+      (when (>= first stop)
         (body
           (return 1)))
-      (let cache (field c caching))
+      (var plan Plan)
+      (let p (ref plan))
+      (var count u64 (- stop first))
+      (var selection (slice u8) "")
+      (when (equal (argv first) "--manifest")
+        (body
+          (when (< count 3)
+            (body
+              (call write 2 "Expected --manifest FILE --row NAME or --all-targets\n")
+              (return 1)))
+          (let memory (mmap 925696))
+          (when (< (len memory) 925696)
+            (body
+              (return 9)))
+          (var spec Driver)
+          (set! spec.source (window memory 0 65536))
+          (set! spec.nodes (view-as Node (window memory 65536 327680)))
+          (let path (argv (+ first 1)))
+          (when (not (ingest (ref spec) path tokens))
+            (body
+              (call write 2 "Invalid manifest: ")
+              (call write 2 path)
+              (call write 2 "\n")
+              (return 3)))
+          (set! p.source (window spec.source 0 spec.size))
+          (set! p.tree (window spec.nodes 0 spec.count))
+          (set! p.paths (window memory 393216 262144))
+          (set! p.rows (view-as u64 (window memory 655360 64)))
+          (set! p.files (view-as Provider (window memory 655424 2560)))
+          (set! p.selected (view-as Provider (window memory 657984 2560)))
+          (set! p.headers (window memory 660672 2112))
+          (call plan-rows p first stop inspect)
+          (when inspect
+            (body
+              (var status u64 0)
+              (for i p.start p.stop
+                (body
+                  (call select-row p i true)
+                  (var row Driver state)
+                  (let code
+                    (inspect-row
+                      (ref row) p tokens
+                      (window memory 663552 262144)
+                      (== first 3)))
+                  (when (!= code 0)
+                    (body
+                      (when (!= code 6)
+                        (body
+                          (call write 2 "Manifest row: ")
+                          (call write 2 p.name)
+                          (call write 2 "\n")
+                          (return code)))
+                      (set! status code)))
+                  (when (< (+ i 1) p.stop)
+                    (body
+                      (call clear-row (ref row))))))
+
+              (return status)))
+          (call select-row p p.start false)
+          (set! count p.count)
+          (when c.caching
+            (body
+              (let key (window memory 660544 68))
+              (call sha256 p.source (window key 0 32))
+              (call sha256 path (window key 32 32))
+              (put key 64 1)
+              (put key 65 p.start)
+              (put key 66 (u8 c.strict))
+              (put key 67 (u8 c.invariants))
+              (let digest (window memory 660612 32))
+              (call sha256 key digest)
+              (set! selection digest)))))
+      (when inspect
+        (body
+          (return (inspect-files c tokens first))))
+      (let cache c.caching)
       (when cache
         (body
           (let rows (view-as CacheEntry (mmap 8192)))
-          (when (< (len rows) (- n first))
+          (when (< (len rows) count)
             (body
               (return 9)))
-          (set! (field c memo) (window rows 0 (- n first)))))
-      (for i first n
-        (invariant (<= i n))
+          (set! c.memo (window rows 0 count))))
+      (when (not (inputs c tokens p first count))
         (body
-          (let root (field c count))
-          (let start (field c size))
-          (when (not (file c (argv i) tokens))
-            (body
-              (return 3)))
-          (when cache
-            (body
-              (let row (ref (at (field c memo) (- i first))))
-              (set! (field row root) root)
-              (set! (field row path) (argv i))
-              (set!
-                (field row src)
-                (window (field c source) start (- (field c size) start)))))))
-
+          (return 3)))
       (when cache
         (body
           (when
@@ -10357,11 +10722,11 @@
                 (field c memo)
                 (field c nodes)
                 (field c symbol)
-                (field c source) release
+                (field c source) release selection
                 (mmap 33554432)))
             (body
               (return 8)))))
-      (when (not (assemble c))
+      (when (not (assemble c false))
         (body
           (return 4)))
       (when (equal (argv 1) "build")
@@ -10604,6 +10969,9 @@
     (body
       (let k (kind c i))
       (let count (- (next c i) i))
+      (when (and c.signature (== k TokBounds))
+        (body
+          (return true)))
       (when (or (== k TokProof) (== k TokBody))
         (body
           (return true)))
@@ -10981,7 +11349,7 @@
 
   (fn clause-view (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 375000) (steps 864691128455135232))
+    (bounds (stack 374864) (steps 864691128455135232))
 
     (body
       (let o (field c out))
@@ -11002,6 +11370,19 @@
 
       (call bind-globals c)
       (call preflight c)
+      (let status (emit-clauses c strict))
+      (let code (send-output o))
+      (when (!= code 0)
+        (body
+          (return code)))
+      (return status)))
+
+  (fn emit-clauses (params (c (ref Driver)) (strict bool)) u64
+    (uses linux (write c))
+    (bounds (stack 4800) (steps 144115188075855872))
+
+    (body
+      (let o c.out)
       (var counts ClauseCounts)
       (for j 0 (field c globals)
         (body
@@ -11039,15 +11420,14 @@
       (call show-count o " unproved_export_clauses=" counts.exports)
       (call show-count o " unproved_bounds=" counts.bounds-count)
       (call byte o 10)
-      (let result-code (send-output o))
-      (when (and (== result-code 0) (and strict (!= counts.exports 0)))
+      (when (and strict (!= counts.exports 0))
         (body
           (return 6)))
-      (return result-code)))
+      (return 0)))
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 375248) (steps 1152921504606846976))
+    (bounds (stack 375112) (steps 1152921504606846976))
 
     (body
       (let o (field c out))

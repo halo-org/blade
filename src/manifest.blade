@@ -1,0 +1,488 @@
+(module Manifest
+  (export Plan Provider plan-rows select-row)
+  (import Lex Parse)
+
+  (meta selection
+    "A bit per row. Validate the entire AST and all predicate operands before selecting any paths. The plan borrows a separate arena, never a provider's source or symbol table.")
+
+  (struct Provider (layout 40 8)
+    (name (slice u8) 0)
+    (path (slice u8) 16)
+    (mask u64 32))
+
+  (struct Plan (layout 192 8)
+    (source (slice u8) 0)
+    (tree (mut-slice Node) 16)
+    (rows (mut-slice u64) 32)
+    (files (mut-slice Provider) 48)
+    (selected (mut-slice Provider) 64)
+    (paths (mut-slice u8) 80)
+    (start u64 96)
+    (stop u64 104)
+    (count u64 112)
+    (name (slice u8) 120)
+    (target (slice u8) 136)
+    (mode (slice u8) 152)
+    (row u64 168)
+    (headers (mut-slice u8) 176))
+
+  (fn fail (params (what (slice u8)) (name (slice u8))) unit
+    (uses linux (read what name))
+    (bounds (stack 24) (steps 128))
+
+    (body
+      (call write 2 "Manifest: ")
+      (call write 2 what)
+      (call write 2 ": ")
+      (call write 2 name)
+      (call write 2 "\n")
+      (call exit-group 4)
+      (return unit)))
+
+  (fn same (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 56) (steps 4194304))
+
+    (body
+      (when (!= (len a) (len b))
+        (body
+          (return false)))
+      (for i 0 (len a)
+        (body
+          (when (!= (at a i) (at b i))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn word (params (p (ref Plan)) (i u64)) (slice u8)
+    (uses (read p))
+    (bounds (stack 80) (steps 128))
+
+    (body
+      (let node (at p.tree i))
+      (return (window p.source node.start node.size))))
+
+  (fn kind (params (p (ref Plan)) (i u64)) u32
+    (uses (read p))
+    (bounds (stack 32) (steps 64))
+
+    (body
+      (return (field (at p.tree i) kind))))
+
+  (fn end (params (p (ref Plan)) (i u64)) u64
+    (uses (read p))
+    (bounds (stack 32) (steps 64))
+
+    (body
+      (return (field (at p.tree i) end))))
+
+  (fn cpu (params (name (slice u8))) (slice u8)
+    (uses (read name))
+    (bounds (stack 88) (steps 33554432))
+
+    (body
+      (when (or (same name "sse2") (or (same name "avx2") (same name "bmi2")))
+        (body
+          (return "x86_64-linux")))
+      (when (same name "neon")
+        (body
+          (return "arm64-linux")))
+      (when (same name "simd128")
+        (body
+          (return "wasm32")))
+      (return "")))
+
+  (fn valid-target (params (name (slice u8))) bool
+    (uses (read name))
+    (bounds (stack 88) (steps 16777216))
+
+    (body
+      (return
+        (or
+          (same name "x86_64-linux")
+          (or (same name "arm64-linux") (same name "wasm32"))))))
+
+  (fn valid-mode (params (name (slice u8))) bool
+    (uses (read name))
+    (bounds (stack 88) (steps 16777216))
+
+    (body
+      (return (or (same name "dev") (or (same name "release") (same name "trace"))))))
+
+  (fn feature
+    (params (p (ref Plan)) (row u64) (stop u64) (op (slice u8)) (arg (slice u8))) bool
+    (uses (read p op arg))
+    (bounds (stack 160) (steps 1099511627776))
+
+    (body
+      (var i u64 (+ row 4))
+      (while (< i stop)
+        (decreases (- stop i))
+        (body
+          (when (and (same (word p i) op) (same (word p (+ i 1)) arg))
+            (body
+              (return true)))
+          (set! i (+ i 2))))
+
+      (return false)))
+
+  (fn validate-row (params (p (ref Plan)) (i u64) (count u64)) unit
+    (uses linux (read p))
+    (bounds (stack 504) (steps 281474976710656))
+
+    (body
+      (let stop (end p i))
+      (when
+        (or (!= (kind p i) TokHead) (or (not (same (word p i) "row")) (< stop (+ i 4))))
+        (body
+          (call fail "expected row NAME TARGET MODE" (word p i))))
+      (for j (+ i 1) (+ i 4)
+        (body
+          (when (!= (kind p j) TokName)
+            (body
+              (call fail "invalid row field" (word p j))))))
+
+      (let name (word p (+ i 1)))
+      (let target (word p (+ i 2)))
+      (let mode (word p (+ i 3)))
+      (when (not (valid-target target))
+        (body
+          (call fail "unknown target" target)))
+      (when (not (valid-mode mode))
+        (body
+          (call fail "unknown mode" mode)))
+      (for j 0 count
+        (body
+          (when (same name (word p (+ (at p.rows j) 1)))
+            (body
+              (call fail "duplicate row" name)))))
+
+      (var j u64 (+ i 4))
+      (while (< j stop)
+        (decreases (- stop j))
+        (body
+          (let op (word p j))
+          (when (or (!= (end p j) (+ j 2)) (!= (kind p (+ j 1)) TokName))
+            (body
+              (call fail "invalid row feature" op)))
+          (let arg (word p (+ j 1)))
+          (when
+            (not (or (same op "flag") (and (same op "cpu") (same target (cpu arg)))))
+            (body
+              (call fail "invalid flag or CPU" arg)))
+          (when (feature p i j op arg)
+            (body
+              (call fail "duplicate row feature" arg)))
+          (set! j (+ j 2))))
+
+      (return unit)))
+
+  (fn matches (params (p (ref Plan)) (op (slice u8)) (arg (slice u8))) u64
+    (uses linux (read p op arg))
+    (bounds (stack 328) (steps 17592186044416))
+
+    (body
+      (let target (same op "target"))
+      (let mode (same op "mode"))
+      (let flag (same op "flag"))
+      (when
+        (not
+          (or
+            (or (and target (valid-target arg)) (and mode (valid-mode arg)))
+            (or flag (and (same op "cpu") (!= (len (cpu arg)) 0)))))
+        (body
+          (call fail "invalid predicate or argument" op)))
+      (var mask u64 0)
+      (for i 0 (len p.rows)
+        (body
+          (let r (at p.rows i))
+          (let hit
+            (or
+              (and target (same arg (word p (+ r 2))))
+              (and mode (same arg (word p (+ r 3))))))
+          (when (or hit (feature p r (end p r) op arg))
+            (body
+              (set! mask (| mask (<< (u64 1) i)))))))
+
+      (when (and flag (== mask 0))
+        (body
+          (call fail "undeclared flag" arg)))
+      (return mask)))
+
+  (meta predicates
+    "Reverse preorder reuses the manifest's flat widths for height:mask pairs. Zero marks a name, legal only as the argument of a selector. Never short-circuit validation.")
+
+  (fn predicate (params (p (ref Plan)) (root u64)) u64
+    (uses linux (write p))
+    (bounds (stack 520) (steps 288230376151711744))
+
+    (body
+      (let all (- (<< (u64 1) (len p.rows)) 1))
+      (var i u64 (end p root))
+      (while (> i root)
+        (decreases (- i root))
+        (body
+          (set! i (- i 1))
+          (let k (kind p i))
+          (let op (word p i))
+          (let a (+ i 1))
+          (let stop (end p i))
+          (var val u64 0)
+          (when (== k TokTrue)
+            (body
+              (set! val (+ 256 all))))
+          (when (and (== k TokHead) (and (== stop (+ i 2)) (== (kind p a) TokName)))
+            (body
+              (set! val (+ 256 (matches p op (word p a))))))
+          (when (< a stop)
+            (body
+              (let left (u64 (field (at p.tree a) flat)))
+              (let b (end p a))
+              (when (and (== k 42) (and (== b stop) (!= left 0)))
+                (body
+                  (set! val (+ 256 (^ left all)))))
+              (when (and (or (== k 15) (== k 44)) (and (< b stop) (== (end p b) stop)))
+                (body
+                  (let right (u64 (field (at p.tree b) flat)))
+                  (when (or (== left 0) (== right 0))
+                    (body
+                      (call fail "invalid predicate operand" op)))
+                  (var high u64 left)
+                  (when (> right high)
+                    (body
+                      (set! high right)))
+                  (var bits u64 (& left right))
+                  (when (== k 44)
+                    (body
+                      (set! bits (| left right))))
+                  (set! val (+ (<< (+ 1 (>> high 8)) 8) (& bits 255)))))))
+          (when (or (> (>> val 8) 32) (and (== val 0) (or (== root i) (!= k TokName))))
+            (body
+              (call fail "invalid predicate, arity or depth" op)))
+          (set! (field (at p.tree i) flat) (u32 val))))
+
+      (return (& (field (at p.tree root) flat) 255))))
+
+  (fn relative (params (dst (mut-slice u8)) (dir (slice u8)) (literal (slice u8)))
+    (slice u8)
+    (uses linux (write dst) (read dir literal))
+    (bounds (stack 208) (steps 33554432))
+
+    (body
+      (let path (window literal 1 (- (len literal) 2)))
+      (let n (+ (len dir) (len path)))
+      (when (or (== (len path) 0) (or (>= n (len dst)) (== (at path 0) 47)))
+        (body
+          (call fail "invalid relative path" literal)))
+      (for j 0 (len dir)
+        (body
+          (put dst j (at dir j))))
+
+      (var first u64 0)
+      (for j 0 (len path)
+        (body
+          (let b (at path j))
+          (when (or (< b 32) (== b 92))
+            (body
+              (call fail "escaped path" literal)))
+          (when (== b 47)
+            (body
+              (when (or (== first j) (same (window path first (- j first)) "."))
+                (body
+                  (call fail "noncanonical path" literal)))
+              (set! first (+ j 1))))
+          (put dst (+ (len dir) j) b)))
+
+      (when (== first (len path))
+        (body
+          (call fail "expected file path" literal)))
+      (put dst n 0)
+      (return (window dst 0 n))))
+
+  (fn sources (params (p (ref Plan)) (file (slice u8)) (all bool) (output (slice u8)))
+    unit
+    (uses linux (write p) (read file output))
+    (bounds (stack 840) (steps 576460752303423488))
+
+    (body
+      (var prefix u64 0)
+      (for j 0 (len file)
+        (body
+          (when (== (at file j) 47)
+            (body
+              (set! prefix (+ j 1))))))
+
+      (let dir (window file 0 prefix))
+      (var i u64 (end p 4))
+      (var count u64 0)
+      (while (< i (len p.tree))
+        (decreases (- (len p.tree) i))
+        (body
+          (let stop (end p i))
+          (when
+            (or
+              (!= (kind p i) 39)
+              (or (< stop (+ i 5)) (not (same (word p (+ i 1)) "source"))))
+            (body
+              (call fail "expected meta source" file)))
+          (when
+            (or
+              (!= (kind p (+ i 2)) TokName)
+              (or (!= (kind p (+ i 3)) TokBytes) (!= (end p (+ i 4)) stop)))
+            (body
+              (call fail "invalid source declaration" file)))
+          (when (>= count (len p.files))
+            (body
+              (call fail "too many sources" file)))
+          (let name (word p (+ i 2)))
+          (let path
+            (relative (window p.paths (* count 4096) 4096) dir (word p (+ i 3))))
+          (when (or (same path file) (same name (word p 1)))
+            (body
+              (call fail "cyclic manifest" path)))
+          (when (same path output)
+            (body
+              (call fail "output overwrites input" path)))
+          (for j 0 count
+            (body
+              (when (same (field (at p.files j) path) path)
+                (body
+                  (call fail "duplicate source path" path)))))
+
+          (let mask (predicate p (+ i 4)))
+          (when (and all (== mask 0))
+            (body
+              (call fail "uncovered source" path)))
+          (put p.files count (Provider name path mask))
+          (set! count (+ count 1))
+          (set! i stop)))
+
+      (when (== count 0)
+        (body
+          (call fail "missing sources" file)))
+      (set! p.files (window p.files 0 count))
+      (return unit)))
+
+  (fn plan-rows (params (p (ref Plan)) (first u64) (limit u64) (inspect bool)) unit
+    (uses linux (write p))
+    (bounds (stack 1112) (steps 720575940379279360))
+    (spec
+      (requires (parsed-matrix p) (<= (+ first 3) limit) (<= limit (argc)))
+      (ensures
+        (and (< p.start p.stop) (<= p.stop (len p.rows)))
+        (validated-selection p first limit inspect)))
+
+    (body
+      (let file (argv (+ first 1)))
+      (let option (argv (+ first 2)))
+      (let all (or (same option "--all-targets") (same option "--all-rows")))
+      (let target (same option "--target"))
+      (when
+        (or
+          (and all (not inspect))
+          (and (not all) (not (or target (same option "--row")))))
+        (body
+          (call fail "invalid selector" option)))
+      (when (!= limit (+ first (- 4 (u64 all))))
+        (body
+          (call fail "invalid selector arguments" option)))
+      (when (or (< (len p.tree) 7) (or (!= (end p 2) 3) (!= (end p 3) 4)))
+        (body
+          (call fail "expected empty export/import and rows" file)))
+      (when (or (!= (kind p 4) 39) (or (< (end p 4) 7) (not (same (word p 5) "rows"))))
+        (body
+          (call fail "expected meta rows" file)))
+      (var count u64 0)
+      (var i u64 6)
+      (while (< i (end p 4))
+        (decreases (- (end p 4) i))
+        (body
+          (when (>= count (len p.rows))
+            (body
+              (call fail "too many rows" file)))
+          (call validate-row p i count)
+          (put p.rows count i)
+          (when (not all)
+            (body
+              (let key (argv (+ first 3)))
+              (when (same key (word p (+ (+ i 1) (u64 target))))
+                (body
+                  (when (!= p.stop 0)
+                    (body
+                      (call fail "ambiguous target; specify --row" key)))
+                  (set! p.start count)
+                  (set! p.stop (+ count 1))))))
+          (set! i (end p i))
+          (set! count (+ count 1))))
+
+      (set! p.rows (window p.rows 0 count))
+      (when all
+        (body
+          (set! p.stop count)))
+      (when (== p.stop 0)
+        (body
+          (call fail "unknown row or target" (argv (+ first 3)))))
+      (var output (slice u8) "")
+      (when (not inspect)
+        (body
+          (set! output (argv (+ limit 1)))))
+      (call sources p file all output)
+      (return unit)))
+
+  (fn select-row (params (p (ref Plan)) (index u64) (inspect bool)) unit
+    (uses linux (write p))
+    (bounds (stack 344) (steps 281474976710656))
+    (spec
+      (requires (< index (len p.rows)) (valid-plan p))
+      (ensures
+        (and (> p.count 0) (<= p.count (len p.selected)))
+        (unique-matching-providers p index inspect)))
+
+    (body
+      (let row (at p.rows index))
+      (set! p.row row)
+      (set! p.name (word p (+ row 1)))
+      (set! p.target (word p (+ row 2)))
+      (set! p.mode (word p (+ row 3)))
+      (when (not inspect)
+        (body
+          (when (not (same p.target "x86_64-linux"))
+            (body
+              (call fail "unsupported manifest build target" p.target)))
+          (let command (argv 1))
+          (if (same command "build")
+            (body
+              (when (not (same p.mode "release"))
+                (body
+                  (call fail "build requires a release row" p.name))))
+            (body
+              (when (not (same p.mode (window command 7 (- (len command) 7))))
+                (body
+                  (call fail "mode conflicts with row" p.name)))))))
+      (set! p.count 0)
+      (for i 0 (len p.files)
+        (body
+          (let file (at p.files i))
+          (when (!= (& file.mask (<< (u64 1) index)) 0)
+            (body
+              (for j 0 p.count
+                (body
+                  (let prev (at p.selected j))
+                  (when (same prev.name file.name)
+                    (body
+                      (call write 2 p.name)
+                      (call write 2 ": ")
+                      (call write 2 prev.path)
+                      (call write 2 " and ")
+                      (call write 2 file.path)
+                      (call write 2 "\n")
+                      (call fail "ambiguous provider" file.name)))))
+
+              (put p.selected p.count file)
+              (set! p.count (+ p.count 1))))))
+
+      (when (== p.count 0)
+        (body
+          (call fail "missing providers for row" p.name)))
+      (return unit))))

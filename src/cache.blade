@@ -573,7 +573,10 @@
       (return 1)))
 
   (meta capacity
-    "The first 16 MiB holds at most 2 MiB text + 262144 nodes x (9 header + 40 proof) bytes + 64 modules x (64 dependency hashes + 160 header bytes). Another 16 MiB guarantees a full read window at every cursor.")
+    "The first 16 MiB holds at most 2 MiB text + 262144 nodes x (9 header + 40 proof) bytes + 64 modules x (64 dependency hashes + 192 header and selection bytes). Another 16 MiB guarantees a full read window at every cursor.")
+
+  (meta selection
+    "Profile bit 7 frames a 32-byte selection digest after dependency hashes. The key covers the manifest and its path, policy version, row index and cost switches. The legacy profile and stream are unchanged without a manifest.")
 
   (fn cache-prepare
     (params
@@ -582,16 +585,18 @@
       (symbols (slice u32))
       (source (slice u8))
       (release bool)
+      (selection (slice u8))
       (memory (mut-slice u8))) bool
-    (uses linux (read nodes symbols source) (write rows memory))
-    (bounds (stack 4936) (steps 281474976710656))
+    (uses linux (read nodes symbols source selection) (write rows memory))
+    (bounds (stack 4944) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
         (<= (len rows) 64)
         (<= (len nodes) 262144)
         (<= (len source) 2097152))
-      (ensures (implies result (validated-module-keys rows nodes source release))))
+      (ensures
+        (implies result (validated-module-keys rows nodes source release selection))))
 
     (body
       (when (!= (len memory) 33554432)
@@ -601,7 +606,13 @@
         (body
           (return true)))
       (let last (field (at rows (- (len rows) 1)) root))
-      (let mode (profile nodes source (field (at nodes last) end) release))
+      (var mode u8 (profile nodes source (field (at nodes last) end) release))
+      (when (!= (len selection) 0)
+        (body
+          (when (!= (len selection) 32)
+            (body
+              (return false)))
+          (set! mode (| mode 128))))
       (var pos u64 0)
       (var ready u64 0)
       (while (< ready (len rows))
@@ -622,7 +633,8 @@
                       (return false)))
                   (when (> p 1)
                     (body
-                      (let n (headers dst p nodes source root))
+                      (let start (copy-in dst p selection))
+                      (let n (headers dst start nodes source root))
                       (let cap (+ 104 (* 40 (- (field (at nodes root) end) root))))
                       (set! row.iface (window dst 0 n))
                       (when (not (lookup row (window dst n 16777216) cap))
