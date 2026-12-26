@@ -52,7 +52,7 @@ needs Node.js. Run `build/filter.arm64` on ARM64 Linux or translate it on x86-64
 
 ```sh
 build/blade_rel --mode=dev test/arm64/sim.blade -o build/sim
-build/sim build/filter.arm64 build/filter.sim --linux
+build/sim build/filter.arm64 build/filter.sim --linux >/dev/null
 printf Wikipedia | build/filter.sim | od -An -tx1
 ```
 
@@ -75,11 +75,40 @@ build/rpc
 build/blade_rel audit examples/sans_io/*.blade
 ```
 
-Both modules declare `(pure)` in their headers, so every build and audit
-enforces the [sans-I/O boundary](../docs/architecture.md#sans-io) automatically.
+Both modules declare `(pure)`. Supply all providers to `check`, `audit` and
+native builds. The [sans-I/O check](../docs/architecture.md#sans-io) starts
+at every function in a marked module, including private helpers, and follows
+calls into providers.
+
+## Render a staged HTML template
+
+The [Hiccup template compiler](html_template/README.md) turns
+[page.html.sexp](html_template/page.html.sexp) into a [pure Blade renderer](html_template/page.blade).
+Build the checked-in renderer with [Html](../src/std/html.blade) and the
+[demo](html_template/page_demo.blade). No template parser runs at startup.
+
+```sh
+ex=examples/html_template
+build/blade_rel build --nonfunc --invariants src/std/html.blade \
+    "$ex/page.blade" "$ex/page_demo.blade" -o build/page
+build/page
+```
+
+Look for `&lt;Hello&gt;` in the heading. The demo passes `<Hello>` as text.
 
 ## Inspect a Multiboot2 guest
 
-`./examples/unikernel/check.sh build` builds [Metal](unikernel/metal.blade),
-a Linux program that writes `build/metal.elf`. The script inspects the
-guest without booting it. Do not run the guest on the host.
+[MetalImage](unikernel/image.blade) is a `(pure)` module. `build-image` takes
+a zeroed 24,576-byte buffer. `inspect-image` checks the headers, code,
+padding, page tables and descriptor tables. [Metal](unikernel/metal.blade)
+handles Linux I/O and declares the host and hardware assumptions.
+
+```sh
+./examples/unikernel/check.sh build
+build/metal build/metal.elf
+```
+
+The script deliberately lowers a stack bound, so expect one E008 diagnostic.
+It runs `build/metal` without arguments to write the guest to
+`build/metal.elf`. Passing a path checks that file instead. Success is
+silent. Neither command boots the guest. Do not run the guest on the host.
