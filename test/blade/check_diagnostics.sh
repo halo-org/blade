@@ -240,6 +240,13 @@ cat >"$d/sans_io.blade" <<'EOF'
     (body (call write 1 "hi") (return 0))))
 EOF
 expect_diag pure-linux 56 'pure: Pure.main: linux' 'error[E056]:' ':2:' '^' ':::' 'pure module declared here' -- build "$d/sans_io.blade" -o "$d/out.elf"
+cat >"$d/effect.blade" <<'EOF'
+(module Missing (export) (import)
+  (effect Clock (op tick (params) u32))
+  (fn read-time (params) u32 (bounds (stack 64) (steps 64))
+    (body (return (Clock.tick)))))
+EOF
+expect_diag unbound-op 4 "error[E004]: unhandled effect 'Clock'" 'effect.blade:4:20' 'effect.blade:2:11' 'effect declared here' 'handle' -- check "$d/effect.blade"
 
 # 8. Manifest & Cache
 cat >"$d/manifest.blade" <<'EOF'

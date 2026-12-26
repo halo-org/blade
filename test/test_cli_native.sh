@@ -80,6 +80,9 @@ batch() {
     while IFS= read -r file; do
         case $sub:$file in
             check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade) continue ;;
+            check:test/blade/effects_wire.blade)
+                "$blade" check "$file" test/blade/effects_app.blade test/blade/effects_services.blade
+                continue ;;
             check:test/blade/effects_probe.blade)
                 "$blade" check "$file" test/blade/effects_io.blade test/blade/effects_services.blade
                 continue ;;

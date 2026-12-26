@@ -224,6 +224,47 @@ a submitted buffer stays with the kernel until its own completion, not a
 cancellation acknowledgment. The adapter waits for all completions before
 returning. Kernel behavior and progress remain assumptions.
 
+### Effect specialization
+
+Direct resolves [effects](language.md#effects-and-handlers) by declaration
+in the defining module. After generic expansion, it checks which effects
+each call requires. It builds a worklist of functions paired with lexical
+handler bindings. Two sites can specialize the same function differently.
+State values are not part of the key. An implementation resolves calls
+in its own module and uses the surrounding bindings, not its own group.
+Direct rejects cycles and limits the plan to 4096 declarations and 64
+simultaneous state loans.
+
+Each operation becomes a direct call. A stateless binding passes no extra
+arguments. A stateful binding threads a writable reference through the
+calls that need it. The same root checks apply to hidden references and
+explicit arguments. Dispatch needs neither heap storage nor a method
+table. A method that only forwards unchanged arguments to a known helper
+or a byte I/O builtin can become the call itself, including a literal
+file descriptor. A sole-use private callee can share the entry row with
+a stateless `main` when their signatures match and no contract or
+instrumentation requires a separate entry. The tighter stack limit applies.
+
+Direct checks the specialized calls for purity and constant-time policy.
+`--invariants` checks writes through state references. `--nonfunc` charges
+inferred method costs at each call, including loop multiplicities, and
+uses declared budgets for ordinary callees. The native verifier checks
+the emitted frames and calls. Effect builds use the verifier-supported
+instruction subset even in Release mode.
+
+Inspect an abstract library without an entry point:
+
+```sh
+build/blade_rel audit test/blade/effects_services.blade test/blade/effects_app.blade
+```
+
+`audit` prints public effect declarations and function headers. An
+`open App.app` line identifies a function that needs handlers. Its header
+is not proof of an uninstantiated body or its cost. Manifest providers
+must agree on exported interfaces and effect requirements. For builds
+with effects, the cache also binds all selected source bytes and the
+specialization plan, including the resolved call targets.
+
 ### Proof cache
 
 `--cache` writes [cache records](../src/cache.blade) beside each source.

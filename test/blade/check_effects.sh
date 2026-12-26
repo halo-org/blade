@@ -50,7 +50,7 @@ positive() (
         [ "$code" = "$answer" ] && [ ! -s "$d/out" ] || exit 1
     done
 )
-for name in services app io probe forward ct; do
+for name in services app io probe forward ct wire alias loanentry charge; do
     f=test/blade/effects_$name.blade
     cp "$f" "$d/$name.blade"
     for compiler in "$cc" "$bin/blade1"; do
@@ -100,6 +100,24 @@ change '(effect Read' '(effect Read (op flush (params) unit)' <"$fast" >"$bad"
 reject 4 'missing operation' check "$bad"
 change '(op readone (params (v u64)) u64))' '(op readone (params (x u64)) u64))' <"$fast" >"$bad"
 reject 4 'operation signature mismatch' build "$bad" -o "$d/rejected"
+# An enum is not its scalar representation, even when the ABI matches.
+cat >"$bad" <<'BLADE'
+(module Tag (export main) (import)
+  (enum TagId u32 (T 1))
+  (effect Pick (op tag-id (params) TagId))
+  (fn main (params) u64 (bounds (stack 512) (steps 1024))
+    (body (return (u64 (handle (Pick.tag-id) (with Pick
+      (op tag-id (params) u32 (body (return 1))))))))))
+BLADE
+reject 4 'operation signature mismatch' check "$bad"
+# Do not satisfy an imported requirement with a same-spelled local declaration.
+cat >"$bad" <<'BLADE'
+(module Local (export) (import App Services)
+  (effect Console (op send (params (x u32)) u32))
+  (fn wrap (params) u32 (uses Console Clock Log) (bounds (stack 256) (steps 1024))
+    (body (return (app)))))
+BLADE
+reject 4 "unhandled effect 'Console'" check "$svc" "$app" "$bad"
 change '(return (id v))' '(escape v)' <"$fast" >"$bad"
 reject 4 'unsupported escape' check "$bad"
 change '(op readone (params (v u64)) u64))' '(op readone (params (v u64)) u64 (spec (ensures (== result v)))))' <"$fast" >"$bad"
@@ -125,4 +143,186 @@ for f in "$fast" "$svc"; do
     check grep -Fq 'effects require Direct' "$d/log"
     check test ! -e "$d/rejected"
 done
+# Check both lexical shadowing and forwarding into the surrounding group.
+wire=$d/wire.blade state=$d/loanentry.blade alias=$d/alias.blade charge=$d/charge.blade
+for order in 'services app wire' 'services wire app' 'app services wire' \
+             'app wire services' 'wire services app' 'wire app services'; do
+    set -- $order
+    check positive 0 "$d/$1.blade" "$d/$2.blade" "$d/$3.blade"
+done
+check positive 0 "$state"
+check positive 0 "$alias"
+check positive 0 "$charge"
+"$cc" --mode=trace "$svc" "$app" "$wire" -o "$d/trace"
+"$d/trace" 2>"$d/events"
+check test ! -s "$d/events"
+"$cc" --mode=trace "$ct" -o "$d/trace"
+"$d/trace" 2>"$d/events"
+check test -s "$d/events"
+change '(use (ref t))' '(use (ref s))' <"$alias" >"$bad"
+reject 4 'exclusively borrowed' build "$bad" -o "$d/rejected"
+change '(state b)' '(state a)' <"$wire" >"$bad"
+reject 4 'duplicate handler state' check "$app" "$svc" "$bad"
+change '(write s)' '(read s)' <"$state" >"$bad"
+reject 4 'writable reference' check "$bad"
+change '(state s)' '(state missing)' <"$state" >"$bad"
+reject 4 'unknown handler state' check "$bad"
+change '(set! s.x v)' '(let leak s) (set! s.x v)' <"$alias" >"$bad"
+reject 4 'cannot store' check "$bad"
+change '(set! s.x v)' '(set! s.x t.x)' <"$alias" >"$bad"
+reject 4 'lexical capture' build "$bad" -o "$d/rejected"
+# Invariant failures are VC errors. They preserve a previously published pair.
+"$cc" build --invariants --cache "$state" -o "$d/image" 2>"$d/log"
+for ext in bproof biface; do cp "$state.$ext" "$d/$ext"; done
+cp "$d/image" "$d/prior"
+for key in '(set! s.flag 1)' '(State 0)'; do
+    case $key in '(State 0)') value='(State 2)' ;; *) value='(set! s.flag 2)' ;; esac
+    change "$key" "$value" <test/blade/effects_loanentry.blade >"$state"
+    for option in --invariants --nonfunc; do
+        rc=0
+        "$cc" build --cache "$option" "$state" -o "$d/image" 2>"$d/log" || rc=$?
+        check test "$rc" = 6
+        check grep -Fq 'Unproved VC: struct invariant' "$d/log"
+        check cmp "$d/image" "$d/prior"
+        for ext in bproof biface; do check cmp "$state.$ext" "$d/$ext"; done
+    done
+done
+cp test/blade/effects_loanentry.blade "$state"
+# Two Tick.add sites, one inside a three-iteration loop. Minima in both
+# tiers: run 67 steps, 56 bytes. main 84 steps, 96 bytes including run.
+for fn in run main; do
+    lower_bound "$fn" steps <"$charge" >"$d/steps"
+    lower_bound "$fn" stack <"$charge" >"$d/stack"
+    for tier in --mode=dev --mode=release; do
+        reject 53 "steps budget: $fn" "$tier" --nonfunc "$d/steps" -o "$d/rejected"
+        "$cc" "$tier" --nonfunc "$d/stack" -o "$d/short"
+        verify_both 8 "$d/short" 2>"$d/log"
+        check grep -Fq 'declared stack bound exceeded' "$d/log"
+    done
+    reject 8 'declared stack bound exceeded' build --nonfunc "$d/stack" -o "$d/rejected"
+done
+# An exact tail forward and the sole entry alias must have no machine cost.
+cat >"$d/direct" <<'BLADE'
+(module Fast (export main) (import)
+  (fn id (params (p u64)) u64 (bounds (stack 128) (steps 64)) (body (return p)))
+  (fn main (params) u64 (bounds (stack 512) (steps 1024)) (body (return (id 17)))))
+BLADE
+for mode in build --mode=dev --mode=release; do
+    "$cc" "$mode" --nonfunc "$fast" -o "$d/image"
+    "$cc" "$mode" --nonfunc "$d/direct" -o "$d/manual"
+    check cmp "$d/manual" "$d/image"
+    execute 17
+done
+change '(return (id v))' '(return (id (^ v 1)))' <"$fast" >"$d/nonforward"
+check positive 16 "$d/nonforward"
+cat >"$d/outbound" <<'BLADE'
+(module Out (export main) (import)
+  (effect Console (op out (params (s (slice u8))) i64 (uses (read s))))
+  (fn run (params) u64 (uses Console) (bounds (stack 512) (steps 1024))
+    (body (call Console.out "ok") (return 0)))
+  (fn main (params) u64 (uses linux) (bounds (stack 2048) (steps 2048))
+    (body (return (handle (run) (with Console (op out (params (s (slice u8))) i64
+      (body (return (write 1 s))))))))))
+BLADE
+cat >"$d/manual-out" <<'BLADE'
+(module Out (export main) (import)
+  (fn main (params) u64 (uses linux) (bounds (stack 512) (steps 1024))
+    (body (call write 1 "ok") (return 0))))
+BLADE
+"$cc" build --nonfunc "$d/outbound" -o "$d/image"
+"$cc" build --nonfunc "$d/manual-out" -o "$d/manual"
+check cmp "$d/manual" "$d/image"
+verify_both 0 "$d/image"
+check test "$("$d/image")" = ok
+change '(uses linux)' '' <"$d/outbound" >"$bad"
+reject 4 'explicit linux' check "$bad"
+change '(read s)' '(read missing)' <"$d/outbound" >"$bad"
+reject 4 'unknown operation parameter' check "$bad"
+change '(read s)' '(read s) (write s)' <"$d/outbound" >"$bad"
+reject 4 'duplicate operation access' check "$bad"
+cat >"$d/inbound" <<'BLADE'
+(module In (export main) (import)
+  (effect Console (op in (params (s (mut-slice u8))) i64 (uses (write s))))
+  (fn run (params) u64 (uses Console) (bounds (stack 512) (steps 1024))
+    (body (var xs (array u8 1)) (let n (Console.in xs)) (return (u64 n))))
+  (fn main (params) u64 (uses linux) (bounds (stack 2048) (steps 2048))
+    (body (return (handle (run) (with Console (op in (params (s (mut-slice u8))) i64
+      (body (return (read 0 s))))))))))
+BLADE
+cat >"$d/manual-in" <<'BLADE'
+(module In (export main) (import)
+  (fn main (params) u64 (uses linux) (bounds (stack 512) (steps 1024))
+    (body (var xs (array u8 1)) (let n (read 0 xs)) (return (u64 n)))))
+BLADE
+"$cc" build --nonfunc "$d/inbound" -o "$d/image"
+"$cc" build --nonfunc "$d/manual-in" -o "$d/manual"
+check cmp "$d/manual" "$d/image"
+verify_both 0 "$d/image"
+execute 1 <"$d/inbound"
+execute 0 </dev/null
+# Compatibility includes the public operation; private implementations may differ.
+cat >"$d/providers" <<'BLADE'
+(module Providers (export) (import)
+  (meta rows (row red x86_64-linux dev) (row blue x86_64-linux release))
+  (meta source Services "services.blade" true)
+  (meta source IoBoundary "io.blade" (mode dev))
+  (meta source IoBoundary "other.blade" (mode release))
+  (meta source Probe "probe.blade" true))
+BLADE
+change '(^ x 1)' '(^ x (u32 1))' <"$io" >"$d/other.blade"
+check "$cc" check --manifest "$d/providers" --all-rows
+"$cc" audit --manifest "$d/providers" --all-rows >"$d/views"
+check test "$(grep -c '^pure IoBoundary ' "$d/views")" = 2
+for row in red blue; do
+    mode=build
+    if [ "$row" = red ]; then mode=--mode=dev; fi
+    "$cc" "$mode" --cache --manifest "$d/providers" --row "$row" -o "$d/image" 2>"$d/log"
+    execute 0
+done
+# The export digest is about the operation type, not private code or costs.
+cat >"$d/interfaces" <<'BLADE'
+(module Interfaces (export) (import)
+  (meta rows (row a x86_64-linux dev) (row b x86_64-linux release))
+  (meta source Services "services.blade" (mode dev))
+  (meta source Services "second.blade" (mode release)))
+BLADE
+change '(op send (params (x u32))' '(op send (params (x u64))' <"$svc" >"$d/second.blade"
+reject 4 'Incompatible provider exports' check --manifest "$d/interfaces" --all-rows
+check "$cc" check --manifest "$d/interfaces" --row a
+change '(with Read' '(with Read (op other (params) unit (body (return unit)))' <"$fast" >"$bad"
+reject 4 'unknown operation' check "$bad"
+change '(with Read' '(with Read (op readone (params (v u64)) u64 (body (return v)))) (with Read' <"$fast" >"$bad"
+reject 4 'duplicate handler' check "$bad"
+change '(Read.readone 17)' '(Read.readone 1 2)' <"$fast" >"$bad"
+reject 4 'operation argument count mismatch' check "$bad"
+change '(effect Read' '(effect linux' <"$fast" >"$bad"
+reject 4 'built-in capability' check "$bad"
+change '(return (id v))' '(return (id v)) (return (argc))' <"$fast" >"$bad"
+reject 4 'explicit linux' build "$bad" -o "$d/rejected"
+change '(module Out' '(module Out (pure)' <"$d/outbound" >"$d/pure"
+reject 56 'pure: Out.' build "$d/pure" -o "$d/rejected"
+# CT follows the actual static target, including a materialized method.
+change '(return (mix x))' '(let v (mix x)) (return (^ v 0))' <"$ct" >"$d/wrapped"
+check positive 0 "$d/wrapped"
+first=yes
+while IFS= read -r line; do
+    case $first:$line in 'yes:    (meta ct true)') first=no; continue ;; esac
+    printf '%s\n' "$line"
+done <"$ct" >"$bad"
+check test "$first" = no
+reject 4 'constant-time' build "$bad" -o "$d/rejected"
+# Every call to a method pays for its allocation, not merely its declaration.
+cat >"$d/heap" <<'BLADE'
+(module Alloc (export main) (import)
+ (effect Tick (op step (params) unit))
+ (fn run (params) u64 (uses Tick) (bounds (stack 2048) (heap 3) (steps 1024))
+   (body (for i 0 3 (body (call Tick.step))) (return 0)))
+ (fn main (params) u64 (uses linux) (bounds (stack 4096) (heap 3) (steps 2048))
+   (body (return (handle (run) (with Tick
+     (op step (params) unit (body (let page (mmap 1)) (return unit)))))))))
+BLADE
+check positive 0 "$d/heap"
+change '(stack 2048) (heap 3)' '(stack 2048) (heap 2)' <"$d/heap" >"$bad"
+reject 52 'heap budget: run' build --nonfunc "$bad" -o "$d/rejected"
+check grep -Fq 'requires at least 3 bytes' "$d/err"
 printf 'effects_checks=%d effects_controls=%d\n' "$checks" "$controls"
