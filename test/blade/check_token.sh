@@ -39,10 +39,9 @@ for mode in --mode=dev --mode=release build; do
     verify_both 0 "$d/ct"
     "$d/ct"
     images=$((images+1))
-    # Only the test driver branches on decoded values. Its tuned non-CT
-    # code can use instructions outside the machine verifier's subset.
+    # Only the test driver branches on decoded values.
     "$cc" "$mode" --nonfunc "$@" "$lib" "$vectors" -o "$d/test"
-    if [ "$mode" != --mode=release ]; then "$cc" verify "$d/test"; fi
+    verify_both 0 "$d/test"
     "$d/test"
     for fn in token-issue token-verify; do
         status=0

@@ -31,10 +31,8 @@ for mode in --mode=dev build --mode=release; do
     "$cc" "$mode" --nonfunc "$@" "$lib" "$entry" -o "$d/ct"
     verify "$d/ct"
     "$d/ct"
-    # The ordinary vector driver also runs under tuned Release, whose
-    # non-CT code can use instructions outside the audit subset.
     "$cc" "$mode" --nonfunc "$@" "$lib" "$vectors" -o "$d/test"
-    if [ "$mode" != --mode=release ]; then verify "$d/test"; fi
+    verify "$d/test"
     "$d/test"
     status=0
     "$cc" "$mode" --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/bad" 2>"$d/err" || status=$?

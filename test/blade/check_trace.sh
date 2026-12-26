@@ -10,11 +10,7 @@ for mode in --mode=dev build --mode=release; do
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     rm -f "$d/test"
     "$cc" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/test"
-    # build is audited Release. The additional raw Release image exercises
-    # the loop optimizer outside the verifier's instruction subset.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/test"
-    fi
+    verify_both 0 "$d/test"
     "$d/test"
 done
 

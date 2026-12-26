@@ -16,7 +16,7 @@ compile() {
     kernel=$src/$1.blade proved=$2
     host=$src/host.blade
     set -- "$kernel" "$host" src/std/host.blade src/std/entry/host_linux.blade
-    rm -f "$d/dev" "$d/release" "$d/raw" "$d/arm"
+    rm -f "$d/dev" "$d/release" "$d/explicit" "$d/arm"
     "$blade" core "$@"
     "$blade" audit --strict "$@" >"$d/audit"
     grep -q "^proved_clauses=$proved unproved_clauses=0 unproved_export_clauses=0 " "$d/audit"
@@ -26,8 +26,10 @@ compile() {
     "$blade" verify "$d/dev"
     "$blade" verify "$d/release"
     checks=$((checks + 2))
-    # Raw Release is an output comparison, not a verified image.
-    "$blade" --mode=release --nonfunc "$@" -o "$d/raw"
+    "$blade" --mode=release --nonfunc "$@" -o "$d/explicit"
+    "$blade" verify "$d/explicit"
+    cmp "$d/release" "$d/explicit"
+    checks=$((checks + 2))
     for target in arm64 wasm32; do
         # Never compare an earlier kernel or stage's output after a silent no-op.
         rm -f "$d/$target"
@@ -47,7 +49,7 @@ compile() {
 
 # Read regular files so every host receives the same 32 KiB block boundaries.
 compare() {
-    for image in dev release raw arm; do
+    for image in dev release explicit arm; do
         "$d/$image" <"$d/input" >"$d/out"
         cmp "$d/want" "$d/out" || fail "$kernel: $image mismatch"
         runs=$((runs + 1))

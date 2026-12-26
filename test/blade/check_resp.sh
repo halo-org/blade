@@ -61,10 +61,12 @@ for mode in --mode=dev build; do
         fi
     done
 done
-# Exercise tuned Release too, without claiming machine verification of it.
+# Exercise explicit Release independently.
 rm -f "$d/test"
 "$bin/blade_rel" --mode=release --nonfunc --invariants "$lib" "$suite" -o "$d/test"
 "$d/test"
+verify_both 0 "$d/test"
+audits=$((audits + 2))
 # Count each schedule once, not once per build: 139 bytes plus both ends,
 # single-byte replay, 64 seeded schedules and 111 proper nonempty prefixes.
 printf 'resp_splits=140 resp_schedules=65 resp_truncations=111 resp_octets=256 resp_audits=%d resp_controls=%d\n' \

@@ -95,7 +95,7 @@ frame() {
     "$cc" verify "$d/$image"
     checks=$((checks+1))
 }
-for mode in --mode=dev build; do
+for mode in --mode=dev build --mode=release; do
     frame scans test/blade/scan_ops.blade
     "$d/scans"
     checks=$((checks+1))

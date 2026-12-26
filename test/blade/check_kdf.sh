@@ -43,9 +43,7 @@ probe '(len salt)' '(== (at out 0) 0)' >"$d/secret-byte.blade"
 # One fewer structural step must block publication entirely.
 lower_bound pbkdf2-hmac-sha256 steps <"$lib" >"$d/short.blade"
 
-# The pure entry is independently certified in both raw tiers, not just
-# via build's verified fallback. The vector runner compares secret output
-# bytes outside the CT closure. Also require its gated image to verify.
+# The vector runner compares secret output bytes outside the CT closure.
 for mode in --mode=dev --mode=release build; do
     rm -f "$d/ct" "$d/vectors" "$d/public" "$d/secret-count" "$d/secret-byte"
     compiler=$cc
@@ -55,9 +53,7 @@ for mode in --mode=dev --mode=release build; do
     "$d/ct"
     "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$vectors" -o "$d/vectors"
     "$d/vectors"
-    # Only the pure entry is CT throughout. Require verification of the
-    # Dev runner and the published runner, which may use Dev fallback.
-    case $mode in --mode=dev|build) verify_both 0 "$d/vectors" ;; esac
+    verify_both 0 "$d/vectors"
     if [ "$mode" = build ]; then continue; fi
     for name in public secret-count secret-byte; do
         if [ "$mode" = --mode=release ] && [ "$name" != public ]; then

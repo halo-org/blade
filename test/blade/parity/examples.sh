@@ -3,6 +3,11 @@
 for example in quicksort slab elf64; do
     while IFS= read -r line; do
         case $line in
+            # Charge the native frames of the instrumented external primitives.
+            '    (bounds (stack 32) (steps 32))') line='    (bounds (stack 80) (steps 32))';;
+            '    (bounds (stack 32) (steps 16))') line='    (bounds (stack 64) (steps 16))';;
+            '    (bounds (stack 32) (steps 128))') line='    (bounds (stack 136) (steps 128))';;
+            '  (fn quicksort '*) printf '%s\n' "$line" '    (meta stack-fuel 3)'; continue;;
             "  (type Page u32)") continue;;
             *") Page") line="${line%Page}u32";;
             '  (import)') line='  (import Primitives)';;
@@ -19,8 +24,31 @@ for example in quicksort slab elf64; do
 done
 expect_output 2 grep -Fc '(call partition ' "$d/quicksort.blade"
 expect_output 2 grep -Fc '(call verify-sorted ' "$d/quicksort.blade"
-quiet 0 "$blade" --mode=release "$suite/examples.blade" "$suite/primitives.blade" \
-    grammar/examples/kernel.blade "$d/elf64.blade" "$d/slab.blade" "$d/quicksort.blade" -o "$d/examples"
+# Exercise the original NOT operations in Dev. TVal does not admit the
+# x86 NOT opcode: require both rejection paths, then use full-width XOR
+# for the two complements in the verified executable.
+frame_examples() {
+    quiet 0 "$blade" --mode=dev "$@" "$d/slab.blade" -o "$d/dev-examples"
+    quiet 0 "$d/dev-examples"
+    bin=$d
+    verify_both 8 "$d/dev-examples" 2>"$d/log"
+    reject_release "$blade" "$d/examples" "$@" "$d/slab.blade" 2>"$d/log"
+    grep -Fq 'machine-code CFG or stack-discipline check failed' "$d/log"
+    controls=$((controls+2))
+    while IFS= read -r line; do
+        case $line in
+            '      (let available (not64 pool.used))')
+                line='      (let available (^ pool.used 0xffffffffffffffff))';;
+            '      (set! pool.used (& pool.used (not64 (bit64 page))))')
+                line='      (set! pool.used (& pool.used (^ (bit64 page) 0xffffffffffffffff)))';;
+        esac
+        printf '%s\n' "$line"
+    done <"$d/slab.blade" >"$d/portable.blade"
+    quiet 0 "$blade" --mode=release "$@" "$d/portable.blade" -o "$d/examples"
+    verify_both 0 "$d/examples"
+}
+frame_examples "$suite/examples.blade" "$suite/primitives.blade" grammar/examples/kernel.blade \
+    "$d/elf64.blade" "$d/quicksort.blade"
 quiet 0 "$d/examples"
 # Direct implements Core, so instantiate the external std.K and expand only
 # the two literal vec.add32/load4/store4 groups. Do not use std's compress.

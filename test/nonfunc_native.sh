@@ -295,7 +295,7 @@ for mode in dev release; do
         "$mode" "$modules" "$count"
 done
 
-# Exercise the audited profile independently of raw Release. This checks
+# Exercise build independently of --mode=release. This checks
 # command selection as well as the strict front end and sort declarations.
 fresh_build "$tmp/audited" "$bin/blade_rel" --nonfunc build src/arena.blade src/lex.blade src/parse.blade \
     src/std/sort.blade "$fixtures/frontend.blade"

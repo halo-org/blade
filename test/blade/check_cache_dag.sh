@@ -130,17 +130,17 @@ all='App Join Left Right Salt Leaf'
 matches=0 rejected=0 flips=0
 for mode in --mode=dev --mode=release --mode=trace build; do
     case $mode in
-        --mode=dev) profile=0 ;;
-        --mode=release) profile=1 ;;
-        --mode=trace) profile=2 ;;
-        build) profile=3 ;;
+        --mode=dev) profile=6 ;;
+        --mode=release) profile=7 ;;
+        --mode=trace) profile=8 ;;
+        build) profile=7 ;;
     esac
     leaf 3
     salt 4 1
     right 512
     join Left Right
     order=$all
-    if [ "$profile" = 2 ]; then
+    if [ "$profile" = 8 ]; then
         # Obsolete mode keys must not turn a corrupt pair into a miss.
         flip Join biface 52
         flip Left bproof 74
@@ -187,7 +187,7 @@ for mode in --mode=dev --mode=release --mode=trace build; do
     parity 64 App Join Left Right Leaf
     parity 64
 
-    if [ "$profile" = 1 ]; then
+    if [ "$mode" = --mode=release ]; then
         # Flip magic, metadata, payload and trailer, one bit at a time.
         for module in $all; do
             bytes=$(wc -c <"$d/$module.biface")

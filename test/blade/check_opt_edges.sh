@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compare the published build with all three raw modes, including tuned loops.
+# Compare the published build with all three modes.
 set -eu
 case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 check_root
@@ -19,12 +19,8 @@ for mode in build dev release trace; do
     if [ "$mode" = build ]; then option=build; fi
     rm -f "$d/test"
     "$cc" "$option" "$src" -o "$d/test"
-    # The raw Release image uses AVX2 outside the native verifier's subset.
-    # The published Release image and both scalar modes must verify.
-    if [ "$mode" != release ]; then
-        "$cc" verify "$d/test"
-        checks=$((checks+1))
-    fi
+    "$cc" verify "$d/test"
+    checks=$((checks+1))
     "$d/test" >"$d/$mode"
     expect_output "$bytes" wc -c <"$d/$mode"
     checks=$((checks+1))

@@ -33,11 +33,7 @@ for mode in --mode=dev build --mode=trace --mode=release; do
         fi
         rm -f "$d/program"
         "$cc" "$mode" --nonfunc "$@" -o "$d/program"
-        # Both fixed points check Dev, audited Release and Trace. Raw Release
-        # also runs the canary and round-trip tests for execution parity.
-        if [ "$mode" != --mode=release ]; then
-            verify_both 0 "$d/program"
-        fi
+        verify_both 0 "$d/program"
         "$d/program" >"$d/actual"
         if [ "$source" = "$test" ]; then
             cmp "$d/numbers" "$d/actual"

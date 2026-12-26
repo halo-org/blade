@@ -13,11 +13,7 @@ for mode in --mode=dev build --mode=release; do
     "$cc" "$mode" --nonfunc "$lib" "$vectors" -o "$d/strict"
     "$cc" "$mode" "$lib" "$vectors" -o "$d/plain"
     cmp "$d/strict" "$d/plain"
-    # Verify both Dev and the audited Release build with each verifier.
-    # Raw optimized Release is an additional functional parity check.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/strict"
-    fi
+    verify_both 0 "$d/strict"
     "$d/strict"
     runs=$((runs + 1))
 done

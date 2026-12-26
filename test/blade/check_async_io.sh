@@ -65,8 +65,7 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$frames" "$corpus" "$dst" -o "$d/sim"
-    # build is audited Release. Tuned Release is an extra execution oracle.
-    if [ "$mode" != --mode=release ]; then verify "$d/sim" 0; fi
+    verify "$d/sim" 0
     for seed in 0 1 2 3 4 5 6 7 8 9 a b c d e f; do
         log=$d/trace.$seed
         if [ "$mode" = --mode=dev ]; then
@@ -82,12 +81,12 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     rm -f "$d/epoll"
     rc=0
     "$compiler" "$mode" --invariants "$frames" "$reactor" "$corpus" "$live" -o "$d/epoll" || rc=$?
-    if [ "$mode" = build ] && [ "$raw" -eq 8 ]; then
+    if [ "$mode" != --mode=dev ] && [ "$mode" != --mode=trace ] && [ "$raw" -eq 8 ]; then
         [ "$rc" -eq 8 ] && [ ! -e "$d/epoll" ] || exit 1
         continue
     fi
     [ "$rc" -eq 0 ]
-    if [ "$mode" != --mode=release ]; then verify "$d/epoll" "$raw"; fi
+    verify "$d/epoll" "$raw"
     "$d/epoll" 2>/dev/null
     bytes=$((bytes + 4 * 256))
 done

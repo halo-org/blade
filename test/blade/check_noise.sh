@@ -29,13 +29,9 @@ for tier in --mode=dev build --mode=release; do
     "$cc" "$tier" --nonfunc "$@" "$lib" "$entry" -o "$d/ct"
     check_image "$d/ct"
     ct=$((ct+1))
-    # Ordinary test assertions can lower to instructions outside TVal's
-    # subset under tuned Release. Require both audited tiers for DST.
-    if [ "$tier" != --mode=release ]; then
-        "$cc" "$tier" --nonfunc "$@" "$lib" "$vectors" -o "$d/dst"
-        check_image "$d/dst"
-        dst=$((dst+1))
-    fi
+    "$cc" "$tier" --nonfunc "$@" "$lib" "$vectors" -o "$d/dst"
+    check_image "$d/dst"
+    dst=$((dst+1))
     for fn in noise-init noise-first noise-accept noise-reply noise-complete \
               noise-seal noise-open noise-close; do
         lower_bound "$fn" steps <"$lib" >"$d/short.blade"

@@ -171,10 +171,10 @@ parity 42 hit miss hit hit
 cmp "$proof" "$d/good"
 checks=$((checks + 1))
 
-# Neither mode change nor a change to a specialized return can reuse the
-# old stream. A private, multi-statement body edit leaves callers alone.
+# build and --mode=release share the frame ABI. Other modes must miss.
+# A private multi-statement body edit leaves callers alone.
 mode=build
-parity 42 miss miss miss miss
+parity 42 hit hit hit hit
 parity 42 hit hit hit hit
 mode=--mode=trace
 parity 42 miss miss miss miss

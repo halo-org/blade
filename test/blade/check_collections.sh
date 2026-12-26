@@ -10,12 +10,8 @@ for mode in --mode=dev build --mode=release; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$lib" "$suite" -o "$d/test"
-    # build is audited Release. The extra raw Release run checks optimized
-    # execution, which can use instructions outside the audit subset.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/test"
-        audits=$((audits+2))
-    fi
+    verify_both 0 "$d/test"
+    audits=$((audits+2))
     "$d/test"
     runs=$((runs+1))
 done

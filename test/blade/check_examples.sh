@@ -96,17 +96,15 @@ for cc in "$bin/blade1" "$blade"; do
     done
 done
 
-# Verify Dev and audited Release. Also run raw Release for output parity only.
+# Verify Dev and both spellings of Release before running output checks.
 for mode in --mode=dev build --mode=release; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     for name do
         app "$name"
         exe=$d/$name
-        if [ "$mode" != --mode=release ]; then
-            "$blade" verify "$exe"
-            checks=$((checks + 1))
-        fi
+        "$blade" verify "$exe"
+        checks=$((checks + 1))
         status 1 "$exe" <&- >"$d/out"
         [ ! -s "$d/out" ] || fail "$name: output on closed stdin"
         # Empty stdin produces no output from the two stream filters.

@@ -39,8 +39,7 @@ control() {
 control "$@" "$d/mixed.blade"
 for mode in dev release; do
     case $mode in dev) cc=$boot/blade1 ;; release) cc=$boot/blade_rel ;; esac
-    case $mode in dev) flag=--mode=dev ;; release) flag=build ;; esac
-    fresh_build "$d/$mode" "$cc" "$flag" "$@" "$suite"
+    fresh_build "$d/$mode" "$cc" --mode="$mode" "$@" "$suite"
     verify_both 0 "$d/$mode"
     printf '%s ' "$mode"
     "$d/$mode" >"$d/$mode.data" 2>"$d/rates" || {

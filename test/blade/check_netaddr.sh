@@ -13,11 +13,8 @@ for mode in --mode=dev build --mode=release; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/test"
-    # build publishes audited Release. Tuned Release is execution parity only.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/test"
-        audits=$((audits+2))
-    fi
+    verify_both 0 "$d/test"
+    audits=$((audits+2))
     "$d/test"
 done
 

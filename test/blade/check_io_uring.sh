@@ -76,10 +76,8 @@ controls=0 verified=0
 for mode in --mode=dev build --mode=release; do
     rm -f "$d/pure"
     "$cc" "$mode" --nonfunc --invariants "$d/ledger.blade" -o "$d/pure"
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/pure"
-        verified=$((verified+2))
-    fi
+    verify_both 0 "$d/pure"
+    verified=$((verified+2))
     "$d/pure"
     for args in 'duplicate' 'early release' 'old token id' 'new token too high' \
         'wrong slot in range free' 'complete the same slot twice again' \
@@ -123,14 +121,12 @@ live=0 host=
 for mode in --mode=dev --mode=release build; do
     status=0
     "$cc" "$mode" --invariants "$lib" "$suite" -o "$d/$mode" || status=$?
-    if [ "$mode" = build ] && [ "$expect" = 8 ]; then
-        [ "$status" = 8 ] && [ ! -e "$d/build" ] || exit 1
+    if [ "$mode" != --mode=dev ] && [ "$expect" = 8 ]; then
+        [ "$status" = 8 ] && [ ! -e "$d/$mode" ] || exit 1
         continue
     fi
     [ "$status" = 0 ] || exit 1
-    if [ "$mode" != --mode=release ]; then
-        verify_both "$expect" "$d/$mode"
-    fi
+    verify_both "$expect" "$d/$mode"
     output=$("$d/$mode")
     printf '%s\n' "$output"
     set -- $output

@@ -43,10 +43,7 @@ for mode in --mode=dev build --mode=release; do
         set -- "$suite" "$lib"
     fi
     "$cc" "$mode" --nonfunc "$@" -o "$d/program"
-    # Raw Release adds execution coverage beyond the audited instruction set.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/program"
-    fi
+    verify_both 0 "$d/program"
     "$d/program"
     runs=$((runs + 1))
     reject 6 'Unproved VC: slice index invalid:' "$d/bad.blade" "$lib"

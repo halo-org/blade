@@ -14,11 +14,8 @@ for mode in --mode=dev build --mode=release; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/image"
-    # The raw tuned tier checks execution parity, not machine certification.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/image"
-        audits=$((audits+2))
-    fi
+    verify_both 0 "$d/image"
+    audits=$((audits+2))
     "$d/image"
     images=$((images+1))
 done

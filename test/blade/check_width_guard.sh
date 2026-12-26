@@ -1,6 +1,5 @@
 #!/bin/sh
-# Check source operand order even when the emitter commutes operands,
-# folds a named constant or selects a register/immediate instruction.
+# Check source operand order and constant folding in the frame emitter.
 case $0 in
     */*) . "${0%/*}/unit_common.sh" ;;
     *) . ./unit_common.sh ;;
@@ -29,6 +28,7 @@ BLADE
                 fail "$cc $mode: $expr expected status $rc, got $actual"
             fi
             if [ "$rc" = 0 ]; then
+                case $mode in build|--mode=release) "$cc" verify "$out" ;; esac
                 "$out"
             else
                 [ ! -e "$out" ] || fail "published: $expr"

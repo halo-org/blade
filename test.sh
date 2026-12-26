@@ -194,7 +194,7 @@ audits() {
         'strict_exports strict_loops strict_images strict_runs strict_controls'
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
-    run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
+    run 'release frame ABI' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
     run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
     run 'optimizer edges' 'opt_edge_checks opt_edge_controls' ./test/blade/check_opt_edges.sh build/blade_rel
     run 'proof cache' 'cache_checks cache_controls' ./test/proof_cache.sh --check build
@@ -253,6 +253,8 @@ checksums() {
     while read -r workload expected; do
         build/blade_rel --mode=release "bench/blade/$workload.blade" \
             "bench/blade/native/$workload.blade" bench/blade/lib/*.blade -o "$tmp/bench/$workload"
+        build/blade1 verify "$tmp/bench/$workload"
+        build/blade_rel verify "$tmp/bench/$workload"
         actual=$("$tmp/bench/$workload" --check) || {
             printf 'FAIL %s: checksum run failed\n' "$workload" >&2
             exit 1

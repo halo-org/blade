@@ -25,16 +25,18 @@ replace "$src/sha256.blade" '(export digest benchmark)' '(export digest benchmar
 replace "$src/quicksort.blade" '(export benchmark sort_range)' '(export benchmark sort_range split)' >"$tmp/sort.blade"
 run() {
     rm -f "$tmp/check"
-    "$blade" "--mode=$1" "$tmp/sort.blade" "$tmp/sha.blade" test/blade/fast_ops.blade \
+    "$blade" "$1" "$tmp/sort.blade" "$tmp/sha.blade" test/blade/fast_ops.blade \
         "$src"/lib/*.blade -o "$tmp/check"
+    "$blade" verify "$tmp/check"
     "$tmp/check" > "$tmp/$2"
     expect_output 4096 wc -c <"$tmp/$2"
     # Each successful run checks 5 x 258 sort ranges, the abc digest
     # and the size of its trace. Count block equivalence after cmp.
     checks=$((checks + 5*258 + 1 + 1))
 }
-run dev reference
-run release native
+run --mode=dev reference
+run --mode=release native
+cp "$tmp/check" "$tmp/release"
 cmp "$tmp/reference" "$tmp/native"
 checks=$((checks+128))
 for body in \
@@ -58,21 +60,45 @@ BLADE
     test "$status" -eq 255 || { echo "missed trap: $body" >&2; exit 1; }
     controls=$((controls+1))
 done
-# The legacy hint cannot override the generic body or its argument types.
+# Obsolete hints are rejected even with formerly recognized signatures.
 replace "$tmp/sort.blade" '(pivot u64)) u32' '(pivot u64)) u32 (meta intrinsic split-lt-u64)' >"$tmp/hinted-sort"
-replace "$tmp/hinted-sort" '(meta stack-fuel 3)' '' >"$tmp/unfuelled"
-replace "$tmp/unfuelled" '(pivot u64)' '(pivot u32)' >"$tmp/wrong.blade"
+replace "$tmp/hinted-sort" '(pivot u64)' '(pivot u32)' >"$tmp/wrong.blade"
 status=0
 "$blade" --mode=release "$tmp/wrong.blade" "$src/native/quicksort.blade" \
     "$src"/lib/*.blade -o "$tmp/bad" 2>/dev/null || status=$?
 test "$status" -eq 21 && test ! -f "$tmp/bad" || exit 1
 controls=$((controls+1))
-cp "$tmp/hinted-sort" "$tmp/sort.blade"
 replace "$tmp/sha.blade" 'ct true' 'ct true intrinsic sha256-block' >"$tmp/hinted-sha"
-cp "$tmp/hinted-sha" "$tmp/sha.blade"
-run release hinted
-cmp "$tmp/reference" "$tmp/hinted"
-checks=$((checks+128))
+for pair in sort:quicksort sha:sha256; do
+    expect_status 21 "$blade" --mode=release "$tmp/hinted-${pair%:*}" \
+        "$src/native/${pair#*:}.blade" "$src"/lib/*.blade -o "$tmp/bad" 2>"$tmp/log"
+    grep -Fq 'unsupported intrinsic metadata' "$tmp/log"
+    no_output "$tmp/bad"
+    controls=$((controls+1))
+done
+run build audited
+cmp "$tmp/reference" "$tmp/audited"
+cmp "$tmp/release" "$tmp/check"
+checks=$((checks+129))
+
+# Both Release spellings must reject N-1 before publishing a benchmark.
+for item in quicksort:sort_range quicksort:benchmark quicksort:main \
+    btree_ops:permute btree_ops:slot btree_ops:erase btree_ops:tree_ops \
+    btree_ops:benchmark btree_ops:main sexpr_parse:parse sexpr_parse:read_all \
+    sexpr_parse:benchmark sexpr_parse:main byte_scan:classify mini_compile:register_id; do
+    name=${item%:*} fn=${item#*:}
+    kernel=$src/$name.blade driver=$src/native/$name.blade
+    if [ "$fn" = main ]; then
+        lower_bound "$fn" stack <"$driver" >"$tmp/short"
+        driver=$tmp/short
+    else
+        lower_bound "$fn" stack <"$kernel" >"$tmp/short"
+        kernel=$tmp/short
+    fi
+    reject_release "$blade" "$tmp/bad" "$kernel" "$driver" "$src"/lib/*.blade 2>"$tmp/log"
+    grep -Fq 'CFG peak requires' "$tmp/log"
+    controls=$((controls+1))
+done
 
 # A caller's optional inline proofs must not change the cached library stream.
 mkdir "$tmp/lib"

@@ -46,8 +46,6 @@ for mode in --mode=dev build --mode=release; do
     "$cc" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
     "$d/test"
     images=$((images+1))
-    # Raw Release exercises the optimizer, not the native audit subset.
-    if [ "$mode" = --mode=release ]; then continue; fi
     verify_both 0 "$d/test"
     audits=$((audits+2))
     for fn in self.used self.framing self.size; do
@@ -60,8 +58,8 @@ for mode in --mode=dev build --mode=release; do
         reject 53 "$cc" "$mode" --invariants --nonfunc "$d/less.blade" "$suite" -o "$d/rejected"
         grep -Fxq "steps budget: $fn" "$d/error"
         lower_bound "$fn" stack <"$lib" >"$d/less.blade"
-        if [ "$mode" = build ]; then
-            reject 8 "$cc" build --invariants --nonfunc "$d/less.blade" "$suite" -o "$d/rejected"
+        if [ "$mode" != --mode=dev ]; then
+            reject 8 "$cc" "$mode" --invariants --nonfunc "$d/less.blade" "$suite" -o "$d/rejected"
         else
             "$cc" "$mode" --invariants --nonfunc "$d/less.blade" "$suite" -o "$d/$mode.$fn"
             [ -s "$d/$mode.$fn" ]

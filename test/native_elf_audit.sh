@@ -123,8 +123,8 @@ mutate 218 '\014'
 mutate 219 '\120'
 
 # Exercise unmodified callers, including syscall4 and syscall6 in Linux
-# and the full HMAC vectors. Raw tuned Release has a different ABI.
-for tier in --mode=dev build; do
+# and the full HMAC vectors.
+for tier in --mode=dev build --mode=release; do
     compile "$tmp/async" "$tier" --nonfunc test/blade/nonfunc_syscalls.blade
     audit_pair 0 "$tmp/async"
     compile "$tmp/lib" "$tier" src/std/linux.blade src/std/ct.blade src/std/sha256.blade \

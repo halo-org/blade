@@ -65,10 +65,8 @@ for mode in --mode=dev build --mode=release; do
     select_roots both
     "$compiler" "$mode" --nonfunc --invariants "$@" -o "$d/test"
     check cmp "$d/plain" "$d/test"
-    if [ "$mode" != --mode=release ]; then
-        check "$bin/blade1" verify "$d/test"
-        check "$cc" verify "$d/test"
-    fi
+    check "$bin/blade1" verify "$d/test"
+    check "$cc" verify "$d/test"
     check "$d/test"
 done
 for option in '' --status --strict; do

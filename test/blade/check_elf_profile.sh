@@ -12,7 +12,7 @@ cmp "$src" "$d/canonical"
 "$cc" verify "$d/profile"
 
 # Equal bodies with distinct stack declarations exercise the tie break.
-# The loop requests the compact 168-byte prefix in raw Release only.
+# Both Release spellings must produce the same frame prefix and functions.
 cat >"$d/input" <<'BLADE'
 (module Sample (export main) (import)
   (fn a (params) u64 (bounds (stack 64) (steps 8)) (body (return 3)))
@@ -22,9 +22,10 @@ cat >"$d/input" <<'BLADE'
 BLADE
 for mode in build --mode=release; do
     first=198
-    if [ "$mode" = --mode=release ]; then first=168; fi
     rm -f "$d/elf"
     "$cc" "$mode" --nonfunc "$d/input" -o "$d/elf"
+    "$cc" verify "$d/elf"
+    if [ "$mode" = build ]; then cp "$d/elf" "$d/built"; else cmp "$d/built" "$d/elf"; fi
     "$d/profile" "$d/elf" >"$d/report"
     size=$(wc -c <"$d/elf")
     case $size in ''|0*|*[!0-9]*) exit 1 ;; esac

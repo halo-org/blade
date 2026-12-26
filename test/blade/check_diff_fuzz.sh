@@ -1,5 +1,5 @@
 #!/bin/sh
-# Differential fuzzer: Dev vs Audited Build vs Tuned Release vs Trace parity.
+# Differential fuzzer: Dev vs Build vs explicit Release vs Trace parity.
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 f=test/blade/diff_fuzz.blade
 "$blade" fmt "$f" >"$d/fmt"
@@ -34,13 +34,9 @@ for b in 0 1 2 3 4 5 6 7; do
     runs=$((runs + 1))
 
     "$blade" --mode=release "$d/b$b.blade" -o "$d/rel"
-    case $b in
-        0|1|2|6)
-            "$blade" verify "$d/rel"
-            verifications=$((verifications + 1)) ;;
-        *)
-            expect_miss "batch $b: tuned release did not diverge from dev" cmp -s "$d/dev" "$d/rel" ;;
-    esac
+    verify_both 0 "$d/rel"
+    verifications=$((verifications + 2))
+    cmp "$d/built" "$d/rel" || fail "batch $b: build vs release mismatch"
     "$d/rel" >"$d/rel.out"
     cmp "$d/dev.out" "$d/rel.out" || fail "batch $b: dev vs release mismatch"
     runs=$((runs + 1))

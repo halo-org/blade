@@ -79,23 +79,25 @@ reject_release() (
     compiler=$1 dest=$2
     shift 2
     clear_output "$dest"
-    for state in absent existing; do
-        if [ "$state" = existing ]; then
-            cp "$compiler" "$dest" || exit $?
-        fi
-        status=0
-        "$compiler" build "$@" -o "$dest" 2>"$dest.err" || status=$?
-        if [ "$status" != 8 ] || ! grep -Fq 'error[E008]: ELF verification failed' "$dest.err"; then
-            cat "$dest.err" >&2
-            echo "expected Release audit rejection, got $status: $*" >&2
-            exit 1
-        fi
-        if [ "$state" = existing ]; then
-            cmp "$compiler" "$dest" || exit $?
-            clear_output "$dest"
-        else
-            no_output "$dest" || exit 1
-        fi
+    for alias in build --mode=release; do
+        for state in absent existing; do
+            if [ "$state" = existing ]; then
+                cp "$compiler" "$dest" || exit $?
+            fi
+            status=0
+            "$compiler" "$alias" "$@" -o "$dest" 2>"$dest.err" || status=$?
+            if [ "$status" != 8 ] || ! grep -Fq 'error[E008]: ELF verification failed' "$dest.err"; then
+                cat "$dest.err" >&2
+                echo "expected Release audit rejection, got $status: $*" >&2
+                exit 1
+            fi
+            if [ "$state" = existing ]; then
+                cmp "$compiler" "$dest" || exit $?
+                clear_output "$dest"
+            else
+                no_output "$dest" || exit 1
+            fi
+        done
     done
     cat "$dest.err" >&2
 )

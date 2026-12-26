@@ -60,7 +60,7 @@ flip() {
 }
 
 # Dev emits the image for independent verification. Audited Release must
-# refuse publication on the same gaps. Raw --mode=release is not a substitute.
+# refuse publication on the same gaps.
 sweep() {
     case_name=$1 expected=$2
     shift 2
@@ -71,6 +71,7 @@ sweep() {
     verify_both "$expected" "$dev"
     status "$expected" "$blade" build "$@" -o "$release"
     if [ "$expected" = 8 ]; then
+        reject_release "$blade" "$release" "$@"
         [ ! -e "$release" ] || fail "$case_name: published rejected image"
         printf 'verify_gap=%s dev=8 build=8\n' "$case_name"
         gaps=$((gaps + 1))

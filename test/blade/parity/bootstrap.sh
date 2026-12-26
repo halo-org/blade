@@ -42,7 +42,7 @@ EOF
 pair_app() {
     cat >"$app" <<EOF
 (module App (export main) (import $1)
-  (fn main (params) u64 (uses linux) (bounds (stack 64) (heap 0) (steps 64))
+  (fn main (params) u64 (uses linux) (bounds (stack 104) (heap 0) (steps 64))
     (body (let p (make 12)) (let a (mmap 8))
       (put a 1 $right) (return (+ $left (at a (argc)))))))
 EOF

@@ -66,15 +66,14 @@ controls=0
 total=0
 for mode in dev release; do
     case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
-    case $mode in dev) flag=--mode=dev ;; release) flag=build ;; esac
-    fresh_build "$d/std" "$compiler" "$flag" "$d/linux.blade" "$d/slab.blade" "$d/sort.blade" "$d/ring.blade" \
+    fresh_build "$d/std" "$compiler" --mode="$mode" "$d/linux.blade" "$d/slab.blade" "$d/sort.blade" "$d/ring.blade" \
         src/std/ct.blade src/std/sha256.blade test/blade/ops.blade \
         test/blade/support.blade test/blade/std.blade
     std=$("$d/std" "$d/$mode.roundtrip")
     [ "$std" = "$legacy" ]
     verify_both 0 "$d/std"
     cmp "$d/expected" "$d/$mode.roundtrip"
-    fresh_build "$d/pipeline" "$compiler" "$flag" src/lex.blade src/parse.blade src/fmt.blade \
+    fresh_build "$d/pipeline" "$compiler" --mode="$mode" src/lex.blade src/parse.blade src/fmt.blade \
         src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade \
         src/solver.blade src/opt.blade src/x64.blade src/elf64.blade src/tval.blade \
         test/blade/support.blade test/blade/compiler.blade
@@ -89,7 +88,7 @@ for mode in dev release; do
     reject 6 '(/ 3 0)'
     reject 6 '(+ 18446744073709551615 1)'
     program Linux '(syscall1 257 0)'
-    expect 46 "$compiler" "$flag" "$d/input" -o "$d/rejected" 2>"$d/error"
+    expect 46 "$compiler" --mode="$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
     no_output "$d/rejected"
     program Good '(+ 3 6)'
     "$compiler" "$mode" "$d/input" "$d/$mode" "$d/$mode.btv"

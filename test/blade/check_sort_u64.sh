@@ -16,11 +16,8 @@ for mode in --mode=dev build --mode=release; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc "$lib" "$suite" -o "$d/test"
-    # Raw Release checks optimized execution outside the audited subset.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/test"
-        audits=$((audits+2))
-    fi
+    verify_both 0 "$d/test"
+    audits=$((audits+2))
     "$d/test"
     expect 255 "$d/test" oversize
     expect 255 "$d/test" oversize search

@@ -16,12 +16,8 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/run"
-    # build produces audited Release. Tuned Release is an execution-only
-    # cross-check outside the machine verifier's instruction subset.
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/run"
-        audits=$((audits + 2))
-    fi
+    verify_both 0 "$d/run"
+    audits=$((audits + 2))
     "$d/run" 2>/dev/null
 done
 

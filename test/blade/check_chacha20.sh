@@ -54,13 +54,12 @@ if [ "$trace_only" -eq 0 ]; then
     for mode in dev release; do
         rm -f "$d/proof"
         case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
-        case $mode in dev) flag=--mode=dev ;; release) flag=build ;; esac
-        "$cc" "$flag" --nonfunc "$lib" "$test" -o "$d/$mode"
+        "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
         "$d/$mode"
         verify 0 "$d/$mode" "${mode}_rfc"
         printf '%s rfc8439_vectors=6 edge_lengths=130 tamper_bits=1136\n' "$mode"
 
-        "$cc" "$flag" --nonfunc "$lib" "$entry" -o "$d/proof"
+        "$cc" --mode="$mode" --nonfunc "$lib" "$entry" -o "$d/proof"
         verify 0 "$d/proof" "$mode"
         "$d/proof"
         printf '%s chacha20_ct_verifiers=2\n' "$mode"

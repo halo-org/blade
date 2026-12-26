@@ -247,8 +247,9 @@ for mode in dev release; do
     done
 done
 
-# Stack fuel in an independent module disables intrinsic guards across
-# the whole image. Release proof streams from the two profiles differ.
+# Unrelated stack fuel no longer changes the code generation profile.
+# Expect only the edited side module to miss after the cold pass.
+expected_misses=6 expected_hits=0
 profile=$work/profile
 mkdir "$profile"
 cp bench/blade/sha256.blade bench/blade/lib/be32.blade bench/blade/lib/not32.blade \
@@ -258,7 +259,8 @@ for policy in '' '(meta stack-fuel 1)' ''; do
     printf '(module Extra (export zed) (import) (fn zed (params) u64 %s (bounds (stack 64) (steps 64)) (body (return 0))))\n' \
         "$policy" >"$profile/side.blade"
     fresh_build "$work/plain" "$blade" --mode=release "$profile/"*.blade
-    check_cache 6 0 release "$profile/"*.blade
+    check_cache "$expected_misses" "$expected_hits" release "$profile/"*.blade
+    expected_misses=1 expected_hits=5
     same "$work/plain" "$out"
     check_cache 0 6 release "$profile/"*.blade
     same "$work/plain" "$out"

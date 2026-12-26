@@ -17,10 +17,8 @@ for mode in --mode=dev build --mode=release; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$lib" "$suite" -o "$d/test"
-    if [ "$mode" != --mode=release ]; then
-        verify_both 0 "$d/test"
-        audits=$((audits + 2))
-    fi
+    verify_both 0 "$d/test"
+    audits=$((audits + 2))
     "$d/test"
 done
 
