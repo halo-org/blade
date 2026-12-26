@@ -117,6 +117,7 @@ formats() {
     check h2frame 'HTTP/2 binary framing' 'h2frame_splits h2frame_schedules h2frame_preface_errors
         h2frame_invalid h2frame_verifications h2frame_controls'
     check sexpr 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls'
+    check html 'HTML fragments' 'html_images html_step_controls html_stack_controls html_controls'
     check bytes 'byte slices' 'bytes_runs bytes_controls'
     check blake2s 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths'
