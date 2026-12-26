@@ -19,7 +19,7 @@ if [ "$#" -gt 0 ]; then
 fi
 
 d=$(mktemp -d "$bin/x25519.XXXXXXXX")
-trap 'rm -rf "$d"' 0
+trap 'wait; rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
 lib=src/std/x25519.blade
 test=test/blade/std_x25519.blade
@@ -69,14 +69,22 @@ for mode in dev release; do
         exit 1
     }
     "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
-    if [ "$mode" = release ] && [ "$slow" = 1 ]; then
-        "$d/$mode" --million
-        printf '%s\n' 'x25519_million=1'
-    else
-        "$d/$mode"
-    fi
-    printf '%s rfc7748_vectors=8 x25519_edges=5\n' "$mode"
 done
+
+# Both RFC runs and the trace comparison only read the finished images.
+# Join before reporting success; the exit trap also waits on errors.
+(
+    for mode in dev release; do
+        if [ "$mode" = release ] && [ "$slow" = 1 ]; then
+            "$d/$mode" --million
+            printf '%s\n' 'x25519_million=1'
+        else
+            "$d/$mode"
+        fi
+        printf '%s rfc7748_vectors=8 x25519_edges=5\n' "$mode"
+    done
+) &
+rfc=$!
 
 # Distinct secrets must change the result, not the sequence of public
 # branches and memory indices. Cross-check the trace images' actual outputs.
@@ -98,4 +106,5 @@ if cmp -s "$d/key.1" "$d/key.2"; then
     printf '%s\n' 'X25519 produced identical keys for both trace runs' >&2
     exit 1
 fi
+wait "$rfc"
 printf 'x25519_step_controls=2 x25519_ct_checks=%d x25519_trace_pairs=1 trace_bytes=%s\n' "$checks" "$bytes"
