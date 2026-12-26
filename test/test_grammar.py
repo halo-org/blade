@@ -46,6 +46,14 @@ def tokens(source):
 
 
 def negatives():
+    for d in ['(effect E)', '(effect E (op f (params)))', '(op f (params) u64)',
+              '(effect E (op f (params) u64 (body (return 0))))']:
+        yield module(d)
+    for expr in ['(handle x)', '(handle x (with E))', '(handle x (with E (state s)))',
+                 '(handle x (with E (op f (params) u64)))',
+                 '(handle x (with E (state) (op f (params) u64 (body))))']:
+        yield function(f'(return {expr})')
+    yield function('(escape)')
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
         yield f'(module X {header} (meta k 0))'
@@ -107,6 +115,10 @@ def negatives():
 
 
 def positives():
+    yield module('(effect E (op f (params (a u64)) u64 (uses) (spec (ensures (== result a)))))')
+    yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
+    yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '
+                 + BOUNDS + ' (body (return (escape (state (with (op (effect handle))))))))')
     yield '(module X (pure) (export) (import) (meta k 0))'
     yield module('(struct S (layout 8 8) (pure u64 0)) (fn f (params (pure u64)) u64 '
                  + BOUNDS + ' (body (return (pure pure))))')
