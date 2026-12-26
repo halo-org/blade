@@ -1,5 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 f=test/blade/frontend_fuzz.blade
 "$blade" fmt "$f" >"$d/fmt"
 cmp "$f" "$d/fmt"
@@ -10,7 +10,9 @@ cmp "$f" "$d/fmt"
     "$f" -o "$d/fuzz"
 
 # Manifest consumes the selector from argv. In-process trials need no files.
-"$d/fuzz" --manifest plan.blade --all-targets
+stats=$("$d/fuzz" --manifest plan.blade --all-targets)
+[ "$stats" = 'frontend_valid=10240 frontend_invalid=30720' ] || fail "bad fuzz report: $stats"
+printf '%s\n' "$stats"
 
 # Replay representatives through Direct's full checking and public audit.
 # The two provider files share exports, not bodies.
@@ -19,6 +21,7 @@ for id in 0 1 2 3 10232 10233; do
     "$d/fuzz" "$id" >"$d/p.blade"
     "$blade" audit --strict "$d/p.blade" >"$d/status"
     grep -Fq 'ensures [proved] (== result 0)' "$d/status" || fail "missing proof: $id"
+    rm -f "$d/program"
     "$blade" build --nonfunc "$d/p.blade" -o "$d/program"
     "$d/program"
     case $id in
@@ -39,6 +42,7 @@ done
 "$d/fuzz" limit >"$d/p.blade"
 "$blade" fmt "$d/p.blade" >"$d/once"
 "$blade" fmt "$d/once" >"$d/twice"
+[ -s "$d/once" ]
 cmp "$d/once" "$d/twice"
 controls=$((controls+1))
 for id in malformed truncated deep overflow hex; do

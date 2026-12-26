@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 src=test/blade/decisions.blade
 checks=0 controls=0
 fail() { printf 'decisions: %s\n' "$*" >&2; exit 1; }
@@ -23,13 +22,16 @@ for compiler in "$bin/blade0" "$bin/blade1" "$blade"; do
     "$compiler" fmt "$src" >"$d/canonical"; cmp "$src" "$d/canonical"
     "$compiler" fmt "$d/canonical" >"$d/again"; cmp "$d/canonical" "$d/again"
     "$compiler" audit "$src" >"$d/audit"
+    [ -s "$d/audit" ]
     expect_miss 'audit leaked body' grep -E '[(](cond|match|case|on|body|proof)' "$d/audit"
     "$compiler" audit --status "$src" >"$d/status"
-    grep -Fq 'proved_clauses=2 unproved_clauses=1 ' "$d/status"
+    expect_output 'proved_clauses=2 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=12' \
+        grep '^proved_clauses=' "$d/status"
     checks=$((checks+5))
 done
 for tier in boot dev release; do
     compile() {
+        rm -f "$2"
         if [ "$tier" = boot ]; then
             "$bin/lisp0" boot/boot.lisp "$1" -o "$2"; chmod +x "$2"
         else
@@ -40,6 +42,7 @@ for tier in boot dev release; do
     compile "$d/erased" "$d/plain"; cmp "$d/program" "$d/plain"
     checks=$((checks+1))
     if [ "$tier" != boot ]; then
+        rm -f "$d/bounded"
         "$blade" "--mode=$tier" --nonfunc "$src" -o "$d/bounded"
         cmp "$d/program" "$d/bounded"
         checks=$((checks+1))
@@ -54,6 +57,7 @@ cat >"$d/scalar" <<'EOF'
       (on true (body (set! x 42))) (body (set! x 3))) (return x))))
 EOF
 for tier in dev release; do
+    rm -f "$d/ssa" "$d/cert"
     "$blade" "$tier" "$d/scalar" "$d/ssa" "$d/cert"; status 42 "$d/ssa"
     [ -s "$d/cert" ]; checks=$((checks+1))
 done
@@ -72,9 +76,8 @@ while IFS='|' read -r rc stmt; do
     module "$stmt"; reject "$rc"
     if [ "$rc" = 3 ]; then status 3 "$blade" fmt "$d/bad"; fi
     rm -f "$d/invalid-boot"
-    if "$bin/lisp0" boot/boot.lisp "$d/bad" -o "$d/invalid-boot" >"$d/log" 2>&1; then
-        fail "boot accepted $stmt"
-    fi
+    status 1 "$bin/lisp0" boot/boot.lisp "$d/bad" -o "$d/invalid-boot"
+    [ -s "$d/log" ] || fail "missing boot diagnostic for $stmt"
     [ ! -e "$d/invalid-boot" ]; controls=$((controls+1))
 done <<'EOF'
 3|(cond (on true (body)))
@@ -126,7 +129,9 @@ for stmt in '(cond (on (== x 1) (body (return 1))) (body (return 0)))' \
   (fn main (params) u64 (bounds (stack 256) (steps 256)) (body (return 0))))
 EOF
     for mode in dev release; do
+        rm -f "$d/leak"
         "$blade" "--mode=$mode" "$d/bad" -o "$d/leak"
+        [ -s "$d/leak" ]
         status 8 "$blade" verify "$d/leak"; controls=$((controls+1))
     done
     status 8 "$blade" build "$d/bad" -o "$d/denied"; [ ! -e "$d/denied" ]; controls=$((controls+1))
