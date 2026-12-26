@@ -171,12 +171,8 @@
       (when (> op 8) (body (return 0)))
       (when (!= op 0) (body (set! r.kind op)))
       (when (and (== r.kind 1) (not (text-valid r data final))) (body (return 1007)))
-      (if final
-        (body
-          (set! r.kind 0)
-          (set! r.size 0))
-        (body
-          (set! r.size (+ r.size (len data)))))
+      (set! r.size (select final (u64 0) (+ r.size (len data))))
+      (when final (body (set! r.kind 0)))
       (return 0)))
 
   (fn extension (params (value u8)) u64
@@ -216,7 +212,7 @@
 
   (fn read-header (params (s (ref Ws)) (src (slice u8)) (capacity u64)) u64
     (uses (write s) (read src))
-    (bounds (stack 160) (heap 0) (steps 6294))
+    (bounds (stack 160) (heap 0) (steps 6280))
 
     (body
       (for i 0 14
@@ -225,12 +221,12 @@
           (let b (at src i))
           (put s.header s.have b)
           (set! s.have (+ s.have 1))
-          (when (== s.have 1)
+          (when
+            (and
+              (== s.have 1)
+              (or (!= (& b 112) 0) (not (flags-valid (& b 15) (>= b 128) s.rx.kind))))
             (body
-              (when
-                (or (!= (& b 112) 0) (not (flags-valid (& b 15) (>= b 128) s.rx.kind)))
-                (body
-                  (set! s.error 1002)))))
+              (set! s.error 1002)))
           (when (== s.have 2)
             (body
               (let marker (& b 127))
@@ -249,10 +245,9 @@
 
       (return 14)))
 
-  (fn read-payload
-    (params (s (ref Ws)) (src (slice u8)) (out (mut-slice u8)) (base u64)) u64
+  (fn read-payload (params (s (ref Ws)) (src (slice u8)) (out (mut-slice u8))) u64
     (uses (write s out) (read src))
-    (bounds (stack 128) (heap 0) (steps 2687084))
+    (bounds (stack 128) (heap 0) (steps 2556012))
 
     (body
       (var n u64 (- s.length s.offset))
@@ -267,13 +262,13 @@
         (body
           (when (== i n) (body (return n)))
           (let index (+ s.offset i))
-          (put out (+ base index) (^ (at src i) (key-byte key index)))))
+          (put out index (^ (at src i) (key-byte key index)))))
 
       (return n)))
 
   (fn receive (params (s (ref Ws)) (src (slice u8)) (message (mut-slice u8))) WsEvent
     (uses (write s message) (read src))
-    (bounds (stack 816) (heap 0) (steps 3026328538))
+    (bounds (stack 808) (heap 0) (steps 1513036432))
 
     (body
       (when (!= s.error 0) (body (return (WsEvent 0 0 WsKind.Error s.error))))
@@ -283,53 +278,41 @@
       (when (< s.have s.need) (body (return (WsEvent head 0 WsKind.More 0))))
       (let op (& (at s.header 0) 15))
       (let final (>= (at s.header 0) 128))
-      (let rest (window src head (- (len src) head)))
-      (let prior s.rx.size)
-      (var n u64 0)
+      (let base (select (>= op 8) (u64 0) s.rx.size))
+      (var payload (mut-slice u8))
       (if (>= op 8)
         (body
-          (set! n (read-payload s rest s.control 0)))
+          (set! payload (window s.control 0 s.length)))
         (body
-          (when (> (+ prior s.length) (len message))
+          (when (> (+ base s.length) (len message))
             (body
               (set! s.error 1009)
               (return (WsEvent head 0 WsKind.Error s.error))))
-          (set! n (read-payload s rest message prior))))
+          (set! payload (window message base s.length))))
+      (let n (read-payload s (window src head (- (len src) head)) payload))
       (let consumed (+ head n))
       (set! s.offset (+ s.offset n))
       (when (< s.offset s.length) (body (return (WsEvent consumed 0 WsKind.More 0))))
       (set! s.offset 0)
       (set! s.have 0)
       (set! s.need 2)
-      (var kind WsKind op)
-      (var size u64 s.length)
-      (var code u16 0)
-      (if (>= op 8)
-        (body
-          (let control (window s.control 0 size))
-          (set! s.error (advance (ref s.rx) op final control (not s.server)))
-          (when (== op 8)
-            (body
-              (set! code (close-status control))
-              (set! s.received (== s.error 0)))))
-        (body
-          (when (== op 0) (body (set! kind s.rx.kind)))
-          (set! s.error
-            (advance (ref s.rx) op final (window message prior size) (not s.server)))
-          (set! size (+ prior size))
-          (when (not final)
-            (body
-              (set! kind WsKind.Fragment)
-              (set! size 0)))))
+      (let kind
+        (select final (select (== op 0) s.rx.kind (u8 op)) (u8 WsKind.Fragment)))
+      (set! s.error (advance (ref s.rx) op final payload (not s.server)))
       (when (!= s.error 0) (body (return (WsEvent consumed 0 WsKind.Error s.error))))
-      (return (WsEvent consumed size kind code))))
+      (var code u16 0)
+      (when (== op 8)
+        (body
+          (set! s.received true)
+          (set! code (close-status payload))))
+      (return (WsEvent consumed (select final (+ base s.length) (u64 0)) kind code))))
 
   (meta reading
     "Keep the same message buffer between calls and advance the input by consumed. More means an incomplete frame, Fragment a complete non-final data frame. Only Text and Binary release size bytes from message. Ping, Pong and Close release size bytes from s.control, without disturbing a fragmented message. Copy control data before the next read. Error is terminal and reports a suggested Close code. Stop reading after Close and send a Close response if needed.")
 
   (fn ws-read (params (s (ref Ws)) (src (slice u8)) (message (mut-slice u8))) WsEvent
     (uses (write s message) (read src))
-    (bounds (stack 888) (heap 0) (steps 3026328571))
+    (bounds (stack 880) (heap 0) (steps 1513036465))
     (spec
       (requires (disjoint s src message) (ws.reader s message))
       (ensures (<= result.consumed (len src)) (ws.event (old s) src message result s)))
@@ -346,13 +329,12 @@
 
   (fn make-prefix (params (s (ref Ws)) (op u8) (final bool) (n u64) (key u32)) u64
     (uses (write s))
-    (bounds (stack 128) (heap 0) (steps 390))
+    (bounds (stack 128) (heap 0) (steps 388))
 
     (body
       (let client (not s.server))
       (put s.prefix 0 (| op (<< (u8 final) 7)))
-      (var marker u8 (u8 n))
-      (when (>= n 126) (body (set! marker (select (< n 65536) 126 127))))
+      (let marker (u8 (select (< n 126) n (u64 (select (< n 65536) 126 127)))))
       (put s.prefix 1 (| marker (<< (u8 client) 7)))
       (let extra (extension marker))
       (for i 0 8
@@ -362,10 +344,9 @@
               (put s.prefix (+ 2 i) (u8 (>> n (* 8 (- extra (+ 1 i))))))))))
 
       (let start (+ 2 extra))
-      (set! s.key 0)
+      (set! s.key (select client key (u32 0)))
       (when client
         (body
-          (set! s.key key)
           (for i 0 4
             (body
               (put s.prefix (+ start i) (key-byte key i))))
@@ -379,7 +360,7 @@
   (fn ws-start (params (s (ref Ws)) (op u8) (final bool) (data (slice u8)) (key u32))
     bool
     (uses (write s) (read data))
-    (bounds (stack 504) (heap 0) (steps 1510474412))
+    (bounds (stack 504) (heap 0) (steps 1510474410))
     (spec
       (requires (disjoint s data) (ws.writer s))
       (ensures (select result (ws.queued (old s) op final data key s) (unchanged s))))

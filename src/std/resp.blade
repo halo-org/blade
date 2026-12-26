@@ -118,7 +118,7 @@
 
   (fn decimal (params (r (ref RespReader)) (b u8)) bool
     (uses (write r))
-    (bounds (stack 72) (heap 0) (steps 181))
+    (bounds (stack 64) (heap 0) (steps 167))
 
     (body
       (let integer (== r.tag RespKind.Integer))
@@ -132,19 +132,15 @@
                 (or (== r.tag RespKind.Array) (== r.tag RespKind.Bulk)))))))
       (when (and (== r.phase Phase.Digits) (== b 13))
         (body
-          (var bits u64 r.magnitude)
-          (when (and r.negative (> bits 0))
-            (body
-              (set! bits (^ (- bits 1) 0xffffffffffffffff))))
-          (set! r.value (i64 bits))
+          (set! r.value (i64 (select r.negative (sub64 0 r.magnitude) r.magnitude)))
           (set! r.phase
             (select
               (and (== r.tag RespKind.Bulk) (not r.negative)) Phase.BulkLF Phase.LF))
           (return true)))
       (when (or (or (< b 48) (> b 57)) (>= r.count 19)) (body (return false)))
-      (when (and (not integer) r.negative)
+      (when (and (and (not integer) r.negative) (or (!= r.count 0) (!= b 49)))
         (body
-          (when (or (!= r.count 0) (!= b 49)) (body (return false)))))
+          (return false)))
       (let digit (- (u64 b) 48))
       (let m r.magnitude)
       (when
@@ -165,7 +161,7 @@
 
   (fn consume (params (r (ref RespReader)) (b u8) (i u64)) bool
     (uses (write r))
-    (bounds (stack 120) (heap 0) (steps 1172))
+    (bounds (stack 120) (heap 0) (steps 1158))
 
     (body
       (let p r.phase)
@@ -206,7 +202,7 @@
 
   (fn scan (params (r (ref RespReader)) (src (slice u8))) u16
     (uses (write r) (read src))
-    (bounds (stack 168) (heap 0) (steps 81656618))
+    (bounds (stack 168) (heap 0) (steps 80739128))
 
     (body
       (for i 0 65535
@@ -232,7 +228,7 @@
 
   (fn resp-read (params (r (ref RespReader)) (src (slice u8)) (final bool)) u64
     (uses (write r) (read src))
-    (bounds (stack 208) (heap 0) (steps 81656672))
+    (bounds (stack 208) (heap 0) (steps 80739182))
     (spec
       (ensures (<= result 65535)))
 
@@ -251,15 +247,17 @@
 
   (fn valid (params (v RespValue)) bool
     (uses (read v))
-    (bounds (stack 64) (heap 0) (steps 105))
+    (bounds (stack 64) (heap 0) (steps 96))
 
     (body
       (let k v.kind)
       (let n (len v.data))
-      (when (or (== k RespKind.Simple) (== k RespKind.Error))
+      (when
+        (and
+          (== v.value 0)
+          (or (== k RespKind.Bulk) (or (== k RespKind.Simple) (== k RespKind.Error))))
         (body
-          (return (and (== v.value 0) (<= n 32768)))))
-      (when (and (== k RespKind.Bulk) (== v.value 0)) (body (return (<= n 32768))))
+          (return (<= n 32768))))
       (when (!= n 0) (body (return false)))
       (when (== k RespKind.Integer) (body (return true)))
       (when (== k RespKind.Boolean) (body (return (<= (u64 v.value) 1))))
@@ -270,16 +268,15 @@
       (return (and (aggregate k) (>= v.value 0)))))
 
   (meta header
-    "Stage digits in reverse order to count or emit from the same conversion. Complement the unsigned representation to handle the minimum i64 without signed negation.")
+    "Stage digits in reverse order to count or emit from the same conversion. Use unsigned wrapping subtraction for negative values, including the minimum i64.")
 
   (fn digits (params (tmp (array u8 20)) (value i64)) u64
     (uses (write tmp))
-    (bounds (stack 64) (heap 0) (steps 769))
+    (bounds (stack 64) (heap 0) (steps 765))
 
     (body
       (let negative (< value 0))
-      (var n u64 (u64 value))
-      (when negative (body (set! n (+ (^ n 0xffffffffffffffff) 1))))
+      (var n u64 (select negative (sub64 0 (u64 value)) (u64 value)))
       (for i 0 19
         (body
           (put tmp i (+ 48 (% n 10)))
@@ -293,24 +290,22 @@
 
   (fn item (params (v RespValue) (out (mut-slice u8)) (base u64) (writing bool)) u64
     (uses (read v) (write out))
-    (bounds (stack 216) (heap 0) (steps 1279269))
+    (bounds (stack 208) (heap 0) (steps 1049906))
 
     (body
       (let k v.kind)
-      (let data v.data)
-      (let n (len data))
+      (let n (len v.data))
       (let line (or (== k RespKind.Simple) (== k RespKind.Error)))
       (let bulk (and (== k RespKind.Bulk) (== v.value 0)))
       (var tmp (array u8 20))
       (var width u64 0)
-      (if (== k RespKind.Boolean)
+      (when (== k RespKind.Boolean)
         (body
           (put tmp 0 (select (== v.value 0) 102 116))
-          (set! width 1))
+          (set! width 1)))
+      (when (or (== k RespKind.Bulk) (or (== k RespKind.Integer) (aggregate k)))
         (body
-          (when (not (or line (== k RespKind.Null)))
-            (body
-              (set! width (digits tmp (select bulk (i64 n) v.value)))))))
+          (set! width (digits tmp (select bulk (i64 n) v.value)))))
       (let size (+ (+ (+ 3 width) n) (* 2 (u64 bulk))))
       (when writing
         (body
@@ -326,10 +321,10 @@
           (put out (- (+ base size) 2) 13)
           (put out (- (+ base size) 1) 10)))
       (let start (- (- (+ base size) 2) n))
-      (for i 0 32768
+      (assert (<= n 32768))
+      (for i 0 n
         (body
-          (when (== i n) (body (return size)))
-          (let c (at data i))
+          (let c (at v.data i))
           (when (and line (or (== c 13) (== c 10))) (body (return 0)))
           (when writing (body (put out (+ start i) c)))))
 
@@ -340,7 +335,7 @@
 
   (fn encode (params (values (slice RespValue)) (out (mut-slice u8)) (writing bool)) u16
     (uses (read values) (write out))
-    (bounds (stack 416) (heap 0) (steps 27965706875))
+    (bounds (stack 408) (heap 0) (steps 22955053690))
 
     (body
       (var r RespReader)
@@ -355,14 +350,13 @@
           (set! total (+ total n))
           (when (== r.depth 0)
             (body
-              (when (!= (+ i 1) (len values)) (body (return 0)))
-              (return (u16 total))))))
+              (return (select (== (+ i 1) (len values)) (u16 total) (u16 0)))))))
 
       (return 0)))
 
   (fn resp-size (params (values (slice RespValue))) u64
     (uses (read values))
-    (bounds (stack 480) (heap 0) (steps 27965706886))
+    (bounds (stack 472) (heap 0) (steps 22955053701))
     (spec
       (ensures (<= result 65535)))
 
@@ -372,7 +366,7 @@
 
   (fn resp-write (params (out (mut-slice u8)) (values (slice RespValue))) u64
     (uses (read values) (write out))
-    (bounds (stack 520) (heap 0) (steps 55931413790))
+    (bounds (stack 512) (heap 0) (steps 45910107420))
     (spec
       (ensures (<= result 65535)))
 
