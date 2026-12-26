@@ -84,11 +84,11 @@
       (return true)))
 
   (fn magic (params (i u64)) u8
-    (bounds (stack 16) (heap 0) (steps 24))
+    (bounds (stack 24) (heap 0) (steps 14))
 
     (body
-      (when (or (== i 14) (or (== i 16) (or (== i 20) (== i 22)))) (body (return 13)))
-      (return (at "PRI * HTTP/2.0_\n_\nSM_\n_\n" i))))
+      (let b (at "PRI * HTTP/2.0_\n_\nSM_\n_\n" i))
+      (return (select (== b 95) (u8 13) b))))
 
   (fn length-byte (params (prefix u16) (next u8)) u64
     (bounds (stack 24) (heap 0) (steps 9))
@@ -110,29 +110,33 @@
       (let lo (+ (* (u64 (u8 (at p 2))) 256) (u64 (u8 (at p 3)))))
       (return (+ (* hi 65536) lo))))
 
+  (fn extra-fields (params (kind u8) (flags u8)) u64
+    (bounds (stack 16) (heap 0) (steps 23))
+    (spec
+      (ensures (<= result 5)))
+
+    (body
+      (when (== kind 5) (body (return 4)))
+      (when (and (== kind 1) (!= (& flags 32) 0)) (body (return 5)))
+      (return 0)))
+
   (fn shape (params (r (ref H2State))) H2Status
     (uses (read r))
-    (bounds (stack 64) (heap 0) (steps 215))
+    (bounds (stack 104) (heap 0) (steps 214))
 
     (body
       (let n r.length)
       (let t r.kind)
-      (let zero (== r.stream 0))
+      (let connection (or (== t 4) (or (== t 6) (== t 7))))
       (let ack (!= (& r.flags 1) 0))
       (when (> n r.limit) (body (return H2Status.FrameSize)))
-      (when (or (> r.stream 0x7fffffff) (and r.first (!= t 4)))
+      (when (> r.stream 0x7fffffff) (body (return H2Status.Protocol)))
+      (when (and r.first (!= t 4)) (body (return H2Status.Protocol)))
+      (when (!= (== t 9) (!= r.continuation 0)) (body (return H2Status.Protocol)))
+      (when (and (== t 9) (!= r.stream r.continuation))
         (body
           (return H2Status.Protocol)))
-      (when
-        (or
-          (!= (== t 9) (!= r.continuation 0))
-          (and (== t 9) (!= r.stream r.continuation)))
-        (body
-          (return H2Status.Protocol)))
-      (when (and zero (or (<= t 3) (or (== t 5) (== t 9))))
-        (body
-          (return H2Status.Protocol)))
-      (when (and (not zero) (or (== t 4) (or (== t 6) (== t 7))))
+      (when (and (or (<= t 7) (== t 9)) (!= (== r.stream 0) connection))
         (body
           (return H2Status.Protocol)))
       (when (and (== t 5) r.client) (body (return H2Status.Protocol)))
@@ -141,26 +145,27 @@
           (return H2Status.FrameSize)))
       (when (and r.first ack) (body (return H2Status.Protocol)))
       (when (and (or (== t 3) (== t 8)) (!= n 4)) (body (return H2Status.FrameSize)))
-      (when (or (and (== t 6) (!= n 8)) (and (== t 7) (< n 8)))
-        (body
-          (return H2Status.FrameSize)))
+      (when (and (== t 6) (!= n 8)) (body (return H2Status.FrameSize)))
+      (when (and (== t 7) (< n 8)) (body (return H2Status.FrameSize)))
       (when (or (<= t 1) (== t 5))
         (body
-          (var fields u64 (u64 (!= (& r.flags 8) 0)))
-          (when (and (== t 1) (!= (& r.flags 32) 0)) (body (set! fields (+ fields 5))))
-          (when (== t 5) (body (set! fields (+ fields 4))))
-          (when (< n fields) (body (return H2Status.FrameSize)))))
+          (let pad (u64 (!= (& r.flags 8) 0)))
+          (when (< n (+ pad (extra-fields t r.flags)))
+            (body
+              (return H2Status.FrameSize)))))
       (return H2Status.Ok)))
 
   (fn settings (params (client bool) (p (slice u8))) H2Status
     (uses (read p))
-    (bounds (stack 128) (heap 0) (steps 324359440))
+    (bounds (stack 144) (heap 0) (steps 313174647))
 
     (body
-      (for i 0 2796202
+      (let count (u64 (/ (len p) 6)))
+      (assert (<= count 2796202))
+      (for i 0 count
+        (invariant (<= i count))
         (body
           (let j (* i 6))
-          (when (>= j (len p)) (body (return H2Status.Ok)))
           (let tag (| (<< (u64 (at p j)) 8) (at p (+ j 1))))
           (let x (word32 (window p (+ j 2) 4)))
           (when (and (== tag 2) (> x (u64 client))) (body (return H2Status.Protocol)))
@@ -173,19 +178,17 @@
 
   (fn fragment (params (r (ref H2State)) (p (slice u8)) (writing bool)) H2Status
     (uses (write r) (read p))
-    (bounds (stack 136) (heap 0) (steps 6016))
+    (bounds (stack 136) (heap 0) (steps 6023))
 
     (body
-      (var first u64 (u64 (!= (& r.flags 8) 0)))
-      (when (and (== r.kind 1) (!= (& r.flags 32) 0)) (body (set! first (+ first 5))))
+      (let first (+ (u64 (!= (& r.flags 8) 0)) (extra-fields r.kind r.flags)))
       (when (== r.kind 5)
         (body
-          (let promised (& (word32 (window p first 4)) 0x7fffffff))
+          (let promised (& (word32 (window p (- first 4) 4)) 0x7fffffff))
           (when (or (== promised 0) (!= (& promised 1) 0))
             (body
               (return H2Status.Protocol)))
-          (set! r.value promised)
-          (set! first (+ first 4))))
+          (set! r.value promised)))
       (let pad (u64 (select (== (& r.flags 8) 0) (u8 0) (at p 0))))
       (when (> (+ first pad) (len p)) (body (return H2Status.Protocol)))
       (set! r.start first)
@@ -203,7 +206,7 @@
 
   (fn check-payload (params (r (ref H2State)) (p (slice u8)) (writing bool)) H2Status
     (uses (write r) (read p))
-    (bounds (stack 224) (heap 0) (steps 324365680))
+    (bounds (stack 224) (heap 0) (steps 313180894))
 
     (body
       (set! r.start 0)
@@ -292,10 +295,11 @@
 
   (fn header (params (r (ref H2State)) (src (slice u8))) u64
     (uses (write r) (read src))
-    (bounds (stack 80) (heap 0) (steps 4562))
+    (bounds (stack 80) (heap 0) (steps 4368))
 
     (body
       (for i 0 33
+        (invariant (<= i 33))
         (body
           (when (or (== i (len src)) (>= r.cursor 33)) (body (return i)))
           (let b (at src i))
@@ -337,7 +341,7 @@
 
   (fn receive (params (r (ref H2State)) (src (slice u8)) (p (mut-slice u8))) u64
     (uses (write r p) (read src))
-    (bounds (stack 344) (heap 0) (steps 508920039))
+    (bounds (stack 344) (heap 0) (steps 497735058))
 
     (body
       (when (or (== r.status H2Status.Ok) r.stream-error) (body (call reset r)))
@@ -376,7 +380,7 @@
 
   (fn h2-read (params (r (ref H2State)) (src (slice u8)) (p (mut-slice u8))) u64
     (uses (write r p) (read src))
-    (bounds (stack 392) (heap 0) (steps 508920053))
+    (bounds (stack 392) (heap 0) (steps 497735072))
     (spec
       (ensures (<= result (len src)) (received-prefix (old r) src p r result)))
 
@@ -415,14 +419,15 @@
 
   (fn emit (params (r (ref H2State)) (out (mut-slice u8)) (p (slice u8)) (i u64)) unit
     (uses (read r p) (write out))
-    (bounds (stack 112) (heap 0) (steps 184550315))
+    (bounds (stack 120) (heap 0) (steps 184550174))
 
     (body
-      (when (== i 24)
+      (assert (<= i 24))
+      (for j 0 i
+        (invariant (<= j i))
         (body
-          (for j 0 24
-            (body
-              (put out j (magic j))))))
+          (put out j (magic j))))
+
       (put out i (>> r.length 16))
       (put out (+ i 1) (>> r.length 8))
       (put out (+ i 2) r.length)
@@ -450,7 +455,7 @@
       (connection i64)
       (credit i64)) u64
     (uses (write r out) (read p))
-    (bounds (stack 288) (heap 0) (steps 508916426))
+    (bounds (stack 288) (heap 0) (steps 497731498))
 
     (body
       (set! r.status (shape r))
@@ -480,7 +485,7 @@
       (connection i64)
       (credit i64)) u64
     (uses (write r out) (read p))
-    (bounds (stack 360) (heap 0) (steps 508916530))
+    (bounds (stack 360) (heap 0) (steps 497731602))
     (spec
       (ensures
         (<= result (len out))
