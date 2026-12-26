@@ -3,14 +3,13 @@
 import argparse
 from hashlib import sha256
 import os
-from pathlib import Path
 import shutil
 from statistics import median
 import subprocess
-from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-ROOT = Path(__file__).resolve().parents[1]
+from test_hex0 import ROOT, workspace
+
 SOURCES = sorted((ROOT / 'src').glob('*.blade'))
 BOUNDS = '(bounds (stack 64) (heap 0) (steps 64))'
 
@@ -21,6 +20,11 @@ def run(*args, expected=0, env=None):
     elapsed = (perf_counter_ns() - start) / 1e6
     assert p.returncode == expected, (args, p.returncode, p.stdout, p.stderr)
     return elapsed
+
+
+def reject_output(status, out, *args):
+    run(*args, '-o', out, expected=status)
+    assert not out.exists()
 
 
 def elf(path):
@@ -85,8 +89,8 @@ def module_cases(tmp, compiler, mode):
     run(*cmd, app, lib, '-o', out)
     assert elf(out) == previous
     out.unlink()
-    run(*cmd, app, '-o', out, expected=4)  # unresolved import
-    run(*cmd, app, lib, app, '-o', out, expected=3)  # duplicate module
+    reject_output(4, out, *cmd, app)  # unresolved import
+    reject_output(3, out, *cmd, app, lib, app)  # duplicate module
     run(*cmd, app, lib, '-o', app, expected=1)
     run(*cmd, lib, app, '--out', out, expected=1)
     assert not out.exists()
@@ -94,14 +98,12 @@ def module_cases(tmp, compiler, mode):
     other.write_text(lib.read_text().replace('PairLib', 'Other'))
     app.write_text(app.read_text().replace('import PairLib', 'import PairLib Other'))
     for libs in ((lib, other), (other, lib)):
-        run(*cmd, app, *libs, '-o', out, expected=11)  # ambiguous import
-        assert not out.exists()
+        reject_output(11, out, *cmd, app, *libs)  # ambiguous import
     for expr, status in [('(/ 1 0)', 6), ('(- 0 1)', 6), ('(>> 1 64)', 6),
                          ('(+ 18446744073709551615 1)', 6), ('(argc 2)', 34),
                          ('missing', 12), ('true', 21), ('(+ 1)', 3)]:
         app.write_text(demo(expr))
-        run(*cmd, app, lib, '-o', out, expected=status)
-        assert not out.exists()
+        reject_output(status, out, *cmd, app, lib)
     app.write_text(demo('Answer.Yes').replace('(import)', '(import) (enum Answer u64 (Yes 42))'))
     run(*cmd, app, '-o', out)
     run(out, expected=42)
@@ -115,16 +117,13 @@ def module_cases(tmp, compiler, mode):
     run(out, expected=12)
     out.unlink()
     app.write_text(app.read_text().replace('self.x', 'self.unknown'))
-    run(*cmd, app, '-o', out, expected=42)
-    assert not out.exists()
+    reject_output(42, out, *cmd, app)
     # Omitting heap declares zero, not an unbounded allocation allowance.
     app.write_text(demo('(len (mmap 8))').replace('(bounds', '(uses linux) (bounds'))
-    run(*cmd, '--nonfunc', app, '-o', out, expected=52)
-    assert not out.exists()
+    reject_output(52, out, *cmd, '--nonfunc', app)
     app.write_text(demo('9'))
     lib.write_text('(module Bad (export) (import) (struct Bad (layout 8 8) (x u64 4)))')
-    run(*cmd, app, lib, '-o', out, expected=6)
-    assert not out.exists()
+    reject_output(6, out, *cmd, app, lib)
 
 
 def operand_cases(tmp, compiler):
@@ -185,8 +184,7 @@ def check_replay(tmp, compiler):
     assert elf(reject) != elf(compiler)
     out = tmp / 'forbidden'
     for mode in ('dev', 'release'):
-        run(reject, '--mode=' + mode, *SOURCES, '-o', out, expected=6)
-        assert not out.exists()
+        reject_output(6, out, reject, '--mode=' + mode, *SOURCES)
 
     # A changed call target, guard, or return sequence must invalidate
     # the projection before accepting the checked fall-through assumption.
@@ -204,13 +202,11 @@ def check_replay(tmp, compiler):
         mutated.write_text(text.replace(old, new))
         run(compiler, '--mode=dev', *sources, '-o', altered)
         for mode in ('dev', 'release'):
-            run(altered, '--mode=' + mode, source, '-o', out, expected=8)
-            assert not out.exists()
+            reject_output(8, out, altered, '--mode=' + mode, source)
 
 
 def test_bootstrap(samples=1):
-    with TemporaryDirectory() as location:
-        tmp = Path(location)
+    with workspace() as tmp:
         # Isolate the actual build from host compilers, assemblers, linkers,
         # hash utilities, and scripting languages other than the shell driver.
         tools = tmp / 'bin'

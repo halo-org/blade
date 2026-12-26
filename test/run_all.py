@@ -1,6 +1,7 @@
 """Run repository checks from any directory. Add --bench for timed C baselines."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -14,28 +15,15 @@ REF = ROOT / 'bench' / 'ref_c'
 
 
 def suites(bench):
-    # Required suites must fail visibly if deleted, not vanish from discovery.
+    # A missing mandatory suite must be reported as a failure, not skipped.
     for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot', 'bootstrap'):
-        script = TEST / f'test_{stage}.py'
-        if stage in ('hex0', 'asm0') or script.is_file():
-            extra = ['--bench'] if bench and stage in ('grammar', 'bootstrap') else []
-            yield stage, [sys.executable, script, *extra]
+        extra = ['--bench'] if bench and stage in ('grammar', 'bootstrap') else []
+        yield stage, [sys.executable, TEST / f'test_{stage}.py', *extra]
     yield 'cli_native', [TEST / 'test_cli_native.sh']
+    # Let make overlap independent compilations on a cold quick run.
+    targets = ['check', 'bench'] if bench else ['-j4', 'check']
     for stage in ('isa_x86_64', 'dst', 'proof_kernel'):
-        path = TEST / stage
-        if path.is_file():
-            yield stage, [path]
-        elif path.is_dir():
-            for name in ('check.sh', 'test.sh', 'run.sh', 'check.py'):
-                if (path / name).is_file():
-                    yield stage, [sys.executable if name.endswith('.py') else 'sh', path / name]
-                    break
-            else:
-                makefile = path / 'Makefile'
-                targets = ['check']
-                if bench and makefile.is_file() and re.search(r'^bench:', makefile.read_text(), re.M):
-                    targets.append('bench')
-                yield stage, ['make', '-C', path, *targets]
+        yield stage, ['make', '-C', TEST / stage, *targets]
     yield 'ref_c', ['sh', REF / 'check.sh']
     if bench:
         yield 'bench', ['sh', REF / 'run.sh', '--json']
@@ -72,6 +60,16 @@ def run(name, command):
     return result
 
 
+def run_suites(bench):
+    # The scripts use private temporary directories and the Makefiles own
+    # distinct outputs. Keep timed benchmarks isolated and report in suite order.
+    commands = dict(suites(bench))
+    with ThreadPoolExecutor(max_workers=1 if bench else len(commands)) as pool:
+        jobs = {name: pool.submit(run, name, cmd) for name, cmd in commands.items()}
+        for name, job in jobs.items():
+            yield name, job.result()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -81,8 +79,7 @@ def main():
     args = parser.parse_args()
     start = perf_counter()
     results = {}
-    for name, command in suites(args.bench):
-        result = run(name, command)
+    for name, result in run_suites(args.bench):
         results[name] = result
         if not args.json:
             status = 'PASS' if result['passed'] else 'FAIL'
