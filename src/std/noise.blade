@@ -14,24 +14,33 @@
 
   (const Protocol (slice u8) "Noise_KK_25519_ChaChaPoly_SHA256")
 
+  (const LocalStatic u64 64)
+
+  (const LocalEphemeral u64 96)
+
+  (const PeerStatic u64 128)
+
+  (const PeerEphemeral u64 160)
+
   (fn keep (params (data (mut-slice u8)) (ok u64)) unit
     (meta ct true)
     (uses (write data))
-    (bounds (stack 56) (steps 1376248))
+    (bounds (stack 56) (steps 1245188))
 
     (body
-      (let mask (sub64 0 ok))
-      (for i 0 65535
+      (let n (len data))
+      (when (> n 65535) (body (return unit)))
+      (for i 0 n
+        (invariant (<= i n))
         (body
-          (when (== i (len data)) (body (return unit)))
-          (put data i (& mask (at data i)))))
+          (put data i (& (* ok 0xffffffffffffffff) (at data i)))))
 
       (return unit)))
 
   (fn noise-close (params (s (array u8 193))) unit
     (meta ct true)
     (uses (write s))
-    (bounds (stack 112) (steps 1376255))
+    (bounds (stack 104) (steps 1245195))
     (spec
       (ensures (zeroed s)))
 
@@ -42,17 +51,17 @@
   (fn reject (params (s (array u8 193)) (out (mut-slice u8))) bool
     (meta ct true)
     (uses (write s out))
-    (bounds (stack 152) (steps 2752519))
+    (bounds (stack 136) (steps 2490393))
 
     (body
       (call noise-close s)
-      (when (<= (len out) 65535) (body (call keep out 0)))
+      (call keep out 0)
       (return false)))
 
   (fn ready (params (s (array u8 193)) (phase u64)) u64
     (meta ct true)
     (uses (write s))
-    (bounds (stack 128) (steps 1376263))
+    (bounds (stack 112) (steps 1245203))
 
     (body
       (let ok (u64 (== (at s 192) phase)))
@@ -89,7 +98,7 @@
       (prologue (slice u8))) bool
     (meta ct true)
     (uses (read secret peer prologue) (write s ephemeral))
-    (bounds (stack 3688) (steps 139865393))
+    (bounds (stack 3416) (steps 137370831))
     (spec
       (requires
         (disjoint s secret peer ephemeral prologue)
@@ -124,12 +133,13 @@
       (let ok (^ 1 (| (| same blank) (| low-order reused))))
       (call keep shared 0)
       (for i 0 32
+        (invariant (<= i 32) (<= (+ i 128) 160))
         (body
           (put s i (at Protocol i))
           (put s (+ i 32) (at Protocol i))
-          (put s (+ i 64) (at secret i))
-          (put s (+ i 96) (at ephemeral i))
-          (put s (+ i 128) (at peer i))
+          (put s (+ i LocalStatic) (at secret i))
+          (put s (+ i LocalEphemeral) (at ephemeral i))
+          (put s (+ i PeerStatic) (at peer i))
           (put first i (ct_select_u64 role (at public i) (at peer i)))
           (put second i (ct_select_u64 role (at peer i) (at public i)))
           (put ephemeral i 0)))
@@ -141,24 +151,21 @@
       (call keep s ok)
       (return (== ok 1))))
 
-  (fn mix-dh
-    (params
-      (s (array u8 193))
-      (scalar (slice u8))
-      (public (slice u8))
-      (key (array u8 32))) u64
+  (fn mix-dh (params (s (array u8 193)) (scalar u64) (public u64) (key (array u8 32)))
+    u64
     (meta ct true)
-    (uses (read scalar public) (write s key))
-    (bounds (stack 3280) (steps 9526198850))
+    (uses (write s key))
+    (bounds (stack 3040) (steps 9525280061))
 
     (body
       (var shared (array u8 32))
       (var zero (array u8 32))
       (var material (array u8 64))
-      (call x25519 scalar public shared)
+      (call x25519 (window s scalar 32) (window s public 32) shared)
       (let valid (^ 1 (ct_eq_bytes shared zero)))
       (let derived (hkdf-sha256 (window s 0 32) shared "" material))
       (for i 0 32
+        (invariant (<= (+ i 32) 64))
         (body
           (put s i (at material i))
           (put key i (at material (+ i 32)))))
@@ -168,36 +175,70 @@
       (return (& valid (u64 derived)))))
 
   (meta flights
-    "Each flight hashes e, mixes two DH results, then authenticates the empty payload at nonce zero with the transcript as AAD. Flight one uses es and ss; flight two uses ee and se. Recompute the tag on receive and combine equality with both nonzero checks before committing any state.")
+    "The sk/pk pairs are public offsets into the handshake state. Each flight hashes e, mixes two DH results, then authenticates the empty payload at nonce zero with the transcript as AAD. Flight one uses es and ss; flight two uses ee and se. Recompute the tag on receive and combine equality with both nonzero checks before committing any state.")
 
   (fn flight
     (params
       (s (array u8 193))
       (e (slice u8))
-      (sk1 (slice u8))
-      (pk1 (slice u8))
-      (sk2 (slice u8))
-      (pk2 (slice u8))
+      (sk1 u64)
+      (pk1 u64)
+      (sk2 u64)
+      (pk2 u64)
       (mac (mut-slice u8))) u64
     (meta ct true)
-    (uses (read e sk1 pk1 sk2 pk2) (write s mac))
-    (bounds (stack 3496) (steps 128412830838508))
+    (uses (read e) (write s mac))
+    (bounds (stack 3272) (steps 128412828869875))
 
     (body
       (var key (array u8 32))
       (var nonce (array u8 12))
+      (var empty (array u8 1))
       (call mix-hash s e)
       (let a (mix-dh s sk1 pk1 key))
       (let b (mix-dh s sk2 pk2 key))
-      (let sealed (aead-seal key nonce (window s 32 32) "" (window mac 0 0) mac))
+      (let sealed (aead-seal key nonce (window s 32 32) "" (window empty 0 0) mac))
       (call mix-hash s mac)
       (call keep key 0)
       (return (& (u64 sealed) (& a b)))))
 
+  (fn send-flight (params (s (array u8 193)) (pk1 u64) (sk2 u64) (out (mut-slice u8)))
+    u64
+    (meta ct true)
+    (uses (write s out))
+    (bounds (stack 3464) (steps 128412856968911))
+
+    (body
+      (var mac (array u8 16))
+      (call x25519-base (window s LocalEphemeral 32) (window out 0 32))
+      (let valid (flight s (window out 0 32) LocalEphemeral pk1 sk2 PeerStatic mac))
+      (for i 0 16
+        (invariant (<= (+ 32 i) 48))
+        (body
+          (put out (+ 32 i) (at mac i))))
+
+      (return valid)))
+
+  (fn receive-flight (params (s (array u8 193)) (sk1 u64) (pk2 u64) (input (slice u8)))
+    u64
+    (meta ct true)
+    (uses (read input) (write s))
+    (bounds (stack 3464) (steps 128412830705576))
+
+    (body
+      (var mac (array u8 16))
+      (for i 0 32
+        (invariant (<= (+ 160 i) 192))
+        (body
+          (put s (+ PeerEphemeral i) (at input i))))
+
+      (let valid (flight s (window input 0 32) sk1 PeerEphemeral LocalStatic pk2 mac))
+      (return (& valid (ct_eq_bytes mac (window input 32 16))))))
+
   (fn noise-first (params (s (array u8 193)) (out (mut-slice u8))) bool
     (meta ct true)
     (uses (write s out))
-    (bounds (stack 3760) (steps 128412866475424))
+    (bounds (stack 3560) (steps 128412863194924))
     (spec
       (requires (disjoint s out))
       (ensures (select result (kk-first (old s) s out) (zeroed s))))
@@ -205,12 +246,7 @@
     (body
       (when (!= (len out) 48) (body (return (reject s out))))
       (let active (ready s 1))
-      (let e (window out 0 32))
-      (let local (window s 96 32))
-      (let remote (window s 128 32))
-      (call x25519-base local e)
-      (let sent (flight s e local remote (window s 64 32) remote (window out 32 16)))
-      (let ok (& active sent))
+      (let ok (& active (send-flight s PeerStatic LocalStatic out)))
       (put s 192 3)
       (call keep s ok)
       (call keep out ok)
@@ -219,7 +255,7 @@
   (fn noise-accept (params (s (array u8 193)) (input (slice u8))) bool
     (meta ct true)
     (uses (read input) (write s))
-    (bounds (stack 3776) (steps 128412836802820))
+    (bounds (stack 3560) (steps 128412834441200))
     (spec
       (requires (disjoint s input))
       (ensures (select result (kk-accepted (old s) s input) (zeroed s))))
@@ -230,15 +266,7 @@
           (call noise-close s)
           (return false)))
       (let active (ready s 2))
-      (let e (window input 0 32))
-      (let local (window s 64 32))
-      (var mac (array u8 16))
-      (let valid (flight s e local e local (window s 128 32) mac))
-      (let ok (& active (& valid (ct_eq_bytes mac (window input 32 16)))))
-      (for i 0 32
-        (body
-          (put s (+ i 160) (at input i))))
-
+      (let ok (& active (receive-flight s LocalStatic PeerStatic input)))
       (put s 192 4)
       (call keep s ok)
       (return (== ok 1))))
@@ -246,7 +274,7 @@
   (fn split (params (s (array u8 193)) (initiator u64) (valid u64)) u64
     (meta ct true)
     (uses (write s))
-    (bounds (stack 2672) (steps 9496985837))
+    (bounds (stack 2672) (steps 9496592855))
 
     (body
       (var material (array u8 64))
@@ -254,6 +282,7 @@
       (let ok (& valid (u64 derived)))
       (call noise-close s)
       (for i 0 32
+        (invariant (<= (+ i 32) 64))
         (body
           (let a (at material i))
           (let b (at material (+ i 32)))
@@ -268,7 +297,7 @@
   (fn noise-reply (params (s (array u8 193)) (out (mut-slice u8))) bool
     (meta ct true)
     (uses (write s out))
-    (bounds (stack 3728) (steps 128422362085005))
+    (bounds (stack 3552) (steps 128422358542589))
     (spec
       (requires (disjoint s out))
       (ensures (select result (kk-replied (old s) s out) (zeroed s))))
@@ -276,11 +305,7 @@
     (body
       (when (!= (len out) 48) (body (return (reject s out))))
       (let active (ready s 4))
-      (let e (window out 0 32))
-      (let local (window s 96 32))
-      (call x25519-base local e)
-      (let sent
-        (flight s e local (window s 160 32) local (window s 128 32) (window out 32 16)))
+      (let sent (send-flight s PeerEphemeral LocalEphemeral out))
       (let ok (split s 0 (& active sent)))
       (call keep out ok)
       (return (== ok 1))))
@@ -288,7 +313,7 @@
   (fn noise-complete (params (s (array u8 193)) (input (slice u8))) bool
     (meta ct true)
     (uses (read input) (write s))
-    (bounds (stack 3736) (steps 128422332411980))
+    (bounds (stack 3544) (steps 128422329788862))
     (spec
       (requires (disjoint s input))
       (ensures (select result (kk-completed (old s) s input) (zeroed s))))
@@ -299,54 +324,66 @@
           (call noise-close s)
           (return false)))
       (let active (ready s 3))
-      (let e (window input 0 32))
-      (var mac (array u8 16))
-      (let valid (flight s e (window s 96 32) e (window s 64 32) e mac))
-      (let matched (ct_eq_bytes mac (window input 32 16)))
-      (return (== (split s 1 (& active (& valid matched))) 1))))
+      (let valid (receive-flight s LocalEphemeral PeerEphemeral input))
+      (return (== (split s 1 (& active valid)) 1))))
 
   (meta transport
-    "Supply one complete ordered Noise message per call. Ciphertext is plaintext plus its 16-byte tag, at most 65535 bytes total. No framing, EOF marker or rekey. Counter 2^64-1 is reserved. Use output only on success. A size error clears outputs of at most 65535 bytes.")
+    "Supply one complete ordered Noise message per call. Ciphertext is plaintext plus its 16-byte tag, at most 65535 bytes total. No framing, EOF marker or rekey. Counter 2^64-1 is reserved. Carry out of the increment invalidates and masks the state before AEAD. Use output only on success. A size error clears outputs of at most 65535 bytes.")
 
   (fn prepare (params (counter (mut-slice u8)) (nonce (array u8 12))) u64
     (meta ct true)
     (uses (write counter nonce))
-    (bounds (stack 72) (steps 351))
+    (bounds (stack 64) (steps 324))
 
     (body
-      (var n u64 0)
+      (var carry u64 1)
       (for i 0 8
+        (invariant (<= (+ 4 i) 12))
         (body
           (let b (at counter i))
           (put nonce (+ 4 i) b)
-          (set! n (| n (<< (u64 b) (* 8 i))))))
+          (let n (+ (u64 b) carry))
+          (put counter i (u8 n))
+          (set! carry (>> n 8))))
 
-      (let ok (u64 (!= n 0xffffffffffffffff)))
-      (for i 0 8
-        (body
-          (put counter i (>> (+ n ok) (* 8 i)))))
+      (return (^ carry 1))))
 
-      (return ok)))
+  (fn next-nonce (params (s (array u8 193)) (counter u64) (nonce (array u8 12))) u64
+    (meta ct true)
+    (uses (write s nonce))
+    (bounds (stack 216) (steps 2490737))
+
+    (body
+      (let active (ready s 5))
+      (let fresh (prepare (window s counter 8) nonce))
+      (call keep s fresh)
+      (return (& active fresh))))
 
   (fn noise-seal (params (s (array u8 193)) (plain (slice u8)) (out (mut-slice u8)))
     bool
     (meta ct true)
     (uses (read plain) (write s out))
-    (bounds (stack 1272) (steps 128393760602361))
+    (bounds (stack 1256) (steps 128393759816272))
     (spec
       (requires (disjoint s plain out))
       (ensures (select result (noise-sent (old s) s plain out) (zeroed s))))
 
     (body
-      (let n (len plain))
-      (when (or (> n 65519) (!= (+ n 16) (len out))) (body (return (reject s out))))
-      (let active (ready s 5))
+      (when (or (> (len plain) 65519) (!= (+ (len plain) 16) (len out)))
+        (body
+          (return (reject s out))))
       (var nonce (array u8 12))
-      (let fresh (prepare (window s 64 8) nonce))
-      (call keep s fresh)
-      (let sealed
-        (aead-seal (window s 0 32) nonce "" plain (window out 0 n) (window out n 16)))
-      (let ok (& active (& fresh (u64 sealed))))
+      (let valid (next-nonce s 64 nonce))
+      (var mac (array u8 16))
+      (let ok
+        (& valid
+          (u64
+            (aead-seal (window s 0 32) nonce "" plain (window out 0 (len plain)) mac))))
+      (for i 0 16
+        (invariant (<= i 16))
+        (body
+          (put out (+ (len plain) i) (at mac i))))
+
       (call keep s ok)
       (call keep out ok)
       (return (== ok 1))))
@@ -355,7 +392,7 @@
     bool
     (meta ct true)
     (uses (read input) (write s out))
-    (bounds (stack 1312) (steps 128393760602709))
+    (bounds (stack 1272) (steps 128393759816325))
     (spec
       (requires (disjoint s input out))
       (ensures (select result (noise-received (old s) s input out) (zeroed s))))
@@ -363,16 +400,14 @@
     (body
       (let n (len out))
       (when (or (> n 65519) (!= (+ n 16) (len input))) (body (return (reject s out))))
-      (let active (ready s 5))
       (var nonce (array u8 12))
-      (let fresh (prepare (window s 72 8) nonce))
-      (call keep s fresh)
+      (let valid (next-nonce s 72 nonce))
       (let opened
         (aead-open
           (window s 32 32) nonce ""
           (window input 0 n)
           (window input n 16) out))
-      (let ok (& active (& fresh (u64 opened))))
+      (let ok (& valid (u64 opened)))
       (call keep s ok)
       (call keep out ok)
       (return (== ok 1)))))
