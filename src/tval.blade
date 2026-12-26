@@ -21,21 +21,19 @@
       (set! r.bad true)
       (return unit)))
 
-  (fn expect (params (r (ref Reader)) (value u64) (n u64)) unit
+  (fn expect (params (r (ref Reader)) (v u64) (n u64)) unit
     (uses (write r))
     (bounds (stack 64) (steps 512))
     (spec
       (requires (<= n 8) (<= r.limit (len r.data)))
-      (ensures (or r.bad (consumed-le r (old r.pc) value n))))
+      (ensures (or r.bad (consumed-le r (old r.pc) v n))))
 
     (body
       (when (> (+ r.pc n) r.limit) (body (return (mismatch r))))
       (for i 0 n
         (invariant (<= i n))
         (body
-          (when (!= (at r.data r.pc) (& (>> value (* 8 i)) 255))
-            (body
-              (set! r.bad true)))
+          (when (!= (at r.data r.pc) (& (>> v (* 8 i)) 255)) (body (set! r.bad true)))
           (set! r.pc (+ r.pc 1))))
 
       (return unit)))
@@ -184,10 +182,9 @@
     (body
       (when (<= op 5)
         (body
-          (call expect r 72 1)
-          (when (== op 3) (body (call expect r 0xc801 2)))
-          (when (== op 4) (body (call expect r 0xc829 2)))
-          (when (== op 5) (body (call expect r 0xe1f7 2)))
+          (when (== op 3) (body (call expect r 0xc80148 3)))
+          (when (== op 4) (body (call expect r 0xc82948 3)))
+          (when (== op 5) (body (call expect r 0xe1f748 3)))
           (when (not release) (body (call expect r 0x0b0f0273 4)))))
       (when (or (== op 6) (== op 7))
         (body
@@ -287,7 +284,7 @@
 
   (fn step-proof (params (r (ref Reader)) (p (ref Proc)) (fs (slice Proc)) (i u64)) unit
     (uses (read p fs) (write r))
-    (bounds (stack 616) (steps 16777216))
+    (bounds (stack 640) (steps 16777216))
     (spec
       (requires (verified-body p) (equivalent-site p i))
       (ensures (or r.bad (simulates-row p i))))
@@ -313,25 +310,17 @@
       (when (== op 2)
         (body
           (call expect r 0xb848 2)
-          (call expect r s.imm 8)
-          (call operand r p i 0 true 0)))
-      (when (and (>= op 3) (<= op 18))
+          (call expect r s.imm 8)))
+      (let binary (and (>= op 3) (<= op 18)))
+      (when (or binary (== op 34)) (body (call operand r p a 0 false 0)))
+      (when binary
         (body
-          (call operand r p a 0 false 0)
           (call operand r p b 1 false 0)
-          (call alu-proof r op p.release)
-          (call operand r p i 0 true 0)))
-      (when (== op 34)
-        (body
-          (call operand r p a 0 false 0)
-          (call expect r 0xe0c148 3)
-          (call expect r s.imm 1)
-          (call operand r p i 0 true 0)))
+          (call alu-proof r op p.release)))
+      (when (== op 34) (body (call expect r (| 0xe0c148 (<< s.imm 24)) 4)))
+      (let computed (or binary (or (== op 2) (== op 34))))
       (when (or (== op 19) (== op 21)) (body (call memory-proof r p i)))
-      (when (== op 20)
-        (body
-          (call operand r p a 0 false 8)
-          (call operand r p i 0 true 0)))
+      (when (== op 20) (body (call operand r p a 0 false 8)))
       (when (== op 22)
         (body
           (let callee (lookup fs a))
@@ -352,8 +341,7 @@
                   (set! slot (+ slot 1))))))
 
           (call expect r 232 1)
-          (call target r (field (at fs callee) base))
-          (call operand r p i 0 true 0)))
+          (call target r (field (at fs callee) base))))
       (when (== op 24)
         (body
           (call edge-proof r p i b)
@@ -366,10 +354,9 @@
           (call edge-proof r p i a)
           (call expect r 233 1)
           (call target r (field (at plan a) pc))))
-      (when (== op 26)
-        (body
-          (call operand r p i 0 false 8)
-          (call operand r p i 0 true 0)))
+      (when (== op 26) (body (call operand r p i 0 false 8)))
+      (let copied (or (== op 20) (or (== op 22) (== op 26))))
+      (when (or computed copied) (body (call operand r p i 0 true 0)))
       (when (== op 28)
         (body
           (call operand r p a 0 false 0)
@@ -383,7 +370,7 @@
 
   (fn edges-ok (params (code (slice Inst)) (end u64)) bool
     (uses (read code))
-    (bounds (stack 184) (steps 16777216))
+    (bounds (stack 200) (steps 16777216))
     (spec
       (requires (<= end (len code)) (<= end 257))
       (ensures (implies result (all-phi-edges-covered code end))))
@@ -409,9 +396,7 @@
                   (for j 1 end
                     (invariant (<= incoming j))
                     (body
-                      (when (is-edge code j block)
-                        (body
-                          (set! incoming (+ incoming 1))))))
+                      (set! incoming (+ incoming (u64 (is-edge code j block))))))
 
                   (when (!= incoming 2) (body (return false)))))))
           (when (or (== op 24) (== op 25))
@@ -444,13 +429,10 @@
         (invariant (<= i end))
         (body
           (when (not (rewrite-ok p fs i)) (body (return false)))
-          (let op (field (at plan i) op))
-          (when
-            (or
-              (and (== op 1) (>= (field (at plan i) a) 3))
-              (or (== op 22) (and (>= op 24) (<= op 26))))
-            (body
-              (set! r.control true)))))
+          (let s (ref (at plan i)))
+          (when (and (== s.op 1) (>= s.a 3)) (body (set! r.control true)))
+          (when (== s.op 22) (body (set! r.control true)))
+          (when (and (>= s.op 24) (<= s.op 26)) (body (set! r.control true)))))
 
       (call expect r 0xec8148e5894855 7)
       (call expect r (* end 16) 4)
@@ -677,120 +659,75 @@
       (when (or (< modrm 64) (>= modrm 192)) (body (return 0)))
       (return (+ 1 (* 3 (u64 (>= modrm 128)))))))
 
-  (fn displaced (params (v u64)) u64
-    (bounds (stack 160) (steps 262144))
-
-    (body
-      (let b (& v 255))
-      (let w (& v 65535))
-      (let t (& v 0xffffff))
-      (let alu (and (== b 0x48) (frame-alu (>> w 8))))
-      (let mov (or (== w 0x8948) (== w 0x8966)))
-      (let store (or mov (or (== b 0x88) (== b 0x89))))
-      (let flags (or (== w 0x3b48) (== w 0xff48)))
-      (var size u64 0)
-      (when (or (== b 0x8b) (or (== b 0x88) (== b 0x89))) (body (set! size 1)))
-      (when (or alu (or flags mov)) (body (set! size 2)))
-      (when (or (== w 0x8d48) (or (== w 0x8b48) (== w 0x6348))) (body (set! size 2)))
-      (when (or (== w 0xb60f) (== w 0xb70f)) (body (set! size 2)))
-      (when (or (== t 0xbe0f48) (== t 0xbf0f48)) (body (set! size 3)))
-      (when (== size 0) (body (return 0)))
-      (let mode (& (>> v (* 8 size)) 255))
-      (let width (disp-size mode))
-      (when (== width 0) (body (return 0)))
-      (let rm (& mode 63))
-      (let n (+ (+ size 1) width))
-      (when (== rm 5) (body (return n)))
-      (when (and (== w 0x8948) (== rm 21)) (body (return n)))
-      (when (or store (or alu flags)) (body (return 0)))
-      (when (or (== rm 0) (== rm 13)) (body (return n)))
-      (when (and (== w 0x8d48) (== rm 61)) (body (return n)))
-      (return 0)))
-
-  (meta direct-operands
-    "Outside CT, be32 subtracts an imm8 from RDX and byte-swaps EAX. The sentinel loop clears a flag with C6 00 00. None of these changes stack depth.")
-
-  (meta frame-immediate
-    "Group 1 /7 CMP only. ModR/M 7D and BD select RBP plus a signed byte or dword displacement. Opcode 80 has byte operands, 83 a sign-extended byte immediate, 81 a dword.")
-
-  (fn frame-cmp-size (params (m u64) (op u64) (rex u64)) u64
-    (bounds (stack 48) (steps 64))
-
-    (body
-      (when (and (!= m 0x7d) (!= m 0xbd)) (body (return 0)))
-      (return (+ (+ 4 rex) (* 3 (+ (u64 (== m 0xbd)) (u64 (== op 0x81))))))))
-
   (meta ordinary-policy
-    "This decoder is only for non-CT frames. It checks exact prefixes and lengths of stack-neutral instructions. Policy 8 always uses the separate CT transfer functions, never these length checks.")
-
-  (meta fixed
-    "Search exact instruction prefixes in memory order. Each nine-character row is eight hex digits with trailing dots for unused bytes, then the instruction length. Rows are sorted and no listed prefix extends another. The wildcard suffix never replaces a checked byte.")
+    "Exact stack-neutral prefixes, never CT. Each sorted row gives up to four bytes in memory order, dots for unused bytes, and one hex digit for total length. No prefix extends another. Handle the frequent MOV RAX, [RBP+disp] and its reverse directly. Wide omits the leading REX.W byte 48 for the remaining forms. F3 48 0F 2A additionally requires C0 at byte five in frame-cfg.")
 
   (const Fixed
     (slice u8)
-    "0f05....2 0f1000..3 0f1011..3 0f1048104 0f1059104 0f1100..3 0f1148104 0f58c2..3 0f58cb..3 0f59c2..3 0f59cb..3 0f5cc2..3 0f5ccb..3 0f92c0..3 0f93c0..3 0f94c0..3 0f95c0..3 0f96c0..3 0f97c0..3 0f9cc0..3 0f9dc0..3 0f9ec0..3 0f9fc0..3 0fb600..3 0fb6c0..3 0fb700..3 0fb7c0..3 0fc8....2 31c0....2 31d2....2 31ff....2 41ba....6 4531c9..3 4801c8..3 480308..3 4805....6 4809c8..3 480fafc14 480fbe004 480fbec04 480fbf004 480fbfc04 4821c8..3 4829c8..3 4829ce..3 4831c8..3 4839c8..3 4839d1..3 4839d6..3 483b48084 486300..3 4863c0..3 4869c0..7 4869c9..7 4869d2..7 486bc0..4 486bc9..4 4881c0..7 4881c8..7 4881e0..7 4881e8..7 4881f0..7 4881f8..7 4883c0..4 4883c8..4 4883e0..4 4883e8..4 4883ea..4 4883f0..4 4883f8..4 4883f9..4 4883fa..4 4885c0..3 4885c9..3 488907..3 4889c1..3 4889c2..3 4889c6..3 4889c7..3 4889d0..3 4889f2..3 488b00..3 488b50084 488d04484 488d04884 488d04c84 4891....2 4899....2 48a5....2 48ab....2 48c1e0..4 48c1e8..4 48c1f8..4 48c7c2..7 48d3e0..3 48d3e8..3 48d3f8..3 48f7da..3 48f7f1..3 48f7f9..3 48ffc2..3 493b07..3 4989c2..3 498b07..3 498b44c75 49c7c0..7 660f6ec04 660f6ec94 660f7ec04 668907..3 803c10004 85c0....2 8807....2 8907....2 89c0....2 8b00....2 b0......2 b2......2 b8......5 b9......5 ba......5 be......5 bf......5 c60000..3 f30f58c14 f30f59c14 f30f5cc14 f30f5ec14 f3480f2a5 f3a4....2 f3aa....2 f7c1....6")
+    "0f05....2 0f1000..3 0f1011..3 0f1048104 0f1059104 0f1100..3 0f1148104 0f58c2..3 0f58cb..3 0f59c2..3 0f59cb..3 0f5cc2..3 0f5ccb..3 0f92c0..3 0f93c0..3 0f94c0..3 0f95c0..3 0f96c0..3 0f97c0..3 0f9cc0..3 0f9dc0..3 0f9ec0..3 0f9fc0..3 0fb600..3 0fb640..4 0fb645..4 0fb64d..4 0fb680..7 0fb685..7 0fb68d..7 0fb6c0..3 0fb700..3 0fb740..4 0fb745..4 0fb74d..4 0fb780..7 0fb785..7 0fb78d..7 0fb7c0..3 0fc8....2 31c0....2 31d2....2 31ff....2 41ba....6 4531c9..3 493b07..3 4989c2..3 498b07..3 498b44c75 49c7c0..7 660f6ec04 660f6ec94 660f7ec04 668907..3 668945..4 668985..7 803c10004 807d....4 80bd....7 817d....7 81bd....a 837d....4 83bd....7 85c0....2 8807....2 8845....3 8885....6 8907....2 8945....3 8985....6 89c0....2 8b00....2 8b40....3 8b45....3 8b4d....3 8b80....6 8b85....6 8b8d....6 b0......2 b2......2 b8......5 b9......5 ba......5 be......5 bf......5 c60000..3 f30f58c14 f30f59c14 f30f5cc14 f30f5ec14 f3480f2a5 f3a4....2 f3aa....2 f7c1....6")
 
-  (fn fixed-size (params (v u64)) u64
-    (bounds (stack 144) (steps 262144))
+  (const Wide
+    (slice u8)
+    "01c8..3 0308..3 0345..4 0385..7 05....6 09c8..3 0b45..4 0b85..7 0fafc14 0fbe004 0fbe405 0fbe455 0fbe4d5 0fbe808 0fbe858 0fbe8d8 0fbec04 0fbf004 0fbf405 0fbf455 0fbf4d5 0fbf808 0fbf858 0fbf8d8 0fbfc04 21c8..3 2345..4 2385..7 29c8..3 29ce..3 2b45..4 2b85..7 31c8..3 3345..4 3385..7 39c8..3 39d1..3 39d6..3 3b45..4 3b48084 3b85..7 6300..3 6340..4 6345..4 634d..4 6380..7 6385..7 638d..7 63c0..3 69c0..7 69c9..7 69d2..7 6bc0..4 6bc9..4 817d..8 81bd..b 81c0..7 81c8..7 81e0..7 81e8..7 81f0..7 81f8..7 837d..5 83bd..8 83c0..4 83c8..4 83e0..4 83e8..4 83ea..4 83f0..4 83f8..4 83f9..4 83fa..4 85c0..3 85c9..3 8907..3 8955..4 8995..7 89c1..3 89c2..3 89c6..3 89c7..3 89d0..3 89f2..3 8b00..3 8b40..4 8b4d..4 8b50084 8b80..7 8b8d..7 8d04484 8d04884 8d04c84 8d40..4 8d45..4 8d4d..4 8d7d..4 8d80..7 8d85..7 8d8d..7 8dbd..7 91....2 99....2 a5....2 ab....2 b8....a c1e0..4 c1e8..4 c1f8..4 c7c2..7 d3e0..3 d3e8..3 d3f8..3 f7da..3 f7f1..3 f7f9..3 ff45..4 ff85..7 ffc2..3")
+
+  (fn ordinary (params (v u64)) u64
+    (bounds (stack 176) (steps 4194304))
 
     (body
-      (let table Fixed)
+      (let t (& v 0xffffff))
+      (when (or (== t 0x458b48) (== t 0x458948)) (body (return 4)))
+      (when (or (== t 0x858b48) (== t 0x858948)) (body (return 7)))
+      (var key u64 v)
+      (var table (slice u8) Fixed)
+      (var digits u64 8)
+      (when (== (& v 255) 0x48)
+        (body
+          (set! digits 6)
+          (set! table Wide)
+          (set! key (>> v 8))))
       (var lo u64 0)
-      (var hi u64 (/ (+ 1 (len table)) 10))
+      (let stride (+ digits 2))
+      (var hi u64 (/ (+ 1 (len table)) stride))
       (while (< lo hi)
         (decreases (- hi lo))
         (body
           (let mid (>> (+ lo hi) 1))
-          (let row (* mid 10))
-          (let size (- (at table (+ row 8)) 48))
+          (let row (* mid stride))
           (var i u64 0)
-          (var equal bool true)
-          (while (and equal (< i 8))
-            (decreases (- 8 i))
+          (var x u64 0)
+          (var c u64 0)
+          (while (and (< i digits) (== x c))
+            (decreases (- digits i))
             (body
-              (let c (at table (+ row i)))
-              (when (== c 46) (body (return size)))
-              (let x (at "0123456789abcdef" (& (>> v (^ 4 (* i 4))) 15)))
-              (when (< x c) (body (set! hi mid)))
-              (when (> x c) (body (set! lo (+ mid 1))))
-              (set! equal (== x c))
+              (set! c (at table (+ row i)))
+              (set! x (at "0123456789abcdef" (& (>> key (^ 4 (* i 4))) 15)))
               (set! i (+ i 1))))
 
-          (when equal (body (return size)))))
+          (when (or (== x c) (== c 46))
+            (body
+              (let size (at table (+ row digits)))
+              (when (>= size 97) (body (return (- size 87))))
+              (return (- size 48))))
+          (when (< x c) (body (set! hi mid)))
+          (when (> x c) (body (set! lo (+ mid 1))))))
 
       (return 0)))
 
-  (fn ordinary (params (v u64)) u64
-    (bounds (stack 224) (steps 4194304))
-
-    (body
-      (let b (& v 255))
-      (let w (& v 65535))
-      (when (== w 0xb848) (body (return 10)))
-      (var n u64 (displaced v))
-      (when (!= n 0) (body (return n)))
-      (let op (>> w 8))
-      (let m (& (>> v 16) 255))
-      (when (or (== w 0x8348) (== w 0x8148)) (body (set! n (frame-cmp-size m op 1))))
-      (when (or (== b 0x80) (or (== b 0x83) (== b 0x81)))
-        (body
-          (set! n (frame-cmp-size op b 0))))
-      (when (!= n 0) (body (return n)))
-      (return (fixed-size v))))
-
-  (fn relpc (params (d (slice u8)) (p u64) (n u64)) u64
+  (fn relpc (params (d (slice u8)) (pc u64) (size u64)) u64
     (uses (read d))
-    (bounds (stack 128) (steps 131072))
+    (bounds (stack 144) (steps 131072))
 
     (body
+      (let n (+ 1 (* 3 (u64 (!= size 2)))))
+      (let p (- (+ pc size) n))
       (let offset (fetch d p n))
       (when (and (== n 1) (>= offset 128)) (body (return (- (+ p offset) 255))))
-      (return (& (+ (+ p n) offset) 0xffffffff))))
+      (return (& (+ (+ pc size) offset) 0xffffffff))))
 
   (fn audit-call (params (a (ref Machine)) (i u64) (p u64) (level u64) (guarded bool))
     u64
     (uses (write a))
-    (bounds (stack 288) (steps 8388608))
+    (bounds (stack 304) (steps 8388608))
 
     (body
       (let d a.data)
@@ -807,12 +744,12 @@
               (when (or (< dec 0xccff41) (> dec 0xceff41)) (body (return 0)))
               (set! fuel (- (>> dec 16) 202))))
           (when (!= (fetch d (+ p 3) 2) 0x880f) (body (return 0)))
-          (when (!= (relpc d (+ p 5) 4) 141) (body (return 0)))
+          (when (!= (relpc d (+ p 3) 6) 141) (body (return 0)))
           (when (!= (fetch d (+ p 9) 1) 232) (body (return 0)))
           (when (!= (fetch d (+ p 14) 3) (- dec 0x80000)) (body (return 0)))
           (set! pc (+ p 9))))
       (let fs a.fs)
-      (let j (find-pc fs (relpc d (+ pc 1) 4)))
+      (let j (find-pc fs (relpc d pc 5)))
       (when (>= j (len fs)) (body (return 0)))
       (let callee (field (at fs j) policy))
       (let drop (<< (u64 (field (at fs j) cleanup)) 8))
@@ -882,14 +819,6 @@
       (when (== (& w 0xf0ff) 0x800f) (body (return 6)))
       (return 0)))
 
-  (fn branch-target (params (d (slice u8)) (pc u64) (n u64)) u64
-    (uses (read d))
-    (bounds (stack 176) (steps 262144))
-
-    (body
-      (let header (+ 1 (u64 (== n 6))))
-      (return (relpc d (+ pc header) (- n header)))))
-
   (meta boundaries
     "Both CFG passes reserve byte 0 of each instruction for the incoming stack depth (at least 16). The remaining bytes must be unseen; 1 marks them as invalid branch targets.")
 
@@ -906,17 +835,6 @@
 
       (return true)))
 
-  (fn push-size (params (b u64) (w u64) (t u64)) u64
-    (bounds (stack 24) (steps 512))
-
-    (body
-      (when (or (== b 80) (or (== b 82) (== b 87))) (body (return 1)))
-      (when (or (== b 0x6a) (== w 0x30ff)) (body (return 2)))
-      (when (or (== w 0x75ff) (== t 0x0870ff)) (body (return 3)))
-      (when (== b 0x68) (body (return 5)))
-      (when (== w 0xb5ff) (body (return 6)))
-      (return 0)))
-
   (fn stack-credit (params (count u64) (n u64) (base u64) (level u64)) bool
     (bounds (stack 24) (steps 64))
 
@@ -932,7 +850,7 @@
 
   (fn frame-cfg (params (a (ref Machine)) (i u64)) bool
     (uses (write a))
-    (bounds (stack 624) (steps 70368744177664))
+    (bounds (stack 664) (steps 70368744177664))
 
     (body
       (let f (ref (at a.fs i)))
@@ -941,7 +859,7 @@
       (let d a.data)
       (let seen a.seen)
       (let pending a.pending)
-      (let extended (== (field (at a.fs 0) start) 198))
+      (let wide (== (field (at a.fs 0) start) 198))
       (when (== f.policy 8) (body (return false)))
       (let first (enter-frame a i))
       (when (== first 0) (body (return false)))
@@ -966,16 +884,20 @@
               (let k (- pc start))
               (let old (at seen k))
               (when (and (!= old 0) (!= old level)) (body (return false)))
-              (if (!= old 0)
-                (body
-                  (set! active false))
+              (set! active (== old 0))
+              (when active
                 (body
                   (put seen k level)
-                  (let v (fetch d pc 4))
+                  (let v (u64 (at (view-as u32 (window d pc 4)) 0)))
                   (let b (& v 255))
                   (let w (& v 65535))
                   (let t (& v 0xffffff))
-                  (var n u64 (push-size b w t))
+                  (var n u64 0)
+                  (when (or (== b 80) (or (== b 82) (== b 87))) (body (set! n 1)))
+                  (when (or (== b 0x6a) (== w 0x30ff)) (body (set! n 2)))
+                  (when (or (== w 0x75ff) (== t 0x0870ff)) (body (set! n 3)))
+                  (when (== b 0x68) (body (set! n 5)))
+                  (when (== w 0xb5ff) (body (set! n 6)))
                   (when (!= n 0) (body (set! level (+ level 8))))
                   (when (or (== w 0xc3c9) (== w 0xc2c9))
                     (body
@@ -986,7 +908,7 @@
                   (when (and (== v 0x0000e7b8) (== (fetch d (+ pc 4) 5) 0x0b0f050f00))
                     (body
                       (set! n 9)))
-                  (let pop (or (and (>= b 88) (<= b 90)) (or (== b 94) (== b 95))))
+                  (let pop (or (and (>= b 88) (<= b 90)) (== (& b 254) 94)))
                   (when (or pop (or (== w 0x5a41) (or (== w 0x5841) (== w 0x5941))))
                     (body
                       (when (< level (+ base 8)) (body (return false)))
@@ -1002,16 +924,17 @@
                       (set! level (- level count))))
                   (when (or (== b 232) (or (== w 0xff40) (== w 0xff41)))
                     (body
-                      (let target (relpc d (+ pc 1) 4))
-                      (let guard (or (== target 153) (and extended (== target 175))))
+                      (let target (relpc d pc 5))
+                      (let guard (or (== target 153) (and wide (== target 175))))
                       (if (and (== b 232) guard)
                         (body
+                          (when (> (+ level 8) f.local)
+                            (body
+                              (set! f.local (+ level 8))))
                           (when (== target 153)
                             (body
-                              (when (< level (+ base 8)) (body (return false)))))
-                          (let peak (+ level 8))
-                          (when (> peak f.local) (body (set! f.local peak)))
-                          (when (== target 153) (body (set! level (- level 8))))
+                              (when (< level (+ base 8)) (body (return false)))
+                              (set! level (- level 8))))
                           (set! n 5))
                         (body
                           (let event (audit-call a i pc level (!= b 232)))
@@ -1026,7 +949,7 @@
                   (when (!= branch 0)
                     (body
                       (set! n branch)
-                      (set! next (branch-target d pc n))
+                      (set! next (relpc d pc n))
                       (when (and (not jump) (!= next 141))
                         (body
                           (when (>= top (len pending)) (body (return false)))
@@ -1140,7 +1063,7 @@
 
   (fn ct-control (params (a (ref Machine)) (s (mut-slice u64)) (v u64)) u64
     (uses (write a s))
-    (bounds (stack 384) (steps 16777216))
+    (bounds (stack 352) (steps 16777216))
 
     (body
       (let pc (at s 387))
@@ -1162,70 +1085,61 @@
           (return (return-size v drop))))
       (when (or (== t 0xc48148) (== t 0xc48348))
         (body
-          (var count u64 (& (>> v 24) 0xffffffff))
-          (var size u64 7)
-          (when (== t 0xc48348)
-            (body
-              (set! size 4)
-              (set! count (& count 255))))
+          (let size (+ 4 (* 3 (u64 (== t 0xc48148)))))
+          (let count (fetch a.data (+ pc 3) (- size 3)))
           (when (not (stack-credit count size base level)) (body (return 0)))
           (put s 385 (- level count))
-          (put s 16 1)
-          (return size)))
+          (return (ct-write s 16 1 size))))
       (let branch (branch-size w))
       (when (!= branch 0)
         (body
           (let jump (or (== b 233) (== b 235)))
           (when (and (not jump) (!= (at s 16) 1)) (body (return 0)))
           (when jump (body (put s 388 1)))
-          (let dest (branch-target a.data pc branch))
+          (let dest (relpc a.data pc branch))
           (when (and (or jump (!= dest 141)) (not (ct-join s dest))) (body (return 0)))
           (return branch)))
       (when
         (and
           (== (& v 0xffffffffffff) 0x830f08483b48)
           (and
-            (== (relpc a.data (+ pc 6) 4) 141)
+            (== (relpc a.data (+ pc 4) 6) 141)
             (== (fetch a.data (+ pc 10) 3) 0x080348)))
         (body
           (when (or (!= (at s 1) 1) (not (ct-descriptor s 392))) (body (return 0)))
           (put s 1 4)
-          (put s 16 0)
-          (return 13)))
+          (return (ct-write s 16 0 13))))
       (when (== b 232)
         (body
-          (let target (relpc a.data (+ pc 1) 4))
-          (let extended (== (field (at a.fs 0) start) 198))
-          (when (or (== target 153) (and extended (== target 175)))
+          (let target (relpc a.data pc 5))
+          (let wide (== (field (at a.fs 0) start) 198))
+          (when (or (== target 153) (and wide (== target 175)))
             (body
               (if (== target 153)
                 (body
                   (when (< level (+ base 8)) (body (return 0)))
                   (let length (at s (+ 14 (>> level 3))))
                   (when (or (!= (at s 0) 1) (!= length 1)) (body (return 0)))
-                  (when (and extended (!= (at s 6) 1)) (body (return 0)))
+                  (when (and wide (!= (at s 6) 1)) (body (return 0)))
                   (let ptr (at s 1))
                   (when (not (or (ct-address-tag ptr) (>= ptr 1024))) (body (return 0)))
                   (put s 7 1)
                   (put s 385 (- level 8)))
                 (body
                   (when (or (< pc 2) (!= (at a.data (- pc 2)) 0xb2)) (body (return 0)))
-                  (when (or (!= (at s 1) 1) (not (ct-descriptor s 392)))
-                    (body
-                      (return 0)))))
+                  (when (!= (at s 1) 1) (body (return 0)))
+                  (when (not (ct-descriptor s 392)) (body (return 0)))))
               (let f (ref (at a.fs (at s 389))))
               (when (> (+ level 8) f.local) (body (set! f.local (+ level 8))))
               (put s 0 4)
               (put s 1 1)
               (put s 2 1)
-              (put s 16 1)
-              (return 5)))
+              (return (ct-write s 16 1 5))))
           (for r 0 12
             (body
               (when (!= r 3) (body (put s r 0)))))
 
-          (put s 16 0)
-          (return 256)))
+          (return (ct-write s 16 0 256))))
       (return 0)))
 
   (fn mod-reg (params (m u64) (rex u64)) u64
@@ -1250,7 +1164,7 @@
 
   (fn ct-frame-op (params (s (mut-slice u64)) (x u64) (rex u64)) u64
     (uses (write s))
-    (bounds (stack 176) (steps 16777216))
+    (bounds (stack 184) (steps 16777216))
 
     (body
       (let op (& x 255))
@@ -1266,13 +1180,11 @@
       (when (!= (& disp 7) 0) (body (return 0)))
       (var slot u64 0)
       (var tag u64 0)
-      (when (and (and (>= disp 16) (< disp (>> scale 1))) (< disp 528))
+      (when (and (>= disp 16) (and (< disp (>> scale 1)) (< disp 528)))
         (body
-          (set! tag (+ 1022 (>> disp 3)))))
-      (when
-        (and (and (>= tag 1024) (< tag 1055)) (!= 0 (& (at s 393) (<< 1 (- tag 1024)))))
-        (body
-          (set! tag 1)))
+          (let arg (- (>> disp 3) 2))
+          (set! tag (+ 1024 arg))
+          (when (and (< arg 31) (!= 0 (& (at s 393) (<< 1 arg)))) (body (set! tag 1)))))
       (when (>= disp (>> scale 1))
         (body
           (let offset (- scale disp))
@@ -1298,9 +1210,10 @@
       (when (and (== op 0x8d) (== (& rex 8) 8)) (body (return (ct-write s reg slot n))))
       (when (or (== op 0x89) (== op 0x88))
         (body
-          (put s slot 0)
-          (when (and (== op 0x89) (== (& rex 8) 8)) (body (put s slot (at s reg))))
-          (return n)))
+          (when (or (== op 0x88) (== (& rex 8) 0))
+            (body
+              (return (ct-write s slot 0 n))))
+          (return (ct-write s slot (at s reg) n))))
       (when (and (== op 0xff) (< reg 2))
         (body
           (put s slot (u64 (ct-public tag)))
@@ -1312,7 +1225,7 @@
 
   (fn ct-memory (params (s (mut-slice u64)) (v u64)) u64
     (uses (write s))
-    (bounds (stack 352) (steps 67108864))
+    (bounds (stack 368) (steps 67108864))
 
     (body
       (let ax (at s 0))
@@ -1345,9 +1258,8 @@
               (when (== src 17) (body (put s 6 0)))
               (when (> src 17) (body (put s 6 (- src 1))))))
           (put s dst 0)
-          (put s 7 0)
-          (when (> dst 17) (body (put s 7 (- dst 1))))
-          (return 2)))
+          (when (== dst 17) (body (return (ct-write s 7 0 2))))
+          (return (ct-write s 7 (- dst 1) 2))))
       (when (and (== (& v 255) 185) (or (== tail 0xa4f3) (== tail 0xaaf3)))
         (body
           (let dst (at s 7))
@@ -1394,12 +1306,11 @@
         (body
           (let dst (at s (& mode 7)))
           (when (not (ct-address-tag dst)) (body (return 0)))
-          (when (and (>= dst 17) (< dst 384))
+          (when (!= dst 4)
             (body
               (put s dst 0)
-              (when (and (== op 0x89) (!= (& rex 8) 0))
-                (body
-                  (put s dst (at s (mod-reg mode rex)))))))
+              (let full (and (== op 0x89) (!= (& rex 8) 0)))
+              (when full (body (put s dst (at s (mod-reg mode rex)))))))
           (when (or (== op 0x89) (== op 0x88)) (body (return (+ p 2))))
           (when (and (== p 0) (and (== op 0xc7) (< mode 8))) (body (return 6)))
           (when (and (== op 0xc6) (< mode 8)) (body (return (+ p 3))))))
@@ -1440,9 +1351,8 @@
         (body
           (when (!= (& (>> v 16) 255) 192) (body (return 0)))
           (return (ct-write s 0 (u64 (and (== public-ax 1) (== (at s 16) 1))) 3))))
-      (when (or (== b 176) (or (== t 0xc0b60f) (== t 0xc0b70f)))
-        (body
-          (return (ct-write s 0 public-ax (- 3 (u64 (== b 176)))))))
+      (when (== b 176) (body (return (ct-write s 0 public-ax 2))))
+      (when (== (& t 0xfffeff) 0xc0b60f) (body (return (ct-write s 0 public-ax 3))))
       (let p (u64 (== (& v 0xf0) 0x40)))
       (let rex (* p (& v 15)))
       (let x (>> v (* 8 p)))
@@ -1504,9 +1414,10 @@
       (when (== op 137)
         (body
           (let tag (at s reg))
-          (put s rm tag)
-          (when (== (& rex 8) 0) (body (put s rm (u64 (ct-public tag)))))
-          (return n)))
+          (when (== (& rex 8) 0)
+            (body
+              (return (ct-write s rm (u64 (ct-public tag)) n))))
+          (return (ct-write s rm tag n))))
       (let shift (or (== reg 4) (or (== reg 5) (== reg 7))))
       (when (or (and (== op 255) (< reg 2)) (and (== op 193) shift))
         (body
@@ -1625,7 +1536,7 @@
 
   (fn ct-cfg (params (a (ref Machine)) (i u64)) bool
     (uses (write a))
-    (bounds (stack 568) (steps 70368744177664))
+    (bounds (stack 552) (steps 70368744177664))
 
     (body
       (let f (ref (at a.fs i)))
@@ -1690,22 +1601,24 @@
       (return true)))
 
   (meta ct-fixpoint
-    "prev holds candidate scalar facts and a public-return bit at 31. extra collects incoming intersections; peak temporarily holds the all-exits return fact. Start with no facts. An incomplete round can only suggest candidates: accept only a complete CFG replay validating every fact used. Cycles still fail in peaks. Reset CT scratch before computing stack peaks.")
+    "prev holds candidate scalar facts and a public-return bit at 31. extra collects incoming intersections; peak temporarily holds the all-exits return fact. Start with no facts. An incomplete round can only suggest candidates: accept only a complete CFG replay validating every fact used. Cycles still fail in peaks. Clear extra at the start of peaks. CT frames have no shared-counter entry, so their peak is overwritten before use and their prev is never read.")
 
   (fn ct-scan (params (a (ref Machine)) (entry u64)) bool
     (uses (write a))
-    (bounds (stack 800) (steps 360287970189639680))
+    (bounds (stack 776) (steps 360287970189639680))
 
     (body
       (let fs a.fs)
+      (let n (len fs))
+      (let external 0x8000000000000000)
       (let base a.used)
       (var rounds u64 1)
-      (when (<= (len fs) 256) (body (set! rounds 16)))
+      (when (<= n 256) (body (set! rounds 16)))
       (for pass 0 rounds
         (body
           (set! a.used base)
           (put a.pending 65535 57344)
-          (for i 0 (len fs)
+          (for i 0 n
             (body
               (let f (ref (at fs i)))
               (when (== f.policy 8)
@@ -1718,17 +1631,17 @@
               (var dest u64 entry)
               (when (< j base) (body (set! dest (field (at a.edges j) dest))))
               (let f (ref (at fs dest)))
-              (when (== f.policy 8) (body (set! f.extra 0x8000000000000000)))))
+              (when (== f.policy 8) (body (set! f.extra external)))))
 
           (var complete bool true)
-          (for i 0 (len fs)
+          (for i 0 n
             (body
-              (when (== (field (at fs i) policy) 8)
+              (when (and (== (field (at fs i) policy) 8) (not (ct-cfg a i)))
                 (body
-                  (when (not (ct-cfg a i)) (body (set! complete false)))))))
+                  (set! complete false)))))
 
           (var changed bool false)
-          (for i 0 (len fs)
+          (for i 0 n
             (body
               (let f (ref (at fs i)))
               (when (== f.policy 8)
@@ -1739,24 +1652,12 @@
                   (when (!= facts claim) (body (set! changed true)))
                   (set! f.prev facts)))))
 
-          (when complete
-            (body
-              (when (not (ct-evidence a)) (body (return false)))
-              (for i 0 (len fs)
-                (body
-                  (let f (ref (at fs i)))
-                  (when (== f.policy 8)
-                    (body
-                      (set! f.prev 0)
-                      (set! f.extra 0)
-                      (set! f.peak 0)))))
-
-              (return true)))
+          (when complete (body (return (ct-evidence a))))
           (when (not changed) (body (return false)))))
 
       (return false)))
 
-  (fn core-header (params (d (slice u8)) (stub u64) (extended bool)) bool
+  (fn core-header (params (d (slice u8)) (stub u64) (wide bool)) bool
     (uses (read d))
     (bounds (stack 216) (steps 4194304))
 
@@ -1773,9 +1674,9 @@
       (call expect r 0x5f050f000000 6)
       (call expect r 0xd139485a9148 6)
       (call expect r 0xffffffe7830f 6)
-      (when extended (body (call expect r 0xc80148ceaf0f48 7)))
+      (when wide (body (call expect r 0xc80148ceaf0f48 7)))
       (call expect r 0xc357 2)
-      (when extended
+      (when wide
         (body
           (call expect r 0x830f08483b48 6)
           (call expect r 0xffffffd4 4)
@@ -1788,7 +1689,7 @@
       (call expect r 0xe900000101be41 7)
       (return (not scan.bad))))
 
-  (fn reject (params (info (mut-slice u64)) (code u64) (index u64) (x u64) (y u64)) u64
+  (fn note (params (info (mut-slice u64)) (code u64) (index u64) (x u64) (y u64)) u64
     (uses (write info))
     (bounds (stack 32) (steps 256))
 
@@ -1800,29 +1701,29 @@
       (return code)))
 
   (meta machine-stack
-    "Drop guarded edges into counter 1 to obtain a DAG. Iterate once per available unit of that shared budget. Direct self-edges on counters 2..4 are summarized separately. Any remaining cycle is unbounded.")
+    "Drop guarded edges into counter 1 to obtain a DAG. Direct self-edges on counters 2..4 are summarized separately. Any remaining cycle is unbounded. The first pass checks every frame in topological order. Mark precisely the paths reaching a shared-counter edge (ready = 2). Only these depend on the previous pass. Compact them in order for the remaining fuel levels.")
 
   (fn peaks (params (a (ref Machine)) (info (mut-slice u64))) u64
     (uses (write a info))
-    (bounds (stack 360) (steps 72057594037927936))
+    (bounds (stack 392) (steps 72057594037927936))
 
     (body
       (let fs a.fs)
       (let order a.pending)
       (let ready a.seen)
       (let n (len fs))
-      (var rounds u64 1)
       (for i 0 n
         (invariant (<= i n))
         (body
           (put ready i 0)
-          (when (== (field (at fs i) policy) 1) (body (set! rounds 258)))))
+          (let f (ref (at fs i)))
+          (when (== f.policy 8) (body (set! f.extra 0)))))
 
-      (var placed u64 0)
-      (while (< placed n)
-        (decreases (- n placed))
+      (var active u64 0)
+      (while (< active n)
+        (decreases (- n active))
         (body
-          (let before placed)
+          (let before active)
           (for i 0 n
             (invariant (<= i n))
             (body
@@ -1840,17 +1741,20 @@
 
                   (when (not wait)
                     (body
-                      (put order placed i)
+                      (put order active i)
                       (put ready i 1)
-                      (set! placed (+ placed 1))))))))
+                      (set! active (+ active 1))))))))
 
-          (when (== before placed) (body (return (reject info 9 (- n placed) 0 0))))))
+          (when (== before active) (body (return (note info 9 (- n active) 0 0))))))
 
+      (let rounds (u64 258))
       (for pass 0 rounds
         (invariant (<= pass rounds))
         (body
-          (for i 0 n
-            (invariant (<= i n))
+          (let count active)
+          (set! active 0)
+          (for i 0 count
+            (invariant (<= i count))
             (body
               (let idx (at order i))
               (let f (ref (at fs idx)))
@@ -1861,15 +1765,23 @@
                   (let edge (ref (at a.edges j)))
                   (let g (ref (at fs edge.dest)))
                   (var cost u64 g.peak)
-                  (when (== g.policy 1) (body (set! cost g.prev)))
+                  (let shared (== g.policy 1))
+                  (when shared (body (set! cost g.prev)))
+                  (let dynamic (== (at ready edge.dest) 2))
+                  (when (or shared dynamic) (body (put ready idx 2)))
                   (let size (+ cost edge.level))
                   (when (> size high) (body (set! high size)))))
 
               (set! f.peak (+ high f.extra))
               (when (> f.peak f.bound)
                 (body
-                  (return (reject info 10 idx f.bound f.peak))))))
+                  (return (note info 10 idx f.bound f.peak))))
+              (when (== (at ready idx) 2)
+                (body
+                  (put order active idx)
+                  (set! active (+ active 1))))))
 
+          (when (== active 0) (body (return 0)))
           (for i 0 n
             (invariant (<= i n))
             (body
@@ -1888,25 +1800,21 @@
 
     (body
       (let size (len d))
-      (when (or (< size 224) (> size 4194304)) (body (return (reject info 1 size 0 0))))
-      (when (< (len work) 2424832) (body (return (reject info 1 size 0 0))))
+      (when (or (< size 224) (> size 4194304)) (body (return (note info 1 size 0 0))))
+      (when (< (len work) 2424832) (body (return (note info 1 size 0 0))))
       (let magic (fetch d (- size 8) 8))
       (when (!= magic 0x3156544544414c42)
         (body
-          (return (reject info 2 magic (- size 8) 0))))
+          (return (note info 2 magic (- size 8) 0))))
       (let n (fetch d (- size 16) 8))
-      (when (or (== n 0) (> n 4096)) (body (return (reject info 3 n size 0))))
-      (when (< size (+ 223 (* n 16))) (body (return (reject info 3 n size 0))))
+      (when (or (== n 0) (> n 4096)) (body (return (note info 3 n size 0))))
+      (when (< size (+ 223 (* n 16))) (body (return (note info 3 n size 0))))
       (let table (- (- size 16) (* n 16)))
       (let stub (- table 28))
       (var first u64 (fetch d table 4))
-      (let extended (== first 198))
-      (when (not (or extended (== first 168)))
-        (body
-          (return (reject info 4 first 0 0))))
-      (when (not (core-header d stub extended))
-        (body
-          (return (reject info 4 stub 0 0))))
+      (let wide (== first 198))
+      (when (not (or wide (== first 168))) (body (return (note info 4 first 0 0))))
+      (when (not (core-header d stub wide)) (body (return (note info 4 stub 0 0))))
       (let fs (view-as FrameInfo (window work 0 (* n 80))))
       (set! a.data d)
       (set! a.fs fs)
@@ -1918,40 +1826,35 @@
         (body
           (let row (+ table (* i 16)))
           (let row-pc (fetch d row 4))
-          (when (!= first row-pc) (body (return (reject info 5 i first row-pc))))
+          (when (!= first row-pc) (body (return (note info 5 i first row-pc))))
           (let policy (fetch d (+ row 4) 2))
           (let drop (fetch d (+ row 6) 2))
-          (when
-            (or
-              (and (not extended) (!= drop 0))
-              (or
-                (or (> drop 8200) (!= (& drop 7) 0))
-                (and (> policy 4) (!= policy 8))))
-            (body
-              (return (reject info 5 i policy drop))))
+          (let bad-policy (and (> policy 4) (!= policy 8)))
+          (let bad-drop (or (> drop (* 8200 (u64 wide))) (!= (& drop 7) 0)))
+          (when (or bad-policy bad-drop) (body (return (note info 5 i policy drop))))
           (var end u64 stub)
           (when (< (+ i 1) n) (body (set! end (fetch d (+ row 16) 4))))
           (when (or (<= end first) (> end stub))
             (body
-              (return (reject info 5 i first end))))
+              (return (note info 5 i first end))))
           (put fs i (FrameInfo first end policy drop (fetch d (+ row 8) 8) 0 0 0 0 0 0))
           (set! first end)))
 
       (put a.pending 65535 57344)
-      (let entry (find-pc fs (relpc d (+ stub 24) 4)))
-      (when (>= entry n) (body (return (reject info 6 entry 0 0))))
+      (let entry (find-pc fs (relpc d (+ stub 23) 5)))
+      (when (>= entry n) (body (return (note info 6 entry 0 0))))
       (let root (ref (at fs entry)))
-      (when (!= root.cleanup 0) (body (return (reject info 6 entry 0 0))))
-      (when (!= (& 7 root.policy) 0) (body (return (reject info 6 entry 0 0))))
+      (let guarded (!= (& 7 root.policy) 0))
+      (when (or guarded (!= root.cleanup 0)) (body (return (note info 6 entry 0 0))))
       (for i 0 n
         (invariant (<= i n))
         (body
           (let f (ref (at fs i)))
           (when (and (!= f.policy 8) (not (frame-cfg a i)))
             (body
-              (return (reject info 7 i f.start f.limit))))))
+              (return (note info 7 i f.start f.limit))))))
 
-      (when (not (ct-scan a entry)) (body (return (reject info 11 entry 0 0))))
+      (when (not (ct-scan a entry)) (body (return (note info 11 entry 0 0))))
       (return (peaks a info))))
 
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
@@ -1980,10 +1883,7 @@
       (ensures (<= result 11) (diagnosed-native-audit d work info result)))
 
     (body
-      (put info 0 0)
-      (put info 1 0)
-      (put info 2 0)
-      (put info 3 0)
+      (call note info 0 0 0 0)
       (var state Machine)
       (let a (ref state))
       (let code (audit-image d work a info))
@@ -1994,6 +1894,6 @@
           (let f (at a.fs i))
           (when (and (== f.policy 8) (not (ct-cfg a i)))
             (body
-              (return (reject info 8 i f.start f.limit))))))
+              (return (note info 8 i f.start f.limit))))))
 
       (return code))))
