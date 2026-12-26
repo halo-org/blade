@@ -5,7 +5,8 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 case $#:${1:-} in
     0:) groups='common checksums' ;;
-    1:--full) groups='core x25519 streams signatures library audits compiler targets checksums' ;;
+    1:--full) groups='core ct x25519 streams formats signatures tokens kdf library
+                     audits replay compiler parity targets checksums' ;;
     *) echo "usage: ./test.sh [--full]" >&2; exit 1 ;;
 esac
 
@@ -78,6 +79,9 @@ core() {
     check cli_errors 'CLI exit contracts' cli_exit_controls
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
+}
+
+ct() {
     check ct_verify 'native CT verification' 'ct_verified_images ct_rejected_images ct_rejected_builds'
     printf '    %s\n' "$output"
     run 'ChaCha20-Poly1305' 'rfc8439_vectors edge_lengths tamper_bits ct_trace_pairs' \
@@ -104,6 +108,9 @@ streams() {
     check noise 'Noise KK transport' 'noise_vectors noise_flips noise_truncations noise_ct_images
         noise_dst_images noise_step_controls noise_stack_controls'
     check io 'number formatting and I/O' 'io_outputs io_controls'
+}
+
+formats() {
     check checksum 'streaming checksums' \
         'checksum_vectors checksum_prefixes checksum_splits checksum_controls'
     check json 'streaming JSON' 'json_images json_step_controls json_stack_controls'
@@ -118,15 +125,21 @@ streams() {
 signatures() {
     check ed25519 'Ed25519' 'ed25519_vectors ed25519_mutations ed25519_malformed ed25519_lengths
         ed25519_ct_images ed25519_controls'
+}
+
+tokens() {
     check token 'signed capability tokens' 'token_vectors token_tampers token_signed_rejections
         token_ct_images token_controls'
 }
 
-library() {
+kdf() {
     check sha512 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
         sha512_trace_pairs sha512_ct_images sha512_controls'
     check kdf 'PBKDF2, HMAC and HKDF' 'kdf_pb_vectors kdf_mac_vectors kdf_hk_vectors kdf_max_outputs
         kdf_invalid kdf_trace_pairs kdf_ct_images kdf_controls'
+}
+
+library() {
     check examples 'verified CLI examples' example_checks
     check portable 'portable filters' 'portable_checks portable_runs portable_v8_runs'
     printf '    %s\n' "$output"
@@ -166,6 +179,9 @@ audits() {
     run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
     check cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
     check scoreboard 'scoreboard schema' scoreboard_rows
+}
+
+replay() {
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
     check tval_units 'native audit units' tval_unit_checks
@@ -189,6 +205,9 @@ compiler() {
         proof_checks boot_proof_matches backend_checks boot_cli_cases boot_backend_runs
         backend_interface_checks library_checks digest_pairs byte_comparisons
         library_checked_replays library_precondition_rejections'
+}
+
+parity() {
     run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build
     check rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
     check boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
