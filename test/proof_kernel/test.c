@@ -19,6 +19,24 @@ static void require(int ok, int line) {
 #define REJECT(g,p) do { CHECK(!VERIFY(g,p)); ++negatives; } while (0)
 #define BAD(g,...) do { const uint8_t p[] = { __VA_ARGS__ }; REJECT(g,p); } while (0)
 
+/* Restore the field after each edit so later cases see the original goal. */
+typedef struct { uint8_t *field, value; int line; } Edit;
+static void reject_edits(Fixture f, const Edit *edits, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        Edit e = edits[i];
+        uint8_t saved = *e.field;
+        *e.field = e.value;
+        require(!check_goal(f.goal, f.proof, f.size, &arena), e.line);
+        ++negatives;
+        *e.field = saved;
+    }
+}
+#define EDIT(field,v) { &(field), v, __LINE__ }
+#define BAD_FIELDS(g,p,...) do { \
+    const Edit edits[] = {__VA_ARGS__}; \
+    reject_edits((Fixture)EXAMPLE(g,p), edits, COUNT(edits)); \
+} while (0)
+
 static void check_structure(void) {
     for (size_t i = 0; i < COUNT(examples); ++i) {
         const Fixture *f = &examples[i];
@@ -47,25 +65,17 @@ static void check_structure(void) {
     BAD(reflexive, REFL,0, STEP);
     BAD(reflexive, IH);
     Goal g = reflexive;
-    g.objects = 33; REJECT(g,refl);
-    g = reflexive; g.atoms = 33; REJECT(g,refl);
-    g = reflexive; g.words = 33; REJECT(g,refl);
-    g = reflexive; g.hyps = 33; REJECT(g,refl);
-    g = reflexive; g.atom[0].op = 255; REJECT(g,refl);
-    g = reflexive; g.atom[0].a = g.atom[0].b = 1; REJECT(g,refl);
+    BAD_FIELDS(g, refl,
+        EDIT(g.objects,33), EDIT(g.atoms,33), EDIT(g.words,33), EDIT(g.hyps,33),
+        EDIT(g.atom[0].op,255));
+    g.atom[0].a = g.atom[0].b = 1; REJECT(g,refl);
     g = reflexive; g.obj[0].op = APP; REJECT(g,refl); /* recursive term */
-    uint8_t over[3*(STACK+1)];
+    uint8_t over[3*(STACK+1)] = {0}, deep[2*(STACK+1)] = {0};
     for (unsigned i = 0; i <= STACK; ++i) {
-        over[3*i] = REFL;
-        over[3*i+1] = 0;
+        over[3*i] = deep[2*i] = REFL;
         over[3*i+2] = SAVE;
     }
     REJECT(reflexive,over);
-    uint8_t deep[2*(STACK+1)];
-    for (unsigned i = 0; i <= STACK; ++i) {
-        deep[2*i] = REFL;
-        deep[2*i+1] = 0;
-    }
     REJECT(reflexive,deep);
 }
 
@@ -81,13 +91,12 @@ static void check_logic(void) {
     g = implication; g.goal = (Clause){0,0};
     BAD(g, HYP,0, HYP,1, HYP,2, RUP,3,0);
     g = implication; g.hyp[2].pos = 4; REJECT(g,rup); /* satisfied, not conflict */
-    g = predicate; g.obj[4].symbol++; REJECT(g,substitute);
-    g = predicate; g.obj[3].arg = 1; REJECT(g,substitute);
-    g = predicate; g.atom[7].a++; REJECT(g,substitute);
-    g = predicate; g.atom[6].b = 7; REJECT(g,substitute);
-    g = predicate; g.atom[2].a = 2; REJECT(g,substitute);
-    g = predicate; g.atom[1].a = 2; REJECT(g,substitute);
-    g = predicate; g.hyp[0] = (Clause){0,1}; REJECT(g,substitute);
+    g = predicate;
+    BAD_FIELDS(g, substitute,
+        EDIT(g.obj[4].symbol,g.obj[4].symbol+1), EDIT(g.obj[3].arg,1),
+        EDIT(g.atom[7].a,g.atom[7].a+1), EDIT(g.atom[6].b,7),
+        EDIT(g.atom[2].a,2), EDIT(g.atom[1].a,2));
+    g.hyp[0] = (Clause){0,1}; REJECT(g,substitute);
     g = predicate; g.hyp[0].pos |= 2; REJECT(g,substitute);
     g = predicate; g.goal.pos = 1; BAD(g,REFL,0); /* bogus equality */
     BAD(resolution, REFL,4); /* proposition is not an equality */
@@ -118,11 +127,10 @@ static void check_arithmetic(void) {
     g = invariant; g.atom[6].linear[4]++; REJECT(g,induct); /* wrong priming */
     g = invariant; g.atom[4].linear[0]++; REJECT(g,induct); /* false step */
     g = invariant; g.atom[1].linear[0]++; REJECT(g,induct); /* false base */
-    g = invariant; g.next = 255; REJECT(g,induct);
-    g = invariant; g.split = 6; REJECT(g,induct);
-    g = invariant; g.split = 1; REJECT(g,induct);
+    g = invariant;
+    BAD_FIELDS(g, induct, EDIT(g.next,255), EDIT(g.split,6), EDIT(g.split,1));
     BAD(invariant, HYP,0, HYP,1, FARKAS,2,2,1,1); /* base alone */
-    g = invariant; g.hyps = 2; g.hyp[0].pos = 64; g.hyp[1].pos = 4;
+    g.hyps = 2; g.hyp[0].pos = 64; g.hyp[1].pos = 4;
     BAD(g, HYP,1, STEP, HYP,0); /* using base in step */
     BAD(g, HYP,0, SAVE, HYP,1, STEP, LOAD,0);
 }
@@ -154,14 +162,11 @@ static void check_bitvectors(void) {
     g.goal.pos = 2;
     const uint8_t add_flag[] = {BLAST,1,0x81};
     CHECK(VERIFY(g,add_flag));
-    g = overflow; g.word[3].op = ADD; REJECT(g,carries);
-    g = overflow; g.word[1].a = 4; REJECT(g,carries);
-    g = overflow; g.word[3].a = 3; REJECT(g,carries);
-    g = overflow; g.word[2].b = 2; REJECT(g,carries);
-    g = overflow; g.word[4].op = DOUBLE; REJECT(g,carries);
-    g = overflow; g.word[0].op = 255; REJECT(g,carries);
-    g = overflow; g.atom[0].a = 0; REJECT(g,carries);
-    g = overflow; g.atom[0].a = 6; REJECT(g,carries);
+    g = overflow;
+    BAD_FIELDS(g, carries,
+        EDIT(g.word[3].op,ADD), EDIT(g.word[1].a,4), EDIT(g.word[3].a,3),
+        EDIT(g.word[2].b,2), EDIT(g.word[4].op,DOUBLE), EDIT(g.word[0].op,255),
+        EDIT(g.atom[0].a,0), EDIT(g.atom[0].a,6));
     BAD(overflow, BLAST,0,0x80); /* missing first tuple */
     BAD(overflow, BLAST,0,1); /* not closed under carry-out */
     BAD(x86, BLAST,0,0x19); /* nonexistent carry slot */
@@ -200,13 +205,14 @@ static void mutations(void) {
         Fixture f = invalid[i];
         uint8_t buf[sizeof resolve];
         CHECK(f.size <= sizeof buf);
+        memcpy(buf, f.proof, f.size);
         for (unsigned j = 0; j < f.size; ++j) {
-            memcpy(buf, f.proof, f.size);
             for (unsigned v = 0; v < 256; ++v) if (v != f.proof[j]) {
                 buf[j] = v;
                 CHECK(!check_goal(f.goal, buf, f.size, &arena));
                 ++count;
             }
+            buf[j] = f.proof[j];
         }
     }
     CHECK(count >= 9435);
@@ -250,38 +256,25 @@ static void truth_tables(void) {
     printf("truth_table_checks=12288 res_accepted=128 rup_accepted=%u\n", accepted[2]);
 }
 
-
 static void check_induction(void) {
     Goal g = assoc;
-    g.formal=0; REJECT(g,associativity);
-    g=assoc; g.formal=255; REJECT(g,associativity);
-    g=assoc; g.formal=2; REJECT(g,associativity);
-    g=assoc; g.zero=0; REJECT(g,associativity);
-    g=assoc; g.zero=255; REJECT(g,associativity);
-    g=assoc; g.successor=3; REJECT(g,associativity);
-    g=assoc; g.successor=255; REJECT(g,associativity);
-    g=assoc; g.obj[4].arg=1; REJECT(g,associativity);
-    g=assoc; g.hyps=1; REJECT(g,associativity);
-    g=assoc; g.split=1; REJECT(g,associativity);
-    g=assoc; g.next=1; REJECT(g,associativity);
-    g=assoc; g.base=2; REJECT(g,associativity);
-    g=assoc; g.base=15; REJECT(g,associativity);
-    g=assoc; g.obj[9].symbol=2; REJECT(g,associativity);
-    g=assoc; g.obj[11].symbol=5; REJECT(g,associativity);
-    g=assoc; g.obj[12].arg=3; REJECT(g,associativity);
-    g=assoc; g.obj[13].arg=4; REJECT(g,associativity);
-    g=assoc; g.obj[16].symbol=0; REJECT(g,associativity);
-    g=assoc; g.obj[18].arg=7; REJECT(g,associativity);
-    g=assoc; g.obj[1].op=LIST; REJECT(g,associativity);
-    g=assoc; g.obj[0].op=ZERO; REJECT(g,associativity);
-    g=append; g.obj[13].op=LIST; REJECT(g,length_append);
-    g=append; g.obj[14].arg=1; REJECT(g,length_append);
-    g=append; g.obj[14].symbol=14; REJECT(g,length_append);
-    g=append; g.obj[19].arg=0; REJECT(g,length_append);
-    g=append; g.obj[20].arg=19; g.obj[19].symbol=14; REJECT(g,length_append);
-    g=append; g.obj[21].arg=7; REJECT(g,length_append);
-    g=append; g.obj[22].arg=7; REJECT(g,length_append);
-    g=append; g.obj[25].arg=7; REJECT(g,length_append);
+    BAD_FIELDS(g, associativity,
+        EDIT(g.formal,0), EDIT(g.formal,255), EDIT(g.formal,2),
+        EDIT(g.zero,0), EDIT(g.zero,255), EDIT(g.successor,3), EDIT(g.successor,255),
+        EDIT(g.obj[4].arg,1), EDIT(g.hyps,1), EDIT(g.split,1), EDIT(g.next,1),
+        EDIT(g.base,2), EDIT(g.base,15),
+        EDIT(g.obj[9].symbol,2), EDIT(g.obj[11].symbol,5),
+        EDIT(g.obj[12].arg,3), EDIT(g.obj[13].arg,4),
+        EDIT(g.obj[16].symbol,0), EDIT(g.obj[18].arg,7),
+        EDIT(g.obj[1].op,LIST), EDIT(g.obj[0].op,ZERO));
+    g = append;
+    BAD_FIELDS(g, length_append,
+        EDIT(g.obj[13].op,LIST), EDIT(g.obj[14].arg,1),
+        EDIT(g.obj[14].symbol,14), EDIT(g.obj[19].arg,0));
+    g.obj[20].arg = 19; g.obj[19].symbol = 14; REJECT(g,length_append);
+    g = append;
+    BAD_FIELDS(g, length_append,
+        EDIT(g.obj[21].arg,7), EDIT(g.obj[22].arg,7), EDIT(g.obj[25].arg,7));
     BAD(symmetry,HYP,0,INST,0,0,1); // assumptions cannot be generalized
     BAD(reflexive,REFL,0,INST,0,255,0);
     BAD(reflexive,REFL,0,INST,0,0,255);
@@ -296,6 +289,8 @@ static void check_induction(void) {
 }
 
 #define FALSE_TRACE(v,p) do { CHECK(!refute(&(v),p,COUNT(p),&replay)); ++negatives; } while (0)
+#define BAD_TRACE(v,name,edit) do { v = name##_vc; v.edit; FALSE_TRACE(v,name##_p); } while (0)
+
 static size_t check_trace(Trace f) {
     memset(&replay,0xff,sizeof replay);
     size_t steps=refute(f.vc,f.data,f.n,&replay);
@@ -319,22 +314,22 @@ static size_t check_trace(Trace f) {
 static void check_traces(void) {
     size_t goal_prefixes=prefixes;
     for (size_t i=0; i<COUNT(traces); ++i) check_trace(traces[i]);
-    Circuit g=slice_vc;
-    g.gate[4].k=0; FALSE_TRACE(g,slice_p);
-    g=slice_vc; g.gate[4].x=1; FALSE_TRACE(g,slice_p);
-    g=slice_vc; g.gate[4].op=4; FALSE_TRACE(g,slice_p);
-    g=paths_vc; g.term[6].f++; FALSE_TRACE(g,paths_p);
-    g=paths_vc; g.term[6].y--; FALSE_TRACE(g,paths_p);
-    g=paths_vc; g.term[6].x=6; FALSE_TRACE(g,paths_p);
-    g=frame_vc; g.term[6].guard=0; FALSE_TRACE(g,frame_p);
-    g=frame_vc; g.term[6].guard=-2; FALSE_TRACE(g,frame_p);
-    g=frame_vc; g.term[6].y=3; FALSE_TRACE(g,frame_p);
-    g=copy_vc; g.term[7].x=6; FALSE_TRACE(g,copy_p);
-    g=copy_vc; g.term[8].guard=INT32_MIN; FALSE_TRACE(g,copy_p);
-    g=copy_vc; g.gate[1].op=4; FALSE_TRACE(g,copy_p);
-    g=copy_vc; g.n=BVARS+1; FALSE_TRACE(g,copy_p);
-    g=copy_vc; g.nt=TERMS+1; FALSE_TRACE(g,copy_p);
-    g=copy_vc; g.nh=-1; FALSE_TRACE(g,copy_p);
+    Circuit g;
+    BAD_TRACE(g, slice, gate[4].k = 0);
+    BAD_TRACE(g, slice, gate[4].x = 1);
+    BAD_TRACE(g, slice, gate[4].op = 4);
+    BAD_TRACE(g, paths, term[6].f++);
+    BAD_TRACE(g, paths, term[6].y--);
+    BAD_TRACE(g, paths, term[6].x = 6);
+    BAD_TRACE(g, frame, term[6].guard = 0);
+    BAD_TRACE(g, frame, term[6].guard = -2);
+    BAD_TRACE(g, frame, term[6].y = 3);
+    BAD_TRACE(g, copy, term[7].x = 6);
+    BAD_TRACE(g, copy, term[8].guard = INT32_MIN);
+    BAD_TRACE(g, copy, gate[1].op = 4);
+    BAD_TRACE(g, copy, n = BVARS+1);
+    BAD_TRACE(g, copy, nt = TERMS+1);
+    BAD_TRACE(g, copy, nh = -1);
     printf("trace_fixtures=%zu trace_prefixes_rejected=%zu\n",COUNT(traces),prefixes-goal_prefixes);
 }
 
