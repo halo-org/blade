@@ -45,13 +45,13 @@ for tier in --mode=dev build --mode=release; do
         grep -Fxq "steps budget: $fn" "$d/err"
         steps_count=$((steps_count+1))
     done
-    # Stacks bound the maximum across all three code generators. Check
-    # one exact peak for each: the nonce helper and the larger tuned receiver.
+    # The frame ABI reaches the declared peak in prepare.
     fn=prepare
-    if [ "$tier" = --mode=release ]; then fn=noise-accept; fi
     lower_bound "$fn" stack <"$lib" >"$d/short.blade"
     status=0
-    if [ "$tier" = build ]; then
+    if [ "$tier" = --mode=release ]; then
+        reject_release "$cc" "$d/bad" --nonfunc "$@" "$d/short.blade" "$entry" 2>"$d/err"
+    elif [ "$tier" = build ]; then
         "$cc" build --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/bad" 2>"$d/err" || status=$?
         [ ! -e "$d/bad" ]
     else
@@ -59,7 +59,9 @@ for tier in --mode=dev build --mode=release; do
         [ -s "$d/candidate" ]
         "$cc" verify "$d/candidate" 2>"$d/err" || status=$?
     fi
-    [ "$status" = 8 ] || { echo "expected stack rejection: $fn" >&2; exit 1; }
+    if [ "$tier" != --mode=release ] && [ "$status" != 8 ]; then
+        echo "expected stack rejection: $fn" >&2; exit 1
+    fi
     grep -Fq 'CFG peak requires' "$d/err"
     stack_count=$((stack_count+1))
 done

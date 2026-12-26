@@ -1,6 +1,6 @@
 #!/bin/sh
 # No host parser or generator. Run the same event, split and retry checks
-# in both raw modes and in an audited Release build.
+# in Dev and both audited Release modes.
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/json.blade
 runner=test/blade/std_json.blade
@@ -34,7 +34,10 @@ for mode in --mode=dev --mode=release build; do
         grep -Fxq "steps budget: $fn" "$d/err"
         steps=$((steps+1))
         lower_bound "$fn" stack <"$lib" >"$d/reduced"
-        if [ "$mode" = build ]; then
+        if [ "$mode" = --mode=release ]; then
+            reject_release "$cc" "$d/rejected" --nonfunc "$@" "$d/reduced" "$runner" 2>"$d/err"
+            grep -Fq 'CFG peak requires' "$d/err"
+        elif [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$@" "$d/reduced" "$runner" -o "$d/rejected"
         else
             "$cc" "$mode" --nonfunc "$@" "$d/reduced" "$runner" -o "$d/$mode.$fn"

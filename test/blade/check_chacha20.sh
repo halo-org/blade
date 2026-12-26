@@ -33,24 +33,34 @@ done
 "$bin/blade1" audit "$lib" "$test" >"$d/dev.audit"
 cmp "$d/dev.audit" "$d/rel.audit"
 
-# Only CT callers can establish public arguments across a native call.
-# The RFC runner makes calls from ordinary test code. The closed entry
-# calls all six APIs with public positions and initial counters.
+# Literal positions and counters enter through CT wrappers. Exercise an
+# ordinary caller separately: the same constants are not public there.
 verify() {
     verify_both "$1" "$2"
     printf 'chacha20_%s_verify_exit=%d\n' "$3" "$1"
 }
 
 if [ "$trace_only" -eq 0 ]; then
+    while IFS= read -r line; do
+        case $line in
+            *'(call vector-round state)'*) line='      (call quarter-round state 0 1 2 3)' ;;
+        esac
+        printf '%s\n' "$line"
+    done <"$test" >"$d/mixed.blade"
+    fresh_build "$d/mixed" "$bin/blade1" --mode=dev --nonfunc "$lib" "$d/mixed.blade"
+    "$d/mixed"
+    verify 8 "$d/mixed" mixed_rfc
+    reject_release "$bin/blade_rel" "$d/rejected" --nonfunc "$lib" "$d/mixed.blade"
     for mode in dev release; do
         rm -f "$d/proof"
         case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
-        "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
+        case $mode in dev) flag=--mode=dev ;; release) flag=build ;; esac
+        "$cc" "$flag" --nonfunc "$lib" "$test" -o "$d/$mode"
         "$d/$mode"
-        verify 8 "$d/$mode" "${mode}_rfc"
+        verify 0 "$d/$mode" "${mode}_rfc"
         printf '%s rfc8439_vectors=6 edge_lengths=130 tamper_bits=1136\n' "$mode"
 
-        "$cc" --mode="$mode" --nonfunc "$lib" "$entry" -o "$d/proof"
+        "$cc" "$flag" --nonfunc "$lib" "$entry" -o "$d/proof"
         verify 0 "$d/proof" "$mode"
         "$d/proof"
         printf '%s chacha20_ct_verifiers=2\n' "$mode"

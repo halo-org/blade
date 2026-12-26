@@ -128,8 +128,20 @@ for mode in dev release; do
             src/std/noise.blade)
                 set -- "$@" src/std/ct.blade src/std/x25519.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.blade src/std/chacha20.blade ;;
         esac
-        fresh_build "$tmp/strict" "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade"
-        emit control "$@" "$fixtures/$entry.blade"
+        # An empty caller cannot establish public counters. Keep the
+        # negative control and compile the same library with its closed
+        # CT entry for the strict/ordinary byte comparison.
+        runner=$fixtures/$entry.blade
+        case $module in
+            src/std/aead_stream.blade|src/std/chacha20.blade|src/std/kdf.blade|src/std/noise.blade)
+                if [ "$mode" = release ]; then
+                    reject_release "$compiler" "$tmp/empty" --nonfunc "$@" "$runner"
+                    reject_release "$compiler" "$tmp/empty" "$@" "$runner"
+                fi
+                runner=test/blade/ct_verify_${module##*/} ;;
+        esac
+        fresh_build "$tmp/strict" "$compiler" --nonfunc "--mode=$mode" "$@" "$runner"
+        emit control "$@" "$runner"
         cmp "$tmp/strict" "$tmp/control"
         modules=$((modules+1))
         checks=$((checks+1))
@@ -144,6 +156,11 @@ for mode in dev release; do
             set -- "$@" "$module"
         fi
     done
+    if [ "$mode" = release ]; then
+        reject_release "$compiler" "$tmp/all" --nonfunc "$@" "$fixtures/frontend.blade"
+        reject_release "$compiler" "$tmp/all" "$@" "$fixtures/frontend.blade"
+        set -- src/arena.blade src/lex.blade src/parse.blade
+    fi
     emit frontend --nonfunc "$@" "$fixtures/frontend.blade"
     "$tmp/frontend"
     emit control "$@" "$fixtures/frontend.blade"

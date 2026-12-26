@@ -43,9 +43,13 @@ for mode in --mode=dev --mode=release build; do
     "$d/ct"
     if [ "$mode" = build ]; then continue; fi
 
-    "$compiler" "$mode" --nonfunc "$@" "$lib" "$d/leak.blade" -o "$d/leak"
-    [ -s "$d/leak" ]
-    verify_both 8 "$d/leak"
+    if [ "$mode" = --mode=release ]; then
+        reject_release "$compiler" "$d/leak" --nonfunc "$@" "$lib" "$d/leak.blade"
+    else
+        "$compiler" "$mode" --nonfunc "$@" "$lib" "$d/leak.blade" -o "$d/leak"
+        [ -s "$d/leak" ]
+        verify_both 8 "$d/leak"
+    fi
     status=0
     "$compiler" "$mode" --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/rejected" 2>"$d/error" || status=$?
     [ "$status" -eq 53 ] && [ ! -e "$d/rejected" ] && grep -Fxq 'steps budget: ed25519-sign' "$d/error" || {

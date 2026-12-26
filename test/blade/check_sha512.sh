@@ -63,12 +63,20 @@ for mode in dev release; do
     "$d/ct"
     printf 'x' >>"$d/ct"
     verify_both 8 "$d/ct"
-    "$compiler" "--mode=$mode" --nonfunc "$lib" "$d/secret.blade" -o "$d/secret"
-    "$d/secret"
-    verify_both 8 "$d/secret"
-    "$compiler" "--mode=$mode" --nonfunc "$d/stack.blade" "$entry" -o "$d/stack"
-    [ -s "$d/stack" ]
-    verify_both 8 "$d/stack" 2>"$d/error"
+    if [ "$mode" = release ]; then
+        reject_release "$compiler" "$d/secret" --nonfunc "$lib" "$d/secret.blade"
+    else
+        "$compiler" "--mode=$mode" --nonfunc "$lib" "$d/secret.blade" -o "$d/secret"
+        "$d/secret"
+        verify_both 8 "$d/secret"
+    fi
+    if [ "$mode" = release ]; then
+        reject_release "$compiler" "$d/stack" --nonfunc "$d/stack.blade" "$entry" 2>"$d/error"
+    else
+        "$compiler" "--mode=$mode" --nonfunc "$d/stack.blade" "$entry" -o "$d/stack"
+        [ -s "$d/stack" ]
+        verify_both 8 "$d/stack" 2>"$d/error"
+    fi
     grep -Fq 'CFG peak requires' "$d/error"
     status=0
     "$compiler" "--mode=$mode" --nonfunc "$d/steps.blade" "$entry" \

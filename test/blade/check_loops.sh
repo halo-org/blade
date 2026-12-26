@@ -87,71 +87,31 @@ for tool do
     mutant "$guard" "(when (> (len y) 0) (body $guard))" 6 "$lower"
 done
 
-# Convert octal opcode bytes with the shell builtin. No pattern contains
-# a NUL or newline, so the whole pattern fits in one grep argument.
-contains() {
-    grep -aqF "$(printf '%b' "$1")" "$d/$2"
+# Check the actual frame discipline instead of pinning byte fragments
+# of retired hardware-specific implementations. Keep every runtime trap.
+frame() {
+    image=$1; shift
+    "$cc" "$mode" "$@" -o "$d/$image"
+    "$cc" verify "$d/$image"
     checks=$((checks+1))
 }
-for mode in dev release; do
-    "$cc" --mode="$mode" test/blade/scan_ops.blade -o "$d/scans"
+for mode in --mode=dev build; do
+    frame scans test/blade/scan_ops.blade
     "$d/scans"
     checks=$((checks+1))
-    if [ "$mode" = release ]; then
-        contains '\0017\0266\0074\0010\0200\0277' scans
-        contains '\0110\0301\0341\0004' scans
-        contains '\0146\0146\0146\0017\0037\0204' scans
-    fi
     for args in 'short' 'short run' 'short active scan'; do
         status=0
         "$d/scans" $args || status=$?
         [ "$status" -eq 255 ] || { echo "$mode: missing scan trap: $args" >&2; exit 1; }
         controls=$((controls+1))
     done
-    "$cc" --mode="$mode" test/blade/recursive_homes.blade -o "$d/recur"
+    frame recur test/blade/recursive_homes.blade
     "$d/recur"
     checks=$((checks+1))
-    if [ "$mode" = release ]; then
-        # The wrapper restores its three argument registers before the body.
-        contains '\0101\0135\0101\0134\0133\0311\0303\0125' recur
-    fi
-    "$cc" --mode="$mode" test/blade/leaf_ops.blade -o "$d/leaf"
+    frame leaf test/blade/leaf_ops.blade
     "$d/leaf"
-    "$cc" --mode="$mode" bench/blade/lib/bits32.blade bench/blade/lib/load8.blade \
-        bench/blade/lib/splat8.blade \
-        test/blade/loop_check.blade -o "$d/test"
-    if [ "$mode" = release ]; then
-        contains '\0110\0215\0004\0200' leaf
-        contains '\0100\0204\0306' leaf
-        # Guarded quotient goes straight from SAR to LEA, without a sign fixup.
-        contains '\0110\0301\0370\0040\0110\0215\0004\0100' leaf
-        # Reconstruct the remainder from a checked half index in RCX.
-        contains '\0110\0215\0024\0011\0110\0051\0320' test
-        # SAR/JNS/ADC and its branchless CDQ counterpart in public-stride.
-        contains '\0110\0321\0371\0171\0004\0110\0203\0321' test
-        contains '\0231\0051\0320\0321\0370\0110\0143\0310' test
-        contains '\0304\0301\0100\0130\0377' test
-        contains '\0017\0115\0302' leaf
-        contains '\0200\0074\0016' test
-        contains '\0017\0120\0323' test
-        contains '\0304\0342\0165' test
-        contains '\0305\0374\0130\0304' test
-        contains '\0110\0270\0377\0132\0063\0204\0007' test
-        contains '\0110\0017\0243\0376' test
-        contains '\0017\0224\0300\0010\0302' test
-        contains '\0205\0322\0110\0017\0105\0301' test
-        contains '\0017\0266\0201' test
-        contains '\0201\0377\0162\0165\0156' test
-        contains '\0100\0017\0224\0307\0215\0114\0071\0002' test
-        contains '\0200\0074\0010\0056' test
-        contains '\0153\0311\0171' test
-        contains '\0017\0266\0074\0010\0201\0357\0101' test
-        contains '\0200\0074\0010\0170\0017\0205' test
-        # Word stores guard the descriptor at offsets 16 + width - 1.
-        contains '\0110\0203\0376\0021\0017\0202' test
-        contains '\0110\0203\0376\0023\0017\0202' test
-        contains '\0110\0203\0376\0027\0017\0202' test
-    fi
+    frame test bench/blade/lib/bits32.blade bench/blade/lib/load8.blade \
+        bench/blade/lib/splat8.blade test/blade/loop_check.blade
     "$d/test"
     checks=$((checks+2))
     for args in 'short' 'short float' 'bad search count' 'shadow loop index locally' \

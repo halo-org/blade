@@ -156,8 +156,12 @@ for fn in add inner middle drive main; do
     lower_bound "$fn" stack <"$d/abort.blade" >"$d/stack"
     for tier in --mode=dev --mode=release; do
         reject 53 "steps budget: $fn" "$tier" --nonfunc "$d/steps" -o "$d/rejected"
-        "$cc" "$tier" --nonfunc "$d/stack" -o "$d/short"
-        verify_both 8 "$d/short" 2>"$d/log"
+        if [ "$tier" = --mode=dev ]; then
+            fresh_build "$d/short" "$cc" "$tier" --nonfunc "$d/stack"
+            verify_both 8 "$d/short" 2>"$d/log"
+        else
+            reject_release "$cc" "$d/short" --nonfunc "$d/stack" 2>"$d/log"
+        fi
     done
     reject 8 'declared stack bound exceeded' build --nonfunc "$d/stack" -o "$d/rejected"
 done
@@ -335,8 +339,12 @@ for fn in run main; do
     lower_bound "$fn" stack <"$charge" >"$d/stack"
     for tier in --mode=dev --mode=release; do
         reject 53 "steps budget: $fn" "$tier" --nonfunc "$d/steps" -o "$d/rejected"
-        "$cc" "$tier" --nonfunc "$d/stack" -o "$d/short"
-        verify_both 8 "$d/short" 2>"$d/log"
+        if [ "$tier" = --mode=dev ]; then
+            fresh_build "$d/short" "$cc" "$tier" --nonfunc "$d/stack"
+            verify_both 8 "$d/short" 2>"$d/log"
+        else
+            reject_release "$cc" "$d/short" --nonfunc "$d/stack" 2>"$d/log"
+        fi
         check grep -Fq 'declared stack bound exceeded' "$d/log"
     done
     reject 8 'declared stack bound exceeded' build --nonfunc "$d/stack" -o "$d/rejected"

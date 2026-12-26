@@ -80,7 +80,7 @@ BLADE
 module() {
     cat >"$1" <<BLADE
 (module $2 (export $3) (import $4)
-  (fn $3 (params) u64 (uses) (bounds (stack 256) (heap 0) (steps 256))
+  (fn $3 (params) u64 (uses) (bounds (stack ${6:-256}) (heap 0) (steps 256))
     (body (return $5))))
 BLADE
 }
@@ -279,7 +279,7 @@ while [ "$i" -lt 48 ]; do
     set -- "$@" "$file"
     name=g$i
     if [ "$i" -eq 47 ]; then name=main; fi
-    module "$file" M$i "$name" "M$((i-1))" "(+ (g$((i-1))) (+ 1 0))"
+    module "$file" M$i "$name" "M$((i-1))" "(+ (g$((i-1))) (+ 1 0))" 776
     i=$((i+1))
 done
 # Multiple statements keep an implementation detail out of caller VCs.

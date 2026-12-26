@@ -261,8 +261,13 @@ for mode in dev release; do
   (instance test decide u32 less)
   (fn less $args bool $ct $leaf (body (return (< x y)))) $entry)
 EOF
-    fresh_build "$d/ct" "$cc" "--mode=$mode" --nonfunc "$d/bad"
-    reject 8 "$cc" verify "$d/ct"
+    if [ "$mode" = release ]; then
+        reject_release "$cc" "$d/ct" --nonfunc "$d/bad"
+        rejected=$((rejected+1))
+    else
+        fresh_build "$d/ct" "$cc" "--mode=$mode" --nonfunc "$d/bad"
+        reject 8 "$cc" verify "$d/ct"
+    fi
     for branch in no yes; do
         case $branch in
             no) expr='(return (< x y))' ;;
@@ -270,6 +275,11 @@ EOF
         esac
         printf '(module Ct (export main) (import) %s (fn less %s bool %s %s (body %s)) %s)\n' \
             "$ctfn" "$args" "$ct" "$leaf" "$expr" "$entry" >"$d/bad"
+        if [ "$branch" = yes ] && [ "$mode" = release ]; then
+            reject_release "$cc" "$d/ct" --nonfunc "$d/bad"
+            rejected=$((rejected+1))
+            continue
+        fi
         fresh_build "$d/ct" "$cc" "--mode=$mode" --nonfunc "$d/bad"
         if [ "$branch" = no ]; then "$cc" verify "$d/ct"; else reject 8 "$cc" verify "$d/ct"; fi
     done

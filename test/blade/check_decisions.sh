@@ -128,12 +128,9 @@ for stmt in '(cond (on (== x 1) (body (return 1))) (body (return 0)))' \
   (fn leak (params (x Flag)) u64 (meta ct true) (bounds (stack 256) (steps 256)) (body $stmt))
   (fn main (params) u64 (bounds (stack 256) (steps 256)) (body (return 0))))
 EOF
-    for mode in dev release; do
-        rm -f "$d/leak"
-        "$blade" "--mode=$mode" "$d/bad" -o "$d/leak"
-        [ -s "$d/leak" ]
-        status 8 "$blade" verify "$d/leak"; controls=$((controls+1))
-    done
-    status 8 "$blade" build "$d/bad" -o "$d/denied"; [ ! -e "$d/denied" ]; controls=$((controls+1))
+    fresh_build "$d/leak" "$blade" --mode=dev "$d/bad"
+    verify_both 8 "$d/leak"
+    reject_release "$blade" "$d/denied" "$d/bad"
+    controls=$((controls+4))
 done
 printf 'decision_checks=%d decision_controls=%d\n' "$checks" "$controls"

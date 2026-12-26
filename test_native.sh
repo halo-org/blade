@@ -20,6 +20,33 @@ for module in linux ct sha256 slab ring sort; do
     "$d/lower" < "src/std/$module.blade" > "$d/$module.blade"
 done
 
+# Keep the historical all-lowered program as an explicit gap. Its
+# ordinary arithmetic helpers cannot be called from a CT function.
+bin=$boot
+fresh_build "$d/legacy" "$boot/blade1" --mode=dev "$d"/*.blade \
+    test/blade/ops.blade test/blade/support.blade test/blade/std.blade
+verify_both 8 "$d/legacy"
+reject_release "$boot/blade_rel" "$d/denied" "$d"/*.blade \
+    test/blade/ops.blade test/blade/support.blade test/blade/std.blade
+legacy=$("$d/legacy" "$d/legacy.roundtrip")
+
+# Use the real CT modules in the positive image. Replacing SysResult
+# with a struct increases the decode frame and each caller by 24 bytes.
+"$boot/blade_rel" fmt "$d/linux.blade" >"$d/source"
+changed=0
+while IFS= read -r line; do
+    case $line in
+        '    (bounds (stack 24)'*) ;;
+        '    (bounds (stack '*)
+            tail=${line#*'(stack '}
+            bound=${tail%%')'*}
+            line="${line%"$tail"}$((bound+24))${tail#"$bound"}"
+            changed=$((changed+1)) ;;
+    esac
+    printf '%s\n' "$line"
+done <"$d/source" >"$d/linux.blade"
+[ "$changed" = 7 ]
+
 expect() { expect_status "$@"; controls=$((controls+1)); }
 
 program() {
@@ -34,15 +61,20 @@ reject() {
 }
 
 printf Blade > "$d/expected"
+cmp "$d/expected" "$d/legacy.roundtrip"
 controls=0
 total=0
 for mode in dev release; do
     case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
-    fresh_build "$d/std" "$compiler" --mode="$mode" "$d"/*.blade test/blade/ops.blade \
+    case $mode in dev) flag=--mode=dev ;; release) flag=build ;; esac
+    fresh_build "$d/std" "$compiler" "$flag" "$d/linux.blade" "$d/slab.blade" "$d/sort.blade" "$d/ring.blade" \
+        src/std/ct.blade src/std/sha256.blade test/blade/ops.blade \
         test/blade/support.blade test/blade/std.blade
     std=$("$d/std" "$d/$mode.roundtrip")
+    [ "$std" = "$legacy" ]
+    verify_both 0 "$d/std"
     cmp "$d/expected" "$d/$mode.roundtrip"
-    fresh_build "$d/pipeline" "$compiler" --mode="$mode" src/lex.blade src/parse.blade src/fmt.blade \
+    fresh_build "$d/pipeline" "$compiler" "$flag" src/lex.blade src/parse.blade src/fmt.blade \
         src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade \
         src/solver.blade src/opt.blade src/x64.blade src/elf64.blade src/tval.blade \
         test/blade/support.blade test/blade/compiler.blade
@@ -57,7 +89,7 @@ for mode in dev release; do
     reject 6 '(/ 3 0)'
     reject 6 '(+ 18446744073709551615 1)'
     program Linux '(syscall1 257 0)'
-    expect 46 "$compiler" --mode="$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
+    expect 46 "$compiler" "$flag" "$d/input" -o "$d/rejected" 2>"$d/error"
     no_output "$d/rejected"
     program Good '(+ 3 6)'
     "$compiler" "$mode" "$d/input" "$d/$mode" "$d/$mode.btv"

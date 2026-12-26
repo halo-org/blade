@@ -218,6 +218,12 @@ for tier in --mode=dev --mode=release; do
     $cap (body (var b R) (set! b.value x) $body))
   (instance read-word read-box Word) $entry)
 END
+        if [ "$tier" = --mode=release ]; then
+            case $body in
+                '(return '*) ;;
+                *) reject_release "$cc" "$d/ct" --nonfunc "$d/bad"; checks=$((checks+1)); continue ;;
+            esac
+        fi
         fresh_build "$d/ct" "$cc" "$tier" --nonfunc "$d/bad"
         case $body in
             '(return '*) "$cc" verify "$d/ct" ;;

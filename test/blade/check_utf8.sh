@@ -36,9 +36,15 @@ for mode in dev release; do
         reject 53 "$cc" --mode="$mode" --nonfunc "$d/reduced.blade" "$test" -o "$d/rejected"
         grep -Fxq "steps budget: $fn" "$d/err"
         lower_bound "$fn" stack <"$lib" >"$d/reduced.blade"
-        "$cc" --mode="$mode" --nonfunc "$d/reduced.blade" "$test" -o "$d/$mode.$fn"
-        [ -s "$d/$mode.$fn" ]
-        reject 8 "$cc" verify "$d/$mode.$fn"
+        if [ "$mode" = release ]; then
+            reject_release "$cc" "$d/rejected" --nonfunc "$d/reduced.blade" "$test" 2>"$d/err"
+            grep -Fq 'CFG peak requires' "$d/err"
+            controls=$((controls+1))
+        else
+            "$cc" --mode="$mode" --nonfunc "$d/reduced.blade" "$test" -o "$d/$mode.$fn"
+            [ -s "$d/$mode.$fn" ]
+            reject 8 "$cc" verify "$d/$mode.$fn"
+        fi
     done
 done
 # Count the common assertions once. Each wire vector checks all three APIs.

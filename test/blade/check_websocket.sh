@@ -38,7 +38,11 @@ for mode in --mode=dev --mode=release build; do
         reject 53 "$cc" "$mode" --nonfunc "$utf8" "$d/less.blade" "$suite" -o "$d/rejected"
         grep -Fxq "steps budget: $fn" "$d/error"
         lower_bound "$fn" stack <"$lib" >"$d/less.blade"
-        if [ "$mode" = build ]; then
+        if [ "$mode" = --mode=release ]; then
+            reject_release "$cc" "$d/rejected" --nonfunc "$utf8" "$d/less.blade" "$suite" 2>"$d/error"
+            grep -Fq 'CFG peak requires' "$d/error"
+            controls=$((controls+1))
+        elif [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$utf8" "$d/less.blade" "$suite" -o "$d/rejected"
         else
             "$cc" "$mode" --nonfunc "$utf8" "$d/less.blade" "$suite" -o "$d/$mode.$fn"

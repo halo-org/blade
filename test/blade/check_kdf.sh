@@ -60,6 +60,10 @@ for mode in --mode=dev --mode=release build; do
     case $mode in --mode=dev|build) verify_both 0 "$d/vectors" ;; esac
     if [ "$mode" = build ]; then continue; fi
     for name in public secret-count secret-byte; do
+        if [ "$mode" = --mode=release ] && [ "$name" != public ]; then
+            reject_release "$compiler" "$d/$name" --nonfunc --invariants "$@" "$lib" "$d/$name.blade"
+            continue
+        fi
         "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$d/$name.blade" -o "$d/$name"
         [ -s "$d/$name" ]
         if [ "$name" = public ]; then verify_both 0 "$d/public"; "$d/public"

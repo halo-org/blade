@@ -146,10 +146,13 @@ probe() {
 BLADE
 }
 reject_build() {
-    compile "$tmp/candidate" "$mode" "$tmp/input"
-    expect 8 "$compiler" verify "$tmp/candidate"
-    expect 8 "$compiler" build "$tmp/input" -o "$tmp/bad"
-    no_output "$tmp/bad"
+    if [ "$mode" = --mode=dev ]; then
+        compile "$tmp/candidate" "$mode" "$tmp/input"
+        audit_pair 8 "$tmp/candidate"
+    else
+        reject_release "$compiler" "$tmp/bad" "$tmp/input"
+        checks=$((checks+2))
+    fi
 }
 for mode in --mode=dev --mode=release; do
     probe '(meta ct true)' '(return (^ s 7))' 2048
@@ -279,7 +282,9 @@ expect 0 "$compiler" verify "$tmp/plain"
 expect 34 "$tmp/plain" 2>"$tmp/log"
 test ! -s "$tmp/log"
 probe '(meta ct true)' '(return (/ 100 s))' 2048
-compile "$tmp/raw" --mode=release --cache "$tmp/input" 2>"$tmp/log"
+compile "$tmp/raw" --mode=dev --cache "$tmp/input" 2>"$tmp/log"
+audit_pair 8 "$tmp/raw"
+reject_release "$compiler" "$tmp/bad" --cache "$tmp/input" 2>"$tmp/log"
 expect 8 "$compiler" build --cache "$tmp/input" -o "$tmp/plain" 2>"$tmp/log"
 expect 34 "$tmp/plain"
 printf 'native_audit_checks=%s\n' "$checks"

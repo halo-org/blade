@@ -8,6 +8,7 @@ if [ "${1:-}" = --built ]; then shift; else ./bootstrap.sh build; fi
 if [ "${1:-}" = --require-ct ]; then require_ct=1; shift; fi
 if [ "$#" -gt 0 ]; then printf 'usage: %s [--built] [--require-ct]\n' "$0" >&2; exit 1; fi
 check_workspace build/std.XXXXXXXX
+bin=build
 
 repeat() {
     left=$1 repeated=
@@ -179,7 +180,14 @@ control() (
   (fn main (params) u64 (uses) (bounds (stack 2048) (heap 0) (steps 1024))
     (body (var r (array u64 66)) (call ring_init r) (return $expr))))" >"$d/control.blade"
     set -- build/blade_rel --mode=release src/std/ring.blade "$d/control.blade"
-    if [ "$stage" = run ]; then
+    if [ "$stage" = invalid ]; then
+        # The invalid immediate remains a runtime trap in Dev. The
+        # Release CFG audit must refuse the image before publication.
+        fresh_build "$d/control" build/blade1 --mode=dev src/std/ring.blade "$d/control.blade"
+        expect_status "$expected" "$d/control"
+        verify_both 8 "$d/control"
+        reject_release build/blade_rel "$d/control" src/std/ring.blade "$d/control.blade"
+    elif [ "$stage" = run ]; then
         fresh_build "$d/control" "$@"
         expect_status "$expected" "$d/control"
     else
@@ -196,7 +204,7 @@ control compile 36 '(payload (pop r) Empty)'
 control compile 34 '(Value)'
 control run 255 '(payload (pop r) Value)'
 control run 255 '(be32 "abcd" 1)'
-control run 255 '(ror32 1 32)'
+control invalid 255 '(ror32 1 32)'
 # A declared helper takes precedence over the built-in with the same name.
 control run 17 '(not32 17)'
 printf 'native_std_modules=8 sha_vectors=4 slab_cycles=16 ring_states=4160 permutations=720 trace_pairs=9 negative_controls=6\n'

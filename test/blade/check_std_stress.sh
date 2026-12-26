@@ -19,11 +19,29 @@ suite=test/blade/std_stress.blade
 cmp "$suite" "$d/fmt"
 set -- src/std/linux.blade src/std/io.blade src/std/fd_io.blade src/std/ct.blade src/std/sha256.blade \
     src/std/hmac.blade src/std/chacha20.blade src/std/slab.blade src/std/ring.blade \
-    src/std/sort.blade "$suite"
-"$boot/blade_rel" core "$@"
+    src/std/sort.blade
+"$boot/blade_rel" core "$@" "$suite"
+# An ordinary caller of the same XOR API does not establish a public
+# counter. Require refusal before accepting either positive transcript.
+bin=$boot
+while IFS= read -r line; do
+    case $line in
+        *'(first-stream hash.data nonce msg '*)
+            line='      (assert (chacha20-xor hash.data 1 nonce msg (window checked 1 n)))' ;;
+    esac
+    printf '%s\n' "$line"
+done <"$suite" >"$d/mixed.blade"
+control() {
+    fresh_build "$d/mixed" "$boot/blade1" --mode=dev "$@"
+    verify_both 8 "$d/mixed"
+    reject_release "$boot/blade_rel" "$d/rejected" "$@"
+}
+control "$@" "$d/mixed.blade"
 for mode in dev release; do
     case $mode in dev) cc=$boot/blade1 ;; release) cc=$boot/blade_rel ;; esac
-    fresh_build "$d/$mode" "$cc" --mode="$mode" "$@"
+    case $mode in dev) flag=--mode=dev ;; release) flag=build ;; esac
+    fresh_build "$d/$mode" "$cc" "$flag" "$@" "$suite"
+    verify_both 0 "$d/$mode"
     printf '%s ' "$mode"
     "$d/$mode" >"$d/$mode.data" 2>"$d/rates" || {
         cat "$d/rates" >&2

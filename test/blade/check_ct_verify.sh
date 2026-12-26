@@ -11,6 +11,7 @@ check_workspace "$bin/ct-verify.XXXXXXXX"
 entry=test/blade/ct_verify_entry.blade
 verified=0
 rejected=0
+refused=0
 check() {
     verify_both "$1" "$d/image" || { echo "$mode/$case: verify failed" >&2; exit 1; }
     if [ "$1" = 0 ]; then
@@ -29,8 +30,17 @@ compile() {
 control() {
     case=$1
     printf '(module Control (export) (import) %s)\n' "$3" >"$d/control.blade"
-    compile "$d/control.blade"
-    check "$2"
+    if [ "$2" = 8 ]; then deny "$d/control.blade" "$entry"
+    else compile "$d/control.blade"; check 0; fi
+}
+deny() {
+    if [ "$mode" = dev ]; then
+        fresh_build "$d/image" "$bin/blade1" --mode=dev "$@"
+        check 8
+    else
+        reject_release "$bin/blade_rel" "$d/image" "$@"
+        refused=$((refused+1))
+    fi
 }
 ct='(meta ct true)'
 bounds='(bounds (stack 2048) (steps 1048576))'
@@ -82,8 +92,7 @@ for mode in dev release; do
     printf 'x' >>"$d/image"
     check 8
     for case in field array branch select lookup store loop length divisor dividend shift join backedge stack; do
-        compile "test/blade/ct_verify_$case.blade"
-        check 8
+        deny "test/blade/ct_verify_$case.blade" "$entry"
     done
     for case in ct sha256; do
         compile --nonfunc "$std/$case.blade"
@@ -108,13 +117,11 @@ for mode in dev release; do
         printf '%s\n' "$line"
     done <"$hkdf_entry" >"$d/secret.blade"
     [ "$matches" = 1 ]
-    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$d/secret.blade"
-    check 8
-    "$d/image"
+    deny --nonfunc "$@" "$d/secret.blade"
+    if [ "$mode" = dev ]; then "$d/image"; fi
     # The erased counter on an uncalled chacha20-xor cannot be certified.
     case=unconstrained-counter
-    compile "$std/chacha20.blade"
-    check 8
+    deny "$std/chacha20.blade" "$entry"
     case=chacha20
     fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$std/chacha20.blade" \
         test/blade/ct_verify_chacha20.blade
@@ -128,25 +135,19 @@ crypto_image() {
     want=$1
     shift
     for mode in dev release; do
-        case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
-        fresh_build "$d/image" "$cc" --mode="$mode" --nonfunc "$@"
-        check "$want"
-        if [ "$want" = 0 ]; then "$d/image"; fi
+        if [ "$want" = 8 ]; then
+            deny --nonfunc "$@"
+        else
+            case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
+            fresh_build "$d/image" "$cc" "--mode=$mode" --nonfunc "$@"
+            check 0
+            "$d/image"
+        fi
     done
-    mode=build
-    clear_output "$d/image"
-    rc=0
-    "$bin/blade_rel" build --nonfunc "$@" -o "$d/image" || rc=$?
-    if [ "$rc" != "$want" ]; then
-        printf '%s: expected build exit %d, got %d\n' "$case" "$want" "$rc" >&2
-        exit 1
-    fi
     if [ "$want" = 0 ]; then
+        fresh_build "$d/image" "$bin/blade_rel" build --nonfunc "$@"
         check 0
         "$d/image"
-    else
-        no_output "$d/image" || { echo "$case: published rejected image" >&2; exit 1; }
-        refused=$((refused+1))
     fi
 }
 
@@ -158,7 +159,6 @@ for source in "$@" "$driver"; do
     check_ct_metadata "$source"
 done
 case=crypto
-refused=0
 crypto_image 0 "$@" "$driver"
 
 # Change one public argument at a time. A branch or table index derived

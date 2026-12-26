@@ -72,6 +72,34 @@ verify_both() (
     done
 )
 
+# An invalid native image is diagnostic input for Dev verify, never a
+# Release artifact. Check both first publication and replacement of an
+# existing executable. Use the same explicit inputs on both attempts.
+reject_release() (
+    compiler=$1 dest=$2
+    shift 2
+    clear_output "$dest"
+    for state in absent existing; do
+        if [ "$state" = existing ]; then
+            cp "$compiler" "$dest" || exit $?
+        fi
+        status=0
+        "$compiler" build "$@" -o "$dest" 2>"$dest.err" || status=$?
+        if [ "$status" != 8 ] || ! grep -Fq 'error[E008]: ELF verification failed' "$dest.err"; then
+            cat "$dest.err" >&2
+            echo "expected Release audit rejection, got $status: $*" >&2
+            exit 1
+        fi
+        if [ "$state" = existing ]; then
+            cmp "$compiler" "$dest" || exit $?
+            clear_output "$dest"
+        else
+            no_output "$dest" || exit 1
+        fi
+    done
+    cat "$dest.err" >&2
+)
+
 # Only status 1 means different files (cmp) or no match (grep).
 # Neither an unreadable input nor a missing tool satisfies a control.
 expect_miss() (

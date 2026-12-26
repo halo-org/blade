@@ -53,9 +53,13 @@ for mode in --mode=dev --mode=release build; do
         controls=$((controls+1))
     done
     if [ "$mode" = build ]; then continue; fi
-    "$cc" "$mode" --nonfunc "$@" "$lib" "$d/leak.blade" -o "$d/leak"
-    [ -s "$d/leak" ]
-    verify_both 8 "$d/leak"
+    if [ "$mode" = --mode=release ]; then
+        reject_release "$cc" "$d/leak" --nonfunc "$@" "$lib" "$d/leak.blade"
+    else
+        "$cc" "$mode" --nonfunc "$@" "$lib" "$d/leak.blade" -o "$d/leak"
+        [ -s "$d/leak" ]
+        verify_both 8 "$d/leak"
+    fi
     controls=$((controls+2))
 done
 expect_output 11 grep -Fc '      (call tamper key target ' "$vectors"
