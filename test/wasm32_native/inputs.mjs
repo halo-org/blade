@@ -1,13 +1,29 @@
 // Mirror bench/ref_c/prepare for the full canonical sizes, independently
 // of either compiler. Counts and byte offsets belong to the run(p,n,out) ABI.
-function random64(seed) {
-    let state = BigInt(seed);
+// Split the 64-bit benchmark generator into word pairs. Each partial
+// product fits in 48 bits. The dot workload consumes only two bytes, so
+// it can avoid constructing 100 million temporary BigInts.
+function productHigh(lo, hi, x, y) {
+    const carry = ((lo & 0xffff) * x / 65536) >>> 0;
+    const upper = (((lo >>> 16) * x + carry) / 65536) >>> 0;
+    return (upper + Math.imul(hi, x) + Math.imul(lo, y)) | 0;
+}
+
+function random64(seed, pair = false) {
+    let low = seed, high = 0;
     return () => {
-        state = BigInt.asUintN(64, state + 0x9e3779b97f4a7c15n);
-        let z = state;
-        z = BigInt.asUintN(64, (z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n);
-        z = BigInt.asUintN(64, (z ^ (z >> 27n)) * 0x94d049bb133111ebn);
-        return z ^ (z >> 31n);
+        low = (low + 0x7f4a7c15) | 0;
+        high = (high + 0x9e3779b9 + ((low >>> 0) < 0x7f4a7c15)) | 0;
+        let a = low ^ (low >>> 30) ^ (high << 2), b = high ^ (high >>> 30);
+        b = productHigh(a, b, 0x1ce4e5b9, 0xbf58476d);
+        a = Math.imul(a, 0x1ce4e5b9);
+        a ^= (a >>> 27) ^ (b << 5);
+        b ^= b >>> 27;
+        b = productHigh(a, b, 0x133111eb, 0x94d049bb);
+        a = Math.imul(a, 0x133111eb);
+        a ^= (a >>> 31) ^ (b << 1);
+        b ^= b >>> 31;
+        return pair ? (a & 255) | ((b & 255) << 8) : BigInt(b >>> 0) << 32n | BigInt(a >>> 0);
     };
 }
 
@@ -80,12 +96,13 @@ function program(n) {
 // Preserve the 32 running sums between chunks. Only the input buffers
 // are reused; all 100 million pairs are generated and processed once.
 export function* dotChunks(n) {
-    const random = random64(3), samples = new Float32Array(2*n);
+    const random = random64(3, true);
+    const samples = new Float32Array(2*n);
     for (let offset = 0; offset < 100000000; offset += n) {
         for (let i = 0; i < n; ++i) {
             const v = random();
-            samples[i] = (Number(v & 255n)-128)/64;
-            samples[i+n] = (Number((v >> 32n) & 255n)-128)/64;
+            samples[i] = ((v & 255)-128)/64;
+            samples[i+n] = ((v >>> 8)-128)/64;
         }
         yield Buffer.from(samples.buffer);
     }

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import {execFileSync, spawnSync} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {performance} from 'node:perf_hooks';
-import {build, compile, load} from './harness.mjs';
+import {checkBytes, compile, dir, emit, factory, median, sha256, sizes, target} from './harness.mjs';
 
-const [dir, reference] = process.argv.slice(2);
+const reference = process.argv[3];
+assert(process.argv.length <= 4, 'usage: check.mjs [build-dir [reference-dir]]');
+const load = (...args) => factory(...args)();
+const fixtureFile = name => load(compile(name + '.blade', name));
 const compiler = join(dir, 'blade_rel');
 
 // Unaligned byte addresses and disjoint word buffers beyond both data regions.
@@ -29,12 +30,11 @@ function exercise(name, exports) {
         }
         return count;
     }
-    if (exports.memory.buffer.byteLength < 131072) exports.memory.grow(1);
     const u8 = new Uint8Array(exports.memory.buffer), u32 = new Uint32Array(u8.buffer);
     if (name === 'qsort') {
         const inputs = [[], [3], [9,2], [0xffffffff, 5, 0, 5], Array(96).fill(7),
             Array.from({length: 128}, (_, i) => 128-i)];
-        for (let n = 1; n <= 1024; n += 17) inputs.push(words.slice(0, n));
+        for (let n = 1; n <= 1024; n += 17) inputs.push(words.subarray(0, n));
         for (const v of inputs) {
             u32.set([33, ...v, 77], src/4);
             assert.equal(fn(src, 1, 1+v.length), 0);
@@ -43,7 +43,7 @@ function exercise(name, exports) {
             ++count;
         }
     } else if (name === 'byte_scan') {
-        u8.set(bytes.slice(0, 33000), src+3);
+        u8.set(bytes.subarray(0, 33000), src+3);
         for (const n of [...Array(66).keys(), 255, 1023, 32769]) {
             for (const key of [0, bytes[0], 255, 0x201]) {
                 let hits = 0;
@@ -53,21 +53,21 @@ function exercise(name, exports) {
         }
     } else if (name === 'sha256') {
         const lengths = [0,1,31,54,55,56,57,63,64,65,119,120,127,128,129,1024,8192,32768];
-        for (const msg of [Buffer.from('abc'), ...lengths.map(n => bytes.slice(0, n))]) {
+        for (const msg of [Buffer.from('abc'), ...lengths.map(n => bytes.subarray(0, n))]) {
             u8.fill(0xa5, src-1, src+msg.length+73); u8.set(msg, src);
             u8.fill(0x55, out-1, out+33); u8.fill(0x77, scratch-1, scratch+257);
             // Blade takes caller-owned 64-word scratch; clang uses static scratch.
             assert.equal(fn(src, msg.length, out, scratch), 0);
-            assert.deepEqual(u8.slice(src, src+msg.length), Uint8Array.from(msg));
+            checkBytes(u8, src, msg, 'overwrote message');
             assert.equal(u8[src-1], 0xa5); assert.equal(u8[src+msg.length+72], 0xa5);
             assert.equal(u8[out-1], 0x55); assert.equal(u8[out+32], 0x55);
             assert.equal(u8[scratch-1], 0x77); assert.equal(u8[scratch+256], 0x77);
-            assert.deepEqual(Buffer.from(u8.slice(out, out+32)), createHash('sha256').update(msg).digest());
+            checkBytes(u8, out, sha256(msg), 'wrong digest');
             ++count;
         }
     } else {
         assert(['dot', 'simd_dot'].includes(name));
-        u32.set(words.slice(0, 5000), src/4); u32.set(words.slice(5000, 10000), rhs/4);
+        u32.set(words.subarray(0, 5000), src/4); u32.set(words.subarray(5000, 10000), rhs/4);
         for (const n of [...Array(66).keys(), 255, 1027, 4096]) {
             let sum = 0;
             for (let i = 0; i < n; ++i) sum = (sum + Math.imul(words[i], words[5000+i])) | 0;
@@ -77,29 +77,32 @@ function exercise(name, exports) {
     return count;
 }
 
-for (const name of ['fib', 'qsort', 'byte_scan', 'sha256', 'dot']) {
-    const source = name + '.blade';
-    const blob = compile(dir, source, name);
-    const exports = load(blob);
-    assert.deepEqual(Object.keys(exports).sort(), name === 'fib' ? [name] : [name, 'memory'].sort());
-    const cases = exercise(name, exports);
-    const record = {name, cases, bytes: blob.length};
+for (const [name, expected] of Object.entries({fib:25, qsort:67, byte_scan:276, sha256:19, dot:69})) {
+    const source = name + '.blade', blob = compile(source, name);
+    const end = name === 'fib' ? 0 : 131072;
+    const names = end ? [name, 'memory'].sort() : [name];
+    const cases = exercise(name, load(blob, names, end));
+    assert.equal(cases, expected, name);
+    let baseline, median_cli_us;
     if (reference) {
-        // External clang -Oz oracle vectorizes scan and dot; Blade emits scalar i32.
+        // External clang -Oz vectorizes scan and dot. Blade emits scalar i32.
         const other = name === 'dot' ? 'simd_dot' : name;
-        const baseline = readFileSync(join(reference, 'clang_' + other + '.wasm'));
-        assert.equal(exercise(other, load(baseline)), cases);
-        record.clang_Oz_bytes = baseline.length;
-        const samples = [];
-        const args = build(source, join(dir, name + '.wasm'));
-        for (let j = 0; j < 31; ++j) {
-            const start = performance.now();
-            execFileSync(compiler, args);
-            samples.push((performance.now()-start)*1000);
-        }
-        record.median_cli_us = Math.round(samples.sort((a,b) => a-b)[15]);
+        baseline = readFileSync(join(reference, 'clang_' + other + '.wasm'));
+        assert.equal(exercise(other, load(baseline, null, end)), cases);
+        const samples = [], dest = join(dir, name + '.wasm');
+        for (let j = 0; j < 31; ++j)
+            assert.deepEqual(emit(compiler, target(source), dest, {samples}), blob);
+        median_cli_us = Math.round(median(samples));
     }
-    console.log(JSON.stringify(record));
+    console.log(JSON.stringify({name, cases, ...sizes(blob, baseline), median_cli_us}));
+}
+
+let traps = 0, rejections = 0;
+function trap(call, memory) {
+    const before = memory?.slice();
+    assert.throws(call, WebAssembly.RuntimeError);
+    if (memory) assert.deepEqual(memory, before);
+    ++traps;
 }
 
 // Exercise the generic emitter outside the benchmark source shapes, including
@@ -107,7 +110,7 @@ for (const name of ['fib', 'qsort', 'byte_scan', 'sha256', 'dot']) {
 const sample = join(dir, 'sample.blade');
 function example(name, source) {
     writeFileSync(sample, source);
-    return load(compile(dir, sample, name));
+    return load(compile(sample, name));
 }
 const prefix = '(uses) (bounds (stack 4096) (heap 0) (steps 1000000))';
 const fixture = body => '(module Test (export run) (import) (fn run (params (p u32)) u32 ' + prefix + ' (body ' + body + ')))';
@@ -124,22 +127,25 @@ assert.equal(control.run(2), -1 ^ 64);
 const u8 = new Uint8Array(control.memory.buffer);
 u8.fill(3, 0, 4); control.reset(1);
 assert.deepEqual([...u8.slice(0, 4)], [3, 3, 0, 3]);
-assert.throws(() => control.reset(u8.length), WebAssembly.RuntimeError);
+trap(() => control.reset(u8.length), u8);
 const captured = example('captured', fixture('(var x u32 p) (var count u32 0) ' +
     '(for i 0 x (body (set! x 0) (set! count (+ count 1)))) (return count)'));
 assert.equal(captured.run(0), 0);
 assert.equal(captured.run(20), 20);
 const rejected = join(dir, 'rejected.wasm');
 writeFileSync(rejected, 'unchanged');
-function reject(source, status, args = build(sample, rejected)) {
+function reject(source, status = 4, args = [...target(sample), '-o', rejected]) {
     writeFileSync(sample, source);
     const p = spawnSync(compiler, args, {encoding: 'utf8'});
+    assert.ifError(p.error);
     assert.equal(p.status, status, p.stderr);
+    assert(p.stderr.includes('error[E00' + status + ']:'), p.stderr);
     assert.equal(readFileSync(rejected, 'utf8'), 'unchanged');
     assert.equal(readFileSync(sample, 'utf8'), source);
+    ++rejections;
 }
 reject('(', 3);
-reject(fixture('(return p)'), 1, build(sample, sample));
+reject(fixture('(return p)'), 1, [...target(sample), '-o', sample]);
 reject(fixture('(return p)'), 1, ['build', '--target=unknown', sample, '-o', rejected]);
 for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(return 4294967296)'), fixture('(return (at p 0))'), fixture('(let a 1)'),
@@ -148,7 +154,8 @@ for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(return p)').replace('(export run)', '(export run run)'),
         fixture('(put p 0 0) (return 0)').replace('(p u32)', '(p (slice u8))'),
         fixture('(when true (body (let x 7))) (return x)'),
-        fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source, 4);
+        fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source);
+assert.deepEqual([traps, rejections], [1, 14]);
 console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
 
 // Linear operations require an explicit memory ABI and exact operand types.
@@ -157,21 +164,23 @@ const linear = example('linear', raw('(call store32 p 1 0x89abcdef) (call memory
     '(return (signed-lt (load32 p 2) 0))'));
 assert.equal(linear.run(13), 1);
 assert.deepEqual([...new Uint8Array(linear.memory.buffer, 14, 5)], [239,239,205,171,137]);
-assert.throws(() => linear.run(-1), WebAssembly.RuntimeError);
+trap(() => linear.run(-1), new Uint8Array(linear.memory.buffer));
 for (const source of [fixture('(return (load32 p 0))'),
         raw('(return (load32 p p))'), raw('(return (load32 p 1 2))'),
         raw('(return (load64 p 0))'), raw('(call store64 p 0 3) (return 1)'),
         raw('(return (f32-bits (load-v128 p 0)))'), raw('(return (select 1 p))'),
         raw('(return (memory-fill p 0 5))'), raw('(call trap p) (return 0)'),
-        raw('(return 0)').replace('linear-memory true', 'linear-memory false')]) reject(source, 4);
+        raw('(return 0)').replace('linear-memory true', 'linear-memory false')]) reject(source);
+assert.deepEqual([traps, rejections], [2, 24]);
 console.log('linear_memory=true typed_rejections=10');
 
 // A forwarded local can cross pushes of other locals, but never a trap,
 // memory access, branch, or a set of one of its dependencies.
 const forwarded = example('forwarded', raw('(let x (load32 p 0)) (call store32 p 4 x) (return (+ x 3))'));
-new DataView(forwarded.memory.buffer).setUint32(5, 91, true);
+const stored = new DataView(forwarded.memory.buffer);
+stored.setUint32(5, 91, true);
 assert.equal(forwarded.run(5), 94);
-assert.equal(new DataView(forwarded.memory.buffer).getUint32(9, true), 91);
+assert.equal(stored.getUint32(9, true), 91);
 assert.equal(example('chain', fixture('(let x (+ p 7)) (let y (+ x x)) (return (+ x y))')).run(5), 36);
 assert.equal(example('once', fixture('(let x (+ p 7)) (return (- 32768 x))')).run(5), 32756);
 // A read can consume any pending set in a straight-line region. Both
@@ -187,7 +196,7 @@ const reload = example('reload', raw('(let x (load32 p 0)) (let y (+ p 4)) (call
 new DataView(reload.memory.buffer).setUint32(5, 91, true);
 assert.equal(reload.run(5), 9-91);
 const eager = example('eager', fixture('(let x (/ 7 p)) (let y (+ 5 p)) (return (and (!= p 0) (+ x y)))'));
-assert.throws(() => eager.run(0), WebAssembly.RuntimeError);
+trap(() => eager.run(0));
 const guards = example('guards', fixture('(var s u32 0) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
     '(body (var z u32 0) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
 assert.equal(guards.run(0), 0);
@@ -227,11 +236,11 @@ for (const n of [64, 8192, 1048576, 134217728]) {
 assert.equal(example('offset', raw('(call memory-fill p 511 1) (call store8 0 128 448) ' +
     '(return (+ (load8 1 127) (load8 p 0)))')).run(10), 447);
 const offsetTrap = example('offset-trap', raw('(return (load8 62 4294967295))'));
-assert.throws(() => offsetTrap.run(0), WebAssembly.RuntimeError);
+trap(() => offsetTrap.run(0));
 console.log('signed_boundaries=true exact_memarg=true');
 
 // Checked slice arguments are address/length pairs, including on internal calls.
-const slices = load(compile(dir, 'slices.blade', 'slices'));
+const slices = fixtureFile('slices');
 const memory = new Uint8Array(slices.memory.buffer);
 const end = memory.length;
 assert.equal(slices.sum(end, 0), 0);
@@ -252,30 +261,30 @@ const view = new DataView(memory.buffer);
 view.setUint32(71, 0xaabbccdd, true);
 assert.equal(slices.word(67, 2, 101, 3, 1) >>> 0, 0xaabbcce0);
 assert.equal(view.getUint32(105, true), 0xaabbcce0);
-const before = memory.slice();
-for (const trap of [() => slices.sum(-1, 0), () => slices.sum(end, 1),
-                    () => slices.change(100, 0, 0, 11), () => slices.change(100, 3, 3, 42),
-                    () => slices.change(100, 2, -1, 42), () => slices.literal(3),
-                    () => slices.lookup(3), () => slices.lookup(0x40000000),
-                    () => slices.word(end - 3, 1, 101, 1, 0),
-                    () => slices.word(67, 2, 101, 1, 1),
-                    () => slices.word(67, 0x40000001, 101, 1, 0)]) {
-    assert.throws(trap, WebAssembly.RuntimeError);
-    assert.deepEqual(memory, before);
+assert.equal(traps, 4);
+for (const call of [() => slices.sum(-1, 0), () => slices.sum(end, 1),
+                   () => slices.change(100, 0, 0, 11), () => slices.change(100, 3, 3, 42),
+                   () => slices.change(100, 2, -1, 42), () => slices.literal(3),
+                   () => slices.lookup(3), () => slices.lookup(0x40000000),
+                   () => slices.word(end - 3, 1, 101, 1, 0),
+                   () => slices.word(67, 2, 101, 1, 1),
+                   () => slices.word(67, 0x40000001, 101, 1, 0)]) {
+    trap(call, memory);
 }
 const checked = body => fixture(body).replace('(import)', '(import) (meta checked-slices true)');
-reject(fixture('(return (len p))').replace('(p u32)', '(p (slice u8))'), 4);
-reject(checked('(return (len p))'), 4);
-reject(checked('(put "abc" 0 0) (return p)'), 4);
-reject(checked('(return (len "' + 'A'.repeat(65537) + '"))'), 4);
-reject(checked('(return (len p))').replace('(p u32)', '(p (slice u16))'), 4);
-reject(checked('(return (run "a"))').replace('(p u32)', '(p (mut-slice u8))'), 4);
-reject(checked('(return p)').replace('checked-slices true', 'checked-slices false'), 4);
+reject(fixture('(return (len p))').replace('(p u32)', '(p (slice u8))'));
+reject(checked('(return (len p))'));
+reject(checked('(put "abc" 0 0) (return p)'));
+reject(checked('(return (len "' + 'A'.repeat(65537) + '"))'));
+reject(checked('(return (len p))').replace('(p u32)', '(p (slice u16))'));
+reject(checked('(return (run "a"))').replace('(p u32)', '(p (mut-slice u8))'));
+reject(checked('(return p)').replace('checked-slices true', 'checked-slices false'));
+assert.deepEqual([traps, rejections], [15, 31]);
 console.log('checked_slices=true bounds_traps=11 slice_rejections=7');
 
 // A reference is one address, even alongside a two-slot slice.
-const records = load(compile(dir, 'records.blade', 'records'));
-const data = new DataView(records.memory.buffer);
+const records = fixtureFile('records');
+const data = new DataView(records.memory.buffer), recordBytes = new Uint8Array(data.buffer);
 assert.equal(records.update.length, 4);
 for (const base of [3, data.byteLength - 12]) {
     data.setUint32(base, 0x55667788, true);
@@ -291,10 +300,10 @@ for (const base of [3, data.byteLength - 12]) {
         assert.equal(data.getUint32(base + 4, true), i + 1);
         assert.equal(data.getUint32(base + 8, true), total);
     }
-    assert.throws(() => records.sample(base, 256, 64), WebAssembly.RuntimeError);
+    trap(() => records.sample(base, 256, 64), recordBytes);
 }
 for (const addr of [data.byteLength - 11, -1])
-    assert.throws(() => records.update(addr, 256, 64, 1), WebAssembly.RuntimeError);
+    trap(() => records.update(addr, 256, 64, 1), recordBytes);
 const record = (layout, body) => fixture(body).replace('(p u32)', '(p (ref T))')
     .replace('(import)', '(import) (struct T ' + layout + ')');
 const scalar = '(layout 4 4) (x u32 0)';
@@ -303,12 +312,13 @@ for (const layout of ['(layout 4 4) (x u32 4)', '(layout 8 4) (x u32 2)',
                       '(layout 8 4) (x u32 0) (x u32 4)', '(layout 8 4) (x u32 0) (y u8 1)',
                       '(layout 8 4) (x u64 0)', '(layout 8 1) (x u32 0)',
                       '(layout 4 4) (inv true) (x u32 0)'])
-    reject(record(layout, '(return 1)'), 4);
+    reject(record(layout, '(return 1)'));
 for (const body of ['(return p.y)', '(return p.x.y)', '(return p)', '(return (at p 0))',
                     '(set! p.y 8) (return 0)', '(return (run p.x))'])
-    reject(record(scalar, body), 4);
-reject(record(scalar, '(return p.x)').replace('(ref T)', '(ref U)'), 4);
-reject(record(scalar, '(return p.x)').replace('(import)', '(import) (struct T ' + scalar + ')'), 4);
+    reject(record(scalar, body));
+reject(record(scalar, '(return p.x)').replace('(ref T)', '(ref U)'));
+reject(record(scalar, '(return p.x)').replace('(import)', '(import) (struct T ' + scalar + ')'));
 reject(record(scalar, '(return (other p))').replace('(import)', '(import) (struct U ' + scalar +
-    ') (fn other (params (q (ref U))) u32 ' + prefix + ' (body (return q.x)))'), 4);
+    ') (fn other (params (q (ref U))) u32 ' + prefix + ' (body (return q.x)))'));
+assert.deepEqual([traps, rejections], [19, 47]);
 console.log('struct_calls=128 struct_traps=4 struct_rejections=16');

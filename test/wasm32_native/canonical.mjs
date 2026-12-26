@@ -1,31 +1,22 @@
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {performance} from 'node:perf_hooks';
 import {baseline} from './clang.mjs';
-import {compile, load} from './harness.mjs';
+import {checkBytes, compile, factory, median, sha256, sizes} from './harness.mjs';
 import {workloads, satisfied} from './inputs.mjs';
 
-const [dir, ...only] = process.argv.slice(2);
+const only = process.argv.slice(3);
 const compare = only[0] === '--compare';
 if (compare) only.shift();
 const trials = compare ? 9 : 5;
 const warmups = compare ? 3 : 1;
-const expected = new Map(readFileSync('../../bench/blade/checksums.txt', 'utf8')
-    .trim().split('\n').map(line => line.split(' ')));
-assert.deepEqual([...expected.keys()], Object.keys(workloads));
+const checksums = new URL('../../bench/blade/checksums.txt', import.meta.url);
+const entries = readFileSync(checksums, 'utf8').trim().split('\n').map(line => line.split(' '));
+const expected = new Map(entries);
+assert.equal(entries.length, 8, 'expected eight canonical checksums');
+assert.deepEqual(entries.map(([name]) => name), Object.keys(workloads));
+assert.equal(new Set(only).size, only.length, 'duplicate workload');
 const src = 131072;
 const fold = (h, x) => BigInt.asUintN(64, (h ^ BigInt(x)) * 1099511628211n);
-
-function instance(bytes, end) {
-    const exports = load(bytes);
-    assert.deepEqual(Object.keys(exports).sort(), ['memory', 'run']);
-    const {memory, run} = exports;
-    assert.equal(run.length, 3);
-    const growth = Math.ceil((end - memory.buffer.byteLength) / 65536);
-    if (growth > 0) memory.grow(growth);
-    return {run, data:Buffer.from(memory.buffer)};
-}
 
 function digest(name, data, out, input, n, ret) {
     let h = 0n;
@@ -39,7 +30,7 @@ function digest(name, data, out, input, n, ret) {
         break;
     }
     case 'sha256':
-        assert.deepEqual(data.subarray(out, out+32), createHash('sha256').update(input).digest());
+        checkBytes(data, out, sha256(input), 'wrong digest');
         h = data.readBigUInt64BE(out);
         break;
     case 'byte_scan':
@@ -55,7 +46,7 @@ function digest(name, data, out, input, n, ret) {
         break;
     case 'btree_ops':
         assert.equal(ret, 0, 'nonempty tree');
-        assert.equal(data.compare(input, n*4, n*8, out, out+n*4), 0, 'wrong lookup');
+        checkBytes(data, out, input.subarray(n*4, n*8), 'wrong lookup');
         for (let i = 0; i < n; ++i) h = fold(h, data.readUInt32LE(out+i*4));
         break;
     case 'sat_tiny': {
@@ -94,13 +85,13 @@ function edges(name, wasm) {
         for (const keys of [[], [7n], [high, 0n], [3n, 9n, 3n, high, 5n, 3n],
                             Array(85).fill(high), Array.from({length:100}, (_, i) => BigInt(100-i))]) {
             keys.forEach((x, i) => wasm.data.writeBigUInt64LE(x, p+8*i));
-            wasm.run(p, keys.length, q);
+            assert.equal(wasm.run(p, keys.length, q), 0);
             const expected = BigUint64Array.from(keys).sort();
             expected.forEach((x, i) => assert.equal(wasm.data.readBigUInt64LE(p+8*i), x));
         }
     } else if (name === 'byte_scan') {
         for (let i = 0; i < 256; ++i) wasm.data[p+i] = i;
-        wasm.run(p, 256, q);
+        assert.equal(wasm.run(p, 256, q), 0);
         for (let i = 0; i < 256; ++i) {
             const ch = String.fromCharCode(i);
             const flags = (i === 32 || (i >= 9 && i <= 13)) | ('()[]{}'.includes(ch) << 1)
@@ -110,27 +101,34 @@ function edges(name, wasm) {
     } else if (name === 'sha256') {
         for (const n of [0, 1, 55, 56, 63, 64, 65, 119, 120, 128]) {
             wasm.data.fill(42, p, p+n);
-            const hash = createHash('sha256').update(wasm.data.subarray(p, p+n)).digest();
-            wasm.run(p, n, q);
-            assert.deepEqual(wasm.data.subarray(q, q+32), hash);
+            const hash = sha256(wasm.data.subarray(p, p+n));
+            assert.equal(wasm.run(p, n, q), 0);
+            checkBytes(wasm.data, q, hash, 'wrong edge digest');
         }
     }
 }
 
 function check(name) {
     assert(expected.has(name), 'unknown workload: ' + name);
-    const blade = compile(dir, 'canonical/' + name + '.blade', name + '.blade');
-    const oz = baseline(dir, name);
+    const blade = compile('canonical/' + name + '.blade', name + '.blade');
+    const oz = baseline(name), o3 = compare ? baseline(name, 'O3') : undefined;
+    assert(blade.length < oz.length, name + ': no size win');
     const [n, capacity, prepare] = workloads[name];
     const dot = name === 'simd_dot';
     const input = dot ? undefined : prepare(n);
     const out = src + (dot ? n*4 : input.length+128);
     const base = name === 'quicksort' ? src : dot ? src-128 : out;
-    const reference = instance(blade, out+capacity);
-    const variant = (label, bytes) => ({label, bytes:bytes.length,
-        ...instance(bytes, out+capacity), samples:Array(trials).fill(0)});
-    const versions = [variant('Blade', blade), variant('clang -Oz', oz)];
-    if (compare) versions.push(variant('clang -O3', baseline(dir, name, 'O3')));
+    const prepareModule = bytes => factory(bytes, ['memory', 'run'], out + capacity);
+    const createBlade = prepareModule(blade);
+    function variant(label, create) {
+        const {run, memory} = create();
+        assert.equal(typeof run, 'function');
+        assert.equal(run.length, 3);
+        return {label, run, data:Buffer.from(memory.buffer), samples:Array(trials).fill(0)};
+    }
+    const reference = variant('reference', createBlade);
+    const versions = [variant('Blade', createBlade), variant('clang -Oz', prepareModule(oz))];
+    if (compare) versions.push(variant('clang -O3', prepareModule(o3)));
     const measured = compare ? versions : [versions[0]];
     let result, chunk = 0;
     for (const part of dot ? prepare(n) : [input]) {
@@ -138,19 +136,26 @@ function check(name) {
         // of that chunk start with the same 32 incoming dot-product lanes.
         const lanes = dot && Buffer.from(reference.data.subarray(src-128, src));
         reference.data.set(part, src);
-        result = reference.run(src, n, out) >>> 0;
+        const value = reference.run(src, n, out);
+        assert.equal(value, value | 0, name + ': expected i32');
+        result = value >>> 0;
         const length = {quicksort:n*8, sexpr_parse:(result+1)*16, btree_ops:n*4,
                         simd_dot:128, mini_compile:result}[name] ?? capacity;
+        assert(base + length <= out + capacity, name + ': output exceeds capacity');
+        const output = reference.data.subarray(base, base + length);
         function run(v, trial) {
             v.data.set(part, src);
             if (dot) v.data.set(lanes, src-128);
+            // A previous run must not supply the answer. Slot zero of the
+            // parser is a sentinel with unused fields, not a returned node.
+            if (base === out)
+                v.data.fill(trial & 1 ? 0xa5 : 0x5a, base + (name === 'sexpr_parse' ? 16 : 0), base + length);
             const start = performance.now();
             const ret = v.run(src, n, out);
             const elapsed = performance.now() - start;
             if (trial >= 0) v.samples[trial] += elapsed;
-            assert.equal(ret >>> 0, result, name + ': ' + v.label + ' return value');
-            assert.equal(reference.data.compare(v.data, base, base+length, base, base+length),
-                0, name + ': ' + v.label + ' output');
+            assert.equal(ret, value, name + ': ' + v.label + ' return value');
+            checkBytes(v.data, base, output, name + ': ' + v.label + ' output');
         }
         // Validate every variant before timing. In comparison mode each
         // variant takes each position in the execution order equally often.
@@ -163,20 +168,14 @@ function check(name) {
         }
         ++chunk;
     }
+    assert.equal(chunk, dot ? 100 : 1);
     const checksum = digest(name, reference.data, out, input, n, result);
     assert.equal(checksum, expected.get(name), name);
     edges(name, reference);
-    const medians = measured.map(v => v.samples.sort((a,b) => a-b)[trials >> 1]);
-    const ms = x => Number(x.toFixed(3));
-    const record = {name, checksum, bytes:blade.length, clang_Oz_bytes:oz.length,
-        median_ms:ms(medians[0])};
-    if (compare) {
-        record.clang_O3_bytes = versions[2].bytes;
-        record.clang_Oz_median_ms = ms(medians[1]);
-        record.clang_O3_median_ms = ms(medians[2]);
-    }
+    const ms = measured.map(v => Number(median(v.samples).toFixed(3)));
+    const record = {name, checksum, ...sizes(blade, oz, o3), median_ms:ms[0],
+        clang_Oz_median_ms:ms[1], clang_O3_median_ms:ms[2]};
     console.log(JSON.stringify(record));
-    assert(blade.length < oz.length, name + ': no size win');
     return record;
 }
 
