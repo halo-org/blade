@@ -13,12 +13,12 @@ if command -v node >/dev/null 2>&1; then use_node=1; fi
 "$blade" --mode=release test/wasm32_native/validate_wasm.blade -o "$d/validate"
 
 compile() {
-    kernel=$src/$1.blade
+    kernel=$src/$1.blade proved=$2
     host=$src/host.blade
     set -- "$kernel" "$host" src/std/host.blade src/std/entry/host_linux.blade
     "$blade" core "$@"
     "$blade" audit --strict "$@" >"$d/audit"
-    grep -q '^proved_clauses=5 unproved_clauses=0 ' "$d/audit"
+    grep -q "^proved_clauses=$proved unproved_clauses=0 " "$d/audit"
     checks=$((checks + 1))
     "$bin/blade1" --mode=dev --nonfunc "$@" -o "$d/dev"
     "$blade" build --nonfunc "$@" -o "$d/release"
@@ -60,7 +60,7 @@ sample() {
     compare
 }
 
-compile adler32
+compile adler32 8
 sample '' ''
 sample a '\0000\0142\0000\0142'
 sample Wikipedia '\0021\0346\0003\0230'
@@ -74,7 +74,7 @@ printf a >>"$d/input"
 printf '\000\142\000\142' >>"$d/want"
 compare
 
-compile utf8
+compile utf8 7
 sample '' ''
 sample 'hello\0000\0177' '\0001'
 # Smallest and largest scalars of each width, including the surrogate gap.
