@@ -1,7 +1,7 @@
 #!/bin/sh
 # Exercise the native, multi-file proof gate on both self-hosted compilers.
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
 boot=${1:-build}
 cases=test/multimodule
@@ -18,11 +18,25 @@ reject() {
     "$@" -o "$tmp/rejected" 2>"$tmp/error" || status=$?
     if [ "$status" -ne 6 ] || [ -e "$tmp/rejected" ] ||
        ! grep -Fq "Unproved VC: $reason " "$tmp/error"; then
-        while IFS= read -r line; do printf '%s\n' "$line" >&2; done <"$tmp/error"
+        cat "$tmp/error" >&2
         printf 'Expected rejection (%s), got exit %d: %s\n' "$reason" "$status" "$*" >&2
         exit 1
     fi
     controls=$((controls + 1))
+}
+
+reject_cases() {
+    reason=$1 fixtures=$2; shift 2
+    for fixture in $fixtures; do
+        reject "$reason" "$compiler" --mode="$mode" "$cases/$fixture.blade" "$@"
+    done
+}
+
+expect_42() {
+    status=0
+    "$tmp/$1" || status=$?
+    [ "$status" -eq 42 ]
+    checks=$((checks + 1))
 }
 
 # Tamper *after* Solver's internal replay, leaving Direct's independent
@@ -140,10 +154,7 @@ for mode in dev release; do
     packet_suite
     lib=$cases/checked.blade
     "$compiler" --mode="$mode" "$lib" "$cases/good.blade" -o "$tmp/good"
-    status=0
-    "$tmp/good" || status=$?
-    [ "$status" -eq 42 ]
-    checks=$((checks + 1))
+    expect_42 good
     "$compiler" --mode="$mode" src/arena.blade src/lex.blade src/parse.blade \
         src/check.blade src/mir.blade src/vcgen.blade src/solver.blade src/kernel.blade \
         "$cases/corrupt.blade" -o "$tmp/corrupt"
@@ -157,33 +168,21 @@ for mode in dev release; do
     "$compiler" --mode="$mode" --cache "$@" -o "$tmp/cold" 2>"$tmp/log"
     "$compiler" --mode="$mode" --cache "$2" "$3" "$1" -o "$tmp/warm" 2>"$tmp/log"
     [ "$(grep -c '^cache hit: ' "$tmp/log")" -eq 3 ]
-    for image in cold warm; do
-        status=0
-        "$tmp/$image" || status=$?
-        [ "$status" -eq 42 ]
-        checks=$((checks + 1))
-    done
-    for fixture in bad-return fallthrough circular-post opaque-post vacuous-post                    different-slice loose-index shifted-index distinct-results; do
-        case $fixture in
-            bad-return|fallthrough|circular-post) reason=ensures ;;
-            distinct-results) reason=arithmetic ;;
-            opaque-post|vacuous-post|different-slice) reason=requires ;;
-            loose-index|shifted-index) reason='slice index' ;;
-        esac
-        reject "$reason" "$compiler" --mode="$mode" "$cases/$fixture.blade" "$lib" "$cases/bounds.blade"
-    done
-    for fixture in requires unknown preindex ensures index write divisor overflow shift range init step rank; do
-        case $fixture in
-            requires|unknown|preindex) reason=requires ;;
-            ensures) reason=ensures ;;
-            index|write) reason='slice index' ;;
-            divisor|overflow|shift|range) reason=arithmetic ;;
-            init) reason='invariant entry' ;;
-            step) reason='invariant step' ;;
-            rank) reason=decreases ;;
-        esac
-        reject "$reason" "$compiler" --mode="$mode" "$cases/$fixture.blade" "$lib"
-    done
+    expect_42 cold
+    expect_42 warm
+
+    set -- "$lib" "$cases/bounds.blade"
+    reject_cases ensures 'bad-return fallthrough circular-post' "$@"
+    reject_cases requires 'opaque-post vacuous-post different-slice' "$@"
+    reject_cases 'slice index' 'loose-index shifted-index' "$@"
+    reject_cases arithmetic distinct-results "$@"
+    reject_cases requires 'requires unknown preindex' "$lib"
+    reject_cases ensures ensures "$lib"
+    reject_cases 'slice index' 'index write' "$lib"
+    reject_cases arithmetic 'divisor overflow shift range' "$lib"
+    reject_cases 'invariant entry' init "$lib"
+    reject_cases 'invariant step' step "$lib"
+    reject_cases decreases rank "$lib"
     for expr in '(/ (argc) 0)' '(>> (argc) 64)'; do
         printf '%s\n' "(module Demo (export main) (import)
           (fn main (params) u64 (uses linux) (bounds (stack 64) (heap 0) (steps 64))

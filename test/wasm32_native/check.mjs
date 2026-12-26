@@ -4,27 +4,10 @@ import {createHash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {performance} from 'node:perf_hooks';
+import {build, compile, load} from './harness.mjs';
 
 const [dir, reference] = process.argv.slice(2);
 const compiler = join(dir, 'blade_rel');
-const build = (source, dest) => ['build', '--target=wasm32', source, '-o', dest];
-function compile(source, name) {
-    const dest = join(dir, name + '.wasm');
-    const args = build(source, dest);
-    execFileSync(compiler, args);
-    const bytes = readFileSync(dest);
-    for (const stage of ['blade0', 'blade1']) {
-        execFileSync(join(dir, stage), args);
-        assert.deepEqual(readFileSync(dest), bytes, stage + ': nondeterministic encoding');
-    }
-    return bytes;
-}
-function load(bytes) {
-    assert(WebAssembly.validate(bytes));
-    const module = new WebAssembly.Module(bytes);
-    assert.deepEqual(WebAssembly.Module.imports(module), []);
-    return new WebAssembly.Instance(module).exports;
-}
 
 // Unaligned byte addresses and disjoint word buffers beyond both data regions.
 const src = 70000, rhs = 94000, out = 128000, scratch = 129024;
@@ -46,7 +29,7 @@ function exercise(name, exports) {
         }
         return count;
     }
-if (exports.memory.buffer.byteLength < 131072) exports.memory.grow(1);
+    if (exports.memory.buffer.byteLength < 131072) exports.memory.grow(1);
     const u8 = new Uint8Array(exports.memory.buffer), u32 = new Uint32Array(u8.buffer);
     if (name === 'qsort') {
         const inputs = [[], [3], [9,2], [0xffffffff, 5, 0, 5], Array(96).fill(7),
@@ -96,7 +79,7 @@ if (exports.memory.buffer.byteLength < 131072) exports.memory.grow(1);
 
 for (const name of ['fib', 'qsort', 'byte_scan', 'sha256', 'dot']) {
     const source = name + '.blade';
-    const blob = compile(source, name);
+    const blob = compile(dir, source, name);
     const exports = load(blob);
     assert.deepEqual(Object.keys(exports).sort(), name === 'fib' ? [name] : [name, 'memory'].sort());
     const cases = exercise(name, exports);
@@ -122,17 +105,19 @@ for (const name of ['fib', 'qsort', 'byte_scan', 'sha256', 'dot']) {
 // Exercise the generic emitter outside the benchmark source shapes, including
 // a body and code section crossing the two-byte LEB size boundary.
 const sample = join(dir, 'sample.blade');
+function example(name, source) {
+    writeFileSync(sample, source);
+    return load(compile(dir, sample, name));
+}
 const prefix = '(uses) (bounds (stack 4096) (heap 0) (steps 1000000))';
 const fixture = body => '(module Test (export run) (import) (fn run (params (p u32)) u32 ' + prefix + ' (body ' + body + ')))';
 const wide = '(var x u32 p)' + '(set! x (+ x 1))'.repeat(2500) + '(return x)';
-writeFileSync(sample, fixture(wide));
-assert.equal(load(compile(sample, 'wide')).run(-1), 2499);
-writeFileSync(sample, '(module Test (export run reset) (import) ' +
+assert.equal(example('wide', fixture(wide)).run(-1), 2499);
+const control = example('control', '(module Test (export run reset) (import) ' +
     '(fn run (params (n u32)) u32 ' + prefix +
     ' (body (if (or (== n 0) (== (/ 7 n) 1)) (body (return (later 0x80000000))) (body (return (later 0xffffffff))))))' +
     '(fn later (params (x u32)) u32 ' + prefix + ' (body (return (^ x 64))))' +
     '(fn reset (params (dst (mut-slice u8))) unit ' + prefix + ' (body (put dst 1 512) (return unit))))');
-const control = load(compile(sample, 'control'));
 assert.equal(control.run(0), 0x80000000 ^ 64);
 assert.equal(control.run(5), 0x80000000 ^ 64);
 assert.equal(control.run(2), -1 ^ 64);
@@ -140,9 +125,8 @@ const u8 = new Uint8Array(control.memory.buffer);
 u8.fill(3, 0, 4); control.reset(1);
 assert.deepEqual([...u8.slice(0, 4)], [3, 3, 0, 3]);
 assert.throws(() => control.reset(u8.length), WebAssembly.RuntimeError);
-writeFileSync(sample, fixture('(var x u32 p) (var count u32 0) ' +
+const captured = example('captured', fixture('(var x u32 p) (var count u32 0) ' +
     '(for i 0 x (body (set! x 0) (set! count (+ count 1)))) (return count)'));
-const captured = load(compile(sample, 'captured'));
 assert.equal(captured.run(0), 0);
 assert.equal(captured.run(20), 20);
 const rejected = join(dir, 'rejected.wasm');
@@ -169,9 +153,8 @@ console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
 
 // Linear operations require an explicit memory ABI and exact operand types.
 const raw = body => fixture(body).replace('(import)', '(import) (meta linear-memory true)');
-writeFileSync(sample, raw('(call store32 p 1 0x89abcdef) (call memory-copy (+ p 2) (+ p 1) 4) ' +
-                          '(return (signed-lt (load32 p 2) 0))'));
-const linear = load(compile(sample, 'linear'));
+const linear = example('linear', raw('(call store32 p 1 0x89abcdef) (call memory-copy (+ p 2) (+ p 1) 4) ' +
+    '(return (signed-lt (load32 p 2) 0))'));
 assert.equal(linear.run(13), 1);
 assert.deepEqual([...new Uint8Array(linear.memory.buffer, 14, 5)], [239,239,205,171,137]);
 assert.throws(() => linear.run(-1), WebAssembly.RuntimeError);
@@ -185,82 +168,70 @@ console.log('linear_memory=true typed_rejections=10');
 
 // A forwarded local can cross pushes of other locals, but never a trap,
 // memory access, branch, or a set of one of its dependencies.
-writeFileSync(sample, raw('(let x (load32 p 0)) (call store32 p 4 x) (return (+ x 3))'));
-const forwarded = load(compile(sample, 'forwarded'));
+const forwarded = example('forwarded', raw('(let x (load32 p 0)) (call store32 p 4 x) (return (+ x 3))'));
 new DataView(forwarded.memory.buffer).setUint32(5, 91, true);
 assert.equal(forwarded.run(5), 94);
 assert.equal(new DataView(forwarded.memory.buffer).getUint32(9, true), 91);
-writeFileSync(sample, fixture('(let x (+ p 7)) (let y (+ x x)) (return (+ x y))'));
-assert.equal(load(compile(sample, 'chain')).run(5), 36);
-writeFileSync(sample, fixture('(let x (+ p 7)) (return (- 32768 x))'));
-assert.equal(load(compile(sample, 'once')).run(5), 32756);
+assert.equal(example('chain', fixture('(let x (+ p 7)) (let y (+ x x)) (return (+ x y))')).run(5), 36);
+assert.equal(example('once', fixture('(let x (+ p 7)) (return (- 32768 x))')).run(5), 32756);
 // A read can consume any pending set in a straight-line region. Both
 // directions of motion must account for intervening writes, even in chains.
-writeFileSync(sample, fixture('(let x (+ p 2)) (let y (* x x)) (let z (^ y p)) ' +
+const scheduled = example('scheduled', fixture('(let x (+ p 2)) (let y (* x x)) (let z (^ y p)) ' +
     '(set! p (+ p 9)) (return (- (+ p z) (+ x y)))'));
-const scheduled = load(compile(sample, 'scheduled'));
 for (const p of [0, 127, 65536, -1]) {
     const x = p+2, y = Math.imul(x, x);
     assert.equal(scheduled.run(p), (p+9+(y^p)-x-y)|0);
 }
-writeFileSync(sample, raw('(let x (load32 p 0)) (let y (+ p 4)) (call store32 p 0 y) ' +
+const reload = example('reload', raw('(let x (load32 p 0)) (let y (+ p 4)) (call store32 p 0 y) ' +
     '(return (- (load32 p 0) x))'));
-const reload = load(compile(sample, 'reload'));
 new DataView(reload.memory.buffer).setUint32(5, 91, true);
 assert.equal(reload.run(5), 9-91);
-writeFileSync(sample, fixture('(let x (/ 7 p)) (let y (+ 5 p)) (return (and (!= p 0) (+ x y)))'));
-assert.throws(() => load(compile(sample, 'eager')).run(0), WebAssembly.RuntimeError);
-writeFileSync(sample, fixture('(var s u32 0) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
+const eager = example('eager', fixture('(let x (/ 7 p)) (let y (+ 5 p)) (return (and (!= p 0) (+ x y)))'));
+assert.throws(() => eager.run(0), WebAssembly.RuntimeError);
+const guards = example('guards', fixture('(var s u32 0) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
     '(body (var z u32 0) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
-const guards = load(compile(sample, 'guards'));
 assert.equal(guards.run(0), 0);
 assert.equal(guards.run(5), 15);
 assert.equal(guards.run(60), 0);
-writeFileSync(sample, fixture('(var n u32 0) (while (> p 0) ' +
-    '(body (set! n (+ n 1)) (set! p (- p 1)))) (return (!= n 0))'));
-assert.equal(load(compile(sample, 'normalized')).run(7), 1);
+assert.equal(example('normalized', fixture('(var n u32 0) (while (> p 0) ' +
+    '(body (set! n (+ n 1)) (set! p (- p 1)))) (return (!= n 0))')).run(7), 1);
 console.log('local_forwarding=true loop_guards=true');
 
 // Splitting a zero assignment must not exceed the local limit or change the
 // value carried by a loop. A new outer local must not inherit a dead slot.
-writeFileSync(sample, fixture('(var acc u32 p) (for i 0 3 (body (let tmp (+ i acc)) ' +
-    '(set! acc tmp))) (let old acc) (set! acc 0) (return (+ old acc))'));
-assert.equal(load(compile(sample, 'split')).run(15), 18);
-writeFileSync(sample, fixture('(let x 0)'.repeat(126) + '(set! p 0) (return p)'));
-assert.equal(load(compile(sample, 'full')).run(7), 0);
+assert.equal(example('split', fixture('(var acc u32 p) (for i 0 3 (body (let tmp (+ i acc)) ' +
+    '(set! acc tmp))) (let old acc) (set! acc 0) (return (+ old acc))')).run(15), 18);
+assert.equal(example('full', fixture('(let x 0)'.repeat(126) + '(set! p 0) (return p)')).run(7), 0);
 
 // Compare shifted indices with ordinary wrapping i32 arithmetic, including
 // ranges where scaling would wrap the limit or skip a mixed use.
 for (const [lo, hi, shift, mixed] of [[0, 23, 3, false], [7, 11, 34, false],
         [1073741821, 1073741825, 2, false], [4, 17, 2, true]]) {
     const use = mixed ? '(+ i (<< i ' +shift+ '))' : '(<< i ' +shift+ ')';
-    writeFileSync(sample, fixture('(for i ' +lo+ ' ' +hi+ ' (body (set! p (+ p ' +use+ ')))) (return p)'));
+    const stride = example('stride', fixture('(for i ' +lo+ ' ' +hi+ ' (body (set! p (+ p ' +use+ ')))) (return p)'));
     let expected = 123;
     for (let i = lo; i < hi; ++i) expected = (expected + (i << shift) + (mixed ? i : 0))|0;
-    assert.equal(load(compile(sample, 'stride')).run(123), expected);
+    assert.equal(stride.run(123), expected);
 }
-writeFileSync(sample, fixture('(for i 0 5 (body (set! p (+ p (<< i 2))) ' +
-    '(set! i (+ i 1)))) (return p)'));
-assert.equal(load(compile(sample, 'mutating')).run(0), 24);
+assert.equal(example('mutating', fixture('(for i 0 5 (body (set! p (+ p (<< i 2))) ' +
+    '(set! i (+ i 1)))) (return p)')).run(0), 24);
 console.log('fresh_locals=true scaled_induction=true');
 
 // Positive SLEB boundaries are one byte wider than their negatives.
 for (const n of [64, 8192, 1048576, 134217728]) {
-    writeFileSync(sample, fixture('(return (^ (+ p ' + n + ') (| (<< (>= p ' + n +
+    const {run} = example('signed-boundary', fixture('(return (^ (+ p ' + n + ') (| (<< (>= p ' + n +
         ') 1) (< p ' + n + '))))'));
-    const {run} = load(compile(sample, 'signed-boundary'));
     for (const x of [0, n-1, n, n+1, 0xffffffff])
         assert.equal(run(x), (x + n) ^ (x >= n ? 2 : 1));
 }
-writeFileSync(sample, raw('(call memory-fill p 511 1) (call store8 0 128 448) ' +
-    '(return (+ (load8 1 127) (load8 p 0)))'));
-assert.equal(load(compile(sample, 'offset')).run(10), 447);
-writeFileSync(sample, raw('(return (load8 62 4294967295))'));
-assert.throws(() => load(compile(sample, 'offset-trap')).run(0), WebAssembly.RuntimeError);
+assert.equal(example('offset', raw('(call memory-fill p 511 1) (call store8 0 128 448) ' +
+    '(return (+ (load8 1 127) (load8 p 0)))')).run(10), 447);
+const offsetTrap = example('offset-trap', raw('(return (load8 62 4294967295))'));
+assert.throws(() => offsetTrap.run(0), WebAssembly.RuntimeError);
 console.log('signed_boundaries=true exact_memarg=true');
 
 // Checked slice arguments are address/length pairs, including on internal calls.
-const slices = load(compile('slices.blade', 'slices'));
+const slices = load(compile(dir, 'slices.blade', 'slices'));
 const memory = new Uint8Array(slices.memory.buffer);
 const end = memory.length;
 assert.equal(slices.sum(end, 0), 0);
@@ -303,7 +274,7 @@ reject(checked('(return p)').replace('checked-slices true', 'checked-slices fals
 console.log('checked_slices=true bounds_traps=11 slice_rejections=7');
 
 // A reference is one address, even alongside a two-slot slice.
-const records = load(compile('records.blade', 'records'));
+const records = load(compile(dir, 'records.blade', 'records'));
 const data = new DataView(records.memory.buffer);
 assert.equal(records.update.length, 4);
 for (const base of [3, data.byteLength - 12]) {
@@ -327,8 +298,7 @@ for (const addr of [data.byteLength - 11, -1])
 const record = (layout, body) => fixture(body).replace('(p u32)', '(p (ref T))')
     .replace('(import)', '(import) (struct T ' + layout + ')');
 const scalar = '(layout 4 4) (x u32 0)';
-writeFileSync(sample, record(scalar, '(set! (field p x) 123) (return (field p x))'));
-assert.equal(load(compile(sample, 'field')).run(9), 123);
+assert.equal(example('field', record(scalar, '(set! (field p x) 123) (return (field p x))')).run(9), 123);
 for (const layout of ['(layout 4 4) (x u32 4)', '(layout 8 4) (x u32 2)',
                       '(layout 8 4) (x u32 0) (x u32 4)', '(layout 8 4) (x u32 0) (y u8 1)',
                       '(layout 8 4) (x u64 0)', '(layout 8 1) (x u32 0)',
