@@ -62,7 +62,7 @@ positive() (
         [ "$code" = "$answer" ] && [ ! -s "$d/out" ] || exit 1
     done
 )
-for name in services app io probe forward ct wire alias loanentry charge abort nested; do
+for name in services app io probe forward ct wire alias loanentry charge abort nested contract lengths; do
     f=test/blade/effects_$name.blade
     cp "$f" "$d/$name.blade"
     for compiler in "$cc" "$bin/blade1"; do
@@ -158,7 +158,70 @@ for fn in add inner middle drive main; do
     reject 8 'declared stack bound exceeded' build --nonfunc "$d/stack" -o "$d/rejected"
 done
 change '(op readone (params (v u64)) u64))' '(op readone (params (v u64)) u64 (spec (ensures (== result v)))))' <"$fast" >"$bad"
+# A forwarder with an obligation still needs a checked method.
+check positive 17 "$bad"
+contract=$d/contract.blade
+check positive 0 "$contract"
+check positive 0 "$d/lengths.blade"
+for pair in 'contract Proof.Step.advance' 'lengths ProofLen.Inspect.measure'; do
+    set -- $pair
+    "$cc" audit --strict "$d/$1.blade" >"$d/status"
+    check grep -Fxq "export op $2 handlers=1 calls=1 normal_exits=1" "$d/status"
+    check grep -Fq 'requires [proved]' "$d/status"
+    check grep -Fq 'ensures [proved]' "$d/status"
+    check grep -Fq 'unproved_clauses=0' "$d/status"
+done
+change '(Step.advance v)' '(Step.advance 11)' <"$contract" >"$bad"
+reject_vc 'requires task' check "$bad"
+change '(task 10)' '(task 11)' <"$contract" >"$bad"
+reject_vc 'requires main' build "$bad" -o "$d/rejected"
+change '(+ x 1)' '(+ x 2)' <"$contract" >"$bad"
+reject_vc 'ensures advance' build "$bad" -o "$d/rejected"
+change '(<= x 10)' '(<= x 10) (> x 10)' <"$contract" >"$bad"
+reject_vc 'requires advance' check "$bad"
+change '(<= x 10)' '(<= missing 10)' <"$contract" >"$bad"
+reject 4 'unknown operation contract operand' check "$bad"
+change '(<= x 10)' '(<= result 10)' <"$contract" >"$bad"
+reject 4 'precondition cannot mention result' check "$bad"
+change '(<= x 10)' '(trusted x)' <"$contract" >"$bad"
 reject 4 'unsupported operation contract' check "$bad"
+change '(== result (len s))' '(== result result)' <"$d/lengths.blade" >"$bad"
+reject 4 'vacuous operation contract' check "$bad"
+change '"abcd"' '"abcde"' <"$d/lengths.blade" >"$bad"
+reject_vc 'requires main' check "$bad"
+change '(return (len s))' '' <"$d/lengths.blade" >"$bad"
+reject_vc 'ensures measure' check "$bad"
+# Neither a declaration alone nor an abort-only implementation establishes
+# an operation's successful return contract. Escapes do not inherit it.
+cat >"$d/only" <<'BLADE'
+(module Stop (export Fail main) (import)
+  (effect Fail (op stop (params (n u32)) u32
+    (spec (requires (< n 2)) (ensures (== result 0)))))
+  (fn main (params) u64 (bounds (stack 512) (steps 1024))
+    (spec (ensures (== result 0)))
+    (body (let r (handle (Fail.stop 1) (with Fail (op stop (params (n u32)) u32
+      (body (escape 9)))))) (assert (== r 9)) (return 0))))
+BLADE
+check positive 0 "$d/only"
+"$cc" audit --status "$d/only" >"$d/status"
+check grep -Fq 'calls=1 normal_exits=0' "$d/status"
+check grep -Fq 'ensures [unproved] (== result 0)' "$d/status"
+rc=0; "$cc" audit --strict "$d/only" >"$d/status" || rc=$?
+check test "$rc" = 6
+change '(Fail.stop 1)' '(u32 9)' <"$d/only" >"$bad"
+"$cc" audit --status "$bad" >"$d/status"
+check grep -Fq 'requires [unproved]' "$d/status"
+change '(assert (== r 9)) (return 0)' '(return r)' <"$d/only" >"$bad"
+reject_vc 'ensures main' check "$bad"
+# Ghost contracts are part of the cache key, even on a private method.
+"$cc" build --cache "$contract" -o "$d/image" 2>"$d/log"
+check grep -Fq 'cache miss:' "$d/log"
+"$cc" build --cache "$contract" -o "$d/image" 2>"$d/log"
+check grep -Fq 'cache hit:' "$d/log"
+cp "$contract.bproof" "$d/prior-proof"
+change '(<= x 10)' '(<= x 9)' <test/blade/effects_contract.blade >"$contract"
+reject_vc 'requires task' build --cache "$contract" -o "$d/rejected"
+check cmp "$contract.bproof" "$d/prior-proof"
 change '(return (id v))' '(return (Read.readone v))' <"$fast" >"$bad"
 reject 4 "unhandled effect 'Read'" check "$bad"
 change '(return (id v))' '(return (main))' <"$fast" >"$bad"

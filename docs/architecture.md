@@ -262,6 +262,15 @@ frames. An invalid tag traps before the caller can use the result.
 The stack verifier checks both edges. An aborting program also checks
 struct invariants even without the command-line flag.
 
+A method with a contract remains a separate procedure. Preflight checks
+its copied clauses using the same interval, solver and kernel replay
+path as ordinary functions. It checks actual arguments at each operation
+site, not when the interface is declared. `audit --status` merges proof
+evidence at the operation declaration and reports the number of handlers,
+call sites and checked normal exits. No call means no proof of a
+precondition. No normal exit means no proof of a postcondition.
+`audit --strict` rejects uncovered exported clauses.
+
 Inspect an abstract library without an entry point:
 
 ```sh

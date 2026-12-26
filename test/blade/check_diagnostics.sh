@@ -253,6 +253,13 @@ cat >"$d/escape.blade" <<'EOF'
     (body (escape 0))))
 EOF
 expect_diag misplaced-escape 4 'error[E004]: escape outside handler operation' 'escape.blade:3:12' 'escape.blade:2:4' -- check "$d/escape.blade"
+cat >"$d/opaque.blade" <<'EOF'
+(module Signature (export Pick) (import)
+  (effect Pick (op readone (params) u32
+    (spec (ensures (valid result))))))
+EOF
+expect_diag opaque-op 4 'error[E004]: unsupported operation contract' 'opaque.blade:3:6' 'opaque.blade:2:17' -- check "$d/opaque.blade"
+
 
 
 # 8. Manifest & Cache

@@ -9865,9 +9865,20 @@
   (meta specialization
     "Substitute already evaluated actuals, never caller locals, into requires and verified result bounds. A single return without nested calls can also be specialized once.")
 
+  (meta operation-proof
+    "On specialized methods flow[name] links to the original op. The adjacent parameter node counts checked normal exits. Tag masks live only on function roots. Keep call sites distinct even if their expressions are identical.")
+
+  (fn method-spec (params (c (ref Driver)) (d u64)) u64
+    (uses (read c))
+    (bounds (stack 64) (steps 8192))
+
+    (body
+      (when (and c.effects (== (kind c d) TokFn)) (body (return (at c.flow (+ d 1)))))
+      (return 0)))
+
   (fn check-call (params (c (ref Driver)) (id u64) (end u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4456) (steps 18014398509481984))
+    (bounds (stack 4464) (steps 18014398509481984))
 
     (body
       (when (!= (primitive (word c id)) 0)
@@ -9876,6 +9887,8 @@
       (let d (find-decl c id))
       (when (or (== d 0) (!= (kind c d) TokFn)) (body (return (unknown-span))))
       (let spec-id (slot c d TokSpec))
+      (let method (!= (method-spec c d) 0))
+      (when method (body (put c.flow id 1)))
       (let state (at (field c pc) d))
       (let strict (!= state 0))
       (let block-id (last-child c d))
@@ -9909,7 +9922,10 @@
               (set! (field c strict-vc) strict)
               (set! value (as-type (evaluate-term c (+ r 1) false) ty))
               (set! (field c strict-vc) was)))
-          (when (and (> state 1) (and (>= ty 2) (<= ty 5)))
+          (when
+            (and
+              (or (not method) (!= (at c.flow (+ d 2)) 0))
+              (and (> state 1) (and (>= ty 2) (<= ty 5))))
             (body
               (set! value (refine-result c (last-child c spec-id) value))))
           (set! (field c top) saved)
@@ -9918,7 +9934,7 @@
 
   (fn inspect-expr (params (c (ref Driver)) (id u64)) ProofSpan
     (uses linux (write c))
-    (bounds (stack 4704) (steps 36028797018963968))
+    (bounds (stack 4712) (steps 36028797018963968))
 
     (body
       (let vals (field c values))
@@ -9932,7 +9948,9 @@
               (let p (bound-local c (+ j 1)))
               (when (!= p 0)
                 (body
-                  (when (field c strict-vc) (body (call proof-error c j 35)))
+                  (when (and c.strict-vc (not (and c.effects (== (at c.flow j) 1))))
+                    (body
+                      (call proof-error c j 35)))
                   (put vals p (as-type (unknown-span) (field (at vals p) ty)))))))
           (if
             (and (== k TokHead) (!= (& (at (field c pc) (at (field c symbol) j)) 2) 0))
@@ -10061,7 +10079,7 @@
   (fn scan-block (params (c (ref Driver)) (block-id u64)) bool
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 393304) (steps 288230376151711744))
+    (bounds (stack 393312) (steps 288230376151711744))
 
     (body
       (let saved (field c top))
@@ -10136,6 +10154,7 @@
           (when (== k 50)
             (body
               (call check-return c (inspect-expr c a))
+              (when c.effects (body (put c.flow id 1)))
               (set! returned true)))
           (when (or (== k TokIf) (== k TokWhen))
             (body
@@ -10275,7 +10294,7 @@
 
   (fn check-body (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 393376) (steps 432345564227567616))
+    (bounds (stack 393400) (steps 432345564227567616))
 
     (body
       (set! (field c subject) d)
@@ -10294,12 +10313,166 @@
               (call prove-list c (+ spec-id 1) 34 false false 0)))))
       (when (not (scan-block c (last-child c d)))
         (body
-          (call check-return c (point-span 0 5))))
+          (call check-return c (point-span 0 5))
+          (when c.effects (body (put c.flow (+ d 2) 1)))))
+      (when (!= (method-spec c d) 0)
+        (body
+          (for i (last-child c d) (next c d)
+            (body
+              (when (== (kind c i) 50)
+                (body
+                  (when (== (at c.flow i) 0) (body (call proof-error c i 35)))
+                  (put c.flow (+ d 2) (+ 1 (at c.flow (+ d 2))))))))))
+      (return unit)))
+
+  (fn op-binding (params (c (ref Driver)) (op u64) (id u64) (post bool)) u64
+    (uses linux (read c))
+    (bounds (stack 672) (steps 35184372088832))
+
+    (body
+      (let ret (next c (+ op 2)))
+      (when (result-name c id)
+        (body
+          (when post (body (return ret)))
+          (call fx-error c id op "operation precondition cannot mention result")))
+      (var p u64 (+ op 3))
+      (while (< p ret)
+        (decreases (- ret p))
+        (body
+          (when (same c p id) (body (return (+ p 1))))
+          (set! p (next c p))))
+
+      (call fx-error c id op "unknown operation contract operand")
+      (return 0)))
+
+  (fn op-clauses (params (c (ref Driver)) (op u64) (list u64) (post bool)) unit
+    (uses linux (read c))
+    (bounds (stack 792) (steps 2251799813685248))
+
+    (body
+      (var i u64 (+ list 1))
+      (while (< i (next c list))
+        (decreases (- (next c list) i))
+        (body
+          (when (!= (kind c i) 15)
+            (body
+              (let code (opcode (u32 (kind c i))))
+              (when (or (< code 13) (> code 18))
+                (body
+                  (call fx-error c i op "expected an operation contract comparison")))
+              (var named bool false)
+              (for j (+ i 1) (next c i)
+                (body
+                  (let k (kind c j))
+                  (when (== k TokName)
+                    (body
+                      (let ty (span-type c (op-binding c op j post)))
+                      (when (or (== ty 0) (!= (== ty 12) (== (kind c (- j 1)) 37)))
+                        (body
+                          (call fx-error c j op
+                            "expected unsigned parameter, result or slice length")))
+                      (set! named true)))
+                  (when (and (== k 37) (!= (kind c (+ j 1)) TokName))
+                    (body
+                      (call fx-error c j op
+                        "expected named slice in operation contract")))))
+
+              (let a (+ i 1))
+              (when (or (not named) (equivalent c a (next c a)))
+                (body
+                  (call fx-error c i op "vacuous operation contract")))))
+          (set! i (next-conjunct c i))))
+
+      (return unit)))
+
+  (fn op-interface (params (c (ref Driver)) (e u64)) unit
+    (uses linux (write c))
+    (bounds (stack 4264) (steps 36028797018963968))
+
+    (body
+      (var op u64 (+ e 2))
+      (while (< op (next c e))
+        (decreases (- (next c e) op))
+        (body
+          (let spec-id (slot c op TokSpec))
+          (when (!= spec-id 0)
+            (body
+              (put c.flow op 0)
+              (put c.flow (+ op 1) 0)
+              (put c.flow (+ op 2) 0)
+              (when (not (strict-spec c op))
+                (body
+                  (call fx-error c spec-id op "unsupported operation contract")))
+              (let ret (next c (+ op 2)))
+              (var p u64 (+ op 3))
+              (while (< p ret)
+                (decreases (- ret p))
+                (body
+                  (when (equal (word c p) "result")
+                    (body
+                      (call fx-error c p op "operation parameter shadows result")))
+                  (set! p (next c p))))
+
+              (let post (last-child c spec-id))
+              (call op-clauses c op post true)
+              (when (has-pre c spec-id)
+                (body
+                  (call op-clauses c op (+ spec-id 1) false)
+                  (set! c.subject op)
+                  (set! c.top 0)
+                  (set! c.base 0)
+                  (set! c.strict-vc true)
+                  (call bind-params c op 0 0)
+                  (set! c.parameters c.top)
+                  (call refine-pre c (+ spec-id 1))
+                  (set! c.strict-vc false)
+                  (set! c.top 0)
+                  (set! c.subject 0)))))
+          (set! op (next c op))))
+
+      (return unit)))
+
+  (fn op-sites (params (c (ref Driver)) (d u64) (finish bool)) unit
+    (uses linux (write c))
+    (bounds (stack 960) (steps 4503599627370496))
+
+    (body
+      (let method (method-spec c d))
+      (when (and finish (!= method 0))
+        (body
+          (put c.flow method (+ (at c.flow method) 1))
+          (when (!= (len c.evidence) 0)
+            (body
+              (let source (slot c method TokSpec))
+              (let copy (slot c d TokSpec))
+              (for i source (next c source)
+                (body
+                  (let mark (at c.evidence (+ copy (- i source))))
+                  (put c.evidence i (| (at c.evidence i) mark))))))
+          (let exits (+ method 2))
+          (put c.flow exits (+ (at c.flow exits) (at c.flow (+ d 2))))))
+      (for i (last-child c d) (next c d)
+        (body
+          (let k (kind c i))
+          (when (or (== k TokHead) (== k 23))
+            (body
+              (let id (+ i (u64 (== k 23))))
+              (let op (method-spec c (find-decl c id)))
+              (when (!= op 0)
+                (body
+                  (if finish
+                    (body
+                      (when (== (at c.flow id) 0) (body (call proof-error c id 34)))
+                      (put c.flow (+ op 1) (+ 1 (at c.flow (+ op 1)))))
+                    (body
+                      (let key (at c.symbol id))
+                      (put c.pc key (| (at c.pc key) 2))))))))))
+
       (return unit)))
 
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 393520) (steps 576460752303423488))
+    (bounds (stack 393568) (steps 576460752303423488))
 
     (body
       (let pc (field c pc))
@@ -10310,7 +10483,16 @@
           (when (== (kind c d) TokFn)
             (body
               (put pc d (u64 (strict-spec c d)))
+              (when c.effects
+                (body
+                  (when (and (!= (method-spec c d) 0) (== (at pc d) 0))
+                    (body
+                      (call fx-error c d
+                        (method-spec c d)
+                        "cannot verify operation contract in this handler")))
+                  (call op-sites c d false)))
               (put pc key (| 2 (at pc key)))))
+          (when (== (kind c d) TokEffect) (body (call op-interface c d)))
           (when (== (kind c d) 24) (body (put pc key (| 1 (at pc key)))))))
 
       (var progress bool true)
@@ -10340,6 +10522,12 @@
             (body
               (call check-body c d)))))
 
+      (when c.effects
+        (body
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (== (kind c d) TokFn) (body (call op-sites c d true)))))))
       (set! (field c subject) 0)
       (set! (field c top) 0)
       (set! (field c strict-vc) false)
@@ -12869,7 +13057,7 @@
 
   (fn fx-interface (params (c (ref Driver)) (e u64)) unit
     (uses linux (read c))
-    (bounds (stack 28096) (steps 1125899906842624))
+    (bounds (stack 28088) (steps 1125899906842624))
 
     (body
       (call fx-name c (+ e 1))
@@ -12890,10 +13078,6 @@
           (call fx-name c key)
           (let first (fx-op c e (word c key)))
           (when (!= first op) (body (call fx-error c key first "duplicate operation")))
-          (let spec-id (slot c op TokSpec))
-          (when (!= spec-id 0)
-            (body
-              (call fx-error c spec-id key "unsupported operation contract")))
           (call fx-access c op op)
           (let ret (next c (+ op 2)))
           (call resolve-type c ret)
@@ -13122,6 +13306,7 @@
       (set! c.count (+ out 1))
       (call copy-token c out i i c.count)
       (put c.values out (ProofSpan 0 0 0 0))
+      (put c.flow out 0)
       (set! (field (at c.nodes out) kind) k)
       (return out)))
 
@@ -13440,7 +13625,10 @@
               (let actual (== mode 2))
               (let local (and actual (== item.holder plan.current)))
               (let before c.count)
-              (when (and local item.local) (body (call fx-append c item.name 48)))
+              (when (and local item.local)
+                (body
+                  (call fx-append c item.name 48)
+                  (put c.flow before 1)))
               (let direct (or local (and (not actual) (== cursor job.binding))))
               (var tag u64 TokName)
               (when (== mode 0) (body (set! tag TokHead)))
@@ -13476,6 +13664,7 @@
     (bounds (stack 28168) (steps 2251799813685248))
 
     (body
+      (when (!= (slot c job.operation TokSpec) 0) (body (return 0)))
       (when (or c.trace (!= job.mask 0)) (body (return 0)))
       (let d job.original)
       (let stmt (+ (last-child c d) 1))
@@ -13773,7 +13962,7 @@
   (fn fx-header (params (c (ref Driver)) (plan (ref Elaboration)) (job (ref Concrete)))
     u64
     (uses linux (read job) (write c plan))
-    (bounds (stack 1680) (steps 18014398509481984))
+    (bounds (stack 1688) (steps 18014398509481984))
 
     (body
       (let d job.original)
@@ -13824,7 +14013,12 @@
       (let limit (slot c owner-id TokBounds))
       (if method
         (body
-          (call fx-copy c limit (next c limit)))
+          (call fx-copy c limit (next c limit))
+          (let spec-id (slot c job.operation TokSpec))
+          (when (!= spec-id 0)
+            (body
+              (put c.flow (+ code 1) job.operation)
+              (call fx-copy c spec-id (next c spec-id)))))
         (body
           (call fx-copy c limit last)))
       (return code)))
@@ -14330,7 +14524,7 @@
 
   (fn assemble (params (c (ref Driver)) (checked (mut-slice u64))) bool
     (uses linux (write c checked))
-    (bounds (stack 393688) (steps 1224979098644774912))
+    (bounds (stack 393736) (steps 1224979098644774912))
 
     (body
       (let o (field c out))
@@ -14695,7 +14889,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 394048) (steps 2127106399539337728))
+    (bounds (stack 394096) (steps 2127106399539337728))
 
     (body
       (let o c.out)
@@ -14790,7 +14984,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 398024) (heap 63770624) (steps 17741649435290825404))
+    (bounds (stack 398072) (heap 63770624) (steps 17741649435290825404))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -15605,7 +15799,7 @@
 
   (fn clause-view (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 393672) (steps 864691128455135232))
+    (bounds (stack 393720) (steps 864691128455135232))
 
     (body
       (let o (field c out))
@@ -15649,9 +15843,50 @@
       (when (!= code 0) (body (return code)))
       (return status)))
 
+  (fn op-report (params (c (ref Driver)) (e u64) (counts (ref ClauseCounts))) unit
+    (uses (write c counts))
+    (bounds (stack 5720) (steps 18014398509481984))
+
+    (body
+      (let o c.out)
+      (let root (owner c e))
+      (let exported (contains c (+ root 2) (+ e 1)))
+      (var op u64 (+ e 2))
+      (while (< op (next c e))
+        (decreases (- (next c e) op))
+        (body
+          (let spec-id (slot c op TokSpec))
+          (when (!= spec-id 0)
+            (body
+              (if exported
+                (body
+                  (call text o "export op "))
+                (body
+                  (call text o "private op ")))
+              (call text o (word c (+ root 1)))
+              (call byte o 46)
+              (call text o (word c (+ e 1)))
+              (call byte o 46)
+              (call text o (word c (+ op 1)))
+              (let calls (at c.flow (+ op 1)))
+              (let exits (at c.flow (+ op 2)))
+              (call show-count o " handlers=" (at c.flow op))
+              (call show-count o " calls=" calls)
+              (call show-count o " normal_exits=" exits)
+              (call byte o 10)
+              (var list u64 (+ spec-id 1))
+              (while (< list (next c spec-id))
+                (decreases (- (next c spec-id) list))
+                (body
+                  (call show-clauses c list exported counts)
+                  (set! list (next c list))))))
+          (set! op (next c op))))
+
+      (return unit)))
+
   (fn emit-clauses (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 5824) (steps 144115188075855872))
+    (bounds (stack 5976) (steps 144115188075855872))
 
     (body
       (let o c.out)
@@ -15674,6 +15909,7 @@
                   (call show-count o " align=" (& (at c.pc d) 255))))
               (call byte o 32)
               (call compact c d)))
+          (when (== (kind c d) TokEffect) (body (call op-report c d (ref counts))))
           (when (== (kind c d) TokGeneric)
             (body
               (call text o "template ")
@@ -15687,13 +15923,18 @@
               (and (== (kind c d) TokStruct) (== (kind c (+ d 5)) TokInv)))
             (body
               (let root (owner c d))
-              (let exported (contains c (+ root 2) (+ d 1)))
+              (let exported
+                (and (== (method-spec c d) 0) (contains c (+ root 2) (+ d 1))))
               (if exported
                 (body
                   (call text o "export "))
                 (body
                   (call text o "private ")))
-              (call text o (word c d))
+              (if (!= (method-spec c d) 0)
+                (body
+                  (call text o "handler"))
+                (body
+                  (call text o (word c d))))
               (call byte o 32)
               (call text o (word c (+ root 1)))
               (call byte o 46)
@@ -15705,7 +15946,9 @@
                   (when
                     (or
                       (or (== k TokInv) (== k TokBounds))
-                      (or (== k 35) (or (== k 49) (== k 26))))
+                      (or
+                        (== k 35)
+                        (and (== (method-spec c d) 0) (or (== k 49) (== k 26)))))
                     (body
                       (call show-clauses c i exported (ref counts))))))))))
 
@@ -15719,7 +15962,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 394552) (steps 2305843009213693952))
+    (bounds (stack 394600) (steps 2305843009213693952))
 
     (body
       (let o (field c out))
