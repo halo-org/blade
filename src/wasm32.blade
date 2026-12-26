@@ -1277,11 +1277,26 @@
     "Type, function, optional memory, exports, code, optional data. Signatures intern by i32 arity and result count. No host sections or names beyond exports."
     "Split top-level zero assignments into fresh, initially zero slots only if all bindings, loop captures and assignments together fit one-byte indices. Otherwise retain lexical slot reuse.")
 
-  (fn w-module (params (c (ref Wasm))) unit
-    (uses linux (write c))
-    (bounds (stack 104152) (steps 144115188075855872))
+  (fn w-module
+    (params
+      (source (slice u8))
+      (nodes (slice Node))
+      (work (mut-slice u8))
+      (o (ref Buffer))
+      (effects bool)) u64
+    (uses linux (read source nodes) (write work o))
+    (bounds (stack 104592) (steps 144115188075855872))
 
     (body
+      (var state Wasm)
+      (let c (ref state))
+      (set! c.effects effects)
+      (set! c.procs (view-as WProc (window work 0 2048)))
+      (set! c.slots (view-as WSlot (window work 2048 4096)))
+      (set! c.strings (view-as Token (window work 6144 786432)))
+      (set! c.nodes nodes)
+      (set! c.src source)
+      (set! c.out o)
       (let imports (w-next c 2))
       (var i u64 (w-next c imports))
       (call w-require c imports (== i (+ imports 1)))
@@ -1302,7 +1317,6 @@
                   (when linear (body (set! c.linear true)))))))
           (set! h (w-next c h))))
 
-      (let o c.out)
       (set! c.memory c.linear)
       (call le o 0x016d736100 8)
       (let types (w-open o 1))
@@ -1381,7 +1395,15 @@
           (call w-scan-bodies c true)
           (call le o 0 pad)
           (call w-close o data 1 1)))
-      (return unit)))
+      (when o.error
+        (body
+          (if effects
+            (body
+              (call diag-header 9 "portable module exceeds output capacity"))
+            (body
+              (call diag-header 9 "wasm32 output exceeds 2 MiB buffer")))
+          (return 9)))
+      (return 0)))
 
   (fn wasm-checked
     (params
@@ -1390,31 +1412,17 @@
       (work (mut-slice u8))
       (o (ref Buffer))) u64
     (uses linux (read source nodes) (write work o))
-    (bounds (stack 104624) (steps 288230376151711744))
+    (bounds (stack 104648) (steps 288230376151711744))
     (spec
       (requires (<= (len nodes) 65536) (>= (len work) 792576) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
 
     (body
-      (var state Wasm)
-      (let c (ref state))
-      (set! c.effects true)
-      (set! c.procs (view-as WProc (window work 0 2048)))
-      (set! c.slots (view-as WSlot (window work 2048 4096)))
-      (set! c.strings (view-as Token (window work 6144 786432)))
-      (set! c.nodes nodes)
-      (set! c.src source)
-      (set! c.out o)
-      (call w-module c)
-      (when o.error
-        (body
-          (call diag-header 9 "portable module exceeds output capacity")
-          (return 9)))
-      (return 0)))
+      (return (w-module source nodes work o true))))
 
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 104784) (heap 2105344) (steps 288230376151711744))
+    (bounds (stack 104872) (heap 2105344) (steps 288230376151711744))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures
@@ -1423,14 +1431,10 @@
           (all (not o.error) (<= o.used (len o.data)) (wasm32-module source o)))))
 
     (body
-      (let tokens (view-as Token (mmap 786432)))
+      (let work (mmap 792576))
       (let nodes (view-as Node (mmap 1310720)))
-      (var state Wasm)
-      (let c (ref state))
-      (set! c.procs (view-as WProc (mmap 2048)))
-      (set! c.slots (view-as WSlot (mmap 4096)))
-      (when (or (== (len tokens) 0) (== (len nodes) 0)) (body (return 9)))
-      (when (or (== (len c.procs) 0) (== (len c.slots) 0)) (body (return 9)))
+      (when (or (== (len work) 0) (== (len nodes) 0)) (body (return 9)))
+      (let tokens (view-as Token (window work 6144 786432)))
       (let count (lex source tokens))
       (when (== count 0)
         (body
@@ -1441,13 +1445,4 @@
         (body
           (call explain-parse (w-input-path) source (window tokens 0 count) count)
           (return 3)))
-      (set! c.strings tokens)
-      (set! c.nodes (window nodes 0 n))
-      (set! c.src source)
-      (set! c.out o)
-      (call w-module c)
-      (when o.error
-        (body
-          (call diag-header 9 "wasm32 output exceeds 2 MiB buffer")
-          (return 9)))
-      (return 0))))
+      (return (w-module source (window nodes 0 n) work o false)))))

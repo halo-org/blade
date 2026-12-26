@@ -1294,9 +1294,6 @@
       (when (< end n) (body (call diag-help (window text (+ end 1) (- n (+ end 1))))))
       (return false)))
 
-  (meta elf-template
-    "Copy the ELF64 header without the x86 startup stub. Patch EM_AARCH64 and the 64 KiB segment alignment, then reuse the same temporary buffer for stack IR. Both sizes are patched after layout.")
-
   (meta wasm-height
     "Replay the final checked i32 stream, after local and instruction selection, for exact abstract live bytes. Frame is four bytes per parameter and local, plus operands. At a call only the prefix below its arguments stays live. This is not a promise about the native stack of a particular Wasm engine.")
 
@@ -1375,7 +1372,7 @@
   (fn target-limits
     (params (src (slice u8)) (nodes (slice Node)) (space (mut-slice u64))) u64
     (uses linux (read src nodes) (write space))
-    (bounds (stack 1200) (steps 36028797018963968))
+    (bounds (stack 1192) (steps 36028797018963968))
 
     (body
       (var names (array u64 64))
@@ -1390,25 +1387,25 @@
               (set! n (+ n 1))))
           (set! p (field (at nodes p) end))))
 
-      (var done u64 0)
+      (var left u64 n)
       (for pass 0 n
+        (invariant (<= pass n))
         (body
-          (var changed bool false)
+          (let before left)
           (for i 0 n
+            (invariant (<= i n))
             (body
-              (let bit (<< (u64 1) i))
-              (when (== (& done bit) 0)
+              (when (!= (at names i) 0)
                 (body
                   (var ready bool true)
                   (var peak u64 (at space (+ 4160 i)))
                   (for j 0 n
+                    (invariant (<= j n))
                     (body
                       (let edge (at space (+ (* i 64) j)))
                       (when (!= edge 0)
                         (body
-                          (when (== (& done (<< (u64 1) j)) 0)
-                            (body
-                              (set! ready false)))
+                          (when (!= (at names j) 0) (body (set! ready false)))
                           (let cost
                             (+
                               (at space (+ 4096 i))
@@ -1432,21 +1429,36 @@
                             "increase the declared stack bound or reduce live locals")
                           (return 8)))
                       (put space (+ 4160 i) peak)
-                      (set! done (| done bit))
-                      (set! changed true)))))))
+                      (put names i 0)
+                      (set! left (- left 1))))))))
 
-          (when
-            (or
-              (== done 0xffffffffffffffff)
-              (and (< n 64) (== (+ done 1) (<< (u64 1) n))))
-            (body
-              (return 0)))
-          (when (not changed)
+          (when (== left 0) (body (return 0)))
+          (when (== before left)
             (body
               (call diag-header 8 "unbounded target call depth")
               (return 8)))))
 
       (return 8)))
+
+  (meta elf-template
+    "Copy the ELF64 header without the x86 startup stub. Patch EM_AARCH64 and the 64 KiB segment alignment, then reuse the same temporary buffer for stack IR. Both sizes are patched after layout.")
+
+  (fn arm-header (params (work (mut-slice u8)) (tmp (ref Buffer)) (o (ref Buffer))) unit
+    (uses (write work tmp o))
+    (bounds (stack 208) (steps 268435456))
+
+    (body
+      (set! tmp.data (window work 16384 1032192))
+      (call header tmp)
+      (for i 0 120
+        (invariant (<= i 120))
+        (body
+          (call byte o (at tmp.data i))))
+
+      (call patch o 18 183 2)
+      (call patch o 112 65536 8)
+      (set! tmp.used 0)
+      (return unit)))
 
   (fn effect-image
     (params
@@ -1456,7 +1468,7 @@
       (wasm bool)
       (o (ref Buffer))) u64
     (uses linux (read src nodes) (write work o))
-    (bounds (stack 104936) (steps 1152921504606846976))
+    (bounds (stack 104928) (steps 1152921504606846976))
     (spec
       (requires (disjoint src nodes work o) (>= (len work) 2097152) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
@@ -1491,15 +1503,7 @@
           (call diag-header 7 "unsupported ARM64 run signature or Linux option")
           (return 7)))
       (var tmp Buffer)
-      (set! tmp.data (window work 16384 1032192))
-      (call header (ref tmp))
-      (for i 0 120
-        (body
-          (call byte o (at tmp.data i))))
-
-      (call patch o 18 183 2)
-      (call patch o 112 65536 8)
-      (set! tmp.used 0)
+      (call arm-header work (ref tmp) o)
       (let code (wasm-checked src nodes scratch (ref tmp)))
       (when (!= code 0) (body (return code)))
       (when (not (emit-linear (window tmp.data 0 tmp.used) o (ref abi)))
@@ -1511,7 +1515,7 @@
 
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 105408) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 105464) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))
@@ -1552,14 +1556,7 @@
                   "generic declarations and instances are not supported on the ARM64 backend\nunsupported generic form"))))))
 
       (var tmp Buffer)
-      (set! tmp.data (window work 16384 (- 1048576 16384)))
-      (call header (ref tmp))
-      (for i 0 120
-        (body
-          (call byte o (at tmp.data i))))
-
-      (call patch o 18 183 2)
-      (call patch o 112 65536 8)
+      (call arm-header work (ref tmp) o)
       (let exports (field (at nodes 2) end))
       (when
         (and
@@ -1581,7 +1578,6 @@
                   (at nodes 3)
                   "invalid 'run' entry signature for ARM64 target\nunsupported 'run' signature\ncheck parameter and return types for the ARM64 linear Core ABI"))))
           (let module-name (at nodes 1))
-          (set! tmp.used 0)
           (return
             (or
               (and
