@@ -1,8 +1,8 @@
 #!/bin/sh
 # Compare the complete deterministic transcript, never the timings.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 if [ "$#" -eq 0 ]; then
     boot=build
     ./bootstrap.sh "$boot"
@@ -13,9 +13,7 @@ else
     exit 2
 fi
 
-d=$(mktemp -d build/std-stress.XXXXXXXX)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$boot/std-stress.XXXXXXXX"
 suite=test/blade/std_stress.blade
 "$boot/blade_rel" fmt "$suite" >"$d/fmt"
 cmp "$suite" "$d/fmt"
@@ -25,7 +23,7 @@ set -- src/std/linux.blade src/std/io.blade src/std/fd_io.blade src/std/ct.blade
 "$boot/blade_rel" core "$@"
 for mode in dev release; do
     case $mode in dev) cc=$boot/blade1 ;; release) cc=$boot/blade_rel ;; esac
-    "$cc" --mode="$mode" "$@" -o "$d/$mode"
+    fresh_build "$d/$mode" "$cc" --mode="$mode" "$@"
     printf '%s ' "$mode"
     "$d/$mode" >"$d/$mode.data" 2>"$d/rates" || {
         cat "$d/rates" >&2
@@ -37,4 +35,5 @@ done
 cmp "$d/dev.data" "$d/release.data"
 IFS= read -r cases <"$d/dev.data"
 case $cases in ''|0*|*[!0-9]*) echo 'Missing stress case count' >&2; exit 1 ;; esac
-printf 'stress_cases=%s transcript_bytes=%s\n' "$cases" "$(wc -c <"$d/dev.data")"
+bytes=$(wc -c <"$d/dev.data")
+printf 'stress_cases=%s transcript_bytes=%s\n' "$cases" "$bytes"

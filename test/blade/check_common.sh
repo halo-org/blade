@@ -125,3 +125,51 @@ cli_module() {
     done <"$view"
     exit 1
 }
+
+# A dangling symlink still counts as a published output.
+no_output() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+
+# Check cleanup even inside a function called on the left of ||, where
+# errexit is disabled. Never mistake a cleanup error for a compiler exit.
+clear_output() {
+    if ! no_output "$1"; then
+        rm -f "$1" || exit $?
+        no_output "$1" || exit 1
+    fi
+}
+
+# Usage: fresh_build OUTPUT COMPILER [ARGS...]. A successful but empty
+# build must not pass cmp or let a negative verifier test reuse old bytes.
+fresh_build() {
+    fresh_image=$1; shift
+    clear_output "$fresh_image"
+    "$@" -o "$fresh_image" || return $?
+    [ -f "$fresh_image" ] && [ -s "$fresh_image" ] && [ ! -L "$fresh_image" ] || {
+        printf 'missing build output: %s\n' "$fresh_image" >&2
+        exit 1
+    }
+}
+
+# Write binary mutations without a pipeline that masks a failed printf.
+patch_bytes() {
+    printf '%b' "$3" >"$d/patch" || exit $?
+    [ -s "$d/patch" ] || exit 1
+    dd if="$d/patch" of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null || exit $?
+}
+
+expect_status() {
+    check_want=$1 check_got=0; shift
+    "$@" || check_got=$?
+    if [ "$check_got" -ne "$check_want" ]; then
+        printf 'expected exit %d, got %d: %s\n' "$check_want" "$check_got" "$*" >&2
+        return 1
+    fi
+}
+
+# Generic type and function controls use the same bad input and output names.
+reject_generic() {
+    expect_status "$@" >"$d/out" 2>"$d/err" && no_output "$d/rejected" || {
+        cat "$d/bad" "$d/out" "$d/err" >&2
+        exit 1
+    }
+}

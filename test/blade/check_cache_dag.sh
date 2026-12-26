@@ -1,16 +1,14 @@
 #!/bin/sh
 # App -> Join -> Left, Right -> Leaf. Only Left also imports Salt.
 set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 bin=${1:-build}
 cc=$bin/blade_rel
-d=$(mktemp -d "$bin/cache-dag.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$bin/cache-dag.XXXXXXXX"
 "$cc" fmt test/blade/cache_dag.blade >"$d/fmt"
 cmp test/blade/cache_dag.blade "$d/fmt"
-"$cc" --mode=release test/blade/support.blade test/blade/cache_dag.blade -o "$d/records"
+fresh_build "$d/records" "$cc" --mode=release test/blade/support.blade test/blade/cache_dag.blade
 
 # number has a single return, so callers can specialize its body. Conversely,
 # the bound on offset must come from a verified postcondition, not the body.
@@ -74,9 +72,8 @@ fail() {
     exit 1
 }
 compile() {
-    rm -f "$d/image"
     for name in $order; do set -- "$@" "$d/$name"; done
-    "$cc" "$mode" "$@" -o "$d/image" 2>"$d/log"
+    fresh_build "$d/image" "$cc" "$mode" "$@" 2>"$d/log"
 }
 inspect() {
     "$d/records" "$profile" "$2" <"$d/$1.biface" 3<"$d/$1.bproof" || fail "records for $1"
@@ -109,7 +106,7 @@ invalid() {
     for opt in '' --cache; do
         rc=0
         compile $opt || rc=$?
-        [ "$rc" = 6 ] && [ ! -e "$d/image" ] && grep -Fq "Unproved VC: $1:" "$d/log" ||
+        [ "$rc" = 6 ] && no_output "$d/image" && grep -Fq "Unproved VC: $1:" "$d/log" ||
             fail "$opt expected $1, exit $rc"
     done
     rejected=$((rejected+1))
@@ -122,7 +119,7 @@ flip() {
         "$d/records" flip "$pos" <"$d/saved" >"$file"
         rc=0
         compile --cache || rc=$?
-        [ "$rc" = 8 ] && [ ! -e "$d/image" ] && grep -Fxq "Invalid cache pair: ${file%.*}" "$d/log" ||
+        [ "$rc" = 8 ] && no_output "$d/image" && grep -Fxq "Invalid cache pair: ${file%.*}" "$d/log" ||
             fail "$file byte $pos, exit $rc"
         flips=$((flips+1))
     done
@@ -193,8 +190,10 @@ for mode in --mode=dev --mode=release --mode=trace build; do
     if [ "$profile" = 1 ]; then
         # Flip magic, metadata, payload and trailer, one bit at a time.
         for module in $all; do
-            flip "$module" biface 0 18 19 20 $(( $(wc -c <"$d/$module.biface") - 1 ))
-            flip "$module" bproof 0 8 40 72 74 $(( $(wc -c <"$d/$module.bproof") - 1 ))
+            bytes=$(wc -c <"$d/$module.biface")
+            flip "$module" biface 0 18 19 20 $((bytes - 1))
+            bytes=$(wc -c <"$d/$module.bproof")
+            flip "$module" bproof 0 8 40 72 74 $((bytes - 1))
         done
         parity 64
     fi

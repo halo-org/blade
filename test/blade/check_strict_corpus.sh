@@ -3,14 +3,11 @@
 # modulo 256 and LF. One read classifies one record. Exit 0 for normal,
 # 1 for malformed, 2 for a last-three mean of at least 75, 3 for short input.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-. test/blade/check_common.sh
-boot=${1:-build}
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
+bin=${1:-build}
 src=test/blade/strict_corpus
-tmp=$(mktemp -d "$boot/strict.XXXXXXXX")
-trap 'rm -rf "$tmp"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$bin/strict.XXXXXXXX"
 controls=0
 images=0
 runs=0
@@ -20,22 +17,22 @@ runs=0
 bundle() {
     for name in main monitor history frame layout; do
         if [ "$name" = "$edited" ]; then
-            set -- "$@" "$tmp/mutant.blade"
+            set -- "$@" "$d/mutant.blade"
         else
             set -- "$@" "$src/$name.blade"
         fi
     done
-    if [ "$1" != audit ]; then
-        rm -f "$tmp/app"
-        set -- "$@" -o "$tmp/app"
+    if [ "$1" = audit ]; then
+        "$tool" "$@"
+    else
+        fresh_build "$d/app" "$tool" "$@"
     fi
-    "$tool" "$@"
 }
 
 packet() {
-    printf '%b' "$2" >"$tmp/data"
+    printf '%b' "$2" >"$d/data"
     rc=0
-    "$tmp/app" <"$tmp/data" || rc=$?
+    "$d/app" <"$d/data" || rc=$?
     if [ "$rc" -ne "$1" ]; then
         printf '%s %s: expected %s, got %s for %s\n' "$tool" "$tier" "$1" "$rc" "$2" >&2
         exit 1
@@ -53,18 +50,18 @@ mutate() {
                 hits=$((hits + 1)) ;;
         esac
         printf '%s\n' "$line"
-    done <"$src/$1.blade" >"$tmp/mutant.blade"
+    done <"$src/$1.blade" >"$d/mutant.blade"
     [ "$hits" -eq 1 ] || { echo "expected one $1 mutation: $2" >&2; exit 1; }
 }
 
 reject() {
     want=$1 reason=$2; shift 2
-    rm -f "$tmp/app"
+    clear_output "$d/app"
     rc=0
-    bundle "$@" >"$tmp/error" 2>&1 || rc=$?
-    if [ "$rc" -ne "$want" ] || [ -e "$tmp/app" ] ||
-       { [ -n "$reason" ] && ! grep -Fq "$reason" "$tmp/error"; }; then
-        cat "$tmp/error" >&2
+    bundle "$@" >"$d/error" 2>&1 || rc=$?
+    if [ "$rc" -ne "$want" ] || ! no_output "$d/app" ||
+       { [ -n "$reason" ] && ! grep -Fq "$reason" "$d/error"; }; then
+        cat "$d/error" >&2
         printf '%s %s %s: expected %s %s, got %s\n' "$tool" "$*" "$edited" "$want" "$reason" "$rc" >&2
         exit 1
     fi
@@ -77,33 +74,32 @@ bad_vc() {
 }
 
 for file in "$src"/*.blade; do
-    "$boot/blade_rel" fmt "$file" >"$tmp/canonical"
-    cmp "$file" "$tmp/canonical"
+    "$bin/blade_rel" fmt "$file" >"$d/canonical"
+    cmp "$file" "$d/canonical"
 done
-for tool in "$boot/blade1" "$boot/blade_rel"; do
+for tool in "$bin/blade1" "$bin/blade_rel"; do
     edited=
-    bundle audit --strict >"$tmp/report"
-    if [ -f "$tmp/first" ]; then
-        cmp "$tmp/report" "$tmp/first"
+    bundle audit --strict >"$d/report"
+    if [ -f "$d/first" ]; then
+        cmp "$d/report" "$d/first"
     else
-        cp "$tmp/report" "$tmp/first"
+        cp "$d/report" "$d/first"
     fi
-    expect_output 8 grep -c '^export fn ' "$tmp/report"
-    expect_output 10 grep -Fc 'requires [proved]' "$tmp/report"
-    expect_output 10 grep -Fc 'ensures [proved]' "$tmp/report"
-    expect_output 3 grep -Fc 'invariant [proved]' "$tmp/report"
+    expect_output 8 grep -c '^export fn ' "$d/report"
+    expect_output 10 grep -Fc 'requires [proved]' "$d/report"
+    expect_output 10 grep -Fc 'ensures [proved]' "$d/report"
+    expect_output 3 grep -Fc 'invariant [proved]' "$d/report"
     # Source audit does not prove struct preservation or resource bounds.
     # The sole private invariant is mandatory in both build checks below.
-    grep -Fxq 'private struct History.Window' "$tmp/report"
-    grep -Fxq '  inv [unproved] (< self.next 3)' "$tmp/report"
-    grep -Fxq 'proved_clauses=23 unproved_clauses=1 unproved_export_clauses=0 unproved_bounds=18' "$tmp/report"
+    grep -Fxq 'private struct History.Window' "$d/report"
+    grep -Fxq '  inv [unproved] (< self.next 3)' "$d/report"
+    grep -Fxq 'proved_clauses=23 unproved_clauses=1 unproved_export_clauses=0 unproved_bounds=18' "$d/report"
     for tier in --mode=dev build; do
         bundle "$tier" --invariants
-        cp "$tmp/app" "$tmp/preserved"
+        cp "$d/app" "$d/preserved"
         bundle "$tier" --nonfunc
-        cmp "$tmp/preserved" "$tmp/app"
-        "$boot/blade1" verify "$tmp/app"
-        "$boot/blade_rel" verify "$tmp/app"
+        cmp "$d/preserved" "$d/app"
+        verify_both 0 "$d/app"
         images=$((images + 1))
         packet 0 '@xDDDD\n'
         packet 0 '@HIJK&\n'
@@ -151,7 +147,7 @@ for tool in "$boot/blade1" "$boot/blade_rel"; do
     mutate main '(stack 1024)' '(stack 8)'
     bundle --mode=dev --nonfunc
     rc=0
-    "$tool" verify "$tmp/app" || rc=$?
+    "$tool" verify "$d/app" || rc=$?
     [ "$rc" -eq 8 ]
     controls=$((controls + 1))
     reject 8 '' build --nonfunc

@@ -3,12 +3,12 @@
 # --check exercises one cold/hot/edit cycle without host timers.
 set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/.." ;; esac
+case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
+. ./test/blade/check_common.sh
 rounds=21
 if [ "${1:-}" = --check ]; then rounds=1; shift; fi
-work=$(mktemp -d)
-trap 'rm -rf "$work"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace
+work=$d
 boot=${1:-$work/bootstrap}
 if [ "$#" -eq 0 ]; then ./bootstrap.sh "$boot"; fi
 blade=$boot/blade_rel
@@ -46,12 +46,15 @@ cat >"$work/digest.blade" <<'BLADE'
           (set! used (+ used (u64 n)))))
       (return 1))))
 BLADE
-"$blade" --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade \
+fresh_build "$work/digest" "$blade" --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade \
     src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade \
-    "$work/digest.blade" -o "$work/digest"
+    "$work/digest.blade"
 vector() {
-    printf '%s' "$1" | "$work/digest" >"$work/actual"
-    printf '%s\n' "$2" | "$boot/hex0" >"$work/expected"
+    printf '%s' "$1" >"$work/input"
+    "$work/digest" <"$work/input" >"$work/actual"
+    "$boot/hex0" >"$work/expected" <<END
+$2
+END
     same "$work/actual" "$work/expected"
 }
 vector '' e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -90,24 +93,27 @@ log=$work/log
 out=$work/a.out
 cached() {
     cache_mode=$1; shift
-    "$blade" --mode="$cache_mode" --cache "$@" -o "$out" 2>"$log"
+    fresh_build "$out" "$blade" --mode="$cache_mode" --cache "$@" 2>"$log"
 }
 expect() {
-    want=$1 got=0
-    shift
-    "$@" || got=$?
-    if [ "$got" != "$want" ]; then cat "$log" >&2; echo "expected $want, got $got" >&2; exit 1; fi
+    expect_status "$@" || { cat "$log" >&2; exit 1; }
     checks=$((checks+1))
 }
 reject() {
-    rm -f "$out"
     expect "$1" cached dev "$app" "$mid" "$leaf" "$side"
-    [ ! -e "$out" ]
+    no_output "$out"
     controls=$((controls+1))
 }
 counts() {
-    [ "$(grep -c '^cache miss: ' "$log")" = "$1" ]
-    [ "$(grep -c '^cache hit: ' "$log")" = "$2" ]
+    nm=0 nh=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            'cache miss: '*) nm=$((nm+1)) ;;
+            'cache hit: '*) nh=$((nh+1)) ;;
+            *) printf 'unexpected cache message: %s\n' "$line" >&2; exit 1 ;;
+        esac
+    done <"$log"
+    [ "$nm" = "$1" ] && [ "$nh" = "$2" ] || exit 1
     checks=$((checks+2))
 }
 check_cache() {
@@ -120,13 +126,16 @@ part() {
     dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null
 }
 prefix() {
-    part "$1" 0 "$(( $(wc -c <"$1") - 32 ))"
+    bytes=$(wc -c <"$1")
+    part "$1" 0 "$((bytes - 32))"
 }
 trailer() {
-    part "$1" "$(( $(wc -c <"$1") - 32 ))" 32
+    bytes=$(wc -c <"$1")
+    part "$1" "$((bytes - 32))" 32
 }
-"$blade" --mode=dev "$@" -o "$work/plain"
-[ ! -e "$api" ] && [ ! -e "$proof" ] || exit 1
+fresh_build "$work/plain" "$blade" --mode=dev "$@"
+no_output "$api"
+no_output "$proof"
 check_cache 4 0 dev "$@"
 same "$work/plain" "$out"
 expect 42 "$out"
@@ -149,13 +158,13 @@ done
 check_cache 0 4 dev "$@"
 same "$work/plain" "$out"
 rm "$work"/*.biface "$work"/*.bproof
-"$boot/blade0" --mode=dev --cache "$leaf" "$mid" "$side" "$app" -o "$out" 2>"$log"
+fresh_build "$out" "$boot/blade0" --mode=dev --cache "$leaf" "$mid" "$side" "$app" 2>"$log"
 counts 4 0
 for f in "$work/orig/"*; do same "$f" "$work/${f##*/}"; done
 
 # Changed bytes, truncation, missing pair, symlink and re-sealed invalid proof.
 for f in "$api" "$proof"; do
-    printf X | dd of="$f" bs=1 seek=12 conv=notrunc 2>/dev/null
+    patch_bytes "$f" 12 X
     reject 8
     cp "$work/orig/${f##*/}" "$f"
 done
@@ -177,7 +186,7 @@ reject_proof() {
     reject "$1"
     cp "$saved_proof" "$proof"
 }
-[ "$(wc -c <"$proof")" -eq 110 ]
+expect_output 110 wc -c <"$proof"
 {
     part "$proof" 0 72
     printf '\004\200'
@@ -189,14 +198,14 @@ reject_proof() {
 seal_proof
 check_cache 0 4 dev "$@"
 same "$work/plain" "$out"
-printf '\001' | dd of="$work/prefix" bs=1 seek=81 conv=notrunc 2>/dev/null
+patch_bytes "$work/prefix" 81 '\001'
 reject_proof 6
 # A re-sealed short record must not read into the trailer or next module.
 part "$proof" 0 76 >"$work/prefix"
 reject_proof 6
 # Keep every key and checksum valid, change only the kernel rule in record one.
 prefix "$proof" >"$work/prefix"
-printf '\377' | dd of="$work/prefix" bs=1 seek=74 conv=notrunc 2>/dev/null
+patch_bytes "$work/prefix" 74 '\377'
 reject_proof 6
 { prefix "$proof"; printf 'trailing'; } >"$work/prefix"
 reject_proof 8
@@ -248,7 +257,7 @@ module "$profile/main.blade" Entry main '' 42
 for policy in '' '(meta stack-fuel 1)' ''; do
     printf '(module Extra (export zed) (import) (fn zed (params) u64 %s (bounds (stack 64) (steps 64)) (body (return 0))))\n' \
         "$policy" >"$profile/side.blade"
-    "$blade" --mode=release "$profile/"*.blade -o "$work/plain"
+    fresh_build "$work/plain" "$blade" --mode=release "$profile/"*.blade
     check_cache 6 0 release "$profile/"*.blade
     same "$work/plain" "$out"
     check_cache 0 6 release "$profile/"*.blade
@@ -281,6 +290,7 @@ time_build() {
     phase=$1 misses=$2 hits=$3 result=$4
     shift 4
     if [ "$phase" != plain ]; then set -- --cache "$@"; fi
+    clear_output "$out"
     if [ "$rounds" -gt 1 ]; then start=$("$work/timer"); fi
     "$blade" --mode=release "$@" -o "$out" 2>"$log"
     if [ "$rounds" -gt 1 ]; then
@@ -288,6 +298,7 @@ time_build() {
         [ "$end" -gt "$start" ]
         echo $((end-start)) >>"$work/$phase.ns"
     fi
+    [ -s "$out" ]
     counts "$misses" "$hits"
     case $phase in
         plain) cp "$out" "$work/plain" ;;
@@ -313,16 +324,23 @@ done
 printf 'cache_checks=%d cache_controls=%d\n' "$checks" "$controls"
 if [ "$rounds" -eq 1 ]; then exit 0; fi
 median_us() {
-    set -- $(cat "$work/$1.ns")
+    samples=$work/$1.ns
+    set --
+    while IFS= read -r point; do
+        case $point in ''|0*|*[!0-9]*) exit 1 ;; esac
+        set -- "$@" "$point"
+    done <"$samples" || exit $?
     [ "$#" = "$rounds" ] || exit 1
-    ns=$(median_ns "$@")
+    ns=$(median_ns "$@") || exit $?
     printf '%d\n' "$((ns / 1000))"
 }
-plain=$(median_us plain)
-cold=$(median_us cold)
-hot=$(median_us hot)
-edit=$(median_us edited)
-api=$(median_us interface)
+set --
+for phase in plain cold hot edited interface; do
+    us=$(median_us "$phase")
+    case $phase in cold) cold=$us ;; hot) hot=$us ;; esac
+    value=$(decimal3 "$us")
+    set -- "$@" "$value"
+done
+ratio=$(ratio3 "$cold" "$hot")
 printf '48 modules, median of %d: uncached %s ms, cold %s ms, hot %s ms, one body edit %s ms, one interface edit %s ms (%sx cold/hot)\n' \
-    "$rounds" "$(decimal3 "$plain")" "$(decimal3 "$cold")" "$(decimal3 "$hot")" \
-    "$(decimal3 "$edit")" "$(decimal3 "$api")" "$(ratio3 "$cold" "$hot")"
+    "$rounds" "$@" "$ratio"
