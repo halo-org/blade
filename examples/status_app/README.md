@@ -114,10 +114,10 @@ all scratch bytes on a zero return.
 
 | Function | Stack bytes | Structural steps | Heap bytes |
 | --- | ---: | ---: | ---: |
-| `Status.session` | 4,032 | 2,514,788,360 | 0 |
-| `StatusDriver.drive` | 7,008 | 2,520,367,803 | 0 |
-| `App.app` | 7,048 | 2,520,367,812 | 0 |
-| `ReplayStatus.main` | 10,552 | 1,391,388,219,876 | 0 |
+| `Status.session` | 4,032 | 2,506,946,796 | 0 |
+| `StatusDriver.drive` | 7,008 | 2,512,537,515 | 0 |
+| `App.app` | 7,048 | 2,512,537,524 | 0 |
+| `ReplayStatus.main` | 10,552 | 1,387,007,223,276 | 0 |
 
 Shared functions cover the more expensive binding. The standard Linux entry
 has a separate ceiling shared with other applications. The test lowers each
