@@ -33,9 +33,9 @@
       (when (<= c 57) (body (return (- c 48))))
       (return (- c 87))))
 
-  (fn cell (params (table (slice u8)) (i u32)) u32
+  (fn cell8 (params (table (slice u8)) (i u32)) u32
     (uses (read table))
-    (bounds (stack 64) (steps 64))
+    (bounds (stack 64) (steps 56))
     (spec
       (requires (< i (/ (len table) 2)) (hex-table table) (< i 196608))
       (ensures (< result 256)))
@@ -44,16 +44,15 @@
       (let pos (* i 2))
       (return (| (<< (nibble (at table pos)) 4) (nibble (at table (+ pos 1)))))))
 
-  (fn row-start (params (rows (slice u8)) (state u32)) u32
-    (uses (read rows))
-    (bounds (stack 112) (steps 160))
+  (fn cell16 (params (table (slice u8)) (i u32)) u32
+    (uses (read table))
+    (bounds (stack 104) (steps 136))
     (spec
-      (requires (< state (/ (len rows) 4)) (hex-table rows) (< state 256))
+      (requires (< (+ i 1) (/ (len table) 2)) (hex-table table) (< i 196607))
       (ensures (< result 65536)))
 
     (body
-      (let p (* state 2))
-      (return (| (<< (cell rows p) 8) (cell rows (+ p 1))))))
+      (return (| (<< (cell8 table i) 8) (cell8 table (+ i 1))))))
 
   (meta table
     "Row stores big-endian u16 edge indices. Each expanded u16 action packs two byte states. Expand the 288 sparse LL(1) edges once per input, not once per token. 90 states times 57 column classes.")
@@ -77,21 +76,23 @@
       (for k 0 kinds
         (invariant (<= k BadToken))
         (body
-          (put columns k (cell Column k))))
+          (put columns k (cell8 Column k))))
 
+      (var first u64 (cell16 rows 0))
       (for state 0 90
         (invariant (<= state 90))
         (body
-          (let first (row-start rows state))
-          (let end (u64 (row-start rows (+ state 1))))
+          (let end (u64 (cell16 rows (* (+ state 1) 2))))
           (assert (<= end 288))
           (for i first end
             (invariant (<= i 288))
             (body
               (let pos (* 3 i))
               (put actions
-                (+ (* state 57) (cell edges pos))
-                (| (<< (cell edges (+ pos 1)) 8) (cell edges (+ pos 2))))))))
+                (+ (* state 57) (cell8 edges pos))
+                (cell16 edges (+ pos 1)))))
+
+          (set! first end)))
 
       (return unit)))
 
@@ -159,7 +160,7 @@
               (return 0)))
           (set! prev (+ (u64 t.start) t.size))
           (when (> prev 16777216) (body (return 0)))
-          (let action (u32 (at actions (+ (* state 57) (at columns k)))))
+          (let action (transition actions columns state k))
           (when (== action 0) (body (return 0)))
           (set! flat (+ flat 1))
           (if (== k TokClose)
@@ -228,66 +229,46 @@
           (when (== reason 0)
             (body
               (let t (ref (at tokens i)))
-              (let k t.kind)
-              (if (or (>= k BadToken) (or (< t.start prev) (== t.size 0)))
+              (let bad (or (>= t.kind BadToken) (or (< t.start prev) (== t.size 0))))
+              (set! prev (+ (u64 t.start) t.size))
+              (var action u32 0)
+              (when (not bad)
                 (body
-                  (set! reason 3)
-                  (set! fail-idx i))
+                  (set! action (transition actions columns state t.kind))))
+              (cond
+                (on bad (body (set! reason 3)))
+                (on (> prev 16777216) (body (set! reason 2)))
+                (on (and (== t.kind TokClose) (== depth 0))
+                  (body
+                    (set! reason 4)
+                    (set! need-exp (== action 0))))
+                (on (== action 0)
+                  (body
+                    (set! need-exp true)
+                    (set! reason 3)
+                    (when (and (== state 0) (== depth 0)) (body (set! reason 7)))))
+                (on (== t.kind TokClose)
+                  (body
+                    (set! depth (- depth 1))
+                    (set! state (at open-state depth))))
+                (on (<= action 255) (body (set! state action)))
+                (on (>= depth 256) (body (set! reason 5)))
                 (body
-                  (set! prev (+ (u64 t.start) t.size))
-                  (if (> prev 16777216)
-                    (body
-                      (set! reason 2)
-                      (set! fail-idx i))
-                    (body
-                      (let action (u32 (at actions (+ (* state 57) (at columns k)))))
-                      (if (== action 0)
-                        (body
-                          (set! reason 3)
-                          (when (and (== state 0) (== depth 0)) (body (set! reason 7)))
-                          (when (and (== k TokClose) (== depth 0))
-                            (body
-                              (set! reason 4)))
-                          (set! fail-idx i)
-                          (set! need-exp true))
-                        (body
-                          (if (== k TokClose)
-                            (body
-                              (if (== depth 0)
-                                (body
-                                  (set! reason 4)
-                                  (set! fail-idx i))
-                                (body
-                                  (set! depth (- depth 1))
-                                  (set! state (u64 (at open-state depth))))))
-                            (body
-                              (if (> action 255)
-                                (body
-                                  (if (>= depth 256)
-                                    (body
-                                      (set! reason 5)
-                                      (set! fail-idx i))
-                                    (body
-                                      (put open-state depth (& action 255))
-                                      (put open-tok depth (u32 i))
-                                      (set! depth (+ depth 1))
-                                      (set! state (>> action 8)))))
-                                (body
-                                  (set! state action)))))))))))))))
+                  (put open-state depth (& action 255))
+                  (put open-tok depth i)
+                  (set! depth (+ depth 1))
+                  (set! state (>> action 8))))
+              (when (!= reason 0) (body (set! fail-idx i)))))))
 
       (when (and (== reason 0) (or (!= depth 0) (!= state 0)))
         (body
           (set! reason 6)
-          (set! fail-idx limit)
           (set! need-exp true)))
       (put out 0 (u32 reason))
       (when (== reason 0) (body (return 0)))
       (put out 1 (u32 fail-idx))
-      (if (> depth 0)
-        (body
-          (put out 2 (at open-tok (- depth 1))))
-        (body
-          (put out 2 0xffffffff)))
+      (put out 2 0xffffffff)
+      (when (> depth 0) (body (put out 2 (at open-tok (- depth 1)))))
       (put out 3 (u32 state))
       (var found u64 0)
       (when need-exp
@@ -295,7 +276,7 @@
           (for cand 0 80
             (invariant (<= cand 80) (<= found cand))
             (body
-              (when (!= (at actions (+ (* state 57) (at columns cand))) 0)
+              (when (!= (transition actions columns state cand) 0)
                 (body
                   (put out (+ 5 found) (u32 cand))
                   (set! found (+ found 1))))))))
