@@ -48,6 +48,32 @@ Pass the files for all imports, including [standard library](../src/std/)
 modules, to `build`. A native executable needs one exported `main` with no
 parameters and a `u64` result. Libraries need no entry point for `audit`.
 
+To keep a module free of ambient effects, put `(pure)` immediately after
+its name. This example reads only the caller's buffer:
+
+```blade
+(module Size
+  (pure)
+  (export size)
+  (import)
+
+  (fn size (params (s (slice u8))) u64
+    (uses (read s))
+    (bounds (stack 64) (steps 64))
+    (spec
+      (ensures (== result (len s))))
+
+    (body
+      (return (len s)))))
+```
+
+`build`, `check` and `audit` enforce the [purity boundary](architecture.md#sans-io)
+across calls, including calls into unmarked modules. Supply all imported
+modules to these commands. Pure functions can update explicit `write`
+parameters. They cannot read the clock, allocate heap memory or do I/O.
+Move those operations into a separate driver. `core` and `fmt` only check
+syntax. The bootstrap interpreter erases the marker without checking it.
+
 Write operators first: `(+ x 1)`, not `x + 1`. Source is ASCII. Integers
 use decimal without leading zeros or hexadecimal with `0x`. Byte strings
 support `\n`, `\"` and `\\`. Use `(meta purpose "...")` for a module note.
