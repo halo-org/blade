@@ -1,7 +1,6 @@
 #!/bin/sh
 # Run the same 1024 three-member schedules in both verified profiles.
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 cc=$bin/blade_rel
 lib=src/std/consensus.blade
 test=test/blade/std_consensus.blade
@@ -12,11 +11,11 @@ audits=0
 grep -Fxq 'trust Consensus' "$d/audit"
 expect_miss 'unexpected capability in Consensus' grep -E 'linux|[(]axiom ' "$lib"
 for mode in --mode=dev build; do
+    rm -f "$d/app"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$lib" "$test" -o "$d/app"
-    "$bin/blade1" verify "$d/app"
-    "$cc" verify "$d/app"
+    verify_both 0 "$d/app"
     audits=$((audits + 2))
     "$d/app"
 done
@@ -61,12 +60,13 @@ done <"$lib"
 mutate '(steps 491)' '(steps 490)'
 reject --nonfunc 53 'steps budget: raft-receive'
 mutate '(stack 496)' '(stack 488)'
-reject --nonfunc 8 ''
+reject --nonfunc 8 'CFG peak requires'
 
 # Temporal safety is checked by execution, not the struct proof. These
 # mutants still satisfy the local invariants and must reach an assertion.
 trap_mutant() {
     mutate "$1" "$2"
+    rm -f "$d/bad"
     "$cc" build --nonfunc "$d/mutant.blade" "$test" -o "$d/bad"
     status=0
     "$d/bad" || status=$?

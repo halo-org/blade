@@ -1,8 +1,7 @@
 #!/bin/sh
 # The standalone image uses the exact slot and batch logic from IoUring.
 # No kernel setup or syscall axiom is needed to exercise ownership.
-export CDPATH=
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 cc=$bin/blade_rel
 lib=src/std/io_uring.blade
 suite=test/blade/std_io_uring.blade
@@ -72,12 +71,13 @@ suite=test/blade/std_io_uring.blade
 BLADE
 } >"$d/ledger.blade"
 
+set -f
 controls=0 verified=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/pure"
     "$cc" "$mode" --nonfunc --invariants "$d/ledger.blade" -o "$d/pure"
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/pure"
-        "$cc" verify "$d/pure"
+        verify_both 0 "$d/pure"
         verified=$((verified+2))
     fi
     "$d/pure"
@@ -93,6 +93,7 @@ done
 
 # Each of the three field obligations must fail closed without its guard.
 for guard in '(assert (<= n 8))' '(assert (<= n l.issued))' '(assert (<= word 65535))'; do
+    expect_output 1 grep -Fc "$guard" "$d/ledger.blade"
     while IFS= read -r line; do
         case $line in *"$guard") continue ;; esac
         printf '%s\n' "$line"
@@ -128,15 +129,12 @@ for mode in --mode=dev --mode=release build; do
     fi
     [ "$status" = 0 ] || exit 1
     if [ "$mode" != --mode=release ]; then
-        for verifier in "$bin/blade1" "$cc"; do
-            status=0
-            "$verifier" verify "$d/$mode" || status=$?
-            [ "$status" = "$expect" ] || exit 1
-        done
+        verify_both "$expect" "$d/$mode"
     fi
     output=$("$d/$mode")
     printf '%s\n' "$output"
     set -- $output
+    [ "$#" -gt 0 ]
     case $1 in
         setup_errno=1|setup_errno=38)
             [ "$#" = 1 ] || exit 1

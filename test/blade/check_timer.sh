@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/timer.blade
 suite=test/blade/std_timer.blade
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/audit"
@@ -11,13 +10,13 @@ expect_miss 'unexpected capability in Timers' grep -Eq '\(axiom |\(trust |\(uses
 # insertion log, including the entire heap representation after every step.
 images=0 audits=0 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/image"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/image"
     # The raw tuned tier checks execution parity, not machine certification.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/image"
-        "$bin/blade_rel" verify "$d/image"
+        verify_both 0 "$d/image"
         audits=$((audits+2))
     fi
     "$d/image"
@@ -28,16 +27,20 @@ done
 # not just a malformed program or a later step/stack budget rejection.
 for target in schedule:allocated schedule:count schedule:serial cancel:count; do
     fn=${target%:*} field=${target#*:}
-    selected=no
+    selected=no changed=0
     while IFS= read -r line; do
         case $line in
             "  (fn $fn "*) selected=yes ;;
             '  (fn '*) selected=no ;;
             *"(set! q.$field "*)
-                if [ "$selected" = yes ]; then line="      (set! q.$field 0xffffffffffffffff)"; fi ;;
+                if [ "$selected" = yes ]; then
+                    line="      (set! q.$field 0xffffffffffffffff)"
+                    changed=$((changed+1))
+                fi ;;
         esac
         printf '%s\n' "$line"
     done <"$lib" >"$d/invalid.blade"
+    [ "$changed" -eq 1 ]
     for flag in --invariants --nonfunc; do
         status=0
         "$cc" build "$flag" "$d/invalid.blade" "$suite" -o "$d/bad" 2>"$d/error" || status=$?
@@ -49,32 +52,13 @@ done
 
 # Pin both independently enforced bounds on the common heap repair path.
 for bound in steps stack; do
-    selected=no
-    while IFS= read -r line; do
-        case $line in
-            '  (fn sift '*) selected=yes ;;
-            '    (bounds '*)
-                if [ "$selected" = yes ]; then
-                    stack=${line#*'(stack '}
-                    stack=${stack%%')'*}
-                    steps=${line##* }
-                    steps=${steps%%')'*}
-                    case $bound in
-                        steps) steps=$((steps-1)) ;;
-                        stack) stack=$((stack-1)) ;;
-                    esac
-                    line="    (bounds (stack $stack) (heap 0) (steps $steps))"
-                    selected=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/short.blade"
+    lower_bound sift "$bound" <"$lib" >"$d/short.blade"
     status=0
     "$cc" build --nonfunc "$d/short.blade" "$suite" -o "$d/bad" 2>"$d/error" || status=$?
     [ ! -e "$d/bad" ] || exit 1
     case $bound in
         steps) [ "$status" -eq 53 ]; grep -Fxq 'steps budget: sift' "$d/error" ;;
-        stack) [ "$status" -eq 8 ] ;;
+        stack) [ "$status" -eq 8 ]; grep -Fq 'CFG peak requires' "$d/error" ;;
     esac
     controls=$((controls+1))
 done

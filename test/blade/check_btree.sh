@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/btree.blade
 suite=test/blade/std_btree.blade
 cc=$bin/blade_rel
@@ -11,13 +10,13 @@ expect_miss 'unexpected linux dependency in BTrees' grep -q 'linux' "$lib"
 
 audits=0 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/test"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
     # build is audited Release. Tuned Release checks execution parity only.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/test"
-        "$bin/blade_rel" verify "$d/test"
+        verify_both 0 "$d/test"
         audits=$((audits + 2))
     fi
     "$d/test"
@@ -69,11 +68,13 @@ reject --nonfunc 53
 grep -Fxq 'steps budget: btree-insert' "$d/error"
 mutate btree-insert '(stack 360)' '(stack 352)'
 reject --nonfunc 8
+grep -Fq 'CFG peak requires' "$d/error"
 
 # These changes preserve the declared bounds. The differential oracle, not
 # the static verifier, must catch the incorrect split, borrowing and scan.
 trap_mutant() {
     mutate "$@"
+    rm -f "$d/wrong"
     "$cc" build --nonfunc "$d/mutant.blade" "$suite" -o "$d/wrong"
     status=0
     "$d/wrong" || status=$?

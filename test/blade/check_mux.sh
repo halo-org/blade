@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/mux.blade
 suite=test/blade/std_mux.blade
 cc=$bin/blade_rel
@@ -13,14 +12,14 @@ grep -Fq '(inv (<= self.buffered 66))' "$d/view"
 
 audits=0 controls=0
 for mode in --mode=dev build --mode=trace --mode=release; do
+    rm -f "$d/run"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/run"
     # build produces audited Release. Tuned Release is an execution-only
     # cross-check outside the machine verifier's instruction subset.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/run"
-        "$cc" verify "$d/run"
+        verify_both 0 "$d/run"
         audits=$((audits + 2))
     fi
     "$d/run" 2>/dev/null
@@ -46,14 +45,17 @@ for field in tx rx buffered send receive; do
         buffered) fn=mux-step ;;
         send|receive) fn=advance ;;
     esac
+    changed=0
     while IFS= read -r line; do
         case $field:$line in
-            tx:*'(assert (<= tx 64))'|rx:*'(assert (<= rx 64))'|buffered:*'(assert (<= n 66))') continue ;;
-            send:*'(set! s.tx next))') line='          (set! s.tx 65))' ;;
-            receive:*'(set! s.rx next)))') line='          (set! s.rx 65)))' ;;
+            tx:*'(assert (<= tx 64))'|rx:*'(assert (<= rx 64))'|buffered:*'(assert (<= n 66))')
+                changed=$((changed+1)); continue ;;
+            send:*'(set! s.tx next))') line='          (set! s.tx 65))'; changed=$((changed+1)) ;;
+            receive:*'(set! s.rx next)))') line='          (set! s.rx 65)))'; changed=$((changed+1)) ;;
         esac
         printf '%s\n' "$line"
     done <"$lib" >"$d/bad.blade"
+    [ "$changed" -eq 1 ]
     for flag in --invariants --nonfunc; do
         reject 6 "$flag"
         grep -Fq "Unproved VC: struct invariant $fn:" "$d/error"
@@ -63,25 +65,13 @@ done
 # A one-unit cut to any library bound must also fail strict build.
 for fn in mux-init mux-stream advance apply-frame mux-send mux-step; do
     for cost in steps stack; do
-        active=no
-        while IFS= read -r line; do
-            case $line in
-                "  (fn $fn"|"  (fn $fn "*) active=yes ;;
-                '    (bounds '*)
-                    if [ "$active" = yes ]; then
-                        tail=${line#*"($cost "}
-                        value=${tail%%")"*}
-                        line=${line%"$tail"}$((value - 1))${tail#"$value"}
-                        active=no
-                    fi ;;
-            esac
-            printf '%s\n' "$line"
-        done <"$lib" >"$d/bad.blade"
+        lower_bound "$fn" "$cost" <"$lib" >"$d/bad.blade"
         if [ "$cost" = steps ]; then
             reject 53 --nonfunc
             grep -Fxq "steps budget: $fn" "$d/error"
         else
             reject 8 --nonfunc
+            grep -Fq 'CFG peak requires' "$d/error"
         fi
     done
 done

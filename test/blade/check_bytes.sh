@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/bytes.blade
 test=test/blade/std_bytes.blade
 ./check.sh --built "$bin" "$lib" "$test" >/dev/null
@@ -37,6 +36,7 @@ BLADE
 
 runs=0 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/program"
     cc=$bin/blade_rel
     set -- "$lib" "$test"
     if [ "$mode" = --mode=dev ]; then
@@ -46,8 +46,7 @@ for mode in --mode=dev build --mode=release; do
     "$cc" "$mode" --nonfunc "$@" -o "$d/program"
     # Raw Release adds execution coverage beyond the audited instruction set.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/program"
-        "$bin/blade_rel" verify "$d/program"
+        verify_both 0 "$d/program"
     fi
     "$d/program"
     runs=$((runs + 1))

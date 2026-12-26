@@ -1,11 +1,12 @@
 #!/bin/sh
 # Supply a bootstrap directory or build one from scratch.
-. "${0%/*}/check_common.sh"
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 private_build "$@"
 lib=src/std/sha512.blade
 vectors=test/blade/std_sha512.blade
 entry=test/blade/ct_verify_sha512.blade
-"$cc" core "$lib" "$vectors" "$entry"
+"$cc" core "$lib" "$entry"
+"$cc" core "$lib" "$vectors"
 "$cc" audit "$lib" >"$d/audit"
 grep -Fxq 'trust Sha512' "$d/audit"
 check_ct_metadata "$lib"
@@ -16,39 +17,35 @@ done
 
 # Give SHA-512 one step less than its structural cost. Separately, halve
 # the compression function's stack budget without changing any code.
-shorten() {
-    target=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $1 "*) target=yes ;;
-            '    (bounds '*)
-                if [ "$target" = yes ]; then
-                    steps=${line##* }
-                    steps=${steps%%')'*}
-                    stack=${line#*'(stack '}
-                    stack=${stack%%')'*}
-                    case $2 in
-                        steps) steps=$((steps - 1)) ;;
-                        stack) stack=$((stack / 2)) ;;
-                    esac
-                    printf '    (bounds (stack %d) (steps %d))\n' "$stack" "$steps"
-                    target=no
-                    continue
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib"
-}
-shorten sha512 steps >"$d/steps.blade"
-shorten compress stack >"$d/stack.blade"
-
-# The two SHA-512 outputs agree, but a branch on those bytes is secret.
+lower_bound sha512 steps <"$lib" >"$d/steps.blade"
+active=no changed=0
 while IFS= read -r line; do
     case $line in
-        *'(assert (sha384 msg small))'*) line='      (assert (== (at out 0) (at split 0)))' ;;
+        '  (fn compress '*) active=yes ;;
+        '  (fn '*) active=no ;;
+        '    (bounds (stack '*)
+            if [ "$active" = yes ]; then
+                tail=${line#*'(stack '}
+                stack=${tail%%')'*}
+                line="    (bounds (stack $((stack / 2)))${tail#*')'}"
+                changed=$((changed+1))
+            fi ;;
+    esac
+    printf '%s\n' "$line"
+done <"$lib" >"$d/stack.blade"
+[ "$changed" -eq 1 ]
+
+# The two SHA-512 outputs agree, but a branch on those bytes is secret.
+changed=0
+while IFS= read -r line; do
+    case $line in
+        *'(assert (sha384 msg small))'*)
+            changed=$((changed+1))
+            line='      (assert (== (at out 0) (at split 0)))' ;;
     esac
     printf '%s\n' "$line"
 done <"$entry" >"$d/secret.blade"
+[ "$changed" -eq 1 ]
 
 # Enforce publication as well as independent verification of both tiers.
 "$cc" build --nonfunc "$lib" "$vectors" -o "$d/gated"
@@ -57,6 +54,7 @@ done <"$entry" >"$d/secret.blade"
 verify_both 0 "$d/closed"
 "$d/closed"
 for mode in dev release; do
+    rm -f "$d/vectors" "$d/ct" "$d/secret" "$d/stack"
     case $mode in dev) compiler=$bin/blade1 ;; release) compiler=$cc ;; esac
     "$compiler" "--mode=$mode" --nonfunc "$lib" "$vectors" -o "$d/vectors"
     "$d/vectors"
@@ -69,7 +67,9 @@ for mode in dev release; do
     "$d/secret"
     verify_both 8 "$d/secret"
     "$compiler" "--mode=$mode" --nonfunc "$d/stack.blade" "$entry" -o "$d/stack"
-    verify_both 8 "$d/stack"
+    [ -s "$d/stack" ]
+    verify_both 8 "$d/stack" 2>"$d/error"
+    grep -Fq 'CFG peak requires' "$d/error"
     status=0
     "$compiler" "--mode=$mode" --nonfunc "$d/steps.blade" "$entry" \
         -o "$d/rejected" 2>"$d/error" || status=$?
@@ -92,7 +92,7 @@ for len in 1 111 112 127 128 129 256; do
     "$d/trace" "$left" "$left" 2>"$d/a"
     "$d/trace" "$left" "$right" 2>"$d/b"
     "$d/trace" "$right" "$left" 2>"$d/c"
-    bytes=$(wc -c <"$d/a")
+    bytes=$(wc -c <"$d/a") || exit $?
     [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
     cmp "$d/a" "$d/b"
     cmp "$d/a" "$d/c"
@@ -102,7 +102,7 @@ for len in 1 111 112 127 128 129 256; do
         expect_miss 'Missing SHA-512 trace variation across the padding boundary' cmp -s "$d/a" "$d/short"
     fi
 done
-count=$(grep -Ec '^      [(]call vector( |$)' "$vectors")
+count=$(grep -Ec '^      [(]call vector( |$)' "$vectors") || exit $?
 [ "$count" -eq 16 ]
 printf 'sha512_vectors=%d sha512_mutations=%d sha512_splits=257 sha512_invalid_lengths=5 ' \
     "$count" "$((8 * (64 + 48)))"

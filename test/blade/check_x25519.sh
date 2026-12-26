@@ -1,9 +1,8 @@
 #!/bin/sh
 # RFC 7748 X25519. Add --million for the slow Section 5.2 Release test.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 bin=build
 if [ "${1:-}" = --built ]; then
     shift
@@ -19,9 +18,7 @@ if [ "$#" -gt 0 ]; then
     exit 2
 fi
 
-d=$(mktemp -d "$bin/x25519.XXXXXXXX")
-trap 'wait; rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$bin/x25519.XXXXXXXX"
 lib=src/std/x25519.blade
 test=test/blade/std_x25519.blade
 proof=test/blade/ct_verify_x25519.blade
@@ -42,6 +39,7 @@ checks=0
 for mode in dev release; do
     case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
     for entry in test/blade/ct_verify_entry.blade "$proof"; do
+        rm -f "$d/ct"
         "$cc" --mode="$mode" --nonfunc "$lib" "$entry" -o "$d/ct"
         verify_both 0 "$d/ct"
         "$d/ct"
@@ -59,6 +57,7 @@ done
 
 # Both RFC runs and the trace comparison only read the finished images.
 # Join before reporting success; the exit trap also waits on errors.
+trap 'trap "" HUP INT TERM; wait; rm -rf "$d" || exit 1' 0
 (
     for mode in dev release; do
         if [ "$mode" = release ] && [ "$slow" = 1 ]; then
@@ -80,12 +79,12 @@ trace() {
     point=cccccccccccccccccccccccccccccccc
     "$d/trace" "$scalar" "$point" >"$d/out" 2>"$d/trace.$2"
     "$d/release" "$scalar" "$point" >"$d/key.$2"
-    [ "$(wc -c <"$d/key.$2")" -eq 32 ]
+    expect_output 32 wc -c <"$d/key.$2"
     cmp "$d/out" "$d/key.$2"
 }
 trace aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1
 trace BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB 2
-bytes=$(wc -c <"$d/trace.1")
+bytes=$(wc -c <"$d/trace.1") || exit $?
 [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
 cmp "$d/trace.1" "$d/trace.2"
 expect_miss 'X25519 produced identical keys for both trace runs' cmp -s "$d/key.1" "$d/key.2"

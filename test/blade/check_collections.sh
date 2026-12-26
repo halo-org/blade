@@ -1,20 +1,19 @@
 #!/bin/sh
-export CDPATH=
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/collections.blade
 suite=test/blade/std_collections.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
 
 runs=0 audits=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/test"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$lib" "$suite" -o "$d/test"
     # build is audited Release. The extra raw Release run checks optimized
     # execution, which can use instructions outside the audit subset.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/test"
-        "$bin/blade_rel" verify "$d/test"
+        verify_both 0 "$d/test"
         audits=$((audits+2))
     fi
     "$d/test"

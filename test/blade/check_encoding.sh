@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/encoding.blade
 test=test/blade/std_encoding.blade
 proof=test/blade/ct_verify_encoding.blade
@@ -14,16 +13,16 @@ done
 # the non-CT vector assertions, for the native constant-time certificate.
 verified=0
 for mode in dev release; do
+    rm -f "$d/proof" "$d/test"
     case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
     "$cc" --mode="$mode" --nonfunc "$lib" "$proof" -o "$d/proof"
-    for verifier in "$bin/blade1" "$bin/blade_rel"; do
-        "$verifier" verify "$d/proof"
-        verified=$((verified + 1))
-    done
+    verify_both 0 "$d/proof"
+    verified=$((verified + 2))
     "$d/proof"
     "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/test"
     "$d/test"
 done
+rm -f "$d/test"
 "$bin/blade_rel" build --nonfunc "$lib" "$test" -o "$d/test"
 "$d/test"
 

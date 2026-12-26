@@ -1,9 +1,7 @@
 #!/bin/sh
 # No host parser or generator. Run the same event, split and retry checks
 # in both raw modes and in an audited Release build.
-export CDPATH=
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/json.blade
 runner=test/blade/std_json.blade
 set -- src/std/utf8.blade src/std/io.blade
@@ -19,9 +17,11 @@ reject() {
         echo "$mode $fn: expected rejection $expected, got $rc" >&2
         exit 1
     fi
+    if [ "$expected" = 8 ]; then grep -Fq 'CFG peak requires' "$d/err"; fi
 }
 images=0 steps=0 stacks=0
 for mode in --mode=dev --mode=release build; do
+    rm -f "$d/test"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$@" "$lib" "$runner" -o "$d/test"
@@ -37,8 +37,9 @@ for mode in --mode=dev --mode=release build; do
         if [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$@" "$d/reduced" "$runner" -o "$d/rejected"
         else
-            "$cc" "$mode" --nonfunc "$@" "$d/reduced" "$runner" -o "$d/small"
-            reject 8 "$cc" verify "$d/small"
+            "$cc" "$mode" --nonfunc "$@" "$d/reduced" "$runner" -o "$d/$mode.$fn"
+            [ -s "$d/$mode.$fn" ]
+            reject 8 "$cc" verify "$d/$mode.$fn"
         fi
         stacks=$((stacks+1))
     done

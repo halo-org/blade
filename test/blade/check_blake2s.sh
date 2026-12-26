@@ -1,11 +1,12 @@
 #!/bin/sh
 # No arguments: cold bootstrap. Pass a bootstrap directory to reuse a build.
-. "${0%/*}/check_common.sh"
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 private_build "$@"
 lib=src/std/blake2s.blade
 vectors=test/blade/std_blake2s.blade
 entry=test/blade/ct_verify_blake2s.blade
-"$cc" core "$lib" "$vectors" "$entry"
+"$cc" core "$lib" "$entry"
+"$cc" core "$lib" "$vectors"
 "$cc" audit "$lib" >"$d/audit"
 grep -Fxq 'trust Blake2s' "$d/audit"
 for src in "$lib" "$vectors" "$entry"; do
@@ -23,6 +24,7 @@ lower_bound blake2s steps <"$lib" >"$d/short.blade"
 "$cc" build --nonfunc "$lib" "$vectors" -o "$d/gated"
 "$d/gated"
 for mode in dev release; do
+    rm -f "$d/vectors" "$d/ct"
     case $mode in dev) compiler=$bin/blade1 ;; release) compiler=$cc ;; esac
     "$compiler" "--mode=$mode" --nonfunc "$lib" "$vectors" -o "$d/vectors"
     "$d/vectors"
@@ -69,7 +71,7 @@ for n in 0 1 63 64 65 127 128 129; do
         expect_miss 'BLAKE2s: missing public block-count variation' cmp -s "$d/a" "$d/block"
     fi
 done
-count=$(grep -Ec '^      [(]call vector( |$)' "$vectors")
+count=$(grep -Ec '^      [(]call vector( |$)' "$vectors") || exit $?
 [ "$count" -eq 15 ]
 printf 'blake2s_vectors=%d blake2s_digest_mutations=%d blake2s_trace_pairs=%d ' \
     "$count" "$((count * 32))" "$pairs"
