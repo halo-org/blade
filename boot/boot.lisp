@@ -44,9 +44,13 @@
   (if (pair? p) (begin (rel (car p) dest) (rel (cdr p) dest)) (patch p (- dest (+ p 4))))))
 (define jump (lambda (op n) (le op n) (hole)))
 (define guard (lambda (cc) (le (+ 15 (* cc 256)) 2) (dword (- trap (+ pc 4)))))
+; A temporary push can set the exact stack peak in a leaf. Keep the
+; original operand form until this function has emitted a call.
+(define short-operand (lambda (n) (if (= calls entry-calls) #f (small n))))
 (define literal (lambda (n)
   (if (= n 0) (le 0xc031 2)
-    (if (< n 4294967296) (le (+ 0xb8 (* n 256)) 5) (begin (le 0xb848 2) (le n 8)))) 'literal))
+    (if (short-operand n) (le (+ 0x58006a (* n 256)) 3) ; push imm8; pop rax
+      (if (< n 4294967296) (le (+ 0xb8 (* n 256)) 5) (begin (le 0xb848 2) (le n 8))))) 'literal))
 (define wide-value (lambda (s)
   (if (= (bytes-ref s 2) 120) (wide-words s 3 16 0 0) (wide-words s 1 10 0 0))))
 (define wide (lambda (words)
@@ -204,10 +208,10 @@
     (narrow (assq t load-ops))) t))
 (define scalar-load (lambda (p) (if p (packed (cdr p)) (le 0x008b48 3))))
 (define load (lambda (t) (if (aggregate t) nil (scalar-load (assq t load-ops))) t))
+(define copy-value (lambda (t) (le 0xb9c68948 4) (dword (width t)) (le 0xa4f3 2)))
 (define store (lambda (t)
   (byte 0x5f) ; pop destination
-  (if (aggregate t)
-    (begin (le 0xb9c68948 4) (dword (width t)) (le 0xa4f3 2))
+  (if (aggregate t) (copy-value t)
     (packed (lookup (width t) '((1 0x788 2) (2 0x78966 3) (4 0x789 2) (8 0x78948 3)))))))
 (define env nil) (define frame-size 0) (define result-type 'unit)
 (define reserve (lambda (n)
@@ -276,8 +280,10 @@
   (if (= size 1) nil (immediate short (- short 0x200) size)))) ; IMUL r,r,imm8 or imm32
 ; Save length then base. Both must be captured before evaluating the index.
 (define push-sequence (lambda (t)
-  (if (slice? t) (begin (le 0x30ff0870ff 5) (second t)) ; push [rax+8]; push [rax]
-    (let ((elem (unpack t))) (le 0x5052 2) elem))))
+  (if (slice? t) (le 0x30ff0870ff 5) ; push [rax+8]; push [rax]
+    (if (if (= (head t) 'array) (small (third t)) #f)
+      (le (+ 0x50006a (* (third t) 256)) 3) ; push imm8; push rax
+      (begin (unpack t) (le 0x5052 2)))) (second t)))
 ; RAX=index, RCX=base. Fold legal scales into LEA.
 (define indexed (lambda (n)
   (let ((op (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48)))))
@@ -376,7 +382,7 @@
     (let ((t (canonical (second x))))
       (make-variant t (lookup (third x) (rest3 t)) (rest3 x))))))
 (define flag (lambda (cc)
-  (le (+ 15 (* cc 256)) 2) (le 0xc0b60fc0 4) (set! bool-end pc) 'bool))
+  (le (+ 0xc0b60fc0000f (* cc 256)) 6) (set! bool-end pc) 'bool))
 (define variant (lambda (x)
   (if (not (= (count x) 3)) (fail "variant arity" x) nil)
   (let ((t (expr (second x))))
@@ -541,11 +547,10 @@
           0x48 255 0xc2 0x80 0x3c 0x10 0 0x75 0xf7))
   (descriptor 'u8)))
 
-; Keep the stack form until the first call: the temporary may be the
-; peak in a leaf. For small offsets later on, reuse the field add.
+; Reuse field offsets and array scales for small arithmetic operands.
 (define math (lambda (op t b)
-  (if (if (= calls entry-calls) #f (if (small b) (assq op '((+) (-))) #f))
-    (begin (add-offset (if (= op '+) b (- 0 b))) (cast t))
+  (if (if (short-operand b) (assq op '((+) (-) (*))) #f)
+    (begin (if (= op '*) (scale 0xc06b48 b) (add-offset (if (= op '+) b (- 0 b)))) (cast t))
     (arithmetic op (inputs t b) (assq op math-ops)))))
 (install '(+ - * / % & | ^ << >>) (lambda (x) (math (car x) (untag (expr (second x))) (third x))))
 (install '(== != < <= > >=) (lambda (x) (flag (condition x (assq (car x) comparisons)))))
@@ -588,7 +593,7 @@
 (define pop-slot (lambda (n) (slot-op 0x458f n)))
 ; A scalar binding owns a word slot. Populate it directly from a push.
 (define save-at (lambda (t off)
-  (if (aggregate t) (begin (offset 0x7d8d48 off) (byte 0x57) (store t)) (pop-slot off)) off))
+  (if (aggregate t) (begin (offset 0x7d8d48 off) (copy-value t)) (pop-slot off)) off))
 (define save (lambda (t) (save-at t (reserve (width t)))))
 (define bind-value (lambda (key t)
   (if (aggregate t) nil (byte 0x50)) (set! held-offset (save t))
