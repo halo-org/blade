@@ -87,8 +87,17 @@ batch() {
     if [ "$sub" = check ]; then "$blade" check src/std/*.blade examples/sans_io/*.blade examples/unikernel/image.blade \
         examples/html_template/gen_core.blade examples/html_template/page.blade; fi
     while IFS= read -r file; do
-        case $sub:$file in check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade|\
-            check:examples/html_template/gen_core.blade|check:examples/html_template/page.blade) continue ;; esac
+        case $sub:$file in
+            check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade|\
+                check:examples/html_template/gen_core.blade|check:examples/html_template/page.blade) continue ;;
+            check:test/blade/effects_probe.blade)
+                "$blade" check "$file" test/blade/effects_io.blade test/blade/effects_services.blade
+                continue ;;
+            check:test/blade/effects_app.blade|check:test/blade/effects_io.blade)
+                "$blade" check "$file" test/blade/effects_services.blade
+                continue ;;
+            check:test/blade/effects_*.blade) "$blade" check "$file"; continue ;;
+        esac
         set -- "$@" "$file"
         if [ "$#" = 60 ]; then "$blade" "$sub" "$@"; set --; fi
     done <"$tmp/core"
