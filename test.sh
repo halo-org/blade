@@ -74,6 +74,7 @@ common() {
     run 'Lisp0/boot' 'lisp_checks identical_erased native_runs' ./test/blade/check_lisp_boot.sh build/lisp0
     run 'native dev/release' 'checks controls' ./test_native.sh build
     run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
+    check honest_specs 'proof and resource gates' honest_checks
     run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
     check generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
     check generic_types 'generic data types' 'datatype_comparisons datatype_controls'

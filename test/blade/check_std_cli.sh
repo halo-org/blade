@@ -14,7 +14,19 @@ while IFS= read -r line; do
     case $line in *'"'*' src/std/'*' src/std/'*) map=${line#*\"}; map=${map%%\"*} ;; esac
 done <src/direct.blade
 [ "${#map}" -lt 2048 ] || fail 'std catalog overflows path space'
-grep -Fq '(struct CacheEntry (layout 88 8)' src/cache.blade || fail 'check space for 64 cached modules'
+# Exercise the inferred stride of the actual type. The 64 entries must
+# still occupy 64 * 88 bytes, within the 6144-byte prefix of the mapping.
+cat >"$d/stride" <<'BLADE'
+(module CacheSpace (export main) (import Cache)
+  (fn main (params) u64 (body
+    (var entries (array CacheEntry 64))
+    (assert (== (len (view-as u8 entries)) 5632))
+    (return 0))))
+BLADE
+"$blade" build src/lex.blade src/parse.blade src/check.blade src/mir.blade \
+    src/vcgen.blade src/kernel.blade src/solver.blade src/cache.blade \
+    "$d/stride" -o "$d/space"
+"$d/space" || fail 'check space for 64 cached modules'
 providers=' '
 set -- $map
 for file in src/std/*.blade src/std/entry/*.blade; do
@@ -71,7 +83,7 @@ cached() {
     checks=$((checks+1))
 }
 
-checks=0
+checks=1
 for compiler in blade1 blade_rel; do
     cc=$bin/$compiler
     cd "$root"

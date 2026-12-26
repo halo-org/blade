@@ -89,20 +89,30 @@ for mode in dev release; do
     emit guarded --nonfunc "$fixtures/guarded-for.blade" "$fixtures/lib.blade"
     "$tmp/guarded"
     checks=$((checks+1))
-    # Test the named module outside the glob so a missing file cannot pass.
-    # Reach io_uring_setup, not an earlier loop or a later unmap.
-    reject_new "$uring" 52 --nonfunc "--mode=$mode" "$uring" "$fixtures/entry.blade"
-    if [ "$message" != 'heap budget: syscall2' ] ||
-        ! grep -Fq 'error[E052]:' "$tmp/err" || ! grep -Fq '(syscall2 425 ' "$tmp/err"; then
-        printf '%s %s: expected heap rejection at io_uring_setup\n' "$mode" "$uring" >&2
-        cat "$tmp/err" >&2
-        exit 1
-    fi
-    checks=$((checks+1))
+    # The setup descriptor adds no user mapping. Charge both 4096-byte
+    # shared ring mappings in full. Never execute a kernel probe here.
+    emit ring --nonfunc "$uring" "$fixtures/entry.blade"
+    for cap in 0 8191; do
+        changed=0
+        while IFS= read -r line; do
+            case $line in
+                *'(heap 8192)'*)
+                    line="${line%%'(heap 8192)'*}(heap $cap)${line#*'(heap 8192)'}"
+                    changed=$((changed+1)) ;;
+            esac
+            printf '%s\n' "$line"
+        done <"$uring" >"$tmp/short-ring.blade"
+        [ "$changed" = 1 ]
+        for gate in --nonfunc --honest; do
+            reject_new "$uring" 52 "--mode=$mode" "$gate" "$tmp/short-ring.blade" "$fixtures/entry.blade"
+            [ "$message" = 'heap budget: uring-run' ]
+            grep -Fq 'error[E052]:' "$tmp/err"
+            checks=$((checks+1))
+        done
+    done
     # Direct checks every declaration, not just functions reachable from main.
     modules=0
     for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade; do
-        if [ "$module" = "$uring" ]; then continue; fi
         entry=entry
         set -- "$module"
         case $module in
@@ -140,9 +150,7 @@ for mode in dev release; do
     done
     set -- src/arena.blade src/lex.blade src/parse.blade
     for module in src/std/*.blade; do
-        if [ "$module" != "$uring" ]; then
-            set -- "$@" "$module"
-        fi
+        set -- "$@" "$module"
     done
     emit frontend --nonfunc "$@" "$fixtures/frontend.blade"
     "$tmp/frontend"
@@ -202,7 +210,7 @@ for mode in dev release; do
     # Only exact (number, arity) pairs are mapping-free. Try every other
     # arity with the corresponding declaration, so ABI checks alone pass.
     accept_raw "$syscalls"
-    for pair in 291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 426:6; do
+    for pair in 291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 425:2 426:6; do
         nr=${pair%:*}
         args= zeros=
         for n in 1 2 3 4 5 6; do
@@ -214,8 +222,14 @@ for mode in dev release; do
             fi
         done
     done
-    raw_probe 425 'entries params' 0 'syscall2 425 0 0'
-    reject_raw io_uring_setup
+    for entries in 0 32769 '(argc)' '(+ 2 2)'; do
+        raw_probe 425 'entries params' 0 "syscall2 425 $entries 0"
+        reject_raw io_uring_setup
+    done
+    for entries in 1 8 32768; do
+        raw_probe 425 'entries params' 0 "syscall2 425 $entries 0"
+        accept_raw "$tmp/probe.blade"
+    done
     # Nonliteral numbers also fail ordinary codegen. Check the strict
     # heap diagnostic independently, before code generation.
     raw_probe 291 flags 0 'syscall1 (argc) 0'

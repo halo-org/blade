@@ -8273,7 +8273,8 @@
     (space u64)
     (work u64)
     (depth u64)
-    (waiting bool))
+    (waiting bool)
+    (metered bool))
 
   (fn slot (params (c (ref Driver)) (fn-id u64) (tag u64)) u64
     (uses (read c))
@@ -8327,10 +8328,11 @@
       (when (not (fits-cost acc.allocated bytes repeat acc.space))
         (body
           (call reject-budget c acc bytes ticks repeat 52)))
+      (set! acc.allocated (+ acc.allocated (* bytes repeat)))
+      (when (not acc.metered) (body (return unit)))
       (when (not (fits-cost acc.ticks ticks repeat acc.work))
         (body
           (call reject-budget c acc bytes ticks repeat 53)))
-      (set! acc.allocated (+ acc.allocated (* bytes repeat)))
       (set! acc.ticks (+ acc.ticks (* ticks repeat)))
       (return unit)))
 
@@ -8637,12 +8639,12 @@
       (return unit)))
 
   (meta raw-heap
-    "The x86-64 Linux syscall number and ABI arity are literal. Charge the full mmap length, even on failure. Never refund munmap or trust a user axiom to identify a nonallocating syscall.")
+    "The x86-64 Linux syscall number and ABI arity are literal. Charge the full mmap length, even on failure. Allow io_uring_setup only for syscall2 with 1..32768 literal entries. The two mappings remain separate charges. Never refund munmap or trust a user axiom to identify a nonallocating syscall.")
 
   (fn account-syscall
     (params (c (ref Driver)) (acc (ref Account)) (id u64) (end u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 1360) (steps 1125899906842624))
+    (bounds (stack 1384) (steps 1125899906842624))
 
     (body
       (let a (+ id 1))
@@ -8651,6 +8653,19 @@
       (let n (- (at (word c id) 7) 48))
       (when (and (== n 1) (or (== nr 3) (or (== nr 231) (== nr 291))))
         (body
+          (return unit)))
+      (when (and (== n 2) (== nr 425))
+        (body
+          (let entries (+ a 1))
+          (when (or (>= entries end) (!= (kind c entries) TokInteger))
+            (body
+              (call reject c id 52)))
+          (let count (number c entries))
+          (when (or (== count 0) (> count 32768)) (body (call reject c id 52)))
+          (let params-id (+ entries 1))
+          (when (or (>= params-id end) (!= (next c params-id) end))
+            (body
+              (call reject c id 52)))
           (return unit)))
       (when (and (== n 2) (or (== nr 11) (or (== nr 48) (== nr 293))))
         (body
@@ -8702,6 +8717,7 @@
                   (call charge-cost c acc 0 3 repeat)))))))
       (when (== target acc.fn-id)
         (body
+          (when (not acc.metered) (body (return unit)))
           (when (>= (+ id 1) (next c node)) (body (call reject c id 51)))
           (call recursive-cost c acc id repeat)
           (return unit)))
@@ -8734,6 +8750,7 @@
       (let budget (slot c d TokBounds))
       (var acc Account)
       (set! acc.fn-id d)
+      (set! acc.metered (!= (at c.relocs d) 0))
       (set! acc.depth 1)
       (set! acc.space (budget-heap c budget))
       (if (== (cost-field c budget 56) 0)
@@ -8767,7 +8784,7 @@
               (and (== k 50) (and (!= c.tags 0) (!= (at c.flow d) 0))))
             (body
               (call charge-cost c (ref acc) 0 1 repeat)))
-          (if (or (== k TokWhile) (== k TokFor))
+          (if (and acc.metered (or (== k TokWhile) (== k TokFor)))
             (body
               (let n (iterations c d i))
               (let loop-body (last-child c i))
@@ -8791,6 +8808,50 @@
         (body
           (put c.values d (ProofSpan acc.allocated acc.ticks 0 0))))
       (return (not acc.waiting))))
+
+  (meta work-closure
+    "Unclaimed steps are not a promise to terminate. A zero-heap function outside every measured closure can scan all calls once, headers included: any positive charge already fails. Propagate demand from every explicit step or positive heap budget to omitted helper costs. Use the still empty fixup queue and relocation bytes, once per function.")
+
+  (fn measure-closure (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 1296) (steps 72057594037927936))
+
+    (body
+      (let queue (view-as u64 c.calls))
+      (var stop u64 0)
+      (for j 0 c.globals
+        (body
+          (let d (u64 (at c.decl j)))
+          (when (== (kind c d) TokFn)
+            (body
+              (let b (slot c d TokBounds))
+              (when (or (!= (cost-field c b 56) 0) (!= (budget-heap c b) 0))
+                (body
+                  (put queue stop d)
+                  (put c.relocs d 1)
+                  (set! stop (+ stop 1))))))))
+
+      (when (== stop c.globals) (body (return unit)))
+      (var start u64 0)
+      (while (< start stop)
+        (decreases (- (len queue) start))
+        (body
+          (let d (at queue start))
+          (for i (last-child c d) (next c d)
+            (body
+              (let k (kind c i))
+              (when (or (== k TokHead) (== k 23))
+                (body
+                  (let child (find-decl c (+ i (u64 (== k 23)))))
+                  (when (and (== (kind c child) TokFn) (== (at c.relocs child) 0))
+                    (body
+                      (put queue stop child)
+                      (put c.relocs child 1)
+                      (set! stop (+ stop 1))))))))
+
+          (set! start (+ start 1))))
+
+      (return unit)))
 
   (fn check-limits (params (c (ref Driver))) unit
     (uses linux (write c))
@@ -10695,7 +10756,7 @@
 
   (fn require-coverage (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 848) (steps 72057594037927936))
+    (bounds (stack 1512) (steps 72057594037927936))
 
     (body
       (for j 0 c.globals
@@ -10704,7 +10765,10 @@
           (when (!= d 0)
             (body
               (set! c.subject d)
-              (call enforce-clauses c d)))))
+              (call enforce-clauses c d)
+              (when (and (== (kind c d) TokFn) (not (contract c d)))
+                (body
+                  (call exit-group 4)))))))
 
       (set! c.subject 0)
       (return unit)))
@@ -14716,7 +14780,7 @@
 
   (fn assemble (params (c (ref Driver)) (checked (mut-slice u64))) bool
     (uses linux (write c checked))
-    (bounds (stack 281264) (steps 1224979098644774912))
+    (bounds (stack 281280) (steps 1224979098644774912))
 
     (body
       (let o c.out)
@@ -14755,8 +14819,14 @@
               (return false)))))
       (when (!= c.pure-roots 0) (body (call check-pure c checked)))
       (call check-types c)
-      (call select-profile c)
-      (when c.strict (body (call check-limits c)))
+      (when (not c.honest) (body (call select-profile c)))
+      (when c.strict
+        (body
+          (call measure-closure c)
+          (call check-limits c)
+          (for j 0 c.globals
+            (body
+              (put c.relocs (at c.decl j) 0)))))
       (when c.honest
         (body
           (for i 0 c.count
@@ -15184,7 +15254,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 281624) (steps 2131680367910894713))
+    (bounds (stack 281640) (steps 2131680367910894713))
 
     (body
       (let o c.out)
@@ -15323,7 +15393,7 @@
   (fn portable-view
     (params (c (ref Driver)) (tokens (mut-slice Token)) (view (ref Portable))) u64
     (uses linux (write c tokens view))
-    (bounds (stack 281664) (steps 2305843009213693952))
+    (bounds (stack 281680) (steps 2305843009213693952))
 
     (body
       (set! c.buffered true)
@@ -15421,7 +15491,7 @@
   (fn build-core (params (n u64) (release bool) (o (ref Buffer)) (view (ref Portable)))
     u64
     (uses linux (write o view) (trust Arena.mmap))
-    (bounds (stack 285776) (heap 63770624) (steps 17778241182263282778))
+    (bounds (stack 285792) (heap 63770624) (steps 17778241182263282832))
 
     (body
       (let mode (argv (mode-index)))
@@ -15484,6 +15554,7 @@
         (body
           (when (and inspect (not (equal mode "audit"))) (body (return 1)))
           (set! c.honest true)
+          (set! c.strict (not inspect))
           (set! c.invariants true)
           (set! first (+ first 1))))
       (when (and (< first stop) (not (or (equal mode "core") (equal mode "fmt"))))
@@ -15617,7 +15688,7 @@
               (return 8)))))
       (when c.honest (body (set! c.evidence (window (view-as u8 tokens) 0 c.count))))
       (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
-      (when (or c.infer-stack (equal mode "build"))
+      (when (or (or c.honest c.infer-stack) (equal mode "build"))
         (body
           (let scratch (mmap 2424832))
           (when (< (len scratch) 2424832) (body (return 9)))
@@ -15864,6 +15935,14 @@
             (body
               (return true)))))
       (when (and c.signature (== k TokBounds)) (body (return true)))
+      (when (== count 3)
+        (body
+          (when (and (== k TokBounds) (== (kind c (+ i 1)) 32))
+            (body
+              (return (== (number c (+ i 2)) 0))))
+          (when (and (== k TokSpec) (== (kind c (+ i 1)) 49))
+            (body
+              (return (== (kind c (+ i 2)) TokTrue))))))
       (when (or (== k TokProof) (== k TokBody)) (body (return true)))
       (when (and (== k 59) (== count 1)) (body (return true)))
       (when (and (== k 32) (== count 2)) (body (return (== (number c (+ i 1)) 0))))
@@ -16468,7 +16547,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 282128) (steps 2305843009213693952))
+    (bounds (stack 282144) (steps 2305843009213693952))
 
     (body
       (let o c.out)
