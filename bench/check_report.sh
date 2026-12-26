@@ -2,7 +2,8 @@
 # A reproducible snapshot, not a timer. Use scoreboard.sh for wall times.
 set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/.." ;; esac
+case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
+bench_root
 check=no
 case ${1:-} in
     --check) check=yes; shift ;;
@@ -18,9 +19,9 @@ case ${1:-} in
 esac
 [ "$#" -le 1 ] || exit 1
 bin=${1:-build}
+case $bin in -*) exit 1 ;; esac
 cc=$bin/blade_rel
 if [ ! -x "$cc" ]; then ./bootstrap.sh "$bin"; fi
-. ./bench/metrics.sh
 workspace "$bin" report
 verify() {
     "$bin/blade1" verify "$1"
@@ -40,7 +41,12 @@ p=0 u=0 e=0 b=0
 for f in compiler std; do
     grep -v -e '^proved_clauses=' -e '^pure ' "$tmp/$f"
     grep '^proved_clauses=' "$tmp/$f" >"$tmp/summary"
-    IFS='= ' read -r _ proved _ unproved _ public _ bounds <"$tmp/summary"
+    {
+        IFS='= ' read -r k1 proved k2 unproved k3 public k4 bounds
+        if IFS= read -r extra || [ -n "$extra" ]; then exit 1; fi
+    } <"$tmp/summary"
+    [ "$k1 $k2 $k3 $k4" = 'proved_clauses unproved_clauses unproved_export_clauses unproved_bounds' ]
+    for n in "$proved" "$unproved" "$public" "$bounds"; do uint "$n"; done
     p=$((p + proved)) u=$((u + unproved)) e=$((e + public)) b=$((b + bounds))
 done >"$tmp/src"
 printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d\n' \
@@ -53,6 +59,7 @@ if [ "$check" = no ]; then
 fi
 
 ./check.sh --built "$bin" src/std/io.blade src/std/fd_io.blade bench/report.blade >/dev/null
+./check.sh --built "$bin" bench/elf_profile.blade >/dev/null
 "$bin/blade1" --mode=dev --nonfunc src/std/io.blade src/std/fd_io.blade bench/report.blade -o "$tmp/dev-report"
 verify "$tmp/dev-report"
 "$tmp/dev-report" "$@" <"$tmp/input" >"$tmp/actual"
@@ -60,14 +67,20 @@ verify "$tmp/dev-report"
 cmp "$tmp/actual" "$tmp/replay"
 
 expected() {
-    hex=$(wc -c <"$1") asm=$(wc -c <"$2")
+    hex=$(file_bytes "$1")
+    asm=$(file_bytes "$2")
+    lisp=$(file_bytes "$3")
+    boot=$(file_bytes "$4")
+    dev=$(file_bytes "$5")
+    rel=$(file_bytes "$6")
     printf 'hex0_bytes=%d asm0_bytes=%d seed_bytes=%d lisp0_bytes=%d blade0_bytes=%d blade1_bytes=%d blade_rel_bytes=%d\n' \
-        "$hex" "$asm" "$((hex + asm))" "$(wc -c <"$3")" "$(wc -c <"$4")" "$(wc -c <"$5")" "$(wc -c <"$6")"
+        "$hex" "$asm" "$((hex + asm))" "$lisp" "$boot" "$dev" "$rel"
     for scope in compiler src; do
         printf 'audit=%s ' "$scope"
         grep '^proved_clauses=' "$tmp/$scope"
     done
     names=$(compiler_names)
+    set -f
     set -- $names
     for mode in dev release; do
         {
@@ -77,8 +90,9 @@ expected() {
             for i in 1 2 3 4 5; do
                 read -r rank id start size stack
                 [ "$rank" -eq "$i" ]
+                fn=$(label "$@")
                 printf 'tier=%s rank=%d id=%d function=%s bytes=%d\n' \
-                    "$mode" "$rank" "$id" "$(label "$@")" "$size"
+                    "$mode" "$rank" "$id" "$fn" "$size"
             done
         } <"$tmp/$mode"
     done
@@ -124,4 +138,6 @@ rc=0
 "$tmp/report" "$@" <"$tmp/input" >/dev/full || rc=$?
 [ "$rc" -eq 4 ]
 controls=$((controls + 1))
-printf 'report_rows=%d report_controls=%d\n' "$(wc -l <"$tmp/actual")" "$controls"
+rows=$(wc -l <"$tmp/actual")
+[ "$rows" -eq 15 ]
+printf 'report_rows=%d report_controls=%d\n' "$rows" "$controls"

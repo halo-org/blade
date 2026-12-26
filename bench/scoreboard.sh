@@ -2,7 +2,8 @@
 # Cold seed chain, byte-checked self-compiles and optional native and V8 suites.
 set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
+case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
+bench_root
 
 die() { printf 'scoreboard: %s\n' "$*" >&2; exit 1; }
 samples=3
@@ -41,7 +42,6 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 case $samples in ''|0*|*[!0-9]*|???*) die 'expected 1..99 self-compile samples' ;; esac
-. ./bench/metrics.sh
 pin_cpu
 
 require() { command -v "$1" >/dev/null 2>&1 || die "missing executable: $1"; }
@@ -54,7 +54,7 @@ workspace build score
 # No prior executable is required or consulted. As in test.sh, keep 08
 # and 09 fractional uptime fields from being interpreted as octal.
 uptime_ms() {
-    IFS=' .' read -r sec frac rest </proc/uptime
+    IFS=' .' read -r sec frac rest </proc/uptime || return 1
     printf '%s\n' "$((sec * 1000 + (1$frac - 100) * 10))"
 }
 start=$(uptime_ms)
@@ -78,14 +78,14 @@ self_compile() {
         t1=$("$tmp/timer")
         cmp "$image" "$tmp/output-$mode-$i" >&2
         if [ "$mode" = release_cached ]; then cmp "$tmp/hits" "$tmp/log" >&2; fi
-        [ "$t1" -gt "$t0" ] || die 'invalid self-compile interval'
+        uint "$t0" && uint "$t1" && [ "$t1" -gt "$t0" ] || die 'invalid self-compile interval'
         times="$times $((t1 - t0))"
         i=$((i+1))
     done
     elapsed=$(median_ns $times)
-    size=$(wc -c <"$image")
-    printf 'self_compile %s %s %s - %d\n' "$mode" "$size" \
-        "$(ms "$elapsed")" "$samples" >>"$tmp/rows"
+    size=$(file_bytes "$image")
+    duration=$(ms "$elapsed")
+    printf 'self_compile %s %s %s - %d\n' "$mode" "$size" "$duration" "$samples" >>"$tmp/rows"
 }
 
 # Collect first, so a bad image, nonzero benchmark exit or truncated
@@ -93,8 +93,7 @@ self_compile() {
 printf 'bootstrap cold - %s - 1\n' "$((end - start))" >"$tmp/rows"
 seed_bytes=0
 for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
-    size=$(wc -c <"$tmp/$stage")
-    [ "$size" -gt 0 ] || die "empty stage $stage"
+    size=$(file_bytes "$tmp/$stage") || die "invalid size for $stage"
     case $stage in hex0|asm0) seed_bytes=$((seed_bytes + size)) ;; esac
     printf 'stage %s %s - - -\n' "$stage" "$size" >>"$tmp/rows"
 done
@@ -128,7 +127,12 @@ count_lines() {
     if [ "$#" -gt 0 ]; then
         wc -l "$@" >"$tmp/lines"
         # The last row is the total for multiple inputs, or the sole file.
-        while read -r n path; do total=$n; done <"$tmp/lines"
+        rows=0
+        while read -r n path; do
+            uint "$n" || die "bad line count for $key"
+            total=$n rows=$((rows+1))
+        done <"$tmp/lines"
+        [ "$rows" -eq "$(($# + ($# > 1)))" ] || die "incomplete line counts for $key"
     fi
     count "$section" "$key" "$total"
 }

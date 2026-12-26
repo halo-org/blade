@@ -1,4 +1,39 @@
-# Sourced by benchmark drivers running from the repository root.
+# Run the driver from the repository root. Resolve relative PATH entries
+# (including empty entries) before changing directories.
+bench_root() {
+    pending=$PATH: absolute=
+    while [ -n "$pending" ]; do
+        part=${pending%%:*}; pending=${pending#*:}
+        case $part in /*) ;; *) part=$PWD/$part ;; esac
+        absolute=${absolute:+$absolute:}$part
+    done
+    export PATH="$absolute"
+    case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac || exit $?
+}
+
+# Defer signals until the parent knows the directory to remove. Keep
+# the scratch directory private even under a permissive caller umask.
+workspace() {
+    interrupted=0
+    trap 'interrupted=1' HUP INT TERM
+    tmp=$(trap '' HUP INT TERM; umask 077; mktemp -d "$1/$2.XXXXXXXX") || exit $?
+    trap 'trap "" HUP INT TERM; rm -rf "$tmp" || exit 1' 0
+    trap 'exit 1' HUP INT TERM
+    [ "$interrupted" -eq 0 ] || exit 1
+}
+
+# Require canonical decimals small enough for signed shell arithmetic.
+uint() {
+    case $1 in ''|0?*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 18 ]
+}
+
+file_bytes() {
+    bytes=$(wc -c <"$1") || return 1
+    uint "$bytes" && [ "$bytes" -gt 0 ] || return 1
+    printf '%s\n' "$bytes"
+}
+
 # Auto pinning is optional. An explicit CPU request must succeed.
 pin_cpu() {
     case $cpu in
@@ -43,32 +78,31 @@ ms() { printf '%d.%06d' "$(($1 / 1000000))" "$(($1 % 1000000))"; }
 decimal3() { printf '%d.%03d' "$(($1 / 1000))" "$(($1 % 1000))"; }
 ratio3() { decimal3 "$((($1 * 1000 + $2 / 2) / $2))"; }
 
-workspace() {
-    tmp=$(mktemp -d "$1/$2.XXXXXXXX")
-    trap 'rm -rf "$tmp"' 0
-    trap 'exit 1' HUP INT TERM
-}
-
 # BLADETV1 has no names. Derive labels from canonical declarations, not
 # the audit stream, and use them only for byte-identical self-compiles.
 compiler_names() {
     for file in src/*.blade; do
         grep -e '^(module ' -e '^  (fn ' "$file" || return 1
-    done >"$tmp/decls"
+    done >"$tmp/decls" || return 1
     while read -r tag name rest; do
         case $tag in
             '(module') module=$name ;;
-            '(fn') printf '%s.%s\n' "$module" "$name" ;;
+            '(fn') printf '%s.%s\n' "$module" "$name" || return 1 ;;
         esac
     done <"$tmp/decls"
 }
-label() { shift "$((id - 1))"; printf '%s\n' "$1"; }
+
+label() {
+    uint "$id" && [ "$id" -gt 0 ] && [ "$id" -le "$#" ] || return 1
+    shift "$((id - 1))"
+    printf '%s\n' "$1"
+}
 
 self_profile() {
     compiler=$1 mode=$2 image=$3
     shift 3
-    "$compiler" --mode="$mode" src/*.blade -o "$tmp/self"
-    cmp "$image" "$tmp/self" >&2
+    "$compiler" --mode="$mode" src/*.blade -o "$tmp/self-$mode"
+    cmp "$image" "$tmp/self-$mode" >&2
     "$tmp/profile" "$image" "$@" >"$tmp/$mode"
 }
 
@@ -76,9 +110,11 @@ self_profile() {
 # with six decimal places. Keep checksums as strings, even with leading zeros.
 sample_ns() {
     set -f
-    line=$("$@") || die "$name: $1 failed on trial $((i+1))"
-    case $line in *'
-'*) die "$name: too many result lines" ;; esac
+    "$@" >"$tmp/sample" || die "$name: $1 failed on trial $((i+1))"
+    {
+        IFS= read -r line || die "$name: missing or truncated result"
+        if IFS= read -r extra || [ -n "$extra" ]; then die "$name: extra result data"; fi
+    } <"$tmp/sample" || return 1
     if [ "$#" = 1 ]; then
         set -- $line
         [ "$#" = 3 ] && [ "${2#ms=}" != "$2" ] || die "bad result: $line"
@@ -92,7 +128,10 @@ sample_ns() {
     [ "$1:$hash" = "$name:$expected" ] || die "expected $name $expected, got $line"
     case $time in
         *[!0-9.]*|*.*.*|.*|0[0-9]*) die "bad time: $time" ;;
-        *.??????) ns=$((${time%.*} * 1000000 + 1${time#*.} - 1000000)) ;;
+        *.??????)
+            # Nine whole digits leave room for the speedup numerator.
+            [ "${#time}" -le 16 ] || die "bad time: $time"
+            ns=$((${time%.*} * 1000000 + 1${time#*.} - 1000000)) ;;
         *) die "bad time: $time" ;;
     esac
     [ "$ns" -gt 0 ] || die "bad time: $time"
@@ -117,18 +156,25 @@ native_rows() {
     while read -r name expected; do
         case $name in ''|*[!a-z0-9_]*) die "invalid workload: $name" ;; esac
         case $seen in *" $name "*) die "duplicate workload: $name" ;; esac
+        case $expected in ''|*[!a-f0-9]*) die "$name: invalid checksum" ;; esac
+        [ "${#expected}" -eq 16 ] || die "$name: invalid checksum length"
         seen="$seen$name "
         "$compiler" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
             bench/blade/lib/*.blade -o "$tmp/native-$name" || die "$name: compilation failed"
         elapsed=$(measure "$tmp/native-$name")
-        set -- "$name" "$(wc -c <"$tmp/native-$name")" "$(ms "$elapsed")" "$expected"
+        size=$(file_bytes "$tmp/native-$name")
+        blade_ms=$(ms "$elapsed")
+        set -- "$name" "$size" "$blade_ms" "$expected"
         if [ "$compare" = yes ]; then
-            gcc -O3 -std=c11 bench/ref_c/main.c "bench/ref_c/$name.c" -o "$tmp/ref"
-            ref=$(measure "$tmp/ref" "$name" gcc-O3 0 --csv)
-            set -- "$@" "$(ms "$ref")" "$(ratio3 "$ref" "$elapsed")x"
+            gcc -O3 -std=c11 bench/ref_c/main.c "bench/ref_c/$name.c" -o "$tmp/ref-$name"
+            ref=$(measure "$tmp/ref-$name" "$name" gcc-O3 0 --csv)
+            ref_ms=$(ms "$ref")
+            speedup=$(ratio3 "$ref" "$elapsed")
+            set -- "$@" "$ref_ms" "${speedup}x"
         fi
         native_row "$@"
         passed=$((passed+1))
     done <bench/blade/checksums.txt
+    [ -z "$name$expected" ] || die 'truncated checksum list'
     [ "$passed" -eq 8 ] || die "only ran $passed of 8 workloads"
 }

@@ -2,7 +2,8 @@
 # From any directory, after ./bootstrap.sh build or with BLADE_REL set.
 set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
+case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
+bench_root
 
 die() { echo "run_native: $*" >&2; exit 1; }
 compiler=${BLADE_REL:-build/blade_rel}
@@ -25,21 +26,23 @@ while [ "$#" -gt 0 ]; do
     [ "$#" -gt 0 ] || die 'missing option value'
     shift
 done
-case $trials in ''|0*|*[!0-9]*) die 'expected a positive trial count' ;; esac
+uint "$trials" && [ "$trials" -gt 0 ] || die 'expected a positive trial count'
 [ -x "$compiler" ] || die 'run ./bootstrap.sh build first'
-. ./bench/metrics.sh
 pin_cpu
 
+mkdir -p build
 workspace build bench
 
-printf 'CPU: %s  Trials: %s (5 timed samples each)\n' "$cpu" "$trials"
 row='%-14s %10s %13s %16s'
 if [ "$compare" = yes ]; then
     row="$row %13s %9s"
-    printf "$row\n" workload ELF-bytes Blade-ms checksum gcc-O3-ms speedup
-else
-    printf "$row\n" workload ELF-bytes Blade-ms checksum
 fi
-native_row() { printf "$row\n" "$@"; }
-native_rows "$compiler" "$trials"
+native_row() { printf "$row\n" "$@" >>"$tmp/rows"; }
+native_rows "$compiler" "$trials" >"$tmp/extra"
+[ ! -s "$tmp/extra" ] || die 'unexpected output from native tools'
+printf 'CPU: %s  Trials: %s (5 timed samples each)\n' "$cpu" "$trials"
+set -- workload ELF-bytes Blade-ms checksum
+if [ "$compare" = yes ]; then set -- "$@" gcc-O3-ms speedup; fi
+printf "$row\n" "$@"
+cat "$tmp/rows"
 echo '8/8 checksums verified'
