@@ -1,7 +1,14 @@
 #!/bin/sh
 # Direct module tests; check the front-end diagnostics independently of the
 # larger Core-only compiler. Each boot executable sees the same fixtures.
-. "${0%/*}/unit_common.sh"
+# Defer signals until unit_common has installed its cleanup trap.
+interrupted=no
+trap 'interrupted=yes' HUP INT TERM
+case $0 in
+    */*) . "${0%/*}/unit_common.sh" ;;
+    *) cd ../.. || exit 1; . ./test/blade/unit_common.sh ;;
+esac
+[ "$interrupted" = no ]
 expose vcgen 'unsafe calculate'
 set -- src/lex.blade src/parse.blade src/check.blade src/mir.blade
 "$bin/lisp0" boot/boot.lisp src/arena.blade "$@" src/fmt.blade src/vcgen.blade \

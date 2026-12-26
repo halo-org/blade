@@ -261,9 +261,10 @@ printf 'ok  %-24s %6d\n' 'dev/release fixed points' "$total"
 # The bootstrapped compilers are read-only from here on. Run fixed groups
 # of independent suites, each using its own scratch files. Wait for every
 # group before cleanup, even when one fails or a signal interrupts wait.
-tmp=$(mktemp -d build/suite.XXXXXXXX)
+tmp=
 trap 'wait; rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
+tmp=$(mktemp -d build/suite.XXXXXXXX)
 jobs=
 for group in $groups; do
     (

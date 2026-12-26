@@ -2,12 +2,13 @@
 # Compare Dev and Release compiler exits, diagnostics and output preservation.
 set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 bin=${1:-build}
 if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/cli-errors.XXXXXXXX")
+d=
 trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
+d=$(mktemp -d "$bin/cli-errors.XXXXXXXX")
 elf=$d/image
 btv=$d/manifest
 good=$d/source

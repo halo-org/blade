@@ -1,7 +1,14 @@
 #!/bin/sh
 # Exercise audit-native and literal rewrites in both modes. Invalid inputs
 # exist only as in-memory test data and are never written or executed.
-. "${0%/*}/unit_common.sh"
+# Defer signals until unit_common has installed its cleanup trap.
+interrupted=no
+trap 'interrupted=yes' HUP INT TERM
+case $0 in
+    */*) . "${0%/*}/unit_common.sh" ;;
+    *) cd ../.. || exit 1; . ./test/blade/unit_common.sh ;;
+esac
+[ "$interrupted" = no ]
 cat >"$d/fixture" <<'BLADE'
 (module Pair
   (export main)

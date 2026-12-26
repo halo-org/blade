@@ -44,6 +44,7 @@ chmod +x "$D/blade0"
 # Build the first image of each tier in parallel. Wait on failure too,
 # so no background compiler can keep writing after the driver exits.
 trap 'wait' 0
+trap 'exit 1' HUP INT TERM
 "$D/blade0" --mode=release "$@" -o "$D/blade_rel0" &
 release=$!
 "$D/blade0" --mode=dev "$@" -o "$D/blade1"
