@@ -5,6 +5,7 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
+. test/blade/check_common.sh
 boot=${1:-build}
 src=test/blade/strict_corpus
 tmp=$(mktemp -d "$boot/strict.XXXXXXXX")
@@ -87,10 +88,10 @@ for tool in "$boot/blade1" "$boot/blade_rel"; do
     else
         cp "$tmp/report" "$tmp/first"
     fi
-    [ "$(grep -c '^export fn ' "$tmp/report")" -eq 8 ]
-    [ "$(grep -Fc 'requires [proved]' "$tmp/report")" -eq 10 ]
-    [ "$(grep -Fc 'ensures [proved]' "$tmp/report")" -eq 10 ]
-    [ "$(grep -Fc 'invariant [proved]' "$tmp/report")" -eq 3 ]
+    expect_output 8 grep -c '^export fn ' "$tmp/report"
+    expect_output 10 grep -Fc 'requires [proved]' "$tmp/report"
+    expect_output 10 grep -Fc 'ensures [proved]' "$tmp/report"
+    expect_output 3 grep -Fc 'invariant [proved]' "$tmp/report"
     # Source audit does not prove struct preservation or resource bounds.
     # The sole private invariant is mandatory in both build checks below.
     grep -Fxq 'private struct History.Window' "$tmp/report"

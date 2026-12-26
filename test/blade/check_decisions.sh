@@ -1,5 +1,6 @@
 #!/bin/sh
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 src=test/blade/decisions.blade
 checks=0 controls=0
 fail() { printf 'decisions: %s\n' "$*" >&2; exit 1; }
@@ -22,7 +23,7 @@ for compiler in "$bin/blade0" "$bin/blade1" "$blade"; do
     "$compiler" fmt "$src" >"$d/canonical"; cmp "$src" "$d/canonical"
     "$compiler" fmt "$d/canonical" >"$d/again"; cmp "$d/canonical" "$d/again"
     "$compiler" audit "$src" >"$d/audit"
-    if grep -E '[(](cond|match|case|on|body|proof)' "$d/audit"; then fail 'audit leaked body'; fi
+    expect_miss 'audit leaked body' grep -E '[(](cond|match|case|on|body|proof)' "$d/audit"
     "$compiler" audit --status "$src" >"$d/status"
     grep -Fq 'proved_clauses=2 unproved_clauses=1 ' "$d/status"
     checks=$((checks+5))

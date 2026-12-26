@@ -13,7 +13,7 @@ for src in "$lib" "$vectors" "$entry"; do
     cmp "$src" "$d/fmt"
 done
 # Keep every function in the library subject to the CT audit.
-[ "$(grep -c '^  (fn ' "$lib")" = "$(grep -Fxc '    (meta ct true)' "$lib")" ]
+check_ct_metadata "$lib"
 
 # Lower only the public function's structural budget by one step. A strict
 # rejection must identify that function and must not publish an image.
@@ -65,9 +65,8 @@ for n in 0 1 63 64 65 127 128 129; do
         pair '' "$left" '' "$right"
     fi
     if [ "$n" = 64 ]; then cp "$d/a" "$d/block"; fi
-    if [ "$n" = 65 ] && cmp -s "$d/a" "$d/block"; then
-        echo 'BLAKE2s: missing public block-count variation' >&2
-        exit 1
+    if [ "$n" = 65 ]; then
+        expect_miss 'BLAKE2s: missing public block-count variation' cmp -s "$d/a" "$d/block"
     fi
 done
 count=$(grep -Ec '^      [(]call vector( |$)' "$vectors")

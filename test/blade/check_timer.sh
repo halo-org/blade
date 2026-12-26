@@ -1,11 +1,11 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/timer.blade
 suite=test/blade/std_timer.blade
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/audit"
 grep -Fxq 'trust Timers' "$d/audit"
-if grep -Eq '\(axiom |\(trust |\(uses .*linux' "$d/audit"; then exit 1; fi
+expect_miss 'unexpected capability in Timers' grep -Eq '\(axiom |\(trust |\(uses .*linux' "$d/audit"
 
 # Each run checks three streams of 16384 operations against an independent
 # insertion log, including the entire heap representation after every step.

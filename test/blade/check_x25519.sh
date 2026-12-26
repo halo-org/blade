@@ -29,7 +29,7 @@ proof=test/blade/ct_verify_x25519.blade
 ./check.sh --built "$bin" "$lib" "$proof" >"$d/ct-audit"
 grep -Fxq 'trust X25519' "$d/audit"
 for file in "$lib" "$proof"; do
-    [ "$(grep -c '^  (fn ' "$file")" = "$(grep -Fxc '    (meta ct true)' "$file")" ]
+    check_ct_metadata "$file"
 done
 
 # Reduce the ladder's structural step bound by one in a temporary copy.
@@ -88,9 +88,6 @@ trace BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB 2
 bytes=$(wc -c <"$d/trace.1")
 [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
 cmp "$d/trace.1" "$d/trace.2"
-if cmp -s "$d/key.1" "$d/key.2"; then
-    printf '%s\n' 'X25519 produced identical keys for both trace runs' >&2
-    exit 1
-fi
+expect_miss 'X25519 produced identical keys for both trace runs' cmp -s "$d/key.1" "$d/key.2"
 wait "$rfc"
 printf 'x25519_step_controls=2 x25519_ct_checks=%d x25519_trace_pairs=1 trace_bytes=%s\n' "$checks" "$bytes"

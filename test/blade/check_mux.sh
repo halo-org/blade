@@ -1,13 +1,13 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/mux.blade
 suite=test/blade/std_mux.blade
 cc=$bin/blade_rel
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
 "$cc" audit "$lib" >"$d/view"
 grep -Fxq 'trust Mux' "$d/view"
-if grep -Eq 'linux|[(]axiom |[(]trust ' "$lib" "$d/view"; then exit 1; fi
+expect_miss 'unexpected capability in Mux' grep -Eq 'linux|[(]axiom |[(]trust ' "$lib" "$d/view"
 grep -Fq '(inv (<= self.tx 64) (<= self.rx 64))' "$d/view"
 grep -Fq '(inv (<= self.buffered 66))' "$d/view"
 

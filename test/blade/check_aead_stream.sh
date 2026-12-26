@@ -1,5 +1,4 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 lib=src/std/aead_stream.blade
@@ -10,7 +9,7 @@ set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.bla
 ./check.sh --built "$bin" "$@" "$lib" "$entry" "$vectors" >"$d/audit"
 grep -Fxq 'trust AeadStream' "$d/audit"
 for src in "$@" "$lib" "$entry"; do
-    test "$(grep -c '^  (fn ' "$src")" -eq "$(grep -Fxc '    (meta ct true)' "$src")"
+    check_ct_metadata "$src"
 done
 
 # Lower the exact stream-open step bound by one. The strict checker must
@@ -63,9 +62,8 @@ for n in 0 1 16 64 65 129; do
     pair "$key" "$left" 1
     pair "$key" "$left" 2
     if [ "$n" = 64 ]; then cp "$d/reference" "$d/block"; fi
-    if [ "$n" = 65 ] && cmp -s "$d/block" "$d/reference"; then
-        echo 'missing public-length trace variation' >&2
-        exit 1
+    if [ "$n" = 65 ]; then
+        expect_miss 'missing public-length trace variation' cmp -s "$d/block" "$d/reference"
     fi
 done
 printf 'stream_vectors=6 stream_sizes=132 stream_bit_flips=232 stream_trace_pairs=%d ' "$pairs"

@@ -3,6 +3,7 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
+. test/blade/check_common.sh
 boot=
 trace_only=0
 while [ "$#" -gt 0 ]; do
@@ -88,9 +89,8 @@ for n in 0 1 15 16 17 63 64 65 129; do
     done
     "$d/trace" "$k1" "$left" 0 2>"$d/ref.$n"
     [ -s "$d/ref.$n" ]
-    if [ "$n" -ne 0 ] && cmp -s "$d/ref.0" "$d/ref.$n"; then
-        printf 'missing public-length trace variation at %d bytes\n' "$n" >&2
-        exit 1
+    if [ "$n" -ne 0 ]; then
+        expect_miss "missing public-length trace variation at $n bytes" cmp -s "$d/ref.0" "$d/ref.$n"
     fi
     compare_trace "$k2" "$left" 0
     if [ "$n" -gt 0 ]; then compare_trace "$k1" "$right" 0; fi

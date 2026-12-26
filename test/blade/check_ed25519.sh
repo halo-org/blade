@@ -9,7 +9,7 @@ set -- src/std/ct.blade src/std/sha512.blade
 "$cc" core "$lib" "$entry" "$vectors"
 "$cc" audit "$@" "$lib" >"$d/audit"
 grep -Fxq 'trust Ed25519' "$d/audit"
-[ "$(grep -c '^  (fn ' "$lib")" = "$(grep -Fxc '    (meta ct true)' "$lib")" ]
+check_ct_metadata "$lib"
 for file in "$lib" "$entry" "$vectors"; do
     "$cc" fmt "$file" >"$d/fmt"
     cmp "$file" "$d/fmt"
@@ -51,6 +51,6 @@ for mode in --mode=dev --mode=release build; do
         exit 1
     }
 done
-[ "$(grep -c '^      (call vector ' "$vectors")" -eq 5 ]
+expect_output 5 grep -c '^      (call vector ' "$vectors"
 printf 'ed25519_vectors=5 ed25519_mutations=68 ed25519_malformed=6 ed25519_lengths=7 '
 printf 'ed25519_ct_images=3 ed25519_controls=6\n'

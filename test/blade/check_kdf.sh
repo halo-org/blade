@@ -9,10 +9,10 @@ set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/sha512.b
 "$cc" core "$lib" "$entry" "$vectors"
 "$cc" audit "$@" "$lib" >"$d/audit"
 grep -Fxq 'trust Kdf' "$d/audit"
-if grep -Eq '(^|[ (])(linux|trust)([ )]|$)' "$lib"; then exit 1; fi
-[ "$(grep -c '^  (fn ' "$lib")" -eq 6 ]
-[ "$(grep -Fxc '    (meta ct true)' "$lib")" -eq 6 ]
-[ "$(grep -Fc '(heap 0)' "$lib")" -eq 6 ]
+expect_miss 'unexpected capability in Kdf' grep -Eq '(^|[ (])(linux|trust)([ )]|$)' "$lib"
+expect_output 6 grep -c '^  (fn ' "$lib"
+expect_output 6 grep -Fxc '    (meta ct true)' "$lib"
+expect_output 6 grep -Fc '(heap 0)' "$lib"
 for file in "$lib" "$entry" "$vectors"; do
     "$cc" fmt "$file" >"$d/fmt"
     cmp "$file" "$d/fmt"
@@ -85,14 +85,12 @@ for len in 1 64 65 128 129; do
     pairs=$((pairs + 3))
     case $len in
         64|128) cp "$d/ref" "$d/boundary" ;;
-        65|129) if cmp -s "$d/ref" "$d/boundary"; then
-            echo "Trace missed key boundary at $len" >&2; exit 1
-        fi ;;
+        65|129) expect_miss "Trace missed key boundary at $len" cmp -s "$d/ref" "$d/boundary" ;;
     esac
 done
-[ "$(grep -Ec '^      [(]assert [(]== [(]at [a-z]+ [0-9]+[)] 165[)][)]$' "$vectors")" -eq 10 ]
-[ "$(grep -c '^      (call mac-vector' "$vectors")" -eq 9 ]
-[ "$(grep -c '^      (call hk-vector' "$vectors")" -eq 3 ]
-[ "$(grep -Fc '      (assert (not (' "$vectors")" -eq 15 ]
+expect_output 10 grep -Ec '^      [(]assert [(]== [(]at [a-z]+ [0-9]+[)] 165[)][)]$' "$vectors"
+expect_output 9 grep -c '^      (call mac-vector' "$vectors"
+expect_output 3 grep -c '^      (call hk-vector' "$vectors"
+expect_output 15 grep -Fc '      (assert (not (' "$vectors"
 printf 'kdf_pb_vectors=8 kdf_mac_vectors=9 kdf_hk_vectors=3 kdf_max_outputs=2 kdf_invalid=15 '
 printf 'kdf_trace_pairs=%d kdf_ct_images=3 kdf_controls=8\n' "$pairs"

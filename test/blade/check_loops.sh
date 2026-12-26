@@ -1,8 +1,8 @@
 #!/bin/sh
 # Exercise the emitted code and its checked scalar versions.
 set -eu
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
-export LC_ALL=C
 cc=${1:-build/blade_rel}
 d=$(mktemp -d)
 trap 'rm -rf "$d"' 0

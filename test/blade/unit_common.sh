@@ -1,7 +1,7 @@
 # Shared by the two direct compiler-unit suites. Change export lists only in
 # disposable copies so private helpers can be called without exposing them.
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
 bin=${1:-build}
 blade=$bin/blade_rel

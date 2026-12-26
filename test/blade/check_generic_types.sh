@@ -1,8 +1,8 @@
 #!/bin/sh
 # Compare named data instances to independent, explicit concrete layouts.
 set -f
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 cc=$bin/blade_rel
 lib=test/blade/generic_types.blade
 run=test/blade/generic_types_run.blade
@@ -82,7 +82,7 @@ while IFS= read -r line; do
 done <"$lib" >"$d/types"
 "$cc" build --nonfunc --cache "$d/use" "$d/types" -o "$d/retagged" 2>"$d/log"
 grep -Fxq "cache miss: $d/use" "$d/log"
-if cmp -s "$d/initial" "$d/retagged"; then exit 1; fi
+expect_miss 'retagging did not change the image' cmp -s "$d/initial" "$d/retagged"
 "$d/retagged"
 checks=$((checks+1))
 
@@ -112,9 +112,8 @@ cache() {
     grep -Fxq "cache $1: $d/provider" "$d/log"
     grep -Fxq "cache $2: $d/client" "$d/log"
     if [ -e "$d/previous" ] && [ "$2" = miss ]; then
-        if cmp -s "$d/previous" "$d/client.biface" || cmp -s "$d/proof" "$d/client.bproof"; then
-            echo 'stale datatype instance' >&2; exit 1
-        fi
+        expect_miss 'stale datatype instance' cmp -s "$d/previous" "$d/client.biface"
+        expect_miss 'stale datatype instance' cmp -s "$d/proof" "$d/client.bproof"
         checks=$((checks+1))
     fi
     cp "$d/client.biface" "$d/previous"

@@ -5,7 +5,8 @@ src=test/blade/check_grammar_table.blade
 grammar=grammar/blade.ebnf
 parser=src/parse.blade
 "$bin/blade_rel" check "$src"
-"$bin/blade_rel" fmt "$src" | cmp - "$src"
+"$bin/blade_rel" fmt "$src" >"$d/fmt"
+cmp "$d/fmt" "$src"
 for mode in dev release; do
     "$bin/blade_rel" --mode="$mode" src/lex.blade "$src" -o "$d/$mode"
     "$d/$mode" "$grammar" "$parser" >"$d/$mode.stats"

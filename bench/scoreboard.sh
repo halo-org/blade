@@ -83,19 +83,21 @@ self_compile() {
         i=$((i+1))
     done
     elapsed=$(median_ns $times)
-    printf 'self_compile %s %s %s - %d\n' "$mode" "$(wc -c <"$image")" \
+    size=$(wc -c <"$image")
+    printf 'self_compile %s %s %s - %d\n' "$mode" "$size" \
         "$(ms "$elapsed")" "$samples" >>"$tmp/rows"
 }
 
 # Collect first, so a bad image, nonzero benchmark exit or truncated
 # native report cannot leave a plausible-looking partial CSV/JSON file.
 printf 'bootstrap cold - %s - 1\n' "$((end - start))" >"$tmp/rows"
+seed_bytes=0
 for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
     size=$(wc -c <"$tmp/$stage")
     [ "$size" -gt 0 ] || die "empty stage $stage"
+    case $stage in hex0|asm0) seed_bytes=$((seed_bytes + size)) ;; esac
     printf 'stage %s %s - - -\n' "$stage" "$size" >>"$tmp/rows"
 done
-seed_bytes=$(($(wc -c <"$tmp/hex0") + $(wc -c <"$tmp/asm0")))
 printf 'stage hex0+asm0 %s - - -\n' "$seed_bytes" >>"$tmp/rows"
 self_compile dev "$tmp/blade1" --mode=dev src/*.blade
 self_compile release "$tmp/blade_rel" --mode=release src/*.blade

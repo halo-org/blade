@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' 0

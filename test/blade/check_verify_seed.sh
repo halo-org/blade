@@ -10,6 +10,7 @@ bin=${1:-build}
 [ -x "$bin/blade_rel" ] || ./bootstrap.sh "$bin"
 d=$(mktemp -d "$bin/sim.XXXXXXXX")
 trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
 src=test/blade/verify_seed.blade
 "$bin/blade_rel" check "$src"
 "$bin/blade_rel" fmt "$src" >"$d/fmt"

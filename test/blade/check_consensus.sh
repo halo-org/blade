@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the same 1024 three-member schedules in both verified profiles.
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 cc=$bin/blade_rel
 lib=src/std/consensus.blade
 test=test/blade/std_consensus.blade
@@ -10,7 +10,7 @@ audits=0
 
 ./check.sh --built "$bin" "$lib" "$test" >"$d/audit"
 grep -Fxq 'trust Consensus' "$d/audit"
-if grep -E 'linux|[(]axiom ' "$lib"; then exit 1; fi
+expect_miss 'unexpected capability in Consensus' grep -E 'linux|[(]axiom ' "$lib"
 for mode in --mode=dev build; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi

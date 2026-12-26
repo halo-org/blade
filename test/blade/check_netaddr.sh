@@ -1,12 +1,12 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/netaddr.blade
 suite=test/blade/std_netaddr.blade
 cc=$bin/blade_rel
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/audit"
 grep -Fxq 'trust NetAddr' "$d/audit"
-if grep -Eq '[(]axiom |[(]uses linux' "$lib" "$suite"; then exit 1; fi
+expect_miss 'unexpected capability in NetAddr' grep -Eq '[(]axiom |[(]uses linux' "$lib" "$suite"
 
 audits=0 controls=0
 for mode in --mode=dev build --mode=release; do

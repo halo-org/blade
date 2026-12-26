@@ -1,6 +1,5 @@
 #!/bin/sh
 # Verify the CT closure separately from the deterministic network tests.
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 lib=src/std/noise.blade
@@ -10,9 +9,9 @@ set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.bla
     src/std/x25519.blade src/std/chacha20.blade
 ./check.sh --built "$bin" "$@" "$lib" "$entry" "$vectors" >"$d/audit"
 grep -Fxq 'trust Noise' "$d/audit"
-if grep -Eq 'linux|\(trust |\(heap [1-9]' "$lib"; then exit 1; fi
+expect_miss 'unexpected capability in Noise' grep -Eq 'linux|\(trust |\(heap [1-9]' "$lib"
 for src in "$@" "$lib" "$entry"; do
-    test "$(grep -c '^  (fn ' "$src")" -eq "$(grep -Fxc '    (meta ct true)' "$src")"
+    check_ct_metadata "$src"
 done
 
 check_image() {

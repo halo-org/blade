@@ -8,7 +8,7 @@ entry=test/blade/ct_verify_sha512.blade
 "$cc" core "$lib" "$vectors" "$entry"
 "$cc" audit "$lib" >"$d/audit"
 grep -Fxq 'trust Sha512' "$d/audit"
-[ "$(grep -c '^  (fn ' "$lib")" = "$(grep -Fxc '    (meta ct true)' "$lib")" ]
+check_ct_metadata "$lib"
 for src in "$lib" "$vectors" "$entry"; do
     "$cc" fmt "$src" >"$d/fmt"
     cmp "$src" "$d/fmt"
@@ -98,9 +98,8 @@ for len in 1 111 112 127 128 129 256; do
     cmp "$d/a" "$d/c"
     pairs=$((pairs + 2))
     if [ "$len" = 111 ]; then cp "$d/a" "$d/short"; fi
-    if [ "$len" = 112 ] && cmp -s "$d/a" "$d/short"; then
-        echo 'Missing SHA-512 trace variation across the padding boundary' >&2
-        exit 1
+    if [ "$len" = 112 ]; then
+        expect_miss 'Missing SHA-512 trace variation across the padding boundary' cmp -s "$d/a" "$d/short"
     fi
 done
 count=$(grep -Ec '^      [(]call vector( |$)' "$vectors")

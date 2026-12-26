@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run grammar rejections through both the CLI and the module entry points.
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 expose lex 'Heads keyword'
 expose parse 'predict transition'
 "$blade" --mode=release src/lex.blade test/blade/check_grammar_table.blade -o "$d/table"
@@ -149,10 +150,10 @@ fn '(return n)' "$spec$proof" >"$d/proved"
 "$blade" audit "$d/proved" >"$d/other"
 cmp "$d/view" "$d/other"
 "$blade" audit grammar/examples/*.blade >"$d/view"
-[ "$(grep -c '(fn ' "$d/view")" -eq 6 ]
-[ "$(grep -c '(spec' "$d/view")" -eq 6 ]
+expect_output 6 grep -c '(fn ' "$d/view"
+expect_output 6 grep -c '(spec' "$d/view"
 grep -q '(axiom put8 ' "$d/view"
-if grep -Eq '[(](proof|body|invariant)' "$d/view"; then fail 'audit leaked erased terms'; fi
+expect_miss 'audit leaked erased terms' grep -Eq '[(](proof|body|invariant)' "$d/view"
 # Flat single-action guards stay inline up to 88 columns including closes.
 fn '(when x (body (return aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)))' >"$d/fit88"
 "$blade" fmt "$d/fit88" >"$d/fmt"

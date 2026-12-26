@@ -2,8 +2,8 @@
 # Compare images within each backend. Across backends, compare exact stdout
 # and exit status against independent answers, including embedded NULs.
 set -f
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 umask 077
 fixture=test/blade/boot_erasure_parity.blade
 vm=$bin/lisp0
@@ -104,7 +104,7 @@ for tier in boot dev release; do
     # A runtime edit must survive. Boot ignores body evidence, whereas
     # Direct emits assert guards and rejects unsupported body-level by.
     for name in plain code guard; do compile "$d/$name" "$d/$name.elf"; done
-    if cmp -s "$d/plain.elf" "$d/code.elf"; then fail 'runtime edit erased'; fi
+    expect_miss 'runtime edit erased' cmp -s "$d/plain.elf" "$d/code.elf"
     controls=$((controls+1))
     run 23 "$d/empty" "$d/plain.elf"
     run 24 "$d/empty" "$d/code.elf"
