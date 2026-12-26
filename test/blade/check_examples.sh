@@ -40,7 +40,7 @@ app() {
         wc) set -- "$1" ;;
         sha256sum) set -- "$1" src/std/sha256.blade ;;
         b2sum) set -- "$1" src/std/blake2s.blade ;;
-        nl) set -- "$1" src/std/io.blade src/std/entry/stream.blade ;;
+        fizzbuzz|nl) set -- "$1" src/std/io.blade src/std/entry/stream.blade ;;
         hexdump) set -- "$1" src/std/entry/stream.blade ;;
     esac
     name=$1; shift
@@ -50,7 +50,7 @@ app() {
         return
     fi
     rc=0
-    "$blade" audit --strict "$@" >"$d/contracts" 2>"$d/status" || rc=$?
+    "$cc" audit --strict "$@" >"$d/contracts" 2>"$d/status" || rc=$?
     case $rc in 0|6) ;; *) cat "$d/status" >&2; exit 1 ;; esac
     exported=no app_proved=0 main_proved=0
     while IFS= read -r line; do
@@ -58,7 +58,8 @@ app() {
             'private '*) exported=no ;;
             'export fn App.app') exported=app ;;
             'export fn LinuxHost.main') exported=main ;;
-            'export '*Blake2s.*|'export '*Io.*|'export '*Stream.*) exported=dependency ;;
+            'export fn Blake2s.'*|'export fn Io.'*|'export fn Sha256.'*|'export fn Stream.'*)
+                exported=dependency ;;
             'export '*) fail "unexpected export: $line" ;;
             '  ensures [proved] (<= result 1)')
                 case $exported in
@@ -72,8 +73,12 @@ app() {
     [ "$app_proved" = 1 ] && [ "$main_proved" = 1 ] || fail "unproved status in $name"
 }
 mode=audit
-for name in b2sum hexdump nl; do app "$name"; done
-checks=$((checks + 3))
+for cc in "$bin/blade1" "$blade"; do
+    for name in "$@" fizzbuzz; do
+        app "$name"
+        checks=$((checks + 1))
+    done
+done
 
 # Verify Dev and audited Release. Also run raw Release for output parity only.
 for mode in --mode=dev build --mode=release; do

@@ -32,7 +32,8 @@ build/blade_rel verify build/fizzbuzz
 
 `fmt` prints canonical source. Never redirect it over the input.
 The [audit](docs/architecture.md#contract-proof-status) proves that
-`FizzBuzz.main` returns at most 1, not that it prints the right words.
+`App.app` and `LinuxHost.main` each return at most 1. It does not prove
+that the program prints the right words.
 `verify` repeats the image check without reading source.
 
 ```sh
