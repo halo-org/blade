@@ -27,26 +27,10 @@
     (headers (mut-slice u8) 176)
     (file (slice u8) 192))
 
-  (fn fail (params (what (slice u8)) (name (slice u8))) unit
-    (uses linux (read what name))
-    (bounds (stack 168) (steps 8192))
-
-    (body
-      (call write 2 "Manifest: ")
-      (call write 2 what)
-      (call write 2 ": ")
-      (call write 2 name)
-      (call write 2 "\n")
-      (call diag-header-item 4 "manifest error: " what "")
-      (call write 2 "  = note: offending item '")
-      (call write 2 name)
-      (call write 2 "'\n")
-      (call exit-group 4)
-      (return unit)))
-
-  (fn fail-at
+  (fn reject
     (params
       (p (ref Plan))
+      (bad bool)
       (node u64)
       (what (slice u8))
       (name (slice u8))
@@ -55,17 +39,24 @@
     (bounds (stack 536) (steps 1073741824))
 
     (body
+      (when (not bad) (body (return unit)))
       (call write 2 "Manifest: ")
       (call write 2 what)
       (call write 2 ": ")
       (call write 2 name)
       (call write 2 "\n")
       (call diag-header-item 4 "manifest error: " what "")
-      (when (and (> (len p.file) 0) (< node (len p.tree)))
+      (if (== (len help) 0)
         (body
-          (let n (at p.tree node))
-          (call diag-span p.file p.source (u64 n.start) (u64 n.size) name)))
-      (when (> (len help) 0) (body (call diag-help help)))
+          (call write 2 "  = note: offending item '")
+          (call write 2 name)
+          (call write 2 "'\n"))
+        (body
+          (when (and (> (len p.file) 0) (< node (len p.tree)))
+            (body
+              (let n (at p.tree node))
+              (call diag-span p.file p.source (u64 n.start) (u64 n.size) name)))
+          (call diag-help help)))
       (call exit-group 4)
       (return unit)))
 
@@ -115,29 +106,28 @@
       (when (same name "simd128") (body (return "wasm32")))
       (return "")))
 
-  (fn valid-target (params (name (slice u8))) bool
-    (uses (read name))
-    (bounds (stack 88) (steps 16777216))
+  (fn valid (params (op (slice u8)) (arg (slice u8))) bool
+    (uses (read op arg))
+    (bounds (stack 136) (steps 67108864))
 
     (body
-      (return
-        (or
-          (same name "x86_64-linux")
-          (or (same name "arm64-linux") (same name "wasm32"))))))
+      (when (same op "target")
+        (body
+          (when (same arg "x86_64-linux") (body (return true)))
+          (return (or (same arg "arm64-linux") (same arg "wasm32")))))
+      (when (same op "mode")
+        (body
+          (return (or (same arg "dev") (or (same arg "release") (same arg "trace"))))))
+      (return (or (same op "flag") (and (same op "cpu") (!= (len (cpu arg)) 0))))))
 
-  (fn valid-mode (params (name (slice u8))) bool
-    (uses (read name))
-    (bounds (stack 88) (steps 16777216))
-
-    (body
-      (return (or (same name "dev") (or (same name "release") (same name "trace"))))))
-
-  (fn feature
+  (fn row-has
     (params (p (ref Plan)) (row u64) (stop u64) (op (slice u8)) (arg (slice u8))) bool
     (uses (read p op arg))
-    (bounds (stack 160) (steps 1099511627776))
+    (bounds (stack 200) (steps 1099511627776))
 
     (body
+      (when (same op "target") (body (return (same arg (word p (+ row 2))))))
+      (when (same op "mode") (body (return (same arg (word p (+ row 3))))))
       (var i u64 (+ row 4))
       (while (< i stop)
         (decreases (- stop i))
@@ -151,101 +141,80 @@
 
   (fn validate-row (params (p (ref Plan)) (i u64) (count u64)) unit
     (uses linux (read p))
-    (bounds (stack 880) (steps 281474976710656))
+    (bounds (stack 888) (steps 281474976710656))
 
     (body
       (let stop (end p i))
-      (when
-        (or (!= (kind p i) TokHead) (or (not (same (word p i) "row")) (< stop (+ i 4))))
-        (body
-          (call fail-at p i "expected row NAME TARGET MODE"
-            (word p i) "each row must be '(row NAME TARGET MODE ...)'")))
+      (let head (word p i))
+      (call reject p
+        (or (!= (kind p i) TokHead) (or (not (same head "row")) (< stop (+ i 4)))) i
+        "expected row NAME TARGET MODE" head
+        "each row must be '(row NAME TARGET MODE ...)'")
       (for j (+ i 1) (+ i 4)
         (body
-          (when (!= (kind p j) TokName)
-            (body
-              (call fail-at p j "invalid row field"
-                (word p j) "row name, target, and mode must be identifiers")))))
+          (call reject p
+            (!= (kind p j) TokName) j "invalid row field"
+            (word p j) "row name, target, and mode must be identifiers")))
 
       (let name (word p (+ i 1)))
       (let target (word p (+ i 2)))
       (let mode (word p (+ i 3)))
-      (when (not (valid-target target))
-        (body
-          (call fail-at p
-            (+ i 2) "unknown target" target
-            "valid targets are 'x86_64-linux', 'arm64-linux', and 'wasm32'")))
-      (when (not (valid-mode mode))
-        (body
-          (call fail-at p
-            (+ i 3) "unknown mode" mode
-            "valid modes are 'dev', 'release', and 'trace'")))
+      (call reject p
+        (not (valid "target" target))
+        (+ i 2) "unknown target" target
+        "valid targets are 'x86_64-linux', 'arm64-linux', and 'wasm32'")
+      (call reject p
+        (not (valid "mode" mode))
+        (+ i 3) "unknown mode" mode "valid modes are 'dev', 'release', and 'trace'")
       (for j 0 count
         (body
-          (when (same name (word p (+ (at p.rows j) 1)))
-            (body
-              (call fail-at p
-                (+ i 1) "duplicate row" name
-                "each row in '(meta rows ...)' must have a unique name")))))
+          (call reject p
+            (same name (word p (+ (at p.rows j) 1)))
+            (+ i 1) "duplicate row" name
+            "each row in '(meta rows ...)' must have a unique name")))
 
       (var j u64 (+ i 4))
       (while (< j stop)
         (decreases (- stop j))
         (body
           (let op (word p j))
-          (when (or (!= (end p j) (+ j 2)) (!= (kind p (+ j 1)) TokName))
-            (body
-              (call fail-at p j "invalid row feature" op
-                "row features must be '(flag NAME)' or '(cpu NAME)'")))
+          (call reject p
+            (or (!= (end p j) (+ j 2)) (!= (kind p (+ j 1)) TokName)) j
+            "invalid row feature" op
+            "row features must be '(flag NAME)' or '(cpu NAME)'")
           (let arg (word p (+ j 1)))
-          (when
+          (call reject p
             (not (or (same op "flag") (and (same op "cpu") (same target (cpu arg)))))
-            (body
-              (call fail-at p
-                (+ j 1) "invalid flag or CPU" arg
-                "valid CPUs are sse2/avx2/bmi2 (x86_64-linux), neon (arm64-linux), simd128 (wasm32)")))
-          (when (feature p i j op arg)
-            (body
-              (call fail-at p
-                (+ j 1) "duplicate row feature" arg
-                "remove the duplicate feature from this row")))
+            (+ j 1) "invalid flag or CPU" arg
+            "valid CPUs are sse2/avx2/bmi2 (x86_64-linux), neon (arm64-linux), simd128 (wasm32)")
+          (call reject p
+            (row-has p i j op arg)
+            (+ j 1) "duplicate row feature" arg
+            "remove the duplicate feature from this row")
           (set! j (+ j 2))))
 
       (return unit)))
 
   (fn matches (params (p (ref Plan)) (node u64) (op (slice u8)) (arg (slice u8))) u64
     (uses linux (read p op arg))
-    (bounds (stack 704) (steps 17592186044416))
+    (bounds (stack 632) (steps 17592186044416))
 
     (body
-      (let target (same op "target"))
-      (let mode (same op "mode"))
-      (let flag (same op "flag"))
-      (when
-        (not
-          (or
-            (or (and target (valid-target arg)) (and mode (valid-mode arg)))
-            (or flag (and (same op "cpu") (!= (len (cpu arg)) 0)))))
-        (body
-          (call fail-at p node "invalid predicate or argument" op
-            "valid predicates are target, mode, flag, cpu, and, or, not, true, false")))
+      (call reject p
+        (not (valid op arg)) node "invalid predicate or argument" op
+        "valid predicates are target, mode, flag, cpu, and, or, not, true, false")
       (var mask u64 0)
       (for i 0 (len p.rows)
         (body
           (let r (at p.rows i))
-          (let hit
-            (or
-              (and target (same arg (word p (+ r 2))))
-              (and mode (same arg (word p (+ r 3))))))
-          (when (or hit (feature p r (end p r) op arg))
+          (when (row-has p r (end p r) op arg)
             (body
               (set! mask (| mask (<< (u64 1) i)))))))
 
-      (when (and flag (== mask 0))
-        (body
-          (call fail-at p
-            (+ node 1) "undeclared flag" arg
-            "declare this flag in at least one row with '(flag NAME)'")))
+      (call reject p
+        (and (== mask 0) (same op "flag"))
+        (+ node 1) "undeclared flag" arg
+        "declare this flag in at least one row with '(flag NAME)'")
       (return mask)))
 
   (meta predicates
@@ -253,7 +222,7 @@
 
   (fn predicate (params (p (ref Plan)) (root u64)) u64
     (uses linux (write p))
-    (bounds (stack 904) (steps 288230376151711744))
+    (bounds (stack 840) (steps 288230376151711744))
 
     (body
       (let all (- (<< (u64 1) (len p.rows)) 1))
@@ -262,10 +231,11 @@
         (decreases (- i root))
         (body
           (set! i (- i 1))
-          (let k (kind p i))
+          (let node (ref (at p.tree i)))
+          (let k node.kind)
           (let op (word p i))
           (let a (+ i 1))
-          (let stop (end p i))
+          (let stop node.end)
           (var val u64 0)
           (when (== k TokTrue) (body (set! val (+ 256 all))))
           (when (and (== k TokHead) (and (== stop (+ i 2)) (== (kind p a) TokName)))
@@ -281,34 +251,32 @@
               (when (and (or (== k 15) (== k 44)) (and (< b stop) (== (end p b) stop)))
                 (body
                   (let right (u64 (field (at p.tree b) flat)))
-                  (when (or (== left 0) (== right 0))
-                    (body
-                      (call fail-at p i "invalid predicate operand" op
-                        "check operand count and types for boolean predicate")))
+                  (call reject p
+                    (or (== left 0) (== right 0)) i "invalid predicate operand" op
+                    "check operand count and types for boolean predicate")
                   (var high u64 left)
                   (when (> right high) (body (set! high right)))
                   (var bits u64 (& left right))
                   (when (== k 44) (body (set! bits (| left right))))
                   (set! val (+ (<< (+ 1 (>> high 8)) 8) (& bits 255)))))))
-          (when (or (> (>> val 8) 32) (and (== val 0) (or (== root i) (!= k TokName))))
-            (body
-              (call fail-at p i "invalid predicate, arity or depth" op
-                "boolean predicates take 1 arg for 'not', 2 args for 'and'/'or', depth <= 32")))
-          (set! (field (at p.tree i) flat) (u32 val))))
+          (call reject p
+            (or (> (>> val 8) 32) (and (== val 0) (or (== root i) (!= k TokName)))) i
+            "invalid predicate, arity or depth" op
+            "boolean predicates take 1 arg for 'not', 2 args for 'and'/'or', depth <= 32")
+          (set! node.flat (u32 val))))
 
       (return (& (field (at p.tree root) flat) 255))))
 
-  (fn relative (params (dst (mut-slice u8)) (dir (slice u8)) (literal (slice u8)))
+  (fn make-path (params (dst (mut-slice u8)) (dir (slice u8)) (path (slice u8)))
     (slice u8)
-    (uses linux (write dst) (read dir literal))
-    (bounds (stack 320) (steps 33554432))
+    (uses (write dst) (read dir path))
+    (bounds (stack 160) (steps 33554432))
 
     (body
-      (let path (window literal 1 (- (len literal) 2)))
-      (let n (+ (len dir) (len path)))
-      (when (or (== (len path) 0) (or (>= n (len dst)) (== (at path 0) 47)))
+      (let size (+ (len dir) (len path)))
+      (when (or (== (len path) 0) (or (>= size (len dst)) (== (at path 0) 47)))
         (body
-          (call fail "invalid relative path" literal)))
+          (return "invalid relative path")))
       (for j 0 (len dir)
         (body
           (put dst j (at dir j))))
@@ -317,25 +285,25 @@
       (for j 0 (len path)
         (body
           (let b (at path j))
-          (when (or (< b 32) (== b 92)) (body (call fail "escaped path" literal)))
+          (when (or (< b 32) (== b 92)) (body (return "escaped path")))
           (when (== b 47)
             (body
               (when (or (== first j) (same (window path first (- j first)) "."))
                 (body
-                  (call fail "noncanonical path" literal)))
+                  (return "noncanonical path")))
               (set! first (+ j 1))))
           (put dst (+ (len dir) j) b)))
 
-      (when (== first (len path)) (body (call fail "expected file path" literal)))
-      (put dst n 0)
-      (return (window dst 0 n))))
+      (when (== first (len path)) (body (return "expected file path")))
+      (put dst size 0)
+      (return "")))
 
-  (fn sources (params (p (ref Plan)) (file (slice u8)) (all bool) (output (slice u8)))
-    unit
-    (uses linux (write p) (read file output))
-    (bounds (stack 1224) (steps 576460752303423488))
+  (fn sources (params (p (ref Plan)) (all bool) (output (slice u8))) unit
+    (uses linux (write p) (read output))
+    (bounds (stack 1272) (steps 576460752303423488))
 
     (body
+      (let file p.file)
       (var prefix u64 0)
       (for j 0 (len file)
         (body
@@ -348,53 +316,52 @@
         (decreases (- (len p.tree) i))
         (body
           (let stop (end p i))
-          (when
+          (call reject p
             (or
               (!= (kind p i) 39)
-              (or (< stop (+ i 5)) (not (same (word p (+ i 1)) "source"))))
-            (body
-              (call fail-at p i "expected meta source" file
-                "source entries must be '(meta source ModuleName \"path.blade\" PRED)'")))
-          (when
+              (or (< stop (+ i 5)) (not (same (word p (+ i 1)) "source")))) i
+            "expected meta source" file
+            "source entries must be '(meta source ModuleName \"path.blade\" PRED)'")
+          (call reject p
             (or
               (!= (kind p (+ i 2)) TokName)
-              (or (!= (kind p (+ i 3)) TokBytes) (!= (end p (+ i 4)) stop)))
-            (body
-              (call fail-at p i "invalid source declaration" file
-                "format is '(meta source ModuleName \"relative/path.blade\" PRED)'")))
-          (when (>= count (len p.files)) (body (call fail "too many sources" file)))
+              (or (!= (kind p (+ i 3)) TokBytes) (!= (end p (+ i 4)) stop))) i
+            "invalid source declaration" file
+            "format is '(meta source ModuleName \"relative/path.blade\" PRED)'")
+          (call reject p (>= count (len p.files)) 0 "too many sources" file "")
           (let name (word p (+ i 2)))
-          (let path
-            (relative (window p.paths (* count 4096) 4096) dir (word p (+ i 3))))
-          (when (or (same path file) (same name (word p 1)))
-            (body
-              (call fail "cyclic manifest" path)))
-          (when (same path output) (body (call fail "output overwrites input" path)))
+          (let literal (word p (+ i 3)))
+          (let rel (window literal 1 (- (len literal) 2)))
+          (let dst (window p.paths (* count 4096) 4096))
+          (let error (make-path dst dir rel))
+          (call reject p (!= (len error) 0) 0 error literal "")
+          (let path (window dst 0 (+ prefix (len rel))))
+          (call reject p
+            (or (same path file) (same name (word p 1))) 0 "cyclic manifest" path "")
+          (call reject p (same path output) 0 "output overwrites input" path "")
           (for j 0 count
             (body
-              (when (same (field (at p.files j) path) path)
-                (body
-                  (call fail-at p
-                    (+ i 3) "duplicate source path" path
-                    "each source file path may appear only once in a manifest")))))
+              (call reject p
+                (same (field (at p.files j) path) path)
+                (+ i 3) "duplicate source path" path
+                "each source file path may appear only once in a manifest")))
 
           (let mask (predicate p (+ i 4)))
-          (when (and all (== mask 0))
-            (body
-              (call fail-at p
-                (+ i 4) "uncovered source" path
-                "predicate matches zero rows; update the predicate or add a matching row")))
+          (call reject p
+            (and all (== mask 0))
+            (+ i 4) "uncovered source" path
+            "predicate matches zero rows; update the predicate or add a matching row")
           (put p.files count (Provider name path mask))
           (set! count (+ count 1))
           (set! i stop)))
 
-      (when (== count 0) (body (call fail "missing sources" file)))
+      (call reject p (== count 0) 0 "missing sources" file "")
       (set! p.files (window p.files 0 count))
       (return unit)))
 
   (fn plan-rows (params (p (ref Plan)) (first u64) (limit u64) (inspect bool)) unit
     (uses linux (write p))
-    (bounds (stack 1496) (steps 720575940379279360))
+    (bounds (stack 1528) (steps 720575940379279360))
     (spec
       (requires (parsed-matrix p) (<= (+ first 3) limit) (<= limit (argc)))
       (ensures
@@ -407,60 +374,55 @@
       (let option (argv (+ first 2)))
       (let all (or (same option "--all-targets") (same option "--all-rows")))
       (let target (same option "--target"))
-      (when
+      (call reject p
         (or
           (and all (not inspect))
-          (and (not all) (not (or target (same option "--row")))))
-        (body
-          (call fail-at p 0 "invalid selector" option
-            "use '--row NAME', '--target TARGET', or (with check/audit) '--all-rows' / '--all-targets'")))
-      (when (!= limit (+ first (- 4 (u64 all))))
-        (body
-          (call fail "invalid selector arguments" option)))
-      (when (or (< (len p.tree) 7) (or (!= (end p 2) 3) (!= (end p 3) 4)))
-        (body
-          (call fail "expected empty export/import and rows" file)))
-      (when (or (!= (kind p 4) 39) (or (< (end p 4) 7) (not (same (word p 5) "rows"))))
-        (body
-          (call fail "expected meta rows" file)))
+          (and (not all) (not (or target (same option "--row"))))) 0 "invalid selector"
+        option
+        "use '--row NAME', '--target TARGET', or (with check/audit) '--all-rows' / '--all-targets'")
+      (call reject p
+        (!= limit (+ first (- 4 (u64 all)))) 0 "invalid selector arguments" option "")
+      (call reject p
+        (or (< (len p.tree) 7) (or (!= (end p 2) 3) (!= (end p 3) 4))) 0
+        "expected empty export/import and rows" file "")
+      (let stop (end p 4))
+      (call reject p
+        (or (!= (kind p 4) 39) (or (< stop 7) (not (same (word p 5) "rows")))) 0
+        "expected meta rows" file "")
+      (var key (slice u8) "")
+      (when (not all) (body (set! key (argv (+ first 3)))))
       (var count u64 0)
       (var i u64 6)
-      (while (< i (end p 4))
-        (decreases (- (end p 4) i))
+      (while (< i stop)
+        (decreases (- stop i))
         (body
-          (when (>= count (len p.rows)) (body (call fail "too many rows" file)))
+          (call reject p (>= count (len p.rows)) 0 "too many rows" file "")
           (call validate-row p i count)
           (put p.rows count i)
-          (when (not all)
+          (when (and (not all) (same key (word p (+ (+ i 1) (u64 target)))))
             (body
-              (let key (argv (+ first 3)))
-              (when (same key (word p (+ (+ i 1) (u64 target))))
-                (body
-                  (when (!= p.stop 0)
-                    (body
-                      (call fail-at p
-                        (+ i 2) "ambiguous target; specify --row" key
-                        "multiple rows share this target; select one explicitly with '--row NAME'")))
-                  (set! p.start count)
-                  (set! p.stop (+ count 1))))))
+              (call reject p
+                (!= p.stop 0)
+                (+ i 2) "ambiguous target; specify --row" key
+                "multiple rows share this target; select one explicitly with '--row NAME'")
+              (set! p.start count)
+              (set! p.stop (+ count 1))))
           (set! i (end p i))
           (set! count (+ count 1))))
 
       (set! p.rows (window p.rows 0 count))
       (when all (body (set! p.stop count)))
-      (when (== p.stop 0)
-        (body
-          (call fail-at p 4 "unknown row or target"
-            (argv (+ first 3))
-            "check the row names and targets defined in '(meta rows ...)'")))
+      (call reject p
+        (== p.stop 0) 4 "unknown row or target" key
+        "check the row names and targets defined in '(meta rows ...)'")
       (var output (slice u8) "")
       (when (not inspect) (body (set! output (argv (+ limit 1)))))
-      (call sources p file all output)
+      (call sources p all output)
       (return unit)))
 
   (fn select-row (params (p (ref Plan)) (index u64) (inspect bool)) unit
     (uses linux (write p))
-    (bounds (stack 808) (steps 281474976710656))
+    (bounds (stack 800) (steps 281474976710656))
     (spec
       (requires (< index (len p.rows)) (valid-plan p))
       (ensures
@@ -475,34 +437,30 @@
       (set! p.mode (word p (+ row 3)))
       (when (not inspect)
         (body
-          (when (not (same p.target "x86_64-linux"))
-            (body
-              (call fail-at p
-                (+ row 2) "unsupported manifest build target" p.target
-                "native manifest builds require target 'x86_64-linux'; use check/audit for other targets")))
+          (call reject p
+            (not (same p.target "x86_64-linux"))
+            (+ row 2) "unsupported manifest build target" p.target
+            "native manifest builds require target 'x86_64-linux'; use check/audit for other targets")
           (let command (argv 1))
-          (if (same command "build")
-            (body
-              (when (not (same p.mode "release"))
-                (body
-                  (call fail-at p
-                    (+ row 3) "build requires a release row" p.name
-                    "select a release row or use '--mode=dev' / '--mode=trace'"))))
-            (body
-              (when (not (same p.mode (window command 7 (- (len command) 7))))
-                (body
-                  (call fail-at p
-                    (+ row 3) "mode conflicts with row" p.name
-                    "match the CLI '--mode=...' flag to the selected manifest row mode")))))))
+          (let build (same command "build"))
+          (call reject p
+            (and build (not (same p.mode "release")))
+            (+ row 3) "build requires a release row" p.name
+            "select a release row or use '--mode=dev' / '--mode=trace'")
+          (call reject p
+            (and (not build) (not (same p.mode (window command 7 (- (len command) 7)))))
+            (+ row 3) "mode conflicts with row" p.name
+            "match the CLI '--mode=...' flag to the selected manifest row mode")))
       (set! p.count 0)
+      (let bit (<< (u64 1) index))
       (for i 0 (len p.files)
         (body
           (let file (at p.files i))
-          (when (!= (& file.mask (<< (u64 1) index)) 0)
+          (when (!= (& file.mask bit) 0)
             (body
               (for j 0 p.count
                 (body
-                  (let prev (at p.selected j))
+                  (let prev (ref (at p.selected j)))
                   (when (same prev.name file.name)
                     (body
                       (call write 2 p.name)
@@ -511,14 +469,13 @@
                       (call write 2 " and ")
                       (call write 2 file.path)
                       (call write 2 "\n")
-                      (call fail-at p row "ambiguous provider" file.name
+                      (call reject p true row "ambiguous provider" file.name
                         "make source predicates disjoint so at most one provider matches each module per row")))))
 
               (put p.selected p.count file)
               (set! p.count (+ p.count 1))))))
 
-      (when (== p.count 0)
-        (body
-          (call fail-at p row "missing providers for row" p.name
-            "ensure at least one '(meta source ...)' predicate matches this row")))
+      (call reject p
+        (== p.count 0) row "missing providers for row" p.name
+        "ensure at least one '(meta source ...)' predicate matches this row")
       (return unit))))
