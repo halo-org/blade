@@ -2,7 +2,7 @@
 # A concrete control generated from the six fixed, canonical fixture bodies.
 # No compiler output is used to infer the arguments or helper call targets.
 set -f
-. "${0%/*}/check_common.sh"
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 private_build "$@"
 lib=test/blade/generics_fn.blade
 run=test/blade/generics_run.blade
@@ -62,12 +62,12 @@ generic=$(wc -l <"$lib")
 concrete=$(wc -l <"$d/concrete")
 [ "$((generic * 2))" -lt "$concrete" ]
 printf 'generic_lines=%d concrete_lines=%d\n' "$generic" "$concrete"
-"$cc" build --nonfunc "$run" "$lib" -o "$d/gated"
+fresh_build "$d/gated" "$cc" build --nonfunc "$run" "$lib"
 "$d/gated"
 for mode in dev release; do
     case $mode in dev) compiler=$bin/blade1 ;; release) compiler=$cc ;; esac
-    "$compiler" "--mode=$mode" --nonfunc "$run" "$lib" -o "$d/program"
-    "$compiler" "--mode=$mode" --nonfunc "$run" "$d/concrete" -o "$d/base"
+    fresh_build "$d/program" "$compiler" "--mode=$mode" --nonfunc "$run" "$lib"
+    fresh_build "$d/base" "$compiler" "--mode=$mode" --nonfunc "$run" "$d/concrete"
     cmp "$d/base" "$d/program"
     verify_both 0 "$d/program"
     "$d/program"
@@ -108,7 +108,7 @@ client() {
 EOF
 }
 cache() {
-    "$cc" build --nonfunc --cache "$d/client" "$d/provider" -o "$d/app" 2>"$d/log" || {
+    fresh_build "$d/app" "$cc" build --nonfunc --cache "$d/client" "$d/provider" 2>"$d/log" || {
         cat "$d/log" >&2; exit 1;
     }
     "$d/app"
@@ -125,7 +125,7 @@ provider y first
 client key before
 cache miss miss
 cache hit hit
-"$cc" --cache --nonfunc build "$d/client" "$d/provider" -o "$d/prefixed" 2>"$d/log"
+fresh_build "$d/prefixed" "$cc" --cache --nonfunc build "$d/client" "$d/provider" 2>"$d/log"
 grep -Fxq "cache hit: $d/client" "$d/log"
 cmp "$d/app" "$d/prefixed"
 "$cc" audit "$d/client" "$d/provider" >"$d/audit"
@@ -161,23 +161,13 @@ cat >"$d/multi" <<EOF
           (assert (== (pick32 11 22 Side.Left) 11))
           (assert (== (pick64 33 44 Side.Right) 44)) (return 0))))
 EOF
-"$cc" build --nonfunc "$d/multi" -o "$d/multi-app"
+fresh_build "$d/multi-app" "$cc" build --nonfunc "$d/multi"
 "$d/multi-app"
 
 rejected=0
-reject() {
-    code=$1; shift
-    rc=0
-    "$@" >"$d/out" 2>"$d/err" || rc=$?
-    if [ "$rc" != "$code" ] || [ -e "$d/rejected" ]; then
-        printf 'expected %s, got %d: %s\n' "$code" "$rc" "$*" >&2
-        cat "$d/bad" "$d/err" >&2
-        exit 1
-    fi
-    rejected=$((rejected+1))
-}
+reject() { reject_generic "$@"; rejected=$((rejected+1)); }
 cp "$d/client" "$d/bad"
-printf X | dd of="$d/client.bproof" conv=notrunc bs=1 count=1 2>/dev/null
+patch_bytes "$d/client.bproof" 0 X
 reject 8 "$cc" build --cache "$d/client" "$d/provider" -o "$d/rejected"
 reject 6 "$cc" audit --strict "$d/client" "$d/provider"
 reject 3 "$cc" build "$d/client" "$d/provider" "$d/provider" -o "$d/rejected"
@@ -186,7 +176,7 @@ reject 3 "$cc" build "$d/client" "$d/provider" "$d/provider" -o "$d/rejected"
 code=0
 "$bin/lisp0" boot/boot.lisp "$lib" "$run" -o "$d/rejected" >"$d/log" 2>&1 || code=$?
 [ "$code" != 0 ]
-[ ! -e "$d/rejected" ]
+no_output "$d/rejected"
 grep -Fq 'generic declarations require Direct' "$d/log"
 
 identity="(fn id (generic T) (params (x T)) T $leaf (body (return x)))"
@@ -271,7 +261,7 @@ for mode in dev release; do
   (instance test decide u32 less)
   (fn less $args bool $ct $leaf (body (return (< x y)))) $entry)
 EOF
-    "$cc" "--mode=$mode" --nonfunc "$d/bad" -o "$d/ct"
+    fresh_build "$d/ct" "$cc" "--mode=$mode" --nonfunc "$d/bad"
     reject 8 "$cc" verify "$d/ct"
     for branch in no yes; do
         case $branch in
@@ -280,7 +270,7 @@ EOF
         esac
         printf '(module Ct (export main) (import) %s (fn less %s bool %s %s (body %s)) %s)\n' \
             "$ctfn" "$args" "$ct" "$leaf" "$expr" "$entry" >"$d/bad"
-        "$cc" "--mode=$mode" --nonfunc "$d/bad" -o "$d/ct"
+        fresh_build "$d/ct" "$cc" "--mode=$mode" --nonfunc "$d/bad"
         if [ "$branch" = no ]; then "$cc" verify "$d/ct"; else reject 8 "$cc" verify "$d/ct"; fi
     done
 done

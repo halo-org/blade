@@ -1,17 +1,18 @@
 #!/bin/sh
 # Run the same protocol and byte-level ABI probes in all native tiers.
 set -f
-export CDPATH=
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 set -- test/blade/rich_enums.blade test/blade/rich_protocol.blade
 ./check.sh --built "$bin" "$@" >/dev/null
 runs=0 audits=0 controls=0
 fail() { printf 'rich enums (%s): %s\n' "$tier" "$*" >&2; exit 1; }
 compile() {
+    clear_output "$d/image"
     case $tier in
         boot) "$bin/lisp0" boot/boot.lisp "$@" -o "$d/image" ;;
         dev) "$bin/blade1" --mode=dev "$@" -o "$d/image" ;;
         release) "$bin/blade_rel" --mode=release "$@" -o "$d/image" ;;
+        audited) "$bin/blade_rel" build "$@" -o "$d/image" ;;
         strict) "$bin/blade_rel" build --nonfunc "$@" -o "$d/image" ;;
     esac
 }
@@ -24,13 +25,11 @@ run() {
     runs=$((runs+1))
 }
 for tier in boot dev release strict; do
-    rm -f "$d/image"
     compile "$@"
     if [ "$tier" = boot ]; then
         chmod +x "$d/image"
     else
-        "$bin/blade1" verify "$d/image"
-        "$bin/blade_rel" verify "$d/image"
+        verify_both 0 "$d/image"
         audits=$((audits+2))
     fi
     run 0
@@ -46,10 +45,9 @@ reject() {
     for tier in boot dev release; do
         expected=$1 reason='Core check failed:'
         if [ "$tier" = boot ]; then expected=1 reason=$2; fi
-        rm -f "$d/image"
         status=0
         compile "$d/bad" >"$d/out" 2>&1 || status=$?
-        [ "$status" -eq "$expected" ] && [ ! -e "$d/image" ] && grep -Fq "$reason" "$d/out" ||
+        [ "$status" -eq "$expected" ] && no_output "$d/image" && grep -Fq "$reason" "$d/out" ||
             fail "expected $expected ($reason), got $status: $3 $4"
         controls=$((controls+1))
     done
@@ -89,10 +87,10 @@ for shape in S '(array S 2)' '(slice S)' '(mut-slice S)'; do
     probe "(struct S (layout 4 4) (inv (> self.a 0)) (a u32 0)) (enum E u8 (X 0 $shape))" \
         '(var v E) (let x (payload v X))'
     for tier in --invariants --nonfunc; do
-        rm -f "$d/image"
+        clear_output "$d/image"
         status=0
         "$bin/blade_rel" build "$tier" "$d/bad" -o "$d/image" >"$d/out" 2>&1 || status=$?
-        [ "$status" -eq 6 ] && [ ! -e "$d/image" ] && grep -Fq 'Unproved VC: struct invariant' "$d/out" ||
+        [ "$status" -eq 6 ] && no_output "$d/image" && grep -Fq 'Unproved VC: struct invariant' "$d/out" ||
             fail "invariant not protected for $shape (status $status)"
         controls=$((controls+1))
     done
@@ -154,19 +152,12 @@ cat >"$d/match_rich.blade" <<'EOF'
       (return 1))))
 EOF
 for tier in boot dev audited release; do
-    rm -f "$d/image"
-    case $tier in
-        boot) "$bin/lisp0" boot/boot.lisp "$d/match_rich.blade" -o "$d/image" ;;
-        dev) "$bin/blade1" --mode=dev "$d/match_rich.blade" -o "$d/image" ;;
-        audited) "$bin/blade_rel" build "$d/match_rich.blade" -o "$d/image" ;;
-        release) "$bin/blade_rel" --mode=release "$d/match_rich.blade" -o "$d/image" ;;
-    esac
+    compile "$d/match_rich.blade"
     chmod +x "$d/image"
     "$d/image" || fail "rich match failed on $tier"
     runs=$((runs+1))
     if [ "$tier" = dev ] || [ "$tier" = audited ]; then
-        "$bin/blade1" verify "$d/image"
-        "$bin/blade_rel" verify "$d/image"
+        verify_both 0 "$d/image"
         audits=$((audits+2))
     fi
 done
@@ -202,10 +193,10 @@ cat >"$d/bad_narrow_match.blade" <<'EOF'
       (return (bump)))))
 EOF
 for flag in --mode=dev --mode=release; do
-    rm -f "$d/image"
+    clear_output "$d/image"
     status=0
     "$bin/blade_rel" "$flag" "$d/bad_narrow_match.blade" -o "$d/image" >"$d/out" 2>&1 || status=$?
-    [ "$status" -eq 6 ] && [ ! -e "$d/image" ] && grep -Fq 'Unproved VC: arithmetic' "$d/out" ||
+    [ "$status" -eq 6 ] && no_output "$d/image" && grep -Fq 'Unproved VC: arithmetic' "$d/out" ||
         fail "narrow match binder overflow not rejected under $flag (status $status)"
     controls=$((controls+1))
 done

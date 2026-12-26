@@ -2,37 +2,25 @@
 # Run after ./bootstrap.sh build. Optional arguments: bootstrap dir, std dir.
 # Use complete, unmodified library modules, including their stack contracts.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 bin=${1:-build}
 std=${2:-src/std}
 if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-tmp=$(mktemp -d "$bin/ct-verify.XXXXXXXX")
-trap 'rm -rf "$tmp"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$bin/ct-verify.XXXXXXXX"
 entry=test/blade/ct_verify_entry.blade
 verified=0
 rejected=0
 check() {
-    expected=$1
-    for verifier in "$bin/blade1" "$bin/blade_rel"; do
-        status=0
-        "$verifier" verify "$tmp/image" || status=$?
-        if [ "$status" != "$expected" ]; then
-            printf '%s/%s: %s verify expected %d, got %d\n' \
-                "$mode" "$case" "$verifier" "$expected" "$status" >&2
-            exit 1
-        fi
-    done
-    if [ "$expected" = 0 ]; then
+    verify_both "$1" "$d/image" || { echo "$mode/$case: verify failed" >&2; exit 1; }
+    if [ "$1" = 0 ]; then
         verified=$((verified+1))
     else
         rejected=$((rejected+1))
     fi
 }
 compile() {
-    "$bin/blade_rel" "--mode=$mode" "$@" "$entry" -o "$tmp/image"
+    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" "$@" "$entry"
 }
 # Paired, source-level controls exercise the same ABI boundaries with one
 # changed fact. An uncalled root has no public scalar parameters. Every
@@ -40,8 +28,8 @@ compile() {
 # before an instruction can use the result to control a branch or address.
 control() {
     case=$1
-    printf '(module Control (export) (import) %s)\n' "$3" >"$tmp/control.blade"
-    compile "$tmp/control.blade"
+    printf '(module Control (export) (import) %s)\n' "$3" >"$d/control.blade"
+    compile "$d/control.blade"
     check "$2"
 }
 ct='(meta ct true)'
@@ -83,15 +71,15 @@ summary_controls() {
           (body (put x k 0x61707865) (return unit)))"
 }
 for f in test/blade/ct_verify_*.blade; do
-    "$bin/blade_rel" fmt "$f" >"$tmp/canonical"
-    cmp "$f" "$tmp/canonical"
+    "$bin/blade_rel" fmt "$f" >"$d/canonical"
+    cmp "$f" "$d/canonical"
 done
 for mode in dev release; do
     case=public
     compile test/blade/ct_verify_public.blade
     check 0
     case=corrupted
-    printf 'x' >>"$tmp/image"
+    printf 'x' >>"$d/image"
     check 8
     for case in field array branch select lookup store loop length divisor dividend shift join backedge stack; do
         compile "test/blade/ct_verify_$case.blade"
@@ -107,27 +95,29 @@ for mode in dev release; do
     case=hkdf
     set -- "$std/ct.blade" "$std/sha256.blade" "$std/hmac.blade" "$std/hkdf.blade"
     hkdf_entry=test/blade/ct_verify_hkdf.blade
-    "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$hkdf_entry" -o "$tmp/image"
+    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$hkdf_entry"
     check 0
-    "$tmp/image"
+    "$d/image"
     # The outputs agree, but branching on even one derived byte is forbidden.
     case=hkdf-secret
+    matches=0
     while IFS= read -r line; do
         case $line in
-            *'(return 0)'*) printf '%s\n' '      (assert (== (at split 0) (at together 0)))' ;;
+            *'(return 0)'*) matches=$((matches+1)); printf '%s\n' '      (assert (== (at split 0) (at together 0)))' ;;
         esac
         printf '%s\n' "$line"
-    done <"$hkdf_entry" >"$tmp/secret.blade"
-    "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$tmp/secret.blade" -o "$tmp/image"
+    done <"$hkdf_entry" >"$d/secret.blade"
+    [ "$matches" = 1 ]
+    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$d/secret.blade"
     check 8
-    "$tmp/image"
+    "$d/image"
     # The erased counter on an uncalled chacha20-xor cannot be certified.
     case=unconstrained-counter
     compile "$std/chacha20.blade"
     check 8
     case=chacha20
-    "$bin/blade_rel" "--mode=$mode" --nonfunc "$std/chacha20.blade" \
-        test/blade/ct_verify_chacha20.blade -o "$tmp/image"
+    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$std/chacha20.blade" \
+        test/blade/ct_verify_chacha20.blade
     check 0
     summary_controls
 done
@@ -139,23 +129,23 @@ crypto_image() {
     shift
     for mode in dev release; do
         case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
-        "$cc" --mode="$mode" --nonfunc "$@" -o "$tmp/image"
+        fresh_build "$d/image" "$cc" --mode="$mode" --nonfunc "$@"
         check "$want"
-        if [ "$want" = 0 ]; then "$tmp/image"; fi
+        if [ "$want" = 0 ]; then "$d/image"; fi
     done
     mode=build
-    rm -f "$tmp/image"
+    clear_output "$d/image"
     rc=0
-    "$bin/blade_rel" build --nonfunc "$@" -o "$tmp/image" || rc=$?
+    "$bin/blade_rel" build --nonfunc "$@" -o "$d/image" || rc=$?
     if [ "$rc" != "$want" ]; then
         printf '%s: expected build exit %d, got %d\n' "$case" "$want" "$rc" >&2
         exit 1
     fi
     if [ "$want" = 0 ]; then
         check 0
-        "$tmp/image"
+        "$d/image"
     else
-        [ ! -e "$tmp/image" ] || { echo "$case: published rejected image" >&2; exit 1; }
+        no_output "$d/image" || { echo "$case: published rejected image" >&2; exit 1; }
         refused=$((refused+1))
     fi
 }
@@ -196,9 +186,9 @@ for source in "$@"; do
                 matches=$((matches+1))
             fi
             printf '%s\n' "$line"
-        done <"$driver" >"$tmp/control.blade"
+        done <"$driver" >"$d/control.blade"
         [ "$matches" = 1 ] || { echo "$case: expected one control site" >&2; exit 1; }
-        crypto_image 8 "$@" "$tmp/control.blade"
+        crypto_image 8 "$@" "$d/control.blade"
     done
 done
 printf 'ct_verified_images=%d ct_rejected_images=%d crypto_modules=%d ct_rejected_builds=%d\n' \

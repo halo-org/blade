@@ -1,8 +1,7 @@
 #!/bin/sh
 # Compare named data instances to independent, explicit concrete layouts.
 set -f
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 cc=$bin/blade_rel
 lib=test/blade/generic_types.blade
 run=test/blade/generic_types_run.blade
@@ -60,11 +59,10 @@ images=0 checks=0
 for tier in --mode=dev build --mode=release; do
     compiler=$cc
     if [ "$tier" = --mode=dev ]; then compiler=$bin/blade1; fi
-    "$compiler" "$tier" --nonfunc "$run" "$lib" -o "$d/new"
-    "$compiler" "$tier" --nonfunc "$d/hand" -o "$d/old"
+    fresh_build "$d/new" "$compiler" "$tier" --nonfunc "$run" "$lib"
+    fresh_build "$d/old" "$compiler" "$tier" --nonfunc "$d/hand"
     cmp "$d/new" "$d/old"
-    "$bin/blade1" verify "$d/new"
-    "$cc" verify "$d/new"
+    verify_both 0 "$d/new"
     "$d/new"
     images=$((images+1))
 done
@@ -73,14 +71,14 @@ done
 cp "$run" "$d/use"
 cp "$lib" "$d/types"
 for state in miss hit; do
-    "$cc" build --nonfunc --cache "$d/use" "$d/types" -o "$d/initial" 2>"$d/log"
+    fresh_build "$d/initial" "$cc" build --nonfunc --cache "$d/use" "$d/types" 2>"$d/log"
     grep -Fxq "cache $state: $d/use" "$d/log"
 done
 while IFS= read -r line; do
     case $line in *'(Some 1 T)'*) line='    (Some 2 T))' ;; esac
     printf '%s\n' "$line"
 done <"$lib" >"$d/types"
-"$cc" build --nonfunc --cache "$d/use" "$d/types" -o "$d/retagged" 2>"$d/log"
+fresh_build "$d/retagged" "$cc" build --nonfunc --cache "$d/use" "$d/types" 2>"$d/log"
 grep -Fxq "cache miss: $d/use" "$d/log"
 expect_miss 'retagging did not change the image' cmp -s "$d/initial" "$d/retagged"
 "$d/retagged"
@@ -106,7 +104,7 @@ client() {
 END
 }
 cache() {
-    "$cc" build --cache --nonfunc "$d/client" "$d/provider" -o "$d/app" 2>"$d/log" || {
+    fresh_build "$d/app" "$cc" build --cache --nonfunc "$d/client" "$d/provider" 2>"$d/log" || {
         cat "$d/log" >&2; exit 1;
     }
     grep -Fxq "cache $1: $d/provider" "$d/log"
@@ -137,19 +135,9 @@ client 2 16
 cache hit miss 24 8
 cache hit hit 24 8
 
-reject() {
-    expected=$1; shift
-    status=0
-    "$@" >"$d/log" 2>&1 || status=$?
-    if [ "$status" != "$expected" ] || [ -e "$d/rejected" ]; then
-        printf 'expected %s, got %s: %s\n' "$expected" "$status" "$*" >&2
-        cat "$d/bad" "$d/log" >&2
-        exit 1
-    fi
-    checks=$((checks+1))
-}
+reject() { reject_generic "$@"; checks=$((checks+1)); }
 cp "$d/client" "$d/bad"
-printf X | dd of="$d/client.bproof" conv=notrunc bs=1 count=1 2>/dev/null
+patch_bytes "$d/client.bproof" 0 X
 reject 8 "$cc" build --cache --nonfunc "$d/client" "$d/provider" -o "$d/rejected"
 reject 6 "$cc" audit --strict "$run" "$lib"
 cap='(bounds (stack 1024) (steps 1024))'
@@ -216,7 +204,7 @@ for profile in --invariants --nonfunc; do
         "$small (enum E (generic T) u8 (X 0 (slice T))) (instance V E S) $entry"; do
         printf '(module Bad (export main) (import) %s)\n' "$source" >"$d/bad"
         reject 6 "$cc" build "$profile" "$d/bad" -o "$d/rejected"
-        grep -Fq 'struct invariant' "$d/log"
+        grep -Fq 'struct invariant' "$d/err"
     done
 done
 
@@ -230,7 +218,7 @@ for tier in --mode=dev --mode=release; do
     $cap (body (var b R) (set! b.value x) $body))
   (instance read-word read-box Word) $entry)
 END
-        "$cc" "$tier" --nonfunc "$d/bad" -o "$d/ct"
+        fresh_build "$d/ct" "$cc" "$tier" --nonfunc "$d/bad"
         case $body in
             '(return '*) "$cc" verify "$d/ct" ;;
             *) reject 8 "$cc" verify "$d/ct" ;;
@@ -243,7 +231,7 @@ for source in "$opt" "$box"; do
     printf '(module Bad (export main) (import) %s %s)\n' "$source" "$entry" >"$d/bad"
     status=0
     "$bin/lisp0" boot/boot.lisp "$d/bad" -o "$d/rejected" >"$d/log" 2>&1 || status=$?
-    [ "$status" != 0 ] && [ ! -e "$d/rejected" ] || exit 1
+    [ "$status" != 0 ] && no_output "$d/rejected" || exit 1
     grep -Fq 'generic declarations require Direct' "$d/log"
     checks=$((checks+1))
 done

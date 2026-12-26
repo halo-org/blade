@@ -1,31 +1,18 @@
 #!/bin/sh
 # Cold bootstrap, compile the unmodified audited sources and run both native tiers.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 require_ct=0
 if [ "${1:-}" = --built ]; then shift; else ./bootstrap.sh build; fi
 if [ "${1:-}" = --require-ct ]; then require_ct=1; shift; fi
 if [ "$#" -gt 0 ]; then printf 'usage: %s [--built] [--require-ct]\n' "$0" >&2; exit 1; fi
-d=$(mktemp -d build/std.XXXXXXXX)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-
-expect() (
-    expected=$1 status=0
-    shift
-    "$@" || status=$?
-    if [ "$status" -ne "$expected" ]; then
-        printf 'Expected status %d, got %d: %s\n' "$expected" "$status" "$*" >&2
-        exit 1
-    fi
-)
+check_workspace build/std.XXXXXXXX
 
 repeat() {
-    left=$1
+    left=$1 repeated=
     while [ "$left" -gt 0 ]; do
-        printf '%s' "$2"
+        repeated=$repeated$2
         left=$((left - 1))
     done
 }
@@ -33,12 +20,14 @@ repeat() {
 set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade \
        src/std/slab.blade src/std/ring.blade src/std/sort.blade
 for mode in dev release trace; do
-    build/blade_rel --mode="$mode" "$@" test/blade/std_test.blade -o "$d/$mode"
+    fresh_build "$d/$mode" build/blade_rel --mode="$mode" "$@" test/blade/std_test.blade
     if [ "$mode" != trace ]; then
         "$d/$mode" "$d/$mode.file"
-        printf blade-io | cmp - "$d/$mode.file"
-        expect 42 "$d/$mode"
-        printf '%s_native_bytes=%s\n' "$mode" "$(wc -c <"$d/$mode")"
+        printf blade-io >"$d/expected"
+        cmp "$d/expected" "$d/$mode.file"
+        expect_status 42 "$d/$mode"
+        bytes=$(wc -c <"$d/$mode")
+        printf '%s_native_bytes=%s\n' "$mode" "$bytes"
     fi
 done
 
@@ -46,8 +35,8 @@ done
 # have the same public length but differ at every byte, including the first.
 previous=
 for n in 1 3 55 56 63 64 65 112 128; do
-    "$d/trace" "$(repeat "$n" a)" test 2>"$d/left.$n"
-    "$d/trace" "$(repeat "$n" '?')" test 2>"$d/right"
+    repeat "$n" a; "$d/trace" "$repeated" test 2>"$d/left.$n"
+    repeat "$n" '?'; "$d/trace" "$repeated" test 2>"$d/right"
     cmp "$d/left.$n" "$d/right"
     bytes=$(wc -c <"$d/left.$n")
     [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
@@ -65,6 +54,7 @@ for src in "$@" "$hkdf" test/blade/std_hmac.blade test/blade/std_hkdf.blade; do
     cmp "$src" "$d/fmt"
 done
 build/blade_rel audit "$@" "$hkdf" >"$d/contracts"
+[ -s "$d/contracts" ]
 while IFS= read -r line; do
     case $line in
         '(fn '*'(meta ct true)'*) ;;
@@ -74,8 +64,8 @@ while IFS= read -r line; do
     esac
 done <"$d/contracts"
 for mode in dev release trace; do
-    build/blade_rel --mode="$mode" --nonfunc "$@" test/blade/std_hmac.blade -o "$d/hmac.$mode"
-    build/blade_rel --mode="$mode" --nonfunc "$@" "$hkdf" test/blade/std_hkdf.blade -o "$d/hkdf.$mode"
+    fresh_build "$d/hmac.$mode" build/blade_rel --mode="$mode" --nonfunc "$@" test/blade/std_hmac.blade
+    fresh_build "$d/hkdf.$mode" build/blade_rel --mode="$mode" --nonfunc "$@" "$hkdf" test/blade/std_hkdf.blade
     if [ "$mode" != trace ]; then
         "$d/hmac.$mode"
         "$d/hkdf.$mode"
@@ -98,8 +88,8 @@ trace_match() {
 # the first byte of both tags. Verify equal nonempty traces in each pair.
 pairs=0
 for n in 1 20 55 56 63 64 65 131; do
-    a=$(repeat "$n" a)
-    b=$(repeat "$n" b)
+    repeat "$n" a; a=$repeated
+    repeat "$n" b; b=$repeated
     trace_base  "$d/hmac.trace" "$a" "$a" 0
     trace_match "$d/hmac.trace" "$b" "$a" 0
     trace_match "$d/hmac.trace" "$a" "$b" 0
@@ -111,15 +101,16 @@ hmac_pairs=$pairs
 # the requested output length across a block boundary must change the trace.
 pairs=0
 for n in 1 32 33 65; do
-    a=$(repeat "$n" a)
-    b=$(repeat "$n" b)
+    repeat "$n" a; a=$repeated
+    repeat "$n" b; b=$repeated
     trace_base  "$d/hkdf.trace" "$a" "$a" "$a" "$a"
     trace_match "$d/hkdf.trace" "$b" "$a" "$a" "$a"
     trace_match "$d/hkdf.trace" "$a" "$b" "$a" "$a"
     trace_match "$d/hkdf.trace" "$a" "$a" "$b" "$a"
     if [ "$n" = 65 ]; then
-        "$d/hkdf.trace" "$a" "$a" "$a" "$(repeat 64 a)" 2>"$d/other"
-        expect 1 cmp -s "$d/base" "$d/other"
+        repeat 64 a
+        "$d/hkdf.trace" "$a" "$a" "$a" "$repeated" 2>"$d/other"
+        expect_status 1 cmp -s "$d/base" "$d/other"
     fi
 done
 hkdf_pairs=$pairs
@@ -134,7 +125,7 @@ for lib in ct sha256 hmac hkdf; do
             if [ "$lib" = hkdf ]; then set -- "$@" "$hkdf"; fi ;;
         *) set -- "src/std/$lib.blade" ;;
     esac
-    build/blade_rel --mode=dev --nonfunc "$@" test/blade/ct_verify_entry.blade -o "$d/$lib.full"
+    fresh_build "$d/$lib.full" build/blade_rel --mode=dev --nonfunc "$@" test/blade/ct_verify_entry.blade
     status=0
     build/blade_rel verify "$d/$lib.full" || status=$?
     case $status in
@@ -165,9 +156,9 @@ scalar() (
     grep -Fq '(meta ct true)' "$d/header"
     printf '(module Probe (export main) (import Scalar) (fn main (params) u64
       (bounds (stack 512) (steps 1024)) (body (return %s))))\n' "$invocation" >"$d/run.blade"
-    build/blade_rel build "$d/word.blade" "$d/run.blade" -o "$d/$src.word"
+    fresh_build "$d/$src.word" build/blade_rel build "$d/word.blade" "$d/run.blade"
     build/blade_rel verify "$d/$src.word"
-    expect "$result" "$d/$src.word"
+    expect_status "$result" "$d/$src.word"
 )
 scalar ct ct_select_u64 '(ct_select_u64 1 19 23)' 19
 scalar sha256 sha-choose '(sha-choose 15 85 170)' 165
@@ -187,15 +178,17 @@ control() (
     (body (return x)))
   (fn main (params) u64 (uses) (bounds (stack 2048) (heap 0) (steps 1024))
     (body (var r (array u64 66)) (call ring_init r) (return $expr))))" >"$d/control.blade"
-    set -- build/blade_rel --mode=release src/std/ring.blade "$d/control.blade" -o "$d/control"
+    set -- build/blade_rel --mode=release src/std/ring.blade "$d/control.blade"
     if [ "$stage" = run ]; then
-        "$@"
-        expect "$expected" "$d/control"
+        fresh_build "$d/control" "$@"
+        expect_status "$expected" "$d/control"
     else
-        expect "$expected" "$@" 2>"$d/diagnostic" || {
+        clear_output "$d/control"
+        expect_status "$expected" "$@" -o "$d/control" 2>"$d/diagnostic" || {
             while IFS= read -r line; do printf '%s\n' "$line" >&2; done <"$d/diagnostic"
             exit 1
         }
+        no_output "$d/control"
     fi
 )
 control compile 46 '(syscall1 3 0)'

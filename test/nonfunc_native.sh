@@ -1,12 +1,14 @@
 #!/bin/sh
 set -eu
-case $0 in */*) cd "${0%/*}/.." ;; esac
+export LC_ALL=C CDPATH=
+case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
+. ./test/blade/check_common.sh
 bin=${1:-build/bootstrap}
 fixtures=test/blade/nonfunc
 syscalls=test/blade/nonfunc_syscalls.blade
 uring=src/std/io_uring.blade
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/blade-nonfunc.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+check_workspace "${TMPDIR:-/tmp}/blade-nonfunc.XXXXXXXX"
+tmp=$d
 
 # A failure on the left of && does not trigger set -e. Test the status
 # explicitly, including recompiles where an older output must survive.
@@ -24,7 +26,7 @@ expect_failure() {
 
 reject_new() {
     expect_failure "$@" -o "$tmp/rejected"
-    if [ -e "$tmp/rejected" ] || [ -L "$tmp/rejected" ]; then
+    if ! no_output "$tmp/rejected"; then
         printf '%s %s: rejected build published output\n' "$mode" "$1" >&2
         exit 1
     fi
@@ -51,15 +53,19 @@ raw_probe() {
 END
 }
 
+emit() {
+    dest=$1; shift
+    fresh_build "$tmp/$dest" "$compiler" "--mode=$mode" "$@"
+}
 accept_raw() {
-    "$compiler" "--mode=$mode" --nonfunc "$1" -o "$tmp/strict"
-    "$compiler" "--mode=$mode" "$1" -o "$tmp/plain"
+    emit strict --nonfunc "$1"
+    emit plain "$1"
     cmp "$tmp/strict" "$tmp/plain"
     checks=$((checks+1))
 }
 
 reject_raw() {
-    "$compiler" "--mode=$mode" "$tmp/probe.blade" -o "$tmp/probe"
+    emit probe "$tmp/probe.blade"
     reject "$1" 52 'heap budget' "$tmp/probe.blade"
 }
 
@@ -73,13 +79,14 @@ done
 for mode in dev release; do
     compiler=$bin/blade1
     if [ "$mode" = release ]; then compiler=$bin/blade_rel; fi
-    "$compiler" "--mode=$mode" --nonfunc "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/good"
+    set -- "$fixtures/good.blade" "$fixtures/lib.blade"
+    emit good --nonfunc "$@"
     "$tmp/good"
-    "$compiler" --nonfunc "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/reordered"
+    fresh_build "$tmp/reordered" "$compiler" --nonfunc "--mode=$mode" "$@"
     cmp "$tmp/good" "$tmp/reordered"
-    "$compiler" "--mode=$mode" "$fixtures/good.blade" "$fixtures/lib.blade" -o "$tmp/plain"
+    emit plain "$@"
     cmp "$tmp/good" "$tmp/plain"
-    "$compiler" "--mode=$mode" --nonfunc "$fixtures/guarded-for.blade" "$fixtures/lib.blade" -o "$tmp/guarded"
+    emit guarded --nonfunc "$fixtures/guarded-for.blade" "$fixtures/lib.blade"
     "$tmp/guarded"
     checks=$((checks+1))
     # Test the named module outside the glob so a missing file cannot pass.
@@ -121,8 +128,8 @@ for mode in dev release; do
             src/std/noise.blade)
                 set -- "$@" src/std/ct.blade src/std/x25519.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.blade src/std/chacha20.blade ;;
         esac
-        "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/strict"
-        "$compiler" "--mode=$mode" "$@" "$fixtures/$entry.blade" -o "$tmp/control"
+        fresh_build "$tmp/strict" "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade"
+        emit control "$@" "$fixtures/$entry.blade"
         cmp "$tmp/strict" "$tmp/control"
         modules=$((modules+1))
         checks=$((checks+1))
@@ -137,9 +144,9 @@ for mode in dev release; do
             set -- "$@" "$module"
         fi
     done
-    "$compiler" "--mode=$mode" --nonfunc "$@" "$fixtures/frontend.blade" -o "$tmp/frontend"
+    emit frontend --nonfunc "$@" "$fixtures/frontend.blade"
     "$tmp/frontend"
-    "$compiler" "--mode=$mode" "$@" "$fixtures/frontend.blade" -o "$tmp/control"
+    emit control "$@" "$fixtures/frontend.blade"
     cmp "$tmp/frontend" "$tmp/control"
     checks=$((checks+2))
     # Positivity is mandatory even without --nonfunc. Neither gate may
@@ -153,8 +160,8 @@ for mode in dev release; do
         fi
         cmp "$tmp/good" "$tmp/plain"
     done
-    "$compiler" "--mode=$mode" "$fixtures/claims.blade" src/lex.blade src/parse.blade \
-        src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade -o "$tmp/claims"
+    emit claims "$fixtures/claims.blade" src/lex.blade src/parse.blade \
+        src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade
     "$tmp/claims"
     count=0
     for case in negative nested alias inline; do reject "$case" 50 'non-positive recursive type'; done
@@ -168,7 +175,7 @@ for mode in dev release; do
     # The ordinary verifier deliberately leaves struct clauses as metadata.
     # Require the additional proof gate to reject the intended obligation.
     for bad in "$fixtures"/inv-*.blade; do
-        "$compiler" "--mode=$mode" "$bad" -o "$tmp/plain"
+        emit plain "$bad"
         name=${bad##*/}
         reject "${name%.blade}" 6 'Unproved VC'
         case $message in
@@ -176,20 +183,20 @@ for mode in dev release; do
             *) printf 'wrong invariant diagnostic: %s\n' "$message" >&2; exit 1 ;;
         esac
     done
-    "$compiler" "--mode=$mode" --nonfunc "$fixtures/structs.blade" -o "$tmp/structs"
+    emit structs --nonfunc "$fixtures/structs.blade"
     "$tmp/structs"
-    "$compiler" "--mode=$mode" --invariants "$fixtures/arena.blade" src/arena.blade -o "$tmp/arena"
+    emit arena --invariants "$fixtures/arena.blade" src/arena.blade
     "$tmp/arena"
-    "$compiler" "--mode=$mode" "$fixtures/arena.blade" src/arena.blade -o "$tmp/plain"
+    emit plain "$fixtures/arena.blade" src/arena.blade
     cmp "$tmp/arena" "$tmp/plain"
-    "$compiler" --invariants "--mode=$mode" "$fixtures/arena.blade" src/arena.blade -o "$tmp/reordered"
+    fresh_build "$tmp/reordered" "$compiler" --invariants "--mode=$mode" "$fixtures/arena.blade" src/arena.blade
     cmp "$tmp/reordered" "$tmp/plain"
     checks=$((checks+4))
     # Newer Direct versions resolve declared functions before builtins and
     # support raw syscalls. These examples compile when strict mode is off.
     for case in shadow-call raw-heap unknown-syscall heap-changed heap-inside \
         heap-shadowed heap-short heap-sibling; do
-        "$compiler" "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/plain"
+        emit plain "$fixtures/$case.blade"
         reject "$case" 52 'heap budget'
     done
     # Only exact (number, arity) pairs are mapping-free. Try every other
@@ -232,8 +239,7 @@ for mode in dev release; do
     "$compiler" fmt "$fixtures/good.blade" >"$tmp/app.blade"
     "$compiler" fmt "$fixtures/lib.blade" >"$tmp/lib.blade"
     cached() {
-        "$compiler" "--mode=$mode" "$@" "$tmp/app.blade" "$tmp/lib.blade" \
-            -o "$tmp/replay" 2>"$tmp/cache-log"
+        emit replay "$@" "$tmp/app.blade" "$tmp/lib.blade" 2>"$tmp/cache-log"
         cmp "$tmp/good" "$tmp/replay"
         IFS= read -r message <"$tmp/cache-log" || message=missing
         case $message in
@@ -241,15 +247,13 @@ for mode in dev release; do
             *) printf 'expected cache hit, got %s\n' "$message" >&2; exit 1 ;;
         esac
     }
-    "$compiler" "--mode=$mode" --cache "$tmp/app.blade" "$tmp/lib.blade" \
-        -o "$tmp/replay" 2>"$tmp/cache-log"
+    emit replay --cache "$tmp/app.blade" "$tmp/lib.blade" 2>"$tmp/cache-log"
     cmp "$tmp/good" "$tmp/replay"
     cached --nonfunc --cache
     cached --cache --nonfunc
     cached --cache
     # All three optional flags can precede the command. A fourth cannot.
-    "$compiler" --cache --invariants --nonfunc "--mode=$mode" "$tmp/app.blade" "$tmp/lib.blade" \
-        -o "$tmp/replay" 2>"$tmp/cache-log"
+    fresh_build "$tmp/replay" "$compiler" --cache --invariants --nonfunc "--mode=$mode" "$tmp/app.blade" "$tmp/lib.blade" 2>"$tmp/cache-log"
     cmp "$tmp/good" "$tmp/replay"
     grep '^cache hit: ' "$tmp/cache-log" >/dev/null
     reject_new 'four flags' 1 --cache --invariants --nonfunc --cache "--mode=$mode" \
@@ -259,12 +263,11 @@ for mode in dev release; do
         "$tmp/app.blade" "$tmp/lib.blade"
     # A warm proof cache is not permission to bypass the stricter profile.
     "$compiler" fmt "$fixtures/heap.blade" >"$tmp/app.blade"
-    "$compiler" "--mode=$mode" --cache "$tmp/app.blade" "$tmp/lib.blade" \
-        -o "$tmp/plain" 2>"$tmp/cache-log"
+    emit plain --cache "$tmp/app.blade" "$tmp/lib.blade" 2>"$tmp/cache-log"
     reject_new 'cached heap' 52 "--mode=$mode" --cache --nonfunc "$tmp/app.blade" "$tmp/lib.blade"
     # An ordinary proof record never substitutes for a preservation proof.
     cp "$fixtures/inv-alias.blade" "$tmp/app.blade"
-    "$compiler" "--mode=$mode" --cache "$tmp/app.blade" -o "$tmp/plain" 2>"$tmp/cache-log"
+    emit plain --cache "$tmp/app.blade" 2>"$tmp/cache-log"
     reject_new 'cached invariant' 6 "--mode=$mode" --cache --invariants "$tmp/app.blade"
     grep 'Unproved VC: struct invariant bad:' "$tmp/err" >/dev/null
     checks=$((checks+1))
@@ -277,8 +280,8 @@ done
 
 # Exercise the audited profile independently of raw Release. This checks
 # command selection as well as the strict front end and sort declarations.
-"$bin/blade_rel" --nonfunc build src/arena.blade src/lex.blade src/parse.blade \
-    src/std/sort.blade "$fixtures/frontend.blade" -o "$tmp/audited"
+fresh_build "$tmp/audited" "$bin/blade_rel" --nonfunc build src/arena.blade src/lex.blade src/parse.blade \
+    src/std/sort.blade "$fixtures/frontend.blade"
 "$bin/blade_rel" verify "$tmp/audited"
 "$tmp/audited"
 checks=$((checks+2))

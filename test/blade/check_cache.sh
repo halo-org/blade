@@ -2,15 +2,18 @@
 # A fresh bootstrap needs mkdir, chmod, cmp and rm. A warm one only needs
 # mkdir, cmp and rm: a native Blade helper edits the binary fixtures.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 blade=build/blade_rel
 [ -x "$blade" ] && [ -x build/hex0 ] || ./bootstrap.sh build
 umask 077
 d=build/cache.$$
-mkdir "$d"
-trap 'rm -rf "$d"' 0
+interrupted=0
+trap 'interrupted=1' HUP INT TERM
+(trap '' HUP INT TERM; mkdir "$d")
+trap 'trap "" HUP INT TERM; rm -rf "$d" || exit 1' 0
 trap 'exit 1' HUP INT TERM
+[ "$interrupted" = 0 ]
 checks=0 controls=0
 
 # All inputs here are private, small, regular files. For seal, change one
@@ -50,12 +53,14 @@ while IFS= read -r line; do printf '%s\n' "$line"; done >"$d/edit.blade" <<'BLAD
       (return (u64 (!= (write 1 (window data 0 n)) n))))))
 BLADE
 edit=$d/edit
-"$blade" --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade \
+fresh_build "$edit" "$blade" --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade \
     src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade \
-    test/blade/support.blade "$d/edit.blade" -o "$edit"
+    test/blade/support.blade "$d/edit.blade"
 vector() {
     printf %s "$1" >"$d/input"
-    printf %s "$2" | build/hex0 >"$d/expected"
+    build/hex0 >"$d/expected" <<END
+$2
+END
     "$edit" digest <"$d/input" >"$d/actual"
     cmp "$d/expected" "$d/actual"
     checks=$((checks + 1))
@@ -87,7 +92,7 @@ change 0 '(return 41)'
 
 compile() {
     dest=$1; shift
-    "$blade" "$mode" "$@" "$app" "$mid" "$leaf" "$side" -o "$dest" 2>"$log"
+    fresh_build "$dest" "$blade" "$mode" "$@" "$app" "$mid" "$leaf" "$side" 2>"$log"
 }
 fail() {
     printf 'cache control failed: %s (%s)\n' "$*" "$mode" >&2
@@ -109,13 +114,13 @@ parity() {
             shift
             checks=$((checks + 1))
         done
-        if IFS= read -r line; then fail "unexpected $line"; fi
+        if IFS= read -r line || [ -n "$line" ]; then fail "unexpected $line"; fi
     } <"$log"
 }
 reject() {
     status=0
     compile "$d/rejected" --cache || status=$?
-    [ "$status" = "$1" ] && [ ! -e "$d/rejected" ] || fail "$2 returned $status, wanted $1"
+    [ "$status" = "$1" ] && no_output "$d/rejected" || fail "$2 returned $status, wanted $1"
     controls=$((controls + 1))
 }
 mutate() {
