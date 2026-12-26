@@ -1,7 +1,10 @@
 #!/bin/sh
 # Direct module tests; check the front-end diagnostics independently of the
 # larger Core-only compiler. Each boot executable sees the same fixtures.
-. "${0%/*}/unit_common.sh"
+case $0 in
+    */*) . "${0%/*}/unit_common.sh" ;;
+    *) . ./unit_common.sh ;;
+esac
 expose vcgen 'unsafe calculate'
 set -- src/lex.blade src/parse.blade src/check.blade src/mir.blade
 "$bin/lisp0" boot/boot.lisp src/arena.blade "$@" src/fmt.blade src/vcgen.blade \

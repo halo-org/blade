@@ -6,7 +6,8 @@ set -- src/std/ct.blade src/std/slab.blade src/std/ring.blade src/std/sort.blade
 "$blade" --mode=trace "$@" test/blade/library_controls.blade -o "$d/scalars"
 "$d/scalars" words 2>"$d/events"
 # min/select, max/min/select and two selects: seven entry events per pair.
-[ "$(wc -c <"$d/events")" -eq "$((30*30*7*16))" ] || fail "unexpected scalar branch or index"
+bytes=$(wc -c <"$d/events")
+[ "$bytes" -eq "$((30*30*7*16))" ] || fail "unexpected scalar branch or index"
 "$blade" --mode=release "$@" test/blade/library_controls.blade -o "$d/std"
 status 42 "$d/std"
 checks=$("$d/std" "$d/data" "$d/maps")
@@ -41,8 +42,16 @@ printf 'digest_pairs=17 byte_comparisons=28\n'
 set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/ring.blade \
     src/std/slab.blade src/std/sort.blade
 "$blade" audit "$@" >"$d/view"
-[ "$(grep -c '^[(]axiom ' "$d/view")" -eq 8 ]
-if grep -Fq '(external ' "$d/view"; then fail 'external standard library import'; fi
+matches() {
+    found=$(grep -c "$2" "$3")
+    [ "$found" -eq "$1" ]
+}
+matches 8 '^[(]axiom ' "$d/view"
+if grep -Fq '(external ' "$d/view"; then
+    fail 'external standard library import'
+else
+    [ "$?" -eq 1 ]
+fi
 trust=$(grep '^trust Linux ' "$d/view")
 for sys in read:0 write:1 openat:257 close:3 mmap:9 munmap:11 exit_group:231; do
     ax=sys_${sys%:*}
@@ -54,7 +63,7 @@ case " $trust " in *' Linux.linux_x86_64 '*) ;; *) fail 'missing Linux ABI' ;; e
 trust_count=0
 for field in $trust; do trust_count=$((trust_count+1)); done
 [ "$trust_count" -eq 10 ]
-[ "$(grep -c '[(]syscall[0-9]' src/std/linux.blade)" -eq 7 ]
+matches 7 '[(]syscall[0-9]' src/std/linux.blade
 for args in '(syscall3 0 fd (ptr dst) count)' '(syscall3 1 fd (ptr src) count)' \
     '(syscall4 257 dirfd (ptr path) flags mode)' '(syscall1 3 fd)' \
     '(syscall6 9 0 size 3 0x22 0xffffffffffffffff 0)' '(syscall2 11 base size)' '(syscall1 231 status)'; do
@@ -72,11 +81,11 @@ for file in "$@"; do
     cmp "$d/fmt" "$file"
     "$d/headers" <"$file" >"$d/header-view"
     n=$(grep -c '^  (fn ' "$file")
-    [ "$n" -eq "$(grep -c '(fn ' "$d/header-view")" ]
-    [ "$n" -eq "$(grep -c '(spec' "$d/header-view")" ]
-    [ "$n" -eq "$(grep -c '^    (spec' "$file")" ]
-    [ "$n" -eq "$(grep -c '^    (proof' "$file")" ]
-    case $file in *ct.blade|*sha256.blade) [ "$n" -eq "$(grep -c '(meta ct true)' "$file")" ] ;; esac
+    matches "$n" '(fn ' "$d/header-view"
+    matches "$n" '(spec' "$d/header-view"
+    matches "$n" '^    (spec' "$file"
+    matches "$n" '^    (proof' "$file"
+    case $file in *ct.blade|*sha256.blade) matches "$n" '(meta ct true)' "$file" ;; esac
 done
 
 # Check the source predicates separately from the uninstrumented trace run.

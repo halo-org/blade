@@ -3,9 +3,10 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
-tmp=$(mktemp -d)
+tmp=
 trap 'rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
+tmp=$(mktemp -d)
 D=${1:-$tmp/build}
 if [ "$#" -eq 0 ]; then ./bootstrap.sh "$D"; fi
 blade=$D/blade_rel
@@ -34,7 +35,8 @@ reject() {
 "$D/blade1" verify "$tmp/abort"
 "$tmp/abort"
 reject 4 dev test/blade/effects_abort.blade "$tmp/unsupported" "$tmp/cert"
-[ ! -e "$tmp/unsupported" ] && [ ! -e "$tmp/cert" ] || exit 1
+[ ! -e "$tmp/unsupported" ]
+[ ! -e "$tmp/cert" ]
 
 "$blade" audit --strict test/blade/effects_contract.blade >"$tmp/ops"
 grep -Fq 'Proof.Step.advance handlers=1 calls=1 normal_exits=1' "$tmp/ops"
@@ -142,22 +144,15 @@ audit_all() {
         for f do
             case $prefix:$f in
                 'src/compiler':src/std/*) ;;
-                'src/compiler':src/*) printf '%s
-' "$f" >>"$tmp/group" ;;
+                'src/compiler':src/*) printf '%s\n' "$f" >>"$tmp/group" ;;
                 examples:examples/status_app/*) ./test/blade/check_status_app.sh --cli "$tool" audit "$f" "$tmp/status" >>"$out" ;;
                 examples:examples/effects_demo/*) ./test/blade/check_effects_demo.sh --cli "$tool" audit "$f" "$tmp/colors" >>"$out" ;;
                 library:src/std/entry/*|examples:examples/b2sum.blade|examples:examples/fizzbuzz.blade|examples:examples/hexdump.blade|examples:examples/nl.blade|examples:examples/sha256sum.blade|examples:examples/wc.blade|examples:examples/portable/host.blade) ./test/blade/check_host.sh --cli "$tool" audit "$f" "$tmp/host" >>"$out" ;;
                 'library':src/std/*|'library':examples/sans_io/*|'library':examples/unikernel/image.blade|\
-                'library':examples/html_template/gen_core.blade|'library':examples/html_template/page.blade) printf '%s
-' "$f" >>"$tmp/group" ;;
+                'library':examples/html_template/gen_core.blade|'library':examples/html_template/page.blade) printf '%s\n' "$f" >>"$tmp/group" ;;
                 'examples':examples/sans_io/*|'examples':examples/unikernel/image.blade|\
                 'examples':examples/html_template/gen_core.blade|'examples':examples/html_template/page.blade) ;;
-                'examples':examples/*) printf '%s
-' "$f" >>"$tmp/group" ;;
-                'bench/*':bench/*) printf '%s
-' "$f" >>"$tmp/group" ;;
-                'grammar/*':grammar/*) printf '%s
-' "$f" >>"$tmp/group" ;;
+                examples:examples/*|'bench/*':bench/*|'grammar/*':grammar/*) printf '%s\n' "$f" >>"$tmp/group" ;;
             esac
         done
         if [ -s "$tmp/group" ]; then
@@ -172,11 +167,15 @@ audit_all() {
 audit_all "$blade" "$tmp/all" "$@"
 audit_all "$D/blade1" "$tmp/dev" "$@"
 cmp "$tmp/all" "$tmp/dev"
-[ "$(grep -c '^module ' "$tmp/all")" = "$#" ]
-[ "$(grep -c '^trust ' "$tmp/all")" = "$#" ]
+for tag in module trust; do
+    lines=$(grep -c "^$tag " "$tmp/all")
+    [ "$lines" = "$#" ]
+done
 if grep -Eq '[(](body|proof|field) |[(]tag [A-Za-z_][A-Za-z0-9_]* [A-Za-z_][A-Za-z0-9_]*[)]|[(](meta ct false|heap 0|requires true|uses)[)]' "$tmp/all"; then
     echo 'unprojected audit form' >&2
     exit 1
+else
+    [ "$?" -eq 1 ]
 fi
 grep -Fq 'Result.Ok' "$tmp/all"
 grep -Fq 'a.used' "$tmp/all"

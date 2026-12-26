@@ -1,7 +1,10 @@
 #!/bin/sh
 # Exercise audit-native and literal rewrites in both modes. Invalid inputs
 # exist only as in-memory test data and are never written or executed.
-. "${0%/*}/unit_common.sh"
+case $0 in
+    */*) . "${0%/*}/unit_common.sh" ;;
+    *) . ./unit_common.sh ;;
+esac
 cat >"$d/fixture" <<'BLADE'
 (module Pair
   (export main)
