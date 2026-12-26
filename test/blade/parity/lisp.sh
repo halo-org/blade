@@ -1,7 +1,8 @@
 # All value, capture, tail-call, cyclic GC, byte and reader tests run
 # again with a 4 KiB copying space. Require the heap control to trip.
-[ "$(wc -c <"$vm")" -le 10240 ]
-[ "$(grep -c '16777216  # bytes per semispace' lisp/lisp0.asm)" = 1 ]
+size=$(wc -c <"$vm")
+[ "$size" -le 10240 ]
+expect_output 1 grep -c '16777216  # bytes per semispace' lisp/lisp0.asm
 while IFS= read -r line; do
     case $line in *'16777216  # bytes per semispace'*) line="${line%16777216*}4096";; esac
     printf '%s\n' "$line"
@@ -34,7 +35,7 @@ done
 tree=6803000000; i=0
 while [ "$i" -lt 8 ]; do tree=$tree${tree}5f5801f850; i=$((i+1)); done
 "$oracle" h 2714 >"$d/elf"
-printf '680600000068070000005f580fafc750%s68000300005f5829f8505f5829f8505fb83c0000000f05\n' "$tree" | hex >>"$d/elf"
+hex_text "680600000068070000005f580fafc750${tree}68000300005f5829f8505f5829f8505fb83c0000000f05" >>"$d/elf"
 for interp in "$vm" "$d/tiny"; do
     "$oracle" e 1 <"$interp" >"$d/want"; cmp "$d/want" "$interp"
     lisp '' </dev/null
@@ -192,6 +193,7 @@ EOF
 (print (argv 0)) (define data (read-file (argv 1)))
 (print (length data)) (gc) (write-file (argv 2) data)
 EOF
+        rm -f "$d/copy"
         pass 0 "$interp" "$program" "$d/original" "$d/copy"
         printf '%s\n%s\n' "$program" "$n" >"$d/want"
         cmp "$d/want" "$d/out"; cmp "$d/original" "$d/copy"
@@ -334,7 +336,7 @@ done
       (return y))))
 EOF
 } >"$d/scale"
-[ "$(wc -l <"$d/scale")" = 5000 ]
+expect_output 5000 wc -l <"$d/scale"
 cat >"$program" <<'EOF'
 (define walk (lambda (x)
   (if (pair? x) (+ (walk (car x)) (walk (cdr x)))

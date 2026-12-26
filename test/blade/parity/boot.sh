@@ -32,26 +32,34 @@ boot_image "$d/tag.blade"; quiet 251 "$d/native"
 
 for mutation in base proof spec meta inv invariant decreases assert by all code; do
     add=40; if [ "$mutation" = code ]; then add=39; fi
+    ghost_meta=$(ghost meta '"erasable"')
+    ghost_inv=$(ghost inv '(<= self.x 42)')
+    ghost_spec=$(ghost spec '(== result 42)')
+    ghost_proof=$(ghost proof 'true')
+    ghost_invariant=$(ghost invariant '(<= b.x 42)')
+    ghost_decreases=$(ghost decreases '(- 42 b.x)')
+    ghost_assert=$(ghost assert '(== b.x 42)')
+    ghost_by=$(ghost by 'simp')
     cat >"$d/ghost.blade" <<EOF
 (module Ghost (export main) (import)
-  (meta note $(ghost meta '"erasable"'))
-  (struct Box (layout 8 8) (inv $(ghost inv '(<= self.x 42)')) (x u64 0))
+  (meta note $ghost_meta)
+  (struct Box (layout 8 8) (inv $ghost_inv) (x u64 0))
   (fn main (params) u64 (bounds (stack 256) (steps 100))
-    (spec (ensures $(ghost spec '(== result 42)')))
-    (proof (show $(ghost proof 'true')) (by simp))
+    (spec (ensures $ghost_spec))
+    (proof (show $ghost_proof) (by simp))
     (body
       (let text "(proof) (spec hello)") (var b Box (Box $add))
-      (while (< b.x 42) (invariant $(ghost invariant '(<= b.x 42)'))
-        (decreases $(ghost decreases '(- 42 b.x)'))
+      (while (< b.x 42) (invariant $ghost_invariant)
+        (decreases $ghost_decreases)
         (body (set! b.x (+ b.x 1))))
-      (assert $(ghost assert '(== b.x 42)')) (by $(ghost by 'simp'))
+      (assert $ghost_assert) (by $ghost_by)
       (return b.x))))
 EOF
     pass 0 "$blade" fmt "$d/ghost.blade"
     boot_image "$d/ghost.blade"; quiet 42 "$d/native"
     case $mutation in
         base) cp "$d/native" "$d/base";;
-        code) if cmp -s "$d/base" "$d/native"; then fail 'runtime change erased'; fi;;
+        code) expect_miss 'runtime change erased' cmp -s "$d/base" "$d/native";;
         *) cmp "$d/base" "$d/native" || fail "ghost retained: $mutation";;
     esac
 done
@@ -150,6 +158,7 @@ many_args
 boot_image test/boot/quicksort.blade test/boot/sort.blade
 for n in 0 1 2 7 64 127 256; do
     for pattern in ascending uniform shuffled; do
+        rm -f "$d/want"
         case $pattern in
             ascending) "$oracle" a "$n" >"$d/in"; cp "$d/in" "$d/want";;
             uniform) "$oracle" b "$n" 42 >"$d/in"; cp "$d/in" "$d/want";;
@@ -160,7 +169,7 @@ for n in 0 1 2 7 64 127 256; do
 done
 boot_image test/boot/sha256.blade
 while read -r pattern n digest; do
-    "$oracle" "$pattern" "$n" >"$d/in"; printf '%s\n' "$digest" | hex >"$d/want"
+    "$oracle" "$pattern" "$n" >"$d/in"; hex_text "$digest" >"$d/want"
     pass 0 "$d/native" <"$d/in"; cmp "$d/want" "$d/out"
 done <<'EOF'
 a 32 630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd

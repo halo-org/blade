@@ -2,13 +2,9 @@
 # Cold x86-64 bootstrap and differential fixtures. Only POSIX sh, mkdir,
 # rm, chmod, cmp, mktemp, cp, cat, grep and wc need to be on PATH.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../..";; esac
-. test/blade/check_common.sh
-umask 077
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
+check_workspace
 suite=test/blade/parity
 checks=0 controls=0
 built=
@@ -38,7 +34,10 @@ rejected() {
     reject "$@"
     [ ! -s "$d/out" ] && [ ! -s "$d/err" ] || fail "unexpected diagnostic: $*"
 }
-bytes() { printf '%b' "$(printf '\\0%03o' "$@")"; }
+bytes() {
+    octets=$(printf '\\0%03o' "$@") || exit $?
+    printf '%b' "$octets"
+}
 hex() (
     set -f; set --
     while IFS= read -r line || [ -n "$line" ]; do
@@ -52,6 +51,11 @@ hex() (
     done
     [ "$#" -eq 0 ] || bytes "$@"
 )
+hex_text() {
+    hex <<EOF
+$1
+EOF
+}
 # The full driver has already built both tiers from the same seed. Work
 # on private copies so none of the mutation tests can affect that build.
 if [ -n "$built" ]; then
@@ -90,8 +94,10 @@ for mode in dev release; do
 done
 blade=$d/blade_rel
 for host in blade1 blade2 blade_rel blade_rel2; do
+    rm -f "$d/round"
     quiet 0 "$d/$host" --mode=dev src/*.blade -o "$d/round"
     cmp "$d/round" "$d/blade1"
+    rm -f "$d/round"
     quiet 0 "$d/$host" --mode=release src/*.blade -o "$d/round"
     cmp "$d/round" "$blade"
 done

@@ -51,7 +51,8 @@ annotations() (
                 words="$words $name"; count=$((count+1))
                 packed "$name" "$key_width"
                 case $actual in 00*|01*) fail "reserved key prefix: $name";; esac
-                [ "$code" = "$actual$(printf %02x "$2")" ] || fail "$line"
+                suffix=$(printf %02x "$2")
+                [ "$code" = "$actual$suffix" ] || fail "$line"
                 continue;;
             .short)
                 case " $labels" in *' registers='*) registers=$registers$code;; esac
@@ -90,26 +91,32 @@ annotations() (
     done
     location() { loc=${labels#*" $1="}; printf %d "${loc%% *}"; }
     instruction() {
-        line=$(grep -F "$2" seed/asm0.hex)
-        [ "${line%% *}" = "$1" ] || fail "$2: expected $1"
+        mnemonic=$1; shift
+        opcode=$(printf "$@")
+        line=$(grep -F "$mnemonic" seed/asm0.hex)
+        [ "${line%% *}" = "$opcode" ] || fail "$mnemonic: expected $opcode"
     }
-    address() {
-        n=$((4194304+$(location "$2")))
-        instruction "$(printf '%s%02x%02x4000' "$1" $((n%256)) $((n/256%256)))" "$3"
-    }
-    address 41b8 token 'mov r8d, BASE+token-start'
-    delta=$(($(location peek)-$(location token)))
-    instruction "$(printf '458d68%02x' "$delta")" "lea r13d, [r8+$delta]"
-    delta=$(($(location number)-$(location peek)))
-    instruction "$(printf '458d5d%02x' "$delta")" "lea r11d, [r13+$delta]"
-    delta=$(($(location encode)-$(location token)))
-    instruction "$(printf '458d50%02x' $((256+delta)))" "lea r10d, [r8$delta]"
-    delta=$(($(location reg)-$(location number)))
-    instruction "$(printf '458d4b%02x' "$delta")" "lea r9d, [r11+$delta]"
-    delta=$(($(location verbs)-$(location reg)))
-    instruction "$(printf '418d59%02x' "$delta")" "lea ebx, [r9+$delta]"
-    [ "$(($(location verbs)-$(location registers)))" = 32 ]
-    instruction "$(printf '410fb75449%02x' "$delta")" "movzx edx, word ptr [r9+rcx*2+$delta]"
+    token=$(location token)
+    peek=$(location peek)
+    number=$(location number)
+    encode=$(location encode)
+    reg=$(location reg)
+    verbs=$(location verbs)
+    table=$(location registers)
+    n=$((4194304+token))
+    instruction 'mov r8d, BASE+token-start' '41b8%02x%02x4000' $((n%256)) $((n/256%256))
+    delta=$((peek-token))
+    instruction "lea r13d, [r8+$delta]" '458d68%02x' "$delta"
+    delta=$((number-peek))
+    instruction "lea r11d, [r13+$delta]" '458d5d%02x' "$delta"
+    delta=$((encode-token))
+    instruction "lea r10d, [r8$delta]" '458d50%02x' $((256+delta))
+    delta=$((reg-number))
+    instruction "lea r9d, [r11+$delta]" '458d4b%02x' "$delta"
+    delta=$((verbs-reg))
+    instruction "lea ebx, [r9+$delta]" '418d59%02x' "$delta"
+    [ $((verbs-table)) = 32 ]
+    instruction "movzx edx, word ptr [r9+rcx*2+$delta]" '410fb75449%02x' "$delta"
     expected=
     for reg in rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15; do
         packed "$reg" 2
@@ -172,7 +179,7 @@ done
 "$oracle" b 16384 255 >"$d/want"; convert 0 <"$d/in"
 # SIGXFSZ ignored: first write is clipped, retry must report EFBIG.
 rc=0
-(trap '' 25; ulimit -f 1; exec "$d/hex0" <"$d/in" >"$d/clip") || rc=$?
+(trap '' 25 && ulimit -f 1 || exit 2; exec "$d/hex0" <"$d/in" >"$d/clip") || rc=$?
 size=$(wc -c <"$d/clip")
 [ "$rc" = 1 ] && { [ "$size" = 512 ] || [ "$size" = 1024 ]; } || fail 'short write'
 "$oracle" b "$size" 255 >"$d/want"; cmp "$d/want" "$d/clip"
@@ -191,7 +198,7 @@ assemble() {
 }
 encoding() {
     printf %s "$1" >"$d/in"
-    { "$oracle" h $((120+${#2}/2)); printf '%s\n' "$2" | hex; } >"$d/want"
+    { "$oracle" h $((120+${#2}/2)); hex_text "$2"; } >"$d/want"
     assemble "$1"
 }
 "$oracle" p 0 >"$d/in"; "$oracle" p 1 >"$d/want"; assemble 'register pairs'
@@ -218,7 +225,8 @@ dq 18446744073709551615|ffffffffffffffff
 " # " db 34 # discarded|20232022
 EOF
 for op in 0:jo 2:jb 3:jae 4:je 5:jne 6:jbe 7:ja 8:js 9:jns 12:jl 13:jge 14:jle 15:jg; do
-    encoding "${op#*:} .L :.L ret" "$(printf '0f%02x00000000c3' $((128+${op%:*})))"
+    opcode=$(printf '0f%02x00000000c3' $((128+${op%:*})))
+    encoding "${op#*:} .L :.L ret" "$opcode"
 done
 while IFS= read -r text; do
     printf %s "$text" >"$d/in"; rejected 1 "$d/asm0" <"$d/in"
@@ -307,7 +315,7 @@ pass 0 "$d/asm0" <<'EOF'
         :exit mov rax,60 syscall
 EOF
 chmod +x "$d/out"; cp "$d/out" "$d/signed"; quiet 0 "$d/signed"
-[ "$(grep -c '^[a-z]' test/fixtures/fib.asm)" = 200 ]
+expect_output 200 grep -c '^[a-z]' test/fixtures/fib.asm
 pass 0 "$d/asm0" <test/fixtures/fib.asm
 cp "$d/out" "$d/fib"; chmod +x "$d/fib"
 n=0
@@ -324,7 +332,7 @@ for arg in '' '\n' 94 -1 0x 0x5E 0x/ 0x0x1 123foo; do
     [ ! -s "$d/out" ]; cmp "$d/want" "$d/err"
 done
 # Benchmark-sized inputs: check all bytes once, without timing a host tool.
-hexblock=$(i=0; while [ "$i" -lt 256 ]; do printf '%02x' "$i"; i=$((i+1)); done)
+hexblock=$(i=0; while [ "$i" -lt 256 ]; do printf '%02x' "$i" || exit $?; i=$((i+1)); done)
 "$oracle" r 512 "$hexblock" >"$d/in"; "$oracle" a 131072 >"$d/want"; convert 0 <"$d/in"
 "$oracle" e 1 <"$d/fib" >"$d/want"; cmp "$d/want" "$d/fib"
 # Suffix every label and reference. Each copy's relative code must match.

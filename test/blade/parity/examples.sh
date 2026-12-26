@@ -17,8 +17,8 @@ for example in quicksort slab elf64; do
         printf '%s\n' "$line"
     done <"grammar/examples/$example.blade" >"$d/$example.blade"
 done
-[ "$(grep -c -F "(call partition " "$d/quicksort.blade")" = 2 ]
-[ "$(grep -c -F "(call verify-sorted " "$d/quicksort.blade")" = 2 ]
+expect_output 2 grep -Fc '(call partition ' "$d/quicksort.blade"
+expect_output 2 grep -Fc '(call verify-sorted ' "$d/quicksort.blade"
 quiet 0 "$blade" --mode=release "$suite/examples.blade" "$suite/primitives.blade" \
     grammar/examples/kernel.blade "$d/elf64.blade" "$d/slab.blade" "$d/quicksort.blade" -o "$d/examples"
 quiet 0 "$d/examples"
@@ -57,7 +57,7 @@ done <grammar/examples/sha256.blade >"$d/sha256.blade"
 quiet 0 "$blade" --mode=trace "$suite/digest.blade" "$d/sha256.blade" -o "$d/digest"
 while read -r length blocks digest; do
     case $length in abc) printf abc >"$d/in";; *) "$oracle" a "$length" >"$d/in";; esac
-    printf '%s\n' "$digest" | hex >"$d/want"
+    hex_text "$digest" >"$d/want"
     status 0 "$d/digest" <"$d/in"; cmp "$d/want" "$d/out"
     if [ "$length" = 0 ]; then
         size=$(wc -c <"$d/err"); [ "$size" -gt 0 ] && [ $((size%16)) = 0 ] || fail 'missing trace'

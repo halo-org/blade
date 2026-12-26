@@ -17,6 +17,7 @@ invalid() {
 }
 valid() {
     "$@" >"$src"; pass 0 "$blade" fmt "$src"
+    rm -f "$d/formatted"
     cp "$d/out" "$d/formatted"; pass 0 "$blade" fmt "$d/formatted"; cmp "$d/formatted" "$d/out"
     cp "$src" "$d/valid-$good"
     quiet 0 "$blade" core "$src"; good=$((good+1))
@@ -120,7 +121,8 @@ while IFS= read -r stmt; do invalid fn "$stmt"; done <<'EOF'
 EOF
 while IFS= read -r expr; do
     # %b emits embedded NUL bytes without a shell variable ever storing one.
-    invalid printf %b "$(fn "(return $expr)")"
+    escaped=$(fn "(return $expr)")
+    invalid printf %b "$escaped"
 done <<'EOF'
 0x
 0Xff
@@ -199,7 +201,8 @@ while IFS= read -r line; do
 done <grammar/blade.ebnf >"$d/projected"
 cmp "$d/projected" grammar/blade_core.ebnf
 for grammar in grammar/blade.ebnf grammar/blade_core.ebnf; do
-    [ "$(grep -c '::=' "$grammar")" -le 45 ] || fail "production budget: $grammar"
+    productions=$(grep -c '::=' "$grammar")
+    [ "$productions" -le 45 ] || fail "production budget: $grammar"
     quiet 0 "$d/predict" "$grammar" no "$d"/invalid-*
     quiet 0 "$d/predict" "$grammar" yes "$d"/valid-*
     for path in grammar/examples/*.blade; do
@@ -208,7 +211,7 @@ for grammar in grammar/blade.ebnf grammar/blade_core.ebnf; do
     done
 done
 printf %s "$base" >"$src"; pass 0 "$blade" fmt "$src"
-if cmp -s "$src" "$d/out"; then fail 'fmt passed noncanonical text through'; fi
+expect_miss 'fmt passed noncanonical text through' cmp -s "$src" "$d/out"
 # Insert three newlines at every token gap, check exact blank-line slots.
 text=$(fn '(when true (body (assert true) (for i 0 n (body (assert true))))) (for i 0 n (body (assert true))) (while false (body (assert true))) (return n)' "$spec$proof")
 text="${text%%(fn*}(axiom hw true) (meta note true) (fn${text#*(fn}"
@@ -233,6 +236,7 @@ files=0
 for path in grammar/examples/*.blade; do
     files=$((files+1)); "$oracle" j <"$path" >"$src"
     pass 0 "$blade" fmt "$src"; cmp "$path" "$d/out"
+    rm -f "$d/formatted"
     cp "$d/out" "$d/formatted"; pass 0 "$blade" fmt "$d/formatted"; cmp "$path" "$d/out"
     for cmd in core check; do
         for input in "$path" "$src"; do
@@ -242,16 +246,19 @@ for path in grammar/examples/*.blade; do
             esac
         done
     done
+    rm -f "$d/audit"
     pass 0 "$blade" audit "$path"; cp "$d/out" "$d/audit"
     pass 0 "$blade" audit "$src"; cmp "$d/audit" "$d/out"
 done
 [ "$files" = 5 ]
 pass 0 "$blade" audit grammar/examples/*.blade
-[ "$(grep -c -F '(fn ' "$d/out")" = 6 ]; [ "$(grep -c -F '(spec' "$d/out")" = 6 ]
+expect_output 6 grep -Fc '(fn ' "$d/out"
+expect_output 6 grep -Fc '(spec' "$d/out"
 grep -q -F '(axiom put8 ' "$d/out"
 for part in '(proof' '(body' '(invariant'; do
-    if grep -F -q "$part" "$d/out"; then fail "audit leaked $part"; fi
+    expect_miss "audit leaked $part" grep -Fq "$part" "$d/out"
 done
+rm -f "$d/audit"
 fn '(return n)' "$spec" >"$src"; pass 0 "$blade" audit "$src"; cp "$d/out" "$d/audit"
 fn '(return n)' "$spec$proof" >"$src"; pass 0 "$blade" audit "$src"; cmp "$d/audit" "$d/out"
 
