@@ -77,6 +77,7 @@ core() {
         case $field in native_ct_full_verified=*) printf '    standalone Dev subset: %s\n' "$field";; esac
     done
     check cli_errors 'CLI exit contracts' cli_exit_controls
+    check effects 'effect specialization' 'effects_checks effects_controls'
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
 }

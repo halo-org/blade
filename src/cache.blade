@@ -482,7 +482,7 @@
     "The first 16 MiB holds at most 2 MiB text + 262144 nodes x (9 header + 40 proof) bytes + 64 modules x (64 dependency hashes + 192 header and selection bytes). Another 16 MiB guarantees a full read window at every cursor.")
 
   (meta selection
-    "Profile bit 7 frames a 32-byte selection digest after dependency hashes. The key covers the manifest and its path, policy version, row index and cost switches. Bit 6 binds a versioned digest of the ordered pure roots and cost options. Include private bodies in dependency hashes and check the selected closure even on a cache hit.")
+    "Profile bit 7 frames a 32-byte selection digest after dependency hashes. The key covers the manifest and its path, policy version, row index and cost switches. Bit 6 binds a versioned digest of the ordered pure roots and cost options. Effects bind every selected source and the lowered node stream, including static call destinations. Include private bodies in dependency hashes and check the selected closure even on a cache hit.")
 
   (fn cache-prepare
     (params
@@ -499,7 +499,7 @@
       (options u8)
       (memory (mut-slice u8))) bool
     (uses linux (read nodes symbols source command selection) (write rows memory))
-    (bounds (stack 7232) (steps 281474976710656))
+    (bounds (stack 7328) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
@@ -517,12 +517,13 @@
       (when (== (len rows) 0) (body (return true)))
       (var mode u8 (profile nodes source end release command))
       (var policy (array u8 32))
-      (let full (or templates (!= roots 0)))
-      (when (!= roots 0)
+      (let effects (!= (& options 4) 0))
+      (let full (or effects (or templates (!= roots 0))))
+      (when (or effects (!= roots 0))
         (body
           (set! mode (| mode 64))
-          (var key (array u8 2072))
-          (let bytes (window key 0 2072))
+          (var key (array u8 2104))
+          (let bytes (window key 0 2104))
           (call copy-in bytes 0 "Blade-Pure-v1")
           (put key 13 options)
           (put key 14 mode)
@@ -530,13 +531,19 @@
           (put (view-as u64 (window bytes 16 8)) 0 roots)
           (for i 0 (len rows)
             (body
-              (when (!= (& roots (<< (u64 1) i)) 0)
+              (when (or effects (!= (& roots (<< (u64 1) i)) 0))
                 (body
                   (call sha256
                     (field (at rows i) src)
                     (window bytes (+ 24 (* 32 i)) 32))))))
 
-          (call sha256 (window bytes 0 (+ 24 (* 32 (len rows)))) policy)))
+          (var size u64 (+ 24 (* 32 (len rows))))
+          (when effects
+            (body
+              (call copy-in bytes 0 "Blade-Fx---v1")
+              (call sha256 (view-as u8 (window nodes 0 end)) (window bytes size 32))
+              (set! size (+ size 32))))
+          (call sha256 (window bytes 0 size) policy)))
       (when templates (body (set! mode (| mode 16))))
       (when (!= (len selection) 0)
         (body
@@ -561,7 +568,9 @@
                   (when (> p 1)
                     (body
                       (var start u64 (copy-in dst p selection))
-                      (when (!= roots 0) (body (set! start (copy-in dst start policy))))
+                      (when (or effects (!= roots 0))
+                        (body
+                          (set! start (copy-in dst start policy))))
                       (let n (headers dst start nodes source root full))
                       (let count (- (field (at nodes root) end) root))
                       (let cap (+ 104 (* 40 (+ row.extra count))))
