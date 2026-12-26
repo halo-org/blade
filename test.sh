@@ -142,6 +142,7 @@ kdf() {
 }
 
 library() {
+    check status_app 'status board' 'status_schedules status_controls status_budgets'
     check host 'host effects' 'host_checks host_replays host_controls'
     check examples 'verified CLI examples' example_checks
     check html_template 'staged HTML' 'html_template_trials html_template_rejections html_template_budgets'
