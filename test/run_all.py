@@ -33,27 +33,59 @@ def elapsed(start):
     return round(1000 * (perf_counter() - start), 3)
 
 
+def parallel_isa(command):
+    # Each variant has its own build tree. Use the Makefile's run target and
+    # flags, but let make schedule its three invocations as independent jobs.
+    # If check ever gains another prerequisite or recipe, use it verbatim.
+    variants = ('GCC', 'CLANG', 'SAN')
+    recipes = [f'\t$(MAKE) run $({v})' for v in variants]
+    source = (TEST / 'isa_x86_64/Makefile').read_text()
+    plan = '\n'.join(['check:', *recipes, '', 'test: check'])
+    if source.count('\ncheck:') != 1 or plan not in source:
+        return command
+    return [*command[:-1], '--output-sync=target', '--eval=quick-%: ; +$(MAKE) run $($*)',
+            *(f'quick-{v}' for v in variants)]
+
+
+def report(name, text):
+    if name == 'bench':
+        rows = json.loads(text)
+        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+            raise ValueError('expected a nonempty benchmark array')
+        return {'benchmarks': rows}
+    pairs = re.findall(r'\b(\w+)=(-?\d+(?:\.\d+)?)(?=\s|$)', text)
+    metrics = {k: float(v) if '.' in v else int(v) for k, v in pairs}
+    if name == 'ref_c':
+        checks = re.findall(r'^(\w+)\.c: ok ([\da-f]{16})$', text, re.M)
+        expected = sorted(f.stem for f in (REF / 'tests').glob('*.c'))
+        if len(expected) < 8 or sorted(k for k, _ in checks) != expected:
+            raise ValueError(f'incomplete or duplicate reference checksums: {checks}')
+        return {'metrics': metrics, 'checksums': dict(checks)}
+    # A successful command with a missing or truncated report is not a pass.
+    if not metrics or (name == 'grammar' and metrics.get('LL1_conflicts') != 0):
+        raise ValueError(f'missing or invalid {name} metrics')
+    if name == 'proof_kernel':
+        attacks = [int(v) for k, v in pairs if k == 'attacks_rejected']
+        if len(attacks) < 4 or min(attacks) < 137 or metrics.get('sanitizer_clean') != 1:
+            raise ValueError('incomplete kernel or sanitizer reports')
+    if name == 'isa_x86_64':
+        for key, expected in [('diff_sequences', '262144'), ('diff_mismatches', '0')]:
+            if [v for k, v in pairs if k == key] != [expected] * 3:
+                raise ValueError(f'expected three {key}={expected} reports')
+    return {'metrics': metrics}
+
+
 def run(name, command):
     start = perf_counter()
     result = {'passed': False}
     try:
+        if name == 'isa_x86_64' and command[-1] == 'check':
+            command = parallel_isa(command)
         p = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=900,
-                           encoding='utf-8', errors='replace')
-        if p.returncode:
-            result.update(exit_code=p.returncode, error=(p.stdout + p.stderr).strip())
-        else:
-            if name == 'bench':
-                rows = json.loads(p.stdout)
-                if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
-                    raise ValueError('expected a nonempty benchmark array')
-                result['benchmarks'] = rows
-            else:
-                metrics = re.findall(r'\b(\w+)=(-?\d+(?:\.\d+)?)(?=\s|$)', p.stdout)
-                result['metrics'] = {k: float(v) if '.' in v else int(v) for k, v in metrics}
-                if name == 'ref_c':
-                    checks = re.findall(r'^(\w+)\.c: ok ([\da-f]{16})$', p.stdout, re.M)
-                    result['checksums'] = dict(checks)
-            result['passed'] = True
+                           encoding='utf-8', errors='replace', check=True)
+        result.update(report(name, p.stdout), passed=True)
+    except subprocess.CalledProcessError as exc:
+        result.update(exit_code=exc.returncode, error=(exc.stdout + exc.stderr).strip())
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         result['error'] = str(exc)
     result['duration_ms'] = elapsed(start)
@@ -61,13 +93,10 @@ def run(name, command):
 
 
 def run_suites(bench):
-    # The scripts use private temporary directories and the Makefiles own
-    # distinct outputs. Keep timed benchmarks isolated and report in suite order.
-    commands = dict(suites(bench))
-    with ThreadPoolExecutor(max_workers=1 if bench else len(commands)) as pool:
-        jobs = {name: pool.submit(run, name, cmd) for name, cmd in commands.items()}
-        for name, job in jobs.items():
-            yield name, job.result()
+    # Keep timed runs isolated and report in suite order.
+    names, commands = zip(*suites(bench))
+    with ThreadPoolExecutor(max_workers=1 if bench else len(names)) as pool:
+        yield from zip(names, pool.map(run, names, commands), strict=True)
 
 
 def main():
