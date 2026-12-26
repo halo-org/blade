@@ -1,0 +1,664 @@
+(module HtmlTest
+  (export main)
+  (import Html)
+
+  (enum Event u8
+    (Open 0)
+    (Text 1)
+    (Close 2))
+
+  (fn expect (params (r HtmlResult) (status HtmlStatus) (used u64) (required u64)) unit
+    (uses (read r status))
+    (bounds (stack 16) (heap 0) (steps 15))
+
+    (body
+      (assert (== r.status status))
+      (assert (== r.used used))
+      (assert (== r.required required))
+      (return unit)))
+
+  (fn bytes (params (dst (slice u8)) (used u64) (wanted (slice u8))) unit
+    (uses (read dst wanted))
+    (bounds (stack 40) (heap 0) (steps 3345))
+
+    (body
+      (assert (== used (len wanted)))
+      (assert (<= used 256))
+      (for i 0 used
+        (body
+          (assert (== (at dst i) (at wanted i)))))
+
+      (return unit)))
+
+  (meta rollback
+    "Snapshot every field, all 32 tag slots and the entire backing array, not just the window passed to the writer. Check the prefix and suffix on success too. Exercise both live and measuring calls.")
+
+  (fn trial
+    (params
+      (w (ref HtmlWriter))
+      (dst (mut-slice u8))
+      (cap u64)
+      (kind Event)
+      (s (slice u8))
+      (attrs (slice HtmlAttr))
+      (status HtmlStatus)
+      (total u64)) unit
+    (uses (write w dst) (read kind s attrs status))
+    (bounds (stack 1368) (heap 0) (steps 21749436))
+
+    (body
+      (let p (u64 w.used))
+      (let depth (u64 w.depth))
+      (let dry (bool w.measure))
+      (var tags (array u8 32))
+      (for i 0 32
+        (body
+          (put tags i (at w.tags i))))
+
+      (var before (array u8 256))
+      (let n (len dst))
+      (assert (<= n 256))
+      (for i 0 n
+        (body
+          (put before i (at dst i))))
+
+      (var r HtmlResult)
+      (when (== kind Event.Open)
+        (body
+          (set! r (html-open w (window dst 0 cap) s attrs))))
+      (when (== kind Event.Text) (body (set! r (html-text w (window dst 0 cap) s))))
+      (when (== kind Event.Close) (body (set! r (html-close w (window dst 0 cap) s))))
+      (let ok (== status HtmlStatus.Ok))
+      (call expect r status (select ok total p) total)
+      (assert (== w.used r.used))
+      (assert (== w.measure dry))
+      (when (not ok)
+        (body
+          (assert (== w.depth depth))
+          (for i 0 32
+            (body
+              (assert (== (at tags i) (at w.tags i)))))))
+      (for i 0 n
+        (body
+          (when (or (or dry (not ok)) (or (< i p) (>= i total)))
+            (body
+              (assert (== (at before i) (at dst i)))))))
+
+      (return unit)))
+
+  (fn capacities
+    (params (kind Event) (s (slice u8)) (attrs (slice HtmlAttr)) (wanted (slice u8)))
+    unit
+    (uses (read kind s attrs wanted))
+    (bounds (stack 1920) (heap 0) (steps 16300551070))
+
+    (body
+      (var w HtmlWriter)
+      (var dst (array u8 128))
+      (let total (len wanted))
+      (let stop (u64 (+ total 2)))
+      (assert (<= stop 128))
+      (for cap 0 stop
+        (body
+          (for i 0 128
+            (body
+              (put dst i 165)))
+
+          (call html-init (ref w) false)
+          (var empty (array HtmlAttr 1))
+          (call expect
+            (html-open (ref w) dst "div" (window empty 0 0)) HtmlStatus.Ok 5 5)
+          (when (< cap 5)
+            (body
+              (call trial (ref w) dst cap kind s attrs HtmlStatus.BadState 0)))
+          (when (and (>= cap 5) (< cap total))
+            (body
+              (call trial (ref w) dst cap kind s attrs HtmlStatus.Capacity total)))
+          (call trial
+            (ref w) dst
+            (select (< cap total) total cap) kind s attrs HtmlStatus.Ok total)
+          (call bytes dst w.used wanted)
+          (let expected
+            (+
+              (u64 (!= kind Event.Close))
+              (u64 (and (== kind Event.Open) (not (html-void s))))))
+          (assert (== w.depth expected))
+          (call html-init (ref w) true)
+          (call expect
+            (html-open (ref w) (window dst 0 0) "div" (window empty 0 0)) HtmlStatus.Ok
+            5 5)
+          (call trial (ref w) dst 0 kind s attrs HtmlStatus.Ok total)
+          (assert (== w.depth expected))
+          (call bytes dst total wanted)))
+
+      (return unit)))
+
+  (fn retry (params) unit
+    (bounds (stack 2176) (heap 0) (steps 81502755403))
+
+    (body
+      (var a (array HtmlAttr 2))
+      (put a 0 (HtmlAttr "href" "HtTpS://a-b.example:65535/p?q=1&x=%20#f"))
+      (put a 1 (HtmlAttr "title" "&<>\"'"))
+      (call capacities Event.Open "a" a
+        "<div><a href=\"HtTpS://a-b.example:65535/p?q=1&amp;x=%20#f\" title=\"&amp;&lt;&gt;&quot;&#39;\">")
+      (call capacities Event.Open "br" (window a 0 0) "<div><br>")
+      (call capacities Event.Text "&<>\"'\n&amp;" a "<div>&amp;&lt;&gt;\"'\n&amp;amp;")
+      (call capacities Event.Text "" a "<div>")
+      (call capacities Event.Close "div" a "<div></div>")
+      (return unit)))
+
+  (enum Policy u8
+    (All 0)
+    (Anchor 1)
+    (None 2))
+
+  (fn check-url (params (s (slice u8)) (policy Policy)) unit
+    (uses (read s policy))
+    (bounds (stack 1936) (heap 0) (steps 270408064))
+
+    (body
+      (let n (len s))
+      (assert (<= n 1024))
+      (var width u64 n)
+      (for i 0 n
+        (body
+          (let b (at s i))
+          (when (or (== b 38) (== b 39)) (body (set! width (+ width 4))))))
+
+      (var w HtmlWriter)
+      (var dst (array u8 64))
+      (var a (array HtmlAttr 2))
+      (for mode 0 2
+        (body
+          (for k 0 3
+            (body
+              (call html-init (ref w) (== mode 1))
+              (call expect (html-text (ref w) dst "!") HtmlStatus.Ok 1 1)
+              (let anchor (== k 0))
+              (let image (== k 1))
+              (var tag (slice u8) (select anchor "a" (select image "img" "link")))
+              (put a 0 (HtmlAttr (select image "src" "href") s))
+              (put a 1
+                (HtmlAttr (select image "alt" "rel") (select image "" "canonical")))
+              (let count (- 2 (u64 anchor)))
+              (let size
+                (select anchor
+                  (len "<a href=\"\">")
+                  (select image
+                    (len "<img src=\"\" alt=\"\">")
+                    (len "<link rel=\"canonical\" href=\"\">"))))
+              (let total (+ 1 (+ size width)))
+              (let good
+                (or (== policy Policy.All) (and anchor (== policy Policy.Anchor))))
+              (if good
+                (body
+                  (let short (and (== mode 0) (> total (len dst))))
+                  (let status (select short HtmlStatus.Capacity HtmlStatus.Ok))
+                  (call trial
+                    (ref w) dst 64 Event.Open tag
+                    (window a 0 count) status total))
+                (body
+                  (call trial
+                    (ref w) dst 1 Event.Open tag
+                    (window a 0 count) HtmlStatus.BadUrl 0)))))))
+
+      (return unit)))
+
+  (fn urls (params) unit
+    (bounds (stack 1968) (heap 0) (steps 23255093851))
+
+    (body
+      (call check-url "http://a" Policy.All)
+      (call check-url "https://a1.bc-d:00001" Policy.All)
+      (call check-url "HTTP://host?x=1&y=2#frag" Policy.All)
+      (call check-url "https://a#f?g" Policy.All)
+      (call check-url "/" Policy.All)
+      (call check-url "./x" Policy.All)
+      (call check-url "../x" Policy.All)
+      (call check-url "?q" Policy.All)
+      (call check-url "x?y#z" Policy.All)
+      (call check-url "#f" Policy.All)
+      (call check-url "p/!$&'()*+,;=:@/-._~%2a" Policy.All)
+      (call check-url "/?q=%23" Policy.All)
+      (call check-url "/x:%20?x??#?" Policy.All)
+      (call check-url "dir/path:with:colon" Policy.All)
+      (call check-url "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        Policy.All)
+      (call check-url
+        "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b"
+        Policy.All)
+      (call check-url
+        "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:65535/"
+        Policy.All)
+      (call check-url "mailto:a@b" Policy.Anchor)
+      (call check-url "mAiLtO:X+Y.b_c-d@b-1.test" Policy.Anchor)
+      (call check-url "" Policy.None)
+      (call check-url "//evil" Policy.None)
+      (call check-url "///evil" Policy.None)
+      (call check-url " javascript:bad" Policy.None)
+      (call check-url "JAvaScript:alert(1)" Policy.None)
+      (call check-url "data:text/html,bad" Policy.None)
+      (call check-url "vbscript:x" Policy.None)
+      (call check-url "http:bad" Policy.None)
+      (call check-url "ftp://example" Policy.None)
+      (call check-url "javascript&#58;bad" Policy.None)
+      (call check-url "javascript%3Abad" Policy.None)
+      (call check-url "x&y" Policy.None)
+      (call check-url "%23" Policy.None)
+      (call check-url "//" Policy.None)
+      (call check-url "sp ace" Policy.None)
+      (call check-url "ht\ntp://a" Policy.None)
+      (call check-url "/a b" Policy.None)
+      (call check-url "\\a" Policy.None)
+      (call check-url "/\\host" Policy.None)
+      (call check-url "https://x\\a" Policy.None)
+      (call check-url "https://user:pwd@x" Policy.None)
+      (call check-url "http://a@b" Policy.None)
+      (call check-url "http://[::1]" Policy.None)
+      (call check-url "http://" Policy.None)
+      (call check-url "http:///bad" Policy.None)
+      (call check-url "http://?bad" Policy.None)
+      (call check-url "https://.a" Policy.None)
+      (call check-url "https://x." Policy.None)
+      (call check-url "https://a..b" Policy.None)
+      (call check-url "http://-a" Policy.None)
+      (call check-url "http://a-:1" Policy.None)
+      (call check-url "http://a_b" Policy.None)
+      (call check-url "http://a:0" Policy.None)
+      (call check-url "http://a:" Policy.None)
+      (call check-url "http://a:000000" Policy.None)
+      (call check-url "http://a:65536" Policy.None)
+      (call check-url "http://a:+1" Policy.None)
+      (call check-url "http://a:1:2" Policy.None)
+      (call check-url "http://a:x" Policy.None)
+      (call check-url "http://a:1z" Policy.None)
+      (call check-url
+        "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        Policy.None)
+      (call check-url
+        "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        Policy.None)
+      (call check-url "mailto:x@y?subject=header" Policy.None)
+      (call check-url "mailto:a%2Eb@x" Policy.None)
+      (call check-url "mailto:@x" Policy.None)
+      (call check-url "mailto:a@" Policy.None)
+      (call check-url "mailto:.a@b" Policy.None)
+      (call check-url "mailto:a..b@c" Policy.None)
+      (call check-url "mailto:a.@b" Policy.None)
+      (call check-url "mailto:a@b:c" Policy.None)
+      (call check-url "mailto:a@b:80" Policy.None)
+      (call check-url "mailto:a+b" Policy.None)
+      (call check-url "mailto:a@b@c" Policy.None)
+      (call check-url "abc#d#e" Policy.None)
+      (call check-url "/a%" Policy.None)
+      (call check-url "/a%8" Policy.None)
+      (call check-url "/a%xy" Policy.None)
+      (call check-url "/a%0a" Policy.None)
+      (call check-url "/%00" Policy.None)
+      (call check-url "/%1F" Policy.None)
+      (call check-url "/%5c" Policy.None)
+      (call check-url "/%7F" Policy.None)
+      (call check-url "/a\"" Policy.None)
+      (call check-url "/<" Policy.None)
+      (call check-url "/`" Policy.None)
+      (call check-url "/|" Policy.None)
+      (call check-url "/[x]" Policy.None)
+      (return unit)))
+
+  (fn invalid (params (tag (slice u8)) (attrs (slice HtmlAttr)) (status HtmlStatus))
+    unit
+    (uses (read tag attrs status))
+    (bounds (stack 1600) (heap 0) (steps 46628724))
+
+    (body
+      (var w HtmlWriter)
+      (var dst (array u8 32))
+      (for mode 0 2
+        (body
+          (call html-init (ref w) (== mode 1))
+          (call expect (html-text (ref w) dst "!") HtmlStatus.Ok 1 1)
+          (call trial (ref w) dst 1 Event.Open tag attrs status 0)))
+
+      (return unit)))
+
+  (fn bad-key (params (tag (slice u8)) (key (slice u8)) (status HtmlStatus)) unit
+    (uses (read tag key status))
+    (bounds (stack 1720) (heap 0) (steps 46628743))
+
+    (body
+      (var a (array HtmlAttr 1))
+      (put a 0 (HtmlAttr key "x"))
+      (call invalid tag a status)
+      (return unit)))
+
+  (fn attributes (params) unit
+    (bounds (stack 3728) (heap 0) (steps 2508607974))
+
+    (body
+      (var w HtmlWriter)
+      (var dst (array u8 256))
+      (var a (array HtmlAttr 9))
+      (call html-init (ref w) false)
+      (assert (not (html-void "h1")))
+      (assert (not (html-void "HR")))
+      (assert (not (html-void "imgx")))
+      (assert (html-void "meta"))
+      (put a 0 (HtmlAttr "name" "description"))
+      (put a 1 (HtmlAttr "content" "<X>"))
+      (call trial (ref w) dst 256 Event.Open "meta" (window a 0 2) HtmlStatus.Ok 45)
+      (assert (html-void "link"))
+      (put a 0 (HtmlAttr "rel" "canonical"))
+      (put a 1 (HtmlAttr "href" "/"))
+      (call trial (ref w) dst 256 Event.Open "link" (window a 0 2) HtmlStatus.Ok 76)
+      (assert (html-void "img"))
+      (put a 0 (HtmlAttr "src" "./name"))
+      (put a 1 (HtmlAttr "alt" ""))
+      (call trial (ref w) dst 256 Event.Open "img" (window a 0 2) HtmlStatus.Ok 101)
+      (assert (html-void "input"))
+      (put a 0 (HtmlAttr "type" "text"))
+      (put a 1 (HtmlAttr "value" "1"))
+      (put a 2 (HtmlAttr "placeholder" "Hey"))
+      (put a 3 (HtmlAttr "class" "a"))
+      (put a 4 (HtmlAttr "title" "b"))
+      (call trial (ref w) dst 256 Event.Open "input" (window a 0 5) HtmlStatus.Ok 168)
+      (assert (html-void "hr"))
+      (call trial (ref w) dst 256 Event.Open "hr" (window a 0 0) HtmlStatus.Ok 172)
+      (assert (html-void "br"))
+      (call trial (ref w) dst 256 Event.Open "br" (window a 0 0) HtmlStatus.Ok 176)
+      (call bytes dst w.used
+        "<meta name=\"description\" content=\"&lt;X&gt;\"><link rel=\"canonical\" href=\"/\"><img src=\"./name\" alt=\"\"><input type=\"text\" value=\"1\" placeholder=\"Hey\" class=\"a\" title=\"b\"><hr><br>")
+      (call expect (html-finish (ref w)) HtmlStatus.Ok 176 176)
+      (call invalid "" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "DIV" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "Div" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "a " (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "on" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "svg" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "script" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "style" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "a/b" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "div id=" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "div>" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "1" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "h2" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "abcdefghijklmnop" (window a 0 0) HtmlStatus.BadTag)
+      (call invalid "abcdefghijklmnopq" (window a 0 0) HtmlStatus.Limit)
+      (call bad-key "div" "" HtmlStatus.BadAttr)
+      (call bad-key "div" "Title" HtmlStatus.BadAttr)
+      (call bad-key "div" "href" HtmlStatus.BadAttr)
+      (call bad-key "div" "onclick" HtmlStatus.BadAttr)
+      (call bad-key "div" "onload" HtmlStatus.BadAttr)
+      (call bad-key "div" "style" HtmlStatus.BadAttr)
+      (call bad-key "div" "id" HtmlStatus.BadAttr)
+      (call bad-key "div" "name" HtmlStatus.BadAttr)
+      (call bad-key "div" "data-x" HtmlStatus.BadAttr)
+      (call bad-key "div" "srcset" HtmlStatus.BadAttr)
+      (call bad-key "div" "srcdoc" HtmlStatus.BadAttr)
+      (call bad-key "div" "title " HtmlStatus.BadAttr)
+      (call bad-key "div" "a\"=" HtmlStatus.BadAttr)
+      (call bad-key "div" "class\n" HtmlStatus.BadAttr)
+      (call bad-key "div" "abcdefghijklmnop" HtmlStatus.BadAttr)
+      (call bad-key "div" "abcdefghijklmnopq" HtmlStatus.Limit)
+      (call bad-key "a" "src" HtmlStatus.BadAttr)
+      (call bad-key "img" "href" HtmlStatus.BadAttr)
+      (call bad-key "input" "action" HtmlStatus.BadAttr)
+      (call bad-key "input" "formaction" HtmlStatus.BadAttr)
+      (call bad-key "input" "type" HtmlStatus.BadAttr)
+      (call bad-key "meta" "http-equiv" HtmlStatus.BadAttr)
+      (call bad-key "meta" "class" HtmlStatus.BadAttr)
+      (call bad-key "link" "title" HtmlStatus.BadAttr)
+      (call invalid "a" (window a 0 0) HtmlStatus.BadAttr)
+      (call invalid "img" (window a 0 0) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "alt" ""))
+      (call invalid "img" (window a 0 1) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "src" "/"))
+      (call invalid "img" (window a 0 1) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "name" "description"))
+      (call invalid "meta" (window a 0 1) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "name" "refresh"))
+      (put a 1 (HtmlAttr "content" "1"))
+      (call invalid "meta" (window a 0 2) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "rel" "canonical"))
+      (call invalid "link" (window a 0 1) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "rel" "stylesheet"))
+      (put a 1 (HtmlAttr "href" "/"))
+      (call invalid "link" (window a 0 2) HtmlStatus.BadAttr)
+      (put a 0 (HtmlAttr "href" "x"))
+      (put a 1 (HtmlAttr "href" "javascript:bad"))
+      (call invalid "a" (window a 0 2) HtmlStatus.Duplicate)
+      (call invalid "a" (window a 0 8) HtmlStatus.Duplicate)
+      (call invalid "a" a HtmlStatus.Limit)
+      (put a 0 (HtmlAttr "title" "safe"))
+      (call invalid "a" (window a 0 2) HtmlStatus.BadUrl)
+      (return unit)))
+
+  (fn nesting (params) unit
+    (bounds (stack 3256) (heap 0) (steps 4110651793))
+
+    (body
+      (var w HtmlWriter)
+      (var dst (array u8 256))
+      (var a (array HtmlAttr 1))
+      (put a 0 (HtmlAttr "href" "/"))
+      (for mode 0 2
+        (body
+          (call html-init (ref w) (== mode 1))
+          (call expect (html-finish (ref w)) HtmlStatus.Ok 0 0)
+          (call trial (ref w) dst 256 Event.Close "br" a HtmlStatus.Mismatch 0)
+          (call trial (ref w) dst 256 Event.Close "div" a HtmlStatus.Mismatch 0)
+          (call trial (ref w) dst 256 Event.Close "div>" a HtmlStatus.BadTag 0)
+          (call trial
+            (ref w) dst 256 Event.Close "abcdefghijklmnopq" a HtmlStatus.Limit 0)
+          (call trial (ref w) dst 256 Event.Open "p" (window a 0 0) HtmlStatus.Ok 3)
+          (call trial
+            (ref w) dst 256 Event.Open "strong"
+            (window a 0 0) HtmlStatus.Ok 11)
+          (call expect (html-finish (ref w)) HtmlStatus.Unclosed 11 0)
+          (call trial (ref w) dst 256 Event.Close "p" a HtmlStatus.Mismatch 0)
+          (call trial (ref w) dst 256 Event.Close "hr" a HtmlStatus.Mismatch 0)
+          (call trial
+            (ref w) dst 256 Event.Open "p"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial
+            (ref w) dst 256 Event.Open "div"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial
+            (ref w) dst 256 Event.Open "h1"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial
+            (ref w) dst 256 Event.Open "hr"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial
+            (ref w) dst 256 Event.Open "meta"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial
+            (ref w) dst 256 Event.Open "link"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial (ref w) dst 256 Event.Open "a" a HtmlStatus.Ok 23)
+          (call trial (ref w) dst 256 Event.Open "em" (window a 0 0) HtmlStatus.Ok 27)
+          (call trial (ref w) dst 256 Event.Open "a" a HtmlStatus.Context 0)
+          (call trial
+            (ref w) dst 256 Event.Open "input"
+            (window a 0 0) HtmlStatus.Context 0)
+          (call trial (ref w) dst 256 Event.Close "em" a HtmlStatus.Ok 32)
+          (call trial (ref w) dst 256 Event.Close "a" a HtmlStatus.Ok 36)
+          (call trial (ref w) dst 256 Event.Close "strong" a HtmlStatus.Ok 45)
+          (call trial (ref w) dst 256 Event.Close "p" a HtmlStatus.Ok 49)
+          (call expect (html-finish (ref w)) HtmlStatus.Ok 49 49)
+          (call html-reset-buffer (ref w))
+          (for i 0 32
+            (body
+              (call trial
+                (ref w) dst 256 Event.Open "div"
+                (window a 0 0) HtmlStatus.Ok
+                (* 5 (+ i 1)))
+              (assert (== w.depth (+ i 1)))
+              (assert (== (at w.tags i) 1))))
+
+          (call trial
+            (ref w) dst 256 Event.Open "span"
+            (window a 0 0) HtmlStatus.Depth 0)
+          (call trial (ref w) dst 256 Event.Open "br" (window a 0 0) HtmlStatus.Ok 164)
+          (call expect (html-finish (ref w)) HtmlStatus.Unclosed 164 0)
+          (call html-reset-buffer (ref w))
+          (assert (and (== w.used 0) (== w.depth 32)))
+          (assert (== w.measure (== mode 1)))
+          (for i 0 32
+            (body
+              (call trial
+                (ref w) dst 256 Event.Close "div" a HtmlStatus.Ok
+                (* 6 (+ i 1)))))
+
+          (call expect (html-finish (ref w)) HtmlStatus.Ok 192 192)))
+
+      (call html-init (ref w) true)
+      (set! w.used 0xfffffffffffffffa)
+      (call trial
+        (ref w) dst 0 Event.Open "div"
+        (window a 0 0) HtmlStatus.Ok 0xffffffffffffffff)
+      (call trial (ref w) dst 0 Event.Text "" a HtmlStatus.Ok 0xffffffffffffffff)
+      (call trial (ref w) dst 0 Event.Open "p" (window a 0 0) HtmlStatus.Overflow 0)
+      (call trial (ref w) dst 0 Event.Text "&" a HtmlStatus.Overflow 0)
+      (call trial (ref w) dst 0 Event.Close "div" a HtmlStatus.Overflow 0)
+      (call html-reset-buffer (ref w))
+      (call trial (ref w) dst 0 Event.Close "div" a HtmlStatus.Ok 6)
+      (call html-init (ref w) false)
+      (call trial (ref w) dst 256 Event.Open "div" (window a 0 0) HtmlStatus.Ok 5)
+      (call trial (ref w) dst 256 Event.Open "h1" (window a 0 0) HtmlStatus.Ok 9)
+      (call trial (ref w) dst 256 Event.Open "span" (window a 0 0) HtmlStatus.Ok 15)
+      (call trial (ref w) dst 256 Event.Open "input" (window a 0 0) HtmlStatus.Ok 22)
+      (call trial (ref w) dst 256 Event.Close "span" (window a 0 0) HtmlStatus.Ok 29)
+      (call trial (ref w) dst 256 Event.Close "h1" (window a 0 0) HtmlStatus.Ok 34)
+      (call trial (ref w) dst 256 Event.Close "div" (window a 0 0) HtmlStatus.Ok 40)
+      (call bytes dst w.used "<div><h1><span><input></span></h1></div>")
+      (call expect (html-finish (ref w)) HtmlStatus.Ok 40 40)
+      (return unit)))
+
+  (const Scalars
+    (array u8 26)
+    (items 9 10 13 32 126 194 128 223 191 224 160 128 237 159 191 238 128 128 240 144
+      128 128 244 143 191 191))
+
+  (const Malformed
+    (array u8 47)
+    (items 0 1 8 11 12 14 31 127 128 192 175 193 191 194 194 32 224 159 191 237 160 128
+      238 128 240 143 191 191 241 128 128 241 128 32 128 244 144 128 128 245 128 128 128
+      255 60 65 226))
+
+  (fn bad-bytes (params (s (slice u8))) unit
+    (uses (read s))
+    (bounds (stack 1712) (heap 0) (steps 90127629))
+
+    (body
+      (var w HtmlWriter)
+      (var a (array HtmlAttr 1))
+      (var dst (array u8 32))
+      (put a 0 (HtmlAttr "title" s))
+      (for mode 0 2
+        (body
+          (call html-init (ref w) (== mode 1))
+          (call expect (html-text (ref w) dst "ok") HtmlStatus.Ok 2 2)
+          (call trial (ref w) dst 32 Event.Text s a HtmlStatus.BadBytes 0)
+          (call trial (ref w) dst 32 Event.Open "span" a HtmlStatus.BadBytes 0)))
+
+      (return unit)))
+
+  (fn utf8 (params) unit
+    (bounds (stack 2552) (heap 0) (steps 2344912233))
+
+    (body
+      (var w HtmlWriter)
+      (var dst (array u8 32))
+      (var sample (array u8 26))
+      (for i 0 26
+        (body
+          (put sample i (at Scalars i))))
+
+      (call html-init (ref w) false)
+      (call expect (html-text (ref w) dst sample) HtmlStatus.Ok 26 26)
+      (call bytes dst w.used Scalars)
+      (call check-url (window Scalars 5 2) Policy.None)
+      (call bad-bytes (window Malformed 0 1))
+      (call bad-bytes (window Malformed 1 1))
+      (call bad-bytes (window Malformed 2 1))
+      (call bad-bytes (window Malformed 3 1))
+      (call bad-bytes (window Malformed 4 1))
+      (call bad-bytes (window Malformed 5 1))
+      (call bad-bytes (window Malformed 6 1))
+      (call bad-bytes (window Malformed 7 1))
+      (call bad-bytes (window Malformed 8 1))
+      (call bad-bytes (window Malformed 9 2))
+      (call bad-bytes (window Malformed 11 2))
+      (call bad-bytes (window Malformed 13 1))
+      (call bad-bytes (window Malformed 14 2))
+      (call bad-bytes (window Malformed 16 3))
+      (call bad-bytes (window Malformed 19 3))
+      (call bad-bytes (window Malformed 22 2))
+      (call bad-bytes (window Malformed 24 4))
+      (call bad-bytes (window Malformed 28 3))
+      (call bad-bytes (window Malformed 31 4))
+      (call bad-bytes (window Malformed 35 4))
+      (call bad-bytes (window Malformed 39 4))
+      (call bad-bytes (window Malformed 43 1))
+      (call bad-bytes (window Malformed 44 3))
+      (return unit)))
+
+  (fn limits (params) unit
+    (bounds (stack 26584) (heap 0) (steps 147739150))
+
+    (body
+      (var input (array u8 4097))
+      (var dst (array u8 20481))
+      (var a (array HtmlAttr 1))
+      (var w HtmlWriter)
+      (var small (array u8 32))
+      (for i 0 4097
+        (body
+          (put input i 38)))
+
+      (for mode 0 2
+        (body
+          (call html-init (ref w) (== mode 1))
+          (call trial (ref w) small 32 Event.Text input a HtmlStatus.Limit 0)
+          (put a 0 (HtmlAttr "title" (window input 0 1025)))
+          (call trial (ref w) small 32 Event.Open "p" a HtmlStatus.Limit 0)))
+
+      (call html-init (ref w) false)
+      (put dst 20480 255)
+      (call expect
+        (html-text (ref w) dst (window input 0 4096)) HtmlStatus.Ok 20480 20480)
+      (for i 0 4096
+        (body
+          (call bytes (window dst (* i 5) 5) 5 "&amp;")))
+
+      (assert (== (at dst 20480) 255))
+      (call html-reset-buffer (ref w))
+      (for i 0 1024
+        (body
+          (put input i 34)))
+
+      (put a 0 (HtmlAttr "title" (window input 0 1024)))
+      (call trial (ref w) small 32 Event.Open "p" a HtmlStatus.Capacity 6156)
+      (call expect (html-open (ref w) dst "p" a) HtmlStatus.Ok 6156 6156)
+      (call bytes dst 10 "<p title=\"")
+      (for i 0 1024
+        (body
+          (call bytes (window dst (+ 10 (* i 6)) 6) 6 "&quot;")))
+
+      (call bytes (window dst 6154 2) 2 "\">")
+      (return unit)))
+
+  (fn main (params) u64
+    (bounds (stack 26600) (heap 0) (steps 113869760419))
+    (spec
+      (ensures (== result 0)))
+
+    (body
+      (call retry)
+      (call urls)
+      (call attributes)
+      (call nesting)
+      (call utf8)
+      (call limits)
+      (return 0))))
