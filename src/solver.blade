@@ -3,7 +3,7 @@
   (import Mir Vcgen Kernel)
 
   (meta workspace
-    "Clauses [0,1024), decisions [1025,1055), theory classes [2048,2079), predecessor and distance at 3000 and 3100.")
+    "Clauses [0,1024), decisions [1025,1055), theory classes [2048,2079), predecessors, distances and decoded edges at 3000, 3100 and 3200. After end predecessor steps the next end steps cover a whole cycle.")
 
   (meta outcome
     "Zero is UNKNOWN, never success. Every nonzero certificate passes independent kernel replay.")
@@ -25,16 +25,26 @@
 
   (fn scycle (params (code (slice Inst)) (end u64) (facts u64) (s (mut-slice u64))) u64
     (uses (read code) (write s))
-    (bounds (stack 392) (steps 2000000))
+    (bounds (stack 464) (steps 2000000))
     (spec
       (requires (trace-window code end s))
       (ensures (subset_bits result facts)))
 
     (body
+      (let pred (window s 3000 end))
+      (let dist (window s 3100 end))
+      (let edges (window s 3200 end))
       (for i 0 end
         (body
-          (put s (+ 3000 i) 0)
-          (put s (+ 3100 i) (<< 1 45))))
+          (put pred i 0)
+          (put dist i (<< 1 45))
+          (put edges i 0)))
+
+      (for i 1 end
+        (body
+          (let pos (kbit i))
+          (let bits (& facts (| pos (<< pos 30))))
+          (when (!= bits 0) (body (put edges i (kedge code i (!= bits pos)))))))
 
       (var last u64 0)
       (for pass 0 end
@@ -44,41 +54,31 @@
           (set! last 32)
           (for i 1 end
             (body
-              (let pos (kbit i))
-              (let neg (<< pos 30))
-              (when (!= (& facts (| pos neg)) 0)
+              (let edge (at edges i))
+              (when (!= edge 0)
                 (body
-                  (let edge (kedge code i (!= (& facts neg) 0)))
-                  (when (!= edge 0)
+                  (let x (& (>> edge 36) 31))
+                  (let y (>> edge 43))
+                  (let cost (- (+ (at dist y) (& edge 0xfffffffff)) 0x200000000))
+                  (when (< cost (at dist x))
                     (body
-                      (let x (& (>> edge 36) 31))
-                      (let y (>> edge 43))
-                      (let cost
-                        (- (+ (at s (+ 3100 y)) (& edge 0xfffffffff)) 0x200000000))
-                      (when (< cost (at s (+ 3100 x)))
-                        (body
-                          (set! last x)
-                          (put s (+ 3100 x) cost)
-                          (put s (+ 3000 x) i)))))))))
+                      (set! last x)
+                      (put dist x cost)
+                      (put pred x i)))))))
 
           (when (== last 32) (body (return 0)))))
 
-      (var start u64 32)
       (var mask u64 0)
       (for j 0 (* 2 end)
         (decreases (- (* 2 end) j))
         (body
-          (when (== j end) (body (set! start last)))
-          (let i (at s (+ 3000 last)))
+          (let i (at pred last))
           (when (or (== i 0) (>= i end)) (body (return 0)))
           (let pos (kbit i))
-          (let neg (<< pos 30))
-          (let edge (kedge code i (!= (& facts neg) 0)))
-          (when (>= j end) (body (set! mask (| mask (& facts (| pos neg))))))
-          (set! last (>> edge 43))
-          (when (== last start) (body (return mask)))))
+          (when (>= j end) (body (set! mask (| mask pos))))
+          (set! last (>> (at edges i) 43))))
 
-      (return 0)))
+      (return (& facts (| mask (<< mask 30))))))
 
   (fn sequalities (params (code (slice Inst)) (end u64) (facts u64)) u64
     (uses (read code))
@@ -97,42 +97,48 @@
 
       (return (& facts mask))))
 
+  (struct Conflict (layout 16 8)
+    (target u64 0)
+    (clause u64 8))
+
   (fn sconflict
-    (params (code (slice Inst)) (path u64) (end u64) (facts u64) (s (mut-slice u64)))
-    u64
-    (uses (read code) (write s))
-    (bounds (stack 744) (steps 1100000000))
+    (params (code (slice Inst)) (v (ref VC)) (facts u64) (mask u64) (s (mut-slice u64)))
+    Conflict
+    (uses (read code v) (write s))
+    (bounds (stack 688) (steps 1100000000))
     (spec
-      (requires (trace-window code end s))
-      (ensures (or (== result 0) (equality_conflict code facts result))))
+      (requires (trace-window code v.site s))
+      (ensures (or (== result.target 0) (equality_conflict code facts result.target))))
 
     (body
-      (let m (sequalities code end facts))
-      (let opposite (sequalities code end (kflip facts)))
-      (for i 1 end
+      (let m (& mask facts))
+      (let opposite (& mask (kflip facts)))
+      (for i 1 v.site
         (body
-          (let bit (kbit i))
-          (when (!= (& opposite (| bit (<< bit 30))) 0)
+          (let neq (== (field (at code i) op) 14))
+          (let bit (<< (kbit i) (* 30 (u64 neq))))
+          (when (!= (& opposite bit) 0)
             (body
-              (when (!= (kderive code path end 5 i m s) 0) (body (return i)))))))
+              (let c (kderive code v.path v.site 5 i m s))
+              (when (!= c 0) (body (return (Conflict i c))))))))
 
-      (return 0)))
+      (return (Conflict 0 0))))
 
   (fn spick (params (s (slice u64)) (n u64) (facts u64)) u64
     (uses (read s))
-    (bounds (stack 104) (steps 65536))
+    (bounds (stack 96) (steps 65536))
     (spec
       (requires (<= n 1024) (>= (len s) 4096))
       (ensures (or (== result 0) (fresh_literal facts result))))
 
     (body
-      (let fixed (| facts (kflip facts)))
+      (let dead (kflip facts))
       (for j 0 n
         (body
           (let c (at s j))
           (when (== (& facts c) 0)
             (body
-              (let mask (^ c (& c fixed)))
+              (let mask (^ c (& c dead)))
               (when (!= mask 0) (body (return (^ mask (& mask (- mask 1))))))))))
 
       (return 0)))
@@ -166,16 +172,16 @@
       (ensures (< result depth)))
 
     (body
-      (var high u64 0)
-      (var prev u64 0)
-      (for j 1 (+ depth 1)
+      (var seen bool false)
+      (for j 0 depth
         (body
-          (when (!= (& core (at s (+ 1024 j))) 0)
+          (let i (- depth j))
+          (when (!= (& core (at s (+ 1024 i))) 0)
             (body
-              (set! prev high)
-              (set! high j)))))
+              (when seen (body (return i)))
+              (set! seen true)))))
 
-      (return prev)))
+      (return 0)))
 
   (meta seeds
     "Walk SSA backwards from the negated goal and every hypothesis. Only reachable Boolean gates need rows. Row zero names both inputs positively. Retain dependencies even for clauses subsumed by the initial unit.")
@@ -207,7 +213,7 @@
     (body
       (when (or (< (len cert) 4096) (< (len s) 4096)) (body (return 0)))
       (when (not (kcontext code vcs id)) (body (return 0)))
-      (let v (at vcs id))
+      (let v (ref (at vcs id)))
       (let end v.site)
       (let path v.path)
       (when (or (> v.kind 10) (kdirect code vcs id))
@@ -247,6 +253,7 @@
                   (put s n c)
                   (set! n (+ n 1))))))))
 
+      (let mask (sequalities code end (- (<< (u64 1) 60) 1)))
       (var depth u64 0)
       (while (<= n 1024)
         (invariant (<= depth 30) (clause_prefix s n) (certifies_prefix cert s n))
@@ -258,37 +265,38 @@
               (set! decisions (| decisions (at s (+ 1024 j))))))
 
           (let facts (kprop s n decisions))
+          (var clause u64 0)
           (if (== facts (<< 1 60))
             (body
               (let core (sanalyze s n decisions depth))
-              (call semit cert n 6 (kflip core) 0)
+              (set! clause (kflip core))
+              (call semit cert n 6 clause 0)
               (when (== core 0)
                 (body
                   (let size (u32 (* n 4)))
                   (when (verify code vcs id cert size s) (body (return size)))
                   (return 0)))
-              (put s n (kflip core))
-              (set! n (+ n 1))
               (set! depth (sjump s core depth)))
             (body
               (let cycle (scycle code end facts s))
               (if (!= cycle 0)
                 (body
                   (call semit cert n 4 cycle 0)
-                  (put s n (kflip cycle))
-                  (set! n (+ n 1)))
+                  (set! clause (kflip cycle)))
                 (body
-                  (let target (sconflict code path end facts s))
-                  (if (!= target 0)
+                  (let eq (sconflict code v facts mask s))
+                  (set! clause eq.clause)
+                  (when (!= clause 0)
                     (body
-                      (let m (sequalities code end facts))
-                      (call semit cert n 5 target m)
-                      (put s n (kderive code path end 5 target m s))
-                      (set! n (+ n 1)))
-                    (body
-                      (let choice (spick s n facts))
-                      (when (or (== choice 0) (>= depth 30)) (body (return 0)))
-                      (set! depth (+ depth 1))
-                      (put s (+ 1024 depth) choice)))))))))
+                      (call semit cert n 5 eq.target (& mask facts))))))))
+          (if (!= clause 0)
+            (body
+              (put s n clause)
+              (set! n (+ n 1)))
+            (body
+              (let choice (spick s n facts))
+              (when (or (== choice 0) (>= depth 30)) (body (return 0)))
+              (set! depth (+ depth 1))
+              (put s (+ 1024 depth) choice)))))
 
       (return 0))))
