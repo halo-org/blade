@@ -93,8 +93,7 @@
         (body
           (set! o.error true)
           (return unit)))
-      (call patch o pc (- (+ 4294967296 target) (+ pc 4)) 4)
-      (return unit)))
+      (return (patch o pc (- (+ 4294967296 target) (+ pc 4)) 4))))
 
   (fn simd (params (o (ref Buffer)) (avx bool) (opcode u64) (dst u64) (a u64) (b u64))
     bool
@@ -139,8 +138,7 @@
     (body
       (call byte o (+ 72 (+ (* (>> src 3) 4) (>> dst 3))))
       (call byte o opcode)
-      (call byte o (+ 192 (+ (* (& src 7) 8) (& dst 7))))
-      (return unit)))
+      (return (byte o (+ 192 (+ (* (& src 7) 8) (& dst 7)))))))
 
   (fn step-reg (params (o (ref Buffer)) (r u64) (wide bool) (sub bool) (n u64)) unit
     (uses (write o))
@@ -156,12 +154,10 @@
       (when (== n 1)
         (body
           (call byte o 255)
-          (call byte o (+ rm (* (u64 sub) 8)))
-          (return unit)))
+          (return (byte o (+ rm (* (u64 sub) 8))))))
       (call byte o 131)
       (call byte o (+ rm (* (u64 sub) 40)))
-      (call byte o n)
-      (return unit)))
+      (return (byte o n))))
 
   (fn preserve (params (o (ref Buffer)) (mask u64) (restore bool)) unit
     (uses (write o))
@@ -191,8 +187,7 @@
       (ensures (or o.error (copy-reg dst src))))
 
     (body
-      (call reg-op o 137 dst src)
-      (return unit)))
+      (return (reg-op o 137 dst src))))
 
   (fn stack-op (params (o (ref Buffer)) (load bool) (r u64) (id u64) (offset u64)) unit
     (uses (write o))
@@ -205,8 +200,7 @@
       (call byte o (+ 72 (* 4 (>> r 3))))
       (call byte o (+ 0x89 (* 2 (u64 load))))
       (call byte o (+ 133 (* 8 (& r 7))))
-      (call le o (- (+ 4294967296 offset) (* 16 id)) 4)
-      (return unit)))
+      (return (le o (- (+ 4294967296 offset) (* 16 id)) 4))))
 
   (fn read-id (params (o (ref Buffer)) (p (ref Proc)) (id u64) (reg u64)) unit
     (uses (read p) (write o))
@@ -272,26 +266,21 @@
       (ensures (or o.error (trap-unless cc))))
 
     (body
-      (call byte o cc)
-      (call le o 0x0b0f02 3)
-      (return unit)))
+      (return (le o (+ 0x0b0f0200 cc) 4))))
 
   (meta alu
-    "MIR operation to r/m,reg opcode. Bits 3..5 double as the ModR/M extension of the group 1 immediate form. Zero means no group 1 encoding.")
+    "Group 1 extensions, three bits per MIR op, low bits first. Sub=5, And=4, Or=1, Xor=6, comparisons=7. Zero is absent except Add. Bits 3..5 encode the extension in the r/m,reg opcode.")
 
   (fn alu-op (params (op u64)) u64
-    (bounds (stack 24) (steps 128))
+    (bounds (stack 40) (steps 128))
     (spec
       (ensures (== result (group-one-opcode-or-zero op))))
 
     (body
-      (when (== op 3) (body (return 0x01)))
-      (when (== op 4) (body (return 0x29)))
-      (when (== op 10) (body (return 0x21)))
-      (when (== op 11) (body (return 0x09)))
-      (when (== op 12) (body (return 0x31)))
-      (when (and (>= op 13) (<= op 18)) (body (return 0x39)))
-      (return 0)))
+      (when (> op 18) (body (return 0)))
+      (let ext (& (>> 0x1ffffe300005000 (* 3 op)) 7))
+      (when (and (== ext 0) (!= op 3)) (body (return 0)))
+      (return (+ 1 (* 8 ext)))))
 
   (meta conditions
     "MIR Eq Ne Lt Le Gt Ge in low-nibble-first order. The unsigned sequence is 4 5 2 6 7 3. Signed comparisons use 4 5 C E F D.")
@@ -378,15 +367,13 @@
 
   (fn memory (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
     (uses (read p) (write o))
-    (bounds (stack 264) (steps 8192))
+    (bounds (stack 248) (steps 8192))
     (spec
       (requires (simulation-plan p) (< i p.end))
       (ensures (or o.error (slice-access p i))))
 
     (body
       (let s (ref (at p.plan i)))
-      (let code p.code)
-      (var ty u64 (field (at code i) ty))
       (call read-id o p s.a 0)
       (call read-id o p s.b 1)
       (when (not p.release)
@@ -394,30 +381,21 @@
           (call le o 0x8d3b48 3)
           (call le o (- 4294967304 (* 16 s.a)) 4)
           (call guard o 114)))
-      (let store (== s.op 21))
-      (when store
+      (if (== s.op 21)
         (body
-          (set! ty (field (at code s.aux) ty))
-          (call read-id o p s.aux 2)))
-      (when (or (< ty 2) (> ty 5))
+          (let ty (field (at p.code s.aux) ty))
+          (call read-id o p s.aux 2)
+          (when (== ty 2) (body (return (le o 0x081488 3))))
+          (when (== ty 3) (body (return (le o 0x48148966 4))))
+          (when (== ty 4) (body (return (le o 0x881489 3))))
+          (when (== ty 5) (body (return (le o 0xc8148948 4)))))
         (body
-          (set! o.error true)
-          (return unit)))
-      (when (== ty 5) (body (call byte o 0x48)))
-      (if store
-        (body
-          (when (== ty 3) (body (call byte o 0x66)))
-          (call byte o (+ 0x88 (u64 (!= ty 2))))
-          (call byte o 0x14))
-        (body
-          (if (< ty 4)
-            (body
-              (call le o 0x0f48 2)
-              (call byte o (+ 0xb6 (- ty 2))))
-            (body
-              (call byte o 0x8b)))
-          (call byte o 4)))
-      (call byte o (+ 8 (<< (- ty 2) 6)))
+          (let ty (field (at p.code i) ty))
+          (when (== ty 2) (body (return (le o 0x0804b60f48 5))))
+          (when (== ty 3) (body (return (le o 0x4804b70f48 5))))
+          (when (== ty 4) (body (return (le o 0x88048b 3))))
+          (when (== ty 5) (body (return (le o 0xc8048b48 4))))))
+      (set! o.error true)
       (return unit)))
 
   (meta argument-registers
