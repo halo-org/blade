@@ -78,6 +78,7 @@ core() {
     done
     check cli_errors 'CLI exit contracts' cli_exit_controls
     check effects 'effect specialization' 'effects_checks effects_controls'
+    check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
 }
