@@ -1,0 +1,320 @@
+# Blade source language
+
+Use [S1](../grammar/blade.ebnf) for the complete syntax. [Core](../grammar/blade_core.ebnf)
+excludes vector types. Each [compiler pipeline](architecture.md) accepts a
+different subset. This guide uses the native x86-64 compiler, Direct.
+
+## A complete program
+
+After [building the compiler](../README.md#build-and-run), save this as
+`build/demo.blade`:
+
+```blade
+(module Demo
+  (export main)
+  (import)
+
+  (fn main (params) u64
+    (bounds (stack 64) (steps 64))
+    (spec
+      (ensures (== result 9)))
+
+    (body
+      (return 9))))
+```
+
+```sh
+./check.sh --built build build/demo.blade
+build/blade_rel audit --strict build/demo.blade
+build/blade_rel build --nonfunc build/demo.blade -o build/demo
+status=0
+build/demo || status=$?
+printf '%s\n' "$status"
+```
+
+The program returns 9 as its exit status. The source audit proves
+`(== result 9)`. It leaves the bounds marked `[unproved]` because the
+[resource checks](architecture.md#resource-checks) run during the build.
+
+## Modules and functions
+
+Write one module per file. List exported names, then imported **modules**,
+even when either list is empty. Put any `axiom` declarations immediately
+after `import`. Even a `meta` declaration ends the axiom section. Axioms
+are assumptions. The [trust report](architecture.md#source-audit) includes
+assumptions from imported modules.
+
+Pass the files for all imports, including [standard library](../src/std/)
+modules, to `build`. A native executable needs one exported `main` with no
+parameters and a `u64` result. Libraries need no entry point for `audit`.
+
+Write operators first: `(+ x 1)`, not `x + 1`. Source is ASCII. Integers
+use decimal without leading zeros or hexadecimal with `0x`. Byte strings
+support `\n`, `\"` and `\\`. Use `(meta purpose "...")` for a module note.
+There is no comment syntax. `build/blade_rel fmt FILE` prints canonical
+source without changing the file.
+
+Function clauses follow a fixed order. For example, this
+[checked helper](../test/multimodule/checked.blade) reads one byte:
+
+```blade
+(fn fetch (params (s (slice u8)) (i u64)) u64
+  (uses (read s))
+  (bounds (stack 64) (heap 0) (steps 64))
+  (spec
+    (requires (< i (len s)))
+    (ensures (<= result 0xffffffffffffffff)))
+
+  (body
+    (return (at s i))))
+```
+
+1. Give the name, optional [generic parameters](#generics), typed parameters
+   and result type. Use `unit` for no value.
+2. Optional metadata comes next. `(meta ct true)` requests the native
+   [constant-time policy](architecture.md#native-image-audit).
+3. `uses` declares capabilities such as `(read s)`, `(write out)`, `linux`
+   or `(trust name)`. Omission declares none.
+4. `bounds` requires `stack` and `steps`. The heap budget defaults to zero.
+5. `spec` gives the caller's obligations (`requires`, default true) and
+   the function's promises (`ensures`, required in a spec). Use `result`
+   for the returned value and `(old x)` for the input state. Source audits
+   require a spec on every exported function.
+6. Optional `proof` steps precede the `body`. A proof hint such as
+   `(by cases)` does not establish a contract by itself.
+
+## Values and control flow
+
+| Form | Meaning |
+| --- | --- |
+| `(let n (len s))` | Bind an expression and infer its type. |
+| `(var i u64 0)` | Declare a typed local with an initial value. |
+| `(set! i (+ i 1))` | Assign to a local or another writable place. |
+| `(var buf (array u8 64))` | Allocate a fixed array. |
+| `(put buf i (u8 x))` | Write an element with an explicit integer conversion. |
+| `(window buf start n)` | Borrow `n` elements starting at `start`, not ending at `n`. |
+| `(ref cursor)` | Take a reference to a place. |
+| `(call f x)` | Invoke a function as a statement. Use `(f x)` for its value. |
+
+A `(slice T)` is read-only. A `(mut-slice T)` can supply a read-only
+parameter, not the reverse. Slices copy an address and length, not the
+elements. Keep the storage alive throughout every use, including uses via
+a returned slice. Indexing starts at zero. A failed native index guard
+exits with status 255.
+
+Use `(when test (body ...))` for a guard and `(if test (body ...) (body ...))`
+for two branches. `(select test a b)` chooses a value. For more branches,
+`cond` takes the first true `on` arm and requires a final fallback body:
+
+```blade
+(cond
+  (on (< x 8) (body (return x)))
+  (body
+    (return 7)))
+```
+
+`for` takes a start and an **exclusive** limit. Direct evaluates both
+once. `while` retests its condition. Either loop can put an `invariant` and
+a `decreases` expression before the body. For example, this
+[counting loop](../test/blade/audit_proved.blade) includes the exit value
+in the invariant:
+
+```blade
+(while (< i n)
+  (invariant (<= i n))
+  (decreases (- n i))
+  (body
+    (set! i (+ i 1))))
+```
+
+## Records and enums
+
+A struct gives its size, alignment and field offsets in bytes. Construct
+values in field order. Read or assign `c.pos` or `(field c pos)`. An
+optional `inv` follows the layout and refers to the object as `self`. Use
+`build --invariants` to check [preservation](architecture.md#struct-invariants).
+
+```blade
+(struct Cursor (layout 16 8)
+  (inv (<= self.pos self.end))
+  (pos u64 0)
+  (end u64 8))
+
+(enum Choice u8
+  (Skip 3)
+  (Take 251 u64))
+```
+
+Construct `(Skip)` or `(Take x)`. `(is choice Take)` tests the tag.
+`(payload choice Take)` extracts the value or exits with status 255 if
+the tag differs. A variant without a payload has no value to extract.
+Use `match` to evaluate the input once and cover each variant exactly once:
+
+```blade
+(match choice
+  (case Take value (body (return value)))
+  (case Skip (body (return 0))))
+```
+
+The payload binding belongs to its case. An invalid tag traps. Direct
+lowers `cond` and `match` to branches before resource checks. See the
+[branch tests](../test/blade/decisions.blade) and [RPC](../examples/sans_io/rpc.blade).
+
+- For tag-only enums, use `Phase.Hot` or `(tag Phase Hot)` as a value, not
+  an assignment target. A dot in an ordinary declared name need not mean
+  a field or tag.
+- Importing an exported payload enum brings its constructors into scope.
+  Choose distinct names. Payloads can be booleans, integers, `f32`, structs,
+  fixed arrays or slices. Constructors copy arrays and structs inline.
+- Direct and boot put a `u8`, `u16` or `u32` tag at offset zero. A payload
+  starts at the largest alignment of the tag and payloads. Add the largest
+  payload size and round up to that alignment for the stride. `Choice` uses
+  16 bytes with its payload at offset 8. Tag-only enums need no extra area.
+
+## Generics
+
+Direct specializes named instances before checking functions. Templates
+have no runtime representation. Boot and the other backends do not
+implement this feature. Use `audit --status` to inspect generated layouts
+and distinguish concrete contracts from unverified templates.
+
+### Data types
+
+```blade
+(struct Pair (generic L R)
+  (left L)
+  (right R))
+
+(enum Option (generic T) u8
+  (None 0)
+  (Some 1 T))
+
+(instance Frame Pair u16 u64)
+
+(instance Event Option Frame)
+```
+
+Use `(Event.Some (Frame 7 42))`. Qualify variants with the instance name
+in `case`, `is` and `payload` too. Each instance names a distinct type, even
+with identical arguments. Supply scalars or named records, not operations.
+An enum template needs at least one variant with a payload.
+
+Omit layout and offsets in generic structs. Direct aligns fields in order
+and rounds the size up to the largest field alignment. Arrays inherit element
+alignment and slices align to eight bytes. `Frame` has offsets 0 and 8,
+size 16 and alignment 8. Forward references work, but inline cycles and
+records over 65,536 bytes fail. Instances retain `inv` clauses. See the
+[templates](../test/blade/generic_types.blade) and [client](../test/blade/generic_types_run.blade).
+
+### Functions
+
+```blade
+(fn earlier (generic T (needs lt (params (x T) (y T)) bool))
+  (params (a T) (b T)) bool
+  (bounds (stack 256) (steps 128))
+
+  (body
+    (return (lt a b))))
+
+(fn less32 (params (a u32) (b u32)) bool
+  (bounds (stack 32) (steps 16))
+
+  (body
+    (return (< a b))))
+
+(instance earlier32 earlier u32 less32)
+```
+
+Call `earlier32`, not `earlier`. Supply type names first, then operations in
+`needs` order. Type arguments are unsigned integers or records of primitive
+scalars and fixed arrays of primitive scalars. Operations take these values
+or booleans by value and may also return `unit`. Signatures must match
+exactly. Operations and their callees must be read-only. A `ct` instance
+requires `ct` operations. None of this proves that `lt` defines an ordering.
+
+Free names resolve in the template's module and arguments in the consuming
+module. A private helper can use a subset of the template's parameters by
+name and kind. Self-calls target the same instance. Cycles through other
+instances or operation arguments fail. The [collection example](../test/blade/generics_fn.blade)
+uses this pattern for sorting and searching.
+
+## Conditional compilation
+
+An S1 manifest replaces the file list. Each row selects whole modules
+before Direct resolves names, trust and proofs. For example, the
+[platform manifest](../test/conditional/platforms.blade) selects different
+providers of `Sys.send` while [Io](../test/conditional/io.blade) always
+imports `Sys`.
+
+```sh
+m=test/conditional/platforms.blade
+build/blade_rel check --manifest "$m" --all-targets
+build/blade_rel audit --status --manifest "$m" --target wasm32
+build/blade_rel build --manifest "$m" --row native -o build/portable
+build/portable
+```
+
+The native program prints `portable`. A minimal manifest with two choices
+for one module looks like this:
+
+```blade
+(module Choices
+  (export)
+  (import)
+
+  (meta rows
+    (row local x86_64-linux dev)
+    (row fast x86_64-linux release (cpu avx2) (flag simd)))
+
+  (meta source Scan "wide.blade" (and (cpu avx2) (flag simd)))
+
+  (meta source Scan "base.blade" (not (and (cpu avx2) (flag simd)))))
+```
+
+### Schema
+
+Use empty exports and imports, one `meta rows` and at least one `meta source`.
+There is no default row or automatic combination of options.
+
+- `(row NAME TARGET MODE FEATURE...)` has a unique name, mode `dev`,
+  `release` or `trace`, and zero or more distinct `(cpu NAME)` or
+  `(flag NAME)` features. CPUs describe the deployment, not the build host.
+- Targets and CPUs are `x86_64-linux` (`sse2`, `avx2`, `bmi2`),
+  `arm64-linux` (`neon`) and `wasm32` (`simd128`).
+- `(meta source MODULE "path" PREDICATE)` names a module other than the
+  manifest. Paths are unique literals relative to the manifest directory.
+  Use `dir/file.blade`, not `./dir/file.blade`. No escapes, glob expansion
+  or nested manifests. Path comparisons are lexical, not inode checks.
+- Predicates are `true`, `(target T)`, `(mode M)`, `(cpu F)`, `(flag F)`,
+  unary `not` and binary `and` or `or`. Both operands must be valid. An
+  absent feature is false. At least one row must declare each named flag.
+- [Manifest](../src/manifest.blade) accepts fewer than 64 KiB, up to 16,384
+  nodes, 8 rows, 64 sources and 32 predicate levels. Resolved paths must
+  be shorter than 4,096 bytes. Direct's limits apply separately to each row.
+
+### Selection
+
+Put build or audit options before `--manifest FILE` and choose one selector:
+
+| Selector | Effect |
+| --- | --- |
+| `--row NAME` | Select one declared row. |
+| `--target TARGET` | Select the only row with that target. Ambiguity fails. |
+| `--all-targets` or `--all-rows` | Inspect every row with `check` or `audit` only. |
+
+Direct opens matching files in manifest order. Each must declare the named
+module. Multiple matches for one name, missing providers for imports,
+duplicate imports and import cycles fail. Inactive files stay unopened.
+
+Unlike a plain syntax check, manifest inspection runs Direct's body checks
+in scratch space. It permits libraries, publishes no image and uses a fresh
+context per row. All-row inspection rejects uncovered sources and compares
+ordered public headers, including constants, CT policy and contracts but
+not concrete budgets, bodies or proof steps. Equal headers do not establish
+equivalent behavior.
+
+Manifest builds require `x86_64-linux`. `build` requires a Release row and
+`--mode=...` must match the selected mode. ARM64 and Wasm rows support
+inspection only. Wasm rows reject Linux primitives. Use the separate
+[cross-target commands](architecture.md#cross-target-writers) to test
+backend support.
