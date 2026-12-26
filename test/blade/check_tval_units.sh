@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise the public audit API on two small compiler outputs. Invalid inputs
+# Exercise audit-native and literal rewrites in both modes. Invalid inputs
 # exist only as in-memory test data and are never written or executed.
 . "${0%/*}/unit_common.sh"
 cat >"$d/fixture" <<'BLADE'
@@ -19,14 +19,15 @@ cat >"$d/fixture" <<'BLADE'
     (body
       (return (leaf)))))
 BLADE
+expose tval 'rewrite-ok'
 checks=0
 for mode in dev release; do
     "$blade" --mode="$mode" "$d/fixture" -o "$d/image"
     "$blade" --mode="$mode" src/lex.blade src/parse.blade src/check.blade src/mir.blade \
-        src/opt.blade src/x64.blade src/elf64.blade src/tval.blade \
+        src/opt.blade src/x64.blade src/elf64.blade "$d/tval.blade" \
         test/blade/support.blade test/blade/tval_unit_controls.blade -o "$d/units"
-    n=$("$d/units" <"$d/image") || fail "$mode audit-native unit failed: $?"
-    [ "$n" = 13 ] || fail "$mode: expected 13 audit-native checks, got $n"
+    n=$("$d/units" <"$d/image") || fail "$mode TVal unit failed: $?"
+    [ "$n" = 37 ] || fail "$mode: expected 37 TVal checks, got $n"
     checks=$((checks+n))
 done
 printf 'tval_unit_checks=%s\n' "$checks"

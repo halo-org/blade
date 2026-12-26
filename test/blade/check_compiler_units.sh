@@ -69,25 +69,45 @@ for mode in dev release; do
         status "$((n*8+6))" "$d/out" "$@"
         probe=$((probe+1))
     done
-    for expr in '42' '(+ 3 6)' '(<< 21 1)' '(<< 0x8000000000000000 1)' '(<< 1 64)' \
-        'missing' '(/ 3 0)' '(+ 18446744073709551615 1)'; do
-        case $expr in
-            42|'(<< 21 1)') rc=0; result=42 ;;
-            '(+ 3 6)') rc=0; result=9 ;;
-            missing) rc=4 ;;
-            *) rc=6 ;;
-        esac
-        target=$d/program$cli
+    # Columns: certified compile status, program exit status, expression.
+    # A dash skips direct codegen. Signed casts are direct-only, so also
+    # check that the certified path rejects them without emitting files.
+    while read -r rc result expr; do
         printf '(module Demo (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return %s))))\n' "$expr" >"$d/demo"
-        status "$rc" "$bin/blade0" "$mode" "$d/demo" "$target" "$target.btv"
-        if [ "$rc" = 0 ]; then
-            "$d/elf" "$target" "$target.btv"
-            status "$result" "$target"
-        else
-            [ ! -e "$target" ] && [ ! -e "$target.btv" ] || fail 'rejected source produced an artifact'
-        fi
-        cli=$((cli+1))
-    done
+        for compiler in blade0 blade1 blade_rel; do
+            target=$d/program$cli
+            status "$rc" "$bin/$compiler" "$mode" "$d/demo" "$target" "$target.btv"
+            if [ "$rc" = 0 ]; then
+                "$d/elf" "$target" "$target.btv"
+                status "$result" "$target"
+            else
+                [ ! -e "$target" ] && [ ! -e "$target.btv" ] || fail 'rejected source produced an artifact'
+            fi
+            cli=$((cli+1))
+            if [ "$result" != - ]; then
+                "$bin/$compiler" --mode="$mode" "$d/demo" -o "$target.direct"
+                status "$result" "$target.direct"
+                cli=$((cli+1))
+            fi
+        done
+    done <<'CASES'
+0 42 42
+0 9 (+ 3 6)
+0 42 (<< 21 1)
+6 - (<< 0x8000000000000000 1)
+6 - (<< 1 64)
+4 - missing
+6 - (/ 3 0)
+6 - (+ 18446744073709551615 1)
+0 1 (>> 4294967296 32)
+0 1 (>> 9223372036854775808 63)
+0 120 (>> 0x123456789abcdef0 32)
+0 121 (>> (+ 0x123456789abcdef0 4294967296) 32)
+0 127 (>> (- 0x8000000000000000 1) 56)
+0 17 (>> (* 4294967296 17) 32)
+4 2 (u64 (>> (+ (i64 4294967296) (i64 4294967296)) 32))
+4 255 (u64 (>> (- (i64 0) (i64 4294967296)) 63))
+CASES
 done
 printf 'boot_cli_cases=%d boot_backend_runs=%d\n' "$cli" "$probe"
 
