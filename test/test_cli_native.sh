@@ -60,6 +60,10 @@ while IFS= read -r file; do
                     "$blade" audit "$file" src/std/utf8.blade >"$tmp/view" ;;
                 src/std/config.blade)
                     "$blade" audit "$file" src/std/io.blade src/std/utf8.blade >"$tmp/view" ;;
+                examples/html_template/gen_core.blade)
+                    "$blade" audit "$file" src/std/sexpr.blade src/std/html.blade >"$tmp/view" ;;
+                examples/html_template/page.blade)
+                    "$blade" audit "$file" src/std/html.blade >"$tmp/view" ;;
                 examples/sans_io/replay.blade)
                     "$blade" audit "$file" examples/sans_io/rpc.blade >"$tmp/view" ;;
                 *) "$blade" audit "$file" >"$tmp/view" ;;
@@ -80,9 +84,11 @@ batch() {
     sub=$1; shift
     # Pure modules require resolved imports. Keep the library and the
     # replay program together, apart from unrelated entry points.
-    if [ "$sub" = check ]; then "$blade" check src/std/*.blade examples/sans_io/*.blade examples/unikernel/image.blade; fi
+    if [ "$sub" = check ]; then "$blade" check src/std/*.blade examples/sans_io/*.blade examples/unikernel/image.blade \
+        examples/html_template/gen_core.blade examples/html_template/page.blade; fi
     while IFS= read -r file; do
-        case $sub:$file in check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade) continue ;; esac
+        case $sub:$file in check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade|\
+            check:examples/html_template/gen_core.blade|check:examples/html_template/page.blade) continue ;; esac
         set -- "$@" "$file"
         if [ "$#" = 60 ]; then "$blade" "$sub" "$@"; set --; fi
     done <"$tmp/core"
@@ -101,9 +107,11 @@ audit_all() {
                 'src/compiler':src/std/*) ;;
                 'src/compiler':src/*) printf '%s
 ' "$f" >>"$tmp/group" ;;
-                'library':src/std/*|'library':examples/sans_io/*|'library':examples/unikernel/image.blade) printf '%s
+                'library':src/std/*|'library':examples/sans_io/*|'library':examples/unikernel/image.blade|\
+                'library':examples/html_template/gen_core.blade|'library':examples/html_template/page.blade) printf '%s
 ' "$f" >>"$tmp/group" ;;
-                'examples':examples/sans_io/*|'examples':examples/unikernel/image.blade) ;;
+                'examples':examples/sans_io/*|'examples':examples/unikernel/image.blade|\
+                'examples':examples/html_template/gen_core.blade|'examples':examples/html_template/page.blade) ;;
                 'examples':examples/*) printf '%s
 ' "$f" >>"$tmp/group" ;;
                 'bench/*':bench/*) printf '%s

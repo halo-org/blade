@@ -142,6 +142,7 @@ kdf() {
 
 library() {
     check examples 'verified CLI examples' example_checks
+    check html_template 'staged HTML' 'html_template_trials html_template_rejections html_template_budgets'
     check portable 'portable filters' 'portable_checks portable_runs portable_v8_runs'
     printf '    %s\n' "$output"
     check utf8 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls'
