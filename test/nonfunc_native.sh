@@ -4,18 +4,34 @@ case $0 in */*) cd "${0%/*}/.." ;; esac
 bin=${1:-build/bootstrap}
 fixtures=test/blade/nonfunc
 syscalls=test/blade/nonfunc_syscalls.blade
+uring=src/std/io_uring.blade
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/blade-nonfunc.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-reject() {
+# A failure on the left of && does not trigger set -e. Test the status
+# explicitly, including recompiles where an older output must survive.
+expect_failure() {
+    label=$1 expected=$2
+    shift 2
     status=0
-    "$compiler" "--mode=$mode" --nonfunc "${4:-$fixtures/$1.blade}" "$fixtures/lib.blade" \
-        -o "$tmp/rejected" 2>"$tmp/err" || status=$?
+    "$compiler" "$@" 2>"$tmp/err" || status=$?
     IFS= read -r message <"$tmp/err" || message=missing
-    if [ "$status" != "$2" ] || [ -f "$tmp/rejected" ]; then
-        printf '%s: expected %s, got %s: %s\n' "$1" "$2" "$status" "$message" >&2
+    if [ "$status" != "$expected" ]; then
+        printf '%s %s: expected %s, got %s: %s\n' "$mode" "$label" "$expected" "$status" "$message" >&2
         exit 1
     fi
+}
+
+reject_new() {
+    expect_failure "$@" -o "$tmp/rejected"
+    if [ -e "$tmp/rejected" ] || [ -L "$tmp/rejected" ]; then
+        printf '%s %s: rejected build published output\n' "$mode" "$1" >&2
+        exit 1
+    fi
+}
+
+reject() {
+    reject_new "$1" "$2" "--mode=$mode" --nonfunc "${4:-$fixtures/$1.blade}" "$fixtures/lib.blade"
     case $message in
         "$3: "?*) ;;
         *) printf '%s: wrong diagnostic: %s\n' "$1" "$message" >&2; exit 1 ;;
@@ -66,16 +82,20 @@ for mode in dev release; do
     "$compiler" "--mode=$mode" --nonfunc "$fixtures/guarded-for.blade" "$fixtures/lib.blade" -o "$tmp/guarded"
     "$tmp/guarded"
     checks=$((checks+1))
+    # Test the named module outside the glob so a missing file cannot pass.
+    # Reach io_uring_setup, not an earlier loop or a later unmap.
+    reject_new "$uring" 52 --nonfunc "--mode=$mode" "$uring" "$fixtures/entry.blade"
+    if [ "$message" != 'heap budget: syscall2' ] ||
+        ! grep -Fq 'error[E052]:' "$tmp/err" || ! grep -Fq '(syscall2 425 ' "$tmp/err"; then
+        printf '%s %s: expected heap rejection at io_uring_setup\n' "$mode" "$uring" >&2
+        cat "$tmp/err" >&2
+        exit 1
+    fi
+    checks=$((checks+1))
     # Direct checks every declaration, not just functions reachable from main.
     modules=0
     for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade; do
-        if [ "$module" = src/std/io_uring.blade ]; then
-            code=0
-            "$compiler" --nonfunc "--mode=$mode" "$module" "$fixtures/entry.blade"                 -o "$tmp/rejected" 2>"$tmp/err" || code=$?
-            [ "$code" = 52 ] && [ ! -f "$tmp/rejected" ]
-            checks=$((checks+1))
-            continue
-        fi
+        if [ "$module" = "$uring" ]; then continue; fi
         entry=entry
         set -- "$module"
         case $module in
@@ -111,7 +131,7 @@ for mode in dev release; do
     done
     set -- src/arena.blade src/lex.blade src/parse.blade
     for module in src/std/*.blade; do
-        if [ "$module" != src/std/io_uring.blade ]; then
+        if [ "$module" != "$uring" ]; then
             set -- "$@" "$module"
         fi
     done
@@ -123,14 +143,11 @@ for mode in dev release; do
     # Positivity is mandatory even without --nonfunc. Neither gate may
     # truncate a previously published executable on a failed recompile.
     for case in nested heap; do
-        code=0
         if [ "$case" = nested ]; then
-            "$compiler" "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/good" 2>"$tmp/err" || code=$?
-            [ "$code" = 50 ]
+            expect_failure "$case" 50 "--mode=$mode" "$fixtures/$case.blade" -o "$tmp/good"
         else
-            "$compiler" "--mode=$mode" --nonfunc "$fixtures/$case.blade" "$fixtures/lib.blade" \
-                -o "$tmp/good" 2>"$tmp/err" || code=$?
-            [ "$code" = 52 ]
+            expect_failure "$case" 52 "--mode=$mode" --nonfunc "$fixtures/$case.blade" \
+                "$fixtures/lib.blade" -o "$tmp/good"
         fi
         cmp "$tmp/good" "$tmp/plain"
     done
@@ -216,7 +233,7 @@ for mode in dev release; do
         "$compiler" "--mode=$mode" "$@" "$tmp/app.blade" "$tmp/lib.blade" \
             -o "$tmp/replay" 2>"$tmp/cache-log"
         cmp "$tmp/good" "$tmp/replay"
-        IFS= read -r message <"$tmp/cache-log"
+        IFS= read -r message <"$tmp/cache-log" || message=missing
         case $message in
             'cache hit: '*) ;;
             *) printf 'expected cache hit, got %s\n' "$message" >&2; exit 1 ;;
@@ -233,30 +250,20 @@ for mode in dev release; do
         -o "$tmp/replay" 2>"$tmp/cache-log"
     cmp "$tmp/good" "$tmp/replay"
     grep '^cache hit: ' "$tmp/cache-log" >/dev/null
-    code=0
-    "$compiler" --cache --invariants --nonfunc --cache "--mode=$mode" \
-        "$tmp/app.blade" "$tmp/lib.blade" -o "$tmp/rejected" 2>"$tmp/err" || code=$?
-    [ "$code" = 1 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    reject_new 'four flags' 1 --cache --invariants --nonfunc --cache "--mode=$mode" \
+        "$tmp/app.blade" "$tmp/lib.blade"
     checks=$((checks+3))
-    code=0
-    "$compiler" --cache --nonfunc "--mode=$mode" --nonfunc "$tmp/app.blade" "$tmp/lib.blade" \
-        -o "$tmp/rejected" 2>"$tmp/err" || code=$?
-    [ "$code" = 1 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    reject_new 'duplicate flag' 1 --cache --nonfunc "--mode=$mode" --nonfunc \
+        "$tmp/app.blade" "$tmp/lib.blade"
     # A warm proof cache is not permission to bypass the stricter profile.
     "$compiler" fmt "$fixtures/heap.blade" >"$tmp/app.blade"
     "$compiler" "--mode=$mode" --cache "$tmp/app.blade" "$tmp/lib.blade" \
         -o "$tmp/plain" 2>"$tmp/cache-log"
-    code=0
-    "$compiler" "--mode=$mode" --cache --nonfunc "$tmp/app.blade" "$tmp/lib.blade" \
-        -o "$tmp/rejected" 2>"$tmp/err" || code=$?
-    [ "$code" = 52 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    reject_new 'cached heap' 52 "--mode=$mode" --cache --nonfunc "$tmp/app.blade" "$tmp/lib.blade"
     # An ordinary proof record never substitutes for a preservation proof.
     cp "$fixtures/inv-alias.blade" "$tmp/app.blade"
     "$compiler" "--mode=$mode" --cache "$tmp/app.blade" -o "$tmp/plain" 2>"$tmp/cache-log"
-    code=0
-    "$compiler" "--mode=$mode" --cache --invariants "$tmp/app.blade" \
-        -o "$tmp/rejected" 2>"$tmp/err" || code=$?
-    [ "$code" = 6 ] && [ ! -e "$tmp/rejected" ] || exit 1
+    reject_new 'cached invariant' 6 "--mode=$mode" --cache --invariants "$tmp/app.blade"
     grep 'Unproved VC: struct invariant bad:' "$tmp/err" >/dev/null
     checks=$((checks+1))
     # Count rejections, native program exits, byte comparisons, cache hits
