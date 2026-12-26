@@ -59,15 +59,20 @@
   (fn transfer
     (params (dst (mut-slice u8)) (to u64) (src (slice u8)) (from u64) (n u64)) unit
     (uses (read src) (write dst))
-    (bounds (stack 80) (heap 0) (steps 3532))
+    (bounds (stack 56) (heap 0) (steps 2776))
 
     (body
       (assert (<= n 64))
+      (var write-pos u64 to)
+      (var read-pos u64 from)
       (for i 0 n
+        (invariant (<= i n))
         (body
-          (put dst to (at src from))
-          (set! to (advance to 1 (len dst)))
-          (set! from (advance from 1 (len src)))))
+          (put dst write-pos (at src read-pos))
+          (set! write-pos (+ write-pos 1))
+          (set! read-pos (+ read-pos 1))
+          (when (== write-pos (len dst)) (body (set! write-pos 0)))
+          (when (== read-pos (len src)) (body (set! read-pos 0)))))
 
       (return unit)))
 
@@ -184,7 +189,7 @@
     (params (r (ref TraceRing)) (head u64) (used u64) (seq u64) (wire (mut-slice u8)))
     u64
     (uses (read r) (write wire))
-    (bounds (stack 176) (heap 0) (steps 5257))
+    (bounds (stack 176) (heap 0) (steps 4501))
 
     (body
       (when (or (< used 32) (>= seq r.next)) (body (return 0)))
@@ -210,6 +215,17 @@
       (set! r.first first)
       (return unit)))
 
+  (fn consume (params (r (ref TraceRing)) (n u64)) unit
+    (uses (write r))
+    (bounds (stack 104) (heap 0) (steps 80))
+
+    (body
+      (let head (advance r.head n (len r.buf)))
+      (let used (- r.used n))
+      (let first (+ r.first 1))
+      (call commit r head used first)
+      (return unit)))
+
   (fn trace-pop (params (r (ref TraceRing)) (out (ref TraceEvent))) bool
     (uses (write r out))
     (bounds (stack 336) (heap 0) (steps 6665))
@@ -224,11 +240,20 @@
       (let n (front r r.head r.used r.first wire))
       (when (== n 0) (body (return false)))
       (call unpack wire out)
-      (call commit r (advance r.head n (len r.buf)) (- r.used n) (+ r.first 1))
+      (call consume r n)
       (return true)))
 
   (meta eviction
     "Two minimum frames free enough space for the largest frame. Validate all victims into scratch before changing storage or indices. Failed reads and writes leave the ring unchanged.")
+
+  (fn seal-frame (params (wire (mut-slice u8)) (size u64)) unit
+    (uses (write wire))
+    (bounds (stack 144) (heap 0) (steps 1232))
+
+    (body
+      (let checksum (frame-checksum wire size))
+      (call store wire 0 8 checksum)
+      (return unit)))
 
   (fn trace-record
     (params
@@ -255,6 +280,7 @@
       (var used u64 r.used)
       (var first u64 r.first)
       (for i 0 2
+        (invariant (<= i 2))
         (body
           (when (> size (- cap used))
             (body
@@ -273,7 +299,7 @@
       (put wire 30 (len payload))
       (put wire 31 1)
       (call transfer wire 32 payload 0 (len payload))
-      (call store wire 0 8 (frame-checksum wire size))
+      (call seal-frame wire size)
       (call transfer r.buf (advance head used cap) wire 0 size)
       (call commit r head (+ used size) first)
       (let next (+ r.next 1))
