@@ -29,9 +29,25 @@ run() {
     }
     count=0
     for key in $keys; do
-        value=
+        # The RFC suites report the same vectors in both tiers. Require
+        # both reports to agree and count the shared vectors only once.
+        case $key in
+            both:*) key=${key#both:} expect=dev ;;
+            *) expect=once ;;
+        esac
+        value= tier=
         for field in $output; do
-            case $field in "$key"=*) value=${field#*=} ;; esac
+            case $field in
+                dev|release) tier=$field ;;
+                "$key"=*)
+                    case $expect:$tier in
+                        dev:dev) first=$field expect=release; continue ;;
+                        release:release) [ "$first" = "$field" ] || break ;;
+                        once:*) ;;
+                        *) value=; break ;;
+                    esac
+                    value=${field#*=} expect=done ;;
+            esac
         done
         case $value in
             ''|*[!0-9]*|0?*) printf 'Bad %s count in %s: %s\n' "$key" "$name" "$output" >&2; exit 1 ;;
@@ -86,7 +102,7 @@ core() {
 ct() {
     check ct_verify 'native CT verification' 'ct_verified_images ct_rejected_images ct_rejected_builds'
     printf '    %s\n' "$output"
-    run 'ChaCha20-Poly1305' 'rfc8439_vectors edge_lengths tamper_bits ct_trace_pairs' \
+    run 'ChaCha20-Poly1305' 'both:rfc8439_vectors both:edge_lengths both:tamper_bits ct_trace_pairs' \
         ./test/blade/check_chacha20.sh --built build
     for field in $output; do
         case $field in
@@ -97,7 +113,7 @@ ct() {
 }
 
 x25519() {
-    run 'X25519' 'rfc7748_vectors x25519_edges x25519_step_controls
+    run 'X25519' 'both:rfc7748_vectors both:x25519_edges x25519_step_controls
         x25519_ct_checks x25519_trace_pairs' \
         ./test/blade/check_x25519.sh --built build
 }
@@ -261,9 +277,10 @@ printf 'ok  %-24s %6d\n' 'dev/release fixed points' "$total"
 # The bootstrapped compilers are read-only from here on. Run fixed groups
 # of independent suites, each using its own scratch files. Wait for every
 # group before cleanup, even when one fails or a signal interrupts wait.
-tmp=$(mktemp -d build/suite.XXXXXXXX)
+tmp=
 trap 'wait; rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
+tmp=$(mktemp -d build/suite.XXXXXXXX)
 jobs=
 for group in $groups; do
     (

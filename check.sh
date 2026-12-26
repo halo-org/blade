@@ -4,9 +4,10 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) root=$(cd "${0%/*}" && pwd) ;; *) root=$PWD ;; esac
-tmp=$(mktemp -d)
+tmp=
 trap 'rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
+tmp=$(mktemp -d)
 external=' '
 core=yes
 build=
@@ -45,7 +46,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 if [ -z "$build" ]; then
-    build=$tmp
+    case $tmp in /*) build=$tmp ;; *) build=$PWD/$tmp ;; esac
     "$root/bootstrap.sh" "$build"
 else
     cmp "$build/blade1" "$build/blade2" >&2
@@ -84,7 +85,7 @@ check_group() {
     fi
     for file do
         "$blade" fmt "$file" >"$tmp/fmt"
-        cmp "$file" "$tmp/fmt" >&2 || { echo "not canonical: $file" >&2; exit 1; }
+        cmp "$file" "$tmp/fmt" >&2 || { rc=$?; echo "not canonical: $file" >&2; exit "$rc"; }
     done
     audit_pair "$@"
     while read -r tag name rest; do
@@ -107,19 +108,17 @@ check_group() {
     cat "$tmp/view" >>"$tmp/all-view"
     audit_pair --status "$@"
     summary=$(grep '^proved_clauses=' "$tmp/view")
-    old_ifs=$IFS
-    IFS='= '
-    set -- $summary
-    IFS=$old_ifs
-    [ "$#" = 8 ]
-    [ "$1" = proved_clauses ]
-    [ "$3" = unproved_clauses ]
-    [ "$5" = unproved_export_clauses ]
-    [ "$7" = unproved_bounds ]
-    proved=$((proved + $2))
-    unproved=$((unproved + $4))
-    unproved_export=$((unproved_export + $6))
-    unproved_bounds=$((unproved_bounds + $8))
+    IFS='= ' read -r key p key u key e key b <<EOF
+$summary
+EOF
+    for n in "$p" "$u" "$e" "$b"; do
+        case $n in ''|*[!0-9]*|0?*) exit 1 ;; esac
+    done
+    [ "$summary" = "proved_clauses=$p unproved_clauses=$u unproved_export_clauses=$e unproved_bounds=$b" ]
+    proved=$((proved + p))
+    unproved=$((unproved + u))
+    unproved_export=$((unproved_export + e))
+    unproved_bounds=$((unproved_bounds + b))
 }
 
 if [ "$count" = 0 ]; then
@@ -129,7 +128,7 @@ if [ "$count" = 0 ]; then
     sizes="Seed bytes: hex0 $(grouped "$hex") + asm0 $(grouped "$asm")"
     sizes="$sizes = $(grouped "$((hex + asm))"). Lisp0: $(grouped "$lisp") bytes."
     for doc in "$root/README.md" "$root/docs/architecture.md"; do
-        if [ "$(grep '^Seed bytes:' "$doc")" != "$sizes" ]; then
+        if ! recorded=$(grep '^Seed bytes:' "$doc") || [ "$recorded" != "$sizes" ]; then
             printf '%s: expected %s\n' "$doc" "$sizes" >&2
             exit 1
         fi

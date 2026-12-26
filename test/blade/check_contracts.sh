@@ -18,12 +18,16 @@ for name in arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval
     [ -f "src/$name.blade" ] || { printf 'missing compiler module: %s\n' "$name" >&2; exit 1; }
 done
 blade=build/blade_rel
-[ -x "$blade" ] && [ -x build/lisp0 ] || ./bootstrap.sh build
+if [ ! -x "$blade" ] || [ ! -x build/lisp0 ]; then ./bootstrap.sh build; fi
 umask 077
 d=build/contracts.$$
+# Defer interruption until mkdir succeeds. Never remove a preexisting path.
+interrupted=no
+trap 'interrupted=yes' HUP INT TERM
 mkdir "$d"
 trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
+[ "$interrupted" = no ]
 set -- src/*.blade
 "$blade" core "$@"
 "$blade" audit "$@" >"$d/view"
