@@ -53,6 +53,13 @@
     (start u64 144)
     (strings (mut-slice Token) 152))
 
+  (fn w-pick (params (test bool) (yes u64) (no u64)) u64
+    (bounds (stack 16) (steps 32))
+
+    (body
+      (when test (body (return yes)))
+      (return no)))
+
   (fn w-kind (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
     (bounds (stack 32) (steps 64))
@@ -83,15 +90,15 @@
 
   (fn w-name (params (c (ref Wasm)) (i u64)) (slice u8)
     (uses (read c))
-    (bounds (stack 80) (steps 128))
+    (bounds (stack 64) (steps 128))
 
     (body
-      (let n (at c.nodes i))
+      (let n (ref (at c.nodes i)))
       (return (window c.src n.start n.size))))
 
   (fn w-is (params (c (ref Wasm)) (i u64) (s (slice u8))) bool
     (uses (read c s))
-    (bounds (stack 168) (steps 33554432))
+    (bounds (stack 152) (steps 33554432))
 
     (body
       (let a (w-name c i))
@@ -113,31 +120,28 @@
 
   (fn w-require (params (c (ref Wasm)) (i u64) (ok bool)) unit
     (uses linux (read c))
-    (bounds (stack 584) (steps 1073741824))
+    (bounds (stack 568) (steps 1073741824))
 
     (body
-      (when (not ok)
-        (body
-          (call write 2 "Unsupported or invalid wasm32 Core: ")
-          (call write 2 (w-name c i))
-          (call write 2 "\n")
-          (call diag-header-item 4 "unsupported or invalid wasm32 Core construct "
-            (w-name c i) "")
-          (when (< i (len c.nodes))
-            (body
-              (let n (at c.nodes i))
-              (call diag-span
-                (w-input-path) c.src
-                (u64 n.start)
-                (u64 n.size) "rejected by wasm32 backend")))
-          (call diag-help
-            "freestanding wasm32 Core supports u32, bool, explicit u8 casts, unit results, and slices without Linux syscalls")
-          (call exit-group 4)))
+      (when ok (body (return unit)))
+      (call write 2 "Unsupported or invalid wasm32 Core: ")
+      (call write 2 (w-name c i))
+      (call write 2 "\n")
+      (call diag-header-item 4 "unsupported or invalid wasm32 Core construct "
+        (w-name c i) "")
+      (let n (ref (at c.nodes i)))
+      (call diag-span
+        (w-input-path) c.src
+        (u64 n.start)
+        (u64 n.size) "rejected by wasm32 backend")
+      (call diag-help
+        "freestanding wasm32 Core supports u32, bool, explicit u8 casts, unit results, and slices without Linux syscalls")
+      (call exit-group 4)
       (return unit)))
 
   (fn w-number (params (c (ref Wasm)) (i u64)) u64
     (uses linux (read c))
-    (bounds (stack 760) (steps 2147483648))
+    (bounds (stack 744) (steps 2147483648))
 
     (body
       (call w-require c i (== (w-kind c i) TokInteger))
@@ -149,7 +153,7 @@
 
   (fn w-digits (params (c (ref Wasm)) (i u64) (s (slice u8)) (base u64)) u64
     (uses linux (read c s))
-    (bounds (stack 664) (steps 1610612736))
+    (bounds (stack 648) (steps 1610612736))
 
     (body
       (var n u64 0)
@@ -165,13 +169,18 @@
       (return n)))
 
   (meta leb
+    "Only i32.const (65) takes a signed immediate. BareLEB skips the opcode for unsigned lengths, offsets and vector counts."
     "For negative i32.const values count the remaining non-sign bits in the complement. Flip each emitted digit back, including the terminal sign bit.")
 
-  (fn w-leb (params (o (ref Buffer)) (value u64) (signed bool)) unit
+  (const BareLEB u64 256)
+
+  (fn w-op (params (o (ref Buffer)) (op u64) (value u64)) unit
     (uses (write o))
-    (bounds (stack 104) (steps 1024))
+    (bounds (stack 112) (steps 2048))
 
     (body
+      (when (!= op BareLEB) (body (call byte o op)))
+      (let signed (== op 65))
       (let negative (and signed (>= value 0x80000000)))
       (var n u64 value)
       (when negative (body (set! n (^ n 0xffffffff))))
@@ -183,62 +192,44 @@
           (call byte o (| 128 (^ mask n)))
           (set! n (>> n 7))))
 
-      (call byte o (^ mask n))
-      (return unit)))
-
-  (fn w-const (params (o (ref Buffer)) (value u64)) unit
-    (uses (write o))
-    (bounds (stack 144) (steps 2048))
-
-    (body
-      (call byte o 65)
-      (call w-leb o value true)
-      (return unit)))
+      (return (byte o (^ mask n)))))
 
   (meta lengths
-    "Reserve one byte for a section or body size. Widen in place when canonical ULEB needs more; the 2 MiB output limit makes every payload shorter than 2^21.")
+    "Reserve a byte each for payload size and vector count. Widen once for the canonical ULEB length and optional local group. The output limit keeps both together at six bytes or less.")
 
   (fn w-open (params (o (ref Buffer)) (section u64)) u64
     (uses (write o))
-    (bounds (stack 80) (steps 256))
+    (bounds (stack 112) (steps 1024))
 
     (body
       (when (!= section 0) (body (call byte o section)))
       (let pos o.used)
-      (call byte o 0)
+      (call le o 0 2)
       (return pos)))
 
-  (fn w-gap (params (o (ref Buffer)) (pos u64) (extra u64)) unit
+  (fn w-close (params (o (ref Buffer)) (pos u64) (prefix u64) (width u64)) unit
     (uses (write o))
-    (bounds (stack 136) (steps 134217728))
+    (bounds (stack 208) (steps 268435456))
 
     (body
+      (when o.error (body (return unit)))
       (let end o.used)
-      (call le o 0 extra)
-      (when o.error (body (return unit)))
-      (for i 0 (- end pos)
-        (invariant (<= i (- end pos)))
+      (let size (- end (+ pos 2)))
+      (let n (+ size width))
+      (let extra (+ (- width 1) (+ (u64 (>= n 128)) (u64 (>= n 16384)))))
+      (when (!= extra 0)
         (body
-          (let from (- (- end 1) i))
-          (put o.data (+ from extra) (at o.data from))))
-
-      (return unit)))
-
-  (fn w-close (params (o (ref Buffer)) (pos u64)) unit
-    (uses (write o))
-    (bounds (stack 200) (steps 268435456))
-
-    (body
-      (when o.error (body (return unit)))
-      (let n (- o.used (+ pos 1)))
-      (let extra (+ (u64 (>= n 128)) (u64 (>= n 16384))))
-      (when (!= extra 0) (body (call w-gap o (+ pos 1) extra)))
-      (when (not o.error)
-        (body
-          (let end o.used)
-          (set! o.used pos)
-          (call w-leb o n false)
-          (set! o.used end)))
+          (call le o 0 extra)
+          (when o.error (body (return unit)))
+          (for i 0 size
+            (invariant (<= i size))
+            (body
+              (let from (- (- end 1) i))
+              (put o.data (+ from extra) (at o.data from))))))
+      (set! o.used pos)
+      (call w-op o BareLEB n)
+      (call le o prefix width)
+      (set! o.used (+ end extra))
       (return unit)))
 
   (meta types
@@ -246,7 +237,7 @@
 
   (fn w-type (params (c (ref Wasm)) (t u64)) u64
     (uses linux (read c))
-    (bounds (stack 712) (steps 68719476736))
+    (bounds (stack 696) (steps 68719476736))
 
     (body
       (let k (w-kind c t))
@@ -261,8 +252,7 @@
           (call w-require c t (or (w-is c t "u32") (w-is c t "bool")))
           (return 1)))
       (call w-require c t (or (== k 41) (== k 53)))
-      (var code u64 2)
-      (when (== k 41) (body (set! code 4)))
+      (let code (w-pick (== k 41) 4 2))
       (return (+ code (u64 (== (w-width c t) 4))))))
 
   (meta records
@@ -270,7 +260,7 @@
 
   (fn w-decl (params (c (ref Wasm)) (owner u64) (name (slice u8))) u64
     (uses (read c name))
-    (bounds (stack 224) (steps 34359738368))
+    (bounds (stack 216) (steps 34359738368))
 
     (body
       (let root (== owner 0))
@@ -279,19 +269,15 @@
       (while (< i (w-next c owner))
         (decreases (- (w-next c owner) i))
         (body
-          (when
-            (and
-              (or (not root) (== (w-kind c i) TokStruct))
-              (w-is c (+ i (u64 root)) name))
-            (body
-              (return i)))
+          (let candidate (or (not root) (== (w-kind c i) TokStruct)))
+          (when (and candidate (w-is c (+ i (u64 root)) name)) (body (return i)))
           (set! i (w-next c i))))
 
       (return 0)))
 
   (fn w-width (params (c (ref Wasm)) (owner u64)) u64
     (uses linux (read c))
-    (bounds (stack 632) (steps 2147483648))
+    (bounds (stack 616) (steps 2147483648))
 
     (body
       (let t (+ owner 1))
@@ -302,7 +288,7 @@
 
   (fn w-layout (params (c (ref Wasm)) (i u64)) unit
     (uses linux (read c))
-    (bounds (stack 872) (steps 281474976710656))
+    (bounds (stack 856) (steps 281474976710656))
 
     (body
       (call w-require c i (== (w-decl c 0 (w-name c (+ i 1))) i))
@@ -328,7 +314,7 @@
 
   (fn w-find (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
-    (bounds (stack 256) (steps 4294967296))
+    (bounds (stack 240) (steps 4294967296))
 
     (body
       (let s (w-name c i))
@@ -341,7 +327,7 @@
 
   (fn w-bind (params (c (ref Wasm)) (i u64) (ty u64)) u64
     (uses linux (write c))
-    (bounds (stack 696) (steps 8589934592))
+    (bounds (stack 680) (steps 8589934592))
 
     (body
       (let j c.top)
@@ -359,7 +345,7 @@
 
   (fn w-lookup (params (c (ref Wasm)) (s (slice u8))) u64
     (uses (read c s))
-    (bounds (stack 224) (steps 4294967296))
+    (bounds (stack 208) (steps 4294967296))
 
     (body
       (var j u64 c.top)
@@ -372,21 +358,12 @@
 
       (return c.top)))
 
-  (fn w-pair (params (o (ref Buffer)) (op u64) (index u64)) unit
-    (uses (write o))
-    (bounds (stack 72) (steps 128))
-
-    (body
-      (call byte o op)
-      (call byte o index)
-      (return unit)))
-
   (meta forwarding
     "Each local tracks its last set in the current straight-line region. Leave its value on the operand stack for the first read. Omit even the tee for a fresh binding with no remaining use. A reassignment might be live across a back edge. For a fresh copy followed immediately by another read of its source, tee the destination instead.")
 
   (fn w-last-use (params (c (ref Wasm)) (i u64) (end u64)) bool
     (uses (read c))
-    (bounds (stack 256) (steps 2199023255552))
+    (bounds (stack 240) (steps 2199023255552))
 
     (body
       (when (<= end i) (body (return false)))
@@ -402,7 +379,7 @@
 
   (fn w-pushes (params (c (ref Wasm)) (xs (slice u8)) (start u64)) bool
     (uses (read c xs))
-    (bounds (stack 64) (steps 268435456))
+    (bounds (stack 88) (steps 268435456))
 
     (body
       (var p u64 0)
@@ -411,29 +388,22 @@
         (body
           (let op (at xs p))
           (set! p (+ p 1))
-          (cond
-            (on (== op 32)
-              (body
-                (when (> (field (at c.slots (at xs p)) pending) start)
-                  (body
-                    (return false)))
-                (set! p (+ p 1))))
-            (on (== op 65)
-              (body
-                (while (>= (at xs p) 128)
-                  (decreases (- (len xs) p))
-                  (body
-                    (set! p (+ p 1))))
-
-                (set! p (+ p 1))))
+          (if (or (== op 32) (== op 65))
             (body
-              (when
-                (not
-                  (or
-                    (and (>= op 69) (<= op 79))
-                    (or (and (>= op 106) (<= op 108)) (and (>= op 113) (<= op 120)))))
+              (when (and (== op 32) (> (field (at c.slots (at xs p)) pending) start))
                 (body
-                  (return false)))))))
+                  (return false)))
+              (while (>= (at xs p) 128)
+                (decreases (- (len xs) p))
+                (body
+                  (set! p (+ p 1))))
+
+              (set! p (+ p 1)))
+            (body
+              (let compare (and (>= op 69) (<= op 79)))
+              (let arithmetic (and (>= op 106) (<= op 108)))
+              (let bits (and (>= op 113) (<= op 120)))
+              (when (not (or compare (or arithmetic bits))) (body (return false)))))))
 
       (return true)))
 
@@ -454,7 +424,7 @@
 
   (fn w-read (params (c (ref Wasm)) (i u64) (j u64)) unit
     (uses (write c))
-    (bounds (stack 480) (steps 4398046511104))
+    (bounds (stack 464) (steps 4398046511104))
 
     (body
       (let o c.out)
@@ -471,8 +441,7 @@
           (let sink (w-pushes c (window xs start (- (- p 2) start)) start))
           (when (or sink (w-pushes c (window xs cur (- end cur)) start))
             (body
-              (var mid u64 cur)
-              (when sink (body (set! mid p)))
+              (let mid (w-pick sink p cur))
               (let at-set (- (+ p (- end mid)) 2))
               (when (!= mid end)
                 (body
@@ -520,22 +489,7 @@
               (set! prev.read-back true)
               (set! c.start start)
               (return unit)))))
-      (call w-pair o 32 j)
-      (return unit)))
-
-  (fn w-set (params (c (ref Wasm)) (j u64) (scope u64)) unit
-    (uses (write c))
-    (bounds (stack 128) (steps 2048))
-
-    (body
-      (let o c.out)
-      (call w-pair o 33 j)
-      (let slot (ref (at c.slots j)))
-      (set! slot.pending (u32 o.used))
-      (set! slot.start (u32 c.start))
-      (set! slot.scope (u32 scope))
-      (set! slot.read-back false)
-      (return unit)))
+      (return (w-op o 32 j))))
 
   (meta slice-abi
     "The declaration and code passes bind the same slots. Checked slice arguments occupy consecutive address and length locals. Check the entire extent at entry before any address calculation. A single scratch local keeps an index evaluated exactly once across the unsigned bounds test.")
@@ -546,18 +500,15 @@
     (body
       (return (and (>= ty 2) (<= ty 5)))))
 
-  (fn w-trap-if (params (o (ref Buffer)) (op u64)) unit
-    (uses (write o))
-    (bounds (stack 104) (steps 1024))
+  (meta checks "i32.gt_u or i32.ge_u; if void; unreachable; end, in emission order.")
 
-    (body
-      (call byte o op)
-      (call le o 0x0b004004 4)
-      (return unit)))
+  (const TrapAbove u64 0x0b0040044b)
+
+  (const TrapAtOrAbove u64 0x0b0040044f)
 
   (fn w-params (params (c (ref Wasm)) (i u64) (emit bool)) u64
     (uses linux (write c))
-    (bounds (stack 848) (steps 137438953472))
+    (bounds (stack 840) (steps 137438953472))
 
     (body
       (let o c.out)
@@ -572,35 +523,30 @@
           (call w-require c p (!= ty 0))
           (let j (w-bind c p ty))
           (when (> ty 1) (body (set! c.memory true)))
-          (when (and emit (>= ty RecordBase))
+          (let pair (and c.checked (w-slice ty)))
+          (when pair (body (call w-bind c 0 1)))
+          (when (and emit (or pair (>= ty RecordBase)))
             (body
-              (call w-pair o 32 j)
-              (call w-const o (- InitialBytes (w-number c (+ (- ty RecordBase) 3))))
-              (call w-trap-if o 75)))
-          (when (and c.checked (w-slice ty))
-            (body
-              (call w-bind c 0 1)
-              (when emit
+              (var size u64 0)
+              (when (not pair) (body (set! size (w-number c (+ (- ty RecordBase) 3)))))
+              (call w-op o 32 j)
+              (call w-op o 65 (- InitialBytes size))
+              (call le o TrapAbove 5)
+              (when pair
                 (body
-                  (call w-pair o 32 j)
-                  (call w-const o InitialBytes)
-                  (call w-trap-if o 75)
-                  (call w-pair o 32 (+ j 1))
-                  (call w-const o InitialBytes)
-                  (call w-pair o 32 j)
+                  (call w-op o 32 (+ j 1))
+                  (call w-op o 65 InitialBytes)
+                  (call w-op o 32 j)
                   (call byte o 107)
-                  (when (== (& ty 1) 1)
-                    (body
-                      (call w-const o 2)
-                      (call byte o 118)))
-                  (call w-trap-if o 75)))))
+                  (when (== (& ty 1) 1) (body (call le o 0x760241 3)))
+                  (call le o TrapAbove 5)))))
           (set! p (w-next c p))))
 
       (return c.top)))
 
   (fn w-table-name (params (c (ref Wasm)) (i u64)) bool
     (uses (read c))
-    (bounds (stack 232) (steps 67108864))
+    (bounds (stack 216) (steps 67108864))
 
     (body
       (let key c.table)
@@ -612,7 +558,7 @@
 
   (fn w-member (params (c (ref Wasm)) (i u64) (j u64) (name (slice u8))) u64
     (uses linux (write c) (read name))
-    (bounds (stack 648) (steps 2199023255552))
+    (bounds (stack 632) (steps 2199023255552))
 
     (body
       (call w-require c i (< j c.top))
@@ -621,12 +567,12 @@
       (let d (- ty RecordBase))
       (let f (w-decl c d name))
       (call w-require c i (!= f 0))
-      (call w-pair c.out 32 j)
+      (call w-op c.out 32 j)
       (return (+ FieldBase f))))
 
   (fn w-place (params (c (ref Wasm)) (i u64)) u64
     (uses linux (write c))
-    (bounds (stack 832) (steps 4398046511104))
+    (bounds (stack 816) (steps 4398046511104))
 
     (body
       (when (== (w-kind c i) 29)
@@ -650,79 +596,63 @@
 
   (fn w-field-op (params (c (ref Wasm)) (place u64) (store bool)) unit
     (uses linux (write c))
-    (bounds (stack 816) (steps 4294967296))
+    (bounds (stack 800) (steps 4294967296))
 
     (body
       (let f (- place FieldBase))
-      (call w-memory c.out (w-width c f) (w-number c (+ f 2)) store)
-      (return unit)))
+      (return (w-memory c.out (w-width c f) (w-number c (+ f 2)) store))))
 
-  (fn w-value (params (c (ref Wasm)) (i u64) (expected u64)) unit
+  (meta addressing
+    "Pass a whole value of the expected type or just the requested slice component. Return the indexing width: 1 for bytes, 4 for words, 0 for the word table (implicit address zero).")
+
+  (const ReadBase u64 11)
+
+  (const WriteBase u64 12)
+
+  (const Length u64 13)
+
+  (fn w-value (params (c (ref Wasm)) (i u64) (expected u64)) u64
     (uses linux (write c))
     (bounds (stack 896) (steps 8796093022208))
 
     (body
+      (let o c.out)
+      (let length (== expected Length))
+      (let read (or length (== expected ReadBase)))
       (when (== (w-kind c i) TokBytes)
         (body
-          (call w-require c i (and c.checked (== expected 2)))
-          (let text (at c.strings i))
-          (call w-const c.out text.start)
-          (call w-const c.out text.size)
-          (return unit)))
-      (when (and (and c.checked (== expected 3)) (w-table-name c i))
+          (call w-require c i (and c.checked (or read (== expected 2))))
+          (let text (ref (at c.strings i)))
+          (when (not length) (body (call w-op o 65 text.start)))
+          (when (or length (== expected 2)) (body (call w-op o 65 text.size)))
+          (return 1)))
+      (when (w-table-name c i)
         (body
-          (call w-const c.out 0)
-          (call w-const c.out c.words)
-          (return unit)))
+          (call w-require c i (or read (and c.checked (== expected 3))))
+          (when (== expected 3) (body (call w-op o 65 0)))
+          (when (!= expected ReadBase) (body (call w-op o 65 c.words)))
+          (return 0)))
       (let j (w-place c i))
       (when (>= j FieldBase)
         (body
           (call w-require c i (== expected 1))
           (call w-field-op c j false)
-          (return unit)))
+          (return 0)))
       (let ty (field (at c.slots j) ty))
+      (when (or read (== expected WriteBase))
+        (body
+          (call w-require c i (and (w-slice ty) (or read (>= ty 4))))
+          (call w-op o 32 (+ j (u64 length)))
+          (return (w-pick (== (& ty 1) 0) 1 4))))
       (call w-require c i
         (or (== ty expected) (and (or (== ty 4) (== ty 5)) (== (- ty 2) expected))))
       (call w-read c i j)
-      (when (and c.checked (w-slice ty)) (body (call w-pair c.out 32 (+ j 1))))
-      (return unit)))
-
-  (meta addressing
-    "Width 0 denotes the read-only word table at address 0; 1 and 4 denote byte and word pointers. Literal indices on pointers use memarg offsets.")
-
-  (fn w-part (params (c (ref Wasm)) (i u64) (store bool) (length bool)) u64
-    (uses linux (write c))
-    (bounds (stack 680) (steps 17179869184))
-
-    (body
-      (let o c.out)
-      (when (== (w-kind c i) TokBytes)
-        (body
-          (call w-require c i (and c.checked (not store)))
-          (let s (at c.strings i))
-          (if length
-            (body
-              (call w-const o s.size))
-            (body
-              (call w-const o s.start)))
-          (return 1)))
-      (call w-require c i (== (w-kind c i) TokName))
-      (when (w-table-name c i)
-        (body
-          (call w-require c i (not store))
-          (when length (body (call w-const o c.words)))
-          (return 0)))
-      (let j (w-lookup c (w-name c i)))
-      (call w-require c i (< j c.top))
-      (let ty (field (at c.slots j) ty))
-      (call w-require c i (and (w-slice ty) (or (not store) (>= ty 4))))
-      (call w-pair o 32 (+ j (u64 length)))
-      (when (== (& ty 1) 0) (body (return 1)))
-      (return 4)))
+      (when (and c.checked (w-slice ty)) (body (call w-op o 32 (+ j 1))))
+      (return 0)))
 
   (fn w-scaled (params (c (ref Wasm)) (i u64)) bool
     (uses linux (read c))
-    (bounds (stack 280) (steps 17179869184))
+    (bounds (stack 264) (steps 17179869184))
 
     (body
       (when (!= (w-kind c i) TokName) (body (return false)))
@@ -731,17 +661,15 @@
 
   (fn w-memory (params (o (ref Buffer)) (width u64) (offset u64) (store bool)) unit
     (uses (write o))
-    (bounds (stack 144) (steps 4096))
+    (bounds (stack 152) (steps 4096))
 
     (body
-      (cond
-        (on (and store (== width 1)) (body (call w-pair o 58 0)))
-        (on store (body (call w-pair o 54 2)))
-        (on (== width 1) (body (call w-pair o 45 0)))
+      (if (== width 1)
         (body
-          (call w-pair o 40 2)))
-      (call w-leb o offset false)
-      (return unit)))
+          (call w-op o (w-pick store 58 45) 0))
+        (body
+          (call w-op o (w-pick store 54 40) 2)))
+      (return (w-op o BareLEB offset))))
 
   (meta opcodes
     "Raw i32 instructions indexed by Lex heads != % & * + - / < << <= == > >= >> ^. Separate | is token 64.")
@@ -757,7 +685,7 @@
 
   (fn w-intrinsic (params (c (ref Wasm)) (key u64)) u64
     (uses linux (read c))
-    (bounds (stack 792) (steps 8589934592))
+    (bounds (stack 776) (steps 8589934592))
 
     (body
       (when (w-is c key "u32") (body (return 0x0011)))
@@ -782,71 +710,47 @@
 
   (fn w-emit-intrinsic (params (o (ref Buffer)) (code u64) (offset u64)) unit
     (uses (write o))
-    (bounds (stack 184) (steps 8192))
+    (bounds (stack 160) (steps 8192))
 
     (body
       (let op (>> code 16))
       (when (== code 0x0011) (body (return unit)))
-      (when (== op 113) (body (call w-const o 255)))
-      (if (> op 255)
-        (body
-          (call byte o (>> op 8))
-          (call w-leb o (& op 255) false))
-        (body
-          (call byte o op)))
-      (when (== (& code 0xff0) 0x910)
-        (body
-          (call byte o 0)
-          (call w-leb o offset false)))
+      (when (== op 113) (body (call w-op o 65 255)))
+      (when (> op 255) (body (call w-op o (>> op 8) (& op 255))))
+      (when (<= op 255) (body (call byte o op)))
+      (when (== (& code 0xff0) 0x910) (body (call w-op o 0 offset)))
       (when (== op 0xfc0a) (body (call byte o 0)))
       (when (== (>> op 8) 0xfc) (body (call byte o 0)))
       (return unit)))
 
   (fn w-zero (params (c (ref Wasm)) (i u64)) bool
     (uses linux (read c))
-    (bounds (stack 792) (steps 4294967296))
+    (bounds (stack 784) (steps 4294967296))
 
     (body
-      (return
-        (or
-          (== (w-kind c i) TokFalse)
-          (and (== (w-kind c i) TokInteger) (== (w-number c i) 0))))))
+      (let k (w-kind c i))
+      (return (or (== k TokFalse) (and (== k TokInteger) (== (w-number c i) 0))))))
 
   (meta immediates
     "For a small literal base, shifting up to 63 offset bytes into its one-byte signed immediate can shorten the unsigned memarg. Keep the exact 33-bit effective address, including out-of-bounds accesses. Never fold a wrapping i32.add into a memarg.")
 
-  (fn w-address-constant (params (o (ref Buffer)) (base u64) (offset u64)) u64
-    (uses (write o))
-    (bounds (stack 176) (steps 4096))
-
-    (body
-      (when (and (< base 63) (>= offset 128))
-        (body
-          (call w-const o 63)
-          (return (- offset (- 63 base)))))
-      (call w-const o base)
-      (return offset)))
-
   (fn w-immediate (params (o (ref Buffer)) (op u64) (n u64)) unit
     (uses (write o))
-    (bounds (stack 176) (steps 8192))
+    (bounds (stack 152) (steps 8192))
 
     (body
       (when (or (== n 64) (or (== n 8192) (or (== n 1048576) (== n 134217728))))
         (body
           (when (or (== op 106) (== op 107))
             (body
-              (call w-const o (- 4294967296 n))
-              (call byte o (^ op 1))
-              (return unit)))
+              (call w-op o 65 (- 4294967296 n))
+              (return (byte o (^ op 1)))))
           (when (or (== op 73) (== op 79))
             (body
-              (call w-const o (- n 1))
-              (call byte o (^ op 4))
-              (return unit)))))
-      (call w-const o n)
-      (call byte o op)
-      (return unit)))
+              (call w-op o 65 (- n 1))
+              (return (byte o (^ op 4)))))))
+      (call w-op o 65 n)
+      (return (byte o op))))
 
   (fn w-expr (params (c (ref Wasm)) (i u64) (expected u64)) unit
     (meta stack-fuel 4)
@@ -862,6 +766,7 @@
         (body
           (call w-value c i expected)
           (return unit)))
+      (var offset u64 0)
       (when (or (== k TokHead) (== k 23))
         (body
           (let key (+ i (u64 (== k 23))))
@@ -878,13 +783,18 @@
               (set! code (w-intrinsic c key))
               (call w-require c key (== expected (& code 15)))))
           (var sig u64 (& (>> code 4) 4095))
-          (var offset u64 0)
           (when
             (and
               (and (== (& sig 255) 0x91) (< (+ p 1) end))
               (and (== (w-kind c p) TokInteger) (== (w-kind c (+ p 1)) TokInteger)))
             (body
-              (set! offset (w-address-constant o (w-number c p) (w-number c (+ p 1))))
+              (var base u64 (w-number c p))
+              (set! offset (w-number c (+ p 1)))
+              (when (and (< base 63) (>= offset 128))
+                (body
+                  (set! offset (- offset (- 63 base)))
+                  (set! base 63)))
+              (call w-op o 65 base)
               (set! sig (>> sig 8))
               (set! p (+ p 2))))
           (while (< p end)
@@ -902,7 +812,7 @@
                   (body
                     (var b u64 (& (w-number c p) 255))
                     (when (>= b 192) (body (set! b (| b 0xffffff00))))
-                    (call w-const o b)))
+                    (call w-op o 65 b)))
                 (body
                   (when (== t 10) (body (set! t 1)))
                   (call w-expr c p t)))
@@ -910,23 +820,19 @@
               (set! p (w-next c p))))
 
           (call w-require c key (and (== arg stop) (== sig 0)))
-          (if (< id c.count)
+          (when (== id c.count) (body (return (w-emit-intrinsic o code offset))))
+          (call w-op o 16 id)
+          (when (!= expected (field (at c.procs id) result))
             (body
-              (call w-pair o 16 id)
-              (when (!= expected (field (at c.procs id) result))
-                (body
-                  (call w-require c key (== expected 0))
-                  (call byte o 26))))
-            (body
-              (call w-emit-intrinsic o code offset)))
+              (call w-require c key (== expected 0))
+              (call byte o 26)))
           (return unit)))
       (when (or (== k 18) (== k 47))
         (body
           (let store (== k 47))
           (call w-require c i (== expected (u64 (not store))))
-          (let width (w-part c a store false))
+          (let width (w-value c a (w-pick store WriteBase ReadBase)))
           (let b (w-next c a))
-          (var offset u64 0)
           (if (and (not c.checked) (and (!= width 0) (== (w-kind c b) TokInteger)))
             (body
               (set! offset (* width (w-number c b)))
@@ -936,55 +842,39 @@
               (when c.checked
                 (body
                   (let scratch (w-bind c 0 1))
-                  (call w-pair o 34 scratch)
-                  (call w-part c a false true)
-                  (call w-trap-if o 79)
-                  (call w-pair o 32 scratch)
+                  (call w-op o 34 scratch)
+                  (call w-value c a Length)
+                  (call le o TrapAtOrAbove 5)
+                  (call w-op o 32 scratch)
                   (set! c.top scratch)))
               (when (and (!= width 1) (not (w-scaled c b)))
                 (body
-                  (call w-const o 2)
-                  (call byte o 116)))
+                  (call le o 0x740241 3)))
               (when (!= width 0) (body (call byte o 106)))))
           (when store (body (call w-expr c (w-next c b) 1)))
-          (call w-memory o width offset store)
-          (return unit)))
+          (return (w-memory o width offset store))))
       (call w-require c i (== expected 1))
-      (when (== k TokInteger)
-        (body
-          (call w-const o (w-number c i))
-          (return unit)))
+      (when (== k TokInteger) (body (return (w-op o 65 (w-number c i)))))
       (when (or (== k TokFalse) (== k TokTrue))
         (body
-          (call w-const o (- k TokFalse))
-          (return unit)))
+          (return (w-op o 65 (- k TokFalse)))))
       (when (== k 37)
         (body
           (call w-require c i c.checked)
-          (call w-part c a false true)
+          (call w-value c a Length)
           (return unit)))
       (call w-require c i (< a end))
       (let b (w-next c a))
       (call w-expr c a 1)
-      (when (== k 42)
-        (body
-          (call byte o 69)
-          (return unit)))
+      (when (== k 42) (body (return (byte o 69))))
       (when (or (== k 15) (== k 44))
         (body
-          (call w-pair o 4 127)
+          (call w-op o 4 127)
           (set! c.barrier o.used)
-          (if (== k 15)
-            (body
-              (call w-expr c b 1)
-              (call byte o 5)
-              (call w-const o 0))
-            (body
-              (call w-const o 1)
-              (call byte o 5)
-              (call w-expr c b 1)))
-          (call byte o 11)
-          (return unit)))
+          (when (== k 44) (body (call le o 0x050141 3)))
+          (call w-expr c b 1)
+          (when (== k 15) (body (call le o 0x004105 3)))
+          (return (byte o 11))))
       (var op u64 114)
       (when (!= k 64)
         (body
@@ -993,37 +883,16 @@
       (when (and (== k 8) (w-scaled c a)) (body (return unit)))
       (when (and (or (== op 70) (== op 71)) (w-zero c b))
         (body
-          (call byte o 69)
-          (when (== op 71) (body (call byte o 69)))
-          (return unit)))
+          (return (le o 0x4545 (w-pick (== op 71) 2 1)))))
       (when (== (w-kind c b) TokInteger)
         (body
-          (call w-immediate o op (w-number c b))
-          (return unit)))
+          (return (w-immediate o op (w-number c b)))))
       (call w-expr c b 1)
-      (call byte o op)
-      (return unit)))
-
-  (meta splitting
-    "Top-level statements execute at most once. Give zero assignments fresh, initially zero slots if counting all bindings, loop captures and assignments still fits in one-byte indices. Otherwise retain lexical slot reuse.")
-
-  (fn w-spare (params (c (ref Wasm)) (id u64)) bool
-    (uses (read c))
-    (bounds (stack 96) (steps 16777216))
-
-    (body
-      (var n u64 c.top)
-      (for i (+ id 1) (w-next c id)
-        (body
-          (let k (w-kind c i))
-          (when (== k TokFor) (body (set! n (+ n 2))))
-          (when (or (or (== k 38) (== k 60)) (== k 51)) (body (set! n (+ n 1))))))
-
-      (return (<= n 127))))
+      (return (byte o op))))
 
   (fn w-simple (params (c (ref Wasm)) (i u64) (outer bool) (tail bool) (end u64)) unit
     (uses linux (write c))
-    (bounds (stack 54456) (steps 9007199254740992))
+    (bounds (stack 54464) (steps 9007199254740992))
 
     (body
       (let o c.out)
@@ -1038,71 +907,52 @@
               (call w-expr c a 1)))
           (when (not tail) (body (call byte o 15)))
           (return unit)))
-      (when (or (== k 23) (== k 47))
-        (body
-          (call w-expr c i 0)
-          (return unit)))
+      (when (or (== k 23) (== k 47)) (body (return (w-expr c i 0))))
       (let update (== k 51))
       (call w-require c i (or update (or (== k 38) (== k 60))))
-      (let b (w-next c a))
+      (var value u64 (w-next c a))
       (var j u64 0)
       (when update
         (body
           (set! j (w-place c a))
           (when (>= j FieldBase)
             (body
-              (call w-expr c b 1)
+              (call w-expr c value 1)
               (call w-field-op c j true)
               (set! c.barrier o.used)
               (return unit)))
           (call w-require c a (== (field (at c.slots j) ty) 1))))
-      (var value u64 b)
       (when (== k 60)
         (body
-          (call w-require c b (== (w-type c b) 1))
-          (set! value (w-next c b))))
+          (call w-require c value (== (w-type c value) 1))
+          (set! value (w-next c value))))
       (let empty (== value (w-next c i)))
-      (when
-        (and
-          (and outer (== c.top c.peak))
-          (and (or (not update) c.spare) (or empty (w-zero c value))))
+      (let fresh (and outer (and (== c.top c.peak) (or (not update) c.spare))))
+      (when (and fresh (or empty (w-zero c value)))
         (body
           (call w-bind c a 1)
           (return unit)))
       (if empty
         (body
-          (call w-const o 0))
+          (call w-op o 65 0))
         (body
           (call w-expr c value 1)))
-      (if update
-        (body
-          (call w-set c j 0))
-        (body
-          (call w-set c (w-bind c a 1) end)))
+      (when (not update) (body (set! j (w-bind c a 1))))
+      (let slot (ref (at c.slots j)))
+      (call w-op o 33 j)
+      (set! slot.pending (u32 o.used))
+      (set! slot.start (u32 c.start))
+      (set! slot.scope (u32 (w-pick update 0 end)))
+      (set! slot.read-back false)
       (return unit)))
 
   (meta loops
-    "Known nonempty literal ranges use loop + local.tee + br_if; others capture both bounds before entry and test at the top.")
-
-  (fn w-range (params (c (ref Wasm)) (i u64)) u64
-    (uses linux (read c))
-    (bounds (stack 816) (steps 4294967296))
-
-    (body
-      (let a (+ i 2))
-      (let b (w-next c a))
-      (when (and (== (w-kind c a) TokInteger) (== (w-kind c b) TokInteger))
-        (body
-          (let n (w-number c b))
-          (when (< (w-number c a) n) (body (return n)))))
-      (return 0)))
-
-  (meta induction
+    "Known nonempty literal ranges use loop + local.tee + br_if; others capture both bounds before entry and test at the top."
     "Count in scaled units when every use of a literal-range index has the same left shift, including implicit word-table indexing. Reject shadowing, updates, mixed uses and scaled bounds that would wrap. The step must still fit one signed byte.")
 
   (fn w-stride (params (c (ref Wasm)) (i u64) (limit u64)) u64
     (uses linux (read c))
-    (bounds (stack 880) (steps 140737488355328))
+    (bounds (stack 864) (steps 140737488355328))
 
     (body
       (when (or c.checked (== limit 0)) (body (return 1)))
@@ -1121,10 +971,8 @@
               (when (and (== (w-kind c (- p 2)) 18) (w-table-name c (- p 1)))
                 (body
                   (set! step 4)))
-              (when
-                (or (or (< step 2) (> step 32)) (and (!= stride 0) (!= stride step)))
-                (body
-                  (return 1)))
+              (when (or (< step 2) (> step 32)) (body (return 1)))
+              (when (and (!= stride 0) (!= stride step)) (body (return 1)))
               (set! stride step)))))
 
       (when (or (== stride 0) (> (* limit stride) 4294967295)) (body (return 1)))
@@ -1145,16 +993,9 @@
         (decreases (- end p))
         (body
           (when (and loop (== (w-kind c p) 15)) (body (set! p (+ p 1))))
-          (var test u64 p)
-          (when (and (== (w-kind c p) 0) (w-zero c (w-next c (+ p 1))))
-            (body
-              (set! test (+ p 1))))
-          (call w-expr c test 1)
-          (if result
-            (body
-              (call w-pair c.out 4 127))
-            (body
-              (call w-pair c.out 4 64)))
+          (let nonzero (and (== (w-kind c p) 0) (w-zero c (w-next c (+ p 1)))))
+          (call w-expr c (+ p (u64 nonzero)) 1)
+          (call w-op c.out 4 (w-pick result 127 64))
           (set! p (w-next c p))
           (set! depth (+ depth 1))))
 
@@ -1163,7 +1004,7 @@
   (fn w-block (params (c (ref Wasm)) (id u64) (outer bool)) unit
     (meta stack-fuel 3)
     (uses linux (write c))
-    (bounds (stack 99704) (steps 36028797018963968))
+    (bounds (stack 99712) (steps 36028797018963968))
 
     (body
       (let o c.out)
@@ -1179,12 +1020,11 @@
           (let a (+ i 1))
           (let after (w-next c i))
           (set! c.start o.used)
-          (when (and outer c.spare)
+          (while (and (and outer c.spare) (< c.top c.peak))
+            (decreases (- c.peak c.top))
             (body
-              (while (< c.top c.peak)
-                (decreases (- c.peak c.top))
-                (body
-                  (call w-bind c 0 1)))))
+              (call w-bind c 0 1)))
+
           (cond
             (on (or (== k TokIf) (== k TokWhen))
               (body
@@ -1209,51 +1049,48 @@
                 (when (== k TokFor)
                   (body
                     (let start (+ a 1))
-                    (set! limit (w-range c i))
+                    (when
+                      (and
+                        (== (w-kind c start) TokInteger)
+                        (== (w-kind c (+ start 1)) TokInteger))
+                      (body
+                        (set! limit (w-number c (+ start 1)))
+                        (when (>= (w-number c start) limit) (body (set! limit 0)))))
                     (set! step (w-stride c i limit))
                     (set! limit (* limit step))
                     (let fresh (and (and outer (== j c.peak)) (w-zero c start)))
-                    (when (not fresh)
+                    (when (and (not fresh) (== step 1)) (body (call w-expr c start 1)))
+                    (when (and (not fresh) (!= step 1))
                       (body
-                        (if (== step 1)
-                          (body
-                            (call w-expr c start 1))
-                          (body
-                            (call w-const o (* step (w-number c start)))))))
+                        (call w-op o 65 (* step (w-number c start)))))
                     (when (== limit 0)
                       (body
                         (call w-expr c (w-next c start) 1)
-                        (call w-pair o 33 (+ j 1))))
+                        (call w-op o 33 (+ j 1))))
                     (call w-bind c a 1)
                     (set! (field (at c.slots j) scaled) (!= step 1))
                     (when (== limit 0) (body (call w-bind c 0 1)))
-                    (when (not fresh) (body (call w-pair o 33 j)))))
-                (call w-pair o 3 64)
-                (when (== limit 0)
+                    (when (not fresh) (body (call w-op o 33 j)))))
+                (call w-op o 3 64)
+                (when (== k TokWhile) (body (set! depth (w-guards c a true false))))
+                (when (and (== k TokFor) (== limit 0))
                   (body
-                    (if (== k TokFor)
-                      (body
-                        (call w-pair o 32 j)
-                        (call w-pair o 32 (+ j 1))
-                        (call byte o 73)
-                        (call w-pair o 4 64))
-                      (body
-                        (set! depth (w-guards c a true false))))))
+                    (call w-op o 32 j)
+                    (call w-op o 32 (+ j 1))
+                    (call le o 0x400449 3)))
                 (call w-block c (w-last c i) false)
                 (when (== k TokFor)
                   (body
-                    (call w-pair o 32 j)
-                    (call w-const o step)
-                    (call byte o 106)
-                    (call w-pair o (+ 33 (u64 (!= limit 0))) j)
+                    (call w-op o 32 j)
+                    (call w-immediate o 106 step)
+                    (call w-op o (w-pick (== limit 0) 33 34) j)
                     (when (!= limit 0)
                       (body
                         (call w-immediate o 73 limit)
-                        (call w-pair o 13 0)))))
+                        (call w-op o 13 0)))))
                 (when (== limit 0)
                   (body
-                    (call byte o 12)
-                    (call w-leb o depth false)
+                    (call w-op o 12 depth)
                     (for d 0 depth
                       (body
                         (call byte o 11)))))
@@ -1272,20 +1109,18 @@
 
   (fn w-declare (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 984) (steps 274877906944))
+    (bounds (stack 1000) (steps 274877906944))
 
     (body
+      (call w-require c i (!= (w-kind c (+ i 2)) TokGeneric))
       (let n c.count)
       (let name (+ i 1))
       (call w-require c name (and (< n 64) (== (w-find c name) n)))
-      (let f (ref (at c.procs n)))
-      (set! f.node i)
       (let ret (w-next c (+ i 2)))
       (let result (w-type c ret))
       (call w-require c ret (<= result 1))
-      (set! f.result result)
       (let arity (w-params c i false))
-      (set! f.arity arity)
+      (put c.procs n (WProc i arity result c.types))
       (set! c.count (+ n 1))
       (for j 0 n
         (invariant (<= j n))
@@ -1293,13 +1128,12 @@
           (let g (ref (at c.procs j)))
           (when (and (== arity g.arity) (== result g.result))
             (body
-              (set! f.sig g.sig)
+              (set! (field (at c.procs n) sig) g.sig)
               (return unit)))))
 
-      (set! f.sig c.types)
       (set! c.types (+ 1 c.types))
       (let o c.out)
-      (call w-pair o 96 arity)
+      (call w-op o 96 arity)
       (for k 0 arity
         (invariant (<= k arity))
         (body
@@ -1311,7 +1145,7 @@
 
   (fn w-table (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 816) (steps 4294967296))
+    (bounds (stack 800) (steps 4294967296))
 
     (body
       (let t (+ i 2))
@@ -1333,27 +1167,22 @@
 
   (fn w-header (params (c (ref Wasm))) unit
     (uses linux (write c))
-    (bounds (stack 768) (steps 281474976710656))
+    (bounds (stack 744) (steps 281474976710656))
 
     (body
       (let o c.out)
       (let n c.count)
-      (let funcs (w-open o 3))
+      (call w-op o 3 (+ n 1))
       (call byte o n)
       (for j 0 n
         (invariant (<= j n))
         (body
           (call byte o (field (at c.procs j) sig))))
 
-      (call w-close o funcs)
-      (var exported u64 (- (w-next c 2) 3))
+      (let exported (- (w-next c 2) 3))
       (call w-require c 2 (<= exported n))
-      (when c.memory
-        (body
-          (call le o 0x0200010305 5)
-          (set! exported (+ exported 1))))
+      (when c.memory (body (call le o 0x0200010305 5)))
       (let names (w-open o 7))
-      (call byte o exported)
       (when c.memory
         (body
           (call le o 0x0279726f6d656d06 8)
@@ -1369,47 +1198,50 @@
             (and (== (& seen flag) 0) (not (and c.memory (w-is c j "memory")))))
           (set! seen (| seen flag))
           (let s (w-name c j))
-          (call w-leb o (len s) false)
+          (call w-op o BareLEB (len s))
           (for k 0 (len s)
             (invariant (<= k (len s)))
             (body
               (call byte o (at s k))))
 
-          (call w-pair o 0 id)))
+          (call w-op o 0 id)))
 
-      (call w-close o names)
-      (return unit)))
+      (return (w-close o names (+ exported (u64 c.memory)) 1))))
+
+  (meta splitting
+    "Split top-level zero assignments into fresh, initially zero slots only if all bindings, loop captures and assignments together fit one-byte indices. Otherwise retain lexical slot reuse.")
 
   (fn w-function (params (c (ref Wasm)) (j u64)) unit
     (uses linux (write c))
-    (bounds (stack 99824) (steps 72057594037927936))
+    (bounds (stack 99832) (steps 72057594037927936))
 
     (body
       (let o c.out)
-      (let f (at c.procs j))
-      (let i f.node)
+      (let f (ref (at c.procs j)))
       (set! c.result f.result)
       (let size (w-open o 0))
-      (let locals (w-open o 0))
-      (call w-params c i true)
-      (let root (w-last c i))
-      (set! c.spare (and (not c.checked) (w-spare c root)))
+      (call w-params c f.node true)
+      (let root (w-last c f.node))
+      (var n u64 c.top)
+      (for i (+ root 1) (w-next c root)
+        (body
+          (let k (w-kind c i))
+          (when (== k TokFor) (body (set! n (+ n 2))))
+          (when (or (or (== k 38) (== k 60)) (== k 51)) (body (set! n (+ n 1))))))
+
+      (set! c.spare (and (not c.checked) (<= n 127)))
       (call w-block c root true)
       (call byte o 11)
       (let count (- c.peak f.arity))
-      (when (> count 0)
-        (body
-          (call w-gap o (+ locals 1) 2)
-          (call patch o locals (| 0x7f0001 (<< count 8)) 3)))
-      (call w-close o size)
-      (return unit)))
+      (let locals (w-pick (== count 0) 0 (| 0x7f0001 (<< count 8))))
+      (return (w-close o size locals (w-pick (== count 0) 1 3)))))
 
   (meta strings
     "The lexer token buffer becomes a literal span table after parsing. Walk executable bodies in source order twice: assign offsets before writing code, then emit decoded bytes. Pad the active data segment to a whole word.")
 
   (fn w-strings (params (c (ref Wasm)) (emit bool)) u64
     (uses linux (write c))
-    (bounds (stack 760) (steps 1099511627776))
+    (bounds (stack 744) (steps 1099511627776))
 
     (body
       (var pos u64 (* c.words 4))
@@ -1465,26 +1297,20 @@
                   (call w-require c h
                     (and (== (w-next c h) (+ h 3)) (== (w-kind c (+ h 2)) TokTrue)))
                   (when checked (body (set! c.checked true)))
-                  (when linear
-                    (body
-                      (set! c.linear true)
-                      (set! c.memory true)))))))
+                  (when linear (body (set! c.linear true)))))))
           (set! h (w-next c h))))
 
       (let o c.out)
+      (set! c.memory c.linear)
       (call le o 0x016d736100 8)
       (let types (w-open o 1))
-      (let type-count (w-open o 0))
       (while (< i end)
         (decreases (- end i))
         (body
           (let k (w-kind c i))
           (cond
             (on (== k TokStruct) (body (call w-layout c i)))
-            (on (== k TokFn)
-              (body
-                (call w-require c i (!= (w-kind c (+ i 2)) TokGeneric))
-                (call w-declare c i)))
+            (on (== k TokFn) (body (call w-declare c i)))
             (on (== k 24) (body (call w-table c i)))
             (body
               (call w-require c i (== k 39))))
@@ -1492,26 +1318,22 @@
 
       (let n c.count)
       (call w-require c 0 (> n 0))
-      (call patch o type-count c.types 1)
-      (call w-close o types)
+      (call w-close o types c.types 1)
       (let bytes (w-strings c false))
       (call w-header c)
       (let code (w-open o 10))
-      (call byte o n)
       (for j 0 n
         (invariant (<= j n))
         (body
           (call w-function c j)))
 
-      (call w-close o code)
+      (call w-close o code n 1)
       (when (or (!= c.table 0) (!= bytes 0))
         (body
           (let data (w-open o 11))
-          (call w-pair o 1 0)
-          (call w-const o 0)
-          (call byte o 11)
+          (call le o 0x0b004100 4)
           (let pad (& (- 4 (& bytes 3)) 3))
-          (call w-leb o (+ bytes pad) false)
+          (call w-op o BareLEB (+ bytes pad))
           (let first (+ c.table 5))
           (for j 0 c.words
             (invariant (<= j c.words))
@@ -1520,7 +1342,7 @@
 
           (call w-strings c true)
           (call le o 0 pad)
-          (call w-close o data)))
+          (call w-close o data 1 1)))
       (return unit)))
 
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
