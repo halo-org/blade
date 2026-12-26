@@ -4,26 +4,41 @@ set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 D=${1:-build}
-source=examples/unikernel/metal.blade
+cc=$D/blade_rel
+core=examples/unikernel/image.blade
+adapter=examples/unikernel/metal.blade
 fixture=test/blade/image_fixture.blade
 image=$D/metal.elf
 cmp "$D/blade1" "$D/blade2"
 cmp "$D/blade_rel" "$D/blade_rel2"
-"$D/blade_rel" check "$source"
+"$cc" check "$core" "$adapter"
 d=$(mktemp -d "$D/metal.XXXXXXXX")
 trap 'rm -rf "$d"' 0
 bad=$d/bad
-"$D/blade_rel" fmt "$source" >"$bad"; cmp "$bad" "$source"
-"$D/blade_rel" audit "$source" >"$D/metal.audit"
+for file in "$core" "$adapter" "$fixture"; do
+    "$cc" fmt "$file" >"$bad"
+    cmp "$bad" "$file"
+done
+"$cc" audit --sans-io MetalImage "$core" "$adapter" >"$D/metal.audit"
+grep -Fxq 'trust MetalImage' "$D/metal.audit"
+closure='sans-io MetalImage'
+for name in emit headers tables boot32 port code64 build-image word \
+            valid-headers valid-pages valid-tables inspect-image; do
+    closure="$closure MetalImage.$name"
+done
+grep -Fxq "$closure" "$D/metal.audit"
 for name in Multiboot2 LongMode CR3 GDT IDT COM1 VGA Host; do
     grep -Fq "(axiom $name " "$D/metal.audit"
     grep -q "^trust Metal .*Metal[.]$name" "$D/metal.audit"
 done
 # Check costs in both modes and audit the two host builds that use
 # the verifier's instruction set. Compare raw Release output as well.
-"$D/blade1" --mode=dev --nonfunc "$source" -o "$D/metal-dev"
-"$D/blade_rel" --mode=release --nonfunc "$source" -o "$D/metal"
-"$D/blade_rel" build "$source" -o "$d/audited"
+set -- --nonfunc --sans-io MetalImage "$core" "$adapter"
+"$D/blade1" --mode=dev "$@" -o "$D/metal-dev"
+"$cc" --mode=release "$@" -o "$D/metal"
+"$cc" build "$@" -o "$d/audited"
+"$cc" build "$core" "$adapter" -o "$d/plain"
+cmp "$d/plain" "$d/audited"
 for verifier in "$D/blade1" "$D/blade_rel"; do
     "$verifier" verify "$D/metal-dev"
     "$verifier" verify "$d/audited"
@@ -53,27 +68,63 @@ undercut() (
                 fi ;;
         esac
         printf '%s\n' "$line"
-    done <"$source"
+    done
     [ "$selected" = 2 ]
 )
-undercut emit stack 8 >"$d/small.blade"
-"$D/blade1" --mode=dev --nonfunc "$d/small.blade" -o "$d/small"
+undercut emit stack 8 <"$core" >"$d/small.blade"
+"$D/blade1" --mode=dev --nonfunc --sans-io MetalImage "$d/small.blade" "$adapter" -o "$d/small"
 status=0
-"$D/blade_rel" verify "$d/small" || status=$?
+"$cc" verify "$d/small" || status=$?
 [ "$status" = 8 ]
 for budget in heap steps; do
-    undercut main "$budget" 1 >"$d/small.blade"
+    undercut main "$budget" 1 <"$adapter" >"$d/small.blade"
     expected=52
     if [ "$budget" = steps ]; then expected=53; fi
     status=0
-    "$D/blade_rel" --mode=release --nonfunc "$d/small.blade" -o "$d/rejected" 2>"$d/log" || status=$?
+    "$cc" --mode=release --nonfunc --sans-io MetalImage "$core" "$d/small.blade" \
+        -o "$d/rejected" 2>"$d/log" || status=$?
     [ "$status" = "$expected" ] && [ ! -f "$d/rejected" ] || exit 1
     grep -q "^$budget budget: main" "$d/log"
 done
 
-"$D/blade_rel" fmt "$fixture" >"$bad"; cmp "$bad" "$fixture"
+# The core may not regain raw memory access, even in a private helper.
+while IFS= read -r line; do
+    printf '%s\n' "$line"
+    case $line in
+        '  (import)')
+            printf '%s\n' '  (fn alias (params (b (slice u8))) u64' \
+                '    (uses (read b)) (bounds (stack 88) (steps 41))' \
+                '    (body (return (at (view-as u64 b) 0))))' ;;
+    esac
+done <"$core" >"$d/impure.blade"
+status=0
+"$cc" audit --sans-io MetalImage "$d/impure.blade" "$adapter" >"$d/out" 2>"$d/log" || status=$?
+[ "$status" = 56 ]
+grep -Fxq 'sans-io: MetalImage.alias: view-as' "$d/log"
+
+# Exercise an unaligned image between two sentinels without the Linux host.
+cat >"$d/probe.blade" <<'EOF'
+(module ImageProbe (export main) (import MetalImage)
+  (fn main (params) u64 (bounds (stack 26240) (steps 1500000))
+    (body
+      (var buf (array u8 24578))
+      (put buf 0 18)
+      (put buf 24577 52)
+      (call build-image (window buf 1 Size))
+      (assert (== (at buf 0) 18))
+      (assert (== (at buf 24577) 52))
+      (assert (inspect-image (window buf 1 Size)))
+      (assert (not (inspect-image (window buf 1 24575))))
+      (assert (not (inspect-image (window buf 1 24577))))
+      (put buf 0x405 1)
+      (assert (not (inspect-image (window buf 1 Size))))
+      (return 0))))
+EOF
+"$cc" build --nonfunc --sans-io ImageProbe "$core" "$d/probe.blade" -o "$d/probe"
+"$d/probe"
+
 "$D/blade1" --mode=dev --nonfunc "$fixture" -o "$D/image-fixture"
-"$D/blade_rel" --mode=release --nonfunc "$fixture" -o "$d/fixture-rel"
+"$cc" --mode=release --nonfunc "$fixture" -o "$d/fixture-rel"
 "$D/image-fixture" <"$image"
 "$d/fixture-rel" <"$image"
 count=0
@@ -113,6 +164,7 @@ for pos in 232 255 0x82a 0xfff; do change "$pos" 01; done
 "$D/image-fixture" 196 1 <"$image" >"$d/arch"
 "$D/image-fixture" 204 1 <"$d/arch" >"$bad"
 reject 4 architecture
+[ "$count" -eq 61 ]
 
 # Check the independent guest probes too. Each altered operand must
 # trip a Blade assertion even when Metal is not involved in inspection.
@@ -122,5 +174,5 @@ for pos in 204 0x20c 0x21e 0x276 0x320 0x4830; do
     "$D/image-fixture" <"$bad" || status=$?
     [ "$status" = 255 ] || exit 1
 done
-printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d host_audits=4 guest_controls=6 budget_controls=3 checks=%d\n' \
-    "$count" "$((2048 + 256 + 8 + count + 4 + 6 + 3))"
+printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d host_audits=4 guest_controls=6 budget_controls=3 image_controls=7 checks=%d\n' \
+    "$count" "$((2048 + 256 + 8 + count + 4 + 6 + 3 + 7))"
