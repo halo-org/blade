@@ -1,6 +1,6 @@
 (module WebSocket
   (export Ws WsKind WsEvent ws-open ws-read ws-start ws-write ws-closed ws-mask)
-  (import Utf8)
+  (import)
 
   (meta framing
     "RFC 6455 sections 5-8, after the handshake, without extensions. The endpoint can send and receive independently. Both messages and individual frames are limited to 65536 bytes, control frames to 125. The caller owns the transport, mask entropy, timers, Pong and Close replies. Do not edit the connection state directly.")
@@ -27,7 +27,8 @@
     (kind u8 8)
     (used u8 9)
     (width u8 10)
-    (scalar (array u8 4) 11))
+    (lead u8 11)
+    (second u8 12))
 
   (struct Ws (layout 240 8)
     (rx Stream 0)
@@ -96,29 +97,41 @@
       (return true)))
 
   (meta utf8
-    "Carry only the partial scalar across text fragments. The shared UTF-8 decoder checks complete scalars, including overlong forms, surrogates and the Unicode upper bound. A final fragment may not leave a partial scalar.")
+    "Carry only the first two bytes of a partial scalar across fragments. Lead bytes C2..F4 set the width. E0 and F0 require a minimum second byte to exclude overlong forms, ED and F4 a maximum to exclude surrogates and values above U+10FFFF. Check these limits when the scalar completes.")
 
   (fn text-valid (params (r (ref Stream)) (data (slice u8)) (final bool)) bool
     (uses (write r) (read data))
-    (bounds (stack 304) (heap 0) (steps 755236877))
+    (bounds (stack 80) (heap 0) (steps 8126492))
 
     (body
-      (for i 0 65536
+      (let n (len data))
+      (when (> n 65536) (body (return false)))
+      (for i 0 n
+        (invariant (<= i n))
         (body
-          (when (== i (len data)) (body (return (or (not final) (== r.used 0)))))
           (let b (at data i))
           (if (== r.used 0)
             (body
-              (when (or (> b 244) (and (>= b 128) (< b 194))) (body (return false)))
+              (when (or (> b 0xf4) (and (>= b 0x80) (< b 0xc2))) (body (return false)))
+              (set! r.lead b)
               (set! r.width
-                (+ 1 (+ (u8 (>= b 194)) (+ (u8 (>= b 224)) (u8 (>= b 240)))))))
+                (+ 1 (+ (u8 (>= b 0xc2)) (+ (u8 (>= b 0xe0)) (u8 (>= b 0xf0)))))))
             (body
-              (when (!= (& b 192) 128) (body (return false)))))
-          (put r.scalar r.used b)
+              (when (!= (& b 0xc0) 0x80) (body (return false)))
+              (when (== r.used 1) (body (set! r.second b)))))
           (set! r.used (+ r.used 1))
           (when (== r.used r.width)
             (body
-              (when (== (field (decode-scalar r.scalar 0) width) 0)
+              (when
+                (or
+                  (and (== r.lead 0xe0) (< r.second 0xa0))
+                  (and (== r.lead 0xed) (>= r.second 0xa0)))
+                (body
+                  (return false)))
+              (when
+                (or
+                  (and (== r.lead 0xf0) (< r.second 0x90))
+                  (and (== r.lead 0xf4) (>= r.second 0x90)))
                 (body
                   (return false)))
               (set! r.used 0)))))
@@ -138,7 +151,7 @@
 
   (fn check-close (params (data (slice u8)) (from-server bool)) u16
     (uses (read data))
-    (bounds (stack 392) (heap 0) (steps 755236971))
+    (bounds (stack 168) (heap 0) (steps 8126586))
 
     (body
       (when (== (len data) 0) (body (return 0)))
@@ -164,7 +177,7 @@
     (params (r (ref Stream)) (op u8) (final bool) (data (slice u8)) (from-server bool))
     u16
     (uses (write r) (read data))
-    (bounds (stack 424) (heap 0) (steps 1510473904))
+    (bounds (stack 200) (heap 0) (steps 16253134))
 
     (body
       (when (== op 8) (body (return (check-close data from-server))))
@@ -176,15 +189,18 @@
       (return 0)))
 
   (fn extension (params (value u8)) u64
-    (bounds (stack 16) (heap 0) (steps 15))
+    (bounds (stack 16) (heap 0) (steps 17))
+    (spec
+      (ensures (<= result 8)))
 
     (body
       (when (== value 126) (body (return 2)))
-      (return (select (== value 127) 8 0))))
+      (when (== value 127) (body (return 8)))
+      (return 0)))
 
   (fn read-length (params (s (ref Ws)) (capacity u64)) u16
     (uses (write s))
-    (bounds (stack 88) (heap 0) (steps 275))
+    (bounds (stack 88) (heap 0) (steps 277))
 
     (body
       (let op (& (at s.header 0) 15))
@@ -212,7 +228,7 @@
 
   (fn read-header (params (s (ref Ws)) (src (slice u8)) (capacity u64)) u64
     (uses (write s) (read src))
-    (bounds (stack 160) (heap 0) (steps 6280))
+    (bounds (stack 160) (heap 0) (steps 6336))
 
     (body
       (for i 0 14
@@ -245,9 +261,15 @@
 
       (return 14)))
 
-  (fn read-payload (params (s (ref Ws)) (src (slice u8)) (out (mut-slice u8))) u64
+  (fn read-payload
+    (params
+      (s (ref Ws))
+      (src (slice u8))
+      (out (mut-slice u8))
+      (control bool)
+      (base u64)) u64
     (uses (write s out) (read src))
-    (bounds (stack 128) (heap 0) (steps 2556012))
+    (bounds (stack 128) (heap 0) (steps 3407980))
 
     (body
       (var n u64 (- s.length s.offset))
@@ -262,13 +284,18 @@
         (body
           (when (== i n) (body (return n)))
           (let index (+ s.offset i))
-          (put out index (^ (at src i) (key-byte key index)))))
+          (let b (^ (at src i) (key-byte key index)))
+          (if control
+            (body
+              (put s.control index b))
+            (body
+              (put out (+ base index) b)))))
 
       (return n)))
 
   (fn receive (params (s (ref Ws)) (src (slice u8)) (message (mut-slice u8))) WsEvent
     (uses (write s message) (read src))
-    (bounds (stack 808) (heap 0) (steps 1513036432))
+    (bounds (stack 584) (heap 0) (steps 27794284))
 
     (body
       (when (!= s.error 0) (body (return (WsEvent 0 0 WsKind.Error s.error))))
@@ -278,18 +305,13 @@
       (when (< s.have s.need) (body (return (WsEvent head 0 WsKind.More 0))))
       (let op (& (at s.header 0) 15))
       (let final (>= (at s.header 0) 128))
-      (let base (select (>= op 8) (u64 0) s.rx.size))
-      (var payload (mut-slice u8))
-      (if (>= op 8)
+      (let control (>= op 8))
+      (let base (select control (u64 0) s.rx.size))
+      (when (and (not control) (> (+ base s.length) (len message)))
         (body
-          (set! payload (window s.control 0 s.length)))
-        (body
-          (when (> (+ base s.length) (len message))
-            (body
-              (set! s.error 1009)
-              (return (WsEvent head 0 WsKind.Error s.error))))
-          (set! payload (window message base s.length))))
-      (let n (read-payload s (window src head (- (len src) head)) payload))
+          (set! s.error 1009)
+          (return (WsEvent head 0 WsKind.Error s.error))))
+      (let n (read-payload s (window src head (- (len src) head)) message control base))
       (let consumed (+ head n))
       (set! s.offset (+ s.offset n))
       (when (< s.offset s.length) (body (return (WsEvent consumed 0 WsKind.More 0))))
@@ -298,13 +320,21 @@
       (set! s.need 2)
       (let kind
         (select final (select (== op 0) s.rx.kind (u8 op)) (u8 WsKind.Fragment)))
-      (set! s.error (advance (ref s.rx) op final payload (not s.server)))
-      (when (!= s.error 0) (body (return (WsEvent consumed 0 WsKind.Error s.error))))
+      (let length s.length)
       (var code u16 0)
+      (when (not control)
+        (body
+          (set! s.error
+            (advance (ref s.rx) op final (window message base length) false))))
       (when (== op 8)
         (body
-          (set! s.received true)
-          (set! code (close-status payload))))
+          (let data (window s.control 0 length))
+          (set! s.error (check-close data (not s.server)))
+          (when (== s.error 0)
+            (body
+              (set! s.received true)
+              (set! code (close-status data))))))
+      (when (!= s.error 0) (body (return (WsEvent consumed 0 WsKind.Error s.error))))
       (return (WsEvent consumed (select final (+ base s.length) (u64 0)) kind code))))
 
   (meta reading
@@ -312,7 +342,7 @@
 
   (fn ws-read (params (s (ref Ws)) (src (slice u8)) (message (mut-slice u8))) WsEvent
     (uses (write s message) (read src))
-    (bounds (stack 880) (heap 0) (steps 1513036465))
+    (bounds (stack 656) (heap 0) (steps 27794317))
     (spec
       (requires (disjoint s src message) (ws.reader s message))
       (ensures (<= result.consumed (len src)) (ws.event (old s) src message result s)))
@@ -329,7 +359,7 @@
 
   (fn make-prefix (params (s (ref Ws)) (op u8) (final bool) (n u64) (key u32)) u64
     (uses (write s))
-    (bounds (stack 128) (heap 0) (steps 388))
+    (bounds (stack 128) (heap 0) (steps 390))
 
     (body
       (let client (not s.server))
@@ -360,7 +390,7 @@
   (fn ws-start (params (s (ref Ws)) (op u8) (final bool) (data (slice u8)) (key u32))
     bool
     (uses (write s) (read data))
-    (bounds (stack 504) (heap 0) (steps 1510474410))
+    (bounds (stack 280) (heap 0) (steps 16253642))
     (spec
       (requires (disjoint s data) (ws.writer s))
       (ensures (select result (ws.queued (old s) op final data key s) (unchanged s))))
@@ -387,7 +417,10 @@
     (bounds (stack 120) (heap 0) (steps 4850728))
     (spec
       (requires (disjoint s data out) (ws.pending-data s data))
-      (ensures (<= result (len out)) (== (+ result s.pending) (old s.pending))))
+      (ensures
+        (<= result (len out))
+        (<= result 65550)
+        (== (+ result s.pending) (old s.pending))))
 
     (body
       (when (!= (len data) s.payload) (body (return 0)))

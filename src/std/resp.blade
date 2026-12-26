@@ -55,6 +55,7 @@
     (data (slice u8) 16))
 
   (fn aggregate (params (k RespKind)) bool
+    (uses (read k))
     (bounds (stack 24) (heap 0) (steps 13))
 
     (body
@@ -63,17 +64,18 @@
   (meta nesting
     "Each stack entry counts children not yet complete. Push a nonempty aggregate without charging its parent. Completing a leaf can finish all sixteen levels. A null array is a scalar.")
 
-  (fn accept (params (r (ref RespReader)) (k RespKind) (v i64)) bool
+  (fn accept (params (r (ref RespReader))) bool
     (uses (write r))
     (bounds (stack 72) (heap 0) (steps 740))
 
     (body
-      (when (and (aggregate k) (>= v 0))
+      (when (and (aggregate r.tag) (>= r.value 0))
         (body
-          (when (or (>= r.depth 16) (> v 4096)) (body (return false)))
-          (when (> v 0)
+          (when (or (>= r.depth 16) (> r.value 4096)) (body (return false)))
+          (when (> r.value 0)
             (body
-              (put r.left r.depth (* (u64 v) (select (== k RespKind.Map) 2 1)))
+              (put r.left r.depth
+                (* (u64 r.value) (select (== r.tag RespKind.Map) 2 1)))
               (assert (< r.depth 16))
               (set! r.depth (+ r.depth 1))
               (return true)))))
@@ -161,7 +163,7 @@
 
   (fn consume (params (r (ref RespReader)) (b u8) (i u64)) bool
     (uses (write r))
-    (bounds (stack 120) (heap 0) (steps 1158))
+    (bounds (stack 104) (heap 0) (steps 1156))
 
     (body
       (let p r.phase)
@@ -197,27 +199,28 @@
               (set! r.phase (select (== r.magnitude 0) Phase.CR Phase.Payload))
               (return true)))
           (set! r.phase Phase.Tag)
-          (return (accept r r.tag r.value))))
+          (return (accept r))))
       (return (decimal r b))))
 
   (fn scan (params (r (ref RespReader)) (src (slice u8))) u16
     (uses (write r) (read src))
-    (bounds (stack 168) (heap 0) (steps 80739128))
+    (bounds (stack 152) (heap 0) (steps 80542527))
 
     (body
       (for i 0 65535
+        (invariant (<= i 65535))
         (body
           (when (== i (len src)) (body (return (u16 i))))
           (assert (< r.frame 65535))
           (set! r.frame (+ r.frame 1))
-          (when (not (consume r (at src i) i))
+          (if (consume r (at src i) i)
             (body
-              (set! r.event RespKind.Bad)
-              (return (u16 (+ i 1)))))
-          (when (== r.phase Phase.Tag)
+              (when (== r.phase Phase.Tag)
+                (body
+                  (set! r.event r.tag)
+                  (when (== r.depth 0) (body (set! r.frame 0))))))
             (body
-              (set! r.event r.tag)
-              (when (== r.depth 0) (body (set! r.frame 0)))))
+              (set! r.event RespKind.Bad)))
           (when (== r.frame 65535) (body (set! r.event RespKind.Bad)))
           (when (!= r.event RespKind.More) (body (return (u16 (+ i 1)))))))
 
@@ -228,7 +231,7 @@
 
   (fn resp-read (params (r (ref RespReader)) (src (slice u8)) (final bool)) u64
     (uses (write r) (read src))
-    (bounds (stack 208) (heap 0) (steps 80739182))
+    (bounds (stack 192) (heap 0) (steps 80542581))
     (spec
       (ensures (<= result 65535)))
 
@@ -290,26 +293,29 @@
 
   (fn item (params (v RespValue) (out (mut-slice u8)) (base u64) (writing bool)) u64
     (uses (read v) (write out))
-    (bounds (stack 208) (heap 0) (steps 1049906))
+    (bounds (stack 208) (heap 0) (steps 1049898))
 
     (body
-      (let k v.kind)
       (let n (len v.data))
-      (let line (or (== k RespKind.Simple) (== k RespKind.Error)))
-      (let bulk (and (== k RespKind.Bulk) (== v.value 0)))
+      (let line (or (== v.kind RespKind.Simple) (== v.kind RespKind.Error)))
+      (let bulk (and (== v.kind RespKind.Bulk) (== v.value 0)))
       (var tmp (array u8 20))
       (var width u64 0)
-      (when (== k RespKind.Boolean)
+      (when (== v.kind RespKind.Boolean)
         (body
           (put tmp 0 (select (== v.value 0) 102 116))
           (set! width 1)))
-      (when (or (== k RespKind.Bulk) (or (== k RespKind.Integer) (aggregate k)))
+      (when
+        (or
+          (== v.kind RespKind.Bulk)
+          (or (== v.kind RespKind.Integer) (aggregate v.kind)))
         (body
           (set! width (digits tmp (select bulk (i64 n) v.value)))))
-      (let size (+ (+ (+ 3 width) n) (* 2 (u64 bulk))))
+      (let size (+ (+ (select bulk 5 3) width) n))
+      (let tail (- (+ base size) 2))
       (when writing
         (body
-          (put out base k)
+          (put out base v.kind)
           (for i 0 20
             (body
               (when (< i width) (body (put out (+ base (- width i)) (at tmp i))))))
@@ -318,9 +324,9 @@
             (body
               (put out (+ base (+ width 1)) 13)
               (put out (+ base (+ width 2)) 10)))
-          (put out (- (+ base size) 2) 13)
-          (put out (- (+ base size) 1) 10)))
-      (let start (- (- (+ base size) 2) n))
+          (put out tail 13)
+          (put out (+ tail 1) 10)))
+      (let start (- tail n))
       (assert (<= n 32768))
       (for i 0 n
         (body
@@ -335,7 +341,7 @@
 
   (fn encode (params (values (slice RespValue)) (out (mut-slice u8)) (writing bool)) u16
     (uses (read values) (write out))
-    (bounds (stack 408) (heap 0) (steps 22955053690))
+    (bounds (stack 408) (heap 0) (steps 22954966310))
 
     (body
       (var r RespReader)
@@ -344,7 +350,9 @@
         (body
           (when (== i (len values)) (body (return 0)))
           (let v (at values i))
-          (when (not (and (valid v) (accept (ref r) v.kind v.value))) (body (return 0)))
+          (set! r.tag v.kind)
+          (set! r.value v.value)
+          (when (not (and (valid v) (accept (ref r)))) (body (return 0)))
           (let n (item v out total writing))
           (when (or (== n 0) (> (+ total n) 65535)) (body (return 0)))
           (set! total (+ total n))
@@ -356,7 +364,7 @@
 
   (fn resp-size (params (values (slice RespValue))) u64
     (uses (read values))
-    (bounds (stack 472) (heap 0) (steps 22955053701))
+    (bounds (stack 472) (heap 0) (steps 22954966321))
     (spec
       (ensures (<= result 65535)))
 
@@ -366,7 +374,7 @@
 
   (fn resp-write (params (out (mut-slice u8)) (values (slice RespValue))) u64
     (uses (read values) (write out))
-    (bounds (stack 512) (heap 0) (steps 45910107420))
+    (bounds (stack 512) (heap 0) (steps 45909932660))
     (spec
       (ensures (<= result 65535)))
 

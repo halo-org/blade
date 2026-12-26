@@ -98,57 +98,55 @@
   (meta compression
     "Each pointer must target a complete earlier segment outside the header. Move the read ceiling to the start of the current segment, so even an intervening label cannot lead back to a pointer. Limit all chains to 16 hops and 127 nonempty labels plus a root. Only bytes through the first pointer count against RDLENGTH. Return the last inline byte index relative to the initial segment. It fits u8 even when a pointer to the root extends a 254-byte prefix. A zero name size signals failure.")
 
-  (fn expand (params (src (slice u8)) (segment u64) (allow bool) (name (ref DnsName)))
-    u8
+  (fn expand (params (src (slice u8)) (pos u64) (allow bool) (name (ref DnsName))) u8
     (uses (read src) (write name))
-    (bounds (stack 152) (heap 0) (steps 196455))
+    (bounds (stack 152) (heap 0) (steps 162047))
 
     (body
       (set! name.size 0)
       (var limit u64 (len src))
       (when (> limit 65535) (body (return 0)))
-      (var i u64 segment)
+      (var segment u64 pos)
+      (var i u64 pos)
       (var last u64 0)
       (var size u64 0)
       (var hops u64 0)
       (for step 0 144
+        (invariant (<= step 144))
         (body
           (when (>= i limit) (body (return 0)))
-          (let tag (u64 (at src i)))
-          (if (>= tag 192)
+          (if (>= (at src i) 192)
             (body
               (when (or (not allow) (or (== hops 16) (< (- limit i) 2)))
                 (body
                   (return 0)))
-              (let target (& (u64 (be16 src i)) 0x3fff))
-              (when (or (< target 12) (>= target segment)) (body (return 0)))
               (when (== hops 0) (body (set! last (- (+ i 1) segment))))
+              (set! i (& (u64 (be16 src i)) 0x3fff))
+              (when (or (< i 12) (>= i segment)) (body (return 0)))
               (set! limit segment)
-              (set! segment target)
-              (set! i target)
+              (set! segment i)
               (set! hops (+ hops 1)))
             (body
-              (when (or (> tag 63) (or (>= tag (- limit i)) (>= (+ size tag) 255)))
+              (let width (u64 (+ 1 (at src i))))
+              (when (> width 64) (body (return 0)))
+              (when (or (> width (- limit i)) (> (+ size width) 255)) (body (return 0)))
+              (assert (<= width 64))
+              (for j 0 width
                 (body
-                  (return 0)))
-              (put name.labels size tag)
-              (when (== tag 0)
-                (body
-                  (set! name.size (u8 (+ size 1)))
-                  (return (u8 (select (== hops 0) (- i segment) last)))))
-              (assert (<= tag 63))
-              (for j 0 tag
-                (body
-                  (put name.labels (+ (+ size 1) j) (at src (+ (+ i 1) j)))))
+                  (put name.labels (+ size j) (at src (+ i j)))))
 
-              (set! size (+ size (+ tag 1)))
-              (set! i (+ i (+ tag 1)))))))
+              (set! size (+ size width))
+              (when (== width 1)
+                (body
+                  (set! name.size (u8 size))
+                  (return (u8 (select (== hops 0) (- i segment) last)))))
+              (set! i (+ i width))))))
 
       (return 0)))
 
   (fn dns-read-name (params (src (slice u8)) (pos u64) (name (ref DnsName))) u64
     (uses (read src) (write name))
-    (bounds (stack 208) (heap 0) (steps 196475))
+    (bounds (stack 208) (heap 0) (steps 162067))
     (spec
       (ensures (<= result 256)))
 
@@ -199,7 +197,7 @@
 
   (fn dns-read-question (params (src (slice u8)) (pos u64) (q (ref DnsQuestion))) u64
     (uses (read src) (write q))
-    (bounds (stack 264) (heap 0) (steps 196568))
+    (bounds (stack 264) (heap 0) (steps 162160))
     (spec
       (ensures (<= result 260)))
 
@@ -249,27 +247,33 @@
 
   (fn read-data (params (src (slice u8)) (start u64) (rec (ref DnsRecord))) bool
     (uses (read src) (write rec))
-    (bounds (stack 240) (heap 0) (steps 1966083))
+    (bounds (stack 240) (heap 0) (steps 1931674))
 
     (body
-      (when (and (!= rec.kind 5) (!= rec.kind 33))
+      (let cname (== rec.kind 5))
+      (when (and (not cname) (!= rec.kind 33))
         (body
           (return (valid-data rec.kind rec.data))))
-      (var i u64 start)
-      (when (== rec.kind 33)
+      (when (not cname)
         (body
           (when (< (len rec.data) 7) (body (return false)))
-          (set! rec.priority (be16 src i))
-          (set! rec.weight (be16 src (+ i 2)))
-          (set! rec.port (be16 src (+ i 4)))
-          (set! i (+ i 6))))
+          (set! rec.priority (be16 src start))
+          (set! rec.weight (be16 src (+ start 2)))
+          (set! rec.port (be16 src (+ start 4)))))
       (let end (+ start (len rec.data)))
-      (let last (expand (window src 0 end) i (== rec.kind 5) (ref rec.target)))
-      (return (and (!= (field rec.target size) 0) (== (+ (u64 last) 1) (- end i))))))
+      (let last
+        (expand
+          (window src 0 end)
+          (select cname start (+ start 6)) cname
+          (ref rec.target)))
+      (return
+        (and
+          (!= (field rec.target size) 0)
+          (== (+ (u64 last) (select cname 1 7)) (len rec.data))))))
 
   (fn dns-read-record (params (src (slice u8)) (pos u64) (rec (ref DnsRecord))) u64
     (uses (read src) (write rec))
-    (bounds (stack 328) (heap 0) (steps 2162773))
+    (bounds (stack 328) (heap 0) (steps 2093956))
     (spec
       (ensures (<= result 65535)))
 
@@ -360,7 +364,7 @@
 
   (fn match-size (params (query (slice u8)) (response (slice u8))) u8
     (uses (read query response))
-    (bounds (stack 864) (heap 0) (steps 407072))
+    (bounds (stack 864) (heap 0) (steps 338256))
 
     (body
       (var a DnsHeader)
@@ -383,7 +387,7 @@
 
   (fn dns-match (params (query (slice u8)) (response (slice u8))) u64
     (uses (read query response))
-    (bounds (stack 904) (heap 0) (steps 407090))
+    (bounds (stack 904) (heap 0) (steps 338274))
     (spec
       (ensures (<= result 271)))
 
