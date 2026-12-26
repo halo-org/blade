@@ -72,23 +72,23 @@
 
     (body
       (let from (phase l slot))
-      (if (== to SlotState.SubmittedToKernel)
+      (cond
+        (on (== to SlotState.SubmittedToKernel)
+          (body
+            (assert (== from SlotState.Free))
+            (var n u64 (+ l.issued 1))
+            (assert (<= n 8))
+            (assert (<= l.reaped n))
+            (set! l.issued n)))
+        (on (== to SlotState.Completed)
+          (body
+            (assert (== from SlotState.SubmittedToKernel))
+            (var n u64 (+ l.reaped 1))
+            (assert (<= n l.issued))
+            (set! l.reaped n)))
         (body
-          (assert (== from SlotState.Free))
-          (var n u64 (+ l.issued 1))
-          (assert (<= n 8))
-          (assert (<= l.reaped n))
-          (set! l.issued n))
-        (body
-          (if (== to SlotState.Completed)
-            (body
-              (assert (== from SlotState.SubmittedToKernel))
-              (var n u64 (+ l.reaped 1))
-              (assert (<= n l.issued))
-              (set! l.reaped n))
-            (body
-              (assert (== to SlotState.Free))
-              (assert (== from SlotState.Completed))))))
+          (assert (== to SlotState.Free))
+          (assert (== from SlotState.Completed))))
       (let bits (<< (u64 (^ from to)) (* slot 2)))
       (var word u64 (^ l.phases bits))
       (assert (<= word 65535))
@@ -111,28 +111,26 @@
     (bounds (stack 512) (steps 65536))
 
     (body
-      (var previous u8 0)
-      (assert (<= (len jobs) 8))
-      (for i 0 8
+      (var previous UringOp UringOp.Nop)
+      (let count (len jobs))
+      (assert (<= count 8))
+      (for i 0 count
         (body
-          (when (>= i (len jobs)) (body (return (!= previous UringOp.PollIn))))
           (let j (at jobs i))
           (when (and (== previous UringOp.PollIn) (!= j.op UringOp.Cancel))
             (body
               (return false)))
-          (when (== j.op UringOp.Cancel)
+          (cond
+            (on (== j.op UringOp.Cancel)
+              (body
+                (when (or (== previous UringOp.Nop) (== previous UringOp.Cancel))
+                  (body
+                    (return false)))))
+            (on (or (== j.op UringOp.Read) (== j.op UringOp.Write))
+              (body
+                (when (> (len j.buf) 8192) (body (return false)))))
             (body
-              (when (or (== previous UringOp.Nop) (== previous UringOp.Cancel))
-                (body
-                  (return false)))))
-          (if (or (== j.op UringOp.Read) (== j.op UringOp.Write))
-            (body
-              (when (> (len j.buf) 8192) (body (return false))))
-            (body
-              (when
-                (and
-                  (!= j.op UringOp.Nop)
-                  (and (!= j.op UringOp.Cancel) (!= j.op UringOp.PollIn)))
+              (when (and (!= j.op UringOp.Nop) (!= j.op UringOp.PollIn))
                 (body
                   (return false)))))
           (set! previous j.op)))
@@ -356,11 +354,9 @@
       (ensures (implies (== result 0) (all-completed jobs))))
 
     (body
-      (when
-        (or (or (== width 0) (> width 8)) (or (== (len jobs) 0) (> (len jobs) 4096)))
-        (body
-          (return 22)))
       (let total (len jobs))
+      (when (or (== width 0) (> width 8)) (body (return 22)))
+      (when (or (== total 0) (> total 4096)) (body (return 22)))
       (var at-job u64 0)
       (while (< at-job total)
         (decreases (- total at-job))
@@ -383,11 +379,7 @@
         (body
           (let left (- total at-job))
           (let n (select (< left width) left width))
-          (call batch
-            (ref ring)
-            (window jobs at-job n)
-            (+ 1 at-job)
-            (window data 0 65536))
+          (call batch (ref ring) (window jobs at-job n) (+ 1 at-job) data)
           (set! at-job (+ at-job n))))
 
       (assert (== (syscall2 11 b 4096) 0))
