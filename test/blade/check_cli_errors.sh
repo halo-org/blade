@@ -16,6 +16,22 @@ nf=test/blade/nonfunc
 cp test/blade/ct_verify_entry.blade "$good"
 ln -s source "$d/link"
 
+# Both spellings must succeed silently on stderr and print the same help.
+for cc in blade1 blade_rel; do
+    for flag in --help -h; do
+        if ! "$bin/$cc" "$flag" >"$d/$cc.$flag" 2>"$d/help.err" || [ -s "$d/help.err" ]; then
+            cat "$d/help.err" >&2
+            echo "$cc $flag: expected exit 0 and no stderr" >&2
+            exit 1
+        fi
+    done
+    cmp "$d/$cc.--help" "$d/$cc.-h"
+done
+cmp "$d/blade1.--help" "$d/blade_rel.--help"
+grep -Fq 'Usage:' "$d/blade1.--help"
+grep -Fq 'blade build examples/fizzbuzz.blade src/std/io.blade -o fizzbuzz' "$d/blade1.--help"
+grep -Fq 'blade verify fizzbuzz' "$d/blade1.--help"
+
 # Invalid source files live outside the canonical fixture set.
 program() {
     printf '(module Demo (export %s) (import) (fn %s (params) u64 (bounds (stack 128) (steps 64)) (body (return %s))))\n' \
