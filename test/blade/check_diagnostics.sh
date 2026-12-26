@@ -197,7 +197,7 @@ cat >"$d/match_dup.blade" <<'EOF'
 EOF
 expect_diag match-dup 36 'error[E036]:' "duplicate 'match' arm" ':::' 'first matched here' -- build "$d/match_dup.blade" -o "$d/out.elf"
 
-# 7. Audit / contracts, generics, proofs, nonfunc, sans-io
+# 7. Audit / contracts, generics, proofs, nonfunc, purity
 cat >"$d/audit_taut.blade" <<'EOF'
 (module A (export f) (import)
   (fn f (params (x u64)) u64 (bounds (stack 64) (steps 64))
@@ -235,11 +235,11 @@ EOF
 expect_diag nonfunc-steps 53 'steps budget: work' 'error[E053]:' 'declared steps budget is 10 steps, requires at least 30 steps' "increase '(steps ...)' to at least 30" -- build --nonfunc "$d/nf_steps.blade" -o "$d/out.elf"
 
 cat >"$d/sans_io.blade" <<'EOF'
-(module Pure (export main) (import)
+(module Pure (pure) (export main) (import)
   (fn main (params) u64 (uses linux) (bounds (stack 64) (steps 64))
     (body (call write 1 "hi") (return 0))))
 EOF
-expect_diag sans-io-linux 56 'sans-io: Pure.main: linux' 'error[E056]:' ':2:' '^' -- build --sans-io Pure "$d/sans_io.blade" -o "$d/out.elf"
+expect_diag pure-linux 56 'pure: Pure.main: linux' 'error[E056]:' ':2:' '^' ':::' 'pure module declared here' -- build "$d/sans_io.blade" -o "$d/out.elf"
 
 # 8. Manifest & Cache
 cat >"$d/manifest.blade" <<'EOF'

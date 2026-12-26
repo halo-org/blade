@@ -63,7 +63,8 @@ does not establish that a backend supports it.
 `audit` accepts full S1, requires a `spec` on exported functions and
 rejects some vacuous contracts. It prints compact exports, axioms and
 transitive trust, including private assumptions in imported modules.
-Missing modules appear as external dependencies.
+Missing modules appear as external dependencies unless the inputs include
+a [pure module](#sans-io).
 
 ```sh
 build/blade_rel audit examples/fizzbuzz.blade src/std/io.blade
@@ -182,21 +183,38 @@ not nested checked objects, arrays of them or enum payloads containing them.
 
 ### Sans-I/O
 
-`--sans-io MODULE` starts from every concrete function in the named module,
-including private ones. Direct follows specialized calls through all
-branches. It permits explicit storage, pure primitives and traps. It
-rejects ambient I/O, tracing, nonzero heap budgets, participating modules
-with axioms, reachable trust, unknown calls and call cycles. A policy
-failure exits 56 before publication.
+A [pure module](language.md#modules-and-functions) declares its boundary
+in the source. Give `check` and `audit` the complete set of providers when
+any input declares `(pure)`. Direct resolves imports and specializes calls
+before checking each marked module. The same check applies to builds in
+all modes and to each selected manifest row. A manifest descriptor cannot
+itself declare `(pure)`.
 
-Declare aggregate access in `uses`. Write through locals or named `write`
-parameters, not computed aliases. Distinct names do not guarantee disjoint
-memory. The caller must provide disjoint mutable storage and keep borrowed
-slices alive. This policy does not prove termination or protocol behavior.
+Direct starts from every function in the module, even private and unused
+functions. It follows calls through all branches and checks both the
+module defining a template and the module instantiating it. A template
+needs a concrete instance. Pure code can use explicit storage, arithmetic
+and traps. It cannot depend on ambient I/O, raw pointers, heap allocation,
+nonzero heap budgets, axioms, trust, unresolved calls or call cycles.
+Trace mode cannot instrument a function in this closure. A violation
+exits with E056 before cache or image publication.
 
-Use `audit --sans-io MODULE` to list checked functions apart from declared
-trust. Put `--status` or `--strict` before `--sans-io`. Each selected row
-must pass. See [protocol replay](../examples/README.md#replay-a-protocol-without-io).
+Declare each aggregate parameter once in `uses`. Write through local
+variables or named `write` parameters. Direct checks calls into the
+boundary too. A mutable argument must have a known storage root distinct
+from every other borrowed root. Different slices of one buffer still
+share a root. External callers must provide disjoint mutable storage
+and keep borrowed slices alive. This check does not prove termination
+or protocol behavior.
+
+`audit` prints a `pure` line per root with the checked functions in
+declaration order. These lines are separate from trust and proof status.
+For example, audit the [protocol replay](../examples/sans_io/replay.blade)
+with its provider:
+
+```sh
+build/blade_rel audit examples/sans_io/replay.blade examples/sans_io/rpc.blade
+```
 
 [Frames](../src/std/frames.blade) separates a protocol from its
 [epoll driver](../src/std/reactor.blade): readiness permits an I/O attempt,
@@ -213,8 +231,8 @@ Imports must form an acyclic graph for dependency hashing.
 
 - `.biface` binds the compilation profile, ordered dependency digests,
   headers including private assumptions, and bodies eligible for
-  specialization. Templates and sans-I/O also bind complete bodies.
-  Sans-I/O includes the root name and policy.
+  specialization. Templates and pure modules also bind complete bodies.
+  The policy digest includes the ordered set of marked roots.
 - A manifest key includes the full manifest bytes, path, row index and
   checking options. Inactive provider contents do not affect the key.
   Switching rows can evict the previous pair.
@@ -222,7 +240,7 @@ Imports must form an acyclic graph for dependency hashing.
   bytes. A different valid key is a miss. Damaged pairs are errors.
 
 A hit supplies evidence, not a verdict. Direct regenerates the conditions
-and replays certificates. It still runs requested invariant and sans-I/O
+and replays certificates. It still runs all required purity and invariant
 checks. See [cache invalidation tests](../test/blade/check_cache.sh).
 
 ### Native image audit
