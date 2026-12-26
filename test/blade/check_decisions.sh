@@ -1,13 +1,5 @@
 #!/bin/sh
-set -eu
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-export LC_ALL=C
-bin=${1:-build}
-[ -x "$bin/blade_rel" ] || ./bootstrap.sh "$bin"
-d=$(mktemp -d "$bin/decisions.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-blade=$bin/blade_rel
+. "${0%/*}/unit_common.sh"
 src=test/blade/decisions.blade
 checks=0 controls=0
 fail() { printf 'decisions: %s\n' "$*" >&2; exit 1; }

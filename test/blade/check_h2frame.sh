@@ -1,14 +1,8 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 lib=src/std/h2frame.blade
 suite=test/blade/std_h2frame.blade
-d=$(mktemp -d "$bin/h2frame.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
 
 # The scalar byte decoders have checkable contracts. The protocol state

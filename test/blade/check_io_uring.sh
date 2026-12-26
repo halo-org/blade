@@ -1,15 +1,9 @@
 #!/bin/sh
 # The standalone image uses the exact slot and batch logic from IoUring.
 # No kernel setup or syscall axiom is needed to exercise ownership.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 cc=$bin/blade_rel
-if [ ! -x "$cc" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/uring.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 lib=src/std/io_uring.blade
 suite=test/blade/std_io_uring.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null

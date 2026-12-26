@@ -1,12 +1,6 @@
 #!/bin/sh
 # Rebuild the prediction table without compiling or importing Parse.
-set -eu
-export LC_ALL=C
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/grammar.XXXXXXXX")
-trap 'rm -rf "$d"' EXIT
+. "${0%/*}/unit_common.sh"
 src=test/blade/check_grammar_table.blade
 grammar=grammar/blade.ebnf
 parser=src/parse.blade

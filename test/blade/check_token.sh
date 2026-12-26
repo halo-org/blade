@@ -1,6 +1,7 @@
 #!/bin/sh
 export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/token.blade
 entry=test/blade/ct_verify_token.blade
 vectors=test/blade/std_token.blade
@@ -21,21 +22,7 @@ done <"$entry" >"$d/leak.blade"
 
 # Subtract one structural step from each public function in isolation.
 for fn in token-issue token-verify; do
-    reduce=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $fn") reduce=yes ;;
-            '    (bounds '*)
-                if [ "$reduce" = yes ]; then
-                    steps=${line##* }
-                    steps=${steps%%')'*}
-                    printf '%s %d))\n' "${line% *}" "$((steps-1))"
-                    reduce=no
-                    continue
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/$fn.blade"
+    lower_bound "$fn" steps <"$lib" >"$d/$fn.blade"
 done
 
 images=0 controls=0
@@ -43,8 +30,7 @@ for mode in --mode=dev --mode=release build; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$@" "$lib" "$entry" -o "$d/ct"
-    "$bin/blade1" verify "$d/ct"
-    "$bin/blade_rel" verify "$d/ct"
+    verify_both 0 "$d/ct"
     "$d/ct"
     images=$((images+1))
     # Only the test driver branches on decoded values. Its tuned non-CT

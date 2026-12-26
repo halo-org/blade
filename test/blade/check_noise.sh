@@ -2,6 +2,7 @@
 # Verify the CT closure separately from the deterministic network tests.
 export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/noise.blade
 entry=test/blade/ct_verify_noise.blade
 vectors=test/blade/std_noise.blade
@@ -14,35 +15,8 @@ for src in "$@" "$lib" "$entry"; do
     test "$(grep -c '^  (fn ' "$src")" -eq "$(grep -Fxc '    (meta ct true)' "$src")"
 done
 
-# Try one less step or byte in a fresh source copy. Keep the actual
-# program and both native verifiers unchanged.
-reduce() {
-    selected=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $1 "*|"  (fn $1") selected=yes ;;
-            '    (bounds '*)
-                if [ "$selected" = yes ]; then
-                    stack=${line#*'(stack '}
-                    stack=${stack%%')'*}
-                    steps=${line##* }
-                    steps=${steps%%')'*}
-                    case $2 in
-                        steps) steps=$((steps-1)) ;;
-                        stack) stack=$((stack-1)) ;;
-                    esac
-                    printf '    (bounds (stack %d) (steps %d))\n' "$stack" "$steps"
-                    selected=no
-                    continue
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/short.blade"
-}
-
 check_image() {
-    "$bin/blade1" verify "$1"
-    "$bin/blade_rel" verify "$1"
+    verify_both 0 "$1"
     "$1"
 }
 
@@ -62,7 +36,7 @@ for tier in --mode=dev build --mode=release; do
     fi
     for fn in noise-init noise-first noise-accept noise-reply noise-complete \
               noise-seal noise-open noise-close; do
-        reduce "$fn" steps
+        lower_bound "$fn" steps <"$lib" >"$d/short.blade"
         status=0
         "$cc" "$tier" --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/bad" 2>"$d/err" || status=$?
         [ "$status" = 53 ] && [ ! -e "$d/bad" ] || exit 1
@@ -73,7 +47,7 @@ for tier in --mode=dev build --mode=release; do
     # one exact peak for each: the nonce helper and the larger tuned receiver.
     fn=prepare
     if [ "$tier" = --mode=release ]; then fn=noise-accept; fi
-    reduce "$fn" stack
+    lower_bound "$fn" stack <"$lib" >"$d/short.blade"
     status=0
     if [ "$tier" = build ]; then
         "$cc" build --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/bad" || status=$?

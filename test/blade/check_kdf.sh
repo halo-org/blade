@@ -1,14 +1,7 @@
 #!/bin/sh
 # Supply a bootstrap directory, or build in an empty temporary directory.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-bin=${1:-$d/build}
-if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
-cc=$bin/blade_rel
+. "${0%/*}/check_common.sh"
+private_build "$@"
 lib=src/std/kdf.blade
 entry=test/blade/ct_verify_kdf.blade
 vectors=test/blade/std_kdf.blade
@@ -42,32 +35,7 @@ probe '(u64 (at salt 0))' '(== (len out) 65)' >"$d/secret-count.blade"
 probe '(len salt)' '(== (at out 0) 0)' >"$d/secret-byte.blade"
 
 # One fewer structural step must block publication entirely.
-reduce=no
-while IFS= read -r line; do
-    case $line in
-        '  (fn pbkdf2-hmac-sha256') reduce=yes ;;
-        '    (bounds '*)
-            if [ "$reduce" = yes ]; then
-                steps=${line##* }
-                steps=${steps%%')'*}
-                printf '%s %d))\n' "${line% *}" "$((steps - 1))"
-                reduce=no
-                continue
-            fi ;;
-    esac
-    printf '%s\n' "$line"
-done <"$lib" >"$d/short.blade"
-
-verify() {
-    for verifier in "$bin/blade1" "$cc"; do
-        status=0
-        "$verifier" verify "$2" || status=$?
-        if [ "$status" -ne "$1" ]; then
-            echo "$verifier verify $2: expected $1, got $status" >&2
-            exit 1
-        fi
-    done
-}
+lower_bound pbkdf2-hmac-sha256 steps <"$lib" >"$d/short.blade"
 
 # The pure entry is independently certified in both raw tiers, not just
 # via build's verified fallback. The vector runner compares secret output
@@ -76,21 +44,21 @@ for mode in --mode=dev --mode=release build; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$entry" -o "$d/ct"
-    verify 0 "$d/ct"
+    verify_both 0 "$d/ct"
     "$d/ct"
     "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$vectors" -o "$d/vectors"
     "$d/vectors"
     # Only the pure entry is CT throughout. Require verification of the
     # Dev runner and the published runner, which may use Dev fallback.
-    case $mode in --mode=dev|build) verify 0 "$d/vectors" ;; esac
+    case $mode in --mode=dev|build) verify_both 0 "$d/vectors" ;; esac
     if [ "$mode" = build ]; then continue; fi
     for name in public secret-count secret-byte; do
         "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$d/$name.blade" -o "$d/$name"
-        if [ "$name" = public ]; then verify 0 "$d/public"; "$d/public"
-        else verify 8 "$d/$name"; fi
+        if [ "$name" = public ]; then verify_both 0 "$d/public"; "$d/public"
+        else verify_both 8 "$d/$name"; fi
     done
     printf x >>"$d/ct"
-    verify 8 "$d/ct"
+    verify_both 8 "$d/ct"
     status=0
     "$compiler" "$mode" --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/rejected" 2>"$d/error" || status=$?
     [ "$status" -eq 53 ] && [ ! -e "$d/rejected" ] && grep -Fxq 'steps budget: pbkdf2-hmac-sha256' "$d/error" || {

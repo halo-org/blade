@@ -1,6 +1,7 @@
 #!/bin/sh
 export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/resp.blade
 suite=test/blade/std_resp.blade
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/view"
@@ -23,30 +24,12 @@ reject() {
     controls=$((controls + 1))
 }
 
-reduce() {
-    active=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $fn"|"  (fn $fn "*) active=yes ;;
-            '    (bounds '*)
-                if [ "$active" = yes ]; then
-                    tail=${line#*"($1 "}
-                    value=${tail%%")"*}
-                    line=${line%"$tail"}$((value-1))${tail#"$value"}
-                    active=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/less.blade"
-}
-
 controls=0 audits=0
 for mode in --mode=dev build; do
     cc=$bin/blade1
     if [ "$mode" = build ]; then cc=$bin/blade_rel; fi
     "$cc" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/test"
-    "$bin/blade1" verify "$d/test"
-    "$bin/blade_rel" verify "$d/test"
+    verify_both 0 "$d/test"
     audits=$((audits + 2))
     "$d/test"
 
@@ -64,10 +47,10 @@ for mode in --mode=dev build; do
 
     # Reduce each library bound by one without changing executable code.
     for fn in aggregate accept begin decimal consume scan resp-read valid digits item encode resp-size resp-write; do
-        reduce steps
+        lower_bound "$fn" steps <"$lib" >"$d/less.blade"
         reject 53 "$cc" "$mode" --nonfunc "$d/less.blade" "$suite" -o "$d/bad"
         grep -Fxq "steps budget: $fn" "$d/error"
-        reduce stack
+        lower_bound "$fn" stack <"$lib" >"$d/less.blade"
         if [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$d/less.blade" "$suite" -o "$d/bad"
         else

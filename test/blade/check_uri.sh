@@ -1,15 +1,10 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
+export CDPATH=
+. "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/uri.blade
 suite=test/blade/std_uri.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
-d=$(mktemp -d "$bin/uri.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 
 # The parser and its caller both prove a non-strict bound. That bound
 # alone must not justify an index into the input.
@@ -26,23 +21,6 @@ cat >"$d/input" <<'BLADE'
     (body (var p UriParts) (return (invalid "x" (ref p))))))
 BLADE
 "$bin/blade_rel" fmt "$d/input" >"$d/bad.blade"
-
-reduce_steps() {
-    active=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $fn"|"  (fn $fn "*) active=yes ;;
-            "    (bounds "*)
-                if [ "$active" = yes ]; then
-                    tail=${line#*"(steps "}
-                    value=${tail%%")"*}
-                    line=${line%"$tail"}$((value - 1))${tail#"$value"}
-                    active=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib"
-}
 
 reject() {
     expected=$1 reason=$2 status=0
@@ -68,14 +46,13 @@ for mode in --mode=dev build --mode=release; do
     "$cc" "$mode" --nonfunc "$@" -o "$d/program"
     # Raw Release adds execution coverage beyond the audited instruction set.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/program"
-        "$bin/blade_rel" verify "$d/program"
+        verify_both 0 "$d/program"
     fi
     "$d/program"
     runs=$((runs + 1))
     reject 6 'Unproved VC: slice index invalid:' "$d/bad.blade" "$lib"
     for fn in uri-part parse-uri query-next percent-encode percent-decode remove-dot-segments normalize-path; do
-        reduce_steps >"$d/less.blade"
+        lower_bound "$fn" steps <"$lib" >"$d/less.blade"
         reject 53 "steps budget: $fn" "$d/less.blade" "$suite"
     done
 done

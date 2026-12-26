@@ -3,6 +3,7 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
+. test/blade/check_common.sh
 bin=build
 if [ "${1:-}" = --built ]; then
     shift
@@ -32,21 +33,7 @@ for file in "$lib" "$proof"; do
 done
 
 # Reduce the ladder's structural step bound by one in a temporary copy.
-reduce=no
-while IFS= read -r line; do
-    case $line in
-        '  (fn x25519 '*) reduce=yes ;;
-        '    (bounds '*)
-            if [ "$reduce" = yes ]; then
-                steps=${line##* }
-                steps=${steps%%')'*}
-                printf '%s %d))\n' "${line% *}" "$((steps - 1))"
-                reduce=no
-                continue
-            fi ;;
-    esac
-    printf '%s\n' "$line"
-done <"$lib" >"$d/short.blade"
+lower_bound x25519 steps <"$lib" >"$d/short.blade"
 
 # Certify the unmodified library both as standalone CT roots and with
 # the two APIs exercised together. The RFC harness is separate test code:
@@ -56,8 +43,7 @@ for mode in dev release; do
     case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
     for entry in test/blade/ct_verify_entry.blade "$proof"; do
         "$cc" --mode="$mode" --nonfunc "$lib" "$entry" -o "$d/ct"
-        "$bin/blade1" verify "$d/ct"
-        "$bin/blade_rel" verify "$d/ct"
+        verify_both 0 "$d/ct"
         "$d/ct"
         checks=$((checks + 2))
     done

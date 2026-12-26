@@ -2,6 +2,7 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
+. test/blade/check_common.sh
 case $# in
     0) bin=build; ./bootstrap.sh "$bin" ;;
     1) bin=$1 ;;
@@ -13,25 +14,6 @@ test=test/blade/std_utf8.blade
 d=$(mktemp -d)
 trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
-
-# Lower a single declared resource by one. The other bounds and all
-# executable source remain unchanged.
-reduce() {
-    active=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $1 "*) active=yes ;;
-            "    (bounds "*)
-                if [ "$active" = yes ]; then
-                    tail=${line#*"($2 "}
-                    value=${tail%%")"*}
-                    line=${line%"$tail"}$((value - 1))${tail#"$value"}
-                    active=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib"
-}
 
 reject() {
     expected=$1 status=0
@@ -49,14 +31,13 @@ controls=0
 for mode in dev release; do
     case $mode in dev) cc=$bin/blade1 ;; release) cc=$bin/blade_rel ;; esac
     "$cc" --mode="$mode" --nonfunc "$lib" "$test" -o "$d/$mode"
-    "$bin/blade1" verify "$d/$mode"
-    "$bin/blade_rel" verify "$d/$mode"
+    verify_both 0 "$d/$mode"
     "$d/$mode"
     for fn in append-tail decode-scalar count-scalars validate-utf8; do
-        reduce "$fn" steps >"$d/reduced.blade"
+        lower_bound "$fn" steps <"$lib" >"$d/reduced.blade"
         reject 53 "$cc" --mode="$mode" --nonfunc "$d/reduced.blade" "$test" -o "$d/rejected"
         [ ! -e "$d/rejected" ]
-        reduce "$fn" stack >"$d/reduced.blade"
+        lower_bound "$fn" stack <"$lib" >"$d/reduced.blade"
         "$cc" --mode="$mode" --nonfunc "$d/reduced.blade" "$test" -o "$d/small"
         reject 8 "$cc" verify "$d/small"
     done

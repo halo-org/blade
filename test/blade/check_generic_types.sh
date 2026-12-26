@@ -1,13 +1,8 @@
 #!/bin/sh
 # Compare named data instances to independent, explicit concrete layouts.
-set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/generic-types.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+set -f
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 cc=$bin/blade_rel
 lib=test/blade/generic_types.blade
 run=test/blade/generic_types_run.blade

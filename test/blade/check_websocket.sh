@@ -1,40 +1,17 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
+export CDPATH=
+. "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 utf8=src/std/utf8.blade
 lib=src/std/websocket.blade
 suite=test/blade/std_websocket.blade
 ./check.sh --built "$bin" "$utf8" "$lib" "$suite" >/dev/null
-d=$(mktemp -d "$bin/websocket.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 
 # A pure chain has empty trust sections, no axioms and no Linux effects.
 "$bin/blade_rel" audit "$utf8" "$lib" "$suite" >"$d/audit"
 grep '^trust ' "$d/audit" >"$d/trust"
 printf '%s\n' 'trust Utf8' 'trust WebSocket' 'trust TestWebSocket' | cmp - "$d/trust"
 if grep -E 'linux|[(](axiom|trust)' "$d/audit"; then exit 1; fi
-
-# Reduce a single cost by one without changing executable code.
-reduce() {
-    active=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $fn"|"  (fn $fn "*) active=yes ;;
-            "    (bounds "*)
-                if [ "$active" = yes ]; then
-                    tail=${line#*"($1 "}
-                    value=${tail%%")"*}
-                    line=${line%"$tail"}$((value-1))${tail#"$value"}
-                    active=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib"
-}
 
 reject() {
     expected=$1 status=0
@@ -53,15 +30,14 @@ for mode in --mode=dev --mode=release build; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$utf8" "$lib" "$suite" -o "$d/test"
-    "$bin/blade1" verify "$d/test"
-    "$bin/blade_rel" verify "$d/test"
+    verify_both 0 "$d/test"
     "$d/test"
     for fn in ws-mask ws-read ws-start ws-write; do
-        reduce steps >"$d/less.blade"
+        lower_bound "$fn" steps <"$lib" >"$d/less.blade"
         reject 53 "$cc" "$mode" --nonfunc "$utf8" "$d/less.blade" "$suite" -o "$d/rejected"
         test ! -e "$d/rejected"
         grep -Fxq "steps budget: $fn" "$d/error"
-        reduce stack >"$d/less.blade"
+        lower_bound "$fn" stack <"$lib" >"$d/less.blade"
         if [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$utf8" "$d/less.blade" "$suite" -o "$d/rejected"
             test ! -e "$d/rejected"

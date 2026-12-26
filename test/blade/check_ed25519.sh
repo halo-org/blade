@@ -1,14 +1,7 @@
 #!/bin/sh
 # Pass a bootstrap directory or build one from scratch.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-bin=${1:-$d/build}
-if [ "$#" -eq 0 ]; then ./bootstrap.sh "$bin"; fi
-cc=$bin/blade_rel
+. "${0%/*}/check_common.sh"
+private_build "$@"
 lib=src/std/ed25519.blade
 entry=test/blade/ct_verify_ed25519.blade
 vectors=test/blade/std_ed25519.blade
@@ -32,21 +25,7 @@ while IFS= read -r line; do
 done <"$entry" >"$d/leak.blade"
 
 # A one-step reduction in signing's structural budget must prevent emission.
-reduce=no
-while IFS= read -r line; do
-    case $line in
-        '  (fn ed25519-sign '*) reduce=yes ;;
-        '    (bounds '*)
-            if [ "$reduce" = yes ]; then
-                steps=${line##* }
-                steps=${steps%%')'*}
-                printf '%s %d))\n' "${line% *}" "$((steps - 1))"
-                reduce=no
-                continue
-            fi ;;
-    esac
-    printf '%s\n' "$line"
-done <"$lib" >"$d/short.blade"
+lower_bound ed25519-sign steps <"$lib" >"$d/short.blade"
 
 for mode in --mode=dev --mode=release build; do
     compiler=$cc
@@ -54,8 +33,7 @@ for mode in --mode=dev --mode=release build; do
     "$compiler" "$mode" --nonfunc "$@" "$lib" "$vectors" -o "$d/test"
     "$d/test"
     "$compiler" "$mode" --nonfunc "$@" "$lib" "$entry" -o "$d/ct"
-    "$bin/blade1" verify "$d/ct"
-    "$cc" verify "$d/ct"
+    verify_both 0 "$d/ct"
     "$d/ct"
     if [ "$mode" = build ]; then continue; fi
 

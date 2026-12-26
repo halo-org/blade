@@ -1,15 +1,8 @@
 #!/bin/sh
 # Check the same Filter source against fixed output bytes on all three targets.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-blade=$bin/blade_rel
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 src=examples/portable
-d=$(mktemp -d "$bin/portable.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 checks=0
 runs=0
 v8=0

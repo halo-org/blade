@@ -1,16 +1,10 @@
 #!/bin/sh
 # Run the same 1024 three-member schedules in both verified profiles.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 cc=$bin/blade_rel
 lib=src/std/consensus.blade
 test=test/blade/std_consensus.blade
-d=$(mktemp -d "$bin/consensus.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 controls=0
 audits=0
 

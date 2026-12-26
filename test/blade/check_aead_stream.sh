@@ -1,6 +1,7 @@
 #!/bin/sh
 export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/aead_stream.blade
 vectors=test/blade/std_aead_stream.blade
 entry=test/blade/ct_verify_aead_stream.blade
@@ -14,26 +15,11 @@ done
 
 # Lower the exact stream-open step bound by one. The strict checker must
 # reject the caller cost before it publishes an image.
-reduce=no
-while IFS= read -r line; do
-    case $line in
-        '  (fn stream-open'*) reduce=yes ;;
-        '    (bounds '*)
-            if [ "$reduce" = yes ]; then
-                steps=${line##* }
-                steps=${steps%%')'*}
-                printf '%s %d))\n' "${line% *}" "$((steps-1))"
-                reduce=no
-                continue
-            fi ;;
-    esac
-    printf '%s\n' "$line"
-done <"$lib" >"$d/short.blade"
+lower_bound stream-open steps <"$lib" >"$d/short.blade"
 
 checks=0 controls=0
 verify() {
-    "$bin/blade1" verify "$1"
-    "$bin/blade_rel" verify "$1"
+    verify_both 0 "$1"
     checks=$((checks+2))
 }
 for mode in --mode=dev build --mode=release; do

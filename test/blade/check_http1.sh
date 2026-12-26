@@ -1,15 +1,9 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 lib=src/std/http1.blade
 suite=test/blade/std_http1.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
-d=$(mktemp -d "$bin/http1.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 
 # Both the public trust view and private declarations must be capability-free.
 "$bin/blade_rel" audit "$lib" >"$d/view"
