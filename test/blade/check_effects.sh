@@ -217,6 +217,40 @@ change '(Fail.stop 1)' '(u32 9)' <"$d/only" >"$bad"
 check grep -Fq 'requires [unproved]' "$d/status"
 change '(assert (== r 9)) (return 0)' '(return r)' <"$d/only" >"$bad"
 reject_vc 'ensures main' check "$bad"
+# An open export still has a contract even when there is no concrete
+# handler to verify. An intentionally false postcondition must not vanish
+# from strict audits just because every private clause is proved.
+change '(ensures (<= result 1))' '(ensures (== result 5))' <examples/wc.blade >"$d/open"
+cat >"$d/gaps" <<'BLADE'
+(module Gap (export first second) (import Host)
+  (fn first (params (v u64)) u64 (uses Console) (bounds (stack 32) (steps 64))
+    (spec (requires (< v 100)) (ensures (== result 4) (< result 10))) (body (return 5)))
+  (fn second (params) u64 (uses Console) (bounds (stack 32) (steps 64))
+    (spec (ensures (== result 8))) (body (return 9)))
+  (fn hidden (params) u64 (uses Console) (bounds (stack 32) (steps 64))
+    (spec (ensures (== result 8))) (body (return 9))))
+BLADE
+for compiler in "$bin/blade1" "$cc"; do
+    "$compiler" audit "$d/open" src/std/host.blade >"$d/interface"
+    check grep -Fxq 'open App.app' "$d/interface"
+    "$compiler" audit --status "$d/open" src/std/host.blade >"$d/status"
+    check grep -Fxq 'open App.app (not verified)' "$d/status"
+    check grep -Fxq '  ensures [unproved] (== result 5)' "$d/status"
+    check grep -Fq ' unproved_clauses=1 unproved_export_clauses=1 ' "$d/status"
+    rc=0
+    "$compiler" audit --strict --std "$d/open" >"$d/strict" || rc=$?
+    check test "$rc" = 6
+    check cmp "$d/status" "$d/strict"
+    "$compiler" audit --status "$d/gaps" src/std/host.blade >"$d/gaps-status"
+    check grep -Fxq 'open Gap.first (not verified)' "$d/gaps-status"
+    check grep -Fxq 'open Gap.second (not verified)' "$d/gaps-status"
+    check grep -Fxq '  requires [unproved] (< v 100)' "$d/gaps-status"
+    check grep -Fq ' unproved_clauses=4 unproved_export_clauses=4 ' "$d/gaps-status"
+    "$compiler" audit --strict --std=LinuxHost examples/wc.blade >"$d/concrete"
+    check grep -Fxq 'export fn App.app' "$d/concrete"
+    check grep -Fq ' unproved_export_clauses=0 ' "$d/concrete"
+done
+reject_vc 'ensures app' audit --strict --std=LinuxHost "$d/open"
 # Ghost contracts are part of the cache key, even on a private method.
 "$cc" build --cache "$contract" -o "$d/image" 2>"$d/log"
 check grep -Fq 'cache miss:' "$d/log"
