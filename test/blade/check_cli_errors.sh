@@ -30,7 +30,7 @@ for cc in blade1 blade_rel; do
 done
 cmp "$d/blade1.--help" "$d/blade_rel.--help"
 grep -Fq 'Usage:' "$d/blade1.--help"
-grep -Fq 'blade build examples/fizzbuzz.blade src/std/io.blade -o fizzbuzz' "$d/blade1.--help"
+grep -Fq 'blade build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz' "$d/blade1.--help"
 grep -Fq 'blade verify fizzbuzz' "$d/blade1.--help"
 
 # Invalid source files live outside the canonical fixture set.

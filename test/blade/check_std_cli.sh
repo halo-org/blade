@@ -1,0 +1,157 @@
+#!/bin/sh
+# Isolate the compiler's cwd-relative src/std and its adjacent cache files.
+case $0 in
+    */*) . "${0%/*}/unit_common.sh" ;;
+    *) . ./unit_common.sh ;;
+esac
+case $bin in /*) ;; *) bin=$PWD/$bin ;; esac
+root=$PWD
+
+# Every provider (including irregular spellings and entry modules) occurs
+# exactly once. The zero-filled name/path table shares the cache mapping.
+map=
+while IFS= read -r line; do
+    case $line in *'"'*' src/std/'*' src/std/'*) map=${line#*\"}; map=${map%%\"*} ;; esac
+done <src/direct.blade
+[ "${#map}" -lt 2048 ] || fail 'std catalog overflows path space'
+grep -Fq '(struct CacheEntry (layout 88 8)' src/cache.blade || fail 'check space for 64 cached modules'
+providers=' '
+set -- $map
+for file in src/std/*.blade src/std/entry/*.blade; do
+    read -r kind name extra <"$file"
+    [ "$kind" = '(module' ] || fail "no module header in $file"
+    case $providers in *" $name "*) fail "duplicate provider: $name" ;; esac
+    providers="$providers$name "
+    case " $map " in *" $name $file "*) ;; *) fail "missing $name $file" ;; esac
+    shift 2
+done
+[ "$#" = 0 ] || fail 'extra std catalog entries'
+
+expect() {
+    rc=$1; shift
+    got=0
+    "$cc" "$@" >log 2>&1 || got=$?
+    if [ "$got" != "$rc" ]; then
+        cat log >&2
+        fail "$cc $*: wanted $rc, got $got"
+    fi
+    [ ! -e image ] || fail "unexpected output: $*"
+    checks=$((checks+1))
+}
+
+parity() {
+    # First file, requested root, then missing imports in source order.
+    file=examples/$1.blade; shift
+    set -- "$file" src/std/entry/host_linux.blade src/std/host.blade "$@"
+    for mode in build --mode=dev --mode=release; do
+        flags=
+        if [ "$mode" = build ]; then flags=--nonfunc; fi
+        "$cc" "$mode" $flags "$@" -o "explicit$checks"
+        "$cc" "$mode" $flags --std=LinuxHost "$1" -o "auto$checks"
+        cmp "explicit$checks" "auto$checks"
+        checks=$((checks+1))
+    done
+    for cmd in check audit 'audit --status'; do
+        "$cc" $cmd "$@" >explicit
+        "$cc" $cmd --std=LinuxHost "$1" >auto
+        cmp explicit auto
+        checks=$((checks+1))
+    done
+}
+
+# Match each selected module in order, not just the number of cache lines.
+cached() {
+    action=$1; shift
+    opt=$1; shift
+    : >expected
+    for path do echo "cache $action: $path" >>expected; done
+    if [ "$opt" != explicit ]; then set -- "$opt" "$1"; fi
+    "$cc" build --cache "$@" -o "cached$checks" 2>log
+    cmp expected log
+    checks=$((checks+1))
+}
+
+checks=0
+for compiler in blade1 blade_rel; do
+    cc=$bin/$compiler
+    cd "$root"
+    mkdir -p "$d/$compiler/src/std/entry" "$d/$compiler/examples"
+    cd "$d/$compiler"
+    echo '(module Need (export) (import Io) (type Z u64))' >m
+    echo '(module Need (export) (import Io Io) (type Z u64))' >dup
+    echo '(module Io (export) (import Need) (type Z u64))' >cycle
+    echo '(module Io (export) (import) (type Z u64))' >empty
+    echo '(module Need (export) (import Unknown) (type Z u64))' >unknown
+    echo '(module Need (export) (import Io Utf8) (type Z u64))' >two
+    echo '(module Need (export) (import) (type V (vec f32 8)))' >vec
+    expect 1 build --std -o image
+    expect 1 check --std
+    expect 1 audit --std --manifest m
+    expect 1 build --std --std m -o image
+    expect 1 build --std --cache m -o image
+    expect 1 build --std=Unknown m -o image
+    expect 1 fmt --std m
+    expect 1 core --std m
+    expect 1 build --std m -o src/std/io.blade
+    expect 4 check --std unknown
+    expect 4 check --std vec
+    expect 4 check --std m cycle
+    expect 3 check --std m
+    expect 0 check --std m empty
+    cp unknown src/std/io.blade
+    expect 3 check --std m
+    cp "$root"/src/std/*.blade src/std
+    cp "$root"/src/std/entry/*.blade src/std/entry
+    cp "$root"/examples/*.blade examples
+    echo 'not a module' >src/std/json.blade
+    expect 4 check --std dup
+    expect 0 check --std m
+    expect 3 check --std=LinuxHost examples/wc.blade src/std/entry/host_linux.blade
+    expect 0 check --std=Replay examples/fizzbuzz.blade
+    expect 0 check --std src/std/config.blade
+    set --
+    while [ "$#" -lt 62 ]; do
+        echo "(module M$# (export) (import) (type Z u64))" >"m$#"
+        set -- "$@" "m$#"
+    done
+    expect 0 check --std m "$@"
+    expect 9 check --std two "$@"
+    expect 1 check --std m "$@" empty
+
+    parity fizzbuzz src/std/io.blade src/std/entry/stream.blade
+    parity nl src/std/io.blade src/std/entry/stream.blade
+    parity hexdump src/std/entry/stream.blade
+    parity b2sum src/std/blake2s.blade
+    parity sha256sum src/std/sha256.blade
+    parity wc
+
+    "$cc" --help >help
+    grep -Fxq '  blade build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz' help
+    grep -Fxq '  blade verify fizzbuzz' help
+    "$cc" build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz
+    "$cc" verify fizzbuzz
+    ./fizzbuzz >lines
+    n=$(wc -l <lines)
+    [ "$n" -eq 100 ] || fail 'expected 100 FizzBuzz lines'
+    checks=$((checks+2))
+
+    set -- examples/fizzbuzz.blade src/std/entry/host_linux.blade src/std/host.blade \
+        src/std/io.blade src/std/entry/stream.blade
+    cached miss --std=LinuxHost "$@"
+    cached hit --std=LinuxHost "$@"
+    cached hit explicit "$@"
+    [ ! -e src/std/json.blade.bproof ] || fail 'unselected cache entry'
+    cat >probe <<'BLADE'
+(module Probe (export main) (import Config)
+  (fn main (params) u64 (bounds (stack 64) (steps 32)) (body (return 0))))
+BLADE
+    set -- probe src/std/config.blade src/std/io.blade src/std/utf8.blade
+    cached miss --std "$@"
+    cached hit --std "$@"
+    echo >>src/std/io.blade
+    cached miss --std "$@"
+    echo corrupt >src/std/io.blade.bproof
+    expect 8 build --cache --std probe -o image
+done
+cd "$root"
+echo "std_cli_checks=$checks"
