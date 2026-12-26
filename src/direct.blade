@@ -1,5 +1,5 @@
 (module Direct
-  (export build-core mode-index expand-control)
+  (export build-core mode-index expand-control Portable)
   (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal
     Manifest Diag)
 
@@ -14982,11 +14982,149 @@
           (return status)))
       (return 0)))
 
-  (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
-    (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 398072) (heap 63770624) (steps 17741649435290825404))
+  (meta portable
+    "The caller supplies the exact bytes already accepted by the target driver. Check and specialize once, without sealing the temporary native code. Reuse proof scratch only after the last obligation. The returned tree and workspace do not overlap."
+    "The private tree has no effect declarations or open rows. Function flat fields carry possible exits, name flat fields the stack cap. Preserve checked handles and exits as tagged control edges. Calls use the already resolved job number; no target spelling-based overload resolution.")
+
+  (struct Portable (layout 48 8)
+    (source (slice u8) 0)
+    (nodes (slice Node) 16)
+    (work (mut-slice u8) 32))
+
+  (fn portable-copy
+    (params (c (ref Driver)) (out (mut-slice Node)) (pos u64) (start u64) (end u64)) u64
+    (uses linux (write c out))
+    (bounds (stack 920) (steps 72057594037927936))
+
+    (body
+      (when (> (- end start) (- (len out) pos))
+        (body
+          (call fx-error c start 0 "specialized module exceeds target node limit")))
+      (for i start end
+        (body
+          (var n Node (at c.nodes i))
+          (set! n.end (+ pos (- n.end start)))
+          (when
+            (and
+              (or (== n.kind TokHead) (== n.kind TokName))
+              (== (& n.flat 0xfffff000) 0x40000000))
+            (body
+              (let name (ref (at c.nodes (+ (find-decl c i) 1))))
+              (set! n.start name.start)
+              (set! n.size name.size)))
+          (when
+            (and
+              (== n.kind TokEscape)
+              (and (== (kind c start) TokFn) (>= i (last-child c start))))
+            (body
+              (let ty (field (at c.catches (- n.flat 1)) answer))
+              (when (not (or (== ty 10) (or (== ty 1) (== ty 4))))
+                (body
+                  (call fx-error c i 0 "portable escape requires unit, bool or u32")))
+              (when (== ty 10) (body (set! n.flat (| n.flat 256))))))
+          (put out (+ pos (- i start)) n)))
+
+      (return (+ pos (- end start)))))
+
+  (fn portable-view
+    (params (c (ref Driver)) (tokens (mut-slice Token)) (view (ref Portable))) u64
+    (uses linux (write c tokens view))
+    (bounds (stack 394128) (steps 2305843009213693952))
+
+    (body
+      (set! c.buffered true)
+      (set! c.strict true)
+      (set! c.invariants true)
+      (for j 0 (len view.source)
+        (body
+          (put c.source j (at view.source j))))
+
+      (set! (field (at c.files 0) end) (len view.source))
+      (when (not (file c (argv 3) tokens)) (body (return 3)))
+      (let imports (next c 3))
+      (when
+        (or
+          (or (or (!= c.entry 0) c.templates) (!= c.pure-roots 0))
+          (or (!= (next c imports) (+ imports 1)) (not c.effects)))
+        (body
+          (call fx-error c 1 0
+            "target effects require a single freestanding module without main, imports or generics")))
+      (for i 1 c.count
+        (body
+          (when (== (kind c i) 59)
+            (body
+              (var p u64 (+ i 1))
+              (while (< p (next c i))
+                (decreases (- (next c i) p))
+                (body
+                  (when (and (== (kind c p) TokName) (fx-reserved (word c p)))
+                    (body
+                      (call fx-error c p 0
+                        "host capabilities are unavailable in portable effects")))
+                  (set! p (next c p))))))
+          (when (== (kind c i) 39)
+            (body
+              (let topic (word c (+ i 1)))
+              (when
+                (or
+                  (equal topic "linear-memory")
+                  (or (equal topic "arm64") (equal topic "ct")))
+                (body
+                  (call fx-error c i 0
+                    "unsupported target metadata in portable effects")))))))
+
+      (when (not (specialize-effects c (view-as u8 tokens) false)) (body (return 4)))
+      (when (not (assemble c (window c.scratch 0 4096))) (body (return 4)))
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when
+            (and
+              (== (kind c d) TokFn)
+              (!= (& (field (at c.nodes d) flat) 0x50000000) 0))
+            (body
+              (call fx-spelling c (+ d 1) "$concrete" (+ j 1))))))
+
+      (let data (view-as u8 c.values))
+      (let out (view-as Node (window data 0 1310720)))
+      (var i u64 (next c imports))
+      (var pos u64 (portable-copy c out 0 1 i))
+      (while (< i (next c 1))
+        (decreases (- (next c 1) i))
+        (body
+          (let k (kind c i))
+          (when (and (!= k TokFn) (!= k TokEffect))
+            (body
+              (set! pos (portable-copy c out pos i (next c i)))))
+          (set! i (next c i))))
+
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when (and (== (kind c d) TokFn) (!= (field (at c.nodes d) flat) 0x40000001))
+            (body
+              (let first pos)
+              (set! pos (portable-copy c out pos d (next c d)))
+              (set! (field (at out first) flat) (at c.flow d))
+              (let cap (number c (+ (slot c d TokBounds) 2)))
+              (set! (field (at out (+ first 1)) flat) (u32 cap))
+              (when (> cap 4294967295)
+                (body
+                  (set! (field (at out (+ first 1)) flat) 4294967295)))))))
+
+      (set! (field (at out 0) end) pos)
+      (set! view.nodes (window out 0 pos))
+      (set! view.source (window c.source 0 c.size))
+      (set! view.work (window data 1310720 7077888))
+      (set! (field c.out used) 0)
+      (return 0)))
+
+  (fn build-core (params (n u64) (release bool) (o (ref Buffer)) (view (ref Portable)))
+    u64
+    (uses linux (write o view) (trust Arena.mmap))
+    (bounds (stack 398072) (heap 63770624) (steps 17741649435290825503))
     (spec
-      (requires (<= n 64) (== o.used 0))
+      (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (body
@@ -15038,6 +15176,7 @@
       (when (== (len (field c cert)) 0) (body (return 9)))
       (when (== (len (field c scratch)) 0) (body (return 9)))
       (set! (field c trace) trace)
+      (when (!= (len view.source) 0) (body (return (portable-view c tokens view))))
       (var first u64 (- (argc) n))
       (let report (== first 3))
       (var stop u64 (argc))

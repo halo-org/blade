@@ -39,6 +39,15 @@ reject 4 dev test/blade/effects_abort.blade "$tmp/unsupported" "$tmp/cert"
 "$blade" audit --strict test/blade/effects_contract.blade >"$tmp/ops"
 grep -Fq 'Proof.Step.advance handlers=1 calls=1 normal_exits=1' "$tmp/ops"
 
+# A failed target build must not replace an existing checked artifact.
+for target in arm64 wasm32; do
+    "$blade" build "--target=$target" test/blade/effects_portable.blade -o "$tmp/good"
+    cp "$tmp/good" "$tmp/published"
+    reject 4 build "--target=$target" test/blade/effects_abort.blade -o "$tmp/published"
+    grep -Fq 'effects require a single freestanding module' "$tmp/error"
+    cmp "$tmp/good" "$tmp/published"
+done
+
 # Collect regular sources in C-locale order, without following directory
 # symlinks or relying on globstar. Keep whitespace inside each path.
 sources() {

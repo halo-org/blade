@@ -1,5 +1,5 @@
 (module Wasm32
-  (export wasm-build)
+  (export wasm-build wasm-checked)
   (import Arena Lex Parse X64 Diag)
 
   (meta target
@@ -19,6 +19,7 @@
     (result u64 16)
     (sig u8 24)
     (spare bool 25)
+    (results u8 26)
     (root u32 28))
 
   (struct WSlot (layout 32 8)
@@ -30,7 +31,7 @@
     (read-back bool 28)
     (source u8 29))
 
-  (struct Wasm (layout 168 8)
+  (struct Wasm (layout 344 8)
     (src (slice u8) 0)
     (nodes (slice Node) 16)
     (out (ref Buffer) 32)
@@ -50,7 +51,12 @@
     (scaled u32 132)
     (barrier u64 136)
     (start u64 144)
-    (strings (mut-slice Token) 152))
+    (strings (mut-slice Token) 152)
+    (effects bool 168)
+    (exits u32 172)
+    (level u32 176)
+    (labels (array u32 32) 180)
+    (answers (array u8 32) 308))
 
   (fn w-pick (params (test bool) (yes u64) (no u64)) u64
     (bounds (stack 16) (steps 32))
@@ -263,7 +269,8 @@
       (while (< i (w-next c owner))
         (decreases (- (w-next c owner) i))
         (body
-          (let candidate (or (not root) (== (w-kind c i) TokStruct)))
+          (let candidate
+            (or (and (not root) (!= (w-kind c i) TokInv)) (== (w-kind c i) TokStruct)))
           (when (and candidate (w-is c (+ i (u64 root)) name)) (body (return i)))
           (set! i (w-next c i))))
 
@@ -376,6 +383,7 @@
 
     (body
       (let o c.out)
+      (when c.effects (body (return (w-op o 32 j))))
       (when o.error (body (return unit)))
       (let xs o.data)
       (let cur c.start)
@@ -459,6 +467,7 @@
           (let j (w-bind c p ty))
           (when (> ty 1) (body (set! c.memory true)))
           (let pair (and c.checked (< (- ty 2) 4)))
+          (when (and c.effects (< (- ty 2) 4)) (body (call w-require c p pair)))
           (when pair (body (call w-bind c 0 1)))
           (when (and emit (or pair (>= ty RecordBase)))
             (body
@@ -671,16 +680,101 @@
       (call w-op o 65 n)
       (return (byte o op))))
 
+  (meta pair-results
+    "Only the internal checked path can supply exit masks. Keep the ordinary source result independent of ABI arity. A pair carries payload then tag, including a zero payload for unit. Save both to fresh locals, validate the tag before projection, and immediately return each non-local exit. A branch to the lexical answer block discards operands evaluated within the subject while preserving values below it.")
+
+  (fn w-tags (params (o (ref Buffer)) (tag u64) (mask u64) (normal bool)) unit
+    (uses (write o))
+    (bounds (stack 168) (steps 1099511627776))
+
+    (body
+      (var any bool normal)
+      (when normal
+        (body
+          (call w-op o 32 tag)
+          (call byte o 69)))
+      (for j 0 32
+        (body
+          (when (!= (& mask (<< (u64 1) j)) 0)
+            (body
+              (call w-op o 32 tag)
+              (call w-op o 65 (+ j 1))
+              (call byte o 70)
+              (when any (body (call byte o 114)))
+              (set! any true)))))
+
+      (return unit)))
+
+  (fn w-dispatch (params (c (ref Wasm)) (id u64)) unit
+    (uses linux (write c))
+    (bounds (stack 776) (steps 35184372088832))
+
+    (body
+      (let f (ref (at c.procs id)))
+      (let mask (field (at c.nodes f.node) flat))
+      (let propagate (& mask c.exits))
+      (let o c.out)
+      (let tag (w-bind c 0 1))
+      (let payload (w-bind c 0 1))
+      (call w-op o 33 tag)
+      (call w-op o 33 payload)
+      (call w-tags o tag mask true)
+      (call le o 0x0b00400445 5)
+      (when (!= propagate 0)
+        (body
+          (call w-tags o tag propagate false)
+          (call w-op o 4 64)
+          (call w-op o 32 payload)
+          (call w-op o 32 tag)
+          (call le o 0x0b0f 2)))
+      (for j 0 32
+        (body
+          (when (!= (& (^ mask propagate) (<< (u64 1) j)) 0)
+            (body
+              (let level (at c.labels j))
+              (call w-require c f.node (and (!= level 0) (<= level c.level)))
+              (call w-op o 32 tag)
+              (call w-op o 65 (+ j 1))
+              (call byte o 70)
+              (call w-op o 4 64)
+              (call w-op o 32 payload)
+              (call w-op o 33 (at c.answers j))
+              (call w-op o 12 (+ 1 (- c.level level)))
+              (call byte o 11)))))
+
+      (when (!= f.result 0) (body (call w-op o 32 payload)))
+      (set! c.top tag)
+      (set! c.barrier o.used)
+      (return unit)))
+
   (fn w-expr (params (c (ref Wasm)) (i u64) (want u64)) unit
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 54344) (steps 2251799813685248))
+    (bounds (stack 58456) (steps 2251799813685248))
 
     (body
       (let o c.out)
       (let k (w-kind c i))
       (let a (+ i 1))
       (let end (w-next c i))
+      (when (== k TokHandle)
+        (body
+          (call w-require c i c.effects)
+          (let j (- (field (at c.nodes i) flat) 1))
+          (let answer (w-bind c 0 1))
+          (set! c.level (+ c.level 1))
+          (put c.labels j c.level)
+          (put c.answers j (u8 answer))
+          (call w-op o 2 64)
+          (call w-expr c a want)
+          (when (!= want 0) (body (call w-op o 33 answer)))
+          (call byte o 11)
+          (when (!= want 0) (body (call w-op o 32 answer)))
+          (set! c.level (- c.level 1))
+          (put c.labels j 0)
+          (set! c.top answer)
+          (set! c.barrier o.used)
+          (return unit)))
       (var expected u64 (w-pick (== want 10) 1 want))
       (when (or (== k 29) (or (== k TokName) (== k TokBytes)))
         (body
@@ -731,6 +825,7 @@
           (call w-require c key (and (== arg stop) (== sig 0)))
           (when (== id c.count) (body (return (w-emit-intrinsic o code offset))))
           (call w-op o 16 id)
+          (when (== (field (at c.procs id) results) 2) (body (call w-dispatch c id)))
           (when (!= expected (field (at c.procs id) result))
             (body
               (call w-require c key (== expected 0))
@@ -780,10 +875,12 @@
       (when (or (== k 15) (== k 44))
         (body
           (call w-op o 4 127)
+          (set! c.level (+ c.level 1))
           (set! c.barrier o.used)
           (when (== k 44) (body (call le o 0x050141 3)))
           (call w-expr c b 1)
           (when (== k 15) (body (call le o 0x004105 3)))
+          (set! c.level (- c.level 1))
           (return (byte o 11))))
       (call w-require c i (or (== k 64) (< k 15)))
       (let op (at WordOps (w-pick (== k 64) 15 k)))
@@ -799,12 +896,38 @@
 
   (fn w-simple (params (c (ref Wasm)) (i u64) (outer bool) (tail bool) (end u64)) unit
     (uses linux (write c))
-    (bounds (stack 54456) (steps 9007199254740992))
+    (bounds (stack 58592) (steps 9007199254740992))
 
     (body
       (let o c.out)
       (let k (w-kind c i))
       (let a (+ i 1))
+      (when (and c.effects (== k 17))
+        (body
+          (call w-expr c a 1)
+          (call le o 0x0b00400445 5)
+          (return unit)))
+      (when (and c.effects (or (== k 50) (== k TokEscape)))
+        (body
+          (var tag u64 0)
+          (var empty bool (== c.result 0))
+          (when (== k TokEscape)
+            (body
+              (let bits (field (at c.nodes i) flat))
+              (set! tag (& bits 255))
+              (set! empty (> bits 255))
+              (call w-require c i (!= (& c.exits (<< (u64 1) (- tag 1))) 0))))
+          (if empty
+            (body
+              (when (not (and (== (w-kind c a) TokName) (w-is c a "unit")))
+                (body
+                  (call w-expr c a 0)))
+              (when (!= c.exits 0) (body (call w-op o 65 0))))
+            (body
+              (call w-expr c a 1)))
+          (when (!= c.exits 0) (body (call w-op o 65 tag)))
+          (when (not tail) (body (call byte o 15)))
+          (return unit)))
       (when (== k 50)
         (body
           (when (== c.result 0)
@@ -845,7 +968,11 @@
       (set! slot.source 255)
       (set! slot.scope (u32 (w-pick update 0 end)))
       (when
-        (and (not o.error) (and (== (+ c.start 2) o.used) (== (at o.data c.start) 32)))
+        (and
+          (not c.effects)
+          (and
+            (not o.error)
+            (and (== (+ c.start 2) o.used) (== (at o.data c.start) 32))))
         (body
           (set! slot.source (at o.data (+ c.start 1)))
           (when (w-unused c a slot.scope (field (at c.slots slot.source) name))
@@ -892,7 +1019,7 @@
 
   (fn w-guards (params (c (ref Wasm)) (i u64) (loop bool) (result bool)) u64
     (uses linux (write c))
-    (bounds (stack 54416) (steps 9007199254740992))
+    (bounds (stack 58528) (steps 9007199254740992))
 
     (body
       (let end (w-next c i))
@@ -913,7 +1040,7 @@
   (fn w-block (params (c (ref Wasm)) (id u64) (outer bool)) unit
     (meta stack-fuel 3)
     (uses linux (write c))
-    (bounds (stack 99704) (steps 36028797018963968))
+    (bounds (stack 103840) (steps 36028797018963968))
 
     (body
       (let o c.out)
@@ -938,7 +1065,9 @@
             (on (or (== k TokIf) (== k TokWhen))
               (body
                 (set! returned
-                  (and (and outer (== c.result 1)) (and (== k TokIf) (== after end))))
+                  (and
+                    (and (== c.exits 0) (and outer (== c.result 1)))
+                    (and (== k TokIf) (== after end))))
                 (call w-guards c a false returned)
                 (call w-block c (w-next c a) returned)
                 (when (== k TokIf)
@@ -1005,18 +1134,24 @@
                 (set! c.scaled 0)
                 (set! c.barrier o.used)))
             (body
-              (set! returned (and (== k 50) (== after end)))
+              (set! returned (and (or (== k 50) (== k TokEscape)) (== after end)))
               (call w-simple c i outer (and outer returned) end)
               (when (== k 50) (body (set! c.barrier o.used)))))
           (set! i after)))
 
-      (when (and outer (== c.result 1)) (body (call w-require c id returned)))
+      (when (and outer (not returned))
+        (body
+          (when (!= c.exits 0) (body (call le o 0x00410041 4)))
+          (when (and (== c.exits 0) (== c.result 1))
+            (body
+              (call w-require c id c.effects)
+              (call w-op o 65 0)))))
       (set! c.top saved)
       (return unit)))
 
   (fn w-declare (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 1128) (steps 562949953421312))
+    (bounds (stack 1160) (steps 562949953421312))
 
     (body
       (let k (w-kind c i))
@@ -1043,6 +1178,9 @@
           (call w-require c i (and (<= size InitialBytes) (== (% size align) 0)))
           (var cursor u64 0)
           (var f u64 (+ i 5))
+          (when (and c.effects (and (< f (w-next c i)) (== (w-kind c f) TokInv)))
+            (body
+              (set! f (w-next c f))))
           (while (< f (w-next c i))
             (decreases (- (w-next c i) f))
             (body
@@ -1064,13 +1202,16 @@
       (let result (w-type c ret))
       (call w-require c ret (<= result 1))
       (let arity (w-params c i false))
-      (put c.procs n (WProc i arity result (u8 c.types) false (u32 (w-last c i))))
+      (let pair (and c.effects (!= (field (at c.nodes i) flat) 0)))
+      (let results (w-pick pair 2 result))
+      (put c.procs n
+        (WProc i arity result (u8 c.types) false (u8 results) (u32 (w-last c i))))
       (set! c.count (+ n 1))
       (for j 0 n
         (invariant (<= j n))
         (body
           (let g (ref (at c.procs j)))
-          (when (and (== arity g.arity) (== result g.result))
+          (when (and (== arity g.arity) (== results g.results))
             (body
               (set! (field (at c.procs n) sig) g.sig)
               (return unit)))))
@@ -1083,8 +1224,11 @@
         (body
           (call byte o 127)))
 
-      (call byte o result)
-      (when (!= result 0) (body (call byte o 127)))
+      (call byte o results)
+      (for j 0 results
+        (body
+          (call byte o 127)))
+
       (return unit)))
 
   (meta strings
@@ -1135,7 +1279,7 @@
 
   (fn w-module (params (c (ref Wasm))) unit
     (uses linux (write c))
-    (bounds (stack 100016) (steps 144115188075855872))
+    (bounds (stack 104152) (steps 144115188075855872))
 
     (body
       (let imports (w-next c 2))
@@ -1193,6 +1337,7 @@
           (let s (w-name c j))
           (let id (w-lookup c true s))
           (call w-require c j (< id n))
+          (call w-require c j (< (field (at c.procs id) results) 2))
           (call w-require c j (== (& seen (<< 1 id)) 0))
           (call w-require c j (not (and c.memory (w-is c j "memory"))))
           (set! seen (| seen (<< 1 id)))
@@ -1211,9 +1356,10 @@
         (body
           (let f (ref (at c.procs j)))
           (set! c.result f.result)
+          (when c.effects (body (set! c.exits (field (at c.nodes f.node) flat))))
           (let size (w-open o 0))
           (call w-params c f.node true)
-          (set! c.spare f.spare)
+          (set! c.spare (and (not c.effects) f.spare))
           (call w-block c f.root true)
           (call byte o 11)
           (let count (- c.peak f.arity))
@@ -1237,9 +1383,38 @@
           (call w-close o data 1 1)))
       (return unit)))
 
+  (fn wasm-checked
+    (params
+      (source (slice u8))
+      (nodes (slice Node))
+      (work (mut-slice u8))
+      (o (ref Buffer))) u64
+    (uses linux (read source nodes) (write work o))
+    (bounds (stack 104624) (steps 288230376151711744))
+    (spec
+      (requires (<= (len nodes) 65536) (>= (len work) 792576) (== o.used 0))
+      (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
+
+    (body
+      (var state Wasm)
+      (let c (ref state))
+      (set! c.effects true)
+      (set! c.procs (view-as WProc (window work 0 2048)))
+      (set! c.slots (view-as WSlot (window work 2048 4096)))
+      (set! c.strings (view-as Token (window work 6144 786432)))
+      (set! c.nodes nodes)
+      (set! c.src source)
+      (set! c.out o)
+      (call w-module c)
+      (when o.error
+        (body
+          (call diag-header 9 "portable module exceeds output capacity")
+          (return 9)))
+      (return 0)))
+
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 100472) (heap 2105344) (steps 288230376151711744))
+    (bounds (stack 104784) (heap 2105344) (steps 288230376151711744))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures
