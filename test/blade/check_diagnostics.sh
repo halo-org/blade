@@ -2,13 +2,11 @@
 # Linux x86-64. Verify structured compiler diagnostics across all compilation
 # and verification phases using only the 12-utility POSIX subset.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 bin=${1:-build}
 if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/diagnostics.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$bin/diagnostics.XXXXXXXX"
 
 checks=0
 controls=0
@@ -16,15 +14,8 @@ fail() { printf 'diagnostics FAIL: %s\n' "$*" >&2; exit 1; }
 
 # Run both Dev (blade1) and Release (blade_rel), require identical stderr,
 # exact exit status, empty stdout, and verify each required substring.
-expect_diag() {
-    name=$1 want=$2
-    shift 2
-    pats=0
-    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
-        eval "pat_$pats=\$1"
-        pats=$((pats + 1))
-        shift
-    done
+run_pair() {
+    while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
     [ "${1:-}" = -- ] || fail "$name: missing -- separator"
     shift
 
@@ -48,15 +39,20 @@ expect_diag() {
         printf 'blade_rel stderr:\n' >&2; cat "$d/blade_rel.err" >&2
         fail "$name: dev/release stderr mismatch"
     }
-    i=0
-    while [ "$i" -lt "$pats" ]; do
-        eval "pat=\$pat_$i"
+}
+expect_diag() {
+    name=$1 want=$2
+    shift 2
+    # run_pair shifts its own arguments. Keep the original patterns here,
+    # without evaluating paths or diagnostic fragments as shell syntax.
+    run_pair "$@"
+    for pat do
+        if [ "$pat" = -- ]; then break; fi
         grep -Fq -- "$pat" "$d/blade_rel.err" || {
             cat "$d/blade_rel.err" >&2
             fail "$name: missing diagnostic text: $pat"
         }
         checks=$((checks + 1))
-        i=$((i + 1))
     done
     controls=$((controls + 1))
 }
