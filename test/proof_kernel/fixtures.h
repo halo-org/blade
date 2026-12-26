@@ -4,6 +4,7 @@
 #define VAR(id) { .op = VAR, .a = (id) }
 #define WORD(kind, x, y) { .op = (kind), .a = (x), .b = (y) }
 #define ATOM(kind, x, y) { .op = (kind), .a = (x), .b = (y) }
+#define E(x,y) ATOM(EQ,x,y)
 #define GE(...) { .op = GE, .linear = { __VA_ARGS__ } }
 #define COUNT(xs) (sizeof(xs) / sizeof((xs)[0]))
 
@@ -31,8 +32,7 @@ static const Goal predicate = {
     .objects = 7, .atoms = 8, .hyps = 3,
     .obj = {{.op=OBJ}, {.op=OBJ}, {.op=OBJ}, {APP,7,0}, {APP,7,2},
             {APP,8,3}, {APP,8,4}},
-    .atom = {ATOM(EQ,1,0), ATOM(EQ,0,1), ATOM(EQ,1,2),
-             ATOM(EQ,0,2), ATOM(EQ,3,4), ATOM(EQ,5,6),
+    .atom = {E(1,0), E(0,1), E(1,2), E(0,2), E(3,4), E(5,6),
              ATOM(PRED,9,5), ATOM(PRED,9,6)},
     .hyp = {{1,0}, {4,0}, {64,0}}, .goal = {128,0}
 };
@@ -87,26 +87,19 @@ static const Goal overflow = {
 static const uint8_t carries[] = {BLAST,0,0x81};
 
 /* lea.S: SIB (no base, RDI*2, disp32=0) and (RDI, RDI*1). */
-static const Goal x86 = {
-    .words = 3, .atoms = 1,
-    .word = {VAR(0), WORD(DOUBLE,0,0), WORD(ADD,0,0)},
-    .atom = {ATOM(WORD_EQ,1,2)}, .goal = {1,0}
-};
+#define DOUBLING(kind) { \
+    .words = 3, .atoms = 1, .word = {VAR(0), WORD(DOUBLE,0,0), WORD(ADD,0,0)}, \
+    .atom = {ATOM(kind,1,2)}, .goal = {1,0} }
+static const Goal x86 = DOUBLING(WORD_EQ);
+static const Goal carry = DOUBLING(FLAG_EQ);
 static const uint8_t scale[] = {BLAST,0,0x09};
 
 static const Goal reflexive = {
     .objects = 1, .atoms = 1, .obj = {{.op=OBJ}},
-    .atom = {ATOM(EQ,0,0)}, .goal = {1,0}
+    .atom = {E(0,0)}, .goal = {1,0}
 };
 static const uint8_t refl[] = {REFL,0};
 
-typedef struct {
-    const char *name;
-    const Goal *goal;
-    const uint8_t *proof;
-    size_t size;
-} Fixture;
-#define EXAMPLE(g, proof) { #g, &(g), proof, sizeof(proof) }
 // Prop S and forall x. P(x), P(x) -> Q(x) |- Q(x), with x arbitrary.
 static const Goal prop = {
     .atoms=3, .hyps=3, .atom={{.op=PROP},{.op=PROP},{.op=PROP}},
@@ -120,16 +113,11 @@ static const Goal pred = {
 static const uint8_t pred_proof[]={HYP,0,HYP,1,RES,0};
 static const Goal symmetry = {
     .objects=2, .obj={{.op=OBJ},{.op=OBJ}}, .atoms=2, .hyps=1,
-    .atom={ATOM(EQ,0,1),ATOM(EQ,1,0)}, .hyp={{1,0}}, .goal={2,0}
+    .atom={E(0,1),E(1,0)}, .hyp={{1,0}}, .goal={2,0}
 };
 static const uint8_t symmetric[]={HYP,0,SYM,1};
-static const Goal carry = {
-    .words=3, .atoms=1, .word={VAR(0),WORD(DOUBLE,0,0),WORD(ADD,0,0)},
-    .atom={ATOM(FLAG_EQ,1,2)}, .goal={1,0}
-};
 // (x+y)+z = x+(y+z) by induction on x. Specialize 0+y=y at y+z.
 #define FN(op,x,y) {op,y,x}
-#define E(x,y) ATOM(EQ,x,y)
 static const Goal assoc = {
     .objects=19,.atoms=15,.goal={1,0},.formal=1,.base=1,.next=2,.zero=3,.successor=4,
     .obj={{.op=NAT},{.op=NAT},{.op=NAT},{.op=ZERO},FN(SUCC,0,0),
@@ -160,6 +148,9 @@ static const uint8_t length_append[]={
     DEF,10,CONG,11,DEF,12,TRANS,13,IH,CONG,14,TRANS,15,
     DEF,16,CONG,17,DEF,18,TRANS,19,SYM,20,TRANS,2
 };
+
+typedef struct { const Goal *goal; const uint8_t *proof; size_t size; } Fixture;
+#define EXAMPLE(g, proof) { &(g), proof, sizeof(proof) }
 static const Fixture examples[] = {
     EXAMPLE(resolution, resolve), EXAMPLE(implication, rup),
     EXAMPLE(predicate, substitute), EXAMPLE(reflexive, refl),
