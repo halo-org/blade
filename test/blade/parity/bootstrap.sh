@@ -61,13 +61,15 @@ module_cases() {
     for n in 3 37; do
         pair_lib PairLib "$n" >"$lib"; compile "$app" "$lib"
         quiet $((12+n)) "$image"; rejected 255 "$image" x x x x x x x
+        rm -f "$d/pair-$n"
         cp "$image" "$d/pair-$n"
     done
-    if cmp -s "$d/pair-3" "$d/pair-37"; then fail 'ignored lib'; fi
+    expect_miss 'ignored lib' cmp -s "$d/pair-3" "$d/pair-37"
     left=p.left right=p.right inv='(inv (> self.left 0))' uses= heap=
     pair_app PairLib; pair_lib PairLib 37 >"$lib"
     compile "$app" "$lib"; cmp "$image" "$d/pair-37"
     denied 4 "$app"; denied 3 "$app" "$lib" "$app"
+    rm -f "$d/before"
     cp "$app" "$d/before"
     reject 1 "$compiler" "--mode=$mode" "$app" "$lib" -o "$app"; cmp "$app" "$d/before"
     reject 1 "$compiler" "--mode=$mode" "$lib" "$app" --out "$image"; no_image
@@ -154,7 +156,8 @@ EOF
 } >"$app"
 compiler=$blade; mode=dev; compile "$app"; quiet 0 "$image"; dev_size=$(wc -c <"$image")
 mode=release; compile "$app"; quiet 0 "$image"
-[ "$(wc -c <"$image")" -lt "$dev_size" ] || fail 'release operands did not shrink'
+release_size=$(wc -c <"$image")
+[ "$release_size" -lt "$dev_size" ] || fail 'release operands did not shrink'
 for expr in '(/ 8 (- (argc) 1))' '(>> 1 (+ 63 (argc)))'; do
     demo "$expr"; compile "$app"; rejected 255 "$image"
 done
@@ -168,7 +171,7 @@ mutant() {
     done
     compiler=$d/altered; rm -f "$compiler"
     quiet 0 "$d/blade1" --mode=dev "$@" -o "$compiler"
-    if cmp -s "$compiler" "$d/blade1"; then fail 'mutation had no effect'; fi
+    expect_miss 'mutation had no effect' cmp -s "$compiler" "$d/blade1"
 }
 armed=no
 while IFS= read -r line; do
