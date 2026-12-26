@@ -1,11 +1,14 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
 bin=${1:-build}
-d=$bin/arm64
-mkdir -p "$d"
+d=$(mktemp -d "$bin/arm64.XXXXXXXX")
+trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
+
 compile() {
-    name=$1 src=$2
+    name=$1 src=${2:-test/arm64/$1.blade}
     "$bin/blade0" build --target=arm64 "$src" -o "$d/$name.stage0"
     "$bin/blade_rel" build --target=arm64 "$src" -o "$d/$name"
     "$bin/blade1" build --target=arm64 "$src" -o "$d/$name.dev"
@@ -13,23 +16,24 @@ compile() {
     cmp "$d/$name" "$d/$name.stage0"
     test -x "$d/$name"
 }
-for name in hello fib sum forms; do
-    compile "$name" "test/arm64/$name.blade"
-done
+for name in hello fib sum forms; do compile "$name"; done
 "$bin/blade_rel" --mode=release test/arm64/check.blade -o "$d/check"
 "$d/check" "$d/hello" "$d/fib" "$d/sum" "$d/forms"
 
 rejections=0
-reject() {
-    status=0
-    "$bin/blade_rel" build --target=arm64 "$1" -o "$d/rejected" || status=$?
-    if [ "$status" -ne 7 ] || [ -e "$d/rejected" ]; then
-        echo "unexpected backend status $status for $1" >&2
-        exit 1
-    fi
+reject_compile() {
+    src=$1 want=$2; shift 2
+    for cc do
+        status=0
+        "$bin/$cc" build --target=arm64 "$src" -o "$d/rejected" || status=$?
+        if [ "$status" -ne "$want" ] || [ -e "$d/rejected" ]; then
+            echo "$cc: expected exit $want and no image for $src, got $status" >&2
+            exit 1
+        fi
+    done
     rejections=$((rejections + 1))
 }
-rm -f "$d/rejected"
+reject() { reject_compile "$1" 7 blade_rel; }
 for words in '' '(bytes 1)' '(unknown)' '(ret)' '(ret 32)' '(svc 0)' \
     '(movz 1 65536 0)' '(movk 2 1 17)' '(add 0 1 bad)' '(addi 0 1 4096)' \
     '(b 1)' '(bl 2)' '(bcond 16 0)' '(adr 0 2)' '(ldr 1 2 7)' '(strq 1 2 8)' \
@@ -48,15 +52,30 @@ echo 'arm64: 4 ELF headers, 78 instructions, 70 payload bytes, 862 mutations, 20
     bench/blade/sat_tiny.blade bench/blade/simd_dot.blade bench/blade/mini_compile.blade \
     bench/blade/lib/*.blade -o "$d/corpus"
 
-# Exercise the callable ABI, including overlapping copies, independently of
-# the large workloads. The six fields of the transport record are all zero.
-empty_record() {
-    printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+translate() {
+    guest=$1; shift
+    "$d/sim" "$d/$guest" "$d/$guest.host" "$@" >/dev/null
 }
-compile probe test/arm64/probe.blade
-"$d/sim" "$d/probe" "$d/probe.host" >/dev/null
-answer=$(empty_record | "$d/probe.host")
-test "$answer" = 'OK!'
+
+# Callable records: address, count, output address, input size, result
+# address and result size, then (only with --slices) output element count.
+# Keep binary data, including zeros, out of shell variables.
+transport() {
+    printf '%b' "$(for v do
+        printf '\\0%03o' "$((v & 255))" "$(((v >> 8) & 255))" \
+            "$(((v >> 16) & 255))" "$(((v >> 24) & 255))"
+    done)"
+}
+empty_record() { transport 0 0 0 0 0 0; }
+
+# Exercise the callable ABI, including overlapping copies, independently of
+# the large workloads.
+for image in probe table; do
+    compile "$image"
+    translate "$image"
+    answer=$(empty_record | "$d/$image.host")
+    test "$answer" = 'OK!'
+done
 
 # Reject calls to the supervisor and do not allow branch targets in literal data.
 reject_image() {
@@ -68,19 +87,19 @@ reject_image() {
     rejections=$((rejections+1))
 }
 reject_image "$d/forms"
-compile table test/arm64/table.blade
-"$d/sim" "$d/table" "$d/table.host" >/dev/null
-answer=$(empty_record | "$d/table.host")
-test "$answer" = 'OK!'
+
+# Replace one instruction in a fresh copy of the guest image.
+patch_word() {
+    cp "$d/$1" "$d/invalid" &&
+        dd of="$d/invalid" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
 
 # The last four words form a Q literal. A misplaced reference
 # or a branch to that pool must not be translated as guest code.
-cp "$d/table" "$d/invalid"
-printf '\040\000\000\234' | dd of="$d/invalid" bs=1 seek=124 conv=notrunc 2>/dev/null
+printf '\040\000\000\234' | patch_word table 124
 reject_image "$d/invalid"
-cp "$d/table" "$d/invalid"
-last=$(($(wc -c <"$d/invalid") - 20))
-printf '\001\000\000\024' | dd of="$d/invalid" bs=1 seek="$last" conv=notrunc 2>/dev/null
+last=$(($(wc -c <"$d/table") - 20))
+printf '\001\000\000\024' | patch_word table "$last"
 reject_image "$d/invalid"
 for params in '' '(x u32)' '(x u32) (y u32) (z u32) (extra u32)'; do
     printf '(module Invalid (export run) (import) (meta linear-memory true) (fn run (params %s) u32 (uses) (bounds (stack 64) (heap 0) (steps 16)) (body (return 0))))\n' "$params" > "$d/invalid.blade"
@@ -90,7 +109,7 @@ done
 # The taken branch skips one word. Counting must not clobber CMP flags.
 printf '%s\n' '(module Count (export) (import) (meta arm64 (cmp 0 1) (bcond 0 3) (b 3) (ret 30)))' >"$d/count.blade"
 compile count "$d/count.blade"
-"$d/sim" "$d/count" "$d/count.host" --count >/dev/null
+translate count --count
 empty_record | "$d/count.host" >/dev/null 2>"$d/count.txt"
 test "$(cat "$d/count.txt")" = 3
 
@@ -98,7 +117,7 @@ test "$(cat "$d/count.txt")" = 3
 # must fail in the translated image, not produce a plausible result.
 trap_guest() {
     compile invalid "$d/invalid.blade"
-    "$d/sim" "$d/invalid" "$d/invalid.host" >/dev/null
+    translate invalid
     status=0
     empty_record | "$d/invalid.host" >/dev/null || status=$?
     test "$status" -eq 65
@@ -112,9 +131,9 @@ for op in / %; do
 done
 
 # Only the explicit Linux mode accepts the filter syscall subset.
-compile filter test/arm64/filter.blade
+compile filter
 reject_image "$d/filter"
-"$d/sim" "$d/filter" "$d/filter.host" --linux >/dev/null
+translate filter --linux
 printf 'Blade:\nHELLO, WORLD!\n' >"$d/expected"
 printf 'Hello, World!\n' | "$d/filter.host" >"$d/actual"
 cmp "$d/expected" "$d/actual"
@@ -127,19 +146,17 @@ for i in 1 2; do printf 'Blade:\n'; cat "$d/chunk"; done >"$d/expected"
 cmp "$d/expected" "$d/actual"
 
 # The guest cannot select a different syscall or request a different mapping.
-cp "$d/filter" "$d/invalid"
-printf '\250\033\200\122' | dd of="$d/invalid" bs=1 seek=144 conv=notrunc 2>/dev/null
+printf '\250\033\200\122' | patch_word filter 144
 reject_image "$d/invalid" --linux
-cp "$d/filter" "$d/invalid"
-printf '\003\000\200\122' | dd of="$d/invalid" bs=1 seek=132 conv=notrunc 2>/dev/null
+printf '\003\000\200\122' | patch_word filter 132
 reject_run() {
-    "$d/sim" "$1" "$d/invalid.host" --linux >/dev/null
+    translate "$1" --linux
     status=0
-    printf x | "$d/invalid.host" >"$d/actual" || status=$?
+    printf x | "$d/$1.host" >"$d/actual" || status=$?
     test "$status" -eq "$2" && test ! -s "$d/actual" || exit 1
     rejections=$((rejections+1))
 }
-reject_run "$d/invalid" 66
+reject_run invalid 66
 
 # A count beyond the 64 KiB output area must fail before writing any bytes.
 filter_source() {
@@ -147,12 +164,11 @@ filter_source() {
 }
 filter_source '(meta arm64-linux true)'
 compile oversized "$d/invalid.blade"
-reject_run "$d/oversized" 65
+reject_run oversized 65
 
 # Independently exercise the simulator range check: read at the end of RAM.
-cp "$d/oversized" "$d/invalid"
-printf '\341\201\100\221' | dd of="$d/invalid" bs=1 seek=184 conv=notrunc 2>/dev/null
-reject_run "$d/invalid" 66
+printf '\341\201\100\221' | patch_word oversized 184
+reject_run invalid 66
 for spec in '(meta arm64-linux)' '(meta arm64-linux false)' '(meta arm64-linux true 0)' \
             '(meta arm64-linux true) (meta arm64-linux true)'; do
     filter_source "$spec"
@@ -162,15 +178,6 @@ filter_source "(meta arm64-linux true \"$(printf '%016381d' 0)\")"
 reject "$d/invalid.blade"
 echo 'arm64: Linux filter, EOF, repeated reads, short writes, syscall and output bounds'
 
-# Callable records: address, count, output address, input size, result
-# address and result size, then (only with --slices) output element count.
-# Keep binary data, including zeros, out of shell variables.
-transport() {
-    for v do
-        printf '%b' "$(printf '\\0%03o\\0%03o\\0%03o\\0%03o' \
-            "$((v & 255))" "$(((v >> 8) & 255))" "$(((v >> 16) & 255))" "$(((v >> 24) & 255))")"
-    done
-}
 # Require a guest BRK #1, not a transport error or a simulator memory fault.
 bounds_trap() {
     image=$1; shift
@@ -179,12 +186,9 @@ bounds_trap() {
     test "$status" -eq 67 && test ! -s "$d/actual" || exit 1
     rejections=$((rejections+1))
 }
-for image in slices records words; do
-    compile "$image" "test/arm64/$image.blade"
-    set -- --slices
-    if [ "$image" = records ]; then set --; fi
-    "$d/sim" "$d/$image" "$d/$image.host" "$@" >/dev/null
-done
+compile slices; translate slices --slices
+compile records; translate records
+compile words; translate words --slices
 { transport 131069 3 256 3 256 15 15; printf ABC; } | "$d/slices.host" >"$d/actual"
 printf 'Header: ABC\n"\\!' >"$d/text"
 { transport 15; cat "$d/text"; } >"$d/expected"
@@ -220,7 +224,7 @@ cat >"$d/byte.blade" <<'BYTE'
   (bounds (stack 128) (steps 2048)) (body (set! b.n (u8 (len a))) (return 1))))
 BYTE
 compile byte "$d/byte.blade"
-"$d/sim" "$d/byte" "$d/byte.host" >/dev/null
+translate byte
 transport 128 65 131071 0 131071 1 | "$d/byte.host" >"$d/actual"
 { transport 1; printf A; } >"$d/expected"
 cmp "$d/expected" "$d/actual"
@@ -234,7 +238,7 @@ for image in slices records words; do
     done <"test/arm64/$image.blade" >"$d/standalone.blade"
     if [ "$image" = words ]; then reject "$d/standalone.blade"; continue; fi
     compile standalone "$d/standalone.blade"
-    "$d/sim" "$d/standalone" "$d/standalone.host" --linux >/dev/null
+    translate standalone --linux
     printf ABC | "$d/standalone.host" >"$d/actual"
     case $image in slices) cmp "$d/text" "$d/actual" ;; records) cmp "$d/header" "$d/actual" ;; esac
 done
@@ -244,7 +248,7 @@ checked_source() {
 }
 checked_source '(meta arm64-linux true)' '(put b (len b) 0) (return 1)' >"$d/invalid.blade"
 compile bound "$d/invalid.blade"
-reject_run "$d/bound" 67
+reject_run bound 67
 
 # A scalar tail beyond the first 16 KiB follows the full Q literals.
 large_string() {
@@ -252,7 +256,7 @@ large_string() {
 }
 large_string '' >"$d/large.blade"
 compile large "$d/large.blade"
-"$d/sim" "$d/large" "$d/large.host" --slices >/dev/null
+translate large --slices
 transport 65536 0 65536 0 0 0 0 | "$d/large.host" >"$d/actual"
 transport 33 >"$d/expected"
 cmp "$d/expected" "$d/actual"
@@ -261,14 +265,7 @@ reject "$d/large.blade"
 
 # Type and layout failures come from the shared Wasm32 frontend (4),
 # before any target can publish an executable.
-reject_type() {
-    for cc in blade0 blade1 blade_rel; do
-        status=0
-        "$bin/$cc" build --target=arm64 "$d/invalid.blade" -o "$d/rejected" 2>/dev/null || status=$?
-        test "$status" -eq 4 && test ! -e "$d/rejected" || exit 1
-    done
-    rejections=$((rejections+1))
-}
+reject_type() { reject_compile "$d/invalid.blade" 4 blade0 blade1 blade_rel 2>/dev/null; }
 for body in '(put a 0 1) (return 0)' '(put "abc" 0 1) (return 0)' '(return (run a a))' '(return (run a))'; do
     checked_source '' "$body" >"$d/invalid.blade"
     reject_type

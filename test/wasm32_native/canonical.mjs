@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {join} from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {baseline} from './clang.mjs';
+import {compile, load} from './harness.mjs';
 import {workloads, satisfied} from './inputs.mjs';
 
 const [dir, ...only] = process.argv.slice(2);
@@ -18,23 +17,8 @@ assert.deepEqual([...expected.keys()], Object.keys(workloads));
 const src = 131072;
 const fold = (h, x) => BigInt.asUintN(64, (h ^ BigInt(x)) * 1099511628211n);
 
-function compile(name) {
-    const path = join(dir, name + '.blade.wasm');
-    let bytes;
-    for (const stage of ['blade0', 'blade1', 'blade_rel']) {
-        execFileSync(join(dir, stage), ['build', '--target=wasm32',
-            'canonical/' + name + '.blade', '-o', path]);
-        const next = readFileSync(path);
-        if (bytes) assert.deepEqual(next, bytes, stage + ': different encoding of ' + name);
-        bytes = next;
-    }
-    return bytes;
-}
-
-function load(bytes, end) {
-    const module = new WebAssembly.Module(bytes);
-    assert.deepEqual(WebAssembly.Module.imports(module), []);
-    const exports = new WebAssembly.Instance(module).exports;
+function instance(bytes, end) {
+    const exports = load(bytes);
     assert.deepEqual(Object.keys(exports).sort(), ['memory', 'run']);
     const {memory, run} = exports;
     assert.equal(run.length, 3);
@@ -135,15 +119,16 @@ function edges(name, wasm) {
 
 function check(name) {
     assert(expected.has(name), 'unknown workload: ' + name);
-    const blade = compile(name), oz = baseline(dir, name);
+    const blade = compile(dir, 'canonical/' + name + '.blade', name + '.blade');
+    const oz = baseline(dir, name);
     const [n, capacity, prepare] = workloads[name];
     const dot = name === 'simd_dot';
     const input = dot ? undefined : prepare(n);
     const out = src + (dot ? n*4 : input.length+128);
     const base = name === 'quicksort' ? src : dot ? src-128 : out;
-    const reference = load(blade, out+capacity);
+    const reference = instance(blade, out+capacity);
     const variant = (label, bytes) => ({label, bytes:bytes.length,
-        ...load(bytes, out+capacity), samples:Array(trials).fill(0)});
+        ...instance(bytes, out+capacity), samples:Array(trials).fill(0)});
     const versions = [variant('Blade', blade), variant('clang -Oz', oz)];
     if (compare) versions.push(variant('clang -O3', baseline(dir, name, 'O3')));
     const measured = compare ? versions : [versions[0]];

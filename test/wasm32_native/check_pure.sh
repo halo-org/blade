@@ -8,8 +8,7 @@ if [ "$#" -eq 0 ] && { [ ! -x "$bin/blade_rel" ] || [ ! -x "$bin/blade0" ] || [ 
     ./bootstrap.sh "$bin"
 fi
 umask 077
-d=$bin/wasm-check.$$
-mkdir "$d"
+d=$(mktemp -d "$bin/wasm-check.XXXXXXXX")
 trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
 src=test/wasm32_native

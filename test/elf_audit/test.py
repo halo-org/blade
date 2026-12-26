@@ -41,10 +41,11 @@ def check_report(data, lines, peak, manifest=None, secrets=0, regions=()):
     segments = list(executable(data))
     assert int(report['stack_bytes']) == peak
     assert int(report['rx_segments']) == len(segments)
-    assert report['file_sha256'] == hashlib.sha256(data).hexdigest()
+    file_digest = hashlib.sha256(data).digest()
+    assert report['file_sha256'] == file_digest.hex()
     entry, = struct.unpack_from('<Q', data, 24)
     expected = bytearray(struct.pack('<8sQQ32sHHII', b'BLAUDIT1', len(data), entry,
-                         hashlib.sha256(data).digest(), secrets, len(regions), peak, len(segments)))
+                         file_digest, secrets, len(regions), peak, len(segments)))
     for lo, hi in regions:
         expected.extend(struct.pack('<QQ', lo, hi))
     totals = [0, 0, 0]
@@ -111,6 +112,12 @@ def fixtures():
     return exact, len(safe) + len(leaks) - 2
 
 
+def flipped(data, index):
+    altered = bytearray(data)
+    altered[index] ^= 1
+    return altered
+
+
 def seeds(tmp):
     rejected = 0
 
@@ -140,10 +147,8 @@ def seeds(tmp):
         audit(path, '--secrets=rdi', error='unsupported')
         for kind in ('verified','axiom-seed','axiom-data'):
             span = next(row for row in report if row.endswith('kind='+kind))
-            damaged = bytearray(data)
-            damaged[int(fields(span)['begin'])] ^= 1
             copy = tmp/'damaged-seed'
-            copy.write_bytes(damaged)
+            copy.write_bytes(flipped(data, int(fields(span)['begin'])))
             audit(copy, '--manifest='+str(manifest), error='')
             rejected += 1
         print(f'{name}_peak={peak} {name}_data={totals[0]} '
@@ -209,35 +214,28 @@ def integrity(tmp, seed_rejections):
         struct.pack_into('<QQ', altered, 64+2*56+32, size, size)
         path.write_bytes(altered)
         check_report(altered, audit(path, *policy), 16)
+
     rejected = 0
+
+    def tamper(target, altered, error='manifest-mismatch'):
+        nonlocal rejected
+        target.write_bytes(altered)
+        audit(path, *policy, match, error=error)
+        rejected += 1
+
+    # A code change can fail structural validation before manifest matching.
     for off, _, size, _ in executable(data):
-        for i in range(off,off+size):
-            altered = bytearray(data)
-            altered[i] ^= 1
-            path.write_bytes(altered)
-            audit(path,*policy,match,error='')
-            rejected += 1
-    for i in [8, 63, 250, 4095, len(data)-1]:
-        altered = bytearray(data)
-        altered[i] ^= 1
-        path.write_bytes(altered)
-        audit(path,*policy,match,error='manifest-mismatch')
-        rejected += 1
+        for i in range(off, off+size):
+            tamper(path, flipped(data, i), error='')
+    for i in (8, 63, 250, 4095, len(data)-1):
+        tamper(path, flipped(data, i))
     for altered in (data+b'x', data[:-1]):
-        path.write_bytes(altered)
-        audit(path,*policy,match,error='manifest-mismatch')
-        rejected += 1
+        tamper(path, altered)
     path.write_bytes(data)
     for i in range(len(trusted)):
-        altered = bytearray(trusted)
-        altered[i] ^= 1
-        manifest.write_bytes(altered)
-        audit(path,*policy,match,error='manifest-mismatch')
-        rejected += 1
-    for altered in (b'',trusted[:-1],trusted+b'x'):
-        manifest.write_bytes(altered)
-        audit(path,*policy,match,error='manifest-mismatch')
-        rejected += 1
+        tamper(manifest, flipped(trusted, i))
+    for altered in (b'', trusted[:-1], trusted+b'x'):
+        tamper(manifest, altered)
     for off, fmt, value in [(4,'B',1),(18,'H',1),(24,'Q',0),(32,'Q',2**64-1),
                             (56,'H',65535),(64,'I',3),(68,'I',7),(72,'Q',2**64-1),
                             (80,'Q',2**64-1),(96,'Q',2**64-1),(104,'Q',17),
@@ -249,8 +247,7 @@ def integrity(tmp, seed_rejections):
     for n in (0,1,63,64,120,4096,8192,12288):
         path.write_bytes(data[:n])
         audit(path,error='elf')
-    attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3
-    attempts += 6
+    attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3 + 6
     rejected += seed_rejections
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
