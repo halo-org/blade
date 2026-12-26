@@ -1,6 +1,6 @@
 #!/bin/sh
 # Rebuild the prediction table without compiling or importing Parse.
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 src=test/blade/check_grammar_table.blade
 grammar=grammar/blade.ebnf
 parser=src/parse.blade
@@ -10,6 +10,10 @@ cmp "$d/fmt" "$src"
 for mode in dev release; do
     "$bin/blade_rel" --mode="$mode" src/lex.blade "$src" -o "$d/$mode"
     "$d/$mode" "$grammar" "$parser" >"$d/$mode.stats"
+done
+expect_output 5 wc -l <"$d/dev.stats"
+for field in states tokens columns edges grammar_bytes; do
+    expect_output 1 grep -Ec "^$field=[1-9][0-9]*$" "$d/dev.stats"
 done
 cmp "$d/dev.stats" "$d/release.stats"
 while IFS= read -r line; do printf '%s\n' "$line"; done <"$d/release.stats"
@@ -27,7 +31,7 @@ reject() {
 
 # Mutate one hex digit in each table without changing the token stream.
 for pair in Column:8 Row:9 Edges:10; do
-    active=0
+    active=0 changed=0
     while IFS= read -r line; do
         case $line in
             *"(const ${pair%:*}"*) active=1 ;;
@@ -36,11 +40,12 @@ for pair in Column:8 Row:9 Edges:10; do
                     value=${line#*\"}
                     case $value in 0*) flip=1 ;; *) flip=0 ;; esac
                     line="${line%%\"*}\"$flip${value#?}"
-                    active=0
+                    active=0 changed=$((changed+1))
                 fi ;;
         esac
         printf '%s\n' "$line"
     done <"$parser" >"$d/altered.blade"
+    [ "$changed" = 1 ] || fail "expected one mutation for $pair"
     reject "${pair#*:}" "$grammar" "$d/altered.blade"
 done
 
@@ -56,6 +61,7 @@ for change in equivalent recursion conflict shape; do
         esac
         printf '%s\n' "$line"
     done <"$grammar" >"$d/changed.ebnf"
+    expect_miss "no $change mutation" cmp -s "$grammar" "$d/changed.ebnf"
     case $change in
         equivalent)
             "$d/release" "$d/changed.ebnf" "$parser" >"$d/again"

@@ -1,7 +1,6 @@
 #!/bin/sh
 # Differential fuzzer: Dev vs Audited Build vs Tuned Release vs Trace parity.
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 f=test/blade/diff_fuzz.blade
 "$blade" fmt "$f" >"$d/fmt"
 cmp "$f" "$d/fmt"
@@ -17,17 +16,18 @@ for b in 0 1 2 3 4 5 6 7; do
     "$blade" fmt "$d/raw.blade" >"$d/b$b.blade"
     "$blade" fmt "$d/b$b.blade" >"$d/b$b.again"
     cmp "$d/b$b.blade" "$d/b$b.again"
+    expect_output 128 grep -c '^  (fn fn[0-9]' "$d/b$b.blade"
 
+    rm -f "$d/dev" "$d/built" "$d/rel" "$d/tr"
     "$bin/blade1" --mode=dev "$d/b$b.blade" -o "$d/dev"
-    "$bin/blade1" verify "$d/dev"
-    "$blade" verify "$d/dev"
+    verify_both 0 "$d/dev"
     verifications=$((verifications + 2))
     "$d/dev" >"$d/dev.out"
+    expect_output 17 wc -c <"$d/dev.out"
     runs=$((runs + 1))
 
     "$blade" build "$d/b$b.blade" -o "$d/built"
-    "$bin/blade1" verify "$d/built"
-    "$blade" verify "$d/built"
+    verify_both 0 "$d/built"
     verifications=$((verifications + 2))
     "$d/built" >"$d/built.out"
     cmp "$d/dev.out" "$d/built.out" || fail "batch $b: dev vs build mismatch"

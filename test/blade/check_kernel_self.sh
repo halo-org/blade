@@ -2,17 +2,11 @@
 # ./bootstrap.sh build && test/blade/check_kernel_self.sh
 # Only the compiler and native Blade executables inspect or change source.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 boot=${1:-build}
-if [ ! -x "$boot/blade_rel" ]; then
-    ./bootstrap.sh "$boot"
-fi
-d=build/kernel-self-$$
-mkdir -p build
-mkdir "$d"
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+if [ ! -x "$boot/blade_rel" ]; then ./bootstrap.sh "$boot"; fi
+check_workspace "$boot/kernel-self.XXXXXXXX"
 kernel=src/kernel.blade
 compile() {
     "$boot/blade_rel" --mode=release src/lex.blade src/parse.blade \
@@ -28,7 +22,12 @@ reject() {
     fi
 }
 compile "$kernel" "$d/replay"
-"$d/replay" < "$kernel"
+"$d/replay" <"$kernel" >"$d/results"
+expect_output 6 wc -l <"$d/results"
+for field in cursor_transitions stack_depths boolean_rows unit_transitions replayed_sequents rejected_controls; do
+    expect_output 1 grep -Ec "^$field=[1-9][0-9]*$" "$d/results"
+done
+cat "$d/results"
 # Vary the input first. In particular, stride 5 makes the cursor projection
 # fail against the original linked kernel without performing a bad load.
 for mutation in stride range conjunction pivot suffix passes; do
@@ -39,6 +38,7 @@ for mutation in stride range conjunction pivot suffix passes; do
         passes) expected=7 ;;
     esac
     "$d/replay" "$mutation" < "$kernel" > "$d/$mutation.blade"
+    expect_miss "unchanged $mutation mutant" cmp -s "$kernel" "$d/$mutation.blade"
     reject "$d/replay" "$d/$mutation.blade" "$expected"
     # Now hold the obligations fixed but link an incorrect implementation.
     # Compiler failures, traps and refusals at the wrong stage are not passes.
@@ -50,6 +50,7 @@ done
 # Test every constant column across 8-, 16-, 32- and 64-bit operands.
 # Reading only bit zero makes the verifier accept a changed high bit.
 lanes() {
+    rm -f "$d/lanes"
     "$boot/blade_rel" --mode=release test/proof/mir.blade test/proof/vc.blade \
         "$1" test/proof/lanes.blade -o "$d/lanes"
 }

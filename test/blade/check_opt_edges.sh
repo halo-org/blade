@@ -1,12 +1,10 @@
 #!/bin/sh
 # Compare the published build with all three raw modes, including tuned loops.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 cc=${1:-build/blade_rel}
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace
 src=test/blade/opt_edge_cases.blade
 "$cc" fmt "$src" >"$d/formatted"
 cmp "$src" "$d/formatted"
@@ -19,6 +17,7 @@ controls=0
 for mode in build dev release trace; do
     option=--mode=$mode
     if [ "$mode" = build ]; then option=build; fi
+    rm -f "$d/test"
     "$cc" "$option" "$src" -o "$d/test"
     # The raw Release image uses AVX2 outside the native verifier's subset.
     # The published Release image and both scalar modes must verify.
@@ -27,7 +26,7 @@ for mode in build dev release trace; do
         checks=$((checks+1))
     fi
     "$d/test" >"$d/$mode"
-    [ "$(wc -c <"$d/$mode")" -eq "$bytes" ] || { echo "$mode: wrong output size" >&2; exit 1; }
+    expect_output "$bytes" wc -c <"$d/$mode"
     checks=$((checks+1))
     if [ "$mode" != build ]; then
         cmp "$d/build" "$d/$mode"

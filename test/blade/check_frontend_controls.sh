@@ -1,7 +1,6 @@
 #!/bin/sh
 # Run grammar rejections through both the CLI and the module entry points.
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 expose lex 'Heads keyword'
 expose parse 'predict transition'
 "$blade" --mode=release src/lex.blade test/blade/check_grammar_table.blade -o "$d/table"
@@ -9,6 +8,7 @@ expose parse 'predict transition'
 "$blade" --mode=release src/arena.blade "$d/lex.blade" "$d/parse.blade" src/fmt.blade \
     test/blade/support.blade test/blade/frontend_controls.blade -o "$d/front"
 limits=$("$d/front" tables <"$d/chart")
+case $limits in ''|0*|*[!0-9]*) fail "bad table check count: $limits" ;; esac
 printf 'table_and_arena_checks=%s\n' "$limits"
 
 rejected=0
@@ -28,12 +28,13 @@ reject_file() {
     status 3 "$d/front" fmt <"$d/input" >"$d/out"
     rejected=$((rejected+1))
 }
-bad() { printf '%s' "$1" >"$d/input"; reject_file; }
+bad() { "$@" >"$d/input"; reject_file; }
 good() {
-    printf '%s' "$1" >"$d/input"
+    "$@" >"$d/input"
     "$blade" core "$d/input"
     "$blade" fmt "$d/input" >"$d/fmt"
     "$d/front" fmt <"$d/input" >"$d/out"
+    [ -s "$d/fmt" ]
     cmp "$d/fmt" "$d/out"
     "$d/front" fmt <"$d/fmt" >"$d/out"
     cmp "$d/fmt" "$d/out"
@@ -46,7 +47,7 @@ for source in '' ';comment' '()' '(module)' '((module X))' '(opaque A (export a)
     '(module X (export) (import) prose)' "$base extra" "$base$base" "${base%?}" \
     "$base)" "$base; notes" "// notes
 $base" "/* note */$base" '(module X (export a) (import ;bad
-) (meta a 1))'; do bad "$source"; done
+) (meta a 1))'; do bad printf %s "$source"; done
 for decl in '(axiom)' '(axiom hw)' '(axiom "mmio" true)' '(meta "description")' \
     '(meta target)' '(type T)' '(const N 0)' '(record X (a u8))' \
     '(struct S (a u64 0))' '(struct S (layout 8 8) (a u64))' \
@@ -54,52 +55,53 @@ for decl in '(axiom)' '(axiom hw)' '(axiom "mmio" true)' '(meta "description")' 
     '(struct S (layout 8) (a u64 0))' '(enum E u8 (A))' '(enum E u8)' \
     '(type S (slice u32 64))' '(type A (array u8))' '(type S (mut-slice))' \
     '(type V (vec u32 x))' '(type T (ref u8 4))' '(fn f (params) u64 (body))' \
-    '(fn run (params) u64 (bounds) (uses) (body))'; do bad "$(mod "$decl")"; done
+    '(fn run (params) u64 (bounds) (uses) (body))'; do bad mod "$decl"; done
 for decl in '(meta note true)' '(const N u64 0)' '(type U u64)' \
     '(struct S (layout 8 8) (x u64 0))' '(enum E u8 (A 0))'; do
-    bad "$(mod "$decl (axiom late true)")"
+    bad mod "$decl (axiom late true)"
 done
-bad "${base%?} (axiom late true))"
+bad printf %s "${base%?} (axiom late true))"
 for slot in "$spec$spec" "$proof$proof" "$proof$spec" '(spec)' '(proof)' \
     '(spec (requires true))' '(spec (requires) (ensures true))' \
     '(spec (ensures true) (requires true))' '(proof (return n))' '(proof (by))' \
     '(body)' '(requires true)' '(invariant true)' '(uses)'; do
-    bad "$(fn '(return n)' "$slot")"
+    bad fn '(return n)' "$slot"
 done
 for limit in '(stack x)' '' '(bounds (heap 0) (stack 1) (steps 10))' \
     '(bounds (stack 0) (heap 0))' '(bounds (stack -1) (heap 0) (steps 1))'; do
-    bad "$(fn '(return n)' '' "$limit")"
+    bad fn '(return n)' '' "$limit"
 done
 for stmt in '(let x)' '(var x)' '(set x 1)' '(set! 3 n)' '(set! (old n) n)' \
     '(return)' '(return n n)' '(while n)' '(if true (body))' '(when 1 (return n))' \
     '(for i 0 (body))' '(for i 0 n (invariant) (body))' '(call)' '(call 1)' \
-    '(proof (by ok))' '(put n i)' '(assert)' '(by)' '(meta ct true)'; do bad "$(fn "$stmt")"; done
+    '(proof (by ok))' '(put n i)' '(assert)' '(by)' '(meta ct true)'; do bad fn "$stmt"; done
 for expr in 0x 0Xff 0xz 00 012 -2 1abc x-y. a..b x- a--b a# nil '#t' \
     '"unterminated' '"bad\q"' '"raw
 line"' '"a"b' '(1 2)' '(+ 1)' '(- n 1 2)' '(not true false)' '(old)' \
     '(or true false true)' '(len a b)' '(at x)' '(ref a b)' '(= a b)' '(field n 1)' \
-    '(true)' '(false)' '(body n)' '(! n)' '(| n)'; do bad "$(fn "(return $expr)")"; done
+    '(true)' '(false)' '(body n)' '(! n)' '(| n)'; do bad fn "(return $expr)"; done
 # NULs must go straight to the file, never through a shell variable.
 for expr in '"\000"' 'a\000'; do
-    printf '%b' "$(fn "(return $expr)")" >"$d/input"
+    escaped=$(fn "(return $expr)")
+    printf '%b' "$escaped" >"$d/input"
     reject_file
 done
 [ "$rejected" -eq 121 ] || fail "grammar corpus size: $rejected"
 
-good "$(mod '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))')"
-for slot in '' "$spec" "$proof" "$spec$proof"; do good "$(fn '(return n)' "$slot")"; done
+good mod '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
+for slot in '' "$spec" "$proof" "$spec$proof"; do good fn '(return n)' "$slot"; done
 for op in + - '*' / % == '!=' '<' '<=' '>' '>=' '&' '|' '^' '<<' '>>' and or at; do
-    good "$(fn "(return ($op n 0x1F))")"
+    good fn "(return ($op n 0x1F))"
 done
-good "$(fn '(return "a (b); \"ok\"\\\n")')"
-good "$(mod '(const heap-size u64 0x1000) (type io.byte_slice (slice u8))')"
-good "$(mod '(axiom clock (monotone ticks))')"
-good "$(mod '(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))')"
-good "$(mod '(struct S (layout 16 8) (ptr u64 0) (size u64 8))')"
-good "$(mod "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) $bounds (body (let fd (openat os 0 \"x\" 0 0)) (let p (mmap os 4096)) (let n (read fd a)) (call write 1 a) (call close fd) (call munmap p 4096) (when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))")"
-good "$(fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)')"
-good "$(fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))')"
-good "$(fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')"
+good fn '(return "a (b); \"ok\"\\\n")'
+good mod '(const heap-size u64 0x1000) (type io.byte_slice (slice u8))'
+good mod '(axiom clock (monotone ticks))'
+good mod '(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))'
+good mod '(struct S (layout 16 8) (ptr u64 0) (size u64 8))'
+good mod "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) $bounds (body (let fd (openat os 0 \"x\" 0 0)) (let p (mmap os 4096)) (let n (read fd a)) (call write 1 a) (call close fd) (call munmap p 4096) (when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))"
+good fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)'
+good fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))'
+good fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
 [ "$accepted" -eq 33 ] || fail "grammar positive size: $accepted"
 printf 'frontend_rejections=%d frontend_positives=%d\n' "$rejected" "$accepted"
 
@@ -108,9 +110,9 @@ i=0
 while [ "$i" -lt 260 ]; do
     nested="(not $nested)"; i=$((i+1))
     case $i in
-        1|128|254) good "$(mod "(const B bool $nested)")" ;;
-        255) bad "$(mod "(const B bool $nested)")" ;;
-        260) bad "$(fn "(return $nested)")" ;;
+        1|128|254) good mod "(const B bool $nested)" ;;
+        255) bad mod "(const B bool $nested)" ;;
+        260) bad fn "(return $nested)" ;;
     esac
 done
 
@@ -124,6 +126,7 @@ for f in src/arena.blade src/lex.blade src/parse.blade src/fmt.blade src/check.b
     cmp "$d/fmt" "$f"
     "$d/front" audit <"$f" >"$d/audit"
     "$d/headers" <"$f" >"$d/headers.out"
+    [ -s "$d/audit" ]
     cmp "$d/audit" "$d/headers.out"
     "$d/front" vary <"$f" >"$d/varied"
     "$d/front" fmt <"$d/varied" >"$d/fmt"

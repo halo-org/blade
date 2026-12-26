@@ -21,10 +21,11 @@ fixture() {
     count=$((count+1))
     if [ "$1" = 1 ]; then rejections=$((rejections+1)); fi
 }
-ok() { rc=$1; kinds=$2; shift 2; fixture "$rc" "$kinds" "$(fn "$@")"; }
-bad() { fixture 1 '' "$(fn "$@")"; }
+ok() { rc=$1; kinds=$2; shift 2; decl=$(fn "$@"); fixture "$rc" "$kinds" "$decl"; }
+bad() { ok 1 '' "$@"; }
 ok 0 '' '(return x)'
-fixture 0 3 "$(fn '(return (/ x C))')" '(const C u32 9)'
+decl=$(fn '(return (/ x C))')
+fixture 0 3 "$decl" '(const C u32 9)'
 ok 0 9 '(return x)' '(x u32)' u32 '' '(spec (requires true) (ensures (== result (old x))))'
 ok 2 1 '(return (+ x 1))'
 ok 0 19 '(return (+ x 1))' '(x u32)' u32 '' "$contract"
@@ -42,15 +43,20 @@ ok 0 9 '(var y u32 x) (when (< x 5) (body (set! y 5))) (return y)' '(x u32)' u32
 ok 0 3 '(var y u32 x) (if (== x 0) (body (set! y 2)) (body (set! y 1))) (return (/ 100 y))'
 ok 0 3 '(return (or (== x 0) (== (/ x x) 1)))' '(x u32)' bool
 ok 0 3 '(return (and (!= x 0) (== (/ x x) 1)))' '(x u32)' bool
-ok 0 561781 "$(loop '<=' 1)" '(x u32)' u64
-ok 2 561781 "$(loop '<' 1)" '(x u32)' u64
-ok 2 561781 "$(loop '<=' 0)" '(x u32)' u64
+body=$(loop '<=' 1)
+ok 0 561781 "$body" '(x u32)' u64
+body=$(loop '<' 1)
+ok 2 561781 "$body" '(x u32)' u64
+body=$(loop '<=' 0)
+ok 2 561781 "$body" '(x u32)' u64
 ok 0 119 '(var y u64 0) (for i 0 10 (body (set! y (+ y i)))) (return y)' '(x u32)' u64 '' '(spec (requires true) (ensures (== result 45)))'
 identity=$(fn '(return x)' '(x u32)' u32 '' '' 8 8 0 id)
-fixture 0 '' "$(fn '(return (id x))')" "$identity"
+decl=$(fn '(return (id x))')
+fixture 0 '' "$decl" "$identity"
 ok 0 '' '(var v u32 0) (when true (body (let r (ref v)))) (set! v x) (return v)'
 ok 2 2 '(let b (move a)) (return (at b i))' "$mut" u32 '(read a)'
-fixture 0 1 "$(fn '(return (+ 1 2))')" '(struct Pair (layout 8 4) (inv (<= self.a (field self b))) (a u32 0) (b u32 4))'
+decl=$(fn '(return (+ 1 2))')
+fixture 0 1 "$decl" '(struct Pair (layout 8 4) (inv (<= self.a (field self b))) (a u32 0) (b u32 4))'
 ok 0 '' '(return 0xffffffffffffffff)' '(x u32)' u64
 [ "$count" -eq 28 ]
 for body in '(return unknown)' '(return true)' '(let z 2) (let z 3) (return x)' \
@@ -61,24 +67,31 @@ for body in '(return unknown)' '(return true)' '(let z 2) (let z 3) (return x)' 
     '(return (ref x))' '(return 4294967296)' '(return 18446744073709551616)' \
     '(when true (body (let y 3))) (return y)' '(return (bad x))'; do bad "$body"; done
 bad '(return x)' '(x u32)' u32 '' '' 3
-fixture 1 '' "$(fn '(return x)')" '(const C u8 256)'
+decl=$(fn '(return x)')
+fixture 1 '' "$decl" '(const C u8 256)'
 bad '(return x)' '(x u32)' u32 '' '(spec (requires (== result x)) (ensures true))'
 bad '(for i i 4 (body)) (return x)'
 bad '(return x)' '(x u32)' u32 '' '' 128 10000 8
 bad '(return x)' '(x u32)' u32 '' '' 128 1
-fixture 1 '' "$(fn '(return x)')" '(struct S (layout 8 8) (inv (< self.typo 1)) (x u64 0))'
-bad "$(loop '<=' 1)" '(x u32)' u64 '' '' 128 100
-bad "$(loop '<=' 1 '')" '(x u32)' u64
+decl=$(fn '(return x)')
+fixture 1 '' "$decl" '(struct S (layout 8 8) (inv (< self.typo 1)) (x u64 0))'
+body=$(loop '<=' 1)
+bad "$body" '(x u32)' u64 '' '' 128 100
+body=$(loop '<=' 1 '')
+bad "$body" '(x u32)' u64
 bad '(return (at a i))' "$array"
 bad '(put a i 1) (return 0)' "$mut" u32 '(read a)'
 bad '(put a i 1) (return 0)' "$array" u32 '(write a)'
 bad '(let b (move a)) (return (at a i))' "$mut" u32 '(write a)'
 bad '(let b (ref a)) (put a i 1) (return 0)' "$mut" u32 '(write a)'
 both=$(fn '(return 0)' '(a (mut-slice u32)) (b (mut-slice u32))' u32 '(write a b)' '' 32 8 0 both)
-fixture 1 '' "$(fn '(return (both a a))' "$mut" u32 '(write a)')" "$both"
-fixture 1 '' "$(fn '(return (id true))')" "$identity"
+decl=$(fn '(return (both a a))' "$mut" u32 '(write a)')
+fixture 1 '' "$decl" "$both"
+decl=$(fn '(return (id true))')
+fixture 1 '' "$decl" "$identity"
 for fields in '(a u32 0) (b u32 0)' '(a u32 1)' '(a u32 8)' '(a u32 0) (a u32 4)'; do
-    fixture 1 '' "$(fn '(return x)')" "(struct Pair (layout 8 4) $fields)"
+    decl=$(fn '(return x)')
+    fixture 1 '' "$decl" "(struct Pair (layout 8 4) $fields)"
 done
 [ "$rejections" -eq 33 ]
 printf 'middle_pipelines=%d middle_rejections=%d boot_middle_matches=%d\n' "$((count-rejections))" "$rejections" "$count"

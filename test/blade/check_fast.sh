@@ -1,10 +1,9 @@
 #!/bin/sh
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' 0
-trap 'exit 1' HUP INT TERM
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
+check_workspace
+tmp=$d
 checks=0
 controls=0
 blade=${1:-./build/blade_rel}
@@ -25,10 +24,11 @@ replace() {
 replace "$src/sha256.blade" '(export digest benchmark)' '(export digest benchmark initial K compress)' >"$tmp/sha.blade"
 replace "$src/quicksort.blade" '(export benchmark sort_range)' '(export benchmark sort_range split)' >"$tmp/sort.blade"
 run() {
+    rm -f "$tmp/check"
     "$blade" "--mode=$1" "$tmp/sort.blade" "$tmp/sha.blade" test/blade/fast_ops.blade \
         "$src"/lib/*.blade -o "$tmp/check"
     "$tmp/check" > "$tmp/$2"
-    test "$(wc -c < "$tmp/$2")" -eq 4096
+    expect_output 4096 wc -c <"$tmp/$2"
     # Each successful run checks 5 x 258 sort ranges, the abc digest
     # and the size of its trace. Count block equivalence after cmp.
     checks=$((checks + 5*258 + 1 + 1))
@@ -50,6 +50,7 @@ for body in \
     (body (var s (array u32 8)) (var b (array u8 64)) (var a (array u64 16))
           $body (return 0))))
 BLADE
+    rm -f "$tmp/check"
     "$blade" --mode=release "$tmp/sort.blade" "$tmp/sha.blade" "$tmp/trap.blade" \
         "$src"/lib/*.blade -o "$tmp/check"
     status=0
@@ -67,6 +68,8 @@ replace "$tmp/sort.blade" '(meta intrinsic split-lt-u64)' '' >"$tmp/plain-sort"
 replace "$tmp/sha.blade" 'ct true intrinsic sha256-block' 'ct true' >"$tmp/plain-sha"
 cp "$tmp/plain-sort" "$tmp/sort.blade"
 cp "$tmp/plain-sha" "$tmp/sha.blade"
+cmp "$tmp/plain-sort" "$tmp/sort.blade"
+cmp "$tmp/plain-sha" "$tmp/sha.blade"
 run release scalar
 cmp "$tmp/reference" "$tmp/scalar"
 checks=$((checks+128))
@@ -76,7 +79,9 @@ mkdir "$tmp/lib"
 cp "$src"/lib/*.blade "$tmp/lib/"
 for name in quicksort sha256; do
     cp "$src/$name.blade" "$tmp/$name.blade"
+    rm -f "$tmp/driver.blade"
     cp "$src/native/$name.blade" "$tmp/driver.blade"
+    rm -f "$tmp/pass1" "$tmp/pass2"
     for pass in 1 2; do
         "$blade" --mode=release --cache "$tmp/$name.blade" "$tmp/driver.blade" \
             "$tmp"/lib/*.blade -o "$tmp/pass$pass" 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
