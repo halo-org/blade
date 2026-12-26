@@ -9,8 +9,7 @@ test -x "$boot/blade_rel" && test -x "$boot/blade1" || {
     exit 1
 }
 mkdir -p build
-d=build/native-$$
-mkdir "$d"
+d=$(mktemp -d build/native.XXXXXXXX)
 trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
 
@@ -38,11 +37,13 @@ program() {
 }
 
 reject() {
+    if [ "$#" -eq 2 ]; then program Bad "$2"; fi
     expect "$1" "$compiler" "$mode" "$d/input" "$d/rejected" "$d/bad.btv"
     test ! -f "$d/rejected"
     test ! -f "$d/bad.btv"
 }
 
+printf Blade > "$d/expected"
 controls=0
 total=0
 for mode in dev release; do
@@ -50,7 +51,6 @@ for mode in dev release; do
     "$compiler" --mode="$mode" "$d"/*.blade test/blade/ops.blade \
         test/blade/support.blade test/blade/std.blade -o "$d/std"
     std=$("$d/std" "$d/roundtrip")
-    printf Blade > "$d/expected"
     cmp "$d/expected" "$d/roundtrip"
     "$compiler" --mode="$mode" src/lex.blade src/parse.blade src/fmt.blade \
         src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade \
@@ -63,12 +63,9 @@ for mode in dev release; do
 
     printf '(module Broken' > "$d/input"
     reject 3
-    program Bad missing
-    reject 4
-    program Bad '(/ 3 0)'
-    reject 6
-    program Bad '(+ 18446744073709551615 1)'
-    reject 6
+    reject 4 missing
+    reject 6 '(/ 3 0)'
+    reject 6 '(+ 18446744073709551615 1)'
     program Linux '(syscall1 257 0)'
     expect 46 "$compiler" --mode="$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
     test ! -f "$d/rejected"

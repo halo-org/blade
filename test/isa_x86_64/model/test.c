@@ -33,6 +33,7 @@ static void reset(void)
     x.cpu.rip = BASE; \
 } while (0)
 #define RUN(...) do { CODE(__VA_ARGS__); assert(x86_step(&x, NULL) == STEP); } while (0)
+#define FAULT(result, ...) do { CODE(__VA_ARGS__); fault(result); } while (0)
 
 static void fault(enum X86Result expected)
 {
@@ -48,8 +49,7 @@ static void fault(enum X86Result expected)
 static void test_faults(void)
 {
     reset();
-    CODE(0x0f, 0x0b);
-    fault(INVALID);
+    FAULT(INVALID, 0x0f, 0x0b);
     memset(memory, 0x66, 15);
     fault(INVALID);
     memory[PAGE - 1] = 0x90;
@@ -60,31 +60,22 @@ static void test_faults(void)
     --x.cpu.rip;
     fault(PAGE_FAULT);
     r[RDI] = BASE;
-    CODE(0x48, 0xf7, 0x1f); /* neg qword [rdi] on RX */
-    fault(PAGE_FAULT);
+    FAULT(PAGE_FAULT, 0x48, 0xf7, 0x1f); /* neg qword [rdi] on RX */
     r[RDI] = DATA + 3;
-    CODE(0x66, 0x0f, 0xfe, 0x07);
-    fault(GENERAL_PROTECTION);
+    FAULT(GENERAL_PROTECTION, 0x66, 0x0f, 0xfe, 0x07);
     r[RDI] = DATA + PAGE - 4;
-    CODE(0x48, 0x89, 0x07);
-    fault(PAGE_FAULT);
-    CODE(0xc5, 0xfe, 0x7f, 0x07);
-    fault(PAGE_FAULT);
-    CODE(0x48, 0x0f, 0x44, 0x07); /* Even a false cmov loads its source. */
-    fault(PAGE_FAULT);
+    FAULT(PAGE_FAULT, 0x48, 0x89, 0x07);
+    FAULT(PAGE_FAULT, 0xc5, 0xfe, 0x7f, 0x07);
+    FAULT(PAGE_FAULT, 0x48, 0x0f, 0x44, 0x07); /* Even a false cmov loads its source. */
     r[RSP] = DATA + 1;
-    CODE(0xe8, 0, 0, 0, 0);
-    fault(PAGE_FAULT);
-    CODE(0x48, 0xf7, 0xfb);
-    fault(DIVIDE_ERROR);
+    FAULT(PAGE_FAULT, 0xe8, 0, 0, 0, 0);
+    FAULT(DIVIDE_ERROR, 0x48, 0xf7, 0xfb);
     r[RDX] = r[RBX] = -1;
     r[RAX] = INT64_MIN;
     fault(DIVIDE_ERROR);
-    CODE(0x48, 0xf7, 0xf3);
-    fault(DIVIDE_ERROR);
+    FAULT(DIVIDE_ERROR, 0x48, 0xf7, 0xf3);
     x.cpu.mxcsr |= 1 << 15;
-    CODE(0xc5, 0xfc, 0x58, 0xc1);
-    fault(UNSUPPORTED);
+    FAULT(UNSUPPORTED, 0xc5, 0xfc, 0x58, 0xc1);
 }
 
 /* Independent truth table: signed range tests, unsigned carry/borrow and
@@ -96,9 +87,10 @@ static void exhaustive_byte_flags(void)
     for (int carry = 0; carry <= 1; ++carry)
     for (int a = 0; a < 256; ++a)
     for (int b = 0; b < 256; ++b) {
-        int u = a + (sub ? -1 : 1) * (b + carry);
-        int n = a % 16 + (sub ? -1 : 1) * (b % 16 + carry);
-        int s = (int8_t)a + (sub ? -1 : 1) * ((int8_t)b + carry);
+        int sign = sub ? -1 : 1;
+        int u = a + sign * (b + carry);
+        int n = a % 16 + sign * (b % 16 + carry);
+        int s = (int8_t)a + sign * ((int8_t)b + carry);
         uint8_t out = u;
         int ones = 0;
         for (unsigned v = out; v; v >>= 1) ones += v & 1;
@@ -198,8 +190,7 @@ static void test_extensions(void)
     RUN(0x66, 0x0f, 0x7e, 0x1f); /* exactly one dword, not a whole vector */
     assert(data[PAGE - 4] == 7);
     ++r[RDI];
-    CODE(0x66, 0x0f, 0x7e, 0x1f);
-    fault(PAGE_FAULT);
+    FAULT(PAGE_FAULT, 0x66, 0x0f, 0x7e, 0x1f);
     RUN(0xc5, 0xf8, 0x77);
     assert(v[2].d[0] == 3 && !v[2].q[2] && !v[2].q[3]);
 }

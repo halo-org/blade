@@ -44,9 +44,10 @@ static U take(Decode *d, unsigned count)
 }
 
 static unsigned byte(Decode *d) { return take(d, 1); }
+static U take_signed(Decode *d, unsigned n) { return sx(take(d, n), 8 * n); }
 static U literal(Decode *d, unsigned w)
 {
-    return w == 64 ? sx(take(d, 4), 32) : take(d, w / 8);
+    return w == 64 ? take_signed(d, 4) : take(d, w / 8);
 }
 
 static Arg field(Decode *d, unsigned code, unsigned bits)
@@ -65,19 +66,18 @@ static Arg rm(Decode *d, unsigned m, unsigned bits)
     unsigned mod = m >> 6, base = m & 7;
     unsigned ext = (d->rex & 1) << 3;
     if (mod == 3) return field(d, base | ext, bits);
-    if (!mod && base == 5) return (Arg){REL, sx(take(d, 4), 32)};
+    if (!mod && base == 5) return (Arg){REL, take_signed(d, 4)};
     U *r = d->x->cpu.gpr, a = 0;
     if (base == 4) {
         unsigned sib = byte(d), index = ((sib >> 3) & 7) | ((d->rex & 2) << 2);
         if (index != RSP) a = r[index] << (sib >> 6);
         base = sib & 7;
-        if (!mod && base == 5) return (Arg){MEM, a + sx(take(d, 4), 32)};
+        if (!mod && base == 5) return (Arg){MEM, a + take_signed(d, 4)};
     }
     base |= ext;
     a += r[base];
     if (base == RSP && d->op == POP) a += bits / 8;
-    if (mod == 1) a += sx(byte(d), 8);
-    if (mod == 2) a += sx(take(d, 4), 32);
+    if (mod) a += take_signed(d, mod == 1 ? 1 : 4);
     return (Arg){MEM, a};
 }
 
@@ -138,7 +138,7 @@ static int extended(Decode *d, unsigned code)
     if ((code >> 4) == 4) return pair(d, CMOVCC, 0);
     if ((code >> 4) == 8) {
         d->op = JCC;
-        d->src = (Arg){REL, sx(take(d, 4), 32)};
+        d->src = (Arg){REL, take_signed(d, 4)};
         return 1;
     }
     if ((code >> 4) == 9) {
@@ -216,7 +216,7 @@ static int decode(Decode *d)
     if ((code >> 4) == 7) {
         d->op = JCC;
         d->cc = code & 15;
-        d->src = (Arg){REL, sx(byte(d), 8)};
+        d->src = (Arg){REL, take_signed(d, 1)};
         return 1;
     }
     if ((code >> 4) == 11) {
@@ -234,19 +234,19 @@ static int decode(Decode *d)
     case 0x68: case 0x6a:
         d->op = PUSH;
         d->bits = stack;
-        d->dst = imm(code == 0x68 ? literal(d, stack) : sx(byte(d), 8));
+        d->dst = imm(code == 0x68 ? literal(d, stack) : take_signed(d, 1));
         return 1;
     case 0x69: case 0x6b:
         d->factors = 3;
         pair(d, IMUL, 0);
-        d->extra = code == 0x69 ? literal(d, w) : sx(byte(d), 8);
+        d->extra = code == 0x69 ? literal(d, w) : take_signed(d, 1);
         return 1;
     case 0x80: case 0x81: case 0x83:
         if (code == 0x80) d->bits = 8;
         m = byte(d);
         d->op = ADD + ((m >> 3) & 7);
         d->dst = rm(d, m, d->bits);
-        d->src = imm(code == 0x83 ? sx(byte(d), 8) : literal(d, d->bits));
+        d->src = imm(code == 0x83 ? take_signed(d, 1) : literal(d, d->bits));
         return 1;
     case 0x84: case 0x85: case 0x88: case 0x89: case 0x8a: case 0x8b:
         if (!(code & 1)) d->bits = 8;
@@ -310,7 +310,7 @@ static int decode(Decode *d)
         return 1;
     case 0xe8: case 0xe9: case 0xeb:
         d->op = code == 0xe8 ? CALL : JMP;
-        d->src = (Arg){REL, code == 0xeb ? sx(byte(d), 8) : sx(take(d, 4), 32)};
+        d->src = (Arg){REL, take_signed(d, code == 0xeb ? 1 : 4)};
         d->bits = 64;
         return 1;
     case 0xf6: case 0xf7:

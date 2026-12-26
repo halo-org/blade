@@ -40,26 +40,17 @@ $(OUT):
 $(OUT)/%.o: model/%.c model/x86.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(OUT)/model-test: model/test.c $(MODEL)
-	$(CC) $(CFLAGS) $^ -o $@
-
-$(OUT)/simulate: model/bench.c $(MODEL)
-	$(CC) $(CFLAGS) $^ -o $@
-
-$(OUT)/diff: diff.c native.S $(MODEL) $(ENC)
-	$(CC) $(CFLAGS) diff.c native.S $(MODEL) -o $@
-
 $(OUT)/examples.o: enc/examples.c $(ENC) | $(OUT)
 	$(CC) $(CFLAGS) -ffreestanding -fno-stack-protector -c $< -o $@
 
+$(OUT)/model-test: model/test.c $(MODEL)
+$(OUT)/simulate: model/bench.c $(MODEL)
+$(OUT)/diff: diff.c native.S $(MODEL) $(ENC)
 $(OUT)/elf-test: elf_test.c $(OUT)/examples.o $(MODEL) $(ENC)
-	$(CC) $(CFLAGS) $< $(OUT)/examples.o $(MODEL) -o $@
-
-$(OUT)/bounds: enc/bounds.c $(ENC) | $(OUT)
-	$(CC) $(CFLAGS) $< -o $@
-
-$(OUT)/encode: enc/bench.c $(ENC) | $(OUT)
-	$(CC) $(CFLAGS) $< -o $@
+$(OUT)/bounds: enc/bounds.c $(ENC)
+$(OUT)/encode: enc/bench.c $(ENC)
+$(addprefix $(OUT)/,model-test simulate diff elf-test bounds encode): | $(OUT)
+	$(CC) $(CFLAGS) $(filter %.c %.S %.o,$^) -o $@
 
 clean:
 	rm -rf $(BUILD)
