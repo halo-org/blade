@@ -1,5 +1,6 @@
 """Build the buffered seed, run native checks, and time dense hex input."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import resource
 import signal
@@ -11,13 +12,33 @@ import tempfile
 from time import perf_counter_ns
 
 
-SOURCE = Path(__file__).resolve().parents[1] / "seed/hex0.hex"
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "seed/hex0.hex"
 BLOCK = 16384
+
+
+@contextmanager
+def workspace():
+    with tempfile.TemporaryDirectory() as tmp:
+        yield Path(tmp)
 
 
 def bootstrap(source=SOURCE):
     lines = source.read_text("ascii").splitlines()
     return bytes.fromhex(" ".join(line.partition("#")[0] for line in lines))
+
+
+def run(exe, data, status=0, error=b""):
+    p = subprocess.run([exe], input=data, capture_output=True, timeout=5)
+    if (p.returncode, p.stderr) != (status, error):
+        raise AssertionError((exe, data[:80], p.returncode, p.stderr))
+    return p.stdout
+
+
+def write_exe(path, image):
+    path.write_bytes(image)
+    path.chmod(0o700)
+    return path
 
 
 def check_headers(image):
@@ -60,9 +81,16 @@ def check_annotations(image):
 
 
 def check(exe, data, expected, status=0):
-    p = subprocess.run([exe], input=data, capture_output=True, timeout=5)
-    if (p.returncode, p.stdout, p.stderr) != (status, expected, b""):
-        raise AssertionError((data[:40], status, p.returncode, expected[:40], p.stdout[:40], p.stderr))
+    output = run(exe, data, status)
+    if output != expected:
+        raise AssertionError((data[:40], expected[:40], output[:40]))
+
+
+def build_hex0(directory):
+    image = bootstrap()
+    exe = write_exe(directory / "hex0", image)
+    check(exe, SOURCE.read_bytes(), image)
+    return exe
 
 
 def verify(exe):
@@ -127,11 +155,9 @@ def benchmark(exe, baseline=None):
     # Alternate launch order to share short-term load and frequency changes.
     runs = {exe: []}
     if baseline:
-        previous = exe.with_name("baseline")
         image = bootstrap(baseline)
         check_headers(image)
-        previous.write_bytes(image)
-        previous.chmod(0o700)
+        previous = write_exe(exe.with_name("baseline"), image)
         check(previous, baseline.read_bytes(), image)
         runs[previous] = []
         print(f"baseline_bytes={len(image)}")
@@ -155,10 +181,8 @@ if __name__ == "__main__":
     elif sys.argv[1:] and not (len(sys.argv) == 3 and sys.argv[1] == "--compare"):
         sys.exit("usage: python3 test/test_hex0.py [--bootstrap | --compare previous.hex]")
     else:
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "hex0"
-            exe.write_bytes(bootstrap())
-            exe.chmod(0o700)
+        with workspace() as tmp:
+            exe = write_exe(tmp / "hex0", bootstrap())
             check_headers(exe.read_bytes())
             check_annotations(exe.read_bytes())
             verify(exe)

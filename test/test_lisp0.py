@@ -6,35 +6,21 @@ from statistics import median
 import struct
 import subprocess
 import sys
-import tempfile
 from time import perf_counter_ns
 
+from test_hex0 import ROOT, workspace, build_hex0, run as assemble, write_exe
 
-ROOT = Path(__file__).resolve().parents[1]
+
 FIXTURES = ROOT / 'test/fixtures'
 SOURCE = ROOT / 'lisp/lisp0.asm'
-
-
-def executable(path, image):
-    path.write_bytes(image)
-    path.chmod(0o700)
-    return path
-
-
-def assemble(asm0, source):
-    return subprocess.run([asm0], input=source, capture_output=True, check=True, timeout=5).stdout
 
 
 def build(directory):
     directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
-    source = (ROOT / 'seed/hex0.hex').read_bytes()
-    image = bytes.fromhex(' '.join(line.partition('#')[0] for line in source.decode().splitlines()))
-    hex0 = executable(directory / 'hex0', image)
-    if assemble(hex0, source) != image:
-        raise AssertionError('hex0 did not reproduce itself')
-    asm0 = executable(directory / 'asm0', assemble(hex0, (ROOT / 'seed/asm0.hex').read_bytes()))
-    return executable(directory / 'lisp0', assemble(asm0, SOURCE.read_bytes()))
+    hex0 = build_hex0(directory)
+    asm0 = write_exe(directory / 'asm0', assemble(hex0, (ROOT / 'seed/asm0.hex').read_bytes()))
+    return write_exe(directory / 'lisp0', assemble(asm0, SOURCE.read_bytes()))
 
 
 def run(*argv, status=0):
@@ -90,14 +76,20 @@ def arithmetic_cases():
         yield f'(print ({f} {x} {y}))', str(expected)
 
 
-def check_programs(vm, temp):
-    source = temp / 'in.lisp'
-
+def program_checker(vm, source):
     def check(program, expected, *args):
         source.write_text(program)
-        out = run(vm, source, *args).stdout.decode()
-        assert out == expected, (out[:256], expected[:256])
+        out = run(vm, source, *args).stdout
+        if isinstance(expected, str):
+            expected = expected.encode()
+        if out != expected:
+            raise AssertionError((program, out[:256], expected[:256]))
+    return check
 
+
+def check_programs(vm, temp):
+    source = temp / 'in.lisp'
+    check = program_checker(vm, source)
     check('', '')
     check('''; comment
         (print (if #f missing 1)) (print (if #t 42 (/ 1 0)))
@@ -192,13 +184,7 @@ def check_errors(vm, small, temp):
 
 def extensions(vm, temp):
     source = temp / 'features.lisp'
-
-    def check(program, expected):
-        source.write_text(program)
-        result = run(vm, source).stdout
-        if result != expected:
-            raise AssertionError((program, result[:256], expected[:256]))
-
+    check = program_checker(vm, source)
     check('''
         (print (let ((x 10) (y 20)) (let ((x y) (y x)) (- x y))))
         (define counter 0)
@@ -403,22 +389,17 @@ def walk_fixture(temp):
 
 def bench(vm, temp):
     fib = FIXTURES / 'fib.lisp'
-    times = []
-    for _ in range(11):
-        start = perf_counter_ns()
-        result = run(vm, fib)
-        times.append(perf_counter_ns() - start)
-        if result.stdout != b'317811\n':
-            raise AssertionError(result.stdout)
-    print(f'fib28_ms={median(times)/1e6:.6f}')
-    args, expected = walk_fixture(temp)
-    times = []
-    for _ in range(11):
-        start = perf_counter_ns()
-        result = run(vm, *args)
-        times.append(perf_counter_ns() - start)
-        assert result.stdout == expected, (result.stdout, expected)
-    print(f'read_5kloc_blade_ms={median(times)/1e6:.6f}')
+    cases = [('fib28_ms', (fib,), b'317811\n'),
+             ('read_5kloc_blade_ms', *walk_fixture(temp))]
+    for metric, args, expected in cases:
+        times = []
+        for _ in range(11):
+            start = perf_counter_ns()
+            result = run(vm, *args)
+            times.append(perf_counter_ns() - start)
+            if result.stdout != expected:
+                raise AssertionError((result.stdout, expected))
+        print(f'{metric}={median(times)/1e6:.6f}')
     # Linux wait4 can inherit the pre-exec Python high-water mark. The VM
     # never unmaps: sample its own resident pages at the end of each run.
     resident = []
@@ -444,7 +425,7 @@ def test(temp):
     size = b'16777216  # bytes per semispace'
     if asm.count(size) != 1:
         raise AssertionError('missing semispace sizing instruction')
-    tiny = executable(temp / 'tiny', assemble(temp / 'asm0', asm.replace(size, b'4096')))
+    tiny = write_exe(temp / 'tiny', assemble(temp / 'asm0', asm.replace(size, b'4096')))
     for exe in (vm, tiny):
         check_elf(exe)
         check_programs(exe, temp)
@@ -461,5 +442,5 @@ if __name__ == '__main__':
     elif len(sys.argv) != 1 or not __debug__:
         sys.exit(__doc__)
     else:
-        with tempfile.TemporaryDirectory() as tmp:
-            test(Path(tmp))
+        with workspace() as tmp:
+            test(tmp)

@@ -1,32 +1,17 @@
 """Build with native hex0, test native ELF output, compare two 200-op sources."""
 
-from pathlib import Path
 import re
 from statistics import median
 from struct import pack
 import subprocess
-from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
+from test_hex0 import ROOT, workspace, build_hex0, run, write_exe
 
-ROOT = Path(__file__).resolve().parents[1]
-SEED = ROOT / 'seed/hex0.hex'
+
 ASM = ROOT / 'seed/asm0.hex'
 PROGRAM = ROOT / 'test/fixtures/fib.asm'
 REGS = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
-
-
-def run(exe, data, status=0, error=b''):
-    p = subprocess.run([exe], input=data, capture_output=True, timeout=5)
-    if (p.returncode, p.stderr) != (status, error):
-        raise AssertionError((exe, data[:80], p.returncode, p.stderr))
-    return p.stdout
-
-
-def write_exe(path, image):
-    path.write_bytes(image)
-    path.chmod(0o700)
-    return path
 
 
 def key(name):
@@ -96,14 +81,11 @@ def annotated(source):
 
 
 def build(directory):
-    source = SEED.read_bytes()
-    seed = bytes.fromhex(' '.join(s.partition('#')[0] for s in source.decode().splitlines()))
-    hex0 = write_exe(directory / 'hex0', seed)
-    assert run(hex0, source) == seed
+    hex0 = build_hex0(directory)
     source = ASM.read_bytes()
     image = run(hex0, source)
     assert image == annotated(source)
-    print(f'asm0_binary_bytes={len(image)} total_seed_bytes={len(seed) + len(image)}')
+    print(f'asm0_binary_bytes={len(image)} total_seed_bytes={hex0.stat().st_size + len(image)}')
     print(f'asm0_source_lines={len(source.splitlines())}')
     verbs = source.decode().split(' verbs:')[1]
     names = re.findall(r'"(\w+)"\s+0x', verbs)
@@ -255,8 +237,8 @@ def benchmark(asm, body):
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('Run without -O to enable assertions')
-    with TemporaryDirectory() as tmp:
-        assembler = build(Path(tmp))
+    with workspace() as tmp:
+        assembler = build(tmp)
         encodings(assembler)
         boundaries(assembler)
         signed_arithmetic(assembler)
