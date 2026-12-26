@@ -1,7 +1,7 @@
 (module Direct
   (export build-core mode-index expand-control Portable)
-  (import RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel Cache TVal
-    Manifest Diag)
+  (import Normalize RelOpt Arena Lex Parse Fmt Check X64 Elf64 Mir Vcgen Solver Kernel
+    Cache TVal Manifest Diag)
 
   (meta target
     "Multi-module Core. Stack ABI, source-order arguments, references to inline aggregates, hidden result slot.")
@@ -945,6 +945,7 @@
     (body
       (let node (ref (at c.nodes id)))
       (when (!= node.kind TokInteger) (body (call die c id 13)))
+      (when (== node.size 0) (body (return node.flat)))
       (let src c.source)
       (var first u64 node.start)
       (let end (+ first node.size))
@@ -996,7 +997,7 @@
 
   (fn ingest (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 17712) (steps 1970324836974592))
+    (bounds (stack 17744) (steps 1970324836974592))
 
     (body
       (let base c.size)
@@ -1062,7 +1063,13 @@
           (put c.files c.file-count (SourceFile path base end start marker))
           (set! c.file-count (+ c.file-count 1))))
       (set! c.size end)
-      (set! c.count (+ start count))
+      (when (not (or (equal (argv 1) "fmt") (equal (argv 1) "core")))
+        (body
+          (let tree (window c.nodes start (- (len c.nodes) start)))
+          (when (!= (normalize path slice-src tree count (view-as u32 tokens)) count)
+            (body
+              (call exit-group 9)))))
+      (set! c.count (+ start (field (at c.nodes start) end)))
       (return true)))
 
   (meta control-flow
@@ -1313,7 +1320,7 @@
 
   (fn file (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 17816) (steps 2814749767106560))
+    (bounds (stack 17848) (steps 2814749767106560))
 
     (body
       (let start c.count)
@@ -2251,9 +2258,31 @@
       (when (== (kind c start) TokInv) (body (return (next c start))))
       (return start)))
 
+  (fn record-align (params (c (ref Driver)) (ty u64)) u64
+    (uses (read c))
+    (bounds (stack 1264) (steps 17592186044416))
+
+    (body
+      (when (== (shape ty) 1) (body (return 8)))
+      (let base (elem ty))
+      (when (and (>= base 256) (not (descriptor ty)))
+        (body
+          (let d (- base 256))
+          (when (== (kind c d) TokEnum) (body (return (& (at c.pc d) 255))))))
+      (return (payload-align c ty))))
+
+  (fn pending-layout (params (c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 72) (steps 1024))
+
+    (body
+      (when (!= (kind c d) TokStruct) (body (return false)))
+      (let width-node (ref (at c.nodes (+ d 3))))
+      (return (and (== width-node.size 0) (== width-node.flat 0)))))
+
   (fn check-layout (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1832) (steps 1125899906842624))
+    (bounds (stack 1848) (steps 1125899906842624))
 
     (body
       (let size (number c (+ d 3)))
@@ -2283,7 +2312,9 @@
         (decreases (- (next c d) j))
         (body
           (let off (number c (last-child c j)))
-          (let w (width c (resolve-type c (+ j 1))))
+          (let ty (resolve-type c (+ j 1)))
+          (let w (width c ty))
+          (let a (record-align c ty))
           (when (< off end)
             (body
               (call die-layout c d j "field offset overlaps previous field" off end true
@@ -2293,6 +2324,14 @@
               (call die-layout c d j "field offset exceeds declared struct size" off
                 size true "increase the struct size in '(layout SIZE ALIGN)'")))
           (call prove-arithmetic c j 4 (- size off) w)
+          (when (!= (field-id c d j) j)
+            (body
+              (call die-layout c d j "duplicate struct field" 0 0 false
+                "give each field a distinct name")))
+          (when (or (or (== a 0) (> a align)) (!= (% off a) 0))
+            (body
+              (call die-layout c d j "misaligned struct field" off a true
+                "align both the field offset and the struct to the field type")))
           (set! end (+ off w))
           (set! j (next c j))))
 
@@ -8795,9 +8834,10 @@
 
   (fn check-types (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1432) (steps 288230376151711744))
+    (bounds (stack 1584) (steps 288230376151711744))
 
     (body
+      (when (== c.globals 0) (body (return unit)))
       (for j 0 c.globals
         (invariant (<= j c.globals))
         (body
@@ -8808,14 +8848,60 @@
               (call positive c d)))))
 
       (for j 0 c.globals
-        (invariant (<= j c.globals))
         (body
-          (let d (u64 (at c.decl j)))
-          (when (and (== (kind c d) TokEnum) (has-payload c d))
-            (body
-              (when (not (check-union c d)) (body (call die c d 42)))))))
+          (let d (at c.decl j))
+          (when (== (kind c d) TokEnum) (body (put c.pc d 0)))))
 
+      (var pending u64 0)
+      (for pass 0 c.globals
+        (body
+          (var changed bool false)
+          (set! pending 0)
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (pending-layout c d)
+                (body
+                  (if (infer-layout c d)
+                    (body
+                      (set! changed true))
+                    (body
+                      (set! pending d)))))
+              (when
+                (and (== (kind c d) TokEnum) (and (== (at c.pc d) 0) (has-payload c d)))
+                (body
+                  (if (enum-ready c d)
+                    (body
+                      (when (not (check-union c d)) (body (call die c d 42)))
+                      (set! changed true))
+                    (body
+                      (set! pending d)))))))
+
+          (when (== pending 0) (body (return unit)))
+          (when (not changed) (body (call reject c (+ pending 1) 50)))))
+
+      (call reject c (+ pending 1) 50)
       (return unit)))
+
+  (fn enum-ready (params (c (ref Driver)) (d u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1272) (steps 1125899906842624))
+
+    (body
+      (var v u64 (+ d 3))
+      (while (< v (next c d))
+        (decreases (- (next c d) v))
+        (body
+          (when (> (next c v) (+ v 2))
+            (body
+              (let ty (resolve-type c (+ v 2)))
+              (let t (elem ty))
+              (when (and (>= t 256) (and (!= (shape ty) 1) (not (descriptor ty))))
+                (body
+                  (when (pending-layout c (- t 256)) (body (return false)))))))
+          (set! v (next c v))))
+
+      (return true)))
 
   (meta strict-cache
     "Rank proofs are always solved and replayed before code generation. They never alter the ordinary per-module cache stream. Unknown raw syscalls are outside the strict heap model.")
@@ -12016,9 +12102,10 @@
 
   (fn infer-layout (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1424) (steps 4503599627370496))
+    (bounds (stack 1440) (steps 4503599627370496))
 
     (body
+      (let automatic (== (field (at c.nodes (+ d 2)) size) 0))
       (var size u64 0)
       (var align u64 1)
       (var f u64 (members c d))
@@ -12027,42 +12114,62 @@
         (body
           (let ty (resolve-type c (+ f 1)))
           (let base (elem ty))
-          (when (and (>= base 256) (not (descriptor ty)))
+          (let a (record-align c ty))
+          (when (and (>= base 256) (and (!= (shape ty) 1) (not (descriptor ty))))
             (body
               (let inner (- base 256))
               (when
-                (and
-                  (== (kind c inner) TokStruct)
-                  (== (field (at c.nodes (+ inner 3)) size) 0))
+                (or (pending-layout c inner) (and (== (kind c inner) TokEnum) (== a 0)))
                 (body
                   (return false)))))
-          (let a (payload-align c ty))
           (let w (width c ty))
           (when
             (or (or (== a 0) (> a 8)) (or (!= (& a (- a 1)) 0) (!= (field-id c d f) f)))
             (body
+              (when automatic
+                (body
+                  (call die-layout c d f
+                    "unsupported field alignment or duplicate field" 0 0 false
+                    "use a distinct name and a supported field type")))
               (call generic-error c f)))
           (when (> a align) (body (set! align a)))
           (let pos (* a (/ (+ size (- a 1)) a)))
-          (when (> w (- 65536 pos)) (body (call generic-error c f)))
-          (let off (- (next c f) 1))
-          (when (== (field (at c.nodes off) size) 0)
+          (when (> w (- 65536 pos))
             (body
-              (call generated c off TokInteger pos)))
+              (when automatic
+                (body
+                  (call die-layout c d f "struct exceeds 65536 bytes"
+                    (+ pos w) 65536 true "")))
+              (call generic-error c f)))
+          (let off (- (next c f) 1))
+          (if automatic
+            (body
+              (set! (field (at c.nodes off) flat) pos))
+            (body
+              (when (== (field (at c.nodes off) size) 0)
+                (body
+                  (call generated c off TokInteger pos)))))
           (set! size (+ pos w))
           (set! f (next c f))))
 
-      (call generated c (+ d 3) TokInteger (* align (/ (+ size (- align 1)) align)))
-      (call generated c (+ d 4) TokInteger align)
-      (when (not (invariant-fields c.source c.nodes d))
+      (let padded (* align (/ (+ size (- align 1)) align)))
+      (if automatic
         (body
-          (call generic-fail c
-            (+ d 1) 0 "generic struct invariant references an undeclared field" "")))
+          (set! (field (at c.nodes (+ d 3)) flat) padded)
+          (set! (field (at c.nodes (+ d 4)) flat) align))
+        (body
+          (call generated c (+ d 3) TokInteger padded)
+          (call generated c (+ d 4) TokInteger align)
+          (when (not (invariant-fields c.source c.nodes d))
+            (body
+              (call generic-fail c
+                (+ d 1) 0 "generic struct invariant references an undeclared field"
+                "")))))
       (return true)))
 
   (fn data-instances (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1760) (steps 18014398509481984))
+    (bounds (stack 1704) (steps 18014398509481984))
 
     (body
       (let first c.count)
@@ -12095,31 +12202,6 @@
                     (body
                       (call generic-error c i)))))))))
 
-      (var pending u64 0)
-      (for pass 0 c.globals
-        (body
-          (var changed bool false)
-          (set! pending 0)
-          (for j 0 c.globals
-            (body
-              (let d (at c.decl j))
-              (when
-                (and
-                  (>= d first)
-                  (and
-                    (== (kind c d) TokStruct)
-                    (== (field (at c.nodes (+ d 3)) size) 0)))
-                (body
-                  (if (infer-layout c d)
-                    (body
-                      (set! changed true))
-                    (body
-                      (set! pending d)))))))
-
-          (when (== pending 0) (body (return unit)))
-          (when (not changed) (body (call reject c (+ pending 1) 50)))))
-
-      (call reject c (+ pending 1) 50)
       (return unit)))
 
   (meta helper-instances
@@ -12443,7 +12525,7 @@
 
   (fn instantiate (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1864) (steps 144115188075855872))
+    (bounds (stack 1808) (steps 144115188075855872))
 
     (body
       (call bind-globals c)
@@ -14840,7 +14922,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (write c tokens) (read p))
-    (bounds (stack 18152) (steps 185843853373235129))
+    (bounds (stack 18184) (steps 185843853373235129))
 
     (body
       (var cursor u64 0)
@@ -15000,7 +15082,7 @@
 
   (fn compatible (params (c (ref Driver)) (p (ref Plan)) (m u64)) bool
     (uses linux (write c p))
-    (bounds (stack 5640) (steps 4503599627370496))
+    (bounds (stack 5648) (steps 4503599627370496))
 
     (body
       (let o c.out)
@@ -15704,11 +15786,18 @@
 
   (fn hidden (params (c (ref Driver)) (i u64)) bool
     (uses (read c))
-    (bounds (stack 1168) (steps 4398046511104))
+    (bounds (stack 1176) (steps 4398046511104))
 
     (body
       (let k (kind c i))
       (let count (- (next c i) i))
+      (let node (ref (at c.nodes i)))
+      (when (== node.size 0) (body (return true)))
+      (when (and (is-head k) (== node.flat FoldPrefix))
+        (body
+          (when (== node.start (field (at c.nodes (- i 1)) start))
+            (body
+              (return true)))))
       (when (and c.signature (== k TokBounds)) (body (return true)))
       (when (or (== k TokProof) (== k TokBody)) (body (return true)))
       (when (and (== k 59) (== count 1)) (body (return true)))
@@ -15721,7 +15810,7 @@
 
   (fn compact (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 5376) (steps 140737488355328))
+    (bounds (stack 5384) (steps 140737488355328))
 
     (body
       (let o c.out)
@@ -15736,7 +15825,14 @@
           (let k (kind c i))
           (if (and (!= i d) (hidden c i))
             (body
-              (set! i (next c i)))
+              (if
+                (and
+                  (== (field (at c.nodes i) flat) FoldPrefix)
+                  (and (!= k TokLayout) (!= k TokInteger)))
+                (body
+                  (set! i (+ i 1)))
+                (body
+                  (set! i (next c i)))))
             (body
               (when space
                 (body
@@ -15954,7 +16050,7 @@
 
   (fn public-view (params (c (ref Driver)) (m u64)) bool
     (uses (write c))
-    (bounds (stack 5584) (steps 4503599627370496))
+    (bounds (stack 5592) (steps 4503599627370496))
 
     (body
       (let o c.out)
@@ -16058,7 +16154,7 @@
     (params (c (ref Driver)) (list u64) (exported bool) (counts (ref ClauseCounts)))
     unit
     (uses (write c counts))
-    (bounds (stack 5448) (steps 281474976710656))
+    (bounds (stack 5456) (steps 281474976710656))
 
     (body
       (let o c.out)
@@ -16148,9 +16244,9 @@
             (body
               (put c.pc i 0)))
 
-          (set! c.evidence (window c.relocs 0 c.count))
-          (call check-types c)))
+          (set! c.evidence (window c.relocs 0 c.count))))
       (call bind-globals c)
+      (call check-types c)
       (call preflight c)
       (let status (emit-clauses c strict))
       (let code (send-output o))
@@ -16161,7 +16257,7 @@
     (params (c (ref Driver)) (spec-id u64) (exported bool) (counts (ref ClauseCounts)))
     unit
     (uses (write c counts))
-    (bounds (stack 5504) (steps 562949953421312))
+    (bounds (stack 5512) (steps 562949953421312))
 
     (body
       (var list u64 (+ spec-id 1))
@@ -16178,7 +16274,7 @@
 
   (fn open-report (params (c (ref Driver)) (counts (ref ClauseCounts))) unit
     (uses (write c counts))
-    (bounds (stack 5624) (steps 18014398509481984))
+    (bounds (stack 5632) (steps 18014398509481984))
 
     (body
       (let o c.out)
@@ -16199,7 +16295,7 @@
 
   (fn op-report (params (c (ref Driver)) (e u64) (counts (ref ClauseCounts))) unit
     (uses (write c counts))
-    (bounds (stack 5656) (steps 18014398509481984))
+    (bounds (stack 5664) (steps 18014398509481984))
 
     (body
       (let o c.out)
@@ -16235,7 +16331,7 @@
 
   (fn emit-clauses (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 5912) (steps 144115188075855872))
+    (bounds (stack 5920) (steps 144115188075855872))
 
     (body
       (let o c.out)

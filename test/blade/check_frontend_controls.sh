@@ -78,7 +78,7 @@ for stmt in '(let x)' '(var x)' '(set x 1)' '(set! 3 n)' '(set! (old n) n)' \
 for expr in 0x 0Xff 0xz 00 012 -2 1abc x-y. a..b x- a--b a# nil '#t' \
     '"unterminated' '"bad\q"' '"raw
 line"' '"a"b' '(1 2)' '(+ 1)' '(- n 1 2)' '(not true false)' '(old)' \
-    '(or true false true)' '(len a b)' '(at x)' '(ref a b)' '(= a b)' '(field n 1)' \
+    '(or true)' '(len a b)' '(at x)' '(ref a b)' '(= a b)' '(field n 1)' \
     '(true)' '(false)' '(body n)' '(! n)' '(| n)'; do bad fn "(return $expr)"; done
 # NULs must go straight to the file, never through a shell variable.
 for expr in '"\000"' 'a\000'; do

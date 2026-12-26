@@ -1,0 +1,156 @@
+(module Normalize
+  (export normalize FoldPrefix)
+  (import Lex Parse Diag)
+
+  (const FoldPrefix u32 0)
+
+  (fn fold-op (params (k u32)) bool
+    (bounds (stack 24) (steps 64))
+
+    (body
+      (return
+        (or
+          (and (>= k 2) (<= k 4))
+          (or (and (>= k 14) (<= k 15)) (or (== k 44) (== k 64)))))))
+
+  (fn normalize
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (nodes (mut-slice Node))
+      (n u64)
+      (scratch (mut-slice u32))) u64
+    (uses linux (read path src) (write nodes scratch))
+    (bounds (stack 1920) (steps 549755813888))
+    (spec
+      (ensures (<= result n)))
+
+    (body
+      (when (or (or (== n 0) (> n (len nodes))) (>= n (/ (len scratch) 2)))
+        (body
+          (call diag-header 9 "insufficient normalization workspace")
+          (call diag-span path src 0 1 "module exceeds the scratch buffer")
+          (return 0)))
+      (when (not (expand-tree path src nodes n scratch)) (body (return 0)))
+      (return n)))
+
+  (fn expand-tree
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (nodes (mut-slice Node))
+      (n u64)
+      (scratch (mut-slice u32))) bool
+    (uses linux (read path src) (write nodes scratch))
+    (bounds (stack 1864) (steps 549755812864))
+
+    (body
+      (when (!= n (field (at nodes 0) end))
+        (body
+          (call diag-header 9 "inconsistent parse tree size")
+          (return false)))
+      (let gaps (+ n 1))
+      (for j 0 gaps
+        (body
+          (put scratch (+ gaps j) 0)))
+
+      (var total u64 0)
+      (for i 0 n
+        (body
+          (set! total (+ total (at scratch (+ gaps i))))
+          (put scratch i total)
+          (let node (at nodes i))
+          (let k node.kind)
+          (when (== k TokStruct)
+            (body
+              (var j u64 (+ i 2))
+              (let first (field (at nodes j) kind))
+              (when (and (!= first TokLayout) (!= first TokGeneric))
+                (body
+                  (put scratch (+ gaps j) 3)
+                  (when (== first TokInv) (body (set! j (field (at nodes j) end))))
+                  (while (< j node.end)
+                    (decreases (- node.end j))
+                    (body
+                      (set! j (field (at nodes j) end))
+                      (put scratch (+ gaps j) 1)))))))
+          (when (fold-op k)
+            (body
+              (var j u64 (field (at nodes (field (at nodes (+ i 1)) end)) end))
+              (while (< j node.end)
+                (decreases (- node.end j))
+                (body
+                  (set! total (+ total 1))
+                  (set! j (field (at nodes j) end))))))
+          (set! total (+ total 1))))
+
+      (set! total (+ total (at scratch (+ gaps n))))
+      (put scratch n total)
+      (when (== total n) (body (return true)))
+      (when (> total (len nodes))
+        (body
+          (call diag-header 9 "expanded syntax tree exceeds node capacity")
+          (call diag-span path src 0 1
+            "no space for implicit fields or operator prefixes")
+          (call diag-help "split the module into smaller inputs")
+          (return false)))
+      (for rev 0 n
+        (body
+          (let i (- (- n 1) rev))
+          (let node (at nodes i))
+          (let k node.kind)
+          (let dst (u64 (at scratch i)))
+          (let gap (at scratch (+ gaps node.end)))
+          (var end u64 (at scratch node.end))
+          (when (== gap 3)
+            (body
+              (set! end (- end 3))
+              (put nodes end (Node TokLayout node.start 0 (+ end 3) 0))
+              (put nodes (+ end 1) (Node TokInteger node.start 0 (+ end 2) 0))
+              (put nodes (+ end 2) (Node TokInteger node.start 0 (+ end 3) 0))))
+          (when (and (== gap 1) (!= k TokStruct))
+            (body
+              (if (== k TokHead)
+                (body
+                  (put nodes (- end 1) (Node TokInteger node.start 0 end 0)))
+                (body
+                  (set! end (- end 1))))))
+          (put nodes dst node)
+          (set! (field (at nodes dst) end) end)
+          (when (fold-op k)
+            (body
+              (var j u64 (at scratch (+ i 1)))
+              (var right u64 (field (at nodes j) end))
+              (while (> j (+ dst 1))
+                (decreases j)
+                (body
+                  (set! j (- j 1))
+                  (set! right (field (at nodes right) end))
+                  (put nodes j node)
+                  (set! (field (at nodes j) flat) FoldPrefix)
+                  (set! (field (at nodes j) end) right)))))))
+
+      (var frames (array u32 256))
+      (var depth u64 0)
+      (for j 0 total
+        (body
+          (while (and (> depth 0) (>= j (at frames (- depth 1))))
+            (decreases depth)
+            (body
+              (set! depth (- depth 1))))
+
+          (when (is-head (field (at nodes j) kind))
+            (body
+              (when (>= depth 256)
+                (body
+                  (let at-node (ref (at nodes j)))
+                  (call diag-header 9 "expanded expression depth exceeds 256")
+                  (call diag-span path src at-node.start at-node.size
+                    "too deeply nested after left folding")
+                  (call diag-help
+                    "bind intermediate results to reduce expression depth")
+                  (return false)))
+              (put frames depth (field (at nodes j) end))
+              (set! depth (+ depth 1))))))
+
+      (return true))))

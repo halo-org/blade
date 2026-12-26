@@ -151,7 +151,10 @@ bad 'module name mismatch' '(meta source NotBase "base.blade" true)'
 bad 'expected meta source' "$base (meta rows $rows)"
 bad 'undeclared flag' '(meta source Base "base.blade" (or true (flag typo)))'
 bad 'invalid predicate' '(meta source Base "base.blade" (or true (target obsolete)))'
-bad 'Invalid manifest' '(meta source Base "base.blade" (and true true true))'
+plan "$rows" '(meta source Base "base.blade" (and true true true))'
+"$b" check --manifest "$m" --row normal
+bad 'undeclared flag' '(meta source Base "base.blade" (or true true (flag typo)))'
+bad 'Invalid manifest' '(meta source Base "base.blade" (and true))'
 bad 'Invalid manifest' '(meta source Base "base.blade" (not true true))'
 bad 'invalid predicate' '(meta source Base "base.blade" (arbitrary x))'
 plan "$rows" "$base (meta source Unused \"unused.blade\" (not true))"

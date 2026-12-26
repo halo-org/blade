@@ -135,8 +135,7 @@
 (define ref-call (lambda (item) (set! calls (bind (jump 0xe8 1) item calls))))
 
 ; Scalars travel in RAX. Aggregate expressions yield an address. Array and
-; record storage is inline, slices are {address, count}. Struct offsets and
-; size come from layout, not from field order.
+; record storage is inline, slices are {address, count}.
 (define widths '((u64 8) (u8 1) (bool 1) (u32 4) (i64 8) (i8 1)
                  (i32 4) (f32 4) (u16 2) (i16 2) (unit 8) (literal 8) (linux 8)))
 (define slice? (lambda (t) (if (pair? t) (assq (car t) '((slice) (mut-slice))) #f)))
@@ -163,14 +162,42 @@
       (if (if (> (third ty) 0) (<= (third ty) 65536) #f) nil (fail "array size" ty)) nil)
     (if (slice? t) 8
       (if (= (head t) 'struct)
-        (let ((a (third (third t))))
+        (let ((a (begin (arrange t) (third (third t)))))
           (if (member a '(1 2 4 8)) a (fail "bad struct alignment" t)))
         (if (member t '(u8 u16 u32 u64 i8 i16 i32 i64 bool f32)) (width t)
           (fail "bad enum payload" t)))))))
+(define visiting nil)
+(define record-align (lambda (ty)
+  (let ((t (if (= (head ty) 'array) (second ty) ty)))
+    (if (= (head t) 'ref) 8
+      (if (= (head t) 'enum)
+        (begin (width t) (let ((p (assq t unions))) (if p (third p) (width (third t)))))
+        (payload-align ty))))))
+(define padded (lambda (x a) (* a (/ (+ x (- a 1)) a))))
+(define arrange (lambda (t)
+  (if (= (head (third t)) 'layout) nil
+    (let ((size 0) (align 1) (names nil) (fs (rest2 t)))
+      (if (member t visiting) (fail "recursive struct" t) nil)
+      (set! visiting (cons t visiting))
+      (if (= (head (third t)) 'inv) (set! fs (cdr fs)) nil)
+      (each (lambda (f)
+        (if (null? (rest2 f)) nil (fail "unexpected field offset" f))
+        (if (member (car f) names) (fail "duplicate field" f) nil)
+        (set! names (cons (car f) names))
+        (let ((ty (member-type t (second f))))
+          (let ((a (record-align ty)) (w (width ty)))
+            (set! align (larger a align))
+            (set! size (padded size a))
+            (set-cdr! (cdr f) (cons size nil))
+            (set! size (+ size w))))) fs)
+      (set! size (padded size align))
+      (if (if (> size 0) (<= size 65536) #f) nil (fail "bad struct size" t))
+      (set-cdr! (cdr t) (cons (cons 'layout (pair size align)) (rest2 t)))
+      (set! visiting (cdr visiting))))))
 ; A layout entry is (enum-declaration size payload-offset). The tag starts
 ; at zero. Both the offset and the final size respect every member alignment.
 (define layout-enum (lambda (t)
-  (if (has-payload (rest3 t))
+  (if (if (assq t unions) #f (has-payload (rest3 t)))
     (let ((a (width (third t))) (n 0) (codes nil) (names nil)
           (limit (car (lookup (third t) '((u8 255) (u16 65535) (u32 4294967295))))))
       (each (lambda (v)
@@ -186,8 +213,8 @@
   (if (symbol? t) (car (lookup t widths))
     (if (= (car t) 'ref) 8 (if (slice? t) 16
       (if (= (car t) 'array) (* (width (second t)) (third t))
-        (if (= (car t) 'struct) (second (third t))
-          (if (= (car t) 'enum) (let ((p (assq t unions)))
+        (if (= (car t) 'struct) (begin (arrange t) (second (third t)))
+          (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
             (if p (second p) (width (third t)))) (fail "bad type" t)))))))))
 
 ; Opcode tables store little-endian bits and byte count.
@@ -251,6 +278,21 @@
 ; inv belongs to the contract, not the record's runtime layout.
 (define fields (lambda (t)
   (if (= (head (fourth t)) 'inv) (cdr (rest3 t)) (rest3 t))))
+(define explicit-record (lambda (t)
+  (let ((size (width t)) (a (payload-align t)) (names nil) (ranges nil))
+    (if (null? (rest3 (third t))) nil (fail "bad layout" t))
+    (if (if (> size 0) (if (<= size 65536) (= (% size a) 0) #f) #f) nil (fail "bad size" t))
+    (each (lambda (f)
+      (if (member (car f) names) (fail "duplicate field" f) nil)
+      (set! names (cons (car f) names))
+      (if (null? (rest3 f)) nil (fail "bad offset" f))
+      (let ((ty (member-type t (second f))) (lo (third f)))
+        (let ((b (record-align ty)) (hi (+ lo (width ty))))
+          (if (if (<= b a) (= (% lo b) 0) #f) nil (fail "bad alignment" f))
+          (if (if (>= lo 0) (<= hi size) #f) nil (fail "field outside layout" f))
+          (each (lambda (p)
+            (if (if (< (car p) hi) (< lo (cdr p)) #f) (fail "overlapping fields" f) nil)) ranges)
+          (set! ranges (cons (cons lo hi) ranges))))) (fields t)))))
 (define read-field (lambda (value ft off)
   (if (if value (not (aggregate ft)) #f)
     (if (= off 0) (load ft) (load-at 0 off (assq ft load-ops))) (add-offset off)) ft))
@@ -442,6 +484,12 @@
 (define compare (lambda (t) (le 0xc83948 3) t))
 (define cmp (lambda (op t b)
   (if (signed (if (= b 0) (test t) (compare (inputs t b)))) (third op) (second op))))
+(define fold-list (lambda (k acc args fuel)
+  (if (null? args) acc
+    (if (= fuel 0) (error "fold too deep")
+      (fold-list k (cons k (pair acc (car args))) (cdr args) (- fuel 1))))))
+(define fold-form (lambda (x)
+  (if (null? (rest3 x)) x (fold-list (car x) (second x) (rest2 x) 256))))
 ; AND shares false exits, OR true exits. Pair shared fixups for rel;
 ; patch other short-circuit exits just past the RHS.
 (define short-circuit (lambda (x yes skip)
@@ -451,13 +499,15 @@
 (define jcc (lambda (yes cc)
   (jump (+ 15 (* 256 (- cc (if yes 16 (if (= (% cc 2) 0) 15 17))))) 2)))
 (define condition (lambda (x op)
-  (if op (cmp op (untag (expr (second x))) (third x)) (begin (test (expr x)) 0x95))))
+  (if op
+    (if (null? (rest3 x)) (cmp op (untag (expr (second x))) (third x)) (fail "bad comparison arity" x))
+    (begin (test (expr x)) 0x95))))
 (define branch-op (lambda (x yes op)
-  (if (= op 'not) (branch-on (second x) (not yes))
-    (if (assq op '((and) (or))) (short-circuit x yes (= op 'or))
+  (if (= op 'not) (if (null? (rest2 x)) (branch-on (second x) (not yes)) (fail "bad not arity" x))
+    (if (assq op '((and) (or))) (short-circuit (fold-form x) yes (= op 'or))
       (jcc yes (condition x (assq op comparisons)))))))
 (define branch-on (lambda (x yes) (branch-op x yes (if (pair? x) (car x) #f))))
-(install '(and or) (lambda (x)
+(install '(and or) (lambda (x) (set! x (fold-form x))
   (expr (second x)) (cast 'bool) (le 0xc085 2)
   (let ((end (jump (if (= (car x) 'and) 0x840f 0x850f) 2)))
     (expr (third x)) (cast 'bool) (rel end pc) 'bool)))
@@ -552,9 +602,14 @@
   (if (if (short-operand b) (assq op '((+) (-) (*))) #f)
     (begin (if (= op '*) (scale 0xc06b48 b) (add-offset (if (= op '+) b (- 0 b)))) (cast t))
     (arithmetic op (inputs t b) (assq op math-ops)))))
-(install '(+ - * / % & | ^ << >>) (lambda (x) (math (car x) (untag (expr (second x))) (third x))))
+(install '(+ - * / % & | ^ << >>) (lambda (x)
+  (if (null? (rest3 x)) nil
+    (if (member (car x) '(+ * & | ^)) (set! x (fold-form x)) (fail "invalid binary arity" x)))
+  (math (car x) (untag (expr (second x))) (third x))))
 (install '(== != < <= > >=) (lambda (x) (flag (condition x (assq (car x) comparisons)))))
-(install '(not) (lambda (x) (test (expr (second x))) (flag 0x94)))
+(install '(not) (lambda (x)
+  (if (null? (rest2 x)) nil (fail "bad not arity" x))
+  (test (expr (second x))) (flag 0x94)))
 (install '(ref) (lambda (x) (pair 'ref (address (second x)))))
 (install '(at) (lambda (x) (load (index-address x))))
 (install '(field) (lambda (x) (field x #t)))
@@ -715,7 +770,9 @@
 ; The reader reserves room before parsing. Register in command-line order
 ; and drop each source bytevector before opening the next file.
 (each (lambda (file) (each register-module (read-s1 (read-file file)))) files)
-(each (lambda (p) (if (= (car (car p)) 'enum) (layout-enum (car p)) nil)) owners)
+(each (lambda (p)
+  (let ((t (car p)))
+    (if (= (car t) 'enum) (layout-enum t) (explicit-record t)))) owners)
 (set! image (make-bytes 4194304))
 (startup)
 (each signature functions)

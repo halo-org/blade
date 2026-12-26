@@ -99,12 +99,17 @@ def negatives():
     for expr in ['0x', '0Xff', '0xz', '00', '012', '-2', '1abc', 'x-y.', 'a..b', 'x-',
                  'a--b', 'a#', 'nil', '#t', '"unterminated', '"bad\\q"', '"raw\nline"',
                  '"a"b', '"\x00"', 'a\x00', '(1 2)', '(+ 1)', '(- n 1 2)', '(not true false)',
-                 '(old)', '(or true false true)', '(len a b)', '(at x)', '(ref a b)', '(= a b)',
+                 '(old)', '(or false)', '(len a b)', '(at x)', '(ref a b)', '(= a b)',
                  '(field n 1)', '(true)', '(false)', '(body n)', '(! n)', '(| n)']:
         yield function(f'(return {expr})')
 
 
 def positives():
+    yield module('(struct S (x u8) (y u64))')
+    yield module('(struct S (inv (< self.x 8)) (x u8))')
+    for op in '+ * & | ^ and or'.split():
+        yield function(f'(return ({op} n n n n))')
+    yield function('(return (or true false true))')
     yield module('(effect E (op f (params (a u64)) u64 (uses) (spec (ensures (== result a)))))')
     yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
     yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '

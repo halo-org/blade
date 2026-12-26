@@ -1,6 +1,6 @@
 (module Wasm32
-  (export wasm-build wasm-checked)
-  (import Arena Lex Parse X64 Diag)
+  (export wasm-build wasm-checked portable-tree)
+  (import Normalize Arena Lex Parse X64 Diag)
 
   (meta target
     "Freestanding i32 Core: u32, bool, explicit u8 casts, unit results, named calls. Slice parameters are byte addresses. checked-slices adds an i32 element count after each address. No imports."
@@ -150,6 +150,9 @@
 
     (body
       (call w-require c i (== (w-kind c i) TokInteger))
+      (when (== (field (at c.nodes i) size) 0)
+        (body
+          (return (field (at c.nodes i) flat))))
       (let s (w-name c i))
       (when (and (> (len s) 2) (== (at s 1) 120))
         (body
@@ -1426,9 +1429,68 @@
     (body
       (return (w-module source nodes work o true))))
 
+  (fn portable-tree
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (nodes (mut-slice Node))
+      (n u64)
+      (scratch (mut-slice u32))) u64
+    (uses linux (read path src) (write nodes scratch))
+    (bounds (stack 1976) (steps 4503599627370496))
+    (spec
+      (ensures (<= result n)))
+
+    (body
+      (when (!= (normalize path src nodes n scratch) n) (body (return 0)))
+      (call layout-records src nodes)
+      (return n)))
+
+  (fn layout-records (params (src (slice u8)) (nodes (mut-slice Node))) unit
+    (uses linux (read src) (write nodes))
+    (bounds (stack 1064) (steps 1125899906842624))
+
+    (body
+      (let count (field (at nodes 0) end))
+      (var w Wasm)
+      (set! w.src src)
+      (set! w.nodes (window nodes 0 count))
+      (for i 0 count
+        (body
+          (when
+            (and
+              (== (field (at nodes i) kind) TokStruct)
+              (and
+                (== (field (at nodes (+ i 2)) kind) TokLayout)
+                (== (field (at nodes (+ i 3)) size) 0)))
+            (body
+              (var f u64 (+ i 5))
+              (var size u64 0)
+              (var align u64 1)
+              (let end (field (at nodes i) end))
+              (when (== (field (at nodes f) kind) TokInv)
+                (body
+                  (set! f (field (at nodes f) end))))
+              (while (< f end)
+                (decreases (- end f))
+                (body
+                  (let width (w-width (ref w) (+ f 1)))
+                  (when (> width align) (body (set! align width)))
+                  (set! size (* width (/ (+ size (- width 1)) width)))
+                  (set! f (field (at nodes f) end))
+                  (set! (field (at nodes (- f 1)) flat) size)
+                  (set! size (+ size width))))
+
+              (set!
+                (field (at nodes (+ i 3)) flat)
+                (* align (/ (+ size (- align 1)) align)))
+              (set! (field (at nodes (+ i 4)) flat) align)))))
+
+      (return unit)))
+
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 104872) (heap 2105344) (steps 288230376151711744))
+    (bounds (stack 104904) (heap 2105344) (steps 288230376151711744))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures
@@ -1446,9 +1508,13 @@
         (body
           (call explain-lex (w-input-path) source)
           (return 3)))
-      (let n (parse (window tokens 0 count) nodes))
+      (var n u64 (parse (window tokens 0 count) nodes))
       (when (== n 0)
         (body
           (call explain-parse (w-input-path) source (window tokens 0 count) count)
           (return 3)))
+      (when (!= (portable-tree (w-input-path) source nodes n (view-as u32 tokens)) n)
+        (body
+          (return 9)))
+      (set! n (field (at nodes 0) end))
       (return (w-module source (window nodes 0 n) work o false)))))

@@ -149,7 +149,7 @@ a\000
 (- n 1 2)
 (not true false)
 (old)
-(or true false true)
+(or true)
 (len a b)
 (at x)
 (ref a b)
