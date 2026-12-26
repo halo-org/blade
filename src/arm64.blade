@@ -1,6 +1,6 @@
 (module ARM64
   (export arm64)
-  (import Arena Lex Parse X64 Wasm32 Diag)
+  (import Arena Lex Parse X64 Elf64 Wasm32 Diag)
 
   (meta input
     "(module Name (export) (import) (meta arm64 (instruction ...) ... [(bytes u8...)|(words u32-as-u64...)]))")
@@ -14,7 +14,7 @@
 
   (const Bad64 u64 4294967296)
 
-  (fn choose-word (params (test bool) (yes u64) (no u64)) u64
+  (fn a-pick (params (test bool) (yes u64) (no u64)) u64
     (bounds (stack 16) (steps 64))
 
     (body
@@ -73,7 +73,7 @@
       (return (<< (/ x width) 10))))
 
   (fn a64-field (params (slot u8) (x u64) (pc u64) (count u64)) u64
-    (bounds (stack 72) (steps 1024))
+    (bounds (stack 80) (steps 1024))
 
     (body
       (when (and (== slot 100) (< x 32)) (body (return x)))
@@ -82,9 +82,8 @@
       (when (and (== slot 99) (< x 16)) (body (return x)))
       (when (and (== slot 113) (< x 16)) (body (return (<< x 12))))
       (when (and (== slot 107) (< x 65536)) (body (return (<< x 5))))
-      (when (and (== slot 104) (and (< x 64) (== (% x 16) 0)))
-        (body
-          (return (<< (/ x 16) 21))))
+      (let halfword (and (< x 64) (== (& x 15) 0)))
+      (when (and (== slot 104) halfword) (body (return (<< x 17))))
       (when (== slot 105) (body (return (scaled-offset x 1))))
       (when (== slot 120) (body (return (scaled-offset x 8))))
       (when (== slot 121) (body (return (scaled-offset x 16))))
@@ -97,7 +96,7 @@
   (fn a64-word
     (params (src (slice u8)) (nodes (slice Node)) (i u64) (pc u64) (count u64)) u64
     (uses (read src nodes))
-    (bounds (stack 368) (steps 4194304))
+    (bounds (stack 376) (steps 4194304))
 
     (body
       (let node (at nodes i))
@@ -133,7 +132,7 @@
       (return Bad64)))
 
   (meta blocks
-    "Fixed instruction and data blocks use the same eight-digit hex words as the assembler. The ELF64 header selects AArch64, one RX segment at 0x400000 with alignment 65536 and entry at 0x400078. Both sizes at offsets 96 and 104 are patched after layout.")
+    "Fixed instruction blocks use the same eight-digit hex words as the assembler.")
 
   (fn put-block (params (o (ref Buffer)) (words (slice u8))) unit
     (uses (write o) (read words))
@@ -146,17 +145,6 @@
           (call le o (a64-uint (window words (* i 9) 8) 16) 4)))
 
       (return unit)))
-
-  (fn a64-header (params (o (ref Buffer))) unit
-    (uses (write o))
-    (bounds (stack 192) (steps 1048576))
-
-    (body
-      (call put-block o
-        "464c457f 00010102 00000000 00000000 00b70002 00000001 00400078 00000000 00000040 00000000 00000000 00000000 00000000 00380040 00000001 00000000")
-      (return
-        (put-block o
-          "00000001 00000005 00000000 00000000 00400000 00000000 00400000 00000000 00000000 00000000 00000000 00000000 00010000 00000000"))))
 
   (fn finish-elf (params (o (ref Buffer))) bool
     (uses (write o))
@@ -171,9 +159,9 @@
     "A second input form is (export run) with memory operations. Reuse Wasm32's checked stack IR; no Wasm runtime or external tool is linked. By default the ELF entry is a callable AAPCS64 function: w0=p, w1=n, w2=out, x3=base of caller-managed memory, w0=result. Two checked slices take w0..3 for address/count pairs and x4 for the base. Offsets are u32. The caller supplies disjoint buffers and scratch satisfying the source preconditions.")
 
   (meta registers
-    "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Callers also use x8..11 for deeper scalar expressions, including nested calls with address/count pairs. Locals used most often get x19..28, saved at entry. Leaves first draw x8..11, x14, x16 and x17 from the low byte up in 0x11100e0b0a0908. Other locals use SP-relative slots.")
+    "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Callers also use x8..11 for deeper scalar expressions, including nested calls with address/count pairs. Calls are direct within one image, so internal callees preserve x16 and x17 as well as x19..28. Leaves first draw x8..11 and x14. A leaf entry has no reachable internal caller and may also use x16..17 unsaved. Saved homes are x19..28 followed by x16..17 as needed. Other locals use SP-relative slots.")
 
-  (struct AState (layout 12576 8)
+  (struct AState (layout 12592 8)
     (ir (slice u8) 0)
     (out (ref Buffer) 16)
     (cur u64 24)
@@ -197,7 +185,7 @@
     (table u64 128)
     (quads u64 136)
     (loads u64 144)
-    (values-map (array u64 13) 152)
+    (values (array u64 13) 152)
     (homes (array u64 128) 256)
     (scores (array u64 128) 1280)
     (signatures (array u64 64) 2304)
@@ -205,7 +193,8 @@
     (pc (array u64 66) 3344)
     (epilogues (array u64 64) 3872)
     (label (array u64 512) 4384)
-    (levels (array u64 512) 8480))
+    (levels (array u64 512) 8480)
+    (saves (array u8 13) 12576))
 
   (fn fail-op (params (a (ref AState))) unit
     (uses (write a))
@@ -263,19 +252,27 @@
     (body
       (return (le a.out word 4))))
 
-  (fn load-imm (params (a (ref AState)) (d u64) (v u64)) unit
+  (meta operands
+    "Each operand is a register, 31 for a vector in its own slot, or 2^32 plus an i32 literal. Only literals and cached i32 locals may be deferred. Before overwriting a home, snapshot any references to the old value. At joins each live operand must be in its canonical slot.")
+
+  (const A64Imm u64 0x100000000)
+
+  (fn to-reg (params (a (ref AState)) (d u64) (v u64)) unit
     (uses (write a))
-    (bounds (stack 136) (steps 8192))
+    (bounds (stack 160) (steps 16384))
 
     (body
-      (when (>= v 0xffff0000)
+      (when (== v d) (body (return unit)))
+      (when (< v A64Imm) (body (return (put-word a (+ (+ 0x2a0003e0 d) (<< v 16))))))
+      (let lo (& v 65535))
+      (let hi (& (>> v 16) 65535))
+      (let inv (<< (^ lo 65535) 5))
+      (when (== hi 65535) (body (return (put-word a (+ (+ 0x12800000 d) inv)))))
+      (when (and (== lo 0) (!= hi 0))
         (body
-          (return (put-word a (+ (+ 0x12800000 d) (<< (^ v 0xffffffff) 5))))))
-      (when (and (!= v 0) (== (& v 65535) 0))
-        (body
-          (return (put-word a (+ (+ 0x52a00000 d) (<< (>> v 16) 5))))))
-      (call put-word a (+ (+ 0x52800000 d) (<< (& v 65535) 5)))
-      (when (> v 65535) (body (call put-word a (+ (+ 0x72a00000 d) (<< (>> v 16) 5)))))
+          (return (put-word a (+ (+ 0x52a00000 d) (<< hi 5))))))
+      (call put-word a (+ (+ 0x52800000 d) (<< lo 5)))
+      (when (!= hi 0) (body (call put-word a (+ (+ 0x72a00000 d) (<< hi 5)))))
       (return unit)))
 
   (fn delta (params (to u64) (from u64)) u64
@@ -307,7 +304,7 @@
           (let sub (pick-byte a))
           (call pick-byte a)
           (when (== sub 10) (body (call pick-byte a)))
-          (set! a.arg (choose-word (== sub 10) 64 65))
+          (set! a.arg (a-pick (== sub 10) 64 65))
           (put a.params-map a.arg 3)
           (return 16)))
       (when (or (and (>= op 2) (<= op 4)) (or (== op 16) (and (>= op 32) (<= op 34))))
@@ -319,44 +316,30 @@
           (set! a.arg (leb32 a (== op 65)))))
       (return op)))
 
-  (meta operands
-    "Each operand is a register, 31 for a vector in its own slot, or 2^32 plus an i32 literal. Only literals and cached i32 locals may be deferred. Before overwriting a home, snapshot any references to the old value. At joins each live operand must be in its canonical slot.")
-
-  (const A64Imm u64 0x100000000)
-
-  (fn to-reg (params (a (ref AState)) (d u64) (value u64)) unit
-    (uses (write a))
-    (bounds (stack 176) (steps 16384))
-
-    (body
-      (when (>= value A64Imm) (body (return (load-imm a d (- value A64Imm)))))
-      (when (!= value d) (body (call put-word a (+ (+ 0x2a0003e0 d) (<< value 16)))))
-      (return unit)))
-
   (fn operand-reg (params (a (ref AState)) (i u64)) u64
     (uses (write a))
-    (bounds (stack 184) (steps 32768))
+    (bounds (stack 208) (steps 32768))
 
     (body
-      (let v (at a.values-map i))
+      (let v (at a.values i))
       (when (< v 31) (body (return v)))
       (when (== v 31) (body (return i)))
-      (call load-imm a i (- v A64Imm))
-      (put a.values-map i i)
+      (call to-reg a i v)
+      (put a.values i i)
       (return i)))
 
   (fn sync-prefix (params (a (ref AState)) (n u64) (home u64)) unit
     (uses (write a))
-    (bounds (stack 240) (steps 262144))
+    (bounds (stack 224) (steps 262144))
 
     (body
       (for i 0 n
         (body
-          (let v (at a.values-map i))
+          (let v (at a.values i))
           (when (and (!= v 31) (or (== home 0) (== home v)))
             (body
               (call to-reg a i v)
-              (put a.values-map i i)))))
+              (put a.values i i)))))
 
       (return unit)))
 
@@ -365,7 +348,7 @@
 
   (fn result-reg (params (a (ref AState)) (i u64)) u64
     (uses (write a))
-    (bounds (stack 304) (steps 524288))
+    (bounds (stack 288) (steps 524288))
 
     (body
       (let next (at a.ir a.cur))
@@ -374,13 +357,13 @@
         (body
           (set! home (at a.homes (at a.ir (+ a.cur 1))))))
       (when (!= home 0) (body (call sync-prefix a i home)))
-      (let d (choose-word (== home 0) i home))
-      (put a.values-map i d)
+      (let d (a-pick (== home 0) i home))
+      (put a.values i d)
       (return d)))
 
   (fn local-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 320) (steps 524288))
+    (bounds (stack 304) (steps 524288))
 
     (body
       (let index a.arg)
@@ -390,7 +373,7 @@
       (when (== op 32)
         (body
           (when (== home 0) (body (call put-word a (+ (+ word 0x400000) top))))
-          (put a.values-map top (choose-word (== home 0) top home))
+          (put a.values top (a-pick (== home 0) top home))
           (set! a.top (+ top 1))
           (return unit)))
       (let i (- top 1))
@@ -398,8 +381,8 @@
       (when (== op 33) (body (set! a.top i)))
       (when (== home 0) (body (return (put-word a (+ word (operand-reg a i))))))
       (call sync-prefix a i home)
-      (call to-reg a home (at a.values-map i))
-      (put a.values-map i home)
+      (call to-reg a home (at a.values i))
+      (put a.values i home)
       (return unit)))
 
   (meta labels
@@ -407,7 +390,7 @@
 
   (fn control-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 384) (steps 1048576))
+    (bounds (stack 376) (steps 1048576))
 
     (body
       (let j a.depth)
@@ -416,17 +399,15 @@
         (body
           (set! a.top (- a.top 1))
           (when (== branch 0) (body (set! branch (+ 0x35000000 (operand-reg a a.top)))))
-          (when (== op 4)
-            (body
-              (set! branch
-                (^ branch (choose-word (>= branch 0x54000000) 1 0x1000000)))))
+          (let invert (a-pick (>= branch 0x54000000) 1 0x1000000))
+          (when (== op 4) (body (set! branch (^ branch invert))))
           (set! a.branch 0)))
       (call sync-prefix a a.top 0)
       (let here (field a.out used))
       (when (and (>= op 2) (<= op 4))
         (body
           (when (>= j (len a.label)) (body (return (fail-op a))))
-          (var target u64 (choose-word (== op 3) here 0))
+          (var target u64 (a-pick (== op 3) here 0))
           (when (== op 4)
             (body
               (set! target (+ here (<< branch 32)))
@@ -445,9 +426,9 @@
               (let site (& target 0xffffffff))
               (let code (>> target 32))
               (let dist (delta (field a.out used) site))
-              (let cond-branch (!= code 0x14000000))
-              (when (and cond-branch (>= dist 262144)) (body (return (fail-op a))))
-              (let bits (choose-word cond-branch (<< dist 5) dist))
+              (let conditional (!= code 0x14000000))
+              (when (and conditional (>= dist 262144)) (body (return (fail-op a))))
+              (let bits (a-pick conditional (<< dist 5) dist))
               (call patch a.out site (+ code bits) 4)))
           (when (== op 11)
             (body
@@ -471,10 +452,10 @@
 
   (fn address-bits (params (a (ref AState)) (i u64) (size u64)) u64
     (uses (write a))
-    (bounds (stack 256) (steps 131072))
+    (bounds (stack 280) (steps 131072))
 
     (body
-      (let addr (at a.values-map i))
+      (let addr (at a.values i))
       (let offset a.arg)
       (when (>= addr A64Imm)
         (body
@@ -485,7 +466,7 @@
       (when (or (== r i) (!= r a.base-reg))
         (body
           (call put-word a (+ 0x8b0001ec (<< r 16)))
-          (set! a.base-reg (choose-word (== r i) 0 r))))
+          (set! a.base-reg (a-pick (== r i) 0 r))))
       (let bits (scaled-offset offset size))
       (when (!= bits Bad64) (body (return (+ 0x1000180 bits))))
       (set! a.base-reg 0)
@@ -493,20 +474,20 @@
         (body
           (call put-word a (+ 0x9100018c (<< offset 10))))
         (body
-          (call load-imm a 13 offset)
+          (call to-reg a 13 (+ A64Imm offset))
           (call put-word a 0x8b0d018c)))
       (return 0x1000180)))
 
   (meta transfers
-    "Start from the store opcode. For non-vector transfers bits 31:30 give log2 width. Bit 22 selects a load. address-bits supplies bit 24 and Rn for scaled offsets from x15 or x12, or the register-offset form from x15.")
+    "The decoder admits memory opcodes 40..58 and the two vector transfers 256 (load) and 267 (store). Start from the store opcode. For non-vector transfers bits 31:30 give log2 width. Bit 22 selects a load. address-bits supplies bit 24 and Rn for scaled offsets from x15 or x12, or the register-offset form from x15.")
 
   (fn emit-memory (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 416) (steps 1048576))
+    (bounds (stack 400) (steps 1048576))
 
     (body
-      (let store (or (and (>= op 54) (<= op 58)) (== op 267)))
-      (let vector (or (== op 256) (== op 267)))
+      (let vector (>= op 256))
+      (let store (and (>= op 54) (!= op 256)))
       (var base u64 0)
       (when (or (== op 40) (== op 54)) (body (set! base 0xb8000000)))
       (when (or (== op 41) (== op 55)) (body (set! base 0xf8000000)))
@@ -516,68 +497,67 @@
       (when (== base 0) (body (return (fail-op a))))
       (let i (- a.top 1))
       (let address (- i (u64 store)))
-      (let size (choose-word vector 16 (<< 1 (>> base 30))))
+      (let size (a-pick vector 16 (<< 1 (>> base 30))))
       (let bits (+ base (address-bits a address size)))
       (when store
         (body
           (set! a.top address)
-          (when (== (at a.values-map i) A64Imm)
-            (body
-              (return (put-word a (+ bits 31)))))
+          (when (== (at a.values i) A64Imm) (body (return (put-word a (+ bits 31)))))
           (return (put-word a (+ bits (operand-reg a i))))))
       (let load (+ bits 0x400000))
       (when (or (== op 42) vector)
         (body
-          (put a.values-map i 31)
+          (put a.values i 31)
           (return (put-word a (+ load i)))))
       (return (put-word a (+ load (result-reg a i))))))
 
   (meta frames
-    "saved counts callee-saved registers plus LR for callers. In a 16-byte aligned frame these precede uncached locals. slot-base is the STR encoding for local zero. Reserve operand spill space only around calls with live canonical values. Deferred literals and register locals survive calls without spilling. Arguments move in increasing order so no source is destroyed early.")
+    "saved counts callee-saved registers plus LR for callers. In a 16-byte aligned frame these precede uncached locals. slot-base is the STR encoding for local zero. Reserve operand spill space only around calls with live canonical values. Deferred literals and register locals survive calls without spilling. Pick the result home before spilling so references to its old value are saved. This repurposes the first argument slot, so keep its operand until argument moves are complete.")
 
   (fn spill-prefix (params (a (ref AState)) (n u64) (restore bool)) unit
     (uses (write a))
-    (bounds (stack 200) (steps 65536))
+    (bounds (stack 208) (steps 65536))
 
     (body
       (let load (<< (u64 restore) 22))
+      (let size (<< n 14))
       (var needed bool false)
       (for i 0 n
         (body
-          (let v (at a.values-map i))
+          (let v (at a.values i))
           (when (or (== v i) (== v 31))
             (body
-              (when (and (not restore) (not needed))
+              (when (not (or restore needed))
                 (body
-                  (call put-word a (+ 0xd10003ff (<< n 14)))))
+                  (call put-word a (+ 0xd10003ff size))))
               (set! needed true)
               (let scalar (+ 0xf90003e0 (<< i 11)))
               (let quad (+ 0x3d8003e0 (<< i 10)))
-              (let store (choose-word (== v i) scalar quad))
+              (let store (a-pick (== v i) scalar quad))
               (call put-word a (+ (+ store load) i))))))
 
-      (when (and restore needed) (body (call put-word a (+ 0x910003ff (<< n 14)))))
+      (when (and restore needed) (body (call put-word a (+ 0x910003ff size))))
       (return unit)))
 
   (fn call-op (params (a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 280) (steps 1048576))
+    (bounds (stack 384) (steps 1048576))
 
     (body
       (let signature (at a.params-map id))
       (let n (& signature 255))
       (let live (- a.top n))
       (when (and (>= id 64) (!= live 0)) (body (return (fail-op a))))
+      (let first-arg (at a.values live))
+      (var dest u64 live)
+      (when (>= signature 256) (body (set! dest (result-reg a live))))
       (call spill-prefix a live false)
       (for i 0 n
         (body
-          (call to-reg a i (at a.values-map (+ live i)))))
+          (call to-reg a i (a-pick (== i 0) first-arg (at a.values (+ live i))))))
 
       (call emit-branch a 0x94000000 (at a.pc id))
-      (when (>= signature 256)
-        (body
-          (call to-reg a live 0)
-          (put a.values-map live live)))
+      (when (>= signature 256) (body (call to-reg a dest 0)))
       (call spill-prefix a live true)
       (set! a.top (+ live (>> signature 8)))
       (return unit)))
@@ -589,7 +569,7 @@
 
   (fn compare-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 432) (steps 1048576))
+    (bounds (stack 416) (steps 1048576))
 
     (body
       (let y (- a.top 1))
@@ -603,12 +583,12 @@
         (body
           (set! a.branch (+ 0x34000000 x))
           (return unit)))
-      (let v (choose-word (== op 69) A64Imm (at a.values-map y)))
+      (let v (a-pick (== op 69) A64Imm (at a.values y)))
       (if (and (>= v A64Imm) (< v (+ A64Imm 4096)))
         (body
           (call put-word a (+ (+ 0x7100001f (<< x 5)) (<< (- v A64Imm) 10))))
         (body
-          (let cmp (choose-word (> op 79) 0xeb00001f 0x6b00001f))
+          (let cmp (a-pick (> op 79) 0xeb00001f 0x6b00001f))
           (call put-word a (+ (+ cmp (<< x 5)) (<< (operand-reg a y) 16)))))
       (let guard (and a.checked (or (== op 75) (== op 79))))
       (when (and guard (== (ir-word a) 0x0b004004))
@@ -634,8 +614,8 @@
       (when (or (== op 106) (== op 107))
         (body
           (let neg (> value 0xfffff000))
-          (let base (choose-word (!= (== op 106) neg) 0x11000000 0x51000000))
-          (let v (choose-word neg (- A64Imm value) value))
+          (let base (a-pick (!= (== op 106) neg) 0x11000000 0x51000000))
+          (let v (a-pick neg (- A64Imm value) value))
           (when (< v 4096) (body (return (+ base (<< v 10)))))))
       (let shift (& value 31))
       (when (== op 116)
@@ -654,7 +634,7 @@
 
   (fn save-regs (params (a (ref AState)) (restore bool)) unit
     (uses (write a))
-    (bounds (stack 208) (steps 65536))
+    (bounds (stack 192) (steps 65536))
 
     (body
       (let load (<< (u64 restore) 22))
@@ -662,20 +642,18 @@
       (for pair 0 (/ n 2)
         (body
           (let i (* pair 2))
-          (let lr (and (not a.leaf) (== (+ i 2) n)))
-          (let second (choose-word lr 30 (+ i 20)))
-          (let regs (+ (+ 19 i) (<< second 10)))
+          (let regs (+ (u64 (at a.saves i)) (<< (u64 (at a.saves (+ i 1))) 10)))
           (call put-word a (+ (+ (+ 0xa90003e0 load) regs) (<< i 15)))))
 
       (when (!= (% n 2) 0)
         (body
-          (let last (choose-word a.leaf (+ n 18) 30))
+          (let last (at a.saves (- n 1)))
           (call put-word a (+ (+ (+ 0xf90003e0 load) last) (<< (- n 1) 10)))))
       (return unit)))
 
   (fn arm-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 576) (steps 8388608))
+    (bounds (stack 560) (steps 8388608))
 
     (body
       (when (or (<= op 16) (== op 112)) (body (set! a.base-reg 0)))
@@ -683,7 +661,7 @@
       (when (< op 15) (body (return (control-op a op))))
       (when (== op 15)
         (body
-          (when (!= a.top 0) (body (call to-reg a 0 (at a.values-map 0))))
+          (when (!= a.top 0) (body (call to-reg a 0 (at a.values 0))))
           (set! a.top 0)
           (when (== a.frame 0) (body (return (put-word a 0xd65f03c0))))
           (return (emit-branch a 0x14000000 a.exit-pc))))
@@ -695,7 +673,7 @@
       (when (and (>= op 32) (<= op 34)) (body (return (local-op a op))))
       (when (== op 65)
         (body
-          (put a.values-map a.top (+ A64Imm a.arg))
+          (put a.values a.top (+ A64Imm a.arg))
           (set! a.top (+ a.top 1))
           (return unit)))
       (when a.memory (body (return (emit-memory a op))))
@@ -707,7 +685,7 @@
       (when (== op 190)
         (body
           (call put-word a (+ (+ 0x1e270000 (<< (operand-reg a y) 5)) y))
-          (put a.values-map y 31)
+          (put a.values y 31)
           (return unit)))
       (when (== op 27)
         (body
@@ -720,7 +698,7 @@
       (let i (- y 1))
       (let x (operand-reg a i))
       (set! a.top y)
-      (let v (at a.values-map y))
+      (let v (at a.values y))
       (var imm u64 0)
       (when (>= v A64Imm) (body (set! imm (imm-op op x (- v A64Imm)))))
       (when (!= imm 0)
@@ -754,9 +732,9 @@
   (meta allocation
     "Rank locals by references, weighting each nested loop by four up to three levels. While scanning, homes holds the one-based depth of a dominating write. Forget nested writes at else and end. A read with no dominating write sets bit 32 of the score to request initialization from the parameter or implicit zero. The same allocation is reconstructed in both layout passes.")
 
-  (fn assign-locals (params (a (ref AState)) (count u64) (end u64)) unit
+  (fn assign-locals (params (a (ref AState)) (count u64) (end u64) (entry bool)) unit
     (uses (write a))
-    (bounds (stack 360) (steps 137438953472))
+    (bounds (stack 368) (steps 137438953472))
 
     (body
       (let start a.cur)
@@ -803,8 +781,9 @@
           (put a.homes i 0)))
 
       (set! a.saved (u64 (not a.leaf)))
-      (let free (choose-word a.leaf 7 0))
-      (for r 0 (+ free 10)
+      (put a.saves 0 30)
+      (let free (a-pick a.leaf (a-pick entry 7 5) 0))
+      (for r 0 (a-pick a.leaf 17 12)
         (body
           (var best u64 0)
           (var local u64 0)
@@ -817,16 +796,22 @@
                   (set! local i)))))
 
           (when (== best 0) (body (return unit)))
-          (var reg u64 (- (+ 19 r) free))
-          (when (< r free) (body (set! reg (& (>> 0x11100e0b0a0908 (* r 8)) 255))))
-          (put a.homes local reg)
-          (when (>= r free) (body (set! a.saved (+ a.saved 1))))))
+          (var reg u64 0)
+          (if (< r free)
+            (body
+              (set! reg (& (>> 0x11100e0b0a0908 (* r 8)) 255)))
+            (body
+              (let slot (- r free))
+              (set! reg (+ slot (a-pick (< slot 10) 19 6)))
+              (put a.saves a.saved (u8 reg))
+              (set! a.saved (+ a.saved 1))))
+          (put a.homes local reg)))
 
       (return unit)))
 
   (fn lower-body (params (a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 744) (steps 17592186044416))
+    (bounds (stack 736) (steps 17592186044416))
 
     (body
       (let size (leb32 a false))
@@ -838,18 +823,17 @@
           (set! count (+ count (pick-byte a)))
           (call pick-byte a)))
       (put a.pc id (field a.out used))
-      (call assign-locals a count end)
+      (call assign-locals a count end (== id a.entry))
       (when a.failed (body (return unit)))
-      (when (== id a.entry)
+      (for i 0 params-n
         (body
-          (for i 0 params-n
+          (when (and (== id a.entry) (!= (& a.align-mask (<< 1 i)) 0))
             (body
-              (when (!= (& a.align-mask (<< 1 i)) 0)
-                (body
-                  (call load-imm a 12 3)
-                  (call put-word a (+ 0x0a0c000c (<< i 5)))
-                  (call put-word a 0x3400004c)
-                  (call put-word a 0xd4200020)))))))
+              (call put-word a 0x5280006c)
+              (call put-word a (+ 0x0a0c000c (<< i 5)))
+              (call put-word a 0x3400004c)
+              (call put-word a 0xd4200020)))))
+
       (let saved-bytes (* 8 a.saved))
       (set! a.slot-base (+ 0xb90003e0 (<< a.saved 11)))
       (var frame u64 saved-bytes)
@@ -867,35 +851,32 @@
           (when (>= (at a.scores i) A64Imm)
             (body
               (let home (at a.homes i))
-              (when (!= home 0)
-                (body
-                  (call to-reg a home (choose-word (< i params-n) i A64Imm))))
+              (let param (< i params-n))
+              (when (!= home 0) (body (call to-reg a home (a-pick param i A64Imm))))
               (when (== home 0)
                 (body
-                  (let src (choose-word (< i params-n) i 31))
-                  (call put-word a (+ (+ a.slot-base (<< i 10)) src))))))))
+                  (let slot (+ a.slot-base (<< i 10)))
+                  (call put-word a (+ slot (a-pick param i 31)))))))))
 
       (set! a.exit-pc (at a.epilogues id))
       (set! a.base-reg 0)
       (set! a.top 0)
       (set! a.depth 0)
       (set! a.branch 0)
-      (let limit (choose-word a.leaf 8 12))
+      (let limit (a-pick a.leaf 8 12))
       (while (and (< (+ a.cur 1) end) (not a.failed))
         (decreases (- end a.cur))
         (body
           (let op (read-op a))
           (call arm-op a op)
           (let depth a.top)
-          (when
-            (or
-              (or (> depth limit) (field a.out error))
-              (and (> depth 8) (== (at a.values-map (- depth 1)) 31)))
+          (when (or (> depth limit) (field a.out error)) (body (return (fail-op a))))
+          (when (and (> depth 8) (== (at a.values (- depth 1)) 31))
             (body
-              (set! a.failed true)))))
+              (return (fail-op a))))))
 
       (when (or (!= (pick-byte a) 11) (!= a.depth 0)) (body (set! a.failed true)))
-      (when (!= a.top 0) (body (call to-reg a 0 (at a.values-map 0))))
+      (when (!= a.top 0) (body (call to-reg a 0 (at a.values 0))))
       (put a.epilogues id (field a.out used))
       (call save-regs a true)
       (when (!= a.frame 0) (body (call put-word a (+ 0x910003ff (<< a.frame 10)))))
@@ -903,7 +884,7 @@
 
   (fn store-table (params (a (ref AState)) (words u64)) unit
     (uses (write a))
-    (bounds (stack 224) (steps 1073741824))
+    (bounds (stack 248) (steps 1073741824))
 
     (body
       (let n (/ words 4))
@@ -921,7 +902,7 @@
           (let x (ir-word a))
           (when (== x Bad64) (body (return (fail-op a))))
           (set! a.cur (+ a.cur 4))
-          (call load-imm a 12 x)
+          (call to-reg a 12 (+ A64Imm x))
           (if (< i 4096)
             (body
               (call put-word a (+ 0xb90001ec (<< i 10))))
@@ -931,34 +912,12 @@
 
       (return unit)))
 
-  (meta literals
-    "Copy whole 16-byte groups from a trailing literal pool with PC-relative LDR Q and STR Q. Emit remaining words as scalars. Check the signed 19-bit displacement after final code layout.")
-
-  (fn append-literals (params (a (ref AState))) bool
-    (uses (write a))
-    (bounds (stack 160) (steps 1073741824))
-
-    (body
-      (let o a.out)
-      (set! a.cur a.table)
-      (for i 0 a.quads
-        (body
-          (let pc (+ a.loads (* i 8)))
-          (let distance (delta o.used pc))
-          (when (>= distance 262144) (body (return false)))
-          (call patch o pc (+ 0x9c000000 (<< distance 5)) 4)
-          (for j 0 16
-            (body
-              (call byte o (pick-byte a))))))
-
-      (return (not a.failed))))
-
   (meta linux-filter
     "Optional (meta arm64-linux true [string]) supplies a process entry. Map 128 KiB of anonymous read/write memory (syscall 222) into x15. Keep static data below 16 KiB and a counted byte string at 16 KiB. Read from stdin (63), check for EOF or error, then call run(32768, count, 65536). On short writes to stdout (64), advance x20 and reduce w19. A two-slice entry adapter sets w3 to the output capacity and tail-branches to run. Call exit_group (94) with 65 on an error or a result longer than 64 KiB.")
 
   (fn linux-string (params (a (ref AState)) (s (slice u8))) bool
     (uses (write a) (read s))
-    (bounds (stack 232) (steps 1073741824))
+    (bounds (stack 256) (steps 1073741824))
 
     (body
       (when (== (len s) 0) (body (return true)))
@@ -974,17 +933,17 @@
               (set! escaped true))
             (body
               (when (>= n 16380) (body (return false)))
-              (let c (choose-word (and escaped (== b 110)) 10 b))
+              (let c (a-pick (and escaped (== b 110)) 10 b))
               (set! escaped false)
               (set! word (| word (<< c (* 8 (% n 4)))))
               (set! n (+ n 1))
               (when (or (== (% n 4) 0) (== (+ i 2) (len s)))
                 (body
-                  (call load-imm a 12 word)
+                  (call to-reg a 12 (+ A64Imm word))
                   (call put-word a (+ 0xb90001ac (<< (/ (+ n 3) 4) 10)))
                   (set! word 0)))))))
 
-      (call load-imm a 12 n)
+      (call to-reg a 12 (+ A64Imm n))
       (call put-word a 0xb90001ac)
       (return true)))
 
@@ -993,18 +952,17 @@
 
   (fn linear-header (params (a (ref AState)) (process bool) (pair bool)) bool
     (uses (write a))
-    (bounds (stack 344) (steps 1099511627776))
+    (bounds (stack 376) (steps 1099511627776))
 
     (body
       (set! a.cur 8)
       (set! a.entry 64)
-      (call a64-header a.out)
       (if process
         (body
           (call put-block a.out
             "52800000 52a00041 52800062 52800443 92800004 52800005 52801bc8 d4000001 f100001f 540000aa 52800820 52800bc8 d4000001 d4200000 aa0003ef"))
         (body
-          (call put-word a (choose-word pair 0xaa0403ef 0xaa0303ef))))
+          (call put-word a (a-pick pair 0xaa0403ef 0xaa0303ef))))
       (while (and (not a.failed) (< a.cur (len a.ir)))
         (decreases (- (len a.ir) a.cur))
         (body
@@ -1042,15 +1000,13 @@
             (body
               (set! a.cur (+ a.cur 4))
               (let bytes (leb32 a false))
-              (when (> bytes (choose-word process 16384 65536)) (body (return false)))
+              (when (> bytes (a-pick process 16384 65536)) (body (return false)))
               (call store-table a (/ bytes 4))))
           (set! a.cur end)))
 
       (when (or (>= a.entry a.count) (== a.start 0)) (body (return false)))
-      (return
-        (and
-          (not a.failed)
-          (== (at a.params-map a.entry) (choose-word pair 260 259))))))
+      (let expected (a-pick pair 260 259))
+      (return (and (not a.failed) (== (at a.params-map a.entry) expected)))))
 
   (meta state
     "Keep the fixed, zero-initialized register, label and function tables in the emitter frame. It runs after wasm-build returns, so their storage does not add to the frontend's peak stack. After layout, append the requested memory leaves. Both take w0..2 and test count before touching memory. Copy tests for dst <= src to skip the backward loop and use the forward loop. Fill always moves forward.")
@@ -1062,9 +1018,12 @@
     (align-mask u8 3)
     (literal (slice u8) 8))
 
+  (meta literals
+    "Copy whole 16-byte groups from a trailing literal pool with PC-relative LDR Q and STR Q. Emit remaining words as scalars. Check the signed 19-bit displacement after final code layout.")
+
   (fn emit-linear (params (ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 13416) (steps 36028797018963968))
+    (bounds (stack 13472) (steps 36028797018963968))
 
     (body
       (var ctx AState)
@@ -1086,15 +1045,13 @@
             (body
               (call put-block o
                 "52800000 914021e1 52900002 528007e8 d4000001 7100001f 540002cb 340002c0 2a0003e1 52900000 52a00022")
-              (call emit-branch a 0x94000000 (choose-word abi.pair adapter target))
-              (call put-block o "7140401f 540001e8 34fffe40 2a0003f3 914041f4")
+              (call emit-branch a 0x94000000 (a-pick abi.pair adapter target))
               (call put-block o
-                "52800020 aa1403e1 2a1303e2 52800808 d4000001 7100001f 540000ad 8b000294 4b000273 35fffef3 17ffffe5")
-              (call put-block o "52800820 52800bc8 d4000001 d4200000")
+                "7140401f 540001e8 34fffe40 2a0003f3 914041f4 52800020 aa1403e1 2a1303e2 52800808 d4000001 7100001f 540000ad 8b000294 4b000273 35fffef3 17ffffe5 52800820 52800bc8 d4000001 d4200000")
               (when abi.pair
                 (body
                   (set! adapter o.used)
-                  (call load-imm a 3 65536)
+                  (call to-reg a 3 (+ A64Imm 65536))
                   (call emit-branch a 0x14000000 target))))
             (body
               (when (!= a.entry 0) (body (call emit-branch a 0x14000000 target)))))
@@ -1114,7 +1071,18 @@
               (call put-block o
                 "340000c2 8b0001e0 39000001 91000400 71000442 54ffffa1 d65f03c0")))))
 
-      (return (and (append-literals a) (finish-elf o)))))
+      (set! a.cur a.table)
+      (for i 0 a.quads
+        (body
+          (let pc (+ a.loads (* i 8)))
+          (let distance (delta o.used pc))
+          (when (>= distance 262144) (body (return false)))
+          (call patch o pc (+ 0x9c000000 (<< distance 5)) 4)
+          (for j 0 16
+            (body
+              (call byte o (pick-byte a))))))
+
+      (return (and (not a.failed) (finish-elf o)))))
 
   (meta entry-layout
     "Recover the information lost when Wasm flattens arguments to i32. Return 1 for a valid layout, 0 for a signature error and Bad64 for an option error. A pair of checked slices uses four argument registers rather than three. The alignment mask marks word-aligned record arguments by register index. Records can only enter through run: helpers may forward a nominal reference but cannot construct one from an integer. Wasm32 validates alignment as 1 or 4, so the final digit distinguishes them for decimal and arbitrarily zero-padded hex spellings.")
@@ -1241,6 +1209,9 @@
       (when (< end n) (body (call diag-help (window text (+ end 1) (- n (+ end 1))))))
       (return false)))
 
+  (meta elf-template
+    "Copy the ELF64 header without the x86 startup stub. Patch EM_AARCH64 and the 64 KiB segment alignment, then reuse the same temporary buffer for stack IR. Both sizes are patched after layout.")
+
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
     (bounds (stack 101080) (heap 2105344) (steps 1152921504606846976))
@@ -1283,9 +1254,20 @@
                   (at nodes i)
                   "generic declarations and instances are not supported on the ARM64 backend\nunsupported generic form"))))))
 
+      (var tmp Buffer)
+      (set! tmp.data (window work 16384 (- 1048576 16384)))
+      (call header (ref tmp))
+      (for i 0 120
+        (body
+          (call byte o (at tmp.data i))))
+
+      (call patch o 18 183 2)
+      (call patch o 112 65536 8)
       (let exports (field (at nodes 2) end))
-      (let run-form (and (== exports 4) (== (field (at nodes 4) end) 5)))
-      (when (and run-form (a64-equal (a64-name src (at nodes 3)) "run"))
+      (when
+        (and
+          (and (== exports 4) (== (field (at nodes 4) end) 5))
+          (a64-equal (a64-name src (at nodes 3)) "run"))
         (body
           (var abi Entry)
           (let entry (scan-entry src (window nodes 0 n) (ref abi)))
@@ -1302,12 +1284,12 @@
                   (at nodes 3)
                   "invalid 'run' entry signature for ARM64 target\nunsupported 'run' signature\ncheck parameter and return types for the ARM64 linear Core ABI"))))
           (let module-name (at nodes 1))
-          (var tmp Buffer)
-          (set! tmp.data (window work 16384 (- 1048576 16384)))
-          (let built (== (wasm-build src (ref tmp)) 0))
+          (set! tmp.used 0)
           (return
             (or
-              (and built (emit-linear (window tmp.data 0 tmp.used) o (ref abi)))
+              (and
+                (== (wasm-build src (ref tmp)) 0)
+                (emit-linear (window tmp.data 0 tmp.used) o (ref abi)))
               (a64-err src module-name
                 "ARM64 linear Core lowering failed\nunsupported operation, register pressure, or branch displacement")))))
       (when (or (!= exports 3) (!= (field (at nodes 3) end) 4))
@@ -1355,7 +1337,6 @@
             (a64-err src
               (at nodes 5)
               "'(meta arm64 ...)' contains no instructions\nempty instruction list"))))
-      (call a64-header o)
       (set! pos 6)
       (for pc 0 count
         (invariant (<= pos n))
