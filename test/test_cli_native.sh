@@ -29,6 +29,13 @@ reject() {
     controls=$((controls + 1))
 }
 
+# The legacy certificate path cannot erase a handler.
+"$blade" build --nonfunc --invariants test/blade/effects_abort.blade -o "$tmp/abort"
+"$D/blade1" verify "$tmp/abort"
+"$tmp/abort"
+reject 4 dev test/blade/effects_abort.blade "$tmp/unsupported" "$tmp/cert"
+[ ! -e "$tmp/unsupported" ] && [ ! -e "$tmp/cert" ] || exit 1
+
 # Collect regular sources in C-locale order, without following directory
 # symlinks or relying on globstar. Keep whitespace inside each path.
 sources() {

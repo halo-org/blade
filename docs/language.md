@@ -162,8 +162,27 @@ export interfaces but not functions with unhandled effects. Its private
 helpers may require effects if all bindings satisfy the
 [purity checks](architecture.md#sans-io).
 
+Within a method, `(escape value)` completes the enclosing `handle` instead
+of resuming the operation. Its value must match the subject's result,
+not the operation's. For example, a `unit` check can end a `u32` computation:
+
+```blade
+(handle (parse input)
+  (with Fail
+    (op stop (params (code u32)) unit
+      (body (escape code)))))
+```
+
+The caller continues after that expression. The handler skips the
+remainder of the subject, even across intermediate calls. It does not
+undo previous writes. The state loan ends on either exit. A forwarded
+operation can complete an outer handler rather than the nearest one.
+See [nested exits](../test/blade/effects_nested.blade) and the
+[stateful example](../test/blade/effects_abort.blade). Answers must be
+integers, booleans or `unit`. Constant-time code cannot escape.
+
 Effects require the native Direct compiler. Operation `spec` clauses
-and `escape` statements parse but are not supported (E004).
+parse but are not supported (E004).
 
 ## Values and control flow
 

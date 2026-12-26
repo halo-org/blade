@@ -247,6 +247,13 @@ cat >"$d/effect.blade" <<'EOF'
     (body (return (Clock.tick)))))
 EOF
 expect_diag unbound-op 4 "error[E004]: unhandled effect 'Clock'" 'effect.blade:4:20' 'effect.blade:2:11' 'effect declared here' 'handle' -- check "$d/effect.blade"
+cat >"$d/escape.blade" <<'EOF'
+(module Outside (export main) (import)
+  (fn main (params) u64 (bounds (stack 64) (steps 64))
+    (body (escape 0))))
+EOF
+expect_diag misplaced-escape 4 'error[E004]: escape outside handler operation' 'escape.blade:3:12' 'escape.blade:2:4' -- check "$d/escape.blade"
+
 
 # 8. Manifest & Cache
 cat >"$d/manifest.blade" <<'EOF'

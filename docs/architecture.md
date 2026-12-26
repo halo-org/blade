@@ -252,6 +252,16 @@ uses declared budgets for ordinary callees. The native verifier checks
 the emitted frames and calls. Effect builds use the verifier-supported
 instruction subset even in Release mode.
 
+Each specialized handle with an aborting method gets a unique tag
+(up to 32 per build). Direct propagates possible tags along calls and
+removes each tag at its lexical boundary. Only callees with outstanding
+exits return a tag in RDX alongside the RAX payload. Zero resumes the
+caller. A matching exit unwinds pending operands and jumps to the end
+of the subject. Other valid tags return immediately through intermediate
+frames. An invalid tag traps before the caller can use the result.
+The stack verifier checks both edges. An aborting program also checks
+struct invariants even without the command-line flag.
+
 Inspect an abstract library without an entry point:
 
 ```sh
