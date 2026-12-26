@@ -26,10 +26,10 @@
       (return (and (> i 0) (< i end)))))
 
   (fn kpair (params (x u64) (y u64) (i u64)) bool
-    (bounds (stack 56) (steps 24))
+    (bounds (stack 24) (steps 24))
 
     (body
-      (return (and (kref x i) (kref y i)))))
+      (return (and (and (> x 0) (< x i)) (and (> y 0) (< y i))))))
 
   (fn kbit (params (i u64)) u64
     (bounds (stack 32) (steps 8))
@@ -94,7 +94,7 @@
 
   (fn kcontext (params (code (slice Inst)) (vcs (slice VC)) (id u32)) bool
     (uses (read code) (read vcs))
-    (bounds (stack 192) (steps 1000000))
+    (bounds (stack 160) (steps 1000000))
     (spec
       (requires (typed_mir code))
       (ensures
@@ -120,7 +120,7 @@
       (for i (+ p 1) end
         (body
           (let mid (field (at code i) op))
-          (when (or (kin mid 23 25) (== mid 27)) (body (return false)))))
+          (when (or (and (>= mid 23) (<= mid 25)) (== mid 27)) (body (return false)))))
 
       (when (kin k 5 8) (body (return (and (== b p) (== op (+ 30 (u64 (> k 6))))))))
       (when (!= b t.b) (body (return false)))
@@ -128,10 +128,9 @@
         (body
           (let shape (and (and (== p 1) (== end 6)) (and (== a 2) (== b 4))))
           (return (and shape (and (<= k 17) (== op (+ k 23)))))))
-      (when (>= k 9)
-        (body
-          (when (!= (field (at code a) ty) 1) (body (return false)))
-          (return (or (and (== k 9) (== op 29)) (and (== k 10) (== op 32))))))
+      (when (and (>= k 9) (!= (field (at code a) ty) 1)) (body (return false)))
+      (when (== k 9) (body (return (== op 29))))
+      (when (== k 10) (body (return (== op 32))))
       (when (not (kref b end)) (body (return false)))
       (when (== k 1) (body (return (or (kin op 3 5) (== op 8)))))
       (when (== k 2) (body (return (or (== op 19) (== op 21)))))
@@ -182,15 +181,16 @@
       (ensures (implies (!= result 0) (true_on_entry code path result))))
 
     (body
-      (let br (ref (at code (- path 1))))
+      (let prior (- path 1))
+      (let br (ref (at code prior)))
       (let x br.a)
-      (when (or (!= br.op 24) (not (kref x (- path 1)))) (body (return 0)))
+      (when (or (!= br.op 24) (not (kref x prior))) (body (return 0)))
       (for i 1 (len code)
         (body
           (let t (ref (at code i)))
-          (let branch (and (== t.op 24) (== t.b path)))
-          (let jump (and (== t.op 25) (== t.a path)))
-          (when (or branch jump) (body (return 0)))))
+          (let op t.op)
+          (when (and (== op 24) (== t.b path)) (body (return 0)))
+          (when (and (== op 25) (== t.a path)) (body (return 0)))))
 
       (return x)))
 
@@ -275,8 +275,8 @@
       (when (== op 3) (body (return (<= hi (- mask c)))))
       (when (== op 4) (body (return (>= value c))))
       (when (== op 5) (body (return (or (== c 0) (<= hi (/ mask c))))))
-      (when (kin op 6 7) (body (return (> lo 0))))
-      (when (kin op 8 9)
+      (when (or (== op 6) (== op 7)) (body (return (> lo 0))))
+      (when (or (== op 8) (== op 9))
         (body
           (return (and (< c (<< 8 (- ty 2))) (or (== op 9) (<= hi (>> mask c)))))))
       (when (== op 13) (body (return (and (== value c) (== hi lo)))))
@@ -315,7 +315,7 @@
 
   (fn kbounds (params (code (slice Inst)) (i u64)) Interval
     (uses (read code))
-    (bounds (stack 240) (steps 512))
+    (bounds (stack 216) (steps 512))
 
     (body
       (let t (ref (at code i)))
@@ -404,11 +404,11 @@
       (return (krange op ty left.lo left.hi right.lo right.hi))))
 
   (meta edge
-    "x-y <= k: source y at bit 43, target x at 36, weight k+2^33. Vertex 0 is constant. Only fold literals up to 32 bits into the weight. Larger literals stay symbolic vertices.")
+    "x-y <= k: source y at bit 43, target x at 36, weight k+2^33. Vertex 0 is constant. Only fold literals up to 32 bits into the weight. Larger literals stay symbolic vertices. At most 30 edges contribute once to each degree array, so byte counts cannot wrap.")
 
   (fn kedge (params (code (slice Inst)) (i u64) (negative bool)) u64
     (uses (read code))
-    (bounds (stack 160) (steps 256))
+    (bounds (stack 128) (steps 256))
     (spec
       (requires (< i 31) (< i (len code)))
       (ensures
@@ -440,42 +440,40 @@
           (set! y 0)))
       (return (| (<< y 43) (| (<< x 36) w)))))
 
-  (fn kcycle (params (code (slice Inst)) (end u64) (m u64) (s (mut-slice u64))) bool
-    (uses (read code) (write s))
-    (bounds (stack 320) (steps 32768))
+  (fn kcycle (params (code (slice Inst)) (end u64) (m u64)) bool
+    (uses (read code))
+    (bounds (stack 336) (steps 32768))
     (spec
-      (requires (trace-window code end s))
+      (requires (and (<= end 31) (< end (len code))))
       (ensures (implies result (inconsistent code m))))
 
     (body
-      (for j 0 end
-        (body
-          (put s (+ 2048 j) 32)))
-
+      (var incoming (array u8 32))
+      (var outgoing (array u8 32))
       (var sum u64 0)
       (var total u64 0)
       (var left u64 m)
       (for i 1 end
-        (invariant (balanced_prefix s code m i))
+        (invariant (balanced_prefix incoming outgoing code m i))
         (body
           (let pos (kbit i))
-          (let neg (<< pos 30))
-          (let bits (& m (| pos neg)))
+          (let pair (| pos (<< pos 30)))
+          (let bits (& m pair))
           (when (!= bits 0)
             (body
-              (let edge (kedge code i (== bits neg)))
-              (when (or (== edge 0) (== bits (| pos neg))) (body (return false)))
-              (let x (+ 2048 (& (>> edge 36) 31)))
-              (let y (+ 2048 (>> edge 43)))
-              (put s x (+ (at s x) 1))
-              (put s y (- (at s y) 1))
+              (let edge (kedge code i (!= bits pos)))
+              (when (or (== edge 0) (== bits pair)) (body (return false)))
+              (let x (& (>> edge 36) 31))
+              (let y (>> edge 43))
+              (put incoming x (+ (at incoming x) 1))
+              (put outgoing y (+ (at outgoing y) 1))
               (set! sum (+ sum (& edge 0xfffffffff)))
               (set! total (+ total 0x200000000))
               (set! left (^ left bits))))))
 
       (for j 0 end
         (body
-          (when (!= (at s (+ 2048 j)) 32) (body (return false)))))
+          (when (!= (at incoming j) (at outgoing j)) (body (return false)))))
 
       (return (and (== left 0) (< sum total)))))
 
@@ -523,7 +521,7 @@
           (let op t.op)
           (when (and (kin op 3 19) (not (kpair t.a t.b i))) (body (return false)))
           (let lit (klit i (== op 14)))
-          (when (and (kin op 13 14) (!= (& m lit) 0))
+          (when (and (!= (& m lit) 0) (or (== op 13) (== op 14)))
             (body
               (set! left (^ left lit))
               (call kmerge s i t.a t.b)))))
@@ -539,7 +537,7 @@
             (body
               (let t (ref (at code i)))
               (let op t.op)
-              (when (kin op 22 23) (body (set! store 0)))
+              (when (or (== op 22) (== op 23)) (body (set! store 0)))
               (when (and (== op 21) (> i path)) (body (set! store i)))
               (when (and (== op 19) (!= store 0))
                 (body
@@ -549,7 +547,7 @@
                   (when (and (== w.a t.a) same)
                     (body
                       (set! changed (or (kmerge s end i w.aux) changed))))))
-              (when (kin op 3 12)
+              (when (and (>= op 3) (<= op 12))
                 (body
                   (for j 1 i
                     (body
@@ -572,7 +570,7 @@
 
   (fn kbv (params (code (slice Inst)) (i u64) (s (mut-slice u64))) bool
     (uses (read code) (write s))
-    (bounds (stack 296) (steps 500000))
+    (bounds (stack 280) (steps 500000))
     (spec
       (requires (< i 31) (< i (len code)) (>= (len s) 4096))
       (ensures (implies result (word_equality code i))))
@@ -610,7 +608,8 @@
                       (set! uniform false)
                       (let bit-value (& (>> (kvalue code j) col) 1))
                       (put s pos (* bit-value 0xffff))))
-                  (when (or (kin op 3 4) (kin op 10 12))
+                  (let math (or (== op 3) (== op 4)))
+                  (when (or math (and (>= op 10) (<= op 12)))
                     (body
                       (when (not (kpair t.a t.b j)) (body (return false)))
                       (let l (at s (+ 2048 t.a)))
@@ -618,7 +617,7 @@
                       (when (< (| l r) 0x10000)
                         (body
                           (var z u64 (^ l r))
-                          (when (<= op 4)
+                          (when math
                             (body
                               (let lhs (^ l (* mask (u64 (== op 4)))))
                               (let gen (| (& lhs r) (& (^ lhs r) carry)))
@@ -664,7 +663,7 @@
     (body
       (when (== rule 4)
         (body
-          (when (kcycle code end i s) (body (return (kflip i))))
+          (when (kcycle code end i) (body (return (kflip i))))
           (return 0)))
       (when (not (kref i end)) (body (return 0)))
       (let t (ref (at code i)))
