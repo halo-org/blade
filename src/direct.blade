@@ -8599,7 +8599,7 @@
         (body
           (set! (field acc waiting) true)
           (return unit)))
-      (when (== (field (at c.nodes target) flat) 0x40000000)
+      (when (!= (& (field (at c.nodes target) flat) 0x40000000) 0)
         (body
           (let cost (ref (at c.values target)))
           (call charge-cost c acc cost.lo cost.hi repeat)
@@ -8624,7 +8624,7 @@
       (set! (field acc depth) 1)
       (set! (field acc space) (budget-heap c budget))
       (set! (field acc work) (number c (- (next c budget) 1)))
-      (let inferred (== (field (at c.nodes d) flat) 0x40000000))
+      (let inferred (!= (& (field (at c.nodes d) flat) 0x40000000) 0))
       (when inferred
         (body
           (set! acc.space 0xffffffffffffffff)
@@ -11061,13 +11061,14 @@
       (return unit)))
 
   (meta release-profile
-    "Use register allocation and vector loop versions for raw Release inputs with loops or intrinsics. Without a hot loop, prefer compact frame operands to register setup and save costs. Keep trace and audited builds on the machine verifier's supported instruction subset. Programs with stack fuel own RBX and R12..14 and must also keep that ABI.")
+    "Use register allocation and vector loop versions for raw Release inputs with loops or intrinsics. Without a hot loop, prefer compact frame operands to register setup and save costs. Keep effect specializations, trace and audited builds on the machine verifier's supported instruction subset. Programs with stack fuel own RBX and R12..14 and must also keep that ABI.")
 
   (fn select-profile (params (c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 1440) (steps 18014398509481984))
 
     (body
+      (when c.effects (body (return unit)))
       (when
         (or (not (field c release)) (not (equal (argv (mode-index)) "--mode=release")))
         (body
@@ -12585,28 +12586,36 @@
   (meta effects
     "Resolve the abstract rows before specializing any body. Uses belongs to the defining module. A handle covers its first child only. The implementations see the outer environment, never their own group. ProofSpan is idle here: function slots index the worklist and call slots retain resolved declaration and operation identities.")
 
-  (struct Evidence (layout 40 8)
+  (struct Evidence (layout 96 8)
     (effect u64 0)
     (clause u64 8)
     (outer u64 16)
     (previous u64 24)
-    (first u64 32))
+    (first u64 32)
+    (bit u64 40)
+    (mask u64 48)
+    (name u64 56)
+    (record u64 64)
+    (holder u64 72)
+    (hidden u64 80)
+    (local bool 88))
 
-  (struct Concrete (layout 48 8)
+  (struct Concrete (layout 64 8)
     (original u64 0)
     (scope u64 8)
     (binding u64 16)
     (parent u64 24)
     (code u64 32)
-    (operation u64 40))
+    (operation u64 40)
+    (mask u64 48)
+    (forward u64 56))
 
-  (struct Elaboration (layout 64 8)
+  (struct Elaboration (layout 56 8)
     (jobs (mut-slice Concrete) 0)
     (links (mut-slice Evidence) 16)
     (count u64 32)
     (groups u64 40)
-    (current u64 48)
-    (declared u64 56))
+    (current u64 48))
 
   (fn fx-error (params (c (ref Driver)) (id u64) (related u64) (reason (slice u8))) unit
     (uses linux (read c reason))
@@ -12777,9 +12786,19 @@
 
       (return unit)))
 
+  (fn fx-same-type (params (c (ref Driver)) (a u64) (b u64)) bool
+    (uses (read c))
+    (bounds (stack 27984) (steps 1125899906842624))
+
+    (body
+      (return
+        (and
+          (== (resolve-type c a) (resolve-type c b))
+          (== (nominal-type c a) (nominal-type c b))))))
+
   (fn fx-signature (params (c (ref Driver)) (op u64) (method u64)) unit
     (uses linux (read c))
-    (bounds (stack 28016) (steps 2251799813685248))
+    (bounds (stack 28056) (steps 2251799813685248))
 
     (body
       (var a u64 (+ op 3))
@@ -12789,26 +12808,20 @@
       (while (and (< a ret) (< b actual))
         (decreases (- ret a))
         (body
-          (when
-            (or
-              (not (same c a b))
-              (!= (resolve-type c (+ a 1)) (resolve-type c (+ b 1))))
+          (when (or (not (same c a b)) (not (fx-same-type c (+ a 1) (+ b 1))))
             (body
               (call fx-error c b a "operation signature mismatch")))
           (set! a (next c a))
           (set! b (next c b))))
 
-      (when
-        (or
-          (or (!= a ret) (!= b actual))
-          (!= (resolve-type c ret) (resolve-type c actual)))
+      (when (or (or (!= a ret) (!= b actual)) (not (fx-same-type c ret actual)))
         (body
           (call fx-error c actual ret "operation signature mismatch")))
       (return unit)))
 
   (fn fx-handler (params (c (ref Driver)) (h u64)) unit
     (uses linux (read c))
-    (bounds (stack 28152) (steps 4503599627370496))
+    (bounds (stack 28192) (steps 4503599627370496))
 
     (body
       (let first (next c (+ h 1)))
@@ -12827,9 +12840,7 @@
               (set! q (next c q))))
 
           (var p u64 (+ w 2))
-          (when (== (kind c p) TokState)
-            (body
-              (call fx-error c p e "stateful handlers require an exclusive loan")))
+          (when (== (kind c p) TokState) (body (set! p (next c p))))
           (while (< p (next c w))
             (decreases (- (next c w) p))
             (body
@@ -12867,7 +12878,10 @@
           (while (< p (next c row))
             (decreases (- (next c row) p))
             (body
-              (when (and (== (kind c p) TokName) (same c p (+ e 1)))
+              (when
+                (and
+                  (and (== (kind c p) TokName) (same c p (+ e 1)))
+                  (== (fx-effect c p) e))
                 (body
                   (return unit)))
               (set! p (next c p))))))
@@ -12922,7 +12936,7 @@
 
   (fn fx-resolve (params (c (ref Driver)) (d u64) (id u64)) unit
     (uses linux (write c))
-    (bounds (stack 1240) (steps 4503599627370496))
+    (bounds (stack 1248) (steps 4503599627370496))
 
     (body
       (let target (find-decl c id))
@@ -12944,6 +12958,13 @@
                       (call fx-error c id target
                         "ambiguous operation and dotted declaration")))
                   (call fx-permit c d id e)
+                  (let call-id (- id (u64 (== (kind c id) TokName))))
+                  (when
+                    (!=
+                      (count-list c (+ id 1) (next c call-id))
+                      (count-list c (+ op 3) (next c (+ op 2))))
+                    (body
+                      (call fx-error c id op "operation argument count mismatch")))
                   (set! call-info.lo e)
                   (set! call-info.hi op)
                   (return unit)))))))
@@ -12959,13 +12980,14 @@
 
   (fn fx-append (params (c (ref Driver)) (i u64) (k u64)) u64
     (uses linux (write c))
-    (bounds (stack 648) (steps 4294967296))
+    (bounds (stack 680) (steps 4294967296))
 
     (body
       (let out c.count)
       (when (>= out (len c.nodes)) (body (call fx-room c i)))
       (set! c.count (+ out 1))
       (call copy-token c out i i c.count)
+      (put c.values out (ProofSpan 0 0 0 0))
       (set! (field (at c.nodes out) kind) k)
       (return out)))
 
@@ -12979,7 +13001,7 @@
 
   (fn fx-copy (params (c (ref Driver)) (start u64) (stop u64)) unit
     (uses linux (write c))
-    (bounds (stack 720) (steps 68719476736))
+    (bounds (stack 752) (steps 68719476736))
 
     (body
       (let delta (- c.count start))
@@ -12999,19 +13021,501 @@
       (binding u64)
       (op u64)) u64
     (uses linux (read c) (write plan))
-    (bounds (stack 696) (steps 68719476736))
+    (bounds (stack 712) (steps 68719476736))
 
     (body
       (let j plan.count)
       (when (>= j (len plan.jobs)) (body (call fx-room c original)))
-      (put plan.jobs j (Concrete original scope binding (+ plan.current 1) 0 op))
+      (put plan.jobs j (Concrete original scope binding (+ plan.current 1) 0 op 0 0))
       (set! plan.count (+ j 1))
       (return j)))
 
+  (meta loans
+    "A state binding is a lexical loan, not a captured value. Number simultaneous loans from the outermost to innermost scope. Each binding records the union of the loans needed by its methods, including calls to outer handlers. A function takes only the union for its declared row. Hidden names cannot be spelled in source.")
+
+  (fn fx-state (params (c (ref Driver)) (plan (ref Elaboration)) (link u64) (h u64))
+    unit
+    (uses linux (write c plan))
+    (bounds (stack 1112) (steps 281474976710656))
+
+    (body
+      (let item (ref (at plan.links link)))
+      (let name (+ item.clause 3))
+      (let job (ref (at plan.jobs plan.current)))
+      (let d job.original)
+      (var binding u64 0)
+      (var p u64 (+ d 3))
+      (let end (next c (+ d 2)))
+      (while (< p end)
+        (decreases (- end p))
+        (body
+          (when (same c name p) (body (set! binding p)))
+          (set! p (next c p))))
+
+      (var i u64 (last-child c d))
+      (while (< i h)
+        (decreases (- h i))
+        (body
+          (let k (kind c i))
+          (if (and (== k TokBody) (<= (next c i) h))
+            (body
+              (set! i (next c i)))
+            (body
+              (when
+                (and
+                  (and (or (== k 60) (== k 38)) (<= (next c i) h))
+                  (same c name (+ i 1)))
+                (body
+                  (when (or (!= binding 0) (!= k 60))
+                    (body
+                      (call fx-error c name i
+                        "handler state must be an unshadowed writable root")))
+                  (set! binding (+ i 1))))
+              (set! i (+ i 1))))))
+
+      (when (== binding 0) (body (call fx-error c name h "unknown handler state")))
+      (var ty u64 (+ binding 1))
+      (when (< binding end)
+        (body
+          (set! c.boundary 64)
+          (when (or (!= (kind c ty) 48) (!= (capability c d binding) 2))
+            (body
+              (call fx-error c name binding
+                "state requires a writable reference parameter")))
+          (set! c.boundary 0)
+          (set! ty (+ ty 1))))
+      (let record (find-decl c ty))
+      (when (or (!= (kind c ty) TokName) (!= (kind c record) TokStruct))
+        (body
+          (call fx-error c name binding "handler state must be a nominal struct")))
+      (for x (+ h 1) (next c (+ h 1))
+        (body
+          (when
+            (and
+              (== (kind c x) TokName)
+              (or (same c name x) (prefixed (word c x) (word c name))))
+            (body
+              (call fx-error c x name
+                "handler state is exclusively borrowed by the subject")))))
+
+      (var bit u64 1)
+      (var prior u64 item.previous)
+      (while (!= prior 0)
+        (decreases prior)
+        (body
+          (let other (ref (at plan.links prior)))
+          (when (!= other.bit 0)
+            (body
+              (when (and (== other.holder plan.current) (same c name other.name))
+                (body
+                  (call fx-error c name other.name "duplicate handler state loan")))
+              (set! bit (<< bit 1))))
+          (set! prior other.previous)))
+
+      (when (== bit 0) (body (call fx-room c name)))
+      (set! item.bit bit)
+      (set! item.mask bit)
+      (set! item.name name)
+      (set! item.record ty)
+      (set! item.local (> binding end))
+      (set! item.holder plan.current)
+      (set!
+        (field (at c.nodes job.code) flat)
+        (| 0x20000000 (field (at c.nodes job.code) flat)))
+      (return unit)))
+
+  (fn fx-mask (params (plan (ref Elaboration)) (scope u64) (effect u64)) u64
+    (uses (read plan))
+    (bounds (stack 48) (steps 1073741824))
+
+    (body
+      (var i u64 scope)
+      (while (!= i 0)
+        (decreases i)
+        (body
+          (let e (ref (at plan.links i)))
+          (when (== e.effect effect) (body (return e.mask)))
+          (set! i e.previous)))
+
+      (return 0)))
+
+  (fn fx-needed (params (c (ref Driver)) (plan (ref Elaboration)) (d u64) (scope u64))
+    u64
+    (uses linux (read c plan))
+    (bounds (stack 960) (steps 281474976710656))
+
+    (body
+      (let row (slot c d 59))
+      (when (== row 0) (body (return 0)))
+      (var mask u64 0)
+      (var i u64 (+ row 1))
+      (while (< i (next c row))
+        (decreases (- (next c row) i))
+        (body
+          (when (and (== (kind c i) TokName) (not (fx-reserved (word c i))))
+            (body
+              (set! mask (| mask (fx-mask plan scope (fx-effect c i))))))
+          (set! i (next c i))))
+
+      (return mask)))
+
+  (meta handler-scope
+    "Methods are module-level functions with exactly their operation parameters and optional state. Check enclosing lexical bindings here so accidental capture points to both source locations rather than an unknown name in a generated method.")
+
+  (fn fx-refers (params (c (ref Driver)) (x u64) (binding u64)) bool
+    (uses (read c))
+    (bounds (stack 176) (steps 1073741824))
+
+    (body
+      (return (or (same c x binding) (prefixed (word c x) (word c binding))))))
+
+  (fn fx-local (params (c (ref Driver)) (d u64) (limit u64) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 248) (steps 1099511627776))
+
+    (body
+      (var p u64 (+ d 3))
+      (let stop (next c (+ d 2)))
+      (while (< p stop)
+        (decreases (- stop p))
+        (body
+          (when (fx-refers c id p) (body (return p)))
+          (set! p (next c p))))
+
+      (var i u64 (last-child c d))
+      (while (< i limit)
+        (decreases (- limit i))
+        (body
+          (let k (kind c i))
+          (if (and (or (== k TokBody) (== k TokWith)) (<= (next c i) limit))
+            (body
+              (set! i (next c i)))
+            (body
+              (when
+                (or
+                  (and (or (== k 60) (== k 38)) (<= (next c i) limit))
+                  (and (== k TokFor) (< limit (next c i))))
+                (body
+                  (when (fx-refers c id (+ i 1)) (body (return (+ i 1))))))
+              (set! i (+ i 1))))))
+
+      (return 0)))
+
+  (fn fx-method (params (c (ref Driver)) (plan (ref Elaboration)) (idx u64)) unit
+    (uses linux (read c) (write plan))
+    (bounds (stack 1168) (steps 1125899906842624))
+
+    (body
+      (let job (ref (at plan.jobs idx)))
+      (let item (ref (at plan.links job.binding)))
+      (let d job.original)
+      (let name item.name)
+      (set! job.mask item.bit)
+      (when (!= name 0)
+        (body
+          (let ret (next c (+ d 2)))
+          (when (== (primitive (word c ret)) 0)
+            (body
+              (call fx-error c ret name
+                "handler state cannot escape through the result")))
+          (var p u64 (+ d 3))
+          (while (< p ret)
+            (decreases (- ret p))
+            (body
+              (when (same c p name)
+                (body
+                  (call fx-error c p name "operation parameter shadows handler state")))
+              (set! p (next c p))))))
+      (for i (last-child c d) (next c d)
+        (body
+          (let k (kind c i))
+          (when (and (== k TokName) (or (== name 0) (not (fx-refers c i name))))
+            (body
+              (let outer (field (at plan.jobs (- job.parent 1)) original))
+              (let captured (fx-local c outer item.clause i))
+              (when (and (!= captured 0) (== (fx-local c d i i) 0))
+                (body
+                  (call fx-error c i captured
+                    "implicit lexical capture in handler method")))))
+          (when (!= name 0)
+            (body
+              (when
+                (and (or (== k 60) (or (== k 38) (== k TokFor))) (same c (+ i 1) name))
+                (body
+                  (call fx-error c (+ i 1) name "local shadows handler state")))
+              (when (or (== k 51) (or (== k 47) (== k 38)))
+                (body
+                  (let value (last-child c i))
+                  (for x value (next c i)
+                    (body
+                      (when (and (== (kind c x) TokName) (same c x name))
+                        (body
+                          (call fx-error c x name
+                            "cannot store a handler state loan")))))))))
+          (when (or (== k TokHead) (== k 23))
+            (body
+              (let id (+ i (u64 (== k 23))))
+              (let info (ref (at c.values id)))
+              (when (!= info.lo 0)
+                (body
+                  (if (!= info.hi 0)
+                    (body
+                      (set! job.mask (| job.mask (fx-mask plan job.scope info.lo))))
+                    (body
+                      (set! job.mask
+                        (| job.mask (fx-needed c plan info.lo job.scope)))))))))))
+
+      (set! item.mask (| item.mask job.mask))
+      (return unit)))
+
+  (fn fx-spelling (params (c (ref Driver)) (id u64) (name (slice u8)) (index u64)) unit
+    (uses linux (read name) (write c))
+    (bounds (stack 1376) (steps 562949953421312))
+
+    (body
+      (var out Buffer (Buffer c.source c.size false))
+      (call text (ref out) name)
+      (when (!= index 0) (body (call show-count (ref out) "" index)))
+      (when out.error (body (call fx-room c id)))
+      (let n (ref (at c.nodes id)))
+      (set! n.start c.size)
+      (set! n.size (- out.used c.size))
+      (set! c.size out.used)
+      (put c.symbol id (intern c id n.start n.size))
+      (return unit)))
+
+  (meta state-arguments
+    "Emit the same canonical state order in params, write roots and actuals. Mode 0 is a formal, 1 a write capability and 2 an actual. A local struct needs ref once at the loan site; a formal or a forwarded reference is already an address.")
+
+  (fn fx-states (params (c (ref Driver)) (plan (ref Elaboration)) (idx u64) (mode u64))
+    unit
+    (uses linux (write c plan))
+    (bounds (stack 1504) (steps 4503599627370496))
+
+    (body
+      (let job (ref (at plan.jobs idx)))
+      (when (== job.mask 0) (body (return unit)))
+      (var cursor u64 job.scope)
+      (when (!= job.binding 0) (body (set! cursor job.binding)))
+      (while (!= cursor 0)
+        (decreases cursor)
+        (body
+          (let item (ref (at plan.links cursor)))
+          (when (!= (& item.bit job.mask) 0)
+            (body
+              (let actual (== mode 2))
+              (let local (and actual (== item.holder plan.current)))
+              (let before c.count)
+              (when (and local item.local) (body (call fx-append c item.name 48)))
+              (let direct (or local (and (not actual) (== cursor job.binding))))
+              (var tag u64 TokName)
+              (when (== mode 0) (body (set! tag TokHead)))
+              (let name (fx-append c item.name tag))
+              (when (not direct)
+                (body
+                  (if (== item.hidden 0)
+                    (body
+                      (call fx-spelling c name "$loan" cursor)
+                      (set! item.hidden name))
+                    (body
+                      (call copy-token c name name item.hidden c.count)
+                      (set! (field (at c.nodes name) kind) tag)))))
+              (when (== mode 0)
+                (body
+                  (let typ (fx-append c item.name 48))
+                  (call fx-append c item.record TokName)
+                  (call fx-close c typ)))
+              (call fx-close c before)))
+          (if (== cursor job.binding)
+            (body
+              (set! cursor job.scope))
+            (body
+              (set! cursor item.previous)))))
+
+      (return unit)))
+
+  (meta forwarding
+    "Eliminate only a single return of a resolved target applied to a literal prefix and each formal once, in order. Keep the defining scope, not a fresh lookup by spelling in the caller. The original method still participates in capability, CT and purity checks. A direct Linux operation has a fixed descriptor argument and byte slice direction.")
+
+  (fn fx-forward (params (c (ref Driver)) (job (ref Concrete))) u64
+    (uses linux (read c job))
+    (bounds (stack 28168) (steps 2251799813685248))
+
+    (body
+      (when (or c.trace (!= job.mask 0)) (body (return 0)))
+      (let d job.original)
+      (let stmt (+ (last-child c d) 1))
+      (when
+        (or
+          (>= stmt (next c d))
+          (or (!= (kind c stmt) 50) (!= (next c stmt) (next c d))))
+        (body
+          (return 0)))
+      (let id (+ stmt 1))
+      (when (!= (kind c id) TokHead) (body (return 0)))
+      (let target (find-decl c id))
+      (let ret (next c (+ d 2)))
+      (var arg u64 (+ id 1))
+      (var p u64 (+ d 3))
+      (if (== target 0)
+        (body
+          (let name (word c id))
+          (let read-in (equal name "read"))
+          (when (not (or read-in (equal name "write"))) (body (return 0)))
+          (when (or (!= (next c id) (+ id 3)) (or (>= p ret) (!= (next c p) ret)))
+            (body
+              (return 0)))
+          (when (or (!= (kind c arg) TokInteger) (!= (resolve-type c ret) 9))
+            (body
+              (return 0)))
+          (let ty (resolve-type c (+ p 1)))
+          (when
+            (or
+              (!= ty (+ 0x200002 (* 0x100000 (u64 read-in))))
+              (!= (fx-access c job.operation (+ job.operation 3)) (+ 1 (u64 read-in))))
+            (body
+              (return 0)))
+          (set! arg (+ arg 1)))
+        (body
+          (when (or (!= (kind c target) TokFn) (!= (field (at c.values target) hi) 0))
+            (body
+              (return 0)))
+          (let end (next c (+ target 2)))
+          (when (not (fx-same-type c ret end)) (body (return 0)))
+          (var q u64 (+ target 3))
+          (while (and (< arg (next c id)) (== (kind c arg) TokInteger))
+            (decreases (- (next c id) arg))
+            (body
+              (when (or (>= q end) (== (primitive (word c (+ q 1))) 0))
+                (body
+                  (return 0)))
+              (set! q (next c q))
+              (set! arg (+ arg 1))))
+
+          (var x u64 p)
+          (while (< x ret)
+            (decreases (- ret x))
+            (body
+              (when (or (>= q end) (not (fx-same-type c (+ x 1) (+ q 1))))
+                (body
+                  (return 0)))
+              (set! x (next c x))
+              (set! q (next c q))))
+
+          (when (!= q end) (body (return 0)))))
+      (while (< p ret)
+        (decreases (- ret p))
+        (body
+          (when
+            (or
+              (>= arg (next c id))
+              (or (!= (kind c arg) TokName) (not (same c p arg))))
+            (body
+              (return 0)))
+          (set! p (next c p))
+          (set! arg (+ arg 1))))
+
+      (when (!= arg (next c id)) (body (return 0)))
+      (return id)))
+
+  (fn fx-retarget
+    (params (c (ref Driver)) (plan (ref Elaboration)) (target u64) (id u64)) unit
+    (uses linux (write c plan))
+    (bounds (stack 1616) (steps 9007199254740992))
+
+    (body
+      (let to (field (at plan.jobs target) forward))
+      (when (== to 0)
+        (body
+          (call fx-states c plan target 2)
+          (set! (field (at c.nodes id) flat) (| 0x40000000 target))
+          (return unit)))
+      (let original-kind (kind c id))
+      (call copy-token c id id to (next c id))
+      (set! (field (at c.nodes id) kind) original-kind)
+      (let callee (find-decl c to))
+      (when (!= callee 0)
+        (body
+          (set!
+            (field (at c.nodes id) flat)
+            (| 0x40000000 (- (field (at c.values callee) lo) 1)))))
+      (var a u64 (+ to 1))
+      (while (and (< a (next c to)) (== (kind c a) TokInteger))
+        (decreases (- (next c to) a))
+        (body
+          (call fx-append c a TokInteger)
+          (set! a (+ a 1))))
+
+      (put c.values id (ProofSpan 0 0 c.count (+ target 1)))
+      (return unit)))
+
+  (meta entry-alias
+    "After proof and resource checks, a trivial, uninstrumented entry tail can share its sole private target. Neither function takes parameters and neither changes the u64 result. Use the tighter of the two native stack caps and preserve ordinary calls for all other cases.")
+
+  (fn fx-entry (params (c (ref Driver)) (root u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1440) (steps 2251799813685248))
+
+    (body
+      (when (or c.trace (!= (machine-policy c root) 0)) (body (return root)))
+      (let b (last-child c root))
+      (when
+        (or
+          (!= (next c b) (+ b 3))
+          (or (!= (kind c (+ b 1)) 50) (!= (kind c (+ b 2)) TokHead)))
+        (body
+          (return root)))
+      (let target (find-decl c (+ b 2)))
+      (when (or (== target 0) (!= (kind c target) TokFn)) (body (return root)))
+      (when
+        (or
+          (!= (next c (+ target 2)) (+ target 3))
+          (!= (primitive (word c (+ target 3))) 5))
+        (body
+          (return root)))
+      (when
+        (or
+          (!= (machine-policy c target) 0)
+          (contains c (+ (owner c target) 2) (+ target 1)))
+        (body
+          (return root)))
+      (when (or (!= (slot c root TokSpec) 0) (!= (slot c target TokSpec) 0))
+        (body
+          (return root)))
+      (when (or (!= (slot c root TokProof) 0) (!= (slot c target TokProof) 0))
+        (body
+          (return root)))
+      (var entry-slot u64 0)
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when (== (kind c d) TokFn)
+            (body
+              (if (== d root)
+                (body
+                  (set! entry-slot j))
+                (body
+                  (for i (last-child c d) (next c d)
+                    (body
+                      (let k (kind c i))
+                      (when (or (== k TokHead) (== k 23))
+                        (body
+                          (let call-id (find-decl c (+ i (u64 (== k 23)))))
+                          (when (or (== call-id root) (== call-id target))
+                            (body
+                              (return root)))))))))))))
+
+      (let a (+ (slot c root TokBounds) 2))
+      (let t (+ (slot c target TokBounds) 2))
+      (when (< (number c a) (number c t)) (body (call copy-token c t t a (+ t 1))))
+      (put c.decl entry-slot 0)
+      (set! c.entry target)
+      (return target)))
+
   (fn fx-group (params (c (ref Driver)) (plan (ref Elaboration)) (h u64) (outer u64))
     u64
-    (uses linux (read c) (write plan))
-    (bounds (stack 992) (steps 281474976710656))
+    (uses linux (write c plan))
+    (bounds (stack 28384) (steps 18014398509481984))
 
     (body
       (var scope u64 outer)
@@ -13023,14 +13527,21 @@
           (let link plan.groups)
           (when (>= link (len plan.links)) (body (call fx-room c w)))
           (set! plan.groups (+ link 1))
-          (put plan.links link (Evidence e w outer scope plan.count))
+          (put plan.links link (Evidence e w outer scope plan.count 0 0 0 0 0 0 false))
           (set! scope link)
           (var method u64 (+ w 2))
+          (when (== (kind c method) TokState)
+            (body
+              (call fx-state c plan link h)
+              (set! method (next c method))))
           (while (< method (next c w))
             (decreases (- (next c w) method))
             (body
               (let op (fx-op c e (word c (+ method 1))))
-              (call fx-push c plan method outer link op)
+              (let idx (fx-push c plan method outer link op))
+              (call fx-method c plan idx)
+              (let job (ref (at plan.jobs idx)))
+              (set! job.forward (fx-forward c job))
               (set! method (next c method))))
 
           (set! w (next c w))))
@@ -13040,7 +13551,7 @@
   (fn fx-destination
     (params (c (ref Driver)) (plan (ref Elaboration)) (id u64) (scope u64)) u64
     (uses linux (read c) (write plan))
-    (bounds (stack 880) (steps 1099511627776))
+    (bounds (stack 1144) (steps 2251799813685248))
 
     (body
       (let call-info (ref (at c.values id)))
@@ -13073,6 +13584,7 @@
       (when (== initial.scope 0)
         (body
           (set! initial.scope scope)
+          (set! initial.mask (fx-needed c plan target scope))
           (set! initial.parent (+ plan.current 1))
           (return original)))
       (for j 0 plan.count
@@ -13091,12 +13603,14 @@
                   (call fx-error c id target "effect specialization cycle")))
               (set! parent job.parent)))))
 
-      (return (fx-push c plan target scope 0 0))))
+      (let fresh (fx-push c plan target scope 0 0))
+      (set! (field (at plan.jobs fresh) mask) (fx-needed c plan target scope))
+      (return fresh)))
 
   (fn fx-header (params (c (ref Driver)) (plan (ref Elaboration)) (job (ref Concrete)))
     u64
-    (uses linux (read plan job) (write c))
-    (bounds (stack 1432) (steps 281474976710656))
+    (uses linux (read job) (write c plan))
+    (bounds (stack 1680) (steps 18014398509481984))
 
     (body
       (let d job.original)
@@ -13104,23 +13618,38 @@
       (let method (!= job.operation 0))
       (let ret (next c (+ d 2)))
       (let last (last-child c d))
-      (call fx-copy c (+ d 1) (next c ret))
+      (call fx-append c (+ d 1) TokName)
+      (let formals (fx-append c (+ d 2) 45))
+      (call fx-states c plan plan.current 0)
+      (call fx-copy c (+ d 3) ret)
+      (call fx-close c formals)
+      (call fx-copy c ret (next c ret))
+      (when (!= job.mask 0) (body (set! (field (at c.nodes code) flat) 0x20000000)))
       (var row u64 (slot c d 59))
       (var owner-id u64 d)
       (when method
         (body
-          (set! (field (at c.nodes code) flat) 0x40000000)
+          (set! (field (at c.nodes code) flat) (+ 0x40000000 (u64 (!= job.forward 0))))
           (set! row (slot c job.operation 59))
           (set! owner-id (field (at plan.jobs (- job.parent 1)) code))))
       (let meta-id (slot c owner-id 39))
       (when (and (!= meta-id 0) (or (not method) (== (machine-policy c owner-id) 8)))
         (body
           (call fx-copy c meta-id (next c meta-id))))
-      (when (!= row 0)
+      (when (or (!= row 0) (!= job.mask 0))
         (body
-          (let uses-id (fx-append c row 59))
+          (var source-id u64 row)
+          (when (== row 0) (body (set! source-id d)))
+          (let uses-id (fx-append c source-id 59))
+          (when (== row 0) (body (call fx-spelling c uses-id "uses" 0)))
+          (when (!= job.mask 0)
+            (body
+              (let writes (fx-append c d TokHead))
+              (call fx-spelling c writes "write" 0)
+              (call fx-states c plan plan.current 1)
+              (call fx-close c writes)))
           (var i u64 (+ row 1))
-          (while (< i (next c row))
+          (while (and (!= row 0) (< i (next c row)))
             (decreases (- (next c row) i))
             (body
               (when (or (!= (kind c i) TokName) (fx-reserved (word c i)))
@@ -13139,12 +13668,17 @@
 
   (fn fx-lower (params (c (ref Driver)) (plan (ref Elaboration))) unit
     (uses linux (write c plan))
-    (bounds (stack 3624) (steps 1125899906842624))
+    (bounds (stack 30592) (steps 72057594037927936))
 
     (body
       (let job (ref (at plan.jobs plan.current)))
       (let d job.original)
       (let code (fx-header c plan job))
+      (when (and (== job.operation 0) (!= job.scope 0))
+        (body
+          (set!
+            (field (at c.nodes code) flat)
+            (| (field (at c.nodes code) flat) 0x10000000))))
       (set! job.code code)
       (var pending (array u64 256))
       (var depth u64 0)
@@ -13188,7 +13722,10 @@
                   (when (!= (field (at c.values i) lo) 0)
                     (body
                       (let target (fx-destination c plan i scope))
-                      (set! (field (at c.nodes id) flat) (| 0x40000000 target))))))
+                      (call fx-retarget c plan target id)
+                      (when (and (== k TokHead) (== (next c i) (+ i 1)))
+                        (body
+                          (call fx-close c start)))))))
               (set! i (+ i 1))))))
 
       (for j 0 depth
@@ -13216,14 +13753,24 @@
 
   (fn fx-source (params (c (ref Driver)) (plan (ref Elaboration)) (j u64)) unit
     (uses linux (write c plan))
-    (bounds (stack 28296) (steps 18014398509481984))
+    (bounds (stack 28352) (steps 18014398509481984))
 
     (body
       (let d (at c.decl j))
-      (put plan.jobs j (Concrete d 0 0 0 0 0))
+      (put plan.jobs j (Concrete d 0 0 0 0 0 0 0))
       (when (== (kind c d) TokEffect) (body (call fx-interface c d)))
       (when (!= (kind c d) TokFn) (body (return unit)))
       (let open (fx-row c d 0 0))
+      (when open
+        (body
+          (let result-id (next c (+ d 2)))
+          (call resolve-type c result-id)
+          (var param u64 (+ d 3))
+          (while (< param result-id)
+            (decreases (- result-id param))
+            (body
+              (call resolve-type c (+ param 1))
+              (set! param (next c param))))))
       (when (and open (contains c (+ (owner c d) 2) (+ d 1)))
         (body
           (when (fx-pure c d)
@@ -13247,10 +13794,7 @@
           (when (or (== k TokHead) (== k 23))
             (body
               (let id (+ i (u64 (== k 23))))
-              (call fx-resolve c d id)
-              (when (and (== (find-decl c id) 0) (ambient (word c id)))
-                (body
-                  (set! info.ty 1)))))
+              (call fx-resolve c d id)))
           (if (== k TokOp)
             (body
               (set! i (last-child c i)))
@@ -13264,10 +13808,22 @@
 
   (fn fx-borrows (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 1520) (steps 2251799813685248))
+    (bounds (stack 1576) (steps 2251799813685248))
 
     (body
-      (let method (== (field (at c.nodes d) flat) 0x40000000))
+      (let method (== (field (at c.values d) hi) 2))
+      (when method
+        (body
+          (var p u64 (+ d 3))
+          (let end (next c (+ d 2)))
+          (while (< p end)
+            (decreases (- end p))
+            (body
+              (when (and (== (primitive (word c (+ p 1))) 0) (== (capability c d p) 0))
+                (body
+                  (call fx-error c p d
+                    "handler helper needs explicit aggregate access")))
+              (set! p (next c p))))))
       (for i (last-child c d) (next c d)
         (body
           (let k (kind c i))
@@ -13277,13 +13833,22 @@
           (when (or (== k TokHead) (== k 23))
             (body
               (let id (+ i (u64 (== k 23))))
+              (let via (ref (at c.values id)))
+              (when (!= via.root 0)
+                (body
+                  (call call-access c d (at c.decl (- via.root 1)) via.ty (next c i))))
               (let target (find-decl c id))
+              (when (and method (and (== target 0) (equal (word c id) "read")))
+                (body
+                  (when (< (+ id 1) (next c i))
+                    (body
+                      (call borrow-root c d (last-child c i) true)))))
               (when
                 (and
                   (!= target 0)
                   (and
                     (== (kind c target) TokFn)
-                    (or method (== (field (at c.nodes target) flat) 0x40000000))))
+                    (or method (>= (field (at c.nodes target) flat) 0x20000000))))
                 (body
                   (call call-access c d target (+ id 1) (next c i))))))))
 
@@ -13338,7 +13903,7 @@
                               (when
                                 (or
                                   (!= d target)
-                                  (== (field (at c.nodes d) flat) 0x40000000))
+                                  (!= (& (field (at c.nodes d) flat) 0x50000000) 0))
                                 (body
                                   (call fx-error c id target
                                     "effect specialization cycle"))))
@@ -13351,15 +13916,35 @@
       (call fx-room c root)
       (return unit)))
 
+  (fn fx-host (params (c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 152) (steps 1099511627776))
+
+    (body
+      (let row (slot c d 59))
+      (when (!= row 0)
+        (body
+          (var cap u64 (+ row 1))
+          (while (< cap (next c row))
+            (decreases (- (next c row) cap))
+            (body
+              (when (and (== (kind c cap) TokName) (equal (word c cap) "linux"))
+                (body
+                  (return true)))
+              (set! cap (next c cap))))))
+      (return false)))
+
   (fn fx-graph (params (c (ref Driver)) (plan (ref Elaboration))) unit
     (uses linux (write c) (read plan))
-    (bounds (stack 1728) (steps 18014398509481984))
+    (bounds (stack 1880) (steps 36028797018963968))
 
     (body
       (for j 0 plan.count
         (body
           (let d (field (at plan.jobs j) code))
-          (when (!= d 0) (body (put c.values d (ProofSpan 0 0 0 0))))))
+          (when (!= d 0)
+            (body
+              (put c.values d (ProofSpan 0 0 (u64 (fx-host c d)) 0))))))
 
       (for j 0 plan.count
         (body
@@ -13377,44 +13962,77 @@
                       (set! owner-id (- (field (at plan.jobs owner-id) parent) 1))))
 
                   (let host (field (at plan.jobs owner-id) original))
-                  (let row (slot c host 59))
-                  (var allowed bool false)
-                  (when (!= row 0)
-                    (body
-                      (for i (+ row 1) (next c row)
-                        (body
-                          (when (and (== (kind c i) TokName) (equal (word c i) "linux"))
-                            (body
-                              (set! allowed true)))))))
+                  (let allowed (fx-host c host))
                   (when (or (== (machine-policy c d) 8) (not allowed))
                     (body
                       (call fx-error c job.original host
                         "handler requires explicit linux capability on its defining function")))))))))
 
-      (set! c.boundary 64)
+      (for j 0 plan.count
+        (body
+          (let job (ref (at plan.jobs j)))
+          (when (!= job.operation 0)
+            (body
+              (set! (field (at c.values job.code) hi) 2)))))
+
+      (for pass 0 (+ plan.count 1)
+        (body
+          (var changed bool false)
+          (for j 0 plan.count
+            (body
+              (let d (field (at plan.jobs j) code))
+              (when (and (!= d 0) (== (field (at c.values d) hi) 2))
+                (body
+                  (for i (last-child c d) (next c d)
+                    (body
+                      (let k (kind c i))
+                      (when (or (== k TokHead) (== k 23))
+                        (body
+                          (let t (find-decl c (+ i (u64 (== k 23)))))
+                          (when
+                            (and
+                              (== (kind c t) TokFn)
+                              (== (field (at c.values t) hi) 1))
+                            (body
+                              (set! (field (at c.values t) hi) 2)
+                              (set! changed true)))))))))))
+
+          (when (not changed)
+            (body
+              (set! c.boundary 64)
+              (call fx-access-graph c plan)
+              (set! c.boundary 0)
+              (return unit)))))
+
+      (call fx-room c 1)
+      (return unit)))
+
+  (fn fx-access-graph (params (c (ref Driver)) (plan (ref Elaboration))) unit
+    (uses linux (write c) (read plan))
+    (bounds (stack 1632) (steps 4503599627370496))
+
+    (body
       (for j 0 plan.count
         (body
           (let d (field (at plan.jobs j) code))
           (when (!= d 0) (body (call fx-borrows c d)))))
 
-      (set! c.boundary 0)
       (return unit)))
 
   (fn specialize-effects
     (params (c (ref Driver)) (scratch (mut-slice u8)) (checking bool)) bool
     (uses linux (write c scratch))
-    (bounds (stack 28624) (steps 144115188075855872))
+    (bounds (stack 30904) (steps 144115188075855872))
 
     (body
       (call bind-globals c)
       (when (not (interfaces c)) (body (return false)))
       (var state Elaboration)
       (let plan (ref state))
-      (set! plan.jobs (view-as Concrete (window scratch 0 196608)))
+      (set! plan.jobs (view-as Concrete (window scratch 0 262144)))
       (set! plan.links (view-as Evidence (window scratch 262144 1048576)))
       (set! plan.count c.globals)
       (set! plan.groups 1)
-      (set! plan.declared c.globals)
       (for i 0 c.count
         (body
           (put c.values i (ProofSpan 0 0 0 0))))
@@ -13473,12 +14091,12 @@
 
   (fn assemble (params (c (ref Driver)) (checked (mut-slice u64))) bool
     (uses linux (write c checked))
-    (bounds (stack 385440) (steps 1224979098644774912))
+    (bounds (stack 385464) (steps 1224979098644774912))
 
     (body
       (let o (field c out))
       (let checking (!= (len checked) 0))
-      (let root (field c entry))
+      (var root u64 (field c entry))
       (when (and (not checking) (== root 0))
         (body
           (call diag-header 4 "missing entry point function 'main'")
@@ -13538,6 +14156,16 @@
               (when (not (check-layout c d)) (body (call die c d 42)))))))
 
       (when (or c.invariants c.strict) (body (call inv-pass c)))
+      (when (and c.effects (not checking))
+        (body
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (== (field (at c.nodes d) flat) 0x40000001)
+                (body
+                  (put c.decl j 0)))))
+
+          (set! root (fx-entry c root))))
       (for j 0 (field c globals)
         (invariant (<= j (field c globals)))
         (body
@@ -13828,7 +14456,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 385800) (steps 2127106399539337728))
+    (bounds (stack 385824) (steps 2127106399539337728))
 
     (body
       (let o c.out)
@@ -13923,7 +14551,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 389632) (heap 63770624) (steps 17741649435290825404))
+    (bounds (stack 389656) (heap 63770624) (steps 17741649435290825404))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -14852,7 +15480,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 386304) (steps 2305843009213693952))
+    (bounds (stack 386328) (steps 2305843009213693952))
 
     (body
       (let o (field c out))

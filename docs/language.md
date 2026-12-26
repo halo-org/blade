@@ -109,6 +109,62 @@ Function clauses follow a fixed order. For example, this
 6. Optional `proof` steps precede the `body`. A proof hint such as
    `(by cases)` does not establish a contract by itself.
 
+## Effects and handlers
+
+An effect names an interface, not an implementation. Export and import
+it as a whole. For example, [Services](../test/blade/effects_services.blade)
+exports the following interface:
+
+```blade
+(effect Clock
+  (op tick (params) u32))
+```
+
+Invoke an operation with `(Clock.tick)` or use `(call Log.record x)` to
+discard the result. A function must declare all unhandled effects in
+`uses`, including those required by functions it calls and those in dead
+branches. For example, [App](../test/blade/effects_app.blade) declares
+`(uses Console Clock Log)`. An operation can declare `read` and `write`
+access to its parameters. Each aggregate parameter needs exactly one
+such declaration.
+
+`handle` supplies implementations for one expression and its transitive
+calls. It yields the value of that expression. For example, this handler
+makes a call to `Clock.tick` return 5:
+
+```blade
+(handle (Clock.tick)
+  (with Clock
+    (op tick (params) u32
+      (body
+        (return 5)))))
+```
+
+Provide each operation once. Match its parameter names, order, types and
+result. A method inherits the operation's access declarations. Its `return`
+resumes the caller with the result. The nearest handler wins. Methods
+see only handlers outside the entire `handle` group. An inner method can
+therefore forward to an outer implementation of the same effect. See
+[Wire](../test/blade/effects_wire.blade) for two ways to run `App.app`.
+
+Use `(with Lamp (state s) ...)` to give the methods exclusive access to
+an existing struct variable or writable `(ref State)` parameter. The
+[Counter example](../test/blade/effects_loanentry.blade) updates a field
+through this reference. The subject cannot access `s` directly or pass
+an alias as an argument. Methods cannot capture other locals, rebind `s`
+or keep the reference. Stateful methods must return a primitive value or
+`unit`. The caller can use the updated state after the expression returns.
+
+There is no default handler. An executable must close every effect.
+An interface grants no ambient capability. A handler that uses Linux
+needs `linux` in the enclosing function's `uses`. A pure module may
+export interfaces but not functions with unhandled effects. Its private
+helpers may require effects if all bindings satisfy the
+[purity checks](architecture.md#sans-io).
+
+Effects require the native Direct compiler. Operation `spec` clauses
+and `escape` statements parse but are not supported (E004).
+
 ## Values and control flow
 
 | Form | Meaning |
