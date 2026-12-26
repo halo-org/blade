@@ -8,13 +8,17 @@ if [ "$#" -eq 0 ] && { [ ! -x "$bin/blade_rel" ] || [ ! -x "$bin/blade0" ] || [ 
     ./bootstrap.sh "$bin"
 fi
 umask 077
-d=$(mktemp -d "$bin/wasm-check.XXXXXXXX")
-trap 'rm -rf "$d"' 0
+# Defer interruption until the temporary directory has an exit trap.
+interrupted=0
+trap 'interrupted=1' HUP INT TERM
+d=$(trap '' HUP INT TERM; mktemp -d "$bin/wasm-check.XXXXXXXX") || exit $?
+trap 'trap "" HUP INT TERM; rm -rf "$d" || exit 1' 0
 trap 'exit 1' HUP INT TERM
+[ "$interrupted" -eq 0 ] || exit 1
 src=test/wasm32_native
 v=$src/validate_wasm.blade
-"$bin/blade_rel" fmt "$v" >"$d/formatted"
-cmp "$d/formatted" "$v"
+"$bin/blade_rel" fmt "$v" >"$d/formatted" || exit $?
+cmp "$d/formatted" "$v" || exit $?
 "$bin/blade_rel" --mode=release "$v" -o "$d/check"
 checks=0
 controls=0
@@ -28,7 +32,7 @@ for path in "$src"/canonical/*.blade "$src"/*.blade; do
     accept "$d/reference"
     for tier in blade1 blade_rel; do
         "$bin/$tier" build --target=wasm32 "$path" -o "$d/rebuilt"
-        cmp "$d/reference" "$d/rebuilt"
+        cmp "$d/reference" "$d/rebuilt" || exit $?
         checks=$((checks + 1))
     done
 done
@@ -47,7 +51,7 @@ accept "$d/good"
 reject() {
     name=$1
     shift
-    printf '%b' "$@" >"$d/bad"
+    printf '%b' "$@" >"$d/bad" || exit $?
     rc=0
     "$d/check" "$d/bad" || rc=$?
     if [ "$rc" -ne 1 ]; then
