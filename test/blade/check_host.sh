@@ -151,23 +151,67 @@ while IFS= read -r line; do
     printf '%s\n' "$line" >>"$d/wrong"
 done <src/std/entry/host_linux.blade
 
+# Change a single cost within the same link row. Dev checks stack at
+# verification; audited Release must reject before publication.
+limit() {
+    cost=$1 fn=$2 source=$3; shift 3
+    lower_bound "$fn" "$cost" <"$source" >"$d/short"
+    for arg do
+        shift
+        if [ "$arg" = "$source" ]; then arg=$d/short; fi
+        set -- "$@" "$arg"
+    done
+    if [ "$cost" = steps ]; then
+        status 53 "$cc" "$mode" --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
+        grep -Fxq "steps budget: $fn" "$d/error" || exit $?
+    else
+        if [ "$mode" = build ]; then
+            status 8 "$cc" build --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
+        else
+            rm -f "$d/small-dev"
+            "$cc" "$mode" --nonfunc "$@" -o "$d/small-dev"
+            verify_both 8 "$d/small-dev" 2>"$d/error"
+        fi
+        grep -Fq 'declared stack bound exceeded' "$d/error" || exit $?
+    fi
+    [ ! -e "$d/rejected" ] || fail 'published underpriced handler'
+    controls=$((controls+1))
+}
+
 replay() {
+    # The same two providers attain the entry ceilings for both bindings.
+    case $name in hexdump) peak=steps ;; adler32) peak=stack ;; *) peak= ;; esac
+    if [ -n "$peak" ]; then
+        limit "$peak" main src/std/entry/host_linux.blade "$@" \
+            src/std/host.blade src/std/entry/host_linux.blade
+    fi
+    set -- "$@" src/std/host.blade src/std/host_data.blade src/std/host_mem.blade \
+        src/std/entry/host_mem.blade "$d/trial.blade"
     "$cc" audit "$@" >"$d/pure"
     grep -Eq '^pure Replay .*App[.]app( |$)' "$d/pure" || exit $?
     case $name in adler32|utf8) grep -Eq '^pure Replay .*Filter[.]run( |$)' "$d/pure" || exit $? ;; esac
     checks=$((checks+1))
     compile "$@"
     "$d/image"
-    # This step cap pays for real memory transfers on the stateful path.
-    if [ "$name" = hexdump ]; then
-        lower_bound app steps <"$1" >"$d/short"
-        shift
-        status 53 "$cc" "$mode" --nonfunc "$d/short" "$@" -o "$d/rejected" 2>"$d/error"
-        grep -Fq 'steps budget: app' "$d/error" || exit $?
-        [ ! -e "$d/rejected" ] || fail 'published underpriced replay'
-        controls=$((controls+1))
-    fi
     replays=$((replays+4))
+    if [ -n "$peak" ]; then
+        limit "$peak" replay src/std/entry/host_mem.blade "$@"
+    fi
+    # Memory transfers set the shared Stream and App bounds. The portable
+    # host reaches both maxima with utf8, but only the stack peak with adler32.
+    case $name in
+        hexdump)
+            limit steps print-count src/std/entry/stream.blade "$@"
+            limit stack print-count src/std/entry/stream.blade "$@" ;;
+        adler32) return 0 ;;
+    esac
+    app=$1
+    if [ "$name" = utf8 ]; then app=$2; fi
+    while IFS= read -r line; do
+        case $line in '  (fn '*) fn=${line#*fn }; fn=${fn%% *} ;; *) continue ;; esac
+        limit steps "$fn" "$app" "$@"
+        limit stack "$fn" "$app" "$@"
+    done <"$app"
 }
 
 for mode in --mode=dev build; do
@@ -188,23 +232,9 @@ for mode in --mode=dev build; do
             "$d/image"
         fi
     done
-    # The portable entry has the largest native stack peak. Removing one
-    # byte must fail in both verifiers or at audited publication.
-    lower_bound main stack <src/std/entry/host_linux.blade >"$d/small"
-    set -- examples/portable/adler32.blade examples/portable/host.blade src/std/host.blade "$d/small"
-    if [ "$mode" = build ]; then
-        status 8 "$cc" build --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
-        [ ! -e "$d/rejected" ] || fail 'published over-budget handler'
-    else
-        "$cc" "$mode" --nonfunc "$@" -o "$d/small-dev"
-        verify_both 8 "$d/small-dev" 2>"$d/error"
-    fi
-    grep -Fq 'declared stack bound exceeded' "$d/error" || exit $?
-    controls=$((controls+1))
     for name in fizzbuzz wc nl hexdump b2sum sha256sum adler32 utf8; do
         fixture "$name" >"$d/trial.blade"
-        with_app "$name" replay src/std/host.blade src/std/host_data.blade src/std/host_mem.blade \
-            src/std/entry/host_mem.blade "$d/trial.blade"
+        with_app "$name" replay
     done
 done
 printf 'host_checks=%d host_replays=%d host_controls=%d\n' "$checks" "$replays" "$controls"
