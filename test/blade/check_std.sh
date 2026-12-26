@@ -3,6 +3,7 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
+. test/blade/check_common.sh
 require_ct=0
 if [ "${1:-}" = --built ]; then shift; else ./bootstrap.sh build; fi
 if [ "${1:-}" = --require-ct ]; then require_ct=1; shift; fi
@@ -50,9 +51,8 @@ for n in 1 3 55 56 63 64 65 112 128; do
     cmp "$d/left.$n" "$d/right"
     bytes=$(wc -c <"$d/left.$n")
     [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
-    if [ -f "$previous" ] && cmp -s "$d/left.$n" "$previous"; then
-        echo 'Trace failed to distinguish different public lengths' >&2
-        exit 1
+    if [ -f "$previous" ]; then
+        expect_miss 'Trace failed to distinguish different public lengths' cmp -s "$d/left.$n" "$previous"
     fi
     previous=$d/left.$n
 done

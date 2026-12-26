@@ -2,7 +2,7 @@
 # ./bootstrap.sh build && test/blade/check_kernel_self.sh
 # Only the compiler and native Blade executables inspect or change source.
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
 boot=${1:-build}
 if [ ! -x "$boot/blade_rel" ]; then

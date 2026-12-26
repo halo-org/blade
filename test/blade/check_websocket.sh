@@ -1,5 +1,4 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 utf8=src/std/utf8.blade
@@ -11,7 +10,7 @@ suite=test/blade/std_websocket.blade
 "$bin/blade_rel" audit "$utf8" "$lib" "$suite" >"$d/audit"
 grep '^trust ' "$d/audit" >"$d/trust"
 printf '%s\n' 'trust Utf8' 'trust WebSocket' 'trust TestWebSocket' | cmp - "$d/trust"
-if grep -E 'linux|[(](axiom|trust)' "$d/audit"; then exit 1; fi
+expect_miss 'unexpected capability in WebSocket' grep -E 'linux|[(](axiom|trust)' "$d/audit"
 
 reject() {
     expected=$1 status=0

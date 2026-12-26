@@ -4,6 +4,7 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../..";; esac
+. test/blade/check_common.sh
 umask 077
 d=$(mktemp -d)
 trap 'rm -rf "$d"' 0
@@ -95,7 +96,7 @@ for host in blade1 blade2 blade_rel blade_rel2; do
     cmp "$d/round" "$blade"
 done
 for pair in blade0:blade1 blade0:blade_rel blade1:blade_rel; do
-    if cmp -s "$d/${pair%:*}" "$d/${pair#*:}"; then fail "collapsed tiers: $pair"; fi
+    expect_miss "collapsed tiers: $pair" cmp -s "$d/${pair%:*}" "$d/${pair#*:}"
 done
 for path in "$suite"/*.blade; do
     quiet 0 "$blade" check "$path"

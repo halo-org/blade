@@ -1,5 +1,4 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 lib=src/std/resp.blade
@@ -10,7 +9,7 @@ grep -Fxq 'trust TestResp' "$d/view"
 # Source audit covers the three scalar posts. The build checks below
 # separately enforce reader invariants, heap, steps and native stack.
 "$bin/blade_rel" audit --status "$lib" >"$d/status"
-[ "$(grep -Fc '  ensures [proved] (<= result 65535)' "$d/status")" -eq 3 ]
+expect_output 3 grep -Fc '  ensures [proved] (<= result 65535)' "$d/status"
 
 reject() {
     expected=$1 status=0

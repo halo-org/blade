@@ -2,7 +2,7 @@
 # Run from any directory. The only external utilities after bootstrap are
 # mkdir and rm; the checker reads the stage-0 ELF, never executes it.
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../..";; *) cd ../..;; esac
 boot=boot/boot.lisp
 listing=

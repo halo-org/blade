@@ -1,13 +1,13 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/btree.blade
 suite=test/blade/std_btree.blade
 cc=$bin/blade_rel
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
 "$cc" audit "$lib" >"$d/audit"
-[ "$(grep '^trust ' "$d/audit")" = 'trust BTrees' ]
-if grep -q 'linux' "$lib"; then exit 1; fi
+expect_output 'trust BTrees' grep '^trust ' "$d/audit"
+expect_miss 'unexpected linux dependency in BTrees' grep -q 'linux' "$lib"
 
 audits=0 controls=0
 for mode in --mode=dev build --mode=release; do

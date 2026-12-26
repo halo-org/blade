@@ -2,13 +2,15 @@
 # Run after ./bootstrap.sh build. Optional arguments: bootstrap dir, std dir.
 # Use complete, unmodified library modules, including their stack contracts.
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
+. test/blade/check_common.sh
 bin=${1:-build}
 std=${2:-src/std}
 if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
 tmp=$(mktemp -d "$bin/ct-verify.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
 entry=test/blade/ct_verify_entry.blade
 verified=0
 rejected=0
@@ -163,11 +165,7 @@ set -- "$std/ct.blade" "$std/sha256.blade" "$std/hmac.blade" "$std/hkdf.blade" \
     "$std/x25519.blade" "$std/ed25519.blade" "$std/aead_stream.blade"
 driver=test/blade/ct_verify_crypto.blade
 for source in "$@" "$driver"; do
-    functions=$(grep -c '^  (fn ' "$source")
-    if [ "$functions" -ne "$(grep -Fxc '    (meta ct true)' "$source")" ]; then
-        printf '%s: expected CT metadata on every function\n' "$source" >&2
-        exit 1
-    fi
+    check_ct_metadata "$source"
 done
 case=crypto
 refused=0

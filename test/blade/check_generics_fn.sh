@@ -115,9 +115,8 @@ cache() {
     grep -Fxq "cache $1: $d/provider" "$d/log"
     grep -Fxq "cache $2: $d/client" "$d/log"
     if [ -f "$d/last" ] && [ "$2" = miss ]; then
-        if cmp -s "$d/last" "$d/client.biface" || cmp -s "$d/prior" "$d/client.bproof"; then
-            echo 'stale instance identity' >&2; exit 1
-        fi
+        expect_miss 'stale instance identity' cmp -s "$d/last" "$d/client.biface"
+        expect_miss 'stale instance identity' cmp -s "$d/prior" "$d/client.bproof"
     fi
     cp "$d/client.biface" "$d/last"
     cp "$d/client.bproof" "$d/prior"

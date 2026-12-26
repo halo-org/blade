@@ -1,6 +1,5 @@
 #!/bin/sh
 # Check the complete codec and its vector runner in the native tiers.
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 lib=src/std/cbor.blade
@@ -8,10 +7,7 @@ utf=src/std/utf8.blade
 suite=test/blade/std_cbor.blade
 ./check.sh --built "$bin" "$utf" "$lib" "$suite" >"$d/audit"
 grep -Fxq 'trust Cbor' "$d/audit"
-if grep -Eq '[(]axiom |[(]uses .*linux|[(]heap [1-9]' "$lib"; then
-    echo 'expected a zero-heap, pure CBOR module' >&2
-    exit 1
-fi
+expect_miss 'expected a zero-heap, pure CBOR module' grep -Eq '[(]axiom |[(]uses .*linux|[(]heap [1-9]' "$lib"
 
 # The audit reports contract status separately from structural cost checks.
 # Passing the vectors is not a proof of the RFC predicates.

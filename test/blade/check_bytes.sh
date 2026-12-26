@@ -1,6 +1,6 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/bytes.blade
 test=test/blade/std_bytes.blade
 ./check.sh --built "$bin" "$lib" "$test" >/dev/null
@@ -9,7 +9,7 @@ test=test/blade/std_bytes.blade
 # the non-strict copy bound, independent of file order.
 "$bin/blade_rel" audit --status "$test" "$lib" >"$d/status"
 grep -Fq 'ensures [proved] (< result (len dst))' "$d/status"
-[ "$(grep -Fc 'ensures [proved] (<= result (len src))' "$d/status")" -eq 2 ]
+expect_output 2 grep -Fc 'ensures [proved] (<= result (len src))' "$d/status"
 
 reject() {
     reason=$1 expression=$2

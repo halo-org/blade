@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-export LC_ALL=C
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../..";; *) cd ../..;; esac
 [ -x build/blade_rel ] && [ -x build/hex0 ] && [ -x build/asm0 ] || ./bootstrap.sh build
 umask 077

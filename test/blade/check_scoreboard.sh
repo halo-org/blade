@@ -10,11 +10,14 @@ trap 'exit 1' HUP INT TERM
 # Exercise the unpinned path even on developer hosts with taskset installed.
 mkdir "$d/bin"
 for cmd in sh mkdir rm chmod cmp mktemp cp cat dd grep ln wc; do
-    ln -s "$(command -v "$cmd")" "$d/bin/$cmd"
+    target=$(command -v "$cmd")
+    case $target in /*) ;; *) target=$PWD/$target ;; esac
+    ln -s "$target" "$d/bin/$cmd"
 done
-export PATH="$PWD/$d/bin" CPU=auto
+# Keep cleanup independent of the private links, even on setup failure.
+stripped() { PATH="$PWD/$d/bin" CPU=auto "$@"; }
 bin=${1:-$d/boot}
-if [ "$#" -eq 0 ]; then ./bootstrap.sh "$bin"; fi
+if [ "$#" -eq 0 ]; then stripped ./bootstrap.sh "$bin"; fi
 
 fail() { printf 'scoreboard %s: %s\n' "$format" "$*" >&2; exit 1; }
 expect() {
@@ -59,13 +62,19 @@ validate() {
             expect 'section +name +count +bytes +ms +checksum +samples' ;;
     esac
     row bootstrap cold
+    seed_bytes=0
     for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
         [ -s "$bin/$stage" ] || fail "missing or empty reference stage: $stage"
-        row stage "$stage" "$(wc -c <"$bin/$stage")"
+        size=$(wc -c <"$bin/$stage")
+        row stage "$stage" "$size"
+        case $stage in
+            hex0|asm0) seed_bytes=$((seed_bytes + size)) ;;
+            blade1) dev=$size ;;
+            blade_rel) release=$size ;;
+        esac
     done
-    row stage 'hex0[+]asm0' "$(($(wc -c <"$bin/hex0") + $(wc -c <"$bin/asm0")))"
-    row self_compile dev "$(wc -c <"$bin/blade1")"
-    release=$(wc -c <"$bin/blade_rel")
+    row stage 'hex0[+]asm0' "$seed_bytes"
+    row self_compile dev "$dev"
     row self_compile release "$release"
     if [ "$cache" = yes ]; then row self_compile release_cached "$release"; fi
     set -- src/*.blade
@@ -74,7 +83,8 @@ validate() {
     row audit exported_contracts
     row audit public_trust_view_lines
     row audit spec_audit_lines
-    row loc 'boot[.]lisp' "$(wc -l <boot/boot.lisp)"
+    lines=$(wc -l <boot/boot.lisp)
+    row loc 'boot[.]lisp' "$lines"
     for ext in blade lisp asm hex ebnf c h; do row loc "$ext"; done
     comma=
     row loc python
@@ -86,11 +96,11 @@ for cache in no yes; do
     set -- --samples 1
     if [ "$cache" = yes ]; then set -- "$@" --cache; fi
     for format in json csv; do
-        ./bench/scoreboard.sh "$@" "--$format" >"$d/output"
+        stripped ./bench/scoreboard.sh "$@" "--$format" >"$d/output"
         validate <"$d/output"
     done
 done
 format=table cache=yes
-./bench/scoreboard.sh --samples 1 --cache >"$d/output"
+stripped ./bench/scoreboard.sh --samples 1 --cache >"$d/output"
 validate <"$d/output"
 printf 'scoreboard_rows=%d\n' "$rows"

@@ -1,13 +1,13 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/encoding.blade
 test=test/blade/std_encoding.blade
 proof=test/blade/ct_verify_encoding.blade
 ./check.sh --built "$bin" "$lib" "$test" >"$d/audit"
 ./check.sh --built "$bin" "$lib" "$proof" >"$d/ct-audit"
 for file in "$lib" "$proof"; do
-    [ "$(grep -c '^  (fn ' "$file")" = "$(grep -c '^    (meta ct true)' "$file")" ]
+    check_ct_metadata "$file"
 done
 
 # The CT harness calls every API. Use the entire unmodified library, not
@@ -46,7 +46,7 @@ compare f 66 Zh==
 compare f FF ==Zg
 cp "$d/ref" "$d/one"
 reference fo 666f Zm8=
-if cmp -s "$d/one" "$d/ref"; then echo 'missing length variation' >&2; exit 1; fi
+expect_miss 'missing length variation' cmp -s "$d/one" "$d/ref"
 compare ab 6162 YWI=
 compare fo 666f Zm9=
 compare fo 66g0 ABCD

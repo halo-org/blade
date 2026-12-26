@@ -1,6 +1,6 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 cc=$bin/blade_rel
 frames=src/std/frames.blade
 reactor=src/std/reactor.blade
@@ -14,7 +14,7 @@ live=test/blade/async_live.blade
 grep -Fxq 'trust Frames' "$d/audit"
 grep -Fxq 'trust Reactor Reactor.sys_socketpair Reactor.sys_shutdown Reactor.sys_sendto Reactor.sys_epoll_create1 Reactor.sys_epoll_ctl Reactor.sys_epoll_wait' "$d/audit"
 # Check private functions too: audit prints only exported signatures.
-if grep -Eq 'linux|syscall|trust|axiom|mmap' "$frames"; then exit 1; fi
+expect_miss 'unexpected capability in Frames' grep -Eq 'linux|syscall|trust|axiom|mmap' "$frames"
 
 # Remove each guard individually: both gates must reject the FramePlan
 # constructor before publishing any code, not just trap at runtime.
@@ -94,7 +94,7 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     "$d/epoll" 2>/dev/null
     bytes=$((bytes + 4 * 256))
 done
-if cmp "$d/trace.0" "$d/trace.1" >/dev/null; then exit 1; fi
+expect_miss 'identical async traces' cmp -s "$d/trace.0" "$d/trace.1"
 controls=$((controls + 1))
 printf 'async_replays=%d async_audits=%d async_controls=%d async_live_bytes=%d epoll_verify_exit=%d\n' \
     "$replays" "$audits" "$controls" "$bytes" "$raw"

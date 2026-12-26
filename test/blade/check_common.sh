@@ -49,3 +49,33 @@ verify_both() (
         fi
     done
 )
+
+# Only status 1 means different files (cmp) or no match (grep).
+# Neither an unreadable input nor a missing tool satisfies a control.
+expect_miss() (
+    reason=$1
+    shift
+    rc=0
+    "$@" || rc=$?
+    case $rc in
+        1) ;;
+        0) printf '%s\n' "$reason" >&2; exit 1 ;;
+        *) printf 'unexpected status %d: %s\n' "$rc" "$*" >&2; exit "$rc" ;;
+    esac
+)
+
+# A substitution inside [ ... ] would lose the producer's exit status.
+expect_output() (
+    want=$1
+    shift
+    got=$("$@") || exit $?
+    [ "$got" = "$want" ] || {
+        printf 'expected %s, got %s: %s\n' "$want" "$got" "$*" >&2
+        exit 1
+    }
+)
+
+check_ct_metadata() (
+    functions=$(grep -c '^  (fn ' "$1") || exit $?
+    expect_output "$functions" grep -Fxc '    (meta ct true)' "$1"
+)

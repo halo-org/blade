@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compare exact stdout bytes, including the newline, without host digest tools.
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 checks=0
 
 expect() {
@@ -36,7 +36,7 @@ done
 # separate from checking costs and machine code with all imports linked.
 "$blade" audit --strict examples/b2sum.blade examples/hexdump.blade examples/nl.blade \
     >"$d/contracts" 2>"$d/status" || { cat "$d/status" >&2; exit 1; }
-[ "$(grep -Fc 'ensures [proved] (<= result 1)' "$d/contracts")" = 3 ]
+expect_output 3 grep -Fc 'ensures [proved] (<= result 1)' "$d/contracts"
 checks=$((checks + 3))
 
 # Verify Dev and audited Release. Also run raw Release for output parity only.

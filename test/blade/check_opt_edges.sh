@@ -1,8 +1,8 @@
 #!/bin/sh
 # Compare the published build with all three raw modes, including tuned loops.
 set -eu
+export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/../.." ;; esac
-export LC_ALL=C
 cc=${1:-build/blade_rel}
 d=$(mktemp -d)
 trap 'rm -rf "$d"' 0

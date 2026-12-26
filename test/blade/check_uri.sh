@@ -1,5 +1,4 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 lib=src/std/uri.blade
@@ -9,7 +8,7 @@ suite=test/blade/std_uri.blade
 # The parser and its caller both prove a non-strict bound. That bound
 # alone must not justify an index into the input.
 "$bin/blade_rel" audit --status "$suite" "$lib" >"$d/status"
-[ "$(grep -Fc 'ensures [proved] (<= result (len s))' "$d/status")" -eq 2 ]
+expect_output 2 grep -Fc 'ensures [proved] (<= result (len s))' "$d/status"
 cat >"$d/input" <<'BLADE'
 (module Misuse (export main) (import Uri)
   (fn invalid (params (s (slice u8)) (out (ref UriParts))) u64

@@ -1,5 +1,4 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 lib=src/std/token.blade
@@ -9,7 +8,7 @@ set -- src/std/ct.blade src/std/sha512.blade src/std/ed25519.blade src/std/encod
 ./check.sh --built "$bin" "$@" "$lib" "$entry" "$vectors" >"$d/audit"
 grep -Fxq 'trust Capability' "$d/audit"
 for file in "$@" "$lib" "$entry"; do
-    [ "$(grep -c '^  (fn ' "$file")" = "$(grep -Fxc '    (meta ct true)' "$file")" ]
+    check_ct_metadata "$file"
 done
 
 # A data-dependent branch on the derived key must not pass either verifier.
@@ -55,7 +54,7 @@ for mode in --mode=dev --mode=release build; do
         controls=$((controls+1))
     done
 done
-[ "$(grep -Fc '      (call tamper key target ' "$vectors")" -eq 11 ]
-[ "$(grep -Fc '      (call signed-invalid key target ' "$vectors")" -eq 4 ]
+expect_output 11 grep -Fc '      (call tamper key target ' "$vectors"
+expect_output 4 grep -Fc '      (call signed-invalid key target ' "$vectors"
 printf 'token_vectors=1 token_tampers=11 token_signed_rejections=4 token_ct_images=%d token_controls=%d\n' \
     "$images" "$controls"

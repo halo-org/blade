@@ -6,6 +6,7 @@ case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
 [ -x build/blade_rel ] || ./bootstrap.sh build
 d=$(mktemp -d build/isa.XXXXXXXX)
 trap 'rm -rf "$d"' 0
+trap 'exit 1' HUP INT TERM
 build/blade_rel --mode=release src/lex.blade src/parse.blade src/check.blade src/mir.blade \
     src/opt.blade src/x64.blade src/elf64.blade \
     test/blade/isa_check.blade -o "$d/generate"

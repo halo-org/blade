@@ -1,6 +1,6 @@
 #!/bin/sh
-export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/http1.blade
 suite=test/blade/std_http1.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
@@ -8,10 +8,7 @@ suite=test/blade/std_http1.blade
 # Both the public trust view and private declarations must be capability-free.
 "$bin/blade_rel" audit "$lib" >"$d/view"
 grep -Fxq 'trust Http1' "$d/view"
-if grep -Eq 'linux|[(](trust|axiom) ' "$lib"; then
-    echo 'unexpected capability in Http1' >&2
-    exit 1
-fi
+expect_miss 'unexpected capability in Http1' grep -Eq 'linux|[(](trust|axiom) ' "$lib"
 
 # Tighten a single bound by one without changing executable code.
 reduce() {
