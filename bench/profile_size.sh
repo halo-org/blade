@@ -1,50 +1,46 @@
 #!/bin/sh
-# After ./bootstrap.sh build. No arguments: label both compiler reports.
+# Label self-compiled images only. Never execute an input ELF.
 set -eu
 export LC_ALL=C CDPATH=
-case ${1:-} in
-    -h|--help)
-        printf '%s\n' 'Usage: bench/profile_size.sh [FILE [--all]]' \
-            'Show the largest 20 Direct ELF functions, or all with --all.' \
-            'Sizes are file bytes. Code excludes the 120-byte ELF header and trailer.' \
-            'IDs start at 1 in declaration order. Stack bounds are declared, not measured.'
-        exit 0 ;;
-esac
+usage() {
+    printf '%s\n' 'Usage: bench/profile_size.sh [BUILD|ELF] [--all]' \
+        'Show the largest 20 Direct ELF functions, or all with --all.' \
+        'BUILD (default build) labels both compilers. ELF reports numeric IDs only.' \
+        'Sizes are file bytes. Code excludes the 120-byte ELF header and trailer.' \
+        'IDs start at 1 in declaration order. Stack bounds are declared, not measured.'
+}
+case ${1:-} in -h|--help) usage; exit 0 ;; esac
 case $0 in */*) root=$(cd "${0%/*}/.." && pwd) ;; *) root=$(cd .. && pwd) ;; esac
-cc=$root/build/blade_rel
-[ -x "$cc" ] || { echo 'Run ./bootstrap.sh build first' >&2; exit 1; }
-d=$(mktemp -d "$root/build/profile.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-"$cc" build --nonfunc "$root/bench/elf_profile.blade" -o "$d/profile"
-"$cc" verify "$d/profile"
-if [ "$#" -gt 0 ]; then
-    "$d/profile" "$@"
+. "$root/bench/metrics.sh"
+bin=$root/build label_dir=build elf=
+case ${1:-} in
+    ''|--all) ;;
+    -*) usage >&2; exit 1 ;;
+    *)
+        if [ -d "$1" ]; then bin=$(cd "$1" && pwd); label_dir=$1
+        else elf=$1; fi
+        shift ;;
+esac
+case $#:${1:-} in 0:|1:--all) ;; *) usage >&2; exit 1 ;; esac
+cc=$bin/blade_rel
+[ -x "$cc" ] || { echo "Run ./bootstrap.sh $label_dir first" >&2; exit 1; }
+workspace "$bin" profile
+"$cc" build --nonfunc "$root/bench/elf_profile.blade" -o "$tmp/profile"
+"$cc" verify "$tmp/profile"
+if [ -n "$elf" ]; then
+    "$tmp/profile" "$elf" "$@"
     exit 0
 fi
 
-# BLADETV1 has no names. Only label images reproduced from the ordered
-# canonical compiler modules, never arbitrary input files.
 cd "$root"
-for file in src/*.blade; do
-    grep -e '^(module ' -e '^  (fn ' "$file"
-done >"$d/decls"
-while read -r tag name rest; do
-    case $tag in
-        '(module') module=$name ;;
-        '(fn') set -- "$@" "$module.$name" ;;
-    esac
-done <"$d/decls"
-label() {
-    shift "$((id-1))"
-    printf '%s\n' "$1"
-}
+self_profile "$cc" dev "$bin/blade1" "$@"
+self_profile "$cc" release "$cc" "$@"
+names=$(compiler_names)
+# Blade identifiers contain neither whitespace nor shell glob characters.
+set -- $names
 for mode in dev release; do
-    image=build/blade1
-    if [ "$mode" = release ]; then image=build/blade_rel; fi
-    "$cc" --mode="$mode" src/*.blade -o "$d/rebuilt"
-    cmp "$image" "$d/rebuilt"
-    "$d/profile" "$image" >"$d/report"
+    image=$label_dir/blade1
+    if [ "$mode" = release ]; then image=$label_dir/blade_rel; fi
     {
         read -r summary
         case $summary in *" fn_count=$# "*) ;; *) echo 'Source count mismatch' >&2; exit 1 ;; esac
@@ -54,5 +50,5 @@ for mode in dev release; do
             printf '%4d %3d %6d %4d %14d ' "$rank" "$id" "$start" "$size" "$stack"
             label "$@"
         done
-    } <"$d/report"
+    } <"$tmp/$mode"
 done
