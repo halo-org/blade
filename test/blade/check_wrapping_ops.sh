@@ -195,4 +195,32 @@ fresh_build "$d/units" "$blade" --mode=dev src/lex.blade src/parse.blade src/che
 "$d/units"
 checks=$((checks + 1))
 controls=$((controls + 5))
+
+cat >"$d/lengths" <<'EOF'
+(module Lengths (export main) (import Mux)
+  (fn main (params) u64 (bounds (stack 4096) (steps 524288))
+    (body
+      (var server Multiplexer)
+      (var header (array u8 3))
+      (put header 1 1)
+      (for n 253 256
+        (body
+          (call mux-init (ref server) false)
+          (put header 0 Syn)
+          (put header 2 0)
+          (let opened (mux-step (ref server) header))
+          (when (!= opened.status MuxStatus.Accepted) (body (return 1)))
+          (put header 0 Data)
+          (put header 2 (u8 n))
+          (let rejected (mux-step (ref server) header))
+          (when (!= rejected.status MuxStatus.Failed) (body (return 2)))
+          (when (!= rejected.used 3) (body (return 3)))
+          (when (!= rejected.value n) (body (return 4)))
+          (when (not server.failed) (body (return 5)))))
+      (return 0))))
+EOF
+fresh_build "$d/mux" "$blade" build --nonfunc src/std/mux.blade "$d/lengths"
+verify_both 0 "$d/mux"
+"$d/mux"
+controls=$((controls + 3))
 printf 'wrapping_checks=%d wrapping_controls=%d\n' "$checks" "$controls"
