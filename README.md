@@ -113,7 +113,7 @@ Tests need `/proc` and about 800 MB for the largest workload.
 
 ## Measurements
 
-Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 6,994 bytes.
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,994 bytes.
 
 At `bb27787`, `blade0` was 616,767 bytes. Dev (501,355 bytes) and Release
 (500,704 bytes) rebuilt byte for byte. The audit proved 432 clauses
