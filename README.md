@@ -3,6 +3,61 @@
 Blade is a systems language with a self-hosting compiler for x86-64 Linux.
 A native `build` checks machine code before writing a standalone ELF.
 
+## Design principles
+
+Blade keeps the trusted base small, makes capabilities and costs explicit
+and checks machine code before publishing an executable.
+
+- Zero-dependency bootstrap: The compiler builds itself from a small
+  machine-code seed through Lisp0 using only POSIX shell utilities.
+  Dev and Release stages must reach byte-for-byte fixed points. See
+  [Bootstrap](docs/architecture.md#bootstrap).
+- Checked builds and explicit trust: Every native `build` runs
+  [TVal](src/tval.blade) on the emitted ELF to check control flow, stack
+  peaks and the `(meta ct true)` constant-time policy. Source
+  [audit](docs/architecture.md#source-audit) reports public contracts,
+  axioms and transitive trust, and `--status` replays proof obligations
+  in [Kernel](src/kernel.blade) to separate proved clauses from unproved
+  ones.
+- Explicit capabilities and Sans-I/O: Functions list storage access, OS
+  calls and effects in `uses`. Modules marked [`(pure)`](docs/architecture.md#sans-io)
+  forbid ambient I/O, raw pointers, heap allocation, axioms and call
+  cycles across their call graph. [Algebraic effects](docs/language.md#effects-and-handlers)
+  decouple logic from host bindings such as [Host](src/std/host.blade)
+  and [specialize](docs/architecture.md#effect-specialization) to direct
+  calls.
+- Static budgets and caller-owned storage: Functions declare `stack`,
+  `steps` and `heap` limits, with `heap` defaulting to zero. `--nonfunc`
+  checks [resource bounds](docs/architecture.md#resource-checks) and
+  [struct invariants](docs/architecture.md#struct-invariants) over
+  bounds-checked, caller-owned storage with no garbage collector or
+  runtime.
+- Canonical syntax and portable targets: Source follows one
+  [S-expression grammar](grammar/blade.ebnf) with canonical formatting,
+  explicit imports and checked [manifests](docs/language.md#conditional-compilation).
+  Freestanding checked subsets also target [ARM64 and Wasm32](docs/architecture.md#cross-target-writers).
+
+Blade optimizes for:
+
+- Trusted base and codebase size: minimal `hex0`, `asm0`, `Lisp0`,
+  `Kernel` and `TVal`, zero external build dependencies and a compact
+  language, compiler and standard library.
+- Runtime speed: native x86-64 throughput compared against GCC `-O3` in
+  [run_native.sh](bench/run_native.sh) and Wasm32 speed in V8 compared
+  against Clang `-Oz` and `-O3` in [wasm32_native](test/wasm32_native/Makefile).
+- Binary size: small standalone ELFs, small compiler images and compact
+  ARM64 and Wasm32 modules with no libc or runtime overhead.
+- Build and verification speed: fast cold bootstrap, fast clean and
+  [cached](docs/architecture.md#proof-cache) self-compiles in
+  [scoreboard.sh](bench/scoreboard.sh) and fast `TVal` checks.
+- Tight static costs and zero-cost abstractions: zero heap allocation by
+  default, exact stack and structural step limits and monomorphized
+  generics and effects with no dispatch tables or heap cost.
+- Proof coverage and deterministic testing: more machine-proved contract
+  and loop clauses, sound checks with explicit trust boundaries and pure
+  in-memory replay of stateful and effectful code under injected faults
+  and schedules.
+
 ## Build and run
 
 Use a trusted checkout on a writable filesystem that permits execution.
