@@ -2,7 +2,8 @@
 # Audit examples, stdlib modules and test harnesses with both verifiers.
 set -eu
 export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
+. test/blade/check_common.sh
 bin=${1:-build}
 blade=$bin/blade_rel
 if [ ! -x "$bin/blade1" ] || [ ! -x "$blade" ]; then ./bootstrap.sh "$bin"; fi
@@ -15,8 +16,7 @@ gaps=0
 controls=0
 
 fail() {
-    printf 'FAIL %s
-' "$1" >&2
+    printf 'FAIL %s\n' "$1" >&2
     exit 1
 }
 
@@ -29,29 +29,33 @@ status() {
 }
 
 expose() {
+    changed=0
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
-            '  (export '*')') printf '%s %s)\n' "${line%)}" "$2" ;;
+            '  (export '*')')
+                changed=$((changed+1))
+                printf '%s %s)\n' "${line%)}" "$2" ;;
             *) printf '%s\n' "$line" ;;
         esac
     done <"src/$1.blade" >"$d/${1##*/}.blade"
+    [ "$changed" -eq 1 ] || fail "expected one export list in $1"
 }
 
-verify() {
-    for verifier in "$bin/blade1" "$bin/blade_rel"; do
-        rc=0
-        "$verifier" verify "$2" || rc=$?
-        [ "$rc" = "$1" ] || fail "$case_name: $verifier verify $2 expected $1, got $rc"
-    done
+# Check both sides of the edit. With a pipeline only the last command's
+# status would be visible, and dd can succeed even on empty input.
+check_byte() {
+    dd if="$1" bs=1 skip="$2" count=1 >"$d/byte" 2>/dev/null
+    printf '%b' "$3" >"$d/want"
+    cmp "$d/want" "$d/byte" || fail "$case_name: unexpected opcode at $2"
 }
 
-# Check the original opcode before flipping one bit in a fresh copy.
 flip() {
-    dd if="$1" bs=1 skip="$2" count=1 >"$d/old" 2>/dev/null
-    printf '%b' "$3" | cmp - "$d/old" || fail "$case_name: unexpected opcode at $2"
+    check_byte "$1" "$2" "$3"
     cat "$1" >"$d/bad"
-    printf '%b' "$4" | dd of="$d/bad" bs=1 seek="$2" conv=notrunc 2>/dev/null
-    verify 8 "$d/bad"
+    printf '%b' "$4" >"$d/new"
+    dd of="$d/bad" bs=1 seek="$2" conv=notrunc <"$d/new" 2>/dev/null
+    check_byte "$d/bad" "$2" "$4"
+    verify_both 8 "$d/bad"
     controls=$((controls + 1))
 }
 
@@ -63,16 +67,16 @@ sweep() {
     dev=$d/${case_name##*/}.dev release=$d/${case_name##*/}.build
     rm -f "$dev" "$release"
     status 0 "$bin/blade1" --mode=dev "$@" -o "$dev"
-    verify "$expected" "$dev"
+    [ -s "$dev" ] || fail "$case_name: missing Dev image"
+    verify_both "$expected" "$dev"
     status "$expected" "$blade" build "$@" -o "$release"
     if [ "$expected" = 8 ]; then
         [ ! -e "$release" ] || fail "$case_name: published rejected image"
-        printf 'verify_gap=%s dev=8 build=8
-' "$case_name"
+        printf 'verify_gap=%s dev=8 build=8\n' "$case_name"
         gaps=$((gaps + 1))
         return
     fi
-    verify 0 "$release"
+    verify_both 0 "$release"
     certified=$((certified + 1))
     case $case_name in examples/*)
         for image in "$dev" "$release"; do
@@ -172,6 +176,5 @@ set -- "$t/library_reference.blade" "$t/support.blade"
 sweep library_controls 8 "$lib/ct.blade" "$lib/slab.blade" "$lib/ring.blade" "$lib/sort.blade" \
     "$d/linux.blade" "$d/sha256.blade" "$@" "$t/library_controls.blade"
 sweep library_trace 8 "$lib/ct.blade" "$lib/sha256.blade" "$@" "$t/library_trace.blade"
-printf 'verify_sweep_cases=%d certified_images=%d gap_cases=%d tampered_images=%d
-' \
+printf 'verify_sweep_cases=%d certified_images=%d gap_cases=%d tampered_images=%d\n' \
     "$((certified + gaps))" "$((2 * certified))" "$gaps" "$controls"

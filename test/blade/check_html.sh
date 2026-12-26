@@ -14,31 +14,38 @@ reject() {
     expected=$1 reason=$2 rc=0
     shift 2
     "$@" 2>"$d/err" || rc=$?
-    if [ "$rc" != "$expected" ] || [ -e "$d/rejected" ] || ! grep -Fq "$reason" "$d/err"; then
+    if [ "$rc" != "$expected" ] || [ -e "$d/rejected" ]; then
         cat "$d/err" >&2
         fail "$mode: expected $expected ($reason), got $rc"
     fi
+    grep -Fq "$reason" "$d/err" || fail "$mode: missing diagnostic: $reason"
 }
 
 # Mutate only the temporary copy. A dead helper is still in the closure.
 mutate() {
+    changed=0
     while IFS= read -r line; do
         case "$1:$line" in
-            'depth:          (set! w.depth (+ d 1))') line='          (set! w.depth (+ d 2))' ;;
+            'depth:          (set! w.depth (+ d 1))')
+                line='          (set! w.depth (+ d 2))'
+                changed=$((changed+1)) ;;
             *':  (import)')
                 if [ "$1" != depth ]; then
+                    changed=$((changed+1))
                     printf '%s\n' "$line"
                     line="(fn hidden (params) unit (bounds (stack 1024) (heap $2) (steps 2000000)) (body $3 (return unit)))"
                 fi ;;
         esac
         printf '%s\n' "$line"
     done <"$lib" >"$d/bad.blade"
+    [ "$changed" -eq 1 ] || fail "expected one $1 mutation"
 }
 
 images=0 steps=0 stacks=0 controls=0
 for mode in --mode=dev build; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
+    rm -f "$d/test" "$d/plain"
     set -- "$cc" "$mode" --nonfunc --invariants
     "$@" "$lib" "$runner" -o "$d/test"
     "$cc" "$mode" "$lib" "$runner" -o "$d/plain"
@@ -61,6 +68,7 @@ for mode in --mode=dev build; do
     for src in "$lib" "$runner"; do
         left=$lib right=$runner
         if [ "$src" = "$lib" ]; then left=$d/short.blade; else right=$d/short.blade; fi
+        before=$steps
         while IFS= read -r line; do
             case $line in '  (fn '*) fn=${line#*'(fn '}; fn=${fn%% *} ;; *) continue ;; esac
             lower_bound "$fn" steps <"$src" >"$d/short.blade"
@@ -70,11 +78,14 @@ for mode in --mode=dev build; do
             if [ "$mode" = build ]; then
                 reject 8 'CFG peak requires' "$@" "$left" "$right" -o "$d/rejected"
             else
+                rm -f "$d/short"
                 "$@" "$left" "$right" -o "$d/short"
+                [ -s "$d/short" ] || fail "missing Dev image for $fn"
                 reject 8 'CFG peak requires' "$cc" verify "$d/short"
             fi
             stacks=$((stacks+1))
         done <"$src"
+        expect_output "$((steps-before))" grep -c '^  (fn ' "$src"
     done
 done
 printf 'html_images=%d html_step_controls=%d html_stack_controls=%d html_controls=%d\n' \

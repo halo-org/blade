@@ -1,5 +1,6 @@
 #!/bin/sh
 # Compare exact stdout bytes, including the newline, without host digest tools.
+export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 checks=0
@@ -46,15 +47,28 @@ app() {
     name=$1; shift
     set -- "examples/$name.blade" "$@" src/std/host.blade src/std/entry/host_linux.blade
     if [ "$mode" != audit ]; then
+        rm -f "$d/$name"
         "$cc" "$mode" --nonfunc "$@" -o "$d/$name"
         return
     fi
     rc=0
     "$cc" audit --strict "$@" >"$d/contracts" 2>"$d/status" || rc=$?
     case $rc in 0|6) ;; *) cat "$d/status" >&2; exit 1 ;; esac
-    exported=no app_proved=0 main_proved=0
-    while IFS= read -r line; do
+    # Exit 6 is legitimate only when the audit reports unproved exports.
+    exported=no app_proved=0 main_proved=0 summary=
+    while IFS= read -r line || [ -n "$line" ]; do
         case $line in
+            'proved_clauses='*)
+                [ -z "$summary" ] || fail "duplicate audit summary for $name"
+                IFS='= ' read -r key p key u key e key b <<EOF
+$line
+EOF
+                for n in "$p" "$u" "$e" "$b"; do
+                    case $n in ''|*[!0-9]*|0?*) fail "bad audit count for $name: $line" ;; esac
+                done
+                [ "$line" = "proved_clauses=$p unproved_clauses=$u unproved_export_clauses=$e unproved_bounds=$b" ] ||
+                    fail "bad audit summary for $name: $line"
+                if [ "$e" = 0 ]; then summary=0; else summary=6; fi ;;
             'private '*) exported=no ;;
             'export fn App.app') exported=app ;;
             'export fn LinuxHost.main') exported=main ;;
@@ -70,7 +84,9 @@ app() {
             *'[unproved]'*) case $exported in app|main) fail "$line" ;; esac ;;
         esac
     done <"$d/contracts"
-    [ "$app_proved" = 1 ] && [ "$main_proved" = 1 ] || fail "unproved status in $name"
+    [ "$rc" = "$summary" ] || fail "inconsistent strict audit for $name (exit $rc)"
+    [ "$app_proved" = 1 ] || fail "unproved app status in $name"
+    [ "$main_proved" = 1 ] || fail "unproved main status in $name"
 }
 mode=audit
 for cc in "$bin/blade1" "$blade"; do
@@ -91,17 +107,14 @@ for mode in --mode=dev build --mode=release; do
             "$blade" verify "$exe"
             checks=$((checks + 1))
         fi
-        status=0
-        "$exe" <&- >"$d/out" || status=$?
-        [ "$status" -eq 1 ] && [ ! -s "$d/out" ] || exit 1
+        status 1 "$exe" <&- >"$d/out"
+        [ ! -s "$d/out" ] || fail "$name: output on closed stdin"
         # Empty stdin produces no output from the two stream filters.
         case $name in
             hexdump|nl) printf x >"$d/input" ;;
             *) : >"$d/input" ;;
         esac
-        status=0
-        "$exe" <"$d/input" >&- || status=$?
-        [ "$status" -eq 1 ]
+        status 1 "$exe" <"$d/input" >&-
         checks=$((checks + 2))
     done
 
@@ -181,9 +194,8 @@ for mode in --mode=dev build --mode=release; do
     printf '6803017426bf90e3be35b660779bf2e17b183a761d5fb34ef5d8371b9918d1ab\n' >"$d/want"
     expect b2sum
     printf x >>"$d/input"
-    status=0
-    "$d/b2sum" <"$d/input" >"$d/out" || status=$?
-    [ "$status" = 1 ] && [ ! -s "$d/out" ] || exit 1
+    status 1 "$d/b2sum" <"$d/input" >"$d/out"
+    [ ! -s "$d/out" ] || fail 'oversized input produced a prefix digest'
     checks=$((checks + 1))
 done
 printf 'example_checks=%s\n' "$checks"
