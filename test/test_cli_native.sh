@@ -55,7 +55,11 @@ while IFS= read -r file; do
         test/*) fixtures=$((fixtures+1)) ;;
         *)
             set -- "$@" "$file"
-            "$blade" audit "$file" >"$tmp/view"
+            case $file in
+                examples/sans_io/replay.blade)
+                    "$blade" audit "$file" examples/sans_io/rpc.blade >"$tmp/view" ;;
+                *) "$blade" audit "$file" >"$tmp/view" ;;
+            esac
             grep -q '^module ' "$tmp/view"
             grep -q '^trust ' "$tmp/view" ;;
     esac
@@ -70,7 +74,11 @@ done <"$tmp/paths"
 [ "$#" -ge 58 ]; [ "$fixtures" -ge 39 ]; [ "$vectors" -eq 5 ]
 batch() {
     sub=$1; shift
+    # Pure modules require resolved imports. Keep the library and the
+    # replay program together, apart from unrelated entry points.
+    if [ "$sub" = check ]; then "$blade" check src/std/*.blade examples/sans_io/*.blade examples/unikernel/image.blade; fi
     while IFS= read -r file; do
+        case $sub:$file in check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade) continue ;; esac
         set -- "$@" "$file"
         if [ "$#" = 60 ]; then "$blade" "$sub" "$@"; set --; fi
     done <"$tmp/core"
@@ -82,14 +90,17 @@ batch core
 audit_all() {
     tool=$1; out=$2; shift 2
     : >"$out"
-    for prefix in 'src/compiler' 'src/std/*|examples/*' 'bench/*' 'grammar/*'; do
+    for prefix in 'src/compiler' 'library' 'examples' 'bench/*' 'grammar/*'; do
         : >"$tmp/group"
         for f do
             case $prefix:$f in
                 'src/compiler':src/std/*) ;;
                 'src/compiler':src/*) printf '%s
 ' "$f" >>"$tmp/group" ;;
-                'src/std/*|examples/*':src/std/*|'src/std/*|examples/*':examples/*) printf '%s
+                'library':src/std/*|'library':examples/sans_io/*|'library':examples/unikernel/image.blade) printf '%s
+' "$f" >>"$tmp/group" ;;
+                'examples':examples/sans_io/*|'examples':examples/unikernel/image.blade) ;;
+                'examples':examples/*) printf '%s
 ' "$f" >>"$tmp/group" ;;
                 'bench/*':bench/*) printf '%s
 ' "$f" >>"$tmp/group" ;;

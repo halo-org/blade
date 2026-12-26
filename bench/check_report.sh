@@ -38,7 +38,7 @@ self_profile "$cc" release "$cc"
 # Keep all clause rows, but emit one combined summary for the full tree.
 p=0 u=0 e=0 b=0
 for f in compiler std; do
-    grep -v '^proved_clauses=' "$tmp/$f"
+    grep -v -e '^proved_clauses=' -e '^pure ' "$tmp/$f"
     grep '^proved_clauses=' "$tmp/$f" >"$tmp/summary"
     IFS='= ' read -r _ proved _ unproved _ public _ bounds <"$tmp/summary"
     p=$((p + proved)) u=$((u + unproved)) e=$((e + public)) b=$((b + bounds))

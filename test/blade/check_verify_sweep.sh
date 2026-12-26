@@ -86,7 +86,7 @@ sweep() {
 lib=src/std
 for file in examples/*.blade examples/unikernel/metal.blade; do
     case ${file##*/} in
-        metal.blade) sweep "$file" 0 --nonfunc --sans-io MetalImage examples/unikernel/image.blade "$file"; continue ;;
+        metal.blade) sweep "$file" 0 --nonfunc examples/unikernel/image.blade "$file"; continue ;;
         b2sum.blade) set -- "$lib/blake2s.blade" ;;
         sha256sum.blade) set -- "$lib/sha256.blade" ;;
         fizzbuzz.blade|hexdump.blade|nl.blade) set -- "$lib/io.blade" ;;

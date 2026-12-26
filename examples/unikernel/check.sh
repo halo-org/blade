@@ -19,9 +19,9 @@ for file in "$core" "$adapter" "$fixture"; do
     "$cc" fmt "$file" >"$bad"
     cmp "$bad" "$file"
 done
-"$cc" audit --sans-io MetalImage "$core" "$adapter" >"$D/metal.audit"
+"$cc" audit "$core" "$adapter" >"$D/metal.audit"
 grep -Fxq 'trust MetalImage' "$D/metal.audit"
-closure='sans-io MetalImage'
+closure='pure MetalImage'
 for name in emit headers tables boot32 port code64 build-image word \
             valid-headers valid-pages valid-tables inspect-image; do
     closure="$closure MetalImage.$name"
@@ -33,7 +33,7 @@ for name in Multiboot2 LongMode CR3 GDT IDT COM1 VGA Host; do
 done
 # Check costs in both modes and audit the two host builds that use
 # the verifier's instruction set. Compare raw Release output as well.
-set -- --nonfunc --sans-io MetalImage "$core" "$adapter"
+set -- --nonfunc "$core" "$adapter"
 "$D/blade1" --mode=dev "$@" -o "$D/metal-dev"
 "$cc" --mode=release "$@" -o "$D/metal"
 "$cc" build "$@" -o "$d/audited"
@@ -72,7 +72,7 @@ undercut() (
     [ "$selected" = 2 ]
 )
 undercut emit stack 8 <"$core" >"$d/small.blade"
-"$D/blade1" --mode=dev --nonfunc --sans-io MetalImage "$d/small.blade" "$adapter" -o "$d/small"
+"$D/blade1" --mode=dev --nonfunc "$d/small.blade" "$adapter" -o "$d/small"
 status=0
 "$cc" verify "$d/small" || status=$?
 [ "$status" = 8 ]
@@ -81,7 +81,7 @@ for budget in heap steps; do
     expected=52
     if [ "$budget" = steps ]; then expected=53; fi
     status=0
-    "$cc" --mode=release --nonfunc --sans-io MetalImage "$core" "$d/small.blade" \
+    "$cc" --mode=release --nonfunc "$core" "$d/small.blade" \
         -o "$d/rejected" 2>"$d/log" || status=$?
     [ "$status" = "$expected" ] && [ ! -f "$d/rejected" ] || exit 1
     grep -q "^$budget budget: main" "$d/log"
@@ -98,13 +98,13 @@ while IFS= read -r line; do
     esac
 done <"$core" >"$d/impure.blade"
 status=0
-"$cc" audit --sans-io MetalImage "$d/impure.blade" "$adapter" >"$d/out" 2>"$d/log" || status=$?
+"$cc" audit "$d/impure.blade" "$adapter" >"$d/out" 2>"$d/log" || status=$?
 [ "$status" = 56 ]
-grep -Fxq 'sans-io: MetalImage.alias: view-as' "$d/log"
+grep -Fxq 'pure: MetalImage.alias: view-as' "$d/log"
 
 # Exercise an unaligned image between two sentinels without the Linux host.
 cat >"$d/probe.blade" <<'EOF'
-(module ImageProbe (export main) (import MetalImage)
+(module ImageProbe (pure) (export main) (import MetalImage)
   (fn main (params) u64 (bounds (stack 26240) (steps 1500000))
     (body
       (var buf (array u8 24578))
@@ -120,7 +120,7 @@ cat >"$d/probe.blade" <<'EOF'
       (assert (not (inspect-image (window buf 1 Size))))
       (return 0))))
 EOF
-"$cc" build --nonfunc --sans-io ImageProbe "$core" "$d/probe.blade" -o "$d/probe"
+"$cc" build --nonfunc "$core" "$d/probe.blade" -o "$d/probe"
 "$d/probe"
 
 "$D/blade1" --mode=dev --nonfunc "$fixture" -o "$D/image-fixture"

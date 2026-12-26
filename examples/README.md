@@ -70,13 +70,13 @@ an action. [Replay](sans_io/replay.blade) checks the echo for payloads of 1
 to 63 bytes across partial reads and writes. Success is silent.
 
 ```sh
-build/blade_rel build --sans-io Rpc --nonfunc examples/sans_io/*.blade -o build/rpc
+build/blade_rel build --nonfunc examples/sans_io/*.blade -o build/rpc
 build/rpc
-build/blade_rel audit --sans-io Replay examples/sans_io/*.blade
+build/blade_rel audit examples/sans_io/*.blade
 ```
 
-[Checking](../docs/architecture.md#sans-io) `Rpc` leaves its driver free to
-do I/O. Checking `Replay` covers both modules.
+Both modules declare `(pure)` in their headers, so every build and audit
+enforces the [sans-I/O boundary](../docs/architecture.md#sans-io) automatically.
 
 ## Inspect a Multiboot2 guest
 
