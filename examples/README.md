@@ -1,73 +1,92 @@
 # Blade examples
 
-Run [the bootstrap](../README.md#build-and-run) from the repository root on
-x86-64 Linux. For a first program, try [FizzBuzz](fizzbuzz.blade).
+Run the blocks in order from the repository root on [x86-64 Linux](../README.md#build-and-run).
+Use one POSIX shell to reuse the `linux_app` function.
 
 ## Command-line filters
 
-These filters use stdin, stdout and stack buffers. They parse no options or
-filenames. `--nonfunc` adds [resource checks](../docs/architecture.md#resource-checks).
+Link one `App` with [Host](../src/std/host.blade), which declares `Console`.
+[LinuxHost](../src/std/entry/host_linux.blade) supplies `main` and calls
+`App.app` with `Console` bound to stdin, stdout and stderr. `linux_app` saves
+a report beside each executable and adds [resource checks](../docs/architecture.md#resource-checks).
 
 ```sh
-build/blade_rel build --nonfunc examples/wc.blade -o build/wc
-build/blade_rel build --nonfunc examples/sha256sum.blade src/std/sha256.blade -o build/sha256sum
-build/blade_rel build --nonfunc examples/b2sum.blade src/std/blake2s.blade -o build/b2sum
-build/blade_rel build --nonfunc examples/hexdump.blade src/std/io.blade -o build/hexdump
-build/blade_rel build --nonfunc examples/nl.blade src/std/io.blade -o build/nl
+./bootstrap.sh build
+linux_app() (
+    dest=build/$1; shift
+    build/blade_rel audit --status "$@" src/std/host.blade \
+        src/std/entry/host_linux.blade >"$dest.audit" &&
+    build/blade_rel build --nonfunc "$@" src/std/host.blade \
+        src/std/entry/host_linux.blade -o "$dest"
+)
+stream=src/std/entry/stream.blade
+linux_app fizzbuzz examples/fizzbuzz.blade src/std/io.blade "$stream"
+linux_app wc examples/wc.blade
+linux_app nl examples/nl.blade src/std/io.blade "$stream"
+linux_app hexdump examples/hexdump.blade "$stream"
+linux_app sha256sum examples/sha256sum.blade src/std/sha256.blade
+linux_app b2sum examples/b2sum.blade src/std/blake2s.blade
 
 printf 'one two\n' | build/wc
 printf 'abc\n' | build/hexdump
+./test/blade/check_examples.sh build
 ```
 
-| Filter | Output |
+| Program | Output |
 | --- | --- |
+| [fizzbuzz](fizzbuzz.blade) | 100 lines starting with `1`, `2`, `Fizz`. |
 | [wc](wc.blade) | Newlines, words and bytes (`1 2 8` above). ASCII bytes 9–13 and 32 separate words. |
-| [hexdump](hexdump.blade) | Up to 16 bytes per row (`61 62 63 0a` above). |
 | [nl](nl.blade) | Line number from 1, tab and original line. Includes empty lines. No added final newline. |
+| [hexdump](hexdump.blade) | Up to 16 bytes per row (`61 62 63 0a` above). |
 | [sha256sum](sha256sum.blade) | Streaming SHA-256 in lowercase hex. |
-| [b2sum](b2sum.blade) | Unkeyed BLAKE2s-256 in lowercase hex. No digest over 64 KiB of input. |
+| [b2sum](b2sum.blade) | Unkeyed BLAKE2s-256 in lowercase hex. Rejects input over 64 KiB. |
 
 `wc` and `sha256sum` must reach EOF within 2³² reads, `hexdump` and `nl`
-within 2²³. Exceeding a limit or encountering an I/O error returns 1.
-Only `hexdump` and `nl` retry short writes. Run
-`./test/blade/check_examples.sh build` to compare exact output bytes.
+within 2²³. I/O errors and exceeded limits return 1. Only the programs
+using [Stream](../src/std/entry/stream.blade) retry short writes.
+
+## Replay with an in-memory console
+
+Replace `LinuxHost` with [Replay](../src/std/entry/host_mem.blade). It exports
+`replay`, not `main`. Audit the same `wc` and run the [host tests](../test/blade/check_host.sh):
+
+```sh
+build/blade_rel audit examples/wc.blade src/std/host.blade \
+    src/std/host_data.blade src/std/host_mem.blade src/std/entry/host_mem.blade
+./test/blade/check_host.sh build
+```
+
+Find `App.app` on the `pure Replay` line. Each trial calls `(replay (ref m))`
+with fresh [MemHost](../src/std/host_mem.blade) state and disjoint buffers.
+The tests vary `chunk` and `faults` to reproduce short transfers and failures.
 
 ## Portable block filters
 
-[Adler-32](portable/adler32.blade) and [UTF-8](portable/utf8.blade) both
-define `Filter.run`. Compile one at a time. Only the host changes.
+Only x86-64 builds add the [App](portable/host.blade) and `LinuxHost`.
+ARM64 and Wasm take just [Adler-32](portable/adler32.blade) or [UTF-8](portable/utf8.blade).
 
 ```sh
-src=examples/portable/adler32.blade
-build/blade_rel build --nonfunc "$src" examples/portable/host.blade -o build/filter
-build/blade_rel build --target=arm64 "$src" -o build/filter.arm64
-build/blade_rel build --target=wasm32 "$src" -o build/filter.wasm
-
-printf Wikipedia | build/filter | od -An -tx1
-printf Wikipedia | node examples/portable/host.mjs build/filter.wasm | od -An -tx1
+for name in adler32 utf8; do
+    src=examples/portable/$name.blade
+    linux_app "$name" "$src" examples/portable/host.blade
+    build/blade_rel build --target=arm64 "$src" -o "build/$name.arm64"
+    build/blade_rel build --target=wasm32 "$src" -o "build/$name.wasm"
+done
+printf Wikipedia | build/adler32 | build/hexdump
+printf Wikipedia | build/utf8 | build/hexdump
+./test/blade/check_portable.sh build
 ```
 
-Both print `11 e6 03 98`, the big-endian checksum. The [Wasm host](portable/host.mjs)
-needs Node.js. Run `build/filter.arm64` on ARM64 Linux or translate it on x86-64:
-
-```sh
-build/blade_rel --mode=dev test/arm64/sim.blade -o build/sim
-build/sim build/filter.arm64 build/filter.sim --linux >/dev/null
-printf Wikipedia | build/filter.sim | od -An -tx1
-```
-
-Each nonempty read starts a new block of at most 32 KiB and resets the
-checksum. The UTF-8 filter writes one byte per block (`01` valid, `00` invalid).
-A short read can split a character and invalidate both blocks. The
-[x86-64 host](portable/host.blade) returns 1 on I/O error, a short write or
-failure to reach EOF within 2²⁴ reads. Run `./test/blade/check_portable.sh build`
-for [cross-target tests](../test/blade/check_portable.sh).
+Expect `11 e6 03 98` (big-endian checksum) and `01` (valid UTF-8). Each read
+starts a block of up to 32 KiB. A split character can invalidate both (`00`).
+I/O errors, short writes and no EOF within 2²⁴ reads return 1 on x86-64.
+The [tests](../test/blade/check_portable.sh) translate ARM64 and validate Wasm.
+With Node.js installed, they also run the [Wasm host](portable/host.mjs).
 
 ## Replay a protocol without I/O
 
-[Rpc.tick](sans_io/rpc.blade) takes one event and returns the next state and
-an action. [Replay](sans_io/replay.blade) checks the echo for payloads of 1
-to 63 bytes across partial reads and writes. Success is silent.
+A separate [Replay](sans_io/replay.blade) tests [Rpc.tick](sans_io/rpc.blade)
+with partial reads and writes for payloads of 1 to 63 bytes. Success is silent.
 
 ```sh
 build/blade_rel build --nonfunc examples/sans_io/*.blade -o build/rpc
@@ -76,16 +95,13 @@ build/blade_rel audit examples/sans_io/*.blade
 ```
 
 Both modules declare `(pure)`. Supply all providers to `check`, `audit` and
-native builds. The [sans-I/O check](../docs/architecture.md#sans-io) starts
-at every function in a marked module, including private helpers, and follows
-calls into providers.
+native builds. The [purity check](../docs/architecture.md#sans-io) follows calls across modules.
 
 ## Render a staged HTML template
 
 The [Hiccup template compiler](html_template/README.md) turns
 [page.html.sexp](html_template/page.html.sexp) into a [pure Blade renderer](html_template/page.blade).
-Build the checked-in renderer with [Html](../src/std/html.blade) and the
-[demo](html_template/page_demo.blade). No template parser runs at startup.
+The [demo](html_template/page_demo.blade) needs [Html](../src/std/html.blade), not a parser.
 
 ```sh
 ex=examples/html_template
@@ -98,9 +114,8 @@ Look for `&lt;Hello&gt;` in the heading. The demo passes `<Hello>` as text.
 
 ## Inspect a Multiboot2 guest
 
-[MetalImage](unikernel/image.blade) is a `(pure)` module. `build-image` takes
-a zeroed 24,576-byte buffer. `inspect-image` checks the headers, code,
-padding, page tables and descriptor tables. [Metal](unikernel/metal.blade)
+The `(pure)` module [MetalImage](unikernel/image.blade) builds and inspects
+an image in a zeroed 24,576-byte buffer. [Metal](unikernel/metal.blade)
 handles Linux I/O and declares the host and hardware assumptions.
 
 ```sh
@@ -108,7 +123,6 @@ handles Linux I/O and declares the host and hardware assumptions.
 build/metal build/metal.elf
 ```
 
-The script deliberately lowers a stack bound, so expect one E008 diagnostic.
-It runs `build/metal` without arguments to write the guest to
-`build/metal.elf`. Passing a path checks that file instead. Success is
-silent. Neither command boots the guest. Do not run the guest on the host.
+Expect one E008 diagnostic from the script's stack test. It runs `build/metal`
+without arguments to write the image. Passing a path checks the file instead.
+Do not run the guest on the host.
