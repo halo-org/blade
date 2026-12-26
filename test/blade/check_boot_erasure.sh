@@ -2,8 +2,7 @@
 # Compare images within each backend. Across backends, compare exact stdout
 # and exit status against independent answers, including embedded NULs.
 set -f
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 umask 077
 fixture=test/blade/boot_erasure_parity.blade
 vm=$bin/lisp0
@@ -11,6 +10,7 @@ project=test/blade/lisp0_check.lisp
 images=0 runs=0 controls=0
 fail() { printf 'boot erasure (%s): %s\n' "$tier" "$*" >&2; exit 1; }
 compile() {
+    rm -f "$2" || exit $?
     case $tier in
         boot) "$vm" boot/boot.lisp "$1" -o "$2"; chmod +x "$2" ;;
         dev) "$bin/blade1" --mode=dev "$1" -o "$2" ;;
@@ -109,7 +109,6 @@ for tier in boot dev release; do
     run 23 "$d/empty" "$d/plain.elf"
     run 24 "$d/empty" "$d/code.elf"
     run 23 "$d/empty" "$d/guard.elf"
-    rm -f "$d/by.elf"
     if [ "$tier" = boot ]; then
         compile "$d/evidence" "$d/by.elf"
         same "$d/plain.elf" "$d/guard.elf" assert
