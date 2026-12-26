@@ -9,24 +9,9 @@
     (a u32 12)
     (b u32 16))
 
-  (enum Obligation u32
-    (Range 1)
-    (Index 2)
-    (Nonzero 3)
-    (Shift 4)
-    (Init 5)
-    (Preserve 6)
-    (Nonnegative 7)
-    (Decrease 8)
-    (Postcondition 9)
-    (Assertion 10)
-    (CallPre 11)
-    (ReturnPost 12)
-    (LoopEntry 13)
-    (LoopStep 14)
-    (LoopRank 15)
-    (SliceBound 16)
-    (UnsignedSafety 17))
+  (meta obligations
+    "1 Range, 2 Index, 3 Nonzero, 4 Shift, 5 Init, 6 Preserve, 7 Nonnegative, 8 Decrease, 9 Postcondition, 10 Assertion."
+    "MIR opcodes 34..40 encode 11 CallPre, 12 ReturnPost, 13 LoopEntry, 14 LoopStep, 15 LoopRank, 16 SliceBound, 17 UnsignedSafety.")
 
   (meta induction
     "Project an unsigned unit descent as fuel minus completed iterations. The four VCs bind the phi, guard and latch; the step comes from the checked source transition.")
@@ -70,7 +55,7 @@
 
   (fn vcgen (params (code (slice Inst)) (end u32) (out (mut-slice VC))) u32
     (uses (read code) (write out))
-    (bounds (stack 176) (steps 50000000))
+    (bounds (stack 184) (steps 50000000))
     (spec
       (requires (Mir.well_formed_ssa code end) (<= end 65535) (disjoint code out))
       (ensures
@@ -95,6 +80,7 @@
           (let b row.b)
           (when (== op 23) (body (set! block pc)))
           (when (or (== block 0) (or (== op 0) (> op 40))) (body (return 0)))
+          (let loop-claim (or (== op 30) (== op 31)))
           (var primary u32 0)
           (var secondary u32 0)
           (when (> op 33)
@@ -112,7 +98,7 @@
             (body
               (set! primary 4)
               (set! secondary (u32 (== op 8)))))
-          (when (or (== op 30) (== op 31))
+          (when loop-claim
             (body
               (set! primary (+ 5 (* 2 (- op 30))))
               (set! secondary (+ primary 1))))
@@ -122,9 +108,7 @@
             (body
               (when (or (== a 0) (>= a pc)) (body (return 0)))
               (when (and (< primary 9) (or (== b 0) (>= b pc))) (body (return 0)))
-              (when (and (or (== op 30) (== op 31)) (!= (field (at code b) op) 23))
-                (body
-                  (return 0)))
+              (when (and loop-claim (!= (field (at code b) op) 23)) (body (return 0)))
               (when (>= (+ next (u32 (!= secondary 0))) (len out)) (body (return 0)))
               (put out next (VC primary pc block a b))
               (set! next (+ next 1))
@@ -143,25 +127,21 @@
       (when (not (numeric ty)) (body (return 0xffffffffffffffff)))
       (return (>> (u64 0xffffffffffffffff) (- 64 (width ty))))))
 
-  (fn negateBits (params (x u64) (mask u64)) u64
-    (bounds (stack 24) (steps 16))
-    (spec
-      (requires (<= x mask))
-      (ensures (<= result mask)))
-
-    (body
-      (when (== x 0) (body (return 0)))
-      (return (+ (- mask x) 1))))
+  (meta signed-bits
+    "Conditional two's-complement negation converts in both directions between a negative bit pattern and its magnitude. Keep zero separate to avoid overflowing mask + 1.")
 
   (fn magnitude (params (x u64) (mask u64) (negative bool)) u64
-    (bounds (stack 56) (steps 64))
+    (bounds (stack 24) (steps 64))
+    (spec
+      (requires (<= x mask))
+      (ensures (<= result mask) (implies (not negative) (== result x))))
 
     (body
-      (when negative (body (return (negateBits x mask))))
-      (return x)))
+      (when (or (not negative) (== x 0)) (body (return x)))
+      (return (+ (- mask x) 1))))
 
   (fn unsafe (params (op u8) (ty u8) (x u64) (y u64)) bool
-    (bounds (stack 160) (steps 512))
+    (bounds (stack 168) (steps 512))
     (spec
       (requires (numeric ty) (<= (max x y) (maskOf ty)))
       (ensures (== result (Vcgen.undefined op ty x y))))
@@ -188,10 +168,8 @@
       (var bound u64 mask)
       (when signed
         (body
-          (set! bound (- sign 1))
-          (when (or (and (== op 5) (!= nx ny)) (and (!= op 5) nx))
-            (body
-              (set! bound sign)))))
+          (let negative (!= nx (and (== op 5) ny)))
+          (set! bound (- sign (u64 (not negative))))))
       (let a (magnitude x mask nx))
       (let b (magnitude y mask ny))
       (when (== op 5) (body (return (and (!= b 0) (> a (/ bound b))))))
@@ -212,11 +190,11 @@
       (let ny (!= (& y sign) 0))
       (when (== op 3)
         (body
-          (when (> x (- mask y)) (body (return (- x (negateBits y mask)))))
+          (when (> x (- mask y)) (body (return (- x (magnitude y mask true)))))
           (return (+ x y))))
       (when (== op 4)
         (body
-          (when (< x y) (body (return (negateBits (- y x) mask))))
+          (when (< x y) (body (return (magnitude (- y x) mask true))))
           (return (- x y))))
       (when (<= op 7)
         (body
@@ -226,8 +204,7 @@
           (when (== op 5) (body (set! z (* a b))))
           (when (== op 6) (body (set! z (/ a b))))
           (when (== op 7) (body (set! z (% a b))))
-          (when (!= nx (and ny (!= op 7))) (body (return (negateBits z mask))))
-          (return z)))
+          (return (magnitude z mask (!= nx (and ny (!= op 7)))))))
       (when (== op 8) (body (return (<< x y))))
       (when (== op 9)
         (body
@@ -327,9 +304,9 @@
           (when (and (== op 24) (== (at values a) 0)) (body (set! next b)))
           (when (== op 25) (body (set! next a)))
           (when (and (== op 28) (== (at values a) 0)) (body (return 0)))
-          (when (or (== op 29) (or (== op 30) (== op 32)))
+          (when (and (or (== op 29) (or (== op 30) (== op 32))) (== (at values a) 0))
             (body
-              (when (== (at values a) 0) (body (return pc)))))
+              (return pc)))
           (when (== op 31)
             (body
               (let rank (at values a))
