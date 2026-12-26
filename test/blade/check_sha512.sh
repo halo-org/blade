@@ -1,14 +1,7 @@
 #!/bin/sh
 # Supply a bootstrap directory or build one from scratch.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-bin=${1:-$d/build}
-if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
-cc=$bin/blade_rel
+. "${0%/*}/check_common.sh"
+private_build "$@"
 lib=src/std/sha512.blade
 vectors=test/blade/std_sha512.blade
 entry=test/blade/ct_verify_sha512.blade
@@ -57,37 +50,26 @@ while IFS= read -r line; do
     printf '%s\n' "$line"
 done <"$entry" >"$d/secret.blade"
 
-verify() {
-    for verifier in "$bin/blade1" "$cc"; do
-        status=0
-        "$verifier" verify "$2" || status=$?
-        if [ "$status" != "$1" ]; then
-            echo "$verifier verify $2: expected $1, got $status" >&2
-            exit 1
-        fi
-    done
-}
-
 # Enforce publication as well as independent verification of both tiers.
 "$cc" build --nonfunc "$lib" "$vectors" -o "$d/gated"
 "$d/gated"
 "$cc" build --nonfunc "$lib" "$entry" -o "$d/closed"
-verify 0 "$d/closed"
+verify_both 0 "$d/closed"
 "$d/closed"
 for mode in dev release; do
     case $mode in dev) compiler=$bin/blade1 ;; release) compiler=$cc ;; esac
     "$compiler" "--mode=$mode" --nonfunc "$lib" "$vectors" -o "$d/vectors"
     "$d/vectors"
     "$compiler" "--mode=$mode" --nonfunc "$lib" "$entry" -o "$d/ct"
-    verify 0 "$d/ct"
+    verify_both 0 "$d/ct"
     "$d/ct"
     printf 'x' >>"$d/ct"
-    verify 8 "$d/ct"
+    verify_both 8 "$d/ct"
     "$compiler" "--mode=$mode" --nonfunc "$lib" "$d/secret.blade" -o "$d/secret"
     "$d/secret"
-    verify 8 "$d/secret"
+    verify_both 8 "$d/secret"
     "$compiler" "--mode=$mode" --nonfunc "$d/stack.blade" "$entry" -o "$d/stack"
-    verify 8 "$d/stack"
+    verify_both 8 "$d/stack"
     status=0
     "$compiler" "--mode=$mode" --nonfunc "$d/steps.blade" "$entry" \
         -o "$d/rejected" 2>"$d/error" || status=$?

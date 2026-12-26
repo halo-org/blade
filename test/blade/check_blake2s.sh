@@ -1,17 +1,10 @@
 #!/bin/sh
 # No arguments: cold bootstrap. Pass a bootstrap directory to reuse a build.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-bin=${1:-$d/build}
-if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
+. "${0%/*}/check_common.sh"
+private_build "$@"
 lib=src/std/blake2s.blade
 vectors=test/blade/std_blake2s.blade
 entry=test/blade/ct_verify_blake2s.blade
-cc=$bin/blade_rel
 "$cc" core "$lib" "$vectors" "$entry"
 "$cc" audit "$lib" >"$d/audit"
 grep -Fxq 'trust Blake2s' "$d/audit"
@@ -24,21 +17,7 @@ done
 
 # Lower only the public function's structural budget by one step. A strict
 # rejection must identify that function and must not publish an image.
-reduce=no
-while IFS= read -r line; do
-    case $line in
-        '  (fn blake2s '*) reduce=yes ;;
-        '    (bounds '*)
-            if [ "$reduce" = yes ]; then
-                steps=${line##* }
-                steps=${steps%%')'*}
-                printf '%s %d))\n' "${line% *}" "$((steps - 1))"
-                reduce=no
-                continue
-            fi ;;
-    esac
-    printf '%s\n' "$line"
-done <"$lib" >"$d/short.blade"
+lower_bound blake2s steps <"$lib" >"$d/short.blade"
 
 # Also exercise the publication gate on the complete vector runner.
 "$cc" build --nonfunc "$lib" "$vectors" -o "$d/gated"
@@ -50,8 +29,7 @@ for mode in dev release; do
     # Verify the complete library called in both keyed and unkeyed modes.
     # The vector runner branches on test outcomes outside the CT library.
     "$compiler" "--mode=$mode" --nonfunc "$lib" "$entry" -o "$d/ct"
-    "$bin/blade1" verify "$d/ct"
-    "$cc" verify "$d/ct"
+    verify_both 0 "$d/ct"
     "$d/ct"
     status=0
     "$compiler" "--mode=$mode" --nonfunc "$d/short.blade" "$entry" \

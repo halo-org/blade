@@ -1,13 +1,8 @@
 #!/bin/sh
 # Run the same protocol and byte-level ABI probes in all native tiers.
-set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-[ -x "$bin/blade_rel" ] || ./bootstrap.sh "$bin"
-d=$(mktemp -d "$bin/rich-enums.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+set -f
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 set -- test/blade/rich_enums.blade test/blade/rich_protocol.blade
 ./check.sh --built "$bin" "$@" >/dev/null
 runs=0 audits=0 controls=0

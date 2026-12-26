@@ -1,12 +1,6 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-bin=${1:-$d/build}
-if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
+. "${0%/*}/check_common.sh"
+private_build "$@"
 lib=src/std/checksum.blade
 vectors=test/blade/std_checksum.blade
 ./check.sh --built "$bin" "$lib" "$vectors" >/dev/null
@@ -21,8 +15,7 @@ for mode in --mode=dev build --mode=release; do
     # Verify both Dev and the audited Release build with each verifier.
     # Raw optimized Release is an additional functional parity check.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/strict"
-        "$bin/blade_rel" verify "$d/strict"
+        verify_both 0 "$d/strict"
     fi
     "$d/strict"
     runs=$((runs + 1))
@@ -32,21 +25,7 @@ done
 controls=0
 while read -r tag name rest; do
     [ "$tag" = '(fn' ] || continue
-    reduce=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $name "*) reduce=yes ;;
-            '    (bounds '*)
-                if [ "$reduce" = yes ]; then
-                    steps=${line##* }
-                    steps=${steps%%')'*}
-                    printf '%s %d))\n' "${line% *}" "$((steps - 1))"
-                    reduce=no
-                    continue
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/short.blade"
+    lower_bound "$name" steps <"$lib" >"$d/short.blade"
     code=0
     "$bin/blade_rel" build --nonfunc "$d/short.blade" "$vectors" \
         -o "$d/rejected" 2>"$d/error" || code=$?

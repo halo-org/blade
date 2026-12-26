@@ -1,15 +1,9 @@
 #!/bin/sh
 # A concrete control generated from the six fixed, canonical fixture bodies.
 # No compiler output is used to infer the arguments or helper call targets.
-set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-bin=${1:-$d/bin}
-if [ "$#" = 0 ]; then ./bootstrap.sh "$bin"; fi
-cc=$bin/blade_rel
+set -f
+. "${0%/*}/check_common.sh"
+private_build "$@"
 lib=test/blade/generics_fn.blade
 run=test/blade/generics_run.blade
 for f in "$lib" "$run"; do
@@ -75,8 +69,7 @@ for mode in dev release; do
     "$compiler" "--mode=$mode" --nonfunc "$run" "$lib" -o "$d/program"
     "$compiler" "--mode=$mode" --nonfunc "$run" "$d/concrete" -o "$d/base"
     cmp "$d/base" "$d/program"
-    "$bin/blade1" verify "$d/program"
-    "$cc" verify "$d/program"
+    verify_both 0 "$d/program"
     "$d/program"
 done
 "$cc" audit --status "$lib" "$run" >"$d/status"

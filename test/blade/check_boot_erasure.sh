@@ -1,15 +1,10 @@
 #!/bin/sh
 # Compare images within each backend. Across backends, compare exact stdout
 # and exit status against independent answers, including embedded NULs.
-set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-[ -x "$bin/blade_rel" ] || ./bootstrap.sh "$bin"
+set -f
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 umask 077
-d=$(mktemp -d "$bin/erasure.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
 fixture=test/blade/boot_erasure_parity.blade
 vm=$bin/lisp0
 project=test/blade/lisp0_check.lisp

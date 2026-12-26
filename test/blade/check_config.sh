@@ -1,12 +1,8 @@
 #!/bin/sh
-set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-[ -x "$bin/blade_rel" ] || ./bootstrap.sh "$bin"
-d=$(mktemp -d "$bin/config.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+set -f
+export CDPATH=
+. "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/config.blade
 suite=test/blade/std_config.blade
 set -- src/std/io.blade src/std/utf8.blade
@@ -22,8 +18,7 @@ for mode in --mode=dev build --mode=release; do
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc --invariants "$@" "$lib" "$suite" -o "$d/test"
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/test"
-        "$bin/blade_rel" verify "$d/test"
+        verify_both 0 "$d/test"
         audits=$((audits + 2))
     fi
     "$d/test"
@@ -65,28 +60,12 @@ done
 
 # Step counts charge called functions and loop bounds. Stack controls
 # exercise the native verifier independently of the source checker.
-reduce() {
-    active=no
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $target"|"  (fn $target "*) active=yes ;;
-            '    (bounds '*)
-                if [ "$active" = yes ]; then
-                    tail=${line#*"($1 "}
-                    cost=${tail%%")"*}
-                    line=${line%"$tail"}$((cost-1))${tail#"$cost"}
-                    active=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib"
-}
 for target in config-init name-ok same-name config-find trim unescape quoted read-value \
     separator assignment lines config-parse emit literal escape write-text write-value render config-write; do
-    reduce steps >"$d/less.blade"
+    lower_bound "$target" steps <"$lib" >"$d/less.blade"
     reject 53 "$bin/blade_rel" build --nonfunc "$@" "$d/less.blade" "$suite" -o "$d/bad"
     grep -Fxq "steps budget: $target" "$d/error"
-    reduce stack >"$d/less.blade"
+    lower_bound "$target" stack <"$lib" >"$d/less.blade"
     reject 8 "$bin/blade_rel" build --nonfunc "$@" "$d/less.blade" "$suite" -o "$d/bad"
 done
 printf 'config_runs=%d config_audits=%d config_raw_bytes=256 config_controls=%d\n' "$runs" "$audits" "$controls"
