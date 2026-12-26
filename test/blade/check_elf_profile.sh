@@ -1,11 +1,9 @@
 #!/bin/sh
 # Run after ./bootstrap.sh build. Only the profiler runs, never the input ELF.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-d=$(mktemp -d build/profile-test.XXXXXXXX)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
+check_workspace build/profile-test.XXXXXXXX
 cc=build/blade_rel
 src=bench/elf_profile.blade
 "$cc" fmt "$src" >"$d/canonical"
@@ -25,9 +23,11 @@ BLADE
 for mode in build --mode=release; do
     first=198
     if [ "$mode" = --mode=release ]; then first=168; fi
+    rm -f "$d/elf"
     "$cc" "$mode" --nonfunc "$d/input" -o "$d/elf"
     "$d/profile" "$d/elf" >"$d/report"
     size=$(wc -c <"$d/elf")
+    case $size in ''|0*|*[!0-9]*) exit 1 ;; esac
     table=$((size-64))
     stub=$((table-28))
     {
@@ -47,26 +47,46 @@ for mode in build --mode=release; do
         test "$last" = "3 2 $((first+width)) $width 80"
         test "$((first+2*width))" -eq "$main"
     } <"$d/report"
-    test "$(wc -l <"$d/report")" -eq 5
+    expect_output 5 wc -l <"$d/report"
 done
 
 # The full table must account for every function byte, in descending order.
 "$d/profile" "$cc" >"$d/top"
-test "$(wc -l <"$d/top")" -eq 22
+expect_output 22 wc -l <"$d/top"
 ./bench/profile_size.sh "$cc" --all >"$d/all"
 {
-    read -r total code trailer count bytes peak
+    IFS= read -r header
     read -r columns
-    n=0 sum=0 prev=$(wc -c <"$cc")
+    test "$columns" = 'rank id start size declared_stack'
+    total=$(wc -c <"$cc")
+    case $total in ''|0*|*[!0-9]*) exit 1 ;; esac
+    n=0 sum=0 peak=0 prev=$total
     while read -r rank id start width stack; do
+        for field in "$rank" "$id" "$start" "$width" "$stack"; do
+            case $field in ''|0?*|*[!0-9]*) exit 1 ;; esac
+        done
         n=$((n+1))
         test "$rank" -eq "$n"
+        test "$width" -gt 0
         test "$width" -le "$prev"
+        if [ "$stack" -gt "$peak" ]; then peak=$stack; fi
         if [ "$width" -eq "$prev" ]; then test "$id" -gt "$previous_id"; fi
         prev=$width previous_id=$id sum=$((sum+width))
     done
-    test "$count $bytes" = "fn_count=$n function_bytes=$sum"
+    test "$n" -ge 20
+    trailer=$((16*n+16))
+    sizes="total_bytes=$total code_bytes=$((total-120-trailer)) trailer_bytes=$trailer"
+    test "$header" = "$sizes fn_count=$n function_bytes=$sum max_declared_stack=$peak"
 } <"$d/all"
+expect_output "$((n+2))" wc -l <"$d/all"
+# The default view must be the header and the first twenty ranked rows.
+i=0
+while [ "$i" -lt 22 ]; do
+    IFS= read -r line
+    printf '%s\n' "$line"
+    i=$((i+1))
+done <"$d/all" >"$d/prefix"
+cmp "$d/prefix" "$d/top"
 
 controls=0
 reject() {
@@ -78,13 +98,18 @@ reject() {
 }
 reject "$src"
 dd if="$d/elf" of="$d/bad" bs=1 count=$((size-1)) 2>/dev/null
+expect_output "$((size-1))" wc -c <"$d/bad"
 reject "$d/bad"
 cat "$d/elf" "$d/elf" >"$d/bad"
+expect_output "$((size*2))" wc -c <"$d/bad"
 reject "$d/bad"
 # Damage the ELF class, thunk link, first offset, policy, count and magic.
+printf '\377' >"$d/byte"
 for offset in 4 128 "$table" $((table+4)) $((size-16)) $((size-1)); do
+    rm -f "$d/bad"
     cp "$d/elf" "$d/bad"
-    printf '\377' | dd of="$d/bad" bs=1 seek="$offset" conv=notrunc 2>/dev/null
+    cmp "$d/elf" "$d/bad"
+    dd if="$d/byte" of="$d/bad" bs=1 seek="$offset" conv=notrunc 2>/dev/null
     reject "$d/bad"
 done
 printf 'profile_rows=%s profile_controls=%s\n' "$n" "$controls"

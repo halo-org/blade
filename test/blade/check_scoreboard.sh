@@ -1,11 +1,9 @@
 #!/bin/sh
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 mkdir -p build
-d=$(mktemp -d build/scoreboard.XXXXXXXX)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace build/scoreboard.XXXXXXXX
 
 # Exercise the unpinned path even on developer hosts with taskset installed.
 mkdir "$d/bin"
@@ -22,7 +20,8 @@ if [ "$#" -eq 0 ]; then stripped ./bootstrap.sh "$bin"; fi
 fail() { printf 'scoreboard %s: %s\n' "$format" "$*" >&2; exit 1; }
 expect() {
     IFS= read -r actual || fail "missing row: $1"
-    printf '%s\n' "$actual" | grep -Eq "^$1$" || fail "unexpected row: $actual"
+    printf '%s\n' "$actual" >"$d/row"
+    grep -Exq "$1" "$d/row" || fail "unexpected row: $actual"
 }
 
 # Match the full wire format, including the types of present fields, the
@@ -41,8 +40,9 @@ row() {
         audit|loc) count=${3:-$positive} ;;
     esac
     case $format in
-        json) expect "$(printf "$json" "$1" "$2" "${bytes:-null}" "${ms:-null}" \
-                  "${samples:-null}" "${count:-null}" "${fixed:-null}" "$comma")" ;;
+        json) pattern=$(printf "$json" "$1" "$2" "${bytes:-null}" "${ms:-null}" \
+                  "${samples:-null}" "${count:-null}" "${fixed:-null}" "$comma")
+              expect "$pattern" ;;
         csv) expect "$1,$2,$bytes,$ms,,$samples,unpinned,$count,$fixed,,," ;;
         table) expect "$1 +$2 +${count:--} +${bytes:--} +${ms:--} +- +${samples:--}" ;;
     esac
@@ -66,6 +66,7 @@ validate() {
     for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
         [ -s "$bin/$stage" ] || fail "missing or empty reference stage: $stage"
         size=$(wc -c <"$bin/$stage")
+        case $size in ''|0*|*[!0-9]*) fail "bad size for $stage" ;; esac
         row stage "$stage" "$size"
         case $stage in
             hex0|asm0) seed_bytes=$((seed_bytes + size)) ;;
@@ -84,6 +85,7 @@ validate() {
     row audit public_trust_view_lines
     row audit spec_audit_lines
     lines=$(wc -l <boot/boot.lisp)
+    case $lines in ''|0*|*[!0-9]*) fail 'bad boot line count' ;; esac
     row loc 'boot[.]lisp' "$lines"
     for ext in blade lisp asm hex ebnf c h; do row loc "$ext"; done
     comma=
