@@ -11,7 +11,7 @@ fi
 # Keep binary bytes (especially NUL) out of shell variables. POSIX printf
 # accepts octal escapes in %b and hex integer operands for %o.
 decode() (
-    set -f; set --
+    set -f
     IFS=$(printf ' \t\v\f\r')
     digits=
     while IFS= read -r line || [ -n "$line" ]; do
@@ -37,30 +37,29 @@ chmod +x "$D/asm0"
 "$D/asm0" < lisp/lisp0.asm > "$D/lisp0"
 chmod +x "$D/lisp0"
 
-"$D/lisp0" boot/boot.lisp src/*.blade -o "$D/blade0"
+set -- src/*.blade
+"$D/lisp0" boot/boot.lisp "$@" -o "$D/blade0"
 chmod +x "$D/blade0"
 
 # Build the first image of each tier in parallel. Wait on failure too,
 # so no background compiler can keep writing after the driver exits.
 trap 'wait' 0
-"$D/blade0" --mode=release src/*.blade -o "$D/blade_rel0" &
+"$D/blade0" --mode=release "$@" -o "$D/blade_rel0" &
 release=$!
-"$D/blade0" --mode=dev src/*.blade -o "$D/blade1"
+"$D/blade0" --mode=dev "$@" -o "$D/blade1"
 wait "$release"
 
 # Verify both first images while rebuilding them. The extra Release
 # build from blade1 must also match the verified Release image.
-"$D/blade_rel0" --mode=release src/*.blade -o "$D/blade_rel2" &
+"$D/blade_rel0" --mode=release "$@" -o "$D/blade_rel2" &
 release=$!
-"$D/blade1" --mode=dev src/*.blade -o "$D/blade2" &
+"$D/blade1" --mode=dev "$@" -o "$D/blade2" &
 dev=$!
-"$D/blade1" --mode=release src/*.blade -o "$D/blade_rel" &
+"$D/blade1" --mode=release "$@" -o "$D/blade_rel" &
 from_dev=$!
 "$D/blade1" verify "$D/blade1"
 "$D/blade_rel0" verify "$D/blade_rel0"
-wait "$dev"
-wait "$release"
-wait "$from_dev"
+for pid in "$dev" "$release" "$from_dev"; do wait "$pid"; done
 cmp "$D/blade1" "$D/blade2"
 cmp "$D/blade_rel" "$D/blade_rel0"
 cmp "$D/blade_rel" "$D/blade_rel2"

@@ -14,8 +14,7 @@ build=
 record() {
     case $1 in *'
 '*) echo 'newline in source path' >&2; exit 1;; esac
-    printf '%s
-' "$1" >>"$tmp/files"
+    printf '%s\n' "$1" >>"$tmp/files"
     count=$((count+1))
 }
 walk() {
@@ -71,6 +70,13 @@ unproved_export=0
 unproved_bounds=0
 : >"$tmp/all-view"
 
+# Require identical trust views and proof reports in both modes.
+audit_pair() {
+    "$blade" audit "$@" >"$tmp/view"
+    "$build/blade1" audit "$@" >"$tmp/dev-view"
+    cmp "$tmp/view" "$tmp/dev-view" >&2
+}
+
 check_group() {
     if [ "$core" = yes ]; then
         "$blade" check "$@"
@@ -80,10 +86,7 @@ check_group() {
         "$blade" fmt "$file" >"$tmp/fmt"
         cmp "$file" "$tmp/fmt" >&2 || { echo "not canonical: $file" >&2; exit 1; }
     done
-    "$blade" audit "$@" >"$tmp/view"
-    # Require identical compact headers, invariants and trust in both modes.
-    "$build/blade1" audit "$@" >"$tmp/dev-view"
-    cmp "$tmp/view" "$tmp/dev-view" >&2
+    audit_pair "$@"
     while read -r tag name rest; do
         case $tag in
             module)
@@ -101,21 +104,22 @@ check_group() {
                 done ;;
         esac
     done <"$tmp/view"
-    # Keep stdout byte-identical to the public trust view.
-    "$blade" audit --status "$@" >"$tmp/status"
-    "$build/blade1" audit --status "$@" >"$tmp/dev-status"
-    cmp "$tmp/status" "$tmp/dev-status" >&2
-    summary=$(grep '^proved_clauses=' "$tmp/status")
+    cat "$tmp/view" >>"$tmp/all-view"
+    audit_pair --status "$@"
+    summary=$(grep '^proved_clauses=' "$tmp/view")
     old_ifs=$IFS
     IFS='= '
     set -- $summary
     IFS=$old_ifs
-    [ "$1" = proved_clauses ] && [ "$3" = unproved_clauses ] &&         [ "$5" = unproved_export_clauses ] && [ "$7" = unproved_bounds ]
+    [ "$#" = 8 ]
+    [ "$1" = proved_clauses ]
+    [ "$3" = unproved_clauses ]
+    [ "$5" = unproved_export_clauses ]
+    [ "$7" = unproved_bounds ]
     proved=$((proved + $2))
     unproved=$((unproved + $4))
     unproved_export=$((unproved_export + $6))
     unproved_bounds=$((unproved_bounds + $8))
-    cat "$tmp/view" >>"$tmp/all-view"
 }
 
 if [ "$count" = 0 ]; then
@@ -126,27 +130,23 @@ if [ "$count" = 0 ]; then
     sizes="$sizes = $(grouped "$((hex + asm))"). Lisp0: $(grouped "$lisp") bytes."
     for doc in "$root/README.md" "$root/docs/architecture.md"; do
         if [ "$(grep '^Seed bytes:' "$doc")" != "$sizes" ]; then
-            printf '%s: expected %s
-' "$doc" "$sizes" >&2
+            printf '%s: expected %s\n' "$doc" "$sizes" >&2
             exit 1
         fi
     done
-    # Audit the compiler and stdlib as separate closed groups when src/ exceeds 64 files.
-    set --
-    for path in "$root/src"/*.blade; do
-        if [ -f "$path" ]; then set -- "$@" "$path"; fi
+    # Keep each closed group within the compiler's file limit.
+    for dir in "$root/src" "$root/src/std"; do
+        set --
+        for path in "$dir"/*.blade; do
+            if [ -f "$path" ]; then set -- "$@" "$path"; fi
+        done
+        if [ "$dir" = "$root/src" ] || [ "$#" -gt 0 ]; then check_group "$@"; fi
     done
-    check_group "$@"
-    set --
-    for path in "$root/src/std"/*.blade; do
-        if [ -f "$path" ]; then set -- "$@" "$path"; fi
-    done
-    if [ "$#" -gt 0 ]; then check_group "$@"; fi
 else
     set --
     while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"
     check_group "$@"
 fi
-printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d
-'     "$proved" "$unproved" "$unproved_export" "$unproved_bounds" >&2
+printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d\n' \
+    "$proved" "$unproved" "$unproved_export" "$unproved_bounds" >&2
 cat "$tmp/all-view"
