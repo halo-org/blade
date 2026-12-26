@@ -7,7 +7,9 @@ reactor=src/std/reactor.blade
 corpus=test/blade/async_corpus.blade
 dst=test/blade/async_dst.blade
 live=test/blade/async_live.blade
-./check.sh --built "$bin" "$frames" "$reactor" "$corpus" "$dst" "$live" >/dev/null
+# Check each caller of Frames with its own main and import closure.
+./check.sh --built "$bin" "$frames" "$corpus" "$dst" >/dev/null
+./check.sh --built "$bin" "$frames" "$reactor" "$corpus" "$live" >/dev/null
 "$cc" audit "$frames" "$reactor" >"$d/audit"
 grep -Fxq 'trust Frames' "$d/audit"
 grep -Fxq 'trust Reactor Reactor.sys_socketpair Reactor.sys_shutdown Reactor.sys_sendto Reactor.sys_epoll_create1 Reactor.sys_epoll_ctl Reactor.sys_epoll_wait' "$d/audit"

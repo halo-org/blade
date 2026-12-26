@@ -15,7 +15,7 @@ fi
 
 # The audit reports contract status separately from structural cost checks.
 # Passing the vectors is not a proof of the RFC predicates.
-"$bin/blade_rel" audit --status "$lib" >"$d/status"
+"$bin/blade_rel" audit --status "$utf" "$lib" >"$d/status"
 grep -Fxq 'export fn Cbor.cbor-valid' "$d/status"
 
 reject() {

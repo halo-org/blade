@@ -56,6 +56,10 @@ while IFS= read -r file; do
         *)
             set -- "$@" "$file"
             case $file in
+                src/std/cbor.blade|src/std/json.blade)
+                    "$blade" audit "$file" src/std/utf8.blade >"$tmp/view" ;;
+                src/std/config.blade)
+                    "$blade" audit "$file" src/std/io.blade src/std/utf8.blade >"$tmp/view" ;;
                 examples/sans_io/replay.blade)
                     "$blade" audit "$file" examples/sans_io/rpc.blade >"$tmp/view" ;;
                 *) "$blade" audit "$file" >"$tmp/view" ;;
