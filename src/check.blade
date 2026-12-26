@@ -439,13 +439,21 @@
       (set! frame.frameSize (- frame.frameSize amount))
       (return true)))
 
-  (fn heap-limit (params (ns (slice Node)) (f (slice Fact)) (b u32)) u64
+  (fn budget-value
+    (params (ns (slice Node)) (f (slice Fact)) (b u32) (tag u32) (fallback u64)) u64
     (uses (read ns f))
-    (bounds (stack 64) (steps 128))
+    (bounds (stack 80) (steps 2048))
 
     (body
-      (when (!= (kind ns (+ b 3)) 32) (body (return 0)))
-      (return (field (at f (+ b 4)) value))))
+      (when (!= (kind ns b) TokBounds) (body (return fallback)))
+      (var j u32 (+ b 1))
+      (while (< j (end ns b))
+        (decreases (- (end ns b) j))
+        (body
+          (when (== (kind ns j) tag) (body (return (field (at f (+ j 1)) value))))
+          (set! j (end ns j))))
+
+      (return fallback)))
 
   (fn signature (params (src (slice u8)) (ns (slice Node)) (f (mut-slice Fact)) (i u32))
     bool
@@ -463,9 +471,9 @@
       (var usesAt u32 (end ns ret))
       (when (== (kind ns usesAt) 39) (body (set! usesAt (end ns usesAt))))
       (var b u32 usesAt)
-      (when (!= (kind ns b) TokBounds) (body (set! b (end ns b))))
+      (when (== (kind ns b) 59) (body (set! b (end ns b))))
       (set! node.saved b)
-      (set! node.frameSize (field (at f (+ b 2)) value))
+      (set! node.frameSize (budget-value ns f b 55 1048576))
       (var j u32 (+ i 3))
       (while (< j ret)
         (invariant (<= j ret))
@@ -501,7 +509,7 @@
           (when (== access 3) (body (set! alloc true)))
           (set! j n.end)))
 
-      (return (or alloc (== (heap-limit ns f b) 0)))))
+      (return (or alloc (== (budget-value ns f b 32 0) 0)))))
 
   (fn typed (params (dst (ref Fact)) (t u32)) bool
     (uses (write dst))
@@ -534,10 +542,13 @@
       (let fnid (resolve f name))
       (when (!= (kind ns fnid) TokFn) (body (return false)))
       (let budget (field (at f fnid) saved))
-      (let stack (field (at f (+ budget 2)) value))
+      (let stack (budget-value ns f budget 55 (field (at f fnid) value)))
+      (when (> stack (field (at f node.fnid) value))
+        (body
+          (set! (field (at f node.fnid) value) stack)))
       (when (> stack (field (at f node.fnid) frameSize)) (body (return false)))
-      (set! node.work (field (at f (- (end ns budget) 1)) value))
-      (set! node.heapSize (heap-limit ns f budget))
+      (set! node.work (budget-value ns f budget 56 (field (at f fnid) work)))
+      (set! node.heapSize (budget-value ns f budget 32 0))
       (let stop (end ns i))
       (let paramsEnd (end ns (+ fnid 2)))
       (var p u32 (+ fnid 3))
@@ -825,7 +836,7 @@
       (f (mut-slice Fact))
       (out (mut-slice u64))) u64
     (uses (read src ns) (write f out))
-    (bounds (stack 696) (steps 66900000000000))
+    (bounds (stack 712) (steps 66900000000000))
     (spec
       (requires (Parse.valid src ns) (disjoint src ns f out) (>= (len out) 4))
       (ensures (<= result 9) (diagnosed-check src ns f out result)))
@@ -858,9 +869,16 @@
               (when (and (== (kind ns j) TokBody) (== (kind ns p) TokFn))
                 (body
                   (let b (field (at f p) saved))
-                  (let work (field (at f (- (end ns b) 1)) value))
+                  (let work (budget-value ns f b 56 v.work))
+                  (set! (field (at f p) work) work)
+                  (let peak (field (at f p) value))
+                  (let room (field (at f p) frameSize))
+                  (when (> peak room) (body (return (note out 7 b room peak))))
+                  (set!
+                    (field (at f p) value)
+                    (+ peak (- (budget-value ns f b 55 1048576) room)))
                   (when (> v.work work) (body (return (note out 7 b work v.work))))
-                  (let h (heap-limit ns f b))
+                  (let h (budget-value ns f b 32 0))
                   (when (> v.heapSize h) (body (return (note out 7 b h v.heapSize))))
                   (let owner (kind ns (field (at f i) parent)))
                   (let name (+ p 1))
@@ -874,7 +892,7 @@
 
   (fn check (params (src (slice u8)) (ns (slice Node)) (f (mut-slice Fact))) bool
     (uses (read src ns) (write f))
-    (bounds (stack 792) (steps 67000000000000))
+    (bounds (stack 808) (steps 67000000000000))
     (spec
       (requires (Parse.valid src ns) (disjoint src ns f))
       (ensures

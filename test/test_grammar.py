@@ -70,7 +70,7 @@ def negatives():
                  '(struct S (layout 8 8) (inv) (x u64 0))', '(struct S (layout 8 8) (inv true))',
                  '(struct S (layout 8) (a u64 0))', '(enum E u8 (A))', '(enum E u8)',
                  '(type S (slice u32 64))', '(type A (array u8))', '(type S (mut-slice))',
-                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (body))',
+                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (spec) (body))',
                  '(fn run (params) u64 (bounds) (uses) (body))']:
         yield module(decl)
     for decl in ['(meta note true)', '(const N u64 0)', '(type U u64)',
@@ -78,12 +78,12 @@ def negatives():
         yield module(decl+' (axiom late true)')
     yield function()[:-1]+' (axiom late true))'
     for slot in [SPEC+SPEC, PROOF+PROOF, PROOF+SPEC, '(spec)', '(proof)',
-                 '(spec (requires true))', '(spec (requires) (ensures true))',
+                 '(spec (requires true) (requires true))', '(spec (requires) (ensures true))',
                  '(spec (ensures true) (requires true))', '(proof (return n))', '(proof (by))',
                  '(body)', '(requires true)', '(invariant true)', '(uses)']:
         yield function(slots=slot)
-    for bad in ['(stack x)', '', '(bounds (heap 0) (stack 1) (steps 10))',
-                '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
+    for bad in ['(stack x)', '(bounds)', '(bounds (heap 0) (stack 1) (steps 10))',
+                '(bounds (stack 0) (stack 1))', '(bounds (stack -1) (heap 0) (steps 1))']:
         yield function(bounds=bad)
     for stmt in ['(let x)', '(var x)', '(set x 1)', '(set! 3 n)', '(set! (old n) n)',
                  '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1 (return n))',
@@ -110,6 +110,9 @@ def positives():
     for op in '+ * & | ^ and or'.split():
         yield function(f'(return ({op} n n n n))')
     yield function('(return (or true false true))')
+    for bounds in ['', '(bounds (stack 64))', '(bounds (heap 8))', '(bounds (steps 8))',
+                   '(bounds (stack 64) (heap 8))', '(bounds (heap 8) (steps 8))']:
+        yield function(slots='(spec (requires (< n 10)))', bounds=bounds)
     yield module('(effect E (op f (params (a u64)) u64 (uses) (spec (ensures (== result a)))))')
     yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
     yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '

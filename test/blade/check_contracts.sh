@@ -92,11 +92,14 @@ probe 24 "$valid"
 reject 1 "$d/check" "$d/control" "$@" "$d/probe.blade"
 IFS= read -r why <"$d/error"
 [ "$why" = 'contracts: stack mismatch' ]
-probe 16 '(spec (requires true) (ensures (> result 0)))'
+probe 16 '(spec (requires true) (ensures (> ghost 0)))'
 reject 1 "$d/check" "$d/control" "$@" "$d/probe.blade"
 IFS= read -r why <"$d/error"
 [ "$why" = 'contracts: pass' ]
-for spec in '' '(spec (requires false) (ensures (== result n)))' \
+probe 16 ''
+"$blade" audit "$d/probe.blade" >/dev/null
+"$d/check" "$d/control" "$@" "$d/probe.blade" >/dev/null
+for spec in '(spec (ensures (== result result)))' '(spec (requires false) (ensures (== result n)))' \
     '(spec (requires true) (ensures (== n n)))' \
     '(spec (requires true) (ensures (or (> result n) (not (> result n)))))'; do
     probe 16 "$spec"

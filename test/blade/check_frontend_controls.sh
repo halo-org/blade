@@ -54,7 +54,7 @@ for decl in '(axiom)' '(axiom hw)' '(axiom "mmio" true)' '(meta "description")' 
     '(struct S (layout 8 8) (inv) (x u64 0))' '(struct S (layout 8 8) (inv true))' \
     '(struct S (layout 8) (a u64 0))' '(enum E u8 (A))' '(enum E u8)' \
     '(type S (slice u32 64))' '(type A (array u8))' '(type S (mut-slice))' \
-    '(type V (vec u32 x))' '(type T (ref u8 4))' '(fn f (params) u64 (body))' \
+    '(type V (vec u32 x))' '(type T (ref u8 4))' '(fn f (params) u64 (spec) (body))' \
     '(fn run (params) u64 (bounds) (uses) (body))'; do bad mod "$decl"; done
 for decl in '(meta note true)' '(const N u64 0)' '(type U u64)' \
     '(struct S (layout 8 8) (x u64 0))' '(enum E u8 (A 0))'; do
@@ -62,13 +62,13 @@ for decl in '(meta note true)' '(const N u64 0)' '(type U u64)' \
 done
 bad printf %s "${base%?} (axiom late true))"
 for slot in "$spec$spec" "$proof$proof" "$proof$spec" '(spec)' '(proof)' \
-    '(spec (requires true))' '(spec (requires) (ensures true))' \
+    '(spec (requires true) (requires true))' '(spec (requires) (ensures true))' \
     '(spec (ensures true) (requires true))' '(proof (return n))' '(proof (by))' \
     '(body)' '(requires true)' '(invariant true)' '(uses)'; do
     bad fn '(return n)' "$slot"
 done
-for limit in '(stack x)' '' '(bounds (heap 0) (stack 1) (steps 10))' \
-    '(bounds (stack 0) (heap 0))' '(bounds (stack -1) (heap 0) (steps 1))'; do
+for limit in '(stack x)' '(bounds)' '(bounds (heap 0) (stack 1) (steps 10))' \
+    '(bounds (stack 0) (stack 1))' '(bounds (stack -1) (heap 0) (steps 1))'; do
     bad fn '(return n)' '' "$limit"
 done
 for stmt in '(let x)' '(var x)' '(set x 1)' '(set! 3 n)' '(set! (old n) n)' \

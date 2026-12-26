@@ -147,7 +147,6 @@ while read -r tag rest; do
         '(fn')
             case $rest in
                 *'(spec '*) contracts=$((contracts+1)) ;;
-                *) die "missing spec: $rest" ;;
             esac ;;
     esac
 done <"$tmp/public"

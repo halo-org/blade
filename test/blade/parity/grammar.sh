@@ -51,7 +51,7 @@ while IFS= read -r text; do invalid wrap "$text"; done <<'EOF'
 (type S (mut-slice))
 (type V (vec u32 x))
 (type T (ref u8 4))
-(fn f (params) u64 (body))
+(fn f (params) u64 (spec) (body))
 (fn run (params) u64 (bounds) (uses) (body))
 EOF
 while IFS= read -r decl; do invalid wrap "$decl (axiom late true)"; done <<'EOF'
@@ -66,7 +66,7 @@ for slots in "$spec$spec" "$proof$proof" "$proof$spec"; do invalid fn '(return n
 while IFS= read -r slots; do invalid fn '(return n)' "$slots"; done <<'EOF'
 (spec)
 (proof)
-(spec (requires true))
+(spec (requires true) (requires true))
 (spec (requires) (ensures true))
 (spec (ensures true) (requires true))
 (proof (return n))
@@ -78,9 +78,9 @@ while IFS= read -r slots; do invalid fn '(return n)' "$slots"; done <<'EOF'
 EOF
 while IFS= read -r bound; do invalid fn '(return n)' '' "$bound"; done <<'EOF'
 (stack x)
-
+(bounds)
 (bounds (heap 0) (stack 1) (steps 10))
-(bounds (stack 0) (heap 0))
+(bounds (stack 0) (stack 1))
 (bounds (stack -1) (heap 0) (steps 1))
 EOF
 while IFS= read -r stmt; do invalid fn "$stmt"; done <<'EOF'
@@ -164,6 +164,9 @@ EOF
 { printf '%s' "${base% n*} "; "$oracle" r 260 '(not '; printf true; "$oracle" r 264 ')'; } >"$src"
 reject 3 "$blade" fmt "$src"
 valid wrap '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
+for limit in '' '(bounds (stack 64))' '(bounds (heap 8))' '(bounds (steps 8))'     '(bounds (stack 64) (heap 8))' '(bounds (heap 8) (steps 8))'; do
+    valid fn '(return n)' '(spec (requires (< n 10)))' "$limit"
+done
 for slots in '' "$spec" "$proof" "$spec$proof"; do valid fn '(return n)' "$slots"; done
 for op in + - '*' / % == '!=' '<' '<=' '>' '>=' '&' '|' '^' '<<' '>>' and or at; do
     valid fn "(return ($op n 0x1F))"
@@ -183,7 +186,7 @@ valid fn '(match n (case A (body (cond (on true (body)) (body)))))'
 valid fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)'
 valid fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))'
 valid fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
-[ "$bad" = 136 ] && [ "$good" = 36 ] || fail "syntax vector counts: $bad $good"
+[ "$bad" = 136 ] && [ "$good" = 42 ] || fail "syntax vector counts: $bad $good"
 # Export just the table builder from a private copy. Core omits exactly
 # one token (vec), so relax the builder's full-vocabulary count only for it.
 while IFS= read -r line; do

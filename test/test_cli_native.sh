@@ -433,7 +433,10 @@ for post in true false '(== result result)' '(== (field x a) (field x a))' \
     printf '%s (spec (requires true) (ensures %s)) %s\n' "$head" "$post" "$tail" >"$c"
     reject 4 audit "$a" "$b" "$c"
 done
-for clause in '' "$spec (proof (by axiom.ghost))" '(spec (requires false) (ensures (== result x)))' \
+printf '%s %s
+' "$head" "$tail" >"$c"
+"$blade" audit "$a" "$b" "$c" >"$tmp/view"
+for clause in '(spec (ensures (== 1 1)))' "$spec (proof (by axiom.ghost))" '(spec (requires false) (ensures (== result x)))' \
               "$spec (proof (by trust ghost))" "$spec (proof (by admit))"; do
     printf '%s %s %s\n' "$head" "$clause" "$tail" >"$c"
     reject 4 audit "$a" "$b" "$c"

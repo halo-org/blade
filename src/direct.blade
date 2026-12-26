@@ -97,6 +97,7 @@
     (fresh u64)
     (frame-ops bool)
     (std u8)
+    (infer-stack bool)
     (open-head u32)
     (files (mut-slice SourceFile))
     (file-count u64)
@@ -8079,17 +8080,17 @@
           (let d (u64 (at c.decl j)))
           (when (== (kind c d) TokFn)
             (body
-              (let b (slot c d TokBounds))
-              (when (== b 0)
-                (body
-                  (call die-msg c
-                    (+ d 1) 45 "function is missing required '(bounds ...)' declaration"
-                    "no '(bounds ...)' clause on this function"
-                    "add '(bounds (stack N) (steps M))' to this function")))
+              (let b (cost-field c (slot c d TokBounds) 55))
+              (put c.relocs count (u8 (== b 0)))
               (call le o (at c.pc d) 4)
               (call le o (machine-policy c d) 2)
               (call le o (>> (at c.pc d) 32) 2)
-              (call le o (number c (+ b 2)) 8)
+              (if (== b 0)
+                (body
+                  (set! c.infer-stack true)
+                  (call le o 1048576 8))
+                (body
+                  (call le o (number c b) 8)))
               (set! count (+ count 1))))))
 
       (call le o count 8)
@@ -8326,13 +8327,32 @@
 
       (return 0)))
 
-  (fn budget-heap (params (c (ref Driver)) (budget u64)) u64
+  (meta cost-fields
+    "A limit is an optional literal. Return its node, never its value, to distinguish an absent field from an explicit zero.")
+
+  (fn cost-field (params (c (ref Driver)) (budget u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 1136) (steps 4398046511104))
+    (bounds (stack 80) (steps 16384))
 
     (body
-      (when (== (kind c (+ budget 3)) 32) (body (return (number c (+ budget 4)))))
+      (when (== budget 0) (body (return 0)))
+      (var i u64 (+ budget 1))
+      (while (< i (next c budget))
+        (decreases (- (next c budget) i))
+        (body
+          (when (== (kind c i) key) (body (return (+ i 1))))
+          (set! i (next c i))))
+
       (return 0)))
+
+  (fn budget-heap (params (c (ref Driver)) (budget u64)) u64
+    (uses (read c))
+    (bounds (stack 1144) (steps 4398046511104))
+
+    (body
+      (let i (cost-field c budget 32))
+      (when (== i 0) (body (return 0)))
+      (return (number c i))))
 
   (fn charge-cost
     (params (c (ref Driver)) (acc (ref Account)) (bytes u64) (ticks u64) (repeat u64))
@@ -8729,12 +8749,15 @@
         (body
           (set! acc.waiting true)
           (return unit)))
-      (when (!= (& (field (at c.nodes target) flat) 0x40000000) 0)
+      (let budget (slot c target TokBounds))
+      (when
+        (or
+          (== (cost-field c budget 56) 0)
+          (!= (& (field (at c.nodes target) flat) 0x40000000) 0))
         (body
           (let cost (ref (at c.values target)))
           (call charge-cost c acc cost.lo cost.hi repeat)
           (return unit)))
-      (let budget (slot c target TokBounds))
       (call charge-cost c acc
         (budget-heap c budget)
         (number c (- (next c budget) 1)) repeat)
@@ -8753,7 +8776,11 @@
       (set! acc.fn-id d)
       (set! acc.depth 1)
       (set! acc.space (budget-heap c budget))
-      (set! acc.work (number c (- (next c budget) 1)))
+      (if (== (cost-field c budget 56) 0)
+        (body
+          (set! acc.work 0xffffffffffffffff))
+        (body
+          (set! acc.work (number c (- (next c budget) 1)))))
       (let inferred (!= (& (field (at c.nodes d) flat) 0x40000000) 0))
       (when inferred
         (body
@@ -8800,7 +8827,9 @@
               (set! i (+ i 1))))))
 
       (call charge-cost c (ref acc) acc.allocated acc.ticks (- acc.depth 1))
-      (when inferred (body (put c.values d (ProofSpan acc.allocated acc.ticks 0 0))))
+      (when (or inferred (== (cost-field c budget 56) 0))
+        (body
+          (put c.values d (ProofSpan acc.allocated acc.ticks 0 0))))
       (return (not acc.waiting))))
 
   (fn check-limits (params (c (ref Driver))) unit
@@ -9451,7 +9480,17 @@
       (let pre (+ spec-id 1))
       (var post u64 pre)
       (when (== (kind c pre) 49) (body (set! post (next c pre))))
-      (when (not (and (integral-clauses c pre) (integral-clauses c post)))
+      (when
+        (and
+          (== post (next c spec-id))
+          (and (== (kind c d) TokFn) (== (method-spec c d) 0)))
+        (body
+          (return false)))
+      (when
+        (not
+          (and
+            (integral-clauses c pre)
+            (or (== post (next c spec-id)) (integral-clauses c post))))
         (body
           (return false)))
       (var j u64 (+ pre 1))
@@ -10126,7 +10165,9 @@
           (when
             (and
               (or (not method) (!= (at c.flow (+ d 2)) 0))
-              (and (> state 1) (and (>= ty 2) (<= ty 5))))
+              (and
+                (and (> state 1) (== (kind c (last-child c spec-id)) 26))
+                (and (>= ty 2) (<= ty 5))))
             (body
               (set! value (refine-result c (last-child c spec-id) value))))
           (set! c.top saved)
@@ -10168,7 +10209,7 @@
     (body
       (let d c.subject)
       (let spec-id (slot c d TokSpec))
-      (when (!= spec-id 0)
+      (when (and (!= spec-id 0) (== (kind c (last-child c spec-id)) 26))
         (body
           (put c.values 0 (as-type x (span-type c (after-second c d))))
           (let saved c.top)
@@ -10611,7 +10652,7 @@
                   (set! p (next c p))))
 
               (let post (last-child c spec-id))
-              (call op-clauses c op post true)
+              (when (== (kind c post) 26) (body (call op-clauses c op post true)))
               (when (has-pre c spec-id)
                 (body
                   (call op-clauses c op (+ spec-id 1) false)
@@ -11582,6 +11623,7 @@
           (let d (u64 (at c.decl j)))
           (when (== (kind c d) TokFn)
             (body
+              (when (== (cost-field c (slot c d TokBounds) 55) 0) (body (return unit)))
               (when (!= (& (machine-policy c d) 7) 0) (body (return unit)))
               (let m (next c (after-second c d)))
               (when (== (kind c m) 39)
@@ -12713,7 +12755,7 @@
 
   (fn effect-header (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 1232) (steps 562949953421312))
+    (bounds (stack 1240) (steps 562949953421312))
 
     (body
       (call pure-module c (owner c d) d)
@@ -12724,7 +12766,7 @@
       (let limits (slot c d TokBounds))
       (when (!= (budget-heap c limits) 0)
         (body
-          (call effect-error c d (slot c limits 32) "heap")))
+          (call effect-error c d (cost-field c limits 32) "heap")))
       (call capability c d d)
       (let params-end (after-second c d))
       (var p u64 (+ d 3))
@@ -13976,8 +14018,9 @@
                             (body
                               (return root)))))))))))))
 
-      (let a (+ (slot c root TokBounds) 2))
-      (let t (+ (slot c target TokBounds) 2))
+      (let a (cost-field c (slot c root TokBounds) 55))
+      (let t (cost-field c (slot c target TokBounds) 55))
+      (when (or (== a 0) (== t 0)) (body (return root)))
       (when (< (number c a) (number c t)) (body (call copy-token c t t a (+ t 1))))
       (put c.decl entry-slot 0)
       (set! c.entry target)
@@ -14101,7 +14144,7 @@
   (fn fx-header (params (c (ref Driver)) (plan (ref Elaboration)) (job (ref Concrete)))
     u64
     (uses linux (read job) (write c plan))
-    (bounds (stack 1576) (steps 18014398509481984))
+    (bounds (stack 1584) (steps 18014398509481984))
 
     (body
       (let d job.original)
@@ -14152,14 +14195,17 @@
       (let limit (slot c owner-id TokBounds))
       (if method
         (body
-          (call fx-copy c limit (next c limit))
+          (when (!= limit 0) (body (call fx-copy c limit (next c limit))))
           (let spec-id (slot c job.operation TokSpec))
           (when (!= spec-id 0)
             (body
               (put c.flow (+ code 1) job.operation)
               (call fx-copy c spec-id (next c spec-id)))))
         (body
-          (call fx-copy c limit last)))
+          (var start u64 (next c ret))
+          (when (== (kind c start) 39) (body (set! start (next c start))))
+          (when (== (kind c start) 59) (body (set! start (next c start))))
+          (call fx-copy c start last)))
       (return code)))
 
   (fn fx-lower (params (c (ref Driver)) (plan (ref Elaboration))) unit
@@ -15268,7 +15314,7 @@
   (fn portable-view
     (params (c (ref Driver)) (tokens (mut-slice Token)) (view (ref Portable))) u64
     (uses linux (write c tokens view))
-    (bounds (stack 281640) (steps 2305843009213693952))
+    (bounds (stack 281648) (steps 2305843009213693952))
 
     (body
       (set! c.buffered true)
@@ -15345,7 +15391,9 @@
               (let first pos)
               (set! pos (portable-copy c out pos d (next c d)))
               (set! (field (at out first) flat) (at c.flow d))
-              (let cap (number c (+ (slot c d TokBounds) 2)))
+              (let pos-id (cost-field c (slot c d TokBounds) 55))
+              (var cap u64 1048576)
+              (when (!= pos-id 0) (body (set! cap (number c pos-id))))
               (set! (field (at out (+ first 1)) flat) (u32 cap))
               (when (> cap 4294967295)
                 (body
@@ -15361,7 +15409,7 @@
   (fn build-core (params (n u64) (release bool) (o (ref Buffer)) (view (ref Portable)))
     u64
     (uses linux (write o view) (trust Arena.mmap))
-    (bounds (stack 285696) (heap 63770624) (steps 17778241182263281277))
+    (bounds (stack 285712) (heap 63770624) (steps 17778241182263281358))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -15553,11 +15601,15 @@
             (body
               (return 8)))))
       (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
-      (when (equal mode "build")
+      (when (or c.infer-stack (equal mode "build"))
         (body
           (let scratch (mmap 2424832))
           (when (< (len scratch) 2424832) (body (return 9)))
-          (when (not (audit-native (window (field o data) 0 (field o used)) scratch))
+          (when
+            (or
+              (and c.infer-stack
+                (not (infer-native (window o.data 0 o.used) scratch c.relocs)))
+              (not (audit-native (window o.data 0 o.used) scratch)))
             (body
               (var info (array u64 4))
               (let reason
@@ -15702,19 +15754,18 @@
 
   (fn contract (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1448) (steps 562949953421312))
+    (bounds (stack 1456) (steps 562949953421312))
 
     (body
-      (let i (slot c d TokSpec))
-      (when (== i 0)
+      (let m (slot c d 39))
+      (when (and (!= m 0) (equal (word c (+ m 1)) "audit-waiver"))
         (body
-          (call diag-header-item 4 "exported function "
-            (word c (+ d 1)) " is missing a '(spec ...)' contract")
-          (call diag-node c (+ d 1) "no '(spec (ensures ...))' declared")
-          (call diag-help
-            "add a non-trivial '(spec (ensures ...))' contract (waivers are not permitted)")
-          (call die-note-core c (+ d 1))
-          (return false)))
+          (call die-msg c
+            (+ d 1) 4 "unsupported audit waiver"
+            "audit-waiver cannot exempt a function from checks"
+            "remove this metadata")))
+      (let i (slot c d TokSpec))
+      (when (== i 0) (body (return true)))
       (let end (next c i))
       (let span (- end i))
       (when (or (> span 256) (> span (* 4 (- i d))))
