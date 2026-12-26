@@ -3,7 +3,7 @@
   (import Mir Vcgen Kernel)
 
   (meta workspace
-    "Clauses [0,1024), decisions [1025,1055), theory classes [2048,2079), distances and decoded edges at 3100 and 3200. Predecessors are zero or PCs 1..30. After end predecessor steps the next end steps cover a whole cycle.")
+    "Clauses [0,1024), decisions [1025,1055), theory scratch from 2048. Predecessors are zero or PCs 1..30. After end predecessor steps the next end steps cover a whole cycle.")
 
   (meta outcome
     "Zero is UNKNOWN, never success. Every nonzero certificate passes independent kernel replay. Only Boolean goals need a direct precheck to choose between rules; let verify check all other goals once.")
@@ -23,30 +23,28 @@
       (put cert (+ p 3) 0)
       (return unit)))
 
-  (fn scycle (params (code (slice Inst)) (end u64) (facts u64) (s (mut-slice u64))) u64
-    (uses (read code) (write s))
-    (bounds (stack 416) (steps 2000000))
+  (fn scycle (params (code (slice Inst)) (end u64) (facts u64)) u64
+    (uses (read code))
+    (bounds (stack 848) (steps 2000000))
     (spec
-      (requires (trace-window code end s))
+      (requires (and (<= end 31) (< end (len code))))
       (ensures (subset_bits result facts)))
 
     (body
       (var pred (array u8 32))
-      (let dist (window s 3100 end))
-      (let edges (window s 3200 end))
-      (for i 0 end
+      (var edges (array u64 32))
+      (var dist (array u64 32))
+      (put dist 0 (<< 1 45))
+      (for i 1 end
         (body
           (put dist i (<< 1 45))
-          (put edges i 0)
-          (when (!= i 0)
-            (body
-              (let pos (kbit i))
-              (let bits (& facts (| pos (<< pos 30))))
-              (when (!= bits 0) (body (put edges i (kedge code i (!= bits pos)))))))))
+          (let pos (<< (u64 1) (- i 1)))
+          (let bits (& facts (| pos (<< pos 30))))
+          (when (!= bits 0) (body (put edges i (kedge code i (!= bits pos)))))))
 
       (var last u64 0)
       (for pass 0 end
-        (invariant (distance_bounds s pass end))
+        (invariant (distance_bounds dist pass end))
         (decreases (- end pass))
         (body
           (set! last 32)
@@ -72,18 +70,17 @@
         (body
           (let i (at pred last))
           (when (or (== i 0) (>= i end)) (body (return 0)))
-          (let pos (kbit i))
-          (when (>= j end) (body (set! mask (| mask pos))))
+          (when (>= j end) (body (set! mask (| mask (kbit i)))))
           (set! last (>> (at edges i) 43))))
 
       (return (& facts (| mask (<< mask 30))))))
 
-  (fn sequalities (params (code (slice Inst)) (end u64) (facts u64)) u64
+  (fn sequalities (params (code (slice Inst)) (end u64)) u64
     (uses (read code))
     (bounds (stack 104) (steps 4096))
     (spec
       (requires (<= end 31) (< end (len code)))
-      (ensures (subset_bits result facts)))
+      (ensures (subset_bits result 0xfffffffffffffff)))
 
     (body
       (var mask u64 0)
@@ -93,7 +90,7 @@
           (when (== op 13) (body (set! mask (| mask (kbit i)))))
           (when (== op 14) (body (set! mask (| mask (<< (kbit i) 30)))))))
 
-      (return (& facts mask))))
+      (return mask)))
 
   (struct Conflict (layout 16 8)
     (target u64 0)
@@ -103,7 +100,7 @@
     (params (code (slice Inst)) (v (ref VC)) (facts u64) (mask u64) (s (mut-slice u64)))
     Conflict
     (uses (read code v) (write s))
-    (bounds (stack 704) (steps 1100000000))
+    (bounds (stack 640) (steps 1100000000))
     (spec
       (requires (trace-window code v.site s))
       (ensures (or (== result.target 0) (equality_conflict code facts result.target))))
@@ -113,11 +110,10 @@
       (let none (Conflict 0 0))
       (when (== opposite 0) (body (return none)))
       (let m (& mask facts))
+      (let candidates (| opposite (>> opposite 30)))
       (for i 1 v.site
         (body
-          (let neq (== (field (at code i) op) 14))
-          (let bit (<< (kbit i) (* 30 (u64 neq))))
-          (when (!= (& opposite bit) 0)
+          (when (!= (& candidates (kbit i)) 0)
             (body
               (let c (kderive code v.path v.site 5 i m s))
               (when (!= c 0) (body (return (Conflict i c))))))))
@@ -184,7 +180,7 @@
       (return 0)))
 
   (meta seeds
-    "Walk SSA backwards from the negated goal and every hypothesis. Only reachable Boolean gates need rows. Row zero names both inputs positively. Retain dependencies even for clauses subsumed by the initial unit.")
+    "Walk SSA backwards from the negated goal and every hypothesis. Emit gate rows only for reachable Boolean expressions. Row zero names both inputs positively, even for clauses subsumed by the initial unit. Try rule 3 on other equalities too: a word identity can join two congruence classes.")
 
   (fn solve
     (params
@@ -234,10 +230,10 @@
         (body
           (let i (- end j))
           (let op (field (at code i) op))
-          (let live (!= (& needed (kbit i)) 0))
+          (let live (!= (& needed (<< 1 (- i 1))) 0))
           (let gate (and live (and (>= op 10) (<= op 14))))
           (var rule u64 1)
-          (when live (body (set! rule 3)))
+          (when (or live (== op 13)) (body (set! rule 3)))
           (for row 0 (+ 1 (* 4 (u64 gate)))
             (body
               (var arg u64 0)
@@ -253,7 +249,7 @@
                   (put s n c)
                   (set! n (+ n 1))))))))
 
-      (let mask (sequalities code end (- (<< (u64 1) 60) 1)))
+      (let mask (sequalities code end))
       (var depth u64 0)
       (while (<= n 1024)
         (invariant (<= depth 30) (clause_prefix s n) (certifies_prefix cert s n))
@@ -278,7 +274,7 @@
                   (return 0)))
               (set! depth (sjump s core depth)))
             (body
-              (let cycle (scycle code end facts s))
+              (let cycle (scycle code end facts))
               (if (!= cycle 0)
                 (body
                   (call semit cert n 4 cycle 0)

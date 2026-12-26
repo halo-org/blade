@@ -2,11 +2,8 @@
   (export verify kcontext kdirect kbit kflip kprop kedge kderive)
   (import Mir Vcgen)
 
-  (meta encoding
-    "Unsigned word clauses: positive PCs 1..30 in bits 0..29, negative in 30..59. Bit 60 denotes conflict.")
-
   (meta certificates
-    "Four words per step: rule and three operands. Clauses grow from 0, theory scratch from 2048. No caller-supplied axioms or preinitialized scratch.")
+    "Four words per step: rule and three operands. No caller-supplied axioms or preinitialized scratch. Clauses start at 0 and theory scratch at 2048. Each clause packs positive PCs 1..30 into bits 0..29 and negative PCs into 30..59. Bit 60 denotes conflict.")
 
   (meta predicates
     (==
@@ -349,7 +346,7 @@
       (let v (ref (at vcs id)))
       (let k v.kind)
       (when (> k 10) (body (return (kinterval code))))
-      (when (kin k 5 8) (body (return (kloop code vcs id))))
+      (when (and (>= k 5) (<= k 8)) (body (return (kloop code vcs id))))
       (let goal (>= k 9))
       (let index (== k 2))
       (let p v.path)
@@ -384,7 +381,7 @@
       (let ty (field (at code a) ty))
       (let rhs (ref (at code b)))
       (when (or (!= rhs.ty ty) (and (not goal) (!= x.ty ty))) (body (return false)))
-      (when (not (kin ty 2 5))
+      (when (or (< ty 2) (> ty 5))
         (body
           (let div (and (== k 3) (kin ty 6 9)))
           (when (or (not div) (!= rhs.op 2)) (body (return false)))
@@ -404,11 +401,11 @@
       (return (krange op ty left.lo left.hi right.lo right.hi))))
 
   (meta edge
-    "x-y <= k: source y at bit 43, target x at 36, weight k+2^33. Vertex 0 is constant. Only fold literals up to 32 bits into the weight. Larger literals stay symbolic vertices. At most 30 edges contribute once to each degree array, so byte counts cannot wrap.")
+    "x-y <= k: source y at bit 43, target x at 36, weight k+2^33. Vertex 0 is constant. Odd opcodes are strict before negation. Fold only 32-bit literals into the weight. Larger literals stay symbolic vertices. At most 30 edges contribute once to each degree array, so byte counts cannot wrap.")
 
   (fn kedge (params (code (slice Inst)) (i u64) (negative bool)) u64
     (uses (read code))
-    (bounds (stack 128) (steps 256))
+    (bounds (stack 120) (steps 256))
     (spec
       (requires (< i 31) (< i (len code)))
       (ensures
@@ -418,9 +415,10 @@
     (body
       (let t (ref (at code i)))
       (let op t.op)
+      (when (or (< op 15) (> op 18)) (body (return 0)))
       (var x u64 t.a)
       (var y u64 t.b)
-      (when (not (and (kin op 15 18) (kpair x y i))) (body (return 0)))
+      (when (not (kpair x y i)) (body (return 0)))
       (when (!= negative (>= op 17))
         (body
           (set! x t.b)
@@ -428,8 +426,7 @@
       (let a (ref (at code x)))
       (let b (ref (at code y)))
       (when (or (!= a.ty b.ty) (not (kin a.ty 2 5))) (body (return 0)))
-      (let strict (!= negative (== (& op 1) 1)))
-      (var w u64 (- 0x200000000 (u64 strict)))
+      (var w u64 (- 0x200000000 (^ (u64 negative) (& (u64 op) 1))))
       (when (and (== a.op 2) (== a.b 0))
         (body
           (set! w (- w (u64 a.a)))
@@ -442,7 +439,7 @@
 
   (fn kcycle (params (code (slice Inst)) (end u64) (m u64)) bool
     (uses (read code))
-    (bounds (stack 336) (steps 32768))
+    (bounds (stack 328) (steps 32768))
     (spec
       (requires (and (<= end 31) (< end (len code))))
       (ensures (implies result (inconsistent code m))))
@@ -453,10 +450,10 @@
       (var sum u64 0)
       (var total u64 0)
       (var left u64 m)
+      (var pos u64 1)
       (for i 1 end
         (invariant (balanced_prefix incoming outgoing code m i))
         (body
-          (let pos (kbit i))
           (let pair (| pos (<< pos 30)))
           (let bits (& m pair))
           (when (!= bits 0)
@@ -469,7 +466,8 @@
               (put outgoing y (+ (at outgoing y) 1))
               (set! sum (+ sum (& edge 0xfffffffff)))
               (set! total (+ total 0x200000000))
-              (set! left (^ left bits))))))
+              (set! left (^ left bits))))
+          (set! pos (<< pos 1))))
 
       (for j 0 end
         (body
@@ -479,56 +477,50 @@
 
   (fn kmerge (params (s (mut-slice u64)) (end u64) (x u64) (y u64)) bool
     (uses (write s))
-    (bounds (stack 104) (steps 1024))
+    (bounds (stack 64) (steps 1024))
     (spec
-      (requires (< x end) (< y end) (<= end 31) (>= (len s) 4096))
+      (requires (< x end) (< y end) (<= end 31) (<= end (len s)))
       (ensures (merged_classes (old s) s end x y)))
 
     (body
-      (let classes (window s 2048 end))
-      (let a (at classes x))
-      (let b (at classes y))
+      (let a (at s x))
+      (let b (at s y))
       (when (== a b) (body (return false)))
       (for i 1 end
         (body
-          (when (== (at classes i) a) (body (put classes i b)))))
+          (when (== (at s i) a) (body (put s i b)))))
 
       (return true)))
 
   (fn keuf
-    (params
-      (code (slice Inst))
-      (path u64)
-      (end u64)
-      (goal u64)
-      (m u64)
-      (s (mut-slice u64))) bool
-    (uses (read code) (write s))
-    (bounds (stack 376) (steps 33554432))
+    (params (code (slice Inst)) (path u64) (goal u64) (m u64) (cls (mut-slice u64)))
+    bool
+    (uses (read code) (write cls))
+    (bounds (stack 312) (steps 33554432))
     (spec
-      (requires (< goal end) (trace-window code end s))
+      (requires (< goal (len cls)) (and (<= (len cls) 31) (< (len cls) (len code))))
       (ensures (implies result (equivalent_under code goal m))))
 
     (body
       (let g (ref (at code goal)))
       (when (or (== goal 0) (not (kin g.op 13 14))) (body (return false)))
-      (let classes (window s 2048 end))
+      (let end (len cls))
       (var left u64 m)
       (for i 1 end
         (body
-          (put classes i i)
+          (put cls i i)
           (let t (ref (at code i)))
           (let op t.op)
           (when (and (kin op 3 19) (not (kpair t.a t.b i))) (body (return false)))
           (let lit (klit i (== op 14)))
-          (when (and (!= (& m lit) 0) (or (== op 13) (== op 14)))
+          (when (and (!= (& m lit) 0) (kin op 13 14))
             (body
               (set! left (^ left lit))
-              (call kmerge s i t.a t.b)))))
+              (call kmerge cls i t.a t.b)))))
 
       (when (!= left 0) (body (return false)))
       (for pass 0 end
-        (invariant (equality_closure_prefix code s m))
+        (invariant (equality_closure_prefix code cls m))
         (decreases (- end pass))
         (body
           (var store u64 0)
@@ -543,10 +535,10 @@
                 (body
                   (let w (ref (at code store)))
                   (when (not (kpair w.aux w.b store)) (body (return false)))
-                  (let same (== (at classes w.b) (at classes t.b)))
+                  (let same (== (at cls w.b) (at cls t.b)))
                   (when (and (== w.a t.a) same)
                     (body
-                      (set! changed (or (kmerge s end i w.aux) changed))))))
+                      (set! changed (or (kmerge cls end i w.aux) changed))))))
               (when (and (>= op 3) (<= op 12))
                 (body
                   (for j 1 i
@@ -554,13 +546,13 @@
                       (let u (ref (at code j)))
                       (when (and (== u.op op) (== u.ty t.ty))
                         (body
-                          (let lhs (== (at classes u.a) (at classes t.a)))
-                          (let rhs (== (at classes u.b) (at classes t.b)))
+                          (let lhs (== (at cls u.a) (at cls t.a)))
+                          (let rhs (== (at cls u.b) (at cls t.b)))
                           (when (and lhs rhs)
                             (body
-                              (set! changed (or (kmerge s end i j) changed))))))))))))
+                              (set! changed (or (kmerge cls end i j) changed))))))))))))
 
-          (let equal (== (at classes g.a) (at classes g.b)))
+          (let equal (== (at cls g.a) (at cls g.b)))
           (when (or equal (not changed)) (body (return equal)))))
 
       (return false)))
@@ -653,7 +645,7 @@
       (arg u64)
       (s (mut-slice u64))) u64
     (uses (read code) (write s))
-    (bounds (stack 528) (steps 34000000))
+    (bounds (stack 472) (steps 34000000))
     (spec
       (requires (trace-window code end s) (straight_line code path end))
       (ensures
@@ -694,7 +686,7 @@
         (body
           (when (== op 2) (body (return (klit i (== (kvalue code i) 0)))))
           (when (kbv code i s) (body (return (kbit i))))))
-      (when (and (== rule 5) (keuf code path end i arg s))
+      (when (and (== rule 5) (keuf code path i arg (window s 2048 end)))
         (body
           (return (| (klit i (== op 14)) (kflip arg)))))
       (return 0)))
