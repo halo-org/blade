@@ -1,5 +1,6 @@
 (module ContractSource
-  (export Source Decl load need text field-count end kind word contains number collect)
+  (export Source Decl load need text field-count end kind word descendants contains
+    number collect)
   (import Lex Parse Fmt NativeTest)
 
   (meta boundary
@@ -29,6 +30,8 @@
   (fn need (params (ok bool) (what (slice u8))) unit
     (uses linux (read what))
     (bounds (stack 256) (steps 512))
+    (spec
+      (ensures (checked-condition ok what)))
 
     (body
       (when (not ok)
@@ -42,23 +45,27 @@
   (fn text (params (s (slice u8))) unit
     (uses linux (read s))
     (bounds (stack 512) (steps 1024))
+    (spec
+      (ensures (written-to-stdout s)))
 
     (body
-      (call need (== (write 1 s) (len s)) "stdout")
-      (return unit)))
+      (return (need (== (write 1 s) (len s)) "stdout"))))
 
   (fn field-count (params (label (slice u8)) (n u64)) unit
     (uses linux (read label))
     (bounds (stack 8192) (steps 4096))
+    (spec
+      (ensures (reported-field label n)))
 
     (body
       (call text label)
-      (call report n)
-      (return unit)))
+      (return (report n))))
 
   (fn load (params (path (slice u8)) (capacity u64)) (slice u8)
     (uses linux (read path))
     (bounds (stack 1024) (heap 4194305) (steps 4294967296))
+    (spec
+      (ensures (<= (len result) capacity) (file-content path result)))
 
     (body
       (let data (mmap (+ capacity 1)))
@@ -82,32 +89,54 @@
   (fn end (params (f Source) (i u64)) u64
     (uses (read f))
     (bounds (stack 128) (steps 128))
+    (spec
+      (ensures (<= result 0xffffffff) (== result (field (at f.tree i) end))))
 
     (body
-      (return (field (at f.tree i) end))))
+      (return (u32 (field (at f.tree i) end)))))
 
   (fn kind (params (f Source) (i u64)) u64
     (uses (read f))
     (bounds (stack 128) (steps 128))
+    (spec
+      (ensures (<= result 0xffffffff) (== result (field (at f.tree i) kind))))
 
     (body
-      (return (field (at f.tree i) kind))))
+      (return (u32 (field (at f.tree i) kind)))))
 
   (fn word (params (f Source) (i u64)) (slice u8)
     (uses (read f))
     (bounds (stack 256) (steps 256))
+    (spec
+      (ensures (source-token f i result)))
 
     (body
       (let node (at f.tree i))
       (return (window f.data node.start node.size))))
 
+  (fn descendants (params (f Source) (i u64)) u64
+    (uses (read f))
+    (bounds (stack 256) (steps 256))
+    (spec
+      (ensures (descendant-count f i result)))
+
+    (body
+      (let stop (end f i))
+      (assert (> stop i))
+      (return (- stop (+ i 1)))))
+
   (fn contains (params (f Source) (i u64) (s (slice u8))) bool
     (uses (read f s))
     (bounds (stack 512) (steps 1099511627776))
+    (spec
+      (ensures (subtree-membership f i s result)))
 
     (body
-      (for j (+ i 1) (end f i)
+      (let count (u64 (descendants f i)))
+      (for k 0 count
+        (invariant (<= k count))
         (body
+          (let j (+ (+ i 1) k))
           (when (same (word f j) s) (body (return true)))))
 
       (return false)))
@@ -115,11 +144,15 @@
   (fn number (params (f Source) (i u64)) u64
     (uses linux (read f))
     (bounds (stack 1024) (steps 1073741824))
+    (spec
+      (ensures (decimal-value f i result)))
 
     (body
       (let s (word f i))
       (var n u64 0)
-      (for j 0 (len s)
+      (let digits (u64 (len s)))
+      (for j 0 digits
+        (invariant (<= j digits))
         (body
           (let digit (- (u64 (at s j)) 48))
           (call need (and (<= digit 9) (<= n (/ (- 0xffffffffffffffff digit) 10))) s)
@@ -132,9 +165,10 @@
     (bounds (stack 1024) (steps 1099511627776))
 
     (body
+      (let stop (end f d))
       (var i u64 (+ d 1))
-      (while (< i (end f d))
-        (decreases (- (end f d) i))
+      (while (< i stop)
+        (decreases (- stop i))
         (body
           (when (and (is-head (kind f i)) (same (word f i) key)) (body (return i)))
           (set! i (end f i))))
@@ -147,8 +181,11 @@
 
     (body
       (let n (len name))
-      (for i (+ post 1) (end f post)
+      (let count (u64 (descendants f post)))
+      (for k 0 count
+        (invariant (<= k count))
         (body
+          (let i (+ (+ post 1) k))
           (let token (word f i))
           (when (same token name) (body (return true)))
           (when (and (== (kind f i) TokName) (> (len token) (+ n 1)))
@@ -184,10 +221,11 @@
           (call need (!= spec-id 0) name)
           (let post (slot f spec-id "ensures"))
           (let params-id (+ d 2))
+          (let stop (end f params-id))
           (var p u64 (+ params-id 1))
-          (var related bool (== p (end f params-id)))
-          (while (< p (end f params-id))
-            (decreases (- (end f params-id) p))
+          (var related bool (== p stop))
+          (while (< p stop)
+            (decreases (- stop p))
             (body
               (when (mentions-input f post (word f p)) (body (set! related true)))
               (set! p (end f p))))
@@ -201,7 +239,9 @@
 
     (body
       (var n u64 0)
-      (for i 0 (len data)
+      (let size (u64 (len data)))
+      (for i 0 size
+        (invariant (<= i size))
         (body
           (when (== (at data i) 10) (body (set! n (+ n 1))))))
 
@@ -218,18 +258,21 @@
     (body
       (call need (< at-token (len ts)) "missing audit header")
       (let t (at ts at-token))
+      (let k (kind f i))
       (call need
         (and
-          (or (== t.kind (kind f i)) (and (>= t.kind TokPure) (== (kind f i) TokHead)))
+          (or (== t.kind k) (and (>= t.kind TokPure) (== k TokHead)))
           (same (word f i) (window raw t.start t.size))) "audit token")
       (var n u64 (+ at-token 1))
-      (when (is-head (kind f i))
+      (when (is-head k)
         (body
+          (let stop (end f i))
           (var j u64 (+ i 1))
-          (while (< j (end f i))
-            (decreases (- (end f i) j))
+          (while (< j stop)
+            (decreases (- stop j))
             (body
-              (when (and (!= (kind f j) TokBody) (!= (kind f j) TokProof))
+              (let child (kind f j))
+              (when (and (!= child TokBody) (!= child TokProof))
                 (body
                   (set! n (match-header f j raw ts n))))
               (set! j (end f j))))
@@ -297,13 +340,18 @@
 
     (body
       (let imports (end f 2))
-      (for j (+ imports 1) (end f imports)
+      (let modules (u64 (len files)))
+      (let count (u64 (descendants f imports)))
+      (for k 0 count
+        (invariant (<= k count))
         (body
+          (let j (+ (+ imports 1) k))
           (let name (word f j))
           (var found bool false)
-          (for k 0 (len files)
+          (for m 0 modules
+            (invariant (<= m modules))
             (body
-              (when (same name (word (at files k) 1))
+              (when (same name (word (at files m) 1))
                 (body
                   (call need (not found) "duplicate import target")
                   (set! found true)))))
@@ -315,6 +363,8 @@
   (fn collect (params (ds (mut-slice Decl)) (first u64)) u64
     (uses linux (write ds))
     (bounds (stack 524288) (heap 2684354560) (steps 288230376151711744))
+    (spec
+      (ensures (<= result (len ds)) (checked-declarations ds first result)))
 
     (body
       (call need
@@ -325,13 +375,16 @@
       (call need (== (len files) count) "file table")
       (var totals Stats)
       (for i 0 count
+        (invariant (<= i count))
         (body
           (put files i (inspect (argv (+ i first)) ds (ref totals)))))
 
       (for i 0 count
+        (invariant (<= i count))
         (body
           (let f (at files i))
           (for j 0 i
+            (invariant (<= j i))
             (body
               (call need
                 (not (same (word f 1) (word (at files j) 1))) "duplicate module")))
