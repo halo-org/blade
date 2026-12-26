@@ -1,14 +1,9 @@
 #!/bin/sh
 # Pure correctness path for deterministic scheduler replay. The pinned
 # performance driver is separate and is not needed for a full test run.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-d=$(mktemp -d "$bin/dst.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
-blade=$bin/blade_rel
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
+keep=${2:-}
+case $#:$keep in 0:|1:|2:--keep) ;; *) fail 'usage: check_dst.sh [DIR [--keep]]' ;; esac
 set -- test/blade/dst.blade test/blade/dst_test.blade
 "$blade" check "$@"
 "$blade" core "$@"
@@ -33,20 +28,23 @@ for seed in 32 0 18446744073709551615; do
     "$exe" replay "$seed" >"$d/second"
     cmp "$d/first" "$d/second"
     if [ "$seed" = 32 ]; then
-        [ "$(wc -c <"$d/first")" -eq 3040 ]
+        expect_output 3040 wc -c <"$d/first"
         dd if="$d/release" of="$d/prefix" bs=3040 count=1 2>/dev/null
         cmp "$d/first" "$d/prefix"
     else
-        [ "$(wc -c <"$d/first")" -eq 5120 ]
+        expect_output 5120 wc -c <"$d/first"
     fi
 done
 for seed in '' -1 18446744073709551616; do
-    status=0
-    "$exe" replay "$seed" >/dev/null || status=$?
-    [ "$status" = 2 ]
+    status 2 "$exe" replay "$seed" >"$d/rejected"
+    [ ! -s "$d/rejected" ]
 done
-if [ "${2:-}" = --keep ]; then
+if [ "$keep" = --keep ]; then
     # The benchmark and replay CLI use these exact checked images.
-    cp "$d/dst-dev" "$d/dst-release" "$bin/"
+    for mode in dev release; do
+        rm -f "$bin/dst-$mode"
+        cp "$d/dst-$mode" "$bin/"
+        cmp "$d/dst-$mode" "$bin/dst-$mode"
+    done
 fi
 printf 'replay_deterministic=1 replayed=16384 findings_minimized=486 seed=32 turns=38 shrunk=8 replay_controls=3\n'

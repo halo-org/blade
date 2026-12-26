@@ -1,12 +1,10 @@
 #!/bin/sh
 # Generate native code with Blade, then let Linux execute the self-checking ELF.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 [ -x build/blade_rel ] || ./bootstrap.sh build
-d=$(mktemp -d build/isa.XXXXXXXX)
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace build/isa.XXXXXXXX
 build/blade_rel --mode=release src/lex.blade src/parse.blade src/check.blade src/mir.blade \
     src/opt.blade src/x64.blade src/elf64.blade \
     test/blade/isa_check.blade -o "$d/generate"
@@ -25,7 +23,8 @@ if [ "$status" -ne 0 ]; then
 fi
 # Flip one expected bit in each group separately to check all failure paths.
 for group in 1 2 3 4 5 6 7 8; do
-    "$d/generate" "$d/control" "$group" >/dev/null
+    rm -f "$d/control"
+    expect_output "$checks" "$d/generate" "$d/control" "$group"
     status=0
     "$d/control" || status=$?
     if [ "$status" != "$group" ]; then
@@ -45,5 +44,7 @@ start=$("$d/timer")
 i=0; while [ "$i" -lt "$runs" ]; do "$d/native"; i=$((i+1)); done
 stop=$("$d/timer")
 [ "$stop" -gt "$start" ]
+bytes=$(wc -c <"$d/native")
+[ "$bytes" -gt 0 ]
 printf 'isa checks=%s negative_controls=8 native_bytes=%s runs=%s mean_ns=%s\n' \
-    "$checks" "$(wc -c <"$d/native")" "$runs" "$(((stop-start)/runs))"
+    "$checks" "$bytes" "$runs" "$(((stop-start)/runs))"
