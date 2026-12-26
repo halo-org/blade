@@ -103,7 +103,7 @@
 
   (fn trace-digest (params (r (ref TraceRing))) u64
     (uses (read r))
-    (bounds (stack 88) (heap 0) (steps 3145696))
+    (bounds (stack 80) (heap 0) (steps 2883560))
     (spec
       (ensures (== result (fnv1a64 (queued-bytes r)))))
 
@@ -111,10 +111,12 @@
       (var h u64 Basis)
       (var pos u64 r.head)
       (for i 0 65535
+        (invariant (<= i 65535))
         (body
           (when (== i r.used) (body (return h)))
           (set! h (mix h (at r.buf pos)))
-          (set! pos (advance pos 1 (len r.buf)))))
+          (set! pos (+ pos 1))
+          (when (== pos (len r.buf)) (body (set! pos 0)))))
 
       (return h)))
 
@@ -143,16 +145,18 @@
 
       (return x)))
 
-  (fn valid (params (wire (slice u8))) bool
+  (const NoSeq u64 0xffffffffffffffff)
+
+  (fn frame-seq (params (wire (slice u8))) u64
     (uses (read wire))
-    (bounds (stack 128) (heap 0) (steps 1468))
+    (bounds (stack 128) (heap 0) (steps 1466))
 
     (body
       (let n (len wire))
-      (when (or (< n 32) (> n 64)) (body (return false)))
-      (when (or (!= (at wire 31) 1) (!= (at wire 30) (- n 32))) (body (return false)))
-      (when (== (load wire 8 8) 0xffffffffffffffff) (body (return false)))
-      (return (== (load wire 0 8) (frame-checksum wire n)))))
+      (when (or (< n 32) (> n 64)) (body (return NoSeq)))
+      (when (or (!= (at wire 31) 1) (!= (at wire 30) (- n 32))) (body (return NoSeq)))
+      (when (!= (load wire 0 8) (frame-checksum wire n)) (body (return NoSeq)))
+      (return (load wire 8 8))))
 
   (fn unpack (params (wire (slice u8)) (out (ref TraceEvent))) unit
     (uses (read wire) (write out))
@@ -174,7 +178,7 @@
 
   (fn trace-decode (params (wire (slice u8)) (out (ref TraceEvent))) bool
     (uses (read wire) (write out))
-    (bounds (stack 160) (heap 0) (steps 2808))
+    (bounds (stack 160) (heap 0) (steps 2807))
     (spec
       (requires (disjoint wire out))
       (ensures
@@ -182,7 +186,7 @@
         (implies (not result) (unchanged out))))
 
     (body
-      (when (not (valid wire)) (body (return false)))
+      (when (== (frame-seq wire) NoSeq) (body (return false)))
       (call unpack wire out)
       (return true)))
 
@@ -190,7 +194,7 @@
     (params (r (ref TraceRing)) (head u64) (used u64) (seq u64) (wire (mut-slice u8)))
     u64
     (uses (read r) (write wire))
-    (bounds (stack 176) (heap 0) (steps 4501))
+    (bounds (stack 176) (heap 0) (steps 4325))
 
     (body
       (when (or (< used 32) (>= seq r.next)) (body (return 0)))
@@ -198,9 +202,7 @@
       (when (or (> n 64) (> n used)) (body (return 0)))
       (when (!= (== used n) (== (+ seq 1) r.next)) (body (return 0)))
       (call transfer wire 0 r.buf head n)
-      (when (or (!= (load wire 8 8) seq) (not (valid (window wire 0 n))))
-        (body
-          (return 0)))
+      (when (!= (frame-seq (window wire 0 n)) seq) (body (return 0)))
       (return n)))
 
   (fn commit (params (r (ref TraceRing)) (head u64) (used u64) (first u64)) unit
@@ -218,18 +220,17 @@
 
   (fn consume (params (r (ref TraceRing)) (n u64)) unit
     (uses (write r))
-    (bounds (stack 104) (heap 0) (steps 80))
+    (bounds (stack 96) (heap 0) (steps 65))
 
     (body
       (let head (advance r.head n (len r.buf)))
       (let used (- r.used n))
       (let first (+ r.first 1))
-      (call commit r head used first)
-      (return unit)))
+      (return (commit r head used first))))
 
   (fn trace-pop (params (r (ref TraceRing)) (out (ref TraceEvent))) bool
     (uses (write r out))
-    (bounds (stack 336) (heap 0) (steps 6665))
+    (bounds (stack 336) (heap 0) (steps 5747))
     (spec
       (requires (disjoint r out))
       (ensures
@@ -249,12 +250,11 @@
 
   (fn seal-frame (params (wire (mut-slice u8)) (size u64)) unit
     (uses (write wire))
-    (bounds (stack 144) (heap 0) (steps 1232))
+    (bounds (stack 120) (heap 0) (steps 1224))
 
     (body
       (let checksum (frame-checksum wire size))
-      (call store wire 0 8 checksum)
-      (return unit)))
+      (return (store wire 0 8 checksum))))
 
   (fn trace-record
     (params
@@ -264,16 +264,14 @@
       (virtual-time u64)
       (payload (slice u8))) bool
     (uses (write r) (read payload))
-    (bounds (stack 504) (heap 0) (steps 19619))
+    (bounds (stack 488) (heap 0) (steps 16263))
     (spec
       (ensures
         (implies result (queued-event (old r) r kind actor-id virtual-time payload))
         (implies (not result) (unchanged r))))
 
     (body
-      (when (or (> (len payload) 32) (== r.next 0xffffffffffffffff))
-        (body
-          (return false)))
+      (when (or (> (len payload) 32) (== r.next NoSeq)) (body (return false)))
       (let size (+ 32 (len payload)))
       (let cap (len r.buf))
       (var wire (array u8 64))
