@@ -1,12 +1,6 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/async.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 cc=$bin/blade_rel
 frames=src/std/frames.blade
 reactor=src/std/reactor.blade

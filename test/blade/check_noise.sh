@@ -1,13 +1,7 @@
 #!/bin/sh
 # Verify the CT closure separately from the deterministic network tests.
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/noise.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 lib=src/std/noise.blade
 entry=test/blade/ct_verify_noise.blade
 vectors=test/blade/std_noise.blade

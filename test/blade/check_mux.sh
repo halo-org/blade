@@ -1,12 +1,6 @@
 #!/bin/sh
-set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
-bin=${1:-build}
-if [ ! -x "$bin/blade_rel" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/mux.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+export CDPATH=
+. "${0%/*}/unit_common.sh"
 lib=src/std/mux.blade
 suite=test/blade/std_mux.blade
 cc=$bin/blade_rel
