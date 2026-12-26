@@ -54,7 +54,7 @@ def module_cases(tmp, compiler, mode):
     lib, app, out = tmp / 'pair.blade', tmp / 'app.blade', tmp / 'native'
     cmd = [compiler, '--mode=' + mode]
     app.write_text(f'''(module App (export main) (import PairLib)
-      (fn main (params) u64 (uses linux) {BOUNDS}
+      (fn main (params) u64 (uses linux) (bounds (stack 104) (heap 0) (steps 64))
         (body (let p (make 12)) (let a (mmap 8))
           (put a 1 (field p right)) (return (+ (field p left) (at a (argc)))))))''')
     previous = None

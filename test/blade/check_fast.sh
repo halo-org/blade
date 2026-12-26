@@ -58,20 +58,20 @@ BLADE
     test "$status" -eq 255 || { echo "missed trap: $body" >&2; exit 1; }
     controls=$((controls+1))
 done
-replace "$tmp/sort.blade" '(pivot u64)' '(pivot u32)' >"$tmp/wrong.blade"
+# The legacy hint cannot override the generic body or its argument types.
+replace "$tmp/sort.blade" '(pivot u64)) u32' '(pivot u64)) u32 (meta intrinsic split-lt-u64)' >"$tmp/hinted-sort"
+replace "$tmp/hinted-sort" '(meta stack-fuel 3)' '' >"$tmp/unfuelled"
+replace "$tmp/unfuelled" '(pivot u64)' '(pivot u32)' >"$tmp/wrong.blade"
 status=0
 "$blade" --mode=release "$tmp/wrong.blade" "$src/native/quicksort.blade" \
     "$src"/lib/*.blade -o "$tmp/bad" 2>/dev/null || status=$?
 test "$status" -eq 21 && test ! -f "$tmp/bad" || exit 1
 controls=$((controls+1))
-replace "$tmp/sort.blade" '(meta intrinsic split-lt-u64)' '' >"$tmp/plain-sort"
-replace "$tmp/sha.blade" 'ct true intrinsic sha256-block' 'ct true' >"$tmp/plain-sha"
-cp "$tmp/plain-sort" "$tmp/sort.blade"
-cp "$tmp/plain-sha" "$tmp/sha.blade"
-cmp "$tmp/plain-sort" "$tmp/sort.blade"
-cmp "$tmp/plain-sha" "$tmp/sha.blade"
-run release scalar
-cmp "$tmp/reference" "$tmp/scalar"
+cp "$tmp/hinted-sort" "$tmp/sort.blade"
+replace "$tmp/sha.blade" 'ct true' 'ct true intrinsic sha256-block' >"$tmp/hinted-sha"
+cp "$tmp/hinted-sha" "$tmp/sha.blade"
+run release hinted
+cmp "$tmp/reference" "$tmp/hinted"
 checks=$((checks+128))
 
 # A caller's optional inline proofs must not change the cached library stream.
