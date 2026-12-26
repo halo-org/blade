@@ -89,7 +89,7 @@ class Grammar:
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
-        extra = ['"(inv"', '"(cond"', '"(on"', '"(match"', '"(case"', '"(generic"', '"(needs"', '"(instance"']
+        extra = ['"(inv"', '"(cond"', '"(on"', '"(match"', '"(case"', '"(generic"', '"(needs"', '"(instance"', '"(pure"']
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
@@ -174,9 +174,10 @@ def check_tables(programs):
     assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
     slots = ['~']*256
     for i, word in enumerate(heads):
-        h = (54*len(word)+((244*ord(word[0])) ^ ord(word[-1]))) & 255
+        second = word[1] if len(word) > 1 else word[0]
+        h = (91*len(word)+((79*ord(word[0])) ^ (41*ord(second)) ^ ord(word[-1]))) & 255
         assert slots[h] == '~'
-        slots[h] = chr(48+i)
+        slots[h] = chr(40+i)
     assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
     lex, = [m for m in programs if m[1] == 'Lex']
     for decl in lex[4:]:
