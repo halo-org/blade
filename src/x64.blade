@@ -25,12 +25,12 @@
 
     (body
       (let i o.used)
-      (when (>= i (len o.data))
+      (if (> (len o.data) i)
         (body
-          (set! o.error true)
-          (return unit)))
-      (put o.data i x)
-      (set! o.used (+ i 1))
+          (put o.data i x)
+          (set! o.used (+ i 1)))
+        (body
+          (set! o.error true)))
       (return unit)))
 
   (meta instruction-bytes
@@ -77,17 +77,20 @@
       (ensures (buffer-bounded o) (or o.error (appended-le o x width))))
 
     (body
-      (let start o.used)
-      (when (or (> width 8) (> width (- (len o.data) start)))
+      (var cursor u64 o.used)
+      (when (or (> width 8) (< (- (len o.data) cursor) width))
         (body
           (set! o.error true)
           (return unit)))
+      (var bits u64 x)
       (for i 0 width
         (invariant (<= i width))
         (body
-          (put o.data (+ start i) (>> x (* i 8)))))
+          (put o.data cursor bits)
+          (set! cursor (+ cursor 1))
+          (set! bits (>> bits 8))))
 
-      (set! o.used (+ start width))
+      (set! o.used cursor)
       (return unit)))
 
   (fn patch (params (o (ref Buffer)) (pc u64) (value u64) (width u64)) unit
@@ -95,17 +98,22 @@
     (bounds (stack 56) (steps 256))
     (spec
       (requires (<= width 8) (buffer-bounded o))
-      (ensures (unchanged o.used) (or o.error (patched-le o.data pc width value))))
+      (ensures
+        (unchanged o.used)
+        (or o.error (patched-le o.data (old pc) width value))))
 
     (body
-      (when (or (> width 8) (or (> pc o.used) (> width (- o.used pc))))
+      (when (or (> width 8) (or (< o.used pc) (< (- o.used pc) width)))
         (body
           (set! o.error true)
           (return unit)))
+      (var bits u64 value)
       (for i 0 width
         (invariant (<= i width))
         (body
-          (put o.data (+ pc i) (>> value (* i 8)))))
+          (put o.data pc bits)
+          (set! pc (+ pc 1))
+          (set! bits (>> bits 8))))
 
       (return unit)))
 
@@ -121,7 +129,7 @@
       (ensures (or o.error (rel32-target o.data pc target)) (unchanged o.used)))
 
     (body
-      (when (>= target o.used)
+      (when (<= o.used target)
         (body
           (set! o.error true)
           (return unit)))
@@ -168,9 +176,9 @@
       (ensures (or o.error (rex-w-modrm o opcode dst src))))
 
     (body
-      (call byte o (+ 72 (+ (* (>> src 3) 4) (>> dst 3))))
+      (call byte o (+ (+ (* (>> src 3) 4) (>> dst 3)) 72))
       (call byte o opcode)
-      (return (byte o (+ 192 (+ (* (& src 7) 8) (& dst 7)))))))
+      (return (byte o (+ (+ (* (& src 7) 8) (& dst 7)) 192)))))
 
   (fn step-reg (params (o (ref Buffer)) (r u64) (wide bool) (sub bool) (n u64)) unit
     (uses (write o))
@@ -180,15 +188,15 @@
       (ensures (or o.error (increment-mod-width r wide sub n))))
 
     (body
-      (let rex (+ (+ 64 (>> r 3)) (* 8 (u64 wide))))
+      (let rex (+ (+ (>> r 3) (* (u64 wide) 8)) 64))
       (when (!= rex 64) (body (call byte o rex)))
-      (let rm (+ 192 (& r 7)))
+      (let rm (+ (& r 7) 192))
       (when (== n 1)
         (body
           (call byte o 255)
-          (return (byte o (+ rm (* (u64 sub) 8))))))
+          (return (byte o (+ (* (u64 sub) 8) rm)))))
       (call byte o 131)
-      (call byte o (+ rm (* (u64 sub) 40)))
+      (call byte o (+ (* (u64 sub) 40) rm))
       (return (byte o n))))
 
   (fn preserve (params (o (ref Buffer)) (mask u64) (restore bool)) unit
@@ -207,7 +215,7 @@
           (when (!= (& mask (<< 1 r)) 0)
             (body
               (when (>= r 8) (body (call byte o 65)))
-              (call byte o (+ (+ 80 (& r 7)) (* 8 (u64 restore))))))))
+              (call byte o (+ (+ (& r 7) (* (u64 restore) 8)) 80))))))
 
       (return unit)))
 
@@ -229,10 +237,10 @@
       (ensures (or o.error (access-frame-slot id offset load r))))
 
     (body
-      (call byte o (+ 72 (* 4 (>> r 3))))
-      (call byte o (+ 0x89 (* 2 (u64 load))))
-      (call byte o (+ 133 (* 8 (& r 7))))
-      (return (le o (- (+ 4294967296 offset) (* 16 id)) 4))))
+      (call byte o (+ (* (>> r 3) 4) 72))
+      (call byte o (+ (* (u64 load) 2) 0x89))
+      (call byte o (+ (* (& r 7) 8) 133))
+      (return (le o (- (+ offset 4294967296) (* id 16)) 4))))
 
   (fn transfer (params (o (ref Buffer)) (p (ref Proc)) (id u64) (reg u64) (load bool))
     unit
@@ -291,7 +299,7 @@
       (ensures (or o.error (trap-unless cc))))
 
     (body
-      (return (le o (+ 0x0b0f0200 cc) 4))))
+      (return (le o (+ cc 0x0b0f0200) 4))))
 
   (meta alu
     "Group 1 extensions, three bits per MIR op, low bits first. Sub=5, And=4, Or=1, Xor=6, comparisons=7. Zero is absent except Add. Bits 3..5 encode the extension in the r/m,reg opcode.")
@@ -305,13 +313,13 @@
       (when (> op 18) (body (return 0)))
       (let ext (& (>> 0x1ffffe300005000 (* 3 op)) 7))
       (when (and (== ext 0) (!= op 3)) (body (return 0)))
-      (return (+ 1 (* 8 ext)))))
+      (return (+ (* ext 8) 1))))
 
   (meta conditions
     "MIR Eq Ne Lt Le Gt Ge in low-nibble-first order. The unsigned sequence is 4 5 2 6 7 3. Signed comparisons use 4 5 C E F D.")
 
   (fn setcc-op (params (op u64) (signed bool)) u64
-    (bounds (stack 56) (steps 128))
+    (bounds (stack 40) (steps 128))
     (spec
       (requires (>= op 13) (<= op 18))
       (ensures (== result (comparison-setcc op signed))))
@@ -319,7 +327,7 @@
     (body
       (var codes u64 0x376254)
       (when signed (body (set! codes 0xdfec54)))
-      (return (| 0x90 (& (>> codes (* 4 (- op 13))) 15)))))
+      (return (| (& (>> codes (* (- op 13) 4)) 15) 0x90))))
 
   (fn binary (params (o (ref Buffer)) (op u64) (checked bool)) unit
     (uses (write o))
