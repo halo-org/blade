@@ -1,0 +1,7 @@
+(template page (params title url summary)
+  (div (@ (class "page"))
+    (div (@ (class "header")) (h1 (slot title)))
+    (div (@ (class "story"))
+      (p (slot summary))
+      (hr)
+      (a (@ (href (slot url)) (title (slot title))) "Read & learn"))))
