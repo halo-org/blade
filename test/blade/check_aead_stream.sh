@@ -1,13 +1,15 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/aead_stream.blade
 vectors=test/blade/std_aead_stream.blade
 entry=test/blade/ct_verify_aead_stream.blade
 set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.blade \
     src/std/chacha20.blade
-./check.sh --built "$bin" "$@" "$lib" "$entry" "$vectors" >"$d/audit"
-grep -Fxq 'trust AeadStream' "$d/audit"
+./check.sh --built "$bin" "$@" "$lib" "$entry" >"$d/ct-audit"
+./check.sh --built "$bin" "$@" "$lib" "$vectors" >"$d/audit"
+for audit in "$d/ct-audit" "$d/audit"; do
+    grep -Fxq 'trust AeadStream' "$audit"
+done
 for src in "$@" "$lib" "$entry"; do
     check_ct_metadata "$src"
 done
@@ -22,6 +24,7 @@ verify() {
     checks=$((checks+2))
 }
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/ct" "$d/test"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     # Require both native verifiers for all three all-CT images.

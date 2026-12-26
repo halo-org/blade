@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/resp.blade
 suite=test/blade/std_resp.blade
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/view"
@@ -20,11 +19,13 @@ reject() {
         echo "$mode $fn: expected exit $expected without publication, got $status" >&2
         exit 1
     fi
+    if [ "$expected" = 8 ]; then grep -Fq 'CFG peak requires' "$d/error"; fi
     controls=$((controls + 1))
 }
 
 controls=0 audits=0
 for mode in --mode=dev build; do
+    rm -f "$d/test"
     cc=$bin/blade1
     if [ "$mode" = build ]; then cc=$bin/blade_rel; fi
     "$cc" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/test"
@@ -39,6 +40,7 @@ for mode in --mode=dev build; do
             r.count) fn=decimal ;;
             r.frame) fn=scan ;;
         esac
+        expect_output 1 grep -Fc "(assert (< $field " "$lib"
         grep -Fv "(assert (< $field " "$lib" >"$d/less.blade"
         reject 6 "$cc" "$mode" --invariants "$d/less.blade" "$suite" -o "$d/bad"
         grep -Fq "Unproved VC: struct invariant $fn:" "$d/error"
@@ -53,12 +55,14 @@ for mode in --mode=dev build; do
         if [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$d/less.blade" "$suite" -o "$d/bad"
         else
-            "$cc" "$mode" --nonfunc "$d/less.blade" "$suite" -o "$d/small"
-            reject 8 "$cc" verify "$d/small"
+            "$cc" "$mode" --nonfunc "$d/less.blade" "$suite" -o "$d/$mode.$fn"
+            [ -s "$d/$mode.$fn" ]
+            reject 8 "$cc" verify "$d/$mode.$fn"
         fi
     done
 done
 # Exercise tuned Release too, without claiming machine verification of it.
+rm -f "$d/test"
 "$bin/blade_rel" --mode=release --nonfunc --invariants "$lib" "$suite" -o "$d/test"
 "$d/test"
 # Count each schedule once, not once per build: 139 bytes plus both ends,

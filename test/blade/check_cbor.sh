@@ -1,7 +1,6 @@
 #!/bin/sh
 # Check the complete codec and its vector runner in the native tiers.
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/cbor.blade
 utf=src/std/utf8.blade
 suite=test/blade/std_cbor.blade
@@ -23,11 +22,13 @@ reject() {
         echo "$mode $fn: expected exit $expected and no published image" >&2
         exit 1
     fi
+    if [ "$expected" = 8 ]; then grep -Fq 'CFG peak requires' "$d/error"; fi
     controls=$((controls+1))
 }
 
 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/test"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc --invariants "$utf" "$lib" "$suite" -o "$d/test"
@@ -43,8 +44,9 @@ for mode in --mode=dev build --mode=release; do
         if [ "$mode" = build ]; then
             reject 8 "$cc" build --nonfunc "$utf" "$d/reduced.blade" "$suite" -o "$d/rejected"
         else
-            "$cc" "$mode" --nonfunc "$utf" "$d/reduced.blade" "$suite" -o "$d/small"
-            reject 8 "$cc" verify "$d/small"
+            "$cc" "$mode" --nonfunc "$utf" "$d/reduced.blade" "$suite" -o "$d/$mode.$fn"
+            [ -s "$d/$mode.$fn" ]
+            reject 8 "$cc" verify "$d/$mode.$fn"
         fi
     done <"$lib"
 done
@@ -60,6 +62,7 @@ while read -r tag name hex result; do
     fi
 done <"$suite"
 [ "$appendix:$accepted" = 82:37 ]
-[ "$controls" -gt 0 ]
+functions=$(grep -c '^  (fn ' "$lib") || exit $?
+[ "$controls" -eq $((4 * functions)) ]
 printf 'cbor_appendix=%d cbor_mutations=%d cbor_bound_controls=%d\n' \
     "$appendix" "$((2*256 + 6*4))" "$controls"

@@ -1,6 +1,5 @@
 #!/bin/sh
-export CDPATH=
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/bytering.blade
 suite=test/blade/std_bytering.blade
 cc=$bin/blade_rel
@@ -9,19 +8,19 @@ cc=$bin/blade_rel
 # The status report covers scalar return bounds. Preservation of the
 # three struct clauses is checked separately by both flags below.
 "$cc" audit --status "$lib" >"$d/status"
-proved=$(grep -c '^  ensures \[proved\]' "$d/status")
+proved=$(grep -c '^  ensures \[proved\]' "$d/status") || exit $?
 [ "$proved" -ge 7 ]
 
 audits=0 controls=0
 for mode in --mode=dev build --mode=trace --mode=release; do
+    rm -f "$d/test"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
     # build is audited Release. The extra tuned Release run checks execution
     # parity outside the machine verifier's supported instruction subset.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/test"
-        "$bin/blade_rel" verify "$d/test"
+        verify_both 0 "$d/test"
         audits=$((audits + 2))
     fi
     "$d/test" 2>/dev/null
@@ -30,7 +29,7 @@ done
 # Delete one guard at a time from the actual constructor, reservation or
 # advance. An unchecked field update must fail before ELF publication.
 for guard in 1 2 3 4 5; do
-    i=0 fn=
+    i=0 fn= target=
     while IFS= read -r line; do
         case $line in
             '  (fn '*) name=${line#*fn }; fn=${name%% *} ;;
@@ -40,6 +39,7 @@ for guard in 1 2 3 4 5; do
         esac
         printf '%s\n' "$line"
     done <"$lib" >"$d/unsafe.blade"
+    [ -n "$target" ]
     for flag in --invariants --nonfunc; do
         status=0
         "$cc" build "$flag" "$d/unsafe.blade" "$suite" -o "$d/bad" 2>"$d/error" || status=$?
@@ -65,6 +65,7 @@ for capacity in 0 65536; do
       (let r (ring-init (window buf 0 $capacity)))
       (return 0))))
 BLADE
+    rm -f "$d/trap"
     "$cc" build --nonfunc "$lib" "$d/invalid.blade" -o "$d/trap"
     status=0
     "$d/trap" || status=$?

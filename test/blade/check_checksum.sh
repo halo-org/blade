@@ -1,5 +1,5 @@
 #!/bin/sh
-. "${0%/*}/check_common.sh"
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 private_build "$@"
 lib=src/std/checksum.blade
 vectors=test/blade/std_checksum.blade
@@ -7,6 +7,7 @@ vectors=test/blade/std_checksum.blade
 
 runs=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/strict" "$d/plain"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc "$lib" "$vectors" -o "$d/strict"

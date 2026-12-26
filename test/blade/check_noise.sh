@@ -1,14 +1,16 @@
 #!/bin/sh
 # Verify the CT closure separately from the deterministic network tests.
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/noise.blade
 entry=test/blade/ct_verify_noise.blade
 vectors=test/blade/std_noise.blade
 set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.blade \
     src/std/x25519.blade src/std/chacha20.blade
-./check.sh --built "$bin" "$@" "$lib" "$entry" "$vectors" >"$d/audit"
-grep -Fxq 'trust Noise' "$d/audit"
+./check.sh --built "$bin" "$@" "$lib" "$entry" >"$d/ct-audit"
+./check.sh --built "$bin" "$@" "$lib" "$vectors" >"$d/audit"
+for audit in "$d/ct-audit" "$d/audit"; do
+    grep -Fxq 'trust Noise' "$audit"
+done
 expect_miss 'unexpected capability in Noise' grep -Eq 'linux|\(trust |\(heap [1-9]' "$lib"
 for src in "$@" "$lib" "$entry"; do
     check_ct_metadata "$src"
@@ -21,6 +23,7 @@ check_image() {
 
 ct=0 dst=0 steps_count=0 stack_count=0
 for tier in --mode=dev build --mode=release; do
+    rm -f "$d/ct" "$d/dst" "$d/candidate"
     cc=$bin/blade_rel
     if [ "$tier" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$tier" --nonfunc "$@" "$lib" "$entry" -o "$d/ct"
@@ -49,13 +52,15 @@ for tier in --mode=dev build --mode=release; do
     lower_bound "$fn" stack <"$lib" >"$d/short.blade"
     status=0
     if [ "$tier" = build ]; then
-        "$cc" build --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/bad" || status=$?
+        "$cc" build --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/bad" 2>"$d/err" || status=$?
         [ ! -e "$d/bad" ]
     else
         "$cc" "$tier" --nonfunc "$@" "$d/short.blade" "$entry" -o "$d/candidate"
-        "$cc" verify "$d/candidate" || status=$?
+        [ -s "$d/candidate" ]
+        "$cc" verify "$d/candidate" 2>"$d/err" || status=$?
     fi
     [ "$status" = 8 ] || { echo "expected stack rejection: $fn" >&2; exit 1; }
+    grep -Fq 'CFG peak requires' "$d/err"
     stack_count=$((stack_count+1))
 done
 # One bit per flight byte and all 168 record bits. Drop every proper

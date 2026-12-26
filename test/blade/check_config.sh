@@ -1,7 +1,6 @@
 #!/bin/sh
 set -f
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/config.blade
 suite=test/blade/std_config.blade
 set -- src/std/io.blade src/std/utf8.blade
@@ -13,6 +12,7 @@ grep -Fq 'ensures [proved] (<= result 5)' "$d/status"
 
 runs=0 audits=0 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/test"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc --invariants "$@" "$lib" "$suite" -o "$d/test"
@@ -34,6 +34,7 @@ reject() {
         printf 'config %s: expected rejection %s, got %s\n' "$target" "$expected" "$status" >&2
         exit 1
     fi
+    if [ "$expected" = 8 ]; then grep -Fq 'CFG peak requires' "$d/error"; fi
     controls=$((controls+1))
 }
 

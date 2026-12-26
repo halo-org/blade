@@ -1,6 +1,5 @@
 #!/bin/sh
-export CDPATH=
-. "${0%/*}/unit_common.sh"
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 cc=$bin/blade_rel
 lib=src/std/sort.blade
 suite=test/blade/std_sort_u64.blade
@@ -8,25 +7,18 @@ suite=test/blade/std_sort_u64.blade
 
 audits=0 controls=0
 expect() {
-    wanted=$1
-    shift
-    status=0
-    "$@" || status=$?
-    if [ "$status" -ne "$wanted" ]; then
-        printf '%s: expected %d, got %d\n' "$*" "$wanted" "$status" >&2
-        exit 1
-    fi
+    status "$@"
     controls=$((controls+1))
 }
 
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/test"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc "$lib" "$suite" -o "$d/test"
     # Raw Release checks optimized execution outside the audited subset.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/test"
-        "$cc" verify "$d/test"
+        verify_both 0 "$d/test"
         audits=$((audits+2))
     fi
     "$d/test"
@@ -71,6 +63,7 @@ BLADE
 reject 1024 64 1 53
 grep -q '^steps budget: main$' "$d/err"
 reject 32 100000000 1 8
+grep -Fq 'CFG peak requires' "$d/err"
 reject 10240 100000000 1025 6
 grep -q '^Unproved VC: requires main:' "$d/err"
 printf 'sort_u64_permutations=5040 sort_u64_audits=%d sort_u64_controls=%d\n' "$audits" "$controls"

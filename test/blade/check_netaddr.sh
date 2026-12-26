@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/netaddr.blade
 suite=test/blade/std_netaddr.blade
 cc=$bin/blade_rel
@@ -10,13 +9,13 @@ expect_miss 'unexpected capability in NetAddr' grep -Eq '[(]axiom |[(]uses linux
 
 audits=0 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/test"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/test"
     # build publishes audited Release. Tuned Release is execution parity only.
     if [ "$mode" != --mode=release ]; then
-        "$bin/blade1" verify "$d/test"
-        "$cc" verify "$d/test"
+        verify_both 0 "$d/test"
         audits=$((audits+2))
     fi
     "$d/test"
@@ -39,6 +38,7 @@ for fn in routes-init route-put; do
         routes-init) guard='      (assert (<= (len slots) 256))' ;;
         route-put) guard='              (assert (< i (len table.slots)))' ;;
     esac
+    expect_output 1 grep -Fxc "$guard" "$lib"
     grep -Fvx "$guard" "$lib" >"$d/bad.blade"
     for flag in --invariants --nonfunc; do
         reject "$flag" 6
@@ -48,29 +48,26 @@ done
 
 # Reduce the actual LPM cost by one step, then understate its stack.
 fn=route-lookup
-for cost in steps stack; do
-    active=0
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $fn "*) active=1 ;;
-            '    (bounds (stack '*)
-                if [ "$active" = 1 ]; then
-                    count=${line##*steps }
-                    count=${count%??}
-                    case $cost in
-                        steps) line="${line% (steps*} (steps $((count-1))))" ;;
-                        stack) line="    (bounds (stack 8) (steps $count))" ;;
-                    esac
-                    active=0
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/bad.blade"
-    case $cost in
-        steps) reject --nonfunc 53; grep -Fxq "steps budget: $fn" "$d/error" ;;
-        stack) reject --nonfunc 8 ;;
+lower_bound "$fn" steps <"$lib" >"$d/bad.blade"
+reject --nonfunc 53
+grep -Fxq "steps budget: $fn" "$d/error"
+# Keep the deliberately tiny stack probe even if the LPM bound changes.
+active=no changed=0
+while IFS= read -r line; do
+    case $line in
+        "  (fn $fn "*) active=yes ;;
+        '  (fn '*) active=no ;;
+        '    (bounds (stack '*)
+            if [ "$active" = yes ]; then
+                line="    (bounds (stack 8)${line#*')'}"
+                changed=$((changed+1))
+            fi ;;
     esac
-done
+    printf '%s\n' "$line"
+done <"$lib" >"$d/bad.blade"
+[ "$changed" -eq 1 ]
+reject --nonfunc 8
+grep -Fq 'CFG peak requires' "$d/error"
 
 cat >"$d/oversized.blade" <<'BLADE'
 (module Oversized
@@ -93,8 +90,8 @@ rc=0
 [ "$rc" = 255 ]
 controls=$((controls+1))
 
-vectors=$(grep -c '^      (call vector ' "$suite")
-bad=$(grep -c '^      (call bad ' "$suite")
+vectors=$(grep -c '^      (call vector ' "$suite") || exit $?
+bad=$(grep -c '^      (call bad ' "$suite") || exit $?
 [ "$vectors" -ge 37 ] && [ "$bad" -ge 60 ] || exit 1
 printf 'netaddr_vectors=%d netaddr_malformed=%d netaddr_roundtrips=512 ' "$vectors" "$bad"
 printf 'netaddr_containment=%d netaddr_lpm=162 ' "$((33*32 + 129*128))"

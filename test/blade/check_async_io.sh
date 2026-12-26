@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 cc=$bin/blade_rel
 frames=src/std/frames.blade
 reactor=src/std/reactor.blade
@@ -20,6 +19,7 @@ expect_miss 'unexpected capability in Frames' grep -Eq 'linux|syscall|trust|axio
 # constructor before publishing any code, not just trap at runtime.
 controls=0
 for clause in 'used 64' 'start end' 'end 64'; do
+    expect_output 1 grep -Fc "(assert (<= $clause))" "$frames"
     grep -Fv "(assert (<= $clause))" "$frames" >"$d/unsafe.blade"
     for flag in --invariants --nonfunc; do
         rc=0
@@ -55,16 +55,13 @@ case $raw in
 esac
 
 verify() {
-    for tool in "$bin/blade1" "$bin/blade_rel"; do
-        rc=0
-        "$tool" verify "$1" || rc=$?
-        [ "$rc" -eq "$2" ] || exit 1
-        if [ "$rc" -eq 0 ]; then audits=$((audits + 1)); fi
-    done
+    verify_both "$2" "$1"
+    if [ "$2" = 0 ]; then audits=$((audits + 2)); fi
 }
 
 replays=0 audits=0 bytes=0
 for mode in --mode=dev build --mode=trace --mode=release; do
+    rm -f "$d/sim"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$frames" "$corpus" "$dst" -o "$d/sim"

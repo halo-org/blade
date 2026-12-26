@@ -1,12 +1,13 @@
 #!/bin/sh
 # Supply a bootstrap directory, or build in an empty temporary directory.
-. "${0%/*}/check_common.sh"
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 private_build "$@"
 lib=src/std/kdf.blade
 entry=test/blade/ct_verify_kdf.blade
 vectors=test/blade/std_kdf.blade
 set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/sha512.blade
-"$cc" core "$lib" "$entry" "$vectors"
+"$cc" core "$@" "$lib" "$entry"
+"$cc" core "$@" "$lib" "$vectors"
 "$cc" audit "$@" "$lib" >"$d/audit"
 grep -Fxq 'trust Kdf' "$d/audit"
 expect_miss 'unexpected capability in Kdf' grep -Eq '(^|[ (])(linux|trust)([ )]|$)' "$lib"
@@ -21,14 +22,19 @@ done
 # Use the same CT closure to test the two sides of the public/secret
 # boundary. Drop the last derivation to leave room in the step budget.
 probe() {
+    count=0 output=0
     while IFS= read -r line; do
         case $line in
             *'(assert (pbkdf2-hmac-sha256 key salt 2 out))'*)
+                count=$((count+1))
                 line="      (assert (pbkdf2-hmac-sha256 key salt (+ 2 $1) out))" ;;
-            *'(assert (hkdf-sha512 salt tag key out))'*) line="      (assert $2)" ;;
+            *'(assert (hkdf-sha512 salt tag key out))'*)
+                output=$((output+1))
+                line="      (assert $2)" ;;
         esac
         printf '%s\n' "$line"
     done <"$entry"
+    [ "$count:$output" = 1:1 ]
 }
 probe '(len salt)' '(== (len out) 65)' >"$d/public.blade"
 probe '(u64 (at salt 0))' '(== (len out) 65)' >"$d/secret-count.blade"
@@ -41,6 +47,7 @@ lower_bound pbkdf2-hmac-sha256 steps <"$lib" >"$d/short.blade"
 # via build's verified fallback. The vector runner compares secret output
 # bytes outside the CT closure. Also require its gated image to verify.
 for mode in --mode=dev --mode=release build; do
+    rm -f "$d/ct" "$d/vectors" "$d/public" "$d/secret-count" "$d/secret-byte"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$entry" -o "$d/ct"
@@ -54,6 +61,7 @@ for mode in --mode=dev --mode=release build; do
     if [ "$mode" = build ]; then continue; fi
     for name in public secret-count secret-byte; do
         "$compiler" "$mode" --nonfunc --invariants "$@" "$lib" "$d/$name.blade" -o "$d/$name"
+        [ -s "$d/$name" ]
         if [ "$name" = public ]; then verify_both 0 "$d/public"; "$d/public"
         else verify_both 8 "$d/$name"; fi
     done
@@ -76,7 +84,7 @@ for len in 1 64 65 128 129; do
         left=${left}a right=${right}Z n=$((n + 1))
     done
     "$d/trace" "$left" "$left" "$left" 2>"$d/ref"
-    bytes=$(wc -c <"$d/ref")
+    bytes=$(wc -c <"$d/ref") || exit $?
     [ "$bytes" -gt 0 ] && [ "$((bytes % 16))" -eq 0 ] || exit 1
     "$d/trace" "$right" "$left" "$left" 2>"$d/key"
     "$d/trace" "$left" "$right" "$left" 2>"$d/salt"

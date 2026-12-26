@@ -1,6 +1,5 @@
 #!/bin/sh
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 lib=src/std/uri.blade
 suite=test/blade/std_uri.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
@@ -36,6 +35,7 @@ reject() {
 
 runs=0 controls=0
 for mode in --mode=dev build --mode=release; do
+    rm -f "$d/program"
     cc=$bin/blade_rel
     set -- "$lib" "$suite"
     if [ "$mode" = --mode=dev ]; then
