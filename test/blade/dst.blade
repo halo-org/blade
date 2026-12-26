@@ -90,8 +90,7 @@
           (set! state (+ state 0x9e3779b97f4a7c15))
           (let x (mix state))
           (let r (& x 15))
-          (var actor u64 Writer)
-          (when (>= r 5) (body (set! actor Reboot)))
+          (var actor u64 (select (< r 5) Writer Reboot))
           (when (>= r 7) (body (set! actor (+ SyncA (/ (- r 7) 3)))))
           (var faults u64 0)
           (when (== (& (>> x 6) 7) 0) (body (set! faults (| faults IoError))))
@@ -105,12 +104,8 @@
     (bounds (stack 128) (steps 128))
 
     (body
-      (var low u64 a)
-      (var high u64 b)
-      (when (> a b)
-        (body
-          (set! low b)
-          (set! high a)))
+      (let low (select (< a b) a b))
+      (let high (select (< a b) b a))
       (when (< c low) (body (return low)))
       (when (> c high) (body (return high)))
       (return c)))
@@ -124,27 +119,27 @@
     (bounds (stack 256) (steps 512))
 
     (body
-      (when (and (== (field d cutoff) 0) (< (field d durable) end))
+      (let cutoff d.cutoff)
+      (when (and (== cutoff 0) (< d.durable end))
         (body
-          (set! (field d cutoff) end)
+          (set! d.cutoff end)
           (return Start)))
-      (when (< now (field d retry)) (body (return Backoff)))
-      (var reply u64 (field d durable))
-      (if (!= (field d cutoff) 0)
+      (when (< now d.retry) (body (return Backoff)))
+      (var reply u64 d.durable)
+      (if (== cutoff 0)
+        (body
+          (when (>= d.reported reply) (body (return Idle))))
         (body
           (when (!= (& faults IoError) 0)
             (body
-              (set! (field d retry) (+ now 2))
+              (set! d.retry (+ now 2))
               (return Failed)))
-          (set! (field d durable) (field d cutoff))
-          (set! reply (field d cutoff))
-          (when (and inject (!= (field d retry) 0)) (body (set! reply end)))
-          (set! (field d cutoff) 0)
-          (set! (field d retry) 0))
-        (body
-          (when (>= (field d reported) reply) (body (return Idle)))))
+          (set! d.durable cutoff)
+          (set! reply (select (and inject (!= d.retry 0)) end cutoff))
+          (set! d.cutoff 0)
+          (set! d.retry 0)))
       (when (!= (& faults Drop) 0) (body (return Dropped)))
-      (set! (field d reported) reply)
+      (set! d.reported reply)
       (return Synced)))
 
   (fn propose (params (logs (mut-slice u64)) (end u64) (c Choice)) u64
@@ -152,12 +147,12 @@
     (bounds (stack 256) (steps 512))
 
     (body
-      (when (!= (& (field c faults) Drop) 0) (body (return Dropped)))
-      (when (!= (& (field c faults) Oom) 0) (body (return NoMemory)))
-      (when (!= (& (field c faults) IoError) 0) (body (return Failed)))
+      (when (!= (& c.faults Drop) 0) (body (return Dropped)))
+      (when (!= (& c.faults Oom) 0) (body (return NoMemory)))
+      (when (!= (& c.faults IoError) 0) (body (return Failed)))
       (for j 0 4
         (body
-          (put logs (+ (* j Turns) end) (field c value))))
+          (put logs (+ (* j Turns) end) c.value)))
 
       (return Append)))
 
@@ -166,13 +161,12 @@
 
   (fn recover
     (params (disks (mut-slice Replica)) (logs (mut-slice u64)) (end u64) (ack u64)) bool
-    (uses (write disks) (write logs))
+    (uses (write disks logs))
     (bounds (stack 512) (steps 65536))
 
     (body
       (var intact bool (<= ack end))
-      (var source u64 Turns)
-      (when (< (field (at disks 0) durable) end) (body (set! source (* 2 Turns))))
+      (let source (select (< (field (at disks 0) durable) end) (* 2 Turns) Turns))
       (for j 0 3
         (body
           (let base (* (+ j 1) Turns))
@@ -202,21 +196,17 @@
       (ensures (or (== result Invalid) (<= result (len s)))))
 
     (body
-      (let disks (field m disks))
-      (let logs (field m logs))
-      (let events (field m events))
+      (let disks m.disks)
+      (let logs m.logs)
+      (let events m.events)
       (when (or (> (len s) Turns) (< (len events) (len s))) (body (return Invalid)))
       (when (or (< (len disks) 3) (< (len logs) (* 4 Turns))) (body (return Invalid)))
       (for i 0 (len s)
         (body
           (let c (at s i))
-          (when (or (> (field c actor) Reboot) (> (field c faults) 7))
-            (body
-              (return Invalid)))
-          (when (or (== (field c ticks) 0) (> (field c ticks) 4))
-            (body
-              (return Invalid)))
-          (when (> (field c value) 0xffffffff) (body (return Invalid)))))
+          (when (or (> c.actor Reboot) (> c.faults 7)) (body (return Invalid)))
+          (when (or (== c.ticks 0) (> c.ticks 4)) (body (return Invalid)))
+          (when (> c.value 0xffffffff) (body (return Invalid)))))
 
       (for j 0 3
         (body
@@ -229,31 +219,29 @@
       (for i 0 (len s)
         (body
           (let c (at s i))
-          (let actor (field c actor))
-          (set! now (+ now (field c ticks)))
+          (let actor c.actor)
+          (set! now (+ now c.ticks))
           (var intact bool true)
           (var outcome u64 Idle)
-          (if (== actor Writer)
+          (cond
+            (on (== actor Writer)
+              (body
+                (set! outcome (propose logs end c))
+                (when (== outcome Append) (body (set! end (+ end 1))))))
+            (on (== actor Reboot)
+              (body
+                (set! outcome Recover)
+                (set! end durable)
+                (set! intact (recover disks logs end ack))))
             (body
-              (set! outcome (propose logs end c))
-              (when (== outcome Append) (body (set! end (+ end 1)))))
-            (body
-              (if (== actor Reboot)
-                (body
-                  (set! outcome Recover)
-                  (set! end durable)
-                  (set! intact (recover disks logs end ack)))
-                (body
-                  (let d (ref (at disks (- actor SyncA))))
-                  (set! outcome (sync-disk d end now (field c faults) inject))
-                  (let a (at disks 0))
-                  (let b (at disks 1))
-                  (let z (at disks 2))
-                  (set! durable
-                    (quorum (field a durable) (field b durable) (field z durable)))
-                  (let reply
-                    (quorum (field a reported) (field b reported) (field z reported)))
-                  (when (> reply ack) (body (set! ack reply)))))))
+              (let d (ref (at disks (- actor SyncA))))
+              (set! outcome (sync-disk d end now c.faults inject))
+              (let a (at disks 0))
+              (let b (at disks 1))
+              (let z (at disks 2))
+              (set! durable (quorum a.durable b.durable z.durable))
+              (let reply (quorum a.reported b.reported z.reported))
+              (when (> reply ack) (body (set! ack reply)))))
           (var last u64 0)
           (when (> end 0) (body (set! last (at logs (- end 1)))))
           (put events i (Event now outcome end durable ack last))
@@ -282,19 +270,16 @@
       (ensures (== result (- (len s) n))))
 
     (body
-      (for j 0 i
+      (let count (- (len s) n))
+      (for j 0 count
         (body
-          (put out j (at s j))))
+          (put out j (at s (select (< j i) j (+ j n))))))
 
-      (for j (+ i n) (len s)
-        (body
-          (put out (- j n) (at s j))))
-
-      (return (- (len s) n))))
+      (return count)))
 
   (fn replace
     (params (s (mut-slice Choice)) (i u64) (candidate Choice) (m (ref Machine))) bool
-    (uses (write s) (write m))
+    (uses (write s m))
     (bounds (stack 5120) (steps 19000000))
 
     (body
@@ -305,7 +290,7 @@
       (return false)))
 
   (fn simplify (params (s (mut-slice Choice)) (m (ref Machine))) bool
-    (uses (write s) (write m))
+    (uses (write s m))
     (bounds (stack 6144) (steps 7000000000))
 
     (body
@@ -316,20 +301,20 @@
             (body
               (let bit (<< 1 shift))
               (var c Choice (at s i))
-              (when (!= (& (field c faults) bit) 0)
+              (when (!= (& c.faults bit) 0)
                 (body
-                  (set! (field c faults) (^ (field c faults) bit))
+                  (set! c.faults (^ c.faults bit))
                   (when (replace s i c m) (body (set! changed true)))))))
 
           (var faster Choice (at s i))
-          (when (> (field faster ticks) 1)
+          (when (> faster.ticks 1)
             (body
-              (set! (field faster ticks) (- (field faster ticks) 1))
+              (set! faster.ticks (- faster.ticks 1))
               (when (replace s i faster m) (body (set! changed true)))))
           (var zero Choice (at s i))
-          (when (!= (field zero value) 0)
+          (when (!= zero.value 0)
             (body
-              (set! (field zero value) 0)
+              (set! zero.value 0)
               (when (replace s i zero m) (body (set! changed true)))))))
 
       (return changed)))
@@ -339,7 +324,7 @@
 
   (fn shrink (params (s (mut-slice Choice)) (tmp (mut-slice Choice)) (m (ref Machine)))
     u64
-    (uses (write s) (write tmp) (write m))
+    (uses (write s tmp m))
     (bounds (stack 8192) (steps 10000000000000))
     (spec
       (requires (disjoint s tmp) (disjoint s m) (disjoint tmp m))
@@ -381,7 +366,7 @@
 
   (fn minimal (params (s (slice Choice)) (tmp (mut-slice Choice)) (m (ref Machine)))
     bool
-    (uses (read s) (write tmp) (write m))
+    (uses (read s) (write tmp m))
     (bounds (stack 6144) (steps 700000000))
 
     (body
@@ -418,7 +403,7 @@
       (links (slice Channel))
       (code (slice Action))
       (tmp (mut-slice u64))) bool
-    (uses (read initial) (read links) (read code) (write tmp))
+    (uses (read initial links code) (write tmp))
     (bounds (stack 2048) (steps 262144))
     (spec
       (requires (disjoint tmp initial) (disjoint tmp links) (disjoint tmp code))
@@ -445,47 +430,45 @@
       (for i 0 channels
         (body
           (let link (at links i))
-          (when (or (>= (field link sender) actors) (>= (field link receiver) actors))
+          (when (or (>= link.sender actors) (>= link.receiver actors))
             (body
               (return false)))
-          (when (== (field link sender) (field link receiver)) (body (return false)))
+          (when (== link.sender link.receiver) (body (return false)))
           (put head i 0)
           (put tail i 0)))
 
       (for i 0 (len code)
         (body
           (let a (at code i))
-          (let id (field a actor))
-          (let token (field a token))
+          (let id a.actor)
+          (let token a.token)
           (when (or (>= id actors) (>= token 32)) (body (return false)))
           (let bit (<< 1 token))
           (let local (at owned id))
           (let has (!= (& local bit) 0))
-          (if (== (field a op) Use)
+          (if (== a.op Use)
             (body
               (when (not has) (body (return false))))
             (body
-              (let n (field a channel))
+              (let n a.channel)
               (when (>= n channels) (body (return false)))
               (let link (at links n))
               (let base (* n 32))
-              (if (== (field a op) Send)
+              (if (== a.op Send)
                 (body
-                  (when (or (!= id (field link sender)) (not has))
-                    (body
-                      (return false)))
+                  (when (or (!= id link.sender) (not has)) (body (return false)))
                   (put owned id (^ local bit))
-                  (put fifo (+ base (% (at tail n) 32)) token)
-                  (put tail n (+ (at tail n) 1)))
+                  (let pos (at tail n))
+                  (put fifo (+ base (% pos 32)) token)
+                  (put tail n (+ pos 1)))
                 (body
-                  (when (or (!= (field a op) Receive) (!= id (field link receiver)))
+                  (when (or (!= a.op Receive) (!= id link.receiver))
                     (body
                       (return false)))
-                  (when (or has (== (at head n) (at tail n))) (body (return false)))
-                  (when (!= (at fifo (+ base (% (at head n) 32))) token)
-                    (body
-                      (return false)))
-                  (put head n (+ (at head n) 1))
+                  (let pos (at head n))
+                  (when (or has (== pos (at tail n))) (body (return false)))
+                  (when (!= (at fifo (+ base (% pos 32))) token) (body (return false)))
+                  (put head n (+ pos 1))
                   (put owned id (| local bit))))))))
 
       (for n 0 channels
