@@ -1,6 +1,6 @@
 (module X64
-  (export Buffer byte le patch rel simd encode relocate mov reg-op step-reg preserve
-    alu-op setcc-op)
+  (export Buffer byte fixed le patch rel simd encode relocate mov reg-op step-reg
+    preserve alu-op setcc-op)
   (import Mir Opt)
 
   (struct Buffer (layout 32 8)
@@ -29,8 +29,41 @@
         (body
           (set! o.error true)
           (return unit)))
-      (put o.data i (& x 255))
+      (put o.data i x)
       (set! o.used (+ i 1))
+      (return unit)))
+
+  (meta instruction-bytes
+    "Fixed instructions and ELF fields use lowercase hex in memory order, with spaces between instructions or fields. Keep register fields, displacements and relocations in the typed emitter.")
+
+  (fn fixed (params (o (ref Buffer)) (hex (slice u8))) unit
+    (uses (write o) (read hex))
+    (bounds (stack 120) (steps 16000))
+    (spec
+      (requires (<= (len hex) 160))
+      (ensures (or o.error (appended-hex o hex))))
+
+    (body
+      (var half bool false)
+      (var hi u64 0)
+      (for i 0 (len hex)
+        (invariant (<= i (len hex)) (< hi 256))
+        (body
+          (let c (at hex i))
+          (when (or half (!= c 32))
+            (body
+              (var digit u64 16)
+              (when (and (>= c 48) (<= c 57)) (body (set! digit (- c 48))))
+              (when (and (>= c 97) (<= c 102)) (body (set! digit (- c 87))))
+              (when (== digit 16)
+                (body
+                  (set! o.error true)
+                  (return unit)))
+              (set! hi (+ (<< (& hi 15) 4) digit))
+              (when half (body (call byte o hi)))
+              (set! half (not half))))))
+
+      (when half (body (set! o.error true)))
       (return unit)))
 
   (fn le (params (o (ref Buffer)) (x u64) (width u64)) unit
@@ -202,29 +235,22 @@
       (call byte o (+ 133 (* 8 (& r 7))))
       (return (le o (- (+ 4294967296 offset) (* 16 id)) 4))))
 
-  (fn read-id (params (o (ref Buffer)) (p (ref Proc)) (id u64) (reg u64)) unit
+  (fn transfer (params (o (ref Buffer)) (p (ref Proc)) (id u64) (reg u64) (load bool))
+    unit
     (uses (read p) (write o))
     (bounds (stack 176) (steps 1024))
     (spec
-      (requires (< id p.end))
-      (ensures (or o.error (loads-value reg id))))
+      (requires (< id p.end) (or load (== reg 0)))
+      (ensures
+        (or o.error (implies load (loads-value reg id)))
+        (or o.error (implies (not load) (stores-rax id)))))
 
     (body
-      (let source (field (at p.plan id) root))
-      (let loc (field (at p.plan source) loc))
-      (when (== loc 0) (body (return (stack-op o true reg source 0))))
-      (return (mov o reg loc))))
-
-  (fn write-id (params (o (ref Buffer)) (p (ref Proc)) (id u64)) unit
-    (uses (read p) (write o))
-    (bounds (stack 168) (steps 1024))
-    (spec
-      (requires (< id p.end))
-      (ensures (or o.error (stores-rax id))))
-
-    (body
-      (let loc (field (at p.plan id) loc))
-      (when (== loc 0) (body (return (stack-op o false 0 id 0))))
+      (var slot u64 id)
+      (when load (body (set! slot (field (at p.plan id) root))))
+      (let loc (field (at p.plan slot) loc))
+      (when (== loc 0) (body (return (stack-op o load reg slot 0))))
+      (when load (body (return (mov o reg loc))))
       (return (mov o loc 0))))
 
   (meta live-intervals
@@ -310,30 +336,21 @@
       (when (and checked (<= op 5)) (body (call guard o 115)))
       (when (or (== op 6) (== op 7))
         (body
-          (when checked
-            (body
-              (call le o 0xc98548 3)
-              (call guard o 117)))
+          (when checked (body (call le o 0x0b0f0275c98548 7)))
           (call le o 0xf1f748d231 5)
           (when (== op 7) (body (call mov o 0 2)))))
       (when (or (== op 8) (== op 9))
         (body
-          (when checked
-            (body
-              (call le o 0x40f98348 4)
-              (call guard o 114)))
-          (call le o 0xd348 2)
-          (call byte o (+ 0xe0 (* 8 (- op 8))))))
+          (when checked (body (call le o 0x0b0f027240f98348 8)))
+          (call le o (+ 0xe0d348 (<< (- op 8) 19)) 3)))
       (when (>= op 13)
         (body
-          (call byte o 15)
-          (call byte o (setcc-op op false))
-          (call le o 0xc0b60f48c0 5)))
+          (call le o (+ 0xc0b60f48c0000f (<< (setcc-op op false) 8)) 7)))
       (return unit)))
 
   (fn edge-copy (params (o (ref Buffer)) (p (ref Proc)) (i u64) (target u64)) unit
     (uses (read p) (write o))
-    (bounds (stack 288) (steps 1048576))
+    (bounds (stack 296) (steps 1048576))
     (spec
       (requires (simulation-plan p) (< target p.end))
       (ensures (or o.error (parallel-edge-copy p i target))))
@@ -357,7 +374,7 @@
             (body
               (var src u64 phi.b)
               (when (== i first) (body (set! src phi.a)))
-              (call read-id o p src 0)
+              (call transfer o p src 0 true)
               (call stack-op o false 0 j 8)))))
 
       (return unit)))
@@ -367,15 +384,15 @@
 
   (fn memory (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
     (uses (read p) (write o))
-    (bounds (stack 248) (steps 8192))
+    (bounds (stack 256) (steps 8192))
     (spec
       (requires (simulation-plan p) (< i p.end))
       (ensures (or o.error (slice-access p i))))
 
     (body
       (let s (ref (at p.plan i)))
-      (call read-id o p s.a 0)
-      (call read-id o p s.b 1)
+      (call transfer o p s.a 0 true)
+      (call transfer o p s.b 1 true)
       (when (not p.release)
         (body
           (call le o 0x8d3b48 3)
@@ -384,7 +401,7 @@
       (if (== s.op 21)
         (body
           (let ty (field (at p.code s.aux) ty))
-          (call read-id o p s.aux 2)
+          (call transfer o p s.aux 2 true)
           (when (== ty 2) (body (return (le o 0x081488 3))))
           (when (== ty 3) (body (return (le o 0x48148966 4))))
           (when (== ty 4) (body (return (le o 0x881489 3))))
@@ -412,14 +429,13 @@
 
   (fn row (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
     (uses (write o) (write p))
-    (bounds (stack 432) (steps 4194304))
+    (bounds (stack 424) (steps 4194304))
     (spec
       (requires (simulation-plan p) (< i p.end))
       (ensures (or o.error (encoded-row p i))))
 
     (body
-      (let plan p.plan)
-      (let s (ref (at plan i)))
+      (let s (ref (at p.plan i)))
       (let op s.op)
       (let a s.a)
       (let b s.b)
@@ -431,7 +447,7 @@
               (set! o.error true)
               (return unit)))
           (call mov o 0 (arg-reg a))
-          (call write-id o p i)
+          (call transfer o p i 0 false)
           (when pair (body (call stack-op o false (arg-reg (+ a 1)) i 8)))))
       (when (== op 2)
         (body
@@ -439,14 +455,13 @@
           (call le o s.imm 8)))
       (when (and (>= op 3) (<= op 18))
         (body
-          (call read-id o p a 0)
-          (call read-id o p b 1)
+          (call transfer o p a 0 true)
+          (call transfer o p b 1 true)
           (call binary o op (not p.release))))
       (when (== op 34)
         (body
-          (call read-id o p a 0)
-          (call le o 0xe0c148 3)
-          (call byte o s.imm)))
+          (call transfer o p a 0 true)
+          (call le o (+ 0xe0c148 (<< s.imm 24)) 4)))
       (when (or (== op 19) (== op 21)) (body (call memory o p i)))
       (when (== op 20) (body (call stack-op o true 0 a 8)))
       (when (== op 22)
@@ -455,13 +470,13 @@
           (for j 0 s.aux
             (invariant (<= j 6))
             (body
-              (let arg (field (at plan (+ b j)) a))
+              (let arg (field (at p.plan (+ b j)) a))
               (let pair (>= (field (at p.code arg) ty) 10))
               (when (>= (+ slot (u64 pair)) 6)
                 (body
                   (set! o.error true)
                   (return unit)))
-              (call read-id o p arg (arg-reg slot))
+              (call transfer o p arg (arg-reg slot) true)
               (when pair (body (call stack-op o true (arg-reg (+ slot 1)) arg 8)))
               (set! slot (+ (+ slot 1) (u64 pair)))))
 
@@ -470,7 +485,7 @@
         (body
           (call edge-copy o p i b)
           (call edge-copy o p i (+ i 1))
-          (call read-id o p a 0)
+          (call transfer o p a 0 true)
           (call le o 0x840fc08548 5)))
       (when (== op 25)
         (body
@@ -483,25 +498,21 @@
       (when (== op 26) (body (call stack-op o true 0 i 8)))
       (when (or (and (>= op 2) (<= op 20)) (or (== op 22) (or (== op 26) (== op 34))))
         (body
-          (call write-id o p i)))
+          (call transfer o p i 0 false)))
       (when (== op 28)
         (body
-          (call read-id o p a 0)
-          (call le o 0xc08548 3)
-          (call guard o 117)))
+          (call transfer o p a 0 true)
+          (call le o 0x0b0f0275c08548 7)))
       (when (== op 27)
         (body
-          (if (== a 0)
-            (body
-              (call le o 0xc031 2))
-            (body
-              (call read-id o p a 0)))
+          (when (== a 0) (body (call le o 0xc031 2)))
+          (when (!= a 0) (body (call transfer o p a 0 true)))
           (call le o 0xc3c9 2)))
       (return unit)))
 
   (fn encode (params (o (ref Buffer)) (p (ref Proc))) bool
     (uses (write o p))
-    (bounds (stack 552) (steps 2147483648))
+    (bounds (stack 544) (steps 2147483648))
     (spec
       (requires (simulation-plan p) (buffer-bounded o))
       (ensures

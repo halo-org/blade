@@ -84,41 +84,18 @@
 
       (return 0)))
 
-  (fn foldable (params (op u64) (a u64) (b u64)) bool
-    (bounds (stack 40) (steps 128))
-    (spec
-      (requires (<= 3 op) (<= op 5))
-      (ensures (== result (checked-arithmetic op a b))))
-
-    (body
-      (let max 0xffffffffffffffff)
-      (when (== op 3) (body (return (<= a (- max b)))))
-      (when (== op 4) (body (return (>= a b))))
-      (return (or (== b 0) (<= a (/ max b))))))
-
-  (fn fold (params (op u64) (a u64) (b u64)) u64
-    (bounds (stack 24) (steps 64))
-    (spec
-      (requires (<= 3 op) (<= op 5) (foldable op a b))
-      (ensures (== result (eval-binary op a b))))
-
-    (body
-      (when (== op 3) (body (return (+ a b))))
-      (when (== op 4) (body (return (- a b))))
-      (return (* a b))))
-
   (meta forward-calls
     "Planning visits each procedure once. A forward callee may have no plan yet. Check its verified flag and body extent before inspecting its original MIR.")
 
   (fn inline-small (params (fs (slice Proc)) (p (ref Proc)) (i u64)) unit
     (uses (read fs) (write p))
-    (bounds (stack 184) (steps 2048))
+    (bounds (stack 176) (steps 2048))
     (spec
       (requires (verified-body p) (< i p.end))
       (ensures (equivalent-site p i)))
 
     (body
-      (let t (ref (at p.code i)))
+      (let t (ref (at p.plan i)))
       (when (!= t.aux 2) (body (return unit)))
       (let id (lookup fs t.a))
       (when (>= id (len fs)) (body (return unit)))
@@ -139,18 +116,17 @@
       (when (or (< v.op 3) (> v.op 5)) (body (return unit)))
       (when (or (!= v.a j) (!= v.b (+ j 1))) (body (return unit)))
       (when (or (!= ret.op 27) (!= ret.a (+ j 2))) (body (return unit)))
-      (let s (ref (at p.plan i)))
-      (set! s.op v.op)
-      (set! s.a (field (at p.code t.b) a))
-      (set! s.b (field (at p.code (+ t.b 1)) a))
+      (set! t.op v.op)
+      (set! t.a (field (at p.code t.b) a))
+      (set! t.b (field (at p.code (+ t.b 1)) a))
       (return unit)))
 
   (fn simplify (params (p (ref Proc)) (i u64)) unit
     (uses (write p))
-    (bounds (stack 168) (steps 65536))
+    (bounds (stack 160) (steps 65536))
     (spec
       (requires (verified-body p) (< i p.end))
-      (ensures (equivalent-site p i)))
+      (ensures (equivalent-site p i) (checked-folds-only p i)))
 
     (body
       (let plan p.plan)
@@ -160,10 +136,20 @@
         (body
           (let a (ref (at plan s.a)))
           (let b (ref (at plan s.b)))
-          (when (and (and (== a.op 2) (== b.op 2)) (foldable op a.imm b.imm))
+          (when (and (== a.op 2) (== b.op 2))
             (body
-              (set! s.imm (fold op a.imm b.imm))
-              (set! s.op 2)))
+              (let x a.imm)
+              (let y b.imm)
+              (let max 0xffffffffffffffff)
+              (var safe bool (>= x y))
+              (when (== op 3) (body (set! safe (<= x (- max y)))))
+              (when (== op 5) (body (set! safe (or (== y 0) (<= x (/ max y))))))
+              (when safe
+                (body
+                  (when (== op 3) (body (set! s.imm (+ x y))))
+                  (when (== op 4) (body (set! s.imm (- x y))))
+                  (when (== op 5) (body (set! s.imm (* x y))))
+                  (set! s.op 2)))))
           (let m b.imm)
           (when (and (and (== s.op 5) (== b.op 2)) (and (> m 0) (== (& m (- m 1)) 0)))
             (body
@@ -178,13 +164,11 @@
       (for j (+ s.block 1) i
         (invariant (<= j i))
         (body
-          (let prior (ref (at plan j)))
+          (let t (ref (at plan j)))
           (when
-            (and
-              (and (== prior.op s.op) (== prior.a s.a))
-              (and (== prior.b s.b) (== prior.imm s.imm)))
+            (and (and (== t.op s.op) (== t.imm s.imm)) (and (== t.a s.a) (== t.b s.b)))
             (body
-              (set! s.root prior.root)
+              (set! s.root t.root)
               (return unit)))))
 
       (return unit)))
@@ -235,19 +219,16 @@
               (set! i (- i 1))
               (let s (ref (at plan i)))
               (let op s.op)
-              (when (== pass 0)
+              (when (and (== op 25) (< s.a header)) (body (set! header s.a)))
+              (when (and (== pass 0) (>= i header))
                 (body
-                  (when (and (== op 25) (< s.a header)) (body (set! header s.a)))
-                  (when (>= i header)
+                  (when (== op 2) (body (set! s.lift true)))
+                  (when (and (>= op 10) (<= op 18))
                     (body
                       (set! s.lift
-                        (or
-                          (== op 2)
-                          (and
-                            (and (>= op 10) (<= op 18))
-                            (and
-                              (== (field (at p.code s.a) op) 1)
-                              (== (field (at p.code s.b) op) 1)))))))))
+                        (and
+                          (== (field (at p.code s.a) op) 1)
+                          (== (field (at p.code s.b) op) 1)))))))
               (when (and s.live (>= op 3))
                 (body
                   (let count (& (>> 0x40058436aaaaaaaa (* 2 (- op 3))) 3))
@@ -268,7 +249,7 @@
 
   (fn optimize (params (fs (slice Proc)) (p (ref Proc)) (release bool)) bool
     (uses (read fs) (write p))
-    (bounds (stack 328) (steps 134217728))
+    (bounds (stack 440) (steps 134217728))
     (spec
       (requires (<= (len fs) 64) (verified-body p))
       (ensures
@@ -296,31 +277,17 @@
           (when (or (== op 0) (> op 33)) (body (return false)))
           (when (and (>= t.ty 6) (<= t.ty 9)) (body (return false)))
           (when (== op 23) (body (set! block i)))
-          (set! s.block block)
-          (set! s.root i)
-          (set! s.last i)
-          (set! s.loc 0)
-          (set! s.lift false)
-          (set! s.patch 0)
-          (set! s.op op)
-          (set! s.a t.a)
-          (set! s.b t.b)
-          (set! s.aux t.aux)
-          (set! s.imm 0)
+          (let live (and (<= op 28) (or (not release) (and (>= op 21) (!= op 26)))))
+          (put plan i (Step op t.a t.b t.aux 0 i i 0 0 0 block 0 live false))
           (when (== op 2) (body (set! s.imm (| t.a (<< (u64 t.b) 32)))))
           (when (== op 22)
             (body
               (when (> t.aux 6) (body (return false)))
               (when release (body (call inline-small fs p i)))))
           (when (and release (and (>= op 2) (<= op 18))) (body (call simplify p i)))
-          (when
-            (or
-              (and (== op 1) (>= t.a 3))
-              (or (== s.op 22) (and (>= op 24) (<= op 26))))
-            (body
-              (set! p.flow true)))
-          (set! s.live
-            (and (<= op 28) (or (not release) (and (>= op 21) (!= op 26)))))))
+          (when (and (== op 1) (>= t.a 3)) (body (set! p.flow true)))
+          (when (== s.op 22) (body (set! p.flow true)))
+          (when (and (>= op 24) (<= op 26)) (body (set! p.flow true)))))
 
       (when release (body (call demand p)))
       (return true))))

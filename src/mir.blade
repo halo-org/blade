@@ -30,146 +30,128 @@
       (when (== k 64) (body (return 11)))
       (return 0)))
 
-  (fn mirEmit
-    (params
-      (f (mut-slice Fact))
-      (code (mut-slice Inst))
-      (op u8)
-      (ty u32)
-      (aux u32)
-      (a u32)
-      (b u32)) u32
-    (uses (write f code))
+  (struct Lowering (layout 48 8)
+    (ns (slice Node) 0)
+    (f (mut-slice Fact) 16)
+    (code (mut-slice Inst) 32))
+
+  (fn mirEmit (params (m (ref Lowering)) (op u8) (ty u32) (aux u32) (a u32) (b u32)) u32
+    (uses (write m))
     (bounds (stack 64) (steps 64))
     (spec
-      (requires (> (len f) 0) (<= (field (at f 0) saved) (len code)))
-      (ensures (or (== result 0) (< result (len code)))))
+      (requires (> (len m.f) 0) (<= (field (at m.f 0) saved) (len m.code)))
+      (ensures (or (== result 0) (< result (len m.code)))))
 
     (body
-      (let state (ref (at f 0)))
+      (let state (ref (at m.f 0)))
       (let pc state.pc)
       (when (or (>= pc state.saved) (or (> aux 65535) (> ty 255)))
         (body
           (set! state.edge 1)
           (return 0)))
-      (put code pc (Inst op (u8 ty) (u16 aux) a b))
+      (put m.code pc (Inst op (u8 ty) (u16 aux) a b))
       (set! state.pc (+ pc 1))
       (return pc)))
 
-  (fn saveBinding (params (f (mut-slice Fact)) (code (mut-slice Inst)) (d u32)) bool
-    (uses (write f code))
-    (bounds (stack 72) (steps 64))
-
-    (body
-      (let state (ref (at f 0)))
-      (when (<= state.saved state.pc) (body (return false)))
-      (set! state.saved (- state.saved 1))
-      (put code state.saved (Inst 0 0 (u16 d) (field (at f d) pc) 0))
-      (return true)))
-
-  (fn openControl
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) bool
-    (uses (read ns) (write f code))
-    (bounds (stack 232) (steps 20000000))
+  (fn openControl (params (m (ref Lowering)) (i u32)) bool
+    (uses (write m))
+    (bounds (stack 248) (steps 20000000))
     (spec
-      (requires (< i (len ns)) (<= (len ns) (len f)))
-      (ensures (implies result (<= (field (at f 0) pc) (field (at f 0) saved)))))
+      (requires (< i (len m.ns)) (<= (len m.ns) (len m.f)))
+      (ensures (implies result (<= (field (at m.f 0) pc) (field (at m.f 0) saved)))))
 
     (body
-      (let tag (field (at ns i) kind))
-      (let state (ref (at f 0)))
+      (let tag (field (at m.ns i) kind))
+      (let state (ref (at m.f 0)))
       (let top state.saved)
-      (set! (field (at f i) saved) top)
-      (when (and (== tag 31) (not (saveBinding f code i))) (body (return false)))
-      (for j (+ i 1) (field (at ns i) end)
-        (invariant (<= j (field (at ns i) end)))
+      (set! (field (at m.f i) saved) top)
+      (for j i (field (at m.ns i) end)
+        (invariant (<= j (field (at m.ns i) end)))
         (body
-          (when (== (field (at ns j) kind) 51)
+          (var d u32 0)
+          (when (and (== j i) (== tag 31)) (body (set! d i)))
+          (when (== (field (at m.ns j) kind) 51)
             (body
-              (let d (field (at f (+ j 1)) decl))
-              (when (and (< d i) (!= (field (at f d) mark) i))
-                (body
-                  (when (not (saveBinding f code d)) (body (return false)))
-                  (set! (field (at f d) mark) i)))))))
+              (let dest (field (at m.f (+ j 1)) decl))
+              (when (< dest i) (body (set! d dest)))))
+          (let binding (ref (at m.f d)))
+          (when (and (!= d 0) (!= binding.mark i))
+            (body
+              (when (<= state.saved state.pc) (body (return false)))
+              (set! state.saved (- state.saved 1))
+              (put m.code state.saved (Inst 0 0 (u16 d) binding.pc 0))
+              (set! binding.mark i)))))
 
       (when (or (== tag 63) (== tag 31))
         (body
-          (let header (mirEmit f code 23 0 1 0 0))
-          (set! (field (at f i) mark) header)
+          (set! (field (at m.f i) mark) (mirEmit m 23 0 1 0 0))
           (for p state.saved top
             (invariant (<= p top))
             (body
-              (let rec (ref (at code p)))
-              (let binding (ref (at f rec.aux)))
-              (set! rec.b (mirEmit f code 26 binding.ty 0 rec.a 0))
+              (let rec (ref (at m.code p)))
+              (let binding (ref (at m.f rec.aux)))
+              (set! rec.b (mirEmit m 26 binding.ty 0 rec.a 0))
               (set! binding.pc rec.b)))))
       (return (== state.edge 0))))
 
-  (fn startBody
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) bool
-    (uses (read ns) (write f code))
-    (bounds (stack 344) (steps 40000000))
+  (fn startBody (params (m (ref Lowering)) (i u32)) bool
+    (uses (write m))
+    (bounds (stack 352) (steps 40000000))
 
     (body
-      (let p (field (at f i) parent))
-      (let tag (field (at ns p) kind))
-      (let ctl (ref (at f p)))
+      (let p (field (at m.f i) parent))
+      (let tag (field (at m.ns p) kind))
+      (let ctl (ref (at m.f p)))
       (when (== tag 30) (body (return true)))
-      (if (and (== tag 33) (!= i (field (at ns (+ p 1)) end)))
+      (if (and (== tag 33) (!= i (field (at m.ns (+ p 1)) end)))
         (body
-          (for q (field (at f 0) saved) ctl.saved
+          (for q (field (at m.f 0) saved) ctl.saved
             (invariant (<= q ctl.saved))
             (body
-              (let rec (ref (at code q)))
-              (let binding (ref (at f rec.aux)))
+              (let rec (ref (at m.code q)))
+              (let binding (ref (at m.f rec.aux)))
               (set! rec.b binding.pc)
               (set! binding.pc rec.a)))
 
-          (set! ctl.mark (mirEmit f code 25 0 0 0 0))
-          (set! (field (at code ctl.edge) b) (field (at f 0) pc)))
+          (set! ctl.mark (mirEmit m 25 0 0 0 0))
+          (set! (field (at m.code ctl.edge) b) (field (at m.f 0) pc)))
         (body
-          (when (and (or (== tag 33) (== tag 62)) (not (openControl ns f code p)))
-            (body
-              (return false)))
-          (var guard u32 (field (at f (+ p 1)) pc))
+          (let branch (or (== tag 33) (== tag 62)))
+          (when (and branch (not (openControl m p))) (body (return false)))
+          (var guard u32 (field (at m.f (+ p 1)) pc))
           (when (== tag 31) (body (set! guard ctl.edge)))
-          (set! ctl.edge (mirEmit f code 24 0 0 guard 0))))
-      (return (!= (mirEmit f code 23 0 0 0 0) 0))))
+          (set! ctl.edge (mirEmit m 24 0 0 guard 0))))
+      (return (!= (mirEmit m 23 0 0 0 0) 0))))
 
-  (fn closeControl
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) bool
-    (uses (read ns) (write f code))
-    (bounds (stack 232) (steps 20000000))
+  (fn closeControl (params (m (ref Lowering)) (i u32)) bool
+    (uses (write m))
+    (bounds (stack 256) (steps 20000000))
 
     (body
-      (let tag (field (at ns i) kind))
+      (let tag (field (at m.ns i) kind))
       (let loop (or (== tag 31) (== tag 63)))
-      (let ctl (ref (at f i)))
-      (let state (ref (at f 0)))
+      (let ctl (ref (at m.f i)))
+      (let state (ref (at m.f 0)))
       (when (== tag 31)
         (body
-          (let one (mirEmit f code 2 5 0 1 0))
-          (set! ctl.pc (mirEmit f code 3 5 0 ctl.pc one))))
-      (when loop (body (call mirEmit f code 25 0 0 ctl.mark 0)))
-      (let join (mirEmit f code 23 0 0 0 0))
-      (if (== tag 33)
-        (body
-          (set! (field (at code ctl.mark) a) join))
-        (body
-          (set! (field (at code ctl.edge) b) join)))
+          (set! ctl.pc (mirEmit m 3 5 0 ctl.pc (mirEmit m 2 5 0 1 0)))))
+      (when loop (body (call mirEmit m 25 0 0 ctl.mark 0)))
+      (let join (mirEmit m 23 0 0 0 0))
+      (when (== tag 33) (body (set! (field (at m.code ctl.mark) a) join)))
+      (when (!= tag 33) (body (set! (field (at m.code ctl.edge) b) join)))
       (for q state.saved ctl.saved
         (invariant (<= q ctl.saved))
         (body
-          (let rec (ref (at code q)))
-          (let binding (ref (at f rec.aux)))
+          (let rec (ref (at m.code q)))
+          (let binding (ref (at m.f rec.aux)))
           (if loop
             (body
-              (set! (field (at code rec.b) b) binding.pc)
+              (set! (field (at m.code rec.b) b) binding.pc)
               (set! binding.pc rec.b))
             (body
               (var prior u32 rec.a)
               (when (== tag 33) (body (set! prior rec.b)))
-              (set! binding.pc (mirEmit f code 26 binding.ty 0 prior binding.pc))))))
+              (set! binding.pc (mirEmit m 26 binding.ty 0 prior binding.pc))))))
 
       (set! state.saved ctl.saved)
       (return (== state.edge 0))))
@@ -177,45 +159,37 @@
   (meta operands
     "Each argument or predicate consumes one already lowered child. Arg carries its type. Invariant and rank rows carry the loop header. An explicit call skips its callee name.")
 
-  (fn operands
-    (params
-      (ns (slice Node))
-      (f (mut-slice Fact))
-      (code (mut-slice Inst))
-      (i u32)
-      (op u8)) bool
-    (uses (read ns) (write f code))
+  (fn operands (params (m (ref Lowering)) (i u32) (op u8)) bool
+    (uses (write m))
     (bounds (stack 176) (steps 10000000))
 
     (body
       (var header u32 0)
-      (when (or (== op 30) (== op 31))
-        (body
-          (set! header (field (at f (field (at f i) parent)) mark))))
-      (let node (ref (at ns i)))
+      (let p (field (at m.f i) parent))
+      (when (or (== op 30) (== op 31)) (body (set! header (field (at m.f p) mark))))
+      (let node (ref (at m.ns i)))
       (var j u32 (+ (+ i 1) (u32 (== node.kind 23))))
       (while (< j node.end)
         (invariant (<= j node.end))
         (decreases (- node.end j))
         (body
-          (let arg (ref (at f j)))
+          (let arg (ref (at m.f j)))
           (var ty u32 0)
           (when (== op 33) (body (set! ty arg.ty)))
           (when (and (!= op 33) (== arg.pc 0)) (body (return false)))
-          (when (== (mirEmit f code op ty 0 arg.pc header) 0) (body (return false)))
-          (set! j (field (at ns j) end))))
+          (when (== (mirEmit m op ty 0 arg.pc header) 0) (body (return false)))
+          (set! j (field (at m.ns j) end))))
 
       (return true)))
 
-  (fn expression
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) u32
-    (uses (read ns) (write f code))
-    (bounds (stack 328) (steps 20000000))
+  (fn expression (params (m (ref Lowering)) (i u32)) u32
+    (uses (write m))
+    (bounds (stack 312) (steps 20000000))
 
     (body
-      (let n (ref (at ns i)))
+      (let n (ref (at m.ns i)))
       (let k n.kind)
-      (let node (ref (at f i)))
+      (let node (ref (at m.f i)))
       (let ty node.ty)
       (when (or (== k 70) (== k 71))
         (body
@@ -223,134 +197,126 @@
           (when (== k 71)
             (body
               (set! source node.decl)
-              (when (!= (field (at ns source) kind) 24)
+              (when (!= (field (at m.ns source) kind) 24)
                 (body
-                  (return (field (at f source) pc))))))
-          (let v (field (at f source) value))
-          (return (mirEmit f code 2 ty 0 (u32 v) (u32 (>> v 32))))))
-      (when (or (== k 66) (== k 67)) (body (return (mirEmit f code 2 1 0 (- k 66) 0))))
+                  (return (field (at m.f source) pc))))))
+          (let v (field (at m.f source) value))
+          (return (mirEmit m 2 ty 0 (u32 v) (u32 (>> v 32))))))
+      (when (or (== k 66) (== k 67)) (body (return (mirEmit m 2 1 0 (- k 66) 0))))
       (when (or (== k 23) (and (== k 69) (!= node.decl 0)))
         (body
-          (var start u32 (field (at f 0) pc))
-          (when (not (operands ns f code i 33)) (body (return 0)))
-          (let count (- (field (at f 0) pc) start))
+          (var start u32 (field (at m.f 0) pc))
+          (when (not (operands m i 33)) (body (return 0)))
+          (let count (- (field (at m.f 0) pc) start))
           (when (== count 0) (body (set! start 0)))
-          (return (mirEmit f code 22 ty count node.decl start))))
+          (return (mirEmit m 22 ty count node.decl start))))
       (when (>= (+ i 1) n.end) (body (return 0)))
-      (let a (field (at f (+ i 1)) pc))
+      (let a (field (at m.f (+ i 1)) pc))
       (when (or (== k 48) (or (== k 43) (== k 69))) (body (return a)))
-      (when (== k 37) (body (return (mirEmit f code 20 5 0 a 0))))
-      (when (== k 42)
-        (body
-          (return (mirEmit f code 13 1 0 a (mirEmit f code 2 1 0 0 0)))))
-      (let second (field (at ns (+ i 1)) end))
+      (when (== k 37) (body (return (mirEmit m 20 5 0 a 0))))
+      (when (== k 42) (body (return (mirEmit m 13 1 0 a (mirEmit m 2 1 0 0 0)))))
+      (let second (field (at m.ns (+ i 1)) end))
       (when (>= second n.end) (body (return 0)))
-      (let b (field (at f second) pc))
+      (let b (field (at m.f second) pc))
       (when (or (== k 15) (== k 44))
         (body
-          (set! (field (at code node.edge) b) (mirEmit f code 23 0 0 0 0))
-          (return (mirEmit f code 26 1 0 a b))))
+          (set! (field (at m.code node.edge) b) (mirEmit m 23 0 0 0 0))
+          (return (mirEmit m 26 1 0 a b))))
       (let op (opcode k))
       (when (== op 0) (body (return 0)))
-      (return (mirEmit f code op ty 0 a b))))
+      (return (mirEmit m op ty 0 a b))))
 
-  (fn bindValue
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) u32
-    (uses (read ns) (write f code))
-    (bounds (stack 416) (steps 30000000))
+  (fn bindValue (params (m (ref Lowering)) (i u32)) u32
+    (uses (write m))
+    (bounds (stack 376) (steps 30000000))
 
     (body
-      (let value (expression ns f code i))
-      (let node (ref (at f i)))
-      (set! node.pc value)
+      (var v u32 (expression m i))
+      (let node (ref (at m.f i)))
+      (set! node.pc v)
       (let p node.parent)
-      (let tag (field (at ns p) kind))
+      (let tag (field (at m.ns p) kind))
       (when (and (== i (+ p 1)) (or (== tag 15) (== tag 44)))
         (body
-          (var test u32 value)
-          (when (== tag 44)
-            (body
-              (set! test (mirEmit f code 13 1 0 value (mirEmit f code 2 1 0 0 0)))))
-          (set! (field (at f p) edge) (mirEmit f code 24 0 0 test 0))
-          (call mirEmit f code 23 0 0 0 0)))
+          (when (== tag 44) (body (set! v (mirEmit m 13 1 0 v (mirEmit m 2 1 0 0 0)))))
+          (set! (field (at m.f p) edge) (mirEmit m 24 0 0 v 0))
+          (call mirEmit m 23 0 0 0 0)))
       (return p)))
 
-  (fn postconditions
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) bool
-    (uses (read ns) (write f code))
-    (bounds (stack 496) (steps 300000000))
+  (fn postconditions (params (m (ref Lowering)) (i u32)) bool
+    (uses (write m))
+    (bounds (stack 440) (steps 300000000))
 
     (body
       (when (== i 0) (body (return true)))
-      (for j (+ i 1) (field (at ns i) end)
-        (invariant (<= j (field (at ns i) end)))
+      (for j (+ i 1) (field (at m.ns i) end)
+        (invariant (<= j (field (at m.ns i) end)))
         (body
           (var q u32 j)
-          (while (and (> q i) (== (field (at ns q) end) (+ j 1)))
+          (while (and (> q i) (== (field (at m.ns q) end) (+ j 1)))
             (invariant (<= q j))
             (decreases q)
             (body
-              (let parent (bindValue ns f code q))
-              (when (== (field (at f q) pc) 0) (body (return false)))
+              (let parent (bindValue m q))
+              (when (== (field (at m.f q) pc) 0) (body (return false)))
               (set! q parent)))))
 
-      (return (operands ns f code i 29))))
+      (return (operands m i 29))))
 
-  (fn finishNode
-    (params (ns (slice Node)) (f (mut-slice Fact)) (code (mut-slice Inst)) (i u32)) bool
-    (uses (read ns) (write f code))
-    (bounds (stack 640) (steps 400000000))
+  (fn finishNode (params (m (ref Lowering)) (i u32)) bool
+    (uses (write m))
+    (bounds (stack 584) (steps 400000000))
 
     (body
-      (let k (field (at ns i) kind))
+      (let f m.f)
+      (let k (field (at m.ns i) kind))
       (let a (+ i 1))
       (when (or (== k 20) (== k 54)) (body (return true)))
       (when (or (== k 38) (== k 60))
         (body
           (var value u32 (+ i 2))
-          (when (== k 60) (body (set! value (field (at ns value) end))))
+          (when (== k 60) (body (set! value (field (at m.ns value) end))))
           (set! (field (at f i) pc) (field (at f value) pc))
           (return true)))
       (when (== k 51)
         (body
           (let d (field (at f a) decl))
-          (set! (field (at f d) pc) (field (at f (field (at ns a) end)) pc))
+          (set! (field (at f d) pc) (field (at f (field (at m.ns a) end)) pc))
           (return true)))
       (when (== k 47)
         (body
-          (let b (field (at ns a) end))
-          (let value (ref (at f (field (at ns b) end))))
+          (let b (field (at m.ns a) end))
+          (let value (ref (at f (field (at m.ns b) end))))
           (let base (field (at f a) pc))
           (let index (field (at f b) pc))
-          (return (!= (mirEmit f code 21 value.ty value.pc base index) 0))))
-      (when (== k 49) (body (return (operands ns f code i 28))))
-      (when (== k 35) (body (return (operands ns f code i 30))))
-      (when (== k 25) (body (return (operands ns f code i 31))))
-      (when (== k 17) (body (return (operands ns f code i 32))))
+          (return (!= (mirEmit m 21 value.ty value.pc base index) 0))))
+      (when (== k 49) (body (return (operands m i 28))))
+      (when (== k 35) (body (return (operands m i 30))))
+      (when (== k 25) (body (return (operands m i 31))))
+      (when (== k 17) (body (return (operands m i 32))))
       (when (== k 50)
         (body
           (let fn-info (ref (at f (field (at f i) fnid))))
           (set! fn-info.pc 0)
           (when (!= fn-info.ty 15) (body (set! fn-info.pc (field (at f a) pc))))
-          (when (not (postconditions ns f code fn-info.edge)) (body (return false)))
-          (return (!= (mirEmit f code 27 fn-info.ty 0 fn-info.pc 0) 0))))
-      (when (or (== k 33) (or (== k 62) (or (== k 31) (== k 63))))
-        (body
-          (return (closeControl ns f code i))))
-      (let p (bindValue ns f code i))
-      (let tag (field (at ns p) kind))
-      (when (and (== tag 31) (== i (field (at ns (+ p 2)) end)))
+          (when (not (postconditions m fn-info.edge)) (body (return false)))
+          (return (!= (mirEmit m 27 fn-info.ty 0 fn-info.pc 0) 0))))
+      (when (or (== k 33) (== k 62)) (body (return (closeControl m i))))
+      (when (or (== k 31) (== k 63)) (body (return (closeControl m i))))
+      (let p (bindValue m i))
+      (let tag (field (at m.ns p) kind))
+      (when (and (== tag 31) (== i (field (at m.ns (+ p 2)) end)))
         (body
           (let ctl (ref (at f p)))
           (set! ctl.pc (field (at f (+ p 2)) pc))
-          (when (not (openControl ns f code p)) (body (return false)))
-          (set! ctl.edge (mirEmit f code 15 1 0 ctl.pc (field (at f i) pc)))))
+          (when (not (openControl m p)) (body (return false)))
+          (set! ctl.edge (mirEmit m 15 1 0 ctl.pc (field (at f i) pc)))))
       (return (== (field (at f 0) edge) 0))))
 
   (fn lower
     (params (ns (slice Node)) (f (mut-slice Fact)) (id u32) (code (mut-slice Inst))) u32
     (uses (read ns) (write f code))
-    (bounds (stack 800) (steps 100000000000000))
+    (bounds (stack 832) (steps 100000000000000))
     (spec
       (requires (Check.typed ns f) (< id (len ns)) (disjoint ns f code))
       (ensures
@@ -366,10 +332,10 @@
 
     (body
       (when (or (>= id (len ns)) (< (len f) (len ns))) (body (return 0)))
-      (when (or (!= (field (at ns id) kind) 30) (== (field (at f id) saved) 0))
-        (body
-          (return 0)))
+      (when (!= (field (at ns id) kind) 30) (body (return 0)))
+      (when (== (field (at f id) saved) 0) (body (return 0)))
       (when (or (< (len code) 2) (> (len code) 65535)) (body (return 0)))
+      (var m Lowering (Lowering ns f code))
       (let end (field (at ns id) end))
       (for j id end
         (invariant (<= j end))
@@ -384,7 +350,7 @@
       (set! state.edge 0)
       (set! state.saved (u32 (len code)))
       (put code 0 (Inst 0 0 0 0 0))
-      (call mirEmit f code 23 0 0 0 0)
+      (call mirEmit (ref m) 23 0 0 0 0)
       (var slot u32 0)
       (var i u32 (+ id 1))
       (while (< i end)
@@ -396,7 +362,7 @@
           (when (and (== k 69) (== (field (at ns p) kind) 45))
             (body
               (let node (ref (at f i)))
-              (set! node.pc (mirEmit f code 1 node.ty node.elem slot 0))
+              (set! node.pc (mirEmit (ref m) 1 node.ty node.elem slot 0))
               (let pair (or (== node.ty 10) (== node.ty 11)))
               (set! slot (+ (+ slot 1) (u32 pair)))))
           (if (== k 26)
@@ -404,18 +370,18 @@
               (set! (field (at f id) edge) i)
               (set! i (field (at ns i) end)))
             (body
-              (when (and (== k 63) (not (openControl ns f code i))) (body (return 0)))
-              (when (and (== k 20) (not (startBody ns f code i))) (body (return 0)))
+              (when (and (== k 63) (not (openControl (ref m) i))) (body (return 0)))
+              (when (and (== k 20) (not (startBody (ref m) i))) (body (return 0)))
               (var j u32 i)
               (while (and (> j id) (== (field (at ns j) end) (+ i 1)))
                 (invariant (<= j i))
                 (decreases j)
                 (body
-                  (when
-                    (and (!= (field (at f j) zone) 0) (not (finishNode ns f code j)))
+                  (let q (ref (at f j)))
+                  (when (and (!= q.zone 0) (not (finishNode (ref m) j)))
                     (body
                       (return 0)))
-                  (set! j (field (at f j) parent))))
+                  (set! j q.parent)))
 
               (set! i (+ i 1))))
           (when (!= state.edge 0) (body (return 0)))))
