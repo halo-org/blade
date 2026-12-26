@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check the source boundary separately from the machine image and its result.
-set -f
-. "${0%/*}/check_common.sh"
+set -efu
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 private_build "$@"
 checks=0 controls=0
 check() {
@@ -13,8 +13,9 @@ reject() {
     shift 2
     rm -f "$d/rejected"
     "$cc" "$@" >"$d/out" 2>"$d/err" || rc=$?
+    code=$(printf '%02d' "$want") || exit $?
     if [ "$rc" != "$want" ] || [ -e "$d/rejected" ] || ! grep -Fq "$pattern" "$d/err" ||
-       ! grep -Fq "error[E0$(printf '%02d' "$want")]:" "$d/err"; then
+       ! grep -Fq "error[E0$code]:" "$d/err"; then
         cat "$d/err" >&2
         echo "expected $want ($pattern), got $rc: $*" >&2
         exit 1
@@ -50,23 +51,26 @@ execute() {
     check test "$code" = "$1"
     check test ! -s "$d/out"
 }
+# check invokes this function in an OR-list, which disables errexit even in
+# the subshell. A stale image must never rescue a failed compile or audit.
 positive() (
     answer=$1; shift
     for tier in --mode=dev --mode=release build; do
-        "$bin/blade1" "$tier" --invariants --nonfunc "$@" -o "$d/peer"
-        "$cc" "$tier" --nonfunc --invariants "$@" -o "$d/image"
-        cmp "$d/peer" "$d/image"
-        verify_both 0 "$d/image"
+        "$bin/blade1" "$tier" --invariants --nonfunc "$@" -o "$d/peer" || exit $?
+        "$cc" "$tier" --nonfunc --invariants "$@" -o "$d/image" || exit $?
+        cmp "$d/peer" "$d/image" || exit $?
+        verify_both 0 "$d/image" || exit $?
         code=0
         "$d/image" >"$d/out" || code=$?
-        [ "$code" = "$answer" ] && [ ! -s "$d/out" ] || exit 1
+        [ "$code" = "$answer" ] || exit 1
+        [ ! -s "$d/out" ] || exit 1
     done
 )
 for name in services app io probe forward ct wire alias loanentry charge abort nested contract lengths stateless console portable transport; do
     f=test/blade/effects_$name.blade
     cp "$f" "$d/$name.blade"
     for compiler in "$cc" "$bin/blade1"; do
-        "$compiler" fmt "$f" >"$d/fmt"
+        "$compiler" fmt "$f" >"$d/fmt" || exit $?
         check cmp "$f" "$d/fmt"
     done
     check "$cc" core "$f"
@@ -87,13 +91,13 @@ check grep -Fxq 'pure IoBoundary IoBoundary.request IoBoundary.closed IoBoundary
 check grep -Fxq 'trust IoBoundary' "$d/view"
 for event in miss hit; do
     "$cc" build --cache "$svc" "$io" "$probe" -o "$d/image" 2>"$d/log"
-    check test "$(grep -c "^cache $event:" "$d/log")" = 3
+    check expect_output 3 grep -c "^cache $event:" "$d/log"
     execute 0
 done
 cp "$io" "$d/good"
 change '(^ x 1)' '(^ x (u32 1))' <"$d/good" >"$io"
 "$cc" build --cache "$svc" "$io" "$probe" -o "$d/image" 2>"$d/log"
-check test "$(grep -c '^cache miss:' "$d/log")" = 3
+check expect_output 3 grep -c '^cache miss:' "$d/log"
 execute 0
 cp "$d/good" "$io"
 change '(export closed)' '(export closed request)' <"$io" >"$bad"
@@ -164,7 +168,7 @@ contract=$d/contract.blade
 check positive 0 "$contract"
 check positive 0 "$d/lengths.blade"
 for pair in 'contract Proof.Step.advance' 'lengths ProofLen.Inspect.measure'; do
-    set -- $pair
+    set -- "${pair% *}" "${pair#* }"
     "$cc" audit --strict "$d/$1.blade" >"$d/status"
     check grep -Fxq "export op $2 handlers=1 calls=1 normal_exits=1" "$d/status"
     check grep -Fq 'requires [proved]' "$d/status"
@@ -247,8 +251,10 @@ done
 wire=$d/wire.blade state=$d/loanentry.blade alias=$d/alias.blade charge=$d/charge.blade
 for order in 'services app wire' 'services wire app' 'app services wire' \
              'app wire services' 'wire services app' 'wire app services'; do
-    set -- $order
-    check positive 0 "$d/$1.blade" "$d/$2.blade" "$d/$3.blade"
+    read -r a b c <<EOF
+$order
+EOF
+    check positive 0 "$d/$a.blade" "$d/$b.blade" "$d/$c.blade"
 done
 check positive 0 "$state"
 check positive 0 "$alias"
@@ -333,7 +339,7 @@ BLADE
 "$cc" build --nonfunc "$d/manual-out" -o "$d/manual"
 check cmp "$d/manual" "$d/image"
 verify_both 0 "$d/image"
-check test "$("$d/image")" = ok
+check expect_output ok "$d/image"
 change '(uses linux)' '' <"$d/outbound" >"$bad"
 reject 4 'explicit linux' check "$bad"
 change '(read s)' '(read missing)' <"$d/outbound" >"$bad"
@@ -372,7 +378,7 @@ BLADE
 change '(^ x 1)' '(^ x (u32 1))' <"$io" >"$d/other.blade"
 check "$cc" check --manifest "$d/providers" --all-rows
 "$cc" audit --manifest "$d/providers" --all-rows >"$d/views"
-check test "$(grep -c '^pure IoBoundary ' "$d/views")" = 2
+check expect_output 2 grep -c '^pure IoBoundary ' "$d/views"
 for row in red blue; do
     mode=build
     if [ "$row" = red ]; then mode=--mode=dev; fi
@@ -445,18 +451,20 @@ for row in 'stateless apply 16 16' 'stateless run 32 48' \
            'console render 40 48' 'console run 52 80' \
            'portable scan 52 80' 'portable parse-digits 76 128' 'portable run 100 192' \
            'transport step 36 64' 'transport wrap 60 144' 'transport run 84 192'; do
-    set -- $row
-    input=$d/$1.blade
-    lower_bound "$2" steps <"$input" >"$d/steps"
+    read -r module fn web arm <<EOF
+$row
+EOF
+    input=$d/$module.blade
+    lower_bound "$fn" steps <"$input" >"$d/steps"
     for target in wasm32 arm64; do
-        peak=$4
-        if [ "$target" = wasm32 ]; then peak=$3; fi
-        change "(stack $4)" "(stack $peak)" <"$input" >"$d/exact"
+        peak=$arm
+        if [ "$target" = wasm32 ]; then peak=$web; fi
+        change "(stack $arm)" "(stack $peak)" <"$input" >"$d/exact"
         "$cc" build "--target=$target" "$d/exact" -o "$d/at-limit"
-        check cmp "$d/$1.$target" "$d/at-limit"
-        lower_bound "$2" stack <"$d/exact" >"$d/short"
+        check cmp "$d/$module.$target" "$d/at-limit"
+        lower_bound "$fn" stack <"$d/exact" >"$d/short"
         reject 8 "target stack peak requires $peak bytes" build "--target=$target" "$d/short" -o "$d/rejected"
-        reject 53 "steps budget: $2" build "--target=$target" "$d/steps" -o "$d/rejected"
+        reject 53 "steps budget: $fn" build "--target=$target" "$d/steps" -o "$d/rejected"
     done
 done
 for target in wasm32 arm64; do
@@ -480,21 +488,17 @@ for target in wasm32 arm64; do
     reject 4 'escape type differs' build "--target=$target" "$bad" -o "$d/rejected"
 done
 # Simulator callable mode: six little-endian words followed by the input.
-words() {
-    for v do
-        printf '%b' "$(printf '\\0%03o' "$((v&255))" "$(((v>>8)&255))" "$(((v>>16)&255))" "$(((v>>24)&255))")"
-    done
-}
 case64() {
     module=$1 text=$2; shift 2
     size=${#text}
-    { words 32768 "$size" 65536 "$size" 65536 12; printf '%s' "$text"; } >"$d/request"
+    { write_words 32768 "$size" 65536 "$size" 65536 12; printf '%s' "$text"; } >"$d/request"
     "$d/$module.host" <"$d/request" >"$d/actual"
-    words "$@" >"$d/expected"
+    write_words "$@" >"$d/expected"
     check cmp "$d/expected" "$d/actual"
 }
 case64 stateless abc 14 0 0 0
-case64 console "$(printf 'A\rB\nX')" 5 5 239 88
+sample=$(printf 'A\rB\nX') || exit $?
+case64 console "$sample" 5 5 239 88
 case64 portable '' 1 0 1 1
 case64 portable 12345 12346 5 12346 1
 case64 portable 12x45 4294967295 2 4294967295 1
@@ -509,16 +513,17 @@ trap64() {
     check test "$rc" = "$2"
     check test ! -s "$d/actual"
 }
-words 32768 98305 65536 0 0 0 >"$d/request"; trap64 portable 67
-words 32768 1 131064 0 0 0 >"$d/request"; trap64 portable 67
+write_words 32768 98305 65536 0 0 0 >"$d/request"; trap64 portable 67
+write_words 32768 1 131064 0 0 0 >"$d/request"; trap64 portable 67
 # Change the private method's MOV W1,#1 to MOV W1,#2, an invalid tag.
 dd if="$d/portable.arm64" of="$d/mov" bs=1 skip=924 count=4 2>/dev/null
-words $((0x52800021)) >"$d/expected"
+write_words $((0x52800021)) >"$d/expected"
 check cmp "$d/expected" "$d/mov"
 cp "$d/portable.arm64" "$d/tampered"
-printf '\101' | dd of="$d/tampered" bs=1 seek=924 conv=notrunc 2>/dev/null
+printf '\101' >"$d/patch" || exit $?
+dd if="$d/patch" of="$d/tampered" bs=1 seek=924 conv=notrunc 2>/dev/null
 "$d/sim" "$d/tampered" "$d/tampered.host" >/dev/null
-{ words 32768 1 65536 1 0 0; printf x; } >"$d/request"; trap64 tampered 65
+{ write_words 32768 1 65536 1 0 0; printf x; } >"$d/request"; trap64 tampered 65
 # Optional host validator. The stripped gate has no JS runtime.
 if command -v node >/dev/null 2>&1; then
     node - "$d" <<'JS'

@@ -1,16 +1,22 @@
 #!/bin/sh
+set -eu
+export LC_ALL=C CDPATH=
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+
 # Exactly one application and one console binding per program. The CLI suite
 # also uses these closed groups to inspect just the requested source.
-app_sources() {
-    case $1 in
-        fizzbuzz|nl) echo "examples/$1.blade src/std/io.blade src/std/entry/stream.blade" ;;
-        hexdump) echo 'examples/hexdump.blade src/std/entry/stream.blade' ;;
-        wc) echo 'examples/wc.blade' ;;
-        b2sum) echo 'examples/b2sum.blade src/std/blake2s.blade' ;;
-        sha256sum) echo 'examples/sha256sum.blade src/std/sha256.blade' ;;
-        adler32|utf8) echo "examples/portable/$1.blade examples/portable/host.blade" ;;
-        *) return 1 ;;
+with_app() {
+    program=$1 callback=$2; shift 2
+    case $program in
+        fizzbuzz|nl) set -- "examples/$program.blade" src/std/io.blade src/std/entry/stream.blade "$@" ;;
+        hexdump) set -- examples/hexdump.blade src/std/entry/stream.blade "$@" ;;
+        wc) set -- examples/wc.blade "$@" ;;
+        b2sum) set -- examples/b2sum.blade src/std/blake2s.blade "$@" ;;
+        sha256sum) set -- examples/sha256sum.blade src/std/sha256.blade "$@" ;;
+        adler32|utf8) set -- "examples/portable/$program.blade" examples/portable/host.blade "$@" ;;
+        *) exit 1 ;;
     esac
+    "$callback" "$@"
 }
 
 if [ "${1:-}" = --cli ]; then
@@ -31,34 +37,21 @@ if [ "${1:-}" = --cli ]; then
             set -- "$file" examples/portable/adler32.blade src/std/host.blade src/std/entry/host_linux.blade ;;
         examples/*.blade)
             name=${file##*/}
-            sources=$(app_sources "${name%.blade}") || exit 1
-            set -- $sources src/std/host.blade src/std/entry/host_linux.blade ;;
+            with_app "${name%.blade}" cli_module src/std/host.blade src/std/entry/host_linux.blade ;;
         *) exit 1 ;;
     esac
-    if [ "$action" = check ]; then exec "$cc" check "$@"; fi
-    "$cc" audit "$@" >"$view" || exit 1
-    # Project the requested module only, including its own purity closure.
-    read -r head module <"$file" || exit 1
-    while IFS= read -r line; do
-        case $line in "pure $module"|"pure $module "*) ;; 'pure '*) continue ;; esac
-        printf '%s\n' "$line"
-        case $line in 'trust '*) exit 0 ;; esac
-    done <"$view"
-    exit 1
+    cli_module "$@"
 fi
 
-. "${0%/*}/unit_common.sh"
-. test/blade/check_common.sh
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 checks=0 replays=0 controls=0
 for f in src/std/host*.blade src/std/entry/*.blade test/blade/std_host*.blade; do
-    "$blade" fmt "$f" >"$d/fmt"
-    cmp "$f" "$d/fmt"
+    "$blade" fmt "$f" >"$d/fmt" || exit $?
+    cmp "$f" "$d/fmt" || exit $?
 done
 for f in examples/*.blade examples/portable/host.blade; do
-    if grep -Eq 'linux|[(](read|write) [0-9]|[(](openat|close|argc|argv|mmap|syscall[0-9])' "$f"; then
-        fail "unexpected OS operation in $f"
-    fi
-    grep -Fq '(uses Console' "$f"
+    expect_miss "unexpected OS operation in $f" grep -Eq 'linux|[(](read|write) [0-9]|[(](openat|close|argc|argv|mmap|syscall[0-9])' "$f"
+    grep -Fq '(uses Console' "$f" || exit $?
     checks=$((checks+1))
 done
 
@@ -147,7 +140,7 @@ BLADE
 reject() {
     status "$1" "$cc" "$mode" --nonfunc examples/wc.blade src/std/host.blade "$3" \
         -o "$d/rejected" 2>"$d/error"
-    grep -Fq "$2" "$d/error"
+    grep -Fq "$2" "$d/error" || exit $?
     [ ! -e "$d/rejected" ] || fail 'published invalid handler'
     controls=$((controls+1))
 }
@@ -157,6 +150,25 @@ while IFS= read -r line; do
     case $line in *'(op write-err '*) line="${line%%write-err*}unknown${line#*write-err}" ;; esac
     printf '%s\n' "$line" >>"$d/wrong"
 done <src/std/entry/host_linux.blade
+
+replay() {
+    "$cc" audit "$@" >"$d/pure"
+    grep -Eq '^pure Replay .*App[.]app( |$)' "$d/pure" || exit $?
+    case $name in adler32|utf8) grep -Eq '^pure Replay .*Filter[.]run( |$)' "$d/pure" || exit $? ;; esac
+    checks=$((checks+1))
+    compile "$@"
+    "$d/image"
+    # This step cap pays for real memory transfers on the stateful path.
+    if [ "$name" = hexdump ]; then
+        lower_bound app steps <"$1" >"$d/short"
+        shift
+        status 53 "$cc" "$mode" --nonfunc "$d/short" "$@" -o "$d/rejected" 2>"$d/error"
+        grep -Fq 'steps budget: app' "$d/error" || exit $?
+        [ ! -e "$d/rejected" ] || fail 'published underpriced replay'
+        controls=$((controls+1))
+    fi
+    replays=$((replays+4))
+}
 
 for mode in --mode=dev build; do
     cc=$blade
@@ -169,7 +181,7 @@ for mode in --mode=dev build; do
             test/blade/std_host.blade "test/blade/std_host_$kind.blade"
         if [ "$kind" = linux ]; then
             "$d/image" test/blade/std_host.blade '' 2>"$d/log"
-            cmp "$d/log" "$d/expected"
+            cmp "$d/log" "$d/expected" || exit $?
             status 1 "$d/image" test/blade/std_host.blade '' 2>&-
             controls=$((controls+1))
         else
@@ -187,29 +199,12 @@ for mode in --mode=dev build; do
         "$cc" "$mode" --nonfunc "$@" -o "$d/small-dev"
         verify_both 8 "$d/small-dev" 2>"$d/error"
     fi
-    grep -Fq 'declared stack bound exceeded' "$d/error"
+    grep -Fq 'declared stack bound exceeded' "$d/error" || exit $?
     controls=$((controls+1))
     for name in fizzbuzz wc nl hexdump b2sum sha256sum adler32 utf8; do
         fixture "$name" >"$d/trial.blade"
-        sources=$(app_sources "$name")
-        set -- $sources src/std/host.blade src/std/host_data.blade src/std/host_mem.blade \
+        with_app "$name" replay src/std/host.blade src/std/host_data.blade src/std/host_mem.blade \
             src/std/entry/host_mem.blade "$d/trial.blade"
-        "$cc" audit "$@" >"$d/pure"
-        grep -Eq '^pure Replay .*App[.]app( |$)' "$d/pure"
-        case $name in adler32|utf8) grep -Eq '^pure Replay .*Filter[.]run( |$)' "$d/pure" ;; esac
-        checks=$((checks+1))
-        compile "$@"
-        "$d/image"
-        # This step cap pays for real memory transfers on the stateful path.
-        if [ "$name" = hexdump ]; then
-            lower_bound app steps <"$1" >"$d/short"
-            shift
-            status 53 "$cc" "$mode" --nonfunc "$d/short" "$@" -o "$d/rejected" 2>"$d/error"
-            grep -Fq 'steps budget: app' "$d/error"
-            [ ! -e "$d/rejected" ] || fail 'published underpriced replay'
-            controls=$((controls+1))
-        fi
-        replays=$((replays+4))
     done
 done
 printf 'host_checks=%d host_replays=%d host_controls=%d\n' "$checks" "$replays" "$controls"
