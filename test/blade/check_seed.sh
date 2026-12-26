@@ -1,13 +1,9 @@
 #!/bin/sh
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../..";; *) cd ../..;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 [ -x build/blade_rel ] && [ -x build/hex0 ] && [ -x build/asm0 ] || ./bootstrap.sh build
-umask 077
-d=build/seed-check.$$
-mkdir "$d"
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace build/seed-check.XXXXXXXX
 build/blade_rel --mode=release test/blade/seed_check.blade -o "$d/gen"
 
 checks=0
@@ -40,6 +36,7 @@ cmp build/asm0 "$d/asm0"
 chmod +x "$d/asm0"
 "$d/gen" h >"$d/input"
 "$d/gen" H >"$d/want"
+[ -s "$d/want" ]
 check 0 "$d/out" "$d/hex0" <"$d/input"
 cmp "$d/want" "$d/out"
 reject "$d/hex0" '?' 'Fz' '0' '0;ignored' '# dead\nc' '\000'
@@ -55,6 +52,7 @@ hex=$checks
 assemble() {
     "$d/gen" "$1" >"$d/input"
     "$d/gen" "$2" >"$d/want"
+    [ -s "$d/want" ]
     check 0 "$d/native" "$d/asm0" <"$d/input"
     cmp "$d/want" "$d/native"
     chmod +x "$d/native"

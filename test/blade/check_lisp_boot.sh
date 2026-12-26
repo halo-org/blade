@@ -2,16 +2,16 @@
 # No host compiler or binary conversion tools. Optionally verify and use an
 # existing build/lisp0 by passing its path (relative to the repository root).
 set -efu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../..";; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 mkdir -p build
-d=build/lisp-boot.$$
-mkdir "$d"
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace build/lisp-boot.XXXXXXXX
 
 # Keep only octal escapes in shell strings, never NULs or raw ELF data.
-bytes() { printf '%b' "$(printf '\\0%03o' "$@")"; }
+bytes() {
+    octets=$(printf '\\0%03o' "$@") || exit $?
+    printf '%b' "$octets"
+}
 hex() {
     set --
     while IFS= read -r line || [ -n "$line" ]; do
@@ -106,7 +106,9 @@ run 0 "$d/want" "$d/quicksort" <"$d/input"
 
 sha() {
     printf %s "$1" >"$d/input"
-    printf '%s\n' "$2" | hex >"$d/want"
+    hex >"$d/want" <<EOF
+$2
+EOF
     run 0 "$d/want" "$d/sha256" <"$d/input"
 }
 sha '' e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855

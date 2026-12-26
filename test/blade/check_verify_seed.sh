@@ -1,16 +1,14 @@
 #!/bin/sh
 # Compare the interpreter's stdout with a native run of each exact input.
 set -eu
-export LC_ALL=C CDPATH=
-case $0 in */*) cd "${0%/*}/../.." ;; esac
+case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
+check_root
 rounds=1
 if [ "${1:-}" = --bench ]; then rounds=11; shift; fi
 if [ "$#" -gt 1 ]; then echo 'usage: check_verify_seed.sh [--bench] [bootstrap-directory]' >&2; exit 1; fi
 bin=${1:-build}
 [ -x "$bin/blade_rel" ] || ./bootstrap.sh "$bin"
-d=$(mktemp -d "$bin/sim.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+check_workspace "$bin/sim.XXXXXXXX"
 src=test/blade/verify_seed.blade
 "$bin/blade_rel" check "$src"
 "$bin/blade_rel" fmt "$src" >"$d/fmt"
@@ -70,34 +68,42 @@ check_rel8() (
             ':bad_rel8 mov rdi, 2 mov rdx, r8 mov rax, 1 syscall' \
             'mov rdi, 1 jmp exit_rel8' ':valid_rel8 ret'
         cat "$d/errors" "$d/body"
-    } | "$bin/asm0" >"$d/layout"
+    } >"$d/check.asm"
+    "$bin/asm0" <"$d/check.asm" >"$d/layout"
     chmod +x "$d/layout"
     "$d/layout"
     printf 'rel8_checked=%d\n' "$n"
 )
 check_rel8
 
+# Read the simulator report in wire order. Missing, duplicated and
+# malformed counters must not be mistaken for a successful replay.
+metric() {
+    IFS= read -r line
+    value=${line#*=}
+    [ "$line" = "$1=$value" ]
+    case $value in ''|0?*|*[!0-9]*) exit 1 ;; esac
+}
 trace() {
     name=$1 image=$2 input=$3 expected=$4 peak=$5 count=${6:-0}
     "$image" <"$input" >"$d/native"
     cmp "$d/native" "$expected"
+    size=$(wc -c <"$expected")
     set --
     while [ "$#" -lt "$rounds" ]; do
         "$d/sim" "$image" "$input" >"$d/guest" 2>"$d/stats" || {
             cat "$d/stats" >&2; exit 1
         }
         cmp "$d/native" "$d/guest"
-        instructions= stack= touch= undefined= output= ns=
-        while IFS='=' read -r key value; do
-            case $value in ''|*[!0-9]*) exit 1;; esac
-            case $key in
-                instructions) instructions=$value;; stack) stack=$value;; touch) touch=$value;;
-                undefined) undefined=$value;; output) output=$value;; ns) ns=$value;;
-                *) exit 1;;
-            esac
-        done <"$d/stats"
-        [ "$stack" = "$peak" ]; [ "$touch" = "$peak" ]; [ "$undefined" = 0 ]
-        [ "$output" -eq "$(wc -c <"$expected")" ]; [ "$instructions" -gt 0 ]; [ "$ns" -gt 0 ]
+        {
+            metric instructions; instructions=$value; [ "$instructions" -gt 0 ]
+            metric stack; stack=$value; [ "$stack" = "$peak" ]
+            metric touch; touch=$value; [ "$touch" = "$peak" ]
+            metric undefined; undefined=$value; [ "$undefined" = 0 ]
+            metric output; output=$value; [ "$output" = "$size" ]
+            metric ns; ns=$value; [ "$ns" -gt 0 ]
+            if IFS= read -r extra || [ -n "$extra" ]; then exit 1; fi
+        } <"$d/stats"
         [ "$count" = 0 ] || [ "$count" = "$instructions" ]
         count=$instructions
         set -- "$@" "$ns"
@@ -108,14 +114,16 @@ trace() {
         "$name" "$count" "$stack" "$touch" "$undefined" "$output" "$rounds" "$mid"
 }
 
-[ "$(wc -c <"$bin/hex0")" -eq 257 ]; [ "$(wc -c <"$bin/asm0")" -eq 1283 ]
+expect_output 257 wc -c <"$bin/hex0"
+expect_output 1283 wc -c <"$bin/asm0"
 trace hex_self "$bin/hex0" seed/hex0.hex "$bin/hex0" 16392
 trace hex_asm "$bin/hex0" seed/asm0.hex "$bin/asm0" 16392
 "$bin/asm0" <test/fixtures/fib.asm >"$d/fib"
 trace asm_fib "$bin/asm0" test/fixtures/fib.asm "$d/fib" 48
 chmod +x "$d/guest"
-answer=$(printf '10\n' | "$d/guest")
-[ "$answer" = 'fib(10) = 55 (0x37)' ]
+expect_output 'fib(10) = 55 (0x37)' "$d/guest" <<EOF
+10
+EOF
 trace asm_lisp "$bin/asm0" lisp/lisp0.asm "$bin/lisp0" 48
 
 # Replay the assembler over the independent 39-mnemonic, backward-call and
@@ -155,13 +163,16 @@ trace defined_flags "$d/flags" "$d/empty" "$d/empty" 0 17
 printf '%s' 'db 000000000001 dd 0xaBcDeF01 dq 18446744073709551615 dq -0x8000000000000000 mov r15,0xABCdEFFF11112222' >"$d/numbers"
 "$bin/asm0" <"$d/numbers" >"$d/numelf"
 trace asm_numbers "$bin/asm0" "$d/numbers" "$d/numelf" 40
-printf '%s\n' '01 01efcdab ffffffffffffffff 0000000000000080 49bf22221111ffefcdab' | "$bin/hex0" >"$d/payload"
+"$bin/hex0" >"$d/payload" <<EOF
+01 01efcdab ffffffffffffffff 0000000000000080 49bf22221111ffefcdab
+EOF
 dd if="$d/numelf" of="$d/actual" bs=1 skip=120 2>/dev/null
 cmp "$d/payload" "$d/actual"
 # Reject overflowing products, then overflowing addition with a valid product.
 for v in 0x10000000000000000 18446744073709551620 18446744073709551616 0x. 0x_ 0xg 0xZ 0x0_1; do
     rc=0
-    printf 'dq %s\n' "$v" | "$bin/asm0" >"$d/out" || rc=$?
+    printf 'dq %s\n' "$v" >"$d/input"
+    "$bin/asm0" <"$d/input" >"$d/out" || rc=$?
     [ "$rc" -eq 1 ] && [ ! -s "$d/out" ] || { echo "bad numeral accepted: $v" >&2; exit 1; }
 done
 printf '%s\n' 'asm_numeric_rejections=8'
@@ -173,12 +184,14 @@ undefined_flag_controls=0
 undefined_read() {
     rc=0
     cat "$bin/hex0" >"$d/adjusted"
-    printf '%s\n' "$2" | "$bin/hex0" >"$d/op"
+    "$bin/hex0" >"$d/op" <<EOF
+$2
+EOF
     dd if="$d/op" of="$d/adjusted" bs=1 seek="$(($1))" conv=notrunc 2>/dev/null
     "$d/sim" "$d/adjusted" seed/hex0.hex >"$d/out" 2>"$d/err" || rc=$?
     [ "$rc" = 65 ]; [ ! -s "$d/out" ]
-    grep -qx 'undefined=1' "$d/err"
-    grep -qx "pc=$((0x400000 + $1 + $3))" "$d/err"
+    expect_output 'undefined=1' grep '^undefined=' "$d/err"
+    expect_output "pc=$((0x400000 + $1 + $3))" grep '^pc=' "$d/err"
     undefined_flag_controls=$((undefined_flag_controls + 1))
 }
 # Patch position, bytes, offset of the first invalid flag read.
