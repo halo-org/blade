@@ -46,6 +46,9 @@ def tokens(source):
 
 
 def negatives():
+    for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
+                   '(export) (pure) (import)', '(export) (import) (pure)']:
+        yield f'(module X {header} (meta k 0))'
     yield from ['', ';comment', '()', '(module)', '((module X))', '(opaque A (export a))',
                 '(module X (import) (export) (meta a true))', '(module X (export) (import))',
                 '(module X (export) (const x u8 1))', '(module X (export (f)) (import))',
@@ -104,6 +107,9 @@ def negatives():
 
 
 def positives():
+    yield '(module X (pure) (export) (import) (meta k 0))'
+    yield module('(struct S (layout 8 8) (pure u64 0)) (fn f (params (pure u64)) u64 '
+                 + BOUNDS + ' (body (return (pure pure))))')
     yield module('(struct R (generic T) (inv (<= self.n 4)) (n u8) (items (array T 4))) '
                  '(instance Bytes R u8)')
     yield module('(enum Result (generic T E) u16 (Ok 0 T) (Err 1 E)) '
@@ -155,6 +161,8 @@ def verify(exe, bench):
             run_cli(exe, mode, data=source, expected=0 if ok else 3)
     run_cli(exe,'fmt',data=function('(return '+'(not '*260+'true'+')'*261),expected=3)
     assert run_cli(exe, 'fmt', data=function()) != function()
+    marked = '(module X (pure) (export) (import) (meta k 0))'
+    assert run_cli(exe, 'fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta k 0))\n'
     exe.canonical(FILES, core=False)
     # Blank lines appear before declarations, function bodies, and after loops followed by statements.
     src = function(
