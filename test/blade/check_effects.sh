@@ -21,6 +21,18 @@ reject() {
     fi
     controls=$((controls+1))
 }
+reject_vc() {
+    pattern=$1 rc=0
+    shift
+    rm -f "$d/rejected"
+    "$cc" "$@" >"$d/out" 2>"$d/err" || rc=$?
+    if [ "$rc" != 6 ] || [ -e "$d/rejected" ] || ! grep -Fq "Unproved VC: $pattern" "$d/err"; then
+        cat "$d/err" >&2
+        echo "expected unproved $pattern, got $rc: $*" >&2
+        exit 1
+    fi
+    controls=$((controls+1))
+}
 change() (
     n=0
     while IFS= read -r line; do
@@ -50,7 +62,7 @@ positive() (
         [ "$code" = "$answer" ] && [ ! -s "$d/out" ] || exit 1
     done
 )
-for name in services app io probe forward ct wire alias loanentry charge; do
+for name in services app io probe forward ct wire alias loanentry charge abort nested; do
     f=test/blade/effects_$name.blade
     cp "$f" "$d/$name.blade"
     for compiler in "$cc" "$bin/blade1"; do
@@ -119,7 +131,32 @@ cat >"$bad" <<'BLADE'
 BLADE
 reject 4 "unhandled effect 'Console'" check "$svc" "$app" "$bad"
 change '(return (id v))' '(escape v)' <"$fast" >"$bad"
-reject 4 'unsupported escape' check "$bad"
+check positive 17 "$bad"
+change '(return (id v))' '(escape true)' <"$fast" >"$bad"
+reject 4 'escape type differs' check "$bad"
+change '(return (mix x))' '(escape x)' <"$ct" >"$bad"
+reject 4 'escape in constant-time' build "$bad" -o "$d/rejected"
+# Abort past ignored calls and partially evaluated arguments. The state
+# loan ends on both paths, but mutations before the exit persist.
+check positive 0 "$d/abort.blade"
+check positive 0 "$d/nested.blade"
+change '(set! s.ticks count)' '(set! s.ticks 5)' <"$d/abort.blade" >"$bad"
+reject_vc 'struct invariant' build "$bad" -o "$d/rejected"
+change '(escape 40)' '(escape s)' <"$d/abort.blade" >"$bad"
+reject 4 'escape type differs' check "$bad"
+# Even an uncalled arm must type-check.
+change '(return (id v))' '(when false (body (escape unit))) (return v)' <"$fast" >"$bad"
+reject 4 'escape type differs' check "$bad"
+for fn in add inner middle drive main; do
+    lower_bound "$fn" steps <"$d/abort.blade" >"$d/steps"
+    lower_bound "$fn" stack <"$d/abort.blade" >"$d/stack"
+    for tier in --mode=dev --mode=release; do
+        reject 53 "steps budget: $fn" "$tier" --nonfunc "$d/steps" -o "$d/rejected"
+        "$cc" "$tier" --nonfunc "$d/stack" -o "$d/short"
+        verify_both 8 "$d/short" 2>"$d/log"
+    done
+    reject 8 'declared stack bound exceeded' build --nonfunc "$d/stack" -o "$d/rejected"
+done
 change '(op readone (params (v u64)) u64))' '(op readone (params (v u64)) u64 (spec (ensures (== result v)))))' <"$fast" >"$bad"
 reject 4 'unsupported operation contract' check "$bad"
 change '(return (id v))' '(return (Read.readone v))' <"$fast" >"$bad"

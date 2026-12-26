@@ -33,7 +33,13 @@
     (ty u64 16)
     (root u64 24))
 
-  (struct Driver (layout 528 8)
+  (struct Catch (layout 32 8)
+    (owner u64 0)
+    (answer u64 8)
+    (prefix u64 16)
+    (jumps u64 24))
+
+  (struct Driver (layout 576 8)
     (source (mut-slice u8) 0)
     (nodes (mut-slice Node) 16)
     (module-id (mut-slice u32) 32)
@@ -94,7 +100,11 @@
     (file-count u64 496)
     (pure-roots u64 504)
     (boundary u64 512)
-    (effects bool 520))
+    (effects bool 520)
+    (flow (mut-slice u32) 528)
+    (catches (mut-slice Catch) 544)
+    (tags u64 560)
+    (prefix u64 568))
 
   (fn kind (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -3845,7 +3855,7 @@
 
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 266600) (steps 72057594037927936))
+    (bounds (stack 270712) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -3885,7 +3895,9 @@
       (when (not fast)
         (body
           (when (field c tuned) (body (call le o 0x5052 2)))
-          (when (>= (expression c idx) 256) (body (call die c idx 27)))))
+          (set! c.prefix (+ c.prefix 2))
+          (when (>= (expression c idx) 256) (body (call die c idx 27)))
+          (set! c.prefix (- c.prefix 2))))
       (call indexed c id item false fast reading)
       (return item)))
 
@@ -4523,7 +4535,7 @@
 
   (fn arith (params (c (ref Driver)) (id u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 266664) (steps 72057594037927936))
+    (bounds (stack 270776) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
@@ -4657,7 +4669,9 @@
           (when (== rhs 0)
             (body
               (call byte o 0x50)
+              (set! c.prefix (+ c.prefix 1))
               (set! rhs (expression c b))
+              (set! c.prefix (- c.prefix 1))
               (if (field c tuned)
                 (body
                   (call le o 0x58c18948 4))
@@ -4745,7 +4759,7 @@
 
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 266568) (steps 72057594037927936))
+    (bounds (stack 270680) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -5362,11 +5376,53 @@
       (return
         (and
           (< (+ body-id 1) (next c body-id))
-          (== (kind c (last-child c body-id)) 50)))))
+          (or
+            (== (kind c (last-child c body-id)) 50)
+            (== (kind c (last-child c body-id)) TokEscape))))))
+
+  (meta tagged-returns
+    "Only escaping calls add an RDX tag to the RAX result. Dispatch before the next operand. Restore the evaluation stack to the lexical catch depth or the current frame base before propagating. Invalid tags trap. No pointer to an abandoned frame can be an answer.")
+
+  (fn fx-dispatch (params (c (ref Driver)) (d u64)) unit
+    (uses (write c))
+    (bounds (stack 320) (steps 17592186044416))
+
+    (body
+      (let mask (at c.flow d))
+      (when (== mask 0) (body (return unit)))
+      (let o c.out)
+      (call le o 0xfa8348 4)
+      (let normal (jump c 0x840f))
+      (for j 0 c.tags
+        (body
+          (when (!= (& mask (<< (u64 1) j)) 0)
+            (body
+              (let dest (ref (at c.catches j)))
+              (let local (== dest.owner c.current))
+              (call le o (| 0xfa8348 (<< (+ j 1) 24)) 4)
+              (let skip (jump c 0x850f))
+              (var base u64 0)
+              (when local (body (set! base dest.prefix)))
+              (for i base c.prefix
+                (body
+                  (call byte o 0x59)))
+
+              (if local
+                (body
+                  (let fix (jump c 0xe9))
+                  (call patch o fix dest.jumps 4)
+                  (set! dest.jumps fix))
+                (body
+                  (call finish-frame c)))
+              (call bind o skip)))))
+
+      (call trap-edge c 0x850f)
+      (call bind o normal)
+      (return unit)))
 
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 266776) (steps 72057594037927936))
+    (bounds (stack 270888) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -5439,10 +5495,12 @@
                 (count-list c (+ d 3) ret)
                 (count-list c arg end))))
           (call argument c x (resolve-type c (+ p 1)))
+          (set! c.prefix (+ c.prefix 1))
           (set! x (next c x))
           (set! p (next c p))
           (set! bytes (+ bytes 8))))
 
+      (set! c.prefix (- c.prefix (>> bytes 3)))
       (when (!= x end)
         (body
           (call die-arity c id d 32 (count-list c (+ d 3) ret) (count-list c arg end))))
@@ -5459,6 +5517,7 @@
       (when (>= link (len (field c calls))) (body (call die c id 33)))
       (put (field c calls) link (Fixup (checked-call c d) d))
       (set! (field c links) (+ link 1))
+      (when (!= c.tags 0) (body (call fx-dispatch c d)))
       (when (not (field c tuned)) (body (return t)))
       (when (and (< bytes 32) (field c release))
         (body
@@ -5651,7 +5710,7 @@
 
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 267224) (steps 72057594037927936))
+    (bounds (stack 271336) (steps 72057594037927936))
 
     (body
       (let o (field c out))
@@ -5710,8 +5769,10 @@
                 (body
                   (call convert c 5 (expression c x) x false)))
               (call byte o 0x50)
+              (set! c.prefix (+ c.prefix 1))
               (set! x (next c x))))
 
+          (set! c.prefix (- c.prefix n))
           (return (raw-syscall o n nr))))
       (when (or (equal s "not64") (equal s "not32"))
         (body
@@ -5731,7 +5792,9 @@
             (decreases (- end b))
             (body
               (call byte o 0x50)
+              (set! c.prefix (+ c.prefix 1))
               (call convert c 4 (expression c b) b false)
+              (set! c.prefix (- c.prefix 1))
               (call le o 0xc80159 3)
               (set! b (next c b))))
 
@@ -5741,7 +5804,9 @@
           (call arity c id end 2)
           (call convert c 5 (expression c a) a false)
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 1))
           (call convert c 5 (expression c b) b false)
+          (set! c.prefix (- c.prefix 1))
           (if (field c tuned)
             (body
               (call le o 0x58c18948 4))
@@ -5762,7 +5827,9 @@
           (call le o 0x03ea8348 4)
           (call trap-edge c 0x820f)
           (call le o 0x5052 2)
+          (set! c.prefix (+ c.prefix 2))
           (call convert c 5 (expression c b) b false)
+          (set! c.prefix (- c.prefix 2))
           (call indexed c id 2 false false false)
           (call le o 0xc80f008b 4)
           (return 4)))
@@ -5865,9 +5932,13 @@
           (let base (expression c a))
           (let item (unpack c base))
           (call le o 0x5052 2)
+          (set! c.prefix (+ c.prefix 2))
           (call expression c b)
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 1))
           (call expression c (next c b))
+          (set! c.prefix (- c.prefix 1))
+          (set! c.prefix (- c.prefix 2))
           (call le o 0x5e5859c28948 6)
           (call le o 0xce2948 3)
           (call trap-edge c 0x820f)
@@ -5917,7 +5988,9 @@
           (call arity c id end 2)
           (call expression c a)
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 1))
           (let ty (expression c b))
+          (set! c.prefix (- c.prefix 1))
           (when (and (equal s "read") (== (shape ty) 2)) (body (call die c b 43)))
           (let item (unpack c ty))
           (call le o 0xd26948 3)
@@ -5934,7 +6007,9 @@
           (call arity c id end 2)
           (call convert c 5 (expression c a) a false)
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 1))
           (let buf (expression c b))
+          (set! c.prefix (- c.prefix 1))
           (when (or (== (shape buf) 2) (!= (unpack c buf) 5)) (body (call die c b 43)))
           (call le o 0x02fa8348 4)
           (call trap-edge c 0x820f)
@@ -5946,12 +6021,18 @@
           (call arity c id end 4)
           (call expression c a)
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 1))
           (call unpack c (expression c b))
+          (set! c.prefix (- c.prefix 1))
           (call byte o 0x50)
           (let flags (next c b))
+          (set! c.prefix (+ c.prefix 2))
           (call expression c flags)
+          (set! c.prefix (- c.prefix 2))
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 3))
           (call expression c (next c flags))
+          (set! c.prefix (- c.prefix 3))
           (call le o 0x5f5e5ac28949 6)
           (call syscall o 257)
           (return 9)))
@@ -5981,12 +6062,23 @@
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 267400) (steps 72057594037927936))
+    (bounds (stack 271528) (steps 72057594037927936))
 
     (body
       (let k (kind c id))
       (let o (field c out))
       (let a (+ id 1))
+      (when (== k TokHandle)
+        (body
+          (let dest (ref (at c.catches (- (field (at c.nodes id) flat) 1))))
+          (set! dest.prefix c.prefix)
+          (let answer (expression c a))
+          (when (or (> answer 11) (== answer 0))
+            (body
+              (call fx-error c id a "escape requires a scalar or unit handle result")))
+          (set! dest.answer answer)
+          (call bind-chain o dest.jumps false)
+          (return answer)))
       (when (== k TokName)
         (body
           (when (== (at (field c symbol) id) (field c unit-name))
@@ -6168,7 +6260,7 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 266744) (steps 144115188075855872))
+    (bounds (stack 270856) (steps 144115188075855872))
 
     (body
       (when (== (kind c a) TokName)
@@ -6241,7 +6333,9 @@
                       (return unit)))))))))
       (when (leaf-store c t v 0 0) (body (return unit)))
       (call byte (field c out) 0x50)
+      (set! c.prefix (+ c.prefix 1))
       (call convert c t (expression c v) v true)
+      (set! c.prefix (- c.prefix 1))
       (call store c t 0 v)
       (return unit)))
 
@@ -7004,7 +7098,7 @@
   (fn branch-if (params (c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (meta stack-fuel 4)
     (uses (write c))
-    (bounds (stack 303648) (steps 144115188075855872))
+    (bounds (stack 307760) (steps 144115188075855872))
 
     (body
       (let k (kind c id))
@@ -7270,7 +7364,7 @@
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 304016) (steps 288230376151711744))
+    (bounds (stack 308152) (steps 288230376151711744))
 
     (body
       (let o (field c out))
@@ -7335,12 +7429,16 @@
               (when (not fast)
                 (body
                   (when (field c tuned) (body (call le o 0x5052 2)))
-                  (when (>= (expression c b) 256) (body (call die c b 27)))))
+                  (set! c.prefix (+ c.prefix 2))
+                  (when (>= (expression c b) 256) (body (call die c b 27)))
+                  (set! c.prefix (- c.prefix 2))))
               (call indexed c id t true fast false)))
           (let value (next c b))
           (when (leaf-store c t value 0 0) (body (return unit)))
           (call byte o 0x50)
+          (set! c.prefix (+ c.prefix 1))
           (call convert c t (expression c value) value true)
+          (set! c.prefix (- c.prefix 1))
           (call store c t 0 value)
           (return unit)))
       (when (== k 23)
@@ -7349,6 +7447,19 @@
           (when (!= mask 0) (body (call preserve o mask false)))
           (call apply c a (next c id))
           (when (!= mask 0) (body (call preserve o mask true)))
+          (return unit)))
+      (when (== k TokEscape)
+        (body
+          (let tag (field (at c.nodes id) flat))
+          (let answer (field (at c.catches (- tag 1)) answer))
+          (let actual (expression c a))
+          (when
+            (and (!= answer actual) (or (!= actual 11) (or (< answer 2) (> answer 9))))
+            (body
+              (call fx-error c a id "escape type differs from handle result")))
+          (call convert c answer actual a false)
+          (call le o (| 0xba (<< (u64 tag) 8)) 5)
+          (call finish-frame c)
           (return unit)))
       (when (== k 50)
         (body
@@ -7360,6 +7471,9 @@
               (call copy-object o (width c t) (not (field c tuned)))
               (call le o 0x10458b48 4)))
           (when (!= (field c saves) 0) (body (call preserve o (field c saves) true)))
+          (when (and (!= c.tags 0) (!= (at c.flow c.current) 0))
+            (body
+              (call le o 0xd231 2)))
           (call finish-frame c)
           (return unit)))
       (when (or (or (== k TokWhen) (== k TokIf)) (== k TokWhile))
@@ -7629,7 +7743,7 @@
   (fn block (params (c (ref Driver)) (id u64) (resume u64)) unit
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 304088) (steps 288230376151711744))
+    (bounds (stack 308224) (steps 288230376151711744))
 
     (body
       (when (!= (kind c id) TokBody) (body (call die c id 41)))
@@ -7786,7 +7900,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 303392) (steps 576460752303423488))
+    (bounds (stack 307512) (steps 576460752303423488))
 
     (body
       (let o (field c out))
@@ -7894,6 +8008,7 @@
       (when (not (ends-in-return c body-id))
         (body
           (when (!= (field c saves) 0) (body (call preserve o (field c saves) true)))
+          (when (and (!= c.tags 0) (!= (at c.flow d) 0)) (body (call le o 0xd231 2)))
           (call le o 0xc031 2)
           (call finish-frame c)))
       (call patch o hole (field c frame) 4)
@@ -8569,7 +8684,7 @@
   (fn account-call (params (c (ref Driver)) (acc (ref Account)) (node u64) (repeat u64))
     unit
     (uses linux (write c acc))
-    (bounds (stack 1672) (steps 2251799813685248))
+    (bounds (stack 1688) (steps 2251799813685248))
 
     (body
       (var id u64 node)
@@ -8590,6 +8705,14 @@
               (call account-syscall c acc id (next c node) repeat)))
           (return unit)))
       (when (!= (kind c target) TokFn) (body (return unit)))
+      (when (and (!= c.tags 0) (!= (at c.flow target) 0))
+        (body
+          (call charge-cost c acc 0 3 repeat)
+          (for tag 0 c.tags
+            (body
+              (when (!= (& (at c.flow target) (<< (u64 1) tag)) 0)
+                (body
+                  (call charge-cost c acc 0 3 repeat)))))))
       (when (== target (field acc fn-id))
         (body
           (when (>= (+ id 1) (next c node)) (body (call reject c id 51)))
@@ -8615,7 +8738,7 @@
 
   (fn account-fn (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1896) (steps 72057594037927936))
+    (bounds (stack 1912) (steps 72057594037927936))
 
     (body
       (let budget (slot c d TokBounds))
@@ -8644,6 +8767,12 @@
 
           (let k (kind c i))
           (call charge-cost c (ref acc) 0 1 repeat)
+          (when
+            (or
+              (== k TokEscape)
+              (and (== k 50) (and (!= c.tags 0) (!= (at c.flow d) 0))))
+            (body
+              (call charge-cost c (ref acc) 0 1 repeat)))
           (if (or (== k TokWhile) (== k TokFor))
             (body
               (let n (iterations c d i))
@@ -8675,7 +8804,7 @@
 
   (fn check-limits (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1984) (steps 288230376151711744))
+    (bounds (stack 2000) (steps 288230376151711744))
 
     (body
       (for pass 0 (+ 1 (field c globals))
@@ -9932,7 +10061,7 @@
   (fn scan-block (params (c (ref Driver)) (block-id u64)) bool
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 385080) (steps 288230376151711744))
+    (bounds (stack 393304) (steps 288230376151711744))
 
     (body
       (let saved (field c top))
@@ -9999,6 +10128,10 @@
                   (call check-call c a (next c id))))))
           (when (and (== k 17) (== (field (at c.nodes id) flat) 0xffffffff))
             (body
+              (set! returned true)))
+          (when (== k TokEscape)
+            (body
+              (call inspect-expr c a)
               (set! returned true)))
           (when (== k 50)
             (body
@@ -10142,7 +10275,7 @@
 
   (fn check-body (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 385152) (steps 432345564227567616))
+    (bounds (stack 393376) (steps 432345564227567616))
 
     (body
       (set! (field c subject) d)
@@ -10166,7 +10299,7 @@
 
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 385296) (steps 576460752303423488))
+    (bounds (stack 393520) (steps 576460752303423488))
 
     (body
       (let pc (field c pc))
@@ -12598,7 +12731,8 @@
     (record u64 64)
     (holder u64 72)
     (hidden u64 80)
-    (local bool 88))
+    (local bool 88)
+    (tag u32 92))
 
   (struct Concrete (layout 64 8)
     (original u64 0)
@@ -13512,13 +13646,41 @@
       (set! c.entry target)
       (return target)))
 
+  (meta transport
+    "One tag per lexical answer, shared across the specialized graph. Only a method's own escapes count. Nested methods belong to another catch. Zero is the ordinary return tag.")
+
+  (fn fx-catch (params (c (ref Driver)) (h u64) (d u64)) u64
+    (uses linux (write c))
+    (bounds (stack 688) (steps 4398046511104))
+
+    (body
+      (var i u64 (next c (+ h 1)))
+      (while (< i (next c h))
+        (decreases (- (next c h) i))
+        (body
+          (when (== (kind c i) TokEscape)
+            (body
+              (let tag c.tags)
+              (when (>= tag (len c.catches)) (body (call fx-room c h)))
+              (put c.catches tag (Catch d 0 0 0))
+              (set! c.tags (+ tag 1))
+              (return c.tags)))
+          (if (== (kind c i) TokHandle)
+            (body
+              (set! i (next c i)))
+            (body
+              (set! i (+ i 1))))))
+
+      (return 0)))
+
   (fn fx-group (params (c (ref Driver)) (plan (ref Elaboration)) (h u64) (outer u64))
     u64
     (uses linux (write c plan))
-    (bounds (stack 28384) (steps 18014398509481984))
+    (bounds (stack 28392) (steps 18014398509481984))
 
     (body
       (var scope u64 outer)
+      (let tag (fx-catch c h (field (at plan.jobs plan.current) code)))
       (var w u64 (next c (+ h 1)))
       (while (< w (next c h))
         (decreases (- (next c h) w))
@@ -13527,7 +13689,8 @@
           (let link plan.groups)
           (when (>= link (len plan.links)) (body (call fx-room c w)))
           (set! plan.groups (+ link 1))
-          (put plan.links link (Evidence e w outer scope plan.count 0 0 0 0 0 0 false))
+          (put plan.links link
+            (Evidence e w outer scope plan.count 0 0 0 0 0 0 false tag))
           (set! scope link)
           (var method u64 (+ w 2))
           (when (== (kind c method) TokState)
@@ -13668,7 +13831,7 @@
 
   (fn fx-lower (params (c (ref Driver)) (plan (ref Elaboration))) unit
     (uses linux (write c plan))
-    (bounds (stack 30592) (steps 72057594037927936))
+    (bounds (stack 30624) (steps 72057594037927936))
 
     (body
       (let job (ref (at plan.jobs plan.current)))
@@ -13680,6 +13843,7 @@
             (field (at c.nodes code) flat)
             (| (field (at c.nodes code) flat) 0x10000000))))
       (set! job.code code)
+      (put c.flow code 0)
       (var pending (array u64 256))
       (var depth u64 0)
       (var scope u64 job.scope)
@@ -13698,6 +13862,15 @@
             (on (== k TokHandle)
               (body
                 (set! scope (fx-group c plan i scope))
+                (let tag (field (at plan.links scope) tag))
+                (when (!= tag 0)
+                  (body
+                    (when (>= depth 256) (body (call fx-room c d)))
+                    (let wrap (fx-append c i TokHandle))
+                    (set! (field (at c.nodes wrap) flat) tag)
+                    (set! (field (at c.nodes wrap) end) (next c i))
+                    (put pending depth wrap)
+                    (set! depth (+ depth 1))))
                 (set! i (+ i 1))))
             (on (== k TokWith)
               (body
@@ -13706,6 +13879,15 @@
                 (set! scope link.outer)))
             (body
               (let start (fx-append c i k))
+              (when (== k TokEscape)
+                (body
+                  (when (== job.binding 0)
+                    (body
+                      (call fx-error c i d "escape outside handler operation")))
+                  (let tag (field (at plan.links job.binding) tag))
+                  (when (== tag 0) (body (call fx-room c i)))
+                  (set! (field (at c.nodes start) flat) tag)
+                  (put c.flow code (<< (u64 1) (- tag 1)))))
               (when (> (next c i) (+ i 1))
                 (body
                   (when (>= depth 256) (body (call fx-room c d)))
@@ -13753,7 +13935,7 @@
 
   (fn fx-source (params (c (ref Driver)) (plan (ref Elaboration)) (j u64)) unit
     (uses linux (write c plan))
-    (bounds (stack 28352) (steps 18014398509481984))
+    (bounds (stack 28360) (steps 18014398509481984))
 
     (body
       (let d (at c.decl j))
@@ -13783,13 +13965,15 @@
       (set! info.lo (+ j 1))
       (set! info.hi (u64 open))
       (var i u64 (last-child c d))
+      (var method-end u64 0)
       (while (< i (next c d))
         (decreases (- (next c d) i))
         (body
           (let k (kind c i))
-          (when (== k TokEscape)
+          (when (== k TokOp) (body (set! method-end (next c i))))
+          (when (and (== k TokEscape) (>= i method-end))
             (body
-              (call fx-error c i d "unsupported escape statement")))
+              (call fx-error c i d "escape outside handler operation")))
           (when (== k TokHandle) (body (call fx-handler c i)))
           (when (or (== k TokHead) (== k 23))
             (body
@@ -14019,10 +14203,61 @@
 
       (return unit)))
 
+  (meta lexical-exits
+    "Propagate possible early exits to a fixed point. No other call in the defining function can reach a tag outside its lexical subject. The effect graph has already rejected recursive specializations.")
+
+  (fn fx-exits (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 1424) (steps 18014398509481984))
+
+    (body
+      (when (== c.tags 0) (body (return unit)))
+      (for pass 0 (+ c.globals 1)
+        (body
+          (var changed bool false)
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (== (kind c d) TokFn)
+                (body
+                  (var exits u64 (at c.flow d))
+                  (var caught u64 0)
+                  (for i (last-child c d) (next c d)
+                    (body
+                      (let k (kind c i))
+                      (when (== k TokHandle)
+                        (body
+                          (set! caught
+                            (| caught (<< (u64 1) (- (field (at c.nodes i) flat) 1))))))
+                      (when (or (== k TokHead) (== k 23))
+                        (body
+                          (let target (find-decl c (+ i (u64 (== k 23)))))
+                          (when (== (kind c target) TokFn)
+                            (body
+                              (set! exits (| exits (at c.flow target)))))))))
+
+                  (when (and (!= (| caught exits) 0) (== (machine-policy c d) 8))
+                    (body
+                      (call fx-error c d
+                        (last-child c d) "escape in constant-time function")))
+                  (set! exits (& exits (^ caught 0xffffffff)))
+                  (when (!= exits (at c.flow d))
+                    (body
+                      (when (== (& (field (at c.nodes d) flat) 0x50000000) 0)
+                        (body
+                          (call fx-error c d 0 "uncaught handler escape")))
+                      (put c.flow d exits)
+                      (set! changed true)))))))
+
+          (when (not changed) (body (return unit)))))
+
+      (call fx-room c 1)
+      (return unit)))
+
   (fn specialize-effects
     (params (c (ref Driver)) (scratch (mut-slice u8)) (checking bool)) bool
     (uses linux (write c scratch))
-    (bounds (stack 30904) (steps 144115188075855872))
+    (bounds (stack 31000) (steps 144115188075855872))
 
     (body
       (call bind-globals c)
@@ -14033,6 +14268,9 @@
       (set! plan.links (view-as Evidence (window scratch 262144 1048576)))
       (set! plan.count c.globals)
       (set! plan.groups 1)
+      (set! c.catches (view-as Catch (window scratch 1310720 1024)))
+      (set! c.flow (view-as u32 (window scratch 2097152 1048576)))
+      (set! c.tags 0)
       (for i 0 c.count
         (body
           (put c.values i (ProofSpan 0 0 0 0))))
@@ -14084,6 +14322,7 @@
 
               (set! c.globals plan.count)
               (call fx-graph c plan)
+              (call fx-exits c)
               (return true)))))
 
       (call fx-room c 1)
@@ -14091,7 +14330,7 @@
 
   (fn assemble (params (c (ref Driver)) (checked (mut-slice u64))) bool
     (uses linux (write c checked))
-    (bounds (stack 385464) (steps 1224979098644774912))
+    (bounds (stack 393688) (steps 1224979098644774912))
 
     (body
       (let o (field c out))
@@ -14155,7 +14394,7 @@
             (body
               (when (not (check-layout c d)) (body (call die c d 42)))))))
 
-      (when (or c.invariants c.strict) (body (call inv-pass c)))
+      (when (or (!= c.tags 0) (or c.invariants c.strict)) (body (call inv-pass c)))
       (when (and c.effects (not checking))
         (body
           (for j 0 c.globals
@@ -14456,7 +14695,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 385824) (steps 2127106399539337728))
+    (bounds (stack 394048) (steps 2127106399539337728))
 
     (body
       (let o c.out)
@@ -14551,7 +14790,7 @@
 
   (fn build-core (params (n u64) (release bool) (o (ref Buffer))) u64
     (uses linux (write o) (trust Arena.mmap))
-    (bounds (stack 389656) (heap 63770624) (steps 17741649435290825404))
+    (bounds (stack 398024) (heap 63770624) (steps 17741649435290825404))
     (spec
       (requires (<= n 64) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -15366,7 +15605,7 @@
 
   (fn clause-view (params (c (ref Driver)) (strict bool)) u64
     (uses linux (write c))
-    (bounds (stack 385448) (steps 864691128455135232))
+    (bounds (stack 393672) (steps 864691128455135232))
 
     (body
       (let o (field c out))
@@ -15480,7 +15719,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 386328) (steps 2305843009213693952))
+    (bounds (stack 394552) (steps 2305843009213693952))
 
     (body
       (let o (field c out))
