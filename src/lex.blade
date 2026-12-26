@@ -16,7 +16,7 @@
     "!=        %         &         *         +         -         /         <         <<        <=        ==        >         >=        >>        ^         and       array     assert    at        axiom     body      bounds    by        call      const     decreases ensures   enum      export    field     fn        for       heap      if        import    invariant layout    len       let       meta      module    mut-slice not       old       or        params    proof     put       ref       requires  return    set!      show      slice     spec      stack     steps     struct    type      uses      var       vec       when      while     |         inv       cond      on        match     case      generic   needs     instance  pure      effect    op        handle    with      state     escape    ")
 
   (meta lookup
-    "Collision-free on Heads. Store 40 + row, or 126 for an empty slot. Rows starting at 65 skip seven non-keywords. Always compare candidate bytes and terminator.")
+    "Slots stores 40 + row, or 126 if empty. Compare all bytes and the terminator. Rows 65 and up skip seven non-keywords. Share one copy of Heads with token-label.")
 
   (const Slots
     (slice u8)
@@ -112,25 +112,33 @@
           (or (== kind TokHead) (and (>= kind TokInv) (< kind BadToken)))))))
 
   (meta classes
-    "ASCII tags for all 256 bytes: space for whitespace, '(' for either parenthesis, '+' for other, '-' for a separator, '0' for a digit and 'a' for a letter or underscore. Tags <= 40 delimit atoms. Only tags >= 48 can follow a name separator.")
+    "ASCII tags for all 256 bytes: space for whitespace, '(' for either parenthesis, '+' for other, '-' for a separator, '0' for a digit and 'a' for a letter or underscore. Tags <= 40 delimit atoms. Only tags >= 48 can follow a name separator. Lowercase ASCII always has tag 97, so scanning can skip the lookup.")
 
   (const Classes
     (slice u8)
     "+++++++++  ++ ++++++++++++++++++ +++++++((+++--+0000000000+++++++aaaaaaaaaaaaaaaaaaaaaaaaaa++++a+aaaaaaaaaaaaaaaaaaaaaaaaaa+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++")
 
+  (fn head-words (params) (slice u8)
+    (bounds (stack 24) (steps 4))
+    (spec
+      (ensures (== result Heads)))
+
+    (body
+      (return Heads)))
+
   (fn same (params (src (slice u8)) (lo u64) (hi u64) (word (slice u8))) bool
     (uses (read src) (read word))
     (bounds (stack 64) (steps 256))
     (spec
-      (requires (<= lo hi) (<= hi (len src)) (<= (len word) 9))
+      (requires (<= lo hi) (<= hi (len src)) (<= (len word) 5))
       (ensures (== result (equal-range src lo hi word))))
 
     (body
       (let count (len word))
-      (assert (<= count 9))
+      (assert (<= count 5))
       (when (!= (- hi lo) count) (body (return false)))
       (for j 0 count
-        (invariant (<= (+ lo j) hi))
+        (invariant (<= j count) (<= (+ lo j) hi))
         (body
           (when (!= (at src (+ lo j)) (at word j)) (body (return false)))))
 
@@ -138,7 +146,7 @@
 
   (fn keyword (params (src (slice u8)) (lo u64) (hi u64)) u32
     (uses (read src))
-    (bounds (stack 192) (steps 512))
+    (bounds (stack 160) (steps 512))
     (spec
       (requires (< lo hi) (<= hi (len src)))
       (ensures (is-head result)))
@@ -146,22 +154,22 @@
     (body
       (let n (u64 (- hi lo)))
       (when (> n 9) (body (return TokHead)))
+      (assert (<= n 9))
       (let second (at src (+ lo (u64 (> n 1)))))
       (let h
         (+
           (* n 91)
           (^ (* (u64 (at src lo)) 79) (^ (* (u64 second) 41) (at src (- hi 1))))))
-      (let key (u8 h))
-      (let k (- (at Slots key) 40))
-      (when (== k 86) (body (return TokHead)))
-      (let words Heads)
-      (let pos (* (u64 k) 10))
-      (when
-        (or (!= (at words (+ pos n)) 32) (not (same src lo hi (window words pos n))))
+      (let k (- (at Slots (u8 h)) 40))
+      (when (>= k 80) (body (return TokHead)))
+      (let word (window (head-words) (* (u64 k) 10) 10))
+      (when (!= (at word n) 32) (body (return TokHead)))
+      (for j 0 n
+        (invariant (<= j n))
         (body
-          (return TokHead)))
-      (when (>= k 65) (body (return (+ k 7))))
-      (return k)))
+          (when (!= (at src (+ lo j)) (at word j)) (body (return TokHead)))))
+
+      (return (+ k (* (u32 (>= k 65)) 7)))))
 
   (fn numeral (params (src (slice u8)) (lo u64) (hi u64)) bool
     (uses (read src))
@@ -192,7 +200,7 @@
   (fn scan-atom (params (classes (slice u8)) (src (slice u8)) (lo u64) (t (ref Token)))
     bool
     (uses (read src classes) (write t))
-    (bounds (stack 112) (steps 134217728))
+    (bounds (stack 136) (steps 134217728))
     (spec
       (requires (== classes Classes) (< lo (len src)) (<= (len src) 2097152))
       (ensures (<= (+ lo t.size) (len src)) (== result (name-syntax src lo t.size))))
@@ -200,6 +208,7 @@
     (body
       (let end (len src))
       (assert (<= end 2097152))
+      (let last (- end 1))
       (let first (at classes (at src lo)))
       (when (<= first 40)
         (body
@@ -208,28 +217,30 @@
       (var name bool (== first 97))
       (let pos (+ lo 1))
       (for i pos end
-        (invariant (<= i (len src)))
+        (invariant (<= i end))
         (body
-          (let tag (at classes (at src i)))
-          (when (< tag 48)
+          (let c (at src i))
+          (when (> (- c 97) 25)
             (body
+              (let tag (at classes c))
               (when (<= tag 40)
                 (body
                   (set! t.size (- i lo))
                   (return name)))
-              (when
-                (or
-                  (!= tag 45)
-                  (or (== (+ i 1) end) (< (at classes (at src (+ i 1))) 48)))
-                (body
-                  (set! name false)))))))
+              (set! name
+                (and name
+                  (or
+                    (>= tag 48)
+                    (and
+                      (== tag 45)
+                      (and (!= i last) (>= (at classes (at src (+ i 1))) 48))))))))))
 
       (set! t.size (- end lo))
       (return name)))
 
   (fn atom-kind (params (src (slice u8)) (lo u64) (hi u64) (list bool) (name bool)) u32
     (uses (read src))
-    (bounds (stack 248) (steps 134217728))
+    (bounds (stack 136) (steps 134217728))
     (spec
       (requires (< lo hi) (<= hi (len src)) (<= (len src) 2097152))
       (ensures
@@ -237,26 +248,18 @@
 
     (body
       (let c (at src lo))
-      (if list
+      (when (not name)
         (body
-          (let k (keyword src lo hi))
-          (when (!= k TokHead) (body (return k))))
-        (body
-          (when (<= (- c 48) 9)
+          (when (and (not list) (and (<= (- c 48) 9) (numeral src lo hi)))
             (body
-              (when (numeral src lo hi) (body (return TokInteger)))
-              (return BadToken)))))
-      (when (or (not name) (and (== c 110) (same src lo hi "nil")))
-        (body
+              (return TokInteger)))
           (return BadToken)))
-      (when (and (== c 116) (same src lo hi "true"))
+      (when (and (== c 110) (same src lo hi "nil")) (body (return BadToken)))
+      (let yes (and (== c 116) (same src lo hi "true")))
+      (when (or yes (and (== c 102) (same src lo hi "false")))
         (body
           (when list (body (return BadToken)))
-          (return TokTrue)))
-      (when (and (== c 102) (same src lo hi "false"))
-        (body
-          (when list (body (return BadToken)))
-          (return TokFalse)))
+          (return (+ TokFalse (u32 yes)))))
       (when list (body (return TokHead)))
       (return TokName)))
 
@@ -273,10 +276,10 @@
       (assert (<= end 2097152))
       (let pos (+ start 1))
       (for i pos end
-        (invariant (<= i (len src)))
+        (invariant (<= i end))
         (body
           (let c (at src i))
-          (when (or (< c 32) (> c 126)) (body (return 0)))
+          (when (> (- c 32) 94) (body (return 0)))
           (if escaped
             (body
               (when (not (or (== c 110) (or (== c 34) (== c 92)))) (body (return 0)))
@@ -287,29 +290,12 @@
 
       (return 0)))
 
-  (fn skip-space (params (classes (slice u8)) (src (slice u8)) (pos u64)) u64
-    (uses (read classes src))
-    (bounds (stack 72) (steps 67108864))
-    (spec
-      (requires (== classes Classes) (<= pos (len src)) (<= (len src) 2097152))
-      (ensures (>= result pos) (<= result (len src))))
-
-    (body
-      (let end (len src))
-      (assert (<= end 2097152))
-      (for i pos end
-        (invariant (<= i end))
-        (body
-          (when (!= (at classes (at src i)) 32) (body (return i)))))
-
-      (return end)))
-
   (meta work
-    "Each successful iteration emits one token and advances at least one byte. The compositional ceiling charges each scanner its full input budget on every token, without relying on the tighter amortized linear bound.")
+    "Each iteration consumes whitespace, opens a list or emits one token. Keep i at the emitted prefix while start scans for the next token. A pending head at EOF is invalid. Charge each scanner its full input budget per token.")
 
   (fn lex (params (src (slice u8)) (out (mut-slice Token))) u64
     (uses (read src) (write out))
-    (bounds (stack 400) (steps 1407374883553280))
+    (bounds (stack 304) (steps 1407374883553280))
     (spec
       (requires (disjoint src out))
       (ensures
@@ -327,51 +313,65 @@
       (when (> limit 2097152) (body (return 0)))
       (var i u64 0)
       (let classes Classes)
-      (for count 0 limit
+      (var count u64 0)
+      (var start u64 0)
+      (var list bool false)
+      (for step 0 limit
         (invariant
+          (<= step limit)
           (<= count i)
+          (<= i start)
+          (<= start limit)
           (<= i (len src))
           (<= count (len out))
           (tokens-prefix src out count i))
-        (decreases (- limit count))
+        (decreases (- limit step))
         (body
-          (when (and (< i limit) (== (at classes (at src i)) 32))
+          (when (== start limit)
             (body
-              (set! i (skip-space classes src (+ i 1)))))
-          (when (== i limit) (body (return count)))
-          (let c (at src i))
-          (when (>= count (len out)) (body (return 0)))
-          (let t (ref (at out count)))
-          (var start u64 i)
+              (when list (body (return 0)))
+              (return count)))
+          (let c (at src start))
           (cond
-            (on (== c 41)
+            (on (and (<= c 32) (== (at classes c) 32)) (body (set! start (+ start 1))))
+            (on (and (not list) (== c 40))
               (body
-                (set! t.kind TokClose)
-                (set! t.size 1)
-                (set! i (+ i 1))))
-            (on (== c 34)
-              (body
-                (set! i (string-end src start))
-                (when (or (== i 0) (and (< i limit) (> (at classes (at src i)) 40)))
-                  (body
-                    (return 0)))
-                (set! t.kind TokBytes)
-                (set! t.size (- i start))))
+                (set! list true)
+                (set! start (+ start 1))))
             (body
-              (let list (== c 40))
-              (when list
+              (when (>= count (len out)) (body (return 0)))
+              (let t (ref (at out count)))
+              (cond
+                (on (and (not list) (== c 41))
+                  (body
+                    (set! t.kind TokClose)
+                    (set! t.size 1)
+                    (set! i (+ start 1))))
+                (on (and (not list) (== c 34))
+                  (body
+                    (set! i (string-end src start))
+                    (when (or (== i 0) (and (< i limit) (> (at classes (at src i)) 40)))
+                      (body
+                        (return 0)))
+                    (set! t.kind TokBytes)
+                    (set! t.size (- i start))))
                 (body
-                  (set! start (skip-space classes src (+ i 1)))
-                  (when (== start limit) (body (return 0)))))
-              (let name (scan-atom classes src start t))
-              (when (== t.size 0) (body (return 0)))
-              (set! i (+ start t.size))
-              (set! t.kind (atom-kind src start i list name))
-              (when (== t.kind BadToken) (body (return 0)))))
-          (set! t.start start)))
+                  (let name (scan-atom classes src start t))
+                  (when (== t.size 0) (body (return 0)))
+                  (set! i (+ start t.size))
+                  (when list (body (set! t.kind (keyword src start i))))
+                  (when (or (not list) (== t.kind TokHead))
+                    (body
+                      (set! t.kind (atom-kind src start i list name))))
+                  (when (== t.kind BadToken) (body (return 0)))))
+              (set! t.start start)
+              (set! start i)
+              (set! count (+ count 1))
+              (set! list false)))))
 
-      (assert (== i limit))
-      (return limit)))
+      (assert (== start limit))
+      (when list (body (return 0)))
+      (return count)))
 
   (fn token-label (params (kind u32)) (slice u8)
     (bounds (stack 136) (steps 1024))
@@ -387,11 +387,9 @@
       (when (== kind TokInteger) (body (return "integer")))
       (when (== kind TokName) (body (return "identifier")))
       (when (>= kind BadToken) (body (return "token")))
-      (var row u64 kind)
+      (var row u32 kind)
       (when (>= kind TokInv) (body (set! row (- kind 7))))
-      (let pos (* row 10))
-      (let words Heads)
-      (let word (window words pos 10))
+      (let word (window (head-words) (* row 10) 10))
       (for n 1 10
         (invariant (<= n 10))
         (body
