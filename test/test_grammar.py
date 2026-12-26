@@ -2,15 +2,12 @@
 from random import Random
 import re
 import sys
-from tempfile import TemporaryDirectory
-from time import perf_counter
-from statistics import median
 
-from native_cli import Blade, ROOT, forms
+from native_cli import Blade, median_ns, workspace
 import predict
 import grammar_examples
 
-FILES = sorted((ROOT/'grammar/examples').glob('*.blade'))
+FILES = grammar_examples.FILES
 BOUNDS = '(bounds (stack 128) (heap 0) (steps 4096))'
 SPEC = '(spec (requires (<= n 64)) (ensures (== result n)))'
 PROOF = '(proof (show (<= n 64)) (by monotone n))'
@@ -24,17 +21,19 @@ def function(body='(return n)', slots='', bounds=BOUNDS):
     return module(f'(fn run (params (n u64)) u64 (uses) {bounds} {slots} (body {body}))')
 
 
+TOKEN = re.compile(r'[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|[^() \n\t\r"]+')
+
+
 def tokens(source):
     # Independent scanner; keep quotes and escaped characters, fuse form heads.
     ts = []
     i = 0
     while i < len(source):
-        m = re.match(r'[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|[^() \n\t\r"]+',
-                     source[i:])
+        m = TOKEN.match(source, i)
         if not m:
             return []
         s = m[0]
-        i += len(s)
+        i = m.end()
         if s[0] in ' \t\n\r':
             continue
         if s[0] == '(':
@@ -88,21 +87,12 @@ def negatives():
         yield function(bounds=bad)
     for stmt in ['(let x)', '(var x)', '(set x 1)', '(set! 3 n)', '(set! (old n) n)',
                  '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1 (return n))',
-                 '(cond)',
-                 '(cond (body))',
-                 '(cond (on true (body)))',
-                 '(cond (on (body)) (body))',
-                 '(cond (on true 0 (body)) (body))',
-                 '(cond (on true (body)) (body) (body))',
-                 '(on true (body))',
-                 '(match)',
-                 '(match n)',
-                 '(match (case A (body)))',
-                 '(match n (case (body)))',
-                 '(match n (case A x y (body)))',
-                 '(match n (case A x))',
-                 '(match n (case A (body)) (body))',
-                 '(case A (body))',
+                 '(cond)', '(cond (body))', '(cond (on true (body)))',
+                 '(cond (on (body)) (body))', '(cond (on true 0 (body)) (body))',
+                 '(cond (on true (body)) (body) (body))', '(on true (body))', '(match)',
+                 '(match n)', '(match (case A (body)))', '(match n (case (body)))',
+                 '(match n (case A x y (body)))', '(match n (case A x))',
+                 '(match n (case A (body)) (body))', '(case A (body))',
                  '(for i 0 (body))', '(for i 0 n (invariant) (body))', '(call)', '(call 1)',
                  '(proof (by ok))', '(put n i)', '(assert)', '(by)', '(meta ct true)']:
         yield function(stmt)
@@ -151,30 +141,26 @@ def positives():
     yield function('(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')
 
 
-def run_cli(blade, mode, *paths, data=None, expected=0):
-    encoded = data.encode() if data is not None else None
-    return blade.run(mode, *paths, data=encoded, expected=expected).decode()
-
-
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
     assert full.count <= 45 and core.count <= 45
-    predict.check_tables([forms((ROOT/'src'/f'{m}.blade').read_bytes())[0] for m in ('lex', 'parse')])
+    predict.check_tables(full)
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
-    bad = list(negatives())
-    assert len(bad)==len(set(bad)) and len(bad)>=50
-    good = list(positives())
-    for source in bad+good:
-        ok = source in good
-        for mode, grammar in [('fmt',full),('core',core)]:
-            assert grammar.accepts(tokens(source))==ok, (mode,source)
-            run_cli(exe, mode, data=source, expected=0 if ok else 3)
-    run_cli(exe,'fmt',data=function('(return '+'(not '*260+'true'+')'*261),expected=3)
-    assert run_cli(exe, 'fmt', data=function()) != function()
+    bad, good = list(negatives()), list(positives())
+    assert len(bad) == len(set(bad)) >= 154 and len(good) >= 43
+    assert set(bad).isdisjoint(good)
+    for ok, cases in [(False, bad), (True, good)]:
+        for source in cases:
+            stream = tokens(source)
+            for mode, grammar in [('fmt', full), ('core', core)]:
+                assert grammar.accepts(stream) == ok, (mode, source)
+                exe.text(mode, data=source, expected=0 if ok else 3)
+    exe.text('fmt', data=function('(return '+'(not '*260+'true'+')'*261), expected=3)
+    assert exe.text('fmt', data=function()) != function()
     marked = '(module X (pure) (export) (import) (meta k 0))'
-    assert run_cli(exe, 'fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta k 0))\n'
+    assert exe.text('fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta k 0))\n'
     exe.canonical(FILES, core=False)
     # Blank lines appear before declarations, function bodies, and after loops followed by statements.
     src = function(
@@ -182,77 +168,61 @@ def verify(exe, bench):
         '(for i 0 n (body (assert true))) (while false (body (assert true))) (return n)',
         SPEC+PROOF)
     src = src.replace('(import io)', '(import io) (axiom hw true) (meta note true)')
-    formatted = run_cli(exe, 'fmt', data=src.replace(' ', '\n\n\n'))
+    formatted = exe.text('fmt', data=src.replace(' ', '\n\n\n'))
     assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body', 'while', 'return']
     assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
     assert '          (assert true)\n          (for i 0 n\n' in formatted
     # Flat single-action guards stay on one line up to 88 columns including closes.
-    guard_src = function(
-        '(when true (body (call step n))) '
-        '(when true (body (set! n 1))) '
-        '(when true (body (put a 0 1))) '
-        '(when true (body (assert true))) '
-        '(when true (body (let k 1))) '
-        '(when true (body (return 1) (return 2))) '
+    actions = ['(call step n)', '(set! n 1)', '(put a 0 1)', '(assert true)']
+    guards = [f'(when true (body {action}))' for action in actions]
+    guard_src = function(' '.join(guards) +
+        ' (when true (body (let k 1))) (when true (body (return 1) (return 2))) '
         '(cond (on (== n 0) (body (return 0))) (body (return n))) '
         '(match x (case A (body (return 1))) (case B v (body (return v)))) '
         '(when (== n 0) (body (return n)))')
-    guard_fmt = run_cli(exe, 'fmt', data=guard_src)
-    assert guard_fmt == run_cli(exe, 'fmt', data=guard_fmt)
-    for flat in [
-        '      (when true (body (call step n)))',
-        '      (when true (body (set! n 1)))',
-        '      (when true (body (put a 0 1)))',
-        '      (when true (body (assert true)))',
-        '        (on (== n 0) (body (return 0)))',
-        '        (case A (body (return 1)))',
-        '        (case B v (body (return v))))',
-        '      (when (== n 0) (body (return n))))))',
-    ]:
+    guard_fmt = exe.text('fmt', data=guard_src)
+    assert guard_fmt == exe.text('fmt', data=guard_fmt)
+    for guard in guards:
+        assert '      ' + guard in guard_fmt, guard
+    for flat in ['        (on (== n 0) (body (return 0)))', '        (case A (body (return 1)))',
+                 '        (case B v (body (return v))))', '      (when (== n 0) (body (return n))))))']:
         assert flat in guard_fmt, flat
     assert '      (when true\n        (body\n          (let k 1)))' in guard_fmt
     assert '      (when true\n        (body\n          (return 1)\n          (return 2)))' in guard_fmt
     # Exact 88 vs 89 column boundary, including indent and trailing closes.
-    fit88 = run_cli(exe, 'fmt', data=function(f'(when x (body (return {"a" * 54})))'))
-    over89 = run_cli(exe, 'fmt', data=function(f'(when x (body (return {"a" * 55})))'))
+    fit88 = exe.text('fmt', data=function(f'(when x (body (return {"a" * 54})))'))
+    over89 = exe.text('fmt', data=function(f'(when x (body (return {"a" * 55})))'))
     line88 = f'      (when x (body (return {"a" * 54})))))' + ')'
     assert len(line88) == 88 and line88 in fit88
     assert f'      (when x\n        (body\n          (return {"a" * 55}))))))' in over89
     rng = Random(17)
-    total=0
+    total = 0
     for f in FILES:
-        src=f.read_text()
-        ts=tokens(src)
-        total += len(ts)+sum(t.startswith('(') for t in ts)
+        src = f.read_text()
+        ts = tokens(src)
+        total += len(ts) + sum(t.startswith('(') for t in ts)
         assert full.accepts(ts)
-        in_core = f.stem!='sha256'
-        assert core.accepts(ts)==in_core
-        run_cli(exe,'core',f,expected=0 if in_core else 4)
-        fmt=run_cli(exe,'fmt',f)
-        assert fmt==src==run_cli(exe,'fmt',data=fmt)
+        in_core = f.stem != 'sha256'
+        assert core.accepts(ts) == in_core
+        exe.text('core', f, expected=0 if in_core else 4)
+        fmt = exe.text('fmt', f)
+        assert fmt == src == exe.text('fmt', data=fmt)
         perturbed = ''.join(rng.choice([' ', '\r\n', '\t']) +
                             ('( '+t[1:] if t.startswith('(') else t) for t in ts)
-        assert run_cli(exe,'fmt',data=perturbed)==src
-        assert run_cli(exe,'audit',data=perturbed)==run_cli(exe,'audit',f)
-    audit=run_cli(exe,'audit',*FILES)
+        assert exe.text('fmt', data=perturbed) == src
+        assert exe.text('audit', data=perturbed) == exe.text('audit', f)
+    audit = exe.text('audit',*FILES)
     assert audit.count('(fn ')==audit.count('(spec')==6 and '(axiom put8 ' in audit
     assert not any(t in audit for t in ['(proof','(body','(invariant'])
-    assert run_cli(exe, 'audit', data=function(slots=SPEC)) == run_cli(exe, 'audit', data=function(slots=SPEC+PROOF))
-    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)} spec_audit_lines={len(audit.splitlines())}')
+    assert exe.text('audit', data=function(slots=SPEC)) == exe.text('audit', data=function(slots=SPEC+PROOF))
+    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)} '
+          f'spec_audit_lines={len(audit.splitlines())}')
     grammar_examples.run()
     if bench:
-        samples = []
-        for _ in range(11):
-            start = perf_counter()
-            exe.canonical(FILES, core=False)
-            samples.append(1000 * (perf_counter() - start))
-        print(f'total_tokens_5_progs={total} native_fmt_5_files_ms={median(samples):.3f}')
-
-
-def main():
-    with TemporaryDirectory() as temp:
-        verify(Blade(temp), '--bench' in sys.argv)
+        ns = median_ns(11, None, exe.canonical, FILES, core=False)
+        print(f'total_tokens_5_progs={total} native_fmt_5_files_ms={ns / 1e6:.3f}')
 
 
 if __name__ == '__main__':
-    main()
+    with workspace() as temp:
+        verify(Blade(temp), '--bench' in sys.argv)

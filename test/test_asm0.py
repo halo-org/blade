@@ -1,12 +1,10 @@
 """Build with native hex0, test native ELF output, compare two 200-op sources."""
 
 import re
-from statistics import median
 from struct import pack
-import subprocess
-from time import perf_counter_ns
 
-from test_hex0 import ROOT, workspace, build_hex0, run, write_exe
+from native_cli import ROOT, median_ns, elf, workspace
+from test_hex0 import annotations, build_hex0, io_errors, run, write_exe
 
 
 ASM = ROOT / 'seed/asm0.hex'
@@ -22,33 +20,22 @@ def key(name):
 
 
 def annotated(source):
-    image, labels, targets = bytearray(), {}, []
+    image, labels, entries = annotations(source.decode('ascii').splitlines())
     instructions = {}
     verbs = bytearray()
     width = 1
     indirect = {'call r8': '41ffd0', 'call r9': '41ffd1', 'call r11': '41ffd3',
                 'call r13': '41ffd5', 'call r10': '41ffd2'}
-    for line in source.decode('ascii').splitlines():
-        digits, _, comment = line.partition('#')
-        if not digits.strip():
-            continue
-        op = bytes.fromhex(digits)
-        offset, *words = comment.split()
-        assert int(offset, 16) == len(image), line
-        if words[0].endswith(':'):
-            name = words.pop(0)[:-1]
-            assert name not in labels
-            labels[name] = len(image)
-        image.extend(op)
+    for op, words, pc in entries:
         text = ' '.join(words)
         instructions[text] = op
         if text in indirect:
-            assert op.hex() == indirect[text], line
+            assert op.hex() == indirect[text], text
         elif words[0].startswith('j') or words[0] == 'call':
             rel = op[-1:] if len(op) == 2 else op[-4:]
-            targets.append((words[1], len(image), rel))
-        elif '[rip+' in comment:
-            targets.append((words[-1][5:-1], len(image), op[-4:]))
+            assert labels[words[1]] == pc + int.from_bytes(rel, 'little', signed=True), text
+        elif '[rip+' in text:
+            assert labels[words[-1][5:-1]] == pc + int.from_bytes(op[-4:], 'little', signed=True), text
         elif words[0].startswith('"'):
             name = words[0].strip('"')
             assert name.isalpha() and name.islower() and 1 <= len(name) <= 7
@@ -59,8 +46,6 @@ def annotated(source):
             assert 1 <= width <= 5 and value & 255 > 1
             assert op == value.to_bytes(width, 'little') + bytes([int(words[1], 0)])
             verbs.extend(op)
-    for name, pc, rel in targets:
-        assert labels[name] == pc + int.from_bytes(rel, 'little', signed=True), name
     # Check every indirect branch above and the five entry points it uses.
     assert indirect.keys() <= instructions.keys()
     target = pack('<I', 0x400000 + labels['token'])
@@ -77,7 +62,7 @@ def annotated(source):
     assert lookup == bytes.fromhex('410fb75449') + pack('b', delta)
     assert image[labels['registers']:labels['verbs']] == b''.join(pack('<H', key(r)) for r in REGS)
     assert image[labels['verbs']:] == verbs + bytes([1])
-    return bytes(image)
+    return image
 
 
 def build(directory):
@@ -92,14 +77,6 @@ def build(directory):
     assert len(names) == len(set(names)) == 42
     print(f'ops_supported_count={len(set(names) - {"db", "dd", "dq"})}')
     return write_exe(directory / 'asm0', image)
-
-
-def elf(code):
-    size = 120 + len(code)
-    header = pack('<16sHHIQQQI6H', bytes.fromhex('7f454c46020101'), 2, 62, 1,
-                  0x400078, 64, 0, 0, 64, 56, 1, 0, 0, 0)
-    load = pack('<II6Q', 1, 5, 0, 0x400000, 0x400000, size, size, 4096)
-    return header + load + code
 
 
 def encodings(asm):
@@ -144,7 +121,7 @@ def encodings(asm):
     for text, digits in examples.items():
         assert run(asm, text.encode()) == elf(bytes.fromhex(digits)), text
     for op, condition in zip('jo jb jae je jne jbe ja js jns jl jge jle jg'.split(),
-                             [0, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15]):
+                             [0, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15], strict=True):
         assert run(asm, f'{op} .L :.L ret'.encode()) == elf(bytes([15, 128 + condition, 0, 0, 0, 0, 195]))
 
 
@@ -154,9 +131,8 @@ def boundaries(asm):
     assert key('avh9') == key('ret') + 65536
     assert key('avea') == key('rax') + 65536
     for source in [b'jx 1', b'avh9', b'push avea', b'push rAx', b'push raX', b'push R15',
-                   b'rEt', b'reT', b'ret_', b'ret.', b'sysCall', b'syscall0']:
-        assert run(asm, source, 1) == b'', source
-    for source in [b'', b'#', b'mov rax', b'mov r16,rax', b'push ra', b'push rax0',
+                   b'rEt', b'reT', b'ret_', b'ret.', b'sysCall', b'syscall0',
+                   b'', b'#', b'mov rax', b'mov r16,rax', b'push ra', b'push rax0',
                    b'push r8z', b'push R8', b'push r08', b'Mov rax,1', b'ret0', b'syscalL',
                    b'db -1', b'dd -1', b'test rax,2147483648', b'test rax,-2147483649', b'test rbx',
                    b'inc r16', b'dec', b'neg 1', b'not [rsp]', b'jo missing', b'js', b'jns',
@@ -175,9 +151,7 @@ def boundaries(asm):
     names = b''.join(f':l{i} '.encode() for i in range(65536)) + b'ret'
     assert run(asm, names) == elf(b'\xc3')
     assert run(asm, names + b' :many', 1) == b''
-    with open('/dev/null', 'wb') as bad_input, open('/dev/full', 'wb') as bad_output:
-        assert subprocess.run([asm], stdin=bad_input, timeout=5).returncode == 1
-        assert subprocess.run([asm], input=b'ret', stdout=bad_output, timeout=5).returncode == 1
+    io_errors(asm, b'ret')
 
 
 def signed_arithmetic(asm):
@@ -224,19 +198,12 @@ def benchmark(asm, body):
     pattern = re.compile(r'(?<=[ :])(' + '|'.join(names) + r')(?=\s)')
     source = ''.join(pattern.sub(lambda m: m[0] + str(i), text) for i in range(256)).encode()
     expected = elf(body * 256)
-    times = []
-    for _ in range(31):
-        start = perf_counter_ns()
-        output = run(asm, source)
-        times.append(perf_counter_ns() - start)
-        assert output == expected
-    rate = len(source) * 1e9 / 1024 / median(times)
+    ns = median_ns(31, expected, run, asm, source)
+    rate = len(source) * 1e9 / 1024 / ns
     print(f'assemble_throughput_kb_s={rate:.3f} (KiB/s, {len(source)} bytes, median of 31)')
 
 
 if __name__ == '__main__':
-    if not __debug__:
-        raise RuntimeError('Run without -O to enable assertions')
     with workspace() as tmp:
         assembler = build(tmp)
         encodings(assembler)

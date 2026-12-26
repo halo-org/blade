@@ -2,13 +2,11 @@
 
 import argparse
 from hashlib import sha256
-import os
 import shutil
 from statistics import median
-import subprocess
 from time import perf_counter_ns
 
-from test_hex0 import ROOT, workspace
+from native_cli import ROOT, checked, read_exe, workspace
 
 SOURCES = sorted((ROOT / 'src').glob('*.blade'))
 BOUNDS = '(bounds (stack 64) (heap 0) (steps 64))'
@@ -16,22 +14,14 @@ BOUNDS = '(bounds (stack 64) (heap 0) (steps 64))'
 
 def run(*args, expected=0, env=None):
     start = perf_counter_ns()
-    p = subprocess.run(args, cwd=ROOT, capture_output=True, timeout=60, env=env)
-    elapsed = (perf_counter_ns() - start) / 1e6
-    assert p.returncode == expected, (args, p.returncode, p.stdout, p.stderr)
-    return elapsed
+    p = checked(*args, cwd=ROOT, status=expected, error=None, timeout=60, env=env)
+    assert not p.stdout, (args, p.stdout[:256])
+    return (perf_counter_ns() - start) / 1e6
 
 
 def reject_output(status, out, *args):
     run(*args, '-o', out, expected=status)
-    assert not out.exists()
-
-
-def elf(path):
-    data = path.read_bytes()
-    assert data[:7] == b'\x7fELF\x02\x01\x01' and os.access(path, os.X_OK), path
-    assert data[16:20] == b'\x02\0\x3e\0' and len(data) >= 120
-    return data
+    assert not out.exists() and not out.is_symlink()
 
 
 def demo(expr):
@@ -50,9 +40,9 @@ def verified_cases(tmp, compiler, mode):
         proof = out.with_suffix('.btv')
         run(compiler, mode, source, out, proof, expected=status)
         if status:
-            assert not out.exists() and not proof.exists()
+            assert all(not p.exists() and not p.is_symlink() for p in (out, proof))
         else:
-            image = elf(out)
+            image = read_exe(out)
             cert = proof.read_bytes()
             assert cert[:4] == b'BTV1' and cert[16:16 + len(image)] == image
             run(out, expected=result)
@@ -61,9 +51,7 @@ def verified_cases(tmp, compiler, mode):
 def module_cases(tmp, compiler, mode):
     # An unrelated program: exercise imports, aggregate arguments/results, slices,
     # indexing, syscall arguments, and changed input in both modes.
-    lib = tmp / 'pair.blade'
-    app = tmp / 'app.blade'
-    out = tmp / 'native'
+    lib, app, out = tmp / 'pair.blade', tmp / 'app.blade', tmp / 'native'
     cmd = [compiler, '--mode=' + mode]
     app.write_text(f'''(module App (export main) (import PairLib)
       (fn main (params) u64 (uses linux) {BOUNDS}
@@ -76,7 +64,7 @@ def module_cases(tmp, compiler, mode):
           (fn make (params (x u64)) Pair (uses) {BOUNDS}
             (body (return (Pair x {n})))))''')
         run(*cmd, app, lib, '-o', out)
-        image = elf(out)
+        image = read_exe(out)
         assert image != previous
         previous = image
         run(out, expected=12 + n)
@@ -87,13 +75,15 @@ def module_cases(tmp, compiler, mode):
     lib.write_text(lib.read_text().replace('(left u64 0)', '(inv (> self.left 0)) (left u64 0)')
                    .replace('(uses) ', '').replace('(heap 0) ', ''))
     run(*cmd, app, lib, '-o', out)
-    assert elf(out) == previous
+    assert read_exe(out) == previous
     out.unlink()
     reject_output(4, out, *cmd, app)  # unresolved import
     reject_output(3, out, *cmd, app, lib, app)  # duplicate module
+    original = app.read_bytes()
     run(*cmd, app, lib, '-o', app, expected=1)
+    assert app.read_bytes() == original
     run(*cmd, lib, app, '--out', out, expected=1)
-    assert not out.exists()
+    assert not out.exists() and not out.is_symlink()
     other = tmp / 'other.blade'
     other.write_text(lib.read_text().replace('PairLib', 'Other'))
     app.write_text(app.read_text().replace('import PairLib', 'import PairLib Other'))
@@ -162,50 +152,48 @@ def operand_cases(tmp, compiler):
     for mode in ('dev', 'release'):
         out = tmp / f'operands-{mode}'
         run(compiler, '--mode=' + mode, source, '-o', out)
-        sizes.append(len(elf(out)))
+        sizes.append(len(read_exe(out)))
         run(out)
     assert sizes[1] < sizes[0]
     for expr in ('(/ 8 (- (argc) 1))', '(>> 1 (+ 63 (argc)))'):
         source.write_text(demo(expr))
+        out.unlink()
         run(compiler, '--mode=release', source, '-o', out)
         run(out, expected=255)
 
 
 def check_replay(tmp, compiler):
+    def reject_mutant(original, changed, status, *program):
+        mutated, altered = tmp / original.name, tmp / 'altered'
+        mutated.write_text(changed)
+        sources = [mutated if p == original else p for p in SOURCES]
+        altered.unlink(missing_ok=True)
+        run(compiler, '--mode=dev', *sources, '-o', altered)
+        assert read_exe(altered) != read_exe(compiler)
+        for mode in ('dev', 'release'):
+            reject_output(status, tmp / 'forbidden', altered, '--mode=' + mode, *program)
+
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'src/kernel.blade'
     text = kernel.read_text()
     marker = text.index('(body', text.index('(fn verify')) + len('(body')
-    mutated = tmp / kernel.name
-    mutated.write_text(text[:marker] + ' (return false)' + text[marker:])
-    sources = [mutated if p == kernel else p for p in SOURCES]
-    reject = tmp / 'reject'
-    run(compiler, '--mode=dev', *sources, '-o', reject)
-    assert elf(reject) != elf(compiler)
-    out = tmp / 'forbidden'
-    for mode in ('dev', 'release'):
-        reject_output(6, out, reject, '--mode=' + mode, *SOURCES)
+    reject_mutant(kernel, text[:marker] + ' (return false)' + text[marker:], 6, *SOURCES)
 
     # A changed call target, guard, or return sequence must invalidate
     # the projection before accepting the checked fall-through assumption.
     direct = ROOT / 'src/direct.blade'
     text = direct.read_text()
-    mutated = tmp / direct.name
-    sources = [mutated if p == direct else p for p in SOURCES]
-    altered = tmp / 'altered'
     source = tmp / 'indexed.blade'
     source.write_text(demo('(at "abc" 1)'))
     for old, new in [('0xd139485a9148', '0xc139485a9148'),
                      ('(branch o 0xe8) 153', '(branch o 0xe8) 154'),
                      ('(call le o 0xc357 2)', '(call le o 0xc356 2)')]:
         assert text.count(old) == 1
-        mutated.write_text(text.replace(old, new))
-        run(compiler, '--mode=dev', *sources, '-o', altered)
-        for mode in ('dev', 'release'):
-            reject_output(8, out, altered, '--mode=' + mode, source)
+        reject_mutant(direct, text.replace(old, new), 8, source)
 
 
 def test_bootstrap(samples=1):
+    assert samples > 0
     with workspace() as tmp:
         # Isolate the actual build from host compilers, assemblers, linkers,
         # hash utilities, and scripting languages other than the shell driver.
@@ -221,23 +209,22 @@ def test_bootstrap(samples=1):
             root = tmp / f'fresh {i}'
             cold.append(run(ROOT / 'bootstrap.sh', root, env=env))
             for name in ('hex0', 'asm0', 'lisp0'):
-                elf(root / name)
-            images = {name: elf(root / name) for name in
+                read_exe(root / name)
+            images = {name: read_exe(root / name) for name in
                       ('blade0', 'blade1', 'blade2', 'blade_rel', 'blade_rel2')}
             assert images['blade1'] == images['blade2']
             assert images['blade_rel'] == images['blade_rel2']
             assert len(set(images.values())) == 3
-            if baseline is not None:
-                assert images == baseline
+            assert baseline is None or images == baseline
             baseline = images
             for mode, name in [('dev', 'blade1'), ('release', 'blade_rel')]:
                 out = root / mode
                 timings[mode].append(run(root / name, '--mode=' + mode, *SOURCES,
                                          '-o', out, env=env))
-                assert elf(out) == images[name]
+                assert read_exe(out) == images[name]
         run(root / 'blade_rel2', '--mode=dev', *SOURCES, '-o', tmp / 'roundtrip')
-        assert elf(tmp / 'roundtrip') == images['blade1']
-        for name in ('blade0', 'blade1', 'blade2', 'blade_rel', 'blade_rel2'):
+        assert read_exe(tmp / 'roundtrip') == images['blade1']
+        for name in images:
             for mode in ('dev', 'release'):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)

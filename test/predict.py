@@ -1,8 +1,8 @@
 """Check LL(1) conflicts and the self-hosted parser tables against the EBNF."""
-from pathlib import Path
 import re
 
-ROOT = Path(__file__).resolve().parents[1]
+from native_cli import ROOT, forms
+
 SIMPLE = {')': 'close', 'true': 'true', 'false': 'false'}
 OPERATORS = dict(zip('+ - * / % == != < <= > >= & | ^ << >>'.split(),
                      'add sub mul div rem eq ne lt le gt ge band bor xor shl shr'.split(), strict=True))
@@ -30,7 +30,7 @@ def read(path):
             token, quantifier = m.groups()
             rhs = rhs[m.end():]
             if token == '|':
-                assert choices[-1]
+                assert choices[-1] and not quantifier
                 choices.append([])
                 continue
             if quantifier:
@@ -41,6 +41,7 @@ def read(path):
                 rules[more] = [[token, more] if quantifier == '*' else [token], []]
                 token = more
             choices[-1].append(token)
+        assert choices[-1], lhs
         rules[lhs] = choices
     terms = {x for choices in rules.values() for rhs in choices for x in rhs if x not in rules}
     assert all(x.startswith('"') or x in lexical for x in terms)
@@ -48,8 +49,7 @@ def read(path):
 
 
 def predict(rules, terms):
-    first = {t: {t} for t in terms}
-    first.update({r: set() for r in rules})
+    first = {t: {t} for t in terms} | {r: set() for r in rules}
     follow = {r: set() for r in rules}
     follow['module'].add(EOF)
     nullable = set()
@@ -62,8 +62,12 @@ def predict(rules, terms):
                 return out
         return out | default
 
-    while True:
-        before = sum(map(len, first.values())) + sum(map(len, follow.values())) + len(nullable)
+    def size():
+        return len(nullable) + sum(map(len, first.values())) + sum(map(len, follow.values()))
+
+    before = -1
+    while before != size():
+        before = size()
         for r, choices in rules.items():
             for rhs in choices:
                 first[r] |= starts(rhs, set())
@@ -72,8 +76,6 @@ def predict(rules, terms):
                 for i, x in enumerate(rhs):
                     if x in rules:
                         follow[x] |= starts(rhs[i+1:], follow[r])
-        if before == sum(map(len, first.values())) + sum(map(len, follow.values())) + len(nullable):
-            break
     table = {}
     for r, choices in rules.items():
         assert first[r] and follow[r], r
@@ -89,7 +91,8 @@ class Grammar:
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
-        extra = ['"(inv"', '"(cond"', '"(on"', '"(match"', '"(case"', '"(generic"', '"(needs"', '"(instance"', '"(pure"', '"(effect"', '"(op"', '"(handle"', '"(with"', '"(state"', '"(escape"']
+        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape'
+        extra = [f'"({name}"' for name in heads.split()]
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
@@ -99,9 +102,7 @@ class Grammar:
             if rhs is None:
                 return None
             pending = rhs + pending[1:]
-        if pending and pending[0] == token:
-            return pending[1:]
-        return None
+        return pending[1:] if pending and pending[0] == token else None
 
     def accepts(self, tokens):
         pending = ('module',)
@@ -122,12 +123,14 @@ class Grammar:
         # to one action per token: (resume state, child state). Returning
         # from ')' restores the saved sibling continuation without backtracking.
         states = [(), ('module',)]
+        ids = {seq: i for i, seq in enumerate(states)}
         rows = []
 
         def index(seq):
-            if seq not in states:
+            if seq not in ids:
+                ids[seq] = len(states)
                 states.append(seq)
-            return states.index(seq)
+            return ids[seq]
 
         for state in states:
             row = []
@@ -155,21 +158,28 @@ class Grammar:
         return rows
 
 
-def tag(t):
-    if not t.startswith('"'):
-        return t.upper()
-    name = t[1:-1]
-    if name in SIMPLE:
-        return SIMPLE[name].upper()
-    assert name.startswith('(')
-    return OPERATORS.get(name[1:],name[1:]).upper().replace('!', '').replace('-', '_')
+def tag(token):
+    if not token.startswith('"'):
+        return token.title()
+    if token[1:-1] in SIMPLE:
+        return SIMPLE[token[1:-1]].title()
+    assert token.startswith('"('), token
+    name = token[2:-1]
+    return OPERATORS.get(name, name).replace('!', '').replace('-', '_').title()
 
 
-def check_tables(programs):
-    grammar=Grammar('blade.ebnf')
-    constants={d[1]:d[3][1:-1] for module in programs for d in module[4:] if d[0]=='const' and d[3].startswith('"')}
+def check_tables(grammar):
+    lex, = forms((ROOT / 'src/lex.blade').read_bytes())
+    parser, = forms((ROOT / 'src/parse.blade').read_bytes())
+    assert lex[1] == 'Lex' and parser[1] == 'Parse'
+    constants = {}
+    for decl in (*lex[4:], *parser[4:]):
+        if decl[0] == 'const':
+            name, value = decl[1], decl[3]
+            assert name not in constants, name
+            constants[name] = value[1:-1] if value.startswith('"') else value
     # Keyword rows 65 and up skip close, literals and general identifiers.
-    heads = [x[2:-1] for x in grammar.terms[:65]] + [x[2:-1] for x in grammar.terms[72:]]
+    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:]]
     assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 10 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
     slots = ['~']*256
@@ -179,25 +189,23 @@ def check_tables(programs):
         assert slots[h] == '~'
         slots[h] = chr(40+i)
     assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
-    lex, = [m for m in programs if m[1] == 'Lex']
-    for decl in lex[4:]:
-        if decl[0]=='const' and decl[1].startswith('Tok'):
-            assert decl[1]=='Tok'+tag(grammar.terms[int(decl[3])]).title()
+    assert int(constants['BadToken']) == len(grammar.terms)
+    for name, value in constants.items():
+        if name.startswith('Tok'):
+            assert name == 'Tok' + tag(grammar.terms[int(value)])
     # Sparse triples: column equivalence class, child, resume state.
-    rows=grammar.machine()
-    parser, = [m for m in programs if m[1] == 'Parse']
+    rows = grammar.machine()
     prediction, = [d for d in parser[4:] if d[:2] == ('meta', 'prediction')]
     assert prediction[2:] == ('"blade.ebnf"', str(len(rows)), str(len(grammar.terms)))
-    columns=list(zip(*rows))
-    unique=list(dict.fromkeys(columns))
-    labels=bytes(unique.index(col) for col in columns)
-    edges=bytearray()
-    offsets=bytearray(2)
-    for row in zip(*unique):
-        for i,action in enumerate(row):
+    columns = list(zip(*rows, strict=True))
+    unique = {col: i for i, col in enumerate(dict.fromkeys(columns))}
+    labels = bytes(unique[col] for col in columns)
+    edges, offsets = bytearray(), bytearray(2)
+    for row in zip(*unique, strict=True):
+        for i, action in enumerate(row):
             if action:
-                edges.extend((i,action>>8,action&255))
-        offsets.extend((len(edges)//3).to_bytes(2,'big'))
-    for key,data in [('Column',labels),('Row',offsets),('Edges',edges)]:
-        assert data.hex()==constants[key],key
+                edges.extend((i, action >> 8, action & 255))
+        offsets.extend((len(edges) // 3).to_bytes(2, 'big'))
+    for key, data in [('Column', labels), ('Row', offsets), ('Edges', edges)]:
+        assert data.hex() == constants[key], key
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)

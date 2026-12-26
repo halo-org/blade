@@ -1,26 +1,16 @@
 """Build the buffered seed, run native checks, and time dense hex input."""
 
-from contextlib import contextmanager
 from pathlib import Path
 import resource
 import signal
 from statistics import median
-import struct
-import subprocess
 import sys
-import tempfile
 from time import perf_counter_ns
 
+from native_cli import ROOT, checked, elf, read_exe, workspace
 
-ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "seed/hex0.hex"
 BLOCK = 16384
-
-
-@contextmanager
-def workspace():
-    with tempfile.TemporaryDirectory() as tmp:
-        yield Path(tmp)
 
 
 def bootstrap(source=SOURCE):
@@ -29,10 +19,7 @@ def bootstrap(source=SOURCE):
 
 
 def run(exe, data, status=0, error=b""):
-    p = subprocess.run([exe], input=data, capture_output=True, timeout=5)
-    if (p.returncode, p.stderr) != (status, error):
-        raise AssertionError((exe, data[:80], p.returncode, p.stderr))
-    return p.stdout
+    return checked(exe, data=data, status=status, error=error, timeout=5).stdout
 
 
 def write_exe(path, image):
@@ -41,49 +28,45 @@ def write_exe(path, image):
     return path
 
 
-def check_headers(image):
-    # Keep code outside the standard headers even when minimizing the seed.
-    base = 0x400000
-    header = struct.unpack_from("<16sHHIQQQIHHHHHH", image)
-    ident = b"ELF" + bytes(9)
-    if header != (ident, 2, 62, 1, base + 120, 64, 0, 0, 64, 56, 1, 0, 0, 0):
-        raise AssertionError(header)
-    segment = struct.unpack_from("<IIQQQQQQ", image, 64)
-    if segment != (1, 5, 0, base, base, len(image), len(image), 4096):
-        raise AssertionError(segment)
+def annotations(lines):
+    """Decode offsets and labels, retaining the end PC for relative targets."""
+    image, labels, entries = bytearray(), {}, []
+    for line in lines:
+        digits, _, note = line.partition('#')
+        if not digits.strip():
+            continue
+        offset, *words = note.split()
+        assert int(offset, 16) == len(image), line
+        if words[0].endswith(':'):
+            name = words.pop(0)[:-1]
+            assert name not in labels, line
+            labels[name] = len(image)
+        op = bytes.fromhex(digits)
+        image.extend(op)
+        entries.append((op, words, len(image)))
+    return bytes(image), labels, entries
 
 
 def check_annotations(image):
-    offset = 0
-    labels = {}
-    branches = []
-    lines = SOURCE.read_text("ascii").splitlines()
-    for line in lines:
-        digits, _, note = line.partition("#")
-        if not digits.strip():
-            continue
-        code = bytes.fromhex(digits)
-        where, *words = note.split()
-        if int(where, 16) != offset:
-            raise AssertionError(line)
-        if words[0].endswith(":"):
-            labels[words.pop(0)[:-1]] = offset
-        offset += len(code)
-        if len(code) == 2 and (0x70 <= code[0] <= 0x7f or code[0] == 0xeb):
-            branches.append((offset + int.from_bytes(code[1:], "little", signed=True), words[1]))
-    for target, name in branches:
-        if labels[name] != target:
-            raise AssertionError((name, target, labels[name]))
-    if offset != len(image) or len(image) > 380:
-        raise AssertionError((offset, len(image)))
+    lines = SOURCE.read_text('ascii').splitlines()
+    decoded, labels, entries = annotations(lines)
+    assert decoded == image and len(image) <= 380
+    for op, words, pc in entries:
+        if len(op) == 2 and (0x70 <= op[0] <= 0x7f or op[0] == 0xeb):
+            assert labels[words[1]] == pc + int.from_bytes(op[1:], 'little', signed=True), words
     print(f"binary_bytes={len(image)}")
     print(f"hex_source_lines={len(lines)}")
 
 
+def io_errors(exe, data):
+    with open('/dev/null', 'wb') as sink, open('/dev/full', 'wb') as full:
+        checked(exe, stdin=sink, status=1, timeout=5)
+        checked(exe, data=data, stdout=full, status=1, timeout=5)
+
+
 def check(exe, data, expected, status=0):
     output = run(exe, data, status)
-    if output != expected:
-        raise AssertionError((data[:40], expected[:40], output[:40]))
+    assert output == expected, (data[:40], expected[:40], output[:40])
 
 
 def build_hex0(directory):
@@ -107,10 +90,9 @@ def verify(exe):
         ch = bytes([value])
         if ch in b"0123456789abcdefABCDEF":
             check(exe, ch + ch, bytes([17 * int(ch, 16)]))
-        elif ch in b"#;":
-            check(exe, b"f" + ch + b"deadz\n0", b"\xf0")
-        elif ch in b" \t\r\n\v\f":
-            check(exe, b"f" + ch + b"0", b"\xf0")
+        elif ch in b"#; \t\r\n\v\f":
+            tail = b"deadz\n0" if ch in b"#;" else b"0"
+            check(exe, b"f" + ch + tail, b"\xf0")
         else:
             check(exe, b"12" + ch + b"34", b"\x12", 1)
             check(exe, b"12a" + ch + b"4", b"\x12", 1)
@@ -122,15 +104,10 @@ def verify(exe):
         path = exe.with_suffix(".boundary")
         path.write_bytes(data)
         with path.open("rb") as inp:
-            if subprocess.check_output([exe], stdin=inp, timeout=5) != b"\xda\xbc\x01":
-                raise AssertionError(pad)
+            assert checked(exe, stdin=inp, timeout=5).stdout == b"\xda\xbc\x01", pad
     check(exe, b"A0" * BLOCK + b"Z", b"\xa0" * BLOCK, 1)
     check(exe, b"ff" * BLOCK + b"#" * BLOCK, b"\xff" * BLOCK)
-    with open("/dev/null", "wb") as sink, open("/dev/full", "wb") as full:
-        if subprocess.run([exe], stdin=sink, timeout=5).returncode != 1:
-            raise AssertionError("ignored read error")
-        if subprocess.run([exe], input=b"ff", stdout=full, timeout=5).returncode != 1:
-            raise AssertionError("ignored write error")
+    io_errors(exe, b'ff')
 
     # The kernel clips the first write, then returns EFBIG on the retry.
     def clip_write():
@@ -140,11 +117,8 @@ def verify(exe):
     path = exe.with_suffix(".partial")
     data = bytes(range(256))
     with path.open("wb") as out:
-        p = subprocess.run(
-            [exe], input=data.hex().encode(), stdout=out, preexec_fn=clip_write, timeout=5
-        )
-    if p.returncode != 1 or path.read_bytes() != data[:129]:
-        raise AssertionError("lost prefix or failed to retry short write")
+        checked(exe, data=data.hex().encode(), stdout=out, preexec_fn=clip_write, timeout=5, status=1)
+    assert path.read_bytes() == data[:129], 'lost prefix or failed to retry short write'
 
 
 def benchmark(exe, baseline=None):
@@ -156,7 +130,7 @@ def benchmark(exe, baseline=None):
     runs = {exe: []}
     if baseline:
         image = bootstrap(baseline)
-        check_headers(image)
+        assert image == elf(image[120:])
         previous = write_exe(exe.with_name("baseline"), image)
         check(previous, baseline.read_bytes(), image)
         runs[previous] = []
@@ -165,10 +139,9 @@ def benchmark(exe, baseline=None):
         for program in (runs if trial % 2 == 0 else reversed(runs)):
             with source.open("rb") as inp, output.open("wb") as out:
                 start = perf_counter_ns()
-                subprocess.run([program], stdin=inp, stdout=out, check=True)
+                checked(program, stdin=inp, stdout=out, timeout=5)
                 runs[program].append(perf_counter_ns() - start)
-            if output.read_bytes() != expected:
-                raise AssertionError("bad conversion of 256 KiB dense hex")
+            assert output.read_bytes() == expected, 'bad conversion of 256 KiB dense hex'
     for program, times in runs.items():
         rate = source.stat().st_size / 1024 * 1e9 / median(times)
         prefix = "" if program == exe else "baseline_"
@@ -183,7 +156,6 @@ if __name__ == "__main__":
     else:
         with workspace() as tmp:
             exe = write_exe(tmp / "hex0", bootstrap())
-            check_headers(exe.read_bytes())
-            check_annotations(exe.read_bytes())
+            check_annotations(read_exe(exe))
             verify(exe)
             benchmark(exe, Path(sys.argv[2]) if sys.argv[1:] else None)

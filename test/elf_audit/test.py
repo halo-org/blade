@@ -1,30 +1,38 @@
 """Native stack witnesses and an independent ELF and manifest reader."""
-import hashlib
+from hashlib import sha256
 from pathlib import Path
 import struct
-import subprocess
 import sys
-import tempfile
 
-AUDIT = Path(sys.argv[1]).resolve()
-BUILD = Path(sys.argv[2]).resolve()
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_cli import ROOT, checked, header, workspace
+from test_hex0 import bootstrap, write_exe
+
 POLICY = ('--secrets=rdi', '--memory=0x600000:8')
 
 
 def audit(path, *args, error=None):
-    proc = subprocess.run([AUDIT, path, *args], capture_output=True, text=True, timeout=8)
-    assert not proc.stderr, proc.stderr
+    status = int(error is not None)
+    lines = checked(AUDIT, path, *args, status=status).stdout.decode().splitlines()
     if error is None:
-        assert proc.returncode == 0 and proc.stdout.startswith('accepted '), (path, args, proc)
+        assert lines[0].startswith('accepted '), (path, args, lines)
     else:
-        assert proc.returncode == 1, (path, args, proc)
-        assert 'rejected ' + error in proc.stdout, (error, proc.stdout)
-    return proc.stdout.splitlines()
+        line, = lines
+        *_, tag, reason = line.split()
+        assert tag == 'rejected' and (not error or reason == error), (path, args, error, line)
+    return lines
 
 
-def fields(line):
-    return dict(token.split('=', 1) for token in line.split()[1:])
+def fields(line, kind):
+    assert line.startswith(kind + ' '), line
+    _, *values = line.split()
+    result = dict(token.split('=', 1) for token in values)
+    assert len(result) == len(values), line
+    return result
+
+
+def peak(path, *args):
+    return int(checked(BUILD / 'peak', path, *args).stdout)
 
 
 def executable(data):
@@ -33,15 +41,16 @@ def executable(data):
     for j in range(count):
         typ, flags, off, va, _, size = struct.unpack_from('<II4Q', data, ph+56*j)
         if typ == 1 and flags & 1:
-            yield off, va, size, hashlib.sha256(data[off:off+size]).digest()
+            yield off, va, size, sha256(data[off:off+size]).digest()
 
 
 def check_report(data, lines, peak, manifest=None, secrets=0, regions=()):
-    report = fields(lines[0])
+    rows = iter(lines)
+    report = fields(next(rows), 'accepted')
     segments = list(executable(data))
     assert int(report['stack_bytes']) == peak
     assert int(report['rx_segments']) == len(segments)
-    file_digest = hashlib.sha256(data).digest()
+    file_digest = sha256(data).digest()
     assert report['file_sha256'] == file_digest.hex()
     entry, = struct.unpack_from('<Q', data, 24)
     expected = bytearray(struct.pack('<8sQQ32sHHII', b'BLAUDIT1', len(data), entry,
@@ -49,26 +58,21 @@ def check_report(data, lines, peak, manifest=None, secrets=0, regions=()):
     for lo, hi in regions:
         expected.extend(struct.pack('<QQ', lo, hi))
     totals = [0, 0, 0]
-    row = 1
     for off, va, size, digest in segments:
-        assert lines[row].startswith('rx ')
-        info = fields(lines[row])
+        info = fields(next(rows), 'rx')
         assert (int(info['offset']), int(info['va']), int(info['size'])) == (off, va, size)
         assert info['sha256'] == digest.hex()
         expected.extend(struct.pack('<QQQ32s', off, va, size, digest))
-        row += 1
         at, last = off, -1
         while at < off+size:
-            assert lines[row].startswith('range ')
-            run = fields(lines[row])
+            run = fields(next(rows), 'range')
             end = int(run['end'])
             tag = ('axiom-data', 'verified', 'axiom-seed').index(run['kind'])
             assert tag != last and int(run['begin']) == at and at < end <= off+size
             expected.extend(struct.pack('<BI', tag, end-at))
             totals[tag] += end-at
-            row += 1
             last, at = tag, end
-    assert row == len(lines)
+    assert next(rows, None) is None
     assert totals[1] == int(report['verified_bytes'])
     assert totals[0]+totals[2] == int(report['axiom_bytes'])
     if manifest is not None:
@@ -86,29 +90,28 @@ def fixtures():
     bad = dict(DYNAMIC='dynamic-stack', CYCLE='recursion', MUTUAL='recursion',
                INVALID_POP='unbalanced', UNBALANCED_PATH='unbalanced', RETURN_WRITE='store',
                LOOP='back-edge', UNMODELED='unsupported', INEXACT_PATH='inexact')
-    for name, reason in bad.items():
-        audit(BUILD/(name+'.elf'), *POLICY, error=reason)
     caught = 0
-    for name, reason in leaks.items():
-        audit(BUILD/(name+'.elf'), *POLICY, error='secret-'+reason)
-        caught += 1
+    for name, reason in (*bad.items(), *leaks.items()):
+        audit(BUILD / f'{name}.elf', *POLICY, error='secret-'+reason if name in leaks else reason)
+        caught += name in leaks
     audit(BUILD/'PATHS.elf', '--secrets=rdi,rsi', error='secret-branch')
     caught += 1
     exact = 0
     for name in (*safe, *leaks):
+        path = BUILD / f'{name}.elf'
         if name.startswith('INDIRECT_'):
-            audit(BUILD/(name+'.elf'), error='unknown-target')
+            audit(path, error='unknown-target')
             continue
-        path = BUILD/(name+'.elf')
         expected = safe.get(name, 24 if name == 'SPILL' else 16 if name == 'CROSS_CALL' else 8)
-        actual = int(subprocess.check_output([BUILD/'peak', path], timeout=8))
+        actual = peak(path)
         assert actual == expected, (name, actual, expected)
-        assert subprocess.run([path], timeout=2).returncode == (actual & 255)
+        checked(path, status=actual & 255, timeout=2)
         policy = POLICY if name in safe else ()
         check_report(path.read_bytes(), audit(path, *policy), actual)
         exact += 1
     print('leaks_caught=%d structural_rejections=%d fixture_peaks=%d leaks_caught_pct=%.2f' %
           (caught, len(bad), exact, 100*caught/(len(leaks)+1)))
+    assert exact == len(safe) + len(leaks) - 2
     return exact, len(safe) + len(leaks) - 2
 
 
@@ -121,24 +124,17 @@ def flipped(data, index):
 def seeds(tmp):
     rejected = 0
 
-    def read(name):
-        lines = (ROOT/'seed'/(name+'.hex')).read_text().splitlines()
-        return bytes.fromhex(' '.join(line.split('#')[0] for line in lines))
-    decoder = tmp/'bootstrap'
-    decoder.write_bytes(read('hex0'))
-    decoder.chmod(0o700)
+    decoder = write_exe(tmp / 'bootstrap', bootstrap())
     for name in ('hex0', 'asm0'):
-        source = ROOT/'seed'/(name+'.hex')
-        data = subprocess.check_output([decoder], input=source.read_bytes(), timeout=8)
-        assert data == read(name)
-        path = tmp/name
-        path.write_bytes(data)
-        path.chmod(0o700)
-        decoder = tmp/'hex0'
-        peak = int(subprocess.check_output([BUILD/'peak', path, 'seed'], timeout=8))
+        source = ROOT / 'seed' / (name + '.hex')
+        data = checked(decoder, data=source.read_bytes()).stdout
+        assert data == bootstrap(source)
+        path = write_exe(tmp / name, data)
+        decoder = tmp / 'hex0'
+        actual = peak(path, 'seed')
         manifest = tmp/(name+'.bin')
         report = audit(path, '--emit='+str(manifest))
-        totals = check_report(data, report, peak, manifest)
+        totals = check_report(data, report, actual, manifest)
         assert totals[1] and totals[2]
         assert totals[0] == 120 + (169 if name == 'asm0' else 0)
         match = audit(path, '--manifest='+str(manifest))
@@ -148,25 +144,23 @@ def seeds(tmp):
         for kind in ('verified','axiom-seed','axiom-data'):
             span = next(row for row in report if row.endswith('kind='+kind))
             copy = tmp/'damaged-seed'
-            copy.write_bytes(flipped(data, int(fields(span)['begin'])))
+            copy.write_bytes(flipped(data, int(fields(span, 'range')['begin'])))
             audit(copy, '--manifest='+str(manifest), error='')
             rejected += 1
-        print(f'{name}_peak={peak} {name}_data={totals[0]} '
+        print(f'{name}_peak={actual} {name}_data={totals[0]} '
               f'{name}_verified={totals[1]} {name}_seed_axioms={totals[2]}')
 
     # Exercise asm0 itself as the last stage. This output must pass the
     # general checker, not the public-only, digest-pinned seed contracts.
     source = b'call leaf mov rdi,0 mov rax,60 syscall :leaf sub rsp,512 add rsp,512 ret'
-    image = subprocess.check_output([tmp/'asm0'], input=source, timeout=8)
-    path = tmp/'generated'
-    path.write_bytes(image)
-    path.chmod(0o700)
-    peak = int(subprocess.check_output([BUILD/'peak', path], timeout=8))
-    assert peak == 520
-    assert subprocess.run([path], timeout=2).returncode == 0
-    totals = check_report(image, audit(path, '--secrets=rdi'), peak)
+    image = checked(tmp / 'asm0', data=source).stdout
+    path = write_exe(tmp / 'generated', image)
+    actual = peak(path)
+    assert actual == 520
+    checked(path, timeout=2)
+    totals = check_report(image, audit(path, '--secrets=rdi'), actual)
     assert totals == [120, len(image)-120, 0]
-    print(f'asm0_output_peak={peak}')
+    print(f'asm0_output_peak={actual}')
     return rejected
 
 
@@ -177,8 +171,7 @@ def multi_rx():
     pieces = [bytes.fromhex('e8fb0f0000 31ff b83c000000 0f05 90cc'),
               bytes.fromhex('535bc3cc'), b'opaque']
     data = bytearray(4096*(len(pieces)+1))
-    data[:7] = bytes.fromhex('7f454c46020101')
-    struct.pack_into('<HHIQQQIHHHHHH', data, 16, 2,62,1,0x401000,64,0,0,64,56,len(pieces),0,0,0)
+    data[:64] = header(0x401000, len(pieces))
     for i, block in enumerate(pieces):
         off = (i+1)*4096
         data[off:off+len(block)] = block
@@ -197,7 +190,8 @@ def integrity(tmp, seed_rejections):
     report = audit(path,*policy,emit)
     totals = check_report(data,report,16,manifest,192,[(0x600000,0x600008)])
     assert totals == [9,17,0]
-    audit(path,*policy,match)
+    matched = audit(path, *policy, match)
+    assert 'trust=matched' in matched[0] and matched[1:] == report[1:]
     audit(path,*policy,emit,error='manifest-create')
     audit(path,*policy,emit,match,error='options')
     for option in ('--secrets=rsp','--secrets=rdi,rdi','--secrets=rax,','--secrets=','--secrets=bogus'):
@@ -215,7 +209,7 @@ def integrity(tmp, seed_rejections):
         path.write_bytes(altered)
         check_report(altered, audit(path, *policy), 16)
 
-    rejected = 0
+    rejected = seed_rejections
 
     def tamper(target, altered, error='manifest-mismatch'):
         nonlocal rejected
@@ -248,16 +242,13 @@ def integrity(tmp, seed_rejections):
         path.write_bytes(data[:n])
         audit(path,error='elf')
     attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3 + 6
-    rejected += seed_rejections
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 
 if __name__ == '__main__':
-    if not __debug__:
-        raise RuntimeError('test assertions must be enabled')
-    with tempfile.TemporaryDirectory(dir=BUILD) as temp:
+    AUDIT, BUILD = (Path(arg).resolve() for arg in sys.argv[1:])
+    with workspace(BUILD) as tmp:
         exact, expected = fixtures()
-        seed_rejections = seeds(Path(temp))
-        integrity(Path(temp), seed_rejections)
-        print('native_peaks=%d stack_exact_pct=%.2f' % (exact+3,100*(exact+3)/(expected+3)))
+        integrity(tmp, seeds(tmp))
+        print(f'native_peaks={exact + 3} stack_exact_pct={100*(exact+3)/(expected+3):.2f}')

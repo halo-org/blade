@@ -2,13 +2,11 @@
 from pathlib import Path
 import random
 import re
-from statistics import median
 import struct
-import subprocess
 import sys
-from time import perf_counter_ns
 
-from test_hex0 import ROOT, workspace, build_hex0, run as assemble, write_exe
+from native_cli import ROOT, median_ns, checked, read_exe, workspace
+from test_hex0 import build_hex0, run as assemble, write_exe
 
 
 FIXTURES = ROOT / 'test/fixtures'
@@ -23,34 +21,24 @@ def build(directory):
     return write_exe(directory / 'lisp0', assemble(asm0, SOURCE.read_bytes()))
 
 
-def run(*argv, status=0):
-    p = subprocess.run(argv, capture_output=True, timeout=8)
-    if p.returncode != status or (status != 1 and p.stderr):
-        raise AssertionError((argv, p.returncode, p.stdout[:128], p.stderr))
-    return p
+def reject(vm, message, *args):
+    p = checked(vm, *args, status=1, error=None)
+    assert message in p.stderr.decode(), (args, message, p.stderr)
 
 
-def check_elf(vm):
-    data = vm.read_bytes()
-    assert data[:7] == b'\x7fELF\x02\x01\x01'
-    assert struct.unpack_from('<HH', data, 16) == (2, 62)
-    offset, = struct.unpack_from('<Q', data, 32)
-    size, count = struct.unpack_from('<HH', data, 54)
-    headers = [struct.unpack_from('<II', data, offset + size*i) for i in range(count)]
-    # One static RX segment from asm0. All writable storage is mapped
-    # by Lisp0, not part of the seed's executable output.
-    assert headers == [(1, 5)], headers
-    assert struct.unpack_from('<Q', data, 24)[0] == 0x400078
-    assert struct.unpack_from('<Q', data, 96)[0] == len(data)
+def errors(vm, source, cases):
+    for message, programs in cases.items():
+        for program in programs:
+            source.write_text(program)
+            reject(vm, message, source)
 
 
 def check_emit(vm, temp):
     program = temp / 'image'
-    run(vm, FIXTURES / 'emit.lisp', program)
-    data = program.read_bytes()
+    program.unlink(missing_ok=True)
+    checked(vm, FIXTURES / 'emit.lisp', program)
+    data = read_exe(program)
     assert len(data) == 2714
-    assert int.from_bytes(data[24:32], 'little') == 0x400078
-    assert int.from_bytes(data[96:104], 'little') == len(data)
     # Independent encoding oracle for every emitted instruction.
     push = lambda n: b'\x68' + struct.pack('<I', n)
     sub = b'\x5f\x58\x29\xf8\x50'
@@ -60,7 +48,7 @@ def check_emit(vm, temp):
     product = push(6) + push(7) + b'\x5f\x58\x0f\xaf\xc7\x50'
     end = b'\x5f\xb8\x3c\0\0\0\x0f\x05'
     assert data[120:] == product + tree + push(768) + sub + sub + end
-    run(program, status=42)
+    checked(program, status=42)
 
 
 def arithmetic_cases():
@@ -79,11 +67,10 @@ def arithmetic_cases():
 def program_checker(vm, source):
     def check(program, expected, *args):
         source.write_text(program)
-        out = run(vm, source, *args).stdout
+        out = checked(vm, source, *args).stdout
         if isinstance(expected, str):
             expected = expected.encode()
-        if out != expected:
-            raise AssertionError((program, out[:256], expected[:256]))
+        assert out == expected, (program, out[:256], expected[:256])
     return check
 
 
@@ -143,13 +130,14 @@ def check_programs(vm, temp):
     original, copy = temp / 'original', temp / 'copy'
     for data in (bytes(range(256)), b''):
         original.write_bytes(data)
+        copy.unlink(missing_ok=True)
         check('''(print (argv 0)) (define data (read-file (argv 1)))
             (print (length data)) (gc) (write-file (argv 2) data)''',
               f'{source}\n{len(data)}\n', original, copy)
         assert copy.read_bytes() == data
     programs, outputs = zip(*arithmetic_cases())
     check('\n'.join(programs), '\n'.join(outputs) + '\n')
-    assert run(vm, FIXTURES / 'fib.lisp').stdout == b'317811\n'
+    assert checked(vm, FIXTURES / 'fib.lisp').stdout == b'317811\n'
     check_emit(vm, temp)
 
 
@@ -171,15 +159,11 @@ def check_errors(vm, small, temp):
         'stack limit': ['(define f (lambda () (+ 1 (f)))) (f)'],
         'heap exhausted': ['(define v (vector 300)) (vector 300)'],
     }
-    for error, programs in cases.items():
-        for program in programs:
-            source.write_text(program)
-            p = run(small, source, status=1)
-            assert error in p.stderr.decode(), (program, p.stderr)
-    assert b'need program' in run(vm, status=1).stderr
-    assert b'file error' in run(vm, temp / 'absent', status=1).stderr
+    errors(small, source, cases)
+    reject(vm, 'need program')
+    reject(vm, 'file error', temp / 'absent')
     source.write_bytes(b' ' * (4194304 + 1))
-    assert b'too large' in run(vm, source, status=1).stderr
+    reject(vm, 'too large', source)
 
 
 def extensions(vm, temp):
@@ -302,30 +286,23 @@ def extensions(vm, temp):
     check(''.join(f'(define {name} (cons {i} nil))' for i, name in enumerate(names))
           + '(gc)(gc)' + ''.join(f'(print (car {name}))' for name in names),
           ''.join(f'{i}\n' for i in range(len(names))).encode())
-    for program, message in [
-        ("(assq 'a '(1))", 'wrong type'), ("(assq 'a 3)", 'wrong type'),
-        ('(read-s1 1)', 'wrong type'), ('(nil 1)', 'wrong type'),
-        ('(define f (lambda (x y) (+ x (f (- x 1))))) (f 3 0)', 'wrong arity'),
-        ('(define f (lambda (x y) (f x))) (f 1 2)', 'wrong arity'),
-        ('(store-le! "x" 1 0 1)', 'out of bounds'), ('(store-le! "" -1 0 0)', 'out of bounds'),
-        ('(store-le! (make-bytes 9) 0 1 9)', 'out of bounds'), ('(symbol-slot 1)', 'wrong type'),
-        ('(store-le! "" 0 #f 0)', 'wrong type'), ('(store-le! "" 0 0 #f)', 'wrong type'),
-        ('((lambda (x) (+ x 2)) #t)', 'wrong type'), ('((lambda (x) (< x 1)) nil)', 'wrong type'),
-        ('((lambda (x) (- x 1)) -4611686018427387904)', 'arithmetic error'),
-        ('((lambda (x) (+ x 1)) 4611686018427387903)', 'arithmetic error'),
-        ('((lambda (x) (cdr x)) 1)', 'wrong type'),
-        ('(bytes-slice "abc" 1 0)', 'out of bounds'), ('(bytes-slice "abc" -1 2)', 'out of bounds'),
-        ('(bytes-slice "abc" 0 4)', 'out of bounds'), ('(bytes-len (vector 1))', 'wrong type'),
-        ('(bytes-eq? "" 1)', 'wrong type'), ('(set-car! 7 2)', 'wrong type'),
-        ('(set! missing 1)', 'undefined symbol'), ('(set! + 42)', 'invalid syntax'),
-        ('(let (1) 1)', 'invalid syntax'), ('(let ((x 1) (x 2)) x)', 'invalid syntax'),
-        ('(read-all-from-bytes "(x))")', 'invalid syntax'), ('0x', 'invalid syntax'),
-        ('0x3fffzzzz', 'invalid syntax'), ('0x4000000000000000', 'arithmetic error'),
-        (r'"\xZZ"', 'invalid syntax'), ('(error "expected failure")', 'expected failure'),
-    ]:
-        source.write_text(program)
-        if message.encode() not in run(vm, source, status=1).stderr:
-            raise AssertionError((program, message))
+    errors(vm, source, {
+        'wrong type': ["(assq 'a '(1))", "(assq 'a 3)", '(read-s1 1)', '(nil 1)', '(symbol-slot 1)',
+            '(store-le! "" 0 #f 0)', '(store-le! "" 0 0 #f)', '((lambda (x) (+ x 2)) #t)',
+            '((lambda (x) (< x 1)) nil)', '((lambda (x) (cdr x)) 1)', '(bytes-len (vector 1))',
+            '(bytes-eq? "" 1)', '(set-car! 7 2)'],
+        'wrong arity': ['(define f (lambda (x y) (+ x (f (- x 1))))) (f 3 0)',
+            '(define f (lambda (x y) (f x))) (f 1 2)'],
+        'out of bounds': ['(store-le! "x" 1 0 1)', '(store-le! "" -1 0 0)',
+            '(store-le! (make-bytes 9) 0 1 9)', '(bytes-slice "abc" 1 0)',
+            '(bytes-slice "abc" -1 2)', '(bytes-slice "abc" 0 4)'],
+        'arithmetic error': ['((lambda (x) (- x 1)) -4611686018427387904)',
+            '((lambda (x) (+ x 1)) 4611686018427387903)', '0x4000000000000000'],
+        'undefined symbol': ['(set! missing 1)'],
+        'invalid syntax': ['(set! + 42)', '(let (1) 1)', '(let ((x 1) (x 2)) x)',
+            '(read-all-from-bytes "(x))")', '0x', '0x3fffzzzz', '"\\xZZ"'],
+        'expected failure': ['(error "expected failure")'],
+    })
 
 
 def check_blade(vm, temp):
@@ -343,9 +320,7 @@ def check_blade(vm, temp):
         path = ROOT / f'grammar/examples/{name}.blade'
         module = path.read_bytes().split(maxsplit=2)[1]
         expected = b'module\n' + module + b'\n#t\n#t\n'
-        result = run(vm, source, path).stdout
-        if result != expected:
-            raise AssertionError((path, result))
+        assert checked(vm, source, path).stdout == expected, path
 
 
 def walk_fixture(temp):
@@ -392,42 +367,32 @@ def bench(vm, temp):
     cases = [('fib28_ms', (fib,), b'317811\n'),
              ('read_5kloc_blade_ms', *walk_fixture(temp))]
     for metric, args, expected in cases:
-        times = []
-        for _ in range(11):
-            start = perf_counter_ns()
-            result = run(vm, *args)
-            times.append(perf_counter_ns() - start)
-            if result.stdout != expected:
-                raise AssertionError((result.stdout, expected))
-        print(f'{metric}={median(times)/1e6:.6f}')
+        ns = median_ns(11, expected, lambda: checked(vm, *args).stdout)
+        print(f'{metric}={ns / 1e6:.6f}')
     # Linux wait4 can inherit the pre-exec Python high-water mark. The VM
     # never unmaps: sample its own resident pages at the end of each run.
     resident = []
     probe = temp / 'probe.lisp'
     for program in (fib, FIXTURES / 'emit.lisp'):
         probe.write_bytes(program.read_bytes() + b'\n(print (read-file "/proc/self/smaps_rollup"))')
-        text = run(vm, probe, temp / 'probe.elf').stdout
+        text = checked(vm, probe, temp / 'probe.elf').stdout
         resident.append(int(re.search(rb'Rss:\s+([0-9]+) kB', text)[1]))
     print(f'peak_rss_kb={max(resident)}')
 
 
 def test(temp):
-    times = []
-    for _ in range(11):
-        start = perf_counter_ns()
-        vm = build(temp)
-        times.append(perf_counter_ns() - start)
-    print(f'bootstrap_hex0_asm0_lisp0_ms={median(times)/1e6:.6f}')
+    vm = temp / 'lisp0'
+    ns = median_ns(11, vm, build, temp)
+    print(f'bootstrap_hex0_asm0_lisp0_ms={ns / 1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
     assert vm.stat().st_size <= 10240
     asm = SOURCE.read_bytes()
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
-    if asm.count(size) != 1:
-        raise AssertionError('missing semispace sizing instruction')
+    assert asm.count(size) == 1, 'missing semispace sizing instruction'
     tiny = write_exe(temp / 'tiny', assemble(temp / 'asm0', asm.replace(size, b'4096')))
     for exe in (vm, tiny):
-        check_elf(exe)
+        read_exe(exe)
         check_programs(exe, temp)
         extensions(exe, temp)
     check_blade(vm, temp)
@@ -439,7 +404,7 @@ def test(temp):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--build'] and len(sys.argv) == 3:
         print(build(sys.argv[2]))
-    elif len(sys.argv) != 1 or not __debug__:
+    elif len(sys.argv) != 1:
         sys.exit(__doc__)
     else:
         with workspace() as tmp:

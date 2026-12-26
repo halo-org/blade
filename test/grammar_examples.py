@@ -4,27 +4,19 @@ from hashlib import sha256
 from itertools import product
 from math import isqrt
 from operator import add, eq, le, lt, mul, ne, or_, sub, and_, not_, rshift, xor
-from pathlib import Path
 from random import Random
-import re
 import struct
 
+from native_cli import ROOT, forms, header
 
-def read(path):
-    stack = [[]]
-    for token in re.findall(r'"[^"]*"|[^()\s]+|[()]', path.read_text()):
-        if token == '(':
-            stack.append([])
-        elif token == ')':
-            form = stack.pop()
-            stack[-1].append(form)
-        else:
-            stack[-1].append(int(token, 0) if token[0].isdigit() else token)
-    return stack[0][0]
-
-
-functions = {fn[1]: fn for p in (Path(__file__).resolve().parents[1]/'grammar/examples').glob('*.blade')
-             for fn in read(p)[4:] if fn[0] == 'fn'}
+FILES = sorted((ROOT / 'grammar/examples').glob('*.blade'))
+functions = {}
+for path in FILES:
+    module, = forms(path.read_bytes())
+    for decl in module[4:]:
+        if decl[0] == 'fn':
+            assert decl[1] not in functions, decl[1]
+            functions[decl[1]] = decl
 
 
 def cube_fraction(p):
@@ -95,18 +87,17 @@ class Return(Exception):
 
 def execute(fn, *args, trace=None):
     form = functions[fn]
-    params = [x[0] for x in form[2][1:]]
-    env = dict(zip(params, args, strict=True))
+    env = dict(zip((x[0] for x in form[2][1:]), args, strict=True))
+    assert len(env) == len(args), fn
     env.update({'true': True, 'false': False, 'unit': None, 'std.K': K})
 
-    check_sort = fn == 'quicksort'
-    if check_sort:
-        old = {'a': list(env['a'])}
+    sorting = fn == 'quicksort'
+    old = {'a': list(env['a'])} if sorting else {}
 
     def expr(x):
-        if isinstance(x, int):
-            return x
         if isinstance(x, str):
+            if x[0].isdigit():
+                return int(x, 0)
             if '.' in x and x not in env:
                 return expr(['field', *x.split('.')])
             return env[x]
@@ -119,7 +110,7 @@ def execute(fn, *args, trace=None):
         if trace is not None and op in ('at', 'be32', 'put', 'vec.load4', 'vec.store4'):
             trace.append((op, x[1], vals[1]))
         if op in functions:
-            if check_sort and op == fn:
+            if sorting and op == fn:
                 assert len(vals[0]) < len(env['a'])
             return execute(op, *vals)
         return ops[op](*vals)
@@ -128,43 +119,39 @@ def execute(fn, *args, trace=None):
         for op, *a in body[1:]:
             if op == 'return':
                 raise Return(expr(a[0]))
-            elif op == 'put':
-                expr(['put', *a])
-            elif op == 'set!' and (isinstance(a[0], list) or '.' in a[0]):
-                field, obj, key = a[0] if isinstance(a[0], list) else ['field', *a[0].split('.')]
+            if op in ('put', 'call'):
+                expr(a if op == 'call' else (op, *a))
+            elif op == 'set!' and (isinstance(a[0], tuple) or '.' in a[0]):
+                field, obj, key = a[0] if isinstance(a[0], tuple) else ('field', *a[0].split('.'))
                 assert field == 'field'
                 expr(obj)[key] = expr(a[1])
             elif op in ('var', 'let', 'set!'):
                 env[a[0]] = expr(a[-1])
-            elif op == 'call':
-                expr(a)
             elif op in ('when', 'if'):
                 cond = expr(a[0])
                 if trace is not None:
                     trace.append((op, cond))
-                if cond:
-                    block(a[1])
-                elif op == 'if':
-                    block(a[2])
+                if cond or op == 'if':
+                    block(a[1] if cond else a[2])
             elif op == 'for':
                 start, end = expr(a[1]), expr(a[2])
                 if trace is not None:
                     trace.append((op, start, end))
                 for i in range(start, end + 1):
                     env[a[0]] = i
-                    if check_sort:
+                    if sorting:
                         assert all(expr(e) for e in a[3][1:]), 'partition invariant'
                     if i < end:
                         block(a[4])
             else:
                 raise ValueError(op)
 
-    if check_sort:
+    if sorting:
         assert all(expr(e) for e in form[-3][1][1:]), 'precondition'
     try:
         block(form[-1])
     except Return as value:
-        if check_sort:
+        if sorting:
             assert all(expr(e) for e in form[-3][2][1:]), 'postcondition'
         return value.args[0]
     raise AssertionError(fn + ' did not return')
@@ -189,10 +176,10 @@ def check_sha():
         for i in range(0, len(padded), 64):
             trace = []
             execute('compress', state, padded[i:i+64], trace=trace)
-            if reference is None:
-                reference = trace
+            reference = trace if reference is None else reference
             assert trace == reference
         assert struct.pack('>8I', *state) == sha256(msg).digest()
+    assert reference, 'missing control/address trace'
     print(f'sha256: 5 hashlib matches, equal {len(reference)}-event control/address traces')
 
 
@@ -217,10 +204,9 @@ def check_pool():
 
 def check_elf():
     for entry in (0x400078, 0x401000, 0x123456789abc):
-        header = bytearray([255] * 64)
-        execute('header', header, entry)
-        assert header == struct.pack('<16sHHIQQQIHHHHHH', b'\x7fELF\x02\x01\x01', 2, 62,
-                                     1, entry, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+        out = bytearray([255] * 64)
+        execute('header', out, entry)
+        assert out == header(entry)
     print('ELF64: 3 byte-exact headers')
 
 
@@ -229,13 +215,12 @@ def check_kernel():
     hyps = [True, False, True]
     prefix = [dict(rule=0, claim=i, major=0, minor=0) for i in [2, 0]]
     assert not execute('check', terms, hyps, [], 0)
-    count = 0
-    for rule, claim, j, k, goal in product(range(3), range(4), range(4), range(4), range(4)):
+    variants = product(range(3), range(4), range(4), range(4), range(4))
+    for count, (rule, claim, j, k, goal) in enumerate(variants, 1):
         line = dict(rule=rule, claim=claim, major=j, minor=k)
         expected = goal == claim and ((rule == 0 and claim in (0, 2)) or
                                       (rule == 1 and (claim, j, k) == (1, 0, 1)))
         assert execute('check', terms, hyps, prefix + [line], goal) == expected
-        count += 1
     print(f'kernel: empty derivation and {count} assumption/MP variations')
 
 
