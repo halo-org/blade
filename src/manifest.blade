@@ -36,7 +36,7 @@
       (name (slice u8))
       (help (slice u8))) unit
     (uses linux (read p what name help))
-    (bounds (stack 536) (steps 1073741824))
+    (bounds (stack 520) (steps 1073741824))
 
     (body
       (when (not bad) (body (return unit)))
@@ -54,7 +54,7 @@
         (body
           (when (and (> (len p.file) 0) (< node (len p.tree)))
             (body
-              (let n (at p.tree node))
+              (let n (ref (at p.tree node)))
               (call diag-span p.file p.source (u64 n.start) (u64 n.size) name)))
           (call diag-help help)))
       (call exit-group 4)
@@ -74,10 +74,10 @@
 
   (fn word (params (p (ref Plan)) (i u64)) (slice u8)
     (uses (read p))
-    (bounds (stack 80) (steps 128))
+    (bounds (stack 64) (steps 128))
 
     (body
-      (let node (at p.tree i))
+      (let node (ref (at p.tree i)))
       (return (window p.source node.start node.size))))
 
   (fn kind (params (p (ref Plan)) (i u64)) u32
@@ -123,7 +123,7 @@
   (fn row-has
     (params (p (ref Plan)) (row u64) (stop u64) (op (slice u8)) (arg (slice u8))) bool
     (uses (read p op arg))
-    (bounds (stack 200) (steps 1099511627776))
+    (bounds (stack 184) (steps 1099511627776))
 
     (body
       (when (same op "target") (body (return (same arg (word p (+ row 2))))))
@@ -141,7 +141,7 @@
 
   (fn validate-row (params (p (ref Plan)) (i u64) (count u64)) unit
     (uses linux (read p))
-    (bounds (stack 888) (steps 281474976710656))
+    (bounds (stack 872) (steps 281474976710656))
 
     (body
       (let stop (end p i))
@@ -167,6 +167,7 @@
         (not (valid "mode" mode))
         (+ i 3) "unknown mode" mode "valid modes are 'dev', 'release', and 'trace'")
       (for j 0 count
+        (invariant (<= j count))
         (body
           (call reject p
             (same name (word p (+ (at p.rows j) 1)))
@@ -195,34 +196,12 @@
 
       (return unit)))
 
-  (fn matches (params (p (ref Plan)) (node u64) (op (slice u8)) (arg (slice u8))) u64
-    (uses linux (read p op arg))
-    (bounds (stack 632) (steps 17592186044416))
-
-    (body
-      (call reject p
-        (not (valid op arg)) node "invalid predicate or argument" op
-        "valid predicates are target, mode, flag, cpu, and, or, not, true, false")
-      (var mask u64 0)
-      (for i 0 (len p.rows)
-        (body
-          (let r (at p.rows i))
-          (when (row-has p r (end p r) op arg)
-            (body
-              (set! mask (| mask (<< (u64 1) i)))))))
-
-      (call reject p
-        (and (== mask 0) (same op "flag"))
-        (+ node 1) "undeclared flag" arg
-        "declare this flag in at least one row with '(flag NAME)'")
-      (return mask)))
-
   (meta predicates
     "Reverse preorder reuses the manifest's flat widths for height:mask pairs. Zero marks a name, legal only as the argument of a selector. Never short-circuit validation.")
 
   (fn predicate (params (p (ref Plan)) (root u64)) u64
     (uses linux (write p))
-    (bounds (stack 840) (steps 288230376151711744))
+    (bounds (stack 776) (steps 288230376151711744))
 
     (body
       (let all (- (<< (u64 1) (len p.rows)) 1))
@@ -240,7 +219,20 @@
           (when (== k TokTrue) (body (set! val (+ 256 all))))
           (when (and (== k TokHead) (and (== stop (+ i 2)) (== (kind p a) TokName)))
             (body
-              (set! val (+ 256 (matches p i op (word p a))))))
+              (let arg (word p a))
+              (call reject p
+                (not (valid op arg)) i "invalid predicate or argument" op
+                "valid predicates are target, mode, flag, cpu, and, or, not, true, false")
+              (set! val 256)
+              (for j 0 (len p.rows)
+                (body
+                  (let r (at p.rows j))
+                  (let hit (row-has p r (end p r) op arg))
+                  (set! val (| val (<< (u64 hit) j)))))
+
+              (call reject p
+                (and (== val 256) (same op "flag")) a "undeclared flag" arg
+                "declare this flag in at least one row with '(flag NAME)'")))
           (when (< a stop)
             (body
               (let left (u64 (field (at p.tree a) flat)))
@@ -270,44 +262,48 @@
   (fn make-path (params (dst (mut-slice u8)) (dir (slice u8)) (path (slice u8)))
     (slice u8)
     (uses (write dst) (read dir path))
-    (bounds (stack 160) (steps 33554432))
+    (bounds (stack 120) (steps 33554432))
 
     (body
-      (let size (+ (len dir) (len path)))
-      (when (or (== (len path) 0) (or (>= size (len dst)) (== (at path 0) 47)))
+      (let prefix (len dir))
+      (let n (len path))
+      (let size (+ prefix n))
+      (when (or (== n 0) (or (>= size (len dst)) (== (at path 0) 47)))
         (body
           (return "invalid relative path")))
-      (for j 0 (len dir)
+      (for j 0 prefix
+        (invariant (<= j prefix))
         (body
           (put dst j (at dir j))))
 
       (var first u64 0)
-      (for j 0 (len path)
+      (for j 0 n
+        (invariant (<= j n))
         (body
           (let b (at path j))
           (when (or (< b 32) (== b 92)) (body (return "escaped path")))
           (when (== b 47)
             (body
-              (when (or (== first j) (same (window path first (- j first)) "."))
-                (body
-                  (return "noncanonical path")))
+              (let dot (and (== (+ first 1) j) (== (at path first) 46)))
+              (when (or (== first j) dot) (body (return "noncanonical path")))
               (set! first (+ j 1))))
-          (put dst (+ (len dir) j) b)))
+          (put dst (+ prefix j) b)))
 
-      (when (== first (len path)) (body (return "expected file path")))
+      (when (== first n) (body (return "expected file path")))
       (put dst size 0)
       (return "")))
 
   (fn sources (params (p (ref Plan)) (all bool) (output (slice u8))) unit
     (uses linux (write p) (read output))
-    (bounds (stack 1272) (steps 576460752303423488))
+    (bounds (stack 1128) (steps 576460752303423488))
 
     (body
       (let file p.file)
-      (var prefix u64 0)
-      (for j 0 (len file)
+      (var prefix u64 (len file))
+      (while (and (!= prefix 0) (!= (at file (- prefix 1)) 47))
+        (decreases prefix)
         (body
-          (when (== (at file j) 47) (body (set! prefix (+ j 1))))))
+          (set! prefix (- prefix 1))))
 
       (let dir (window file 0 prefix))
       (var i u64 (end p 4))
@@ -329,29 +325,31 @@
             "invalid source declaration" file
             "format is '(meta source ModuleName \"relative/path.blade\" PRED)'")
           (call reject p (>= count (len p.files)) 0 "too many sources" file "")
-          (let name (word p (+ i 2)))
+          (let f (ref (at p.files count)))
+          (set! f.name (word p (+ i 2)))
           (let literal (word p (+ i 3)))
           (let rel (window literal 1 (- (len literal) 2)))
           (let dst (window p.paths (* count 4096) 4096))
           (let error (make-path dst dir rel))
           (call reject p (!= (len error) 0) 0 error literal "")
-          (let path (window dst 0 (+ prefix (len rel))))
+          (set! f.path (window dst 0 (+ prefix (len rel))))
           (call reject p
-            (or (same path file) (same name (word p 1))) 0 "cyclic manifest" path "")
-          (call reject p (same path output) 0 "output overwrites input" path "")
+            (or (same f.path file) (same f.name (word p 1))) 0 "cyclic manifest" f.path
+            "")
+          (call reject p (same f.path output) 0 "output overwrites input" f.path "")
           (for j 0 count
+            (invariant (<= j count))
             (body
               (call reject p
-                (same (field (at p.files j) path) path)
-                (+ i 3) "duplicate source path" path
+                (same (field (at p.files j) path) f.path)
+                (+ i 3) "duplicate source path" f.path
                 "each source file path may appear only once in a manifest")))
 
-          (let mask (predicate p (+ i 4)))
+          (set! f.mask (predicate p (+ i 4)))
           (call reject p
-            (and all (== mask 0))
-            (+ i 4) "uncovered source" path
+            (and all (== f.mask 0))
+            (+ i 4) "uncovered source" f.path
             "predicate matches zero rows; update the predicate or add a matching row")
-          (put p.files count (Provider name path mask))
           (set! count (+ count 1))
           (set! i stop)))
 
@@ -361,7 +359,7 @@
 
   (fn plan-rows (params (p (ref Plan)) (first u64) (limit u64) (inspect bool)) unit
     (uses linux (write p))
-    (bounds (stack 1528) (steps 720575940379279360))
+    (bounds (stack 1368) (steps 720575940379279360))
     (spec
       (requires (parsed-matrix p) (<= (+ first 3) limit) (<= limit (argc)))
       (ensures
@@ -369,11 +367,10 @@
         (validated-selection p first limit inspect)))
 
     (body
-      (let file (argv (+ first 1)))
-      (set! p.file file)
+      (set! p.file (argv (+ first 1)))
       (call reject p
-        (== (field (at p.tree 2) kind) TokPure) 2 "manifest cannot declare '(pure)'"
-        file "put the marker on a selected module, not the manifest")
+        (== (kind p 2) TokPure) 2 "manifest cannot declare '(pure)'" p.file
+        "put the marker on a selected module, not the manifest")
       (let option (argv (+ first 2)))
       (let all (or (same option "--all-targets") (same option "--all-rows")))
       (let target (same option "--target"))
@@ -387,11 +384,11 @@
         (!= limit (+ first (- 4 (u64 all)))) 0 "invalid selector arguments" option "")
       (call reject p
         (or (< (len p.tree) 7) (or (!= (end p 2) 3) (!= (end p 3) 4))) 0
-        "expected empty export/import and rows" file "")
+        "expected empty export/import and rows" p.file "")
       (let stop (end p 4))
       (call reject p
         (or (!= (kind p 4) 39) (or (< stop 7) (not (same (word p 5) "rows")))) 0
-        "expected meta rows" file "")
+        "expected meta rows" p.file "")
       (var key (slice u8) "")
       (when (not all) (body (set! key (argv (+ first 3)))))
       (var count u64 0)
@@ -399,7 +396,7 @@
       (while (< i stop)
         (decreases (- stop i))
         (body
-          (call reject p (>= count (len p.rows)) 0 "too many rows" file "")
+          (call reject p (>= count (len p.rows)) 0 "too many rows" p.file "")
           (call validate-row p i count)
           (put p.rows count i)
           (when (and (not all) (same key (word p (+ (+ i 1) (u64 target)))))
@@ -425,7 +422,7 @@
 
   (fn select-row (params (p (ref Plan)) (index u64) (inspect bool)) unit
     (uses linux (write p))
-    (bounds (stack 800) (steps 281474976710656))
+    (bounds (stack 752) (steps 281474976710656))
     (spec
       (requires (< index (len p.rows)) (valid-plan p))
       (ensures
@@ -458,7 +455,7 @@
       (let bit (<< (u64 1) index))
       (for i 0 (len p.files)
         (body
-          (let file (at p.files i))
+          (let file (ref (at p.files i)))
           (when (!= (& file.mask bit) 0)
             (body
               (for j 0 p.count
@@ -475,7 +472,7 @@
                       (call reject p true row "ambiguous provider" file.name
                         "make source predicates disjoint so at most one provider matches each module per row")))))
 
-              (put p.selected p.count file)
+              (put p.selected p.count (at p.files i))
               (set! p.count (+ p.count 1))))))
 
       (call reject p
