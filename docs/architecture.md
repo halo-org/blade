@@ -20,7 +20,7 @@ commands below follow `build/blade_rel`.
 
 ## Bootstrap
 
-Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 7,425 bytes.
+Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 7,173 bytes.
 
 These sizes count executables, not the text that defines them.
 [bootstrap.sh](../bootstrap.sh) builds from source in three steps:
