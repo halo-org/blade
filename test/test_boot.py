@@ -1,18 +1,14 @@
 """Build the raw seed chain, then check Lisp0's compiler and its native results."""
 
 import hashlib
-from pathlib import Path
 import random
-import re
 from statistics import median
 import struct
-import subprocess as sp
-import tempfile
 from time import perf_counter_ns
 
-from test_lisp0 import build, check_elf
+from native_cli import ROOT, checked, forms, read_exe, workspace
+from test_lisp0 import build
 
-ROOT = Path(__file__).resolve().parents[1]
 BOOT = ROOT / 'boot' / 'boot.lisp'
 PROGRAMS = ROOT / 'test' / 'boot'
 FRONTEND = [ROOT / 'src' / f'{name}.blade' for name in ('arena', 'lex', 'parse', 'fmt')]
@@ -20,53 +16,39 @@ GHOST = {'spec', 'proof', 'meta', 'inv', 'invariant', 'decreases', 'assert', 'by
 
 
 def run(*argv, data=b'', status=0):
-    p = sp.run(argv, input=data, capture_output=True, timeout=10)
-    if p.returncode != status or p.stderr:
-        raise AssertionError((argv, status, p.returncode, p.stdout[:256], p.stderr[:256]))
-    return p.stdout
+    return checked(*argv, data=data, status=status, timeout=10).stdout
 
 
-def equal(actual, expected):
-    if actual != expected:
-        raise AssertionError((actual[:128], expected[:128]))
-
-
-def strip(source):
-    # Independent token projection. Don't match proof words inside strings.
-    tokens = re.findall(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+', source)
-    kept, depth = [], 0
-    for i, token in enumerate(tokens):
-        if token == '(' and (depth or tokens[i+1] in GHOST):
-            depth += 1
-        elif not depth:
-            kept.append(token)
-        elif token == ')':
-            depth -= 1
-    if depth:
-        raise AssertionError('unclosed annotation')
-    return ' '.join(kept)
+def strip(form):
+    # Project complete forms so proof words inside strings stay intact.
+    if isinstance(form, str):
+        return form
+    if form and form[0] in GHOST:
+        return ''
+    return '( ' + ' '.join(filter(None, map(strip, form))) + ' )'
 
 
 def compile_program(vm, sources, dest):
+    dest.unlink(missing_ok=True)
     start = perf_counter_ns()
     out = run(vm, BOOT, *sources, '-o', dest)
     elapsed = perf_counter_ns()-start
-    equal(out, b'')
-    check_elf(dest)
+    assert out == b''
+    read_exe(dest)
     return elapsed
 
 
 def native(images, directory):
-    equal(run(images['hello']), b'Hello, Blade!\n')
-    equal(run(images['echo']), b'')
-    equal(run(images['echo'], 'argv', '', 'a b', 'λ'), 'argv\n\na b\nλ\n'.encode())
-    equal(run(images['fib']), struct.pack('<I', 317811))
+    assert run(images['hello']) == b'Hello, Blade!\n'
+    assert run(images['echo']) == b''
+    assert run(images['echo'], 'argv', '', 'a b', 'λ') == 'argv\n\na b\nλ\n'.encode()
+    assert run(images['fib']) == struct.pack('<I', 317811)
     rng = random.Random(4194424)
     for size in (0, 1, 2, 7, 64, 127, 256):
         for data in (rng.randbytes(size), bytes(range(size)), bytes([42])*size):
-            equal(run(images['quicksort'], data=data), bytes(sorted(data)))
+            assert run(images['quicksort'], data=data) == bytes(sorted(data))
     for data in (b'', b'abc', bytes(range(32)), rng.randbytes(55)):
-        equal(run(images['sha256'], data=data), hashlib.sha256(data).digest())
+        assert run(images['sha256'], data=data) == hashlib.sha256(data).digest()
     run(images['sha256'], data=bytes(56), status=1)
     for n in (0, 1, 2, 31):
         run(images['features'], *(['arg']*n), status=40+n)
@@ -75,13 +57,14 @@ def native(images, directory):
         child = directory / f'child-{i}'
         source.write_text(text)
         run(images['mini'], source, child)
-        check_elf(child)
-        equal(run(child, status=status), b'')
+        read_exe(child)
+        assert run(child, status=status) == b''
     source.write_text('12+x')
     run(images['mini'], source, directory / 'bad', status=4)
+    assert not (directory / 'bad').exists()
     # Compile the actual self-host frontend, then require byte-exact self-formatting.
     for path in FRONTEND:
-        equal(run(images['front'], data=path.read_bytes()), path.read_bytes())
+        assert run(images['front'], data=path.read_bytes()) == path.read_bytes()
 
 
 def guards(vm, directory):
@@ -97,7 +80,7 @@ def guards(vm, directory):
 
 def main(directory):
     vm = build(directory)
-    check_elf(vm)
+    read_exe(vm)
     cases = {name: [PROGRAMS / f'{name}.blade'] for name in
              ('hello', 'echo', 'fib', 'quicksort', 'sha256', 'mini', 'features', 'front')}
     cases['quicksort'].append(PROGRAMS / 'sort.blade')
@@ -109,10 +92,10 @@ def main(directory):
             times.append(compile_program(vm, sources, images[name]))
         # Erase separately, concatenate all modules and exercise OUT-first CLI.
         erased = directory / f'{name}.stripped'
-        erased.write_text('\n'.join(strip(p.read_text()) for p in sources))
+        erased.write_text('\n'.join(strip(form) for p in sources for form in forms(p.read_bytes())))
         alternate = directory / f'{name}.elf'
         run(vm, BOOT, alternate, erased)
-        equal(alternate.read_bytes(), images[name].read_bytes())
+        assert alternate.read_bytes() == images[name].read_bytes()
     native(images, directory)
     guards(vm, directory)
     cold = []
@@ -122,7 +105,7 @@ def main(directory):
         start = perf_counter_ns()
         fresh = build(path)
         run(fresh, BOOT, *cases['hello'], '-o', dest)
-        equal(run(dest), b'Hello, Blade!\n')
+        assert run(dest) == b'Hello, Blade!\n'
         cold.append(perf_counter_ns()-start)
     print(f'boot_lisp_loc={len(BOOT.read_bytes().splitlines())}')
     print(f'programs_compiled_and_passed={len(cases)} erasure_identical=1')
@@ -131,5 +114,5 @@ def main(directory):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as tmp:
-        main(Path(tmp))
+    with workspace() as tmp:
+        main(tmp)

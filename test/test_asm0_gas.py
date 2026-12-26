@@ -1,19 +1,18 @@
 """Independent GNU as checks. The seed and native tests require no binutils."""
 
-from pathlib import Path
 import re
-import subprocess
-from tempfile import TemporaryDirectory
 
-from test_asm0 import ASM, build, elf, run
+from native_cli import checked, elf, workspace
+from test_asm0 import ASM, REGS, build, run
 
 
 def assemble(directory, source):
-    obj = directory / 'check.o'
-    raw = directory / 'check.bin'
+    obj, raw = directory / 'check.o', directory / 'check.bin'
+    obj.unlink(missing_ok=True)
+    raw.unlink(missing_ok=True)
     text = '.intel_syntax noprefix\n.text\n' + source + '\n'
-    subprocess.run(['as', '--64', '-o', obj], input=text, text=True, check=True)
-    subprocess.run(['objcopy', '-O', 'binary', '-j', '.text', obj, raw], check=True)
+    checked('as', '--64', '-o', obj, data=text.encode(), timeout=10)
+    checked('objcopy', '-O', 'binary', '-j', '.text', obj, raw, timeout=10)
     return raw.read_bytes()
 
 
@@ -39,16 +38,15 @@ def seed_annotations():
 
 
 def instructions():
-    regs = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
     yield 'cqo'
-    for dst in regs:
+    for dst in REGS:
         for op in ('inc', 'dec', 'neg', 'not', 'idiv'):
             yield f'{op} {dst}'
         for count in range(64):
             yield f'sar {dst}, {count}'
         for immediate in (-2**31, -129, -1, 0, 1, 127, 128, 2**31 - 1):
             yield f'test {dst}, {immediate}'
-        for src in regs:
+        for src in REGS:
             yield f'imul {dst}, {src}'
             yield f'test {dst}, {src}'
             for disp in (-2**31, -129, -128, 1, 127, 128, 2**31 - 1):
@@ -71,7 +69,5 @@ def differential(asm):
 
 
 if __name__ == '__main__':
-    if not __debug__:
-        raise RuntimeError('Run without -O to enable assertions')
-    with TemporaryDirectory() as tmp:
-        differential(build(Path(tmp)))
+    with workspace() as tmp:
+        differential(build(tmp))
