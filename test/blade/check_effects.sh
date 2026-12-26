@@ -62,7 +62,7 @@ positive() (
         [ "$code" = "$answer" ] && [ ! -s "$d/out" ] || exit 1
     done
 )
-for name in services app io probe forward ct wire alias loanentry charge abort nested contract lengths; do
+for name in services app io probe forward ct wire alias loanentry charge abort nested contract lengths stateless console portable transport; do
     f=test/blade/effects_$name.blade
     cp "$f" "$d/$name.blade"
     for compiler in "$cc" "$bin/blade1"; do
@@ -425,4 +425,144 @@ check positive 0 "$d/heap"
 change '(stack 2048) (heap 3)' '(stack 2048) (heap 2)' <"$d/heap" >"$bad"
 reject 52 'heap budget: run' build --nonfunc "$bad" -o "$d/rejected"
 check grep -Fq 'requires at least 3 bytes' "$d/err"
+# Closed target modules share the checked concrete graph. No legacy retry.
+"$cc" --mode=dev test/arm64/sim.blade -o "$d/sim"
+for module in stateless console portable transport; do
+    input=$d/$module.blade
+    for target in wasm32 arm64; do
+        image=$d/$module.$target
+        for compiler in "$bin/blade0" "$bin/blade1" "$cc"; do
+            "$compiler" build "--target=$target" "$input" -o "$image.test"
+            if [ "$compiler" = "$bin/blade0" ]; then cp "$image.test" "$image"; fi
+            check cmp "$image" "$image.test"
+        done
+    done
+    "$d/sim" "$d/$module.arm64" "$d/$module.host" >/dev/null
+done
+# Per definition: abstract live Wasm bytes, real AArch64 frame-chain bytes.
+# Every step limit is exact on both targets. Lower a single cap at a time.
+for row in 'stateless apply 16 16' 'stateless run 32 48' \
+           'console render 40 48' 'console run 52 80' \
+           'portable scan 52 80' 'portable parse-digits 76 128' 'portable run 100 192' \
+           'transport step 36 64' 'transport wrap 60 144' 'transport run 84 192'; do
+    set -- $row
+    input=$d/$1.blade
+    lower_bound "$2" steps <"$input" >"$d/steps"
+    for target in wasm32 arm64; do
+        peak=$4
+        if [ "$target" = wasm32 ]; then peak=$3; fi
+        change "(stack $4)" "(stack $peak)" <"$input" >"$d/exact"
+        "$cc" build "--target=$target" "$d/exact" -o "$d/at-limit"
+        check cmp "$d/$1.$target" "$d/at-limit"
+        lower_bound "$2" stack <"$d/exact" >"$d/short"
+        reject 8 "target stack peak requires $peak bytes" build "--target=$target" "$d/short" -o "$d/rejected"
+        reject 53 "steps budget: $2" build "--target=$target" "$d/steps" -o "$d/rejected"
+    done
+done
+for target in wasm32 arm64; do
+    change '(apply 10)' '(apply 11)' <"$d/stateless.blade" >"$bad"
+    reject_vc 'requires run' build "--target=$target" "$bad" -o "$d/rejected"
+    change '(+ x 1)' '(+ x 2)' <"$d/stateless.blade" >"$bad"
+    reject_vc 'ensures advance' build "--target=$target" "$bad" -o "$d/rejected"
+    change '(uses Step)' '(uses Step linux)' <"$d/stateless.blade" >"$bad"
+    reject 4 'host capabilities' build "--target=$target" "$bad" -o "$d/rejected"
+    change '(meta checked-slices true)' '(meta linear-memory true)' <"$d/console.blade" >"$bad"
+    reject 4 'unsupported target metadata' build "--target=$target" "$bad" -o "$d/rejected"
+    change '(meta checked-slices true)' '' <"$d/console.blade" >"$bad"
+    if [ "$target" = arm64 ]; then
+        reject 7 'unsupported ARM64 run signature' build --target=arm64 "$bad" -o "$d/rejected"
+    else
+        reject 4 'unsupported or invalid wasm32' build --target=wasm32 "$bad" -o "$d/rejected"
+    fi
+    change '(set! s.seen n)' '(set! s.seen 6)' <"$d/portable.blade" >"$bad"
+    reject_vc 'struct invariant digit' build "--target=$target" "$bad" -o "$d/rejected"
+    change '(escape 4294967295)' '(escape true)' <"$d/portable.blade" >"$bad"
+    reject 4 'escape type differs' build "--target=$target" "$bad" -o "$d/rejected"
+done
+# Simulator callable mode: six little-endian words followed by the input.
+words() {
+    for v do
+        printf '%b' "$(printf '\\0%03o' "$((v&255))" "$(((v>>8)&255))" "$(((v>>16)&255))" "$(((v>>24)&255))")"
+    done
+}
+case64() {
+    module=$1 text=$2; shift 2
+    size=${#text}
+    { words 32768 "$size" 65536 "$size" 65536 12; printf '%s' "$text"; } >"$d/request"
+    "$d/$module.host" <"$d/request" >"$d/actual"
+    words "$@" >"$d/expected"
+    check cmp "$d/expected" "$d/actual"
+}
+case64 stateless abc 14 0 0 0
+case64 console "$(printf 'A\rB\nX')" 5 5 239 88
+case64 portable '' 1 0 1 1
+case64 portable 12345 12346 5 12346 1
+case64 portable 12x45 4294967295 2 4294967295 1
+case64 portable x 4294967295 0 4294967295 1
+case64 transport '' 44 0 0 0
+case64 transport x 51 0 0 0
+case64 transport xx 50 0 0 0
+case64 transport xxx 40 0 0 0
+case64 transport xxxx 24 0 0 0
+trap64() {
+    rc=0; "$d/$1.host" <"$d/request" >"$d/actual" || rc=$?
+    check test "$rc" = "$2"
+    check test ! -s "$d/actual"
+}
+words 32768 98305 65536 0 0 0 >"$d/request"; trap64 portable 67
+words 32768 1 131064 0 0 0 >"$d/request"; trap64 portable 67
+# Change the private method's MOV W1,#1 to MOV W1,#2, an invalid tag.
+dd if="$d/portable.arm64" of="$d/mov" bs=1 skip=924 count=4 2>/dev/null
+words $((0x52800021)) >"$d/expected"
+check cmp "$d/expected" "$d/mov"
+cp "$d/portable.arm64" "$d/tampered"
+printf '\101' | dd of="$d/tampered" bs=1 seek=924 conv=notrunc 2>/dev/null
+"$d/sim" "$d/tampered" "$d/tampered.host" >/dev/null
+{ words 32768 1 65536 1 0 0; printf x; } >"$d/request"; trap64 tampered 65
+# Optional host validator. The stripped gate has no JS runtime.
+if command -v node >/dev/null 2>&1; then
+    node - "$d" <<'JS'
+const fs = require('fs');
+const assert = require('assert').strict;
+const load = name => fs.readFileSync(process.argv[2] + '/' + name + '.wasm32');
+function instantiate(bytes) {
+    assert(WebAssembly.validate(bytes));
+    const module = new WebAssembly.Module(bytes);
+    assert.deepEqual(WebAssembly.Module.imports(module), []);
+    const e = new WebAssembly.Instance(module).exports;
+    assert.deepEqual(Object.keys(e), ['memory', 'run']);
+    assert.equal(e.memory.buffer.byteLength, 131072);
+    return e;
+}
+const programs = ['stateless', 'console', 'portable', 'transport'].map(n => instantiate(load(n)));
+let seed = 73;
+const random = n => ((seed = (seed * 1664525 + 1013904223) >>> 0) % n);
+const cases = ['', 'x', 'xx', 'xxx', 'xxxx', 'A\rB\nX', '12345', '12x45', '1234x'];
+for (let i = 0; i < 256; i++) {
+    cases.push(String.fromCharCode(...Array.from({length: random(6)}, () => random(4) ? 48 + random(10) : random(256))));
+}
+for (const s of cases) {
+    const input = [...Buffer.from(s, 'latin1')], n = input.length;
+    const out = input.map(x => x === 13 ? 10 : x);
+    const prefix = s.match(/^[0-9]*/)[0];
+    const result = prefix.length === n ? Number(s) + 1 : 0xffffffff;
+    const expected = [[11 + n, 0, 0, 0], [n, n, out.reduce((a,b) => a+b, 0), out[n-1] || 0],
+        [result, prefix.length, result, 1], [[44,51,50,40,24,24][n], 0, 0, 0]];
+    programs.forEach(({run, memory}, j) => {
+        new Uint8Array(memory.buffer).set(input, 32768);
+        const actual = [run(32768, n, 65536) >>> 0, ...new Uint32Array(memory.buffer, 65536, 3)];
+        assert.deepEqual(actual, expected[j]);
+    });
+}
+const bytes = load('portable');
+const offset = bytes.indexOf(Buffer.from([65,127,65,1,15]));
+assert(offset >= 0);
+bytes[offset+3] = 2;
+const invalid = instantiate(bytes);
+assert.throws(() => invalid.run(32768,1,65536), WebAssembly.RuntimeError);
+assert.throws(() => programs[2].run(32768,98305,65536), WebAssembly.RuntimeError);
+assert.throws(() => programs[2].run(32768,1,131064), WebAssembly.RuntimeError);
+console.log('effects_v8_runs=' + programs.length * cases.length + ' effects_v8_traps=3');
+JS
+fi
 printf 'effects_checks=%d effects_controls=%d\n' "$checks" "$controls"

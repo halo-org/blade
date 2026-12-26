@@ -1,5 +1,5 @@
 (module ARM64
-  (export arm64)
+  (export arm64 effect-image)
   (import Arena Lex Parse X64 Elf64 Wasm32 Diag)
 
   (meta input
@@ -161,7 +161,7 @@
   (meta registers
     "x15 is the linear-memory base. x12 and x13 are scratch. x0..7 and v0..7 are canonical stack locations. Callers also use x8..11 for deeper scalar expressions, including nested calls with address/count pairs. Calls are direct within one image, so internal callees preserve x16 and x17 as well as x19..28. Leaves first draw x8..11 and x14. A leaf entry has no reachable internal caller and may also use x16..17 unsaved. Saved homes are x19..28 followed by x16..17 as needed. Other locals use SP-relative slots.")
 
-  (struct AState (layout 12592 8)
+  (struct AState (layout 12608 8)
     (ir (slice u8) 0)
     (out (ref Buffer) 16)
     (cur u64 24)
@@ -176,6 +176,9 @@
     (align-mask u8 82)
     (checked bool 83)
     (leaf bool 84)
+    (standalone bool 85)
+    (caller u8 86)
+    (results u8 87)
     (slot-base u32 88)
     (arg u32 92)
     (saved u64 96)
@@ -194,7 +197,8 @@
     (epilogues (array u64 64) 3872)
     (label (array u64 512) 4384)
     (levels (array u64 512) 8480)
-    (saves (array u8 13) 12576))
+    (saves (array u8 13) 12576)
+    (space (mut-slice u64) 12592))
 
   (fn fail-op (params (a (ref AState))) unit
     (uses (write a))
@@ -388,9 +392,14 @@
   (meta labels
     "A backward target is a byte offset. A pending forward branch stores its base encoding in the high word and its patch site in the low word. A comparison may supply B.cond directly rather than materializing a boolean for CBZ.")
 
+  (meta lexical-block
+    "The in-process frontend emits forward br only to answer blocks, never to if/else. Link the pending sites in their own instruction words until the block closes. All sites are aligned offsets into the bounded output image.")
+
+  (const AnswerChain u64 0x0100000000000000)
+
   (fn control-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 376) (steps 1048576))
+    (bounds (stack 424) (steps 1048576))
 
     (body
       (let j a.depth)
@@ -412,6 +421,7 @@
             (body
               (set! target (+ here (<< branch 32)))
               (call put-word a 0)))
+          (when (== op 2) (body (set! target AnswerChain)))
           (put a.label j target)
           (put a.levels j a.top)
           (set! a.depth (+ j 1))
@@ -421,6 +431,19 @@
           (let slot (- j 1))
           (let target (at a.label slot))
           (when (== op 5) (body (call put-word a 0)))
+          (when (== (>> target 32) (>> AnswerChain 32))
+            (body
+              (var site u64 (& target 0xffffffff))
+              (let words (view-as u32 (field a.out data)))
+              (while (!= site 0)
+                (decreases site)
+                (body
+                  (let prev (at words (/ site 4)))
+                  (call patch a.out site (+ 0x14000000 (delta here site)) 4)
+                  (set! site prev)))
+
+              (set! a.depth slot)
+              (return unit)))
           (when (>= target A64Imm)
             (body
               (let site (& target 0xffffffff))
@@ -439,7 +462,13 @@
           (return unit)))
       (let row (- j (+ a.arg 1)))
       (let target (at a.label row))
-      (when (== op 12) (body (return (emit-branch a 0x14000000 target))))
+      (when (== op 12)
+        (body
+          (when (== (>> target 32) (>> AnswerChain 32))
+            (body
+              (put a.label row (+ AnswerChain here))
+              (return (put-word a (& target 0xffffffff)))))
+          (return (emit-branch a 0x14000000 target))))
       (when (== target 0)
         (body
           (put a.label row (+ here (<< branch 32)))
@@ -514,7 +543,19 @@
   (meta frames
     "saved counts callee-saved registers plus LR for callers. In a 16-byte aligned frame these precede uncached locals. slot-base is the STR encoding for local zero. Reserve operand spill space only around calls with live canonical values. Deferred literals and register locals survive calls without spilling. Pick the result home before spilling so references to its old value are saved. This repurposes the first argument slot, so keep its operand until argument moves are complete.")
 
-  (fn spill-prefix (params (a (ref AState)) (n u64) (restore bool)) unit
+  (meta checked-edges
+    "Record the largest live prefix per caller/callee in bytes, plus one to distinguish an empty prefix from no edge. The next two rows hold frame bytes and peak bytes without calls. Counts are bounded by 127 locals, 65536 nodes and 64 acyclic functions.")
+
+  (fn stack-edge (params (a (ref AState)) (id u64) (bytes u64)) unit
+    (uses (write a))
+    (bounds (stack 48) (steps 1024))
+
+    (body
+      (let k (+ (* 64 (u64 a.caller)) id))
+      (when (>= bytes (at a.space k)) (body (put a.space k (+ bytes 1))))
+      (return unit)))
+
+  (fn spill-prefix (params (a (ref AState)) (n u64) (restore bool)) bool
     (uses (write a))
     (bounds (stack 208) (steps 65536))
 
@@ -537,11 +578,11 @@
               (call put-word a (+ (+ store load) i))))))
 
       (when (and restore needed) (body (call put-word a (+ 0x910003ff size))))
-      (return unit)))
+      (return needed)))
 
   (fn call-op (params (a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 384) (steps 1048576))
+    (bounds (stack 400) (steps 1048576))
 
     (body
       (let signature (at a.params-map id))
@@ -550,13 +591,23 @@
       (when (and (>= id 64) (!= live 0)) (body (return (fail-op a))))
       (let first-arg (at a.values live))
       (var dest u64 live)
-      (when (>= signature 256) (body (set! dest (result-reg a live))))
-      (call spill-prefix a live false)
+      (let pair (>= signature 512))
+      (when (and pair (> live 10)) (body (return (fail-op a))))
+      (when (and (not pair) (>= signature 256)) (body (set! dest (result-reg a live))))
+      (let spill (spill-prefix a live false))
+      (when (!= (len a.space) 0)
+        (body
+          (call stack-edge a id (a-pick spill (* 16 live) 0))))
       (for i 0 n
         (body
           (call to-reg a i (a-pick (== i 0) first-arg (at a.values (+ live i))))))
 
       (call emit-branch a 0x94000000 (at a.pc id))
+      (when pair
+        (body
+          (call to-reg a (+ live 1) 1)
+          (put a.values (+ live 1) (+ live 1))
+          (put a.values live live)))
       (when (>= signature 256) (body (call to-reg a dest 0)))
       (call spill-prefix a live true)
       (set! a.top (+ live (>> signature 8)))
@@ -651,9 +702,25 @@
           (call put-word a (+ (+ (+ 0xf90003e0 load) last) (<< (- n 1) 10)))))
       (return unit)))
 
+  (meta paired-exits
+    "Move the tag out of W1 before moving W0 over a live prefix. Return only the top results; any pending prefix is abandoned. The dispatch if has a fallthrough path on which the original prefix remains canonical.")
+
+  (fn emit-results (params (a (ref AState))) unit
+    (uses (write a))
+    (bounds (stack 200) (steps 131072))
+
+    (body
+      (when (== a.results 2)
+        (body
+          (when (< a.top 2) (body (return (fail-op a))))
+          (call to-reg a 0 (at a.values (- a.top 2)))
+          (return (to-reg a 1 (at a.values (- a.top 1))))))
+      (when (!= a.top 0) (body (call to-reg a 0 (at a.values 0))))
+      (return unit)))
+
   (fn arm-op (params (a (ref AState)) (op u64)) unit
     (uses (write a))
-    (bounds (stack 560) (steps 8388608))
+    (bounds (stack 568) (steps 8388608))
 
     (body
       (when (or (<= op 16) (== op 112)) (body (set! a.base-reg 0)))
@@ -661,8 +728,11 @@
       (when (< op 15) (body (return (control-op a op))))
       (when (== op 15)
         (body
-          (when (!= a.top 0) (body (call to-reg a 0 (at a.values 0))))
+          (call emit-results a)
           (set! a.top 0)
+          (when (and (== a.results 2) (!= a.depth 0))
+            (body
+              (set! a.top (at a.levels (- a.depth 1)))))
           (when (== a.frame 0) (body (return (put-word a 0xd65f03c0))))
           (return (emit-branch a 0x14000000 a.exit-pc))))
       (when (== op 16) (body (return (call-op a a.arg))))
@@ -811,7 +881,7 @@
 
   (fn lower-body (params (a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 736) (steps 17592186044416))
+    (bounds (stack 744) (steps 17592186044416))
 
     (body
       (let size (leb32 a false))
@@ -834,6 +904,8 @@
               (call put-word a 0x3400004c)
               (call put-word a 0xd4200020)))))
 
+      (set! a.caller (u8 id))
+      (set! a.results (u8 (>> (at a.params-map id) 8)))
       (let saved-bytes (* 8 a.saved))
       (set! a.slot-base (+ 0xb90003e0 (<< a.saved 11)))
       (var frame u64 saved-bytes)
@@ -844,6 +916,10 @@
               (set! frame (+ saved-bytes (* (+ i 1) 4)))))))
 
       (set! a.frame (* 16 (/ (+ frame 15) 16)))
+      (when (!= (len a.space) 0)
+        (body
+          (put a.space (+ 4096 id) a.frame)
+          (put a.space (+ 4160 id) a.frame)))
       (when (!= frame 0) (body (call put-word a (+ 0xd10003ff (<< a.frame 10)))))
       (call save-regs a false)
       (for i 0 count
@@ -876,7 +952,7 @@
               (return (fail-op a))))))
 
       (when (or (!= (pick-byte a) 11) (!= a.depth 0)) (body (set! a.failed true)))
-      (when (!= a.top 0) (body (call to-reg a 0 (at a.values 0))))
+      (when (!= a.top 0) (body (call emit-results a)))
       (put a.epilogues id (field a.out used))
       (call save-regs a true)
       (when (!= a.frame 0) (body (call put-word a (+ 0x910003ff (<< a.frame 10)))))
@@ -948,11 +1024,11 @@
       (return true)))
 
   (meta sections
-    "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. The last export is the length-prefixed name run (0x6e757203) followed by kind zero and a function index. Signatures pack a parameter count and an optional u32 result. Recreate the word table and decoded strings at linear offset zero before entering run.")
+    "Read only the module kind produced by our in-process frontend, not arbitrary Wasm bytes. The last export is the length-prefixed name run (0x6e757203) followed by kind zero and a function index. Signatures pack a parameter count and zero to two i32 results. Only internal checked helpers may have two results. Recreate the word table and decoded strings at linear offset zero before entering run.")
 
   (fn linear-header (params (a (ref AState)) (process bool) (pair bool)) bool
     (uses (write a))
-    (bounds (stack 376) (steps 1099511627776))
+    (bounds (stack 384) (steps 1099511627776))
 
     (body
       (set! a.cur 8)
@@ -962,7 +1038,9 @@
           (call put-block a.out
             "52800000 52a00041 52800062 52800443 92800004 52800005 52801bc8 d4000001 f100001f 540000aa 52800820 52800bc8 d4000001 d4200000 aa0003ef"))
         (body
-          (call put-word a (a-pick pair 0xaa0403ef 0xaa0303ef))))
+          (when (not a.standalone)
+            (body
+              (call put-word a (a-pick pair 0xaa0403ef 0xaa0303ef))))))
       (while (and (not a.failed) (< a.cur (len a.ir)))
         (decreases (- (len a.ir) a.cur))
         (body
@@ -976,9 +1054,10 @@
                 (body
                   (call pick-byte a)
                   (let cnt (pick-byte a))
-                  (when (> cnt 8) (body (return false)))
+                  (when (and (not a.standalone) (> cnt 8)) (body (return false)))
                   (set! a.cur (+ a.cur cnt))
                   (let result (pick-byte a))
+                  (when (> result 2) (body (return false)))
                   (set! a.cur (+ a.cur result))
                   (put a.signatures i (+ cnt (<< result 8)))))))
           (when (== section 3)
@@ -987,16 +1066,19 @@
               (for i 0 n
                 (body
                   (put a.params-map i (at a.signatures (pick-byte a)))))))
-          (when (== section 7)
+          (when (and (not a.standalone) (== section 7))
             (body
-              (when (or (!= n 2) (!= length 16)) (body (return false)))
+              (let scalar (and (!= (len a.space) 0) (and (== n 1) (== length 7))))
+              (when (and (not scalar) (or (!= n 2) (!= length 16)))
+                (body
+                  (return false)))
               (set! a.cur (- end 6))
               (when (!= (ir-word a) 0x6e757203) (body (return false)))
               (set! a.cur (+ a.cur 4))
               (when (!= (pick-byte a) 0) (body (return false)))
               (set! a.entry (pick-byte a))))
           (when (== section 10) (body (set! a.start a.cur)))
-          (when (== section 11)
+          (when (and (not a.standalone) (== section 11))
             (body
               (set! a.cur (+ a.cur 4))
               (let bytes (leb32 a false))
@@ -1004,6 +1086,7 @@
               (call store-table a (/ bytes 4))))
           (set! a.cur end)))
 
+      (when a.standalone (body (return (and (not a.failed) (!= a.start 0)))))
       (when (or (>= a.entry a.count) (== a.start 0)) (body (return false)))
       (let expected (a-pick pair 260 259))
       (return (and (not a.failed) (== (at a.params-map a.entry) expected)))))
@@ -1011,25 +1094,27 @@
   (meta state
     "Keep the fixed, zero-initialized register, label and function tables in the emitter frame. It runs after wasm-build returns, so their storage does not add to the frontend's peak stack. After layout, append the requested memory leaves. Both take w0..2 and test count before touching memory. Copy tests for dst <= src to skip the backward loop and use the forward loop. Fill always moves forward.")
 
-  (struct Entry (layout 24 8)
+  (struct Entry (layout 40 8)
     (process bool 0)
     (checked bool 1)
     (pair bool 2)
     (align-mask u8 3)
-    (literal (slice u8) 8))
+    (literal (slice u8) 8)
+    (space (mut-slice u64) 24))
 
   (meta literals
     "Copy whole 16-byte groups from a trailing literal pool with PC-relative LDR Q and STR Q. Emit remaining words as scalars. Check the signed 19-bit displacement after final code layout.")
 
   (fn emit-linear (params (ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 13472) (steps 36028797018963968))
+    (bounds (stack 13496) (steps 36028797018963968))
 
     (body
       (var ctx AState)
       (let a (ref ctx))
       (set! a.out o)
       (set! a.ir ir)
+      (set! a.space abi.space)
       (set! a.checked abi.checked)
       (set! a.align-mask abi.align-mask)
       (when (not (linear-header a abi.process abi.pair)) (body (return false)))
@@ -1212,9 +1297,221 @@
   (meta elf-template
     "Copy the ELF64 header without the x86 startup stub. Patch EM_AARCH64 and the 64 KiB segment alignment, then reuse the same temporary buffer for stack IR. Both sizes are patched after layout.")
 
+  (meta wasm-height
+    "Replay the final checked i32 stream, after local and instruction selection, for exact abstract live bytes. Frame is four bytes per parameter and local, plus operands. At a call only the prefix below its arguments stays live. This is not a promise about the native stack of a particular Wasm engine.")
+
+  (fn wasm-heights (params (ir (slice u8)) (space (mut-slice u64))) bool
+    (uses (read ir) (write space))
+    (bounds (stack 13120) (steps 36028797018963968))
+
+    (body
+      (var state AState)
+      (let a (ref state))
+      (set! a.standalone true)
+      (set! a.ir ir)
+      (set! a.space space)
+      (when (not (linear-header a false false)) (body (return false)))
+      (set! a.cur a.start)
+      (for i 0 a.count
+        (body
+          (set! a.caller (u8 i))
+          (let size (leb32 a false))
+          (let end (+ a.cur size))
+          (var slots u64 (& (at a.params-map i) 255))
+          (when (!= (pick-byte a) 0)
+            (body
+              (set! slots (+ slots (pick-byte a)))
+              (call pick-byte a)))
+          (var height u64 0)
+          (var peak u64 0)
+          (var depth u64 0)
+          (while (and (< (+ a.cur 1) end) (not a.failed))
+            (decreases (- end a.cur))
+            (body
+              (let op (read-op a))
+              (cond
+                (on (and (>= op 2) (<= op 4))
+                  (body
+                    (when (>= depth (len a.levels)) (body (return false)))
+                    (set! height (- height (u64 (== op 4))))
+                    (put a.levels depth height)
+                    (set! depth (+ depth 1))))
+                (on (or (== op 5) (== op 15))
+                  (body
+                    (set! height 0)
+                    (when (!= depth 0) (body (set! height (at a.levels (- depth 1)))))))
+                (on (== op 11) (body (set! depth (- depth 1))))
+                (on (== op 16)
+                  (body
+                    (let sig (at a.params-map a.arg))
+                    (set! height (- height (& sig 255)))
+                    (call stack-edge a a.arg (* 4 height))
+                    (set! height (+ height (>> sig 8)))))
+                (on (or (== op 32) (== op 65)) (body (set! height (+ height 1))))
+                (on (or (== op 54) (== op 58)) (body (set! height (- height 2))))
+                (on
+                  (or
+                    (or (== op 13) (== op 26))
+                    (or (== op 33) (and (>= op 70) (<= op 120))))
+                  (body
+                    (set! height (- height 1))))
+                (body
+                  (when
+                    (not
+                      (or
+                        (or (== op 0) (== op 12))
+                        (or (or (== op 34) (== op 69)) (or (== op 40) (== op 45)))))
+                    (body
+                      (return false)))))
+              (when (> height 65536) (body (return false)))
+              (when (> height peak) (body (set! peak height)))))
+
+          (when (or (!= depth 0) (!= (pick-byte a) 11)) (body (return false)))
+          (put space (+ 4096 i) (* 4 slots))
+          (put space (+ 4160 i) (* 4 (+ slots peak)))))
+
+      (return (not a.failed))))
+
+  (fn target-limits
+    (params (src (slice u8)) (nodes (slice Node)) (space (mut-slice u64))) u64
+    (uses linux (read src nodes) (write space))
+    (bounds (stack 1200) (steps 36028797018963968))
+
+    (body
+      (var names (array u64 64))
+      (var n u64 0)
+      (var p u64 (field (at nodes (field (at nodes 2) end)) end))
+      (while (< p (len nodes))
+        (decreases (- (len nodes) p))
+        (body
+          (when (== (field (at nodes p) kind) TokFn)
+            (body
+              (put names n (+ p 1))
+              (set! n (+ n 1))))
+          (set! p (field (at nodes p) end))))
+
+      (var done u64 0)
+      (for pass 0 n
+        (body
+          (var changed bool false)
+          (for i 0 n
+            (body
+              (let bit (<< (u64 1) i))
+              (when (== (& done bit) 0)
+                (body
+                  (var ready bool true)
+                  (var peak u64 (at space (+ 4160 i)))
+                  (for j 0 n
+                    (body
+                      (let edge (at space (+ (* i 64) j)))
+                      (when (!= edge 0)
+                        (body
+                          (when (== (& done (<< (u64 1) j)) 0)
+                            (body
+                              (set! ready false)))
+                          (let cost
+                            (+
+                              (at space (+ 4096 i))
+                              (+ (- edge 1) (at space (+ 4160 j)))))
+                          (when (> cost peak) (body (set! peak cost)))))))
+
+                  (when ready
+                    (body
+                      (let name (at nodes (at names i)))
+                      (when (> peak name.flat)
+                        (body
+                          (call diag-header-item 8 "portable stack budget exceeded in "
+                            (a64-name src name) "")
+                          (call diag-span
+                            (argv 3) src name.start name.size
+                            "declared stack bound is too small")
+                          (call write 2 "  = note: target stack peak requires ")
+                          (call write-u64 peak)
+                          (call write 2 " bytes\n")
+                          (call diag-help
+                            "increase the declared stack bound or reduce live locals")
+                          (return 8)))
+                      (put space (+ 4160 i) peak)
+                      (set! done (| done bit))
+                      (set! changed true)))))))
+
+          (when
+            (or
+              (== done 0xffffffffffffffff)
+              (and (< n 64) (== (+ done 1) (<< (u64 1) n))))
+            (body
+              (return 0)))
+          (when (not changed)
+            (body
+              (call diag-header 8 "unbounded target call depth")
+              (return 8)))))
+
+      (return 8)))
+
+  (fn effect-image
+    (params
+      (src (slice u8))
+      (nodes (slice Node))
+      (work (mut-slice u8))
+      (wasm bool)
+      (o (ref Buffer))) u64
+    (uses linux (read src nodes) (write work o))
+    (bounds (stack 104936) (steps 1152921504606846976))
+    (spec
+      (requires (disjoint src nodes work o) (>= (len work) 2097152) (== o.used 0))
+      (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
+
+    (body
+      (let scratch (window work 1048576 792576))
+      (let space (view-as u64 (window work 1841152 33792)))
+      (for j 0 (len space)
+        (body
+          (put space j 0)))
+
+      (when wasm
+        (body
+          (let code (wasm-checked src nodes scratch o))
+          (when (!= code 0) (body (return code)))
+          (when (not (wasm-heights (window o.data 0 o.used) space))
+            (body
+              (call diag-header 8 "unsupported checked Wasm stack operation")
+              (return 8)))
+          (return (target-limits src nodes space))))
+      (when
+        (or
+          (!= (field (at nodes 2) end) 4)
+          (not (a64-equal (a64-name src (at nodes 3)) "run")))
+        (body
+          (call diag-header 7 "ARM64 effect modules must export only run")
+          (return 7)))
+      (var abi Entry)
+      (set! abi.space space)
+      (when (!= (scan-entry src nodes (ref abi)) 1)
+        (body
+          (call diag-header 7 "unsupported ARM64 run signature or Linux option")
+          (return 7)))
+      (var tmp Buffer)
+      (set! tmp.data (window work 16384 1032192))
+      (call header (ref tmp))
+      (for i 0 120
+        (body
+          (call byte o (at tmp.data i))))
+
+      (call patch o 18 183 2)
+      (call patch o 112 65536 8)
+      (set! tmp.used 0)
+      (let code (wasm-checked src nodes scratch (ref tmp)))
+      (when (!= code 0) (body (return code)))
+      (when (not (emit-linear (window tmp.data 0 tmp.used) o (ref abi)))
+        (body
+          (call diag-header 7
+            "ARM64 effect lowering failed: unsupported ABI or register pressure")
+          (return 7)))
+      (return (target-limits src nodes space))))
+
   (fn arm64 (params (src (slice u8)) (work (mut-slice u8)) (o (ref Buffer))) bool
     (uses linux (read src) (write work o) (trust Arena.mmap))
-    (bounds (stack 101080) (heap 2105344) (steps 1152921504606846976))
+    (bounds (stack 105408) (heap 2105344) (steps 1152921504606846976))
     (spec
       (requires (disjoint src work o) (<= (len src) 1048576))
       (ensures (implies result (aarch64-rx-image src o)) (<= o.used (len o.data))))

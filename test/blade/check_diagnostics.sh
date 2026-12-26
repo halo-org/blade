@@ -293,6 +293,16 @@ expect_diag build-ct-source 8 'error[E008]:' "constant-time '(meta ct true)' che
 expect_diag dev-type 4 'error[E004]:' 'type, mutability, borrow, or call-signature mismatch' ':2:' '^' -- dev "$d/type_err.blade" "$d/out.elf" "$d/out.cert"
 expect_diag dev-div0 6 'error[E006]:' 'unproved verification condition' -- dev "$d/vc_div.blade" "$d/out.elf" "$d/out.cert"
 
+cat >"$d/state.blade" <<'EOF'
+(module Portable (export run) (import)
+  (meta linear-memory true)
+  (effect Log (op emit (params) unit))
+  (fn run (params (a u32) (n u32) (z u32)) u32
+    (bounds (stack 64) (steps 128)) (body (return n))))
+EOF
+for target in arm64 wasm32; do
+    expect_diag "effects-$target" 4 'error[E004]: unsupported target metadata' 'state.blade:2:4' 'linear-memory' '^' -- build "--target=$target" "$d/state.blade" -o "$d/out.elf"
+done
 expect_diag wasm-u64 4 'Unsupported or invalid wasm32 Core: u64' 'error[E004]:' 'ct_verify_entry.blade:5:21' '^' -- build --target=wasm32 test/blade/ct_verify_entry.blade -o "$d/out.elf"
 
 cat >"$d/bad_arm64.blade" <<'EOF'

@@ -377,6 +377,32 @@ build/blade_rel build --target=arm64 test/arm64/hello.blade -o build/hello.arm64
 build/blade_rel build --target=wasm32 test/wasm32_native/fib.blade -o build/fib.wasm
 ```
 
+### Portable effects
+
+For a [closed effect module](language.md#effects-and-handlers), Main
+passes the input bytes to Direct. Direct checks the specialized functions,
+including operation contracts, state access, invariants and step budgets.
+It discards the temporary native code. Both targets consume the same
+checked tree with private procedure names and lexical exit tags. They
+never retry a rejected module as ordinary target source.
+
+A state loan costs one address. Stateless handlers pass no extra argument.
+Only private functions that can escape return two i32 values, payload
+then tag (`w0` and `w1` on ARM64). The tag is checked before using the
+payload. A branch to the matching answer block discards the rest of the
+subject, including partially evaluated operands. Other exits propagate
+immediately. No guest heap, extra memory page or host call is needed.
+
+Both targets check `stack` on the emitted acyclic call graph. For Wasm,
+count four bytes per parameter, local and live operand. At a call, keep
+only the caller's operands below the arguments and add the callee peak.
+This counts abstract values, not an engine's host stack. For ARM64, add
+the aligned frame, the actual operand spill at each call and the callee
+peak. Each function needs enough space for its most expensive path.
+[Target tests](../test/blade/check_effects.sh) check each exact limit
+and one byte less, execute the ELF in the simulator and run the Wasm
+module in V8 when Node is available.
+
 ### Wasm32
 
 [Wasm32](../src/wasm32.blade) emits an import-free module with up to 64
@@ -398,8 +424,8 @@ those types.
 - A `(ref T)` takes one i32 byte address. The whole record must fit in the
   initial memory. Use alignment 1 or 4 and ordered, nonoverlapping, naturally
   aligned `u8` or `u32` fields. Calls require the same named type. Nested
-  fields, struct invariants, by-value aggregates, local arrays and slice
-  results are unsupported.
+  fields, by-value aggregates, local arrays and slice results are
+  unsupported. Only the checked effect path accepts struct invariants.
 
 See [slices](../test/wasm32_native/slices.blade), [records](../test/wasm32_native/records.blade)
 and [V8 tests](../test/wasm32_native/check.mjs). The [native validator](../test/wasm32_native/check_pure.sh)
@@ -426,7 +452,7 @@ The checked ABI requires at least 131,072 bytes of word-aligned memory.
 Entry initializes static data on each call. Keep buffers clear of it.
 Extent and index checks follow Wasm32. Record references must also meet
 alignment requirements. Failure executes `BRK #1`. Internal calls accept
-up to eight argument words and return i32 or unit. Leaves support eight
+up to eight argument words. Ordinary calls return i32 or unit. Leaves support eight
 operand slots and callers twelve. Floating-point and vector values must
 stay in the first eight. See [slices](../test/arm64/slices.blade) and
 [records](../test/arm64/records.blade).

@@ -200,7 +200,17 @@ with a literal. The contract cannot refer to handler state or call an
 opaque predicate. See the [checked call](../test/blade/effects_contract.blade)
 and [length example](../test/blade/effects_lengths.blade).
 
-Effects require the native Direct compiler.
+Use `build` for native executables or `build --target=wasm32` and
+`build --target=arm64` for a closed, single-file module. The portable
+subset uses `u32`, `bool` and `unit` answers. Give a stateful handler a
+writable record parameter, not a local record. Declare `(meta checked-slices
+true)` when passing slices. Export ordinary functions, not interfaces or
+open rows. ARM64 requires just `run`. See the [portable parser](../test/blade/effects_portable.blade)
+and [target limits](architecture.md#portable-effects).
+
+The portable subset excludes imports, generics, `(pure)`, constant-time
+metadata, raw memory operations and host capabilities. The certificate
+commands `dev` and `release` do not accept effects.
 
 ## Values and control flow
 
