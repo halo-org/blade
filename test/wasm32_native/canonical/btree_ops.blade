@@ -5,7 +5,11 @@
   (meta linear-memory true)
 
   (meta nodes
-    "128-byte degree-eight nodes: key bytes at 0, 15 keys at 4, 16 child addresses at 64. Slot indices are byte offsets. The bump pointer at 128 starts just past the lookup buffer.")
+    "Degree-eight nodes take 128 bytes: a header (eight times the key count), then alternating child and key words ending in a child. The bump pointer at 128 starts past the lookup buffer.")
+
+  (meta search
+    "Slot returns the address of the last key <= the search key, or the header at rank zero. The next child is always at +4."
+    "Scan short roots. For 7 to 15 keys, choose the first or last seven with one probe at rank count-7. At count 7 both bases are the header. Probes at offsets of 4, 2 and 1 slots then find the exact rank within those seven.")
 
   (fn alloc (params) u32
     (uses)
@@ -22,31 +26,45 @@
     (bounds (stack 32) (heap 0) (steps 512))
 
     (body
-      (var i u32 0)
-      (while (and (< i (load32 p 0)) (< (load32 (+ p i) 4) key))
+      (let size (load32 p 0))
+      (when (< size 56)
         (body
-          (set! i (+ i 4))))
+          (let end (+ p size))
+          (while (and (< p end) (<= (load32 p 8) key))
+            (decreases (- end p))
+            (body
+              (set! p (+ p 8))))
 
-      (return i)))
+          (return p)))
+      (let first (+ p (- size 56)))
+      (set! p (select first p (<= (load32 first 0) key)))
+      (set! p (select (+ p 32) p (<= (load32 p 32) key)))
+      (set! p (select (+ p 16) p (<= (load32 p 16) key)))
+      (return (select (+ p 8) p (<= (load32 p 8) key)))))
 
-  (fn split (params (p u32) (i u32)) unit
+  (fn add-slot (params (p u32) (t u32) (key u32)) unit
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 256))
+
+    (body
+      (let size (load32 p 0))
+      (call memory-copy (+ t 16) (+ t 8) (- (+ p size) t))
+      (call store32 t 8 key)
+      (call store32 p 0 (+ size 8))
+      (return unit)))
+
+  (fn split (params (p u32) (t u32)) unit
     (uses)
     (bounds (stack 128) (heap 0) (steps 2048))
 
     (body
-      (let t (+ p i))
-      (let a (load32 t 64))
+      (let a (load32 t 4))
       (let b (alloc))
-      (call store32 a 0 28)
-      (call store32 b 0 28)
-      (call memory-copy (+ b 4) (+ a 36) 28)
-      (call memory-copy (+ b 64) (+ a 96) 32)
-      (let size (- (load32 p 0) i))
-      (call memory-copy (+ t 8) (+ t 4) size)
-      (call memory-copy (+ t 72) (+ t 68) size)
-      (call store32 t 4 (load32 a 32))
-      (call store32 t 68 b)
-      (call store32 p 0 (+ (load32 p 0) 4))
+      (call store32 a 0 56)
+      (call store32 b 0 56)
+      (call memory-copy (+ b 4) (+ a 68) 60)
+      (call add-slot p t (load32 a 64))
+      (call store32 t 12 b)
       (return unit)))
 
   (fn insert (params (root u32) (key u32)) u32
@@ -54,28 +72,23 @@
     (bounds (stack 256) (heap 0) (steps 1048576))
 
     (body
-      (when (== (load32 root 0) 60)
+      (when (== (load32 root 0) 120)
         (body
           (let parent (alloc))
-          (call store32 parent 64 root)
+          (call store32 parent 4 root)
           (set! root parent)
-          (call split root 0)))
+          (call split root root)))
       (var p u32 root)
-      (while (!= (load32 p 64) 0)
+      (while (!= (load32 p 4) 0)
         (body
-          (let i (slot p key))
-          (var t u32 (+ p i))
-          (when (== (load32 (load32 t 64) 0) 60)
+          (var t u32 (slot p key))
+          (when (== (load32 (load32 t 4) 0) 120)
             (body
-              (call split p i)
-              (set! t (+ t (<< (< (load32 t 4) key) 2)))))
-          (set! p (load32 t 64))))
+              (call split p t)
+              (set! t (+ t (<< (<= (load32 t 8) key) 3)))))
+          (set! p (load32 t 4))))
 
-      (let i (slot p key))
-      (let t (+ p i))
-      (call memory-copy (+ t 8) (+ t 4) (- (load32 p 0) i))
-      (call store32 t 4 key)
-      (call store32 p 0 (+ (load32 p 0) 4))
+      (call add-slot p (slot p key) key)
       (return root)))
 
   (fn lookup (params (p u32) (key u32)) u32
@@ -85,53 +98,54 @@
     (body
       (while (!= p 0)
         (body
-          (let i (slot p key))
-          (let t (+ p i))
-          (when (& (< i (load32 p 0)) (== (load32 t 4) key))
-            (body
-              (return (load32 t 4))))
-          (set! p (load32 t 64))))
+          (let t (slot p key))
+          (when (& (!= t p) (== (load32 t 0) key)) (body (return key)))
+          (set! p (load32 t 4))))
 
       (return 0)))
 
-  (fn repair (params (p u32) (i u32)) unit
+  (fn drop-slot (params (p u32) (t u32)) unit
+    (uses)
+    (bounds (stack 32) (heap 0) (steps 256))
+
+    (body
+      (let size (- (load32 p 0) 8))
+      (call memory-copy (+ t 8) (+ t 16) (- (+ p size) t))
+      (call store32 p 0 size)
+      (return unit)))
+
+  (fn repair (params (p u32) (t u32)) unit
     (uses)
     (bounds (stack 128) (heap 0) (steps 4096))
 
     (body
-      (when (== i (load32 p 0)) (body (set! i (- i 4))))
-      (let t (+ p i))
-      (let a (load32 t 64))
-      (let b (load32 t 68))
+      (when (== t (+ p (load32 p 0))) (body (set! t (- t 8))))
+      (let a (load32 t 4))
+      (let b (load32 t 12))
       (let x (load32 a 0))
       (let y (load32 b 0))
-      (when (> x 28)
+      (let last (+ a x))
+      (when (> x 56)
         (body
-          (call memory-copy (+ b 8) (+ b 4) y)
-          (call memory-copy (+ b 68) (+ b 64) (+ y 4))
-          (call store32 b 64 (load32 (+ a x) 64))
-          (call store32 b 4 (load32 t 4))
-          (call store32 t 4 (load32 (+ a x) 0))
-          (call store32 a 0 (- x 4))
-          (call store32 b 0 (+ y 4))
+          (call memory-copy (+ b 12) (+ b 4) (+ y 4))
+          (call store32 b 4 (load32 last 4))
+          (call store32 b 8 (load32 t 8))
+          (call store32 t 8 (load32 last 0))
+          (call store32 a 0 (- x 8))
+          (call store32 b 0 (+ y 8))
           (return unit)))
-      (call store32 (+ a x) 4 (load32 t 4))
-      (when (> y 28)
+      (call store32 last 8 (load32 t 8))
+      (when (> y 56)
         (body
-          (call store32 (+ a x) 68 (load32 b 64))
-          (call store32 t 4 (load32 b 4))
-          (call memory-copy (+ b 4) (+ b 8) (- y 4))
-          (call memory-copy (+ b 64) (+ b 68) y)
-          (call store32 a 0 (+ x 4))
-          (call store32 b 0 (- y 4))
+          (call store32 last 12 (load32 b 4))
+          (call store32 t 8 (load32 b 8))
+          (call memory-copy (+ b 4) (+ b 12) (- y 4))
+          (call store32 a 0 (+ x 8))
+          (call store32 b 0 (- y 8))
           (return unit)))
-      (call memory-copy (+ (+ a x) 8) (+ b 4) y)
-      (call memory-copy (+ (+ a x) 68) (+ b 64) (+ y 4))
-      (call store32 a 0 (+ (+ x y) 4))
-      (let size (- (- (load32 p 0) i) 4))
-      (call memory-copy (+ t 4) (+ t 8) size)
-      (call memory-copy (+ t 68) (+ t 72) size)
-      (call store32 p 0 (- (load32 p 0) 4))
+      (call memory-copy (+ last 12) (+ b 4) (+ y 4))
+      (call store32 a 0 (+ (+ x y) 8))
+      (call drop-slot p t)
       (return unit)))
 
   (fn erase (params (p u32) (key u32)) unit
@@ -139,27 +153,26 @@
     (bounds (stack 4096) (heap 0) (steps 1048576))
 
     (body
-      (let i (slot p key))
-      (let t (+ p i))
-      (let hit (& (< i (load32 p 0)) (== (load32 t 4) key)))
-      (when (== (load32 p 64) 0)
+      (let pos (slot p key))
+      (let hit (& (!= pos p) (== (load32 pos 0) key)))
+      (let t (- pos (<< hit 3)))
+      (let child (load32 t 4))
+      (when (== child 0)
         (body
           (when (not hit) (body (call trap)))
-          (call memory-copy (+ t 4) (+ t 8) (- (- (load32 p 0) i) 4))
-          (call store32 p 0 (- (load32 p 0) 4))
+          (call drop-slot p t)
           (return unit)))
-      (let child (load32 t 64))
       (when hit
         (body
           (var pred u32 child)
-          (while (!= (load32 pred 64) 0)
+          (while (!= (load32 pred 4) 0)
             (body
-              (set! pred (load32 (+ pred (load32 pred 0)) 64))))
+              (set! pred (load32 (+ pred (load32 pred 0)) 4))))
 
           (set! key (load32 (+ pred (load32 pred 0)) 0))
-          (call store32 t 4 key)))
+          (call store32 t 8 key)))
       (call erase child key)
-      (when (< (load32 child 0) 28) (body (call repair p i)))
+      (when (< (load32 child 0) 56) (body (call repair p t)))
       (return unit)))
 
   (fn run (params (p u32) (n u32) (out u32)) u32
@@ -173,28 +186,27 @@
       (let size (<< n 2))
       (call store32 0 128 (+ out size))
       (var root u32 (alloc))
-      (var i u32 0)
-      (while (< i size)
-        (decreases (- size i))
+      (var end u32 (+ p size))
+      (while (!= p end)
+        (decreases (- end p))
         (body
-          (set! root (insert root (load32 (+ p i) 0)))
-          (set! i (+ i 4))))
+          (set! root (insert root (load32 p 0)))
+          (set! p (+ p 4))))
 
-      (set! p (+ p size))
-      (set! i 0)
-      (while (< i size)
-        (decreases (- size i))
+      (set! end (+ p size))
+      (while (!= p end)
+        (decreases (- end p))
         (body
-          (call store32 (+ out i) 0 (lookup root (load32 (+ p i) 0)))
-          (set! i (+ i 4))))
+          (call store32 out 0 (lookup root (load32 p 0)))
+          (set! out (+ out 4))
+          (set! p (+ p 4))))
 
-      (set! p (+ p size))
-      (set! i 0)
-      (while (< i size)
-        (decreases (- size i))
+      (set! end (+ p size))
+      (while (!= p end)
+        (decreases (- end p))
         (body
-          (call erase root (load32 (+ p i) 0))
-          (when (== (load32 root 0) 0) (body (set! root (load32 root 64))))
-          (set! i (+ i 4))))
+          (call erase root (load32 p 0))
+          (when (== (load32 root 0) 0) (body (set! root (load32 root 4))))
+          (set! p (+ p 4))))
 
       (return root))))
