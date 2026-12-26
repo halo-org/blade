@@ -41,7 +41,7 @@ static uint64_t sample(void)
     return random64() & 1 ? random64() : PICK(edge);
 }
 
-static void inputs(void)
+static void inputs(uint8_t data[PAGE])
 {
     static const uint32_t fp[] = {
         0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x3f800000,
@@ -58,7 +58,7 @@ static void inputs(void)
     initial.gpr[RSP] = (uintptr_t)arena + PAGE - 128;
     for (unsigned i = 0; i < PAGE; i += 8) {
         uint64_t v = random64();
-        memcpy(arena + i, &v, 8);
+        memcpy(data + i, &v, sizeof v);
     }
 }
 
@@ -83,12 +83,11 @@ static void vector_op(Sequence *s, XCode *c, unsigned vl)
         enum XVec encoding;
         enum X86Op legacy, vex;
     } forms[] = {
-        {XV_PADDD, PADDD, VPADDD}, {XV_PADDQ, PADDQ, VPADDQ}, {XV_PXOR, PXOR, VPXOR},
-        {XV_PAND, PAND, VPAND}, {XV_POR, POR, VPOR}, {XV_PCMPEQB, PCMPEQB, VPCMPEQB},
-        {XV_PMOVMSKB, PMOVMSKB, VPMOVMSKB}, {XV_ADDPS, ADDPS, VADDPS},
-        {XV_MULPS, MULPS, VMULPS}, {XV_MOVDQU, MOVDQU, VMOVDQU},
-        {XV_MOVDQU_ST, MOVDQU, VMOVDQU}, {XV_PMADDWD, PMADDWD, VPMADDWD},
-        {XV_PSHUFD, PSHUFD, VPSHUFD}
+#define FORM(op) {XV_##op, op, V##op}
+        FORM(PADDD), FORM(PADDQ), FORM(PXOR), FORM(PAND), FORM(POR), FORM(PCMPEQB),
+        FORM(PMOVMSKB), FORM(ADDPS), FORM(MULPS), FORM(MOVDQU),
+        {XV_MOVDQU_ST, MOVDQU, VMOVDQU}, FORM(PMADDWD), FORM(PSHUFD)
+#undef FORM
     };
     unsigned src = random64() % 16, dst = random64() % 16;
     unsigned i = random64() % LENGTH(forms);
@@ -128,13 +127,14 @@ static void generate(Sequence *s, unsigned index)
         break;
     }
     case 3: {
-        static const enum XShift shift[] = {X_ROL, X_ROR, X_SHL, X_SHR, X_SAR};
-        static const enum X86Op ops[] = {ROL, ROR, SHL, SHR, SAR};
+        static const struct { enum XShift enc; enum X86Op op; } shift[] = {
+            {X_ROL, ROL}, {X_ROR, ROR}, {X_SHL, SHL}, {X_SHR, SHR}, {X_SAR, SAR}
+        };
         static const enum X86Op unary[] = {INC, DEC, NOT, NEG};
         unsigned u = random64() % LENGTH(unary), j = random64() % LENGTH(shift);
         int counts[] = {X_CL, 1, (uint8_t)sample()};
         PUT(unary[u], x_unary(c, u, w, xr(r)));
-        PUT(ops[j], x_shift(c, shift[j], w, xr(r), PICK(counts)));
+        PUT(shift[j].op, x_shift(c, shift[j].enc, w, xr(r), PICK(counts)));
         break;
     }
     case 4: {
@@ -359,8 +359,7 @@ static void differential(unsigned count)
     for (unsigned i = 0; i < count; ++i) {
         Sequence seq = {0};
         uint8_t data[PAGE];
-        inputs();
-        memcpy(data, arena, PAGE);
+        inputs(data);
         generate(&seq, i);
         /* First check the raw result, including every defined flag. If a
            flag is architecturally undefined, also replay with a trailing

@@ -59,9 +59,13 @@ vector abc ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 vector abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
 
 # Resolve in reverse topological order. Side is independent of Leaf -> Mid -> App.
+app=$work/app.blade
+mid=$work/mid.blade
+side=$work/side.blade
 leaf=$work/leaf.blade
 api=$leaf.biface
 proof=$leaf.bproof
+saved_proof=$work/orig/leaf.blade.bproof
 leaf_body() {
     cat >"$leaf" <<BLADE
 (module Leaf (export number) (import)
@@ -78,17 +82,15 @@ module() {
 BLADE
 }
 leaf_body 0 41
-module "$work/mid.blade" Mid value Leaf '(number)'
-module "$work/app.blade" App main Mid '(+ (value) 1)'
-module "$work/side.blade" Side unused '' 0
-app=$work/app.blade
-mid=$work/mid.blade
-side=$work/side.blade
+module "$mid" Mid value Leaf '(number)'
+module "$app" App main Mid '(+ (value) 1)'
+module "$side" Side unused '' 0
 set -- "$app" "$mid" "$leaf" "$side"
 log=$work/log
 out=$work/a.out
 cached() {
-    "$blade" --mode=dev --cache "$app" "$mid" "$leaf" "$side" -o "$out" 2>"$log"
+    cache_mode=$1; shift
+    "$blade" --mode="$cache_mode" --cache "$@" -o "$out" 2>"$log"
 }
 expect() {
     want=$1 got=0
@@ -99,7 +101,7 @@ expect() {
 }
 reject() {
     rm -f "$out"
-    expect "$1" cached
+    expect "$1" cached dev "$app" "$mid" "$leaf" "$side"
     [ ! -e "$out" ]
     controls=$((controls+1))
 }
@@ -107,6 +109,11 @@ counts() {
     [ "$(grep -c '^cache miss: ' "$log")" = "$1" ]
     [ "$(grep -c '^cache hit: ' "$log")" = "$2" ]
     checks=$((checks+2))
+}
+check_cache() {
+    misses=$1 hits=$2; shift 2
+    cached "$@"
+    counts "$misses" "$hits"
 }
 # Keep binary data out of shell variables, including NULs in SHA digests.
 part() {
@@ -120,8 +127,7 @@ trailer() {
 }
 "$blade" --mode=dev "$@" -o "$work/plain"
 [ ! -e "$api" ] && [ ! -e "$proof" ] || exit 1
-cached
-counts 4 0
+check_cache 4 0 dev "$@"
 same "$work/plain" "$out"
 expect 42 "$out"
 mkdir "$work/orig"
@@ -140,8 +146,7 @@ for f do
         same "$work/hash" "$work/chunk"
     done
 done
-cached
-counts 0 4
+check_cache 0 4 dev "$@"
 same "$work/plain" "$out"
 rm "$work"/*.biface "$work"/*.bproof
 "$boot/blade0" --mode=dev --cache "$leaf" "$mid" "$side" "$app" -o "$out" 2>"$log"
@@ -150,7 +155,7 @@ for f in "$work/orig/"*; do same "$f" "$work/${f##*/}"; done
 
 # Changed bytes, truncation, missing pair, symlink and re-sealed invalid proof.
 for f in "$api" "$proof"; do
-    printf X | dd of="$f" bs=1 seek=12 conv=notrunc status=none
+    printf X | dd of="$f" bs=1 seek=12 conv=notrunc 2>/dev/null
     reject 8
     cp "$work/orig/${f##*/}" "$f"
 done
@@ -158,14 +163,19 @@ done
 reject 8
 rm "$proof"
 reject 8
-ln -s "$work/orig/leaf.blade.bproof" "$proof"
+ln -s "$saved_proof" "$proof"
 reject 8
 rm "$proof"
-cp "$work/orig/leaf.blade.bproof" "$proof"
+cp "$saved_proof" "$proof"
 # BPROOF02 stores this four-word certificate in six bytes. Re-encode
 # the same words at full width, then corrupt a high byte of the rule.
 seal_proof() {
     { cat "$work/prefix"; "$work/digest" <"$work/prefix"; } >"$proof"
+}
+reject_proof() {
+    seal_proof
+    reject "$1"
+    cp "$saved_proof" "$proof"
 }
 [ "$(wc -c <"$proof")" -eq 110 ]
 {
@@ -177,59 +187,43 @@ seal_proof() {
     done
 } >"$work/prefix"
 seal_proof
-cached
-counts 0 4
+check_cache 0 4 dev "$@"
 same "$work/plain" "$out"
-printf '\001' | dd of="$work/prefix" bs=1 seek=81 conv=notrunc status=none
-seal_proof
-reject 6
-cp "$work/orig/leaf.blade.bproof" "$proof"
+printf '\001' | dd of="$work/prefix" bs=1 seek=81 conv=notrunc 2>/dev/null
+reject_proof 6
 # A re-sealed short record must not read into the trailer or next module.
 part "$proof" 0 76 >"$work/prefix"
-seal_proof
-reject 6
-cp "$work/orig/leaf.blade.bproof" "$proof"
+reject_proof 6
 # Keep every key and checksum valid, change only the kernel rule in record one.
 prefix "$proof" >"$work/prefix"
-printf '\377' | dd of="$work/prefix" bs=1 seek=74 conv=notrunc status=none
-seal_proof
-reject 6
-cp "$work/orig/leaf.blade.bproof" "$proof"
+printf '\377' | dd of="$work/prefix" bs=1 seek=74 conv=notrunc 2>/dev/null
+reject_proof 6
 { prefix "$proof"; printf 'trailing'; } >"$work/prefix"
-seal_proof
-reject 8
-cp "$work/orig/leaf.blade.bproof" "$proof"
+reject_proof 8
 leaf_body 0 '(/ 3 0)'
 reject 6
-same "$proof" "$work/orig/leaf.blade.bproof"
+same "$proof" "$saved_proof"
 # The caller can specialize a single-return body. Even a same-shape
 # change can affect proofs about the result. The second edit also adds
 # a new arithmetic obligation in Mid. Neither may replay stale proofs.
 for value in 42 '(+ 40 2)'; do
     leaf_body 0 "$value"
-    cached
-    counts 3 1
-    grep -Fxq "cache hit: $work/side.blade" "$log"
+    check_cache 3 1 dev "$@"
+    grep -Fxq "cache hit: $side" "$log"
     expect 43 "$out"
-    cached
-    counts 0 4
+    check_cache 0 4 dev "$@"
 done
 leaf_body 1 '(+ 40 2)'
-cached
-counts 3 1
-grep -Fxq "cache hit: $work/side.blade" "$log"
-"$blade" --mode=release --cache "$@" -o "$out" 2>"$log"
-counts 4 0
-"$blade" --mode=release --cache "$@" -o "$out" 2>"$log"
-counts 0 4
+check_cache 3 1 dev "$@"
+grep -Fxq "cache hit: $side" "$log"
+check_cache 4 0 release "$@"
+check_cache 0 4 release "$@"
 expect 43 "$out"
-module "$leaf" Leaf number Mid 41
-reject 8
-grep -q 'Cyclic module imports' "$log"
-module "$leaf" Leaf number "Side Side" 41
-reject 8
-module "$leaf" Leaf number Missing 41
-reject 8
+for imports in Mid 'Side Side' Missing; do
+    module "$leaf" Leaf number "$imports" 41
+    reject 8
+    if [ "$imports" = Mid ]; then grep -q 'Cyclic module imports' "$log"; fi
+done
 printf 'SHA-256 vectors, deterministic pairs, trust closure, replay and rejection passed\n'
 
 # Cached self-compilation must preserve both of the uncached fixed points.
@@ -239,7 +233,7 @@ for mode in dev release; do
     reference=$boot/blade1
     if [ "$mode" = release ]; then reference=$boot/blade_rel; fi
     for pass in cold hot; do
-        "$blade" --mode="$mode" --cache "$work/self/"*.blade -o "$out" 2>"$log"
+        cached "$mode" "$work/self/"*.blade
         same "$reference" "$out"
     done
 done
@@ -255,11 +249,9 @@ for policy in '' '(meta stack-fuel 1)' ''; do
     printf '(module Extra (export zed) (import) (fn zed (params) u64 %s (bounds (stack 64) (steps 64)) (body (return 0))))\n' \
         "$policy" >"$profile/side.blade"
     "$blade" --mode=release "$profile/"*.blade -o "$work/plain"
-    "$blade" --mode=release --cache "$profile/"*.blade -o "$out" 2>"$log"
-    counts 6 0
+    check_cache 6 0 release "$profile/"*.blade
     same "$work/plain" "$out"
-    "$blade" --mode=release --cache "$profile/"*.blade -o "$out" 2>"$log"
-    counts 0 6
+    check_cache 0 6 release "$profile/"*.blade
     same "$work/plain" "$out"
 done
 
