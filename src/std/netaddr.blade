@@ -26,7 +26,7 @@
 
   (fn number (params (s (slice u8)) (base u64)) u64
     (uses (read s))
-    (bounds (stack 72) (steps 311))
+    (bounds (stack 72) (steps 299))
 
     (body
       (when (or (== (len s) 0) (> (len s) 4)) (body (return 65536)))
@@ -37,22 +37,21 @@
       (for i 0 4
         (body
           (when (== i (len s)) (body (return value)))
-          (let byte (u64 (at s i)))
-          (if (and (>= byte 48) (<= byte 57))
-            (body
-              (set! value (+ (* value base) (- byte 48))))
-            (body
-              (let lower (| byte 32))
-              (when (or (== base 10) (or (< lower 97) (> lower 102)))
-                (body
-                  (return 65536)))
-              (set! value (+ (* value base) (- lower 87)))))))
+          (let c (u64 (at s i)))
+          (let lower (| c 32))
+          (let digit
+            (select
+              (and (>= c 48) (<= c 57))
+              (- c 48)
+              (select (and (>= lower 97) (<= lower 102)) (- lower 87) (u64 16))))
+          (when (>= digit base) (body (return 65536)))
+          (set! value (+ (* value base) digit))))
 
       (return value)))
 
   (fn dotted (params (s (slice u8))) u64
     (uses (read s))
-    (bounds (stack 168) (steps 6204))
+    (bounds (stack 160) (steps 6156))
 
     (body
       (var pos u64 0)
@@ -73,16 +72,17 @@
 
   (fn ipv6 (params (s (slice u8))) Address
     (uses (read s))
-    (bounds (stack 576) (steps 72781))
+    (bounds (stack 376) (steps 72168))
 
     (body
+      (var invalid Address)
       (var words (array u16 8))
       (var n u64 0)
       (var pos u64 0)
       (var gap u64 9)
       (when (== (at s 0) 58)
         (body
-          (when (!= (at s 1) 58) (body (return (Address 0 0 0 0))))
+          (when (!= (at s 1) 58) (body (return invalid)))
           (set! pos 2)
           (set! gap 0)))
       (for i 0 8
@@ -94,31 +94,27 @@
               (if (and (== end (len s)) (< (find part 0 46) (len part)))
                 (body
                   (let v4 (dotted part))
-                  (when (or (> n 6) (> v4 0xffffffff))
-                    (body
-                      (return (Address 0 0 0 0))))
+                  (when (or (> n 6) (> v4 0xffffffff)) (body (return invalid)))
                   (put words n (>> v4 16))
                   (put words (+ n 1) (u16 v4))
                   (set! n (+ n 2)))
                 (body
                   (let word (number part 16))
-                  (when (> word 65535) (body (return (Address 0 0 0 0))))
+                  (when (> word 65535) (body (return invalid)))
                   (put words n word)
                   (set! n (+ n 1))))
               (set! pos end)
               (when (< pos (len s))
                 (body
                   (set! pos (+ pos 1))
-                  (when (== pos (len s)) (body (return (Address 0 0 0 0))))
+                  (when (== pos (len s)) (body (return invalid)))
                   (when (== (at s pos) 58)
                     (body
-                      (when (!= gap 9) (body (return (Address 0 0 0 0))))
+                      (when (!= gap 9) (body (return invalid)))
                       (set! gap n)
                       (set! pos (+ pos 1))))))))))
 
-      (when (or (!= pos (len s)) (!= (== gap 9) (== n 8)))
-        (body
-          (return (Address 0 0 0 0))))
+      (when (or (!= pos (len s)) (!= (== gap 9) (== n 8))) (body (return invalid)))
       (var hi u64 0)
       (var lo u64 0)
       (let zeros (- 8 n))
@@ -134,15 +130,16 @@
 
   (fn parse-ip (params (text (slice u8))) Address
     (uses (read text))
-    (bounds (stack 744) (steps 80220))
+    (bounds (stack 512) (steps 79554))
     (spec
       (ensures (== result (address-or-invalid text))))
 
     (body
-      (when (or (< (len text) 2) (> (len text) 45)) (body (return (Address 0 0 0 0))))
+      (var invalid Address)
+      (when (or (< (len text) 2) (> (len text) 45)) (body (return invalid)))
       (when (< (find text 0 58) (len text)) (body (return (ipv6 text))))
       (let ip (dotted text))
-      (when (> ip 0xffffffff) (body (return (Address 0 0 0 0))))
+      (when (> ip 0xffffffff) (body (return invalid)))
       (return (Address 4 32 0 ip))))
 
   (fn valid (params (a (ref Address))) bool
@@ -176,18 +173,19 @@
 
   (fn parse-cidr (params (text (slice u8))) Address
     (uses (read text))
-    (bounds (stack 1024) (steps 81907))
+    (bounds (stack 696) (steps 81220))
     (spec
       (ensures (== result (network-or-invalid text))))
 
     (body
-      (when (> (len text) 49) (body (return (Address 0 0 0 0))))
+      (var invalid Address)
+      (when (> (len text) 49) (body (return invalid)))
       (let slash (find text 0 47))
-      (when (== slash (len text)) (body (return (Address 0 0 0 0))))
+      (when (== slash (len text)) (body (return invalid)))
       (let a (parse-ip (window text 0 slash)))
       (let start (+ slash 1))
       (let bits (number (window text start (- (len text) start)) 10))
-      (when (or (== a.family 0) (> bits a.bits)) (body (return (Address 0 0 0 0))))
+      (when (or (== a.family 0) (> bits a.bits)) (body (return invalid)))
       (return (network (ref a) bits))))
 
   (fn cidr-contains (params (outer (ref Address)) (inner (ref Address))) bool
@@ -210,28 +208,23 @@
 
   (fn digits (params (buf (mut-slice u8)) (pos u64) (value u64) (base u64)) u64
     (uses (write buf))
-    (bounds (stack 96) (steps 240))
+    (bounds (stack 56) (steps 152))
 
     (body
-      (var tmp (array u8 4))
-      (var n u64 0)
+      (var place u64 (* base (* base base)))
       (for i 0 4
         (body
-          (when (or (== i 0) (!= value 0))
+          (when (or (>= value place) (== place 1))
             (body
-              (put tmp i (at "0123456789abcdef" (% value base)))
-              (set! value (/ value base))
-              (set! n (+ n 1))))))
+              (put buf pos (at "0123456789abcdef" (% (/ value place) base)))
+              (set! pos (+ pos 1))))
+          (set! place (/ place base))))
 
-      (for i 0 4
-        (body
-          (when (< i n) (body (put buf (+ pos i) (at tmp (- n (+ i 1))))))))
-
-      (return (+ pos n))))
+      (return pos)))
 
   (fn write-v4 (params (buf (mut-slice u8)) (pos u64) (value u64)) u64
     (uses (write buf))
-    (bounds (stack 168) (steps 1116))
+    (bounds (stack 120) (steps 764))
 
     (body
       (for i 0 4
@@ -247,7 +240,7 @@
 
   (fn write-v6 (params (buf (mut-slice u8)) (hi u64) (lo u64)) u64
     (uses (write buf))
-    (bounds (stack 328) (steps 4101))
+    (bounds (stack 256) (steps 3045))
 
     (body
       (when (and (== hi 0) (== (>> lo 32) 65535))
@@ -293,18 +286,14 @@
 
   (fn render (params (a (ref Address)) (cidr bool) (out (mut-slice u8))) u64
     (uses (read a) (write out))
-    (bounds (stack 552) (steps 6369))
+    (bounds (stack 504) (steps 4864))
 
     (body
       (when (not (valid a)) (body (return 0)))
       (var buf (array u8 43))
-      (let b (network a (select cidr a.bits (u64 (select (== a.family 4) 32 128)))))
-      (var n u64 0)
-      (if (== b.family 4)
-        (body
-          (set! n (write-v4 buf 0 b.lo)))
-        (body
-          (set! n (write-v6 buf b.hi b.lo))))
+      (let b (select cidr (network a a.bits) (Address a.family a.bits a.hi a.lo)))
+      (var n u64
+        (select (== b.family 4) (write-v4 buf 0 b.lo) (write-v6 buf b.hi b.lo)))
       (when cidr
         (body
           (put buf n 47)
@@ -318,7 +307,7 @@
 
   (fn format-ip (params (a (ref Address)) (out (mut-slice u8))) u64
     (uses (read a) (write out))
-    (bounds (stack 592) (steps 6375))
+    (bounds (stack 544) (steps 4870))
     (spec
       (ensures
         (<= result (len out))
@@ -330,7 +319,7 @@
 
   (fn format-cidr (params (a (ref Address)) (out (mut-slice u8))) u64
     (uses (read a) (write out))
-    (bounds (stack 592) (steps 6375))
+    (bounds (stack 544) (steps 4870))
     (spec
       (ensures
         (<= result (len out))
