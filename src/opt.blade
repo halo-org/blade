@@ -63,10 +63,9 @@
 
     (body
       (let t (at code i))
-      (when (== (field t op) 25) (body (return (== (field t a) target))))
-      (when (== (field t op) 27) (body (return false)))
-      (return
-        (or (== (+ i 1) target) (and (== (field t op) 24) (== (field t b) target))))))
+      (when (== t.op 25) (body (return (== t.a target))))
+      (when (== t.op 27) (body (return false)))
+      (return (or (== (+ i 1) target) (and (== t.op 24) (== t.b target))))))
 
   (fn first-edge (params (code (slice Inst)) (end u64) (target u64)) u64
     (uses (read code))
@@ -95,8 +94,7 @@
       (let max 0xffffffffffffffff)
       (when (== op 3) (body (return (<= a (- max b)))))
       (when (== op 4) (body (return (>= a b))))
-      (when (== b 0) (body (return true)))
-      (return (<= a (/ max b)))))
+      (return (or (== b 0) (<= a (/ max b))))))
 
   (fn fold (params (op u64) (a u64) (b u64)) u64
     (bounds (stack 24) (steps 64))
@@ -108,6 +106,9 @@
       (when (== op 3) (body (return (+ a b))))
       (when (== op 4) (body (return (- a b))))
       (return (* a b))))
+
+  (meta forward-calls
+    "Planning visits each procedure once. A forward callee may have no plan yet. Check its verified flag and body extent before inspecting its original MIR.")
 
   (fn inline-small (params (fs (slice Proc)) (p (ref Proc)) (i u64)) unit
     (uses (read fs) (write p))
@@ -124,8 +125,8 @@
       (let g (ref (at fs id)))
       (when (not g.verified) (body (return unit)))
       (let code g.code)
-      (var j u64 1)
-      (when (== (field (at code j) op) 23) (body (set! j 2)))
+      (when (or (< g.end 5) (or (> g.end 6) (> g.end (len code)))) (body (return unit)))
+      (let j (+ 1 (u64 (== (field (at code 1) op) 23))))
       (when (!= g.end (+ j 4)) (body (return unit)))
       (for k 0 2
         (invariant (<= k 2))
@@ -155,7 +156,6 @@
       (let plan p.plan)
       (let s (ref (at plan i)))
       (let op s.op)
-      (when (or (< op 2) (> op 18)) (body (return unit)))
       (when (and (>= op 3) (<= op 5))
         (body
           (let a (ref (at plan s.a)))
@@ -164,19 +164,17 @@
             (body
               (set! s.imm (fold op a.imm b.imm))
               (set! s.op 2)))
-          (when (and (== s.op 5) (== b.op 2))
+          (let m b.imm)
+          (when (and (and (== s.op 5) (== b.op 2)) (and (> m 0) (== (& m (- m 1)) 0)))
             (body
-              (let m b.imm)
-              (when (and (> m 0) (== (& m (- m 1)) 0))
+              (var k u64 0)
+              (while (> (>> m k) 1)
+                (decreases (- 63 k))
                 (body
-                  (var k u64 0)
-                  (while (> (>> m k) 1)
-                    (decreases (- 63 k))
-                    (body
-                      (set! k (+ k 1))))
+                  (set! k (+ k 1))))
 
-                  (set! s.op 34)
-                  (set! s.imm k)))))))
+              (set! s.op 34)
+              (set! s.imm k)))))
       (for j (+ s.block 1) i
         (invariant (<= j i))
         (body
@@ -210,15 +208,19 @@
       (when (> use s.last) (body (set! s.last use)))
       (return revisit)))
 
+  (meta loop-intervals
+    "In reverse order a row belongs to a loop if a later jump targets it or an earlier row. Keep just the lowest jump target. Only literals and total binary ops on parameters may move to the prologue.")
+
   (fn demand (params (p (ref Proc))) unit
     (uses (write p))
-    (bounds (stack 208) (steps 67108864))
+    (bounds (stack 216) (steps 83886080))
     (spec
       (requires (verified-body p))
-      (ensures (all-live-operands-defined p)))
+      (ensures (all-live-operands-defined p) (only-total-invariant-lifts p)))
 
     (body
       (let plan p.plan)
+      (var header u64 p.end)
       (for pass 0 p.end
         (invariant (<= pass p.end))
         (body
@@ -229,9 +231,22 @@
             (body
               (set! i (- i 1))
               (let s (ref (at plan i)))
+              (let op s.op)
+              (when (and (== pass 0) (and (== op 25) (< s.a header)))
+                (body
+                  (set! header s.a)))
+              (when (and (== pass 0) (>= i header))
+                (body
+                  (set! s.lift
+                    (or
+                      (== op 2)
+                      (and
+                        (and (>= op 10) (<= op 18))
+                        (and
+                          (== (field (at p.code s.a) op) 1)
+                          (== (field (at p.code s.b) op) 1)))))))
               (when s.live
                 (body
-                  (let op s.op)
                   (let binary
                     (or (and (>= op 3) (<= op 19)) (or (== op 21) (== op 26))))
                   (let unary
@@ -257,39 +272,9 @@
 
       (return unit)))
 
-  (fn hoist (params (p (ref Proc))) unit
-    (uses (write p))
-    (bounds (stack 104) (steps 16777216))
-    (spec
-      (requires (verified-body p))
-      (ensures (only-total-invariant-lifts p)))
-
-    (body
-      (let code p.code)
-      (for latch 1 p.end
-        (invariant (< latch 258))
-        (body
-          (let t (ref (at code latch)))
-          (when (and (== t.op 25) (< t.a latch))
-            (body
-              (for i t.a latch
-                (invariant (<= i latch))
-                (body
-                  (let s (ref (at p.plan i)))
-                  (set! s.lift
-                    (or
-                      (== s.op 2)
-                      (and
-                        (and (>= s.op 10) (<= s.op 18))
-                        (and
-                          (== (field (at code s.a) op) 1)
-                          (== (field (at code s.b) op) 1)))))))))))
-
-      (return unit)))
-
   (fn optimize (params (fs (slice Proc)) (p (ref Proc)) (release bool)) bool
     (uses (read fs) (write p))
-    (bounds (stack 320) (steps 134217728))
+    (bounds (stack 328) (steps 134217728))
     (spec
       (requires (<= (len fs) 64) (verified-body p))
       (ensures
@@ -333,7 +318,7 @@
             (body
               (when (> t.aux 6) (body (return false)))
               (when release (body (call inline-small fs p i)))))
-          (when (and release (!= op 22)) (body (call simplify p i)))
+          (when (and release (and (>= op 2) (<= op 18))) (body (call simplify p i)))
           (when
             (or
               (and (== op 1) (>= t.a 3))
@@ -343,8 +328,5 @@
           (set! s.live
             (and (<= op 28) (or (not release) (and (>= op 21) (!= op 26)))))))
 
-      (when release
-        (body
-          (call demand p)
-          (call hoist p)))
+      (when release (body (call demand p)))
       (return true))))
