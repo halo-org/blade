@@ -442,7 +442,7 @@
       (return (w-op o 32 j))))
 
   (meta slice-abi
-    "The declaration and code passes bind the same slots. Checked slice arguments occupy consecutive address and length locals. Check the entire extent at entry before any address calculation. A single scratch local keeps an index evaluated exactly once across the unsigned bounds test."
+    "The declaration and code passes bind the same slots. Checked slice arguments occupy consecutive address and length locals. Check the entire extent at entry before any address calculation. A scratch local preserves a computed index across the unsigned bounds test. For standalone slices, check a literal index directly and use its byte offset in the memory instruction. A valid index lies within the checked extent, so truncation of an oversized offset is unreachable. Effect handlers retain the scratch local for their stack contract."
     "Bounds checks emit i32.gt_u or i32.ge_u; if void; unreachable; end, in emission order.")
 
   (const TrapAbove u64 0x0b0040044b)
@@ -681,13 +681,19 @@
       (return (byte o op))))
 
   (meta pair-results
-    "Only the internal checked path can supply exit masks. Keep the ordinary source result independent of ABI arity. A pair carries payload then tag, including a zero payload for unit. Save both to fresh locals, validate the tag before projection, and immediately return each non-local exit. A branch to the lexical answer block discards operands evaluated within the subject while preserving values below it.")
+    "Only the internal checked path can supply exit masks. Keep the ordinary source result independent of ABI arity. A pair carries payload then tag, including a zero payload for unit. Save both to fresh locals, validate the tag before projection, and immediately return each non-local exit. A branch to the lexical answer block discards operands evaluated within the subject while preserving values below it."
+    "For the common tag set {0, 1}, test 1 == (tag | 1). This checks every upper bit with one tag read and retains the three-operand peak of the general membership test.")
 
   (fn w-tags (params (o (ref Buffer)) (tag u64) (mask u64) (normal bool)) unit
     (uses (write o))
     (bounds (stack 168) (steps 1099511627776))
 
     (body
+      (when (and normal (== mask 1))
+        (body
+          (call w-op o 65 1)
+          (call w-op o 32 tag)
+          (return (le o 0x46720141 4))))
       (var any bool normal)
       (when normal
         (body
@@ -843,10 +849,17 @@
         (body
           (let store (== k 47))
           (let width (w-value c a (w-pick store WriteBase ReadBase)))
-          (if (and (not c.checked) (and (!= width 0) (== (w-kind c b) TokInteger)))
+          (if (and (not c.effects) (and (!= width 0) (== (w-kind c b) TokInteger)))
             (body
-              (set! offset (* width (w-number c b)))
-              (call w-require c b (<= offset 4294967295)))
+              (set! offset (w-number c b))
+              (when c.checked
+                (body
+                  (call w-op o 65 offset)
+                  (call w-value c a Length)
+                  (call le o TrapAtOrAbove 5)))
+              (set! offset (* width offset))
+              (call w-require c b (or c.checked (<= offset 4294967295)))
+              (set! offset (u32 offset)))
             (body
               (call w-expr c b 1)
               (when c.checked
@@ -907,7 +920,7 @@
           (call w-expr c a 1)
           (call le o 0x0b00400445 5)
           (return unit)))
-      (when (and c.effects (or (== k 50) (== k TokEscape)))
+      (when (or (== k 50) (and c.effects (== k TokEscape)))
         (body
           (var tag u64 0)
           (var empty bool (== c.result 0))
@@ -921,19 +934,12 @@
             (body
               (when (not (and (== (w-kind c a) TokName) (w-is c a "unit")))
                 (body
+                  (call w-require c a c.effects)
                   (call w-expr c a 0)))
               (when (!= c.exits 0) (body (call w-op o 65 0))))
             (body
               (call w-expr c a 1)))
           (when (!= c.exits 0) (body (call w-op o 65 tag)))
-          (when (not tail) (body (call byte o 15)))
-          (return unit)))
-      (when (== k 50)
-        (body
-          (when (== c.result 0)
-            (body
-              (call w-require c a (and (== (w-kind c a) TokName) (w-is c a "unit")))))
-          (when (== c.result 1) (body (call w-expr c a 1)))
           (when (not tail) (body (call byte o 15)))
           (return unit)))
       (when (or (== k 23) (== k 47)) (body (return (w-expr c i 0))))
