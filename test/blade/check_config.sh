@@ -9,7 +9,7 @@ set -- src/std/io.blade src/std/utf8.blade
 ./check.sh --built "$bin" "$@" "$lib" "$suite" >"$d/view"
 grep -Fxq 'trust Config' "$d/view"
 if grep -Eq 'linux|\(axiom |\(mmap |\(syscall[0-9]|\(heap [1-9]' "$lib"; then exit 1; fi
-"$bin/blade_rel" audit --status "$lib" >"$d/status"
+"$bin/blade_rel" audit --status "$@" "$lib" >"$d/status"
 grep -Fq 'ensures [proved] (<= result 5)' "$d/status"
 
 runs=0 audits=0 controls=0
