@@ -32,23 +32,55 @@ for name do
     checks=$((checks + 1))
 done
 
-# Check the exit-status clauses on the three entry points. This is
-# separate from checking costs and machine code with all imports linked.
-"$blade" audit --strict examples/b2sum.blade examples/hexdump.blade examples/nl.blade \
-    >"$d/contracts" 2>"$d/status" || { cat "$d/status" >&2; exit 1; }
-expect_output 3 grep -Fc 'ensures [proved] (<= result 1)' "$d/contracts"
+# Audit each alternative with its actual providers. Strict reports imported
+# obligations too. Fail on any unproved export outside of these dependencies,
+# and require both the application and the forwarding entry to prove status.
+app() {
+    case $1 in
+        wc) set -- "$1" ;;
+        sha256sum) set -- "$1" src/std/sha256.blade ;;
+        b2sum) set -- "$1" src/std/blake2s.blade ;;
+        nl) set -- "$1" src/std/io.blade src/std/entry/stream.blade ;;
+        hexdump) set -- "$1" src/std/entry/stream.blade ;;
+    esac
+    name=$1; shift
+    set -- "examples/$name.blade" "$@" src/std/host.blade src/std/entry/host_linux.blade
+    if [ "$mode" != audit ]; then
+        "$cc" "$mode" --nonfunc "$@" -o "$d/$name"
+        return
+    fi
+    rc=0
+    "$blade" audit --strict "$@" >"$d/contracts" 2>"$d/status" || rc=$?
+    case $rc in 0|6) ;; *) cat "$d/status" >&2; exit 1 ;; esac
+    exported=no app_proved=0 main_proved=0
+    while IFS= read -r line; do
+        case $line in
+            'private '*) exported=no ;;
+            'export fn App.app') exported=app ;;
+            'export fn LinuxHost.main') exported=main ;;
+            'export '*Blake2s.*|'export '*Io.*|'export '*Stream.*) exported=dependency ;;
+            'export '*) fail "unexpected export: $line" ;;
+            '  ensures [proved] (<= result 1)')
+                case $exported in
+                    app) app_proved=$((app_proved+1)) ;;
+                    main) main_proved=$((main_proved+1)) ;;
+                esac ;;
+            '  bounds '*) ;;
+            *'[unproved]'*) case $exported in app|main) fail "$line" ;; esac ;;
+        esac
+    done <"$d/contracts"
+    [ "$app_proved" = 1 ] && [ "$main_proved" = 1 ] || fail "unproved status in $name"
+}
+mode=audit
+for name in b2sum hexdump nl; do app "$name"; done
 checks=$((checks + 3))
 
 # Verify Dev and audited Release. Also run raw Release for output parity only.
 for mode in --mode=dev build --mode=release; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
-    "$cc" "$mode" --nonfunc examples/wc.blade -o "$d/wc"
-    "$cc" "$mode" --nonfunc examples/sha256sum.blade src/std/sha256.blade -o "$d/sha256sum"
-    "$cc" "$mode" --nonfunc examples/b2sum.blade src/std/blake2s.blade -o "$d/b2sum"
-    "$cc" "$mode" --nonfunc examples/hexdump.blade src/std/io.blade -o "$d/hexdump"
-    "$cc" "$mode" --nonfunc examples/nl.blade src/std/io.blade -o "$d/nl"
     for name do
+        app "$name"
         exe=$d/$name
         if [ "$mode" != --mode=release ]; then
             "$blade" verify "$exe"

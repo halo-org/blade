@@ -1,0 +1,90 @@
+(module NativeHost
+  (export linux-file linux-count linux-arg linux-ns linux-log)
+  (import Host HostData)
+
+  (meta console
+    "The Console binding in entry/host_linux.blade forwards directly to the single-attempt primitives. Clients opt into these other services separately.")
+
+  (fn linux-file (params (path (slice u8)) (dst (mut-slice u8))) i64
+    (uses linux (read path) (write dst))
+    (bounds (stack 4608) (steps 262400))
+    (spec
+      (ensures (file-prefix-or-error path dst result)))
+
+    (body
+      (let error (i64 0xffffffffffffffff))
+      (when (not (valid-path path)) (body (return error)))
+      (var name (array u8 4096))
+      (call copy-prefix path name)
+      (put name (len path) 0)
+      (let fd (openat 4294967196 name 0 0))
+      (when (< fd 0) (body (return error)))
+      (let n (select (> (len dst) 4096) (u64 4096) (len dst)))
+      (let got (read fd (window dst 0 n)))
+      (when (!= (close fd) 0) (body (return error)))
+      (return got)))
+
+  (fn linux-count (params) u64
+    (uses linux)
+    (bounds (stack 64) (steps 32))
+    (spec
+      (ensures (argument-count result)))
+
+    (body
+      (when (== (argc) 0) (body (return 0)))
+      (return (- (argc) 1))))
+
+  (fn linux-arg (params (index u64) (dst (mut-slice u8))) i64
+    (uses linux (write dst))
+    (bounds (stack 288) (steps 131232))
+    (spec
+      (ensures (argument-or-error index (old dst) dst result)))
+
+    (body
+      (when (>= index (linux-count)) (body (return (i64 0xffffffffffffffff))))
+      (let arg (argv (+ 1 index)))
+      (let n (len arg))
+      (when (> n 4096) (body (return (i64 0xffffffffffffffff))))
+      (when (> n (len dst)) (body (return (i64 0xffffffffffffffff))))
+      (for i 0 n
+        (body
+          (put dst i (at arg i))))
+
+      (return (i64 n))))
+
+  (fn linux-log (params (level u64) (tag (slice u8)) (value u64)) bool
+    (uses linux (read tag))
+    (bounds (stack 224) (steps 3072))
+    (spec
+      (ensures (implies result (sent-event stderr level tag value))))
+
+    (body
+      (var line (array u8 32))
+      (let n (log-line level tag value line))
+      (when (== n 0) (body (return false)))
+      (var pos u64 0)
+      (for i 0 32
+        (invariant (<= i 32))
+        (body
+          (let left (- n pos))
+          (let sent (write 2 (window line pos left)))
+          (when (or (<= sent 0) (> (u64 sent) left)) (body (return false)))
+          (set! pos (+ pos (u64 sent)))
+          (when (== pos n) (body (return true)))))
+
+      (return false)))
+
+  (fn linux-ns (params) u64
+    (uses linux)
+    (bounds (stack 64) (heap 0) (steps 51))
+    (spec
+      (ensures (or (== result ClockFailed) (monotonic-time result))))
+
+    (body
+      (var ts (array u64 2))
+      (when (!= (clock_gettime 1 ts) 0) (body (return ClockFailed)))
+      (let sec (at ts 0))
+      (let ns (at ts 1))
+      (when (>= ns 1000000000) (body (return ClockFailed)))
+      (when (> sec (/ (- (- ClockFailed 1) ns) 1000000000)) (body (return ClockFailed)))
+      (return (+ (* sec 1000000000) ns)))))

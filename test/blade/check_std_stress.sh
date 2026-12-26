@@ -19,7 +19,7 @@ trap 'exit 1' HUP INT TERM
 suite=test/blade/std_stress.blade
 "$boot/blade_rel" fmt "$suite" >"$d/fmt"
 cmp "$suite" "$d/fmt"
-set -- src/std/linux.blade src/std/io.blade src/std/ct.blade src/std/sha256.blade \
+set -- src/std/linux.blade src/std/io.blade src/std/fd_io.blade src/std/ct.blade src/std/sha256.blade \
     src/std/hmac.blade src/std/chacha20.blade src/std/slab.blade src/std/ring.blade \
     src/std/sort.blade "$suite"
 "$boot/blade_rel" core "$@"
