@@ -95,14 +95,27 @@
 
       (return (text ")"))))
 
-  (fn checks (params (f Source) (owner u64) (name (slice u8))) unit
-    (uses linux (read f name))
+  (struct Oracle
+    (data Source)
+    (cursor u64)
+    (stop u64))
+
+  (fn claim (params (o (ref Oracle)) (key (slice u8))) u64
+    (uses linux (write o) (read key))
+    (bounds (stack 4096) (steps 1073741824))
+
+    (body
+      (let j o.cursor)
+      (call need (< j o.stop) "missing runtime predicate")
+      (call need (same (word o.data j) key) "unexpected runtime predicate")
+      (set! o.cursor (end o.data j))
+      (return j)))
+
+  (fn checks (params (f Source) (clauses u64) (pre bool)) unit
+    (uses linux (read f))
     (bounds (stack 262144) (steps 1099511627776))
 
     (body
-      (let pre (same name "requires"))
-      (let clauses (slot f owner name))
-      (when (== clauses 0) (body (return (need pre "missing loop invariant"))))
       (var j u64 (+ clauses 1))
       (while (< j (end f clauses))
         (body
@@ -118,8 +131,9 @@
 
       (return unit)))
 
-  (fn statements (params (f Source) (body-id u64) (post (slice u8))) unit
-    (uses linux (read f post))
+  (fn statements (params (f Source) (body-id u64) (post (slice u8)) (o (ref Oracle)))
+    unit
+    (uses linux (read f post) (write o))
     (bounds (stack 524288) (steps 1125899906842624))
 
     (body
@@ -139,31 +153,33 @@
                 (call text " (+ 1")
                 (call emit f stop false)
                 (call text ") (body")
-                (call checks f i "invariant")
+                (let test (claim o "check-for"))
+                (call checks o.data test false)
                 (call text " (when (<")
                 (call emit f p false)
                 (call emit f stop false)
                 (call text ") (body")
-                (call statements f (slot f i "body") post)
+                (call statements f (slot f i "body") post o)
                 (call text "))))")))
             (on (== k TokWhile)
               (body
                 (let dec (slot f i "decreases"))
                 (call need (!= dec 0) "missing measure")
-                (call checks f i "invariant")
+                (let test (claim o "check-while"))
+                (call checks o.data test false)
                 (call text " (while")
                 (call emit f p false)
                 (call text " (body (let before-")
                 (call report i)
                 (call emit f (+ 1 dec) true)
                 (call text ")")
-                (call statements f (slot f i "body") post)
+                (call statements f (slot f i "body") post o)
                 (call text " (assert (<")
                 (call emit f (+ 1 dec) true)
                 (call text " before-")
                 (call report i)
                 (call text "))")
-                (call checks f i "invariant")
+                (call checks o.data test false)
                 (call text "))")))
             (on (or (== k TokIf) (== k TokWhen))
               (body
@@ -174,7 +190,7 @@
                 (while (< j (end f i))
                   (body
                     (call text " (body")
-                    (call statements f j post)
+                    (call statements f j post o)
                     (call text ")")
                     (set! j (end f j))))
 
@@ -188,19 +204,26 @@
 
       (return unit)))
 
-  (fn instrument (params (f Source) (d u64)) unit
-    (uses linux (read f))
+  (fn instrument (params (f Source) (d u64) (cases Source)) unit
+    (uses linux (read f cases))
     (bounds (stack 1048576) (steps 1152921504606846976))
 
     (body
       (let name (word f (+ d 1)))
       (let b (slot f d "body"))
-      (let spec (slot f d "spec"))
       (let proof (slot f d "proof"))
-      (call need
-        (and
-          (and (!= spec 0) (!= proof 0))
-          (and (== (end f spec) proof) (== (end f proof) b))) name)
+      (call need (and (!= proof 0) (== (end f proof) b)) name)
+      (var row u64 4)
+      (var oracle Oracle)
+      (while (< row (len cases.tree))
+        (body
+          (when (same name (word cases (+ row 1)))
+            (body
+              (call need (== oracle.stop 0) "duplicate oracle")
+              (set! oracle (Oracle cases (+ row 2) (end cases row)))))
+          (set! row (end cases row))))
+
+      (call need (!= oracle.stop 0) name)
       (call text " (fn")
       (var j u64 (+ d 1))
       (while (< j b)
@@ -209,7 +232,8 @@
           (set! j (end f j))))
 
       (call text " (body")
-      (call checks f spec "requires")
+      (let input (claim (ref oracle) "check-input"))
+      (call checks cases input true)
       (var post (slice u8) "")
       (when (same name "quicksort")
         (body
@@ -233,7 +257,8 @@
             " (var history (array u32 584)) (var expected (array u32 8)) (call snapshot state expected) (call capture expected K block history)")
           (set! post
             " (for index 0 8 (body (assert (== (at state index) (at expected index)))))")))
-      (call statements f b post)
+      (call statements f b post (ref oracle))
+      (call need (== oracle.cursor oracle.stop) "unused runtime predicate")
       (return (text "))\n"))))
 
   (fn main (params) u64
@@ -247,6 +272,11 @@
       (let nn (parse (window ts 0 (lex raw ts)) ns))
       (call need (> nn 0) (argv 1))
       (let f (Source raw (window ns 0 nn)))
+      (let tests (load "test/blade/runtime_checks.blade" 65536))
+      (let arena (view-as Node (mmap 1310720)))
+      (let n (parse (window ts 0 (lex tests ts)) arena))
+      (call need (> n 0) "runtime checks")
+      (let cases (Source tests (window arena 0 n)))
       (call text "(module ")
       (call text (word f 1))
       (let exports (+ 2 (u64 (== (kind f 2) TokPure))))
@@ -257,7 +287,7 @@
         (body
           (if (== (kind f i) TokFn)
             (body
-              (call instrument f i))
+              (call instrument f i cases))
             (body
               (call emit f i false)))
           (set! i (end f i))))

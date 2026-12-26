@@ -52,6 +52,6 @@ for mode in --mode=dev build --mode=release; do
     runs=$((runs + 1))
     reject 'slice index' '(at src (copy-bytes dst src))'
     reject 'slice index' '(at dst (fill-bytes dst 1))'
-    reject requires '(fill-bytes large 1)'
+    reject requires '(compare-bytes large src)'
 done
 printf 'bytes_runs=%d bytes_controls=%d\n' "$runs" "$controls"

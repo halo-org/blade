@@ -177,8 +177,16 @@ if grep -Eq '[(](body|proof|field) |[(]tag [A-Za-z_][A-Za-z0-9_]* [A-Za-z_][A-Za
 else
     [ "$?" -eq 1 ]
 fi
-grep -Fq 'Result.Ok' "$tmp/all"
-grep -Fq 'a.used' "$tmp/all"
+# Dotted field names, enum tags and compact headers need not depend
+# on a library carrying a particular specification.
+cat >"$tmp/names" <<'BLADE'
+(module Names (export run) (import)
+  (fn run (params (a Arena)) Result (bounds (stack 32) (steps 16))
+    (spec (ensures (if-ok (field a used) (tag Result Ok))))
+    (body (return a))))
+BLADE
+"$blade" audit "$tmp/names" >"$tmp/names-view"
+grep -Fq '(if-ok a.used Result.Ok)' "$tmp/names-view"
 grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/all"
 count=$(($# + fixtures))
 printf 'native_files=%d core_files=%d full_s1_only=%d audit_files=%d\n' \
@@ -187,7 +195,7 @@ printf 'compact (lines words bytes): '; wc -lwc <"$tmp/all"
 
 # Closed developer sets reject unknown imports and noncanonical bytes.
 ./check.sh --built "$D" >"$tmp/public" 2>"$tmp/summary"
-grep -Eq '^proved_clauses=[0-9]+ unproved_clauses=[0-9]+ ' "$tmp/summary"
+grep -Eq '^proved_clauses=[1-9][0-9]* unproved_clauses=0 unproved_export_clauses=0 ' "$tmp/summary"
 grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/public"
 ./check.sh --built "$D" --full --external std --external vec grammar/examples >"$tmp/view"
 grep -Fq 'trust Elf64 Elf64.put8' "$tmp/view"
@@ -259,17 +267,30 @@ reject 6 audit --status "$offsets" "$tmp/past"
 reject 6 audit --strict "$offsets" "$tmp/past"
 grep -Fq 'Unproved VC: requires past:' "$tmp/error"
 # A closed-loop bound is not evidence of the functional specification.
-report 6 src/std/chacha20.blade
+report 0 src/std/chacha20.blade
 line '  invariant [proved] (<= (+ 13 i) (len input))'
 line '  invariant [proved] (<= (+ 16 (* 4 i)) 32)'
-line '  ensures [unproved] (== out (rfc8439.block key counter nonce))'
-# The standard library harness supplies a concrete 66-word queue.
-report 6 src/std/ring.blade
+# Reinsert unverified claims as negative fixtures, never source contracts.
+cat >"$tmp/queue" <<'BLADE'
+(module Queue (export init) (import)
+  (fn init (params (r (mut-slice u64))) unit (uses (write r))
+    (bounds (stack 48) (steps 32))
+    (spec (requires (== (len r) 66)) (ensures (ring_valid r)))
+    (body (put r 0 0) (return unit))))
+BLADE
+cat >"$tmp/client" <<'BLADE'
+(module Client (export) (import Queue)
+  (fn make (params) unit (bounds (stack 1024) (steps 64))
+    (body (var r (array u64 66)) (call init r) (return unit))))
+BLADE
+report 6 "$tmp/queue"
 line '  requires [unproved] (== (len r) 66)'
-report 6 src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade \
-    src/std/ring.blade src/std/sort.blade test/blade/std_test.blade
+report 6 "$tmp/queue" "$tmp/client"
 line '  requires [proved] (== (len r) 66)'
 line '  ensures [unproved] (ring_valid r)'
+report 0 src/std/ring.blade
+report 6 src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade     src/std/ring.blade src/std/sort.blade test/blade/std_test.blade
+line '  requires [unproved] (linux-process)'
 # Mixed clauses, one missed call or return, and an abstract loop.
 report 6 test/blade/audit_partial.blade
 line '  inv [unproved] (<= self.used 32)'
@@ -282,8 +303,9 @@ line '  requires [unproved] (<= x 9)'
 line '  ensures [unproved] (== result 9)'
 line '  invariant [proved] (<= i n)'
 line 'proved_clauses=3 unproved_clauses=9 unproved_export_clauses=9 unproved_bounds=8'
-report 6 src/cache.blade
-line '  ensures [unproved] (== out (sha256.digest input))'
+report 0 src/cache.blade
+line '  requires [proved] (== (len out) 32)'
+reject 6 audit --honest "$tmp/queue" "$tmp/client"
 # A symbolic endpoint is captured once. The source invariant still names
 # the live local, so writes and escapes rule out the cursor proof.
 cursor() {

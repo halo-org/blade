@@ -82,13 +82,14 @@ for file in "$@"; do
     "$d/headers" <"$file" >"$d/header-view"
     n=$(grep -c '^  (fn ' "$file")
     matches "$n" '(fn ' "$d/header-view"
-    matches "$n" '(spec' "$d/header-view"
-    matches "$n" '^    (spec' "$file"
+    specs=$(grep -c '^    (spec' "$file") || [ "$?" = 1 ]
+    emitted=$(grep -c '(spec' "$d/header-view") || [ "$?" = 1 ]
+    [ "$specs" -eq "$emitted" ] || fail "specification erasure: $file"
     matches "$n" '^    (proof' "$file"
     case $file in *ct.blade|*sha256.blade) matches "$n" '(meta ct true)' "$file" ;; esac
 done
 
-# Check the source predicates separately from the uninstrumented trace run.
+# Run the executable oracle predicates separately from the uninstrumented trace run.
 mkdir "$d/guards"
 "$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade test/blade/support.blade \
     test/blade/contract_source.blade test/blade/library_monitor.blade -o "$d/monitor"
@@ -104,7 +105,7 @@ cmp "$d/checked-data" "$d/expected"
 "$blade" --mode=dev "$@" test/blade/support.blade test/blade/library_trace.blade -o "$d/observed"
 for variant in zero noise equal first middle last; do "$d/observed" "$variant"; done
 printf 'library_checked_replays=%s\n' "$checks"
-# Require the precise exit from the parsed requires clause, not a bounds
+# Require the precise exit from the runtime input check, not a bounds
 # trap or a plausible ordinary return. Use runtime lengths so the call
 # reaches that clause instead of being rejected by static range analysis.
 cat_program() {

@@ -26,7 +26,7 @@ for mode in --mode=dev build --mode=release; do
     expect 255 "$d/test" oversize search
 done
 
-# Replay the source invariants. Invalid inputs must fail the precondition
+# Replay the executable loop predicates. Invalid inputs must fail the precondition
 # itself, not just trap later in the implementation.
 "$cc" --mode=release src/lex.blade src/parse.blade src/fmt.blade test/blade/support.blade \
     test/blade/contract_source.blade test/blade/library_monitor.blade -o "$d/monitor"
@@ -64,6 +64,21 @@ reject 1024 64 1 53
 grep -q '^steps budget: main$' "$d/err"
 reject 32 100000000 1 8
 grep -Fq 'CFG peak requires' "$d/err"
+# This contract belongs to a closed negative test. Without a caller it
+# could not honestly appear on an open library export.
+while IFS= read -r line; do
+    printf '%s
+' "$line"
+    case $line in
+        '  (fn quicksort-u64 '*) insert=yes ;;
+        '    (bounds '*)
+            if [ "${insert:-no}" = yes ]; then
+                echo '    (spec (requires (<= (len a) 1024)))'
+                insert=no
+            fi ;;
+    esac
+done <"$lib" >"$d/precondition"
+lib=$d/precondition
 reject 10240 100000000 1025 6
 grep -q '^Unproved VC: requires main:' "$d/err"
 printf 'sort_u64_permutations=5040 sort_u64_audits=%d sort_u64_controls=%d\n' "$audits" "$controls"

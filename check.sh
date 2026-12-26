@@ -87,6 +87,8 @@ check_group() {
         "$blade" fmt "$file" >"$tmp/fmt"
         cmp "$file" "$tmp/fmt" >&2 || { rc=$?; echo "not canonical: $file" >&2; exit "$rc"; }
     done
+    # Require closed evidence on both source groups during migration.
+    if [ "$count" = 0 ]; then set -- --honest "$@"; fi
     audit_pair "$@"
     while read -r tag name rest; do
         case $tag in
@@ -115,6 +117,10 @@ EOF
         case $n in ''|*[!0-9]*|0?*) exit 1 ;; esac
     done
     [ "$summary" = "proved_clauses=$p unproved_clauses=$u unproved_export_clauses=$e unproved_bounds=$b" ]
+    if [ "$count" = 0 ] && [ "$u:$e" != 0:0 ]; then
+        echo "incomplete source proofs: $summary" >&2
+        exit 1
+    fi
     proved=$((proved + p))
     unproved=$((unproved + u))
     unproved_export=$((unproved_export + e))
