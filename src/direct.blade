@@ -4436,11 +4436,11 @@
       (return 0)))
 
   (meta constant-rhs
-    "A typed left operand determines the width and signedness. Values 0..127 fit every integer type, so the constant's declared conversion is an identity. Resolve only unshadowed declarations and preserve the original operand for all other cases.")
+    "A typed left operand determines the width and signedness. Values 0..127 fit every integer type, so the constant's declared conversion is an identity. Never hide a wider declared type by folding it, even when its value fits. Resolve only unshadowed declarations.")
 
-  (fn constant-rhs (params (c (ref Driver)) (id u64)) u64
+  (fn constant-rhs (params (c (ref Driver)) (id u64) (left u64)) u64
     (uses (read c))
-    (bounds (stack 1176) (steps 35184372088832))
+    (bounds (stack 1256) (steps 35184372088832))
 
     (body
       (when (or (== (at c.symbol id) c.unit-name) (!= (find-slot c id) 0))
@@ -4452,7 +4452,12 @@
       (when (and (== (kind c (+ d 2)) TokName) (== (kind c v) TokInteger))
         (body
           (let t (primitive (word c (+ d 2))))
-          (when (and (and (>= t 2) (<= t 9)) (< (number c v) 128)) (body (return v)))))
+          (when
+            (and
+              (and (>= t 2) (<= t 9))
+              (and (< (number c v) 128) (<= (width c t) (width c left))))
+            (body
+              (return v)))))
       (return id)))
 
   (meta frame-comparison
@@ -4460,7 +4465,7 @@
 
   (fn frame-compare (params (c (ref Driver)) (a u64) (b u64)) u64
     (uses (write c))
-    (bounds (stack 1264) (steps 70368744177664))
+    (bounds (stack 1352) (steps 70368744177664))
 
     (body
       (let index (find-slot c a))
@@ -4469,7 +4474,7 @@
       (let t slot.ty)
       (when (or (or (< t 1) (> t 9)) (or (== t 3) (== t 7))) (body (return 0)))
       (var v u64 b)
-      (when (== (kind c b) TokName) (body (set! v (constant-rhs c b))))
+      (when (== (kind c b) TokName) (body (set! v (constant-rhs c b t))))
       (when (!= (kind c v) TokInteger) (body (return 0)))
       (let n (number c v))
       (when (>= n 0x80000000) (body (return 0)))
@@ -4486,6 +4491,55 @@
       (call offset o 0x3d slot.pos)
       (call le o n (+ 1 (* 3 (u64 (>= n 128)))))
       (return t)))
+
+  (meta operand-width
+    "Check in source order, not register order. A typed left operand sets the result width. A shift count is not a value operand. For unsized integers selected into a smaller range, accept fitting literals and combinations that preserve the range: bitwise operators and either arm of select. Other unsized expressions need a cast.")
+
+  (fn narrow-operand (params (c (ref Driver)) (id u64) (t u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1184) (steps 140737488355328))
+
+    (body
+      (when (== t 5) (body (return unit)))
+      (let limit (maximum (u32 t)))
+      (var i u64 id)
+      (let end (next c id))
+      (while (< i end)
+        (decreases (- end i))
+        (body
+          (let k (kind c i))
+          (if (and (== k TokHead) (equal (word c i) "select"))
+            (body
+              (set! i (next c (+ i 1))))
+            (body
+              (when (not (or (or (== k 2) (== k 14)) (== k 64)))
+                (body
+                  (when (or (!= k TokInteger) (> (number c i) limit))
+                    (body
+                      (call die-type c i 28 "narrow integer operand, use explicit cast"
+                        t 11)))))
+              (set! i (+ i 1))))))
+
+      (return unit)))
+
+  (fn check-width (params (c (ref Driver)) (id u64) (a u64) (b u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1240) (steps 281474976710656))
+
+    (body
+      (when (== a 11)
+        (body
+          (when (and (>= b 2) (<= b 9)) (body (call narrow-operand c (+ id 1) b)))
+          (return unit)))
+      (when (or (< a 2) (> a 9)) (body (return unit)))
+      (let k (kind c id))
+      (when (or (== k 8) (== k 13)) (body (return unit)))
+      (let right (next c (+ id 1)))
+      (when (== b 11) (body (return (narrow-operand c right a))))
+      (when (and (and (>= b 2) (<= b 9)) (> (width c b) (width c a)))
+        (body
+          (call die-type c right 28 "narrow integer operand, use explicit cast" a b)))
+      (return unit)))
 
   (fn arith (params (c (ref Driver)) (id u64) (flags bool)) u64
     (uses (write c))
@@ -4529,7 +4583,8 @@
           (and (not immediate) (and (not c.tuned) (<= t 9)))
           (and (== (kind c b) TokName) (or (== k 3) (!= alu 0))))
         (body
-          (set! b (constant-rhs c b))))
+          (set! b (constant-rhs c b t))
+          (when (== (kind c b) TokInteger) (body (set! rhs t)))))
       (when (and (not immediate) (== (kind c b) TokInteger))
         (body
           (let imm (imm8-op k alu))
@@ -4619,7 +4674,7 @@
                   (call le o 0x58c18948 4))
                 (body
                   (call le o 0x589148 3)))))))
-      (when (and swap (== (kind c b) TokName))
+      (when swap
         (body
           (let tmp t)
           (set! t rhs)
@@ -4643,6 +4698,7 @@
           (call die-msg c id 28
             "arithmetic or comparison operator requires scalar operands"
             "right operand is not a scalar" "")))
+      (when (< op 13) (body (call check-width c id t rhs)))
       (when (== t 11) (body (set! t rhs)))
       (let signed (and (>= t 6) (<= t 9)))
       (when (== alu 0x39)
