@@ -54,7 +54,8 @@ sum_status() {
 '         "$p" "$u" "$e" "$b"
 }
 grep -v '^proved_clauses=' "$d/compiler" >"$d/src"
-grep -v '^proved_clauses=' "$d/std" >>"$d/src"
+# Closure membership is not a clause or a function header.
+grep -v -e '^proved_clauses=' -e '^pure ' "$d/std" >>"$d/src"
 sum_status "$d/compiler" "$d/std" >>"$d/src"
 "$d/profile" "$bin/blade1" >"$d/dev"
 "$d/profile" "$bin/blade_rel" >"$d/release"
