@@ -181,8 +181,26 @@ See [nested exits](../test/blade/effects_nested.blade) and the
 [stateful example](../test/blade/effects_abort.blade). Answers must be
 integers, booleans or `unit`. Constant-time code cannot escape.
 
-Effects require the native Direct compiler. Operation `spec` clauses
-parse but are not supported (E004).
+An operation can include a `spec` after its access declarations:
+
+```blade
+(effect Step
+  (op advance (params (x u32)) u32
+    (spec
+      (requires (<= x 10))
+      (ensures (<= result 11)))))
+```
+
+The caller must prove `requires` at each operation call. Each method must
+prove `ensures` for every normal return under those preconditions. A
+missing return has the usual zero result. Escaping does not establish an
+operation postcondition. Use comparisons on unsigned arguments, slice
+lengths and the result. A precondition compares an argument or length
+with a literal. The contract cannot refer to handler state or call an
+opaque predicate. See the [checked call](../test/blade/effects_contract.blade)
+and [length example](../test/blade/effects_lengths.blade).
+
+Effects require the native Direct compiler.
 
 ## Values and control flow
 

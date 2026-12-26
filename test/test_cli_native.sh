@@ -36,6 +36,9 @@ reject() {
 reject 4 dev test/blade/effects_abort.blade "$tmp/unsupported" "$tmp/cert"
 [ ! -e "$tmp/unsupported" ] && [ ! -e "$tmp/cert" ] || exit 1
 
+"$blade" audit --strict test/blade/effects_contract.blade >"$tmp/ops"
+grep -Fq 'Proof.Step.advance handlers=1 calls=1 normal_exits=1' "$tmp/ops"
+
 # Collect regular sources in C-locale order, without following directory
 # symlinks or relying on globstar. Keep whitespace inside each path.
 sources() {
