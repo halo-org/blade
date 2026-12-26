@@ -9,11 +9,11 @@ verified_cases() {
     while IFS='|' read -r expr rc result; do
         demo "$expr"; rm -f "$image" "$cert"
         if [ "$rc" = 0 ]; then
-            quiet 0 "$compiler" "$mode" "$app" "$image" "$cert"
+            quiet 0 "$@"
             quiet 0 "$oracle" c "$image" "$cert"
             quiet "$result" "$image"
         else
-            reject "$rc" "$compiler" "$mode" "$app" "$image" "$cert"; no_image
+            reject "$rc" "$@"; no_image
         fi
     done <<'EOF'
 42|0|42
@@ -91,7 +91,10 @@ EOF
     denied 6 "$app" "$lib"
 }
 for compiler in "$d/blade0" "$d/blade1" "$d/blade2" "$d/blade_rel" "$d/blade_rel2"; do
-    for mode in dev release; do verified_cases; module_cases; done
+    for mode in dev release; do
+        verified_cases "$compiler" "$mode" "$app" "$image" "$cert"
+        module_cases
+    done
 done
 # Stack displacement boundaries, signed and unsigned loads, immediates,
 # boolean short-circuiting and typed views of the same little-endian buffer.

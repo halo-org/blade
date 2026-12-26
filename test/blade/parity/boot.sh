@@ -123,15 +123,9 @@ cat >"$d/edges.blade" <<'EOF'
       (let low a)
       (var high u32 (u32 b))
       (put pad 119 (u8 p))
-      (when (!= low 127)
-        (body
-          (return 1)))
-      (when (!= high 128)
-        (body
-          (return 2)))
-      (when (>= (i32 (- 0 1)) 0)
-        (body
-          (return 3)))
+      (when (!= low 127) (body (return 1)))
+      (when (!= high 128) (body (return 2)))
+      (when (>= (i32 (- 0 1)) 0) (body (return 3)))
       (var r Record)
       (set! r.byte (i8 255))
       (set! r.half (i16 32768))
@@ -149,7 +143,7 @@ EOF
 boot_image "$d/edges.blade"; quiet 42 "$d/native"
 boot_image test/boot/features.blade
 many_args() {
-    set --; while [ "$#" -lt 31 ]; do set -- "$@" arg; done
+    while [ "$#" -lt 31 ]; do set -- "$@" arg; done
     quiet 71 "$d/native" "$@"
 }
 many_args

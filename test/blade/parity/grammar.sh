@@ -7,16 +7,16 @@ wrap() { printf '(module Sys (export run) (import io) %s)' "$1"; }
 fn() { wrap "(fn run (params (n u64)) u64 (uses) ${3-$bounds} ${2-} (body ${1-(return n)}))"; }
 src=$d/input.blade
 good=0 bad=0
-bad_file() {
+invalid() {
+    "$@" >"$src"
     cp "$src" "$d/invalid-$bad"
     for cmd in fmt core; do
         reject 3 "$blade" "$cmd" "$src"; [ ! -s "$d/out" ] || fail 'malformed output'
     done
     bad=$((bad+1))
 }
-invalid() { printf %s "$1" >"$src"; bad_file; }
 valid() {
-    printf %s "$1" >"$src"; pass 0 "$blade" fmt "$src"
+    "$@" >"$src"; pass 0 "$blade" fmt "$src"
     cp "$d/out" "$d/formatted"; pass 0 "$blade" fmt "$d/formatted"; cmp "$d/formatted" "$d/out"
     cp "$src" "$d/valid-$good"
     quiet 0 "$blade" core "$src"; good=$((good+1))
@@ -28,8 +28,8 @@ for text in '' ';comment' '()' '(module)' '((module X))' '(opaque A (export a))'
     '(module X (export) (import) prose)' "$base extra" "$base$base" "${base%?}" "$base)" \
     "$base; notes" "// notes
 $base" "/* note */$base" '(module X (export a) (import ;bad
-) (meta a 1))'; do invalid "$text"; done
-while IFS= read -r text; do invalid "$(wrap "$text")"; done <<'EOF'
+) (meta a 1))'; do invalid printf %s "$text"; done
+while IFS= read -r text; do invalid wrap "$text"; done <<'EOF'
 (axiom)
 (axiom hw)
 (axiom "mmio" true)
@@ -53,16 +53,16 @@ while IFS= read -r text; do invalid "$(wrap "$text")"; done <<'EOF'
 (fn f (params) u64 (body))
 (fn run (params) u64 (bounds) (uses) (body))
 EOF
-while IFS= read -r decl; do invalid "$(wrap "$decl (axiom late true)")"; done <<'EOF'
+while IFS= read -r decl; do invalid wrap "$decl (axiom late true)"; done <<'EOF'
 (meta note true)
 (const N u64 0)
 (type U u64)
 (struct S (layout 8 8) (x u64 0))
 (enum E u8 (A 0))
 EOF
-invalid "${base%?} (axiom late true))"
-for slots in "$spec$spec" "$proof$proof" "$proof$spec"; do invalid "$(fn '(return n)' "$slots")"; done
-while IFS= read -r slots; do invalid "$(fn '(return n)' "$slots")"; done <<'EOF'
+invalid printf %s "${base%?} (axiom late true))"
+for slots in "$spec$spec" "$proof$proof" "$proof$spec"; do invalid fn '(return n)' "$slots"; done
+while IFS= read -r slots; do invalid fn '(return n)' "$slots"; done <<'EOF'
 (spec)
 (proof)
 (spec (requires true))
@@ -75,14 +75,14 @@ while IFS= read -r slots; do invalid "$(fn '(return n)' "$slots")"; done <<'EOF'
 (invariant true)
 (uses)
 EOF
-while IFS= read -r bound; do invalid "$(fn '(return n)' '' "$bound")"; done <<'EOF'
+while IFS= read -r bound; do invalid fn '(return n)' '' "$bound"; done <<'EOF'
 (stack x)
 
 (bounds (heap 0) (stack 1) (steps 10))
 (bounds (stack 0) (heap 0))
 (bounds (stack -1) (heap 0) (steps 1))
 EOF
-while IFS= read -r stmt; do invalid "$(fn "$stmt")"; done <<'EOF'
+while IFS= read -r stmt; do invalid fn "$stmt"; done <<'EOF'
 (let x)
 (var x)
 (set x 1)
@@ -120,7 +120,7 @@ while IFS= read -r stmt; do invalid "$(fn "$stmt")"; done <<'EOF'
 EOF
 while IFS= read -r expr; do
     # %b emits embedded NUL bytes without a shell variable ever storing one.
-    printf '%b' "$(fn "(return $expr)")" >"$src"; bad_file
+    invalid printf %b "$(fn "(return $expr)")"
 done <<'EOF'
 0x
 0Xff
@@ -161,26 +161,26 @@ a\000
 EOF
 { printf '%s' "${base% n*} "; "$oracle" r 260 '(not '; printf true; "$oracle" r 264 ')'; } >"$src"
 reject 3 "$blade" fmt "$src"
-valid "$(wrap '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))')"
-for slots in '' "$spec" "$proof" "$spec$proof"; do valid "$(fn '(return n)' "$slots")"; done
+valid wrap '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
+for slots in '' "$spec" "$proof" "$spec$proof"; do valid fn '(return n)' "$slots"; done
 for op in + - '*' / % == '!=' '<' '<=' '>' '>=' '&' '|' '^' '<<' '>>' and or at; do
-    valid "$(fn "(return ($op n 0x1F))")"
+    valid fn "(return ($op n 0x1F))"
 done
-valid "$(fn '(return "a (b); \"ok\"\\\n")')"
-valid "$(wrap '(const heap-size u64 0x1000) (type io.byte_slice (slice u8))')"
-valid "$(wrap '(axiom clock (monotone ticks))')"
-valid "$(wrap '(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))')"
-valid "$(wrap '(struct S (layout 16 8) (ptr u64 0) (size u64 8))')"
-valid "$(wrap "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) $bounds
+valid fn '(return "a (b); \"ok\"\\\n")'
+valid wrap '(const heap-size u64 0x1000) (type io.byte_slice (slice u8))'
+valid wrap '(axiom clock (monotone ticks))'
+valid wrap '(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))'
+valid wrap '(struct S (layout 16 8) (ptr u64 0) (size u64 8))'
+valid wrap "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) $bounds
     (body (let fd (openat os 0 \"x\" 0 0)) (let p (mmap os 4096))
       (let n (read fd a)) (call write 1 a) (call close fd) (call munmap p 4096)
-      (when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))")"
-valid "$(fn '(cond (on false (body)) (on (== n 1) (body (return 2))) (body (return 3)))')"
-valid "$(fn '(match (f n) (case None (body)) (case Some x (body (return x))))')"
-valid "$(fn '(match n (case A (body (cond (on true (body)) (body)))))')"
-valid "$(fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)')"
-valid "$(fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))')"
-valid "$(fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')"
+      (when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))"
+valid fn '(cond (on false (body)) (on (== n 1) (body (return 2))) (body (return 3)))'
+valid fn '(match (f n) (case None (body)) (case Some x (body (return x))))'
+valid fn '(match n (case A (body (cond (on true (body)) (body)))))'
+valid fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)'
+valid fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))'
+valid fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
 [ "$bad" = 136 ] && [ "$good" = 36 ] || fail "syntax vector counts: $bad $good"
 # Export just the table builder from a private copy. Core omits exactly
 # one token (vec), so relax the builder's full-vocabulary count only for it.
