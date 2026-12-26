@@ -16,9 +16,10 @@ compile() {
     kernel=$src/$1.blade proved=$2
     host=$src/host.blade
     set -- "$kernel" "$host" src/std/host.blade src/std/entry/host_linux.blade
+    rm -f "$d/dev" "$d/release" "$d/raw" "$d/arm"
     "$blade" core "$@"
     "$blade" audit --strict "$@" >"$d/audit"
-    grep -q "^proved_clauses=$proved unproved_clauses=0 " "$d/audit"
+    grep -q "^proved_clauses=$proved unproved_clauses=0 unproved_export_clauses=0 " "$d/audit"
     checks=$((checks + 1))
     "$bin/blade1" --mode=dev --nonfunc "$@" -o "$d/dev"
     "$blade" build --nonfunc "$@" -o "$d/release"
@@ -28,8 +29,12 @@ compile() {
     # Raw Release is an output comparison, not a verified image.
     "$blade" --mode=release --nonfunc "$@" -o "$d/raw"
     for target in arm64 wasm32; do
+        # Never compare an earlier kernel or stage's output after a silent no-op.
+        rm -f "$d/$target"
         "$blade" build --target="$target" "$kernel" -o "$d/$target"
+        [ -s "$d/$target" ] || fail "$kernel: missing $target image"
         for stage in blade0 blade1; do
+            rm -f "$d/other"
             "$bin/$stage" build --target="$target" "$kernel" -o "$d/other"
             cmp "$d/$target" "$d/other"
             checks=$((checks + 1))
@@ -44,12 +49,12 @@ compile() {
 compare() {
     for image in dev release raw arm; do
         "$d/$image" <"$d/input" >"$d/out"
-        cmp "$d/want" "$d/out" || { echo "$kernel: $image mismatch" >&2; exit 1; }
+        cmp "$d/want" "$d/out" || fail "$kernel: $image mismatch"
         runs=$((runs + 1))
     done
     if [ "$use_node" = 1 ]; then
         node "$src/host.mjs" "$d/wasm32" <"$d/input" >"$d/out"
-        cmp "$d/want" "$d/out" || { echo "$kernel: V8 mismatch" >&2; exit 1; }
+        cmp "$d/want" "$d/out" || fail "$kernel: V8 mismatch"
         v8=$((v8 + 1))
     fi
 }

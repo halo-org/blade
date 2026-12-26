@@ -1,6 +1,7 @@
 #!/bin/sh
 export CDPATH=
 . "${0%/*}/unit_common.sh"
+. test/blade/check_common.sh
 lib=src/std/io.blade
 test=test/blade/std_io.blade
 fd=src/std/fd_io.blade
@@ -30,21 +31,19 @@ for mode in --mode=dev build --mode=trace --mode=release; do
         else
             set -- "$source" "$lib" src/std/host.blade src/std/entry/stream.blade src/std/entry/host_linux.blade
         fi
+        rm -f "$d/program"
         "$cc" "$mode" --nonfunc "$@" -o "$d/program"
         # Both fixed points check Dev, audited Release and Trace. Raw Release
         # also runs the canary and round-trip tests for execution parity.
         if [ "$mode" != --mode=release ]; then
-            "$bin/blade1" verify "$d/program"
-            "$bin/blade_rel" verify "$d/program"
+            verify_both 0 "$d/program"
         fi
         "$d/program" >"$d/actual"
         if [ "$source" = "$test" ]; then
             cmp "$d/numbers" "$d/actual"
         else
             cmp "$d/fizzbuzz" "$d/actual"
-            status=0
-            "$d/program" >&- || status=$?
-            [ "$status" -eq 1 ] || { echo "closed stdout: expected 1, got $status" >&2; exit 1; }
+            status 1 "$d/program" >&-
             controls=$((controls+1))
         fi
         outputs=$((outputs+1))
