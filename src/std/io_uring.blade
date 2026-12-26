@@ -60,7 +60,7 @@
 
   (fn phase (params (l (ref Ledger)) (slot u64)) u8
     (uses (read l))
-    (bounds (stack 128) (steps 512))
+    (bounds (stack 24) (steps 14))
 
     (body
       (assert (< slot 8))
@@ -68,7 +68,7 @@
 
   (fn transition (params (l (ref Ledger)) (slot u64) (to u8)) unit
     (uses (write l))
-    (bounds (stack 512) (steps 4096))
+    (bounds (stack 96) (steps 103))
 
     (body
       (let from (phase l slot))
@@ -97,7 +97,7 @@
 
   (fn complete (params (l (ref Ledger)) (token u64) (base u64) (n u64)) u64
     (uses (write l))
-    (bounds (stack 1024) (steps 8192))
+    (bounds (stack 144) (steps 124))
 
     (body
       (assert (>= token base))
@@ -108,24 +108,23 @@
 
   (fn valid-batch (params (jobs (slice UringJob))) bool
     (uses (read jobs))
-    (bounds (stack 512) (steps 65536))
+    (bounds (stack 88) (steps 594))
 
     (body
       (var previous UringOp UringOp.Nop)
       (let count (len jobs))
       (assert (<= count 8))
       (for i 0 count
+        (invariant (<= i count))
         (body
           (let j (at jobs i))
-          (when (and (== previous UringOp.PollIn) (!= j.op UringOp.Cancel))
-            (body
-              (return false)))
           (cond
             (on (== j.op UringOp.Cancel)
               (body
                 (when (or (== previous UringOp.Nop) (== previous UringOp.Cancel))
                   (body
                     (return false)))))
+            (on (== previous UringOp.PollIn) (body (return false)))
             (on (or (== j.op UringOp.Read) (== j.op UringOp.Write))
               (body
                 (when (> (len j.buf) 8192) (body (return false)))))
@@ -147,7 +146,7 @@
     (data (mut-slice u8) 0))
 
   (fn page-at (params (address u64)) (mut-slice u32)
-    (bounds (stack 512) (steps 1024))
+    (bounds (stack 64) (steps 36))
 
     (body
       (assert (> address 0))
@@ -160,7 +159,7 @@
 
   (fn address-of (params (buf (mut-slice u8))) u64
     (uses (read buf))
-    (bounds (stack 512) (steps 1024))
+    (bounds (stack 80) (steps 23))
 
     (body
       (let box (Bytes buf))
@@ -196,7 +195,7 @@
     (cq-tail u64 88))
 
   (fn offset (params (bytes u32)) u64
-    (bounds (stack 64) (steps 512))
+    (bounds (stack 16) (steps 15))
 
     (body
       (assert (== (& bytes 3) 0))
@@ -205,7 +204,7 @@
 
   (fn open-pages (params (fd u64) (p (slice u32)) (a u64) (b u64)) Ring
     (uses (read p))
-    (bounds (stack 2048) (steps 65536))
+    (bounds (stack 304) (steps 297))
 
     (body
       (assert (== (at p 0) 8))
@@ -227,9 +226,24 @@
           (offset (at p 20))
           (offset (at p 21))))))
 
+  (fn copy-slot (params (src (slice u8)) (dst (mut-slice u8))) unit
+    (uses (read src) (write dst))
+    (bounds (stack 48) (steps 122905))
+
+    (body
+      (let n (len src))
+      (assert (<= n 8192))
+      (assert (<= n (len dst)))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (put dst i (at src i))))
+
+      (return unit)))
+
   (fn stage (params (j (ref UringJob)) (token u64) (buf (mut-slice u8))) Sqe
     (uses (read j) (write buf))
-    (bounds (stack 1024) (steps 1048576))
+    (bounds (stack 176) (steps 122997))
 
     (body
       (var sq Sqe)
@@ -241,11 +255,7 @@
           (assert (<= (len j.buf) (len buf)))
           (set! sq.address (address-of buf))
           (set! sq.size (u32 (len j.buf)))
-          (when (== j.op UringOp.Write)
-            (body
-              (for i 0 (len j.buf)
-                (body
-                  (put buf i (at j.buf i))))))))
+          (when (== j.op UringOp.Write) (body (call copy-slot j.buf buf)))))
       (when (== j.op UringOp.PollIn) (body (set! sq.flags 1)))
       (when (== j.op UringOp.Cancel)
         (body
@@ -254,90 +264,84 @@
       (return sq)))
 
   (meta submit
-    "Do not wait for completions before submitting the whole batch: the final SQE may cancel the first. Retry interrupted or partial submissions. At most eight one-shot completions can occupy the sixteen-entry CQ. Masked indices wrap; shared counters use unsigned 32-bit arithmetic.")
+    "Do not wait for completions before submitting the whole batch: the final SQE may cancel the first. Share 64 enter attempts across partial submissions, waits and EINTR. Once left is zero, request GETEVENTS with min_complete=n; only a zero or EINTR return is legal then. At most eight one-shot completions can occupy the sixteen-entry CQ. Masked indices wrap; shared counters use unsigned 32-bit arithmetic.")
 
-  (fn submit (params (r (ref Ring)) (n u64)) unit
+  (fn submit (params (r (ref Ring)) (n u64) (head u32)) unit
     (uses (syscall ring-enter) (write r))
-    (bounds (stack 1024) (steps 1048576))
+    (bounds (stack 96) (steps 3736))
 
     (body
       (var left u64 n)
-      (var attempts u64 0)
-      (while (> left 0)
-        (decreases (- 64 attempts))
+      (for attempt 0 64
         (body
-          (assert (< attempts 64))
-          (set! attempts (+ attempts 1))
-          (let count (syscall6 426 r.fd left 0 0 0 0))
-          (when (!= count 0xfffffffffffffffc)
+          (let wait (== left 0))
+          (when (and wait (== (- (at r.words r.cq-tail) head) n)) (body (return unit)))
+          (let rc (syscall6 426 r.fd left (select wait n (u64 0)) (u64 wait) 0 0))
+          (when (!= rc 0xfffffffffffffffc)
             (body
-              (assert (> count 0))
-              (assert (<= count left))
-              (set! left (- left count))))))
+              (assert (or wait (> rc 0)))
+              (assert (<= rc left))
+              (set! left (- left rc))))))
 
-      (let head (at r.words r.cq-head))
-      (while (!= (- (at r.words r.cq-tail) head) n)
-        (decreases (- 64 attempts))
-        (body
-          (assert (< attempts 64))
-          (set! attempts (+ attempts 1))
-          (let rc (syscall6 426 r.fd 0 n 1 0 0))
-          (assert (or (== rc 0) (== rc 0xfffffffffffffffc)))))
-
+      (assert (== left 0))
+      (assert (== (- (at r.words r.cq-tail) head) n))
       (return unit)))
 
   (fn batch
     (params (r (ref Ring)) (jobs (mut-slice UringJob)) (base u64) (data (mut-slice u8)))
     unit
     (uses linux (write r jobs data))
-    (bounds (stack 4096) (steps 33554432))
+    (bounds (stack 464) (steps 1975631))
 
     (body
       (var ledger Ledger)
       (assert (valid-batch jobs))
       (let n (len jobs))
+      (assert (<= n 8))
       (let tail (at r.words r.sq-tail))
       (assert (== tail (at r.words r.sq-head)))
       (let head (at r.words r.cq-head))
       (assert (== head (at r.words r.cq-tail)))
       (for i 0 n
+        (invariant (<= i n))
         (body
           (assert (== (phase (ref ledger) i) SlotState.Free))
           (let buf (window data (* i 8192) 8192))
           (let slot (& (+ tail i) 7))
-          (let req (stage (ref (at jobs i)) (+ base i) buf))
-          (put r.sqes slot req)
+          (put r.sqes slot (stage (ref (at jobs i)) (+ base i) buf))
           (put r.words (+ r.sq-array slot) slot)
           (call transition (ref ledger) i SlotState.SubmittedToKernel)))
 
       (put r.words r.sq-tail (u32 (+ tail n)))
-      (call submit r n)
+      (call submit r n head)
       (for i 0 n
+        (invariant (<= i n))
         (body
           (let cqe (at r.cqes (& (+ head i) 15)))
           (assert (== (& cqe.flags 2) 0))
           (let slot (complete (ref ledger) cqe.token base n))
-          (let j (ref (at jobs slot)))
-          (set! j.result cqe.result)))
+          (set! (field (at jobs slot) result) cqe.result)))
 
       (put r.words r.cq-head (u32 (+ head n)))
       (assert (== ledger.reaped n))
       (for i 0 n
+        (invariant (<= i n))
         (body
           (assert (== (phase (ref ledger) i) SlotState.Completed))
           (let j (ref (at jobs i)))
           (when (and (== j.op UringOp.Read) (> j.result 0))
             (body
-              (let count (u64 j.result))
-              (assert (<= count (len j.buf)))
-              (let buf (window data (* i 8192) count))
-              (for k 0 count
-                (body
-                  (put j.buf k (at buf k))))))
+              (call copy-slot (window data (* i 8192) (u64 j.result)) j.buf)))
           (call transition (ref ledger) i SlotState.Free)))
 
       (assert (== ledger.phases 0))
       (return unit)))
+
+  (fn batch-size (params (left u64) (width u64)) u64
+    (bounds (stack 16) (steps 8))
+
+    (body
+      (return (select (< left width) left width))))
 
   (meta status
     "Return zero after draining every batch, 22 for invalid inputs, or the positive errno from setup. Only setup EPERM and ENOSYS denote an unavailable host. Per-job results are signed CQE values, including short transfers and negative errno. Two shared ring pages, no anonymous mappings or allocator.")
@@ -348,7 +352,7 @@
       (syscall ring-map)
       (syscall ring-unmap)
       (write jobs))
-    (bounds (stack 73728) (steps 274877906944))
+    (bounds (stack 66448) (steps 274877906944))
     (spec
       (requires (exclusive-jobs jobs) (progress jobs))
       (ensures (implies (== result 0) (all-completed jobs))))
@@ -357,14 +361,13 @@
       (let total (len jobs))
       (when (or (== width 0) (> width 8)) (body (return 22)))
       (when (or (== total 0) (> total 4096)) (body (return 22)))
-      (var at-job u64 0)
-      (while (< at-job total)
-        (decreases (- total at-job))
+      (let batches (u64 (+ 1 (/ (- total 1) width))))
+      (assert (<= batches 4096))
+      (for i 0 batches
         (body
-          (let left (- total at-job))
-          (let n (select (< left width) left width))
-          (when (not (valid-batch (window jobs at-job n))) (body (return 22)))
-          (set! at-job (+ at-job n))))
+          (let at-job (* i width))
+          (let n (batch-size (- total at-job) width))
+          (when (not (valid-batch (window jobs at-job n))) (body (return 22)))))
 
       (var p (array u32 30))
       (let fd (syscall2 425 8 (ptr (view-as u8 p))))
@@ -373,14 +376,11 @@
       (let b (syscall6 9 0 4096 3 1 fd 0x10000000))
       (let ring (open-pages fd p a b))
       (var data (array u8 65536))
-      (set! at-job 0)
-      (while (< at-job total)
-        (decreases (- total at-job))
+      (for i 0 batches
         (body
-          (let left (- total at-job))
-          (let n (select (< left width) left width))
-          (call batch (ref ring) (window jobs at-job n) (+ 1 at-job) data)
-          (set! at-job (+ at-job n))))
+          (let at-job (* i width))
+          (let n (batch-size (- total at-job) width))
+          (call batch (ref ring) (window jobs at-job n) (+ 1 at-job) data)))
 
       (assert (== (syscall2 11 b 4096) 0))
       (assert (== (syscall2 11 a 4096) 0))
