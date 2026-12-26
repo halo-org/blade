@@ -21,7 +21,7 @@ can replace the list. Its `--target NAME` selects a row, not a backend.
 
 ## Bootstrap
 
-Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 6,994 bytes.
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,994 bytes.
 
 [Bootstrap](../bootstrap.sh) decodes [hex0](../seed/hex0.hex), which decodes
 [asm0](../seed/asm0.hex). This assembler builds [Lisp0](../lisp/lisp0.asm).

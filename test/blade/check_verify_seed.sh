@@ -115,7 +115,7 @@ trace() {
 }
 
 expect_output 257 wc -c <"$bin/hex0"
-expect_output 1283 wc -c <"$bin/asm0"
+expect_output 1268 wc -c <"$bin/asm0"
 trace hex_self "$bin/hex0" seed/hex0.hex "$bin/hex0" 16392
 trace hex_asm "$bin/hex0" seed/asm0.hex "$bin/asm0" 16392
 "$bin/asm0" <test/fixtures/fib.asm >"$d/fib"
