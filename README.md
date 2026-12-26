@@ -22,7 +22,7 @@ build/fizzbuzz
 `(import Io)` names a module. The compiler does not search for its file,
 [src/std/io.blade](src/std/io.blade).
 
-Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 7,425 bytes.
+Seed bytes: hex0 257 + asm0 1,283 = 1,540. Lisp0: 7,173 bytes.
 
 [bootstrap.sh](bootstrap.sh) builds and verifies both Dev (`blade1`) and
 Release (`blade_rel`) compilers and checks that each rebuilds itself byte
