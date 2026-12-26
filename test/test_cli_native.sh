@@ -56,6 +56,7 @@ while IFS= read -r file; do
         *)
             set -- "$@" "$file"
             case $file in
+                src/std/entry/*|src/std/host_linux.blade|src/std/host_mem.blade|examples/b2sum.blade|examples/fizzbuzz.blade|examples/hexdump.blade|examples/nl.blade|examples/sha256sum.blade|examples/wc.blade|examples/portable/host.blade) ./test/blade/check_host.sh --cli "$blade" audit "$file" "$tmp/host" >"$tmp/view" ;;
                 src/std/cbor.blade|src/std/json.blade)
                     "$blade" audit "$file" src/std/utf8.blade >"$tmp/view" ;;
                 src/std/config.blade)
@@ -88,6 +89,7 @@ batch() {
         examples/html_template/gen_core.blade examples/html_template/page.blade; fi
     while IFS= read -r file; do
         case $sub:$file in
+            check:src/std/entry/*|check:test/blade/std_host*.blade|check:examples/b2sum.blade|check:examples/fizzbuzz.blade|check:examples/hexdump.blade|check:examples/nl.blade|check:examples/sha256sum.blade|check:examples/wc.blade|check:examples/portable/host.blade) ./test/blade/check_host.sh --cli "$blade" check "$file" "$tmp/host"; continue ;;
             check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade|\
                 check:examples/html_template/gen_core.blade|check:examples/html_template/page.blade) continue ;;
             check:test/blade/effects_wire.blade)
@@ -119,6 +121,7 @@ audit_all() {
                 'src/compiler':src/std/*) ;;
                 'src/compiler':src/*) printf '%s
 ' "$f" >>"$tmp/group" ;;
+                library:src/std/entry/*|examples:examples/b2sum.blade|examples:examples/fizzbuzz.blade|examples:examples/hexdump.blade|examples:examples/nl.blade|examples:examples/sha256sum.blade|examples:examples/wc.blade|examples:examples/portable/host.blade) ./test/blade/check_host.sh --cli "$tool" audit "$f" "$tmp/host" >>"$out" ;;
                 'library':src/std/*|'library':examples/sans_io/*|'library':examples/unikernel/image.blade|\
                 'library':examples/html_template/gen_core.blade|'library':examples/html_template/page.blade) printf '%s
 ' "$f" >>"$tmp/group" ;;

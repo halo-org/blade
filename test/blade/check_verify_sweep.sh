@@ -89,10 +89,11 @@ for file in examples/*.blade examples/unikernel/metal.blade; do
         metal.blade) sweep "$file" 0 --nonfunc examples/unikernel/image.blade "$file"; continue ;;
         b2sum.blade) set -- "$lib/blake2s.blade" ;;
         sha256sum.blade) set -- "$lib/sha256.blade" ;;
-        fizzbuzz.blade|hexdump.blade|nl.blade) set -- "$lib/io.blade" ;;
+        fizzbuzz.blade|nl.blade) set -- "$lib/io.blade" "$lib/entry/stream.blade" ;;
+        hexdump.blade) set -- "$lib/entry/stream.blade" ;;
         *) set -- ;;
     esac
-    sweep "$file" 0 --nonfunc "$file" "$@"
+    sweep "$file" 0 --nonfunc "$file" "$@" "$lib/host.blade" "$lib/entry/host_linux.blade"
 done
 
 # Distinguish the module with a minimal entry from a closed CT harness
@@ -104,6 +105,8 @@ for file in "$lib"/*.blade; do
         aead_stream.blade) set -- "$lib/chacha20.blade" "$lib/ct.blade" "$lib/sha256.blade" \
             "$lib/hmac.blade" "$lib/hkdf.blade" ;;
         cbor.blade|json.blade|websocket.blade) set -- "$lib/utf8.blade" ;;
+        fd_io.blade) set -- "$lib/io.blade" ;;
+        host_linux.blade|host_mem.blade) set -- "$lib/host.blade" "$lib/host_data.blade" ;;
         config.blade) set -- "$lib/io.blade" "$lib/utf8.blade" ;;
         ed25519.blade) set -- "$lib/ct.blade" "$lib/sha512.blade" ;;
         hkdf.blade) set -- "$lib/ct.blade" "$lib/sha256.blade" "$lib/hmac.blade" ;;
@@ -134,6 +137,12 @@ for file in "$lib"/*.blade; do
     case $name in
         ct.blade|frames.blade|linux.blade|reactor.blade|ring.blade|sha256.blade|slab.blade)
             continue ;;
+        io.blade) sweep std_io.blade 0 --nonfunc "$@" "$lib/fd_io.blade" "$t/std_io.blade"; continue ;;
+        # FdIo is replayed with Io, and both host providers exercise Host and HostData.
+        fd_io.blade|host.blade|host_data.blade) continue ;;
+        host_linux.blade|host_mem.blade)
+            sweep "std_$name" 0 --nonfunc "$@" "$t/std_host.blade" "$t/std_$name"
+            continue ;;
         io_uring.blade)
             sweep "std_$name" 0 "$@" "$t/std_$name"
             continue ;;
@@ -153,7 +162,7 @@ done
 set -- "$lib/linux.blade" "$lib/ct.blade" "$lib/sha256.blade" "$lib/slab.blade" \
     "$lib/ring.blade" "$lib/sort.blade"
 sweep std_test 0 "$@" "$t/std_test.blade"
-sweep std_stress 8 "$@" "$lib/io.blade" "$lib/hmac.blade" "$lib/chacha20.blade" "$t/std_stress.blade"
+sweep std_stress 8 "$@" "$lib/io.blade" "$lib/fd_io.blade" "$lib/hmac.blade" "$lib/chacha20.blade" "$t/std_stress.blade"
 "$blade" --mode=release src/lex.blade src/parse.blade "$t/lower_std.blade" -o "$d/lower"
 for file do "$d/lower" <"$file" >"$d/${file##*/}"; done
 sweep std_lowered 8 "$d"/*.blade "$t/ops.blade" "$t/support.blade" "$t/std.blade"

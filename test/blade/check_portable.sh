@@ -15,17 +15,18 @@ if command -v node >/dev/null 2>&1; then use_node=1; fi
 compile() {
     kernel=$src/$1.blade
     host=$src/host.blade
-    "$blade" core "$kernel" "$host"
-    "$blade" audit --strict "$kernel" "$host" >"$d/audit"
-    grep -q '^proved_clauses=4 unproved_clauses=0 ' "$d/audit"
+    set -- "$kernel" "$host" src/std/host.blade src/std/entry/host_linux.blade
+    "$blade" core "$@"
+    "$blade" audit --strict "$@" >"$d/audit"
+    grep -q '^proved_clauses=5 unproved_clauses=0 ' "$d/audit"
     checks=$((checks + 1))
-    "$bin/blade1" --mode=dev --nonfunc "$kernel" "$host" -o "$d/dev"
-    "$blade" build --nonfunc "$kernel" "$host" -o "$d/release"
+    "$bin/blade1" --mode=dev --nonfunc "$@" -o "$d/dev"
+    "$blade" build --nonfunc "$@" -o "$d/release"
     "$blade" verify "$d/dev"
     "$blade" verify "$d/release"
     checks=$((checks + 2))
     # Raw Release is an output comparison, not a verified image.
-    "$blade" --mode=release --nonfunc "$kernel" "$host" -o "$d/raw"
+    "$blade" --mode=release --nonfunc "$@" -o "$d/raw"
     for target in arm64 wasm32; do
         "$blade" build --target="$target" "$kernel" -o "$d/$target"
         for stage in blade0 blade1; do

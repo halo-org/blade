@@ -3,8 +3,10 @@ export CDPATH=
 . "${0%/*}/unit_common.sh"
 lib=src/std/io.blade
 test=test/blade/std_io.blade
+fd=src/std/fd_io.blade
 example=examples/fizzbuzz.blade
-./check.sh --built "$bin" "$lib" "$test" "$example" >/dev/null
+./check.sh --built "$bin" "$lib" "$fd" "$test" >/dev/null
+./check.sh --built "$bin" "$example" "$lib" src/std/host.blade src/std/entry/stream.blade src/std/entry/host_linux.blade >/dev/null
 
 printf '%s\n' '42:' '18446744073709551615 -9223372036854775808 deadbeef' >"$d/numbers"
 n=1
@@ -23,7 +25,12 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     for source in "$test" "$example"; do
-        "$cc" "$mode" --nonfunc "$lib" "$source" -o "$d/program"
+        if [ "$source" = "$test" ]; then
+            set -- "$lib" "$fd" "$source"
+        else
+            set -- "$source" "$lib" src/std/host.blade src/std/entry/stream.blade src/std/entry/host_linux.blade
+        fi
+        "$cc" "$mode" --nonfunc "$@" -o "$d/program"
         # Both fixed points check Dev, audited Release and Trace. Raw Release
         # also runs the canary and round-trip tests for execution parity.
         if [ "$mode" != --mode=release ]; then

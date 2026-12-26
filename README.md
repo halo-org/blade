@@ -11,7 +11,8 @@ Run from its root. [Bootstrap](bootstrap.sh) needs only POSIX `/bin/sh`,
 
 ```sh
 ./bootstrap.sh build
-build/blade_rel build --nonfunc examples/fizzbuzz.blade src/std/io.blade -o build/fizzbuzz
+build/blade_rel build --nonfunc examples/fizzbuzz.blade src/std/host.blade \
+  src/std/entry/host_linux.blade src/std/io.blade src/std/entry/stream.blade -o build/fizzbuzz
 build/fizzbuzz
 ```
 
@@ -24,7 +25,8 @@ and `Fizz`. Pass each imported file, including [Io](src/std/io.blade), before `-
 ```sh
 build/blade_rel --help
 build/blade_rel fmt examples/fizzbuzz.blade >build/formatted.blade
-build/blade_rel audit --status examples/fizzbuzz.blade src/std/io.blade
+build/blade_rel audit --status examples/fizzbuzz.blade src/std/host.blade \
+  src/std/entry/host_linux.blade src/std/io.blade src/std/entry/stream.blade
 build/blade_rel verify build/fizzbuzz
 ```
 

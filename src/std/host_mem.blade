@@ -1,0 +1,175 @@
+(module MemHost
+  (pure)
+  (export Memory mem-in mem-out mem-err Snapshot mem-file Arg Arguments mem-count
+    mem-arg FakeClock mem-ns LogBuffer mem-log)
+  (import Host HostData)
+
+  (meta console
+    "Caller-owned disjoint buffers. chunk=0 models EOF or no progress. Fault bits 1/2/4 fail input/output/error without advancing. Read up to 16 bytes and write up to 65 to exercise short reads and one-attempt digest output.")
+
+  (struct Memory (layout 88 8)
+    (input (slice u8) 0)
+    (out (mut-slice u8) 16)
+    (err (mut-slice u8) 32)
+    (ip u64 48)
+    (opos u64 56)
+    (ep u64 64)
+    (chunk u64 72)
+    (faults u64 80))
+
+  (fn mem-in (params (m (ref Memory)) (buf (mut-slice u8))) i64
+    (uses (write m buf))
+    (bounds (stack 48) (heap 0) (steps 567))
+    (spec
+      (ensures
+        (or (< result 0) (and (<= (u64 result) (len buf)) (<= (u64 result) 16)))))
+
+    (body
+      (when (or (!= (& m.faults 1) 0) (> m.ip (len m.input)))
+        (body
+          (return (i64 0xffffffffffffffff))))
+      (for i 0 16
+        (body
+          (when (or (== i m.chunk) (or (== i (len buf)) (== m.ip (len m.input))))
+            (body
+              (return (i64 i))))
+          (put buf i (at m.input m.ip))
+          (set! m.ip (+ m.ip 1))))
+
+      (return 16)))
+
+  (fn mem-out (params (m (ref Memory)) (buf (slice u8))) i64
+    (uses (write m) (read buf))
+    (bounds (stack 40) (heap 0) (steps 2233))
+    (spec
+      (ensures
+        (or (< result 0) (and (<= (u64 result) (len buf)) (<= (u64 result) 65)))))
+
+    (body
+      (when (or (!= (& m.faults 2) 0) (> m.opos (len m.out)))
+        (body
+          (return (i64 0xffffffffffffffff))))
+      (for i 0 65
+        (body
+          (when (or (== i m.chunk) (or (== i (len buf)) (== m.opos (len m.out))))
+            (body
+              (return (i64 i))))
+          (put m.out m.opos (at buf i))
+          (set! m.opos (+ m.opos 1))))
+
+      (return 65)))
+
+  (fn mem-err (params (m (ref Memory)) (buf (slice u8))) i64
+    (uses (write m) (read buf))
+    (bounds (stack 40) (heap 0) (steps 2233))
+    (spec
+      (ensures
+        (or (< result 0) (and (<= (u64 result) (len buf)) (<= (u64 result) 65)))))
+
+    (body
+      (when (or (!= (& m.faults 4) 0) (> m.ep (len m.err)))
+        (body
+          (return (i64 0xffffffffffffffff))))
+      (for i 0 65
+        (body
+          (when (or (== i m.chunk) (or (== i (len buf)) (== m.ep (len m.err))))
+            (body
+              (return (i64 i))))
+          (put m.err m.ep (at buf i))
+          (set! m.ep (+ m.ep 1))))
+
+      (return 65)))
+
+  (struct Snapshot (layout 32 8)
+    (name (slice u8) 0)
+    (contents (slice u8) 16))
+
+  (fn mem-file (params (s (ref Snapshot)) (path (slice u8)) (dst (mut-slice u8))) i64
+    (uses (read s path) (write dst))
+    (bounds (stack 224) (steps 400000))
+    (spec
+      (ensures (file-prefix-or-error path dst result)))
+
+    (body
+      (let error (i64 0xffffffffffffffff))
+      (when (or (!= (len path) (len s.name)) (not (valid-path path)))
+        (body
+          (return error)))
+      (let n (len path))
+      (when (> n 4095) (body (return error)))
+      (for i 0 n
+        (body
+          (when (!= (at path i) (at s.name i)) (body (return error)))))
+
+      (return (copy-prefix s.contents dst))))
+
+  (struct Arg (layout 16 8)
+    (text (slice u8) 0))
+
+  (struct Arguments (layout 16 8)
+    (args (slice Arg) 0))
+
+  (fn mem-count (params (a (ref Arguments))) u64
+    (uses (read a))
+    (bounds (stack 48) (steps 32))
+    (spec
+      (ensures (argument-count a result)))
+
+    (body
+      (return (len a.args))))
+
+  (fn mem-arg (params (a (ref Arguments)) (index u64) (dst (mut-slice u8))) i64
+    (uses (read a) (write dst))
+    (bounds (stack 272) (steps 131232))
+    (spec
+      (ensures (argument-or-error index (old dst) dst result)))
+
+    (body
+      (when (>= index (len a.args)) (body (return (i64 0xffffffffffffffff))))
+      (return (copy-arg (field (at a.args index) text) dst))))
+
+  (struct FakeClock (layout 16 8)
+    (now u64 0)
+    (step u64 8))
+
+  (fn mem-ns (params (c (ref FakeClock))) u64
+    (uses (write c))
+    (bounds (stack 48) (steps 34))
+    (spec
+      (ensures (== result (old c.now)) (>= c.now (old c.now))))
+
+    (body
+      (let n c.now)
+      (when (== n ClockFailed) (body (return ClockFailed)))
+      (let last (- ClockFailed 1))
+      (if (> c.step (- last n))
+        (body
+          (set! c.now last))
+        (body
+          (set! c.now (+ n c.step))))
+      (return n)))
+
+  (struct LogBuffer (layout 24 8)
+    (bytes (mut-slice u8) 0)
+    (used u64 16))
+
+  (fn mem-log (params (log (ref LogBuffer)) (level u64) (tag (slice u8)) (value u64))
+    bool
+    (uses (write log) (read tag))
+    (bounds (stack 224) (steps 3072))
+    (spec
+      (ensures
+        (implies result (logged-event log level tag value))
+        (implies (not result) (unchanged log))))
+
+    (body
+      (var line (array u8 32))
+      (let n (log-line level tag value line))
+      (when (or (== n 0) (> log.used (len log.bytes))) (body (return false)))
+      (when (> n (- (len log.bytes) log.used)) (body (return false)))
+      (for i 0 32
+        (body
+          (when (< i n) (body (put log.bytes (+ log.used i) (at line i))))))
+
+      (set! log.used (+ log.used n))
+      (return true))))
