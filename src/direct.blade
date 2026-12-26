@@ -9348,12 +9348,50 @@
 
       (return true)))
 
+  (meta borrowed-lengths
+    "A formal can borrow the address of a descriptor in writable storage. Reject possible writes through other names too. Admit primitive casts and leaf calls with no stores or calls. At an argument, enclosing calls have not executed yet. Do not use that fact across a loop back edge.")
+
+  (fn length-stable (params (c (ref Driver)) (start u64) (end u64) (arg u64)) bool
+    (uses (read c))
+    (bounds (stack 1000) (steps 70368744177664))
+
+    (body
+      (for i start end
+        (body
+          (let k (kind c i))
+          (when (or (== k 47) (== k 51)) (body (return false)))
+          (let outer (and (< i arg) (< arg (next c i))))
+          (when (and outer (or (== k TokFor) (== k TokWhile))) (body (return false)))
+          (when (and (not outer) (or (== k TokHead) (== k 23)))
+            (body
+              (let id (+ i (u64 (== k 23))))
+              (when (== (primitive (word c id)) 0)
+                (body
+                  (let d (find-decl c id))
+                  (when (or (== d 0) (!= (kind c d) TokFn)) (body (return false)))
+                  (for j (last-child c d) (next c d)
+                    (body
+                      (let op (kind c j))
+                      (when
+                        (or (or (== op 47) (== op 51)) (or (== op 23) (== op TokHead)))
+                        (body
+                          (return false)))))))))))
+
+      (return true)))
+
+  (fn may-rebind (params (k u64)) bool
+    (bounds (stack 24) (steps 32))
+
+    (body
+      (return
+        (or (or (== k 51) (== k 48)) (or (== k TokFor) (or (== k 38) (== k 60)))))))
+
   (meta abstract-counters
-    "A counted loop snapshots its endpoints as unsigned words. Admit only literal starts, and either a literal limit or zero to an unsigned local. Reject assignments, escapes and shadowing of the two names. Check the whole function for references to the limit. An enclosing loop can carry even a later escape back to this loop.")
+    "A counted loop snapshots its endpoints as unsigned words. Admit only literal starts, and either a literal limit or zero to an unsigned local or slice length. Reject assignments, escapes and shadowing of the two names. Check the whole function for references to the limit. An enclosing loop can carry even a later escape back to this loop.")
 
   (fn stable-counter (params (c (ref Driver)) (id u64)) bool
     (uses (read c))
-    (bounds (stack 1264) (steps 140737488355328))
+    (bounds (stack 1272) (steps 140737488355328))
 
     (body
       (when (!= (kind c id) TokFor) (body (return false)))
@@ -9362,15 +9400,26 @@
       (when (or (!= (kind c lo) TokInteger) (equal (word c idx) "unit"))
         (body
           (return false)))
-      (let stop (+ id 3))
+      (let length (== (kind c (+ id 3)) 37))
+      (let stop (+ (+ id 3) (u64 length)))
       (let named (== (kind c stop) TokName))
+      (when (and length (or (not named) (!= (kind c (+ stop 1)) 35)))
+        (body
+          (return false)))
       (if named
         (body
           (when (or (!= (number c lo) 0) (same c stop idx)) (body (return false)))
           (let p (bound-local c stop))
           (when (or (== p 0) (equal (word c stop) "unit")) (body (return false)))
           (let t (field (at c.values p) ty))
-          (when (or (< t 2) (> t 5)) (body (return false)))
+          (if length
+            (body
+              (when (!= t 12) (body (return false)))
+              (when (not (length-stable c (last-child c id) (next c id) 0))
+                (body
+                  (return false))))
+            (body
+              (when (or (< t 2) (> t 5)) (body (return false)))))
           (for j (last-child c c.subject) (next c c.subject)
             (body
               (when (and (== (kind c j) 48) (same c stop (+ j 1)))
@@ -9383,8 +9432,7 @@
       (for j (last-child c id) (next c id)
         (body
           (let k (kind c j))
-          (when
-            (or (or (== k 51) (== k 48)) (or (== k TokFor) (or (== k 38) (== k 60))))
+          (when (may-rebind k)
             (body
               (when (or (same c idx (+ j 1)) (and named (same c stop (+ j 1))))
                 (body
@@ -9433,13 +9481,20 @@
     (bounds (stack 1160) (steps 4398046511104))
 
     (body
-      (when (or (!= (kind c i) 9) (!= (next c i) (+ i 3))) (body (return false)))
+      (when (!= (kind c i) 9) (body (return false)))
       (when (or (!= (kind c (+ i 1)) TokName) (not (same c (+ i 1) (+ loop 1))))
         (body
           (return false)))
       (let rhs (+ i 2))
       (let stop (+ loop 3))
       (when (!= (kind c stop) (kind c rhs)) (body (return false)))
+      (when (== (kind c stop) 37)
+        (body
+          (return
+            (and
+              (== (next c i) (+ i 4))
+              (and (== (kind c (+ rhs 1)) TokName) (same c (+ stop 1) (+ rhs 1)))))))
+      (when (!= (next c i) (+ i 3)) (body (return false)))
       (when (== (kind c stop) TokName) (body (return (same c stop rhs))))
       (return (== (number c stop) (number c rhs)))))
 
@@ -9468,6 +9523,117 @@
         (body
           (return (>= x.lo n))))))
 
+  (meta length-forwarding
+    "At a supplied call, use literal bounds on an unmodified slice parameter. Use only caller preconditions or a preceding top-level guard that returns. If its disjunction is false, each disjunct is false. Replay the entire assumed range against the callee bound. This does not prove the caller precondition.")
+
+  (fn length-relation (params (c (ref Driver)) (i u64)) u64
+    (uses (read c))
+    (bounds (stack 64) (steps 1024))
+
+    (body
+      (when (!= (next c i) (+ i 4)) (body (return 0)))
+      (when (!= (kind c (+ i 1)) 37) (body (return 0)))
+      (when (!= (kind c (+ i 2)) TokName) (body (return 0)))
+      (when (!= (kind c (+ i 3)) TokInteger) (body (return 0)))
+      (return (opcode (u32 (kind c i))))))
+
+  (fn length-proof
+    (params (c (ref Driver)) (i u64) (p u64) (j u64) (stop u64) (guard bool)) bool
+    (uses linux (write c))
+    (bounds (stack 2008) (steps 1125899906842624))
+
+    (body
+      (let op (length-relation c i))
+      (var test u64 op)
+      (var join u64 15)
+      (when guard
+        (body
+          (set! join 44)
+          (set! test (complement-relation op))))
+      (while (< j stop)
+        (decreases (- stop j))
+        (body
+          (when (and (== (length-relation c j) test) (same c p (+ j 2)))
+            (body
+              (let bound (number c (+ j 3)))
+              (let n (number c (+ i 3)))
+              (when (and (== op 16) (<= bound n))
+                (body
+                  (call projection c i 34 16 5
+                    (span-record 0 bound 5 0)
+                    (point-span n 5))
+                  (return true)))
+              (when (and (== op 18) (>= bound n))
+                (body
+                  (call projection c i 34 18 5
+                    (span-record bound 0xffffffffffffffff 5 0)
+                    (point-span n 5))
+                  (return true)))))
+          (if (== (kind c j) join)
+            (body
+              (set! j (+ j 1)))
+            (body
+              (set! j (next c j))))))
+
+      (return false)))
+
+  (fn forward-length (params (c (ref Driver)) (i u64)) bool
+    (uses linux (write c))
+    (bounds (stack 2200) (steps 2251799813685248))
+
+    (body
+      (let op (length-relation c i))
+      (when (and (!= op 16) (!= op 18)) (body (return false)))
+      (let d c.subject)
+      (when (and (> i d) (< i (next c d))) (body (return false)))
+      (let p (bound-local c (+ i 2)))
+      (let block (last-child c d))
+      (when (or (<= p block) (>= p (next c d))) (body (return false)))
+      (when (or (!= (kind c p) TokName) (== (at c.symbol p) c.unit-name))
+        (body
+          (return false)))
+      (let v (at c.values p))
+      (when (!= v.ty 12) (body (return false)))
+      (let root (parameter-root c v))
+      (when (or (== root 0) (not (same c p root))) (body (return false)))
+      (when (and (!= (kind c (+ root 1)) 41) (!= (kind c (+ root 1)) 53))
+        (body
+          (return false)))
+      (for j block (next c d)
+        (body
+          (when (and (may-rebind (kind c j)) (same c p (+ j 1)))
+            (body
+              (return false)))))
+
+      (let first (+ block 1))
+      (var start u64 first)
+      (var j u64 first)
+      (while (< j p)
+        (decreases (- p j))
+        (body
+          (when (not (length-stable c j (next c j) p)) (body (set! start (next c j))))
+          (set! j (next c j))))
+
+      (let spec-id (slot c d TokSpec))
+      (when (and (== start first) (has-pre c spec-id))
+        (body
+          (when (length-proof c i p (+ spec-id 2) (next c (+ spec-id 1)) false)
+            (body
+              (return true)))))
+      (set! j start)
+      (while (< j p)
+        (decreases (- p j))
+        (body
+          (when (and (== (kind c j) TokWhen) (<= (next c j) p))
+            (body
+              (let arm (next c (+ j 1)))
+              (when (and (< (+ arm 1) (next c arm)) (== (kind c (+ arm 1)) 50))
+                (body
+                  (when (length-proof c i p (+ j 1) arm true) (body (return true)))))))
+          (set! j (next c j))))
+
+      (return false)))
+
   (meta clause-evidence
     "In source audit mode record 1 after replay and 2 for any skipped obligation. Definition-site assumptions are not calls. A single skipped return, call or abstract loop invalidates coverage for that conjunct.")
 
@@ -9493,8 +9659,13 @@
               (and (!= (kind c i) 15) (not (and (== goal 33) (index-premise c i))))
               (or strict
                 (or (ground-clause c i goal) (and (== goal 35) (result-clause c i))))))
-          (let induction (and (!= counter 0) (counter-clause c counter i)))
-          (when (and checkable (not induction))
+          (let replayed
+            (or
+              (and (!= counter 0) (counter-clause c counter i))
+              (and
+                (and observe (== goal 34))
+                (and (not checkable) (forward-length c i)))))
+          (when (and checkable (not replayed))
             (body
               (var tag-id u64 goal)
               (when (== goal 33) (body (set! tag-id 34)))
@@ -9510,7 +9681,7 @@
           (when (and observe (!= (len c.evidence) 0))
             (body
               (let marks c.evidence)
-              (if (or induction (and checkable (or (!= goal 36) strict)))
+              (if (or replayed (and checkable (or (!= goal 36) strict)))
                 (body
                   (put marks i (| (at marks i) 1)))
                 (body

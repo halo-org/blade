@@ -9,6 +9,84 @@ trap 'rm -rf "$d"' 0
 trap 'exit 1' HUP INT TERM
 checks=0
 controls=0
+
+# Mutate one source occurrence. Strict audit rejects unproved public calls
+# but reports unproved loop invariants without changing its exit status.
+fixture=test/blade/proof_lifts.blade
+mutant() {
+    hits=0
+    while IFS= read -r line; do
+        case $line in
+            *"$1"*)
+                line=${line%%"$1"*}$2${line#*"$1"}
+                hits=$((hits + 1)) ;;
+        esac
+        printf '%s\n' "$line"
+    done <"$fixture" >"$d/mutant.blade"
+    [ "$hits" -eq 1 ] || { echo "expected one mutation: $1" >&2; exit 1; }
+    rc=0
+    "$tool" audit --strict "$d/mutant.blade" >"$d/report" || rc=$?
+    if [ "$rc" -ne "$3" ] || ! grep -Fxq "  $4" "$d/report"; then
+        cat "$d/report" >&2
+        echo "$tool: expected $3 and $4 after $1 -> $2" >&2
+        exit 1
+    fi
+    controls=$((controls + 1))
+}
+
+# Accept a bootstrap directory or the single-compiler path used by test.sh.
+if [ -d "$cc" ]; then
+    set -- "$cc/blade1" "$cc/blade_rel"
+    cc=$2
+else
+    set -- "$cc"
+fi
+"$cc" fmt "$fixture" >"$d/canonical"
+cmp "$fixture" "$d/canonical"
+for tool do
+    "$tool" audit --strict "$fixture" >"$d/report"
+    for row in 'invariant [proved] (<= i (len a))' 'invariant [proved] (<= j (len v))' \
+        'requires [proved] (<= (len a) 32)' 'requires [proved] (>= (len v) 3)' \
+        'requires [proved] (<= (len v) 12)' 'requires [unproved] (and (<= (len s) 32) (visible t))'; do
+        grep -Fxq "  $row" "$d/report"
+        checks=$((checks + 1))
+    done
+
+    inv='(<= i (len a))'
+    for changed in '(< i (len a))' '(<= i (len b))' '(> i (len a))'; do
+        mutant "$inv" "$changed" 0 "invariant [unproved] $changed"
+    done
+    mutant '(for i 0' '(for i 1' 0 "invariant [unproved] $inv"
+    mutant '(<= j (len v))' '(< j (len v))' 0 'invariant [unproved] (< j (len v))'
+    for write in '(set! i 99)' '(set! a b)' '(let a b)' '(let i 99)' '(let p (ref i))' \
+        '(let p (ref a))' '(call replace a b)'; do
+        mutant '(when (== (at a' "$write (when (== (at a" 0 "invariant [unproved] $inv"
+    done
+
+    limit='requires [unproved] (<= (len a) 32)'
+    mutant '(<= (len a) 32)' '(<= (len a) 31)' 6 'requires [unproved] (<= (len a) 31)'
+    mutant '(and (<= (len s)' '(or (<= (len s)' 6 "$limit"
+    mutant '(small s t)' '(small t s)' 6 "$limit"
+    for prior in '(let s t)' '(set! s t)' '(let p (ref s))' '(call replace s t)' \
+        '(call small t s)'; do
+        mutant '(return (small' "$prior (return (small" 6 "$limit"
+    done
+    mutant '(return (small s t))' '(let u s) (return (small u t))' 6 "$limit"
+
+    lower='requires [unproved] (>= (len v) 3)'
+    mutant '(>= (len v) 3)' '(>= (len v) 4)' 6 'requires [unproved] (>= (len v) 4)'
+    mutant '(<= (len v) 12)' '(<= (len v) 11)' 6 'requires [unproved] (<= (len v) 11)'
+    mutant '(or (< (len x)' '(and (< (len x)' 6 "$lower"
+    mutant '(< (len x) 3)' '(< (len y) 3)' 6 "$lower"
+    mutant '(body (return 0)))' '(body (let ignored 0)))' 6 "$lower"
+    mutant '(when (or' '(call ranged x) (when (or' 6 "$lower"
+    mutant '(return (ranged' '(call replace x y) (return (ranged' 6 "$lower"
+    mutant '(> (len x) 12)' '(or (> (len x) 12) (replace x y))' 6 "$lower"
+    mutant '(return (ranged x))' '(for i 0 2 (body (call ranged x))) (return 0)' 6 "$lower"
+    guard='(when (or (< (len x) 3) (> (len x) 12)) (body (return 0)))'
+    mutant "$guard" "(when (> (len y) 0) (body $guard))" 6 "$lower"
+done
+
 # Convert octal opcode bytes with the shell builtin. No pattern contains
 # a NUL or newline, so the whole pattern fits in one grep argument.
 contains() {
