@@ -78,6 +78,7 @@ common() {
     check generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
     check generic_types 'generic data types' 'datatype_comparisons datatype_controls'
     check ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
+    check wrapping_ops 'wrapping arithmetic' 'wrapping_checks wrapping_controls'
     run 'conditional compilation' 'manifest_checks manifest_controls' ./test/conditional/check.sh build
     run 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls' ./test/sans_io/check.sh build
     run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check

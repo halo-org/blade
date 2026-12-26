@@ -4,8 +4,9 @@ import re
 from native_cli import ROOT, forms
 
 SIMPLE = {')': 'close', 'true': 'true', 'false': 'false'}
-OPERATORS = dict(zip('+ - * / % == != < <= > >= & | ^ << >>'.split(),
-                     'add sub mul div rem eq ne lt le gt ge band bor xor shl shr'.split(), strict=True))
+OPERATORS = dict(zip('+ - * / % == != < <= > >= & | ^ << >> +% -% *%'.split(),
+                     'add sub mul div rem eq ne lt le gt ge band bor xor shl shr '
+                     'add_wrap sub_wrap mul_wrap'.split(), strict=True))
 EOF = '$'
 
 
@@ -91,7 +92,7 @@ class Grammar:
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
-        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape'
+        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape +% -% *%'
         extra = [f'"({name}"' for name in heads.split()]
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
@@ -165,7 +166,9 @@ def tag(token):
         return SIMPLE[token[1:-1]].title()
     assert token.startswith('"('), token
     name = token[2:-1]
-    return OPERATORS.get(name, name).replace('!', '').replace('-', '_').title()
+    if name in OPERATORS:
+        return OPERATORS[name].title().replace('_', '')
+    return name.replace('!', '').replace('-', '_').title()
 
 
 def check_tables(grammar):
@@ -185,7 +188,7 @@ def check_tables(grammar):
     slots = ['~']*256
     for i, word in enumerate(heads):
         second = word[1] if len(word) > 1 else word[0]
-        h = (91*len(word)+((79*ord(word[0])) ^ (41*ord(second)) ^ ord(word[-1]))) & 255
+        h = (114*len(word)+((40*ord(word[0])) ^ (99*ord(second)) ^ (2*ord(word[-1])))) & 255
         assert slots[h] == '~'
         slots[h] = chr(40+i)
     assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
