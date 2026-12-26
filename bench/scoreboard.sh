@@ -49,9 +49,7 @@ if [ "$compare" = yes ]; then require gcc; fi
 if [ "$wasm" = yes ]; then require node; require "${CLANG:-clang}"; fi
 
 mkdir -p build
-tmp=$(mktemp -d build/score.XXXXXXXX)
-trap 'rm -rf "$tmp"' 0
-trap 'exit 1' HUP INT TERM
+workspace build score
 
 # No prior executable is required or consulted. As in test.sh, keep 08
 # and 09 fractional uptime fields from being interpreted as octal.
@@ -184,31 +182,13 @@ for ext in blade lisp asm hex ebnf c h python; do
     count_lines loc "$ext" "$@"
 done
 
+native_row() {
+    ratio=${6:--}
+    printf 'native %s %s %s %s 5 - %s %s\n' "$1" "$2" "$3" "$4" "${5:--}" "${ratio%x}" >>"$tmp/rows"
+}
 if [ "$native" = yes ]; then
-    # Auto inherits our single-CPU affinity when pinned.
-    set -- --trials 1
-    if [ "$compare" = yes ]; then set -- "$@" --compare-c; fi
-    CPU=auto BLADE_REL="$tmp/blade_rel" bench/run_native.sh "$@" >"$tmp/native"
-    exec 3<"$tmp/native"
-    read -r label actual rest <&3
-    [ "$label $actual" = "CPU: $cpu" ] || die 'native CPU mismatch'
-    read -r header <&3
-    [ "$header" ] || die 'missing native column names'
-    passed=0
-    while read -r expected sum; do
-        read -r name size ms hash ref ratio extra <&3 || die "missing $expected"
-        [ "$name:$hash:$extra" = "$expected:$sum:" ] || die "invalid result for $expected"
-        case $compare:$ref:$ratio in
-            no::|yes:?*:?*x) ;;
-            *) die "invalid reference columns for $expected" ;;
-        esac
-        printf 'native %s %s %s %s 5 - %s %s\n' "$name" "$size" "$ms" "$hash" \
-            "${ref:--}" "${ratio%x}" >>"$tmp/rows"
-        passed=$((passed+1))
-    done <bench/blade/checksums.txt
-    read -r summary <&3
-    [ "$passed:$summary" = '8:8/8 checksums verified' ] || die 'incomplete native suite'
-    exec 3<&-
+    native_rows "$tmp/blade_rel" 1 >"$tmp/native"
+    [ ! -s "$tmp/native" ] || die 'unexpected output from native tools'
 fi
 
 if [ "$wasm" = yes ]; then

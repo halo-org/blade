@@ -20,81 +20,55 @@ esac
 bin=${1:-build}
 cc=$bin/blade_rel
 if [ ! -x "$cc" ]; then ./bootstrap.sh "$bin"; fi
-d=$(mktemp -d "$bin/report.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+. ./bench/metrics.sh
+workspace "$bin" report
 verify() {
     "$bin/blade1" verify "$1"
     "$cc" verify "$1"
 }
-"$cc" build --nonfunc src/std/io.blade bench/report.blade -o "$d/report"
-"$cc" build --nonfunc bench/elf_profile.blade -o "$d/profile"
-verify "$d/report"
-verify "$d/profile"
+"$cc" build --nonfunc src/std/io.blade bench/report.blade -o "$tmp/report"
+"$cc" build --nonfunc bench/elf_profile.blade -o "$tmp/profile"
+verify "$tmp/report"
+verify "$tmp/profile"
 
-# The trailer contains no names. Only label a profile when declarations
-# come from the same ordered source set that produced the exact image.
-"$bin/blade1" --mode=dev src/*.blade -o "$d/self"
-cmp "$bin/blade1" "$d/self" >&2
-"$cc" --mode=release src/*.blade -o "$d/self"
-cmp "$bin/blade_rel" "$d/self" >&2
-"$cc" audit --status src/*.blade >"$d/compiler"
-"$cc" audit --status src/std/*.blade >"$d/std"
-sum_status() {
-    p=0 u=0 e=0 b=0
-    for f do
-        summary=$(grep '^proved_clauses=' "$f")
-        old_ifs=$IFS
-        IFS='= '
-        set -- $summary
-        IFS=$old_ifs
-        p=$((p + $2)) u=$((u + $4)) e=$((e + $6)) b=$((b + $8))
-    done
-    printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d
-'         "$p" "$u" "$e" "$b"
-}
-grep -v '^proved_clauses=' "$d/compiler" >"$d/src"
-grep -v '^proved_clauses=' "$d/std" >>"$d/src"
-sum_status "$d/compiler" "$d/std" >>"$d/src"
-"$d/profile" "$bin/blade1" >"$d/dev"
-"$d/profile" "$bin/blade_rel" >"$d/release"
-cat "$d/compiler" "$d/src" "$d/dev" "$d/release" >"$d/input"
+self_profile "$bin/blade1" dev "$bin/blade1"
+self_profile "$cc" release "$cc"
+"$cc" audit --status src/*.blade >"$tmp/compiler"
+"$cc" audit --status src/std/*.blade >"$tmp/std"
+# Keep all clause rows, but emit one combined summary for the full tree.
+p=0 u=0 e=0 b=0
+for f in compiler std; do
+    grep -v '^proved_clauses=' "$tmp/$f"
+    grep '^proved_clauses=' "$tmp/$f" >"$tmp/summary"
+    IFS='= ' read -r _ proved _ unproved _ public _ bounds <"$tmp/summary"
+    p=$((p + proved)) u=$((u + unproved)) e=$((e + public)) b=$((b + bounds))
+done >"$tmp/src"
+printf 'proved_clauses=%d unproved_clauses=%d unproved_export_clauses=%d unproved_bounds=%d\n' \
+    "$p" "$u" "$e" "$b" >>"$tmp/src"
+cat "$tmp/compiler" "$tmp/src" "$tmp/dev" "$tmp/release" >"$tmp/input"
 set -- "$bin/hex0" "$bin/asm0" "$bin/lisp0" "$bin/blade0" "$bin/blade1" "$bin/blade_rel"
 if [ "$check" = no ]; then
-    "$d/report" "$@" <"$d/input"
+    "$tmp/report" "$@" <"$tmp/input"
     exit 0
 fi
 
 ./check.sh --built "$bin" src/std/io.blade bench/report.blade >/dev/null
-"$bin/blade1" --mode=dev --nonfunc src/std/io.blade bench/report.blade -o "$d/dev-report"
-verify "$d/dev-report"
-"$d/dev-report" "$@" <"$d/input" >"$d/actual"
-"$d/report" "$@" <"$d/input" >"$d/replay"
-cmp "$d/actual" "$d/replay"
+"$bin/blade1" --mode=dev --nonfunc src/std/io.blade bench/report.blade -o "$tmp/dev-report"
+verify "$tmp/dev-report"
+"$tmp/dev-report" "$@" <"$tmp/input" >"$tmp/actual"
+"$tmp/report" "$@" <"$tmp/input" >"$tmp/replay"
+cmp "$tmp/actual" "$tmp/replay"
 
-# Independent names from canonical source, not from the audit stream.
-for file in src/*.blade; do
-    grep -e '^(module ' -e '^  (fn ' "$file"
-done >"$d/decls"
-label() {
-    shift "$((id - 1))"
-    printf '%s\n' "$1"
-}
 expected() {
     hex=$(wc -c <"$1") asm=$(wc -c <"$2")
     printf 'hex0_bytes=%d asm0_bytes=%d seed_bytes=%d lisp0_bytes=%d blade0_bytes=%d blade1_bytes=%d blade_rel_bytes=%d\n' \
         "$hex" "$asm" "$((hex + asm))" "$(wc -c <"$3")" "$(wc -c <"$4")" "$(wc -c <"$5")" "$(wc -c <"$6")"
     for scope in compiler src; do
         printf 'audit=%s ' "$scope"
-        grep '^proved_clauses=' "$d/$scope"
+        grep '^proved_clauses=' "$tmp/$scope"
     done
-    set --
-    while read -r tag name rest; do
-        case $tag in
-            '(module') module=$name ;;
-            '(fn') set -- "$@" "$module.$name" ;;
-        esac
-    done <"$d/decls"
+    names=$(compiler_names)
+    set -- $names
     for mode in dev release; do
         {
             read -r summary
@@ -106,48 +80,48 @@ expected() {
                 printf 'tier=%s rank=%d id=%d function=%s bytes=%d\n' \
                     "$mode" "$rank" "$id" "$(label "$@")" "$size"
             done
-        } <"$d/$mode"
+        } <"$tmp/$mode"
     done
 }
-expected "$@" >"$d/expected"
-cmp "$d/expected" "$d/actual"
+expected "$@" >"$tmp/expected"
+cmp "$tmp/expected" "$tmp/actual"
 
 # No plausible prefix on bad data. Exercise both early and late failures.
 controls=0
 reject() {
     want=$1; shift
     rc=0
-    "$d/report" "$@" >"$d/bad" || rc=$?
-    [ "$rc" -eq "$want" ] && [ ! -s "$d/bad" ] || exit 1
+    "$tmp/report" "$@" >"$tmp/bad" || rc=$?
+    [ "$rc" -eq "$want" ] && [ ! -s "$tmp/bad" ] || exit 1
     controls=$((controls + 1))
 }
 reject 1 </dev/null
-reject 2 "$d/missing" "$2" "$3" "$4" "$5" "$6" <"$d/input"
-reject 2 /dev/null "$2" "$3" "$4" "$5" "$6" <"$d/input"
+reject 2 "$tmp/missing" "$2" "$3" "$4" "$5" "$6" <"$tmp/input"
+reject 2 /dev/null "$2" "$3" "$4" "$5" "$6" <"$tmp/input"
 reject 3 "$@" </dev/null
-reject 3 "$1" "$2" "$3" "$4" "$1" "$6" <"$d/input"
-cat "$d/compiler" "$d/src" "$d/dev" >"$d/cut"
-reject 3 "$@" <"$d/cut"
-cat "$d/input" "$d/dev" >"$d/extra"
-reject 3 "$@" <"$d/extra"
+reject 3 "$1" "$2" "$3" "$4" "$1" "$6" <"$tmp/input"
+cat "$tmp/compiler" "$tmp/src" "$tmp/dev" >"$tmp/cut"
+reject 3 "$@" <"$tmp/cut"
+cat "$tmp/input" "$tmp/dev" >"$tmp/extra"
+reject 3 "$@" <"$tmp/extra"
 # Missing bounds and duplicate ranks must not change the report silently.
-grep -Fv '  bounds [unproved] (steps ' "$d/compiler" >"$d/weak"
-cat "$d/src" "$d/dev" "$d/release" >>"$d/weak"
-reject 3 "$@" <"$d/weak"
+grep -Fv '  bounds [unproved] (steps ' "$tmp/compiler" >"$tmp/weak"
+cat "$tmp/src" "$tmp/dev" "$tmp/release" >>"$tmp/weak"
+reject 3 "$@" <"$tmp/weak"
 while IFS= read -r line; do
     case $line in '2 '*) line="1 ${line#* }" ;; esac
     printf '%s\n' "$line"
-done <"$d/release" >>"$d/cut"
-reject 3 "$@" <"$d/cut"
+done <"$tmp/release" >>"$tmp/cut"
+reject 3 "$@" <"$tmp/cut"
 # A malformed numeric field at the very end must fail before any output.
-cat "$d/compiler" "$d/src" "$d/dev" >"$d/overflow"
+cat "$tmp/compiler" "$tmp/src" "$tmp/dev" >"$tmp/overflow"
 while IFS= read -r line; do
     case $line in '20 '*) line="${line% *} 18446744073709551616" ;; esac
     printf '%s\n' "$line"
-done <"$d/release" >>"$d/overflow"
-reject 3 "$@" <"$d/overflow"
+done <"$tmp/release" >>"$tmp/overflow"
+reject 3 "$@" <"$tmp/overflow"
 rc=0
-"$d/report" "$@" <"$d/input" >/dev/full || rc=$?
+"$tmp/report" "$@" <"$tmp/input" >/dev/full || rc=$?
 [ "$rc" -eq 4 ]
 controls=$((controls + 1))
-printf 'report_rows=%d report_controls=%d\n' "$(wc -l <"$d/actual")" "$controls"
+printf 'report_rows=%d report_controls=%d\n' "$(wc -l <"$tmp/actual")" "$controls"
