@@ -23,6 +23,7 @@ images=0
 for mode in --mode=dev build; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
+    rm -f "$gen" "$d/demo" "$d/trials"
     "$cc" "$mode" --nonfunc --invariants "$lex" "$html" "$src/gen_core.blade" "$src/htmlgen.blade" -o "$gen"
     verify_both 0 "$gen"
     "$gen" <"$tpl" >"$d/raw"
@@ -45,13 +46,17 @@ grep -q '^pure Tpl_page .* Tpl_page.render-page$' "$d/audit"
 "$gen" "$tpl" --map >"$d/map"
 grep -Fxq '0 44 67' "$d/map"
 grep -Fxq '15 250 251' "$d/map"
-rows=$(wc -l <"$d/map")
+rows=$(wc -l <"$d/map") || exit $?
 [ "$rows" -eq 16 ]
 
 # Lower each bound in the generated code alone. Check the failing tier and
 # diagnostic rather than accepting an arbitrary compiler failure.
 compile_short() {
     "$1" "$2" --nonfunc --invariants "$html" "$d/short.blade" "$demo" -o "$d/$3"
+}
+check_rejection() {
+    [ ! -e "$d/rejected" ] || fail "$1 published rejected image for $fn $key"
+    grep -Fq "$msg" "$d/err" || fail "wrong $1 rejection for $fn $key"
 }
 budgets=0
 for fn in pass-page render-page; do
@@ -61,14 +66,15 @@ for fn in pass-page render-page; do
         if [ "$key" = stack ]; then
             rc=8 msg='CFG peak requires'
             compile_short "$bin/blade1" --mode=dev "$fn"
+            [ -s "$d/$fn" ] || fail "missing Dev image for $fn"
             verify_both 8 "$d/$fn" 2>"$d/err"
         else
             rc=53 msg="steps budget: $fn"
             status "$rc" compile_short "$bin/blade1" --mode=dev rejected 2>"$d/err"
         fi
-        [ ! -e "$d/rejected" ] && grep -Fq "$msg" "$d/err" || fail "wrong Dev rejection for $fn $key"
+        check_rejection Dev
         status "$rc" compile_short "$blade" build rejected 2>"$d/err"
-        [ ! -e "$d/rejected" ] && grep -Fq "$msg" "$d/err" || fail "wrong build rejection for $fn $key"
+        check_rejection build
         budgets=$((budgets+2))
     done
 done
@@ -104,10 +110,12 @@ bad() {
     printf '%s\n' "$2" >"$d/bad.sexp"
     got=0
     "$gen" "$d/bad.sexp" >"$d/partial" 2>"$d/err" || got=$?
-    if [ "$got" != "$1" ] || [ -s "$d/partial" ] || ! grep -Fq "HT00$1 [" "$d/err" || ! grep -Fq '^' "$d/err"; then
+    if [ "$got" != "$1" ] || [ -s "$d/partial" ]; then
         cat "$d/err" >&2
         fail "template expected $1, got $got: $2"
     fi
+    grep -Fq "HT00$1 [" "$d/err" || fail "missing HT00$1 diagnostic: $2"
+    grep -Fq '^' "$d/err" || fail "missing source marker for HT00$1"
     rejections=$((rejections+1))
 }
 bad 1 '(template card (params) (p "bad\t"))'
@@ -141,8 +149,10 @@ bad 6 '(template card (params) (p (div)))'
 bad 6 '(template card (params) (a (@ (href "x")) (a (@ (href "x")))))'
 bad 7 '(template card (params a b c d e f g h i j k l m n o p q) (div))'
 bad 7 '(template card (params) (p (@ (a "") (b "") (c "") (d "") (e "") (f "") (g "") (h "") (i ""))))'
-bad 7 "(template card (params) (p \"$(printf '%4097s' x)\"))"
-bad 7 "$(printf '%16384s' x)"
+long_text=$(printf '%4097s' x)
+bad 7 "(template card (params) (p \"$long_text\"))"
+large_input=$(printf '%16384s' x)
+bad 7 "$large_input"
 
 # The event count includes generated closes. A void child occupies no stack
 # slot, even at the deepest legal point.
@@ -152,11 +162,13 @@ while [ "$i" -lt 254 ]; do
     if [ "$i" -lt 32 ]; then open="$open(div "; close="$close)"; fi
     i=$((i+1))
 done
-printf '(template page (params) (p%s))' "$children" | "$gen" >"$d/many.blade"
+printf '(template page (params) (p%s))' "$children" >"$d/many.sexp"
+"$gen" <"$d/many.sexp" >"$d/many.blade"
 "$blade" check "$html" "$d/many.blade"
 bad 7 "(template page (params) (p$children \"\"))"
 grep -Fq 'events 257' "$d/err"
-printf '(template deep (params) %s(hr)%s)' "$open" "$close" | "$gen" >"$d/deep.blade"
+printf '(template deep (params) %s(hr)%s)' "$open" "$close" >"$d/deep.sexp"
+"$gen" <"$d/deep.sexp" >"$d/deep.blade"
 "$blade" check "$html" "$d/deep.blade"
 bad 7 "(template deep (params) $open(div)$close)"
 grep -Fq 'element depth 33' "$d/err"
@@ -164,7 +176,8 @@ grep -Fq 'element depth 33' "$d/err"
 # The driver retains compiler diagnostics and maps operations by ordinal.
 status 8 "$src/stage.sh" "$bin" "$gen" "$tpl" "$d/caller.blade" >"$d/partial" 2>"$d/err"
 [ ! -s "$d/partial" ]
-grep -Fq 'HT008' "$d/err"
+grep -Fq 'HT008 renderer rejected at check' "$d/err"
+grep -Fq "imported module 'Tpl_card' was not provided" "$d/err"
 grep -Fq 'operation 15 from bytes [250,251)' "$d/err"
 status 9 "$gen" "$d/missing" >"$d/partial"
 [ ! -s "$d/partial" ]
