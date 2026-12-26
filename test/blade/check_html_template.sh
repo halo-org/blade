@@ -45,16 +45,31 @@ grep -q '^pure Tpl_page .* Tpl_page.render-page$' "$d/audit"
 "$gen" "$tpl" --map >"$d/map"
 grep -Fxq '0 44 67' "$d/map"
 grep -Fxq '15 250 251' "$d/map"
-[ "$(wc -l <"$d/map")" -eq 16 ]
+rows=$(wc -l <"$d/map")
+[ "$rows" -eq 16 ]
 
 # Lower each bound in the generated code alone. Check the failing tier and
 # diagnostic rather than accepting an arbitrary compiler failure.
+compile_short() {
+    "$1" "$2" --nonfunc --invariants "$html" "$d/short.blade" "$demo" -o "$d/$3"
+}
+budgets=0
 for fn in pass-page render-page; do
     for key in stack steps; do
         lower_bound "$fn" "$key" <"$page" >"$d/short.blade"
-        if [ "$key" = stack ]; then rc=8 msg='CFG peak requires'; else rc=53 msg="steps budget: $fn"; fi
-        status "$rc" "$blade" build --nonfunc --invariants "$html" "$d/short.blade" "$demo" -o "$d/rejected" 2>"$d/err"
-        [ ! -e "$d/rejected" ] && grep -Fq "$msg" "$d/err" || fail "wrong rejection for $fn $key"
+        # Dev leaves the native stack check to the explicit verifiers.
+        if [ "$key" = stack ]; then
+            rc=8 msg='CFG peak requires'
+            compile_short "$bin/blade1" --mode=dev "$fn"
+            verify_both 8 "$d/$fn" 2>"$d/err"
+        else
+            rc=53 msg="steps budget: $fn"
+            status "$rc" compile_short "$bin/blade1" --mode=dev rejected 2>"$d/err"
+        fi
+        [ ! -e "$d/rejected" ] && grep -Fq "$msg" "$d/err" || fail "wrong Dev rejection for $fn $key"
+        status "$rc" compile_short "$blade" build rejected 2>"$d/err"
+        [ ! -e "$d/rejected" ] && grep -Fq "$msg" "$d/err" || fail "wrong build rejection for $fn $key"
+        budgets=$((budgets+2))
     done
 done
 
@@ -153,5 +168,5 @@ grep -Fq 'HT008' "$d/err"
 grep -Fq 'operation 15 from bytes [250,251)' "$d/err"
 status 9 "$gen" "$d/missing" >"$d/partial"
 [ ! -s "$d/partial" ]
-printf 'html_template_images=%d html_template_trials=%d html_template_rejections=%d html_template_budgets=4\n' \
-    "$images" "$((517*2))" "$((rejections+2))"
+printf 'html_template_images=%d html_template_trials=%d html_template_rejections=%d html_template_budgets=%d\n' \
+    "$images" "$((517*2))" "$((rejections+2))" "$budgets"
