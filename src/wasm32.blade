@@ -30,7 +30,8 @@
     (start u32 20)
     (scope u32 24)
     (read-back bool 28)
-    (scaled bool 29))
+    (scaled bool 29)
+    (source u8 30))
 
   (struct Wasm (layout 168 8)
     (src (slice u8) 0)
@@ -338,7 +339,7 @@
       (when (== (w-kind c i) TokHead)
         (body
           (call w-require c i (== (w-lookup c (w-name c i)) j))))
-      (put c.slots j (WSlot i ty 0 0 0 false false))
+      (put c.slots j (WSlot i ty 0 0 0 false false 255))
       (set! c.top (+ j 1))
       (when (> c.top c.peak) (body (set! c.peak c.top)))
       (return j)))
@@ -359,18 +360,24 @@
       (return c.top)))
 
   (meta forwarding
+    "A fresh copy can read its source slot directly when neither name is assigned again before scope exit. Any set! with either spelling disqualifies it, even across branches or shadowing."
     "Each local tracks its last set in the current straight-line region. Leave its value on the operand stack for the first read. Omit even the tee for a fresh binding with no remaining use. A reassignment might be live across a back edge. For a fresh copy followed immediately by another read of its source, tee the destination instead.")
 
-  (fn w-last-use (params (c (ref Wasm)) (i u64) (end u64)) bool
+  (fn w-unused (params (c (ref Wasm)) (i u64) (end u64) (source u64)) bool
     (uses (read c))
-    (bounds (stack 240) (steps 2199023255552))
+    (bounds (stack 280) (steps 2199023255552))
 
     (body
       (when (<= end i) (body (return false)))
       (let name (w-name c i))
+      (let other (w-name c source))
       (for p (+ i 1) end
         (body
-          (when (and (== (w-kind c p) TokName) (w-is c p name)) (body (return false)))))
+          (let relevant (or (== source 0) (== (w-kind c (- p 1)) 51)))
+          (when (and relevant (== (w-kind c p) TokName))
+            (body
+              (when (w-is c p name) (body (return false)))
+              (when (and (!= source 0) (w-is c p other)) (body (return false)))))))
 
       (return true)))
 
@@ -424,7 +431,7 @@
 
   (fn w-read (params (c (ref Wasm)) (i u64) (j u64)) unit
     (uses (write c))
-    (bounds (stack 464) (steps 4398046511104))
+    (bounds (stack 504) (steps 4398046511104))
 
     (body
       (let o c.out)
@@ -448,7 +455,7 @@
                   (call w-reverse xs start mid)
                   (call w-reverse xs mid end)
                   (call w-reverse xs start end)))
-              (if (w-last-use c i slot.scope)
+              (if (w-unused c i slot.scope 0)
                 (body
                   (for k (+ at-set 2) end
                     (body
@@ -473,22 +480,17 @@
                           (set! other.read-back true)))))))
 
               (return unit)))))
+      (when (and (== p 0) (< slot.source 127)) (body (return (w-op o 32 slot.source))))
       (let prev (ref (at c.slots (- c.top 1))))
       (when
         (and
           (and (== cur end) (> end c.barrier))
-          (and (== prev.pending end) (not prev.read-back)))
+          (and (== prev.source j) (and (== prev.pending end) (not prev.read-back))))
         (body
-          (let start prev.start)
-          (when
-            (and
-              (== (+ start 4) end)
-              (and (== (at xs start) 32) (== (at xs (+ start 1)) j)))
-            (body
-              (put xs (- end 2) 34)
-              (set! prev.read-back true)
-              (set! c.start start)
-              (return unit)))))
+          (put xs (- end 2) 34)
+          (set! prev.read-back true)
+          (set! c.start prev.start)
+          (return unit)))
       (return (w-op o 32 j))))
 
   (meta slice-abi
@@ -939,6 +941,16 @@
           (call w-expr c value 1)))
       (when (not update) (body (set! j (w-bind c a 1))))
       (let slot (ref (at c.slots j)))
+      (set! slot.source 255)
+      (when
+        (and (not o.error) (and (== (+ c.start 2) o.used) (== (at o.data c.start) 32)))
+        (body
+          (set! slot.source (at o.data (+ c.start 1)))
+          (when
+            (and (not update) (w-unused c a end (field (at c.slots slot.source) name)))
+            (body
+              (set! o.used c.start)
+              (return unit)))))
       (call w-op o 33 j)
       (set! slot.pending (u32 o.used))
       (set! slot.start (u32 c.start))
