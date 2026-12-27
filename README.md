@@ -29,9 +29,14 @@ to simulate short reads and failed writes.
 Here is how `count` detects the start of a word:
 
 ```lisp
-(let inside (and (!= b 32) (or (< b 9) (> b 13))))
-(set! c.words (+ c.words (u64 (and inside (not c.inside)))))
-(set! c.inside inside)
+(for i 0 size
+  (invariant (<= i size))
+  (body
+    (let b (at data i))
+    (set! c.lines (+ c.lines (u64 (== b 10))))
+    (let inside (and (!= b 32) (or (< b 9) (> b 13))))
+    (set! c.words (+ c.words (u64 (and inside (not c.inside)))))
+    (set! c.inside inside)))
 ```
 
 `(!= b 32)` asks whether byte `b` differs from a space. `let` names a value.
@@ -56,9 +61,17 @@ immutable binding can still hold an exclusive loan: writing through it
 changes the borrowed storage, not the binding.
 
 Use `(ref Item)` for shared access and `(mut-ref Item)` for exclusive
-access in native code. For example, [trace-pop](src/std/system/trace.blade)
-takes two exclusive references. Pass an existing loan directly or borrow
-writable storage with `(trace-pop (mut-ref ring) (mut-ref event))`.
+access in native code. The [meter client](examples/meter/main.blade)
+reads the count before each tick. The shared loan ends before `tick`
+borrows the same meter for writing.
+
+```lisp
+(let (mut meter) (type Meter (empty-meter)))
+(for i 0 100
+  (body
+    (assert (== (value (ref meter)) i))
+    (assert (tick (mut-ref meter)))))
+```
 
 The compiler checks these loans through their last use, including uses on
 loop back edges. Shared loans can overlap. An exclusive loan needs separate
@@ -104,6 +117,24 @@ use `(mut name)` to change a local copy. Patterns nest: `((a _) (_ b))`
 selects the first and last values from a record of two pairs. The compiler
 evaluates the source once and uses ordinary field reads, not a new tuple.
 Outside the defining module, the struct must declare `(open-record)`.
+
+### Name a local comparison
+
+A local `fn` names a scalar expression. The
+[status board](examples/status_app/status.blade) uses one predicate to check two
+pairs of timestamps:
+
+```lisp
+(fn regressed ((earlier u64) (later u64)) (> earlier later))
+(when
+  (or (regressed first second) (or (regressed second third) (> third 0xffffffff)))
+  (body
+    (return 0)))
+```
+
+The compiler substitutes these comparisons at their call sites. The
+[status tests](test/runner/status_app.blade) check that the executable is
+byte-for-byte identical to one built with the comparisons written out.
 
 ### Compute a constant during compilation
 
