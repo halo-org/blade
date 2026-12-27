@@ -1,0 +1,340 @@
+(module CacheDag
+  (export run-cache_dag)
+  (import Process NativeTest LibraryCases Fixtures Workspace Trials)
+
+  (const diamond (slice u8) "App Join Left Right Salt Leaf")
+
+  (struct Run
+    (profile u64)
+    (order (slice u8))
+    (command (slice u8))
+    (first (slice u8))
+    (second (slice u8))
+    (matches u64)
+    (rejected u64)
+    (flips u64))
+
+  (fn cached-file (params (name (slice u8)) (suffix (slice u8))) (slice u8)
+    (uses linux (read name suffix))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (return (join "@/" (join name suffix)))))
+
+  (fn inspect-record
+    (params (s (ref Launch)) (name (slice u8)) (profile u64) (deps (slice u8))) unit
+    (uses linux (write s) (read name deps))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let api (fetch s (cached-file name ".biface")))
+      (let proof (fetch s (cached-file name ".bproof")))
+      (call need
+        (and
+          (>= (len api) 52)
+          (< (len api) 1024)
+          (same (window api 0 18) "BIF1/Core-Kernel-6")
+          (== (at api 18) profile)) name)
+      (var imports Cursor (Cursor deps))
+      (var n u64 0)
+      (while (> (len imports.data) 0)
+        (decreases (len imports.data))
+        (body
+          (let dep (fetch s (cached-file (next-item (ref imports)) ".biface")))
+          (call need
+            (and
+              (>= (len dep) 52)
+              (< (len dep) 1024)
+              (same (window api (+ 20 (* n 32)) 32) (rest dep (- (len dep) 32)))) name)
+          (set! n (+ n 1))))
+
+      (call need (and (== (at api 19) n) (<= n 2) (>= (len api) (+ 52 (* n 32)))) name)
+      (call need
+        (and
+          (>= (len proof) 110)
+          (< (len proof) 1024)
+          (same (window proof 0 8) "BPROOF02")
+          (same (rest api (- (len api) 32)) (window proof 40 32))) name)
+      (let size (- (len proof) 104))
+      (call need (== (% size 6) 0) name)
+      (for i 0 (/ size 6)
+        (body
+          (let p (+ 72 (* i 6)))
+          (call need (and (== (at proof p) 4) (== (at proof (+ p 1)) 0)) name)))
+
+      (return unit)))
+
+  (fn ordered (params (run (ref Run)) (names (slice u8))) unit
+    (uses linux (write run) (read names))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (set! run.order names)
+      (var command (slice u8) "")
+      (var input Cursor (Cursor names))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (set! command (args command (join "@/" (next-item (ref input)))))))
+
+      (set! run.command command)
+      (return unit)))
+
+  (fn compiler (params (run (ref Run)) (cached bool)) (slice u8)
+    (uses linux (read run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var mode (slice u8) "--mode=dev")
+      (when (== run.profile 1) (body (set! mode "--mode=release")))
+      (when (== run.profile 2) (body (set! mode "--mode=trace")))
+      (when (== run.profile 3) (body (set! mode "build")))
+      (when cached (body (set! mode (args mode "--cache"))))
+      (return (args (args release mode) run.command))))
+
+  (fn image (params (s (ref Launch)) (run (ref Run)) (status u64) (misses (slice u8)))
+    unit
+    (uses linux (write s) (read run misses))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call build-image s (compiler run false) "@/plain")
+      (call assemble s (compiler run true))
+      (call same-file s "@/plain" "@/app")
+      (var log Cursor (Cursor s.errors))
+      (var input Cursor (Cursor run.order))
+      (let missed (join " " (join misses " ")))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (let name (next-item (ref input)))
+          (let state
+            (select
+              (has missed (join " " (join name " "))) "cache miss: @/" "cache hit: @/"))
+          (call require s (same (split (ref log) 10) (path s (join state name))) name)))
+
+      (call require s
+        (and
+          (== (len log.data) 0)
+          (> (len s.errors) 0)
+          (== (at s.errors (- (len s.errors) 1)) 10)) "cache log length")
+      (return (execute s "@/app" status))))
+
+  (fn parity (params (s (ref Launch)) (run (ref Run)) (status u64) (misses (slice u8)))
+    unit
+    (uses linux (write s run) (read misses))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call image s run status misses)
+      (call inspect-record s "Leaf" run.profile "")
+      (call inspect-record s "Salt" run.profile "")
+      (call inspect-record s "Left" run.profile "Leaf Salt")
+      (call inspect-record s "Right" run.profile "Leaf")
+      (call inspect-record s "Join" run.profile (args run.first run.second))
+      (call inspect-record s "App" run.profile "Join")
+      (set! run.matches (+ run.matches 1))
+      (return unit)))
+
+  (fn invalid (params (s (ref Launch)) (run (ref Run)) (reason (slice u8))) unit
+    (uses linux (write s run) (read reason))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (for i 0 2
+        (body
+          (call reject s
+            (compiler run (== i 1)) 6
+            (join "Unproved VC: " (join reason ":")))))
+
+      (set! run.rejected (+ run.rejected 1))
+      (return unit)))
+
+  (fn flip
+    (params
+      (s (ref Launch))
+      (run (ref Run))
+      (name (slice u8))
+      (suffix (slice u8))
+      (positions (slice u8))) unit
+    (uses linux (write s run) (read name suffix positions))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let file (cached-file name suffix))
+      (let original (fetch s file))
+      (var input Cursor (Cursor positions))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (let index (next-item (ref input)))
+          (var pos u64 (- (len original) 1))
+          (when (not (same index "last")) (body (set! pos (decimal index))))
+          (var bit (array u8 1))
+          (put bit 0 (^ (at original pos) 1))
+          (call store s file (replace-bytes original pos 1 bit))
+          (let reason (path s (join "Invalid cache pair: @/" name)))
+          (call reject s (compiler run true) 8 reason)
+          (call require s (exact-line s.errors reason) file)
+          (set! run.flips (+ run.flips 1))))
+
+      (return (store s file original))))
+
+  (fn revise
+    (params (s (ref Launch)) (run (ref Run)) (name (slice u8)) (values (slice u8))) unit
+    (uses linux (write s run) (read name values))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let data (fetch s (cached-file name ".template")))
+      (call store s (join "@/" name) (formatted data values))
+      (when (same name "Join")
+        (body
+          (var rest-values Cursor (Cursor values))
+          (set! run.first (split (ref rest-values) 124))
+          (set! run.second rest-values.data)))
+      (return unit)))
+
+  (fn cycle-profile (params (s (ref Launch)) (run (ref Run))) unit
+    (uses linux (write s run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call revise s run "Leaf" "3")
+      (call revise s run "Salt" "4|1")
+      (call revise s run "Right" "512")
+      (call revise s run "Join" "Left|Right")
+      (call ordered run diamond)
+      (when (== run.profile 2)
+        (body
+          (call flip s run "Join" ".biface" "52")
+          (call flip s run "Left" ".bproof" "74")))
+      (var steps-list Cursor (Cursor (load "test/runner/cache_dag.steps")))
+      (var saved (slice u8) "")
+      (while (> (len steps-list.data) 0)
+        (decreases (len steps-list.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref steps-list))))
+          (let op (next-item (ref row)))
+          (cond
+            (on (same op "order") (body (call ordered run row.data)))
+            (on (same op "invalid") (body (call invalid s run row.data)))
+            (on (same op "save")
+              (body
+                (set! saved (fetch s (cached-file row.data ".biface")))))
+            (on (same op "same")
+              (body
+                (call need
+                  (same saved (fetch s (cached-file row.data ".biface"))) row.data)))
+            (on (or (same op "64") (same op "65"))
+              (body
+                (call parity s run (decimal op) row.data)))
+            (body
+              (call revise s run op row.data)))))
+
+      (when (== run.profile 1)
+        (body
+          (var modules Cursor (Cursor diamond))
+          (while (> (len modules.data) 0)
+            (decreases (len modules.data))
+            (body
+              (let name (next-item (ref modules)))
+              (call flip s run name ".biface" "0 18 19 20 last")
+              (call flip s run name ".bproof" "0 8 40 72 74 last")))
+
+          (call parity s run 64 "")))
+      (return unit)))
+
+  (fn posts (params (s (ref Launch)) (run (ref Run))) unit
+    (uses linux (write s run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call ordered run "Posts")
+      (let template
+        "(fn $1 (params) u64 (bounds (stack 512) (steps 1024)) (spec (ensures (== result $2))) (body (let n $3) (return n)))")
+      (let one (formatted template "one|1|1"))
+      (let two (formatted template "two|2|(+ (one) 1)"))
+      (let three (formatted template "three|3|(+ (two) 1)"))
+      (let main-fn (formatted template "main|6|(+ (one) (two) (three))"))
+      (let header "(module Posts (export main) (import)")
+      (let forward
+        (args header (join (args (args one two) (args three main-fn)) ")\n")))
+      (let reverse
+        (args header (join (args (args main-fn three) (args two one)) ")\n")))
+      (for i 0 2
+        (body
+          (call store s "@/Posts" (select (== i 0) forward reverse))
+          (call image s run 6 "Posts")
+          (let fixed (fetch s "@/Posts.bproof"))
+          (call image s run 6 "")
+          (call need (same fixed (fetch s "@/Posts.bproof")) "unstable proof")
+          (set! run.matches (+ run.matches 1))))
+
+      (call store s "@/Posts"
+        (changed forward two (formatted template "two|2|(three)")))
+      (call invalid s run "ensures two")
+      (call store s "@/Posts" reverse)
+      (return (image s run 6 ""))))
+
+  (fn dense (params (s (ref Launch)) (run (ref Run))) unit
+    (uses linux (write s run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (set! run.profile 1)
+      (var imports (slice u8) "")
+      (var order (slice u8) "")
+      (for i 0 63
+        (body
+          (let id (digits-of i))
+          (let name (join "M" id))
+          (call store s
+            (join "@/" name)
+            (formatted "(module M$1 (export) (import$2) (type T$1 u64))\n"
+              (join id (join "|" imports))))
+          (set! imports (args imports name))
+          (when (== i 0) (body (set! imports (join " " imports))))
+          (set! order (args name order))))
+
+      (call store s "@/Root" (changed (fetch s "@/Root.template") "$imports" imports))
+      (set! run.order (args "Root" order))
+      (set! run.command "--manifest @/plan --row dense")
+      (var plan
+        (slice u8)
+        "(module Plan (export) (import) (meta rows (row dense x86_64-linux release))\n")
+      (var names Cursor (Cursor run.order))
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (set! plan
+            (join plan
+              (formatted "  (meta source $1 \"$1\" true)\n" (next-item (ref names)))))))
+
+      (call store s "@/plan" (join plan ")\n"))
+      (call image s run 42 run.order)
+      (call image s run 42 "")
+      (call ordered run (args "M1 M0" diamond))
+      (call store s "@/M0" "(module M0 (export) (import M1) (type T0 u64))\n")
+      (return (reject s (compiler run true) 8 "Cyclic module imports"))))
+
+  (fn run-cache_dag (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/cache_dag.sources")
+      (var state Run)
+      (for i 0 4
+        (body
+          (set! state.profile i)
+          (call cycle-profile s (ref state))))
+
+      (call posts s (ref state))
+      (call dense s (ref state))
+      (call need
+        (and (== state.matches 63) (== state.rejected 13) (== state.flips 68))
+        "incomplete cache DAG")
+      (call report-counts "dag_matches" state.matches false)
+      (call report-counts "dag_vc_controls" state.rejected false)
+      (return (report-counts "dag_bit_flips" state.flips true)))))

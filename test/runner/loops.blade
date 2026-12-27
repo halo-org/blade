@@ -1,0 +1,198 @@
+(module LoopCases
+  (export run-loops)
+  (import Process NativeTest LibraryCases Fixtures Workspace Trials)
+
+  (struct Counts
+    (checks u64)
+    (controls u64))
+
+  (fn proof-reports (params (s (ref Launch)) (cc (slice u8)) (counts (ref Counts))) unit
+    (uses linux (write s counts) (read cc))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var cases Cursor (Cursor (load "test/runner/loops.cases")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref cases))))
+          (let kind (split (ref row) 124))
+          (let wanted (== (find row.data "proved|") 0))
+          (var spec-row Cursor (Cursor (lookup "test/runner/loops.templates" kind)))
+          (let rc (split (ref spec-row) 124))
+          (let clause (formatted (split (ref spec-row) 124) row.data))
+          (call store s "@/case" (formatted spec-row.data row.data))
+          (var expected u64 (select wanted (u64 0) (u64 6)))
+          (when (not (same rc "?")) (body (set! expected (decimal rc))))
+          (call execute s (args cc "audit --status @/case") 0)
+          (let report (snapshot s.output))
+          (call execute s (args cc "audit --strict @/case") expected)
+          (call require s (same report s.output) "strict and status reports differ")
+          (call require s (exact-line report (join "  " clause)) clause)
+          (when (same kind "order")
+            (body
+              (call require s
+                (exact-line report "  ensures [unproved] (opaque result)") kind)))
+          (when (and wanted (same kind "scan_limit"))
+            (body
+              (call require s
+                (exact-line report "  invariant [proved] (<= i (len s))") kind)))
+          (if wanted
+            (body
+              (set! counts.checks (+ counts.checks 1)))
+            (body
+              (set! counts.controls (+ counts.controls 1))))))
+
+      (return unit)))
+
+  (fn cached-bound (params (s (ref Launch)) (cc (slice u8)) (counts (ref Counts))) unit
+    (uses linux (write s counts) (read cc))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/loops.sources")
+      (let template (fetch s "@/provider"))
+      (for i 0 2
+        (body
+          (call store s "@/provider"
+            (changed template "$bound" (select (== i 0) "n" "other")))
+          (call execute s (args cc "audit --status @/client @/provider") 0)
+          (call require s
+            (exact-line s.output "  ensures [unproved] (<= result k)") "opaque call")
+          (call require s
+            (exact-line s.output
+              (select
+                (== i 0) "  ensures [proved] (<= result n)"
+                "  ensures [unproved] (<= result n)")) "provider bound")
+          (call assemble s (args cc "build --cache @/client @/provider"))
+          (when (== i 1)
+            (body
+              (call require s
+                (exact-line s.errors (path s "cache hit: @/client")) "client miss")
+              (call require s
+                (exact-line s.errors (path s "cache miss: @/provider"))
+                "stale provider")))
+          (call execute s "@/app" i)))
+
+      (set! counts.controls (+ counts.controls 1))
+      (set! counts.checks (+ counts.checks 1))
+      (return unit)))
+
+  (fn lifts (params (s (ref Launch)) (cc (slice u8)) (counts (ref Counts))) unit
+    (uses linux (write s counts) (read cc))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let fixture "test/blade/proof_lifts.blade")
+      (let data (load fixture))
+      (call execute s (args cc (args "audit --strict" fixture)) 0)
+      (let report (snapshot s.output))
+      (call execute s (args cc (args "audit --strict --std" fixture)) 0)
+      (call require s (same report s.output) fixture)
+      (set! counts.checks (+ counts.checks 1))
+      (var evidence Cursor
+        (Cursor
+          "invariant [proved] (<= i (len a))|invariant [proved] (<= j (len v))|requires [proved] (<= (len a) 32)|requires [proved] (>= (len v) 3)|requires [proved] (<= (len v) 12)|requires [unproved] (and (<= (len s) 32) (visible t))"))
+      (while (> (len evidence.data) 0)
+        (decreases (len evidence.data))
+        (body
+          (let clause (split (ref evidence) 124))
+          (call require s (exact-line report (join "  " clause)) clause)
+          (set! counts.checks (+ counts.checks 1))))
+
+      (var cases Cursor (Cursor (load "test/runner/loops.edits")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref cases))))
+          (let target (split (ref row) 124))
+          (let edit (split (ref row) 124))
+          (call store s "@/mutant" (changed data target edit))
+          (call execute s
+            (args cc "audit --strict @/mutant")
+            (decimal (split (ref row) 124)))
+          (call require s (exact-line s.output (join "  " row.data)) edit)
+          (set! counts.controls (+ counts.controls 1))))
+
+      (return unit)))
+
+  (fn traps
+    (params (s (ref Launch)) (image (slice u8)) (limit u64) (counts (ref Counts))) unit
+    (uses linux (write s counts) (read image))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var command (slice u8) image)
+      (for i 0 limit
+        (body
+          (set! command (args command "x"))
+          (call execute s command 255)
+          (set! counts.controls (+ counts.controls 1))))
+
+      (return unit)))
+
+  (fn optimized (params (s (ref Launch)) (libs (slice u8)) (counts (ref Counts))) unit
+    (uses linux (write s counts) (read libs))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let source "test/blade/loop_check.blade")
+      (let code (changed (load source) "(module LoopCheck" "(module Linux"))
+      (call store s "@/renamed" (swap-all code "mark " "read " 3))
+      (let cc "build/blade_rel --mode=release")
+      (call build-image s (args (args cc libs) "@/renamed") "@/last")
+      (call same-file s "@/test" "@/last")
+      (call build-image s (args (args cc source) libs) "@/first")
+      (call build-image s (args (args cc "@/renamed") libs) "@/renamed-first")
+      (call same-file s "@/first" "@/renamed-first")
+      (set! counts.checks (+ counts.checks 2))
+      (var cases Cursor (Cursor (load "test/runner/loops.opcodes")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref cases))))
+          (let file (join "@/" (next-item (ref row))))
+          (call need (has (fetch s file) (hex-bytes row.data)) row.data)
+          (set! counts.checks (+ counts.checks 1))))
+
+      (return unit)))
+
+  (fn run-loops (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var counts Counts)
+      (call canonical s "test/blade/proof_lifts.blade")
+      (for i 0 2
+        (body
+          (let tool (select (== i 0) dev release))
+          (call proof-reports s tool (ref counts))
+          (call cached-bound s tool (ref counts))
+          (call lifts s tool (ref counts))))
+
+      (let libs
+        "bench/blade/lib/bits32.blade bench/blade/lib/load8.blade bench/blade/lib/splat8.blade")
+      (for i 0 2
+        (body
+          (let cc
+            (select
+              (== i 0) "build/blade_rel --mode=dev" "build/blade_rel --mode=release"))
+          (call build-image s (args cc "test/blade/scan_ops.blade") "@/scans")
+          (call build-image s (args cc "test/blade/recursive_homes.blade") "@/recur")
+          (call build-image s (args cc "test/blade/leaf_ops.blade") "@/leaf")
+          (call build-image s
+            (args (args cc libs) "test/blade/loop_check.blade") "@/test")
+          (call execute s "@/scans" 0)
+          (call execute s "@/recur" 0)
+          (call execute s "@/leaf" 0)
+          (call execute s "@/test" 0)
+          (set! counts.checks (+ counts.checks 4))
+          (call traps s "@/scans" 3 (ref counts))
+          (call traps s "@/test" 38 (ref counts))
+          (when (== i 1) (body (call optimized s libs (ref counts))))))
+
+      (call need
+        (and (>= counts.checks 84) (>= counts.controls 236)) "incomplete loop suite")
+      (call report-counts "loop_checks" counts.checks false)
+      (return (report-counts "loop_controls" counts.controls true)))))

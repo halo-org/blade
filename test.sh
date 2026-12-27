@@ -232,14 +232,14 @@ audits() {
         'strict_exports strict_loops strict_images strict_runs strict_controls'
     native contracts 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls'
     native fast 'release intrinsics' 'fast_checks fast_controls'
-    run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
+    native loops 'release loops' 'loop_checks loop_controls'
     native opt_edges 'optimizer edges' 'opt_edge_checks opt_edge_controls'
 }
 
 caches() {
     native proof_cache 'proof cache' 'cache_checks cache_controls'
     run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
-    check cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
+    native cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
     check scoreboard 'scoreboard schema' scoreboard_rows
 }
 
