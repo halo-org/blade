@@ -18,6 +18,13 @@ for mode in build --mode=release; do
 done
 checks=$((checks + 3*65))
 
+# Check every byte against independent scalar predicates in all profiles.
+for mode in --mode=dev --mode=release build --mode=trace; do
+    fresh_build "$tmp/sets" "$blade" "$mode" test/blade/byte_sets.blade
+    "$tmp/sets"
+done
+checks=$((checks + 7*256))
+
 # Refuse to run a control against unmodified source if a fixture changes.
 replace() {
     matches=0
