@@ -72,7 +72,7 @@ ops = {
     '&': and_, 'not64': lambda a: a ^ ((1 << 64) - 1),
     'ctz64': lambda a: (a & -a).bit_length() - 1 if a else 64,
     'zeros32': lambda n: [0]*n, 'be32': lambda b, i: struct.unpack_from('>I', b, i)[0],
-    'put': lambda a, i, x: a.__setitem__(i, x), '>>': rshift,
+    '>>': rshift,
     'add32': add32, '^': xor, 'not32': lambda a: a ^ 0xffffffff,
     'ror32': lambda x, k: ((x >> k) | (x << (32-k))) & 0xffffffff,
     'vec.load4': lambda a, i: a[i:i+4], 'vec.u32x4': lambda *a: a,
@@ -99,15 +99,16 @@ def execute(fn, *args, trace=None):
             if x[0].isdigit():
                 return int(x, 0)
             if '.' in x and x not in env:
-                return expr(['field', *x.split('.')])
+                obj, key = x.rsplit('.', 1)
+                return expr(obj)[key]
             return env[x]
         op = x[0]
-        if op == 'field':
-            return expr(x[1])[x[2]]
+        if op == 'at' and len(x) == 4:
+            return expr(x[:3])[x[3]]
         if op == 'old':
             return old[x[1]]
         vals = [expr(arg) for arg in x[1:]]
-        if trace is not None and op in ('at', 'be32', 'put', 'vec.load4', 'vec.store4'):
+        if trace is not None and op in ('at', 'be32', 'vec.load4', 'vec.store4'):
             trace.append((op, x[1], vals[1]))
         if op in functions:
             if sorting and op == fn:
@@ -119,14 +120,22 @@ def execute(fn, *args, trace=None):
         for op, *a in body[1:]:
             if op == 'return':
                 raise Return(expr(a[0]))
-            if op in ('put', 'call'):
-                expr(a if op == 'call' else (op, *a))
-            elif op == 'set!' and (isinstance(a[0], tuple) or '.' in a[0]):
-                field, obj, key = a[0] if isinstance(a[0], tuple) else ('field', *a[0].split('.'))
-                assert field == 'field'
+            if op == 'let' and isinstance(a[0], tuple):
+                (mut, name), (typed, _, init) = a
+                assert mut == 'mut' and typed == 'type'
+                env[name] = expr(init)
+            elif op == 'set!' and isinstance(a[0], tuple):
+                (at, base, offset), value = a
+                assert at == 'at'
+                array, index = expr(base), expr(offset)
+                array[index] = expr(value)
+                if trace is not None:
+                    trace.append((op, base, index))
+            elif op == 'set!' and '.' in a[0]:
+                obj, key = a[0].rsplit('.', 1)
                 expr(obj)[key] = expr(a[1])
-            elif op in ('var', 'let', 'set!'):
-                env[a[0]] = expr(a[-1])
+            elif op in ('let', 'set!'):
+                env[a[0]] = expr(a[1])
             elif op in ('when', 'if'):
                 cond = expr(a[0])
                 if trace is not None:
@@ -144,7 +153,8 @@ def execute(fn, *args, trace=None):
                     if i < end:
                         block(a[4])
             else:
-                raise ValueError(op)
+                result = expr((op, *a))
+                assert result is None, f'unused result of {op}'
 
     if sorting:
         assert all(expr(e) for e in form[-3][1][1:]), 'precondition'
