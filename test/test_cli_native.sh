@@ -177,6 +177,7 @@ while IFS= read -r file; do
     if [ -n "$row" ]; then project "$blade" check; continue; fi
     if [ "$group" = library ]; then continue; fi
     case $file in
+        test/mutation/wc_oracle.blade) "$blade" check "$file" examples/wc.blade src/std/host.blade ;;
         test/property/property.blade) "$blade" check "$file" ;;
         test/property/*.blade) "$blade" check --std "$file" test/property/property.blade ;;
         test/effects/wire.blade) "$blade" check "$file" test/effects/app.blade test/effects/services.blade ;;

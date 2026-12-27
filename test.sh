@@ -220,6 +220,7 @@ replay() {
 }
 
 compiler() {
+    run 'AST mutation testing' mutation_cases ./test/mutation/check.sh build
     check verify_seed 'seed simulator' undefined_flag_controls
     check seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
     check frontend_controls 'frontend controls' 'table_and_arena_checks frontend_rejections frontend_positives
