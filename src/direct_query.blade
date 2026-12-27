@@ -20,7 +20,26 @@
       (when (not c.out.error) (body (set! c.out.used (- c.out.used 1))))
       (return unit)))
 
-  (fn query-edges (params (c (ref Driver)) (d u64) (target u64) (tail u64)) u64
+  (struct Dependency
+    (first u64)
+    (caller u64)
+    (next u64))
+
+  (fn reverse-edge (params (c (ref Driver)) (from u64) (to u64) (site u64)) unit
+    (uses (write c))
+    (bounds (stack 80) (steps 128))
+
+    (body
+      (let graph (view-as Dependency c.values))
+      (let edge (ref (at graph site)))
+      (let head (ref (at graph to)))
+      (set! edge.caller from)
+      (set! edge.next head.first)
+      (set! head.first site)
+      (return unit)))
+
+  (fn query-edges
+    (params (c (ref Driver)) (d u64) (target u64) (tail u64) (reverse bool)) u64
     (uses (write c))
     (bounds (stack 944) (steps 36028797018963968))
 
@@ -37,7 +56,8 @@
               (when (and (!= callee 0) (== (kind c callee) Tok.Fn))
                 (body
                   (when (== target callee) (body (return 1)))
-                  (when (and (== target 0) (== (at c.pc callee) 0))
+                  (when reverse (body (call reverse-edge c d callee i)))
+                  (when (and (not reverse) (== target 0) (== (at c.pc callee) 0))
                     (body
                       (put c.pc callee 1)
                       (put c.scratch size callee)
@@ -92,8 +112,80 @@
                   (call byte o 32)
                   (call inline-view c row)
                   (call byte o 41)))))
-          (set! tail (query-edges c d 0 tail))
+          (set! tail (query-edges c d 0 tail false))
           (set! head (+ head 1))))
+
+      (return unit)))
+
+  (fn query-affected (params (c (ref Driver)) (decls (slice u64)) (target u64)) unit
+    (uses (write c) (read decls))
+    (bounds (stack 1264) (steps 72057594037927936))
+
+    (body
+      (let o c.out)
+      (let modules (== (kind c target) Tok.Module))
+      (let graph (view-as Dependency c.values))
+      (for i 0 c.count
+        (body
+          (put c.pc i 0)
+          (set! (field (at graph i) first) 0)))
+
+      (if modules
+        (body
+          (for j 0 c.file-count
+            (body
+              (let root (field (at c.files j) root))
+              (let imports (after-second c root))
+              (for i (+ imports 1) (next c imports)
+                (body
+                  (call reverse-edge c root (find-module c i 0) i))))))
+        (body
+          (for j 0 (len decls)
+            (body
+              (let d (at decls j))
+              (when (== (kind c d) Tok.Fn) (body (call query-edges c d 0 0 true)))))))
+      (put c.scratch 0 target)
+      (put c.pc target 1)
+      (var head u64 0)
+      (var tail u64 1)
+      (while (< head tail)
+        (decreases (- (len c.scratch) head))
+        (body
+          (let d (at c.scratch head))
+          (when (not modules) (body (put c.pc (owner c d) 1)))
+          (var edge u64 (field (at graph d) first))
+          (var left u64 c.count)
+          (while (!= edge 0)
+            (decreases left)
+            (body
+              (let caller (field (at graph edge) caller))
+              (when (== (at c.pc caller) 0)
+                (body
+                  (put c.pc caller 1)
+                  (put c.scratch tail caller)
+                  (set! tail (+ tail 1))))
+              (set! edge (field (at graph edge) next))
+              (set! left (- left 1))))
+
+          (set! head (+ head 1))))
+
+      (for j 0 c.file-count
+        (body
+          (let root (field (at c.files j) root))
+          (when (!= (at c.pc root) 0)
+            (body
+              (call text o " (module ")
+              (call text o (word c (+ root 1)))
+              (call text o " (export")
+              (let exports (+ root 2))
+              (for i (+ exports 1) (next c exports)
+                (body
+                  (when (or modules (!= (at c.pc (find-decl c i)) 0))
+                    (body
+                      (call byte o 32)
+                      (call text o (word c i))))))
+
+              (call text o "))")))))
 
       (return unit)))
 
@@ -147,7 +239,7 @@
     (params (c (ref Driver)) (decls (slice u64)) (mode (slice u8)) (name (slice u8)))
     u64
     (uses linux (write c) (read decls mode name))
-    (bounds (stack 5800) (steps 144115188075855872))
+    (bounds (stack 5848) (steps 144115188075855872))
     (spec
       (requires (resolved-interfaces c) (source-declarations c decls))
       (ensures
@@ -157,7 +249,14 @@
 
     (body
       (let o c.out)
+      (let affected (equal mode "--affected"))
       (var target u64 0)
+      (when affected
+        (body
+          (for j 0 c.file-count
+            (body
+              (let root (field (at c.files j) root))
+              (when (equal name (word c (+ root 1))) (body (set! target root)))))))
       (var index u64 0)
       (for j 0 (len decls)
         (body
@@ -183,8 +282,13 @@
       (call byte o 40)
       (call text o (window mode 2 (- (len mode) 2)))
       (call byte o 32)
-      (call qualified-name c target)
+      (call text o name)
       (cond
+        (on
+          (and affected
+            (or (== (kind c target) Tok.Fn) (== (kind c target) Tok.Module)))
+          (body
+            (call query-affected c decls target)))
         (on (equal mode "--describe")
           (body
             (if (published c target)
@@ -232,7 +336,8 @@
             (for j 0 (len decls)
               (body
                 (let d (at decls j))
-                (when (and (== (kind c d) Tok.Fn) (!= (query-edges c d target 0) 0))
+                (when
+                  (and (== (kind c d) Tok.Fn) (!= (query-edges c d target 0 false) 0))
                   (body
                     (call byte o 32)
                     (call qualified-name c d)))))))
