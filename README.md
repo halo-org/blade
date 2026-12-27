@@ -200,6 +200,15 @@ builds require explicit bounds.
 `./test/mutation/check.sh build` reports which changes the compiler, proofs
 or tests catch. A surviving change can reveal a missing test.
 
+Run `./test.sh --mutations` for the parallel library campaigns. The runner
+reports failed behavioral tests, unproved contracts and rejected builds
+separately. It also reports `reduced_test_killed` for boundary probes that
+need a smaller model or access to an internal operation. For example, the
+write probe limits a transfer to 20 bytes, writes one byte per attempt and
+checks that a zero-byte result stops retries. The original must pass the
+same probe. Only the exact edits justified in
+`test/mutation/equivalent.cases` may survive.
+
 For example, replacing `(> b 13)` with `(>= b 13)` still counts `red green`
 correctly but treats a carriage return as part of a word.
 `printf 'red\rgreen\n' | build/wc` prints `1 2 10`. The changed version prints
