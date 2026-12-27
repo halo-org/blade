@@ -22,7 +22,7 @@ cat >"$d/fixture" <<'BLADE'
     (body
       (return (leaf)))))
 BLADE
-expose tval 'rewrite-ok tuned-register index-ordinary ordinary feature-probe partition-prefix prefix-search guarded-vector'
+expose tval 'rewrite-ok tuned-register index-ordinary ordinary feature-probe partition-prefix prefix-search guarded-vector ct-vector-op ct-sha'
 checks=0
 for mode in dev release; do
     "$blade" --mode="$mode" "$d/fixture" -o "$d/image"
@@ -32,14 +32,15 @@ for mode in dev release; do
     n=$("$d/units" <"$d/image") || fail "$mode TVal unit failed: $?"
     [ "$n" = 727 ] || fail "$mode: expected 727 TVal checks, got $n"
     checks=$((checks+n))
-    # Decode the emitted blocks, truncate them at every byte and perturb
-    # each byte separately. Only data and legal dynamic fields may vary.
-    for name in quicksort btree_ops byte_scan simd_dot; do
+    # Truncate every emitted region byte by byte. For SHA-NI, test the
+    # XMM transfer rules directly and perturb the guards and return.
+    for name in quicksort btree_ops byte_scan simd_dot sha256; do
         case $name in
             quicksort) expected=924 ;;
             btree_ops) expected=305 ;;
             byte_scan) expected=723 ;;
             simd_dot) expected=763 ;;
+            sha256) expected=1374 ;;
         esac
         "$blade" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
             bench/blade/lib/*.blade -o "$d/$name"
