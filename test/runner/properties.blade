@@ -1,0 +1,159 @@
+(module PropertyCases
+  (export properties)
+  (import Process NativeTest LibraryCases BootFiles RunnerTree)
+
+  (struct Coverage
+    (checks u64)
+    (replays u64)
+    (rejected u64))
+
+  (fn property-image (params (s (ref Launch)) (inputs (slice u8)) (image (slice u8)))
+    unit
+    (uses linux (write s) (read inputs image))
+    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
+
+    (body
+      (call build-image s (args "build/blade_rel build --nonfunc --std" inputs) image)
+      (return (verify-both s image 0))))
+
+  (fn positive (params (s (ref Launch)) (c (ref Coverage)) (inputs (slice u8))) unit
+    (uses linux (write s c) (read inputs))
+    (bounds (stack 196608) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (call property-image s inputs "@/good")
+      (call execute s "@/good" 0)
+      (call require s (== (len s.output) 0) inputs)
+      (set! c.checks (+ c.checks 1))
+      (var seeds Cursor (Cursor "0 1 A1 FFFFFFFFFFFFFFFF"))
+      (for i 0 4
+        (body
+          (call execute s (args "@/good --replay" (next-item (ref seeds))) 0)
+          (call require s (== (len s.output) 0) inputs)
+          (set! c.replays (+ c.replays 1))))
+
+      (return unit)))
+
+  (fn negative
+    (params
+      (s (ref Launch))
+      (c (ref Coverage))
+      (driver (slice u8))
+      (specimen (slice u8))
+      (prefix (slice u8))
+      (row (ref Cursor))) unit
+    (uses linux (write s c row) (read driver specimen prefix))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let module-name (split row 124))
+      (let name (split row 124))
+      (let before (split row 124))
+      (let after (split row 124))
+      (let expected (join "expected=" (split row 124)))
+      (let actual (join "actual=" (split row 124)))
+      (let trace (join prefix (split row 124)))
+      (let seed row.data)
+      (call need (and (> (len seed) 0) (<= (len seed) 16)) name)
+      (let linked (or (> (len module-name) 0) (not (same driver specimen))))
+      (let file
+        (select
+          (> (len module-name) 0)
+          (join "src/std/" (join module-name ".blade")) specimen))
+      (var src (slice u8) (load (path s file)))
+      (when (and (same name "slab") (same after "(return (Allocated 0))"))
+        (body
+          (set! src (replacement src "(steps 1938)" "(steps 1939)"))))
+      (call save (path s "@/candidate.blade") (replacement src before after))
+      (call property-image s
+        (args (select linked driver "") "@/candidate.blade") "@/bad")
+      (let header (args "error[E-PROPERTY]:" (args name (args "--replay" seed))))
+      (let witness (args header (args expected (args actual (join trace "\n")))))
+      (call execute s "@/bad" 1)
+      (call require s (same s.output witness) witness)
+      (set! c.rejected (+ c.rejected 1))
+      (when (not (same seed "1"))
+        (body
+          (call execute s "@/bad --replay 1" 0)
+          (call require s (== (len s.output) 0) name)
+          (set! c.replays (+ c.replays 1))))
+      (let padded (join (window "0000000000000000" 0 (- 16 (len seed))) seed))
+      (call execute s (args "@/bad --replay" padded) 1)
+      (call require s (same s.output witness) witness)
+      (set! c.replays (+ c.replays 1))
+      (return unit)))
+
+  (fn campaign
+    (params (s (ref Launch)) (c (ref Coverage)) (name (slice u8)) (table (slice u8)))
+    unit
+    (uses linux (write s c) (read name table))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let driver (join "test/property/" (join name ".blade")))
+      (let wc (same name "wc"))
+      (let file (select wc "@/wc.blade" driver))
+      (call positive s c (args driver (select wc file "")))
+      (let external (> (len table) 0))
+      (let path-name (select external table "test/runner/fixtures/property.cases"))
+      (let prefix (select external "initial=empty trace: " ""))
+      (var rows Cursor (Cursor (load path-name)))
+      (let previous c.rejected)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (split (ref rows) 10)))
+          (when (or external (same (split (ref row) 124) name))
+            (body
+              (call negative s c driver file prefix (ref row))))))
+
+      (return (need (> c.rejected previous) name))))
+
+  (fn properties (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var totals Coverage)
+      (let c (ref totals))
+      (let helpers (args (module-files "src/std/testing") "src/std/encoding/io.blade"))
+      (let units "test/property/property.blade test/blade/std_property.blade")
+      (call check-sources s (args helpers units))
+      (call check-sources s (args helpers "test/property/io.blade"))
+      (for i 0 2
+        (body
+          (let cc (compile-mode (select (== i 0) "dev" "build")))
+          (call build-image s (args cc (args "--nonfunc --std" units)) "@/unit")
+          (call verify-both s "@/unit" 0)
+          (call execute s "@/unit" 0)
+          (set! c.checks (+ c.checks 1))))
+
+      (call save
+        (path s "@/wc.blade")
+        (replacement (load "examples/wc.blade") "  (export " "  (export Counts count "))
+      (var names Cursor (Cursor "sort bytering btree wc machines"))
+      (for i 0 5
+        (body
+          (call campaign s c (next-item (ref names)) "")))
+
+      (call campaign s c "records" "test/property/records.cases")
+      (call campaign s c "io" "")
+      (call need (== c.rejected 95) "property mutant count")
+      (call execute s "@/bad --replay FFFFFFFFFFFFFFFF" 1)
+      (call require s
+        (same s.output
+          "error[E-PROPERTY]: u64-to-dec --replay ffffffffffffffff expected=165 actual=0 initial=fill:165,capacity:0..24 value=0\n")
+        "full-width replay seed")
+      (set! c.replays (+ c.replays 1))
+      (var invalid Cursor
+        (Cursor
+          "--replay|--replay |--replay 0x1|--replay 00000000000000000|--replay -1|--replay 1z|--replay 1 extra|--replax 1"))
+      (for i 0 8
+        (body
+          (call execute s (args "@/good" (split (ref invalid) 124)) 2)
+          (call require s (== (len s.output) 0) "invalid arguments produced a report")
+          (set! c.checks (+ c.checks 1))))
+
+      (call count-field "property_checks=" c.checks)
+      (call count-field "property_replays=" c.replays)
+      (return (count-field "property_rejected=" c.rejected)))))

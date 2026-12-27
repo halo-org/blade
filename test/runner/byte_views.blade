@@ -1,0 +1,163 @@
+(module ByteViews
+  (export byte-views)
+  (import Process NativeTest Language LibraryCases BootFiles)
+
+  (const lib (slice u8) "src/std/encoding/bytes.blade")
+
+  (const test-file (slice u8) "test/blade/std_bytes.blade")
+
+  (fn view (params (s (ref Launch)) (template (slice u8)) (id u64)) unit
+    (uses linux (write s) (read template))
+    (bounds (stack 327680) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let op (select (== id 1) "<" "<="))
+      (let code (select (== id 0) 0 (select (== id 4) 24 6)))
+      (var helper (slice u8) "")
+      (var setup (slice u8) "")
+      (var result (slice u8) "(window s 0 (len s))")
+      (cond
+        (on (== id 2) (body (set! result "\"longer\"")))
+        (on (== id 3) (body (set! result "(window other 0 (len other))")))
+        (on (== id 4) (body (set! setup "(set! s other)")))
+        (on (== id 5) (body (set! setup "(let s other)")))
+        (on (== id 6) (body (set! setup "(let alias (ref s))")))
+        (on (== id 7)
+          (body
+            (set! helper
+              "(fn window (params (s (slice u8)) (i u64) (n u64)) (slice u8) (uses (read s)) (bounds (stack 64) (steps 64)) (body (return \"longer\")))")))
+        (body))
+      (let finish (args setup (join "(return " (join result ")"))))
+      (call save (path s "@/view") (bind template helper op finish))
+      (let verdict (select (== code 0) "ensures [proved] (" "ensures [unproved] ("))
+      (let evidence (join verdict (join op " (len result) (len s))")))
+      (var first (slice u8) "")
+      (var error (slice u8) "")
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (call execute s (args cc "audit --status @/view") 0)
+          (let status (join s.output ""))
+          (call require s (has status evidence) evidence)
+          (call execute s (args cc "audit --strict @/view") code)
+          (if (== code 24)
+            (body
+              (call require s
+                (and
+                  (== (len s.output) 0)
+                  (has s.errors "cannot rebind a read-only slice parameter")) "rebind"))
+            (body
+              (call require s (same status s.output) "strict report")))
+          (if (== i 0)
+            (body
+              (set! first status)
+              (set! error (join s.errors "")))
+            (body
+              (call require s
+                (and (same status first) (same s.errors error))
+                "window audit tier mismatch")))))
+
+      (return unit)))
+
+  (fn slices (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let template (fixture c "view"))
+      (for i 0 8
+        (body
+          (call view s template i)))
+
+      (set! c.controls (+ c.controls 7))
+      (let sub (fixture c "sub"))
+      (for i 0 2
+        (body
+          (call save (path s "@/sub") (bind sub (select (== i 0) "s" "other") "" ""))
+          (for j 0 2
+            (body
+              (let cmd (args (select (== j 0) dev release) "audit --strict @/sub"))
+              (if (== i 0)
+                (body
+                  (call execute s cmd 0)
+                  (call require s
+                    (has s.output "ensures [proved] (<= (len result) (len s))")
+                    "sub length"))
+                (body
+                  (call execute s cmd 6)
+                  (call require s
+                    (has s.errors "Unproved VC: ensures sub:") "wrong origin")
+                  (set! c.controls (+ c.controls 1))))))))
+
+      (let rebind (fixture c "rebind"))
+      (call save (path s "@/copy.blade") (bind rebind "(var s (slice u8) s)" "" ""))
+      (call save (path s "@/bad.blade") (bind rebind "" "" ""))
+      (call save (path s "@/window.blade") (fixture c "window"))
+      (var modes Cursor (Cursor "dev build release trace"))
+      (for i 0 4
+        (body
+          (let tier (next-item (ref modes)))
+          (let cc (compile-mode tier))
+          (call build-image s
+            (args (select (== i 0) "build/blade_rel --mode=dev" cc) "@/window.blade")
+            "@/window")
+          (call execute s "@/window" 0)
+          (call execute s "@/window read" 255)
+          (call execute s "@/window write only" 255)
+          (call reject s
+            (args cc "@/bad.blade") 24
+            "error[E024]: cannot rebind a read-only slice parameter")
+          (call require s
+            (has s.errors "copy the slice into a local 'var'") "copy hint")
+          (call build-image s (args cc "@/copy.blade") "@/program")
+          (call execute s "@/program" 0)
+          (set! c.checks (+ c.checks 2))
+          (set! c.controls (+ c.controls 3))))
+
+      (return unit)))
+
+  (fn byte-views (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (var totals Totals)
+      (let c (ref totals))
+      (set! c.fixtures (load "test/runner/fixtures/bytes.sources"))
+      (call check-sources s (args lib test-file))
+      (call execute s (args "build/blade_rel audit --status" (args test-file lib)) 0)
+      (call require s
+        (and
+          (has s.output "ensures [proved] (< result (len dst))")
+          (== (lines s.output "ensures [proved] (<= result (len src))") 2)
+          (== (lines s.output "ensures [proved] (<= (len result) (len s))") 2))
+        "fill, copy and prefix proofs")
+      (call slices s c)
+      (let template (fixture c "input"))
+      (var modes Cursor (Cursor "dev build release"))
+      (for i 0 3
+        (body
+          (let cc (compile-mode (next-item (ref modes))))
+          (let files (select (== i 0) (args test-file lib) (args lib test-file)))
+          (call build-image s (args cc (args "--nonfunc" files)) "@/program")
+          (when (< i 2) (body (call verify-both s "@/program" 0)))
+          (call execute s "@/program" 0)
+          (set! c.checks (+ c.checks 1))
+          (var probes Cursor
+            (Cursor
+              "(at src (copy-bytes dst src))|(at dst (fill-bytes dst 1))|(fill-bytes large 1)"))
+          (for j 0 3
+            (body
+              (call save
+                (path s "@/input")
+                (bind template (split (ref probes) 124) "" ""))
+              (call execute s (args (select (== i 0) dev release) "fmt @/input") 0)
+              (call save (path s "@/bad.blade") s.output)
+              (let reason (select (== j 2) "requires" "slice index"))
+              (call reject s
+                (args cc (args "--nonfunc @/bad.blade" lib)) 6
+                (args "Unproved VC:" (args reason "invalid:")))
+              (set! c.controls (+ c.controls 1))))))
+
+      (call count-field "bytes_runs=" c.checks)
+      (return (count-field "bytes_controls=" c.controls)))))

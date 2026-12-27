@@ -1,0 +1,419 @@
+(module CollectionCases
+  (export collection-cases)
+  (import Process NativeTest LibraryCases OpaqueCases BootFiles RunnerTree)
+
+  (fn mutants
+    (params (s (ref Launch)) (suite (slice u8)) (lib (slice u8)) (client (slice u8)))
+    u64
+    (uses linux (write s) (read suite lib client))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let original (source lib))
+      (var rows Cursor (Cursor (load "test/runner/fixtures/collection.edits")))
+      (var checks u64 0)
+      (let input (args "@/mutant.blade" client))
+      (let compile (args "build/blade_rel build --nonfunc" input))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (split (ref rows) 10)))
+          (when (same suite (split (ref row) 124))
+            (body
+              (let action (split (ref row) 124))
+              (let target (split (ref row) 124))
+              (let before (split (ref row) 124))
+              (call save
+                (path s "@/mutant.blade")
+                (edit-source original target before row.data))
+              (cond
+                (on (same action "guard")
+                  (body
+                    (let reason
+                      (join "Unproved VC: struct invariant " (join target ":")))
+                    (call reject s
+                      (args "build/blade_rel build --invariants" input) 6 reason)
+                    (call reject s compile 6 reason)
+                    (set! checks (+ checks 1))))
+                (on (same action "stack")
+                  (body
+                    (call reject s compile 8 "CFG peak requires")))
+                (on (same action "steps")
+                  (body
+                    (call reject s compile 53 (args "steps budget:" target))))
+                (body
+                  (call need (same action "trap") action)
+                  (call build-image s compile "@/wrong")
+                  (call execute s "@/wrong" 255)))
+              (set! checks (+ checks 1))))))
+
+      (return checks)))
+
+  (fn layout
+    (params
+      (s (ref Launch))
+      (lib (slice u8))
+      (client (slice u8))
+      (internal (slice u8))
+      (data (slice u8))) unit
+    (uses linux (write s) (read lib client internal data))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (call save (path s "@/layout.blade") data)
+      (var modes Cursor (Cursor "dev build release"))
+      (for i 0 3
+        (body
+          (let cc
+            (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+          (call compare-images s cc lib "@/open.blade" client)
+          (call build-image s
+            (args cc (args "@/open.blade" (args internal "@/layout.blade")))
+            "@/internal")
+          (call execute s "@/internal" 0)
+          (when (< i 2) (body (call verify-both s "@/sealed" 0)))
+          (call execute s "@/sealed" 0)))
+
+      (return unit)))
+
+  (fn erase (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let data (load "bench/blade/btree_ops.blade"))
+      (let file (path s "@/btree_ops.blade"))
+      (call save file
+        (replacement data "  (export " "  (export allocate insert erase lookup "))
+      (let files
+        "@/btree_ops.blade test/runner/fixtures/erase.blade bench/blade/lib/random64.blade bench/blade/lib/fold.blade")
+      (let build (args "build/blade_rel build" files))
+      (call build-image s (args "build/blade_rel --mode=release" files) "@/probe")
+      (call execute s "@/probe" 0)
+      (call build-image s build "@/probe")
+      (call verify-both s "@/probe" 0)
+      (call execute s "@/probe" 0)
+      (call save file
+        (edit-source (source file) "erase" "(at p.key (- p.n 1))" "(at p.key 0)"))
+      (call build-image s build "@/probe")
+      (return (execute s "@/probe" 255))))
+
+  (fn btree (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let lib "src/std/collections/btree.blade")
+      (let client "test/blade/std_btree.blade")
+      (call check-sources s (args lib client))
+      (call execute s (args "build/blade_rel audit" lib) 0)
+      (call require s
+        (and
+          (== (prefix-lines s.output "trust ") 1)
+          (exact-line s.output "trust BTrees")) "BTrees trust")
+      (call need (not (has (load lib) "linux")) lib)
+      (call save (path s "@/open.blade") (opened (load lib) "BTree" "BTreeState"))
+      (let privacy
+        (private-record s lib "@/open.blade" "BTrees" "BTree"
+          "(var buf (array u64 560)) (var obj BTree (btree-init buf))" "leaves"
+          "(BTree buf 0 1 1)" ""))
+      (let one
+        (replacement (load client) "(import BTrees)" "(import BTrees TreeLayout)"))
+      (let two
+        (replacement one "(call queries m t key)"
+          "(call structure t) (call queries m t key)"))
+      (let three
+        (replacement two "(assert (== (btree-len t) (btree-capacity)))"
+          "(assert (== t.leaves 16))"))
+      (let four
+        (replacement three "(assert (== (btree-len t) 0))"
+          "(assert (== t.leaves 1)) (assert (== (btree-len t) 0))"))
+      (call layout s lib client "test/blade/btree_layout.blade" four)
+      (let controls (mutants s "btree" lib client))
+      (call need (== controls 28) "btree edits")
+      (call erase s)
+      (call count-field "btree_ops=" 8192)
+      (call count-field "btree_audits=" 6)
+      (return (count-field "btree_controls=" (+ (+ privacy controls) 1)))))
+
+  (fn timers (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let lib "src/std/collections/timer.blade")
+      (let client "test/blade/std_timer.blade")
+      (let view (check-sources s (args lib client)))
+      (call need
+        (and (exact-line view "trust Timers") (no-capabilities view)) "Timers trust")
+      (let queue (opened (load lib) "TimerQueue" "TimerState"))
+      (call save (path s "@/open.blade") (opened queue "VirtualClock" "ClockState"))
+      (let setup
+        "(var obj TimerQueue (timer-init)) (var order (array u8 64)) (var pos (array u8 64)) (var ids (array u64 64)) (var times (array u64 64)) (var tags (array u64 64))")
+      (let a
+        (private-record s lib "@/open.blade" "Timers" "TimerQueue" setup "count"
+          "(TimerQueue 0 0 0 order pos ids times tags)" ""))
+      (let b
+        (private-record s lib "@/open.blade" "Timers" "VirtualClock"
+          "(var obj VirtualClock (clock-init))" "now" "(VirtualClock 0)" ""))
+      (let one
+        (replacement (load client) "(import Timers)" "(import Timers TimerLayout)"))
+      (let two (replacement one "(call capacity)" "(call capacity) (call exhaustion)"))
+      (let three
+        (replacement two "(let head (next-deadline q))"
+          "(call check-heap q) (let head (next-deadline q))"))
+      (call layout s lib client "test/blade/timer_layout.blade" three)
+      (let controls (mutants s "timer" lib client))
+      (call need (== controls 8) "timer edits")
+      (let src (source lib))
+      (let id (function-id src "sift"))
+      (let cmd (args "build/blade_rel build --nonfunc @/short.blade" client))
+      (call lower s src id "steps")
+      (call reject s cmd 53 "steps budget: sift")
+      (call lower s src id "stack")
+      (call reject s cmd 8 "CFG peak requires")
+      (call count-field "timer_images=" 3)
+      (call count-field "timer_audits=" 4)
+      (return (count-field "timer_controls=" (+ (+ a b) (+ controls 2))))))
+
+  (const ring-suite (slice u8) "test/blade/std_bytering.blade")
+
+  (const ring-property (slice u8) "test/property/bytering.blade")
+
+  (const original-ring (slice u8) "src/std/collections/bytering.blade")
+
+  (fn posts (params (s (ref Launch)) (lib (slice u8))) u64
+    (uses linux (write s) (read lib))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (call execute s (args "build/blade_rel audit --status" lib) 0)
+      (let count (prefix-lines s.output "  ensures [proved]"))
+      (call require s (>= count 7) lib)
+      (return count)))
+
+  (fn check-ring (params (s (ref Launch)) (mode (slice u8)) (alternate bool)) u64
+    (uses linux (write s) (read mode))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let cc (args (compile-mode mode) "--invariants --nonfunc"))
+      (let cursors "test/property/bytering_cursors.blade")
+      (if alternate
+        (body
+          (call check-sources s (args cursors ring-suite))
+          (call posts s cursors)
+          (call build-image s (args cc (args cursors ring-suite)) "@/sealed"))
+        (body
+          (call compare-images s cc original-ring "@/open.blade" ring-suite)))
+      (let cmd (args cc (args "--std" (select alternate cursors ""))))
+      (call build-image s (args cmd ring-property) "@/property")
+      (call build-image s (args cmd "@/double.blade") "@/double")
+      (let audit (not (same mode "release")))
+      (when audit
+        (body
+          (call verify-both s "@/sealed" 0)
+          (call verify-both s "@/property" 0)
+          (call verify-both s "@/double" 0)))
+      (call execute s "@/sealed" 0)
+      (call execute s "@/property" 0)
+      (call require s (== (len s.output) 0) "byte-ring property")
+      (call execute s "@/double" 1)
+      (call require s
+        (same s.output
+          "error[E-PROPERTY]: byte-ring --replay 1 expected=49 actual=256 initial=empty,capacity:2 trace: write 2 pop\n")
+        "byte-ring witness")
+      (when (and (not alternate) (same mode "build"))
+        (body
+          (call full-output s "@/double" 255)))
+      (return (select audit 6 0))))
+
+  (fn bytering (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call check-sources s (args original-ring ring-suite))
+      (call check-sources s
+        (args original-ring
+          (args "src/std/encoding/io.blade"
+            (args (module-files "src/std/testing") ring-property))))
+      (call save
+        (path s "@/double.blade")
+        (replacement
+          (load ring-property) "(ring-pop-byte (ref ring))" "(double-pop (ref ring))"))
+      (let proved (posts s original-ring))
+      (call save
+        (path s "@/open.blade")
+        (opened (load original-ring) "ByteRing" "ByteRingState"))
+      (let privacy
+        (private-record s original-ring "@/open.blade" "ByteRings" "ByteRing"
+          "(var buf (array u8 8)) (var obj ByteRing (ring-init buf))" "head"
+          "(ByteRing buf 0 0)" ""))
+      (var modes Cursor (Cursor "dev build trace release"))
+      (var audits u64 0)
+      (for i 0 4
+        (body
+          (set! audits (+ audits (check-ring s (next-item (ref modes)) false)))))
+
+      (call execute s
+        "build/blade_rel check --manifest test/property/bytering_variants.blade --all-rows"
+        0)
+      (set! audits (+ audits (check-ring s "build" true)))
+      (let controls (mutants s "bytering" original-ring ring-suite))
+      (call need (and (== controls 10) (== audits 24)) "bytering coverage")
+      (let prefix
+        "(module Invalid (export main) (import ByteRings) (fn main (params) u64 (bounds (stack 65792) (steps 128)) (spec (ensures (== result 0))) (body (var buf (array u8 65536)) (let r (ring-init (window buf 0 ")
+      (for i 0 2
+        (body
+          (call save
+            (path s "@/invalid.blade")
+            (join prefix (join (select (== i 0) "0" "65536") "))) (return 0))))")))
+          (call build-image s
+            (args "build/blade_rel build --nonfunc"
+              (args original-ring "@/invalid.blade")) "@/trap")
+          (call execute s "@/trap" 255)))
+
+      (call count-field "bytering_states=" 1632)
+      (call count-field "bytering_audits=" audits)
+      (call count-field "bytering_controls=" (+ (+ privacy controls) 4))
+      (return (count-field "bytering_proved_posts=" proved))))
+
+  (const sort-lib (slice u8) "src/std/collections/sort.blade")
+
+  (fn short-sort
+    (params
+      (s (ref Launch))
+      (limits (slice u8))
+      (length (slice u8))
+      (code u64)
+      (reason (slice u8))) unit
+    (uses linux (write s) (read limits length reason))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (let start
+        "(module Short (export main) (import Sort) (fn main (params) u64 (bounds")
+      (let body-text
+        (join ") (body (var a (array u64 "
+          (join length ")) (call quicksort-u64 a) (return 0))))")))
+      (call save (path s "@/bad.blade") (args start (join limits body-text)))
+      (return
+        (reject s
+          (args "build/blade_rel build --nonfunc" (args sort-lib "@/bad.blade")) code
+          reason))))
+
+  (fn sort-widths (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let full "test/runner/fixtures/sort_capacity.blade")
+      (let cc (args "build/blade_rel build --nonfunc" sort-lib))
+      (call execute s (args "build/blade_rel audit --status" (args sort-lib full)) 0)
+      (call require s
+        (== (exact-count s.output "  requires [proved] (<= (len a) 1024)") 4)
+        "sort caller preconditions")
+      (call build-image s (args cc full) "@/full")
+      (call execute s "@/full" 0)
+      (for i 0 2
+        (body
+          (let head (select (== i 0) "(array u32 " "(array u64 "))
+          (call save
+            (path s "@/oversize.blade")
+            (replacement (load full) (join head "1024)") (join head "1025)")))
+          (call reject s (args cc "@/oversize.blade") 6 "Unproved VC: requires main:")
+          (call require s
+            (> (prefix-lines s.errors "Unproved VC: requires main:") 0)
+            "oversize sort")))
+
+      (call short-sort s "(stack 1024) (heap 0) (steps 64)" "1" 53 "steps budget: main")
+      (call short-sort s "(stack 32) (heap 0) (steps 100000000)" "1" 8
+        "CFG peak requires")
+      (call short-sort s "(stack 10240) (heap 0) (steps 100000000)" "1025" 6
+        "Unproved VC: requires main:")
+      (return
+        (require s
+          (> (prefix-lines s.errors "Unproved VC: requires main:") 0)
+          "oversize sort"))))
+
+  (fn sort-u64 (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let suite "test/blade/std_sort_u64.blade")
+      (let files (args sort-lib suite))
+      (call check-sources s files)
+      (var modes Cursor (Cursor "dev build release"))
+      (for i 0 3
+        (body
+          (let cc (args (compile-mode (next-item (ref modes))) "--nonfunc"))
+          (call build-image s (args cc files) "@/sort")
+          (when (< i 2) (body (call verify-both s "@/sort" 0)))
+          (call execute s "@/sort" 0)
+          (call execute s "@/sort oversize" 255)
+          (call execute s "@/sort oversize search" 255)))
+
+      (call build-image s
+        "build/blade_rel --mode=release src/lex.blade src/parse.blade src/fmt.blade test/blade/support.blade test/blade/contract_source.blade test/blade/library_monitor.blade"
+        "@/monitor")
+      (call execute s (args "@/monitor" sort-lib) 0)
+      (call save (path s "@/guarded.blade") s.output)
+      (call build-image s
+        (args
+          "build/blade_rel --mode=dev test/blade/library_reference.blade test/blade/library_predicates.blade @/guarded.blade"
+          suite) "@/replay")
+      (call execute s "@/replay" 0)
+      (call execute s "@/replay oversize" 89)
+      (call execute s "@/replay oversize search" 89)
+      (call execute s "@/replay unsorted high word" 89)
+      (call execute s "@/replay unsorted last high word" 89)
+      (let helper
+        (args
+          (module-files "src/std/testing")
+          "src/std/encoding/io.blade test/property/sort.blade"))
+      (call check-sources s (args sort-lib helper))
+      (call build-image s
+        (args "build/blade_rel build --invariants --nonfunc" (args sort-lib helper))
+        "@/property")
+      (call execute s "@/property" 0)
+      (call save
+        (path s "@/narrow.blade")
+        (replacement
+          (load sort-lib) "(== (at a lo) key)" "(== (u32 (at a lo)) (u32 key))"))
+      (call build-image s
+        (args "build/blade_rel build @/narrow.blade" helper) "@/narrow")
+      (call execute s "@/narrow" 1)
+      (call require s
+        (same s.output
+          "error[E-PROPERTY]: sort --replay 1 expected=1 actual=0 initial=n:64 high-nibbles=1\n")
+        "high-word comparison")
+      (call full-output s "@/narrow" 255)
+      (call sort-widths s)
+      (call count-field "sort_u64_permutations=" 5040)
+      (call count-field "sort_u64_audits=" 4)
+      (return (count-field "sort_u64_controls=" 17))))
+
+  (fn collection-cases (params (s (ref Launch)) (suite (slice u8))) bool
+    (uses linux (write s) (read suite))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (when (same suite "bytering")
+        (body
+          (call bytering s)
+          (return true)))
+      (when (same suite "sort_u64")
+        (body
+          (call sort-u64 s)
+          (return true)))
+      (when (same suite "btree")
+        (body
+          (call btree s)
+          (return true)))
+      (when (same suite "timer")
+        (body
+          (call timers s)
+          (return true)))
+      (return false))))
