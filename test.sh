@@ -3,7 +3,9 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
-mutation_groups='mutations self3_relopt self3_elf64 self3_session self3_manifest self3_patterns self3_mutate
+mutation_groups='mutations self6_constants self6_limits-layout self6_limits-bounds self6_limits-loops
+                 self6_limits-calls self6_limits-costs self6_limits-contracts
+                 self3_relopt self3_elf64 self3_session self3_manifest self3_patterns self3_mutate
                  self3_comptime self3_comptime-limits
                  self4_diag-format self4_diag self4_cache-files self4_cache self4_cache-search
                  mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri
@@ -75,6 +77,7 @@ build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade sr
 set -f
 if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
     build_witness
+    build_compiler_campaign wave6
     build_compiler_campaign wave3
     build_compiler_campaign wave4
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
