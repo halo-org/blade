@@ -27,8 +27,13 @@
             (body
               (call require s
                 (or
-                  (and (== code 4) (has s.errors "error[E004]:"))
-                  (and (== code 53) (has s.errors "error[E053]:")))
+                  (and
+                    (== code 8)
+                    (has s.errors "error[E008]:")
+                    (has s.errors "constant-time '(meta ct true)' check failed"))
+                  (and
+                    (== code 53)
+                    (has s.errors "error[E053]: cannot bound step cost")))
                 "unexpected build failure")))
           (return (classify-mutation code 0))))
       (call require s (== (len s.errors) 0) "unexpected compiler diagnostic")
@@ -70,6 +75,62 @@
       (call remove changed)
       (return (save changed s.output))))
 
+  (const BTreeFile (slice u8) "src/std/collections/btree.blade")
+
+  (fn substitute
+    (params (data (slice u8)) (pattern (slice u8)) (replacement (slice u8))) (slice u8)
+    (uses linux (read data pattern replacement))
+    (bounds (stack 2048) (heap 4194304) (steps 17592186044416))
+
+    (body
+      (let pos (find data pattern))
+      (call need (< pos (len data)) pattern)
+      (let suffix (rest data (+ pos (len pattern))))
+      (call need (not (has suffix pattern)) pattern)
+      (return (join (window data 0 pos) (join replacement suffix)))))
+
+  (fn tree-probe
+    (params (s (ref Launch)) (source (slice u8)) (command (slice u8)) (tail (slice u8)))
+    Verdict
+    (uses linux (write s) (read source command tail))
+    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488))
+
+    (body
+      (let image (path s "@/image"))
+      (let sealed (load image))
+      (let one (substitute source "(type BTree BTreeState)" ""))
+      (let two (substitute one "(struct BTreeState" "(struct BTree (open-record)"))
+      (let opened (substitute two "(BTreeState " "(BTree "))
+      (let file (path s "@/open.blade"))
+      (call remove file)
+      (call save file opened)
+      (let build (args command "@/open.blade"))
+      (call require s
+        (== (check-image s (args build tail) "@/image") Verdict.Survived)
+        "opening the tree changed the model test")
+      (call need (same sealed (load image)) "opening the tree changed the image")
+      (let probe
+        (args build
+          "test/blade/btree_layout.blade test/mutation/merge.blade -o @/image"))
+      (let result (check-image s probe "@/image"))
+      (call require s
+        (or (== result Verdict.Survived) (== result Verdict.TestKilled))
+        "layout test did not build")
+      (return result)))
+
+  (fn explain (params (expected (ref Cursor)) (row (slice u8))) unit
+    (uses linux (write expected) (read row))
+    (bounds (stack 4096) (steps 8796093022208))
+
+    (body
+      (let line (split expected 10))
+      (call need (same (window row 0 (- (len row) 1)) line) "unexpected survivor")
+      (let reason (split expected 10))
+      (call need
+        (and (> (len reason) 0) (write-str 1 "equivalent: ") (write-line 1 reason))
+        "missing equivalence reason")
+      (return unit)))
+
   (fn campaign
     (params
       (s (ref Launch))
@@ -79,8 +140,9 @@
       (seed (slice u8))
       (expected u64)
       (proofs u64)
-      (equivalent (slice u8))) unit
-    (uses linux (write s totals) (read file closure seed equivalent))
+      (rejected u64)
+      (allowed (ref Cursor))) unit
+    (uses linux (write s totals allowed) (read file closure seed))
     (bounds (stack 786432) (heap 268435456) (steps 18446744073709551615))
 
     (body
@@ -90,10 +152,10 @@
       (var tokens (array Token 4096))
       (var nodes (array Node 4096))
       (var spans (array SourceSpan 4096))
-      (var sites (array Mutation 128))
+      (var sites (array Mutation 256))
       (let count (mutations source tokens nodes spans sites))
       (call need (and (> count 0) (== count expected)) file)
-      (var rows (array u8 16384))
+      (var rows (array u8 32768))
       (var used u64 0)
       (for i 0 count
         (body
@@ -118,12 +180,24 @@
         (== (== (len s.output) 0) (== (len seed) 0)) "unexpected baseline trace")
       (let reference (window trace 0 (append trace 0 s.output)))
       (let build (args command (args "@/mutant.blade" tail)))
+      (let tree (same file BTreeFile))
+      (when tree
+        (body
+          (call require s
+            (== (tree-probe s source command tail) Verdict.Survived)
+            "unmodified tree layout failed")))
       (let before totals.proofs)
+      (let prior totals.rejected)
       (for i 0 count
         (body
           (let site (ref (at sites i)))
           (call edit s source file site (+ i 1))
-          (let verdict (check-image s build test))
+          (var verdict Verdict (check-image s build test))
+          (when (and tree (== verdict Verdict.Survived))
+            (body
+              (call require s (same reference s.output) "surviving model trace differs")
+              (set! verdict
+                (tree-probe s (load (path s "@/mutant.blade")) command tail))))
           (let n (describe-mutation file source site (+ i 1) verdict rows))
           (let row (window rows 0 n))
           (call need (and (> n 0) (write-str 1 row)) "missing verdict")
@@ -135,18 +209,25 @@
               (set! totals.proofs (+ totals.proofs 1))))
           (when (== verdict Verdict.CompileRejected)
             (body
+              (call require s
+                (select
+                  (== site.change Change.Arithmetic)
+                  (has s.errors "error[E008]:")
+                  (and
+                    (or
+                      (== site.change Change.Boundary)
+                      (== site.change Change.OmitGuard))
+                    (has s.errors "error[E053]:")))
+                "unexpected rejection for mutation kind")
               (set! totals.rejected (+ totals.rejected 1))))
           (when (== verdict Verdict.Survived)
             (body
               (call require s (same reference s.output) "surviving trace differs")
-              (call need (same row equivalent) "unexpected survivor")
-              (call need
-                (write-line 1
-                  "equivalent: Frames.accept returns on short input, a malformed header, or a complete frame of at most 64 bytes")
-                "missing equivalence reason")
+              (call explain allowed row)
               (set! totals.equivalent (+ totals.equivalent 1))))))
 
       (call need (== (- totals.proofs before) proofs) "unexpected proof kill count")
+      (call need (== (- totals.rejected prior) rejected) "unexpected rejection count")
       (return unit)))
 
   (fn metric (params (name (slice u8)) (count u64)) unit
@@ -168,21 +249,31 @@
       (call need (== (argc) 2) "campaign PRIVATE-DIRECTORY")
       (call start s (argv 1))
       (var totals Totals)
+      (var cases Cursor (Cursor (load "test/mutation/equivalent.cases")))
+      (let allowed (ref cases))
       (call campaign s
         (ref totals) "src/std/collections/ring.blade"
-        "src/std/collections/slab.blade test/blade/queue_pages.blade" "" 21 2 "")
+        "src/std/collections/slab.blade test/blade/queue_pages.blade" "" 21 2 0 allowed)
       (call campaign s
         (ref totals) "src/std/collections/slab.blade"
-        "src/std/collections/ring.blade test/blade/queue_pages.blade" "" 16 0 "")
+        "src/std/collections/ring.blade test/blade/queue_pages.blade" "" 16 0 0 allowed)
       (call campaign s
         (ref totals) "src/std/encoding/frames.blade"
-        "test/blade/async_corpus.blade test/blade/async_dst.blade" "a" 72 2
-        "SURVIVED 40 src/std/encoding/frames.blade:99:8:return (return 64) -> (return 0)\n")
+        "test/blade/async_corpus.blade test/blade/async_dst.blade" "a" 72 2 0 allowed)
+      (call campaign s
+        (ref totals) "src/std/collections/timer.blade" "test/blade/std_timer.blade" ""
+        101 1 0 allowed)
+      (call campaign s
+        (ref totals) BTreeFile "test/blade/std_btree.blade" "" 238 13 0 allowed)
+      (call campaign s
+        (ref totals) "src/std/encoding/encoding.blade" "test/blade/std_encoding.blade"
+        "" 157 0 18 allowed)
+      (call need (== (len cases.data) 0) "stale equivalent mutation")
       (call metric "stdlib_test_kills=" totals.tests)
       (call metric "stdlib_proof_kills=" totals.proofs)
       (call metric "stdlib_compile_rejected=" totals.rejected)
       (call metric "stdlib_equivalent=" totals.equivalent)
       (call need
-        (and (== totals.rejected 0) (== totals.tests 104) (== totals.equivalent 1))
+        (and (== totals.rejected 18) (== totals.tests 555) (== totals.equivalent 14))
         "unexpected mutation verdicts")
       (return 0))))
