@@ -386,6 +386,34 @@ expect_diag verify-ct 8 'error[E008]:' "constant-time '(meta ct true)' check fai
 
 expect_diag build-ct-source 8 'error[E008]:' "constant-time '(meta ct true)' check failed" 'test/blade/ct_verify_branch.blade:5:7' 'native verification failed for this function' -- build test/blade/ct_verify_entry.blade test/blade/ct_verify_branch.blade -o "$d/out.elf"
 
+# The first scan admits leaf, first, last. The earlier front waits for
+# leaf, and call order must not give last priority over first.
+cat >"$d/peaks.blade" <<'EOF'
+(module Peaks (export main) (import)
+  (fn main (params) u64 (bounds (stack 1024) (steps 128))
+    (body (return (+ (front) (+ (last) (first))))))
+  (fn front (params) u64 (bounds (stack 16) (steps 32)) (body (return (leaf))))
+  (fn leaf (params) u64 (bounds (stack 16) (steps 16)) (body (return 7)))
+  (fn first (params) u64 (bounds (stack 16) (steps 32)) (body (return (leaf))))
+  (fn last (params) u64 (bounds (stack 16) (steps 32)) (body (return (leaf)))))
+EOF
+expect_diag stack-order 8 'function #3 declared 16 bytes' 'peaks.blade:6:7' '(fn first' \
+    -- build "$d/peaks.blade" -o "$d/out.elf"
+
+# Only the root exceeds its bound along this callers-first chain.
+{
+    printf '%s\n' '(module Chain (export main) (import)'
+    fn=main i=1
+    while [ "$i" -lt 1024 ]; do
+        printf '(fn %s (params) u64 (bounds (stack 16376) (steps 65536)) (body (return (wrap%s))))\n' "$fn" "$i"
+        fn=wrap$i i=$((i+1))
+    done
+    printf '(fn %s (params) u64 (bounds (stack 16) (steps 8)) (body (return 7))))\n' "$fn"
+} >"$d/chain.blade"
+"$bin/blade_rel" --mode=dev "$d/chain.blade" -o "$d/chain.elf"
+expect_diag stack-depth 8 'function #0 declared 16376 bytes' 'native CFG peak requires 16384 bytes' \
+    -- verify "$d/chain.elf"
+
 # Neither the first nor last blocked function need be in the cycle.
 cat >"$d/cycle-entry.blade" <<'EOF'
 (module Callers (export main) (import Loop)
