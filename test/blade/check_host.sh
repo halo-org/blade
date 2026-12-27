@@ -216,12 +216,23 @@ replay() {
     done <"$app"
 }
 
+# Importing Host must not take over an unqualified Error from another module.
+echo '(module Result (export Error) (import) (const Error u64 1))' >"$d/result"
+cat >"$d/levels" <<'BLADE'
+(module Levels (export main) (import Host Result)
+  (fn main (params) u64 (bounds (stack 128) (steps 64))
+    (body (return (u64 (or (!= Error 1) (!= LogLevel.Error 3)))))))
+BLADE
+
 for mode in --mode=dev build; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     reject 4 'unhandled effect' test/blade/ct_verify_entry.blade
     reject 4 'unknown operation' "$d/wrong"
     reject 56 'pure: LinuxHost.main: linux' "$d/impure"
+    compile src/std/host.blade "$d/result" "$d/levels"
+    "$d/image"
+    checks=$((checks+1))
     for kind in linux mem; do
         compile src/std/host.blade src/std/host_data.blade "src/std/host_$kind.blade" \
             test/blade/std_host.blade "test/blade/std_host_$kind.blade"
