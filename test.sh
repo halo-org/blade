@@ -16,6 +16,8 @@ mutation_groups='mutations self6_constants self6_limits-layout self6_limits-boun
                  self9_audit-trust self9_audit-clauses self9_audit-status self9_audit-reports
                  self10_query-edges self10_query-effects self10_query-gaps
                  self10_providers-load self10_providers-rows self10_image-frames self10_image-relax
+                 self11_normalize-bindings self11_normalize-plans self11_normalize-tree
+                 self11_normalize-control self11_sources self11_visibility
                  mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri
                  mutate_http1 mutate_h2frame mutate_websocket mutate_mux mutate_dns mutate_compress mutate_netaddr
                  mutate_utf8 mutate_csv mutate_sexpr mutate_bytes mutate_token-1 mutate_token-2 mutate_html-1 mutate_html-2
@@ -92,6 +94,7 @@ if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
     build_compiler_campaign wave8
     build_compiler_campaign wave9
     build_compiler_campaign wave10
+    build_compiler_campaign wave11
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
         test/blade/support.blade test/runner/process.blade test/mutation/models.blade test/mutation/campaign.blade -o "$tmp/campaign"
 fi
