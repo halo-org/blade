@@ -1,6 +1,6 @@
 (module DirectAudit
-  (export cost-report inspect-instances send-output compact public-view clause-view
-    emit-clauses uncovered)
+  (export cost-report profile-report named-query inspect-instances send-output compact
+    public-view clause-view emit-clauses uncovered)
   (import DirectContext DirectEffects DirectGenerics DirectProof DirectResources Check
     Diag Lex Normalize Parse TVal X64)
 
@@ -77,6 +77,7 @@
       (call text o (word c (+ (owner c d) 1)))
       (call byte o 46)
       (call text o (word c (+ d 1)))
+      (when (== (len c.costs) 0) (body (return unit)))
       (let frame (field (at c.costs d) frame))
       (when (!= frame 0)
         (body
@@ -198,6 +199,168 @@
               (call byte o 10)))))
 
       (return (send-output c))))
+
+  (fn named-query (params (c (ref Driver)) (d u64) (name (slice u8))) bool
+    (uses (read c name))
+    (bounds (stack 216) (steps 1073741824))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (prefixed name (word c (+ (owner c d) 1)))
+            (==
+              (len name)
+              (+ (+ (len (word c (+ (owner c d) 1))) 1) (len (word c (+ d 1)))))))))
+
+    (body
+      (let prefix (word c (+ (owner c d) 1)))
+      (let start (+ (len prefix) 1))
+      (return
+        (and
+          (prefixed name prefix)
+          (equal (window name start (- (len name) start)) (word c (+ d 1)))))))
+
+  (fn profile-blocker (params (c (ref Driver)) (info (slice u64)) (count u64)) unit
+    (uses (write c) (read info))
+    (bounds (stack 312) (steps 34359738368))
+
+    (body
+      (let o c.out)
+      (let code (at info 0))
+      (let index (at info 1))
+      (call text o " (blocked ")
+      (cond
+        (on (== code 7)
+          (body
+            (if (== (at info 4) 0)
+              (body
+                (call text o "control-flow"))
+              (body
+                (call show-count o "compact-opcode (at " (at info 4))
+                (call text o ") (prefix 0x")
+                (let digits "0123456789abcdef")
+                (for i 0 4
+                  (body
+                    (let b (u8 (>> (at info 5) (* 8 i))))
+                    (call byte o (at digits (>> b 4)))
+                    (call byte o (at digits (& b 15)))))
+
+                (call byte o 41)))))
+        (on (or (== code 8) (== code 11)) (body (call text o "constant-time")))
+        (on (== code 9) (body (call text o "recursion")))
+        (on (== code 10)
+          (body
+            (call show-count o "stack-budget (bound " (at info 2))
+            (call show-count o ") (peak " (at info 3))
+            (call byte o 41)))
+        (on (!= code 0) (body (call show-count o "native-audit " code)))
+        (body
+          (call text o c.release-gate)))
+      (when (and (>= code 7) (<= code 10) (< index count))
+        (body
+          (call byte o 32)
+          (call cost-name c (at c.scratch index))))
+      (return (byte o 41))))
+
+  (fn profile-frame
+    (params (c (ref Driver)) (d u64) (frame u64) (limit u64) (peak (ref StackPeak)))
+    unit
+    (uses (write c) (read peak))
+    (bounds (stack 1304) (steps 18014398509481984))
+
+    (body
+      (let o c.out)
+      (call show-count o " (frame " frame)
+      (call show-count o " (code-bytes " (- limit (& (at c.pc d) 0xffffffff)))
+      (call byte o 41)
+      (when (== (machine-policy c d) 8) (body (call text o " (constant-time)")))
+      (let paths (at c.vector-paths d))
+      (call text o " (simd")
+      (when (!= (& paths VectorPath.Sse2) 0) (body (call text o " sse2")))
+      (when (!= (& paths VectorPath.Avx2) 0) (body (call text o " guarded-avx2")))
+      (when (!= (& paths VectorPath.Avx512) 0) (body (call text o " guarded-avx512")))
+      (when (!= (& paths VectorPath.Sha) 0) (body (call text o " guarded-sha-ni")))
+      (call text o ") (stack")
+      (let bounds-id (slot c d Tok.Bounds))
+      (var stack u64 0)
+      (when (!= bounds-id 0) (body (set! stack (number c (+ bounds-id 2)))))
+      (call cost-metric c (!= bounds-id 0) stack peak.bytes peak.bytes peak.via true)
+      (for i (last-child c d) (next c d)
+        (body
+          (let loop-kind (kind c i))
+          (when (or (== loop-kind Tok.For) (== loop-kind Tok.While))
+            (body
+              (call show-count o " (loop (at " (cost-offset c i))
+              (let start (+ i 2))
+              (if
+                (and
+                  (== loop-kind Tok.For)
+                  (== (kind c start) Tok.Integer)
+                  (== (kind c (+ start 1)) Tok.Integer))
+                (body
+                  (let first (number c start))
+                  (let stop (number c (+ start 1)))
+                  (var trips u64 0)
+                  (when (> stop first) (body (set! trips (- stop first))))
+                  (call show-count o ") (trips " trips))
+                (body
+                  (call text o ") (trips dynamic")))
+              (call text o "))")))))
+
+      (return (byte o 41))))
+
+  (fn profile-report
+    (params
+      (c (ref Driver))
+      (name (slice u8))
+      (peaks (slice StackPeak))
+      (info (slice u64))
+      (count u64)) u64
+    (uses linux (write c) (read name peaks info))
+    (bounds (stack 1432) (steps 72057594037927936))
+    (spec
+      (requires (<= count (len peaks)) (<= count (len c.scratch)) (== (len info) 6))
+      (ensures (implies (== result 0) (and (not c.out.error) (> c.out.used 0)))))
+
+    (body
+      (let o c.out)
+      (let table (- o.used (* (+ count 1) 16)))
+      (let end (- table 28))
+      (set! o.used 0)
+      (call text o "(why-slow ")
+      (call text o name)
+      (if c.tuned
+        (body
+          (call text o " (profile tuned compact)"))
+        (body
+          (call text o " (profile wide)")
+          (call profile-blocker c info count)))
+      (var found bool false)
+      (for i 0 count
+        (body
+          (let d (at c.scratch i))
+          (when (named-query c d name)
+            (body
+              (set! found true)
+              (var limit u64 end)
+              (when (< (+ i 1) count)
+                (body
+                  (set! limit (& (at c.pc (at c.scratch (+ i 1))) 0xffffffff))))
+              (call profile-frame c d (+ i 1) limit (ref (at peaks i)))))))
+
+      (when (not found)
+        (body
+          (call diag-header-item 4 "no concrete native function " name "")
+          (return 4)))
+      (call text o ")\n")
+      (let status (send-output c))
+      (when (== status 9)
+        (body
+          (call diag-header 9 "inspection exceeds 4 MiB output limit")))
+      (when (== status 2)
+        (body
+          (call diag-header 2 "could not write inspection to stdout")))
+      (return status)))
 
   (fn truth (params (c (ref Driver)) (i u64)) u64
     (uses (read c))

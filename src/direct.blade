@@ -3320,6 +3320,16 @@
       (call le o (- dec 0x80000) 3)
       (return patchpoint)))
 
+  (fn vector-path (params (c (ref Driver)) (mask u8)) unit
+    (uses (write c))
+    (bounds (stack 40) (steps 128))
+
+    (body
+      (when (!= (len c.vector-paths) 0)
+        (body
+          (put c.vector-paths c.current (| (at c.vector-paths c.current) mask))))
+      (return unit)))
+
   (fn first-ge (params (c (ref Driver)) (d u64) (arg u64)) bool
     (uses (write c))
     (bounds (stack 1752) (steps 4503599627370496))
@@ -3352,6 +3362,7 @@
       (when (or (== ptr 0) (== key 0)) (body (return false)))
       (call mov c.out 6 ptr)
       (call mov c.out 1 key)
+      (call vector-path c VectorPath.Sse2)
       (call first-ge-code c.out
         (number c (last-child c size))
         (number c (last-child c data)) cap)
@@ -5411,6 +5422,11 @@
       (var top u64 0)
       (if dot
         (body
+          (if c.tuned
+            (body
+              (call vector-path c VectorPath.Avx2))
+            (body
+              (call vector-path c VectorPath.Sse2)))
           (set! top (product-loop c vars lanes bytes)))
         (body
           (if c.tuned
@@ -5418,6 +5434,7 @@
               (call le o 0x3d48f02948f88948 8)
               (call le o bytes 4)
               (put slow 6 (jump c 0x820f))
+              (call vector-path c VectorPath.Avx2)
               (set! top (shuffle-loop o table))
               (call le o 0xf981 2)
               (call le o bytes 4))
@@ -6463,6 +6480,7 @@
                 (!= (field (at args 2) ty) 0x200004)))
             (body
               (call die c m 21)))
+          (call vector-path c VectorPath.Sha)
           (call sha-block c m)
           (set! c.extensions true)
           (return unit)))
@@ -6475,6 +6493,7 @@
               (or (!= (field (at args 2) ty) 4) (!= (field (at args 3) ty) 5)))
             (body
               (call die c m 21)))
+          (call vector-path c VectorPath.Avx512)
           (call split-range c.out)
           (set! c.extensions true)
           (return unit)))
@@ -6488,6 +6507,7 @@
     (body
       (let o c.out)
       (set! c.current d)
+      (when (!= (len c.vector-paths) 0) (body (put c.vector-paths d 0)))
       (set! c.top 0)
       (set! c.frame 0)
       (let ret (after-second c d))
@@ -6656,9 +6676,11 @@
               (when (!= (read-le o offset 4) (& (at c.pc d) 0xffffffff))
                 (body
                   (return false)))
+              (when (or (!= (len c.vector-paths) 0) (!= (len c.costs) 0))
+                (body
+                  (put c.scratch row d)))
               (when (!= (len c.costs) 0)
                 (body
-                  (put c.scratch row d)
                   (set! (field (at c.costs d) frame) (+ row 1))))
               (when (== (slot c d Tok.Bounds) 0)
                 (body
@@ -6768,20 +6790,32 @@
     (bounds (stack 1328) (steps 18014398509481984))
 
     (body
-      (when (!= c.tags 0) (body (return unit)))
+      (when (!= c.tags 0)
+        (body
+          (set! c.release-gate "effectful-escape")
+          (return unit)))
       (when c.effects
         (body
           (for i 1 c.count
             (body
-              (when (== (kind c i) Tok.State) (body (return unit)))))))
+              (when (== (kind c i) Tok.State)
+                (body
+                  (set! c.release-gate "effectful-state")
+                  (return unit)))))))
       (for j 0 c.globals
         (invariant (<= j c.globals))
         (body
           (let d (u64 (at c.decl j)))
           (when (== (kind c d) Tok.Fn)
             (body
-              (when (!= (& (machine-policy c d) 7) 0) (body (return unit)))
-              (when (== (slot c d Tok.Bounds) 0) (body (return unit)))
+              (when (!= (& (machine-policy c d) 7) 0)
+                (body
+                  (set! c.release-gate "recursion")
+                  (return unit)))
+              (when (== (slot c d Tok.Bounds) 0)
+                (body
+                  (set! c.release-gate "inferred-bounds")
+                  (return unit)))
               (let m (next c (after-second c d)))
               (when (== (kind c m) 39)
                 (body
@@ -6803,6 +6837,7 @@
               (set! c.tuned true)
               (return unit)))))
 
+      (set! c.release-gate "no-loop-or-intrinsic")
       (return unit)))
 
   (fn cache-profile (params (c (ref Driver)) (checked bool)) u8
@@ -7672,15 +7707,16 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 297416) (heap 60821504) (steps 17778241193015340346))
+    (bounds (stack 297680) (heap 60821504) (steps 17778241193015341111))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (body
       (let costing (equal mode "cost"))
-      (let inspect (and source-only (not costing)))
-      (let checked (or costing (equal mode "build")))
+      (let profiling (and (equal mode "inspect") (equal (argv 2) "--why-slow")))
+      (let inspect (and source-only (not costing) (not profiling)))
+      (let checked (or profiling costing (equal mode "build")))
       (var state Driver)
       (let c (ref state))
       (set! c.strict costing)
@@ -7901,6 +7937,9 @@
       (when c.templates (body (call instantiate c)))
       (when (not (prepare-modules c tokens false)) (body (return 4)))
       (when (and c.release (not c.trace)) (body (call select-profile c)))
+      (when profiling
+        (body
+          (set! c.vector-paths (window (view-as u8 tokens) 1572864 262144))))
       (when (or costing c.caching)
         (body
           (set! memory (mmap 33554432))
@@ -7927,11 +7966,20 @@
           (let workspace (view-as u8 c.values))
           (set! memory (window workspace 0 2424832))
           (let peaks (view-as StackPeak (window workspace 2424832 65536)))
+          (var fallback (array u64 6))
           (when (and c.tuned (not (audit-native (window o.data 0 o.used) memory)))
             (body
+              (when profiling
+                (body
+                  (call audit-diagnose
+                    (window o.data 0 o.used) memory
+                    (window fallback 0 5))
+                  (when (!= (at fallback 4) 0)
+                    (body
+                      (put fallback 5 (read-le o (at fallback 4) 4))))))
               (when (not (emit-wide c)) (body (return 4)))))
           (let measured
-            (or (not (or costing c.inferred)) (infer-stacks c memory peaks)))
+            (or (not (or profiling costing c.inferred)) (infer-stacks c memory peaks)))
           (let image (window o.data 0 o.used))
           (when (not (and measured (audit-native image memory)))
             (body
@@ -7943,7 +7991,8 @@
                     "could not match stack peaks to emitted functions")
                   (return 8)))
               (var path (slice u8) "<cost>")
-              (when (not costing) (body (set! path (argv (+ n 1)))))
+              (when profiling (body (set! path "<why-slow>")))
+              (when (not source-only) (body (set! path (argv (+ n 1)))))
               (call explain-verify path (window info 0 4))
               (when (and (>= reason 7) (<= reason 10))
                 (body
@@ -7966,6 +8015,13 @@
                                     "native verification failed for this function")))))
                           (set! fi (+ fi 1))))))))
               (return 8)))
+          (when profiling
+            (body
+              (return
+                (profile-report c
+                  (argv 3) peaks
+                  (window fallback 0 6)
+                  (read-le o (- o.used 16) 8)))))
           (when costing (body (return (cost-report c peaks))))))
       (when c.caching
         (body

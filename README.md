@@ -155,12 +155,24 @@ instead, with no fallback. Catalog paths are relative to that directory.
 ```sh
 build/blade_rel inspect --callers App.count --std examples/wc.blade
 build/blade_rel inspect --why-unproved App.app --std-dir src/std examples/wc.blade
+build/blade_rel inspect --affected App.count --std=LinuxHost examples/wc.blade
+build/blade_rel inspect --why-slow App.app --std=LinuxHost examples/wc.blade
 ```
 
 The first query prints `(callers App.count App.count-input)`. Only direct
 callers appear. The second reports `open-effect` because `Console` has no
 handler here. Use `--std=LinuxHost` to include the handler, as in the audit
 above. `--effects` shows declared and reachable uses.
+
+Use `--affected Module` to follow imports back to dependent modules, or
+`--affected Module.function` to follow calls back through private helpers to
+exported callers. Results include the target module and follow input order.
+
+`--why-slow` requires a complete program. It checks the same native image
+as `build` without writing it. It shows why a compact image was ruled out
+or rejected, then lists the function's native frames, stack peaks, SIMD
+paths and source loops. A guarded path depends on CPU features at run time.
+Trip counts describe literal ranges, not observed execution counts.
 
 `--describe` shows the declaration, including a function's contract.
 Exporting a struct does not expose its fields or constructor. Put
