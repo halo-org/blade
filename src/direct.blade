@@ -6630,6 +6630,7 @@
         (or (== d 0) (not (fits c (+ d 2) "(params (X (slice f32)) (P u64))" args 0)))
         (body
           (return false)))
+      (when (!= (machine-policy c d) 0) (body (return false)))
       (when (not (fits c (after-second c d) "(vec f32 8)" args 0))
         (body
           (return false)))
@@ -6641,12 +6642,13 @@
 
   (fn groups (params (c (ref Driver)) (id u64) (root u64) (vars (mut-slice u64))) u64
     (uses (read c) (write vars))
-    (bounds (stack 1800) (steps 562949953421312))
+    (bounds (stack 1872) (steps 562949953421312))
 
     (body
       (let size (- (next c root) root))
       (when (or (< size 17) (> size 62)) (body (return 0)))
       (let n (/ (- size 2) 15))
+      (when (!= size (+ 2 (* n 15))) (body (return 0)))
       (put vars 9 (+ id 1))
       (when (not (fits c (+ root 1) "(let I (* J #))" vars (* n 8))) (body (return 0)))
       (var stmt u64 (+ root 6))
@@ -6666,41 +6668,83 @@
                     (* lane 8)))
                 (body
                   (return 0)))))
-          (put vars (+ 16 lane) (at vars 0))
+          (let acc (at vars 0))
+          (when (or (not (frame-local c acc)) (!= (local-type c acc) 0x850000d))
+            (body
+              (return 0)))
+          (put vars (+ 16 lane) acc)
           (put vars 0 0)
           (set! stmt (next c stmt))))
 
       (when (or (!= stmt (next c root)) (not (load-helper c (at vars 5))))
         (body
           (return 0)))
+      (when (!= (machine-policy c c.current) 0) (body (return 0)))
+      (for i (+ root 1) (next c root)
+        (body
+          (when (and (== (kind c i) TokHead) (!= (owner c i) (owner c (at vars 5))))
+            (body
+              (return 0)))))
+
+      (for i (+ (last-child c c.current) 1) id
+        (body
+          (let k (kind c i))
+          (when (and (or (== k TokFor) (== k TokWhile)) (> (next c i) id))
+            (body
+              (return 0)))
+          (let prev (kind c (- i 1)))
+          (when (and (== k TokName) (and (!= prev 60) (!= prev 38)))
+            (body
+              (for j 0 n
+                (body
+                  (when (same c i (at vars (+ 16 j))) (body (return 0)))))))))
+
       (return n)))
 
   (meta ordered-f32
-    "For three or four groups, split each 8-wide accumulator into adjacent XMM halves. XMM0..7 hold sums and XMM8..15 hold products. Shorter loops use YMM0..3 and YMM4..7. Never combine the two halves or change any lane's multiply and add order. Advance both pointers by subtracting the same signed byte (-32 through -128).")
+    "Split each private 8-wide accumulator into adjacent XMM halves. Only raw Release uses YMM for one or two groups. Never combine the two halves or change any lane's multiply and add order. Advance both pointers by subtracting the same signed byte (-32 through -128).")
 
-  (fn sum-slot (params (o (ref Buffer)) (i u64) (lanes u64) (store bool)) unit
-    (uses (write o))
-    (bounds (stack 112) (steps 4096))
+  (fn sum-slot (params (c (ref Driver)) (i u64) (lanes u64) (store bool)) unit
+    (uses (write c))
+    (bounds (stack 136) (steps 4096))
 
     (body
-      (let op (+ 0x10f8c5 (<< (u64 store) 16)))
-      (if (< lanes 3)
+      (let o c.out)
+      (let move (+ 0x10 (u64 store)))
+      (var op u64 (| 0x0f (<< move 8)))
+      (when c.tuned (body (set! op (| 0xf8c5 (<< move 16)))))
+      (let size (+ 2 (u64 c.tuned)))
+      (if (and c.tuned (< lanes 3))
         (body
           (call le o (+ op 0x400) 3)
           (call byte o (* i 8)))
         (body
-          (call le o op 3)
+          (call le o op size)
           (call byte o (* i 16))
-          (call le o op 3)
+          (call le o op size)
           (call byte o (+ 0x48 (* i 16)))
           (call byte o 16)))
       (return unit)))
 
-  (fn products (params (o (ref Buffer)) (lanes u64)) unit
-    (uses (write o))
-    (bounds (stack 152) (steps 65536))
+  (fn products (params (c (ref Driver)) (lanes u64)) unit
+    (uses (write c))
+    (bounds (stack 176) (steps 65536))
 
     (body
+      (let o c.out)
+      (when (not c.tuned)
+        (body
+          (for i 0 (* 2 lanes)
+            (invariant (<= i 8))
+            (body
+              (call le o 0x46100f44 4)
+              (call byte o (* i 16))
+              (call le o 0x4f100f44 4)
+              (call byte o (* i 16))
+              (call le o 0xc1590f45 4)
+              (call le o (+ 0xc0580f41 (<< i 27)) 4)))
+
+          (return unit)))
       (when (< lanes 3)
         (body
           (for i 0 lanes
@@ -6729,57 +6773,54 @@
   (fn product-loop (params (c (ref Driver)) (vars (slice u64)) (lanes u64) (bytes u64))
     u64
     (uses (write c) (read vars))
-    (bounds (stack 1224) (steps 8796093022208))
+    (bounds (stack 1216) (steps 8796093022208))
 
     (body
       (let o c.out)
       (for i 0 lanes
         (invariant (<= i lanes))
         (body
-          (let id (at vars (+ 16 i)))
-          (when (or (not (frame-local c id)) (!= (location c id false) 0x850000d))
-            (body
-              (return 0)))
-          (call sum-slot o i lanes false)))
+          (call location c (at vars (+ 16 i)) false)
+          (call sum-slot c i lanes false)))
 
       (call le o 0x968d48 3)
       (call le o bytes 4)
       (let top o.used)
-      (call products o lanes)
+      (call products c lanes)
       (call le o 0xee8348 3)
       (call byte o (- 256 (* lanes 32)))
       (call le o 0xef8348 3)
       (call byte o (- 256 (* lanes 32)))
-      (if (< lanes 3)
+      (when c.tuned
         (body
-          (for i 0 lanes
-            (invariant (<= i lanes))
+          (if (< lanes 3)
             (body
-              (call le o (+ 0xc458fcc5 (* i 0x8fff800)) 4))))
-        (body
-          (for i 0 (* 2 lanes)
-            (invariant (<= i 8))
+              (for i 0 lanes
+                (invariant (<= i lanes))
+                (body
+                  (call le o (+ 0xc458fcc5 (* i 0x8fff800)) 4))))
             (body
-              (call le o (+ 0xc05878c1c4 (* i 0x8fff80000)) 5)))))
+              (for i 0 (* 2 lanes)
+                (invariant (<= i 8))
+                (body
+                  (call le o (+ 0xc05878c1c4 (* i 0x8fff80000)) 5)))))))
       (call le o 0xd63948 3)
       (return top)))
 
   (fn guarded-loop (params (c (ref Driver)) (id u64) (trips u64)) u64
     (uses (write c))
-    (bounds (stack 3608) (steps 36028797018963968))
+    (bounds (stack 3632) (steps 36028797018963968))
 
     (body
       (let root (last-child c id))
       (var vars (array u64 26))
       (var table (array u8 64))
-      (var dot bool false)
       (var lanes u64 0)
-      (var item u64 2)
       (var count u64 trips)
       (var bytes u64 trips)
       (if (== (- (next c root) root) 8)
         (body
-          (when (!= (& trips 31) 0) (body (return 0)))
+          (when (or (not c.tuned) (!= (& trips 31) 0)) (body (return 0)))
           (put vars 8 (+ id 1))
           (when (not (fits c root "(body (put Y I (F (at X I))))" vars 0))
             (body
@@ -6788,49 +6829,54 @@
         (body
           (set! lanes (groups c id root vars))
           (when (or (== lanes 0) (> trips 16777215)) (body (return 0)))
-          (set! dot true)
-          (set! item 13)
           (set! count (* trips (* lanes 8)))
           (set! bytes (* count 4))))
+      (let dot (!= lanes 0))
+      (for i 0 2
+        (body
+          (let name (at vars (+ 23 i)))
+          (let t (local-type c name))
+          (if dot
+            (body
+              (when (or (frame-local c name) (!= t 0x20000d)) (body (return 0))))
+            (body
+              (when (or (not (descriptor t)) (!= (elem t) 2)) (body (return 0)))
+              (when (and (== i 1) (!= (shape t) 3)) (body (return 0)))))))
+
       (let o c.out)
-      (call le o 0x5ba20fc03153 6)
-      (call le o 0x07f883 3)
-      (let no-leaf (jump c 0x820f))
-      (call le o 0xa20f00000001b853 8)
-      (call le o 0x18000000e181 6)
-      (call le o 0x5b18000000f981 7)
-      (let no-avx (jump c 0x850f))
-      (call le o 0xd0010fc931 5)
-      (call le o 0x063c0624 4)
-      (let no-ymm (jump c 0x850f))
-      (call le o 0xc93100000007b853 8)
-      (call le o 0x5b20c3f6a20f 6)
-      (let no-avx2 (jump c 0x840f))
-      (var short (array u64 2))
+      (var slow (array u64 7))
+      (when c.tuned
+        (body
+          (call le o 0x5ba20fc03153 6)
+          (call le o 0x07f883 3)
+          (put slow 2 (jump c 0x820f))
+          (call le o 0xa20f00000001b853 8)
+          (call le o 0x18000000e181 6)
+          (call le o 0x5b18000000f981 7)
+          (put slow 3 (jump c 0x850f))
+          (call le o 0xd0010fc931 5)
+          (call le o 0x063c0624 4)
+          (put slow 4 (jump c 0x850f))
+          (call le o 0xc93100000007b853 8)
+          (call le o 0x5b20c3f6a20f 6)
+          (put slow 5 (jump c 0x840f))))
       (for i 0 2
         (invariant (<= i 2))
         (body
-          (let name (at vars (+ 23 i)))
-          (let t (location c name true))
-          (when (or (not (descriptor t)) (!= (elem t) item)) (body (return 0)))
-          (when (and dot (or (!= (shape t) 2) (frame-local c name))) (body (return 0)))
-          (when (and (and (not dot) (== i 1)) (!= (shape t) 3)) (body (return 0)))
-          (call unpack c t)
+          (call unpack c (location c (at vars (+ 23 i)) true))
           (call le o 0xfa8148 3)
           (call le o count 4)
-          (put short i (jump c 0x820f))
+          (put slow i (jump c 0x820f))
           (call le o (+ 0xc68948 (<< i 16)) 3)))
 
-      (var overlap u64 0)
       (var top u64 0)
       (if dot
         (body
-          (set! top (product-loop c vars lanes bytes))
-          (when (== top 0) (body (return 0))))
+          (set! top (product-loop c vars lanes bytes)))
         (body
           (call le o 0x3d48f02948f88948 8)
           (call le o bytes 4)
-          (set! overlap (jump c 0x820f))
+          (put slow 6 (jump c 0x820f))
           (set! top (shuffle-loop o table))
           (call le o 0xf981 2)
           (call le o bytes 4)))
@@ -6841,16 +6887,13 @@
             (invariant (<= i lanes))
             (body
               (call location c (at vars (+ 16 i)) false)
-              (call sum-slot o i lanes true)))))
-      (call le o 0x77f8c5 3)
+              (call sum-slot c i lanes true)))))
+      (when c.tuned (body (call le o 0x77f8c5 3)))
       (let done (jump c 0xe9))
-      (call bind o no-leaf)
-      (call bind o no-avx)
-      (call bind o no-ymm)
-      (call bind o no-avx2)
-      (call bind o (at short 0))
-      (call bind o (at short 1))
-      (when (!= overlap 0) (body (call bind o overlap)))
+      (for i 0 7
+        (body
+          (when (!= (at slow i) 0) (body (call bind o (at slow i))))))
+
       (return done)))
 
   (meta byte-burst
@@ -6938,7 +6981,7 @@
     (bounds (stack 3688) (steps 72057594037927936))
 
     (body
-      (when (not c.tuned) (body (return 0)))
+      (when (or (not c.release) (or c.trace c.effects)) (body (return 0)))
       (when (or (!= (kind c (+ id 2)) TokInteger) (!= (kind c (+ id 3)) TokInteger))
         (body
           (return 0)))
@@ -6946,15 +6989,11 @@
       (when (or (!= (number c (+ id 2)) 0) (or (== n 0) (> n 2147483647)))
         (body
           (return 0)))
-      (let o c.out)
-      (let start o.used)
-      (when (<= n 8)
+      (when (and c.tuned (<= n 8))
         (body
           (let packed (byte-burst c id n))
           (when (!= packed 0) (body (return packed)))))
-      (let done (guarded-loop c id n))
-      (when (== done 0) (body (set! o.used start)))
-      (return done)))
+      (return (guarded-loop c id n))))
 
   (meta control
     "Pending rel32 fields form a backwards chain. Each recursive branch descends the parsed tree. Comparisons use flags directly; other booleans retain the nonzero test.")
@@ -11565,7 +11604,7 @@
       (return unit)))
 
   (meta release-profile
-    "Use register allocation and vector loop versions for raw Release inputs with loops or intrinsics. Without a hot loop, prefer compact frame operands to register setup and save costs. Keep effect specializations, trace and audited builds on the machine verifier's supported instruction subset. Programs with stack fuel own RBX and R12..14 and must also keep that ABI.")
+    "Use register allocation and AVX loop versions for raw Release inputs with loops or intrinsics. Without a hot loop, prefer compact frame operands to register setup and save costs. Keep effect specializations, trace and audited builds on the machine verifier's supported instruction subset. Programs with stack fuel own RBX and R12..14 and must also keep that ABI.")
 
   (fn select-profile (params (c (ref Driver))) unit
     (uses linux (write c))
