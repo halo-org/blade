@@ -750,7 +750,7 @@
         (== result (and (!= spec-id 0) (== (kind c (+ spec-id 1)) Tok.Requires)))))
 
     (body
-      (return (and (!= spec-id 0) (== (kind c (+ spec-id 1)) 49)))))
+      (return (and (!= spec-id 0) (== (kind c (+ spec-id 1)) Tok.Requires)))))
 
   (fn next-conjunct (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -2167,14 +2167,238 @@
                 (body
                   (call proof-error c i 35)))
               (let code c.proof-code)
-              (call proof-inst code 1 Opcode.Block 0 0 0 0)
-              (call proof-inst code 2 Opcode.Parameter (u8 ty) 0 0 0)
-              (call proof-inst code 3 Opcode.Equal 1 0 2 2)
-              (call proof-inst code 4 Opcode.Postcondition 1 0 3 0)
+              (identity-goal code ty)
               (return (try-replay c 5))))
           (set! p (next c p))))
 
       (return false)))
+
+  (fn replay-identity (params (c (ref Driver)) (ty u64)) bool
+    (uses (write c))
+    (bounds (stack 1400) (steps 41000000000000))
+
+    (body
+      (identity-goal c.proof-code ty)
+      (return (try-replay c 5))))
+
+  (fn identity-goal (params (code (mut-slice Inst)) (ty u64)) unit
+    (uses (write code))
+    (bounds (stack 120) (steps 1024))
+
+    (body
+      (proof-inst code 1 Opcode.Block 0 0 0 0)
+      (proof-inst code 2 Opcode.Parameter (u8 ty) 0 0 0)
+      (proof-inst code 3 Opcode.Equal 1 0 2 2)
+      (proof-inst code 4 Opcode.Postcondition 1 0 3 0)
+      (return unit)))
+
+  (fn read-only-node (params (c (ref Driver)) (j u64)) bool
+    (uses (read c))
+    (bounds (stack 176) (steps 17179869184))
+
+    (body
+      (let k (kind c j))
+      (when (== k Tok.Name)
+        (body
+          (return (and (not (result-name c j)) (not (prefixed (word c j) "result"))))))
+      (return
+        (or
+          (<= k Tok.And)
+          (== k Tok.Or)
+          (== k Tok.Not)
+          (== k Tok.At)
+          (== k Tok.Field)
+          (== k Tok.Integer)
+          (== k Tok.Len)))))
+
+  (fn read-only-leaf (params (c (ref Driver)) (id u64)) bool
+    (uses (read c))
+    (bounds (stack 960) (steps 281474976710656))
+
+    (body
+      (when (ambient (word c id)) (body (return false)))
+      (let d (find-decl c id))
+      (when (or (== d 0) (!= (kind c d) Tok.Fn)) (body (return false)))
+      (let b (last-child c d))
+      (when
+        (or
+          (!= (kind c b) Tok.Body)
+          (>= (+ b 2) (next c b))
+          (!= (kind c (+ b 1)) Tok.Return)
+          (!= (next c (+ b 2)) (next c b)))
+        (body
+          (return false)))
+      (for j (+ b 2) (next c b)
+        (body
+          (when (not (read-only-node c j)) (body (return false)))))
+
+      (return true)))
+
+  (fn same-read (params (c (ref Driver)) (id u64) (claim u64)) bool
+    (uses (read c))
+    (bounds (stack 1016) (steps 2251799813685248))
+
+    (body
+      (when (not (equivalent c id claim)) (body (return false)))
+      (for j id (next c id)
+        (body
+          (let t (+ claim (- j id)))
+          (when
+            (or (!= (at c.nodes j flat) (at c.nodes t flat)) (== (at c.nodes j size) 0))
+            (body
+              (return false)))
+          (if (== (kind c j) Tok.Head)
+            (body
+              (when (or (!= (find-decl c j) (find-decl c t)) (not (read-only-leaf c j)))
+                (body
+                  (return false))))
+            (body
+              (when (not (read-only-node c j)) (body (return false)))))))
+
+      (return true)))
+
+  (fn indexed-type (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 1144) (steps 2251799813685248))
+
+    (body
+      (let member (== (kind c id) Tok.Field))
+      (let read (+ id (u64 member)))
+      (when (!= (kind c read) Tok.At) (body (return 0)))
+      (let base (+ read 1))
+      (when
+        (or
+          (!= (count-list c base (next c read)) 2)
+          (and member (!= (+ (next c read) 1) (next c id))))
+        (body
+          (return 0)))
+      (let end (after-second c c.subject))
+      (let (mut p) (+ c.subject 3))
+      (while (< p end)
+        (decreases (- end p))
+        (body
+          (let f (getter-field c base p))
+          (when (!= f 0)
+            (body
+              (let k (kind c (+ f 1)))
+              (when (not (or (== k Tok.Slice) (== k Tok.MutSlice))) (body (return 0)))
+              (let type-id (+ f 2))
+              (when (not member) (body (return (span-type c type-id))))
+              (let d (find-decl c type-id))
+              (when (or (== d 0) (!= (kind c d) Tok.Struct)) (body (return 0)))
+              (let (mut m) (members c d))
+              (while (< m (next c d))
+                (decreases (- (next c d) m))
+                (body
+                  (when (same c m (next c read)) (body (return (span-type c (+ m 1)))))
+                  (set! m (next c m))))
+
+              (return 0)))
+          (set! p (next c p))))
+
+      (return 0)))
+
+  (fn constructed-field (params (c (ref Driver)) (value u64) (i u64)) bool
+    (uses (write c))
+    (bounds (stack 1512) (steps 2251799813685248))
+
+    (body
+      (let d (find-decl c (after-second c c.subject)))
+      (when (or (== d 0) (!= (kind c d) Tok.Struct) (!= d (find-decl c value)))
+        (body
+          (return false)))
+      (let claim (+ i 1))
+      (when
+        (and
+          (== (kind c claim) Tok.Name)
+          (or (!= (find-slot c claim) 0) (!= (find-decl c claim) 0)))
+        (body
+          (return false)))
+      (let rhs (next c claim))
+      (let name (+ rhs (u64 (== (kind c rhs) Tok.Old))))
+      (when
+        (or (!= (next c i) (+ name 1)) (not (value-name c name)) (result-name c name))
+        (body
+          (return false)))
+      (let p (bound-local c name))
+      (when (== p 0) (body (return false)))
+      (let ty (span-type c (+ p 1)))
+      (when (or (== ty 0) (> ty 5)) (body (return false)))
+      (for j (+ value 1) (next c value)
+        (body
+          (when (not (value-name c j)) (body (return false)))))
+
+      (let (mut f) (members c d))
+      (while (< f (next c d))
+        (decreases (- (next c d) f))
+        (body
+          (when (member-name c claim f "result")
+            (body
+              (let arg (member-argument c d f value))
+              (return
+                (and
+                  (!= arg 0)
+                  (same c arg name)
+                  (== (span-type c (+ f 1)) ty)
+                  (replay-identity c ty)))))
+          (set! f (next c f))))
+
+      (return false)))
+
+  (fn accessor-clause (params (c (ref Driver)) (value u64) (i u64)) bool
+    (uses (write c))
+    (bounds (stack 1616) (steps 6755399441055744))
+
+    (body
+      (let relation (kind c i))
+      (when
+        (or
+          (== value 0)
+          (not (or (== relation Tok.Eq) (== relation Tok.Le)))
+          (!= (count-list c (+ i 1) (next c i)) 2)
+          (!= value (+ (last-child c c.subject) 2))
+          (!= (kind c (- value 1)) Tok.Return)
+          (!= (next c value) (next c c.subject)))
+        (body
+          (return false)))
+      (let k (kind c value))
+      (when (== k Tok.Head)
+        (body
+          (return (and (== relation Tok.Eq) (constructed-field c value i)))))
+      (when (not (result-name c (+ i 1))) (body (return false)))
+      (let rhs (+ i 2))
+      (let ty (span-type c (after-second c c.subject)))
+      (when (== relation Tok.Le)
+        (body
+          (when (or (!= ty 5) (!= (kind c rhs) Tok.Integer)) (body (return false)))
+          (let item (indexed-type c value))
+          (let n (number c rhs))
+          (return
+            (and
+              (>= item 2)
+              (<= item 4)
+              (replay-constants c CheckOp.ReturnPostcondition Opcode.LessEqual 0
+                (span-max item) n n)))))
+      (let claim (+ rhs (u64 (== (kind c rhs) Tok.Old))))
+      (when
+        (or
+          (>= claim (next c i))
+          (!= (next c claim) (next c i))
+          (not (same-read c value claim)))
+        (body
+          (return false)))
+      (when (== ty 1)
+        (body
+          (return
+            (and
+              (or (comparison k) (== k Tok.And) (== k Tok.Or))
+              (replay-identity c ty)))))
+      (when (!= ty 5) (body (return false)))
+      (when (== k Tok.Band)
+        (body
+          (return (and (== (at c.values value ty) 5) (replay-identity c ty)))))
+      (let item (indexed-type c value))
+      (return (and (>= item 2) (<= item 5) (replay-identity c item)))))
 
   (fn prove-list
     (params
@@ -2219,7 +2443,7 @@
                 (not checkable)
                 (!= (len c.evidence) 0)
                 (not c.strict-vc)
-                (success-clause c i))
+                (or (success-clause c i) (accessor-clause c witness i)))
               (and
                 (== goal 35)
                 (not checkable)
