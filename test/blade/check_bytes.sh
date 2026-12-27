@@ -34,7 +34,64 @@ BLADE
     controls=$((controls + 1))
 }
 
+# A prefix and its fallback must both come from the original parameter.
+view() {
+    cat >"$d/view" <<BLADE
+(module Views (export prefix) (import)
+  $5
+  (fn prefix (params (s (slice u8)) (other (slice u8))) (slice u8)
+    (uses (read s other)) (bounds (stack 512) (steps 1048576))
+    (spec (ensures ($2 (len result) (len s))))
+    (body
+      (for i 0 (len s)
+        (invariant (<= i (len s)))
+        (body (when (== (at s i) 0) (body (return (window s 0 i))))))
+      $3
+      (return $4))))
+BLADE
+    expected=proved
+    if [ "$1" = 6 ]; then expected=unproved; controls=$((controls+1)); fi
+    status "$1" "$bin/blade1" audit --strict "$d/view" >"$d/dev"
+    status "$1" "$bin/blade_rel" audit --strict "$d/view" >"$d/rel"
+    cmp "$d/dev" "$d/rel"
+    grep -Fq "ensures [$expected] ($2 (len result) (len s))" "$d/dev"
+}
+
 runs=0 controls=0
+expect_output 2 grep -Fc 'ensures [proved] (<= (len result) (len s))' "$d/status"
+whole='(window s 0 (len s))'
+view 0 '<=' '' "$whole" ''
+view 6 '<' '' "$whole" ''
+view 6 '<=' '' '"longer"' ''
+view 6 '<=' '' '(window other 0 (len other))' ''
+view 6 '<=' '(set! s other)' "$whole" ''
+view 6 '<=' '(let s other)' "$whole" ''
+view 6 '<=' '(let alias (ref s))' "$whole" ''
+view 6 '<=' '' "$whole" '(fn window (params (s (slice u8)) (i u64) (n u64)) (slice u8)
+  (uses (read s)) (bounds (stack 64) (steps 64)) (body (return "longer")))'
+
+# Straight-line functions must discharge this clause during preflight,
+# not just record optional evidence when auditing a loop.
+for base in s other; do
+    cat >"$d/sub" <<BLADE
+(module Sub (export sub) (import)
+  (fn sub (params (s (slice u8)) (other (slice u8)) (pos u64) (n u64)) (slice u8)
+    (uses (read s other)) (bounds (stack 512) (steps 1024))
+    (spec (ensures (<= (len result) (len s))))
+    (body (when (== n 0) (body (return (window s 0 0)))) (window $base pos n))))
+BLADE
+    for cc in "$bin/blade1" "$bin/blade_rel"; do
+        if [ "$base" = s ]; then
+            "$cc" audit --strict "$d/sub" >"$d/proved"
+            grep -Fq 'ensures [proved] (<= (len result) (len s))' "$d/proved"
+        else
+            status 6 "$cc" audit --strict "$d/sub" 2>"$d/err"
+            grep -Fq 'Unproved VC: ensures sub:' "$d/err"
+            controls=$((controls+1))
+        fi
+    done
+done
+
 for mode in --mode=dev build --mode=release; do
     rm -f "$d/program"
     cc=$bin/blade_rel
