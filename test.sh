@@ -183,6 +183,7 @@ library() {
     check trace 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls'
     check btree 'ordered B-tree' 'btree_ops btree_audits btree_controls'
     check mux 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls'
+    check property 'property testing' 'property_checks property_replays property_rejected'
     check bytering 'byte ring invariants' 'bytering_states bytering_audits bytering_controls'
     check async_io 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes'
     check io_uring 'io_uring slot ownership' 'uring_orders uring_controls uring_verified uring_live'

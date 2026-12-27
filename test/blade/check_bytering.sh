@@ -4,8 +4,9 @@ lib=src/std/bytering.blade
 suite=test/blade/std_bytering.blade
 cc=$bin/blade_rel
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
-set -- "$lib" src/std/io.blade test/property/property.blade test/property/bytering.blade
-./check.sh --built "$bin" "$@" >/dev/null
+property=test/property/bytering.blade
+./check.sh --built "$bin" "$lib" src/std/io.blade src/std/testing/*.blade "$property" >/dev/null
+change '(ring-pop-byte (ref ring))' '(double-pop (ref ring))' <"$property" >"$d/double.blade"
 
 # The status report covers scalar return bounds. Preservation of the
 # three struct clauses is checked separately by both flags below.
@@ -18,7 +19,7 @@ open_record ByteRing ByteRingState <"$lib" >"$d/open.blade"
 private_record "$cc" "$lib" "$d/open.blade" ByteRings ByteRing \
     '(var buf (array u8 8)) (var obj ByteRing (ring-init buf))' head '(ByteRing buf 0 0)'
 audits=0 controls=5
-printf 'seed=1 capacity=2 write 3 pop\n' >"$d/expected"
+printf 'error[E-PROPERTY]: byte-ring --replay 1 expected=49 actual=256 initial=empty,capacity:2 trace: write 2 pop\n' >"$d/expected"
 for mode in --mode=dev build --mode=trace --mode=release; do
     rm -f "$d/test"
     compiler=$cc
@@ -26,23 +27,28 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
     fresh_build "$d/plain" "$compiler" "$mode" --invariants --nonfunc "$d/open.blade" "$suite"
     cmp "$d/test" "$d/plain"
-    fresh_build "$d/property" "$compiler" "$mode" --invariants --nonfunc "$@"
+    fresh_build "$d/property" "$compiler" "$mode" --invariants --nonfunc --std "$property"
+    fresh_build "$d/double" "$compiler" "$mode" --invariants --nonfunc --std "$d/double.blade"
     # build is audited Release. The extra tuned Release run checks execution
     # parity outside the machine verifier's supported instruction subset.
     if [ "$mode" != --mode=release ]; then
         verify_both 0 "$d/test"
         verify_both 0 "$d/property"
-        audits=$((audits + 4))
+        verify_both 0 "$d/double"
+        audits=$((audits + 6))
     fi
     "$d/test" 2>/dev/null
 
     # A second pop must fail after shrinking, but neither operation alone
     # can expose the extra removal. Pin the same witness across all modes.
-    if ! "$d/property" >"$d/trace" || ! cmp "$d/expected" "$d/trace"; then
+    "$d/property" >"$d/trace"
+    [ ! -s "$d/trace" ]
+    status 1 "$d/double" >"$d/trace"
+    if ! cmp "$d/expected" "$d/trace"; then
         cat "$d/trace" >&2
         fail "byte ring property ($mode)"
     fi
-    if [ "$mode" = build ]; then status 255 "$d/property" >/dev/full; fi
+    if [ "$mode" = build ]; then status 255 "$d/double" >/dev/full; fi
 done
 controls=$((controls + 2))
 
@@ -51,19 +57,22 @@ controls=$((controls + 2))
 # clients (including their contracts and cost bounds) and shrunk witness.
 "$cc" check --manifest test/property/bytering_variants.blade --all-rows
 cursors=test/property/bytering_cursors.blade
-shift
 ./check.sh --built "$bin" "$cursors" "$suite" >/dev/null
 "$cc" audit --status "$cursors" >"$d/status"
 alternate=$(grep -c '^  ensures \[proved\]' "$d/status") || exit $?
 [ "$alternate" -ge 7 ]
 fresh_build "$d/states" "$cc" build --invariants --nonfunc "$cursors" "$suite"
-fresh_build "$d/replay" "$cc" build --invariants --nonfunc "$cursors" "$@"
+fresh_build "$d/replay" "$cc" build --invariants --nonfunc --std "$cursors" "$property"
+fresh_build "$d/replay-bad" "$cc" build --invariants --nonfunc --std "$cursors" "$d/double.blade"
 verify_both 0 "$d/states"
 verify_both 0 "$d/replay"
+verify_both 0 "$d/replay-bad"
 "$d/states"
 "$d/replay" >"$d/trace"
+[ ! -s "$d/trace" ]
+status 1 "$d/replay-bad" >"$d/trace"
 cmp "$d/expected" "$d/trace"
-audits=$((audits + 4))
+audits=$((audits + 6))
 
 # Delete one guard at a time from the actual constructor, reservation or
 # advance. An unchecked field update must fail before ELF publication.

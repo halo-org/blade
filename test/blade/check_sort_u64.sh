@@ -39,7 +39,7 @@ expect 89 "$d/replay" oversize search
 expect 89 "$d/replay" unsorted high word
 expect 89 "$d/replay" unsorted last high word
 
-set -- test/property/property.blade test/property/sort.blade
+set -- src/std/testing/*.blade src/std/io.blade test/property/sort.blade
 ./check.sh --built "$bin" "$lib" "$@" >/dev/null
 fresh_build "$d/property" "$cc" build --invariants --nonfunc "$lib" "$@"
 "$d/property"
@@ -51,8 +51,8 @@ narrow='(== (u32 (at a lo)) (u32 key))'
 change "$match" "$narrow" <"$lib" >"$d/narrow.blade"
 fresh_build "$d/narrow" "$cc" build "$d/narrow.blade" "$@"
 expect 1 "$d/narrow" >"$d/witness"
-# The singleton 0xe000000000000000 must not match 0x100000000.
-printf 'sort high nibbles: e\n' >"$d/expected"
+# The singleton 0x1000000000000000 must not match 0x100000000.
+printf 'error[E-PROPERTY]: sort --replay 1 expected=1 actual=0 initial=n:64 high-nibbles=1\n' >"$d/expected"
 cmp "$d/expected" "$d/witness"
 expect 255 "$d/narrow" >/dev/full
 

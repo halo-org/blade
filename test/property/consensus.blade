@@ -1,6 +1,6 @@
 (module PrefixProperty
   (export main)
-  (import Properties Consensus)
+  (import Properties Generators PropertyCli Consensus)
 
   (struct Link
     (request Message)
@@ -48,11 +48,12 @@
     (voter-match (array u64 3))
     (mail (array Link 2)))
 
-  (fn matches (params (trace (slice u16)) (r (ref Run))) bool
-    (uses (read trace) (write r))
-    (bounds (stack 2048) (steps 200000))
+  (fn matches (params (trace (slice u64))) Comparison
+    (uses (read trace))
+    (bounds (stack 3100) (steps 200000))
 
     (body
+      (var r Run)
       (var old Replica (raft-init 1 r.old-log r.old-match))
       (var leader Replica (raft-init 2 r.leader-log r.leader-match))
       (var voter Replica (raft-init 3 r.voter-log r.voter-match))
@@ -73,10 +74,11 @@
       (var copied u64 0)
       (var observed u64 0)
       (var confirmed u64 0)
-      (for i 0 64
+      (let n (len trace))
+      (assert (<= n 64))
+      (for i 0 n
         (body
-          (when (== i (len trace)) (body (return true)))
-          (let choice (& (u64 (at trace i)) 7))
+          (let choice (at trace i))
           (let slot (& choice 1))
           (set! link (at r.mail slot))
           (cond
@@ -102,53 +104,78 @@
             (body
               (call raft-restart (ref old))))
           (put r.mail slot link)
-          (when
-            (or
-              (!= leader.commit confirmed)
-              (!= (at leader.matched 0) confirmed)
-              (!= old.commit observed)
-              (not (agrees (ref old) copied))
-              (not (agrees (ref leader) 4)))
+          (when (!= leader.commit confirmed)
             (body
-              (return false)))))
+              (return (Comparison confirmed leader.commit))))
+          (when (!= (at leader.matched 0) confirmed)
+            (body
+              (return (Comparison confirmed (at leader.matched 0)))))
+          (when (!= old.commit observed)
+            (body
+              (return (Comparison observed old.commit))))
+          (when (or (not (agrees (ref old) copied)) (not (agrees (ref leader) 4)))
+            (body
+              (return (Comparison 1 0))))))
 
-      true))
+      (return (Comparison n n))))
+
+  (fn holds (params (trace (slice u64))) bool
+    (uses (read trace))
+    (bounds (stack 3200) (steps 201000))
+
+    (body
+      (let check (matches trace))
+      (return (== check.expected check.actual))))
+
+  (fn run (params (seed u64)) bool
+    (uses linux)
+    (bounds (stack 7000) (steps 4100000000000))
+
+    (body
+      (var choices (array u64 64))
+      (var g Generator (Generator seed))
+      (for i 0 64
+        (body
+          (put choices i (gen-u64 (ref g) 0 7))))
+
+      (let out
+        (handle (check-property choices 0)
+          (with Property
+            (op holds (params (trace (slice u64))) bool
+              (body
+                (return (holds trace)))))))
+      (when out.ok (body (return true)))
+      (let witness (window choices 0 out.count))
+      (let check (matches witness))
+      (when (== out.count 2)
+        (body
+          (assert (holds (window witness 0 1)))
+          (assert (holds (window witness 1 1)))))
+      (let names " send:0 send:1 recv:0 recv:1 resp:0 resp:1 reboot reboot")
+      (call report-failure "consensus" seed check.expected check.actual)
+      (call report-text " initial=old:99,leader:1..4 prefix:")
+      (for j 0 64
+        (body
+          (when (< j out.count)
+            (body
+              (let offset (* 7 (at witness j)))
+              (call report-text (window names offset 7))))))
+
+      (call report-text "\n")
+      (return false)))
 
   (fn main (params) u64
     (uses linux)
-    (bounds (stack 8192) (steps 200000000000000))
+    (bounds (stack 8192) (steps 1100000000000000))
     (spec
-      (ensures (<= result 1)))
+      (ensures (<= result 2)))
 
     (body
+      (let args (replay-args))
+      (when (not args.valid) (body (return 2)))
+      (when args.single (body (return (u64 (not (run args.seed))))))
       (for seed 1 257
         (body
-          (var run Run)
-          (var out Trace)
-          (let ok
-            (handle (check-property seed (ref out))
-              (with Property (state run)
-                (op holds (params (trace (slice u16))) bool
-                  (body
-                    (return (matches trace run)))))))
-          (when (not ok)
-            (body
-              (let witness (window out.choices 0 out.count))
-              (assert (not (matches witness (ref run))))
-              (when (== out.count 2)
-                (body
-                  (assert (matches (window witness 0 1) (ref run)))
-                  (assert (matches (window witness 1 1) (ref run)))))
-              (let names " send:0 send:1 recv:0 recv:1 resp:0 resp:1 reboot reboot")
-              (assert (== (write 1 "prefix:") 7))
-              (for j 0 64
-                (body
-                  (when (< j out.count)
-                    (body
-                      (let offset (* 7 (& (u64 (at witness j)) 7)))
-                      (assert (== (write 1 (window names offset 7)) 7))))))
+          (when (not (run seed)) (body (return 1)))))
 
-              (assert (== (write 1 "\n") 1))
-              (return 1)))))
-
-      0)))
+      (return 0))))

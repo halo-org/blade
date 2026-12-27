@@ -111,7 +111,8 @@ for file in "$lib"/*.blade "$lib"/*/*.blade; do
         aead_stream.blade) set -- "$lib/chacha20.blade" "$lib/ct.blade" "$lib/sha256.blade" \
             "$lib/hmac.blade" "$lib/hkdf.blade" ;;
         cbor.blade|json.blade|websocket.blade) set -- "$lib/utf8.blade" ;;
-        fd_io.blade) set -- "$lib/io.blade" ;;
+        property.blade) set -- "$lib/testing/generators.blade" test/property/property.blade ;;
+        fd_io.blade|property_cli.blade) set -- "$lib/io.blade" ;;
         host_linux.blade|host_mem.blade) set -- "$lib/host.blade" "$lib/host_data.blade" ;;
         config.blade) set -- "$lib/io.blade" "$lib/utf8.blade" ;;
         ed25519.blade) set -- "$lib/ct.blade" "$lib/sha512.blade" ;;
@@ -142,6 +143,12 @@ for file in "$lib"/*.blade "$lib"/*/*.blade; do
     esac
     case $name in
         ct.blade|frames.blade|linux.blade|reactor.blade|ring.blade|sha256.blade|slab.blade)
+            continue ;;
+        # The property harness covers Generators, the CLI runs with the decimal oracle.
+        generators.blade) continue ;;
+        property_cli.blade)
+            sweep decimal-property 0 --nonfunc "$@" "$lib/testing/generators.blade" \
+                "$lib/testing/property.blade" test/property/io.blade
             continue ;;
         io.blade) sweep std_io.blade 0 --nonfunc "$@" "$lib/fd_io.blade" "$t/std_io.blade"; continue ;;
         # FdIo is replayed with Io, and both host providers exercise Host and HostData.

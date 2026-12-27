@@ -110,7 +110,10 @@ for mode in dev release; do
             src/parse.blade) set -- "$@" src/lex.blade ;;
             src/std/reactor.blade) set -- "$@" src/std/frames.blade ;;
             src/std/sort.blade) entry=sort ;;
-            src/std/fd_io.blade) set -- "$@" src/std/io.blade ;;
+            src/std/testing/property.blade)
+                set -- "$@" src/std/testing/generators.blade test/property/property.blade
+                entry=../std_property ;;
+            src/std/fd_io.blade|src/std/testing/property_cli.blade) set -- "$@" src/std/io.blade ;;
             src/std/host_linux.blade|src/std/host_mem.blade) set -- "$@" src/std/host.blade src/std/host_data.blade ;;
             src/std/config.blade) set -- "$@" src/std/io.blade src/std/utf8.blade ;;
             src/std/hmac.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade ;;
@@ -146,6 +149,8 @@ for mode in dev release; do
             set -- "$@" "$module"
         fi
     done
+    # Specialize the open Property effect before checking the entire group.
+    set -- "$@" test/property/property.blade
     emit frontend --nonfunc "$@" "$fixtures/frontend.blade"
     "$tmp/frontend"
     emit control "$@" "$fixtures/frontend.blade"

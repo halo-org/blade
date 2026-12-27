@@ -18,10 +18,10 @@ mutate() { change "$@" <"$lib" >"$d/mutant.blade"; }
 # entire log would commit a different entry on the new leader. That mutant
 # passes the local proofs. Only delivery of both the heartbeat and the
 # reply should be necessary to expose it.
-set -- test/property/property.blade test/property/consensus.blade
+set -- src/std/testing/*.blade src/std/io.blade test/property/consensus.blade
 ./check.sh --built "$bin" "$lib" "$@" >/dev/null
 mutate 'AppendReply r.id m.sender r.term index' 'AppendReply r.id m.sender r.term r.used'
-printf 'prefix: recv:1 resp:1\n' >"$d/witness"
+printf 'error[E-PROPERTY]: consensus --replay 2 expected=0 actual=1 initial=old:99,leader:1..4 prefix: recv:0 resp:0\n' >"$d/witness"
 for mode in --mode=dev build; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
@@ -41,6 +41,10 @@ for mode in --mode=dev build; do
             fi
         else
             status 1 "$d/prefix" >"$d/result"
+            cmp "$d/witness" "$d/result"
+            status 0 "$d/prefix" --replay 1 >"$d/result"
+            [ ! -s "$d/result" ]
+            status 1 "$d/prefix" --replay 2 >"$d/result"
             cmp "$d/witness" "$d/result"
             status 255 "$d/prefix" >/dev/full
             controls=$((controls + 2))
