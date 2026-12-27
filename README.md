@@ -140,6 +140,11 @@ but assumes well-typed bodies and allows missing imports. `--strict` requires
 all imports, checks concrete function bodies and exits 6 for unproved
 exported contracts or struct invariants. Private claims can remain unproved.
 
+A named `(by ...)` hint does not prove a contract. The compiler, standard
+library and examples only use `(by trust ...)` to name declared Linux syscall
+assumptions. Use `audit --status` to distinguish replayed proofs from claims
+that still need a test or a proof.
+
 **Resources.** `audit` leaves bounds unproved. `build --nonfunc` checks stack,
 heap and steps, rejecting unknown costs. Heap counts bytes requested, not
 live storage. Steps count work, including calls, not time. This build also

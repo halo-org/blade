@@ -236,6 +236,7 @@ system() {
 }
 
 audits() {
+    native proving 'implementation contracts' 'hint_audits'
     native projections 'kernel projections' 'projection_checks projection_controls'
     native strict_corpus 'strict proof corpus' \
         'strict_exports strict_loops strict_images strict_runs strict_controls'
