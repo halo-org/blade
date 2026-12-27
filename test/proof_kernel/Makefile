@@ -20,7 +20,7 @@ SAN := CONFIG=sanitize CC=gcc OPT='-O1 -g1 -fsanitize=address,undefined -fno-san
 COMPACT := CONFIG=compact CC=gcc
 ifeq ($(CONFIG),compact)
 $(OUT)/kernel.o: override OPT := -O2
-$(OUT)/replay.o $(OUT)/main.o: override OPT := -Os
+$(OUT)/replay.o $(OUT)/main.o $(PROJECT): override OPT := -Os
 PREFIX :=
 else
 PREFIX := $(CONFIG)_
@@ -43,11 +43,26 @@ check:
 	$(BUILD)/query-dev <$(BUILD)/gcc/queries >$(BUILD)/dev.answers
 	$(BUILD)/query-release <$(BUILD)/clang/queries >$(BUILD)/release.answers
 	cmp $(BUILD)/gcc/queries $(BUILD)/clang/queries
+	cmp $(BUILD)/gcc/queries $(BUILD)/compact/queries
+	cmp $(BUILD)/gcc/queries $(BUILD)/sanitize/queries
 	cmp $(BUILD)/gcc/answers $(BUILD)/dev.answers
 	cmp $(BUILD)/clang/answers $(BUILD)/release.answers
 	cmp $(BUILD)/sanitize/answers $(BUILD)/dev.answers
 	cmp $(BUILD)/compact/answers $(BUILD)/release.answers
+	head -c -1 $(BUILD)/clang/queries | $(BUILD)/query-dev >/dev/null; test $$? -eq 1
 	head -c -1 $(BUILD)/gcc/queries | $(BUILD)/query-release >/dev/null; test $$? -eq 1
+# Source names, constant shadowing and member selection are gone by the
+# time the kernel receives its queries. Check those bindings at audit too.
+	$(BUILD)/compiler/blade1 audit --status subjects.blade >$(BUILD)/dev.status
+	$(BUILD)/compiler/blade_rel audit --status subjects.blade >$(BUILD)/release.status
+	cmp $(BUILD)/dev.status $(BUILD)/release.status
+	awk '/^export fn / {owner=$$3} /^  (requires|ensures) / {print owner $$0}' \
+	    $(BUILD)/dev.status | diff -u subjects.expected -
+	sed 's/disjoint state.left state.right/disjoint state.left state.left/' subjects.blade >$(BUILD)/overlap.blade
+	$(BUILD)/compiler/blade1 audit --status $(BUILD)/overlap.blade >$(BUILD)/dev.err 2>&1; test $$? -eq 24
+	$(BUILD)/compiler/blade_rel audit --status $(BUILD)/overlap.blade >$(BUILD)/release.err 2>&1; test $$? -eq 24
+	cmp $(BUILD)/dev.err $(BUILD)/release.err
+	grep -q 'disjoint requires independent loan parameters' $(BUILD)/dev.err
 	@echo projection_replay=2
 
 sanitize:
