@@ -199,6 +199,7 @@ library() {
 }
 
 system() {
+    native ceilings 'stdlib ceilings' 'step_cuts stack_cuts proof_cuts'
     native async_io 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes'
     native io_uring 'io_uring slot ownership' 'uring_orders uring_controls uring_verified uring_live'
     native netaddr 'IP, CIDR and routing' 'netaddr_vectors netaddr_malformed netaddr_roundtrips
