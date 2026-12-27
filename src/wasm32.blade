@@ -34,6 +34,7 @@
     (GreaterEqualU 79)
     (Add 106)
     (Subtract 107)
+    (Multiply 108)
     (DivideU 110)
     (RemainderU 112)
     (And 113)
@@ -71,6 +72,8 @@
 
   (const FieldBase u64 128)
 
+  (const RecordSlices u64 131072)
+
   (struct WProc
     (node u64)
     (arity u64)
@@ -102,6 +105,7 @@
     (result u64)
     (table u64)
     (words u64)
+    (width u64)
     (memory bool)
     (linear bool)
     (spare bool)
@@ -110,7 +114,7 @@
     (barrier u64)
     (start u64)
     (strings (mut-slice Token))
-    (effects bool)
+    (elaborated bool)
     (exits u32)
     (level u32)
     (labels (array u32 32))
@@ -290,7 +294,7 @@
 
   (fn source-type (params (c (ref Wasm)) (t u64)) u64
     (uses linux (read c))
-    (bounds (stack 688) (steps 37211887842))
+    (bounds (stack 712) (steps 71605180690))
 
     (body
       (let k (node-kind c t))
@@ -302,9 +306,19 @@
       (when (== k Tok.Name)
         (body
           (when (spelled c t "unit") (body (return 0)))
-          (call require-portable c t (or (spelled c t "u32") (spelled c t "bool")))
+          (call require-portable c t
+            (or
+              (spelled c t "u32")
+              (spelled c t "bool")
+              (and c.elaborated (spelled c t "u8"))))
           (return 1)))
       (call require-portable c t (or (== k Tok.MutSlice) (== k Tok.Slice)))
+      (when (and c.elaborated c.checked)
+        (body
+          (let d (find-declaration c 0 (node-text c (+ t 1))))
+          (when (!= d 0)
+            (body
+              (return (+ RecordSlices (* d 2) (u64 (== k Tok.MutSlice))))))))
       (let code (choose-word (== k Tok.MutSlice) WType.MutBytes WType.Bytes))
       (return (+ code (u64 (== (element-width c (+ t 1)) 4))))))
 
@@ -437,7 +451,7 @@
 
     (body
       (let o c.out)
-      (when c.effects (body (return (emit-immediate o WOp.LocalGet j))))
+      (when c.elaborated (body (return (emit-immediate o WOp.LocalGet j))))
       (when o.error (body (return unit)))
       (let xs o.data)
       (let cur c.start)
@@ -503,7 +517,7 @@
 
   (fn emit-parameters (params (c (ref Wasm)) (i u64) (emit bool)) u64
     (uses linux (write c))
-    (bounds (stack 840) (steps 137438953472))
+    (bounds (stack 848) (steps 137438953472))
 
     (body
       (let o c.out)
@@ -518,8 +532,8 @@
           (call require-portable c p (!= ty WType.Unit))
           (let j (bind-slot c p ty))
           (when (> ty WType.Word) (body (set! c.memory true)))
-          (let pair (and c.checked (< (- ty WType.Bytes) 4)))
-          (when (and c.effects (< (- ty WType.Bytes) 4))
+          (let pair (and c.checked (or (>= ty RecordSlices) (< (- ty WType.Bytes) 4))))
+          (when (and c.elaborated (< (- ty WType.Bytes) 4))
             (body
               (call require-portable c p pair)))
           (when pair (body (call bind-slot c 0 WType.Word)))
@@ -538,7 +552,14 @@
                   (call emit-immediate o WOp.Const32 InitialBytes)
                   (call emit-immediate o WOp.LocalGet j)
                   (call byte o WOp.Subtract)
-                  (when (== (& ty 1) 1) (body (call le o 0x760241 3)))
+                  (if (>= ty RecordSlices)
+                    (body
+                      (let width (literal-word c (+ 3 (>> (- ty RecordSlices) 1))))
+                      (call require-portable c p (!= width 0))
+                      (call emit-immediate o WOp.Const32 width)
+                      (call byte o WOp.DivideU))
+                    (body
+                      (when (== (& ty 1) 1) (body (call le o 0x760241 3)))))
                   (call le o TrapAbove 5)))))
           (set! p (next-node c p))))
 
@@ -554,7 +575,7 @@
 
   (fn place-slot (params (c (ref Wasm)) (i u64)) u64
     (uses linux (write c))
-    (bounds (stack 752) (steps 4398046511104))
+    (bounds (stack 768) (steps 4398046511104))
 
     (body
       (let explicit (== (node-kind c i) Tok.Field))
@@ -579,8 +600,18 @@
           (set! j (lookup-name c false (window name 0 p)))))
       (call require-portable c i (< j c.top))
       (let ty (field (at c.slots j) ty))
-      (call require-portable c i (>= ty RecordBase))
-      (let f (find-declaration c (- ty RecordBase) key))
+      (call require-portable c i (and (>= ty RecordBase) (< ty RecordSlices)))
+      (let owner (- ty RecordBase))
+      (var f u64 (find-declaration c owner key))
+      (when (and explicit c.elaborated)
+        (body
+          (let mark (field (at c.nodes (+ i 2)) flat))
+          (when (== (& mark 0xff000000) PatternField)
+            (body
+              (set! f (+ owner 5))
+              (when (== (node-kind c f) Tok.Inv) (body (set! f (next-node c f))))
+              (set! f (+ f (* 3 (& mark 4095))))
+              (call require-portable c i (< f (next-node c owner)))))))
       (call require-portable c i (!= f 0))
       (call emit-immediate c.out WOp.LocalGet j)
       (return (+ FieldBase f))))
@@ -604,7 +635,7 @@
 
   (fn emit-value (params (c (ref Wasm)) (i u64) (expected u64)) u64
     (uses linux (write c))
-    (bounds (stack 888) (steps 8796093022208))
+    (bounds (stack 904) (steps 8796093022208))
 
     (body
       (let o c.out)
@@ -622,13 +653,16 @@
           (return 1)))
       (when (same-binding c i c.table)
         (body
-          (call require-portable c i
-            (or read (and c.checked (== expected WType.Words))))
-          (when (== expected WType.Words) (body (call emit-immediate o WOp.Const32 0)))
+          (let bytes (== c.width 1))
+          (let ty (choose-word bytes WType.Bytes WType.Words))
+          (call require-portable c i (or read (and c.checked (== expected ty))))
+          (when (or (== expected ty) (and bytes (not length)))
+            (body
+              (call emit-immediate o WOp.Const32 0)))
           (when (!= expected ReadBase)
             (body
               (call emit-immediate o WOp.Const32 c.words)))
-          (return 0)))
+          (return (u64 bytes))))
       (let j (place-slot c i))
       (when (>= j FieldBase)
         (body
@@ -638,14 +672,22 @@
       (let ty (field (at c.slots j) ty))
       (when (or read (== expected WriteBase))
         (body
+          (when (>= ty RecordSlices)
+            (body
+              (call require-portable c i (or read (== (& ty 1) 1)))
+              (call emit-immediate o WOp.LocalGet (+ j (u64 length)))
+              (return ty)))
           (call require-portable c i
             (and (< (- ty WType.Bytes) 4) (or read (>= ty WType.MutBytes))))
           (call emit-immediate o WOp.LocalGet (+ j (u64 length)))
           (return (choose-word (== (& ty 1) 0) 1 4))))
       (call require-portable c i
-        (or (== ty expected) (and (< (- ty WType.MutBytes) 2) (== (- ty 2) expected))))
+        (or
+          (== ty expected)
+          (and (< (- ty WType.MutBytes) 2) (== (- ty 2) expected))
+          (and (>= ty RecordSlices) (== (& ty 1) 1) (== (- ty 1) expected))))
       (call read-slot c i j)
-      (when (and c.checked (< (- ty WType.Bytes) 4))
+      (when (and c.checked (or (>= ty RecordSlices) (< (- ty WType.Bytes) 4)))
         (body
           (call emit-immediate o WOp.LocalGet (+ j 1))))
       (return 0)))
@@ -812,19 +854,65 @@
       (set! c.barrier o.used)
       (return unit)))
 
+  (fn constant-value (params (c (ref Wasm)) (i u64)) u64
+    (uses (read c))
+    (bounds (stack 280) (steps 4398046511104))
+
+    (body
+      (when (< (lookup-name c false (node-text c i)) c.top) (body (return 0)))
+      (var d u64 (next-node c (next-node c 2)))
+      (while (< d (next-node c 0))
+        (decreases (- (next-node c 0) d))
+        (body
+          (when
+            (and
+              (== (node-kind c d) Tok.Const)
+              (== (node-kind c (+ d 2)) Tok.Name)
+              (same-binding c i (+ d 1)))
+            (body
+              (return (+ d 3))))
+          (set! d (next-node c d))))
+
+      (return 0)))
+
   (fn emit-expression (params (c (ref Wasm)) (i u64) (want u64)) unit
     (meta stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 58456) (steps 2251799813685248))
+    (bounds (stack 76976) (steps 2251799813685248))
 
     (body
       (let o c.out)
       (let k (node-kind c i))
-      (let a (+ i 1))
+      (var a u64 (+ i 1))
       (let end (next-node c i))
+      (when (and c.elaborated (== k Tok.Body))
+        (body
+          (let saved c.top)
+          (while (< (next-node c a) end)
+            (decreases (- end a))
+            (body
+              (call require-portable c a (== (node-kind c a) Tok.Var))
+              (call require-portable c a
+                (and
+                  (< (+ a 3) (next-node c a))
+                  (== (source-type c (+ a 2)) WType.Word)))
+              (call emit-expression c (+ a 3) WType.Word)
+              (call emit-immediate o WOp.LocalSet (bind-slot c (+ a 1) WType.Word))
+              (set! a (next-node c a))))
+
+          (call emit-expression c a want)
+          (set! c.top saved)
+          (return unit)))
+      (when (and c.elaborated (== k Tok.Name))
+        (body
+          (let value (constant-value c i))
+          (when (!= value 0) (body (return (emit-expression c value want))))))
+      (when (and c.elaborated (== k Tok.Ref))
+        (body
+          (return (emit-expression c a want))))
       (when (== k Tok.Handle)
         (body
-          (call require-portable c i c.effects)
+          (call require-portable c i c.elaborated)
           (let j (- (field (at c.nodes i) flat) 1))
           (let answer (bind-slot c 0 WType.Word))
           (set! c.level (+ c.level 1))
@@ -841,7 +929,12 @@
           (set! c.barrier o.used)
           (return unit)))
       (var expected u64 (choose-word (== want WType.LowByte) WType.Word want))
-      (when (or (== k Tok.Field) (or (== k Tok.Name) (== k Tok.Bytes)))
+      (let store (or (== k Tok.Set) (== k Tok.Put)))
+      (let place (choose-word (== k Tok.Set) a i))
+      (let indexed
+        (and (== (node-kind c place) Tok.Field) (== (node-kind c (+ place 1)) Tok.At)))
+      (when
+        (or (and (== k Tok.Field) (not indexed)) (or (== k Tok.Name) (== k Tok.Bytes)))
         (body
           (call emit-value c i expected)
           (return unit)))
@@ -902,7 +995,9 @@
               (call require-portable c key (== expected WType.Unit))
               (call byte o WOp.Drop)))
           (return unit)))
-      (call require-portable c i (== expected (u64 (!= k Tok.Put))))
+      (let address
+        (and (== k Tok.At) (>= expected RecordBase) (< expected RecordSlices)))
+      (call require-portable c i (or address (== expected (u64 (not store)))))
       (when (== k Tok.Integer)
         (body
           (return (emit-constant o 0 (literal-word c i) (== want WType.LowByte)))))
@@ -910,12 +1005,15 @@
         (body
           (return (emit-immediate o WOp.Const32 (u64 (== k Tok.True))))))
       (call require-portable c i (< a end))
+      (when (== k Tok.Set) (body (set! a (+ a 1))))
+      (when indexed (body (set! a (+ a 1))))
       (let b (next-node c a))
-      (when (or (== k Tok.At) (== k Tok.Put))
+      (when (or (== k Tok.At) indexed store)
         (body
-          (let store (== k Tok.Put))
-          (let width (emit-value c a (choose-word store WriteBase ReadBase)))
-          (if (and (not c.effects) (and (!= width 0) (== (node-kind c b) Tok.Integer)))
+          (var width u64 (emit-value c a (choose-word store WriteBase ReadBase)))
+          (call require-portable c i (== (or indexed address) (>= width RecordSlices)))
+          (if
+            (and (not c.elaborated) (and (!= width 0) (== (node-kind c b) Tok.Integer)))
             (body
               (set! offset (literal-word c b))
               (when c.checked
@@ -928,26 +1026,42 @@
               (set! offset (u32 offset)))
             (body
               (call emit-expression c b WType.Word)
-              (when c.checked
+              (when (or c.checked c.elaborated)
                 (body
                   (call emit-immediate o WOp.LocalTee (bind-slot c 0 WType.Word))
                   (call emit-value c a Length)
                   (call le o TrapAtOrAbove 5)
                   (set! c.top (- c.top 1))
                   (call emit-immediate o WOp.LocalGet c.top)))
-              (when (and (!= width 1) (not (same-binding c b c.scaled)))
+              (if (or indexed address)
                 (body
-                  (call le o 0x740241 3)))
+                  (let d (>> (- width RecordSlices) 1))
+                  (if address
+                    (body
+                      (call require-portable c place (== expected (+ RecordBase d))))
+                    (body
+                      (let f (find-declaration c d (node-text c (next-node c b))))
+                      (call require-portable c place (!= f 0))
+                      (set! offset (literal-word c (+ f 2)))
+                      (set! width (element-width c (+ f 1)))))
+                  (call emit-immediate o WOp.Const32 (literal-word c (+ d 3)))
+                  (call byte o WOp.Multiply))
+                (body
+                  (when (and (!= width 1) (not (same-binding c b c.scaled)))
+                    (body
+                      (call le o 0x740241 3)))))
               (when (!= width 0) (body (call byte o WOp.Add)))))
+          (when address (body (return unit)))
           (when store
             (body
               (call emit-expression c
-                (next-node c b)
+                (+ (next-node c b) (u64 indexed))
                 (choose-word (== width 1) WType.LowByte WType.Word))))
           (return (emit-memory-access o width offset store))))
       (when (== k Tok.Len)
         (body
-          (call require-portable c i c.checked)
+          (call require-portable c i
+            (or c.checked (and c.elaborated (same-binding c a c.table))))
           (call emit-value c a Length)
           (return unit)))
       (when
@@ -980,21 +1094,42 @@
       (call emit-expression c b expected)
       (return (byte o op))))
 
+  (fn pointer-type (params (c (ref Wasm)) (binder u64) (value u64)) u64
+    (uses (read c))
+    (bounds (stack 328) (steps 4398046511104))
+
+    (body
+      (let loan (== (node-kind c value) Tok.Ref))
+      (let root (+ value (u64 loan)))
+      (let indexed (== (node-kind c root) Tok.At))
+      (let base (+ root (u64 indexed)))
+      (when (!= (node-kind c base) Tok.Name) (body (return 0)))
+      (let j (lookup-name c false (node-text c base)))
+      (when (== j c.top) (body (return 0)))
+      (let ty (field (at c.slots j) ty))
+      (when (< ty RecordBase) (body (return 0)))
+      (when (< ty RecordSlices) (body (return ty)))
+      (let tag (& (field (at c.nodes binder) flat) 0xff000000))
+      (when (and indexed (or loan (== tag PatternBinder)))
+        (body
+          (return (+ RecordBase (>> (- ty RecordSlices) 1)))))
+      (return 0)))
+
   (fn emit-statement (params (c (ref Wasm)) (i u64) (outer bool) (tail bool) (end u64))
     unit
     (uses linux (write c))
-    (bounds (stack 58600) (steps 9007199254740992))
+    (bounds (stack 77136) (steps 9007199254740992))
 
     (body
       (let o c.out)
       (let k (node-kind c i))
       (let a (+ i 1))
-      (when (and c.effects (== k Tok.Assert))
+      (when (and c.elaborated (== k Tok.Assert))
         (body
           (call emit-expression c a WType.Word)
           (call le o 0x0b00400445 5)
           (return unit)))
-      (when (or (== k Tok.Return) (and c.effects (== k Tok.Escape)))
+      (when (or (== k Tok.Return) (and c.elaborated (== k Tok.Escape)))
         (body
           (var tag u64 0)
           (var empty bool (== c.result WType.Unit))
@@ -1009,7 +1144,7 @@
             (body
               (when (not (and (== (node-kind c a) Tok.Name) (spelled c a "unit")))
                 (body
-                  (call require-portable c a c.effects)
+                  (call require-portable c a c.elaborated)
                   (call emit-expression c a WType.Unit)))
               (when (!= c.exits 0) (body (call emit-immediate o WOp.Const32 0))))
             (body
@@ -1017,7 +1152,15 @@
           (when (!= c.exits 0) (body (call emit-immediate o WOp.Const32 tag)))
           (when (not tail) (body (call byte o WOp.Return)))
           (return unit)))
-      (when (or (== k Tok.Call) (== k Tok.Put))
+      (when
+        (or
+          (== k Tok.Call)
+          (== k Tok.Put)
+          (and
+            (== k Tok.Set)
+            (or
+              (== (node-kind c a) Tok.At)
+              (and (== (node-kind c a) Tok.Field) (== (node-kind c (+ a 1)) Tok.At)))))
         (body
           (return (emit-expression c i WType.Unit))))
       (let update (== k Tok.Set))
@@ -1037,10 +1180,26 @@
           (call require-portable c a
             (!= (field (at c.nodes (- binding 1)) flat) ImmutableBinding))
           (call require-portable c a (== (field (at c.slots j) ty) 1))))
+      (var local-type u64 WType.Word)
+      (when (and c.elaborated (== k Tok.Let))
+        (body
+          (let pointer (pointer-type c a value))
+          (when (!= pointer 0) (body (set! local-type pointer)))))
       (when (== k Tok.Var)
         (body
-          (call require-portable c value (== (source-type c value) WType.Word))
+          (set! local-type (source-type c value))
+          (when (!= local-type WType.Word)
+            (body
+              (call require-portable c value
+                (and c.elaborated
+                  (>= local-type RecordBase)
+                  (< local-type RecordSlices)))))
           (set! value (next-node c value))))
+      (when (>= local-type RecordBase)
+        (body
+          (call require-portable c i (< value (next-node c i)))
+          (call emit-expression c value local-type)
+          (return (emit-immediate o WOp.LocalSet (bind-slot c a local-type)))))
       (let empty (== value (next-node c i)))
       (let fresh (and outer (and (== c.top c.peak) (or (not update) c.spare))))
       (when (and fresh (or empty (zero-literal c value)))
@@ -1058,7 +1217,7 @@
       (set! slot.scope (u32 (choose-word update 0 end)))
       (when
         (and
-          (not c.effects)
+          (not c.elaborated)
           (and
             (not o.error)
             (and (== (+ c.start 2) o.used) (== (at o.data c.start) WOp.LocalGet))))
@@ -1107,7 +1266,7 @@
 
   (fn emit-guards (params (c (ref Wasm)) (i u64) (loop bool) (result bool)) u64
     (uses linux (write c))
-    (bounds (stack 58528) (steps 9007199254740992))
+    (bounds (stack 77048) (steps 9007199254740992))
 
     (body
       (let end (next-node c i))
@@ -1129,7 +1288,7 @@
   (fn emit-block (params (c (ref Wasm)) (id u64) (outer bool)) unit
     (meta stack-fuel 3)
     (uses linux (write c))
-    (bounds (stack 103848) (steps 36028797018963968))
+    (bounds (stack 122384) (steps 36028797018963968))
 
     (body
       (let o c.out)
@@ -1238,14 +1397,14 @@
           (when (!= c.exits 0) (body (call le o 0x00410041 4)))
           (when (and (== c.exits 0) (== c.result WType.Word))
             (body
-              (call require-portable c id c.effects)
+              (call require-portable c id c.elaborated)
               (call emit-immediate o WOp.Const32 0)))))
       (set! c.top saved)
       (return unit)))
 
   (fn declare-item (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 1160) (steps 562949953421312))
+    (bounds (stack 1176) (steps 562949953421312))
 
     (body
       (let k (node-kind c i))
@@ -1253,13 +1412,28 @@
       (when (== k Tok.Const)
         (body
           (let t (+ i 2))
+          (when (and c.elaborated (== (node-kind c t) Tok.Name))
+            (body
+              (let tag (node-kind c (+ t 1)))
+              (call require-portable c t (== (source-type c t) WType.Word))
+              (call require-portable c t
+                (or (== tag Tok.Integer) (== tag Tok.True) (== tag Tok.False)))
+              (return unit)))
           (call require-portable c i
             (and (== c.table 0) (== (node-kind c t) Tok.Array)))
-          (call require-portable c t (== (element-width c (+ t 1)) 4))
+          (set! c.width (element-width c (+ t 1)))
+          (call require-portable c t (or c.elaborated (== c.width 4)))
           (let n (literal-word c (+ t 2)))
           (let values (next-node c t))
-          (call require-portable c i (and (<= n 16384) (spelled c values "values")))
-          (call require-portable c i (== (+ (+ values 1) n) (next-node c i)))
+          (call require-portable c i (<= (* n c.width) 65536))
+          (when (not (and c.elaborated (== (node-kind c values) Tok.Comptime)))
+            (body
+              (call require-portable c i
+                (or
+                  (spelled c values "values")
+                  (and c.elaborated
+                    (or (spelled c values "items") (spelled c values "u32s")))))
+              (call require-portable c i (== (+ (+ values 1) n) (next-node c i)))))
           (set! c.memory true)
           (set! c.table (+ i 1))
           (set! c.words n)
@@ -1274,7 +1448,8 @@
           (call require-portable c i (and (<= size InitialBytes) (== (% size align) 0)))
           (var cursor u64 0)
           (var f u64 (+ i 5))
-          (when (and c.effects (and (< f (next-node c i)) (== (node-kind c f) Tok.Inv)))
+          (when
+            (and c.elaborated (and (< f (next-node c i)) (== (node-kind c f) Tok.Inv)))
             (body
               (set! f (next-node c f))))
           (while (< f (next-node c i))
@@ -1301,7 +1476,7 @@
       (let result (source-type c ret))
       (call require-portable c ret (<= result WType.Word))
       (let arity (emit-parameters c i false))
-      (let pair (and c.effects (!= (field (at c.nodes i) flat) 0)))
+      (let pair (and c.elaborated (!= (field (at c.nodes i) flat) 0)))
       (let results (choose-word pair 2 result))
       (put c.procs n
         (WProc i arity result (u8 c.types) false (u8 results) (u32 (final-node c i))))
@@ -1335,7 +1510,7 @@
     (bounds (stack 768) (steps 1099511627776))
 
     (body
-      (var pos u64 (* c.words 4))
+      (var pos u64 (* c.words c.width))
       (when (and emit (not c.checked)) (body (return pos)))
       (for f 0 c.count
         (body
@@ -1380,16 +1555,16 @@
       (nodes (slice Node))
       (work (mut-slice u8))
       (o (ref Buffer))
-      (effects bool)) u64
+      (elaborated bool)) u64
     (uses linux (read source nodes) (write work o))
-    (bounds (stack 104600) (steps 144115188075855872))
+    (bounds (stack 123176) (steps 144115188075855872))
     (spec
       (ensures (<= result 9)))
 
     (body
       (var state Wasm)
       (let c (ref state))
-      (set! c.effects effects)
+      (set! c.elaborated elaborated)
       (set! c.procs (view-as WProc (window work 0 2048)))
       (set! c.slots (view-as WSlot (window work 2048 4096)))
       (set! c.strings (view-as Token (window work 6144 786432)))
@@ -1471,10 +1646,10 @@
         (body
           (let f (ref (at c.procs j)))
           (set! c.result f.result)
-          (when c.effects (body (set! c.exits (field (at c.nodes f.node) flat))))
+          (when c.elaborated (body (set! c.exits (field (at c.nodes f.node) flat))))
           (let size (open-section o 0))
           (call emit-parameters c f.node true)
-          (set! c.spare (and (not c.effects) f.spare))
+          (set! c.spare (and (not c.elaborated) f.spare))
           (call emit-block c f.root true)
           (call byte o WOp.End)
           (let count (- c.peak f.arity))
@@ -1488,17 +1663,26 @@
           (call le o 0x0b004100 4)
           (let pad (& (- 4 (& bytes 3)) 3))
           (call emit-immediate o BareLEB (+ bytes pad))
-          (for j 0 c.words
-            (invariant (<= j c.words))
+          (when (!= c.table 0)
             (body
-              (call le o (literal-word c (+ (+ c.table 5) j)) 4)))
-
+              (let values (+ c.table 4))
+              (if (== (node-kind c values) Tok.Comptime)
+                (body
+                  (let start (u64 (field (at c.nodes values) start)))
+                  (for j 0 (* c.words c.width)
+                    (body
+                      (call byte o (at c.src (+ start j))))))
+                (body
+                  (for j 0 c.words
+                    (invariant (<= j c.words))
+                    (body
+                      (call le o (literal-word c (+ (+ values 1) j)) c.width)))))))
           (call scan-bodies c true)
           (call le o 0 pad)
           (call close-section o data 1 1)))
       (when o.error
         (body
-          (if effects
+          (if elaborated
             (body
               (call diag-header 9 "portable module exceeds output capacity"))
             (body
@@ -1513,7 +1697,7 @@
       (work (mut-slice u8))
       (o (ref Buffer))) u64
     (uses linux (read source nodes) (write work o))
-    (bounds (stack 104656) (steps 144115188075855880))
+    (bounds (stack 123232) (steps 144115188075855880))
     (spec
       (requires (<= (len nodes) 65536) (>= (len work) 792576) (== o.used 0))
       (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
@@ -1541,7 +1725,7 @@
 
   (fn layout-records (params (src (slice u8)) (nodes (mut-slice Node))) unit
     (uses linux (read src) (write nodes))
-    (bounds (stack 1064) (steps 1125899906842624))
+    (bounds (stack 1072) (steps 1125899906842624))
 
     (body
       (let count (field (at nodes 0) end))
@@ -1583,7 +1767,7 @@
 
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 104944) (heap 2105344) (steps 146720894268473536))
+    (bounds (stack 123520) (heap 2105344) (steps 146720894268473536))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures
