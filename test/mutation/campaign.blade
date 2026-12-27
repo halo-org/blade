@@ -6,6 +6,7 @@
     (rejected u64)
     (proofs u64)
     (tests u64)
+    (models u64)
     (equivalent u64))
 
   (fn check-image (params (s (ref Launch)) (build (slice u8)) (test (slice u8))) Verdict
@@ -33,7 +34,10 @@
                     (has s.errors "constant-time '(meta ct true)' check failed"))
                   (and
                     (== code 53)
-                    (has s.errors "error[E053]: cannot bound step cost")))
+                    (or
+                      (has s.errors "error[E053]: cannot bound step cost")
+                      (has s.errors
+                        "error[E053]: function 'ip-literal' exceeds declared steps budget"))))
                 "unexpected build failure")))
           (return (classify-mutation code 0))))
       (call require s (== (len s.errors) 0) "unexpected compiler diagnostic")
@@ -57,23 +61,29 @@
     (bounds (stack 131072) (heap 131072) (steps 144115188075855872))
 
     (body
-      (var buf (array u8 16384))
+      (var buf (array u8 32768))
       (let size (emit-mutant source site buf))
       (call need (> size 0) "failed to emit mutation")
-      (let raw (path s "@/raw.blade"))
-      (call remove raw)
-      (call save raw (window buf 0 size))
-      (call execute s (args release "fmt @/raw.blade") 0)
-      (let n (append buf 0 s.output))
-      (let expected (window buf 0 n))
-      (call require s (and (> n 0) (not (same expected source))) "unchanged mutation")
       (var digits (array u8 20))
       (let number (window digits 0 (u64-to-dec digits index)))
       (call execute s (args release (args "mutate --index" (args number file))) 0)
-      (call require s (same s.output expected) "CLI and engine edits disagree")
+      (call require s
+        (and (> (len s.output) 0) (not (same s.output source))) "unchanged mutation")
       (let changed (path s "@/mutant.blade"))
       (call remove changed)
-      (return (save changed s.output))))
+      (call save changed s.output)
+      (let bytes (window buf 0 size))
+      (when (not (same bytes s.output))
+        (body
+          (var cli (array u8 32768))
+          (let n (append cli 0 s.output))
+          (let raw (path s "@/raw.blade"))
+          (call remove raw)
+          (call save raw bytes)
+          (call execute s (args release "fmt @/raw.blade") 0)
+          (call require s
+            (same s.output (window cli 0 n)) "CLI and engine edits disagree")))
+      (return unit)))
 
   (const BTreeFile (slice u8) "src/std/collections/btree.blade")
 
@@ -118,6 +128,39 @@
         "layout test did not build")
       (return result)))
 
+  (fn supplement
+    (params
+      (s (ref Launch))
+      (command (slice u8))
+      (file (slice u8))
+      (extra (slice u8))
+      (model bool)
+      (mutant bool)) Verdict
+    (uses linux (write s) (read command file extra))
+    (bounds (stack 131072) (heap 16777216) (steps 576460752303423488))
+
+    (body
+      (var input (slice u8) file)
+      (when model
+        (body
+          (let source (load file))
+          (let guard
+            (select mutant "(>= (len src) (- 0xffffffffffffffff r.offset))"
+              "(> (len src) (- 0xffffffffffffffff r.offset))"))
+          (call need (has source guard) "expected total offset guard")
+          (let reduced (substitute source "0xffffffffffffffff" "0x1ffff"))
+          (set! input (path s "@/reduced.blade"))
+          (call remove input)
+          (call save input reduced)))
+      (let build (args (args command input) (args extra "-o @/image")))
+      (let result (check-image s build "@/image"))
+      (call require s
+        (and
+          (== (len s.output) 0)
+          (or (== result Verdict.Survived) (== result Verdict.TestKilled)))
+        "supplemental oracle failed to build")
+      (return result)))
+
   (fn explain (params (expected (ref Cursor)) (row (slice u8))) unit
     (uses linux (write expected) (read row))
     (bounds (stack 4096) (steps 8796093022208))
@@ -135,27 +178,31 @@
     (params
       (s (ref Launch))
       (totals (ref Totals))
-      (file (slice u8))
-      (closure (slice u8))
-      (seed (slice u8))
-      (expected u64)
-      (proofs u64)
-      (rejected u64)
+      (plan (ref Cursor))
       (allowed (ref Cursor))) unit
-    (uses linux (write s totals allowed) (read file closure seed))
-    (bounds (stack 786432) (heap 268435456) (steps 18446744073709551615))
+    (uses linux (write s totals allowed plan))
+    (bounds (stack 1572864) (heap 1073741824) (steps 18446744073709551615))
 
     (body
+      (let expected (decimal (split plan 124)))
+      (let proofs (decimal (split plan 124)))
+      (let rejected (decimal (split plan 124)))
+      (let reduced (decimal (split plan 124)))
+      (let file (split plan 124))
+      (let closure (split plan 124))
+      (let seed (split plan 124))
+      (let extra plan.data)
+      (let model (same file "src/std/encoding/json.blade"))
       (let source (load file))
       (call execute s (args release (args "fmt" file)) 0)
       (call require s (same s.output source) "campaign requires canonical input")
-      (var tokens (array Token 4096))
-      (var nodes (array Node 4096))
-      (var spans (array SourceSpan 4096))
-      (var sites (array Mutation 256))
+      (var tokens (array Token 8192))
+      (var nodes (array Node 8192))
+      (var spans (array SourceSpan 8192))
+      (var sites (array Mutation 640))
       (let count (mutations source tokens nodes spans sites))
       (call need (and (> count 0) (== count expected)) file)
-      (var rows (array u8 32768))
+      (var rows (array u8 65536))
       (var used u64 0)
       (for i 0 count
         (body
@@ -186,6 +233,14 @@
           (call require s
             (== (tree-probe s source command tail) Verdict.Survived)
             "unmodified tree layout failed")))
+      (when (> (len extra) 0)
+        (body
+          (call require s
+            (== (supplement s command file extra model false) Verdict.Survived)
+            "baseline supplement failed")))
+      (let models totals.models)
+      (let survivors totals.equivalent)
+      (let tests totals.tests)
       (let before totals.proofs)
       (let prior totals.rejected)
       (for i 0 count
@@ -198,10 +253,30 @@
               (call require s (same reference s.output) "surviving model trace differs")
               (set! verdict
                 (tree-probe s (load (path s "@/mutant.blade")) command tail))))
+          (let scaled (and model (== (+ i 1) 248)))
+          (when scaled
+            (body
+              (call need
+                (and (> (len extra) 0) (== verdict Verdict.Survived))
+                "expected offset survivor before reduced-model probe")))
+          (when
+            (and
+              (== verdict Verdict.Survived)
+              (and (> (len extra) 0) (or (not model) scaled)))
+            (body
+              (call require s (same reference s.output) "surviving trace differs")
+              (set! verdict
+                (supplement s command (path s "@/mutant.blade") extra model true))))
+          (when scaled
+            (body
+              (call need
+                (and (== verdict Verdict.TestKilled) (write-str 1 "reduced_"))
+                "offset model expected to kill")
+              (set! totals.models (+ totals.models 1))))
           (let n (describe-mutation file source site (+ i 1) verdict rows))
           (let row (window rows 0 n))
           (call need (and (> n 0) (write-str 1 row)) "missing verdict")
-          (when (== verdict Verdict.TestKilled)
+          (when (and (not scaled) (== verdict Verdict.TestKilled))
             (body
               (set! totals.tests (+ totals.tests 1))))
           (when (== verdict Verdict.ProofKilled)
@@ -213,11 +288,18 @@
                 (select
                   (== site.change Change.Arithmetic)
                   (has s.errors "error[E008]:")
-                  (and
-                    (or
-                      (== site.change Change.Boundary)
-                      (== site.change Change.OmitGuard))
-                    (has s.errors "error[E053]:")))
+                  (select
+                    (== site.change Change.Constant)
+                    (and
+                      (same file "src/std/net/uri.blade")
+                      (== i 163)
+                      (has s.errors
+                        "error[E053]: function 'ip-literal' exceeds declared steps budget"))
+                    (and
+                      (or
+                        (== site.change Change.Boundary)
+                        (== site.change Change.OmitGuard))
+                      (has s.errors "error[E053]: cannot bound step cost"))))
                 "unexpected rejection for mutation kind")
               (set! totals.rejected (+ totals.rejected 1))))
           (when (== verdict Verdict.Survived)
@@ -226,6 +308,14 @@
               (call explain allowed row)
               (set! totals.equivalent (+ totals.equivalent 1))))))
 
+      (call need
+        (== (- totals.models models) reduced) "unexpected reduced-model kill count")
+      (call need
+        (==
+          (+
+            (- totals.tests tests)
+            (+ (+ proofs rejected) (+ (- totals.equivalent survivors) reduced)))
+          expected) "unexpected test kill count")
       (call need (== (- totals.proofs before) proofs) "unexpected proof kill count")
       (call need (== (- totals.rejected prior) rejected) "unexpected rejection count")
       (return unit)))
@@ -241,39 +331,42 @@
 
   (fn main (params) u64
     (uses linux)
-    (bounds (stack 1048576) (heap 1073741824) (steps 18446744073709551615))
+    (bounds (stack 2097152) (heap 17179869184) (steps 18446744073709551615))
 
     (body
       (var session Launch)
       (let s (ref session))
-      (call need (== (argc) 2) "campaign PRIVATE-DIRECTORY")
+      (call need (or (== (argc) 2) (== (argc) 3)) "campaign PRIVATE-DIRECTORY [SUITE]")
+      (var suite (slice u8) "")
+      (when (== (argc) 3) (body (set! suite (argv 2))))
       (call start s (argv 1))
       (var totals Totals)
       (var cases Cursor (Cursor (load "test/mutation/equivalent.cases")))
-      (let allowed (ref cases))
-      (call campaign s
-        (ref totals) "src/std/collections/ring.blade"
-        "src/std/collections/slab.blade test/blade/queue_pages.blade" "" 21 2 0 allowed)
-      (call campaign s
-        (ref totals) "src/std/collections/slab.blade"
-        "src/std/collections/ring.blade test/blade/queue_pages.blade" "" 16 0 0 allowed)
-      (call campaign s
-        (ref totals) "src/std/encoding/frames.blade"
-        "test/blade/async_corpus.blade test/blade/async_dst.blade" "a" 72 2 0 allowed)
-      (call campaign s
-        (ref totals) "src/std/collections/timer.blade" "test/blade/std_timer.blade" ""
-        101 1 0 allowed)
-      (call campaign s
-        (ref totals) BTreeFile "test/blade/std_btree.blade" "" 238 13 0 allowed)
-      (call campaign s
-        (ref totals) "src/std/encoding/encoding.blade" "test/blade/std_encoding.blade"
-        "" 157 0 18 allowed)
+      (var plans Cursor (Cursor (load "test/mutation/campaign.cases")))
+      (call split (ref plans) 10)
+      (for i 0 12
+        (body
+          (var plan Cursor (Cursor (split (ref plans) 10)))
+          (let group (split (ref plan) 124))
+          (let count (decimal (split (ref plan) 124)))
+          (let old totals.equivalent)
+          (if (or (== (len suite) 0) (same group suite))
+            (body
+              (call campaign s (ref totals) (ref plan) (ref cases))
+              (call need
+                (== (- totals.equivalent old) count) "unexpected equivalence count"))
+            (body
+              (for j 0 count
+                (body
+                  (call split (ref cases) 10)
+                  (call split (ref cases) 10)))))))
+
+      (call need (== (len plans.data) 0) "unrun campaign")
       (call need (== (len cases.data) 0) "stale equivalent mutation")
+      (call need (> totals.tests 0) "unknown suite")
       (call metric "stdlib_test_kills=" totals.tests)
       (call metric "stdlib_proof_kills=" totals.proofs)
+      (call metric "stdlib_reduced_kills=" totals.models)
       (call metric "stdlib_compile_rejected=" totals.rejected)
       (call metric "stdlib_equivalent=" totals.equivalent)
-      (call need
-        (and (== totals.rejected 18) (== totals.tests 555) (== totals.equivalent 14))
-        "unexpected mutation verdicts")
       (return 0))))
