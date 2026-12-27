@@ -43,10 +43,13 @@ from dependencies. Missing modules can appear as external assumptions.
 With `--status`, [Kernel](src/kernel.blade) replays proofs. Here
 `ensures [proved] (<= result 1)` limits the return values of `App.app` and
 `LinuxHost.main`. It says nothing about the printed counts. A proved `requires`
-covers supplied calls, not future clients. `--strict` exits 6 for unproved
-exported contracts or struct invariants. Proofs assume well-typed code.
-When auditing files directly, use `audit --strict --std` from the checkout
-root to check function bodies too, even in a library without `main`.
+covers supplied calls, not future clients.
+
+Use `--status` to explore partial code. Proofs assume well-typed bodies.
+`--strict` requires all imports and type-checks concrete function bodies
+before reporting proofs. A library needs no `main`. Generic templates are
+checked through their instances. Unproved exported contracts or struct
+invariants make `--strict` exit 6.
 
 A `(by name)` label alone proves nothing. Inside `proof`, `show` and `assert`
 are unsupported: `audit --status`, `audit --strict` and `build --nonfunc`

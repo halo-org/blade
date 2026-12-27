@@ -193,17 +193,20 @@ ln -s .. "$tmp/source set/nested dir/cycle"
 "$blade" audit grammar/examples/kernel.blade >"$tmp/single"
 cmp "$tmp/single" "$tmp/recursive"
 
-# Actual Direct preflight, including cross-module calls. Status and strict
-# report the same clauses, but only strict rejects unproved public claims.
+# For well-typed programs status and strict report the same clauses.
+# Only strict requires all exported claims to have proof.
 reject 1 audit --status
 reject 1 audit --strict
-report() {
-    expected=$1
-    shift
+status_report() {
     "$D/blade1" audit --status "$@" >"$tmp/dev" 2>"$tmp/quiet"
     "$blade" audit --status "$@" >"$tmp/status" 2>>"$tmp/quiet"
     [ ! -s "$tmp/quiet" ]
     cmp "$tmp/dev" "$tmp/status"
+}
+report() {
+    expected=$1
+    shift
+    status_report "$@"
     expect_status "$expected" "$D/blade1" audit --strict "$@" >"$tmp/dev" 2>"$tmp/dev.err"
     expect_status "$expected" "$blade" audit --strict "$@" >"$tmp/strict" 2>"$tmp/reason"
     cmp "$tmp/dev" "$tmp/strict"
@@ -215,6 +218,13 @@ report() {
         [ "$(grep -Fc 'error[E006]: unproved exported ' "$tmp/reason")" -eq 1 ]
         controls=$((controls + 1))
     fi
+}
+strict_error() {
+    reject "$1" audit --strict "$2"
+    grep -Fq "$3" "$tmp/error"
+    expect_status "$1" "$D/blade1" audit --strict "$2" >"$tmp/dev" 2>"$tmp/dev.err"
+    [ ! -s "$tmp/dev" ]
+    cmp "$tmp/dev.err" "$tmp/error"
 }
 line() { grep -Fxq "$1" "$tmp/status"; }
 checked=test/multimodule/checked.blade
@@ -280,8 +290,45 @@ line '  requires [unproved] (<= x 9)'
 line '  ensures [unproved] (== result 9)'
 line '  invariant [proved] (<= i n)'
 line 'proved_clauses=3 unproved_clauses=9 unproved_export_clauses=9 unproved_bounds=8'
-report 6 src/cache.blade
+# Status accepts missing providers. Strict needs them, but not an entry
+# point or an acyclic import graph for directly supplied files.
+status_report src/cache.blade
+strict_error 4 src/cache.blade "imported module 'Lex' was not provided"
+expect_miss 'manifest error for ordinary files' grep -Fq 'Manifest check failed' "$tmp/error"
 line '  ensures [unproved] (== out (sha256.digest input))'
+cat >"$tmp/left" <<'BLADE'
+(module Left (export answer) (import Right)
+  (fn answer (params) u64 (bounds (stack 128) (steps 64))
+    (spec (ensures (== result 1))) (body (return (one)))))
+BLADE
+cat >"$tmp/right" <<'BLADE'
+(module Right (export one) (import Left)
+  (fn one (params) u64 (bounds (stack 64) (steps 16))
+    (spec (ensures (== result 1))) (body (return 1))))
+BLADE
+report 0 "$tmp/left" "$tmp/right"
+
+# Evidence for a bound cannot substitute for checking the expression.
+typed() {
+    cat >"$tmp/types" <<BLADE
+(module ProofTypes (export prefix main) (import)
+  (fn prefix (params (s (slice u8))) (slice u8)
+    (uses (read s)) (bounds (stack 128) (steps 512))
+    (spec (ensures (<= (len result) (len s))))
+    (body (return (window s 0 $1))))
+  (fn main (params) u64 (bounds (stack 64) (steps 64))
+    (spec (ensures (<= result 1))) (body (return $2))))
+BLADE
+}
+typed '(len s)' 1
+report 0 "$tmp/types"
+line '  ensures [proved] (<= (len result) (len s))'
+line '  ensures [proved] (<= result 1)'
+typed missing 1
+strict_error 12 "$tmp/types" "unresolved name 'missing'"
+typed '(len s)' true
+strict_error 21 "$tmp/types" "type mismatch: expected 'u64', found 'bool'"
+
 # A symbolic endpoint is captured once. The source invariant still names
 # the live local, so writes and escapes rule out the cursor proof.
 cursor() {
