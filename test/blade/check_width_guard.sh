@@ -84,8 +84,8 @@ done <<'CASES'
 0 u8 (+ x (^ 0x36 0x5c))
 CASES
 
-# Exercise both halves of a packed value, then independently test that
-# the certificate path and validator don't drop a nonzero upper half.
+# Exercise both halves of a packed value and check the certificate path
+# for literals with a nonzero upper half.
 cat >"$d/pack" <<'BLADE'
 (module Pack (export main) (import)
   (fn pair (params (lo u32) (hi u32)) u64
@@ -111,5 +111,4 @@ for cc in "$bin/blade1" "$blade"; do
         checks=$((checks+2))
     done
 done
-./test/blade/check_tval_units.sh "$bin"
 echo "width_checks=$checks"

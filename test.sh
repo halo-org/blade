@@ -58,6 +58,7 @@ run() {
         printf 'FAIL %s: missing check count: %s\n' "$name" "$output" >&2
         exit 1
     fi
+    case $1 in ./test/blade/check_*.sh) : >"$tmp/${1##*/}.ran" ;; esac
     total=$((total + count))
     printf 'ok  %-24s %6d\n' "$name" "$count"
 }
@@ -93,6 +94,7 @@ core() {
     for field in $output; do
         case $field in native_ct_full_verified=*) printf '    standalone Dev subset: %s\n' "$field";; esac
     done
+    check std_cli 'std module discovery' std_cli_checks
     check cli_errors 'CLI exit contracts' cli_exit_controls
     check effects 'effect specialization' 'effects_checks effects_controls'
     check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
@@ -206,7 +208,9 @@ audits() {
 
 replay() {
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
+    run 'ELF profile' 'profile_rows profile_controls' ./test/blade/check_elf_profile.sh
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
+    check width_guard 'integer widths' width_checks
     check tval_units 'native audit units' tval_unit_checks
     check verify_sweep 'native audit sweep' 'certified_images gap_cases tampered_images'
     check grammar_table 'grammar tables' 'grammar_bytes grammar_controls'
@@ -304,6 +308,16 @@ for job in $jobs; do
     [ "$count" -gt 0 ]
     total=$((total + count))
 done
+# Every executable Blade check belongs in the full run.
+if [ "${1:-}" = --full ]; then
+    set +f
+    for suite in test/blade/check_*.sh; do
+        if [ -x "$suite" ] && [ ! -f "$tmp/${suite##*/}.ran" ]; then
+            echo "FAIL omitted suite: $suite" >&2
+            exit 1
+        fi
+    done
+fi
 end=$(now_ms)
 printf 'PASS assertions=%d bootstrap_ms=%d suite_ms=%d\n' \
     "$total" "$((boot - start))" "$((end - boot))"

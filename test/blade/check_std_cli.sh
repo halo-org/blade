@@ -5,6 +5,7 @@ case $0 in
     *) . ./unit_common.sh ;;
 esac
 case $bin in /*) ;; *) bin=$PWD/$bin ;; esac
+case $d in /*) ;; *) d=$PWD/$d ;; esac
 root=$PWD
 
 # Every provider (including irregular spellings and entry modules) occurs
@@ -14,7 +15,6 @@ while IFS= read -r line; do
     case $line in *'"'*' src/std/'*' src/std/'*) map=${line#*\"}; map=${map%%\"*} ;; esac
 done <src/direct.blade
 [ "${#map}" -lt 2048 ] || fail 'std catalog overflows path space'
-grep -Fq '(struct CacheEntry (layout 88 8)' src/cache.blade || fail 'check space for 64 cached modules'
 providers=' '
 set -- $map
 for file in src/std/*.blade src/std/entry/*.blade; do
@@ -64,9 +64,20 @@ cached() {
     action=$1; shift
     opt=$1; shift
     : >expected
-    for path do echo "cache $action: $path" >>expected; done
-    if [ "$opt" != explicit ]; then set -- "$opt" "$1"; fi
-    "$cc" build --cache "$@" -o "cached$checks" 2>log
+    for path do
+        echo "cache $action: $path" >>expected
+        shift
+        case $opt:$path in
+            --std*:src/std/*) ;; # Let the compiler discover these.
+            *) set -- "$@" "$path" ;;
+        esac
+    done
+    if [ "$opt" != explicit ]; then set -- "$opt" "$@"; fi
+    "$cc" build --cache "$@" -o "cached$checks" 2>log || {
+        rc=$?
+        cat log >&2
+        fail "$cc build --cache $*: exit $rc"
+    }
     cmp expected log
     checks=$((checks+1))
 }
@@ -117,6 +128,17 @@ for compiler in blade1 blade_rel; do
     expect 0 check --std m "$@"
     expect 9 check --std two "$@"
     expect 1 check --std m "$@" empty
+
+    # Fill all 64 cache rows while sharing the mapping with the std catalog.
+    shift 3 # 59 extra files, main and four imports leave room for the flags.
+    cat >full <<'BLADE'
+(module Full (export main) (import Bytes Slab Ring Csv)
+  (fn main (params) u64 (bounds (stack 64) (steps 32)) (body (return 0))))
+BLADE
+    set -- full "$@" src/std/bytes.blade src/std/slab.blade src/std/ring.blade src/std/csv.blade
+    [ "$#" -eq 64 ] || fail "expected 64 cached files, got $#"
+    cached miss --std "$@"
+    cached hit --std "$@"
 
     parity fizzbuzz src/std/io.blade src/std/entry/stream.blade
     parity nl src/std/io.blade src/std/entry/stream.blade
