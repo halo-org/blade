@@ -1,7 +1,7 @@
 (module CommandCases
   (export native-commands)
   (import Process NativeTest TestData BootFiles LibraryCases Workspace Fixtures Projects
-    AuditReports)
+    AuditReports RunnerTree)
 
   (fn full (params (s (ref Launch)) (cmd (slice u8))) unit
     (uses linux (write s) (read cmd))
@@ -217,6 +217,155 @@
       (execute s "build/blade_rel audit grammar/examples/kernel.blade" 0)
       (return (require s (same actual s.output) "recursive audit"))))
 
+  (fn guide-path (params (file (slice u8))) unit
+    (uses linux (read file))
+    (bounds (stack 131072) (heap 4194304) (steps 18446744073709551615))
+
+    (body
+      (need
+        (and (> (len file) 0) (not (starts file "/")) (not (has file "..")))
+        "expected repository path")
+      (when (finishes file "/*.blade")
+        (body
+          (let dir (window file 0 (- (len file) (len "/*.blade"))))
+          (return (need (> (len (module-files dir)) 0) file))))
+      (let kind (file-type file))
+      (return (need (or (== kind 4) (== kind 8)) file))))
+
+  (fn guide-links (params (doc (slice u8))) u64
+    (uses linux (read doc))
+    (bounds (stack 196608) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let (mut links) (Cursor doc))
+      (let (mut n) 0)
+      (while (has links.data "](")
+        (decreases (len links.data))
+        (body
+          (set! links.data (rest links.data (+ (find links.data "](") 2)))
+          (need (has links.data ")") "unterminated README link")
+          (guide-path (split (ref links) 41))
+          (set! n (+ n 1))))
+
+      (need (>= n 30) "missing README links")
+      (return n)))
+
+  (fn guide-files (params (text (slice u8))) u64
+    (uses linux (read text))
+    (bounds (stack 196608) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let (mut rows) (Cursor text))
+      (let (mut n) 0)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut words) (Cursor (split (ref rows) 10)))
+          (while (> (len words.data) 0)
+            (decreases (len words.data))
+            (body
+              (let file (next-item (ref words)))
+              (when
+                (and
+                  (has file "/")
+                  (not (starts file "/"))
+                  (not (starts file "build/"))
+                  (not (starts file ">build/"))
+                  (not (starts file "--certificate=build/")))
+                (body
+                  (guide-path file)
+                  (set! n (+ n 1))))))))
+
+      (return n)))
+
+  (fn guide-snippets (params (s (ref Launch)) (doc (slice u8))) u64
+    (uses linux (write s) (read doc))
+    (bounds (stack 655360) (heap 2147483648) (steps 18446744073709551615))
+
+    (body
+      (let (mut old) (Cursor "call put var field meta"))
+      (while (> (len old.data) 0)
+        (decreases (len old.data))
+        (body
+          (let head (join "(" (join (next-item (ref old)) " ")))
+          (need (not (has doc head)) head)))
+
+      (let (mut prose) (Cursor doc))
+      (let (mut source) (load "test/runner/readme.template"))
+      (let (mut blocks) 0)
+      (let (mut files) 0)
+      (while (> (len prose.data) 0)
+        (decreases (len prose.data))
+        (body
+          (let _ (split (ref prose) 96))
+          (when (> (len prose.data) 0)
+            (body
+              (need (has prose.data "`") "unterminated README code")
+              (let text (split (ref prose) 96))
+              (if (or (starts text "lisp\n") (starts text "(count-if "))
+                (body
+                  (let block (rest text (select (starts text "lisp\n") 5 0)))
+                  (set! blocks (+ blocks 1))
+                  (set! source (replacement source (join "$" (number blocks)) block)))
+                (body
+                  (set! files (+ files (guide-files text)))))))))
+
+      (need (and (== blocks 8) (>= files 20)) "README code coverage")
+      (write-file s "@/guide.blade" source)
+      (build-image s
+        "build/blade_rel build --nonfunc --std @/guide.blade examples/meter/meter.blade"
+        "@/guide")
+      (verify-both s "@/guide" 0)
+      (quiet s "@/guide" 0)
+      (return (+ blocks files))))
+
+  (fn guide-commands (params (s (ref Launch)) (doc (slice u8))) u64
+    (uses linux (write s) (read doc))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let (mut commands) (Cursor (load "test/runner/readme.commands")))
+      (let (mut n) 0)
+      (while (> (len commands.data) 0)
+        (decreases (len commands.data))
+        (body
+          (let (mut line) (Cursor (split (ref commands) 10)))
+          (let expected (split (ref line) 124))
+          (let cmd line.data)
+          (need (or (exact-line doc cmd) (has doc (join "`" (join cmd "`")))) cmd)
+          (execute s cmd 0)
+          (require s (has s.output expected) expected)
+          (set! n (+ n 1))))
+
+      (need (>= n 9) "missing README commands")
+      (let wc "build/blade_rel build --nonfunc --std=LinuxHost examples/wc.blade")
+      (let ordered "build/blade_rel build --nonfunc --std test/property/ordered.blade")
+      (need (exact-line doc (args wc "-o build/wc")) wc)
+      (need (exact-line doc "build/blade_rel verify build/wc") "README verify")
+      (need (exact-line doc "printf 'red green\\n' | build/wc") "README input")
+      (need (has doc "`printf 'red\\rgreen\\n' | build/wc`") "README carriage return")
+      (need (has doc "`1 2 10`") "README word count")
+      (build-image s wc "@/guide-wc")
+      (verify-both s "@/guide-wc" 0)
+      (compare-fed s "@/guide-wc" 0 "red green\n" "1 2 10\n")
+      (compare-fed s "@/guide-wc" 0
+        (join "red" (join (hex-bytes "0d") "green\n")) "1 2 10\n")
+      (need (exact-line doc (args ordered "-o build/ordered")) ordered)
+      (need (exact-line doc "build/ordered --hex 7f5b") "README ordered replay")
+      (build-image s ordered "@/guide-ordered")
+      (quiet s "@/guide-ordered --hex 7f5b" 0)
+      (quiet s "@/guide-ordered --hex -" 0)
+      (let cert
+        "build/blade_rel build --certificate=build/probe.btv test/blade/nonfunc/entry.blade")
+      (need (exact-line doc (args cert "-o build/probe")) cert)
+      (build-image s (replacement cert "build/probe.btv" "@/guide.btv") "@/guide-probe")
+      (fresh s (path s "@/guide.btv"))
+      (quiet s "@/guide-probe" 0)
+      (let trace "build/blade_rel trace --std=LinuxHost examples/wc.blade")
+      (need (exact-line doc (args trace "-o build/wc-trace")) trace)
+      (build-image s trace "@/guide-trace")
+      (return (+ n 9))))
+
   (fn native-commands (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 786432) (heap 8589934592) (steps 18446744073709551615))
@@ -236,6 +385,10 @@
       (scan-projects s t)
       (gates s t)
       (reports s t)
+      (let doc (load "README.md"))
+      (add-checks t (guide-links doc))
+      (add-checks t (guide-snippets s doc))
+      (add-checks t (guide-commands s doc))
       (need (>= t.controls 165) "CLI control coverage")
       (metric "cli checks=" t.checks)
       (metric " controls=" t.controls)
