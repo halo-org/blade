@@ -920,3 +920,125 @@ run 0 build/blade_rel --mode=release @/join-new -o @/values-release-new
 run 0 build/blade_rel verify @/values-release-new
 run 37 @/values-release-new
 not-larger @/values-release-old @/values-release-new
+
+# Explicit policies and unified storage must preserve both boot and native images.
+file storage-old
+(module P
+  (export main)
+  (import)
+
+  (struct R
+    (v u64))
+
+  (fn inc (params (x u64)) u64
+    (meta ct true)
+    (bounds (stack 128) (steps 32))
+
+    (body
+      (+ x 1)))
+
+  (fn main (params) u64
+    (bounds (stack 1024) (steps 4096))
+
+    (body
+      (var p (array R 3))
+      (var x u64 40)
+      (var i u64 0)
+      (set! i (+ i 1))
+      (set! (field (at p i) v) (+ x 1))
+      (inc (field (at p i) v)))))
+END
+file storage
+(module P
+  (export main)
+  (import)
+
+  (struct R
+    (v u64))
+
+  (fn inc (params (x u64)) u64
+    (ct)
+    (bounds (stack 128) (steps 32))
+
+    (body
+      (+ x 1)))
+
+  (fn main (params) u64
+    (bounds (stack 1024) (steps 4096))
+
+    (body
+      (let (mut p) (type (array R 3)))
+      (let (mut x) (type u64 40))
+      (let (mut i) (type u64 0))
+      (set! i (+ i 1))
+      (set! (at p i v) (+ x 1))
+      (inc (at p i v)))))
+END
+canonical @/storage
+positive 42 build --nonfunc @/storage
+run 0 build/blade_rel verify @/out.elf
+file policy-manifest
+(module Project (export) (import)
+ (rows (row native x86_64-linux release))
+ (source P "storage" true))
+END
+run 0 build/blade_rel check --manifest @/policy-manifest --all-rows
+run 0 build/lisp0 boot/boot.lisp @/storage-old -o @/boot-storage-old
+run 0 build/lisp0 boot/boot.lisp @/storage -o @/boot-storage
+identical @/boot-storage-old @/boot-storage
+run 42 @/boot-storage
+run 0 build/blade_rel build --nonfunc @/storage-old -o @/checked-storage-old
+run 0 build/blade_rel build --nonfunc @/storage -o @/checked-storage
+identical @/checked-storage-old @/checked-storage
+run 42 @/checked-storage
+run 0 build/blade_rel --mode=dev @/storage-old -o @/dev-storage-old
+run 0 build/blade_rel --mode=dev @/storage -o @/dev-storage
+identical @/dev-storage-old @/dev-storage
+run 42 @/dev-storage
+run 0 build/blade_rel --mode=release @/storage-old -o @/release-storage-old
+run 0 build/blade_rel --mode=release @/storage -o @/release-storage
+identical @/release-storage-old @/release-storage
+run 42 @/release-storage
+literal policy-arm (module A (export) (import) (arm64 (movz 0 42 0) (ret 30)))
+literal old-arm (module A (export) (import) (meta arm64 (movz 0 42 0) (ret 30)))
+run 0 build/blade_rel build --target=arm64 @/policy-arm -o @/arm-explicit
+run 0 build/blade_rel build --target=arm64 @/old-arm -o @/arm-old
+identical @/arm-old @/arm-explicit
+file policy-secret
+(module Ct (export main) (import)
+ (fn choose (params (k bool)) u64 (ct) (bounds (stack 128) (steps 128)) (body (let v (if k 3 5)) v))
+ (fn main (params) u64 (bounds (stack 256) (steps 256)) (body (choose true))))
+END
+case closed-ct-branch 8 build --nonfunc @/policy-secret -o @/out.elf
+secret-dependent;native verification failed
+file inferred-mut
+(module Mut (export main) (import)
+  (fn main (params) u64 (bounds (stack 256) (steps 256))
+    (body (let (mut n) 41) (set! n (+ n 1)) n)))
+END
+positive 42 build --nonfunc @/inferred-mut
+run 0 build/blade_rel verify @/out.elf
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let x 0) (set! x 1) x)))
+case binding-immutable 24 build --nonfunc @/invalid -o @/out.elf
+cannot write to an immutable local
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let x (type u64 0)) (set! x 1) x)))
+case binding-typed 24 build --nonfunc @/invalid -o @/out.elf
+cannot write to an immutable local
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let x (type R)) (set! x.v 3) x.v)))
+case binding-field 24 build --nonfunc @/invalid -o @/out.elf
+cannot write to an immutable local
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let x (type (array R 3))) (set! (at x 1 v) 4) (at x 1 v))))
+case binding-indexed 24 build --nonfunc @/invalid -o @/out.elf
+cannot write to an immutable local
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let (mut x) (type (ref R))) x.v)))
+case binding-reference 24 build --nonfunc @/invalid -o @/out.elf
+reference needs an initializer
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (type u64 8))))
+case binding-misplaced 9 build --nonfunc @/invalid -o @/out.elf
+misplaced type initializer
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let (mut x) (type u8 1234)) (u64 x))))
+case binding-range 21 build --nonfunc @/invalid -o @/out.elf
+initializer literal out of range
+literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let (mut x) (type (array R 3))) (set! (at x 1 oops) 4) (at x 1 v))))
+case binding-unknown 23 build --nonfunc @/invalid -o @/out.elf
+unknown field 'oops'

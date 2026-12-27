@@ -358,14 +358,16 @@
       (meta-id u64)
       (position (mut-slice u64))) (slice u8)
     (uses (read src nodes) (write position))
-    (bounds (stack 392) (steps 4294967296))
+    (bounds (stack 408) (steps 4294967296))
 
     (body
-      (let key (ref (at nodes (+ meta-id 1))))
-      (let value (+ meta-id 2))
-      (let stop (u64 (end nodes meta-id)))
+      (let legacy (== (kind nodes meta-id) Tok.Meta))
+      (let key-id (+ meta-id (u64 legacy)))
+      (let key (ref (at nodes key-id)))
+      (let value (+ key-id 1))
+      (var stop u64 (end nodes meta-id))
       (let tail (+ value 1))
-      (var intrinsic u64 (+ meta-id 1))
+      (var intrinsic u64 key-id)
       (put position 0 value)
       (when (named src key "stack-fuel")
         (body
@@ -375,7 +377,12 @@
           (when (== tail stop) (body (return "")))
           (put position 0 tail)
           (return "unexpected argument after stack-fuel")))
-      (when (named src key "ct")
+      (when (== key.kind Tok.Ct)
+        (body
+          (when (!= (kind nodes stop) Tok.Intrinsic) (body (return "")))
+          (set! intrinsic stop)
+          (set! stop (end nodes stop))))
+      (when (and legacy (named src key "ct"))
         (body
           (let tag (kind nodes value))
           (when (and (!= tag Tok.True) (!= tag Tok.False))
@@ -425,13 +432,15 @@
       (seen (ref ModuleAttributes))
       (position (mut-slice u64))) (slice u8)
     (uses (read src nodes) (write seen position))
-    (bounds (stack 168) (steps 2147483648))
+    (bounds (stack 184) (steps 2147483648))
 
     (body
-      (let key (ref (at nodes (+ meta-id 1))))
-      (let value (+ meta-id 2))
+      (let legacy (== (kind nodes meta-id) Tok.Meta))
+      (let key-id (+ meta-id (u64 legacy)))
+      (let key (ref (at nodes key-id)))
+      (let value (+ key-id 1))
       (let stop (u64 (end nodes meta-id)))
-      (put position 0 (+ meta-id 1))
+      (put position 0 key-id)
       (when (named src key "arm64")
         (body
           (when (or (!= meta-id 4) (!= stop (len nodes)))
@@ -439,10 +448,13 @@
               (when
                 (and
                   (< stop (len nodes))
-                  (== (kind nodes stop) Tok.Meta)
-                  (named src (ref (at nodes (+ stop 1))) "arm64"))
+                  (or
+                    (== (kind nodes stop) Tok.Arm64)
+                    (and
+                      (== (kind nodes stop) Tok.Meta)
+                      (named src (ref (at nodes (+ stop 1))) "arm64"))))
                 (body
-                  (put position 0 (+ stop 1))
+                  (put position 0 (+ stop (u64 (== (kind nodes stop) Tok.Meta))))
                   (return "duplicate module attribute")))
               (return "arm64 must be the only declaration in an assembly module")))
           (var item u64 value)
@@ -480,6 +492,7 @@
       (set! seen.checked-slices (or seen.checked-slices slices))
       (set! seen.linear-memory (or seen.linear-memory memory))
       (set! seen.arm64-linux (or seen.arm64-linux process))
+      (when (not legacy) (body (return "")))
       (put position 0 value)
       (when (!= (kind nodes value) Tok.True)
         (body
@@ -495,10 +508,16 @@
           (return "arm64-linux accepts only true and one optional byte string")))
       (return "unexpected argument after ABI flag")))
 
+  (fn function-policy (params (k u32)) bool
+    (bounds (stack 24) (steps 32))
+
+    (body
+      (or (== k Tok.Meta) (and (>= k Tok.Ct) (<= k Tok.Intrinsic)))))
+
   (fn attribute-error
     (params (src (slice u8)) (nodes (slice Node)) (position (mut-slice u64))) (slice u8)
     (uses (read src nodes) (write position))
-    (bounds (stack 560) (steps 35184372088832))
+    (bounds (stack 592) (steps 35184372088832))
     (spec
       (requires (Parse.valid src nodes) (>= (len position) 1))
       (ensures (implies (!= (len result) 0) (< (at position 0) (len nodes)))))
@@ -518,11 +537,22 @@
                 (body
                   (set! params-id (end nodes params-id))))
               (let meta-id (end nodes (end nodes params-id)))
-              (when (== (kind nodes meta-id) Tok.Meta)
+              (let policy (kind nodes meta-id))
+              (when (function-policy policy)
                 (body
                   (let error (function-attribute src nodes meta-id position))
-                  (when (!= (len error) 0) (body (return error)))))))
-          (when (== tag Tok.Meta)
+                  (when (!= (len error) 0) (body (return error)))
+                  (var after u64 (end nodes meta-id))
+                  (when (and (== policy Tok.Ct) (== (kind nodes after) Tok.Intrinsic))
+                    (body
+                      (set! after (end nodes after))))
+                  (when (function-policy (kind nodes after))
+                    (body
+                      (put position 0 after)
+                      (return
+                        "duplicate or conflicting function attributes: only (ct) may precede (intrinsic NAME)")))))))
+          (when
+            (or (== tag Tok.Meta) (and (>= tag Tok.CheckedSlices) (<= tag Tok.Source)))
             (body
               (let error (module-attribute src nodes i (ref seen) position))
               (when (!= (len error) 0) (body (return error)))))
@@ -863,6 +893,15 @@
       (set! node.ty (field (at facts callee) ty))
       (return (== parameter parameters-end))))
 
+  (fn writable-binding (params (node (ref Node))) bool
+    (uses (read node))
+    (bounds (stack 24) (steps 32))
+
+    (body
+      (or
+        (and (== node.kind Tok.Var) (!= node.flat ImmutableBinding))
+        (and (== node.kind Tok.Let) (== node.flat MutableBinding)))))
+
   (fn infer
     (params (src (slice u8)) (nodes (slice Node)) (facts (mut-slice Fact)) (i u32)) bool
     (uses (read src nodes) (write facts))
@@ -963,7 +1002,7 @@
           (set! fact.ty initializer.ty)
           (set! fact.elem initializer.elem)
           (set! fact.access initializer.access)
-          (when (and (== tag Tok.Var) (<= initializer.ty ValueType.I64))
+          (when (and (writable-binding syntax) (<= initializer.ty ValueType.I64))
             (body
               (set! fact.access Access.Write)))
           (set! fact.owner initializer.owner)
@@ -1017,7 +1056,9 @@
       (let second (end nodes first))
       (when (== tag Tok.Set)
         (body
-          (when (!= (kind nodes left.decl) Tok.Var) (body (return false)))
+          (when (not (writable-binding (ref (at nodes left.decl))))
+            (body
+              (return false)))
           (when (> left.ty ValueType.I64) (body (return false)))
           (when (> (field (at facts left.decl) until) i) (body (return false)))
           (return (fits facts second left.ty))))
@@ -1230,7 +1271,7 @@
       (facts (mut-slice Fact))
       (out (mut-slice u64))) u64
     (uses (read src nodes) (write facts out))
-    (bounds (stack 760) (steps 66900000000000))
+    (bounds (stack 792) (steps 66900000000000))
     (spec
       (requires (Parse.valid src nodes) (disjoint src nodes facts out) (>= (len out) 4))
       (ensures (<= result 9) (diagnosed-check src nodes facts out result)))
@@ -1295,7 +1336,7 @@
 
   (fn check (params (src (slice u8)) (nodes (slice Node)) (facts (mut-slice Fact))) bool
     (uses (read src nodes) (write facts))
-    (bounds (stack 856) (steps 67000000000000))
+    (bounds (stack 888) (steps 67000000000000))
     (spec
       (requires (Parse.valid src nodes) (disjoint src nodes facts))
       (ensures

@@ -684,7 +684,7 @@ cat >"$tmp/input" <<'BLADE'
     (body (return (Pair n (+ n 1)))))
   (fn main (params) u64 (bounds (stack 512) (steps 1024))
     (body (var p Pair (make 19)) (let q p)
-      (let a (select true p (make 25))) (let b (select false (make 25) p))
+      (let (mut a) (select true p (make 25))) (let (mut b) (select false (make 25) p))
       (var r Record)
       (set! r.x.a 4) (set! (field (field r y) a) 18)
       (call edit (ref (field r y)))
