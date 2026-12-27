@@ -320,6 +320,8 @@ while IFS= read -r file; do
         test/property/wc.blade)
             change '(export app)' '(export Counts count app)' <examples/wc.blade >"$tmp/wc.blade"
             "$blade" check --std "$file" "$tmp/wc.blade" ;;
+        test/blade/frontend_pure.blade)
+            "$blade" check "$file" src/lex.blade src/parse.blade src/fmt.blade src/mutate.blade src/inspect.blade ;;
         test/property/*.blade) "$blade" check --std "$file" ;;
         test/effects/wire.blade) "$blade" check "$file" test/effects/app.blade test/effects/services.blade ;;
         test/effects/probe.blade) "$blade" check "$file" test/effects/io.blade test/effects/services.blade ;;

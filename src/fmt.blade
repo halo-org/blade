@@ -74,48 +74,48 @@
       (when (== c 10) (body (set! writer.column 0)))
       (return true)))
 
-  (fn start-line (params (writer (ref Writer)) (indent u64)) bool
+  (fn start-line (params (writer (ref Writer)) (depth u64)) bool
     (uses (write writer))
-    (bounds (stack 64) (steps 65536))
+    (bounds (stack 80) (steps 65536))
     (spec
-      (requires (valid-writer writer) (<= indent 512))
-      (ensures (valid-writer writer) (implies result (== writer.column indent))))
+      (requires (valid-writer writer) (<= depth 256))
+      (ensures (valid-writer writer) (implies result (== writer.column (* depth 2)))))
 
     (body
       (let start (+ writer.count 1))
+      (let indent (* depth 2))
       (when (> (+ start indent) (len writer.output)) (body (return false)))
       (put writer.output writer.count 10)
-      (for i 0 indent
-        (invariant (<= i indent))
+      (for i 0 depth
+        (invariant (<= i depth))
         (body
-          (put writer.output (+ start i) 32)))
+          (let pos (+ start (* i 2)))
+          (put writer.output pos 32)
+          (put writer.output (+ pos 1) 32)))
 
       (set! writer.count (+ start indent))
       (set! writer.column indent)
       (return true)))
 
-  (fn emit-text (params (writer (ref Writer)) (node (ref Node))) bool
-    (uses (write writer) (read node))
-    (bounds (stack 80) (steps 1073741824))
+  (fn emit-text (params (writer (ref Writer)) (start u64) (size u64)) bool
+    (uses (write writer))
+    (bounds (stack 72) (steps 1073741824))
     (spec
-      (requires (valid-writer writer) (token-node writer node))
+      (requires (valid-writer writer) (token-node writer start size))
       (ensures
         (valid-writer writer)
-        (implies result (appended-token (old writer) writer node))))
+        (implies result (appended-token (old writer) writer start size))))
 
     (body
-      (let size (u64 node.size))
       (let pos writer.count)
       (when
-        (or
-          (> (+ size node.start) (len writer.source))
-          (> size (- (len writer.output) pos)))
+        (or (> (+ size start) (len writer.source)) (> size (- (len writer.output) pos)))
         (body
           (return false)))
       (for i 0 size
         (invariant (<= i size))
         (body
-          (put writer.output (+ pos i) (at writer.source (+ i node.start)))))
+          (put writer.output (+ pos i) (at writer.source (+ i start)))))
 
       (set! writer.count (+ pos size))
       (set! writer.column (+ writer.column size))
@@ -163,108 +163,131 @@
           (== kind Tok.Assert)
           (== kind Tok.Escape)))))
 
-  (fn emit
-    (params (writer (ref Writer)) (position u64) (indent u64) (tail u64) (inline bool))
-    bool
-    (meta stack-fuel 4)
+  (struct Parent
+    (kind u32)
+    (end u32)
+    (keep u32)
+    (tail u32)
+    (index u32)
+    (previous u32)
+    (wide bool))
+
+  (fn emit (params (writer (ref Writer)) (root u64)) bool
     (uses (write writer))
-    (bounds (stack 32960) (steps 2199023255552))
+    (bounds (stack 7408) (steps 2199023255552))
     (spec
       (requires
         (valid-writer writer)
-        (< position (len writer.nodes))
-        (<= indent 512)
-        (<= tail 256)
-        (valid-subtree writer position indent))
+        (< root (len writer.nodes))
+        (valid-subtree writer root 0))
       (ensures
         (valid-writer writer)
-        (implies result (rendered writer position indent tail))
-        (linear-work (subtree-bytes writer position) 131072)))
-    (proof
-      (decreases (- (len writer.nodes) position)))
+        (implies result (rendered writer root 0 0))
+        (linear-work (subtree-bytes writer root) 131072)))
 
     (body
-      (when (or (>= position (len writer.nodes)) (> indent 512)) (body (return false)))
-      (let node (ref (at writer.nodes position)))
-      (when (or (<= node.end position) (> node.end (len writer.nodes)))
-        (body
-          (return false)))
-      (when (not (is-head node.kind))
-        (body
-          (return (and (== node.end (+ position 1)) (emit-text writer node)))))
-      (let wide (> (+ (+ writer.column node.flat) tail) LineWidth))
-      (when (not (and (emit-byte writer 40) (emit-text writer node)))
-        (body
-          (return false)))
-      (let keep
-        (header-length writer position
-          (or inline (and (not wide) (compact-control writer.nodes position)))))
-      (var i u64 (+ position 1))
-      (var index u64 0)
-      (var previous-kind u32 BadToken)
-      (while (< i node.end)
+      (let end (field (at writer.nodes root) end))
+      (var parents (array Parent 256))
+      (var parent Parent)
+      (var depth u64 0)
+      (var i u64 root)
+      (while (< i end)
         (invariant
-          (> i position)
-          (<= i node.end)
-          (<= node.end (len writer.nodes))
+          (<= i end)
+          (<= depth 256)
+          (<= end (len writer.nodes))
           (valid-writer writer))
-        (decreases (- node.end i))
+        (decreases (- end i))
         (body
           (let child (ref (at writer.nodes i)))
-          (when (or (<= child.end i) (> child.end node.end)) (body (return false)))
-          (when
-            (and writer.audit-only
-              (or (== child.kind Tok.Proof) (== child.kind Tok.Body)))
+          (when (<= child.end i) (body (return false)))
+          (let kind child.kind)
+          (let head (is-head kind))
+          (var tail u64 0)
+          (var inline bool false)
+          (var skip bool false)
+          (when (!= depth 0)
             (body
-              (return (emit-byte writer 41))))
-          (let suffix (* (+ tail 1) (u64 (== child.end node.end))))
-          (let inline-child
-            (or
-              (and writer.audit-only
-                (and (== node.kind Tok.Fn) (== child.kind Tok.Bounds)))
-              (and
-                (and (not wide) (== child.kind Tok.Body))
-                (single-action writer.nodes node.kind (+ i 1) child.end))))
-          (if
-            (or
-              (and (not inline-child) (>= index keep))
-              (or
-                (> (+ (+ (+ writer.column 1) child.flat) suffix) LineWidth)
-                (and wide (and (== keep Unlimited) (is-head child.kind)))))
-            (body
-              (when
-                (or
-                  (or
-                    (and
-                      (== node.kind Tok.Module)
-                      (>= index
-                        (+ 3
-                          (u64
-                            (==
-                              (field (at writer.nodes (+ position 2)) kind)
-                              Tok.Pure)))))
-                    (and (== node.kind Tok.Fn) (== child.kind Tok.Body)))
-                  (and
-                    (== node.kind Tok.Body)
-                    (or (== previous-kind Tok.For) (== previous-kind Tok.While))))
+              (when (> child.end parent.end) (body (return false)))
+              (if (and writer.audit-only (or (== kind Tok.Proof) (== kind Tok.Body)))
                 (body
-                  (when (not (emit-byte writer 10)) (body (return false)))))
-              (when (not (start-line writer (+ indent 2))) (body (return false))))
+                  (set! skip true)
+                  (set! i parent.end))
+                (body
+                  (when (== child.end parent.end) (body (set! tail (+ parent.tail 1))))
+                  (set! inline
+                    (or
+                      (and writer.audit-only
+                        (== parent.kind Tok.Fn)
+                        (== kind Tok.Bounds))
+                      (and
+                        (not parent.wide)
+                        (== kind Tok.Body)
+                        (single-action writer.nodes parent.kind (+ i 1) child.end))))
+                  (if
+                    (or
+                      (and (not inline) (>= parent.index parent.keep))
+                      (> (+ writer.column 1 child.flat tail) LineWidth)
+                      (and parent.wide (== parent.keep Unlimited) head))
+                    (body
+                      (when
+                        (or
+                          (and
+                            (== parent.kind Tok.Module)
+                            (>= parent.index 3)
+                            (!= kind Tok.Import))
+                          (and (== parent.kind Tok.Fn) (== kind Tok.Body))
+                          (and
+                            (== parent.kind Tok.Body)
+                            (or
+                              (== parent.previous Tok.For)
+                              (== parent.previous Tok.While))))
+                        (body
+                          (when (not (emit-byte writer 10)) (body (return false)))))
+                      (when (not (start-line writer depth)) (body (return false))))
+                    (body
+                      (when (not (emit-byte writer 32)) (body (return false)))))
+                  (set! parent.previous kind)
+                  (set! parent.index (+ parent.index 1))))))
+          (when (not skip)
             (body
-              (when (not (emit-byte writer 32)) (body (return false)))))
-          (when (not (emit writer i (+ indent 2) suffix inline-child))
+              (if head
+                (body
+                  (when (== depth 256) (body (return false)))
+                  (let wide (> (+ writer.column child.flat tail) LineWidth))
+                  (let keep
+                    (header-length writer i
+                      (or inline (and (not wide) (compact-control writer.nodes i)))))
+                  (put parents depth parent)
+                  (set! parent.kind kind)
+                  (set! parent.end child.end)
+                  (set! parent.keep keep)
+                  (set! parent.tail tail)
+                  (set! parent.index 0)
+                  (set! parent.previous BadToken)
+                  (set! parent.wide wide)
+                  (set! depth (+ depth 1))
+                  (when (not (emit-byte writer 40)) (body (return false))))
+                (body
+                  (when (!= child.end (+ i 1)) (body (return false)))))
+              (when (not (emit-text writer child.start child.size))
+                (body
+                  (return false)))
+              (set! i (+ i 1))))
+          (while (and (!= depth 0) (== i parent.end))
+            (invariant (<= depth 256) (valid-writer writer))
+            (decreases depth)
             (body
-              (return false)))
-          (set! previous-kind child.kind)
-          (set! index (+ index 1))
-          (set! i child.end)))
+              (set! depth (- depth 1))
+              (set! parent (at parents depth))
+              (when (not (emit-byte writer 41)) (body (return false)))))))
 
-      (return (emit-byte writer 41))))
+      (return (== depth 0))))
 
   (fn render
     (params (src (slice u8)) (nodes (slice Node)) (out (mut-slice u8)) (specs bool)) u64
     (uses (read src) (read nodes) (write out))
-    (bounds (stack 33192) (steps 4398046511104))
+    (bounds (stack 7632) (steps 4398046511104))
     (spec
       (requires (ast-of src nodes) (disjoint src nodes out))
       (ensures
@@ -280,32 +303,31 @@
         (body
           (let node (ref (at nodes i)))
           (let kind node.kind)
-          (var header u64 (+ i 2))
-          (when
-            (and
-              (== kind Tok.Struct)
-              (< header node.end)
-              (== (field (at nodes header) kind) Tok.OpenRecord))
-            (body
-              (set! header (+ header 1))))
           (when (or (<= node.end i) (> node.end (len nodes))) (body (return 0)))
-          (when
-            (or
-              (not specs)
-              (or
-                (or (== kind Tok.Fn) (== kind Tok.Axiom))
-                (and
-                  (and (== kind Tok.Struct) (< header node.end))
-                  (or
-                    (== (field (at nodes header) kind) Tok.Inv)
-                    (and
-                      (< (field (at nodes header) end) node.end)
-                      (==
-                        (field (at nodes (field (at nodes header) end)) kind)
-                        Tok.Inv))))))
+          (var show bool (or (not specs) (== kind Tok.Fn) (== kind Tok.Axiom)))
+          (when (== kind Tok.Struct)
             (body
+              (var header u64 (+ i 2))
               (when
-                (not (and (emit (ref writer) i 0 0 false) (emit-byte (ref writer) 10)))
+                (and
+                  (< header node.end)
+                  (== (field (at nodes header) kind) Tok.OpenRecord))
+                (body
+                  (set! header (+ header 1))))
+              (when (< header node.end)
+                (body
+                  (let item (ref (at nodes header)))
+                  (when
+                    (or
+                      (== item.kind Tok.Inv)
+                      (and
+                        (< item.end node.end)
+                        (== (field (at nodes item.end) kind) Tok.Inv)))
+                    (body
+                      (set! show true)))))))
+          (when show
+            (body
+              (when (not (and (emit (ref writer) i) (emit-byte (ref writer) 10)))
                 (body
                   (return 0)))))
           (when (not specs) (body (return writer.count)))
@@ -315,7 +337,7 @@
 
   (fn fmt (params (src (slice u8)) (nodes (slice Node)) (out (mut-slice u8))) u64
     (uses (read src) (read nodes) (write out))
-    (bounds (stack 33240) (steps 8796093022208))
+    (bounds (stack 7680) (steps 8796093022208))
     (spec
       (requires (ast-of src nodes) (disjoint src nodes out))
       (ensures
@@ -329,7 +351,7 @@
 
   (fn audit (params (src (slice u8)) (nodes (slice Node)) (out (mut-slice u8))) u64
     (uses (read src) (read nodes) (write out))
-    (bounds (stack 33240) (steps 8796093022208))
+    (bounds (stack 7680) (steps 8796093022208))
     (spec
       (requires (ast-of src nodes) (disjoint src nodes out))
       (ensures

@@ -254,7 +254,7 @@ compiler() {
     native verify_seed 'seed simulator' undefined_flag_controls
     native seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
     native frontend_controls 'frontend controls' 'table_and_arena_checks attribute_controls frontend_rejections frontend_positives
-        depth_controls frontend_roundtrips erasure_checks'
+        depth_controls frontend_roundtrips erasure_checks pure_frontend_checks'
     check frontend_fuzz 'frontend properties' 'frontend_valid frontend_invalid frontend_fuzz_controls'
     check diff_fuzz 'differential fuzzer' 'diff_batches diff_functions diff_runs diff_verifications'
     native middle 'middle pipelines' 'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches'

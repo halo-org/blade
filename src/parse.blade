@@ -57,16 +57,22 @@
     (body
       (return (| (<< (decode-byte table i) 8) (decode-byte table (+ i 1))))))
 
-  (fn predict (params (actions (mut-slice u16)) (columns (mut-slice u8))) unit
-    (uses (write actions columns))
+  (type Predictor PredictionTable)
+
+  (struct PredictionTable
+    (actions (array u16 7020))
+    (columns (array u8 88)))
+
+  (fn predict (params (table (ref Predictor))) unit
+    (uses (write table))
     (bounds (stack 256) (steps 14650253))
     (spec
       (requires
-        (== (len actions) 7020)
-        (== (len columns) BadToken)
-        (all-zero actions)
-        (disjoint actions columns))
-      (ensures (ll1-table actions columns)))
+        (== (len table.actions) 7020)
+        (== (len table.columns) BadToken)
+        (all-zero table.actions)
+        (disjoint table.actions table.columns))
+      (ensures (ll1-table table.actions table.columns)))
 
     (body
       (let rows Row)
@@ -76,7 +82,7 @@
       (for kind 0 kinds
         (invariant (<= kind kinds))
         (body
-          (put columns kind (decode-byte Column kind))))
+          (put table.columns kind (decode-byte Column kind))))
 
       (var first u64 (decode-word rows 0))
       (for state 1 109
@@ -88,7 +94,7 @@
             (invariant (<= i 610))
             (body
               (let edge (* 3 i))
-              (put actions
+              (put table.actions
                 (+ (* (- state 1) ActionColumns) (decode-byte edges edge))
                 (decode-word edges (+ edge 1)))))
 
@@ -96,13 +102,11 @@
 
       (return unit)))
 
-  (fn transition
-    (params (actions (array u16 7020)) (columns (array u8 88)) (state u32) (kind u32))
-    u32
-    (uses (read actions columns))
+  (fn transition (params (table (ref Predictor)) (state u32) (kind u32)) u32
+    (uses (read table))
     (bounds (stack 56) (steps 32))
     (spec
-      (requires (< state 109) (< kind BadToken) (ll1-table actions columns))
+      (requires (< state 109) (< kind BadToken) (ll1-table table.actions table.columns))
       (ensures
         (== result (ll1-action state kind))
         (< (>> result 8) 109)
@@ -110,27 +114,22 @@
 
     (body
       (when (== state 0) (body (return 0)))
-      (return (at actions (+ (* (- state 1) ActionColumns) (at columns kind))))))
-
-  (type Predictor PredictionTable)
-
-  (struct PredictionTable
-    (actions (array u16 7020))
-    (columns (array u8 88)))
+      (return
+        (at table.actions (+ (* (- state 1) ActionColumns) (at table.columns kind))))))
 
   (fn make-predictor (params) Predictor
-    (bounds (stack 14448) (steps 14650263))
+    (bounds (stack 14408) (steps 14650263))
     (spec
       (ensures (ll1-predictor result)))
 
     (body
       (var table Predictor)
-      (call predict table.actions table.columns)
+      (call predict (ref table))
       (return table)))
 
   (fn parse (params (tokens (slice Token)) (out (mut-slice Node))) u64
     (uses (read tokens) (write out))
-    (bounds (stack 14456) (steps 137438953472))
+    (bounds (stack 14408) (steps 137438953472))
     (spec
       (requires (disjoint tokens out))
       (ensures
@@ -146,13 +145,13 @@
 
     (body
       (var table Predictor)
-      (call predict table.actions table.columns)
+      (call predict (ref table))
       (return (parse-with (ref table) tokens out))))
 
   (fn parse-with
     (params (table (ref Predictor)) (tokens (slice Token)) (out (mut-slice Node))) u64
     (uses (read table tokens) (write out))
-    (bounds (stack 256) (steps 137422176256))
+    (bounds (stack 200) (steps 137422176256))
     (spec
       (requires (ll1-predictor table) (disjoint tokens out) (disjoint table out))
       (ensures
@@ -174,8 +173,6 @@
       (var state u64 1)
       (var flat u64 0)
       (var previous-end u64 0)
-      (let actions (window table.actions 0 (len table.actions)))
-      (let columns (window table.columns 0 (len table.columns)))
       (var open u32 0)
       (for i 0 limit
         (invariant
@@ -190,15 +187,18 @@
         (decreases (- limit i))
         (body
           (let token (ref (at tokens i)))
-          (let kind token.kind)
+          (var kind u32 token.kind)
           (let size token.size)
-          (when (or (>= kind BadToken) (or (< token.start previous-end) (== size 0)))
+          (let start (u64 token.start))
+          (when (or (>= kind BadToken) (or (< start previous-end) (== size 0)))
             (body
               (return 0)))
-          (set! previous-end (+ (u64 token.start) size))
+          (set! previous-end (+ start size))
           (when (== state 0) (body (return 0)))
           (let action
-            (u32 (at actions (+ (* (- state 1) ActionColumns) (at columns kind)))))
+            (u32
+              (at table.actions
+                (+ (* (- state 1) ActionColumns) (at table.columns kind)))))
           (when (or (> previous-end 16777216) (== action 0)) (body (return 0)))
           (set! flat (+ flat 1))
           (if (== kind Tok.Close)
@@ -206,15 +206,14 @@
               (when (== depth 0) (body (return 0)))
               (set! depth (- depth 1))
               (let packed open)
-              (let node (ref (at out (& packed 0xffffff))))
+              (let index (& packed 0xffffff))
+              (let node (ref (at out index)))
               (set! open node.end)
-              (set! node.flat (- flat node.flat))
-              (set! node.end count)
+              (set! (field (at out index) flat) (- flat node.flat))
+              (set! (field (at out index) end) count)
               (set! state (>> packed 24)))
             (body
               (when (>= count (len out)) (body (return 0)))
-              (let node (ref (at out count)))
-              (set! node.kind kind)
               (when
                 (and
                   (>= kind Tok.Pure)
@@ -224,25 +223,26 @@
                       (> depth 0)
                       (== (field (at out (& open 0xffffff)) kind) Tok.Body)))
                   (== action
-                    (at actions
-                      (+ (* (- state 1) ActionColumns) (at columns Tok.Head)))))
+                    (at table.actions
+                      (+ (* (- state 1) ActionColumns) (at table.columns Tok.Head)))))
                 (body
-                  (set! node.kind Tok.Head)))
-              (set! node.start token.start)
-              (set! node.size size)
+                  (set! kind Tok.Head)))
+              (set! (field (at out count) kind) kind)
+              (set! (field (at out count) start) start)
+              (set! (field (at out count) size) size)
               (if (> action 255)
                 (body
                   (when (>= depth 256) (body (return 0)))
-                  (set! node.end open)
+                  (set! (field (at out count) end) open)
+                  (set! (field (at out count) flat) flat)
                   (set! open (| count (<< action 24)))
                   (set! depth (+ depth 1))
                   (set! state (>> action 8))
-                  (set! node.flat flat)
                   (set! flat (+ flat 1)))
                 (body
                   (set! state action)
-                  (set! node.end (+ count 1))
-                  (set! node.flat size)))
+                  (set! (field (at out count) end) (+ count 1))
+                  (set! (field (at out count) flat) size)))
               (set! flat (+ flat size))
               (set! count (+ count 1))))))
 
@@ -274,7 +274,7 @@
 
   (fn parse-diagnose (params (tokens (slice Token)) (out (mut-slice u32))) u64
     (uses (read tokens) (write out))
-    (bounds (stack 16136) (steps 137438953472))
+    (bounds (stack 16096) (steps 137438953472))
     (spec
       (requires (disjoint tokens out) (>= (len out) 96))
       (ensures (<= result 7) (diagnosed-parse tokens out result)))
@@ -289,9 +289,8 @@
       (var depth u64 0)
       (var state u64 1)
       (var previous-end u64 0)
-      (var actions (array u16 7020))
-      (var columns (array u8 88))
-      (call predict actions columns)
+      (var table Predictor)
+      (call predict (ref table))
       (var open-state (array u16 256))
       (var open-token (array u32 256))
       (var reason u64 0)
@@ -312,7 +311,7 @@
               (var action u32 0)
               (when (not invalid)
                 (body
-                  (set! action (transition actions columns state token.kind))))
+                  (set! action (transition (ref table) state token.kind))))
               (cond
                 (on invalid (body (set! reason 3)))
                 (on (> previous-end 16777216) (body (set! reason 2)))
@@ -356,7 +355,7 @@
           (when
             (and
               (== (field (at tokens head) kind) Tok.Head)
-              (!= (transition actions columns parent Tok.Return) 0))
+              (!= (transition (ref table) parent Tok.Return) 0))
             (body
               (set! statement-only true)
               (set! failure head)
@@ -369,14 +368,14 @@
       (var found u64 0)
       (when list-expected
         (body
-          (let token-count (len columns))
+          (let token-count (len table.columns))
           (assert (<= token-count 88))
           (for candidate 0 token-count
             (invariant (<= candidate token-count) (<= found candidate))
             (body
               (when
                 (and
-                  (!= (transition actions columns state candidate) 0)
+                  (!= (transition (ref table) state candidate) 0)
                   (or (not statement-only) (is-statement candidate)))
                 (body
                   (put out (+ 5 found) candidate)

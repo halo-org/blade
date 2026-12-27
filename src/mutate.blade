@@ -69,7 +69,7 @@
     (params (source (slice u8)) (tokens (slice Token)) (spans (mut-slice SourceSpan)))
     unit
     (uses (read source tokens) (write spans))
-    (bounds (stack 1192) (steps 1073741824))
+    (bounds (stack 1232) (steps 1073741824))
 
     (body
       (var open (array u32 256))
@@ -97,25 +97,24 @@
               (if (== t.kind Tok.Close)
                 (body
                   (set! depth (- depth 1))
-                  (let span (ref (at spans (at open depth))))
-                  (set! span.end (+ pos 1))
-                  (set! span.annotations (- annotations span.annotations)))
+                  (let index (at open depth))
+                  (let begin (field (at spans index) annotations))
+                  (set! (field (at spans index) end) (+ pos 1))
+                  (set! (field (at spans index) annotations) (- annotations begin)))
                 (body
-                  (let span (ref (at spans node)))
-                  (set! span.line line)
-                  (set! span.column (+ (- pos base) 1))
-                  (set! span.start pos)
-                  (set! span.end (+ pos t.size))
-                  (set! span.annotations 0)
+                  (var start u64 pos)
+                  (var nested u32 0)
                   (when (is-head t.kind)
                     (body
                       (put open depth node)
                       (set! depth (+ depth 1))
-                      (set! span.start paren)
-                      (set! span.annotations annotations)
+                      (set! start paren)
+                      (set! nested annotations)
                       (when (annotation t.kind)
                         (body
                           (set! annotations (+ annotations 1))))))
+                  (put spans node
+                    (SourceSpan line (+ (- pos base) 1) start (+ pos t.size) nested))
                   (set! node (+ node 1))))))))
 
       (return unit)))
@@ -128,7 +127,7 @@
       (left u32)
       (right u32)
       (replacement (slice u8))) unit
-    (uses (write c) (read replacement))
+    (uses (write c) (read replacement change))
     (bounds (stack 104) (steps 256))
 
     (body
@@ -181,7 +180,7 @@
 
   (fn expression-site (params (c (ref Catalogue)) (i u64)) unit
     (uses (write c))
-    (bounds (stack 296) (steps 2304))
+    (bounds (stack 288) (steps 2304))
 
     (body
       (let node (ref (at c.nodes i)))
@@ -205,7 +204,12 @@
           (let second (next c.nodes (+ i 1)))
           (when (!= (next c.nodes second) node.end) (body (return unit)))
           (set! op Change.Arithmetic)))
-      (return (record c i op start end (token-label other)))))
+      (let index c.count)
+      (call record c i op start end "")
+      (when (< index (len c.sites))
+        (body
+          (set! (field (at c.sites index) replacement) (token-label other))))
+      (return unit)))
 
   (fn equal (params (a (slice u8)) (b (slice u8))) bool
     (uses (read a b))
@@ -300,9 +304,9 @@
       (call record c i Change.Swap a.end b.start "")
       (when (<= c.count (len c.sites))
         (body
-          (let edit (ref (at c.sites (- c.count 1))))
-          (set! edit.start a.start)
-          (set! edit.end b.end)))
+          (let index (- c.count 1))
+          (set! (field (at c.sites index) start) a.start)
+          (set! (field (at c.sites index) end) b.end)))
       (return unit)))
 
   (fn last-child (params (nodes (slice Node)) (i u64)) u64
@@ -327,19 +331,18 @@
     (tail u64)
     (fallback (slice u8)))
 
-  (fn enclosing-scope (params (scopes (slice Scope)) (depth u64) (node u64)) u64
+  (fn enclosing-scope (params (scopes (slice Scope)) (limit u64) (node u64)) u64
     (uses (read scopes))
-    (bounds (stack 64) (steps 16384))
+    (bounds (stack 72) (steps 16384))
 
     (body
-      (for level 0 256
+      (assert (<= limit 256))
+      (for level 0 limit
         (body
-          (when (or (== depth 0) (< node (field (at scopes (- depth 1)) end)))
-            (body
-              (return depth)))
-          (set! depth (- depth 1))))
+          (let depth (- limit level))
+          (when (< node (field (at scopes (- depth 1)) end)) (body (return depth)))))
 
-      (return depth)))
+      (return 0)))
 
   (fn enumerate (params (c (ref Catalogue))) unit
     (uses (write c))
@@ -400,7 +403,7 @@
       (spans (mut-slice SourceSpan))
       (sites (mut-slice Mutation))) u64
     (uses (read source) (write tokens nodes spans sites))
-    (bounds (stack 14696) (steps 6755399441055744))
+    (bounds (stack 14648) (steps 6755399441055744))
     (spec
       (requires (disjoint source tokens nodes spans sites))
       (ensures (or (== result InvalidMutations) (<= result (len sites)))))
@@ -543,29 +546,34 @@
           (return Verdict.CompileRejected)))
       (return Verdict.Invalid)))
 
-  (fn verdict-name (params (v Verdict)) (slice u8)
-    (bounds (stack 24) (steps 96))
+  (const VerdictStart u32 8)
+
+  (const LabelSeparator u8 124)
+
+  (fn append-label (params (o (ref Output)) (tag u32)) unit
+    (uses (write o))
+    (bounds (stack 184) (steps 268441600))
 
     (body
-      (when (== v Verdict.Listed) (body (return "")))
-      (when (== v Verdict.Survived) (body (return "SURVIVED ")))
-      (when (== v Verdict.CompileRejected) (body (return "compile_rejected ")))
-      (when (== v Verdict.ProofKilled) (body (return "proof_killed ")))
-      (when (== v Verdict.TestKilled) (body (return "test_killed ")))
-      (return "invalid ")))
+      (let labels
+        "boundary|arithmetic|boolean|constant|return|omit-store|omit-guard|swap||compile_rejected |proof_killed |test_killed |SURVIVED |invalid ")
+      (let n (len labels))
+      (assert (<= n 160))
+      (var entry u64 0)
+      (var start u64 0)
+      (var end u64 n)
+      (for i 0 n
+        (body
+          (when (and (<= entry tag) (== (at labels i) LabelSeparator))
+            (body
+              (if (== entry tag)
+                (body
+                  (set! end i))
+                (body
+                  (set! start (+ i 1))))
+              (set! entry (+ entry 1))))))
 
-  (fn change-name (params (change Change)) (slice u8)
-    (bounds (stack 24) (steps 96))
-
-    (body
-      (when (== change Change.Boundary) (body (return "boundary")))
-      (when (== change Change.Arithmetic) (body (return "arithmetic")))
-      (when (== change Change.Boolean) (body (return "boolean")))
-      (when (== change Change.Constant) (body (return "constant")))
-      (when (== change Change.Return) (body (return "return")))
-      (when (== change Change.OmitStore) (body (return "omit-store")))
-      (when (== change Change.OmitGuard) (body (return "omit-guard")))
-      (return "swap")))
+      (return (append o (window labels start (- end start))))))
 
   (fn decimal (params (o (ref Output)) (value u64)) unit
     (uses (write o))
@@ -593,7 +601,7 @@
       (edits bool)
       (out (mut-slice u8))) u64
     (uses (read source m) (write out))
-    (bounds (stack 304) (steps 8589934592))
+    (bounds (stack 280) (steps 8589934592))
     (spec
       (requires (enumerated-mutation source m) (disjoint source m out))
       (ensures
@@ -603,42 +611,41 @@
     (body
       (when (not (valid m (len source))) (body (return 0)))
       (var buffer Output (Output out 0 false false))
-      (let o (ref buffer))
-      (call append o "(mutation ")
-      (call decimal o number)
-      (call append o " (file ")
-      (call decimal o file)
-      (call append o ") (at ")
-      (call decimal o m.line)
-      (call append o " ")
-      (call decimal o m.column)
-      (call append o ") ")
-      (call append o (change-name m.change))
+      (call append (ref buffer) "(mutation ")
+      (call decimal (ref buffer) number)
+      (call append (ref buffer) " (file ")
+      (call decimal (ref buffer) file)
+      (call append (ref buffer) ") (at ")
+      (call decimal (ref buffer) m.line)
+      (call append (ref buffer) " ")
+      (call decimal (ref buffer) m.column)
+      (call append (ref buffer) ") ")
+      (call append-label (ref buffer) (u32 m.change))
       (when edits
         (body
           (if (== m.change Change.Swap)
             (body
-              (call append o " (swap ")
-              (call decimal o m.start)
-              (call append o " ")
-              (call decimal o m.left)
-              (call append o " ")
-              (call decimal o m.right)
-              (call append o " ")
-              (call decimal o m.end))
+              (call append (ref buffer) " (swap ")
+              (call decimal (ref buffer) m.start)
+              (call append (ref buffer) " ")
+              (call decimal (ref buffer) m.left)
+              (call append (ref buffer) " ")
+              (call decimal (ref buffer) m.right)
+              (call append (ref buffer) " ")
+              (call decimal (ref buffer) m.end))
             (body
-              (call append o " (replace ")
-              (call decimal o m.left)
-              (call append o " ")
-              (call decimal o m.right)
-              (call append o " \"")
-              (when (needs-space source m) (body (call append o " ")))
-              (call append o m.replacement)
-              (call append o "\"")))
-          (call append o ")")))
-      (call append o ")\n")
-      (when o.full (body (return 0)))
-      (return o.used)))
+              (call append (ref buffer) " (replace ")
+              (call decimal (ref buffer) m.left)
+              (call append (ref buffer) " ")
+              (call decimal (ref buffer) m.right)
+              (call append (ref buffer) " \"")
+              (when (needs-space source m) (body (call append (ref buffer) " ")))
+              (call append (ref buffer) m.replacement)
+              (call append (ref buffer) "\"")))
+          (call append (ref buffer) ")")))
+      (call append (ref buffer) ")\n")
+      (when buffer.full (body (return 0)))
+      (return buffer.used)))
 
   (fn describe-mutation
     (params
@@ -648,8 +655,8 @@
       (number u64)
       (verdict Verdict)
       (out (mut-slice u8))) u64
-    (uses (read file source m) (write out))
-    (bounds (stack 344) (steps 6710888448))
+    (uses (read file source m verdict) (write out))
+    (bounds (stack 304) (steps 6710888448))
     (spec
       (requires (disjoint file source m out))
       (ensures (<= result (len out))))
@@ -657,26 +664,25 @@
     (body
       (when (not (valid m (len source))) (body (return 0)))
       (var buffer Output (Output out 0 false true))
-      (let o (ref buffer))
-      (call append o (verdict-name verdict))
-      (call decimal o number)
-      (call append o " ")
-      (call append o file)
-      (call append o ":")
-      (call decimal o m.line)
-      (call append o ":")
-      (call decimal o m.column)
-      (call append o ":")
-      (call append o (change-name m.change))
-      (call append o " ")
-      (call append o (window source m.start (- m.end m.start)))
-      (call append o " -> ")
+      (call append-label (ref buffer) (+ VerdictStart (u32 verdict)))
+      (call decimal (ref buffer) number)
+      (call append (ref buffer) " ")
+      (call append (ref buffer) file)
+      (call append (ref buffer) ":")
+      (call decimal (ref buffer) m.line)
+      (call append (ref buffer) ":")
+      (call decimal (ref buffer) m.column)
+      (call append (ref buffer) ":")
+      (call append-label (ref buffer) (u32 m.change))
+      (call append (ref buffer) " ")
+      (call append (ref buffer) (window source m.start (- m.end m.start)))
+      (call append (ref buffer) " -> ")
       (if (or (== m.change Change.OmitGuard) (== m.change Change.OmitStore))
         (body
-          (call append o "<omit>"))
+          (call append (ref buffer) "<omit>"))
         (body
-          (call changed o source m)))
-      (set! o.compact false)
-      (call append o "\n")
-      (when o.full (body (return 0)))
-      (return o.used))))
+          (call changed (ref buffer) source m)))
+      (set! buffer.compact false)
+      (call append (ref buffer) "\n")
+      (when buffer.full (body (return 0)))
+      (return buffer.used))))
