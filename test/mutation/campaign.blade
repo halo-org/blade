@@ -58,7 +58,10 @@
                   (and
                     (== code 8)
                     (has s.errors "error[E008]:")
-                    (has s.errors "constant-time '(meta ct true)' check failed"))
+                    (or
+                      (has s.errors "constant-time '(meta ct true)' check failed")
+                      (has s.errors
+                        "constant-time call-site taint evidence check failed")))
                   (and
                     (== code 53)
                     (or
@@ -199,6 +202,69 @@
         "supplemental oracle failed to build")
       (return result)))
 
+  (const Scalars (slice u8) "src/std/encoding/utf8.blade")
+
+  (const CsvFile (slice u8) "src/std/encoding/csv.blade")
+
+  (fn taint-site (params (file (slice u8)) (index u64)) bool
+    (uses (read file))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (body
+      (return (and (same file "src/std/encoding/token.blade") (== index 37)))))
+
+  (fn limit-site (params (utf8 bool) (index u64)) bool
+    (bounds (stack 64) (steps 128))
+
+    (body
+      (return
+        (select utf8
+          (or (and (>= index 40) (<= index 42)) (== index 48) (== index 52))
+          (or (and (>= index 64) (<= index 66)) (== index 78))))))
+
+  (fn limit-model (params (source (slice u8)) (utf8 bool) (index u64)) (slice u8)
+    (uses linux (read source))
+    (bounds (stack 4096) (heap 16777216) (steps 562949953421312))
+
+    (body
+      (let guard "0xffffffff) (body (return")
+      (let omitted (== index (select utf8 40 64)))
+      (call need (!= omitted (has source guard)) "expected upper bound mutation")
+      (var data (slice u8) source)
+      (when (not omitted)
+        (body
+          (set! data (substitute source guard "127) (body (return"))))
+      (when utf8 (body (return (substitute data "(for n 0 4294967296" "(for n 0 128"))))
+      (let size (substitute data "(for i 0 4294967295" "(for i 0 127"))
+      (return (substitute size "(for i 0 4294967296" "(for i 0 128"))))
+
+  (fn bounded-test
+    (params
+      (s (ref Launch))
+      (command (slice u8))
+      (input (slice u8))
+      (extra (slice u8))
+      (utf8 bool)
+      (index u64)) Verdict
+    (uses linux (write s) (read command input extra))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let source (load input))
+      (when (and utf8 (== index 0))
+        (body
+          (let full (args (args command input) (args extra "-o @/image")))
+          (call require s
+            (== (check-image s full "@/image valid") Verdict.Survived)
+            "full valid scalar control failed")
+          (call require s
+            (== (check-image s full "@/image invalid") Verdict.Survived)
+            "full invalid scalar control failed")))
+      (let file (path s "@/reduced.blade"))
+      (call remove file)
+      (call save file (limit-model source utf8 index))
+      (return (supplement s command file extra false false))))
+
   (fn explain (params (expected (ref Cursor)) (row (slice u8))) unit
     (uses linux (write expected) (read row))
     (bounds (stack 4096) (steps 8796093022208))
@@ -231,6 +297,8 @@
       (let seed (split plan 124))
       (let extra plan.data)
       (let model (same file "src/std/encoding/json.blade"))
+      (let utf8 (same file Scalars))
+      (let limited (or utf8 (same file CsvFile)))
       (let source (load file))
       (call execute s (args release (args "fmt" file)) 0)
       (call require s (same s.output source) "campaign requires canonical input")
@@ -266,6 +334,23 @@
         (== (== (len s.output) 0) (== (len seed) 0)) "unexpected baseline trace")
       (let reference (window trace 0 (append trace 0 s.output)))
       (let build (path s (args command (args "@/mutant.blade" tail))))
+      (let scalar-build
+        (args command (args "@/mutant.blade" (args extra "-o @/image"))))
+      (when utf8
+        (body
+          (let width (ref (at sites 47)))
+          (let advance (ref (at sites 51)))
+          (call need
+            (and
+              (== width.change Change.OmitGuard)
+              (same
+                (window source width.start (- width.end width.start))
+                "(when (== width 0) (body (return InvalidCount)))")
+              (== advance.change Change.OmitStore)
+              (same
+                (window source advance.start (- advance.end advance.start))
+                "(set! pos (+ pos width))"))
+            "expected two scalar edits with 2^32-step paths")))
       (let tree (same file BTreeFile))
       (when tree
         (body
@@ -275,7 +360,10 @@
       (when (> (len extra) 0)
         (body
           (call require s
-            (== (supplement s command file extra model false) Verdict.Survived)
+            (==
+              (select limited
+                (bounded-test s command file extra utf8 0)
+                (supplement s command file extra model false)) Verdict.Survived)
             "baseline supplement failed")))
       (let models totals.models)
       (let survivors totals.equivalent)
@@ -286,32 +374,48 @@
         (body
           (let site (ref (at sites i)))
           (call edit s (ref cmd) source file site (+ i 1))
-          (var verdict Verdict (run-image s (ref cmd) build test))
+          (let index (+ i 1))
+          (let limit (and limited (limit-site utf8 index)))
+          (let slow (and utf8 (or (== index 48) (== index 52))))
+          (let control (select (== index 48) "@/image valid" "@/image invalid"))
+          (var verdict Verdict
+            (run-image s
+              (ref cmd)
+              (select slow scalar-build build)
+              (select slow control test)))
           (when (and tree (== verdict Verdict.Survived))
             (body
               (call require s (same reference s.output) "surviving model trace differs")
               (set! verdict
                 (tree-probe s (load (path s "@/mutant.blade")) command tail))))
-          (let scaled (and model (== (+ i 1) 248)))
+          (let scaled (or limit (and model (== index 248))))
           (when scaled
             (body
               (call need
                 (and (> (len extra) 0) (== verdict Verdict.Survived))
-                "expected offset survivor before reduced-model probe")))
+                "expected survivor before reduced-model probe")))
           (when
             (and
               (== verdict Verdict.Survived)
-              (and (> (len extra) 0) (or (not model) scaled)))
+              (and (> (len extra) 0) (or (not (or model limited)) scaled)))
             (body
               (call require s (same reference s.output) "surviving trace differs")
+              (let mutant (path s "@/mutant.blade"))
               (set! verdict
-                (supplement s command (path s "@/mutant.blade") extra model true))))
+                (select limit
+                  (bounded-test s command mutant extra utf8 index)
+                  (supplement s command mutant extra model true)))))
           (when scaled
             (body
-              (call need
-                (and (== verdict Verdict.TestKilled) (write-str 1 "reduced_"))
-                "offset model expected to kill")
-              (set! totals.models (+ totals.models 1))))
+              (if (and utf8 (== index 48))
+                (body
+                  (call need
+                    (== verdict Verdict.Survived) "expected equivalent width guard"))
+                (body
+                  (call need
+                    (and (== verdict Verdict.TestKilled) (write-str 1 "reduced_"))
+                    "reduced model expected to kill")
+                  (set! totals.models (+ totals.models 1))))))
           (let n (describe-mutation file source site (+ i 1) verdict rows))
           (let row (window rows 0 n))
           (call need (and (> n 0) (write-str 1 row)) "missing verdict")
@@ -325,20 +429,23 @@
             (body
               (call require s
                 (select
-                  (== site.change Change.Arithmetic)
-                  (has s.errors "error[E008]:")
+                  (taint-site file index)
+                  (has s.errors "constant-time call-site taint evidence check failed")
                   (select
-                    (== site.change Change.Constant)
-                    (and
-                      (same file "src/std/net/uri.blade")
-                      (== i 163)
-                      (has s.errors
-                        "error[E053]: function 'ip-literal' exceeds declared steps budget"))
-                    (and
-                      (or
-                        (== site.change Change.Boundary)
-                        (== site.change Change.OmitGuard))
-                      (has s.errors "error[E053]: cannot bound step cost"))))
+                    (== site.change Change.Arithmetic)
+                    (has s.errors "constant-time '(meta ct true)' check failed")
+                    (select
+                      (== site.change Change.Constant)
+                      (and
+                        (same file "src/std/net/uri.blade")
+                        (== i 163)
+                        (has s.errors
+                          "error[E053]: function 'ip-literal' exceeds declared steps budget"))
+                      (and
+                        (or
+                          (== site.change Change.Boundary)
+                          (== site.change Change.OmitGuard))
+                        (has s.errors "error[E053]: cannot bound step cost")))))
                 "unexpected rejection for mutation kind")
               (set! totals.rejected (+ totals.rejected 1))))
           (when (== verdict Verdict.Survived)
@@ -383,7 +490,7 @@
       (var cases Cursor (Cursor (load "test/mutation/equivalent.cases")))
       (var plans Cursor (Cursor (load "test/mutation/campaign.cases")))
       (call split (ref plans) 10)
-      (for i 0 19
+      (for i 0 25
         (body
           (var plan Cursor (Cursor (split (ref plans) 10)))
           (let group (split (ref plan) 124))
