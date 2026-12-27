@@ -23,15 +23,17 @@
     (depth u64)
     (scopes (array Scope 256)))
 
+  (const PatternError u64 4)
+
   (fn fail (params (r (ref Rewrite)) (id u64) (reason (slice u8))) unit
     (uses linux (read r reason))
     (bounds (stack 536) (steps 2199023255552))
 
     (body
-      (let n (at r.nodes id))
-      (call diag-header 4 "invalid binding pattern")
-      (call diag-span r.path r.source n.start n.size reason)
-      (call exit-group 4)
+      (let node (at r.nodes id))
+      (call diag-header PatternError "invalid binding pattern")
+      (call diag-span r.path r.source node.start node.size reason)
+      (call exit-group PatternError)
       (return unit)))
 
   (fn kind (params (r (ref Rewrite)) (i u64)) u32
@@ -56,8 +58,8 @@
       (when (>= r.used (len r.out))
         (body
           (call fail r id "pattern expansion exceeds node capacity")))
-      (let n (at r.nodes id))
-      (put r.out r.used (Node tag n.start n.size stop mark))
+      (let node (at r.nodes id))
+      (put r.out r.used (Node tag node.start node.size stop mark))
       (set! r.used (+ r.used 1))
       (return unit)))
 
@@ -101,13 +103,17 @@
 
       true))
 
+  (const DiscardName u8 95)
+
+  (const FieldSeparator u8 46)
+
   (fn ignored (params (r (ref Rewrite)) (i u64)) bool
     (uses (read r))
     (bounds (stack 56) (steps 64))
 
     (body
-      (let n (at r.nodes i))
-      (and (== n.size 1) (== (at r.source n.start) 95))))
+      (let node (at r.nodes i))
+      (and (== node.size 1) (== (at r.source node.start) DiscardName))))
 
   (fn unique (params (r (ref Rewrite)) (first u64) (i u64)) unit
     (uses linux (read r))
@@ -115,17 +121,17 @@
 
     (body
       (when (ignored r i) (body (return unit)))
-      (let n (at r.nodes i))
-      (for j n.start (+ n.start n.size)
+      (let node (at r.nodes i))
+      (for j node.start (+ node.start node.size)
         (body
-          (when (== (at r.source j) 46)
+          (when (== (at r.source j) FieldSeparator)
             (body
               (call fail r i "pattern binders must be simple names")))))
 
       (for j first i
         (body
-          (let k (kind r j))
-          (when (and (or (== k Tok.Head) (== k Tok.Name)) (same-name r i j))
+          (let tag (kind r j))
+          (when (and (or (== tag Tok.Head) (== tag Tok.Name)) (same-name r i j))
             (body
               (call fail r i "duplicate binder in product pattern")))))
 
@@ -137,22 +143,22 @@
 
     (body
       (let stop (end r i))
-      (var n u32 (u32 (== (kind r i) Tok.Head)))
-      (var empty bool (or (== n 0) (ignored r i)))
+      (var arity u32 (u32 (== (kind r i) Tok.Head)))
+      (var empty bool (or (== arity 0) (ignored r i)))
       (var child u64 (+ i 1))
       (while (< child stop)
         (decreases (- stop child))
         (body
-          (set! n (+ n 1))
+          (set! arity (+ arity 1))
           (when (or (!= (kind r child) Tok.Name) (not (ignored r child)))
             (body
               (set! empty false)))
           (set! child (end r child))))
 
-      (when (or (< n 2) (> n 1024))
+      (when (or (< arity 2) (> arity 1024))
         (body
           (call fail r i "a product pattern needs 2 to 1024 components")))
-      (Branch stop n 0 empty)))
+      (Branch stop arity 0 empty)))
 
   (fn project
     (params
@@ -170,15 +176,15 @@
       (when (> (+ r.depth depth 1) 256)
         (body
           (call fail r name "expanded projection exceeds depth 256")))
-      (let stop (+ r.used 3 (u64 mutable) (* depth 2)))
-      (call append r name Tok.Let stop 0)
+      (let projection-end (+ r.used 3 (u64 mutable) (* depth 2)))
+      (call append r name Tok.Let projection-end 0)
       (when mutable (body (call append r name Tok.Mut (+ r.used 2) 0)))
-      (var tag u32 0)
-      (when (ignored r name) (body (set! tag PatternDiscard)))
-      (call atom r name tag)
+      (var binder-mark u32 0)
+      (when (ignored r name) (body (set! binder-mark PatternDiscard)))
+      (call atom r name binder-mark)
       (for j 0 depth
         (body
-          (call append r name Tok.Field (- stop j) 0)))
+          (call append r name Tok.Field (- projection-end j) 0)))
 
       (call atom r root key)
       (for j 0 depth
@@ -212,16 +218,16 @@
                   (let parent (ref (at path (- depth 1))))
                   (set! parent.index (+ parent.index 1))))))
 
-          (let k (kind r i))
-          (let group (or (== k Tok.Group) (== k Tok.Head)))
+          (let tag (kind r i))
+          (let group (or (== tag Tok.Group) (== tag Tok.Head)))
           (when group
             (body
               (when (>= depth 256) (body (call fail r i "pattern exceeds depth 256")))
               (put path depth (branch r i))
               (set! depth (+ depth 1))))
-          (when (!= k Tok.Group)
+          (when (!= tag Tok.Group)
             (body
-              (let mutable (== k Tok.Mut))
+              (let mutable (== tag Tok.Mut))
               (let name (+ i (u64 mutable)))
               (call unique r pattern name)
               (let step (ref (at path (- depth 1))))
@@ -232,7 +238,7 @@
                 (body
                   (call project r name mutable root key (window path 0 depth))))
               (set! step.index (+ step.index 1))))
-          (set! i (+ i 1 (u64 (== k Tok.Mut))))))
+          (set! i (+ i 1 (u64 (== tag Tok.Mut))))))
 
       (return unit)))
 
@@ -259,25 +265,25 @@
 
     (body
       (let pattern (+ i 1))
-      (let rhs (end r pattern))
-      (var direct bool (== (kind r rhs) Tok.Name))
+      (let initializer (end r pattern))
+      (var direct bool (== (kind r initializer) Tok.Name))
       (when direct
         (body
-          (let value (at r.nodes rhs))
+          (let value (at r.nodes initializer))
           (for j value.start (+ value.start value.size)
             (body
-              (when (== (at r.source j) 46) (body (set! direct false)))))
+              (when (== (at r.source j) FieldSeparator) (body (set! direct false)))))
 
-          (for j pattern rhs
+          (for j pattern initializer
             (body
-              (when (same-name r rhs j) (body (set! direct false)))))))
+              (when (same-name r initializer j) (body (set! direct false)))))))
       (when direct
         (body
-          (call unpack r pattern rhs 0)
+          (call unpack r pattern initializer 0)
           (return (end r i))))
       (call open r i Tok.Let pattern)
       (call atom r pattern (| PatternBinder (u32 pattern)))
-      rhs))
+      initializer))
 
   (fn bind-payload (params (r (ref Rewrite)) (i u64)) u64
     (uses linux (write r))
@@ -296,12 +302,12 @@
           (call fail r variant "expected (case (Tag pattern) expression)")))
       (call open r i Tok.Case 0)
       (call atom r variant 0)
-      (let k (kind r payload))
-      (let product (or (== k Tok.Group) (== k Tok.Head)))
-      (let name (+ payload (u64 (== k Tok.Mut))))
+      (let tag (kind r payload))
+      (let product (or (== tag Tok.Group) (== tag Tok.Head)))
+      (let name (+ payload (u64 (== tag Tok.Mut))))
       (var mark u32 ImmutableBinding)
       (when (not product) (body (call unique r name name)))
-      (when (== k Tok.Mut)
+      (when (== tag Tok.Mut)
         (body
           (when (ignored r name)
             (body
@@ -320,46 +326,52 @@
     (bounds (stack 88) (steps 4294967296))
 
     (body
-      (var p u64 (+ i 1))
+      (var parameter u64 (+ i 1))
       (let stop (end r i))
-      (while (< p stop)
-        (decreases (- stop p))
+      (while (< parameter stop)
+        (decreases (- stop parameter))
         (body
-          (when (== (kind r p) Tok.Group) (body (return true)))
-          (set! p (end r p))))
+          (when (== (kind r parameter) Tok.Group) (body (return true)))
+          (set! parameter (end r parameter))))
 
       false))
 
-  (fn parameter-names (params (r (ref Rewrite)) (i u64) (p u64)) unit
+  (fn parameter-names (params (r (ref Rewrite)) (i u64) (parameter u64)) unit
     (uses linux (read r))
     (bounds (stack 632) (steps 35184372088832))
 
     (body
-      (var last u64 (+ p 1))
-      (when (== (kind r p) Tok.Group) (body (set! last (end r (+ p 1)))))
-      (var q u64 (+ i 1))
-      (while (< q p)
-        (decreases (- p q))
+      (var last u64 (+ parameter 1))
+      (when (== (kind r parameter) Tok.Group)
         (body
-          (var limit u64 (+ q 1))
-          (when (== (kind r q) Tok.Group) (body (set! limit (end r (+ q 1)))))
-          (for a p last
+          (set! last (end r (+ parameter 1)))))
+      (var previous u64 (+ i 1))
+      (while (< previous parameter)
+        (decreases (- parameter previous))
+        (body
+          (var limit u64 (+ previous 1))
+          (when (== (kind r previous) Tok.Group)
+            (body
+              (set! limit (end r (+ previous 1)))))
+          (for binder parameter last
             (body
               (when
                 (and
-                  (or (== (kind r a) Tok.Name) (== (kind r a) Tok.Head))
-                  (not (ignored r a)))
+                  (or (== (kind r binder) Tok.Name) (== (kind r binder) Tok.Head))
+                  (not (ignored r binder)))
                 (body
-                  (for b q limit
+                  (for earlier previous limit
                     (body
                       (when
                         (and
-                          (or (== (kind r b) Tok.Name) (== (kind r b) Tok.Head))
-                          (same-name r a b))
+                          (or
+                            (== (kind r earlier) Tok.Name)
+                            (== (kind r earlier) Tok.Head))
+                          (same-name r binder earlier))
                         (body
-                          (call fail r a "duplicate parameter binder")))))))))
+                          (call fail r binder "duplicate parameter binder")))))))))
 
-          (set! q (end r q))))
+          (set! previous (end r previous))))
 
       (return unit)))
 
@@ -377,20 +389,20 @@
           (call fail r i "parameter pattern exceeds binding workspace")))
       (set! parent.params-id i)
       (call open r i Tok.Params 0)
-      (var p u64 (+ i 1))
+      (var parameter u64 (+ i 1))
       (let stop (end r i))
-      (while (< p stop)
-        (decreases (- stop p))
+      (while (< parameter stop)
+        (decreases (- stop parameter))
         (body
-          (call parameter-names r i p)
-          (let next (end r p))
-          (var t u64 (+ p 1))
-          (var name u64 p)
+          (call parameter-names r i parameter)
+          (let next (end r parameter))
+          (var type-start u64 (+ parameter 1))
+          (var name u64 parameter)
           (var tag u32 0)
-          (when (== (kind r p) Tok.Group)
+          (when (== (kind r parameter) Tok.Group)
             (body
-              (set! t (end r (+ p 1)))
-              (set! name (+ p 1))
+              (set! type-start (end r (+ parameter 1)))
+              (set! name (+ parameter 1))
               (set! tag (| PatternBinder (u32 name)))
               (when (== (kind r name) Tok.Mut)
                 (body
@@ -400,13 +412,13 @@
                     (body
                       (call fail r name "cannot mutate a discarded binding")))
                   (set! tag MutableBinding)))))
-          (call append r name Tok.Head (+ r.used 1 (- next t)) tag)
-          (for j t next
+          (call append r name Tok.Head (+ r.used 1 (- next type-start)) tag)
+          (for j type-start next
             (body
-              (let n (at r.nodes j))
-              (call append r j n.kind (+ r.used (- (u64 n.end) j)) n.flat)))
+              (let node (at r.nodes j))
+              (call append r j node.kind (+ r.used (- (u64 node.end) j)) node.flat)))
 
-          (set! p next)))
+          (set! parameter next)))
 
       (return unit)))
 
@@ -415,16 +427,16 @@
     (bounds (stack 5128) (steps 281474976710656))
 
     (body
-      (var p u64 (+ i 1))
+      (var parameter u64 (+ i 1))
       (let stop (end r i))
-      (while (< p stop)
-        (decreases (- stop p))
+      (while (< parameter stop)
+        (decreases (- stop parameter))
         (body
-          (let pattern (+ p 1))
-          (when (and (== (kind r p) Tok.Group) (!= (kind r pattern) Tok.Mut))
+          (let pattern (+ parameter 1))
+          (when (and (== (kind r parameter) Tok.Group) (!= (kind r pattern) Tok.Mut))
             (body
               (call unpack r pattern pattern (| PatternUse (u32 pattern)))))
-          (set! p (end r p))))
+          (set! parameter (end r parameter))))
 
       (return unit)))
 
@@ -433,35 +445,35 @@
     (bounds (stack 136) (steps 8589934592))
 
     (body
-      (let k (kind r i))
-      (when (== k Tok.Let)
+      (let tag (kind r i))
+      (when (== tag Tok.Let)
         (body
           (let binder (kind r (+ i 1)))
           (return (or (== binder Tok.Head) (== binder Tok.Group)))))
-      (when (== k Tok.Case) (body (return (!= (kind r (+ i 1)) Tok.Name))))
-      (and (== k Tok.Params) (group-params r i))))
+      (when (== tag Tok.Case) (body (return (!= (kind r (+ i 1)) Tok.Name))))
+      (and (== tag Tok.Params) (group-params r i))))
 
   (fn rewrite (params (r (ref Rewrite)) (i u64)) u64
     (uses linux (write r))
     (bounds (stack 5248) (steps 562949953421312))
 
     (body
-      (let n (at r.nodes i))
+      (let node (at r.nodes i))
       (when (special r i)
         (body
-          (when (== n.kind Tok.Let) (body (return (bind-product r i))))
-          (when (== n.kind Tok.Case) (body (return (bind-payload r i))))
+          (when (== node.kind Tok.Let) (body (return (bind-product r i))))
+          (when (== node.kind Tok.Case) (body (return (bind-payload r i))))
           (call parameters r i)
-          (return n.end)))
-      (if (is-head n.kind)
+          (return node.end)))
+      (if (is-head node.kind)
         (body
-          (call open r i n.kind 0)
-          (when (== n.kind Tok.Body)
+          (call open r i node.kind 0)
+          (when (== node.kind Tok.Body)
             (body
-              (let p (field (at r.scopes (- r.depth 2)) params-id))
-              (when (!= p 0) (body (call bind-params r p))))))
+              (let parameters-id (field (at r.scopes (- r.depth 2)) params-id))
+              (when (!= parameters-id 0) (body (call bind-params r parameters-id))))))
         (body
-          (call append r i n.kind (+ r.used 1) n.flat)))
+          (call append r i node.kind (+ r.used 1) node.flat)))
       (+ i 1)))
 
   (fn lower-patterns
@@ -490,9 +502,11 @@
       (var needed bool false)
       (for j 0 count
         (body
-          (let k (field (at tree j) kind))
+          (let tag (field (at tree j) kind))
           (when
-            (and (or (== k Tok.Let) (== k Tok.Case) (== k Tok.Params)) (special r j))
+            (and
+              (or (== tag Tok.Let) (== tag Tok.Case) (== tag Tok.Params))
+              (special r j))
             (body
               (set! needed true)))))
 

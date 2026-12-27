@@ -239,35 +239,39 @@
 
       (return true)))
 
-  (fn copy-in (params (dst (mut-slice u8)) (pos u64) (src (slice u8))) u64
-    (uses (read src) (write dst))
+  (fn copy-in (params (destination (mut-slice u8)) (offset u64) (source (slice u8))) u64
+    (uses (read source) (write destination))
     (bounds (stack 56) (steps 536870912))
 
     (body
-      (for i 0 (len src)
-        (invariant (<= i (len src)))
+      (for i 0 (len source)
+        (invariant (<= i (len source)))
         (body
-          (put dst (+ pos i) (at src i))))
+          (put destination (+ offset i) (at source i))))
 
-      (return (+ pos (len src)))))
+      (return (+ offset (len source)))))
 
-  (fn trailer (params (buf (slice u8))) (slice u8)
-    (uses (read buf))
+  (const DigestBytes u64 32)
+
+  (fn trailer (params (contents (slice u8))) (slice u8)
+    (uses (read contents))
     (bounds (stack 56) (steps 32))
 
     (body
-      (return (window buf (- (len buf) 32) 32))))
+      (return (window contents (- (len contents) DigestBytes) DigestBytes))))
 
-  (fn sealed (params (buf (slice u8)) (magic (slice u8))) bool
-    (uses (read buf magic))
+  (fn sealed (params (contents (slice u8)) (magic (slice u8))) bool
+    (uses (read contents magic))
     (bounds (stack 1400) (steps 38654705664))
 
     (body
-      (when (< (len buf) (+ (len magic) 32)) (body (return false)))
-      (when (not (same-bytes (window buf 0 (len magic)) magic)) (body (return false)))
+      (when (< (len contents) (+ (len magic) DigestBytes)) (body (return false)))
+      (when (not (same-bytes (window contents 0 (len magic)) magic))
+        (body
+          (return false)))
       (var digest (array u8 32))
-      (call sha256 (window buf 0 (- (len buf) 32)) digest)
-      (return (same-bytes digest (trailer buf)))))
+      (call sha256 (window contents 0 (- (len contents) DigestBytes)) digest)
+      (return (same-bytes digest (trailer contents)))))
 
   (fn path-key (params (path (slice u8))) (slice u8)
     (uses (read path))
@@ -283,29 +287,43 @@
 
       (return (window path i (- (len path) i)))))
 
+  (const ReadNoFollowNonblock u64 133120)
+
+  (const CreateTruncateNoFollowNonblock u64 133697)
+
+  (const CurrentDirectory u64 4294967196)
+
+  (const OpenDirectory u64 65536)
+
+  (const CachePermissions u64 420)
+
+  (const MissingFile u64 0xfffffffffffffffe)
+
   (fn transfer
     (params
       (row (ref CacheEntry))
-      (dir (slice u8))
+      (directory (slice u8))
       (suffix (slice u8))
-      (buf (mut-slice u8))
+      (contents (mut-slice u8))
       (save bool)) u64
-    (uses linux (read row dir suffix) (write buf))
+    (uses linux (read row directory suffix) (write contents))
     (bounds (stack 4544) (steps 42949672960))
 
     (body
-      (let error (+ (len buf) 1))
+      (let error (+ (len contents) 1))
       (var path (array u8 4096))
-      (when (or (== (len dir) 0) (>= (len dir) (len path))) (body (return error)))
-      (let source (window row.src row.name-start row.name-size))
-      (var pos u64 (copy-in path 0 dir))
-      (when (!= (at path (- pos 1)) 47)
+      (when (or (== (len directory) 0) (>= (len directory) (len path)))
         (body
-          (put path pos 47)
-          (set! pos (+ pos 1))))
-      (let size (+ pos (+ (len source) (len suffix))))
+          (return error)))
+      (let source (window row.src row.name-start row.name-size))
+      (var prefix u64 (copy-in path 0 directory))
+      (when (!= (at path (- prefix 1)) 47)
+        (body
+          (put path prefix 47)
+          (set! prefix (+ prefix 1))))
+      (let size (+ prefix (+ (len source) (len suffix))))
       (when (>= size 4096) (body (return error)))
-      (call copy-in path (copy-in path pos source) suffix)
+      (call copy-in path (copy-in path prefix source) suffix)
       (put path size 0)
       (let name (window path 0 size))
       (let key (path-key name))
@@ -318,21 +336,21 @@
               (call write 2 "\n")
               (return error)))))
 
-      (var flags u64 133120)
-      (when save (body (set! flags 133697)))
-      (let fd (openat 4294967196 name flags 420))
+      (var flags u64 ReadNoFollowNonblock)
+      (when save (body (set! flags CreateTruncateNoFollowNonblock)))
+      (let fd (openat CurrentDirectory name flags CachePermissions))
       (when (< fd 0)
         (body
-          (when (and (not save) (== (u64 fd) 0xfffffffffffffffe)) (body (return 0)))
+          (when (and (not save) (== (u64 fd) MissingFile)) (body (return 0)))
           (call write 2 "Cannot open cache file: ")
           (call write 2 name)
           (call write 2 "\n")
           (return error)))
       (var used u64 0)
-      (while (< used (len buf))
-        (decreases (- (len buf) used))
+      (while (< used (len contents))
+        (decreases (- (len contents) used))
         (body
-          (let chunk (window buf used (- (len buf) used)))
+          (let chunk (window contents used (- (len contents) used)))
           (var n i64 0)
           (if save
             (body
@@ -349,26 +367,34 @@
       (when (or (!= (close fd) 0) (not save)) (body (return error)))
       (return used)))
 
+  (const ProofKeyOffset u64 8)
+
+  (const InterfaceDigestOffset u64 40)
+
+  (const ProofHeaderBytes u64 72)
+
+  (const ProofOverhead u64 104)
+
   (fn lookup
     (params
       (row (ref CacheEntry))
-      (dir (slice u8))
-      (tmp (mut-slice u8))
+      (directory (slice u8))
+      (scratch (mut-slice u8))
       (cap u64)
       (key (slice u8))) bool
-    (uses linux (read dir key) (write row tmp))
+    (uses linux (read directory key) (write row scratch))
     (bounds (stack 4848) (steps 206158430208))
 
     (body
-      (let n (transfer row dir ApiSuffix tmp false))
-      (when (> n (len tmp)) (body (return false)))
-      (var old (array u8 32))
+      (let interface-size (transfer row directory ApiSuffix scratch false))
+      (when (> interface-size (len scratch)) (body (return false)))
+      (var prior-digest (array u8 32))
       (var magic (slice u8) ProofMagic)
       (var alignment u64 2)
       (set! row.same-api false)
-      (when (!= n 0)
+      (when (!= interface-size 0)
         (body
-          (let prior (window tmp 0 n))
+          (let prior (window scratch 0 interface-size))
           (set! row.same-api (same-bytes row.iface prior))
           (when
             (not
@@ -387,102 +413,112 @@
                   (return false)))
               (set! magic "BPROOF01")
               (set! alignment 8)))
-          (call copy-in old 0 (trailer prior))))
-      (let m (transfer row dir ProofSuffix tmp false))
-      (when (or (> m (len tmp)) (!= (== n 0) (== m 0))) (body (return false)))
-      (set! row.index 72)
-      (set! row.hit false)
-      (when (!= m 0)
+          (call copy-in prior-digest 0 (trailer prior))))
+      (let proof-size (transfer row directory ProofSuffix scratch false))
+      (when
+        (or (> proof-size (len scratch)) (!= (== interface-size 0) (== proof-size 0)))
         (body
-          (when (or (< m 104) (!= (% m alignment) 0)) (body (return false)))
-          (let prior (window tmp 0 m))
-          (when (not (same-bytes old (window prior 40 32))) (body (return false)))
-          (when (not (sealed prior magic)) (body (return false)))
-          (when (and row.same-api (same-bytes key (window prior 8 32)))
+          (return false)))
+      (set! row.index ProofHeaderBytes)
+      (set! row.hit false)
+      (when (!= proof-size 0)
+        (body
+          (when (or (< proof-size ProofOverhead) (!= (% proof-size alignment) 0))
             (body
-              (when (> m cap) (body (return false)))
+              (return false)))
+          (let prior (window scratch 0 proof-size))
+          (when
+            (not
+              (same-bytes prior-digest
+                (window prior InterfaceDigestOffset DigestBytes)))
+            (body
+              (return false)))
+          (when (not (sealed prior magic)) (body (return false)))
+          (when
+            (and row.same-api
+              (same-bytes key (window prior ProofKeyOffset DigestBytes)))
+            (body
+              (when (> proof-size cap) (body (return false)))
               (set! row.records prior)
               (set! row.hit true)
               (return true)))))
-      (call copy-in tmp 0 ProofMagic)
-      (call copy-in tmp 8 key)
-      (call copy-in tmp 40 (trailer row.iface))
-      (set! row.records (window tmp 0 cap))
+      (call copy-in scratch 0 ProofMagic)
+      (call copy-in scratch ProofKeyOffset key)
+      (call copy-in scratch InterfaceDigestOffset (trailer row.iface))
+      (set! row.records (window scratch 0 cap))
       (return true)))
-
-  (const ReturnKind u32 50)
 
   (fn headers
     (params
-      (dst (mut-slice u8))
-      (pos u64)
+      (output (mut-slice u8))
+      (offset u64)
       (nodes (slice Node))
       (source (slice u8))
       (root u64)
       (full bool)) u64
-    (uses (read nodes source) (write dst))
+    (uses (read nodes source) (write output))
     (bounds (stack 1448) (steps 42949672960))
 
     (body
       (let end (field (at nodes root) end))
       (var i u64 root)
-      (var p u64 pos)
+      (var cursor u64 offset)
       (while (< i end)
         (decreases (- end i))
         (body
           (let node (ref (at nodes i)))
-          (let k node.kind)
+          (let tag node.kind)
           (if
             (and
-              (and (not full) (== k Tok.Body))
+              (and (not full) (== tag Tok.Body))
               (or
                 (>= (+ i 1) node.end)
                 (or
-                  (!= (field (at nodes (+ i 1)) kind) ReturnKind)
+                  (!= (field (at nodes (+ i 1)) kind) Tok.Return)
                   (!= (field (at nodes (+ i 1)) end) node.end))))
             (body
               (set! i node.end))
             (body
               (let n node.size)
-              (var key u32 k)
+              (var key u32 tag)
               (when
                 (and
                   (or
-                    (== k Tok.Struct)
-                    (and (== k Tok.Generic) (== node.flat Tok.Struct)))
+                    (== tag Tok.Struct)
+                    (and (== tag Tok.Generic) (== node.flat Tok.Struct)))
                   (== (field (at nodes (+ i 1)) flat) OpenRecordName))
                 (body
                   (set! key Tok.OpenRecord)))
               (var span u64 (- node.end (u32 i)))
-              (when (or (== k Tok.Fn) (== k Tok.Module)) (body (set! span 0)))
+              (when (or (== tag Tok.Fn) (== tag Tok.Module)) (body (set! span 0)))
               (if (and (<= n 255) (<= span 255))
                 (body
-                  (put dst p key)
-                  (put dst (+ p 1) n)
-                  (put dst (+ p 2) span)
-                  (set! p (+ p 3)))
+                  (put output cursor key)
+                  (put output (+ cursor 1) n)
+                  (put output (+ cursor 2) span)
+                  (set! cursor (+ cursor 3)))
                 (body
-                  (put dst p (| key 128))
-                  (let header (view-as u32 (window dst (+ p 1) 8)))
+                  (put output cursor (| key 128))
+                  (let header (view-as u32 (window output (+ cursor 1) 8)))
                   (put header 0 n)
                   (put header 1 span)
-                  (set! p (+ p 9))))
-              (set! p (copy-in dst p (window source node.start n)))
+                  (set! cursor (+ cursor 9))))
+              (set! cursor (copy-in output cursor (window source node.start n)))
               (set! i (+ i 1))))))
 
-      (call sha256 (window dst 0 p) (window dst p 32))
-      (return (+ p 32))))
+      (call sha256 (window output 0 cursor) (window output cursor DigestBytes))
+      (return (+ cursor DigestBytes))))
 
   (fn dependencies
     (params
-      (dst (mut-slice u8))
+      (output (mut-slice u8))
       (rows (slice CacheEntry))
       (nodes (slice Node))
       (symbols (slice u32))
       (root u64)
       (mode u8)
       (waiting (mut-slice u64))) u64
-    (uses (read rows nodes symbols) (write dst waiting))
+    (uses (read rows nodes symbols) (write output waiting))
     (bounds (stack 256) (steps 42949672960))
 
     (body
@@ -492,10 +528,10 @@
       (let count (- end start))
       (let total (len rows))
       (when (>= count total) (body (return 0)))
-      (let n (copy-in dst 0 InterfaceMagic))
-      (put dst n mode)
-      (put dst (+ n 1) count)
-      (var p u64 (+ n 2))
+      (let magic-length (copy-in output 0 InterfaceMagic))
+      (put output magic-length mode)
+      (put output (+ magic-length 1) count)
+      (var cursor u64 (+ magic-length 2))
       (var seen u64 0)
       (var blocked bool false)
       (for i start end
@@ -505,16 +541,17 @@
           (for j 0 total
             (invariant (<= j total))
             (body
-              (let dep (ref (at rows j)))
-              (when (== (at symbols i) (at symbols (+ dep.root 1)))
+              (let dependency (ref (at rows j)))
+              (when (== (at symbols i) (at symbols (+ dependency.root 1)))
                 (body
                   (let bit (<< (u64 1) j))
                   (when (!= (& seen bit) 0) (body (return (u64 blocked))))
                   (set! seen (| seen bit))
-                  (when (== (len dep.iface) 0) (body (set! blocked true)))
+                  (when (== (len dependency.iface) 0) (body (set! blocked true)))
                   (when (not blocked)
                     (body
-                      (set! p (copy-in dst p (trailer dep.iface)))))))))
+                      (set! cursor
+                        (copy-in output cursor (trailer dependency.iface)))))))))
 
           (when (== before seen) (body (return (u64 blocked))))))
 
@@ -522,7 +559,17 @@
         (body
           (put waiting 0 seen)
           (return 1)))
-      (return p)))
+      (return cursor)))
+
+  (const PolicyOptions u64 13)
+
+  (const PolicyMode u64 14)
+
+  (const PolicyCount u64 15)
+
+  (const PolicyRoots u64 16)
+
+  (const PolicyDigests u64 24)
 
   (fn cache-prepare
     (params
@@ -557,7 +604,7 @@
     (body
       (when (!= (len memory) 33554432) (body (return false)))
       (when (== (len dir) 0) (body (return false)))
-      (let fd (openat 4294967196 dir 65536 0))
+      (let fd (openat CurrentDirectory dir OpenDirectory 0))
       (when (or (< fd 0) (!= (close fd) 0))
         (body
           (call write 2 "Cannot open cache directory: ")
@@ -571,11 +618,13 @@
       (let specialized (!= (& options 12) 0))
       (let policy-key (or specialized (!= roots 0)))
       (let by-source (and policy-key (not templates)))
-      (let source-keys (window memory 0 (* 32 total)))
+      (let source-keys (window memory 0 (* DigestBytes total)))
       (for i 0 total
         (invariant (<= i total))
         (body
-          (call sha256 (field (at rows i) src) (window source-keys (* 32 i) 32))))
+          (call sha256
+            (field (at rows i) src)
+            (window source-keys (* DigestBytes i) DigestBytes))))
 
       (when policy-key
         (body
@@ -583,21 +632,22 @@
           (when by-source (body (set! mode (| mode 32))))
           (let key (window memory (len source-keys) 2104))
           (call copy-in key 0 "Blade-Pure-v1")
-          (put key 13 options)
-          (put key 14 mode)
-          (put key 15 total)
-          (put (view-as u64 (window key 16 8)) 0 roots)
+          (put key PolicyOptions options)
+          (put key PolicyMode mode)
+          (put key PolicyCount total)
+          (put (view-as u64 (window key PolicyRoots 8)) 0 roots)
           (for i 0 total
             (invariant (<= i total))
             (body
-              (let digest (window key (+ 24 (* 32 i)) 32))
+              (let digest (window key (+ PolicyDigests (* DigestBytes i)) DigestBytes))
               (if (or specialized (!= (& roots (<< (u64 1) i)) 0))
                 (body
-                  (call copy-in digest 0 (window source-keys (* 32 i) 32)))
+                  (call copy-in digest 0
+                    (window source-keys (* DigestBytes i) DigestBytes)))
                 (body
                   (call copy-in digest 0 policy)))))
 
-          (var size u64 (+ 24 (* 32 total)))
+          (var size u64 (+ PolicyDigests (* DigestBytes total)))
           (when specialized
             (body
               (if (!= (& options 8) 0)
@@ -605,15 +655,17 @@
                   (call copy-in key 0 "Blade-CE---v1"))
                 (body
                   (call copy-in key 0 "Blade-Fx---v1")))
-              (call sha256 (view-as u8 (window nodes 0 end)) (window key size 32))
-              (set! size (+ size 32))))
+              (call sha256
+                (view-as u8 (window nodes 0 end))
+                (window key size DigestBytes))
+              (set! size (+ size DigestBytes))))
           (call sha256 (window key 0 size) policy)))
       (when templates (body (set! mode (| mode 16))))
       (when (!= (len selection) 0)
         (body
-          (when (!= (len selection) 32) (body (return false)))
+          (when (!= (len selection) DigestBytes) (body (return false)))
           (set! mode (| mode 128))))
-      (var pos u64 (len source-keys))
+      (var cursor u64 (len source-keys))
       (var ready u64 0)
       (var waiting (array u64 64))
       (var done u64 0)
@@ -629,35 +681,40 @@
               (when (and (== (len row.iface) 0) (== (& done mask) mask))
                 (body
                   (let root row.root)
-                  (let dst (window memory pos (- (len memory) pos)))
+                  (let workspace (window memory cursor (- (len memory) cursor)))
                   (let p
-                    (dependencies dst rows nodes symbols root mode
+                    (dependencies workspace rows nodes symbols root mode
                       (window waiting i 1)))
                   (when (== p 0) (body (return false)))
                   (when (> p 1)
                     (body
-                      (var start u64 (copy-in dst p selection))
-                      (when policy-key (body (set! start (copy-in dst start policy))))
-                      (let key (window source-keys (* 32 i) 32))
+                      (var start u64 (copy-in workspace p selection))
+                      (when policy-key
+                        (body
+                          (set! start (copy-in workspace start policy))))
+                      (let key (window source-keys (* DigestBytes i) DigestBytes))
                       (var n u64 0)
                       (if by-source
                         (body
-                          (let size (copy-in dst start key))
-                          (call sha256 (window dst 0 size) (window dst size 32))
-                          (set! n (+ size 32)))
+                          (let size (copy-in workspace start key))
+                          (call sha256
+                            (window workspace 0 size)
+                            (window workspace size DigestBytes))
+                          (set! n (+ size DigestBytes)))
                         (body
-                          (set! n (headers dst start nodes source root templates))))
+                          (set! n
+                            (headers workspace start nodes source root templates))))
                       (let count (- (field (at nodes root) end) (u32 root)))
                       (let cap (+ 104 (* 40 (+ row.extra count))))
-                      (set! row.iface (window dst 0 n))
-                      (when (not (lookup row dir (window dst n 16777216) cap key))
+                      (set! row.iface (window workspace 0 n))
+                      (when (not (lookup row dir (window workspace n 16777216) cap key))
                         (body
                           (call write 2 "Invalid cache pair: ")
                           (call write 2 row.path)
                           (call write 2
                             "\n  = note: could not read a complete, valid .biface/.bproof pair\n  = help: check file paths and permissions or retry with a fresh cache directory\n")
                           (return false)))
-                      (set! pos (+ pos (+ n (len row.records))))
+                      (set! cursor (+ cursor (+ n (len row.records))))
                       (set! done (| done (<< (u64 1) i)))
                       (set! ready (+ ready 1))))))))
 
@@ -689,12 +746,12 @@
     (bounds (stack 152) (steps 1048576))
 
     (body
-      (let buf row.records)
-      (let p (+ row.index 2))
+      (let records row.records)
+      (let offset (+ row.index 2))
       (var size u64 n)
       (when wide (body (set! size (* 8 n))))
-      (when (> (+ p size) (- (len buf) 32)) (body (return 0)))
-      (let bytes (window buf p size))
+      (when (> (+ offset size) (- (len records) DigestBytes)) (body (return 0)))
+      (let bytes (window records offset size))
       (let words (view-as u64 bytes))
       (for j 0 n
         (invariant (<= j n))
@@ -713,7 +770,7 @@
                 (body
                   (put bytes j (at cert j))))))))
 
-      (set! row.index (+ p size))
+      (set! row.index (+ offset size))
       (return n)))
 
   (fn cache-search
@@ -754,11 +811,11 @@
       (when (== lo (len rows)) (body (return 0)))
       (let row (ref (at rows lo)))
       (when (!= row.root root) (body (return 0)))
-      (let p row.index)
-      (let buf row.records)
-      (let end (- (len buf) 32))
-      (when (> (+ p 2) end) (body (return 0)))
-      (let tag (view-as u16 (window buf p 2)))
+      (let offset row.index)
+      (let records row.records)
+      (let end (- (len records) DigestBytes))
+      (when (> (+ offset 2) end) (body (return 0)))
+      (let tag (view-as u16 (window records offset 2)))
       (var n u32 0)
       (var wide bool false)
       (if row.hit
@@ -790,7 +847,7 @@
         (invariant (<= i (len rows)))
         (body
           (let row (ref (at rows i)))
-          (when (and row.hit (!= (+ row.index 32) (len row.records)))
+          (when (and row.hit (!= (+ row.index DigestBytes) (len row.records)))
             (body
               (return false)))))
 
@@ -806,8 +863,8 @@
               (let api row.iface)
               (let records row.records)
               (let used row.index)
-              (call sha256 (window records 0 used) (window records used 32))
-              (let proof (window records 0 (+ used 32)))
+              (call sha256 (window records 0 used) (window records used DigestBytes))
+              (let proof (window records 0 (+ used DigestBytes)))
               (when
                 (and
                   (not row.same-api)
