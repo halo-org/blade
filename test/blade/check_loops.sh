@@ -34,6 +34,104 @@ mutant() {
     controls=$((controls + 1))
 }
 
+# A failed supplemental replay must leave the clause open, not reject
+# --status or count the opaque sibling. Compare both views for every case.
+proof_report() {
+    "$tool" audit --status "$d/case" >"$d/open"
+    rc=0
+    "$tool" audit --strict "$d/case" >"$d/strict" 2>"$d/err" || rc=$?
+    if [ "$rc" -ne "$1" ] || ! cmp "$d/open" "$d/strict" || ! grep -Fxq "  $2" "$d/open"; then
+        cat "$d/case" "$d/open" "$d/err" >&2
+        echo "$tool: expected $1 and $2" >&2
+        exit 1
+    fi
+    case $2 in
+        *'[unproved]'*) controls=$((controls+1)) ;;
+        *) checks=$((checks+1)) ;;
+    esac
+}
+order() {
+    cat >"$d/case" <<BLADE
+(module Order (export probe) (import)
+  (fn probe (params (n u64) (x u64) (p bool)) u64 (bounds (stack 512) (steps 100000))
+    (spec (ensures $2 (opaque result))) (body $3)))
+BLADE
+    proof_report 6 "ensures [$1] $2"
+    grep -Fxq '  ensures [unproved] (opaque result)' "$d/open"
+}
+clip() {
+    cat >"$d/case" <<BLADE
+(module Clip (export clip) (import)
+  (fn replace (params (s (mut-slice u8)) (t (mut-slice u8))) unit
+    (uses (write s) (read t)) (bounds (stack 128) (steps 64))
+    (body (set! s t) (return unit)))
+  (fn relay (params (s (mut-slice u8)) (t (mut-slice u8))) unit
+    (uses (write s) (read t)) (bounds (stack 256) (steps 128))
+    (body (call replace s t) (return unit)))
+  (fn clip (params (s (mut-slice u8)) (t (mut-slice u8)) (n $2)) u64
+    (uses (write s t)) (bounds (stack 512) (steps 1024))
+    (spec (ensures (<= result (len s))))
+    (body (var buf (mut-slice u8) s) $3
+      (when (> n (len buf)) (body (return 0))) $4
+      (for i 0 2 (body (when (== i 1) (body (return n))))) (return n))))
+BLADE
+    if [ "$1" = proved ]; then rc=0; else rc=6; fi
+    proof_report "$rc" "ensures [$1] (<= result (len s))"
+}
+loop_entry() {
+    cat >"$d/case" <<BLADE
+(module Entry (export) (import)
+  (fn check (params (x u64) (n u64) (m u64)) u64
+    (bounds (stack 128) (steps 10000))
+    (body $3 (for k $2 n (invariant (<= k n)) (body $4 (when (== k 2) (body (return 0))))) (return 1))))
+BLADE
+    proof_report 0 "invariant [$1] (<= k n)"
+}
+scan_limit() {
+    cat >"$d/case" <<BLADE
+(module Scan (export scan) (import)
+  (fn scan (params (s (slice u8)) (t (slice u8)) (p bool)) u64
+    (uses (read s t)) (bounds (stack 128) (steps 10000))
+    (spec (ensures (<= result (len s))))
+    (body (for i $2 64 (invariant (<= i (len s)))
+      (body (when $3 (body $4)))) (return $5))))
+BLADE
+    if [ "$1" = proved ]; then rc=0; else rc=6; fi
+    proof_report "$rc" "ensures [$1] (<= result (len s))"
+}
+record() {
+    cat >"$d/case" <<BLADE
+(module Counter (export State) (import)
+  (struct State (layout 8 8) (inv (<= self.used 8)) (used u64 0))
+  (fn init (params) State (bounds (stack 128) (steps 1024)) (body (return (State $2))))
+  (fn update (params (s (ref State))) unit (uses (write s))
+    (bounds (stack 128) (steps 1024)) (body $3 (return unit))))
+BLADE
+    if [ "$1" = proved ]; then rc=0; else rc=6; fi
+    proof_report "$rc" "inv [$1] (<= self.used 8)"
+}
+width() {
+    cat >"$d/case" <<BLADE
+(module Width (export probe) (import)
+  (struct Cell (n u64))
+  (fn probe (params (x u64)) Cell (bounds (stack 512) (steps 128))
+    (spec (ensures (<= result.n 3) (opaque result)))
+    (body (var empty Cell) $3 (when (== x 0) (body (return empty)))
+          (let n (+ $2 (u64 (> x 1)))) $4 (return (Cell n)))))
+BLADE
+    proof_report 6 "ensures [$1] (<= result.n 3)"
+}
+shape() {
+    cat >"$d/case" <<BLADE
+(module Shape (export valid) (import)
+  (fn valid (params (s (slice u8)) (t (slice u8))) bool
+    (uses (read s t)) (bounds (stack 128) (steps 1024))
+    (spec (ensures (== result (and (>= (len s) 1) (<= (len t) 8))) (opaque result)))
+    (body (when $2 (body (return false))) $3 (return true))))
+BLADE
+    proof_report 6 "ensures [$1] (== result (and (>= (len s) 1) (<= (len t) 8)))"
+}
+
 # Accept a bootstrap directory or the single-compiler path used by test.sh.
 if [ -d "$cc" ]; then
     set -- "$cc/blade1" "$cc/blade_rel"
@@ -44,6 +142,119 @@ fi
 "$cc" fmt "$fixture" >"$d/canonical"
 cmp "$fixture" "$d/canonical"
 for tool do
+    order proved '(== result n)' '(let v n) (return v)'
+    order unproved '(== result n)' '(let n x) (return n)'
+    order unproved '(== result n)' '(set! n x) (return n)'
+    order unproved '(== result n)' '(return (u64 (u32 n)))'
+    order proved '(< result 256)' '(return (u64 (u8 n)))'
+    order unproved '(< result 255)' '(return (u64 (u8 n)))'
+    upper='(<= result n)'
+    order proved "$upper" '(when (and (< x n) p) (body (return x))) (return n)'
+    order unproved "$upper" '(when (or (< x n) p) (body (return x))) (return n)'
+    order unproved "$upper" '(when (< x n) (body (return x))) (return x)'
+    order unproved "$upper" '(when (and p (> x n)) (body (return 0))) (return x)'
+    order unproved "$upper" '(assert (<= x n)) (return x)'
+    guard='(var v u64 x) (when (or p (> v n)) (body (return 0)))'
+    order proved "$upper" "$guard (return v)"
+    for change in '(let alias (ref v))' '(let v (u64 9))' '(set! v 1)'         '(when (not p) (body (set! v 1)))'; do
+        order unproved "$upper" "$guard $change (return v)"
+    done
+    order unproved "$upper" "$guard
+      (for j 0 2 (body (when (== j 1) (body (return v))) (set! v 1))) (return 0)"
+    clip proved u64 '' ''
+    clip unproved u32 '' ''
+    clip unproved u64 '(set! buf t)' ''
+    clip unproved u64 '(set! s t)' ''
+    clip unproved u64 '' '(call replace s t)'
+    clip unproved u64 '' '(call relay s t)'
+
+    order proved '(<= result 9)' '(return (select p (u64 8) (u64 9)))'
+    order unproved '(<= result 9)' '(return (select p (u64 10) (u64 9)))'
+    order unproved '(<= result 9)' '(return (select p (u64 8) (u64 10)))'
+
+    # A single bad supplied call keeps the precondition open. An index
+    # range inferred for one exit is neither a caller axiom nor cached.
+    for hi in 255 254; do
+        cat >"$d/case" <<BLADE
+(module Calls (export narrow) (import)
+  (fn narrow (params (k u64)) u64 (bounds (stack 64) (steps 64))
+    (spec (requires (<= k $hi)) (ensures (opaque result))) (body (return k)))
+  (fn relay (params (n u8)) u64 (bounds (stack 256) (steps 256))
+    (body (call narrow 0) (return (narrow (u64 n))))))
+BLADE
+        if [ "$hi" = 255 ]; then proof_report 6 'requires [proved] (<= k 255)'
+        else proof_report 6 'requires [unproved] (<= k 254)'; fi
+    done
+    cat >"$d/client" <<'BLADE'
+(module User (export main) (import Lookup)
+  (fn main (params) u64 (bounds (stack 1024) (steps 200000))
+    (spec (ensures (complete result))) (body (return (use 0))))
+  (fn use (params (k u64)) u64 (bounds (stack 768) (steps 150000))
+    (spec (ensures (<= result k) (opaque result))) (body (return (lookup k 4)))))
+BLADE
+    for bound in n other; do
+        cat >"$d/provider" <<BLADE
+(module Lookup (export lookup) (import)
+  (fn lookup (params (n u64) (other u64)) u64 (bounds (stack 512) (steps 100000))
+    (spec (ensures (<= result n)))
+    (body (for i 0 $bound (body (when (== i 1) (body (return i))))) (return n))))
+BLADE
+        "$tool" audit --status "$d/client" "$d/provider" >"$d/report"
+        grep -Fxq '  ensures [unproved] (<= result k)' "$d/report"
+        "$tool" build --cache "$d/client" "$d/provider" -o "$d/app" 2>"$d/cache-log"
+        rc=0
+        "$d/app" || rc=$?
+        if [ "$bound" = n ]; then
+            [ "$rc" -eq 0 ]
+            grep -Fxq '  ensures [proved] (<= result n)' "$d/report"
+            checks=$((checks+1))
+        else
+            [ "$rc" -eq 1 ]
+            grep -Fxq '  ensures [unproved] (<= result n)' "$d/report"
+            grep -Fxq "cache hit: $d/client" "$d/cache-log"
+            grep -Fxq "cache miss: $d/provider" "$d/cache-log"
+            controls=$((controls+1))
+        fi
+    done
+
+    # Even an empty range must establish the invariant on entry.
+    guard='(when (> x n) (body (return 0)))'
+    loop_entry proved x "$guard" ''
+    loop_entry proved 1 '(when (< n 1) (body (return 0)))' ''
+    loop_entry unproved 2 '(when (< n 1) (body (return 0)))' ''
+    loop_entry unproved x '' ''
+    loop_entry unproved x '(when (> x m) (body (return 0)))' ''
+    loop_entry unproved x '(when (< x n) (body (return 0)))' ''
+    loop_entry unproved x "$guard (let x m)" ''
+    loop_entry unproved x "$guard" '(set! k 99)'
+    loop_entry unproved x "$guard" '(let alias (ref n))'
+    stop='(or (== i (len s)) p)'
+    scan_limit proved 0 "$stop" '(return i)' 64
+    grep -Fxq '  invariant [proved] (<= i (len s))' "$d/open"
+    scan_limit unproved 1 "$stop" '(return i)' 64
+    scan_limit unproved 0 "$stop" '(return i)' 65
+    scan_limit unproved 0 "$stop" '(let skipped i)' 64
+    scan_limit unproved 0 '(and (== i (len s)) p)' '(return i)' 64
+    scan_limit unproved 0 '(== i (len t))' '(return i)' 64
+
+    record proved 8 '(set! s.used 3)'
+    record proved 8 '(set! (field s used) 3)'
+    record unproved 9 '(set! s.used 3)'
+    record unproved 8 '(set! s.used 9)'
+    record unproved 8 '(set! (field s used) 9)'
+    record unproved 8 '(let alias (ref s.used))'
+    record unproved 8 '(let another (State 9))'
+    width proved 2 '' ''
+    width unproved 3 '' ''
+    width unproved 2 '(set! empty.n 4)' ''
+    width unproved 2 '' '(let n x)'
+    guard='(or (< (len s) 1) (> (len t) 8))'
+    shape proved "$guard" ''
+    shape unproved "$guard" '(when (== (len s) 1) (body (return false)))'
+    shape unproved '(or (< (len s) 1) (> (len s) 8))' ''
+    shape unproved '(or (< (len s) 1) (>= (len t) 8))' ''
+    shape unproved '(and (< (len s) 1) (> (len t) 8))' ''
+
     "$tool" audit --strict "$fixture" >"$d/report"
     "$tool" audit --strict --std "$fixture" >"$d/typed"
     cmp "$d/report" "$d/typed"
