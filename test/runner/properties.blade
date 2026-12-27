@@ -1,5 +1,5 @@
 (module PropertyCases
-  (export properties stream-properties system-properties)
+  (export properties stream-properties system-properties transitions)
   (import Process NativeTest LibraryCases BootFiles RunnerTree)
 
   (struct Coverage
@@ -176,6 +176,45 @@
 
       (return unit)))
 
+  (struct FaultSummary
+    (variants u64)
+    (deletions u64))
+
+  (fn check-faults
+    (params
+      (s (ref Launch))
+      (compiler (slice u8))
+      (model (slice u8))
+      (suite (slice u8))
+      (controls (slice u8))
+      (expected u64)) FaultSummary
+    (uses linux (write s) (read compiler model suite controls))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let (mut faults) (type u64 0))
+      (let (mut deletions) (type u64 0))
+      (let (mut rows) (Cursor controls))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut row) (Cursor (split (ref rows) 10)))
+          (let module-file (filename (split (ref row) 124)))
+          (let name (split (ref row) 124))
+          (let before (split (ref row) 124))
+          (let after (split (ref row) 124))
+          (save
+            (path s "@/fault.blade")
+            (edit-source (source module-file) name before after))
+          (build-image s (args compiler (args "@/fault.blade" model)) "@/mutant")
+          (verify-both s "@/mutant" 0)
+          (let probes (verify-witness s suite row.data))
+          (set! deletions (+ deletions probes))
+          (set! faults (+ faults 1))))
+
+      (need (== faults expected) suite)
+      (FaultSummary faults deletions)))
+
   (fn wire-properties (params (s (ref Launch)) (c (ref Coverage))) unit
     (uses linux (write s c))
     (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
@@ -196,26 +235,9 @@
           (quiet s "@/clean --hex 000000000000000000" 2)
           (set! c.checks (+ c.checks 4))
           (set! c.replays (+ c.replays 1))
-          (let previous c.rejected)
-          (let (mut rows) (Cursor controls))
-          (while (> (len rows.data) 0)
-            (decreases (len rows.data))
-            (body
-              (let (mut row) (Cursor (split (ref rows) 10)))
-              (let module-file (filename (split (ref row) 124)))
-              (let name (split (ref row) 124))
-              (let before (split (ref row) 124))
-              (let after (split (ref row) 124))
-              (save
-                (path s "@/fault.blade")
-                (edit-source (source module-file) name before after))
-              (build-image s (args compiler (args "@/fault.blade" model)) "@/mutant")
-              (verify-both s "@/mutant" 0)
-              (let deletions (verify-witness s "wire" row.data))
-              (set! c.replays (+ c.replays 2 deletions))
-              (set! c.rejected (+ c.rejected 1))))
-
-          (need (== (- c.rejected previous) 16) "wire property mutant count")))
+          (let summary (check-faults s compiler model "wire" controls 16))
+          (set! c.replays (+ c.replays (* 2 summary.variants) summary.deletions))
+          (set! c.rejected (+ c.rejected summary.variants))))
 
       unit))
 
@@ -267,4 +289,48 @@
           (set! c.checks (+ c.checks 1))))
 
       (wire-properties s c)
-      (return (report c)))))
+      (return (report c))))
+
+  (fn run-model
+    (params (s (ref Launch)) (compiler (slice u8)) (file (slice u8)) (want u64)) u64
+    (uses linux (write s) (read compiler file))
+    (bounds (stack 196608) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (build-image s (args compiler file) "@/clean")
+      (verify-both s "@/clean" 0)
+      (execute s "@/clean" 0)
+      (let count (decimal s.output))
+      (require s (and (== count want) (same s.output (number count))) file)
+      count))
+
+  (fn transitions (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let model "test/property/transitions.blade")
+      (let cases (load "test/runner/fixtures/transitions.cases"))
+      (let (mut messages) (type u64 0))
+      (let (mut traces) (type u64 0))
+      (let (mut faults) (type u64 0))
+      (let (mut deletions) (type u64 0))
+      (for mode 0 2
+        (body
+          (let compiler
+            (args (compile-mode (select (== mode 0) "dev" "build")) "--nonfunc --std"))
+          (set! messages
+            (+ messages (run-model s compiler "test/property/fragments.blade" 257)))
+          (set! traces (+ traces (run-model s compiler model 1024)))
+          (quiet s "@/clean --hex -" 0)
+          (quiet s "@/clean --hex f" 2)
+          (quiet s "@/clean --hex zz" 2)
+          (quiet s "@/clean --hex 0123456789abcdef0123456789" 2)
+          (let summary (check-faults s compiler model "transitions" cases 20))
+          (set! deletions (+ deletions summary.deletions))
+          (set! faults (+ faults summary.variants))))
+
+      (count-field "fragment_messages=" messages)
+      (count-field "action_traces=" traces)
+      (count-field "transition_faults=" faults)
+      (count-field "deletion_checks=" deletions))))
