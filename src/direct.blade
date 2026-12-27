@@ -1241,7 +1241,9 @@
       (while (< p ret)
         (decreases (- ret p))
         (body
-          (put rank (at sym p) 0x10000000)
+          (when (and (== c.tags 0) (or (not c.effects) (!= (kind c (+ p 1)) Tok.Ref)))
+            (body
+              (put rank (at sym p) 0x10000000)))
           (set! p (next c p))))
 
       (var limit u64 9)
@@ -1303,6 +1305,7 @@
         (invariant (<= pick limit))
         (body
           (let j (% (+ pick (* (u64 (not leaf)) 4)) limit))
+          (when (and (!= c.tags 0) (< j 4) (not leaf)) (body (return unit)))
           (var best u64 0)
           (var max-score u64 0x10000000)
           (set! i (+ d 3))
@@ -3895,7 +3898,7 @@
                   (call patch o fix dest.jumps 4)
                   (set! dest.jumps fix))
                 (body
-                  (call finish-frame c)))
+                  (call finish-frame c c.saves)))
               (call bind o skip)))))
 
       (call trap-edge c 0x850f)
@@ -4000,21 +4003,20 @@
       (when (>= link (len c.calls)) (body (call die c id 33)))
       (put c.calls link (Fixup (checked-call c d) d))
       (set! c.links (+ link 1))
+      (when (and c.tuned (!= bytes 0))
+        (body
+          (if (< bytes 32)
+            (body
+              (call le o 0x595959 (>> bytes 3)))
+            (body
+              (if (< bytes 128)
+                (body
+                  (call le o 0xc48348 3)
+                  (call byte o bytes))
+                (body
+                  (call le o 0xc48148 3)
+                  (call le o bytes 4)))))))
       (when (!= c.tags 0) (body (call fx-dispatch c d)))
-      (when (not c.tuned) (body (return t)))
-      (when (and (< bytes 32) c.release)
-        (body
-          (call le o 0x595959 (>> bytes 3))
-          (return t)))
-      (when (!= bytes 0)
-        (body
-          (if (< bytes 128)
-            (body
-              (call le o 0xc48348 3)
-              (call byte o bytes))
-            (body
-              (call le o 0xc48148 3)
-              (call le o bytes 4)))))
       (return t)))
 
   (fn syscall (params (o (ref Buffer)) (nr u64)) unit
@@ -6035,12 +6037,13 @@
       (call bind o empty)
       (return true)))
 
-  (fn finish-frame (params (c (ref Driver))) unit
+  (fn finish-frame (params (c (ref Driver)) (saves u64)) unit
     (uses (write c))
-    (bounds (stack 112) (steps 2048))
+    (bounds (stack 144) (steps 16384))
 
     (body
       (let o c.out)
+      (when (!= saves 0) (body (call preserve o saves true)))
       (if (== c.cleanup 0)
         (body
           (call le o 0xc3c9 2))
@@ -6170,7 +6173,7 @@
               (call fx-error c a id "escape type differs from handle result")))
           (call convert c answer actual a false)
           (call le o (| 0xba (<< (u64 tag) 8)) 5)
-          (call finish-frame c)
+          (call finish-frame c c.saves)
           (return unit)))
       (when (== k 50)
         (body
@@ -6181,11 +6184,10 @@
               (call le o 0x5f1075ff 4)
               (call copy-object o (type-width c t) true)
               (call le o 0x10458b48 4)))
-          (when (!= c.saves 0) (body (call preserve o c.saves true)))
           (when (and (!= c.tags 0) (!= (at c.flow c.current) 0))
             (body
               (call le o 0xd231 2)))
-          (call finish-frame c)
+          (call finish-frame c c.saves)
           (return unit)))
       (when (or (or (== k Tok.When) (== k Tok.If)) (== k Tok.While))
         (body
@@ -6666,8 +6668,7 @@
           (when inner
             (body
               (let enter (checked-call c d))
-              (call preserve o keep true)
-              (call finish-frame c)
+              (call finish-frame c keep)
               (call bind o enter)
               (put c.pc (+ d 2) o.used)
               (call le o 0xec8148e5894855 7)
@@ -6689,10 +6690,9 @@
       (call prove-arithmetic c d 4 1048576 peak)
       (when (not (ends-in-return c body-id))
         (body
-          (when (!= c.saves 0) (body (call preserve o c.saves true)))
           (when (and (!= c.tags 0) (!= (at c.flow d) 0)) (body (call le o 0xd231 2)))
           (call le o 0xc031 2)
-          (call finish-frame c)))
+          (call finish-frame c c.saves)))
       (call patch o hole c.frame 4)
       (when
         (and (and c.tuned (!= (at c.pc (+ d 2)) 0)) (and (== c.frame 0) (not o.error)))
@@ -6874,21 +6874,9 @@
 
   (fn select-profile (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1328) (steps 18014398509481984))
+    (bounds (stack 1312) (steps 18014398509481984))
 
     (body
-      (when (!= c.tags 0)
-        (body
-          (set! c.release-gate "effectful-escape")
-          (return unit)))
-      (when c.effects
-        (body
-          (for i 1 c.count
-            (body
-              (when (== (kind c i) Tok.State)
-                (body
-                  (set! c.release-gate "effectful-state")
-                  (return unit)))))))
       (for j 0 c.globals
         (invariant (<= j c.globals))
         (body
@@ -6919,7 +6907,10 @@
         (body
           (let k (kind c i))
           (when (and (>= i skip) (== k Tok.Generic)) (body (set! skip (next c i))))
-          (when (or c.extensions (and (>= i skip) (or (== k Tok.For) (== k Tok.While))))
+          (when
+            (or c.extensions
+              (!= c.tags 0)
+              (and (>= i skip) (or (== k Tok.For) (== k Tok.While))))
             (body
               (set! c.tuned true)
               (return unit)))))
@@ -7190,9 +7181,9 @@
 
   (fn emit-wide (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 245864) (steps 720575940379279360))
+    (bounds (stack 245880) (steps 720575940379279360))
     (spec
-      (requires c.tuned (== c.tags 0) (== (len c.relocs) 1048576))
+      (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
 
     (body
@@ -7201,6 +7192,10 @@
       (set! c.links 0)
       (set! c.fresh 0)
       (set! c.prefix 0)
+      (for i 0 c.tags
+        (body
+          (set! (field (at c.catches i) jumps) 0)))
+
       (set! (field c.out used) 0)
       (let tags (view-as u64 (window c.relocs 0 524288)))
       (for i 0 (len tags)
