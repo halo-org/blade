@@ -45,6 +45,9 @@ fi
 cmp "$fixture" "$d/canonical"
 for tool do
     "$tool" audit --strict "$fixture" >"$d/report"
+    "$tool" audit --strict --std "$fixture" >"$d/typed"
+    cmp "$d/report" "$d/typed"
+    checks=$((checks + 1))
     for row in 'invariant [proved] (<= i (len a))' 'invariant [proved] (<= j (len v))' \
         'requires [proved] (<= (len a) 32)' 'requires [proved] (>= (len v) 3)' \
         'requires [proved] (<= (len v) 12)' 'requires [unproved] (and (<= (len s) 32) (visible t))'; do
