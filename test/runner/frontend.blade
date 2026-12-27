@@ -1,6 +1,6 @@
 (module FrontendChecks
   (export frontend)
-  (import Process NativeTest BootFiles RunnerTree SyntaxCases)
+  (import Process NativeTest BootFiles RunnerTree SyntaxCases OpaqueCases)
 
   (const bounds-text (slice u8) "(bounds (stack 128) (heap 0) (steps 4096))")
 
@@ -16,9 +16,32 @@
           (path s (join "@/" file))
           (replacement raw header (join header (join names " ")))))))
 
+  (fn arena-boundary (params (s (ref Launch)) (client (slice u8))) u64
+    (uses linux (write s) (read client))
+    (bounds (stack 196608) (heap 134217728) (steps 9223372036854775808))
+
+    (body
+      (let lib "src/arena.blade")
+      (let plain "@/open.blade")
+      (let arena
+        (replacement (load lib) "(struct Arena\n" "(struct Arena (open-record)\n"))
+      (call save
+        (path s plain)
+        (replacement arena "(struct Pool\n" "(struct Pool (open-record)\n"))
+      (let arenas
+        (private-record s lib plain "Arena" "Arena"
+          "(var obj Arena (arena-empty)) (var bytes (array u8 8))" "used"
+          "(Arena bytes 0)" ""))
+      (let pools
+        (private-record s lib plain "Arena" "Pool" "(var obj Pool (pool-empty))" "count"
+          "(Pool 0 8 2 0)" ""))
+      (call need (== (+ arenas pools) 10) "allocator encapsulation coverage")
+      (call compare-images s "build/blade_rel build" lib plain client)
+      (return (+ (+ arenas pools) 1))))
+
   (fn tables (params (s (ref Launch))) unit
     (uses linux (write s))
-    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+    (bounds (stack 262144) (heap 167772160) (steps 18446744073709551615))
 
     (body
       (call expose s "lex.blade" "Heads keyword")
@@ -28,8 +51,12 @@
         0)
       (call execute s "@/table grammar/blade.ebnf src/parse.blade --actions" 0)
       (let chart (join s.output ""))
+      (let client
+        "@/lex.blade @/parse.blade src/fmt.blade test/blade/support.blade test/blade/frontend_controls.blade")
+      (let extra (arena-boundary s client))
       (call execute s
-        "build/blade_rel --mode=release src/arena.blade @/lex.blade @/parse.blade src/fmt.blade test/blade/support.blade test/blade/frontend_controls.blade -o @/front"
+        (args
+          (args "build/blade_rel --mode=release src/arena.blade" client) "-o @/front")
         0)
       (call feed s "@/front tables" chart 0)
       (var rows Cursor (Cursor s.output))
@@ -37,7 +64,7 @@
       (let n (decimal value))
       (call need (and (> n 0) (same (number n) value)) "table check count")
       (call end-fields rows.data)
-      (return (count-field "table_and_arena_checks=" n))))
+      (return (count-field "table_and_arena_checks=" (+ n extra)))))
 
   (fn attributes (params (s (ref Launch))) unit
     (uses linux (write s))
