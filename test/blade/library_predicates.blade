@@ -1,7 +1,10 @@
 (module Predicates
-  (export ring_valid sorted occupied_prefix first-change sort_windows sort_window
-    partition all_lt all_ge snapshot swapped schedule round-matches)
+  (export ring_valid occupied_prefix first-change snapshot schedule round-matches)
   (import)
+
+  (struct Range
+    (lo u64)
+    (hi u64))
 
   (fn ring_valid (params (r (slice u64))) bool
     (uses (read r))
@@ -9,17 +12,6 @@
 
     (body
       (return (and (== (len r) 66) (and (< (at r 0) 64) (<= (at r 1) 64))))))
-
-  (fn sorted (params (a (slice u32))) bool
-    (uses (read a))
-    (bounds (stack 128) (steps 1048576))
-
-    (body
-      (for i 1 (len a)
-        (body
-          (when (> (at a (- i 1)) (at a i)) (body (return false)))))
-
-      (return true)))
 
   (fn occupied_prefix (params (mask u64) (page u64)) bool
     (bounds (stack 128) (steps 4096))
@@ -42,7 +34,7 @@
 
       (return (len x))))
 
-  (fn all_lt (params (a (slice u32)) (lo u64) (hi u64) (key u32)) bool
+  (fn all_lt (generic T) (params (a (slice T)) (lo u64) (hi u64) (key T)) bool
     (uses (read a))
     (bounds (stack 128) (steps 1048576))
 
@@ -53,7 +45,7 @@
 
       (return true)))
 
-  (fn all_ge (params (a (slice u32)) (lo u64) (hi u64) (key u32)) bool
+  (fn all_ge (generic T) (params (a (slice T)) (lo u64) (hi u64) (key T)) bool
     (uses (read a))
     (bounds (stack 128) (steps 1048576))
 
@@ -64,19 +56,21 @@
 
       (return true)))
 
-  (fn partition
+  (fn partition (generic T)
     (params
-      (a (slice u32))
-      (lo u64)
+      (expected (mut-slice T))
+      (a (slice T))
+      (span Range)
       (left u64)
       (scan u64)
       (right u64)
-      (hi u64)
-      (pivot u32)) bool
-    (uses (read a))
+      (pivot T)) bool
+    (uses (read a span) (write expected))
     (bounds (stack 512) (steps 4194304))
 
     (body
+      (let lo span.lo)
+      (let hi span.hi)
       (assert
         (and
           (<= lo left)
@@ -84,17 +78,26 @@
             (<= left scan)
             (and (<= scan right) (and (<= right hi) (<= hi (len a)))))))
       (var found bool false)
-      (for i lo hi
+      (for i 0 (len a)
         (body
           (let x (at a i))
-          (when (== x pivot) (body (set! found true)))
-          (when (< i left) (body (assert (< x pivot))))
-          (when (and (<= left i) (< i scan)) (body (assert (== x pivot))))
-          (when (>= i right) (body (assert (> x pivot))))))
+          (assert (== x (at expected i)))
+          (when (and (<= lo i) (< i hi))
+            (body
+              (when (== x pivot) (body (set! found true)))
+              (when (< i left) (body (assert (< x pivot))))
+              (when (and (<= left i) (< i scan)) (body (assert (== x pivot))))
+              (when (>= i right) (body (assert (> x pivot))))))))
 
+      (when (< scan right)
+        (body
+          (let x (at expected scan))
+          (let j (select (< x pivot) left (select (> x pivot) (- right 1) scan)))
+          (put expected scan (at expected j))
+          (put expected j x)))
       (return found)))
 
-  (fn snapshot (params (a (slice u32)) (saved (mut-slice u32))) unit
+  (fn copy-keys (generic T) (params (a (slice T)) (saved (mut-slice T))) unit
     (uses (read a) (write saved))
     (bounds (stack 128) (steps 1048576))
 
@@ -105,29 +108,12 @@
 
       (return unit)))
 
-  (fn swapped (params (saved (slice u32)) (a (slice u32)) (i u64) (j u64)) bool
-    (uses (read a saved))
-    (bounds (stack 128) (steps 1048576))
-
-    (body
-      (for k 0 (len a)
-        (body
-          (let index (select (== i k) j (select (== j k) i k)))
-          (assert (== (at a k) (at saved index)))))
-
-      (return true)))
-
   (meta window
     "Outside the sort range, compare element by element. Inside it match equal values one-to-one, then check both sorted ends and their order relative to the unsorted interior.")
 
-  (fn sort_window
-    (params
-      (saved (slice u32))
-      (a (slice u32))
-      (start u64)
-      (lo u64)
-      (hi u64)
-      (finish u64)) bool
+  (fn sort_window (generic T)
+    (params (saved (slice T)) (a (slice T)) (start u64) (lo u64) (hi u64) (finish u64))
+    bool
     (uses (read saved a))
     (bounds (stack 4096) (steps 1073741824))
 
@@ -136,7 +122,11 @@
         (and (<= start lo) (and (<= lo hi) (and (<= hi finish) (<= finish (len a))))))
       (assert (sorted (window a start (- lo start))))
       (assert (sorted (window a hi (- finish hi))))
-      (var seen (array u8 1024))
+      (var unmatched (array u16 1024))
+      (for i start finish
+        (body
+          (put unmatched i i)))
+
       (for i 0 (len a)
         (body
           (let val (at a i))
@@ -148,30 +138,28 @@
                 (body
                   (assert (>= val (at a (- lo 1))))))
               (when (and (< hi finish) (< i hi)) (body (assert (<= val (at a hi)))))
-              (var p u64 start)
-              (while (and (< p finish) (or (!= (at saved p) val) (!= (at seen p) 0)))
+              (var p u64 i)
+              (while (and (< p finish) (!= (at saved (at unmatched p)) val))
                 (body
                   (set! p (+ p 1))))
 
               (assert (< p finish))
-              (put seen p 1)))))
+              (put unmatched p (at unmatched i))))))
 
       (return true)))
 
   (meta windows
     "Check the permutation across the entire worklist. Only disjoint pending ranges and the current window may be internally unsorted. Mark uncovered cells 0, range starts 1 and interiors 2. At each boundary the maximum so far is a lower bound on the next range.")
 
-  (fn sort_windows
+  (fn sort_windows (generic T)
     (params
-      (saved (slice u32))
-      (a (slice u32))
-      (lo u64)
-      (hi u64)
-      (starts (slice u64))
-      (ends (slice u64))
+      (saved (slice T))
+      (a (slice T))
+      (current Range)
+      (pending (slice Range))
       (top u64)
       (step u64)) bool
-    (uses (read saved a starts ends))
+    (uses (read saved a current pending))
     (bounds (stack 2352) (steps 2147483648))
 
     (body
@@ -181,12 +169,13 @@
       (var count u64 step)
       (for j 0 (+ top 1)
         (body
-          (var first u64 lo)
-          (var end u64 hi)
+          (var first u64 current.lo)
+          (var end u64 current.hi)
           (when (< j top)
             (body
-              (set! first (at starts j))
-              (set! end (at ends j))
+              (let next (at pending j))
+              (set! first next.lo)
+              (set! end next.hi)
               (assert (> (- end first) 1))))
           (assert (and (<= first end) (<= end n)))
           (assert (<= (- end first) (>> n j)))
@@ -197,8 +186,8 @@
               (put marks i (select (== i first) 1 2))))))
 
       (assert (<= count n))
-      (var lower u32 0)
-      (var high u32 0)
+      (var lower T 0)
+      (var high T 0)
       (for i 0 n
         (body
           (when (!= (at marks i) 2) (body (set! lower high)))
@@ -207,6 +196,8 @@
           (when (> value high) (body (set! high value)))))
 
       (return true)))
+
+  (instance snapshot copy-keys u32)
 
   (meta rounds
     "Capture the independent scalar compression schedule followed by the eight registers at entry to each round and after the final update.")
