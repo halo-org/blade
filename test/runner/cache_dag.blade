@@ -318,6 +318,221 @@
       (store s "@/M0" "(module M0 (export) (import M1) (type T0 u64))\n")
       (return (reject s (compiler run true) 8 "Cyclic module imports"))))
 
+  (const session-files
+    (slice u8)
+    "@/live/App @/live/Join @/live/Left @/live/Right @/live/Relay @/live/Side @/live/Leaf")
+
+  (struct Resident
+    (command (slice u8))
+    (cold (slice u8))
+    (leaf (slice u8))
+    (address-space u64)
+    (heap-size u64)
+    (warm-rss u64)
+    (matches u64)
+    (handoffs u64)
+    (failures u64))
+
+  (fn kib (params (data (slice u8)) (label (slice u8))) u64
+    (uses linux (read data label))
+    (bounds (stack 16384) (steps 1125899906842624))
+
+    (body
+      (let pos (+ (find data label) (len label)))
+      (need (< pos (len data)) label)
+      (let (mut start) (type u64 pos))
+      (while (and (< start (len data)) (<= (at data start) 32))
+        (decreases (- (len data) start))
+        (body
+          (set! start (+ start 1))))
+
+      (let (mut row) (type Cursor (Cursor (rest data start))))
+      (let value (decimal (next-item (ref row))))
+      (need (same (split (ref row) 10) "kB") label)
+      (return value)))
+
+  (fn memory-sample (params (run (ref Resident)) (peer Peer) (slot u64)) unit
+    (uses linux (write run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let file (join "/proc/" (join (digits-of (u64 peer.pid)) "/status")))
+      (let (mut name) (type (array u8 128)))
+      (set! (at name (append name 0 file)) 0)
+      (let fd (openat 4294967196 name 0 0))
+      (need (>= fd 0) file)
+      (let (mut buffer) (type (array u8 8192)))
+      (let n (read fd buffer))
+      (need (and (== (close fd) 0) (> n 0) (< (u64 n) (len buffer))) file)
+      (let data (window buffer 0 (u64 n)))
+      (let size (kib data "VmSize:"))
+      (let heap-size (kib data "VmData:"))
+      (let rss (kib data "VmRSS:"))
+      (when (== slot 0)
+        (body
+          (set! run.address-space size)
+          (set! run.heap-size heap-size)))
+      (need
+        (and
+          (== size run.address-space)
+          (== heap-size run.heap-size)
+          (> heap-size 0)
+          (< size 73728)) "resident mappings grew")
+      (need (and (> rss 0) (< rss 32768)) "resident working set")
+      (when (== slot 4) (body (set! run.warm-rss rss)))
+      (when (> slot 4)
+        (body
+          (need (<= rss (+ run.warm-rss 2048)) "resident growth after comptime")))
+      (return unit)))
+
+  (fn no-sidecars (params (s (ref Launch))) unit
+    (uses linux (read s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let data (directory-data (path s "@/live")))
+      (let (mut pos) (type u64 0))
+      (let (mut count) (type u64 0))
+      (while (< pos (len data))
+        (decreases (- (len data) pos))
+        (body
+          (let row (rest data pos))
+          (let width (+ (u64 (at row 16)) (<< (u64 (at row 17)) 8)))
+          (need (and (> width 19) (<= width (len row))) "live directory")
+          (let (mut name) (type Cursor (Cursor (window row 19 (- width 19)))))
+          (let entry (split (ref name) 0))
+          (need
+            (has " . .. App Join Left Right Relay Side Leaf "
+              (join " " (join entry " "))) entry)
+          (set! pos (+ pos width))
+          (set! count (+ count 1))))
+
+      (return (need (== count 9) "unexpected session artifacts"))))
+
+  (fn revision (params (s (ref Launch)) (run (ref Resident)) (n u64) (slot u64)) u64
+    (uses linux (write s) (read run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let pick (- n (u64 (== slot 1))))
+      (let value (- n (u64 (== slot 4))))
+      (let folded (or (== slot 3) (== slot 4)))
+      (let literal (digits-of pick))
+      (let constant
+        (select folded (join "(comptime (+ 0 " (join literal "))")) literal))
+      (let steps (select (< slot 2) "128" "256"))
+      (let fields (join constant (join "|" (join steps (join "|" (digits-of value))))))
+      (store s "@/live/Leaf" (formatted run.leaf fields))
+      (return (+ (/ 60 pick) pick (/ 30 value) 3))))
+
+  (fn published
+    (params (s (ref Launch)) (run (ref Resident)) (peer Peer) (expected u64) (slot u64))
+    unit
+    (uses linux (write s run))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (exchange s peer "(build)\n" "(ok rebuilt)\n")
+      (memory-sample run peer slot)
+      (no-sidecars s)
+      (build-image s run.cold "@/cold")
+      (same-file s "@/cold" "@/current")
+      (verify-both s "@/current" 0)
+      (execute s "@/current" expected)
+      (set! run.matches (+ run.matches 1))
+      (return unit)))
+
+  (fn broken (params (s (ref Launch)) (run (ref Resident)) (peer Peer) (row (slice u8)))
+    unit
+    (uses linux (write s run) (read row))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let (mut fields) (type Cursor (Cursor row)))
+      (let code (decimal (split (ref fields) 124)))
+      (let why (split (ref fields) 124))
+      (let (mut bad) (type (slice u8) (fetch s "@/live/Leaf")))
+      (while (> (len fields.data) 0)
+        (decreases (len fields.data))
+        (body
+          (let before (split (ref fields) 124))
+          (let after (split (ref fields) 124))
+          (set! bad (changed bad before after))))
+
+      (store s "@/live/Leaf" bad)
+      (exchange s peer "(build)\n" "")
+      (close-peer s peer code)
+      (let reason (snapshot s.errors))
+      (no-sidecars s)
+      (same-file s "@/cold" "@/current")
+      (execute s (args run.cold "-o @/denied") code)
+      (no-output s (path s "@/denied"))
+      (require s (has s.errors why) why)
+      (if (== code 8)
+        (body
+          (require s
+            (same reason "error[E008]: session native verification failed\n") why))
+        (body
+          (require s (same reason s.errors) why)))
+      (set! run.failures (+ run.failures 1))
+      (return unit)))
+
+  (fn session-edits (params (s (ref Launch)) (run (ref Resident)) (cc (slice u8))) unit
+    (uses linux (write s run) (read cc))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (set! run.command (args (args cc "session") (args session-files "-o @/current")))
+      (set! run.cold (args (args cc "build") session-files))
+      (let (mut peer) (type Peer (open-peer s run.command)))
+      (for turn 0 57
+        (body
+          (let slot (% turn 7))
+          (let expected (revision s run (+ 1 turn) slot))
+          (when (and (> turn 0) (== slot 0))
+            (body
+              (exchange s peer "(build)\n" "(restart)\n")
+              (close-peer s peer 0)
+              (require s (== (len s.errors) 0) "session restart")
+              (same-file s "@/cold" "@/current")
+              (no-sidecars s)
+              (set! run.handoffs (+ run.handoffs 1))
+              (set! peer (open-peer s run.command))))
+          (published s run peer expected slot)))
+
+      (let (mut cases)
+        (type Cursor (Cursor (load "test/runner/fixtures/session.failures"))))
+      (for i 0 7
+        (body
+          (broken s run peer (formatted (next-case (ref cases)) (digits-of (+ 57 i))))
+          (let expected (revision s run (+ 58 i) 0))
+          (set! peer (open-peer s run.command))
+          (published s run peer expected 0)))
+
+      (need (== (len cases.data) 0) "unconsumed session control")
+      (exchange s peer "(quit)\n" "")
+      (close-peer s peer 0)
+      (require s (== (len s.errors) 0) "session quit")
+      (return (no-sidecars s))))
+
+  (fn stress-session (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (directory (path s "@/live"))
+      (fixtures s "test/runner/fixtures/session.sources")
+      (let (mut state) (type Resident))
+      (set! state.leaf (fetch s "@/Leaf.src"))
+      (session-edits s (ref state) dev)
+      (session-edits s (ref state) release)
+      (need
+        (and (== state.matches 128) (== state.handoffs 16) (== state.failures 14))
+        "session coverage")
+      (report-counts "session_matches" state.matches false)
+      (report-counts "session_restarts" state.handoffs false)
+      (return (report-counts "session_errors" state.failures false))))
+
   (fn run-cache_dag (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -335,6 +550,7 @@
       (need
         (and (== state.matches 63) (== state.rejected 13) (== state.flips 68))
         "incomplete cache DAG")
+      (stress-session s)
       (report-counts "dag_matches" state.matches false)
       (report-counts "dag_vc_controls" state.rejected false)
       (return (report-counts "dag_bit_flips" state.flips true)))))
