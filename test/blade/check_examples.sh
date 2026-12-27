@@ -198,4 +198,33 @@ for mode in --mode=dev build --mode=release; do
     [ ! -s "$d/out" ] || fail 'oversized input produced a prefix digest'
     checks=$((checks + 1))
 done
+
+# Invert exactly one (u64 (== ...)) in a named function body. Both images
+# must verify and exit normally; a crash or a bad build is not a detection.
+checked_run() {
+    fresh_build "$d/candidate" "$blade" build --nonfunc "$@"
+    "$blade" verify "$d/candidate"
+    "$d/candidate" <"$d/input" >"$d/out"
+}
+
+mutation() {
+    fn=$1 source=$2 expected=$3 wrong=$4; shift 4
+    "$d/invert" "$fn" <"$source" >"$d/mutant.blade" ||
+        fail "$source:$fn: expected one equality cast to u64"
+    printf '%s\n' "$expected" >"$d/want"
+    checked_run "$source" "$@"
+    cmp "$d/want" "$d/out" || fail "$source:$fn: original failed oracle"
+    checked_run "$d/mutant.blade" "$@"
+    expect_miss "$source:$fn: == to != survived" cmp -s "$d/want" "$d/out"
+    printf '%s\n' "$wrong" >"$d/want"
+    cmp "$d/want" "$d/out" || fail "$source:$fn: unexpected mutant output"
+    checks=$((checks + 3))
+}
+
+fresh_build "$d/invert" "$blade" build --nonfunc test/mutation/invert.blade \
+    src/lex.blade src/parse.blade src/std/bytes.blade
+"$blade" verify "$d/invert"
+printf 'x\nxy' >"$d/input"
+mutation count examples/wc.blade '1 2 4' '3 2 4' src/std/host.blade src/std/entry/host_linux.blade
+mutation count-byte src/std/bytes.blade 1 3 test/mutation/lines.blade
 printf 'example_checks=%s\n' "$checks"
