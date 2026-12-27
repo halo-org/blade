@@ -1,6 +1,6 @@
 (module SyntaxCases
-  (export syntax-vectors unpack wrapper body-fn input-check)
-  (import Process NativeTest BootFiles)
+  (export syntax-vectors unpack wrapper body-fn input-check formatter-checks)
+  (import Process NativeTest BootFiles LibraryCases Lex Parse)
 
   (fn unpack (params (text (slice u8))) (slice u8)
     (uses linux (read text))
@@ -137,4 +137,203 @@
           (need (and (== good 68) (== bad 157)) "frontend counts")
           (count-field "frontend_rejections=" bad)
           (count-field "frontend_positives=" good)))
-      (return unit))))
+      (return unit)))
+
+  (const sample (slice u8) "test/runner/fixtures/formatter.blade")
+
+  (const wrap-mode u64 4)
+
+  (const layouts u64 7)
+
+  (fn reflow (params (text (slice u8)) (tokens (slice Token)) (mode u64)) (slice u8)
+    (uses linux (read text tokens))
+    (bounds (stack 8192) (heap 1048576) (steps 36028797018963968))
+
+    (body
+      (let dst (mmap (+ (len text) (* 16 (len tokens)))))
+      (let (mut n) (type u64 0))
+      (let (mut line) (type u64 0))
+      (let (mut atom) (type bool false))
+      (for i 0 (len tokens)
+        (body
+          (let t (at tokens i))
+          (let head (is-head t.kind))
+          (let open (and head (!= t.kind Tok.Group)))
+          (let gap (and atom (not head) (!= t.kind Tok.Close)))
+          (let width (+ (u64 t.size) (u64 open) (u64 gap)))
+          (cond
+            (on (== mode 1) (body (set! n (append dst n "\n"))))
+            (on (== mode 2)
+              (body
+                (set! (at dst n) 13)
+                (set! (at dst (+ n 1)) 10)
+                (set! (at dst (+ n 2)) 9)
+                (set! n (append dst (+ n 3) " \n  "))))
+            (on (== mode 3)
+              (body
+                (for j 0 (+ 1 (% (* 3 i) 7))
+                  (body
+                    (set! (at dst n) (select (== j 1) (u8 13) (u8 9)))
+                    (set! n (+ n 1))))))
+            (on
+              (and
+                (>= mode wrap-mode)
+                (> (+ (- n line) width) (+ 87 (- mode wrap-mode))))
+              (body
+                (set! n (append dst n "\n"))
+                (set! line n)))
+            (body
+              (when gap (body (set! n (append dst n " "))))))
+          (when open
+            (body
+              (set! n (append dst n "("))
+              (when (and (> mode 0) (< mode wrap-mode))
+                (body
+                  (set! n (append dst n "  \n "))))))
+          (set! n (append dst n (window text t.start t.size)))
+          (set! atom (and (!= t.kind Tok.Group) (!= t.kind Tok.Close)))))
+
+      (return (window dst 0 n))))
+
+  (fn same-tree (params (a Source) (b Source)) unit
+    (uses linux (read a b))
+    (bounds (stack 8192) (steps 36028797018963968))
+
+    (body
+      (need (== (len a.nodes) (len b.nodes)) "fmt node count")
+      (for i 0 (len a.nodes)
+        (body
+          (let x (at a.nodes i))
+          (let y (at b.nodes i))
+          (need
+            (and
+              (== x.kind y.kind)
+              (== x.end y.end)
+              (== x.flat y.flat)
+              (same (spelling a i) (spelling b i))) "fmt changed syntax tree")))
+
+      (return unit)))
+
+  (fn converge (params (s (ref Launch)) (canonical (slice u8))) unit
+    (uses linux (write s) (read canonical))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
+
+    (body
+      (for tier 0 2
+        (body
+          (let cc (select (== tier 0) dev release))
+          (execute s (args cc "fmt @/input") 0)
+          (require s
+            (and (same canonical s.output) (== (len s.errors) 0)) "fmt convergence")
+          (save (path s "@/normalized") s.output)
+          (execute s (args cc "fmt @/normalized") 0)
+          (require s
+            (and (same canonical s.output) (== (len s.errors) 0)) "fmt fixed point")))
+
+      (return unit)))
+
+  (fn format-image
+    (params (s (ref Launch)) (cc (slice u8)) (inputs (slice u8)) (result-code u64))
+    (slice u8)
+    (uses linux (write s) (read cc inputs))
+    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
+
+    (body
+      (let out (path s "@/formatted"))
+      (remove out)
+      (quiet s (args (args cc "build") (args inputs "-o @/formatted")) 0)
+      (verify-both s "@/formatted" 0)
+      (quiet s "@/formatted" result-code)
+      (return (load out))))
+
+  (fn format-program
+    (params (s (ref Launch)) (file (slice u8)) (inputs (slice u8)) (result-code u64))
+    u64
+    (uses linux (write s) (read file inputs))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let original (source file))
+      (let canonical original.data)
+      (let tokens (view-as Token (mmap 49152)))
+      (let count (lex canonical tokens))
+      (need (> count 0) file)
+      (let input (path s "@/input"))
+      (save input canonical)
+      (let expected (format-image s release inputs result-code))
+      (let (mut total) (type u64 1))
+      (for mode 0 layouts
+        (body
+          (let text (reflow canonical (window tokens 0 count) mode))
+          (need (not (same text canonical)) "unchanged layout")
+          (save input text)
+          (converge s canonical)
+          (let varied (source input))
+          (need (same text varied.data) "fmt modified input")
+          (same-tree original varied)
+          (for tier 0 2
+            (body
+              (let cc (select (== tier 0) dev release))
+              (let actual (format-image s cc inputs result-code))
+              (need (same actual expected) "fmt changed checked ELF")
+              (set! total (+ total 1))))))
+
+      (return total)))
+
+  (fn reject-format (params (s (ref Launch)) (text (slice u8)) (header (slice u8))) unit
+    (uses linux (write s) (read text header))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
+
+    (body
+      (save (path s "@/input") text)
+      (execute s "build/blade1 fmt @/input" 3)
+      (require s
+        (and
+          (== (len s.output) 0)
+          (>= (len s.errors) (len header))
+          (== (find s.errors header) 0)) header)
+      (let diagnostic (join s.errors ""))
+      (execute s "build/blade_rel fmt @/input" 3)
+      (return
+        (require s (and (== (len s.output) 0) (same diagnostic s.errors)) header))))
+
+  (fn formatter-checks (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 335544320) (steps 18446744073709551615))
+
+    (body
+      (let a (format-program s sample "@/input" 42))
+      (let b
+        (format-program s "test/blade/stdlib/std_seq.blade"
+          "@/input src/std/collections/seq.blade" 0))
+      (count-field "format_layouts=" (* 2 layouts))
+      (count-field "format_images=" (+ a b))
+      (let (mut cases)
+        (type Cursor (Cursor (load "test/runner/fixtures/formatter.cases"))))
+      (let (mut rejected) (type u64 0))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (let (mut row) (type Cursor (Cursor (split (ref cases) 10))))
+          (let reason (split (ref row) 124))
+          (reject-format s (unpack row.data) (join "error[E003]: " (join reason "\n")))
+          (set! rejected (+ rejected 1))))
+
+      (need (== rejected 20) "fmt malformed controls")
+      (let canonical (load sample))
+      (let padded (mmap 2097153))
+      (let _ (append padded 0 canonical))
+      (for i (len canonical) (len padded)
+        (body
+          (set! (at padded i) 32)))
+
+      (save (path s "@/input") (window padded 0 2097151))
+      (converge s canonical)
+      (for n 2097152 2097154
+        (body
+          (reject-format s
+            (window padded 0 n)
+            "error[E009]: source input exceeds 2 MiB compiler buffer")
+          (set! rejected (+ rejected 1))))
+
+      (return (count-field "format_rejections=" rejected)))))
