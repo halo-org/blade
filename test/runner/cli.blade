@@ -1,0 +1,346 @@
+(module CompilerCli
+  (export cli)
+  (import Process NativeTest LibraryCases Workspace)
+
+  (const source-file (slice u8) "test/blade/ct_verify_entry.blade")
+
+  (fn byte (params (value u8)) (slice u8)
+    (uses linux)
+    (bounds (stack 128) (heap 1) (steps 128))
+
+    (body
+      (let data (mmap 1))
+      (put data 0 value)
+      (return data)))
+
+  (fn prepare (params (s (ref Launch))) unit
+    (uses linux (read s))
+    (bounds (stack 65536) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (call directory (path s "@/object files"))
+      (call directory (path s "@/a"))
+      (call directory (path s "@/b"))
+      (call fixtures s "test/runner/cli.sources")
+      (call save (path s "@/source") (load source-file))
+      (call link "source" (path s "@/link"))
+      (call save (path s "@/parse") "(module Broken")
+      (let invalid (mmap 1))
+      (put invalid 0 255)
+      (call save (path s "@/lex") invalid)
+      (call save (path s "@/bad-byte") (join "ok" (join invalid "name\n")))
+      (call save (path s "@/bad-digit") "0x2g\n")
+      (call save (path s "@/eof") (join "(module Demo" (join (byte 13) "\n")))
+      (let large (mmap 4194305))
+      (put large 4194304 120)
+      (call save (path s "@/large") large)
+      (return unit)))
+
+  (fn help (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (var text (slice u8) "")
+      (for i 0 4
+        (body
+          (let cc (select (< i 2) dev release))
+          (call execute s (args cc (select (== (% i 2) 0) "--help" "-h")) 0)
+          (call require s (== (len s.errors) 0) "help on stderr")
+          (when (== i 0) (body (set! text (join s.output ""))))
+          (call require s (same text s.output) "help differs")))
+
+      (call require s
+        (and
+          (has text "Usage:")
+          (has text "--cache=DIR")
+          (has text "blade build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz")
+          (has text "blade verify fizzbuzz")) "missing help example")
+      (return unit)))
+
+  (fn accepted (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 1152921504606846976))
+
+    (body
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (let prefix (select (== i 0) "@/dev." "@/rel."))
+          (call execute s (args cc "audit --status @/opaque") 0)
+          (let audit (join s.output ""))
+          (call execute s (args cc "audit --strict @/opaque") 6)
+          (call require s
+            (and (same audit s.output) (has audit "ensures [unproved] (valid result)"))
+            "strict status")
+          (call build-image s (args cc "build @/opaque") "@/checked")
+          (call execute s (args cc "verify @/checked") 0)
+          (call no-output s (path s "@/opaque.biface"))
+          (call no-output s (path s "@/opaque.bproof"))
+          (call execute s (args cc "fmt @/source") 0)
+          (call require s (same (load (path s "@/source")) s.output) "source changed")
+          (let image (join prefix "elf"))
+          (call build-image s (args cc "build @/source") image)
+          (call execute s (args cc (args "verify" image)) 0)
+          (call execute s image 0)
+          (call build-image s (args cc "build @/app @/lib") "@/cycle")
+          (call execute s "@/cycle" 0)
+          (for j 0 2
+            (body
+              (let mode (select (== j 0) "dev" "release"))
+              (let file (join prefix mode))
+              (let cert (join file ".btv"))
+              (call execute s
+                (args (args cc mode) (args "@/source" (args file cert))) 0)
+              (call fresh s (path s cert))
+              (call execute s file 0)))
+
+          (call build-image s
+            (args cc
+              "build src/lex.blade src/parse.blade src/check.blade src/diag.blade test/blade/diag_sexp.blade")
+            "@/records")
+          (call execute s "@/records" 0)
+          (call require s
+            (and (== (len s.output) 0) (same s.errors (load (path s "@/want-records"))))
+            "diagnostic records")))
+
+      (var suffixes Cursor (Cursor "elf dev dev.btv release release.btv"))
+      (while (> (len suffixes.data) 0)
+        (decreases (len suffixes.data))
+        (body
+          (let suffix (next-item (ref suffixes)))
+          (call same-file s (join "@/dev." suffix) (join "@/rel." suffix))))
+
+      (call build-image s
+        "build/blade_rel --mode=dev @/source test/blade/ct_verify_branch.blade"
+        "@/secret-branch")
+      (call save (path s "@/corrupt") (join (load (path s "@/dev.elf")) "x"))
+      (call execute s "build/blade1 dev @/previous @/old.elf @/old.btv" 0)
+      (return unit)))
+
+  (fn refused
+    (params (s (ref Launch)) (command (slice u8)) (status u64) (existing bool)) unit
+    (uses linux (write s) (read command))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (var first (slice u8) "")
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (call execute s (args cc command) status)
+          (call require s (== (len s.output) 0) "stdout on rejection")
+          (if existing
+            (body
+              (call same-file s "@/old.elf" "@/image")
+              (call same-file s "@/old.btv" "@/manifest"))
+            (body
+              (call no-output s (path s "@/image"))
+              (call no-output s (path s "@/manifest"))))
+          (when (== i 0) (body (set! first (join s.errors ""))))
+          (call require s (same first s.errors) "diagnostic mismatch")))
+
+      (return unit)))
+
+  (fn coordinates (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let spaces (mmap 140))
+      (for i 0 140
+        (body
+          (put spaces i 32)))
+
+      (call save (path s "@/long") (join spaces (join ";tail" (join (byte 13) "\n"))))
+      (call refused s "check @/long" 3 false)
+      (call require s
+        (and
+          (has s.errors (path s "--> @/long:1:141"))
+          (exact-line s.errors (join " 1 | ..." (join (window spaces 0 57) ";tail")))
+          (exact-line s.errors
+            (join "   | " (join (window spaces 0 60) "^ unexpected here"))))
+        "clipped line")
+      (call refused s "check @/eof" 3 false)
+      (call require s
+        (and
+          (has s.errors (path s "--> @/eof:2:1"))
+          (has s.errors (path s "::: @/eof:1:1"))
+          (has s.errors "note: expected '(export ...)'")) "end of file")
+      (call refused s "check @/bad-digit" 3 false)
+      (call require s
+        (and
+          (has s.errors (path s "--> @/bad-digit:1:4"))
+          (has s.errors "help: use 0-9, a-f or A-F")) "hex digit")
+      (call refused s "check @/bad-byte" 3 false)
+      (call require s
+        (and
+          (has s.errors (path s "--> @/bad-byte:1:3"))
+          (has s.errors "note: found byte 0xff")
+          (has s.errors "help: use printable ASCII")) "bad byte")
+      (return 4)))
+
+  (fn cache (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 1152921504606846976))
+
+    (body
+      (let cwd (working-directory))
+      (call link (join cwd "/build/blade_rel") (path s "@/compiler"))
+      (let compiler "./compiler")
+      (let a (path s "@/a"))
+      (let b (path s "@/b"))
+      (let preserved (path s "@/a/unit.biface"))
+      (call save preserved (load (path s "@/a/unit")))
+      (call permissions a 365)
+      (call permissions b 365)
+      (let cold
+        (invoke s
+          (join "build/blade1 build --cache=@/object"
+            (join (byte 9) "files/ @/a/unit @/b/unit -o @/cold")) false))
+      (let misses (prefix-lines s.errors "cache miss: "))
+      (call enter s.directory)
+      (let conflict
+        (invoke s (args compiler "build --cache=. a/unit b/unit -o App.biface") false))
+      (let preserved-cache
+        (and (artifact "App.biface" false) (artifact "Lib.bproof" false)))
+      (let warm
+        (invoke s
+          (args compiler
+            (join "--cache=object" (join (byte 9) "files build a/unit b/unit -o warm")))
+          false))
+      (let hits (prefix-lines s.errors "cache hit: "))
+      (call enter cwd)
+      (call permissions a 493)
+      (call permissions b 493)
+      (call require s
+        (and preserved-cache
+          (== cold 0)
+          (== misses 2)
+          (== warm 0)
+          (== hits 2)
+          (== conflict 8)) "object directory caching")
+      (call no-output s (path s "@/App.biface"))
+      (call no-output s (path s "@/Lib.bproof"))
+      (call same-file s "@/cold" "@/warm")
+      (call same-file s "@/a/unit" "@/a/unit.biface")
+      (call no-output s (path s "@/a/unit.bproof"))
+      (call no-output s (path s "@/b/unit.biface"))
+      (call no-output s (path s "@/b/unit.bproof"))
+      (call remove preserved)
+      (call build-image s "build/blade_rel build --cache @/a/unit @/b/unit" "@/bare")
+      (call same-file s "@/cold" "@/bare")
+      (for i 0 2
+        (body
+          (let suffix (select (== i 0) ".biface" ".bproof"))
+          (call same-file s (join "@/object files/App" suffix) (join "@/a/unit" suffix))
+          (call same-file s
+            (join "@/object files/Lib" suffix)
+            (join "@/b/unit" suffix))))
+
+      (return unit)))
+
+  (fn failures (params (s (ref Launch)) (existing bool)) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 2147483648) (steps 18446744073709551615))
+
+    (body
+      (when existing
+        (body
+          (call save (path s "@/image") (load (path s "@/old.elf")))
+          (call save (path s "@/manifest") (load (path s "@/old.btv")))))
+      (let lib-proof (path s "@/object files/Lib.bproof"))
+      (var missing (slice u8) "")
+      (var duplicate (slice u8) "")
+      (var controls u64 0)
+      (var data Cursor (Cursor (load "test/runner/cli.errors")))
+      (while (> (len data.data) 0)
+        (decreases (len data.data))
+        (body
+          (var row Cursor (Cursor (split (ref data) 10)))
+          (when (and (> (len row.data) 0) (!= (at row.data 0) 35))
+            (body
+              (let code (decimal (split (ref row) 124)))
+              (let kind (split (ref row) 124))
+              (let command row.data)
+              (when (same kind "alias")
+                (body
+                  (call save (path s "@/App.biface") (load (path s "@/a/unit")))))
+              (when (same kind "corrupt")
+                (body
+                  (call save lib-proof (join (load lib-proof) "x"))))
+              (if (same kind "tier")
+                (body
+                  (call refused s (args "dev" command) code existing)
+                  (call refused s (args "release" command) code existing)
+                  (set! controls (+ controls 2)))
+                (body
+                  (call refused s command code existing)
+                  (set! controls (+ controls 1))))
+              (cond
+                (on (same kind "import")
+                  (body
+                    (call require s
+                      (has s.errors
+                        "error[E004]: imported module 'Lib' was not provided") kind)
+                    (set! missing (join s.errors ""))))
+                (on (same kind "missing")
+                  (body
+                    (call require s (same missing s.errors) kind)
+                    (call no-output s (path s "@/app.biface"))
+                    (call no-output s (path s "@/app.bproof"))))
+                (on (same kind "duplicate")
+                  (body
+                    (call require s
+                      (and
+                        (exact-line s.errors
+                          "error[E004]: duplicate import of module 'Base'")
+                        (has s.errors (path s "--> @/duplicate:3:11"))
+                        (has s.errors (path s "::: @/duplicate:2:11"))) kind)
+                    (set! duplicate (join s.errors ""))))
+                (on (or (same kind "cache-duplicate") (same kind "same-duplicate"))
+                  (body
+                    (call require s (same duplicate s.errors) kind)
+                    (when (same kind "cache-duplicate")
+                      (body
+                        (call no-output s (path s "@/duplicate.biface"))
+                        (call no-output s (path s "@/duplicate.bproof"))))))
+                (on (same kind "cycle")
+                  (body
+                    (call require s (has s.errors "Cyclic module imports") kind)))
+                (on (same kind "collision")
+                  (body
+                    (call require s (has s.errors "Cache path conflicts") kind)
+                    (call same-file s "@/object files/App.bproof" "@/a/unit.bproof")))
+                (on (same kind "alias")
+                  (body
+                    (call require s (has s.errors "Cache path conflicts") kind)
+                    (call same-file s "@/a/unit" "@/App.biface")))
+                (on (same kind "corrupt")
+                  (body
+                    (call save lib-proof (load (path s "@/b/unit.bproof")))))
+                (body
+                  (call need (or (same kind "plain") (same kind "tier")) kind)))))))
+
+      (call same-file s source-file "@/source")
+      (call need (== controls 82) "missing CLI refusal")
+      (return controls)))
+
+  (fn cli (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 4294967296) (steps 18446744073709551615))
+
+    (body
+      (call prepare s)
+      (call help s)
+      (call accepted s)
+      (let checks (coordinates s))
+      (call cache s)
+      (let fresh-controls (failures s false))
+      (let retained-controls (failures s true))
+      (call execute s "build/blade_rel release @/source @/image @/manifest" 0)
+      (call same-file s "@/dev.release" "@/image")
+      (call same-file s "@/dev.release.btv" "@/manifest")
+      (call metric "cli_exit_controls=" (+ checks fresh-controls retained-controls))
+      (call write 1 "\n")
+      (return unit))))

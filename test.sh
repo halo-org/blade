@@ -104,7 +104,7 @@ core() {
 
 platform() {
     check std_cli 'std module discovery' std_cli_checks
-    check cli_errors 'CLI exit contracts' cli_exit_controls
+    native cli_errors 'CLI exit contracts' cli_exit_controls
     check effects 'effect specialization' 'effects_checks effects_controls'
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
@@ -338,7 +338,9 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    [ -f "$tmp/diagnostics.ran" ] || { echo 'FAIL omitted diagnostics' >&2; exit 1; }
+    for suite in diagnostics cli_errors; do
+        [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
+    done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases; do
         while IFS='|' read -r suite fields; do
             case $suite in ''|'#'*) continue ;; esac

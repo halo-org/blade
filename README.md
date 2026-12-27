@@ -148,10 +148,11 @@ Dev and Release audits. The full suite rebuilds from the seeds. It needs
 standard shell utilities, `/proc` and about 800 MB of memory. Expect
 diagnostics from deliberate failures and a final `PASS`.
 
-To rerun a [library suite](test/runner/library.cases), a
-[cryptography suite](test/runner/crypto.cases) or the
-[diagnostic cases](test/runner/diagnostics.cases) after bootstrap, compile
-the native runner and pass a suite name and a new scratch directory:
+After bootstrap, compile the native runner to rerun a single
+[library](test/runner/library.cases), [cryptography](test/runner/crypto.cases)
+or [system](test/runner/system.cases) suite. Pass its name (the first
+column) and a new scratch directory. The [diagnostics](test/runner/diagnostics.cases)
+and [CLI exit checks](test/runner/cli.errors) use the same runner:
 
 ```sh
 build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade \
@@ -159,6 +160,7 @@ build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade \
 build/runner json build/json-run
 build/runner sha512 build/sha512-run
 build/runner diagnostics build/diagnostics-run
+build/runner cli_errors build/cli-errors-run
 ```
 
 The runner leaves the scratch directory for inspection. Use a path without
