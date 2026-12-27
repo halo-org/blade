@@ -107,6 +107,70 @@ audit_pair 0 "$tmp/good"
 mutate 211 '\001'
 mutate 212 '\001'
 
+# The first product rounds to 1 before adding -1. Check every lane against
+# scalar operations, including cancellation and distinct NaN payloads.
+cat >"$tmp/input" <<'BLADE'
+(module Lanes (export main) (import load8 bits32 splat8)
+  (fn run (params (x (slice f32)) (y (slice f32))) u64
+    (uses (read x y)) (bounds (stack 2048) (steps 65536))
+    (body
+      (let minus (f32 (i32 0xffffffff)))
+      (var a (vec f32 8) (splat8 minus)) (var b (vec f32 8) (splat8 minus))
+      (var c (vec f32 8) (splat8 minus)) (var d (vec f32 8) (splat8 minus))
+      (for k 0 2 (body
+        (let i (* k 32))
+        (set! a (+ a (* (load8 x i) (load8 y i))))
+        (set! b (+ b (* (load8 x (+ i 8)) (load8 y (+ i 8)))))
+        (set! c (+ c (* (load8 x (+ i 16)) (load8 y (+ i 16)))))
+        (set! d (+ d (* (load8 x (+ i 24)) (load8 y (+ i 24)))))))
+      (for j 0 32 (body
+        (let lane (& j 7))
+        (let v (select (< j 8) a (select (< j 16) b (select (< j 24) c d))))
+        (let first (+ minus (* (at x j) (at y j))))
+        (let e (+ first (* (at x (+ j 32)) (at y (+ j 32)))))
+        (when (!= (bits32 (at v lane)) (bits32 e)) (body (return 7)))))
+      (return 0)))
+  (fn main (params) u64 (uses linux) (bounds (stack 4096) (steps 131072))
+    (body
+      (var x (array u32 65)) (var y (array u32 65))
+      (for j 1 33 (body
+        (put x j 0x3f800001) (put y j 0x3f7ffffe)
+        (put x (+ 32 j) (+ 0x3f800000 j)) (put y (+ 32 j) 0x3f800000)))
+      (put x 33 0)
+      (put x 3 0x7fc00001) (put y 35 0x7fc00002)
+      (put x 34 0x7fc00123) (put y 34 0x7fc00456)
+      (return (run (window (view-as f32 x) 1 (select (== (argc) 2) 63 64))
+                   (window (view-as f32 y) 1 (select (== (argc) 3) 63 64)))))))
+BLADE
+compile "$tmp/good" build "$tmp/input" bench/blade/lib/load8.blade \
+    bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+audit_pair 0 "$tmp/good"
+expect 0 "$tmp/good"
+expect 255 "$tmp/good" short-x
+expect 255 "$tmp/good" short-y only
+# MOVUPS twice, MULPS, ADDPS. Test operand encodings and the backward edge.
+bytes_at 396 18 '\104\017\020\106\000\104\017\020\117\000\105\017\131\301\101\017\130\300'
+bytes_at 540 8 '\110\203\356\200\110\203\357\200'
+bytes_at 548 9 '\110\071\326\017\202\137\377\377\377'
+mutate 399 '\104' # unexpected SIB
+mutate 409 '\300' # unlisted multiply source
+mutate 413 '\301' # unlisted add source
+mutate 542 '\354' # advance RSP instead of RSI
+mutate 553 '\140' # jump into the first MOVUPS
+
+# Keep the same names and signatures but exchange adjacent lanes. The
+# substituted loader must run, and the scalar comparison must disagree.
+cat >"$tmp/swapped" <<'BLADE'
+(module load8 (export load8) (import)
+  (fn load8 (params (a (slice f32)) (pos u64)) (vec f32 8)
+    (uses (read a)) (bounds (stack 256) (steps 512))
+    (body (var v (vec f32 8))
+      (for j 0 8 (body (put v (^ j 1) (at a (+ pos j))))) (return v))))
+BLADE
+compile "$tmp/image" build "$tmp/input" "$tmp/swapped" \
+    bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+expect 7 "$tmp/image"
+
 # Only the exact raw exit_group sequence can include UD2. The ordinary
 # epilogue is still checked even though the syscall does not return.
 cat >"$tmp/input" <<'BLADE'
