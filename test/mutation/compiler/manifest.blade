@@ -1,0 +1,292 @@
+(module ManifestProbe
+  (export main)
+  (import Manifest Lex Parse Normalize ChildProbe)
+
+  (const matrix
+    (slice u8)
+    "(module P (export) (import) (rows (row debug x86_64-linux dev (flag tiny)) (row fast x86_64-linux release (cpu bmi2) (cpu avx2) (flag fast)) (row log x86_64-linux trace) (row arm arm64-linux release (cpu neon)) (row web wasm32 dev (cpu simd128))) (source Base \"src/base\" true) (source Extra \"release\" (and (mode release) (or (cpu avx2) (target arm64-linux)))) (source Extra \"debug\" (or (flag tiny) (mode trace))) (source Low \"slow\" (not (and (target x86_64-linux) (flag fast)))))")
+
+  (const one
+    (slice u8)
+    "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" true))")
+
+  (const catalog
+    (slice u8)
+    "(module P (export) (import) (source App \"a\") (source Common \"common/c\"))")
+
+  (fn emit (params (value u64)) unit
+    (uses linux)
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (let (mut word) (type (array u64 1)))
+      (set! (at word 0) value)
+      (let _ (write 1 (view-as u8 word)))
+      unit))
+
+  (fn text (params (bytes (slice u8))) unit
+    (uses linux (read bytes))
+    (bounds (stack 256) (steps 4096))
+
+    (body
+      (emit (len bytes))
+      (let _ (write 1 bytes))
+      unit))
+
+  (fn providers (params (files (slice Provider))) unit
+    (uses linux (read files))
+    (bounds (stack 512) (steps 1048576))
+
+    (body
+      (emit (len files))
+      (for i 0 (len files)
+        (body
+          (text (at files i name))
+          (text (at files i path))
+          (emit (at files i mask))))
+
+      unit))
+
+  (fn trial (params (src (slice u8)) (first u64) (command (slice u8)) (fault u64)) unit
+    (uses linux (read src command))
+    (bounds (stack 262144) (steps 18446744073709551615))
+
+    (body
+      (let (mut tokens) (type (array Token 1024)))
+      (let (mut tree) (type (array Node 1024)))
+      (let size (lex src tokens))
+      (let n (parse (window tokens 0 size) tree))
+      (when (or (== n 0) (!= (normalize "plan" src tree n (view-as u32 tokens)) n))
+        (body
+          (let _ (write 2 src))
+          (let _ (exit-group 252))))
+      (let (mut options) (type Plan))
+      (let p (ref options))
+      (let (mut rows) (type (array u64 8)))
+      (let (mut paths) (type (array u8 32768)))
+      (let (mut files) (type (array Provider 8)))
+      (let (mut selected) (type (array Provider 8)))
+      (set! p.source src)
+      (set! p.file (select (== first 72) "dir/plan" ""))
+      (set! p.tree (window tree 0 (at tree 0 end)))
+      (set! p.paths paths)
+      (set! p.rows rows)
+      (set! p.files files)
+      (set! p.selected selected)
+      (when (== fault 1) (body (set! p.rows (window rows 0 1))))
+      (when (== fault 2) (body (set! p.files (window files 0 1))))
+      (when (== fault 100)
+        (body
+          (set! p.file "")
+          (reject p true 1 "edge" "x" "empty")))
+      (when (== fault 101) (body (set! p.file "x")))
+      (when (== fault 102) (body (reject p true (len p.tree) "edge" "x" "end")))
+      (when (== fault 103)
+        (body
+          (set! p.tree (window tree 0 7))
+          (set! (at tree 4 end) 7)
+          (set! (at tree 6 end) 7)))
+      (when (== fault 104) (body (set! (at tree 2 end) 4)))
+      (when (== fault 105) (body (set! (at tree 3 end) 5)))
+      (when (== fault 106)
+        (body
+          (set! p.file "x")
+          (reject p true 1 "short" "x" "file")))
+      (when (== fault 107) (body (set! (at tree 5 size) 2)))
+      (when (== fault 108) (body (set! (at tree (- (len p.tree) 2) kind) Tok.And)))
+      (when (and (> fault 3) (< fault 100))
+        (body
+          (set! (at tree (- fault 4) kind) Tok.Integer)))
+      (if (== first 72)
+        (body
+          (plan-catalog p))
+        (body
+          (let inspect (== (len command) 0))
+          (let all (or (== first 16) (== first 24)))
+          (let stop (+ first (select (and all (!= fault 3)) (u64 3) (u64 4))))
+          (plan-rows p first stop inspect)
+          (emit p.start)
+          (emit p.stop)
+          (emit (len p.rows))
+          (let _ (write 1 (view-as u8 p.tree)))
+          (for i p.start p.stop
+            (body
+              (select-row p i inspect command)
+              (text p.name)
+              (text p.target)
+              (text p.mode)
+              (emit p.row)
+              (providers (window selected 0 p.count))))))
+      (providers p.files)
+      (let _ (write 1 (window p.paths 0 128)))
+      unit))
+
+  (fn reject-input
+    (params (src (slice u8)) (first u64) (command (slice u8)) (fault u64)) unit
+    (uses linux (read src command))
+    (bounds (stack 327680) (steps 18446744073709551615))
+
+    (body
+      (when (child 4)
+        (body
+          (trial src first command fault)
+          (let _ (exit-group 0))))
+      unit))
+
+  (fn path-test (params (dir (slice u8)) (path (slice u8))) unit
+    (uses linux (read dir path))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (let (mut output) (type (array u8 4096)))
+      (for i 0 4096
+        (body
+          (set! (at output i) 255)))
+
+      (let result (make-path output dir path))
+      (text result)
+      (text output)
+      unit))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 524288) (steps 18446744073709551615))
+
+    (body
+      (when (child 0)
+        (body
+          (trial catalog 72 "" 101)
+          (trial catalog 72 "" 0)
+          (trial matrix 16 "" 0)
+          (trial matrix 24 "" 0)
+          (trial
+            "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not true))))))))))))))))))))))))))))))))"
+            0 "" 0)
+          (trial
+            "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (target wasm32))))))))))))))))))))))))))))))))))"
+            0 "" 0)
+          (trial matrix 0 "build" 0)
+          (trial matrix 0 "cost" 0)
+          (trial matrix 0 "--internal-release" 0)
+          (trial matrix 48 "--internal-dev" 0)
+          (trial matrix 56 "trace" 0)
+          (trial one 8 "build" 0)
+          (trial one 64 "build" 0)
+          (text (cpu "sse2"))
+          (text (cpu "simd128"))
+          (text (cpu "unknown"))
+          (emit (u64 (valid "mode" "bogus")))
+          (emit (u64 (valid "cpu" "bogus")))
+          (emit (u64 (valid "abc" "neon")))
+          (let (mut long) (type (array u8 4096)))
+          (path-test "" "")
+          (path-test "src/" "/absolute")
+          (path-test "" "a/b/c")
+          (path-test "d/" "a//b")
+          (path-test "" "a/./b")
+          (path-test "" "./f")
+          (path-test "" "a/b/")
+          (path-test "" "a\\b")
+          (path-test "" "a\nb")
+          (path-test "" "a b")
+          (path-test "src/" "aa/ab/c")
+          (path-test (window long 0 4094) "x")
+          (path-test (window long 0 4095) "x")
+          (let _ (exit-group 0))))
+      (reject-input matrix 8 "" 0)
+      (reject-input matrix 16 "build" 0)
+      (reject-input matrix 32 "" 0)
+      (reject-input matrix 40 "build" 0)
+      (reject-input matrix 48 "build" 0)
+      (reject-input matrix 0 "trace" 0)
+      (reject-input one 40 "" 0)
+      (reject-input matrix 16 "" 1)
+      (reject-input matrix 16 "" 2)
+      (reject-input matrix 16 "" 3)
+      (reject-input
+        "(module P (export) (import) (source App \"xy\") (source App \"z\"))" 72 "" 0)
+      (reject-input
+        "(module P (export) (import) (source App \"xy\") (source Side \"xy\"))" 72 "" 0)
+      (reject-input "(module P (export) (import) (source App \"xy\" true))" 72 "" 0)
+      (reject-input "(module P (export) (import) (source App \"plan\"))" 72 "" 0)
+      (reject-input "(module P (export) (import) (source P \"p\"))" 72 "" 0)
+      (reject-input "(module P (export) (import) (source App \"./file\"))" 72 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"out\" true))"
+        0 "build" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"x\" (target wasm32)))"
+        16 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"x\" (target wasm32)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"x\" true) (source App \"y\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"x\" (flag unknown)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release (flag k) (flag k))) (source App \"x\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release) (row fast wasm32 dev)) (source App \"x\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release (cpu neon))) (source App \"x\" true))"
+        0 "" 0)
+      (reject-input catalog 72 "" 106)
+      (reject-input catalog 72 "" 107)
+      (reject-input catalog 72 "" 100)
+      (reject-input catalog 72 "" 102)
+      (reject-input one 0 "" 103)
+      (reject-input one 0 "" 104)
+      (reject-input one 0 "" 105)
+      (reject-input catalog 72 "" 104)
+      (reject-input catalog 72 "" 105)
+      (reject-input one 0 "" 10)
+      (reject-input one 0 "" 12)
+      (reject-input matrix 0 "" 15)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (flag fast other)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (unknown key)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (not missing)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (and true missing)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (or missing true)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" missing))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (mode fast)))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (not true)))"
+        0 "" 108)
+      (reject-input
+        "(module P (export) (import) (rows (row fast fake release)) (source App \"app\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux bad)) (source App \"app\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row a x)) (source App \"app\" true))" 0 ""
+        0)
+      (reject-input
+        "(module P (export) (import) (rows (bad fast x86_64-linux release)) (source App \"app\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release (flag x y))) (source App \"app\" true))"
+        0 "" 0)
+      (reject-input
+        "(module P (export) (import) (rows (row fast x86_64-linux release)) (source App \"app\" (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not (not true))))))))))))))))))))))))))))))))))"
+        0 "" 0)
+      0)))
