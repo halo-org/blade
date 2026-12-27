@@ -1,0 +1,6 @@
+(define image (lambda (i) (read-file (argv i))))
+(if (bytes-eq? (image 1) (image 2)) nil (error "blade1 and blade2 differ"))
+(define release (image 3))
+(if (bytes-eq? release (image 4)) nil (error "blade_rel and blade_rel0 differ"))
+(if (bytes-eq? release (image 5)) nil (error "blade_rel and blade_rel2 differ"))
+(print 1)

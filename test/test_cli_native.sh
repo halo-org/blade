@@ -10,6 +10,7 @@ D=${1:-$tmp/build}
 if [ "$#" -eq 0 ]; then ./bootstrap.sh "$D"; fi
 blade=$D/blade_rel
 cmp "$D/blade1" "$D/blade2"
+cmp "$blade" "$D/blade_rel0"
 cmp "$blade" "$D/blade_rel2"
 
 controls=0
