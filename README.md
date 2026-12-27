@@ -370,6 +370,18 @@ Exporting a struct does not expose its fields or constructor. Put
 `(open-record)` after the struct name to allow direct access, as in
 [FramePlan](src/std/encoding/frames.blade).
 
+Import [Seq](src/std/collections/seq.blade) to specialize a loop with a
+scalar function. For example, `(count-if xs (fn ((x u8)) (> x cutoff)))`
+captures the threshold without a runtime callback. The [sequence
+example](test/blade/stdlib/std_seq.blade) shows how to combine a map and a
+fold in one pass. Run `blade audit --status --std` on the caller to see
+which contracts the compiler proved for each specialization.
+
+`sort-by` takes at most 256 elements. Its predicate returns true when the
+left element belongs **after** the right. The other operations take at most
+65,536 elements. Give `map-into` and `filter-into` a separate output buffer
+at least as long as the input. Both return the number of elements written.
+
 Diagnostics go to standard error. The [Diag](src/diag.blade) function
 `diag-sexp` writes a diagnostic as one S-expression. It encodes bytes outside
 printable ASCII, double quotes, backslashes and percent signs as `%hh`.
