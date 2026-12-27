@@ -40,8 +40,8 @@ grep -Fx "$trust" "$bin/metal.audit" >/dev/null
 # Check costs in both modes and audit the two host builds that use
 # the verifier's instruction set. Compare raw Release output as well.
 set -- --nonfunc "$core" "$adapter"
-fresh_build "$bin/metal-dev" "$bin/blade1" --mode=dev "$@"
-fresh_build "$bin/metal" "$cc" --mode=release "$@"
+fresh_build "$bin/metal-dev" "$bin/blade1" --internal-dev "$@"
+fresh_build "$bin/metal" "$cc" --internal-release "$@"
 fresh_build "$d/audited" "$cc" build "$@"
 fresh_build "$d/plain" "$cc" build "$core" "$adapter"
 cmp "$d/plain" "$d/audited"
@@ -60,7 +60,7 @@ done
 # Lower one actual declaration, not the output ELF. A stack shortfall is
 # diagnosed by TVal; steps and cumulative allocation by --nonfunc.
 lower_bound emit stack <"$core" >"$d/small.blade"
-fresh_build "$d/small" "$bin/blade1" --mode=dev --nonfunc "$d/small.blade" "$adapter"
+fresh_build "$d/small" "$bin/blade1" --internal-dev --nonfunc "$d/small.blade" "$adapter"
 expect_status 8 "$cc" verify "$d/small" 2>"$d/log"
 grep -F 'declared stack bound exceeded' "$d/log" >/dev/null
 cat "$d/log" >&2
@@ -68,7 +68,7 @@ for budget in heap steps; do
     lower_bound main "$budget" <"$adapter" >"$d/small.blade"
     expected=52
     if [ "$budget" = steps ]; then expected=53; fi
-    expect_status "$expected" "$cc" --mode=release --nonfunc "$core" "$d/small.blade" \
+    expect_status "$expected" "$cc" --internal-release --nonfunc "$core" "$d/small.blade" \
         -o "$d/rejected" 2>"$d/log"
     no_output "$d/rejected" || exit 1
     grep -Fx "$budget budget: main" "$d/log" >/dev/null
@@ -113,8 +113,8 @@ EOF
 fresh_build "$d/probe" "$cc" build --nonfunc "$core" "$d/probe.blade"
 "$d/probe"
 
-fresh_build "$bin/image-fixture" "$bin/blade1" --mode=dev --nonfunc "$fixture"
-fresh_build "$d/fixture-rel" "$cc" --mode=release --nonfunc "$fixture"
+fresh_build "$bin/image-fixture" "$bin/blade1" --internal-dev --nonfunc "$fixture"
+fresh_build "$d/fixture-rel" "$cc" --internal-release --nonfunc "$fixture"
 "$bin/image-fixture" <"$image"
 "$d/fixture-rel" <"$image"
 count=0

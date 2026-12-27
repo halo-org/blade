@@ -20,7 +20,7 @@ program() {
 
 reject() {
     if [ "$#" -eq 2 ]; then program Bad "$2"; fi
-    expect "$1" "$compiler" "$mode" "$d/input" "$d/rejected" "$d/bad.btv"
+    expect "$1" "$compiler" "$action" --certificate="$d/bad.btv" "$d/input" -o "$d/rejected"
     no_output "$d/rejected"
     no_output "$d/bad.btv"
 }
@@ -34,12 +34,12 @@ cmp "$d/expected" "$d/build.roundtrip"
 controls=0
 total=0
 for mode in dev release; do
-    case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
-    fresh_build "$d/std" "$compiler" --mode="$mode" "$@"
+    case $mode in dev) compiler=$boot/blade1; action=--internal-dev ;; release) compiler=$boot/blade_rel; action=build ;; esac
+    fresh_build "$d/std" "$compiler" --internal-"$mode" "$@"
     std=$("$d/std" "$d/$mode.roundtrip")
     test "$std" = "$checked"
     cmp "$d/expected" "$d/$mode.roundtrip"
-    fresh_build "$d/pipeline" "$compiler" --mode="$mode" src/lex.blade src/parse.blade src/fmt.blade \
+    fresh_build "$d/pipeline" "$compiler" --internal-"$mode" src/lex.blade src/parse.blade src/fmt.blade \
         src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade \
         src/solver.blade src/opt.blade src/x64.blade src/elf64.blade src/tval.blade \
         test/blade/support.blade test/blade/compiler.blade
@@ -54,10 +54,10 @@ for mode in dev release; do
     reject 6 '(/ 3 0)'
     reject 6 '(+ 18446744073709551615 1)'
     program Linux '(syscall1 257 0)'
-    expect 46 "$compiler" --mode="$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
+    expect 46 "$compiler" --internal-"$mode" "$d/input" -o "$d/rejected" 2>"$d/error"
     no_output "$d/rejected"
     program Good '(+ 3 6)'
-    "$compiler" "$mode" "$d/input" "$d/$mode" "$d/$mode.btv"
+    "$compiler" "$action" --certificate="$d/$mode.btv" "$d/input" -o "$d/$mode"
     test -s "$d/$mode.btv"
     expect 9 "$d/$mode"
 done

@@ -194,9 +194,12 @@ such as `(checked-slices)` and `(arm64-linux "prefix")` are declarations.
 Manifests use `(rows ...)` and `(source App "app.blade" true)`. The compiler
 still checks the older `meta` syntax; do not mix both styles on a function.
 
-Raw `--mode=dev`, `--mode=release` and `--mode=trace` skip the final machine
-check only when all functions declare bounds. ARM64, Wasm32 and certificate
-builds require explicit bounds.
+Use `blade build --certificate=PATH FILE -o ELF` for a translation
+certificate on a single module in the native subset. This and the ARM64
+and Wasm32 targets require explicit bounds.
+
+`blade trace [FLAGS] INPUTS -o ELF` adds diagnostic instrumentation.
+Use it for testing, not as a verified build.
 
 ## Test what the contract leaves open
 

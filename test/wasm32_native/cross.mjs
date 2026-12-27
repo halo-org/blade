@@ -9,7 +9,7 @@ import {compile, dir, emit, factory} from './harness.mjs';
 const fixture = relative => fileURLToPath(new URL(relative, import.meta.url));
 const kernel = fixture('prefix.blade');
 const compiler = join(dir, 'blade_rel');
-const modes = {dev: '--mode=dev', checked: 'build', release: '--mode=release'};
+const modes = {dev: '--internal-dev', checked: 'build', release: '--internal-release'};
 const native = Object.entries(modes).map(([name, mode]) => {
     const exe = join(dir, 'prefix-' + name);
     emit(compiler, [mode, kernel, fixture('../reference/prefix_main.blade')], exe);
@@ -18,7 +18,7 @@ const native = Object.entries(modes).map(([name, mode]) => {
 });
 const simulator = join(dir, 'prefix-sim'), guest = join(dir, 'prefix-arm64');
 const translated = guest + '.host';
-emit(compiler, ['--mode=dev', fixture('../arm64/sim.blade')], simulator);
+emit(compiler, ['--internal-dev', fixture('../arm64/sim.blade')], simulator);
 emit(compiler, ['build', '--target=arm64', kernel], guest);
 rmSync(translated, {force: true});
 execFileSync(simulator, [guest, translated, '--slices']);

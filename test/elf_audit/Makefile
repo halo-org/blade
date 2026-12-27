@@ -66,7 +66,7 @@ $(BUILD)/tuned-san: $(TUNED) $(HEADERS) | $(BUILD)
 tuned-images: | $(BUILD)
 	../../bootstrap.sh "$(abspath $(BUILD))/compiler"
 	@set -e; for p in $(PROGRAMS); do \
-	    $(BUILD)/compiler/blade_rel --mode=release $(BENCH)/$$p.blade \
+	    $(BUILD)/compiler/blade_rel --internal-release $(BENCH)/$$p.blade \
 	        $(BENCH)/native/$$p.blade $(BENCH)/lib/*.blade -o $(BUILD)/tuned-$$p.elf; \
 	    $(BUILD)/compiler/blade1 verify $(BUILD)/tuned-$$p.elf; \
 	done
