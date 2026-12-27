@@ -8,7 +8,7 @@ No C toolchain, external linker or garbage collector is needed.
 ## Build a word counter
 
 Start at the root of a trusted checkout on a writable filesystem that allows
-execution. You need only POSIX `/bin/sh`, `mkdir`, `chmod` and `cmp`.
+execution. You need only POSIX `/bin/sh`, `mkdir` and `chmod`.
 
 ```sh
 ./bootstrap.sh build
@@ -116,6 +116,6 @@ This tests reproducibility, not correctness.
 `check.sh` checks formatting, imports, seed sizes and agreement between Dev
 and Release audits. The full suite bootstraps again. Expect diagnostics
 from negative tests and a final `PASS`. Tests need `/proc`, about 800 MB and
-`rm`, `mktemp`, `cp`, `cat`, `dd`, `grep`, `ln` and `wc`. Run
+`cmp`, `rm`, `mktemp`, `cp`, `cat`, `dd`, `grep`, `ln` and `wc`. Run
 `./bench/scoreboard.sh --cache` for cold and cached build times. The separate
 [reference suites](test/run_all.py) require Python, Make and C compilers.

@@ -29,17 +29,20 @@ decode() (
     octets=$(printf '\\0%03o' "$@")
     printf '%b' "$octets"
 )
-mkdir -p "$D"
+executable() {
+    for file do [ -x "$file" ] || chmod +x "$file"; done
+}
+[ -d "$D" ] || mkdir -p "$D"
 decode <seed/hex0.hex >"$D/hex0"
-chmod +x "$D/hex0"
+executable "$D/hex0"
 "$D/hex0" < seed/asm0.hex > "$D/asm0"
-chmod +x "$D/asm0"
+executable "$D/asm0"
 "$D/asm0" < lisp/lisp0.asm > "$D/lisp0"
-chmod +x "$D/lisp0"
+executable "$D/lisp0"
 
 set -- src/*.blade
 "$D/lisp0" boot/boot.lisp "$@" -o "$D/blade0"
-chmod +x "$D/blade0"
+executable "$D/blade0"
 
 # Build the first image of each tier in parallel. Wait on failure too,
 # so no background compiler can keep writing after the driver exits.
@@ -49,6 +52,7 @@ trap 'exit 1' HUP INT TERM
 release=$!
 "$D/blade0" --mode=dev "$@" -o "$D/blade1"
 wait "$release"
+executable "$D/blade1" "$D/blade_rel0"
 
 # Verify both first images while rebuilding them. The extra Release
 # build from blade1 must also match the verified Release image.
@@ -61,6 +65,9 @@ from_dev=$!
 "$D/blade1" verify "$D/blade1"
 "$D/blade_rel0" verify "$D/blade_rel0"
 for pid in "$dev" "$release" "$from_dev"; do wait "$pid"; done
-cmp "$D/blade1" "$D/blade2"
-cmp "$D/blade_rel" "$D/blade_rel0"
-cmp "$D/blade_rel" "$D/blade_rel2"
+executable "$D/blade2" "$D/blade_rel" "$D/blade_rel2"
+
+# Require the final marker too. Lisp0 accepts an empty program.
+fixed=$("$D/lisp0" boot/fixed.lisp "$D/blade1" "$D/blade2" \
+    "$D/blade_rel" "$D/blade_rel0" "$D/blade_rel2")
+[ "$fixed" = 1 ] || { echo 'incomplete fixed-point check' >&2; exit 1; }

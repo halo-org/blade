@@ -44,6 +44,24 @@ checks=$("$vm" "$suite")
 
 empty=$d/empty
 : >"$empty"
+fixed() {
+    rc=$1; shift
+    expect_status "$rc" "$vm" boot/fixed.lisp "$@" >"$d/result" 2>"$d/log" || {
+        cat "$d/log" >&2; exit 1
+    }
+    checks=$((checks+1))
+}
+a=$d/a b=$d/b
+printf 'a\000b' >"$a"
+printf 'a\000c' >"$b"
+fixed 0 "$a" "$a" "$b" "$b" "$b"
+read -r ok <"$d/result" && [ "$ok" = 1 ] || exit 1
+fixed 1 "$a" "$b" "$b" "$b" "$b"
+fixed 1 "$a" "$a" "$b" "$empty" "$b"
+fixed 1 "$a" "$a" "$b" "$b" "$a"
+fixed 1 "$a" "$a" "$b" "$b" "$d/missing"
+fixed 1 /dev/zero /dev/zero "$b" "$b" "$b"
+
 programs=0
 runs=0
 run() {
