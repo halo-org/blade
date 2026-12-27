@@ -173,6 +173,25 @@ for mode in dev release; do
     for case in heap product dynamic guarded-product; do reject "$case" 52 'heap budget'; done
     for case in steps overflow recursion-cost header-call; do reject "$case" 53 'steps budget'; done
     reject cycle 54 'recursive call cycle'
+    # Between positivity and preflight c.calls holds one unresolved target
+    # per call site. A ready second target can fail even if the first stalls.
+    for steps in 12 13; do
+        cat >"$tmp/pending.blade" <<END
+(module Pending (export main) (import)
+  (fn main (params) u64 (bounds (stack 65536) (steps $steps))
+    (body (call peer) (call leaf) 0))
+  (fn peer (params) u64 (bounds (stack 128) (steps 3)) (body (main)))
+  (fn leaf (params) u64 (bounds (stack 128) (steps 6)) (body 0)))
+END
+        if [ "$steps" = 12 ]; then
+            reject pending 53 'steps budget' "$tmp/pending.blade"
+            test "$message" = 'steps budget: main'
+            grep -Fq 'requires at least 13 steps' "$tmp/err"
+        else
+            reject pending 54 'recursive call cycle' "$tmp/pending.blade"
+            test "$message" = 'recursive call cycle: peer'
+        fi
+    done
     for case in stagnant overshoot recurse; do reject "$case" 55 'decreases certificate rejected'; done
     # The ordinary verifier deliberately leaves struct clauses as metadata.
     # Require the additional proof gate to reject the intended obligation.
