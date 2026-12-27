@@ -57,7 +57,7 @@ def module_cases(tmp, compiler, mode):
     app.write_text(f'''(module App (export main) (import PairLib)
       (fn main (params) u64 (uses linux) {BOUNDS}
         (body (let p (make 12)) (let a (mmap 8))
-          (put a 1 (field p right)) (return (+ (field p left) (at a (argc)))))))''')
+          (set! (at a 1) (field p right)) (return (+ (field p left) (at a (argc)))))))''')
     previous = None
     for n in (3, 37):
         lib.write_text(f'''(module PairLib (export Pair make) (import)
@@ -103,7 +103,7 @@ def module_cases(tmp, compiler, mode):
     app.write_text('''(module Demo (export main) (import)
       (struct S (layout 8 8) (inv (<= self.x 10)) (x u64 0))
       (fn main (params) u64 (bounds (stack 256) (steps 128))
-        (body (var r S) (set! r.x 5) (let r.x 7) (return (+ r.x (field r x))))))''')
+        (body (let (mut r) (type S)) (set! r.x 5) (let r.x 7) (return (+ r.x (field r x))))))''')
     run(*cmd, '--nonfunc', app, '-o', out)
     run(out, expected=12)
     out.unlink()
@@ -146,7 +146,7 @@ def operand_cases(tmp, compiler):
     ns = range(1, 19)
     params = ' '.join(f'(p{i} u64)' for i in ns)
     args = ' '.join(map(str, ns))
-    copies = ' '.join(f'(var x{i} u64 p{i})' for i in ns)
+    copies = ' '.join(f'(let (mut x{i}) (type u64 p{i}))' for i in ns)
     tests = [f'(== x{i} {i})' for i in ns] + [
         '(== (+ x1 127) 128)', '(== (- x5 4) 1)', '(== (* x3 42) 126)',
         '(== (& x7 5) 5)', '(== (| x5 2) 7)', '(== (^ x7 5) 2)',
@@ -168,8 +168,10 @@ def operand_cases(tmp, compiler):
     source = tmp / 'operands.blade'
     source.write_text(f'''(module Operands (export main) (import)
       (fn test (params {params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
-        (body {copies} (var a i8 255) (var b i16 65535) (var c i32 4294967295)
-              (var d u16 65535) (var buf (array u16 4)) (put buf 3 d)
+        (body {copies} (let (mut a) (type i8 (i8 255))) (let (mut b) (type i16 (i16 65535)))
+              (let (mut c) (type i32 (i32 4294967295)))
+              (let (mut d) (type u16 65535))
+              (let (mut buf) (type (array u16 4))) (set! (at buf 3) d)
               {checks} (return 0)))
       (fn main (params) u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
         (body (return (test {args})))))''')

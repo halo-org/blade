@@ -114,13 +114,13 @@ function example(name, source) {
 }
 const prefix = '(uses) (bounds (stack 4096) (heap 0) (steps 1000000))';
 const fixture = body => '(module Test (export run) (import) (fn run (params (p u32)) u32 ' + prefix + ' (body ' + body + ')))';
-const wide = '(var x u32 p)' + '(set! x (+ x 1))'.repeat(2500) + '(return x)';
+const wide = '(let (mut x) (type u32 p))' + '(set! x (+ x 1))'.repeat(2500) + '(return x)';
 assert.equal(example('wide', fixture(wide)).run(-1), 2499);
 const control = example('control', '(module Test (export run reset) (import) ' +
     '(fn run (params (n u32)) u32 ' + prefix +
     ' (body (if (or (== n 0) (== (/ 7 n) 1)) (body (return (later 0x80000000))) (body (return (later 0xffffffff))))))' +
     '(fn later (params (x u32)) u32 ' + prefix + ' (body (return (^ x 64))))' +
-    '(fn reset (params (dst (mut-slice u8))) unit ' + prefix + ' (body (put dst 1 512) (return unit))))');
+    '(fn reset (params (dst (mut-slice u8))) unit ' + prefix + ' (body (set! (at dst 1) 512) (return unit))))');
 assert.equal(control.run(0), 0x80000000 ^ 64);
 assert.equal(control.run(5), 0x80000000 ^ 64);
 assert.equal(control.run(2), -1 ^ 64);
@@ -128,7 +128,7 @@ const u8 = new Uint8Array(control.memory.buffer);
 u8.fill(3, 0, 4); control.reset(1);
 assert.deepEqual([...u8.slice(0, 4)], [3, 3, 0, 3]);
 trap(() => control.reset(u8.length), u8);
-const captured = example('captured', fixture('(var x u32 p) (var count u32 0) ' +
+const captured = example('captured', fixture('(let (mut x) (type u32 p)) (let (mut count) (type u32 0)) ' +
     '(for i 0 x (body (set! x 0) (set! count (+ count 1)))) (return count)'));
 assert.equal(captured.run(0), 0);
 assert.equal(captured.run(20), 20);
@@ -159,12 +159,13 @@ assert.deepEqual([traps, rejections], [1, 14]);
 console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
 
 // Linear operations require an explicit memory ABI and exact operand types.
-const raw = body => fixture(body).replace('(import)', '(import) (meta linear-memory true)');
-const linear = example('linear', raw('(call store32 p 1 0x89abcdef) (call memory-copy (+ p 2) (+ p 1) 4) ' +
+const linearProgram = body => fixture(body).replace('(import)', '(import) (linear-memory)');
+const linear = example('linear', linearProgram('(store32 p 1 0x89abcdef) (memory-copy (+ p 2) (+ p 1) 4) ' +
     '(return (signed-lt (load32 p 2) 0))'));
 assert.equal(linear.run(13), 1);
 assert.deepEqual([...new Uint8Array(linear.memory.buffer, 14, 5)], [239,239,205,171,137]);
 trap(() => linear.run(-1), new Uint8Array(linear.memory.buffer));
+const raw = body => fixture(body).replace('(import)', '(import) (meta linear-memory true)');
 for (const source of [fixture('(return (load32 p 0))'),
         raw('(return (load32 p p))'), raw('(return (load32 p 1 2))'),
         raw('(return (load64 p 0))'), raw('(call store64 p 0 3) (return 1)'),
@@ -176,7 +177,7 @@ console.log('linear_memory=true typed_rejections=10');
 
 // A forwarded local can cross pushes of other locals, but never a trap,
 // memory access, branch, or a set of one of its dependencies.
-const forwarded = example('forwarded', raw('(let x (load32 p 0)) (call store32 p 4 x) (return (+ x 3))'));
+const forwarded = example('forwarded', linearProgram('(let x (load32 p 0)) (store32 p 4 x) (return (+ x 3))'));
 const stored = new DataView(forwarded.memory.buffer);
 stored.setUint32(5, 91, true);
 assert.equal(forwarded.run(5), 94);
@@ -191,24 +192,24 @@ for (const p of [0, 127, 65536, -1]) {
     const x = p+2, y = Math.imul(x, x);
     assert.equal(scheduled.run(p), (p+9+(y^p)-x-y)|0);
 }
-const reload = example('reload', raw('(let x (load32 p 0)) (let y (+ p 4)) (call store32 p 0 y) ' +
+const reload = example('reload', linearProgram('(let x (load32 p 0)) (let y (+ p 4)) (store32 p 0 y) ' +
     '(return (- (load32 p 0) x))'));
 new DataView(reload.memory.buffer).setUint32(5, 91, true);
 assert.equal(reload.run(5), 9-91);
 const eager = example('eager', fixture('(let x (/ 7 p)) (let y (+ 5 p)) (return (and (!= p 0) (+ x y)))'));
 trap(() => eager.run(0));
-const guards = example('guards', fixture('(var s u32 0) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
-    '(body (var z u32 0) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
+const guards = example('guards', fixture('(let (mut s) (type u32 0)) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
+    '(body (let (mut z) (type u32 0)) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
 assert.equal(guards.run(0), 0);
 assert.equal(guards.run(5), 15);
 assert.equal(guards.run(60), 0);
-assert.equal(example('normalized', fixture('(var n u32 0) (while (> p 0) ' +
+assert.equal(example('normalized', fixture('(let (mut n) (type u32 0)) (while (> p 0) ' +
     '(body (set! n (+ n 1)) (set! p (- p 1)))) (return (!= n 0))')).run(7), 1);
 console.log('local_forwarding=true loop_guards=true');
 
 // Splitting a zero assignment must not exceed the local limit or change the
 // value carried by a loop. A new outer local must not inherit a dead slot.
-assert.equal(example('split', fixture('(var acc u32 p) (for i 0 3 (body (let tmp (+ i acc)) ' +
+assert.equal(example('split', fixture('(let (mut acc) (type u32 p)) (for i 0 3 (body (let tmp (+ i acc)) ' +
     '(set! acc tmp))) (let old acc) (set! acc 0) (return (+ old acc))')).run(15), 18);
 assert.equal(example('full', fixture('(let x 0)'.repeat(126) + '(set! p 0) (return p)')).run(7), 0);
 
@@ -233,9 +234,9 @@ for (const n of [64, 8192, 1048576, 134217728]) {
     for (const x of [0, n-1, n, n+1, 0xffffffff])
         assert.equal(run(x), (x + n) ^ (x >= n ? 2 : 1));
 }
-assert.equal(example('offset', raw('(call memory-fill p 511 1) (call store8 0 128 448) ' +
+assert.equal(example('offset', linearProgram('(memory-fill p 511 1) (store8 0 128 448) ' +
     '(return (+ (load8 1 127) (load8 p 0)))')).run(10), 447);
-const offsetTrap = example('offset-trap', raw('(return (load8 62 4294967295))'));
+const offsetTrap = example('offset-trap', linearProgram('(return (load8 62 4294967295))'));
 trap(() => offsetTrap.run(0));
 console.log('signed_boundaries=true exact_memarg=true');
 
@@ -307,7 +308,7 @@ for (const addr of [data.byteLength - 11, -1])
 const record = (layout, body) => fixture(body).replace('(p u32)', '(p (ref T))')
     .replace('(import)', '(import) (struct T ' + layout + ')');
 const scalar = '(layout 4 4) (x u32 0)';
-assert.equal(example('field', record(scalar, '(set! (field p x) 123) (return (field p x))')).run(9), 123);
+assert.equal(example('field', record(scalar, '(set! p.x 123) (return p.x)')).run(9), 123);
 for (const layout of ['(layout 4 4) (x u32 4)', '(layout 8 4) (x u32 2)',
                       '(layout 8 4) (x u32 0) (x u32 4)', '(layout 8 4) (x u32 0) (y u8 1)',
                       '(layout 8 4) (x u64 0)', '(layout 8 1) (x u32 0)',
