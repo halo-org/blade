@@ -1,5 +1,5 @@
 (module Manifest
-  (export Plan Provider plan-rows select-row)
+  (export Plan Provider plan-rows plan-catalog select-row)
   (import Lex Parse Diag)
 
   (meta selection
@@ -304,9 +304,9 @@
       (put dst size 0)
       (return "")))
 
-  (fn sources (params (p (ref Plan)) (all bool) (output (slice u8))) unit
+  (fn sources (params (p (ref Plan)) (catalog bool) (all bool) (output (slice u8))) unit
     (uses linux (write p) (read output))
-    (bounds (stack 1128) (steps 576460752303423488))
+    (bounds (stack 1144) (steps 576460752303423488))
 
     (body
       (let file p.file)
@@ -317,8 +317,10 @@
           (set! prefix (- prefix 1))))
 
       (let dir (window file 0 prefix))
-      (var i u64 (end p 4))
+      (var i u64 4)
+      (when (not catalog) (body (set! i (end p i))))
       (var count u64 0)
+      (var offset u64 0)
       (while (< i (len p.tree))
         (decreases (- (len p.tree) i))
         (body
@@ -326,24 +328,33 @@
           (call reject p
             (or
               (!= (kind p i) 39)
-              (or (< stop (+ i 5)) (not (same (word p (+ i 1)) "source")))) i
+              (or (< stop (+ i 4)) (not (same (word p (+ i 1)) "source")))) i
             "expected meta source" file
-            "source entries must be '(meta source ModuleName \"path.blade\" PRED)'")
+            "source entries must start with '(meta source ModuleName \"path.blade\" ...)'")
           (call reject p
-            (or
-              (!= (kind p (+ i 2)) TokName)
-              (or (!= (kind p (+ i 3)) TokBytes) (!= (end p (+ i 4)) stop))) i
+            (or (!= (kind p (+ i 2)) TokName) (!= (kind p (+ i 3)) TokBytes)) i
             "invalid source declaration" file
-            "format is '(meta source ModuleName \"relative/path.blade\" PRED)'")
+            "give a module name and a quoted relative path")
+          (if catalog
+            (body
+              (call reject p
+                (!= stop (+ i 4)) i "unexpected catalog predicate" file
+                "use '(meta source ModuleName \"relative/path.blade\")'"))
+            (body
+              (call reject p
+                (or (== stop (+ i 4)) (!= (end p (+ i 4)) stop)) i
+                "invalid source declaration" file
+                "format is '(meta source ModuleName \"relative/path.blade\" PRED)'")))
           (call reject p (>= count (len p.files)) 0 "too many sources" file "")
           (let f (ref (at p.files count)))
           (set! f.name (word p (+ i 2)))
           (let literal (word p (+ i 3)))
           (let rel (window literal 1 (- (len literal) 2)))
-          (let dst (window p.paths (* count 4096) 4096))
+          (let dst (window p.paths offset 4096))
           (let error (make-path dst dir rel))
           (call reject p (!= (len error) 0) 0 error literal "")
           (set! f.path (window dst 0 (+ prefix (len rel))))
+          (set! offset (+ offset (+ (len f.path) 1)))
           (call reject p
             (or (same f.path file) (same f.name (word p 1))) 0 "cyclic manifest" f.path
             "")
@@ -351,12 +362,19 @@
           (for j 0 count
             (invariant (<= j count))
             (body
-              (call reject p
-                (same (field (at p.files j) path) f.path)
-                (+ i 3) "duplicate source path" f.path
-                "each source file path may appear only once in a manifest")))
+              (let prev (ref (at p.files j)))
+              (when (and catalog (same prev.name f.name))
+                (body
+                  (call reject p true
+                    (+ i 2) "duplicate catalog entry" f.name
+                    "each module must have exactly one catalog entry")))
+              (when (same prev.path f.path)
+                (body
+                  (call reject p true
+                    (+ i 3) "duplicate source path" f.path
+                    "each source file path may appear only once in a manifest")))))
 
-          (set! f.mask (predicate p (+ i 4)))
+          (when (not catalog) (body (set! f.mask (predicate p (+ i 4)))))
           (call reject p
             (and all (== f.mask 0))
             (+ i 4) "uncovered source" f.path
@@ -368,9 +386,23 @@
       (set! p.files (window p.files 0 count))
       (return unit)))
 
+  (fn plan-catalog (params (p (ref Plan))) unit
+    (uses linux (write p))
+    (bounds (stack 1192) (steps 720575940379279360))
+    (spec
+      (requires (>= (len p.tree) 4) (>= (len p.paths) (* 4096 (len p.files))))
+      (ensures (> (len p.files) 0) (<= (len p.files) (len (old p.files)))))
+
+    (body
+      (call reject p
+        (or (== (kind p 2) TokPure) (or (!= (end p 2) 3) (!= (end p 3) 4))) 0
+        "expected empty catalog export/import" p.file "")
+      (call sources p true false "")
+      (return unit)))
+
   (fn plan-rows (params (p (ref Plan)) (first u64) (limit u64) (inspect bool)) unit
     (uses linux (write p))
-    (bounds (stack 1368) (steps 720575940379279360))
+    (bounds (stack 1392) (steps 720575940379279360))
     (spec
       (requires (parsed-matrix p) (<= (+ first 3) limit) (<= limit (argc)))
       (ensures
@@ -428,7 +460,7 @@
         "check the row names and targets defined in '(meta rows ...)'")
       (var output (slice u8) "")
       (when (not inspect) (body (set! output (argv (+ limit 1)))))
-      (call sources p all output)
+      (call sources p false all output)
       (return unit)))
 
   (fn select-row (params (p (ref Plan)) (index u64) (inspect bool)) unit
