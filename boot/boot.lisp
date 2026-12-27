@@ -292,7 +292,10 @@
     (if (short-block size)
       (begin (le 0xc0ef0f66 4) (le 0x007f0ff3 4) ; pxor xmm0,xmm0; movdqu [rax],xmm0
         (le 0x407f0ff3 4) (byte (- size 16)))
-      (begin (le 0xb9c031c78948 6) (dword size) (le 0xaaf3 2))) off)))
+      ; Zero one dword or qword in place without setting up REP STOSB.
+      (if (= size 4) (le 0xc7 6) ; mov dword [rax],0
+        (if (= size 8) (le 0xc748 7) ; mov qword [rax],0
+          (begin (le 0xb9c031c78948 6) (dword size) (le 0xaaf3 2))))) off)))
 ; A fresh word binding leaves its value in RAX. Invalidate on loop entry as well as emission.
 (define held #f) (define held-offset 0)
 (define local (lambda (name t off) (set! env (bind name (cons t off) env))))
@@ -368,10 +371,16 @@
   (if op (le (second op) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3)))))
 (define indexed (lambda (n)
   (emit-index n (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48))))))
-(define index-from (lambda (elem i)
-  (typed 'u64 i) (le 0xd039485a59 5) (guard 0x83) ; pop base, count; cmp index, count
-  (indexed (width elem)) elem))
-(define index-address (lambda (x) (index-from (push-sequence (effective (expr (second x)))) (third x))))
+; A local or a small literal needs only RAX. Keep the captured sequence
+; in RCX:RDX there, but spill it before any general index expression.
+; As for short-operand, keep the original peak in leaf functions.
+(define index-from (lambda (t i)
+  (if (if (= calls entry-calls) #f (if (symbol? i) (local-slot i) (small i)))
+    (begin (unpack t) (le 0xc18948 3) (typed 'u64 i)) ; mov rcx,rax
+    (begin (push-sequence t) (typed 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
+  (le 0xd03948 3) (guard 0x83) ; cmp index,count
+  (indexed (width (second t))) (second t)))
+(define index-address (lambda (x) (index-from (effective (expr (second x))) (third x))))
 (define select-indexed (lambda (x value t)
   (if (null? (rest3 x)) (if value (load t) t) (field-at x value t (fourth x)))))
 (define indexed-place (lambda (x value) (select-indexed x value (index-address x))))
@@ -525,9 +534,15 @@
   (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form x s) emit))))
 (define emit-name (lambda (x p emit)
   (if p (emit-constant (rest2 p) emit) (emit-dotted x (symbol->bytes x) emit))))
+; Comparison operands can feed CMP directly after the first call. Only
+; full words qualify for a frame operand: narrower locals need extension.
+(define word-operand (lambda (b emit)
+  (if (if (= calls entry-calls) #f (= emit compare-small))
+    (begin (offset 0x453b48 (cdr b)) (car b)) ; cmp rax,[rbp+off]
+    (push-slot (cdr b) (car b)))))
 (define push-name (lambda (x b t emit)
   (if (builtin? x) #f
-    (if b (if (if (word? t) (word? (car b)) #f) (push-slot (cdr b) (car b)) #f)
+    (if b (if (if (word? t) (word? (car b)) #f) (word-operand b emit) #f)
       (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
         (emit-name x (find-name x) emit) #f)))))
 (define push-simple (lambda (t x emit)
@@ -542,9 +557,15 @@
 (define inputs (lambda (a b) (rhs a b (push-simple 'literal b push-small))))
 (define compare (lambda (t) (le 0xc83948 3) t))
 (define compare-small (lambda (n t)
-  (if (if (= n 0) (not (signed t)) #f) 'zero (push-small n t))))
+  (if (if (= n 0) (not (signed t)) #f) 'zero
+    (if (= calls entry-calls) (push-small n t)
+      (begin (le (+ 0xf88348 (* n 0x1000000)) 4) t))))) ; cmp rax,imm8
+(define compare-type (lambda (t b operand)
+  (if (= operand 'zero) (test t)
+    (if (if operand (not (= calls entry-calls)) #f)
+      (if (= t 'literal) operand t) (compare (rhs t b operand))))))
 (define compare-cc (lambda (op t b operand)
-  (if (signed (if (= operand 'zero) (test t) (compare (rhs t b operand)))) (third op) (second op))))
+  (if (signed (compare-type t b operand)) (third op) (second op))))
 (define cmp (lambda (op t b)
   (compare-cc op t b (if (= b 0) 'zero (push-simple 'literal b compare-small)))))
 (define fold-list (lambda (k acc args fuel)
