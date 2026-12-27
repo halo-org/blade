@@ -44,7 +44,9 @@ With `--status`, [Kernel](src/kernel.blade) replays proofs. Here
 `ensures [proved] (<= result 1)` limits the return values of `App.app` and
 `LinuxHost.main`. It says nothing about the printed counts. A proved `requires`
 covers supplied calls, not future clients. `--strict` exits 6 for unproved
-exported contracts or struct invariants.
+exported contracts or struct invariants. Proofs assume well-typed code.
+When auditing files directly, use `audit --strict --std` from the checkout
+root to check function bodies too, even in a library without `main`.
 
 A `(by name)` label alone proves nothing. Inside `proof`, `show` and `assert`
 are unsupported: `audit --status`, `audit --strict` and `build --nonfunc`
@@ -64,12 +66,21 @@ an image matches its source. Raw `--mode=dev`, `--mode=release` and
 ## Write and build your own program
 
 Use one [module](grammar/blade.ebnf) per file. Put the operator first, as in
-`(+ c.bytes size)`. A final expression in a function body returns its value:
+`(+ c.bytes size)`. A function or effect handler method can end with a value.
 `(body (+ x y))` and `(body (return (+ x y)))` compile to the same code.
 Use `return` inside nested blocks or to exit early.
 
+For an opaque record, declare `(type Meter Rep)` and `(struct Rep (n u64))`.
+Export `Meter` and functions to construct and read it. Keep `Rep` private.
+Other modules can copy a `Meter` but cannot construct one from fields,
+create one by zero initialization or access `m.n`.
+
 Declare `bounds` on each function. Audit requires a
 `spec` on exported functions. Keep storage alive while slices refer to it.
+A read-only slice parameter cannot be reassigned. For a byte slice `s`,
+use `(var rest (slice u8) s)` and reassign `rest`. The copy contains the
+address and length, not the bytes.
+
 Blade specializes [generics](test/blade/generics_fn.blade) and
 [effect handlers](test/effects/contract.blade) at compile time
 without a dispatch table.
