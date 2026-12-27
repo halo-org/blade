@@ -1736,7 +1736,15 @@
     call byte_length
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     cmp rdx, rcx
-    db 0x75 db 2  # rel8 jne bytes_result
+    db 0x75 db 16  # rel8 jne bytes_result
+# For fewer than eight bytes SHR sets ZF and CMPSQ does not change it.
+    shr rcx, 3
+    db 0xf3 db 0x48 db 0xa7  # repe cmpsq
+    db 0x75 db 7  # rel8 jne bytes_result
+# Matched words leave RCX zero. Compare only the remaining bytes, not
+# uninitialized padding after the NUL. For an empty tail AND sets ZF.
+    db 0x88 db 0xd1  # mov cl,dl
+    db 0x80 db 0xe1 db 7  # and cl,7
     db 0xf3 db 0xa6  # repe cmpsb
 :bytes_result
     jmp eq_result
@@ -1854,18 +1862,19 @@
 # guaranteed trailing NUL. Reject embedded terminators before openat.
 :filename
     call byte_length
-    db 0x74 db 39  # rel8 je io_error
+    db 0x74 db 35  # rel8 je io_error
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     mov rdi, rsi
     xor rax, rax
     db 0xf2 db 0xae  # repne scasb
-    db 0x74 db 25  # rel8 je io_error
+    db 0x74 db 21  # rel8 je io_error
     mov rdi, rsi
     ret
 
 :strlen
+    db 0x6a db 255  # push -1
+    pop rcx
     push rdi
-    mov rcx, -1
     xor rax, rax
     db 0xf2 db 0xae  # repne scasb
     not rcx
@@ -1879,14 +1888,15 @@
 
 :open_path
     mov rsi, rdi
-    mov rdi, -100  # AT_FDCWD
+    db 0x6a db 156  # push -100 (AT_FDCWD)
+    pop rdi
     push r10
     mov r10, 493  # 0755 for new outputs
     mov rax, 257
     syscall
     pop r10
     test rax, rax
-    db 0x7c db 207  # rel8 jl io_error
+    db 0x7c db 211  # rel8 jl io_error
     mov rdi, rax
     ret
 :close_fd
@@ -1894,7 +1904,7 @@
     pop rax
     syscall
     test rax, rax
-    db 0x7c db 193  # rel8 jl io_error
+    db 0x7c db 197  # rel8 jl io_error
     ret
 
 # Return the input base in rdi and the number of bytes in rcx.
@@ -1911,7 +1921,7 @@
     cmp rax, -4
     db 0x74 db 231  # rel8 je Lread
     test rax, rax
-    db 0x7c db 149  # rel8 jl io_error
+    db 0x7c db 153  # rel8 jl io_error
     db 0x74 db 5  # rel8 je Leof
     add rsi, rax
     db 0xeb db 219  # rel8 jmp Lread
@@ -2048,7 +2058,7 @@
     jb stack_error
     call kind
     test r11, r11
-    db 0x74 db 95  # rel8 je Ldecimal
+    db 0x74 db 92  # rel8 je Ldecimal
 # Immediate odd tags index adjacent two-byte strings, starting at NIL=1.
     cmp rax, 5
     db 0x77 db 17  # rel8 ja display_object
@@ -2062,23 +2072,24 @@
     db 0x72 db 36  # rel8 jb Lprocedure
     mov rdx, [rax-1]
     cmp r11, 2  # PAIR
-    db 0x74 db 119  # rel8 je Lprint_pair
+    db 0x74 db 113  # rel8 je Lprint_pair
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     cmp r11, 6  # BYTES
-    db 0x74 db 35  # rel8 je Lraw
+    db 0x74 db 32  # rel8 je Lraw
     cmp r11, 4  # SYMBOL
-    db 0x74 db 25  # rel8 je Lname
+    db 0x74 db 22  # rel8 je Lname
     cmp r11, 8  # VECTOR
     je Lprint_vector
 :Lprocedure
     lea rsi, func_text
     db 0x6a db 12  # push 12
     pop rdx
-    jmp stdout
+    db 0xeb db 8  # rel8 jmp display_bytes
 :Lname
     add rsi, 16
 :Lraw
     shr rdx, 8
+:display_bytes
     jmp stdout
 :Ldecimal
     sar rax, 1
@@ -2104,7 +2115,7 @@
 :Lnum_out
     mov rdx, 0x809020  # number+32
     sub rdx, rsi
-    jmp stdout
+    db 0xeb db 189  # rel8 jmp display_bytes
 :Lprint_pair
     test rdx, rdx
     jl show_cycle
