@@ -8133,9 +8133,6 @@
       (call reason c id status 52 "heap budget: "
         "function or allocation exceeds declared heap budget at \nexceeds '(heap ...)' budget or has dynamic allocation size"
         "declare a sufficient constant '(heap BYTES)' bound in '(bounds ...)' and use static mmap sizes")
-      (call reason c id status 53 "steps budget: "
-        "function or loop exceeds declared steps budget at \nexceeds '(steps ...)' budget or has unbounded iteration cost"
-        "increase '(steps N)' in '(bounds ...)' or ensure loop bounds are statically finite")
       (call reason c id status 54 "recursive call cycle: "
         "unbounded recursive call cycle involving \nrecursive call without valid termination proof"
         "add a '(proof (decreases param))' clause for single-branch unsigned recursion or remove the cycle")
@@ -8144,6 +8141,34 @@
         "ensure the recursive/loop step subtracts a positive constant within the guarded rank range")
       (call exit-group status)
       (return unit)))
+
+  (fn reject-steps
+    (params (c (ref Driver)) (d u64) (site u64) (problem (slice u8)) (help (slice u8)))
+    unit
+    (uses linux (read c problem help))
+    (bounds (stack 712) (steps 1610612736))
+
+    (body
+      (let id (+ d 1))
+      (call diag-write "steps budget: ")
+      (call write-line (word c id))
+      (call diag-header-item 53 "cannot bound step cost of function " (word c id) "")
+      (call diag-node c site problem)
+      (call diag-node-sec c id "function declared here")
+      (call diag-help help)
+      (call exit-group 53)
+      (return unit)))
+
+  (fn reject-limit
+    (params (c (ref Driver)) (d u64) (key u64) (status u64) (problem (slice u8))) unit
+    (uses linux (read c problem))
+    (bounds (stack 976) (steps 4294967296))
+
+    (body
+      (when (== status 52) (body (return (reject c key 52))))
+      (return
+        (reject-steps c d key problem
+          "bind '(let n (len ...))' or '(let n (u64 ...))', then check '(assert (<= n N))' with a literal N before '(for i 0 n ...)'"))))
 
   (fn reject-budget
     (params
@@ -8154,11 +8179,17 @@
       (repeat u64)
       (status u64)) unit
     (uses linux (read c acc))
-    (bounds (stack 776) (steps 1073741824))
+    (bounds (stack 872) (steps 2147483648))
 
     (body
       (let fn-id acc.fn-id)
       (let id (+ 1 fn-id))
+      (when (and (== status 53) (!= acc.unguarded 0))
+        (body
+          (return
+            (reject-steps c fn-id acc.unguarded
+              "no loop bound below the u64 maximum was proved"
+              "guard the bound before the loop with '(assert (<= n N))' or '(when (> n N) (body (return ...)))' for a literal N"))))
       (var cost u64 ticks)
       (var used u64 acc.ticks)
       (if (== status 52)
@@ -8182,7 +8213,11 @@
         (body
           (call diag-header-item 53 "function "
             (word c id) " exceeds declared steps budget")
+          (when (!= loc id) (body (set! loc (- (next c loc) 1))))
           (call diag-node c loc "declared steps budget exceeded")
+          (when (!= acc.loop 0)
+            (body
+              (call diag-node-sec c acc.loop "while accounting for this loop")))
           (call diag-write "  = note: declared steps budget is ")
           (call write-u64 acc.work)
           (call diag-write " steps")))
@@ -8204,13 +8239,19 @@
               (call write-u64 need)
               (call diag-write "\n"))
             (body
-              (call diag-write ", required total overflows u64\n"))))
+              (call diag-write ", required total overflows u64\n")
+              (when (== status 53)
+                (body
+                  (call diag-help
+                    "reduce the total work; no u64 step budget can cover it"))))))
         (body
           (if (== status 52)
             (body
               (call diag-write ", required allocation product overflows u64\n"))
             (body
-              (call diag-write ", required step product overflows u64\n")))))
+              (call diag-write ", required step product overflows u64\n")
+              (call diag-help
+                "reduce the iteration count or the work per iteration")))))
       (call exit-group status)
       (return unit)))
 
@@ -8309,6 +8350,8 @@
     (space u64)
     (work u64)
     (depth u64)
+    (loop u64)
+    (unguarded u64)
     (waiting bool))
 
   (fn slot (params (c (ref Driver)) (fn-id u64) (tag u64)) u64
@@ -8338,7 +8381,7 @@
     (params (c (ref Driver)) (acc (ref Account)) (bytes u64) (ticks u64) (repeat u64))
     unit
     (uses linux (read c) (write acc))
-    (bounds (stack 840) (steps 2147483648))
+    (bounds (stack 936) (steps 4294967296))
 
     (body
       (when (not (fits-cost acc.allocated bytes repeat acc.space))
@@ -8455,7 +8498,7 @@
 
   (fn limit-decl (params (c (ref Driver)) (d u64) (key u64) (status u64)) u64
     (uses linux (read c))
-    (bounds (stack 1072) (steps 281474976710656))
+    (bounds (stack 1128) (steps 281474976710656))
 
     (body
       (var decl u64 0)
@@ -8467,7 +8510,8 @@
             (body
               (when (or (!= decl 0) (not (equal (word c (+ p 1)) "u64")))
                 (body
-                  (call reject c key status)))
+                  (call reject-limit c d key status
+                    "loop bound must be a unique u64 parameter")))
               (set! decl p)))
           (set! p (next c p))))
 
@@ -8480,7 +8524,8 @@
             (body
               (when (or (or (== k 48) (== k 51)) (or (== k TokFor) (== k 60)))
                 (body
-                  (call reject c key status)))
+                  (call reject-limit c d key status
+                    "loop bound is mutable, aliased or shadowed")))
               (when (== k 38)
                 (body
                   (let init (+ i 2))
@@ -8488,19 +8533,26 @@
                     (and (== (kind c init) TokHead) (equal (word c init) "u64")))
                   (when (or (!= decl 0) (not (or (== (kind c init) 37) cast)))
                     (body
-                      (call reject c key status)))
+                      (call reject-limit c d key status
+                        "loop bound requires a unique let binding initialized with len or u64")))
                   (set! decl i)))))))
 
-      (when (== decl 0) (body (call reject c key status)))
+      (when (== decl 0)
+        (body
+          (call reject-limit c d key status
+            "loop bound has no eligible local binding")))
       (return decl)))
 
   (fn ceiling (params (c (ref Driver)) (d u64) (key u64) (status u64)) u64
     (uses linux (read c))
-    (bounds (stack 1248) (steps 562949953421312))
+    (bounds (stack 1288) (steps 562949953421312))
 
     (body
       (when (== (kind c key) TokInteger) (body (return (number c key))))
-      (when (!= (kind c key) TokName) (body (call reject c key status)))
+      (when (!= (kind c key) TokName)
+        (body
+          (call reject-limit c d key status
+            "loop upper bound must be an integer literal or a name")))
       (let decl (limit-decl c d key status))
       (let start (last-child c d))
       (var visible bool (< decl start))
@@ -8541,17 +8593,20 @@
                               (when (< n limit) (body (set! limit n)))))))))
                   (set! j (next c j))))))))
 
-      (when (not visible) (body (call reject c key status)))
+      (when (not visible)
+        (body
+          (call reject-limit c d key status "loop bound is not visible here")))
       (return limit)))
 
   (meta counted-limits
     "The backend snapshots both bounds once as unsigned words. A variable start can only reduce the trip count, so use zero as its lower bound. Admit atoms only: skipping a header expression with a call would hide its heap and step charges.")
 
-  (fn iterations (params (c (ref Driver)) (fn-id u64) (id u64)) u64
-    (uses linux (write c))
-    (bounds (stack 1616) (steps 1125899906842624))
+  (fn iterations (params (c (ref Driver)) (acc (ref Account)) (id u64)) u64
+    (uses linux (write c acc))
+    (bounds (stack 1632) (steps 1125899906842624))
 
     (body
+      (let fn-id acc.fn-id)
       (let loop-body (last-child c id))
       (let a (+ id 1))
       (let counted (== (kind c id) TokFor))
@@ -8565,15 +8620,26 @@
           (var low u64 0)
           (when (!= (kind c first) TokName)
             (body
-              (when (!= (kind c first) TokInteger) (body (call reject c id 53)))
+              (when (!= (kind c first) TokInteger)
+                (body
+                  (call reject-steps c fn-id first
+                    "loop start must be an integer literal or a name"
+                    "bind the start expression before the loop and use its name in '(for i start ...)'")))
               (set! low (number c first))))
           (let stop (next c first))
           (let high (ceiling c fn-id stop 53))
           (call protect-rank c fn-id a 0 loop-body false)
           (when (!= clause loop-body) (body (call rising c rank a stop)))
           (when (> low high) (body (return 0)))
-          (call prove-rank c id (- high low) 1)
-          (return (- high low))))
+          (let trips (- high low))
+          (when
+            (and
+              (and (== high 0xffffffffffffffff) (== (kind c stop) TokName))
+              (not (fits-cost 0 trips (- loop-body id) high)))
+            (body
+              (set! acc.unguarded stop)))
+          (call prove-rank c id trips 1)
+          (return trips)))
       (when (or (!= (kind c clause) 25) (!= (next c a) (+ a 3)))
         (body
           (call reject c id 51)))
@@ -8650,7 +8716,10 @@
           (call reject c id 51)))
       (when (not (guarded c d id key)) (body (call reject c id 51)))
       (let fuel (protect-rank c d key 0 0 false))
-      (when (== fuel 0xffffffffffffffff) (body (call reject c id 53)))
+      (when (== fuel 0xffffffffffffffff)
+        (body
+          (call reject-steps c d key "recursive depth plus the base case overflows u64"
+            "use a narrower unsigned parameter for the decreasing argument")))
       (when (>= (+ id 1) (next c d)) (body (call reject c id 51)))
       (call prove-rank c key fuel (descent c (+ id 1) key 5))
       (set! acc.depth (+ fuel 1))
@@ -8662,7 +8731,7 @@
   (fn account-syscall
     (params (c (ref Driver)) (acc (ref Account)) (id u64) (end u64) (repeat u64)) unit
     (uses linux (read c) (write acc))
-    (bounds (stack 1360) (steps 1125899906842624))
+    (bounds (stack 1400) (steps 1125899906842624))
 
     (body
       (let a (+ id 1))
@@ -8745,7 +8814,7 @@
 
   (fn account-fn (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1912) (steps 72057594037927936))
+    (bounds (stack 1920) (steps 72057594037927936))
 
     (body
       (let budget (slot c d TokBounds))
@@ -8760,17 +8829,16 @@
           (set! acc.space 0xffffffffffffffff)
           (set! acc.work 0xffffffffffffffff)))
       (let links c.pc)
-      (var scope u64 0)
       (var repeat u64 1)
       (var i u64 (last-child c d))
       (while (< i (next c d))
         (decreases (- (next c d) i))
         (body
-          (while (and (!= scope 0) (>= i (next c scope)))
-            (decreases scope)
+          (while (and (!= acc.loop 0) (>= i (next c acc.loop)))
+            (decreases acc.loop)
             (body
-              (set! repeat (at links (+ scope 1)))
-              (set! scope (at links scope))))
+              (set! repeat (at links (+ acc.loop 1)))
+              (set! acc.loop (at links acc.loop))))
 
           (let k (kind c i))
           (call charge-cost c (ref acc) 0 1 repeat)
@@ -8782,16 +8850,23 @@
               (call charge-cost c (ref acc) 0 1 repeat)))
           (if (or (== k TokWhile) (== k TokFor))
             (body
-              (let n (iterations c d i))
+              (let n (iterations c (ref acc) i))
               (let loop-body (last-child c i))
               (let header (- loop-body i))
-              (call charge-cost c (ref acc) 0 header repeat)
-              (when (not (fits-cost 0 repeat n acc.work)) (body (call reject c i 53)))
-              (put links i scope)
+              (put links i acc.loop)
               (put links (+ i 1) repeat)
-              (set! scope i)
+              (set! acc.loop i)
+              (call charge-cost c (ref acc) 0 header repeat)
+              (when (not (fits-cost 0 repeat n acc.work))
+                (body
+                  (if (fits-cost 0 repeat n 0xffffffffffffffff)
+                    (body
+                      (call reject-budget c (ref acc) 0 header (* repeat n) 53))
+                    (body
+                      (call reject-budget c (ref acc) 0 n repeat 53)))))
               (set! repeat (* repeat n))
               (call charge-cost c (ref acc) 0 header repeat)
+              (set! acc.unguarded 0)
               (set! i loop-body))
             (body
               (when (or (== k TokHead) (== k 23))
@@ -8799,13 +8874,14 @@
                   (call account-call c (ref acc) i repeat)))
               (set! i (+ i 1))))))
 
+      (set! acc.loop 0)
       (call charge-cost c (ref acc) acc.allocated acc.ticks (- acc.depth 1))
       (when inferred (body (put c.values d (ProofSpan acc.allocated acc.ticks 0 0))))
       (return (not acc.waiting))))
 
   (fn check-limits (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 2000) (steps 288230376151711744))
+    (bounds (stack 2008) (steps 288230376151711744))
 
     (body
       (for pass 0 (+ 1 c.globals)
