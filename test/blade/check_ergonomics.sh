@@ -138,6 +138,29 @@ for mode in dev release; do
     checks=$((checks + 4))
 done
 
+# The first call uses a later declaration and an imported signed constant.
+# The second passes a local with the same name as the declaration.
+printf '%s\n' '(module Values (export Right) (import) (const Right i8 3))' >"$d/values"
+for style in named literal; do
+    if [ "$style" = named ]; then left=Left right=Right; else left=27 right=3; fi
+    cat >"$d/$style.src" <<EOF
+(module Arguments (export main) (import Values)
+  (fn sum (params (a u8) (b i16)) u64 (bounds (stack 128) (steps 64))
+    (body (return (+ (u64 a) (u64 b)))))
+  (fn main (params) u64 (bounds (stack 512) (steps 512))
+    (body (let first (sum $left $right)) (let Left 9) (return (+ first (sum Left $right)))))
+  (const Left u8 27))
+EOF
+done
+for mode in build --mode=dev --mode=release --mode=trace; do
+    for style in named literal; do
+        fresh_build "$d/$style" "$blade" "$mode" "$d/$style.src" "$d/values"
+    done
+    cmp "$d/named" "$d/literal"
+    status 42 "$d/named"
+    checks=$((checks + 2))
+done
+
 reject() {
     code=$1 reason=$2; shift 2
     clear_output "$d/rejected"
@@ -148,6 +171,16 @@ reject() {
     }
     controls=$((controls + 1))
 }
+printf '%s\n' '(module Values (export) (import) (const Right i8 3))' >"$d/bad"
+reject 12 "unresolved name 'Right'" "$blade" build "$d/named.src"
+cat >"$d/bad" <<'EOF'
+(module Incompatible (export main) (import)
+  (const Numeric u8 1)
+  (fn accepts (params (b bool)) u64 (bounds (stack 128) (steps 64)) (body (return 0)))
+  (fn main (params) u64 (bounds (stack 512) (steps 512)) (body (return (accepts Numeric)))))
+EOF
+reject 21 "expected 'bool', found 'u8'" "$blade" build
+
 proof() {
     cat >"$d/bad" <<EOF
 (module X (export main) (import)
