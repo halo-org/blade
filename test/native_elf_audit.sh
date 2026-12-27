@@ -685,7 +685,9 @@ for mode in --mode=dev --mode=release; do
 done
 
 # Lookup must recover the outer dotted local after the inner binding dies.
-# The two long names also collide in the base-33 hash.
+# originalAx and originalBW collide under byte-wise base 33. The longer
+# pair collides under word-wise base 33: the first word increases by 1
+# and the second decreases by 33. Check both through full name equality.
 cat >"$tmp/input" <<'BLADE'
 (module Shadow (export main) (import)
   (struct S (layout 8 8) (x u64 0))
@@ -693,6 +695,8 @@ cat >"$tmp/input" <<'BLADE'
     (body (var r S) (set! r.x 5) (let r.x 7)
       (when true (body (let r.x 99) (assert (== r.x 99))))
       (let originalAx 11) (let originalBW 19)
+      (let Aabcdefgxxxxxxxx 23) (let BabcdefgWxxxxxxx 42)
+      (assert (== Aabcdefgxxxxxxxx 23)) (assert (== BabcdefgWxxxxxxx 42))
       (return (+ (+ (field r x) r.x) (+ originalAx originalBW))))))
 BLADE
 run_pair
