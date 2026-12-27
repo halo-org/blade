@@ -99,11 +99,11 @@ def module_cases(tmp, compiler, mode):
     run(*cmd, app, '-o', out)
     run(out, expected=42)
     out.unlink()
-    # Resolve declared dotted names before expanding a field place.
+    # A field and a local of the same name remain distinct.
     app.write_text('''(module Demo (export main) (import)
       (struct S (layout 8 8) (inv (<= self.x 10)) (x u64 0))
       (fn main (params) u64 (bounds (stack 256) (steps 128))
-        (body (let (mut r) (type S)) (set! r.x 5) (let r.x 7) (return (+ r.x (field r x))))))''')
+        (body (let (mut r) (type S)) (set! r.x 5) (let x 7) (return (+ x r.x)))))''')
     run(*cmd, '--nonfunc', app, '-o', out)
     run(out, expected=12)
     out.unlink()
@@ -115,6 +115,21 @@ def module_cases(tmp, compiler, mode):
     app.write_text(demo('9'))
     lib.write_text('(module Bad (export) (import) (struct Bad (layout 8 8) (x u64 4)))')
     reject_output(6, out, *cmd, app, lib)
+
+
+def binding_cases(tmp, compiler, vm):
+    app, out = tmp / 'binding.blade', tmp / 'binding'
+    for params, stmt in [('', '(let x.y 7)'), ('', '(let (mut x.y) (type u64))'),
+                         ('', '(for i.x 0 1 (body))'), ('(x.y u64)', '')]:
+        app.write_text(f"""(module Demo (export main) (import)
+          (fn f (params {params}) u64 {BOUNDS} (body {stmt} (return 0)))
+          (fn main (params) u64 {BOUNDS} (body (return 0))))""")
+        for command, status, message in [
+                ([compiler, 'build'], 9, b'error[E003]: dotted local binding'),
+                ([vm, ROOT / 'boot' / 'boot.lisp'], 1, b'dotted local binding')]:
+            error = checked(*command, app, '-o', out, status=status, error=None)
+            assert message in error.stderr, error.stderr
+            assert not out.exists() and not out.is_symlink()
 
 
 def lookup_cases(tmp, vm):
@@ -280,6 +295,7 @@ def test_bootstrap(samples=1):
             for mode in ('dev', 'release'):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)
+        binding_cases(tmp, root / 'blade_rel', root / 'lisp0')
         lookup_cases(tmp, root / 'lisp0')
         operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')

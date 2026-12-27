@@ -298,7 +298,16 @@
           (begin (le 0xb9c031c78948 6) (dword size) (le 0xaaf3 2))))) off)))
 ; A fresh word binding leaves its value in RAX. Invalidate on loop entry as well as emission.
 (define held #f) (define held-offset 0)
-(define local (lambda (name t off) (set! env (bind name (cons t off) env))))
+; A local is always a simple name. Cache only checked symbols, not slots.
+(define simple-names (vector 1024))
+(define simple-name (lambda (s i)
+  (if (= i (length s)) nil
+    (if (= (bytes-ref s i) 46) (fail "dotted local binding" s) (simple-name s (+ i 1))))))
+(define local (lambda (name t off)
+  (if (= name (vector-ref simple-names (symbol-slot name))) nil
+    (begin (simple-name (symbol->bytes name) 0)
+      (vector-set! simple-names (symbol-slot name) name)))
+  (set! env (bind name (cons t off) env))))
 ; Return the (type . offset) pair, not the enclosing name binding.
 (define local-slot (lambda (key)
   (set! key (assq key env)) (if key (cdr key) #f)))
