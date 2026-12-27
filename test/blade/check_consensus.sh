@@ -11,16 +11,7 @@ audits=0
 grep -Fxq 'trust Consensus' "$d/audit"
 expect_miss 'unexpected capability in Consensus' grep -E 'linux|[(]axiom ' "$lib"
 
-mutate() {
-    hits=0
-    while IFS= read -r line; do
-        case $line in
-            *"$1"*) line=${line%%"$1"*}$2${line#*"$1"}; hits=$((hits + 1)) ;;
-        esac
-        printf '%s\n' "$line"
-    done <"$lib" >"$d/mutant.blade"
-    [ "$hits" -eq 1 ] || { echo "expected one mutation: $1" >&2; exit 1; }
-}
+mutate() { change "$@" <"$lib" >"$d/mutant.blade"; }
 
 # Voter 3 elects a new leader and goes offline. The old leader has one
 # unreplicated entry. After a delayed empty heartbeat, acknowledging its

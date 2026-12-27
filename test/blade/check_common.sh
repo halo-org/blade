@@ -114,6 +114,26 @@ cli_module() {
     exit 1
 }
 
+# Replace one literal in a newline-terminated fixture. The first and last
+# matches must leave the same suffix, even if the matches overlap.
+change() {
+    edit_count=0
+    while IFS= read -r edit_line; do
+        case $edit_line in
+            *"$1"*)
+                edit_tail=${edit_line#*"$1"}
+                [ "$edit_tail" = "${edit_line##*"$1"}" ] || { echo "ambiguous edit: $1" >&2; exit 1; }
+                edit_line=${edit_line%%"$1"*}$2$edit_tail
+                edit_count=$((edit_count+1)) ;;
+        esac
+        printf '%s\n' "$edit_line" || exit $?
+    done
+    [ -z "$edit_line" ] && [ "$edit_count" = 1 ] || {
+        echo "expected one match for $1" >&2
+        exit 1
+    }
+}
+
 # A dangling symlink still counts as a published output.
 no_output() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 

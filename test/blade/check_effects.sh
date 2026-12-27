@@ -11,39 +11,22 @@ check() {
 reject() {
     want=$1 pattern=$2 rc=0
     shift 2
-    rm -f "$d/rejected"
+    clear_output "$d/rejected"
     "$cc" "$@" >"$d/out" 2>"$d/err" || rc=$?
-    code=$(printf '%02d' "$want") || exit $?
-    if [ "$rc" != "$want" ] || [ -e "$d/rejected" ] || ! grep -Fq "$pattern" "$d/err" ||
-       ! grep -Fq "error[E0$code]:" "$d/err"; then
+    case $want in
+        vc) want=6 code= pattern="Unproved VC: $pattern" ;;
+        ?) code="error[E00$want]:" ;;
+        *) code="error[E0$want]:" ;;
+    esac
+    if [ "$rc" != "$want" ] || ! no_output "$d/rejected" || ! grep -Fq "$pattern" "$d/err" ||
+       { [ -n "$code" ] && ! grep -Fq "$code" "$d/err"; }; then
         cat "$d/err" >&2
         echo "expected $want ($pattern), got $rc: $*" >&2
         exit 1
     fi
     controls=$((controls+1))
 }
-reject_vc() {
-    pattern=$1 rc=0
-    shift
-    rm -f "$d/rejected"
-    "$cc" "$@" >"$d/out" 2>"$d/err" || rc=$?
-    if [ "$rc" != 6 ] || [ -e "$d/rejected" ] || ! grep -Fq "Unproved VC: $pattern" "$d/err"; then
-        cat "$d/err" >&2
-        echo "expected unproved $pattern, got $rc: $*" >&2
-        exit 1
-    fi
-    controls=$((controls+1))
-}
-change() (
-    n=0
-    while IFS= read -r line; do
-        case $line in
-            *"$1"*) line=${line%%"$1"*}$2${line#*"$1"}; n=$((n+1)) ;;
-        esac
-        printf '%s\n' "$line"
-    done
-    [ "$n" = 1 ] || { echo "expected one match for $1" >&2; exit 1; }
-)
+reject_vc() { reject vc "$@"; }
 execute() {
     code=0
     verify_both 0 "$d/image"
