@@ -101,6 +101,30 @@ BLADE
     done
 done
 
+# Both out-of-window indices still point inside the backing array. Try
+# the read and write independently so neither guard can mask the other.
+cat >"$d/window.blade" <<'BLADE'
+(module ByteWindow (export main) (import)
+  (fn main (params) u64 (uses linux) (bounds (stack 256) (steps 512))
+    (body
+      (var bytes (array u8 6))
+      (let view (window bytes 1 2))
+      (let i (argc))
+      (when (!= i 2) (body (put view i 211)))
+      (when (!= i 3)
+        (body
+          (let b (at view i))
+          (when (== i 1) (body (assert (and (== b 211) (== (at bytes 2) 211)))))))
+      (return 0))))
+BLADE
+for mode in build --mode=dev --mode=release --mode=trace; do
+    fresh_build "$d/program" "$blade" "$mode" "$d/window.blade"
+    status 0 "$d/program"
+    status 255 "$d/program" read
+    status 255 "$d/program" write only
+    runs=$((runs+1)) controls=$((controls+2))
+done
+
 # Replacing the borrowed descriptor is invalid even via a forwarding call.
 # A local with the same name owns its descriptor and can be reassigned.
 for copy in '' '(var s (slice u8) s)'; do
