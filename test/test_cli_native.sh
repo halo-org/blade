@@ -405,6 +405,92 @@ width '(+ 0xffffffffffffffff 1)' 20
 reject 6 audit --status "$tmp/width"
 reject 6 audit --strict "$tmp/width"
 grep -Fq 'Unproved VC: arithmetic ' "$tmp/error"
+# Mixed specifications still need evidence on every path. The searches
+# return a guarded index or the original length. The writer returns zero
+# on a failed guard, and may return the checked size from inside its loop.
+report 6 src/std/sort.blade src/std/csv.blade
+line 'template Sort.search (not verified)'
+[ "$(grep -Fxc '  ensures [proved] (<= result (len a))' "$tmp/status")" = 2 ]
+line '  ensures [proved] (<= result (len out))'
+line '  ensures [unproved] (preserved-suffix (old out) out result)'
+order() {
+    cat >"$tmp/order" <<BLADE
+(module Order (export probe) (import)
+  (fn probe (params (n u64) (x u64) (p bool)) u64 (bounds (stack 512) (steps 100000))
+    (spec (ensures $2 (opaque result))) (body $3)))
+BLADE
+    report 6 "$tmp/order"
+    line "  ensures [$1] $2"
+    line '  ensures [unproved] (opaque result)'
+}
+order proved '(== result n)' '(let v n) (return v)'
+order unproved '(== result n)' '(let n x) (return n)'
+order unproved '(== result n)' '(set! n x) (return n)'
+order unproved '(== result n)' '(return (u64 (u32 n)))'
+upper='(<= result n)'
+order proved "$upper" '(when (and (< x n) p) (body (return x))) (return n)'
+order unproved "$upper" '(when (or (< x n) p) (body (return x))) (return n)'
+order unproved "$upper" '(when (< x n) (body (return x))) (return x)'
+order unproved "$upper" '(when (and p (> x n)) (body (return 0))) (return x)'
+order unproved "$upper" '(assert (<= x n)) (return x)'
+guard='(var v u64 x) (when (or p (> v n)) (body (return 0)))'
+order proved "$upper" "$guard (return v)"
+for change in '(let alias (ref v))' '(let v (u64 9))' '(set! v 1)' \
+    '(when (not p) (body (set! v 1)))'; do
+    order unproved "$upper" "$guard $change (return v)"
+done
+order unproved "$upper" "$guard
+  (for j 0 2 (body (when (== j 1) (body (return v))) (set! v 1))) (return 0)"
+
+# Unsupported widths stay unproved, not a hard VC failure. A saved
+# length cannot justify the same claim about a different slice.
+clip() {
+    cat >"$tmp/clip" <<BLADE
+(module Clip (export clip) (import)
+  (fn clip (params (s (mut-slice u8)) (t (mut-slice u8)) (n $2)) u64
+    (uses (write s t)) (bounds (stack 512) (steps 1024))
+    (spec (ensures (<= result (len s))))
+    (body (var buf (mut-slice u8) s) $3
+      (when (> n (len buf)) (body (return 0)))
+      (for i 0 2 (body (when (== i 1) (body (return n))))) (return n))))
+BLADE
+    report "$1" "$tmp/clip"
+}
+clip 0 u64 ''
+clip 6 u32 ''
+clip 6 u64 '(set! buf t)'
+clip 6 u64 '(set! s t)'
+
+# A checked loop edge is specific to its actual bound, not an assertion
+# or another argument. Nor does audit evidence become a caller fact.
+cat >"$tmp/user" <<'BLADE'
+(module User (export main) (import Lookup)
+  (fn main (params) u64 (bounds (stack 1024) (steps 200000))
+    (spec (ensures (complete result))) (body (return (use 0))))
+  (fn use (params (k u64)) u64 (bounds (stack 768) (steps 150000))
+    (spec (ensures (<= result k) (opaque result))) (body (return (lookup k 4)))))
+BLADE
+for bound in n other; do
+    cat >"$tmp/lookup" <<BLADE
+(module Lookup (export lookup) (import)
+  (fn lookup (params (n u64) (other u64)) u64 (bounds (stack 512) (steps 100000))
+    (spec (ensures (<= result n)))
+    (body (for i 0 $bound (body (when (== i 1) (body (return i))))) (return n))))
+BLADE
+    if [ "$bound" = n ]; then report 0 "$tmp/lookup"; else report 6 "$tmp/lookup"; fi
+    report 6 "$tmp/user" "$tmp/lookup"
+    line '  ensures [unproved] (<= result k)'
+    "$blade" build --cache "$tmp/user" "$tmp/lookup" -o "$tmp/order-app" 2>"$tmp/cache-log"
+    if [ "$bound" = n ]; then
+        expect_status 0 "$tmp/order-app"
+    else
+        expect_status 1 "$tmp/order-app"
+        line '  ensures [unproved] (<= result n)'
+        grep -Fxq "cache hit: $tmp/user" "$tmp/cache-log"
+        grep -Fxq "cache miss: $tmp/lookup" "$tmp/cache-log"
+    fi
+done
+
 # Struct invariants alone affect strict, but private claims do not.
 probe="$tmp/contract"
 printf '%s\n' '(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))' >"$probe"
