@@ -1224,7 +1224,7 @@
 
   (fn plan-regs (params (c (ref Driver)) (d u64) (body-id u64)) unit
     (uses (write c))
-    (bounds (stack 1488) (steps 281474976710656))
+    (bounds (stack 1600) (steps 281474976710656))
 
     (body
       (let rank c.pc)
@@ -1255,6 +1255,8 @@
         (and (and (> n 0) (<= n (- limit 4))) (not (aggregate c.result-type))))
       (var recurse bool false)
       (var leaf bool true)
+      (var byte-load bool false)
+      (var classification (array u64 2))
       (var i u64 body-id)
       (while (< i end)
         (invariant (<= i end))
@@ -1289,9 +1291,28 @@
               (when (or (== before Tok.For) (or (== before 38) (== before 60)))
                 (body
                   (set! score (| score 0x10000000))))
+              (when
+                (and
+                  (== before Tok.Let)
+                  (== (kind c (+ i 1)) Tok.At)
+                  (== (kind c (+ i 2)) Tok.Name)
+                  (byte-source c (+ i 2))
+                  (== (machine-policy c d) 0))
+                (body
+                  (set! byte-load true)
+                  (set! score (+ score 2))))
               (when (== before 48) (body (set! score (| score 0x20000000))))
               (put rank key (+ score 1))))
-          (set! i (next-register-node c i))))
+          (if
+            (and byte-load
+              (or (== k Tok.And) (== k Tok.Or))
+              (classify c i (+ i 2) classification))
+            (body
+              (let key (at sym (+ i 2)))
+              (put rank key (+ (at rank key) 1))
+              (set! i (next c i)))
+            (body
+              (set! i (next-register-node c i))))))
 
       (let shared
         (and (and forwarding recurse) (and (not leaf) (== (machine-policy c d) 0))))
@@ -3623,11 +3644,44 @@
       (put data 0 0)
       (return unit)))
 
-  (fn span-code
-    (params (c (ref Driver)) (limit u64) (mask u64) (mark u64) (stop u64) (lookup bool))
-    unit
+  (const SliceEnd u64 0x100000000)
+
+  (fn scan-compare (params (c (ref Driver)) (limit u64)) unit
     (uses (write c))
-    (bounds (stack 312) (steps 2097152))
+    (bounds (stack 112) (steps 32768))
+
+    (body
+      (let o c.out)
+      (if (== limit SliceEnd)
+        (body
+          (call le o 0xd13948 3))
+        (body
+          (call le o 0xf981 2)
+          (call le o limit 4)))
+      (return unit)))
+
+  (fn scan-guard (params (c (ref Driver)) (limit u64)) unit
+    (uses (write c))
+    (bounds (stack 224) (steps 32768))
+
+    (body
+      (when (!= limit SliceEnd)
+        (body
+          (call le c.out 0xd13948 3)
+          (call trap-edge c 0x830f)))
+      (return unit)))
+
+  (fn span-code
+    (params
+      (c (ref Driver))
+      (limit u64)
+      (mask u64)
+      (mark u64)
+      (stop u64)
+      (lookup bool)
+      (edge u64)) unit
+    (uses (write c))
+    (bounds (stack 336) (steps 2097152))
 
     (body
       (let o c.out)
@@ -3638,11 +3692,9 @@
           (call le o 0xbe48 2)
           (call le o bits 8)))
       (let top o.used)
-      (call le o 0xf981 2)
-      (call le o limit 4)
+      (call scan-compare c limit)
       (let full (jump c 0x830f))
-      (call le o 0xd13948 3)
-      (call trap-edge c 0x830f)
+      (call scan-guard c limit)
       (var miss u64 0)
       (var high u64 0)
       (var match u64 0)
@@ -3667,31 +3719,37 @@
       (let step o.used)
       (call le o 0xc1ff 2)
       (call back-edge c top)
+      (var end u64 0)
       (when (< mark 64)
         (body
           (call bind o match)
           (let run o.used)
-          (call le o 0xf981c1ff 4)
-          (call le o limit 4)
-          (let end (jump c 0x830f))
-          (call le o 0xd13948 3)
-          (call trap-edge c 0x830f)
+          (call le o 0xc1ff 2)
+          (call scan-compare c limit)
+          (set! end (jump c 0x830f))
+          (call scan-guard c limit)
           (call le o 0x083c80 3)
           (call byte o stop)
           (call rel o (jump c 0x850f) run)
           (when (and (< stop 64) (!= (& mask (<< (u64 1) stop)) 0))
             (body
               (call back-edge c step)))
-          (call bind o end)))
+          (when (== edge 0) (body (call bind o end)))))
       (call bind o miss)
       (when (!= high 0) (body (call bind o high)))
+      (when (!= edge 0)
+        (body
+          (call mov o (& (>> edge 32) 255) 1)
+          (call mov o (>> edge 40) 7)
+          (call back-edge c (& edge 0xffffffff))
+          (when (!= end 0) (body (call bind o end)))))
       (call bind o full)
       (call le o 0xc889 2)
       (return unit)))
 
-  (fn scan-span (params (c (ref Driver)) (d u64) (arg u64) (end u64)) bool
+  (fn scan-span (params (c (ref Driver)) (d u64) (arg u64) (end u64) (edge u64)) bool
     (uses (write c))
-    (bounds (stack 1960) (steps 2251799813685248))
+    (bounds (stack 1992) (steps 2251799813685248))
 
     (body
       (let p (+ arg 1))
@@ -3708,14 +3766,13 @@
       (when (or (>= ret (next c body-id)) (!= (next c ret) (next c body-id)))
         (body
           (return false)))
-      (when
-        (or
-          (not (fits c ret "(return I)" vars 0))
-          (not (fits c (+ loop 1) "(< I #N)" vars 0)))
+      (when (not (fits c ret "(return I)" vars 0)) (body (return false)))
+      (var limit u64 SliceEnd)
+      (when (not (fits c (+ loop 1) "(< I (len S))" vars 0))
         (body
-          (return false)))
-      (let limit (number c (at vars 13)))
-      (when (> limit 0xffffffff) (body (return false)))
+          (when (not (fits c (+ loop 1) "(< I #N)" vars 0)) (body (return false)))
+          (set! limit (number c (at vars 13)))
+          (when (> limit 0xffffffff) (body (return false)))))
       (let first (+ (last-child c loop) 1))
       (when (or (>= first ret) (not (fits c first "(let C (at S I))" vars 0)))
         (body
@@ -3729,13 +3786,14 @@
             (body
               (return false)))
           (let nested (next c (+ test 1)))
-          (when
-            (not
-              (fits c nested
-                "(body (while (and (< I #N) (!= (at S I) #T)) (body (set! I (+ I 1)))))"
-                vars 0))
+          (var pattern
+            (slice u8)
+            "(body (while (and (< I #N) (!= (at S I) #T)) (body (set! I (+ I 1)))))")
+          (when (== limit SliceEnd)
             (body
-              (return false)))
+              (set! pattern
+                "(body (while (and (< I (len S)) (!= (at S I) #T)) (body (set! I (+ I 1)))))")))
+          (when (not (fits c nested pattern vars 0)) (body (return false)))
           (set! mark (number c (at vars 12)))
           (set! stop (number c (at vars 19)))
           (when (or (>= mark 64) (or (> stop 255) (== mark stop)))
@@ -3756,6 +3814,12 @@
       (when (not (classify c (+ test 2) (at vars 2) result)) (body (return false)))
       (when (!= (at result 1) 0) (body (return false)))
       (let mask (at result 0))
+      (when (!= edge 0)
+        (body
+          (when (!= limit SliceEnd) (body (return false)))
+          (when (and (< mark 64) (or (>= stop 64) (== (& mask (<< (u64 1) stop)) 0)))
+            (body
+              (return false)))))
       (when (and (< mark 64) (!= (& mask (<< (u64 1) mark)) 0)) (body (return false)))
       (let o c.out)
       (let saved o.used)
@@ -3780,7 +3844,7 @@
         (and
           (and (>= limit 256) (cold-room c))
           (and (== (machine-policy c d) 0) (== (machine-policy c c.current) 0))))
-      (call span-code c limit mask mark stop lookup)
+      (call span-code c limit mask mark stop lookup edge)
       (return true)))
 
   (fn named-function (params (c (ref Driver)) (id u64)) u64
@@ -3795,7 +3859,7 @@
 
   (fn local-call (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 2040) (steps 9007199254740992))
+    (bounds (stack 2080) (steps 9007199254740992))
 
     (body
       (let arg (+ id 1))
@@ -3807,7 +3871,7 @@
       (let t (resolve-type c (after-second c d)))
       (when (and (== t 1) (literal-prefix c d arg end)) (body (return t)))
       (when (or (!= t 4) (unit-name c arg)) (body (return 0)))
-      (when (scan-span c d arg end) (body (return t)))
+      (when (scan-span c d arg end 0) (body (return t)))
       (when (or (!= end (+ arg 2)) (not (value-name c (+ arg 1)))) (body (return 0)))
       (when (or (byte-lookup c d arg) (first-ge c d arg)) (body (return t)))
       (return 0)))
@@ -5916,13 +5980,18 @@
 
   (fn sentinel-loop (params (c (ref Driver)) (id u64)) bool
     (uses (write c))
-    (bounds (stack 1776) (steps 140737488355328))
+    (bounds (stack 1792) (steps 4503599627370496))
 
     (body
       (var names (array u64 26))
-      (when (not (fits c (+ id 1) "(and (< I #N) (!= (at S I) #T))" names 0))
+      (var limit u64 SliceEnd)
+      (when (not (fits c (+ id 1) "(and (< I (len S)) (!= (at S I) #T))" names 0))
         (body
-          (return false)))
+          (when (not (fits c (+ id 1) "(and (< I #N) (!= (at S I) #T))" names 0))
+            (body
+              (return false)))
+          (set! limit (number c (at names 13)))
+          (when (> limit 0xffffffff) (body (return false)))))
       (let tail (last-child c id))
       (when
         (not
@@ -5931,25 +6000,21 @@
           (return false)))
       (when (!= (find-decl c (+ tail 5)) 0) (body (return false)))
       (let stride (number c (at names 1)))
-      (let limit (number c (at names 13)))
       (let esc (number c (at names 4)))
       (let stop (number c (at names 19)))
-      (when (or (> stride 127) (or (> limit 0xffffffff) (or (> esc 255) (> stop 255))))
-        (body
-          (return false)))
+      (when (or (> stride 127) (> esc 255) (> stop 255)) (body (return false)))
       (when (!= (number c (at names 0)) (+ stride 1)) (body (return false)))
       (let r (scalar-home c (at names 8) 4))
       (let source (at names 18))
       (when (or (== r 0) (not (byte-source c source))) (body (return false)))
+      (call writable-place c (at names 8) true)
       (let o c.out)
       (call mov o 1 r)
-      (call le o 0xf981 2)
-      (call le o limit 4)
-      (let empty (jump c 0x830f))
       (call unpack-local c source)
+      (call scan-compare c limit)
+      (let empty (jump c 0x830f))
       (let top o.used)
-      (call le o 0xd13948 3)
-      (call trap-edge c 0x830f)
+      (call scan-guard c limit)
       (call le o 0xff8040083cb60f 7)
       (call byte o stop)
       (let found (jump c 0x840f))
@@ -5957,23 +6022,27 @@
       (call byte o esc)
       (call le o 0x394c8dc7940f40 7)
       (call byte o stride)
-      (call le o 0xf981 2)
-      (call le o limit 4)
+      (call scan-compare c limit)
       (call rel o (jump c 0x820f) top)
       (call bind o found)
       (call mov o r 1)
       (call bind o empty)
       (return true)))
 
-  (fn class-loop (params (c (ref Driver)) (id u64)) bool
+  (fn class-loop (params (c (ref Driver)) (id u64) (seed u64)) bool
     (uses (write c))
-    (bounds (stack 1888) (steps 140737488355328))
+    (bounds (stack 1920) (steps 4503599627370496))
 
     (body
       (var names (array u64 26))
-      (when (not (fits c (+ id 1) "(and G (< I #N))" names 0)) (body (return false)))
-      (let limit (number c (at names 13)))
-      (when (> limit 0xffffffff) (body (return false)))
+      (var limit u64 SliceEnd)
+      (when (not (fits c (+ id 1) "(and G (< I (len S)))" names 0))
+        (body
+          (when (not (fits c (+ id 1) "(and G (< I #N))" names 0))
+            (body
+              (return false)))
+          (set! limit (number c (at names 13)))
+          (when (> limit 0xffffffff) (body (return false)))))
       (let end (next c id))
       (let first (+ (last-child c id) 1))
       (when (or (>= first end) (not (fits c first "(let C (at S I))" names 0)))
@@ -5993,23 +6062,37 @@
       (var result (array u64 2))
       (when (not (classify c (+ update 2) (at names 2) result)) (body (return false)))
       (let index (scalar-home c (at names 8) 4))
-      (when (or (== index 0) (!= (local-type c g) 1)) (body (return false)))
+      (when (== index 0) (body (return false)))
+      (if (== seed 0)
+        (body
+          (when (!= (local-type c g) 1) (body (return false)))
+          (call writable-place c g true))
+        (body
+          (when
+            (or
+              (== (field (at c.nodes seed) flat) ImmutableBinding)
+              (not (fits c seed "(var G bool true)" names 0)))
+            (body
+              (return false)))))
+      (call writable-place c (at names 8) true)
       (let flag-reg (scalar-home c g 1))
       (let source (at names 18))
       (when (not (byte-source c source)) (body (return false)))
       (let o c.out)
-      (if (== flag-reg 0)
+      (var inactive u64 0)
+      (when (== seed 0)
         (body
-          (call location c g true)
-          (call le o 0xc08548 3))
-        (body
-          (call reg-op o 0x85 flag-reg flag-reg)))
-      (let inactive (jump c 0x840f))
+          (if (== flag-reg 0)
+            (body
+              (call location c g true)
+              (call le o 0xc08548 3))
+            (body
+              (call reg-op o 0x85 flag-reg flag-reg)))
+          (set! inactive (jump c 0x840f))))
       (call mov o 1 index)
-      (call le o 0xf981 2)
-      (call le o limit 4)
-      (let empty (jump c 0x830f))
       (call unpack-local c source)
+      (call scan-compare c limit)
+      (let empty (jump c 0x830f))
       (let lookup
         (and (and (>= limit 256) (cold-room c)) (== (machine-policy c c.current) 0)))
       (when (not lookup)
@@ -6017,8 +6100,7 @@
           (call le o 0xbe48 2)
           (call le o (at result 0) 8)))
       (let top o.used)
-      (call le o 0xd13948 3)
-      (call trap-edge c 0x830f)
+      (call scan-guard c limit)
       (let outside (!= (at result 1) 0))
       (var other u64 0)
       (var reject u64 0)
@@ -6037,21 +6119,24 @@
           (when outside (body (set! cc 0x820f)))
           (set! reject (jump c cc))
           (when outside (body (call bind o other)))))
-      (call le o 0xf981c1ff 4)
-      (call le o limit 4)
+      (call le o 0xc1ff 2)
+      (call scan-compare c limit)
       (call rel o (jump c 0x820f) top)
-      (let full (jump c 0xe9))
+      (var full u64 0)
+      (when (== seed 0) (body (set! full (jump c 0xe9))))
       (call bind o reject)
       (when (and (!= other 0) (not outside)) (body (call bind o other)))
-      (if (== flag-reg 0)
+      (when (== seed 0)
         (body
-          (call location c g false)
-          (call le o 0xc6 3))
-        (body
-          (call reg-op o 0x31 flag-reg flag-reg)))
-      (call bind o full)
+          (if (== flag-reg 0)
+            (body
+              (call location c g false)
+              (call le o 0xc6 3))
+            (body
+              (call reg-op o 0x31 flag-reg flag-reg)))
+          (call bind o full)))
       (call mov o index 1)
-      (call bind o inactive)
+      (when (== seed 0) (body (call bind o inactive)))
       (call bind o empty)
       (return true)))
 
@@ -6211,12 +6296,12 @@
         (body
           (when (and c.tuned (== k Tok.While))
             (body
-              (when (or (class-loop c id) (or (sentinel-loop c id) (radix-loop c id)))
+              (when (or (class-loop c id 0) (or (sentinel-loop c id) (radix-loop c id)))
                 (body
                   (return unit)))
               (let first (jump c 0xe9))
               (let resume o.used)
-              (call block c (last-child c id) 0)
+              (call block c (last-child c id) 0 id)
               (call bind o first)
               (var test u64 a)
               (var skip u64 0)
@@ -6247,12 +6332,12 @@
                   (let pair (prefix-set c first (next c other) a))
                   (when (!= pair 0)
                     (body
-                      (call block c other (& pair 0xffffffff))
+                      (call block c other (& pair 0xffffffff) 0)
                       (set! c.top saved)
                       (set! c.spills caller)
                       (let done (jump c 0xe9))
                       (call bind o (>> pair 32))
-                      (call block c b 0)
+                      (call block c b 0 0)
                       (call bind o done)
                       (return unit)))))))
           (when (== k Tok.While) (body (set! c.held-word 0)))
@@ -6268,15 +6353,15 @@
               (set! no (branch-if c a false 0))))
           (if (== k Tok.While)
             (body
-              (call block c (last-child c id) 0)
+              (call block c (last-child c id) 0 0)
               (call rel o (jump c 0xe9) top))
             (body
-              (call block c b 0)))
+              (call block c b 0 0)))
           (if (== k Tok.If)
             (body
               (let finish (jump c 0xe9))
               (call bind-chain o no false)
-              (call block c (next c b) 0)
+              (call block c (next c b) 0 0)
               (call bind o finish))
             (body
               (call bind-chain o no false)))
@@ -6336,7 +6421,7 @@
               (call offset o (+ 5 (* 8 (& r 7))) limit)))
           (let end (jump c 0x830f))
           (call trace-point c id)
-          (call block c (last-child c id) 0)
+          (call block c (last-child c id) 0 0)
           (set! c.loop-id 0)
           (if (== r 0)
             (body
@@ -6469,10 +6554,47 @@
       (call trap-edge c 0x840f)
       (return (| after (<< enter 32)))))
 
-  (fn block (params (c (ref Driver)) (id u64) (resume u64)) unit
+  (fn restart-scan
+    (params (c (ref Driver)) (loop u64) (tail u64) (target u64) (saved u64)) bool
+    (uses (write c))
+    (bounds (stack 2368) (steps 18014398509481984))
+
+    (body
+      (var names (array u64 26))
+      (when (not (fits c (+ loop 1) "(< I (len S))" names 0)) (body (return false)))
+      (let first (+ (last-child c loop) 1))
+      (when (not (fits c first "(let C (at S I))" names 0)) (body (return false)))
+      (when (not (fits c tail "(set! I (F S I))" names 0)) (body (return false)))
+      (let d (named-function c (at names 5)))
+      (when (or (== d 0) (!= (resolve-type c (after-second c d)) 4))
+        (body
+          (return false)))
+      (when (or (!= (machine-policy c d) 0) (!= (machine-policy c c.current) 0))
+        (body
+          (return false)))
+      (let source (at names 18))
+      (let i (at names 8))
+      (let ch (at names 2))
+      (when
+        (or
+          (> (find-slot c source) saved)
+          (> (find-slot c i) saved)
+          (!= (find-slot c ch) (+ saved 1)))
+        (body
+          (return false)))
+      (let pos (scalar-home c i 4))
+      (let value (scalar-home c ch 2))
+      (when (or (== pos 0) (== value 0) (== pos value)) (body (return false)))
+      (call writable-place c i true)
+      (let edge (| (| (<< value 40) (<< pos 32)) target))
+      (when (not (scan-span c d (+ tail 3) (next c tail) edge)) (body (return false)))
+      (call mov c.out pos 0)
+      (return true)))
+
+  (fn block (params (c (ref Driver)) (id u64) (resume u64) (parent-loop u64)) unit
     (meta stack-fuel 1)
     (uses (write c))
-    (bounds (stack 246312) (steps 288230376151711744))
+    (bounds (stack 246328) (steps 288230376151711744))
 
     (body
       (when (!= (kind c id) Tok.Body) (body (call die c id 41)))
@@ -6496,6 +6618,7 @@
       (set! c.halves 0)
       (set! c.held-word 0)
       (var i u64 (+ id 1))
+      (var target u64 0)
       (when (!= resume 0) (body (set! i resume)))
       (let end (next c id))
       (while (< i end)
@@ -6505,11 +6628,33 @@
           (when (and c.tuned (== (kind c i) 38))
             (body
               (set! after (prefix-set c i end 0))))
+          (when (and c.tuned (== (kind c i) Tok.Var))
+            (body
+              (let loop (next c i))
+              (when
+                (and
+                  (< loop end)
+                  (== (kind c loop) Tok.While)
+                  (== (next c loop) end)
+                  (class-loop c loop i))
+                (body
+                  (set! after end)))))
+          (when
+            (and
+              (!= target 0)
+              (== (kind c i) 51)
+              (== (next c i) end)
+              (restart-scan c parent-loop i target saved))
+            (body
+              (set! after end)))
           (if (!= after 0)
             (body
               (set! i after))
             (body
               (call statement c i)
+              (when (and (!= parent-loop 0) (== i (+ id 1)) (== (kind c i) Tok.Let))
+                (body
+                  (set! target (field c.out used))))
               (set! i (next c i))))))
 
       (set! c.halves 0)
@@ -6609,7 +6754,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 245600) (steps 576460752303423488))
+    (bounds (stack 245624) (steps 576460752303423488))
 
     (body
       (let o c.out)
@@ -6694,7 +6839,7 @@
               (call le o 0 4)
               (set! c.saves (^ keep c.saves))
               (call preserve o c.saves false)))))
-      (call block c body-id 0)
+      (call block c body-id 0 0)
       (var peak u64 c.frame)
       (when (and c.tuned (!= (at c.pc (+ d 2)) 0))
         (body
@@ -7086,7 +7231,7 @@
 
   (fn emit-core (params (c (ref Driver)) (checking bool)) bool
     (uses linux (write c))
-    (bounds (stack 245728) (steps 648518346341351424))
+    (bounds (stack 245752) (steps 648518346341351424))
 
     (body
       (let o c.out)
@@ -7199,7 +7344,7 @@
 
   (fn emit-wide (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 245880) (steps 720575940379279360))
+    (bounds (stack 245904) (steps 720575940379279360))
     (spec
       (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
