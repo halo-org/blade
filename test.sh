@@ -10,7 +10,7 @@ case $#:${1:-} in
     1:--proof-cache-bench) groups='proof_benchmark' ;;
     1:--mutations) groups=$mutation_groups ;;
     *:--witness) groups= ;;
-    1:--full) groups="core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
+    1:--full) groups="core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system state_models
                      audits caches replay schedules compiler $mutation_groups parity targets checksums" ;;
     *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--mutations|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
 esac
@@ -227,6 +227,10 @@ collections() {
     native bytering 'byte ring invariants' 'bytering_states bytering_audits bytering_controls'
 }
 
+state_models() {
+    native system_properties 'system model checks' 'property_checks property_replays property_rejected'
+}
+
 system() {
     native ceilings 'stdlib ceilings' 'step_cuts stack_cuts proof_cuts'
     native async_io 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes'
@@ -401,7 +405,7 @@ if [ "${1:-}" = --full ]; then
     for suite in projections multimodule conditional native_elf diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
-        std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties bytering scoreboard compiler_units; do
+        std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties system_properties bytering scoreboard compiler_units; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases test/runner/language.cases; do
