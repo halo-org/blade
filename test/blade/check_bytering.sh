@@ -4,6 +4,8 @@ lib=src/std/bytering.blade
 suite=test/blade/std_bytering.blade
 cc=$bin/blade_rel
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
+set -- "$lib" src/std/io.blade test/property/property.blade test/property/bytering.blade
+./check.sh --built "$bin" "$@" >/dev/null
 
 # The status report covers scalar return bounds. Preservation of the
 # three struct clauses is checked separately by both flags below.
@@ -17,14 +19,22 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
+    fresh_build "$d/property" "$compiler" "$mode" --invariants --nonfunc "$@"
     # build is audited Release. The extra tuned Release run checks execution
     # parity outside the machine verifier's supported instruction subset.
     if [ "$mode" != --mode=release ]; then
         verify_both 0 "$d/test"
-        audits=$((audits + 2))
+        verify_both 0 "$d/property"
+        audits=$((audits + 4))
     fi
     "$d/test" 2>/dev/null
+
+    # A second pop must fail after shrinking, but neither operation alone
+    # can expose the extra removal. Pin the same witness across all modes.
+    trace=$("$d/property") || fail "byte ring property ($mode): $trace"
+    [ "$trace" = 'seed=1 capacity=2 write 3 pop' ] || fail "unexpected witness ($mode): $trace"
 done
+controls=$((controls + 1))
 
 # Delete one guard at a time from the actual constructor, reservation or
 # advance. An unchecked field update must fail before ELF publication.
