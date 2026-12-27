@@ -8,8 +8,7 @@ case $#:${1:-} in
     0:|1:--check) ;;
     *) echo 'usage: dst.sh [--check]' >&2; exit 1 ;;
 esac
-[ -x build/blade_rel ] || ./bootstrap.sh build
-./test/blade/check_dst.sh build --keep
+./test.sh --dst
 if [ "$#" = 1 ]; then exit 0; fi
 
 die() { printf 'dst: %s\n' "$*" >&2; exit 1; }

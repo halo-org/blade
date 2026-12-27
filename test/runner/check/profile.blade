@@ -1,0 +1,186 @@
+(module ProfileChecks
+  (export profile-checks)
+  (import Process NativeTest BootFiles LibraryCases Fixtures Workspace Trials)
+
+  (struct Row
+    (rank u64)
+    (id u64)
+    (start u64)
+    (size u64)
+    (stack-size u64))
+
+  (fn field-value (params (row (ref Cursor))) u64
+    (uses linux (write row))
+    (bounds (stack 8192) (steps 18446744073709551615))
+
+    (body
+      (let field-data (next-item row))
+      (call need (or (== (len field-data) 1) (!= (at field-data 0) 48)) field-data)
+      (return (decimal field-data))))
+
+  (fn read-row (params (rows (ref Cursor))) Row
+    (uses linux (write rows))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (body
+      (call need (has rows.data "\n") "truncated profile")
+      (var row Cursor (Cursor (split rows 10)))
+      (let rank (field-value (ref row)))
+      (let id (field-value (ref row)))
+      (let start (field-value (ref row)))
+      (let size (field-value (ref row)))
+      (let stack-size (field-value (ref row)))
+      (call end-fields row.data)
+      (return (Row rank id start size stack-size))))
+
+  (fn heading (params (rows (ref Cursor))) (slice u8)
+    (uses linux (write rows))
+    (bounds (stack 8192) (steps 18446744073709551615))
+
+    (body
+      (let head (split rows 10))
+      (call need
+        (same (split rows 10) "rank id start size declared_stack") "profile columns")
+      (return head)))
+
+  (fn summary (params (head (slice u8)) (size u64) (n u64) (sum u64) (peak u64)) unit
+    (uses linux (read head))
+    (bounds (stack 32768) (heap 1048576) (steps 18446744073709551615))
+
+    (body
+      (let trailer (+ (* 16 n) 16))
+      (let a
+        (args
+          (join "total_bytes=" (number size))
+          (join "code_bytes=" (number (- size (+ 120 trailer))))))
+      (let b
+        (args (join "trailer_bytes=" (number trailer)) (join "fn_count=" (number n))))
+      (let c
+        (args
+          (join "function_bytes=" (number sum))
+          (join "max_declared_stack=" (number peak))))
+      (return (need (same head (args a (args b c))) head))))
+
+  (fn sample (params (s (ref Launch)) (mode (slice u8)) (first u64)) unit
+    (uses linux (write s) (read mode))
+    (bounds (stack 196608) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (call build-image s (args release (args mode "--nonfunc @/input")) "@/elf")
+      (call execute s "@/profile @/elf" 0)
+      (let size (len (load (path s "@/elf"))))
+      (let stub (- size 92))
+      (var rows Cursor (Cursor s.output))
+      (call summary (heading (ref rows)) size 3 (- stub first) 512)
+      (let entry (read-row (ref rows)))
+      (let a (read-row (ref rows)))
+      (let b (read-row (ref rows)))
+      (call end-fields rows.data)
+      (call require s
+        (and
+          (== entry.rank 1)
+          (== entry.id 3)
+          (== entry.stack-size 512)
+          (== (+ entry.start entry.size) stub)) "profile main")
+      (call require s
+        (and
+          (== a.rank 2)
+          (== a.id 1)
+          (== a.start first)
+          (== a.stack-size 64)
+          (> a.size 0)
+          (< a.size entry.size)) "profile a")
+      (return
+        (require s
+          (and
+            (== b.rank 3)
+            (== b.id 2)
+            (== b.stack-size 80)
+            (== b.start (+ first a.size))
+            (== b.size a.size)
+            (== (+ b.start b.size) entry.start)) "profile b"))))
+
+  (fn compiler (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call execute s "@/profile build/blade_rel" 0)
+      (let top (snapshot s.output))
+      (call execute s "./bench/profile_size.sh build/blade_rel --all" 0)
+      (let total (len (load release)))
+      (var rows Cursor (Cursor s.output))
+      (let head (heading (ref rows)))
+      (var previous u64 total)
+      (var previous-id u64 0)
+      (var peak u64 0)
+      (var sum u64 0)
+      (var n u64 0)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let row (read-row (ref rows)))
+          (set! n (+ n 1))
+          (call need
+            (and
+              (== row.rank n)
+              (> row.size 0)
+              (<= row.size previous)
+              (or (< row.size previous) (> row.id previous-id))) "profile ordering")
+          (when (> row.stack-size peak) (body (set! peak row.stack-size)))
+          (set! previous row.size)
+          (set! previous-id row.id)
+          (set! sum (+ sum row.size))
+          (when (== n 20)
+            (body
+              (call need
+                (same top (window s.output 0 (- (len s.output) (len rows.data))))
+                "default profile prefix")))))
+
+      (call need (>= n 20) "missing compiler rows")
+      (call summary head total n sum peak)
+      (return (count-field "profile_rows=" n))))
+
+  (fn invalid (params (s (ref Launch)) (input (slice u8))) unit
+    (uses linux (write s) (read input))
+    (bounds (stack 131072) (heap 4194304) (steps 18446744073709551615))
+
+    (body
+      (let file (path s "@/bad"))
+      (call save file input)
+      (call need (same input (load file)) file)
+      (call execute s "@/profile @/bad" 3)
+      (return (require s (== (len s.output) 0) "invalid profile output"))))
+
+  (fn profile-checks (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let file "bench/elf_profile.blade")
+      (call canonical s file)
+      (call fixtures s "test/runner/check/profile.sources")
+      (call build-image s (args "build/blade_rel build --nonfunc" file) "@/profile")
+      (call execute s "build/blade_rel verify @/profile" 0)
+      (call sample s "--mode=dev" 198)
+      (call sample s "build" 168)
+      (call sample s "--mode=release" 168)
+      (call compiler s)
+      (let data (fetch s "@/elf"))
+      (let size (len data))
+      (call invalid s (load file))
+      (call invalid s (window data 0 (- size 1)))
+      (call invalid s (join data data))
+      (var offsets (array u64 6))
+      (put offsets 0 4)
+      (put offsets 1 128)
+      (put offsets 2 (- size 64))
+      (put offsets 3 (- size 60))
+      (put offsets 4 (- size 16))
+      (put offsets 5 (- size 1))
+      (let byte (hex-bytes "ff"))
+      (for i 0 (len offsets)
+        (body
+          (call invalid s (replace-bytes data (at offsets i) 1 byte))))
+
+      (return (count-field "profile_controls=" (+ 3 (len offsets)))))))

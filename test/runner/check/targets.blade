@@ -1,0 +1,354 @@
+(module PortableChecks
+  (export portable demo)
+  (import Process NativeTest BootFiles LibraryCases Fixtures Workspace Trials)
+
+  (const base (slice u8) "test/integration/effects_demo/")
+
+  (const color (slice u8) "test/integration/effects_demo/color.blade")
+
+  (const app (slice u8) "test/integration/effects_demo/app.blade")
+
+  (const trial (slice u8) "test/integration/effects_demo/replay.blade")
+
+  (const host (slice u8) "src/std/system/host.blade src/std/entry/host_linux.blade")
+
+  (const memory
+    (slice u8)
+    "src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_mem.blade src/std/entry/host_mem.blade")
+
+  (const colors (slice u8) "normalize digit decode width report run")
+
+  (const commands (slice u8) "read-color send-line convert app")
+
+  (fn target (params (s (ref Launch)) (kind (slice u8)) (file (slice u8))) unit
+    (uses linux (write s) (read kind file))
+    (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let options (args (join "build --target=" kind) file))
+      (let out (join "@/" kind))
+      (call build-image s (args release options) out)
+      (for i 0 2
+        (body
+          (call build-image s
+            (args (select (== i 0) "build/blade0" dev) options) "@/peer")
+          (call same-file s out "@/peer")))
+
+      (return unit)))
+
+  (fn compile-filter (params (s (ref Launch)) (name (slice u8)) (proved (slice u8)))
+    unit
+    (uses linux (write s) (read name proved))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let kernel (join "test/integration/portable/" name))
+      (let files (args kernel (args "test/integration/portable/host.blade" host)))
+      (call execute s (args "build/blade_rel core" files) 0)
+      (call execute s (args "build/blade_rel audit --strict" files) 0)
+      (call require s
+        (>
+          (prefix-lines s.output
+            (join "proved_clauses="
+              (args proved "unproved_clauses=0 unproved_export_clauses=0 "))) 0) name)
+      (call build-image s (args "build/blade1 --mode=dev --nonfunc" files) "@/dev")
+      (call build-image s (args "build/blade_rel build --nonfunc" files) "@/release")
+      (call execute s "build/blade_rel verify @/dev" 0)
+      (call execute s "build/blade_rel verify @/release" 0)
+      (call build-image s
+        (args "build/blade_rel --mode=release --nonfunc" files) "@/raw")
+      (call target s "arm64" kernel)
+      (call target s "wasm32" kernel)
+      (call remove (path s "@/arm"))
+      (call execute s "@/sim @/arm64 @/arm --linux" 0)
+      (return (execute s "@/validate @/wasm32" 0))))
+
+  (fn portable (params (s (ref Launch)) (node (slice u8))) unit
+    (uses linux (write s) (read node))
+    (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call build-image s "build/blade_rel --mode=dev test/arm64/sim.blade" "@/sim")
+      (call build-image s
+        "build/blade_rel --mode=release test/wasm32_native/validate_wasm.blade"
+        "@/validate")
+      (var cases Cursor (Cursor (load "test/runner/check/portable.cases")))
+      (let zeros (repeat-text "0" 32768))
+      (var runs u64 0)
+      (var v8 u64 0)
+      (for i 0 21
+        (body
+          (when (== i 0) (body (call compile-filter s "adler32.blade" "8")))
+          (when (== i 7) (body (call compile-filter s "utf8.blade" "7")))
+          (let key (split (ref cases) 124))
+          (var input (slice u8) "")
+          (cond
+            (on (same key "zeros") (body (set! input zeros)))
+            (on (same key "zeros-a") (body (set! input (join zeros "a"))))
+            (on (same key "split")
+              (body
+                (set! input (join (window zeros 0 32767) (hex-bytes "c280")))))
+            (body
+              (set! input (hex-bytes key))))
+          (let want (hex-bytes (split (ref cases) 10)))
+          (var images Cursor (Cursor "@/dev @/release @/raw @/arm"))
+          (for j 0 4
+            (body
+              (call feed s (next-item (ref images)) input 0)
+              (call require s (same want s.output) "filter output")
+              (set! runs (+ runs 1))))
+
+          (when (> (len node) 0)
+            (body
+              (call feed s
+                (args node "test/integration/portable/host.mjs @/wasm32") input 0)
+              (call require s (same want s.output) "V8 filter")
+              (set! v8 (+ v8 1))))))
+
+      (call end-fields cases.data)
+      (call count-field "portable_checks=" 16)
+      (call count-field "portable_runs=" runs)
+      (call count-field "portable_v8_runs=" v8)
+      (when (== (len node) 0) (body (call write 1 "V8 skipped: node not found\n")))
+      (return unit)))
+
+  (fn project (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (var kinds Cursor (Cursor "linux arm64 wasm32"))
+      (for i 0 3
+        (body
+          (let kind (next-item (ref kinds)))
+          (call execute s (args (join base "target.sh") (args kind release)) 0)
+          (call save (path s (join "@/" (join kind ".blade"))) s.output)))
+
+      (var files Cursor
+        (Cursor
+          (args
+            (args app trial)
+            (args color "@/linux.blade @/arm64.blade @/wasm32.blade"))))
+      (for i 0 6
+        (body
+          (let file (next-item (ref files)))
+          (call canonical s file)
+          (call execute s (args "build/blade1 fmt" file) 0)
+          (call require s (same s.output (load (path s file))) file)
+          (call execute s (args "build/blade_rel core" file) 0)))
+
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) release dev))
+          (call execute s
+            (args cc (args "audit --strict" (args color (args "@/linux.blade" host))))
+            0)
+          (call require s
+            (and
+              (exact-line s.output
+                "export op Color.Letters.upper handlers=1 calls=1 normal_exits=1")
+              (has s.output "ensures [proved] (== result (- x 32))")
+              (has s.output "proved_clauses=9 unproved_clauses=0 ")) "color proof")
+          (call execute s
+            (args cc (args "audit" (args (args color app) (args memory trial)))) 0)
+          (var rows Cursor (Cursor s.output))
+          (var seen bool false)
+          (while (> (len rows.data) 0)
+            (decreases (len rows.data))
+            (body
+              (let line (split (ref rows) 10))
+              (when (and (> (len line) 0) (== (find line "pure TestColors ") 0))
+                (body
+                  (var names Cursor
+                    (Cursor "Color.run App.app Replay.replay TestColors.main"))
+                  (var tail (slice u8) line)
+                  (for j 0 4
+                    (body
+                      (let name (join (next-item (ref names)) " "))
+                      (let offset (find tail name))
+                      (call require s (< offset (len tail)) name)
+                      (set! tail (rest tail (+ offset (len name))))))
+
+                  (set! seen true)))))
+
+          (call require s seen "pure replay")))
+
+      (return unit)))
+
+  (fn fault
+    (params
+      (s (ref Launch))
+      (prior (slice u8))
+      (new (slice u8))
+      (code u64)
+      (message (slice u8))) unit
+    (uses linux (write s) (read prior new message))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (call save (path s "@/bad") (replacement (load color) prior new))
+      (call execute s "build/blade_rel check @/bad" code)
+      (call no-output s (path s "@/rejected"))
+      (return (require s (or (has s.errors message) (has s.output message)) message))))
+
+  (fn contracts (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (call fault s "(call Paint.bad-byte index)" "(call write 1 \"bad\")" 56
+        "pure: Color.normalize: write")
+      (call fault s "(decode src short)" "(decode src (== out.lf 10))" 4
+        "exclusively borrowed")
+      (call fault s "(escape false)" "(escape 1)" 4 "escape type differs")
+      (var kinds Cursor (Cursor "linux arm64 wasm32"))
+      (for i 0 3
+        (body
+          (let kind (next-item (ref kinds)))
+          (let file (select (== i 0) color (join "@/" (join kind ".blade"))))
+          (let src (load (path s file)))
+          (let flags
+            (select
+              (== i 0)
+              (args "--nonfunc @/linux.blade" host)
+              (join "--target=" kind)))
+          (let cmd (args "build/blade_rel build" (args flags "@/bad")))
+          (call save
+            (path s "@/bad")
+            (replacement src "(Letters.upper x)" "(Letters.upper 96)"))
+          (call reject s cmd 6 "requires normalize")
+          (call save
+            (path s "@/bad")
+            (replacement src "(return (- x 32))" "(return (- x 31))"))
+          (call reject s cmd 6 "ensures upper")))
+
+      (return unit)))
+
+  (fn limits
+    (params
+      (s (ref Launch))
+      (file (slice u8))
+      (names (slice u8))
+      (cmd (slice u8))
+      (tier (slice u8))) u64
+    (uses linux (write s) (read file names cmd tier))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let src (source (path s file)))
+      (var cases Cursor (Cursor names))
+      (var count u64 0)
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (let name (next-item (ref cases)))
+          (let id (function-id src name))
+          (call lower s src id "steps")
+          (call reject s cmd 53 (args "steps budget:" name))
+          (set! count (+ count 1))
+          (when
+            (not
+              (and (same tier "arm64") (or (same name "width") (same name "report"))))
+            (body
+              (call lower s src id "stack")
+              (cond
+                (on (same tier "--mode=dev")
+                  (body
+                    (call build-image s cmd "@/short")
+                    (call verify-both s "@/short" 8)
+                    (call require s
+                      (has s.errors "declared stack bound exceeded") name)))
+                (on (same tier "build")
+                  (body
+                    (call reject s cmd 8 "declared stack bound exceeded")))
+                (body
+                  (call reject s cmd 8 "target stack peak requires")))
+              (set! count (+ count 1))))))
+
+      (return count)))
+
+  (fn images (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var controls u64 0)
+      (let console (args "@/linux.blade" host))
+      (let replay (args (args color app) memory))
+      (for i 0 2
+        (body
+          (let tier (select (== i 0) "--mode=dev" "build"))
+          (for j 0 2
+            (body
+              (let out (join (select (== j 0) "@/cli." "@/replay.") tier))
+              (let files (select (== j 0) (args color console) (args replay trial)))
+              (let opts (args tier (args "--nonfunc --invariants" files)))
+              (call build-image s (args release opts) out)
+              (call build-image s (args dev opts) "@/peer")
+              (call same-file s "@/peer" out)
+              (call verify-both s out 0)))
+
+          (call execute s (join "@/replay." tier) 0)
+          (let cmd (args release (args tier "--nonfunc @/short.blade")))
+          (set! controls (+ controls (limits s color colors (args cmd console) tier)))
+          (set! controls
+            (+ controls
+              (limits s "@/linux.blade" commands (args cmd (args color host)) tier)))
+          (set! controls
+            (+ controls
+              (limits s app commands (args cmd (args color (args memory trial))) tier)))
+          (set! controls
+            (+ controls (limits s trial "trial main" (args cmd replay) tier)))))
+
+      (for i 0 2
+        (body
+          (let kind (select (== i 0) "arm64" "wasm32"))
+          (let file (join "@/" (join kind ".blade")))
+          (call target s kind file)
+          (let cmd (args (join "build/blade_rel build --target=" kind) "@/short.blade"))
+          (set! controls (+ controls (limits s file colors cmd kind)))))
+
+      (call build-image s "build/blade_rel --mode=dev test/arm64/sim.blade" "@/sim")
+      (call execute s "@/sim @/arm64 @/arm" 0)
+      (return controls)))
+
+  (fn demo (params (s (ref Launch)) (node (slice u8))) unit
+    (uses linux (write s) (read node))
+    (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call project s)
+      (call contracts s)
+      (let controls (+ 9 (images s)))
+      (var vectors Cursor (Cursor (load "test/runner/check/colors.cases")))
+      (for i 0 11
+        (body
+          (let input (hex-bytes (split (ref vectors) 124)))
+          (let want (join (split (ref vectors) 124) "\n"))
+          (let code (decimal (split (ref vectors) 10)))
+          (for j 0 2
+            (body
+              (call feed s
+                (select (== j 0) "@/cli.--mode=dev" "@/cli.build") input code)
+              (call require s (same s.output want) "color output")))
+
+          (let request (mmap 24))
+          (let words (view-as u32 request))
+          (put words 0 32768)
+          (put words 1 (len input))
+          (put words 2 65536)
+          (put words 3 (len input))
+          (put words 4 65536)
+          (put words 5 8)
+          (call feed s "@/arm" (join request input) 0)
+          (put words 0 code)
+          (call require s
+            (same s.output (join (window request 0 4) want)) "ARM64 response")))
+
+      (call end-fields vectors.data)
+      (call feed-output s "@/cli.build" "#fff" 1 true)
+      (when (> (len node) 0)
+        (body
+          (call execute s (args node "test/integration/effects_demo/parity.mjs @") 0)))
+      (call count-field "effects_demo_checks=" (+ 18 8 6 4 55 1))
+      (return (count-field "effects_demo_controls=" controls)))))

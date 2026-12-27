@@ -216,7 +216,7 @@ does not prove equivalence. A single-mutation command exits nonzero if it
 finds no witness.
 
 **Deterministic simulation testing (DST)** uses a seed to reproduce event
-order, timing and faults. Run `./test/blade/check_dst.sh build`. Seed 32
+order, timing and faults. Run `./test.sh --dst`. Seed 32
 exposes an injected bug in a [replicated log](test/blade/dst_test.blade):
 a restart loses acknowledged data. The test reduces the failing sequence
 from 38 turns to 8 and replays it.

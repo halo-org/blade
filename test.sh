@@ -6,13 +6,15 @@ case $0 in */*) cd "${0%/*}" ;; esac
 mutation_groups='mutations mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri'
 case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
+    1:--dst) groups=dst_keep ;;
+    1:--isa-bench) groups=isa_bench ;;
     1:--cli) groups='cli_checks' ;;
     1:--proof-cache-bench) groups='proof_benchmark' ;;
     1:--mutations) groups=$mutation_groups ;;
     *:--witness) groups= ;;
     1:--full) groups="core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
                      audits caches replay schedules compiler $mutation_groups parity targets checksums" ;;
-    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--mutations|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
+    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--dst|--isa-bench|--mutations|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
 esac
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
@@ -68,10 +70,22 @@ run() {
     printf 'ok  %-24s %6d\n' "$name" "$count"
 }
 
-# Most native checks take only the bootstrap directory.
 check() {
-    [ "$#" -eq 3 ]
-    run "$2" "$3" "./test/blade/check_$1.sh" build
+    case $1 in
+        portable|effects_demo) run "$2" "$3" "$tmp/matrix" "$1" "$tmp/$1" "$(command -v node || :)" ;;
+        *) run "$2" "$3" "$tmp/matrix" "$1" "$tmp/$1" ;;
+    esac
+    : >"$tmp/$1.ran"
+}
+
+dst_keep() {
+    check dst_keep 'DST replay' 'replay_deterministic replayed replay_controls'
+    printf '%s\n' "$output"
+}
+
+isa_bench() {
+    check isa_bench 'x86-64 ISA' 'checks negative_controls'
+    printf '%s\n' "$output"
 }
 
 # Native tables share a verified runner, not a workspace or output image.
@@ -108,7 +122,7 @@ common() {
     native ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
     native conditional 'conditional compilation' 'manifest_checks manifest_controls'
     native sans_io 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls'
-    run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
+    check isa 'x86-64 ISA' 'checks negative_controls'
     run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
     native "${1:-std}" 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls
         hmac_rfc4231 hmac_extra_vectors hmac_tag_mutations hmac_trace_pairs
@@ -130,7 +144,7 @@ platform() {
     if command -v node >/dev/null 2>&1; then
         node test/effects/validate.js "$tmp/effects"
     fi
-    run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
+    check std_stress 'standard library stress' stress_cases
     printf '%s\n' "$output"
 }
 
@@ -248,14 +262,14 @@ audits() {
 
 caches() {
     native proof_cache 'proof cache' 'cache_checks cache_controls'
-    run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
+    check cache 'cache invalidation' 'cache_checks cache_controls'
     native cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
     native scoreboard 'scoreboard schema' scoreboard_rows
 }
 
 replay() {
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
-    run 'ELF profile' 'profile_rows profile_controls' ./test/blade/check_elf_profile.sh
+    check elf_profile 'ELF profile' 'profile_rows profile_controls'
     native native_elf 'native ELF audit' native_audit_checks
     native width_guard 'integer widths' width_checks
     check tval_units 'native audit units' tval_unit_checks
@@ -266,8 +280,7 @@ replay() {
 schedules() {
     check consensus 'consensus DST' 'consensus_ticks consensus_audits consensus_controls'
     check dst 'DST replay' 'replay_deterministic replayed replay_controls'
-    run 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls' \
-        ./test/blade/check_dst_dag.sh --built build
+    check dst_dag 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls'
     native status_app 'status board' 'status_schedules status_controls status_budgets'
 }
 
@@ -360,9 +373,10 @@ fi
 set +f
 build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
     test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
-build/blade_rel build src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade \
+build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade \
     test/runner/process.blade test/runner/boot_files.blade test/runner/workspace.blade \
-    test/runner/fixtures.blade test/runner/tree.blade test/runner/syntax.blade test/runner/parity/*.blade -o "$tmp/matrix"
+    test/runner/fixtures.blade test/runner/tree.blade test/runner/syntax.blade \
+    test/runner/library.blade test/runner/trials.blade test/runner/check/*.blade test/runner/parity/*.blade -o "$tmp/matrix"
 set -f
 if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
@@ -399,6 +413,8 @@ done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
     for suite in projections multimodule conditional native_elf diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
+        dst dst_dag consensus cache elf_profile tval_units verify_sweep portable html_template effects_demo \
+        isa std_stress frontend_fuzz diff_fuzz kernel_fuzz \
         loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
         std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties bytering scoreboard compiler_units; do

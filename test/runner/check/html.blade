@@ -1,0 +1,211 @@
+(module TemplateChecks
+  (export html-template)
+  (import Process NativeTest BootFiles LibraryCases Fixtures Workspace Trials
+    RunnerTree)
+
+  (const base (slice u8) "test/integration/html_template")
+
+  (const gen
+    (slice u8)
+    "src/std/encoding/sexpr.blade src/std/encoding/html.blade test/integration/html_template/gen_core.blade test/integration/html_template/htmlgen.blade")
+
+  (const html (slice u8) "src/std/encoding/html.blade")
+
+  (const tpl (slice u8) "test/integration/html_template/page.html.sexp")
+
+  (const demo (slice u8) "test/integration/html_template/page_demo.blade")
+
+  (const stage (slice u8) "test/integration/html_template/stage.sh build @/htmlgen")
+
+  (fn pure-row (params (audit (slice u8)) (prefix (slice u8)) (suffix (slice u8))) unit
+    (uses linux (read audit prefix suffix))
+    (bounds (stack 8192) (steps 18446744073709551615))
+
+    (body
+      (var rows Cursor (Cursor audit))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let line (split (ref rows) 10))
+          (when
+            (and
+              (>= (len line) (+ (len prefix) (len suffix)))
+              (== (find line prefix) 0)
+              (same (rest line (- (len line) (len suffix))) suffix))
+            (body
+              (return unit)))))
+
+      (return (need false prefix))))
+
+  (fn page (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var files Cursor (Cursor (module-files base)))
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (call canonical s (next-item (ref files)))))
+
+      (call pure-row (check-sources s gen) "pure HtmlGen " " HtmlGen.generate")
+      (let renderer (args html "@/page.blade"))
+      (var first (slice u8) "")
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (let cmd
+            (args cc
+              (args (select (== i 0) "--mode=dev" "build") "--nonfunc --invariants")))
+          (call build-image s (args cmd gen) "@/htmlgen")
+          (call verify-both s "@/htmlgen" 0)
+          (call feed s "@/htmlgen" (load tpl) 0)
+          (when (== i 0) (body (set! first (snapshot s.output))))
+          (call require s (same first s.output) "generator parity")
+          (call store s "@/raw" s.output)
+          (call execute s (args cc "fmt @/raw") 0)
+          (call require s
+            (same s.output (load (join base "/page.blade"))) "generated page")
+          (call store s "@/page.blade" s.output)
+          (call build-image s (args cmd (args renderer demo)) "@/demo")
+          (call verify-both s "@/demo" 0)
+          (call execute s "@/demo" 0)
+          (call require s
+            (same s.output (load "test/runner/check/page.out")) "rendered page")
+          (call build-image s
+            (args cmd (args renderer (join base "/check_page.blade"))) "@/trials")
+          (call verify-both s "@/trials" 0)
+          (call execute s "@/trials" 0)))
+
+      (call execute s (args stage (args tpl demo)) 0)
+      (call require s (same s.output (fetch s "@/page.blade")) "stage canonicality")
+      (call execute s (args "build/blade_rel audit --status" renderer) 0)
+      (call pure-row s.output "pure Tpl_page " " Tpl_page.render-page")
+      (call execute s (args "@/htmlgen" (args tpl "--map")) 0)
+      (var spans Cursor (Cursor s.output))
+      (for i 0 16
+        (body
+          (call require s (has spans.data "\n") "short operation map")
+          (call need (> (len (split (ref spans) 10)) 0) "empty operation")))
+
+      (call end-fields spans.data)
+      (return
+        (require s
+          (and (exact-line s.output "0 44 67") (exact-line s.output "15 250 251"))
+          "operation map"))))
+
+  (fn budgets (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let page-source (source (path s "@/page.blade")))
+      (let inputs (args "--invariants" (args html (args "@/short.blade" demo))))
+      (for i 0 2
+        (body
+          (let name (select (== i 0) "pass-page" "render-page"))
+          (let id (function-id page-source name))
+          (call lower s page-source id "stack")
+          (call build-image s
+            (args "build/blade1 --mode=dev --nonfunc" inputs) "@/short")
+          (call verify-both s "@/short" 8)
+          (call require s (has s.errors "CFG peak requires") name)
+          (call no-output s (path s "@/rejected"))
+          (call reject s
+            (args "build/blade_rel build --nonfunc" inputs) 8 "CFG peak requires")
+          (call price s page-source id inputs "steps" false)
+          (call price s page-source id inputs "steps" true)))
+
+      (return (count-field "html_template_budgets=" 8))))
+
+  (fn bad (params (s (ref Launch)) (status u64) (text (slice u8))) unit
+    (uses linux (write s) (read text))
+    (bounds (stack 131072) (heap 1048576) (steps 18446744073709551615))
+
+    (body
+      (call save (path s "@/bad.sexp") (join text "\n"))
+      (call execute s "@/htmlgen @/bad.sexp" status)
+      (let code (join "HT00" (args (number status) "[")))
+      (return
+        (require s
+          (and (== (len s.output) 0) (has s.errors code) (has s.errors "^")) code))))
+
+  (fn limit (params (s (ref Launch)) (text (slice u8))) unit
+    (uses linux (write s) (read text))
+    (bounds (stack 131072) (heap 1048576) (steps 18446744073709551615))
+
+    (body
+      (call feed s "@/htmlgen" text 0)
+      (call save (path s "@/large.blade") s.output)
+      (return
+        (execute s (args "build/blade_rel check" (args html "@/large.blade")) 0))))
+
+  (fn rejections (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var cases Cursor (Cursor (load "test/runner/check/html.cases")))
+      (for i 1 28
+        (body
+          (let header (split (ref cases) 10))
+          (let end (find cases.data "\n::"))
+          (let size (select (== end (len cases.data)) (- end 1) end))
+          (call bad s (decimal (rest header 2)) (window cases.data 0 size))
+          (set! cases.data (rest cases.data (+ size 1)))
+          (when (== i 2)
+            (body
+              (call require s
+                (has s.errors ":2:10: HT001 [33,35) unsupported escape")
+                "escape location")))
+          (when (== i 3)
+            (body
+              (call require s (has s.errors "SexprKind 7") "SexprKind")))
+          (when (== i 11)
+            (body
+              (call require s (has s.errors "first byte 23") "duplicate location")))))
+
+      (call end-fields cases.data)
+      (call bad s 7
+        (join "(template card (params) (p \"" (join (repeat-text " " 4096) "x\"))")))
+      (call bad s 7 (join (repeat-text " " 16383) "x"))
+      (let many (join "(template page (params) (p" (repeat-text " \"\"" 254)))
+      (call limit s (join many "))"))
+      (call bad s 7 (join many " \"\"))"))
+      (call require s (has s.errors "events 257") "event cap")
+      (let deep (join "(template deep (params) " (repeat-text "(div " 32)))
+      (let close (repeat-text ")" 33))
+      (call limit s (join deep (join "(hr)" close)))
+      (call bad s 7 (join deep (join "(div)" close)))
+      (call require s (has s.errors "element depth 33") "depth cap")
+      (call execute s (args stage (args tpl "@/caller.blade")) 8)
+      (call require s
+        (and
+          (== (len s.output) 0)
+          (has s.errors "HT008 renderer rejected at check")
+          (has s.errors "imported module 'Tpl_card' was not provided")
+          (has s.errors "operation 15 from bytes [250,251)")) "stage diagnostics")
+      (call execute s "@/htmlgen @/missing" 9)
+      (call require s (== (len s.output) 0) "missing template")
+      (return (count-field "html_template_rejections=" 33))))
+
+  (fn html-template (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call page s)
+      (call budgets s)
+      (call fixtures s "test/runner/check/html.sources")
+      (call execute s (args stage "@/card.sexp @/caller.blade") 0)
+      (call store s "@/card.blade" s.output)
+      (call build-image s
+        (args "build/blade_rel build --nonfunc --invariants"
+          (args html "@/card.blade @/caller.blade")) "@/card")
+      (call verify-both s "@/card" 0)
+      (call execute s "@/card" 0)
+      (call require s
+        (same s.output (load "test/runner/check/card.out")) "card escaping")
+      (call rejections s)
+      (call count-field "html_template_images=" 7)
+      (return (count-field "html_template_trials=" (* 517 2))))))
