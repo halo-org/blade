@@ -138,8 +138,8 @@ while IFS= read -r file; do
     if [ -n "$row" ]; then project "$blade" check; continue; fi
     if [ "$group" = library ]; then continue; fi
     case $file in
-        test/property/bytering.blade|test/property/sort.blade) "$blade" check --std "$file" test/property/property.blade ;;
         test/property/property.blade) "$blade" check "$file" ;;
+        test/property/*.blade) "$blade" check --std "$file" test/property/property.blade ;;
         test/effects/wire.blade) "$blade" check "$file" test/effects/app.blade test/effects/services.blade ;;
         test/effects/probe.blade) "$blade" check "$file" test/effects/io.blade test/effects/services.blade ;;
         test/effects/app.blade|test/effects/io.blade) "$blade" check "$file" test/effects/services.blade ;;

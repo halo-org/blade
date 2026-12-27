@@ -10,15 +10,6 @@ audits=0
 ./check.sh --built "$bin" "$lib" "$test" >"$d/audit"
 grep -Fxq 'trust Consensus' "$d/audit"
 expect_miss 'unexpected capability in Consensus' grep -E 'linux|[(]axiom ' "$lib"
-for mode in --mode=dev build; do
-    rm -f "$d/app"
-    compiler=$cc
-    if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
-    "$compiler" "$mode" --nonfunc --invariants "$lib" "$test" -o "$d/app"
-    verify_both 0 "$d/app"
-    audits=$((audits + 2))
-    "$d/app"
-done
 
 mutate() {
     hits=0
@@ -30,6 +21,41 @@ mutate() {
     done <"$lib" >"$d/mutant.blade"
     [ "$hits" -eq 1 ] || { echo "expected one mutation: $1" >&2; exit 1; }
 }
+
+# Voter 3 elects a new leader and goes offline. The old leader has one
+# unreplicated entry. After a delayed empty heartbeat, acknowledging its
+# entire log would commit a different entry on the new leader. That mutant
+# passes the local proofs. Only delivery of both the heartbeat and the
+# reply should be necessary to expose it.
+set -- test/property/property.blade test/property/consensus.blade
+./check.sh --built "$bin" "$lib" "$@" >/dev/null
+mutate 'AppendReply r.id m.sender r.term index' 'AppendReply r.id m.sender r.term r.used'
+printf 'prefix: recv:1 resp:1\n' >"$d/witness"
+for mode in --mode=dev build; do
+    compiler=$cc
+    if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
+    fresh_build "$d/app" "$compiler" "$mode" --nonfunc --invariants "$lib" "$test"
+    verify_both 0 "$d/app"
+    audits=$((audits + 2))
+    "$d/app"
+
+    for source in "$lib" "$d/mutant.blade"; do
+        fresh_build "$d/prefix" "$compiler" "$mode" --nonfunc --invariants "$source" "$@"
+        verify_both 0 "$d/prefix"
+        audits=$((audits + 2))
+        if [ "$source" = "$lib" ]; then
+            if ! "$d/prefix" >"$d/result" || [ -s "$d/result" ]; then
+                cat "$d/result" >&2
+                fail 'unexpected prefix counterexample'
+            fi
+        else
+            status 1 "$d/prefix" >"$d/result"
+            cmp "$d/witness" "$d/result"
+            status 255 "$d/prefix" >/dev/full
+            controls=$((controls + 2))
+        fi
+    done
+done
 
 reject() {
     rm -f "$d/bad"
@@ -56,7 +82,7 @@ while IFS= read -r line; do
             done ;;
     esac
 done <"$lib"
-[ "$controls" -eq 22 ]
+[ "$controls" -eq 26 ]
 mutate '(steps 491)' '(steps 490)'
 reject --nonfunc 53 'steps budget: raft-receive'
 mutate '(stack 496)' '(stack 488)'
