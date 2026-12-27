@@ -189,6 +189,49 @@ def operand_cases(tmp, compiler):
         run(out, expected=255)
 
 
+def encoding_cases(tmp, root):
+    # Relate the isolated ISA vectors to real bootstrap and checked output.
+    # Inspect the guards on a small probe; scanning the entire compiler
+    # for their opcodes would also find opcode literals in data.
+    hx = bytes.fromhex
+    assert hx('48c1e903 f348a7 7507 88d1 80e107 f3a6') in read_exe(root / 'lisp0')
+    stage0 = read_exe(root / 'blade0')
+    assert any(hx(f'f30f6f48{d:02x} f30f6f00 f30f7f07 f30f7f4f{d:02x}') in stage0
+               for d in range(1, 17))
+    assert any(hx(f'660fefc0 f30f7f00 f30f7f40{d:02x}') in stage0 for d in range(17))
+    probe = tmp / 'encodings'
+    run(root / 'blade_rel', 'build', ROOT / 'test/reference/encodings.blade', '-o', probe)
+    image = read_exe(probe)
+    assert image[141:153] == hx('bfff000000 b8e7000000 0f05')
+
+    def witness(prefix, suffix):
+        # Each rel32 ends just before its own fall-through instruction.
+        before, after = hx(prefix), hx(suffix)
+        sites = []
+        start = 0
+        while (pos := image.find(before, start)) >= 0:
+            start = pos + 1
+            end = pos + len(before) + 4
+            if image.startswith(after, end):
+                delta = int.from_bytes(image[end-4:end], 'little', signed=True)
+                assert end + delta == 141, (pos, prefix)
+                sites.append(end)
+        assert sites, (prefix, suffix)
+        return sites
+
+    witness('483b4808 0f83', '488b00 488d0488')
+    witness('4889c1 58 5a 4839d1 0f83', '488d0488')
+    witness('4889c1 58 5a 4839d1 0f83', '486bc90c 4801c8')
+    for width, load in [(2, '0fb700'), (4, '8b00'), (8, '488b00')]:
+        for end in witness(f'488b5008 4883ea{width:02x} 0f82', '4839d1 0f87'):
+            assert end + 9 in witness('4839d1 0f87', '488b00 4801c8 ' + load)
+    # The last eight-byte window is exactly in bounds. One extra argument
+    # trips the window check; two also exceed the array subscript limit.
+    run(probe, expected=3 + 7 + 3 * ord('1'))
+    run(probe, 'a', expected=255)
+    run(probe, 'a', 'b', expected=255)
+
+
 def expression_cases(tmp, compiler):
     # Run only after the seed-only fixed points. The C model neither reads
     # the Blade source nor supplies any artifact to bootstrap.sh.
@@ -284,6 +327,7 @@ def test_bootstrap(samples=1):
         operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         expression_cases(tmp, root / 'blade_rel')
+        encoding_cases(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
             image = images[name]

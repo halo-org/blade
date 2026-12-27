@@ -30,8 +30,9 @@ bench: check
 	$(MAKE) measure $(GCC)
 	$(MAKE) measure $(CLANG)
 
-run: $(OUT)/model-test $(OUT)/bounds $(OUT)/diff $(OUT)/elf-test
+run: $(OUT)/model-test $(OUT)/verified $(OUT)/bounds $(OUT)/diff $(OUT)/elf-test
 	$(OUT)/model-test
+	$(OUT)/verified
 	$(OUT)/bounds
 	$(OUT)/diff 262144
 	cd $(OUT) && ./elf-test
@@ -53,9 +54,10 @@ $(OUT)/model-test: model/test.c $(MODEL)
 $(OUT)/simulate: model/bench.c $(MODEL)
 $(OUT)/diff: diff.c native.S $(MODEL) $(ENC)
 $(OUT)/elf-test: elf_test.c $(OUT)/examples.o $(MODEL) $(ENC)
+$(OUT)/verified: verified.c $(MODEL) $(ENC)
 $(OUT)/bounds: enc/bounds.c $(ENC)
 $(OUT)/encode: enc/bench.c $(ENC)
-$(addprefix $(OUT)/,model-test simulate diff elf-test bounds encode): | $(OUT)
+$(addprefix $(OUT)/,model-test verified simulate diff elf-test bounds encode): | $(OUT)
 	$(CC) $(CFLAGS) $(filter %.c %.S %.o,$^) -o $@
 
 clean:
