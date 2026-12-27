@@ -7,7 +7,7 @@ check_workspace build/scoreboard.XXXXXXXX
 
 # Exercise the unpinned path even on developer hosts with taskset installed.
 mkdir "$d/bin"
-for cmd in sh mkdir rm chmod cmp mktemp cp cat dd grep ln wc; do
+for cmd in mkdir rm chmod cmp mktemp cp cat dd grep ln wc; do
     target=$(command -v "$cmd")
     case $target in /*) ;; *) target=$PWD/$target ;; esac
     ln -s "$target" "$d/bin/$cmd"
