@@ -128,7 +128,7 @@ reject 3 compare "$tmp/head" "$tmp/head" "$tmp/head" "$tmp/head"
 reject 3 compare "$tmp/head" "$tmp/head" "$tmp/head" "$tmp/tail"
 
 for tree in src bench/blade grammar/examples examples test; do sources "$tree"; done >"$tmp/paths"
-fixtures=0 vectors=0 files=0
+fixtures=0 vectors=0 files=0 manifests=0
 while IFS= read -r file; do
     "$blade" fmt "$file" >"$tmp/fmt"
     "$D/blade1" fmt "$file" >"$tmp/dev"
@@ -168,6 +168,12 @@ while IFS= read -r file; do
         exit 1
     }
     case $file in
+        test/conditional/platforms.blade|test/property/bytering_variants.blade)
+            reject 4 core "$file"
+            reject 4 check "$file"
+            "$blade" check --manifest "$file" --all-targets
+            manifests=$((manifests+1))
+            continue ;;
         test/blade/loop_check.blade|bench/blade/simd_dot.blade|bench/blade/lib/load8.blade|bench/blade/lib/splat8.blade|grammar/examples/sha256.blade)
             reject 4 check "$file"
             reject 4 core "$file"
@@ -211,7 +217,7 @@ grep -Fq 'a.used' "$tmp/all"
 grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/all"
 count=$((files + fixtures))
 printf 'native_files=%d core_files=%d full_s1_only=%d audit_files=%d\n' \
-    "$count" "$((count - vectors))" "$vectors" "$files"
+    "$count" "$((count - vectors - manifests))" "$vectors" "$files"
 printf 'compact (lines words bytes): '; wc -lwc <"$tmp/all"
 
 # Closed developer sets reject unknown imports and noncanonical bytes.

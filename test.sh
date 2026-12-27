@@ -239,7 +239,7 @@ compiler() {
     run 'AST mutation testing' mutation_cases ./test/mutation/check.sh build
     check verify_seed 'seed simulator' undefined_flag_controls
     check seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
-    check frontend_controls 'frontend controls' 'table_and_arena_checks frontend_rejections frontend_positives
+    check frontend_controls 'frontend controls' 'table_and_arena_checks attribute_controls frontend_rejections frontend_positives
         depth_controls frontend_roundtrips erasure_checks'
     check frontend_fuzz 'frontend properties' 'frontend_valid frontend_invalid frontend_fuzz_controls'
     check diff_fuzz 'differential fuzzer' 'diff_batches diff_functions diff_runs diff_verifications'

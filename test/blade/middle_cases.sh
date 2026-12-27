@@ -93,5 +93,10 @@ for fields in '(a u32 0) (b u32 0)' '(a u32 1)' '(a u32 8)' '(a u32 0) (a u32 4)
     decl=$(fn '(return x)')
     fixture 1 '' "$decl" "(struct Pair (layout 8 4) $fields)"
 done
-[ "$rejections" -eq 33 ]
+# Check enforces the attribute boundary without relying on CLI preflight.
+fixture 1 '' "$(fn '(return x)')" '(meta ct true)'
+for attr in 'ct maybe' 'ct false extra' 'stack-fuel 0' 'intrinsic fake'; do
+    fixture 1 '' "(fn f (params (x u32)) u32 (meta $attr) (bounds (stack 128) (steps 64)) (body (return x)))"
+done
+[ "$rejections" -eq 38 ]
 printf 'middle_pipelines=%d middle_rejections=%d boot_middle_matches=%d\n' "$((count-rejections))" "$rejections" "$count"

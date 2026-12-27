@@ -1,6 +1,6 @@
 (module Check
   (export Fact check check-diagnose width numeric fits-cost maximum integer-type
-    invariant-fields)
+    invariant-fields attribute-error)
   (import Lex Parse)
 
   (struct Fact
@@ -111,12 +111,9 @@
 
   (fn named (params (src (slice u8)) (syntax (ref Node)) (text (slice u8))) bool
     (uses (read src syntax text))
-    (bounds (stack 64) (steps 256))
+    (bounds (stack 64) (steps 512))
     (spec
-      (requires
-        (>= (len text) 4)
-        (<= (len text) 10)
-        (<= (+ syntax.start syntax.size) (len src)))
+      (requires (<= (len text) 16) (<= (+ syntax.start syntax.size) (len src)))
       (ensures (== result (equal-span src syntax text))))
 
     (body
@@ -342,6 +339,196 @@
 
     (body
       (return (field (at nodes i) end))))
+
+  (fn valid-fuel (params (src (slice u8)) (value (ref Node))) bool
+    (uses (read src value))
+    (bounds (stack 288) (steps 2147483648))
+
+    (body
+      (when (!= value.kind Tok.Integer) (body (return false)))
+      (var parsed (array Fact 1))
+      (when (not (number src value parsed 0)) (body (return false)))
+      (let fuel (field (at parsed 0) value))
+      (return (and (>= fuel 1) (<= fuel 4)))))
+
+  (fn function-attribute
+    (params
+      (src (slice u8))
+      (nodes (slice Node))
+      (meta-id u64)
+      (position (mut-slice u64))) (slice u8)
+    (uses (read src nodes) (write position))
+    (bounds (stack 392) (steps 4294967296))
+
+    (body
+      (let key (ref (at nodes (+ meta-id 1))))
+      (let value (+ meta-id 2))
+      (let stop (u64 (end nodes meta-id)))
+      (let tail (+ value 1))
+      (var intrinsic u64 (+ meta-id 1))
+      (put position 0 value)
+      (when (named src key "stack-fuel")
+        (body
+          (when (not (valid-fuel src (ref (at nodes value))))
+            (body
+              (return "stack-fuel must be an integer from 1 to 4")))
+          (when (== tail stop) (body (return "")))
+          (put position 0 tail)
+          (return "unexpected argument after stack-fuel")))
+      (when (named src key "ct")
+        (body
+          (let tag (kind nodes value))
+          (when (and (!= tag Tok.True) (!= tag Tok.False))
+            (body
+              (return "ct requires true or false")))
+          (when (== tail stop) (body (return "")))
+          (put position 0 tail)
+          (let suffix (ref (at nodes tail)))
+          (when (named src suffix "ct") (body (return "duplicate ct attribute")))
+          (when
+            (or
+              (!= tag Tok.True)
+              (!= suffix.kind Tok.Name)
+              (not (named src suffix "intrinsic")))
+            (body
+              (return "only 'ct true' may be followed by 'intrinsic NAME'")))
+          (set! intrinsic tail)))
+      (put position 0 intrinsic)
+      (when (not (named src (ref (at nodes intrinsic)) "intrinsic"))
+        (body
+          (return
+            "unknown or misplaced function attribute: expected ct, stack-fuel or intrinsic")))
+      (let name (+ intrinsic 1))
+      (when (== name stop) (body (return "intrinsic requires an operation name")))
+      (put position 0 name)
+      (let op (ref (at nodes name)))
+      (when
+        (or
+          (!= op.kind Tok.Name)
+          (not (or (named src op "sha256-block") (named src op "split-lt-u64"))))
+        (body
+          (return "unknown intrinsic: expected sha256-block or split-lt-u64")))
+      (when (== (+ name 1) stop) (body (return "")))
+      (put position 0 (+ name 1))
+      (return "unexpected argument after intrinsic name")))
+
+  (struct ModuleAttributes
+    (checked-slices bool)
+    (linear-memory bool)
+    (arm64-linux bool))
+
+  (fn module-attribute
+    (params
+      (src (slice u8))
+      (nodes (slice Node))
+      (meta-id u64)
+      (seen (ref ModuleAttributes))
+      (position (mut-slice u64))) (slice u8)
+    (uses (read src nodes) (write seen position))
+    (bounds (stack 168) (steps 2147483648))
+
+    (body
+      (let key (ref (at nodes (+ meta-id 1))))
+      (let value (+ meta-id 2))
+      (let stop (u64 (end nodes meta-id)))
+      (put position 0 (+ meta-id 1))
+      (when (named src key "arm64")
+        (body
+          (when (or (!= meta-id 4) (!= stop (len nodes)))
+            (body
+              (when
+                (and
+                  (< stop (len nodes))
+                  (== (kind nodes stop) Tok.Meta)
+                  (named src (ref (at nodes (+ stop 1))) "arm64"))
+                (body
+                  (put position 0 (+ stop 1))
+                  (return "duplicate module attribute")))
+              (return "arm64 must be the only declaration in an assembly module")))
+          (var item u64 value)
+          (while (< item stop)
+            (decreases (- stop item))
+            (body
+              (when (!= (kind nodes item) Tok.Head)
+                (body
+                  (put position 0 item)
+                  (return "expected an ARM64 instruction form")))
+              (set! item (end nodes item))))
+
+          (return "")))
+      (let slices (named src key "checked-slices"))
+      (let memory (named src key "linear-memory"))
+      (let process (named src key "arm64-linux"))
+      (when (not (or slices memory process))
+        (body
+          (when (named src key "rows")
+            (body
+              (return
+                "rows requires --manifest. Nested or cyclic manifests are not allowed")))
+          (when (named src key "source")
+            (body
+              (return "source is only valid in a manifest or catalog")))
+          (return
+            "unknown or misplaced module attribute: expected checked-slices, linear-memory, arm64-linux or arm64")))
+      (when
+        (or
+          (and seen.checked-slices slices)
+          (and seen.linear-memory memory)
+          (and seen.arm64-linux process))
+        (body
+          (return "duplicate module attribute")))
+      (set! seen.checked-slices (or seen.checked-slices slices))
+      (set! seen.linear-memory (or seen.linear-memory memory))
+      (set! seen.arm64-linux (or seen.arm64-linux process))
+      (put position 0 value)
+      (when (!= (kind nodes value) Tok.True)
+        (body
+          (return "module ABI attributes require true")))
+      (var after u64 (+ value 1))
+      (when (and process (< after stop) (== (kind nodes after) Tok.Bytes))
+        (body
+          (set! after (+ after 1))))
+      (when (== after stop) (body (return "")))
+      (put position 0 after)
+      (when process
+        (body
+          (return "arm64-linux accepts only true and one optional byte string")))
+      (return "unexpected argument after ABI flag")))
+
+  (fn attribute-error
+    (params (src (slice u8)) (nodes (slice Node)) (position (mut-slice u64))) (slice u8)
+    (uses (read src nodes) (write position))
+    (bounds (stack 560) (steps 35184372088832))
+    (spec
+      (requires (Parse.valid src nodes) (>= (len position) 1))
+      (ensures (implies (!= (len result) 0) (< (at position 0) (len nodes)))))
+
+    (body
+      (var i u64 2)
+      (var seen ModuleAttributes)
+      (while (< i (len nodes))
+        (decreases (- (len nodes) i))
+        (body
+          (let tag (kind nodes i))
+          (let stop (u64 (end nodes i)))
+          (when (== tag Tok.Fn)
+            (body
+              (var params-id u64 (+ i 2))
+              (when (== (kind nodes params-id) Tok.Generic)
+                (body
+                  (set! params-id (end nodes params-id))))
+              (let meta-id (end nodes (end nodes params-id)))
+              (when (== (kind nodes meta-id) Tok.Meta)
+                (body
+                  (let error (function-attribute src nodes meta-id position))
+                  (when (!= (len error) 0) (body (return error)))))))
+          (when (== tag Tok.Meta)
+            (body
+              (let error (module-attribute src nodes i (ref seen) position))
+              (when (!= (len error) 0) (body (return error)))))
+          (set! i stop)))
+
+      (return "")))
 
   (fn resolve-type
     (params
@@ -1042,7 +1229,7 @@
       (facts (mut-slice Fact))
       (out (mut-slice u64))) u64
     (uses (read src nodes) (write facts out))
-    (bounds (stack 680) (steps 66900000000000))
+    (bounds (stack 760) (steps 66900000000000))
     (spec
       (requires (Parse.valid src nodes) (disjoint src nodes facts out) (>= (len out) 4))
       (ensures (<= result 9) (diagnosed-check src nodes facts out result)))
@@ -1055,6 +1242,9 @@
         (body
           (return (note out 1 0 0 0))))
       (when (not (index-tree src nodes facts)) (body (return (note out 2 0 0 0))))
+      (when (!= (len (attribute-error src nodes out)) 0)
+        (body
+          (return (note out 4 (at out 0) 0 0))))
       (for i 1 count
         (invariant (<= i count))
         (body
@@ -1104,7 +1294,7 @@
 
   (fn check (params (src (slice u8)) (nodes (slice Node)) (facts (mut-slice Fact))) bool
     (uses (read src nodes) (write facts))
-    (bounds (stack 776) (steps 67000000000000))
+    (bounds (stack 856) (steps 67000000000000))
     (spec
       (requires (Parse.valid src nodes) (disjoint src nodes facts))
       (ensures

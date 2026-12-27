@@ -68,6 +68,87 @@ for attr in '(meta linear-memory true)' '(meta ct true extra)' '(meta intrinsic 
     status 4 "$d/front" attributes <"$d/input"
 done
 
+# Isolate the bad token on line two to check the exact diagnostic span.
+# The formatter accepts any syntactically valid attribute for editing.
+attribute_controls=0
+attribute_reject() {
+    code=$1 reason=$2; shift 2
+    status "$code" "$blade" "$@" >"$d/out" 2>"$d/log" || exit $?
+    [ ! -s "$d/out" ] && [ ! -e "$d/image" ] && [ ! -e "$d/cert" ] || fail "attribute failure published output"
+    grep -Fq "$d/input:2:1" "$d/log" && grep -Fq "$reason" "$d/log" || {
+        cat "$d/input" "$d/log" >&2
+        fail "missing attribute diagnostic: $reason"
+    }
+    attribute_controls=$((attribute_controls+1))
+}
+attr() {
+    declaration=$1
+    if [ "$declaration" = fn ]; then declaration='(fn main (params) u64'; else declaration=; fi
+    printf '(module A (export main) (import) %s (meta %s\n%s)' "$declaration" "$2" "$3" >"$d/input"
+    if [ -z "$declaration" ]; then printf ' (fn main (params) u64' >>"$d/input"; fi
+    printf ' %s (body (return 0))))\n' "$bounds" >>"$d/input"
+    "$blade" fmt "$d/input" >"$d/fmt"
+    attribute_reject 4 "$4" check "$d/input"
+    attribute_reject 4 "$4" build --cache="$d" "$d/input" -o "$d/image"
+    no_output "$d/A.biface"
+    no_output "$d/A.bproof"
+}
+attr module '' 'note "ignored"' 'module attribute'
+attr module '' 'ct true' 'module attribute'
+attr module '' 'source A "file"' 'manifest or catalog'
+attr module '' 'rows (row native x86_64-linux release)' 'requires --manifest'
+attr module 'checked-slices true) (meta' 'checked-slices true' 'duplicate module attribute'
+attr module 'checked-slices' 'false' 'require true'
+attr module 'linear-memory true' 'junk' 'unexpected argument'
+attr module 'arm64-linux true' '123' 'optional byte string'
+attr fn '' 'checked-slices true' 'function attribute'
+attr fn '' 'typo true' 'function attribute'
+attr fn 'ct true' 'ct false' 'duplicate ct'
+attr fn 'ct true' 'junk' 'intrinsic NAME'
+attr fn 'ct false' 'intrinsic sha256-block' 'intrinsic NAME'
+attr fn 'ct true intrinsic' 'misspelled' 'unknown intrinsic'
+attr fn 'intrinsic (' 'split-lt-u64)' 'unknown intrinsic'
+attr fn 'intrinsic sha256-block' 'junk' 'unexpected argument'
+attr fn 'stack-fuel 2' 'junk' 'unexpected argument'
+for fuel in true 0 5 0x10 0x10000000000000001; do
+    attr fn 'stack-fuel' "$fuel" 'integer from 1 to 4'
+done
+attr fn 'ct' 'yes' 'ct requires true or false'
+for command in core inspect audit; do
+    attribute_reject 4 'ct requires' "$command" "$d/input"
+done
+for mode in dev release; do
+    attribute_reject 4 'ct requires' "$mode" "$d/input" "$d/image" "$d/cert"
+    attribute_reject 4 'ct requires' --mode="$mode" "$d/input" -o "$d/image"
+done
+attribute_reject 4 'ct requires' build --target=wasm32 "$d/input" -o "$d/image"
+attribute_reject 7 'ct requires' build --target=arm64 "$d/input" -o "$d/image"
+printf '(module M (export) (import) (meta\nwrong true))\n' >"$d/input"
+attribute_reject 4 'expected meta rows' check --manifest "$d/input" --all-rows
+printf '(module M (export) (import) (meta rows (row native x86_64-linux release)) (meta\nct true))\n' >"$d/input"
+attribute_reject 4 'expected meta source' check --manifest "$d/input" --all-rows
+printf '(module M (export) (import) (meta rows (row native x86_64-linux release)) (meta source A "file" true
+extra))
+' >"$d/input"
+attribute_reject 4 'only one predicate' check --manifest "$d/input" --all-rows
+printf '(module M (export) (import) (meta arm64 (svc)
+true))
+' >"$d/input"
+attribute_reject 4 'expected an ARM64 instruction' check "$d/input"
+printf '(module M (export) (import) (meta arm64 (svc)) (meta
+arm64 (svc)))
+' >"$d/input"
+attribute_reject 4 'duplicate module attribute' check "$d/input"
+printf '(module M (export) (import) (fn never (generic T) (params) (slice T) (meta ct\n0) %s (body (return unit))))\n' "$bounds" >"$d/input"
+attribute_reject 4 'ct requires' core "$d/input"
+mod '(meta checked-slices true) (meta linear-memory true) (meta arm64-linux true "prefix")' >"$d/input"
+"$blade" core "$d/input"
+for attr in 'ct false' 'ct true' 'stack-fuel 1' 'stack-fuel 0x004' 'ct true intrinsic sha256-block' 'intrinsic split-lt-u64'; do
+    mod "(fn run (generic T) (params (x T)) T (meta $attr) $bounds (body (return x)))" >"$d/input"
+    "$blade" core "$d/input"
+done
+printf 'attribute_controls=%d\n' "$attribute_controls"
+
 base=$(fn)
 for source in '' ';comment' '()' '(module)' '((module X))' '(opaque A (export a))' \
     '(module X (import) (export) (meta checked-slices true))' '(module X (export) (import))' \
