@@ -49,6 +49,31 @@ for tier in boot dev release; do
     fi
 done
 "$blade" build "$src" -o "$d/published"; "$blade" verify "$d/published"; observe "$d/published"
+# Unchanged declarations move left, stay put or move right after lowering.
+shifted() {
+    cat >"$d/shift" <<END
+(module Shift (export main) (import)
+  (fn first (params) u64 (uses linux) (bounds (stack 256) (steps 256)) $1)
+  (fn main (params) u64 (uses linux) (bounds (stack 512) (steps 512))
+    (body (return (+ (first) $2)))))
+END
+}
+arms= fallback='(body (return 0))' hit='(body (return 40))'
+plain=$fallback
+for n in 1 2 3; do
+    guard="(== (argc) $n)"; arms="(on $guard $hit)$arms"
+    plain="(body (if $guard $hit $plain))"
+    choice="(body (cond $arms $fallback))"
+    shifted "$plain" 2; "$blade" build "$d/shift" -o "$d/if"
+    shifted "$choice" 2; "$blade" build "$d/shift" -o "$d/cond"
+    cmp "$d/if" "$d/cond"; status 42 "$d/cond"
+    shifted "$plain" missing; status 12 "$blade" build "$d/shift" -o "$d/reject"
+    grep -Fq "$d/shift:4:" "$d/log" || fail "wrong error line after $n arms"
+    cp "$d/log" "$d/expected"
+    shifted "$choice" missing; status 12 "$blade" build "$d/shift" -o "$d/reject"
+    cmp "$d/expected" "$d/log"; [ ! -e "$d/reject" ] || fail 'published shifted error'
+    checks=$((checks+2)); controls=$((controls+2))
+done
 # The small scalar pipeline accepts the same conditional as nested ifs.
 cat >"$d/scalar" <<'EOF'
 (module Scalar (export main) (import)
