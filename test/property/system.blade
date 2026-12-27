@@ -1,0 +1,761 @@
+(module SystemProperty
+  (export main)
+  (import Trace MemHost Frames Reactor Consensus Generators PropertyCli)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (enum Domain u8
+    (TraceRing 0)
+    (Frames 1)
+    (Host 2)
+    (Reactor 3)
+    (Replica 4))
+
+  (fn smaller (params (a u64) (b u64)) u64
+
+    (body
+      (return (select (< a b) a b))))
+
+  (fn length-of (params (op u64)) u64
+
+    (body
+      (when (== op 2) (body (return 0)))
+      (when (== op 3) (body (return 1)))
+      (when (== op 4) (body (return 16)))
+      (return (+ 26 op))))
+
+  (fn event (params (got (ref TraceEvent)) (seq u64) (size u64)) Comparison
+    (uses (read got))
+
+    (body
+      (let letters "abcdefghijklmnopqrstuvwxyzABCDEFGH")
+      (when (!= got.seq seq) (body (return (Comparison seq got.seq))))
+      (when (!= got.size size) (body (return (Comparison size got.size))))
+      (let time (+ 1000 seq))
+      (let actor (+ 0x10000 size))
+      (let kind (+ 0x100 size))
+      (when (!= got.virtual-time time)
+        (body
+          (return (Comparison time got.virtual-time))))
+      (when (!= got.actor-id actor) (body (return (Comparison actor got.actor-id))))
+      (when (!= got.kind kind) (body (return (Comparison kind got.kind))))
+      (for i 0 32
+        (body
+          (let byte (select (< i size) (at letters i) (u8 0)))
+          (let actual (at got.payload i))
+          (when (!= byte actual) (body (return (Comparison byte actual))))))
+
+      (return (Comparison 0 0))))
+
+  (fn queue (params (trace (slice u64)) (overwrite bool)) Comparison
+    (uses (read trace))
+
+    (body
+      (let letters "abcdefghijklmnopqrstuvwxyzABCDEFGH")
+      (var storage (array u8 96))
+      (var ring TraceRing (trace-start storage overwrite 41))
+      (var sizes (array u64 8))
+      (var begin u64 0)
+      (var end u64 0)
+      (var used u64 0)
+      (var removed u64 0)
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let op (at trace i))
+          (if (< op 2)
+            (body
+              (var out TraceEvent)
+              (let pop (trace-pop (mut-ref ring) (mut-ref out)))
+              (when (!= pop (< begin end))
+                (body
+                  (return (Comparison (u64 (< begin end)) (u64 pop)))))
+              (when pop
+                (body
+                  (let n (at sizes begin))
+                  (let result-event (event (ref out) (+ 41 begin) n))
+                  (when (!= result-event.expected result-event.actual)
+                    (body
+                      (return result-event)))
+                  (set! removed (+ removed 32 n))
+                  (set! used (- used (+ 32 n)))
+                  (set! begin (+ begin 1)))))
+            (body
+              (let n (length-of op))
+              (let size (+ n 32))
+              (let fits (and (<= n 32) (or overwrite (<= (+ used size) 96))))
+              (let ok
+                (trace-record
+                  (mut-ref ring)
+                  (u16 (+ 0x100 n))
+                  (u32 (+ 0x10000 n))
+                  (+ 1041 end)
+                  (window letters 0 n)))
+              (when (!= fits ok) (body (return (Comparison (u64 fits) (u64 ok)))))
+              (when fits
+                (body
+                  (for j 0 3
+                    (body
+                      (when (> (+ used size) 96)
+                        (body
+                          (let width (+ 32 (at sizes begin)))
+                          (set! removed (+ removed width))
+                          (set! used (- used width))
+                          (set! begin (+ begin 1))))))
+
+                  (put sizes end n)
+                  (set! end (+ end 1))
+                  (set! used (+ used size))))))
+          (let state (trace-status (ref ring)))
+          (when (!= state.first (+ 41 begin))
+            (body
+              (return (Comparison (+ 41 begin) state.first))))
+          (when (!= state.next (+ 41 end))
+            (body
+              (return (Comparison (+ 41 end) state.next))))
+          (when (!= state.used used) (body (return (Comparison used state.used))))
+          (when (!= state.head (% removed 96))
+            (body
+              (return (Comparison (% removed 96) state.head))))))
+
+      (return (Comparison 0 0))))
+
+  (fn host (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (let letters "abcdefghijklmnopqrstuvwxyzABCDEFGH")
+      (var out (array u8 23))
+      (var err (array u8 23))
+      (var m Memory (Memory (window letters 0 23) out err 0 0 0 0 0))
+      (var positions (array u64 3))
+      (var clock FakeClock (FakeClock 0xfffffffffffffff0 0))
+      (var now u64 0xfffffffffffffff0)
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let op (at trace i))
+          (let channel (% op 4))
+          (let variant (/ op 4))
+          (if (== channel 3)
+            (body
+              (let step (+ 1 (* variant 5)))
+              (set! clock.step step)
+              (let got (mem-ns (ref clock)))
+              (when (!= got now) (body (return (Comparison now got))))
+              (set! now (+ now (smaller step (- 0xfffffffffffffffe now))))
+              (when (!= clock.now now) (body (return (Comparison now clock.now)))))
+            (body
+              (let fault (== variant 3))
+              (let chunk (select (== variant 0) 0 (select (== variant 1) 3 32)))
+              (let offset (at positions channel))
+              (let cap (select (== channel 0) 16 23))
+              (let amount
+                (select fault (u64 0) (smaller chunk (smaller cap (- 23 offset)))))
+              (set! m.chunk chunk)
+              (set! m.faults (select fault (<< 1 channel) (u64 0)))
+              (var input (array u8 23))
+              (var got i64 0)
+              (let bytes (window letters offset (- 23 offset)))
+              (cond
+                (on (== channel 0) (body (set! got (mem-in (ref m) input))))
+                (on (== channel 1) (body (set! got (mem-out (ref m) bytes))))
+                (body
+                  (set! got (mem-err (ref m) bytes))))
+              (let want (select fault (u64 0xffffffffffffffff) amount))
+              (when (!= (u64 got) want) (body (return (Comparison want (u64 got)))))
+              (put positions channel (+ offset amount))
+              (when (!= m.ip (at positions 0))
+                (body
+                  (return (Comparison (at positions 0) m.ip))))
+              (when (!= m.opos (at positions 1))
+                (body
+                  (return (Comparison (at positions 1) m.opos))))
+              (when (!= m.ep (at positions 2))
+                (body
+                  (return (Comparison (at positions 2) m.ep))))
+              (for j 0 23
+                (body
+                  (let byte (at letters j))
+                  (let stdout (select (< j (at positions 1)) byte (u8 0)))
+                  (let stderr (select (< j (at positions 2)) byte (u8 0)))
+                  (let stdin
+                    (select
+                      (and (== channel 0) (< j amount))
+                      (at letters (+ j offset))
+                      (u8 0)))
+                  (when (!= (at input j) stdin)
+                    (body
+                      (return (Comparison stdin (at input j)))))
+                  (when (!= (at m.out j) stdout)
+                    (body
+                      (return (Comparison stdout (at m.out j)))))
+                  (when (!= (at m.err j) stderr)
+                    (body
+                      (return (Comparison stderr (at m.err j)))))))))))
+
+      (return (Comparison 0 0))))
+
+  (struct Decoder
+    (bytes (array u8 64))
+    (count u64)
+    (acked u64)
+    (goal u64)
+    (closed bool)
+    (action u64))
+
+  (fn input-step (params (m (ref Decoder)) (input (slice u8))) u64
+    (uses (write m) (read input))
+
+    (body
+      (when (or (!= m.action 0) (== (len input) 0)) (body (return 0)))
+      (when (== m.count 0)
+        (body
+          (let width (at input 0))
+          (when (or (< width 1) (>= width 64))
+            (body
+              (set! m.action 3)
+              (return 1)))
+          (set! m.goal (+ 1 width))))
+      (let amount (u64 (smaller (len input) (- m.goal m.count))))
+      (assert (<= amount 64))
+      (for i 0 amount
+        (body
+          (put m.bytes (+ m.count i) (at input i))))
+
+      (set! m.count (+ m.count amount))
+      (when (== m.count m.goal) (body (set! m.action 1)))
+      (return amount)))
+
+  (fn advance (params (m (ref Decoder)) (kind FrameEvent) (input (slice u8)) (n u64))
+    u64
+    (uses (write m) (read kind input))
+
+    (body
+      (when (> m.action 1) (body (return 0)))
+      (cond
+        (on (== kind FrameEvent.Input) (body (return (input-step m input))))
+        (on (== kind FrameEvent.Sent)
+          (body
+            (if (or (== m.action 0) (> (+ m.acked n) m.count))
+              (body
+                (set! m.action 3))
+              (body
+                (set! m.acked (+ m.acked n))
+                (when (== m.acked m.goal)
+                  (body
+                    (set! m.acked 0)
+                    (set! m.count 0)
+                    (set! m.goal 1)
+                    (set! m.action (select m.closed 2 0))))))))
+        (on (== kind FrameEvent.Eof)
+          (body
+            (set! m.closed true)
+            (when (== m.action 0) (body (set! m.action (select (> m.count 0) 3 2))))))
+        (on (== kind FrameEvent.Timeout) (body (set! m.action 5)))
+        (on (== kind FrameEvent.Reset) (body (set! m.action 4)))
+        (body
+          (return 0)))
+      (return 0)))
+
+  (fn observe
+    (params (m (ref Decoder)) (state (ref FrameState)) (p FramePlan) (used u64))
+    Comparison
+    (uses (read m state p))
+
+    (body
+      (when (!= m.action p.action) (body (return (Comparison m.action p.action))))
+      (when (!= m.action state.action)
+        (body
+          (return (Comparison m.action state.action))))
+      (when (!= p.consumed used) (body (return (Comparison used p.consumed))))
+      (when (!= state.have m.count) (body (return (Comparison m.count state.have))))
+      (when (!= state.sent m.acked) (body (return (Comparison m.acked state.sent))))
+      (when (!= state.eof m.closed)
+        (body
+          (return (Comparison (u64 m.closed) (u64 state.eof)))))
+      (let start
+        (select (> m.action 1) (u64 0) (select (== m.action 0) m.count m.acked)))
+      (let end (select (> m.action 1) (u64 0) m.goal))
+      (when (!= p.start start) (body (return (Comparison start p.start))))
+      (when (!= p.end end) (body (return (Comparison end p.end))))
+      (for j 0 64
+        (body
+          (when (and (< j m.count) (!= (at m.bytes j) (at state.data j)))
+            (body
+              (return (Comparison (at m.bytes j) (at state.data j)))))))
+
+      (return (Comparison 0 0))))
+
+  (fn frames (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var frame FrameState)
+      (var expected Decoder)
+      (let m (ref expected))
+      (set! m.goal 1)
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let op (at trace i))
+          (var packet (array u8 4))
+          (put packet 0 (u8 (select (== op 3) 64 (select (== op 4) 0 2))))
+          (put packet 1 65)
+          (put packet 2 66)
+          (put packet 3 1)
+          (let input (window packet 0 (select (== op 0) 1 (select (== op 1) 2 4))))
+          (var kind FrameEvent FrameEvent.Input)
+          (when (>= op 5) (body (set! kind FrameEvent.Sent)))
+          (when (== op 8) (body (set! kind FrameEvent.Again)))
+          (when (== op 9) (body (set! kind FrameEvent.Eof)))
+          (when (== op 10) (body (set! kind FrameEvent.Reset)))
+          (when (== op 11) (body (set! kind FrameEvent.Timeout)))
+          (let n (select (== op 5) 1 (select (== op 6) 3 4)))
+          (let used (advance m kind input n))
+          (let got (frame-step (ref frame) kind input n))
+          (let step (observe m (ref frame) got used))
+          (when (!= step.expected step.actual) (body (return step)))
+          (let plan (observe m (ref frame) (frame-plan (ref frame)) 0))
+          (when (!= plan.expected plan.actual) (body (return plan)))))
+
+      (return (Comparison 0 0))))
+
+  (fn drive (params (pair StreamPair) (trace (slice u64))) Comparison
+    (uses linux (read pair trace))
+
+    (body
+      (var frame FrameState)
+      (var expected Decoder)
+      (let m (ref expected))
+      (set! m.goal 1)
+      (var input (array u8 24))
+      (for j 0 8
+        (body
+          (put input (* j 3) 2)
+          (put input (+ 1 (* j 3)) (+ 65 j))
+          (put input (+ 2 (* j 3)) (+ 97 j))))
+
+      (var sent u64 0)
+      (var read-pos u64 0)
+      (var finished bool false)
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let op (at trace i))
+          (when (and (not finished) (> op 0) (<= op 3))
+            (body
+              (let written (reactor-send pair.client (window input sent op)))
+              (when (!= written op) (body (return (Comparison op written))))
+              (set! sent (+ sent op))))
+          (when (and (not finished) (== op 4))
+            (body
+              (let done (reactor-finish pair.client))
+              (when (!= done 0) (body (return (Comparison 0 done))))
+              (set! finished true)))
+          (let limit (u64 (select (== op 6) 1 (select (== op 7) 2 64))))
+          (let broken (== op 5))
+          (let fd (select broken (u64 0xffffffffffffffff) pair.server))
+          (let plan (reactor-drive fd (ref frame) limit))
+          (var used u64 0)
+          (cond
+            (on broken (body (call advance m FrameEvent.Reset "" 0)))
+            (on (== m.action 0)
+              (body
+                (let n
+                  (u64 (smaller (- sent read-pos) (smaller limit (- m.goal m.count)))))
+                (let kind
+                  (select
+                    (> n 0) FrameEvent.Input
+                    (select finished FrameEvent.Eof FrameEvent.Again)))
+                (set! used (advance m kind (window input read-pos n) 0))
+                (set! read-pos (+ read-pos n))))
+            (on (== m.action 1)
+              (body
+                (let reply-size (u64 (smaller limit (- m.goal m.acked))))
+                (var returned (array u8 64))
+                (let actual (u64 (read pair.client returned)))
+                (when (!= reply-size actual)
+                  (body
+                    (return (Comparison reply-size actual))))
+                (assert (<= reply-size 64))
+                (for j 0 reply-size
+                  (body
+                    (let byte (at m.bytes (+ m.acked j)))
+                    (when (!= (at returned j) byte)
+                      (body
+                        (return (Comparison byte (at returned j)))))))
+
+                (call advance m FrameEvent.Sent "" reply-size)))
+            (body
+              (set! used 0)))
+          (let result-step (observe m (ref frame) plan used))
+          (when (!= result-step.expected result-step.actual)
+            (body
+              (return result-step)))))
+
+      (return (Comparison 0 0))))
+
+  (fn reactor (params (trace (slice u64))) Comparison
+    (uses linux (read trace))
+
+    (body
+      (let pair (reactor-pair))
+      (assert (< pair.server 0x80000000))
+      (let observed (drive pair trace))
+      (assert (== (close pair.client) 0))
+      (assert (== (close pair.server) 0))
+      (return observed)))
+
+  (struct History
+    (term u64)
+    (role u64)
+    (vote u64)
+    (used u64)
+    (committed u64)
+    (replicated u64)
+    (terms (array u64 4))
+    (values (array u64 4)))
+
+  (fn prefix-term (params (h (ref History)) (count u64)) u64
+    (uses (read h))
+
+    (body
+      (when (== count 0) (body (return 0)))
+      (return (at h.terms (- count 1)))))
+
+  (fn added (params (h (ref History)) (value u64)) unit
+    (uses (write h))
+
+    (body
+      (put h.terms h.used h.term)
+      (put h.values h.used value)
+      (set! h.used (+ h.used 1))
+      (return unit)))
+
+  (fn check-history (params (h (ref History)) (r (ref Replica))) Comparison
+    (uses (read h r))
+
+    (body
+      (let status (raft-status r))
+      (when (!= status.id 1) (body (return (Comparison 1 status.id))))
+      (when (!= status.term h.term) (body (return (Comparison h.term status.term))))
+      (when (!= status.role h.role) (body (return (Comparison h.role status.role))))
+      (when (!= status.vote h.vote) (body (return (Comparison h.vote status.vote))))
+      (when (!= status.used h.used) (body (return (Comparison h.used status.used))))
+      (when (!= status.commit h.committed)
+        (body
+          (return (Comparison h.committed status.commit))))
+      (for i 0 4
+        (body
+          (let e (raft-entry r i))
+          (when (!= e.term (at h.terms i))
+            (body
+              (return (Comparison (at h.terms i) e.term))))
+          (when (!= e.value (at h.values i))
+            (body
+              (return (Comparison (at h.values i) e.value))))))
+
+      (let offer (raft-send r 2))
+      (let kind (select (== h.role 2) 3 (select (== h.role 1) 1 0)))
+      (when (!= offer.kind kind) (body (return (Comparison kind offer.kind))))
+      (when (== h.role 0) (body (return (Comparison 0 0))))
+      (let index (select (== h.role 1) h.used h.replicated))
+      (let prev (prefix-term h index))
+      (when (!= offer.sender 1) (body (return (Comparison 1 offer.sender))))
+      (when (!= offer.target 2) (body (return (Comparison 2 offer.target))))
+      (when (!= offer.term h.term) (body (return (Comparison h.term offer.term))))
+      (when (!= offer.index index) (body (return (Comparison index offer.index))))
+      (when (!= offer.prev prev) (body (return (Comparison prev offer.prev))))
+      (when (== h.role 2)
+        (body
+          (when (!= offer.commit h.committed)
+            (body
+              (return (Comparison h.committed offer.commit))))
+          (when (< index h.used)
+            (body
+              (when (!= offer.stamp (at h.terms index))
+                (body
+                  (return (Comparison (at h.terms index) offer.stamp))))
+              (when (!= offer.value (at h.values index))
+                (body
+                  (return (Comparison (at h.values index) offer.value))))))))
+      (return (Comparison 0 0))))
+
+  (fn replica (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var log (array Entry 4))
+      (var matched (array u64 3))
+      (var state Replica (raft-init 1 log matched))
+      (let r (ref state))
+      (var history History)
+      (let h (ref history))
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let op (at trace i))
+          (let prev (prefix-term h h.used))
+          (cond
+            (on (< op 2)
+              (body
+                (let ok (raft-timeout r))
+                (when (!= ok (!= h.role 2))
+                  (body
+                    (return (Comparison (u64 (!= h.role 2)) (u64 ok)))))
+                (when ok
+                  (body
+                    (set! h.term (+ h.term 1))
+                    (set! h.role 1)
+                    (set! h.vote 1)))))
+            (on (== op 2)
+              (body
+                (call raft-restart r)
+                (set! h.role 0)))
+            (on (< op 5)
+              (body
+                (let peer (- op 1))
+                (let grant (or (== h.vote 0) (== h.vote peer)))
+                (let reply
+                  (raft-receive r (Message 1 peer 1 h.term h.used prev 0 0 0 0)))
+                (when (!= reply.kind 2) (body (return (Comparison 2 reply.kind))))
+                (when (!= reply.ok (u64 grant))
+                  (body
+                    (return (Comparison (u64 grant) reply.ok))))
+                (when grant (body (set! h.vote peer)))))
+            (on (< op 7)
+              (body
+                (let ok (u64 (== op 5)))
+                (call raft-receive r (Message 2 2 1 h.term 0 0 0 0 0 ok))
+                (when (and (== h.role 1) (== op 5))
+                  (body
+                    (set! h.role 2)
+                    (set! h.replicated 0)))))
+            (on (== op 7)
+              (body
+                (let accepted (and (== h.role 2) (< h.used 4)))
+                (let ok (raft-propose r (+ 100 i)))
+                (when (!= accepted ok)
+                  (body
+                    (return (Comparison (u64 accepted) (u64 ok)))))
+                (when accepted (body (call added h (+ 100 i))))))
+            (on (== op 8)
+              (body
+                (set! h.term (+ h.term 1))
+                (set! h.role 0)
+                (set! h.vote 0)
+                (let request
+                  (Message 3 2 1 h.term h.used prev h.term (+ 200 i) (+ h.used 1) 0))
+                (let reply (raft-receive r request))
+                (when (!= reply.kind 4) (body (return (Comparison 4 reply.kind))))
+                (when (!= reply.ok (u64 (< h.used 4)))
+                  (body
+                    (return (Comparison (u64 (< h.used 4)) reply.ok))))
+                (when (< h.used 4)
+                  (body
+                    (call added h (+ 200 i))
+                    (set! h.committed h.used)
+                    (when (!= reply.index h.used)
+                      (body
+                        (return (Comparison h.used reply.index))))))))
+            (on (== op 9)
+              (body
+                (call raft-receive r (Message 4 2 1 h.term h.used 0 0 0 0 1))
+                (when (== h.role 2)
+                  (body
+                    (set! h.replicated h.used)
+                    (when (== prev h.term) (body (set! h.committed h.used)))))))
+            (on (== op 10)
+              (body
+                (let reply
+                  (raft-receive r (Message 3 2 1 h.term h.used (+ prev 1) 0 0 0 0)))
+                (set! h.role 0)
+                (when (!= reply.ok 0) (body (return (Comparison 0 reply.ok))))))
+            (body
+              (let reply (raft-receive r (Message 1 2 3 (+ h.term 1) 0 0 0 0 0 0)))
+              (when (!= reply.kind 0) (body (return (Comparison 0 reply.kind))))))
+          (let result-step (check-history h r))
+          (when (!= result-step.expected result-step.actual)
+            (body
+              (return result-step)))))
+
+      (return (Comparison 0 0))))
+
+  (fn compare (params (domain u8) (trace (slice u64))) Comparison
+    (uses linux (read trace))
+
+    (body
+      (when (== domain Domain.TraceRing)
+        (body
+          (let plain (queue trace false))
+          (when (!= plain.expected plain.actual) (body (return plain)))
+          (return (queue trace true))))
+      (when (== domain Domain.Host) (body (return (host trace))))
+      (when (== domain Domain.Frames) (body (return (frames trace))))
+      (when (== domain Domain.Reactor) (body (return (reactor trace))))
+      (when (== domain Domain.Replica) (body (return (replica trace))))
+      (return (Comparison 0 0))))
+
+  (fn without
+    (params (domain u8) (trace (slice u64)) (skip u64) (trial (mut-slice u64))) bool
+    (uses linux (read trace) (write trial))
+
+    (body
+      (let n (u64 (- (len trace) 1)))
+      (assert (<= n 7))
+      (for j 0 n
+        (body
+          (put trial j (at trace (select (< j skip) j (+ j 1))))))
+
+      (let check (compare domain (window trial 0 n)))
+      (return (== check.expected check.actual))))
+
+  (fn shrink (params (domain u8) (trace (mut-slice u64))) u64
+    (uses linux (write trace))
+
+    (body
+      (var trial (array u64 8))
+      (var n u64 (len trace))
+      (var i u64 0)
+      (assert (<= n 8))
+      (for attempt 0 36
+        (body
+          (when (== i n) (body (return n)))
+          (if (without domain (window trace 0 n) i trial)
+            (body
+              (set! i (+ i 1)))
+            (body
+              (set! n (- n 1))
+              (set! i 0)
+              (for j 0 8
+                (body
+                  (when (< j n) (body (put trace j (at trial j))))))))))
+
+      (assert (== i n))
+      (return n)))
+
+  (fn name (params (domain u8)) (slice u8)
+
+    (body
+      (when (== domain Domain.TraceRing) (body (return "trace")))
+      (when (== domain Domain.Frames) (body (return "frames")))
+      (when (== domain Domain.Host) (body (return "host")))
+      (when (== domain Domain.Reactor) (body (return "reactor")))
+      (return "replica")))
+
+  (fn alphabet (params (domain u8)) u64
+
+    (body
+      (when (== domain Domain.Host) (body (return 16)))
+      (when (== domain Domain.Frames) (body (return 12)))
+      (when (== domain Domain.Replica) (body (return 12)))
+      (return 8)))
+
+  (fn describe (params (domain u8) (op u64)) unit
+    (uses linux)
+
+    (body
+      (when (== domain Domain.TraceRing)
+        (body
+          (when (< op 2) (body (return (report-text " pop"))))
+          (return (report-number " push:" (length-of op)))))
+      (when (== domain Domain.Host)
+        (body
+          (let channel (% op 4))
+          (let mode (/ op 4))
+          (when (== channel 3)
+            (body
+              (return (report-number " tick:" (+ 1 (* mode 5))))))
+          (call report-text
+            (select (== channel 0) " read:" (select (== channel 1) " write:" " log:")))
+          (return
+            (report-text
+              (select
+                (< mode 2)
+                (select (== mode 0) "0" "3")
+                (select (== mode 2) "32" "error"))))))
+      (when (== domain Domain.Frames)
+        (body
+          (when (< op 3)
+            (body
+              (return (report-number " input:" (select (== op 2) (+ op 2) (+ op 1))))))
+          (when (== op 3) (body (return (report-text " oversized"))))
+          (when (== op 4) (body (return (report-text " zero"))))
+          (when (== op 5) (body (return (report-text " ack:1"))))
+          (when (== op 6) (body (return (report-text " ack:3"))))
+          (when (== op 7) (body (return (report-text " ack:4"))))
+          (when (== op 8) (body (return (report-text " again"))))
+          (when (== op 9) (body (return (report-text " eof"))))
+          (return (report-text (select (== op 10) " reset" " timeout")))))
+      (when (== domain Domain.Reactor)
+        (body
+          (when (== op 0) (body (return (report-text " poll"))))
+          (when (<= op 3) (body (return (report-number " feed:" op))))
+          (when (== op 4) (body (return (report-text " finish"))))
+          (when (== op 5) (body (return (report-text " invalid-fd"))))
+          (return (report-number " limit:" (- op 5)))))
+      (when (<= op 1) (body (return (report-text " timeout"))))
+      (when (== op 2) (body (return (report-text " restart"))))
+      (when (< op 5) (body (return (report-number " request:" (- op 1)))))
+      (when (== op 5) (body (return (report-text " vote:yes"))))
+      (when (== op 6) (body (return (report-text " vote:no"))))
+      (when (== op 7) (body (return (report-text " propose"))))
+      (when (== op 8) (body (return (report-text " append"))))
+      (when (== op 9) (body (return (report-text " acknowledge"))))
+      (return (report-text (select (== op 10) " conflict" " misroute")))))
+
+  (fn run (params (domain u8) (seed u64)) bool
+    (uses linux)
+
+    (body
+      (var g Generator (Generator seed))
+      (var choices (array u64 8))
+      (let actions (window choices 0 8))
+      (call gen-actions (ref g) actions (alphabet domain) 0)
+      (let test (compare domain actions))
+      (when (== test.expected test.actual) (body (return true)))
+      (let n (u64 (shrink domain actions)))
+      (let trace (window actions 0 n))
+      (var trial (array u64 8))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (assert (without domain trace i trial))))
+
+      (let failure (compare domain trace))
+      (call report-failure (name domain) seed failure.expected failure.actual)
+      (call report-text " initial=empty trace:")
+      (for i 0 n
+        (body
+          (call describe domain (at trace i))))
+
+      (call report-text "\n")
+      (return false)))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (let args (replay-args))
+      (when (not args.valid) (body (return 2)))
+      (for seed 1 257
+        (body
+          (for domain 0 5
+            (body
+              (when (not (run (u8 domain) (select args.single args.seed seed)))
+                (body
+                  (return 1)))))
+
+          (when args.single (body (return 0)))))
+
+      (return 0))))
