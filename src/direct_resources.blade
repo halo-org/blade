@@ -712,7 +712,7 @@
   (fn account-call (params (c (ref Driver)) (acc (ref Account)) (node u64) (repeat u64))
     unit
     (uses linux (write c acc))
-    (bounds (stack 1704) (steps 2251799813685248))
+    (bounds (stack 1752) (steps 2251799813685248))
 
     (body
       (var id u64 node)
@@ -752,19 +752,79 @@
           (put (view-as u32 c.calls) (+ acc.fn-id acc.waiting) (u32 target))
           (return unit)))
       (let budget (slot c target Tok.Bounds))
-      (when (or (== budget 0) (!= (& (field (at c.nodes target) flat) 0x40000000) 0))
+      (var heap u64 0)
+      (var steps u64 0)
+      (if (or (== budget 0) (!= (& (field (at c.nodes target) flat) 0x40000000) 0))
         (body
           (let cost (ref (at c.values target)))
-          (call charge-cost c acc cost.lo cost.hi repeat)
-          (return unit)))
-      (call charge-cost c acc
-        (budget-heap c budget)
-        (number c (- (next c budget) 1)) repeat)
+          (set! heap cost.lo)
+          (set! steps cost.hi))
+        (body
+          (set! heap (budget-heap c budget))
+          (set! steps (number c (- (next c budget) 1)))))
+      (call charge-cost c acc heap steps repeat)
+      (when (!= (len c.charges) 0)
+        (body
+          (put c.charges node (CallCharge target repeat heap steps))))
+      (return unit)))
+
+  (fn record-cost (params (c (ref Driver)) (acc (ref Account)) (budget u64)) unit
+    (uses linux (write c) (read acc))
+    (bounds (stack 1072) (steps 1125899906842624))
+
+    (body
+      (let d acc.fn-id)
+      (let result-row (ref (at c.costs d)))
+      (set! result-row.budget budget)
+      (set! result-row.heap-charge acc.allocated)
+      (set! result-row.steps-charge acc.ticks)
+      (set! result-row.inferred-heap acc.allocated)
+      (set! result-row.inferred-steps acc.ticks)
+      (set! result-row.depth acc.depth)
+      (var max-heap u64 0)
+      (var max-steps u64 0)
+      (for i (last-child c d) (next c d)
+        (body
+          (let charge (ref (at c.charges i)))
+          (when (and (!= charge.target 0) (!= charge.repeat 0))
+            (body
+              (let child (ref (at c.costs charge.target)))
+              (let heap (* charge.heap-charge charge.repeat))
+              (let steps (* charge.steps-charge charge.repeat))
+              (when (> heap max-heap)
+                (body
+                  (set! result-row.heap-site i)
+                  (set! max-heap heap)))
+              (when (> steps max-steps)
+                (body
+                  (set! result-row.steps-site i)
+                  (set! max-steps steps)))
+              (when
+                (or
+                  (> child.inferred-heap charge.heap-charge)
+                  (> child.inferred-steps charge.steps-charge))
+                (body
+                  (call reject c i 54)))
+              (let spare-heap
+                (* (- charge.heap-charge child.inferred-heap) charge.repeat))
+              (let spare-steps
+                (* (- charge.steps-charge child.inferred-steps) charge.repeat))
+              (when (not (fits-cost 0 spare-heap acc.depth result-row.inferred-heap))
+                (body
+                  (call reject c i 52)))
+              (when (not (fits-cost 0 spare-steps acc.depth result-row.inferred-steps))
+                (body
+                  (call reject c i 53)))
+              (set! result-row.inferred-heap
+                (- result-row.inferred-heap (* spare-heap acc.depth)))
+              (set! result-row.inferred-steps
+                (- result-row.inferred-steps (* spare-steps acc.depth)))))))
+
       (return unit)))
 
   (fn account-fn (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1952) (steps 72057594037927936))
+    (bounds (stack 2016) (steps 72057594037927936))
 
     (body
       (let budget (slot c d Tok.Bounds))
@@ -818,6 +878,7 @@
                     (body
                       (call reject-budget c (ref acc) 0 n repeat 53)))))
               (set! repeat (* repeat n))
+              (when (!= (len c.loops) 0) (body (put c.loops i (LoopCharge n repeat))))
               (call charge-cost c (ref acc) 0 header repeat)
               (set! acc.unguarded 0)
               (set! i loop-body))
@@ -832,6 +893,9 @@
       (when (and inferred (== acc.waiting 0))
         (body
           (put c.values d (ProofSpan acc.allocated acc.ticks 0 0))))
+      (when (and (== acc.waiting 0) (!= (len c.costs) 0))
+        (body
+          (call record-cost c (ref acc) budget)))
       (put (view-as u32 c.calls) d (u32 acc.waiting))
       (return (== acc.waiting 0))))
 
@@ -850,7 +914,7 @@
 
   (fn check-limits (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 2040) (steps 288230376151711744))
+    (bounds (stack 2104) (steps 288230376151711744))
     (spec
       (ensures (accounted-functions c.decl c.globals c.pc c.values)))
 

@@ -6504,6 +6504,10 @@
               (when (!= (read-le o offset 4) (& (at c.pc d) 0xffffffff))
                 (body
                   (return false)))
+              (when (!= (len c.costs) 0)
+                (body
+                  (put c.scratch row d)
+                  (set! (field (at c.costs d) frame) (+ row 1))))
               (when (== (slot c d Tok.Bounds) 0)
                 (body
                   (call patch o (+ offset 8) (field (at peaks row) bytes) 8)))
@@ -6964,7 +6968,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (read table p) (write c tokens))
-    (bounds (stack 17928) (steps 185843853373233374))
+    (bounds (stack 17944) (steps 185843853373233634))
 
     (body
       (var cursor u64 0)
@@ -7006,7 +7010,11 @@
               (when (and c.caching (>= i (len c.memo))) (body (call exit-group 9)))
               (when
                 (and
-                  (not (or (equal (argv 1) "check") (equal (argv 1) "audit")))
+                  (not
+                    (or
+                      (equal (argv 1) "check")
+                      (equal (argv 1) "audit")
+                      (equal (argv 1) "cost")))
                   (equal path (argv (- (argc) 1))))
                 (body
                   (call explain-cli-arg "output path must not match an input file: "
@@ -7229,7 +7237,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (read table) (write c tokens marks p))
-    (bounds (stack 281664) (steps 2131680369521505694))
+    (bounds (stack 281664) (steps 2131680369521505954))
 
     (body
       (let o c.out)
@@ -7459,19 +7467,22 @@
       (n u64)
       (command u64)
       (mode (slice u8))
-      (inspect bool)
+      (source-only bool)
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 314744) (heap 60821504) (steps 17778241193014314115))
+    (bounds (stack 315024) (heap 60821504) (steps 17778241193014316987))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (body
-      (let checked (equal mode "build"))
+      (let costing (equal mode "cost"))
+      (let inspect (and source-only (not costing)))
+      (let checked (or costing (equal mode "build")))
       (var state Driver)
       (let c (ref state))
+      (set! c.strict costing)
       (set! c.trace (equal mode "--mode=trace"))
       (set! c.raw-release (equal mode "--mode=release"))
       (set! c.release (or checked c.raw-release c.trace))
@@ -7528,7 +7539,7 @@
       (let report (or (== first 3) (and query (equal (argv 2) "--why-unproved"))))
       (set! c.strict-audit (and report (equal (argv 2) "--strict")))
       (var stop u64 (argc))
-      (when (not inspect)
+      (when (not source-only)
         (body
           (set! first (first-input c n command))
           (set! stop n)))
@@ -7588,7 +7599,7 @@
               (when
                 (or
                   (and (>= (len flag) 2) (equal (window flag 0 2) "--"))
-                  (and query (> (len flag) 0) (== (at flag 0) 45)))
+                  (and (or query costing) (> (len flag) 0) (== (at flag 0) 45)))
                 (body
                   (call explain-cli-arg "unknown option " flag)
                   (return 1)))))))
@@ -7617,7 +7628,7 @@
                 (body
                   (call explain-cli "--std-dir catalog path is too long")
                   (return 1)))))
-          (when (and (not inspect) (equal p.file (argv (+ stop 1))))
+          (when (and (not source-only) (equal p.file (argv (+ stop 1))))
             (body
               (call explain-cli-arg "output path must not match an input file: " p.file)
               (return 1)))
@@ -7689,6 +7700,15 @@
       (when c.caching (body (set! c.memo (window c.memo 0 c.file-count))))
       (when c.templates (body (call instantiate c)))
       (when (not (prepare-modules c tokens false)) (body (return 4)))
+      (when (or costing c.caching)
+        (body
+          (set! memory (mmap 33554432))
+          (when (< (len memory) 33554432) (body (return 9)))))
+      (when costing
+        (body
+          (set! c.costs (view-as FunctionCost (window memory 0 18874368)))
+          (set! c.charges (view-as CallCharge (window memory 18874368 8388608)))
+          (set! c.loops (view-as LoopCharge (window memory 27262976 4194304)))))
       (when c.caching
         (body
           (when
@@ -7697,7 +7717,7 @@
                 c.count c.templates mode selection c.pure-roots
                 (u8
                   (+ (+ (u64 c.strict) (* 2 (u64 c.invariants))) (* 4 (u64 c.effects))))
-                (mmap 33554432)))
+                memory))
             (body
               (return 8)))))
       (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
@@ -7705,19 +7725,22 @@
         (body
           (let workspace (view-as u8 c.values))
           (set! memory (window workspace 0 2424832))
-          (when c.inferred
-            (body
-              (let peaks (view-as StackPeak (window workspace 2424832 65536)))
-              (when (not (infer-stacks c memory peaks))
-                (body
-                  (call diag-header 8 "could not infer verified native stack peaks")
-                  (return 8)))))
+          (let peaks (view-as StackPeak (window workspace 2424832 65536)))
+          (let measured
+            (or (not (or costing c.inferred)) (infer-stacks c memory peaks)))
           (let image (window o.data 0 o.used))
-          (when (not (audit-native image memory))
+          (when (not (and measured (audit-native image memory)))
             (body
               (var info (array u64 4))
               (let reason (audit-diagnose image memory (window info 0 4)))
-              (call explain-verify (argv (+ n 1)) (window info 0 4))
+              (when (== reason 0)
+                (body
+                  (call diag-header 8
+                    "could not match stack peaks to emitted functions")
+                  (return 8)))
+              (var path (slice u8) "<cost>")
+              (when (not costing) (body (set! path (argv (+ n 1)))))
+              (call explain-verify path (window info 0 4))
               (when (and (>= reason 7) (<= reason 10))
                 (body
                   (let target-idx (at info 1))
@@ -7738,7 +7761,8 @@
                                     (+ d 1)
                                     "native verification failed for this function")))))
                           (set! fi (+ fi 1))))))))
-              (return 8)))))
+              (return 8)))
+          (when costing (body (return (cost-report c peaks))))))
       (when c.caching
         (body
           (when (not (cache-finish c.memo c.cache-dir)) (body (return 8)))))

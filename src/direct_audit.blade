@@ -1,8 +1,8 @@
 (module DirectAudit
-  (export inspect-instances send-output compact public-view clause-view emit-clauses
-    uncovered)
+  (export cost-report inspect-instances send-output compact public-view clause-view
+    emit-clauses uncovered)
   (import DirectContext DirectEffects DirectGenerics DirectProof DirectResources Check
-    Diag Lex Normalize X64)
+    Diag Lex Normalize TVal X64)
 
   (fn inspect-instances (params (c (ref Driver)) (report bool)) unit
     (uses linux (write c))
@@ -63,6 +63,137 @@
           (set! note "audit does not check preservation; use 'build --invariants'")))
       (call diag-node c gap note)
       (return 6)))
+
+  (fn cost-name (params (c (ref Driver)) (d u64)) unit
+    (uses (write c))
+    (bounds (stack 216) (steps 2147483648))
+
+    (body
+      (let o c.out)
+      (call text o (word c (+ (owner c d) 1)))
+      (call byte o 46)
+      (call text o (word c (+ d 1)))
+      (let frame (field (at c.costs d) frame))
+      (when (!= frame 0)
+        (body
+          (call show-count o " (frame " frame)
+          (call byte o 41)))
+      (return unit)))
+
+  (fn cost-offset (params (c (ref Driver)) (node u64)) u64
+    (uses (read c))
+    (bounds (stack 112) (steps 8192))
+
+    (body
+      (let start (u64 (field (at c.nodes node) start)))
+      (let file (diag-find-file c.files c.file-count start))
+      (when (== file c.file-count) (body (return start)))
+      (return (- start (field (at c.files file) start)))))
+
+  (fn cost-metric
+    (params
+      (c (ref Driver))
+      (declared bool)
+      (limit u64)
+      (charged u64)
+      (inferred u64)
+      (site u64)
+      (native bool)) unit
+    (uses (write c))
+    (bounds (stack 264) (steps 17179869184))
+
+    (body
+      (let o c.out)
+      (if declared
+        (body
+          (call show-count o " (bound " limit))
+        (body
+          (call text o " (bound inferred")))
+      (if native
+        (body
+          (call show-count o ") (peak " charged))
+        (body
+          (call show-count o ") (charged " charged)
+          (call show-count o ") (inferred " inferred)))
+      (when declared
+        (body
+          (when (> charged limit)
+            (body
+              (set! o.error true)
+              (return unit)))
+          (call show-count o ") (spare " (- limit charged))))
+      (when (!= site 0)
+        (body
+          (call text o ") (via ")
+          (if native
+            (body
+              (call cost-name c (at c.scratch (- site 1))))
+            (body
+              (let charge (ref (at c.charges site)))
+              (call cost-name c charge.target)
+              (call show-count o " (repeat " charge.repeat)
+              (call show-count o ") (at " (cost-offset c site))
+              (call byte o 41)))))
+      (return (text o "))"))))
+
+  (fn cost-report (params (c (ref Driver)) (peaks (slice StackPeak))) u64
+    (uses linux (read peaks) (write c))
+    (bounds (stack 1296) (steps 72057594037927936))
+    (spec
+      (requires (verified-cost-frames c peaks))
+      (ensures (implies (== result 0) (reported-costs c.costs c.loops peaks))))
+
+    (body
+      (let o c.out)
+      (set! o.used 0)
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when (== (kind c d) Tok.Fn)
+            (body
+              (let cost (ref (at c.costs d)))
+              (let bound cost.budget)
+              (let peak (ref (at peaks (- cost.frame 1))))
+              (let explicit
+                (and (!= bound 0) (== (& (field (at c.nodes d) flat) 0x40000000) 0)))
+              (var stack u64 0)
+              (var heap u64 0)
+              (var steps u64 0)
+              (when (!= bound 0) (body (set! stack (number c (+ bound 2)))))
+              (when explicit
+                (body
+                  (set! heap (budget-heap c bound))
+                  (set! steps (number c (- (next c bound) 1)))))
+              (call text o "(cost ")
+              (call cost-name c d)
+              (call text o " (stack")
+              (call cost-metric c
+                (!= bound 0) stack peak.bytes peak.bytes peak.via true)
+              (call text o " (heap")
+              (call cost-metric c explicit heap cost.heap-charge cost.inferred-heap
+                cost.heap-site false)
+              (call text o " (steps")
+              (call cost-metric c explicit steps cost.steps-charge cost.inferred-steps
+                cost.steps-site false)
+              (when (> cost.depth 1)
+                (body
+                  (call show-count o " (depth " cost.depth)
+                  (call byte o 41)))
+              (for i (last-child c d) (next c d)
+                (body
+                  (let k (kind c i))
+                  (when (or (== k Tok.For) (== k Tok.While))
+                    (body
+                      (let loop-cost (ref (at c.loops i)))
+                      (call show-count o " (loop (at " (cost-offset c i))
+                      (call show-count o ") (trips " loop-cost.trips)
+                      (call show-count o ") (repeat " loop-cost.repeat)
+                      (call text o "))")))))
+
+              (call byte o 41)
+              (call byte o 10)))))
+
+      (return (send-output c))))
 
   (fn truth (params (c (ref Driver)) (i u64)) u64
     (uses (read c))

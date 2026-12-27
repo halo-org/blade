@@ -69,6 +69,27 @@ reject_raw() {
     reject "$1" 52 'heap budget' "$tmp/probe.blade"
 }
 
+# The charge at a call uses the declared ceiling. The tighter inferred
+# column substitutes the verified body totals through the same edges.
+charge() {
+    cat >"$tmp/cost" <<BLADE
+(module Demo (export main) (import)
+  (fn main (params) u64 (uses linux) (bounds (stack $1) (heap $2) (steps $3))
+    (body (for i 0 2 (body (for j 0 3 (body (call take))))) (call once) (return 0)))
+  (fn once (params) u64 (bounds (stack 128) (steps 42)) (body (return 0)))
+  (fn take (params) u64 (uses linux) (bounds (stack 128) (heap 16) (steps 16))
+    (body (return (len (mmap 12))))))
+BLADE
+}
+
+cost_error() {
+    rc=$1; shift
+    expect_failure cost "$rc" cost "$@" >"$tmp/out"
+    [ ! -s "$tmp/out" ]
+    reject_new cost "$rc" build --nonfunc "$@"
+    checks=$((checks+2))
+}
+
 checks=0
 for f in "$syscalls" "$fixtures"/*.blade; do
     "$bin/blade_rel" fmt "$f" >"$tmp/canonical"
@@ -79,6 +100,27 @@ done
 for mode in dev release; do
     compiler=$bin/blade1
     if [ "$mode" = release ]; then compiler=$bin/blade_rel; fi
+    charge 64 96 210
+    "$compiler" cost "$tmp/cost" >"$tmp/rows.$mode"
+    no_output "$tmp/cost.bproof"
+    no_output "$tmp/cost.biface"
+    IFS= read -r row <"$tmp/rows.$mode"
+    [ "$row" = '(cost Demo.main (frame 1) (stack (bound 64) (peak 64) (spare 0) (via Demo.take (frame 3))) (heap (bound 96) (charged 96) (inferred 72) (spare 0) (via Demo.take (frame 3) (repeat 6) (at 160))) (steps (bound 210) (charged 210) (inferred 105) (spare 0) (via Demo.take (frame 3) (repeat 6) (at 160))) (loop (at 126) (trips 2) (repeat 2)) (loop (at 143) (trips 3) (repeat 6)))' ]
+    fresh_build "$tmp/exact" "$compiler" build --nonfunc "$tmp/cost"
+    "$compiler" verify "$tmp/exact"
+    expect_failure cost 1 cost "$tmp/cost" -o "$tmp/not-an-image"
+    no_output "$tmp/not-an-image"
+    expect_failure cost 1 cost --cache "$tmp/cost"
+    charge 63 96 210; cost_error 8 "$tmp/cost"
+    charge 64 95 210; cost_error 52 "$tmp/cost"
+    charge 64 96 209; cost_error 53 "$tmp/cost"
+    cost_error 51 "$fixtures/missing.blade" "$fixtures/lib.blade"
+    cost_error 52 "$fixtures/unknown-syscall.blade" "$fixtures/lib.blade"
+    cost_error 53 "$fixtures/overflow.blade" "$fixtures/lib.blade"
+    cost_error 54 "$fixtures/cycle.blade"
+    cost_error 8 "$fixtures/good.blade" "$fixtures/lib.blade"
+    checks=$((checks+4))
+
     set -- "$fixtures/good.blade" "$fixtures/lib.blade"
     emit good --nonfunc "$@"
     "$tmp/good"
@@ -315,6 +357,9 @@ END
     printf '%s: %s strict modules, 7 native programs, 4 rank claims, %s rejected modules\n' \
         "$mode" "$modules" "$count"
 done
+
+cmp "$tmp/rows.dev" "$tmp/rows.release"
+checks=$((checks+1))
 
 # Exercise the audited profile independently of raw Release. This checks
 # command selection as well as the strict front end and sort declarations.
