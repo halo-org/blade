@@ -658,6 +658,32 @@ run_pair() {
         expect 42 "$tmp/image"
     done
 }
+# A caller can reach the same relocated string twice in Release. The
+# jumps over the two descriptors and NUL-terminated payloads have original
+# displacements of 127 and 128. Only the first fits a short jump.
+ten=1234567890
+hundred=$ten$ten$ten$ten$ten$ten$ten$ten$ten$ten
+cat >"$tmp/input" <<BLADE
+(module Slide (export main) (import)
+  (fn first (params) u64 (bounds (stack 256) (steps 512))
+    (body (let x "${hundred}123456789A") (return (at x 109))))
+  (fn second (params) u64 (bounds (stack 256) (steps 512))
+    (body (let y "$hundred${ten}B") (return (at y 110))))
+  (fn main (params) u64 (bounds (stack 1024) (steps 4096))
+    (body (let same "${hundred}123456789A")
+      (assert (== (first) (at same 109))) (assert (== (second) 66))
+      (return (- (first) 23)))))
+BLADE
+for mode in --mode=dev --mode=release; do
+    compile "$tmp/good" "$mode" "$tmp/input"
+    bytes_at 206 6 '\353\177\340\000\100\000'
+    bytes_at 386 9 '\351\200\000\000\000\227\001\100\000'
+    audit_pair 0 "$tmp/good"
+    expect 42 "$tmp/good"
+    mutate 207 '\176' # jump into the first NUL terminator
+    mutate 387 '\177' # jump into the second NUL terminator
+done
+
 # Lookup must recover the outer dotted local after the inner binding dies.
 # The two long names also collide in the base-33 hash.
 cat >"$tmp/input" <<'BLADE'

@@ -524,9 +524,10 @@
 
   (fn read-le (params (o (ref Buffer)) (pos u64) (n u64)) u64
     (uses (read o))
-    (bounds (stack 80) (steps 32768))
+    (bounds (stack 112) (steps 32768))
 
     (body
+      (when (== n 4) (body (return (at (view-as u32 (window o.data pos 4)) 0))))
       (var v u64 0)
       (for i 0 n
         (invariant (<= i n))
@@ -537,12 +538,19 @@
 
   (fn mark-site (params (c (ref Driver)) (tag u64)) unit
     (uses (write c))
-    (bounds (stack 40) (steps 128))
+    (bounds (stack 72) (steps 128))
 
     (body
       (when c.tuned (body (return unit)))
       (let i (field c.out used))
-      (when (< i (len c.relocs)) (body (put c.relocs i tag)))
+      (when (>= i (len c.relocs)) (body (return unit)))
+      (let sites (view-as u32 c.relocs))
+      (when (>= c.sites (len sites))
+        (body
+          (set! (field c.out error) true)
+          (return unit)))
+      (put sites c.sites (| (<< i 4) tag))
+      (set! c.sites (+ c.sites 1))
       (return unit)))
 
   (fn jump (params (c (ref Driver)) (op u64)) u64
@@ -2565,7 +2573,7 @@
 
   (fn reuse-cc (params (o (ref Buffer)) (k u64) (suffix u64)) u64
     (uses (write o))
-    (bounds (stack 128) (steps 65536))
+    (bounds (stack 160) (steps 65536))
 
     (body
       (when (or o.error (not (or (== k 42) (comparison k)))) (body (return 0)))
@@ -4488,7 +4496,7 @@
 
   (fn normalize-bool (params (o (ref Buffer)) (k u64) (left bool)) u64
     (uses (write o))
-    (bounds (stack 176) (steps 131072))
+    (bounds (stack 208) (steps 131072))
 
     (body
       (when (or (== k Tok.And) (== k Tok.Or))
@@ -5554,7 +5562,7 @@
 
   (fn bind-chain (params (o (ref Buffer)) (head u64) (trap bool)) unit
     (uses (write o))
-    (bounds (stack 160) (steps 17179869184))
+    (bounds (stack 168) (steps 17179869184))
 
     (body
       (var pos u64 head)
@@ -6853,91 +6861,126 @@
       (when checked (body (return 3)))
       (return 1)))
 
+  (fn slide-run (params (data (mut-slice u8)) (from u64) (to u64) (n u64)) unit
+    (uses (write data))
+    (bounds (stack 184) (steps 134217728))
+    (spec
+      (requires (<= to from) (<= from (len data)) (<= n (- (len data) from)))
+      (ensures (copied-range data to (old (window data from n)))))
+
+    (body
+      (when (== from to) (body (return unit)))
+      (let bytes (& n 0xfffffffffffffff8))
+      (when (!= bytes 0)
+        (body
+          (let src (view-as u64 (window data from bytes)))
+          (let dst (view-as u64 (window data to bytes)))
+          (for i 0 (len src)
+            (body
+              (put dst i (at src i))))))
+      (for i bytes n
+        (body
+          (put data (+ to i) (at data (+ from i)))))
+
+      (return unit)))
+
   (fn shrink (params (c (ref Driver))) bool
     (uses (write c))
-    (bounds (stack 368) (steps 17179869184))
+    (bounds (stack 592) (steps 17179869184))
 
     (body
       (let o c.out)
       (let n o.used)
       (let data o.data)
-      (let tags c.relocs)
-      (let map (view-as u32 c.values))
-      (when (or (>= n (len map)) (>= n (len tags))) (body (return true)))
+      (let sites (view-as u32 c.relocs))
+      (let cuts (view-as u32 c.values))
+      (when (or (>= (>> n 2) (len cuts)) (>= n (len c.relocs))) (body (return true)))
       (var drop u64 0)
-      (for i 0 (+ n 1)
-        (invariant (<= drop i))
+      (var block u64 0)
+      (for j 0 c.sites
         (body
-          (put map i (- i drop))
-          (let k (at tags i))
-          (when (and (!= k 0) (>= i 198))
+          (let site (u64 (at sites j)))
+          (let i (>> site 4))
+          (let k (& site 15))
+          (var save u64 0)
+          (when (or (== k 5) (== k 6))
             (body
-              (when (or (== k 5) (== k 6))
+              (let d (read-le o (- (+ i k) 4) 4))
+              (when (and (or (< d 128) (>= d 0xffffff80)) (!= (u32 (+ (+ i k) d)) 141))
                 (body
-                  (let d (read-le o (- (+ i k) 4) 4))
-                  (when
-                    (and (or (< d 128) (>= d 0xffffff80)) (!= (u32 (+ (+ i k) d)) 141))
-                    (body
-                      (set! drop (+ drop (- k 2)))))))
-              (when (== k 11)
+                  (set! save (- k 2))))))
+          (when (and (== k 11) (< (read-le o (+ i 7) 4) 128)) (body (set! save 3)))
+          (when (!= save 0)
+            (body
+              (let stop (+ (>> i 2) 1))
+              (for b block stop
+                (body
+                  (put cuts b drop)))
+
+              (set! block stop)
+              (set! drop (+ drop save))))))
+
+      (for b block (+ (>> n 2) 1)
+        (body
+          (put cuts b drop)))
+
+      (var cursor u64 198)
+      (for j 0 c.sites
+        (body
+          (let site (u64 (at sites j)))
+          (let i (>> site 4))
+          (let k (& site 15))
+          (when (< i cursor) (body (return false)))
+          (let dest (- i (at cuts (>> i 2))))
+          (let run (- i cursor))
+          (when (!= run 0) (body (call slide-run data cursor (- dest run) run)))
+          (var end u64 i)
+          (if (<= k 6)
+            (body
+              (set! end (+ i k))
+              (when (== k 1) (body (set! end (+ i 5))))
+              (let target (u64 (u32 (+ end (read-le o (- end 4) 4)))))
+              (when (> target n) (body (return false)))
+              (let stop (- end (at cuts (>> end 2))))
+              (let diff (- (- target (at cuts (>> target 2))) stop))
+              (if (== stop (+ dest 2))
+                (body
+                  (var op u64 0xeb)
+                  (when (== k 6) (body (set! op (- (at data (+ i 1)) 16))))
+                  (put data dest op)
+                  (put data (+ dest 1) diff))
+                (body
+                  (put data dest (at data i))
+                  (when (== k 6) (body (put data (+ dest 1) (at data (+ i 1)))))
+                  (call patch o (- stop 4) diff 4))))
+            (body
+              (if (== k 11)
                 (body
                   (let frame (read-le o (+ i 7) 4))
-                  (when (< frame 128) (body (set! drop (+ drop 3))))))))))
-
-      (var i u64 198)
-      (while (< i n)
-        (decreases (- n i))
-        (body
-          (let k (at tags i))
-          (let dest (at map i))
-          (var end u64 (+ i 1))
-          (if (== k 0)
-            (body
-              (put data dest (at data i)))
-            (body
-              (if (<= k 6)
+                  (set! end (+ i 11))
+                  (if (< frame 128)
+                    (body
+                      (call patch o dest 0xec8348e5894855 7)
+                      (put data (+ dest 7) frame))
+                    (body
+                      (call patch o dest 0xec8148e5894855 7)
+                      (call patch o (+ dest 7) frame 4))))
                 (body
-                  (set! end (+ i k))
-                  (when (== k 1) (body (set! end (+ i 5))))
-                  (let target (u32 (+ end (read-le o (- end 4) 4))))
-                  (when (> target n) (body (return false)))
-                  (let stop (at map end))
-                  (let diff (- (at map target) stop))
-                  (if (== stop (+ dest 2))
+                  (if (== k 7)
                     (body
-                      (var op u64 0xeb)
-                      (when (== k 6) (body (set! op (- (at data (+ i 1)) 16))))
-                      (put data dest op)
-                      (put data (+ dest 1) diff))
+                      (call patch o dest (+ 0x400010 dest) 8)
+                      (set! end (+ i 8)))
                     (body
+                      (let first (- (read-le o (+ i 1) 4) 0x400000))
+                      (when (>= first i) (body (return false)))
                       (put data dest (at data i))
-                      (when (== k 6) (body (put data (+ dest 1) (at data (+ i 1)))))
-                      (call patch o (- stop 4) diff 4))))
-                (body
-                  (if (== k 11)
-                    (body
-                      (let frame (read-le o (+ i 7) 4))
-                      (set! end (+ i 11))
-                      (if (< frame 128)
-                        (body
-                          (call patch o dest 0xec8348e5894855 7)
-                          (put data (+ dest 7) frame))
-                        (body
-                          (call patch o dest 0xec8148e5894855 7)
-                          (call patch o (+ dest 7) frame 4))))
-                    (body
-                      (if (== k 7)
-                        (body
-                          (call patch o dest (+ 0x400010 dest) 8)
-                          (set! end (+ i 8)))
-                        (body
-                          (let first (- (read-le o (+ i 1) 4) 0x400000))
-                          (when (>= first i) (body (return false)))
-                          (put data dest (at data i))
-                          (call patch o (+ dest 1) (+ 0x400000 (at map first)) 4)
-                          (set! end (+ i 5))))))))))
-          (set! i end)))
+                      (call patch o
+                        (+ dest 1)
+                        (+ 0x400000 (- first (at cuts (>> first 2)))) 4)
+                      (set! end (+ i 5))))))))
+          (set! cursor end)))
 
+      (call slide-run data cursor (- cursor drop) (- n cursor))
       (for j 0 c.globals
         (invariant (<= j c.globals))
         (body
@@ -6946,7 +6989,9 @@
             (body
               (let row (at c.pc d))
               (put c.pc d
-                (| (& row 0xffffffff00000000) (at map (& row 0xffffffff))))))))
+                (|
+                  (& row 0xffffffff00000000)
+                  (- (u32 row) (at cuts (>> (u32 row) 2)))))))))
 
       (set! o.used (- n drop))
       (return (not o.error))))
@@ -6957,6 +7002,7 @@
 
     (body
       (let o c.out)
+      (set! c.sites 0)
       (call header o)
       (call patch o 120 0x90909090e78949 7)
       (call le o 0xffbf 5)
@@ -7707,7 +7753,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 297680) (heap 60821504) (steps 17778241193015341111))
+    (bounds (stack 297704) (heap 60821504) (steps 17778241193015341111))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
