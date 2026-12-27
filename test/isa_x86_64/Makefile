@@ -10,11 +10,17 @@ CLANG := CONFIG=clang CC=clang OPT=-O3
 SAN := CONFIG=sanitize CC=gcc OPT='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer'
 
 .DELETE_ON_ERROR:
-.PHONY: check test run bench measure clean
+.PHONY: check test run bench measure clean check-gcc check-clang check-sanitize
 
-check:
+check: check-gcc check-clang check-sanitize
+
+check-gcc:
 	$(MAKE) run $(GCC)
+
+check-clang:
 	$(MAKE) run $(CLANG)
+
+check-sanitize:
 	$(MAKE) run $(SAN)
 
 test: check

@@ -21,7 +21,7 @@ def suites(bench):
         yield stage, [sys.executable, TEST / 'reference' / f'test_{stage}.py', *extra]
     yield 'cli_native', [TEST / 'test_cli_native.sh']
     # Let make overlap independent compilations on a cold quick run.
-    targets = ['check', 'bench'] if bench else ['-j4', 'check']
+    targets = ['check', 'bench'] if bench else ['-j4', '--output-sync=target', 'check']
     for stage in ('isa_x86_64', 'dst', 'proof_kernel'):
         yield stage, ['make', '-C', TEST / stage, *targets]
     yield 'ref_c', ['sh', REF / 'check.sh']
@@ -31,20 +31,6 @@ def suites(bench):
 
 def elapsed(start):
     return round(1000 * (perf_counter() - start), 3)
-
-
-def parallel_isa(command):
-    # Each variant has its own build tree. Use the Makefile's run target and
-    # flags, but let make schedule its three invocations as independent jobs.
-    # If check ever gains another prerequisite or recipe, use it verbatim.
-    variants = ('GCC', 'CLANG', 'SAN')
-    recipes = [f'\t$(MAKE) run $({v})' for v in variants]
-    source = (TEST / 'isa_x86_64/Makefile').read_text()
-    plan = '\n'.join(['check:', *recipes, '', 'test: check'])
-    if source.count('\ncheck:') != 1 or plan not in source:
-        return command
-    return [*command[:-1], '--output-sync=target', '--eval=quick-%: ; +$(MAKE) run $($*)',
-            *(f'quick-{v}' for v in variants)]
 
 
 def report(name, text):
@@ -79,8 +65,6 @@ def run(name, command):
     start = perf_counter()
     result = {'passed': False}
     try:
-        if name == 'isa_x86_64' and command[-1] == 'check':
-            command = parallel_isa(command)
         p = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=900,
                            encoding='utf-8', errors='replace', check=True)
         result.update(report(name, p.stdout), passed=True)
