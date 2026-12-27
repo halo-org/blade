@@ -334,20 +334,25 @@
   (typed 'u64 i) (le 0xd039485a59 5) (guard 0x83) ; pop base, count; cmp index, count
   (indexed (width elem)) elem))
 (define index-address (lambda (x) (index-from (push-sequence (effective (expr (second x)))) (third x))))
-; Lisp0 already reads dotted names as symbols. Only expand expressions
-; after exact lookup, never module names or declaration/binding names.
+; Split dotted expressions only after exact lookup. Cache the names,
+; not whether the base is an enum or a local in the current scope.
+(define splits (vector 1024))
 (define split-member (lambda (s i)
   (if (= i 0) (fail "unknown declaration" s)
     (if (= (bytes-ref s i) 46)
-      (let ((base (read (bytes-slice s 0 i))) (key (read (bytes-slice s (+ i 1) (length s)))))
-        (let ((item (if (assq base env) #f (find-name base))))
-          (cons (if (if item (= (third item) 'enum) #f) 'tag 'field) (pair base key))))
+      (pair (read (bytes-slice s 0 i)) (read (bytes-slice s (+ i 1) (length s))))
       (split-member s (- i 1))))))
-(define member-form (lambda (s) (split-member s (- (length s) 1))))
+(define member-form (lambda (x s)
+  (let ((p (vector-ref splits (symbol-slot x))))
+    (if (if (pair? p) (= (car p) x) #f) nil
+      (begin (set! p (cons x (split-member s (- (length s) 1))))
+        (vector-set! splits (symbol-slot x) p)))
+    (let ((item (if (assq (second p) env) #f (find-name (second p)))))
+      (cons (if (if item (= (third item) 'enum) #f) 'tag 'field) (cdr p))))))
 (define address (lambda (x)
   (if (symbol? x)
     (let ((b (assq x env)))
-      (if b (slot #f (second b) (rest2 b)) (address (member-form (symbol->bytes x)))))
+      (if b (slot #f (second b) (rest2 b)) (address (member-form x (symbol->bytes x)))))
     (if (= (car x) 'field) (field x #f)
       (if (= (car x) 'at) (index-address x) (fail "not assignable" x))))))
 (define view-type (lambda (base elem)
@@ -478,7 +483,7 @@
       (if (if (= (car d) 'const) (small-int (third d) (fourth d)) #f)
         (emit (fourth d) (third d)) #f))
     (let ((s (symbol->bytes x)))
-      (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form s) emit))))))
+      (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form x s) emit))))))
 (define push-name (lambda (x b t emit)
   (if (builtin? x) #f
     (if b (if (if (word? t) (word? (second b)) #f) (push-slot (rest2 b) (second b)) #f)
@@ -577,7 +582,7 @@
     (let ((s (symbol->bytes x)))
       (if (= (bytes-ref s 0) 64) (wide (wide-value s))
         (let ((item (find-name x)))
-          (if item (constant (cdr item)) (member-value (member-form s) t))))))))
+          (if item (constant (cdr item)) (member-value (member-form x s) t))))))))
 (define identifier (lambda (x t)
   (if (builtin? x)
     (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
