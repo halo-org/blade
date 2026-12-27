@@ -228,11 +228,14 @@ grep -Fxq "cache hit: $side" "$log"
 check_cache 4 0 release "$@"
 check_cache 0 4 release "$@"
 expect 43 "$out"
-for imports in Mid 'Side Side' Missing; do
-    module "$leaf" Leaf number "$imports" 41
-    reject 8
-    if [ "$imports" = Mid ]; then grep -q 'Cyclic module imports' "$log"; fi
-done
+module "$leaf" Leaf number Mid 41
+reject 8
+grep -Fq 'Cyclic module imports' "$log"
+module "$leaf" Leaf number 'Side Side' 41
+reject 8
+module "$leaf" Leaf number Missing 41
+reject 4
+grep -Fq "error[E004]: imported module 'Missing' was not provided" "$log"
 printf 'SHA-256 vectors, deterministic pairs, trust closure, replay and rejection passed\n'
 
 # Cached self-compilation must preserve both of the uncached fixed points.
