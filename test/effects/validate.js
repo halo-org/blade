@@ -38,4 +38,66 @@ const invalid = instantiate(bytes);
 assert.throws(() => invalid.run(32768,1,65536), WebAssembly.RuntimeError);
 assert.throws(() => programs[2].run(32768,98305,65536), WebAssembly.RuntimeError);
 assert.throws(() => programs[2].run(32768,1,131064), WebAssembly.RuntimeError);
-console.log('effects_v8_runs=' + programs.length * cases.length + ' effects_v8_traps=3');
+
+// The same two operations take different paths through the diamond. The
+// second send forwards a changed value or unwinds just the inner handler.
+let runs = programs.length * cases.length, traps = 3;
+const circuit = instantiate(load('circuit'));
+const shifted = instantiate(load('shifted'));
+const linear = instantiate(load('linear'));
+function unchangedOnTrap({run, memory}, ...args) {
+    const data = new Uint8Array(memory.buffer);
+    const before = data.slice();
+    assert.throws(() => run(...args), WebAssembly.RuntimeError);
+    assert.deepEqual(data, before);
+    ++traps;
+}
+
+const input = new Uint8Array(circuit.memory.buffer);
+const tape = new Uint32Array(circuit.memory.buffer, 65536, 3);
+input.fill(0xa5);
+for (let pair = 0; pair < 65536; ++pair) {
+    const x = pair >>> 8, y = pair & 255;
+    input[32768] = x;
+    input[32769] = y;
+    const first = x ^ 13, stop = y === 255, sent = y ^ 7;
+    const sum = stop ? first : first ^ sent;
+    const second = stop ? 129 : sum ^ 16;
+    assert.equal(circuit.run(32768, 2, 65536), first ^ second);
+    assert.equal(tape[0], sum);
+    assert.equal(tape[1], stop ? 1 : 2);
+    assert.equal(tape[2], stop ? x : sent);
+    assert.equal(input[65535], 0xa5);
+    assert.equal(input[65548], 0xa5);
+    ++runs;
+}
+assert.equal(circuit.run(input.length, 0, 65536), 23);
+assert.deepEqual([...tape], [10, 2, 7]);
+input.set([5, 255], input.length - 2);
+assert.equal(circuit.run(input.length - 2, 2, 65536), 137);
+assert.deepEqual([...tape], [8, 1, 5]);
+input.set([255, 255], 32768);
+assert.equal(circuit.run(32768, 2, input.length - 12), 115);
+assert.deepEqual([...new Uint32Array(input.buffer, input.length - 12)], [242, 1, 255]);
+runs += 3;
+for (const args of [[131071, 2, 65536], [131073, 0, 65536], [-1, 0, 65536],
+                    [32768, -1, 65536], [32768, 2, 131061], [32768, 2, -1]]) {
+    unchangedOnTrap(circuit, ...args);
+}
+// Indexed access must respect the logical slice even inside valid memory.
+new Uint8Array(shifted.memory.buffer).set([0, 5, 255], 32768);
+assert.equal(shifted.run(32768, 3, 65536), 137);
+++runs;
+for (const n of [1, 2]) unchangedOnTrap(shifted, 32768, n, 65536);
+
+const raw = new Uint8Array(linear.memory.buffer);
+for (const address of [0, 65534, raw.length - 5]) {
+    raw.fill(0x5a);
+    const expected = raw.slice();
+    expected.set([0x78, 0x56, 0x34, 0x12], address + 1);
+    assert.equal(linear.run(address), 0x12345678);
+    assert.deepEqual(raw, expected);
+    ++runs;
+}
+for (const address of [raw.length - 4, raw.length, -1, -2]) unchangedOnTrap(linear, address);
+console.log('effects_v8_runs=' + runs + ' effects_v8_traps=' + traps);
