@@ -90,6 +90,12 @@ expect_diag lex-zero 3 'error[E003]:' 'leading zeros' ':2:' '^' -- check "$d/lex
 printf '(module A (export main) (import)\n  (fn main (params) u64 (bounds (stack 64) (steps 64)) (body (return -5))))\n' >"$d/lex_neg.blade"
 expect_diag lex-neg 3 'error[E003]:' 'negative integer literals' ':2:' '^' -- check "$d/lex_neg.blade"
 
+# Keep 120 display columns, replacing tabs, control and non-ASCII bytes with spaces.
+printf '\t%114s\200\037\177~ZTAIL\r\n' ';' >"$d/lex_clip.blade"
+expect_diag lex-clip 3 'lex_clip.blade:1:115' "$(printf '   | %115s unexpected' '^')" \
+    -- check "$d/lex_clip.blade"
+grep -Fxq "$(printf ' 1 | %115s   ~Z' ';')" "$d/blade_rel.err" || fail 'clipped snippet'
+
 # 3. Parser diagnostics (typo suggestion + secondary enclosing form span)
 printf '(module A (export main) (import)\n  (fn main (params) u64 (bounds (stack 64) (steps 64))\n    (body (whne true (body (return 1))) (return 0))))\n' >"$d/parse_typo.blade"
 expect_diag parse-typo 3 'error[E003]:' "unexpected 'whne'" ':3:12' ':::' "did you mean '(when ...)'?" -- check "$d/parse_typo.blade"
