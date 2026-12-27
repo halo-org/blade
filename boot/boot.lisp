@@ -256,10 +256,20 @@
     (narrow (assq t load-ops))) t))
 (define scalar-load (lambda (p) (if p (packed (cdr p)) (le 0x008b48 3))))
 (define load (lambda (t) (if (aggregate t) nil (scalar-load (assq t load-ops))) t))
-(define copy-value (lambda (t) (le 0xb9c68948 4) (dword (width t)) (le 0xa4f3 2)))
+; SSE2 is baseline on x86-64. Cover a small aggregate with two unaligned
+; 16-byte moves, loading both ends before either store, even when they
+; overlap. A slice descriptor needs only the first move.
+(define short-block (lambda (n) (if (>= n 16) (<= n 32) #f)))
+(define copy-bytes (lambda (n)
+  (if (= n 16) (le 0x077f0ff3006f0ff3 8) ; movdqu xmm0,[rax]; movdqu [rdi],xmm0
+    (if (short-block n)
+      (begin (le 0x486f0ff3 4) (byte (- n 16)) ; movdqu xmm1,[rax+tail]
+        (le 0x077f0ff3006f0ff3 8)
+        (le 0x4f7f0ff3 4) (byte (- n 16))) ; movdqu [rdi+tail],xmm1
+      (begin (le 0xb9c68948 4) (dword n) (le 0xa4f3 2))))))
 (define store (lambda (t)
   (byte 0x5f) ; pop destination
-  (if (aggregate t) (copy-value t)
+  (if (aggregate t) (copy-bytes (width t))
     (packed (lookup (width t) '((1 0x788 2) (2 0x78966 3) (4 0x789 2) (8 0x78948 3)))))))
 (define env nil) (define frame-size 0) (define result-type 'unit)
 (define reserve (lambda (n)
@@ -278,7 +288,11 @@
 (define frame (lambda (n) (offset 0x458d48 n)))
 (define cleared (lambda (size)
   (let ((off (reserve size)))
-    (frame off) (le 0xb9c031c78948 6) (dword size) (le 0xaaf3 2) off)))
+    (frame off)
+    (if (short-block size)
+      (begin (le 0xc0ef0f66 4) (le 0x007f0ff3 4) ; pxor xmm0,xmm0; movdqu [rax],xmm0
+        (le 0x407f0ff3 4) (byte (- size 16)))
+      (begin (le 0xb9c031c78948 6) (dword size) (le 0xaaf3 2))) off)))
 ; A fresh word binding leaves its value in RAX. Invalidate on loop entry as well as emission.
 (define held #f) (define held-offset 0)
 (define local (lambda (name t off) (set! env (bind name (cons t off) env))))
@@ -700,12 +714,14 @@
 
 ; Ghosts cannot affect frames, labels, lookup or the constant pool.
 (define pop-slot (lambda (n) (slot-op 0x458f n)))
-; A scalar binding owns a word slot. Populate it directly from a push.
+; Typed initializers and loop bounds may come directly from a push.
 (define save-at (lambda (t off)
-  (if (aggregate t) (begin (offset 0x7d8d48 off) (copy-value t)) (pop-slot off)) off))
+  (if (aggregate t) (begin (offset 0x7d8d48 off) (copy-bytes (width t))) (pop-slot off)) off))
 (define save (lambda (t) (save-at t (reserve (width t)))))
 (define bind-value (lambda (key t)
-  (if (aggregate t) nil (byte 0x50)) (set! held-offset (save t))
+  ; An inferred scalar is already in RAX. Each local owns at least one word.
+  (set! held-offset (reserve (width t)))
+  (if (aggregate t) (save-at t held-offset) (offset 0x458948 held-offset))
   (local key t held-offset) (set! held pc)))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
