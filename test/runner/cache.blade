@@ -451,6 +451,51 @@
       (call write 1 "x cold/hot)\n")
       (return unit)))
 
+  (fn session-bench (params (s (ref Launch)) (group (slice u8)) (src (slice u8))) unit
+    (uses linux (write s) (read group src))
+    (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var paths Cursor (Cursor group))
+      (while (> (len paths.data) 0)
+        (decreases (len paths.data))
+        (body
+          (let file (next-item (ref paths)))
+          (call write-file s file
+            (replacement (read-file s file) "stack 256" "stack 4096"))))
+
+      (let clean (args "build/blade_rel build" (args group "-o @/plain")))
+      (let command (args "build/blade_rel session" (args group "-o @/cached")))
+      (var samples (array Samples 5))
+      (for r 0 21
+        (body
+          (let peer (open-peer s command))
+          (for phase 0 4
+            (body
+              (let text (replacement src "LIMIT" (select (== phase 3) "257" "256")))
+              (call write-file s "@/bench/M0.blade"
+                (replacement text "VALUE" (select (< phase 2) "1" "2")))
+              (let reply (select (== phase 1) "(ok unchanged)\n" "(ok rebuilt)\n"))
+              (let start-time (clock))
+              (call exchange s peer "(build)\n" reply)
+              (let elapsed (number (- (clock) start-time)))
+              (let slot (+ phase 1))
+              (put samples slot
+                (Samples (args (field (at samples slot) values) elapsed)))
+              (let before (clock))
+              (call execute s clean 0)
+              (let fresh-time (number (- (clock) before)))
+              (when (== phase 2)
+                (body
+                  (put samples 0
+                    (Samples (args (field (at samples 0) values) fresh-time)))))
+              (call same-file s "@/plain" image)))
+
+          (call close-peer s peer 0)))
+
+      (call write 1 "Checked session: ")
+      (return (medians s samples))))
+
   (fn chain (params (s (ref Launch)) (t (ref Tally)) (timed bool)) unit
     (uses linux (write s t))
     (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
@@ -532,7 +577,90 @@
                   (call equal t opaque
                     (read-file s "@/bench/M0.biface") "opaque body edit")))))))
 
-      (when timed (body (call medians s samples)))
+      (when timed
+        (body
+          (call medians s samples)
+          (call session-bench s group src)))
+      (return unit)))
+
+  (fn resident (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call directory (path s "@/resident"))
+      (let leaf-file "@/resident/base.blade")
+      (let app-file "@/resident/app.blade")
+      (let files (args leaf-file app-file))
+      (let command (args "build/blade_rel session" (args files "-o @/cached")))
+      (let clean (args "build/blade_rel build" files))
+      (let request "(build)\n")
+      (let rebuilt "(ok rebuilt)\n")
+      (let unchanged "(ok unchanged)\n")
+      (call remove (path s image))
+      (call simple s leaf-file "Base" "answer" "" "1")
+      (call simple s app-file "App" "main" "Base" "(answer)")
+      (call feed s command "(quit)\n" 0)
+      (call no-output s (path s image))
+      (call feed s (replacement command "session" "session --nonfunc") request 53)
+      (call no-output s (path s image))
+      (let bounded (open-peer s (replacement command "session" "session --invariants")))
+      (call exchange s bounded request rebuilt)
+      (for i 0 22
+        (body
+          (call exchange s bounded request unchanged)))
+
+      (call exchange s bounded request "(restart)\n")
+      (call close-peer s bounded 0)
+      (let invalid (open-peer s command))
+      (call exchange s invalid request rebuilt)
+      (call build-image s clean "@/plain")
+      (call simple s leaf-file "Base" "other" "" "2")
+      (call exchange s invalid request "")
+      (call close-peer s invalid 12)
+      (call require s (has s.errors "unresolved name 'answer'") "stale import")
+      (call compare s t "@/plain")
+      (call simple s leaf-file "Base" "answer" "" "1")
+      (let peer (open-peer s command))
+      (call exchange s peer request rebuilt)
+      (call build-image s clean "@/plain")
+      (call compare s t "@/plain")
+      (call write-file s image "not executable")
+      (call exchange s peer request unchanged)
+      (call compare s t "@/plain")
+      (call simple s leaf-file "Base" "answer" "" "(+ 41 1)")
+      (call exchange s peer request rebuilt)
+      (call build-image s clean "@/plain")
+      (call compare s t "@/plain")
+      (call run s t 42)
+      (call simple s leaf-file "Base" "updated" "" "3")
+      (call simple s app-file "App" "main" "Base" "(updated)")
+      (call exchange s peer request rebuilt)
+      (call build-image s clean "@/plain")
+      (call compare s t "@/plain")
+      (call run s t 3)
+      (call simple s leaf-file "Base" "updated" "" "4")
+      (call exchange s peer request "(restart)\n")
+      (call close-peer s peer 0)
+      (call compare s t "@/plain")
+      (let failing (open-peer s command))
+      (call exchange s failing request rebuilt)
+      (call build-image s clean "@/plain")
+      (call compare s t "@/plain")
+      (call simple s leaf-file "Base" "updated" "" "(/ 1 0)")
+      (call exchange s failing request "")
+      (call close-peer s failing 6)
+      (call compare s t "@/plain")
+      (call feed s command "(build)" 1)
+      (call feed s command "(build --nonfunc)\n" 1)
+      (call feed s (replacement command "session" "session --std") request 1)
+      (call feed s (replacement command "session" "session --cache=@") request 1)
+      (call feed s (replacement command "session" "session --manifest") request 1)
+      (call write-file s leaf-file "(broken")
+      (call feed s command request 3)
+      (call compare s t "@/plain")
+      (call no-output s (path s "@/resident/Base.bproof"))
+      (call no-output s (path s "@/resident/Base.biface"))
       (return unit)))
 
   (fn cache-suite (params (s (ref Launch)) (timed bool)) unit
@@ -551,8 +679,9 @@
       (call objects s t)
       (call profiles s t)
       (call chain s t timed)
+      (call resident s t)
       (call need
-        (and (== t.controls 13) (== t.checks (select timed (u64 491) (u64 131))))
+        (and (== t.controls 13) (== t.checks (select timed (u64 502) (u64 142))))
         "proof cache coverage")
       (call metric "cache_checks=" t.checks)
       (call metric " cache_controls=" t.controls)

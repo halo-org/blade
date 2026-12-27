@@ -2,7 +2,7 @@
   (export build-core mode-index Portable)
   (import DirectAudit DirectQuery DirectContext DirectEffects DirectGenerics DirectProof
     DirectResources Arena Cache Check Diag Elf64 Fmt Lex Manifest Mir Normalize Parse
-    Patterns RelOpt TVal Vcgen X64)
+    Patterns RelOpt Session TVal Vcgen X64)
 
   (fn write-prim (params (c (ref Driver)) (t u64)) unit
     (uses linux (read c))
@@ -191,9 +191,9 @@
       (path (slice u8))
       (tokens (mut-slice Token))
       (table (ref Predictor))
-      (validate bool)) bool
+      (validate bool)) u64
     (uses linux (read table path) (write c tokens))
-    (bounds (stack 21936) (steps 1970324836974592))
+    (bounds (stack 21896) (steps 1970324836974592))
 
     (body
       (let base c.size)
@@ -202,39 +202,14 @@
         (body
           (set! end (field (at c.files c.file-count) end)))
         (body
-          (let fd (openat 4294967196 path 0 0))
-          (when (< fd 0)
-            (body
-              (call explain-io 3 "could not open input file" path (neg-errno fd))
-              (return false)))
-          (var eof bool false)
-          (while (not eof)
-            (decreases (- (len c.source) end))
-            (body
-              (let n (read fd (window c.source end (- (len c.source) end))))
-              (when (< n 0)
-                (body
-                  (call close fd)
-                  (call explain-io 3 "could not read input file" path (neg-errno n))
-                  (return false)))
-              (set! end (+ end (u64 n)))
-              (set! eof (== n 0))))
-
-          (let crc (close fd))
-          (when (!= crc 0)
-            (body
-              (call explain-io 3 "could not close input file" path (neg-errno crc))
-              (return false)))
-          (when (== end (len c.source))
-            (body
-              (call explain-io 9 "source input exceeds 2 MiB compiler buffer" path 0)
-              (return false)))))
+          (set! end (read-source path c.source base))
+          (when (>= end (len c.source)) (body (return 0)))))
       (let slice-src (window c.source base (- end base)))
       (let n (lex slice-src tokens))
       (when (== n 0)
         (body
           (call explain-lex path slice-src)
-          (return false)))
+          (return 0)))
       (let start c.count)
       (let count
         (parse-with table
@@ -243,7 +218,7 @@
       (when (== count 0)
         (body
           (call explain-parse path slice-src (window tokens 0 n) n)
-          (return false)))
+          (return 0)))
       (when
         (and validate
           (not (validate-attributes path slice-src (window c.nodes start count) 4)))
@@ -251,7 +226,7 @@
           (call exit-group 4)))
       (when (< c.file-count (len c.files))
         (body
-          (when (>= c.file-count 64) (body (return false)))
+          (when (>= c.file-count 64) (body (return 0)))
           (var marker u64 0)
           (when (== (kind c (+ start 2)) Tok.Pure)
             (body
@@ -260,17 +235,19 @@
           (put c.files c.file-count (SourceFile path base end start marker))
           (set! c.file-count (+ c.file-count 1))))
       (set! c.size end)
+      (var peak u64 count)
       (when (not c.syntax-only)
         (body
           (let tree (window c.nodes start (- (len c.nodes) start)))
           (call input-features c slice-src (window tree 0 count))
           (let lowered (lower-patterns path slice-src tree count (view-as Node tokens)))
+          (when (> lowered peak) (body (set! peak lowered)))
           (when
             (!= (normalize path slice-src tree lowered (view-as u32 tokens)) lowered)
             (body
               (call exit-group 9)))))
       (set! c.count (+ start (field (at c.nodes start) end)))
-      (return true)))
+      (return peak)))
 
   (fn strip-marker (params (c (ref Driver)) (start u64)) unit
     (uses (write c))
@@ -372,12 +349,12 @@
       (tokens (mut-slice Token))
       (table (ref Predictor))) bool
     (uses linux (read table path) (write c tokens))
-    (bounds (stack 22056) (steps 2814749767106560))
+    (bounds (stack 22024) (steps 2814749767106560))
 
     (body
       (let start c.count)
       (let base c.size)
-      (when (not (ingest c path tokens table true)) (body (return false)))
+      (when (== 0 (ingest c path tokens table true)) (body (return false)))
       (when (and (!= c.std 0) (equal (argv 1) "check"))
         (body
           (for j start c.count
@@ -7596,7 +7573,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (read table p) (write c tokens))
-    (bounds (stack 22400) (steps 185843853373233634))
+    (bounds (stack 22368) (steps 185843853373233634))
 
     (body
       (var cursor u64 0)
@@ -8148,32 +8125,33 @@
               (call diag-node-sec c (+ limit 2) "declared stack ceiling")))))
       (return unit)))
 
-  (fn build-core
-    (params
-      (n u64)
-      (command u64)
-      (mode (slice u8))
-      (source-only bool)
-      (o (ref Buffer))
-      (view (ref Portable))) u64
-    (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 307288) (heap 60829696) (steps 17778241193028844483))
-    (spec
-      (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
-      (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
+  (struct SavedTree
+    (base u64)
+    (length u64)
+    (root u64)
+    (count u64)
+    (peak u64)
+    (marker u64)
+    (effects bool)
+    (folding bool)
+    (same bool))
+
+  (struct Revision
+    (source (mut-slice u8))
+    (prior (mut-slice Node))
+    (fresh (mut-slice Node))
+    (trees (mut-slice SavedTree))
+    (seen bool)
+    (changed bool))
+
+  (struct Kilobyte
+    (bytes (array u64 128)))
+
+  (fn fresh-workspace (params (c (ref Driver))) (mut-slice Token)
+    (uses linux (trust Arena.mmap) (write c))
+    (bounds (stack 640) (heap 24240128) (steps 1099511627776))
 
     (body
-      (let costing (equal mode "cost"))
-      (let profiling (and (equal mode "inspect") (equal (argv 2) "--why-slow")))
-      (let inspect (and source-only (not costing) (not profiling)))
-      (let checked (or profiling costing (equal mode "build")))
-      (var state Driver)
-      (let c (ref state))
-      (set! c.strict costing)
-      (set! c.trace (equal mode "trace"))
-      (set! c.release (or checked (equal mode "--internal-release") c.trace))
-      (set! c.syntax-only (or (equal mode "core") (equal mode "fmt")))
-      (set! c.source (mmap 2097152))
       (set! c.nodes (view-as Node (mmap 5242880)))
       (set! c.module-id (view-as u32 (mmap 1048576)))
       (set! c.symbol (view-as u32 (mmap 1048576)))
@@ -8182,23 +8160,20 @@
       (set! c.decl (view-as u32 (mmap 16384)))
       (set! c.pc (view-as u64 (mmap 2097152)))
       (set! c.locals (view-as Local (mmap 32768)))
-      (set! c.out o)
-      (set! c.count 1)
       (set! c.proof-code (view-as Inst (mmap 216)))
       (set! c.goals (view-as VC (mmap 100)))
       (set! c.cert (view-as u64 (mmap 32768)))
       (set! c.scratch (view-as u64 (mmap 32768)))
       (set! c.values (view-as ProofSpan (mmap 8388608)))
       (set! c.relocs (mmap 1048576))
-      (set! c.files (view-as SourceFile (mmap 4096)))
-      (when (or (== (len c.relocs) 0) (== (len c.files) 0) (== (len c.values) 0))
-        (body
-          (return 9)))
       (let tokens (view-as Token (mmap 3145728)))
       (when
         (or
           (== (len tokens) 0)
-          (== (len o.data) 0)
+          (== (len c.relocs) 0)
+          (== (len c.files) 0)
+          (== (len c.values) 0)
+          (== (len (field c.out data)) 0)
           (== (len c.source) 0)
           (== (len c.nodes) 0)
           (== (len c.module-id) 0)
@@ -8213,10 +8188,267 @@
           (== (len c.cert) 0)
           (== (len c.scratch) 0))
         (body
-          (return 9)))
+          (return (window tokens 0 0))))
+      (set! c.calls (view-as Fixup (link-space tokens)))
+      (return tokens)))
+
+  (fn refresh-inputs (params (c (ref Driver)) (r (ref Revision)) (first u64) (stop u64))
+    bool
+    (uses linux (write c r))
+    (bounds (stack 472) (steps 4398046511104))
+
+    (body
+      (var base u64 0)
+      (set! r.changed false)
+      (for i first stop
+        (body
+          (let path (argv i))
+          (let end (read-source path c.source base))
+          (when (>= end (len c.source)) (body (return false)))
+          (let j (- i first))
+          (put c.files j (SourceFile path base end 0 0))
+          (let prior (ref (at r.trees j)))
+          (set! prior.same
+            (and r.seen
+              (same-bytes
+                (window c.source base (- end base))
+                (window r.source prior.base prior.length))))
+          (when (not prior.same) (body (set! r.changed true)))
+          (set! base end)))
+
+      (when r.changed (body (call copy-snapshot r.source c.source base)))
+      (return true)))
+
+  (fn copy-snapshot (params (dst (mut-slice u8)) (src (slice u8)) (n u64)) unit
+    (uses (read src) (write dst))
+    (bounds (stack 168) (steps 536870912))
+    (spec
+      (requires (<= n (len dst)) (<= n (len src)) (disjoint dst src))
+      (ensures (same-contents (window dst 0 n) (window src 0 n))))
+
+    (body
+      (let blocks (view-as Kilobyte (window src 0 n)))
+      (let out (view-as Kilobyte (window dst 0 n)))
+      (for i 0 (len blocks)
+        (body
+          (put out i (at blocks i))))
+
+      (for i (* 1024 (len blocks)) n
+        (body
+          (put dst i (at src i))))
+
+      (return unit)))
+
+  (fn revision-file
+    (params
+      (c (ref Driver))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (r (ref Revision))) bool
+    (uses linux (read table) (write c tokens r))
+    (bounds (stack 22176) (steps 4503599627370496))
+
+    (body
+      (let idx c.file-count)
+      (let row (ref (at c.files idx)))
+      (let tree (ref (at r.trees idx)))
+      (let start c.count)
+      (let base c.size)
+      (if (and tree.same (<= (+ start tree.peak) (len c.nodes)))
+        (body
+          (set! row.root start)
+          (set! row.marker tree.marker)
+          (when (!= tree.marker 0)
+            (body
+              (set! c.pure-roots (| c.pure-roots (<< (u64 1) idx)))))
+          (let old (view-as u8 (window r.prior tree.root tree.count)))
+          (call copy-snapshot
+            (view-as u8 (window c.nodes start tree.count)) old
+            (len old))
+          (set! c.count (+ start tree.count))
+          (set! c.size row.end)
+          (set! c.file-count (+ idx 1)))
+        (body
+          (let effects c.effects)
+          (let folding c.folding)
+          (set! c.effects false)
+          (set! c.folding false)
+          (set! tree.peak (ingest c row.path tokens table true))
+          (when (== 0 tree.peak) (body (return false)))
+          (set! tree.effects c.effects)
+          (set! tree.folding c.folding)
+          (set! c.effects effects)
+          (set! c.folding folding)
+          (call strip-marker c start)
+          (when (not (lower-file c start)) (body (return false)))))
+      (set! c.effects (or c.effects tree.effects))
+      (set! c.folding (or c.folding tree.folding))
+      (set! tree.marker row.marker)
+      (set! tree.base base)
+      (set! tree.length (- c.size base))
+      (set! tree.root start)
+      (set! tree.count (- c.count start))
+      (when (> tree.count tree.peak) (body (set! tree.peak tree.count)))
+      (let local-tree (view-as u8 (window c.nodes start tree.count)))
+      (call copy-snapshot
+        (view-as u8 (window r.fresh start tree.count)) local-tree
+        (len local-tree))
+      (call index-file c start base)
+      (return (declare-file c start))))
+
+  (fn rebuild
+    (params
+      (c (ref Driver))
+      (r (ref Revision))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (count u64)
+      (work (mut-slice u8))) u64
+    (uses linux (read table) (write c r tokens work))
+    (bounds (stack 264464) (steps 4035225266123964416))
+
+    (body
+      (set! (field c.out used) 0)
+      (set! c.buffered true)
+      (for i 0 count
+        (body
+          (when (not (revision-file c tokens table r)) (body (return 3)))))
+
+      (set! c.buffered false)
+      (let old r.prior)
+      (set! r.prior r.fresh)
+      (set! r.fresh old)
+      (set! r.seen true)
+      (when c.templates (body (call instantiate c)))
+      (when (not (prepare-modules c tokens false)) (body (return 4)))
+      (call select-profile c)
+      (when (and (not c.effects) (> c.file-count 1))
+        (body
+          (call index-visibility c
+            (window (view-as u8 tokens) 0 262144)
+            (view-as u64 (window (view-as u8 tokens) 1310720 512)))))
+      (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
+      (let o c.out)
+      (when (and c.tuned (not (audit-native (window o.data 0 o.used) work)))
+        (body
+          (when (not (emit-wide c)) (body (return 4)))))
+      (when c.inferred
+        (body
+          (let peaks (view-as StackPeak (window (view-as u8 c.values) 2424832 65536)))
+          (when (not (infer-stacks c work peaks)) (body (return 8)))))
+      (return 0)))
+
+  (const SessionSteps u64 17400000000000000000)
+
+  (const RequestSteps u64 576500000000000000)
+
+  (const RevisionSteps u64 4035225266123964416)
+
+  (fn restart-session (params) u64
+    (uses linux (trust Session.linux-io))
+    (bounds (stack 120) (steps 536870912))
+
+    (body
+      (when (!= (write-all 1 "(restart)\n") 0) (body (return 2)))
+      (return 0)))
+
+  (fn serve
+    (params
+      (seed Driver)
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (first u64)
+      (stop u64)
+      (memory (mut-slice u8))) u64
+    (uses linux
+      (trust Arena.mmap Session.linux-io)
+      (read table)
+      (write tokens memory seed))
+    (bounds (stack 265648) (heap 48480256) (steps 17500000000000000000))
+
+    (body
+      (var prior Revision)
+      (let r (ref prior))
+      (set! r.source (window memory 0 2097152))
+      (set! r.prior (view-as Node (window memory 2097152 5242880)))
+      (set! r.fresh (view-as Node (window memory 7340032 5242880)))
+      (set! r.trees (view-as SavedTree (window memory 12582912 4096)))
+      (let work (window memory 12587008 2424832))
+      (let o seed.out)
+      (let output (argv (+ stop 1)))
+      (var budget u64 SessionSteps)
+      (var revisions u64 0)
+      (for request 0 32
+        (body
+          (let cmd (read-command))
+          (when (== cmd 0) (body (return 0)))
+          (when (!= cmd 1)
+            (body
+              (call explain-cli "expected (build) or (quit) followed by a newline")
+              (return 1)))
+          (when (< budget RequestSteps) (body (return (restart-session))))
+          (var state Driver seed)
+          (let c (ref state))
+          (when (not (refresh-inputs c r first stop)) (body (return 3)))
+          (set! budget (- budget RequestSteps))
+          (var reply (slice u8) "(ok unchanged)\n")
+          (when r.changed
+            (body
+              (when (or (>= revisions 3) (< budget RevisionSteps))
+                (body
+                  (return (restart-session))))
+              (set! budget (- budget RevisionSteps))
+              (set! reply "(ok rebuilt)\n")
+              (var scratch (mut-slice Token) tokens)
+              (when (!= revisions 0) (body (set! scratch (fresh-workspace c))))
+              (when (== (len scratch) 0) (body (return 9)))
+              (set! revisions (+ revisions 1))
+              (let status (rebuild c r scratch table (- stop first) work))
+              (when (!= status 0) (body (return status)))))
+          (when (not (audit-native (window o.data 0 o.used) work))
+            (body
+              (call diag-header 8 "session native verification failed")
+              (return 8)))
+          (let err (save output o 493 "could not write output file"))
+          (when (!= err 0) (body (return err)))
+          (when (!= (write-all 1 reply) 0) (body (return 2)))))
+
+      (return 9)))
+
+  (fn build-core
+    (params
+      (n u64)
+      (command u64)
+      (mode (slice u8))
+      (source-only bool)
+      (o (ref Buffer))
+      (view (ref Portable))) u64
+    (uses linux (read mode) (write o view) (trust Arena.mmap))
+    (bounds (stack 307344) (heap 109309952) (steps 17778242292540471089))
+    (spec
+      (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
+      (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
+
+    (body
+      (let costing (equal mode "cost"))
+      (let profiling (and (equal mode "inspect") (equal (argv 2) "--why-slow")))
+      (let inspect (and source-only (not costing) (not profiling)))
+      (let worker (equal mode "session"))
+      (let checked (or worker profiling costing (equal mode "build")))
+      (var state Driver)
+      (let c (ref state))
+      (set! c.strict costing)
+      (set! c.trace (equal mode "trace"))
+      (set! c.release (or checked (equal mode "--internal-release") c.trace))
+      (set! c.syntax-only (or (equal mode "core") (equal mode "fmt")))
+      (set! c.source (mmap 2097152))
+      (set! c.out o)
+      (set! c.count 1)
+      (set! c.files (view-as SourceFile (mmap 4096)))
+      (let tokens (fresh-workspace c))
+      (when (== (len tokens) 0) (body (return 9)))
       (let predictor (make-predictor))
       (let table (ref predictor))
-      (set! c.calls (view-as Fixup (link-space tokens)))
       (when (!= (len view.source) 0)
         (body
           (return (portable-view c tokens table view))))
@@ -8273,6 +8505,10 @@
           (when (== first stop) (body (call explain-cli "no input files specified")))
           (return 1)))
       (let manifest (equal (argv first) "--manifest"))
+      (when (and worker (or manifest (!= c.std 0) c.caching))
+        (body
+          (call explain-cli "session requires explicit files and no --cache")
+          (return 1)))
       (when (and query manifest)
         (body
           (call explain-cli "semantic inspection expects source files, not a manifest")
@@ -8318,7 +8554,7 @@
             (body
               (call explain-cli-arg "output path must not match an input file: " p.file)
               (return 1)))
-          (when (not (ingest (ref spec) p.file tokens table false))
+          (when (== 0 (ingest (ref spec) p.file tokens table false))
             (body
               (call diag-write "Invalid manifest: ")
               (call write-line p.file)
@@ -8382,6 +8618,11 @@
             (body
               (return (inspect-row c p tokens table (view-as u8 tokens) report first))))
           (return (inspect-files c tokens table first))))
+      (when (or worker costing c.caching)
+        (body
+          (set! memory (mmap 33554432))
+          (when (< (len memory) 33554432) (body (return 9)))))
+      (when worker (body (return (serve state tokens table first stop memory))))
       (when (not (inputs c tokens table p first count)) (body (return 3)))
       (when c.caching (body (set! c.memo (window c.memo 0 c.file-count))))
       (when c.templates (body (call instantiate c)))
@@ -8390,10 +8631,6 @@
       (when profiling
         (body
           (set! c.vector-paths (window (view-as u8 tokens) 1572864 262144))))
-      (when (or costing c.caching)
-        (body
-          (set! memory (mmap 33554432))
-          (when (< (len memory) 33554432) (body (return 9)))))
       (when costing
         (body
           (set! c.costs (view-as FunctionCost (window memory 0 18874368)))
@@ -8499,7 +8736,7 @@
         (body
           (let start c.count)
           (let base c.size)
-          (when (not (ingest c (argv i) tokens table (not format))) (body (return 3)))
+          (when (== 0 (ingest c (argv i) tokens table (not format))) (body (return 3)))
           (if format
             (body
               (let size

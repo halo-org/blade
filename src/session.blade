@@ -1,0 +1,109 @@
+(module Session
+  (export save io-error write-all read-source read-command)
+  (import X64 Diag)
+
+  (axiom linux-io (bounded-read-write-prefix) (negative-error-status))
+
+  (fn io-error (params (path (slice u8)) (message (slice u8)) (err u64)) u64
+    (uses linux (read path message))
+    (bounds (stack 216) (steps 16384))
+    (spec
+      (ensures (== result 2) (reported-io-error path message err)))
+
+    (body
+      (call explain-io 2 message path err)
+      (return 2)))
+
+  (fn write-all (params (fd i64) (data (slice u8))) u64
+    (uses linux (trust linux-io) (read data))
+    (bounds (stack 88) (steps 268435456))
+    (spec
+      (ensures (implies (== result 0) (written fd data))))
+
+    (body
+      (var done u64 0)
+      (while (< done (len data))
+        (decreases (- (len data) done))
+        (body
+          (let n (write fd (window data done (- (len data) done))))
+          (when (< n 0) (body (return (neg-errno n))))
+          (when (== n 0) (body (return 28)))
+          (set! done (+ done (u64 n)))))
+
+      (return 0)))
+
+  (fn save (params (path (slice u8)) (o (ref Buffer)) (mode u64) (what (slice u8))) u64
+    (uses linux (trust linux-io) (read path o what))
+    (bounds (stack 296) (steps 536870912))
+    (spec
+      (requires (<= o.used 4194304) (buffer-bounded o))
+      (ensures (implies (== result 0) (wrote-file path o))))
+
+    (body
+      (let fd (openat 4294967196 path 133697 mode))
+      (when (< fd 0) (body (return (io-error path what (neg-errno fd)))))
+      (let error (write-all fd (window o.data 0 o.used)))
+      (let rc (close fd))
+      (when (!= error 0) (body (return (io-error path what error))))
+      (when (!= rc 0) (body (return (io-error path what (neg-errno rc)))))
+      (return 0)))
+
+  (fn read-source (params (path (slice u8)) (source (mut-slice u8)) (base u64)) u64
+    (uses linux (trust linux-io) (read path) (write source))
+    (bounds (stack 272) (steps 4294967296))
+    (spec
+      (requires (<= base (len source)))
+      (ensures (<= base result) (<= result (len source))))
+
+    (body
+      (var end u64 base)
+      (let fd (openat 4294967196 path 0 0))
+      (when (< fd 0)
+        (body
+          (call explain-io 3 "could not open input file" path (neg-errno fd))
+          (return (len source))))
+      (var eof bool false)
+      (while (not eof)
+        (decreases (- (len source) end))
+        (body
+          (let n (read fd (window source end (- (len source) end))))
+          (when (< n 0)
+            (body
+              (call close fd)
+              (call explain-io 3 "could not read input file" path (neg-errno n))
+              (return (len source))))
+          (set! end (+ end (u64 n)))
+          (set! eof (== n 0))))
+
+      (let crc (close fd))
+      (when (!= crc 0)
+        (body
+          (call explain-io 3 "could not close input file" path (neg-errno crc))
+          (return (len source))))
+      (when (== end (len source))
+        (body
+          (call explain-io 9 "source input exceeds 2 MiB compiler buffer" path 0)
+          (return (len source))))
+      (return end)))
+
+  (fn read-command (params) u64
+    (uses linux (trust linux-io))
+    (bounds (stack 168) (steps 4294967296))
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (var line (array u8 8))
+      (for i 0 8
+        (body
+          (let n (read 0 (window line i 1)))
+          (when (and (== i 0) (== n 0)) (body (return 0)))
+          (when (!= n 1) (body (return 2)))
+          (when (== (at line i) 10)
+            (body
+              (let text (window line 0 i))
+              (when (equal-bytes text "(quit)") (body (return 0)))
+              (when (equal-bytes text "(build)") (body (return 1)))
+              (return 2)))))
+
+      (return 2))))

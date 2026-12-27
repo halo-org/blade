@@ -197,6 +197,29 @@ Builds do not cache by default. For acyclic imports, add `--cache=DIR` to
 write one `.biface` and `.bproof` pair per module in an existing directory.
 The compiler never chooses a cache path beside a source file.
 
+**Repeated builds.** For an editor or build worker, keep the compiler open
+and send one `(build)` line per request. For example:
+
+```sh
+printf '(build)\n(build)\n(quit)\n' | build/blade_rel session src/*.blade -o build/next
+```
+
+The first reply is `(ok rebuilt)`. After an edit the compiler reuses only
+unchanged modules' syntax trees, then repeats binding, proof checks and
+code generation for the whole program. If every file still has exactly
+the same bytes, the reply is `(ok unchanged)`. Both paths recheck the
+machine code and write the ELF from memory before replying. Neither reads
+the old output or writes cache files.
+
+Keep the file list, output and flags fixed for the process. Use explicit
+files, optionally preceded by `--nonfunc` or `--invariants`, not `--std`,
+`--manifest` or `--cache=DIR`. Send `(quit)` or close stdin to stop. An
+error ends the session with a nonzero exit status. A `(restart)` reply
+means the request did not run to completion: start a new process and
+resend it. The resource budget allows at most three rebuilt images per
+process, including the first. Unchanged requests also use some of the
+step budget.
+
 **Resources.** `audit` leaves bounds unproved. `build --nonfunc` checks stack,
 heap and steps, rejecting unknown costs. Heap counts bytes requested, not
 live storage. Steps count work, including calls, not time. This build also

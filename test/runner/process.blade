@@ -2,8 +2,8 @@
   (export certificate-args execute-env decimal exact-line args Launch dev release start
     execute invoke executable paired-output feed feed-output closed-stream closed-stderr
     pipeline full-output require append join path save remove no-output fresh artifact
-    need load find has lines rest split Cursor next-item lookup prefix-lines
-    exact-count)
+    need load find has lines rest split Cursor next-item lookup prefix-lines exact-count
+    Peer open-peer exchange close-peer)
   (import NativeTest FdIo)
 
   (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
@@ -713,6 +713,57 @@
       (let flags 0x80000)
       (call need (== (syscall2 293 (ptr (view-as u8 ends)) flags) 0) "pipe2")
       (return unit)))
+
+  (struct Peer (open-record)
+    (pid i64)
+    (writer u64)
+    (reader u64)
+    (err u64))
+
+  (fn open-peer (params (s (ref Launch)) (command (slice u8))) Peer
+    (uses linux (write s) (read command))
+    (bounds (stack 32768) (heap 8192) (steps 36028797018963968))
+
+    (body
+      (var input (array u32 2))
+      (var output (array u32 2))
+      (call connect input)
+      (call connect output)
+      (let err (temporary))
+      (set! s.command (path s command))
+      (let pid (spawn s.command (at input 0) (at output 1) err keep-streams 0))
+      (call need (== (close (at input 0)) 0) "close child input")
+      (call need (== (close (at output 1)) 0) "close child output")
+      (return (Peer pid (at input 1) (at output 0) err))))
+
+  (fn exchange
+    (params (s (ref Launch)) (peer Peer) (request (slice u8)) (reply (slice u8))) unit
+    (uses linux (read s request reply))
+    (bounds (stack 8192) (steps 36028797018963968))
+
+    (body
+      (var data (array u8 64))
+      (call require s (<= (len reply) (len data)) "reply length")
+      (call require s (write-str peer.writer request) request)
+      (for i 0 (len reply)
+        (body
+          (call require s (== (read peer.reader (window data i 1)) 1) reply)))
+
+      (return (require s (same (window data 0 (len reply)) reply) reply))))
+
+  (fn close-peer (params (s (ref Launch)) (peer Peer) (status u64)) unit
+    (uses linux (write s))
+    (bounds (stack 8192) (steps 36028797018963968))
+
+    (body
+      (call need (== (close peer.writer) 0) "close parent writer")
+      (var data (array u8 1))
+      (call require s (== (read peer.reader data) 0) "unexpected response")
+      (call need (== (close peer.reader) 0) "close parent reader")
+      (let code (wait-status peer.pid))
+      (set! s.output "")
+      (set! s.errors (capture peer.err s.memory))
+      (return (require s (== code (<< status 8)) "unexpected peer status"))))
 
   (fn pipeline
     (params

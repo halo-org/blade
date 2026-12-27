@@ -1,9 +1,7 @@
 (module Main
   (export main compile backend)
   (import Normalize Arena Lex Parse Check Mir Vcgen Solver Kernel Opt X64 Elf64 TVal
-    Direct ARM64 Wasm32 Diag Inspect Fmt Mutate)
-
-  (axiom linux-io (bounded-read-write-prefix) (negative-error-status))
+    Direct ARM64 Wasm32 Diag Inspect Fmt Mutate Session)
 
   (fn backend
     (params
@@ -143,7 +141,7 @@
       (return (backend (window fs 0 used) entry release o cert))))
 
   (fn probe-image (params (path (slice u8))) u64
-    (uses linux (trust linux-io) (read path))
+    (uses linux (trust Session.linux-io) (read path))
     (bounds (stack 4208) (steps 262144))
 
     (body
@@ -166,48 +164,8 @@
       (when (< dir 0) (body (return (neg-errno dir))))
       (return (neg-errno (close dir)))))
 
-  (fn io-error (params (path (slice u8)) (message (slice u8)) (err u64)) u64
-    (uses linux (read path message))
-    (bounds (stack 216) (steps 16384))
-
-    (body
-      (call explain-io 2 message path err)
-      (return 2)))
-
-  (fn write-all (params (fd i64) (data (slice u8))) u64
-    (uses linux (trust linux-io) (read data))
-    (bounds (stack 88) (steps 268435456))
-
-    (body
-      (var done u64 0)
-      (while (< done (len data))
-        (decreases (- (len data) done))
-        (body
-          (let n (write fd (window data done (- (len data) done))))
-          (when (< n 0) (body (return (neg-errno n))))
-          (when (== n 0) (body (return 28)))
-          (set! done (+ done (u64 n)))))
-
-      (return 0)))
-
-  (fn save (params (path (slice u8)) (o (ref Buffer)) (mode u64) (what (slice u8))) u64
-    (uses linux (trust linux-io) (read path o what))
-    (bounds (stack 296) (steps 536870912))
-    (spec
-      (requires (<= o.used 4194304) (buffer-bounded o))
-      (ensures (implies (== result 0) (wrote-file path o))))
-
-    (body
-      (let fd (openat 4294967196 path 133697 mode))
-      (when (< fd 0) (body (return (io-error path what (neg-errno fd)))))
-      (let error (write-all fd (window o.data 0 o.used)))
-      (let rc (close fd))
-      (when (!= error 0) (body (return (io-error path what error))))
-      (when (!= rc 0) (body (return (io-error path what (neg-errno rc)))))
-      (return 0)))
-
   (fn read-input (params (path (slice u8)) (buf (ref Buffer)) (image bool)) u64
-    (uses linux (read path) (write buf) (trust linux-io))
+    (uses linux (read path) (write buf) (trust Session.linux-io))
     (bounds (stack 384) (steps 1073741824))
     (spec
       (requires (<= (len buf.data) 4194305))
@@ -249,7 +207,7 @@
       (return 9)))
 
   (fn verify-file (params (path (slice u8))) u64
-    (uses linux (read path) (trust linux-io Arena.mmap))
+    (uses linux (read path) (trust Session.linux-io Arena.mmap))
     (bounds (stack 2304) (heap 6623232) (steps 2305843009213693952))
 
     (body
@@ -300,7 +258,7 @@
             (help-text
               "Usage: blade build [FLAGS] INPUTS -o ELF\n  Check x86-64 code and stack use before writing. Keep inputs and output apart.\n  Exit 0 on success. Diagnostics go to stderr. No cache unless --cache=DIR is set.\n\n")
             (help-text
-              "  blade verify ELF    Repeat machine checks without source\n  blade cost INPUTS   Print one S-expression per function. Check as for\n                      build --nonfunc without writing an executable.\n  blade check INPUTS  Check syntax and purity\n  blade core FILE...  Check Core syntax\n  blade fmt FILE      Print canonical source to stdout\n  blade --help | -h   Show this help\n\n")
+              "  blade session FILE... -o ELF   Rebuild checked native code on (build)\n    lines from stdin. Send (quit) or EOF to stop. Start a new session\n    after a (restart) reply. Errors stop the session.\n  blade verify ELF    Repeat machine checks without source\n  blade cost INPUTS   Print one S-expression per function. Check as for\n                      build --nonfunc without writing an executable.\n  blade check INPUTS  Check syntax and purity\n  blade core FILE...  Check Core syntax\n  blade fmt FILE      Print canonical source to stdout\n  blade --help | -h   Show this help\n\n")
             (help-text
               "  blade inspect FILE...\n    Print one S-expression per module with exports, imports, function and\n    effect signatures, uses and explicit bounds. Parse only, no proof.\n    Limits: 64 files, 1 MiB per file, 4 MiB of output.\n")
             (help-text
@@ -370,7 +328,7 @@
       (return n)))
 
   (fn mutate-sources (params) u64
-    (uses linux (trust Arena.mmap linux-io))
+    (uses linux (trust Arena.mmap Session.linux-io))
     (bounds (stack 22328) (heap 33558528) (steps 1152921504606846976))
 
     (body
@@ -476,7 +434,7 @@
       (return 0)))
 
   (fn inspect-sources (params) u64
-    (uses linux (trust Arena.mmap linux-io))
+    (uses linux (trust Arena.mmap Session.linux-io))
     (bounds (stack 59632) (heap 13635584) (steps 144115188075855872))
 
     (body
@@ -546,8 +504,8 @@
           (equal-bytes (window argument 0 (len prefix)) prefix)))))
 
   (fn main (params) u64
-    (uses linux (trust Arena.mmap linux-io))
-    (bounds (stack 308800) (heap 65024000) (steps 17778241197894305697))
+    (uses linux (trust Arena.mmap Session.linux-io))
+    (bounds (stack 308856) (heap 113504256) (steps 17778242297405932963))
     (spec
       (requires (linux-argv))
       (ensures
@@ -556,6 +514,7 @@
           (== result 0)
           (or
             (or
+              (completed-session)
               (and (== (argc) 2) (displayed-help))
               (and (== (argc) 3) (audited-native-image)))
             (or
@@ -603,6 +562,7 @@
                 (not separate-output)
                 (or
                   (equal-bytes command "build")
+                  (and (== command-index 1) (equal-bytes command "session"))
                   (equal-bytes command "trace")
                   (equal-bytes command "--internal-dev")
                   (equal-bytes command "--internal-release"))))
@@ -646,7 +606,9 @@
               (var view Portable)
               (let code
                 (build-core limit command-index command inspect (ref image) (ref view)))
-              (when (or inspect (!= code 0)) (body (return code)))
+              (when (or inspect (!= code 0) (equal-bytes command "session"))
+                (body
+                  (return code)))
               (return (save output (ref image) 493 "could not write output file"))))))
       (when (< (argc) 2) (body (return (usage-error "no command specified" 0))))
       (let command (argv 1))

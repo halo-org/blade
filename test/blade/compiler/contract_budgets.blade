@@ -295,7 +295,13 @@
       (let d (get ds "main"))
       (let f d.file)
       (let first (+ d.code 1))
-      (let core (plus (heap-bytes (get ds "build-core")) (mapped f first)))
+      (let build (get ds "build-core"))
+      (let workspace (heap-bytes (get ds "fresh-workspace")))
+      (let repeats (field (get ds "serve") heap-limit))
+      (call need (== repeats (times 2 workspace)) "session workspace budget")
+      (let core-heap (plus (mapped build.file build.code) (plus workspace repeats)))
+      (call need (== core-heap build.heap-limit) "build-core mmap budget")
+      (let core (plus core-heap (mapped f first)))
       (var single u64 0)
       (var wasm u64 0)
       (var i u64 first)
@@ -371,6 +377,51 @@
         (plus
           (plus setup verify)
           (plus (plus per seed) (times (* 31 1024) decision))))))
+
+  (fn session-limit (params (f Source) (name (slice u8))) u64
+    (uses linux (read f name))
+    (bounds (stack 4096) (steps 2199023255552))
+
+    (body
+      (var i u64 (end f (end f (exports f))))
+      (while (< i (len f.tree))
+        (decreases (- (len f.tree) i))
+        (body
+          (when (and (== (kind f i) Tok.Const) (same (word f (+ i 1)) name))
+            (body
+              (return (number f (+ i 3)))))
+          (set! i (end f i))))
+
+      (call need false name)
+      (return 0)))
+
+  (fn session-cost (params (ds (slice Decl)) (fallback u64)) u64
+    (uses linux (read ds))
+    (bounds (stack 16384) (steps 1125899906842624))
+
+    (body
+      (let server (get ds "serve"))
+      (let request (session-limit server.file "RequestSteps"))
+      (let dirty (session-limit server.file "RevisionSteps"))
+      (let credits (session-limit server.file "SessionSteps"))
+      (let refresh (plus (budget ds "refresh-inputs") (budget ds "fresh-workspace")))
+      (let publish (plus (budget ds "save") (budget ds "write-all")))
+      (let fixed (plus (budget ds "audit-native") (plus refresh publish)))
+      (call need (<= fixed request) "session request charge")
+      (let files (times 64 (budget ds "revision-file")))
+      (let resolve-cost (plus (budget ds "instantiate") (budget ds "prepare-modules")))
+      (let select-cost
+        (plus (budget ds "select-profile") (budget ds "index-visibility")))
+      (let emit
+        (plus (budget ds "assemble") (plus fallback (budget ds "infer-stacks"))))
+      (let revision (plus (plus files resolve-cost) (plus select-cost emit)))
+      (let rebuild (budget ds "rebuild"))
+      (call need
+        (and (<= revision rebuild) (<= rebuild dirty)) "session revision charge")
+      (let local-cost (times 32 (plus (local ds "serve") (budget ds "read-command"))))
+      (let total (plus credits (plus local-cost (budget ds "restart-session"))))
+      (call need (<= total server.step-limit) "session step budget")
+      (return server.step-limit)))
 
   (fn resources (params (ds (slice Decl))) unit
     (uses linux (read ds))
@@ -461,12 +512,17 @@
         (plus
           (budget ds "ingest")
           (plus (budget ds "plan-rows") (times 3 (budget ds "sha256")))))
-      (let core
+      (let batch
         (plus
           (plus
             (max2 manifest catalog)
             (plus (budget ds "make-predictor") (plus (budget ds "first-input") build)))
           (max2 (times 8 row) (max2 profile (plus publish select-cost)))))
+      (let session
+        (plus
+          (plus (budget ds "make-predictor") (budget ds "first-input"))
+          (plus build (session-cost ds fallback))))
+      (let core (plus (budget ds "fresh-workspace") (max2 batch session)))
       (let wasm (plus (plus (budget ds "wasm-build") save) io))
       (let query (max2 (budget ds "inspect-sources") (budget ds "mutate-sources")))
       (let worst (max2 query (max2 native (max2 wasm (plus core save)))))
