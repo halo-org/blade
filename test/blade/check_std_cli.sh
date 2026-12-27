@@ -109,6 +109,26 @@ for compiler in blade1 blade_rel; do
     checks=$((checks+1))
     expect 1 build --std m -o src/std/catalog
     expect 1 build --std m -o 'src/std/entry/moved file'
+    # A relocated catalog owns all relative paths. Never fall back to cwd.
+    cp -R src/std 'std files'
+    override="$PWD/std files"
+    expect 1 check --std-dir
+    expect 1 check --std-dir '' m
+    expect 1 check --std-dir --std m
+    expect 1 check --std-dir a --std-dir b m
+    expect 1 check --std-dir a --manifest m --all-rows
+    expect 1 build --std-dir "$override/" app -o "$override/catalog"
+    expect 1 build --std-dir "$override" app -o "$override/entry/moved file"
+    expect 3 check --std-dir missing m
+    grep -Fq 'missing/catalog' log
+    echo 'invalid' >src/std/catalog
+    expect 0 check --std-dir 'std files' m
+    expect 0 audit --std-dir "$override" --std m
+    "$cc" build --std-dir "$override/" app -o relocated
+    cmp explicit relocated
+    checks=$((checks+1))
+    expect 0 check --std-dir "$root/src/std" --std=Replay "$root/examples/fizzbuzz.blade"
+    expect 0 check --std=LinuxHost --std-dir "$root/src/std" "$root/examples/wc.blade"
     for bad in '(meta source Io "a") (meta source Io "b")' \
                '(meta source Io "a") (meta source B "a")' \
                '(meta source Io "/absolute")' '(meta source Io "a" true)'; do
