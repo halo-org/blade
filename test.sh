@@ -7,7 +7,7 @@ case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
     1:--cli) groups='cli_checks' ;;
     1:--proof-cache-bench) groups='proof_benchmark' ;;
-    1:--full) groups='core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library system
+    1:--full) groups='core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
                      audits caches replay schedules compiler mutations parity targets checksums' ;;
     *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench]" >&2; exit 1 ;;
 esac
@@ -205,6 +205,9 @@ library() {
     native config 'bounded configuration' 'config_runs config_audits config_raw_bytes config_controls'
     native compress 'LZ77 blocks' 'compress_runs compress_audits compress_controls'
     check sort_u64 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls'
+}
+
+collections() {
     native collections 'bounded collections' 'collection_runs collection_audits collection_controls'
     check timer 'virtual clock and timers' 'timer_images timer_audits timer_controls'
     check opaque 'opaque state' 'opaque_controls opaque_images'
