@@ -1,0 +1,185 @@
+(module TypeCases
+  (export generic-types)
+  (import Process Language GenericCases LibraryCases NativeTest)
+
+  (fn layouts
+    (params (s (ref Launch)) (c (ref Totals)) (files (slice u8)) (client (slice u8)))
+    unit
+    (uses linux (write s c) (read files client))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let audit (check-sources s files))
+      (call need (exact-line audit "trust Concrete") "trust Concrete")
+      (call execute s (args "build/blade_rel audit --status" files) 0)
+      (var labels Cursor (Cursor (fixture c "audit")))
+      (while (> (len labels.data) 0)
+        (decreases (len labels.data))
+        (body
+          (let row (split (ref labels) 10))
+          (let label (rest row 1))
+          (if (== (at row 0) 61)
+            (body
+              (call require s (exact-line s.output label) label))
+            (body
+              (call need (== (at row 0) 126) row)
+              (call require s (has s.output label) label)))))
+
+      (let hand (fixture c "hand"))
+      (let methods (fixture c "methods"))
+      (let bytes (bind methods "Byte" "u8" ""))
+      (let words (bind methods "Word" "u64" ""))
+      (let start (find client "  (fn inspect "))
+      (call need (< start (len client)) "inspect")
+      (call write-case s "@/hand"
+        (join (join hand bytes) (join words (rest client start))))
+      (call paired-build s c (compile-selector "dev") files "@/hand")
+      (call paired-build s c (compile-selector "build") files "@/hand")
+      (return (paired-build s c (compile-selector "release") files "@/hand"))))
+
+  (fn retag
+    (params (s (ref Launch)) (c (ref Totals)) (client (slice u8)) (types (slice u8)))
+    unit
+    (uses linux (write s c) (read client types))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call write-case s "@/use" client)
+      (call write-case s "@/types" types)
+      (let cmd "build/blade_rel build --nonfunc --cache @/use @/types")
+      (call build-image s cmd "@/initial")
+      (call check-cache s "miss" "@/use")
+      (call build-image s cmd "@/initial")
+      (call check-cache s "hit" "@/use")
+      (call write-case s "@/types" (change-one types "(Some 1 T)" "(Some 2 T)"))
+      (call build-image s cmd "@/retagged")
+      (call check-cache s "miss" "@/use")
+      (call require s
+        (not (same (file-data s "@/initial") (file-data s "@/retagged")))
+        "retagging must alter the image")
+      (call execute s "@/retagged" 0)
+      (set! c.controls (+ c.controls 1))
+      (return unit)))
+
+  (fn cache-layout
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (provider (slice u8))
+      (client (slice u8))
+      (size (slice u8))
+      (previous bool)) unit
+    (uses linux (write s c) (read provider client size))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call cached s "build/blade_rel build --cache --nonfunc @/client @/provider"
+        provider client previous)
+      (when (and previous (same client "miss"))
+        (body
+          (set! c.controls (+ c.controls 1))))
+      (call execute s "build/blade_rel audit --status @/client @/provider" 0)
+      (let layout (bind (fixture c "layout") size "8" ""))
+      (return (require s (has s.output (window layout 0 (- (len layout) 1))) layout))))
+
+  (fn cache-identities (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let provider (fixture c "provider"))
+      (let client (fixture c "client"))
+      (let read-id "(prefix-id prefix)")
+      (call write-case s "@/provider" (bind provider "8" "64" "u8"))
+      (call write-case s "@/client" (bind client "1" "8" read-id))
+      (call cache-layout s c "miss" "miss" "16" false)
+      (call cache-layout s c "hit" "hit" "16" true)
+      (call write-case s "@/provider" (bind provider "4" "32" "u8"))
+      (call write-case s "@/client" (bind client "8" "64" read-id))
+      (call cache-layout s c "miss" "miss" "24" true)
+      (call write-case s "@/provider" (bind provider "8" "64" "u8"))
+      (call cache-layout s c "miss" "miss" "24" true)
+      (call write-case s "@/provider" (bind provider "8" "64" "u64"))
+      (call cache-layout s c "miss" "miss" "24" true)
+      (call write-case s "@/client" (bind client "2" "16" read-id))
+      (call cache-layout s c "hit" "miss" "24" true)
+      (call cache-layout s c "hit" "hit" "24" true)
+      (call corrupt-proof s)
+      (call denied s c 8 "build/blade_rel build --cache --nonfunc @/client @/provider"
+        "")
+      (call write-case s "@/client" (bind client "8" "64" "prefix.id"))
+      (call denied s c 23 "build/blade_rel build --nonfunc @/client @/provider"
+        "private record representation")
+      (call write-case s "@/client" (bind client "8" "64" "(prefix-id inner)"))
+      (return
+        (denied s c 21 "build/blade_rel build --nonfunc @/client @/provider" ""))))
+
+  (fn permissions (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (var tests Cursor (Cursor (fixture c "ops")))
+      (while (> (len tests.data) 0)
+        (decreases (len tests.data))
+        (body
+          (let operation (split (ref tests) 10))
+          (let inv-text
+            (select (same operation "(let v (T 0))") "(inv (> self.n 0))" ""))
+          (call write-case s "@/instance" (bind (fixture c "instance") inv-text "" ""))
+          (call write-case s "@/bad" (bind (fixture c "definition") operation "" ""))
+          (call denied s c 23 "build/blade_rel build --nonfunc @/instance @/bad"
+            "private record representation")))
+
+      (var tests-strict Cursor (Cursor (fixture c "invariants")))
+      (while (> (len tests-strict.data) 0)
+        (decreases (len tests-strict.data))
+        (body
+          (call write-case s "@/bad"
+            (bind "(module Bad (export main) (import) $1)\n"
+              (split (ref tests-strict) 10) "" ""))
+          (call denied s c 6 "build/blade_rel build --invariants @/bad"
+            "struct invariant")
+          (call denied s c 6 "build/blade_rel build --nonfunc @/bad"
+            "struct invariant")))
+
+      (return unit)))
+
+  (fn generic-types (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let run "test/blade/generic_types_run.blade")
+      (let lib "test/blade/generic_types.blade")
+      (let files (args run lib))
+      (call layouts s c files (load run))
+      (call retag s c (load run) (load lib))
+      (call cache-identities s c)
+      (call permissions s c)
+      (call denied-check s c (args "build/blade_rel audit --strict" files) 6)
+      (call invalid-generics s c "Bad")
+      (let ct-text (fixture c "ct"))
+      (var tiers Cursor (Cursor "dev release"))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (call test-ct s c tier (bind ct-text "(return b.value)" "" "") false)
+          (call test-ct s c tier
+            (bind ct-text "(when (== b.value 0) (body (return 1))) (return 0)" "" "")
+            true)))
+
+      (var unused Cursor (Cursor (fixture c "unused")))
+      (while (> (len unused.data) 0)
+        (decreases (len unused.data))
+        (body
+          (let code
+            (bind "(module Bad (export main) (import) $1 $2)\n"
+              (split (ref unused) 10)
+              (fixture c "entry") ""))
+          (call write-case s "@/bad" code)
+          (call denied s c 1 "build/lisp0 boot/boot.lisp @/bad"
+            "generic declarations require Direct")))
+
+      (return unit))))

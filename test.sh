@@ -82,9 +82,9 @@ common() {
     run 'native dev/release' 'checks controls' ./test_native.sh build
     run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
     run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
-    check generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
-    check generic_types 'generic data types' 'datatype_comparisons datatype_controls'
-    check ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
+    native generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
+    native generic_types 'generic data types' 'datatype_comparisons datatype_controls'
+    native ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
     run 'conditional compilation' 'manifest_checks manifest_controls' ./test/conditional/check.sh build
     run 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls' ./test/sans_io/check.sh build
     run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
@@ -105,7 +105,10 @@ core() {
 platform() {
     check std_cli 'std module discovery' std_cli_checks
     native cli_errors 'CLI exit contracts' cli_exit_controls
-    check effects 'effect specialization' 'effects_checks effects_controls'
+    native effects 'effect specialization' 'effects_checks effects_controls'
+    if command -v node >/dev/null 2>&1; then
+        node test/effects/validate.js "$tmp/effects"
+    fi
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
 }
@@ -261,9 +264,9 @@ compiler() {
 parity() {
     check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
     run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build --runner "$tmp/runner"
-    check rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
+    native rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
     native boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
-    check decisions 'cond and match' 'decision_checks decision_controls'
+    native decisions 'cond and match' 'decision_checks decision_controls'
     native kernel_self 'kernel self-check' \
         'replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected'
     check kernel_fuzz 'kernel property tests' 'fuzz_proofs fuzz_words fuzz_false_goals'
@@ -343,7 +346,7 @@ if [ "${1:-}" = --full ]; then
         seed_elf_audit grammar_table frontend_controls boot_erasure middle kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
-    for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases; do
+    for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases test/runner/language.cases; do
         while IFS='|' read -r suite fields; do
             case $suite in ''|'#'*) continue ;; esac
             if [ ! -f "$tmp/$suite.ran" ]; then

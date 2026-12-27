@@ -1,0 +1,455 @@
+(module GenericCases
+  (export generic-functions paired-build cached corrupt-proof invalid-generics test-ct
+    denied-check)
+  (import Language Process NativeTest LibraryCases Io)
+
+  (fn paired-build
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (compiler (slice u8))
+      (provider (slice u8))
+      (concrete (slice u8))) unit
+    (uses linux (write s c) (read compiler provider concrete))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let cmd (args compiler "--nonfunc"))
+      (call build-image s (args cmd provider) "@/test")
+      (call build-image s (args cmd concrete) "@/base")
+      (call equal-files s "@/base" "@/test")
+      (call verify-both s "@/test" 0)
+      (call execute s "@/test" 0)
+      (set! c.checks (+ c.checks 1))
+      (return unit)))
+
+  (fn cached
+    (params
+      (s (ref Launch))
+      (command (slice u8))
+      (provider (slice u8))
+      (client (slice u8))
+      (previous bool)) unit
+    (uses linux (write s) (read command provider client))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call build-image s command "@/app")
+      (call check-cache s provider "@/provider")
+      (call check-cache s client "@/client")
+      (let iface (file-data s "@/client.biface"))
+      (let proof (file-data s "@/client.bproof"))
+      (when (and previous (same client "miss"))
+        (body
+          (call require s
+            (not (same iface (file-data s "@/last"))) "stale instance identity")
+          (call require s
+            (not (same proof (file-data s "@/prior"))) "stale instance proof")))
+      (call write-case s "@/last" iface)
+      (call write-case s "@/prior" proof)
+      (return (execute s "@/app" 0))))
+
+  (fn corrupt-proof (params (s (ref Launch))) unit
+    (uses linux (read s))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let bytes (file-data s "@/client.bproof"))
+      (call need (and (> (len bytes) 0) (!= (at bytes 0) 88)) "proof bytes")
+      (return (write-case s "@/client.bproof" (join "X" (rest bytes 1))))))
+
+  (fn denied-check
+    (params (s (ref Launch)) (c (ref Totals)) (command (slice u8)) (status u64)) unit
+    (uses linux (write s c) (read command))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call execute s command status)
+      (call no-output s (path s "@/rejected"))
+      (set! c.controls (+ c.controls 1))
+      (return unit)))
+
+  (fn invalid-generics (params (s (ref Launch)) (c (ref Totals)) (name (slice u8))) unit
+    (uses linux (write s c) (read name))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let default-main (fixture c "entry"))
+      (var cases Cursor (Cursor (fixture c "invalid")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (split (ref cases) 10)))
+          (let code (decimal (split (ref row) 124)))
+          (let why (split (ref row) 124))
+          (let main-code (split (ref row) 124))
+          (let entry (select (== (len main-code) 0) default-main main-code))
+          (call write-case s "@/bad"
+            (bind "(module $1 (export main) (import) $2 $3)\n" name row.data entry))
+          (call denied s c code "build/blade_rel build --nonfunc @/bad" why)))
+
+      (return unit)))
+
+  (fn test-ct
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (tier (slice u8))
+      (code (slice u8))
+      (secret-branch bool)) unit
+    (uses linux (write s c) (read tier code))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call write-case s "@/bad" code)
+      (call build-image s
+        (args (join "build/blade_rel --mode=" tier) "--nonfunc @/bad") "@/ct")
+      (if secret-branch
+        (body
+          (call denied-check s c "build/blade_rel verify @/ct" 8))
+        (body
+          (call execute s "build/blade_rel verify @/ct" 0)))
+      (return unit)))
+
+  (fn concrete-function (params (text (slice u8)) (name (slice u8)) (suffix (slice u8)))
+    (slice u8)
+    (uses linux (read text name suffix))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let marker (join "  (fn " (join name " ")))
+      (let offset (find text marker))
+      (call need (< offset (len text)) name)
+      (let tail (rest text offset))
+      (let next (find tail "\n  (fn "))
+      (let instances (find tail "\n  (instance "))
+      (let end (select (< next instances) next instances))
+      (let code (window tail 0 (+ end 1)))
+      (let plain
+        (substitute
+          (substitute code "(generic T)" "")
+          "(generic T (needs lt (params (x T) (y T)) bool))" ""))
+      (let ty (select (same suffix "Item") suffix (join "u" suffix)))
+      (let typed (substitute plain " T" (join " " ty)))
+      (let compare
+        (substitute
+          (substitute typed "(lt " (join "(lt" (join suffix " "))) " lt"
+          (join " lt" suffix)))
+      (let exchanges
+        (substitute compare "call swap " (join "call swap" (join suffix " "))))
+      (let specialized
+        (substitute exchanges " sort_prefix" (join " sort_prefix" suffix)))
+      (when (same name "sort_prefix") (body (return specialized)))
+      (let symbol (select (same name "binary_search") "search" name))
+      (return
+        (change-one specialized marker
+          (join "  (fn " (join symbol (join suffix " ")))))))
+
+  (fn expand-groups (params (text (slice u8))) (slice u8)
+    (uses linux (read text))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let header (find text "  (fn push "))
+      (call need (< header (len text)) "generic header")
+      (let dst (mmap 1048576))
+      (var n u64 (append dst 0 (window text 0 header)))
+      (var groups Cursor (Cursor "push pop sort binary_search|sort_prefix|swap"))
+      (while (> (len groups.data) 0)
+        (decreases (len groups.data))
+        (body
+          (let group (split (ref groups) 124))
+          (var suffixes Cursor (Cursor "32 64 Item"))
+          (while (> (len suffixes.data) 0)
+            (decreases (len suffixes.data))
+            (body
+              (let suffix (next-item (ref suffixes)))
+              (var names Cursor (Cursor group))
+              (while (> (len names.data) 0)
+                (decreases (len names.data))
+                (body
+                  (let name (next-item (ref names)))
+                  (set! n (append dst n (concrete-function text name suffix)))))))))
+
+      (return (window dst 0 (append dst n ")\n")))))
+
+  (fn collections (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let lib "test/blade/generics_fn.blade")
+      (let run "test/blade/generics_run.blade")
+      (let text (load lib))
+      (call execute s (args "build/blade_rel fmt" lib) 0)
+      (call require s (same text s.output) lib)
+      (call execute s (args "build/blade_rel fmt" run) 0)
+      (call require s (same (load run) s.output) run)
+      (call write-case s "@/baseline" (expand-groups text))
+      (call execute s "build/blade_rel fmt @/baseline" 0)
+      (call write-case s "@/concrete" s.output)
+      (let generic (count-lines text))
+      (let concrete (count-lines s.output))
+      (call require s (< (* generic 2) concrete) "generic size reduction")
+      (call metric "generic_lines=" generic)
+      (call metric " concrete_lines=" concrete)
+      (call write 1 "\n")
+      (let files (args run lib))
+      (call build-image s (args "build/blade_rel build --nonfunc" files) "@/gated")
+      (call execute s "@/gated" 0)
+      (call paired-build s c (compile-selector "dev") files (args run "@/concrete"))
+      (call paired-build s c (compile-selector "release") files (args run "@/concrete"))
+      (call execute s (args "build/blade_rel audit --status" (args lib run)) 0)
+      (call require s
+        (has s.output "template GenericCollections.sort (not verified)")
+        "template status")
+      (call require s
+        (has s.output "export fn GenericCollections.sortItem") "instance export")
+      (call require s
+        (has s.output "requires [unproved] (strict_weak_order ltItem)")
+        "instance ordering")
+      (call execute s
+        (args "build/lisp0 boot/boot.lisp" (args lib (args run "-o @/rejected"))) 1)
+      (call no-output s (path s "@/rejected"))
+      (return
+        (require s
+          (has s.errors "generic declarations require Direct")
+          "boot must reject generic functions"))))
+
+  (fn cache-sequence (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let provider (fixture c "provider"))
+      (let client (fixture c "client"))
+      (let command "build/blade_rel build --nonfunc --cache @/client @/provider")
+      (call write-case s "@/provider" (bind provider "y" "first" ""))
+      (call write-case s "@/client" (bind client "key" "before" ""))
+      (call cached s command "miss" "miss" false)
+      (call cached s command "hit" "hit" true)
+      (call build-image s "build/blade_rel --cache --nonfunc build @/client @/provider"
+        "@/prefixed")
+      (call check-cache s "hit" "@/client")
+      (call equal-files s "@/app" "@/prefixed")
+      (call execute s "build/blade_rel audit @/client @/provider" 0)
+      (call require s
+        (exact-line s.output "trust Client Provider.Order") "trust closure")
+      (call require s
+        (has s.output "(instance pick choose Item before)") "instance binding")
+      (call execute s "build/blade_rel audit --status @/client @/provider" 0)
+      (call require s
+        (has s.output "ensures [unproved] (minimum before result a b)")
+        "instance contract")
+      (call write-case s "@/provider" (bind provider "x" "first" ""))
+      (call cached s command "miss" "miss" true)
+      (call write-case s "@/provider" (bind provider "x" "(not (not first))" ""))
+      (call cached s command "miss" "miss" true)
+      (call write-case s "@/client" (bind client "x.value" "before" ""))
+      (call cached s command "hit" "miss" true)
+      (call write-case s "@/client" (bind client "x.value" "alternative" ""))
+      (call cached s command "hit" "miss" true)
+      (call cached s command "hit" "hit" true)
+      (call write-case s "@/multi" (fixture c "multi"))
+      (call build-image s "build/blade_rel build --nonfunc @/multi" "@/app")
+      (call execute s "@/app" 0)
+      (call corrupt-proof s)
+      (call denied s c 8 "build/blade_rel build --cache @/client @/provider" "")
+      (call denied-check s c "build/blade_rel audit --strict @/client @/provider" 6)
+      (return
+        (denied s c 3 "build/blade_rel build @/client @/provider @/provider" ""))))
+
+  (fn contract
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (name (slice u8))
+      (spec-text (slice u8))
+      (reason (slice u8))) unit
+    (uses linux (write s c) (read name spec-text reason))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call write-case s "@/bad" (bind (fixture c "copies") name spec-text ""))
+      (var views Cursor (Cursor "--status --strict"))
+      (while (> (len views.data) 0)
+        (decreases (len views.data))
+        (body
+          (let view (next-item (ref views)))
+          (var inputs Cursor (Cursor "@/bad|--std @/bad|--manifest @/plan --row local"))
+          (while (> (len inputs.data) 0)
+            (decreases (len inputs.data))
+            (body
+              (let cmd
+                (args "build/blade_rel audit" (args view (split (ref inputs) 124))))
+              (if (> (len reason) 0)
+                (body
+                  (call denied-check s c cmd 4)
+                  (call require s
+                    (and (== (len s.output) 0) (has s.errors reason)) reason))
+                (body
+                  (call execute s cmd 0)
+                  (call require s
+                    (has s.output "ensures [proved] (== result x)") name)))))))
+
+      (return unit)))
+
+  (fn contracts (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call write-case s "@/plan" (fixture c "plan"))
+      (var names Cursor (Cursor "copy pick"))
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (let name (next-item (ref names)))
+          (call contract s c name ""
+            (bind "exported function '$1' is missing" name "" ""))
+          (call contract s c name "(spec (ensures true))"
+            (bind "trivial or tautological postcondition in '$1'" name "" ""))
+          (call contract s c name "(spec (ensures (== result x)))" "")))
+
+      (return unit)))
+
+  (fn inlined (params (text (slice u8))) (slice u8)
+    (uses linux (read text))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let dst (mmap 1048576))
+      (var n u64 0)
+      (var rows Cursor (Cursor text))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var line (slice u8) (split (ref rows) 10))
+          (when (!= (find line "  (instance ") 0)
+            (body
+              (when (== (find line "  (fn count-if ") 0)
+                (body
+                  (set! line "  (fn count-above")))
+              (when (== (find line "  (fn any ") 0)
+                (body
+                  (set! line "  (fn any-above")))
+              (when (== (find line "  (fn fold ") 0)
+                (body
+                  (set! line "  (fn fold-bits")))
+              (set! n (append dst (append dst n line) "\n"))))))
+
+      (let typed
+        (substitute
+          (substitute (substitute (window dst 0 n) " T" " u32") " A" " u32") " C"
+          " u32"))
+      (return
+        (substitute
+          (substitute (substitute typed "(test " "(> ") "(above (at " "(> (at ")
+          "(step " "(^ "))))
+
+  (fn iterator-bounds
+    (params (s (ref Launch)) (c (ref Totals)) (file (slice u8)) (name (slice u8))) unit
+    (uses linux (write s c) (read file name))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call cut s file name "stack")
+      (call denied s c 8 "build/blade_rel build --nonfunc @/short.blade"
+        "declared stack bound exceeded")
+      (call cut s file name "steps")
+      (return
+        (denied s c 53 "build/blade_rel build --nonfunc @/short.blade"
+          "steps budget:"))))
+
+  (fn compare-inline (params (s (ref Launch)) (c (ref Totals)) (file (slice u8))) unit
+    (uses linux (write s c) (read file))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call paired-build s c "build/blade_rel build" file "@/inline")
+      (return (paired-build s c "build/blade_rel --mode=dev" file "@/inline"))))
+
+  (fn iterators (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let file "test/blade/generic_iterators.blade")
+      (call execute s (args "build/blade_rel fmt" file) 0)
+      (call require s (same s.output (load file)) file)
+      (call write-case s "@/inline" (inlined (load file)))
+      (call compare-inline s c file)
+      (call iterator-bounds s c file "count-if")
+      (call iterator-bounds s c file "any")
+      (call iterator-bounds s c file "fold")
+      (let template (fixture c "map"))
+      (let generic
+        (bind template "map (generic T (needs op (params (x T) (y T)) T))" "T" "op"))
+      (var widths Cursor (Cursor "u8 u16 u32 u64"))
+      (while (> (len widths.data) 0)
+        (decreases (len widths.data))
+        (body
+          (let ty (next-item (ref widths)))
+          (let head (bind (fixture c "operations") ty "" ""))
+          (let instances (bind (fixture c "instances") ty "" ""))
+          (let tail (bind (fixture c "map-main") ty "" ""))
+          (call write-case s "@/maps" (join (join head generic) (join instances tail)))
+          (let increase (bind template "increase" ty "+"))
+          (let decrease (bind template "decrease" ty "-"))
+          (let scale (bind template "scale" ty "*"))
+          (call write-case s "@/inline"
+            (join (join head increase) (join (join decrease scale) tail)))
+          (call compare-inline s c "@/maps")))
+
+      (return (iterator-bounds s c "@/maps" "map"))))
+
+  (fn clone-limit (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let dst (mmap 65536))
+      (var n u64 (append dst 0 (fixture c "exhaust")))
+      (for i 0 512
+        (body
+          (set! n (append dst n "(assert true)\n"))))
+
+      (set! n (append dst n "(return x)))\n"))
+      (var digits (array u8 20))
+      (for i 0 256
+        (body
+          (set! n (append dst n "(instance k"))
+          (set! n (append dst n (window digits 0 (u64-to-dec digits i))))
+          (set! n (append dst n " f u32)\n"))))
+
+      (call write-case s "@/bad" (window dst 0 (append dst n ")\n")))
+      (return
+        (denied s c 4 "build/blade_rel build @/bad"
+          "Invalid generic declaration or instance:"))))
+
+  (fn generic-functions (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call collections s c)
+      (call cache-sequence s c)
+      (call contracts s c)
+      (call iterators s c)
+      (call write-case s "@/fallback" (fixture c "fallback"))
+      (call build-image s "build/blade_rel build --nonfunc @/fallback" "@/app")
+      (call execute s "@/app" 0)
+      (call invalid-generics s c "Invalid")
+      (call clone-limit s c)
+      (let op (fixture c "ct-operation"))
+      (var tiers Cursor (Cursor "dev release"))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (call test-ct s c tier (fixture c "ct-instance") true)
+          (call test-ct s c tier (bind op "(return (< x y))" "" "") false)
+          (call test-ct s c tier
+            (bind op "(when (< x y) (body (return true))) (return false)" "" "") true)))
+
+      (return unit))))

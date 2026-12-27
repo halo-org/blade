@@ -1,0 +1,163 @@
+(module EnumCases
+  (export rich-enums)
+  (import Process Language NativeTest LibraryCases)
+
+  (fn quiet-run
+    (params (s (ref Launch)) (c (ref Totals)) (argv-text (slice u8)) (status u64)) unit
+    (uses linux (write s c) (read argv-text))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call silence s (args "@/image" argv-text) status)
+      (set! c.checks (+ c.checks 1))
+      (return unit)))
+
+  (fn protocol (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let inputs "test/blade/rich_enums.blade test/blade/rich_protocol.blade")
+      (call check-sources s inputs)
+      (var tiers Cursor (Cursor "boot dev release strict"))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (call compile-case s (args (compile-selector tier) inputs) "@/image")
+          (when (not (same tier "boot"))
+            (body
+              (call verify-both s "@/image" 0)
+              (set! c.audits (+ c.audits 2))))
+          (call quiet-run s c "" 0)
+          (call quiet-run s c "wrong-tag" 255)))
+
+      (return unit)))
+
+  (fn scalar-tags (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let tagged (fixture c "tagged"))
+      (call write-case s "@/tagged" (bind tagged "Op.Zero" "Op.Add" "Op.Max"))
+      (call write-case s "@/literals" (bind tagged "0" "3" "127"))
+      (call write-case s "@/narrow" (fixture c "narrow"))
+      (call write-case s "@/public" (fixture c "public"))
+      (call write-case s "@/private" (fixture c "private"))
+      (var tiers Cursor (Cursor "boot dev release build"))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (let cc (compile-selector tier))
+          (call compile-case s (args cc "@/literals @/public") "@/reference")
+          (call compile-case s (args cc "@/tagged @/public") "@/image")
+          (call equal-files s "@/image" "@/reference")
+          (call quiet-run s c "" 42)
+          (let boot (same tier "boot"))
+          (when (not boot) (body (call denied s c 28 (args cc "@/narrow @/public") "")))
+          (call denied s c (select boot 1 36) (args cc "@/tagged @/private") "")))
+
+      (let loop-text (fixture c "loop"))
+      (let cmd "build/blade_rel --mode=release @/loop @/public")
+      (call write-case s "@/loop" (bind loop-text "3" "" ""))
+      (call build-image s cmd "@/reference")
+      (call write-case s "@/loop" (bind loop-text "Op.Add" "" ""))
+      (call build-image s cmd "@/image")
+      (call equal-files s "@/image" "@/reference")
+      (return (quiet-run s c "" 42))))
+
+  (fn tag-proofs (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let use (fixture c "use"))
+      (var tests Cursor (Cursor (fixture c "proofs")))
+      (while (> (len tests.data) 0)
+        (decreases (len tests.data))
+        (body
+          (var row Cursor (Cursor (split (ref tests) 10)))
+          (let value (split (ref row) 124))
+          (let tag (split (ref row) 124))
+          (call write-case s "@/use" (bind use value tag (split (ref row) 124)))
+          (let cmd "build/blade_rel build @/use @/public")
+          (if (same row.data "pass")
+            (body
+              (call build-image s cmd "@/image")
+              (call quiet-run s c "" (decimal value))
+              (call execute s "build/blade_rel audit --strict @/use @/public" 0)
+              (call require s (has s.output "proved_clauses=3 unproved_clauses=0") tag))
+            (body
+              (call need (same row.data "fail") tag)
+              (call denied s c 6 cmd "Unproved VC: requires main:")))))
+
+      (return unit)))
+
+  (fn invalid-payloads (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let probe (fixture c "probe"))
+      (var tests Cursor (Cursor (fixture c "reject")))
+      (while (> (len tests.data) 0)
+        (decreases (len tests.data))
+        (body
+          (var row Cursor (Cursor (split (ref tests) 10)))
+          (let code (decimal (split (ref row) 124)))
+          (let diagnostic (split (ref row) 124))
+          (let types (split (ref row) 124))
+          (call write-case s "@/bad" (bind probe types row.data ""))
+          (call denied s c 1 "build/lisp0 boot/boot.lisp @/bad" diagnostic)
+          (call denied s c code "build/blade1 --mode=dev @/bad" "Core check failed:")
+          (call denied s c code "build/blade_rel --mode=release @/bad"
+            "Core check failed:")))
+
+      (var shapes Cursor (Cursor (fixture c "shapes")))
+      (while (> (len shapes.data) 0)
+        (decreases (len shapes.data))
+        (body
+          (let shape (split (ref shapes) 10))
+          (let decl
+            (bind
+              "(struct S (layout 4 4) (inv (> self.a 0)) (a u32 0)) (enum E u8 (X 0 $1))"
+              shape "" ""))
+          (call write-case s "@/bad"
+            (bind probe decl "(var v E) (let x (payload v X))" ""))
+          (let reason "Unproved VC: struct invariant")
+          (call denied s c 6 "build/blade_rel build --invariants @/bad" reason)
+          (call denied s c 6 "build/blade_rel build --nonfunc @/bad" reason)))
+
+      (return unit)))
+
+  (fn rich-enums (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (call protocol s c)
+      (call scalar-tags s c)
+      (call tag-proofs s c)
+      (call invalid-payloads s c)
+      (call write-case s "@/match_rich.blade" (fixture c "match"))
+      (var tiers Cursor (Cursor "boot dev build release"))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (call compile-case s
+            (args (compile-selector tier) "@/match_rich.blade") "@/image")
+          (call quiet-run s c "" 0)
+          (when (or (same tier "dev") (same tier "build"))
+            (body
+              (call verify-both s "@/image" 0)
+              (set! c.audits (+ c.audits 2))))))
+
+      (call write-case s "@/bad_narrow_match.blade" (fixture c "overflow"))
+      (let reason "Unproved VC: arithmetic")
+      (call denied s c 6 "build/blade_rel --mode=dev @/bad_narrow_match.blade" reason)
+      (return
+        (denied s c 6 "build/blade_rel --mode=release @/bad_narrow_match.blade"
+          reason)))))

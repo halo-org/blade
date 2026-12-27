@@ -131,7 +131,7 @@ To query a specific declaration, supply its module and all imports:
 build/blade_rel inspect --callers App.count --std examples/wc.blade
 ```
 
-The result, `(callers App.count App.app)`, lists direct callers only.
+The result, `(callers App.count App.count-input)`, lists direct callers only.
 Use `--describe` for the signature and contract, or `--effects` for the
 function's declared uses and those of reachable functions. A caller can
 handle a reachable effect locally. `--why-unproved` lists audit gaps,
@@ -164,15 +164,17 @@ standard shell utilities, `/proc` and about 800 MB of memory. Expect
 diagnostics from deliberate failures and a final `PASS`.
 
 After bootstrap, compile the native runner to rerun a single
-[library](test/runner/library.cases), [cryptography](test/runner/crypto.cases)
-[system](test/runner/system.cases) or [optimizer](test/runner/optimizer.cases)
-suite. Pass its name (the first column) and a new scratch directory. The
+[library](test/runner/library.cases), [cryptography](test/runner/crypto.cases),
+[system](test/runner/system.cases), [language](test/runner/language.cases)
+or [optimizer](test/runner/optimizer.cases) suite. Pass its name (the first
+column) and a new scratch directory. The
 [diagnostics](test/runner/diagnostics.cases) and [CLI exit checks](test/runner/cli.errors)
 use the same runner:
 
 ```sh
 build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade \
   src/std/system/fd_io.blade test/blade/support.blade test/runner/*.blade -o build/runner
+build/runner decisions build/decisions-run
 build/runner json build/json-run
 build/runner sha512 build/sha512-run
 build/runner diagnostics build/diagnostics-run
