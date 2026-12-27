@@ -15,7 +15,7 @@ if [ -z "$vector_runner" ]; then
 fi
 "$vector_runner" grammar_vectors "$d/vectors" >"$d/totals"
 read -r good bad <"$d/totals"
-[ "$bad" = 141 ] && [ "$good" = 47 ] || fail "syntax vector counts: $bad $good"
+[ "$bad" = 141 ] && [ "$good" = 52 ] || fail "syntax vector counts: $bad $good"
 checks=$((checks + good * 3))
 controls=$((controls + bad * 2))
 base=$(fn)
