@@ -440,9 +440,10 @@
       (nodes (slice Node))
       (symbols (slice u32))
       (root u64)
-      (mode u8)) u64
-    (uses (read rows nodes symbols) (write dst))
-    (bounds (stack 248) (steps 42949672960))
+      (mode u8)
+      (waiting (mut-slice u64))) u64
+    (uses (read rows nodes symbols) (write dst waiting))
+    (bounds (stack 256) (steps 42949672960))
 
     (body
       (let imports (field (at nodes (+ root 2)) end))
@@ -456,10 +457,11 @@
       (put dst (+ n 1) count)
       (var p u64 (+ n 2))
       (var seen u64 0)
+      (var blocked bool false)
       (for i start end
         (invariant (<= i end))
         (body
-          (let before p)
+          (let before seen)
           (for j 0 total
             (invariant (<= j total))
             (body
@@ -467,13 +469,19 @@
               (when (== (at symbols i) (at symbols (+ dep.root 1)))
                 (body
                   (let bit (<< (u64 1) j))
-                  (when (!= (& seen bit) 0) (body (return 0)))
+                  (when (!= (& seen bit) 0) (body (return (u64 blocked))))
                   (set! seen (| seen bit))
-                  (when (== (len dep.iface) 0) (body (return 1)))
-                  (set! p (copy-in dst p (trailer dep.iface)))))))
+                  (when (== (len dep.iface) 0) (body (set! blocked true)))
+                  (when (not blocked)
+                    (body
+                      (set! p (copy-in dst p (trailer dep.iface)))))))))
 
-          (when (== before p) (body (return 0)))))
+          (when (== before seen) (body (return (u64 blocked))))))
 
+      (when blocked
+        (body
+          (put waiting 0 seen)
+          (return 1)))
       (return p)))
 
   (const MetaKind u32 39)
@@ -542,7 +550,7 @@
       (options u8)
       (memory (mut-slice u8))) bool
     (uses linux (read nodes symbols source command selection dir) (write rows memory))
-    (bounds (stack 5440) (steps 281474976710656))
+    (bounds (stack 5984) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
@@ -606,6 +614,8 @@
           (set! mode (| mode 128))))
       (var pos u64 0)
       (var ready u64 0)
+      (var waiting (array u64 64))
+      (var done u64 0)
       (while (< ready total)
         (decreases (- total ready))
         (body
@@ -614,11 +624,14 @@
             (invariant (<= i total))
             (body
               (let row (ref (at rows i)))
-              (when (== (len row.iface) 0)
+              (let mask (at waiting i))
+              (when (and (== (len row.iface) 0) (== (& done mask) mask))
                 (body
                   (let root row.root)
                   (let dst (window memory pos (- (len memory) pos)))
-                  (let p (dependencies dst rows nodes symbols root mode))
+                  (let p
+                    (dependencies dst rows nodes symbols root mode
+                      (window waiting i 1)))
                   (when (== p 0) (body (return false)))
                   (when (> p 1)
                     (body
@@ -636,6 +649,7 @@
                             "\n  = note: could not read a complete, valid .biface/.bproof pair\n  = help: check file paths and permissions or retry with a fresh cache directory\n")
                           (return false)))
                       (set! pos (+ pos (+ n (len row.records))))
+                      (set! done (| done (<< (u64 1) i)))
                       (set! ready (+ ready 1))))))))
 
           (when (== before ready)
