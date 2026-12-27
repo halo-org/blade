@@ -110,12 +110,23 @@ printf 'library_checked_replays=%s\n' "$checks"
 cat_program() {
     printf '%s\n' '(module Invalid (export main) (import Slab Ring Sort Sha256 Ct)
   (fn main (params) u64 (uses linux) (bounds (stack 262144) (heap 69632) (steps 4294967296))
-    (body (var r (array u64 66)) (var a (array u32 1025))
+    (body (var state Ring (ring_init)) (let r (ref state)) (var a (array u32 1025))
       (let data (mmap 65537)) (var out (array u8 32))' "$1" '(return 0))))'
 }
+# A raw slice can no longer stand in for a Slab, even in Dev mode.
+cat_program '(var raw (array u64 1)) (call slab_free (window raw 0 (- (argc) 1)) 0)' >"$d/invalid.blade"
+expect_status 21 "$blade" --mode=dev "$@" "$d/invalid.blade" -o "$d/invalid" 2>"$d/reason"
+no_output "$d/invalid"
+grep -Fq "expected '(ref Slab)'" "$d/reason"
+
+# Only this disposable copy admits impossible queue states. The guards
+# themselves still come from the actual requires clauses in Ring.
+. test/blade/opaque.sh
+open_record Ring RingState <src/std/ring.blade >"$d/open.blade"
+"$d/monitor" "$d/open.blade" >"$d/guards/ring.blade"
 negative=0
-for invocation in '(call slab_free (window r 0 (- (argc) 1)) 0)' '(put r 0 64) (call push r 1)' \
-    '(put r 1 65) (call pop r)' '(call ct_select_u64 (+ 1 (argc)) 10 12)' '(call ct_eq_bytes "123" (window "12" 0 (+ (argc) 1)))' \
+for invocation in '(call ring_at r (- (argc) 1))' '(set! r.head 64) (call push r 1)' \
+    '(set! r.size 65) (call pop r)' '(call ct_select_u64 (+ 1 (argc)) 10 12)' '(call ct_eq_bytes "123" (window "12" 0 (+ (argc) 1)))' \
     '(call digest (window data 0 (+ 65536 (argc))) out)' '(put a 0 2) (put a 1 1) (call binary_search (window a 0 2) 1)' \
     '(call quicksort (window a 0 (+ 1024 (argc))))'; do
     cat_program "$invocation" >"$d/invalid.blade"

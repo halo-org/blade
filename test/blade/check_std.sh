@@ -19,6 +19,30 @@ repeat() {
 
 set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade \
        src/std/slab.blade src/std/ring.blade src/std/sort.blade
+. test/blade/opaque.sh
+open_record Ring RingState <src/std/ring.blade >"$d/ring.blade"
+open_record Slab SlabState <src/std/slab.blade >"$d/slab.blade"
+private_record build/blade_rel src/std/ring.blade "$d/ring.blade" Ring Ring \
+    '(var obj Ring (ring_init)) (var items (array u64 64))' head '(Ring 0 0 items)'
+private_record build/blade_rel src/std/slab.blade "$d/slab.blade" Slab Slab \
+    '(var obj Slab (slab_init))' mask '(Slab 0)'
+storage=test/blade/queue_pages.blade
+fresh_build "$d/opaque" build/blade_rel build --nonfunc --invariants \
+    src/std/ring.blade src/std/slab.blade "$storage"
+fresh_build "$d/plain" build/blade_rel build --nonfunc --invariants \
+    "$d/ring.blade" "$d/slab.blade" "$storage"
+cmp "$d/opaque" "$d/plain"
+"$d/opaque"
+for guard in '(assert (< r.size 64))' '(assert (< next 64))' '(assert (> r.size 0))'; do
+    change "$guard" '' <src/std/ring.blade >"$d/unsafe.blade"
+    for flag in --invariants --nonfunc; do
+        expect_status 6 build/blade_rel build "$flag" "$d/unsafe.blade" \
+            src/std/slab.blade "$storage" -o "$d/bad" 2>"$d/reason"
+        no_output "$d/bad"
+        grep -Eq 'Unproved VC: struct invariant (push|pop):' "$d/reason"
+    done
+done
+
 for mode in dev release trace; do
     fresh_build "$d/$mode" build/blade_rel --mode="$mode" "$@" test/blade/std_test.blade
     if [ "$mode" != trace ]; then
@@ -177,7 +201,7 @@ control() (
   (fn not32 (params (x u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 16))
     (body (return x)))
   (fn main (params) u64 (uses) (bounds (stack 2048) (heap 0) (steps 1024))
-    (body (var r (array u64 66)) (call ring_init r) (return $expr))))" >"$d/control.blade"
+    (body (var q Ring (ring_init)) (let r (ref q)) (return $expr))))" >"$d/control.blade"
     set -- build/blade_rel --mode=release src/std/ring.blade "$d/control.blade"
     if [ "$stage" = run ]; then
         fresh_build "$d/control" "$@"
@@ -199,4 +223,4 @@ control run 255 '(be32 "abcd" 1)'
 control run 255 '(ror32 1 32)'
 # A declared helper takes precedence over the built-in with the same name.
 control run 17 '(not32 17)'
-printf 'native_std_modules=8 sha_vectors=4 slab_cycles=16 ring_states=4160 permutations=720 trace_pairs=9 negative_controls=6\n'
+printf 'native_std_modules=8 sha_vectors=4 slab_cycles=16 ring_states=4160 permutations=720 trace_pairs=9 negative_controls=22\n'
