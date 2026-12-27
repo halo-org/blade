@@ -156,6 +156,26 @@ mutation number, file number, line, column and kind. Numbers start at one.
 `--index N` prints the formatted module with change `N`, not the other
 input files. Keep the same file order when selecting a change.
 
+For ByteRing and BTree, use `./test.sh --witness` to search for a short
+sequence that distinguishes a mutant from the original. To select a mutation
+or replay its witness, use its number from `mutate --list` and a hex seed:
+
+```sh
+./test.sh --witness bytering 55
+./test.sh --witness bytering 55 --replay 2
+./test.sh --witness btree 201
+```
+
+The fast check runs seed zero. For survivors, the search tries seeds
+1 through 1024 for ByteRing or 1 through 256 for BTree. It shrinks a
+mismatch against the executable model until no single action can be
+removed. It replays the same actions on the original and reports all three
+values at the first differing observation. For example, seed 2 gives
+`push 1 push 0 read 2` for ByteRing mutation 55. The mutant reads 1 twice
+instead of 1 then 0. A trap is not a witness. A search without a witness
+does not prove equivalence. A single-mutation command exits nonzero if it
+finds no witness.
+
 **Deterministic simulation testing (DST)** uses a seed to reproduce event
 order, timing and faults. Run `./test/blade/check_dst.sh build`. Seed 32
 exposes an injected bug in a [replicated log](test/blade/dst_test.blade):
