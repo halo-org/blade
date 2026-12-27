@@ -149,6 +149,11 @@ static int extended(Decode *d, unsigned code)
     }
     switch (code) {
     case 0x05: d->op = SYSCALL; return 1;
+    case 0xa3:
+        /* Register bit strings wrap the offset. Memory BT would also
+           change the effective address and is outside this subset. */
+        pair(d, BT, 1);
+        return d->dst.kind == REG;
     case 0xaf: d->factors = 2; return pair(d, IMUL, 0);
     case 0xb6: case 0xb7: case 0xbe: case 0xbf:
         d->src_bits = code & 1 ? 16 : 8;
@@ -228,6 +233,15 @@ static int decode(Decode *d)
     }
     unsigned m, group;
     switch (code) {
+    case 0xa6: case 0xa7:
+        /* Only the two exact REPE forms used by the bootstrap. */
+        d->op = CMPS;
+        if (d->prefix != 2) return 0;
+        if (code == 0xa6) {
+            d->bits = 8;
+            return d->length == 2;
+        }
+        return d->length == 3 && d->rex == 0x48;
     case 0x63:
         d->src_bits = w == 64 ? 32 : w;
         return pair(d, MOVSX, 0);
@@ -294,6 +308,12 @@ static int decode(Decode *d)
         }
         d->dst = rm(d, m, d->bits);
         d->src = code < 0xd0 ? imm(byte(d)) : (code & 2 ? reg(RCX) : imm(1));
+        return 1;
+    case 0xc9:
+        d->op = LEAVE;
+        d->bits = stack;
+        d->src = (Arg){MEM, d->x->cpu.gpr[RBP]};
+        d->dst = reg(RBP);
         return 1;
     case 0xc2: case 0xc3:
         d->op = RET;
@@ -539,11 +559,36 @@ static enum X86Result simd(Decode *d)
     return STEP;
 }
 
+static enum X86Result compare_string(X86 *x, unsigned bits)
+{
+    U *r = x->cpu.gpr, flags = x->cpu.rflags;
+    unsigned defined = x->defined, bytes = bits / 8;
+    U delta = flags & (1u << 10) ? -(U)bytes : bytes;
+    while (r[RCX]) {
+        if (!x86_ptr(x, r[RSI], bytes, READ) || !x86_ptr(x, r[RDI], bytes, READ)) {
+            /* A fault restarts at the current element with the original
+               flags, not with the result of the last successful compare. */
+            x->cpu.rflags = flags;
+            x->defined = defined;
+            return PAGE_FAULT;
+        }
+        U src = load(x, (Arg){MEM, r[RSI]}, bits);
+        U dst = load(x, (Arg){MEM, r[RDI]}, bits);
+        arithmetic(x, CMP, src, dst, bits);
+        r[RSI] += delta;
+        r[RDI] += delta;
+        --r[RCX];
+        if (src != dst) break;
+    }
+    return STEP;
+}
+
 static enum X86Result scalar(Decode *d, U *next)
 {
     X86 *x = d->x;
     unsigned w = d->bits, sw = d->src_bits ? d->src_bits : w;
     enum X86Op op = d->op;
+    if (op == CMPS) return compare_string(x, w);
     int reads = op != MOV && op != SETCC && op != POP && d->factors != 3;
     int writes = op != CMP && op != TEST && op != PUSH && d->factors != 1;
     if (d->dst.kind == MEM && !x86_ptr(x, d->dst.value, w / 8,
@@ -566,6 +611,9 @@ static enum X86Result scalar(Decode *d, U *next)
         update_flags(x, STATUS, szp(z, w), AF);
         if (op == TEST) return STEP;
         break;
+    case BT:
+        update_flags(x, CF, (a >> (b % w)) & 1, OF | SF | AF | PF);
+        return STEP;
     case NOT: z = ~a; break;
     case INC: case DEC: {
         unsigned cf = x->cpu.rflags & CF, defined = x->defined & CF;
@@ -592,6 +640,10 @@ static enum X86Result scalar(Decode *d, U *next)
         if (op == CALL) *next = b;
         return STEP;
     }
+    case LEAVE:
+        *sp = d->src.value + w / 8;
+        z = b;
+        break;
     case POP: case RET:
         if (!x86_ptr(x, *sp, w / 8, READ)) return PAGE_FAULT;
         z = load(x, (Arg){MEM, *sp}, w);

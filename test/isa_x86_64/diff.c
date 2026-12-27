@@ -347,6 +347,59 @@ static int check(unsigned index, Sequence *s, const uint8_t *data)
     return x.defined == STATUS;
 }
 
+/* Additional fixed, bounded inputs. Do not advance the random suite's seed. */
+static void fixed_cases(uint64_t base)
+{
+    uint8_t data[PAGE] = {0};
+    initial.gpr[RSP] = base + PAGE - 128;
+    initial.rflags = 0x202 | ZF;
+    initial.mxcsr = 0x1f80;
+    initial.gpr[RBP] = base + PAGE - 24;
+    Sequence frame = {.code = {0xc9}, .expected = {LEAVE + 1}, .n = 1};
+    if (!check(0, &frame, data) || actual.gpr[RSP] != base + PAGE - 16 || actual.gpr[RBP])
+        fail(0, &frame, "frame return");
+
+    for (unsigned bit = 0; bit < 128; ++bit) {
+        initial.gpr[RAX] = bit;
+        initial.gpr[RCX] = UINT64_C(0x85b4397ac6520fde);
+        Sequence s = {.code = {0x48,0x0f,0xa3,0xc1}, .expected = {BT + 1}, .n = 4};
+        check(0, &s, data);
+        if ((actual.rflags & CF) != ((initial.gpr[RCX] >> (bit % 64)) & 1))
+            fail(bit, &s, "bit index");
+        define_flags(&s);
+        if (!check(0, &s, data)) fail(bit, &s, "bit flags");
+    }
+
+    /* Lisp0 compares whole words, then remaining bytes. A differing byte
+       just past the end must never affect a successful equality result. */
+    for (unsigned n = 0; n <= 32; ++n) {
+        for (unsigned at = 0; at <= n; ++at) {
+            memset(data, 0x5a, sizeof data);
+            data[67 + at] ^= 1;
+            initial.gpr[RSI] = base + 1;
+            initial.gpr[RDI] = base + 67;
+            initial.gpr[RCX] = initial.gpr[RDX] = n;
+            Sequence s = {
+                .code = {0x48,0xc1,0xe9,3, 0xf3,0x48,0xa7, 0x75,7,
+                         0x88,0xd1, 0x80,0xe1,7, 0xf3,0xa6},
+                .expected = {[0] = SHR + 1, [4] = CMPS + 1, [7] = JCC + 1,
+                             [9] = MOV + 1, [11] = AND + 1, [14] = CMPS + 1},
+                .n = 16
+            };
+            int complete = check(0, &s, data);
+            unsigned used = at < n - n % 8 ? (at / 8 + 1) * 8 : at + (at < n);
+            if (!!(actual.rflags & ZF) != (at == n) ||
+                actual.gpr[RSI] != initial.gpr[RSI] + used ||
+                actual.gpr[RDI] != initial.gpr[RDI] + used)
+                fail(n, &s, "word and byte tail");
+            if (!complete) {
+                define_flags(&s);
+                if (!check(0, &s, data)) fail(n, &s, "string flags");
+            }
+        }
+    }
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -356,6 +409,7 @@ static void differential(unsigned count)
     if (!x86_init(&x, base, sizeof memory, memory, pages, base)) abort();
     pages[0] = READ | WRITE;
     pages[1] = READ | EXEC;
+    fixed_cases(base);
     for (unsigned i = 0; i < count; ++i) {
         Sequence seq = {0};
         uint8_t data[PAGE];
