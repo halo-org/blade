@@ -99,9 +99,11 @@ to stdout. Never redirect it over the input.
   `--cache` writes `.biface` and `.bproof` beside sources and replays proofs.
   Use `--cache=DIR` to store them by module name in an existing directory.
 - **Conditional imports.** Replace the files and `--std` with
-  `--manifest FILE --row NAME`. Use `check --manifest FILE --all-rows` to
-  compare [interfaces](test/conditional/platforms.blade), not behavior.
-  Only x86-64 Linux rows build.
+  `--manifest FILE --row NAME`. Include the clients you ship when running
+  `check --manifest FILE --all-rows`. Providers of the same module must
+  match in purity and [exported declarations](test/conditional/platforms.blade)
+  in export-list order. This comparison excludes bounds, private layouts
+  and behavior. Only x86-64 Linux rows build.
 - **Other outputs.** `build --target=arm64` and `build --target=wasm32` take
   one file in a [restricted subset](test/blade/check_portable.sh) and skip
   TVal. For a native subset, the separate `release FILE ELF CERT` command
