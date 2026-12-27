@@ -1,0 +1,546 @@
+(module CacheCases
+  (export cache-suite)
+  (import Process NativeTest LibraryCases Workspace Fixtures TestData BootFiles)
+
+  (const image (slice u8) "@/cached")
+
+  (const proof (slice u8) "@/leaf.blade.bproof")
+
+  (const api (slice u8) "@/leaf.blade.biface")
+
+  (const files (slice u8) "@/app.blade @/mid.blade @/leaf.blade @/side.blade")
+
+  (const cached
+    (slice u8)
+    "build/blade_rel --mode=dev --cache @/app.blade @/mid.blade @/leaf.blade @/side.blade")
+
+  (fn equal (params (t (ref Tally)) (a (slice u8)) (b (slice u8)) (what (slice u8)))
+    unit
+    (uses linux (write t) (read a b what))
+    (bounds (stack 4096) (steps 2199023255552))
+
+    (body
+      (call need (same a b) what)
+      (return (add-checks t 1))))
+
+  (fn compare (params (s (ref Launch)) (t (ref Tally)) (file (slice u8))) unit
+    (uses linux (read s file) (write t))
+    (bounds (stack 65536) (heap 4194304) (steps 36028797018963968))
+
+    (body
+      (call same-file s file image)
+      (return (add-checks t 1))))
+
+  (fn digest (params (s (ref Launch)) (data (slice u8))) (slice u8)
+    (uses linux (write s) (read data))
+    (bounds (stack 98304) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (call feed s "@/digest" data 0)
+      (call require s (== (len s.output) 32) "digest length")
+      (return (join s.output ""))))
+
+  (fn vectors (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (call build-image s
+        "build/blade_rel --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade @/digest.blade"
+        "@/digest")
+      (call equal t
+        (digest s "")
+        (hex-bytes "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        "empty")
+      (call equal t
+        (digest s "abc")
+        (hex-bytes "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        "abc")
+      (call equal t
+        (digest s "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        (hex-bytes "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        "long message")
+      (let data (mmap 256))
+      (for i 0 256
+        (body
+          (put data i i)))
+
+      (return
+        (equal t
+          (digest s data)
+          (hex-bytes "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880")
+          "four blocks"))))
+
+  (fn leaf (params (s (ref Launch)) (floor u64) (code (slice u8))) unit
+    (uses linux (read s code))
+    (bounds (stack 32768) (heap 8388608) (steps 35184372088832))
+
+    (body
+      (let src
+        "(module Leaf (export number) (import)\n  (axiom limit (floor FLOOR))\n  (fn number (params) u64 (uses (trust limit))\n    (bounds (stack 64) (heap 0) (steps 64)) (body (return CODE))))\n")
+      (return
+        (write-file s "@/leaf.blade"
+          (replacement (replacement src "FLOOR" (number floor)) "CODE" code)))))
+
+  (fn simple
+    (params
+      (s (ref Launch))
+      (file (slice u8))
+      (name (slice u8))
+      (function (slice u8))
+      (imports (slice u8))
+      (code (slice u8))) unit
+    (uses linux (read s file name function imports code))
+    (bounds (stack 32768) (heap 16777216) (steps 576460752303423488))
+
+    (body
+      (let src
+        "(module NAME (export EXPORT) (import IMPORTS)\n  (fn FUNCTION (params) u64 (uses) (bounds (stack 256) (heap 0) (steps 256))\n    (body (return CODE))))\n")
+      (let signature
+        (replacement
+          (replacement (replacement src "NAME" name) "EXPORT" function) "IMPORTS"
+          imports))
+      (return
+        (write-file s file
+          (replacement (replacement signature "FUNCTION" function) "CODE" code)))))
+
+  (fn counts (params (s (ref Launch)) (t (ref Tally)) (misses u64) (hits u64)) unit
+    (uses linux (read s) (write t))
+    (bounds (stack 16384) (steps 36028797018963968))
+
+    (body
+      (let m (prefix-lines s.errors "cache miss: "))
+      (let h (prefix-lines s.errors "cache hit: "))
+      (var n u64 0)
+      (var rows Cursor (Cursor s.errors))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (call split (ref rows) 10)
+          (set! n (+ n 1))))
+
+      (call require s
+        (and (== m misses) (== h hits) (== (+ m h) n)) "unexpected cache log")
+      (return (add-checks t 2))))
+
+  (fn run (params (s (ref Launch)) (t (ref Tally)) (result-code u64)) unit
+    (uses linux (write s t))
+    (bounds (stack 98304) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (call execute s image result-code)
+      (return (add-checks t 1))))
+
+  (fn build
+    (params
+      (s (ref Launch))
+      (t (ref Tally))
+      (command (slice u8))
+      (misses u64)
+      (hits u64)) unit
+    (uses linux (write s t) (read command))
+    (bounds (stack 98304) (heap 262144) (steps 144115188075855872))
+
+    (body
+      (call build-image s command image)
+      (return (counts s t misses hits))))
+
+  (fn refuse (params (s (ref Launch)) (t (ref Tally)) (status u64)) unit
+    (uses linux (write s t))
+    (bounds (stack 98304) (heap 262144) (steps 144115188075855872))
+
+    (body
+      (let file (path s image))
+      (call remove file)
+      (call execute s (args cached "-o @/cached") status)
+      (call no-output s file)
+      (set! t.controls (+ t.controls 1))
+      (return (add-checks t 1))))
+
+  (fn trailer (params (data (slice u8))) (slice u8)
+    (uses (read data))
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (return (rest data (- (len data) 32)))))
+
+  (fn pairs (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call leaf s 0 "41")
+      (call simple s "@/mid.blade" "Mid" "value" "Leaf" "(number)")
+      (call simple s "@/app.blade" "App" "main" "Mid" "(+ (value) 1)")
+      (call simple s "@/side.blade" "Side" "unused" "" "0")
+      (call build-image s (args "build/blade_rel --mode=dev" files) "@/plain")
+      (call no-output s (path s api))
+      (call no-output s (path s proof))
+      (call build s t cached 4 0)
+      (call compare s t "@/plain")
+      (call run s t 42)
+      (call directory (path s "@/orig"))
+      (var names Cursor (Cursor files))
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (let file (next-item (ref names)))
+          (let certificate (read-file s (join file ".bproof")))
+          (let iface (read-file s (join file ".biface")))
+          (let source-bytes (read-file s file))
+          (call equal t (digest s source-bytes) (window certificate 8 32) file)
+          (call equal t (trailer iface) (window certificate 40 32) file)
+          (for i 0 2
+            (body
+              (let ext (select (== i 0) ".biface" ".bproof"))
+              (let name (join file ext))
+              (let data (read-file s name))
+              (call equal t
+                (digest s (window data 0 (- (len data) 32)))
+                (trailer data) name)
+              (call write-file s (join "@/orig/" (rest name 2)) data)))))
+
+      (call build s t cached 0 4)
+      (call compare s t "@/plain")
+      (let records (sources (path s "@/orig") "" ""))
+      (var rows Cursor (Cursor records))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (call remove (replacement (next-item (ref rows)) "/orig/" "/"))))
+
+      (call build s t
+        "build/blade0 --mode=dev --cache @/leaf.blade @/mid.blade @/side.blade @/app.blade"
+        4 0)
+      (set! rows.data records)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let name (next-item (ref rows)))
+          (call same-file s name (replacement name "/orig/" "/"))
+          (call add-checks t 1)))
+
+      (return unit)))
+
+  (fn seal (params (s (ref Launch)) (prefix (slice u8))) unit
+    (uses linux (write s) (read prefix))
+    (bounds (stack 131072) (heap 4194304) (steps 288230376151711744))
+
+    (body
+      (let hash (digest s prefix))
+      (return (write-file s proof (join prefix hash)))))
+
+  (fn damaged (params (s (ref Launch)) (t (ref Tally)) (prefix (slice u8)) (status u64))
+    unit
+    (uses linux (write s t) (read prefix))
+    (bounds (stack 163840) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (call seal s prefix)
+      (call refuse s t status)
+      (return (write-file s proof (read-file s "@/orig/leaf.blade.bproof")))))
+
+  (fn malformed (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (for i 0 2
+        (body
+          (let file (select (== i 0) api proof))
+          (let original (read-file s file))
+          (call write-file s file (replace-bytes original 12 1 "X"))
+          (call refuse s t 8)
+          (call write-file s file original)))
+
+      (let saved (read-file s "@/orig/leaf.blade.bproof"))
+      (call write-file s proof "")
+      (call refuse s t 8)
+      (call remove (path s proof))
+      (call refuse s t 8)
+      (call link "orig/leaf.blade.bproof" (path s proof))
+      (call refuse s t 8)
+      (call remove (path s proof))
+      (call write-file s proof saved)
+      (call need (== (len saved) 110) "expected four-word BPROOF02 record")
+      (let payload (mmap 32))
+      (for i 0 4
+        (body
+          (put payload (* 8 i) (at saved (+ i 74)))))
+
+      (let expanded (join (window saved 0 72) (join (hex-bytes "0480") payload)))
+      (call seal s expanded)
+      (call build s t cached 0 4)
+      (call compare s t "@/plain")
+      (call damaged s t (replace-bytes expanded 81 1 (hex-bytes "01")) 6)
+      (call damaged s t (window saved 0 76) 6)
+      (let prefix (window saved 0 (- (len saved) 32)))
+      (call damaged s t (replace-bytes prefix 74 1 (hex-bytes "ff")) 6)
+      (call damaged s t (join prefix "trailing") 8)
+      (call leaf s 0 "(/ 3 0)")
+      (call refuse s t 6)
+      (return (equal t saved (read-file s proof) proof))))
+
+  (fn edits (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (for i 0 3
+        (body
+          (call leaf s (u64 (== i 2)) (select (== i 0) "42" "(+ 40 2)"))
+          (call build s t cached 3 1)
+          (call require s
+            (exact-line s.errors (path s "cache hit: @/side.blade"))
+            "independent module")
+          (when (< i 2)
+            (body
+              (call run s t 43)
+              (call build s t cached 0 4)))))
+
+      (let command (args "build/blade_rel --mode=release --cache" files))
+      (call build s t command 4 0)
+      (call build s t command 0 4)
+      (call run s t 43)
+      (call simple s "@/leaf.blade" "Leaf" "number" "Mid" "41")
+      (call refuse s t 8)
+      (call require s (has s.errors "Cyclic module imports") "cycle")
+      (call simple s "@/leaf.blade" "Leaf" "number" "Side Side" "41")
+      (call refuse s t 4)
+      (call require s
+        (has s.errors "error[E004]: duplicate import of module 'Side'") "duplicate")
+      (call simple s "@/leaf.blade" "Leaf" "number" "Missing" "41")
+      (call refuse s t 4)
+      (return
+        (require s
+          (has s.errors "error[E004]: imported module 'Missing' was not provided")
+          "missing"))))
+
+  (fn objects (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call directory (path s "@/objects"))
+      (let caller "@/inputs/app.blade")
+      (let root "@/inputs/leaf.blade")
+      (let inputs (args caller root))
+      (call simple s caller "App" "main" "Leaf" "(number)")
+      (call build-image s (args "build/blade_rel build" inputs) "@/plain")
+      (for phase 0 4
+        (body
+          (when (>= phase 2)
+            (body
+              (let file (select (== phase 2) caller root))
+              (call write-file s file (join (read-file s file) "\n"))))
+          (let hits (select (== phase 1) (u64 2) (u64 (== phase 2))))
+          (call build s t
+            (args "build/blade_rel build --cache=@/objects" inputs)
+            (- 2 hits) hits)
+          (when (== phase 2)
+            (body
+              (call require s
+                (exact-line s.errors (path s "cache hit: @/inputs/leaf.blade"))
+                "root")))
+          (call compare s t "@/plain")
+          (for i 0 2
+            (body
+              (let file (select (== i 0) caller root))
+              (let name
+                (select (== i 0) "@/objects/App.bproof" "@/objects/Leaf.bproof"))
+              (call no-output s (path s (join file ".biface")))
+              (call no-output s (path s (join file ".bproof")))
+              (let data (read-file s file))
+              (let hash (digest s data))
+              (call equal t hash (window (read-file s name) 8 32) name)))))
+
+      (return unit)))
+
+  (fn profiles (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (call directory (path s "@/self"))
+      (call copy-sources s "@/self/" (sources "src" "" ".blade"))
+      (let compiler (sources (path s "@/self") "" ".blade"))
+      (for i 0 2
+        (body
+          (let cc
+            (select
+              (== i 0) "build/blade_rel --mode=dev --cache"
+              "build/blade_rel --mode=release --cache"))
+          (for pass 0 2
+            (body
+              (call build-image s (args cc compiler) image)
+              (call compare s t (select (== i 0) dev release))))))
+
+      (call directory (path s "@/profile"))
+      (call copy-sources s "@/profile/"
+        "bench/blade/sha256.blade bench/blade/lib/be32.blade bench/blade/lib/not32.blade bench/blade/lib/ror32.blade")
+      (call simple s "@/profile/main.blade" "Entry" "main" "" "42")
+      (for i 0 3
+        (body
+          (let src
+            "(module Extra (export zed) (import) (fn zed (params) u64 POLICY (bounds (stack 64) (steps 64)) (body (return 0))))\n")
+          (call write-file s "@/profile/side.blade"
+            (replacement src "POLICY" (select (== i 1) "(meta stack-fuel 1)" "")))
+          (let group (sources (path s "@/profile") "" ".blade"))
+          (let command (args "build/blade_rel --mode=release --cache" group))
+          (call build-image s (args "build/blade_rel --mode=release" group) "@/plain")
+          (call build s t command 6 0)
+          (call compare s t "@/plain")
+          (call build s t command 0 6)
+          (call compare s t "@/plain")))
+
+      (return unit)))
+
+  (struct Samples
+    (values (slice u8)))
+
+  (fn clock (params) u64
+    (uses linux)
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (var ts (array u64 2))
+      (assert (== (clock_gettime 1 ts) 0))
+      (return (+ (* (at ts 0) 1000000000) (at ts 1)))))
+
+  (fn medians (params (s (ref Launch)) (samples (slice Samples))) unit
+    (uses linux (write s) (read samples))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (var cold u64 0)
+      (var hot u64 0)
+      (var names Cursor (Cursor "uncached|cold|hot|one body edit|one interface edit"))
+      (call write 1 "48 modules, median of 21: ")
+      (for i 0 5
+        (body
+          (call execute s (args "@/timer median" (field (at samples i) values)) 0)
+          (let us (/ (decimal s.output) 1000))
+          (when (== i 1) (body (set! cold us)))
+          (when (== i 2) (body (set! hot us)))
+          (call execute s (args "@/timer decimal3" (number us)) 0)
+          (when (> i 0) (body (call write 1 ", ")))
+          (call write 1 (split (ref names) 124))
+          (call write 1 " ")
+          (call write 1 s.output)
+          (call write 1 " ms")))
+
+      (call execute s (args "@/timer ratio3" (args (number cold) (number hot))) 0)
+      (call write 1 " (")
+      (call write 1 s.output)
+      (call write 1 "x cold/hot)\n")
+      (return unit)))
+
+  (fn chain (params (s (ref Launch)) (t (ref Tally)) (timed bool)) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let root "@/bench/M0.blade")
+      (call directory (path s "@/bench"))
+      (var group (slice u8) root)
+      (for i 1 48
+        (body
+          (let n (number i))
+          (let prev (number (- i 1)))
+          (let file (join "@/bench/M" (join n ".blade")))
+          (let name (select (== i 47) "main" (join "g" n)))
+          (call simple s file
+            (join "M" n) name
+            (join "M" prev)
+            (join "(+ (g" (join prev ") (+ 1 0))")))
+          (set! group (args group file))))
+
+      (let rounds (select timed (u64 21) (u64 1)))
+      (when timed
+        (body
+          (call build-image s
+            "build/blade_rel build --std bench/metrics.blade bench/blade/lib/timing.blade"
+            "@/timer")))
+      (var samples (array Samples 5))
+      (let src
+        "(module M0 (export g0) (import) (fn g0 (params) u64 (bounds (stack 256) (steps LIMIT)) (body (let x VALUE) (return x))))\n")
+      (for r 0 rounds
+        (body
+          (var paths Cursor (Cursor group))
+          (while (> (len paths.data) 0)
+            (decreases (len paths.data))
+            (body
+              (let file (path s (next-item (ref paths))))
+              (call remove (join file ".bproof"))
+              (call remove (join file ".biface"))))
+
+          (var opaque (slice u8) "")
+          (for phase 0 5
+            (body
+              (when (or (== phase 0) (>= phase 3))
+                (body
+                  (let text (replacement src "LIMIT" (select (== phase 4) "257" "256")))
+                  (call write-file s root
+                    (replacement text "VALUE" (select (== phase 0) "1" "2")))))
+              (let cc
+                (select
+                  (== phase 0) "build/blade_rel --mode=release"
+                  "build/blade_rel --mode=release --cache"))
+              (let command (args cc (args group "-o @/cached")))
+              (let file (path s image))
+              (call remove file)
+              (var start-time u64 0)
+              (when timed (body (set! start-time (clock))))
+              (call execute s command 0)
+              (var end-time u64 0)
+              (when timed (body (set! end-time (clock))))
+              (let misses
+                (select
+                  (or (== phase 0) (== phase 2))
+                  (u64 0)
+                  (select (== phase 3) (u64 1) (u64 48))))
+              (call counts s t misses (select (== phase 0) (u64 0) (- 48 misses)))
+              (when timed
+                (body
+                  (call need (> end-time start-time) "clock order")
+                  (let elapsed (number (- end-time start-time)))
+                  (put samples phase
+                    (Samples (args (field (at samples phase) values) elapsed)))))
+              (call fresh s file)
+              (when (== phase 0) (body (call write-file s "@/plain" (load file))))
+              (when (or (== phase 1) (== phase 2)) (body (call compare s t "@/plain")))
+              (call run s t (select (< phase 3) (u64 48) (u64 49)))
+              (when (== phase 2)
+                (body
+                  (set! opaque (read-file s "@/bench/M0.blade.biface"))))
+              (when (== phase 3)
+                (body
+                  (call equal t opaque
+                    (read-file s "@/bench/M0.blade.biface") "opaque body edit")))))))
+
+      (when timed (body (call medians s samples)))
+      (return unit)))
+
+  (fn cache-suite (params (s (ref Launch)) (timed bool)) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var totals Tally)
+      (let t (ref totals))
+      (call directory (path s "@/inputs"))
+      (call fixtures s "test/runner/cache.sources")
+      (call vectors s t)
+      (call pairs s t)
+      (call malformed s t)
+      (call edits s t)
+      (call objects s t)
+      (call profiles s t)
+      (call chain s t timed)
+      (call need
+        (and (== t.controls 13) (== t.checks (select timed (u64 491) (u64 131))))
+        "proof cache coverage")
+      (call metric "cache_checks=" t.checks)
+      (call metric " cache_controls=" t.controls)
+      (call write 1 "\n")
+      (return unit))))
