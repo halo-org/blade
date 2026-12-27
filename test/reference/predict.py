@@ -3,7 +3,7 @@ import re
 
 from native_cli import ROOT, forms
 
-SIMPLE = {')': 'close', 'true': 'true', 'false': 'false'}
+SIMPLE = {'(': 'group', ')': 'close', 'true': 'true', 'false': 'false'}
 OPERATORS = dict(zip('+ - * / % == != < <= > >= & | ^ << >>'.split(),
                      'add sub mul div rem eq ne lt le gt ge band bor xor shl shr'.split(), strict=True))
 EOF = '$'
@@ -94,6 +94,8 @@ class Grammar:
         heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record mut-ref'
         heads += ' mut ct stack-fuel intrinsic checked-slices linear-memory arm64-linux arm64 rows source'
         extra = [f'"({name}"' for name in heads.split()]
+        if '"("' in terms:
+            extra.append('"("')
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
@@ -180,7 +182,7 @@ def check_tables(grammar):
             assert name not in constants, name
             constants[name] = value[1:-1] if value.startswith('"') else value
     # Keyword rows 65 and up skip close, literals and general identifiers.
-    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:]]
+    heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:-1]]
     assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 15 for h in heads)
     assert constants['Heads'] == ''.join(h.ljust(15) for h in heads)
     slots = ['~']*256
