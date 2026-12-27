@@ -13,10 +13,11 @@ suite=test/blade/std_io_uring.blade
     while IFS= read -r line; do
         case $line in
             '  (enum UringOp '*) copy=yes ;;
-            '  (meta bridge') break ;;
+            '  (struct Words '*) [ "$copy" = yes ] || exit 1; copy=done; break ;;
         esac
         if [ "$copy" = yes ]; then printf '%s\n' "$line"; fi
     done <"$lib"
+    [ "$copy" = done ] || exit 1
     cat <<'BLADE'
   (fn order (params (rank u64)) unit
     (bounds (stack 2048) (steps 524288))
