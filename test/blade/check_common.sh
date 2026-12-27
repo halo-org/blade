@@ -38,7 +38,7 @@ private_build() {
 lower_bound() {
     if [ ! -x "$d/lower-bound" ]; then
         "$bin/blade_rel" --internal-release src/lex.blade src/parse.blade src/fmt.blade \
-            test/blade/support.blade test/blade/contract_source.blade test/blade/lower_bound.blade \
+            test/blade/support.blade test/blade/compiler/contract_source.blade test/blade/compiler/lower_bound.blade \
             -o "$d/lower-bound" </dev/null >/dev/null || exit $?
     fi
     "$d/lower-bound" "$1" "$2"

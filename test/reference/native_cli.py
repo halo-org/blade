@@ -111,7 +111,7 @@ class Blade:
             reader = self.exe.parent / 'headers'
             reader.unlink(missing_ok=True)
             modules = [ROOT / 'src' / f'{m}.blade' for m in ('lex', 'parse', 'fmt')]
-            self.run('--internal-release', *modules, ROOT/'test/blade/headers.blade', '-o', reader)
+            self.run('--internal-release', *modules, ROOT/'test/blade/compiler/headers.blade', '-o', reader)
             self.reader = reader
         with path.open('rb') as src:
             data = checked(self.reader, stdin=src, timeout=12).stdout
