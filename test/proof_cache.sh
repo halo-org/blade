@@ -232,7 +232,8 @@ module "$leaf" Leaf number Mid 41
 reject 8
 grep -Fq 'Cyclic module imports' "$log"
 module "$leaf" Leaf number 'Side Side' 41
-reject 8
+reject 4
+grep -Fq "error[E004]: duplicate import of module 'Side'" "$log"
 module "$leaf" Leaf number Missing 41
 reject 4
 grep -Fq "error[E004]: imported module 'Missing' was not provided" "$log"
