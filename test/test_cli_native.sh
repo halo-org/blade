@@ -183,7 +183,9 @@ while IFS= read -r file; do
     if [ -n "$row" ]; then project "$blade" check; continue; fi
     if [ "$group" = library ]; then continue; fi
     case $file in
-        test/mutation/wc_oracle.blade) "$blade" check "$file" examples/wc.blade src/std/host.blade ;;
+        test/mutation/wc_oracle.blade)
+            change '(export app)' '(export app count-input)' <examples/wc.blade >"$tmp/wc.blade"
+            "$blade" check "$file" "$tmp/wc.blade" src/std/host.blade ;;
         test/property/wc.blade)
             change '(export app)' '(export Counts count app)' <examples/wc.blade >"$tmp/wc.blade"
             "$blade" check --std "$file" "$tmp/wc.blade" ;;

@@ -47,6 +47,45 @@ lower_bound() {
     "$d/lower-bound" "$1" "$2"
 }
 
+# Change a single cost within the same link row. Dev checks stack at
+# verification; audited Release must reject before publication.
+check_limit() {
+    cost=$1 fn=$2 source=$3; shift 3
+    lower_bound "$fn" "$cost" <"$source" >"$d/short"
+    for arg do
+        shift
+        if [ "$arg" = "$source" ]; then arg=$d/short; fi
+        set -- "$@" "$arg"
+    done
+    if [ "$cost" = steps ]; then
+        expect_status 53 "$cc" "$mode" --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
+        grep -Fxq "steps budget: $fn" "$d/error" || exit $?
+    else
+        if [ "$mode" = build ]; then
+            expect_status 8 "$cc" build --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
+        else
+            fresh_build "$d/small-dev" "$cc" "$mode" --nonfunc "$@"
+            verify_both 8 "$d/small-dev" 2>"$d/error"
+        fi
+        grep -Fq 'declared stack bound exceeded' "$d/error" || exit $?
+    fi
+    no_output "$d/rejected" || exit 1
+    controls=$((controls+1))
+}
+
+# Check each stack and step ceiling in a formatted module. As for
+# check_limit, the caller supplies cc, mode and a running controls count.
+check_limits() {
+    checked_module=$1; shift
+    start_controls=$controls
+    while IFS= read -r line; do
+        case $line in '  (fn '*) fn=${line#*fn }; fn=${fn%% *} ;; *) continue ;; esac
+        check_limit steps "$fn" "$checked_module" "$@"
+        check_limit stack "$fn" "$checked_module" "$@"
+    done <"$checked_module"
+    [ "$controls" -gt "$start_controls" ]
+}
+
 # Check the requested exit code independently in both verifier images.
 verify_both() (
     for verifier in "$bin/blade1" "$bin/blade_rel"; do

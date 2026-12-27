@@ -74,6 +74,11 @@ for budget in heap steps; do
     grep -Fx "$budget budget: main" "$d/log" >/dev/null
 done
 
+# Also drive every stack and step one below cost in the audited build.
+controls=3 mode=build
+check_limits "$core" "$core" "$adapter"
+check_limits "$adapter" "$core" "$adapter"
+
 # The core may not regain raw memory access, even in a private helper.
 while IFS= read -r line; do
     printf '%s\n' "$line"
@@ -157,5 +162,5 @@ for pos in 204 0x20c 0x21e 0x276 0x320 0x4830; do
     "$bin/image-fixture" "$((pos))" 255 <"$image" >"$bad"
     expect_status 255 "$bin/image-fixture" <"$bad"
 done
-printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d host_audits=4 guest_controls=6 budget_controls=3 image_controls=7 checks=%d\n' \
-    "$count" "$((2048 + 256 + 8 + count + 4 + 6 + 3 + 7))"
+printf 'image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=%d host_audits=4 guest_controls=6 budget_controls=%d image_controls=7 checks=%d\n' \
+    "$count" "$controls" "$((2048 + 256 + 8 + count + 4 + 6 + controls + 7))"

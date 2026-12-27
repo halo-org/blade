@@ -46,29 +46,10 @@ if [ "${1:-}" = --cli ]; then
     cli_module "$@"
 fi
 
-case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
-checks=0 replays=0 controls=0
-for f in src/std/host*.blade src/std/entry/*.blade test/blade/std_host*.blade; do
-    "$blade" fmt "$f" >"$d/fmt" || exit $?
-    cmp "$f" "$d/fmt" || exit $?
-done
-for f in examples/*.blade test/integration/cli/*.blade test/integration/portable/host.blade; do
-    expect_miss "unexpected OS operation in $f" grep -Eq 'linux|[(](read|write) [0-9]|[(](openat|close|argc|argv|mmap|syscall[0-9])' "$f"
-    grep -Fq '(uses Console' "$f" || exit $?
-    checks=$((checks+1))
-done
-
-printf '%s\n' 'D 0000000000000000 !' 'I 000000000000002a tick' \
-    'W 1122334455667788 test' 'E ffffffffffffffff 12345678901~' >"$d/expected"
-compile() {
-    fresh_build "$d/image" "$cc" "$mode" --nonfunc "$@"
-    verify_both 0 "$d/image"
-    checks=$((checks+2))
-}
-
 # Generate a closed, pure replay driver for each provider. The same input is
 # offered to a fresh state for every failure injection, never a shared cursor.
 fixture() {
+    trials=4
     input='"A b\n\nc"' consumed=6 chunk=65
     case $1 in
         wc) want='"2 3 6\n"' ;;
@@ -96,13 +77,13 @@ fixture() {
     cat <<'BLADE'
 (module Trial (pure) (export main) (import MemHost Replay)
   (fn trial (params (input (slice u8)) (want (slice u8)) (read-count u64)
-                    (chunk u64) (faults u64) (status u64)) unit
+                    (chunk u64) (faults u64) (capacity u64) (status u64)) unit
     (uses (read input want))
     (bounds (stack 110000) (steps 2300000000000000))
     (body
       (var out (array u8 512)) (var err (array u8 1))
       (put out (len want) 42) (put err 0 43)
-      (var m Memory (Memory input out err 0 0 0 chunk faults))
+      (var m Memory (Memory input (window out 0 capacity) err 0 0 0 chunk faults))
       (assert (== (replay (ref m)) status))
       (assert (== m.ip read-count)) (assert (== m.opos (len want)))
       (assert (== m.ep 0)) (assert (== (at err 0) 43))
@@ -123,19 +104,62 @@ BLADE
         adler32) echo '      (var adler (array u8 4)) (put adler 1 98) (put adler 3 98)' ;;
         utf8) echo '      (var valid (array u8 1)) (put valid 0 1)' ;;
     esac
-    printf '      (call trial %s %s %s %s 0 0)\n' "$input" "$want" "$consumed" "$chunk"
-    printf '      (call trial %s "" %s 65 2 1)\n' "$input" "$consumed"
+    printf '      (call trial %s %s %s %s 0 512 0)\n' "$input" "$want" "$consumed" "$chunk"
+    printf '      (call trial %s "" %s 65 2 512 1)\n' "$input" "$consumed"
     case $1 in
-        fizzbuzz) echo '      (call trial "" "" 0 0 0 1)' ;;
-        *) printf '      (call trial %s "" 0 65 1 1)\n' "$input" ;;
+        fizzbuzz) echo '      (call trial "" "" 0 0 0 512 1)' ;;
+        *) printf '      (call trial %s "" 0 65 1 512 1)\n' "$input" ;;
     esac
     case $1 in
         wc|b2sum|sha256sum|adler32)
-            printf '      (call trial %s (window %s 0 3) %s 3 0 1)\n' "$input" "$want" "$consumed" ;;
-        utf8) echo '      (var bad (array u8 1)) (put bad 0 255) (put valid 0 0) (call trial bad valid 1 65 0 0)' ;;
-        *) printf '      (call trial %s %s %s 2 0 0)\n' "$input" "$want" "$consumed" ;;
+            printf '      (call trial %s (window %s 0 3) %s 3 0 512 1)\n' "$input" "$want" "$consumed" ;;
+        utf8) echo '      (var bad (array u8 1)) (put bad 0 255) (put valid 0 0) (call trial bad valid 1 65 0 512 0)' ;;
+        *) printf '      (call trial %s %s %s 2 0 512 0)\n' "$input" "$want" "$consumed" ;;
+    esac
+    case $1 in
+        wc)
+            # Isolate TAB through CR and space between NUL word bytes.
+            # Split the last word across two reads without splitting output.
+            cat <<'BLADE'
+      (var boundaries (array u8 16))
+      (for i 0 5 (body (put boundaries (+ 1 (* i 2)) (u8 (+ 9 i)))))
+      (put boundaries 11 32)
+      (call trial boundaries "1 7 16\n" 16 13 0 512 0)
+BLADE
+            trials=5 ;;
+        fizzbuzz)
+            # Exhaust the sink at the first newline, Fizz and Buzz writes.
+            cat <<'BLADE'
+      (call trial "" "1" 0 1 0 1 1)
+      (call trial "" "1\n2\n" 0 1 0 4 1)
+      (call trial "" "1\n2\nFizz\n4\n" 0 1 0 11 1)
+BLADE
+            trials=7 ;;
     esac
     echo '      (return 0))))'
+}
+
+# Mutate the provider under the very same transcript and fault schedule.
+if [ "${1:-}" = --fixture ]; then fixture "$2"; exit; fi
+
+case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
+checks=0 replays=0 controls=0
+for f in src/std/host*.blade src/std/entry/*.blade test/blade/std_host*.blade; do
+    "$blade" fmt "$f" >"$d/fmt" || exit $?
+    cmp "$f" "$d/fmt" || exit $?
+done
+for f in examples/*.blade test/integration/cli/*.blade test/integration/portable/host.blade; do
+    expect_miss "unexpected OS operation in $f" grep -Eq 'linux|[(](read|write) [0-9]|[(](openat|close|argc|argv|mmap|syscall[0-9])' "$f"
+    grep -Fq '(uses Console' "$f" || exit $?
+    checks=$((checks+1))
+done
+
+printf '%s\n' 'D 0000000000000000 !' 'I 000000000000002a tick' \
+    'W 1122334455667788 test' 'E ffffffffffffffff 12345678901~' >"$d/expected"
+compile() {
+    fresh_build "$d/image" "$cc" "$mode" --nonfunc "$@"
+    verify_both 0 "$d/image"
+    checks=$((checks+2))
 }
 
 # Keep the unused error operation type-checked too. Neither an open application
@@ -154,38 +178,11 @@ while IFS= read -r line; do
     printf '%s\n' "$line" >>"$d/wrong"
 done <src/std/entry/host_linux.blade
 
-# Change a single cost within the same link row. Dev checks stack at
-# verification; audited Release must reject before publication.
-limit() {
-    cost=$1 fn=$2 source=$3; shift 3
-    lower_bound "$fn" "$cost" <"$source" >"$d/short"
-    for arg do
-        shift
-        if [ "$arg" = "$source" ]; then arg=$d/short; fi
-        set -- "$@" "$arg"
-    done
-    if [ "$cost" = steps ]; then
-        status 53 "$cc" "$mode" --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
-        grep -Fxq "steps budget: $fn" "$d/error" || exit $?
-    else
-        if [ "$mode" = build ]; then
-            status 8 "$cc" build --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
-        else
-            rm -f "$d/small-dev"
-            "$cc" "$mode" --nonfunc "$@" -o "$d/small-dev"
-            verify_both 8 "$d/small-dev" 2>"$d/error"
-        fi
-        grep -Fq 'declared stack bound exceeded' "$d/error" || exit $?
-    fi
-    [ ! -e "$d/rejected" ] || fail 'published underpriced handler'
-    controls=$((controls+1))
-}
-
 replay() {
     # The same two providers attain the entry ceilings for both bindings.
     case $name in hexdump) peak=steps ;; adler32) peak=stack ;; *) peak= ;; esac
     if [ -n "$peak" ]; then
-        limit "$peak" main src/std/entry/host_linux.blade "$@" \
+        check_limit "$peak" main src/std/entry/host_linux.blade "$@" \
             src/std/host.blade src/std/entry/host_linux.blade
     fi
     set -- "$@" src/std/host.blade src/std/host_data.blade src/std/host_mem.blade \
@@ -196,25 +193,21 @@ replay() {
     checks=$((checks+1))
     compile "$@"
     "$d/image"
-    replays=$((replays+4))
+    replays=$((replays+trials))
     if [ -n "$peak" ]; then
-        limit "$peak" replay src/std/entry/host_mem.blade "$@"
+        check_limit "$peak" replay src/std/entry/host_mem.blade "$@"
     fi
     # Memory transfers set the shared Stream and App bounds. The portable
     # host reaches both maxima with utf8, but only the stack peak with adler32.
     case $name in
         hexdump)
-            limit steps print-count src/std/entry/stream.blade "$@"
-            limit stack print-count src/std/entry/stream.blade "$@" ;;
+            check_limit steps print-count src/std/entry/stream.blade "$@"
+            check_limit stack print-count src/std/entry/stream.blade "$@" ;;
         adler32) return 0 ;;
     esac
     app=$1
     if [ "$name" = utf8 ]; then app=$2; fi
-    while IFS= read -r line; do
-        case $line in '  (fn '*) fn=${line#*fn }; fn=${fn%% *} ;; *) continue ;; esac
-        limit steps "$fn" "$app" "$@"
-        limit stack "$fn" "$app" "$@"
-    done <"$app"
+    check_limits "$app" "$@"
 }
 
 # Importing Host must not take over an unqualified Error from another module.

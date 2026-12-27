@@ -244,6 +244,9 @@ client=examples/meter/main.blade
 meter=examples/meter/meter.blade
 fresh_build "$d/meter" "$blade" build --nonfunc "$client" "$meter"
 "$d/meter"
+cc=$blade mode=build controls=0
+check_limits "$meter" "$client" "$meter"
+check_limits "$client" "$client" "$meter"
 change '(+ meter.ticks 1)' '(+ meter.ticks 2)' <"$meter" >"$d/invalid"
 status 6 "$blade" build --nonfunc "$client" "$d/invalid" -o "$d/rejected" 2>"$d/log"
 grep -Fq 'struct invariant tick' "$d/log"
@@ -252,5 +255,5 @@ change '(value (ref meter)) 100' 'meter.ticks 100' <"$client" >"$d/leak"
 status 23 "$blade" build --nonfunc "$d/leak" "$meter" -o "$d/rejected" 2>"$d/log"
 grep -Fq 'private record representation' "$d/log"
 no_output "$d/rejected"
-checks=$((checks + 3))
+checks=$((checks + 3 + controls))
 printf 'example_checks=%s\n' "$checks"
