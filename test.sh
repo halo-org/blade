@@ -37,6 +37,12 @@ build_witness() {
         test/mutation/witness.blade -o "$tmp/witness"
 }
 
+build_compiler_campaign() {
+    build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
+        test/blade/support.blade test/runner/process.blade test/mutation/compiler/watch.blade test/mutation/compiler/campaign.blade \
+        "test/mutation/compiler/$1.blade" -o "$tmp/$1"
+}
+
 start=$(now_ms)
 ./bootstrap.sh build
 boot=$(now_ms)
