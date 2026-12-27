@@ -3,7 +3,7 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
-mutation_groups='mutations mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri
+mutation_groups='mutations self1_arena mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri
                  mutate_http1 mutate_h2frame mutate_websocket mutate_mux mutate_dns mutate_compress mutate_netaddr
                  mutate_utf8 mutate_csv mutate_sexpr mutate_bytes mutate_token-1 mutate_token-2 mutate_html-1 mutate_html-2
                  mutate_checksum mutate_blake2s mutate_sha256 mutate_chacha20 mutate_trace mutate_fd_io
@@ -37,6 +37,12 @@ build_witness() {
         test/mutation/witness.blade -o "$tmp/witness"
 }
 
+build_compiler_campaign() {
+    build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
+        test/blade/support.blade test/runner/process.blade test/mutation/compiler/campaign.blade \
+        "test/mutation/compiler/$1.blade" -o "$tmp/$1"
+}
+
 start=$(now_ms)
 ./bootstrap.sh build
 boot=$(now_ms)
@@ -66,6 +72,7 @@ build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade sr
 set -f
 if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
     build_witness
+    build_compiler_campaign wave1
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
         test/blade/support.blade test/runner/process.blade test/mutation/models.blade test/mutation/campaign.blade -o "$tmp/campaign"
 fi
