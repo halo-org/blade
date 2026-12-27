@@ -1,8 +1,30 @@
 (module DirectAudit
-  (export static-request cost-report profile-report named-query inspect-instances
-    send-output compact public-view clause-view emit-clauses uncovered)
+  (export AuditStatus Evidence Punctuation static-request cost-report profile-report
+    named-query inspect-instances send-output compact public-view clause-view
+    emit-clauses uncovered)
   (import DirectContext DirectEffects DirectGenerics DirectProof DirectResources Check
     Diag Lex Normalize Parse TVal X64)
+
+  (enum AuditStatus u64
+    (Ok 0)
+    (Output 2)
+    (Invalid 4)
+    (Unproved 6)
+    (Capacity 9))
+
+  (enum Evidence u8
+    (Missing 0)
+    (Proved 1)
+    (Partial 3))
+
+  (enum Punctuation u8
+    (Newline 10)
+    (Space 32)
+    (Open 40)
+    (Close 41)
+    (Dot 46))
+
+  (const OffsetMask u64 0xffffffff)
 
   (fn inspect-instances (params (c (ref Driver)) (report bool)) unit
     (uses linux (write c))
@@ -41,23 +63,26 @@
 
     (body
       (let o c.out)
-      (when o.error (body (return 9)))
-      (let (mut pos) (type u64 0))
-      (while (< pos o.used)
-        (decreases (- o.used pos))
+      (when o.error (body (return AuditStatus.Capacity)))
+      (let (mut written) (type u64 0))
+      (while (< written o.used)
+        (decreases (- o.used written))
         (body
-          (let n (write 1 (window o.data pos (- o.used pos))))
-          (when (<= n 0) (body (return 2)))
-          (set! pos (+ pos (u64 n)))))
+          (let n (write 1 (window o.data written (- o.used written))))
+          (when (<= n 0) (body (return AuditStatus.Output)))
+          (set! written (+ written (u64 n)))))
 
       (let gap c.audit-gap)
-      (when (== gap 0) (body (return 0)))
-      (let k c.audit-kind)
-      (diag-header-item 6 "unproved exported " (token-label (u32 k)) " clause")
+      (when (== gap 0) (body (return AuditStatus.Ok)))
+      (let k (u32 c.audit-kind))
+      (diag-header-item AuditStatus.Unproved "unproved exported "
+        (token-label k) " clause")
       (let mark (at c.evidence gap))
       (let (mut note) (type (slice u8) "no replayable proof for this clause"))
-      (when (== mark 3) (body (set! note "proved at some sites but not all")))
-      (when (and (== k 49) (== mark 0))
+      (when (== mark Evidence.Partial)
+        (body
+          (set! note "proved at some sites but not all")))
+      (when (and (== k Tok.Requires) (== mark Evidence.Missing))
         (body
           (set! note "no caller evidence; include a caller in the audit")))
       (when (== k Tok.Inv)
@@ -68,7 +93,7 @@
           (diag-help note))
         (body
           (diag-node c gap note)))
-      (return 6)))
+      (return AuditStatus.Unproved)))
 
   (fn static-request (params (c (ref Driver)) (d u64)) u64
     (uses (read c))
@@ -109,14 +134,14 @@
     (body
       (let o c.out)
       (text o (word c (+ (source-owner c d) 1)))
-      (byte o 46)
+      (byte o Punctuation.Dot)
       (text o (word c (+ d 1)))
       (when (== (len c.costs) 0) (body (return unit)))
       (let frame (at c.costs d frame))
       (when (!= frame 0)
         (body
           (show-count o " (frame " frame)
-          (byte o 41)))
+          (byte o Punctuation.Close)))
       (return unit)))
 
   (fn cost-offset (params (c (ref Driver)) (node u64)) u64
@@ -172,7 +197,7 @@
               (cost-name c charge.target)
               (show-count o " (repeat " charge.repeat)
               (show-count o ") (at " (cost-offset c site))
-              (byte o 41)))))
+              (byte o Punctuation.Close)))))
       (return (text o "))"))))
 
   (fn cost-report (params (c (ref Driver)) (peaks (slice StackPeak))) u64
@@ -216,7 +241,7 @@
               (when (> cost.depth 1)
                 (body
                   (show-count o " (depth " cost.depth)
-                  (byte o 41)))
+                  (byte o Punctuation.Close)))
               (for i (last-child c d) (next c d)
                 (body
                   (let k (kind c i))
@@ -228,8 +253,8 @@
                       (show-count o ") (repeat " loop-cost.repeat)
                       (text o "))")))))
 
-              (byte o 41)
-              (byte o 10)))))
+              (byte o Punctuation.Close)
+              (byte o Punctuation.Newline)))))
 
       (return (send-output c))))
 
@@ -255,47 +280,67 @@
           (prefixed name prefix)
           (equal (window name start (- (len name) start)) (word c (+ d 1)))))))
 
+  (enum Blocker u64
+    (Accepted 0)
+    (ControlFlow 7)
+    (ConstantTime 8)
+    (Recursion 9)
+    (Stack 10)
+    (ConstantTimePolicy 11))
+
+  (enum FailureSlot u64
+    (Code 0)
+    (Function 1)
+    (Bound 2)
+    (Peak 3)
+    (Offset 4)
+    (Bytes 5))
+
+  (const ConstantTimePolicy u64 8)
+
   (fn profile-blocker (params (c (ref Driver)) (info (slice u64)) (count u64)) unit
     (uses (write c) (read info))
     (bounds (stack 304) (steps 34359738368))
 
     (body
       (let o c.out)
-      (let code (at info 0))
-      (let index (at info 1))
+      (let code (at info FailureSlot.Code))
+      (let index (at info FailureSlot.Function))
       (text o " (blocked ")
       (cond
-        (on (== code 7)
+        (on (== code Blocker.ControlFlow)
           (body
-            (if (== (at info 4) 0)
+            (if (== (at info FailureSlot.Offset) 0)
               (body
                 (text o "control-flow"))
               (body
-                (show-count o "compact-opcode (at " (at info 4))
+                (show-count o "compact-opcode (at " (at info FailureSlot.Offset))
                 (text o ") (prefix 0x")
                 (let digits "0123456789abcdef")
                 (for i 0 4
                   (body
-                    (let b (u8 (>> (at info 5) (* 8 i))))
+                    (let b (u8 (>> (at info FailureSlot.Bytes) (* 8 i))))
                     (byte o (at digits (>> b 4)))
                     (byte o (at digits (& b 15)))))
 
-                (byte o 41)))))
-        (on (or (== code 8) (== code 11)) (body (text o "constant-time")))
-        (on (== code 9) (body (text o "recursion")))
-        (on (== code 10)
+                (byte o Punctuation.Close)))))
+        (on (or (== code Blocker.ConstantTime) (== code Blocker.ConstantTimePolicy))
           (body
-            (show-count o "stack-budget (bound " (at info 2))
-            (show-count o ") (peak " (at info 3))
-            (byte o 41)))
-        (on (!= code 0) (body (show-count o "native-audit " code)))
+            (text o "constant-time")))
+        (on (== code Blocker.Recursion) (body (text o "recursion")))
+        (on (== code Blocker.Stack)
+          (body
+            (show-count o "stack-budget (bound " (at info FailureSlot.Bound))
+            (show-count o ") (peak " (at info FailureSlot.Peak))
+            (byte o Punctuation.Close)))
+        (on (!= code Blocker.Accepted) (body (show-count o "native-audit " code)))
         (body
           (text o c.release-gate)))
       (when (and (>= code 7) (<= code 10) (< index count))
         (body
-          (byte o 32)
+          (byte o Punctuation.Space)
           (cost-name c (at c.scratch index))))
-      (return (byte o 41))))
+      (return (byte o Punctuation.Close))))
 
   (fn profile-frame
     (params (c (ref Driver)) (d u64) (frame u64) (limit u64) (peak (ref StackPeak)))
@@ -306,9 +351,11 @@
     (body
       (let o c.out)
       (show-count o " (frame " frame)
-      (show-count o " (code-bytes " (- limit (& (at c.pc d) 0xffffffff)))
-      (byte o 41)
-      (when (== (machine-policy c d) 8) (body (text o " (constant-time)")))
+      (show-count o " (code-bytes " (- limit (& (at c.pc d) OffsetMask)))
+      (byte o Punctuation.Close)
+      (when (== (machine-policy c d) ConstantTimePolicy)
+        (body
+          (text o " (constant-time)")))
       (let paths (at c.vector-paths d))
       (text o " (simd")
       (when (!= (& paths VectorPath.Sse2) 0) (body (text o " sse2")))
@@ -342,7 +389,7 @@
                   (text o ") (trips dynamic")))
               (text o "))")))))
 
-      (return (byte o 41))))
+      (return (byte o Punctuation.Close))))
 
   (fn profile-report
     (params
@@ -380,20 +427,29 @@
               (let (mut limit) (type u64 end))
               (when (< (+ i 1) count)
                 (body
-                  (set! limit (& (at c.pc (at c.scratch (+ i 1))) 0xffffffff))))
+                  (set! limit (& (at c.pc (at c.scratch (+ i 1))) OffsetMask))))
               (profile-frame c d (+ i 1) limit (ref (at peaks i)))))))
 
       (when (not found)
         (body
-          (diag-header-item 4 "no concrete native function " name "")
-          (return 4)))
+          (diag-header-item AuditStatus.Invalid "no concrete native function " name "")
+          (return AuditStatus.Invalid)))
       (text o ")\n")
       (let status (send-output c))
-      (when (== status 9)
+      (when (== status AuditStatus.Capacity)
         (body
-          (diag-header 9 "inspection exceeds 4 MiB output limit")))
-      (when (== status 2) (body (diag-header 2 "could not write inspection to stdout")))
+          (diag-header AuditStatus.Capacity "inspection exceeds 4 MiB output limit")))
+      (when (== status AuditStatus.Output)
+        (body
+          (diag-header AuditStatus.Output "could not write inspection to stdout")))
       (return status)))
+
+  (enum Truth u64
+    (Unknown 0)
+    (False 1)
+    (True 2))
+
+  (const TruthPairSum u64 3)
 
   (fn truth (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -403,58 +459,62 @@
       (let k (kind c i))
       (let a (+ i 1))
       (let end (next c i))
-      (when (== k Tok.False) (body (return 1)))
-      (when (== k Tok.True) (body (return 2)))
-      (when (>= a end) (body (return 0)))
+      (when (== k Tok.False) (body (return Truth.False)))
+      (when (== k Tok.True) (body (return Truth.True)))
+      (when (>= a end) (body (return Truth.Unknown)))
       (let (mut x) (type u64 (at c.pc a)))
-      (when (and (== k 42) (!= x 0)) (body (return (- 3 x))))
+      (when (and (== k Tok.Not) (!= x Truth.Unknown))
+        (body
+          (return (- TruthPairSum x))))
       (let b (next c a))
-      (when (or (>= b end) (!= (next c b) end)) (body (return 0)))
+      (when (or (>= b end) (!= (next c b) end)) (body (return Truth.Unknown)))
       (let y (at c.pc b))
       (let implies (and (== k Tok.Head) (equal (word c i) "implies")))
-      (when (or (or (== k 15) (== k 44)) implies)
+      (when (or (or (== k Tok.And) (== k Tok.Or)) implies)
         (body
-          (when (and implies (equivalent c a b)) (body (return 2)))
+          (when (and implies (equivalent c a b)) (body (return Truth.True)))
           (when (not implies)
             (body
               (when
                 (or
-                  (and (== (kind c a) 42) (equivalent c (+ a 1) b))
-                  (and (== (kind c b) 42) (equivalent c a (+ b 1))))
+                  (and (== (kind c a) Tok.Not) (equivalent c (+ a 1) b))
+                  (and (== (kind c b) Tok.Not) (equivalent c a (+ b 1))))
                 (body
-                  (if (== k 15)
+                  (if (== k Tok.And)
                     (body
-                      (return 1))
+                      (return Truth.False))
                     (body
-                      (return 2)))))))
-          (when (and implies (!= x 0)) (body (set! x (- 3 x))))
-          (let (mut decisive) (type u64 2))
-          (when (== k 15) (body (set! decisive 1)))
+                      (return Truth.True)))))))
+          (when (and implies (!= x Truth.Unknown)) (body (set! x (- TruthPairSum x))))
+          (let (mut decisive) (type u64 Truth.True))
+          (when (== k Tok.And) (body (set! decisive Truth.False)))
           (when (or (== x decisive) (== y decisive)) (body (return decisive)))
           (when (== x y) (body (return x)))
-          (return 0)))
-      (when (or (== k 0) (and (and (>= k 7) (<= k 12)) (!= k 8)))
+          (return Truth.Unknown)))
+      (when (or (== k Tok.Ne) (and (and (>= k Tok.Lt) (<= k Tok.Ge)) (!= k Tok.Shl)))
         (body
           (when (equivalent c a b)
             (body
-              (when (or (== k 0) (or (== k 7) (== k 11))) (body (return 1)))
-              (return 2)))
+              (when (or (== k Tok.Ne) (or (== k Tok.Lt) (== k Tok.Gt)))
+                (body
+                  (return Truth.False)))
+              (return Truth.True)))
           (when (and (== (kind c a) Tok.Integer) (== (kind c b) Tok.Integer))
             (body
               (let left (number c a))
               (let right (number c b))
-              (when (and (== k 0) (!= left right)) (body (return 2)))
-              (when (and (== k 7) (< left right)) (body (return 2)))
-              (when (and (== k 9) (<= left right)) (body (return 2)))
-              (when (and (== k 10) (== left right)) (body (return 2)))
-              (when (and (== k 11) (> left right)) (body (return 2)))
-              (when (and (== k 12) (>= left right)) (body (return 2)))
-              (return 1)))
-          (when (and (!= x 0) (!= y 0))
+              (when (and (== k Tok.Ne) (!= left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Lt) (< left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Le) (<= left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Eq) (== left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Gt) (> left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Ge) (>= left right)) (body (return Truth.True)))
+              (return Truth.False)))
+          (when (and (!= x Truth.Unknown) (!= y Truth.Unknown))
             (body
-              (when (== k 10) (body (return (+ 1 (u64 (== x y))))))
-              (when (== k 0) (body (return (+ 1 (u64 (!= x y))))))))))
-      (return 0)))
+              (when (== k Tok.Eq) (body (return (+ 1 (u64 (== x y))))))
+              (when (== k Tok.Ne) (body (return (+ 1 (u64 (!= x y))))))))))
+      (return Truth.Unknown)))
 
   (fn contract (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
@@ -464,7 +524,7 @@
       (let i (slot c d Tok.Spec))
       (when (== i 0)
         (body
-          (diag-header-item 4 "exported function "
+          (diag-header-item AuditStatus.Invalid "exported function "
             (word c (+ d 1)) " is missing a '(spec ...)' contract")
           (diag-node c (+ d 1) "no '(spec (ensures ...))' declared")
           (diag-help
@@ -475,7 +535,7 @@
       (let span (- end i))
       (when (or (> span 256) (> span (* 4 (- i d))))
         (body
-          (diag-header-item 4 "contract on "
+          (diag-header-item AuditStatus.Invalid "contract on "
             (word c (+ d 1)) " exceeds maximum AST size for audit")
           (diag-node c i "specification too large")
           (diag-help
@@ -493,7 +553,7 @@
 
       (when (or (> bytes 2048) (> bytes (* 4 header-bytes)))
         (body
-          (diag-header-item 4 "contract on "
+          (diag-header-item AuditStatus.Invalid "contract on "
             (word c (+ d 1)) " exceeds maximum text size for audit")
           (diag-node c i "specification text too large")
           (diag-help "keep '(spec ...)' at most 2048 bytes and 4x signature text")
@@ -512,9 +572,10 @@
       (while (< x post)
         (decreases (- post x))
         (body
-          (when (== (at c.pc x) 1)
+          (when (== (at c.pc x) Truth.False)
             (body
-              (diag-header-item 4 "unsatisfiable precondition in " (word c (+ d 1)) "")
+              (diag-header-item AuditStatus.Invalid "unsatisfiable precondition in "
+                (word c (+ d 1)) "")
               (diag-node c x "precondition simplifies to false")
               (diag-help "remove or fix the trivially false '(requires ...)' clause")
               (die-note-core c (+ d 1))
@@ -525,9 +586,10 @@
       (while (< x end)
         (decreases (- end x))
         (body
-          (when (!= (at c.pc x) 0)
+          (when (!= (at c.pc x) Truth.Unknown)
             (body
-              (diag-header-item 4 "trivial or tautological postcondition in "
+              (diag-header-item AuditStatus.Invalid
+                "trivial or tautological postcondition in "
                 (word c (+ d 1)) "")
               (diag-node c x "postcondition is syntactically constant")
               (diag-help
@@ -555,9 +617,13 @@
           (return (!= (at c.symbol (- i 2)) 0))))
       (when (and c.signature (== k Tok.Bounds)) (body (return true)))
       (when (or (== k Tok.Proof) (== k Tok.Body)) (body (return true)))
-      (when (and (== k 59) (== count 1)) (body (return true)))
-      (when (and (== k 32) (== count 2)) (body (return (== (number c (+ i 1)) 0))))
-      (when (and (== k 49) (== count 2)) (body (return (== (kind c (+ i 1)) Tok.True))))
+      (when (and (== k Tok.Uses) (== count 1)) (body (return true)))
+      (when (and (== k Tok.Heap) (== count 2))
+        (body
+          (return (== (number c (+ i 1)) 0))))
+      (when (and (== k Tok.Requires) (== count 2))
+        (body
+          (return (== (kind c (+ i 1)) Tok.True))))
       (return false)))
 
   (fn table-items (params (c (ref Driver)) (d u64) (id u64)) unit
@@ -568,15 +634,15 @@
       (let item (primitive (word c (+ d 3))))
       (let width (<< (u64 1) (- item 2)))
       (let count (number c (+ d 4)))
-      (let (mut pos) (type u64 (- (at c.nodes id flat) FoldedTable)))
+      (let (mut cursor) (type u64 (- (at c.nodes id flat) FoldedTable)))
       (text c.out "items")
       (for i 0 count
         (body
           (let (mut value) (type u64 0))
           (for j 0 width
             (body
-              (set! value (| value (<< (u64 (at c.source pos)) (* j 8))))
-              (set! pos (+ pos 1))))
+              (set! value (| value (<< (u64 (at c.source cursor)) (* j 8))))
+              (set! cursor (+ cursor 1))))
 
           (show-count c.out " " value)))
 
@@ -623,9 +689,9 @@
                 (body
                   (if (and (> depth 0) (== i (at dots (- depth 1))))
                     (body
-                      (byte o 46))
+                      (byte o Punctuation.Dot))
                     (body
-                      (byte o 32)))))
+                      (byte o Punctuation.Space)))))
               (set! space true)
               (let indexed (and (== k Tok.Field) (== (kind c (+ i 1)) Tok.At)))
               (when (and (is-head k) (!= k Tok.Meta))
@@ -647,7 +713,7 @@
                       (set! (at dots depth) (next c (+ i 1)))
                       (set! space false))
                     (body
-                      (byte o 40)))
+                      (byte o Punctuation.Open)))
                   (set! depth (+ depth 1))))
               (when space
                 (body
@@ -688,9 +754,9 @@
             (decreases depth)
             (body
               (set! depth (- depth 1))
-              (when (== (at dots depth) 0) (body (byte o 41)))))))
+              (when (== (at dots depth) 0) (body (byte o Punctuation.Close)))))))
 
-      (byte o 10)
+      (byte o Punctuation.Newline)
       (return unit)))
 
   (fn declared (params (c (ref Driver)) (n u64) (s (slice u8))) bool
@@ -742,13 +808,13 @@
             (body
               (when (not (declared c n (window s 6 (- (len s) 6))))
                 (body
-                  (diag-header-item 4 "unknown axiom reference " s "")
+                  (diag-header-item AuditStatus.Invalid "unknown axiom reference " s "")
                   (diag-node c i "axiom is not declared in this module or its imports")
                   (diag-help
                     "declare '(axiom ...)' or import the module that defines it")
                   (die-note-core c i)
                   (return false)))))
-          (when (or (== k Tok.Head) (or (== k 22) (== k 23)))
+          (when (or (== k Tok.Head) (or (== k Tok.By) (== k Tok.Call)))
             (body
               (let (mut marker) (type u64 i))
               (when (!= k Tok.Head) (body (set! marker (+ i 1))))
@@ -756,7 +822,8 @@
               (when
                 (or (equal key "assume") (or (equal key "admit") (equal key "sorry")))
                 (body
-                  (diag-header-item 4 "forbidden unproven proof step " key "")
+                  (diag-header-item AuditStatus.Invalid "forbidden unproven proof step "
+                    key "")
                   (diag-node c marker "unjustified proof step rejected by audit")
                   (diag-help
                     "replace with a valid proof or an explicit '(by trust <axiom>)' referencing a declared axiom")
@@ -767,7 +834,7 @@
                 (body
                   (when (>= (+ marker 1) (next c i))
                     (body
-                      (diag-header-item 4 "empty " key
+                      (diag-header-item AuditStatus.Invalid "empty " key
                         " clause requires at least one axiom name")
                       (diag-node c marker "missing axiom name")
                       (die-note-core c marker)
@@ -778,7 +845,7 @@
                       (when
                         (or (!= (kind c j) Tok.Name) (not (declared c n (word c j))))
                         (body
-                          (diag-header-item 4 "unknown axiom "
+                          (diag-header-item AuditStatus.Invalid "unknown axiom "
                             (word c j) " in trust/depends clause")
                           (diag-node c j "axiom is not declared in the import closure")
                           (diag-help
@@ -835,21 +902,21 @@
                     (body
                       (text o " (ambiguous ")))
                   (text o (word c i))
-                  (byte o 41)))))
+                  (byte o Punctuation.Close)))))
 
           (let (mut d) (type u64 (next c imports)))
           (while (and (< d (next c m)) (== (kind c d) Tok.Axiom))
             (decreases (- (next c m) d))
             (body
-              (byte o 32)
+              (byte o Punctuation.Space)
               (text o (word c (+ m 1)))
-              (byte o 46)
+              (byte o Punctuation.Dot)
               (text o (word c (+ d 1)))
               (set! d (next c d))))
 
           (set! j (+ j 1))))
 
-      (byte o 10)
+      (byte o Punctuation.Newline)
       (return (references c root n))))
 
   (fn public-view (params (c (ref Driver)) (m u64)) bool
@@ -865,7 +932,7 @@
       (let first (next c (next c exports)))
       (text o "module ")
       (text o (word c (+ m 1)))
-      (byte o 10)
+      (byte o Punctuation.Newline)
       (for i (+ exports 1) (next c exports)
         (invariant (<= i (next c exports)))
         (body
@@ -874,14 +941,14 @@
           (while (< k (next c m))
             (decreases (- (next c m) k))
             (body
-              (when (and (!= (kind c k) 39) (same c (+ k 1) i))
+              (when (and (!= (kind c k) Tok.Meta) (same c (+ k 1) i))
                 (body
                   (set! found true)))
               (set! k (next c k))))
 
           (when (not found)
             (body
-              (diag-header-item 4 "exported symbol "
+              (diag-header-item AuditStatus.Invalid "exported symbol "
                 (word c i) " is not declared in this module")
               (diag-node c i "no matching declaration in module")
               (diag-help
@@ -896,22 +963,23 @@
           (let k (kind c d))
           (when (and (== k Tok.Struct) (not (invariant-fields c.source c.nodes d)))
             (body
-              (diag-header-item 4 "struct invariant on "
+              (diag-header-item AuditStatus.Invalid "struct invariant on "
                 (word c (+ d 1)) " references an undeclared field")
               (diag-node c (+ d 5) "unknown field in '(inv ...)'")
               (diag-node-sec c (+ d 1) "struct declared here")
               (diag-help "only fields declared on 'self' may appear in '(inv ...)'")
               (die-note-core c (+ d 1))
               (return false)))
-          (when (!= k 39)
+          (when (!= k Tok.Meta)
             (body
               (let (mut earlier) (type u64 first))
               (while (< earlier d)
                 (decreases (- d earlier))
                 (body
-                  (when (and (!= (kind c earlier) 39) (same c (+ earlier 1) (+ d 1)))
+                  (when
+                    (and (!= (kind c earlier) Tok.Meta) (same c (+ earlier 1) (+ d 1)))
                     (body
-                      (diag-header-item 4 "duplicate declaration "
+                      (diag-header-item AuditStatus.Invalid "duplicate declaration "
                         (word c (+ d 1)) " in module")
                       (diag-node c (+ d 1) "redefined here")
                       (diag-node-sec c (+ earlier 1) "first defined here")
@@ -933,9 +1001,9 @@
                     (body
                       (text o "open ")
                       (text o (word c (+ m 1)))
-                      (byte o 46)
+                      (byte o Punctuation.Dot)
                       (text o (word c (+ d 1)))
-                      (byte o 10)))
+                      (byte o Punctuation.Newline)))
                   (compact c d)))))
           (set! d (next c d))))
 
@@ -955,14 +1023,17 @@
       (ensures
         (implies
           (!= result 0)
-          (and (>= result id) (< result (next c id)) (!= (at c.evidence result) 1)))))
+          (and
+            (>= result id)
+            (< result (next c id))
+            (!= (at c.evidence result) Evidence.Proved)))))
 
     (body
       (let (mut i) (type u64 id))
       (while (< i (next c id))
         (decreases (- (next c id) i))
         (body
-          (when (and (!= (kind c i) Tok.And) (!= (at c.evidence i) 1))
+          (when (and (!= (kind c i) Tok.And) (!= (at c.evidence i) Evidence.Proved))
             (body
               (return i)))
           (set! i (next-conjunct c i))))
@@ -997,7 +1068,7 @@
                   (set! counts.bounds-count (+ counts.bounds-count 1)))
                 (body
                   (set! counts.unproved (+ counts.unproved 1))
-                  (when (and exported (!= k 35))
+                  (when (and exported (!= k Tok.Invariant))
                     (body
                       (when (and c.strict-audit (== counts.exports 0))
                         (body
@@ -1075,7 +1146,7 @@
           (when (== d 0) (body (return unit)))
           (text o "open ")
           (text o (word c (+ (owner c d) 1)))
-          (byte o 46)
+          (byte o Punctuation.Dot)
           (text o (word c (+ d 1)))
           (text o " (not verified)\n")
           (let spec-id (slot c d Tok.Spec))
@@ -1092,11 +1163,11 @@
       (let o c.out)
       (let root (owner c e))
       (let exported (contains c (+ root 2) (+ e 1)))
-      (let (mut op) (type u64 (+ e 2)))
-      (while (< op (next c e))
-        (decreases (- (next c e) op))
+      (let (mut operation) (type u64 (+ e 2)))
+      (while (< operation (next c e))
+        (decreases (- (next c e) operation))
         (body
-          (let spec-id (slot c op Tok.Spec))
+          (let spec-id (slot c operation Tok.Spec))
           (when (!= spec-id 0)
             (body
               (if exported
@@ -1105,18 +1176,18 @@
                 (body
                   (text o "private op ")))
               (text o (word c (+ root 1)))
-              (byte o 46)
+              (byte o Punctuation.Dot)
               (text o (word c (+ e 1)))
-              (byte o 46)
-              (text o (word c (+ op 1)))
-              (let calls (at c.flow (+ op 1)))
-              (let exits (at c.flow (+ op 2)))
-              (show-count o " handlers=" (at c.flow op))
+              (byte o Punctuation.Dot)
+              (text o (word c (+ operation 1)))
+              (let calls (at c.flow (+ operation 1)))
+              (let exits (at c.flow (+ operation 2)))
+              (show-count o " handlers=" (at c.flow operation))
               (show-count o " calls=" calls)
               (show-count o " normal_exits=" exits)
-              (byte o 10)
+              (byte o Punctuation.Newline)
               (show-spec c spec-id exported counts)))
-          (set! op (next c op))))
+          (set! operation (next c operation))))
 
       (return unit)))
 
@@ -1140,20 +1211,20 @@
             (body
               (text o "instance ")
               (text o (word c (+ (owner c d) 1)))
-              (byte o 46)
+              (byte o Punctuation.Dot)
               (text o (word c (+ d 1)))
               (when (== (kind c d) Tok.Enum)
                 (body
                   (show-count o " size=" (>> (at c.pc d) 8))
                   (show-count o " align=" (& (at c.pc d) 255))))
-              (byte o 32)
+              (byte o Punctuation.Space)
               (compact c d)))
           (when (== (kind c d) Tok.Effect) (body (op-report c d (ref counts))))
           (when (== (kind c d) Tok.Generic)
             (body
               (text o "template ")
               (text o (word c (+ (owner c d) 1)))
-              (byte o 46)
+              (byte o Punctuation.Dot)
               (text o (word c (+ d 1)))
               (text o " (not verified)\n")))
           (when
@@ -1174,11 +1245,11 @@
                   (text o "handler"))
                 (body
                   (text o (word c d))))
-              (byte o 32)
+              (byte o Punctuation.Space)
               (text o (word c (+ root 1)))
-              (byte o 46)
+              (byte o Punctuation.Dot)
               (text o (word c (+ (public-record c d) 1)))
-              (byte o 10)
+              (byte o Punctuation.Newline)
               (for i (+ d 1) (next c d)
                 (body
                   (let k (kind c i))
@@ -1186,10 +1257,10 @@
                     (or
                       (or (== k Tok.Inv) (== k Tok.Bounds))
                       (or
-                        (== k 35)
+                        (== k Tok.Invariant)
                         (and
                           (== (method-spec c d) 0)
-                          (or (== k 49) (== k Tok.Ensures)))))
+                          (or (== k Tok.Requires) (== k Tok.Ensures)))))
                     (body
                       (show-clauses c i exported (ref counts))))))))))
 
@@ -1197,5 +1268,5 @@
       (show-count o " unproved_clauses=" counts.unproved)
       (show-count o " unproved_export_clauses=" counts.exports)
       (show-count o " unproved_bounds=" counts.bounds-count)
-      (byte o 10)
+      (byte o Punctuation.Newline)
       (return unit))))
