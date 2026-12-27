@@ -147,11 +147,15 @@ measure() {
     median_ns $times
 }
 
-# Both drivers consume the same checked measurements. Format each trial
-# median through native_row instead of reparsing run_native's table.
+# Both drivers check the same samples. Never substitute a raw image for a
+# refused build, or report GCC timings for a workload we could not measure.
 native_rows() {
-    compiler=$1 trials=$2
-    passed=0
+    compiler=$1 trials=$2 mode=$3 workload=${4:-}
+    case $mode in
+        build) native_label='build (checked)' native_section=native_build ;;
+        --mode=release) native_label='--mode=release (raw, no final audit)' native_section=native ;;
+    esac
+    passed=0 refused=0 total=0
     seen=' '
     while read -r name expected; do
         case $name in ''|*[!a-z0-9_]*) die "invalid workload: $name" ;; esac
@@ -159,10 +163,19 @@ native_rows() {
         case $expected in ''|*[!a-f0-9]*) die "$name: invalid checksum" ;; esac
         [ "${#expected}" -eq 16 ] || die "$name: invalid checksum length"
         seen="$seen$name "
-        "$compiler" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
-            bench/blade/lib/*.blade -o "$tmp/native-$name" || die "$name: compilation failed"
-        elapsed=$(measure "$tmp/native-$name")
-        size=$(file_bytes "$tmp/native-$name")
+        total=$((total+1))
+        [ -z "$workload" ] || [ "$workload" = "$name" ] || continue
+        image=$tmp/native-$name
+        "$compiler" "$mode" "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
+            bench/blade/lib/*.blade -o "$image" || {
+            [ "$mode:$?" = build:8 ] && [ ! -e "$image" ] && [ ! -L "$image" ] ||
+                die "$name: compilation failed"
+            refused_row "$name"
+            refused=$((refused+1))
+            continue
+        }
+        elapsed=$(measure "$image")
+        size=$(file_bytes "$image")
         blade_ms=$(ms "$elapsed")
         set -- "$name" "$size" "$blade_ms" "$expected"
         if [ "$compare" = yes ]; then
@@ -176,5 +189,9 @@ native_rows() {
         passed=$((passed+1))
     done <bench/blade/checksums.txt
     [ -z "$name$expected" ] || die 'truncated checksum list'
-    [ "$passed" -eq 8 ] || die "only ran $passed of 8 workloads"
+    [ "$total" -eq 8 ] || die "expected 8 workloads, got $total"
+    if [ -n "$workload" ]; then total=1; fi
+    [ "$((passed+refused))" -eq "$total" ] || die "unknown workload: $workload"
+    native_summary="$passed/$total checksums verified"
+    if [ "$refused" -gt 0 ]; then native_summary="$native_summary, $refused refused"; fi
 }

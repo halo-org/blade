@@ -9,6 +9,7 @@ die() { printf 'scoreboard: %s\n' "$*" >&2; exit 1; }
 samples=3
 cache=no
 native=no
+native_mode=--mode=release
 compare=no
 wasm=no
 format=table
@@ -19,18 +20,21 @@ while [ "$#" -gt 0 ]; do
         --samples) shift; samples=${1:-} ;;
         --cache) cache=yes ;;
         --native) native=yes ;;
+        --checked) native=yes; native_mode=build ;;
         --compare-c) native=yes; compare=yes ;;
         --wasm32) wasm=yes ;;
         --csv) format=csv ;;
         --json) format=json ;;
         -h|--help)
             printf '%s\n' \
-                'Usage: bench/scoreboard.sh [--cpu ID] [--samples N] [--cache] [--native] [--compare-c] [--wasm32] [--csv|--json]' \
+                'Usage: bench/scoreboard.sh [--cpu ID] [--samples N] [--cache] [--native] [--checked] [--compare-c] [--wasm32] [--csv|--json]' \
                 'Rebuild from seeds in a new directory. Pin to first allowed CPU if possible.' \
                 'Cold bootstrap: one run (Linux uptime, 10 ms resolution), both fixed points.' \
                 'Self-compile: median of N runs per mode (default 3), monotonic wall clock.' \
                 '--cache: time Release rebuilds after priming a private proof cache.' \
-                '--native: run 8 checksum-checked workloads (warmup + 5 samples; 800 MB).' \
+                '--native: raw --mode=release, no final audit (8 workloads, warmup + 5 samples; 800 MB).' \
+                '--checked: run native workloads with blade build instead. No timings on audit refusal.' \
+                'Native sections: native (raw), native_build (checked), native_refused.' \
                 '--compare-c: include native workloads, GCC -O3 times and GCC ms / Blade ms.' \
                 '--wasm32: compare 8 canonical modules with Clang -Oz in V8 (Node, Wasm linker).' \
                 'LOC includes blanks. Skip build/, tmp/, symlinks and hidden paths.' \
@@ -190,10 +194,11 @@ done
 
 native_row() {
     ratio=${6:--}
-    printf 'native %s %s %s %s 5 - %s %s\n' "$1" "$2" "$3" "$4" "${5:--}" "${ratio%x}" >>"$tmp/rows"
+    printf '%s %s %s %s %s 5 - %s %s\n' "$native_section" "$1" "$2" "$3" "$4" "${5:--}" "${ratio%x}" >>"$tmp/rows"
 }
+refused_row() { printf 'native_refused %s - - - -\n' "$1" >>"$tmp/rows"; }
 if [ "$native" = yes ]; then
-    native_rows "$tmp/blade_rel" 1 >"$tmp/native"
+    native_rows "$tmp/blade_rel" 1 "$native_mode" >"$tmp/native"
     [ ! -s "$tmp/native" ] || die 'unexpected output from native tools'
 fi
 
@@ -220,7 +225,9 @@ case $format in
     json) printf '[' ;;
     csv) (set -- $columns; IFS=,; printf '%s\n' "$*") ;;
     table)
-        printf 'Blade scoreboard  CPU: %s  Dev/Release fixed points: exact\n' "$cpu"
+        printf 'Blade scoreboard  CPU: %s  Dev/Release fixed points: exact' "$cpu"
+        if [ "$native" = yes ]; then printf '  Native: %s' "$native_label"; fi
+        printf '\n'
         printf "$row" section name count bytes ms checksum samples
         if [ "$compare" = yes ]; then printf ' %13s %9s' gcc-O3-ms speedup; fi
         if [ "$wasm" = yes ]; then printf ' %14s' clang-Oz-bytes; fi
@@ -261,6 +268,6 @@ while read -r section name bytes elapsed hash n total gcc ratio clang; do
 done <"$tmp/rows"
 if [ "$format" = json ]; then printf '\n]\n'; fi
 if [ "$format" = table ]; then
-    if [ "$native" = yes ]; then printf '8/8 checksums verified\n'; fi
+    if [ "$native" = yes ]; then printf '%s\n' "$native_summary"; fi
     if [ "$wasm" = yes ]; then printf 'V8: 8/8 checksums and stage-0/Dev/Release encodings verified\n'; fi
 fi
