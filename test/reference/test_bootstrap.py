@@ -186,6 +186,31 @@ def operand_cases(tmp, compiler):
         run(out, expected=255)
 
 
+def expression_cases(tmp, compiler):
+    # Run only after the seed-only fixed points. The C model neither reads
+    # the Blade source nor supplies any artifact to bootstrap.sh.
+    base = ROOT / 'test' / 'reference' / 'expressions'
+    reference = tmp / 'reference'
+    checked('cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-pedantic',
+            base.with_suffix('.c'), '-o', reference)
+    expected = checked(reference).stdout
+    assert len(expected) == 1024 * 8
+    source = base.with_suffix('.blade')
+    text = source.read_text()
+    call = '(mix (mut-ref p.left) (mut-ref p.right))'
+    assert text.count(call) == 1
+    invalid = tmp / 'overlap.blade'
+    invalid.write_text(text.replace(call, call.replace('p.right', 'p.left')))
+    for tier in ('--mode=dev', '--mode=release', 'build'):
+        out = tmp / f'expr-{tier}'
+        run(compiler, tier, source, '-o', out)
+        assert checked(out).stdout == expected, tier
+        out.unlink()
+        refused = checked(compiler, tier, invalid, '-o', out, status=24, error=None)
+        assert b'error[E024]' in refused.stderr and not out.exists() and not out.is_symlink()
+    print('expression_cross_checks=3072 overlapping_loans_rejected=3')
+
+
 def check_replay(tmp, compiler):
     def reject_mutant(original, changed, status, *program):
         mutated, altered = tmp / original.name, tmp / 'altered'
@@ -255,6 +280,7 @@ def test_bootstrap(samples=1):
         lookup_cases(tmp, root / 'lisp0')
         operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
+        expression_cases(tmp, root / 'blade_rel')
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
             image = images[name]
