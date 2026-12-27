@@ -46,29 +46,35 @@
       (when (== hi 0) (body (return 0)))
       (return (btree-range tree lo (- hi 1) keys values))))
 
-  (fn compare-entry (params (expected BEntry) (actual BEntry)) Comparison
-    (uses (read expected actual))
-    (bounds (stack 80) (steps 64))
+  (fn compare-entry (params (expected BEntry) (actual BEntry) (o (ref Observation)))
+    Comparison
+    (uses (read expected actual) (write o))
+    (bounds (stack 160) (steps 256))
 
     (body
+      (call sample o (u64 actual.found))
       (when (!= expected.found actual.found)
         (body
           (return (Comparison (u64 expected.found) (u64 actual.found)))))
+      (call sample o actual.key)
       (when (!= expected.key actual.key)
         (body
           (return (Comparison expected.key actual.key))))
+      (call sample o actual.value)
       (return (Comparison expected.value actual.value))))
 
-  (fn ordered (params (tree (ref BTree)) (slots (slice BEntry)) (key u64)) Comparison
-    (uses (read tree slots))
-    (bounds (stack 1536) (steps 18200))
+  (fn ordered
+    (params (tree (ref BTree)) (slots (slice BEntry)) (key u64) (o (ref Observation)))
+    Comparison
+    (uses (read tree slots) (write o))
+    (bounds (stack 1536) (steps 23000))
 
     (body
       (var keys (array u64 32))
       (var values (array u64 32))
       (let count (btree-range tree 0 key keys values))
       (let exact (btree-get tree key))
-      (let lookup (compare-entry (at slots key) exact))
+      (let lookup (compare-entry (at slots key) exact o))
       (when (!= lookup.expected lookup.actual) (body (return lookup)))
       (var size u64 0)
       (var prefix u64 0)
@@ -81,24 +87,30 @@
               (set! size (+ size 1))
               (when (<= i key)
                 (body
+                  (call sample o (select (>= prefix count) count (+ prefix 1)))
                   (when (>= prefix count)
                     (body
                       (return (Comparison (+ prefix 1) count))))
                   (let k (at keys prefix))
                   (let v (at values prefix))
+                  (call sample o k)
                   (when (!= k i) (body (return (Comparison i k))))
+                  (call sample o v)
                   (when (!= v entry.value) (body (return (Comparison entry.value v))))
                   (set! prefix (+ prefix 1))))
               (when (and (>= i key) (not first.found)) (body (set! first entry)))))))
 
+      (call sample o count)
       (when (!= count prefix) (body (return (Comparison prefix count))))
       (let actual (btree-len tree))
+      (call sample o actual)
       (when (!= size actual) (body (return (Comparison size actual))))
-      (return (compare-entry first (btree-lower-bound tree key)))))
+      (return (compare-entry first (btree-lower-bound tree key) o))))
 
-  (fn matches (params (trace (slice u64)) (pool (mut-slice u64))) Comparison
-    (uses (read trace) (write pool))
-    (bounds (stack 2560) (steps 1650000))
+  (fn observe-tree
+    (params (trace (slice u64)) (pool (mut-slice u64)) (o (ref Observation))) Comparison
+    (uses (read trace) (write pool o))
+    (bounds (stack 2560) (steps 2000000))
 
     (body
       (var tree BTree (btree-init pool))
@@ -123,15 +135,46 @@
               (set! changed (btree-remove (ref tree) key)))
             (body
               (set! changed (btree-insert (ref tree) key value))))
+          (call sample o (u64 changed))
           (when (!= expected changed)
             (body
               (return (Comparison (u64 expected) (u64 changed)))))
-          (let check (ordered (ref tree) slots key))
+          (let check (ordered (ref tree) slots key o))
           (when (!= check.expected check.actual) (body (return check)))))
 
       (return (Comparison n n))))
 
-  (fn run (params (seed u64)) bool
+  (fn matches (params (trace (slice u64)) (pool (mut-slice u64))) Comparison
+    (uses (read trace) (write pool))
+    (bounds (stack 2688) (steps 2010000))
+
+    (body
+      (var o Observation)
+      (return (observe-tree trace pool (ref o)))))
+
+  (fn describe-tree (params (choices (slice u64))) unit
+    (uses linux (read choices))
+    (bounds (stack 448) (steps 320000))
+
+    (body
+      (call report-text " initial=empty trace:")
+      (let n (u64 (len choices)))
+      (assert (<= n 64))
+      (for i 0 n
+        (body
+          (let action (at choices i))
+          (let key (& action KeyMask))
+          (if (!= (& action RemoveBit) 0)
+            (body
+              (call report-number " remove " key))
+            (body
+              (call report-number " put " key)
+              (call report-number "=" (>> action ValueShift))))))
+
+      (call report-text "\n")
+      (return unit)))
+
+  (fn run-tree-seed (params (seed u64)) bool
     (uses linux)
     (bounds (stack 11264) (steps 4100000000000))
 
@@ -151,21 +194,7 @@
       (when out.ok (body (return true)))
       (let witness (matches (window choices 0 out.count) pool))
       (call report-failure "btree" seed witness.expected witness.actual)
-      (call report-text " initial=empty trace:")
-      (let n (u64 out.count))
-      (assert (<= n 64))
-      (for i 0 n
-        (body
-          (let action (at choices i))
-          (let key (& action KeyMask))
-          (if (!= (& action RemoveBit) 0)
-            (body
-              (call report-number " remove " key))
-            (body
-              (call report-number " put " key)
-              (call report-number "=" (>> action ValueShift))))))
-
-      (call report-text "\n")
+      (call describe-tree (window choices 0 out.count))
       (return false)))
 
   (fn main (params) u64
@@ -177,9 +206,9 @@
     (body
       (let args (replay-args))
       (when (not args.valid) (body (return 2)))
-      (when args.single (body (return (u64 (not (run args.seed))))))
+      (when args.single (body (return (u64 (not (run-tree-seed args.seed))))))
       (for seed 1 257
         (body
-          (when (not (run seed)) (body (return 1)))))
+          (when (not (run-tree-seed seed)) (body (return 1)))))
 
       (return 0))))
