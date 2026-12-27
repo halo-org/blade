@@ -63,6 +63,22 @@
       (call exit-group 20)
       (return unit)))
 
+  (fn type-header
+    (params (c (ref Driver)) (status u64) (what (slice u8)) (expected u64) (found u64))
+    unit
+    (uses linux (read c what))
+    (bounds (stack 272) (steps 65536))
+
+    (body
+      (call diag-code status true)
+      (call diag-write what)
+      (call diag-write ": expected '")
+      (call write-type c expected)
+      (call diag-write "', found '")
+      (call write-type c found)
+      (call diag-write "'\n")
+      (return unit)))
+
   (fn die-type
     (params
       (c (ref Driver))
@@ -75,16 +91,7 @@
     (bounds (stack 672) (steps 1073741824))
 
     (body
-      (call diag-write "error[E0")
-      (call write-u64 (/ status 10))
-      (call write-u64 (% status 10))
-      (call diag-write "]: ")
-      (call diag-write what)
-      (call diag-write ": expected '")
-      (call write-type c expected)
-      (call diag-write "', found '")
-      (call write-type c found)
-      (call diag-write "'\n")
+      (call type-header c status what expected found)
       (call diag-node c i "incompatible type here")
       (when (and (== (shape expected) 3) (== (shape found) 2))
         (body
@@ -4421,7 +4428,7 @@
               (let choice (choice-tree c a b))
               (when (!= choice 0) (body (return choice)))
               (set! o.used start)))
-          (when (!= (expression c a) 1) (body (call die c a 45)))
+          (call condition c a (expression c a))
           (call trace-point c id)
           (let cc (fallthrough-cc c a))
           (when c.tuned
@@ -4664,9 +4671,31 @@
       (set! c.held-word 0)
       (return result-type)))
 
-  (fn join-value (params (c (ref Driver)) (arm u64) (actual u64) (other u64)) u64
+  (fn branch-result (params (c (ref Driver)) (arm u64)) u64
     (uses (read c))
-    (bounds (stack 1144) (steps 17592186044416))
+    (bounds (stack 136) (steps 67108864))
+
+    (body
+      (when (== (+ arm 1) (next c arm)) (body (return arm)))
+      (let result-node (last-child c arm))
+      (when
+        (and (== (kind c result-node) Tok.If) (== (kind c (+ result-node 1)) Tok.On))
+        (body
+          (let yes (next c (+ result-node 1)))
+          (let fallback (next c yes))
+          (when
+            (and
+              (< (+ yes 1) fallback)
+              (< (+ fallback 1) (next c fallback))
+              (== (field (at c.nodes (+ fallback 1)) flat) 0xffffffff))
+            (body
+              (return (last-child c yes))))))
+      (return result-node)))
+
+  (fn join-value (params (c (ref Driver)) (arm u64) (actual u64) (peer u64) (other u64))
+    u64
+    (uses (read c))
+    (bounds (stack 1152) (steps 17592186044416))
 
     (body
       (when (or (== actual other) (== other 14)) (body (return actual)))
@@ -4681,8 +4710,24 @@
               (<= (number c value) (maximum (u32 other))))
             (body
               (return other)))))
-      (call die-type c arm 21 "conditional branches have different types" other actual)
+      (call type-header c 21 "conditional branches have different types" other actual)
+      (let site (branch-result c arm))
+      (call diag-node c site "incompatible branch result")
+      (call diag-node-sec c (branch-result c peer) "expected type from this branch")
+      (call diag-help "end each reachable arm with a value of the same type")
+      (call die-note-core c site)
+      (call exit-group 21)
       (return 0)))
+
+  (fn condition (params (c (ref Driver)) (id u64) (ty u64)) unit
+    (uses linux (read c))
+    (bounds (stack 736) (steps 2147483648))
+
+    (body
+      (when (!= ty 1)
+        (body
+          (call die-type c id 45 "condition must have type 'bool'" 1 ty)))
+      (return unit)))
 
   (fn value-if (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
@@ -4696,7 +4741,7 @@
       (var alternate u64 0)
       (if c.traced
         (body
-          (when (!= (expression c test) 1) (body (call die c test 45)))
+          (call condition c test (expression c test))
           (call trace-point c id)
           (call le output 0xc08548 3)
           (set! alternate (jump c 0x840f)))
@@ -4716,8 +4761,8 @@
           (when (or (== first second) (== right 14))
             (body
               (set! (field (at c.nodes id) flat) (| 0x40000000 first))))))
-      (when (== left 11) (body (return (join-value c yes left right))))
-      (return (join-value c no right left))))
+      (when (== left 11) (body (return (join-value c yes left no right))))
+      (return (join-value c no right yes left))))
 
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (meta stack-fuel 1)
@@ -4781,19 +4826,19 @@
       (when (or (== k Tok.And) (== k Tok.Or))
         (body
           (when (and c.release (membership c id)) (body (return 1)))
-          (when (!= (expression c a) 1) (body (call die c id 45)))
+          (call condition c a (expression c a))
           (call trace-point c id)
           (var op u64 (normalize-bool o (expression-kind c a) true))
           (when (== k Tok.And) (body (set! op (^ op 1))))
           (let skip (jump c (| 0x800f (<< op 8))))
-          (when (!= (expression c (next c a)) 1) (body (call die c id 45)))
+          (call condition c (next c a) (expression c (next c a)))
           (call normalize-bool o (expression-kind c (next c a)) false)
           (call bind o skip)
           (call le o 0xc0b60f 3)
           (return 1)))
       (when (== k 42)
         (body
-          (when (!= (expression c a) 1) (body (call die c id 45)))
+          (call condition c a (expression c a))
           (call test-boolean c)
           (return (flag o 0x94))))
       (when (== k 48)
@@ -4951,8 +4996,8 @@
           (!= local.binding 0)
           (== (field (at c.nodes (- local.binding 1)) flat) ImmutableBinding))
         (body
-          (call die-msg c root 24 "cannot write to an immutable local"
-            "the binding has no mut marker"
+          (call die-span2 c root local.binding 24 "cannot write to an immutable local"
+            "write requires a mutable binding" "the binding has no mut marker"
             "use (let (mut name) value) to allow mutation")))
       (return unit)))
 
@@ -4972,7 +5017,7 @@
                 (body
                   (call die-msg c a 24 "cannot rebind a read-only slice parameter"
                     "this descriptor is borrowed from the caller"
-                    "copy the slice into a local 'var' before assigning to it")))
+                    "copy the slice into a local 'var' with (let (mut copy) original) before reassigning")))
               (let r (>> slot.pos 32))
               (let k (kind c v))
               (let o c.out)
@@ -5936,7 +5981,7 @@
             (body
               (set! cc (arith c id k true)))
             (body
-              (when (!= (expression c id) 1) (body (call die c id 45)))
+              (call condition c id (expression c id))
               (call test-boolean c)))))
       (when (not yes) (body (set! cc (^ cc 1))))
       (call mark-site c 6)
@@ -6189,7 +6234,7 @@
             (body
               (call bind-chain o (branch-if c a false 0) true)
               (return unit)))
-          (when (!= (expression c a) 1) (body (call die c a 45)))
+          (call condition c a (expression c a))
           (call trap-edge c (| 0x800f (<< (^ (fallthrough-cc c a) 1) 8)))
           (return unit)))
       (when (== k 38)
@@ -6327,11 +6372,11 @@
               (var skip u64 0)
               (when (== (kind c a) 15)
                 (body
-                  (when (!= (expression c (+ a 1)) 1) (body (call die c a 45)))
+                  (call condition c (+ a 1) (expression c (+ a 1)))
                   (set! skip
                     (jump c (| 0x800f (<< (^ (fallthrough-cc c (+ a 1)) 1) 8))))
                   (set! test (next c (+ a 1)))))
-              (when (!= (expression c test) 1) (body (call die c id 45)))
+              (call condition c test (expression c test))
               (let cc (fallthrough-cc c test))
               (if (<= o.used (+ resume 126))
                 (body
@@ -6365,7 +6410,7 @@
           (var no u64 0)
           (if c.traced
             (body
-              (when (!= (expression c a) 1) (body (call die c id 45)))
+              (call condition c a (expression c a))
               (call trace-point c id)
               (call le o 0xc08548 3)
               (set! no (jump c 0x840f)))
@@ -8086,6 +8131,23 @@
       (set! c.visibility flags)
       (return unit)))
 
+  (fn native-site (params (c (ref Driver)) (d u64) (reason u64)) unit
+    (uses linux (read c))
+    (bounds (stack 680) (steps 2147483648))
+
+    (body
+      (when (== reason 9)
+        (body
+          (return (diag-node c (+ d 1) "function in the call cycle"))))
+      (call diag-node c (+ d 1) "native verification failed for this function")
+      (when (== reason 10)
+        (body
+          (let limit (slot c d Tok.Bounds))
+          (when (!= limit 0)
+            (body
+              (call diag-node-sec c (+ limit 2) "declared stack ceiling")))))
+      (return unit)))
+
   (fn build-core
     (params
       (n u64)
@@ -8095,7 +8157,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 307288) (heap 60829696) (steps 17778241193028844618))
+    (bounds (stack 307288) (heap 60829696) (steps 17778241193028844483))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -8397,16 +8459,7 @@
                       (let d (u64 (at c.decl di)))
                       (when (== (kind c d) Tok.Fn)
                         (body
-                          (when (== fi target-idx)
-                            (body
-                              (if (== reason 9)
-                                (body
-                                  (call diag-node c
-                                    (+ d 1) "function in the call cycle"))
-                                (body
-                                  (call diag-node c
-                                    (+ d 1)
-                                    "native verification failed for this function")))))
+                          (when (== fi target-idx) (body (call native-site c d reason)))
                           (set! fi (+ fi 1))))))))
               (return 8)))
           (when profiling
