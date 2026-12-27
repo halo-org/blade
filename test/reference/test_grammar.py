@@ -54,7 +54,7 @@ def negatives():
         yield function(f'(return {expr})')
     yield function('(escape)')
     for bad in ['n n', '(f n) (let x 0)', '(when true (body n))', '(escape n n)',
-                '(handle x (with E (op f (params) u64 (body 1))))']:
+                '(handle x (with E (op f (params) u64 (body 1 2))))']:
         yield function(bad)
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
@@ -116,6 +116,8 @@ def positives():
         yield function(f'(return ({op} n n n n))')
     yield function('(return (or true false true))')
     yield module('(effect E (op f (params (a u64)) u64 (uses) (spec (ensures (== result a)))))')
+    for body in ['', '1', '(let x 1) (+ x 1)']:
+        yield function(f'(handle x (with E (op f (params) u64 (body {body}))))')
     yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
     yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '
                  + BOUNDS + ' (body (return (escape (state (with (op (effect handle))))))))')

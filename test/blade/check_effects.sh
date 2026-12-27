@@ -77,6 +77,37 @@ for name in services app io probe forward ct wire alias loanentry charge abort n
 done
 svc=$d/services.blade app=$d/app.blade io=$d/io.blade probe=$d/probe.blade
 fast=$d/forward.blade ct=$d/ct.blade bad=$d/bad.blade
+# Handler methods and functions share a final expression, not nested blocks.
+method_tail() {
+    change "(return $2)" "$2" <"$d/$1.blade" >"$d/tail"
+    "$cc" fmt "$d/tail" >"$d/fmt"
+    check cmp "$d/fmt" "$d/tail"
+    for tier in --mode=dev --mode=release --mode=trace build; do
+        fresh_build "$d/explicit" "$cc" "$tier" --nonfunc --invariants "$d/$1.blade"
+        fresh_build "$d/image" "$cc" "$tier" --nonfunc --invariants "$d/tail"
+        check cmp "$d/explicit" "$d/image"
+    done
+    execute "$3"
+}
+# An empty unit method still leaves the handler state untouched.
+change '(set! s.flag 1)' '' <"$d/loanentry.blade" >"$d/idle"
+change '(return unit)' '' <"$d/idle" >"$bad"
+check positive 1 "$bad"
+method_tail abort unit 0
+method_tail nested 2 0
+method_tail forward '(id v)' 17
+change '(id v)' 'true' <"$d/tail" >"$bad"
+reject 21 "expected 'u64', found 'bool'" build "$bad" -o "$d/rejected"
+check grep -Fq "$bad:30:17" "$d/err"
+change '(id v)' '(when true (body v)) v' <"$d/tail" >"$bad"
+reject 3 'expected a statement' build "$bad" -o "$d/rejected"
+check grep -Fq "$bad:30:34" "$d/err"
+method_tail contract '(+ x 1)' 0
+"$cc" audit --strict "$d/contract.blade" >"$d/explicit-audit"
+"$cc" audit --strict "$d/tail" >"$d/tail-audit"
+check cmp "$d/explicit-audit" "$d/tail-audit"
+change '(+ x 1)' '(+ x 2)' <"$d/tail" >"$bad"
+reject_vc 'ensures advance' build "$bad" -o "$d/rejected"
 check positive 17 "$fast"
 check positive 0 "$ct"
 check positive 0 "$svc" "$io" "$probe"
@@ -276,7 +307,7 @@ done
 for target in arm64 wasm32; do
     reject 4 'effects require' build "--target=$target" "$fast" -o "$d/rejected"
 done
-for f in "$fast" "$svc"; do
+for f in "$fast" "$svc" "$d/tail"; do
     if "$bin/lisp0" boot/boot.lisp "$f" -o "$d/rejected" >"$d/log" 2>&1; then exit 1; fi
     check grep -Fq 'effects require Direct' "$d/log"
     check test ! -e "$d/rejected"
