@@ -72,7 +72,15 @@ native-images: native-compiler
 endif
 NATIVE := native_test.c native.c image.c digest.c
 SAMPLES := specialize meter json status
-NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) $(QUERY_IMAGES)
+CT := ../blade/ct/ct_verify
+CT_CORE := ../../src/std/core/ct.blade
+CRYPTO := ../../src/std/crypto
+CT_MODULES := $(addprefix ../../,$(shell cut -d'|' -f1 ../runner/ct.modules))
+CT_CASES := public core sha hmac hkdf chacha crypto
+CT_IMAGES := $(foreach c,$(CT_CASES),$(addprefix $(BUILD)/ct-$(c)-,dev.elf rel.elf dev-build.elf rel-build.elf))
+CHECKED := btree_ops byte_scan mini_compile quicksort sat_tiny sexpr_parse sha256 simd_dot
+NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) \
+                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf)
 APP := ../../examples/status_app
 STD := --std --std-dir ../../src/std
 
@@ -86,6 +94,23 @@ native-images: | $(BUILD)
 	$(COMPILER)/blade_rel build --nonfunc $(STD) ../blade/stdlib/std_json.blade -o $(BUILD)/json.elf
 	$(COMPILER)/blade_rel build --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
 	    $(APP)/driver.blade $(APP)/replay.blade -o $(BUILD)/status.elf
+	@set -e; ct() { name=$(BUILD)/ct-$$1; shift; \
+	    $(COMPILER)/blade1 --internal-dev "$$@" -o $$name-dev.elf; \
+	    $(COMPILER)/blade_rel --internal-release "$$@" -o $$name-rel.elf; \
+	    $(COMPILER)/blade1 build "$$@" -o $$name-dev-build.elf; \
+	    $(COMPILER)/blade_rel build "$$@" -o $$name-rel-build.elf; }; \
+	ct public $(CT)_public.blade $(CT)_entry.blade; \
+	ct core --nonfunc $(CT_CORE) $(CT)_entry.blade; \
+	ct sha --nonfunc $(CRYPTO)/sha256.blade $(CT)_entry.blade; \
+	ct hmac --nonfunc $(CRYPTO)/hmac.blade $(CT_CORE) $(CRYPTO)/sha256.blade $(CT)_entry.blade; \
+	ct hkdf --nonfunc $(CT_CORE) $(CRYPTO)/sha256.blade $(CRYPTO)/hmac.blade \
+	    $(CRYPTO)/hkdf.blade $(CT)_hkdf.blade; \
+	ct chacha --nonfunc $(CRYPTO)/chacha20.blade $(CT)_chacha20.blade; \
+	ct crypto --nonfunc $(CT_MODULES) $(CT)_crypto.blade
+	@set -e; for p in $(CHECKED); do \
+	    $(COMPILER)/blade_rel build $(BENCH)/$$p.blade $(BENCH)/native/$$p.blade \
+	        $(BENCH)/lib/*.blade -o $(BUILD)/bench-$$p.elf; \
+	done
 	@set -e; for image in $(NATIVE_IMAGES); do \
 	    $(COMPILER)/blade1 verify $$image; $(COMPILER)/blade_rel verify $$image; \
 	done
@@ -107,6 +132,9 @@ native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/nati
 	    reject back-edge $$image; \
 	    reject options $$image --native --secrets=rdi; \
 	    reject options $$image --native --emit=$$dir/manifest; \
+	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf); do \
+	        $$audit $$good --native | grep -q '^accepted native structural-only '; \
+	    done; \
 	    $(BUILD)/native-gcc $$dir $(NATIVE_IMAGES); \
 	    $(BUILD)/native-clang - $(NATIVE_IMAGES); \
 	    $(BUILD)/native-san - $(NATIVE_IMAGES); \

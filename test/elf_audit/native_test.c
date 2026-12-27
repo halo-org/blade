@@ -42,11 +42,108 @@ static void replace(const char *name, size_t at, unsigned n, uint64_t v) {
     change(name,at,bytes,n);
 }
 static size_t locate(uint64_t pattern, unsigned width, size_t table) {
-    for (size_t i = 198; i+width <= table-28; ++i)
+    for (size_t i = le(file+table,4); i+width <= table-28; ++i)
         if (le(file+i,width) == pattern) return i;
     check(0,"missing compiler instruction witness");
     return 0;
 }
+
+/* Change one field in a reachable instruction in a verified source image.
+   Match bytes rather than compiler-dependent offsets and require each
+   witness to be present. No malformed image is ever executed. */
+static unsigned exercised;
+static void damage(size_t table, const char *name, unsigned byte, unsigned value,
+                   const uint8_t *witness, size_t n) {
+    check(n <= 8 && byte < n && value != witness[byte],name);
+    replace(name,locate(le(witness,n),n,table)+byte,1,value);
+}
+#define DAMAGE(name,byte,value,...) \
+    damage(table,name,byte,value,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
+static void encoded(const char *path, size_t table) {
+    const char *file_name = strrchr(path,'/');
+    file_name = file_name ? file_name+1 : path;
+    if (!strcmp(file_name,"ct-crypto-rel-build.elf")) {
+        DAMAGE("not-rsp",2,0xd4,0x48,0xf7,0xd0);
+        DAMAGE("ror-ebp",1,0xcd,0xd3,0xc8);
+        DAMAGE("shr-ebp",1,0xed,0xc1,0xe9,3);
+        DAMAGE("bl-stack",1,0x1c,0x88,0x18,0x4c);
+        DAMAGE("r13b-stack",2,0x2c,0x44,0x88,0x28);
+        DAMAGE("r8b-rip",2,0x05,0x44,0x88,0x00);
+        DAMAGE("r9b-frame",2,0x4d,0x44,0x88,0x08);
+    } else if (!strcmp(file_name,"bench-sha256.elf")) {
+        DAMAGE("not-ebp",1,0xd5,0xf7,0xd0,0x41,0x5b);
+        DAMAGE("sha-mask",6,0x10,0x41,0xf7,0xc6,0,0,0,0x20);
+        DAMAGE("sha-return",3,0xc2,0x31,0xc0,0xc9,0xc3,0x53);
+        DAMAGE("probe-pop",3,0x5c,0x41,0x09,0xde,0x5b);
+    } else if (!strcmp(file_name,"bench-btree_ops.elf")) {
+        DAMAGE("store-index-rex",0,0x47,0x45,0x89,0x43,4);
+        DAMAGE("store-r14-index",0,0x47,0x45,0x89,0x70,8);
+        DAMAGE("store-immediate-rex",0,0x43,0x41,0xc7,1);
+        DAMAGE("store-immediate-group",2,8,0x41,0xc7,0);
+        DAMAGE("store-r12-sib",3,0x25,0x41,0xc7,0x44,0x24);
+        DAMAGE("store-r13-group",2,0x4d,0x41,0xc7,0x45,0);
+        DAMAGE("prefix-sign",4,30,0x66,0x0f,0x72,0xf1,31);
+        DAMAGE("prefix-overlap",4,0x31,0xf3,0x0f,0x6f,0x56,0x30);
+        DAMAGE("prefix-shift",2,12,0xc1,0xe2,11);
+        DAMAGE("prefix-bounds",2,16,0x83,0xf8,15,0x0f,0x87);
+    } else if (!strcmp(file_name,"bench-sexpr_parse.elf")) {
+        DAMAGE("shl-rsp",2,0xe4,0x48,0xc1,0xe1);
+        DAMAGE("cmp-bpl",2,0xe5,0x40,0x80,0xff);
+        DAMAGE("store-esp",2,0x23,0x41,0x89,0x1b);
+        DAMAGE("store-ebp",2,0x6b,0x41,0x89,0x5b,4);
+        DAMAGE("store-imm-group",2,0x53,0x41,0xc7,0x43,12);
+    } else if (!strcmp(file_name,"bench-sat_tiny.elf")) {
+        DAMAGE("sar-rbp",2,0xfd,0x48,0xd1,0xf9);
+        DAMAGE("and-high-byte",1,0xd4,0x20,0xd0);
+        DAMAGE("movsxd-rsp",2,0x64,0x49,0x63,0x44,0x8e);
+    } else if (!strcmp(file_name,"bench-mini_compile.elf")) {
+        DAMAGE("shl-esp",1,0xe4,0xc1,0xe6,8);
+        DAMAGE("movzx-esp",2,0x24,0x0f,0xb7,0x3c,8);
+        DAMAGE("or-high-byte",1,0xc4,8,0xc2);
+        DAMAGE("imul-mismatch",2,0xd3,0x4d,0x6b,0xd2);
+        DAMAGE("store-rip",1,0x15,0x89,0x11,0xe9);
+    } else if (!strcmp(file_name,"bench-quicksort.elf")) {
+        DAMAGE("partition-mask",5,2,0x41,0xf7,0xc6,0,0,1,0);
+        DAMAGE("partition-tail",3,0x48,0x62,0xf3,0xe5,0x4b);
+        DAMAGE("partition-exit",3,0x90,0xc5,0xf8,0x77,0xc9,0xc3);
+        DAMAGE("probe-mask",3,0x10,0x81,0xe3,0,0,1,0);
+    } else if (!strcmp(file_name,"bench-byte_scan.elf")) {
+        DAMAGE("avx-restore",5,0x5d,0x53,0x31,0xc0,0x0f,0xa2,0x5b);
+        DAMAGE("avx-xcr0",4,2,0x0f,0x01,0xd0,0x24,6,0x3c,6);
+        DAMAGE("shuffle-count",3,1,0x48,0x81,0xfa,0,0,0,4);
+        DAMAGE("shuffle-skip",1,79,0xe9,80,0,0,0);
+        DAMAGE("shuffle-load",5,0xa8,0xc4,0xe2,0x7d,0x5a,5,0xa7);
+        DAMAGE("shuffle-stride",2,16,0x83,0xc1,32,0x81,0xf9);
+        DAMAGE("shuffle-loop",0,0x83,0x82,0xb7,0xff,0xff,0xff,0xc5);
+        size_t exit = locate(0xe977f8c5,4,table);
+        replace("shuffle-reenter",exit+4,4,-9);
+        replace("shuffle-scalar-middle",exit+4,4,1);
+    } else if (!strcmp(file_name,"bench-simd_dot.elf")) {
+        DAMAGE("dot-home",3,0xff,0x48,0x8d,0x45,0x80,0xc5,0xf8,0x10,0x30);
+        DAMAGE("dot-writeback",3,0x88,0x48,0x8d,0x45,0x80,0xc5,0xf8,0x11,0x30);
+        DAMAGE("dot-stride",3,0x90,0x48,0x83,0xee,0x80);
+        DAMAGE("dot-branch",4,0x83,0x48,0x39,0xd6,0x0f,0x82);
+        DAMAGE("dot-exit",2,0x76,0xc5,0xf8,0x77,0xe9);
+        DAMAGE("convert-modrm",4,0xc4,0xf3,0x48,0x0f,0x2a,0xc0);
+        DAMAGE("movd-esp",3,0xc4,0x66,0x0f,0x7e,0xc0);
+        DAMAGE("movd-source",3,0xc4,0x66,0x0f,0x6e,0xc0);
+        DAMAGE("movd-memory",3,0x0c,0x66,0x0f,0x6e,0xc9);
+        DAMAGE("divss-memory",3,1,0xf3,0x0f,0x5e,0xc1);
+        DAMAGE("addss-memory",3,1,0xf3,0x0f,0x58,0xc1);
+        DAMAGE("movups-ax",2,4,0x0f,0x10,0);
+        DAMAGE("movups-ax-disp",3,17,0x0f,0x10,0x48,16);
+        DAMAGE("movups-cx",2,0x15,0x0f,0x10,0x11);
+        DAMAGE("movups-cx-disp",3,17,0x0f,0x10,0x59,16);
+        DAMAGE("movups-stack",2,4,0x0f,0x11,0);
+        DAMAGE("movups-frame",2,0x4d,0x0f,0x11,0x48,16);
+        DAMAGE("mulps-xmm0",2,0xc4,0x0f,0x59,0xc2);
+        DAMAGE("mulps-xmm1",2,0xcd,0x0f,0x59,0xcb);
+        DAMAGE("addps-xmm0",2,0xc4,0x0f,0x58,0xc2);
+        DAMAGE("addps-xmm1",2,0xcd,0x0f,0x58,0xcb);
+    } else return;
+    ++exercised;
+}
+#undef DAMAGE
 
 static void compiler(size_t table) {
     /* The E9 displacement ends exactly where the first frame row begins. */
@@ -91,12 +188,14 @@ static void compact(size_t table, uint64_t peak) {
     BODY("unguarded-cycle",0xe8,0xf3,0xff,0xff,0xff,0xc9,0xc3);
     BODY("indirect",0xff,0xe0);
     BODY("fuel-write",0x31,0xdb,0xc9,0xc3);
+    BODY("shift-fuel",0x48,0xc1,0xeb,1,0xc9,0xc3);
+    BODY("halve-fuel",0x48,0xd1,0xeb,0xc9,0xc3);
     BODY("stack-write",0x48,0x89,0xc4,0xc9,0xc3);
 #undef BODY
 }
 
 int main(int argc, char **argv) {
-    check(argc >= 8,"expected directory or -, Release, Dev, specialization, examples");
+    check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
     unsigned frames = 0, ops = 0, small = 0;
     for (int i = 2; i < argc; ++i) {
@@ -114,12 +213,14 @@ int main(int argc, char **argv) {
         size_t table = n-16-16*out.frames;
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
+        encoded(argv[i],table);
         Native again;
         check(audit_native(&image,&again) && again.peak == out.peak,argv[i]);
         frames += out.frames;
         ops += out.instructions;
         small += out.compact;
     }
+    check(exercised == 9,"missing native instruction controls");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;
