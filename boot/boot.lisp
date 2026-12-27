@@ -37,9 +37,9 @@
 ; One flat RX ELF segment. Positions include the 120-byte ELF header.
 (define image #f) (define pc 0) (define trap 0)
 (define le (lambda (n width) (set! pc (store-le! image pc n width))))
-(define byte (lambda (n) (le n 1)))
+(define byte (lambda (n) (set! pc (store-le! image pc n 1))))
 (define emit (lambda (xs) (each byte xs)))
-(define dword (lambda (n) (le n 4)))
+(define dword (lambda (n) (set! pc (store-le! image pc n 4))))
 (define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
 (define rel (lambda (p dest)
@@ -69,7 +69,9 @@
 (define modules (vector 1024)) (define active #f) (define public (vector 1024))
 ; Keep all colliding symbols. An untouched vector slot is zero, not nil.
 (define chain (lambda (b) (if (pair? b) b nil)))
-(define fetch (lambda (table key) (assq key (chain (vector-ref table (symbol-slot key))))))
+(define fetch (lambda (table key)
+  (set! table (vector-ref table (symbol-slot key)))
+  (if (pair? table) (assq key table) #f)))
 (define insert (lambda (table key value)
   (vector-set! table (symbol-slot key)
     (bind key value (chain (vector-ref table (symbol-slot key)))))))
@@ -280,6 +282,9 @@
 ; A fresh word binding leaves its value in RAX. Invalidate on loop entry as well as emission.
 (define held #f) (define held-offset 0)
 (define local (lambda (name t off) (set! env (bind name (cons t off) env))))
+; Return the (type . offset) pair, not the enclosing name binding.
+(define local-slot (lambda (key)
+  (set! key (assq key env)) (if key (cdr key) #f)))
 ; Displaced scalar loads use RBP for a frame slot or RAX for a field.
 (define load-at (lambda (base off op)
   (if op
@@ -353,9 +358,9 @@
   (typed 'u64 i) (le 0xd039485a59 5) (guard 0x83) ; pop base, count; cmp index, count
   (indexed (width elem)) elem))
 (define index-address (lambda (x) (index-from (push-sequence (effective (expr (second x)))) (third x))))
-(define indexed-place (lambda (x value)
-  (let ((t (index-address x)))
-    (if (null? (rest3 x)) (if value (load t) t) (field-at x value t (fourth x))))))
+(define select-indexed (lambda (x value t)
+  (if (null? (rest3 x)) (if value (load t) t) (field-at x value t (fourth x)))))
+(define indexed-place (lambda (x value) (select-indexed x value (index-address x))))
 ; Split dotted expressions only after exact lookup. Cache the names,
 ; not whether the base is an enum or a local in the current scope.
 (define splits (vector 1024))
@@ -372,10 +377,10 @@
       (vector-set! splits (symbol-slot x) cached)))
   (classify-member (cdr cached) (if (assq (second cached) env) #f (find-name (second cached))))))
 (define member-form (lambda (x s) (resolve-member x s (vector-ref splits (symbol-slot x)))))
+(define local-address (lambda (x b)
+  (if b (slot #f (car b) (cdr b)) (address (member-form x (symbol->bytes x))))))
 (define address (lambda (x)
-  (if (symbol? x)
-    (let ((b (assq x env)))
-      (if b (slot #f (second b) (rest2 b)) (address (member-form x (symbol->bytes x)))))
+  (if (symbol? x) (local-address x (local-slot x))
     (if (= (car x) 'field) (field x #f)
       (if (= (car x) 'at) (indexed-place x #f) (fail "not assignable" x))))))
 (define view-type (lambda (base elem)
@@ -384,7 +389,8 @@
   (let ((base (effective (expr (second x)))))
     (let ((elem (push-sequence base)))
       (typed 'u64 (third x)) (byte 0x50) (typed 'u64 (fourth x))
-      (emit '(0x48 0x89 0xc2 0x59 0x58 0x5e 0x48 0x29 0xce)) (guard 0x82)
+      ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
+      (le 0x485e5859c28948 7) (le 0xce29 2) (guard 0x82)
       (le 0xd63948 3) (guard 0x82)
       (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))))
 (define byte-count (lambda (elem) (scale 0xd26b48 (width elem))))
@@ -507,11 +513,11 @@
   (if p (emit-constant (rest2 p) emit) (emit-dotted x (symbol->bytes x) emit))))
 (define push-name (lambda (x b t emit)
   (if (builtin? x) #f
-    (if b (if (if (word? t) (word? (second b)) #f) (push-slot (rest2 b) (second b)) #f)
+    (if b (if (if (word? t) (word? (car b)) #f) (push-slot (cdr b) (car b)) #f)
       (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
         (emit-name x (find-name x) emit) #f)))))
 (define push-simple (lambda (t x emit)
-  (if (symbol? x) (push-name x (assq x env) t emit)
+  (if (symbol? x) (push-name x (local-slot x) t emit)
     (if (small-int t x) (emit x t) #f))))
 (define push-arg (lambda (t x) (if (push-simple t x push-small) nil (begin (typed t x) (byte 0x50)))))
 ; Both paths leave RAX=left, RCX=right. Only spill the left when necessary.
@@ -558,11 +564,12 @@
 ; Stack ABI: source-order pushes; aggregate results use a final hidden
 ; caller-owned destination. Callees may recurse or reference later modules.
 ; Resolve all signatures in their declaring modules before lowering calls.
+(define param-type (lambda (p) (set-car! (cdr p) (canonical (second p)))))
 (define signature (lambda (item)
   (set! active (car item))
-  (let ((d (cdr item)))
-    (set-car! (rest3 d) (canonical (fourth d)))
-    (each (lambda (p) (set-car! (cdr p) (canonical (second p)))) (cdr (third d))))))
+  (set! item (cdr item))
+  (set-car! (rest3 item) (canonical (fourth item)))
+  (each param-type (cdr (third item)))))
 (define push-args (lambda (params xs n)
   (if (null? params) (if (null? xs) n (error "too many arguments"))
     (begin (if (null? xs) (error "missing argument") nil)
@@ -604,11 +611,11 @@
 (define named-value (lambda (x t s)
   (if (= (bytes-ref s 0) 64) (wide (wide-value s)) (global-value x t s (find-name x)))))
 (define name-value (lambda (x b t)
-  (if b (slot #t (second b) (rest2 b)) (named-value x t (symbol->bytes x)))))
+  (if b (slot #t (car b) (cdr b)) (named-value x t (symbol->bytes x)))))
 (define identifier (lambda (x t)
   (if (builtin? x)
     (begin (literal (if (= x 'true) 1 0)) (set! bool-end pc) (if (= x 'unit) 'unit 'bool))
-    (name-value x (assq x env) t))))
+    (name-value x (local-slot x) t))))
 
 ; Raw syscall convention: pop operands into rdi,rsi,rdx,r10,r8,r9.
 ; The two-argument I/O forms take their byte count from a slice or array.
@@ -702,15 +709,16 @@
   (local key t held-offset) (set! held pc)))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
-(define typed-local (lambda (key ty init)
-  (let ((t (canonical ty)))
-    (local key t (if (null? init) (cleared (width t))
-      (begin (if (aggregate t) (typed t (car init)) (push-arg t (car init))) (save t)))))))
-(stmt 'var (lambda (x) (typed-local (second x) (third x) (rest3 x))))
-(stmt 'let (lambda (x)
-  (let ((key (if (= (head (second x)) 'mut) (second (second x)) (second x))) (v (third x)))
-    (if (= (head v) 'type) (typed-local key (second v) (rest2 v))
-      (if (= (second x) '_) (expr v) (bind-value key (expr v)))))))
+(define typed-local (lambda (key t init)
+  (local key t (if (null? init) (cleared (width t))
+    (begin (if (aggregate t) (typed t (car init)) (push-arg t (car init))) (save t))))))
+(stmt 'var (lambda (x) (typed-local (second x) (canonical (third x)) (rest3 x))))
+(define let-value (lambda (key v)
+  (if (= (head v) 'type)
+    (typed-local (if (= (head key) 'mut) (second key) key) (canonical (second v)) (rest2 v))
+    (if (= key '_) (expr v)
+      (bind-value (if (= (head key) 'mut) (second key) key) (expr v))))))
+(stmt 'let (lambda (x) (let-value (second x) (third x))))
 (install '(handle) no-effects) (stmt 'escape no-effects)
 (stmt 'call expr)
 (define increment? (lambda (k x)

@@ -141,6 +141,26 @@ def check_programs(vm, temp):
     check_emit(vm, temp)
 
 
+def check_read_file(vm, temp):
+    source = temp / 'reader.lisp'
+    data = temp / 'source'
+    check = program_checker(vm, source)
+    # At byte zero the prefix cannot be written into the input. Force a
+    # collection before parsing on the small VM, then reuse file scratch.
+    words = '18446744073709551615 0xffffffffffffffff end'
+    data.write_text(words + ';' + 'x' * 100)
+    expected = '(@18446744073709551615 @0xffffffffffffffff end)\n'
+    check('''(define module (read-s1 (read-file (argv 1))))
+        (read-file (argv 0)) (gc) (print module)''', expected, data)
+    check('''(define read-bytes (lambda (path) (read-file path)))
+        (define text (read-bytes (argv 1))) (print (read-s1 text))
+        (print text)''', expected + data.read_text() + '\n', data)
+    data.write_bytes(b'')
+    check('(print (read-s1 (read-file (argv 1))))', '()\n', data)
+    data.write_bytes(b'(')
+    reject(vm, 'invalid syntax', source, data)
+
+
 def check_errors(vm, small, temp):
     source = temp / 'bad.lisp'
     cases = {
@@ -160,6 +180,13 @@ def check_errors(vm, small, temp):
         'heap exhausted': ['(define v (vector 300)) (vector 300)'],
     }
     errors(small, source, cases)
+    source.write_text('(print (read-s1 (read-file (argv 1))))')
+    data = temp / 'too-many-bytes'
+    data.write_bytes(b' ' * 4096)
+    reject(small, 'heap exhausted', source, data)
+    # A literal is static and can be larger than the tiny semispace.
+    token = '9' * 4200
+    program_checker(small, source)(f'(print (read-s1 "{token}"))', f'(@{token})\n')
     reject(vm, 'need program')
     reject(vm, 'file error', temp / 'absent')
     source.write_bytes(b' ' * (4194304 + 1))
@@ -394,6 +421,7 @@ def test(temp):
     for exe in (vm, tiny):
         read_exe(exe)
         check_programs(exe, temp)
+        check_read_file(exe, temp)
         extensions(exe, temp)
     check_blade(vm, temp)
     check_errors(vm, tiny, temp)
