@@ -483,6 +483,126 @@
       (call write-case s "@/bad" (fixture c "secret"))
       (return (denied s c 8 "build/blade_rel build --nonfunc @/bad" "constant-time"))))
 
+  (const seq-lib (slice u8) "src/std/collections/seq.blade")
+
+  (const seq-client (slice u8) "test/blade/stdlib/std_seq.blade")
+
+  (fn seq-proof-controls (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let lib (source seq-lib))
+      (let (mut rows) (Cursor (fixture c "seq-mutants")))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut row) (Cursor (split (ref rows) 10)))
+          (let name (split (ref row) 124))
+          (let old (split (ref row) 124))
+          (let replacement (split (ref row) 124))
+          (write-case s "@/mutant" (edit-source lib name old replacement))
+          (execute s (args "build/blade_rel audit --status @/mutant" seq-client) 0)
+          (let missing (join "ensures [unproved] (" (args row.data "result (len xs))")))
+          (require s (== (lines s.output missing) 1) name)
+          (set! c.controls (+ c.controls 1))))
+
+      (set! rows (Cursor (fixture c "seq-edits")))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut row) (Cursor (split (ref rows) 10)))
+          (let name (split (ref row) 124))
+          (let old (split (ref row) 124))
+          (write-case s "@/mutant" (edit-source lib name old row.data))
+          (build-image s
+            (args "build/blade_rel build --nonfunc @/mutant" seq-client) "@/wrong")
+          (execute s "@/wrong" 255)
+          (set! c.controls (+ c.controls 1))))
+
+      (let client (load seq-client))
+      (set! rows (Cursor (fixture c "seq-loans")))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut row) (Cursor (split (ref rows) 10)))
+          (let old (split (ref row) 124))
+          (let replacement (split (ref row) 124))
+          (write-case s "@/alias" (change-one client old replacement))
+          (denied s c 24 "build/blade_rel build --nonfunc --std @/alias" row.data)))
+
+      (write-case s "@/secret" (edit-source lib "any" "(spec" "(ct) (spec"))
+      (return
+        (denied s c 8
+          (args "build/blade_rel build --nonfunc @/secret" seq-client)
+          "constant-time"))))
+
+  (fn seq-costs (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (execute s (args "build/blade_rel cost --std" seq-client) 0)
+      (require s
+        (== (lines s.output "(heap (bound inferred) (charged 0) (inferred 0))") 11)
+        "Seq heap")
+      (let lib (source seq-lib))
+      (let bounds "(bounds (stack 40) (heap 0) (steps 2293787)) (spec")
+      (write-case s "@/tight" (edit-source lib "filter-into" "(spec" bounds))
+      (execute s (args "build/blade_rel cost @/tight" seq-client) 0)
+      (require s
+        (and
+          (has s.output "(stack (bound 40) (peak 40) (spare 0))")
+          (has s.output
+            "(steps (bound 2293787) (charged 2293787) (inferred 2293787) (spare 0))"))
+        "Seq exact cost")
+      (let command (args "build/blade_rel build --nonfunc @/short.blade" seq-client))
+      (cut s "@/tight" "filter-into" "stack")
+      (denied s c 8 command "declared stack bound exceeded")
+      (cut s "@/tight" "filter-into" "steps")
+      (return (denied s c 53 command "steps budget: filter-into"))))
+
+  (fn sequences (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let loops "test/blade/stdlib/seq_loops.blade")
+      (let client (args "--std" seq-client))
+      (let unused (fixture c "seq-unused"))
+      (write-case s "@/unused" unused)
+      (write-case s "@/empty" (change-one unused "(import Seq)" "(import)"))
+      (write-case s "@/wide" (fixture c "seq-wide"))
+      (for i 0 3
+        (body
+          (let compiler
+            (select
+              (== i 0) "build/blade_rel build"
+              (select
+                (== i 1) "build/blade_rel --internal-dev"
+                "build/blade_rel --internal-release")))
+          (paired-build s c compiler client loops)
+          (paired-build s c compiler "--std @/unused" "@/empty")
+          (build-image s (args compiler "--nonfunc --std @/wide") "@/limit")
+          (execute s "@/limit" 0)))
+
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (execute s (args (args cc "audit --status") client) 0)
+          (require s
+            (== (lines s.output "ensures [proved] (<= result (len xs))") 3)
+            "count / find / filter")
+          (require s
+            (== (lines s.output "ensures [proved] (== result (len xs))") 1)
+            "map length")
+          (require s
+            (== (lines s.output "requires [proved] (disjoint xs out)") 2) "Seq loans")
+          (set! c.audits (+ c.audits 1))))
+
+      (seq-proof-controls s c)
+      (return (seq-costs s c))))
+
   (fn generic-functions (params (s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
@@ -493,6 +613,7 @@
       (call contracts s c)
       (call iterators s c)
       (call operations s c)
+      (sequences s c)
       (call write-case s "@/fallback" (fixture c "fallback"))
       (call build-image s "build/blade_rel build --nonfunc @/fallback" "@/app")
       (call execute s "@/app" 0)
