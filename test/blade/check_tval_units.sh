@@ -22,7 +22,7 @@ cat >"$d/fixture" <<'BLADE'
     (body
       (return (leaf)))))
 BLADE
-expose tval 'rewrite-ok tuned-register tuned-memory index-ordinary ordinary feature-probe partition-prefix prefix-search guarded-vector ct-vector-op ct-sha'
+expose tval 'rewrite-ok tuned-register tuned-memory index-ordinary ordinary cover feature-probe partition-prefix prefix-search guarded-vector ct-vector-op ct-sha'
 checks=0
 for mode in dev release; do
     "$blade" --mode="$mode" "$d/fixture" -o "$d/image"
@@ -30,7 +30,7 @@ for mode in dev release; do
         src/opt.blade src/x64.blade src/elf64.blade "$d/tval.blade" \
         test/blade/support.blade test/blade/tval_unit_controls.blade -o "$d/units"
     n=$("$d/units" <"$d/image") || fail "$mode TVal unit failed: $?"
-    [ "$n" = 1227 ] || fail "$mode: expected 1227 TVal checks, got $n"
+    [ "$n" = 1239 ] || fail "$mode: expected 1239 TVal checks, got $n"
     checks=$((checks+n))
     # The quicksort fixture also exercises the compact scalar decoder in
     # the 13-byte argument setup after the RBX, R12 and R13 saves.
