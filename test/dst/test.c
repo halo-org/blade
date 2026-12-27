@@ -95,6 +95,67 @@ static void replication(void)
     CHECK(t.events[8].state[0] == 1 && t.events[8].state[3] == 42);
 }
 
+/* A delayed disk submitted one record. A faster disk submitted two. A
+   successful retry cannot acknowledge two, even at the backoff boundary. */
+static void retry_case(unsigned slow, unsigned fast, unsigned ticks, bool drop)
+{
+    Schedule s = {6, {
+        {WRITER, 1, 0, 42}, {slow, 1, 0, 0}, {WRITER, 1, 0, 13},
+        {fast, 1, 0, 0}, {fast, 1, 0, 0}, {slow, 1, IO_ERROR, 0}
+    }};
+    if (ticks == 1) s.steps[s.count++] = (Choice){slow, 1, 0, 0};
+    unsigned retry = s.count;
+    s.steps[s.count++] = (Choice){slow, ticks, drop ? DROP : 0, 0};
+    s.steps[s.count++] = (Choice){REBOOT, 1, 0, 0};
+    Trace trace;
+    CHECK(run(WAL, false, &s, &trace) == HOLDS && trace.count == s.count);
+    CHECK(trace.events[5].outcome == IO_FAILED);
+    if (ticks == 1) CHECK(trace.events[6].outcome == BACKOFF);
+    Event completion = trace.events[retry], recovered = trace.events[retry+1];
+    CHECK(completion.outcome == (drop ? DROPPED : SYNCED));
+    CHECK(completion.state[0] == 2 && completion.state[1] == 1);
+    CHECK(completion.state[2] == !drop && completion.state[3] == 13);
+    CHECK(recovered.outcome == RECOVER && recovered.state[0] == 1);
+    CHECK(recovered.state[1] == 1 && recovered.state[2] == !drop);
+    CHECK(recovered.state[3] == 42);
+    CHECK(run(WAL, true, &s, &trace) == (drop ? HOLDS : LOST_PREFIX));
+}
+
+static void retry_quorum(void)
+{
+    unsigned cases = 0;
+    for (unsigned slow = SYNC_A; slow <= SYNC_C; ++slow) {
+        for (unsigned fast = SYNC_A; fast <= SYNC_C; ++fast) {
+            if (slow == fast) continue;
+            for (unsigned ticks = 1; ticks <= 4; ++ticks) {
+                retry_case(slow, fast, ticks, false);
+                retry_case(slow, fast, ticks, true);
+                cases += 2;
+            }
+        }
+    }
+    printf("wal_retry_cases=%u\n", cases);
+}
+
+/* Check each certificate when it becomes visible, not just the final root.
+   The three intermediate totals use adjacent pairs of source costs. */
+static void check_certificate(unsigned module, unsigned before, Event event)
+{
+    static const unsigned cost[MODULES] = {3, 7, 11, 13, 15, 24, 28, 76};
+    unsigned bit = 1u << module;
+    unsigned required = module < 4 ? 0 : module == MODULES - 1 ? 0x70 : 3u << (module - 4);
+    bool ready = (before & required) == required && !(before & bit);
+    CHECK((event.outcome != IDLE) == ready);
+    if (event.outcome == PUBLISH || event.outcome == CACHE_HIT) {
+        CHECK((event.outcome == CACHE_HIT) == (module % 2 == 1));
+        before |= bit;
+    }
+    CHECK(event.state[0] == before);
+    CHECK(event.state[1] == ((before & bit) ? cost[module] : 0));
+    if (event.outcome == VERIFY || event.outcome == PUBLISH)
+        CHECK(event.state[2] == cost[module]);
+}
+
 static void parallel_cache(void)
 {
     for (unsigned reverse = 0; reverse < 2; ++reverse) {
@@ -163,7 +224,8 @@ static void corpus(void)
                     CHECK(e.now == now && e.outcome < OUTCOMES);
                     coverage |= 1u << e.outcome;
                     if (w == WAL) CHECK(e.state[2] <= e.state[1] && e.state[1] <= e.state[0]);
-                    else if (j) CHECK((a.events[j - 1].state[0] & ~e.state[0]) == 0);
+                    else check_certificate(s.steps[j].actor,
+                                           j ? a.events[j - 1].state[0] : 0, e);
                 }
             }
         }
@@ -181,6 +243,7 @@ int main(void)
     TEST(trust());
     TEST(invalid());
     TEST(replication());
+    TEST(retry_quorum());
     TEST(parallel_cache());
     TEST(regression(WAL));
     TEST(regression(CACHE));

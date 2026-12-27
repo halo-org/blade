@@ -50,6 +50,11 @@ def report(name, text):
     # A successful command with a missing or truncated report is not a pass.
     if not metrics or (name == 'grammar' and metrics.get('LL1_conflicts') != 0):
         raise ValueError(f'missing or invalid {name} metrics')
+    if name == 'dst':
+        for key, expected in [('replay_deterministic', '1'), ('replayed', '32768'),
+                              ('wal_retry_cases', '48')]:
+            if [v for k, v in pairs if k == key] != [expected]:
+                raise ValueError(f'expected one {key}={expected} report')
     if name == 'proof_kernel':
         attacks = [int(v) for k, v in pairs if k == 'attacks_rejected']
         if len(attacks) < 4 or min(attacks) < 137 or metrics.get('sanitizer_clean') != 1:
