@@ -90,6 +90,140 @@
       (build-image s (args cc (args plain client)) "@/plain")
       (return (same-file s "@/sealed" "@/plain"))))
 
+  (struct AuthorityCounts
+    (programs u64)
+    (rejections u64))
+
+  (fn authority-command (params (tier u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 4096) (heap 65536) (steps 1099511627776))
+
+    (body
+      (return
+        (args
+          (compile-mode (select (== tier 0) "dev" "build"))
+          "--invariants @/provider @/client"))))
+
+  (fn legal
+    (params
+      (s (ref Launch))
+      (provider (slice u8))
+      (client (slice u8))
+      (compare bool)
+      (counts (ref AuthorityCounts))) unit
+    (uses linux (write s counts) (read provider client))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (save (path s "@/provider") provider)
+      (save (path s "@/client") client)
+      (for tier 0 2
+        (body
+          (let baseline (select (== tier 0) "@/legal-dev" "@/legal-build"))
+          (let image (select compare "@/compare" baseline))
+          (build-image s (authority-command tier) image)
+          (verify-both s image 0)
+          (execute s image 0)
+          (require s
+            (and (== (len s.output) 0) (== (len s.errors) 0))
+            "unexpected program output")
+          (when compare (body (same-file s baseline image)))))
+
+      (set! counts.programs (+ counts.programs 1))
+      (return unit)))
+
+  (fn denied
+    (params
+      (s (ref Launch))
+      (provider (slice u8))
+      (client (slice u8))
+      (label (slice u8))
+      (site (slice u8))
+      (counts (ref AuthorityCounts))) unit
+    (uses linux (write s counts) (read provider client label site))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let (mut oracle) (Cursor (lookup (path s "@/errors") label)))
+      (let status (decimal (split (ref oracle) 124)))
+      (let header (split (ref oracle) 124))
+      (need (and (!= status 0) (> (len oracle.data) 0)) label)
+      (let location (join "--> " (join (path s (join "@/" site)) "\n")))
+      (save (path s "@/provider") provider)
+      (save (path s "@/client") client)
+      (let image (path s "@/denied"))
+      (remove image)
+      (let (mut first) (type (slice u8) ""))
+      (for tier 0 2
+        (body
+          (execute s (args (authority-command tier) "-o @/denied") status)
+          (no-output s image)
+          (require s
+            (and
+              (== (len s.output) 0)
+              (exact-line s.errors header)
+              (has s.errors location)
+              (has s.errors oracle.data)) label)
+          (if (== tier 0)
+            (body
+              (set! first (join s.errors "")))
+            (body
+              (require s (same s.errors first) "diagnostic tiers differ")))))
+
+      (set! counts.rejections (+ counts.rejections 1))
+      (return unit)))
+
+  (fn authority (params (s (ref Launch))) AuthorityCounts
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (fixtures s "test/runner/fixtures/authority.cases")
+      (let hidden (load (path s "@/alias")))
+      (let plain (opened hidden "Ticket" "Hidden"))
+      (let (mut counts) (type AuthorityCounts))
+      (let (mut provider) (type (slice u8) ""))
+      (let (mut client) (type (slice u8) ""))
+      (let (mut rows) (Cursor (load (path s "@/controls"))))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut row) (Cursor (split (ref rows) 10)))
+          (let kind (next-item (ref row)))
+          (let name (next-item (ref row)))
+          (if (same kind "program")
+            (body
+              (set! provider (load (path s (join "@/" name))))
+              (set! client (load (path s (join "@/" row.data))))
+              (legal s provider client false (ref counts))
+              (when (same name "vault")
+                (body
+                  (legal s hidden client true (ref counts))
+                  (legal s plain client true (ref counts)))))
+            (body
+              (let boundary (same kind "boundary"))
+              (let (mut alternate) (type (slice u8) ""))
+              (when boundary (body (set! alternate (next-item (ref row)))))
+              (let site (split (ref row) 124))
+              (let old (split (ref row) 124))
+              (if (same kind "provider")
+                (body
+                  (denied s
+                    (replacement provider old row.data) client name site
+                    (ref counts)))
+                (body
+                  (need (or boundary (same kind "client")) kind)
+                  (let edited (replacement client old row.data))
+                  (denied s provider edited name site (ref counts))
+                  (when boundary
+                    (body
+                      (denied s hidden edited alternate site (ref counts))
+                      (legal s plain edited false (ref counts))))))))))
+
+      (need
+        (and (== counts.programs 24) (== counts.rejections 72)) "authority coverage")
+      (return counts)))
+
   (fn opaque (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
@@ -130,5 +264,6 @@
               (set! images (+ images 1))))))
 
       (need (and (== images 39) (== rejected 68)) "opaque suite coverage")
-      (count-field "opaque_controls=" rejected)
-      (return (count-field "opaque_images=" images)))))
+      (let matrix (authority s))
+      (count-field "opaque_controls=" (+ rejected matrix.rejections))
+      (return (count-field "opaque_images=" (+ images (* 2 matrix.programs)))))))

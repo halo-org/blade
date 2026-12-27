@@ -1,0 +1,441 @@
+::memory
+(module Memory
+  (export Cell Pair mix transfer read-cell test)
+  (import)
+
+  (struct Cell (open-record)
+    (n u64))
+
+  (struct Pair (open-record)
+    (left Cell)
+    (right Cell))
+
+  (fn test (generic T (needs pred (params (x T)) bool)) (params (v T)) bool
+    (bounds (stack 512) (steps 1024))
+
+    (body
+      (pred v)))
+
+  (fn read-cell (params (item (ref Cell))) u64
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      item.n))
+
+  (fn mix (params (x (mut-ref Cell)) (y (ref Cell))) unit
+    (bounds (stack 128) (steps 1024))
+    (spec
+      (requires (disjoint x y))
+      (ensures (mixed x y)))
+
+    (body
+      (set! x.n (+ y.n 1))))
+
+  (fn transfer (params (x (mut-slice u8)) (y (mut-slice u8)) (z (slice u8))) unit
+    (bounds (stack 128) (steps 1024))
+    (spec
+      (requires (disjoint x y z))
+      (ensures (copied x y z)))
+
+    (body
+      (set! (at x 0) (at z 0))
+      (set! (at y 0) (at z 0)))))
+::loops
+(module Loops
+  (export main)
+  (import Memory)
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut p) (Pair (Cell 0) (Cell 4)))
+      (let held (mut-ref p.left))
+      (for i 0 3
+        (body
+          (set! held.n (+ held.n i))
+          (when (> i 0) (body (set! p.right.n 7)))))
+
+      (assert (== p.left.n 3))
+      (let shared (ref p.right))
+      (let (mut j) (type u64 2))
+      (while (> j 0)
+        (decreases j)
+        (body
+          (assert (== (read-cell shared) 7))
+          (for k 1 3
+            (body
+              (set! p.left.n k)))
+
+          (set! j (- j 1))))
+
+      (mix (mut-ref p.right) (ref p.left))
+      (assert (== p.right.n 3))
+      0)))
+::ranges
+(module Windows
+  (export main)
+  (import Memory)
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut data) (type (array u8 32)))
+      (let (mut extra) (type (array u8 8)))
+      (set! (at data 16) 19)
+      (transfer (window data 0 8) (window data 8 8) (window data 16 8))
+      (assert (== (at data 0) 19))
+      (assert (== (at data 8) 19))
+      (transfer extra (window (window data 3 16) 0 5) (window (window data 4 12) 4 5))
+      (assert (== (at data 3) 19))
+      (assert (== (at extra 0) 19))
+      (let (mut words) (type (array u32 6)))
+      (let bytes (view-as u8 words))
+      (set! (at bytes 15) 23)
+      (transfer (window (window bytes 2 16) 0 6) (window bytes 8 7) (window bytes 15 9))
+      (assert (== (at bytes 2) 23))
+      (assert (== (at bytes 8) 23))
+      0)))
+::items
+(module Indexed
+  (export main)
+  (import Memory)
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut rows) (type (array Pair 3)))
+      (set! (at rows 1 left) (Cell 19))
+      (mix (mut-ref (at rows 1 right)) (ref (at rows 1 left)))
+      (assert (== (read-cell (ref (at rows 1 right))) 20))
+      (let (mut data) (type (array Cell 5)))
+      (let sink (mut-ref (at data 1)))
+      (mix sink (ref (at data 2)))
+      (mix (mut-ref (at data 0)) (ref (at data 4)))
+      (assert (== sink.n 1))
+      (mix (mut-ref (at data 3)) (ref (at data 0)))
+      (assert (== (at data 3 n) 2))
+      0)))
+::patterns
+(module Destructure
+  (export main)
+  (import Memory)
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let p (Pair (Cell 5) (Cell 7)))
+      (let ((mut left) (mut right)) p)
+      (mix (mut-ref left) (ref right))
+      (let owner (mut-ref right))
+      (let part owner)
+      (set! part.n 13)
+      (set! left.n 24)
+      (assert (== owner.n 13))
+      (assert (== left.n 24))
+      (assert (== p.right.n 7))
+      0)))
+::static
+(module StaticCase
+  (export main)
+  (import Memory)
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut p) (Pair (Cell 4) (Cell 1)))
+      (let held (mut-ref p.left))
+      (let cutoff (type u64 (read-cell (ref p.right))))
+      (when (test (u64 3) (fn ((v u64)) (> v cutoff))) (body (set! held.n 8)))
+      (assert (== p.left.n 8))
+      0)))
+::handler
+(module Handled
+  (export main)
+  (import Memory)
+
+  (effect Work
+    (op step (params (n u64)) unit))
+
+  (fn run (params (item (ref Cell))) unit
+    (uses Work (read item))
+    (bounds (stack 1024) (steps 8192))
+
+    (body
+      (Work.step item.n)
+      unit))
+
+  (fn drive (params (state (ref Cell)) (input (ref Cell))) unit
+    (uses (write state) (read input))
+    (bounds (stack 4096) (steps 65536))
+
+    (body
+      (let _
+        (handle (run input)
+          (with Work (state state)
+            (op step (params (n u64)) unit
+              (body
+                (set! state.n n)
+                unit)))))
+      unit))
+
+  (fn main (params) u64
+    (bounds (stack 8192) (steps 1048576))
+
+    (body
+      (let (mut input) (type Cell (Cell 7)))
+      (let (mut state) (type Cell (Cell 4)))
+      (let (mut spare) (type Cell (Cell 0)))
+      (let held (mut-ref spare))
+      (drive (mut-ref state) (ref input))
+      (set! held.n 2)
+      (assert (== state.n 7))
+      0)))
+::escape
+(module Lifetime
+  (export main)
+  (import Memory)
+
+  (struct View
+    (item (ref Cell)))
+
+  (fn hold (params (dst (mut-ref Cell)) (src (ref Cell))) u64
+    (bounds (stack 512) (steps 8192))
+
+    (body
+      (let snapshot (Cell src.n))
+      (mix dst (ref snapshot))
+      dst.n))
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut p) (Pair (Cell 5) (Cell 8)))
+      (assert (== (hold (mut-ref p.left) (ref p.right)) 9))
+      0)))
+::vault
+(module Vault
+  (export Ticket Pack issue value)
+  (import)
+
+  (struct Ticket
+    (n u64)
+    (version u64))
+
+  (struct Pack (open-record)
+    (entry Ticket)
+    (tag u64))
+
+  (fn issue (params (n u64)) Ticket
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (Ticket n 1)))
+
+  (fn value (params (x (ref Ticket))) u64
+    (bounds (stack 128) (steps 128))
+
+    (body
+      x.n)))
+::private
+(module Reader
+  (export main)
+  (import Vault)
+
+  (struct Wrap (generic T)
+    (slot T))
+
+  (instance Box Wrap Ticket)
+
+  (fn copy (generic T) (params (x T)) T
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (let y (type T x))
+      y))
+
+  (instance duplicate copy Ticket)
+
+  (fn test (generic U (needs pred (params (n U)) bool)) (params (n U)) bool
+    (bounds (stack 512) (steps 1024))
+
+    (body
+      (pred n)))
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut a) (type Ticket (issue 9)))
+      (let b (duplicate a))
+      (let (mut envelope) (Pack b 2))
+      (let box (Box envelope.entry))
+      (let threshold (type u64 (value (ref box.slot))))
+      (assert (test (u64 10) (fn ((v u64)) (> v threshold))))
+      (set! envelope.tag 4)
+      (assert (== (value (ref a)) 9))
+      (assert (== (value (ref envelope.entry)) 9))
+      0)))
+::gauge
+(module Gauges
+  (export Gauge start reset reading)
+  (import)
+
+  (struct Gauge (open-record)
+    (inv (and (> self.n 0) (<= self.n 8)))
+    (n u64))
+
+  (fn start (params) Gauge
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (Gauge 1)))
+
+  (fn reset (params (s (mut-ref Gauge))) unit
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      (set! s.n 2)))
+
+  (fn reading (params (s (ref Gauge))) u64
+    (bounds (stack 128) (steps 1024))
+
+    (body
+      s.n)))
+::inv
+(module Lab
+  (export main)
+  (import Gauges)
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 1048576))
+
+    (body
+      (let (mut a) (type Gauge (start)))
+      (let (mut b) (type Gauge (Gauge 8)))
+      (reset (mut-ref a))
+      (assert (== (reading (ref a)) 2))
+      (set! b.n 3)
+      (assert (== (reading (ref b)) 3))
+      0)))
+::alias
+(module Vault
+  (export Ticket Pack issue value)
+  (import)
+
+  (type Ticket Hidden)
+
+  (struct Hidden
+    (n u64)
+    (version u64))
+
+  (struct Pack (open-record)
+    (entry Ticket)
+    (tag u64))
+
+  (fn issue (params (n u64)) Ticket
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (Hidden n 1)))
+
+  (fn value (params (x (ref Ticket))) u64
+    (bounds (stack 128) (steps 128))
+
+    (body
+      x.n)))
+::errors
+live-write|24|error[E024]: conflicting live loans|write overlaps a live loan
+need-mut|24|error[E024]: invalid borrow|write requires a known exclusive loan
+overlap|24|error[E024]: overlapping call loans|cannot prove these arguments disjoint
+live-read|24|error[E024]: conflicting live loans|read overlaps an exclusive loan
+upgrade|24|error[E024]: invalid borrow|cannot borrow shared storage exclusively
+capture-ref|4|error[E004]: invalid static operation|cannot capture a reassigned or borrowed binding
+capture-mut|4|error[E004]: invalid static operation|only immutable scalar bindings can be captured
+capture-type|4|error[E004]: invalid static operation|capture requires a scalar parameter or an immutable scalar initializer
+fx-alias|4|error[E004]: conflicting or unauthorized effect borrow|invalid effect or handler here
+aggregate|24|error[E024]: invalid borrow|loan cannot be captured in an aggregate or intrinsic
+stored|24|error[E024]: invalid borrow|a loan cannot be rebound or stored
+field|24|error[E024]: invalid borrow|exclusive loans cannot be stored
+return|24|error[E024]: invalid borrow|unproven lifetime of returned loan
+private|23|error[E023]: private record representation|without (open-record) the representation is only available inside its module
+storage|23|error[E023]: private record storage|implicit initialization and raw access would expose a private representation
+lower|6|Unproved VC: struct invariant main: >|struct invariant '(inv ...)' could not be proved
+upper|6|Unproved VC: struct invariant main: <=|struct invariant '(inv ...)' could not be proved
+start|6|Unproved VC: struct invariant start: >|struct invariant '(inv ...)' could not be proved
+reset|6|Unproved VC: struct invariant reset: <=|struct invariant '(inv ...)' could not be proved
+factory|23|error[E023]: private record representation|a type export does not expose its constructor
+::controls
+program memory loops
+client live-write client:14:37|set! p.right.n 7|set! p.left.n 7
+client live-write client:25:21|set! p.left.n k|set! p.right.n k
+client need-mut client:13:17|held (mut-ref p.left)|held (ref p.left)
+client overlap client:29:31|(ref p.left)|(ref p.right)
+client overlap client:29:30|(mut-ref p.right) (ref p.left)|(mut-ref p.left) (ref p.left)
+program memory ranges
+client overlap client:12:36|window data 8 8|window data 7 8
+client overlap client:12:54|window data 16 8|window data 15 8
+client overlap client:12:55|window data 0 8|window data 16 1
+client overlap client:15:56|window data 4 12) 4 5|window data 4 12) 3 5
+client overlap client:21:51|window bytes 8 7|window bytes 7 7
+client overlap client:21:70|window bytes 15 9|window bytes 14 9
+client overlap client:21:51|window bytes 2 16) 0 6|window bytes 2 16) 8 6
+client live-write client:20:17|set! (at bytes 15) 23|set! (at words 2) 23
+client overlap client:15:36|transfer extra|transfer (window data 7 1)
+program memory items
+client overlap client:11:40|mix (mut-ref (at rows 1 right))|mix (mut-ref (at rows 1 left))
+client live-read client:15:18|ref (at data 2)|ref (at data 1)
+client live-read client:16:35|ref (at data 4)|ref (at data 1)
+client live-write client:16:13|mut-ref (at data 0)|mut-ref (at data 1)
+client overlap client:18:35|mut-ref (at data 3)|mut-ref (at data 0)
+program memory patterns
+client overlap client:11:28|mix (mut-ref left) (ref right)|mix (mut-ref left) (ref left)
+client upgrade client:11:13|((mut left) (mut right))|(left (mut right))
+client live-write client:15:13|(set! left.n 24)|(set! right.n 24)
+client live-read client:13:18|let part owner|let part (ref right)
+client live-write client:13:18|let part owner|let part (mut-ref right)
+program memory static
+client live-read client:11:41|mut-ref p.left|mut-ref p.right
+client live-read client:11:41|read-cell (ref p.right)|read-cell (ref p.left)
+client capture-ref client:12:71|(when (test|(let saved (ref cutoff)) (when (test
+client capture-mut client:12:46|let cutoff|let (mut cutoff)
+client capture-type client:12:46|> v cutoff|> v held
+program memory handler
+client live-write client:38:15|mut-ref spare|mut-ref state
+client live-read client:38:31|mut-ref spare|mut-ref input
+client fx-alias client:38:35|drive (mut-ref state)|drive (mut-ref input)
+client live-write client:38:15|held (mut-ref spare)|held (ref state)
+program memory escape
+client aggregate client:13:23|(mix dst (ref snapshot))|(let view (View src)) (mix dst (ref snapshot))
+client aggregate client:13:23|(mix dst (ref snapshot))|(let view (View dst)) (mix dst (ref snapshot))
+client stored client:13:41|(mix dst (ref snapshot))|(let (mut box) (type View)) (set! box.item dst)
+client field client:6:12|(item (ref Cell))|(item (mut-ref Cell))
+client return client:8:26|(fn hold|(fn borrowed (params) (ref Cell) (body (let (mut x) (Cell 1)) (return (mut-ref x)))) (fn hold
+client return client:8:42|(fn hold|(fn bytes (params (c (mut-ref Cell))) (mut-slice u8) (body (let (mut words) (type (array u32 2))) (let v (view-as u8 words)) (return v))) (fn hold
+program vault private
+boundary private factory client:29:34|issue 9|Ticket 9 1
+boundary private private client:36:19|(value (ref a))|a.n
+boundary private private client:33:32|(value (ref box.slot))|box.slot.n
+boundary private private client:37:19|(value (ref envelope.entry))|envelope.entry.n
+boundary private private client:35:13|(set! envelope.tag 4)|(set! envelope.entry.n 9)
+boundary private private client:30:8|(let b (duplicate a))|(let (mut x) (type Ticket)) (let b (duplicate a))
+boundary private private client:30:8|(let b (duplicate a))|(let (mut x) (type (array Ticket 2))) (let b (duplicate a))
+boundary private private client:30:45|(let b (duplicate a))|(let r (ref a)) (let raw (view-as u8 (ref-window r))) (let b (duplicate a))
+boundary private private client:14:8|(let y (type T x))|(let (mut blank) (type T)) (let y (type T x))
+boundary private private client:14:16|(let y (type T x))|(let bad x.n) (let y (type T x))
+boundary private private client:30:30|(let b (duplicate a))|(let r (ref a)) (let n r.n) (let b (duplicate a))
+boundary storage storage client:32:8|(let box (Box envelope.entry))|(let (mut blank) (type Box)) (let box (Box envelope.entry))
+boundary private private client:30:13|(let b (duplicate a))|(let (amount version) a) (let b (duplicate a))
+program gauge inv
+client lower provider:6:16|(type Gauge (Gauge 8))|(type Gauge)
+client lower provider:6:16|(type Gauge (Gauge 8))|(type Gauge (Gauge 0))
+client upper provider:6:29|(type Gauge (Gauge 8))|(type Gauge (Gauge 9))
+client lower provider:6:16|set! b.n 3|set! b.n 0
+client upper provider:6:29|set! b.n 3|set! b.n 9
+provider start provider:6:16|(Gauge 1)|(Gauge 0)
+provider reset provider:6:29|set! s.n 2|set! s.n 9
