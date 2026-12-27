@@ -119,7 +119,7 @@
       (let (mut inputs)
         (type Cursor
           (Cursor
-            "services app io probe forward ct wire alias loanentry charge abort nested contract lengths stateless console portable transport")))
+            "services app io probe forward ct wire alias loanentry charge abort nested contract lengths stateless console portable transport circuit linear")))
       (while (> (len inputs.data) 0)
         (decreases (len inputs.data))
         (body
@@ -752,12 +752,226 @@
 
       (return unit)))
 
+  (fn attach-main (params (text (slice u8)) (driver (slice u8))) (slice u8)
+    (uses linux (read text driver))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let n (- (len text) 2))
+      (need (same (rest text n) ")\n") "freestanding module")
+      (let lib (change-one (window text 0 n) "(export run)" "(export run main)"))
+      (join lib (join "\n" (join driver ")\n")))))
+
+  (fn split-circuit (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let text (file-data s "@/circuit.blade"))
+      (let shifted (change-one text "(at src i)" "(at src (+ i 1))"))
+      (let short (fixture c "circuit-short"))
+      (write-case s "@/safe" (attach-main text short))
+      (write-case s "@/trap" (attach-main shifted short))
+      (write-case s "@/shifted" shifted)
+      (let whole (attach-main text (fixture c "circuit-main")))
+      (write-case s "@/whole" whole)
+      (let base (find whole "(effect Bus"))
+      (let west (find whole "(fn left "))
+      (let east (find whole "(fn right "))
+      (let top (find whole "(struct Tape"))
+      (need
+        (and (< base west) (< west east) (< east top) (< top (len whole)))
+        "circuit parts")
+      (write-case s "@/base"
+        (join "(module Base (export Bus route) (import) "
+          (join (window whole base (- west base)) ")")))
+      (write-case s "@/west"
+        (join "(module West (export left) (import Base) "
+          (join (window whole west (- east west)) ")")))
+      (write-case s "@/east"
+        (join "(module East (export right) (import Base) "
+          (join (window whole east (- top east)) ")")))
+      (write-case s "@/top"
+        (join "(module Circuit (export run main) (import Base West East) "
+          (rest whole top)))
+      unit))
+
+  (fn circuit-queries (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let (mut table) (type Cursor (Cursor (fixture c "circuit-queries"))))
+      (need (== (count-lines table.data) 13) "circuit effects coverage")
+      (while (> (len table.data) 0)
+        (decreases (len table.data))
+        (body
+          (let (mut row) (type Cursor (Cursor (split (ref table) 10))))
+          (let files (split (ref row) 124))
+          (let target (split (ref row) 124))
+          (let cmd (args "inspect --effects" (args target files)))
+          (let expected (join "(effects " (join (args target row.data) ")\n")))
+          (claim s c (same (audit-pair s cmd) expected) target)))
+
+      (let open-files "@/base @/west @/east")
+      (let status (audit-pair s (args "audit --status" open-files)))
+      (line s c "open Base.route (not verified)")
+      (line s c "open West.left (not verified)")
+      (line s c "open East.right (not verified)")
+      (line s c
+        "proved_clauses=0 unproved_clauses=3 unproved_export_clauses=3 unproved_bounds=0")
+      (execute s (args "build/blade_rel audit --strict" open-files) 6)
+      (claim s c
+        (same status s.output) "open export contracts cannot pass strict audit")
+      (let _ (audit-pair s "audit --status @/linear.blade"))
+      (line s c "export fn Memory.run")
+      (line s c "  ensures [unproved] (read-back result)")
+      (line s c
+        "proved_clauses=0 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=2")
+      (fail-case s c "12" "unresolved name 'store32'"
+        "inspect --effects Memory.run @/linear.blade")
+      unit))
+
+  (fn resolved
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (files (slice u8))
+      (divided bool)
+      (native bool)) unit
+    (uses linux (write s c) (read files))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let status (audit-pair s (args "audit --status" files)))
+      (line s c "export fn Circuit.run")
+      (claim s c (== (prefix-lines status "open ") 0) "resolved effects")
+      (claim s c (== (prefix-lines status "private op ") 4) "two methods per handler")
+      (when divided
+        (body
+          (line s c "export fn West.left")
+          (line s c "export fn East.right")
+          (claim s c
+            (== (prefix-lines status "export fn Base.route") 2)
+            "specialized on both branches")
+          (line s c "private op East.send")
+          (line s c "private op Circuit.send")))
+      (line s c
+        (select native
+          "proved_clauses=6 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=22"
+          "proved_clauses=5 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=18"))
+      (claim s c (same status (audit-pair s (args "audit --strict" files))) files)))
+
+  (fn circuit-reject
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (status (slice u8))
+      (reason (slice u8))
+      (cmd (slice u8))) unit
+    (uses linux (write s c) (read status reason cmd))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (fail-case s c status reason cmd)
+      (require s (== (len s.output) 0) cmd)
+      (let errors (join s.errors ""))
+      (execute s (args dev cmd) (decimal status))
+      (no-output s (path s "@/rejected"))
+      (claim s c (and (== (len s.output) 0) (same errors s.errors)) cmd)))
+
+  (fn circuit-errors (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let (mut tests) (type Cursor (Cursor (fixture c "circuit-errors"))))
+      (need (== (count-lines tests.data) 20) "circuit negative coverage")
+      (while (> (len tests.data) 0)
+        (decreases (len tests.data))
+        (body
+          (let (mut row) (type Cursor (Cursor (split (ref tests) 10))))
+          (let status (split (ref row) 124))
+          (let reason (split (ref row) 124))
+          (let old (split (ref row) 124))
+          (mutate s "@/whole" old row.data)
+          (circuit-reject s c status reason "check @/bad.blade")
+          (circuit-reject s c status reason "audit --status @/bad.blade")
+          (circuit-reject s c status reason "inspect --effects Circuit.run @/bad.blade")
+          (let (mut modes)
+            (type Cursor (Cursor "--internal-dev --internal-release build")))
+          (while (> (len modes.data) 0)
+            (decreases (len modes.data))
+            (body
+              (let mode (next-item (ref modes)))
+              (circuit-reject s c status reason
+                (args mode "--nonfunc --invariants @/bad.blade -o @/rejected"))))
+
+          (mutate s "@/circuit.blade" old row.data)
+          (let target
+            (select (has row.data "(ct)") "unsupported target metadata" reason))
+          (circuit-reject s c status target
+            "build --target=wasm32 @/bad.blade -o @/rejected")))
+
+      (mutations s c "memory-errors")
+      (fail-case s c "4" "single freestanding module"
+        "build --target=wasm32 @/whole -o @/rejected")))
+
+  (fn circuit-images (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let files "@/base @/west @/east @/top")
+      (let reversed "@/top @/east @/west @/base")
+      (resolved s c files true true)
+      (resolved s c reversed true true)
+      (resolved s c "@/whole" false true)
+      (resolved s c "@/circuit.blade" false false)
+      (resolved s c "@/shifted" false false)
+      (positive s c 0 files)
+      (positive s c 0 reversed)
+      (resolved s c "@/safe" false true)
+      (resolved s c "@/trap" false true)
+      (positive s c 0 "@/safe")
+      (positive s c 255 "@/trap")
+      (let (mut modes) (type Cursor (Cursor "--internal-dev --internal-release build")))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let mode (next-item (ref modes)))
+          (equivalent s c mode files "@/whole")
+          (run-image s c 0)
+          (when (same mode "--internal-release")
+            (body
+              (write-case s "@/raw" (file-data s "@/image"))))
+          (when (same mode "build") (body (equal-files s "@/raw" "@/image")))))
+
+      (let (mut wasm) (type Cursor (Cursor "circuit.blade shifted linear.blade")))
+      (while (> (len wasm.data) 0)
+        (decreases (len wasm.data))
+        (body
+          (let file (next-item (ref wasm)))
+          (let token (window file 0 (find file ".")))
+          (let dest (join "@/" (join token ".wasm32")))
+          (let cmd (args "build --target=wasm32" (join "@/" file)))
+          (build-image s (args release cmd) dest)
+          (build-image s (args dev cmd) "@/peer")
+          (equal-files s dest "@/peer")
+          (set! c.checks (+ c.checks 1))))
+
+      unit))
+
   (fn effects (params (s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
     (body
       (prepare s c)
+      (split-circuit s c)
+      (circuit-images s c)
+      (circuit-queries s c)
+      (circuit-errors s c)
       (tails s c)
       (boundary s c)
       (unwind s c)
