@@ -1,0 +1,152 @@
+(module StaticProbe
+  (export main)
+  (import Staging Parse Process Watch DirectStatic DirectContext Lex ChildProbe
+    DirectGenerics)
+
+  (fn nested (params (p (ref Predictor)) (depth u64) (status u64)) unit
+    (uses linux (read p))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (when (child status)
+        (body
+          (let (mut state) (type Driver))
+          (let c (ref state))
+          (setup c)
+          (let tokens (view-as Token (mmap 3145728)))
+          (input c p tokens
+            "(module Deep (export) (import) (fn test (params) u64 (body 0)))")
+          (let d (u64 (at c.decl 0)))
+          (let end (+ d depth 1))
+          (set! c.count end)
+          (for i d (- end 1)
+            (body
+              (set! (at c.nodes i) (Node Tok.Body 1 4 end 0))))
+
+          (set! (at c.nodes (- end 1)) (Node Tok.Integer 1 1 end 0))
+          (assert (== (transform c d 0) end))
+          (snapshot c)
+          (let _ (exit-group 0))))))
+
+  (fn expansion (params (p (ref Predictor)) (depth u64) (status u64)) unit
+    (uses linux (read p))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let data (mmap 8192))
+      (let (mut n)
+        (append data 0
+          "(module Expand (export) (import) (fn test (params (n u64)) u64 (body (fn extend ((x u64)) "))
+      (for i 0 depth
+        (body
+          (set! n (append data n "(+ 1 "))))
+
+      (set! n (append data n "x"))
+      (for i 0 depth
+        (body
+          (set! n (append data n ")"))))
+
+      (set! n (append data n ") "))
+      (for i 0 depth
+        (body
+          (set! n (append data n "(+ 1 "))))
+
+      (set! n (append data n "(extend n)"))
+      (for i 0 depth
+        (body
+          (set! n (append data n ")"))))
+
+      (set! n (append data n ")))"))
+      (scenario p status (window data 0 n) "")))
+
+  (fn incomplete (params (p (ref Predictor))) unit
+    (uses linux (read p))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (when (child 4)
+        (body
+          (let (mut state) (type Driver))
+          (let c (ref state))
+          (setup c)
+          (let tokens (view-as Token (mmap 3145728)))
+          (input c p tokens
+            "(module Forms (export) (import) (fn test (params) u8 (body (fn local () 1) (local))) (fn one (params) u8 (body (return 1))))")
+          (let d (at c.decl 1))
+          (let block (last-child c d))
+          (assert (== (simple-function c d) (+ block 2)))
+          (set! (at c.nodes c.count) (Node Tok.Integer 0 1 (+ c.count 1) 0))
+          (set! c.count (+ c.count 1))
+          (set! (at c.nodes block end) c.count)
+          (set! (at c.nodes d end) c.count)
+          (assert (== (simple-function c d) 0))
+          (set! (at c.nodes block end) (+ block 2))
+          (set! (at c.nodes (+ block 1) end) (+ block 2))
+          (assert (== (simple-function c d) 0))
+          (let outer (at c.decl 0))
+          (let local (+ (last-child c outer) 1))
+          (set! (at c.nodes local end) (+ (next c local) 1))
+          (validate-local c outer local)
+          (let _ (exit-group 0))))))
+
+  (fn plan (params (p (ref Predictor))) unit
+    (uses linux (read p))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (when (child 0)
+        (body
+          (let (mut state) (type Driver))
+          (let c (ref state))
+          (setup c)
+          (let tokens (view-as Token (mmap 3145728)))
+          (input c p tokens
+            "(module Scratch (export) (import) (fn test (params (n u8)) u8 (body (fn add ((x u8)) (+ x n)) (add n))))")
+          (let empty (operation-type c 1))
+          (assert (and (== empty.group 0) (== empty.result 0)))
+          (let stale (view-as u8 (window c.values (len c.decl) c.count)))
+          (for i 0 (* 24 c.count)
+            (body
+              (set! (at stale i) 1)))
+
+          (instantiate c)
+          (let _ (write 1 stale))
+          (let _ (write 1 (view-as u8 (window c.scratch 0 256))))
+          (snapshot c)
+          (let _ (exit-group 0))))))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 68719476736) (steps 18446744073709551615))
+
+    (body
+      (let (mut table) (make-predictor))
+      (let p (ref table))
+      (let cases (load "test/runner/generics_fn.sources"))
+      (let steps (section cases "static"))
+      (scenario p 0 steps "")
+      (let (mut rows) (Cursor (section cases "lambda-errors")))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut line) (Cursor (split (ref rows) 10)))
+          (let status (decimal (split (ref line) 124)))
+          (when (or (== status 4) (== status 30))
+            (body
+              (let marker (split (ref line) 124))
+              (scenario p status (rewrite steps marker line.data) "")))))
+
+      (let tiny
+        "(module Test (export) (import) (fn run (params) u64 (body (fn id () 3) (id))))")
+      (capacity p 4 tiny 0 false)
+      (capacity p 4
+        "(module Test (export) (import) (fn f (generic T (needs op (params (x T)) T)) (params (x T)) T (body (op x))) (fn main (params) u64 (body (f 1 (fn ((x u64)) x)))))"
+        100 true)
+      (plan p)
+      (incomplete p)
+      (nested p 256 0)
+      (nested p 257 4)
+      (expansion p 126 0)
+      (expansion p 127 4)
+      (fragments p "test/mutation/compiler/static.sources")
+      0)))
