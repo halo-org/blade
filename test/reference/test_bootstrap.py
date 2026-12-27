@@ -2,11 +2,14 @@
 
 import argparse
 from hashlib import sha256
+import re
+from select import select
 import shutil
 from statistics import median
+import subprocess
 from time import perf_counter_ns
 
-from native_cli import ROOT, checked, read_exe, workspace
+from native_cli import ROOT, checked, forms, read_exe, workspace
 
 SOURCES = sorted((ROOT / 'src').glob('*.blade'))
 BOUNDS = '(bounds (stack 64) (heap 0) (steps 64))'
@@ -327,6 +330,261 @@ def check_replay(tmp, compiler):
         reject_mutant(direct, text.replace(old, new), 8, source)
 
 
+APP = '''(module App (export main) (import Gauge)
+  (fn main (params) u64 (spec (ensures (known-score result))) (body (score "abcd" (Pair 3 5)))))
+'''
+GAUGE = '''(module Gauge
+  (export Pair score Limit)
+  (import Seq)
+  (struct Pair (open-record) (x u64) (y u64))
+  (fn bump (params (n u64)) u64 (body (^ n 1)))
+  (const Limit u64 (comptime (bump 99)))
+  (fn total (params ((a b) Pair)) u64 (body (if (< a b) (| a b) a)))
+  (fn score (params (xs (slice u8)) (p Pair)) u64
+    (uses (read xs))
+    (spec (ensures (<= result 255)))
+    (body
+      (let threshold (u8 Limit))
+      (let n (count-if xs (fn ((x u8)) (> x threshold))))
+      (u64 (u8 (^ n (total p)))))))
+'''
+
+
+def session_cases(work, compiler, files):
+    app, gauge, _ = files
+    out, fresh = work / 'resident', work / 'fresh'
+    command = [compiler, 'session', *files, '-o', out]
+
+    def compare(expected):
+        assert not checked(compiler, 'build', *files, '-o', fresh, cwd=work).stdout
+        image = read_exe(out)
+        assert image == read_exe(fresh)
+        fresh.unlink()
+        assert not checked(compiler, 'verify', out).stdout
+        assert not checked(out, status=expected).stdout
+        assert set(work.iterdir()) == {*files, out}
+        return image
+
+    # Keep the pipes live across writes; a stuck or partial reply must fail.
+    with subprocess.Popen(command, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as peer:
+        def build(reply):
+            peer.stdin.write(b'(build)\n')
+            assert select([peer.stdout], [], [], 10)[0], 'no session reply'
+            assert peer.stdout.read(64) == reply
+
+        try:
+            build(b'(ok rebuilt)\n')
+            first = compare(5)
+            out.write_bytes(b'not an ELF')
+            build(b'(ok unchanged)\n')
+            assert compare(5) == first
+            # An equal-length edit changes the captured threshold from 98 to 97.
+            gauge.write_text(GAUGE.replace('bump 99', 'bump 96'))
+            build(b'(ok rebuilt)\n')
+            second = compare(4)
+            assert second != first
+            app.write_text(APP.replace('known-score result', '== result 0'))
+            rejected = checked(compiler, 'build', *files, '-o', fresh, cwd=work,
+                               status=6, error=None)
+            assert not rejected.stdout and rejected.stderr.startswith(b'Unproved VC: ensures main: ==\n')
+            assert peer.communicate(b'(build)\n', timeout=10) == (b'', rejected.stderr)
+            assert peer.returncode == 6 and read_exe(out) == second
+            assert set(work.iterdir()) == {*files, out}
+        finally:
+            if peer.poll() is None:
+                peer.kill()
+    app.write_text(APP)
+    gauge.write_text(GAUGE)
+    result = checked(*command, cwd=work, data=b'(build)\n(quit)\n')
+    assert result.stdout == b'(ok rebuilt)\n' and compare(5) == first
+    out.unlink()
+
+
+def query_cases(compiler, files):
+    def inspect(flag, target):
+        return checked(compiler, 'inspect', '--' + flag, target, *files).stdout.decode()
+
+    queries = [
+        'describe Gauge.Limit export (const Limit u64 98)',
+        'describe Gauge.total private (fn total (params (_ Pair)) u64)',
+        'describe Gauge.score export (fn score (params (xs (slice u8)) (p Pair)) u64 '
+        '(uses (read xs)) (spec (ensures (<= result 255))))',
+        'callers Gauge.bump Gauge.Limit',
+        'callers Gauge.total Gauge.score',
+        'callers Seq.count-if Gauge.score',
+        'callers Gauge.score App.main',
+        'effects App.main (uses) (reachable Gauge.score (uses (read xs))) '
+        '(reachable Seq.count-if (uses (read xs)))',
+        'affected Gauge.bump (module App (export main)) (module Gauge (export score Limit))',
+        'affected Seq.count-if (module App (export main)) (module Gauge (export score)) '
+        '(module Seq (export count-if))',
+        'why-unproved Gauge.score',
+        'why-unproved App.main (ensures no-replayable-proof (known-score result))',
+        'why-unproved Seq.count-if (not-verified template)',
+    ]
+    for query in queries:
+        flag, target, *_ = query.split()
+        assert inspect(flag, target) == f'({query})\n', query
+    # Code size and stack optimizations may change, but not which frames
+    # own the call and the bounded loop or how they compose.
+    pos = files[2].read_bytes().index(b'(for i 0 65536') + 1
+    frames = [('Gauge.score', 4, ' (via Seq.count-if)', ''),
+              ('Seq.count-if', 5, '', f' (loop (at {pos}) (trips 65536))')]
+    peaks = []
+    for name, frame, via, loop in frames:
+        text = inspect('why-slow', name)
+        match = re.search(r'\(code-bytes ([1-9][0-9]*)\).*\(peak ([1-9][0-9]*)\)', text)
+        assert match, text
+        size, peak = match.groups()
+        assert text == (f'(why-slow {name} (profile wide) (blocked inferred-bounds) '
+                        f'(frame {frame} (code-bytes {size}) (simd) (stack (bound inferred) '
+                        f'(peak {peak}){via}){loop}))\n')
+        peaks.append(int(peak))
+    assert peaks[0] > peaks[1]
+    for flag in ('describe', 'callers', 'effects', 'affected', 'why-slow', 'why-unproved'):
+        reason = 'no concrete native function' if flag == 'why-slow' else 'unknown declaration'
+        error = f"error[E004]: {reason} 'Gauge.invalid'\n".encode()
+        assert not checked(compiler, 'inspect', '--' + flag, 'Gauge.invalid', *files,
+                           status=4, error=error).stdout
+
+    templates = 'count-if find-index any all fold map-into filter-into sort-by'.split()
+    expected = ['export fn App.main', '  ensures [unproved] (known-score result)',
+                'private fn Gauge.bump', 'private fn Gauge.total', 'export fn Gauge.score',
+                '  ensures [proved] (<= result 255)',
+                *(f'template Seq.{name} (not verified)' for name in templates),
+                'private fn Gauge.count-if', '  requires [unproved] (<= (len xs) 65536)',
+                '  ensures [proved] (<= result (len xs))', '  invariant [proved] (<= i 65536)',
+                'proved_clauses=3 unproved_clauses=2 unproved_export_clauses=1 unproved_bounds=0']
+    status = checked(compiler, 'audit', '--status', *files).stdout
+    assert status == ('\n'.join(expected) + '\n').encode(), status
+    strict = checked(compiler, 'audit', '--strict', *files, status=6, error=None)
+    assert strict.stdout == status
+    assert strict.stderr.startswith(b"error[E006]: unproved exported 'ensures' clause\n")
+
+
+def mutation_cases(work, compiler, files):
+    # Pin both coordinate systems. Derive expected mutant syntax from the
+    # original bytes, not from Blade's formatter or another compiler tier.
+    cases = [(1, 2, 70, 'return', 109, 134, '0', 0),
+             (2, 5, 40, 'return', 141, 148, '0', 3),
+             (2, 5, 44, 'constant', 146, 147, '0', 6),
+             (2, 7, 46, 'swap', 248, 255, (256, 257), 1),
+             (2, 7, 50, 'boundary', 241, 242, '<=', 5),
+             (2, 14, 8, 'return', 476, 502, '0', 0)]
+    source = [APP, GAUGE]
+    listed, patches = [], []
+    command = (compiler, 'mutate')
+    for i, (file, line, col, kind, a, b, change, result) in enumerate(cases, 1):
+        text = source[file - 1]
+        if kind == 'swap':
+            c, d = change
+            op = f'(swap {a} {b} {c} {d})'
+            mutated = text[:a] + text[c:d] + text[b:c] + text[a:b] + text[d:]
+        else:
+            op = f'(replace {a} {b} "{change}")'
+            mutated = text[:a] + change + text[b:]
+        head = f'(mutation {i} (file {file}) (at {line} {col}) {kind}'
+        listed.append(head + ')\n')
+        patches.append(f'{head} {op})\n')
+        indexed = checked(*command, '--index', str(i), *files[:2]).stdout
+        assert forms(indexed) == forms(mutated.encode()), i
+        variant, out = work / 'variant.blade', work / 'variant'
+        variant.write_bytes(indexed)
+        inputs = list(files)
+        inputs[file - 1] = variant
+        assert not checked(compiler, 'build', *inputs, '-o', out).stdout
+        read_exe(out)
+        assert not checked(out, status=result).stdout
+        variant.unlink()
+        out.unlink()
+    for flag, rows in [('--list', listed), ('--all', patches)]:
+        assert checked(*command, flag, *files[:2]).stdout == ''.join(rows).encode()
+    bad = checked(*command, '--index', '7', *files[:2], status=1, error=None)
+    assert not bad.stdout and bad.stderr.startswith(b"error[E001]: mutation index out of range: '7'\n")
+
+
+def witness_cases(work, root):
+    # Run the actual witness entry point in a private tree, without starting
+    # another bootstrap in the concurrent ./test.sh --cli output directory.
+    work.mkdir()
+    for name, path in [('src', ROOT / 'src'), ('test', ROOT / 'test'), ('build', root)]:
+        (work / name).symlink_to(path, target_is_directory=True)
+    sources = ('src/lex src/parse src/mutate src/std/encoding/io src/std/system/fd_io '
+               'src/std/testing/property_cli test/blade/support test/runner/process '
+               'test/runner/fixtures test/mutation/witness').split()
+    image = work / 'witness'
+    compiler = root / 'blade_rel'
+    assert not checked(compiler, 'build', *(f'{s}.blade' for s in sources),
+                       '-o', image, cwd=work).stdout
+    run(compiler, 'verify', image)
+
+    def check(name, args, expected, code=0, error=b''):
+        p = checked(image, name, *args.split(), cwd=work, status=code, error=error)
+        assert p.stdout == expected.encode(), (args, p.stdout)
+
+    # Locate each edit in the original independently of the emitted patch.
+    bytering = (ROOT / 'src/std/collections/bytering.blade').read_text()
+    btree = (ROOT / 'src/std/collections/btree.blade').read_text()
+    store = '(set! cursor (+ cursor 1))'
+    write = bytering.index(store, bytering.index('(fn copy-in '))
+    read = bytering.index(store, bytering.index('(fn copy-out '))
+    start = btree.index('(for i 0 8', btree.index('(fn balance ')) + len('(for i ')
+    mutants = {'bytering': bytering[:read] + bytering[read + len(store):],
+               'btree': btree[:start] + '1' + btree[start + 1:]}
+
+    def location(text, pos):
+        line = text.count('\n', 0, pos) + 1
+        col = pos - text.rfind('\n', 0, pos)
+        return f'{line}:{col}'
+
+    plus = bytering.index('+ cursor', write)
+
+    ring = (f'fast: SURVIVED 55 src/std/collections/bytering.blade:{location(bytering, read + 1)}:'
+            'omit-store (set! cursor (+ cursor 1)) -> <omit>\n')
+    fifo = (ring + 'witness seed=0x2 observation=10 original=0 mutant=1 model=0 '
+            'initial=empty,capacity:3 trace: push 1 push 0 read 2\n'
+            'replay: ./test.sh --witness bytering 55 --replay 2\n')
+    tree = (f'fast: SURVIVED 201 src/std/collections/btree.blade:{location(btree, start)}:'
+            'constant 0 -> 1\n'
+            'witness seed=0x2 observation=389 original=7 mutant=8 model=7 initial=empty trace: '
+            'put 11=0 put 6=0 put 12=0 put 10=0 put 4=0 put 2=0 put 3=0 put 9=0 put 8=0 '
+            'put 13=0 put 7=0 put 1=0 put 16=0 put 5=0 put 14=0 put 0=0 remove 0 put 7=0\n'
+            'replay: ./test.sh --witness btree 201 --replay 2\n')
+    for model, index, expected in [('bytering', '55', fifo), ('btree', '201', tree)]:
+        check(model, f'{model} {index}', expected)
+        check(model + '-replay', f'{model} {index} --replay 2', expected)
+        src = ROOT / 'src/std/collections' / f'{model}.blade'
+        changed = (work / model / 'mutant.blade').read_bytes()
+        assert changed == mutants[model].encode()
+        assert changed == (work / (model + '-replay') / 'mutant.blade').read_bytes()
+        assert forms(changed) == forms(checked(compiler, 'mutate', '--index', index, src).stdout)
+    check('miss', 'bytering 55 --replay 1', ring + 'no distinguishing input in seeded search\n', 1)
+    check('trap', 'bytering 45',
+          f'fast: SURVIVED 45 src/std/collections/bytering.blade:{location(bytering, plus)}:'
+          'arithmetic (+ cursor 1) -> (- cursor 1)\ntrap during property search; no semantic witness\n', 1)
+    check('zero', 'bytering 0', '', 1, b'invalid mutation index\n')
+    check('bad', 'bytering 55 --replay x', '', 1,
+          b'./test.sh --witness [bytering|btree INDEX [--replay HEX]]\n')
+
+
+def agent_cli_cases(tmp, root):
+    work = tmp / 'agent'
+    work.mkdir()
+    files = [work / f'{name}.blade' for name in ('app', 'gauge', 'seq')]
+    sources = [APP, GAUGE, (ROOT / 'src/std/collections/seq.blade').read_text()]
+    for path, text in zip(files, sources, strict=True):
+        path.write_text(text)
+    for compiler in (root / 'blade1', root / 'blade_rel'):
+        session_cases(work, compiler, files)
+        query_cases(compiler, files)
+        mutation_cases(work, compiler, files)
+        assert set(work.iterdir()) == set(files)
+        assert [path.read_text() for path in files] == sources
+    witness_cases(tmp / 'reproduction', root)
+    print('session_tiers=2 mutation_edits=12 witness_replays=2 witness_controls=4')
+
+
 def test_bootstrap(samples=1):
     assert samples > 0
     with workspace() as tmp:
@@ -370,6 +628,7 @@ def test_bootstrap(samples=1):
         check_replay(tmp, root / 'blade1')
         expression_cases(tmp, root / 'blade_rel')
         encoding_cases(tmp, root)
+        agent_cli_cases(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
             image = images[name]
