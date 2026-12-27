@@ -177,6 +177,43 @@ reject 8 "$cc" build --cache "$d/client" "$d/provider" -o "$d/rejected"
 reject 6 "$cc" audit --strict "$d/client" "$d/provider"
 reject 3 "$cc" build "$d/client" "$d/provider" "$d/provider" -o "$d/rejected"
 
+# An exported template and an exported instance of a private template
+# need the same contract checks in file, catalog and manifest reports.
+cat >"$d/plan" <<'EOF'
+(module Plan (export) (import)
+  (meta rows (row local x86_64-linux dev))
+  (meta source Copies "bad" true))
+EOF
+contracts() {
+    for view in --status --strict; do
+        if [ -n "$why" ]; then
+            reject 4 "$cc" audit "$view" "$@"
+            [ ! -s "$d/out" ]
+            grep -Fq "$why" "$d/err"
+        else
+            "$cc" audit "$view" "$@" >"$d/out"
+            grep -Fq 'ensures [proved] (== result x)' "$d/out"
+        fi
+    done
+}
+for public in copy pick; do
+    for spec in '' '(spec (ensures true))' '(spec (ensures (== result x)))'; do
+        cat >"$d/bad" <<EOF
+(module Copies (export $public) (import)
+  (fn copy (generic T) (params (x T)) T $leaf $spec (body (return x)))
+  (instance pick copy u64))
+EOF
+        case $spec in
+            '') why="exported function '$public' is missing" ;;
+            *true*) why="trivial or tautological postcondition in '$public'" ;;
+            *) why= ;;
+        esac
+        contracts "$d/bad"
+        contracts --std "$d/bad"
+        contracts --manifest "$d/plan" --row local
+    done
+done
+
 # Keep the leaf declarations and literal calls. Inline the callback uses,
 # including conditions whose right index mutates the left operand.
 iterators=test/blade/generic_iterators.blade
