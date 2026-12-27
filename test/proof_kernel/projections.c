@@ -148,10 +148,58 @@ static void projections(void) {
     }
 }
 
+/* Pin the 64-bit edges separately from the small exhaustive grid. Keep the
+   claim, site, and certificate intact across the accepted and rejected rows:
+   changing only a premise must force replay of the bound itself. */
+static void edges(void) {
+    const Word top = UINT64_C(1) << 63;
+    const Word end = UINT64_MAX;
+    const Extent left = {top,1,end,top-2,top};
+    const Extent right[] = {
+        {top,1,end,top,end},             /* touching */
+        {top,1,end,top-1,end},           /* one byte shared */
+        {top,1,end-1,top,end-1},         /* inconsistent root length */
+        {top,2,end,top,end},             /* inconsistent root storage */
+        {top,1,end,end,top},             /* inverted */
+        {top,1,top,top,end},             /* upper endpoint past limit */
+        {top,top+1,end,top,end},         /* unknown storage class */
+        {0,1,end,top,end}                /* missing root */
+    };
+    for (size_t i = 0; i < LENGTH(right); ++i) {
+        Query q = {.extents={left,right[i]}};
+        int ok = separate(left,right[i]);
+        if (ok != (i == 0)) exit(2);
+        emit(&q,ok);
+        q.extents[0] = right[i];
+        q.extents[1] = left;
+        emit(&q,ok);
+    }
+    /* These values have the same low word as 0 or 1. */
+    projection(ACCUMULATOR,ADD,top,1,0,1);
+    projection(ACCUMULATOR,ADD,0,top+1,0,1);
+    projection(ACCUMULATOR,ADD,0,1,top,1);
+    projection(ACCUMULATOR,ADD,0,1,0,top+1);
+    /* floor+gap, prior<=gap and next<=floor+prior are separate obligations. */
+    projection(RESIDUAL,SUB,top-1,top,3,top+2);
+    projection(RESIDUAL,SUB,top,top,3,top+2);
+    projection(RESIDUAL,SUB,top-1,top,top+1,top+2);
+    projection(RESIDUAL,SUB,top-1,top,3,top+3);
+    for (unsigned w = 8; w <= 64; w *= 2) {
+        Word high = UINT64_C(1) << (w-1);
+        projection(BIT_BOUND,SHL,3,w-2,high+high/2,w);
+        projection(BIT_BOUND,SHL,3,w-2,high+high/2-1,w);
+        projection(BIT_BOUND,AND,high+1,high,high-1,w);
+        projection(BIT_BOUND,OR,high,7,high+6,w);
+        projection(BIT_BOUND,XOR,high-1,2,high,w);
+        projection(BIT_BOUND,SHR,high+1,1,high,w);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 || !(input=fopen(argv[1],"wb")) || !(output=fopen(argv[2],"wb"))) return 1;
     extents();
     projections();
+    edges();
     if (fclose(input) || fclose(output)) return 2;
     printf("extent_accept=%u extent_reject=%u direct_accept=%u direct_reject=%u forged_direct=%u\n",
            counts[0][1], counts[0][0], counts[1][1], counts[1][0], forged);
