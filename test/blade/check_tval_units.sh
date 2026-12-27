@@ -22,7 +22,7 @@ cat >"$d/fixture" <<'BLADE'
     (body
       (return (leaf)))))
 BLADE
-expose tval 'rewrite-ok'
+expose tval 'rewrite-ok tuned-register index-ordinary ordinary'
 checks=0
 for mode in dev release; do
     "$blade" --mode="$mode" "$d/fixture" -o "$d/image"
@@ -30,7 +30,7 @@ for mode in dev release; do
         src/opt.blade src/x64.blade src/elf64.blade "$d/tval.blade" \
         test/blade/support.blade test/blade/tval_unit_controls.blade -o "$d/units"
     n=$("$d/units" <"$d/image") || fail "$mode TVal unit failed: $?"
-    [ "$n" = 37 ] || fail "$mode: expected 37 TVal checks, got $n"
+    [ "$n" = 727 ] || fail "$mode: expected 727 TVal checks, got $n"
     checks=$((checks+n))
 done
 printf 'tval_unit_checks=%s\n' "$checks"

@@ -53,6 +53,76 @@ bytes_at() {
     cmp "$tmp/actual" "$tmp/expected"
 }
 
+# Tuned Release has caller cleanup and a compact guard. sum saves RBX
+# and R12..R15, then calls add with two stack arguments. Its exact peak
+# is 16 + 8 locals + 40 saves + 16 arguments + 16 in add = 96.
+cat >"$tmp/input" <<'BLADE'
+(module Tuned (export main) (import)
+  (fn add (params (x u64) (y u64)) u64
+    (bounds (stack 16) (steps 128)) (body (return (+ x y))))
+  (fn sum (params (data (slice u32)) (x u64) (y u64)) u64
+    (uses (read data)) (bounds (stack 96) (steps 4096))
+    (body
+      (var acc u64 0)
+      (for i 0 (len data) (body
+        (let value (at data i))
+        (when (== value x) (body (return acc)))
+        (set! acc (add acc (+ y value)))))
+      (return acc)))
+  (fn main (params) u64
+    (bounds (stack 176) (steps 8192))
+    (body (var data (array u32 4)) (put data 1 7) (put data 3 9)
+      (return (sum data 9 10)))))
+BLADE
+compile "$tmp/good" --mode=release "$tmp/input"
+audit_pair 0 "$tmp/good"
+expect 37 "$tmp/good"
+size=$(wc -c <"$tmp/good")
+bytes_at 183 3 '\111\211\300'
+bytes_at 212 9 '\123\101\124\101\125\101\126\101\127'
+bytes_at 248 4 '\110\213\100\010'
+bytes_at 260 6 '\017\203\121\000\000\000'
+bytes_at 288 3 '\213\004\210'
+bytes_at 309 11 '\101\137\101\136\101\135\101\134\133\311\303'
+bytes_at 342 5 '\111\377\306\353\245'
+bytes_at 350 11 '\101\137\101\136\101\135\101\134\133\311\303'
+mutate 183 '\110\211\304' # MOV RSP,RAX
+mutate 183 '\110\211\305' # MOV RBP,RAX
+mutate 185 '\304'     # R12 without saving it
+mutate 214 '\125'     # R13 in R12's slot
+mutate 288 '\213\044\210' # load into ESP
+mutate 290 '\204'     # RSP as SIB base
+mutate 309 '\101\136'   # restore R14 before R15
+mutate 350 '\311\303'   # exit without restoring any saved register
+mutate 342 '\111\377\326' # indirect CALL instead of INC
+mutate 342 '\101\377\346' # indirect JMP
+mutate 346 '\306'     # back edge into the indexed load
+mutate 262 '\055'     # branch into a partial restore
+mutate 262 '\313\377\377\377' # branch back into the prologue
+mutate 248 '\110\203\304\010' # ADD RSP,8 spends a saved word
+mutate "$((size - 40))" '\137' # sum: 95 instead of 96
+mutate "$((size - 24))" '\257' # main: 175 instead of 176
+for policy in '\001' '\002' '\003' '\004'; do
+    mutate "$((size - 44))" "$policy" 2>"$tmp/log"
+    grep -Fq 'invalid PC range, policy, or cleanup' "$tmp/log"
+done
+
+# A volatile R11 spill must consume exactly one word above the saved
+# registers. Keep the original instruction boundaries on either side.
+patch_bytes "$tmp/good" 248 '\101\123\101\133'
+audit_pair 0 "$tmp/good"
+mutate 248 '\101\133' # no spill to pop
+mutate 250 '\061\300' # outstanding word at the return or back edge
+mutate 250 '\101\134' # a spill cannot restore R12
+
+# Check whole images containing volatile spills, including R11, and
+# immediate stores. Neither verifier gets to substitute a checked build.
+for name in mini_compile sexpr_parse; do
+    compile "$tmp/good" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
+        bench/blade/lib/*.blade
+    audit_pair 0 "$tmp/good"
+done
+
 # Force the exact maximum stack depth. The entry frame starts at 16
 # bytes and every zero argument is xor eax,eax followed by push rax.
 for n in 4 5 6; do
