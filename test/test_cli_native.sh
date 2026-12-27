@@ -30,6 +30,45 @@ reject() {
     controls=$((controls + 1))
 }
 
+# Inspect is a syntax query. It works without the imported module, omits
+# bodies and contracts, and reports each file once in argument order.
+query="$tmp/query source"
+cat >"$query" <<'BLADE'
+(module Probe (pure) (export run) (import Missing)
+  (const unused u64 7)
+  (fn copy (generic T) (params (x (slice T))) T
+    (uses (read x)) (bounds (stack 64) (heap 0) (steps 42))
+    (spec (ensures (== result (at x 0)))) (proof (by lemma))
+    (body (return (at x 0))))
+  (instance run copy u64))
+BLADE
+cat >"$tmp/expected" <<'SEXPR'
+(module Probe (pure) (export run) (import Missing) (fn copy (generic T) (params (x (slice T))) T (uses (read x)) (bounds (stack 64) (heap 0) (steps 42))) (instance run copy u64))
+(module Proof (export main Step) (import) (effect Step (op advance (params (x u32)) u32)) (fn task (params (v u32)) u32 (uses Step) (bounds (stack 512) (steps 1024))) (fn main (params) u64 (bounds (stack 2048) (steps 4096))))
+SEXPR
+"$blade" fmt "$query" >"$tmp/canonical"
+"$D/blade1" inspect "$query" test/effects/contract.blade >"$tmp/dev" 2>"$tmp/quiet"
+"$blade" inspect "$tmp/canonical" test/effects/contract.blade >"$tmp/out" 2>>"$tmp/quiet"
+[ ! -s "$tmp/quiet" ]
+cmp "$tmp/dev" "$tmp/expected"
+cmp "$tmp/out" "$tmp/expected"
+[ ! -e "$query.biface" ] && [ ! -e "$query.bproof" ] || exit 1
+reject 1 inspect
+grep -Fq 'blade --help' "$tmp/error"
+reject 1 core --manifest "$query"
+grep -Fq 'error[E001]:' "$tmp/error"
+reject 1 inspect --cache "$query"
+reject 1 inspect "$query" -o "$tmp/unrequested"
+[ ! -e "$tmp/unrequested" ]
+reject 2 inspect "$query" "$tmp/missing"
+printf '(module Bad' >"$tmp/bad"
+reject 3 inspect "$query" "$tmp/bad"
+grep -Fq "$tmp/bad" "$tmp/error"
+printf ';' >"$tmp/bad"
+reject 3 inspect "$query" "$tmp/bad"
+expect_status 2 "$blade" inspect "$query" >/dev/full 2>"$tmp/error"
+grep -Fq 'stdout' "$tmp/error"
+
 # The legacy certificate path cannot erase a handler.
 "$blade" build --nonfunc --invariants test/effects/abort.blade -o "$tmp/abort"
 "$D/blade1" verify "$tmp/abort"
