@@ -182,6 +182,21 @@ def multi_rx():
     return data
 
 
+def translation_pair(tmp):
+    # Separate BTV1 witnesses carry an exact ELF copy, not the native
+    # BLADETV1 footer understood by the independent structural verifier.
+    compiler = BUILD/'compiler'/'blade_rel'
+    source = ROOT/'test/blade/nonfunc/entry.blade'
+    elf, cert = tmp/'subset.elf', tmp/'subset.btv'
+    checked(compiler, 'build', '--certificate='+str(cert), source, '-o', elf)
+    witness, image = cert.read_bytes(), elf.read_bytes()
+    assert witness[:4] == b'BTV1' and witness[16:16+len(image)] == image
+    audit(cert, '--native', error='elf')
+    audit(elf, '--native', error='native-structure')
+    checked(compiler, 'build', source, '-o', elf)
+    audit(elf, '--native')
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -238,6 +253,33 @@ def integrity(tmp, seed_rejections):
         rejected += 1
     assert manifest.read_bytes() == trusted
 
+    # A second valid, same-size witness differs in exactly the file and
+    # second RX digests. Neither a stale pair nor a partial swap matches.
+    other = tmp/'other.bin'
+    alternate = data.copy()
+    alternate[8192:8194] = bytes.fromhex('5159')
+    path.write_bytes(alternate)
+    report = audit(path, *policy, '--emit='+str(other))
+    check_report(alternate, report, 16, other, 192, [(0x600000, 0x600008)])
+    audit(path, *policy, '--manifest='+str(other))
+    path.write_bytes(data)
+    stale = other.read_bytes()
+    assert len(stale) == len(trusted)
+    tamper(manifest, stale)
+    file_digest = trusted[24:56]
+    rx_digest = list(executable(data))[1][3]
+    assert file_digest != rx_digest and trusted.count(rx_digest) == 1
+    rx = trusted.index(rx_digest)
+    swapped = bytearray(trusted)
+    swapped[24:56], swapped[rx:rx+32] = rx_digest, file_digest
+    tamper(manifest, swapped)
+    for offset in (24, rx):
+        partial = bytearray(trusted)
+        partial[offset:offset+32] = stale[offset:offset+32]
+        tamper(manifest, partial)
+    manifest.write_bytes(trusted)
+    audit(path, *policy, match)
+
     # A code change can fail structural validation before manifest matching.
     for off, _, size, _ in executable(data):
         for i in range(off, off+size):
@@ -263,7 +305,7 @@ def integrity(tmp, seed_rejections):
         path.write_bytes(data[:n])
         audit(path,error='elf')
     attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3 + 6
-    attempts += len(variants) + len(policies)
+    attempts += len(variants) + len(policies) + 4
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
@@ -272,5 +314,6 @@ if __name__ == '__main__':
     AUDIT, BUILD = (Path(arg).resolve() for arg in sys.argv[1:])
     with workspace(BUILD) as tmp:
         exact, expected = fixtures()
+        translation_pair(tmp)
         integrity(tmp, seeds(tmp))
         print(f'native_peaks={exact + 3} stack_exact_pct={100*(exact+3)/(expected+3):.2f}')
