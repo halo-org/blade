@@ -12,7 +12,7 @@ from test_lisp0 import build
 BOOT = ROOT / 'boot' / 'boot.lisp'
 PROGRAMS = ROOT / 'test' / 'boot'
 FRONTEND = [ROOT / 'src' / f'{name}.blade' for name in ('arena', 'lex', 'parse', 'fmt')]
-GHOST = {'spec', 'proof', 'meta', 'inv', 'invariant', 'decreases', 'assert', 'by'}
+GHOST = {'spec', 'proof', 'meta', 'ct', 'inv', 'invariant', 'decreases', 'assert', 'by'}
 
 
 def run(*argv, data=b'', status=0):
@@ -73,7 +73,7 @@ def guards(vm, directory):
                  '(/ 1 0)', '(<< 1 64)', '(% (i64 0x8000000000000000) (- 0 1))', '(len (argv 1))'):
         source.write_text(f'''(module Guard (export main) (import)
             (fn main (params) u64 (uses) (bounds (stack 256) (heap 0) (steps 100))
-              (body (var a (array u8 2)) (return {expr}))))''')
+              (body (let (mut a) (type (array u8 2))) (return {expr}))))''')
         compile_program(vm, [source], image)
         run(image, status=255)
 
