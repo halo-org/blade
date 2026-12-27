@@ -2,7 +2,7 @@
   (export solve)
   (import Mir Vcgen Kernel)
 
-  (fn semit (params (cert (mut-slice u64)) (n u64) (rule u64) (x u64) (y u64)) unit
+  (fn emit-step (params (cert (mut-slice u64)) (n u64) (rule u64) (x u64) (y u64)) unit
     (uses (write cert))
     (bounds (stack 48) (steps 64))
     (spec
@@ -17,7 +17,7 @@
       (put cert (+ p 3) 0)
       (return unit)))
 
-  (fn scycle (params (code (slice Inst)) (end u64) (facts u64)) u64
+  (fn find-cycle (params (code (slice Inst)) (end u64) (facts u64)) u64
     (uses (read code))
     (bounds (stack 848) (steps 2000000))
     (spec
@@ -25,20 +25,22 @@
       (ensures (subset_bits result facts)))
 
     (body
-      (var pred (array u8 32))
+      (var predecessor (array u8 32))
       (var edges (array u64 32))
-      (var dist (array u64 32))
-      (put dist 0 (<< 1 45))
+      (var distance (array u64 32))
+      (put distance 0 (<< 1 45))
       (for i 1 end
         (body
-          (put dist i (<< 1 45))
+          (put distance i (<< 1 45))
           (let pos (<< (u64 1) (- i 1)))
           (let bits (& facts (| pos (<< pos 30))))
-          (when (!= bits 0) (body (put edges i (kedge code i (!= bits pos)))))))
+          (when (!= bits 0)
+            (body
+              (put edges i (difference-edge code i (!= bits pos)))))))
 
       (var last u64 0)
       (for pass 0 end
-        (invariant (distance_bounds dist pass end) (<= pass end))
+        (invariant (distance_bounds distance pass end) (<= pass end))
         (decreases (- end pass))
         (body
           (set! last 32)
@@ -49,12 +51,12 @@
                 (body
                   (let x (& (>> edge 36) 31))
                   (let cost
-                    (- (+ (at dist (>> edge 43)) (& edge 0xfffffffff)) 0x200000000))
-                  (when (< cost (at dist x))
+                    (- (+ (at distance (>> edge 43)) (& edge 0xfffffffff)) 0x200000000))
+                  (when (< cost (at distance x))
                     (body
                       (set! last x)
-                      (put dist x cost)
-                      (put pred x i)))))))
+                      (put distance x cost)
+                      (put predecessor x i)))))))
 
           (when (== last 32) (body (return 0)))))
 
@@ -64,14 +66,14 @@
         (invariant (<= j steps))
         (decreases (- steps j))
         (body
-          (let i (at pred last))
+          (let i (at predecessor last))
           (when (or (== i 0) (>= i end)) (body (return 0)))
-          (when (>= j end) (body (set! mask (| mask (kbit i)))))
+          (when (>= j end) (body (set! mask (| mask (positive-bit i)))))
           (set! last (>> (at edges i) 43))))
 
       (return (& facts (| mask (<< mask 30))))))
 
-  (fn sequalities (params (code (slice Inst)) (end u64)) u64
+  (fn equality-mask (params (code (slice Inst)) (end u64)) u64
     (uses (read code))
     (bounds (stack 104) (steps 4096))
     (spec
@@ -83,8 +85,10 @@
       (for i 1 end
         (body
           (let op (field (at code i) op))
-          (when (== op 13) (body (set! mask (| mask (kbit i)))))
-          (when (== op 14) (body (set! mask (| mask (<< (kbit i) 30)))))))
+          (when (== op Opcode.Equal) (body (set! mask (| mask (positive-bit i)))))
+          (when (== op Opcode.NotEqual)
+            (body
+              (set! mask (| mask (<< (positive-bit i) 30)))))))
 
       (return mask)))
 
@@ -92,7 +96,7 @@
     (target u64)
     (clause u64))
 
-  (fn sconflict
+  (fn equality-conflict
     (params (code (slice Inst)) (v (ref VC)) (facts u64) (mask u64) (s (mut-slice u64)))
     Conflict
     (uses (read code v) (write s))
@@ -102,21 +106,21 @@
       (ensures (or (== result.target 0) (equality_conflict code facts result.target))))
 
     (body
-      (let opposite (& mask (kflip facts)))
+      (let opposite (& mask (flip-signs facts)))
       (let none (Conflict 0 0))
       (when (== opposite 0) (body (return none)))
       (let m (& mask facts))
       (let candidates (| opposite (>> opposite 30)))
       (for i 1 v.site
         (body
-          (when (!= (& candidates (kbit i)) 0)
+          (when (!= (& candidates (positive-bit i)) 0)
             (body
-              (let c (kderive code v.path v.site 5 i m s))
+              (let c (derive-clause code v.path v.site Rule.Equality i m s))
               (when (!= c 0) (body (return (Conflict i c))))))))
 
       (return none)))
 
-  (fn spick (params (s (slice u64)) (n u64) (facts u64)) u64
+  (fn choose-literal (params (s (slice u64)) (n u64) (facts u64)) u64
     (uses (read s))
     (bounds (stack 96) (steps 65536))
     (spec
@@ -124,7 +128,7 @@
       (ensures (or (== result 0) (fresh_literal facts result))))
 
     (body
-      (let dead (kflip facts))
+      (let dead (flip-signs facts))
       (for j 0 n
         (invariant (<= j n))
         (body
@@ -136,7 +140,7 @@
 
       (return 0)))
 
-  (fn sanalyze (params (s (slice u64)) (n u64) (decisions u64) (depth u64)) u64
+  (fn conflict-core (params (s (slice u64)) (n u64) (decisions u64) (depth u64)) u64
     (uses (read s))
     (bounds (stack 208) (steps 100000000))
     (spec
@@ -153,11 +157,13 @@
         (invariant (<= j depth) (unit_conflict s n core))
         (body
           (let reduced (^ core (at s (+ 1025 j))))
-          (when (== (kprop s n reduced) (<< 1 60)) (body (set! core reduced)))))
+          (when (== (propagate-units s n reduced) (<< 1 60))
+            (body
+              (set! core reduced)))))
 
       (return core)))
 
-  (fn sjump (params (s (slice u64)) (core u64) (depth u64)) u64
+  (fn jump-depth (params (s (slice u64)) (core u64) (depth u64)) u64
     (uses (read s))
     (bounds (stack 80) (steps 2048))
     (spec
@@ -199,22 +205,23 @@
             (replays code vcs id cert result)))))
 
     (body
-      (when (or (or (< (len cert) 4096) (< (len s) 4096)) (not (kcontext code vcs id)))
+      (when
+        (or (or (< (len cert) 4096) (< (len s) 4096)) (not (valid-context code vcs id)))
         (body
           (return 0)))
       (let v (ref (at vcs id)))
       (let end (u64 v.site))
       (let path v.path)
-      (when (or (>= (- v.kind 9) 2) (kdirect code vcs id))
+      (when (or (>= (- v.kind Claim.Postcondition) 2) (prove-direct code vcs id))
         (body
-          (put cert 0 9)
+          (put cert 0 Rule.Direct)
           (put cert 1 id)
           (put cert 2 end)
           (put cert 3 v.kind)
           (when (verify code vcs id cert 4 s) (body (return 4)))
           (return 0)))
       (when (> end 31) (body (return 0)))
-      (var needed u64 (kbit v.a))
+      (var needed u64 (positive-bit v.a))
       (let unit-clause (<< needed 30))
       (put s 0 unit-clause)
       (var n u64 1)
@@ -224,25 +231,25 @@
           (let i (- end j))
           (let op (field (at code i) op))
           (let live (!= (& needed (<< 1 (- i 1))) 0))
-          (let rows (+ 1 (* 4 (u64 (and live (< (- op 10) 5))))))
-          (var rule u64 (+ 1 (* 2 (u64 (or live (== op 13))))))
+          (let rows (+ 1 (* 4 (u64 (and live (< (- op Opcode.BitAnd) 5))))))
+          (var rule u64 (+ (* 2 (u64 (or live (== op Opcode.Equal)))) Rule.Assume))
           (for row 0 rows
             (invariant (<= row rows))
             (body
               (var arg u64 0)
               (when (> row 0)
                 (body
-                  (set! rule 2)
+                  (set! rule Rule.Gate)
                   (set! arg (- row 1))))
-              (let c (kderive code path end rule i arg s))
+              (let c (derive-clause code path end rule i arg s))
               (set! needed (| needed c))
               (when (and (!= c 0) (== (& c unit-clause) 0))
                 (body
-                  (call semit cert n rule i arg)
+                  (call emit-step cert n rule i arg)
                   (put s n c)
                   (set! n (+ n 1))))))))
 
-      (let mask (sequalities code end))
+      (let mask (equality-mask code end))
       (var depth u64 0)
       (while (<= n 1024)
         (invariant (<= depth 30) (clause_prefix s n) (certifies_prefix cert s n))
@@ -254,37 +261,38 @@
             (body
               (set! decisions (| decisions (at s (+ 1025 j))))))
 
-          (let facts (kprop s n decisions))
+          (let facts (propagate-units s n decisions))
           (var clause u64 0)
           (if (== facts (<< 1 60))
             (body
-              (let core (sanalyze s n decisions depth))
-              (set! clause (kflip core))
-              (call semit cert n 6 clause 0)
+              (let core (conflict-core s n decisions depth))
+              (set! clause (flip-signs core))
+              (call emit-step cert n Rule.UnitConflict clause 0)
               (when (== core 0)
                 (body
                   (let size (u32 (* n 4)))
                   (when (verify code vcs id cert size s) (body (return size)))
                   (return 0)))
-              (set! depth (sjump s core depth)))
+              (set! depth (jump-depth s core depth)))
             (body
-              (let cycle (scycle code end facts))
+              (let cycle (find-cycle code end facts))
               (if (!= cycle 0)
                 (body
-                  (call semit cert n 4 cycle 0)
-                  (set! clause (kflip cycle)))
+                  (call emit-step cert n Rule.Cycle cycle 0)
+                  (set! clause (flip-signs cycle)))
                 (body
-                  (let eq (sconflict code v facts mask s))
-                  (set! clause eq.clause)
+                  (let conflict (equality-conflict code v facts mask s))
+                  (set! clause conflict.clause)
                   (when (!= clause 0)
                     (body
-                      (call semit cert n 5 eq.target (& mask facts))))))))
+                      (call emit-step cert n Rule.Equality conflict.target
+                        (& mask facts))))))))
           (if (!= clause 0)
             (body
               (put s n clause)
               (set! n (+ n 1)))
             (body
-              (let choice (spick s n facts))
+              (let choice (choose-literal s n facts))
               (when (or (== choice 0) (>= depth 30)) (body (return 0)))
               (set! depth (+ depth 1))
               (put s (+ 1024 depth) choice)))))

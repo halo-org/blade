@@ -51,7 +51,7 @@ done
 # Reading only bit zero makes the verifier accept a changed high bit.
 lanes() {
     rm -f "$d/lanes"
-    "$boot/blade_rel" --mode=release test/proof/mir.blade test/proof/vc.blade \
+    "$boot/blade_rel" --mode=release src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade \
         "$1" test/proof/lanes.blade -o "$d/lanes"
 }
 lanes "$kernel"

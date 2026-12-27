@@ -18,9 +18,9 @@ printf 'arithmetic_pairs=917504 arithmetic_checks=%s\n' "$arithmetic"
 . test/blade/middle_cases.sh
 
 # Let the two independent lowerings each produce a complete replay corpus.
-expose kernel 'klit kmask'
+expose kernel 'literal-bit unsigned-mask'
 set -- "$d/kernel.blade" src/solver.blade test/blade/support.blade test/blade/proof_controls.blade
-"$bin/lisp0" boot/boot.lisp test/proof/mir.blade test/proof/vc.blade "$@" -o "$d/boot-proof"
+"$bin/lisp0" boot/boot.lisp src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade "$@" -o "$d/boot-proof"
 chmod +x "$d/boot-proof"
 "$blade" --mode=release src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade \
     "$@" -o "$d/proof"
@@ -53,7 +53,7 @@ IFS= read -r stats <"$d/backend.stats"
 printf '%s\n' "$stats"
 
 "$blade" --mode=release test/blade/support.blade test/blade/image_controls.blade -o "$d/elf"
-"$bin/lisp0" boot/boot.lisp test/boot/inst.blade test/boot/backend.blade "$@" src/tval.blade -o "$d/probe"
+"$bin/lisp0" boot/boot.lisp src/lex.blade src/parse.blade src/check.blade src/mir.blade test/boot/backend.blade "$@" src/tval.blade -o "$d/probe"
 chmod +x "$d/probe"
 "$d/elf" "$d/probe"
 "$d/elf" "$d/run"
