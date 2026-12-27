@@ -1,0 +1,188 @@
+(module MutationCampaign
+  (export main)
+  (import Lex Parse Mutate NativeTest Process Io FdIo)
+
+  (struct Totals
+    (rejected u64)
+    (proofs u64)
+    (tests u64)
+    (equivalent u64))
+
+  (fn check-image (params (s (ref Launch)) (build (slice u8)) (test (slice u8))) Verdict
+    (uses linux (write s) (read build test))
+    (bounds (stack 65536) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (let image (path s "@/image"))
+      (call remove image)
+      (let code (invoke s build false))
+      (call require s (== (len s.output) 0) "unexpected compiler output")
+      (when (!= code 0)
+        (body
+          (call no-output s image)
+          (if (== code 6)
+            (body
+              (call require s
+                (has s.errors "Unproved VC:") "expected a proof diagnostic"))
+            (body
+              (call require s
+                (or
+                  (and (== code 4) (has s.errors "error[E004]:"))
+                  (and (== code 53) (has s.errors "error[E053]:")))
+                "unexpected build failure")))
+          (return (classify-mutation code 0))))
+      (call require s (== (len s.errors) 0) "unexpected compiler diagnostic")
+      (call fresh s image)
+      (call execute s (args release "verify @/image") 0)
+      (call execute s (args dev "verify @/image") 0)
+      (let result (invoke s test false))
+      (call require s (== (len s.errors) 0) "unexpected test diagnostic")
+      (call require s
+        (or (== result 0) (== result 255)) "expected success or assertion trap")
+      (return (classify-mutation code result))))
+
+  (fn edit
+    (params
+      (s (ref Launch))
+      (source (slice u8))
+      (file (slice u8))
+      (site (ref Mutation))
+      (index u64)) unit
+    (uses linux (write s) (read source file site))
+    (bounds (stack 131072) (heap 131072) (steps 144115188075855872))
+
+    (body
+      (var buf (array u8 16384))
+      (let size (emit-mutant source site buf))
+      (call need (> size 0) "failed to emit mutation")
+      (let raw (path s "@/raw.blade"))
+      (call remove raw)
+      (call save raw (window buf 0 size))
+      (call execute s (args release "fmt @/raw.blade") 0)
+      (let n (append buf 0 s.output))
+      (let expected (window buf 0 n))
+      (call require s (and (> n 0) (not (same expected source))) "unchanged mutation")
+      (var digits (array u8 20))
+      (let number (window digits 0 (u64-to-dec digits index)))
+      (call execute s (args release (args "mutate --index" (args number file))) 0)
+      (call require s (same s.output expected) "CLI and engine edits disagree")
+      (let changed (path s "@/mutant.blade"))
+      (call remove changed)
+      (return (save changed s.output))))
+
+  (fn campaign
+    (params
+      (s (ref Launch))
+      (totals (ref Totals))
+      (file (slice u8))
+      (closure (slice u8))
+      (seed (slice u8))
+      (expected u64)
+      (proofs u64)
+      (equivalent (slice u8))) unit
+    (uses linux (write s totals) (read file closure seed equivalent))
+    (bounds (stack 786432) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let source (load file))
+      (call execute s (args release (args "fmt" file)) 0)
+      (call require s (same s.output source) "campaign requires canonical input")
+      (var tokens (array Token 4096))
+      (var nodes (array Node 4096))
+      (var spans (array SourceSpan 4096))
+      (var sites (array Mutation 128))
+      (let count (mutations source tokens nodes spans sites))
+      (call need (and (> count 0) (== count expected)) file)
+      (var rows (array u8 16384))
+      (var used u64 0)
+      (for i 0 count
+        (body
+          (let n
+            (mutation-record 1 source
+              (ref (at sites i))
+              (+ i 1) true
+              (window rows used (- (len rows) used))))
+          (call need (> n 0) "failed to list mutation")
+          (set! used (+ used n))))
+
+      (call execute s (args release (args "mutate --all" file)) 0)
+      (call require s
+        (same s.output (window rows 0 used)) "CLI and engine sites disagree")
+      (let command (args release "build --nonfunc --invariants"))
+      (let tail (args closure "-o @/image"))
+      (let test (args "@/image" seed))
+      (let baseline (check-image s (args command (args file tail)) test))
+      (call require s (== baseline Verdict.Survived) "unmodified module failed")
+      (var trace (array u8 40960))
+      (call require s
+        (== (== (len s.output) 0) (== (len seed) 0)) "unexpected baseline trace")
+      (let reference (window trace 0 (append trace 0 s.output)))
+      (let build (args command (args "@/mutant.blade" tail)))
+      (let before totals.proofs)
+      (for i 0 count
+        (body
+          (let site (ref (at sites i)))
+          (call edit s source file site (+ i 1))
+          (let verdict (check-image s build test))
+          (let n (describe-mutation file source site (+ i 1) verdict rows))
+          (let row (window rows 0 n))
+          (call need (and (> n 0) (write-str 1 row)) "missing verdict")
+          (when (== verdict Verdict.TestKilled)
+            (body
+              (set! totals.tests (+ totals.tests 1))))
+          (when (== verdict Verdict.ProofKilled)
+            (body
+              (set! totals.proofs (+ totals.proofs 1))))
+          (when (== verdict Verdict.CompileRejected)
+            (body
+              (set! totals.rejected (+ totals.rejected 1))))
+          (when (== verdict Verdict.Survived)
+            (body
+              (call require s (same reference s.output) "surviving trace differs")
+              (call need (same row equivalent) "unexpected survivor")
+              (call need
+                (write-line 1
+                  "equivalent: Frames.accept returns on short input, a malformed header, or a complete frame of at most 64 bytes")
+                "missing equivalence reason")
+              (set! totals.equivalent (+ totals.equivalent 1))))))
+
+      (call need (== (- totals.proofs before) proofs) "unexpected proof kill count")
+      (return unit)))
+
+  (fn metric (params (name (slice u8)) (count u64)) unit
+    (uses linux (read name))
+    (bounds (stack 4096) (steps 4398046511104))
+
+    (body
+      (call need
+        (and (write-str 1 name) (write-u64 1 count) (write-line 1 "")) "short report")
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var session Launch)
+      (let s (ref session))
+      (call need (== (argc) 2) "campaign PRIVATE-DIRECTORY")
+      (call start s (argv 1))
+      (var totals Totals)
+      (call campaign s
+        (ref totals) "src/std/collections/ring.blade"
+        "src/std/collections/slab.blade test/blade/queue_pages.blade" "" 21 2 "")
+      (call campaign s
+        (ref totals) "src/std/collections/slab.blade"
+        "src/std/collections/ring.blade test/blade/queue_pages.blade" "" 16 0 "")
+      (call campaign s
+        (ref totals) "src/std/encoding/frames.blade"
+        "test/blade/async_corpus.blade test/blade/async_dst.blade" "a" 72 2
+        "SURVIVED 40 src/std/encoding/frames.blade:99:8:return (return 64) -> (return 0)\n")
+      (call metric "stdlib_test_kills=" totals.tests)
+      (call metric "stdlib_proof_kills=" totals.proofs)
+      (call metric "stdlib_compile_rejected=" totals.rejected)
+      (call metric "stdlib_equivalent=" totals.equivalent)
+      (call need
+        (and (== totals.rejected 0) (== totals.tests 104) (== totals.equivalent 1))
+        "unexpected mutation verdicts")
+      (return 0))))

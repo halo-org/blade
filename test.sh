@@ -243,6 +243,9 @@ schedules() {
 
 compiler() {
     run 'AST mutation testing' mutation_cases ./test/mutation/check.sh build
+    build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
+        test/blade/support.blade test/runner/process.blade test/mutation/campaign.blade -o "$tmp/campaign"
+    run 'stdlib mutation kills' 'stdlib_test_kills stdlib_proof_kills' "$tmp/campaign" "$tmp/stdlib-mutants"
     check verify_seed 'seed simulator' undefined_flag_controls
     check seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
     check frontend_controls 'frontend controls' 'table_and_arena_checks attribute_controls frontend_rejections frontend_positives
