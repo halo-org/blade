@@ -202,6 +202,133 @@
       (set! p.checks (+ p.checks 4))
       (return unit)))
 
+  (fn tight-budget
+    (params
+      (s (ref Launch))
+      (p (ref Profile))
+      (name (slice u8))
+      (files (slice u8))
+      (auto bool)) unit
+    (uses linux (write s p) (read name files))
+    (bounds (stack 196608) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let report (join (select auto "@/inferred." "@/explicit.") name))
+      (let image (select auto "@/inferred" "@/explicit"))
+      (let raw-image (join image ".raw"))
+      (exact-output s (args p.cc (args "cost" files)) (read-file s report))
+      (build-image s (args p.cc (args "build --nonfunc" files)) image)
+      (run-cc s p (args "verify" image) 0)
+      (execute s image 0)
+      (emit s p (args "--nonfunc" files) raw-image)
+      (run-cc s p (args "verify" raw-image) 0)
+      (execute s raw-image 0)
+      (set! p.checks (+ p.checks 7))
+      (when auto
+        (body
+          (build-image s (args p.cc (args "build" files)) "@/default")
+          (same-file s "@/default" image)
+          (same-file s "@/explicit" image)
+          (same-file s "@/explicit.raw" raw-image)
+          (set! p.checks (+ p.checks 3))))
+      (return unit)))
+
+  (fn one-short
+    (params
+      (s (ref Launch))
+      (p (ref Profile))
+      (files (slice u8))
+      (input (slice u8))
+      (item (slice u8))
+      (limit u64)
+      (status u64)
+      (inferred-helper bool)) unit
+    (uses linux (write s p) (read files input item))
+    (bounds (stack 196608) (heap 33554432) (steps 2305843009213693952))
+
+    (body
+      (need (> limit 0) item)
+      (let prefix (join "(" (join item " ")))
+      (let ceiling (number limit))
+      (let exact (join prefix (join ceiling ")")))
+      (let lower (join prefix (join (number (- limit 1)) ")")))
+      (write-file s "@/short" (replacement input exact lower))
+      (cost-error s p status files)
+      (let message
+        (join
+          (select (== status 8) "native CFG peak requires " "requires at least ")
+          (args ceiling (select (== status 53) "steps" "bytes"))))
+      (require s (has s.errors message) item)
+      (let checked (join s.errors ""))
+      (if (and (== status 8) (not inferred-helper))
+        (body
+          (emit s p (args "--nonfunc" files) "@/unverified")
+          (run-cc s p "verify @/unverified" 8))
+        (body
+          (deny s p (args p.flag (args "--nonfunc" files)) status)
+          (require s (same s.errors checked) item)))
+      (require s (has s.errors message) item)
+      (set! p.controls (+ p.controls 1))
+      (return unit)))
+
+  (fn precision (params (s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let (mut cases) (Cursor (read-file s "@/limits")))
+      (let (mut count) (type u64 0))
+      (while (!= (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (let (mut row) (Cursor (split (ref cases) 10)))
+          (let name (next-item (ref row)))
+          (let file (join "@/limit." name))
+          (let deps (select (same name "Sequence") "src/std/collections/seq.blade" ""))
+          (let input (read-file s file))
+          (canonical s file)
+          (infer s file)
+          (tight-budget s p name (args file deps) false)
+          (tight-budget s p name (args "@/auto" deps) true)
+          (let inferred-helper
+            (has (read-file s (join "@/explicit." name)) "(bound inferred)"))
+          (let files (args "@/short" deps))
+          (one-short s p files input "stack"
+            (decimal (next-item (ref row))) 8 inferred-helper)
+          (one-short s p files input "heap"
+            (decimal (next-item (ref row))) 52 inferred-helper)
+          (one-short s p files input "steps" (decimal row.data) 53 inferred-helper)
+          (set! count (+ count 1))))
+
+      (need (== count 11) "tight budget coverage")
+      (let (mut edges) (Cursor (read-file s "@/edge-list")))
+      (set! count 0)
+      (while (!= (len edges.data) 0)
+        (decreases (len edges.data))
+        (body
+          (let (mut row) (Cursor (split (ref edges) 10)))
+          (let file (join "@/edge." (next-item (ref row))))
+          (let status (decimal (next-item (ref row))))
+          (canonical s file)
+          (infer s file)
+          (for i 0 2
+            (body
+              (let path-name (select (== i 0) file "@/auto"))
+              (cost-error s p status path-name)
+              (require s (has s.errors row.data) file)
+              (let checked (join s.errors ""))
+              (deny s p (args p.flag (args "--nonfunc" path-name)) status)
+              (require s (same s.errors checked) file)
+              (set! p.controls (+ p.controls 1))))
+
+          (deny s p "build @/auto" status)
+          (require s (has s.errors row.data) file)
+          (set! p.controls (+ p.controls 1))
+          (set! count (+ count 1))))
+
+      (need (== count 10) "saturation coverage")
+      (return unit)))
+
   (fn standard (params) (slice u8)
     (uses linux)
     (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
@@ -506,6 +633,7 @@
 
     (body
       (fixtures s "test/runner/nonfunc.sources")
+      (fixtures s "test/runner/fixtures/bounds.sources")
       (let (mut files) (type Cursor (Cursor (module-files sample-dir))))
       (let (mut checks) (type u64 0))
       (while (> (len files.data) 0)
@@ -525,11 +653,12 @@
                 (join "--internal-" mode) 0 0)))
           (let p (ref profile))
           (costs s p)
+          (precision s p)
           (let n (modules s p))
           (invariants s p)
           (syscalls s p)
           (replay s p)
-          (need (and (>= n 56) (>= p.controls 108)) "resource gate coverage")
+          (need (and (>= n 56) (>= p.controls 171)) "resource gate coverage")
           (set! checks (+ checks (+ p.checks (+ p.controls 15))))
           (let _ (write 1 mode))
           (metric ": strict_modules=" n)
