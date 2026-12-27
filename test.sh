@@ -189,6 +189,7 @@ library() {
     check sort_u64 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls'
     native collections 'bounded collections' 'collection_runs collection_audits collection_controls'
     check timer 'virtual clock and timers' 'timer_images timer_audits timer_controls'
+    check opaque 'opaque state' 'opaque_controls opaque_images'
     native trace 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls'
     check btree 'ordered B-tree' 'btree_ops btree_audits btree_controls'
     native mux 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls'

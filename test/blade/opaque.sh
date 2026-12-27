@@ -16,7 +16,8 @@ open_record() (
 # direct construction, observation, mutation and raw storage escape.
 private_record() (
     compiler=$1 source=$2 open=$3 module=$4 type=$5 init=$6 field=$7 constructor=$8
-    "$compiler" audit "$source" >"$d/exports"
+    shift 8
+    "$compiler" audit "$@" "$source" >"$d/exports"
     grep -Fxq "(type $type)" "$d/exports"
     for attempt in "(var forged $type)" "(let forged $constructor)" \
         "(let leak obj.$field)" "(set! obj.$field 1)" '(let raw (view-as u8 (ref-window (ref obj))))'; do
@@ -26,9 +27,9 @@ private_record() (
     (body $init $attempt (return 0))))
 BLADE
         # Ensure the same expression really is valid with visible fields.
-        fresh_build "$d/allowed" "$compiler" build "$open" "$d/forgery.blade"
+        fresh_build "$d/allowed" "$compiler" build "$@" "$open" "$d/forgery.blade"
         clear_output "$d/forgery"
-        expect_status 23 "$compiler" build "$source" "$d/forgery.blade" -o "$d/forgery" 2>"$d/error"
+        expect_status 23 "$compiler" build "$@" "$source" "$d/forgery.blade" -o "$d/forgery" 2>"$d/error"
         no_output "$d/forgery"
         grep -Fq 'private record representation' "$d/error"
     done
