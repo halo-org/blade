@@ -12,9 +12,18 @@
     (data (slice u8))
     (pos u64))
 
+  (struct Coverage
+    (proved u64)
+    (unproved u64))
+
   (struct Audit
     (summary (slice u8))
-    (functions u64))
+    (functions u64)
+    (pre Coverage)
+    (post Coverage)
+    (records Coverage)
+    (loops Coverage)
+    (internal Coverage))
 
   (struct Label
     (name (slice u8)))
@@ -145,21 +154,33 @@
 
       (return unit)))
 
+  (fn claim (params (c (ref Cursor)) (bucket (ref Coverage))) unit
+    (uses linux (write c bucket))
+    (bounds (stack 80) (steps 4506))
+
+    (body
+      (if (take c "[proved] ")
+        (body
+          (set! bucket.proved (+ bucket.proved 1)))
+        (body
+          (call demand (take c "[unproved] "))
+          (set! bucket.unproved (+ bucket.unproved 1))))
+      (return unit)))
+
   (meta status
     "The status view visits every function in declaration order, including private ones. Collect those names only for the compiler image. Loop invariants contribute to clause totals but not to the exported obligations; bounds are separate.")
 
   (fn status (params (c (ref Cursor)) (labels (mut-slice Label)) (compiler bool)) Audit
     (uses linux (write c labels))
-    (bounds (stack 624) (steps 195357376557))
+    (bounds (stack 752) (steps 196692082726))
 
     (body
       (var count u64 0)
-      (var proved u64 0)
-      (var unproved u64 0)
-      (var public u64 0)
+      (var report Audit)
+      (var record bool false)
       (var bounds-count u64 0)
       (var exported bool false)
-      (var template bool false)
+      (var template bool true)
       (for i 0 65536
         (invariant (<= i 65536))
         (body
@@ -167,31 +188,49 @@
           (when (take c "proved_clauses=")
             (body
               (call demand (> count 0))
+              (let pre report.pre)
+              (let post report.post)
+              (let records report.records)
+              (let loops report.loops)
+              (let internal report.internal)
+              (let proved
+                (+ pre.proved post.proved records.proved loops.proved internal.proved))
+              (let public (+ pre.unproved post.unproved records.unproved))
+              (let unproved (+ public loops.unproved internal.unproved))
               (call demand (== (number c "") proved))
               (call demand (== (number c " unproved_clauses=") unproved))
               (call demand (== (number c " unproved_export_clauses=") public))
               (call demand (== (number c " unproved_bounds=") bounds-count))
               (call demand (take c "\n"))
-              (return (Audit (window c.data start (- c.pos start)) count))))
+              (set! report.summary (window c.data start (- c.pos start)))
+              (set! report.functions count)
+              (return report)))
           (let clause (take c "  "))
           (var fn-row bool false)
           (if clause
             (body
               (call demand (not template))
-              (let bound (take c "bounds "))
-              (let loop (and (not bound) (take c "invariant ")))
-              (call demand
-                (or
-                  (or bound loop)
-                  (or (take c "inv ") (or (take c "requires ") (take c "ensures ")))))
-              (let ok (take c "[proved] "))
-              (call demand (or ok (take c "[unproved] ")))
               (cond
-                (on ok (body (set! proved (+ proved 1))))
-                (on bound (body (set! bounds-count (+ bounds-count 1))))
+                (on (and (not record) (take c "bounds "))
+                  (body
+                    (call demand (take c "[unproved] "))
+                    (set! bounds-count (+ bounds-count 1))))
+                (on (and (not record) (take c "invariant "))
+                  (body
+                    (call claim c (ref report.loops))))
                 (body
-                  (set! unproved (+ unproved 1))
-                  (when (and exported (not loop)) (body (set! public (+ public 1)))))))
+                  (let pre (and (not record) (take c "requires ")))
+                  (if record
+                    (body
+                      (call demand (take c "inv ")))
+                    (body
+                      (call demand (or pre (take c "ensures ")))))
+                  (cond
+                    (on (not exported) (body (call claim c (ref report.internal))))
+                    (on record (body (call claim c (ref report.records))))
+                    (on pre (body (call claim c (ref report.pre))))
+                    (body
+                      (call claim c (ref report.post)))))))
             (body
               (set! template (and (not compiler) (take c "template ")))
               (when (not template)
@@ -199,6 +238,7 @@
                   (set! exported (take c "export "))
                   (call demand (or exported (take c "private ")))
                   (set! fn-row (take c "fn "))
+                  (set! record (not fn-row))
                   (call demand (or fn-row (take c "struct ")))))))
           (let rest (rest-of-line c))
           (when (not clause)
@@ -219,7 +259,7 @@
           (when fn-row (body (set! count (+ count 1))))))
 
       (call exit-group 3)
-      (return (Audit "" 0))))
+      (return report)))
 
   (meta ranking
     "The default profiler prints at most 20 functions, descending by size with the lower declaration id first on ties. Include only the five largest in the summary. The trailer is a 16-byte footer plus one 16-byte entry per function.")
@@ -291,6 +331,30 @@
       (when (not (write-u64 1 value)) (body (call exit-group 4)))
       (return unit)))
 
+  (fn ratio (params (label (slice u8)) (counts Coverage)) unit
+    (uses linux (read label counts))
+    (bounds (stack 296) (steps 670014900493))
+
+    (body
+      (call field-number label counts.proved)
+      (call field-number "/" (+ counts.proved counts.unproved))
+      (return unit)))
+
+  (fn render-audit (params (scope (slice u8)) (report Audit)) unit
+    (uses linux (read scope report))
+    (bounds (stack 328) (steps 3852585676159))
+
+    (body
+      (call text scope)
+      (call ratio " export_ensures=" report.post)
+      (call ratio " export_requires=" report.pre)
+      (call ratio " export_inv=" report.records)
+      (call ratio " loops=" report.loops)
+      (call ratio " private=" report.internal)
+      (call text " ")
+      (call text report.summary)
+      (return unit)))
+
   (fn render
     (params
       (mode (slice u8))
@@ -324,7 +388,7 @@
 
   (fn run (params) unit
     (uses linux)
-    (bounds (stack 595480) (steps 23171248145066))
+    (bounds (stack 595640) (steps 30209074011502))
 
     (body
       (var storage (array u64 65536))
@@ -354,17 +418,15 @@
       (call field-number " blade0_bytes=" (at sizes 3))
       (call field-number " blade1_bytes=" (at sizes 4))
       (call field-number " blade_rel_bytes=" (at sizes 5))
-      (call text "\naudit=compiler ")
-      (call text core.summary)
-      (call text "audit=src ")
-      (call text all.summary)
+      (call render-audit "\naudit=compiler" core)
+      (call render-audit "audit=src" all)
       (call render "dev" first labels dev)
       (call render "release" second labels release)
       (return unit)))
 
   (fn main (params) u64
     (uses linux)
-    (bounds (stack 595496) (steps 23171248145078))
+    (bounds (stack 595656) (steps 30209074011514))
     (spec
       (ensures (<= result 1)))
 

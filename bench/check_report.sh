@@ -13,6 +13,7 @@ case ${1:-} in
             'Audit compiler (src/*.blade) and all src (including src/std/*.blade).' \
             'Profile byte-identical Dev and Release self-compiles. IDs start at 1.' \
             'Function bytes include inline data. Stack bounds are declarations.' \
+            'Coverage is proved/total. Loop invariants count only in loops.' \
             '--check validates the report and prints only test counts.'
         exit 0 ;;
     -*) echo 'Try bench/check_report.sh --help' >&2; exit 1 ;;
@@ -66,6 +67,29 @@ verify "$tmp/dev-report"
 "$tmp/report" "$@" <"$tmp/input" >"$tmp/replay"
 cmp "$tmp/actual" "$tmp/replay"
 
+# Recount independently of the Blade parser and the compiler summary.
+coverage() (
+    req_ok=0 req=0 ens_ok=0 ens=0 inv_ok=0 inv=0 loop_ok=0 loops=0 priv_ok=0 priv=0
+    while read -r kind status rest; do
+        case $kind in
+            export|private) owner=$kind; continue ;;
+            requires|ensures|invariant|inv) ;;
+            *) continue ;;
+        esac
+        ok=0
+        if [ "$status" = '[proved]' ]; then ok=1; fi
+        case $kind:$owner in
+            invariant:*) loop_ok=$((loop_ok + ok)); loops=$((loops + 1)) ;;
+            *:private) priv_ok=$((priv_ok + ok)); priv=$((priv + 1)) ;;
+            requires:export) req_ok=$((req_ok + ok)); req=$((req + 1)) ;;
+            ensures:export) ens_ok=$((ens_ok + ok)); ens=$((ens + 1)) ;;
+            inv:export) inv_ok=$((inv_ok + ok)); inv=$((inv + 1)) ;;
+        esac
+    done <"$1"
+    printf 'export_ensures=%d/%d export_requires=%d/%d export_inv=%d/%d loops=%d/%d private=%d/%d ' \
+        "$ens_ok" "$ens" "$req_ok" "$req" "$inv_ok" "$inv" "$loop_ok" "$loops" "$priv_ok" "$priv"
+)
+
 expected() {
     hex=$(file_bytes "$1")
     asm=$(file_bytes "$2")
@@ -77,6 +101,7 @@ expected() {
         "$hex" "$asm" "$((hex + asm))" "$lisp" "$boot" "$dev" "$rel"
     for scope in compiler src; do
         printf 'audit=%s ' "$scope"
+        coverage "$tmp/$scope"
         grep '^proved_clauses=' "$tmp/$scope"
     done
     names=$(compiler_names)
@@ -125,6 +150,17 @@ reject 3 "$@" <"$tmp/extra"
     cat "$tmp/src" "$tmp/dev" "$tmp/release"
 } >"$tmp/template"
 reject 3 "$@" <"$tmp/template"
+# Consistent numeric totals cannot turn a budget into a proof or attach
+# a record invariant to a function.
+for claim in 'bounds [proved] (stack 8)' 'inv [proved] (== x x)'; do
+    {
+        cat "$tmp/compiler"
+        printf 'export fn Bad.fn\n  %s\n' "$claim"
+        echo 'proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=0'
+        cat "$tmp/dev" "$tmp/release"
+    } >"$tmp/invalid"
+    reject 3 "$@" <"$tmp/invalid"
+done
 # Missing bounds and duplicate ranks must not change the report silently.
 grep -Fv '  bounds [unproved] (steps ' "$tmp/compiler" >"$tmp/weak"
 cat "$tmp/src" "$tmp/dev" "$tmp/release" >>"$tmp/weak"
