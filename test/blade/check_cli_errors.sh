@@ -134,6 +134,42 @@ reject() {
 "$bin/blade1" dev "$d/previous" "$d/old.elf" "$d/old.btv"
 controls=0
 
+# Machine records use zero-based, half-open byte spans. Only percent-decode
+# a string once. Even a bad last span must not emit a partial record.
+cat >"$d/want-records" <<'EOF'
+(diagnostic (code E003) (span "src/file (1).blade" 0 5) (related (span "path%22%5c%0a%250a" 2 3) (span "other" 9 10)) (reason "found %22x%22%0aexpected '%25foo'"))
+(diagnostic (code E999) (span "src/file (1).blade" 6 6) (related) (reason "%00%09%ff"))
+EOF
+for cc in blade1 blade_rel; do
+    "$bin/$cc" build src/lex.blade src/parse.blade src/check.blade src/diag.blade \
+        test/blade/diag_sexp.blade -o "$d/records"
+    "$d/records" >"$d/stdout" 2>"$d/actual-records"
+    [ ! -s "$d/stdout" ]
+    cmp "$d/want-records" "$d/actual-records"
+done
+
+# Human coordinates stay one-based even when a line has to scroll.
+state=fresh
+printf '%140s;tail\r\n' '' >"$d/long"
+reject 3 check "$d/long"
+grep -Fq -- "--> $d/long:1:141" "$d/blade1.err"
+grep -Fxq "$(printf ' 1 | ...%57s;tail' '')" "$d/blade1.err"
+grep -Fxq "$(printf '   | %60s^ unexpected here' '')" "$d/blade1.err"
+printf '(module Demo\r\n' >"$d/eof"
+reject 3 check "$d/eof"
+grep -Fq -- "--> $d/eof:2:1" "$d/blade1.err"
+grep -Fq -- "::: $d/eof:1:1" "$d/blade1.err"
+grep -Fq "note: expected '(export ...)'" "$d/blade1.err"
+printf '0x2g\n' >"$d/bad-digit"
+reject 3 check "$d/bad-digit"
+grep -Fq -- "--> $d/bad-digit:1:4" "$d/blade1.err"
+grep -Fq 'help: use 0-9, a-f or A-F' "$d/blade1.err"
+printf 'ok\377name\n' >"$d/bad-byte"
+reject 3 check "$d/bad-byte"
+grep -Fq -- "--> $d/bad-byte:1:3" "$d/blade1.err"
+grep -Fq 'note: found byte 0xff' "$d/blade1.err"
+grep -Fq 'help: use printable ASCII' "$d/blade1.err"
+
 # The module, not the source basename or cwd, selects each cache pair.
 obj="$d/object files"
 mkdir "$obj" "$d/a" "$d/b"
