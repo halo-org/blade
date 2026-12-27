@@ -1,6 +1,7 @@
 (module RecordProperty
   (export main)
-  (import Collections Config Json Csv Cbor Resp Uri Generators PropertyCli)
+  (import Collections Config Json Csv Cbor Resp Uri H2Frame WebSocket Dns Compress
+    Generators PropertyCli)
 
   (struct Comparison
     (expected u64)
@@ -13,7 +14,11 @@
     (Json 3)
     (Cbor 4)
     (Resp 5)
-    (Uri 6))
+    (Uri 6)
+    (Http2 7)
+    (Socket 8)
+    (Name 9)
+    (Lz77 10))
 
   (fn bytes (params (expected (slice u8)) (actual (slice u8))) Comparison
     (uses (read expected actual))
@@ -528,6 +533,334 @@
       (when (!= length n) (body (return (Comparison n length))))
       (return (bytes (window data 0 n) (window out 0 length)))))
 
+  (fn http2 (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var tx H2State)
+      (var rx H2State)
+      (call h2-init (ref tx) false)
+      (call h2-init (ref rx) false)
+      (var connection u64 6)
+      (var credit u64 6)
+      (let count (u64 (+ 1 (len trace))))
+      (assert (<= count 9))
+      (for i 0 count
+        (body
+          (let op (select (== i 0) (u64 12) (at trace (- i 1))))
+          (let data (< op 4))
+          (let delta (+ 1 (% op 4)))
+          (let kind (u8 (select (== i 0) 4 (select data 0 8))))
+          (let stream (u64 (< op 8)))
+          (let n (select (== i 0) (u64 0) (select data delta (u64 4))))
+          (var wire (array u8 13))
+          (put wire 2 n)
+          (put wire 3 kind)
+          (put wire 8 stream)
+          (when data
+            (body
+              (for j 0 4
+                (body
+                  (put wire (+ 9 j) (at "abcd" j))))))
+          (when (== kind 8) (body (put wire 12 delta)))
+          (let length (+ 9 n))
+          (let payload (window wire 9 n))
+          (var sent (array u8 13))
+          (let size
+            (h2-write
+              (ref tx) sent kind 128 stream payload
+              (i64 connection)
+              (i64 credit)))
+          (let blocked (and data (or (> n connection) (> n credit))))
+          (let status (select blocked H2Status.FlowControl H2Status.Ok))
+          (when (!= status tx.status)
+            (body
+              (return (Comparison (u64 status) (u64 tx.status)))))
+          (when blocked
+            (body
+              (when (!= size 0) (body (return (Comparison 0 size))))
+              (var untouched (array u8 13))
+              (return (bytes untouched sent))))
+          (when (!= length size) (body (return (Comparison length size))))
+          (let encoded (bytes (window wire 0 length) (window sent 0 size)))
+          (when (!= encoded.expected encoded.actual) (body (return encoded)))
+          (var dst (array u8 4))
+          (let prefix (h2-read (ref rx) (window wire 0 5) dst))
+          (when (!= prefix 5) (body (return (Comparison 5 prefix))))
+          (when (!= rx.status H2Status.More)
+            (body
+              (return (Comparison (u64 H2Status.More) (u64 rx.status)))))
+          (let rest (h2-read (ref rx) (window wire 5 (- length 5)) dst))
+          (when (!= (+ prefix rest) length)
+            (body
+              (return (Comparison length (+ prefix rest)))))
+          (let want (select (== i 0) H2Status.Ok H2Status.Credit))
+          (when (!= rx.status want)
+            (body
+              (return (Comparison (u64 want) (u64 rx.status)))))
+          (when (!= kind rx.kind) (body (return (Comparison kind rx.kind))))
+          (when (!= stream rx.stream) (body (return (Comparison stream rx.stream))))
+          (let received (bytes payload (window dst 0 n)))
+          (when (!= received.expected received.actual) (body (return received)))
+          (when (> i 0)
+            (body
+              (let applied (h2-credit (ref rx) (i64 connection) (i64 credit)))
+              (when (!= applied H2Status.Ok)
+                (body
+                  (return (Comparison 0 (u64 applied)))))
+              (if data
+                (body
+                  (set! connection (- connection delta))
+                  (set! credit (- credit delta)))
+                (body
+                  (if (== stream 0)
+                    (body
+                      (set! connection (+ connection delta)))
+                    (body
+                      (set! credit (+ credit delta))))))
+              (when (!= connection (u64 tx.connection))
+                (body
+                  (return (Comparison connection (u64 tx.connection)))))
+              (when (!= credit (u64 tx.credit))
+                (body
+                  (return (Comparison credit (u64 tx.credit)))))
+              (when (!= connection (u64 rx.connection))
+                (body
+                  (return (Comparison connection (u64 rx.connection)))))
+              (when (!= credit (u64 rx.credit))
+                (body
+                  (return (Comparison credit (u64 rx.credit)))))))))
+
+      (return (Comparison (u64 H2Status.Ok) (u64 (h2-end (ref rx)))))))
+
+  (fn socket (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var tx Ws (ws-open false))
+      (var rx Ws (ws-open true))
+      (var message (array u8 32))
+      (var expected (array u8 32))
+      (var want Text (Text expected 0))
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let op (at trace i))
+          (let final (>= op 4))
+          (let ping (>= op 8))
+          (let opcode (u8 (select ping 9 (select (== want.used 0) 2 0))))
+          (let n (+ 1 (% op 4)))
+          (let data (window "aB!+" 0 n))
+          (var wire (array u8 10))
+          (put wire 0 (+ opcode (select final 128 0)))
+          (put wire 1 (+ 128 n))
+          (for j 0 4
+            (body
+              (let key (at "Mask" j))
+              (put wire (+ 2 j) key)
+              (when (< j n) (body (put wire (+ 6 j) (^ key (at data j)))))))
+
+          (when (not (ws-start (ref tx) opcode final data 0x4d61736b))
+            (body
+              (return (Comparison 1 0))))
+          (var sent (array u8 10))
+          (let first (ws-write (ref tx) data (window sent 0 7)))
+          (when (!= first 7) (body (return (Comparison 7 first))))
+          (let pending (field (ws-progress (ref tx)) pending))
+          (when (!= pending (- n 1)) (body (return (Comparison (- n 1) pending))))
+          (when (> n 1)
+            (body
+              (let tail (ws-write (ref tx) data (window sent 7 3)))
+              (when (!= tail pending) (body (return (Comparison pending tail))))))
+          (let encoded (bytes (window wire 0 (+ 6 n)) (window sent 0 (+ 6 n))))
+          (when (!= encoded.expected encoded.actual) (body (return encoded)))
+          (let cut (select (> n 1) (u64 7) (u64 5)))
+          (let start (ws-read (ref rx) (window wire 0 cut) message))
+          (when (!= start.kind WsKind.More)
+            (body
+              (return (Comparison (u64 WsKind.More) (u64 start.kind)))))
+          (when (!= start.consumed cut) (body (return (Comparison cut start.consumed))))
+          (let left (- (+ 6 n) cut))
+          (let event (ws-read (ref rx) (window wire cut left) message))
+          (when (!= event.consumed left)
+            (body
+              (return (Comparison left event.consumed))))
+          (let kind
+            (select ping WsKind.Ping (select final WsKind.Binary WsKind.Fragment)))
+          (when (!= event.kind kind)
+            (body
+              (return (Comparison (u64 kind) (u64 event.kind)))))
+          (when (not ping) (body (call add (ref want) data)))
+          (let size (select ping n (select final want.used (u64 0))))
+          (when (!= size event.size) (body (return (Comparison size event.size))))
+          (let got
+            (select ping
+              (bytes data (ws-control (ref rx)))
+              (bytes (window expected 0 want.used) (window message 0 want.used))))
+          (when (!= got.expected got.actual) (body (return got)))
+          (when (and final (not ping)) (body (set! want.used 0)))))
+
+      (return (Comparison count count))))
+
+  (fn label (params (op u64)) (slice u8)
+
+    (body
+      (when (== op 0) (body (return "a")))
+      (when (== op 1) (body (return "MX")))
+      (when (== op 2) (body (return "org")))
+      (when (== op 3) (body (return "a-b0")))
+      (return "localhost")))
+
+  (fn questions (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (let n (len trace))
+      (when (== n 0) (body (return (Comparison 0 0))))
+      (assert (<= n 8))
+      (var wire (array u8 112))
+      (put wire 5 2)
+      (var dst Text (Text wire 12))
+      (for i 0 n
+        (body
+          (let part (label (at trace i)))
+          (put wire dst.used (len part))
+          (set! dst.used (+ 1 dst.used))
+          (call add (ref dst) part)))
+
+      (let size (u64 (+ 1 (- dst.used 12))))
+      (put wire dst.used 0)
+      (put wire (+ dst.used 1) 18)
+      (put wire (+ dst.used 2) 52)
+      (put wire (+ dst.used 3) 0)
+      (put wire (+ dst.used 4) 1)
+      (let end (+ dst.used 5))
+      (var name DnsName)
+      (set! name.size (u8 size))
+      (assert (<= size 81))
+      (for i 0 size
+        (body
+          (put name.labels i (at wire (+ 12 i)))))
+
+      (var q DnsQuestion)
+      (set! q.name name)
+      (set! q.kind 0x1234)
+      (set! q.class 1)
+      (var sent (array u8 85))
+      (let actual (dns-write-question sent (ref q)))
+      (when (!= actual (+ size 4)) (body (return (Comparison (+ size 4) actual))))
+      (let encoded (bytes (window wire 12 (+ size 4)) (window sent 0 actual)))
+      (when (!= encoded.expected encoded.actual) (body (return encoded)))
+      (put wire end 192)
+      (put wire (+ end 1) 12)
+      (put wire (+ end 2) 0)
+      (put wire (+ end 3) 28)
+      (put wire (+ end 4) 0)
+      (put wire (+ end 5) 1)
+      (var partial DnsQuestion)
+      (let truncated (dns-read-question (window wire 0 (+ end 5)) end (ref partial)))
+      (when (!= truncated 0) (body (return (Comparison 0 truncated))))
+      (var answer DnsQuestion)
+      (let consumed (dns-read-question (window wire 0 (+ end 6)) end (ref answer)))
+      (when (!= consumed 6) (body (return (Comparison 6 consumed))))
+      (when (!= answer.kind 28) (body (return (Comparison 28 answer.kind))))
+      (when (!= answer.class 1) (body (return (Comparison 1 answer.class))))
+      (return
+        (bytes (window wire 12 size) (window answer.name.labels 0 answer.name.size)))))
+
+  (fn run-bytes (params (op u64)) (slice u8)
+
+    (body
+      (when (== op 0) (body (return "a")))
+      (when (== op 1) (body (return "b")))
+      (when (== op 2) (body (return "aaaaa")))
+      (when (== op 3) (body (return "abababab")))
+      (return "abcdef")))
+
+  (fn tagged-runs (params (plain (slice u8)) (packed (slice u8))) Comparison
+    (uses (read plain packed))
+
+    (body
+      (let length (len packed))
+      (when (< length 2) (body (return (Comparison 2 length))))
+      (let size (+ (u64 (at packed 0)) (* 256 (u64 (at packed 1)))))
+      (when (!= size (len plain)) (body (return (Comparison (len plain) size))))
+      (var pos u64 2)
+      (var produced u64 0)
+      (for run 0 64
+        (body
+          (when (== pos length) (body (return (Comparison size produced))))
+          (let tag (u64 (at packed pos)))
+          (set! pos (+ pos 1))
+          (let literal (< tag 128))
+          (let width (u64 (select literal (+ tag 1) (- tag 124))))
+          (when (> (+ produced width) size)
+            (body
+              (return (Comparison size (+ produced width)))))
+          (let next (+ pos (select literal width (u64 2))))
+          (when (> next length) (body (return (Comparison next length))))
+          (var distance u64 0)
+          (when (not literal)
+            (body
+              (set! distance
+                (+ (u64 (at packed pos)) (* 256 (u64 (at packed (+ pos 1))))))
+              (when (== distance 0) (body (return (Comparison 1 distance))))
+              (when (> distance produced)
+                (body
+                  (return (Comparison produced distance))))))
+          (assert (<= width 131))
+          (for j 0 width
+            (body
+              (let index (+ produced j))
+              (let want (at plain index))
+              (let actual
+                (select literal (at packed (+ pos j)) (at plain (- index distance))))
+              (when (!= want actual) (body (return (Comparison want actual))))))
+
+          (set! pos next)
+          (set! produced (+ produced width))))
+
+      (when (!= pos length) (body (return (Comparison length pos))))
+      (return (Comparison size produced))))
+
+  (fn blocks (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var raw (array u8 64))
+      (var input Text (Text raw 0))
+      (let n (len trace))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (call add (ref input) (run-bytes (at trace i)))))
+
+      (let src (window raw 0 input.used))
+      (var wire (array u8 130))
+      (let encoded (compress-block src wire))
+      (when (!= encoded.status BlockStatus.Ok)
+        (body
+          (return (Comparison 0 (u64 encoded.status)))))
+      (when (> encoded.size (len wire))
+        (body
+          (return (Comparison (len wire) encoded.size))))
+      (let packed (window wire 0 encoded.size))
+      (let result (tagged-runs src packed))
+      (when (!= result.expected result.actual) (body (return result)))
+      (var partial (array u8 64))
+      (let short (decompress-block (window wire 0 (- encoded.size 1)) partial))
+      (when (!= short.status BlockStatus.Malformed)
+        (body
+          (return (Comparison (u64 BlockStatus.Malformed) (u64 short.status)))))
+      (var decoded (array u8 64))
+      (let got (decompress-block packed (window decoded 0 input.used)))
+      (when (!= got.status BlockStatus.Ok)
+        (body
+          (return (Comparison 0 (u64 got.status)))))
+      (when (!= got.size input.used) (body (return (Comparison input.used got.size))))
+      (return (bytes src (window decoded 0 got.size)))))
+
   (fn compare (params (domain u8) (trace (slice u64))) Comparison
     (uses (read trace))
 
@@ -538,6 +871,10 @@
       (when (== domain Domain.Json) (body (return (json-array trace))))
       (when (== domain Domain.Resp) (body (return (responses trace))))
       (when (== domain Domain.Uri) (body (return (escapes trace))))
+      (when (== domain Domain.Http2) (body (return (http2 trace))))
+      (when (== domain Domain.Socket) (body (return (socket trace))))
+      (when (== domain Domain.Name) (body (return (questions trace))))
+      (when (== domain Domain.Lz77) (body (return (blocks trace))))
       (return (cbor-array trace))))
 
   (fn without
@@ -587,6 +924,10 @@
       (when (== domain Domain.Json) (body (return "json")))
       (when (== domain Domain.Resp) (body (return "resp")))
       (when (== domain Domain.Uri) (body (return "uri")))
+      (when (== domain Domain.Http2) (body (return "h2")))
+      (when (== domain Domain.Socket) (body (return "websocket")))
+      (when (== domain Domain.Name) (body (return "dns")))
+      (when (== domain Domain.Lz77) (body (return "lz77")))
       (return "cbor")))
 
   (fn alphabet (params (domain u8)) u64
@@ -597,6 +938,8 @@
       (when (== domain Domain.Json) (body (return 8)))
       (when (== domain Domain.Resp) (body (return 8)))
       (when (== domain Domain.Uri) (body (return 13)))
+      (when (or (== domain Domain.Http2) (== domain Domain.Socket)) (body (return 12)))
+      (when (or (== domain Domain.Name) (== domain Domain.Lz77)) (body (return 5)))
       (return 18)))
 
   (fn describe (params (domain u8) (op u64)) unit
@@ -624,6 +967,26 @@
           (call report-text entry.literal)
           (when (== op 6) (body (call report-text ":abc")))
           (return unit)))
+      (when (== domain Domain.Http2)
+        (body
+          (return
+            (report-number
+              (select (< op 4) " data " (select (< op 8) " stream+" " connection+"))
+              (+ 1 (% op 4))))))
+      (when (== domain Domain.Socket)
+        (body
+          (return
+            (report-number
+              (select (< op 4) " fragment " (select (< op 8) " final " " ping "))
+              (+ 1 (% op 4))))))
+      (when (== domain Domain.Name)
+        (body
+          (call report-text " ")
+          (return (report-text (label op)))))
+      (when (== domain Domain.Lz77)
+        (body
+          (call report-text " ")
+          (return (report-text (run-bytes op)))))
       (when (== domain Domain.Uri) (body (return (report-number " " (octet op)))))
       (when (== domain Domain.Csv) (body (return (report-number " " (csv-code op)))))
       (when (== domain Domain.Json)
@@ -677,7 +1040,7 @@
       (when (not args.valid) (body (return 2)))
       (for seed 1 257
         (body
-          (for domain 0 7
+          (for domain 0 11
             (body
               (when (not (run (u8 domain) (select args.single args.seed seed)))
                 (body
