@@ -345,9 +345,10 @@
       (le (+ 0x50006a (* (third t) 256)) 3) ; push imm8; push rax
       (begin (unpack t) (le 0x5052 2)))) (second t)))
 ; RAX=index, RCX=base. Fold legal scales into LEA.
+(define emit-index (lambda (n op)
+  (if op (le (second op) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3)))))
 (define indexed (lambda (n)
-  (let ((op (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48)))))
-    (if op (le (second op) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3))))))
+  (emit-index n (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48))))))
 (define index-from (lambda (elem i)
   (typed 'u64 i) (le 0xd039485a59 5) (guard 0x83) ; pop base, count; cmp index, count
   (indexed (width elem)) elem))
@@ -399,13 +400,13 @@
     (if (if (slice? t) (= (head from) 'array) #f) (descriptor (unpack from))
       (if (if (aggregate from) (= (width t) (width from)) #f) t (fail "aggregate mismatch" t)))
     (if (if (= from t) (not (= t 'bool)) #f) nil (begin (untag from) (cast t)))) t))
-(define string-value (lambda (s)
-  ; Jump past a read-only descriptor and its NUL-terminated contents.
-  (let ((skip (jump 0xe9 1)))
-    (let ((addr (+ pc 0x400000)))
-      (le (+ addr 16) 8) (le (length s) 8)
-      (set! pc (copy image pc s 0 (length s))) (byte 0)
-      (rel skip pc) (literal addr) '(slice u8)))))
+; Jump past a read-only descriptor and its NUL-terminated contents.
+(define emit-string (lambda (s skip addr)
+  (le (+ addr 16) 8) (le (length s) 8)
+  (set! pc (copy image pc s 0 (length s))) (byte 0)
+  (rel skip pc) (literal addr) '(slice u8)))
+; Arguments evaluate left to right: capture the address after the jump.
+(define string-value (lambda (s) (emit-string s (jump 0xe9 1) (+ pc 0x400000))))
 (define write-value (lambda (t x) (byte 0x50) (typed t x) (store t)))
 (define fill-array (lambda (xs elem at left)
   (if (null? xs) nil
@@ -726,10 +727,10 @@
     (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
   (le 0xc3c9 2)))
 (stmt 'return (lambda (x) (return-value (second x))))
+(define else-body (lambda (x no end) (rel no pc) (block (fourth x)) (rel end pc)))
 (define branch-body (lambda (x no)
   (block (third x))
-  (if (= (car x) 'when) (rel no pc)
-    (let ((end (jump 0xe9 1))) (rel no pc) (block (fourth x)) (rel end pc)))))
+  (if (= (car x) 'when) (rel no pc) (else-body x no (jump 0xe9 1)))))
 (define branch (lambda (x) (branch-body x (branch-on (second x) #f))))
 (stmt 'if branch) (stmt 'when branch)
 (stmt 'while (lambda (x) (set! held #f)
@@ -796,19 +797,19 @@
   (if (null? xs) base
     (begin (set! base (params (cdr xs) base))
       (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
-(define function (lambda (item)
-  (let ((d (cdr item)))
-    (set! active (car item)) (set! env nil) (set! frame-size 0)
-    (set! addresses (bind item pc addresses)) (set! entry-calls calls)
-    (set! result-type (fourth d))
-    (params (cdr (third d)) (if (aggregate result-type) 24 16))
-    (le 0xec8148e5894855 7)
-    (let ((size (hole)))
-      (if (lower-block (last d) #t) nil (le 0xc3c9c031 4))
-      (patch size frame-size)
-      ; Only the signature is needed for later calls. Drop the lowered body
-      ; so a collection does not copy it along with the remaining syntax.
-      (set-cdr! (rest3 d) nil)))))
+(define emit-body (lambda (d size)
+  (if (lower-block (last d) #t) nil (le 0xc3c9c031 4))
+  (patch size frame-size)
+  ; Only the signature is needed for later calls. Drop the lowered body
+  ; so a collection does not copy it along with the remaining syntax.
+  (set-cdr! (rest3 d) nil)))
+(define emit-function (lambda (item d)
+  (set! active (car item)) (set! env nil) (set! frame-size 0)
+  (set! addresses (bind item pc addresses)) (set! entry-calls calls)
+  (set! result-type (fourth d))
+  (params (cdr (third d)) (if (aggregate result-type) 24 16))
+  (le 0xec8148e5894855 7) (emit-body d (hole))))
+(define function (lambda (item) (emit-function item (cdr item))))
 (define startup (lambda ()
   (if (not entry) (error "missing main") nil)
   (header) (le 0xe78949 3) ; preserve initial Linux rsp in r15
