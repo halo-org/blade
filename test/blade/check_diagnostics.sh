@@ -355,6 +355,27 @@ expect_diag verify-ct 8 'error[E008]:' "constant-time '(meta ct true)' check fai
 
 expect_diag build-ct-source 8 'error[E008]:' "constant-time '(meta ct true)' check failed" 'test/blade/ct_verify_branch.blade:5:7' 'native verification failed for this function' -- build test/blade/ct_verify_entry.blade test/blade/ct_verify_branch.blade -o "$d/out.elf"
 
+# Neither the first nor last blocked function need be in the cycle.
+cat >"$d/cycle-entry.blade" <<'EOF'
+(module Callers (export main) (import Loop)
+  (fn main (params) u64 (uses linux) (bounds (stack 4096) (steps 64))
+    (body (return (count (argc))))))
+EOF
+cat >"$d/cycle-loop.blade" <<'EOF'
+(module Loop (export count) (import)
+  (fn count (params (n u64)) u64 (bounds (stack 2048) (steps 64))
+    (body (when (== n 0) (body (return 0))) (return (+ 1 (count (- n 1))))))
+  (fn late (params) u64 (bounds (stack 4096) (steps 64)) (body (return (count 7)))))
+EOF
+expect_diag build-cycle 8 'error[E008]:' 'unbounded call cycle' 'cycle includes function #1' \
+    'unresolved stack bounds: 3' 'cycle-loop.blade:2:7' '(fn count' '^^^^^ function in the call cycle' \
+    'explicit bounded stack' -- build "$d/cycle-entry.blade" "$d/cycle-loop.blade" -o "$d/out.elf"
+"$bin/blade_rel" --mode=dev "$d/cycle-entry.blade" "$d/cycle-loop.blade" -o "$d/loop.elf"
+expect_diag verify-cycle 8 'error[E008]:' 'cycle includes function #1' -- verify "$d/loop.elf"
+expect_miss 'standalone verification cannot identify source' grep -Fq -- '-->' "$d/blade_rel.err"
+expect_diag build-mutual 8 'error[E008]:' 'unbounded call cycle' 'cycle.blade:5:7' '(fn a ' \
+    'function in the call cycle' -- build test/blade/nonfunc/cycle.blade -o "$d/out.elf"
+
 expect_diag dev-type 4 'error[E004]:' 'type, mutability, borrow, or call-signature mismatch' ':2:' '^' -- dev "$d/type_err.blade" "$d/out.elf" "$d/out.cert"
 expect_diag dev-div0 6 'error[E006]:' 'unproved verification condition' -- dev "$d/vc_div.blade" "$d/out.elf" "$d/out.cert"
 
