@@ -271,8 +271,8 @@ parity() {
 }
 
 targets() {
-    run 'ARM64' 'arm64_checksums arm64_rejections' ./test/arm64/check.sh build
-    run 'Wasm32 validation' 'wasm_pure_checks wasm_pure_controls' ./test/wasm32_native/check_pure.sh build
+    native arm64 'ARM64' 'arm64_checksums arm64_rejections'
+    native wasm_pure 'Wasm32 validation' 'wasm_pure_checks wasm_pure_controls'
     native diagnostics 'diagnostics' 'diag_checks diag_controls'
 }
 
@@ -342,7 +342,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in diagnostics cli_errors; do
+    for suite in diagnostics cli_errors arm64 wasm_pure; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases; do
