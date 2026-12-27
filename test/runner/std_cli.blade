@@ -1,6 +1,7 @@
 (module CatalogCases
   (export run-std_cli)
-  (import Process NativeTest LibraryCases Fixtures Workspace Trials RunnerTree)
+  (import Lex Parse Process NativeTest LibraryCases Fixtures Workspace Trials
+    RunnerTree)
 
   (const catalog (slice u8) "src/std/catalog")
 
@@ -11,6 +12,77 @@
   (const moved
     (slice u8) "(module Std (export) (import) (meta source Io \"entry/moved file\"))\n")
 
+  (fn callees (params (src Source) (start u64) (known (slice u8))) (slice u8)
+    (uses linux (read src known))
+    (bounds (stack 4096) (heap 4194304) (steps 18446744073709551615))
+
+    (body
+      (let decl (at src.nodes start))
+      (let (mut names) known)
+      (let (mut executable) (== decl.kind Tok.Instance))
+      (for i start decl.end
+        (body
+          (let node (at src.nodes i))
+          (let k node.kind)
+          (when (or (== k Tok.Spec) (== k Tok.Body)) (body (set! executable true)))
+          (when
+            (and executable (or (== k Tok.Head) (== k Tok.Call) (== k Tok.Instance)))
+            (body
+              (let offset (select (== k Tok.Instance) (u64 2) (u64 (== k Tok.Call))))
+              (let name (spelling src (+ i offset)))
+              (when (not (exact-line names name))
+                (body
+                  (set! names (join names (join name "\n")))))))))
+
+      (return names)))
+
+  (fn surface (params (src Source) (prior (slice u8))) (slice u8)
+    (uses linux (read src prior))
+    (bounds (stack 8192) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let (mut public) prior)
+      (for i 0 (len src.nodes)
+        (body
+          (let node (at src.nodes i))
+          (when (== node.kind Tok.Export)
+            (body
+              (for j (+ i 1) node.end
+                (body
+                  (let name (spelling src j))
+                  (need
+                    (not (exact-line public name))
+                    (args "duplicate std export:" name))
+                  (set! public (join public (join name "\n")))))))))
+
+      (let (mut reachable) (rest public (len prior)))
+      (let seen (mmap (len src.nodes)))
+      (for pass 0 (len src.nodes)
+        (body
+          (let (mut dead) (type (slice u8) ""))
+          (let before (len reachable))
+          (for i 0 (len src.nodes)
+            (body
+              (let node (at src.nodes i))
+              (when
+                (and
+                  (or (== node.kind Tok.Fn) (== node.kind Tok.Instance))
+                  (== (at seen i) 0))
+                (body
+                  (let name (spelling src (+ i 1)))
+                  (if (exact-line reachable name)
+                    (body
+                      (set! (at seen i) 1)
+                      (set! reachable (callees src i reachable)))
+                    (body
+                      (set! dead name)))))))
+
+          (when (== (len dead) 0) (body (return public)))
+          (need (> (len reachable) before) (args "unreachable std helper:" dead))))
+
+      (need false "stdlib reachability did not converge")
+      (return public)))
+
   (fn catalog-files (params (s (ref Launch))) (slice u8)
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -20,6 +92,7 @@
       (let map (load catalog))
       (var dirs Cursor (Cursor (sources "src/std" "" "")))
       (var result (slice u8) "")
+      (let (mut exports) (type (slice u8) ""))
       (var count u64 0)
       (while (> (len dirs.data) 0)
         (decreases (len dirs.data))
@@ -35,9 +108,9 @@
                 (decreases (len files.data))
                 (body
                   (let file (next-item (ref files)))
-                  (var src Cursor (Cursor (load file)))
-                  (call need (same (next-item (ref src)) "(module") file)
-                  (let name (split (ref src) 10))
+                  (let src (source file))
+                  (set! exports (surface src exports))
+                  (let name (spelling src 1))
                   (let entry
                     (formatted "(meta source $1 \"$2\")"
                       (join name (join "|" (rest file 8)))))
@@ -45,6 +118,7 @@
                   (set! count (+ count 1))))))))
 
       (call need (== count (lines map "(meta source ")) catalog)
+      (report-counts "std_exports" (newlines exports) false)
       (return result)))
 
   (fn argument (params (text (slice u8))) (slice u8)
