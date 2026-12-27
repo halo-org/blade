@@ -92,7 +92,7 @@ class Grammar:
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
         heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record mut-ref'
-        heads += ' mut ct stack-fuel intrinsic checked-slices linear-memory arm64-linux arm64 rows source'
+        heads += ' mut ct stack-fuel intrinsic checked-slices linear-memory arm64-linux arm64 rows source comptime'
         extra = [f'"({name}"' for name in heads.split()]
         if '"("' in terms:
             extra.append('"("')
