@@ -47,6 +47,12 @@ def tokens(source):
 def negatives():
     yield module('(const X u64 (comptime))')
     yield module('(const X u64 (comptime 1 2))')
+    yield function('(let () n) n')
+    yield function('(let (x) n) x')
+    yield function('(let ((a b)) n) a')
+    yield function('(let (x 4) n) x')
+    yield function('(match n (case (Some) 0))')
+    yield module('(fn f (params ((x y))) u64 (body x))')
     for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x u64) x)', '(fn () x y)',
                 '(fn ((x u64)))', '(fn name (params) true)', '(())']:
         yield function(bad)
@@ -134,6 +140,12 @@ def positives():
     yield module('(const X u64 (comptime (+ 20 22)))')
     yield module('(const T (array u8 8) (comptime (body (let (mut t) (type (array u8 8))) '
                  '(for i 0 8 (body (set! (at t i) (u8 i)))) t)))')
+    yield function('(let (a b) n) (+ a b)')
+    yield function('(let ((mut l) (h _)) n) (+ h l)')
+    yield function('(let ((a _) (_ b)) (type Box n)) (+ a b)')
+    yield function('(match n (case None 0) (case (Some x) x))')
+    yield function('(match n (case (Some (a b)) (body (let c (+ a b)) c)) (case None 0))')
+    yield module('(fn f (params ((x y) Pair) (((a _) (_ d)) Box)) u64 (body (+ a d x y)))')
     yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
     yield function('(fold n 0 (fn ((a u64) (x u8)) (+ a (u64 x))))')
     yield function('(fn f (  (x u64) ) (spec (ensures (== result x))) x) (f n)')
