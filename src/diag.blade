@@ -1,8 +1,9 @@
 (module Diag
   (export SourceFile diag-write write-u64 neg-errno diag-header diag-header-item
-    diag-span diag-secondary diag-help diag-did-you-mean diag-find-file edit-distance
-    explain-lex explain-parse explain-io explain-cli explain-cli-arg explain-not-core
-    explain-verify explain-check explain-compile-status)
+    DiagnosticSpan diag-sexp diag-span diag-secondary diag-help diag-did-you-mean
+    diag-find-file edit-distance explain-lex explain-parse explain-io explain-cli
+    explain-cli-arg explain-not-core explain-verify explain-check
+    explain-compile-status)
   (import Lex Parse)
 
   (struct SourceFile
@@ -109,27 +110,129 @@
           (call write-u64 err)))
       (return unit)))
 
-  (fn header-start (params (code u64)) unit
+  (fn write-code (params (code u64) (header bool)) unit
     (uses linux)
-    (bounds (stack 72) (steps 512))
+    (bounds (stack 88) (steps 512))
 
     (body
       (var buf (array u8 4))
       (put buf 0 69)
-      (put buf 1 (u8 (+ 48 (% (/ code 100) 10))))
-      (put buf 2 (u8 (+ 48 (% (/ code 10) 10))))
-      (put buf 3 (u8 (+ 48 (% code 10))))
-      (call diag-write "error[")
+      (for i 0 3
+        (body
+          (put buf (- 3 i) (+ 48 (% code 10)))
+          (set! code (/ code 10))))
+
+      (when header (body (call diag-write "error[")))
       (call diag-write (window buf 0 4))
-      (call diag-write "]: ")
+      (when header (body (call diag-write "]: ")))
       (return unit)))
+
+  (struct DiagnosticSpan
+    (path (slice u8))
+    (start u64)
+    (end u64))
+
+  (const MaxDiagnosticText u64 2097152)
+
+  (const MaxRelatedSpans u64 64)
+
+  (fn valid-span (params (s (ref DiagnosticSpan))) bool
+    (uses (read s))
+    (bounds (stack 24) (steps 128))
+
+    (body
+      (return (and (<= s.start s.end) (<= (len s.path) MaxDiagnosticText)))))
+
+  (fn write-percent-quoted (params (text (slice u8))) unit
+    (uses linux (read text))
+    (bounds (stack 152) (steps 4294967296))
+
+    (body
+      (call diag-write "\"")
+      (let hex "0123456789abcdef")
+      (var escape (array u8 3))
+      (put escape 0 37)
+      (var start u64 0)
+      (for i 0 (len text)
+        (body
+          (let b (at text i))
+          (when (or (> (- b 32) 94) (== b 37) (== b 34) (== b 92))
+            (body
+              (when (> i start)
+                (body
+                  (call diag-write (window text start (- i start)))))
+              (put escape 1 (at hex (>> b 4)))
+              (put escape 2 (at hex (& b 15)))
+              (call diag-write escape)
+              (set! start (+ i 1))))))
+
+      (when (< start (len text))
+        (body
+          (call diag-write (window text start (- (len text) start)))))
+      (return (diag-write "\""))))
+
+  (fn sexp-span (params (s (ref DiagnosticSpan))) unit
+    (uses linux (read s))
+    (bounds (stack 208) (steps 8589934592))
+
+    (body
+      (call diag-write " (span ")
+      (call write-percent-quoted s.path)
+      (call write-value " " s.start 0)
+      (call write-value " " s.end 0)
+      (return (diag-write ")"))))
+
+  (fn diag-sexp
+    (params
+      (code u64)
+      (primary (ref DiagnosticSpan))
+      (related (slice DiagnosticSpan))
+      (reason (slice u8))) bool
+    (uses linux (read primary related reason))
+    (bounds (stack 264) (steps 1099511627776))
+    (spec
+      (ensures
+        (implies result (and (> code 0) (< code 1000)))
+        (implies result (attempted-sexp-record code primary related reason))))
+
+    (body
+      (when
+        (or
+          (== code 0)
+          (>= code 1000)
+          (> (len reason) MaxDiagnosticText)
+          (not (valid-span primary))
+          (> (len related) MaxRelatedSpans))
+        (body
+          (return false)))
+      (for i 0 (len related)
+        (body
+          (when (not (valid-span (ref (at related i)))) (body (return false)))))
+
+      (call diag-write "(diagnostic (code ")
+      (call write-code code false)
+      (call diag-write ")")
+      (call sexp-span primary)
+      (call diag-write " (related")
+      (for i 0 (len related)
+        (body
+          (call sexp-span (ref (at related i)))))
+
+      (call diag-write ") (reason ")
+      (call write-percent-quoted reason)
+      (call diag-write "))\n")
+      (return true)))
+
+  (const SnippetWidth u64 120)
+
+  (const Ellipsis (slice u8) "...")
 
   (fn write-columns (params (pad u8) (count u64) (text (slice u8))) unit
     (uses linux (read text))
     (bounds (stack 200) (steps 4096))
 
     (body
-      (assert (<= count 120))
+      (assert (<= count SnippetWidth))
       (var buf (array u8 120))
       (for i 0 count
         (body
@@ -157,12 +260,12 @@
 
   (fn diag-header (params (code u64) (msg (slice u8))) unit
     (uses linux (read msg))
-    (bounds (stack 96) (steps 2048))
+    (bounds (stack 120) (steps 2048))
     (spec
       (ensures (wrote-header code msg)))
 
     (body
-      (call header-start code)
+      (call write-code code true)
       (call diag-write msg)
       (return (finish-line))))
 
@@ -192,7 +295,7 @@
       (ensures (wrote-header-item code prefix item suffix)))
 
     (body
-      (call header-start code)
+      (call write-code code true)
       (call write-item prefix item suffix)
       (return (finish-line))))
 
@@ -283,8 +386,7 @@
       (call line-info src offset (window info 0 4))
       (let line (at info 0))
       (let col (at info 1))
-      (let line-start (at info 2))
-      (let line-end (at info 3))
+      (var first u64 (at info 2))
       (let digits (num-digits line))
       (var width u64 digits)
       (when (< width 2) (body (set! width 2)))
@@ -301,16 +403,29 @@
       (when (< digits width) (body (call diag-write " ")))
       (call write-u64 line)
       (call diag-write " | ")
-      (var shown u64 (- line-end line-start))
-      (when (> shown 120) (body (set! shown 120)))
-      (call write-columns 32 shown (window src line-start shown))
+      (var col-pad u64 (- col 1))
+      (var prefix-width u64 0)
+      (when
+        (or
+          (>= col-pad SnippetWidth)
+          (and (> col-pad (/ SnippetWidth 2)) (> span (- SnippetWidth col-pad))))
+        (body
+          (call diag-write Ellipsis)
+          (set! prefix-width (len Ellipsis))
+          (set! first (+ first (- (+ col-pad prefix-width) (/ SnippetWidth 2))))
+          (set! col-pad (/ SnippetWidth 2))))
+      (var shown u64 (- (at info 3) first))
+      (when (> (+ shown prefix-width) SnippetWidth)
+        (body
+          (set! shown (- SnippetWidth prefix-width))))
+      (call write-columns 32 shown (window src first shown))
       (call finish-line)
       (call write-columns 32 (+ width 1) "")
       (call diag-write "| ")
-      (var col-pad u64 (- col 1))
-      (when (> col-pad 120) (body (set! col-pad 120)))
       (when (> col-pad 0) (body (call write-columns 32 col-pad "")))
-      (let space (- 120 col-pad))
+      (set! shown (+ shown prefix-width))
+      (var space u64 0)
+      (when (> shown col-pad) (body (set! space (- shown col-pad))))
       (var marks u64 span)
       (when (> marks space) (body (set! marks space)))
       (when (== marks 0) (body (set! marks 1)))
@@ -469,37 +584,30 @@
       (pos u64)
       (span u64)
       (msg (slice u8))
-      (label (slice u8))
       (help (slice u8))) u64
-    (uses linux (read path src msg label help))
+    (uses linux (read path src msg help))
     (bounds (stack 512) (steps 671088640))
 
     (body
       (call diag-header 3 msg)
-      (call diag-span path src pos span label)
+      (call diag-span path src pos span "unexpected here")
       (when (> (len help) 0) (body (call diag-help help)))
       (return 0)))
 
-  (fn bad-byte
-    (params
-      (path (slice u8))
-      (src (slice u8))
-      (pos u64)
-      (msg (slice u8))
-      (suffix (slice u8))) u64
-    (uses linux (read path src msg suffix))
-    (bounds (stack 584) (steps 805306368))
+  (fn bad-byte (params (path (slice u8)) (src (slice u8)) (pos u64)) u64
+    (uses linux (read path src))
+    (bounds (stack 576) (steps 805306368))
 
     (body
-      (call syntax-error path src pos 1 msg "invalid byte" "")
-      (call diag-write "  = note: found byte ")
-      (call write-hex (u64 (at src pos)) 2)
-      (call diag-write suffix)
+      (call syntax-error path src pos 1 "unexpected non-ASCII or control byte" "")
+      (call write-value "  = note: found byte " (at src pos) 2)
+      (call finish-line)
+      (call diag-help "use printable ASCII (0x20..0x7e)")
       (return 0)))
 
   (fn scan-string (params (path (slice u8)) (src (slice u8)) (i u64)) u64
     (uses linux (read path src))
-    (bounds (stack 680) (steps 939524096))
+    (bounds (stack 656) (steps 939524096))
 
     (body
       (var escaped bool false)
@@ -509,17 +617,11 @@
           (let c (at src j))
           (when (or (== c 10) (== c 13))
             (body
-              (call syntax-error path src j 1 "raw newline inside string literal"
-                "unescaped newline here" "")
+              (call syntax-error path src j 1 "raw newline inside string literal" "")
               (call diag-secondary path src i 1 "string started here")
-              (call diag-help "use '\\n' instead of a literal newline")
+              (call diag-help "write '\\n' for a newline")
               (return 0)))
-          (when (or (< c 32) (> c 126))
-            (body
-              (return
-                (bad-byte path src j
-                  "invalid control or non-ASCII byte in string literal"
-                  " (only printable ASCII 0x20..0x7e is allowed in strings)\n"))))
+          (when (or (< c 32) (> c 126)) (body (return (bad-byte path src j))))
           (when (and (not escaped) (== c 34))
             (body
               (let end (+ j 1))
@@ -528,25 +630,22 @@
                   (return end)))
               (return
                 (syntax-error path src end 1 "missing whitespace after string literal"
-                  "unexpected character immediately after closing '\"'"
                   "separate tokens with whitespace or ')'"))))
           (when (and escaped (not (or (== c 110) (or (== c 34) (== c 92)))))
             (body
               (return
                 (syntax-error path src
                   (- j 1) 2 "invalid escape sequence in string literal"
-                  "unknown escape sequence"
                   "valid escapes in Blade strings are '\\n', '\\\"', and '\\\\'"))))
           (set! escaped (and (not escaped) (== c 92)))))
 
       (return
         (syntax-error path src i 1 "unterminated string literal"
-          "string opened here is never closed"
           "add a closing '\"' before the end of the line"))))
 
   (fn scan-number (params (path (slice u8)) (src (slice u8)) (i u64) (end u64)) u64
     (uses linux (read path src))
-    (bounds (stack 632) (steps 939524096))
+    (bounds (stack 624) (steps 939524096))
 
     (body
       (let span (- end i))
@@ -557,15 +656,13 @@
           (when (!= (at src (+ i 1)) 120)
             (body
               (return
-                (syntax-error path src i span
-                  "leading zeros are not allowed in integer literals"
-                  "invalid integer literal"
-                  "remove leading zeros or use '0x...' for hexadecimal"))))
+                (syntax-error path src i span "leading zeros are not allowed"
+                  "remove the zeros or use '0x' for hexadecimal"))))
           (when (== span 2)
             (body
               (return
                 (syntax-error path src i span "incomplete hexadecimal literal '0x'"
-                  "expected hex digits after '0x'" ""))))
+                  "add a hex digit after '0x'"))))
           (set! start (+ i 2))))
       (for j start end
         (body
@@ -575,25 +672,24 @@
               (when hex
                 (body
                   (return
-                    (syntax-error path src i span "invalid digit in hexadecimal literal"
-                      "contains non-hexadecimal character" ""))))
-              (return
-                (syntax-error path src i span
-                  "invalid character in decimal integer literal" "expected digits '0-9'"
-                  ""))))))
+                    (syntax-error path src j 1 "invalid hexadecimal digit"
+                      "use 0-9, a-f or A-F"))))
+              (return (syntax-error path src j 1 "invalid decimal digit" "use 0-9"))))))
 
       (return end)))
 
   (const NameHelp
     (slice u8)
-    "identifiers start with a letter or '_' and cannot contain '--', '..', or trailing '-'")
+    "start names with a letter or '_'; use '-' or '.' only between name parts")
+
+  (const HeadHelp (slice u8) "start a form with a keyword, operator or name")
 
   (const CommentHelp
     (slice u8) "remove the comment; describe behavior with a spec or a test")
 
   (fn scan-atom (params (path (slice u8)) (src (slice u8)) (pos u64)) u64
     (uses linux (read path src))
-    (bounds (stack 776) (steps 1006632960))
+    (bounds (stack 760) (steps 1006632960))
 
     (body
       (let head (== (at src pos) 40))
@@ -610,51 +706,36 @@
           (when (== i (len src))
             (body
               (return
-                (syntax-error path src pos 1 "unclosed '(' at end of file"
-                  "expected form head after '('" ""))))
+                (syntax-error path src pos 1 "unclosed '(' at end of file" HeadHelp))))
           (let first (at src i))
           (when (== first 41)
             (body
               (return
                 (syntax-error path src pos
-                  (+ (- i pos) 1) "empty list '()' is not allowed" "empty form"
-                  "every parenthesized form must begin with a keyword, operator, or function name"))))
+                  (+ (- i pos) 1) "empty list '()' is not allowed" HeadHelp))))
           (when (or (== first 40) (== first 34))
             (body
               (return
-                (syntax-error path src i 1 "expected form head name after '('"
-                  "unexpected token in head position"
-                  "a list must start with a keyword, operator, or identifier"))))))
+                (syntax-error path src i 1 "expected form head after '('" HeadHelp))))))
       (var end u64 i)
       (while (and (< end (len src)) (not (lex-delim (at src end))))
         (decreases (- (len src) end))
         (body
+          (when (> (- (at src end) 32) 94) (body (return (bad-byte path src end))))
           (set! end (+ end 1))))
 
       (let span (- end i))
       (let word (window src i span))
       (let c (at src i))
-      (when (<= (- c 48) 9)
+      (let number (<= (- c 48) 9))
+      (when (and head (or number (same word "true") (same word "false")))
         (body
-          (when head
-            (body
-              (return
-                (syntax-error path src i span
-                  "integer literal cannot be used as a form head"
-                  "number in call position"
-                  "a list must start with a keyword, operator, or function name"))))
-          (return (scan-number path src i end))))
+          (return (syntax-error path src i span "literal in call position" HeadHelp))))
+      (when number (body (return (scan-number path src i end))))
       (when (same word "nil")
         (body
-          (var msg (slice u8) "'nil' is reserved and not a valid identifier")
-          (when head (body (set! msg "'nil' is reserved and not a valid form head")))
-          (return (syntax-error path src i span msg "reserved word 'nil'" ""))))
-      (when (and head (or (same word "true") (same word "false")))
-        (body
           (return
-            (syntax-error path src i span
-              "boolean literal cannot be used as a form head"
-              "boolean literal in call position" ""))))
+            (syntax-error path src i span "'nil' is reserved" "choose another name"))))
       (when (name-ok word) (body (return end)))
       (when (operator word)
         (body
@@ -662,29 +743,22 @@
           (return
             (syntax-error path src i span
               "operator must appear at the start of a parenthesized form"
-              "bare operator outside '('"
               "wrap the operation in parentheses, e.g. '(+ a b)'"))))
       (when head
         (body
-          (return
-            (syntax-error path src i span "invalid form head"
-              "not a valid keyword, operator, or identifier" NameHelp))))
+          (return (syntax-error path src i span "invalid form head" NameHelp))))
       (when (and (== c 45) (and (> span 1) (<= (- (at word 1) 48) 9)))
         (body
           (return
             (syntax-error path src i span "negative integer literals are not supported"
-              "invalid negative literal"
-              "use an explicit signed cast such as '(i64 ...)' or subtract from a non-zero base"))))
-      (when (or (< c 32) (> c 126))
-        (body
-          (return (bad-byte path src i "unexpected non-ASCII or control byte" "\n"))))
-      (return
-        (syntax-error path src i span "invalid token or malformed identifier"
-          "cannot lex token" NameHelp))))
+              "use signed subtraction, e.g. '(- (i64 0) (i64 5))'"))))
+      (return (syntax-error path src i span "invalid identifier" NameHelp))))
+
+  (const ModuleHelp (slice u8) "add '(module Name (export ...) (import ...) ...)'")
 
   (fn explain-lex (params (path (slice u8)) (src (slice u8))) unit
     (uses linux (read path src))
-    (bounds (stack 848) (steps 1073741824))
+    (bounds (stack 832) (steps 1073741824))
     (spec
       (ensures (explained-lex path src)))
 
@@ -692,64 +766,52 @@
       (let n (len src))
       (when (== n 0)
         (body
-          (call diag-header 3 "empty source file")
-          (call diag-write "  --> ")
-          (call diag-write path)
-          (call diag-write ":1:1\n")
-          (call diag-help
-            "a Blade file must contain a top-level '(module Name (export ...) (import ...) ...)'")
+          (call syntax-error path src 0 0 "empty source file" ModuleHelp)
           (return unit)))
       (when (> n 2097152)
         (body
-          (call diag-header 9 "source file exceeds 2 MiB limit")
-          (call diag-write "  --> ")
-          (call diag-write path)
-          (call diag-write "\n  = note: file size is ")
-          (call write-u64 n)
-          (call diag-write " bytes (maximum is 2097152 bytes)\n")
-          (return unit)))
+          (call diag-header-item 9 "source file exceeds 2 MiB limit: " path "")
+          (call write-value "  = note: expected at most 2097152 bytes, found " n 0)
+          (call finish-line)
+          (return (diag-help "split the input into smaller modules"))))
       (var i u64 0)
+      (while (and (< i n) (lex-space (at src i)))
+        (decreases (- n i))
+        (body
+          (set! i (+ i 1))))
+
+      (when (== i n)
+        (body
+          (call syntax-error path src 0 1 "source file contains only whitespace"
+            ModuleHelp)
+          (return unit)))
       (while (< i n)
         (decreases (- n i))
         (body
-          (while (and (< i n) (lex-space (at src i)))
-            (decreases (- n i))
-            (body
-              (set! i (+ i 1))))
-
-          (when (== i n)
-            (body
-              (call syntax-error path src 0 1 "source file contains only whitespace"
-                "no tokens found"
-                "add a '(module Name (export ...) (import ...) ...)' declaration")
-              (return unit)))
           (let c (at src i))
           (cond
-            (on (== c 41) (body (set! i (+ i 1))))
+            (on (or (== c 41) (lex-space c)) (body (set! i (+ i 1))))
             (on (== c 59)
               (body
                 (set! i
                   (syntax-error path src i 1 "comments are not allowed in Blade"
-                    "unexpected ';'" CommentHelp))))
+                    CommentHelp))))
             (on
               (and
                 (== c 47)
-                (and
-                  (< (+ i 1) n)
-                  (or (== (at src (+ i 1)) 47) (== (at src (+ i 1)) 42))))
+                (< (+ i 1) n)
+                (or (== (at src (+ i 1)) 47) (== (at src (+ i 1)) 42)))
               (body
                 (set! i
                   (syntax-error path src i 2 "comments are not allowed in Blade"
-                    "unexpected comment syntax" CommentHelp))))
+                    CommentHelp))))
             (on (== c 34) (body (set! i (scan-string path src i))))
             (body
               (set! i (scan-atom path src i))))
           (when (== i 0) (body (return unit)))))
 
-      (call diag-header 3 "lexical error (token buffer limit reached)")
-      (call diag-write "  --> ")
-      (call diag-write path)
-      (return (finish-line))))
+      (call diag-header-item 3 "token buffer full while reading " path "")
+      (return (diag-help "split the input into smaller modules"))))
 
   (fn write-expected (params (exp (slice u32))) unit
     (uses linux (read exp))
@@ -780,8 +842,7 @@
             (call diag-write "a type")))
         (on (and (at has Tok.Fn) (and (at has Tok.Struct) (at has Tok.Enum)))
           (body
-            (call diag-write
-              "a module declaration ('fn', 'struct', 'enum', 'const', 'type', 'meta', 'instance', 'effect')")))
+            (call diag-write "a declaration such as '(fn ...)' or '(struct ...)'")))
         (body
           (var shown u64 n)
           (when (> shown 6) (body (set! shown 6)))
@@ -824,14 +885,12 @@
       (let reason (parse-diagnose (window tokens 0 count) (window info 0 96)))
       (when (== reason 1)
         (body
-          (call syntax-error path src 0 1 "empty token stream" "no tokens found" "")
+          (call syntax-error path src 0 1 "empty token stream" ModuleHelp)
           (return unit)))
-      (when (== reason 2)
+      (when (or (== reason 0) (== reason 2))
         (body
-          (call diag-header 9 "input exceeds parser token limit")
-          (call diag-write "  --> ")
-          (call diag-write path)
-          (return (finish-line))))
+          (call diag-header-item 3 "parser capacity exceeded in " path "")
+          (return (diag-help "split the input into smaller modules"))))
       (let idx (u64 (at info 1)))
       (let at-eof (== reason 6))
       (let open-idx (u64 (at info 2)))
@@ -843,8 +902,8 @@
         (on at-eof
           (body
             (call diag-header 3 "unexpected end of file")
-            (let eof (- (len src) (u64 (> (len src) 0))))
-            (call diag-span path src eof 1 "reached end of file before closing form")
+            (let eof (len src))
+            (call diag-span path src eof 0 "expected more input")
             (set! label "unclosed form started here")))
         (on (< idx count)
           (body
@@ -853,21 +912,19 @@
             (let size (u64 t.size))
             (when (== reason 4)
               (body
-                (call syntax-error path src pos size
-                  "unexpected closing ')' with no matching '('" "unmatched ')'" "")
+                (call syntax-error path src pos size "unexpected closing ')'"
+                  "remove the unmatched ')'")
                 (return unit)))
             (when (== reason 5)
               (body
-                (call syntax-error path src pos size
-                  "syntax nesting depth exceeds maximum of 256" "nesting too deep here"
-                  "simplify deeply nested expressions or split into helper functions")
+                (call syntax-error path src pos size "nesting exceeds 256 forms"
+                  "split the expression into local bindings")
                 (return unit)))
             (when (== reason 7)
               (body
                 (call syntax-error path src pos size
                   "unexpected tokens after top-level module"
-                  "trailing token after closing ')' of module"
-                  "a Blade source file must contain exactly one top-level '(module ...)' form")
+                  "keep one module per source file")
                 (return unit)))
             (let text (window src pos size))
             (call diag-header-item 3 "syntax error: unexpected " text "")
@@ -886,9 +943,10 @@
           (when (and (> start 0) (== (at src (- start 1)) 40))
             (body
               (set! start (- start 1))))
-          (call diag-secondary path src start (+ (u64 ot.size) 1) label)))
+          (call diag-secondary path src start
+            (- (+ (u64 ot.start) ot.size) start) label)))
       (call write-expected expected)
-      (when at-eof (body (return (diag-help "add the missing closing ')'"))))
+      (when at-eof (body (return (diag-help "complete the unclosed form shown above"))))
       (when (<= (len word) 1) (body (return unit)))
       (var best-dist u64 3)
       (var best-k u32 BadToken)
@@ -918,7 +976,7 @@
       (ensures (explained-io code what path err)))
 
     (body
-      (call header-start code)
+      (call write-code code true)
       (call diag-write what)
       (call diag-write " '")
       (call diag-write path)
@@ -928,12 +986,17 @@
           (call diag-write ": ")
           (call write-errno err)))
       (call finish-line)
-      (when (== err 21)
+      (cond
+        (on (== err 0) (body (call diag-help "reduce the input size")))
+        (on (== err 21) (body (call diag-help "specify a file, not a directory")))
+        (on (== err 40)
+          (body
+            (call diag-help "use a direct path, not a symbolic link")))
+        (on (== err 28)
+          (body
+            (call diag-help "free disk space or change the output path")))
         (body
-          (call diag-help "specify a file path rather than a directory")))
-      (when (== err 40)
-        (body
-          (call diag-help "compiler output paths must not be symbolic links")))
+          (call diag-help "check the path, parent directory and permissions")))
       (return unit)))
 
   (const Usage
@@ -942,7 +1005,7 @@
 
   (fn explain-cli (params (msg (slice u8))) unit
     (uses linux (read msg))
-    (bounds (stack 128) (steps 4096))
+    (bounds (stack 152) (steps 4096))
     (spec
       (ensures (explained-cli msg)))
 
@@ -1001,8 +1064,10 @@
       (let a (at info 1))
       (let b (at info 2))
       (let c (at info 3))
-      (call header-start 8)
-      (call write-item "ELF verification failed for " path "")
+      (call write-code 8 true)
+      (call diag-write "ELF verification failed for '")
+      (call diag-write path)
+      (call diag-write "'")
       (cond
         (on (== reason 1)
           (body
@@ -1015,8 +1080,7 @@
               b 8)
             (call write-value ", found " a 16)
             (call finish-line)
-            (call diag-help
-              "ensure the file is an unmodified ELF produced by 'blade build' or '--mode=dev/release'")))
+            (call diag-help "rebuild the ELF with 'blade build'")))
         (on (== reason 3)
           (body
             (call write-value
@@ -1030,8 +1094,7 @@
               ": invalid ELF64 header, segment permissions, or startup/trap stub\n  = note: header or stub check failed near offset "
               a 8)
             (call finish-line)
-            (call diag-help
-              "verify ELF uses a single static R-X PT_LOAD segment with intact trap stubs")))
+            (call diag-help "check the single R-X PT_LOAD segment and trap stubs")))
         (on (== reason 5)
           (body
             (call write-value
@@ -1053,17 +1116,17 @@
             (call write-value ".." c 8)
             (call finish-line)
             (call diag-help
-              "possible causes: unsupported x86-64 instruction, invalid/unaligned RSP update, non-instruction branch target, or unbalanced CFG join")))
+              "check x86-64 opcodes, RSP alignment, branch targets and stack depth at joins")))
         (on (== reason 8)
           (body
             (call write-value
-              ": constant-time '(meta ct true)' check failed\n  = note: secret-dependent branch, address, or variable-time instruction in function #"
+              ": constant-time '(meta ct true)' check failed\n  = note: unsupported or secret-dependent operation in function #"
               a 0)
             (call write-value " (" b 8)
             (call write-value ".." c 8)
             (call diag-write ")\n")
             (call diag-help
-              "avoid branches, secret-indexed memory accesses, and variable-time operations inside '(meta ct true)' functions")))
+              "use public control flow and addresses, and constant-time operations")))
         (on (== reason 9)
           (body
             (call write-value
@@ -1086,16 +1149,19 @@
           (body
             (call diag-write ": constant-time call-site taint evidence check failed\n")
             (call diag-help
-              "ensure all calls to '(meta ct true)' functions preserve constant-time argument policies")))
+              "check public argument requirements at every constant-time call")))
         (body
           (call finish-line)))
+      (when (or (== reason 1) (== reason 3) (== reason 5) (== reason 6))
+        (body
+          (call diag-help "rebuild the ELF with 'blade build'")))
       (return unit)))
 
   (fn explain-check
     (params (path (slice u8)) (src (slice u8)) (nodes (slice Node)) (info (slice u64)))
     unit
     (uses linux (read path src nodes info))
-    (bounds (stack 568) (steps 1073741824))
+    (bounds (stack 552) (steps 1073741824))
     (spec
       (requires (>= (len info) 4))
       (ensures (explained-check path src nodes info)))
@@ -1103,95 +1169,87 @@
     (body
       (let reason (at info 0))
       (let idx (at info 1))
-      (var label (slice u8) "check failed here")
+      (var help (slice u8) "check the module header and declaration names")
       (cond
         (on (== reason 1)
           (body
-            (call diag-header 4 "module exceeds single-module AST capacity")))
+            (call diag-header 4 "single-module AST capacity exceeded")
+            (set! help "split the module and use 'blade build'")))
         (on (== reason 2)
           (body
-            (call diag-header 4
-              "invalid module structure or duplicate top-level declaration")))
+            (call diag-header 4 "invalid module or duplicate declaration")))
         (on (== reason 3)
           (body
-            (call diag-header 4
-              "generic declarations and instances require 'blade build' (not single-module mode)")
-            (set! label "generics not supported in single-module mode")))
+            (call diag-header 4 "generic or effect form requires multi-module mode")
+            (set! help "compile with 'blade build FILE -o OUT'")))
         (on (== reason 4)
           (body
-            (call diag-header 4
-              "unresolved symbol, duplicate binding, or invalid declaration")
-            (set! label "scope or binding error here")))
+            (call diag-header 4 "unresolved name or invalid binding")
+            (set! help "check spelling and declare each name once before use")))
         (on (== reason 5)
           (body
             (call diag-header 4 "type, mutability, borrow, or call-signature mismatch")
-            (set! label "type or borrow check failed here")))
+            (set! help "compare operand types and access rights with the declaration")))
         (on (== reason 6)
           (body
-            (call diag-header 4 "resource or step cost could not be bounded")
-            (set! label "unbounded cost here")))
+            (call diag-header 4 "cannot bound resource cost")
+            (set! help "bound loops and allocations with constants")))
         (on (== reason 7)
           (body
-            (call diag-header 4 "function exceeds declared '(bounds ...)' budget")
-            (set! label "declared budget exceeded")))
+            (call diag-header 4 "function exceeds declared budget")
+            (set! help "reduce resource use or raise the bound")))
         (on (== reason 8)
           (body
-            (call diag-header 4
-              "function body must end with an explicit '(return ...)' statement")
-            (set! label "missing trailing '(return ...)'")))
-        (on (== reason 9)
-          (body
-            (call diag-header 4 "duplicate function declaration in module")
-            (set! label "function redefined here")))
+            (call diag-header 4 "missing return")
+            (set! help "end the function body with '(return ...)'")))
+        (on (== reason 9) (body (call diag-header 4 "duplicate function declaration")))
         (body
-          (call diag-header 4 "static type, scope, or contract check failed")))
-      (when (and (> idx 0) (< idx (len nodes)))
+          (call diag-header 4 "invalid module")))
+      (when (< idx (len nodes))
         (body
-          (let n (at nodes idx))
-          (call diag-span path src (u64 n.start) (u64 n.size) label)))
+          (let n (ref (at nodes idx)))
+          (call diag-span path src n.start n.size "")))
       (when (== reason 7)
         (body
-          (call write-value "  = note: declared budget is " (at info 2) 0)
+          (call write-value "  = note: declared " (at info 2) 0)
           (call write-value ", required " (at info 3) 0)
           (call finish-line)))
-      (when (== reason 3)
-        (body
-          (call diag-help "compile with 'blade build FILE -o OUT' instead")))
-      (return unit)))
+      (return (diag-help help))))
 
   (fn explain-compile-status (params (path (slice u8)) (status u64)) unit
     (uses linux (read path))
-    (bounds (stack 168) (steps 8192))
+    (bounds (stack 152) (steps 8192))
     (spec
       (ensures (explained-compile-status path status)))
 
     (body
+      (var msg (slice u8) "check failed for ")
+      (var help (slice u8) "check for duplicate 'main' or invalid contracts")
       (cond
-        (on (== status 4)
-          (body
-            (call diag-header-item 4 "check failed for " path
-              " (duplicate 'main' or invalid contract)")))
         (on (== status 5)
           (body
-            (call diag-header-item 5 "MIR lowering failed for " path "")
-            (call diag-help
-              "ensure the module defines '(fn main (params) u64 ...)' and each function lowers within 256 MIR instructions")))
+            (set! msg "MIR lowering failed for ")
+            (set! help
+              "define '(fn main (params) u64 ...)' and keep functions within 256 MIR instructions")))
         (on (== status 6)
           (body
-            (call diag-header-item 6 "unproved verification condition in " path "")
-            (call diag-help
-              "check arithmetic safety (overflow, division by zero, shift width) and '(spec ...)' contracts")))
+            (set! msg "unproved verification condition in ")
+            (set! help "check overflow, divisors, shifts and contracts")))
         (on (== status 7)
           (body
-            (call diag-header-item 7 "x86-64 code generation or linking failed for "
-              path "")))
+            (set! msg "x86-64 emission failed for ")
+            (set! help "check call targets and image size")))
         (on (== status 8)
           (body
-            (call diag-header-item 8
-              "translation validation proof or replay failed for " path "")))
+            (set! msg "translation validation failed for ")
+            (set! help "report a minimal failing program and compiler revision")))
         (on (== status 9)
           (body
-            (call diag-header-item 9
-              "compiler memory or procedure capacity exceeded for " path "")))
+            (set! msg "compiler capacity exceeded for ")
+            (set! help "reduce input size or function count")))
         (body))
-      (return unit))))
+      (call write-code status true)
+      (call diag-write msg)
+      (call diag-write path)
+      (call finish-line)
+      (return (diag-help help)))))
