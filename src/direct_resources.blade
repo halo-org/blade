@@ -1,0 +1,951 @@
+(module DirectResources
+  (export check-limits check-types)
+  (import DirectContext DirectGenerics DirectProof Check Diag Kernel Lex Solver Vcgen)
+
+  (fn check-union (params (c (ref Driver)) (d u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1344) (steps 1125899906842624))
+
+    (body
+      (let tag-type (primitive (word c (+ d 2))))
+      (when (or (< tag-type 2) (> tag-type 4))
+        (body
+          (call die-layout c d
+            (+ d 2) "payload enum tag type must be u8, u16, or u32" 0 0 false
+            "use 'u8', 'u16', or 'u32' as the enum backing tag type")))
+      (var align u64 (type-width c tag-type))
+      (var size u64 0)
+      (var v u64 (+ d 3))
+      (while (< v (next c d))
+        (decreases (- (next c d) v))
+        (body
+          (let code (number c (+ v 1)))
+          (when (!= (kind c v) Tok.Head)
+            (body
+              (call die-layout c d v "invalid enum variant form" 0 0 false "")))
+          (when (> code (maximum (u32 tag-type)))
+            (body
+              (call die-layout c d
+                (+ v 1) "variant tag exceeds tag type maximum" code
+                (maximum (u32 tag-type)) true
+                "widen the enum tag type or choose a smaller tag value")))
+          (when (!= (next c v) (+ v 2))
+            (body
+              (let ty (resolve-type c (+ v 2)))
+              (let a (payload-align c ty))
+              (when (or (== a 0) (> a 8))
+                (body
+                  (call die-layout c d
+                    (+ v 2) "unsupported enum payload alignment" a 8 true
+                    "payload alignment must be between 1 and 8 bytes")))
+              (when (and (or c.invariants c.strict) (!= (inv-decl c ty) 0))
+                (body
+                  (call proof-error c v 43)))
+              (let w (type-width c ty))
+              (when (> a align) (body (set! align a)))
+              (when (> w size) (body (set! size w)))))
+          (var earlier u64 (+ d 3))
+          (while (< earlier v)
+            (decreases (- v earlier))
+            (body
+              (when (same c earlier v)
+                (body
+                  (call die-span2 c v earlier 42 "duplicate enum variant name"
+                    "variant redefined here" "first defined here"
+                    "give each enum variant a distinct name")))
+              (when (== (number c (+ earlier 1)) code)
+                (body
+                  (call die-span2 c
+                    (+ v 1)
+                    (+ earlier 1) 42 "duplicate enum variant tag value"
+                    "tag value already used" "first used here"
+                    "assign a unique integer tag to each variant")))
+              (set! earlier (next c earlier))))
+
+          (set! v (next c v))))
+
+      (when (> size (- 1048576 align))
+        (body
+          (call die-layout c d
+            (+ d 1) "enum total size exceeds 1 MiB limit" size 1048576 true "")))
+      (let total (* align (+ 1 (/ (+ size (- align 1)) align))))
+      (put c.pc d (| (<< total 8) align))
+      (return true)))
+
+  (fn reason
+    (params
+      (c (ref Driver))
+      (id u64)
+      (status u64)
+      (code u64)
+      (tag (slice u8))
+      (message (slice u8))
+      (help (slice u8))) unit
+    (uses linux (read c tag message help))
+    (bounds (stack 848) (steps 1610612736))
+
+    (body
+      (when (!= status code) (body (return unit)))
+      (call diag-write tag)
+      (call write-line (word c id))
+      (call describe c id status code true message)
+      (return (diag-help help))))
+
+  (fn reject (params (c (ref Driver)) (id u64) (status u64)) unit
+    (uses linux (read c))
+    (bounds (stack 936) (steps 2147483648))
+
+    (body
+      (when (or (< status 50) (> status 55)) (body (call write-line (word c id))))
+      (call reason c id status 50 "non-positive recursive type: "
+        "non-positive or infinite recursive type \nrecursive type is not strictly positive or has infinite inline size"
+        "guard recursive references behind an immutable '(slice ...)' instead of inline fields or '(mut-slice ...)'")
+      (call reason c id status 51 "unproved decreases: "
+        "could not prove termination '(decreases ...)' measure at \ntermination measure unproved here"
+        "supply a bounded unsigned '(decreases ...)' measure that strictly decreases on every step")
+      (call reason c id status 52 "heap budget: "
+        "function or allocation exceeds declared heap budget at \nexceeds '(heap ...)' budget or has dynamic allocation size"
+        "declare a sufficient constant '(heap BYTES)' bound in '(bounds ...)' and use static mmap sizes")
+      (call reason c id status 54 "recursive call cycle: "
+        "unbounded recursive call cycle involving \nrecursive call without valid termination proof"
+        "add a '(proof (decreases param))' clause for single-branch unsigned recursion or remove the cycle")
+      (call reason c id status 55 "decreases certificate rejected: "
+        "termination '(decreases ...)' certificate rejected at \nrank does not strictly decrease without underflow"
+        "ensure the recursive/loop step subtracts a positive constant within the guarded rank range")
+      (call exit-group status)
+      (return unit)))
+
+  (fn reject-steps
+    (params (c (ref Driver)) (d u64) (site u64) (problem (slice u8)) (help (slice u8)))
+    unit
+    (uses linux (read c problem help))
+    (bounds (stack 712) (steps 1610612736))
+
+    (body
+      (let id (+ d 1))
+      (call diag-write "steps budget: ")
+      (call write-line (word c id))
+      (call diag-header-item 53 "cannot bound step cost of function " (word c id) "")
+      (call diag-node c site problem)
+      (call diag-node-sec c id "function declared here")
+      (call diag-help help)
+      (call exit-group 53)
+      (return unit)))
+
+  (fn reject-limit
+    (params (c (ref Driver)) (d u64) (key u64) (status u64) (problem (slice u8))) unit
+    (uses linux (read c problem))
+    (bounds (stack 976) (steps 4294967296))
+
+    (body
+      (when (== status 52) (body (return (reject c key 52))))
+      (return
+        (reject-steps c d key problem
+          "bind '(let n (len ...))' or '(let n (u64 ...))', then check '(assert (<= n N))' with a literal N before '(for i 0 n ...)'"))))
+
+  (fn reject-budget
+    (params
+      (c (ref Driver))
+      (acc (ref Account))
+      (bytes u64)
+      (ticks u64)
+      (repeat u64)
+      (status u64)) unit
+    (uses linux (read c acc))
+    (bounds (stack 872) (steps 2147483648))
+
+    (body
+      (let fn-id acc.fn-id)
+      (let id (+ 1 fn-id))
+      (when (and (== status 53) (!= acc.unguarded 0))
+        (body
+          (return
+            (reject-steps c fn-id acc.unguarded
+              "no loop bound below the u64 maximum was proved"
+              "guard the bound before the loop with '(assert (<= n N))' or '(when (> n N) (body (return ...)))' for a literal N"))))
+      (var cost u64 ticks)
+      (var used u64 acc.ticks)
+      (if (== status 52)
+        (body
+          (call diag-write "heap budget: "))
+        (body
+          (call diag-write "steps budget: ")))
+      (call write-line (word c id))
+      (var loc u64 (slot c fn-id Tok.Bounds))
+      (when (== loc 0) (body (set! loc id)))
+      (if (== status 52)
+        (body
+          (call diag-header-item 52 "function "
+            (word c id) " exceeds declared heap budget")
+          (call diag-node c loc "declared heap budget exceeded")
+          (call diag-write "  = note: declared heap budget is ")
+          (call write-u64 acc.space)
+          (call diag-write " bytes")
+          (set! cost bytes)
+          (set! used acc.allocated))
+        (body
+          (call diag-header-item 53 "function "
+            (word c id) " exceeds declared steps budget")
+          (when (!= loc id) (body (set! loc (- (next c loc) 1))))
+          (call diag-node c loc "declared steps budget exceeded")
+          (when (!= acc.loop 0)
+            (body
+              (call diag-node-sec c acc.loop "while accounting for this loop")))
+          (call diag-write "  = note: declared steps budget is ")
+          (call write-u64 acc.work)
+          (call diag-write " steps")))
+      (if (or (== cost 0) (<= repeat (/ 0xffffffffffffffff cost)))
+        (body
+          (let delta (* cost repeat))
+          (if (<= delta (- 0xffffffffffffffff used))
+            (body
+              (let need (+ used delta))
+              (call diag-write ", requires at least ")
+              (call write-u64 need)
+              (if (== status 52)
+                (body
+                  (call diag-write
+                    " bytes\n  = help: increase '(heap ...)' to at least "))
+                (body
+                  (call diag-write
+                    " steps\n  = help: increase '(steps ...)' to at least ")))
+              (call write-u64 need)
+              (call diag-write "\n"))
+            (body
+              (call diag-write ", required total overflows u64\n")
+              (when (== status 53)
+                (body
+                  (call diag-help
+                    "reduce the total work; no u64 step budget can cover it"))))))
+        (body
+          (if (== status 52)
+            (body
+              (call diag-write ", required allocation product overflows u64\n"))
+            (body
+              (call diag-write ", required step product overflows u64\n")
+              (call diag-help
+                "reduce the iteration count or the work per iteration")))))
+      (call exit-group status)
+      (return unit)))
+
+  (fn positive (params (c (ref Driver)) (root u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1248) (steps 2251799813685248))
+
+    (body
+      (let queue c.calls)
+      (let seen c.pc)
+      (var required u64 0)
+      (put queue 0 (Fixup 0 root))
+      (put seen root (| (<< root 3) 1))
+      (var end u64 1)
+      (var cursor u64 0)
+      (while (< cursor end)
+        (invariant (<= end (* 3 c.globals)))
+        (decreases (- (len queue) cursor))
+        (body
+          (let d (field (at queue cursor) dest))
+          (let mode (field (at queue cursor) atpc))
+          (let k (kind c d))
+          (set! cursor (+ cursor 1))
+          (var child u64 (+ d 2))
+          (when (== k Tok.Enum) (body (set! child (+ d 3))))
+          (when (== k Tok.Struct) (body (set! child (members c d))))
+          (while (< child (next c d))
+            (decreases (- (next c d) child))
+            (body
+              (var t u64 child)
+              (when (== k Tok.Enum) (body (set! t (+ child 2))))
+              (when (== k Tok.Struct) (body (set! t (+ child 1))))
+              (when (< t (next c child))
+                (body
+                  (var edge u64 mode)
+                  (while (!= (kind c t) Tok.Name)
+                    (decreases (- (next c child) t))
+                    (body
+                      (let op (kind c t))
+                      (when (or (== op 41) (== op 48)) (body (set! edge 2)))
+                      (when (and (== op 53) (== edge 0)) (body (set! edge 1)))
+                      (set! t (+ t 1))))
+
+                  (when (== (primitive (word c t)) 0)
+                    (body
+                      (let target (resolve c t))
+                      (let tag (kind c target))
+                      (when
+                        (not
+                          (or
+                            (== tag Tok.Enum)
+                            (or (== tag Tok.Struct) (== tag Tok.Type))))
+                        (body
+                          (call reject c t 50)))
+                      (when
+                        (and
+                          (== target root)
+                          (or (== edge 2) (and (== edge 0) (!= tag Tok.Enum))))
+                        (body
+                          (call reject c t 50)))
+                      (when
+                        (and (== tag Tok.Struct) (!= (public-record c target) target))
+                        (body
+                          (when (== required 0) (body (set! required (owner c target))))
+                          (when (!= required (owner c target))
+                            (body
+                              (set! required 0xffffffff)))))
+                      (let bit (<< (u64 1) edge))
+                      (var stamp u64 (at seen target))
+                      (when (!= (>> stamp 3) root) (body (set! stamp (<< root 3))))
+                      (when (== (& stamp bit) 0)
+                        (body
+                          (put seen target (| stamp bit))
+                          (put queue end (Fixup edge target))
+                          (set! end (+ end 1))))))))
+              (set! child (next c child))))))
+
+      (when (!= (kind c root) Tok.Type)
+        (body
+          (set! (field (at c.nodes root) flat) required)))
+      (return unit)))
+
+  (fn prove-rank (params (c (ref Driver)) (site u64) (fuel u64) (step u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1448) (steps 281474976710656))
+
+    (body
+      (let code (window c.proof-code 0 17))
+      (let goals (window c.goals 0 5))
+      (when (not (rank-claims code goals fuel step)) (body (call reject c site 55)))
+      (for i 1 5
+        (invariant (<= i 5))
+        (body
+          (let cert c.cert)
+          (let scratch c.scratch)
+          (let n (solve code goals (u32 i) cert scratch))
+          (when (or (== n 0) (not (verify code goals (u32 i) cert n scratch)))
+            (body
+              (call reject c site 55)))))
+
+      (return unit)))
+
+  (struct Account
+    (fn-id u64)
+    (allocated u64)
+    (ticks u64)
+    (space u64)
+    (work u64)
+    (depth u64)
+    (loop u64)
+    (unguarded u64)
+    (waiting u64))
+
+  (fn charge-cost
+    (params (c (ref Driver)) (acc (ref Account)) (bytes u64) (ticks u64) (repeat u64))
+    unit
+    (uses linux (read c) (write acc))
+    (bounds (stack 936) (steps 4294967296))
+
+    (body
+      (when (not (fits-cost acc.allocated bytes repeat acc.space))
+        (body
+          (call reject-budget c acc bytes ticks repeat 52)))
+      (when (not (fits-cost acc.ticks ticks repeat acc.work))
+        (body
+          (call reject-budget c acc bytes ticks repeat 53)))
+      (set! acc.allocated (+ acc.allocated (* bytes repeat)))
+      (set! acc.ticks (+ acc.ticks (* ticks repeat)))
+      (return unit)))
+
+  (fn scalar-max (params (c (ref Driver)) (id u64)) u64
+    (uses linux (read c))
+    (bounds (stack 1000) (steps 8589934592))
+
+    (body
+      (let t (primitive (word c id)))
+      (when (or (< t 2) (> t 5)) (body (call reject c id 51)))
+      (return (maximum (u32 t)))))
+
+  (fn protect-rank
+    (params
+      (c (ref Driver))
+      (fn-id u64)
+      (key u64)
+      (update u64)
+      (scope u64)
+      (ascending bool)) u64
+    (uses linux (read c))
+    (bounds (stack 1192) (steps 281474976710656))
+
+    (body
+      (when (!= (kind c key) Tok.Name) (body (call reject c key 51)))
+      (var bound u64 0)
+      (var found bool (!= scope 0))
+      (when (not found)
+        (body
+          (var p u64 (+ fn-id 3))
+          (while (< p (after-second c fn-id))
+            (decreases (- (after-second c fn-id) p))
+            (body
+              (when (same c p key)
+                (body
+                  (when found (body (call reject c key 51)))
+                  (set! found true)
+                  (set! bound (scalar-max c (+ p 1)))))
+              (set! p (next c p))))
+
+          (set! scope (last-child c fn-id))))
+      (for i (+ scope 1) (next c scope)
+        (invariant (<= i (next c scope)))
+        (body
+          (let k (kind c i))
+          (when (and (< (+ i 1) (next c i)) (same c key (+ i 1)))
+            (body
+              (when (or (== k 48) (and (== k 51) (!= i update)))
+                (body
+                  (call reject c key 51)))
+              (when (or (== k 38) (== k Tok.For)) (body (call reject c key 51)))
+              (when (== k 60)
+                (body
+                  (when found (body (call reject c key 51)))
+                  (set! found true)
+                  (set! bound (scalar-max c (+ i 2)))
+                  (when (< (+ i 3) (next c i))
+                    (body
+                      (when (== (kind c (+ i 3)) Tok.Integer)
+                        (body
+                          (let init (number c (+ i 3)))
+                          (when (> init bound) (body (call reject c key 51)))
+                          (when (not ascending) (body (set! bound init)))))))))))))
+
+      (when (not found) (body (call reject c key 51)))
+      (return bound)))
+
+  (fn descent (params (c (ref Driver)) (expr u64) (key u64) (op u64)) u64
+    (uses linux (read c))
+    (bounds (stack 1136) (steps 4398046511104))
+
+    (body
+      (when (or (!= (kind c expr) op) (!= (next c expr) (+ expr 3)))
+        (body
+          (call reject c expr 51)))
+      (when (or (not (same c key (+ expr 1))) (!= (kind c (+ expr 2)) Tok.Integer))
+        (body
+          (call reject c key 51)))
+      (return (number c (+ expr 2)))))
+
+  (fn rising (params (c (ref Driver)) (rank u64) (key u64) (limit u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1152) (steps 4398046511104))
+
+    (body
+      (when (or (!= (kind c rank) 5) (!= (next c rank) (+ rank 3)))
+        (body
+          (call reject c key 51)))
+      (let upper (+ rank 1))
+      (when
+        (or
+          (!= (kind c upper) (kind c limit))
+          (or (!= (kind c (+ rank 2)) Tok.Name) (not (same c key (+ rank 2)))))
+        (body
+          (call reject c key 51)))
+      (if (== (kind c limit) Tok.Integer)
+        (body
+          (when (!= (number c upper) (number c limit)) (body (call reject c key 51))))
+        (body
+          (when (not (same c upper limit)) (body (call reject c key 51)))))
+      (return unit)))
+
+  (fn limit-decl (params (c (ref Driver)) (d u64) (key u64) (status u64)) u64
+    (uses linux (read c))
+    (bounds (stack 1128) (steps 281474976710656))
+
+    (body
+      (var decl u64 0)
+      (var p u64 (+ d 3))
+      (while (< p (after-second c d))
+        (decreases (- (after-second c d) p))
+        (body
+          (when (same c p key)
+            (body
+              (when (or (!= decl 0) (not (equal (word c (+ p 1)) "u64")))
+                (body
+                  (call reject-limit c d key status
+                    "loop bound must be a unique u64 parameter")))
+              (set! decl p)))
+          (set! p (next c p))))
+
+      (for i (last-child c d) (next c d)
+        (invariant (<= i (next c d)))
+        (body
+          (let k (kind c i))
+          (let a (+ i 1))
+          (when (and (< a (next c i)) (same c a key))
+            (body
+              (when (or (or (== k 48) (== k 51)) (or (== k Tok.For) (== k 60)))
+                (body
+                  (call reject-limit c d key status
+                    "loop bound is mutable, aliased or shadowed")))
+              (when (== k 38)
+                (body
+                  (let init (+ i 2))
+                  (let cast
+                    (and (== (kind c init) Tok.Head) (equal (word c init) "u64")))
+                  (when (or (!= decl 0) (not (or (== (kind c init) 37) cast)))
+                    (body
+                      (call reject-limit c d key status
+                        "loop bound requires a unique let binding initialized with len or u64")))
+                  (set! decl i)))))))
+
+      (when (== decl 0)
+        (body
+          (call reject-limit c d key status
+            "loop bound has no eligible local binding")))
+      (return decl)))
+
+  (fn ceiling (params (c (ref Driver)) (d u64) (key u64) (status u64)) u64
+    (uses linux (read c))
+    (bounds (stack 1288) (steps 562949953421312))
+
+    (body
+      (when (== (kind c key) Tok.Integer) (body (return (number c key))))
+      (when (!= (kind c key) Tok.Name)
+        (body
+          (call reject-limit c d key status
+            "loop upper bound must be an integer literal or a name")))
+      (let decl (limit-decl c d key status))
+      (let start (last-child c d))
+      (var visible bool (< decl start))
+      (var limit u64 0xffffffffffffffff)
+      (for i start key
+        (invariant (<= i key))
+        (body
+          (when (and (== (kind c i) Tok.Body) (< key (next c i)))
+            (body
+              (var j u64 (+ i 1))
+              (while (<= (next c j) key)
+                (decreases (- key j))
+                (body
+                  (when (== j decl) (body (set! visible true)))
+                  (let test (+ j 1))
+                  (let guard (kind c j))
+                  (when (and visible (or (== guard 17) (== guard Tok.When)))
+                    (body
+                      (let op (kind c test))
+                      (let end (next c test))
+                      (when
+                        (and
+                          (and (== end (+ test 3)) (== (kind c (+ test 1)) Tok.Name))
+                          (and
+                            (same c (+ test 1) key)
+                            (== (kind c (+ test 2)) Tok.Integer)))
+                        (body
+                          (let assertion (and (== guard 17) (== op 9)))
+                          (let exits
+                            (and
+                              (and (== guard Tok.When) (== op 11))
+                              (and
+                                (< (+ end 1) (next c j))
+                                (== (kind c (+ end 1)) 50))))
+                          (when (or assertion exits)
+                            (body
+                              (let n (number c (+ test 2)))
+                              (when (< n limit) (body (set! limit n)))))))))
+                  (set! j (next c j))))))))
+
+      (when (not visible)
+        (body
+          (call reject-limit c d key status "loop bound is not visible here")))
+      (return limit)))
+
+  (fn iterations (params (c (ref Driver)) (acc (ref Account)) (id u64)) u64
+    (uses linux (write c acc))
+    (bounds (stack 1632) (steps 1125899906842624))
+
+    (body
+      (let fn-id acc.fn-id)
+      (let loop-body (last-child c id))
+      (let a (+ id 1))
+      (let counted (== (kind c id) Tok.For))
+      (var clause u64 (next c a))
+      (when counted (body (set! clause (next c (next c clause)))))
+      (when (== (kind c clause) 35) (body (set! clause (next c clause))))
+      (let rank (+ clause 1))
+      (when counted
+        (body
+          (let first (+ a 1))
+          (var low u64 0)
+          (when (!= (kind c first) Tok.Name)
+            (body
+              (when (!= (kind c first) Tok.Integer)
+                (body
+                  (call reject-steps c fn-id first
+                    "loop start must be an integer literal or a name"
+                    "bind the start expression before the loop and use its name in '(for i start ...)'")))
+              (set! low (number c first))))
+          (let stop (next c first))
+          (let high (ceiling c fn-id stop 53))
+          (call protect-rank c fn-id a 0 loop-body false)
+          (when (!= clause loop-body) (body (call rising c rank a stop)))
+          (when (> low high) (body (return 0)))
+          (let trips (- high low))
+          (when
+            (and
+              (and (== high 0xffffffffffffffff) (== (kind c stop) Tok.Name))
+              (not (fits-cost 0 trips (- loop-body id) high)))
+            (body
+              (set! acc.unguarded stop)))
+          (call prove-rank c id trips 1)
+          (return trips)))
+      (when (or (!= (kind c clause) 25) (!= (next c a) (+ a 3)))
+        (body
+          (call reject c id 51)))
+      (let op (kind c a))
+      (let key (+ a 1))
+      (let rhs (+ a 2))
+      (when (!= (kind c rhs) Tok.Integer) (body (call reject c key 51)))
+      (when (== (+ loop-body 1) (next c loop-body)) (body (call reject c id 51)))
+      (let last (last-child c loop-body))
+      (when (or (!= (kind c last) 51) (not (same c key (+ last 1))))
+        (body
+          (call reject c id 51)))
+      (let bound (protect-rank c fn-id key last 0 (== op 7)))
+      (let limit (number c rhs))
+      (when (== op 7)
+        (body
+          (call rising c rank key rhs)
+          (when (> limit bound) (body (call reject c key 51)))
+          (call prove-rank c rank limit (descent c (+ last 2) key 4))
+          (return limit)))
+      (when (or (and (!= op 11) (!= op 0)) (!= limit 0)) (body (call reject c id 51)))
+      (when (or (!= (kind c rank) Tok.Name) (not (same c key rank)))
+        (body
+          (call reject c rank 51)))
+      (call prove-rank c rank bound (descent c (+ last 2) key 5))
+      (return bound)))
+
+  (fn guarded (params (c (ref Driver)) (fn-id u64) (site u64) (key u64)) bool
+    (uses (read c))
+    (bounds (stack 1184) (steps 4398046511104))
+
+    (body
+      (let start (+ (last-child c fn-id) 1))
+      (let k (kind c start))
+      (when (and (!= k Tok.If) (!= k Tok.When)) (body (return false)))
+      (let test (+ start 1))
+      (let yes (next c test))
+      (when (or (!= yes (+ test 3)) (not (same c key (+ test 1))))
+        (body
+          (return false)))
+      (let rhs (+ test 2))
+      (when (or (!= (kind c rhs) Tok.Integer) (!= (number c rhs) 0))
+        (body
+          (return false)))
+      (let op (kind c test))
+      (when (or (== op 11) (== op 0))
+        (body
+          (return (and (> site yes) (< site (next c yes))))))
+      (when (!= op 10) (body (return false)))
+      (when (== k Tok.If)
+        (body
+          (return (and (> site (next c yes)) (< site (next c start))))))
+      (when (>= (+ yes 1) (next c yes)) (body (return false)))
+      (return (and (>= site (next c start)) (== (kind c (+ yes 1)) 50)))))
+
+  (fn recursive-cost (params (c (ref Driver)) (acc (ref Account)) (id u64) (repeat u64))
+    unit
+    (uses linux (write c acc))
+    (bounds (stack 1536) (steps 1125899906842624))
+
+    (body
+      (let d acc.fn-id)
+      (let proof (slot c d Tok.Proof))
+      (when (or (== proof 0) (or (!= repeat 1) (!= acc.depth 1)))
+        (body
+          (call reject c id 54)))
+      (let clause (+ proof 1))
+      (let key (+ clause 1))
+      (when (or (!= (kind c clause) 25) (!= (next c clause) (+ key 1)))
+        (body
+          (call reject c id 51)))
+      (when (or (>= (+ d 3) (after-second c d)) (not (same c key (+ d 3))))
+        (body
+          (call reject c id 51)))
+      (when (not (guarded c d id key)) (body (call reject c id 51)))
+      (let fuel (protect-rank c d key 0 0 false))
+      (when (== fuel 0xffffffffffffffff)
+        (body
+          (call reject-steps c d key "recursive depth plus the base case overflows u64"
+            "use a narrower unsigned parameter for the decreasing argument")))
+      (when (>= (+ id 1) (next c d)) (body (call reject c id 51)))
+      (call prove-rank c key fuel (descent c (+ id 1) key 5))
+      (set! acc.depth (+ fuel 1))
+      (return unit)))
+
+  (fn account-syscall
+    (params (c (ref Driver)) (acc (ref Account)) (id u64) (end u64) (repeat u64)) unit
+    (uses linux (read c) (write acc))
+    (bounds (stack 1400) (steps 1125899906842624))
+
+    (body
+      (let a (+ id 1))
+      (when (or (>= a end) (!= (kind c a) Tok.Integer)) (body (call reject c id 52)))
+      (let nr (number c a))
+      (let n (- (at (word c id) 7) 48))
+      (when (and (== n 1) (or (== nr 3) (or (== nr 231) (== nr 291))))
+        (body
+          (return unit)))
+      (when (and (== n 2) (or (== nr 11) (or (== nr 48) (== nr 293))))
+        (body
+          (return unit)))
+      (when (and (== n 3) (or (<= nr 1) (== nr 72))) (body (return unit)))
+      (when (and (== n 4) (or (or (== nr 53) (== nr 232)) (or (== nr 233) (== nr 257))))
+        (body
+          (return unit)))
+      (when (and (== n 6) (or (== nr 44) (or (== nr 45) (== nr 426))))
+        (body
+          (return unit)))
+      (when (or (or (!= n 6) (!= nr 9)) (>= (+ a 1) end)) (body (call reject c id 52)))
+      (let size (next c (+ a 1)))
+      (when (>= size end) (body (call reject c id 52)))
+      (call charge-cost c acc (ceiling c acc.fn-id size 52) 0 repeat)
+      (return unit)))
+
+  (fn account-call (params (c (ref Driver)) (acc (ref Account)) (node u64) (repeat u64))
+    unit
+    (uses linux (write c acc))
+    (bounds (stack 1704) (steps 2251799813685248))
+
+    (body
+      (var id u64 node)
+      (when (== (kind c node) 23) (body (set! id (+ node 1))))
+      (let s (word c id))
+      (when (!= (primitive s) 0) (body (return unit)))
+      (let target (find-decl c id))
+      (when (and (== target 0) (equal s "mmap"))
+        (body
+          (when (>= (+ id 1) (next c node)) (body (call reject c id 52)))
+          (let n (last-child c node))
+          (call charge-cost c acc (ceiling c acc.fn-id n 52) 0 repeat)
+          (return unit)))
+      (when (== target 0)
+        (body
+          (when (and (== (len s) 8) (equal (window s 0 7) "syscall"))
+            (body
+              (call account-syscall c acc id (next c node) repeat)))
+          (return unit)))
+      (when (!= (kind c target) Tok.Fn) (body (return unit)))
+      (when (and (!= c.tags 0) (!= (at c.flow target) 0))
+        (body
+          (call charge-cost c acc 0 3 repeat)
+          (for tag 0 c.tags
+            (body
+              (when (!= (& (at c.flow target) (u32 (<< (u64 1) tag))) 0)
+                (body
+                  (call charge-cost c acc 0 3 repeat)))))))
+      (when (== target acc.fn-id)
+        (body
+          (when (>= (+ id 1) (next c node)) (body (call reject c id 51)))
+          (call recursive-cost c acc id repeat)
+          (return unit)))
+      (when (== (at c.pc target) 0)
+        (body
+          (set! acc.waiting (+ acc.waiting 1))
+          (put (view-as u32 c.calls) (+ acc.fn-id acc.waiting) (u32 target))
+          (return unit)))
+      (when (!= (& (field (at c.nodes target) flat) 0x40000000) 0)
+        (body
+          (let cost (ref (at c.values target)))
+          (call charge-cost c acc cost.lo cost.hi repeat)
+          (return unit)))
+      (let budget (slot c target Tok.Bounds))
+      (call charge-cost c acc
+        (budget-heap c budget)
+        (number c (- (next c budget) 1)) repeat)
+      (return unit)))
+
+  (fn account-fn (params (c (ref Driver)) (d u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1952) (steps 72057594037927936))
+
+    (body
+      (let budget (slot c d Tok.Bounds))
+      (var acc Account)
+      (set! acc.fn-id d)
+      (set! acc.depth 1)
+      (set! acc.space (budget-heap c budget))
+      (set! acc.work (number c (- (next c budget) 1)))
+      (let inferred (!= (& (field (at c.nodes d) flat) 0x40000000) 0))
+      (when inferred
+        (body
+          (set! acc.space 0xffffffffffffffff)
+          (set! acc.work 0xffffffffffffffff)))
+      (let links c.pc)
+      (var repeat u64 1)
+      (var i u64 (last-child c d))
+      (while (< i (next c d))
+        (invariant (< (+ d acc.waiting) i))
+        (decreases (- (next c d) i))
+        (body
+          (while (and (!= acc.loop 0) (>= i (next c acc.loop)))
+            (decreases acc.loop)
+            (body
+              (set! repeat (at links (+ acc.loop 1)))
+              (set! acc.loop (at links acc.loop))))
+
+          (let k (kind c i))
+          (call charge-cost c (ref acc) 0 1 repeat)
+          (when
+            (or
+              (== k Tok.Escape)
+              (and (== k 50) (and (!= c.tags 0) (!= (at c.flow d) 0))))
+            (body
+              (call charge-cost c (ref acc) 0 1 repeat)))
+          (if (or (== k Tok.While) (== k Tok.For))
+            (body
+              (let n (iterations c (ref acc) i))
+              (let loop-body (last-child c i))
+              (let header (- loop-body i))
+              (put links i acc.loop)
+              (put links (+ i 1) repeat)
+              (set! acc.loop i)
+              (call charge-cost c (ref acc) 0 header repeat)
+              (when (not (fits-cost 0 repeat n acc.work))
+                (body
+                  (if (fits-cost 0 repeat n 0xffffffffffffffff)
+                    (body
+                      (call reject-budget c (ref acc) 0 header (* repeat n) 53))
+                    (body
+                      (call reject-budget c (ref acc) 0 n repeat 53)))))
+              (set! repeat (* repeat n))
+              (call charge-cost c (ref acc) 0 header repeat)
+              (set! acc.unguarded 0)
+              (set! i loop-body))
+            (body
+              (when (or (== k Tok.Head) (== k 23))
+                (body
+                  (call account-call c (ref acc) i repeat)))
+              (set! i (+ i 1))))))
+
+      (set! acc.loop 0)
+      (call charge-cost c (ref acc) acc.allocated acc.ticks (- acc.depth 1))
+      (when inferred (body (put c.values d (ProofSpan acc.allocated acc.ticks 0 0))))
+      (put (view-as u32 c.calls) d (u32 acc.waiting))
+      (return (== acc.waiting 0))))
+
+  (fn cost-changed (params (c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 104) (steps 16777216))
+
+    (body
+      (let waits (view-as u32 c.calls))
+      (for i 0 (at waits d)
+        (body
+          (let target (at waits (+ d (+ i 1))))
+          (when (!= (at c.pc target) 0) (body (return true)))))
+
+      (return false)))
+
+  (fn check-limits (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 2040) (steps 288230376151711744))
+    (spec
+      (ensures (accounted-functions c.decl c.globals c.pc c.values)))
+
+    (body
+      (for pass 0 (+ 1 c.globals)
+        (invariant (<= pass c.globals))
+        (body
+          (var progress bool false)
+          (var pending u64 0)
+          (for j 0 c.globals
+            (invariant (<= j c.globals))
+            (body
+              (let d (u64 (at c.decl j)))
+              (when (and (== (kind c d) Tok.Fn) (== (at c.pc d) 0))
+                (body
+                  (if (and (or (== pass 0) (cost-changed c d)) (account-fn c d))
+                    (body
+                      (put c.pc d 1)
+                      (set! progress true))
+                    (body
+                      (set! pending d)))))))
+
+          (when (== pending 0) (body (return unit)))
+          (when (not progress) (body (call reject c (+ pending 1) 54)))))
+
+      (call reject c c.entry 54)
+      (return unit)))
+
+  (fn check-types (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 1584) (steps 288230376151711744))
+    (spec
+      (ensures (finite-positive-layouts c.nodes c.decl c.globals c.pc)))
+
+    (body
+      (when (== c.globals 0) (body (return unit)))
+      (for j 0 c.globals
+        (invariant (<= j c.globals))
+        (body
+          (let d (u64 (at c.decl j)))
+          (let k (kind c d))
+          (when (or (== k Tok.Struct) (or (== k Tok.Enum) (== k Tok.Type)))
+            (body
+              (call positive c d)))))
+
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when (== (kind c d) Tok.Enum) (body (put c.pc d 0)))))
+
+      (var pending u64 0)
+      (for pass 0 c.globals
+        (body
+          (var changed bool false)
+          (set! pending 0)
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (pending-layout c d)
+                (body
+                  (if (infer-layout c d)
+                    (body
+                      (set! changed true))
+                    (body
+                      (set! pending d)))))
+              (when
+                (and
+                  (== (kind c d) Tok.Enum)
+                  (and (== (at c.pc d) 0) (has-payload c d)))
+                (body
+                  (if (enum-ready c d)
+                    (body
+                      (when (not (check-union c d)) (body (call die c d 42)))
+                      (set! changed true))
+                    (body
+                      (set! pending d)))))))
+
+          (when (== pending 0) (body (return unit)))
+          (when (not changed) (body (call reject c (+ pending 1) 50)))))
+
+      (call reject c (+ pending 1) 50)
+      (return unit)))
+
+  (fn enum-ready (params (c (ref Driver)) (d u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1272) (steps 1125899906842624))
+
+    (body
+      (var v u64 (+ d 3))
+      (while (< v (next c d))
+        (decreases (- (next c d) v))
+        (body
+          (when (> (next c v) (+ v 2))
+            (body
+              (let ty (resolve-type c (+ v 2)))
+              (let t (elem ty))
+              (when (and (>= t 256) (and (!= (shape ty) 1) (not (descriptor ty))))
+                (body
+                  (when (pending-layout c (- t 256)) (body (return false)))))))
+          (set! v (next c v))))
+
+      (return true))))
