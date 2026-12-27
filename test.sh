@@ -311,7 +311,7 @@ trap 'exit 1' HUP INT TERM
 tmp=$(mktemp -d build/suite.XXXXXXXX)
 if [ "${1:-}" = --full ]; then
     set +f
-    build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade src/std/fd_io.blade \
+    build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
         test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
     set -f
 fi

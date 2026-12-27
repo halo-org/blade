@@ -134,12 +134,13 @@ if [ "$count" = 0 ]; then
     fi
     # Keep each closed group within the compiler's file limit.
     check_group "$root"/src/*.blade
+    walk "$root/src/std"
     set --
-    for path in "$root"/src/std/*.blade "$root"/src/std/*/*.blade; do
+    while IFS= read -r path; do
         case $path in "$root"/src/std/entry/*) continue ;; esac
-        if [ -f "$path" ]; then set -- "$@" "$path"; fi
-    done
-    if [ "$#" -gt 0 ]; then check_group "$@"; fi
+        set -- "$@" "$path"
+    done <"$tmp/files"
+    check_group "$@"
 else
     set --
     while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/files"

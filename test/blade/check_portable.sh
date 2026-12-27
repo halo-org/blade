@@ -15,7 +15,7 @@ if command -v node >/dev/null 2>&1; then use_node=1; fi
 compile() {
     kernel=$src/$1.blade proved=$2
     host=$src/host.blade
-    set -- "$kernel" "$host" src/std/host.blade src/std/entry/host_linux.blade
+    set -- "$kernel" "$host" src/std/system/host.blade src/std/entry/host_linux.blade
     rm -f "$d/dev" "$d/release" "$d/raw" "$d/arm"
     "$blade" core "$@"
     "$blade" audit --strict "$@" >"$d/audit"

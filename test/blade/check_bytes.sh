@@ -1,6 +1,6 @@
 #!/bin/sh
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
-lib=src/std/bytes.blade
+lib=src/std/encoding/bytes.blade
 test=test/blade/std_bytes.blade
 ./check.sh --built "$bin" "$lib" "$test" >/dev/null
 

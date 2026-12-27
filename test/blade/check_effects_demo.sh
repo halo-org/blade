@@ -6,9 +6,9 @@ base=test/integration/effects_demo
 color=$base/color.blade
 app=$base/app.blade
 trial=$base/replay.blade
-host=src/std/host.blade
+host=src/std/system/host.blade
 linux=src/std/entry/host_linux.blade
-data=src/std/host_data.blade memory=src/std/host_mem.blade entry=src/std/entry/host_mem.blade
+data=src/std/system/host_data.blade memory=src/std/system/host_mem.blade entry=src/std/entry/host_mem.blade
 
 # The CLI audit enumerates files one at a time. Resolve the complete
 # replay closure but project just the module requested by the driver.

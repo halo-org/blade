@@ -39,13 +39,13 @@ app() {
     name=${1##*/}; name=${name%.blade}
     case $name in
         wc) ;;
-        sha256sum) set -- "$1" src/std/sha256.blade ;;
-        b2sum) set -- "$1" src/std/blake2s.blade ;;
-        fizzbuzz|nl) set -- "$1" src/std/io.blade src/std/entry/stream.blade ;;
+        sha256sum) set -- "$1" src/std/crypto/sha256.blade ;;
+        b2sum) set -- "$1" src/std/crypto/blake2s.blade ;;
+        fizzbuzz|nl) set -- "$1" src/std/encoding/io.blade src/std/entry/stream.blade ;;
         hexdump) set -- "$1" src/std/entry/stream.blade ;;
         *) fail "unknown application: $1" ;;
     esac
-    set -- "$@" src/std/host.blade src/std/entry/host_linux.blade
+    set -- "$@" src/std/system/host.blade src/std/entry/host_linux.blade
     if [ "$mode" != audit ]; then
         rm -f "$d/$name"
         "$cc" "$mode" --nonfunc "$@" -o "$d/$name"
@@ -232,11 +232,11 @@ mutation() {
 }
 
 fresh_build "$d/invert" "$blade" build --nonfunc test/mutation/invert.blade \
-    src/lex.blade src/parse.blade src/std/bytes.blade
+    src/lex.blade src/parse.blade src/std/encoding/bytes.blade
 "$blade" verify "$d/invert"
 printf 'x\nxy' >"$d/input"
-mutation count examples/wc.blade '1 2 4' '3 2 4' src/std/host.blade src/std/entry/host_linux.blade
-mutation count-byte src/std/bytes.blade 1 3 test/mutation/lines.blade
+mutation count examples/wc.blade '1 2 4' '3 2 4' src/std/system/host.blade src/std/entry/host_linux.blade
+mutation count-byte src/std/encoding/bytes.blade 1 3 test/mutation/lines.blade
 
 # The client exercises every transition through saturation. Reject both an
 # invalid transition inside the owner and a direct field read outside it.

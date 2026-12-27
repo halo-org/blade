@@ -4,7 +4,7 @@ f=test/blade/frontend_fuzz.blade
 "$blade" fmt "$f" >"$d/fmt"
 cmp "$f" "$d/fmt"
 "$blade" build src/lex.blade src/parse.blade src/fmt.blade src/check.blade \
-    src/diag.blade src/manifest.blade src/normalize.blade src/std/bytes.blade \
+    src/diag.blade src/manifest.blade src/normalize.blade src/std/encoding/bytes.blade \
     "$f" -o "$d/fuzz"
 
 # Manifest consumes the selector from argv. In-process trials need no files.

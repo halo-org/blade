@@ -25,8 +25,8 @@ reject() {
     no_output "$d/bad.btv"
 }
 
-set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade \
-    src/std/ring.blade src/std/sort.blade test/blade/support.blade test/blade/std.blade
+set -- src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/slab.blade \
+    src/std/collections/ring.blade src/std/collections/sort.blade test/blade/support.blade test/blade/std.blade
 printf Blade > "$d/expected"
 fresh_build "$d/std" "$boot/blade_rel" build "$@"
 checked=$("$d/std" "$d/build.roundtrip")

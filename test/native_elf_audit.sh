@@ -358,11 +358,11 @@ mutate 219 '\120'
 for tier in --mode=dev build; do
     compile "$tmp/async" "$tier" --nonfunc test/blade/nonfunc_syscalls.blade
     audit_pair 0 "$tmp/async"
-    compile "$tmp/lib" "$tier" src/std/linux.blade src/std/ct.blade src/std/sha256.blade \
-        src/std/slab.blade src/std/ring.blade src/std/sort.blade test/blade/std_test.blade
+    compile "$tmp/lib" "$tier" src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade \
+        src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade test/blade/std_test.blade
     audit_pair 0 "$tmp/lib"
-    compile "$tmp/hmac" "$tier" --nonfunc src/std/ct.blade src/std/sha256.blade \
-        src/std/hmac.blade test/blade/std_hmac.blade
+    compile "$tmp/hmac" "$tier" --nonfunc src/std/core/ct.blade src/std/crypto/sha256.blade \
+        src/std/crypto/hmac.blade test/blade/std_hmac.blade
     audit_pair 0 "$tmp/hmac"
     expect 0 "$tmp/hmac"
 done

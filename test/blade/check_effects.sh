@@ -245,9 +245,9 @@ cat >"$d/gaps" <<'BLADE'
     (spec (ensures (== result 8))) (body (return 9))))
 BLADE
 for compiler in "$bin/blade1" "$cc"; do
-    "$compiler" audit "$d/open" src/std/host.blade >"$d/interface"
+    "$compiler" audit "$d/open" src/std/system/host.blade >"$d/interface"
     check grep -Fxq 'open App.app' "$d/interface"
-    "$compiler" audit --status "$d/open" src/std/host.blade >"$d/status"
+    "$compiler" audit --status "$d/open" src/std/system/host.blade >"$d/status"
     check grep -Fxq 'open App.app (not verified)' "$d/status"
     check grep -Fxq '  ensures [unproved] (== result 5)' "$d/status"
     check grep -Fq ' unproved_clauses=1 unproved_export_clauses=1 ' "$d/status"
@@ -255,7 +255,7 @@ for compiler in "$bin/blade1" "$cc"; do
     "$compiler" audit --strict --std "$d/open" >"$d/strict" || rc=$?
     check test "$rc" = 6
     check cmp "$d/status" "$d/strict"
-    "$compiler" audit --status "$d/gaps" src/std/host.blade >"$d/gaps-status"
+    "$compiler" audit --status "$d/gaps" src/std/system/host.blade >"$d/gaps-status"
     check grep -Fxq 'open Gap.first (not verified)' "$d/gaps-status"
     check grep -Fxq 'open Gap.second (not verified)' "$d/gaps-status"
     check grep -Fxq '  requires [unproved] (< v 100)' "$d/gaps-status"

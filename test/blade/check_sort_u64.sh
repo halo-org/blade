@@ -1,7 +1,7 @@
 #!/bin/sh
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 cc=$bin/blade_rel
-lib=src/std/sort.blade
+lib=src/std/collections/sort.blade
 suite=test/blade/std_sort_u64.blade
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
 
@@ -39,7 +39,7 @@ expect 89 "$d/replay" oversize search
 expect 89 "$d/replay" unsorted high word
 expect 89 "$d/replay" unsorted last high word
 
-set -- src/std/testing/*.blade src/std/io.blade test/property/sort.blade
+set -- src/std/testing/*.blade src/std/encoding/io.blade test/property/sort.blade
 ./check.sh --built "$bin" "$lib" "$@" >/dev/null
 fresh_build "$d/property" "$cc" build --invariants --nonfunc "$lib" "$@"
 "$d/property"

@@ -6,7 +6,7 @@ case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
 bin=${1:-build/bootstrap}
 fixtures=test/blade/nonfunc
 syscalls=test/blade/nonfunc_syscalls.blade
-uring=src/std/io_uring.blade
+uring=src/std/system/io_uring.blade
 check_workspace "${TMPDIR:-/tmp}/blade-nonfunc.XXXXXXXX"
 tmp=$d
 
@@ -209,36 +209,36 @@ BLADE
     checks=$((checks+1))
     # Direct checks every declaration, not just functions reachable from main.
     modules=0
-    for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade src/std/*/*.blade; do
+    for module in src/arena.blade src/lex.blade src/parse.blade src/std/*/*.blade; do
         case $module in src/std/entry/*) continue ;; esac
         if [ "$module" = "$uring" ]; then continue; fi
         entry=entry
         set -- "$module"
         case $module in
             src/parse.blade) set -- "$@" src/lex.blade ;;
-            src/std/reactor.blade) set -- "$@" src/std/frames.blade ;;
-            src/std/sort.blade) entry=sort ;;
+            src/std/system/reactor.blade) set -- "$@" src/std/encoding/frames.blade ;;
+            src/std/collections/sort.blade) entry=sort ;;
             src/std/testing/property.blade)
                 set -- "$@" src/std/testing/generators.blade test/property/property.blade
                 entry=../std_property ;;
-            src/std/fd_io.blade|src/std/testing/property_cli.blade) set -- "$@" src/std/io.blade ;;
-            src/std/host_linux.blade|src/std/host_mem.blade) set -- "$@" src/std/host.blade src/std/host_data.blade ;;
-            src/std/config.blade) set -- "$@" src/std/io.blade src/std/utf8.blade ;;
-            src/std/hmac.blade) set -- "$@" src/std/ct.blade src/std/sha256.blade ;;
-            src/std/hkdf.blade|src/std/aead_stream.blade)
-                set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade
-                if [ "$module" = src/std/aead_stream.blade ]; then
-                    set -- "$@" src/std/hkdf.blade src/std/chacha20.blade
+            src/std/system/fd_io.blade|src/std/testing/property_cli.blade) set -- "$@" src/std/encoding/io.blade ;;
+            src/std/system/host_linux.blade|src/std/system/host_mem.blade) set -- "$@" src/std/system/host.blade src/std/system/host_data.blade ;;
+            src/std/encoding/config.blade) set -- "$@" src/std/encoding/io.blade src/std/encoding/utf8.blade ;;
+            src/std/crypto/hmac.blade) set -- "$@" src/std/core/ct.blade src/std/crypto/sha256.blade ;;
+            src/std/crypto/hkdf.blade|src/std/crypto/aead_stream.blade)
+                set -- "$@" src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade
+                if [ "$module" = src/std/crypto/aead_stream.blade ]; then
+                    set -- "$@" src/std/crypto/hkdf.blade src/std/crypto/chacha20.blade
                 fi ;;
-            src/std/ed25519.blade) set -- "$@" src/std/ct.blade src/std/sha512.blade ;;
-            src/std/kdf.blade)
-                set -- "$@" src/std/ct.blade src/std/sha256.blade src/std/hmac.blade src/std/sha512.blade ;;
-            src/std/token.blade)
-                set -- "$@" src/std/ct.blade src/std/sha512.blade src/std/ed25519.blade src/std/encoding.blade ;;
-            src/std/cbor.blade|src/std/json.blade|src/std/websocket.blade)
-                set -- "$@" src/std/utf8.blade ;;
-            src/std/noise.blade)
-                set -- "$@" src/std/ct.blade src/std/x25519.blade src/std/sha256.blade src/std/hmac.blade src/std/hkdf.blade src/std/chacha20.blade ;;
+            src/std/crypto/ed25519.blade) set -- "$@" src/std/core/ct.blade src/std/crypto/sha512.blade ;;
+            src/std/crypto/kdf.blade)
+                set -- "$@" src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade src/std/crypto/sha512.blade ;;
+            src/std/encoding/token.blade)
+                set -- "$@" src/std/core/ct.blade src/std/crypto/sha512.blade src/std/crypto/ed25519.blade src/std/encoding/encoding.blade ;;
+            src/std/encoding/cbor.blade|src/std/encoding/json.blade|src/std/net/websocket.blade)
+                set -- "$@" src/std/encoding/utf8.blade ;;
+            src/std/crypto/noise.blade)
+                set -- "$@" src/std/core/ct.blade src/std/crypto/x25519.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade src/std/crypto/hkdf.blade src/std/crypto/chacha20.blade ;;
         esac
         fresh_build "$tmp/strict" "$compiler" --nonfunc "--mode=$mode" "$@" "$fixtures/$entry.blade"
         emit control "$@" "$fixtures/$entry.blade"
@@ -251,7 +251,7 @@ BLADE
         fi
     done
     set -- src/arena.blade src/lex.blade src/parse.blade
-    for module in src/std/*.blade src/std/*/*.blade; do
+    for module in src/std/*/*.blade; do
         case $module in src/std/entry/*) continue ;; esac
         if [ "$module" != "$uring" ]; then
             set -- "$@" "$module"
@@ -430,7 +430,7 @@ checks=$((checks+1))
 # Exercise the audited profile independently of raw Release. This checks
 # command selection as well as the strict front end and sort declarations.
 fresh_build "$tmp/audited" "$bin/blade_rel" --nonfunc build src/arena.blade src/lex.blade src/parse.blade \
-    src/std/sort.blade "$fixtures/frontend.blade"
+    src/std/collections/sort.blade "$fixtures/frontend.blade"
 "$bin/blade_rel" verify "$tmp/audited"
 "$tmp/audited"
 checks=$((checks+2))

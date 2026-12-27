@@ -7,11 +7,11 @@ case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 app=examples/status_app
 with_row() {
     binding=$1; shift
-    set -- "$@" src/std/host.blade src/std/utf8.blade src/std/json.blade src/std/http1.blade \
-        src/std/html.blade "$app/page.blade" "$app/status.blade" "$app/driver.blade"
+    set -- "$@" src/std/system/host.blade src/std/encoding/utf8.blade src/std/encoding/json.blade src/std/net/http1.blade \
+        src/std/encoding/html.blade "$app/page.blade" "$app/status.blade" "$app/driver.blade"
     case $binding in
         linux) "$@" "$app/app.blade" src/std/entry/host_linux.blade ;;
-        replay) "$@" src/std/host_data.blade src/std/host_mem.blade "$app/replay.blade" ;;
+        replay) "$@" src/std/system/host_data.blade src/std/system/host_mem.blade "$app/replay.blade" ;;
         *) exit 1 ;;
     esac
 }

@@ -171,8 +171,8 @@ suite. Pass its name (the first column) and a new scratch directory. The
 use the same runner:
 
 ```sh
-build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade \
-  src/std/fd_io.blade test/blade/support.blade test/runner/*.blade -o build/runner
+build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade \
+  src/std/system/fd_io.blade test/blade/support.blade test/runner/*.blade -o build/runner
 build/runner json build/json-run
 build/runner sha512 build/sha512-run
 build/runner diagnostics build/diagnostics-run

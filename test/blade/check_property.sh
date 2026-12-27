@@ -3,9 +3,9 @@
 # changing the generator, oracle or shrinker. A trap never counts as detection.
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 checks=0 replays=0 rejected=0
-./check.sh --built "$bin" src/std/testing/*.blade src/std/io.blade \
+./check.sh --built "$bin" src/std/testing/*.blade src/std/encoding/io.blade \
     test/property/property.blade test/blade/std_property.blade >/dev/null
-./check.sh --built "$bin" src/std/testing/*.blade src/std/io.blade test/property/io.blade >/dev/null
+./check.sh --built "$bin" src/std/testing/*.blade src/std/encoding/io.blade test/property/io.blade >/dev/null
 
 # Check native generator vectors and shrink behavior in both verified tiers.
 for mode in --mode=dev build; do
@@ -115,20 +115,20 @@ negative '(+ c.bytes size)' 'size' 10 1 "$initial 0 0 0 0 0 0 0 0 0 0"
 positive machines
 harness=$source
 initial='initial=empty trace:'
-source=src/std/ring.blade label=ring
+source=src/std/collections/ring.blade label=ring
 negative '(put r.slots tail x)' '(put r.slots tail 0)' 1 0 "$initial push 1"
 negative '(when (== size 64)' '(when (>= size 63)' 1 0 "$initial push-range:0..63"
 negative '(return (Value x))' '(return (Empty))' 1 0 "$initial push 0 pop"
 negative '(let next (& (+ head 1) 63))' '(let next (& (+ head 2) 63))' \
     1 0 "$initial push 0 push 1 pop"
 
-source=src/std/slab.blade label=slab
+source=src/std/collections/slab.blade label=slab
 negative '(return (Allocated page))' '(return (Allocated mask))' 2 3 "$initial alloc:3"
 negative '(set! used.mask (^ mask bit))' '(set! used.mask mask)' 0 1 "$initial alloc free 0"
 negative '(when (>= page 64)' '(when (>= page 63)' 1 0 "$initial alloc:64 free 63"
 negative '(return (Full))' '(return (Allocated 0))' 0 1 "$initial alloc:65"
 
-source=src/std/timer.blade label=timers
+source=src/std/collections/timer.blade label=timers
 negative '(when (> (at q.deadlines slot) now)' '(when (>= (at q.deadlines slot) now)' \
     1 0 "$initial schedule 0 pop-at 0"
 negative '(< (at q.handles a) (at q.handles b))' '(> (at q.handles a) (at q.handles b))' \
@@ -145,7 +145,7 @@ negative '(when (> delay (- 0xffffffffffffffff c.now))' '(when (== delay (- 0xff
     18446744073709551615 0 "$initial advance 18446744073709551615 advance 1"
 negative '(when (> target c.now)' '(when (< target c.now)' 1 0 "$initial to 1"
 
-source=src/std/utf8.blade label=utf8
+source=src/std/encoding/utf8.blade label=utf8
 initial='initial=offset:1 trace:'
 negative '(when (< lead 0x80)' '(when (< lead 0x7f)' 1 0 "$initial scalar 127"
 negative '(< lead 0xc2)' '(< lead 0xc3)' 2 0 "$initial scalar 128" 2

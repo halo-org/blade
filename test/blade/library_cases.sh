@@ -1,7 +1,7 @@
 # Exercise the six standard modules from the original interpreter corpus.
-expose std/linux decode
-expose std/sha256 K
-set -- src/std/ct.blade src/std/slab.blade src/std/ring.blade src/std/sort.blade \
+expose std/system/linux decode
+expose std/crypto/sha256 K
+set -- src/std/core/ct.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade \
     "$d/linux.blade" "$d/sha256.blade" test/blade/library_reference.blade test/blade/support.blade
 "$blade" --mode=trace "$@" test/blade/library_controls.blade -o "$d/scalars"
 "$d/scalars" words 2>"$d/events"
@@ -19,13 +19,13 @@ while IFS= read -r line; do
     case $line in *'(syscall'[0-9]*) printf '%s\n' '      (call exit-group 88)' ;; esac
     printf '%s\n' "$line"
 done <"$d/linux.blade" >"$d/no-io.blade"
-"$blade" --mode=dev src/std/ct.blade src/std/slab.blade src/std/ring.blade src/std/sort.blade \
+"$blade" --mode=dev src/std/core/ct.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade \
     "$d/no-io.blade" "$d/sha256.blade" test/blade/library_reference.blade test/blade/support.blade \
     test/blade/library_controls.blade -o "$d/no-io"
 "$d/no-io" reject before syscall
 printf 'library_checks=%s\n' "$checks"
 
-"$blade" --mode=trace src/std/ct.blade src/std/sha256.blade test/blade/library_reference.blade \
+"$blade" --mode=trace src/std/core/ct.blade src/std/crypto/sha256.blade test/blade/library_reference.blade \
     test/blade/support.blade test/blade/library_trace.blade -o "$d/trace"
 "$d/trace" zero 2>"$d/left"
 "$d/trace" noise 2>"$d/right"
@@ -39,8 +39,8 @@ done
 printf 'digest_pairs=17 byte_comparisons=28\n'
 
 # Check every Linux trust edge at its declaration and at its named proof.
-set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/ring.blade \
-    src/std/slab.blade src/std/sort.blade
+set -- src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/ring.blade \
+    src/std/collections/slab.blade src/std/collections/sort.blade
 "$blade" audit "$@" >"$d/view"
 matches() {
     found=$(grep -c "$2" "$3")
@@ -56,18 +56,18 @@ trust=$(grep '^trust Linux ' "$d/view")
 for sys in read:0 write:1 openat:257 close:3 mmap:9 munmap:11 exit_group:231; do
     ax=sys_${sys%:*}
     grep -Fq "(axiom $ax (depends linux_x86_64) (nr ${sys#*:})" "$d/view"
-    grep -Fq "(by trust $ax)" src/std/linux.blade
+    grep -Fq "(by trust $ax)" src/std/system/linux.blade
     case " $trust " in *" Linux.$ax "*) ;; *) fail "missing $ax" ;; esac
 done
 case " $trust " in *' Linux.linux_x86_64 '*) ;; *) fail 'missing Linux ABI' ;; esac
 trust_count=0
 for field in $trust; do trust_count=$((trust_count+1)); done
 [ "$trust_count" -eq 10 ]
-matches 7 '[(]syscall[0-9]' src/std/linux.blade
+matches 7 '[(]syscall[0-9]' src/std/system/linux.blade
 for args in '(syscall3 0 fd (ptr dst) count)' '(syscall3 1 fd (ptr src) count)' \
     '(syscall4 257 dirfd (ptr path) flags mode)' '(syscall1 3 fd)' \
     '(syscall6 9 0 size 3 0x22 0xffffffffffffffff 0)' '(syscall2 11 base size)' '(syscall1 231 status)'; do
-    grep -Fq "$args" src/std/linux.blade
+    grep -Fq "$args" src/std/system/linux.blade
 done
 "$blade" --mode=dev src/lex.blade src/parse.blade src/fmt.blade test/blade/headers.blade -o "$d/headers"
 for file in "$@"; do
@@ -92,8 +92,8 @@ done
 mkdir "$d/guards"
 "$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade test/blade/support.blade \
     test/blade/contract_source.blade test/blade/library_monitor.blade -o "$d/monitor"
-for file in ct ring slab sort; do
-    "$d/monitor" "src/std/$file.blade" >"$d/guards/$file.blade"
+for file in core/ct collections/ring collections/slab collections/sort; do
+    "$d/monitor" "src/std/$file.blade" >"$d/guards/${file##*/}.blade"
 done
 "$d/monitor" "$d/sha256.blade" >"$d/guards/sha256.blade"
 set -- test/blade/library_reference.blade test/blade/library_predicates.blade "$d/guards"/*.blade
@@ -122,7 +122,7 @@ grep -Fq "expected '(ref Slab)'" "$d/reason"
 # Only this disposable copy admits impossible queue states. The guards
 # themselves still come from the actual requires clauses in Ring.
 . test/blade/opaque.sh
-open_record Ring RingState <src/std/ring.blade >"$d/open.blade"
+open_record Ring RingState <src/std/collections/ring.blade >"$d/open.blade"
 "$d/monitor" "$d/open.blade" >"$d/guards/ring.blade"
 negative=0
 for invocation in '(call ring_at r (- (argc) 1))' '(set! r.head 64) (call push r 1)' \

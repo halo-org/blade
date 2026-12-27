@@ -3,7 +3,7 @@ case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 . test/blade/opaque.sh
 controls=0 images=0
 check_record() {
-    lib=src/std/$1.blade suite=test/blade/std_$1.blade
+    lib=src/std/$1.blade suite=test/blade/std_${1##*/}.blade
     module=$2 name=$3 private=$4 init=$5 field=$6 constructor=$7
     shift 7
     open_record "$name" "$private" <"$lib" >"$d/open.blade"
@@ -41,44 +41,44 @@ BLADE
     done
 }
 
-check_record collections Collections Map MapState \
+check_record collections/collections Collections Map MapState \
     '(var keys (array u64 2)) (var values (array u64 2)) (var states (array u64 2))
      (var obj Map (map-new keys values states))' size '(Map keys values states 0)'
-check_record config Config ConfigTable ConfigState \
+check_record encoding/config Config ConfigTable ConfigState \
     '(var entries (array ConfigEntry 2)) (var pool (array u8 4))
      (var obj ConfigTable (config-init entries pool))' count '(ConfigTable entries pool 0 0)' \
-    src/std/io.blade src/std/utf8.blade
-check_record consensus Consensus Replica ReplicaState \
+    src/std/encoding/io.blade src/std/encoding/utf8.blade
+check_record system/consensus Consensus Replica ReplicaState \
     '(var log (array Entry 4)) (var matched (array u64 3))
      (var obj Replica (raft-init 1 log matched))' term '(Replica 1 0 0 0 0 0 log matched)'
-check_record trace Trace TraceRing TraceState \
+check_record system/trace Trace TraceRing TraceState \
     '(var data (array u8 64)) (var obj TraceRing (trace-init data false))' \
     used '(TraceRing data 0 0 0 0 false)'
 
-check_record csv Csv CsvReader CsvMachine \
+check_record encoding/csv Csv CsvReader CsvMachine \
     '(var obj CsvReader (csv-init))' state '(CsvReader CsvState.Start)'
-check_record cbor Cbor CborState CborMachine \
-    '(var obj CborState (cbor-init))' pos '(CborState 0 0 false obj.frames)' src/std/utf8.blade
-check_record resp Resp RespReader RespState \
+check_record encoding/cbor Cbor CborState CborMachine \
+    '(var obj CborState (cbor-init))' pos '(CborState 0 0 false obj.frames)' src/std/encoding/utf8.blade
+check_record encoding/resp Resp RespReader RespState \
     '(var obj RespReader (resp-init))' depth \
     '(RespReader obj.left 0 0 0 0 0 0 0 obj.phase RespKind.More RespKind.More false)'
-check_record websocket WebSocket Ws WsState \
+check_record net/websocket WebSocket Ws WsState \
     '(var obj Ws (ws-open true))' pending \
     '(Ws obj.rx obj.tx 0 0 0 0 0 0 0 true false false 0 2 obj.header obj.prefix obj.control)'
-check_record sexpr Sexpr SexprReader SexprState \
+check_record encoding/sexpr Sexpr SexprReader SexprState \
     '(var obj SexprReader (sexpr-reader 4 0))' offset \
     '(SexprReader 0 0 0 4 obj.state SexprKind.More)'
-check_record json Json JsonReader JsonDecode \
+check_record encoding/json Json JsonReader JsonDecode \
     '(var obj JsonReader (json-reader))' offset \
     '(JsonReader 0 0 0 0 obj.phase obj.lex JsonKind.More JsonKind.More 0 0 obj.raw)' \
-    src/std/utf8.blade src/std/io.blade
-check_record json Json JsonWriter JsonEncode \
+    src/std/encoding/utf8.blade src/std/encoding/io.blade
+check_record encoding/json Json JsonWriter JsonEncode \
     '(var obj JsonWriter (json-writer))' depth '(JsonWriter 0 0 obj.phase)' \
-    src/std/utf8.blade src/std/io.blade
-check_record http1 Http1 HttpReader HttpState \
+    src/std/encoding/utf8.blade src/std/encoding/io.blade
+check_record net/http1 Http1 HttpReader HttpState \
     '(var obj HttpReader (http-init))' used \
     '(HttpReader obj.line 0 0 0 0 0 0 0 HttpPhase.Start false false false false)'
-check_record html Html HtmlWriter HtmlState \
+check_record encoding/html Html HtmlWriter HtmlState \
     '(var obj HtmlWriter (html-writer false 0))' depth '(HtmlWriter 0 0 false obj.tags)'
 
 printf 'opaque_controls=%d opaque_images=%d\n' "$controls" "$images"

@@ -8,12 +8,12 @@ case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 with_app() {
     program=$1 callback=$2; shift 2
     case $program in
-        fizzbuzz) set -- examples/fizzbuzz.blade src/std/io.blade src/std/entry/stream.blade "$@" ;;
-        nl) set -- test/integration/cli/nl.blade src/std/io.blade src/std/entry/stream.blade "$@" ;;
+        fizzbuzz) set -- examples/fizzbuzz.blade src/std/encoding/io.blade src/std/entry/stream.blade "$@" ;;
+        nl) set -- test/integration/cli/nl.blade src/std/encoding/io.blade src/std/entry/stream.blade "$@" ;;
         hexdump) set -- test/integration/cli/hexdump.blade src/std/entry/stream.blade "$@" ;;
         wc) set -- examples/wc.blade "$@" ;;
-        b2sum) set -- test/integration/cli/b2sum.blade src/std/blake2s.blade "$@" ;;
-        sha256sum) set -- test/integration/cli/sha256sum.blade src/std/sha256.blade "$@" ;;
+        b2sum) set -- test/integration/cli/b2sum.blade src/std/crypto/blake2s.blade "$@" ;;
+        sha256sum) set -- test/integration/cli/sha256sum.blade src/std/crypto/sha256.blade "$@" ;;
         adler32|utf8) set -- "test/integration/portable/$program.blade" test/integration/portable/host.blade "$@" ;;
         *) exit 1 ;;
     esac
@@ -23,24 +23,24 @@ with_app() {
 if [ "${1:-}" = --cli ]; then
     cc=$2 action=$3 file=$4 view=$5
     case $file in
-        src/std/host_linux.blade|src/std/host_mem.blade)
-            set -- "$file" src/std/host.blade src/std/host_data.blade ;;
+        src/std/system/host_linux.blade|src/std/system/host_mem.blade)
+            set -- "$file" src/std/system/host.blade src/std/system/host_data.blade ;;
         src/std/entry/host_mem.blade)
-            set -- "$file" src/std/host.blade src/std/host_data.blade src/std/host_mem.blade examples/wc.blade ;;
+            set -- "$file" src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_mem.blade examples/wc.blade ;;
         src/std/entry/host_linux.blade)
-            set -- "$file" src/std/host.blade examples/wc.blade ;;
+            set -- "$file" src/std/system/host.blade examples/wc.blade ;;
         src/std/entry/stream.blade)
-            set -- "$file" src/std/host.blade src/std/io.blade test/integration/cli/nl.blade src/std/entry/host_linux.blade ;;
+            set -- "$file" src/std/system/host.blade src/std/encoding/io.blade test/integration/cli/nl.blade src/std/entry/host_linux.blade ;;
         test/blade/std_host_stream.blade)
             set -- --std "$file" test/integration/cli/hexdump.blade ;;
         test/blade/std_host*.blade)
             case $file in *linux*) kind=linux ;; *) kind=mem ;; esac
-            set -- src/std/host.blade src/std/host_data.blade "src/std/host_$kind.blade" test/blade/std_host.blade "test/blade/std_host_$kind.blade" ;;
+            set -- src/std/system/host.blade src/std/system/host_data.blade "src/std/system/host_$kind.blade" test/blade/std_host.blade "test/blade/std_host_$kind.blade" ;;
         test/integration/portable/host.blade)
-            set -- "$file" test/integration/portable/adler32.blade src/std/host.blade src/std/entry/host_linux.blade ;;
+            set -- "$file" test/integration/portable/adler32.blade src/std/system/host.blade src/std/entry/host_linux.blade ;;
         examples/*.blade|test/integration/cli/*.blade)
             name=${file##*/}
-            with_app "${name%.blade}" cli_module src/std/host.blade src/std/entry/host_linux.blade ;;
+            with_app "${name%.blade}" cli_module src/std/system/host.blade src/std/entry/host_linux.blade ;;
         *) exit 1 ;;
     esac
     cli_module "$@"
@@ -144,7 +144,7 @@ if [ "${1:-}" = --fixture ]; then fixture "$2"; exit; fi
 
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 checks=0 replays=0 controls=0
-for f in src/std/host*.blade src/std/entry/*.blade test/blade/std_host*.blade; do
+for f in src/std/system/host*.blade src/std/entry/*.blade test/blade/std_host*.blade; do
     "$blade" fmt "$f" >"$d/fmt" || exit $?
     cmp "$f" "$d/fmt" || exit $?
 done
@@ -165,7 +165,7 @@ compile() {
 # Keep the unused error operation type-checked too. Neither an open application
 # nor an OS handler disguised as pure may produce an executable.
 reject() {
-    status "$1" "$cc" "$mode" --nonfunc examples/wc.blade src/std/host.blade "$3" \
+    status "$1" "$cc" "$mode" --nonfunc examples/wc.blade src/std/system/host.blade "$3" \
         -o "$d/rejected" 2>"$d/error"
     grep -Fq "$2" "$d/error" || exit $?
     [ ! -e "$d/rejected" ] || fail 'published invalid handler'
@@ -183,9 +183,9 @@ replay() {
     case $name in hexdump) peak=steps ;; adler32) peak=stack ;; *) peak= ;; esac
     if [ -n "$peak" ]; then
         check_limit "$peak" main src/std/entry/host_linux.blade "$@" \
-            src/std/host.blade src/std/entry/host_linux.blade
+            src/std/system/host.blade src/std/entry/host_linux.blade
     fi
-    set -- "$@" src/std/host.blade src/std/host_data.blade src/std/host_mem.blade \
+    set -- "$@" src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_mem.blade \
         src/std/entry/host_mem.blade "$d/trial.blade"
     "$cc" audit "$@" >"$d/pure"
     grep -Eq '^pure Replay .*App[.]app( |$)' "$d/pure" || exit $?
@@ -224,11 +224,11 @@ for mode in --mode=dev build; do
     reject 4 'unhandled effect' test/blade/ct_verify_entry.blade
     reject 4 'unknown operation' "$d/wrong"
     reject 56 'pure: LinuxHost.main: linux' "$d/impure"
-    compile src/std/host.blade "$d/result" "$d/levels"
+    compile src/std/system/host.blade "$d/result" "$d/levels"
     "$d/image"
     checks=$((checks+1))
     for kind in linux mem; do
-        compile src/std/host.blade src/std/host_data.blade "src/std/host_$kind.blade" \
+        compile src/std/system/host.blade src/std/system/host_data.blade "src/std/system/host_$kind.blade" \
             test/blade/std_host.blade "test/blade/std_host_$kind.blade"
         if [ "$kind" = linux ]; then
             "$d/image" test/blade/std_host.blade '' 2>"$d/log"

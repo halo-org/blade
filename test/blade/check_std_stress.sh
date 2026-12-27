@@ -17,9 +17,9 @@ check_workspace "$boot/std-stress.XXXXXXXX"
 suite=test/blade/std_stress.blade
 "$boot/blade_rel" fmt "$suite" >"$d/fmt"
 cmp "$suite" "$d/fmt"
-set -- src/std/linux.blade src/std/io.blade src/std/fd_io.blade src/std/ct.blade src/std/sha256.blade \
-    src/std/hmac.blade src/std/chacha20.blade src/std/slab.blade src/std/ring.blade \
-    src/std/sort.blade "$suite"
+set -- src/std/system/linux.blade src/std/encoding/io.blade src/std/system/fd_io.blade src/std/core/ct.blade src/std/crypto/sha256.blade \
+    src/std/crypto/hmac.blade src/std/crypto/chacha20.blade src/std/collections/slab.blade src/std/collections/ring.blade \
+    src/std/collections/sort.blade "$suite"
 "$boot/blade_rel" core "$@"
 for mode in dev release; do
     case $mode in dev) cc=$boot/blade1 ;; release) cc=$boot/blade_rel ;; esac

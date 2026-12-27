@@ -76,7 +76,7 @@ run_case() {
 # The bounded Console rejects reads after EOF, even if a mutation deletes
 # wc's early return. The split case sandwiches each separator between NULs.
 total=0
-run_case examples/wc.blade src/std/host.blade test/mutation/wc_oracle.blade
+run_case examples/wc.blade src/std/system/host.blade test/mutation/wc_oracle.blade
 grep -q '^compile_rejected .*:constant 1 -> 0$' "$d/verdicts"
 grep -q '^test_killed .*:boundary (== b 10) -> (!= b 10)$' "$d/verdicts"
 grep -q '^proof_killed .*:return (return width) -> (return 0)$' "$d/verdicts"
@@ -91,12 +91,12 @@ grep -q '^test_killed .*:boolean false -> true$' "$d/verdicts"
 grep -q '^proof_killed .*:boundary (>= meter.ticks 100) -> (> meter.ticks 100)$' "$d/verdicts"
 
 ./test/blade/check_host.sh --fixture fizzbuzz >"$d/fizz.blade"
-run_case examples/fizzbuzz.blade src/std/host.blade src/std/io.blade src/std/entry/stream.blade \
-    src/std/host_data.blade src/std/host_mem.blade src/std/entry/host_mem.blade "$d/fizz.blade"
+run_case examples/fizzbuzz.blade src/std/system/host.blade src/std/encoding/io.blade src/std/entry/stream.blade \
+    src/std/system/host_data.blade src/std/system/host_mem.blade src/std/entry/host_mem.blade "$d/fizz.blade"
 # All four output failure exits (number, newline, Fizz, Buzz) return 1.
 expect_output 4 grep -c '^test_killed .*:constant 1 -> 0$' "$d/verdicts"
 
-run_case src/std/bytering.blade test/blade/std_bytering.blade
+run_case src/std/collections/bytering.blade test/blade/std_bytering.blade
 grep -q '^test_killed .*:omit-store (put r.buf tail x) -> <omit>$' "$d/verdicts"
 grep -q '^proof_killed .*:arithmetic (+ r.size n) -> (- r.size n)$' "$d/verdicts"
 grep -q '^SURVIVED .*:boundary (< requested available) -> (<= requested available)$' "$d/verdicts"

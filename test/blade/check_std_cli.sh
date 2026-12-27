@@ -12,7 +12,8 @@ root=$PWD
 "$blade" fmt src/std/catalog >"$d/catalog"
 cmp "$d/catalog" src/std/catalog
 map=$(cat src/std/catalog)
-set -- src/std/*.blade src/std/*/*.blade
+for file in src/std/*.blade; do [ ! -f "$file" ] || fail "missing domain for $file"; done
+set -- src/std/*/*.blade
 [ "$(grep -c '(meta source ' src/std/catalog)" = "$#" ] || fail 'wrong catalog size'
 for file do
     read -r kind name extra <"$file"
@@ -35,7 +36,7 @@ expect() {
 parity() {
     # First file, requested root, then missing imports in source order.
     file=examples/$1.blade; shift
-    set -- "$file" src/std/entry/host_linux.blade src/std/host.blade "$@"
+    set -- "$file" src/std/entry/host_linux.blade src/std/system/host.blade "$@"
     for mode in build --mode=dev --mode=release; do
         flags=
         if [ "$mode" = build ]; then flags=--nonfunc; fi
@@ -79,7 +80,7 @@ checks=0
 for compiler in blade1 blade_rel; do
     cc=$bin/$compiler
     cd "$root"
-    mkdir -p "$d/$compiler/src/std/entry" "$d/$compiler/examples"
+    mkdir -p "$d/$compiler/src/std/entry" "$d/$compiler/src/std/encoding" "$d/$compiler/examples"
     cd "$d/$compiler"
     echo '(module Need (export) (import Io) (type Z u64))' >m
     echo '(module Need (export) (import Io Io) (type Z u64))' >dup
@@ -136,27 +137,27 @@ for compiler in blade1 blade_rel; do
         expect 4 check --std m
     done
     cp "$root/src/std/catalog" src/std/catalog
-    expect 1 build --std m -o src/std/io.blade
+    expect 1 build --std m -o src/std/encoding/io.blade
     expect 4 check --std unknown
     expect 4 check --std vec
     expect 4 check --std m cycle
     expect 3 check --std m
     expect 0 check --std m empty
-    cp unknown src/std/io.blade
+    cp unknown src/std/encoding/io.blade
     expect 3 check --std m
-    for dir in "$root"/src/std "$root"/src/std/*; do
+    for dir in "$root"/src/std/*; do
         [ -d "$dir" ] || continue
         dst=${dir#"$root"/}
         mkdir -p "$dst"
         cp "$dir"/*.blade "$dst"
     done
     cp "$root"/examples/*.blade "$root"/test/integration/cli/*.blade examples
-    echo 'not a module' >src/std/json.blade
+    echo 'not a module' >src/std/encoding/json.blade
     expect 4 check --std dup
     expect 0 check --std m
     expect 3 check --std=LinuxHost examples/wc.blade src/std/entry/host_linux.blade
     expect 0 check --std=Replay examples/fizzbuzz.blade
-    expect 0 check --std src/std/config.blade
+    expect 0 check --std src/std/encoding/config.blade
     echo '(module Need (export) (import Dns NetAddr Uri) (type Z u64))' >network
     expect 0 check --std network
     set --
@@ -174,16 +175,16 @@ for compiler in blade1 blade_rel; do
 (module Full (export main) (import Bytes Slab Ring Csv)
   (fn main (params) u64 (bounds (stack 64) (steps 32)) (body (return 0))))
 BLADE
-    set -- full "$@" src/std/bytes.blade src/std/slab.blade src/std/ring.blade src/std/csv.blade
+    set -- full "$@" src/std/encoding/bytes.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/encoding/csv.blade
     [ "$#" -eq 64 ] || fail "expected 64 cached files, got $#"
     cached miss --std "$@"
     cached hit --std "$@"
 
-    parity fizzbuzz src/std/io.blade src/std/entry/stream.blade
-    parity nl src/std/io.blade src/std/entry/stream.blade
+    parity fizzbuzz src/std/encoding/io.blade src/std/entry/stream.blade
+    parity nl src/std/encoding/io.blade src/std/entry/stream.blade
     parity hexdump src/std/entry/stream.blade
-    parity b2sum src/std/blake2s.blade
-    parity sha256sum src/std/sha256.blade
+    parity b2sum src/std/crypto/blake2s.blade
+    parity sha256sum src/std/crypto/sha256.blade
     parity wc
 
     "$cc" --help >help
@@ -196,22 +197,22 @@ BLADE
     [ "$n" -eq 100 ] || fail 'expected 100 FizzBuzz lines'
     checks=$((checks+2))
 
-    set -- examples/fizzbuzz.blade src/std/entry/host_linux.blade src/std/host.blade \
-        src/std/io.blade src/std/entry/stream.blade
+    set -- examples/fizzbuzz.blade src/std/entry/host_linux.blade src/std/system/host.blade \
+        src/std/encoding/io.blade src/std/entry/stream.blade
     cached miss --std=LinuxHost "$@"
     cached hit --std=LinuxHost "$@"
     cached hit explicit "$@"
-    [ ! -e src/std/json.blade.bproof ] || fail 'unselected cache entry'
+    [ ! -e src/std/encoding/json.blade.bproof ] || fail 'unselected cache entry'
     cat >probe <<'BLADE'
 (module Probe (export main) (import Config)
   (fn main (params) u64 (bounds (stack 64) (steps 32)) (body (return 0))))
 BLADE
-    set -- probe src/std/config.blade src/std/io.blade src/std/utf8.blade
+    set -- probe src/std/encoding/config.blade src/std/encoding/io.blade src/std/encoding/utf8.blade
     cached miss --std "$@"
     cached hit --std "$@"
-    echo >>src/std/io.blade
+    echo >>src/std/encoding/io.blade
     cached miss --std "$@"
-    echo corrupt >src/std/io.blade.bproof
+    echo corrupt >src/std/encoding/io.blade.bproof
     expect 8 build --cache --std probe -o image
 done
 cd "$root"

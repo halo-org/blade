@@ -28,7 +28,7 @@ verify() {
     "$bin/blade1" verify "$1"
     "$cc" verify "$1"
 }
-"$cc" build --nonfunc src/std/io.blade src/std/fd_io.blade bench/report.blade -o "$tmp/report"
+"$cc" build --nonfunc src/std/encoding/io.blade src/std/system/fd_io.blade bench/report.blade -o "$tmp/report"
 "$cc" build --nonfunc bench/elf_profile.blade -o "$tmp/profile"
 verify "$tmp/report"
 verify "$tmp/profile"
@@ -37,7 +37,7 @@ self_profile "$bin/blade1" dev "$bin/blade1"
 self_profile "$cc" release "$cc"
 "$cc" audit --status src/*.blade >"$tmp/compiler"
 set --
-for file in src/std/*.blade src/std/*/*.blade; do
+for file in src/std/*/*.blade; do
     case $file in src/std/entry/*) continue ;; esac
     set -- "$@" "$file"
 done
@@ -64,9 +64,9 @@ if [ "$check" = no ]; then
     exit 0
 fi
 
-./check.sh --built "$bin" src/std/io.blade src/std/fd_io.blade bench/report.blade >/dev/null
+./check.sh --built "$bin" src/std/encoding/io.blade src/std/system/fd_io.blade bench/report.blade >/dev/null
 ./check.sh --built "$bin" bench/elf_profile.blade >/dev/null
-"$bin/blade1" --mode=dev --nonfunc src/std/io.blade src/std/fd_io.blade bench/report.blade -o "$tmp/dev-report"
+"$bin/blade1" --mode=dev --nonfunc src/std/encoding/io.blade src/std/system/fd_io.blade bench/report.blade -o "$tmp/dev-report"
 verify "$tmp/dev-report"
 "$tmp/dev-report" "$@" <"$tmp/input" >"$tmp/actual"
 "$tmp/report" "$@" <"$tmp/input" >"$tmp/replay"

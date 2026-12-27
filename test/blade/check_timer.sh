@@ -1,6 +1,6 @@
 #!/bin/sh
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
-lib=src/std/timer.blade
+lib=src/std/collections/timer.blade
 suite=test/blade/std_timer.blade
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/audit"
 grep -Fxq 'trust Timers' "$d/audit"

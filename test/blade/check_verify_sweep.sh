@@ -92,39 +92,39 @@ sweep examples/meter/main.blade 0 --nonfunc examples/meter/main.blade examples/m
 for file in examples/*.blade test/integration/cli/*.blade examples/unikernel/metal.blade; do
     case ${file##*/} in
         metal.blade) sweep "$file" 0 --nonfunc examples/unikernel/image.blade "$file"; continue ;;
-        b2sum.blade) set -- "$lib/blake2s.blade" ;;
-        sha256sum.blade) set -- "$lib/sha256.blade" ;;
-        fizzbuzz.blade|nl.blade) set -- "$lib/io.blade" "$lib/entry/stream.blade" ;;
+        b2sum.blade) set -- "$lib/crypto/blake2s.blade" ;;
+        sha256sum.blade) set -- "$lib/crypto/sha256.blade" ;;
+        fizzbuzz.blade|nl.blade) set -- "$lib/encoding/io.blade" "$lib/entry/stream.blade" ;;
         hexdump.blade) set -- "$lib/entry/stream.blade" ;;
         *) set -- ;;
     esac
-    sweep "$file" 0 --nonfunc "$file" "$@" "$lib/host.blade" "$lib/entry/host_linux.blade"
+    sweep "$file" 0 --nonfunc "$file" "$@" "$lib/system/host.blade" "$lib/entry/host_linux.blade"
 done
 
 # Distinguish the module with a minimal entry from a closed CT harness
 # supplying public arguments and from the full functional test program.
 t=test/blade
-for file in "$lib"/*.blade "$lib"/*/*.blade; do
+for file in "$lib"/*/*.blade; do
     case $file in "$lib"/entry/*) continue ;; esac
     name=${file##*/}
     case $name in
-        aead_stream.blade) set -- "$lib/chacha20.blade" "$lib/ct.blade" "$lib/sha256.blade" \
-            "$lib/hmac.blade" "$lib/hkdf.blade" ;;
-        cbor.blade|json.blade|websocket.blade) set -- "$lib/utf8.blade" ;;
+        aead_stream.blade) set -- "$lib/crypto/chacha20.blade" "$lib/core/ct.blade" "$lib/crypto/sha256.blade" \
+            "$lib/crypto/hmac.blade" "$lib/crypto/hkdf.blade" ;;
+        cbor.blade|json.blade|websocket.blade) set -- "$lib/encoding/utf8.blade" ;;
         property.blade) set -- "$lib/testing/generators.blade" test/property/property.blade ;;
-        fd_io.blade|property_cli.blade) set -- "$lib/io.blade" ;;
-        host_linux.blade|host_mem.blade) set -- "$lib/host.blade" "$lib/host_data.blade" ;;
-        config.blade) set -- "$lib/io.blade" "$lib/utf8.blade" ;;
-        ed25519.blade) set -- "$lib/ct.blade" "$lib/sha512.blade" ;;
-        hkdf.blade) set -- "$lib/ct.blade" "$lib/sha256.blade" "$lib/hmac.blade" ;;
-        hmac.blade) set -- "$lib/ct.blade" "$lib/sha256.blade" ;;
-        kdf.blade) set -- "$lib/ct.blade" "$lib/sha256.blade" "$lib/hmac.blade" \
-            "$lib/sha512.blade" ;;
-        noise.blade) set -- "$lib/ct.blade" "$lib/x25519.blade" "$lib/sha256.blade" \
-            "$lib/hmac.blade" "$lib/hkdf.blade" "$lib/chacha20.blade" ;;
-        reactor.blade) set -- "$lib/frames.blade" ;;
-        token.blade) set -- "$lib/ct.blade" "$lib/sha512.blade" "$lib/ed25519.blade" \
-            "$lib/encoding.blade" ;;
+        fd_io.blade|property_cli.blade) set -- "$lib/encoding/io.blade" ;;
+        host_linux.blade|host_mem.blade) set -- "$lib/system/host.blade" "$lib/system/host_data.blade" ;;
+        config.blade) set -- "$lib/encoding/io.blade" "$lib/encoding/utf8.blade" ;;
+        ed25519.blade) set -- "$lib/core/ct.blade" "$lib/crypto/sha512.blade" ;;
+        hkdf.blade) set -- "$lib/core/ct.blade" "$lib/crypto/sha256.blade" "$lib/crypto/hmac.blade" ;;
+        hmac.blade) set -- "$lib/core/ct.blade" "$lib/crypto/sha256.blade" ;;
+        kdf.blade) set -- "$lib/core/ct.blade" "$lib/crypto/sha256.blade" "$lib/crypto/hmac.blade" \
+            "$lib/crypto/sha512.blade" ;;
+        noise.blade) set -- "$lib/core/ct.blade" "$lib/crypto/x25519.blade" "$lib/crypto/sha256.blade" \
+            "$lib/crypto/hmac.blade" "$lib/crypto/hkdf.blade" "$lib/crypto/chacha20.blade" ;;
+        reactor.blade) set -- "$lib/encoding/frames.blade" ;;
+        token.blade) set -- "$lib/core/ct.blade" "$lib/crypto/sha512.blade" "$lib/crypto/ed25519.blade" \
+            "$lib/encoding/encoding.blade" ;;
         *) set -- ;;
     esac
     set -- "$@" "$file"
@@ -150,7 +150,7 @@ for file in "$lib"/*.blade "$lib"/*/*.blade; do
             sweep decimal-property 0 --nonfunc "$@" "$lib/testing/generators.blade" \
                 "$lib/testing/property.blade" test/property/io.blade
             continue ;;
-        io.blade) sweep std_io.blade 0 --nonfunc "$@" "$lib/fd_io.blade" "$t/std_io.blade"; continue ;;
+        io.blade) sweep std_io.blade 0 --nonfunc "$@" "$lib/system/fd_io.blade" "$t/std_io.blade"; continue ;;
         # FdIo is replayed with Io, and both host providers exercise Host and HostData.
         fd_io.blade|host.blade|host_data.blade) continue ;;
         host_linux.blade|host_mem.blade)
@@ -160,7 +160,7 @@ for file in "$lib"/*.blade "$lib"/*/*.blade; do
             sweep "std_$name" 0 "$@" "$t/std_$name"
             continue ;;
         json.blade)
-            sweep "std_$name" 0 --nonfunc "$@" "$lib/io.blade" "$t/std_$name"
+            sweep "std_$name" 0 --nonfunc "$@" "$lib/encoding/io.blade" "$t/std_$name"
             continue ;;
         sort.blade)
             sweep "std_sort_u64.blade" 0 --nonfunc "$@" "$t/std_sort_u64.blade"
@@ -172,16 +172,16 @@ for file in "$lib"/*.blade "$lib"/*/*.blade; do
 done
 
 # Use the original modules for all three aggregate harnesses.
-set -- "$lib/linux.blade" "$lib/ct.blade" "$lib/sha256.blade" "$lib/slab.blade" \
-    "$lib/ring.blade" "$lib/sort.blade"
+set -- "$lib/system/linux.blade" "$lib/core/ct.blade" "$lib/crypto/sha256.blade" "$lib/collections/slab.blade" \
+    "$lib/collections/ring.blade" "$lib/collections/sort.blade"
 sweep std_test 0 "$@" "$t/std_test.blade"
-sweep std_stress 8 "$@" "$lib/io.blade" "$lib/fd_io.blade" "$lib/hmac.blade" "$lib/chacha20.blade" "$t/std_stress.blade"
+sweep std_stress 8 "$@" "$lib/encoding/io.blade" "$lib/system/fd_io.blade" "$lib/crypto/hmac.blade" "$lib/crypto/chacha20.blade" "$t/std_stress.blade"
 sweep std_native 0 "$@" "$t/support.blade" "$t/std.blade"
-expose std/linux decode
-expose std/sha256 K
+expose std/system/linux decode
+expose std/crypto/sha256 K
 set -- "$t/library_reference.blade" "$t/support.blade"
-sweep library_controls 8 "$lib/ct.blade" "$lib/slab.blade" "$lib/ring.blade" "$lib/sort.blade" \
+sweep library_controls 8 "$lib/core/ct.blade" "$lib/collections/slab.blade" "$lib/collections/ring.blade" "$lib/collections/sort.blade" \
     "$d/linux.blade" "$d/sha256.blade" "$@" "$t/library_controls.blade"
-sweep library_trace 0 "$lib/ct.blade" "$lib/sha256.blade" "$@" "$t/library_trace.blade"
+sweep library_trace 0 "$lib/core/ct.blade" "$lib/crypto/sha256.blade" "$@" "$t/library_trace.blade"
 printf 'verify_sweep_cases=%d certified_images=%d gap_cases=%d tampered_images=%d\n' \
     "$((certified + gaps))" "$((2 * certified))" "$gaps" "$controls"

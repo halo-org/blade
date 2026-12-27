@@ -47,7 +47,7 @@ done <"$d/spans"
 [ -s "$d/module.blade" ] || rejected fmt
 "$cc" fmt "$d/module.blade" >"$d/repeat" || rejected fmt
 cmp "$d/module.blade" "$d/repeat" >&2 || rejected canonicality
-lib=$root/src/std/html.blade
+lib=$root/src/std/encoding/html.blade
 "$cc" check "$lib" "$d/module.blade" "$caller" >&2 || rejected check
 "$cc" audit "$lib" "$d/module.blade" "$caller" >"$d/audit" || rejected audit
 grep '^pure Tpl_' "$d/audit" >/dev/null || rejected audit

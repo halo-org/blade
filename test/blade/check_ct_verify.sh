@@ -85,15 +85,16 @@ for mode in dev release; do
         compile "test/blade/ct_verify_$case.blade"
         check 8
     done
-    for case in ct sha256; do
-        compile --nonfunc "$std/$case.blade"
+    for module in core/ct crypto/sha256; do
+        case=${module##*/}
+        compile --nonfunc "$std/$module.blade"
         check 0
     done
     case=hmac
-    compile --nonfunc "$std/hmac.blade" "$std/ct.blade" "$std/sha256.blade"
+    compile --nonfunc "$std/crypto/hmac.blade" "$std/core/ct.blade" "$std/crypto/sha256.blade"
     check 0
     case=hkdf
-    set -- "$std/ct.blade" "$std/sha256.blade" "$std/hmac.blade" "$std/hkdf.blade"
+    set -- "$std/core/ct.blade" "$std/crypto/sha256.blade" "$std/crypto/hmac.blade" "$std/crypto/hkdf.blade"
     hkdf_entry=test/blade/ct_verify_hkdf.blade
     fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$@" "$hkdf_entry"
     check 0
@@ -113,10 +114,10 @@ for mode in dev release; do
     "$d/image"
     # The erased counter on an uncalled chacha20-xor cannot be certified.
     case=unconstrained-counter
-    compile "$std/chacha20.blade"
+    compile "$std/crypto/chacha20.blade"
     check 8
     case=chacha20
-    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$std/chacha20.blade" \
+    fresh_build "$d/image" "$bin/blade_rel" "--mode=$mode" --nonfunc "$std/crypto/chacha20.blade" \
         test/blade/ct_verify_chacha20.blade
     check 0
     summary_controls
@@ -150,9 +151,9 @@ crypto_image() {
     fi
 }
 
-set -- "$std/ct.blade" "$std/sha256.blade" "$std/hmac.blade" "$std/hkdf.blade" \
-    "$std/blake2s.blade" "$std/sha512.blade" "$std/chacha20.blade" \
-    "$std/x25519.blade" "$std/ed25519.blade" "$std/aead_stream.blade"
+set -- "$std/core/ct.blade" "$std/crypto/sha256.blade" "$std/crypto/hmac.blade" "$std/crypto/hkdf.blade" \
+    "$std/crypto/blake2s.blade" "$std/crypto/sha512.blade" "$std/crypto/chacha20.blade" \
+    "$std/crypto/x25519.blade" "$std/crypto/ed25519.blade" "$std/crypto/aead_stream.blade"
 driver=test/blade/ct_verify_crypto.blade
 for source in "$@" "$driver"; do
     check_ct_metadata "$source"

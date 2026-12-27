@@ -32,7 +32,7 @@ constants() {
             printf '%s\n' "$row"
             case $row in *'))') return;; esac
         fi
-    done <src/std/sha256.blade
+    done <src/std/crypto/sha256.blade
     fail 'missing K'
 }
 lanes() {

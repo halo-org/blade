@@ -1,11 +1,11 @@
 #!/bin/sh
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
-lib=src/std/bytering.blade
+lib=src/std/collections/bytering.blade
 suite=test/blade/std_bytering.blade
 cc=$bin/blade_rel
 ./check.sh --built "$bin" "$lib" "$suite" >/dev/null
 property=test/property/bytering.blade
-./check.sh --built "$bin" "$lib" src/std/io.blade src/std/testing/*.blade "$property" >/dev/null
+./check.sh --built "$bin" "$lib" src/std/encoding/io.blade src/std/testing/*.blade "$property" >/dev/null
 change '(ring-pop-byte (ref ring))' '(double-pop (ref ring))' <"$property" >"$d/double.blade"
 
 # The status report covers scalar return bounds. Preservation of the

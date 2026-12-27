@@ -236,19 +236,19 @@ sources() {
 # the same closed source sets as their integration tests.
 inspect() {
     case $file in
-        src/std/host_linux.blade|src/std/host_mem.blade)
+        src/std/system/host_linux.blade|src/std/system/host_mem.blade)
             ./test/blade/check_host.sh --cli "$blade" audit "$file" "$tmp/row"; return ;;
-        src/std/cbor.blade|src/std/json.blade) set -- src/std/utf8.blade ;;
-        src/std/config.blade) set -- src/std/io.blade src/std/utf8.blade ;;
-        test/integration/html_template/gen_core.blade) set -- src/std/sexpr.blade src/std/html.blade ;;
-        test/integration/html_template/page.blade) set -- src/std/html.blade ;;
+        src/std/encoding/cbor.blade|src/std/encoding/json.blade) set -- src/std/encoding/utf8.blade ;;
+        src/std/encoding/config.blade) set -- src/std/encoding/io.blade src/std/encoding/utf8.blade ;;
+        test/integration/html_template/gen_core.blade) set -- src/std/encoding/sexpr.blade src/std/encoding/html.blade ;;
+        test/integration/html_template/page.blade) set -- src/std/encoding/html.blade ;;
         test/integration/sans_io/replay.blade) set -- test/integration/sans_io/rpc.blade ;;
     esac
     "$blade" audit "$file" "$@"
 }
 project() { "./test/blade/check_$row.sh" --cli "$1" "$2" "$file" "$tmp/row"; }
 
-"$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade src/std/bytes.blade \
+"$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade src/std/encoding/bytes.blade \
     test/blade/support.blade test/blade/contract_source.blade test/blade/roundtrip.blade -o "$tmp/compare"
 # The two inputs have the same byte length. Each alone is an incomplete audit.
 printf 'module X\n' >"$tmp/head"
@@ -316,7 +316,7 @@ while IFS= read -r file; do
     case $file in
         test/mutation/wc_oracle.blade)
             change '(export app)' '(export app count-input)' <examples/wc.blade >"$tmp/wc.blade"
-            "$blade" check "$file" "$tmp/wc.blade" src/std/host.blade ;;
+            "$blade" check "$file" "$tmp/wc.blade" src/std/system/host.blade ;;
         test/property/wc.blade)
             change '(export app)' '(export Counts count app)' <examples/wc.blade >"$tmp/wc.blade"
             "$blade" check --std "$file" "$tmp/wc.blade" ;;
@@ -448,17 +448,17 @@ reject 6 audit --status "$offsets" "$tmp/past"
 reject 6 audit --strict "$offsets" "$tmp/past"
 grep -Fq 'Unproved VC: requires past:' "$tmp/error"
 # A closed-loop bound is not evidence of the functional specification.
-report 6 src/std/chacha20.blade
+report 6 src/std/crypto/chacha20.blade
 line '  invariant [proved] (<= (+ 13 i) (len input))'
 line '  invariant [proved] (<= (+ 16 (* 4 i)) 32)'
 line '  ensures [unproved] (== out (rfc8439.block key counter nonce))'
 # The standard library harness supplies an exact 560-word tree pool.
-report 6 src/std/btree.blade
+report 6 src/std/collections/btree.blade
 line '  requires [unproved] (== (len pool) 560)'
-report 6 src/std/btree.blade test/blade/std_btree.blade
+report 6 src/std/collections/btree.blade test/blade/std_btree.blade
 line '  requires [proved] (== (len pool) 560)'
-report 6 src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade \
-    src/std/ring.blade src/std/sort.blade test/blade/std_test.blade
+report 6 src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/slab.blade \
+    src/std/collections/ring.blade src/std/collections/sort.blade test/blade/std_test.blade
 line '  ensures [unproved] (ring_valid r)'
 # Mixed clauses, one missed call or return, and an abstract loop.
 report 6 test/blade/audit_partial.blade

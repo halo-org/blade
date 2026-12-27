@@ -4,8 +4,8 @@ export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
 src=test/integration/html_template
-html=src/std/html.blade
-lex=src/std/sexpr.blade
+html=src/std/encoding/html.blade
+lex=src/std/encoding/sexpr.blade
 tpl=$src/page.html.sexp
 gen=$d/htmlgen
 page=$d/page.blade

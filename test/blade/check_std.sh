@@ -17,27 +17,27 @@ repeat() {
     done
 }
 
-set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade \
-       src/std/slab.blade src/std/ring.blade src/std/sort.blade
+set -- src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade \
+       src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade
 . test/blade/opaque.sh
-open_record Ring RingState <src/std/ring.blade >"$d/ring.blade"
-open_record Slab SlabState <src/std/slab.blade >"$d/slab.blade"
-private_record build/blade_rel src/std/ring.blade "$d/ring.blade" Ring Ring \
+open_record Ring RingState <src/std/collections/ring.blade >"$d/ring.blade"
+open_record Slab SlabState <src/std/collections/slab.blade >"$d/slab.blade"
+private_record build/blade_rel src/std/collections/ring.blade "$d/ring.blade" Ring Ring \
     '(var obj Ring (ring_init)) (var items (array u64 64))' head '(Ring 0 0 items)'
-private_record build/blade_rel src/std/slab.blade "$d/slab.blade" Slab Slab \
+private_record build/blade_rel src/std/collections/slab.blade "$d/slab.blade" Slab Slab \
     '(var obj Slab (slab_init))' mask '(Slab 0)'
 storage=test/blade/queue_pages.blade
 fresh_build "$d/opaque" build/blade_rel build --nonfunc --invariants \
-    src/std/ring.blade src/std/slab.blade "$storage"
+    src/std/collections/ring.blade src/std/collections/slab.blade "$storage"
 fresh_build "$d/plain" build/blade_rel build --nonfunc --invariants \
     "$d/ring.blade" "$d/slab.blade" "$storage"
 cmp "$d/opaque" "$d/plain"
 "$d/opaque"
 for guard in '(assert (< r.size 64))' '(assert (< next 64))' '(assert (> r.size 0))'; do
-    change "$guard" '' <src/std/ring.blade >"$d/unsafe.blade"
+    change "$guard" '' <src/std/collections/ring.blade >"$d/unsafe.blade"
     for flag in --invariants --nonfunc; do
         expect_status 6 build/blade_rel build "$flag" "$d/unsafe.blade" \
-            src/std/slab.blade "$storage" -o "$d/bad" 2>"$d/reason"
+            src/std/collections/slab.blade "$storage" -o "$d/bad" 2>"$d/reason"
         no_output "$d/bad"
         grep -Eq 'Unproved VC: struct invariant (push|pop):' "$d/reason"
     done
@@ -71,8 +71,8 @@ for n in 1 3 55 56 63 64 65 112 128; do
 done
 
 # Both vector suites run in Blade without any host crypto implementation.
-set -- src/std/ct.blade src/std/sha256.blade src/std/hmac.blade
-hkdf=src/std/hkdf.blade
+set -- src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade
+hkdf=src/std/crypto/hkdf.blade
 for src in "$@" "$hkdf" test/blade/std_hmac.blade test/blade/std_hkdf.blade; do
     build/blade_rel fmt "$src" >"$d/fmt"
     cmp "$src" "$d/fmt"
@@ -145,9 +145,10 @@ certified=0
 for lib in ct sha256 hmac hkdf; do
     case $lib in
         hmac|hkdf)
-            set -- src/std/hmac.blade src/std/ct.blade src/std/sha256.blade
+            set -- src/std/crypto/hmac.blade src/std/core/ct.blade src/std/crypto/sha256.blade
             if [ "$lib" = hkdf ]; then set -- "$@" "$hkdf"; fi ;;
-        *) set -- "src/std/$lib.blade" ;;
+        ct) set -- src/std/core/ct.blade ;;
+        sha256) set -- src/std/crypto/sha256.blade ;;
     esac
     fresh_build "$d/$lib.full" build/blade_rel --mode=dev --nonfunc "$@" test/blade/ct_verify_entry.blade
     status=0
@@ -163,7 +164,7 @@ done
 # scalar declaration from each canonical module. Build, verify and execute
 # each ELF. These are not certificates for the enclosing array operations.
 scalar() (
-    src=$1 name=$2 invocation=$3 result=$4 copying=0
+    file=$1 src=${1##*/} name=$2 invocation=$3 result=$4 copying=0
     {
         printf '(module Scalar (export %s) (import)\n' "$name"
         while IFS= read -r line; do
@@ -172,7 +173,7 @@ scalar() (
                 '  (fn '*) if [ "$copying" = 1 ]; then break; fi ;;
             esac
             if [ "$copying" = 1 ]; then printf '%s\n' "$line"; fi
-        done <"src/std/$src.blade"
+        done <"src/std/$file.blade"
         printf ')\n'
     } >"$d/word.blade"
     [ "$copying" = 1 ]
@@ -184,9 +185,9 @@ scalar() (
     build/blade_rel verify "$d/$src.word"
     expect_status "$result" "$d/$src.word"
 )
-scalar ct ct_select_u64 '(ct_select_u64 1 19 23)' 19
-scalar sha256 sha-choose '(sha-choose 15 85 170)' 165
-scalar hmac outer-byte '(outer-byte 54)' 92
+scalar core/ct ct_select_u64 '(ct_select_u64 1 19 23)' 19
+scalar crypto/sha256 sha-choose '(sha-choose 15 85 170)' 165
+scalar crypto/hmac outer-byte '(outer-byte 54)' 92
 printf 'hmac_rfc4231=7 hmac_extra_vectors=3 hmac_tag_mutations=432 hmac_trace_pairs=%d\n' "$hmac_pairs"
 printf 'hkdf_rfc5869=3 hkdf_prk_mutations=96 hkdf_rejected_lengths=11 hkdf_prefixes=66 hkdf_trace_pairs=%d\n' "$hkdf_pairs"
 printf 'native_ct_scalar_verified=3 native_ct_full_verified=%d native_ct_full_refused=%d\n' \
@@ -202,7 +203,7 @@ control() (
     (body (return x)))
   (fn main (params) u64 (uses) (bounds (stack 2048) (heap 0) (steps 1024))
     (body (var q Ring (ring_init)) (let r (ref q)) (return $expr))))" >"$d/control.blade"
-    set -- build/blade_rel --mode=release src/std/ring.blade "$d/control.blade"
+    set -- build/blade_rel --mode=release src/std/collections/ring.blade "$d/control.blade"
     if [ "$stage" = run ]; then
         fresh_build "$d/control" "$@"
         expect_status "$expected" "$d/control"
