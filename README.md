@@ -1,122 +1,121 @@
 # Blade
 
-Blade is a systems language with a self-hosting compiler for x86-64 Linux.
-A native `build` checks machine code before writing a standalone ELF.
+Blade is a systems language for x86-64 Linux. Its compiler is written in
+Blade and checks machine code before writing a standalone executable. The
+goals are fast builds, fast checked programs and a small, inspectable seed.
+No C toolchain, external linker or garbage collector is needed.
 
-## Design principles
+## Build a word counter
 
-Blade keeps the trusted base small, makes capabilities and costs explicit
-and checks machine code before publishing an executable.
-
-- Zero-dependency bootstrap: The compiler builds itself from a small
-  machine-code seed through Lisp0 using only POSIX shell utilities.
-  Dev and Release stages must reach byte-for-byte fixed points. See
-  [Bootstrap](docs/architecture.md#bootstrap).
-- Checked builds and explicit trust: Every native `build` runs
-  [TVal](src/tval.blade) on the emitted ELF to check control flow, stack
-  peaks and the `(meta ct true)` constant-time policy. Source
-  [audit](docs/architecture.md#source-audit) reports public contracts,
-  axioms and transitive trust, and `--status` replays proof obligations
-  in [Kernel](src/kernel.blade) to separate proved clauses from unproved
-  ones.
-- Explicit capabilities and Sans-I/O: Functions list storage access, OS
-  calls and effects in `uses`. Modules marked [`(pure)`](docs/architecture.md#sans-io)
-  forbid ambient I/O, raw pointers, heap allocation, axioms and call
-  cycles across their call graph. [Algebraic effects](docs/language.md#effects-and-handlers)
-  decouple logic from host bindings such as [Host](src/std/host.blade)
-  and [specialize](docs/architecture.md#effect-specialization) to direct
-  calls.
-- Static budgets and caller-owned storage: Functions declare `stack`,
-  `steps` and `heap` limits, with `heap` defaulting to zero. `--nonfunc`
-  checks [resource bounds](docs/architecture.md#resource-checks) and
-  [struct invariants](docs/architecture.md#struct-invariants) over
-  bounds-checked, caller-owned storage with no garbage collector or
-  runtime.
-- Canonical syntax and portable targets: Source follows one
-  [S-expression grammar](grammar/blade.ebnf) with canonical formatting,
-  explicit imports and checked [manifests](docs/language.md#conditional-compilation).
-  Freestanding checked subsets also target [ARM64 and Wasm32](docs/architecture.md#cross-target-writers).
-
-Blade optimizes for:
-
-- Trusted base and codebase size: minimal `hex0`, `asm0`, `Lisp0`,
-  `Kernel` and `TVal`, zero external build dependencies and a compact
-  language, compiler and standard library.
-- Runtime speed: native x86-64 throughput compared against GCC `-O3` in
-  [run_native.sh](bench/run_native.sh) and Wasm32 speed in V8 compared
-  against Clang `-Oz` and `-O3` in [wasm32_native](test/wasm32_native/Makefile).
-- Binary size: small standalone ELFs, small compiler images and compact
-  ARM64 and Wasm32 modules with no libc or runtime overhead.
-- Build and verification speed: fast cold bootstrap, fast clean and
-  [cached](docs/architecture.md#proof-cache) self-compiles in
-  [scoreboard.sh](bench/scoreboard.sh) and fast `TVal` checks.
-- Tight static costs and zero-cost abstractions: zero heap allocation by
-  default, exact stack and structural step limits and monomorphized
-  generics and effects with no dispatch tables or heap cost.
-- Proof coverage and deterministic testing: more machine-proved contract
-  and loop clauses, sound checks with explicit trust boundaries and pure
-  in-memory replay of stateful and effectful code under injected faults
-  and schedules.
-
-## Build and run
-
-Use a trusted checkout on a writable filesystem that permits execution.
-Run from its root. [Bootstrap](bootstrap.sh) needs only POSIX `/bin/sh`,
-`mkdir`, `chmod` and `cmp`. No C compiler or Python is required.
+Start at the root of a trusted checkout on a writable filesystem that allows
+execution. You need only POSIX `/bin/sh`, `mkdir`, `chmod` and `cmp`.
 
 ```sh
 ./bootstrap.sh build
-build/blade_rel build --nonfunc examples/fizzbuzz.blade src/std/host.blade \
-  src/std/entry/host_linux.blade src/std/io.blade src/std/entry/stream.blade -o build/fizzbuzz
-build/fizzbuzz
+build/blade_rel build --nonfunc --std=LinuxHost examples/wc.blade -o build/wc
+printf 'one two\n' | build/wc
 ```
 
-[FizzBuzz](examples/fizzbuzz.blade) prints 100 lines starting with `1`, `2`
-and `Fizz`. Pass each imported file, including [Io](src/std/io.blade), before `-o`.
-`--nonfunc` adds [resource checks](docs/architecture.md#resource-checks).
+The output `1 2 8` means one newline, two words and eight bytes.
 
-## Check and test
+[wc.blade](examples/wc.blade) declares the module `App`. It exports `app`
+and imports [Host](src/std/host.blade). With `(uses Console)`, `app` requests
+reads and writes without making system calls.
+[LinuxHost](src/std/entry/host_linux.blade) supplies `main` and connects
+those requests to standard input, output and error.
+
+Try `build/blade_rel audit --std=Replay examples/wc.blade`. Look for `App.app`
+on the `pure Replay` line. [Replay](src/std/entry/host_mem.blade) supplies a
+memory console instead of `main`. A `(pure)` module can update buffers but
+cannot use external I/O, raw pointers, heap allocation, axioms or call cycles,
+even through helpers. The [host tests](test/blade/check_host.sh) replay the
+same code with short reads and failed writes.
+
+## What the checks mean
 
 ```sh
-build/blade_rel --help
-build/blade_rel fmt examples/fizzbuzz.blade >build/formatted.blade
-build/blade_rel audit --status examples/fizzbuzz.blade src/std/host.blade \
-  src/std/entry/host_linux.blade src/std/io.blade src/std/entry/stream.blade
-build/blade_rel verify build/fizzbuzz
+build/blade_rel audit --status --std=LinuxHost examples/wc.blade
+build/blade_rel verify build/wc
 ```
 
-`fmt` prints canonical source. Never redirect it over the input.
-The [audit](docs/architecture.md#contract-proof-status) proves that
-`App.app` and `LinuxHost.main` each return at most 1. It does not prove
-that the program prints the right words.
-`verify` repeats the image check without reading source.
+**Contracts.** `audit` shows public contracts and assumptions, including those
+from dependencies. Missing modules can appear as external assumptions.
+With `--status`, [Kernel](src/kernel.blade) replays proofs. Here
+`ensures [proved] (<= result 1)` limits the return values of `App.app` and
+`LinuxHost.main`. It says nothing about the printed counts. A proved `requires`
+covers supplied calls, not future clients. `--strict` exits 6 for unproved
+exported contracts or struct invariants.
+
+**Resources.** Audit leaves bounds unproved. Native `build --nonfunc` checks
+stack, steps, heap and struct invariants. Unknown costs fail. Steps include
+calls and do not measure time. Heap defaults to zero and counts bytes
+requested, not live bytes. Use `--invariants` for the struct checks alone.
+
+**Machine code.** Native `build` runs [TVal](src/tval.blade). `verify` repeats
+its control flow, call and stack checks without source. For `(meta ct true)`
+it checks secret data flow, not hardware timing. This does not establish that
+an image matches its source. Raw `--mode=dev`, `--mode=release` and
+`--mode=trace` skip the final check.
+
+## Write and build your own program
+
+Use one [module](grammar/blade.ebnf) per file. Put the operator first, as in
+`(+ c.bytes size)`. Declare `bounds` on each function. Audit requires a
+`spec` on exported functions. Keep storage alive while slices refer to it.
+Blade specializes [generics](test/blade/generics_fn.blade) and
+[effect handlers](test/blade/effects_contract.blade) at compile time
+without a dispatch table.
+
+Invoke `build/blade_rel` directly from your build tool. See `--help` for
+command forms. Diagnostics go to stderr. `fmt FILE` prints canonical source
+to stdout. Never redirect it over the input.
+
+- **Native builds.** Export one `main` taking no arguments and returning
+  `u64`. List sources before `-o`. From the checkout root, put `--std` last
+  before the files to fill missing imports from `src/std`. `--std=LinuxHost`
+  and `--std=Replay` also select an entry module. For acyclic imports,
+  `--cache` writes `.biface` and `.bproof` beside sources and replays proofs.
+- **Conditional imports.** Replace the files and `--std` with
+  `--manifest FILE --row NAME`. Use `check --manifest FILE --all-rows` to
+  compare [interfaces](test/conditional/platforms.blade), not behavior.
+  Only x86-64 Linux rows build.
+- **Other outputs.** `build --target=arm64` and `build --target=wasm32` take
+  one file in a [restricted subset](test/blade/check_portable.sh) and skip
+  TVal. For a native subset, the separate `release FILE ELF CERT` command
+  emits a translation certificate. `verify` cannot read certificates.
+
+## Run the examples
+
+Pass `build` to each script, as in `./test/blade/check_effects_demo.sh build`.
+
+- [Color converter](test/blade/check_effects_demo.sh): normalize `#cF0` to
+  `#CCFF00` or exit a handler early on a bad digit.
+- [HTML template](test/blade/check_html_template.sh): generate a renderer
+  at build time. Keep inputs separate from output. Use the fragment only
+  as HTML content with a trusted HTTP(S) base, not in scripts or attributes.
+- [Status board](test/blade/check_status_app.sh): process up to three HTTP
+  requests in 512 bytes from stdin through EOF, not a socket.
+- [Multiboot2](examples/unikernel/check.sh): inspect a guest image.
+  Do not run the guest on the host.
+
+## Reproduce the compiler
+
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,994 bytes.
+
+[Bootstrap](bootstrap.sh) decodes [hex0](seed/hex0.hex), which decodes
+[asm0](seed/asm0.hex). The assembler builds [Lisp0](lisp/lisp0.asm), which
+runs [boot.lisp](boot/boot.lisp) to compile `src/*.blade`. This first pass
+ignores proofs and purity. Dev and Release must each rebuild byte for byte.
+This tests reproducibility, not correctness.
 
 ```sh
 ./check.sh --built build >build/audit.txt
 ./test.sh --full
 ```
 
-[check.sh](check.sh) compares Dev and Release reports. [test.sh](test.sh)
-bootstraps again. Expect diagnostics from negative tests and a final `PASS`.
-These scripts also use `rm`, `mktemp`, `cp`, `cat`, `dd`, `grep`, `ln` and `wc`.
-Tests need `/proc` and about 800 MB for the largest workload.
-
-## Guides
-
-- Declare an [algebraic effect](docs/language.md#effects-and-handlers) with
-  `(effect ...)`, request it in `(uses ...)` and bind it with `(handle ...)`.
-  [Specialization](docs/architecture.md#effect-specialization) emits direct calls.
-- [Stage a Hiccup template](examples/html_template/README.md) to generate a
-  renderer that writes UTF-8 fragments with [Html](src/std/html.blade).
-- Build a Multiboot2 guest in the [`(pure)`](docs/architecture.md#sans-io) module MetalImage.
-  [Metal](examples/README.md#inspect-a-multiboot2-guest) handles Linux I/O.
-
-## Measurements
-
-Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,994 bytes.
-
-At `bb27787`, `blade0` was 616,767 bytes. Dev (501,355 bytes) and Release
-(500,704 bytes) rebuilt byte for byte. The audit proved 432 clauses
-(68 compiler, 364 library). On a 2.90 GHz Xeon, median times were 11.42 s
-for the full suite with only the 12 tools above and 18.5 ms for [TVal](src/tval.blade)
-to verify the Release compiler itself, down from 32.4 ms at `69e30bf`.
+`check.sh` checks formatting, imports, seed sizes and agreement between Dev
+and Release audits. The full suite bootstraps again. Expect diagnostics
+from negative tests and a final `PASS`. Tests need `/proc`, about 800 MB and
+`rm`, `mktemp`, `cp`, `cat`, `dd`, `grep`, `ln` and `wc`. Run
+`./bench/scoreboard.sh --cache` for cold and cached build times. The separate
+[reference suites](test/run_all.py) require Python, Make and C compilers.

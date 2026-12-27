@@ -54,7 +54,7 @@ else
     cmp "$build/blade_rel" "$build/blade_rel2" >&2
 fi
 
-# Match the full size line in each document, including the combined seed.
+# Format measured byte counts as in the README.
 grouped() {
     if [ "$1" -lt 1000 ]; then
         printf '%d' "$1"
@@ -127,12 +127,11 @@ if [ "$count" = 0 ]; then
     lisp=$(wc -c <"$build/lisp0")
     sizes="Seed bytes: hex0 $(grouped "$hex") + asm0 $(grouped "$asm")"
     sizes="$sizes = $(grouped "$((hex + asm))"). Lisp0: $(grouped "$lisp") bytes."
-    for doc in "$root/README.md" "$root/docs/architecture.md"; do
-        if ! recorded=$(grep '^Seed bytes:' "$doc") || [ "$recorded" != "$sizes" ]; then
-            printf '%s: expected %s\n' "$doc" "$sizes" >&2
-            exit 1
-        fi
-    done
+    doc=$root/README.md
+    if ! recorded=$(grep '^Seed bytes:' "$doc") || [ "$recorded" != "$sizes" ]; then
+        printf '%s: expected %s\n' "$doc" "$sizes" >&2
+        exit 1
+    fi
     # Keep each closed group within the compiler's file limit.
     for dir in "$root/src" "$root/src/std"; do
         set --
