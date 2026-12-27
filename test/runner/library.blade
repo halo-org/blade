@@ -1,0 +1,827 @@
+(module LibraryCases
+  (export library)
+  (import Process NativeTest Lex Parse Io)
+
+  (struct Suite
+    (name (slice u8))
+    (module-name (slice u8))
+    (minimum-controls u64)
+    (lib (slice u8))
+    (driver (slice u8))
+    (deps (slice u8))
+    (modes (slice u8))
+    (tiers (slice u8))
+    (functions (slice u8))
+    (runs u64)
+    (audits u64)
+    (step-cuts u64)
+    (stacks u64)
+    (controls u64))
+
+  (struct Source
+    (data (slice u8))
+    (nodes (slice Node)))
+
+  (fn source (params (file (slice u8))) Source
+    (uses linux (read file))
+    (bounds (stack 65536) (heap 3145728) (steps 72057594037927936))
+
+    (body
+      (let data (load file))
+      (let tokens (view-as Token (mmap 393216)))
+      (let nodes (view-as Node (mmap 655360)))
+      (let count (parse (window tokens 0 (lex data tokens)) nodes))
+      (call need (> count 0) file)
+      (return (Source data (window nodes 0 count)))))
+
+  (fn spelling (params (src Source) (i u64)) (slice u8)
+    (uses (read src))
+    (bounds (stack 256) (steps 128))
+
+    (body
+      (let node (at src.nodes i))
+      (return (window src.data node.start node.size))))
+
+  (fn filename (params (stem (slice u8))) (slice u8)
+    (uses linux (read stem))
+    (bounds (stack 2048) (heap 8192) (steps 1099511627776))
+
+    (body
+      (return (join "src/std/" (join stem ".blade")))))
+
+  (fn select-suite (params (plan (ref Suite)) (name (slice u8))) unit
+    (uses linux (write plan) (read name))
+    (bounds (stack 8192) (heap 2097152) (steps 9007199254740992))
+
+    (body
+      (var input Cursor (Cursor (load "test/runner/library.cases")))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (var row Cursor (Cursor (split (ref input) 10)))
+          (when (same name (split (ref row) 124))
+            (body
+              (call need (== (len plan.name) 0) "duplicate library suite")
+              (set! plan.name name)
+              (set! plan.module-name (split (ref row) 124))
+              (set! plan.lib (filename (split (ref row) 124)))
+              (set! plan.driver (join "test/blade/std_" (join name ".blade")))
+              (var deps Cursor (Cursor (split (ref row) 124)))
+              (while (> (len deps.data) 0)
+                (decreases (len deps.data))
+                (body
+                  (set! plan.deps (args plan.deps (filename (next-item (ref deps)))))))
+
+              (set! plan.modes (split (ref row) 124))
+              (set! plan.tiers (split (ref row) 124))
+              (set! plan.minimum-controls (decimal (split (ref row) 124)))
+              (set! plan.functions row.data)))))
+
+      (call need (> (len plan.modes) 0) name)
+      (return unit)))
+
+  (fn compile-mode (params (mode (slice u8))) (slice u8)
+    (uses linux (read mode))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (body
+      (when (same mode "dev") (body (return "build/blade1 --mode=dev")))
+      (when (same mode "build") (body (return "build/blade_rel build")))
+      (when (same mode "trace") (body (return "build/blade_rel --mode=trace")))
+      (call need (or (same mode "release") (same mode "tuned")) mode)
+      (return "build/blade_rel --mode=release")))
+
+  (fn audit-pair (params (session (ref Launch)) (command (slice u8))) (slice u8)
+    (uses linux (write session) (read command))
+    (bounds (stack 65536) (heap 2097152) (steps 36028797018963968))
+
+    (body
+      (call execute session (args release command) 0)
+      (let first (join session.output ""))
+      (call execute session (args dev command) 0)
+      (call require session (same first session.output) "audit reports differ")
+      (return first)))
+
+  (fn check-summary (params (status (slice u8))) unit
+    (uses linux (read status))
+    (bounds (stack 8192) (steps 36028797018963968))
+
+    (body
+      (var data Cursor (Cursor status))
+      (var seen u64 0)
+      (while (> (len data.data) 0)
+        (decreases (len data.data))
+        (body
+          (var row Cursor (Cursor (split (ref data) 10)))
+          (when (== (find row.data "proved_clauses=") 0)
+            (body
+              (var keys Cursor
+                (Cursor
+                  "proved_clauses unproved_clauses unproved_export_clauses unproved_bounds"))
+              (while (> (len keys.data) 0)
+                (decreases (len keys.data))
+                (body
+                  (call need
+                    (same (split (ref row) 61) (next-item (ref keys)))
+                    "audit summary label")
+                  (let value (next-item (ref row)))
+                  (call decimal value)
+                  (call need (or (== (len value) 1) (!= (at value 0) 48)) value)))
+
+              (call need (== (len row.data) 0) "extra audit field")
+              (set! seen (+ seen 1))))))
+
+      (return (need (== seen 1) "missing or duplicate audit summary"))))
+
+  (fn check-sources (params (session (ref Launch)) (files (slice u8))) (slice u8)
+    (uses linux (write session) (read files))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let checked-release (load release))
+      (call need (same (load dev) (load "build/blade2")) "Dev fixed point")
+      (call need (same checked-release (load "build/blade_rel0")) "Release from Dev")
+      (call need (same checked-release (load "build/blade_rel2")) "Release fixed point")
+      (call execute session (args "build/blade_rel check" files) 0)
+      (call execute session (args "build/blade_rel core" files) 0)
+      (var paths Cursor (Cursor files))
+      (while (> (len paths.data) 0)
+        (decreases (len paths.data))
+        (body
+          (let file (next-item (ref paths)))
+          (call execute session (args "build/blade_rel fmt" file) 0)
+          (call require session
+            (same (load file) session.output) "noncanonical fixture")))
+
+      (let audit (audit-pair session (args "audit" files)))
+      (var rows Cursor (Cursor audit))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let line (split (ref rows) 10))
+          (when (== (find line "trust ") 0)
+            (body
+              (call require session (not (has line "(external ")) line)))
+          (when (== (find line "module ") 0)
+            (body
+              (call require session (not (exact-line rows.data line)) line)))))
+
+      (call check-summary (audit-pair session (args "audit --status" files)))
+      (return audit)))
+
+  (fn build-image
+    (params (session (ref Launch)) (command (slice u8)) (image (slice u8))) unit
+    (uses linux (write session) (read command image))
+    (bounds (stack 65536) (heap 65536) (steps 36028797018963968))
+
+    (body
+      (let file (path session image))
+      (call remove file)
+      (call execute session (args command (args "-o" image)) 0)
+      (return (fresh session file))))
+
+  (fn run-images (params (session (ref Launch)) (plan (ref Suite)) (files (slice u8)))
+    unit
+    (uses linux (write session plan) (read files))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let name plan.name)
+      (var flags (slice u8) "--nonfunc")
+      (when
+        (or
+          (same name "html")
+          (same name "cbor")
+          (same name "resp")
+          (same name "config")
+          (same name "trace")
+          (same name "h2frame"))
+        (body
+          (set! flags "--nonfunc --invariants")))
+      (when (or (same name "http1") (same name "mux"))
+        (body
+          (set! flags "--invariants --nonfunc")))
+      (var modes Cursor (Cursor plan.modes))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let mode (next-item (ref modes)))
+          (let compiler (compile-mode mode))
+          (var inputs (slice u8) files)
+          (when (and (same name "uri") (same mode "dev"))
+            (body
+              (set! inputs (args plan.driver plan.lib))))
+          (call build-image session (args (args compiler flags) inputs) "@/test")
+          (when (or (same name "html") (same name "checksum"))
+            (body
+              (call build-image session (args compiler files) "@/plain")
+              (call require session
+                (same (load (path session "@/test")) (load (path session "@/plain")))
+                "strict image differs")))
+          (when (not (same mode "tuned"))
+            (body
+              (call execute session "build/blade1 verify @/test" 0)
+              (call execute session "build/blade_rel verify @/test" 0)
+              (set! plan.audits (+ plan.audits 2))))
+          (call execute session "@/test" 0)
+          (set! plan.runs (+ plan.runs 1))))
+
+      (return unit)))
+
+  (fn reject
+    (params
+      (session (ref Launch))
+      (command (slice u8))
+      (status u64)
+      (reason (slice u8))) unit
+    (uses linux (write session) (read command reason))
+    (bounds (stack 65536) (heap 32768) (steps 36028797018963968))
+
+    (body
+      (let file (path session "@/rejected"))
+      (call no-output session file)
+      (call execute session (args command "-o @/rejected") status)
+      (call no-output session file)
+      (when (== status 53)
+        (body
+          (return (require session (exact-line session.errors reason) reason))))
+      (return (require session (has session.errors reason) reason))))
+
+  (fn replace (params (data (slice u8)) (pos u64) (n u64) (new (slice u8))) (slice u8)
+    (uses linux (read data new))
+    (bounds (stack 2048) (heap 1048576) (steps 1099511627776))
+
+    (body
+      (let out (mmap (+ (- (len data) n) (len new))))
+      (call append out 0 (window data 0 pos))
+      (call append out (append out pos new) (rest data (+ pos n)))
+      (return out)))
+
+  (fn lower (params (session (ref Launch)) (src Source) (id u64) (cost (slice u8))) unit
+    (uses linux (read session src cost))
+    (bounds (stack 8192) (heap 2097152) (steps 36028797018963968))
+
+    (body
+      (var index u64 0)
+      (for i (+ id 2) (field (at src.nodes id) end)
+        (body
+          (when (== (field (at src.nodes i) kind) Tok.Bounds)
+            (body
+              (for j (+ i 1) (field (at src.nodes i) end)
+                (body
+                  (when (same cost (spelling src j))
+                    (body
+                      (call need (== index 0) cost)
+                      (set! index (+ j 1))))))))))
+
+      (when (same cost "ensures")
+        (body
+          (for i (+ id 2) (field (at src.nodes id) end)
+            (body
+              (when (== (field (at src.nodes i) kind) Tok.Ensures)
+                (body
+                  (call need
+                    (and
+                      (same (spelling src (+ i 1)) "<=")
+                      (same (spelling src (+ i 2)) "result")) cost)
+                  (set! index (+ i 3))))))))
+      (call need
+        (and (> index 0) (== (field (at src.nodes index) kind) Tok.Integer)) cost)
+      (let n (decimal (spelling src index)))
+      (call need (> n 0) cost)
+      (let node (at src.nodes index))
+      (var digits (array u8 20))
+      (let value (window digits 0 (u64-to-dec digits (- n 1))))
+      (return
+        (save
+          (path session "@/short.blade")
+          (replace src.data node.start node.size value)))))
+
+  (fn check-budget
+    (params
+      (session (ref Launch))
+      (plan (ref Suite))
+      (src Source)
+      (id u64)
+      (files (slice u8))) unit
+    (uses linux (write session plan) (read src files))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let name (spelling src (+ id 1)))
+      (var flags (slice u8) "--nonfunc")
+      (when (or (same plan.name "html") (same plan.name "h2frame"))
+        (body
+          (set! flags "--nonfunc --invariants")))
+      (when (same plan.name "http1") (body (set! flags "--invariants --nonfunc")))
+      (when (same plan.name "dns")
+        (body
+          (call lower session src id "ensures")
+          (call execute session "build/blade_rel audit --strict @/short.blade" 6)
+          (call require session
+            (has session.errors (join "Unproved VC: ensures " (join name ":"))) name)
+          (set! plan.controls (+ plan.controls 1))))
+      (call lower session src id "steps")
+      (var tiers Cursor (Cursor plan.tiers))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let compiler (compile-mode (next-item (ref tiers))))
+          (call reject session
+            (args (args compiler flags) files) 53
+            (args "steps budget:" name))
+          (set! plan.step-cuts (+ plan.step-cuts 1))))
+
+      (when (or (same plan.name "uri") (same plan.name "checksum"))
+        (body
+          (return unit)))
+      (call lower session src id "stack")
+      (set! tiers.data plan.tiers)
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (let command (args (args (compile-mode tier) flags) files))
+          (if (same tier "build")
+            (body
+              (call reject session command 8 "CFG peak requires"))
+            (body
+              (call build-image session command "@/short")
+              (let compiler (select (same tier "dev") dev release))
+              (call execute session (args compiler "verify @/short") 8)
+              (call no-output session (path session "@/rejected"))
+              (call require session (has session.errors "CFG peak requires") name)))
+          (set! plan.stacks (+ plan.stacks 1))))
+
+      (return unit)))
+
+  (fn budgets
+    (params (session (ref Launch)) (plan (ref Suite)) (src Source) (driver bool)) unit
+    (uses linux (write session plan) (read src))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (var files (slice u8) (args plan.deps (args "@/short.blade" plan.driver)))
+      (when driver (body (set! files (args plan.lib "@/short.blade"))))
+      (var functions Cursor (Cursor plan.functions))
+      (var seen u64 0)
+      (while (> (len functions.data) 0)
+        (decreases (len functions.data))
+        (body
+          (let name (next-item (ref functions)))
+          (let all (same name "*"))
+          (var count u64 0)
+          (for i 0 (len src.nodes)
+            (body
+              (when
+                (and
+                  (== (field (at src.nodes i) kind) Tok.Fn)
+                  (or all (same (spelling src (+ i 1)) name)))
+                (body
+                  (call check-budget session plan src i files)
+                  (set! count (+ count 1))))))
+
+          (if all
+            (body
+              (call need (== count (lines src.data "  (fn ")) "function count"))
+            (body
+              (call need (== count 1) name)))
+          (set! seen (+ seen count))))
+
+      (when (same plan.name "checksum")
+        (body
+          (call need (== seen 17) "checksum bounds")))
+      (when (same plan.name "cbor")
+        (body
+          (call need (== (+ plan.step-cuts plan.stacks) (* seen 4)) "cbor bounds")))
+      (return unit)))
+
+  (fn edit-source
+    (params (src Source) (scope (slice u8)) (needle (slice u8)) (new (slice u8)))
+    (slice u8)
+    (uses linux (read src scope needle new))
+    (bounds (stack 8192) (heap 1048576) (steps 36028797018963968))
+
+    (body
+      (var start u64 0)
+      (var stop u64 (len src.data))
+      (when (not (same scope "*"))
+        (body
+          (for i 0 (len src.nodes)
+            (body
+              (let node (at src.nodes i))
+              (when (and (== node.kind Tok.Fn) (same scope (spelling src (+ i 1))))
+                (body
+                  (call need (== start 0) scope)
+                  (set! start node.start)
+                  (when (< node.end (len src.nodes))
+                    (body
+                      (set! stop (field (at src.nodes node.end) start))))))))
+
+          (call need (> start 0) scope)))
+      (let region (window src.data start (- stop start)))
+      (let pos (find region needle))
+      (call need (< pos (len region)) needle)
+      (call need (not (has (rest region (+ pos 1)) needle)) needle)
+      (let replacement (select (same new "-") "" new))
+      (return (replace src.data (+ start pos) (len needle) replacement))))
+
+  (fn edits (params (session (ref Launch)) (plan (ref Suite)) (src Source)) unit
+    (uses linux (write session plan) (read src))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let name plan.name)
+      (let files (args plan.deps (args "@/edit.blade" plan.driver)))
+      (let double (or (same name "mux") (same name "config") (same name "trace")))
+      (var table Cursor (Cursor (load "test/runner/library.edits")))
+      (while (> (len table.data) 0)
+        (decreases (len table.data))
+        (body
+          (var row Cursor (Cursor (split (ref table) 10)))
+          (when (same name (split (ref row) 124))
+            (body
+              (let scope (split (ref row) 124))
+              (let needle (split (ref row) 124))
+              (let new (split (ref row) 124))
+              (let data (edit-source src scope needle new))
+              (when (not (same name "h2frame"))
+                (body
+                  (call need (== (lines src.data needle) 1) needle)))
+              (call save (path session "@/edit.blade") data)
+              (var reason (slice u8) "Unproved VC: struct invariant ")
+              (when (not (same scope "*"))
+                (body
+                  (set! reason (join reason (join scope ":")))))
+              (when (> (len row.data) 0) (body (set! reason row.data)))
+              (let status (select (has reason "pure:") 56 6))
+              (for pass 0 2
+                (body
+                  (var mode (slice u8) (select (== pass 0) "dev" "build"))
+                  (var flags (slice u8) "--nonfunc --invariants")
+                  (when (same name "http1")
+                    (body
+                      (set! flags "--invariants --nonfunc")))
+                  (when (same name "resp") (body (set! flags "--invariants")))
+                  (when double
+                    (body
+                      (set! mode "build")
+                      (set! flags (select (== pass 0) "--invariants" "--nonfunc"))))
+                  (call reject session
+                    (args (args (compile-mode mode) flags) files) status reason)
+                  (set! plan.controls (+ plan.controls 1))))))))
+
+      (return unit)))
+
+  (fn misuse (params (session (ref Launch)) (plan (ref Suite))) unit
+    (uses linux (write session plan))
+    (bounds (stack 131072) (heap 2097152) (steps 1152921504606846976))
+
+    (body
+      (let file (path session "@/caller.blade"))
+      (let compiler "build/blade_rel build --nonfunc")
+      (let files (args plan.lib file))
+      (when (same plan.name "collections")
+        (body
+          (call save file
+            "(module Short (export main) (import Collections) (fn main (params) u64 (bounds (stack 256) (heap 0) (steps 64)) (spec (ensures (== result 0))) (body (var words (array u64 1)) (assert (== (bit-count words) 0)) (return 0))))")
+          (call build-image session (args "build/blade_rel build" files) "@/control")
+          (call execute session "@/control" 0)
+          (call reject session (args compiler files) 53 "steps budget: main")
+          (set! plan.controls (+ plan.controls 1))))
+      (when (same plan.name "trace")
+        (body
+          (for i 0 2
+            (body
+              (let prefix
+                "(module Capacity (export main) (import Trace) (fn main (params) u64 (bounds (stack 65792) (heap 0) (steps 128)) (body (var data (array u8 ")
+              (let size (select (== i 0) "63" "65536"))
+              (call save file
+                (join prefix
+                  (join size ")) (let ring (trace-init data true)) (return 0))))")))
+              (call build-image session (args compiler files) "@/limit")
+              (call execute session "@/limit" 255)
+              (set! plan.controls (+ plan.controls 1))))))
+      (when (same plan.name "uri")
+        (body
+          (call save file
+            "(module Misuse (export main) (import Uri) (fn invalid (params (s (slice u8)) (out (ref UriParts))) u64 (uses (read s) (write out)) (bounds (stack 2048) (steps 20000000)) (spec (ensures (== result 0))) (body (let x (at s (parse-uri s out))) (return 0))) (fn main (params) u64 (bounds (stack 8192) (steps 30000000)) (body (var p UriParts) (return (invalid \"x\" (ref p))))))")
+          (call execute session (args "build/blade_rel fmt" file) 0)
+          (call save file session.output)
+          (var modes Cursor (Cursor plan.modes))
+          (while (> (len modes.data) 0)
+            (decreases (len modes.data))
+            (body
+              (let cmd (args (compile-mode (next-item (ref modes))) "--nonfunc"))
+              (call reject session
+                (args cmd (args file plan.lib)) 6 "Unproved VC: slice index invalid:")
+              (set! plan.controls (+ plan.controls 1))))))
+      (return unit)))
+
+  (fn no-capabilities (params (data (slice u8))) bool
+    (uses (read data))
+    (bounds (stack 2048) (steps 36028797018963968))
+
+    (body
+      (return (not (or (has data "linux") (has data "(axiom") (has data "(trust"))))))
+
+  (fn empty-heap (params (src Source)) bool
+    (uses (read src))
+    (bounds (stack 2048) (steps 36028797018963968))
+
+    (body
+      (for i 0 (len src.nodes)
+        (body
+          (when
+            (and
+              (== (field (at src.nodes i) kind) Tok.Heap)
+              (not (same (spelling src (+ i 1)) "0")))
+            (body
+              (return false)))))
+
+      (return true)))
+
+  (fn trust-order (params (view (slice u8))) bool
+    (uses (read view))
+    (bounds (stack 2048) (steps 36028797018963968))
+
+    (body
+      (var rows Cursor (Cursor view))
+      (var expected Cursor
+        (Cursor "trust Utf8\ntrust WebSocket\ntrust TestWebSocket\n"))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let line (split (ref rows) 10))
+          (when (== (find line "trust ") 0)
+            (body
+              (when (not (same line (split (ref expected) 10)))
+                (body
+                  (return false)))))))
+
+      (return (== (len expected.data) 0))))
+
+  (fn evidence
+    (params (session (ref Launch)) (plan (ref Suite)) (src Source) (audit (slice u8)))
+    unit
+    (uses linux (write session) (read plan src audit))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let name plan.name)
+      (let libs (args plan.deps plan.lib))
+      (let trust (args "trust" plan.module-name))
+      (call require session (exact-line audit trust) trust)
+      (when (same name "websocket")
+        (body
+          (call require session
+            (and (trust-order audit) (no-capabilities audit)) "WebSocket trust chain")))
+      (when (or (same name "http1") (same name "mux"))
+        (body
+          (call execute session (args "build/blade_rel audit" plan.lib) 0)
+          (call require session
+            (and (exact-line session.output trust) (no-capabilities src.data)) name)
+          (when (same name "mux")
+            (body
+              (call require session
+                (and
+                  (no-capabilities session.output)
+                  (has session.output "(inv (<= self.tx 64) (<= self.rx 64))")
+                  (has session.output "(inv (<= self.buffered 66))")) "Mux bounds")))))
+      (when (same name "uri")
+        (body
+          (call execute session
+            (args "build/blade_rel audit --status" (args plan.driver plan.lib)) 0)
+          (return
+            (require session
+              (== (lines session.output "ensures [proved] (<= result (len s))") 2)
+              name))))
+      (when
+        (or
+          (same name "dns")
+          (same name "html")
+          (same name "h2frame")
+          (same name "resp")
+          (same name "config")
+          (same name "cbor"))
+        (body
+          (call execute session (args "build/blade_rel audit --status" libs) 0)))
+      (when (same name "html")
+        (body
+          (var rows Cursor (Cursor session.output))
+          (while (> (len rows.data) 0)
+            (decreases (len rows.data))
+            (body
+              (let line (split (ref rows) 10))
+              (when (and (== (find line "pure Html ") 0) (has line " Html.html-open "))
+                (body
+                  (return unit)))))
+
+          (return (require session false "missing pure html-open"))))
+      (when (same name "h2frame")
+        (body
+          (call require session
+            (has session.output "ensures [proved] (<= result 16777215)") name)
+          (call require session
+            (has session.output "requires [proved] (== (len p) 4)") name)
+          (call require session
+            (has session.output "ensures [proved] (<= result 0xffffffff)") name)))
+      (when (same name "resp")
+        (body
+          (call require session (exact-line audit "trust TestResp") name)
+          (call require session
+            (== (lines session.output "  ensures [proved] (<= result 65535)") 3) name)))
+      (when (same name "dns")
+        (body
+          (let status (join session.output ""))
+          (call require session (== (lines status "ensures [proved]") 9) name)
+          (call execute session (args "build/blade1 audit --strict" plan.lib) 0)
+          (call require session (same session.output status) "strict DNS posts")))
+      (when (or (same name "cbor") (same name "config"))
+        (body
+          (call require session (and (no-capabilities src.data) (empty-heap src)) name)
+          (if (same name "cbor")
+            (body
+              (call require session
+                (exact-line session.output "export fn Cbor.cbor-valid") name))
+            (body
+              (call require session
+                (not (or (has src.data "(mmap ") (has src.data "(syscall"))) name)
+              (call require session
+                (has session.output "ensures [proved] (<= result 5)") name)))))
+      (return unit)))
+
+  (fn calls (params (src Source) (target (slice u8))) u64
+    (uses (read src target))
+    (bounds (stack 2048) (steps 36028797018963968))
+
+    (body
+      (var count u64 0)
+      (for i 0 (len src.nodes)
+        (body
+          (when
+            (and
+              (== (field (at src.nodes i) kind) Tok.Call)
+              (same (spelling src (+ i 1)) target))
+            (body
+              (set! count (+ count 1))))))
+
+      (return count)))
+
+  (fn appendix (params (src Source)) u64
+    (uses linux (read src))
+    (bounds (stack 4096) (steps 36028797018963968))
+
+    (body
+      (var inside bool false)
+      (var count u64 0)
+      (var accepted u64 0)
+      (for i 0 (len src.nodes)
+        (body
+          (let k (field (at src.nodes i) kind))
+          (when (== k Tok.Fn)
+            (body
+              (set! inside (same (spelling src (+ i 1)) "appendix"))))
+          (when (and inside (== k Tok.Call) (same (spelling src (+ i 1)) "vector"))
+            (body
+              (set! count (+ count 1))
+              (when (== (field (at src.nodes (+ i 3)) kind) Tok.True)
+                (body
+                  (set! accepted (+ accepted 1))))))))
+
+      (call need (and (== count 82) (== accepted 37)) "CBOR Appendix A")
+      (return count)))
+
+  (fn metric (params (label (slice u8)) (value u64)) unit
+    (uses linux (read label))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (body
+      (call need (> value 0) label)
+      (call write 1 label)
+      (call report value)
+      (return unit)))
+
+  (fn totals (params (plan (ref Suite)) (vectors Source)) unit
+    (uses linux (read plan vectors))
+    (bounds (stack 8192) (steps 1152921504606846976))
+
+    (body
+      (let name plan.name)
+      (let controls (+ plan.controls plan.step-cuts plan.stacks))
+      (call need (>= controls plan.minimum-controls) "missing negative controls")
+      (cond
+        (on (same name "checksum")
+          (body
+            (let prefixes (* plan.runs 4 513))
+            (call metric "checksum_vectors=" (* plan.runs 4 4))
+            (call metric " checksum_prefixes=" prefixes)
+            (call metric " checksum_splits=" (/ (* prefixes 514) 2))
+            (call metric " checksum_controls=" controls)))
+        (on (or (same name "json") (same name "sexpr") (same name "html"))
+          (body
+            (call metric (join name "_images=") plan.runs)
+            (call write 1 " ")
+            (call metric (join name "_step_controls=") plan.step-cuts)
+            (call write 1 " ")
+            (call metric (join name "_stack_controls=") plan.stacks)
+            (when (same name "html")
+              (body
+                (call metric " html_controls=" plan.controls)))))
+        (on (same name "csv")
+          (body
+            (call metric "csv_values=256 csv_splits=" (+ 4 3 12 8 6))
+            (call metric " csv_controls=" controls)))
+        (on (same name "utf8")
+          (body
+            (let vectors (+ 27 77 (* 3 192)))
+            (call metric "utf8_code_points=1114112 utf8_checks=" (+ (* 3 vectors) 11))
+            (call metric " utf8_controls=" controls)))
+        (on (same name "h2frame")
+          (body
+            (let invalid (calls vectors "bad"))
+            (call need (== invalid 36) "H2 negative cases")
+            (call metric
+              "h2frame_splits=184 h2frame_schedules=257 h2frame_preface_errors=24 h2frame_invalid="
+              invalid)
+            (call metric " h2frame_verifications=" plan.audits)
+            (call metric " h2frame_controls=" controls)))
+        (on (same name "cbor")
+          (body
+            (call metric "cbor_appendix=" (appendix vectors))
+            (call metric " cbor_mutations=" (+ (* 2 256) (* 6 4)))
+            (call metric " cbor_bound_controls=" controls)))
+        (on (same name "http1")
+          (body
+            (call metric "http1_images=" plan.runs)
+            (call metric " http1_audits=" plan.audits)
+            (call metric " http1_controls=" controls)))
+        (on (same name "dns")
+          (body
+            (call metric "dns_wire_cases=" (* 65536 (+ 1 1 5)))
+            (call metric " dns_posts=9 dns_audits=" plan.audits)
+            (call metric " dns_controls=" controls)))
+        (on (same name "resp")
+          (body
+            (call metric
+              "resp_splits=140 resp_schedules=65 resp_truncations=111 resp_octets=256 resp_audits="
+              plan.audits)
+            (call metric " resp_controls=" controls)))
+        (on (same name "uri")
+          (body
+            (call metric "uri_runs=" plan.runs)
+            (call metric " uri_controls=" controls)))
+        (on (same name "config")
+          (body
+            (call metric "config_runs=" plan.runs)
+            (call metric " config_audits=" plan.audits)
+            (call metric " config_raw_bytes=256 config_controls=" controls)))
+        (on (same name "websocket")
+          (body
+            (call metric "ws_splits=135 ws_roundtrips=" (calls vectors "roundtrip"))
+            (call metric " ws_rejections=" (calls vectors "malformed"))
+            (call metric " ws_controls=" controls)))
+        (on (same name "mux")
+          (body
+            (call metric
+              "mux_splits=2272 mux_transfers=4096 mux_bad_frames=18 mux_audits="
+              plan.audits)
+            (call metric " mux_controls=" controls)))
+        (on (same name "trace")
+          (body
+            (call metric "trace_positions=" (* 67 33))
+            (call metric " trace_bit_flips=512 trace_truncations=64 trace_controls="
+              controls)))
+        (on (or (same name "compress") (same name "collections"))
+          (body
+            (let key (select (same name "compress") "compress" "collection"))
+            (call metric (join key "_runs=") plan.runs)
+            (call write 1 " ")
+            (call metric (join key "_audits=") plan.audits)
+            (call write 1 " ")
+            (call metric (join key "_controls=") controls)))
+        (body
+          (call need false name)))
+      (call write 1 "\n")
+      (return unit)))
+
+  (fn library (params (session (ref Launch)) (name (slice u8))) unit
+    (uses linux (write session) (read name))
+    (bounds (stack 524288) (heap 2147483648) (steps 18446744073709551615))
+
+    (body
+      (var suite Suite)
+      (let plan (ref suite))
+      (call select-suite plan name)
+      (let files (args plan.deps (args plan.lib plan.driver)))
+      (let audit (check-sources session files))
+      (let lib (source plan.lib))
+      (let vectors (source plan.driver))
+      (call evidence session plan lib audit)
+      (call run-images session plan files)
+      (call budgets session plan lib false)
+      (when (same name "html") (body (call budgets session plan vectors true)))
+      (call edits session plan lib)
+      (call misuse session plan)
+      (call totals plan vectors)
+      (return unit))))

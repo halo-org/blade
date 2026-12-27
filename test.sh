@@ -5,8 +5,8 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 case $#:${1:-} in
     0:) groups='common checksums' ;;
-    1:--full) groups='core ct x25519 streams formats signatures tokens kdf library
-                     audits replay compiler parity targets checksums' ;;
+    1:--full) groups='core platform ct x25519 streams formats signatures tokens kdf library
+                     audits caches replay schedules compiler parity targets checksums' ;;
     *) echo "usage: ./test.sh [--full]" >&2; exit 1 ;;
 esac
 
@@ -69,6 +69,12 @@ check() {
     run "$2" "$3" "./test/blade/check_$1.sh" build
 }
 
+# Native tables share a verified runner, not a workspace or output image.
+native() {
+    run "$2" "$3" "$tmp/runner" "$1" "$tmp/$1"
+    : >"$tmp/$1.ran"
+}
+
 common() {
     run 'CLI' 'checks controls' ./test/test_cli_native.sh build
     run 'hex0/asm0' seed_checks ./test/blade/check_seed.sh
@@ -94,6 +100,9 @@ core() {
     for field in $output; do
         case $field in native_ct_full_verified=*) printf '    standalone Dev subset: %s\n' "$field";; esac
     done
+}
+
+platform() {
     check std_cli 'std module discovery' std_cli_checks
     check cli_errors 'CLI exit contracts' cli_exit_controls
     check effects 'effect specialization' 'effects_checks effects_controls'
@@ -131,13 +140,13 @@ streams() {
 }
 
 formats() {
-    check checksum 'streaming checksums' \
+    native checksum 'streaming checksums' \
         'checksum_vectors checksum_prefixes checksum_splits checksum_controls'
-    check json 'streaming JSON' 'json_images json_step_controls json_stack_controls'
-    check h2frame 'HTTP/2 binary framing' 'h2frame_splits h2frame_schedules h2frame_preface_errors
+    native json 'streaming JSON' 'json_images json_step_controls json_stack_controls'
+    native h2frame 'HTTP/2 binary framing' 'h2frame_splits h2frame_schedules h2frame_preface_errors
         h2frame_invalid h2frame_verifications h2frame_controls'
-    check sexpr 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls'
-    check html 'HTML fragments' 'html_images html_step_controls html_stack_controls html_controls'
+    native sexpr 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls'
+    native html 'HTML fragments' 'html_images html_step_controls html_stack_controls html_controls'
     check bytes 'byte slices' 'bytes_runs bytes_controls'
     check blake2s 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths'
@@ -166,23 +175,23 @@ library() {
     check html_template 'staged HTML' 'html_template_trials html_template_rejections html_template_budgets'
     check portable 'portable filters' 'portable_checks portable_runs portable_v8_runs'
     printf '    %s\n' "$output"
-    check utf8 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls'
-    check http1 'sans-IO HTTP/1.1' 'http1_images http1_audits http1_controls'
-    check dns 'DNS wire codec' 'dns_wire_cases dns_posts dns_audits dns_controls'
-    check cbor 'RFC 8949 CBOR' 'cbor_appendix cbor_mutations cbor_bound_controls'
-    check websocket 'RFC 6455 WebSocket' 'ws_splits ws_roundtrips ws_rejections ws_controls'
-    check resp 'RESP2 and RESP3' \
+    native utf8 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls'
+    native http1 'sans-IO HTTP/1.1' 'http1_images http1_audits http1_controls'
+    native dns 'DNS wire codec' 'dns_wire_cases dns_posts dns_audits dns_controls'
+    native cbor 'RFC 8949 CBOR' 'cbor_appendix cbor_mutations cbor_bound_controls'
+    native websocket 'RFC 6455 WebSocket' 'ws_splits ws_roundtrips ws_rejections ws_controls'
+    native resp 'RESP2 and RESP3' \
         'resp_splits resp_schedules resp_truncations resp_octets resp_audits resp_controls'
-    check csv 'RFC 4180 CSV' 'csv_values csv_splits csv_controls'
-    check uri 'URI references' 'uri_runs uri_controls'
-    check config 'bounded configuration' 'config_runs config_audits config_raw_bytes config_controls'
-    check compress 'LZ77 blocks' 'compress_runs compress_audits compress_controls'
+    native csv 'RFC 4180 CSV' 'csv_values csv_splits csv_controls'
+    native uri 'URI references' 'uri_runs uri_controls'
+    native config 'bounded configuration' 'config_runs config_audits config_raw_bytes config_controls'
+    native compress 'LZ77 blocks' 'compress_runs compress_audits compress_controls'
     check sort_u64 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls'
-    check collections 'bounded collections' 'collection_runs collection_audits collection_controls'
+    native collections 'bounded collections' 'collection_runs collection_audits collection_controls'
     check timer 'virtual clock and timers' 'timer_images timer_audits timer_controls'
-    check trace 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls'
+    native trace 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls'
     check btree 'ordered B-tree' 'btree_ops btree_audits btree_controls'
-    check mux 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls'
+    native mux 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls'
     check property 'property testing' 'property_checks property_replays property_rejected'
     check bytering 'byte ring invariants' 'bytering_states bytering_audits bytering_controls'
     check async_io 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes'
@@ -199,6 +208,9 @@ audits() {
     run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
     run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
     run 'optimizer edges' 'opt_edge_checks opt_edge_controls' ./test/blade/check_opt_edges.sh build/blade_rel
+}
+
+caches() {
     run 'proof cache' 'cache_checks cache_controls' ./test/proof_cache.sh --check build
     run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
     check cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
@@ -213,6 +225,9 @@ replay() {
     check tval_units 'native audit units' tval_unit_checks
     check verify_sweep 'native audit sweep' 'certified_images gap_cases tampered_images'
     check grammar_table 'grammar tables' 'grammar_bytes grammar_controls'
+}
+
+schedules() {
     check consensus 'consensus DST' 'consensus_ticks consensus_audits consensus_controls'
     check dst 'DST replay' 'replay_deterministic replayed replay_controls'
     run 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls' \
@@ -249,7 +264,7 @@ parity() {
 targets() {
     run 'ARM64' 'arm64_checksums arm64_rejections' ./test/arm64/check.sh build
     run 'Wasm32 validation' 'wasm_pure_checks wasm_pure_controls' ./test/wasm32_native/check_pure.sh build
-    check diagnostics 'diagnostics' 'diag_checks diag_controls'
+    native diagnostics 'diagnostics' 'diag_checks diag_controls'
 }
 
 # Use one full-scale input per benchmark without collecting timing samples.
@@ -288,6 +303,11 @@ tmp=
 trap 'wait; rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 tmp=$(mktemp -d build/suite.XXXXXXXX)
+if [ "${1:-}" = --full ]; then
+    build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade src/std/fd_io.blade \
+        test/blade/support.blade test/runner/process.blade test/runner/diagnostics.blade \
+        test/runner/library.blade test/runner/main.blade -o "$tmp/runner"
+fi
 jobs=
 for group in $groups; do
     (
@@ -312,6 +332,14 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
+    [ -f "$tmp/diagnostics.ran" ] || { echo 'FAIL omitted diagnostics' >&2; exit 1; }
+    while IFS='|' read -r suite fields; do
+        case $suite in ''|'#'*) continue ;; esac
+        if [ ! -f "$tmp/$suite.ran" ]; then
+            echo "FAIL omitted native suite: $suite" >&2
+            exit 1
+        fi
+    done <test/runner/library.cases
     set +f
     for suite in test/blade/check_*.sh; do
         if [ -x "$suite" ] && [ ! -f "$tmp/${suite##*/}.ran" ]; then

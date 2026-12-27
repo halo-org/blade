@@ -1,0 +1,199 @@
+(module DiagnosticCases
+  (export diagnostics)
+  (import Process NativeTest Io)
+
+  (axiom symlink (nr 88) (args target name))
+
+  (fn image-pair (params (session (ref Launch)) (status u64) (command (slice u8))) unit
+    (uses linux (write session) (read command))
+    (bounds (stack 65536) (heap 1048576) (steps 36028797018963968))
+
+    (body
+      (let image (path session "@/out.elf"))
+      (for tier 0 2
+        (body
+          (call remove image)
+          (let compiler (select (== tier 0) dev release))
+          (call execute session (args compiler (args command "-o @/out.elf")) 0)
+          (call fresh session image)
+          (call execute session image status)))
+
+      (return unit)))
+
+  (fn diagnostic-pair
+    (params (session (ref Launch)) (c (ref Cursor)) (expected (slice u8))) u64
+    (uses linux (write session c) (read expected))
+    (bounds (stack 65536) (heap 2097152) (steps 36028797018963968))
+
+    (body
+      (let label (next-item c))
+      (let status (decimal (next-item c)))
+      (let image (path session "@/out.elf"))
+      (let cert (path session "@/out.cert"))
+      (call remove image)
+      (call remove cert)
+      (var first (slice u8) "")
+      (for tier 0 2
+        (body
+          (let compiler (select (== tier 0) dev release))
+          (call execute session (args compiler c.data) status)
+          (call require session (== (len session.output) 0) label)
+          (call no-output session image)
+          (call no-output session cert)
+          (if (== tier 0)
+            (body
+              (set! first (join session.errors "")))
+            (body
+              (call require session (same first session.errors) label)))))
+
+      (var checks u64 0)
+      (var terms Cursor (Cursor expected))
+      (while (> (len terms.data) 0)
+        (decreases (len terms.data))
+        (body
+          (let fragment (path session (split (ref terms) 59)))
+          (call require session (has session.errors fragment) fragment)
+          (set! checks (+ checks 1))))
+
+      (call require session (> checks 0) label)
+      (return checks)))
+
+  (fn call-chain (params (session (ref Launch))) unit
+    (uses linux (read session))
+    (bounds (stack 8192) (heap 262144) (steps 1099511627776))
+
+    (body
+      (let buf (mmap 131072))
+      (var pos u64 (append buf 0 "(module Chain (export main) (import)\n"))
+      (var name (slice u8) "main")
+      (var digits (array u8 20))
+      (for i 1 1025
+        (body
+          (set! pos (append buf pos "(fn "))
+          (set! pos (append buf pos name))
+          (when (!= i 1)
+            (body
+              (set! pos
+                (append buf pos (window digits 0 (u64-to-dec digits (- i 1)))))))
+          (set! name "wrap")
+          (if (== i 1024)
+            (body
+              (set! pos
+                (append buf pos
+                  " (params) u64 (bounds (stack 16) (steps 8)) (body (return 7))))\n")))
+            (body
+              (set! pos
+                (append buf pos
+                  " (params) u64 (bounds (stack 16376) (steps 65536)) (body (return (wrap"))
+              (set! pos (append buf pos (window digits 0 (u64-to-dec digits i))))
+              (set! pos (append buf pos "))))\n"))))))
+
+      (return (save (path session "@/chain.blade") (window buf 0 pos)))))
+
+  (fn prepare (params (session (ref Launch)) (op (slice u8))) unit
+    (uses linux (syscall symlink) (read session op))
+    (bounds (stack 65536) (heap 4194304) (steps 36028797018963968))
+
+    (body
+      (when (same op "broken-link")
+        (body
+          (var target (array u8 128))
+          (var name (array u8 4096))
+          (call append target 0 "/tmp/nonexistent-blade-target")
+          (call append name 0 (path session "@/sym"))
+          (return (need (== (syscall2 88 (ptr target) (ptr name)) 0) op))))
+      (when (same op "directory")
+        (body
+          (var sub Launch)
+          (return (start (ref sub) (path session "@/dir")))))
+      (when (same op "clipped-input")
+        (body
+          (var buf (array u8 125))
+          (put buf 0 9)
+          (for i 1 114
+            (body
+              (put buf i 32)))
+
+          (put buf 114 59)
+          (put buf 115 128)
+          (put buf 116 31)
+          (put buf 117 127)
+          (call append buf 118 "~ZTAIL")
+          (put buf 124 13)
+          (return (save (path session "@/lex_clip.blade") (join buf "\n")))))
+      (when (same op "corrupt-trailer")
+        (body
+          (return
+            (save
+              (path session "@/corrupt.elf")
+              (join (load (path session "@/good.elf")) "x")))))
+      (when (same op "call-chain") (body (return (call-chain session))))
+      (return (need false op))))
+
+  (fn diagnostics (params (session (ref Launch)) (data (slice u8))) unit
+    (uses linux (write session) (read data))
+    (bounds (stack 131072) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (var checks u64 0)
+      (var controls u64 0)
+      (var input Cursor (Cursor data))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (var row Cursor (Cursor (split (ref input) 10)))
+          (let op (next-item (ref row)))
+          (cond
+            (on (or (same op "#") (== (len op) 0))
+              (body))
+            (on (same op "file")
+              (body
+                (let n (find input.data "\nEND\n"))
+                (call need (< n (len input.data)) row.data)
+                (call save
+                  (join session.directory (join "/" row.data))
+                  (window input.data 0 (+ n 1)))
+                (set! input.data (rest input.data (+ n 5)))))
+            (on (same op "literal")
+              (body
+                (let file (next-item (ref row)))
+                (call save (join session.directory (join "/" file)) row.data)))
+            (on (same op "run")
+              (body
+                (let status (decimal (next-item (ref row))))
+                (call execute session row.data status)))
+            (on (same op "positive")
+              (body
+                (let status (decimal (next-item (ref row))))
+                (call image-pair session status row.data)))
+            (on (same op "case")
+              (body
+                (set! checks
+                  (+ checks (diagnostic-pair session (ref row) (split (ref input) 10))))
+                (set! controls (+ controls 1))))
+            (on (same op "absent")
+              (body
+                (while (> (len row.data) 0)
+                  (decreases (len row.data))
+                  (body
+                    (let term (split (ref row) 59))
+                    (call require session (not (has session.errors term)) term)))))
+            (on (same op "absent-prefix")
+              (body
+                (call require session
+                  (and
+                    (!= (find session.errors row.data) 0)
+                    (not (has session.errors (join "\n" row.data)))) row.data)))
+            (on (same op "exact")
+              (body
+                (call require session (exact-line session.errors row.data) row.data)))
+            (body
+              (call prepare session op)))))
+
+      (call need (and (>= checks 292) (>= controls 75)) "truncated diagnostics corpus")
+      (call write 1 "diag_checks=")
+      (call report checks)
+      (call write 1 " diag_controls=")
+      (call report controls)
+      (call write 1 "\n")
+      (return unit))))

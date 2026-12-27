@@ -128,3 +128,17 @@ Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,994 bytes.
 Dev and Release audits. The full suite rebuilds from the seeds. It needs
 standard shell utilities, `/proc` and about 800 MB of memory. Expect
 diagnostics from deliberate failures and a final `PASS`.
+
+To rerun a [library suite](test/runner/library.cases) or the
+[diagnostic cases](test/runner/diagnostics.cases) after bootstrap, compile
+the native runner and pass a suite name and a new scratch directory:
+
+```sh
+build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade \
+  src/std/fd_io.blade test/blade/support.blade test/runner/*.blade -o build/runner
+build/runner json build/json-run
+build/runner diagnostics build/diagnostics-run
+```
+
+The runner leaves the scratch directory for inspection. Use a path without
+spaces or `@`. The full suite creates and cleans its own directories.
