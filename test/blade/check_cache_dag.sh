@@ -207,6 +207,38 @@ for mode in --mode=dev --mode=release --mode=trace build; do
     fi
 done
 
+# main waits on three successive rounds. A let keeps each result opaque
+# to callers until its postcondition has been checked.
+mode=build
+order=Posts
+post() {
+    printf '(fn %s (params) u64 (bounds (stack 512) (steps 1024)) (spec (ensures (== result %s))) (body (let n %s) (return n)))' "$1" "$2" "$3"
+}
+posts() {
+    printf '(module Posts (export main) (import) %s %s %s %s)\n' "$@" >"$d/Posts"
+}
+one=$(post one 1 1)
+two=$(post two 2 '(+ (one) 1)')
+three=$(post three 3 '(+ (two) 1)')
+main=$(post main 6 '(+ (one) (two) (three))')
+for direction in forward reverse; do
+    if [ "$direction" = forward ]; then
+        posts "$one" "$two" "$three" "$main"
+    else
+        posts "$main" "$three" "$two" "$one"
+    fi
+    check_image 6 Posts
+    cp "$d/Posts.bproof" "$d/fixed"
+    check_image 6
+    cmp "$d/fixed" "$d/Posts.bproof"
+    matches=$((matches+1))
+done
+cycle=$(post two 2 '(three)')
+posts "$one" "$cycle" "$three" "$main"
+invalid 'ensures two'
+posts "$main" "$three" "$two" "$one"
+check_image 6
+
 # A manifest permits all 64 slots. All consumers wait on the last (bit 63).
 mode=--mode=release
 imports= order= i=0
