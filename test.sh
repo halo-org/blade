@@ -8,7 +8,7 @@ case $#:${1:-} in
     1:--cli) groups='cli_checks' ;;
     1:--proof-cache-bench) groups='proof_benchmark' ;;
     1:--full) groups='core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
-                     audits caches replay schedules compiler mutations parity targets checksums' ;;
+                     audits caches replay schedules compiler mutations stdlib_mutations parity targets checksums' ;;
     *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench]" >&2; exit 1 ;;
 esac
 
@@ -263,6 +263,9 @@ schedules() {
 
 mutations() {
     run 'AST mutation testing' mutation_cases ./test/mutation/check.sh build
+}
+
+stdlib_mutations() {
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
         test/blade/support.blade test/runner/process.blade test/mutation/campaign.blade -o "$tmp/campaign"
     run 'stdlib mutation kills' 'stdlib_test_kills stdlib_proof_kills' "$tmp/campaign" "$tmp/stdlib-mutants"
