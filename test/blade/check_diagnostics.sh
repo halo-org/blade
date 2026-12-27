@@ -228,7 +228,52 @@ cat >"$d/nf_steps.blade" <<'EOF'
     (body (var s u64 0) (for i 0 5 (body (set! s (+ s i)))) (return s)))
   (fn main (params) u64 (bounds (stack 128) (steps 1000)) (body (return (work)))))
 EOF
-expect_diag nonfunc-steps 53 'steps budget: work' 'error[E053]:' 'declared steps budget is 10 steps, requires at least 30 steps' "increase '(steps ...)' to at least 30" -- build --nonfunc "$d/nf_steps.blade" -o "$d/out.elf"
+expect_diag nonfunc-steps 53 'steps budget: work' "error[E053]: function 'work' exceeds declared steps budget" \
+    'nf_steps.blade:2:51' 'nf_steps.blade:3:26' 'declared steps budget is 10 steps, requires at least 30 steps' \
+    "increase '(steps ...)' to at least 30" -- build --nonfunc "$d/nf_steps.blade" -o "$d/out.elf"
+
+loop_probe() {
+    cat >"$d/loop.blade" <<EOF
+(module S (export main) (import)
+  (fn scan (params (xs (slice u8))) u64 (bounds (stack 128) (steps 2048))
+    (body
+      $1
+      (for i 0 $2 (body))
+      (return 0)))
+  (fn main (params) u64 (bounds (stack 256) (steps 4096)) (body (return (scan "abc")))))
+EOF
+}
+loop_probe '' '(len xs)'
+expect_diag nonfunc-expression 53 'steps budget: scan' "error[E053]: cannot bound step cost of function 'scan'" \
+    'loop.blade:5:17' 'loop upper bound must be an integer literal or a name' 'loop.blade:2:7' \
+    '(let n (len ...))' '(assert (<= n N))' '(for i 0 n ...)' -- build --nonfunc "$d/loop.blade" -o "$d/out.elf"
+expect_miss 'raising the budget cannot fix an unknown cost' grep -Fq 'increase' "$d/blade_rel.err"
+loop_probe '(var n u64 (len xs))' n
+expect_diag nonfunc-mutable 53 'steps budget: scan' 'loop.blade:5:16' 'mutable, aliased or shadowed' \
+    -- build --nonfunc "$d/loop.blade" -o "$d/out.elf"
+loop_probe '(let n (len xs))' n
+expect_diag nonfunc-unguarded 53 'steps budget: scan' 'loop.blade:5:16' 'no loop bound below the u64 maximum' \
+    '(when (> n N)' -- build --nonfunc "$d/loop.blade" -o "$d/out.elf"
+loop_probe '(let n (len xs)) (assert (<= n 16))' n
+"$bin/blade_rel" build --nonfunc "$d/loop.blade" -o "$d/guarded"
+"$d/guarded"
+loop_probe '' 4096
+expect_diag nonfunc-trip-count 53 'steps budget: scan' "function 'scan' exceeds declared steps budget" \
+    'requires at least 16390 steps' 'loop.blade:5:8' -- build --nonfunc "$d/loop.blade" -o "$d/out.elf"
+expect_diag nonfunc-start 53 'steps budget: main' 'header-call.blade:12:15' 'loop start must be an integer literal or a name' \
+    'bind the start expression' -- build --nonfunc test/blade/nonfunc/header-call.blade test/blade/nonfunc/lib.blade -o "$d/out.elf"
+expect_diag nonfunc-overflow 53 'steps budget: main' 'overflow.blade:12:12' 'required step product overflows u64' \
+    'reduce the iteration count' -- build --nonfunc test/blade/nonfunc/overflow.blade -o "$d/out.elf"
+
+cat >"$d/fuel.blade" <<'EOF'
+(module S (export main) (import)
+  (fn down (params (n u64)) u64 (bounds (stack 256) (steps 2048))
+    (proof (decreases n))
+    (body (when (== n 0) (body (return 0))) (return (down (- n 1)))))
+  (fn main (params) u64 (bounds (stack 512) (steps 4096)) (body (return (down 1)))))
+EOF
+expect_diag nonfunc-recursion 53 'steps budget: down' 'fuel.blade:3:23' 'recursive depth plus the base case overflows u64' \
+    'use a narrower unsigned parameter' -- build --nonfunc "$d/fuel.blade" -o "$d/out.elf"
 
 cat >"$d/sans_io.blade" <<'EOF'
 (module Pure (pure) (export main) (import)
