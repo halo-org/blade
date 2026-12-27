@@ -50,11 +50,20 @@ view() {
       (return $4))))
 BLADE
     expected=proved
-    if [ "$1" = 6 ]; then expected=unproved; controls=$((controls+1)); fi
-    status "$1" "$bin/blade1" audit --strict "$d/view" >"$d/dev"
-    status "$1" "$bin/blade_rel" audit --strict "$d/view" >"$d/rel"
-    cmp "$d/dev" "$d/rel"
-    grep -Fq "ensures [$expected] ($2 (len result) (len s))" "$d/dev"
+    if [ "$1" != 0 ]; then expected=unproved; controls=$((controls+1)); fi
+    for tier in blade1 blade_rel; do
+        "$bin/$tier" audit --status "$d/view" >"$d/$tier.status"
+        status "$1" "$bin/$tier" audit --strict "$d/view" >"$d/strict" 2>"$d/$tier.err"
+        if [ "$1" = 24 ]; then
+            [ ! -s "$d/strict" ]
+            grep -Fq 'cannot rebind a read-only slice parameter' "$d/$tier.err"
+        else
+            cmp "$d/$tier.status" "$d/strict"
+        fi
+    done
+    cmp "$d/blade1.status" "$d/blade_rel.status"
+    cmp "$d/blade1.err" "$d/blade_rel.err"
+    grep -Fq "ensures [$expected] ($2 (len result) (len s))" "$d/blade1.status"
 }
 
 runs=0 controls=0
@@ -64,7 +73,7 @@ view 0 '<=' '' "$whole" ''
 view 6 '<' '' "$whole" ''
 view 6 '<=' '' '"longer"' ''
 view 6 '<=' '' '(window other 0 (len other))' ''
-view 6 '<=' '(set! s other)' "$whole" ''
+view 24 '<=' '(set! s other)' "$whole" ''
 view 6 '<=' '(let s other)' "$whole" ''
 view 6 '<=' '(let alias (ref s))' "$whole" ''
 view 6 '<=' '' "$whole" '(fn window (params (s (slice u8)) (i u64) (n u64)) (slice u8)
