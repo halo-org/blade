@@ -248,6 +248,21 @@ instead of 1 then 0. A trap is not a witness. A search without a witness
 does not prove equivalence. A single-mutation command exits nonzero if it
 finds no witness.
 
+The [ordered collection tests](test/property/ordered.blade) swap in a
+partitioned insertion sort and a B-tree with different search and range
+algorithms. The public contracts and resource limits stay fixed. The sort
+model checks duplicates and uses original indices as explicit tie-breakers;
+it does not assume that quicksort is stable. To replay an exact input:
+
+```sh
+build/blade_rel build --nonfunc --std test/property/ordered.blade -o build/ordered
+build/ordered --hex 7f5b
+```
+
+Each byte represents one sort key and one B-tree action. The low five
+bits give the key. A set high bit removes it; otherwise the upper bits
+give the value to insert. Use `--hex -` for an empty input.
+
 **Deterministic simulation testing (DST)** uses a seed to reproduce event
 order, timing and faults. Run `./test.sh --dst`. Seed 32
 exposes an injected bug in a [replicated log](test/blade/dst_test.blade):
