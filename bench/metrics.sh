@@ -83,7 +83,7 @@ label() {
 self_profile() {
     compiler=$1 mode=$2 image=$3
     shift 3
-    "$compiler" --mode="$mode" src/*.blade -o "$tmp/self-$mode"
+    "$compiler" --internal-"$mode" src/*.blade -o "$tmp/self-$mode"
     cmp "$image" "$tmp/self-$mode" >&2
     "$tmp/profile" "$image" "$@" >"$tmp/$mode"
 }

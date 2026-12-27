@@ -39,7 +39,7 @@ function check(input, all) {
     assert.deepEqual(bytes.subarray(p, p + input.length), input);
     v8++;
     if (!all) return;
-    for (const tier of ['--mode=dev', 'build']) {
+    for (const tier of ['--internal-dev', 'build']) {
         const r = spawnSync(dir + '/cli.' + tier, [], {input});
         assert.equal(r.status, code);
         assert.deepEqual(r.stdout, line);

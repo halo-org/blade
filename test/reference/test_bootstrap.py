@@ -38,7 +38,8 @@ def verified_cases(tmp, compiler, mode):
         source.write_text(demo(expr))
         out = tmp / f'{compiler.name}-{mode}-{i}'
         proof = out.with_suffix('.btv')
-        run(compiler, mode, source, out, proof, expected=status)
+        command = '--internal-dev' if mode == 'dev' else 'build'
+        run(compiler, command, f'--certificate={proof}', source, '-o', out, expected=status)
         if status:
             assert all(not p.exists() and not p.is_symlink() for p in (out, proof))
         else:
@@ -52,7 +53,7 @@ def module_cases(tmp, compiler, mode):
     # An unrelated program: exercise imports, aggregate arguments/results, slices,
     # indexing, syscall arguments, and changed input in both modes.
     lib, app, out = tmp / 'pair.blade', tmp / 'app.blade', tmp / 'native'
-    cmd = [compiler, '--mode=' + mode]
+    cmd = [compiler, '--internal-' + mode]
     app.write_text(f'''(module App (export main) (import PairLib)
       (fn main (params) u64 (uses linux) {BOUNDS}
         (body (let p (make 12)) (let a (mmap 8))
@@ -175,14 +176,14 @@ def operand_cases(tmp, compiler):
     sizes = []
     for mode in ('dev', 'release'):
         out = tmp / f'operands-{mode}'
-        run(compiler, '--mode=' + mode, source, '-o', out)
+        run(compiler, '--internal-' + mode, source, '-o', out)
         sizes.append(len(read_exe(out)))
         run(out)
     assert sizes[1] < sizes[0]
     for expr in ('(/ 8 (- (argc) 1))', '(>> 1 (+ 63 (argc)))'):
         source.write_text(demo(expr))
         out.unlink()
-        run(compiler, '--mode=release', source, '-o', out)
+        run(compiler, '--internal-release', source, '-o', out)
         run(out, expected=255)
 
 
@@ -201,7 +202,7 @@ def expression_cases(tmp, compiler):
     assert text.count(call) == 1
     invalid = tmp / 'overlap.blade'
     invalid.write_text(text.replace(call, call.replace('p.right', 'p.left')))
-    for tier in ('--mode=dev', '--mode=release', 'build'):
+    for tier in ('--internal-dev', '--internal-release', 'build'):
         out = tmp / f'expr-{tier}'
         run(compiler, tier, source, '-o', out)
         assert checked(out).stdout == expected, tier
@@ -217,10 +218,10 @@ def check_replay(tmp, compiler):
         mutated.write_text(changed)
         sources = [mutated if p == original else p for p in SOURCES]
         altered.unlink(missing_ok=True)
-        run(compiler, '--mode=dev', *sources, '-o', altered)
+        run(compiler, '--internal-dev', *sources, '-o', altered)
         assert read_exe(altered) != read_exe(compiler)
         for mode in ('dev', 'release'):
-            reject_output(status, tmp / 'forbidden', altered, '--mode=' + mode, *program)
+            reject_output(status, tmp / 'forbidden', altered, '--internal-' + mode, *program)
 
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'src/kernel.blade'
@@ -268,10 +269,10 @@ def test_bootstrap(samples=1):
             baseline = images
             for mode, name in [('dev', 'blade1'), ('release', 'blade_rel')]:
                 out = root / mode
-                timings[mode].append(run(root / name, '--mode=' + mode, *SOURCES,
+                timings[mode].append(run(root / name, '--internal-' + mode, *SOURCES,
                                          '-o', out, env=env))
                 assert read_exe(out) == images[name]
-        run(root / 'blade_rel2', '--mode=dev', *SOURCES, '-o', tmp / 'roundtrip')
+        run(root / 'blade_rel2', '--internal-dev', *SOURCES, '-o', tmp / 'roundtrip')
         assert read_exe(tmp / 'roundtrip') == images['blade1']
         for name in images:
             for mode in ('dev', 'release'):

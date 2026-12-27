@@ -7,7 +7,7 @@ set -- src/lex.blade src/parse.blade src/mutate.blade
 for program in engine driver; do
     fresh_build "$d/$program" "$cc" build --nonfunc "$@" "test/mutation/$program.blade"
     verify_both 0 "$d/$program"
-    fresh_build "$d/$program.dev" "$bin/blade1" --mode=dev --nonfunc "$@" "test/mutation/$program.blade"
+    fresh_build "$d/$program.dev" "$bin/blade1" --internal-dev --nonfunc "$@" "test/mutation/$program.blade"
     verify_both 0 "$d/$program.dev"
 done
 "$d/engine"

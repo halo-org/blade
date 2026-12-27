@@ -342,7 +342,7 @@ checksums() {
     passed=0
     set +f
     while read -r workload expected; do
-        build/blade_rel --mode=release "bench/blade/$workload.blade" \
+        build/blade_rel --internal-release "bench/blade/$workload.blade" \
             "bench/blade/native/$workload.blade" bench/blade/lib/*.blade -o "$tmp/bench/$workload"
         actual=$("$tmp/bench/$workload" --check) || {
             printf 'FAIL %s: checksum run failed\n' "$workload" >&2

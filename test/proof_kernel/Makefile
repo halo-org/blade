@@ -36,8 +36,8 @@ check:
 	$(MAKE) static $(CLANG)
 	$(MAKE) sanitize
 	../../bootstrap.sh "$(abspath $(BUILD))/compiler"
-	$(BUILD)/compiler/blade1 --mode=dev $(MODULES) query.blade -o $(BUILD)/query-dev
-	$(BUILD)/compiler/blade_rel --mode=release $(MODULES) query.blade -o $(BUILD)/query-release
+	$(BUILD)/compiler/blade1 --internal-dev $(MODULES) query.blade -o $(BUILD)/query-dev
+	$(BUILD)/compiler/blade_rel --internal-release $(MODULES) query.blade -o $(BUILD)/query-release
 	$(BUILD)/query-dev <$(BUILD)/gcc/queries >$(BUILD)/dev.answers
 	$(BUILD)/query-release <$(BUILD)/clang/queries >$(BUILD)/release.answers
 	cmp $(BUILD)/gcc/queries $(BUILD)/clang/queries

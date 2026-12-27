@@ -49,19 +49,19 @@ executable "$D/blade0"
 # so no background compiler can keep writing after the driver exits.
 trap 'wait' 0
 trap 'exit 1' HUP INT TERM
-"$D/blade0" --mode=release "$@" -o "$D/blade_rel0" &
+"$D/blade0" --internal-release "$@" -o "$D/blade_rel0" &
 release=$!
-"$D/blade0" --mode=dev "$@" -o "$D/blade1"
+"$D/blade0" --internal-dev "$@" -o "$D/blade1"
 wait "$release"
 executable "$D/blade1" "$D/blade_rel0"
 
 # Verify both first images while rebuilding them. The extra Release
 # build from blade1 must also match the verified Release image.
-"$D/blade_rel0" --mode=release "$@" -o "$D/blade_rel2" &
+"$D/blade_rel0" --internal-release "$@" -o "$D/blade_rel2" &
 release=$!
-"$D/blade1" --mode=dev "$@" -o "$D/blade2" &
+"$D/blade1" --internal-dev "$@" -o "$D/blade2" &
 dev=$!
-"$D/blade1" --mode=release "$@" -o "$D/blade_rel" &
+"$D/blade1" --internal-release "$@" -o "$D/blade_rel" &
 from_dev=$!
 "$D/blade1" verify "$D/blade1"
 "$D/blade_rel0" verify "$D/blade_rel0"
