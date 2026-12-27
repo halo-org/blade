@@ -33,7 +33,13 @@ decode() (
 executable() {
     for file do [ -x "$file" ] || chmod +x "$file"; done
 }
-[ -d "$D" ] || mkdir -p "$D"
+if [ ! -d "$D" ]; then
+    mkdir -p "$D"
+    # A fresh build needs only one chmod for the three redirected seeds.
+    # Redirection preserves the mode when it fills each file below.
+    for seed in hex0 asm0 lisp0; do : >>"$D/$seed"; done
+    chmod +x "$D/hex0" "$D/asm0" "$D/lisp0"
+fi
 decode <seed/hex0.hex >"$D/hex0"
 executable "$D/hex0"
 "$D/hex0" < seed/asm0.hex > "$D/asm0"
