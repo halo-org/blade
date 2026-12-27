@@ -210,21 +210,24 @@ and send one `(build)` line per request. For example:
 printf '(build)\n(build)\n(quit)\n' | build/blade_rel session src/*.blade -o build/next
 ```
 
-The first reply is `(ok rebuilt)`. After an edit the compiler reuses only
-unchanged modules' syntax trees, then repeats binding, proof checks and
-code generation for the whole program. If every file still has exactly
-the same bytes, the reply is `(ok unchanged)`. Both paths recheck the
-machine code and write the ELF from memory before replying. Neither reads
-the old output or writes cache files.
+The first reply is `(ok rebuilt)`. After an edit the compiler reuses
+unchanged syntax trees, rebinds names and regenerates the machine code.
+It checks proofs again for every changed module and its direct and
+indirect importers. For other modules it can replay in-memory proof
+certificates through the kernel instead of repeating solver search.
+If every file has exactly the same bytes, the reply is `(ok unchanged)`.
+Both paths recheck the machine code and write the ELF from memory before
+replying. Neither reads the old output or writes cache files.
 
 Keep the file list, output and flags fixed for the process. Use explicit
 files, optionally preceded by `--nonfunc` or `--invariants`, not `--std`,
 `--manifest` or `--cache=DIR`. Send `(quit)` or close stdin to stop. An
 error ends the session with a nonzero exit status. A `(restart)` reply
 means the request did not run to completion: start a new process and
-resend it. The resource budget allows at most three rebuilt images per
-process, including the first. Unchanged requests also use some of the
-step budget.
+resend it. The step budget allows seven rebuilds, including the first,
+when the compiler does not need an extra native check, a fallback build
+or stack inference. Those operations and unchanged requests also consume
+part of the budget.
 
 **Resources.** `audit` leaves bounds unproved. `build --nonfunc` checks stack,
 heap and steps, rejecting unknown costs. Heap counts bytes requested, not

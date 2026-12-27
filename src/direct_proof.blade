@@ -2,7 +2,7 @@
   (export proof-error prove-arithmetic index-witness prove-loop prove-prefix has-pre
     next-conjunct reverse-relation method-spec preflight inv-decl inv-pass)
   (import DirectContext DirectEffects DirectLoans Cache Check Diag Kernel Lex Mir Parse
-    Solver Vcgen)
+    Solver Vcgen Session)
 
   (fn proof-error (params (c (ref Driver)) (id u64) (goal u64)) unit
     (uses linux (read c))
@@ -112,6 +112,20 @@
       (call exit-group 6)
       (return unit)))
 
+  (fn replay-emission (params (c (ref Driver)) (root u64) (code (slice Inst)) (id u32))
+    bool
+    (uses (write c) (read code))
+    (bounds (stack 1056) (steps 35184372088832))
+
+    (body
+      (let tape (ref (at c.tapes (at c.visibility root))))
+      (when (not tape.reuse) (body (return false)))
+      (let cert (next-proof tape))
+      (return
+        (and
+          (!= (len cert) 0)
+          (verify code c.goals id cert (u32 (len cert)) c.scratch)))))
+
   (fn discharge (params (c (ref Driver)) (id u64) (end u64) (expected u64)) unit
     (uses linux (write c))
     (bounds (stack 1664) (steps 281474976710656))
@@ -125,15 +139,28 @@
       (for i 1 (+ expected 1)
         (invariant (<= i (+ expected 1)))
         (body
-          (let cert c.cert)
-          (let scratch c.scratch)
-          (let n (cache-search c.memo module-id code goals (u32 i) cert scratch))
-          (when (or (== n 0) (> n (len cert)))
+          (when
+            (not
+              (and
+                (!= (len c.tapes) 0)
+                (== c.subject 0)
+                (replay-emission c module-id code (u32 i))))
             (body
-              (call proof-error c id (field (at code (- end 1)) op))))
-          (when (not (verify code goals (u32 i) cert n scratch))
-            (body
-              (call proof-error c id 41)))))
+              (let cert c.cert)
+              (let scratch c.scratch)
+              (let n (cache-search c.memo module-id code goals (u32 i) cert scratch))
+              (when (or (== n 0) (> n (len cert)))
+                (body
+                  (call proof-error c id (field (at code (- end 1)) op))))
+              (when (not (verify code goals (u32 i) cert n scratch))
+                (body
+                  (call proof-error c id 41)))
+              (when (!= (len c.tapes) 0)
+                (body
+                  (call store-proof
+                    (ref (at c.tapes (at c.visibility module-id))) code
+                    (u32 i) cert n
+                    (!= c.subject 0))))))))
 
       (return unit)))
 
@@ -2386,8 +2413,19 @@
       (let code (window c.proof-code 0 end))
       (when (!= (vcgen code (u32 end) c.goals) 2) (body (return false)))
       (let n (solve code c.goals 1 c.cert c.scratch))
-      (return
-        (and (!= n 0) (<= n (len c.cert)) (verify code c.goals 1 c.cert n c.scratch)))))
+      (when
+        (or
+          (== n 0)
+          (> n (len c.cert))
+          (not (verify code c.goals 1 c.cert n c.scratch)))
+        (body
+          (return false)))
+      (when (and (!= (len c.tapes) 0) (!= c.subject 0))
+        (body
+          (call store-proof
+            (ref (at c.tapes (at c.visibility (owner c c.subject)))) code 1 c.cert n
+            true)))
+      (return true)))
 
   (fn prove-order (params (c (ref Driver)) (value u64) (i u64)) bool
     (uses (write c))
@@ -3650,6 +3688,9 @@
     (bounds (stack 263960) (steps 432345564227567616))
 
     (body
+      (when (and (!= (len c.tapes) 0) (at c.tapes (at c.visibility (owner c d)) reuse))
+        (body
+          (return unit)))
       (set! c.subject d)
       (set! c.top 0)
       (set! c.base 0)
@@ -3856,7 +3897,7 @@
 
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 264128) (steps 576460752303423488))
+    (bounds (stack 264152) (steps 576460752303423488))
     (spec
       (ensures
         (all
@@ -3866,6 +3907,13 @@
           (evidence-backed-by-replay c))))
 
     (body
+      (for i 0 (len c.tapes)
+        (body
+          (let tape (ref (at c.tapes i)))
+          (when (and tape.reuse (not (replay-tape tape c.goals c.scratch)))
+            (body
+              (call proof-error c (at c.files i root) 41)))))
+
       (call check-loans c)
       (let pc c.pc)
       (for j 0 c.globals

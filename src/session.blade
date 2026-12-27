@@ -1,8 +1,156 @@
 (module Session
-  (export save io-error write-all read-source read-command)
-  (import X64 Diag)
+  (export save io-error write-all read-source read-command ProofTape begin-tapes
+    store-proof next-proof replay-tape)
+  (import X64 Diag Mir Kernel Vcgen)
 
   (axiom linux-io (bounded-read-write-prefix) (negative-error-status))
+
+  (struct ProofTape (open-record)
+    (words (mut-slice u64))
+    (imports u64)
+    (used u64)
+    (cursor u64)
+    (boundary u64)
+    (complete bool)
+    (reuse bool))
+
+  (fn begin-tapes
+    (params (tapes (mut-slice ProofTape)) (imports (slice u64)) (dirty u64)) unit
+    (uses (write tapes) (read imports))
+    (bounds (stack 128) (steps 1048576))
+    (spec
+      (requires (<= (len tapes) 64) (<= (len tapes) (len imports)))
+      (ensures (invalidated-transitive-importers tapes imports dirty)))
+
+    (body
+      (let (mut mask) (type u64 dirty))
+      (for i 0 (len tapes)
+        (body
+          (let tape (ref (at tapes i)))
+          (when (or (not tape.complete) (!= tape.imports (at imports i)))
+            (body
+              (set! mask (| mask (<< (u64 1) i)))))
+          (set! tape.imports (at imports i))))
+
+      (let (mut pass) (type u64 0))
+      (while (< pass (len tapes))
+        (decreases (- (len tapes) pass))
+        (body
+          (set! pass (+ pass 1))
+          (let before mask)
+          (for i 0 (len tapes)
+            (body
+              (when (!= (& mask (at imports i)) 0)
+                (body
+                  (set! mask (| mask (<< (u64 1) i)))))))
+
+          (when (== before mask) (body (set! pass (len tapes))))))
+
+      (for i 0 (len tapes)
+        (body
+          (let tape (ref (at tapes i)))
+          (set! tape.cursor 0)
+          (set! tape.reuse (== (& mask (<< (u64 1) i)) 0))
+          (when (not tape.reuse)
+            (body
+              (set! tape.used 0)
+              (set! tape.boundary 0)
+              (set! tape.complete true)))))
+
+      (return unit)))
+
+  (fn store-proof
+    (params
+      (tape (ref ProofTape))
+      (code (slice Inst))
+      (id u32)
+      (cert (slice u64))
+      (n u32)
+      (body-proof bool)) unit
+    (uses (write tape) (read code cert))
+    (bounds (stack 152) (steps 1048576))
+    (spec
+      (requires (<= n (len cert)) (<= n 4096) (<= (len code) 18))
+      (ensures (or (not tape.complete) (recorded-proof tape code id cert n))))
+
+    (body
+      (when (or tape.reuse (not tape.complete)) (body (return unit)))
+      (let data tape.words)
+      (let (mut p) (type u64 tape.used))
+      (let cells (/ (+ (* 12 (len code)) 7) 8))
+      (when (> (+ p cells n 2) (len data))
+        (body
+          (set! tape.complete false)
+          (return unit)))
+      (when body-proof
+        (body
+          (set! (at data p) (| (len code) (<< (u64 id) 32)))
+          (set! p (+ p 1))
+          (let dest (view-as Inst (window data p cells)))
+          (for i 0 (len code)
+            (body
+              (set! (at dest i) (at code i))))
+
+          (set! p (+ p cells))))
+      (set! (at data p) n)
+      (set! p (+ p 1))
+      (for j 0 n
+        (body
+          (set! (at data (+ p j)) (at cert j))))
+
+      (set! tape.used (+ p n))
+      (when body-proof (body (set! tape.boundary tape.used)))
+      (return unit)))
+
+  (fn next-proof (params (tape (ref ProofTape))) (slice u64)
+    (uses (write tape))
+    (bounds (stack 120) (steps 1048576))
+    (spec
+      (ensures (or (== (len result) 0) (bounded-candidate tape.words result 4096))))
+
+    (body
+      (let p tape.cursor)
+      (let words tape.words)
+      (when (or (>= p tape.used) (>= p (len words))) (body (return (window words 0 0))))
+      (let n (at words p))
+      (when (or (> n 4096) (> n (- tape.used (+ p 1))) (> n (- (len words) (+ p 1))))
+        (body
+          (return (window words 0 0))))
+      (set! tape.cursor (+ p n 1))
+      (return (window words (+ p 1) n))))
+
+  (fn replay-tape
+    (params (tape (ref ProofTape)) (goals (mut-slice VC)) (scratch (mut-slice u64)))
+    bool
+    (uses (write tape goals scratch))
+    (bounds (stack 1136) (steps 1125899906842624))
+    (spec
+      (ensures (implies result (verified-body-proofs tape))))
+
+    (body
+      (while (< tape.cursor tape.boundary)
+        (decreases (- tape.boundary tape.cursor))
+        (body
+          (let header (at tape.words tape.cursor))
+          (let size (u32 header))
+          (let id (u32 (>> header 32)))
+          (let cells (/ (+ (* 12 size) 7) 8))
+          (let start (+ tape.cursor 1))
+          (when (or (> size 18) (>= (+ start cells) tape.boundary))
+            (body
+              (return false)))
+          (let code (view-as Inst (window tape.words start cells)))
+          (set! tape.cursor (+ start cells))
+          (let cert (next-proof tape))
+          (when
+            (or
+              (== (len cert) 0)
+              (<= (vcgen code size goals) id)
+              (not (verify code goals id cert (u32 (len cert)) scratch)))
+            (body
+              (return false)))))
+
+      (return (== tape.cursor tape.boundary))))
 
   (fn io-error (params (path (slice u8)) (message (slice u8)) (err u64)) u64
     (uses linux (read path message))
