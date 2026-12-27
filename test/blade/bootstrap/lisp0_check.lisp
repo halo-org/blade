@@ -109,7 +109,7 @@
 (define only #f)
 (define ghost (lambda (x)
   (if only (= x only)
-    (assq x '((spec) (proof) (meta) (inv) (invariant) (decreases) (assert) (by))))))
+    (assq x '((spec) (proof) (open-record) (inv) (invariant) (decreases) (assert) (by))))))
 (define quoted (lambda (s i)
   (if (= i (length s)) (emit-byte 34)
     (let ((c (bytes-ref s i)))
