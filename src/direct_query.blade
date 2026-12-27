@@ -1,6 +1,6 @@
 (module DirectQuery
   (export inspect-query)
-  (import DirectContext DirectAudit Lex Diag X64)
+  (import DirectContext DirectAudit DirectLoans DirectStatic Lex Diag X64)
 
   (fn qualified-name (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
@@ -38,24 +38,115 @@
       (set! head.first site)
       (return unit)))
 
+  (fn source-label (params (c (ref Driver)) (d u64)) u64
+    (uses (read c))
+    (bounds (stack 920) (steps 35184372088832))
+
+    (body
+      (let r (static-request c d))
+      (when (== r 0) (body (return d)))
+      (return (find-decl c (+ r 2)))))
+
+  (fn row-view (params (c (ref Driver)) (d u64) (label u64) (root bool)) unit
+    (uses (write c))
+    (bounds (stack 5600) (steps 1125899906842624))
+
+    (body
+      (let o c.out)
+      (let row (slot c d Tok.Uses))
+      (let saved o.used)
+      (when (not root)
+        (body
+          (text o " (reachable ")
+          (qualified-name c label)))
+      (byte o 32)
+      (if (== row 0)
+        (body
+          (text o "(uses"))
+        (body
+          (inline-view c row)
+          (when o.error (body (return unit)))
+          (set! o.used (- o.used 1))))
+      (let (mut active) (or root (and (!= row 0) (> (next c row) (+ row 1)))))
+      (let (mut p) (+ d 3))
+      (let end (after-second c d))
+      (while (< p end)
+        (decreases (- end p))
+        (body
+          (let k (kind c (+ p 1)))
+          (when
+            (and
+              (or (== k Tok.Ref) (== k Tok.Slice) (== k Tok.MutSlice))
+              (== (declared-mode c row p) 0))
+            (body
+              (set! active true)
+              (if (== (parameter-access c p) 2)
+                (body
+                  (text o " (write "))
+                (body
+                  (text o " (read ")))
+              (text o (word c p))
+              (byte o 41)))
+          (set! p (next c p))))
+
+      (cond
+        (on root (body (byte o 41)))
+        (on active (body (text o "))")))
+        (body
+          (set! o.used saved)))
+      (return unit)))
+
   (fn query-edges
     (params (c (ref Driver)) (d u64) (target u64) (tail u64) (reverse bool)) u64
     (uses (write c))
-    (bounds (stack 944) (steps 36028797018963968))
+    (bounds (stack 992) (steps 36028797018963968))
 
     (body
       (var size u64 tail)
+      (let r (static-request c d))
+      (when (and (!= r 0) (or reverse (!= target 0)))
+        (body
+          (for arg (+ r 3) (next c r)
+            (body
+              (let op (static-actual c arg))
+              (when (and (!= op 0) (== (kind c (+ op 2)) Tok.Params))
+                (body
+                  (let fn-id (find-decl c arg))
+                  (when (and (!= target 0) (== target fn-id)) (body (return 1)))
+                  (when (and reverse (!= fn-id 0))
+                    (body
+                      (reverse-edge c d fn-id arg)))))))))
       (var i u64 (last-child c d))
       (while (< i (next c d))
         (decreases (- (next c d) i))
         (body
           (let k (kind c i))
+          (when
+            (and reverse
+              (== k Tok.Name)
+              (== (at c.pc (at c.symbol i)) 2)
+              (!= (kind c (- i 1)) Tok.Let)
+              (!= (kind c (- i 1)) Tok.Var)
+              (== (binding-at c d i i) 0))
+            (body
+              (let source (find-decl c i))
+              (when (and (!= source 0) (== (kind c source) Tok.Const))
+                (body
+                  (reverse-edge c d source i)))))
           (when (or (== k Tok.Head) (== k Tok.Call))
             (body
               (let callee (find-decl c (+ i (u64 (== k Tok.Call)))))
               (when (and (!= callee 0) (== (kind c callee) Tok.Fn))
                 (body
-                  (when (== target callee) (body (return 1)))
+                  (when
+                    (or
+                      (== target callee)
+                      (and
+                        (!= target 0)
+                        (== (kind c target) Tok.Generic)
+                        (== (at c.nodes callee start) (at c.nodes target start))))
+                    (body
+                      (return 1)))
                   (when reverse (body (call reverse-edge c d callee i)))
                   (when (and (not reverse) (== target 0) (== (at c.pc callee) 0))
                     (body
@@ -79,10 +170,9 @@
 
   (fn query-effects (params (c (ref Driver)) (root u64)) unit
     (uses (write c))
-    (bounds (stack 5584) (steps 72057594037927936))
+    (bounds (stack 5696) (steps 72057594037927936))
 
     (body
-      (let o c.out)
       (for i 0 c.count
         (body
           (put c.pc i 0)))
@@ -95,23 +185,11 @@
         (decreases (- (len c.scratch) head))
         (body
           (let d (at c.scratch head))
-          (let row (slot c d Tok.Uses))
-          (if (== head 0)
+          (let label (source-label c d))
+          (when (or (== d label) (== (at c.pc label) 0))
             (body
-              (call byte o 32)
-              (if (== row 0)
-                (body
-                  (call text o "(uses)"))
-                (body
-                  (call inline-view c row))))
-            (body
-              (when (and (!= row 0) (> (next c row) (+ row 1)))
-                (body
-                  (call text o " (reachable ")
-                  (call qualified-name c d)
-                  (call byte o 32)
-                  (call inline-view c row)
-                  (call byte o 41)))))
+              (set! (at c.pc label) 1)
+              (row-view c d label (== head 0))))
           (set! tail (query-edges c d 0 tail false))
           (set! head (+ head 1))))
 
@@ -119,7 +197,7 @@
 
   (fn query-affected (params (c (ref Driver)) (decls (slice u64)) (target u64)) unit
     (uses (write c) (read decls))
-    (bounds (stack 1264) (steps 72057594037927936))
+    (bounds (stack 1352) (steps 72057594037927936))
 
     (body
       (let o c.out)
@@ -143,7 +221,27 @@
           (for j 0 (len decls)
             (body
               (let d (at decls j))
-              (when (== (kind c d) Tok.Fn) (body (call query-edges c d 0 0 true)))))))
+              (when (== (kind c d) Tok.Const)
+                (body
+                  (set! (at c.pc (at c.symbol (+ d 1))) 2)))))
+
+          (for j 0 (len decls)
+            (body
+              (let d (at decls j))
+              (when
+                (and
+                  (== (kind c target) Tok.Generic)
+                  (!= d target)
+                  (== (at c.nodes d start) (at c.nodes target start)))
+                (body
+                  (reverse-edge c d target d)))
+              (when (or (== (kind c d) Tok.Fn) (== (kind c d) Tok.Const))
+                (body
+                  (let _ (query-edges c d 0 0 true))))))
+
+          (for i 0 c.count
+            (body
+              (set! (at c.pc i) 0)))))
       (put c.scratch 0 target)
       (put c.pc target 1)
       (var head u64 0)
@@ -189,9 +287,33 @@
 
       (return unit)))
 
+  (fn separation-gap (params (c (ref Driver)) (d u64) (clause u64)) (slice u8)
+    (uses (read c))
+    (bounds (stack 216) (steps 2251799813685248))
+
+    (body
+      (when (== (kind c d) Tok.Fn)
+        (body
+          (let (mut p) (+ d 3))
+          (let stop (after-second c d))
+          (let row (slot c d Tok.Uses))
+          (while (< p stop)
+            (decreases (- stop p))
+            (body
+              (when
+                (and
+                  (== (kind c (+ p 1)) Tok.Ref)
+                  (not (exclusive-ref c (+ p 1)))
+                  (contains c clause p)
+                  (== (declared-mode c row p) 2))
+                (body
+                  (return " needs-mut-ref ")))
+              (set! p (next c p))))))
+      (return " needs-separation-evidence ")))
+
   (fn query-gaps (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 5616) (steps 36028797018963968))
+    (bounds (stack 5648) (steps 36028797018963968))
 
     (body
       (let o c.out)
@@ -221,6 +343,18 @@
                       (when (and (== k Tok.Requires) (== mark 0))
                         (body
                           (set! reason " no-caller-evidence ")))
+                      (when
+                        (and
+                          (== k Tok.Requires)
+                          (== mark 0)
+                          (== (kind c gap) Tok.Head)
+                          (equal (word c gap) "disjoint")
+                          (== (find-decl c gap) 0))
+                        (body
+                          (set! reason (separation-gap c d gap))))
+                      (when (and (== k Tok.Invariant) (!= mark 3))
+                        (body
+                          (set! reason " no-inductive-proof ")))
                       (when (== k Tok.Inv)
                         (body
                           (set! reason " preservation-not-checked ")))
@@ -239,7 +373,7 @@
     (params (c (ref Driver)) (decls (slice u64)) (mode (slice u8)) (name (slice u8)))
     u64
     (uses linux (write c) (read decls mode name))
-    (bounds (stack 5832) (steps 144115188075855872))
+    (bounds (stack 5944) (steps 144115188075855872))
     (spec
       (requires (resolved-interfaces c) (source-declarations c decls))
       (ensures
@@ -261,7 +395,7 @@
       (for j 0 (len decls)
         (body
           (let d (at decls j))
-          (when (named-query c d name)
+          (when (and (named-query c d name) (== (static-request c d) 0))
             (body
               (when (!= target 0)
                 (body
@@ -274,6 +408,8 @@
         (body
           (call diag-header-item 4 "unknown declaration " name "")
           (return 4)))
+      (let template
+        (and (== (kind c target) Tok.Generic) (== (at c.nodes target flat) Tok.Fn)))
       (call byte o 40)
       (call text o (window mode 2 (- (len mode) 2)))
       (call byte o 32)
@@ -281,7 +417,10 @@
       (cond
         (on
           (and affected
-            (or (== (kind c target) Tok.Fn) (== (kind c target) Tok.Module)))
+            (or
+              (== (kind c target) Tok.Fn)
+              (== (kind c target) Tok.Module)
+              (== (kind c target) Tok.Const) template))
           (body
             (call query-affected c decls target)))
         (on (equal mode "--describe")
@@ -322,7 +461,10 @@
                             (call show-count o " (specialization " j)
                             (call query-gaps c d)
                             (call byte o 41)))))))))))
-        (on (!= (kind c target) Tok.Fn)
+        (on
+          (and
+            (!= (kind c target) Tok.Fn)
+            (not (and template (equal mode "--callers"))))
           (body
             (call diag-header-item 4 "expected a concrete function, found " name "")
             (return 4)))
@@ -330,12 +472,22 @@
           (body
             (for j 0 (len decls)
               (body
+                (set! (at c.pc (at decls j)) 0)))
+
+            (for j 0 (len decls)
+              (body
                 (let d (at decls j))
                 (when
-                  (and (== (kind c d) Tok.Fn) (!= (query-edges c d target 0 false) 0))
+                  (and
+                    (or (== (kind c d) Tok.Fn) (== (kind c d) Tok.Const))
+                    (!= (query-edges c d target 0 false) 0))
                   (body
-                    (call byte o 32)
-                    (call qualified-name c d)))))))
+                    (let label (source-label c d))
+                    (when (== (at c.pc label) 0)
+                      (body
+                        (set! (at c.pc label) 1)
+                        (byte o 32)
+                        (qualified-name c label)))))))))
         (body
           (call query-effects c target)))
       (call text o ")\n")
