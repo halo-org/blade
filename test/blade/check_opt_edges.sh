@@ -37,7 +37,7 @@ for mode in build dev release trace; do
     set --
     for name in div-zero rem-zero min-div-neg-one shl32 shr63 shl64 \
         short-input short-output short-alias empty-scan radix-overflow missing-stop \
-        index-end index-underflow; do
+        index-end index-underflow array-end array-negative array-high large-end; do
         set -- "$@" "$name"
         status=0
         "$d/test" "$@" >"$d/control" || status=$?
