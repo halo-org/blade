@@ -1,0 +1,601 @@
+(module StorageProperty
+  (export main)
+  (import Collections Config Sexpr Html Encoding Trace Slab Slots Generators PropertyCli
+    Io)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (fn fill (params (bytes (mut-slice u8))) unit
+
+    (body
+      (let n (len bytes))
+      (assert (<= n 128))
+      (for i 0 n
+        (body
+          (set! (at bytes i) 165)))
+
+      unit))
+
+  (fn guard (params (bytes (slice u8)) (written u64)) Comparison
+
+    (body
+      (let n (len bytes))
+      (assert (<= n 128))
+      (for i 0 n
+        (body
+          (when (and (or (== i 0) (> i written)) (!= (at bytes i) 165))
+            (body
+              (return (Comparison 165 (at bytes i)))))))
+
+      (Comparison 0 0)))
+
+  (fn equal-bytes (params (expected (slice u8)) (data (slice u8))) Comparison
+
+    (body
+      (let n (len expected))
+      (when (!= n (len data)) (body (return (Comparison n (len data)))))
+      (assert (<= n 128))
+      (for i 0 n
+        (body
+          (when (!= (at expected i) (at data i))
+            (body
+              (return (Comparison (at expected i) (at data i)))))))
+
+      (Comparison n n)))
+
+  (fn collisions (params (actions (slice u8))) Comparison
+
+    (body
+      (let (mut keys) (type (array u64 4)))
+      (let (mut values) (type (array u64 4)))
+      (let (mut states) (type (array u64 4)))
+      (let (mut table) (type Map (map-new keys values states)))
+      (let (mut slots) (type (array u64 6)))
+      (let (mut count) (type u64 0))
+      (for i 0 16
+        (body
+          (let action (u64 (at actions (% i (len actions)))))
+          (let index (select (< i 5) i (% action 6)))
+          (let key (+ 3 (* index 8)))
+          (let present (!= (at slots index) 0))
+          (if (and (>= i 5) (!= (& action 8) 0))
+            (body
+              (let removed (map-delete (mut-ref table) key))
+              (when (!= removed present)
+                (body
+                  (return (Comparison (u64 present) (u64 removed)))))
+              (set! (at slots index) 0)
+              (set! count (- count (u64 present))))
+            (body
+              (let value (+ 1 i (* 17 action)))
+              (let ok (or present (< count 4)))
+              (let wrote (map-put (mut-ref table) key value))
+              (when (!= wrote ok) (body (return (Comparison (u64 ok) (u64 wrote)))))
+              (when ok
+                (body
+                  (set! (at slots index) value)
+                  (when (not present) (body (set! count (+ count 1))))))))
+          (let size (map-count (ref table)))
+          (when (!= size count) (body (return (Comparison count size))))
+          (for j 0 6
+            (body
+              (let found (map-get (ref table) (+ 3 (* j 8))))
+              (let expected (at slots j))
+              (when (!= found.found (!= expected 0))
+                (body
+                  (return (Comparison (u64 (!= expected 0)) (u64 found.found)))))
+              (when (!= found.value expected)
+                (body
+                  (return (Comparison expected found.value))))))))
+
+      (Comparison count count)))
+
+  (fn pages (params (actions (slice u8))) Comparison
+
+    (body
+      (let (mut store) (type Slab (slab_init)))
+      (for i 0 65
+        (body
+          (match (slab_alloc (mut-ref store))
+            (case Allocated id
+              (body
+                (when (== i 64) (body (return (Comparison 0 1))))
+                (when (!= id i) (body (return (Comparison i id))))))
+            (case Full
+              (body
+                (when (!= i 64) (body (return (Comparison i 64)))))))))
+
+      (let (mut used) (type (array bool 64)))
+      (for i 0 64
+        (body
+          (set! (at used i) true)))
+
+      (for step 0 18
+        (body
+          (let id (u64 (% (at actions (% step (len actions))) 66)))
+          (let valid (and (< id 64) (at used id)))
+          (let ok (slab_free (mut-ref store) id))
+          (when (!= valid ok) (body (return (Comparison (u64 valid) (u64 ok)))))
+          (when ok (body (set! (at used id) false)))
+          (when (== (% step 3) 2)
+            (body
+              (let (mut available) (type u64 64))
+              (for j 0 64
+                (body
+                  (when (not (at used (- 63 j))) (body (set! available (- 63 j))))))
+
+              (match (slab_alloc (mut-ref store))
+                (case Full
+                  (body
+                    (when (!= available 64) (body (return (Comparison available 64))))))
+                (case Allocated fresh
+                  (body
+                    (when (== available 64) (body (return (Comparison 0 1))))
+                    (when (!= fresh available)
+                      (body
+                        (return (Comparison available fresh))))
+                    (set! (at used fresh) true))))))
+          (let mask (slab_bitmap (ref store)))
+          (for j 0 64
+            (body
+              (let bit (& (>> mask j) 1))
+              (when (!= bit (u64 (at used j)))
+                (body
+                  (return (Comparison (u64 (at used j)) bit))))))))
+
+      (Comparison 0 0)))
+
+  (fn scheduling (params (actions (slice u8))) Comparison
+
+    (body
+      (let count (u64 (+ 1 (% (at actions 0) 8))))
+      (assert (<= count 8))
+      (let (mut jobs) (type (array UringJob 8)))
+      (let (mut order) (type (array u64 8)))
+      (let (mut ledger) (type Ledger (empty-ledger)))
+      (let (mut legal) (type bool true))
+      (let (mut poll) (type bool false))
+      (let (mut cancellable) (type bool false))
+      (for i 0 count
+        (body
+          (let code (% (at actions (% i (len actions))) 5))
+          (let cancel (== code 2))
+          (when (or (and poll (not cancel)) (and cancel (not cancellable)))
+            (body
+              (set! legal false)))
+          (set! poll (== code 1))
+          (set! cancellable (or poll (> code 2)))
+          (let job (mut-ref (at jobs i)))
+          (set! job.op UringOp.Nop)
+          (when poll (body (set! job.op UringOp.PollIn)))
+          (when cancel (body (set! job.op UringOp.Cancel)))
+          (when (== code 3) (body (set! job.op UringOp.Read)))
+          (when (== code 4) (body (set! job.op UringOp.Write)))
+          (set! (at order i) i)
+          (transition (mut-ref ledger) i SlotState.SubmittedToKernel)))
+
+      (let expected (and legal (not poll)))
+      (let accepted (valid-batch (window jobs 0 count)))
+      (when (!= expected accepted)
+        (body
+          (return (Comparison (u64 expected) (u64 accepted)))))
+      (for i 0 count
+        (body
+          (let left (- count i))
+          (let index (% (u64 (at actions (% i (len actions)))) left))
+          (let slot (at order index))
+          (set! (at order index) (at order (- left 1)))
+          (let got (complete (mut-ref ledger) (+ 4093 slot) 4093 count))
+          (when (!= slot got) (body (return (Comparison slot got))))
+          (let state (phase (ref ledger) slot))
+          (when (!= state SlotState.Completed) (body (return (Comparison 2 state))))
+          (transition (mut-ref ledger) slot SlotState.Free)
+          (let next (phase (ref ledger) slot))
+          (when (!= next SlotState.Free) (body (return (Comparison 0 next))))))
+
+      (Comparison 0 0)))
+
+  (fn configuration (params (data (slice u8))) Comparison
+
+    (body
+      (let template "n=2\n[x]\nb=\"\\n!\"")
+      (let (mut raw) (type (array u8 15)))
+      (for i 0 15
+        (body
+          (set! (at raw i) (at template i))))
+
+      (set! (at raw 2) (+ 48 (% (at data 0) 10)))
+      (set! (at raw 12) (at "nrt" (% (at data 0) 3)))
+      (set! (at raw 13) (+ 97 (% (at data (- (len data) 1)) 26)))
+      (let (mut entries) (type (array ConfigEntry 2)))
+      (let (mut pool) (type (array u8 2)))
+      (let (mut table) (type ConfigTable (config-init entries pool)))
+      (let code (config-parse (mut-ref table) raw))
+      (when (!= code 0) (body (return (Comparison 0 code))))
+      (let usage (config-usage (ref table)))
+      (when (!= usage.entries 2) (body (return (Comparison 2 usage.entries))))
+      (when (!= usage.text-bytes 2) (body (return (Comparison 2 usage.text-bytes))))
+      (let pos (config-find (ref table) "x" "b"))
+      (when (!= pos 1) (body (return (Comparison 1 pos))))
+      (let missing (config-find (ref table) "" "b"))
+      (when (!= missing 64) (body (return (Comparison 64 missing))))
+      (let (mut out) (type (array u8 17)))
+      (fill out)
+      (let width (config-write (ref table) (window out 1 14)))
+      (when (!= width 15) (body (return (Comparison 15 width))))
+      (let untouched (guard out 0))
+      (when (!= untouched.expected untouched.actual) (body (return untouched)))
+      (let text (window out 1 15))
+      (let wrote (config-write (ref table) text))
+      (when (!= wrote 15) (body (return (Comparison 15 wrote))))
+      (let result (equal-bytes raw text))
+      (when (!= result.expected result.actual) (body (return result)))
+      (let duplicate (config-parse (mut-ref table) "n=3\nn=4"))
+      (when (!= duplicate 2) (body (return (Comparison 2 duplicate))))
+      (let empty (config-usage (ref table)))
+      (when (!= empty.entries 0) (body (return (Comparison 0 empty.entries))))
+      (let full (config-parse (mut-ref table) "s=\"abc\""))
+      (when (!= full 4) (body (return (Comparison 4 full))))
+      (guard out 15)))
+
+  (fn tokens (params (data (slice u8))) Comparison
+
+    (body
+      (let src "(abc \"x\\n\")")
+      (let (mut reader) (type SexprReader (sexpr-reader 1 0)))
+      (let (mut event) (type SexprEvent))
+      (let (mut index) (type u64 0))
+      (let (mut end) (type u64 0))
+      (for step 0 24
+        (body
+          (when (< index 5)
+            (body
+              (let before (sexpr-position (ref reader)))
+              (when (== before.offset end)
+                (body
+                  (set! end (+ end 1 (% (at data (% step (len data))) 4)))
+                  (when (> end (len src)) (body (set! end (len src))))))
+              (let chunk (window src before.offset (- end before.offset)))
+              (let tag
+                (sexpr-next (mut-ref reader) chunk (== end (len src)) (mut-ref event)))
+              (when (!= tag SexprKind.More)
+                (body
+                  (let want (- (at "13425" index) 48))
+                  (when (!= tag want) (body (return (Comparison want tag))))
+                  (when (< index 4)
+                    (body
+                      (let depth (- (at "0110" index) 48))
+                      (when (!= depth event.depth)
+                        (body
+                          (return (Comparison depth event.depth))))
+                      (let size (- (at "1351" index) 48))
+                      (let got (- event.end event.begin))
+                      (when (!= size got) (body (return (Comparison size got))))))
+                  (set! index (+ index 1))))))))
+
+      (when (!= index 5) (body (return (Comparison 5 index))))
+      (sexpr-init (mut-ref reader) 1)
+      (let bad (sexpr-next (mut-ref reader) "\"\\q\"" true (mut-ref event)))
+      (when (!= bad SexprKind.BadEscape) (body (return (Comparison 7 bad))))
+      (let sticky (sexpr-next (mut-ref reader) "abc" true (mut-ref event)))
+      (Comparison 7 sticky)))
+
+  (fn fragment (params (data (slice u8))) Comparison
+
+    (body
+      (let choice (% (at data 0) 4))
+      (when (== choice 0) (body (return (markup choice "<p>&amp;</p>"))))
+      (when (== choice 1) (body (return (markup choice "<p>&lt;</p>"))))
+      (when (== choice 2) (body (return (markup choice "<p>&gt;</p>"))))
+      (markup choice "<p>x</p>")))
+
+  (fn markup (params (choice u8) (expected (slice u8))) Comparison
+
+    (body
+      (let (mut value) (type (array u8 1)))
+      (set! (at value 0) (at "&<>x" choice))
+      (let n (len expected))
+      (let (mut bytes) (type (array u8 14)))
+      (fill bytes)
+      (let out (window bytes 1 n))
+      (let (mut attrs) (type (array HtmlAttr 1)))
+      (let (mut writer) (type HtmlWriter (html-writer false 0)))
+      (let opened (html-open (mut-ref writer) out "p" (window attrs 0 0)))
+      (when (!= opened.used 3) (body (return (Comparison 3 opened.used))))
+      (let short (html-text (mut-ref writer) (window out 0 (- n 5)) value))
+      (when (!= short.status HtmlStatus.Capacity)
+        (body
+          (return (Comparison 3 short.status))))
+      (let stable (guard (window out 3 (- n 3)) 0))
+      (when (!= stable.expected stable.actual) (body (return stable)))
+      (let written (html-text (mut-ref writer) out value))
+      (when (!= written.used (- n 4)) (body (return (Comparison (- n 4) written.used))))
+      (let wrong (html-close (mut-ref writer) out "div"))
+      (when (!= wrong.status HtmlStatus.Mismatch)
+        (body
+          (return (Comparison 12 wrong.status))))
+      (let closed (html-close (mut-ref writer) out "p"))
+      (when (!= closed.used n) (body (return (Comparison n closed.used))))
+      (let done (html-finish (ref writer)))
+      (when (!= done.status HtmlStatus.Ok) (body (return (Comparison 0 done.status))))
+      (let checked (equal-bytes expected out))
+      (when (!= checked.expected checked.actual) (body (return checked)))
+      (guard bytes n)))
+
+  (fn codec (params (data (slice u8)) (hex bool)) Comparison
+
+    (body
+      (let n (len data))
+      (assert (<= n 7))
+      (let width (u64 (select hex (* n 2) (* 4 (/ (+ n 2) 3)))))
+      (assert (<= width 14))
+      (let (mut wire) (type (array u8 16)))
+      (let (mut raw) (type (array u8 9)))
+      (fill wire)
+      (fill raw)
+      (let small (window wire 1 (- width 1)))
+      (let short (select hex (hex-encode data small) (base64-encode data small)))
+      (when short (body (return (Comparison 0 1))))
+      (let before (guard wire 0))
+      (when (!= before.expected before.actual) (body (return before)))
+      (let text (window wire 1 width))
+      (let ok (select hex (hex-encode data text) (base64-encode data text)))
+      (when (not ok) (body (return (Comparison 1 0))))
+      (let bits (select hex (u64 4) (u64 6)))
+      (for i 0 width
+        (body
+          (let start (* i bits))
+          (let (mut part) (type u64 0))
+          (for j 0 6
+            (body
+              (when (< j bits)
+                (body
+                  (set! part (* part 2))
+                  (let pos (+ start j))
+                  (when (< pos (* n 8))
+                    (body
+                      (let bit (& 1 (>> (at data (/ pos 8)) (- 7 (% pos 8)))))
+                      (set! part (+ part bit))))))))
+
+          (let (mut expected) (type u8 61))
+          (when (< start (* n 8))
+            (body
+              (set! expected
+                (select hex
+                  (at "0123456789abcdef" part)
+                  (at "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                    part)))))
+          (when (!= expected (at text i))
+            (body
+              (return (Comparison expected (at text i)))))))
+
+      (let out (window raw 1 n))
+      (let decoded (select hex (hex-decode text out) (base64-decode text out)))
+      (when (not decoded) (body (return (Comparison 1 0))))
+      (let copy (equal-bytes data out))
+      (when (!= copy.expected copy.actual) (body (return copy)))
+      (set! (at text 0) (select hex (u8 65) (u8 33)))
+      (let malformed (select hex (hex-decode text out) (base64-decode text out)))
+      (when malformed (body (return (Comparison 0 1))))
+      (for i 0 n
+        (body
+          (when (!= (at out i) 0) (body (return (Comparison 0 (at out i)))))))
+
+      (let preserved (guard wire width))
+      (when (!= preserved.expected preserved.actual) (body (return preserved)))
+      (guard raw n)))
+
+  (fn encoded (params (data (slice u8))) Comparison
+
+    (body
+      (let digits (codec data true))
+      (when (!= digits.expected digits.actual) (body (return digits)))
+      (let (mut tail) (type (array u8 1)))
+      (when (base64-decode "YR==" tail) (body (return (Comparison 0 1))))
+      (codec data false)))
+
+  (fn records (params (data (slice u8))) Comparison
+
+    (body
+      (let (mut bytes) (type (array u8 69)))
+      (fill bytes)
+      (let overwrite (!= (& (at data 0) 1) 0))
+      (let start (+ 4294967296 (u64 (at data 0))))
+      (let (mut ring)
+        (type TraceRing (trace-start (window bytes 1 67) overwrite start)))
+      (let (mut event) (type TraceEvent))
+      (when (trace-decode data (mut-ref event)) (body (return (Comparison 0 1))))
+      (let (mut first) (type u64 0))
+      (let (mut count) (type u64 0))
+      (for i 0 12
+        (body
+          (let pop (or (>= i 9) (== (% i 4) 3)))
+          (if pop
+            (body
+              (let took (trace-pop (mut-ref ring) (mut-ref event)))
+              (when (!= took (> count 0))
+                (body
+                  (return (Comparison (u64 (> count 0)) (u64 took)))))
+              (when took
+                (body
+                  (let v (at data (% first (len data))))
+                  (when (!= event.seq (+ start first))
+                    (body
+                      (return (Comparison (+ start first) event.seq))))
+                  (when (!= event.virtual-time (+ 65539 first))
+                    (body
+                      (return (Comparison (+ 65539 first) event.virtual-time))))
+                  (when (!= event.actor-id (+ 291 (u32 v)))
+                    (body
+                      (return (Comparison (+ 291 (u32 v)) event.actor-id))))
+                  (when (!= event.kind (+ 257 first))
+                    (body
+                      (return (Comparison (+ 257 first) event.kind))))
+                  (when (!= event.size 1) (body (return (Comparison 1 event.size))))
+                  (when (!= (at event.payload 0) v)
+                    (body
+                      (return (Comparison v (at event.payload 0)))))
+                  (set! count (- count 1))
+                  (set! first (+ first 1)))))
+            (body
+              (let next (+ first count))
+              (let payload (window data (% next (len data)) 1))
+              (let expected (or overwrite (< count 2)))
+              (let wrote
+                (trace-record
+                  (mut-ref ring)
+                  (u16 (+ 257 next))
+                  (u32 (+ 291 (u32 (at payload 0))))
+                  (+ 65539 next) payload))
+              (when (!= expected wrote)
+                (body
+                  (return (Comparison (u64 expected) (u64 wrote)))))
+              (when wrote
+                (body
+                  (if (== count 2)
+                    (body
+                      (set! first (+ first 1)))
+                    (body
+                      (set! count (+ count 1))))))))
+          (let status (trace-status (ref ring)))
+          (when (!= status.used (* count 33))
+            (body
+              (return (Comparison (* count 33) status.used))))
+          (when (!= status.first (+ start first))
+            (body
+              (return (Comparison (+ start first) status.first))))
+          (when (!= status.next (+ start first count))
+            (body
+              (return (Comparison (+ start first count) status.next))))
+          (let head (% (* first 33) 67))
+          (when (!= status.head head) (body (return (Comparison head status.head))))))
+
+      (guard bytes 67)))
+
+  (fn compare (params (trace (slice u8))) Comparison
+
+    (body
+      (when (< (len trace) 2) (body (return (Comparison 0 0))))
+      (let n (& (at trace 0) 7))
+      (let data (window trace 1 (- (len trace) 1)))
+      (cond
+        (on (== n 0) (collisions data))
+        (on (== n 1) (configuration data))
+        (on (== n 2) (tokens data))
+        (on (== n 3) (fragment data))
+        (on (== n 4) (encoded data))
+        (on (== n 5) (records data))
+        (on (== n 6) (pages data))
+        (scheduling data))))
+
+  (fn report (params (trace (slice u8)) (failure Comparison)) u64
+    (uses linux (read trace failure))
+
+    (body
+      (let hex "0123456789abcdef")
+      (let (mut text) (type (array u8 16)))
+      (let n (len trace))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (let b (at trace i))
+          (set! (at text (* i 2)) (at hex (>> b 4)))
+          (set! (at text (+ (* i 2) 1)) (at hex (& b 15)))))
+
+      (report-text "error[E-PROPERTY]: storage --hex ")
+      (report-text (window text 0 (* n 2)))
+      (report-number " expected=" failure.expected)
+      (report-number " actual=" failure.actual)
+      (report-text "\n")
+      1))
+
+  (fn shortest-failure (params (trace (slice u8))) u64
+    (uses linux (read trace))
+
+    (body
+      (let n (len trace))
+      (assert (<= n 8))
+      (let (mut candidate) (type (array u8 8)))
+      (for width 2 9
+        (body
+          (for mask 3 256
+            (body
+              (when (< mask (<< 1 n))
+                (body
+                  (let (mut used) (type u64 0))
+                  (for i 0 n
+                    (body
+                      (when (!= (& mask (<< 1 i)) 0)
+                        (body
+                          (set! (at candidate used) (at trace i))
+                          (set! used (+ used 1))))))
+
+                  (when (== used width)
+                    (body
+                      (let input (window candidate 0 used))
+                      (let failure (compare input))
+                      (when (!= failure.expected failure.actual)
+                        (body
+                          (return (report input failure))))))))))))
+
+      2))
+
+  (fn replay (params (text (slice u8))) u64
+    (uses linux (read text))
+
+    (body
+      (let empty (and (== (len text) 1) (== (at text 0) 45)))
+      (let n (u64 (>> (len text) 1)))
+      (when (and (not empty) (or (== n 0) (!= (* n 2) (len text)))) (body (return 2)))
+      (when (> n 8) (body (return 2)))
+      (assert (<= n 8))
+      (let (mut raw) (type (array u8 8)))
+      (for i 0 n
+        (body
+          (let byte (parse-u64-hex (window text (* i 2) 2)))
+          (when (not byte.ok) (body (return 2)))
+          (set! (at raw i) (u8 byte.value))))
+
+      (let input (window raw 0 n))
+      (let check (compare input))
+      (when (== check.expected check.actual) (body (return 0)))
+      (report input check)))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (when (== (argc) 3)
+        (body
+          (let flag (argv 1))
+          (when (!= (len flag) 5) (body (return 2)))
+          (for i 0 5
+            (body
+              (when (!= (at flag i) (at "--hex" i)) (body (return 2)))))
+
+          (return (replay (argv 2)))))
+      (when (!= (argc) 1) (body (return 2)))
+      (let (mut g) (type Generator (Generator 123)))
+      (let (mut trace) (type (array u8 8)))
+      (for i 0 2048
+        (body
+          (gen-bytes (ref g) trace)
+          (when (>= i 2032)
+            (body
+              (for j 1 8
+                (body
+                  (set! (at trace j) (select (< i 2040) (u8 0) (u8 255)))))))
+          (set! (at trace 0) (u8 i))
+          (let width (- 8 (% (/ i 8) 7)))
+          (let input (window trace 0 width))
+          (let check (compare input))
+          (when (!= check.expected check.actual)
+            (body
+              (return (shortest-failure input))))))
+
+      (report-number "" 2048)
+      0)))

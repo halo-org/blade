@@ -1,5 +1,6 @@
 (module PropertyCases
-  (export properties stream-properties system-properties transitions)
+  (export properties stream-properties system-properties transitions storage-inputs
+    storage-properties)
   (import Process NativeTest LibraryCases BootFiles RunnerTree)
 
   (struct Coverage
@@ -176,6 +177,30 @@
 
       (return unit)))
 
+  (fn slot-source (params (data (slice u8))) (slice u8)
+    (uses linux (read data))
+    (bounds (stack 32768) (heap 131072) (steps 1152921504606846976))
+
+    (body
+      (let start-at (find data "  (enum UringOp "))
+      (let stop (find data "  (struct Words "))
+      (need (and (< start-at stop) (< stop (len data))) "IoUring pure ownership model")
+      (let declarations (window data start-at (- stop start-at)))
+      (join
+        "(module Slots (export UringOp UringJob SlotState Ledger phase transition complete valid-batch empty-ledger) (import) "
+        (join declarations
+          " (fn empty-ledger (params) Ledger (body (let empty (type Ledger)) empty)))"))))
+
+  (fn storage-inputs (params (s (ref Launch))) (slice u8)
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 4194304) (steps 36028797018963968))
+
+    (body
+      (save
+        (path s "@/slots.blade")
+        (slot-source (load "src/std/system/io_uring.blade")))
+      "@/slots.blade test/property/storage.blade"))
+
   (struct FaultSummary
     (variants u64)
     (deletions u64))
@@ -203,10 +228,14 @@
           (let name (split (ref row) 124))
           (let before (split (ref row) 124))
           (let after (split (ref row) 124))
-          (save
-            (path s "@/fault.blade")
-            (edit-source (source module-file) name before after))
-          (build-image s (args compiler (args "@/fault.blade" model)) "@/mutant")
+          (let edited (edit-source (source module-file) name before after))
+          (let slots (same module-file "src/std/system/io_uring.blade"))
+          (save (path s "@/fault.blade") (select slots (slot-source edited) edited))
+          (let files
+            (select slots
+              (replacement model "@/slots.blade" "@/fault.blade")
+              (args "@/fault.blade" model)))
+          (build-image s (args compiler files) "@/mutant")
           (verify-both s "@/mutant" 0)
           (let probes (verify-witness s suite row.data))
           (set! deletions (+ deletions probes))
@@ -333,4 +362,35 @@
       (count-field "fragment_messages=" messages)
       (count-field "action_traces=" traces)
       (count-field "transition_faults=" faults)
-      (count-field "deletion_checks=" deletions))))
+      (count-field "deletion_checks=" deletions)))
+
+  (fn storage-properties (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let model (storage-inputs s))
+      (let cases (load "test/runner/fixtures/storage.cases"))
+      (let (mut tokens) (type u64 0))
+      (let (mut traces) (type u64 0))
+      (let (mut faults) (type u64 0))
+      (let (mut deletions) (type u64 0))
+      (for tier 0 2
+        (body
+          (let compiler
+            (args (compile-mode (select (== tier 0) "dev" "build")) "--nonfunc --std"))
+          (set! tokens
+            (+ tokens (run-model s compiler "test/property/capabilities.blade" 10)))
+          (set! traces (+ traces (run-model s compiler model 2048)))
+          (quiet s "@/clean --hex -" 0)
+          (quiet s "@/clean --hex 1" 2)
+          (quiet s "@/clean --hex 0x" 2)
+          (quiet s "@/clean --hex 001122334455667788" 2)
+          (let summary (check-faults s compiler model "storage" cases 18))
+          (set! faults (+ faults summary.variants))
+          (set! deletions (+ deletions summary.deletions))))
+
+      (count-field "token_cases=" tokens)
+      (count-field "storage_traces=" traces)
+      (count-field "storage_faults=" faults)
+      (count-field "storage_deletions=" deletions))))
