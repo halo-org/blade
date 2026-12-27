@@ -1451,6 +1451,83 @@
       (need (== (len bodies.data) 0) "unused protocol replacement bodies")
       (+ status json cbor)))
 
+  (fn frontend-parity (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let files (module-files "src"))
+      (let lex "src/lex.blade")
+      (let parse "src/parse.blade")
+      (let first (replace-bytes files (find files lex) (len lex) "@/scanner.blade"))
+      (let both (replace-bytes first (find first parse) (len parse) "@/provider.blade"))
+      (for mode 0 2
+        (body
+          (let compiler (compile-mode (select (== mode 0) "dev" "build")))
+          (build-image s (args compiler both) "@/swapped")
+          (verify-both s "@/swapped" 0)
+          (build-image s (args "@/swapped build" files) "@/rebuilt")
+          (verify-both s "@/rebuilt" 0)
+          (require s
+            (same (load release) (load (path s "@/rebuilt")))
+            "alternate frontend must rebuild the checked compiler byte for byte")))
+
+      (build-image s
+        "build/blade_rel build @/scanner.blade @/provider.blade src/fmt.blade src/check.blade src/diag.blade src/manifest.blade src/normalize.blade src/std/encoding/bytes.blade test/blade/compiler/frontend_fuzz.blade"
+        "@/fuzz")
+      (verify-both s "@/fuzz" 0)
+      (execute s "@/fuzz --manifest plan.blade --all-targets" 0)
+      (require s
+        (same s.output "frontend_valid=10240 frontend_invalid=30720\n")
+        "alternate frontend fuzz totals")))
+
+  (fn ground-swaps (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let (mut bodies)
+        (type Cursor (Cursor (load "test/runner/fixtures/ground.bodies"))))
+      (need (== (len (split (ref bodies) 64)) 0) "expected @function")
+      (let model "test/property/ground.blade")
+      (let lexer "src/lex.blade")
+      (let parser "src/parse.blade")
+      (let client "test/blade/nonfunc/frontend.blade")
+      (let io
+        (exercise-swap s
+          (SwapPlan "ground" "io"
+            (filename "encoding/io") "audit" "test/property/io.blade" ""
+            (args lexer (args parser model)) 1 8)
+          (ref bodies)))
+      (for mode 0 2
+        (body
+          (let compiler (compile-mode (select (== mode 0) "dev" "build")))
+          (checked-provider s
+            (args compiler "--nonfunc --std") "@/provider.blade"
+            "test/blade/stdlib/std_io.blade" "@/decimal")
+          (execute s "@/decimal" 0)
+          (require s
+            (same s.output "42:\n18446744073709551615 -9223372036854775808 deadbeef\n")
+            "alternate decimal output")))
+
+      (let tokens
+        (exercise-swap s
+          (SwapPlan "ground" "lex" lexer "audit"
+            (args parser client) ""
+            (args parser model) 1 9)
+          (ref bodies)))
+      (save (path s "@/scanner.blade") (load (path s "@/provider.blade")))
+      (let syntax
+        (exercise-swap s
+          (SwapPlan "ground" "parse" parser
+            (args "audit" lexer)
+            (args lexer client) ""
+            (args lexer model) 2 9)
+          (ref bodies)))
+      (need (== (len bodies.data) 0) "unused ground replacement bodies")
+      (frontend-parity s)
+      (+ io tokens syntax)))
+
   (fn proving (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1477,7 +1554,8 @@
       (let tree (ordered-swap s "btree" (ref bodies) 2))
       (need (== (len bodies.data) 0) "unused replacement bodies")
       (let protocols (protocol-swaps s))
-      (metric " swaps=" (+ count 5))
-      (metric " witness_checks=" (+ sort tree protocols))
+      (let ground (ground-swaps s))
+      (metric " swaps=" (+ count 8))
+      (metric " witness_checks=" (+ sort tree protocols ground))
       (let _ (write 1 "\n"))
       (return unit))))
