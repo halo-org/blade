@@ -1,0 +1,182 @@
+(module CommandCases
+  (export native-commands)
+  (import Process NativeTest TestData BootFiles LibraryCases Workspace Fixtures Projects
+    AuditReports)
+
+  (fn full (params (s (ref Launch)) (cmd (slice u8))) unit
+    (uses linux (write s) (read cmd))
+    (bounds (stack 98304) (heap 131072) (steps 144115188075855872))
+
+    (body
+      (call full-output s (args release cmd) 2)
+      (return (stderr-has s "stdout"))))
+
+  (fn inspections (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let query (join "@/query" (join (hex-bytes "09") "source")))
+      (let inspect (args "inspect" query))
+      (call execute s (args "build/blade_rel fmt" query) 0)
+      (call write-file s "@/canonical" s.output)
+      (let expected (read-file s "@/expected"))
+      (call exact-output s
+        (args dev (args inspect "test/effects/contract.blade")) expected)
+      (call exact-output s
+        "build/blade_rel inspect @/canonical test/effects/contract.blade" expected)
+      (call no-output s (path s "@/query source.biface"))
+      (call no-output s (path s "@/query source.bproof"))
+      (call bad-command s t 1 "inspect")
+      (call stderr-has s "blade --help")
+      (call bad-command s t 1 (args "core --manifest" query))
+      (call stderr-has s "error[E001]:")
+      (call bad-command s t 1 (args "inspect --cache" query))
+      (call bad-command s t 1 (args inspect "-o @/unrequested"))
+      (call no-output s (path s "@/unrequested"))
+      (call bad-command s t 2 (args inspect "@/missing"))
+      (call write-file s "@/bad" "(module Bad")
+      (call bad-command s t 3 (args inspect "@/bad"))
+      (call stderr-has s "@/bad")
+      (call write-file s "@/bad" ";")
+      (call bad-command s t 3 (args inspect "@/bad"))
+      (call full s inspect)
+      (var rows Cursor (Cursor (load "test/runner/commands.queries")))
+      (var queries u64 0)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let header (split (ref rows) 10))
+          (call need (starts header "::") header)
+          (call query-both s (rest header 2) (section (ref rows)))
+          (set! queries (+ queries 1))))
+
+      (call need (>= queries 18) "query coverage")
+      (var opts Cursor (Cursor "--describe --callers --effects --why-unproved"))
+      (while (> (len opts.data) 0)
+        (decreases (len opts.data))
+        (body
+          (let cmd (args "inspect" (next-item (ref opts))))
+          (call bad-command s t 1 (args cmd "Alpha.pick"))
+          (call bad-command s t 4 (args cmd "Alpha.unknown @/alpha"))
+          (call stderr-has s "Alpha.unknown")
+          (call bad-command s t 4 (args cmd "Calls.run @/calls"))
+          (call bad-command s t 3 (args cmd "Alpha.pick @/alpha @/alpha"))
+          (call bad-command s t 3 (args cmd "Alpha.pick @/alpha @/dupes"))
+          (call bad-command s t 3 (args cmd "Alpha.pick @/alpha @/bad"))))
+
+      (call bad-command s t 1
+        "inspect --describe Alpha.pick --manifest @/alpha --all-rows")
+      (call bad-command s t 1 "inspect --callers Alpha.pick @/alpha -o @/unrequested")
+      (call no-output s (path s "@/unrequested"))
+      (return (full s "inspect --effects Alpha.pick @/alpha"))))
+
+  (fn mutation (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (call execute s "build/blade_rel fmt @/changed" 0)
+      (let expected (join s.output ""))
+      (call query-both s "mutate --index 3 @/alpha @/calls" expected)
+      (call bad-command s t 1 "mutate")
+      (call bad-command s t 1 "mutate --all")
+      (call bad-command s t 1 "mutate --index")
+      (call bad-command s t 1 "mutate --list --all @/alpha")
+      (var indices Cursor (Cursor "0 -1 1a 2 18446744073709551617"))
+      (while (> (len indices.data) 0)
+        (decreases (len indices.data))
+        (body
+          (call bad-command s t 1
+            (args (args "mutate --index" (next-item (ref indices))) "@/alpha"))))
+
+      (call bad-command s t 3 "mutate --list @/alpha @/bad")
+      (call bad-command s t 3 "mutate --index 1 @/alpha @/bad")
+      (call bad-command s t 2 "mutate --all @/alpha @/missing")
+      (call write-file s "@/bad-meta" "(module Bad (export) (import) (meta ct 7))\n")
+      (call bad-command s t 4 "mutate --index 1 @/alpha @/bad-meta")
+      (call bad-command s t 4 "inspect --callers Alpha.pick @/alpha @/bad-meta")
+      (call full s "mutate @/alpha")
+      (call build-image s
+        "build/blade_rel build --nonfunc --invariants test/effects/abort.blade"
+        "@/abort")
+      (call execute s "build/blade1 verify @/abort" 0)
+      (call execute s "@/abort" 0)
+      (call bad-command s t 4 "dev test/effects/abort.blade @/unsupported @/cert")
+      (call no-output s (path s "@/unsupported"))
+      (call no-output s (path s "@/cert"))
+      (call execute s "build/blade_rel audit --strict test/effects/contract.blade" 0)
+      (call require s
+        (has s.output "Proof.Step.advance handlers=1 calls=1 normal_exits=1")
+        "handler metadata")
+      (for i 0 2
+        (body
+          (let command (select (== i 0) "build --target=arm64" "build --target=wasm32"))
+          (call build-image s
+            (args release (args command "test/effects/portable.blade")) "@/good")
+          (call write-file s "@/published" (read-file s "@/good"))
+          (call bad-command s t 4
+            (args command "test/effects/abort.blade -o @/published"))
+          (call stderr-has s "effects require a single freestanding module")
+          (call same-file s "@/good" "@/published")))
+
+      (return unit)))
+
+  (fn gates (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let gate "./check.sh --built build")
+      (call execute s gate 0)
+      (var summary Cursor (Cursor s.errors))
+      (let proved (next-item (ref summary)))
+      (let unproved (next-item (ref summary)))
+      (call require s
+        (and
+          (starts proved "proved_clauses=")
+          (starts unproved "unproved_clauses=")
+          (> (len summary.data) 0)
+          (main-trust s.output)) "repository audit")
+      (call decimal (rest proved (len "proved_clauses=")))
+      (call decimal (rest unproved (len "unproved_clauses=")))
+      (call execute s
+        (args gate "--full --external std --external vec grammar/examples") 0)
+      (call require s (has s.output "trust Elf64 Elf64.put8") "explicit externals")
+      (call fail-quiet s t 1 (args gate "--full --external std grammar/examples"))
+      (call fail-quiet s t 1 (args gate "src/lex.blade src/lex.blade"))
+      (call directory (path s "@/source set"))
+      (call directory (path s "@/source set/nested dir"))
+      (let recursive (args gate (join "@/source" (join (hex-bytes "09") "set"))))
+      (call fail-quiet s t 1 recursive)
+      (call write-file s "@/source set/nested dir/one file.blade"
+        (load "grammar/examples/kernel.blade"))
+      (call link ".." (path s "@/source set/nested dir/cycle"))
+      (call execute s recursive 0)
+      (let actual (join s.output ""))
+      (call execute s "build/blade_rel audit grammar/examples/kernel.blade" 0)
+      (return (require s (same actual s.output) "recursive audit"))))
+
+  (fn native-commands (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 786432) (heap 8589934592) (steps 18446744073709551615))
+
+    (body
+      (var tally Tally)
+      (let t (ref tally))
+      (call same-file s "build/blade1" "build/blade2")
+      (call same-file s "build/blade_rel" "build/blade_rel0")
+      (call same-file s "build/blade_rel" "build/blade_rel2")
+      (call fixtures s "test/runner/commands.sources")
+      (call full s "--help")
+      (call full s "-h")
+      (call inspections s t)
+      (call mutation s t)
+      (call scan-projects s t)
+      (call gates s t)
+      (call reports s t)
+      (call need (>= t.controls 165) "CLI control coverage")
+      (call metric "cli checks=" t.checks)
+      (call metric " controls=" t.controls)
+      (call write 1 "\n")
+      (return unit))))

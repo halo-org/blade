@@ -1,0 +1,408 @@
+(module AuditReports
+  (export reports)
+  (import Process NativeTest TestData LibraryCases Fixtures Workspace BootFiles)
+
+  (const probe (slice u8) "@/contract")
+
+  (const gate (slice u8) "./check.sh --built build --external Mid @/changed")
+
+  (fn status-view (params (s (ref Launch)) (files (slice u8))) (slice u8)
+    (uses linux (write s) (read files))
+    (bounds (stack 163840) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (let command (args "audit --status" files))
+      (call execute s (args dev command) 0)
+      (call require s (== (len s.errors) 0) "unexpected audit warning")
+      (let view (join s.output ""))
+      (call exact-output s (args release command) view)
+      (return view)))
+
+  (fn audit (params (s (ref Launch)) (t (ref Tally)) (status u64) (files (slice u8)))
+    unit
+    (uses linux (write s t) (read files))
+    (bounds (stack 196608) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let view (status-view s files))
+      (let command (args "audit --strict" files))
+      (call execute s (args dev command) status)
+      (call require s (same s.output view) "Dev strict status mismatch")
+      (let errors (join s.errors ""))
+      (call execute s (args release command) status)
+      (call require s
+        (and (same s.output view) (same errors s.errors))
+        "Release strict status mismatch")
+      (when (== status 0) (body (return (require s (== (len errors) 0) files))))
+      (call require s (== (lines errors "error[E006]: unproved exported ") 1) files)
+      (set! t.controls (+ t.controls 1))
+      (return unit)))
+
+  (fn line (params (s (ref Launch)) (text (slice u8))) unit
+    (uses linux (read s text))
+    (bounds (stack 16384) (steps 36028797018963968))
+
+    (body
+      (return (require s (exact-line s.output text) text))))
+
+  (fn strict-error
+    (params
+      (s (ref Launch))
+      (t (ref Tally))
+      (status u64)
+      (file (slice u8))
+      (error (slice u8))) unit
+    (uses linux (write s t) (read file error))
+    (bounds (stack 196608) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (let command (args "audit --strict" file))
+      (call bad-command s t status command)
+      (call stderr-has s error)
+      (let errors (join s.errors ""))
+      (call execute s (args dev command) status)
+      (return (require s (and (== (len s.output) 0) (same s.errors errors)) file))))
+
+  (fn report-cases (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call bad-command s t 1 "audit --status")
+      (call bad-command s t 1 "audit --strict")
+      (var rows Cursor (Cursor (load "test/runner/commands.reports")))
+      (var count u64 0)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let row (split (ref rows) 10))
+          (if (starts row "::")
+            (body
+              (var header Cursor (Cursor (rest row 2)))
+              (let code (decimal (next-item (ref header))))
+              (call audit s t code header.data)
+              (set! count (+ count 1)))
+            (body
+              (if (starts row "=")
+                (body
+                  (call require s (exact-line s.errors (rest row 1)) row))
+                (body
+                  (if (starts row "~")
+                    (body
+                      (call stderr-has s (rest row 1)))
+                    (body
+                      (call line s row)))))))))
+
+      (call need (== count 9) "audit report coverage")
+      (for i 0 2
+        (body
+          (let cc
+            (select
+              (== i 0) "build/blade_rel --mode=dev" "build/blade_rel --mode=release"))
+          (call build-image s
+            (args cc "--nonfunc test/blade/audit_offsets.blade") "@/store")
+          (call execute s "@/store" 16)))
+
+      (call bad-command s t 6 "audit --status test/blade/audit_offsets.blade @/past")
+      (call bad-command s t 6 "audit --strict test/blade/audit_offsets.blade @/past")
+      (call stderr-has s "Unproved VC: requires past:")
+      (let standalone (status-view s "src/cache.blade"))
+      (call strict-error s t 4 "src/cache.blade"
+        "imported module 'Lex' was not provided")
+      (call require s
+        (not (has s.errors "Manifest check failed"))
+        "manifest error for ordinary files")
+      (return
+        (need
+          (exact-line standalone "  ensures [unproved] (== out (sha256.digest input))")
+          "missing standalone contract"))))
+
+  (fn pair (params (s (ref Launch)) (file (slice u8)) (a (slice u8)) (b (slice u8)))
+    unit
+    (uses linux (read s file a b))
+    (bounds (stack 32768) (heap 8388608) (steps 144115188075855872))
+
+    (body
+      (let src (read-file s (join file ".src")))
+      (return (write-file s file (replacement (replacement src "$1" a) "$2" b)))))
+
+  (fn cursors (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (call pair s "@/types" "(len s)" "1")
+      (call audit s t 0 "@/types")
+      (call line s "  ensures [proved] (<= (len result) (len s))")
+      (call line s "  ensures [proved] (<= result 1)")
+      (call pair s "@/types" "missing" "1")
+      (call strict-error s t 12 "@/types" "unresolved name 'missing'")
+      (call pair s "@/types" "(len s)" "true")
+      (call strict-error s t 21 "@/types" "type mismatch: expected 'u64', found 'bool'")
+      (let src (read-file s "@/cursor.src"))
+      (var rows Cursor (Cursor (load "test/runner/commands.cursors")))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (split (ref rows) 10)))
+          (let expected (split (ref row) 124))
+          (let invariant-text (split (ref row) 124))
+          (let action (split (ref row) 124))
+          (let code (replacement (replacement src "$2" invariant-text) "$3" action))
+          (call write-file s "@/cursor" (replacement code "$4" row.data))
+          (call audit s t 0 "@/cursor")
+          (call line s
+            (join "  invariant [" (join expected (join "] " invariant-text))))
+          (when (same expected "unproved") (body (set! t.controls (+ t.controls 1))))))
+
+      (call audit s t 0 "@/nested")
+      (call line s "  invariant [unproved] (<= i n)")
+      (set! t.controls (+ t.controls 1))
+      (call pair s "@/width" "width" "20")
+      (call audit s t 6 "@/width")
+      (call stderr-has s "@/width:3:50")
+      (call stderr-has s "no replayable proof")
+      (call line s "  invariant [proved] (<= width 20)")
+      (call line s "  ensures [proved] (>= result 1)")
+      (call line s "  ensures [proved] (<= result 20)")
+      (call line s "  ensures [unproved] (opaque result)")
+      (for i 0 2
+        (body
+          (call pair s "@/width" (select (== i 0) "n" "(+ width n)") "20")
+          (call audit s t 6 "@/width")
+          (call stderr-has s "@/width:3:21")
+          (call stderr-has s "proved at some sites but not all")
+          (call line s "  ensures [unproved] (>= result 1)")
+          (call line s "  ensures [unproved] (<= result 20)")))
+
+      (for i 0 2
+        (body
+          (call pair s "@/width"
+            (select (== i 0) "width" "(+ 0xffffffffffffffff 1)")
+            (select (== i 0) "21" "20"))
+          (call bad-command s t 6 "audit --status @/width")
+          (call bad-command s t 6 "audit --strict @/width")
+          (call stderr-has s
+            (select
+              (== i 0) "Unproved VC: ensures probe:" "Unproved VC: arithmetic "))))
+
+      (return unit)))
+
+  (fn literals (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let src (read-file s "@/unit.src"))
+      (for i 0 3
+        (body
+          (let decl (select (== i 2) "(const unit u64 42)" ""))
+          (let name (select (== i 1) "unit" "n"))
+          (let code (select (== i 0) "(let unit n)" ""))
+          (let expected (select (== i 2) "42" name))
+          (let body-src
+            (replacement (replacement (replacement src "$1" decl) "$2" name) "$3" code))
+          (call write-file s "@/unit" (replacement body-src "$spec" ""))
+          (call build-image s "build/blade_rel build --nonfunc @/unit" "@/unit-app")
+          (call execute s "@/unit-app" 0)
+          (let post (join "(spec (ensures (== result " (join expected ")))")))
+          (call write-file s "@/unit" (replacement body-src "$spec" post))
+          (call bad-command s t 6 "build --nonfunc @/unit -o @/unsupported")
+          (call no-output s (path s "@/unsupported"))
+          (call bad-command s t 6 "audit --status @/unit")
+          (call bad-command s t 6 "audit --strict @/unit")
+          (call stderr-has s "Unproved VC: ensures probe: ==")))
+
+      (call write-file s probe
+        "(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))\n")
+      (call audit s t 6 probe)
+      (call stderr-has s "build --invariants")
+      (call line s "  inv [unproved] (private)")
+      (call require s
+        (not (or (has s.errors "self.n") (has s.output "self.n")))
+        "hidden invariant field")
+      (call line s
+        "proved_clauses=0 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=0")
+      (call query-both s "inspect --why-unproved State.S @/contract"
+        "(why-unproved State.S (inv preservation-not-checked (private)))\n")
+      (call write-file s probe
+        "(module Private (export) (import) (fn hidden (params) u64 (bounds (stack 32) (steps 16)) (spec (ensures (opaque result))) (body (return 1))))\n")
+      (call audit s t 0 probe)
+      (call line s "private fn Private.hidden")
+      (call line s "  ensures [unproved] (opaque result)")
+      (call write-file s probe
+        "(module Wrong (export main) (import) (fn main (params) u64 (bounds (stack 32) (steps 16)) (spec (ensures (== result 9))) (body (return 8))))\n")
+      (call execute s "build/blade_rel audit @/contract" 0)
+      (call bad-command s t 6 "audit --status @/contract")
+      (call bad-command s t 6 "audit --strict @/contract")
+      (let steps-src (read-file s "@/proof.src"))
+      (call write-file s probe (replacement steps-src "$1" "decreases 0"))
+      (call audit s t 0 probe)
+      (call line s "  ensures [proved] (== result 7)")
+      (var actions Cursor (Cursor "show false|assert false|show true"))
+      (while (> (len actions.data) 0)
+        (decreases (len actions.data))
+        (body
+          (let action (split (ref actions) 124))
+          (call write-file s probe (replacement steps-src "$1" action))
+          (call execute s "build/blade_rel audit @/contract" 0)
+          (call build-image s "build/blade_rel build --cache @/contract" "@/erased")
+          (call execute s "@/erased" 7)
+          (let op (window action 0 (find action " ")))
+          (let reason (join "error[E006]: unsupported proof command '" (join op "'")))
+          (for i 0 2
+            (body
+              (call bad-command s t 6
+                (select
+                  (== i 0) "audit --status @/contract" "audit --strict @/contract"))
+              (call require s (exact-line s.errors reason) reason)
+              (call stderr-has s "@/contract:4:23")))
+
+          (call bad-command s t 6 "build --nonfunc --cache @/contract -o @/unsupported")
+          (call stderr-has s "unsupported proof command")
+          (call no-output s (path s "@/unsupported"))))
+
+      (return unit)))
+
+  (fn defaults (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (call write-file s "@/a.blade"
+        "(module Device (export) (import App) (axiom io (reliable channel)))\n")
+      (call write-file s "@/b.blade"
+        "(module Mid (export) (import Device) (axiom ok (depends Device.io)))\n")
+      (let c "@/c.blade")
+      (let head
+        "(module App (export run) (import Mid) (fn run (params (x u64)) u64 (meta ct false) (uses) (bounds (stack 32) (heap 0) (steps 8))")
+      (let tail "(body (return x))))\n")
+      (let spec-text "(spec (requires true) (ensures (== result x)))")
+      (let trust "(proof (by trust Device.io))")
+      (call write-file s c (args (args head spec-text) (args trust tail)))
+      (call execute s "build/blade_rel check @/a.blade @/b.blade @/c.blade" 0)
+      (call execute s "build/blade_rel audit @/c.blade @/a.blade @/b.blade" 0)
+      (call line s "trust App Mid.ok Device.io")
+      (call line s
+        "(fn run (params (x u64)) u64 (bounds (stack 32) (steps 8)) (spec (ensures (== result x))))")
+      (let view (join s.output ""))
+      (call execute s "build/blade_rel fmt @/c.blade" 0)
+      (let formatted (join s.output ""))
+      (call write-file s "@/fmt" formatted)
+      (call canonical s "@/fmt")
+      (call need (finishes formatted ")\n") "formatter closing newline")
+      (call write-file s "@/changed" (window formatted 0 (- (len formatted) 1)))
+      (call fail-quiet s t 1 gate)
+      (call write-file s "@/changed" (join formatted " "))
+      (call fail-quiet s t 1 gate)
+      (let crlf (mmap (* 2 (len formatted))))
+      (var pos u64 0)
+      (for i 0 (len formatted)
+        (body
+          (when (== (at formatted i) 10)
+            (body
+              (put crlf pos 13)
+              (set! pos (+ pos 1))))
+          (put crlf pos (at formatted i))
+          (set! pos (+ pos 1))))
+
+      (call write-file s "@/changed" (window crlf 0 pos))
+      (call fail-quiet s t 1 gate)
+      (var prefixes Cursor (Cursor "; prose|// prose|/* prose */"))
+      (while (> (len prefixes.data) 0)
+        (decreases (len prefixes.data))
+        (body
+          (call write-file s "@/bad"
+            (join (split (ref prefixes) 124) (join "\n" formatted)))
+          (call bad-command s t 3 "fmt @/bad")))
+
+      (let compact
+        "(module App (export run) (import Mid) (fn run (params (x u64)) u64 (bounds (stack 32) (steps 8))")
+      (call write-file s c
+        (args (args compact "(spec (ensures (== result x)))") (args trust tail)))
+      (call execute s "build/blade_rel audit @/c.blade @/a.blade @/b.blade" 0)
+      (call require s (same s.output view) "compact defaults")
+      (let trio "audit @/a.blade @/b.blade @/c.blade")
+      (call write-file s c (args compact (args "(spec (ensures true))" tail)))
+      (call bad-command s t 4 trio)
+      (call write-file s c
+        "(module Bad (export S) (import) (struct S (layout 8 8) (inv (< self.missing 3)) (x u64 0)))\n")
+      (call bad-command s t 4 "audit @/c.blade")
+      (call write-file s c
+        "(module C (export main) (import) (fn main (params) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result 2))) (body (return 1))))\n")
+      (call bad-command s t 6 "--mode=release @/c.blade -o @/impossible")
+      (call no-output s (path s "@/impossible"))
+      (call write-file s "@/late"
+        (join
+          (window formatted 0 (- (len formatted) 2)) "\n\n  (axiom hidden true))\n"))
+      (call bad-command s t 3 "check @/late")
+      (call bad-command s t 3 "audit @/a.blade @/late")
+      (call bad-command s t 3 "fmt @/late")
+      (call bad-command s t 1 "fmt @/a.blade @/b.blade")
+      (call bad-command s t 1 "check")
+      (call bad-command s t 3 "check @/missing")
+      (call write-file s "@/bad"
+        "(module Oops (export) (import) (type X u8)) ; comment\n")
+      (call bad-command s t 3 "check @/a.blade @/bad")
+      (call bad-command s t 3 "fmt @/bad")
+      (call bad-command s t 3 "audit @/a.blade @/bad")
+      (var inputs Cursor (Cursor (load "test/runner/commands.invalid")))
+      (while (> (len inputs.data) 0)
+        (decreases (len inputs.data))
+        (body
+          (var row Cursor (Cursor (split (ref inputs) 10)))
+          (let kind (next-item (ref row)))
+          (if (same kind "single")
+            (body
+              (call write-file s c (join row.data "\n"))
+              (call bad-command s t 4 "audit @/c.blade"))
+            (body
+              (var clause (slice u8) row.data)
+              (when (same kind "post")
+                (body
+                  (set! clause
+                    (join "(spec (requires true) (ensures " (join row.data "))")))))
+              (call write-file s c (join (join head " ") (join clause (join " " tail))))
+              (call bad-command s t 4 trio)))))
+
+      (let digits (mmap 3000))
+      (for i 0 (len digits)
+        (body
+          (put digits i 48)))
+
+      (put digits 2999 49)
+      (call write-file s c
+        (args head
+          (join "(spec (requires true) (ensures (matches result \""
+            (join digits (join "\"))) " tail)))))
+      (call bad-command s t 4 "audit @/c.blade")
+      (call write-file s c
+        "(module Private (export) (import) (fn helper (params) u64 (uses) (bounds (stack 8) (heap 0) (steps 8)) (body (return 9))))\n")
+      (call execute s "build/blade_rel audit @/c.blade" 0)
+      (call require s
+        (same s.output "module Private\ntrust Private\n") "private projection")
+      (call write-file s c
+        (args (replacement head "ct false" "audit-waiver \"reason\"") tail))
+      (call bad-command s t 4 "audit @/c.blade")
+      (call write-file s c
+        (args (replacement head "(uses)" "(uses (trust ghost))") (args spec-text tail)))
+      (call bad-command s t 4 "audit @/c.blade")
+      (var large (slice u8) "")
+      (for i 0 80
+        (body
+          (set! large (join large " (> result x)"))))
+
+      (call write-file s c
+        (args head
+          (join "(spec (requires true) (ensures" (join large (join ")) " tail)))))
+      (return (bad-command s t 4 "audit @/c.blade"))))
+
+  (fn reports (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 524288) (heap 2147483648) (steps 18446744073709551615))
+
+    (body
+      (call report-cases s t)
+      (call cursors s t)
+      (call literals s t)
+      (return (defaults s t)))))

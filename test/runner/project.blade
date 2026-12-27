@@ -1,0 +1,469 @@
+(module Projects
+  (export scan-projects main-trust)
+  (import Process NativeTest LibraryCases Fixtures RunnerTree Workspace TestData
+    BootFiles)
+
+  (const compiler u64 0)
+
+  (const standard u64 1)
+
+  (const examples u64 2)
+
+  (const benchmarks u64 3)
+
+  (const grammar u64 4)
+
+  (const application u64 5)
+
+  (const fixture u64 6)
+
+  (struct File
+    (name (slice u8)))
+
+  (struct Group
+    (data (slice u8))
+    (size u64))
+
+  (struct Sweep
+    (output (mut-slice u8))
+    (used u64)
+    (files u64)
+    (fixtures u64)
+    (vectors u64)
+    (manifests u64))
+
+  (fn escaped-path (params (file (slice u8))) (slice u8)
+    (uses linux (read file))
+    (bounds (stack 4096) (heap 8192) (steps 35184372088832))
+
+    (body
+      (call need (not (has file "@")) file)
+      (when (not (has file " ")) (body (return file)))
+      (let out (mmap (len file)))
+      (for i 0 (len file)
+        (body
+          (let c (at file i))
+          (put out i (select (== c 32) (u8 9) c))))
+
+      (return out)))
+
+  (fn sorted (params (root (slice u8))) (slice u8)
+    (uses linux (read root))
+    (bounds (stack 196608) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (var files Cursor (Cursor (catalog root true)))
+      (var rows (array File 2048))
+      (var n u64 0)
+      (let out (mmap (+ (len files.data) 1)))
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (let file (split (ref files) 10))
+          (when (finishes file ".blade")
+            (body
+              (var i u64 n)
+              (while (and (> i 0) (before file (field (at rows (- i 1)) name)))
+                (decreases i)
+                (body
+                  (put rows i (at rows (- i 1)))
+                  (set! i (- i 1))))
+
+              (put rows i (File file))
+              (set! n (+ n 1))))))
+
+      (var end u64 0)
+      (for i 0 n
+        (body
+          (set! end (append out (append out end (field (at rows i) name)) "\n"))))
+
+      (return (window out 0 end))))
+
+  (fn category (params (file (slice u8))) u64
+    (uses (read file))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (when
+        (or
+          (starts file "examples/status_app/")
+          (starts file "test/integration/effects_demo/")
+          (starts file "src/std/entry/")
+          (same file "examples/fizzbuzz.blade")
+          (same file "examples/wc.blade")
+          (starts file "test/integration/cli/")
+          (same file "test/integration/portable/host.blade"))
+        (body
+          (return application)))
+      (when
+        (or
+          (starts file "src/std/")
+          (starts file "test/integration/sans_io/")
+          (same file "examples/unikernel/image.blade")
+          (same file "test/integration/html_template/gen_core.blade")
+          (same file "test/integration/html_template/page.blade"))
+        (body
+          (return standard)))
+      (when (or (starts file "test/integration/") (starts file "examples/"))
+        (body
+          (return examples)))
+      (when (starts file "test/") (body (return fixture)))
+      (when (starts file "src/") (body (return compiler)))
+      (when (starts file "bench/") (body (return benchmarks)))
+      (return grammar)))
+
+  (fn deps (params (file (slice u8))) (slice u8)
+    (uses (read file))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (body
+      (when
+        (or
+          (same file "src/std/encoding/cbor.blade")
+          (same file "src/std/encoding/json.blade"))
+        (body
+          (return "src/std/encoding/utf8.blade")))
+      (when (same file "src/std/encoding/config.blade")
+        (body
+          (return "src/std/encoding/io.blade src/std/encoding/utf8.blade")))
+      (when (same file "test/integration/html_template/gen_core.blade")
+        (body
+          (return "src/std/encoding/sexpr.blade src/std/encoding/html.blade")))
+      (when (same file "test/integration/html_template/page.blade")
+        (body
+          (return "src/std/encoding/html.blade")))
+      (when (same file "test/integration/sans_io/replay.blade")
+        (body
+          (return "test/integration/sans_io/rpc.blade")))
+      (return "")))
+
+  (fn project (params (s (ref Launch)) (cc (slice u8)) (file (slice u8))) (slice u8)
+    (uses linux (write s) (read cc file))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (let group (lookup "test/runner/project.groups" file))
+      (call need (> (len group) 0) file)
+      (call execute s (args (args cc "audit") group) 0)
+      (var src Cursor (Cursor (load file)))
+      (let head (split (ref src) 10))
+      (call need (starts head "(module ") file)
+      (let name (rest head 8))
+      (let pure-line (args "pure" name))
+      (let trust-line (args "trust" name))
+      (let out (mmap (len s.output)))
+      (var pos u64 0)
+      (var lines-in Cursor (Cursor s.output))
+      (while (> (len lines-in.data) 0)
+        (decreases (len lines-in.data))
+        (body
+          (let line (split (ref lines-in) 10))
+          (when
+            (or
+              (not (starts line "pure "))
+              (same line pure-line)
+              (starts line (join pure-line " ")))
+            (body
+              (set! pos (append out (append out pos line) "\n"))))
+          (when (starts line "trust ")
+            (body
+              (call require s (same line trust-line) file)
+              (return (window out 0 pos))))))
+
+      (call require s false "missing project trust line")
+      (return "")))
+
+  (fn add-view (params (w (ref Sweep)) (bytes (slice u8))) unit
+    (uses (write w) (read bytes))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (body
+      (set! w.used (append w.output w.used bytes))
+      (return unit)))
+
+  (fn round-trip
+    (params
+      (s (ref Launch))
+      (w (ref Sweep))
+      (file (slice u8))
+      (arg (slice u8))
+      (kind u64)) unit
+    (uses linux (write s w) (read file arg))
+    (bounds (stack 196608) (heap 33554432) (steps 4611686018427387904))
+
+    (body
+      (when (== kind fixture)
+        (body
+          (let original (load file))
+          (call execute s (args "build/blade_rel fmt" arg) 0)
+          (call require s (same original s.output) file)
+          (call execute s (args "build/blade1 fmt" arg) 0)
+          (call require s (same original s.output) file)
+          (set! w.fixtures (+ w.fixtures 1))
+          (return unit)))
+      (call execute s (args "build/blade_rel fmt" arg) 0)
+      (call write-file s "@/fmt" s.output)
+      (call execute s (args "build/blade1 fmt" arg) 0)
+      (call write-file s "@/dev" s.output)
+      (let compare (args (args "@/compare" arg) "@/fmt @/dev"))
+      (set! w.files (+ w.files 1))
+      (if
+        (or
+          (== kind application)
+          (same file "src/std/system/host_linux.blade")
+          (same file "src/std/system/host_mem.blade"))
+        (body
+          (let view (project s release file))
+          (call write-file s "@/view" view)
+          (when (== kind application)
+            (body
+              (call add-view w view)
+              (let check (project s dev file))
+              (call require s (same view check) file))))
+        (body
+          (call execute s (args "build/blade_rel audit" (args arg (deps file))) 0)
+          (call write-file s "@/view" s.output)))
+      (return (execute s (args compare "@/view") 0))))
+
+  (fn full-only
+    (params (s (ref Launch)) (t (ref Tally)) (w (ref Sweep)) (file (slice u8))) bool
+    (uses linux (write s w t) (read file))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
+
+    (body
+      (let manifest
+        (or
+          (same file "test/conditional/platforms.blade")
+          (same file "test/property/bytering_variants.blade")))
+      (let vector
+        (or
+          (same file "test/blade/loop_check.blade")
+          (same file "bench/blade/simd_dot.blade")
+          (same file "bench/blade/lib/load8.blade")
+          (same file "bench/blade/lib/splat8.blade")
+          (same file "grammar/examples/sha256.blade")))
+      (when (not (or manifest vector)) (body (return false)))
+      (call fail-quiet s t 4 (args "build/blade_rel core" file))
+      (call fail-quiet s t 4 (args "build/blade_rel check" file))
+      (if manifest
+        (body
+          (call execute s
+            (args (args "build/blade_rel check --manifest" file) "--all-targets") 0)
+          (set! w.manifests (+ w.manifests 1)))
+        (body
+          (set! w.vectors (+ w.vectors 1))))
+      (return true)))
+
+  (fn check-args (params (file (slice u8)) (arg (slice u8)) (kind u64)) (slice u8)
+    (uses linux (read file arg))
+    (bounds (stack 32768) (heap 2097152) (steps 36028797018963968))
+
+    (body
+      (when (or (== kind application) (starts file "test/blade/std_host"))
+        (body
+          (let group (lookup "test/runner/project.groups" file))
+          (call need (> (len group) 0) file)
+          (return group)))
+      (when (same file "test/effects/wire.blade")
+        (body
+          (return (args arg "test/effects/app.blade test/effects/services.blade"))))
+      (when (same file "test/effects/probe.blade")
+        (body
+          (return (args arg "test/effects/io.blade test/effects/services.blade"))))
+      (when
+        (or (same file "test/effects/app.blade") (same file "test/effects/io.blade"))
+        (body
+          (return (args arg "test/effects/services.blade"))))
+      (when (starts file "test/effects/") (body (return arg)))
+      (when (same file "test/blade/frontend_pure.blade")
+        (body
+          (return
+            (args arg
+              "src/lex.blade src/parse.blade src/fmt.blade src/mutate.blade src/inspect.blade"))))
+      (when (starts file "test/property/") (body (return (args "--std" arg))))
+      (return "")))
+
+  (fn batch
+    (params (s (ref Launch)) (group (ref Group)) (cmd (slice u8)) (arg (slice u8))) unit
+    (uses linux (write s group) (read cmd arg))
+    (bounds (stack 98304) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (when (> (len arg) 0)
+        (body
+          (set! group.data (args group.data arg))
+          (set! group.size (+ group.size 1))))
+      (when (and (> group.size 0) (or (== group.size 60) (== (len arg) 0)))
+        (body
+          (call execute s (args cmd group.data) 0)
+          (set! group.data "")
+          (set! group.size 0)))
+      (return unit)))
+
+  (fn main-trust (params (data (slice u8))) bool
+    (uses (read data))
+    (bounds (stack 4096) (steps 36028797018963968))
+
+    (body
+      (var lines-in Cursor (Cursor data))
+      (while (> (len lines-in.data) 0)
+        (decreases (len lines-in.data))
+        (body
+          (let line (split (ref lines-in) 10))
+          (when (and (starts line "trust Main ") (has line "Arena.mmap"))
+            (body
+              (return true)))))
+
+      (return false)))
+
+  (fn identifier (params (data (slice u8))) bool
+    (uses (read data))
+    (bounds (stack 128) (steps 1099511627776))
+
+    (body
+      (for i 0 (len data)
+        (body
+          (let c (at data i))
+          (when
+            (not
+              (or
+                (== c 95)
+                (and (>= c 65) (<= c 90))
+                (and (>= c 97) (<= c 122))
+                (and (> i 0) (>= c 48) (<= c 57))))
+            (body
+              (return false)))))
+
+      (return (> (len data) 0))))
+
+  (fn compact (params (data (slice u8)) (files u64)) unit
+    (uses linux (read data))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (body
+      (call need
+        (and
+          (== (prefix-lines data "module ") files)
+          (== (prefix-lines data "trust ") files)) "missing audit modules")
+      (var patterns Cursor
+        (Cursor
+          "(body |(proof |(field |(meta ct false)|(heap 0)|(requires true)|(uses)"))
+      (while (> (len patterns.data) 0)
+        (decreases (len patterns.data))
+        (body
+          (let pat (split (ref patterns) 124))
+          (call need (not (has data pat)) pat)))
+
+      (call need
+        (and (has data "Result.Ok") (has data "a.used") (main-trust data))
+        "incomplete compact audit")
+      (var words u64 0)
+      (var rows u64 0)
+      (var gap bool true)
+      (for i 0 (len data)
+        (body
+          (let c (at data i))
+          (when (== c 10) (body (set! rows (+ rows 1))))
+          (when (and gap (> c 32)) (body (set! words (+ words 1))))
+          (set! gap (<= c 32))
+          (when (and (== c 40) (starts (rest data i) "(tag "))
+            (body
+              (var tag Cursor (Cursor (rest data (+ i 5))))
+              (let name (next-item (ref tag)))
+              (let value (split (ref tag) 41))
+              (call need
+                (not (and (identifier name) (identifier value))) "unprojected tag")))))
+
+      (call metric "compact (lines words bytes): " rows)
+      (call metric " " words)
+      (call metric " " (len data))
+      (call write 1 "\n")
+      (return unit)))
+
+  (fn scan-projects (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 524288) (heap 4294967296) (steps 18446744073709551615))
+
+    (body
+      (call build-image s
+        "build/blade_rel --mode=release src/lex.blade src/parse.blade src/fmt.blade src/std/encoding/bytes.blade test/blade/support.blade test/blade/contract_source.blade test/blade/roundtrip.blade"
+        "@/compare")
+      (call write-file s "@/head" "module X\n")
+      (call write-file s "@/tail" "\ntrust X\n")
+      (call fail-quiet s t 1 "@/compare @/head @/tail @/head")
+      (call fail-quiet s t 2 "@/compare @/head @/head @/tail")
+      (call fail-quiet s t 3 "@/compare @/head @/head @/head @/head")
+      (call fail-quiet s t 3 "@/compare @/head @/head @/head @/tail")
+      (var sweep Sweep)
+      (let w (ref sweep))
+      (set! w.output (mmap 1048576))
+      (var groups (array File 5))
+      (var check-batch Group)
+      (var core-batch Group)
+      (var roots Cursor (Cursor "src bench/blade grammar/examples examples test"))
+      (while (> (len roots.data) 0)
+        (decreases (len roots.data))
+        (body
+          (var paths Cursor (Cursor (sorted (next-item (ref roots)))))
+          (while (> (len paths.data) 0)
+            (decreases (len paths.data))
+            (body
+              (let file (split (ref paths) 10))
+              (let arg (escaped-path file))
+              (let kind (category file))
+              (call round-trip s w file arg kind)
+              (when (< kind application)
+                (body
+                  (put groups kind (File (args (field (at groups kind) name) arg)))))
+              (when (not (full-only s t w file))
+                (body
+                  (call batch s (ref core-batch) "build/blade_rel core" arg)
+                  (when (!= kind standard)
+                    (body
+                      (var inputs (slice u8) (check-args file arg kind))
+                      (when (same file "test/mutation/wc_oracle.blade")
+                        (body
+                          (call write-file s "@/wc.blade"
+                            (replacement
+                              (load "examples/wc.blade") "(export app)"
+                              "(export app count-input)"))
+                          (set! inputs
+                            (args arg "@/wc.blade src/std/system/host.blade"))))
+                      (when (same file "test/property/wc.blade")
+                        (body
+                          (call write-file s "@/wc.blade"
+                            (replacement
+                              (load "examples/wc.blade") "(export app)"
+                              "(export Counts count app)"))
+                          (set! inputs (args (args "--std" arg) "@/wc.blade"))))
+                      (if (== (len inputs) 0)
+                        (body
+                          (call batch s (ref check-batch) "build/blade_rel check" arg))
+                        (body
+                          (call execute s
+                            (args "build/blade_rel check" inputs) 0)))))))))))
+
+      (call batch s (ref check-batch) "build/blade_rel check" "")
+      (call batch s (ref core-batch) "build/blade_rel core" "")
+      (call need
+        (and (>= w.files 58) (>= w.fixtures 39) (== w.vectors 5)) "source coverage")
+      (for i 0 (len groups)
+        (body
+          (let group (field (at groups i) name))
+          (when (== i standard)
+            (body
+              (call execute s (args "build/blade_rel check" group) 0)))
+          (call execute s (args "build/blade_rel audit" group) 0)
+          (let view (join s.output ""))
+          (call add-view w view)
+          (call execute s (args "build/blade1 audit" group) 0)
+          (call require s (same s.output view) "audit tiers differ")))
+
+      (let count (+ w.files w.fixtures))
+      (call add-checks t count)
+      (call metric "native_files=" count)
+      (call metric " core_files=" (- count (+ w.vectors w.manifests)))
+      (call metric " full_s1_only=" w.vectors)
+      (call metric " audit_files=" w.files)
+      (call write 1 "\n")
+      (return (compact (window w.output 0 w.used) w.files)))))

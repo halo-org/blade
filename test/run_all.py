@@ -19,7 +19,7 @@ def suites(bench):
     for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot', 'bootstrap'):
         extra = ['--bench'] if bench and stage in ('grammar', 'bootstrap') else []
         yield stage, [sys.executable, TEST / 'reference' / f'test_{stage}.py', *extra]
-    yield 'cli_native', [TEST / 'test_cli_native.sh']
+    yield 'cli_native', [ROOT / 'test.sh', '--cli']
     # Let make overlap independent compilations on a cold quick run.
     targets = ['check', 'bench'] if bench else ['-j4', '--output-sync=target', 'check']
     for stage in ('isa_x86_64', 'dst', 'proof_kernel'):
