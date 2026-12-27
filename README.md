@@ -1,9 +1,9 @@
 # Blade
 
 Blade is a statically typed systems Lisp for x86-64 Linux. Its compiler,
-written in Blade, aims to keep builds fast while checking contracts, resource
-limits and machine code. It produces standalone executables without a C
-toolchain, external linker or garbage collector.
+written in Blade, checks contracts, resource limits and machine code.
+It produces standalone executables without a C toolchain, external linker
+or garbage collector.
 
 ## Build a word counter
 
@@ -34,11 +34,10 @@ Here is how `count` detects the start of a word:
 (set! c.inside inside)
 ```
 
-Read the operator first. `(!= b 32)` asks whether byte `b` differs from a
-space. `let` names a value. `set!` updates a variable or field. `u64` converts
-true to one and false to zero, so `c.words` increases only on entering a word.
-Passing `c` by reference preserves `c.inside` across reads. A word spanning
-two buffers counts once.
+`(!= b 32)` asks whether byte `b` differs from a space. `let` names a value.
+`set!` updates a variable or field. `u64` converts true to one and false to
+zero, so `c.words` increases only on entering a word. Passing `c` by reference
+preserves `c.inside` across reads. A word spanning two buffers counts once.
 
 A function declares parameters and a result type. It can also declare effects
 (`uses`) and resource limits (`bounds`). Its last expression gives the result.
@@ -73,8 +72,8 @@ resource checks for the whole build. Explicit limits are ceilings. For
 example, `(bounds (stack 64) (steps 100))` allows no heap allocation.
 
 `cost` runs the same checks as `build --nonfunc` without writing an executable.
-Each row identifies a function and its machine-code frame. Follow `via` to
-find the largest contributing calls. `repeat` includes enclosing loops.
+Each S-expression identifies a function and its machine-code frame. Follow
+`via` to find the largest contributing calls. `repeat` includes enclosing loops.
 `charged` counts a callee's declared limits when present. `inferred` uses its
 body instead. The check uses `charged` to compute the remaining `spare`.
 
@@ -113,29 +112,36 @@ from 38 turns to 8 and replays it.
 
 ## Work with modules
 
-Run `build/blade_rel --help` for all commands. Put `--std` before source
-files to resolve standard library imports. From another working directory,
-use `--std-dir DIR` to read `DIR/catalog` and resolve imports relative to it.
-There is no fallback to the checkout.
+Run `build/blade_rel --help` for all commands. Use `fmt` to print canonical
+source. Never redirect it over the input. `check` checks syntax and purity.
+Pure code can update buffers but cannot perform external I/O. A native
+program must export one `main` taking no arguments and returning `u64`.
 
-- `fmt FILE` prints formatted source. Never redirect it over the input.
-- `inspect FILE...` shows declarations without proving them.
-- `check FILE...` checks syntax and purity. Pure code can update buffers
-  but cannot perform external I/O.
-- `build FILE... -o OUT` builds a native program. Export one `main` taking
-  no arguments and returning `u64`.
-
-To query a specific declaration, supply its module and all imports:
+`inspect` prints one S-expression per module without resolving imports or
+proving contracts. To query a declaration, name it as `Module.name` and
+supply its imports. Put `--std` before the files to resolve missing imports
+from the [catalog](src/std/catalog). `--std-dir DIR` uses `DIR/catalog`
+instead, with no fallback. Catalog paths are relative to that directory.
 
 ```sh
 build/blade_rel inspect --callers App.count --std examples/wc.blade
+build/blade_rel inspect --why-unproved App.app --std-dir src/std examples/wc.blade
 ```
 
-The result, `(callers App.count App.count-input)`, lists direct callers only.
-Use `--describe` for the signature and contract, or `--effects` for the
-function's declared uses and those of reachable functions. A caller can
-handle a reachable effect locally. `--why-unproved` lists audit gaps,
-distinguishing missing caller evidence from partial proofs.
+The first query prints `(callers App.count App.count-input)`. Only direct
+callers appear. The second reports `open-effect` because `Console` has no
+handler here. Use `--std=LinuxHost` to include the handler, as in the audit
+above. `--effects` shows declared and reachable uses.
+
+`--describe` shows the declaration, including a function's contract.
+Exporting a struct does not expose its fields or constructor. Put
+`(open-record)` after the struct name to allow direct access, as in
+[FramePlan](src/std/encoding/frames.blade).
+
+Diagnostics go to standard error. The [Diag](src/diag.blade) function
+`diag-sexp` writes a diagnostic as one S-expression. It encodes bytes outside
+printable ASCII, double quotes, backslashes and percent signs as `%hh`.
+This is a compiler API, not a command-line flag.
 
 ## Repository guide
 
@@ -160,20 +166,21 @@ Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,994 bytes.
 
 `check.sh` checks formatting, imports, seed sizes and agreement between
 Dev and Release audits. The full suite rebuilds from the seeds. It needs
-standard shell utilities, `/proc` and about 800 MB of memory. Expect
-diagnostics from deliberate failures and a final `PASS`.
+standard shell utilities and `/proc`. Expect diagnostics from deliberate
+failures and a final `PASS`.
 
 After bootstrap, compile the native runner to rerun a single
 [library](test/runner/library.cases), [cryptography](test/runner/crypto.cases),
 [system](test/runner/system.cases), [language](test/runner/language.cases)
 or [optimizer](test/runner/optimizer.cases) suite. Pass its name (the first
-column) and a new scratch directory. The
-[diagnostics](test/runner/diagnostics.cases) and [CLI exit checks](test/runner/cli.errors)
-use the same runner:
+column) and a new scratch directory. The [proof replay](test/proof/),
+[diagnostics](test/runner/diagnostics.cases) and
+[CLI exit checks](test/runner/cli.errors) use the same runner:
 
 ```sh
 build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade \
   src/std/system/fd_io.blade test/blade/support.blade test/runner/*.blade -o build/runner
+build/runner proof build/proof-run
 build/runner decisions build/decisions-run
 build/runner json build/json-run
 build/runner sha512 build/sha512-run
