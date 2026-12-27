@@ -52,9 +52,30 @@ printf '%s\n' '(module Lib (export) (import App) (type Item u32))' >"$d/lib"
 dd if=/dev/zero bs=1048576 count=4 >"$d/large" 2>/dev/null
 printf x >>"$d/large"
 
-# Start with usable outputs. A valid import cycle is allowed without the
-# cache, which needs a topological order for its dependency digests.
+cat >"$d/opaque" <<'BLADE'
+(module Contract (export main) (import)
+  (fn main (params) u64 (bounds (stack 128) (steps 64))
+    (spec (ensures (valid result))) (body (return 0))))
+BLADE
+
 for cc in blade1 blade_rel; do
+    # A missing proof changes the strict exit status, not the report or
+    # whether the executable passes machine verification.
+    "$bin/$cc" audit --status "$d/opaque" >"$d/status"
+    rc=0
+    "$bin/$cc" audit --strict "$d/opaque" >"$d/strict" || rc=$?
+    [ "$rc" -eq 6 ]
+    cmp "$d/status" "$d/strict"
+    grep -Fq 'ensures [unproved] (valid result)' "$d/status"
+    "$bin/$cc" build "$d/opaque" -o "$d/checked"
+    "$bin/$cc" verify "$d/checked"
+    [ ! -e "$d/opaque.biface" ]
+    [ ! -e "$d/opaque.bproof" ]
+
+    # Start with usable outputs. A valid import cycle is allowed without
+    # the cache, which needs a topological order for its dependency digests.
+    "$bin/$cc" fmt "$good" >"$d/fmt"
+    cmp "$d/fmt" "$good"
     "$bin/$cc" build "$good" -o "$d/$cc.elf"
     "$bin/$cc" verify "$d/$cc.elf"
     "$d/$cc.elf"
