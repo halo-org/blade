@@ -49,17 +49,29 @@ BLADE
 fresh_build "$work/digest" "$blade" --mode=release src/cache.blade src/lex.blade src/parse.blade src/check.blade \
     src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade \
     "$work/digest.blade"
-vector() {
-    printf '%s' "$1" >"$work/input"
+digest_is() {
     "$work/digest" <"$work/input" >"$work/actual"
     "$boot/hex0" >"$work/expected" <<END
-$2
+$1
 END
     same "$work/actual" "$work/expected"
+}
+vector() {
+    printf '%s' "$1" >"$work/input"
+    digest_is "$2"
 }
 vector '' e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 vector abc ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 vector abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
+
+# Four full blocks, with distinct bytes in both halves of every word pair.
+i=0
+while [ "$i" -lt 256 ]; do
+    printf '%02x' "$i"
+    i=$((i+1))
+done >"$work/hex"
+"$boot/hex0" <"$work/hex" >"$work/input"
+digest_is 40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880
 
 # Resolve in reverse topological order. Side is independent of Leaf -> Mid -> App.
 app=$work/app.blade
@@ -238,6 +250,40 @@ module "$leaf" Leaf number Missing 41
 reject 4
 grep -Fq "error[E004]: imported module 'Missing' was not provided" "$log"
 printf 'SHA-256 vectors, deterministic pairs, trust closure, replay and rejection passed\n'
+
+# Only the pure root contributes a source digest to the policy. Both
+# modules still bind their own proof to the exact original source bytes.
+mkdir "$work/inputs" "$work/objects"
+caller=$work/inputs/app.blade
+root=$work/inputs/leaf.blade
+module "$caller" App main Leaf '(number)'
+cat >"$root" <<'BLADE'
+(module Leaf (pure) (export number) (import)
+  (fn number (params) u64 (bounds (stack 64) (steps 64)) (body (return 42))))
+BLADE
+fresh_build "$work/plain" "$blade" build "$caller" "$root"
+for phase in cold warm caller-edit root-edit; do
+    case $phase in
+        caller-edit) printf '\n' >>"$caller" ;;
+        root-edit) printf '\n' >>"$root" ;;
+    esac
+    fresh_build "$out" "$blade" build --cache="$work/objects" "$caller" "$root" 2>"$log"
+    case $phase in
+        warm) counts 0 2 ;;
+        caller-edit) counts 1 1; grep -Fxq "cache hit: $root" "$log" ;;
+        *) counts 2 0 ;;
+    esac
+    same "$work/plain" "$out"
+    for name in App Leaf; do
+        input=$caller
+        if [ "$name" = Leaf ]; then input=$root; fi
+        no_output "$input.biface"
+        no_output "$input.bproof"
+        "$work/digest" <"$input" >"$work/hash"
+        part "$work/objects/$name.bproof" 8 32 >"$work/chunk"
+        same "$work/hash" "$work/chunk"
+    done
+done
 
 # Cached self-compilation must preserve both of the uncached fixed points.
 mkdir "$work/self"
