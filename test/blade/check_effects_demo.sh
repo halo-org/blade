@@ -29,24 +29,14 @@ check() {
 }
 reject() {
     rc=0 want=$1 diagnostic=$2; shift 2
-    rm -f "$d/rejected"
+    clear_output "$d/rejected"
     "$cc" "$@" >"$d/log" 2>&1 || rc=$?
-    if [ "$rc" != "$want" ] || [ -e "$d/rejected" ] || ! grep -Fq "$diagnostic" "$d/log"; then
+    if [ "$rc" != "$want" ] || ! no_output "$d/rejected" || ! grep -Fq "$diagnostic" "$d/log"; then
         cat "$d/log" >&2
         echo "expected exit $want ($diagnostic), got $rc: $*" >&2; exit 1
     fi
     controls=$((controls+1))
 }
-change() (
-    count=0
-    while IFS= read -r line; do
-        case $line in
-            *"$1"*) line=${line%%"$1"*}$2${line#*"$1"}; count=$((count+1)) ;;
-        esac
-        printf '%s\n' "$line"
-    done
-    [ "$count" = 1 ]
-)
 for target in linux arm64 wasm32; do
     "$base/target.sh" "$target" "$cc" >"$d/$target.blade"
 done

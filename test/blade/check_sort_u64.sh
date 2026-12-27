@@ -48,16 +48,7 @@ fresh_build "$d/property" "$cc" build --invariants --nonfunc "$lib" "$@"
 # absent key can now match a different value with the same low word.
 match='(== (at a lo) key)'
 narrow='(== (u32 (at a lo)) (u32 key))'
-changes=0
-while IFS= read -r line; do
-    case $line in
-        *"$match"*)
-            line="${line%%"$match"*}$narrow${line#*"$match"}"
-            changes=$((changes+1)) ;;
-    esac
-    printf '%s\n' "$line"
-done <"$lib" >"$d/narrow.blade"
-[ "$changes" = 1 ] || fail 'expected one equality in search'
+change "$match" "$narrow" <"$lib" >"$d/narrow.blade"
 fresh_build "$d/narrow" "$cc" build "$d/narrow.blade" "$@"
 expect 1 "$d/narrow" >"$d/witness"
 # The singleton 0xe000000000000000 must not match 0x100000000.

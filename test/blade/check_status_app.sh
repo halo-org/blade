@@ -212,16 +212,6 @@ for f in "$app"/*.blade; do
     done <"$f"
 done
 
-change() (
-    n=0
-    while IFS= read -r line; do
-        case $line in
-            *"$1"*) line=${line%%"$1"*}$2${line#*"$1"}; n=$((n+1)) ;;
-        esac
-        printf '%s\n' "$line"
-    done
-    [ "$n" = 1 ] || fail "expected one match for $1"
-)
 bad() {
     code=$1 control=$2
     change "$3" "$4" <"$app/status.blade" >"$d/changed.blade"
