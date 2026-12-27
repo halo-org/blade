@@ -1,4 +1,5 @@
 #include "manifest.h"
+#include "native.h"
 
 /* Freestanding Linux x86-64. Test builds use libc's memory primitives
    but exercise the same system calls, parser, proof and manifest code. */
@@ -141,6 +142,20 @@ static void report(Proof out, const char *trust) {
     }
 }
 
+static int native_report(void) {
+    Native out;
+    if (!audit_native(&image,&out)) {
+        decimal("offset=",out.pc); put(' ');
+        return reject("native-structure");
+    }
+    text("accepted native structural-only");
+    decimal(" frames=",out.frames); decimal(" instructions=",out.instructions);
+    decimal(" calls=",out.calls); decimal(" branches=",out.branches);
+    decimal(" compact=",out.compact); decimal(" stack_ceiling=",out.peak);
+    put(10);
+    return !flush();
+}
+
 int main(int argc, char **argv) {
     static const char *const errors[] = {"valid","elf","policy","unsupported","outside-text",
         "dynamic-stack","unbalanced","recursion","back-edge","unknown-target","store","limit","inexact"};
@@ -149,8 +164,11 @@ int main(int argc, char **argv) {
     Region regions[16];
     policy.regions = regions;
     const char *baseline = NULL, *emit = NULL;
-    if (argc < 2) return reject("usage: elf_audit file [--secrets=rdi,rsi] [--memory=address:size] [--emit=file|--manifest=file]");
-    for (int i = 2; i < argc; ++i) {
+    if (argc < 2) return reject("usage: elf_audit file --native | file [--secrets=rdi,rsi] "
+                                "[--memory=address:size] [--emit=file|--manifest=file]");
+    const char *mode = argc == 3 ? suffix(argv[2],"--native") : NULL;
+    int native = mode && !*mode;
+    for (int i = native ? argc : 2; i < argc; ++i) {
         const char *p;
         if ((p = suffix(argv[i],"--secrets="))) {
             if (!registers(p,&policy)) return reject("registers");
@@ -165,6 +183,7 @@ int main(int argc, char **argv) {
     }
     size_t n = read_file(argv[1],bytes,MAX_FILE);
     if (!n || !parse(&image,bytes,n)) return reject("elf");
+    if (native) return native_report();
     Proof out = verify(&image,&policy);
     if (!certified(out)) {
         decimal("pc=",out.leak ? out.leak_pc : out.error_pc); put(' ');

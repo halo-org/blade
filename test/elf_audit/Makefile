@@ -18,7 +18,8 @@ CASES := FRAME DEEP NESTED PATHS CLEAR PUBLIC_MEM PUBLIC_INDIRECT PUBLIC_DIV DAT
 FIXTURES := $(CASES:%=$(BUILD)/%.elf)
 CORE := image.c verify.c digest.c seed.c manifest.c
 HEADERS := verify.h decode.h digest.h manifest.h
-AUDIT := main.c $(CORE) $(HEADERS)
+CLI := main.c native.c $(CORE)
+AUDIT := $(CLI) native.h $(HEADERS)
 TUNED := tuned.c $(CORE)
 PROGRAMS := byte_scan simd_dot quicksort sha256
 IMAGES := $(PROGRAMS:%=$(BUILD)/tuned-%.elf)
@@ -33,7 +34,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/elf_audit: $(AUDIT) | $(BUILD)
-	$(CC) $(WARN) $(CFLAGS) $(FREE) $(LINK) main.c $(CORE) -o $@
+	$(CC) $(WARN) $(CFLAGS) $(FREE) $(LINK) $(CLI) -o $@
 
 # Identical C source, with and without GCC if-conversion.
 $(BUILD)/SELECT_SAFE.elf: fixture.S select.c | $(BUILD)
@@ -52,16 +53,70 @@ $(BUILD)/bench: bench.c $(CORE) $(HEADERS) | $(BUILD)
 	$(CC) $(WARN) $(CFLAGS) bench.c $(CORE) -o $@
 
 $(BUILD)/gcc $(BUILD)/clang: $(AUDIT) | $(BUILD)
-	$(@F) $(WARN) $(CFLAGS) $(FREE) $(LINK) main.c $(CORE) -o $@
+	$(@F) $(WARN) $(CFLAGS) $(FREE) $(LINK) $(CLI) -o $@
 
 $(BUILD)/san: $(AUDIT) | $(BUILD)
-	gcc $(WARN) $(SAN) main.c $(CORE) -o $@
+	gcc $(WARN) $(SAN) $(CLI) -o $@
 
 $(BUILD)/tuned-gcc $(BUILD)/tuned-clang: $(TUNED) $(HEADERS) | $(BUILD)
 	$(@F:tuned-%=%) $(WARN) $(CFLAGS) $(TUNED) -o $@
 
 $(BUILD)/tuned-san: $(TUNED) $(HEADERS) | $(BUILD)
 	gcc $(WARN) $(SAN) $(TUNED) -o $@
+
+# The proof-kernel gate supplies its own freshly bootstrapped compiler and
+# two query executables. Standalone native-check bootstraps independently.
+ifeq ($(origin COMPILER),undefined)
+COMPILER := $(BUILD)/compiler
+native-images: native-compiler
+endif
+NATIVE := native_test.c native.c image.c digest.c
+SAMPLES := specialize meter json status
+NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) $(QUERY_IMAGES)
+APP := ../../examples/status_app
+STD := --std --std-dir ../../src/std
+
+.PHONY: native-check native-images native-compiler
+native-compiler: | $(BUILD)
+	../../bootstrap.sh "$(abspath $(COMPILER))"
+
+native-images: | $(BUILD)
+	$(COMPILER)/blade_rel build --nonfunc ../runner/fixtures/specialize.blade -o $(BUILD)/specialize.elf
+	$(COMPILER)/blade_rel build --nonfunc ../../examples/meter/*.blade -o $(BUILD)/meter.elf
+	$(COMPILER)/blade_rel build --nonfunc $(STD) ../blade/stdlib/std_json.blade -o $(BUILD)/json.elf
+	$(COMPILER)/blade_rel build --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
+	    $(APP)/driver.blade $(APP)/replay.blade -o $(BUILD)/status.elf
+	@set -e; for image in $(NATIVE_IMAGES); do \
+	    $(COMPILER)/blade1 verify $$image; $(COMPILER)/blade_rel verify $$image; \
+	done
+
+$(BUILD)/native-gcc $(BUILD)/native-clang: $(NATIVE) native.h $(HEADERS) | $(BUILD)
+	$(@F:native-%=%) $(WARN) $(CFLAGS) $(NATIVE) -o $@
+
+$(BUILD)/native-san: $(NATIVE) native.h $(HEADERS) | $(BUILD)
+	gcc $(WARN) $(SAN) $(NATIVE) -o $@
+
+native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/native-clang $(BUILD)/native-san
+	@set -e; audit=$(BUILD)/elf_audit; image=$(COMPILER)/blade_rel; \
+	    dir=$$(mktemp -d $(BUILD)/negative.XXXXXX); trap 'rm -rf "$$dir"' EXIT; \
+	    reject() { reason=$$1; shift; rc=0; \
+	        report=$$($$audit "$$@") || rc=$$?; \
+	        test $$rc = 1 && echo "$$report" | grep -q "rejected $$reason$$" || \
+	            { echo "expected $$reason for $$*: $$rc $$report"; exit 1; }; }; \
+	    report=$$($$audit $$image --native); echo "$$report" | grep '^accepted native structural-only '; \
+	    reject back-edge $$image; \
+	    reject options $$image --native --secrets=rdi; \
+	    reject options $$image --native --emit=$$dir/manifest; \
+	    $(BUILD)/native-gcc $$dir $(NATIVE_IMAGES); \
+	    $(BUILD)/native-clang - $(NATIVE_IMAGES); \
+	    $(BUILD)/native-san - $(NATIVE_IMAGES); \
+	    for bad in $$dir/*; do \
+	        reject native-structure $$bad --native; \
+	        for c in blade1 blade_rel; do \
+	            rc=0; $(COMPILER)/$$c verify $$bad >/dev/null 2>&1 || rc=$$?; \
+	            test $$rc = 8 || { echo "unexpected $$c verify for $$bad: $$rc"; exit 1; }; \
+	        done; \
+	    done; echo native_replay=2
 
 # Compile fresh images, but never execute the optional ISA paths on the host.
 tuned-images: | $(BUILD)
@@ -77,6 +132,7 @@ sanitize: $(BUILD)/san $(FIXTURES) $(BUILD)/peak $(BUILD)/tuned-san tuned-images
 	python3 $(TEST) $(BUILD)/san $(BUILD)
 
 check: $(BUILD)/gcc $(BUILD)/clang $(BUILD)/tuned-gcc $(BUILD)/tuned-clang sanitize
+	$(MAKE) native-check COMPILER=$(BUILD)/compiler
 	$(BUILD)/tuned-gcc $(IMAGES) $(BUILD)/gcc.cases
 	$(BUILD)/tuned-clang $(IMAGES) $(BUILD)/clang.cases
 	cmp $(BUILD)/gcc.cases $(BUILD)/clang.cases

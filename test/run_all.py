@@ -65,6 +65,13 @@ def report(name, text):
                 raise ValueError(f'inconsistent projection counts: {key}={counts}')
         if [v for k, v in pairs if k == 'projection_replay'] != ['2']:
             raise ValueError('missing Dev or Release projection replay')
+        for key, floor in [('native_images', 8), ('native_frames', 2000), ('native_ops', 200000),
+                           ('native_compact', 1000), ('native_rejected', 32)]:
+            counts = [int(v) for k, v in pairs if k == key]
+            if len(counts) != 3 or len(set(counts)) != 1 or counts[0] < floor:
+                raise ValueError(f'incomplete GCC/Clang/sanitized ELF audits: {key}={counts}')
+        if [v for k, v in pairs if k == 'native_replay'] != ['2']:
+            raise ValueError('missing native controls replay')
     if name == 'isa_x86_64':
         for key, expected in [('diff_sequences', '262144'), ('diff_mismatches', '0')]:
             if [v for k, v in pairs if k == key] != [expected] * 3:

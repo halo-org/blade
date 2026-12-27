@@ -37,7 +37,9 @@ check:
 	$(MAKE) sanitize
 	../../bootstrap.sh "$(abspath $(BUILD))/compiler"
 	$(BUILD)/compiler/blade1 --internal-dev $(MODULES) query.blade -o $(BUILD)/query-dev
-	$(BUILD)/compiler/blade_rel --internal-release $(MODULES) query.blade -o $(BUILD)/query-release
+	$(BUILD)/compiler/blade_rel build $(MODULES) query.blade -o $(BUILD)/query-release
+	$(MAKE) -C ../elf_audit native-check BUILD=$(BUILD)/native COMPILER=$(BUILD)/compiler \
+	    QUERY_IMAGES="$(BUILD)/query-dev $(BUILD)/query-release"
 	$(BUILD)/query-dev <$(BUILD)/gcc/queries >$(BUILD)/dev.answers
 	$(BUILD)/query-release <$(BUILD)/clang/queries >$(BUILD)/release.answers
 	cmp $(BUILD)/gcc/queries $(BUILD)/clang/queries
