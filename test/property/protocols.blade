@@ -1,0 +1,350 @@
+(module ProtocolProperty
+  (export main)
+  (import Status Cbor Json Generators PropertyCli Io)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (struct Text
+    (data (mut-slice u8))
+    (used u64))
+
+  (fn append (params (dst (ref Text)) (text (slice u8))) unit
+    (uses (write dst) (read text))
+
+    (body
+      (let n (len text))
+      (assert (<= n 128))
+      (for i 0 n
+        (body
+          (let b (at text i))
+          (set! (at dst.data (+ dst.used i)) (select (== b 94) (u8 13) b))))
+
+      (set! dst.used (+ dst.used n))
+      unit))
+
+  (fn bytes (params (expected (slice u8)) (out (slice u8)) (n u64)) Comparison
+    (uses (read expected out))
+
+    (body
+      (when (!= n (len expected)) (body (return (Comparison (len expected) n))))
+      (assert (<= n 1024))
+      (for i 0 n
+        (body
+          (when (!= (at expected i) (at out i))
+            (body
+              (return (Comparison (at expected i) (at out i)))))))
+
+      (Comparison n n)))
+
+  (fn response
+    (params (w (ref Text)) (card (slice u8)) (page bool) (stale bool) (last bool)) unit
+    (uses (write w) (read card))
+
+    (body
+      (let missing (== (len card) 0))
+      (append w
+        (cond
+          (on missing
+            "HTTP/1.1 404 Not Found^\nContent-Type: text/plain; charset=utf-8^\n")
+          (on page "HTTP/1.1 200 OK^\nContent-Type: text/html; charset=utf-8^\n")
+          "HTTP/1.1 200 OK^\nContent-Type: application/json^\n"))
+      (append w
+        "X-Content-Type-Options: nosniff^\nContent-Security-Policy: default-src 'none'^\n")
+      (when last (body (append w "Connection: close^\n")))
+      (append w "Content-Length: ")
+      (when missing (body (return (append w "9^\n^\nNot Found"))))
+      (when page
+        (body
+          (append w "62^\n^\n<div><h1>Status</h1><p title=\"")
+          (append w card)
+          (append w "\">")
+          (append w card)
+          (append w "</p><span>")
+          (append w (select stale "stale" "fresh"))
+          (return (append w "</span></div>"))))
+      (append w (select stale "28" "29"))
+      (append w "^\n^\n{\"message\":\"")
+      (append w card)
+      (append w "\",\"stale\":")
+      (append w (select stale "true}" "false}"))))
+
+  (fn board (params (trace (slice u8))) Comparison
+    (uses (read trace))
+
+    (body
+      (let (mut input) (type (array u8 512)))
+      (let (mut want) (type (array u8 1024)))
+      (let (mut out) (type (array u8 2304)))
+      (let (mut requests) (type Text (Text input 0)))
+      (let (mut replies) (type Text (Text want 0)))
+      (let (mut card) (type (slice u8) ""))
+      (let (mut saved) (type u64 0))
+      (let n (u64 (select (> (len trace) 3) (u64 3) (len trace))))
+      (assert (<= n 3))
+      (for i 0 n
+        (body
+          (let b (at trace i))
+          (let op (& b 3))
+          (let now (<< (u64 1) i))
+          (if (== op 0)
+            (body
+              (set! saved now)
+              (set! card (select (== (& b 4) 0) "A" "B"))
+              (append
+                (ref requests)
+                "POST /status HTTP/1.1^\nHost: a^\nContent-Type: application/json^\nContent-Length: 15^\n^\n{\"message\":\"")
+              (append (ref requests) card)
+              (append (ref requests) "\"}"))
+            (body
+              (append (ref requests) "GET ")
+              (append
+                (ref requests)
+                (select (== op 1) "/status" (select (== op 2) "/" "/unknown")))
+              (append (ref requests) " HTTP/1.1^\nhOsT: a^\n^\n")))
+          (response
+            (ref replies)
+            (select (== op 3) "" card)
+            (== op 2)
+            (>= now (+ saved 2))
+            (== (+ i 1) n))))
+
+      (let used (session (window input 0 requests.used) out 1 2 4))
+      (bytes (window want 0 replies.used) out used)))
+
+  (fn quoted (params (trace (slice u8))) Comparison
+    (uses (read trace))
+
+    (body
+      (let (mut raw) (type (array u8 8)))
+      (let (mut want) (type (array u8 50)))
+      (let (mut out) (type (array u8 51)))
+      (let (mut pos) (type u64 1))
+      (let hex "0123456789abcdef")
+      (let n (len trace))
+      (assert (<= n 8))
+      (set! (at want 0) 34)
+      (for i 0 n
+        (body
+          (let b (& (at trace i) 127))
+          (set! (at raw i) b)
+          (when (or (< b 32) (== b 34) (== b 92))
+            (body
+              (set! (at want pos) 92)
+              (set! pos (+ pos 1))))
+          (if (< b 32)
+            (body
+              (set! (at want pos) 117)
+              (for j 0 4
+                (body
+                  (let shift (* 4 (- 3 j)))
+                  (set! (at want (+ pos 1 j)) (at hex (& (>> (u64 b) shift) 15)))))
+
+              (set! pos (+ pos 5)))
+            (body
+              (set! (at want pos) b)
+              (set! pos (+ pos 1))))))
+
+      (set! (at want pos) 34)
+      (let (mut writer) (type JsonWriter (json-writer)))
+      (let data (window raw 0 n))
+      (for i 0 51
+        (body
+          (set! (at out i) 165)))
+
+      (let short (json-write (ref writer) (window out 0 pos) JsonKind.String data))
+      (when (!= short 0) (body (return (Comparison 0 short))))
+      (for i 0 51
+        (body
+          (when (!= (at out i) 165) (body (return (Comparison 165 (at out i)))))))
+
+      (let size (json-write (ref writer) out JsonKind.String data))
+      (when (not (json-complete (ref writer))) (body (return (Comparison 1 0))))
+      (when (!= (at out (+ pos 1)) 165)
+        (body
+          (return (Comparison 165 (at out (+ pos 1))))))
+      (bytes (window want 0 (+ pos 1)) out size)))
+
+  (fn integer-wire (params (arg u64) (major u64)) Comparison
+
+    (body
+      (let (mut want) (type (array u8 9)))
+      (let (mut out) (type (array u8 10)))
+      (let (mut width) (type u64 0))
+      (let (mut tag) (type u64 arg))
+      (for i 0 4
+        (body
+          (let threshold (select (== i 0) (u64 24) (<< (u64 1) (<< (u64 4) i))))
+          (when (>= arg threshold)
+            (body
+              (set! tag (+ i 24))
+              (set! width (<< (u64 1) i))))))
+
+      (set! (at want 0) (u8 (+ (* major 32) tag)))
+      (let count (u64 width))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (set! (at want (+ i 1)) (u8 (>> arg (* 8 (- width (+ i 1))))))))
+
+      (let wire (window want 0 (+ width 1)))
+      (let (mut writer) (type CborState (cbor-init)))
+      (for i 0 10
+        (body
+          (set! (at out i) 165)))
+
+      (let short (cbor-write (ref writer) (window out 0 width) major arg ""))
+      (when (!= short CborStatus.Space)
+        (body
+          (return (Comparison (u64 CborStatus.Space) (u64 short)))))
+      (for i 0 10
+        (body
+          (when (!= (at out i) 165) (body (return (Comparison 165 (at out i)))))))
+
+      (let result (cbor-write (ref writer) out major arg ""))
+      (when (!= result CborStatus.Item)
+        (body
+          (return (Comparison (u64 CborStatus.Item) (u64 result)))))
+      (let position (cbor-position (ref writer)))
+      (let check (bytes wire out position.pos))
+      (when (!= check.actual check.expected) (body (return check)))
+      (when (!= (at out (len wire)) 165)
+        (body
+          (return (Comparison 165 (at out (len wire))))))
+      (let (mut reader) (type CborState (cbor-init)))
+      (let decoded (cbor-next (ref reader) wire true))
+      (when (!= decoded.status CborStatus.Item)
+        (body
+          (return (Comparison (u64 CborStatus.Item) (u64 decoded.status)))))
+      (when (!= decoded.major major) (body (return (Comparison major decoded.major))))
+      (when (not (cbor-complete (ref reader))) (body (return (Comparison 1 0))))
+      (Comparison arg decoded.arg)))
+
+  (fn compare (params (trace (slice u8))) Comparison
+    (uses (read trace))
+
+    (body
+      (let n (len trace))
+      (assert (<= n 8))
+      (let (mut value) (type u64 0))
+      (for i 0 n
+        (body
+          (let b (at trace i))
+          (set! value (+ (* value 256) b))
+          (let result (integer-wire value (& b 1)))
+          (when (!= result.expected result.actual) (body (return result)))))
+
+      (let text (quoted trace))
+      (when (!= text.expected text.actual) (body (return text)))
+      (board trace)))
+
+  (fn report (params (trace (slice u8)) (failure Comparison)) u64
+    (uses linux (read trace failure))
+
+    (body
+      (let hex "0123456789abcdef")
+      (let (mut text) (type (array u8 16)))
+      (let n (len trace))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (let b (at trace i))
+          (set! (at text (* i 2)) (at hex (>> b 4)))
+          (set! (at text (+ (* i 2) 1)) (at hex (& b 15)))))
+
+      (report-text "error[E-PROPERTY]: protocols --hex ")
+      (report-text (window text 0 (* n 2)))
+      (report-number " expected=" failure.expected)
+      (report-number " actual=" failure.actual)
+      (report-text "\n")
+      1))
+
+  (fn shrink (params (trace (mut-slice u8))) u64
+    (uses (write trace))
+
+    (body
+      (let (mut candidate) (type (array u8 8)))
+      (let (mut n) (type u64 (len trace)))
+      (assert (<= n 8))
+      (let (mut skip) (type u64 0))
+      (for attempt 0 36
+        (body
+          (when (== skip n) (body (return n)))
+          (let size (u64 (- n 1)))
+          (assert (<= size 7))
+          (for j 0 size
+            (body
+              (set! (at candidate j) (at trace (select (< j skip) j (+ j 1))))))
+
+          (let check (compare (window candidate 0 size)))
+          (if (== check.expected check.actual)
+            (body
+              (set! skip (+ skip 1)))
+            (body
+              (for j 0 size
+                (body
+                  (set! (at trace j) (at candidate j))))
+
+              (set! n size)
+              (set! skip 0)))))
+
+      (assert (== skip n))
+      n))
+
+  (fn replay (params (text (slice u8))) u64
+    (uses linux (read text))
+
+    (body
+      (let empty (and (== (len text) 1) (== (at text 0) 45)))
+      (let n (u64 (>> (len text) 1)))
+      (when (and (not empty) (or (== n 0) (!= (* n 2) (len text)))) (body (return 2)))
+      (when (> n 8) (body (return 2)))
+      (assert (<= n 8))
+      (let (mut raw) (type (array u8 8)))
+      (for i 0 n
+        (body
+          (let byte (parse-u64-hex (window text (* i 2) 2)))
+          (when (not byte.ok) (body (return 2)))
+          (set! (at raw i) (u8 byte.value))))
+
+      (let input (window raw 0 n))
+      (let check (compare input))
+      (when (== check.expected check.actual) (body (return 0)))
+      (report input check)))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (when (== (argc) 3)
+        (body
+          (let flag (argv 1))
+          (when (!= (len flag) 5) (body (return 2)))
+          (for i 0 5
+            (body
+              (when (!= (at flag i) (at "--hex" i)) (body (return 2)))))
+
+          (return (replay (argv 2)))))
+      (when (!= (argc) 1) (body (return 2)))
+      (let (mut g) (type Generator (Generator 123)))
+      (let (mut trace) (type (array u8 8)))
+      (for i 0 256
+        (body
+          (gen-bytes (ref g) trace)
+          (when (or (== i 1) (== i 255))
+            (body
+              (for j 1 8
+                (body
+                  (set! (at trace j) (select (== i 1) (u8 0) (u8 255)))))))
+          (set! (at trace 0) (u8 i))
+          (let check (compare trace))
+          (when (!= check.expected check.actual)
+            (body
+              (let n (shrink trace))
+              (let witness (window trace 0 n))
+              (return (report witness (compare witness)))))))
+
+      0)))

@@ -1286,12 +1286,14 @@
 
       (return unit)))
 
-  (fn verify-witness (params (s (ref Launch)) (expected (slice u8))) u64
-    (uses linux (write s) (read expected))
+  (fn verify-witness (params (s (ref Launch)) (suite (slice u8)) (expected (slice u8)))
+    u64
+    (uses linux (write s) (read suite expected))
     (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
 
     (body
-      (let failure (join "error[E-PROPERTY]: ordered --hex " (join expected "\n")))
+      (let failure
+        (join (args "error[E-PROPERTY]:" (args suite "--hex ")) (join expected "\n")))
       (let hex (window expected 0 (find expected " ")))
       (let width (len hex))
       (need (and (> width 0) (< width 128) (== (% width 2) 0)) expected)
@@ -1323,17 +1325,27 @@
       (build-image s (args compiler (args lib model)) image)
       (verify-both s image 0)))
 
-  (fn ordered-swap
-    (params (s (ref Launch)) (module-name (slice u8)) (bodies (ref Cursor)) (parts u64))
-    u64
-    (uses linux (write s bodies) (read module-name))
+  (struct SwapPlan
+    (suite (slice u8))
+    (name (slice u8))
+    (file (slice u8))
+    (audit (slice u8))
+    (stress (slice u8))
+    (extra (slice u8))
+    (model (slice u8))
+    (parts u64)
+    (controls u64))
+
+  (fn exercise-swap (params (s (ref Launch)) (plan SwapPlan) (bodies (ref Cursor))) u64
+    (uses linux (write s bodies) (read plan))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
     (body
-      (let file (filename (join "collections/" module-name)))
+      (let file plan.file)
+      (let cases (join "test/runner/fixtures/" (join plan.suite ".cases")))
       (let provider (path s "@/provider.blade"))
       (save provider (load file))
-      (for i 0 parts
+      (for i 0 plan.parts
         (body
           (let name (split bodies 10))
           (let replacement (split bodies 64))
@@ -1342,15 +1354,11 @@
               (source provider) name
               (window replacement 0 (- (len replacement) 1))))))
 
-      (let surface (audit-pair s (args "audit" file)))
-      (require s (same surface (audit-pair s "audit @/provider.blade")) file)
+      (let surface (audit-pair s (args plan.audit file)))
+      (require s
+        (same surface (audit-pair s (args plan.audit "@/provider.blade"))) file)
       (let changed (source provider))
-      (let model "test/property/ordered.blade")
-      (let stress
-        (select
-          (== parts 1) "test/blade/stdlib/std_sort_u64.blade"
-          "test/blade/stdlib/std_btree.blade"))
-      (let original (join "test/property/" (join module-name ".blade")))
+      (let model plan.model)
       (let (mut controls) (type u64 0))
       (let (mut deletions) (type u64 0))
       (for mode 0 2
@@ -1362,22 +1370,25 @@
               (let lib (select (== choice 0) file "@/provider.blade"))
               (for suite 0 3
                 (body
-                  (checked-provider s compiler lib
-                    (select (== suite 0) stress (select (== suite 1) original model))
-                    "@/clean")
-                  (execute s "@/clean" 0)
-                  (require s (== (len s.output) 0) file)))))
+                  (let files
+                    (select
+                      (== suite 0) plan.stress
+                      (select (== suite 1) plan.extra model)))
+                  (when (!= (len files) 0)
+                    (body
+                      (checked-provider s compiler lib files "@/clean")
+                      (execute s "@/clean" 0)
+                      (require s (== (len s.output) 0) file)))))))
 
           (execute s "@/clean --hex -" 0)
           (execute s "@/clean --hex f" 2)
           (execute s "@/clean --hex zz" 2)
-          (let (mut edits)
-            (type Cursor (Cursor (load "test/runner/fixtures/ordered.cases"))))
+          (let (mut edits) (type Cursor (Cursor (load cases))))
           (while (> (len edits.data) 0)
             (decreases (len edits.data))
             (body
               (let (mut row) (type Cursor (Cursor (split (ref edits) 10))))
-              (when (same module-name (split (ref row) 124))
+              (when (same plan.name (split (ref row) 124))
                 (body
                   (let name (split (ref row) 124))
                   (let old (split (ref row) 124))
@@ -1385,14 +1396,66 @@
                   (save
                     (path s "@/bad.blade")
                     (edit-source changed name old replacement))
-                  (require s (same surface (audit-pair s "audit @/bad.blade")) name)
+                  (require s
+                    (same surface (audit-pair s (args plan.audit "@/bad.blade"))) name)
                   (checked-provider s compiler "@/bad.blade" model "@/mutant")
-                  (let probes (verify-witness s row.data))
+                  (let probes (verify-witness s plan.suite row.data))
                   (set! deletions (+ deletions probes))
                   (set! controls (+ controls 1))))))))
 
-      (need (== controls (select (== parts 1) (u64 20) (u64 28))) module-name)
+      (need (== controls (* 2 plan.controls)) plan.name)
       (+ controls deletions)))
+
+  (fn ordered-swap
+    (params (s (ref Launch)) (name (slice u8)) (bodies (ref Cursor)) (parts u64)) u64
+    (uses linux (write s bodies) (read name))
+    (bounds (stack 327680) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let file (filename (join "collections/" name)))
+      (let stress
+        (select
+          (== parts 1) "test/blade/stdlib/std_sort_u64.blade"
+          "test/blade/stdlib/std_btree.blade"))
+      (let original (join "test/property/" (join name ".blade")))
+      (let controls (select (== parts 1) (u64 10) (u64 14)))
+      (exercise-swap s
+        (SwapPlan "ordered" name file "audit" stress original
+          "test/property/ordered.blade" parts controls) bodies)))
+
+  (fn protocol-swaps (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let (mut bodies)
+        (type Cursor (Cursor (load "test/runner/fixtures/protocols.bodies"))))
+      (need (== (len (split (ref bodies) 64)) 0) "expected @function")
+      (let page "examples/status_app/page.blade")
+      (let app "examples/status_app/status.blade")
+      (let replay
+        (args page "examples/status_app/driver.blade examples/status_app/replay.blade"))
+      (let client (args page "test/property/protocols.blade"))
+      (let model (args app client))
+      (let status
+        (exercise-swap s
+          (SwapPlan "protocols" "status" app
+            (args "audit --std" page) replay "" client 3 9)
+          (ref bodies)))
+      (let json
+        (exercise-swap s
+          (SwapPlan "protocols" "json"
+            (filename "encoding/json") "audit --std" "test/blade/stdlib/std_json.blade"
+            (args app replay) model 1 7)
+          (ref bodies)))
+      (let cbor
+        (exercise-swap s
+          (SwapPlan "protocols" "cbor"
+            (filename "encoding/cbor") "audit --std" "test/blade/stdlib/std_cbor.blade"
+            "" model 2 7)
+          (ref bodies)))
+      (need (== (len bodies.data) 0) "unused protocol replacement bodies")
+      (+ status json cbor)))
 
   (fn proving (params (s (ref Launch))) unit
     (uses linux (write s))
@@ -1419,7 +1482,8 @@
       (let sort (ordered-swap s "sort" (ref bodies) 1))
       (let tree (ordered-swap s "btree" (ref bodies) 2))
       (need (== (len bodies.data) 0) "unused replacement bodies")
-      (metric " swaps=" (+ count 2))
-      (metric " witness_checks=" (+ sort tree))
+      (let protocols (protocol-swaps s))
+      (metric " swaps=" (+ count 5))
+      (metric " witness_checks=" (+ sort tree protocols))
       (call write 1 "\n")
       (return unit))))
