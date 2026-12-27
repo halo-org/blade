@@ -14,6 +14,7 @@
     (modes (slice u8))
     (tiers (slice u8))
     (functions (slice u8))
+    (peaks (slice u8))
     (runs u64)
     (audits u64)
     (step-cuts u64)
@@ -295,6 +296,15 @@
     (bounds (stack 8192) (heap 4194304) (steps 72057594037927936))
 
     (body
+      (return (edit-budget session src id cost 0))))
+
+  (fn edit-budget
+    (params (session (ref Launch)) (src Source) (id u64) (cost (slice u8)) (target u64))
+    unit
+    (uses linux (read session src cost))
+    (bounds (stack 8192) (heap 4194304) (steps 72057594037927936))
+
+    (body
       (var decl u64 id)
       (var data (slice u8) src.data)
       (when (== (field (at src.nodes id) kind) Tok.Instance)
@@ -345,13 +355,46 @@
       (call need (> n 0) cost)
       (let node (at src.nodes index))
       (var digits (array u8 20))
-      (let reduced (select tiny (u64 8) (select halve (/ n 2) (- n 1))))
+      (var reduced u64 (select tiny (u64 8) (select halve (/ n 2) (- n 1))))
+      (when (!= target 0) (body (set! reduced target)))
       (call need (< reduced n) cost)
       (let value (window digits 0 (u64-to-dec digits reduced)))
       (return
         (save
           (path session "@/short.blade")
           (replace-bytes data node.start node.size value)))))
+
+  (fn compact-cut
+    (params
+      (session (ref Launch))
+      (rows (slice u8))
+      (src Source)
+      (id u64)
+      (command (slice u8))) unit
+    (uses linux (write session) (read rows src command))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let name (join (spelling src 1) (join "." (spelling src (+ id 1)))))
+      (let offset (find rows (args "(cost" (args name "(frame"))))
+      (call need (< offset (len rows)) name)
+      (var row Cursor (Cursor (rest rows offset)))
+      (let line (split (ref row) 10))
+      (let start (find line "(stack (bound "))
+      (call need (< start (len line)) name)
+      (var stack Cursor (Cursor (rest line (+ start 14))))
+      (let declared (decimal (split (ref stack) 41)))
+      (call need (== (find stack.data " (peak ") 0) name)
+      (set! stack.data (rest stack.data 7))
+      (let peak (decimal (split (ref stack) 41)))
+      (call need (and (> peak 1) (<= peak declared)) name)
+      (when (< peak declared)
+        (body
+          (call edit-budget session src id "stack" peak)
+          (call build-image session command "@/at-peak")
+          (call verify-both session "@/at-peak" 0)
+          (call edit-budget session src id "stack" (- peak 1))))
+      (return unit)))
 
   (fn check-budget
     (params
@@ -402,6 +445,9 @@
           (let command (args (args (compile-mode tier) flags) files))
           (if (same tier "build")
             (body
+              (when (!= (len plan.peaks) 0)
+                (body
+                  (call compact-cut session plan.peaks src id command)))
               (call reject session command 8 "CFG peak requires")
               (set! plan.stacks (+ plan.stacks 1)))
             (body
@@ -979,7 +1025,13 @@
               (set! plan.name (select ct "ct-ceilings" "ceilings"))
               (set! plan.modes (select ct "dev release build" plan.tiers))
               (set! plan.lib file)
-              (call run-images session plan (args plan.deps (args file plan.driver)))
+              (let files (args plan.deps (args file plan.driver)))
+              (call run-images session plan files)
+              (set! plan.peaks "")
+              (when (not ct)
+                (body
+                  (call execute session (args "build/blade_rel cost" files) 0)
+                  (set! plan.peaks (join session.output ""))))
               (call budgets session plan src false)
               (when (> (len row.data) 0)
                 (body

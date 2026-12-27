@@ -115,22 +115,74 @@ mutate 248 '\101\133' # no spill to pop
 mutate 250 '\061\300' # outstanding word at the return or back edge
 mutate 250 '\101\134' # a spill cannot restore R12
 
-# Check whole images containing volatile spills, including R11, and
-# immediate stores. Neither verifier gets to substitute a checked build.
-for name in mini_compile sexpr_parse; do
-    compile "$tmp/good" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
-        bench/blade/lib/*.blade
-    audit_pair 0 "$tmp/good"
-done
+# The compact frame needs 96 bytes. At 80 only the wide ABI fits, and
+# at 79 neither candidate may replace the last verified executable.
+change '(stack 96)' '(stack 80)' <"$tmp/input" >"$tmp/tight"
+compile "$tmp/raw" --mode=release "$tmp/tight"
+audit_pair 8 "$tmp/raw"
+compile "$tmp/good" build "$tmp/tight"
+bytes_at 197 3 '\303\125\110'
+audit_pair 0 "$tmp/good"
+expect 37 "$tmp/good"
+compile "$tmp/wide" build --cache "$tmp/tight" 2>"$tmp/log"
+cmp "$tmp/good" "$tmp/wide"
+change '(stack 96)' '(stack 79)' <"$tmp/input" >"$tmp/tight"
+expect 8 "$compiler" build --cache "$tmp/tight" -o "$tmp/wide" 2>"$tmp/log"
+grep -Fq 'native CFG peak requires 80 bytes' "$tmp/log"
+cmp "$tmp/good" "$tmp/wide"
 
-# Check each tuned compact image itself, not the checked scalar fallback.
-# Pin the bytes of each edited instruction or trailer field first.
+# Cached proofs of an unchanged module are independent of whether the
+# other module forces a second emission. Check transitions in both directions.
+cat >"$tmp/side" <<'BLADE'
+(module Side (export f) (import)
+  (fn f (params) u64 (bounds (stack 16) (steps 128)) (body (return 1))))
+BLADE
+change '(stack 96)' '(stack 80)' <"$tmp/input" >"$tmp/tight"
+compile "$tmp/wide" build --cache "$tmp/tight" "$tmp/side" 2>"$tmp/log"
+compile "$tmp/good" build --cache "$tmp/input" "$tmp/side" 2>"$tmp/log"
+grep -Fxq "cache hit: $tmp/side" "$tmp/log"
+audit_pair 0 "$tmp/good"
+expect 37 "$tmp/good"
+compile "$tmp/good" build --cache "$tmp/tight" "$tmp/side" 2>"$tmp/log"
+grep -Fxq "cache hit: $tmp/side" "$tmp/log"
+cmp "$tmp/good" "$tmp/wide"
+audit_pair 0 "$tmp/good"
+expect 37 "$tmp/good"
+
+# A stateless handler without an escape lowers to ordinary direct calls.
+cat >"$tmp/input" <<'BLADE'
+(module Counter (export main) (import)
+  (effect Step (op advance (params (x u64)) u64))
+  (fn run (params) u64 (uses Step) (bounds (stack 128) (steps 1024))
+    (body (var n u64 5)
+      (for i 0 3 (body (set! n (Step.advance n))))
+      (return n)))
+  (fn main (params) u64 (bounds (stack 256) (steps 2048))
+    (body (return (handle (run) (with Step
+      (op advance (params (x u64)) u64 (body (return (+ x 2))))))))))
+BLADE
+compile "$tmp/raw" --mode=release "$tmp/input"
+compile "$tmp/good" build --nonfunc "$tmp/input"
+cmp "$tmp/raw" "$tmp/good"
+bytes_at 166 3 '\127\303\125'
+audit_pair 0 "$tmp/good"
+expect 11 "$tmp/good"
+
+# Every benchmark must select compact code, not a wide fallback. Verify
+# both published images and pin the end of the short guard before edits.
 tuned() {
-    compile "$tmp/good" --mode=release "bench/blade/$1.blade" "bench/blade/native/$1.blade" \
-        bench/blade/lib/*.blade
+    set -- "bench/blade/$1.blade" "bench/blade/native/$1.blade" bench/blade/lib/*.blade
+    compile "$tmp/raw" --mode=release "$@"
+    compile "$tmp/good" build "$@"
+    cmp "$tmp/raw" "$tmp/good"
+    bytes_at 166 3 '\127\303\125'
+    audit_pair 0 "$tmp/raw"
     audit_pair 0 "$tmp/good"
     size=$(wc -c <"$tmp/good")
 }
+tuned mini_compile
+tuned sexpr_parse
+tuned sha256
 short_stack() {
     bytes_at "$((size - $1))" 2 "$2"
     mutate "$((size - $1))" "$3" 2>"$tmp/log"
@@ -513,7 +565,7 @@ mutate 218 '\014'
 mutate 219 '\120'
 
 # Exercise unmodified callers, including syscall4 and syscall6 in Linux
-# and the full HMAC vectors. Raw tuned Release has a different ABI.
+# and the full HMAC vectors. Exercise Dev and the checked Release ABI.
 for tier in --mode=dev build; do
     compile "$tmp/async" "$tier" --nonfunc test/blade/nonfunc_syscalls.blade
     audit_pair 0 "$tmp/async"
@@ -526,7 +578,7 @@ for tier in --mode=dev build; do
     expect 0 "$tmp/hmac"
 done
 
-# The checked SHA-256 path uses scalar builtins even when the benchmark
+# The checked SHA-256 fallback uses scalar builtins even when the benchmark
 # helpers are linked. Importing any one shadows a builtin with a non-CT call.
 set -- bench/blade/native/sha256.blade bench/blade/lib/*.blade
 compile "$tmp/sha" build bench/blade/sha256.blade "$@"

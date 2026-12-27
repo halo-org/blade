@@ -172,8 +172,18 @@ cp bench/blade/checksums.txt "$fixture/"
     bench/blade/lib/*.blade -o "$d/scan"
 verify_both 0 "$d/scan"
 for name in byte_scan mini_compile; do
-    case $name in byte_scan) fn=classify ;; mini_compile) fn=register_id ;; esac
+    case $name in
+        byte_scan) fn=classify; wide=80; compact=56 ;;
+        mini_compile) fn=register_id; wide=40; compact=32 ;;
+    esac
     lower_bound "$fn" stack <"bench/blade/$name.blade" >"$fixture/$name.blade"
+    "$cc" --mode=dev "$fixture/$name.blade" "$fixture/native/$name.blade" "$fixture"/lib/*.blade -o "$d/short-$name"
+    verify_both 8 "$d/short-$name" 2>"$d/log"
+    grep -Fq "native CFG peak requires $wide bytes" "$d/log"
+    change "(stack $wide)" "(stack $compact)" <"bench/blade/$name.blade" >"$d/exact"
+    "$cc" build "$d/exact" "$fixture/native/$name.blade" "$fixture"/lib/*.blade -o "$d/exact-$name"
+    verify_both 0 "$d/exact-$name"
+    lower_bound "$fn" stack <"$d/exact" >"$fixture/$name.blade"
     native "$name" --checked --compare-c 2>"$d/log"
     grep -Fq 'native CFG peak requires' "$d/log"
     grep -Exq "$name +refused +- +- +- +-" "$d/output"
