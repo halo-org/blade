@@ -1,6 +1,6 @@
 /* Test the structural auditor on fresh images, never executing edited bytes.
-   Keep the same parsed RX segment: all edits are in its content after the
-   program header. The CLI separately reparses each control from scratch. */
+   Edits preserve the parsed RX segment except for explicit length tests,
+   which resize and reparse the single segment. The CLI replays each case. */
 #include "native.h"
 #include "decode.h"
 #include <stdio.h>
@@ -16,13 +16,9 @@ static void check(int ok, const char *what) {
         exit(1);
     }
 }
-static void change(const char *name, size_t at, const uint8_t *bytes, unsigned n) {
-    uint8_t original[16];
-    check(at >= 120 && at < image.length && n <= sizeof original && n <= image.length-at,name);
-    memcpy(original,file+at,n);
-    memcpy(file+at,bytes,n);
+static void control(const char *name) {
     Native out;
-    check(audit_native(&image,&out) == !name,name ? name : "balanced compact loop");
+    check(audit_native(&image,&out) == !name,name ? name : "valid native control");
     if (name) {
         ++rejected;
         if (directory) {
@@ -33,6 +29,13 @@ static void change(const char *name, size_t at, const uint8_t *bytes, unsigned n
             check(f && fwrite(file,1,image.length,f) == image.length && !fclose(f),name);
         }
     }
+}
+static void change(const char *name, size_t at, const uint8_t *bytes, unsigned n) {
+    uint8_t original[16];
+    check(at >= 120 && at < image.length && n <= sizeof original && n <= image.length-at,name);
+    memcpy(original,file+at,n);
+    memcpy(file+at,bytes,n);
+    control(name);
     memcpy(file+at,original,n);
 }
 static void replace(const char *name, size_t at, unsigned n, uint64_t v) {
@@ -164,9 +167,33 @@ static void compiler(size_t table) {
     size_t feature = locate(0xa9f87e0f4466,6,table);
     replace("feature-fallback",feature+12,4,1);
 }
+/* In BLADETV1 the final two words are the frame count and magic. Vary
+   the file size as well, keeping the ELF valid so only native checks
+   can reject the truncated table or trailing byte. */
+static void trailer(size_t table) {
+    size_t n = image.length;
+    char name[64];
+    for (unsigned i = 0; i < 128; ++i) {
+        size_t at = n-16+i/8;
+        snprintf(name,sizeof name,"trailer-bit-%u",i);
+        replace(name,at,1,file[at] ^ (1u << (i%8)));
+    }
+    check(table > 120 && n < MAX_FILE,"trailer size");
+    file[n] = 0xff;
+    const size_t lengths[] = {table,table+1,n-16,n-8,n-1,n+1,n};
+    for (unsigned i = 0; i < sizeof lengths/sizeof *lengths; ++i) {
+        size_t size = lengths[i];
+        for (unsigned j = 0; j < 8; ++j)
+            file[96+j] = file[104+j] = (uint8_t)((uint64_t)size >> (8*j));
+        check(parse(&image,file,size),"resized ELF");
+        snprintf(name,sizeof name,"trailer-length-%zu",size);
+        control(size == n ? NULL : name);
+    }
+}
 static void compact(size_t table, uint64_t peak) {
     size_t start = le(file+table,4), next = le(file+table+16,4);
     check(start == 198 && next >= start+24 && file[start+5] == 0x83,"compact entry");
+    trailer(table);
     replace("magic",image.length-1,1,0);
     replace("count",image.length-16,8,UINT64_MAX);
     replace("row-overlap",table+16,4,start);

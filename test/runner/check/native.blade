@@ -13,6 +13,106 @@
       (return
         (store s file (replacement (load src) prefix (join prefix (join names " ")))))))
 
+  (fn certificate-case (params (s (ref Launch)) (inputs (slice u8)) (status u64)) u64
+    (uses linux (write s) (read inputs))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let dir (path s "@/inputs"))
+      (let (mut paths) (Cursor inputs))
+      (let (mut index) (type u64 0))
+      (let (mut files) (type (slice u8) ""))
+      (while (> (len paths.data) 0)
+        (decreases (len paths.data))
+        (body
+          (let input (next-item (ref paths)))
+          (let target (join "@/inputs/" (join (number index) ".blade")))
+          (save (path s target) (load (path s input)))
+          (set! index (+ index 1))
+          (set! files (args files target))))
+
+      (let before (directory-data dir))
+      (let (mut checks) (type u64 0))
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (let prefix (select (== i 0) "@/a" "@/b"))
+          (let image (join prefix ".elf"))
+          (let cert (join prefix ".btv"))
+          (remove (path s image))
+          (remove (path s cert))
+          (build-image s (args cc (args "build" files)) prefix)
+          (execute s (args cc (certificate-args "release" files image cert)) status)
+          (require s (same before (directory-data dir)) "implicit certificate sidecar")
+          (if (== status 0)
+            (body
+              (fresh s (path s cert))
+              (executable s (path s image)))
+            (body
+              (no-output s (path s image))
+              (no-output s (path s cert))
+              (require s
+                (has s.errors
+                  (select (== status 4) "without a certificate" "error[E001]:"))
+                inputs)))
+          (set! checks (+ checks 1))))
+
+      (let (mut originals) (Cursor inputs))
+      (set! paths (Cursor files))
+      (while (> (len paths.data) 0)
+        (decreases (len paths.data))
+        (body
+          (let copy (next-item (ref paths)))
+          (same-file s (next-item (ref originals)) copy)
+          (remove (path s copy))))
+
+      (same-file s "@/a" "@/b")
+      (let native (load (path s "@/a")))
+      (require s
+        (same (rest native (- (len native) 8)) "BLADETV1") "missing frame table")
+      (verify-both s "@/a" 0)
+      (set! checks (+ checks 1))
+      (when (== status 0)
+        (body
+          (same-file s "@/a.elf" "@/b.elf")
+          (same-file s "@/a.btv" "@/b.btv")
+          (let cert (load (path s "@/a.btv")))
+          (let elf (load (path s "@/a.elf")))
+          (require s
+            (and
+              (> (len cert) (+ 16 (len elf)))
+              (same (window cert 0 4) "BTV1")
+              (same (window cert 16 (len elf)) elf)) "translation certificate")
+          (for i 0 2
+            (body
+              (let file (select (== i 0) "@/a.btv" "@/a.elf"))
+              (for j 0 2
+                (body
+                  (let cc (select (== j 0) dev release))
+                  (execute s (args cc (args "verify" file)) 8)
+                  (require s
+                    (and (has s.errors "error[E008]:") (== (len s.output) 0)) file)
+                  (set! checks (+ checks 1))))))))
+      (return checks)))
+
+  (fn certificate-cases (params (s (ref Launch)) (libs (slice u8))) u64
+    (uses linux (write s) (read libs))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (directory (path s "@/inputs"))
+      (let (mut checks) (type u64 0))
+      (set! checks (+ checks (certificate-case s "@/pair" 0)))
+      (set! checks (+ checks (certificate-case s "@/witness" 0)))
+      (set! checks (+ checks (certificate-case s "@/folded" 4)))
+      (set! checks (+ checks (certificate-case s "test/effects/abort.blade" 4)))
+      (set! checks
+        (+ checks
+          (certificate-case s "examples/meter/main.blade examples/meter/meter.blade"
+            1)))
+      (let scan "bench/blade/byte_scan.blade bench/blade/native/byte_scan.blade")
+      (return (+ checks (certificate-case s (args scan libs) 1)))))
+
   (fn units (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
@@ -22,7 +122,7 @@
       (expose s "src/tval.blade" "@/tval.blade"
         "rewrite-ok tuned-register tuned-memory index-ordinary ordinary branch-size mark-body stack-credit cover feature-probe partition-prefix prefix-search guarded-vector ct-vector-op ct-sha")
       (let libs (module-files "bench/blade/lib"))
-      (let (mut checks) (type u64 0))
+      (let (mut checks) (type u64 (certificate-cases s libs)))
       (for i 0 2
         (body
           (let cmd

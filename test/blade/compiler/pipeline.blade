@@ -41,9 +41,54 @@
       (expect s (same canonical (window final 0 m)) 57)
       (return unit)))
 
-  (fn translate (params (s (ref Score)) (fs (mut-slice Proc)) (release bool)) unit
-    (uses linux (write fs s))
-    (bounds (stack 8192) (heap 131072) (steps 4398046511104))
+  (fn translation-controls
+    (params
+      (s (ref Score))
+      (fs (slice Proc))
+      (o (ref Buffer))
+      (cert (ref Buffer))
+      (prior (ref Buffer))) unit
+    (uses linux (read fs) (write s o cert prior))
+    (bounds (stack 4096) (steps 288230376151711744))
+
+    (body
+      (when (== prior.used 0)
+        (body
+          (set! prior.data cert.data)
+          (set! prior.used cert.used)
+          (return unit)))
+      (expect s (== cert.used prior.used) 75)
+      (expect s (not (replay-image fs 0 o prior)) 76)
+      (for side 0 2
+        (body
+          (let target (select (== side 0) cert o))
+          (let size target.used)
+          (for i 0 size
+            (body
+              (let saved (at target.data i))
+              (for bit 0 8
+                (body
+                  (set! (at target.data i) (^ saved (u8 (<< 1 bit))))
+                  (expect s (not (replay-image fs 0 o cert)) 65)))
+
+              (set! (at target.data i) saved)))
+
+          (set! (at target.data size) 255)
+          (for n 0 (+ size 2)
+            (body
+              (set! target.used n)
+              (expect s (== (replay-image fs 0 o cert) (== n size)) 66)))
+
+          (set! target.used size)
+          (expect s (replay-image fs 0 o cert) 77)))
+
+      (return unit)))
+
+  (fn translate
+    (params (s (ref Score)) (fs (mut-slice Proc)) (release bool) (prior (ref Buffer)))
+    unit
+    (uses linux (write fs s prior))
+    (bounds (stack 8192) (heap 131072) (steps 576460752303423488))
 
     (body
       (let (mut image) (type Buffer))
@@ -59,18 +104,13 @@
       (expect s (prove fs 0 o cert) 62)
       (expect s (same (window cert.data 0 4) "BTV1") 63)
       (expect s (replay-image fs 0 o cert) 64)
-      (let end (- cert.used 1))
-      (let saved (at cert.data end))
-      (set! (at cert.data end) (^ saved 1))
-      (expect s (not (replay-image fs 0 o cert)) 65)
-      (set! (at cert.data end) saved)
-      (set! (at o.data 120) (^ (at o.data 120) 1))
-      (expect s (not (replay-image fs 0 o cert)) 66)
-      (return unit)))
+      (return (translation-controls s fs o cert prior))))
 
-  (fn pipeline (params (s (ref Score)) (src (slice u8)) (valid bool)) unit
-    (uses linux (read src) (write s))
-    (bounds (stack 65536) (heap 4194304) (steps 72057594037927936))
+  (fn pipeline
+    (params (s (ref Score)) (prior (mut-slice Buffer)) (src (slice u8)) (valid bool))
+    unit
+    (uses linux (read src) (write s prior))
+    (bounds (stack 65536) (heap 4194304) (steps 2305843009213693952))
 
     (body
       (let nodes (tree s src))
@@ -115,13 +155,13 @@
       (set! p.node fn-id)
       (set! p.obligations (- stop 1))
       (set! p.verified true)
-      (translate s fs false)
-      (translate s fs true)
+      (translate s fs false (ref (at prior 0)))
+      (translate s fs true (ref (at prior 1)))
       (return unit)))
 
   (fn main (params) u64
     (uses linux)
-    (bounds (stack 262144) (heap 16777216) (steps 144115188075855872))
+    (bounds (stack 262144) (heap 16777216) (steps 9223372036854775808))
 
     (body
       (let (mut score) (type Score))
@@ -135,10 +175,14 @@
         "(module Points (export Point) (import) (struct Point (open-record) (layout 16 8) (x u64 0) (y u64 8)))")
       (roundtrip s
         "(module Sample (export swap) (import Points) (fn swap (params (p (ref Point))) unit (uses (write p)) (bounds (stack 128) (steps 256)) (body (let before p.x) (set! p.x p.y) (set! p.y before) (return unit))))")
-      (pipeline s
+      (let (mut prior) (type (array Buffer 2)))
+      (pipeline s prior
+        "(module Good (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return (+ 3 5)))))"
+        true)
+      (pipeline s prior
         "(module Good (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return (+ 3 6)))))"
         true)
-      (pipeline s
+      (pipeline s prior
         "(module Bad (export main) (import) (fn main (params) u64 (uses) (bounds (stack 64) (heap 0) (steps 64)) (body (return (/ 3 0)))))"
         false)
       (report s.checks)
