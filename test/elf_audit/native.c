@@ -228,6 +228,8 @@ static Ins native_op(const uint8_t *p, unsigned n, unsigned saved, unsigned loca
     default:
         if (writable(ins.d.r,saved)) return ins;
         if ((ins.op == MOV || ins.op == INC) && local_store(ins.d,ins.width,locals,drop)) return ins;
+        if ((ins.op == ADD || ins.op == SUB) && ins.s.r == IMMEDIATE &&
+            ins.d.r == MEMORY && ins.d.base == AX && ins.d.index == NO_REG && ins.d.val == 0) return ins;
         break;
     }
     return (Ins){0};
