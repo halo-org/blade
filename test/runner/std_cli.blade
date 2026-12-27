@@ -3,7 +3,7 @@
   (import Lex Parse Process NativeTest LibraryCases Fixtures Workspace Trials
     RunnerTree)
 
-  (const catalog (slice u8) "src/std/catalog")
+  (const catalog-path (slice u8) "src/std/catalog")
 
   (const host (slice u8) "src/std/entry/host_linux.blade src/std/system/host.blade")
 
@@ -88,8 +88,8 @@
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (body
-      (canonical s catalog)
-      (let map (load catalog))
+      (canonical s catalog-path)
+      (let map (load catalog-path))
       (let (mut dirs) (type Cursor (Cursor (sources "src/std" "" ""))))
       (let (mut result) (type (slice u8) ""))
       (let (mut exports) (type (slice u8) ""))
@@ -98,7 +98,7 @@
         (decreases (len dirs.data))
         (body
           (let dir (next-item (ref dirs)))
-          (when (not (same dir catalog))
+          (when (not (same dir catalog-path))
             (body
               (need (not (has dir ".blade")) dir)
               (let modules (module-files dir))
@@ -117,7 +117,7 @@
                   (need (has map entry) entry)
                   (set! count (+ count 1))))))))
 
-      (need (== count (lines map "(source ")) catalog)
+      (need (== count (lines map "(source ")) catalog-path)
       (report-counts "std_exports" (newlines exports) false)
       (return result)))
 
@@ -192,7 +192,7 @@
       (build-image s (args cc "build --std app") "moved")
       (same-file s "explicit" "moved")
       (set! checks (+ (+ checks 1) (phase s cc cases "moved")))
-      (save catalog "invalid\n")
+      (save catalog-path "invalid\n")
       (build-image s
         (args cc (join "build --std-dir " (join override "/ app"))) "relocated")
       (same-file s "explicit" "relocated")
@@ -201,12 +201,12 @@
       (while (> (len bad.data) 0)
         (decreases (len bad.data))
         (body
-          (save catalog
+          (save catalog-path
             (formatted "(module Std (export) (import) $1)\n" (split (ref bad) 10)))
           (expect s cc "check --std m" 4)
           (set! checks (+ checks 1))))
 
-      (save catalog map)
+      (save catalog-path map)
       (directory "src/std/encoding")
       (set! checks (+ checks (phase s cc cases "missing")))
       (save io-file (load "unknown"))
@@ -383,14 +383,87 @@
       (require s (== (newlines s.output) 100) "100 FizzBuzz lines")
       (return 2)))
 
+  (fn record-surface (params (src Source) (seen (slice u8)) (allowed (slice u8)))
+    (slice u8)
+    (uses linux (read src seen allowed))
+    (bounds (stack 16384) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let nodes src.nodes)
+      (let owner (spelling src 1))
+      (let (mut names) seen)
+      (let (mut exports) (type u64 0))
+      (let (mut i) (type u64 2))
+      (while (< i (len nodes))
+        (decreases (- (len nodes) i))
+        (body
+          (let decl (at nodes i))
+          (when (== decl.kind Tok.Export) (body (set! exports i)))
+          (when (or (== decl.kind Tok.Struct) (== decl.kind Tok.Type))
+            (body
+              (need (!= exports 0) owner)
+              (let name (spelling src (+ i 1)))
+              (let open (== (at nodes (+ i 2) kind) Tok.OpenRecord))
+              (let (mut public) false)
+              (for j (+ exports 1) (at nodes exports end)
+                (body
+                  (when (same (spelling src j) name) (body (set! public true)))))
+
+              (when (or open public)
+                (body
+                  (let qualified (join owner (join "." name)))
+                  (let (mut access) (type (slice u8) "sealed"))
+                  (when open
+                    (body
+                      (set! access "open")
+                      (for j (+ i 3) decl.end
+                        (body
+                          (when (== (at nodes j kind) Tok.Inv)
+                            (body
+                              (set! access "snapshot")))))))
+                  (let key (args qualified access))
+                  (need (exact-line allowed key) (args "unreviewed record:" key))
+                  (need (not (exact-line names key)) key)
+                  (set! names (join names (join key "\n")))))))
+          (set! i decl.end)))
+
+      names))
+
+  (fn record-policy (params) u64
+    (uses linux)
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let allowed (load "test/runner/fixtures/records.cases"))
+      (let (mut files) (Cursor (catalog "src" false)))
+      (let tokens (view-as Token (mmap 3145728)))
+      (let nodes (view-as Node (mmap 5242880)))
+      (let (mut seen) (type (slice u8) ""))
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (let file (split (ref files) 10))
+          (when (not (same file catalog-path))
+            (body
+              (let data (load file))
+              (let count (parse (window tokens 0 (lex data tokens)) nodes))
+              (need (> count 0) file)
+              (let src (Source data (window nodes 0 count)))
+              (set! seen (record-surface src seen allowed))))))
+
+      (let count (newlines seen))
+      (need (== count (newlines allowed)) "stale record allowlist")
+      count))
+
   (fn run-std_cli (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (body
+      (let records (record-policy))
       (let modules (catalog-files s))
       (let root (working-directory))
-      (let map (load catalog))
+      (let map (load catalog-path))
       (let table (load "test/runner/std_cli.cases"))
       (let apps (load "test/runner/examples.cases"))
       (let base s.directory)
@@ -428,4 +501,4 @@
           (set! s.directory base)))
 
       (need (>= checks 220) "std discovery controls")
-      (return (report-counts "std_cli_checks" checks true)))))
+      (return (report-counts "std_cli_checks" (+ checks records) true)))))
