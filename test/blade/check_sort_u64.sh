@@ -37,6 +37,31 @@ done
 expect 89 "$d/replay" oversize
 expect 89 "$d/replay" oversize search
 expect 89 "$d/replay" unsorted high word
+expect 89 "$d/replay" unsorted last high word
+
+set -- test/property/property.blade test/property/sort.blade
+./check.sh --built "$bin" "$lib" "$@" >/dev/null
+fresh_build "$d/property" "$cc" build --invariants --nonfunc "$lib" "$@"
+"$d/property"
+
+# Narrow only the final equality. The lower bound still holds, but an
+# absent key can now match a different value with the same low word.
+match='(== (at a lo) key)'
+narrow='(== (u32 (at a lo)) (u32 key))'
+changes=0
+while IFS= read -r line; do
+    case $line in
+        *"$match"*)
+            line="${line%%"$match"*}$narrow${line#*"$match"}"
+            changes=$((changes+1)) ;;
+    esac
+    printf '%s\n' "$line"
+done <"$lib" >"$d/narrow.blade"
+[ "$changes" = 1 ] || fail 'expected one equality in search'
+fresh_build "$d/narrow" "$cc" build "$d/narrow.blade" "$@"
+expect 1 "$d/narrow" >"$d/witness"
+# The singleton 0xe000000000000000 must not match 0x100000000.
+grep -Fxq 'sort high nibbles: e' "$d/witness"
 
 # Check both resource limits across the call, plus a statically known
 # oversize slice. None of these failures may publish the executable.
