@@ -71,8 +71,13 @@ fail() {
     cat "$d/log" >&2
     exit 1
 }
+plan=
 compile() {
-    for name in $order; do set -- "$@" "$d/$name"; done
+    if [ -n "$plan" ]; then
+        set -- "$@" --manifest "$plan" --row dense
+    else
+        for name in $order; do set -- "$@" "$d/$name"; done
+    fi
     fresh_build "$d/image" "$cc" "$mode" "$@" 2>"$d/log"
 }
 inspect() {
@@ -80,7 +85,7 @@ inspect() {
 }
 # Arguments after the expected exit code are the complete set of misses.
 # Match the ordered per-module log, not just totals for this build.
-parity() {
+check_image() {
     want=$1; shift
     compile || fail 'uncached build'
     cp "$d/image" "$d/plain"
@@ -94,6 +99,9 @@ parity() {
         printf 'cache %s: %s/%s\n' "$state" "$d" "$name"
     done >"$d/expected"
     cmp "$d/expected" "$d/log" || fail "expected misses: $*"
+}
+parity() {
+    check_image "$@"
     inspect Leaf 0
     inspect Salt 0
     inspect Left 2 4<"$d/Leaf.biface" 5<"$d/Salt.biface"
@@ -198,4 +206,36 @@ for mode in --mode=dev --mode=release --mode=trace build; do
         parity 64
     fi
 done
+
+# A manifest permits all 64 slots. All consumers wait on the last (bit 63).
+mode=--mode=release
+imports= order= i=0
+while [ "$i" -lt 63 ]; do
+    printf '(module M%s (export) (import%s) (type T%s u64))\n' "$i" "$imports" "$i" >"$d/M$i"
+    imports="$imports M$i"
+    order="M$i $order"
+    i=$((i + 1))
+done
+cat >"$d/Root" <<BLADE
+(module Root (export main) (import$imports)
+  (fn main (params) u64 (bounds (stack 64) (steps 64)) (body (return 42))))
+BLADE
+order="Root $order"
+plan=$d/plan
+{
+    echo '(module Plan (export) (import) (meta rows (row dense x86_64-linux release))'
+    for name in $order; do printf '  (meta source %s "%s" true)\n' "$name" "$name"; done
+    echo ')'
+} >"$plan"
+check_image 42 $order
+check_image 42
+
+# Make progress on independent rows but not the cycle.
+plan=
+order="M1 M0 $all"
+echo '(module M0 (export) (import M1) (type T0 u64))' >"$d/M0"
+rc=0
+compile --cache || rc=$?
+[ "$rc" = 8 ] && no_output "$d/image" && grep -Fq 'Cyclic module imports' "$d/log" ||
+    fail "expected cycle, exit $rc"
 printf 'dag_matches=%d dag_vc_controls=%d dag_bit_flips=%d\n' "$matches" "$rejected" "$flips"
