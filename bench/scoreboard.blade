@@ -1,0 +1,266 @@
+(module Scoreboard
+  (export main)
+  (import BenchControl Process NativeTest BootFiles Workspace Timing ScoreSources
+    ScoreNative)
+
+  (struct Options
+    (format (slice u8))
+    (samples u64)
+    (cache bool)
+    (native Modes))
+
+  (fn options (params) Options
+    (uses linux)
+    (bounds (stack 16384) (heap 8192) (steps 36028797018963968))
+
+    (body
+      (var format (slice u8) "table")
+      (var cache bool false)
+      (var samples u64 3)
+      (var native bool false)
+      (var checked bool false)
+      (var paired bool false)
+      (var compare bool false)
+      (var wasm bool false)
+      (var i u64 6)
+      (while (< i (argc))
+        (decreases (- (argc) i))
+        (body
+          (let option (argv i))
+          (set! i (+ i 1))
+          (cond
+            (on (or (same option "--samples") (same option "--cpu"))
+              (body
+                (call need (< i (argc)) "scoreboard: missing option value")
+                (when (same option "--samples")
+                  (body
+                    (let n (argv i))
+                    (call need
+                      (and (> (len n) 0) (<= (len n) 2) (!= (at n 0) 48))
+                      "scoreboard: expected 1..99 samples")
+                    (set! samples (decimal n))))
+                (set! i (+ i 1))))
+            (on (same option "--cache") (body (set! cache true)))
+            (on (same option "--native") (body (set! native true)))
+            (on (same option "--checked") (body (set! checked true)))
+            (on (same option "--compare-c") (body (set! compare true)))
+            (on (same option "--paired") (body (set! paired true)))
+            (on (same option "--wasm32") (body (set! wasm true)))
+            (on (same option "--csv") (body (set! format "csv")))
+            (on (same option "--json") (body (set! format "json")))
+            (body
+              (call need false (args "scoreboard: unknown option:" option))))))
+
+      (when paired
+        (body
+          (call need
+            (not (same (argv 3) "unpinned"))
+            "scoreboard: --paired requires CPU pinning")
+          (set! checked true)
+          (set! compare true)))
+      (when compare (body (call need (> (len (argv 4)) 0) "scoreboard: missing gcc")))
+      (let raw (or paired (and (not checked) (or native compare))))
+      (return
+        (Options format samples cache
+          (Modes raw checked compare wasm
+            (select paired samples (u64 1))
+            (join (argv 1) "/blade_rel") "")))))
+
+  (fn stages (params (s (ref Launch)) (out (ref Text)) (bin (slice u8))) unit
+    (uses linux (read s bin) (write out))
+    (bounds (stack 65536) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (call add out (args "bootstrap cold -" (args (argv 2) "- 1\n")))
+      (var tools Cursor (Cursor (stage-list)))
+      (var seed u64 0)
+      (for i 0 6
+        (body
+          (let name (next-item (ref tools)))
+          (let size (len (saved s (join bin (join "/" name)))))
+          (when (< i 2) (body (set! seed (+ seed size))))
+          (call add out (args "stage" (args name (args (number size) "- - -\n"))))))
+
+      (return (add out (args "stage hex0+asm0" (args (number seed) "- - -\n"))))))
+
+  (struct Trial
+    (file (slice u8))
+    (cmd (slice u8)))
+
+  (fn measure
+    (params
+      (s (ref Launch))
+      (out (ref Text))
+      (samples u64)
+      (key (slice u8))
+      (cmd (slice u8))
+      (image (slice u8))
+      (hits (slice u8))) unit
+    (uses linux (write s out) (read key cmd image hits))
+    (bounds (stack 131072) (heap 4294967296) (steps 18446744073709551615))
+
+    (body
+      (let reference (saved s image))
+      (let batch (select (same key "app_build wc_mean_16") 16 1))
+      (let check (same key "verify build"))
+      (var trials (array Trial 16))
+      (for j 0 batch
+        (body
+          (let file (path s (join "@/output-" (number j))))
+          (put trials j (Trial file (select check cmd (args cmd (args "-o" file)))))))
+
+      (let elapsed (text 4096))
+      (for i 0 samples
+        (body
+          (let begin (now))
+          (for j 0 batch
+            (body
+              (call require-ok s (field (at trials j) cmd))))
+
+          (let end (now))
+          (call require s (> end begin) "invalid timing interval")
+          (when (> (len hits) 0)
+            (body
+              (call require s (same hits s.errors) "cache hit list differs")))
+          (when (not check)
+            (body
+              (for j 0 batch
+                (body
+                  (let file (field (at trials j) file))
+                  (call require s (same reference (saved s file)) "image differs")
+                  (call remove file)))))
+          (call add (ref elapsed) " ")
+          (call add-number (ref elapsed) (/ (+ (- end begin) (/ batch 2)) batch))))
+
+      (let ms (run s (join "@/metrics millis" (bytes (ref elapsed)))))
+      (let fields (args (number (len reference)) (args ms (args "-" (number samples)))))
+      (call add out (args key fields))
+      (return (newline out))))
+
+  (fn cached
+    (params
+      (s (ref Launch))
+      (out (ref Text))
+      (samples u64)
+      (cc (slice u8))
+      (files (slice u8))) unit
+    (uses linux (write s out) (read cc files))
+    (bounds (stack 262144) (heap 8589934592) (steps 18446744073709551615))
+
+    (body
+      (call directory (path s "@/src"))
+      (var list Cursor (Cursor files))
+      (var inputs (slice u8) "")
+      (let misses (text 8192))
+      (let hits (text 8192))
+      (while (> (len list.data) 0)
+        (decreases (len list.data))
+        (body
+          (let src (next-item (ref list)))
+          (let file (path s (join "@/" src)))
+          (call save file (load src))
+          (set! inputs (args inputs file))
+          (call add (ref hits) (args "cache hit:" (join file "\n")))
+          (call add (ref misses) (args "cache miss:" (join file "\n")))))
+
+      (let cmd (args cc (args "--mode=release --cache" inputs)))
+      (call require-ok s (args cmd "-o @/prime"))
+      (call require s (same (bytes (ref misses)) s.errors) "cache miss list differs")
+      (call require s (same (saved s cc) (saved s "@/prime")) "cache changed image")
+      (return
+        (measure s out samples "self_compile release_cached" cmd cc
+          (bytes (ref hits))))))
+
+  (fn compiler
+    (params
+      (s (ref Launch))
+      (out (ref Text))
+      (opts (ref Options))
+      (cc (slice u8))
+      (files (slice u8))) unit
+    (uses linux (write s out) (read opts cc files))
+    (bounds (stack 524288) (heap 34359738368) (steps 18446744073709551615))
+
+    (body
+      (let dev-cc (join (argv 1) "/blade1"))
+      (let n opts.samples)
+      (call measure s out n "self_compile dev"
+        (args dev-cc (args "--mode=dev" files)) dev-cc "")
+      (call measure s out n "self_compile release"
+        (args cc (args "--mode=release" files)) cc "")
+      (when opts.cache (body (call cached s out n cc files)))
+      (let build (args "build" files))
+      (call require-ok s (args dev-cc (args build "-o @/checked")))
+      (call measure s out n "self_compile build"
+        (args "@/checked" build) "@/checked" "")
+      (call measure s out n "verify build" "@/checked verify @/checked" "@/checked" "")
+      (let wc "--std=LinuxHost examples/wc.blade")
+      (call execute s (args "@/checked audit --strict" wc) 0)
+      (call require s
+        (has s.output " unproved_export_clauses=0 ") "wc public contract audit failed")
+      (let app (args "build" wc))
+      (call require-ok s (args dev-cc (args app "-o @/wc")))
+      (call require-ok s "@/checked verify @/wc")
+      (call feed s "@/wc" "a b\n" 0)
+      (call require s (same s.output "1 2 4\n") "wc output differs")
+      (return
+        (measure s out n "app_build wc_mean_16" (args "@/checked" app) "@/wc" ""))))
+
+  (fn render
+    (params (s (ref Launch)) (opts (ref Options)) (rows (slice u8)) (passed u64)) unit
+    (uses linux (write s) (read opts rows))
+    (bounds (stack 131072) (heap 1048576) (steps 18446744073709551615))
+
+    (body
+      (let modes (ref opts.native))
+      (let cpu (argv 3))
+      (let cmd (args "@/metrics render" (args opts.format cpu)))
+      (call feed s (args cmd (args (yes-no modes.compare) (yes-no modes.wasm))) rows 0)
+      (when (not (same opts.format "table")) (body (return (publish s.output))))
+      (let result (text 65536))
+      (let out (ref result))
+      (call add out (args "Blade scoreboard  CPU:" cpu))
+      (call add out "  Dev/Release fixed points: exact")
+      (when (or modes.checked modes.raw)
+        (body
+          (call add out "  Native: ")
+          (when modes.raw (body (call add out "--mode=release (raw, no final audit)")))
+          (when (and modes.raw modes.checked) (body (call add out " + ")))
+          (when modes.checked (body (call add out "build (checked)")))))
+      (call newline out)
+      (call add out s.output)
+      (when (or modes.raw modes.checked) (body (call summary out modes passed)))
+      (when modes.wasm
+        (body
+          (call add out
+            "V8: 8/8 checksums and stage-0/Dev/Release encodings verified\n")))
+      (return (publish (bytes out)))))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 68719476736) (steps 18446744073709551615))
+
+    (body
+      (call need (>= (argc) 6) "use bench/scoreboard.sh")
+      (let opts (options))
+      (let bin (argv 1))
+      (let cc (join bin "/blade_rel"))
+      (var session Launch)
+      (let s (ref session))
+      (call start s (join bin "/work"))
+      (call images s bin
+        (args cc "build --std bench/metrics.blade bench/blade/lib/timing.blade")
+        "@/metrics")
+      (let rows (text 65536))
+      (let out (ref rows))
+      (let files (compiler-list))
+      (call stages s out bin)
+      (call compiler s out (ref opts) cc files)
+      (call source-rows s out cc files)
+      (let modes (ref opts.native))
+      (var passed u64 0)
+      (when (or modes.raw modes.checked modes.wasm)
+        (body
+          (set! passed (suite s out modes true))))
+      (call render s (ref opts) (bytes out) passed)
+      (return 0))))

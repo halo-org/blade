@@ -9,40 +9,15 @@ die() { echo "run_native: $*" >&2; exit 1; }
 compiler=${BLADE_REL:-build/blade_rel}
 trials=${TRIALS:-1}
 cpu=${CPU:-auto}
-compare=no
-native_mode=--mode=release
-workload=
-while [ "$#" -gt 0 ]; do
-    case $1 in
-        --trials) shift; trials=${1:-} ;;
-        --cpu) shift; cpu=${1:-} ;;
-        --compare-c) compare=yes ;;
-        --checked) native_mode=build ;;
-        --workload) shift; workload=${1:-}; [ -n "$workload" ] || die 'expected a workload name' ;;
-        -h|--help)
-            echo 'Usage: bench/run_native.sh [--checked] [--workload NAME] [--trials N] [--cpu ID] [--compare-c]'
-            echo 'Default: raw --mode=release (no final audit), one trial on first allowed CPU if possible.'
-            echo '--checked: use blade build instead. Report audit refusals without timings.'
-            echo '--workload: run one name from bench/blade/checksums.txt.'
-            echo 'Each trial is one warmup + five timed kernels; report the median'
-            echo 'of trial medians. Speedup = gcc -O3 ms / Blade ms. Needs 800 MB.'
-            exit 0 ;;
-        *) die "unknown option: $1 (try --help)" ;;
-    esac
-    [ "$#" -gt 0 ] || die 'missing option value'
-    shift
+previous=
+for option do
+    if [ "$previous" = --cpu ]; then cpu=$option; fi
+    case $option in -h|--help) cat bench/native.help; exit 0 ;; esac
+    previous=$option
 done
-uint "$trials" && [ "$trials" -gt 0 ] || die 'expected a positive trial count'
 [ -x "$compiler" ] || die 'run ./bootstrap.sh build first'
 pin_cpu
-
 mkdir -p build
 workspace build bench
-
-build_timer "$compiler" "$tmp/metrics" >"$tmp/extra"
-native_rows "$compiler" "$trials" "$native_mode" "$workload" >>"$tmp/extra"
-[ ! -s "$tmp/extra" ] || die 'unexpected output from native tools'
-render native no
-printf 'CPU: %s  Trials: %s (5 timed samples each)  Native: %s\n' "$cpu" "$trials" "$native_label"
-cat "$tmp/report"
-printf '%s\n' "$native_summary"
+build_control "$compiler" "$tmp/native" bench/score_native.blade bench/native_driver.blade
+"$tmp/native" "$compiler" "$tmp" "$cpu" "$(command -v gcc || :)" "$PATH" "$trials" "$@"
