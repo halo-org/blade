@@ -296,7 +296,7 @@ def check_replay(tmp, compiler):
     source.write_text(demo('(at "abc" 1)'))
     for old, new in [('0xd139485a9148', '0xc139485a9148'),
                      ('(branch o 0xe8) 153', '(branch o 0xe8) 154'),
-                     ('(call le o 0xc357 2)', '(call le o 0xc356 2)')]:
+                     ('(le o 0xc357 2)', '(le o 0xc356 2)')]:
         assert text.count(old) == 1
         reject_mutant(direct, text.replace(old, new), 8, source)
 
