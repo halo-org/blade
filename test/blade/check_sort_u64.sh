@@ -61,7 +61,9 @@ done <"$lib" >"$d/narrow.blade"
 fresh_build "$d/narrow" "$cc" build "$d/narrow.blade" "$@"
 expect 1 "$d/narrow" >"$d/witness"
 # The singleton 0xe000000000000000 must not match 0x100000000.
-grep -Fxq 'sort high nibbles: e' "$d/witness"
+printf 'sort high nibbles: e\n' >"$d/expected"
+cmp "$d/expected" "$d/witness"
+expect 255 "$d/narrow" >/dev/full
 
 # Check both resource limits across the call, plus a statically known
 # oversize slice. None of these failures may publish the executable.
