@@ -126,6 +126,9 @@ source=src/std/collections/slab.blade label=slab
 negative '(return (Allocated page))' '(return (Allocated mask))' 2 3 "$initial alloc:3"
 negative '(set! used.mask (^ mask bit))' '(set! used.mask mask)' 0 1 "$initial alloc free 0"
 negative '(when (>= page 64)' '(when (>= page 63)' 1 0 "$initial alloc:64 free 63"
+# Give just this mutant one extra step for the forged page payload.
+change '(steps 1938)' '(steps 1939)' <"$source" >"$d/forged.blade"
+source=$d/forged.blade
 negative '(return (Full))' '(return (Allocated 0))' 0 1 "$initial alloc:65"
 
 source=src/std/collections/timer.blade label=timers

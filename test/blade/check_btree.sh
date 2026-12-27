@@ -79,7 +79,7 @@ invariant balance '(assert (<= total 15))'
 invariant btree-insert '(assert (< t.size 128))'
 invariant btree-remove '(assert (> t.size 0))'
 
-mutate btree-insert '(steps 1849)' '(steps 1848)'
+mutate btree-insert '(steps 1848)' '(steps 1847)'
 reject --nonfunc 53
 grep -Fxq 'steps budget: btree-insert' "$d/error"
 mutate btree-insert '(stack 360)' '(stack 352)'
