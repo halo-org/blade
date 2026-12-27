@@ -1,6 +1,3 @@
-# Source from native checks. Unlike unit_common.sh, these helpers do not
-# change the working directory or pick a compiler until explicitly called.
-
 # Resolve relative tool directories before changing to the repository root.
 # An empty PATH component denotes the caller's working directory too.
 check_root() {
@@ -124,11 +121,6 @@ expect_output() (
     }
 )
 
-check_ct_metadata() (
-    functions=$(grep -c '^  (fn ' "$1") || exit $?
-    expect_output "$functions" grep -Fxc '    (meta ct true)' "$1"
-)
-
 # Keep NUL bytes out of shell variables. Check the encoder separately from
 # the write so a failed substitution cannot look like a valid empty prefix.
 write_words() {
@@ -137,20 +129,6 @@ write_words() {
             "$(((word >> 16) & 255))" "$(((word >> 24) & 255))") || exit $?
         printf '%b' "$octets" || exit $?
     done
-}
-
-# CLI sweeps need a closed program, but report only the requested module.
-# The caller puts its file first and supplies cc, action, file and view.
-cli_module() {
-    if [ "$action" = check ]; then exec "$cc" check "$@"; fi
-    "$cc" audit "$@" >"$view" || exit $?
-    read -r head module <"$file" || exit 1
-    while IFS= read -r line; do
-        case $line in "pure $module"|"pure $module "*) ;; 'pure '*) continue ;; esac
-        printf '%s\n' "$line" || exit $?
-        case $line in "trust $module") exit 0 ;; 'trust '*) exit 1 ;; esac
-    done <"$view"
-    exit 1
 }
 
 # Replace one literal in a newline-terminated fixture. The first and last
@@ -197,13 +175,6 @@ fresh_build() {
     }
 }
 
-# Write binary mutations without a pipeline that masks a failed printf.
-patch_bytes() {
-    printf '%b' "$3" >"$d/patch" || exit $?
-    [ -s "$d/patch" ] || exit 1
-    dd if="$d/patch" of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null || exit $?
-}
-
 expect_status() {
     check_want=$1 check_got=0; shift
     "$@" || check_got=$?
@@ -211,12 +182,4 @@ expect_status() {
         printf 'expected exit %d, got %d: %s\n' "$check_want" "$check_got" "$*" >&2
         return 1
     fi
-}
-
-# Generic type and function controls use the same bad input and output names.
-reject_generic() {
-    expect_status "$@" >"$d/out" 2>"$d/err" && no_output "$d/rejected" || {
-        cat "$d/bad" "$d/out" "$d/err" >&2
-        exit 1
-    }
 }

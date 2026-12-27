@@ -1,0 +1,225 @@
+(module GrammarParity
+  (export grammar-parity)
+  (import NativeTest Process Workspace BootFiles Fixtures Trials RunnerTree
+    GrammarExamples)
+
+  (fn text (params (s (ref Launch)) (file (slice u8))) (slice u8)
+    (uses linux (read s file))
+    (bounds (stack 32768) (heap 2097152) (steps 18446744073709551615))
+
+    (body
+      (let data (load (path s file)))
+      (return (window data 0 (- (len data) 1)))))
+
+  (fn pass (params (s (ref Launch)) (t (ref ParityTotals)) (cmd (slice u8))) unit
+    (uses linux (write s t) (read cmd))
+    (bounds (stack 65536) (heap 1048576) (steps 18446744073709551615))
+
+    (body
+      (call execute s (args "@/blade_rel" cmd) 0)
+      (set! t.checks (+ t.checks 1))
+      (return (require s (== (len s.errors) 0) cmd))))
+
+  (fn vectors (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call execute s (args (argv 0) "grammar_vectors @/v") 0)
+      (var totals Cursor (Cursor s.output))
+      (let good (decimal (next-item (ref totals))))
+      (let bad (decimal (split (ref totals) 10)))
+      (call end-fields totals.data)
+      (call require s (and (== good 61) (== bad 155)) "syntax vector counts")
+      (set! t.checks (+ t.checks (* good 3)))
+      (set! t.controls (+ t.controls (* bad 2)))
+      (let base (text s "@/base"))
+      (call execute s (quoted "@/oracle r 260 (not~") 0)
+      (let left (snapshot s.output))
+      (call execute s "@/oracle r 264 )" 0)
+      (let nested (join left (join "true" s.output)))
+      (call save (path s "@/input.blade") (replacement base "n))))" nested))
+      (call execute s "@/blade_rel fmt @/input.blade" 3)
+      (set! t.controls (+ t.controls 1))
+      (return unit)))
+
+  (fn predictor (params (s (ref Launch)) (t (ref ParityTotals)) (examples (slice u8)))
+    unit
+    (uses linux (write s t) (read examples))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (var rows Cursor (Cursor (load "test/blade/check_grammar_table.blade")))
+      (let buffer (mmap 65536))
+      (var size u64 0)
+      (var done bool false)
+      (while (and (not done) (> (len rows.data) 0))
+        (decreases (len rows.data))
+        (body
+          (var line (slice u8) (split (ref rows) 10))
+          (cond
+            (on (same line "  (export main)")
+              (body
+                (set! line
+                  "  (export Symbol Choice Grammar Machine scan contents label generate)")))
+            (on (and (> (len line) 0) (== (find line "  (struct ") 0))
+              (body
+                (set! line (join line " (open-record)"))))
+            (on (and (> (len line) 0) (== (find line "  (fn main ") 0))
+              (body
+                (set! line ")")
+                (set! done true)))
+            (on (has line "(call demand (== total BadToken) 4)")
+              (body
+                (set! line
+                  "      (call demand (or (== total BadToken) (and (equal (argv 1) \"grammar/blade_core.ebnf\") (== (+ 1 total) BadToken))) 4)")))
+            (body
+              (set! line line)))
+          (set! size (append buffer (append buffer size line) "\n"))))
+
+      (call need done "grammar table entry")
+      (call save (path s "@/table.blade") (window buffer 0 size))
+      (call quiet s
+        "@/blade_rel --mode=release src/lex.blade @/table.blade test/blade/parity/recognize.blade -o @/predict"
+        0)
+      (set! t.checks (+ t.checks 1))
+      (let full "grammar/blade.ebnf")
+      (let core "grammar/blade_core.ebnf")
+      (call need
+        (same
+          (replacement (load full) " | \"(vec\" type integer \")\"\n" "\n")
+          (load core)) "Core projection")
+      (let dir (path s "@/v"))
+      (let invalid (sources dir "invalid-" ""))
+      (let valid (sources dir "valid-" ""))
+      (for i 0 2
+        (body
+          (let file (select (== i 0) full core))
+          (call need (<= (lines (load file) "::=") 45) file)
+          (let cmd (args "@/predict" file))
+          (call quiet s (args cmd (args "no" invalid)) 0)
+          (call quiet s (args cmd (args "yes" valid)) 0)
+          (set! t.checks (+ t.checks 2))
+          (var files Cursor (Cursor examples))
+          (while (> (len files.data) 0)
+            (decreases (len files.data))
+            (body
+              (let example (next-item (ref files)))
+              (let extension (and (== i 1) (has example "/sha256.blade")))
+              (call quiet s (args cmd (args (select extension "no" "yes") example)) 0)
+              (set! t.checks (+ t.checks 1))))))
+
+      (return unit)))
+
+  (fn layout (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 131072) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let file (path s "@/input.blade"))
+      (let base (text s "@/base"))
+      (call save file base)
+      (call pass s t "fmt @/input.blade")
+      (call require s (not (same base s.output)) "noncanonical formatter passthrough")
+      (var words Cursor (Cursor (text s "@/layout")))
+      (let buffer (mmap 8192))
+      (var pos u64 0)
+      (while (> (len words.data) 0)
+        (decreases (len words.data))
+        (body
+          (set! pos
+            (append buffer (append buffer pos (next-item (ref words))) "\n\n\n"))))
+
+      (call save file (window buffer 0 pos))
+      (call pass s t "fmt @/input.blade")
+      (var rows Cursor (Cursor s.output))
+      (var prev (slice u8) "first")
+      (var nested bool false)
+      (var slots Cursor
+        (Cursor "  (axiom |  (meta |  (fn |    (body|      (while |      (return |"))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let line (split (ref rows) 10))
+          (when (== (len prev) 0)
+            (body
+              (let expected (split (ref slots) 124))
+              (call need
+                (and
+                  (> (len expected) 0)
+                  (>= (len line) (len expected))
+                  (== (find line expected) 0)
+                  (or (not (same expected "    (body")) (same expected line))) line)))
+          (when (and (same prev "      (when true") (same line "        (body"))
+            (body
+              (set! nested true)))
+          (set! prev line)))
+
+      (return
+        (need (and (== (len slots.data) 0) nested (> (len prev) 0)) "blank lines"))))
+
+  (fn example (params (s (ref Launch)) (t (ref ParityTotals)) (file (slice u8))) unit
+    (uses linux (write s t) (read file))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let original (load file))
+      (call feed s "@/oracle j" original 0)
+      (call store s "@/input.blade" s.output)
+      (call pass s t "fmt @/input.blade")
+      (call require s (same original s.output) file)
+      (call store s "@/formatted" s.output)
+      (call pass s t "fmt @/formatted")
+      (call require s (same original s.output) file)
+      (for i 0 4
+        (body
+          (let cmd (select (< i 2) "@/blade_rel core" "@/blade_rel check"))
+          (let input (select (== (% i 2) 0) file "@/input.blade"))
+          (if (has file "/sha256.blade")
+            (body
+              (call execute s (args cmd input) 4)
+              (call require s (== (len s.output) 0) "Core rejection")
+              (set! t.controls (+ t.controls 1)))
+            (body
+              (call quiet s (args cmd input) 0)
+              (set! t.checks (+ t.checks 1))))))
+
+      (call pass s t (args "audit" file))
+      (let audit (snapshot s.output))
+      (call pass s t "audit @/input.blade")
+      (return (require s (same audit s.output) file))))
+
+  (fn grammar-parity (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 851968) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/parity/grammar.sources")
+      (let examples (module-files "grammar/examples"))
+      (call vectors s t)
+      (call predictor s t examples)
+      (call layout s t)
+      (var files Cursor (Cursor examples))
+      (for i 0 5
+        (body
+          (call example s t (next-item (ref files)))))
+
+      (call end-fields files.data)
+      (call pass s t (args "audit" examples))
+      (call require s
+        (and
+          (== (lines s.output "(fn ") 6)
+          (== (lines s.output "(spec") 6)
+          (has s.output "(axiom put8 ")
+          (not
+            (or
+              (has s.output "(proof")
+              (has s.output "(body")
+              (has s.output "(invariant")))) "example audit projection")
+      (call store s "@/input.blade" (text s "@/contract"))
+      (call pass s t "audit @/input.blade")
+      (let audit (snapshot s.output))
+      (call store s "@/input.blade" (text s "@/proved"))
+      (call pass s t "audit @/input.blade")
+      (call require s (same s.output audit) "proof retained by audit")
+      (return (run-examples s t)))))

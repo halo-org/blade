@@ -1,0 +1,127 @@
+(module ParityDriver
+  (export parity)
+  (import Process NativeTest Workspace BootFiles Fixtures RunnerTree GrammarParity
+    BootParity)
+
+  (fn seed (params (s (ref Launch)) (t (ref ParityTotals)) (cold bool)) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (if cold
+        (body
+          (call install-image s "@/hex0" (binary (load "seed/hex0.hex"))))
+        (body
+          (var names Cursor
+            (Cursor "hex0 asm0 lisp0 blade0 blade1 blade2 blade_rel blade_rel2"))
+          (for i 0 8
+            (body
+              (let name (next-item (ref names)))
+              (let file (join "build/" name))
+              (call executable s file)
+              (call install-image s (join "@/" name) (load file))))))
+      (call compare-fed s "@/hex0" 0 (load "seed/hex0.hex") (load (path s "@/hex0")))
+      (for i 0 2
+        (body
+          (let image (select (== i 0) "@/asm0" "@/lisp0"))
+          (let input (select (== i 0) "seed/asm0.hex" "lisp/lisp0.asm"))
+          (call feed s (select (== i 0) "@/hex0" "@/asm0") (load input) 0)
+          (call require s (== (len s.errors) 0) input)
+          (when cold (body (call install-image s image s.output)))
+          (call require s (same s.output (load (path s image))) image)))
+
+      (set! t.checks (+ t.checks 3))
+      (return unit)))
+
+  (fn bootstrap (params (s (ref Launch)) (t (ref ParityTotals)) (cold bool)) unit
+    (uses linux (write s t))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call seed s t cold)
+      (let files (module-files "src"))
+      (when cold
+        (body
+          (call quiet s (args "@/lisp0 boot/boot.lisp" (args files "-o @/blade0")) 0)
+          (call chmod-image (path s "@/blade0"))
+          (set! t.checks (+ t.checks 1))))
+      (call quiet s
+        (args (quoted "@/lisp0 boot/boot.lisp @/alternate~stage~0") files) 0)
+      (call same-file s "@/blade0" "@/alternate stage 0")
+      (set! t.checks (+ t.checks 1))
+      (for i 0 2
+        (body
+          (let mode (select (== i 0) "--mode=dev" "--mode=release"))
+          (let image (select (== i 0) "@/blade1" "@/blade_rel"))
+          (let again (select (== i 0) "@/blade2" "@/blade_rel2"))
+          (when cold
+            (body
+              (let opts (args mode (args files "-o")))
+              (call quiet s (args "@/blade0" (args opts image)) 0)
+              (call quiet s (args image (args opts again)) 0)
+              (set! t.checks (+ t.checks 2))))
+          (call same-file s image again)
+          (call quiet s (args image (args "verify" again)) 0)
+          (set! t.checks (+ t.checks 1))))
+
+      (var hosts Cursor (Cursor "@/blade1 @/blade2 @/blade_rel @/blade_rel2"))
+      (for i 0 4
+        (body
+          (let host (next-item (ref hosts)))
+          (for j 0 2
+            (body
+              (let mode (select (== j 0) "--mode=dev" "--mode=release"))
+              (call remove (path s "@/round"))
+              (call quiet s (args host (args mode (args files "-o @/round"))) 0)
+              (call same-file s "@/round" (select (== j 0) "@/blade1" "@/blade_rel"))
+              (set! t.checks (+ t.checks 1))))))
+
+      (let stage (load (path s "@/blade0")))
+      (let debug (load (path s "@/blade1")))
+      (let optimized (load (path s "@/blade_rel")))
+      (call need
+        (not (or (same stage debug) (same stage optimized) (same debug optimized)))
+        "collapsed bootstrap tiers")
+      (var fixtures-list Cursor (Cursor (module-files "test/blade/parity")))
+      (while (> (len fixtures-list.data) 0)
+        (decreases (len fixtures-list.data))
+        (body
+          (let file (next-item (ref fixtures-list)))
+          (call quiet s (args "@/blade_rel check" file) 0)
+          (call execute s (args "@/blade_rel fmt" file) 0)
+          (call require s (and (== (len s.errors) 0) (same s.output (load file))) file)
+          (set! t.checks (+ t.checks 2))))
+
+      (call quiet s
+        "@/blade_rel --mode=release test/blade/parity/oracle.blade -o @/oracle" 0)
+      (set! t.checks (+ t.checks 1))
+      (return unit)))
+
+  (fn section (params (s (ref Launch)) (t (ref ParityTotals)) (name (slice u8))) unit
+    (uses linux (write s t) (read name))
+    (bounds (stack 131072) (heap 1048576) (steps 18446744073709551615))
+
+    (body
+      (call execute s
+        (args (argv 0) (args (join "parity-" name) (join "@/" (join name "-run")))) 0)
+      (var counts Cursor (Cursor s.output))
+      (set! t.checks (+ t.checks (decimal (next-item (ref counts)))))
+      (set! t.controls (+ t.controls (decimal (split (ref counts) 10))))
+      (return (end-fields counts.data))))
+
+  (fn parity (params (s (ref Launch)) (cold bool)) unit
+    (uses linux (write s))
+    (bounds (stack 950272) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var totals ParityTotals (ParityTotals 0 0))
+      (let t (ref totals))
+      (call bootstrap s t cold)
+      (call section s t "seed")
+      (call section s t "lisp")
+      (call boot-parity s t)
+      (call grammar-parity s t)
+      (call section s t "bootstrap")
+      (call count-field "parity_checks=" t.checks)
+      (call count-field "parity_controls=" t.controls)
+      (return (count-field "fixed_points=" 2)))))

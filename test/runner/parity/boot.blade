@@ -1,0 +1,158 @@
+(module BootParity
+  (export boot-parity)
+  (import NativeTest Process Workspace BootFiles Fixtures Trials)
+
+  (fn image (params (s (ref Launch)) (t (ref ParityTotals)) (files (slice u8))) unit
+    (uses linux (write s t) (read files))
+    (bounds (stack 196608) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (let file (path s "@/native"))
+      (call remove file)
+      (call quiet s (args "@/lisp0 boot/boot.lisp" (args files "-o @/native")) 0)
+      (let elf (load file))
+      (call feed s "@/oracle e 1" elf 0)
+      (call require s (same s.output elf) "boot image")
+      (set! t.checks (+ t.checks 1))
+      (return unit)))
+
+  (fn ghost
+    (params
+      (text (slice u8))
+      (mutation (slice u8))
+      (name (slice u8))
+      (value (slice u8))) (slice u8)
+    (uses linux (read text mutation name value))
+    (bounds (stack 65536) (heap 4194304) (steps 18446744073709551615))
+
+    (body
+      (var result-text (slice u8) value)
+      (when (or (same mutation name) (same mutation "all"))
+        (body
+          (set! result-text
+            (select
+              (same name "by") "replacement 99"
+              (join "(unbound replacement (probe-" (join name " 99))"))))))
+      (return (replacement text (join "$ghost_" name) result-text))))
+
+  (fn annotations (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let template (load (path s "@/ghost.blade")))
+      (var cases Cursor
+        (Cursor "base proof spec meta inv invariant decreases assert by all code"))
+      (var base (slice u8) "")
+      (for i 0 11
+        (body
+          (let kind (next-item (ref cases)))
+          (let code (same kind "code"))
+          (var text (slice u8) (replacement template "$add" (select code "39" "40")))
+          (set! text (ghost text kind "meta" "true"))
+          (set! text (ghost text kind "invariant" "(<= b.x 42)"))
+          (set! text (ghost text kind "inv" "(<= self.x 42)"))
+          (set! text (ghost text kind "spec" "(== result 42)"))
+          (set! text (ghost text kind "proof" "true"))
+          (set! text (ghost text kind "decreases" "(- 42 b.x)"))
+          (set! text (ghost text kind "assert" "(== b.x 42)"))
+          (set! text (ghost text kind "by" "simp"))
+          (call save (path s "@/ghost.blade") text)
+          (call execute s "@/blade_rel fmt @/ghost.blade" 0)
+          (call require s (== (len s.errors) 0) kind)
+          (call image s t "@/ghost.blade")
+          (call quiet s "@/native" 42)
+          (set! t.checks (+ t.checks 2))
+          (let native (load (path s "@/native")))
+          (when (== i 0) (body (set! base native)))
+          (call need (!= code (same native base)) kind)))
+
+      (return unit)))
+
+  (fn guards (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 393216) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let file (path s "@/guard.blade"))
+      (let template (load file))
+      (var expressions Cursor (Cursor (load (path s "@/guards"))))
+      (for i 0 7
+        (body
+          (call save file (replacement template "$expr" (split (ref expressions) 10)))
+          (call image s t "@/guard.blade")
+          (call quiet s "@/native" 255)
+          (set! t.controls (+ t.controls 1))))
+
+      (call end-fields expressions.data)
+      (var bad Cursor (Cursor (load (path s "@/wrong"))))
+      (for i 0 9
+        (body
+          (let message (split (ref bad) 124))
+          (call save (path s "@/wrong.blade") (split (ref bad) 10))
+          (call remove (path s "@/native"))
+          (call execute s "@/lisp0 boot/boot.lisp @/wrong.blade -o @/native" 1)
+          (call require s (has s.errors message) message)
+          (call no-output s (path s "@/native"))
+          (set! t.controls (+ t.controls 1))))
+
+      (return (end-fields bad.data))))
+
+  (fn vectors (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call image s t "test/boot/features.blade")
+      (call quiet s (join "@/native" (repeat-text " arg" 31)) 71)
+      (set! t.checks (+ t.checks 1))
+      (call image s t "test/boot/quicksort.blade test/boot/sort.blade")
+      (var sizes Cursor (Cursor "0 1 2 7 64 127 256"))
+      (for i 0 7
+        (body
+          (let n (next-item (ref sizes)))
+          (for j 0 3
+            (body
+              (let op (select (== j 0) "a" (select (== j 1) "b" "u")))
+              (let cmd (args "@/oracle" (args op n)))
+              (call execute s (args cmd (select (== j 1) "42" "")) 0)
+              (let input (snapshot s.output))
+              (var expected (slice u8) input)
+              (when (== j 2)
+                (body
+                  (call execute s (args "@/oracle s" n) 0)
+                  (set! expected (snapshot s.output))))
+              (call compare-fed s "@/native" 0 input expected)
+              (set! t.checks (+ t.checks 1))))))
+
+      (call image s t "test/boot/sha256.blade")
+      (var hashes Cursor (Cursor (fetch s "@/hashes")))
+      (for i 0 2
+        (body
+          (let op (next-item (ref hashes)))
+          (let n (next-item (ref hashes)))
+          (let want (hex-bytes (split (ref hashes) 10)))
+          (call execute s (args "@/oracle" (args op n)) 0)
+          (call compare-fed s "@/native" 0 (snapshot s.output) want)
+          (set! t.checks (+ t.checks 1))))
+
+      (call end-fields hashes.data)
+      (call execute s "@/oracle b 56 0" 0)
+      (call compare-fed s "@/native" 1 (snapshot s.output) "")
+      (set! t.controls (+ t.controls 1))
+      (return unit)))
+
+  (fn boot-parity (params (s (ref Launch)) (t (ref ParityTotals))) unit
+    (uses linux (write s t))
+    (bounds (stack 851968) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/parity/boot.sources")
+      (call image s t "@/tag.blade")
+      (call quiet s "@/native" 251)
+      (call annotations s t)
+      (call guards s t)
+      (call image s t "@/edges.blade")
+      (call quiet s "@/native" 42)
+      (set! t.checks (+ t.checks 2))
+      (return (vectors s t)))))

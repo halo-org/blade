@@ -6,6 +6,7 @@ case $0 in */*) cd "${0%/*}" ;; esac
 mutation_groups='mutations mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri'
 case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
+    1:--parity-cold) groups=parity_cold ;;
     1:--dst) groups=dst_keep ;;
     1:--isa-bench) groups=isa_bench ;;
     1:--cli) groups='cli_checks' ;;
@@ -14,7 +15,7 @@ case $#:${1:-} in
     *:--witness) groups= ;;
     1:--full) groups="core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
                      audits caches replay schedules compiler $mutation_groups parity targets checksums" ;;
-    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--dst|--isa-bench|--mutations|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
+    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--dst|--isa-bench|--parity-cold|--mutations|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
 esac
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
@@ -65,7 +66,6 @@ run() {
         printf 'FAIL %s: missing check count: %s\n' "$name" "$output" >&2
         exit 1
     fi
-    case $1 in ./test/blade/check_*.sh) : >"$tmp/${1##*/}.ran" ;; esac
     total=$((total + count))
     printf 'ok  %-24s %6d\n' "$name" "$count"
 }
@@ -76,6 +76,11 @@ check() {
         *) run "$2" "$3" "$tmp/matrix" "$1" "$tmp/$1" ;;
     esac
     : >"$tmp/$1.ran"
+}
+
+parity_cold() {
+    check cold 'boot/grammar parity' 'parity_checks parity_controls'
+    printf '%s\n' "$output"
 }
 
 dst_keep() {
@@ -90,11 +95,7 @@ isa_bench() {
 
 # Native tables share a verified runner, not a workspace or output image.
 native() {
-    case $1 in
-        multimodule|conditional|native_elf) runner=$tmp/matrix ;;
-        *) runner=$tmp/runner ;;
-    esac
-    run "$2" "$3" "$runner" "$1" "$tmp/$1"
+    run "$2" "$3" "$tmp/runner" "$1" "$tmp/$1"
     : >"$tmp/$1.ran"
 }
 
@@ -116,11 +117,11 @@ common() {
     native seed 'hex0/asm0' seed_checks
     native lisp_boot 'Lisp0/boot' 'lisp_checks identical_erased native_runs'
     run 'native dev/release' 'checks controls' ./test_native.sh build
-    native multimodule 'multi-module proofs' 'checks controls cert_flips'
+    check multimodule 'multi-module proofs' 'checks controls cert_flips'
     native generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
     native generic_types 'generic data types' 'datatype_comparisons datatype_controls'
     native ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
-    native conditional 'conditional compilation' 'manifest_checks manifest_controls'
+    check conditional 'conditional compilation' 'manifest_checks manifest_controls'
     native sans_io 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls'
     check isa 'x86-64 ISA' 'checks negative_controls'
     run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
@@ -270,7 +271,7 @@ caches() {
 replay() {
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
     check elf_profile 'ELF profile' 'profile_rows profile_controls'
-    native native_elf 'native ELF audit' native_audit_checks
+    check native_elf 'native ELF audit' native_audit_checks
     native width_guard 'integer widths' width_checks
     check tval_units 'native audit units' tval_unit_checks
     check verify_sweep 'native audit sweep' 'certified_images gap_cases tampered_images'
@@ -313,7 +314,7 @@ compiler() {
 
 parity() {
     check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
-    run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build --runner "$tmp/runner" --matrix "$tmp/matrix"
+    check boot_grammar 'boot/grammar parity' 'parity_checks parity_controls'
     native rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
     native boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
     native decisions 'cond and match' 'decision_checks decision_controls'
@@ -414,7 +415,7 @@ done
 if [ "${1:-}" = --full ]; then
     for suite in projections multimodule conditional native_elf diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         dst dst_dag consensus cache elf_profile tval_units verify_sweep portable html_template effects_demo \
-        isa std_stress frontend_fuzz diff_fuzz kernel_fuzz \
+        ceilings boot_grammar isa std_stress frontend_fuzz diff_fuzz kernel_fuzz \
         loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
         std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties bytering scoreboard compiler_units; do
@@ -431,7 +432,7 @@ if [ "${1:-}" = --full ]; then
     done
     set +f
     for suite in test/blade/check_*.sh; do
-        if [ -x "$suite" ] && [ ! -f "$tmp/${suite##*/}.ran" ]; then
+        if [ -x "$suite" ]; then
             echo "FAIL omitted suite: $suite" >&2
             exit 1
         fi
