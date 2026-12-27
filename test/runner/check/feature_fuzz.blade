@@ -1,0 +1,378 @@
+(module FeatureFuzz
+  (export feature-fuzz)
+  (import Process NativeTest BootFiles LibraryCases Fixtures Workspace PortableChecks)
+
+  (const Pipeline (slice u8) "test/runner/fixtures/generated/pipeline.blade")
+
+  (const Rows (slice u8) "test/runner/fixtures/generated/rows.blade")
+
+  (const Driver (slice u8) "test/runner/fixtures/generated/run_rows.blade")
+
+  (const Sequence (slice u8) "src/std/collections/seq.blade")
+
+  (struct Totals
+    (samples u64)
+    (runs u64)
+    (verified u64)
+    (rejected u64)
+    (traps u64))
+
+  (fn fill (params (bytes (mut-slice u8)) (seed u64)) unit
+    (uses (write bytes))
+    (bounds (stack 128) (steps 131072))
+
+    (body
+      (let (mut state) (type u64 (+ seed 0x542192ed1618a375)))
+      (for i 0 (len bytes)
+        (body
+          (set! state (^ state (<< state 13)))
+          (set! state (^ state (>> state 7)))
+          (set! state (^ state (<< state 17)))
+          (set! (at bytes i) (u8 (>> state 24)))))
+
+      unit))
+
+  (fn tier (params (i u64)) (slice u8)
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (cond
+        (on (== i 0) "build/blade1 --internal-dev")
+        (on (== i 1) "build/blade_rel --internal-release")
+        (on (== i 2) "build/blade_rel build")
+        "build/blade_rel trace")))
+
+  (fn native
+    (params (s (ref Launch)) (totals (ref Totals)) (mode u64) (files (slice u8))) unit
+    (uses linux (write s totals) (read files))
+    (bounds (stack 131072) (heap 524288) (steps 1152921504606846976))
+
+    (body
+      (build-image s (args (tier mode) files) "@/program")
+      (when (!= mode 1)
+        (body
+          (verify-both s "@/program" 0)
+          (set! totals.verified (+ totals.verified 2))))
+      unit))
+
+  (fn deny
+    (params
+      (s (ref Launch))
+      (totals (ref Totals))
+      (files (slice u8))
+      (code u64)
+      (reason (slice u8))) unit
+    (uses linux (write s totals) (read files reason))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (let (mut baseline) (type (slice u8) ""))
+      (for mode 0 4
+        (body
+          (let cmd (args (tier mode) files))
+          (reject s cmd code (select (== code 53) "steps budget: main" reason))
+          (when (== mode 0) (body (set! baseline (join s.errors ""))))
+          (require s
+            (and (== (len s.output) 0) (has s.errors reason) (same baseline s.errors))
+            cmd)
+          (set! totals.rejected (+ totals.rejected 1))))
+
+      unit))
+
+  (fn variant (params (data (slice u8)) (mode u64) (weight u64) (offset u64)) (slice u8)
+    (uses linux (read data))
+    (bounds (stack 32768) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let scaled
+        (replacement data "(+ 7 11)" (join "(+ 7 " (join (number (- weight 7)) ")"))))
+      (let (mut src)
+        (replacement scaled "Weight) 57" (join "Weight) " (number offset))))
+      (when (!= (& mode 1) 0)
+        (body
+          (set! src (replacement src "(>= v cut)" "(< v cut)"))))
+      (when (!= (& mode 2) 0)
+        (body
+          (set! src (replacement src "(^ v mask)" "(+ v mask)"))))
+      (when (!= (& mode 4) 0)
+        (body
+          (set! src (replacement src "(+ (* acc weight)" "(^ (* acc weight)"))))
+      (when (!= (& mode 8) 0) (body (set! src (replacement src "(> a b)" "(< a b)"))))
+      src))
+
+  (fn reference (params (row (slice u8)) (mode u64) (weight u64) (offset u64)) u64
+    (bounds (stack 1024) (steps 65536))
+
+    (body
+      (let key (u64 (at row 19)))
+      (let width (u64 (at row 1)))
+      (assert (< width 16))
+      (let (mut values) (type (array u8 16)))
+      (let (mut first) (type u64 width))
+      (let (mut count) (type u64 0))
+      (let (mut hash) (type u64 key))
+      (for i 0 width
+        (body
+          (let byte (at row (+ 2 i)))
+          (when (== (< byte (at row 0)) (!= (& mode 1) 0))
+            (body
+              (when (== count 0) (body (set! first i)))
+              (let mask (at row 18))
+              (let item (u8 (if (== (& mode 2) 0) (^ byte mask) (+ byte mask))))
+              (set! (at values count) item)
+              (set! count (+ count 1))
+              (let base (* hash weight))
+              (set! hash (if (== (& mode 4) 0) (+ base item) (^ base item)))))))
+
+      (let (mut checksum) (type u64 0))
+      (for i 0 count
+        (body
+          (for j (+ i 1) count
+            (body
+              (let a (at values i))
+              (let b (at values j))
+              (when (if (== (& mode 8) 0) (> a b) (< a b))
+                (body
+                  (set! (at values i) b)
+                  (set! (at values j) a)))))
+
+          (set! checksum (+ (* 17 checksum) (at values i)))))
+
+      (let left (+ hash (& (+ (* width weight) offset) 255)))
+      (let right (^ key left))
+      (let (mut payload) (type u64 0))
+      (when (== (% key 4) 1) (body (set! payload (& right 0xffffffff))))
+      (when (== (% key 4) 2) (body (set! payload (+ left right))))
+      (when (== (% key 4) 3) (body (set! payload (at values (% (at row 20) 16)))))
+      (+ checksum first count left right (* payload 257))))
+
+  (fn compare-rows
+    (params (s (ref Launch)) (totals (ref Totals)) (answers (array u64 64))) unit
+    (uses linux (read s answers) (write totals))
+    (bounds (stack 131072) (steps 1152921504606846976))
+
+    (body
+      (require s
+        (and (== (len s.output) 512) (== (len s.errors) 0)) "pipeline output size")
+      (for i 0 64
+        (body
+          (let pos (* i 8))
+          (require s
+            (same (window s.output pos 8) (window (view-as u8 answers) pos 8))
+            "pipeline reference")
+          (set! totals.samples (+ totals.samples 1))))
+
+      (set! totals.runs (+ totals.runs 1))
+      unit))
+
+  (fn pipelines (params (s (ref Launch)) (totals (ref Totals))) unit
+    (uses linux (write s totals))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (canonical s Pipeline)
+      (let template (load Pipeline))
+      (let (mut faults)
+        (type Cursor (Cursor (load "test/runner/check/feature_faults.cases"))))
+      (let (mut input) (type (array u8 2048)))
+      (let (mut answers) (type (array u64 64)))
+      (let (mut digest) (type u64 14695981039346656037))
+      (for mode 0 16
+        (body
+          (let weight (+ 18 (* mode 17)))
+          (let offset (+ 56 (* mode 13)))
+          (let src (variant template mode weight offset))
+          (save (path s "@/generated") src)
+          (execute s "build/blade_rel fmt @/generated" 0)
+          (save (path s "@/mix") s.output)
+          (canonical s "@/mix")
+          (fill input (+ (* weight 65537) offset))
+          (for i 0 64
+            (body
+              (let row (window input (* i 32) 32))
+              (set! (at row 1) (% i 16))
+              (set! (at row 19) (+ (& (at row 19) 252) (u8 (/ i 16))))
+              (when (== (% i 3) 0) (body (set! (at row 0) (at row 2))))
+              (set! (at answers i) (reference row mode weight offset))
+              (set! digest (^ (* digest 1099511628211) (at answers i)))))
+
+          (for kind 0 4
+            (body
+              (native s totals kind (args Sequence "@/mix"))
+              (feed s "@/program" input 0)
+              (compare-rows s totals answers)))
+
+          (let (mut fault) (type Cursor (Cursor (split (ref faults) 10))))
+          (let code (decimal (split (ref fault) 124)))
+          (let reason (split (ref fault) 124))
+          (let match-text (split (ref fault) 124))
+          (save (path s "@/bad") (replacement src match-text fault.data))
+          (deny s totals (args Sequence "@/bad") code reason)))
+
+      (need (== (len faults.data) 0) "stale generated control")
+      (need (== digest 0xfea7e9034ac9dcd7) "unexpected feature corpus fingerprint")
+      unit))
+
+  (fn row-program (params (base (slice u8)) (mode u64) (bias u64) (offset u64))
+    (slice u8)
+    (uses linux (read base))
+    (bounds (stack 32768) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let n
+        (replacement base "(+ 17 3)" (join "(+ 17 " (join (number (- bias 17)) ")"))))
+      (let (mut src)
+        (replacement n "(+ i 23)" (join "(+ i " (join (number offset) ")"))))
+      (when (!= (& mode 1) 0) (body (set! src (replacement src "(^ x y)" "(+ x y)"))))
+      (when (!= (& mode 2) 0)
+        (body
+          (set! src (replacement src "(+ v delta)" "(^ v delta)"))))
+      src))
+
+  (fn run-request
+    (params
+      (s (ref Launch))
+      (totals (ref Totals))
+      (backend u64)
+      (cmd (slice u8))
+      (request (slice u8))
+      (expected (slice u8))) unit
+    (uses linux (write s totals) (read cmd request expected))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
+
+    (body
+      (let portable (>= backend 4))
+      (let fail (== (len expected) 0))
+      (let status (if fail (if portable 67 255) 0))
+      (feed s cmd (if portable request (rest request 24)) status)
+      (require s (same s.output expected) "generated return and memory mismatch")
+      (if (and (== backend 4) (not fail))
+        (body
+          (require s (> (decimal s.errors) 0) "missing ARM instruction count"))
+        (body
+          (require s (== (len s.errors) 0) "unexpected generated runtime diagnostic")))
+      (if fail
+        (body
+          (set! totals.traps (+ totals.traps 1)))
+        (body
+          (set! totals.runs (+ totals.runs 1))))
+      unit))
+
+  (fn row-requests
+    (params
+      (s (ref Launch))
+      (totals (ref Totals))
+      (backend u64)
+      (cmd (slice u8))
+      (mode u64)
+      (bias u64)
+      (offset u64)) unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let (mut header) (type (array u32 6)))
+      (set! (at header 0) 32768)
+      (set! (at header 1) 4)
+      (set! (at header 3) 32)
+      (set! (at header 4) 32768)
+      (set! (at header 5) 32)
+      (for case-id 0 6
+        (body
+          (let index (select (== case-id 5) (u64 255) case-id))
+          (set! (at header 2) index)
+          (let (mut words) (type (array u32 8)))
+          (let bytes (view-as u8 words))
+          (fill bytes (+ (* mode 149) index))
+          (set! (at bytes 0) index)
+          (set! (at words 1) 0xffffffff)
+          (set! (at words 3) 0x80000000)
+          (let packet (join (view-as u8 header) (view-as u8 words)))
+          (let (mut result) (type (array u32 1)))
+          (let (mut expected) (type (slice u8) ""))
+          (when (< index 4)
+            (body
+              (let tag (u32 (at (view-as u8 words) (* 8 index))))
+              (let field-index (+ (* 2 index) 1))
+              (let value (at words field-index))
+              (let delta (u32 (& (+ offset index) 255)))
+              (let adjusted (select (== (& mode 2) 0) (+ value delta) (^ value delta)))
+              (let update (select (== (& mode 1) 0) (^ adjusted tag) (+ adjusted tag)))
+              (let flag (u8 (+ (u64 tag) bias)))
+              (set! (at (view-as u8 words) (* 8 index)) flag)
+              (set! (at words field-index) update)
+              (set! (at result 0) (+ (u32 flag) update))
+              (set! expected (join (view-as u8 result) (view-as u8 words)))))
+          (run-request s totals backend cmd packet expected)))
+
+      unit))
+
+  (fn row-checks (params (s (ref Launch)) (totals (ref Totals)) (node (slice u8))) unit
+    (uses linux (write s totals) (read node))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (canonical s Rows)
+      (canonical s Driver)
+      (let base (load Rows))
+      (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
+      (build-image s
+        "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
+        "@/validate")
+      (let host (args node "test/runner/fixtures/targets/target.mjs @/wasm32"))
+      (for mode 0 4
+        (body
+          (let bias (+ 20 (* mode 83)))
+          (let offset (+ 71 (* mode 61)))
+          (let src (row-program base mode bias offset))
+          (save (path s "@/rows") src)
+          (save
+            (path s "@/native")
+            (replacement src "(export run)" "(export run Entry)"))
+          (for kind 0 4
+            (body
+              (native s totals kind (args "--nonfunc @/native" Driver))
+              (row-requests s totals kind "@/program" mode bias offset)))
+
+          (target s "arm64" "@/rows")
+          (remove (path s "@/arm"))
+          (execute s "@/sim @/arm64 @/arm --count" 0)
+          (row-requests s totals 4 "@/arm" mode bias offset)
+          (target s "wasm32" "@/rows")
+          (execute s "@/validate @/wasm32" 0)
+          (set! totals.verified (+ totals.verified 1))
+          (when (> (len node) 0)
+            (body
+              (row-requests s totals 5 host mode bias offset)))))
+
+      (let driver
+        (replacement (load Driver) "(steps 16384)" "(steps 18446744073709551615)"))
+      (let loops
+        "(for i 0 4294967296 (body (for j 0 4294967296 (body)))) (let (mut rows)")
+      (save (path s "@/overflow") (replacement driver "(let (mut rows)" loops))
+      (deny s totals "--nonfunc @/native @/overflow" 53
+        "required step product overflows u64")
+      unit))
+
+  (fn feature-fuzz (params (s (ref Launch)) (node (slice u8))) unit
+    (uses linux (write s) (read node))
+    (bounds (stack 524288) (heap 805306368) (steps 18446744073709551615))
+
+    (body
+      (let (mut totals) (type Totals))
+      (pipelines s (ref totals))
+      (row-checks s (ref totals) node)
+      (let with-v8 (> (len node) 0))
+      (need
+        (and
+          (== totals.samples 4096)
+          (== totals.runs (select with-v8 160 144))
+          (== totals.verified 124)
+          (== totals.rejected 68)
+          (== totals.traps (select with-v8 48 40))) "generated feature check counts")
+      (count-field "feature_samples=" totals.samples)
+      (count-field "feature_runs=" totals.runs)
+      (count-field "feature_verified=" totals.verified)
+      (count-field "feature_rejections=" totals.rejected)
+      (count-field "feature_traps=" totals.traps)
+      unit)))
