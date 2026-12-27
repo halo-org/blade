@@ -145,6 +145,27 @@ cat >"$d/type_err.blade" <<'EOF'
 EOF
 expect_diag type-mismatch 21 'error[E021]:' "expected 'u64', found 'bool'" ':2:' '^' -- build "$d/type_err.blade" -o "$d/out.elf"
 
+# Check both index lowering paths, len and a buffer in a non-first position.
+while read -r mode column found token statement; do
+    cat >"$d/buffer.blade" <<BLADE
+(module A (export main) (import)
+  (struct Point (x u64))
+  (fn main (params) u64 (bounds (stack 512) (steps 512))
+    (body
+      (let count (u32 3))
+      (let point (Point 9))
+      $statement)))
+BLADE
+    expect_diag "buffer-$column" 20 "error[E020]: expected slice or array value, found '$found'" \
+        "buffer.blade:7:$column" "^ requires a '(slice T)'" "Core check failed: $token" \
+        -- "$mode" "$d/buffer.blade" -o "$d/out.elf"
+done <<'EOF_CASES'
+build           20 u32   count (return (len count))
+--mode=dev      19 bool  true  (return (at true 0))
+--mode=release  12 u32   count (put count 0 1) (return 0)
+build           32 Point point (return (len (view-as u8 point)))
+EOF_CASES
+
 cat >"$d/arity_err.blade" <<'EOF'
 (module Ar (export main) (import)
   (fn add2 (params (a u64) (b u64)) u64 (bounds (stack 64) (steps 64)) (body (return (+ a b))))

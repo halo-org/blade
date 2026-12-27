@@ -411,6 +411,19 @@
       (call exit-group status)
       (return unit)))
 
+  (fn die-slice (params (c (ref Driver)) (id u64) (found u64)) unit
+    (uses linux (read c))
+    (bounds (stack 672) (steps 1073741824))
+
+    (body
+      (call diag-write "error[E020]: expected slice or array value, found '")
+      (call write-type c found)
+      (call diag-write "'\n")
+      (call diag-node c id "requires a '(slice T)', '(mut-slice T)', or '(array T N)'")
+      (call die-note-core c id)
+      (call exit-group 20)
+      (return unit)))
+
   (fn die-type
     (params
       (c (ref Driver))
@@ -714,8 +727,6 @@
         "unsupported type form \nnot a valid Blade Core type")
       (call describe c i status 19 false
         "function stack frame exceeds 1 MiB limit\nframe allocation too large")
-      (call describe c i status 20 false
-        "expected slice or array value\nrequires a '(slice T)', '(mut-slice T)', or '(array T N)'")
       (call describe c i status 21 true "type mismatch at \nincompatible type here")
       (call describe c i status 22 false
         "too many local variables in function\nexceeded local binding capacity")
@@ -2563,47 +2574,46 @@
       (call result-slot c id off)
       (return (+ 0x300000 t))))
 
-  (fn unpack (params (c (ref Driver)) (t u64)) u64
+  (fn unpack (params (c (ref Driver)) (id u64) (t u64) (push bool)) u64
     (uses (write c))
-    (bounds (stack 1024) (steps 2199023255552))
+    (bounds (stack 736) (steps 2199023255552))
 
     (body
       (let o c.out)
-      (when (or (== (shape t) 4) (== (shape t) 5))
-        (body
-          (call byte o 0xba)
-          (call le o (>> t 24) 4)
-          (return (elem t))))
-      (when (not (descriptor t)) (body (call die c 0 20)))
-      (call le o 0x008b4808508b48 7)
-      (return (elem t))))
-
-  (fn push-index (params (c (ref Driver)) (t u64)) u64
-    (uses (write c))
-    (bounds (stack 1080) (steps 4398046511104))
-
-    (body
-      (let o c.out)
-      (when (or c.tuned (and (not (descriptor t)) (>= (>> t 24) 2147483648)))
-        (body
-          (let item (unpack c t))
-          (when (not c.tuned) (body (call le o 0x5052 2)))
-          (return item)))
       (if (descriptor t)
         (body
-          (call le o 0x30ff0870ff 5))
+          (if push
+            (body
+              (call le o 0x30ff0870ff 5))
+            (body
+              (call le o 0x008b4808508b48 7))))
         (body
-          (when (and (!= (shape t) 4) (!= (shape t) 5)) (body (call die c 0 20)))
+          (let sh (shape t))
+          (when (and (!= sh 4) (!= sh 5)) (body (call die-slice c id t)))
           (let n (>> t 24))
-          (if (< n 128)
+          (if (and push (< n 2147483648))
             (body
-              (call byte o 0x6a)
-              (call byte o n))
+              (if (< n 128)
+                (body
+                  (call byte o 0x6a)
+                  (call byte o n))
+                (body
+                  (call byte o 0x68)
+                  (call le o n 4)))
+              (call byte o 0x50))
             (body
-              (call byte o 0x68)
-              (call le o n 4)))
-          (call byte o 0x50)))
+              (call byte o 0xba)
+              (call le o n 4)
+              (when push (body (call le o 0x5052 2)))))))
       (return (elem t))))
+
+  (fn unpack-local (params (c (ref Driver)) (id u64)) unit
+    (uses (write c))
+    (bounds (stack 1168) (steps 8796093022208))
+
+    (body
+      (call unpack c id (location c id true) false)
+      (return unit)))
 
   (meta store-conversion
     "A scalar store already truncates to its declared width. Skip redundant extensions in the frame profile, but keep conversions for register consumers, including tuned initializers. Descriptor conversion and all type checks still apply to stores.")
@@ -2622,7 +2632,7 @@
         (body
           (when (== (shape from) 4)
             (body
-              (call pack c id (unpack c from))
+              (call pack c id (unpack c id from false))
               (return t)))
           (when (and (== (shape t) 2) (descriptor from)) (body (return t)))))
       (when (or (or (== t 1) (== from 1)) (or (== t 10) (== from 10)))
@@ -3846,7 +3856,7 @@
       (when (!= k 18) (body (call die c id 26)))
       (let short (reg-index c ty idx))
       (var item u64 (elem ty))
-      (when (not short) (body (set! item (push-index c ty))))
+      (when (not short) (body (set! item (unpack c base ty (not c.tuned)))))
       (let fast (or (or short early) (!= (simple-index c idx) 0)))
       (when (not fast)
         (body
@@ -5000,7 +5010,7 @@
       (let p (+ arg 1))
       (let o c.out)
       (call read-location c p true 8 false)
-      (call unpack c (location c arg true))
+      (call unpack-local c arg)
       (call le o 0x798d48c68948 6)
       (call byte o n)
       (call le o 0x77d73948c031 6)
@@ -5074,7 +5084,7 @@
 
       (let o c.out)
       (call read-location c p true 8 false)
-      (call unpack c (location c arg true))
+      (call unpack-local c arg)
       (call le o 0xd13948 3)
       (call trap-edge c 0x830f)
       (call le o 0x083c80 3)
@@ -5329,7 +5339,7 @@
         (body
           (set! o.used saved)
           (return false)))
-      (call unpack c (location c arg true))
+      (call unpack-local c arg)
       (let lookup
         (and
           (and (>= limit 256) (cold-room c))
@@ -5797,7 +5807,10 @@
                 (body
                   (call arity c x (next c x) 1)
                   (let ty (expression c (+ x 1)))
-                  (when (or (and (== nr 0) (== (shape ty) 2)) (!= (unpack c ty) 2))
+                  (when
+                    (or
+                      (and (== nr 0) (== (shape ty) 2))
+                      (!= (unpack c (+ x 1) ty false) 2))
                     (body
                       (call die c x 43))))
                 (body
@@ -5857,7 +5870,7 @@
       (when (equal s "be32")
         (body
           (call arity c id end 2)
-          (when (!= (unpack c (expression c a)) 2) (body (call die c a 27)))
+          (when (!= (unpack c a (expression c a) false) 2) (body (call die c a 27)))
           (call le o 0x03ea8348 4)
           (call trap-edge c 0x820f)
           (call le o 0x5052 2)
@@ -5884,7 +5897,7 @@
           (let n (- end a))
           (when (or (== n 0) (> n 65536)) (body (call die c id 17)))
           (let ty (+ 0x400004 (<< n 24)))
-          (call unpack c (table-value c id ty))
+          (call unpack c id (table-value c id ty) false)
           (call result-slot c id (stash c ty))
           (return ty)))
       (when (equal s "select")
@@ -5951,7 +5964,7 @@
           (call arity c id end 2)
           (let ty (resolve-type c a))
           (let base (expression c b))
-          (let orig (unpack c base))
+          (let orig (unpack c b base false))
           (call le o 0xd26948 3)
           (call le o (width c orig) 4)
           (call le o 0xb9d231d0894850 7)
@@ -5964,7 +5977,7 @@
         (body
           (call arity c id end 3)
           (let base (expression c a))
-          (let item (unpack c base))
+          (let item (unpack c a base false))
           (call le o 0x5052 2)
           (call prefix-push c 2)
           (call expression c b)
@@ -6025,7 +6038,7 @@
           (let ty (expression c b))
           (call prefix-pop c 1)
           (when (and (equal s "read") (== (shape ty) 2)) (body (call die c b 43)))
-          (let item (unpack c ty))
+          (let item (unpack c b ty false))
           (call le o 0xd26948 3)
           (call le o (width c item) 4)
           (call le o 0x5fc68948 4)
@@ -6043,7 +6056,9 @@
           (call prefix-push c 1)
           (let buf (expression c b))
           (call prefix-pop c 1)
-          (when (or (== (shape buf) 2) (!= (unpack c buf) 5)) (body (call die c b 43)))
+          (when (or (== (shape buf) 2) (!= (unpack c b buf false) 5))
+            (body
+              (call die c b 43)))
           (call le o 0x02fa8348 4)
           (call trap-edge c 0x820f)
           (call le o 0x5fc68948 4)
@@ -6055,7 +6070,7 @@
           (call expression c a)
           (call byte o 0x50)
           (call prefix-push c 1)
-          (call unpack c (expression c b))
+          (call unpack c b (expression c b) false)
           (call prefix-pop c 1)
           (call byte o 0x50)
           (let flags (next c b))
@@ -6172,7 +6187,7 @@
             (body
               (call literal c (>> t 24))
               (return 5)))
-          (when (not (descriptor t)) (body (call die c 0 20)))
+          (when (not (descriptor t)) (body (call die-slice c a t)))
           (call le o 0x08408b48 4)
           (return 5)))
       (when (or (== k TokOn) (== k TokCase)) (body (return (apply c id (next c id)))))
@@ -6863,7 +6878,7 @@
       (for i 0 2
         (invariant (<= i 2))
         (body
-          (call unpack c (location c (at vars (+ 23 i)) true))
+          (call unpack-local c (at vars (+ 23 i)))
           (call le o 0xfa8148 3)
           (call le o count 4)
           (put slow i (jump c 0x820f))
@@ -7154,7 +7169,7 @@
       (when (== n 0) (body (return 0)))
       (let o c.out)
       (call read-location c (+ id 2) true 8 false)
-      (call unpack c (location c (+ id 1) true))
+      (call unpack-local c (+ id 1))
       (call le o 0x798d48 3)
       (call byte o n)
       (call le o 0xd73948 3)
@@ -7254,7 +7269,7 @@
         (body
           (return false)))
       (let o c.out)
-      (call unpack c (location c src true))
+      (call unpack-local c src)
       (call mov o 1 index)
       (call le o 0xbe48 2)
       (call le o bound 8)
@@ -7312,7 +7327,7 @@
       (call le o 0xf981 2)
       (call le o limit 4)
       (let empty (jump c 0x830f))
-      (call unpack c (location c source true))
+      (call unpack-local c source)
       (let top o.used)
       (call le o 0xd13948 3)
       (call trap-edge c 0x830f)
@@ -7378,7 +7393,7 @@
       (call le o 0xf981 2)
       (call le o limit 4)
       (let empty (jump c 0x830f))
-      (call unpack c (location c source true))
+      (call unpack-local c source)
       (let lookup
         (and (and (>= limit 256) (cold-room c)) (== (machine-policy c c.current) 0)))
       (when (not lookup)
@@ -7502,7 +7517,7 @@
                 (body
                   (set! t (elem ty)))
                 (body
-                  (set! t (push-index c ty))))
+                  (set! t (unpack c a ty (not c.tuned)))))
               (let fast (or short (!= (simple-index c b) 0)))
               (when (not fast)
                 (body
@@ -7652,7 +7667,7 @@
             (body
               (if (== c.loop-id id)
                 (body
-                  (call unpack c (location c (+ id 4) true))
+                  (call unpack-local c (+ id 4))
                   (set! c.loop-data (stash c 5))
                   (call le o 0xd08948 3))
                 (body
@@ -7788,7 +7803,7 @@
               (set! key (| key (<< (u64 (at data i)) (* i 8))))))))
       (let o c.out)
       (call read-location c pos true 8 false)
-      (call unpack c (location c arg true))
+      (call unpack-local c arg)
       (call le o 0x798d48 3)
       (call byte o n)
       (call le o 0xd73948 3)
