@@ -165,7 +165,7 @@ def tag(token):
         return SIMPLE[token[1:-1]].title()
     assert token.startswith('"('), token
     name = token[2:-1]
-    return OPERATORS.get(name, name).replace('!', '').replace('-', '_').title()
+    return OPERATORS.get(name, name).replace('!', '').title().replace('-', '')
 
 
 def check_tables(grammar):
@@ -190,9 +190,9 @@ def check_tables(grammar):
         slots[h] = chr(40+i)
     assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
     assert int(constants['BadToken']) == len(grammar.terms)
-    for name, value in constants.items():
-        if name.startswith('Tok'):
-            assert name == 'Tok' + tag(grammar.terms[int(value)])
+    kinds, = [d for d in lex[4:] if d[:2] == ('enum', 'Tok')]
+    assert kinds[2] == 'u32'
+    assert kinds[3:] == tuple((tag(t), str(i)) for i, t in enumerate(grammar.terms))
     # Sparse triples: column equivalence class, child, resume state.
     rows = grammar.machine()
     prediction, = [d for d in parser[4:] if d[:2] == ('meta', 'prediction')]
