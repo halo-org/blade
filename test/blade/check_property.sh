@@ -42,15 +42,23 @@ positive() {
 negative() {
     change "$1" "$2" <"$source" >"$d/candidate.blade"
     property_image "$d/bad" "$d/candidate.blade"
-    printf 'error[E-PROPERTY]: %s --replay 1 expected=%s actual=%s %s\n' \
-        "$label" "$3" "$4" "$5" >"$d/expected"
+    first=${6:-1}
+    printf 'error[E-PROPERTY]: %s --replay %s expected=%s actual=%s %s\n' \
+        "$label" "$first" "$3" "$4" "$5" >"$d/expected"
     status 1 "$d/bad" >"$d/log"
     if ! cmp "$d/expected" "$d/log"; then
         cat "$d/log" >&2
         fail "$source: unexpected counterexample for $2"
     fi
     rejected=$((rejected+1))
-    status 1 "$d/bad" --replay 0000000000000001 >"$d/replayed"
+    if [ "$first" != 1 ]; then
+        status 0 "$d/bad" --replay 1 >"$d/replayed"
+        [ ! -s "$d/replayed" ] || fail "$source: unexpected failure before seed $first"
+        replays=$((replays+1))
+    fi
+    padded=$first
+    while [ "${#padded}" -lt 16 ]; do padded=0$padded; done
+    status 1 "$d/bad" --replay "$padded" >"$d/replayed"
     cmp "$d/log" "$d/replayed"
     replays=$((replays+1))
 }
@@ -102,13 +110,56 @@ negative '(> b 13)' '(>= b 13)' 2 1 "$initial 0 13 0"
 negative '(and inside (not c.inside))' '(and c.inside (not inside))' 1 0 "$initial 0"
 negative '(+ c.bytes size)' 'size' 10 1 "$initial 0 0 0 0 0 0 0 0 0 0"
 
+# Link one edited library explicitly. The remaining imports, seed stream,
+# reference machines and deletion-minimality check are identical every time.
+positive machines
+harness=$source
+initial='initial=empty trace:'
+source=src/std/ring.blade label=ring
+negative '(put r.slots tail x)' '(put r.slots tail 0)' 1 0 "$initial push 1"
+negative '(when (== size 64)' '(when (>= size 63)' 1 0 "$initial push-range:0..63"
+negative '(return (Value x))' '(return (Empty))' 1 0 "$initial push 0 pop"
+negative '(let next (& (+ head 1) 63))' '(let next (& (+ head 2) 63))' \
+    1 0 "$initial push 0 push 1 pop"
+
+source=src/std/slab.blade label=slab
+negative '(return (Allocated page))' '(return (Allocated mask))' 2 3 "$initial alloc:3"
+negative '(set! used.mask (^ mask bit))' '(set! used.mask mask)' 0 1 "$initial alloc free 0"
+negative '(when (>= page 64)' '(when (>= page 63)' 1 0 "$initial alloc:64 free 63"
+negative '(return (Full))' '(return (Allocated 0))' 0 1 "$initial alloc:65"
+
+source=src/std/timer.blade label=timers
+negative '(when (> (at q.deadlines slot) now)' '(when (>= (at q.deadlines slot) now)' \
+    1 0 "$initial schedule 0 pop-at 0"
+negative '(< (at q.handles a) (at q.handles b))' '(> (at q.handles a) (at q.handles b))' \
+    1 2 "$initial schedule 1 schedule 1 pop-at 1"
+negative '(let tag (at q.tags slot))' '(let tag (at q.deadlines slot))' \
+    1 0 "$initial schedule 0 pop-at 0"
+negative '(!= (at q.handles slot) handle)) (body (return false))' \
+    '(!= (at q.handles slot) handle)) (body (return true))' 0 1 "$initial cancel-id 1"
+
+label=clock
+initial='initial=0 trace:'
+negative '(return (+ c.now delay))' '(return c.now)' 1 0 "$initial advance 1" 2
+negative '(when (> delay (- 0xffffffffffffffff c.now))' '(when (== delay (- 0xffffffffffffffff c.now))' \
+    18446744073709551615 0 "$initial advance 18446744073709551615 advance 1"
+negative '(when (> target c.now)' '(when (< target c.now)' 1 0 "$initial to 1"
+
+source=src/std/utf8.blade label=utf8
+initial='initial=offset:1 trace:'
+negative '(when (< lead 0x80)' '(when (< lead 0x7f)' 1 0 "$initial scalar 127"
+negative '(< lead 0xc2)' '(< lead 0xc3)' 2 0 "$initial scalar 128" 2
+negative '(>= value FirstSurrogate)' '(> value FirstSurrogate)' 0 3 "$initial scalar 55296"
+negative '(< value (select (== width 3) 0x800 0x10000))' '(< value (select (== width 3) 0 0x10000))' \
+    0 3 "$initial scalar 128"
+
 positive io
 label=u64-to-dec
 initial='initial=fill:165,capacity:0..24'
 negative '(u64-to-dec (window dst' '(reversed (window dst' 49 48 "$initial value=10"
 negative '(u64-to-dec (window dst' '(wrong-length (window dst' 1 2 "$initial value=0"
 negative '(u64-to-dec (window dst' '(overwrite-tail (window dst' 165 0 "$initial value=0"
-[ "$rejected" = 21 ]
+[ "$rejected" = 40 ]
 # The seed itself, including its top bit, must survive parse and report.
 status 1 "$d/bad" --replay FFFFFFFFFFFFFFFF >"$d/log"
 grep -Fxq "error[E-PROPERTY]: $label --replay ffffffffffffffff expected=165 actual=0 $initial value=0" "$d/log"
