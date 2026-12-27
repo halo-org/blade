@@ -1,0 +1,546 @@
+(module ResourceCases
+  (export resource-suite)
+  (import Process NativeTest Fixtures LibraryCases TestData Workspace BootFiles
+    RunnerTree)
+
+  (const sample-dir (slice u8) "test/blade/nonfunc")
+
+  (const lib (slice u8) "test/blade/nonfunc/lib.blade")
+
+  (const raw-file (slice u8) "test/blade/nonfunc_syscalls.blade")
+
+  (const uring (slice u8) "src/std/system/io_uring.blade")
+
+  (const frontend (slice u8) "src/arena.blade src/lex.blade src/parse.blade")
+
+  (const probe (slice u8) "@/probe.blade")
+
+  (struct Profile
+    (mode (slice u8))
+    (cc (slice u8))
+    (raw (slice u8))
+    (flag (slice u8))
+    (controls u64)
+    (checks u64))
+
+  (fn sample (params (name (slice u8))) (slice u8)
+    (uses linux (read name))
+    (bounds (stack 1024) (heap 8192) (steps 1099511627776))
+
+    (body
+      (return (join "test/blade/nonfunc/" (join name ".blade")))))
+
+  (fn run-cc (params (s (ref Launch)) (p (ref Profile)) (cmd (slice u8)) (status u64))
+    unit
+    (uses linux (write s) (read p cmd))
+    (bounds (stack 98304) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (return (execute s (args p.cc cmd) status))))
+
+  (fn emit
+    (params (s (ref Launch)) (p (ref Profile)) (options (slice u8)) (file (slice u8)))
+    unit
+    (uses linux (write s) (read p options file))
+    (bounds (stack 98304) (heap 131072) (steps 144115188075855872))
+
+    (body
+      (return (build-image s (args p.raw options) file))))
+
+  (fn deny (params (s (ref Launch)) (p (ref Profile)) (cmd (slice u8)) (status u64))
+    unit
+    (uses linux (write s) (read p cmd))
+    (bounds (stack 131072) (heap 262144) (steps 288230376151711744))
+
+    (body
+      (let file (path s "@/rejected"))
+      (call no-output s file)
+      (call run-cc s p (args cmd "-o @/rejected") status)
+      (return (no-output s file))))
+
+  (fn invalid
+    (params
+      (s (ref Launch))
+      (p (ref Profile))
+      (file (slice u8))
+      (status u64)
+      (message (slice u8))) unit
+    (uses linux (write s p) (read file message))
+    (bounds (stack 163840) (heap 524288) (steps 576460752303423488))
+
+    (body
+      (call deny s p (args p.flag (args "--nonfunc" (args file lib))) status)
+      (var log Cursor (Cursor s.errors))
+      (let first (split (ref log) 10))
+      (let prefix (join message ": "))
+      (call require s
+        (and (starts first prefix) (> (len first) (len prefix)) (> (len log.data) 0))
+        message)
+      (set! p.controls (+ p.controls 1))
+      (return unit)))
+
+  (fn charge (params (s (ref Launch)) (size u64) (heap-size u64) (work u64)) unit
+    (uses linux (read s))
+    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744))
+
+    (body
+      (let src (replacement (read-file s "@/cost.src") "SIZE" (number size)))
+      (let charged (replacement src "HEAP" (number heap-size)))
+      (return (write-file s "@/cost" (replacement charged "STEPS" (number work))))))
+
+  (fn infer (params (s (ref Launch)) (file (slice u8))) unit
+    (uses linux (read s file))
+    (bounds (stack 32768) (heap 8388608) (steps 288230376151711744))
+
+    (body
+      (var src Cursor (Cursor (read-file s file)))
+      (let out (mmap (len src.data)))
+      (var n u64 0)
+      (while (> (len src.data) 0)
+        (decreases (len src.data))
+        (body
+          (let line (split (ref src) 10))
+          (when (not (starts line "    (bounds "))
+            (body
+              (set! n (append out (append out n line) "\n"))))))
+
+      (return (write-file s "@/auto" (window out 0 n)))))
+
+  (fn cost-error
+    (params (s (ref Launch)) (p (ref Profile)) (status u64) (files (slice u8))) unit
+    (uses linux (write s p) (read files))
+    (bounds (stack 163840) (heap 1048576) (steps 576460752303423488))
+
+    (body
+      (call run-cc s p (args "cost" files) status)
+      (call require s (== (len s.output) 0) "partial cost report")
+      (call deny s p (args "build --nonfunc" files) status)
+      (set! p.checks (+ p.checks 2))
+      (return unit)))
+
+  (fn costs (params (s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (call charge s 64 96 210)
+      (call run-cc s p "cost @/cost" 0)
+      (call no-output s (path s "@/cost.bproof"))
+      (call no-output s (path s "@/cost.biface"))
+      (call require s (starts s.output (read-file s "@/expected.cost")) "cost row")
+      (call write-file s (join "@/rows." p.mode) s.output)
+      (call build-image s (args p.cc "build --nonfunc @/cost") "@/exact")
+      (call run-cc s p "verify @/exact" 0)
+      (call run-cc s p "cost @/cost -o @/not-an-image" 1)
+      (call no-output s (path s "@/not-an-image"))
+      (call run-cc s p "cost --cache @/cost" 1)
+      (call infer s "@/cost")
+      (call run-cc s p "cost @/auto" 0)
+      (call require s
+        (and
+          (has s.output "(stack (bound inferred) (peak 64)")
+          (has s.output "(heap (bound inferred) (charged 72) (inferred 72)")
+          (has s.output "(steps (bound inferred) (charged 105) (inferred 105)"))
+        "inferred totals")
+      (call build-image s (args p.cc "build --nonfunc @/auto") "@/strict-auto")
+      (call build-image s (args p.cc "build @/auto") "@/built-auto")
+      (call same-file s "@/strict-auto" "@/built-auto")
+      (call run-cc s p "verify @/built-auto" 0)
+      (call emit s p "@/auto" "@/raw-auto")
+      (call run-cc s p "verify @/raw-auto" 0)
+      (let data (read-file s "@/built-auto"))
+      (call write-file s "@/built-auto" (replace-bytes data (- (len data) 56) 1 "?"))
+      (call run-cc s p "verify @/built-auto" 8)
+      (call require s (has s.errors "declared stack bound exceeded") "stack seal")
+      (call run-cc s p (args p.mode "@/auto @/unavailable @/cert") 4)
+      (call no-output s (path s "@/unavailable"))
+      (call no-output s (path s "@/cert"))
+      (for i 0 2
+        (body
+          (call deny s p
+            (select
+              (== i 0) "build --target=arm64 @/auto" "build --target=wasm32 @/auto") 4)
+          (call require s (has s.errors "requires explicit") "explicit bounds")))
+
+      (set! p.checks (+ p.checks 10))
+      (call infer s (sample "cycle"))
+      (call cost-error s p 54 "@/auto")
+      (call infer s (sample "missing"))
+      (call cost-error s p 51 "@/auto")
+      (call deny s p "build @/auto" 51)
+      (call infer s "test/effects/abort.blade")
+      (call run-cc s p "cost @/auto" 0)
+      (call require s (has s.output "(cost Early.check (frame ") "effect cost")
+      (call build-image s (args p.cc "build @/auto") "@/effects-auto")
+      (call execute s "@/effects-auto" 0)
+      (call write-file s "@/auto" (read-file s "@/rec.src"))
+      (call run-cc s p "cost @/auto" 0)
+      (call require s
+        (and (has s.output "(depth 256)") (has s.output "(cost Rec.copy "))
+        "recursive inference")
+      (let inferred (join s.output ""))
+      (call run-cc s p "cost --manifest @/rows --row run" 0)
+      (call require s (same inferred s.output) "selected cost")
+      (let command (args p.cc "build --cache=@ @/auto"))
+      (call build-image s command "@/rec")
+      (call build-image s command "@/warm")
+      (call same-file s "@/rec" "@/warm")
+      (call run-cc s p "verify @/warm" 0)
+      (call execute s "@/warm" 0)
+      (set! p.checks (+ p.checks 9))
+      (call charge s 63 96 210)
+      (call cost-error s p 8 "@/cost")
+      (call charge s 64 95 210)
+      (call cost-error s p 52 "@/cost")
+      (call charge s 64 96 209)
+      (call cost-error s p 53 "@/cost")
+      (call cost-error s p 51 (args (sample "missing") lib))
+      (call cost-error s p 52 (args (sample "unknown-syscall") lib))
+      (call cost-error s p 53 (args (sample "overflow") lib))
+      (call cost-error s p 54 (sample "cycle"))
+      (call cost-error s p 8 (args (sample "good") lib))
+      (set! p.checks (+ p.checks 4))
+      (return unit)))
+
+  (fn standard (params) (slice u8)
+    (uses linux)
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (var dirs Cursor (Cursor (sources "src/std" "" "")))
+      (var files (slice u8) frontend)
+      (while (> (len dirs.data) 0)
+        (decreases (len dirs.data))
+        (body
+          (let name (next-item (ref dirs)))
+          (when (and (== (file-type name) 4) (not (same name "src/std/entry")))
+            (body
+              (var paths Cursor (Cursor (module-files name)))
+              (while (> (len paths.data) 0)
+                (decreases (len paths.data))
+                (body
+                  (let file (next-item (ref paths)))
+                  (when (not (same file uring))
+                    (body
+                      (set! files (args files file))))))))))
+
+      (return files)))
+
+  (fn modules (params (s (ref Launch)) (p (ref Profile))) u64
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let good (args (sample "good") lib))
+      (call emit s p (args "--nonfunc" good) "@/good")
+      (call execute s "@/good" 0)
+      (let reordered (args (args p.cc "--nonfunc") p.flag))
+      (call build-image s (args reordered good) "@/reordered")
+      (call same-file s "@/good" "@/reordered")
+      (call emit s p good "@/plain")
+      (call same-file s "@/good" "@/plain")
+      (call emit s p (args "--nonfunc" (args (sample "guarded-for") lib)) "@/guarded")
+      (call execute s "@/guarded" 0)
+      (call deny s p (args (args "--nonfunc" p.flag) (args uring (sample "entry"))) 52)
+      (call require s
+        (and
+          (starts s.errors "heap budget: syscall2\n")
+          (has s.errors "error[E052]:")
+          (has s.errors "(syscall2 425 ")) uring)
+      (set! p.checks (+ p.checks 2))
+      (let files (standard))
+      (var group Cursor (Cursor files))
+      (var count u64 0)
+      (while (> (len group.data) 0)
+        (decreases (len group.data))
+        (body
+          (let file (next-item (ref group)))
+          (var deps Cursor (Cursor (lookup "test/runner/nonfunc.deps" file)))
+          (var entry (slice u8) "entry")
+          (when (> (len deps.data) 0) (body (set! entry (next-item (ref deps)))))
+          (let inputs (args (args file deps.data) (sample entry)))
+          (call build-image s (args reordered inputs) "@/strict")
+          (call emit s p inputs "@/control")
+          (call same-file s "@/strict" "@/control")
+          (set! count (+ count 1))
+          (when (same entry "sort")
+            (body
+              (call execute s "@/strict" 0)
+              (set! p.checks (+ p.checks 1))))))
+
+      (let all
+        (args files "test/property/property.blade test/blade/nonfunc/frontend.blade"))
+      (call emit s p (args "--nonfunc" all) "@/frontend")
+      (call execute s "@/frontend" 0)
+      (call emit s p all "@/control")
+      (call same-file s "@/frontend" "@/control")
+      (set! p.checks (+ p.checks (+ count 2)))
+      (call execute s (args p.raw (args (sample "nested") "-o @/good")) 50)
+      (call same-file s "@/good" "@/plain")
+      (call execute s
+        (args p.raw (args "--nonfunc" (args (sample "heap") (args lib "-o @/good"))))
+        52)
+      (call same-file s "@/good" "@/plain")
+      (call emit s p
+        (args
+          (sample "claims")
+          "src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade")
+        "@/claims")
+      (call execute s "@/claims" 0)
+      (return count)))
+
+  (fn rejects
+    (params
+      (s (ref Launch))
+      (p (ref Profile))
+      (names (slice u8))
+      (status u64)
+      (reason (slice u8))) unit
+    (uses linux (write s p) (read names reason))
+    (bounds (stack 196608) (heap 16777216) (steps 9223372036854775808))
+
+    (body
+      (var rows Cursor (Cursor names))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (call invalid s p (sample (next-item (ref rows))) status reason)))
+
+      (return unit)))
+
+  (fn invariants (params (s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (call rejects s p "negative nested alias inline" 50 "non-positive recursive type")
+      (call rejects s p
+        "missing growing escape shadow wrap mutate-index wrong-rank unguarded guarded-rank"
+        51 "unproved decreases")
+      (call rejects s p "heap product dynamic guarded-product" 52 "heap budget")
+      (call rejects s p "steps overflow recursion-cost header-call" 53 "steps budget")
+      (call rejects s p "cycle" 54 "recursive call cycle")
+      (let pending (read-file s "@/pending.src"))
+      (call write-file s "@/pending.blade" (replacement pending "STEPS" "12"))
+      (call invalid s p "@/pending.blade" 53 "steps budget")
+      (call require s
+        (and
+          (starts s.errors "steps budget: main\n")
+          (has s.errors "requires at least 13 steps")) "second target")
+      (call write-file s "@/pending.blade" (replacement pending "STEPS" "13"))
+      (call invalid s p "@/pending.blade" 54 "recursive call cycle")
+      (call require s (starts s.errors "recursive call cycle: peer\n") "pending cycle")
+      (call rejects s p "stagnant overshoot recurse" 55
+        "decreases certificate rejected")
+      (var cases Cursor (Cursor (sources sample-dir "inv-" ".blade")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (let file (next-item (ref cases)))
+          (let descriptor (same file (sample "inv-descriptor")))
+          (if descriptor
+            (body
+              (call deny s p (args p.flag file) 24)
+              (call require s
+                (has s.errors "error[E024]: cannot rebind a read-only slice parameter")
+                file)
+              (set! p.checks (+ p.checks 1)))
+            (body
+              (call emit s p file "@/plain")))
+          (call invalid s p file 6 "Unproved VC")
+          (call require s (starts s.errors "Unproved VC: struct invariant ") file)
+          (when (or descriptor (same file (sample "inv-mutable-descriptor")))
+            (body
+              (call deny s p (args p.flag (args "--invariants" file)) 6)
+              (call require s
+                (has s.errors "Unproved VC: struct invariant clear: s") file)
+              (set! p.checks (+ p.checks 1))))))
+
+      (call emit s p (args "--nonfunc" (sample "structs")) "@/structs")
+      (call execute s "@/structs" 0)
+      (let arena (args (sample "arena") "src/arena.blade"))
+      (call emit s p (args "--invariants" arena) "@/arena")
+      (call execute s "@/arena" 0)
+      (call emit s p arena "@/plain")
+      (call same-file s "@/arena" "@/plain")
+      (call build-image s
+        (args (args p.cc "--invariants") (args p.flag arena)) "@/reordered")
+      (call same-file s "@/reordered" "@/plain")
+      (set! p.checks (+ p.checks 4))
+      (return unit)))
+
+  (fn accept-raw (params (s (ref Launch)) (p (ref Profile)) (file (slice u8))) unit
+    (uses linux (write s p) (read file))
+    (bounds (stack 131072) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (call emit s p (args "--nonfunc" file) "@/strict")
+      (call emit s p file "@/plain")
+      (call same-file s "@/strict" "@/plain")
+      (set! p.checks (+ p.checks 1))
+      (return unit)))
+
+  (fn raw
+    (params
+      (s (ref Launch))
+      (nr (slice u8))
+      (names (slice u8))
+      (budget u64)
+      (instruction (slice u8))
+      (work u64)) unit
+    (uses linux (read s nr names instruction))
+    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744))
+
+    (body
+      (let src (replacement (read-file s "@/probe.src") "NR" nr))
+      (let signature (replacement src "ARGS" names))
+      (let costs-text
+        (replacement
+          (replacement signature "HEAP" (number budget)) "STEPS"
+          (number work)))
+      (return (write-file s probe (replacement costs-text "CALL" instruction)))))
+
+  (fn reject-heap (params (s (ref Launch)) (p (ref Profile)) (file (slice u8))) unit
+    (uses linux (write s p) (read file))
+    (bounds (stack 196608) (heap 1048576) (steps 1152921504606846976))
+
+    (body
+      (call emit s p file "@/plain")
+      (return (invalid s p file 52 "heap budget"))))
+
+  (fn syscalls (params (s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var bad Cursor
+        (Cursor
+          "shadow-call raw-heap unknown-syscall heap-changed heap-inside heap-shadowed heap-short heap-sibling"))
+      (while (> (len bad.data) 0)
+        (decreases (len bad.data))
+        (body
+          (call reject-heap s p (sample (next-item (ref bad))))))
+
+      (call accept-raw s p raw-file)
+      (var pairs Cursor
+        (Cursor "291:1 48:2 293:2 72:3 53:4 232:4 233:4 44:6 45:6 426:6"))
+      (while (> (len pairs.data) 0)
+        (decreases (len pairs.data))
+        (body
+          (var row Cursor (Cursor (next-item (ref pairs))))
+          (let nr (split (ref row) 58))
+          (let arity (decimal row.data))
+          (var names (slice u8) "")
+          (var zeros (slice u8) "")
+          (for n 1 7
+            (body
+              (let index (number n))
+              (set! names (join names (join " a" index)))
+              (set! zeros (join zeros " 0"))
+              (when (!= n arity)
+                (body
+                  (let op (args (join "syscall" index) (join nr zeros)))
+                  (call raw s nr names 0 op 128)
+                  (call reject-heap s p probe)))))))
+
+      (call raw s "425" "entries params" 0 "syscall2 425 0 0" 128)
+      (call reject-heap s p probe)
+      (call raw s "291" "flags" 0 "syscall1 (argc) 0" 128)
+      (call invalid s p probe 52 "heap budget")
+      (call raw s "291" "flags" 0 "syscall1 291 0" 6)
+      (call invalid s p probe 53 "steps budget")
+      (call raw s "72" "fd cmd arg" 0 "syscall3 72 0 0 (len (mmap 1))" 128)
+      (call reject-heap s p probe)
+      (let names "base size prot flags fd off")
+      (let mapping "syscall6 9 0 4096 3 0x22 0xffffffffffffffff 0")
+      (call raw s "9" names 4096 mapping 128)
+      (call accept-raw s p probe)
+      (call raw s "9" names 4095 mapping 128)
+      (call reject-heap s p probe)
+      (call raw s "9" names 4096 "syscall6 9 0 (argc) 3 0x22 0xffffffffffffffff 0" 128)
+      (return (reject-heap s p probe))))
+
+  (fn replay (params (s (ref Launch)) (p (ref Profile))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let pair "@/app.blade @/lib.blade")
+      (call run-cc s p (args "fmt" (sample "good")) 0)
+      (call write-file s "@/app.blade" s.output)
+      (call run-cc s p (args "fmt" lib) 0)
+      (call write-file s "@/lib.blade" s.output)
+      (call emit s p (args "--cache" pair) "@/replay")
+      (call same-file s "@/good" "@/replay")
+      (var orders Cursor (Cursor "--nonfunc --cache|--cache --nonfunc|--cache"))
+      (while (> (len orders.data) 0)
+        (decreases (len orders.data))
+        (body
+          (call emit s p (args (split (ref orders) 124) pair) "@/replay")
+          (call same-file s "@/good" "@/replay")
+          (call require s (starts s.errors "cache hit: ") "cache hit")))
+
+      (let all (args "--cache --invariants --nonfunc" p.flag))
+      (call build-image s (args p.cc (args all pair)) "@/replay")
+      (call same-file s "@/good" "@/replay")
+      (call require s (> (prefix-lines s.errors "cache hit: ") 0) "all flags")
+      (call deny s p
+        (args "--cache --invariants --nonfunc --cache" (args p.flag pair)) 1)
+      (call deny s p (args "--cache --nonfunc" (args p.flag (args "--nonfunc" pair))) 1)
+      (call run-cc s p (args "fmt" (sample "heap")) 0)
+      (call write-file s "@/app.blade" s.output)
+      (call emit s p (args "--cache" pair) "@/plain")
+      (call deny s p (args p.flag (args "--cache --nonfunc" pair)) 52)
+      (call write-file s "@/app.blade" (load (sample "inv-alias")))
+      (call emit s p "--cache @/app.blade" "@/plain")
+      (call deny s p (args p.flag "--cache --invariants @/app.blade") 6)
+      (call require s
+        (has s.errors "Unproved VC: struct invariant bad:") "warm preservation proof")
+      (set! p.checks (+ p.checks 4))
+      (return unit)))
+
+  (fn resource-suite (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 2147483648) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/nonfunc.sources")
+      (var files Cursor (Cursor (args raw-file (module-files sample-dir))))
+      (var checks u64 0)
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (call canonical s (next-item (ref files)))
+          (set! checks (+ checks 1))))
+
+      (for i 0 2
+        (body
+          (let mode (select (== i 0) "dev" "release"))
+          (var profile Profile
+            (Profile mode
+              (select (== i 0) dev release)
+              (compile-mode mode)
+              (join "--mode=" mode) 0 0))
+          (let p (ref profile))
+          (call costs s p)
+          (let n (modules s p))
+          (call invariants s p)
+          (call syscalls s p)
+          (call replay s p)
+          (call need (and (>= n 56) (>= p.controls 108)) "resource gate coverage")
+          (set! checks (+ checks (+ p.checks (+ p.controls 15))))
+          (call write 1 mode)
+          (call metric ": strict_modules=" n)
+          (call metric " rejected_modules=" p.controls)
+          (call write 1 "\n")))
+
+      (call same-file s "@/rows.dev" "@/rows.release")
+      (call build-image s
+        (args "build/blade_rel --nonfunc build"
+          (args frontend (args "src/std/collections/sort.blade" (sample "frontend"))))
+        "@/audited")
+      (call execute s "build/blade_rel verify @/audited" 0)
+      (call execute s "@/audited" 0)
+      (call metric "nonfunc_checks=" (+ checks 3))
+      (call write 1 "\n")
+      (return unit))))
