@@ -377,12 +377,122 @@
       (assert (and (== oversized.kind WsKind.Error) (== oversized.code 1009)))
       (return unit)))
 
+  (fn accepted-close (params (code u16)) unit
+    (bounds (stack 2048) (steps 67108864))
+
+    (body
+      (var tx Ws (ws-open true))
+      (var rx Ws (ws-open false))
+      (var status (array u8 2))
+      (var empty (array u8 1))
+      (put status 0 (>> code 8))
+      (put status 1 code)
+      (let close (transfer (ref tx) (ref rx) 8 true status (window empty 0 0)))
+      (assert (and (== close.kind WsKind.Close) (== close.code code)))
+      (let again (ws-read (ref rx) "" empty))
+      (assert (and (== again.kind WsKind.Closed) (== again.size 0) (== again.code 0)))
+      (return unit)))
+
+  (fn split-status (params) unit
+    (bounds (stack 2048) (steps 536870912))
+
+    (body
+      (var s Ws (ws-open false))
+      (let r (ref s))
+      (var wire (array u8 32))
+      (var data (array u8 16))
+      (call bytes-from-hex "89024142810143" wire)
+      (let head (ws-read r (window wire 0 1) data))
+      (assert (and (== head.kind WsKind.More) (== head.size 0) (== head.code 0)))
+      (let one (ws-read r (window wire 1 2) data))
+      (assert (and (== one.kind WsKind.More) (== one.size 0) (== one.code 0)))
+      (assert (== (len (ws-control r)) 0))
+      (let next (ws-read r (window wire 3 4) data))
+      (assert (and (== next.kind WsKind.Ping) (== next.consumed 1)))
+      (call equal-bytes (ws-control r) "AB")
+      (let text (ws-read r (window wire 4 3) data))
+      (assert (and (== text.kind WsKind.Text) (== (len (ws-control r)) 0)))
+      (put wire 0 255)
+      (let invalid (ws-read r wire data))
+      (assert (and (== invalid.kind WsKind.Error) (== invalid.consumed 1)))
+      (let repeat (ws-read r wire data))
+      (assert (and (== repeat.size 0) (== repeat.consumed 0)))
+      (var fresh Ws (ws-open false))
+      (call bytes-from-hex "820341" wire)
+      (let start (ws-read (ref fresh) (window wire 0 3) data))
+      (assert (== start.kind WsKind.More))
+      (let shrunk (ws-read (ref fresh) "BC" (window data 0 1)))
+      (assert
+        (and (== shrunk.kind WsKind.Error) (== shrunk.size 0) (== shrunk.code 1009)))
+      (return unit)))
+
+  (fn boundaries (params) unit
+    (bounds (stack 140000) (steps 8589934592))
+
+    (body
+      (call accepted-close 1003)
+      (call accepted-close 1007)
+      (call accepted-close 1014)
+      (call accepted-close 3000)
+      (call split-status)
+      (call malformed "8102c241" false 1007)
+      (call malformed "880303e8c2" false 1007)
+      (var tx Ws (ws-open false))
+      (var rx Ws (ws-open true))
+      (var storage (array u16 32776))
+      (let wire (view-as u8 storage))
+      (var data (array u8 65536))
+      (assert (not (ws-mask wire 0 0)))
+      (let bytes (bytes-from-hex "c280e0a080ed9fbff0908080f48fbfbf" wire))
+      (let full (transfer (ref tx) (ref rx) 1 true (window wire 0 bytes) data))
+      (assert (== full.kind WsKind.Text))
+      (let large (transfer (ref tx) (ref rx) 1 true (window data 0 126) wire))
+      (assert (and (== large.kind WsKind.Text) (== large.size 126)))
+      (put wire 0 3)
+      (put wire 1 232)
+      (for i 2 126
+        (body
+          (put wire i 65)))
+
+      (assert (not (ws-start (ref tx) 8 true (window wire 0 126) 0)))
+      (let first (transfer (ref tx) (ref rx) 2 false "x" wire))
+      (assert (and (== first.kind WsKind.Fragment) (== first.size 0) (== first.code 0)))
+      (var saved Ws rx)
+      (let end (transfer (ref tx) (ref rx) 0 true "" (window wire 0 1)))
+      (assert (and (== end.kind WsKind.Binary) (== end.size 1)))
+      (var header (array u8 14))
+      (put header 0 128)
+      (put header 1 129)
+      (set! rx saved)
+      (let short (ws-read (ref rx) (window header 0 2) (window wire 0 1)))
+      (assert (and (== short.kind WsKind.Error) (== short.code 1009)))
+      (put header 1 128)
+      (set! rx saved)
+      (let none (ws-read (ref rx) (window header 0 2) (window wire 0 0)))
+      (assert (and (== none.kind WsKind.Error) (== none.code 1009)))
+      (put header 1 255)
+      (put header 7 1)
+      (set! rx saved)
+      (let oversized (ws-read (ref rx) header wire))
+      (assert (and (== oversized.kind WsKind.Error) (== oversized.code 1009)))
+      (set! rx (ws-open true))
+      (assert (ws-start (ref tx) 2 true data 0))
+      (assert (== (ws-write (ref tx) data wire) 65550))
+      (let frame (ws-read (ref rx) wire data))
+      (assert
+        (and
+          (== frame.kind WsKind.Binary)
+          (== frame.consumed 65550)
+          (== frame.size 65536)))
+      (return unit)))
+
   (fn main (params) u64
-    (bounds (stack 132816) (heap 0) (steps 11055655947668))
+    (bounds (stack 143360) (heap 0) (steps 11064245882262))
     (spec
       (ensures (== result 0) (websocket-tests-passed)))
 
     (body
+      (call boundaries)
       (call hello)
       (call splits)
       (call roundtrip 0 true 1)
