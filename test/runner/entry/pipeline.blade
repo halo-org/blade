@@ -1,0 +1,91 @@
+(module PipelineChecks
+  (export pipeline-checks)
+  (import Process NativeTest LibraryCases BootFiles FdIo)
+
+  (const std
+    (slice u8)
+    "src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade test/blade/support.blade test/blade/stdlib/std.blade")
+
+  (const stages
+    (slice u8)
+    "src/lex.blade src/parse.blade src/fmt.blade src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade src/opt.blade src/x64.blade src/elf64.blade src/tval.blade test/blade/support.blade test/blade/compiler/pipeline.blade")
+
+  (fn program (params (s (ref Launch)) (expr (slice u8))) unit
+    (uses linux (read s expr))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (save
+        (path s "@/input")
+        (join
+          "(module Case (export main) (import) (fn main (params) u64 (bounds (stack 64) (heap 0) (steps 64)) (body (return "
+          (join expr "))))\n")))))
+
+  (fn denied (params (s (ref Launch)) (command (slice u8)) (expected u64)) unit
+    (uses linux (write s) (read command))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (execute s
+        (args command "--certificate=@/bad.btv @/input -o @/rejected") expected)
+      (no-output s (path s "@/rejected"))
+      (no-output s (path s "@/bad.btv"))))
+
+  (fn roundtrip (params (s (ref Launch)) (compiler (slice u8)) (mode (slice u8)))
+    (slice u8)
+    (uses linux (write s) (read compiler mode))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (build-image s (args compiler std) "@/std")
+      (let file (join "@/" (join mode ".roundtrip")))
+      (execute s (args "@/std" file) 0)
+      (require s (same (load (path s file)) "Blade") "round trip")
+      (return (join s.output ""))))
+
+  (fn pipeline-checks (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let expected (roundtrip s "@/bin/blade_rel build" "build"))
+      (let n (decimal expected))
+      (need (> n 0) "standard checks")
+      (let (mut total) 0)
+      (for i 0 2
+        (body
+          (let mode (select (== i 0) "dev" "release"))
+          (let cc (select (== i 0) "@/bin/blade1" "@/bin/blade_rel"))
+          (let raw (args cc (join "--internal-" mode)))
+          (let cert (args cc (select (== i 0) "--internal-dev" "build")))
+          (require s (same (roundtrip s raw mode) expected) mode)
+          (build-image s (args raw stages) "@/pipeline")
+          (feed s "@/pipeline" (load "test/blade/compiler/pipeline.blade") 0)
+          (let count (decimal s.output))
+          (require s (> count 0) "pipeline checks")
+          (need
+            (write-str 1 (args (join mode ":") (join "std=" (number n))))
+            "pipeline report")
+          (count-field " pipeline=" count)
+          (set! total (+ total n count))
+          (save (path s "@/input") "(module Broken")
+          (denied s cert 3)
+          (program s "missing")
+          (denied s cert 4)
+          (program s "(/ 3 0)")
+          (denied s cert 6)
+          (program s "(+ 18446744073709551615 1)")
+          (denied s cert 6)
+          (program s "(syscall1 257 0)")
+          (execute s (args raw "@/input -o @/rejected") 46)
+          (no-output s (path s "@/rejected"))
+          (program s "(+ 3 6)")
+          (let image (join "@/" mode))
+          (let btv (join image ".btv"))
+          (execute s
+            (args cert (args (join "--certificate=" btv) (args "@/input -o" image))) 0)
+          (fresh s (path s btv))
+          (execute s image 9)))
+
+      (need (write-str 1 (join "native checks=" (number total))) "pipeline report")
+      (count-field " controls=" 12))))

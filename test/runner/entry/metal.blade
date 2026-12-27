@@ -1,0 +1,218 @@
+(module ImageChecks
+  (export image-checks)
+  (import Process NativeTest Workspace LibraryCases BootFiles FdIo Lex Parse)
+
+  (const core-file (slice u8) "examples/unikernel/image.blade")
+
+  (const adapter (slice u8) "examples/unikernel/metal.blade")
+
+  (const fixture (slice u8) "test/blade/codegen/image_fixture.blade")
+
+  (const host-tools (slice u8) "@/bin/metal @/bin/metal-dev @/audited")
+
+  (const checked (slice u8) "@/bin/blade_rel build --nonfunc")
+
+  (const raw (slice u8) "@/bin/blade_rel --internal-release --nonfunc")
+
+  (const baseline (slice u8) "@/bin/blade1 --internal-dev --nonfunc")
+
+  (const guest (slice u8) "@/bin/metal.elf")
+
+  (fn audit-image (params (s (ref Launch)) (files (slice u8))) unit
+    (uses linux (write s) (read files))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (same-file s "@/bin/blade1" "@/bin/blade2")
+      (same-file s "@/bin/blade_rel" "@/bin/blade_rel2")
+      (execute s (args "@/bin/blade_rel check" files) 0)
+      (remove (path s guest))
+      (remove (path s "@/bin/metal.audit"))
+      (let (mut input) (Cursor (args files fixture)))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (let file (next-item (ref input)))
+          (execute s (args "@/bin/blade_rel fmt" file) 0)
+          (require s (same s.output (load file)) file)))
+
+      (execute s (args "@/bin/blade_rel audit" files) 0)
+      (save (path s "@/bin/metal.audit") s.output)
+      (require s (exact-line s.output "trust MetalImage") "no guest axioms")
+      (require s
+        (exact-line s.output
+          "pure MetalImage MetalImage.emit MetalImage.headers MetalImage.tables MetalImage.boot32 MetalImage.port MetalImage.code64 MetalImage.build-image MetalImage.word MetalImage.valid-headers MetalImage.valid-pages MetalImage.valid-tables MetalImage.inspect-image")
+        "pure image closure")
+      (let (mut names) (Cursor "Multiboot2 LongMode CR3 GDT IDT COM1 VGA Host"))
+      (let (mut trust) "trust Metal")
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (let name (next-item (ref names)))
+          (require s (has s.output (join "(axiom " (join name " "))) name)
+          (set! trust (join trust (join " Metal." name)))))
+
+      (require s (exact-line s.output trust) trust)))
+
+  (fn hosts (params (s (ref Launch)) (files (slice u8))) (slice u8)
+    (uses linux (write s) (read files))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (build-image s (args baseline files) "@/bin/metal-dev")
+      (build-image s (args raw files) "@/bin/metal")
+      (build-image s (args checked files) "@/audited")
+      (build-image s (args "@/bin/blade_rel build" files) "@/plain")
+      (same-file s "@/plain" "@/audited")
+      (execute s "@/bin/metal" 0)
+      (require s (== (len s.output) 24576) "guest size")
+      (let image (join s.output ""))
+      (save (path s guest) image)
+      (let (mut tools) (Cursor host-tools))
+      (while (> (len tools.data) 0)
+        (decreases (len tools.data))
+        (body
+          (let host (next-item (ref tools)))
+          (when (not (same host "@/bin/metal"))
+            (body
+              (execute s (args "@/bin/blade1 verify" host) 0)
+              (execute s (args "@/bin/blade_rel verify" host) 0)
+              (execute s host 0)
+              (require s (same image s.output) "different guest images")))
+          (execute s (args host guest) 0)))
+
+      (return image)))
+
+  (fn limits (params (s (ref Launch)) (src Source) (files (slice u8))) u64
+    (uses linux (write s) (read src files))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let cmd (args checked files))
+      (let (mut count) 0)
+      (for i 0 (len src.nodes)
+        (body
+          (let node (at src.nodes i))
+          (when (== node.kind Tok.Fn)
+            (body
+              (lower s src i "steps")
+              (reject s cmd 53 (args "steps budget:" (spelling src (+ i 1))))
+              (lower s src i "stack")
+              (reject s cmd 8 "declared stack bound exceeded")
+              (set! count (+ count 2))))))
+
+      (need (> count 0) "no budget tests")
+      (return count)))
+
+  (fn budgets (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let core (source core-file))
+      (let host (source adapter))
+      (let short-core (args "@/short.blade" adapter))
+      (let short-host (args core-file "@/short.blade"))
+      (lower s core (function-id core "emit") "stack")
+      (build-image s (args baseline short-core) "@/small")
+      (execute s "@/bin/blade_rel verify @/small" 8)
+      (require s (has s.errors "declared stack bound exceeded") "short stack")
+      (let entry (function-id host "main"))
+      (lower s host entry "heap")
+      (reject s (args raw short-host) 52 "heap budget: main")
+      (require s (exact-line s.errors "heap budget: main") "short heap")
+      (lower s host entry "steps")
+      (reject s (args raw short-host) 53 "steps budget: main")
+      (let a (limits s core short-core))
+      (let b (limits s host short-host))
+      (return (+ 3 a b))))
+
+  (fn probes (params (s (ref Launch)) (image (slice u8))) unit
+    (uses linux (write s) (read image))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let alias
+        "(import)\n  (fn alias (params (b (slice u8))) u64 (uses (read b)) (bounds (stack 88) (steps 41)) (body (return (at (view-as u64 b) 0))))")
+      (save (path s "@/impure") (replacement (load core-file) "(import)" alias))
+      (execute s (args "@/bin/blade_rel audit @/impure" adapter) 56)
+      (require s (exact-line s.errors "pure: MetalImage.alias: view-as") "impure image")
+      (build-image s
+        (args checked (args core-file "test/runner/entry/metal.sources")) "@/probe")
+      (execute s "@/probe" 0)
+      (build-image s (args baseline fixture) "@/bin/image-fixture")
+      (build-image s (args raw fixture) "@/fixture-rel")
+      (feed s "@/bin/image-fixture" image 0)
+      (feed s "@/fixture-rel" image 0)))
+
+  (fn reject-image (params (s (ref Launch)) (status u64)) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (save (path s "@/bad") s.output)
+      (let (mut tools) (Cursor host-tools))
+      (while (> (len tools.data) 0)
+        (decreases (len tools.data))
+        (body
+          (execute s (args (next-item (ref tools)) "@/bad") status)
+          (require s (== (len s.output) 0) "invalid guest produced output")))
+
+      (return unit)))
+
+  (fn alterations (params (s (ref Launch)) (image (slice u8))) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (feed s "@/bin/image-fixture 24575" image 0)
+      (reject-image s 3)
+      (feed s "@/bin/image-fixture 24577" image 0)
+      (reject-image s 3)
+      (let edits (binary (load "test/runner/entry/metal.cases")))
+      (need (== (len edits) (* 58 3)) "guest edits")
+      (for i 0 58
+        (body
+          (let p (* 3 i))
+          (let pos (+ (* 256 (u64 (at edits p))) (at edits (+ p 1))))
+          (let value (at edits (+ p 2)))
+          (feed s
+            (args "@/bin/image-fixture" (args (number pos) (number value))) image 0)
+          (require s (not (same s.output image)) "unchanged guest edit")
+          (reject-image s 4)))
+
+      (feed s "@/bin/image-fixture 196 1" image 0)
+      (feed s "@/bin/image-fixture 204 1" (join s.output "") 0)
+      (reject-image s 4)
+      (let (mut operands) (Cursor "204 524 542 630 800 18480"))
+      (for i 0 6
+        (body
+          (feed s
+            (args "@/bin/image-fixture" (args (next-item (ref operands)) "255")) image
+            0)
+          (feed s "@/bin/image-fixture" (join s.output "") 255)))
+
+      (return (+ 3 (/ (len edits) 3)))))
+
+  (fn image-checks (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let files (args core-file adapter))
+      (audit-image s files)
+      (let image (hosts s files))
+      (let controls (budgets s))
+      (probes s image)
+      (let rejected (alterations s image))
+      (need
+        (write-str 1
+          "image_bytes=24576 paging_entries=2048 idt_gates=256 axioms=8 rejected=")
+        "report image")
+      (report rejected)
+      (need
+        (write-str 1 " host_audits=4 guest_controls=6 budget_controls=")
+        "report controls")
+      (report controls)
+      (count-field " image_controls=7 checks="
+        (+ 2048 256 8 rejected 4 6 controls 7)))))

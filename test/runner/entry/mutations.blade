@@ -1,0 +1,168 @@
+(module MutationChecks
+  (export mutation-checks)
+  (import Process NativeTest LibraryCases BootFiles)
+
+  (fn expected-edits (params (file (slice u8)) (verdicts (slice u8))) u64
+    (uses linux (read file verdicts))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let (mut checks) 0)
+      (let (mut table) (Cursor (load "test/runner/entry/mutations.cases")))
+      (while (> (len table.data) 0)
+        (decreases (len table.data))
+        (body
+          (let (mut row) (Cursor (split (ref table) 10)))
+          (when (same (split (ref row) 124) file)
+            (body
+              (let verdict (split (ref row) 124))
+              (let n (decimal (split (ref row) 124)))
+              (let (mut count) 0)
+              (let (mut input) (Cursor verdicts))
+              (while (> (len input.data) 0)
+                (decreases (len input.data))
+                (body
+                  (let (mut record) (Cursor (split (ref input) 10)))
+                  (when
+                    (and
+                      (same verdict (next-item (ref record)))
+                      (>= (len record.data) (len row.data))
+                      (same
+                        (rest record.data (- (len record.data) (len row.data)))
+                        row.data))
+                    (body
+                      (set! count (+ count 1))))))
+
+              (need
+                (and (> count 0) (or (== n 0) (== count n)))
+                (args verdict row.data))
+              (set! checks (+ checks 1))))))
+
+      (return checks)))
+
+  (fn module-file (params (s (ref Launch)) (file (slice u8)) (wc bool)) (slice u8)
+    (uses linux (read s file))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (when (not wc) (body (return file)))
+      (save
+        (path s "@/wc.blade")
+        (replacement (load (path s file)) "(export app)" "(export app count-input)"))
+      (return "@/wc.blade")))
+
+  (fn verdict (params (s (ref Launch)) (built u64) (tested u64)) (slice u8)
+    (uses linux (read s))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (when (== built 0)
+        (body
+          (require s (or (== tested 0) (== tested 255)) "unexpected test exit")
+          (return (select (== tested 0) "SURVIVED" "test_killed"))))
+      (no-output s (path s "@/image"))
+      (when (== built 6)
+        (body
+          (require s (has s.errors "Unproved VC:") "expected proof failure")
+          (return "proof_killed")))
+      (require s
+        (and (or (== built 4) (== built 53)) (has s.errors "error[E"))
+        "unexpected build failure")
+      (return "compile_rejected")))
+
+  (fn run-case
+    (params (s (ref Launch)) (file (slice u8)) (deps (slice u8)) (checks u64)) u64
+    (uses linux (write s) (read file deps))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let wc (same file "examples/wc.blade"))
+      (let build "@/bin/blade_rel build --nonfunc")
+      (build-image s (args build (args (module-file s file wc) deps)) "@/image")
+      (execute s "@/bin/blade_rel verify @/image" 0)
+      (execute s "@/image" 0)
+      (let original (load file))
+      (let driver (args "@/driver" file))
+      (feed s driver original 0)
+      (let (mut sites) (Cursor (join s.output "")))
+      (feed s (args "@/driver.dev" file) original 0)
+      (require s (same sites.data s.output) "different mutation lists")
+      (let out (mmap 131072))
+      (let (mut pos) 0)
+      (let (mut count) 0)
+      (while (> (len sites.data) 0)
+        (decreases (len sites.data))
+        (body
+          (set! count (+ count 1))
+          (let line (split (ref sites) 10))
+          (let index (number count))
+          (need (== (find line (join index " ")) 0) line)
+          (let command (args driver index))
+          (feed s command original 0)
+          (require s (not (same s.output original)) line)
+          (save (path s "@/mutant.blade") s.output)
+          (execute s "@/bin/blade_rel core @/mutant.blade" 0)
+          (let input (module-file s "@/mutant.blade" wc))
+          (remove (path s "@/image"))
+          (let built
+            (invoke s (args build (args input (args deps "-o @/image"))) false))
+          (let (mut tested) 0)
+          (when (== built 0)
+            (body
+              (fresh s (path s "@/image"))
+              (execute s "@/bin/blade_rel verify @/image" 0)
+              (set! tested (invoke s "@/image" false))))
+          (let expected (verdict s built tested))
+          (need
+            (not (and (== (find file "examples/") 0) (same expected "SURVIVED"))) line)
+          (feed s (args command (args (number built) (number tested))) original 0)
+          (require s
+            (same s.output (join (args expected line) "\n")) "wrong mutation verdict")
+          (set! pos (append out pos s.output))))
+
+      (let results (window out 0 pos))
+      (need (== (expected-edits file results) checks) file)
+      (need (== (write 1 results) pos) "mutation report")
+      (return count)))
+
+  (fn mutation-checks (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (for i 0 2
+        (body
+          (let tool (select (== i 0) "engine" "driver"))
+          (let files
+            (join
+              "--nonfunc src/lex.blade src/parse.blade src/mutate.blade test/mutation/"
+              (join tool ".blade")))
+          (for j 0 2
+            (body
+              (let cmd
+                (select (== j 0) "@/bin/blade_rel build" "@/bin/blade1 --internal-dev"))
+              (let image (join "@/" (join tool (select (== j 0) "" ".dev"))))
+              (build-image s (args cmd files) image)
+              (execute s (args "@/bin/blade1 verify" image) 0)
+              (execute s (args "@/bin/blade_rel verify" image) 0)))))
+
+      (execute s "@/engine" 0)
+      (execute s "@/engine.dev" 0)
+      (save
+        (path s "@/fizz.blade")
+        (join
+          (load "test/runner/host_replay.fixture")
+          (load "test/runner/host_fizzbuzz.fixture")))
+      (let wc
+        (run-case s "examples/wc.blade"
+          "src/std/system/host.blade test/mutation/wc_oracle.blade" 7))
+      (let meter
+        (run-case s "examples/meter/meter.blade" "examples/meter/main.blade" 2))
+      (let fizz
+        (run-case s "examples/fizzbuzz.blade"
+          "src/std/system/host.blade src/std/encoding/io.blade src/std/entry/stream.blade src/std/system/host_data.blade src/std/system/host_mem.blade src/std/entry/host_mem.blade @/fizz.blade"
+          1))
+      (let ring
+        (run-case s "src/std/collections/bytering.blade"
+          "test/blade/stdlib/std_bytering.blade" 3))
+      (count-field "mutation_cases=" (+ wc meter fizz ring)))))

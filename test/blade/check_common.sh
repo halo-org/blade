@@ -23,66 +23,6 @@ check_workspace() {
     [ "$interrupted" -eq 0 ] || exit 1
 }
 
-# These suites require a fresh bootstrap unless passed a build directory.
-private_build() {
-    set -eu
-    check_root
-    check_workspace
-    bin=${1:-$d/build}
-    if [ "$#" -eq 0 ]; then ./bootstrap.sh "$bin"; fi
-    cc=$bin/blade_rel
-}
-
-# Filter canonical source on stdin. Change exactly one named cost, leaving
-# the rest of the bounds (including any heap clause) and body untouched.
-lower_bound() {
-    if [ ! -x "$d/lower-bound" ]; then
-        "$bin/blade_rel" --internal-release src/lex.blade src/parse.blade src/fmt.blade \
-            test/blade/support.blade test/blade/compiler/contract_source.blade test/blade/compiler/lower_bound.blade \
-            -o "$d/lower-bound" </dev/null >/dev/null || exit $?
-    fi
-    "$d/lower-bound" "$1" "$2"
-}
-
-# Change a single cost within the same link row. Dev checks stack at
-# verification; audited Release must reject before publication.
-check_limit() {
-    cost=$1 fn=$2 source=$3; shift 3
-    lower_bound "$fn" "$cost" <"$source" >"$d/short"
-    for arg do
-        shift
-        if [ "$arg" = "$source" ]; then arg=$d/short; fi
-        set -- "$@" "$arg"
-    done
-    if [ "$cost" = steps ]; then
-        expect_status 53 "$cc" "$mode" --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
-        grep -Fxq "steps budget: $fn" "$d/error" || exit $?
-    else
-        if [ "$mode" = build ]; then
-            expect_status 8 "$cc" build --nonfunc "$@" -o "$d/rejected" 2>"$d/error"
-        else
-            fresh_build "$d/small-dev" "$cc" "$mode" --nonfunc "$@"
-            verify_both 8 "$d/small-dev" 2>"$d/error"
-        fi
-        grep -Fq 'declared stack bound exceeded' "$d/error" || exit $?
-    fi
-    no_output "$d/rejected" || exit 1
-    controls=$((controls+1))
-}
-
-# Check each stack and step ceiling in a formatted module. As for
-# check_limit, the caller supplies cc, mode and a running controls count.
-check_limits() {
-    checked_module=$1; shift
-    start_controls=$controls
-    while IFS= read -r line; do
-        case $line in '  (fn '*) fn=${line#*fn }; fn=${fn%% *} ;; *) continue ;; esac
-        check_limit steps "$fn" "$checked_module" "$@"
-        check_limit stack "$fn" "$checked_module" "$@"
-    done <"$checked_module"
-    [ "$controls" -gt "$start_controls" ]
-}
-
 # Check the requested exit code independently in both verifier images.
 verify_both() (
     for verifier in "$bin/blade1" "$bin/blade_rel"; do
@@ -96,31 +36,6 @@ verify_both() (
     done
 )
 
-# Only status 1 means different files (cmp) or no match (grep).
-# Neither an unreadable input nor a missing tool satisfies a control.
-expect_miss() (
-    reason=$1
-    shift
-    rc=0
-    "$@" || rc=$?
-    case $rc in
-        1) ;;
-        0) printf '%s\n' "$reason" >&2; exit 1 ;;
-        *) printf 'unexpected status %d: %s\n' "$rc" "$*" >&2; exit "$rc" ;;
-    esac
-)
-
-# A substitution inside [ ... ] would lose the producer's exit status.
-expect_output() (
-    want=$1
-    shift
-    got=$("$@") || exit $?
-    [ "$got" = "$want" ] || {
-        printf 'expected %s, got %s: %s\n' "$want" "$got" "$*" >&2
-        exit 1
-    }
-)
-
 # Keep NUL bytes out of shell variables. Check the encoder separately from
 # the write so a failed substitution cannot look like a valid empty prefix.
 write_words() {
@@ -129,26 +44,6 @@ write_words() {
             "$(((word >> 16) & 255))" "$(((word >> 24) & 255))") || exit $?
         printf '%b' "$octets" || exit $?
     done
-}
-
-# Replace one literal in a newline-terminated fixture. The first and last
-# matches must leave the same suffix, even if the matches overlap.
-change() {
-    edit_count=0
-    while IFS= read -r edit_line; do
-        case $edit_line in
-            *"$1"*)
-                edit_tail=${edit_line#*"$1"}
-                [ "$edit_tail" = "${edit_line##*"$1"}" ] || { echo "ambiguous edit: $1" >&2; exit 1; }
-                edit_line=${edit_line%%"$1"*}$2$edit_tail
-                edit_count=$((edit_count+1)) ;;
-        esac
-        printf '%s\n' "$edit_line" || exit $?
-    done
-    [ -z "$edit_line" ] && [ "$edit_count" = 1 ] || {
-        echo "expected one match for $1" >&2
-        exit 1
-    }
 }
 
 # A dangling symlink still counts as a published output.
@@ -175,11 +70,12 @@ fresh_build() {
     }
 }
 
-expect_status() {
-    check_want=$1 check_got=0; shift
-    "$@" || check_got=$?
-    if [ "$check_got" -ne "$check_want" ]; then
-        printf 'expected exit %d, got %d: %s\n' "$check_want" "$check_got" "$*" >&2
-        return 1
-    fi
+# Pass the build directory as a single argument, including embedded spaces.
+run_entry() {
+    set +f
+    "$bin/blade_rel" build src/lex.blade src/parse.blade src/std/encoding/io.blade \
+        src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade \
+        test/runner/fixtures.blade test/runner/tree.blade test/runner/boot_files.blade \
+        test/runner/workspace.blade test/runner/library.blade test/runner/entry/*.blade -o "$d/entry"
+    "$d/entry" "$1" "$d/run" "$bin"
 }
