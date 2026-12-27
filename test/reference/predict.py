@@ -96,7 +96,12 @@ class Grammar:
         extra = [f'"({name}"' for name in heads.split()]
         if '"("' in terms:
             extra.append('"("')
-        self.terms = sorted(terms.difference(extra)) + extra
+        # The lexer retains these kinds for lowered nodes. Their source
+        # spellings are reserved, with no parser action in any state.
+        internal = {f'"({name}"' for name in ('var', 'put', 'field', 'call', 'meta')}
+        assert terms.isdisjoint(internal)
+        assert all(not self.lexical['head'].fullmatch(t[1:-1]) for t in internal)
+        self.terms = sorted((terms | internal).difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
 
     def advance(self, pending, token):

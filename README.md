@@ -103,9 +103,10 @@ steps; its last expression supplies the branch value.
 ```
 
 Name every variant once. A payload arm binds its value only on a match.
-The indexed `set!` is equivalent to `(put buffer i value)`. A call such as
-`(advance cursor)` can stand on its own when it returns `unit`. Use the
-explicit `call` form to discard a non-unit result.
+Use `set!` for both local assignment and indexed stores. A call such as
+`(advance cursor)` can stand on its own when it returns `unit`. Discard a
+non-unit result explicitly with `(let _ (write 1 bytes))`. Use simple
+names for locals and parameters: `cursor.offset` selects a field.
 
 ### Unpack a record
 

@@ -62,10 +62,10 @@
             (== (keyword Heads lo hi) (select (>= i 65) (+ (u32 i) 7) (u32 i))) 10)))
 
       (let expected (view-as u32 (mmap 65536)))
-      (expect s (== (read 0 expected) (* 4 (* 123 BadToken))) 11)
+      (expect s (== (read 0 expected) (* 4 (* 120 BadToken))) 11)
       (let table (make-predictor))
       (let (mut body-rows) (type u64 0))
-      (for i 0 123
+      (for i 0 120
         (body
           (let base (* i BadToken))
           (let expr-row (>> (at expected (+ base Tok.Return)) 8))
@@ -75,11 +75,27 @@
             (body
               (let action (at expected (+ base k)))
               (expect s (== (transition (ref table) i k) action) 12)
+              (when
+                (or
+                  (== k Tok.Var)
+                  (== k Tok.Call)
+                  (== k Tok.Field)
+                  (== k Tok.Put)
+                  (== k Tok.Meta))
+                (body
+                  (expect s (== action 0) 89)))
               (when body-row
                 (body
                   (let value (!= (at expected (+ (* (u64 expr-row) BadToken) k)) 0))
                   (expect s
-                    (== (or (is-statement k) value) (== (& action 255) i)) 57)))))))
+                    (==
+                      (or
+                        (and
+                          (is-statement k)
+                          (!= k Tok.Var)
+                          (!= k Tok.Put)
+                          (!= k Tok.Call)) value)
+                      (== (& action 255) i)) 57)))))))
 
       (expect s (== body-rows 1) 58)
       (return unit)))
@@ -264,53 +280,44 @@
     (body
       (return (same (window src n.start n.size) word))))
 
-  (fn known-attribute
-    (params (src (slice u8)) (nodes (slice Node)) (i u64) (in-function bool)) bool
+  (fn known-attributes (params (src (slice u8)) (nodes (slice Node))) bool
     (uses (read src nodes))
-    (bounds (stack 512) (steps 33554432))
+    (bounds (stack 512) (steps 281474976710656))
 
     (body
-      (let key (ref (at nodes (+ i 1))))
-      (let value (at nodes (+ i 2) kind))
-      (let size (- (u64 (at nodes i end)) i))
-      (when (not in-function)
+      (let (mut i) (type u64 2))
+      (while (< i (len nodes))
+        (decreases (- (len nodes) i))
         (body
-          (when
-            (or (word-is src key "checked-slices") (word-is src key "linear-memory"))
+          (let decl (ref (at nodes i)))
+          (when (or (== decl.kind Tok.Rows) (== decl.kind Tok.Arm64))
             (body
-              (return (and (== size 3) (== value Tok.True)))))
-          (when (word-is src key "arm64-linux")
+              (let (mut item) (+ i 1))
+              (while (< item decl.end)
+                (decreases (- decl.end item))
+                (body
+                  (when (!= (at nodes item kind) Tok.Head) (body (return false)))
+                  (set! item (at nodes item end))))))
+          (when (== decl.kind Tok.Fn)
             (body
-              (when (!= value Tok.True) (body (return false)))
-              (when (== size 3) (body (return true)))
-              (when (!= size 4) (body (return false)))
-              (return (== (at nodes (+ i 3) kind) Tok.Bytes))))
-          (when (word-is src key "source")
-            (body
-              (when (or (< size 4) (!= value Tok.Name)) (body (return false)))
-              (return (== (at nodes (+ i 3) kind) Tok.Bytes))))
-          (return
-            (and
-              (== value Tok.Head)
-              (or (word-is src key "arm64") (word-is src key "rows"))))))
-      (when (word-is src key "stack-fuel")
-        (body
-          (return (and (== size 3) (== value Tok.Integer)))))
-      (let (mut intrinsic) (type u64 (+ i 1)))
-      (when (word-is src key "ct")
-        (body
-          (when (== size 3)
-            (body
-              (return (or (== value Tok.True) (== value Tok.False)))))
-          (when (or (!= value Tok.True) (!= size 5)) (body (return false)))
-          (set! intrinsic (+ i 3))))
-      (when (!= (u64 (at nodes i end)) (+ intrinsic 2)) (body (return false)))
-      (when (not (word-is src (ref (at nodes intrinsic)) "intrinsic"))
-        (body
-          (return false)))
-      (let op (ref (at nodes (+ intrinsic 1))))
-      (when (!= op.kind Tok.Name) (body (return false)))
-      (return (or (word-is src op "sha256-block") (word-is src op "split-lt-u64")))))
+              (let (mut part) (+ i 2))
+              (while (< part decl.end)
+                (decreases (- decl.end part))
+                (body
+                  (when (== (at nodes part kind) Tok.Intrinsic)
+                    (body
+                      (let op (ref (at nodes (+ part 1))))
+                      (when
+                        (not
+                          (or
+                            (word-is src op "sha256-block")
+                            (word-is src op "split-lt-u64")))
+                        (body
+                          (return false)))))
+                  (set! part (at nodes part end))))))
+          (set! i decl.end)))
+
+      true))
 
   (struct Workspace
     (arena Arena)
@@ -382,20 +389,13 @@
       (let nodes (window ns 0 end))
       (expect s (== (at ns 0 end) end) 29)
       (let attributes (same mode "attributes"))
-      (let (mut fn-end) (type u64 0))
       (for i 0 end
         (body
           (let node (at nodes i))
           (expect s (and (> node.end i) (<= node.end end)) 30)
-          (expect s (<= (+ node.start node.size) size) 31)
-          (when (== node.kind Tok.Fn) (body (set! fn-end node.end)))
-          (when (and attributes (== node.kind Tok.Meta))
-            (body
-              (when (not (known-attribute src nodes i (< i fn-end)))
-                (body
-                  (return 4)))))))
+          (expect s (<= (+ node.start node.size) size) 31)))
 
-      (when attributes (body (return 0)))
+      (when attributes (body (return (select (known-attributes src nodes) 0 4))))
       (let out (window (arena-bytes a) b.offset b.size))
       (let (mut n) (type u64 0))
       (if (same mode "vary")

@@ -45,6 +45,11 @@ def tokens(source):
 
 
 def negatives():
+    for obsolete in ['(call sink n)', '(var x u64 n)', '(put a 0 n)',
+                     '(return (field p x))', '(set! (field p x) n)']:
+        yield function(obsolete)
+    yield module('(meta checked-slices true)')
+    yield module('(fn f (params) u64 (meta ct true) (body 0))')
     yield module('(const X u64 (comptime))')
     yield module('(const X u64 (comptime 1 2))')
     yield function('(let () n) n')
@@ -85,13 +90,13 @@ def negatives():
         yield function(bad)
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
-        yield f'(module X {header} (meta checked-slices true))'
+        yield f'(module X {header} (checked-slices))'
     yield from ['', ';comment', '()', '(module)', '((module X))', '(opaque A (export a))',
-                '(module X (import) (export) (meta checked-slices true))', '(module X (export) (import))',
+                '(module X (import) (export) (checked-slices))', '(module X (export) (import))',
                 '(module X (export) (const x u8 1))', '(module X (export (f)) (import))',
                 '(module X (export) (import) prose)', function()+' extra', function()+function(),
                 function()[:-1], function()+')', function()+'; notes', '// notes\n'+function(),
-                '/* note */'+function(), '(module X (export a) (import ;bad\n) (meta checked-slices true))']
+                '/* note */'+function(), '(module X (export a) (import ;bad\n) (checked-slices))']
     for decl in ['(struct S (open-record) (open-record) (n u64))',
                  '(struct S (open-record true) (n u64))', '(struct S (n u64) (open-record))',
                  '(axiom)', '(axiom hw)', '(axiom "mmio" true)', '(meta "description")',
@@ -105,7 +110,7 @@ def negatives():
                  '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (bounds (stack 8) (steps 1)))',
                  '(fn run (params) u64 (bounds) (uses) (body))']:
         yield module(decl)
-    for decl in ['(meta checked-slices true)', '(const N u64 0)', '(type U u64)',
+    for decl in ['(checked-slices)', '(const N u64 0)', '(type U u64)',
                  '(struct S (layout 8 8) (x u64 0))', '(enum E u8 (A 0))']:
         yield module(decl+' (axiom late true)')
     yield function()[:-1]+' (axiom late true))'

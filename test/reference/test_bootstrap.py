@@ -131,6 +131,32 @@ def binding_cases(tmp, compiler, vm):
             assert not out.exists() and not out.is_symlink()
 
 
+def retired_forms(tmp, compiler, vm):
+    app, out = tmp / 'retired.blade', tmp / 'retired'
+    for decl, attr, statement, reason, hint in [
+            ('(meta checked-slices true)', '', '', b'unexpected meta', b'write the attribute directly'),
+            ('', '(meta ct true)', '', b'unexpected meta', b'write the attribute directly'),
+            ('', '', '(call sink)', b'retired form', b'(let _ (f args...))'),
+            ('', '', '(var n u64 1)', b'retired form', b'(let (mut x)'),
+            ('', '', '(put data 0 1)', b'retired form', b'(set! (at buffer'),
+            ('', '', '(let x (field r value))', b'retired form', b'record.member'),
+            ('', '', '(set! (field r value) 1)', b'not assignable', b'record.member')]:
+        app.write_text(f"""(module Demo (export main) (import) {decl}
+          (struct R (value u64))
+          (fn sink (params) unit {BOUNDS} (body unit))
+          (fn main (params) u64 {attr} {BOUNDS}
+            (body (let (mut data) (type (array u8 2)))
+              (let (mut r) (type R)) {statement} (return 0))))""")
+        for command, status, message in [
+                ([compiler, 'build'], 3, b'error[E003]'),
+                ([vm, ROOT / 'boot' / 'boot.lisp'], 1, reason)]:
+            error = checked(*command, app, '-o', out, status=status, error=None)
+            assert message in error.stderr, error.stderr
+            if status == 3:
+                assert hint in error.stderr, error.stderr
+            assert not out.exists() and not out.is_symlink()
+
+
 def lookup_cases(tmp, vm):
     # More symbols than slots force collisions. Also check an imported
     # field whose type name means something else in the caller.
@@ -338,6 +364,7 @@ def test_bootstrap(samples=1):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)
         binding_cases(tmp, root / 'blade_rel', root / 'lisp0')
+        retired_forms(tmp, root / 'blade_rel', root / 'lisp0')
         lookup_cases(tmp, root / 'lisp0')
         operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
