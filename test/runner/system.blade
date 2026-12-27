@@ -1,0 +1,411 @@
+(module SystemCases
+  (export system-cases)
+  (import Process NativeTest LibraryCases)
+
+  (struct Plan
+    (name (slice u8))
+    (primary (slice u8))
+    (second (slice u8))
+    (modes (slice u8))
+    (controls u64)
+    (audits u64)
+    (runs u64)
+    (live u64)
+    (probe u64))
+
+  (fn edited-controls (params (s (ref Launch)) (p (ref Plan)) (src Source)) unit
+    (uses linux (write s p) (read src))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (var input Cursor (Cursor (load "test/runner/system.edits")))
+      (var files Cursor (Cursor p.primary))
+      (call next-item (ref files))
+      (let ledger (same p.name "io_uring"))
+      (let command (args "@/bad.blade" (select ledger "" files.data)))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (var row Cursor (Cursor (split (ref input) 10)))
+          (when (same p.name (split (ref row) 124))
+            (body
+              (let needle (split (ref row) 124))
+              (let replacement (split (ref row) 124))
+              (let reason (join "Unproved VC: " (join row.data ":")))
+              (when (same p.name "netaddr")
+                (body
+                  (call need (== (exact-count src.data needle) 1) needle)))
+              (call save
+                (path s "@/bad.blade")
+                (edit-source src "*" needle replacement))
+              (for i 0 (select ledger 1 2)
+                (body
+                  (if (same p.name "io")
+                    (body
+                      (let compiler (select (== i 0) dev release))
+                      (call execute s (args compiler "audit --status @/bad.blade") 6)
+                      (call require s (has s.errors reason) reason))
+                    (body
+                      (let gate (select (== i 0) "--invariants" "--nonfunc"))
+                      (call reject s
+                        (args "build/blade_rel build" (args gate command)) 6 reason)))
+                  (set! p.controls (+ p.controls 1))))))))
+
+      (return unit)))
+
+  (fn check-image
+    (params
+      (s (ref Launch))
+      (p (ref Plan))
+      (tier (slice u8))
+      (file (slice u8))
+      (status u64)) unit
+    (uses linux (write s p) (read tier file))
+    (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
+
+    (body
+      (when (not (same tier "release"))
+        (body
+          (call verify-both s file status)
+          (when (== status 0) (body (set! p.audits (+ p.audits 2))))))
+      (return unit)))
+
+  (fn fizzbuzz (params) (slice u8)
+    (uses linux)
+    (bounds (stack 4096) (heap 1024) (steps 1099511627776))
+
+    (body
+      (let out (mmap 1024))
+      (var pos u64 0)
+      (for n 1 101
+        (body
+          (when (== (% n 3) 0) (body (set! pos (append out pos "Fizz"))))
+          (when (== (% n 5) 0) (body (set! pos (append out pos "Buzz"))))
+          (when (and (!= (% n 3) 0) (!= (% n 5) 0))
+            (body
+              (when (>= n 10)
+                (body
+                  (put out pos (+ 48 (/ n 10)))
+                  (set! pos (+ pos 1))))
+              (put out pos (+ 48 (% n 10)))
+              (set! pos (+ pos 1))))
+          (set! pos (append out pos "\n"))))
+
+      (return (window out 0 pos))))
+
+  (fn outputs (params (s (ref Launch)) (p (ref Plan))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (call execute s "build/blade_rel audit --status src/std/io.blade" 0)
+      (call require s
+        (and
+          (== (exact-count s.output "  ensures [proved] (<= result 20)") 3)
+          (== (exact-count s.output "  ensures [proved] (<= result 16)") 2)
+          (exact-line s.output "  requires [proved] (< n 1000000)")) "format widths")
+      (let numbers "42:\n18446744073709551615 -9223372036854775808 deadbeef\n")
+      (let expected (fizzbuzz))
+      (var modes Cursor (Cursor p.modes))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let tier (next-item (ref modes)))
+          (let compiler (args (compile-mode tier) "--nonfunc"))
+          (for i 0 2
+            (body
+              (let example (== i 1))
+              (call build-image s
+                (args compiler (select example p.second p.primary)) "@/program")
+              (call check-image s p tier "@/program" 0)
+              (call execute s "@/program" 0)
+              (call require s
+                (same s.output (select example expected numbers)) "unexpected output")
+              (when example
+                (body
+                  (let status (invoke s "@/program" true))
+                  (call require s (== status 1) "closed stdout")
+                  (set! p.controls (+ p.controls 1))))
+              (set! p.runs (+ p.runs 1))))))
+
+      (call metric "io_outputs=" p.runs)
+      (return unit)))
+
+  (fn routing (params (s (ref Launch)) (p (ref Plan)) (src Source) (audit (slice u8)))
+    unit
+    (uses linux (write s p) (read src audit))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let suite "test/blade/std_netaddr.blade")
+      (let data (load suite))
+      (call need
+        (and
+          (exact-line audit "trust NetAddr")
+          (no-capabilities src.data)
+          (no-capabilities data)) "NetAddr capabilities")
+      (var modes Cursor (Cursor p.modes))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let tier (next-item (ref modes)))
+          (call build-image s
+            (args (compile-mode tier) (args "--nonfunc --invariants" p.primary))
+            "@/image")
+          (call check-image s p tier "@/image" 0)
+          (call execute s "@/image" 0)))
+
+      (let short (args "build/blade_rel build --nonfunc @/short.blade" suite))
+      (call lower s src (function-id src "route-lookup") "steps")
+      (call reject s short 53 "steps budget: route-lookup")
+      (call lower s src (function-id src "route-lookup") "tiny-stack")
+      (call reject s short 8 "CFG peak requires")
+      (call build-image s
+        "build/blade_rel build --nonfunc --invariants src/std/net/netaddr.blade test/runner/fixtures/oversized"
+        "@/trap")
+      (call execute s "@/trap" 255)
+      (set! p.controls (+ p.controls 3))
+      (let vectors (prefix-lines data "      (call vector "))
+      (let bad (prefix-lines data "      (call bad "))
+      (call need (and (>= vectors 37) (>= bad 60)) suite)
+      (call metric "netaddr_vectors=" vectors)
+      (call metric " netaddr_malformed=" bad)
+      (call metric " netaddr_roundtrips=512 netaddr_containment="
+        (+ (* 33 32) (* 129 128)))
+      (call metric " netaddr_lpm=162 netaddr_audits=" p.audits)
+      (return unit)))
+
+  (fn replay (params (s (ref Launch)) (p (ref Plan)) (tier (slice u8))) unit
+    (uses linux (write s p) (read tier))
+    (bounds (stack 131072) (heap 67108864) (steps 1152921504606846976))
+
+    (body
+      (let seeds "0123456789abcdef")
+      (for i 0 (len seeds)
+        (body
+          (let seed (window seeds i 1))
+          (let file (path s (join "@/trace." seed)))
+          (let command (args "@/sim" seed))
+          (when (same tier "dev")
+            (body
+              (call execute s command 0)
+              (call require s (> (len s.output) 0) "empty async trace")
+              (call save file s.output)))
+          (call execute s command 0)
+          (call require s (same s.output (load file)) "async replay mismatch")
+          (set! p.runs (+ p.runs 1))))
+
+      (return unit)))
+
+  (fn epoll (params (s (ref Launch)) (p (ref Plan)) (src Source)) unit
+    (uses linux (write s p) (read src))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (call execute s "build/blade_rel audit src/std/frames.blade src/std/reactor.blade"
+        0)
+      (call require s
+        (and
+          (exact-line s.output "trust Frames")
+          (exact-line s.output
+            "trust Reactor Reactor.sys_socketpair Reactor.sys_shutdown Reactor.sys_sendto Reactor.sys_epoll_create1 Reactor.sys_epoll_ctl Reactor.sys_epoll_wait"))
+        "reactor trust")
+      (var banned Cursor (Cursor "linux syscall trust axiom mmap"))
+      (while (> (len banned.data) 0)
+        (decreases (len banned.data))
+        (body
+          (let token (next-item (ref banned)))
+          (call need (not (has src.data token)) token)))
+
+      (set! p.probe
+        (invoke s
+          "build/blade_rel build --invariants test/runner/fixtures/syscall4 -o @/probe"
+          false))
+      (if (== p.probe 0)
+        (body
+          (call fresh s (path s "@/probe"))
+          (call execute s "build/blade1 verify @/probe" 0))
+        (body
+          (call require s (== p.probe 8) "syscall4 probe")
+          (call no-output s (path s "@/probe"))))
+      (var modes Cursor (Cursor p.modes))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let tier (next-item (ref modes)))
+          (let compiler (compile-mode tier))
+          (call build-image s
+            (args compiler (args "--nonfunc --invariants" p.primary)) "@/sim")
+          (call check-image s p tier "@/sim" 0)
+          (call replay s p tier)
+          (let live (args compiler (args "--invariants" p.second)))
+          (if (and (same tier "build") (== p.probe 8))
+            (body
+              (call remove (path s "@/epoll"))
+              (call execute s (args live "-o @/epoll") 8)
+              (call no-output s (path s "@/epoll")))
+            (body
+              (call build-image s live "@/epoll")
+              (call check-image s p tier "@/epoll" p.probe)
+              (call execute s "@/epoll" 0)
+              (set! p.live (+ p.live 1024))))))
+
+      (call need
+        (not (same (load (path s "@/trace.0")) (load (path s "@/trace.1"))))
+        "identical async traces")
+      (set! p.controls (+ p.controls 1))
+      (call metric "async_replays=" p.runs)
+      (call metric " async_audits=" p.audits)
+      (call metric " async_live_bytes=" p.live)
+      (call write 1 " epoll_verify_exit=")
+      (call report p.probe)
+      (return unit)))
+
+  (fn ledger (params (s (ref Launch)) (data (slice u8))) Source
+    (uses linux (read s data))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let start-at (find data "  (enum UringOp "))
+      (let stop (find data "  (struct Words "))
+      (call need
+        (and (< start-at stop) (< stop (len data)))
+        "IoUring slot and batch declarations")
+      (let declarations (window data start-at (- stop start-at)))
+      (let fixture (load "test/runner/fixtures/ownership"))
+      (let file (path s "@/ledger.blade"))
+      (call save file
+        (join "(module Ownership (export main) (import)\n" (join declarations fixture)))
+      (return (source file))))
+
+  (fn ownership (params (s (ref Launch)) (p (ref Plan))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (var modes Cursor (Cursor p.modes))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let tier (next-item (ref modes)))
+          (let compiler
+            (select (same tier "dev") "build/blade_rel --mode=dev" (compile-mode tier)))
+          (call build-image s
+            (args compiler "--nonfunc --invariants @/ledger.blade") "@/pure")
+          (call check-image s p tier "@/pure" 0)
+          (call execute s "@/pure" 0)
+          (var invalid Cursor
+            (Cursor
+              "duplicate|early release|old token id|new token too high|wrong slot in range free|complete the same slot twice again|slot number at or above the capacity"))
+          (while (> (len invalid.data) 0)
+            (decreases (len invalid.data))
+            (body
+              (call execute s (args "@/pure" (split (ref invalid) 124)) 255)
+              (set! p.controls (+ p.controls 1))))))
+
+      (return unit)))
+
+  (fn host-state (params (s (ref Launch))) u64
+    (uses linux (read s))
+    (bounds (stack 16384) (steps 1152921504606846976))
+
+    (body
+      (call write 1 s.output)
+      (when (same s.output "setup_errno=1\n") (body (return 1)))
+      (when (same s.output "setup_errno=38\n") (body (return 38)))
+      (var rows Cursor (Cursor s.output))
+      (var fields Cursor (Cursor "uring_ns syscall_ns epoll_ns"))
+      (while (> (len fields.data) 0)
+        (decreases (len fields.data))
+        (body
+          (var row Cursor (Cursor (split (ref rows) 10)))
+          (let field-name (next-item (ref fields)))
+          (call require s (same field-name (split (ref row) 61)) field-name)
+          (call require s
+            (and (> (decimal row.data) 0) (!= (at row.data 0) 48)) field-name)))
+
+      (call require s (== (len rows.data) 0) "unexpected io_uring output")
+      (return 0)))
+
+  (fn uring (params (s (ref Launch)) (p (ref Plan))) unit
+    (uses linux (write s p))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (call build-image s "build/blade_rel --mode=dev test/runner/fixtures/syscall6"
+        "@/six")
+      (set! p.probe (invoke s "build/blade_rel verify @/six" false))
+      (call require s (or (== p.probe 0) (== p.probe 8)) "syscall6 probe")
+      (var modes Cursor (Cursor "dev release build"))
+      (var host u64 255)
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let tier (next-item (ref modes)))
+          (let compiler
+            (select (same tier "dev") "build/blade_rel --mode=dev" (compile-mode tier)))
+          (let command (args compiler (args "--invariants" p.primary)))
+          (if (and (same tier "build") (== p.probe 8))
+            (body
+              (call execute s (args command "-o @/rejected") 8)
+              (call no-output s (path s "@/rejected")))
+            (body
+              (call build-image s command "@/uring")
+              (when (not (same tier "release"))
+                (body
+                  (call verify-both s "@/uring" p.probe)))
+              (call execute s "@/uring" 0)
+              (let state (host-state s))
+              (call need
+                (or (== host 255) (== host state)) "inconsistent io_uring setup")
+              (set! host state)
+              (when (== host 0) (body (set! p.live (+ p.live 1))))))))
+
+      (call metric "uring_orders=40320 uring_verified=" p.audits)
+      (call write 1 " uring_live=")
+      (call report p.live)
+      (call write 1 " syscall6_verify_exit=")
+      (call report p.probe)
+      (return unit)))
+
+  (fn system-cases (params (s (ref Launch)) (name (slice u8))) bool
+    (uses linux (write s) (read name))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var row Cursor (Cursor (lookup "test/runner/system.cases" name)))
+      (when (== (len row.data) 0) (body (return false)))
+      (var plan Plan)
+      (let p (ref plan))
+      (set! p.name name)
+      (set! p.modes (split (ref row) 124))
+      (set! p.primary (split (ref row) 124))
+      (set! p.second (split (ref row) 124))
+      (let expected (decimal row.data))
+      (let audit (check-sources s p.primary))
+      (when (> (len p.second) 0) (body (call check-sources s p.second)))
+      (var files Cursor (Cursor p.primary))
+      (let src (source (next-item (ref files))))
+      (var key (slice u8) name)
+      (if (same name "io_uring")
+        (body
+          (let pure (ledger s src.data))
+          (call ownership s p)
+          (call edited-controls s p pure)
+          (call uring s p)
+          (set! key "uring"))
+        (body
+          (call edited-controls s p src)
+          (cond
+            (on (same name "netaddr") (body (call routing s p src audit)))
+            (on (same name "io") (body (call outputs s p)))
+            (on (same name "async_io")
+              (body
+                (call epoll s p src)
+                (set! key "async")))
+            (body
+              (call need false name)))))
+      (call need (== p.controls expected) "missing system control")
+      (call metric (join " " (join key "_controls=")) p.controls)
+      (call write 1 "\n")
+      (return true))))

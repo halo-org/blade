@@ -5,7 +5,7 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 case $#:${1:-} in
     0:) groups='common checksums' ;;
-    1:--full) groups='core platform ct x25519 streams formats signatures tokens kdf library
+    1:--full) groups='core platform ct x25519 streams formats signatures tokens kdf examples library system
                      audits caches replay schedules compiler parity targets checksums' ;;
     *) echo "usage: ./test.sh [--full]" >&2; exit 1 ;;
 esac
@@ -134,7 +134,7 @@ streams() {
         stream_verifications stream_step_controls'
     native noise 'Noise KK transport' 'noise_vectors noise_flips noise_truncations noise_ct_images
         noise_dst_images noise_step_controls noise_stack_controls'
-    check io 'number formatting and I/O' 'io_outputs io_controls'
+    native io 'number formatting and I/O' 'io_outputs io_controls'
 }
 
 formats() {
@@ -167,12 +167,15 @@ kdf() {
         kdf_invalid kdf_trace_pairs kdf_ct_images kdf_controls'
 }
 
-library() {
+examples() {
     check host 'host effects' 'host_checks host_replays host_controls'
     check examples 'verified CLI examples' example_checks
     check html_template 'staged HTML' 'html_template_trials html_template_rejections html_template_budgets'
     check portable 'portable filters' 'portable_checks portable_runs portable_v8_runs'
     printf '    %s\n' "$output"
+}
+
+library() {
     native utf8 'RFC 3629 UTF-8' 'utf8_code_points utf8_checks utf8_controls'
     native http1 'sans-IO HTTP/1.1' 'http1_images http1_audits http1_controls'
     native dns 'DNS wire codec' 'dns_wire_cases dns_posts dns_audits dns_controls'
@@ -193,9 +196,12 @@ library() {
     native mux 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls'
     check property 'property testing' 'property_checks property_replays property_rejected'
     check bytering 'byte ring invariants' 'bytering_states bytering_audits bytering_controls'
-    check async_io 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes'
-    check io_uring 'io_uring slot ownership' 'uring_orders uring_controls uring_verified uring_live'
-    check netaddr 'IP, CIDR and routing' 'netaddr_vectors netaddr_malformed netaddr_roundtrips
+}
+
+system() {
+    native async_io 'sans-IO frames and epoll' 'async_replays async_audits async_controls async_live_bytes'
+    native io_uring 'io_uring slot ownership' 'uring_orders uring_controls uring_verified uring_live'
+    native netaddr 'IP, CIDR and routing' 'netaddr_vectors netaddr_malformed netaddr_roundtrips
         netaddr_containment netaddr_lpm netaddr_audits netaddr_controls'
 }
 
@@ -333,7 +339,7 @@ done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
     [ -f "$tmp/diagnostics.ran" ] || { echo 'FAIL omitted diagnostics' >&2; exit 1; }
-    for table in test/runner/library.cases test/runner/crypto.cases; do
+    for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases; do
         while IFS='|' read -r suite fields; do
             case $suite in ''|'#'*) continue ;; esac
             if [ ! -f "$tmp/$suite.ran" ]; then
