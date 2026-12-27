@@ -64,13 +64,18 @@ concrete=$(wc -l <"$d/concrete")
 printf 'generic_lines=%d concrete_lines=%d\n' "$generic" "$concrete"
 fresh_build "$d/gated" "$cc" build --nonfunc "$run" "$lib"
 "$d/gated"
+comparisons=0
+compare_image() {
+    cmp "$d/base" "$1"
+    verify_both 0 "$1"
+    "$1"
+    comparisons=$((comparisons+1))
+}
 for mode in dev release; do
     case $mode in dev) compiler=$bin/blade1 ;; release) compiler=$cc ;; esac
     fresh_build "$d/program" "$compiler" "--mode=$mode" --nonfunc "$run" "$lib"
     fresh_build "$d/base" "$compiler" "--mode=$mode" --nonfunc "$run" "$d/concrete"
-    cmp "$d/base" "$d/program"
-    verify_both 0 "$d/program"
-    "$d/program"
+    compare_image "$d/program"
 done
 "$cc" audit --status "$lib" "$run" >"$d/status"
 grep -Fq 'template GenericCollections.sort (not verified)' "$d/status"
@@ -191,18 +196,72 @@ while IFS= read -r line; do
     esac
     printf '%s\n' "$line"
 done <"$iterators" >"$d/inline"
-for mode in build --mode=dev; do
-    fresh_build "$d/app" "$cc" "$mode" --nonfunc "$iterators"
-    fresh_build "$d/base" "$cc" "$mode" --nonfunc "$d/inline"
-    cmp "$d/base" "$d/app"
-    verify_both 0 "$d/app"
-    "$d/app"
-done
-for fn in count-if any fold; do
-    lower_bound "$fn" stack <"$iterators" >"$d/bad"
+compare_inline() {
+    for mode in build --mode=dev; do
+        fresh_build "$d/app" "$cc" "$mode" --nonfunc "$1"
+        fresh_build "$d/base" "$cc" "$mode" --nonfunc "$d/inline"
+        compare_image "$d/app"
+    done
+}
+compare_inline "$iterators"
+tight_bounds() {
+    lower_bound "$1" stack <"$2" >"$d/bad"
     reject 8 "$cc" build --nonfunc "$d/bad" -o "$d/rejected"
-    lower_bound "$fn" steps <"$iterators" >"$d/bad"
+    lower_bound "$1" steps <"$2" >"$d/bad"
     reject 53 "$cc" build --nonfunc "$d/bad" -o "$d/rejected"
+}
+for fn in count-if any fold; do tight_bounds "$fn" "$iterators"; done
+
+# A single map with a caller-supplied amount. Exercise every unsigned
+# width at the wrap boundaries. Keep the same standalone operations.
+map_body() {
+    cat <<EOF
+  (fn $1 (params (xs (slice $2)) (amount $2) (out (mut-slice $2))) unit
+    (uses (read xs) (write out))
+    (bounds (stack 40) (steps 44))
+    (body (for i 0 2 (body (put out i ($3 (at xs i) amount)))) unit))
+EOF
+}
+maps() {
+    params="(params (x $t) (y $t)) $t (bounds (stack 16) (steps 5))"
+    cat <<EOF
+(module Maps (export main) (import)
+  (fn plus $params (body (+ x y)))
+  (fn minus $params (body (- x y)))
+  (fn times $params (body (* x y)))
+EOF
+    if [ "$1" = generic ]; then
+        map_body 'map (generic T (needs op (params (x T) (y T)) T))' T op
+        cat <<EOF
+  (instance increase map $t plus)
+  (instance decrease map $t minus)
+  (instance scale map $t times)
+EOF
+    else
+        map_body increase "$t" +
+        map_body decrease "$t" -
+        map_body scale "$t" '*'
+    fi
+    cat <<EOF
+  (fn main (params) u64 $cap
+    (body (var xs (array $t 2)) (var out (array $t 2))
+      (let max ($t 0xffffffffffffffff)) (put xs 0 max) (put xs 1 0)
+      (let one ($t 1)) (let zero ($t 0))
+      (assert (== (plus max one) 0)) (assert (== (minus zero one) max))
+      (assert (== (times max max) 1))
+      (call increase xs 1 out)
+      (assert (== (at out 0) 0)) (assert (== (at out 1) 1))
+      (call decrease xs 1 out)
+      (assert (== (at out 0) (- max 1))) (assert (== (at out 1) max))
+      (call scale xs max out)
+      (assert (== (at out 0) 1)) (assert (== (at out 1) 0)) 0)))
+EOF
+}
+for t in u8 u16 u32 u64; do
+    maps generic >"$d/maps"
+    maps manual >"$d/inline"
+    compare_inline "$d/maps"
+    if [ "$t" = u64 ]; then tight_bounds map "$d/maps"; fi
 done
 
 # Unlike the ordinary backend, boot must not erase an unresolved template.
@@ -253,9 +312,18 @@ cat >"$d/fallback" <<EOF
 (module Fallback (export main) (import)
   (fn narrow (params (x u8) (y u8)) bool $leaf (body (return (< x y))))
   (fn reversed $args bool $leaf (body (return (< y x))))
+  (fn narrow-sum (params (x u8) (y u8)) u8 $leaf (body (+ x y)))
+  (fn difference $args u32 $leaf (body (- y x)))
+  (fn subtract $args u32 $leaf (body (- x y)))
+  (fn increment (params (a (mut-slice u32))) u64 (uses (write a)) $leaf
+    (body (put a 0 (+ (at a 0) 1)) 0))
   (fn main (params) u64 $cap
     (body (let x (u32 256)) (let y (u32 1))
-      (assert (narrow x y)) (assert (reversed x y)) (return 0))))
+      (assert (narrow x y)) (assert (reversed x y))
+      (assert (== (narrow-sum x y) 1)) (assert (== (difference y x) 255))
+      (var a (array u32 1)) (put a 0 x)
+      (assert (== (subtract (at a (increment a)) y) x))
+      (assert (== (at a 0) 257)) 0)))
 EOF
 fresh_build "$d/app" "$cc" build --nonfunc "$d/fallback"
 "$d/app"
@@ -326,4 +394,4 @@ EOF
         if [ "$branch" = no ]; then "$cc" verify "$d/ct"; else reject 8 "$cc" verify "$d/ct"; fi
     done
 done
-printf 'generic_image_comparisons=4 generic_controls=%d\n' "$rejected"
+printf 'generic_image_comparisons=%d generic_controls=%d\n' "$comparisons" "$rejected"
