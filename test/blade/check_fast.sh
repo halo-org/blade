@@ -8,6 +8,16 @@ checks=0
 controls=0
 blade=${1:-./build/blade_rel}
 src=bench/blade
+
+# An all-maximum leaf must not discard the deferred lower half. Check
+# each key at its rank, breaking ties by original position, in both tiers.
+for mode in build --mode=release; do
+    fresh_build "$tmp/ranges" "$blade" "$mode" "$src/quicksort.blade" \
+        "$src/lib/random64.blade" "$src/lib/fold.blade" test/blade/quicksort_ranges.blade
+    "$tmp/ranges"
+done
+checks=$((checks + 3*65))
+
 # Refuse to run a control against unmodified source if a fixture changes.
 replace() {
     matches=0
