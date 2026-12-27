@@ -749,7 +749,7 @@
 
   (fn index-ordinary (params (pending (mut-slice u64)) (wide bool)) unit
     (uses (write pending))
-    (bounds (stack 448) (steps 67108864))
+    (bounds (stack 512) (steps 67108864))
 
     (body
       (var nodes u64 160)
@@ -782,25 +782,32 @@
           (set! next (index-policy pending TunedAddresses next 0))
           (set! next (index-policy pending TunedScalars next 0))))
       (assert (<= next nodes))
+      (for leaf 0 OpcodeRoot
+        (body
+          (let base (+ PendingLimit (* leaf 32)))
+          (let fill (* leaf 0x0101010101010101))
+          (for i base (+ base 32)
+            (body
+              (put pending i fill)))))
+
       (let index (view-as u8 (window pending PendingLimit IndexWords)))
       (let pairs (window pending PairBase IndexWords))
-      (for high 0 256
+      (for i 0 IndexWords
         (body
-          (let initial (u64 (at index (+ (* OpcodeRoot 256) high))))
-          (let base (* high 32))
-          (if (< initial OpcodeRoot)
+          (put pairs i 0)))
+
+      (let bytes (view-as u8 pairs))
+      (for first 0 256
+        (body
+          (let initial (u64 (at index (+ (* OpcodeRoot 256) first))))
+          (when (!= initial 0)
             (body
-              (let fill (* initial 0x0101010101010101))
-              (for i base (+ base 32)
+              (let block (* initial 256))
+              (for second 0 256
                 (body
-                  (put pairs i fill))))
-            (body
-              (let block (+ PendingLimit (* initial 32)))
-              (for i 0 32
-                (body
-                  (let pos (+ block i))
-                  (let dst (+ base i))
-                  (put pairs dst (at pending pos))))))))
+                  (let origin (+ block second))
+                  (let pos (+ (<< second 8) first))
+                  (put bytes pos (at index origin))))))))
 
       (return unit)))
 
@@ -811,9 +818,8 @@
     (body
       (let table (view-as u8 (window pending PendingLimit IndexWords)))
       (let pairs (view-as u8 (window pending PairBase IndexWords)))
-      (let prefix (+ (<< (& v 255) 8) (& (>> v 8) 255)))
+      (let prefix (& v 65535))
       (var node u64 (at pairs prefix))
-      (when (< node OpcodeRoot) (body (return node)))
       (set! node (at table (+ (<< node 8) (& (>> v 16) 255))))
       (when (< node OpcodeRoot) (body (return node)))
       (set! node (at table (+ (<< node 8) (& (>> v 24) 255))))
@@ -822,7 +828,7 @@
 
   (fn relpc (params (d (slice u8)) (pc u64) (size u64)) u64
     (uses (read d))
-    (bounds (stack 96) (steps 131072))
+    (bounds (stack 104) (steps 131072))
 
     (body
       (let after (+ pc size))
@@ -831,13 +837,14 @@
           (let offset (u64 (at d (+ pc 1))))
           (when (>= offset 128) (body (return (- (+ after offset) 256))))
           (return (+ after offset))))
-      (let offset (u64 (at (view-as u32 (window d (- after 4) 4)) 0)))
+      (let item (- after 4))
+      (let offset (u64 (at (view-as u32 (window d item 4)) 0)))
       (return (u32 (+ after offset)))))
 
   (fn audit-call
     (params (a (ref Machine)) (i u64) (p u64) (level u64) (guarded bool) (dest u64)) u64
     (uses (write a))
-    (bounds (stack 264) (steps 8388608))
+    (bounds (stack 272) (steps 8388608))
 
     (body
       (let d a.data)
@@ -1509,15 +1516,13 @@
 
   (fn frame-cfg (params (a (ref Machine)) (i u64) (entry u64) (features u64)) bool
     (uses (write a))
-    (bounds (stack 1304) (steps 70368744177664))
+    (bounds (stack 1216) (steps 70368744177664))
 
     (body
       (let f (ref (at a.fs i)))
       (let start f.start)
       (let limit f.limit)
       (let d a.data)
-      (let second (window d 1 (- (len d) 1)))
-      (let third-byte (window d 2 (- (len d) 2)))
       (let seen a.seen)
       (let pending a.pending)
       (let opcode (view-as u8 (window pending PendingLimit IndexWords)))
@@ -1593,20 +1598,14 @@
               (when active
                 (body
                   (put seen k (+ stamp level))
-                  (let prefix (+ (<< (u64 (at d pc)) 8) (at second pc)))
-                  (var n u64 (at pairs prefix))
-                  (when (>= n OpcodeRoot)
-                    (body
-                      (let third (+ (<< n 8) (at third-byte pc)))
-                      (set! n (at opcode third))
-                      (when (>= n OpcodeRoot)
-                        (body
-                          (set! n
-                            (ordinary pending
-                              (u64 (at (view-as u32 (window d pc 4)) 0))))))))
-                  (var next u64 0)
+                  (let v (u64 (at (view-as u32 (window d pc 4)) 0)))
+                  (let prefix (& v 65535))
+                  (let pair (u64 (at pairs prefix)))
+                  (let third (+ (<< pair 8) (& (>> v 16) 255)))
+                  (var n u64 (at opcode third))
+                  (when (>= n OpcodeRoot) (body (set! n (ordinary pending v))))
                   (cond
-                    (on (== (>> prefix 8) 232)
+                    (on (== (& v 255) 232)
                       (body
                         (let target (relpc d pc 5))
                         (if (or (== target 153) (and wide (== target 175)))
@@ -1626,7 +1625,6 @@
                             (when (== n 0) (body (return false)))))))
                     (on (== n 0)
                       (body
-                        (let v (u64 (at (view-as u32 (window d pc 4)) 0)))
                         (let b (& v 255))
                         (let w (& v 65535))
                         (let t (& v 0xffffff))
@@ -1680,23 +1678,20 @@
                             (return false)))))
                     (on (< n PushOp)
                       (body
-                        (when (== prefix 0xf348)
+                        (when (== prefix 0x48f3)
                           (body
-                            (when
-                              (and
-                                (== (fetch d pc 4) 0x2a0f48f3)
-                                (!= (at d (+ pc 4)) 192))
+                            (when (and (== v 0x2a0f48f3) (!= (at d (+ pc 4)) 192))
                               (body
                                 (return false)))))
-                        (when (== prefix 0xb8e7)
+                        (when (== prefix 0xe7b8)
                           (body
                             (when
                               (and
-                                (== (fetch d pc 4) 0x0000e7b8)
+                                (== v 0x0000e7b8)
                                 (== (fetch d (+ pc 4) 5) 0x0b0f050f00))
                               (body
                                 (set! n 9)))))
-                        (when (and (not wide) (== prefix 0x8bbe))
+                        (when (and (not wide) (== prefix 0xbe8b))
                           (body
                             (let size (prefix-search d pc limit))
                             (when (!= size 0) (body (set! n size)))))))
@@ -1712,30 +1707,35 @@
                         (set! level (- level 8))))
                     (body
                       (set! n (- n BranchOp))
-                      (let dest (relpc d pc n))
-                      (if (or (== (>> prefix 8) 233) (== (>> prefix 8) 235))
+                      (var dest u64 0)
+                      (if (== n 2)
+                        (body
+                          (set! dest (- (+ pc 2 (^ (>> prefix 8) 128)) 128)))
+                        (body
+                          (set! dest (relpc d pc n))))
+                      (if (or (== (& v 255) 233) (== (& v 255) 235))
                         (body
                           (when (or (< dest first) (>= dest limit))
                             (body
                               (return false)))
-                          (set! next dest))
+                          (let end (+ pc n))
+                          (when (> end limit) (body (return false)))
+                          (when (not (cover bitmap (- run start) (- end start)))
+                            (body
+                              (return false)))
+                          (when (> end high) (body (set! high end)))
+                          (set! run dest)
+                          (set! pc dest)
+                          (set! n 0))
                         (body
                           (when (!= dest 141)
                             (body
                               (when (>= top PendingLimit) (body (return false)))
                               (put pending top (| (<< dest 32) level))
                               (set! top (+ top 1))))))))
-                  (set! pc (+ pc n))
-                  (when (> pc limit) (body (return false)))
-                  (when (!= next 0)
-                    (body
-                      (when (not (cover bitmap (- run start) (- pc start)))
-                        (body
-                          (return false)))
-                      (when (> pc high) (body (set! high pc)))
-                      (set! pc next)
-                      (set! run pc)))))))
+                  (set! pc (+ pc n))))))
 
+          (when (> pc limit) (body (return false)))
           (when (> pc high) (body (set! high pc)))
           (when (not (cover bitmap (- run start) (- pc start))) (body (return false)))))
 
@@ -2614,10 +2614,11 @@
 
   (fn peak-order (params (a (ref Machine))) u64
     (uses (write a))
-    (bounds (stack 344) (steps 4294967296))
+    (bounds (stack 384) (steps 4294967296))
 
     (body
       (let fs a.fs)
+      (let edges a.edges)
       (let n (u64 (len fs)))
       (let path a.pending)
       (let state (view-as PeakVisit (view-as u8 a.seen)))
@@ -2641,31 +2642,45 @@
               (let i (at path (- top 1)))
               (let node (ref (at state i)))
               (set! node.started true)
-              (if (== node.edge (field (at fs i) last))
+              (let last (field (at fs i) last))
+              (var edge u64 node.edge)
+              (var rank u64 node.round)
+              (var blocked bool false)
+              (while (and (< edge last) (not blocked))
+                (decreases (+ (- last edge) (u64 (not blocked))))
+                (body
+                  (let k (field (at edges edge) dest))
+                  (when (!= (field (at fs k) policy) 1)
+                    (body
+                      (let child (ref (at state k)))
+                      (if child.ready
+                        (body
+                          (let r (+ child.round (u64 (> k i))))
+                          (when (> r rank) (body (set! rank r))))
+                        (body
+                          (set! blocked true)
+                          (if child.started
+                            (body
+                              (set! top (- top 1)))
+                            (body
+                              (put path top k)
+                              (set! top (+ top 1))))))))
+                  (when (not blocked)
+                    (body
+                      (when (== work 0) (body (return 0)))
+                      (set! work (- work 1))
+                      (set! edge (+ edge 1))))))
+
+              (set! node.round rank)
+              (if blocked
+                (body
+                  (set! node.edge edge))
                 (body
                   (let bucket (ref (at state node.round)))
                   (set! bucket.count (+ 1 bucket.count))
                   (set! node.ready true)
                   (set! ready (+ ready 1))
-                  (set! top (- top 1)))
-                (body
-                  (let k (field (at a.edges node.edge) dest))
-                  (let child (ref (at state k)))
-                  (let shared (== (field (at fs k) policy) 1))
-                  (if (or shared child.ready)
-                    (body
-                      (when (not shared)
-                        (body
-                          (let rank (+ child.round (u64 (> k i))))
-                          (when (> rank node.round) (body (set! node.round rank)))))
-                      (set! node.edge (+ node.edge 1)))
-                    (body
-                      (if child.started
-                        (body
-                          (set! top (- top 1)))
-                        (body
-                          (put path top k)
-                          (set! top (+ top 1))))))))))))
+                  (set! top (- top 1))))))))
 
       (when (!= ready n) (body (return ready)))
       (var pos u64 0)
@@ -2688,7 +2703,7 @@
 
   (fn peaks (params (a (ref Machine)) (info (mut-slice u64))) u64
     (uses (write a info))
-    (bounds (stack 656) (steps 72057594037927936))
+    (bounds (stack 784) (steps 72057594037927936))
 
     (body
       (let fs a.fs)
@@ -2712,6 +2727,11 @@
       (var active u64 (peak-order a))
       (when (!= active n) (body (return (note info 9 (- n active) 0 0))))
       (let rounds (u64 258))
+      (let max-edge a.seen)
+      (for i 0 n
+        (body
+          (put max-edge i 0)))
+
       (for pass 0 rounds
         (invariant (<= pass rounds))
         (body
@@ -2723,6 +2743,7 @@
               (let idx (at order i))
               (let f (ref (at fs idx)))
               (var high u64 f.local)
+              (let key (<< (+ idx 1) 32))
               (var dynamic-end u64 f.first)
               (for j f.first f.last
                 (invariant (<= f.first dynamic-end) (<= dynamic-end j) (<= j f.last))
@@ -2743,12 +2764,31 @@
                     (body
                       (if (or shared (!= g.first g.last))
                         (body
+                          (let dest edge.dest)
+                          (let prior (at max-edge dest))
+                          (when
+                            (or
+                              (!= (>> prior 32) (+ idx 1))
+                              (> edge.level (field (at a.edges (u32 prior)) level)))
+                            (body
+                              (put max-edge dest (+ key dynamic-end))))
                           (put a.edges dynamic-end (at a.edges j))
                           (set! dynamic-end (+ dynamic-end 1)))
                         (body
                           (when (> size f.local) (body (set! f.local size)))))))))
 
-              (when (== pass 0) (body (set! f.last dynamic-end)))
+              (when (== pass 0)
+                (body
+                  (var end u64 f.first)
+                  (for j f.first dynamic-end
+                    (body
+                      (let dest (field (at a.edges j) dest))
+                      (when (== (at max-edge dest) (+ key j))
+                        (body
+                          (put a.edges end (at a.edges j))
+                          (set! end (+ end 1))))))
+
+                  (set! f.last end)))
               (set! f.peak (+ high f.extra))
               (when (and (> f.peak f.bound) (not measuring))
                 (body
@@ -2774,7 +2814,7 @@
       (a (ref Machine))
       (info (mut-slice u64))) u64
     (uses (read d) (write work a info))
-    (bounds (stack 1808) (steps 504403158265495552))
+    (bounds (stack 1824) (steps 504403158265495552))
 
     (body
       (let size (len d))
@@ -2793,6 +2833,9 @@
       (let wide (== first 198))
       (when (not (or wide (== first 168))) (body (return (note info 4 first 0 0))))
       (when (not (core-header d stub wide)) (body (return (note info 4 stub 0 0))))
+      (let directory (window d table (* n 16)))
+      (let words (view-as u32 directory))
+      (let limits (view-as u64 directory))
       (let fs (view-as FrameInfo (window work 0 (* n 80))))
       (set! a.data d)
       (set! a.fs fs)
@@ -2802,21 +2845,23 @@
       (for i 0 n
         (invariant (<= i n))
         (body
-          (let row (+ table (* i 16)))
-          (let row-pc (fetch d row 4))
+          (let row (* i 4))
+          (let row-pc (u64 (at words row)))
           (when (!= first row-pc) (body (return (note info 5 i first row-pc))))
-          (let policy (fetch d (+ row 4) 2))
-          (let drop (fetch d (+ row 6) 2))
+          (let flags (u64 (at words (+ row 1))))
+          (let policy (& flags 65535))
+          (let drop (>> flags 16))
           (let bad-policy (and (> policy (* 4 (u64 wide))) (!= policy 8)))
           (let bad-drop (or (> drop (* 8200 (u64 wide))) (!= (& drop 7) 0)))
           (when (or bad-policy bad-drop) (body (return (note info 5 i policy drop))))
           (var end u64 stub)
-          (when (< (+ i 1) n) (body (set! end (fetch d (+ row 16) 4))))
+          (when (< (+ i 1) n) (body (set! end (at words (+ row 4)))))
           (when (or (<= end first) (> end stub))
             (body
               (return (note info 5 i first end))))
           (put a.pending (+ TargetBase (& (>> first 3) TargetMask)) i)
-          (put fs i (FrameInfo first end policy drop (fetch d (+ row 8) 8) 0 0 0 0 0 0))
+          (put fs i
+            (FrameInfo first end policy drop (at limits (+ (* i 2) 1)) 0 0 0 0 0 0))
           (set! first end)))
 
       (put a.pending 65535 57344)
@@ -2858,7 +2903,7 @@
   (fn measure-native
     (params (d (slice u8)) (work (mut-slice u8)) (rows (mut-slice StackPeak))) u64
     (uses (read d) (write work rows))
-    (bounds (stack 2040) (steps 576460752303423488))
+    (bounds (stack 2056) (steps 576460752303423488))
     (spec
       (requires (disjoint d work rows))
       (ensures
@@ -2881,7 +2926,7 @@
 
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
     (uses (read d) (write work))
-    (bounds (stack 2016) (steps 576460752303423488))
+    (bounds (stack 2032) (steps 576460752303423488))
     (spec
       (requires (disjoint d work))
       (ensures
@@ -2926,7 +2971,7 @@
   (fn audit-diagnose
     (params (d (slice u8)) (work (mut-slice u8)) (info (mut-slice u64))) u64
     (uses (read d) (write work info))
-    (bounds (stack 2080) (steps 1152921504606846976))
+    (bounds (stack 2096) (steps 1152921504606846976))
     (spec
       (requires (disjoint d work info) (>= (len info) 4))
       (ensures (<= result 11) (diagnosed-native-audit d work info result)))
