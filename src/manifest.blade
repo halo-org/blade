@@ -24,6 +24,8 @@
     (headers (mut-slice u8))
     (file (slice u8)))
 
+  (const ManifestError u64 4)
+
   (fn reject
     (params
       (p (ref Plan))
@@ -42,7 +44,7 @@
       (call write 2 ": ")
       (call write 2 name)
       (call write 2 "\n")
-      (call diag-header-item 4 "manifest error: " what "")
+      (call diag-header-item ManifestError "manifest error: " what "")
       (if (== (len help) 0)
         (body
           (call write 2 "  = note: offending item '")
@@ -54,7 +56,7 @@
               (let n (ref (at p.tree node)))
               (call diag-span p.file p.source (u64 n.start) (u64 n.size) name)))
           (call diag-help help)))
-      (call exit-group 4)
+      (call exit-group ManifestError)
       (return unit)))
 
   (fn word (params (p (ref Plan)) (i u64)) (slice u8)
@@ -96,43 +98,60 @@
       (when (matches-word name "simd128") (body (return "wasm32")))
       (return "")))
 
-  (fn valid (params (op (slice u8)) (arg (slice u8))) bool
-    (uses (read op arg))
+  (fn valid (params (feature (slice u8)) (argument (slice u8))) bool
+    (uses (read feature argument))
     (bounds (stack 144) (steps 67108864))
 
     (body
-      (when (matches-word op "target")
+      (when (matches-word feature "target")
         (body
-          (when (matches-word arg "x86_64-linux") (body (return true)))
-          (return (or (matches-word arg "arm64-linux") (matches-word arg "wasm32")))))
-      (when (matches-word op "mode")
+          (when (matches-word argument "x86_64-linux") (body (return true)))
+          (return
+            (or
+              (matches-word argument "arm64-linux")
+              (matches-word argument "wasm32")))))
+      (when (matches-word feature "mode")
         (body
           (return
             (or
-              (matches-word arg "dev")
-              (or (matches-word arg "release") (matches-word arg "trace"))))))
+              (matches-word argument "dev")
+              (or (matches-word argument "release") (matches-word argument "trace"))))))
       (return
         (or
-          (matches-word op "flag")
-          (and (matches-word op "cpu") (!= (len (cpu arg)) 0))))))
+          (matches-word feature "flag")
+          (and (matches-word feature "cpu") (!= (len (cpu argument)) 0))))))
+
+  (enum RowField u64
+    (Name 1)
+    (Target 2)
+    (Mode 3)
+    (Features 4))
 
   (fn row-has
-    (params (p (ref Plan)) (row u64) (stop u64) (op (slice u8)) (arg (slice u8))) bool
-    (uses (read p op arg))
+    (params
+      (p (ref Plan))
+      (row u64)
+      (stop u64)
+      (feature (slice u8))
+      (argument (slice u8))) bool
+    (uses (read p feature argument))
     (bounds (stack 184) (steps 1099511627776))
 
     (body
-      (when (equal-bytes op "target")
+      (when (equal-bytes feature "target")
         (body
-          (return (equal-bytes arg (word p (+ row 2))))))
-      (when (equal-bytes op "mode")
+          (return (equal-bytes argument (word p (+ row RowField.Target))))))
+      (when (equal-bytes feature "mode")
         (body
-          (return (equal-bytes arg (word p (+ row 3))))))
-      (var i u64 (+ row 4))
+          (return (equal-bytes argument (word p (+ row RowField.Mode))))))
+      (var i u64 (+ row RowField.Features))
       (while (< i stop)
         (decreases (- stop i))
         (body
-          (when (and (equal-bytes (word p i) op) (equal-bytes (word p (+ i 1)) arg))
+          (when
+            (and
+              (equal-bytes (word p i) feature)
+              (equal-bytes (word p (+ i 1)) argument))
             (body
               (return true)))
           (set! i (+ i 2))))
@@ -149,7 +168,7 @@
       (call reject p
         (or
           (!= (kind p i) Tok.Head)
-          (or (not (equal-bytes head "row")) (< stop (+ i 4)))) i
+          (or (not (equal-bytes head "row")) (< stop (+ i RowField.Features)))) i
         "expected row NAME TARGET MODE" head
         "each row must be '(row NAME TARGET MODE ...)'")
       (for index 1 4
@@ -160,44 +179,45 @@
             (+ i index) "invalid row field"
             (word p (+ i index)) "row name, target, and mode must be identifiers")))
 
-      (let name (word p (+ i 1)))
-      (let target (word p (+ i 2)))
-      (let mode (word p (+ i 3)))
+      (let name (word p (+ i RowField.Name)))
+      (let target (word p (+ i RowField.Target)))
+      (let mode (word p (+ i RowField.Mode)))
       (call reject p
         (not (valid "target" target))
-        (+ i 2) "unknown target" target
+        (+ i RowField.Target) "unknown target" target
         "valid targets are 'x86_64-linux', 'arm64-linux', and 'wasm32'")
       (call reject p
         (not (valid "mode" mode))
-        (+ i 3) "unknown mode" mode "valid modes are 'dev', 'release', and 'trace'")
+        (+ i RowField.Mode) "unknown mode" mode
+        "valid modes are 'dev', 'release', and 'trace'")
       (for j 0 count
         (invariant (<= j count))
         (body
           (call reject p
-            (equal-bytes name (word p (+ (at p.rows j) 1)))
-            (+ i 1) "duplicate row" name
+            (equal-bytes name (word p (+ (at p.rows j) RowField.Name)))
+            (+ i RowField.Name) "duplicate row" name
             "each row in '(meta rows ...)' must have a unique name")))
 
-      (var j u64 (+ i 4))
+      (var j u64 (+ i RowField.Features))
       (while (< j stop)
         (decreases (- stop j))
         (body
-          (let op (word p j))
+          (let feature (word p j))
           (call reject p
             (or (!= (end p j) (+ j 2)) (!= (kind p (+ j 1)) Tok.Name)) j
-            "invalid row feature" op
+            "invalid row feature" feature
             "row features must be '(flag NAME)' or '(cpu NAME)'")
-          (let arg (word p (+ j 1)))
+          (let argument (word p (+ j 1)))
           (call reject p
             (not
               (or
-                (equal-bytes op "flag")
-                (and (equal-bytes op "cpu") (equal-bytes target (cpu arg)))))
-            (+ j 1) "invalid flag or CPU" arg
+                (equal-bytes feature "flag")
+                (and (equal-bytes feature "cpu") (equal-bytes target (cpu argument)))))
+            (+ j 1) "invalid flag or CPU" argument
             "valid CPUs are sse2/avx2/bmi2 (x86_64-linux), neon (arm64-linux), simd128 (wasm32)")
           (call reject p
-            (row-has p i j op arg)
-            (+ j 1) "duplicate row feature" arg
+            (row-has p i j feature argument)
+            (+ j 1) "duplicate row feature" argument
             "remove the duplicate feature from this row")
           (set! j (+ j 2))))
 
@@ -211,96 +231,113 @@
 
     (body
       (let rows (u64 (len p.rows)))
-      (let all (- (<< (u64 1) rows) 1))
+      (let all-rows (- (<< (u64 1) rows) 1))
       (var i u64 (end p root))
       (while (> i root)
         (decreases (- i root))
         (body
           (set! i (- i 1))
           (let node (ref (at p.tree i)))
-          (let k node.kind)
-          (let op (word p i))
-          (let a (+ i 1))
+          (let tag node.kind)
+          (let feature (word p i))
+          (let first (+ i 1))
           (let stop node.end)
-          (var val u64 0)
-          (when (== k Tok.True) (body (set! val (+ 256 all))))
-          (when (and (== k Tok.Head) (and (== stop (+ i 2)) (== (kind p a) Tok.Name)))
+          (var packed u64 0)
+          (when (== tag Tok.True) (body (set! packed (+ 256 all-rows))))
+          (when
+            (and (== tag Tok.Head) (and (== stop (+ i 2)) (== (kind p first) Tok.Name)))
             (body
-              (let arg (word p a))
+              (let argument (word p first))
               (call reject p
-                (not (valid op arg)) i "invalid predicate or argument" op
+                (not (valid feature argument)) i "invalid predicate or argument" feature
                 "valid predicates are target, mode, flag, cpu, and, or, not, true, false")
-              (set! val 256)
+              (set! packed 256)
               (for j 0 rows
                 (invariant (<= j rows))
                 (body
                   (let r (at p.rows j))
-                  (set! val (| val (<< (u64 (row-has p r (end p r) op arg)) j)))))
+                  (set! packed
+                    (| packed (<< (u64 (row-has p r (end p r) feature argument)) j)))))
 
               (call reject p
-                (and (== val 256) (equal-bytes op "flag")) a "undeclared flag" arg
+                (and (== packed 256) (equal-bytes feature "flag")) first
+                "undeclared flag" argument
                 "declare this flag in at least one row with '(flag NAME)'")))
-          (when (< a stop)
+          (when (< first stop)
             (body
-              (let left (u64 (field (at p.tree a) flat)))
-              (let b (end p a))
-              (when (and (== k 42) (and (== b stop) (!= left 0)))
+              (let left (u64 (field (at p.tree first) flat)))
+              (let second (end p first))
+              (when (and (== tag Tok.Not) (and (== second stop) (!= left 0)))
                 (body
-                  (set! val (+ 256 (^ left all)))))
-              (when (and (or (== k 15) (== k 44)) (and (< b stop) (== (end p b) stop)))
+                  (set! packed (+ 256 (^ left all-rows)))))
+              (when
+                (and
+                  (or (== tag Tok.And) (== tag Tok.Or))
+                  (and (< second stop) (== (end p second) stop)))
                 (body
-                  (let right (u64 (field (at p.tree b) flat)))
+                  (let right (u64 (field (at p.tree second) flat)))
                   (call reject p
-                    (or (== left 0) (== right 0)) i "invalid predicate operand" op
+                    (or (== left 0) (== right 0)) i "invalid predicate operand" feature
                     "check operand count and types for boolean predicate")
-                  (var high u64 left)
-                  (when (> right high) (body (set! high right)))
+                  (var deeper u64 left)
+                  (when (> right deeper) (body (set! deeper right)))
                   (var bits u64 (& left right))
-                  (when (== k 44) (body (set! bits (| left right))))
-                  (set! val (+ (<< (+ 1 (>> high 8)) 8) (& bits 255)))))))
+                  (when (== tag Tok.Or) (body (set! bits (| left right))))
+                  (set! packed (+ (<< (+ 1 (>> deeper 8)) 8) (& bits 255)))))))
           (call reject p
-            (or (> (>> val 8) 32) (and (== val 0) (or (== root i) (!= k Tok.Name)))) i
-            "invalid predicate, arity or depth" op
+            (or
+              (> (>> packed 8) 32)
+              (and (== packed 0) (or (== root i) (!= tag Tok.Name)))) i
+            "invalid predicate, arity or depth" feature
             "boolean predicates take 1 arg for 'not', 2 args for 'and'/'or', depth <= 32")
-          (set! node.flat (u32 val))))
+          (set! node.flat (u32 packed))))
 
       (return (u8 (field (at p.tree root) flat)))))
 
-  (fn make-path (params (dst (mut-slice u8)) (dir (slice u8)) (path (slice u8)))
+  (const PathSeparator u8 47)
+
+  (const Backslash u8 92)
+
+  (const Dot u8 46)
+
+  (const PathCapacity u64 4096)
+
+  (fn make-path
+    (params (resolved (mut-slice u8)) (directory (slice u8)) (path (slice u8)))
     (slice u8)
-    (uses (write dst) (read dir path))
+    (uses (write resolved) (read directory path))
     (bounds (stack 120) (steps 33554432))
     (spec
-      (requires (== (len dst) 4096))
+      (requires (== (len resolved) 4096))
       (ensures (<= (len result) 21)))
 
     (body
-      (let prefix (len dir))
+      (let prefix (len directory))
       (let n (len path))
       (let size (+ prefix n))
-      (when (or (== n 0) (or (>= size (len dst)) (== (at path 0) 47)))
+      (when (or (== n 0) (or (>= size (len resolved)) (== (at path 0) PathSeparator)))
         (body
           (return "invalid relative path")))
       (for j 0 prefix
         (invariant (<= j prefix))
         (body
-          (put dst j (at dir j))))
+          (put resolved j (at directory j))))
 
       (var first u64 0)
       (for j 0 n
         (invariant (<= j n))
         (body
           (let b (at path j))
-          (when (or (< b 32) (== b 92)) (body (return "escaped path")))
-          (when (== b 47)
+          (when (or (< b 32) (== b Backslash)) (body (return "escaped path")))
+          (when (== b PathSeparator)
             (body
-              (let dot (and (== (+ first 1) j) (== (at path first) 46)))
+              (let dot (and (== (+ first 1) j) (== (at path first) Dot)))
               (when (or (== first j) dot) (body (return "noncanonical path")))
               (set! first (+ j 1))))
-          (put dst (+ prefix j) b)))
+          (put resolved (+ prefix j) b)))
 
       (when (== first n) (body (return "expected file path")))
-      (put dst size 0)
+      (put resolved size 0)
       (return "")))
 
   (fn sources (params (p (ref Plan)) (catalog bool) (all bool) (output (slice u8))) unit
@@ -310,12 +347,12 @@
     (body
       (let file p.file)
       (var prefix u64 (len file))
-      (while (and (!= prefix 0) (!= (at file (- prefix 1)) 47))
+      (while (and (!= prefix 0) (!= (at file (- prefix 1)) PathSeparator))
         (decreases prefix)
         (body
           (set! prefix (- prefix 1))))
 
-      (let dir (window file 0 prefix))
+      (let directory (window file 0 prefix))
       (var i u64 4)
       (when (not catalog) (body (set! i (end p i))))
       (var count u64 0)
@@ -361,11 +398,11 @@
           (let f (ref (at p.files count)))
           (set! f.name (word p name))
           (let literal (word p path))
-          (let rel (window literal 1 (- (len literal) 2)))
-          (let dst (window p.paths offset 4096))
-          (let error (make-path dst dir rel))
+          (let relative (window literal 1 (- (len literal) 2)))
+          (let resolved (window p.paths offset PathCapacity))
+          (let error (make-path resolved directory relative))
           (call reject p (!= (len error) 0) 0 error literal "")
-          (set! f.path (window dst 0 (+ prefix (len rel))))
+          (set! f.path (window resolved 0 (+ prefix (len relative))))
           (set! offset (+ offset (+ (len f.path) 1)))
           (call reject p
             (or (equal-bytes f.path file) (equal-bytes f.name (word p 1))) 0
@@ -461,11 +498,14 @@
           (call reject p (>= count (len p.rows)) 0 "too many rows" p.file "")
           (call validate-row p i count)
           (put p.rows count i)
-          (when (and (not all) (equal-bytes key (word p (+ (+ i 1) (u64 target)))))
+          (when
+            (and
+              (not all)
+              (equal-bytes key (word p (+ (+ i RowField.Name) (u64 target)))))
             (body
               (call reject p
                 (!= p.stop 0)
-                (+ i 2) "ambiguous target; specify --row" key
+                (+ i RowField.Target) "ambiguous target; specify --row" key
                 "multiple rows share this target; select one explicitly with '--row NAME'")
               (set! p.start count)
               (set! p.stop (+ count 1))))
@@ -497,20 +537,20 @@
     (body
       (let row (at p.rows index))
       (set! p.row row)
-      (set! p.name (word p (+ row 1)))
-      (set! p.target (word p (+ row 2)))
-      (set! p.mode (word p (+ row 3)))
+      (set! p.name (word p (+ row RowField.Name)))
+      (set! p.target (word p (+ row RowField.Target)))
+      (set! p.mode (word p (+ row RowField.Mode)))
       (when (not inspect)
         (body
           (call reject p
             (not (equal-bytes p.target "x86_64-linux"))
-            (+ row 2) "unsupported manifest build target" p.target
+            (+ row RowField.Target) "unsupported manifest build target" p.target
             "native manifest builds require target 'x86_64-linux'; use check/audit for other targets")
           (if (or (equal-bytes command "build") (equal-bytes command "cost"))
             (body
               (call reject p
                 (not (equal-bytes p.mode "release"))
-                (+ row 3) "build requires a release row" p.name
+                (+ row RowField.Mode) "build requires a release row" p.name
                 "select a release row or use 'blade trace' for a trace row"))
             (body
               (var expected (slice u8) "release")
@@ -518,7 +558,7 @@
               (when (equal-bytes command "--internal-dev") (body (set! expected "dev")))
               (call reject p
                 (not (equal-bytes p.mode expected))
-                (+ row 3) "mode conflicts with row" p.name
+                (+ row RowField.Mode) "mode conflicts with row" p.name
                 "match the build command to the selected manifest row mode")))))
       (set! p.count 0)
       (let n (u64 (len p.files)))
