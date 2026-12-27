@@ -274,7 +274,13 @@
       (damaged s t (replace-bytes expanded 81 1 (hex-bytes "01")) 6)
       (damaged s t (window saved 0 76) 6)
       (let prefix (window saved 0 (- (len saved) 32)))
-      (damaged s t (replace-bytes prefix 74 1 (hex-bytes "ff")) 6)
+      (for i 74 78
+        (body
+          (damaged s t (replace-bytes prefix i 1 (hex-bytes "ff")) 6)))
+
+      (damaged s t (replace-bytes prefix 72 2 (hex-bytes "0000")) 6)
+      (damaged s t (replace-bytes prefix 72 2 (hex-bytes "0600")) 6)
+      (damaged s t (replace-bytes prefix 72 2 (hex-bytes "0480")) 6)
       (damaged s t (join prefix "trailing") 8)
       (leaf s 0 "(/ 3 0)")
       (refuse s t 6)
@@ -455,14 +461,6 @@
     (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
 
     (body
-      (let (mut paths) (type Cursor (Cursor group)))
-      (while (> (len paths.data) 0)
-        (decreases (len paths.data))
-        (body
-          (let file (next-item (ref paths)))
-          (write-file s file
-            (replacement (read-file s file) "stack 256" "stack 4096"))))
-
       (let clean (args "build/blade_rel build" (args group "-o @/plain")))
       (let command (args "build/blade_rel session" (args group "-o @/cached")))
       (let (mut samples) (type (array Samples 5)))
@@ -495,35 +493,24 @@
       (let _ (write 1 "Checked session: "))
       (return (medians s samples))))
 
-  (fn chain (params (s (ref Launch)) (t (ref Tally)) (timed bool)) unit
-    (uses linux (write s t))
-    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+  (fn disk-bench
+    (params
+      (s (ref Launch))
+      (t (ref Tally))
+      (group (slice u8))
+      (src (slice u8))
+      (timed bool)
+      (checked bool)) unit
+    (uses linux (write s t) (read group src))
+    (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
 
     (body
       (let root "@/bench/M0.blade")
-      (directory (path s "@/bench"))
-      (let (mut group) (type (slice u8) root))
-      (for i 1 48
-        (body
-          (let n (number i))
-          (let prev (number (- i 1)))
-          (let file (join "@/bench/M" (join n ".blade")))
-          (let name (select (== i 47) "main" (join "g" n)))
-          (simple s file
-            (join "M" n) name
-            (join "M" prev)
-            (join "(+ (g" (join prev ") (+ 1 0))")))
-          (set! group (args group file))))
-
+      (let clean
+        (select checked "build/blade_rel build" "build/blade_rel --internal-release"))
+      (let reuse (args clean "--cache=@/bench"))
       (let rounds (select timed (u64 21) (u64 1)))
-      (when timed
-        (body
-          (build-image s
-            "build/blade_rel build --std bench/metrics.blade bench/blade/lib/timing.blade"
-            "@/timer")))
       (let (mut samples) (type (array Samples 5)))
-      (let src
-        "(module M0 (export g0) (import) (fn g0 (params) u64 (bounds (stack 256) (steps LIMIT)) (body (let x VALUE) (return x))))\n")
       (for r 0 rounds
         (body
           (let (mut paths) (type Cursor (Cursor group)))
@@ -542,10 +529,7 @@
                   (let text (replacement src "LIMIT" (select (== phase 4) "257" "256")))
                   (write-file s root
                     (replacement text "VALUE" (select (== phase 0) "1" "2")))))
-              (let cc
-                (select
-                  (== phase 0) "build/blade_rel --internal-release"
-                  "build/blade_rel --internal-release --cache=@/bench"))
+              (let cc (select (== phase 0) clean reuse))
               (let command (args cc (args group "-o @/cached")))
               (let file (path s image))
               (remove file)
@@ -570,6 +554,14 @@
               (fresh s file)
               (when (== phase 0) (body (write-file s "@/plain" (load file))))
               (when (or (== phase 1) (== phase 2)) (body (compare s t "@/plain")))
+              (when checked
+                (body
+                  (execute s (args "build/blade_rel verify" image) 0)
+                  (add-checks t 1)
+                  (when (>= phase 3)
+                    (body
+                      (build-image s (args clean group) "@/plain")
+                      (compare s t "@/plain")))))
               (run s t (select (< phase 3) (u64 48) (u64 49)))
               (when (== phase 2) (body (set! opaque (read-file s "@/bench/M0.biface"))))
               (when (== phase 3)
@@ -579,8 +571,50 @@
 
       (when timed
         (body
-          (medians s samples)
-          (session-bench s group src)))
+          (when checked
+            (body
+              (let _ (write 1 "Checked disk: "))))
+          (medians s samples)))
+      (return unit)))
+
+  (fn chain (params (s (ref Launch)) (t (ref Tally)) (timed bool)) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let root "@/bench/M0.blade")
+      (directory (path s "@/bench"))
+      (let (mut group) (type (slice u8) root))
+      (for i 1 48
+        (body
+          (let n (number i))
+          (let prev (number (- i 1)))
+          (let file (join "@/bench/M" (join n ".blade")))
+          (let name (select (== i 47) "main" (join "g" n)))
+          (simple s file
+            (join "M" n) name
+            (join "M" prev)
+            (join "(+ (g" (join prev ") (+ 1 0))")))
+          (set! group (args group file))))
+
+      (when timed
+        (body
+          (build-image s
+            "build/blade_rel build --std bench/metrics.blade bench/blade/lib/timing.blade"
+            "@/timer")))
+      (let src
+        "(module M0 (export g0) (import) (fn g0 (params) u64 (bounds (stack 256) (steps LIMIT)) (body (let x VALUE) (return x))))\n")
+      (disk-bench s t group src timed false)
+      (let (mut paths) (type Cursor (Cursor group)))
+      (while (> (len paths.data) 0)
+        (decreases (len paths.data))
+        (body
+          (let file (next-item (ref paths)))
+          (write-file s file
+            (replacement (read-file s file) "stack 256" "stack 4096"))))
+
+      (disk-bench s t group src timed true)
+      (when timed (body (session-bench s group src)))
       (return unit)))
 
   (fn replay-edits (params (s (ref Launch)) (t (ref Tally))) unit
@@ -741,7 +775,7 @@
       (resident s t)
       (replay-edits s t)
       (need
-        (and (== t.controls 15) (== t.checks (select timed (u64 514) (u64 154))))
+        (and (== t.controls 21) (== t.checks (select timed (u64 1045) (u64 185))))
         "proof cache coverage")
       (metric "cache_checks=" t.checks)
       (metric " cache_controls=" t.controls)

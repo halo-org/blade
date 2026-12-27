@@ -213,6 +213,8 @@
     (index u64)
     (hit bool)
     (same-api bool)
+    (check-paths bool)
+    (last-row u8)
     (extra u32)
     (name-start u32)
     (name-size u32))
@@ -287,6 +289,29 @@
 
       (return (window path i (- (len path) i)))))
 
+  (fn ends-in (params (path (slice u8)) (suffix (slice u8))) bool
+    (uses (read path suffix))
+    (bounds (stack 192) (steps 536871024))
+
+    (body
+      (let n (len suffix))
+      (return
+        (and (>= (len path) n) (same-bytes (window path (- (len path) n) n) suffix)))))
+
+  (fn has-cache-path (params) bool
+    (uses linux)
+    (bounds (stack 272) (steps 42949672960))
+
+    (body
+      (for i 1 (argc)
+        (body
+          (let path (argv i))
+          (when (or (ends-in path ApiSuffix) (ends-in path ProofSuffix))
+            (body
+              (return true)))))
+
+      (return false)))
+
   (const ReadNoFollowNonblock u64 133120)
 
   (const CreateTruncateNoFollowNonblock u64 133697)
@@ -326,16 +351,17 @@
       (call copy-in path (copy-in path prefix source) suffix)
       (put path size 0)
       (let name (window path 0 size))
-      (let key (path-key name))
-      (for i 1 (argc)
+      (when row.check-paths
         (body
-          (when (same-bytes key (path-key (argv i)))
+          (let key (path-key name))
+          (for i 1 (argc)
             (body
-              (call write 2 "Cache path conflicts with input or output: ")
-              (call write 2 name)
-              (call write 2 "\n")
-              (return error)))))
-
+              (when (same-bytes key (path-key (argv i)))
+                (body
+                  (let _ (write 2 "Cache path conflicts with input or output: "))
+                  (let _ (write 2 name))
+                  (let _ (write 2 "\n"))
+                  (return error)))))))
       (var flags u64 ReadNoFollowNonblock)
       (when save (body (set! flags CreateTruncateNoFollowNonblock)))
       (let fd (openat CurrentDirectory name flags CachePermissions))
@@ -586,7 +612,7 @@
       (options u8)
       (memory (mut-slice u8))) bool
     (uses linux (read nodes symbols source selection dir) (write rows memory))
-    (bounds (stack 6112) (steps 281474976710656))
+    (bounds (stack 6120) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
@@ -618,10 +644,12 @@
       (let specialized (!= (& options 12) 0))
       (let policy-key (or specialized (!= roots 0)))
       (let by-source (and policy-key (not templates)))
+      (let check-paths (has-cache-path))
       (let source-keys (window memory 0 (* DigestBytes total)))
       (for i 0 total
         (invariant (<= i total))
         (body
+          (set! (at rows i check-paths) check-paths)
           (call sha256
             (field (at rows i) src)
             (window source-keys (* DigestBytes i) DigestBytes))))
@@ -743,7 +771,7 @@
   (fn record (params (row (ref CacheEntry)) (cert (mut-slice u64)) (n u32) (wide bool))
     u32
     (uses (write row cert))
-    (bounds (stack 152) (steps 1048576))
+    (bounds (stack 192) (steps 1048576))
 
     (body
       (let records row.records)
@@ -751,6 +779,15 @@
       (var size u64 n)
       (when wide (body (set! size (* 8 n))))
       (when (> (+ offset size) (- (len records) DigestBytes)) (body (return 0)))
+      (when (and row.hit (== size 4))
+        (body
+          (let word (at (view-as u32 (window records offset 4)) 0))
+          (set! (at cert 0) (u8 word))
+          (set! (at cert 1) (u8 (>> word 8)))
+          (set! (at cert 2) (u8 (>> word 16)))
+          (set! (at cert 3) (u8 (>> word 24)))
+          (set! row.index (+ offset 4))
+          (return n)))
       (let bytes (window records offset size))
       (let words (view-as u64 bytes))
       (for j 0 n
@@ -796,19 +833,23 @@
 
     (body
       (when (== (len rows) 0) (body (return (solve code goals id cert scratch))))
-      (var lo u64 0)
-      (var hi u64 (len rows))
-      (while (< lo hi)
-        (decreases (- hi lo))
+      (let (mut lo) (type u64 (at rows 0 last-row)))
+      (when (or (>= lo (len rows)) (!= (at rows lo root) root))
         (body
-          (let i (>> (+ lo hi) 1))
-          (if (< (field (at rows i) root) root)
+          (set! lo 0)
+          (let (mut hi) (type u64 (len rows)))
+          (while (< lo hi)
+            (decreases (- hi lo))
             (body
-              (set! lo (+ i 1)))
-            (body
-              (set! hi i)))))
+              (let i (>> (+ lo hi) 1))
+              (if (< (at rows i root) root)
+                (body
+                  (set! lo (+ i 1)))
+                (body
+                  (set! hi i)))))
 
-      (when (== lo (len rows)) (body (return 0)))
+          (when (== lo (len rows)) (body (return 0)))
+          (set! (at rows 0 last-row) (u8 lo))))
       (let row (ref (at rows lo)))
       (when (!= row.root root) (body (return 0)))
       (let offset row.index)
@@ -835,9 +876,42 @@
           (put tag 0 (| n (<< (u32 wide) 15)))))
       (return (record row cert n wide))))
 
+  (fn log-entries (params (rows (slice CacheEntry))) unit
+    (uses linux (read rows))
+    (bounds (stack 4336) (steps 42949672960))
+
+    (body
+      (let (mut buffer) (type (array u8 4096)))
+      (let (mut used) (type u64 0))
+      (for i 0 (len rows)
+        (invariant (<= i (len rows)))
+        (body
+          (let path (at rows i path))
+          (let (mut label) (type (slice u8) "cache hit: "))
+          (when (not (at rows i hit)) (body (set! label "cache miss: ")))
+          (let n (+ (+ (len label) (len path)) 1))
+          (when (and (!= used 0) (> (+ used n) (len buffer)))
+            (body
+              (let _ (write 2 (window buffer 0 used)))
+              (set! used 0)))
+          (if (> n (len buffer))
+            (body
+              (let _ (write 2 label))
+              (let _ (write 2 path))
+              (let _ (write 2 "\n")))
+            (body
+              (let end (copy-in buffer (copy-in buffer used label) path))
+              (set! (at buffer end) 10)
+              (set! used (+ end 1))))))
+
+      (when (!= used 0)
+        (body
+          (let _ (write 2 (window buffer 0 used)))))
+      (return unit)))
+
   (fn cache-finish (params (rows (mut-slice CacheEntry)) (dir (slice u8))) bool
     (uses linux (read dir) (write rows))
-    (bounds (stack 4768) (steps 8796093022208))
+    (bounds (stack 4784) (steps 8796093022208))
     (spec
       (requires (replayed-module-proofs rows))
       (ensures (implies result (complete-sidecars rows))))
@@ -855,10 +929,7 @@
         (invariant (<= i (len rows)))
         (body
           (let row (ref (at rows i)))
-          (let path row.path)
-          (if row.hit
-            (body
-              (call write 2 "cache hit: "))
+          (when (not row.hit)
             (body
               (let api row.iface)
               (let records row.records)
@@ -870,12 +941,12 @@
                   (not row.same-api)
                   (!= (transfer row dir ApiSuffix api true) (len api)))
                 (body
+                  (log-entries (window rows 0 i))
                   (return false)))
               (when (!= (transfer row dir ProofSuffix proof true) (len proof))
                 (body
-                  (return false)))
-              (call write 2 "cache miss: ")))
-          (call write 2 path)
-          (call write 2 "\n")))
+                  (log-entries (window rows 0 i))
+                  (return false)))))))
 
+      (log-entries rows)
       (return true))))
