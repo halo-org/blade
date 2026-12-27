@@ -83,7 +83,62 @@
       (call text "\n")
       (return (need false "direct call exceeds steps"))))
 
-  (fn margins (params (ds (slice Decl)) (d Decl)) unit
+  (fn listed (params (name (slice u8)) (words (slice u8))) bool
+    (uses (read name words))
+    (bounds (stack 512) (steps 1073741824))
+
+    (body
+      (var start u64 0)
+      (let n (len words))
+      (for i 0 n
+        (invariant (<= start i) (<= i n))
+        (body
+          (when (== (at words i) 32)
+            (body
+              (when (same name (window words start (- i start))) (body (return true)))
+              (set! start (+ i 1))))))
+
+      (return (same name (window words start (- n start))))))
+
+  (fn sum-all-calls (params (d Decl)) bool
+    (uses (read d))
+    (bounds (stack 1024) (steps 17179869184))
+
+    (body
+      (when (same d.owner "ARM64")
+        (body
+          (return
+            (listed d.name
+              "a64-field a64-name a64-path address-bits arm-op compare-op delta emit-branch emit-memory emit-results fail-op finish-elf immediate-op ir-word local-op operand-register pick-byte put-word read-op result-register scaled-offset select-word stack-edge to-register"))))
+      (when (same d.owner "Elf64") (body (return (same d.name "header"))))
+      (when (same d.owner "Kernel")
+        (body
+          (return
+            (listed d.name
+              "difference-edge flip-signs infer-interval is-constant literal-bit literal-bits positive-bit prior-pair range-holds strict-bound unsigned-mask"))))
+      (when (same d.owner "Mir")
+        (body
+          (return (listed d.name "bind-value emit-inst expression opcode"))))
+      (when (same d.owner "Opt") (body (return (listed d.name "is-edge mark"))))
+      (when (same d.owner "Solver") (body (return (same d.name "emit-step"))))
+      (when (same d.owner "Vcgen")
+        (body
+          (return
+            (listed d.name
+              "calculate edge-value magnitude rank-row type-mask unsafe"))))
+      (when (same d.owner "Wasm32")
+        (body
+          (return
+            (listed d.name
+              "bind-slot choose-word element-width emit-constant emit-intrinsic emit-memory-access input-path literal-arguments next-node node-kind node-text open-section portable-tree require-portable same-binding source-type wasm-build wasm-checked zero-literal"))))
+      (when (same d.owner "X64")
+        (body
+          (return
+            (listed d.name
+              "alu-op arg-reg binary byte guard mov reg-op rel setcc-op simd stack-op step-reg transfer"))))
+      (return false)))
+
+  (fn margins (params (ds (slice Decl)) (d Decl)) bool
     (uses linux (read ds d))
     (bounds (stack 8192) (steps 1125899906842624))
 
@@ -91,12 +146,21 @@
       (let f d.file)
       (let first (+ d.code 1))
       (let count (u64 (descendants f d.code)))
+      (let summed (sum-all-calls d))
       (var nodes u64 0)
+      (var work u64 (+ count 1))
       (for k 0 count
         (invariant (<= k count))
         (body
           (let i (+ first k))
-          (when (is-head (kind f i)) (body (set! nodes (+ nodes 1))))))
+          (let tag (kind f i))
+          (when summed
+            (body
+              (call need
+                (and
+                  (and (!= tag Tok.For) (!= tag Tok.While))
+                  (and (!= tag Tok.Handle) (!= tag Tok.Escape))) d.name)))
+          (when (is-head tag) (body (set! nodes (+ nodes 1))))))
 
       (for k 0 count
         (invariant (<= k count))
@@ -106,12 +170,31 @@
             (body
               (var callee (slice u8) (word f i))
               (when (same callee "call") (body (set! callee (word f (+ i 1)))))
-              (when (not (same callee d.name))
+              (if (same callee d.name)
+                (body
+                  (call need (not summed) d.name))
                 (body
                   (let j (resolve ds d callee))
-                  (when (< j (len ds)) (body (call margin d (at ds j) nodes)))))))))
+                  (when (< j (len ds))
+                    (body
+                      (let child (at ds j))
+                      (call margin d child nodes)
+                      (when summed
+                        (body
+                          (set! work (plus work child.step-limit))))))))))))
 
-      (return unit)))
+      (when (and summed (!= work d.step-limit))
+        (body
+          (call text d.owner)
+          (call text ".")
+          (call text d.name)
+          (call text " declared=")
+          (call report d.step-limit)
+          (call text " structural=")
+          (call report work)
+          (call text "\n")
+          (call need false "backend step ceiling")))
+      (return summed)))
 
   (fn get (params (ds (slice Decl)) (name (slice u8))) Decl
     (uses linux (read ds name))
@@ -288,11 +371,13 @@
 
     (body
       (let count (u64 (len ds)))
+      (var checked u64 0)
       (for i 0 count
         (invariant (<= i count))
         (body
-          (call margins ds (at ds i))))
+          (when (margins ds (at ds i)) (body (set! checked (+ checked 1))))))
 
+      (call need (== checked 81) "missing backend step check")
       (let heap (mappings ds))
       (let verify (verifier ds))
       (let solve (solver ds verify))
@@ -377,6 +462,7 @@
       (call exact ds "backend" backend)
       (call exact ds "compile" compile-cost)
       (call exact ds "main" main-cost)
-      (call field-count "main_heap=" heap)
+      (call field-count "backend_step_checks=" checked)
+      (call field-count " main_heap=" heap)
       (call field-count " main_step_ceiling=" main-cost)
       (return (text "\n")))))

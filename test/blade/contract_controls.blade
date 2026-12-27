@@ -2,26 +2,38 @@
   (export main)
   (import NativeTest ContractSource ContractBudgets ContractStack)
 
-  (fn overclaim (params (ds (mut-slice Decl)) (heap-fault bool)) unit
-    (uses linux (write ds))
+  (fn change-limit (params (ds (mut-slice Decl)) (fault (slice u8))) unit
+    (uses linux (write ds) (read fault))
     (bounds (stack 1048576) (steps 4611686018427387904))
 
     (body
       (let count (u64 (len ds)))
+      (let backend (or (same fault "backend-high") (same fault "backend-low")))
       (for i 0 count
         (invariant (<= i count))
         (body
           (let d (ref (at ds i)))
-          (when (and (same d.owner "Main") (same d.name "main"))
+          (if backend
             (body
-              (if heap-fault
+              (when (and (same d.owner "X64") (same d.name "mov"))
                 (body
-                  (set! d.heap-limit (+ d.heap-limit 4096)))
+                  (set! d.step-limit
+                    (select
+                      (same fault "backend-low")
+                      (- d.step-limit 1)
+                      (+ d.step-limit 1)))
+                  (return (resources ds)))))
+            (body
+              (when (and (same d.owner "Main") (same d.name "main"))
                 (body
-                  (set! d.step-limit (+ d.step-limit 1))))
-              (return (resources ds))))))
+                  (if (same fault "heap")
+                    (body
+                      (set! d.heap-limit (+ d.heap-limit 4096)))
+                    (body
+                      (set! d.step-limit (+ d.step-limit 1))))
+                  (return (resources ds))))))))
 
-      (return (need false "missing Main.main"))))
+      (return (need false "missing budget control target"))))
 
   (fn corrupt (params (image (mut-slice u8)) (fault (slice u8))) unit
     (uses linux (write image) (read fault))
@@ -79,10 +91,12 @@
       (let n (collect table 3))
       (let ds (window table 0 n))
       (let fault (argv 1))
-      (let heap-fault (same fault "heap"))
-      (when (or heap-fault (same fault "steps"))
+      (when
+        (or
+          (or (same fault "heap") (same fault "steps"))
+          (or (same fault "backend-high") (same fault "backend-low")))
         (body
-          (call overclaim ds heap-fault)
+          (call change-limit ds fault)
           (return 0)))
       (let image (copy (load (argv 2) 4194304)))
       (call corrupt image fault)
