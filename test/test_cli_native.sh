@@ -405,6 +405,32 @@ width '(+ 0xffffffffffffffff 1)' 20
 reject 6 audit --status "$tmp/width"
 reject 6 audit --strict "$tmp/width"
 grep -Fq 'Unproved VC: arithmetic ' "$tmp/error"
+# A bare unit evaluates to zero, even beside a declaration with that
+# name. Prove neither the value of a local nor that of a global instead.
+unit_case() {
+    for spec in '' "(spec (ensures (== result $4)))"; do
+        cat >"$tmp/unit" <<BLADE
+(module Unit (export probe main) (import) $1
+  (fn probe (params ($2 u64)) u64 (bounds (stack 128) (steps 256))
+    $spec (body $3 (let x (u64 unit)) (return x)))
+  (fn main (params) u64 (bounds (stack 512) (steps 512))
+    (spec (ensures (<= result 0xffffffffffffffff))) (body (probe 42))))
+BLADE
+        if [ -z "$spec" ]; then
+            fresh_build "$tmp/unit-app" "$blade" build --nonfunc "$tmp/unit"
+            "$tmp/unit-app"
+        else
+            reject 6 build --nonfunc "$tmp/unit" -o "$tmp/unsupported"
+            reject 6 audit --status "$tmp/unit"
+            reject 6 audit --strict "$tmp/unit"
+            grep -Fq 'Unproved VC: ensures probe: ==' "$tmp/error"
+        fi
+    done
+}
+unit_case '' n '(let unit n)' n
+unit_case '' unit '' unit
+unit_case '(const unit u64 42)' n '' 42
+
 # Struct invariants alone affect strict, but private claims do not.
 probe="$tmp/contract"
 printf '%s\n' '(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))' >"$probe"
