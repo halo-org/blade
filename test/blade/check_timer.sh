@@ -6,14 +6,32 @@ suite=test/blade/std_timer.blade
 grep -Fxq 'trust Timers' "$d/audit"
 expect_miss 'unexpected capability in Timers' grep -Eq '\(axiom |\(trust |\(uses .*linux' "$d/audit"
 
-# Each run checks three streams of 16384 operations against an independent
-# insertion log, including the entire heap representation after every step.
-images=0 audits=0 controls=0
+. test/blade/opaque.sh
+open_record TimerQueue TimerState <"$lib" >"$d/queue.blade"
+open_record VirtualClock ClockState <"$d/queue.blade" >"$d/open.blade"
+private_record "$blade" "$lib" "$d/open.blade" Timers TimerQueue \
+    '(var obj TimerQueue (timer-init)) (var order (array u8 64)) (var pos (array u8 64))
+     (var ids (array u64 64)) (var times (array u64 64)) (var tags (array u64 64))' \
+    count '(TimerQueue 0 0 0 order pos ids times tags)'
+private_record "$blade" "$lib" "$d/open.blade" Timers VirtualClock \
+    '(var obj VirtualClock (clock-init))' now '(VirtualClock 0)'
+
+# The insertion log is independent of the heap. In an extra white-box
+# replay, check the entire heap after every step and force ID exhaustion.
+change '(import Timers)' '(import Timers TimerLayout)' <"$suite" >"$d/one"
+change '(call capacity)' '(call capacity) (call exhaustion)' <"$d/one" >"$d/two"
+change '(let head (next-deadline q))' '(call check-heap q) (let head (next-deadline q))' <"$d/two" >"$d/layout.blade"
+images=0 audits=0 controls=10
 for mode in --mode=dev build --mode=release; do
     rm -f "$d/image"
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     "$cc" "$mode" --nonfunc --invariants "$lib" "$suite" -o "$d/image"
+    fresh_build "$d/plain" "$cc" "$mode" --invariants --nonfunc "$d/open.blade" "$suite"
+    cmp "$d/image" "$d/plain"
+    fresh_build "$d/internal" "$cc" "$mode" --invariants --nonfunc \
+        "$d/open.blade" test/blade/timer_layout.blade "$d/layout.blade"
+    "$d/internal"
     # The raw tuned tier checks execution parity, not machine certification.
     if [ "$mode" != --mode=release ]; then
         verify_both 0 "$d/image"

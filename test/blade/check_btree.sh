@@ -8,12 +8,28 @@ cc=$bin/blade_rel
 expect_output 'trust BTrees' grep '^trust ' "$d/audit"
 expect_miss 'unexpected linux dependency in BTrees' grep -q 'linux' "$lib"
 
-audits=0 controls=0
+. test/blade/opaque.sh
+open_record BTree BTreeState <"$lib" >"$d/open.blade"
+private_record "$cc" "$lib" "$d/open.blade" BTrees BTree \
+    '(var buf (array u64 560)) (var obj BTree (btree-init buf))' leaves '(BTree buf 0 1 1)'
+
+# Only the layout oracle sees the unsealed copy. Reuse the same stream
+# of mutations, checking the physical directory after each one.
+change '(import BTrees)' '(import BTrees TreeLayout)' <"$suite" >"$d/one"
+change '(call queries m t key)' '(call structure t) (call queries m t key)' <"$d/one" >"$d/two"
+change '(assert (== (btree-len t) (btree-capacity)))' '(assert (== t.leaves 16))' <"$d/two" >"$d/three"
+change '(assert (== (btree-len t) 0))' '(assert (== t.leaves 1)) (assert (== (btree-len t) 0))' <"$d/three" >"$d/layout.blade"
+audits=0 controls=5
 for mode in --mode=dev build --mode=release; do
     rm -f "$d/test"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
+    fresh_build "$d/plain" "$compiler" "$mode" --invariants --nonfunc "$d/open.blade" "$suite"
+    cmp "$d/test" "$d/plain"
+    fresh_build "$d/internal" "$compiler" "$mode" --invariants --nonfunc \
+        "$d/open.blade" test/blade/btree_layout.blade "$d/layout.blade"
+    "$d/internal"
     # build is audited Release. Tuned Release checks execution parity only.
     if [ "$mode" != --mode=release ]; then
         verify_both 0 "$d/test"

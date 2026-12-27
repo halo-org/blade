@@ -311,12 +311,13 @@ report 6 src/std/chacha20.blade
 line '  invariant [proved] (<= (+ 13 i) (len input))'
 line '  invariant [proved] (<= (+ 16 (* 4 i)) 32)'
 line '  ensures [unproved] (== out (rfc8439.block key counter nonce))'
-# The standard library harness supplies a concrete 66-word queue.
-report 6 src/std/ring.blade
-line '  requires [unproved] (== (len r) 66)'
+# The standard library harness supplies an exact 560-word tree pool.
+report 6 src/std/btree.blade
+line '  requires [unproved] (== (len pool) 560)'
+report 6 src/std/btree.blade test/blade/std_btree.blade
+line '  requires [proved] (== (len pool) 560)'
 report 6 src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade \
     src/std/ring.blade src/std/sort.blade test/blade/std_test.blade
-line '  requires [proved] (== (len r) 66)'
 line '  ensures [unproved] (ring_valid r)'
 # Mixed clauses, one missed call or return, and an abstract loop.
 report 6 test/blade/audit_partial.blade
