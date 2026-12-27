@@ -297,6 +297,18 @@ for tier in --mode=dev build; do
     expect 0 "$tmp/hmac"
 done
 
+# The checked SHA-256 path uses scalar builtins even when the benchmark
+# helpers are linked. Importing any one shadows a builtin with a non-CT call.
+set -- bench/blade/native/sha256.blade bench/blade/lib/*.blade
+compile "$tmp/sha" build bench/blade/sha256.blade "$@"
+audit_pair 0 "$tmp/sha"
+for helper in be32 ror32 not32; do
+    change '(import)' "(import $helper)" <bench/blade/sha256.blade >"$tmp/shadow.blade"
+    expect 8 "$compiler" build "$tmp/shadow.blade" "$@" -o "$tmp/rejected" 2>"$tmp/log"
+    grep -Fq "constant-time '(meta ct true)' check failed" "$tmp/log"
+    no_output "$tmp/rejected"
+done
+
 probe() {
     cat >"$tmp/input" <<BLADE
 (module Probe (export main) (import)
