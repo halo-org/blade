@@ -103,6 +103,58 @@ leaf:
     nop
 1:  mov %rsp, %r15
     add $16, %rsp
+#elif defined(SPILL_CLEAR) || defined(SPILL_PARTIAL)
+    push %rdi
+    mov %rsp, %r15
+#ifdef SPILL_CLEAR
+    movq $0, (%rsp)
+#else
+    movl $0, (%rsp)  /* Upper half still belongs to the original argument. */
+#endif
+    pop %rcx
+    test %rcx, %rcx
+    jne 1f
+    nop
+1:
+#elif defined(REGISTER_CLEAR) || defined(REGISTER_PARTIAL)
+    xor %eax, %eax
+#ifdef REGISTER_CLEAR
+    mov %eax, %edi   /* Unlike a dword spill, this clears the upper half. */
+#else
+    sete %dil
+#endif
+    test %rdi, %rdi
+    jne 1f
+    nop
+1:
+#elif defined(SET_BRANCH)
+    test %rdi, %rdi
+    setne %al
+    movzbl %al, %eax
+    test %eax, %eax
+    jne 1f
+    nop
+1:
+#elif defined(TAKEN_BRANCH)
+    test %rsi, %rsi
+    jne 1f
+    ret
+1:  test %rdi, %rdi
+    je 2f
+    nop
+2:
+#elif defined(CMOV_ADDRESS)
+    xor %ecx, %ecx
+    mov $1, %eax
+    test %rdi, %rdi
+    cmovne %eax, %ecx
+    mov secret_word+8(,%rcx,8), %eax
+#elif defined(DIVIDEND_HIGH)
+    mov %edi, %edx
+    and $1, %edx
+    xor %eax, %eax
+    mov $5, %ecx
+    div %ecx
 #elif defined(CROSS_CALL)
     call leaf
     test %rax, %rax

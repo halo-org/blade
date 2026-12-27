@@ -81,8 +81,10 @@ def check_report(data, lines, peak, manifest=None, secrets=0, regions=()):
 
 def fixtures():
     safe = dict(FRAME=176, DEEP=2056, NESTED=96, PATHS=48, CLEAR=16, PUBLIC_MEM=8, PUBLIC_INDIRECT=16,
-                PUBLIC_DIV=8, DATA_FLOW=8, SELECT_SAFE=8, BENCH=24)
+                SPILL_CLEAR=16, REGISTER_CLEAR=8, PUBLIC_DIV=8, DATA_FLOW=8, SELECT_SAFE=8, BENCH=24)
     leaks = dict(SECRET_MEM='branch', OVERLAP='branch', SPILL='branch', CROSS_CALL='branch',
+                 SPILL_PARTIAL='branch', REGISTER_PARTIAL='branch', SET_BRANCH='branch',
+                 TAKEN_BRANCH='branch', CMOV_ADDRESS='address', DIVIDEND_HIGH='div',
                  ADDRESS='address', BASE_ADDRESS='address', INDIRECT_CALL='indirect',
                  INDIRECT_JMP='indirect', DIVISOR='div', DIVIDEND='div', CARRY='branch',
                  BRANCH_FAR='branch', SELECT_BRANCH='branch')
@@ -95,13 +97,14 @@ def fixtures():
         caught += name in leaks
     audit(BUILD/'PATHS.elf', '--secrets=rdi,rsi', error='secret-branch')
     caught += 1
+    leak_peaks = {'SPILL': 24, 'SPILL_PARTIAL': 16, 'CROSS_CALL': 16}
     exact = 0
     for name in (*safe, *leaks):
         path = BUILD / f'{name}.elf'
         if name.startswith('INDIRECT_'):
             audit(path, error='unknown-target')
             continue
-        expected = safe.get(name, 24 if name == 'SPILL' else 16 if name == 'CROSS_CALL' else 8)
+        expected = safe.get(name, leak_peaks.get(name, 8))
         actual = peak(path)
         assert actual == expected, (name, actual, expected)
         checked(path, status=actual & 255, timeout=2)
@@ -216,6 +219,25 @@ def integrity(tmp, seed_rejections):
         audit(path, *policy, match, error=error)
         rejected += 1
 
+    # Valid alternatives must pass on their own and fail against the original
+    # manifest for that reason alone. Changing the entry skips the CALL.
+    variants = [(24, struct.pack('<Q', 0x401005), 0),
+                (8192, bytes.fromhex('5159'), 16),  # push/pop a different register
+                (8192, bytes.fromhex('9090'), 8)]   # remove the leaf spill
+    for offset, replacement, stack in variants:
+        altered = bytearray(data)
+        altered[offset:offset+len(replacement)] = replacement
+        tamper(path, altered)
+        check_report(altered, audit(path, *policy), stack)
+    path.write_bytes(data)
+    policies = [('--secrets=rdi,rdx', policy[1]), (policy[0], '--memory=0x600001:8'),
+                (policy[0], '--memory=0x600000:7')]
+    for changed in policies:
+        check_report(data, audit(path, *changed), 16)
+        audit(path, *changed, match, error='manifest-mismatch')
+        rejected += 1
+    assert manifest.read_bytes() == trusted
+
     # A code change can fail structural validation before manifest matching.
     for off, _, size, _ in executable(data):
         for i in range(off, off+size):
@@ -241,6 +263,7 @@ def integrity(tmp, seed_rejections):
         path.write_bytes(data[:n])
         audit(path,error='elf')
     attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3 + 6
+    attempts += len(variants) + len(policies)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
