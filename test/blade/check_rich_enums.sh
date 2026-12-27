@@ -36,6 +36,52 @@ for tier in boot dev release strict; do
     run 255 wrong-tag
 done
 
+# Scalar tags should cost exactly the corresponding small literals. A local
+# record and an exact dotted declaration still take precedence over tags.
+plain_tags() {
+    cat <<EOF
+(module Use (export main) (import Tags)
+  (struct Box (Add u8))
+  (const Op.Named u8 7)
+  (fn classify (params (x u8)) u64 (bounds (stack 128) (steps 128))
+    (body (when (== x $1) (body (return 1)))
+          (when (== x $2) (body (return 8)))
+          (when (== x $3) (body (return 16))) (return x)))
+  (fn shadow (params) u64 (bounds (stack 256) (steps 512))
+    (body (let Op (Box 10)) (return (classify Op.Add))))
+  (fn main (params) u64 (bounds (stack 512) (steps 2048))
+    (body (return (+ (classify $1) (classify $2) (classify $3) (shadow) (classify Op.Named))))))
+EOF
+}
+plain_tags Op.Zero Op.Add Op.Max >"$d/tagged"
+plain_tags 0 3 127 >"$d/literals"
+cat >"$d/narrow" <<'EOF'
+(module Narrow (export main) (import Tags)
+  (fn main (params) u64 (bounds (stack 128) (steps 64))
+    (body (let x (u8 1)) (return (+ x Wide.Small)))))
+EOF
+tags='(enum Op u8 (Zero 0) (Add 3) (Max 127) (Named 99))'
+echo "(module Tags (export Op Wide) (import) $tags (enum Wide u32 (Small 3)))" >"$d/public"
+echo "(module Tags (export) (import) $tags)" >"$d/private"
+for tier in boot dev release audited; do
+    compile "$d/literals" "$d/public"
+    cp "$d/image" "$d/reference"
+    compile "$d/tagged" "$d/public"
+    cmp "$d/image" "$d/reference" || fail 'tagged code differs from literal code'
+    if [ "$tier" = boot ]; then chmod +x "$d/image"; fi
+    run 42
+    expected=1
+    if [ "$tier" != boot ]; then
+        expect_status 28 compile "$d/narrow" "$d/public" >"$d/out" 2>&1 &&
+            no_output "$d/image" || fail 'narrow operand accepted'
+        controls=$((controls+1))
+        expected=36
+    fi
+    expect_status "$expected" compile "$d/tagged" "$d/private" >"$d/out" 2>&1 &&
+        no_output "$d/image" || fail 'private tag accepted'
+    controls=$((controls+1))
+done
+
 probe() {
     printf '(module M (export main) (import) %s (fn main (params) u64 (bounds (stack 1024) (steps 256)) (body %s (return 0))))\n' \
         "$1" "$2" >"$d/bad"
