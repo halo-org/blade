@@ -39,23 +39,26 @@
 
     (body
       (let o c.out)
-      (when o.error (body (return 9)))
+      (when o.error (body (return DiagnosticCode.Capacity)))
       (var pos u64 0)
       (while (< pos o.used)
         (decreases (- o.used pos))
         (body
           (let n (write 1 (window o.data pos (- o.used pos))))
-          (when (<= n 0) (body (return 2)))
+          (when (<= n 0) (body (return DiagnosticCode.Output)))
           (set! pos (+ pos (u64 n)))))
 
       (let gap c.audit-gap)
-      (when (== gap 0) (body (return 0)))
-      (let k c.audit-kind)
-      (call diag-header-item 6 "unproved exported " (token-label (u32 k)) " clause")
+      (when (== gap 0) (body (return DiagnosticCode.Ok)))
+      (let k (u32 c.audit-kind))
+      (call diag-header-item DiagnosticCode.Unproved "unproved exported "
+        (token-label k) " clause")
       (let mark (at c.evidence gap))
       (var note (slice u8) "no replayable proof for this clause")
-      (when (== mark 3) (body (set! note "proved at some sites but not all")))
-      (when (and (== k 49) (== mark 0))
+      (when (== mark EvidenceMark.Partial)
+        (body
+          (set! note "proved at some sites but not all")))
+      (when (and (== k Tok.Requires) (== mark EvidenceMark.Missing))
         (body
           (set! note "no caller evidence; include a caller in the audit")))
       (when (== k Tok.Inv)
@@ -66,7 +69,7 @@
           (call diag-help note))
         (body
           (call diag-node c gap note)))
-      (return 6)))
+      (return DiagnosticCode.Unproved)))
 
   (fn cost-name (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
@@ -220,6 +223,14 @@
           (prefixed name prefix)
           (equal (window name start (- (len name) start)) (word c (+ d 1)))))))
 
+  (enum AuditCode u8
+    (Accepted 0)
+    (ControlFlow 7)
+    (ConstantTime 8)
+    (Recursion 9)
+    (Stack 10)
+    (ConstantTimePolicy 11))
+
   (fn profile-blocker (params (c (ref Driver)) (info (slice u64)) (count u64)) unit
     (uses (write c) (read info))
     (bounds (stack 312) (steps 34359738368))
@@ -230,7 +241,7 @@
       (let index (at info 1))
       (call text o " (blocked ")
       (cond
-        (on (== code 7)
+        (on (== code AuditCode.ControlFlow)
           (body
             (if (== (at info 4) 0)
               (body
@@ -246,17 +257,22 @@
                     (call byte o (at digits (& b 15)))))
 
                 (call byte o 41)))))
-        (on (or (== code 8) (== code 11)) (body (call text o "constant-time")))
-        (on (== code 9) (body (call text o "recursion")))
-        (on (== code 10)
+        (on (or (== code AuditCode.ConstantTime) (== code AuditCode.ConstantTimePolicy))
+          (body
+            (call text o "constant-time")))
+        (on (== code AuditCode.Recursion) (body (call text o "recursion")))
+        (on (== code AuditCode.Stack)
           (body
             (call show-count o "stack-budget (bound " (at info 2))
             (call show-count o ") (peak " (at info 3))
             (call byte o 41)))
-        (on (!= code 0) (body (call show-count o "native-audit " code)))
+        (on (!= code AuditCode.Accepted)
+          (body
+            (call show-count o "native-audit " code)))
         (body
           (call text o c.release-gate)))
-      (when (and (>= code 7) (<= code 10) (< index count))
+      (when
+        (and (>= code AuditCode.ControlFlow) (<= code AuditCode.Stack) (< index count))
         (body
           (call byte o 32)
           (call cost-name c (at c.scratch index))))
@@ -350,17 +366,25 @@
 
       (when (not found)
         (body
-          (call diag-header-item 4 "no concrete native function " name "")
-          (return 4)))
+          (call diag-header-item DiagnosticCode.Invalid "no concrete native function "
+            name "")
+          (return DiagnosticCode.Invalid)))
       (call text o ")\n")
       (let status (send-output c))
-      (when (== status 9)
+      (when (== status DiagnosticCode.Capacity)
         (body
-          (call diag-header 9 "inspection exceeds 4 MiB output limit")))
-      (when (== status 2)
+          (call diag-header DiagnosticCode.Capacity
+            "inspection exceeds 4 MiB output limit")))
+      (when (== status DiagnosticCode.Output)
         (body
-          (call diag-header 2 "could not write inspection to stdout")))
+          (call diag-header DiagnosticCode.Output
+            "could not write inspection to stdout")))
       (return status)))
+
+  (enum Truth u8
+    (Unknown 0)
+    (False 1)
+    (True 2))
 
   (fn truth (params (c (ref Driver)) (i u64)) u64
     (uses (read c))
@@ -370,58 +394,60 @@
       (let k (kind c i))
       (let a (+ i 1))
       (let end (next c i))
-      (when (== k Tok.False) (body (return 1)))
-      (when (== k Tok.True) (body (return 2)))
-      (when (>= a end) (body (return 0)))
+      (when (== k Tok.False) (body (return Truth.False)))
+      (when (== k Tok.True) (body (return Truth.True)))
+      (when (>= a end) (body (return Truth.Unknown)))
       (var x u64 (at c.pc a))
-      (when (and (== k 42) (!= x 0)) (body (return (- 3 x))))
+      (when (and (== k Tok.Not) (!= x Truth.Unknown)) (body (return (- 3 x))))
       (let b (next c a))
-      (when (or (>= b end) (!= (next c b) end)) (body (return 0)))
+      (when (or (>= b end) (!= (next c b) end)) (body (return Truth.Unknown)))
       (let y (at c.pc b))
       (let implies (and (== k Tok.Head) (equal (word c i) "implies")))
-      (when (or (or (== k 15) (== k 44)) implies)
+      (when (or (or (== k Tok.And) (== k Tok.Or)) implies)
         (body
-          (when (and implies (equivalent c a b)) (body (return 2)))
+          (when (and implies (equivalent c a b)) (body (return Truth.True)))
           (when (not implies)
             (body
               (when
                 (or
-                  (and (== (kind c a) 42) (equivalent c (+ a 1) b))
-                  (and (== (kind c b) 42) (equivalent c a (+ b 1))))
+                  (and (== (kind c a) Tok.Not) (equivalent c (+ a 1) b))
+                  (and (== (kind c b) Tok.Not) (equivalent c a (+ b 1))))
                 (body
-                  (if (== k 15)
+                  (if (== k Tok.And)
                     (body
-                      (return 1))
+                      (return Truth.False))
                     (body
-                      (return 2)))))))
-          (when (and implies (!= x 0)) (body (set! x (- 3 x))))
-          (var decisive u64 2)
-          (when (== k 15) (body (set! decisive 1)))
+                      (return Truth.True)))))))
+          (when (and implies (!= x Truth.Unknown)) (body (set! x (- 3 x))))
+          (var decisive u64 Truth.True)
+          (when (== k Tok.And) (body (set! decisive Truth.False)))
           (when (or (== x decisive) (== y decisive)) (body (return decisive)))
           (when (== x y) (body (return x)))
-          (return 0)))
-      (when (or (== k 0) (and (and (>= k 7) (<= k 12)) (!= k 8)))
+          (return Truth.Unknown)))
+      (when (comparison k)
         (body
           (when (equivalent c a b)
             (body
-              (when (or (== k 0) (or (== k 7) (== k 11))) (body (return 1)))
-              (return 2)))
+              (when (or (== k Tok.Ne) (or (== k Tok.Lt) (== k Tok.Gt)))
+                (body
+                  (return Truth.False)))
+              (return Truth.True)))
           (when (and (== (kind c a) Tok.Integer) (== (kind c b) Tok.Integer))
             (body
               (let left (number c a))
               (let right (number c b))
-              (when (and (== k 0) (!= left right)) (body (return 2)))
-              (when (and (== k 7) (< left right)) (body (return 2)))
-              (when (and (== k 9) (<= left right)) (body (return 2)))
-              (when (and (== k 10) (== left right)) (body (return 2)))
-              (when (and (== k 11) (> left right)) (body (return 2)))
-              (when (and (== k 12) (>= left right)) (body (return 2)))
-              (return 1)))
-          (when (and (!= x 0) (!= y 0))
+              (when (and (== k Tok.Ne) (!= left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Lt) (< left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Le) (<= left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Eq) (== left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Gt) (> left right)) (body (return Truth.True)))
+              (when (and (== k Tok.Ge) (>= left right)) (body (return Truth.True)))
+              (return Truth.False)))
+          (when (and (!= x Truth.Unknown) (!= y Truth.Unknown))
             (body
-              (when (== k 10) (body (return (+ 1 (u64 (== x y))))))
-              (when (== k 0) (body (return (+ 1 (u64 (!= x y))))))))))
-      (return 0)))
+              (when (== k Tok.Eq) (body (return (+ 1 (u64 (== x y))))))
+              (when (== k Tok.Ne) (body (return (+ 1 (u64 (!= x y))))))))))
+      (return Truth.Unknown)))
 
   (fn contract (params (c (ref Driver)) (d u64)) bool
     (uses linux (write c))
@@ -431,7 +457,7 @@
       (let i (slot c d Tok.Spec))
       (when (== i 0)
         (body
-          (call diag-header-item 4 "exported function "
+          (call diag-header-item DiagnosticCode.Invalid "exported function "
             (word c (+ d 1)) " is missing a '(spec ...)' contract")
           (call diag-node c (+ d 1) "no '(spec (ensures ...))' declared")
           (call diag-help
@@ -442,7 +468,7 @@
       (let span (- end i))
       (when (or (> span 256) (> span (* 4 (- i d))))
         (body
-          (call diag-header-item 4 "contract on "
+          (call diag-header-item DiagnosticCode.Invalid "contract on "
             (word c (+ d 1)) " exceeds maximum AST size for audit")
           (call diag-node c i "specification too large")
           (call diag-help
@@ -460,7 +486,7 @@
 
       (when (or (> bytes 2048) (> bytes (* 4 header-bytes)))
         (body
-          (call diag-header-item 4 "contract on "
+          (call diag-header-item DiagnosticCode.Invalid "contract on "
             (word c (+ d 1)) " exceeds maximum text size for audit")
           (call diag-node c i "specification text too large")
           (call diag-help "keep '(spec ...)' at most 2048 bytes and 4x signature text")
@@ -479,9 +505,10 @@
       (while (< x post)
         (decreases (- post x))
         (body
-          (when (== (at c.pc x) 1)
+          (when (== (at c.pc x) Truth.False)
             (body
-              (call diag-header-item 4 "unsatisfiable precondition in "
+              (call diag-header-item DiagnosticCode.Invalid
+                "unsatisfiable precondition in "
                 (word c (+ d 1)) "")
               (call diag-node c x "precondition simplifies to false")
               (call diag-help
@@ -494,9 +521,10 @@
       (while (< x end)
         (decreases (- end x))
         (body
-          (when (!= (at c.pc x) 0)
+          (when (!= (at c.pc x) Truth.Unknown)
             (body
-              (call diag-header-item 4 "trivial or tautological postcondition in "
+              (call diag-header-item DiagnosticCode.Invalid
+                "trivial or tautological postcondition in "
                 (word c (+ d 1)) "")
               (call diag-node c x "postcondition is syntactically constant")
               (call diag-help
@@ -526,10 +554,14 @@
           (return (!= (at c.symbol (- i 2)) 0))))
       (when (and c.signature (== k Tok.Bounds)) (body (return true)))
       (when (or (== k Tok.Proof) (== k Tok.Body)) (body (return true)))
-      (when (and (== k 59) (== count 1)) (body (return true)))
-      (when (and (== k 32) (== count 2)) (body (return (== (number c (+ i 1)) 0))))
-      (when (and (== k 49) (== count 2)) (body (return (== (kind c (+ i 1)) Tok.True))))
-      (when (and (== k 39) (== count 3))
+      (when (and (== k Tok.Uses) (== count 1)) (body (return true)))
+      (when (and (== k Tok.Heap) (== count 2))
+        (body
+          (return (== (number c (+ i 1)) 0))))
+      (when (and (== k Tok.Requires) (== count 2))
+        (body
+          (return (== (kind c (+ i 1)) Tok.True))))
+      (when (and (== k Tok.Meta) (== count 3))
         (body
           (return (and (equal (word c (+ i 1)) "ct") (== (kind c (+ i 2)) Tok.False)))))
       (return false)))
@@ -617,7 +649,7 @@
                           (and
                             (== (kind c (+ i 1)) Tok.Name)
                             (== (kind c (+ i 2)) Tok.Name))))))
-                  (if (or (== k 29) tag)
+                  (if (or (== k Tok.Field) tag)
                     (body
                       (put dots depth (next c (+ i 1)))
                       (set! space false))
@@ -707,14 +739,15 @@
             (body
               (when (not (declared c n (window s 6 (- (len s) 6))))
                 (body
-                  (call diag-header-item 4 "unknown axiom reference " s "")
+                  (call diag-header-item DiagnosticCode.Invalid
+                    "unknown axiom reference " s "")
                   (call diag-node c i
                     "axiom is not declared in this module or its imports")
                   (call diag-help
                     "declare '(axiom ...)' or import the module that defines it")
                   (call die-note-core c i)
                   (return false)))))
-          (when (or (== k Tok.Head) (or (== k 22) (== k 23)))
+          (when (or (== k Tok.Head) (or (== k Tok.By) (== k Tok.Call)))
             (body
               (var marker u64 i)
               (when (!= k Tok.Head) (body (set! marker (+ i 1))))
@@ -722,7 +755,8 @@
               (when
                 (or (equal key "assume") (or (equal key "admit") (equal key "sorry")))
                 (body
-                  (call diag-header-item 4 "forbidden unproven proof step " key "")
+                  (call diag-header-item DiagnosticCode.Invalid
+                    "forbidden unproven proof step " key "")
                   (call diag-node c marker "unjustified proof step rejected by audit")
                   (call diag-help
                     "replace with a valid proof or an explicit '(by trust <axiom>)' referencing a declared axiom")
@@ -733,7 +767,7 @@
                 (body
                   (when (>= (+ marker 1) (next c i))
                     (body
-                      (call diag-header-item 4 "empty " key
+                      (call diag-header-item DiagnosticCode.Invalid "empty " key
                         " clause requires at least one axiom name")
                       (call diag-node c marker "missing axiom name")
                       (call die-note-core c marker)
@@ -744,7 +778,7 @@
                       (when
                         (or (!= (kind c j) Tok.Name) (not (declared c n (word c j))))
                         (body
-                          (call diag-header-item 4 "unknown axiom "
+                          (call diag-header-item DiagnosticCode.Invalid "unknown axiom "
                             (word c j) " in trust/depends clause")
                           (call diag-node c j
                             "axiom is not declared in the import closure")
@@ -841,14 +875,14 @@
           (while (< k (next c m))
             (decreases (- (next c m) k))
             (body
-              (when (and (!= (kind c k) 39) (same c (+ k 1) i))
+              (when (and (!= (kind c k) Tok.Meta) (same c (+ k 1) i))
                 (body
                   (set! found true)))
               (set! k (next c k))))
 
           (when (not found)
             (body
-              (call diag-header-item 4 "exported symbol "
+              (call diag-header-item DiagnosticCode.Invalid "exported symbol "
                 (word c i) " is not declared in this module")
               (call diag-node c i "no matching declaration in module")
               (call diag-help
@@ -863,7 +897,7 @@
           (let k (kind c d))
           (when (and (== k Tok.Struct) (not (invariant-fields c.source c.nodes d)))
             (body
-              (call diag-header-item 4 "struct invariant on "
+              (call diag-header-item DiagnosticCode.Invalid "struct invariant on "
                 (word c (+ d 1)) " references an undeclared field")
               (call diag-node c (+ d 5) "unknown field in '(inv ...)'")
               (call diag-node-sec c (+ d 1) "struct declared here")
@@ -871,15 +905,17 @@
                 "only fields declared on 'self' may appear in '(inv ...)'")
               (call die-note-core c (+ d 1))
               (return false)))
-          (when (!= k 39)
+          (when (!= k Tok.Meta)
             (body
               (var earlier u64 first)
               (while (< earlier d)
                 (decreases (- d earlier))
                 (body
-                  (when (and (!= (kind c earlier) 39) (same c (+ earlier 1) (+ d 1)))
+                  (when
+                    (and (!= (kind c earlier) Tok.Meta) (same c (+ earlier 1) (+ d 1)))
                     (body
-                      (call diag-header-item 4 "duplicate declaration "
+                      (call diag-header-item DiagnosticCode.Invalid
+                        "duplicate declaration "
                         (word c (+ d 1)) " in module")
                       (call diag-node c (+ d 1) "redefined here")
                       (call diag-node-sec c (+ earlier 1) "first defined here")
@@ -925,14 +961,17 @@
       (ensures
         (implies
           (!= result 0)
-          (and (>= result id) (< result (next c id)) (!= (at c.evidence result) 1)))))
+          (and
+            (>= result id)
+            (< result (next c id))
+            (!= (at c.evidence result) EvidenceMark.Proved)))))
 
     (body
       (var i u64 id)
       (while (< i (next c id))
         (decreases (- (next c id) i))
         (body
-          (when (and (!= (kind c i) Tok.And) (!= (at c.evidence i) 1))
+          (when (and (!= (kind c i) Tok.And) (!= (at c.evidence i) EvidenceMark.Proved))
             (body
               (return i)))
           (set! i (next-conjunct c i))))
@@ -967,7 +1006,7 @@
                   (set! counts.bounds-count (+ counts.bounds-count 1)))
                 (body
                   (set! counts.unproved (+ counts.unproved 1))
-                  (when (and exported (!= k 35))
+                  (when (and exported (!= k Tok.Invariant))
                     (body
                       (when (and c.strict-audit (== counts.exports 0))
                         (body
@@ -1154,10 +1193,10 @@
                     (or
                       (or (== k Tok.Inv) (== k Tok.Bounds))
                       (or
-                        (== k 35)
+                        (== k Tok.Invariant)
                         (and
                           (== (method-spec c d) 0)
-                          (or (== k 49) (== k Tok.Ensures)))))
+                          (or (== k Tok.Requires) (== k Tok.Ensures)))))
                     (body
                       (call show-clauses c i exported (ref counts))))))))))
 

@@ -1,8 +1,12 @@
 (module DirectStatic
   (export stage-operations OperationType operation-type inline-operations)
-  (import DirectContext Diag Lex Parse)
+  (import Check DirectContext Diag Lex Parse)
 
-  (const Operation u32 0x02000000)
+  (const OperationTag u32 0x02000000)
+
+  (const OperationTagMask u32 0xfffc0000)
+
+  (const OperationIndexMask u32 0x3ffff)
 
   (struct Site
     (target u32)
@@ -25,7 +29,7 @@
     (bounds (stack 736) (steps 2147483648))
 
     (body
-      (call die-msg c id 4 "invalid static operation" message "")
+      (call die-msg c id DiagnosticCode.Invalid "invalid static operation" message "")
       (return unit)))
 
   (fn append (params (c (ref Driver)) (id u64) (tag u64) (end u64)) u64
@@ -106,7 +110,7 @@
 
     (body
       (let t (primitive (word c id)))
-      (when (<= t 9) (body (return t)))
+      (when (<= t ValueType.I64) (body (return t)))
       (return 0)))
 
   (fn capture-type (params (c (ref Driver)) (d u64) (binder u64)) u64
@@ -201,14 +205,14 @@
 
     (body
       (let group (group-of c fn-id))
-      (let expr (next c group))
-      (when (or (!= (kind c group) Tok.Group) (!= (next c expr) (next c fn-id)))
+      (let expression (next c group))
+      (when (or (!= (kind c group) Tok.Group) (!= (next c expression) (next c fn-id)))
         (body
           (call reject c fn-id
             "expected a scalar function with one expression and no assumed contracts")))
       (var p u64 (+ group 1))
-      (while (< p expr)
-        (decreases (- expr p))
+      (while (< p expression)
+        (decreases (- expression p))
         (body
           (when
             (or
@@ -221,7 +225,7 @@
           (set! p (next c p))))
 
       (let plan (sites c))
-      (for i expr (next c fn-id)
+      (for i expression (next c fn-id)
         (body
           (let k (kind c i))
           (if (== k Tok.Name)
@@ -240,7 +244,7 @@
                   (set! slot.binder b)
                   (set! slot.type-id ty)
                   (set! slot.first i)
-                  (for j expr i
+                  (for j expression i
                     (body
                       (when (== (field (at plan j) binder) b)
                         (body
@@ -269,14 +273,16 @@
     (spec
       (requires (< arg (len c.nodes)))
       (ensures
-        (<= result 0x3ffff)
+        (<= result OperationIndexMask)
         (implies
           (!= result 0)
-          (== (field (at c.nodes arg) flat) (| Operation result)))))
+          (== (field (at c.nodes arg) flat) (| OperationTag result)))))
 
     (body
       (let code (field (at c.nodes arg) flat))
-      (when (== (& code 0xfffc0000) Operation) (body (return (& code 0x3ffff))))
+      (when (== (& code OperationTagMask) OperationTag)
+        (body
+          (return (& code OperationIndexMask))))
       (return 0)))
 
   (struct OperationType (open-record)
@@ -292,10 +298,10 @@
         (== (== result.group 0) (== result.result 0))))
 
     (body
-      (let op (static-actual c id))
-      (when (!= op 0)
+      (let operation (static-actual c id))
+      (when (!= operation 0)
         (body
-          (let group (group-of c op))
+          (let group (group-of c operation))
           (when (== (kind c group) Tok.Group)
             (body
               (let plan (sites c))
@@ -374,8 +380,8 @@
     (bounds (stack 1208) (steps 2251799813685248))
 
     (body
-      (let op (resolve-operation c d arg))
-      (let group (group-of c op))
+      (let operation (resolve-operation c d arg))
+      (let group (group-of c operation))
       (let actual (atom c arg Tok.Name))
       (let formal (+ f 2))
       (var a u64 (+ group 1))
@@ -401,8 +407,8 @@
       (when (== (kind c group) Tok.Params)
         (body
           (call checked-parameter c result a)
-          (when (== (simple-function c op) 0) (body (return unit)))))
-      (set! (field (at c.nodes actual) flat) (| Operation (u32 op)))
+          (when (== (simple-function c operation) 0) (body (return unit)))))
+      (set! (field (at c.nodes actual) flat) (| OperationTag (u32 operation)))
       (when (== (kind c group) Tok.Group)
         (body
           (put c.symbol actual actual)
@@ -491,10 +497,10 @@
       (let plan (sites c))
       (for arg (+ request 3) (next c request)
         (body
-          (let op (static-actual c arg))
-          (when (and (!= op 0) (== (kind c (group-of c op)) Tok.Group))
+          (let operation (static-actual c arg))
+          (when (and (!= operation 0) (== (kind c (group-of c operation)) Tok.Group))
             (body
-              (for i (last-child c op) (next c op)
+              (for i (last-child c operation) (next c operation)
                 (body
                   (let field-info (at plan i))
                   (when
@@ -563,15 +569,15 @@
               (same c (+ t 1) ty)))))
       (return (same c t ty))))
 
-  (fn direct-values (params (c (ref Driver)) (d u64) (group u64) (expr u64) (end u64))
-    bool
+  (fn direct-values
+    (params (c (ref Driver)) (d u64) (group u64) (expression u64) (end u64)) bool
     (uses (write c))
     (bounds (stack 368) (steps 1125899906842624))
 
     (body
       (let plan (sites c))
       (var expected u64 (+ group 1))
-      (for i expr end
+      (for i expression end
         (body
           (let k (kind c i))
           (when (or (== k Tok.Div) (== k Tok.Rem) (== k Tok.And) (== k Tok.Or))
@@ -592,13 +598,13 @@
 
       (return (== expected (next c group)))))
 
-  (fn operation-result (params (c (ref Driver)) (group u64) (expr u64)) u64
+  (fn operation-result (params (c (ref Driver)) (group u64) (expression u64)) u64
     (uses (write c))
     (bounds (stack 264) (steps 35184372088832))
 
     (body
       (let plan (sites c))
-      (for i expr (next c expr)
+      (for i expression (next c expression)
         (body
           (let k (kind c i))
           (when
@@ -610,9 +616,9 @@
               (== k Tok.True)
               (== k Tok.False))
             (body
-              (return 1)))
+              (return ValueType.Bool)))
           (when (== k Tok.Head) (body (return (scalar c i))))
-          (when (== k Tok.Integer) (body (return 0)))
+          (when (== k Tok.Integer) (body (return ValueType.Unknown)))
           (when (== k Tok.Name)
             (body
               (let p (parameter c group i))
@@ -620,23 +626,26 @@
               (let ty (field (at plan i) type-id))
               (when (or (== (kind c ty) Tok.True) (== (kind c ty) Tok.False))
                 (body
-                  (return 1)))
+                  (return ValueType.Bool)))
               (return (scalar c ty))))))
 
-      (return 0)))
+      (return ValueType.Unknown)))
 
   (fn inline-expression
-    (params (c (ref Driver)) (d u64) (site u64) (end u64) (op u64) (result u64)) unit
+    (params (c (ref Driver)) (d u64) (site u64) (end u64) (operation u64) (result u64))
+    unit
     (uses linux (write c))
     (bounds (stack 1136) (steps 4503599627370496))
 
     (body
-      (let group (group-of c op))
-      (var expr u64 (next c group))
-      (when (== (kind c group) Tok.Params) (body (set! expr (simple-function c op))))
-      (when (== expr 0)
+      (let group (group-of c operation))
+      (var expression u64 (next c group))
+      (when (== (kind c group) Tok.Params)
         (body
-          (call reject c op "non-scalar operation cannot be inlined")))
+          (set! expression (simple-function c operation))))
+      (when (== expression 0)
+        (body
+          (call reject c operation "non-scalar operation cannot be inlined")))
       (let plan (sites c))
       (var param u64 (+ group 1))
       (var actual u64 (+ site 1))
@@ -651,15 +660,15 @@
           (set! param (next c param))))
 
       (when (!= actual end) (body (call reject c site "too many function arguments")))
-      (let direct (direct-values c d group expr (next c expr)))
+      (let direct (direct-values c d group expression (next c expression)))
       (var typed bool false)
       (when (!= result 0)
         (body
           (let expected (scalar c result))
-          (let inferred (operation-result c group expr))
+          (let inferred (operation-result c group expression))
           (when (and (!= inferred 0) (!= expected inferred))
             (body
-              (call reject c expr "operation result type mismatch")))
+              (call reject c expression "operation result type mismatch")))
           (set! typed (== inferred 0))))
       (let block c.count)
       (when (or (not direct) typed) (body (call append c site Tok.Body 0)))
@@ -685,7 +694,7 @@
           (put c.symbol key key)
           (call atom c result Tok.Name)))
       (let begin c.count)
-      (for i expr (next c expr)
+      (for i expression (next c expression)
         (body
           (let source-kind (kind c i))
           (if (== source-kind Tok.Name)
@@ -754,12 +763,12 @@
                 (set! follow item.stop)))
             (on (and (== k Tok.Head) (!= r 0) (!= (static-actual c i) 0))
               (body
-                (let op (static-actual c i))
+                (let operation (static-actual c i))
                 (var result u64 (field (at plan (at c.symbol i)) result))
-                (when (== (kind c (group-of c op)) Tok.Params)
+                (when (== (kind c (group-of c operation)) Tok.Params)
                   (body
-                    (set! result (after-second c op))))
-                (call inline-expression c d i (next c i) op result)
+                    (set! result (after-second c operation))))
+                (call inline-expression c d i (next c i) operation result)
                 (set! follow (next c i))))
             (on
               (and

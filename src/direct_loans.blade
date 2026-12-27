@@ -2,6 +2,17 @@
   (export check-loans)
   (import DirectContext Kernel Lex Vcgen)
 
+  (enum LoanMode u64
+    (Value 0)
+    (Read 1)
+    (Write 2))
+
+  (enum Storage u8
+    (Unknown 0)
+    (Local 1)
+    (Shared 2)
+    (Exclusive 3))
+
   (struct Path
     (bytes Extent)
     (ty u64)
@@ -28,7 +39,7 @@
     (bounds (stack 736) (steps 4294967296))
 
     (body
-      (call die-msg c id 24 "invalid borrow" msg
+      (call die-msg c id DiagnosticCode.Place "invalid borrow" msg
         "use distinct writable storage or end the conflicting loan before this access")
       (return unit)))
 
@@ -48,7 +59,7 @@
 
       (return false)))
 
-  (fn check-row (params (c (ref Driver)) (d u64) (p u64) (how u64)) unit
+  (fn check-row (params (c (ref Driver)) (d u64) (p u64) (loan-mode u64)) unit
     (uses (read c))
     (bounds (stack 840) (steps 281474976710656))
 
@@ -65,7 +76,7 @@
             (body
               (when
                 (or seen
-                  (!= how (+ 1 (u64 write)))
+                  (!= loan-mode (+ 1 (u64 write)))
                   (and write
                     (== (kind c (+ p 1)) Tok.Ref)
                     (not (exclusive-ref c (+ p 1)))))
@@ -82,10 +93,14 @@
 
     (body
       (let t (+ p 1))
-      (when (or (== (kind c t) Tok.MutSlice) (exclusive-ref c t)) (body (return 2)))
-      (when (and (== (kind c t) Tok.Name) (< (resolve-type c t) 256)) (body (return 0)))
-      (when (explicit-write c d p) (body (return 2)))
-      (return 1)))
+      (when (or (== (kind c t) Tok.MutSlice) (exclusive-ref c t))
+        (body
+          (return LoanMode.Write)))
+      (when (and (== (kind c t) Tok.Name) (< (resolve-type c t) 256))
+        (body
+          (return LoanMode.Value)))
+      (when (explicit-write c d p) (body (return LoanMode.Write)))
+      (return LoanMode.Read)))
 
   (fn checked-signature (params (c (ref Driver)) (d u64)) bool
     (uses (read c))
@@ -115,7 +130,7 @@
 
     (body
       (when (descriptor ty) (body (return 0xffffffffffffffff)))
-      (when (== (shape ty) 1) (body (return (type-width c (elem ty)))))
+      (when (== (shape ty) Shape.Borrow) (body (return (type-width c (elem ty)))))
       (return (type-width c ty))))
 
   (fn root-path (params (c (ref Driver)) (name u64) (ty u64) (storage u64)) Path
@@ -124,7 +139,10 @@
 
     (body
       (let size (width c ty))
-      (return (Path (Extent name storage size 0 size) ty 0 (!= storage 2) true))))
+      (return
+        (Path
+          (Extent name storage size 0 size) ty 0
+          (!= storage Storage.Shared) true))))
 
   (fn unknown (params) Path
     (bounds (stack 136) (steps 64))
@@ -152,16 +170,16 @@
     (bounds (stack 1272) (steps 1125899906842624))
 
     (body
-      (when (or (< (elem x.ty) 256) (> (shape x.ty) 1) (== key 0))
+      (when (or (< (elem x.ty) 256) (> (shape x.ty) Shape.Borrow) (== key 0))
         (body
           (call reject c id "unresolved borrowed field")))
       (let d (- (elem x.ty) 256))
       (when (!= (kind c d) Tok.Struct) (body (call reject c id "not a record loan")))
       (let f (project-field c id x.ty key))
       (let ty (resolve-type c (+ f 1)))
-      (when (or (descriptor ty) (== (shape ty) 1))
+      (when (or (descriptor ty) (== (shape ty) Shape.Borrow))
         (body
-          (set! x.bytes.storage 0)
+          (set! x.bytes.storage Storage.Unknown)
           (set! x.exact false)))
       (call narrow x (number c (last-child c f)) (type-width c ty))
       (set! x.ty ty)
@@ -205,8 +223,8 @@
         (body
           (set! x.ty (elem ty)))
         (body
-          (set! x.ty (+ 0x200000 (elem ty)))
-          (when x.writable (body (set! x.ty (+ 0x300000 (elem ty)))))))
+          (set! x.ty (+ SliceTag (elem ty)))
+          (when x.writable (body (set! x.ty (+ MutSliceTag (elem ty)))))))
       (return unit)))
 
   (fn component (params (c (ref Driver)) (i u64)) bool
@@ -235,7 +253,9 @@
 
       (when (>= base (next c id)) (body (return (unknown))))
       (var x Path (unknown))
-      (when (== (kind c base) Tok.Bytes) (body (set! x (root-path c base 0x200002 2))))
+      (when (== (kind c base) Tok.Bytes)
+        (body
+          (set! x (root-path c base ByteSliceType Storage.Shared))))
       (when (== (kind c base) Tok.Name)
         (body
           (let text (word c base))
@@ -274,7 +294,7 @@
           (cond
             (on (== k Tok.Ref)
               (body
-                (when (!= (shape x.ty) 0)
+                (when (!= (shape x.ty) Shape.Plain)
                   (body
                     (call reject c base
                       "borrow the referent, not the loan descriptor")))
@@ -282,7 +302,7 @@
                   (body
                     (call reject c base "cannot borrow shared storage exclusively")))
                 (set! x.writable (exclusive-ref c base))
-                (set! x.ty (+ 0x100000 x.ty))))
+                (set! x.ty (+ RefTag x.ty))))
             (on (== k Tok.Field)
               (body
                 (call project c (ref x) base (next c (+ base 1)))))
@@ -371,7 +391,7 @@
     (bounds (stack 800) (steps 17592186044416))
 
     (body
-      (when (and writing (or (not x.writable) (== x.bytes.storage 0)))
+      (when (and writing (or (not x.writable) (== x.bytes.storage Storage.Unknown)))
         (body
           (call reject c id "write requires a known exclusive loan")))
       (for i 0 s.count
@@ -396,7 +416,7 @@
     (bounds (stack 72) (steps 256))
 
     (body
-      (return (or (== (shape ty) 1) (descriptor ty)))))
+      (return (or (== (shape ty) Shape.Borrow) (descriptor ty)))))
 
   (fn binding (params (c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
@@ -414,7 +434,9 @@
           (set! init (next c t))
           (when (not (alias-type ty))
             (body
-              (call remember c s name (next c i) (root-path c name ty 1) false)
+              (call remember c s name
+                (next c i)
+                (root-path c name ty Storage.Local) false)
               (return unit)))))
       (when (>= init (next c i))
         (body
@@ -445,7 +467,7 @@
               (set! x.writable false)
               (call remember c s name (next c i) x true)))
           (return unit)))
-      (when (or (== x.bytes.storage 0) (== x.bytes.root 0))
+      (when (or (== x.bytes.storage Storage.Unknown) (== x.bytes.root 0))
         (body
           (call reject c init "unknown loan origin")))
       (when var-form
@@ -467,7 +489,7 @@
 
     (body
       (let x (path c s arg))
-      (when (or (== x.bytes.root 0) (== x.bytes.storage 0))
+      (when (or (== x.bytes.root 0) (== x.bytes.storage Storage.Unknown))
         (body
           (call reject c arg "unknown argument provenance")))
       (call access c s arg x write)
@@ -486,16 +508,16 @@
         (decreases (- ret p))
         (body
           (let access-mode (mode c d p))
-          (when (!= access-mode 0)
+          (when (!= access-mode LoanMode.Value)
             (body
-              (let write (== access-mode 2))
+              (let write (== access-mode LoanMode.Write))
               (let x (memory-argument c s i write))
               (var later u64 (next c i))
               (var formal u64 (next c p))
               (while (and (< later end) (< formal ret))
                 (decreases (- end later))
                 (body
-                  (when (== (mode c d formal) 0)
+                  (when (== (mode c d formal) LoanMode.Value)
                     (body
                       (for at-id later (next c later)
                         (body
@@ -515,7 +537,8 @@
                 (decreases (- i j))
                 (body
                   (let other (mode c d q))
-                  (when (and (!= other 0) (or write (== other 2)))
+                  (when
+                    (and (!= other LoanMode.Value) (or write (== other LoanMode.Write)))
                     (body
                       (let y (path c s j))
                       (when (not (separate x.bytes y.bytes))
@@ -543,7 +566,7 @@
           (for j 0 s.count
             (body
               (let b (ref (at s.items j)))
-              (when (and (same c a b.name) (!= b.path.bytes.storage 1))
+              (when (and (same c a b.name) (!= b.path.bytes.storage Storage.Local))
                 (body
                   (set! found true)
                   (for k 0 s.count
@@ -661,7 +684,8 @@
         (body
           (let site (+ i 1))
           (let x (path c s site))
-          (when (and (not s.strict) (descriptor x.ty) (== x.bytes.storage 0))
+          (when
+            (and (not s.strict) (descriptor x.ty) (== x.bytes.storage Storage.Unknown))
             (body
               (return unit)))
           (when (and (== k Tok.Set) (alias-type x.ty))
@@ -709,10 +733,12 @@
         (decreases (- ret p))
         (body
           (let ty (resolve-type c (+ p 1)))
-          (let how (mode c d p))
-          (when boundary (body (call check-row c d p how)))
-          (let (mut x) (root-path c p ty (+ how 1)))
-          (when (and (not boundary) (== how 2)) (body (set! x.bytes.storage 0)))
+          (let loan-mode (mode c d p))
+          (when boundary (body (call check-row c d p loan-mode)))
+          (let (mut x) (root-path c p ty (+ loan-mode Storage.Local)))
+          (when (and (not boundary) (== loan-mode LoanMode.Write))
+            (body
+              (set! x.bytes.storage Storage.Unknown)))
           (call remember c s p body-id x false)
           (set! p (next c p))))
 
