@@ -210,6 +210,7 @@ system() {
 }
 
 audits() {
+    native projections 'kernel projections' 'projection_checks projection_controls'
     native strict_corpus 'strict proof corpus' \
         'strict_exports strict_loops strict_images strict_runs strict_controls'
     native contracts 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls'
@@ -346,7 +347,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in diagnostics cli_errors arm64 wasm_pure ct_verify seed lisp_boot contracts strict_corpus verify_seed \
+    for suite in projections diagnostics cli_errors arm64 wasm_pure ct_verify seed lisp_boot contracts strict_corpus verify_seed \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
