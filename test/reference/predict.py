@@ -195,8 +195,9 @@ def check_tables(grammar):
     assert kinds[3:] == tuple((tag(t), str(i)) for i, t in enumerate(grammar.terms))
     # Sparse triples: column equivalence class, child, resume state.
     rows = grammar.machine()
-    prediction, = [d for d in parser[4:] if d[:2] == ('meta', 'prediction')]
-    assert prediction[2:] == ('"blade.ebnf"', str(len(rows)), str(len(grammar.terms)))
+    # One 16-bit offset per state plus a sentinel, one byte per token.
+    assert len(constants['Row']) == 4 * (len(rows) + 1)
+    assert len(constants['Column']) == 2 * len(grammar.terms)
     columns = list(zip(*rows, strict=True))
     unique = {col: i for i, col in enumerate(dict.fromkeys(columns))}
     labels = bytes(unique[col] for col in columns)

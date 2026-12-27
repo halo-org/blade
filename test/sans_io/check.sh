@@ -132,14 +132,14 @@ probe '' "$copy" '(var a (array u8 8)) (var b (array u8 8)) (put b 0 9) (call co
 check "$d/disjoint"
 
 # A pure header applies even when the module has no functions.
-printf '%s\n' '(module Empty (pure) (export) (import) (meta tag true))' >"$app"
+printf '%s\n' '(module Empty (pure) (export) (import) (meta checked-slices true))' >"$app"
 "$cc" audit "$app" >"$d/view"
 check grep -Fxq 'pure Empty' "$d/view"
 printf '%s\n' '(module Empty (pure) (export) (import) (axiom oracle true))' >"$app"
 reject 'Empty: axiom' audit "$app"
 for header in '(pure) (pure) (export) (import)' '(pure 1) (export) (import)' \
               '(export) (pure) (import)' '(export) (import) (pure)'; do
-    printf '(module Bad %s (meta k 0))\n' "$header" >"$app"
+    printf '(module Bad %s (meta checked-slices true))\n' "$header" >"$app"
     failure 3 'error[E003]' "$cc" build "$app" -o "$d/bad"
     failure 3 'error[E003]' "$cc" core "$app"
 done

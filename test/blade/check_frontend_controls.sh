@@ -40,23 +40,51 @@ good() {
     cmp "$d/fmt" "$d/out"
     accepted=$((accepted+1))
 }
+# Check parsed declarations, not examples inside string literals. Manifests
+# and the assembly backend validate their own nested attribute languages.
+attribute_files=0
+check_attributes() {
+    for path in "$@"; do
+        if [ -d "$path" ]; then
+            if [ ! -L "$path" ]; then check_attributes "$path"/*; fi
+        elif [ -f "$path" ]; then
+            case $path in
+                *.blade|src/std/catalog)
+                    "$d/front" attributes <"$path" || fail "invalid source or metadata: $path"
+                    attribute_files=$((attribute_files+1)) ;;
+            esac
+        fi
+    done
+}
+check_attributes src examples bench grammar test
+[ "$attribute_files" -gt 0 ] || fail "no source files checked"
+printf 'attribute_files=%d\n' "$attribute_files"
+for attr in '(meta note "prose")' '(meta ct true)' '(meta checked-slices true extra)'; do
+    mod "$attr" >"$d/input"
+    status 4 "$d/front" attributes <"$d/input"
+done
+for attr in '(meta linear-memory true)' '(meta ct true extra)' '(meta intrinsic typo)'; do
+    mod "(fn run (params) u64 $attr $bounds (body (return 0)))" >"$d/input"
+    status 4 "$d/front" attributes <"$d/input"
+done
+
 base=$(fn)
 for source in '' ';comment' '()' '(module)' '((module X))' '(opaque A (export a))' \
-    '(module X (import) (export) (meta a true))' '(module X (export) (import))' \
+    '(module X (import) (export) (meta checked-slices true))' '(module X (export) (import))' \
     '(module X (export) (const x u8 1))' '(module X (export (f)) (import))' \
     '(module X (export) (import) prose)' "$base extra" "$base$base" "${base%?}" \
     "$base)" "$base; notes" "// notes
 $base" "/* note */$base" '(module X (export a) (import ;bad
-) (meta a 1))'; do bad printf %s "$source"; done
+) (meta checked-slices true))'; do bad printf %s "$source"; done
 for decl in '(axiom)' '(axiom hw)' '(axiom "mmio" true)' '(meta "description")' \
-    '(meta target)' '(type T)' '(const N 0)' '(record X (a u8))' \
+    '(meta checked-slices)' '(type T)' '(const N 0)' '(record X (a u8))' \
     '(struct S (a u64 0))' '(struct S (layout 8 8) (a u64))' \
     '(struct S (layout 8 8) (inv) (x u64 0))' '(struct S (layout 8 8) (inv true))' \
     '(struct S (layout 8) (a u64 0))' '(enum E u8 (A))' '(enum E u8)' \
     '(type S (slice u32 64))' '(type A (array u8))' '(type S (mut-slice))' \
     '(type V (vec u32 x))' '(type T (ref u8 4))' '(fn f (params) u64 (body))' \
     '(fn run (params) u64 (bounds) (uses) (body))'; do bad mod "$decl"; done
-for decl in '(meta note true)' '(const N u64 0)' '(type U u64)' \
+for decl in '(meta checked-slices true)' '(const N u64 0)' '(type U u64)' \
     '(struct S (layout 8 8) (x u64 0))' '(enum E u8 (A 0))'; do
     bad mod "$decl (axiom late true)"
 done

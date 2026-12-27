@@ -24,18 +24,18 @@ valid() {
 }
 base=$(fn)
 for text in '' ';comment' '()' '(module)' '((module X))' '(opaque A (export a))' \
-    '(module X (import) (export) (meta a true))' '(module X (export) (import))' \
+    '(module X (import) (export) (meta checked-slices true))' '(module X (export) (import))' \
     '(module X (export) (const x u8 1))' '(module X (export (f)) (import))' \
     '(module X (export) (import) prose)' "$base extra" "$base$base" "${base%?}" "$base)" \
     "$base; notes" "// notes
 $base" "/* note */$base" '(module X (export a) (import ;bad
-) (meta a 1))'; do invalid printf %s "$text"; done
+) (meta checked-slices true))'; do invalid printf %s "$text"; done
 while IFS= read -r text; do invalid wrap "$text"; done <<'EOF'
 (axiom)
 (axiom hw)
 (axiom "mmio" true)
 (meta "description")
-(meta target)
+(meta checked-slices)
 (type T)
 (const N 0)
 (record X (a u8))
@@ -55,7 +55,7 @@ while IFS= read -r text; do invalid wrap "$text"; done <<'EOF'
 (fn run (params) u64 (bounds) (uses) (body))
 EOF
 while IFS= read -r decl; do invalid wrap "$decl (axiom late true)"; done <<'EOF'
-(meta note true)
+(meta checked-slices true)
 (const N u64 0)
 (type U u64)
 (struct S (layout 8 8) (x u64 0))
@@ -222,7 +222,7 @@ printf %s "$base" >"$src"; pass 0 "$blade" fmt "$src"
 expect_miss 'fmt passed noncanonical text through' cmp -s "$src" "$d/out"
 # Insert three newlines at every token gap, check exact blank-line slots.
 text=$(fn '(when true (body (assert true) (for i 0 n (body (assert true))))) (for i 0 n (body (assert true))) (while false (body (assert true))) (return n)' "$spec$proof")
-text="${text%%(fn*}(axiom hw true) (meta note true) (fn${text#*(fn}"
+text="${text%%(fn*}(axiom hw true) (meta checked-slices true) (fn${text#*(fn}"
 while [ -n "$text" ]; do
     printf '%s\n\n\n' "${text%% *}"
     case $text in *' '*) text=${text#* };; *) break;; esac

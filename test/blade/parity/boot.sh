@@ -32,7 +32,7 @@ boot_image "$d/tag.blade"; quiet 251 "$d/native"
 
 for mutation in base proof spec meta inv invariant decreases assert by all code; do
     add=40; if [ "$mutation" = code ]; then add=39; fi
-    ghost_meta=$(ghost meta '"erasable"')
+    ghost_meta=$(ghost meta true)
     ghost_inv=$(ghost inv '(<= self.x 42)')
     ghost_spec=$(ghost spec '(== result 42)')
     ghost_proof=$(ghost proof 'true')
@@ -42,7 +42,7 @@ for mutation in base proof spec meta inv invariant decreases assert by all code;
     ghost_by=$(ghost by 'simp')
     cat >"$d/ghost.blade" <<EOF
 (module Ghost (export main) (import)
-  (meta note $ghost_meta)
+  (meta checked-slices $ghost_meta)
   (struct Box (layout 8 8) (inv $ghost_inv) (x u64 0))
   (fn main (params) u64 (bounds (stack 256) (steps 100))
     (spec (ensures $ghost_spec))

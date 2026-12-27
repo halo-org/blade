@@ -58,15 +58,15 @@ def negatives():
         yield function(bad)
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
-        yield f'(module X {header} (meta k 0))'
+        yield f'(module X {header} (meta checked-slices true))'
     yield from ['', ';comment', '()', '(module)', '((module X))', '(opaque A (export a))',
-                '(module X (import) (export) (meta a true))', '(module X (export) (import))',
+                '(module X (import) (export) (meta checked-slices true))', '(module X (export) (import))',
                 '(module X (export) (const x u8 1))', '(module X (export (f)) (import))',
                 '(module X (export) (import) prose)', function()+' extra', function()+function(),
                 function()[:-1], function()+')', function()+'; notes', '// notes\n'+function(),
-                '/* note */'+function(), '(module X (export a) (import ;bad\n) (meta a 1))']
+                '/* note */'+function(), '(module X (export a) (import ;bad\n) (meta checked-slices true))']
     for decl in ['(axiom)', '(axiom hw)', '(axiom "mmio" true)', '(meta "description")',
-                 '(meta target)', '(type T)', '(const N 0)', '(record X (a u8))',
+                 '(meta checked-slices)', '(type T)', '(const N 0)', '(record X (a u8))',
                  '(struct S (generic T) (v T 0))', '(struct S (generic) (v T))',
                  '(enum E (generic T) (Some 0 T))', '(enum E (generic) u8 (V 0))',
                  '(struct S (a u64 0))', '(struct S (layout 8 8) (a u64))',
@@ -76,7 +76,7 @@ def negatives():
                  '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (body))',
                  '(fn run (params) u64 (bounds) (uses) (body))']:
         yield module(decl)
-    for decl in ['(meta note true)', '(const N u64 0)', '(type U u64)',
+    for decl in ['(meta checked-slices true)', '(const N u64 0)', '(type U u64)',
                  '(struct S (layout 8 8) (x u64 0))', '(enum E u8 (A 0))']:
         yield module(decl+' (axiom late true)')
     yield function()[:-1]+' (axiom late true))'
@@ -121,7 +121,7 @@ def positives():
     yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
     yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '
                  + BOUNDS + ' (body (return (escape (state (with (op (effect handle))))))))')
-    yield '(module X (pure) (export) (import) (meta k 0))'
+    yield '(module X (pure) (export) (import) (meta checked-slices true))'
     yield module('(struct S (layout 8 8) (pure u64 0)) (fn f (params (pure u64)) u64 '
                  + BOUNDS + ' (body (return (pure pure))))')
     yield module('(struct R (generic T) (inv (<= self.n 4)) (n u8) (items (array T 4))) '
@@ -171,15 +171,15 @@ def verify(exe, bench):
                 exe.text(mode, data=source, expected=0 if ok else 3)
     exe.text('fmt', data=function('(return '+'(not '*260+'true'+')'*261), expected=3)
     assert exe.text('fmt', data=function()) != function()
-    marked = '(module X (pure) (export) (import) (meta k 0))'
-    assert exe.text('fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta k 0))\n'
+    marked = '(module X (pure) (export) (import) (meta checked-slices true))'
+    assert exe.text('fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta checked-slices true))\n'
     exe.canonical(FILES, core=False)
     # Blank lines appear before declarations, function bodies, and after loops followed by statements.
     src = function(
         '(when true (body (assert true) (for i 0 n (body (assert true))))) '
         '(for i 0 n (body (assert true))) (while false (body (assert true))) (return n)',
         SPEC+PROOF)
-    src = src.replace('(import io)', '(import io) (axiom hw true) (meta note true)')
+    src = src.replace('(import io)', '(import io) (axiom hw true) (meta checked-slices true)')
     formatted = exe.text('fmt', data=src.replace(' ', '\n\n\n'))
     assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body', 'while', 'return']
     assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted

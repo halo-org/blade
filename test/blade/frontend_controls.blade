@@ -79,14 +79,15 @@
     (bounds (stack 65536) (heap 0) (steps 1125899906842624))
 
     (body
-      (let src "(module M (export) (import) (meta k 1))")
+      (let src "(module M (export) (import) (meta checked-slices true))")
       (var ts (array Token 16))
       (var ns (array Node 16))
       (let count (lex src ts))
       (let tokens (window ts 0 count))
       (call expect s (== (parse tokens ns) 7) 46)
       (call expect s (== (field (at ns 0) flat) (len src)) 47)
-      (let expected "(module M\n  (export)\n  (import)\n\n  (meta k 1))\n")
+      (let expected
+        "(module M\n  (export)\n  (import)\n\n  (meta checked-slices true))\n")
       (let nodes (window ns 0 7))
       (var output (array u8 64))
       (for n 0 (len expected)
@@ -168,6 +169,61 @@
 
       (return n)))
 
+  (fn word-is (params (src (slice u8)) (n (ref Node)) (word (slice u8))) bool
+    (uses (read src n word))
+    (bounds (stack 128) (steps 2097152))
+
+    (body
+      (return (same (window src n.start n.size) word))))
+
+  (fn known-attribute
+    (params (src (slice u8)) (nodes (slice Node)) (i u64) (in-function bool)) bool
+    (uses (read src nodes))
+    (bounds (stack 512) (steps 33554432))
+
+    (body
+      (let key (ref (at nodes (+ i 1))))
+      (let value (field (at nodes (+ i 2)) kind))
+      (let size (- (u64 (field (at nodes i) end)) i))
+      (when (not in-function)
+        (body
+          (when
+            (or (word-is src key "checked-slices") (word-is src key "linear-memory"))
+            (body
+              (return (and (== size 3) (== value Tok.True)))))
+          (when (word-is src key "arm64-linux")
+            (body
+              (when (!= value Tok.True) (body (return false)))
+              (when (== size 3) (body (return true)))
+              (when (!= size 4) (body (return false)))
+              (return (== (field (at nodes (+ i 3)) kind) Tok.Bytes))))
+          (when (word-is src key "source")
+            (body
+              (when (or (< size 4) (!= value Tok.Name)) (body (return false)))
+              (return (== (field (at nodes (+ i 3)) kind) Tok.Bytes))))
+          (return
+            (and
+              (== value Tok.Head)
+              (or (word-is src key "arm64") (word-is src key "rows"))))))
+      (when (word-is src key "stack-fuel")
+        (body
+          (return (and (== size 3) (== value Tok.Integer)))))
+      (var intrinsic u64 (+ i 1))
+      (when (word-is src key "ct")
+        (body
+          (when (== size 3)
+            (body
+              (return (or (== value Tok.True) (== value Tok.False)))))
+          (when (or (!= value Tok.True) (!= size 5)) (body (return false)))
+          (set! intrinsic (+ i 3))))
+      (when (!= (u64 (field (at nodes i) end)) (+ intrinsic 2)) (body (return false)))
+      (when (not (word-is src (ref (at nodes intrinsic)) "intrinsic"))
+        (body
+          (return false)))
+      (let op (ref (at nodes (+ intrinsic 1))))
+      (when (!= op.kind Tok.Name) (body (return false)))
+      (return (or (word-is src op "sha256-block") (word-is src op "split-lt-u64")))))
+
   (fn main (params) u64
     (uses linux)
     (bounds (stack 1048576) (heap 601915392) (steps 72057594037927936))
@@ -210,12 +266,21 @@
       (when (== end 0) (body (return 3)))
       (let nodes (window ns 0 end))
       (call expect s (== (field (at ns 0) end) end) 29)
+      (let attributes (same mode "attributes"))
+      (var fn-end u64 0)
       (for i 0 end
         (body
           (let node (at nodes i))
           (call expect s (and (> node.end i) (<= node.end end)) 30)
-          (call expect s (<= (+ node.start node.size) size) 31)))
+          (call expect s (<= (+ node.start node.size) size) 31)
+          (when (== node.kind Tok.Fn) (body (set! fn-end node.end)))
+          (when (and attributes (== node.kind Tok.Meta))
+            (body
+              (when (not (known-attribute src nodes i (< i fn-end)))
+                (body
+                  (return 4)))))))
 
+      (when attributes (body (return 0)))
       (let out (window a.data b.offset b.size))
       (var n u64 0)
       (if (same mode "vary")
