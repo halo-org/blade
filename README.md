@@ -296,9 +296,10 @@ give the value to insert. Use `--hex -` for an empty input.
 
 **Deterministic simulation testing (DST)** uses a seed to reproduce event
 order, timing and faults. Run `./test.sh --dst`. Seed 32
-exposes an injected bug in a [replicated log](test/blade/dst_test.blade):
+exposes an injected bug in a [replicated log](test/blade/simulation/dst_test.blade):
 a restart loses acknowledged data. The test reduces the failing sequence
-from 38 turns to 8 and replays it.
+from 38 turns to 8 and replays it. Run [`./test/blade/dst.sh`](test/blade/dst.sh)
+to measure simulation steps per second.
 
 ## Work with modules
 
@@ -370,6 +371,10 @@ Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,926 bytes.
 Dev and Release audits. The full suite rebuilds from the seeds. It needs
 standard shell utilities and `/proc`. Expect diagnostics from deliberate
 failures and a final `PASS`.
+
+[Blade fixtures](test/blade/) are grouped by what they test. For example,
+[language fixtures](test/blade/language/) exercise syntax and types. The
+[runner](test/runner/) builds these programs and checks the results.
 
 After bootstrap, compile the native runner to rerun a single
 [library](test/runner/library.cases), [cryptography](test/runner/crypto.cases),

@@ -10,7 +10,7 @@ case $bin in -*) bin=./$bin ;; esac
 cc=$bin/blade_rel
 core=examples/unikernel/image.blade
 adapter=examples/unikernel/metal.blade
-fixture=test/blade/image_fixture.blade
+fixture=test/blade/codegen/image_fixture.blade
 image=$bin/metal.elf
 cmp "$bin/blade1" "$bin/blade2"
 cmp "$bin/blade_rel" "$bin/blade_rel2"

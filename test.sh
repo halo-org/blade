@@ -438,7 +438,7 @@ if [ "${1:-}" = --full ]; then
         done <"$table"
     done
     set +f
-    for suite in test/blade/check_*.sh; do
+    for suite in test/blade/check_*.sh test/blade/*/check_*.sh; do
         if [ -x "$suite" ]; then
             echo "FAIL omitted suite: $suite" >&2
             exit 1

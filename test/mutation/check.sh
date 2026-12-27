@@ -96,7 +96,7 @@ run_case examples/fizzbuzz.blade src/std/system/host.blade src/std/encoding/io.b
 # All four output failure exits (number, newline, Fizz, Buzz) return 1.
 expect_output 4 grep -c '^test_killed .*:constant 1 -> 0$' "$d/verdicts"
 
-run_case src/std/collections/bytering.blade test/blade/std_bytering.blade
+run_case src/std/collections/bytering.blade test/blade/stdlib/std_bytering.blade
 grep -q '^test_killed .*:omit-store (put r.buf tail x) -> <omit>$' "$d/verdicts"
 grep -q '^proof_killed .*:arithmetic (+ r.size n) -> (- r.size n)$' "$d/verdicts"
 grep -q '^SURVIVED .*:boundary (< requested available) -> (<= requested available)$' "$d/verdicts"
