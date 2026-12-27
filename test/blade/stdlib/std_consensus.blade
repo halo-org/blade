@@ -413,12 +413,118 @@
       (assert (== current-vote.ok 1))
       (return unit)))
 
+  (fn envelope (params (actual Message) (wanted Message)) unit
+    (uses (read actual wanted))
+    (bounds (stack 256) (steps 256))
+
+    (body
+      (assert (== actual.kind wanted.kind))
+      (assert (== actual.sender wanted.sender))
+      (assert (== actual.target wanted.target))
+      (assert (== actual.term wanted.term))
+      (assert (== actual.index wanted.index))
+      (assert (== actual.prev wanted.prev))
+      (assert (== actual.stamp wanted.stamp))
+      (assert (== actual.value wanted.value))
+      (assert (== actual.commit wanted.commit))
+      (assert (== actual.ok wanted.ok))
+      unit))
+
+  (fn messages (params) unit
+    (bounds (stack 8192) (steps 150000))
+
+    (body
+      (let (mut log) (type (array Entry 1)))
+      (let (mut matched) (type (array u64 3)))
+      (set! (at log 0) (Entry 9 42))
+      (let (mut state) (type Replica (raft-init 1 log matched)))
+      (let r (ref state))
+      (let start (raft-status r))
+      (assert (== start.id 1))
+      (assert (== start.term 0))
+      (assert (== start.role Follower))
+      (assert (== start.vote 0))
+      (assert (== start.used 0))
+      (assert (== start.commit 0))
+      (equal-entry (raft-entry r 0) (Entry 0 0))
+      (let none (Message 0 0 0 0 0 0 0 0 0 0))
+      (envelope (raft-send r 2) none)
+      (for sender 0 5
+        (body
+          (when (or (< sender 2) (> sender 3))
+            (body
+              (envelope
+                (raft-receive r (Message RequestVote sender 1 9 0 0 0 0 0 0)) none)))))
+
+      (envelope (raft-receive r (Message RequestVote 2 3 9 0 0 0 0 0 0)) none)
+      (envelope (raft-receive r (Message 0 2 1 9 0 0 0 0 0 0)) none)
+      (envelope (raft-receive r (Message 5 2 1 9 0 0 0 0 0 0)) none)
+      (assert (== (field (raft-status r) term) 0))
+      (assert (raft-timeout r))
+      (envelope (raft-send r 0) none)
+      (envelope (raft-send r 1) none)
+      (envelope (raft-send r 4) none)
+      (envelope (raft-send r 2) (Message RequestVote 1 2 1 0 0 0 0 0 0))
+      (envelope (raft-receive r (Message AppendReply 2 1 1 0 0 0 0 0 1)) none)
+      (assert (== (field (raft-status r) role) Candidate))
+      (let bad (Message AppendReply 1 2 1 0 0 0 0 0 0))
+      (envelope (raft-receive r (Message AppendEntries 2 1 1 1 0 0 0 0 0)) bad)
+      (assert (== (field (raft-status r) role) Follower))
+      (envelope (raft-receive r (Message AppendEntries 2 1 1 0 1 0 0 0 0)) bad)
+      (envelope
+        (raft-receive r (Message AppendEntries 2 1 1 0 0 1 17 1 0))
+        (Message AppendReply 1 2 1 1 0 0 0 0 1))
+      (envelope (raft-receive r (Message AppendEntries 2 1 1 0 0 2 19 1 0)) bad)
+      (envelope (raft-receive r (Message AppendEntries 2 1 1 1 1 2 20 2 0)) bad)
+      (equal-entry (raft-entry r 0) (Entry 1 17))
+      (envelope
+        (raft-receive r (Message RequestVote 2 1 2 1 1 0 0 0 0))
+        (Message VoteReply 1 2 2 0 0 0 0 0 1))
+      (envelope (raft-receive r (Message VoteReply 2 1 2 0 0 0 0 0 1)) none)
+      (assert (== (field (raft-status r) role) Follower))
+      (assert (raft-timeout r))
+      (set! (at matched 0) 1)
+      (envelope (raft-receive r (Message VoteReply 2 1 3 0 0 0 0 0 1)) none)
+      (assert (== (field (raft-status r) role) Leader))
+      (assert (== (at matched 0) 0))
+      (envelope (raft-send r 2) (Message AppendEntries 1 2 3 0 0 1 17 1 0))
+      (envelope (raft-receive r (Message VoteReply 2 1 3 1 0 0 0 0 1)) none)
+      (assert (== (at matched 1) 0))
+      (envelope (raft-receive r (Message AppendReply 2 1 3 1 0 0 0 0 1)) none)
+      (assert (== (at matched 1) 1))
+      (set! (at matched 0) 1)
+      (raft-restart r)
+      (assert (== (at matched 0) 0))
+      (assert (== (at matched 1) 0))
+      unit))
+
+  (fn recorded-ack (params) unit
+    (bounds (stack 4096) (steps 10000))
+
+    (body
+      (let (mut log) (type (array Entry 1)))
+      (let (mut matched) (type (array u64 3)))
+      (let (mut state) (type Replica (raft-init 1 log matched)))
+      (let r (ref state))
+      (assert (raft-timeout r))
+      (let none (Message 0 0 0 0 0 0 0 0 0 0))
+      (envelope (raft-receive r (Message VoteReply 2 1 1 0 0 0 0 0 1)) none)
+      (assert (raft-propose r 42))
+      (set! (at matched 1) 1)
+      (envelope (raft-receive r (Message AppendReply 2 1 1 1 0 0 0 0 1)) none)
+      (assert (== (field (raft-status r) commit) 0))
+      (envelope (raft-receive r (Message AppendReply 3 1 1 1 0 0 0 0 1)) none)
+      (assert (== (field (raft-status r) commit) 1))
+      unit))
+
   (fn main (params) u64
-    (bounds (stack 9944) (steps 65972679441))
+    (bounds (stack 9944) (steps 65972839460))
     (spec
       (ensures (== result 0)))
 
     (body
+      (messages)
+      (recorded-ack)
       (call delayed)
       (for seed 0 1024
         (body
