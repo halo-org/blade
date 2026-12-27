@@ -22,6 +22,25 @@ while [ "$n" -le 100 ]; do
 done >"$d/fizzbuzz"
 
 outputs=0 controls=0
+# Count both the size helpers and the public returns. A bad size must
+# fail even when the corresponding output buffer has plenty of space.
+"$blade" audit --status "$lib" >"$d/status"
+expect_output 3 grep -Fxc '  ensures [proved] (<= result 20)' "$d/status"
+expect_output 2 grep -Fxc '  ensures [proved] (<= result 16)' "$d/status"
+grep -Fxq '  requires [proved] (< n 1000000)' "$d/status"
+reject_width() {
+    change "$1" "$2" <"$lib" >"$d/bad.blade"
+    for cc in "$bin/blade1" "$blade"; do
+        status 6 "$cc" audit --status "$d/bad.blade" >"$d/status" 2>"$d/err"
+        grep -Fq "Unproved VC: $3:" "$d/err"
+        controls=$((controls+1))
+    done
+}
+reject_width '(when (< n 1000000)' '(when (< n 1000001)' 'requires decimal-width'
+reject_width '(+ 5 (u64' '(+ 6 (u64' 'ensures leading-width'
+reject_width '(+ sign 19)' '(+ sign 20)' 'ensures decimal-width'
+reject_width '(+ skip-two 1)' '(+ skip-two 2)' 'ensures hex-width'
+
 for mode in --mode=dev build --mode=trace --mode=release; do
     cc=$bin/blade_rel
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
