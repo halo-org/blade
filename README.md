@@ -63,7 +63,7 @@ Use one [module](grammar/blade.ebnf) per file. Put the operator first, as in
 `(+ c.bytes size)`. Declare `bounds` on each function. Audit requires a
 `spec` on exported functions. Keep storage alive while slices refer to it.
 Blade specializes [generics](test/blade/generics_fn.blade) and
-[effect handlers](test/blade/effects_contract.blade) at compile time
+[effect handlers](test/effects/contract.blade) at compile time
 without a dispatch table.
 
 Invoke `build/blade_rel` directly from your build tool. See `--help` for

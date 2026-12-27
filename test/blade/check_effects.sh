@@ -67,7 +67,7 @@ positive() (
     done
 )
 for name in services app io probe forward ct wire alias loanentry charge abort nested contract lengths stateless console portable transport; do
-    f=test/blade/effects_$name.blade
+    f=test/effects/$name.blade
     cp "$f" "$d/$name.blade"
     for compiler in "$cc" "$bin/blade1"; do
         "$compiler" fmt "$f" >"$d/fmt" || exit $?
@@ -257,7 +257,7 @@ check grep -Fq 'cache miss:' "$d/log"
 "$cc" build --cache "$contract" -o "$d/image" 2>"$d/log"
 check grep -Fq 'cache hit:' "$d/log"
 cp "$contract.bproof" "$d/prior-proof"
-change '(<= x 10)' '(<= x 9)' <test/blade/effects_contract.blade >"$contract"
+change '(<= x 10)' '(<= x 9)' <test/effects/contract.blade >"$contract"
 reject_vc 'requires task' build --cache "$contract" -o "$d/rejected"
 check cmp "$contract.bproof" "$d/prior-proof"
 change '(return (id v))' '(return (Read.readone v))' <"$fast" >"$bad"
@@ -317,7 +317,7 @@ for ext in bproof biface; do cp "$state.$ext" "$d/$ext"; done
 cp "$d/image" "$d/prior"
 for key in '(set! s.flag 1)' '(State 0)'; do
     case $key in '(State 0)') value='(State 2)' ;; *) value='(set! s.flag 2)' ;; esac
-    change "$key" "$value" <test/blade/effects_loanentry.blade >"$state"
+    change "$key" "$value" <test/effects/loanentry.blade >"$state"
     for option in --invariants --nonfunc; do
         rc=0
         "$cc" build --cache "$option" "$state" -o "$d/image" 2>"$d/log" || rc=$?
@@ -327,7 +327,7 @@ for key in '(set! s.flag 1)' '(State 0)'; do
         for ext in bproof biface; do check cmp "$state.$ext" "$d/$ext"; done
     done
 done
-cp test/blade/effects_loanentry.blade "$state"
+cp test/effects/loanentry.blade "$state"
 # Two Tick.add sites, one inside a three-iteration loop. Minima in both
 # tiers: run 67 steps, 56 bytes. main 84 steps, 96 bytes including run.
 for fn in run main; do

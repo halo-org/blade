@@ -30,21 +30,21 @@ reject() {
 }
 
 # The legacy certificate path cannot erase a handler.
-"$blade" build --nonfunc --invariants test/blade/effects_abort.blade -o "$tmp/abort"
+"$blade" build --nonfunc --invariants test/effects/abort.blade -o "$tmp/abort"
 "$D/blade1" verify "$tmp/abort"
 "$tmp/abort"
-reject 4 dev test/blade/effects_abort.blade "$tmp/unsupported" "$tmp/cert"
+reject 4 dev test/effects/abort.blade "$tmp/unsupported" "$tmp/cert"
 [ ! -e "$tmp/unsupported" ]
 [ ! -e "$tmp/cert" ]
 
-"$blade" audit --strict test/blade/effects_contract.blade >"$tmp/ops"
+"$blade" audit --strict test/effects/contract.blade >"$tmp/ops"
 grep -Fq 'Proof.Step.advance handlers=1 calls=1 normal_exits=1' "$tmp/ops"
 
 # A failed target build must not replace an existing checked artifact.
 for target in arm64 wasm32; do
-    "$blade" build "--target=$target" test/blade/effects_portable.blade -o "$tmp/good"
+    "$blade" build "--target=$target" test/effects/portable.blade -o "$tmp/good"
     cp "$tmp/good" "$tmp/published"
-    reject 4 build "--target=$target" test/blade/effects_abort.blade -o "$tmp/published"
+    reject 4 build "--target=$target" test/effects/abort.blade -o "$tmp/published"
     grep -Fq 'effects require a single freestanding module' "$tmp/error"
     cmp "$tmp/good" "$tmp/published"
 done
@@ -139,10 +139,10 @@ while IFS= read -r file; do
     case $file in
         test/property/bytering.blade) "$blade" check --std "$file" test/property/property.blade ;;
         test/property/property.blade) "$blade" check "$file" ;;
-        test/blade/effects_wire.blade) "$blade" check "$file" test/blade/effects_app.blade test/blade/effects_services.blade ;;
-        test/blade/effects_probe.blade) "$blade" check "$file" test/blade/effects_io.blade test/blade/effects_services.blade ;;
-        test/blade/effects_app.blade|test/blade/effects_io.blade) "$blade" check "$file" test/blade/effects_services.blade ;;
-        test/blade/effects_*.blade) "$blade" check "$file" ;;
+        test/effects/wire.blade) "$blade" check "$file" test/effects/app.blade test/effects/services.blade ;;
+        test/effects/probe.blade) "$blade" check "$file" test/effects/io.blade test/effects/services.blade ;;
+        test/effects/app.blade|test/effects/io.blade) "$blade" check "$file" test/effects/services.blade ;;
+        test/effects/*.blade) "$blade" check "$file" ;;
         *) printf '%s\n' "$file" >>"$tmp/check" ;;
     esac
 done <"$tmp/paths"
