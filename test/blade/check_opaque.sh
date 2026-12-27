@@ -36,4 +36,15 @@ check_record trace Trace TraceRing TraceState \
     '(var data (array u8 64)) (var obj TraceRing (trace-init data false))' \
     used '(TraceRing data 0 0 0 0 false)'
 
+check_record csv Csv CsvReader CsvMachine \
+    '(var obj CsvReader (csv-init))' state '(CsvReader CsvState.Start)'
+check_record cbor Cbor CborState CborMachine \
+    '(var obj CborState (cbor-init))' pos '(CborState 0 0 false obj.frames)' src/std/utf8.blade
+check_record resp Resp RespReader RespState \
+    '(var obj RespReader (resp-init))' depth \
+    '(RespReader obj.left 0 0 0 0 0 0 0 obj.phase RespKind.More RespKind.More false)'
+check_record websocket WebSocket Ws WsState \
+    '(var obj Ws (ws-open true))' pending \
+    '(Ws obj.rx obj.tx 0 0 0 0 0 0 0 true false false 0 2 obj.header obj.prefix obj.control)'
+
 printf 'opaque_controls=%d opaque_images=%d\n' "$controls" "$images"
