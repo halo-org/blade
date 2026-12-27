@@ -57,19 +57,6 @@
       (call exit-group 4)
       (return unit)))
 
-  (fn same (params (a (slice u8)) (b (slice u8))) bool
-    (uses (read a b))
-    (bounds (stack 56) (steps 4194304))
-
-    (body
-      (when (!= (len a) (len b)) (body (return false)))
-      (for i 0 (len a)
-        (invariant (<= i (len a)))
-        (body
-          (when (!= (at a i) (at b i)) (body (return false)))))
-
-      (return true)))
-
   (fn word (params (p (ref Plan)) (i u64)) (slice u8)
     (uses (read p))
     (bounds (stack 64) (steps 128))
@@ -94,31 +81,40 @@
 
   (fn cpu (params (name (slice u8))) (slice u8)
     (uses (read name))
-    (bounds (stack 88) (steps 33554432))
+    (bounds (stack 96) (steps 33554432))
     (spec
       (ensures (<= (len result) 12)))
 
     (body
-      (when (or (same name "sse2") (or (same name "avx2") (same name "bmi2")))
+      (when
+        (or
+          (matches-word name "sse2")
+          (or (matches-word name "avx2") (matches-word name "bmi2")))
         (body
           (return "x86_64-linux")))
-      (when (same name "neon") (body (return "arm64-linux")))
-      (when (same name "simd128") (body (return "wasm32")))
+      (when (matches-word name "neon") (body (return "arm64-linux")))
+      (when (matches-word name "simd128") (body (return "wasm32")))
       (return "")))
 
   (fn valid (params (op (slice u8)) (arg (slice u8))) bool
     (uses (read op arg))
-    (bounds (stack 136) (steps 67108864))
+    (bounds (stack 144) (steps 67108864))
 
     (body
-      (when (same op "target")
+      (when (matches-word op "target")
         (body
-          (when (same arg "x86_64-linux") (body (return true)))
-          (return (or (same arg "arm64-linux") (same arg "wasm32")))))
-      (when (same op "mode")
+          (when (matches-word arg "x86_64-linux") (body (return true)))
+          (return (or (matches-word arg "arm64-linux") (matches-word arg "wasm32")))))
+      (when (matches-word op "mode")
         (body
-          (return (or (same arg "dev") (or (same arg "release") (same arg "trace"))))))
-      (return (or (same op "flag") (and (same op "cpu") (!= (len (cpu arg)) 0))))))
+          (return
+            (or
+              (matches-word arg "dev")
+              (or (matches-word arg "release") (matches-word arg "trace"))))))
+      (return
+        (or
+          (matches-word op "flag")
+          (and (matches-word op "cpu") (!= (len (cpu arg)) 0))))))
 
   (fn row-has
     (params (p (ref Plan)) (row u64) (stop u64) (op (slice u8)) (arg (slice u8))) bool
@@ -126,13 +122,17 @@
     (bounds (stack 184) (steps 1099511627776))
 
     (body
-      (when (same op "target") (body (return (same arg (word p (+ row 2))))))
-      (when (same op "mode") (body (return (same arg (word p (+ row 3))))))
+      (when (equal-bytes op "target")
+        (body
+          (return (equal-bytes arg (word p (+ row 2))))))
+      (when (equal-bytes op "mode")
+        (body
+          (return (equal-bytes arg (word p (+ row 3))))))
       (var i u64 (+ row 4))
       (while (< i stop)
         (decreases (- stop i))
         (body
-          (when (and (same (word p i) op) (same (word p (+ i 1)) arg))
+          (when (and (equal-bytes (word p i) op) (equal-bytes (word p (+ i 1)) arg))
             (body
               (return true)))
           (set! i (+ i 2))))
@@ -147,7 +147,9 @@
       (let stop (end p i))
       (let head (word p i))
       (call reject p
-        (or (!= (kind p i) Tok.Head) (or (not (same head "row")) (< stop (+ i 4)))) i
+        (or
+          (!= (kind p i) Tok.Head)
+          (or (not (equal-bytes head "row")) (< stop (+ i 4)))) i
         "expected row NAME TARGET MODE" head
         "each row must be '(row NAME TARGET MODE ...)'")
       (for index 1 4
@@ -172,7 +174,7 @@
         (invariant (<= j count))
         (body
           (call reject p
-            (same name (word p (+ (at p.rows j) 1)))
+            (equal-bytes name (word p (+ (at p.rows j) 1)))
             (+ i 1) "duplicate row" name
             "each row in '(meta rows ...)' must have a unique name")))
 
@@ -187,7 +189,10 @@
             "row features must be '(flag NAME)' or '(cpu NAME)'")
           (let arg (word p (+ j 1)))
           (call reject p
-            (not (or (same op "flag") (and (same op "cpu") (same target (cpu arg)))))
+            (not
+              (or
+                (equal-bytes op "flag")
+                (and (equal-bytes op "cpu") (equal-bytes target (cpu arg)))))
             (+ j 1) "invalid flag or CPU" arg
             "valid CPUs are sse2/avx2/bmi2 (x86_64-linux), neon (arm64-linux), simd128 (wasm32)")
           (call reject p
@@ -233,7 +238,7 @@
                   (set! val (| val (<< (u64 (row-has p r (end p r) op arg)) j)))))
 
               (call reject p
-                (and (== val 256) (same op "flag")) a "undeclared flag" arg
+                (and (== val 256) (equal-bytes op "flag")) a "undeclared flag" arg
                 "declare this flag in at least one row with '(flag NAME)'")))
           (when (< a stop)
             (body
@@ -324,7 +329,7 @@
             (word p i) "each provider needs a '(meta source ...)' declaration")
           (let key (+ i 1))
           (call reject p
-            (not (same (word p key) "source")) key "expected meta source"
+            (not (equal-bytes (word p key) "source")) key "expected meta source"
             (word p key)
             "only source entries may follow the rows declaration or appear in a catalog")
           (let name (+ i 2))
@@ -363,19 +368,20 @@
           (set! f.path (window dst 0 (+ prefix (len rel))))
           (set! offset (+ offset (+ (len f.path) 1)))
           (call reject p
-            (or (same f.path file) (same f.name (word p 1))) 0 "cyclic manifest" f.path
-            "")
-          (call reject p (same f.path output) 0 "output overwrites input" f.path "")
+            (or (equal-bytes f.path file) (equal-bytes f.name (word p 1))) 0
+            "cyclic manifest" f.path "")
+          (call reject p
+            (equal-bytes f.path output) 0 "output overwrites input" f.path "")
           (for j 0 count
             (invariant (<= j count))
             (body
               (let prev (ref (at p.files j)))
-              (when (and catalog (same prev.name f.name))
+              (when (and catalog (equal-bytes prev.name f.name))
                 (body
                   (call reject p true
                     (+ i 2) "duplicate catalog entry" f.name
                     "each module must have exactly one catalog entry")))
-              (when (same prev.path f.path)
+              (when (equal-bytes prev.path f.path)
                 (body
                   (call reject p true
                     (+ i 3) "duplicate source path" f.path
@@ -422,13 +428,14 @@
         (== (kind p 2) Tok.Pure) 2 "manifest cannot declare '(pure)'" p.file
         "put the marker on a selected module, not the manifest")
       (let option (argv (+ first 2)))
-      (let all (or (same option "--all-targets") (same option "--all-rows")))
-      (let target (same option "--target"))
+      (let all
+        (or (equal-bytes option "--all-targets") (equal-bytes option "--all-rows")))
+      (let target (equal-bytes option "--target"))
       (call reject p
         (or
           (and all (not inspect))
-          (and (not all) (not (or target (same option "--row"))))) 0 "invalid selector"
-        option
+          (and (not all) (not (or target (equal-bytes option "--row"))))) 0
+        "invalid selector" option
         "use '--row NAME', '--target TARGET', or (with check/audit) '--all-rows' / '--all-targets'")
       (call reject p
         (!= limit (+ first (- 4 (u64 all)))) 0 "invalid selector arguments" option "")
@@ -441,7 +448,7 @@
         (word p 4)
         "a manifest must start with '(meta rows (row NAME TARGET MODE ...) ...)'")
       (call reject p
-        (not (same (word p 5) "rows")) 5 "expected meta rows"
+        (not (equal-bytes (word p 5) "rows")) 5 "expected meta rows"
         (word p 5)
         "a manifest must start with '(meta rows (row NAME TARGET MODE ...) ...)'")
       (var key (slice u8) "")
@@ -454,7 +461,7 @@
           (call reject p (>= count (len p.rows)) 0 "too many rows" p.file "")
           (call validate-row p i count)
           (put p.rows count i)
-          (when (and (not all) (same key (word p (+ (+ i 1) (u64 target)))))
+          (when (and (not all) (equal-bytes key (word p (+ (+ i 1) (u64 target)))))
             (body
               (call reject p
                 (!= p.stop 0)
@@ -496,18 +503,18 @@
       (when (not inspect)
         (body
           (call reject p
-            (not (same p.target "x86_64-linux"))
+            (not (equal-bytes p.target "x86_64-linux"))
             (+ row 2) "unsupported manifest build target" p.target
             "native manifest builds require target 'x86_64-linux'; use check/audit for other targets")
-          (if (or (same command "build") (same command "cost"))
+          (if (or (equal-bytes command "build") (equal-bytes command "cost"))
             (body
               (call reject p
-                (not (same p.mode "release"))
+                (not (equal-bytes p.mode "release"))
                 (+ row 3) "build requires a release row" p.name
                 "select a release row or use '--mode=dev' / '--mode=trace'"))
             (body
               (call reject p
-                (not (same p.mode (window command 7 (- (len command) 7))))
+                (not (equal-bytes p.mode (window command 7 (- (len command) 7))))
                 (+ row 3) "mode conflicts with row" p.name
                 "match the CLI '--mode=...' flag to the selected manifest row mode")))))
       (set! p.count 0)
@@ -523,7 +530,7 @@
                 (invariant (<= j count))
                 (body
                   (let prev (ref (at p.selected j)))
-                  (when (same prev.name file.name)
+                  (when (equal-bytes prev.name file.name)
                     (body
                       (call write 2 p.name)
                       (call write 2 ": ")
