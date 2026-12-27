@@ -73,6 +73,12 @@ borrows the same meter for writing.
     (assert (tick (mut-ref meter)))))
 ```
 
+A parameter's type supplies the access mode. Use `(slice T)` or `(ref T)`
+for shared reads and `(mut-slice T)` or `(mut-ref T)` for exclusive writes.
+Keep other capabilities in `uses`. For example, a function that takes
+`(dst (mut-slice u8))` and uses `Console` needs only `(uses Console)`;
+the compiler checks writes to `dst` without a separate `(write dst)`.
+
 The compiler checks these loans through their last use, including uses on
 loop back edges. Shared loans can overlap. An exclusive loan needs separate
 storage, distinct fields or provably separate ranges. Unknown overlap is an
