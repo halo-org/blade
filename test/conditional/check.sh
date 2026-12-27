@@ -81,6 +81,9 @@ for mode in dev release build; do
     assert cmp "$tmp/want" "$tmp/rendered"
 done
 "$b" verify "$d/bin"
+"$b" --cache build --manifest "$m" --row native -o "$d/prefix" 2>"$tmp/cache"
+assert test "$(grep -c '^cache hit:' "$tmp/cache")" -eq 4
+assert cmp "$d/bin" "$d/prefix"
 assert test ! -f "$d/sys_web.blade.biface"
 assert test ! -f "$d/sys_arm.blade.bproof"
 for suffix in biface bproof; do cp "$d/app.blade.$suffix" "$tmp/$suffix"; done
