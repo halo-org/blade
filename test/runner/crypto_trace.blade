@@ -1,0 +1,134 @@
+(module CryptoTrace
+  (export trace-pairs)
+  (import Process NativeTest LibraryCases)
+
+  (fn sample (params (words (slice u8)) (n u64)) (slice u8)
+    (uses linux (read words))
+    (bounds (stack 8192) (heap 65536) (steps 36028797018963968))
+
+    (body
+      (var items Cursor (Cursor words))
+      (var command (slice u8) "@/trace")
+      (while (> (len items.data) 0)
+        (decreases (len items.data))
+        (body
+          (var item (slice u8) (next-item (ref items)))
+          (cond
+            (on (same item "KEY") (body (set! item "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+            (on (same item "OTHER")
+              (body
+                (set! item "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")))
+            (on (same item "EMPTY") (body (set! item "")))
+            (on (or (same item "LEFT") (same item "RIGHT"))
+              (body
+                (let payload (mmap n))
+                (let value (select (same item "LEFT") 97 90))
+                (for i 0 n
+                  (body
+                    (put payload i value)))
+
+                (set! item payload)))
+            (body))
+          (set! command (join (join command " ") item))))
+
+      (return command)))
+
+  (fn same-events (params (a (slice u8)) (b (slice u8))) bool
+    (uses (read a b))
+    (bounds (stack 512) (steps 1099511627776))
+
+    (body
+      (when (!= (len a) (len b)) (body (return false)))
+      (assert (== (% (len a) 16) 0))
+      (let left (view-as u64 a))
+      (let right (view-as u64 b))
+      (for i 0 (len left)
+        (body
+          (when (!= (at left i) (at right i)) (body (return false)))))
+
+      (return true)))
+
+  (fn cross-check (params (s (ref Launch)) (command (slice u8))) (slice u8)
+    (uses linux (write s) (read command))
+    (bounds (stack 65536) (heap 2097152) (steps 36028797018963968))
+
+    (body
+      (let answer (join s.output ""))
+      (call execute s (join "@/release" (rest command (len "@/trace"))) 0)
+      (call require s
+        (and (== (len s.output) 32) (same answer s.output)) "X25519 trace result")
+      (return answer)))
+
+  (fn trace-pairs (params (s (ref Launch)) (suite (slice u8)) (expected u64)) u64
+    (uses linux (write s) (read suite))
+    (bounds (stack 131072) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let large (same suite "x25519"))
+      (let capacity (select large 67633152 2097152))
+      (let old s.memory)
+      (let baseline (mmap capacity))
+      (let comparison (mmap capacity))
+      (var prior (slice u8) "")
+      (var pairs u64 0)
+      (var table Cursor (Cursor (load "test/runner/crypto.traces")))
+      (while (> (len table.data) 0)
+        (decreases (len table.data))
+        (body
+          (var row Cursor (Cursor (split (ref table) 10)))
+          (when (same suite (split (ref row) 124))
+            (body
+              (var lengths Cursor (Cursor (split (ref row) 124)))
+              (var boundaries Cursor (Cursor (split (ref row) 124)))
+              (let all (same boundaries.data "all"))
+              (var boundary (slice u8) (next-item (ref boundaries)))
+              (let reference (split (ref row) 124))
+              (while (> (len lengths.data) 0)
+                (decreases (len lengths.data))
+                (body
+                  (let label (next-item (ref lengths)))
+                  (let n (decimal label))
+                  (let first (sample reference n))
+                  (set! s.memory baseline)
+                  (call execute s first 0)
+                  (let events s.errors)
+                  (call need (and (> (len events) 0) (== (% (len events) 16) 0)) first)
+                  (when (and (> (len prior) 0) (or all (same boundary label)))
+                    (body
+                      (when (not all)
+                        (body
+                          (set! boundary (next-item (ref boundaries)))))
+                      (call need
+                        (not (same-events prior events))
+                        "missing public length variation")))
+                  (when (and (not large) (or (not all) (== n 0)))
+                    (body
+                      (set! prior (join events ""))))
+                  (set! s.memory comparison)
+                  (var key (slice u8) "")
+                  (when large
+                    (body
+                      (set! key (cross-check s first))
+                      (call metric "trace_bytes=" (len events))
+                      (call write 1 " ")))
+                  (var matches Cursor (Cursor row.data))
+                  (while (> (len matches.data) 0)
+                    (decreases (len matches.data))
+                    (body
+                      (let other (sample (split (ref matches) 124) n))
+                      (when (not (same first other))
+                        (body
+                          (call execute s other 0)
+                          (call need (same-events events s.errors) other)
+                          (when large
+                            (body
+                              (call need
+                                (not (same key (cross-check s other)))
+                                "identical X25519 outputs")))
+                          (set! pairs (+ pairs 1))))))))
+
+              (call need (or all (== (len boundary) 0)) "unvisited trace boundary")))))
+
+      (call need (== pairs expected) "missing trace comparison")
+      (set! s.memory old)
+      (return pairs))))

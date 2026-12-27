@@ -113,8 +113,7 @@ platform() {
 ct() {
     check ct_verify 'native CT verification' 'ct_verified_images ct_rejected_images ct_rejected_builds'
     printf '    %s\n' "$output"
-    run 'ChaCha20-Poly1305' 'both:rfc8439_vectors both:edge_lengths both:tamper_bits ct_trace_pairs' \
-        ./test/blade/check_chacha20.sh --built build
+    native chacha20 'ChaCha20-Poly1305' 'both:rfc8439_vectors both:edge_lengths both:tamper_bits ct_trace_pairs'
     for field in $output; do
         case $field in
             chacha20_*_rfc_verify_exit=8) printf '    RFC vector harness: %s (expected refusal)\n' "$field";;
@@ -124,17 +123,16 @@ ct() {
 }
 
 x25519() {
-    run 'X25519' 'both:rfc7748_vectors both:x25519_edges x25519_step_controls
-        x25519_ct_checks x25519_trace_pairs' \
-        ./test/blade/check_x25519.sh --built build
+    native x25519 'X25519' 'both:rfc7748_vectors both:x25519_edges x25519_step_controls
+        x25519_ct_checks x25519_trace_pairs'
 }
 
 streams() {
-    check encoding 'RFC 4648 Hex and Base64' \
+    native encoding 'RFC 4648 Hex and Base64' \
         'encoding_rfc_vectors encoding_alphabet_bytes encoding_ct_verified encoding_trace_pairs'
-    check aead_stream 'framed AEAD stream' 'stream_vectors stream_sizes stream_bit_flips stream_trace_pairs
+    native aead_stream 'framed AEAD stream' 'stream_vectors stream_sizes stream_bit_flips stream_trace_pairs
         stream_verifications stream_step_controls'
-    check noise 'Noise KK transport' 'noise_vectors noise_flips noise_truncations noise_ct_images
+    native noise 'Noise KK transport' 'noise_vectors noise_flips noise_truncations noise_ct_images
         noise_dst_images noise_step_controls noise_stack_controls'
     check io 'number formatting and I/O' 'io_outputs io_controls'
 }
@@ -148,24 +146,24 @@ formats() {
     native sexpr 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls'
     native html 'HTML fragments' 'html_images html_step_controls html_stack_controls html_controls'
     check bytes 'byte slices' 'bytes_runs bytes_controls'
-    check blake2s 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
+    native blake2s 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths'
 }
 
 signatures() {
-    check ed25519 'Ed25519' 'ed25519_vectors ed25519_mutations ed25519_malformed ed25519_lengths
+    native ed25519 'Ed25519' 'ed25519_vectors ed25519_mutations ed25519_malformed ed25519_lengths
         ed25519_ct_images ed25519_controls'
 }
 
 tokens() {
-    check token 'signed capability tokens' 'token_vectors token_tampers token_signed_rejections
+    native token 'signed capability tokens' 'token_vectors token_tampers token_signed_rejections
         token_ct_images token_controls'
 }
 
 kdf() {
-    check sha512 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
+    native sha512 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
         sha512_trace_pairs sha512_ct_images sha512_controls'
-    check kdf 'PBKDF2, HMAC and HKDF' 'kdf_pb_vectors kdf_mac_vectors kdf_hk_vectors kdf_max_outputs
+    native kdf 'PBKDF2, HMAC and HKDF' 'kdf_pb_vectors kdf_mac_vectors kdf_hk_vectors kdf_max_outputs
         kdf_invalid kdf_trace_pairs kdf_ct_images kdf_controls'
 }
 
@@ -305,9 +303,10 @@ trap 'wait; rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 tmp=$(mktemp -d build/suite.XXXXXXXX)
 if [ "${1:-}" = --full ]; then
+    set +f
     build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade src/std/fd_io.blade \
-        test/blade/support.blade test/runner/process.blade test/runner/diagnostics.blade \
-        test/runner/library.blade test/runner/main.blade -o "$tmp/runner"
+        test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
+    set -f
 fi
 jobs=
 for group in $groups; do
@@ -334,13 +333,15 @@ done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
     [ -f "$tmp/diagnostics.ran" ] || { echo 'FAIL omitted diagnostics' >&2; exit 1; }
-    while IFS='|' read -r suite fields; do
-        case $suite in ''|'#'*) continue ;; esac
-        if [ ! -f "$tmp/$suite.ran" ]; then
-            echo "FAIL omitted native suite: $suite" >&2
-            exit 1
-        fi
-    done <test/runner/library.cases
+    for table in test/runner/library.cases test/runner/crypto.cases; do
+        while IFS='|' read -r suite fields; do
+            case $suite in ''|'#'*) continue ;; esac
+            if [ ! -f "$tmp/$suite.ran" ]; then
+                echo "FAIL omitted native suite: $suite" >&2
+                exit 1
+            fi
+        done <"$table"
+    done
     set +f
     for suite in test/blade/check_*.sh; do
         if [ -x "$suite" ] && [ ! -f "$tmp/${suite##*/}.ran" ]; then

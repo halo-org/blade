@@ -148,7 +148,8 @@ Dev and Release audits. The full suite rebuilds from the seeds. It needs
 standard shell utilities, `/proc` and about 800 MB of memory. Expect
 diagnostics from deliberate failures and a final `PASS`.
 
-To rerun a [library suite](test/runner/library.cases) or the
+To rerun a [library suite](test/runner/library.cases), a
+[cryptography suite](test/runner/crypto.cases) or the
 [diagnostic cases](test/runner/diagnostics.cases) after bootstrap, compile
 the native runner and pass a suite name and a new scratch directory:
 
@@ -156,8 +157,11 @@ the native runner and pass a suite name and a new scratch directory:
 build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade \
   src/std/fd_io.blade test/blade/support.blade test/runner/*.blade -o build/runner
 build/runner json build/json-run
+build/runner sha512 build/sha512-run
 build/runner diagnostics build/diagnostics-run
 ```
 
 The runner leaves the scratch directory for inspection. Use a path without
 spaces or `@`. The full suite creates and cleans its own directories.
+Use `chacha20-trace` for just the ChaCha20 trace comparisons or
+`x25519-million` to include the slow RFC 7748 million-iteration test.
