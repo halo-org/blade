@@ -60,7 +60,7 @@ done
 printf '%s\n' 'D 0000000000000000 !' 'I 000000000000002a tick' \
     'W 1122334455667788 test' 'E ffffffffffffffff 12345678901~' >"$d/expected"
 compile() {
-    "$cc" "$mode" --nonfunc "$@" -o "$d/image"
+    fresh_build "$d/image" "$cc" "$mode" --nonfunc "$@"
     verify_both 0 "$d/image"
     checks=$((checks+2))
 }
@@ -216,12 +216,23 @@ replay() {
     done <"$app"
 }
 
+# Importing Host must not take over an unqualified Error from another module.
+echo '(module Result (export Error) (import) (const Error u64 1))' >"$d/result"
+cat >"$d/levels" <<'BLADE'
+(module Levels (export main) (import Host Result)
+  (fn main (params) u64 (bounds (stack 128) (steps 64))
+    (body (return (u64 (or (!= Error 1) (!= LogLevel.Error 3)))))))
+BLADE
+
 for mode in --mode=dev build; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
     reject 4 'unhandled effect' test/blade/ct_verify_entry.blade
     reject 4 'unknown operation' "$d/wrong"
     reject 56 'pure: LinuxHost.main: linux' "$d/impure"
+    compile src/std/host.blade "$d/result" "$d/levels"
+    "$d/image"
+    checks=$((checks+1))
     for kind in linux mem; do
         compile src/std/host.blade src/std/host_data.blade "src/std/host_$kind.blade" \
             test/blade/std_host.blade "test/blade/std_host_$kind.blade"
@@ -237,7 +248,6 @@ for mode in --mode=dev build; do
     # Replay bytes 0x00..0x10. The first n bytes produce 3n-1 bytes before
     # EOF. Cycle write limits from 1 to 5 and stop at each output prefix,
     # including just before the final LF.
-    clear_output "$d/image"
     compile --std test/blade/std_host_stream.blade examples/hexdump.blade
     "$d/image" || {
         rc=$?
