@@ -1,0 +1,175 @@
+(module ByteRings
+  (pure)
+  (export ByteRing ring-init ring-len ring-capacity ring-push-byte ring-peek
+    ring-pop-byte ring-skip ring-clear ring-write ring-read)
+  (import)
+
+  (type ByteRing Cursors)
+
+  (struct Cursors
+    (inv
+      (< self.reader 131070)
+      (< self.writer 131070)
+      (> (len self.storage) 0)
+      (<= (len self.storage) 65535))
+    (reader u64)
+    (writer u64)
+    (storage (mut-slice u8)))
+
+  (fn ring-init (params (buf (mut-slice u8))) ByteRing
+    (uses (read buf))
+    (bounds (stack 56) (steps 24))
+    (spec
+      (ensures (== (ring-len result) 0) (== (ring-capacity result) (len buf))))
+
+    (body
+      (assert (> (len buf) 0))
+      (assert (<= (len buf) 65535))
+      (return (Cursors 0 0 buf))))
+
+  (fn ring-capacity (params (r (ref ByteRing))) u64
+    (uses (read r))
+    (bounds (stack 16) (steps 4))
+    (spec
+      (ensures (== result (capacity r))))
+
+    (body
+      (return (len r.storage))))
+
+  (fn ring-len (params (r (ref ByteRing))) u64
+    (uses (read r))
+    (bounds (stack 32) (steps 24))
+    (spec
+      (ensures (== result (len (fifo r)))))
+
+    (body
+      (let period (* 2 (len r.storage)))
+      (return (% (- (+ period r.writer) r.reader) period))))
+
+  (fn updated (params (cursor u64) (n u64) (capacity u64)) u64
+    (bounds (stack 32) (steps 10))
+
+    (body
+      (return (% (+ cursor n) capacity))))
+
+  (fn ring-push-byte (params (r (ref ByteRing)) (x u8)) u64
+    (uses (write r))
+    (bounds (stack 112) (steps 96))
+    (spec
+      (ensures
+        (<= result 1)
+        (== result (u64 (< (ring-len (old r)) (ring-capacity r))))))
+
+    (body
+      (let cap (len r.storage))
+      (when (== (ring-len r) cap) (body (return 0)))
+      (put r.storage (% r.writer cap) x)
+      (let next (updated r.writer 1 (* 2 cap)))
+      (assert (< next 131070))
+      (assert (< next (* 2 (len r.storage))))
+      (set! r.writer next)
+      (return 1)))
+
+  (fn byte-at (params (r (ref ByteRing)) (offset u64)) u8
+    (uses (read r))
+    (bounds (stack 80) (steps 24))
+
+    (body
+      (return (at r.storage (updated r.reader offset (len r.storage))))))
+
+  (fn ring-peek (params (r (ref ByteRing)) (offset u64)) u64
+    (uses (read r))
+    (bounds (stack 112) (steps 64))
+    (spec
+      (ensures (<= result 256)))
+
+    (body
+      (when (>= offset (ring-len r)) (body (return 256)))
+      (return (byte-at r offset))))
+
+  (fn advance (params (r (ref ByteRing)) (n u64)) unit
+    (uses (write r))
+    (bounds (stack 64) (steps 48))
+
+    (body
+      (let next (updated r.reader n (* 2 (len r.storage))))
+      (assert (< next 131070))
+      (assert (< next (* 2 (len r.storage))))
+      (set! r.reader next)
+      (return unit)))
+
+  (fn ring-skip (params (r (ref ByteRing)) (count u64)) u64
+    (uses (write r))
+    (bounds (stack 112) (steps 96))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let size (ring-len r))
+      (let n (u16 (select (< count size) count size)))
+      (call advance r n)
+      (return n)))
+
+  (fn ring-clear (params (r (ref ByteRing))) u64
+    (uses (write r))
+    (bounds (stack 64) (steps 48))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let n (ring-len r))
+      (assert (< r.writer 131070))
+      (set! r.reader r.writer)
+      (return (u16 n))))
+
+  (fn ring-pop-byte (params (r (ref ByteRing))) u64
+    (uses (write r))
+    (bounds (stack 152) (steps 180))
+    (spec
+      (ensures (<= result 256)))
+
+    (body
+      (let value (ring-peek r 0))
+      (call ring-skip r 1)
+      (return value)))
+
+  (fn ring-write (params (r (ref ByteRing)) (src (slice u8))) u64
+    (uses (read src) (write r))
+    (bounds (stack 144) (steps 2359345))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let cap (len r.storage))
+      (let space (- cap (ring-len r)))
+      (let n (u16 (select (< space (len src)) space (len src))))
+      (let start r.writer)
+      (let next (updated start n (* 2 cap)))
+      (assert (< next 131070))
+      (assert (< next (* 2 (len r.storage))))
+      (set! r.writer next)
+      (for i 0 65535
+        (invariant (<= i 65535))
+        (body
+          (when (== i n) (body (return n)))
+          (put r.storage (updated start i cap) (at src i))))
+
+      (return n)))
+
+  (fn ring-read (params (r (ref ByteRing)) (dst (mut-slice u8))) u64
+    (uses (write r dst))
+    (bounds (stack 176) (steps 2359350))
+    (spec
+      (ensures (<= result 65535)))
+
+    (body
+      (let cap (len r.storage))
+      (let start r.reader)
+      (let n (ring-skip r (len dst)))
+      (for i 0 65535
+        (invariant (<= i 65535))
+        (body
+          (when (== i n) (body (return n)))
+          (put dst i (at r.storage (updated start i cap)))))
+
+      (return n))))

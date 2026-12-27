@@ -13,13 +13,19 @@ set -- "$lib" src/std/io.blade test/property/property.blade test/property/byteri
 proved=$(grep -c '^  ensures \[proved\]' "$d/status") || exit $?
 [ "$proved" -ge 7 ]
 
-audits=0 controls=0
+. test/blade/opaque.sh
+open_record ByteRing ByteRingState <"$lib" >"$d/open.blade"
+private_record "$cc" "$lib" "$d/open.blade" ByteRings ByteRing \
+    '(var buf (array u8 8)) (var obj ByteRing (ring-init buf))' head '(ByteRing buf 0 0)'
+audits=0 controls=5
 printf 'seed=1 capacity=2 write 3 pop\n' >"$d/expected"
 for mode in --mode=dev build --mode=trace --mode=release; do
     rm -f "$d/test"
     compiler=$cc
     if [ "$mode" = --mode=dev ]; then compiler=$bin/blade1; fi
     "$compiler" "$mode" --invariants --nonfunc "$lib" "$suite" -o "$d/test"
+    fresh_build "$d/plain" "$compiler" "$mode" --invariants --nonfunc "$d/open.blade" "$suite"
+    cmp "$d/test" "$d/plain"
     fresh_build "$d/property" "$compiler" "$mode" --invariants --nonfunc "$@"
     # build is audited Release. The extra tuned Release run checks execution
     # parity outside the machine verifier's supported instruction subset.
@@ -39,6 +45,25 @@ for mode in --mode=dev build --mode=trace --mode=release; do
     if [ "$mode" = build ]; then status 255 "$d/property" >/dev/full; fi
 done
 controls=$((controls + 2))
+
+# Change both the layout and the algorithm. The two positions wrap at
+# twice the capacity to distinguish empty from full. Reuse the exact same
+# clients (including their contracts and cost bounds) and shrunk witness.
+"$cc" check --manifest test/property/bytering_variants.blade --all-rows
+cursors=test/property/bytering_cursors.blade
+shift
+./check.sh --built "$bin" "$cursors" "$suite" >/dev/null
+"$cc" audit --status "$cursors" >"$d/status"
+alternate=$(grep -c '^  ensures \[proved\]' "$d/status") || exit $?
+[ "$alternate" -ge 7 ]
+fresh_build "$d/states" "$cc" build --invariants --nonfunc "$cursors" "$suite"
+fresh_build "$d/replay" "$cc" build --invariants --nonfunc "$cursors" "$@"
+verify_both 0 "$d/states"
+verify_both 0 "$d/replay"
+"$d/states"
+"$d/replay" >"$d/trace"
+cmp "$d/expected" "$d/trace"
+audits=$((audits + 4))
 
 # Delete one guard at a time from the actual constructor, reservation or
 # advance. An unchecked field update must fail before ELF publication.
