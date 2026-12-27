@@ -51,26 +51,28 @@ set -- src/*.blade
 "$D/lisp0" boot/boot.lisp "$@" -o "$D/blade0"
 executable "$D/blade0"
 
-# Build the first image of each tier in parallel. Wait on failure too,
-# so no background compiler can keep writing after the driver exits.
+# Each tier may start its rebuild and verification as soon as its first
+# image is written. Both shells reap every compiler even on failure.
 trap 'wait' 0
 trap 'exit 1' HUP INT TERM
-"$D/blade0" --internal-release "$@" -o "$D/blade_rel0" &
+(
+    trap 'wait' 0
+    trap 'exit 1' HUP INT TERM
+    "$D/blade0" --internal-release "$@" -o "$D/blade_rel0"
+    executable "$D/blade_rel0"
+    "$D/blade_rel0" --internal-release "$@" -o "$D/blade_rel2" &
+    rebuild=$!
+    "$D/blade_rel0" verify "$D/blade_rel0"
+    wait "$rebuild"
+) &
 release=$!
 "$D/blade0" --internal-dev "$@" -o "$D/blade1"
-wait "$release"
-executable "$D/blade1" "$D/blade_rel0"
-
-# Verify both first images while rebuilding them. The extra Release
-# build from blade1 must also match the verified Release image.
-"$D/blade_rel0" --internal-release "$@" -o "$D/blade_rel2" &
-release=$!
+executable "$D/blade1"
 "$D/blade1" --internal-dev "$@" -o "$D/blade2" &
 dev=$!
 "$D/blade1" --internal-release "$@" -o "$D/blade_rel" &
 from_dev=$!
 "$D/blade1" verify "$D/blade1"
-"$D/blade_rel0" verify "$D/blade_rel0"
 for pid in "$dev" "$release" "$from_dev"; do wait "$pid"; done
 executable "$D/blade2" "$D/blade_rel" "$D/blade_rel2"
 
