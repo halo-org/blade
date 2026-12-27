@@ -1,6 +1,6 @@
 (module DecisionCases
   (export decisions)
-  (import Process NativeTest LibraryCases Language)
+  (import Process NativeTest LibraryCases Language GenericCases BootFiles)
 
   (fn observe (params (s (ref Launch)) (c (ref Totals)) (image (slice u8))) unit
     (uses linux (write s c) (read image))
@@ -148,11 +148,147 @@
       (return
         (denied s c code "build/blade_rel --internal-release --nonfunc @/bad" ""))))
 
+  (fn refused-fold
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (declarations (slice u8))
+      (reason (slice u8))) unit
+    (uses linux (write s c) (read declarations reason))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (write-case s "@/budget" (bind (fixture c "budget") declarations "" ""))
+      (reject-tiers s c "@/budget" 4 reason)
+      (return (require s (has s.errors "required by this comptime constant") reason))))
+
+  (fn fold-limit
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (good (slice u8))
+      (bad (slice u8))
+      (limit (slice u8))) unit
+    (uses linux (write s c) (read good bad limit))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (write-case s "@/budget" (bind (fixture c "budget") good "" ""))
+      (compare-tiers s c "@/budget" 42)
+      (execute s "build/blade_rel audit --strict @/budget" 0)
+      (claim s c (exact-line s.output "  ensures [proved] (== result 42)") limit)
+      (return
+        (refused-fold s c bad (join "comptime " (join limit " limit exceeded"))))))
+
+  (fn limits (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let count "(const Value u64 (comptime (body (for i 0 262138 (body 0)) 42)))")
+      (fold-limit s c count (change-one count "262138" "262139") "step")
+      (let table
+        "(const Data (array u8 $1) (comptime (body (let (mut data) (type (array u8 $1))) data))) (const Value u64 (comptime 42))")
+      (fold-limit s c (bind table "65528" "" "") (bind table "65529" "" "") "output")
+      (let (mut chain) (type (slice u8) "(fn node0 (params) u64 (body 42))\n"))
+      (for i 1 85
+        (body
+          (let helper
+            (bind "(fn node$1 (params) u64 (body (node$2)))\n"
+              (number i)
+              (number (- i 1)) ""))
+          (set! chain (join chain helper))))
+
+      (let call-chain (join chain "(const Value u64 (comptime (node84)))"))
+      (fold-limit s c call-chain
+        (change-one call-chain "(body 42)" "(body (u64 42))") "frame")
+      (let (mut bad) (type Cursor (Cursor (fixture c "fold-errors"))))
+      (while (> (len bad.data) 0)
+        (decreases (len bad.data))
+        (body
+          (let (mut row) (type Cursor (Cursor (split (ref bad) 10))))
+          (let reason (split (ref row) 124))
+          (refused-fold s c row.data reason)))
+
+      (return unit)))
+
+  (fn cache-table (params (s (ref Launch)) (c (ref Totals)) (phase u64) (expected u64))
+    unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let command "build/blade_rel build --cache=@ @/consumer @/table")
+      (for warm 0 2
+        (body
+          (build-image s command "@/cached-table")
+          (let state (select (== warm 0) "miss" "hit"))
+          (check-cache s state "@/consumer")
+          (check-cache s state "@/table")
+          (equal-files s "@/cached-table" "@/published")
+          (silence s "@/cached-table" expected)
+          (set! c.checks (+ c.checks 4))
+          (let (mut files)
+            (type Cursor
+              (Cursor
+                "SampleTable.biface SampleTable.bproof SampleUse.biface SampleUse.bproof")))
+          (while (> (len files.data) 0)
+            (decreases (len files.data))
+            (body
+              (let name (next-item (ref files)))
+              (let saved (join "@/original-" name))
+              (let data (file-data s (join "@/" name)))
+              (if (and (== phase 0) (== warm 0))
+                (body
+                  (write-case s saved data))
+                (body
+                  (claim s c
+                    (== (same data (file-data s saved)) (!= phase 1)) name)))))))
+
+      (return unit)))
+
+  (fn folded-inputs (params (s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let source (fixture c "computed-table"))
+      (write-case s "@/consumer" (fixture c "consume-table"))
+      (for phase 0 3
+        (body
+          (let edited (== phase 1))
+          (let result (select edited (u64 13) (u64 11)))
+          (let provider (select edited (change-one source "(+ 7 3)" "(+ 7 5)") source))
+          (write-case s "@/table" provider)
+          (let values (select edited "12 1 2 1 13 3 2 3 14" "10 1 2 1 11 3 2 3 12"))
+          (let report
+            (bind
+              "module SampleTable\n(const Values (array u8 9) (items $1))\n(const Last u64 $2)\ntrust SampleTable\n"
+              values
+              (select edited "14" "12") ""))
+          (for i 0 2
+            (body
+              (let cc (select (== i 0) dev release))
+              (execute s (args cc "audit @/table") 0)
+              (claim s c (same report s.output) "folded public table and last value")))
+
+          (compare-tiers s c "@/consumer @/table" result)
+          (cache-table s c phase result)
+          (when edited
+            (body
+              (write-case s "@/table" (change-one source "(+ 7 3)" "(/ 7 0)"))
+              (reject-tiers s c "--cache=@ @/consumer @/table" 4
+                "comptime evaluation trapped")))))
+
+      (return unit)))
+
   (fn decisions (params (s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
     (body
+      (limits s c)
+      (folded-inputs s c)
       (branches s c)
       (shifts s c)
       (let invalid (fixture c "invalid"))

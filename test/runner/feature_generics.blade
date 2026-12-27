@@ -1,7 +1,91 @@
 (module GenericCases
   (export generic-functions paired-build cached corrupt-proof invalid-generics test-ct
-    denied-check)
+    denied-check compare-tiers reject-tiers interactions)
   (import Language Process NativeTest LibraryCases Io)
+
+  (fn compare-tiers
+    (params (s (ref Launch)) (c (ref Totals)) (files (slice u8)) (result u64)) unit
+    (uses linux (write s c) (read files))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (for i 0 3
+        (body
+          (let mode
+            (select
+              (== i 0) "--internal-dev"
+              (select (== i 1) "--internal-release" "build")))
+          (let output (select (== i 1) "@/raw-mode" "@/published"))
+          (let input (args mode files))
+          (build-image s (args dev input) output)
+          (build-image s (args release input) "@/replica")
+          (equal-files s output "@/replica")
+          (verify-both s output 0)
+          (silence s output result)
+          (set! c.checks (+ c.checks 1))))
+
+      (return (equal-files s "@/raw-mode" "@/published"))))
+
+  (fn reject-tiers
+    (params
+      (s (ref Launch))
+      (c (ref Totals))
+      (files (slice u8))
+      (code u64)
+      (reason (slice u8))) unit
+    (uses linux (write s c) (read files reason))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (denied s c code (args (compile-selector "dev") files) reason)
+      (require s (and (> (len s.errors) 0) (== (len s.output) 0)) reason)
+      (let errors (join s.errors ""))
+      (for i 0 2
+        (body
+          (let tier (select (== i 0) "release" "build"))
+          (denied s c code (args (compile-selector tier) files) reason)
+          (require s
+            (and (same s.errors errors) (== (len s.output) 0))
+            "identical rejection across tiers")))
+
+      (return unit)))
+
+  (fn interactions
+    (params (s (ref Launch)) (c (ref Totals)) (name (slice u8)) (opts (slice u8))) unit
+    (uses linux (write s c) (read name opts))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (body
+      (let program (fixture c name))
+      (write-case s "@/interact" program)
+      (let input (args opts "@/interact"))
+      (compare-tiers s c input 42)
+      (let (mut report) (type (slice u8) ""))
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (execute s (args cc "fmt @/interact") 0)
+          (require s (same program s.output) "canonical interaction fixture")
+          (execute s (args cc (args "audit --status" input)) 0)
+          (require s
+            (exact-line s.output "  ensures [proved] (== result 42)")
+            "interaction proof")
+          (when (== i 0) (body (set! report (join s.output ""))))
+          (require s (same report s.output) "interaction audit parity")
+          (set! c.audits (+ c.audits 1))))
+
+      (let (mut controls) (type Cursor (Cursor (fixture c (join name "-controls")))))
+      (while (> (len controls.data) 0)
+        (decreases (len controls.data))
+        (body
+          (let (mut row) (type Cursor (Cursor (split (ref controls) 10))))
+          (let code (decimal (split (ref row) 124)))
+          (let reason (split (ref row) 124))
+          (let old (split (ref row) 124))
+          (write-case s "@/interact" (change-one program old row.data))
+          (reject-tiers s c input code reason)))
+
+      (return unit)))
 
   (fn paired-build
     (params
@@ -604,6 +688,7 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
     (body
+      (interactions s c "projection" "--std")
       (collections s c)
       (cache-sequence s c)
       (contracts s c)
