@@ -111,7 +111,7 @@ platform() {
 }
 
 ct() {
-    check ct_verify 'native CT verification' 'ct_verified_images ct_rejected_images ct_rejected_builds'
+    native ct_verify 'native CT verification' 'ct_verified_images ct_rejected_images ct_rejected_builds'
     printf '    %s\n' "$output"
     native chacha20 'ChaCha20-Poly1305' 'both:rfc8439_vectors both:edge_lengths both:tamper_bits ct_trace_pairs'
     for field in $output; do
@@ -342,7 +342,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in diagnostics cli_errors arm64 wasm_pure; do
+    for suite in diagnostics cli_errors arm64 wasm_pure ct_verify; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases; do

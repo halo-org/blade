@@ -1,0 +1,198 @@
+(module CtCases
+  (export ct-suite)
+  (import Process NativeTest Fixtures LibraryCases CryptoCases)
+
+  (const entry (slice u8) "test/blade/ct_verify_entry.blade")
+
+  (const image (slice u8) "@/image")
+
+  (const control (slice u8) "@/control.blade")
+
+  (const driver (slice u8) "test/blade/ct_verify_crypto.blade")
+
+  (struct Totals
+    (verified u64)
+    (rejected u64)
+    (refused u64)
+    (modules u64))
+
+  (fn verify-image (params (s (ref Launch)) (t (ref Totals)) (status u64)) unit
+    (uses linux (write s t))
+    (bounds (stack 98304) (heap 131072) (steps 144115188075855872))
+
+    (body
+      (call need (or (== status 0) (== status 8)) "CT verifier status")
+      (call verify-both s image status)
+      (if (== status 0)
+        (body
+          (set! t.verified (+ t.verified 1)))
+        (body
+          (set! t.rejected (+ t.rejected 1))))
+      (return unit)))
+
+  (fn audit
+    (params
+      (s (ref Launch))
+      (t (ref Totals))
+      (cc (slice u8))
+      (files (slice u8))
+      (status u64)) unit
+    (uses linux (write s t) (read cc files))
+    (bounds (stack 131072) (heap 524288) (steps 288230376151711744))
+
+    (body
+      (call build-image s (args cc files) image)
+      (return (verify-image s t status))))
+
+  (fn examples (params (s (ref Launch)) (t (ref Totals))) unit
+    (uses linux (write s t))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (var files Cursor (Cursor (sources "test/blade" "ct_verify_" ".blade")))
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (call canonical s (next-item (ref files)))))
+
+      (var cases Cursor (Cursor (load "test/runner/ct.cases")))
+      (call need (== (len (split (ref cases) 64)) 0) "expected @name status")
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (split (ref cases) 64)))
+          (let name (next-item (ref row)))
+          (let status (decimal (split (ref row) 10)))
+          (let file (join (join "@/" name) ".blade"))
+          (call save (path s file) row.data)
+          (call canonical s file)
+          (let sources-list (args file entry))
+          (call audit s t "build/blade_rel --mode=dev" sources-list status)
+          (call audit s t "build/blade_rel --mode=release" sources-list status)))
+
+      (return unit)))
+
+  (fn libraries (params (s (ref Launch)) (t (ref Totals)) (cc (slice u8))) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 196608) (heap 67108864) (steps 9223372036854775808))
+
+    (body
+      (call audit s t cc (args "test/blade/ct_verify_public.blade" entry) 0)
+      (let file (path s image))
+      (call save file (join (load file) "x"))
+      (call verify-image s t 8)
+      (call audit s t cc (args "test/blade/ct_verify_branch.blade" entry) 8)
+      (let checked (args cc "--nonfunc"))
+      (call audit s t checked (args "src/std/core/ct.blade" entry) 0)
+      (call audit s t checked (args "src/std/crypto/sha256.blade" entry) 0)
+      (call audit s t checked
+        (args
+          "src/std/crypto/hmac.blade src/std/core/ct.blade src/std/crypto/sha256.blade"
+          entry) 0)
+      (let hkdf
+        "src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade src/std/crypto/hkdf.blade")
+      (let hkdf-entry "test/blade/ct_verify_hkdf.blade")
+      (call audit s t checked (args hkdf hkdf-entry) 0)
+      (call execute s image 0)
+      (let src (load hkdf-entry))
+      (let marker "      (return 0)")
+      (call need (== (lines src marker) 1) hkdf-entry)
+      (let check "      (assert (== (at split 0) (at together 0)))\n")
+      (call save (path s control) (replace-bytes src (find src marker) 0 check))
+      (call audit s t checked (args hkdf control) 8)
+      (call execute s image 0)
+      (call audit s t cc (args "src/std/crypto/chacha20.blade" entry) 8)
+      (call audit s t checked
+        "src/std/crypto/chacha20.blade test/blade/ct_verify_chacha20.blade" 0)
+      (return unit)))
+
+  (fn linked (params (s (ref Launch)) (t (ref Totals)) (files (slice u8)) (want u64))
+    unit
+    (uses linux (write s t) (read files))
+    (bounds (stack 196608) (heap 8388608) (steps 2305843009213693952))
+
+    (body
+      (let options (args "--nonfunc" files))
+      (var modes Cursor (Cursor "dev release"))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (call audit s t (compile-mode (next-item (ref modes))) options want)
+          (when (== want 0) (body (call execute s image 0)))))
+
+      (let file (path s image))
+      (call remove file)
+      (call execute s (args (args (compile-mode "build") options) "-o @/image") want)
+      (if (== want 0)
+        (body
+          (call executable s file)
+          (call verify-image s t 0)
+          (call execute s image 0))
+        (body
+          (call no-output s file)
+          (set! t.refused (+ t.refused 1))))
+      (return unit)))
+
+  (fn closures (params (s (ref Launch)) (t (ref Totals))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let table (load "test/runner/ct.modules"))
+      (var rows Cursor (Cursor table))
+      (var files (slice u8) "")
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (split (ref rows) 10)))
+          (let file (split (ref row) 124))
+          (call check-metadata file)
+          (set! files (args files file))
+          (set! t.modules (+ t.modules 1))))
+
+      (call check-metadata driver)
+      (call linked s t (args files driver) 0)
+      (let src (load driver))
+      (set! rows.data table)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (split (ref rows) 10)))
+          (let file (split (ref row) 124))
+          (call need (> (len row.data) 0) file)
+          (var ops Cursor (Cursor "branch lookup"))
+          (while (> (len ops.data) 0)
+            (decreases (len ops.data))
+            (body
+              (let op (next-item (ref ops)))
+              (let prefix (join "      (call " op))
+              (let site (join prefix " 0)"))
+              (call need (== (exact-count src site) 1) site)
+              (let changed (join (args prefix row.data) ")"))
+              (call save
+                (path s control)
+                (replace-bytes src (find src site) (len site) changed))
+              (call linked s t (args files control) 8)))))
+
+      (return unit)))
+
+  (fn ct-suite (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var counts Totals)
+      (let t (ref counts))
+      (call examples s t)
+      (call libraries s t "build/blade_rel --mode=dev")
+      (call libraries s t "build/blade_rel --mode=release")
+      (call closures s t)
+      (call need
+        (and (== t.verified 19) (== t.rejected 90) (== t.modules 10) (== t.refused 20))
+        "CT coverage")
+      (call metric "ct_verified_images=" t.verified)
+      (call metric " ct_rejected_images=" t.rejected)
+      (call metric " crypto_modules=" t.modules)
+      (call metric " ct_rejected_builds=" t.refused)
+      (call write 1 "\n")
+      (return unit))))
