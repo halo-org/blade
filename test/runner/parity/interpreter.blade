@@ -28,7 +28,8 @@
 
     (body
       (execute c.s cmd 1)
-      (require c.s (has c.s.errors message) message)
+      (require c.s
+        (and (== (len c.s.output) 0) (same c.s.errors (join message "\n"))) message)
       (set! c.t.controls (+ c.t.controls 1))
       (return unit)))
 
@@ -50,7 +51,7 @@
               (save file (binary "3100626164")))
             (body
               (save file row.data)))
-          (diagnostic c (args c.interp program) reason)))
+          (diagnostic c (args c.interp program) (join "lisp0: " reason))))
 
       (return unit)))
 
@@ -95,6 +96,8 @@
       (let cmd (args c.interp program))
       (save file "")
       (run c cmd 0 "")
+      (save file (load (path s "@/user-error")))
+      (diagnostic c cmd "expected failure")
       (let (mut input)
         (type Cursor (Cursor (load "test/runner/parity/interpreter.cases"))))
       (while (> (len input.data) 0)
@@ -263,6 +266,62 @@
       (need (same (load (path s "@/emitted")) elf) "emit.lisp encoding")
       (return (run c "@/emitted" 42 ""))))
 
+  (fn mismatches
+    (params (c (ref Trial)) (original (slice u8)) (cmd (slice u8)) (message (slice u8)))
+    unit
+    (uses linux (write c) (read original cmd message))
+    (bounds (stack 196608) (heap 16777216) (steps 4611686018427387904))
+
+    (body
+      (let file (path c.s "@/tamper"))
+      (let data (load (path c.s original)))
+      (let buf (mmap (+ (len data) 1)))
+      (let n (append buf 0 data))
+      (need (> n 32) "short compiler image")
+      (let image (window buf 0 n))
+      (save file image)
+      (run c cmd 0 "1\n")
+      (for i 0 12
+        (body
+          (let (mut pos) (type u64 0))
+          (cond
+            (on (== i 0) (body (set! pos 0)))
+            (on (== i 1) (body (set! pos 7)))
+            (on (== i 2) (body (set! pos 8)))
+            (on (== i 3) (body (set! pos (/ n 2))))
+            (body
+              (set! pos (- n (- 12 i)))))
+          (let byte (at data pos))
+          (set! (at image pos) (^ (u64 byte) (<< 1 (% i 8))))
+          (save file image)
+          (diagnostic c cmd message)
+          (set! (at image pos) byte)))
+
+      (save file (window image 0 (- n 1)))
+      (diagnostic c cmd message)
+      (set! (at buf n) 0)
+      (save file buf)
+      (diagnostic c cmd message)
+      (save file image)
+      (return (run c cmd 0 "1\n"))))
+
+  (fn fixed-point (params (c (ref Trial))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let check (args vm "boot/fixed.lisp @/../blade1"))
+      (mismatches c "@/../blade2"
+        (args check "@/tamper @/../blade_rel @/../blade_rel2 @/../blade_rel2")
+        "blade1 and blade2 differ")
+      (let optimized (args check "@/../blade2 @/../blade_rel"))
+      (mismatches c "@/../blade_rel2"
+        (args optimized "@/tamper @/../blade_rel2") "blade_rel and blade_rel0 differ")
+      (return
+        (mismatches c "@/../blade_rel2"
+          (args optimized "@/../blade_rel2 @/tamper")
+          "blade_rel and blade_rel2 differ"))))
+
   (fn interpreter-cases (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
@@ -302,14 +361,15 @@
           (symbols c)
           (diagnostics c "@/common")))
 
+      (fixed-point c)
       (diagnostics c "@/tiny-only")
-      (diagnostic c vm "need program")
-      (diagnostic c (args vm "@/absent") "file error")
+      (diagnostic c vm "lisp0: need program path")
+      (diagnostic c (args vm "@/absent") "lisp0: file error")
       (set! s.output-size 4718592)
       (set! s.memory (mmap 5242880))
       (execute s "@/../oracle b 4194305 32" 0)
       (save (path s program) s.output)
-      (diagnostic c (args vm program) "too large")
+      (diagnostic c (args vm program) "lisp0: source or program too large")
       (scale c)
-      (need (and (>= c.t.checks 51) (== c.t.controls 106)) "lisp checks")
+      (need (and (== c.t.checks 67) (== c.t.controls 228)) "lisp checks")
       (return (parity-totals (ref c.t))))))

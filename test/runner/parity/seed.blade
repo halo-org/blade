@@ -329,6 +329,71 @@
       (let expected (join s.output ""))
       (return (check-bytes c asm0 (duplicate text) expected 0))))
 
+  (fn simulated
+    (params (c (ref Trial)) (image (slice u8)) (status u64) (reason (slice u8))) unit
+    (uses linux (write c) (read image reason))
+    (bounds (stack 131072) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (let s c.s)
+      (save (path s "@/sample") image)
+      (execute s "@/sim @/sample @/empty" status)
+      (require s (== (len s.output) 0) "unexpected simulation output")
+      (if (== status 0)
+        (body
+          (require s (== (find s.errors reason) 0) "seed trace")
+          (set! c.t.checks (+ c.t.checks 1)))
+        (body
+          (require s (same s.errors reason) "seed simulator rejection")
+          (set! c.t.controls (+ c.t.controls 1))))
+      (return unit)))
+
+  (fn corruptions (params (c (ref Trial)) (compiler (slice u8))) unit
+    (uses linux (write c) (read compiler))
+    (bounds (stack 262144) (heap 33554432) (steps 4611686018427387904))
+
+    (body
+      (let s c.s)
+      (remove (path s "@/sim"))
+      (quiet s (args compiler "test/blade/bootstrap/verify_seed.blade -o @/sim") 0)
+      (save (path s "@/empty") "")
+      (let seed (load (path s hex0)))
+      (let buf (mmap (+ (len seed) 1)))
+      (let n (append buf 0 seed))
+      (let image (window buf 0 n))
+      (simulated c image 0
+        "instructions=17\nstack=16392\ntouch=16392\nundefined=0\noutput=0\nns=")
+      (for word 0 15
+        (body
+          (let p (* word 8))
+          (set! (at image p) (^ (u64 (at seed p)) 1))
+          (simulated c image 3 "")
+          (set! (at image p) (at seed p))))
+
+      (set! (at image 68) 7)
+      (simulated c image 3 "")
+      (set! (at image 68) (at seed 68))
+      (simulated c (window image 0 (- n 1)) 3 "")
+      (set! (at buf n) 0xff)
+      (simulated c buf 3 "")
+      (let _ (append image 120 (binary "fcc0")))
+      (simulated c image 66 "pc=4194424\nopcode=252\nsteps=1\nundefined=0\n")
+      (let jumps (mmap 251))
+      (let _ (append jumps 0 (vector s "h 251")))
+      (let _ (append jumps 120 (binary "eb7f00b83c0000000f05")))
+      (let _ (append jumps 249 (binary "eb80")))
+      (simulated c jumps 0
+        "instructions=4\nstack=0\ntouch=0\nundefined=0\noutput=0\nns=")
+      (set! (at jumps 121) 0x80)
+      (simulated c jumps 4 "")
+      (set! (at jumps 121) 0xfd)
+      (simulated c jumps 4 "")
+      (set! (at jumps 121) 0x7f)
+      (set! (at jumps 250) 0x7f)
+      (simulated c jumps 4 "")
+      (set! (at jumps 250) 0)
+      (return (simulated c jumps 4 ""))))
+
   (fn seed-parity (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 458752) (heap 1073741824) (steps 18446744073709551615))
@@ -347,6 +412,8 @@
       (boundaries c)
       (assembler c)
       (fibonacci c)
+      (corruptions c "@/../blade1 --internal-dev")
+      (corruptions c "@/../blade_rel build")
       (parity-totals (ref c.t))
-      (need (and (== c.t.checks 376) (== c.t.controls 532)) "seed parity matrix")
+      (need (and (== c.t.checks 380) (== c.t.controls 578)) "seed parity matrix")
       (return unit))))
