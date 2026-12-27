@@ -23,7 +23,7 @@ for mode in --mode=dev --mode=release build --mode=trace; do
     fresh_build "$tmp/sets" "$blade" "$mode" test/blade/byte_sets.blade
     "$tmp/sets"
 done
-checks=$((checks + 7*256))
+checks=$((checks + 11*256))
 
 # Refuse to run a control against unmodified source if a fixture changes.
 replace() {
