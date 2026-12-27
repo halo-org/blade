@@ -59,6 +59,12 @@ def report(name, text):
         attacks = [int(v) for k, v in pairs if k == 'attacks_rejected']
         if len(attacks) < 4 or min(attacks) < 137 or metrics.get('sanitizer_clean') != 1:
             raise ValueError('incomplete kernel or sanitizer reports')
+        for key in ('extent_accept', 'extent_reject', 'direct_accept', 'direct_reject', 'forged_direct'):
+            counts = [int(v) for k, v in pairs if k == key]
+            if len(counts) != 4 or len(set(counts)) != 1 or not counts[0]:
+                raise ValueError(f'inconsistent projection counts: {key}={counts}')
+        if [v for k, v in pairs if k == 'projection_replay'] != ['2']:
+            raise ValueError('missing Dev or Release projection replay')
     if name == 'isa_x86_64':
         for key, expected in [('diff_sequences', '262144'), ('diff_mismatches', '0')]:
             if [v for k, v in pairs if k == key] != [expected] * 3:

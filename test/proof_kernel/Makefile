@@ -10,6 +10,8 @@ OBJ := $(OUT)/kernel.o $(OUT)/replay.o
 FIXTURES := fixtures.h traces.h kernel.h
 BIN := $(OUT)/kernel
 TEST := $(OUT)/test
+PROJECT := $(OUT)/projections
+MODULES := $(addprefix ../../src/,lex.blade parse.blade check.blade mir.blade vcgen.blade kernel.blade)
 GCC := CONFIG=gcc CC=gcc OPT=-O3
 CLANG := CONFIG=clang CC=clang OPT=-O3
 SAN := CONFIG=sanitize CC=gcc OPT='-O1 -g1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer'
@@ -33,6 +35,18 @@ check:
 	$(MAKE) static $(GCC)
 	$(MAKE) static $(CLANG)
 	$(MAKE) sanitize
+	../../bootstrap.sh "$(abspath $(BUILD))/compiler"
+	$(BUILD)/compiler/blade1 --mode=dev $(MODULES) query.blade -o $(BUILD)/query-dev
+	$(BUILD)/compiler/blade_rel --mode=release $(MODULES) query.blade -o $(BUILD)/query-release
+	$(BUILD)/query-dev <$(BUILD)/gcc/queries >$(BUILD)/dev.answers
+	$(BUILD)/query-release <$(BUILD)/clang/queries >$(BUILD)/release.answers
+	cmp $(BUILD)/gcc/queries $(BUILD)/clang/queries
+	cmp $(BUILD)/gcc/answers $(BUILD)/dev.answers
+	cmp $(BUILD)/clang/answers $(BUILD)/release.answers
+	cmp $(BUILD)/sanitize/answers $(BUILD)/dev.answers
+	cmp $(BUILD)/compact/answers $(BUILD)/release.answers
+	head -c -1 $(BUILD)/gcc/queries | $(BUILD)/query-release >/dev/null; test $$? -eq 1
+	@echo projection_replay=2
 
 sanitize:
 	ASAN_OPTIONS=detect_leaks=1 $(MAKE) run $(SAN)
@@ -58,8 +72,12 @@ $(TEST): test.c lea.S $(FIXTURES) $(OBJ)
 $(OUT)/bench: bench.c $(FIXTURES) $(OBJ)
 	$(CC) $(WARN) $(OPT) bench.c $(OBJ) -o $@
 
-run: $(TEST)
+$(PROJECT): projections.c Makefile | $(OUT)
+	$(CC) $(WARN) $(OPT) $< -o $@
+
+run: $(TEST) $(PROJECT)
 	$(TEST)
+	$(PROJECT) $(OUT)/queries $(OUT)/answers
 
 # The theorem is separate from the certificate. Exit 1 rejects a proof;
 # exit 2 rejects malformed theorem files or inputs beyond the byte limit.
