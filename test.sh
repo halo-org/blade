@@ -185,7 +185,7 @@ kdf() {
 }
 
 examples() {
-    check host 'host effects' 'host_checks host_replays host_controls'
+    native host 'host effects' 'host_checks host_replays host_controls'
     native examples 'verified CLI examples' example_checks
     check html_template 'staged HTML' 'html_template_trials html_template_rejections html_template_budgets'
     check portable 'portable filters' 'portable_checks portable_runs portable_v8_runs'

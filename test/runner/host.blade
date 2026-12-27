@@ -1,0 +1,241 @@
+(module HostCases
+  (export run-host)
+  (import Process NativeTest LibraryCases Fixtures Workspace Trials RunnerTree Lex)
+
+  (const host (slice u8) "src/std/system/host.blade")
+
+  (const stream (slice u8) "src/std/entry/stream.blade")
+
+  (const linux-entry (slice u8) "src/std/entry/host_linux.blade")
+
+  (const mem-entry (slice u8) "src/std/entry/host_mem.blade")
+
+  (const replay
+    (slice u8)
+    "src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_mem.blade src/std/entry/host_mem.blade @/trial")
+
+  (const portable (slice u8) "test/integration/portable/host.blade")
+
+  (struct Counts
+    (checks u64)
+    (replays u64)
+    (controls u64))
+
+  (fn prepare (params (s (ref Launch)) (totals (ref Counts))) unit
+    (uses linux (write s totals))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/host.sources")
+      (let entry (load linux-entry))
+      (call store s "@/impure"
+        (changed entry "(module LinuxHost" "(module LinuxHost\n  (pure)"))
+      (call store s "@/wrong" (changed entry "(op write-err " "(op unknown "))
+      (let files
+        (args
+          (sources "src/std/system" "host" ".blade")
+          (module-files "src/std/entry")))
+      (var checked Cursor
+        (Cursor (args files (sources "test/blade" "std_host" ".blade"))))
+      (while (> (len checked.data) 0)
+        (decreases (len checked.data))
+        (body
+          (call canonical s (next-item (ref checked)))))
+
+      (var users Cursor
+        (Cursor
+          (args
+            (args (module-files "examples") (module-files "test/integration/cli"))
+            portable)))
+      (while (> (len users.data) 0)
+        (decreases (len users.data))
+        (body
+          (let file (next-item (ref users)))
+          (call no-os file)
+          (call need (has (load file) "(uses Console") file)
+          (set! totals.checks (+ totals.checks 1))))
+
+      (return unit)))
+
+  (fn compile
+    (params (s (ref Launch)) (totals (ref Counts)) (cmd (slice u8)) (files (slice u8)))
+    unit
+    (uses linux (write s totals) (read cmd files))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call assemble s (args cmd files))
+      (call verify-both s "@/app" 0)
+      (set! totals.checks (+ totals.checks 2))
+      (return unit)))
+
+  (fn providers (params (s (ref Launch)) (totals (ref Counts)) (cmd (slice u8))) unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let base (args cmd (args "examples/wc.blade" host)))
+      (call reject s
+        (args base "test/blade/ct_verify_entry.blade") 4 "unhandled effect")
+      (call reject s (args base "@/wrong") 4 "unknown operation")
+      (call reject s (args base "@/impure") 56 "pure: LinuxHost.main: linux")
+      (call compile s totals cmd (args host "@/result @/levels"))
+      (call execute s "@/app" 0)
+      (set! totals.checks (+ totals.checks 1))
+      (for i 0 2
+        (body
+          (let kind (select (== i 0) "linux" "mem"))
+          (let files
+            (formatted
+              "src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_$1.blade test/blade/std_host.blade test/blade/std_host_$1.blade"
+              kind))
+          (call compile s totals cmd files)
+          (if (== i 0)
+            (body
+              (let command "@/app test/blade/std_host.blade ")
+              (call execute s command 0)
+              (call require s (same s.errors (fetch s "@/log")) "host log")
+              (call closed-stderr s command))
+            (body
+              (call execute s "@/app" 0)))))
+
+      (set! totals.controls (+ totals.controls 4))
+      (call compile s totals cmd
+        "--std test/blade/std_host_stream.blade test/integration/cli/hexdump.blade")
+      (call execute s "@/app" 0)
+      (set! totals.replays (+ totals.replays 136))
+      (return unit)))
+
+  (fn check-peak
+    (params
+      (s (ref Launch))
+      (file (slice u8))
+      (fn-name (slice u8))
+      (files (slice u8))
+      (cost (slice u8))
+      (checked bool)) unit
+    (uses linux (write s) (read file fn-name files cost))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let src (source file))
+      (return
+        (price s src
+          (function-id src fn-name)
+          (changed files file "@/short.blade") cost checked))))
+
+  (fn limits
+    (params
+      (s (ref Launch))
+      (name (slice u8))
+      (app (slice u8))
+      (files (slice u8))
+      (checked bool)) u64
+    (uses linux (write s) (read name app files))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var count u64 0)
+      (let dump (same name "hexdump"))
+      (when (or dump (same name "adler32"))
+        (body
+          (let cost (select dump "steps" "stack"))
+          (call check-peak s linux-entry "main"
+            (args app (args host linux-entry)) cost checked)
+          (call check-peak s mem-entry "replay" files cost checked)
+          (when (not dump) (body (return 2)))
+          (call check-peak s stream "print-count" files "steps" checked)
+          (call check-peak s stream "print-count" files "stack" checked)
+          (set! count 4)))
+      (var parts Cursor (Cursor app))
+      (let file (select (same name "utf8") portable (next-item (ref parts))))
+      (let src (source file))
+      (let short (changed files file "@/short.blade"))
+      (for i 0 (len src.nodes)
+        (body
+          (when (== (field (at src.nodes i) kind) Tok.Fn)
+            (body
+              (call price s src i short "steps" checked)
+              (call price s src i short "stack" checked)
+              (set! count (+ count 2))))))
+
+      (call need (> count 0) file)
+      (return count)))
+
+  (fn exercise
+    (params
+      (s (ref Launch))
+      (totals (ref Counts))
+      (command (slice u8))
+      (checked bool)
+      (apps (slice u8))) unit
+    (uses linux (write s totals) (read command apps))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let template (load "test/runner/host_replay.fixture"))
+      (var rows Cursor (Cursor apps))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref rows))))
+          (let name (next-item (ref row)))
+          (let file
+            (select
+              (same name "fizzbuzz") "test/runner/host_fizzbuzz.fixture"
+              (join "@/" name)))
+          (let calls (fetch s file))
+          (call store s "@/trial" (join template calls))
+          (let files (args row.data replay))
+          (call execute s
+            (args (select checked "build/blade_rel audit" "build/blade1 audit") files)
+            0)
+          (var audit Cursor (Cursor s.output))
+          (var found bool false)
+          (while (> (len audit.data) 0)
+            (decreases (len audit.data))
+            (body
+              (let line (split (ref audit) 10))
+              (when (== (find line "pure Replay ") 0)
+                (body
+                  (let list (join line " "))
+                  (call require s (has list " App.app ") line)
+                  (when (has row.data portable)
+                    (body
+                      (call require s (has list " Filter.run ") line)))
+                  (set! found true)))))
+
+          (call require s found files)
+          (set! totals.checks (+ totals.checks 1))
+          (call compile s totals command files)
+          (call execute s "@/app" 0)
+          (set! totals.replays (+ totals.replays (lines calls "(call trial ")))
+          (set! totals.controls
+            (+ totals.controls (limits s name row.data files checked)))))
+
+      (return unit)))
+
+  (fn run-host (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var totals Counts)
+      (call prepare s (ref totals))
+      (let portable-apps
+        "adler32 test/integration/portable/adler32.blade $1\nutf8 test/integration/portable/utf8.blade $1\n")
+      (let apps
+        (join (load "test/runner/examples.cases") (formatted portable-apps portable)))
+      (for i 0 2
+        (body
+          (let checked (== i 1))
+          (let command (args (compile-mode (select checked "build" "dev")) "--nonfunc"))
+          (call providers s (ref totals) command)
+          (call exercise s (ref totals) command checked apps)))
+
+      (call need
+        (and (>= totals.checks 73) (>= totals.replays 344) (>= totals.controls 84))
+        "host coverage")
+      (call report-counts "host_checks" totals.checks false)
+      (call report-counts "host_replays" totals.replays false)
+      (return (report-counts "host_controls" totals.controls true)))))

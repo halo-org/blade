@@ -23,7 +23,7 @@ The output `1 2 10` means one newline, two words and ten bytes.
 Each file defines one module. [wc.blade](examples/wc.blade) exports `app`
 and imports `Host`. The declaration `(uses Console)` requests console access.
 `--std=LinuxHost` supplies `main` and connects the console to Linux. The
-[host tests](test/blade/check_host.sh) connect it to memory buffers instead
+[host tests](test/runner/host.blade) connect it to memory buffers instead
 to simulate short reads and failed writes.
 
 Here is how `count` detects the start of a word:

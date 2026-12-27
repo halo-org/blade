@@ -1,8 +1,8 @@
 (module Process
   (export decimal exact-line args Launch dev release start execute invoke executable
-    feed closed-stream pipeline full-output require append join path save remove
-    no-output fresh artifact need load find has lines rest split Cursor next-item lookup
-    prefix-lines exact-count)
+    feed closed-stream closed-stderr pipeline full-output require append join path save
+    remove no-output fresh artifact need load find has lines rest split Cursor next-item
+    lookup prefix-lines exact-count)
   (import NativeTest FdIo)
 
   (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
@@ -53,7 +53,7 @@
 
   (const signal-child u64 17)
 
-  (const closed-input u64 0xffffffffffffffff)
+  (const keep-streams u64 3)
 
   (const exec-failed u64 127)
 
@@ -428,7 +428,7 @@
       (call need (and (>= fd 3) (< fd 0x80000000)) "memfd")
       (return fd)))
 
-  (fn spawn (params (command (slice u8)) (input u64) (out u64) (err u64) (closed bool))
+  (fn spawn (params (command (slice u8)) (input u64) (out u64) (err u64) (closed u64))
     i64
     (uses linux
       (syscall clone-child)
@@ -462,16 +462,13 @@
         (body
           (when
             (and
-              (or (== input 0) (== input closed-input) (== (syscall2 33 input 0) 0))
+              (or (== input 0) (== (syscall2 33 input 0) 0))
               (== (syscall2 33 out 1) 1)
               (or (== err 2) (== (syscall2 33 err 2) 2)))
             (body
-              (when (== input closed-input)
+              (when (< closed keep-streams)
                 (body
-                  (when (!= (close 0) 0) (body (call exit-group exec-failed)))))
-              (when closed
-                (body
-                  (when (!= (close 1) 0) (body (call exit-group exec-failed)))))
+                  (when (!= (close closed) 0) (body (call exit-group exec-failed)))))
               (call syscall3 59 (ptr bytes) (ptr (view-as u8 pointers)) 0)))
           (call exit-group exec-failed)))
       (call need (> pid 0) "clone")
@@ -498,7 +495,7 @@
       (return unit)))
 
   (fn run-file
-    (params (session (ref Launch)) (command (slice u8)) (input u64) (closed bool)) u64
+    (params (session (ref Launch)) (command (slice u8)) (input u64) (closed u64)) u64
     (uses linux (write session) (read command))
     (bounds (stack 24576) (heap 8192) (steps 18014398509481984))
 
@@ -518,7 +515,7 @@
     (bounds (stack 32768) (heap 8192) (steps 36028797018963968))
 
     (body
-      (return (run-file session command 0 closed))))
+      (return (run-file session command 0 (select closed (u64 1) keep-streams)))))
 
   (fn expect-status (params (session (ref Launch)) (expected u64) (result u64)) unit
     (uses linux (read session))
@@ -561,7 +558,7 @@
       (let fd (temporary))
       (call need (write-str fd input) "write child input")
       (call need (== (syscall3 8 fd 0 0) 0) "rewind child input")
-      (let result (run-file session command fd closed))
+      (let result (run-file session command fd (select closed (u64 1) keep-streams)))
       (call expect-status session expected result)
       (call need (== (close fd) 0) "close child input")
       (return unit)))
@@ -577,7 +574,7 @@
       (call need (>= fd 3) "/dev/full")
       (let err (temporary))
       (set! s.command (path s command))
-      (let code (wait-status (spawn s.command 0 (u64 fd) err false)))
+      (let code (wait-status (spawn s.command 0 (u64 fd) err keep-streams)))
       (call need (== (close fd) 0) "close /dev/full")
       (set! s.output "")
       (set! s.errors (capture err s.memory))
@@ -604,11 +601,19 @@
     (bounds (stack 49152) (heap 8192) (steps 144115188075855872))
 
     (body
-      (let status (run-file session command closed-input false))
+      (let status (run-file session command 0 0))
       (call expect-status session 1 status)
       (call require session
         (== (len session.output) 0) "unexpected output with closed stdin")
       (return (feed-output session command input 1 true))))
+
+  (fn closed-stderr (params (session (ref Launch)) (command (slice u8))) unit
+    (uses linux (write session) (read command))
+    (bounds (stack 49152) (heap 8192) (steps 72057594037927936))
+
+    (body
+      (let status (run-file session command 0 2))
+      (return (expect-status session 1 status))))
 
   (fn connect (params (ends (mut-slice u32))) unit
     (uses linux (syscall pipe-pair) (write ends))
@@ -637,9 +642,9 @@
       (let out (temporary))
       (let err (temporary))
       (set! session.command (path session guest))
-      (let writer (spawn (path session source) 0 (at input 1) 2 false))
-      (let process (spawn session.command (at input 0) (at output 1) err false))
-      (let reader (spawn (path session checker) (at output 0) out 2 false))
+      (let writer (spawn (path session source) 0 (at input 1) 2 keep-streams))
+      (let process (spawn session.command (at input 0) (at output 1) err keep-streams))
+      (let reader (spawn (path session checker) (at output 0) out 2 keep-streams))
       (for i 0 2
         (body
           (call need (== (close (at input i)) 0) "close input pipe")

@@ -90,7 +90,7 @@ run_case examples/meter/meter.blade examples/meter/main.blade
 grep -q '^test_killed .*:boolean false -> true$' "$d/verdicts"
 grep -q '^proof_killed .*:boundary (>= meter.ticks 100) -> (> meter.ticks 100)$' "$d/verdicts"
 
-./test/blade/check_host.sh --fixture fizzbuzz >"$d/fizz.blade"
+cat test/runner/host_replay.fixture test/runner/host_fizzbuzz.fixture >"$d/fizz.blade"
 run_case examples/fizzbuzz.blade src/std/system/host.blade src/std/encoding/io.blade src/std/entry/stream.blade \
     src/std/system/host_data.blade src/std/system/host_mem.blade src/std/entry/host_mem.blade "$d/fizz.blade"
 # All four output failure exits (number, newline, Fizz, Buzz) return 1.
