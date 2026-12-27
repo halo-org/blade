@@ -1,0 +1,645 @@
+(module WireProperty
+  (export main)
+  (import Dns Http1 H2Frame WebSocket Resp Uri Csv Compress Generators PropertyCli Io)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (fn match-bytes (params (expected (slice u8)) (actual (slice u8))) Comparison
+    (uses (read expected actual))
+
+    (body
+      (let n (len expected))
+      (when (!= n (len actual)) (body (return (Comparison n (len actual)))))
+      (assert (<= n 160))
+      (for i 0 n
+        (body
+          (when (!= (at expected i) (at actual i))
+            (body
+              (return (Comparison (at expected i) (at actual i)))))))
+
+      (Comparison n n)))
+
+  (fn mark (params (out (mut-slice u8))) unit
+    (uses (write out))
+
+    (body
+      (let n (len out))
+      (assert (<= n 160))
+      (for i 0 n
+        (body
+          (set! (at out i) 165)))
+
+      unit))
+
+  (fn guards (params (out (slice u8)) (written u64)) Comparison
+    (uses (read out))
+
+    (body
+      (let n (len out))
+      (assert (<= n 160))
+      (for i 0 n
+        (body
+          (when (and (or (== i 0) (> i written)) (!= (at out i) 165))
+            (body
+              (return (Comparison 165 (at out i)))))))
+
+      (Comparison 0 0)))
+
+  (fn address-record (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut octets) (type (array u8 4)))
+      (for i 0 4
+        (body
+          (set! (at octets i) (at data (% i (len data))))))
+
+      (let (mut name) (type DnsName))
+      (set! name.size 3)
+      (set! (at name.labels 0) 1)
+      (set! (at name.labels 1) (+ 97 (& (at data 0) 15)))
+      (let (mut record) (type DnsRecord))
+      (set! record.owner name)
+      (set! record.ttl (+ 0x01000000 (* 256 (u64 (at octets 1))) (at octets 3)))
+      (set! record.class 1)
+      (set! record.kind 1)
+      (set! record.data octets)
+      (let (mut bytes) (type (array u8 19)))
+      (mark bytes)
+      (let short (dns-write-record (window bytes 1 16) (ref record)))
+      (when (!= short 0) (body (return (Comparison 0 short))))
+      (let untouched (guards bytes 0))
+      (when (!= untouched.expected untouched.actual) (body (return untouched)))
+      (let wire (window bytes 1 17))
+      (let size (dns-write-record wire (ref record)))
+      (when (!= size 17) (body (return (Comparison 17 size))))
+      (let (mut parsed) (type DnsRecord))
+      (for cut 0 17
+        (body
+          (let partial (dns-read-record (window wire 0 cut) 0 (ref parsed)))
+          (when (!= partial 0) (body (return (Comparison 0 partial))))))
+
+      (let full (dns-read-record wire 0 (ref parsed)))
+      (when (!= full size) (body (return (Comparison size full))))
+      (when (!= parsed.ttl record.ttl)
+        (body
+          (return (Comparison record.ttl parsed.ttl))))
+      (let payload (match-bytes octets parsed.data))
+      (when (!= payload.expected payload.actual) (body (return payload)))
+      (set! (at wire 12) 3)
+      (let malformed (dns-read-record wire 0 (ref parsed)))
+      (when (!= malformed 0) (body (return (Comparison 0 malformed))))
+      (guards bytes 17)))
+
+  (fn chunks (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut bytes) (type (array u8 96)))
+      (mark bytes)
+      (let size (http-request (window bytes 1 94) "POST" "/p" "h" data true))
+      (let n (len data))
+      (when (or (< size (+ n 10)) (> size 82)) (body (return (Comparison 82 size))))
+      (let untouched (guards bytes size))
+      (when (!= untouched.expected untouched.actual) (body (return untouched)))
+      (let wire (window bytes 1 94))
+      (let chunk (u64 (+ n 5)))
+      (assert (<= chunk 12))
+      (let end (+ size chunk))
+      (for i 0 5
+        (body
+          (set! (at wire (+ (- end 5) i)) (at wire (+ (- size 5) i)))))
+
+      (for i 0 chunk
+        (body
+          (set! (at wire (+ (- size 5) i)) (at wire (+ (- size (+ 5 chunk)) i)))))
+
+      (let (mut reader) (type HttpReader (http-init)))
+      (let (mut position) (type u64 0))
+      (let (mut body-bytes) (type u64 0))
+      (let (mut frames) (type u64 0))
+      (for step 0 96
+        (body
+          (let width (+ 1 (& (at data (% step n)) 7)))
+          (let stop (+ position width))
+          (let limit (select (< stop end) stop end))
+          (let event
+            (http-read
+              (mut-ref reader)
+              (window wire position (- limit position)) false))
+          (when (== event.kind HttpKind.Data)
+            (body
+              (let count (u64 event.consumed))
+              (assert (<= count 8))
+              (for i 0 count
+                (body
+                  (let want (at data (% (+ body-bytes i) n)))
+                  (let got (at wire (+ position i)))
+                  (when (!= want got) (body (return (Comparison want got))))))
+
+              (set! body-bytes (+ body-bytes count))))
+          (when (== event.kind HttpKind.Frame) (body (set! frames (+ frames 1))))
+          (set! position (+ position event.consumed))
+          (when (== event.kind HttpKind.Done)
+            (body
+              (when (!= position end)
+                (body
+                  (return (Comparison (u64 HttpKind.Done) (u64 HttpKind.More)))))
+              (when (!= frames 5) (body (return (Comparison 5 frames))))
+              (let info (http-meta (ref reader)))
+              (when (!= info.size (* n 2))
+                (body
+                  (return (Comparison (* n 2) info.size))))
+              (when (not (http-next (mut-ref reader))) (body (return (Comparison 1 0))))
+              (let cut (http-read (mut-ref reader) (window wire 0 8) true))
+              (when (!= cut.kind HttpKind.Bad)
+                (body
+                  (return (Comparison (u64 HttpKind.Bad) (u64 cut.kind)))))
+              (return (Comparison (* n 2) body-bytes))))
+          (when (or (== event.kind HttpKind.Bad) (== event.consumed 0))
+            (body
+              (return (Comparison (u64 HttpKind.Done) (u64 event.kind)))))))
+
+      (Comparison (u64 HttpKind.Done) (u64 HttpKind.More))))
+
+  (fn header-block (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut writer) (type H2State))
+      (let (mut reader) (type H2State))
+      (h2-init (ref writer) false)
+      (h2-init (ref reader) false)
+      (let (mut wire) (type (array u8 16)))
+      (let (mut bytes) (type (array u8 9)))
+      (let settings (h2-write (ref writer) wire 4 0 0 "" 0 0))
+      (when (!= settings 9) (body (return (Comparison 9 settings))))
+      (let used (h2-read (ref reader) (window wire 0 9) bytes))
+      (when (!= used 9) (body (return (Comparison 9 used))))
+      (let stream (+ 1 (* 2 (u64 (at data 0)))))
+      (let n (len data))
+      (for i 0 2
+        (body
+          (mark bytes)
+          (let kind (select (== i 0) (u8 1) (u8 9)))
+          (let sent (h2-write (ref writer) wire kind (u8 (* 4 i)) stream data 0 0))
+          (when (!= sent (+ n 9)) (body (return (Comparison (+ n 9) sent))))
+          (let head
+            (h2-read (ref reader) (window wire 0 sent) (window bytes 1 (- n 1))))
+          (when (!= head 9) (body (return (Comparison 9 head))))
+          (when (!= reader.status H2Status.Space)
+            (body
+              (return (Comparison (u64 H2Status.Space) (u64 reader.status)))))
+          (let untouched (guards bytes 0))
+          (when (!= untouched.expected untouched.actual) (body (return untouched)))
+          (let (mut eaten) (type u64 0))
+          (assert (<= n 7))
+          (for j 0 n
+            (body
+              (let count
+                (h2-read (ref reader) (window wire (+ 9 j) 1) (window bytes 1 n)))
+              (set! eaten (+ eaten count))))
+
+          (when (!= eaten n) (body (return (Comparison n eaten))))
+          (when (!= reader.stream stream)
+            (body
+              (return (Comparison stream reader.stream))))
+          (let end (h2-end (ref reader)))
+          (let want (select (== i 0) H2Status.Protocol H2Status.Ok))
+          (when (!= end want) (body (return (Comparison (u64 want) (u64 end)))))
+          (let payload (match-bytes data (window bytes 1 n)))
+          (when (!= payload.expected payload.actual) (body (return payload)))
+          (let guard (guards bytes n))
+          (when (!= guard.expected guard.actual) (body (return guard)))))
+
+      (let duplicate (h2-read (ref reader) (window wire 0 9) bytes))
+      (when (!= duplicate 9) (body (return (Comparison 9 duplicate))))
+      (Comparison (u64 H2Status.Protocol) (u64 reader.status))))
+
+  (fn check-ping (params (reader (ref Ws)) (expected (slice u8))) Comparison
+    (uses (read reader expected))
+
+    (body
+      (match-bytes expected (ws-control reader))))
+
+  (fn text-frames (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut packet) (type (array u8 10)))
+      (let (mut bytes) (type (array u8 5)))
+      (for variant 0 2
+        (body
+          (mark bytes)
+          (let out (window bytes 1 3))
+          (let (mut reader) (type Ws (ws-open false)))
+          (set! (at packet 0) 1)
+          (set! (at packet 1) 1)
+          (set! (at packet 2) 0xe2)
+          (set! (at packet 3) 0x89)
+          (set! (at packet 4) 1)
+          (set! (at packet 5) (at data 0))
+          (set! (at packet 6) 0x80)
+          (set! (at packet 7) 2)
+          (set! (at packet 8) (| 128 (& (at data 0) 63)))
+          (set! (at packet 9) (| 128 (& (at data (- (len data) 1)) 63)))
+          (when (== variant 1) (body (set! (at packet 9) (& (at packet 9) 63))))
+          (for i 0 10
+            (body
+              (let event (ws-read (mut-ref reader) (window packet i 1) out))
+              (let expected
+                (cond
+                  (on (== i 2) WsKind.Fragment)
+                  (on (== i 5) WsKind.Ping)
+                  (on (== i 9) (select (== variant 0) WsKind.Text WsKind.Error))
+                  WsKind.More))
+              (when (!= event.kind expected)
+                (body
+                  (return (Comparison (u64 expected) (u64 event.kind)))))
+              (when (!= event.consumed 1) (body (return (Comparison 1 event.consumed))))
+              (when (== i 5)
+                (body
+                  (let ping (check-ping (ref reader) (window data 0 1)))
+                  (when (!= ping.expected ping.actual) (body (return ping)))))
+              (when (== i 9)
+                (body
+                  (let want (select (== variant 0) 0 1007))
+                  (when (!= event.code want)
+                    (body
+                      (return (Comparison want event.code))))
+                  (when (and (== variant 0) (!= event.size 3))
+                    (body
+                      (return (Comparison 3 event.size))))))))
+
+          (when (!= (at out 0) 0xe2) (body (return (Comparison 0xe2 (at out 0)))))
+          (let tail (match-bytes (window packet 8 2) (window out 1 2)))
+          (when (!= tail.expected tail.actual) (body (return tail)))
+          (let guard (guards bytes 3))
+          (when (!= guard.expected guard.actual) (body (return guard)))))
+
+      (Comparison 0 0)))
+
+  (fn nested-reply (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut values) (type (array RespValue 4)))
+      (set! (at values 0) (RespValue RespKind.Map 1 ""))
+      (set! (at values 1) (RespValue RespKind.Simple 0 "k"))
+      (set! (at values 2) (RespValue RespKind.Array 1 ""))
+      (set! (at values 3) (RespValue RespKind.Bulk 0 data))
+      (let (mut bytes) (type (array u8 27)))
+      (mark bytes)
+      (let n (u64 (+ 18 (len data))))
+      (assert (<= n 25))
+      (let wire (window bytes 1 n))
+      (let size (resp-write wire values))
+      (when (!= size n) (body (return (Comparison n size))))
+      (let (mut reader) (type RespReader (resp-init)))
+      (for i 0 n
+        (body
+          (when (== (+ i 1) n)
+            (body
+              (let (mut partial) (type RespReader reader))
+              (let empty (resp-read (ref partial) "" true))
+              (when (!= empty 0) (body (return (Comparison 0 empty))))
+              (let bad (resp-event (ref partial)))
+              (when (!= bad.kind RespKind.Bad)
+                (body
+                  (return (Comparison (u64 RespKind.Bad) (u64 bad.kind)))))))
+          (let raw (window wire i 1))
+          (let consumed (resp-read (ref reader) raw false))
+          (when (!= consumed 1) (body (return (Comparison 1 consumed))))
+          (let event (resp-event (ref reader)))
+          (let kind
+            (cond
+              (on (== i 3) RespKind.Map)
+              (on (== i 7) RespKind.Simple)
+              (on (== i 11) RespKind.Array)
+              (on (== (+ i 1) n) RespKind.Bulk)
+              RespKind.More))
+          (when (!= event.kind kind)
+            (body
+              (return (Comparison (u64 kind) (u64 event.kind)))))
+          (let depth (select (or (< i 3) (== (+ i 1) n)) 0 (select (< i 11) 1 2)))
+          (when (!= event.depth depth) (body (return (Comparison depth event.depth))))
+          (when (and (>= i 16) (< (+ i 2) n))
+            (body
+              (when (!= event.size 1) (body (return (Comparison 1 event.size))))
+              (let expected (at data (- i 16)))
+              (when (!= expected (at raw 0))
+                (body
+                  (return (Comparison expected (at raw 0)))))))))
+
+      (guards bytes n)))
+
+  (fn normalized (params (segments (slice u8))) Comparison
+    (uses (read segments))
+
+    (body
+      (let (mut wire) (type (array u8 40)))
+      (let (mut expected) (type (array u8 16)))
+      (let (mut bytes) (type (array u8 18)))
+      (mark bytes)
+      (let (mut used) (type u64 0))
+      (let (mut count) (type u64 0))
+      (let (mut valid) (type bool true))
+      (let n (len segments))
+      (assert (<= n 7))
+      (for i 0 n
+        (body
+          (let code (& (at segments i) 3))
+          (let part
+            (cond
+              (on (== code 0) "/a")
+              (on (== code 1) "/%7E")
+              (on (== code 2) "/%2e")
+              "/.%2E"))
+          (let width (len part))
+          (assert (<= width 5))
+          (for j 0 width
+            (body
+              (set! (at wire (+ used j)) (at part j))))
+
+          (set! used (+ used width))
+          (when (< code 2)
+            (body
+              (set! (at expected count) 47)
+              (set! (at expected (+ count 1)) (select (== code 0) 97 126))
+              (set! count (+ count 2))))
+          (when (== code 3)
+            (body
+              (if (== count 0)
+                (body
+                  (set! valid false))
+                (body
+                  (set! count (- count 2))))))))
+
+      (set! (at wire used) 47)
+      (set! (at wire (+ used 1)) 120)
+      (set! (at wire (+ used 2)) 37)
+      (set! (at wire (+ used 3)) 50)
+      (set! (at wire (+ used 4)) 101)
+      (set! (at expected count) 47)
+      (set! (at expected (+ count 1)) 120)
+      (let size (+ count 2))
+      (let bad (normalize-path (window wire 0 (+ used 4)) (window bytes 1 size)))
+      (when (!= bad UriError) (body (return (Comparison UriError bad))))
+      (let pristine (guards bytes 0))
+      (when (!= pristine.expected pristine.actual) (body (return pristine)))
+      (let result-size
+        (normalize-path (window wire 0 (+ used 2)) (window bytes 1 size)))
+      (let want (select valid size UriError))
+      (when (!= result-size want) (body (return (Comparison want result-size))))
+      (when (not valid) (body (return (guards bytes 0))))
+      (let guarded (guards bytes size))
+      (when (!= guarded.expected guarded.actual) (body (return guarded)))
+      (match-bytes (window expected 0 size) (window bytes 1 size))))
+
+  (fn paused-field (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut text) (type (array u8 7)))
+      (let (mut wire) (type (array u8 18)))
+      (let (mut bytes) (type (array u8 9)))
+      (let (mut quotes) (type u64 0))
+      (let n (len data))
+      (assert (<= n 7))
+      (for i 0 n
+        (body
+          (let code (& (at data i) 3))
+          (when (== code 0) (body (set! quotes (+ quotes 1))))
+          (set!
+            (at text i)
+            (cond
+              (on (== code 0) 34)
+              (on (== code 1) 44)
+              (on (== code 2) 10)
+              13))))
+
+      (let expected (window text 0 n))
+      (let size (csv-write wire expected true))
+      (let want (+ n 4 quotes))
+      (when (!= size want) (body (return (Comparison want size))))
+      (mark bytes)
+      (let (mut reader) (type CsvReader (csv-init)))
+      (let first
+        (csv-read (mut-ref reader) (window wire 0 size) (window bytes 1 (- n 1)) true))
+      (when (!= first.kind CsvKind.Space)
+        (body
+          (return (Comparison (u64 CsvKind.Space) (u64 first.kind)))))
+      (when (!= first.written (- n 1))
+        (body
+          (return (Comparison (- n 1) first.written))))
+      (let guard (guards bytes first.written))
+      (when (!= guard.expected guard.actual) (body (return guard)))
+      (let (mut partial) (type CsvReader reader))
+      (let left (- size first.consumed))
+      (let cut
+        (csv-read
+          (mut-ref partial)
+          (window wire first.consumed (- left 1))
+          (window bytes n 1) true))
+      (when (!= cut.kind CsvKind.Malformed)
+        (body
+          (return (Comparison (u64 CsvKind.Malformed) (u64 cut.kind)))))
+      (set! (at bytes n) 165)
+      (let last
+        (csv-read
+          (mut-ref reader)
+          (window wire first.consumed left)
+          (window bytes n 1) true))
+      (when (!= last.kind CsvKind.Row)
+        (body
+          (return (Comparison (u64 CsvKind.Row) (u64 last.kind)))))
+      (when (!= last.consumed left) (body (return (Comparison left last.consumed))))
+      (let payload (match-bytes expected (window bytes 1 n)))
+      (when (!= payload.expected payload.actual) (body (return payload)))
+      (guards bytes n)))
+
+  (fn back-references (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut raw) (type (array u8 143)))
+      (let (mut encoded) (type (array u8 152)))
+      (let (mut bytes) (type (array u8 145)))
+      (let n (u64 (+ 128 (& (at data 0) 15))))
+      (assert (<= n 143))
+      (for i 0 n
+        (body
+          (let byte (at data (% i (len data))))
+          (set! (at raw i) (select (== (& (at data 0) 16) 0) byte (u8 i)))))
+
+      (let source (window raw 0 n))
+      (mark encoded)
+      (let packed (compress-block source (window encoded 1 150)))
+      (when (!= packed.status BlockStatus.Ok)
+        (body
+          (return (Comparison 0 (u64 packed.status)))))
+      (let size packed.size)
+      (when (or (< size 3) (>= size 150)) (body (return (Comparison 3 size))))
+      (let untouched (guards encoded size))
+      (when (!= untouched.expected untouched.actual) (body (return untouched)))
+      (mark bytes)
+      (let wire (window encoded 1 150))
+      (for i 0 2
+        (body
+          (let cut (select (== i 0) (- size 1) (+ size 1)))
+          (let bad (decompress-block (window wire 0 cut) (window bytes 1 n)))
+          (when (!= bad.status BlockStatus.Malformed)
+            (body
+              (return (Comparison (u64 BlockStatus.Malformed) (u64 bad.status)))))
+          (when (!= bad.size 0) (body (return (Comparison 0 bad.size))))))
+
+      (let tail (guards bytes n))
+      (when (!= tail.expected tail.actual) (body (return tail)))
+      (mark bytes)
+      (let block (window wire 0 size))
+      (let short (decompress-block block (window bytes 1 (- n 1))))
+      (when (!= short.status BlockStatus.NoSpace)
+        (body
+          (return (Comparison (u64 BlockStatus.NoSpace) (u64 short.status)))))
+      (let guard (guards bytes 0))
+      (when (!= guard.expected guard.actual) (body (return guard)))
+      (let out (window bytes 1 n))
+      (let full (decompress-block block out))
+      (when (!= full.status BlockStatus.Ok)
+        (body
+          (return (Comparison 0 (u64 full.status)))))
+      (when (!= full.size n) (body (return (Comparison n full.size))))
+      (let payload (match-bytes source out))
+      (when (!= payload.expected payload.actual) (body (return payload)))
+      (guards bytes n)))
+
+  (fn compare (params (trace (slice u8))) Comparison
+    (uses (read trace))
+
+    (body
+      (when (< (len trace) 2) (body (return (Comparison 0 0))))
+      (let scenario (& (at trace 0) 7))
+      (let data (window trace 1 (- (len trace) 1)))
+      (cond
+        (on (== scenario 0) (address-record data))
+        (on (== scenario 1) (chunks data))
+        (on (== scenario 2) (header-block data))
+        (on (== scenario 3) (text-frames data))
+        (on (== scenario 4) (nested-reply data))
+        (on (== scenario 5) (normalized data))
+        (on (== scenario 6) (paused-field data))
+        (back-references data))))
+
+  (fn report (params (trace (slice u8)) (failure Comparison)) u64
+    (uses linux (read trace failure))
+
+    (body
+      (let hex "0123456789abcdef")
+      (let (mut text) (type (array u8 16)))
+      (let n (len trace))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (let b (at trace i))
+          (set! (at text (* i 2)) (at hex (>> b 4)))
+          (set! (at text (+ (* i 2) 1)) (at hex (& b 15)))))
+
+      (report-text "error[E-PROPERTY]: wire --hex ")
+      (report-text (window text 0 (* n 2)))
+      (report-number " expected=" failure.expected)
+      (report-number " actual=" failure.actual)
+      (report-text "\n")
+      1))
+
+  (fn shrink (params (trace (mut-slice u8))) u64
+    (uses (write trace))
+
+    (body
+      (let (mut candidate) (type (array u8 8)))
+      (let (mut n) (type u64 (len trace)))
+      (assert (<= n 8))
+      (let (mut skip) (type u64 0))
+      (for attempt 0 36
+        (body
+          (when (== skip n) (body (return n)))
+          (let size (u64 (- n 1)))
+          (assert (<= size 7))
+          (for j 0 size
+            (body
+              (set! (at candidate j) (at trace (select (< j skip) j (+ j 1))))))
+
+          (let check (compare (window candidate 0 size)))
+          (if (== check.expected check.actual)
+            (body
+              (set! skip (+ skip 1)))
+            (body
+              (for j 0 size
+                (body
+                  (set! (at trace j) (at candidate j))))
+
+              (set! n size)
+              (set! skip 0)))))
+
+      (assert (== skip n))
+      n))
+
+  (fn replay (params (text (slice u8))) u64
+    (uses linux (read text))
+
+    (body
+      (let empty (and (== (len text) 1) (== (at text 0) 45)))
+      (let n (u64 (>> (len text) 1)))
+      (when (and (not empty) (or (== n 0) (!= (* n 2) (len text)))) (body (return 2)))
+      (when (> n 8) (body (return 2)))
+      (assert (<= n 8))
+      (let (mut raw) (type (array u8 8)))
+      (for i 0 n
+        (body
+          (let byte (parse-u64-hex (window text (* i 2) 2)))
+          (when (not byte.ok) (body (return 2)))
+          (set! (at raw i) (u8 byte.value))))
+
+      (let input (window raw 0 n))
+      (let check (compare input))
+      (when (== check.expected check.actual) (body (return 0)))
+      (report input check)))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (when (== (argc) 3)
+        (body
+          (let flag (argv 1))
+          (when (!= (len flag) 5) (body (return 2)))
+          (for i 0 5
+            (body
+              (when (!= (at flag i) (at "--hex" i)) (body (return 2)))))
+
+          (return (replay (argv 2)))))
+      (when (!= (argc) 1) (body (return 2)))
+      (let (mut g) (type Generator (Generator 123)))
+      (let (mut trace) (type (array u8 8)))
+      (for i 0 2048
+        (body
+          (gen-bytes (ref g) trace)
+          (when (>= i 2032)
+            (body
+              (for j 1 8
+                (body
+                  (set! (at trace j) (select (< i 2040) (u8 0) (u8 255)))))))
+          (set! (at trace 0) (u8 i))
+          (let width (- 8 (% (/ i 8) 7)))
+          (let input (window trace 0 width))
+          (let check (compare input))
+          (when (!= check.expected check.actual)
+            (body
+              (let n (shrink input))
+              (let witness (window trace 0 n))
+              (return (report witness (compare witness)))))))
+
+      0)))
