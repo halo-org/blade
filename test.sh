@@ -75,7 +75,7 @@ check() {
 # Native tables share a verified runner, not a workspace or output image.
 native() {
     case $1 in
-        multimodule|conditional) runner=$tmp/matrix ;;
+        multimodule|conditional|native_elf) runner=$tmp/matrix ;;
         *) runner=$tmp/runner ;;
     esac
     run "$2" "$3" "$runner" "$1" "$tmp/$1"
@@ -253,7 +253,7 @@ caches() {
 replay() {
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
     run 'ELF profile' 'profile_rows profile_controls' ./test/blade/check_elf_profile.sh
-    run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
+    native native_elf 'native ELF audit' native_audit_checks
     native width_guard 'integer widths' width_checks
     check tval_units 'native audit units' tval_unit_checks
     check verify_sweep 'native audit sweep' 'certified_images gap_cases tampered_images'
@@ -391,7 +391,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in projections multimodule conditional diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
+    for suite in projections multimodule conditional native_elf diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
         std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties bytering scoreboard compiler_units; do

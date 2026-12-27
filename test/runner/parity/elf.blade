@@ -1,0 +1,520 @@
+(module ElfCases
+  (export native-elf)
+  (import Process NativeTest BootFiles RunnerTree Workspace Fixtures SeedNotes)
+
+  (struct Audit
+    (s (ref Launch))
+    (checks u64))
+
+  (const checked (slice u8) "@/good")
+
+  (const raw (slice u8) "@/raw")
+
+  (const lanes-libs
+    (slice u8) "bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade")
+
+  (fn expect-status (params (c (ref Audit)) (cmd (slice u8)) (status u64)) unit
+    (uses linux (write c) (read cmd))
+    (bounds (stack 65536) (heap 16384) (steps 72057594037927936))
+
+    (body
+      (call execute c.s cmd status)
+      (set! c.checks (+ c.checks 1))
+      (return unit)))
+
+  (fn verify (params (c (ref Audit)) (file (slice u8)) (status u64)) unit
+    (uses linux (write c) (read file))
+    (bounds (stack 98304) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (let args-list (args "verify" file))
+      (call expect-status c (args dev args-list) status)
+      (return (expect-status c (args release args-list) status))))
+
+  (fn compile
+    (params (c (ref Audit)) (dest (slice u8)) (mode (slice u8)) (inputs (slice u8)))
+    unit
+    (uses linux (write c) (read dest mode inputs))
+    (bounds (stack 98304) (heap 131072) (steps 144115188075855872))
+
+    (body
+      (let file (path c.s dest))
+      (call remove file)
+      (call expect-status c (args release (args mode (args inputs (args "-o" dest)))) 0)
+      (return (fresh c.s file))))
+
+  (fn failed (params (c (ref Audit)) (opts (slice u8)) (output (slice u8)) (status u64))
+    unit
+    (uses linux (write c) (read opts output))
+    (bounds (stack 98304) (heap 131072) (steps 144115188075855872))
+
+    (body
+      (call expect-status c (args release (args opts (args "-o" output))) status)
+      (return (no-output c.s (path c.s output)))))
+
+  (fn bytes-at (params (s (ref Launch)) (pos u64) (expected (slice u8))) unit
+    (uses linux (read s expected))
+    (bounds (stack 32768) (heap 4194304) (steps 72057594037927936))
+
+    (body
+      (let good (load (path s checked)))
+      (let code (binary expected))
+      (return (require s (same (window good pos (len code)) code) expected))))
+
+  (fn offset (params (pc (slice u8)) (size u64)) u64
+    (uses linux (read pc))
+    (bounds (stack 8192) (steps 36028797018963968))
+
+    (body
+      (when (== (at pc 0) 45) (body (return (- size (decimal (rest pc 1))))))
+      (when (== (find pc "0x") 0) (body (return (hex-value (rest pc 2)))))
+      (return (decimal pc))))
+
+  (fn reject-patch (params (c (ref Audit)) (action (slice u8)) (bad (slice u8))) unit
+    (uses linux (write c) (read action bad))
+    (bounds (stack 131072) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (let s c.s)
+      (call save (path s "@/mutant") bad)
+      (call expect-status c "build/blade_rel verify @/mutant" 8)
+      (when (same action "release") (body (return unit)))
+      (var diagnostic (slice u8) "")
+      (cond
+        (on (same action "peak")
+          (body
+            (set! diagnostic "declared stack bound exceeded")))
+        (on (same action "policy")
+          (body
+            (set! diagnostic "invalid PC range, policy, or cleanup")))
+        (body
+          (call need (same action "reject") action)))
+      (let first (join s.errors ""))
+      (call expect-status c "build/blade1 verify @/mutant" 8)
+      (when (> (len diagnostic) 0)
+        (body
+          (call require s
+            (or (has first diagnostic) (has s.errors diagnostic)) diagnostic)))
+      (return unit)))
+
+  (fn edits (params (c (ref Audit)) (name (slice u8))) unit
+    (uses linux (write c) (read name))
+    (bounds (stack 196608) (heap 134217728) (steps 1152921504606846976))
+
+    (body
+      (let s c.s)
+      (let good (path s checked))
+      (var image (slice u8) (load good))
+      (var input Cursor (Cursor (load (path s (join "@/edits-" name)))))
+      (call need (> (len input.data) 0) name)
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (body
+          (let line (split (ref input) 10))
+          (var row Cursor (Cursor line))
+          (let action (next-item (ref row)))
+          (if (same action "verify")
+            (body
+              (call verify c checked 0))
+            (body
+              (let pc (offset (next-item (ref row)) (len image)))
+              (let bytes (binary (next-item (ref row))))
+              (call need
+                (and
+                  (> (len bytes) 0)
+                  (<= pc (len image))
+                  (<= (len bytes) (- (len image) pc))) line)
+              (if (same action "pin")
+                (body
+                  (call require s (same (window image pc (len bytes)) bytes) line))
+                (body
+                  (let mutant (replace-bytes image pc (len bytes) bytes))
+                  (if (same action "write")
+                    (body
+                      (set! image mutant)
+                      (call save good image))
+                    (body
+                      (call reject-patch c action mutant)))))))))
+
+      (return unit)))
+
+  (fn ceilings (params (c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (let s c.s)
+      (let tuned (load (path s "@/tuned")))
+      (let tight (path s "@/tight"))
+      (let wide (replacement tuned "(stack 96)" "(stack 80)"))
+      (call save tight wide)
+      (call compile c raw "--mode=release" "@/tight")
+      (call verify c raw 8)
+      (call compile c checked "build" "@/tight")
+      (call bytes-at s 197 "c35548")
+      (call verify c checked 0)
+      (call expect-status c checked 37)
+      (call compile c "@/wide" "build --cache" "@/tight")
+      (call same-file s checked "@/wide")
+      (call save tight (replacement tuned "(stack 96)" "(stack 79)"))
+      (call expect-status c "build/blade_rel build --cache @/tight -o @/wide" 8)
+      (call require s
+        (has s.errors "native CFG peak requires 80 bytes") "tight CFG diagnostic")
+      (call same-file s checked "@/wide")
+      (call save tight wide)
+      (call compile c "@/wide" "build --cache" "@/tight @/side")
+      (for i 0 2
+        (body
+          (call compile c checked "build --cache"
+            (select (== i 0) "@/tuned @/side" "@/tight @/side"))
+          (call require s
+            (exact-line s.errors (args "cache hit:" (path s "@/side")))
+            "side module cache hit")
+          (when (== i 1) (body (call same-file s checked "@/wide")))
+          (call verify c checked 0)
+          (call expect-status c checked 37)))
+
+      (call compile c raw "--mode=release" "@/stateless")
+      (call compile c checked "build --nonfunc" "@/stateless")
+      (call same-file s raw checked)
+      (call bytes-at s 166 "57c355")
+      (call verify c checked 0)
+      (return (expect-status c checked 11))))
+
+  (fn tuned (params (c (ref Audit)) (libs (slice u8))) unit
+    (uses linux (write c) (read libs))
+    (bounds (stack 262144) (heap 268435456) (steps 9223372036854775808))
+
+    (body
+      (var names Cursor
+        (Cursor
+          "mini_compile sexpr_parse sha256 sat_tiny btree_ops quicksort byte_scan simd_dot"))
+      (var count u64 0)
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (let name (next-item (ref names)))
+          (let file (join name ".blade"))
+          (let inputs
+            (args
+              (join "bench/blade/" file)
+              (args (join "bench/blade/native/" file) libs)))
+          (call compile c raw "--mode=release" inputs)
+          (call compile c checked "build" inputs)
+          (call same-file c.s raw checked)
+          (call bytes-at c.s 166 "57c355")
+          (call verify c raw 0)
+          (call verify c checked 0)
+          (when (>= count 3) (body (call edits c name)))
+          (set! count (+ count 1))))
+
+      (call need (== count 8) "tuned benchmarks")
+      (return unit)))
+
+  (fn shapes (params (c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (for i 1 7
+        (body
+          (let group (<= i 3))
+          (let name (join (select group "group" "syscall") (number i)))
+          (let libs
+            (select group "bench/blade/lib/load8.blade bench/blade/lib/splat8.blade"
+              ""))
+          (call compile c checked
+            (select group "--mode=release" "build")
+            (args (join "@/" name) libs))
+          (call verify c checked 0)
+          (call edits c name)))
+
+      (call compile c checked "build" "@/be32")
+      (call verify c checked 0)
+      (return (edits c "be32"))))
+
+  (fn guarded (params (c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 131072) (heap 131072) (steps 576460752303423488))
+
+    (body
+      (call expect-status c checked 0)
+      (call expect-status c "@/good short-x" 255)
+      (return (expect-status c "@/good short-y only" 255))))
+
+  (fn wide-profile (params (c (ref Audit)) (input (slice u8))) unit
+    (uses linux (write c) (read input))
+    (bounds (stack 131072) (heap 4194304) (steps 576460752303423488))
+
+    (body
+      (call compile c checked "build" (args input "@/policy"))
+      (call verify c checked 0)
+      (return (expect-status c checked 0))))
+
+  (fn lanes (params (c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (let s c.s)
+      (let loader (load (path s "@/load8")))
+      (var ends Cursor (Cursor "0x08 0x07 08"))
+      (while (> (len ends.data) 0)
+        (decreases (len ends.data))
+        (body
+          (let end (next-item (ref ends)))
+          (call save (path s (join "@/load-" end)) (replacement loader "$end" end))))
+
+      (call expect-status c "build/blade_rel build @/load-08 -o @/invalid" 3)
+      (call require s (has s.errors "leading zeros are not allowed") "08 spelling")
+      (var modes Cursor (Cursor "--mode=dev --mode=release build"))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let mode (next-item (ref modes)))
+          (call compile c checked mode
+            (args "@/lanes bench/blade/lib/load8.blade" lanes-libs))
+          (call compile c "@/hex" mode (args "@/lanes @/load-0x08" lanes-libs))
+          (call same-file s checked "@/hex")
+          (call guarded c)))
+
+      (call verify c checked 0)
+      (call wide-profile c (args "@/lanes bench/blade/lib/load8.blade" lanes-libs))
+      (call edits c "lanes")
+      (var helpers Cursor (Cursor "@/swapped @/shadow @/load-0x07"))
+      (while (> (len helpers.data) 0)
+        (decreases (len helpers.data))
+        (body
+          (let inputs (args "@/lanes" (args (next-item (ref helpers)) lanes-libs)))
+          (call compile c "@/image" "build" inputs)
+          (call expect-status c "@/image" 7)))
+
+      (return unit)))
+
+  (fn tables (params (c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (let s c.s)
+      (let src (load (path s "@/map")))
+      (var limits Cursor (Cursor "256 257 260 261"))
+      (while (> (len limits.data) 0)
+        (decreases (len limits.data))
+        (body
+          (let limit (next-item (ref limits)))
+          (let guarded-case (same limit "261"))
+          (let guard (select guarded-case "(assert (!= v 173))" ""))
+          (var template Cursor (Cursor (replacement src "$guard" guard)))
+          (var text (slice u8) (split (ref template) 37))
+          (while (> (len template.data) 0)
+            (decreases (len template.data))
+            (body
+              (set! text (join text (join limit (split (ref template) 37))))))
+
+          (call save (path s "@/lookup") text)
+          (call compile c checked "build" "@/lookup")
+          (call verify c checked 0)
+          (if guarded-case
+            (body
+              (call expect-status c checked 255))
+            (body
+              (call guarded c)
+              (call wide-profile c "@/lookup")
+              (call bytes-at s 631 "0fb640000fb680")))))
+
+      (call compile c checked "build" "@/alias")
+      (call verify c checked 0)
+      (call expect-status c checked 0)
+      (call compile c checked "build" "@/quit")
+      (call verify c checked 0)
+      (return (edits c "quit"))))
+
+  (fn libraries (params (c (ref Audit)) (libs (slice u8))) unit
+    (uses linux (write c) (read libs))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (for i 0 2
+        (body
+          (let mode (select (== i 0) "--mode=dev" "build"))
+          (call compile c "@/async" mode "--nonfunc test/blade/nonfunc_syscalls.blade")
+          (call verify c "@/async" 0)
+          (call compile c "@/lib" mode
+            "src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade test/blade/std_test.blade")
+          (call verify c "@/lib" 0)
+          (call compile c "@/hmac" mode
+            "--nonfunc src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade test/blade/std_hmac.blade")
+          (call verify c "@/hmac" 0)
+          (call expect-status c "@/hmac" 0)))
+
+      (let inputs (args "bench/blade/native/sha256.blade" libs))
+      (call compile c "@/sha" "build" (args "bench/blade/sha256.blade" inputs))
+      (call verify c "@/sha" 0)
+      (let src (load "bench/blade/sha256.blade"))
+      (var shadows Cursor (Cursor "be32 ror32 not32"))
+      (while (> (len shadows.data) 0)
+        (decreases (len shadows.data))
+        (body
+          (let helper (next-item (ref shadows)))
+          (call save
+            (path c.s "@/shadow.blade")
+            (replacement src "(import)" (join "(import " (join helper ")"))))
+          (call failed c (args "build @/shadow.blade" inputs) "@/rejected" 8)
+          (call require c.s
+            (has (field c.s errors) "constant-time '(meta ct true)' check failed")
+            helper)))
+
+      (return unit)))
+
+  (fn probe
+    (params
+      (s (ref Launch))
+      (attributes (slice u8))
+      (code (slice u8))
+      (limit (slice u8))) unit
+    (uses linux (read s attributes code limit))
+    (bounds (stack 32768) (heap 16777216) (steps 288230376151711744))
+
+    (body
+      (let source (load (path s "@/secret-template")))
+      (let edited
+        (replacement
+          (replacement (replacement source "$1" attributes) "$2" code) "$3" limit))
+      (return (save (path s "@/input") edited))))
+
+  (fn reject-build (params (c (ref Audit)) (mode (slice u8))) unit
+    (uses linux (write c) (read mode))
+    (bounds (stack 131072) (heap 1048576) (steps 576460752303423488))
+
+    (body
+      (call compile c "@/candidate" mode "@/input")
+      (call expect-status c "build/blade_rel verify @/candidate" 8)
+      (return (failed c "build @/input" "@/bad" 8))))
+
+  (fn policy (params (c (ref Audit)) (mode (slice u8))) unit
+    (uses linux (write c) (read mode))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (let s c.s)
+      (call probe s "(meta ct true)" "(return (^ s 7))" "2048")
+      (call compile c checked mode "@/input")
+      (call expect-status c "build/blade_rel verify @/good" 0)
+      (call expect-status c checked 34)
+      (call edits c "secret")
+      (for i 0 2
+        (body
+          (let body-text
+            (select
+              (== i 0) "(when (< s 3) (body (return 2))) (return 1)"
+              "(return (/ 100 s))"))
+          (call probe s "(meta ct false)" body-text "2048")
+          (call compile c checked mode "@/input")
+          (call expect-status c "build/blade_rel verify @/good" 0)
+          (call edits c "ct")
+          (call probe s "(meta ct true)" body-text "2048")
+          (call reject-build c mode)))
+
+      (call compile c checked mode "@/immediates")
+      (call expect-status c "build/blade_rel verify @/good" 0)
+      (call expect-status c checked 42)
+      (call edits c "immediates")
+      (call probe s "" "(return s)" "32")
+      (call reject-build c mode)
+      (call probe s "" "(return (mix s))" "2048")
+      (call reject-build c mode)
+      (call probe s "(meta stack-fuel 2)" "(return (mix s))" "2048")
+      (call compile c "@/image" mode "@/input")
+      (call expect-status c "@/image" 255)
+      (call no-output s (path s "@/bad"))
+      (call compile c checked mode "@/slide")
+      (call verify c checked 0)
+      (call expect-status c checked 42)
+      (call edits c "slide")
+      (for i 0 2
+        (body
+          (call compile c "@/image" mode (select (== i 0) "@/collision" "@/aggregate"))
+          (call expect-status c "build/blade_rel verify @/image" 0)
+          (call expect-status c "@/image" 42)))
+
+      (return unit)))
+
+  (fn targets (params (c (ref Audit))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (let s c.s)
+      (let template (load (path s "@/number")))
+      (var literals Cursor
+        (Cursor
+          "18446744073709551615 0x000fFffFfffFfffFfff 18446744073709551616 18446744073709551620 0x10000000000000000"))
+      (for i 0 5
+        (body
+          (let n (next-item (ref literals)))
+          (call save (path s "@/input") (replacement template "$n" n))
+          (if (< i 2)
+            (body
+              (call compile c "@/image" "build" "@/input")
+              (call expect-status c "@/image" 255))
+            (body
+              (call failed c "build @/input" "@/overflow" 14)))))
+
+      (call compile c "@/arm" "build --target=arm64" "test/arm64/hello.blade")
+      (call compile c "@/wasm" "build --target=wasm32" "test/wasm32_native/fib.blade")
+      (call expect-status c "build/blade_rel verify @/arm" 8)
+      (call expect-status c "build/blade_rel verify @/wasm" 8)
+      (call failed c "build --target=unknown @/input" "@/bad" 1)
+      (call probe s "(meta ct true)" "(return (^ s 7))" "2048")
+      (call compile c "@/traced" "--mode=trace" "@/input")
+      (call expect-status c "@/traced" 34)
+      (call require s (> (len s.errors) 0) "missing trace")
+      (call compile c "@/plain" "build --cache" "@/input")
+      (call expect-status c "build/blade_rel verify @/plain" 0)
+      (call expect-status c "@/plain" 34)
+      (call require s (== (len s.errors) 0) "unexpected trace")
+      (call probe s "(meta ct true)" "(return (/ 100 s))" "2048")
+      (call compile c raw "--mode=release --cache" "@/input")
+      (call expect-status c "build/blade_rel build --cache @/input -o @/plain" 8)
+      (return (expect-status c "@/plain" 34))))
+
+  (fn native-elf (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var audit Audit)
+      (let c (ref audit))
+      (set! c.s s)
+      (call fixtures s "test/runner/parity/elf.sources")
+      (call fixtures s "test/runner/parity/elf.cases")
+      (var images Cursor
+        (Cursor "build/blade1 build/blade2 build/blade_rel build/blade_rel2"))
+      (while (> (len images.data) 0)
+        (decreases (len images.data))
+        (body
+          (call verify c (next-item (ref images)) 0)))
+
+      (call compile c "@/image" "build" (module-files "src"))
+      (call same-file s release "@/image")
+      (call compile c checked "build" "@/probe")
+      (call expect-status c checked 42)
+      (call edits c "probe")
+      (call compile c checked "--mode=release" "@/tuned")
+      (call verify c checked 0)
+      (call expect-status c checked 37)
+      (call edits c "tuned")
+      (call ceilings c)
+      (let libs (module-files "bench/blade/lib"))
+      (call tuned c libs)
+      (call shapes c)
+      (call lanes c)
+      (call tables c)
+      (call libraries c libs)
+      (call policy c "--mode=dev")
+      (call policy c "--mode=release")
+      (call targets c)
+      (call count-field "native_audit_checks=" c.checks)
+      (call need (== c.checks 535) "ELF audit matrix")
+      (return unit))))
