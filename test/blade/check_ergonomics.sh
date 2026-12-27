@@ -161,6 +161,36 @@ for mode in build --mode=dev --mode=release --mode=trace; do
     checks=$((checks + 2))
 done
 
+# The last inferred field offset belongs to the struct and its module.
+cat >"$d/consumer" <<'EOF'
+(module App (export main) (import Records Values)
+  (fn main (params) u64 (bounds (stack 1024) (steps 4096))
+    (body
+      (var x Packet) (var buf (array Packet 2))
+      (set! x.tag 2) (set! x.base 30) (put x.tail 2 7)
+      (put buf 1 x) (let y (at buf 1))
+      (return (+ (u64 y.tag) y.base (at y.tail 2) (u64 Right))))))
+EOF
+header='(module Records (export Packet) (import) (struct Packet'
+for inv in '' '(inv (< self.tag 10))'; do
+    printf '%s\n' "$header $inv (tag u8) (base u64) (tail (array u16 3))))" >"$d/last"
+    printf '%s\n' "$header (layout 24 8) $inv (tag u8 0) (base u64 8) (tail (array u16 3) 16)))" >"$d/layout"
+    for mode in build --mode=dev --mode=release boot; do
+        if [ "$mode" = boot ]; then
+            set -- "$bin/lisp0" boot/boot.lisp
+        else
+            set -- "$blade" "$mode"
+        fi
+        fresh_build "$d/auto" "$@" "$d/last" "$d/values" "$d/consumer"
+        fresh_build "$d/reverse" "$@" "$d/consumer" "$d/values" "$d/last"
+        fresh_build "$d/explicit" "$@" "$d/layout" "$d/values" "$d/consumer"
+        cmp "$d/auto" "$d/explicit"; cmp "$d/auto" "$d/reverse"
+        if [ "$mode" = boot ]; then chmod +x "$d/auto"; fi
+        status 42 "$d/auto"
+        checks=$((checks + 3))
+    done
+done
+
 reject() {
     code=$1 reason=$2; shift 2
     clear_output "$d/rejected"
@@ -171,6 +201,14 @@ reject() {
     }
     controls=$((controls + 1))
 }
+cat >"$d/bad" <<'EOF'
+(module Records (export Packet) (import)
+  (struct Packet (tag u8) (base u64)
+    (tag (array u16 3))))
+EOF
+reject 42 'duplicate field' "$blade" build "$d/consumer" "$d/values"
+grep -Fq "$d/bad:3:6" "$d/log"
+grep -Fq "$d/bad:2:11" "$d/log"
 printf '%s\n' '(module Values (export) (import) (const Right i8 3))' >"$d/bad"
 reject 12 "unresolved name 'Right'" "$blade" build "$d/named.src"
 cat >"$d/bad" <<'EOF'
