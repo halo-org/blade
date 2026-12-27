@@ -15,6 +15,7 @@
 (define bind (lambda (k v xs) (cons (cons k v) xs)))
 (define pair (lambda (a b) (cons a (cons b nil))))
 (define head (lambda (x) (if (pair? x) (car x) x)))
+(define reference? (lambda (h) (if (= h 'ref) #t (= h 'mut-ref))))
 (define copy (lambda (to at from i end) (if (< i end)
   (begin (bytes-set! to at (bytes-ref from i)) (copy to (+ at 1) from (+ i 1) end)) at)))
 (define qualify (lambda (mod name)
@@ -187,7 +188,7 @@
 (define visiting nil)
 (define record-align (lambda (ty)
   (let ((t (if (= (head ty) 'array) (second ty) ty)))
-    (if (= (head t) 'ref) 8
+    (if (reference? (head t)) 8
       (if (= (head t) 'enum)
         (begin (width t) (let ((p (assq t unions))) (if p (third p) (width (third t)))))
         (payload-align ty))))))
@@ -229,7 +230,7 @@
       (set! unions (bind t (pair (* a (+ 1 (/ (+ n (- a 1)) a))) a) unions))) nil)))
 (define width (lambda (t)
   (if (symbol? t) (car (lookup t widths))
-    (if (= (car t) 'ref) 8 (if (slice? t) 16
+    (if (reference? (car t)) 8 (if (slice? t) 16
       (if (= (car t) 'array) (* (width (second t)) (third t))
         (if (= (car t) 'struct) (begin (arrange t) (second (third t)))
           (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
@@ -291,7 +292,7 @@
   (if (aggregate t) (offset (if (> off 0) 0x458b48 0x458d48) off)
     (if value (if (if (= pc held) (if (= held-offset off) (word? t) #f) #f)
       nil (load-at 5 off (assq t load-ops))) (frame off))) t))
-(define effective (lambda (t) (if (= (head t) 'ref) (second t) t)))
+(define effective (lambda (t) (if (reference? (head t)) (second t) t)))
 (define add-offset (lambda (n) (if (= n 0) nil (immediate 0xc08348 0xc08148 n))))
 ; inv belongs to the contract, not the record's runtime layout.
 (define fields (lambda (t)
@@ -483,7 +484,7 @@
   (cast t)))
 (define untag (lambda (t) (if (= (head t) 'enum) (load (third t)) t)))
 (define builtin? (lambda (x) (assq x '((true) (false) (unit)))))
-(define word? (lambda (t) (assq (head t) '((u64) (ref) (i64) (linux) (literal)))))
+(define word? (lambda (t) (assq (head t) '((u64) (ref) (mut-ref) (i64) (linux) (literal)))))
 (define push-slot (lambda (n t) (slot-op 0x75ff n) t))
 ; Small literals fit every integer type. Named constants keep their type:
 ; e.g. a literal on the left still needs the RHS width and signedness.
@@ -653,7 +654,7 @@
 (install '(not) (lambda (x)
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
   (test (expr (second x))) (flag 0x94)))
-(install '(ref) (lambda (x) (pair 'ref (address (second x)))))
+(install '(ref mut-ref) (lambda (x) (pair 'ref (address (second x)))))
 (install '(at) (lambda (x) (load (index-address x))))
 (install '(field) (lambda (x) (field x #t)))
 (install '(len) (lambda (x)

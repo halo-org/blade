@@ -91,7 +91,7 @@ class Grammar:
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
-        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record'
+        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record mut-ref'
         extra = [f'"({name}"' for name in heads.split()]
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}

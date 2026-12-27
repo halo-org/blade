@@ -540,7 +540,7 @@ cursor unproved '(and (<= i n) (opaque i))' '(let x i)' ''
 # A later escape may reach the same loop on the next outer iteration.
 cat >"$tmp/nested" <<'BLADE'
 (module Nested (export) (import)
-  (fn probe (params (n u64) (other u64)) u64 (bounds (stack 512) (steps 100000))
+  (fn probe (params (n u64) (other u64)) u64 (uses (read n other)) (bounds (stack 512) (steps 100000))
     (body
       (var p (ref u64) (ref other))
       (for k 0 42 (body

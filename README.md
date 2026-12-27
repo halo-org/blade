@@ -39,6 +39,18 @@ Here is how `count` detects the start of a word:
 zero, so `c.words` increases only on entering a word. Passing `c` by reference
 preserves `c.inside` across reads. A word spanning two buffers counts once.
 
+Use `(ref Item)` for shared access and `(mut-ref Item)` for exclusive
+access in native code. For example, [trace-pop](src/std/system/trace.blade)
+takes two exclusive references. Pass an existing loan directly or borrow
+writable storage with `(trace-pop (mut-ref ring) (mut-ref event))`.
+
+The compiler checks these loans through their last use, including uses on
+loop back edges. Shared loans can overlap. An exclusive loan needs separate
+storage, distinct fields or provably separate ranges. Unknown overlap is an
+error. Do not store or return an exclusive loan. The checks emit no runtime
+code. A legacy `(ref T)` parameter with an explicit `(uses (write ...))`
+row still permits writes but does not by itself prove disjointness.
+
 A function declares parameters and a result type. It can also declare effects
 (`uses`) and resource limits (`bounds`). Its last expression gives the result.
 `return` exits early.

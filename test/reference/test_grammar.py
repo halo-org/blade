@@ -45,6 +45,8 @@ def tokens(source):
 
 
 def negatives():
+    yield module('(type Invalid (mut-ref Item Extra))')
+    yield function('(return (mut-ref a b))')
     for d in ['(effect E)', '(effect E (op f (params)))', '(op f (params) u64)',
               '(effect E (op f (params) u64 (body (return 0))))']:
         yield module(d)
@@ -110,6 +112,8 @@ def negatives():
 
 
 def positives():
+    yield module('(fn swap (params (a (mut-ref Item)) (b (ref Item))) unit '
+                 '(body (call swap (mut-ref x) (ref y))))')
     yield module('(fn f (params) u64 (body))')
     for slot in ['', SPEC, PROOF, SPEC+PROOF]:
         yield function(slots=slot, bounds='')
