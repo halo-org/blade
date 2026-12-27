@@ -5,9 +5,10 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 case $#:${1:-} in
     0:) groups='common checksums' ;;
+    1:--proof-cache-bench) groups='proof_benchmark' ;;
     1:--full) groups='core platform ct x25519 streams formats signatures tokens kdf examples library system
                      audits caches replay schedules compiler mutations parity targets checksums' ;;
-    *) echo "usage: ./test.sh [--full]" >&2; exit 1 ;;
+    *) echo "usage: ./test.sh [--full|--proof-cache-bench]" >&2; exit 1 ;;
 esac
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
@@ -73,6 +74,11 @@ check() {
 native() {
     run "$2" "$3" "$tmp/runner" "$1" "$tmp/$1"
     : >"$tmp/$1.ran"
+}
+
+proof_benchmark() {
+    native proof_bench 'proof cache' 'cache_checks cache_controls'
+    printf '%s\n' "$output"
 }
 
 common() {
@@ -220,7 +226,7 @@ audits() {
 }
 
 caches() {
-    run 'proof cache' 'cache_checks cache_controls' ./test/proof_cache.sh --check build
+    native proof_cache 'proof cache' 'cache_checks cache_controls'
     run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
     check cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
     check scoreboard 'scoreboard schema' scoreboard_rows
@@ -347,7 +353,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in projections diagnostics cli_errors arm64 wasm_pure ct_verify seed lisp_boot contracts strict_corpus verify_seed \
+    for suite in projections diagnostics cli_errors arm64 wasm_pure ct_verify proof_cache seed lisp_boot contracts strict_corpus verify_seed \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
