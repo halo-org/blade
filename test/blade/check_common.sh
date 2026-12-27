@@ -38,26 +38,14 @@ private_build() {
 
 # Filter canonical source on stdin. Change exactly one named cost, leaving
 # the rest of the bounds (including any heap clause) and body untouched.
-lower_bound() (
-    active=no changed=0
-    while IFS= read -r line; do
-        case $line in
-            "  (fn $1"|"  (fn $1 "*) active=yes ;;
-            '  (fn '*) active=no ;;
-            '    (bounds '*)
-                if [ "$active" = yes ]; then
-                    tail=${line#*"($2 "}
-                    value=${tail%%")"*}
-                    [ "$value" -gt 0 ] || exit 1
-                    line=${line%"$tail"}$((value - 1))${tail#"$value"}
-                    changed=$((changed + 1))
-                    active=no
-                fi ;;
-        esac
-        printf '%s\n' "$line"
-    done
-    [ "$changed" -eq 1 ] || { echo "expected one $2 bound for $1" >&2; exit 1; }
-)
+lower_bound() {
+    if [ ! -x "$d/lower-bound" ]; then
+        "$bin/blade_rel" --mode=release src/lex.blade src/parse.blade src/fmt.blade \
+            test/blade/support.blade test/blade/contract_source.blade test/blade/lower_bound.blade \
+            -o "$d/lower-bound" </dev/null >/dev/null || exit $?
+    fi
+    "$d/lower-bound" "$1" "$2"
+}
 
 # Check the requested exit code independently in both verifier images.
 verify_both() (
