@@ -61,7 +61,7 @@ cat >"$d/narrow" <<'EOF'
     (body (let x (u8 1)) (return (+ x Wide.Small)))))
 EOF
 tags='(enum Op u8 (Zero 0) (Add 3) (Max 127) (Named 99))'
-echo "(module Tags (export Op Wide) (import) $tags (enum Wide u32 (Small 3)))" >"$d/public"
+echo "(module Tags (export Op Wide) (import) $tags (enum Wide u32 (Small 3) (Big 259)))" >"$d/public"
 echo "(module Tags (export) (import) $tags)" >"$d/private"
 for tier in boot dev release audited; do
     compile "$d/literals" "$d/public"
@@ -81,6 +81,39 @@ for tier in boot dev release audited; do
         no_output "$d/image" || fail 'private tag accepted'
     controls=$((controls+1))
 done
+
+# Resolve all actuals before binding the first parameter, also named Op.
+tag_proof() {
+    cat >"$d/use" <<EOF
+(module Use (export main) (import Tags)
+  (struct Box (Add u8))
+  (const Op.Named u8 7)
+  (fn accept (params (Op u8) (x u8)) u8 (bounds (stack 128) (steps 256))
+    (spec (requires (== x $1)) (ensures (== result x))) (body (return x)))
+  (fn main (params) u64 (bounds (stack 256) (steps 512))
+    (spec (ensures (== result $1))) (body $3 (return (accept 9 $2)))))
+EOF
+    if [ "$4" = pass ]; then
+        compile "$d/use" "$d/public"
+        run "$1"
+        "$bin/blade_rel" audit --strict "$d/use" "$d/public" >"$d/out"
+        grep -Fq 'proved_clauses=3 unproved_clauses=0' "$d/out" || fail "unproved: $2"
+    else
+        expect_status 6 compile "$d/use" "$d/public" >"$d/out" 2>&1 &&
+            no_output "$d/image" && grep -Fq 'Unproved VC: requires main:' "$d/out" ||
+            fail "expected unproved argument: $2 $3"
+        controls=$((controls+1))
+    fi
+}
+tier=audited
+tag_proof 3 Op.Add '' pass
+tag_proof 7 Op.Named '' pass
+tag_proof 99 Op.Named '' fail
+tag_proof 3 Op.Zero '' fail
+tag_proof 3 Op.Add '(let Op (Box 9))' fail
+tag_proof 3 Op.Add '(let Op.Add (u8 9))' fail
+tag_proof 3 Wide.Small '' fail
+tag_proof 7 '(u8 Wide.Big)' '' fail
 
 probe() {
     printf '(module M (export main) (import) %s (fn main (params) u64 (bounds (stack 1024) (steps 256)) (body %s (return 0))))\n' \
