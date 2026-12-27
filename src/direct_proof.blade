@@ -1335,26 +1335,67 @@
       (call proof-inst code 6 (u8 goal) 5 (u16 op) 2 4)
       (return (try-replay c 7))))
 
-  (fn first-guard (params (c (ref Driver)) (block u64)) u64
+  (fn guard-position (params (c (ref Driver)) (start u64) (end u64)) u64
     (uses (read c))
-    (bounds (stack 152) (steps 562949953421312))
+    (bounds (stack 160) (steps 562949953421312))
 
     (body
-      (var j u64 (+ block 1))
-      (while (and (< j (next c block)) (== (kind c j) Tok.Let))
-        (decreases (- (next c block) j))
+      (let (mut j) start)
+      (while (< j end)
+        (decreases (- end j))
         (body
+          (let k (kind c j))
           (when
-            (or
-              (!= (next c j) (+ j 4))
-              (!= (kind c (+ j 2)) Tok.Len)
-              (not (value-name c (+ j 3)))
-              (!= (bound-local c (+ j 1)) 0))
+            (not
+              (or
+                (and
+                  (== k Tok.Let)
+                  (== (next c j) (+ j 4))
+                  (== (kind c (+ j 2)) Tok.Len)
+                  (value-name c (+ j 3))
+                  (== (bound-local c (+ j 1)) 0))
+                (and
+                  (== k Tok.Assert)
+                  (== (next c j) (+ j 4))
+                  (comparison (kind c (+ j 1)))
+                  (value-name c (+ j 2))
+                  (== (kind c (+ j 3)) Tok.Integer))))
             (body
-              (return (next c block))))
+              (return j)))
           (set! j (next c j))))
 
       (return j)))
+
+  (fn guard-constant (params (c (ref Driver)) (test u64) (claim u64)) bool
+    (uses (read c))
+    (bounds (stack 936) (steps 281474976710656))
+
+    (body
+      (when
+        (or
+          (not (value-name c test))
+          (not (value-name c claim))
+          (result-name c claim)
+          (not (same c test claim)))
+        (body
+          (return false)))
+      (let d (find-decl c claim))
+      (when
+        (or
+          (== d 0)
+          (!= (kind c d) Tok.Const)
+          (!= (find-decl c test) d)
+          (!= (span-type c (+ d 2)) 5)
+          (!= (kind c (after-second c d)) Tok.Integer))
+        (body
+          (return false)))
+      (for k (+ (last-child c c.subject) 1) test
+        (body
+          (when (and (may-rebind (kind c k)) (same c (+ k 1) test))
+            (body
+              (return false)))))
+
+      (return true)))
 
   (fn guard-operand (params (c (ref Driver)) (test u64) (claim u64)) bool
     (uses (read c))
@@ -1381,9 +1422,13 @@
         (body
           (return false)))
       (let p (bound-local c name))
-      (var ty u64 5)
-      (when length (body (set! ty 12)))
-      (when (or (== p 0) (!= (span-type c (+ p 1)) ty)) (body (return false)))
+      (when (== p 0)
+        (body
+          (return (and (== name claim) (guard-constant c test claim)))))
+      (let ty (span-type c (+ p 1)))
+      (when (or (and length (!= ty 12)) (and (not length) (or (< ty 2) (> ty 5))))
+        (body
+          (return false)))
       (var source u64 test)
       (when (and length (value-name c test))
         (body
@@ -1432,13 +1477,14 @@
       (call proof-inst code 7 Opcode.Postcondition 1 0 6 0)
       (return (try-replay c 8))))
 
-  (fn required-guard (params (c (ref Driver)) (first u64) (clause u64) (flag bool)) bool
+  (fn required-guard (params (c (ref Driver)) (first u64) (clause u64) (failure u64))
+    bool
     (uses (write c))
     (bounds (stack 1576) (steps 4503599627370496))
 
     (body
       (let end (next c c.subject))
-      (var j u64 first)
+      (var j u64 (guard-position c first end))
       (while (and (< j end) (== (kind c j) Tok.When))
         (decreases (- end j))
         (body
@@ -1450,28 +1496,22 @@
               (!= (next c j) (+ arm 3))
               (!= (kind c arm) Tok.Body)
               (!= (kind c (+ arm 1)) Tok.Return)
-              (and flag (!= (kind c rejected) Tok.False))
-              (and
-                (not flag)
-                (or (!= (kind c rejected) Tok.Integer) (!= (number c rejected) 0))))
+              (not
+                (or
+                  (and (== failure 0) (== (kind c rejected) Tok.False))
+                  (and
+                    (!= failure 0)
+                    (or
+                      (and
+                        (== (kind c failure) Tok.Integer)
+                        (== (kind c rejected) Tok.Integer)
+                        (== (number c failure) (number c rejected)))
+                      (and
+                        (value-name c failure)
+                        (== (bound-local c failure) 0)
+                        (guard-constant c rejected failure)))))))
             (body
               (return false)))
-          (for k test arm
-            (body
-              (let op (kind c k))
-              (when
-                (not
-                  (or
-                    (<= op Tok.And)
-                    (== op Tok.Or)
-                    (== op Tok.Len)
-                    (== op Tok.Name)
-                    (== op Tok.Not)
-                    (== op Tok.Integer)
-                    (and (== op Tok.Head) (observe-order c))))
-                (body
-                  (return false)))))
-
           (while (< test arm)
             (decreases (- arm test))
             (body
@@ -1479,16 +1519,32 @@
                 (body
                   (set! test (+ test 1)))
                 (body
+                  (for k test (next c test)
+                    (body
+                      (let op (kind c k))
+                      (when
+                        (not
+                          (or
+                            (<= op Tok.And)
+                            (== op Tok.Or)
+                            (== op Tok.Len)
+                            (== op Tok.Name)
+                            (== op Tok.Not)
+                            (== op Tok.Integer)
+                            (and (== op Tok.Head) (observe-order c))))
+                        (body
+                          (return false)))))
+
                   (when (complement-proof c test clause) (body (return true)))
                   (set! test (next c test))))))
 
-          (set! j (next c j))))
+          (set! j (guard-position c (next c j) end))))
 
       (return false)))
 
   (fn success-clause (params (c (ref Driver)) (i u64)) bool
     (uses (write c))
-    (bounds (stack 1680) (steps 6755399441055744))
+    (bounds (stack 1688) (steps 6755399441055744))
 
     (body
       (when
@@ -1502,6 +1558,7 @@
       (let condition (+ i 1))
       (let ty (span-type c (after-second c c.subject)))
       (let flag (== ty 1))
+      (let (mut failure) (type u64 0))
       (if flag
         (body
           (when (not (result-name c condition)) (body (return false))))
@@ -1513,11 +1570,15 @@
               (!= (kind c condition) Tok.Ne)
               (!= (next c condition) (+ condition 3))
               (not (result-name c (+ condition 1)))
-              (!= (kind c (+ condition 2)) Tok.Integer)
-              (!= (number c (+ condition 2)) 0))
+              (and
+                (!= ty 5)
+                (or
+                  (!= (kind c (+ condition 2)) Tok.Integer)
+                  (!= (number c (+ condition 2)) 0))))
             (body
-              (return false)))))
-      (let first (first-guard c (last-child c c.subject)))
+              (return false)))
+          (set! failure (+ condition 2))))
+      (let first (+ (last-child c c.subject) 1))
       (var clause u64 (next c condition))
       (while (< clause (next c i))
         (decreases (- (next c i) clause))
@@ -1531,7 +1592,7 @@
               (when
                 (or
                   (not (comparison (kind c clause)))
-                  (not (required-guard c first clause flag)))
+                  (not (required-guard c first clause failure)))
                 (body
                   (return false)))))
           (set! clause (next-conjunct c clause))))
@@ -1552,7 +1613,7 @@
         (body
           (return false)))
       (let block (last-child c c.subject))
-      (var j u64 (first-guard c block))
+      (var j u64 (guard-position c (+ block 1) (next c block)))
       (var clause u64 (+ i 2))
       (while (< clause (next c i))
         (decreases (- (next c i) clause))
@@ -1588,7 +1649,7 @@
                   (set! test (next c test))
                   (set! clause (next c clause))))))
 
-          (set! j (next c j))))
+          (set! j (guard-position c (next c j) (next c block)))))
 
       (when (or (>= j (next c block)) (!= (kind c (last-child c block)) Tok.Return))
         (body
