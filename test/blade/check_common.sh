@@ -71,11 +71,15 @@ fresh_build() {
 }
 
 # Pass the build directory as a single argument, including embedded spaces.
-run_entry() {
+build_entry() (
     set +f
-    "$bin/blade_rel" build src/lex.blade src/parse.blade src/std/encoding/io.blade \
+    "$1/blade_rel" build src/lex.blade src/parse.blade src/std/encoding/io.blade \
         src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade \
         test/runner/fixtures.blade test/runner/tree.blade test/runner/boot_files.blade \
-        test/runner/workspace.blade test/runner/library.blade test/runner/entry/*.blade -o "$d/entry"
+        test/runner/workspace.blade test/runner/library.blade test/runner/entry/*.blade -o "$2"
+)
+
+run_entry() {
+    build_entry "$bin" "$d/entry"
     "$d/entry" "$1" "$d/run" "$bin"
 }
