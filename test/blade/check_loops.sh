@@ -120,10 +120,27 @@ for mode in dev release; do
     fi
     "$cc" --mode="$mode" test/blade/leaf_ops.blade -o "$d/leaf"
     "$d/leaf"
-    "$cc" --mode="$mode" bench/blade/lib/bits32.blade bench/blade/lib/load8.blade \
-        bench/blade/lib/splat8.blade \
-        test/blade/loop_check.blade -o "$d/test"
+    set -- bench/blade/lib/bits32.blade bench/blade/lib/load8.blade bench/blade/lib/splat8.blade
+    "$cc" --mode="$mode" "$@" test/blade/loop_check.blade -o "$d/test"
     if [ "$mode" = release ]; then
+        # The byte map calls a local helper and the dot products import
+        # load8. Both must still specialize after renaming the caller and
+        # giving the local helper the name of a built-in.
+        renamed=0
+        while IFS= read -r line; do
+            case $line in
+                '(module LoopCheck') line='(module Linux'; renamed=$((renamed+1)) ;;
+                *'mark '*) line="${line%%mark *}read ${line#*mark }"; renamed=$((renamed+1)) ;;
+            esac
+            printf '%s\n' "$line"
+        done <test/blade/loop_check.blade >"$d/renamed"
+        [ "$renamed" -eq 4 ] || { echo 'expected module and three uses of mark' >&2; exit 1; }
+        "$cc" --mode=release "$@" "$d/renamed" -o "$d/last"
+        cmp "$d/test" "$d/last"
+        "$cc" --mode=release test/blade/loop_check.blade "$@" -o "$d/first"
+        "$cc" --mode=release "$d/renamed" "$@" -o "$d/renamed-first"
+        cmp "$d/first" "$d/renamed-first"
+        checks=$((checks+2))
         contains '\0110\0215\0004\0200' leaf
         contains '\0100\0204\0306' leaf
         # Guarded quotient goes straight from SAR to LEA, without a sign fixup.
