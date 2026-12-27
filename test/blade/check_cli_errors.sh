@@ -49,6 +49,16 @@ printf '(module Broken' >"$d/parse"
 printf '%s\n' '(module App (export main) (import Lib) (fn main (params) u64
   (bounds (stack 128) (steps 64)) (body (return 0))))' >"$d/app"
 printf '%s\n' '(module Lib (export) (import App) (type Item u32))' >"$d/lib"
+printf '%s\n' '(module Base (export) (import) (type Data u32))' >"$d/base"
+printf '%s\n' '(module Other (export) (import) (type Item u32))' >"$d/other"
+printf '%s\n' '(module Demo (export main)
+  (import Base
+    Other Base)
+  (fn main (params) u64 (bounds (stack 64) (steps 16))
+    (spec (ensures (== result 0))) (body (return 0))))' >"$d/duplicate"
+printf '%s\n' '(module Plan (export) (import) (meta rows (row prod x86_64-linux release))
+  (meta source Base "base" true) (meta source Demo "duplicate" true)
+  (meta source Other "other" true))' >"$d/rows"
 # One byte beyond the verifier input cap, also over the single-source cap.
 dd if=/dev/zero bs=1048576 count=4 >"$d/large" 2>/dev/null
 printf x >>"$d/large"
@@ -216,6 +226,27 @@ for state in fresh existing; do
     reject 4 build --cache "$d/app" -o "$elf"
     cmp "$d/missing-import.err" "$d/blade1.err"
     [ ! -e "$d/app.biface" ] && [ ! -e "$d/app.bproof" ] || exit 1
+
+    # Repetition is local to a single import list, independent of provider order.
+    reject 4 build "$d/base" "$d/duplicate" "$d/other" -o "$elf"
+    grep -Fxq "error[E004]: duplicate import of module 'Base'" "$d/blade1.err"
+    grep -Fq -- "--> $d/duplicate:3:11" "$d/blade1.err"
+    grep -Fq -- "::: $d/duplicate:2:11" "$d/blade1.err"
+    cp "$d/blade1.err" "$d/duplicate.err"
+    reject 4 build --cache "$d/duplicate" "$d/base" "$d/other" -o "$elf"
+    cmp "$d/duplicate.err" "$d/blade1.err"
+    [ ! -e "$d/duplicate.biface" ] && [ ! -e "$d/duplicate.bproof" ] || exit 1
+    reject 4 audit "$d/duplicate"
+    cmp "$d/duplicate.err" "$d/blade1.err"
+    reject 4 audit --status "$d/duplicate"
+    cmp "$d/duplicate.err" "$d/blade1.err"
+    reject 4 audit --strict "$d/duplicate" "$d/base" "$d/other"
+    cmp "$d/duplicate.err" "$d/blade1.err"
+    reject 4 check --std "$d/duplicate" "$d/base" "$d/other"
+    cmp "$d/duplicate.err" "$d/blade1.err"
+    reject 4 audit --strict --manifest "$d/rows" --all-rows
+    cmp "$d/duplicate.err" "$d/blade1.err"
+
     reject 6 build test/multimodule/bad-return.blade -o "$elf"
     reject 6 build --invariants "$nf/inv-literal.blade" -o "$elf"
     reject 8 build --cache "$d/app" "$d/lib" -o "$elf"

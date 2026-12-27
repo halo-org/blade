@@ -178,7 +178,7 @@ printf '(module Base (export n) (import) (const n u64 7))\n' >"$d/base.blade"
 bad 'ambiguous provider' "$base (meta source Base \"other.blade\" true)"
 assert grep -Fq "normal: $d/base.blade and $d/other.blade" "$tmp/err"
 bad 'duplicate source path' "$base $base"
-bad 'Missing provider' "$entry"
+bad 'error[E004]: missing provider for imported module' "$entry"
 bad 'cyclic manifest' '(meta source P "platforms.blade" true)'
 bad 'module name mismatch' '(meta source NotBase "base.blade" true)'
 bad 'expected meta source' "$base (meta rows $rows)"
