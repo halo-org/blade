@@ -176,6 +176,37 @@ cat >"$d/arity_err.blade" <<'EOF'
 EOF
 expect_diag call-arity 34 'error[E034]:' "wrong number of arguments in call to 'add2': expected 2, found 1" ':::' -- build "$d/arity_err.blade" -o "$d/out.elf"
 
+arity_case() {
+    printf '%s\n' '(module Ar (export main) (import)' "  $1" \
+        '  (fn main (params) u64 (uses linux) (bounds (stack 256) (steps 256))' \
+        "    (body (return ($2)))))" >"$d/arity.blade"
+}
+maybe='(enum Maybe u8 (No 0) (Yes 1 u64))'
+while IFS='|' read -r op counts args; do
+    arity_case "$maybe" "$op $args"
+    expect_diag "arity-$op" 34 "error[E034]: wrong number of arguments in call to '$op': expected $counts" \
+        'arity.blade:4:20' '^ mismatched argument count here' -- build "$d/arity.blade" -o "$d/out.elf"
+    if [ "$op" != Yes ]; then
+        expect_miss "unexpected declaration for $op" grep -q '^  ::: ' "$d/blade_rel.err"
+    fi
+done <<'EOF_CASES'
+select|3, found 2|false (+ 1 2)
+u64|1, found 2|1 2
+Yes|1, found 0|
+add32|at least 2, found 1|1
+mmap|1 or 2, found 3|1 2 3
+EOF_CASES
+arity_case "$maybe" 'select false (+ 1 2) 0'
+for cc in blade1 blade_rel; do
+    fresh_build "$d/out.elf" "$bin/$cc" build "$d/arity.blade"
+    "$d/out.elf"
+done
+
+# A local declaration shadows the variadic builtin.
+arity_case '(fn add32 (params (x u64)) u64 (bounds (stack 64) (steps 64)) (body (return x)))' 'add32 1 2'
+expect_diag arity-shadow 34 "call to 'add32': expected 1, found 2" 'arity.blade:4:20' \
+    "::: $d/arity.blade:2:7" -- build "$d/arity.blade" -o "$d/out.elf"
+
 cat >"$d/field_err.blade" <<'EOF'
 (module Fld (export main) (import)
   (struct Point (layout 16 8) (xpos u64 0) (ypos u64 8))
