@@ -30,6 +30,8 @@ if [ "${1:-}" = --cli ]; then
             set -- "$file" src/std/host.blade examples/wc.blade ;;
         src/std/entry/stream.blade)
             set -- "$file" src/std/host.blade src/std/io.blade examples/nl.blade src/std/entry/host_linux.blade ;;
+        test/blade/std_host_stream.blade)
+            set -- --std "$file" examples/hexdump.blade ;;
         test/blade/std_host*.blade)
             case $file in *linux*) kind=linux ;; *) kind=mem ;; esac
             set -- src/std/host.blade src/std/host_data.blade "src/std/host_$kind.blade" test/blade/std_host.blade "test/blade/std_host_$kind.blade" ;;
@@ -232,6 +234,23 @@ for mode in --mode=dev build; do
             "$d/image"
         fi
     done
+    # Replay bytes 0x00..0x10. The first n bytes produce 3n-1 bytes before
+    # EOF. Cycle write limits from 1 to 5 and stop at each output prefix,
+    # including just before the final LF.
+    clear_output "$d/image"
+    compile --std test/blade/std_host_stream.blade examples/hexdump.blade
+    "$d/image" || {
+        rc=$?
+        if [ "$rc" -le 17 ]; then
+            fail "$mode hexdump: read split=$rc (complete and read-error runs)"
+        fi
+        [ "$rc" -le 119 ] || fail "$mode hexdump replay exited $rc"
+        event='write error'
+        if [ "$rc" -ge 69 ]; then event='zero write'; fi
+        pos=$(((rc - 18) % 51))
+        fail "$mode hexdump: read split=$((pos % 17 + 1)), $event after $pos output bytes"
+    }
+    replays=$((replays+136))
     for name in fizzbuzz wc nl hexdump b2sum sha256sum adler32 utf8; do
         fixture "$name" >"$d/trial.blade"
         with_app "$name" replay
