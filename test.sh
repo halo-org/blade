@@ -97,7 +97,6 @@ core() {
     check std_cli 'std module discovery' std_cli_checks
     check cli_errors 'CLI exit contracts' cli_exit_controls
     check effects 'effect specialization' 'effects_checks effects_controls'
-    check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
     run 'standard library stress' stress_cases ./test/blade/check_std_stress.sh --built build
     printf '%s\n' "$output"
 }
@@ -162,7 +161,6 @@ kdf() {
 }
 
 library() {
-    check status_app 'status board' 'status_schedules status_controls status_budgets'
     check host 'host effects' 'host_checks host_replays host_controls'
     check examples 'verified CLI examples' example_checks
     check html_template 'staged HTML' 'html_template_trials html_template_rejections html_template_budgets'
@@ -218,6 +216,7 @@ replay() {
     check dst 'DST replay' 'replay_deterministic replayed replay_controls'
     run 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls' \
         ./test/blade/check_dst_dag.sh --built build
+    check status_app 'status board' 'status_schedules status_controls status_budgets'
 }
 
 compiler() {
@@ -235,6 +234,7 @@ compiler() {
 }
 
 parity() {
+    check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
     run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build
     check rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
     check boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
