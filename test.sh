@@ -255,8 +255,9 @@ compiler() {
     check frontend_fuzz 'frontend properties' 'frontend_valid frontend_invalid frontend_fuzz_controls'
     check diff_fuzz 'differential fuzzer' 'diff_batches diff_functions diff_runs diff_verifications'
     native middle 'middle pipelines' 'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches'
+    native proof 'proof replay' 'proof_checks boot_proof_matches proof_adapter_matches'
     check compiler_units 'compiler units' \
-        'proof_checks boot_proof_matches backend_checks boot_cli_cases boot_backend_runs
+        'backend_checks boot_cli_cases boot_backend_runs
         backend_interface_checks library_checks digest_pairs byte_comparisons
         library_checked_replays library_precondition_rejections'
 }
@@ -343,7 +344,7 @@ done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
     for suite in diagnostics cli_errors arm64 wasm_pure ct_verify seed lisp_boot contracts strict_corpus verify_seed \
-        seed_elf_audit grammar_table frontend_controls boot_erasure middle kernel_self; do
+        seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases test/runner/language.cases; do

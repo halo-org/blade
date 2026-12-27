@@ -1,24 +1,9 @@
 #!/bin/sh
-# Compare proof and backend lowerings. Middle controls run in UnitCases.
+# Compare backend lowerings. Middle and proof controls run in UnitCases.
 case $0 in
     */*) . "${0%/*}/unit_common.sh" ;;
     *) . ./unit_common.sh ;;
 esac
-# Let the two independent lowerings each produce a complete replay corpus.
-expose kernel 'literal-bit unsigned-mask'
-set -- "$d/kernel.blade" src/solver.blade test/blade/support.blade test/blade/proof_controls.blade
-"$bin/lisp0" boot/boot.lisp src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade "$@" -o "$d/boot-proof"
-chmod +x "$d/boot-proof"
-"$blade" --mode=release src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade \
-    "$@" -o "$d/proof"
-for program in proof boot-proof; do
-    "$d/$program" >"$d/$program.stats" 2>"$d/$program.corpus" || fail "$program failed: $?"
-done
-cmp "$d/proof.corpus" "$d/boot-proof.corpus"
-cmp "$d/proof.stats" "$d/boot-proof.stats"
-IFS= read -r stats <"$d/proof.stats"
-printf '%s boot_proof_matches=197\n' "$stats"
-
 # Compile Main.backend verbatim without the CLI's competing main symbol.
 expose tval 'image-proof'
 {
