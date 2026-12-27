@@ -583,6 +583,57 @@
           (call session-bench s group src)))
       (return unit)))
 
+  (fn replay-edits (params (s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let files
+        "@/resident/app.blade @/resident/mid.blade @/resident/base.blade @/resident/side.blade")
+      (let command (args "build/blade_rel session" (args files "-o @/cached")))
+      (let clean (args "build/blade_rel build" files))
+      (let request "(build)\n")
+      (let reply "(ok rebuilt)\n")
+      (let base "@/resident/base.blade")
+      (let side "@/resident/side.blade")
+      (let contract
+        "(module Base (export answer) (import) (fn answer (params (n u64)) u64 (bounds (stack 128) (steps 256)) (spec (requires (<= n 9)) (ensures (== result n))) (body (return n))))")
+      (call simple s "@/resident/app.blade" "App" "main" "Mid" "(value)")
+      (for i 0 2
+        (body
+          (let spec-edit (== i 1))
+          (let expr (select spec-edit "(answer 8)" "(/ 42 (answer))"))
+          (call simple s "@/resident/mid.blade" "Mid" "value" "Base" expr)
+          (call simple s side "Side" "unrelated" "" "0")
+          (if spec-edit
+            (body
+              (call write-file s base contract))
+            (body
+              (call simple s base "Base" "answer" "" "1")))
+          (let peer (open-peer s command))
+          (call exchange s peer request reply)
+          (call simple s side "Side" "unrelated" "" "(+ 1 2)")
+          (call exchange s peer request reply)
+          (call build-image s clean "@/plain")
+          (call compare s t "@/plain")
+          (if spec-edit
+            (body
+              (call write-file s base (replacement contract "n 9" "n 7")))
+            (body
+              (call simple s base "Base" "answer" "" "0")))
+          (call exchange s peer request "")
+          (call close-peer s peer 6)
+          (let reason (join s.errors ""))
+          (call require s
+            (has reason (select spec-edit "requires value" "value: /"))
+            "stale dependency")
+          (call execute s (args clean "-o @/denied") 6)
+          (call require s (same reason s.errors) "session proof diagnostic")
+          (set! t.controls (+ t.controls 1))
+          (call compare s t "@/plain")))
+
+      (return unit)))
+
   (fn resident (params (s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 131072) (heap 268435456) (steps 18446744073709551615))
@@ -606,7 +657,7 @@
       (call no-output s (path s image))
       (let bounded (open-peer s (replacement command "session" "session --invariants")))
       (call exchange s bounded request rebuilt)
-      (for i 0 22
+      (for i 0 26
         (body
           (call exchange s bounded request unchanged)))
 
@@ -639,7 +690,15 @@
       (call build-image s clean "@/plain")
       (call compare s t "@/plain")
       (call run s t 3)
-      (call simple s leaf-file "Base" "updated" "" "4")
+      (for i 4 8
+        (body
+          (call simple s leaf-file "Base" "updated" "" (number i))
+          (call exchange s peer request rebuilt)
+          (call build-image s clean "@/plain")
+          (call compare s t "@/plain")
+          (call run s t i)))
+
+      (call simple s leaf-file "Base" "updated" "" "8")
       (call exchange s peer request "(restart)\n")
       (call close-peer s peer 0)
       (call compare s t "@/plain")
@@ -680,8 +739,9 @@
       (call profiles s t)
       (call chain s t timed)
       (call resident s t)
+      (call replay-edits s t)
       (call need
-        (and (== t.controls 13) (== t.checks (select timed (u64 502) (u64 142))))
+        (and (== t.controls 15) (== t.checks (select timed (u64 514) (u64 154))))
         "proof cache coverage")
       (call metric "cache_checks=" t.checks)
       (call metric " cache_controls=" t.controls)
