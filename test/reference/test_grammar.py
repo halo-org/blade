@@ -3,7 +3,7 @@ from random import Random
 import re
 import sys
 
-from native_cli import Blade, median_ns, workspace
+from native_cli import Blade, checked, median_ns, workspace
 import predict
 import grammar_examples
 
@@ -220,10 +220,59 @@ def positives():
     yield function('(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')
 
 
+def grammar_controls(grammar):
+    assert grammar.count == 45
+    # None of the old heads may have an action, even in unreachable contexts.
+    rows = grammar.machine()
+    for word in ('call', 'put', 'var', 'field', 'meta'):
+        index = grammar.terms.index(f'"({word}"')
+        assert all(row[index] == 0 for row in rows), word
+    # Introduce one FIRST/FIRST and one FIRST/FOLLOW collision. Both must
+    # fail during table construction, not just reject a particular input.
+    for rule, extra in [('parameter', ['member', 'member']), ('uses?', ['bounds'])]:
+        altered = grammar.rules | {rule: grammar.rules[rule] + [extra]}
+        try:
+            predict.predict(altered, grammar.terms)
+        except AssertionError as error:
+            assert str(error).startswith(f'LL(1) conflict: {rule} on '), error
+        else:
+            raise AssertionError(f'accepted ambiguous {rule}')
+
+
+def legacy_controls(exe, grammars):
+    pairs = [('call sink n', '(sink n)'), ('put xs 0 n', '(set! (at xs 0) n)'),
+             ('var x u64 n', '(let (mut x) (type u64 n))'), ('field p x', 'p.x'),
+             ('meta checked-slices true', '(checked-slices)')]
+    commands = [('fmt',), ('core',), ('inspect',), ('audit', '--status'), ('mutate', '--all')]
+    for legacy, modern in pairs:
+        head = legacy.split()[0]
+        wrapper = module if head == 'meta' else function
+        clean = wrapper(modern)
+        for grammar in grammars:
+            assert grammar.accepts(tokens(clean)), clean
+        for mode in ('fmt', 'core'):
+            exe.text(mode, data=clean)
+        for gap in ('', ' \r\n  '):
+            source = wrapper(f'({gap}{legacy})')
+            for grammar in grammars:
+                assert not grammar.accepts(tokens(source)), source
+            exe.input.write_text(source)
+            prefix = source[:source.index(legacy)]
+            line, col = prefix.count('\n') + 1, len(prefix.rsplit('\n', 1)[-1]) + 1
+            for command in commands:
+                p = checked(exe.exe, *command, exe.input, status=3, error=None)
+                assert not p.stdout and p.stderr.decode().splitlines()[:2] == [
+                    f"error[E003]: syntax error: unexpected '{head}'",
+                    f'  --> {exe.input}:{line}:{col}'], (command, source, p.stderr)
+    print(f'legacy_rejections={2 * len(pairs) * len(commands)}')
+
+
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
-    assert full.count <= 45 and core.count <= 45
+    for grammar in (full, core):
+        grammar_controls(grammar)
+    legacy_controls(exe, (full, core))
     predict.check_tables(full)
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
