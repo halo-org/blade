@@ -88,6 +88,8 @@
     (fresh u64)
     (frame-ops bool)
     (std u8)
+    (raw-release bool)
+    (syntax-only bool)
     (open-head u32)
     (files (mut-slice SourceFile))
     (file-count u64)
@@ -1005,7 +1007,7 @@
 
   (fn ingest (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 17528) (steps 1970324836974592))
+    (bounds (stack 17464) (steps 1970324836974592))
 
     (body
       (let base c.size)
@@ -1054,12 +1056,6 @@
         (body
           (call explain-parse path slice-src (window tokens 0 n) n)
           (return false)))
-      (when
-        (and
-          (not (or (equal (argv 1) "fmt") (equal (argv 1) "core")))
-          (effect-input slice-src (window c.nodes start count)))
-        (body
-          (set! c.effects true)))
       (when (< c.file-count (len c.files))
         (body
           (when (>= c.file-count 64) (body (return false)))
@@ -1071,9 +1067,12 @@
           (put c.files c.file-count (SourceFile path base end start marker))
           (set! c.file-count (+ c.file-count 1))))
       (set! c.size end)
-      (when (not (or (equal (argv 1) "fmt") (equal (argv 1) "core")))
+      (when (not c.syntax-only)
         (body
           (let tree (window c.nodes start (- (len c.nodes) start)))
+          (when (effect-input slice-src (window tree 0 count))
+            (body
+              (set! c.effects true)))
           (when (!= (normalize path slice-src tree count (view-as u32 tokens)) count)
             (body
               (call exit-group 9)))))
@@ -1319,7 +1318,7 @@
 
   (fn file (params (c (ref Driver)) (path (slice u8)) (tokens (mut-slice Token))) bool
     (uses linux (write c tokens) (read path))
-    (bounds (stack 17632) (steps 2814749767106560))
+    (bounds (stack 17568) (steps 2814749767106560))
 
     (body
       (let start c.count)
@@ -9043,24 +9042,31 @@
 
       (return 1)))
 
-  (fn first-input (params (c (ref Driver)) (n u64)) u64
+  (fn first-input (params (c (ref Driver)) (n u64) (command u64)) u64
     (uses linux (write c))
-    (bounds (stack 272) (steps 34359738368))
+    (bounds (stack 288) (steps 34359738368))
 
     (body
-      (let mode (mode-index))
       (for i 1 n
         (invariant (<= i n))
         (body
-          (when (!= i mode)
+          (when (!= i command)
             (body
               (let flag (argv i))
-              (if (cache-flag flag)
+              (let cache (cache-flag flag))
+              (let invariants (equal flag "--invariants"))
+              (let strict (equal flag "--nonfunc"))
+              (when (not (or cache invariants strict)) (body (return i)))
+              (when
+                (or
+                  (and cache c.caching)
+                  (and invariants c.invariants)
+                  (and strict c.strict))
                 (body
-                  (when c.caching
-                    (body
-                      (call explain-cli-arg "duplicate option " flag)
-                      (return (+ n 1))))
+                  (call explain-cli-arg "duplicate option " flag)
+                  (return (+ n 1))))
+              (when cache
+                (body
                   (when (== (len flag) 8)
                     (body
                       (call explain-cli "expected a directory after --cache=")
@@ -9068,22 +9074,9 @@
                   (when (> (len flag) 8)
                     (body
                       (set! c.cache-dir (window flag 8 (- (len flag) 8)))))
-                  (set! c.caching true))
-                (body
-                  (if (equal flag "--invariants")
-                    (body
-                      (when c.invariants
-                        (body
-                          (call explain-cli-arg "duplicate option " flag)
-                          (return (+ n 1))))
-                      (set! c.invariants true))
-                    (body
-                      (when (not (equal flag "--nonfunc")) (body (return i)))
-                      (when c.strict
-                        (body
-                          (call explain-cli-arg "duplicate option " flag)
-                          (return (+ n 1))))
-                      (set! c.strict true)))))))))
+                  (set! c.caching true)))
+              (when invariants (body (set! c.invariants true)))
+              (when strict (body (set! c.strict true)))))))
 
       (return n)))
 
@@ -11777,13 +11770,10 @@
 
   (fn select-profile (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1328) (steps 18014398509481984))
+    (bounds (stack 1312) (steps 18014398509481984))
 
     (body
       (when c.effects (body (return unit)))
-      (when (or (not c.release) (not (equal (argv (mode-index)) "--mode=release")))
-        (body
-          (return unit)))
       (for j 0 c.globals
         (invariant (<= j c.globals))
         (body
@@ -14848,7 +14838,7 @@
               (return false)))))
       (when (!= c.pure-roots 0) (body (call check-pure c checked)))
       (call check-types c)
-      (call select-profile c)
+      (when c.raw-release (body (call select-profile c)))
       (when c.strict (body (call check-limits c)))
       (call preflight c)
       (call header o)
@@ -15037,7 +15027,7 @@
       (first u64)
       (count u64)) bool
     (uses linux (write c tokens) (read p))
-    (bounds (stack 17976) (steps 185843853373236234))
+    (bounds (stack 17912) (steps 185843853373236234))
 
     (body
       (var cursor u64 0)
@@ -15466,72 +15456,80 @@
       (set! (field c.out used) 0)
       (return 0)))
 
-  (fn build-core (params (n u64) (release bool) (o (ref Buffer)) (view (ref Portable)))
-    u64
-    (uses linux (write o view) (trust Arena.mmap))
-    (bounds (stack 285720) (heap 63770624) (steps 17778241182263290468))
+  (fn build-core
+    (params
+      (n u64)
+      (command u64)
+      (mode (slice u8))
+      (inspect bool)
+      (o (ref Buffer))
+      (view (ref Portable))) u64
+    (uses linux (read mode) (write o view) (trust Arena.mmap))
+    (bounds (stack 285664) (heap 63770624) (steps 17778241180115805200))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (body
-      (let mode (argv (mode-index)))
-      (let trace (equal mode "--mode=trace"))
-      (let inspect
-        (and
-          (and (not trace) (not (equal mode "build")))
-          (and (not (equal mode "--mode=dev")) (not (equal mode "--mode=release")))))
+      (let checked (equal mode "build"))
       (var state Driver)
       (let c (ref state))
-      (set! (field c release) release)
-      (set! (field c source) (mmap 2097152))
-      (set! (field c nodes) (view-as Node (mmap 5242880)))
-      (set! (field c module-id) (view-as u32 (mmap 1048576)))
-      (set! (field c symbol) (view-as u32 (mmap 1048576)))
-      (set! (field c binding) (view-as u32 (mmap 1048576)))
-      (set! (field c names) (view-as NameKey (mmap 1048576)))
-      (set! (field c decl) (view-as u32 (mmap 16384)))
-      (set! (field c pc) (view-as u64 (mmap 2097152)))
-      (set! (field c calls) (view-as Fixup (mmap 1048576)))
-      (set! (field c locals) (view-as Local (mmap 24576)))
-      (set! (field c out) o)
-      (set! (field c count) 1)
-      (set! (field c proof-code) (view-as Inst (mmap 216)))
-      (set! (field c goals) (view-as VC (mmap 100)))
-      (set! (field c cert) (view-as u64 (mmap 32768)))
-      (set! (field c scratch) (view-as u64 (mmap 32768)))
-      (set! (field c values) (view-as ProofSpan (mmap 8388608)))
-      (set! (field c relocs) (mmap 524288))
-      (set! (field c files) (view-as SourceFile (mmap 4096)))
-      (when (== (len (field c relocs)) 0) (body (return 9)))
-      (when (== (len (field c files)) 0) (body (return 9)))
-      (when (== (len (field c values)) 0) (body (return 9)))
+      (set! c.trace (equal mode "--mode=trace"))
+      (set! c.raw-release (equal mode "--mode=release"))
+      (set! c.release (or checked c.raw-release c.trace))
+      (set! c.syntax-only (or (equal mode "core") (equal mode "fmt")))
+      (set! c.source (mmap 2097152))
+      (set! c.nodes (view-as Node (mmap 5242880)))
+      (set! c.module-id (view-as u32 (mmap 1048576)))
+      (set! c.symbol (view-as u32 (mmap 1048576)))
+      (set! c.binding (view-as u32 (mmap 1048576)))
+      (set! c.names (view-as NameKey (mmap 1048576)))
+      (set! c.decl (view-as u32 (mmap 16384)))
+      (set! c.pc (view-as u64 (mmap 2097152)))
+      (set! c.calls (view-as Fixup (mmap 1048576)))
+      (set! c.locals (view-as Local (mmap 24576)))
+      (set! c.out o)
+      (set! c.count 1)
+      (set! c.proof-code (view-as Inst (mmap 216)))
+      (set! c.goals (view-as VC (mmap 100)))
+      (set! c.cert (view-as u64 (mmap 32768)))
+      (set! c.scratch (view-as u64 (mmap 32768)))
+      (set! c.values (view-as ProofSpan (mmap 8388608)))
+      (set! c.relocs (mmap 524288))
+      (set! c.files (view-as SourceFile (mmap 4096)))
+      (when (or (== (len c.relocs) 0) (== (len c.files) 0) (== (len c.values) 0))
+        (body
+          (return 9)))
       (let tokens (view-as Token (mmap 3145728)))
-      (when (or (== (len tokens) 0) (== (len (field o data)) 0)) (body (return 9)))
-      (when (== (len (field c source)) 0) (body (return 9)))
-      (when (== (len (field c nodes)) 0) (body (return 9)))
-      (when (== (len (field c module-id)) 0) (body (return 9)))
-      (when (== (len (field c symbol)) 0) (body (return 9)))
-      (when (== (len (field c binding)) 0) (body (return 9)))
-      (when (== (len (field c names)) 0) (body (return 9)))
-      (when (== (len (field c decl)) 0) (body (return 9)))
-      (when (== (len (field c pc)) 0) (body (return 9)))
-      (when (== (len (field c calls)) 0) (body (return 9)))
-      (when (== (len (field c locals)) 0) (body (return 9)))
-      (when (== (len (field c proof-code)) 0) (body (return 9)))
-      (when (== (len (field c goals)) 0) (body (return 9)))
-      (when (== (len (field c cert)) 0) (body (return 9)))
-      (when (== (len (field c scratch)) 0) (body (return 9)))
-      (set! (field c trace) trace)
+      (when
+        (or
+          (== (len tokens) 0)
+          (== (len o.data) 0)
+          (== (len c.source) 0)
+          (== (len c.nodes) 0)
+          (== (len c.module-id) 0)
+          (== (len c.symbol) 0)
+          (== (len c.binding) 0)
+          (== (len c.names) 0)
+          (== (len c.decl) 0)
+          (== (len c.pc) 0)
+          (== (len c.calls) 0)
+          (== (len c.locals) 0)
+          (== (len c.proof-code) 0)
+          (== (len c.goals) 0)
+          (== (len c.cert) 0)
+          (== (len c.scratch) 0))
+        (body
+          (return 9)))
       (when (!= (len view.source) 0) (body (return (portable-view c tokens view))))
       (var first u64 (- (argc) n))
       (let report (== first 3))
       (var stop u64 (argc))
       (when (not inspect)
         (body
-          (set! first (first-input c n))
+          (set! first (first-input c n command))
           (set! stop n)))
-      (when (and (< first stop) (not (or (equal mode "core") (equal mode "fmt"))))
+      (when (and (< first stop) (not c.syntax-only))
         (body
           (let option (argv first))
           (when (equal option "--std") (body (set! c.std 1)))
@@ -15548,7 +15546,8 @@
         (body
           (when (== first stop) (body (call explain-cli "no input files specified")))
           (return 1)))
-      (when (not (equal (argv first) "--manifest"))
+      (let manifest (equal (argv first) "--manifest"))
+      (when (not manifest)
         (body
           (for i first stop
             (body
@@ -15561,7 +15560,6 @@
       (let p (ref plan))
       (var count u64 (- stop first))
       (var selection (slice u8) "")
-      (let manifest (equal (argv first) "--manifest"))
       (var memory (mut-slice u8))
       (when (or manifest (!= c.std 0))
         (body
@@ -15632,8 +15630,7 @@
               (let digest (window memory 660612 32))
               (call sha256 key digest)
               (set! selection digest)))))
-      (let cache c.caching)
-      (when cache
+      (when c.caching
         (body
           (let slots (view-as CacheEntry (mmap 6144)))
           (when (< (len slots) 64) (body (return 9)))
@@ -15650,33 +15647,27 @@
       (when (and c.effects (not (specialize-effects c (view-as u8 tokens) false)))
         (body
           (return 4)))
-      (when cache
+      (when c.caching
         (body
           (when
             (not
-              (cache-prepare
-                (field c memo)
-                (field c cache-dir)
-                (field c nodes)
-                (field c symbol)
-                (field c source) release c.count c.templates mode selection c.pure-roots
+              (cache-prepare c.memo c.cache-dir c.nodes c.symbol c.source c.release
+                c.count c.templates mode selection c.pure-roots
                 (u8
                   (+ (+ (u64 c.strict) (* 2 (u64 c.invariants))) (* 4 (u64 c.effects))))
                 (mmap 33554432)))
             (body
               (return 8)))))
       (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
-      (when (equal mode "build")
+      (when checked
         (body
           (let scratch (mmap 2424832))
           (when (< (len scratch) 2424832) (body (return 9)))
-          (when (not (audit-native (window (field o data) 0 (field o used)) scratch))
+          (when (not (audit-native (window o.data 0 o.used) scratch))
             (body
               (var info (array u64 4))
               (let reason
-                (audit-diagnose
-                  (window (field o data) 0 (field o used)) scratch
-                  (window info 0 4)))
+                (audit-diagnose (window o.data 0 o.used) scratch (window info 0 4)))
               (call explain-verify (argv (+ n 1)) (window info 0 4))
               (when (and (>= reason 7) (<= reason 10))
                 (body
@@ -15699,11 +15690,9 @@
                                     "native verification failed for this function")))))
                           (set! fi (+ fi 1))))))))
               (return 8)))))
-      (when cache
+      (when c.caching
         (body
-          (when (not (cache-finish (field c memo) (field c cache-dir)))
-            (body
-              (return 8)))))
+          (when (not (cache-finish c.memo c.cache-dir)) (body (return 8)))))
       (return 0)))
 
   (fn send-output (params (o (ref Buffer))) u64
@@ -16513,20 +16502,17 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 282112) (steps 2305843009213693952))
+    (bounds (stack 282120) (steps 2305843009213693952))
 
     (body
       (let o c.out)
       (let mode (argv 1))
       (let format (equal mode "fmt"))
+      (let core (equal mode "core"))
       (let view (equal mode "audit"))
       (when (and format (!= (argc) 3))
         (body
           (call explain-cli "'fmt' expects exactly one input file")
-          (return 1)))
-      (when (>= first (argc))
-        (body
-          (call explain-cli "no input files specified")
           (return 1)))
       (for i first (argc)
         (invariant (<= i (argc)))
@@ -16563,12 +16549,12 @@
                           (return 4)))))
 
                   (set! c.count 1)
-                  (when (equal mode "core")
+                  (when core
                     (body
                       (set! c.size 0)
                       (set! c.file-count 0)))))))))
 
-      (when (and (or c.effects (!= c.pure-roots 0)) (not (equal mode "core")))
+      (when (and (or c.effects (!= c.pure-roots 0)) (not core))
         (body
           (call clear-row c)
           (set! c.buffered true)
