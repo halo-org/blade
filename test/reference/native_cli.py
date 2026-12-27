@@ -12,7 +12,7 @@ from time import perf_counter_ns
 if not __debug__:
     raise RuntimeError('Run without -O to enable test assertions')
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextmanager

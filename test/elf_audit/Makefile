@@ -1,6 +1,7 @@
 CC ?= cc
 CFLAGS ?= -O3
 BUILD := ../../build/elf_audit
+TEST := ../reference/test_elf_audit.py
 WARN := -std=c11 -Wall -Wextra -Werror -pedantic
 FREE := -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables
 LINK := -s -nostdlib -static -Wl,--build-id=none,-z,noseparate-code
@@ -50,11 +51,11 @@ $(BUILD)/san: $(AUDIT) | $(BUILD)
 	gcc $(WARN) $(SAN) main.c $(CORE) -o $@
 
 sanitize: $(BUILD)/san $(FIXTURES) $(BUILD)/peak
-	python3 test.py $(BUILD)/san $(BUILD)
+	python3 $(TEST) $(BUILD)/san $(BUILD)
 
 check: $(BUILD)/gcc $(BUILD)/clang sanitize
-	python3 test.py $(BUILD)/gcc $(BUILD)
-	python3 test.py $(BUILD)/clang $(BUILD)
+	python3 $(TEST) $(BUILD)/gcc $(BUILD)
+	python3 $(TEST) $(BUILD)/clang $(BUILD)
 
 test: check
 

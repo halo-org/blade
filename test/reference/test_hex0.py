@@ -152,7 +152,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--bootstrap"]:
         sys.stdout.buffer.write(bootstrap())
     elif sys.argv[1:] and not (len(sys.argv) == 3 and sys.argv[1] == "--compare"):
-        sys.exit("usage: python3 test/test_hex0.py [--bootstrap | --compare previous.hex]")
+        sys.exit(f"usage: python3 {sys.argv[0]} [--bootstrap | --compare previous.hex]")
     else:
         with workspace() as tmp:
             exe = write_exe(tmp / "hex0", bootstrap())
