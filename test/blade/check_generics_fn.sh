@@ -172,8 +172,8 @@ reject 8 "$cc" build --cache "$d/client" "$d/provider" -o "$d/rejected"
 reject 6 "$cc" audit --strict "$d/client" "$d/provider"
 reject 3 "$cc" build "$d/client" "$d/provider" "$d/provider" -o "$d/rejected"
 
-# Main also calls both operations directly. Keep those calls and declarations
-# identical; the concrete loops use the primitive expressions themselves.
+# Keep the leaf declarations and literal calls. Inline the callback uses,
+# including conditions whose right index mutates the left operand.
 iterators=test/blade/generic_iterators.blade
 "$cc" fmt "$iterators" >"$d/fmt"
 cmp "$iterators" "$d/fmt"
@@ -186,6 +186,7 @@ while IFS= read -r line; do
         *)
             for t in T A C; do replace " $t" ' u32'; done
             replace '(test ' '(> '
+            replace '(above (at ' '(> (at '
             replace '(step ' '(^ ' ;;
     esac
     printf '%s\n' "$line"
