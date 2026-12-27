@@ -155,6 +155,7 @@ streams() {
 }
 
 formats() {
+    native stream_properties 'stream and CIDR checks' 'property_checks property_replays property_rejected'
     native checksum 'streaming checksums' \
         'checksum_vectors checksum_prefixes checksum_splits checksum_controls'
     native json 'streaming JSON' 'json_images json_step_controls json_stack_controls'
@@ -178,6 +179,7 @@ tokens() {
 }
 
 kdf() {
+    native packet_properties 'signed packet logs' 'property_checks property_replays'
     native sha512 'SHA-512 and SHA-384' 'sha512_vectors sha512_mutations sha512_splits sha512_invalid_lengths
         sha512_trace_pairs sha512_ct_images sha512_controls'
     native kdf 'PBKDF2, HMAC and HKDF' 'kdf_pb_vectors kdf_mac_vectors kdf_hk_vectors kdf_max_outputs
@@ -370,7 +372,7 @@ if [ "${1:-}" = --full ]; then
     for suite in projections diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
-        std_full bytes sort_u64 timer opaque btree property bytering scoreboard compiler_units; do
+        std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties bytering scoreboard compiler_units; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases test/runner/language.cases; do

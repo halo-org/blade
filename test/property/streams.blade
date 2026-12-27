@@ -1,0 +1,369 @@
+(module StreamProperty
+  (export main)
+  (import Sha256 Sha512 Hmac Hkdf ChaCha20 AeadStream NetAddr Generators PropertyCli)
+
+  (struct Result
+    (name (slice u8))
+    (expected u64)
+    (actual u64))
+
+  (const Edges
+    (array u8 18)
+    (items 0 1 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129))
+
+  (fn equal (params (label (slice u8)) (want (slice u8)) (got (slice u8))) Result
+    (uses (read label want got))
+
+    (body
+      (let n (len want))
+      (when (!= n (len got)) (body (return (Result label n (len got)))))
+      (assert (<= n 516))
+      (for i 0 n
+        (body
+          (when (!= (at want i) (at got i))
+            (body
+              (return (Result label (at want i) (at got i)))))))
+
+      (return (Result label n n))))
+
+  (fn hashes (params (data (slice u8)) (parts (slice u64))) Result
+    (uses (read data parts))
+
+    (body
+      (let n (len data))
+      (let split (select (< n 64) (u64 0) (u64 64)))
+      (var expected (array u8 32))
+      (var actual (array u8 32))
+      (call digest data expected)
+      (call digest-prefixed
+        (window data 0 split)
+        (window data split (- n split)) actual)
+      (let sha (equal "sha256" expected actual))
+      (when (!= sha.expected sha.actual) (body (return sha)))
+      (var whole (array u8 64))
+      (when (not (sha512 data whole)) (body (return (Result "sha512" 1 0))))
+      (let count (len parts))
+      (assert (<= count 4))
+      (var cut u64 0)
+      (for i 0 count
+        (body
+          (set! cut (+ cut (at parts i)))
+          (var joined (array u8 64))
+          (let prefix (window data 0 cut))
+          (let suffix (window data cut (- n cut)))
+          (when (not (sha512-prefixed prefix suffix joined))
+            (body
+              (return (Result "sha512" 1 0))))
+          (let check (equal "sha512" whole joined))
+          (when (!= check.expected check.actual) (body (return check)))))
+
+      (return sha)))
+
+  (fn authenticators (params (key (slice u8)) (data (slice u8))) Result
+    (uses (read key data))
+
+    (body
+      (var tag (array u8 32))
+      (call hmac-sha256 key data tag)
+      (let full (hmac-verify key data tag))
+      (when (!= full 1) (body (return (Result "hmac" 1 full))))
+      (let short (hmac-verify-128 key data (window tag 0 16)))
+      (when (!= short 1) (body (return (Result "hmac" 1 short))))
+      (for i 0 32
+        (body
+          (let original (at tag i))
+          (put tag i (^ original 1))
+          (let accepted (hmac-verify key data tag))
+          (when (!= accepted 0) (body (return (Result "hmac" 0 accepted))))
+          (put tag i original)))
+
+      (var prk (array u8 32))
+      (when (not (hkdf-extract key data prk)) (body (return (Result "hkdf" 1 0))))
+      (let extracted (equal "hkdf" tag prk))
+      (when (!= extracted.expected extracted.actual) (body (return extracted)))
+      (var combined (array u8 65))
+      (var derived (array u8 65))
+      (when (not (hkdf-sha256 key data "context" combined))
+        (body
+          (return (Result "hkdf" 1 0))))
+      (when (not (hkdf-expand prk "context" derived))
+        (body
+          (return (Result "hkdf" 1 0))))
+      (return (equal "hkdf" combined derived))))
+
+  (fn crypt (params (key (slice u8)) (data (slice u8)) (out (mut-slice u8))) bool
+    (meta ct true)
+    (uses (read key data) (write out))
+
+    (body
+      (return (chacha20-xor key 0 "nonce-000001" data out))))
+
+  (fn chunks (params (key (slice u8)) (data (slice u8)) (parts (slice u64))) Result
+    (uses (read key data parts))
+
+    (body
+      (var cipher (array u8 516))
+      (let wire (window cipher 0 (len data)))
+      (when (not (crypt key data wire)) (body (return (Result "chacha20" 1 0))))
+      (var output (array u8 516))
+      (var pos u64 0)
+      (let count (len parts))
+      (assert (<= count 4))
+      (for i 0 count
+        (body
+          (set! pos (+ pos (at parts i)))
+          (let src (window wire 0 pos))
+          (let dst (window output 0 pos))
+          (when (not (crypt key src dst)) (body (return (Result "chacha20" 1 0))))
+          (let got (equal "chacha20" (window data 0 pos) dst))
+          (when (!= got.expected got.actual) (body (return got)))))
+
+      (return (equal "chacha20" data (window output 0 pos)))))
+
+  (fn records
+    (params (key (slice u8)) (salt (slice u8)) (data (slice u8)) (parts (slice u64)))
+    Result
+    (uses (read key salt data parts))
+
+    (body
+      (var tx (array u8 45))
+      (var rx (array u8 45))
+      (when (not (stream-init tx key salt true)) (body (return (Result "stream" 1 0))))
+      (when (not (stream-init rx key salt false)) (body (return (Result "stream" 1 0))))
+      (var recovered (array u8 516))
+      (var wire (array u8 153))
+      (var before (array u8 45))
+      (var pos u64 0)
+      (let count (len parts))
+      (assert (<= count 4))
+      (for i 0 count
+        (body
+          (let size (at parts i))
+          (let final (== (+ i 1) count))
+          (let frame (window wire 0 (+ size 24)))
+          (let input (window data pos size))
+          (when (not (stream-seal tx input final frame))
+            (body
+              (return (Result "stream" 1 0))))
+          (let control (+ (* 2 i) (u64 final)))
+          (when (!= (at wire 0) size)
+            (body
+              (return (Result "stream" size (at wire 0)))))
+          (when (!= (at wire 4) control)
+            (body
+              (return (Result "stream" control (at wire 4)))))
+          (when final
+            (body
+              (for j 0 45
+                (body
+                  (put before j (at rx j))))))
+          (let plain (window recovered pos size))
+          (when (not (stream-open rx frame plain))
+            (body
+              (return (Result "stream" 1 0))))
+          (set! pos (+ pos size))))
+
+      (when (not (stream-finish rx)) (body (return (Result "stream" 1 0))))
+      (when (not (stream-finish tx)) (body (return (Result "stream" 1 0))))
+      (let size (at parts (- count 1)))
+      (let n (u64 (+ 24 size)))
+      (assert (<= n 153))
+      (for j 0 n
+        (body
+          (var reader (array u8 45))
+          (for k 0 45
+            (body
+              (put reader k (at before k))))
+
+          (var out (array u8 129))
+          (for k 0 129
+            (body
+              (put out k 165)))
+
+          (let saved (at wire j))
+          (put wire j (^ saved 1))
+          (let ok (stream-open reader (window wire 0 n) (window out 0 size)))
+          (when ok (body (return (Result "stream" 0 1))))
+          (for k 0 129
+            (body
+              (let expected (select (< k size) (u8 0) (u8 165)))
+              (when (!= expected (at out k))
+                (body
+                  (return (Result "stream" expected (at out k)))))))
+
+          (for k 0 45
+            (body
+              (when (!= (at reader k) 0) (body (return (Result "stream" 0 1))))))
+
+          (put wire j saved)))
+
+      (return (equal "stream" data (window recovered 0 pos)))))
+
+  (fn ip (params (family u64) (hi u64) (lo u64) (width u64)) Result
+
+    (body
+      (let length (select (== family 4) (u64 32) (u64 128)))
+      (var address Address)
+      (set! address.family family)
+      (set! address.bits length)
+      (set! address.hi hi)
+      (set! address.lo lo)
+      (var out (array u8 45))
+      (let size (format-ip (ref address) out))
+      (let host (parse-ip (window out 0 size)))
+      (when (!= host.family family) (body (return (Result "ip" family host.family))))
+      (when (!= host.bits length) (body (return (Result "ip" length host.bits))))
+      (when (!= host.hi hi) (body (return (Result "ip" hi host.hi))))
+      (when (!= host.lo lo) (body (return (Result "ip" lo host.lo))))
+      (set! address.bits width)
+      (let n (format-cidr (ref address) out))
+      (let network (parse-cidr (window out 0 n)))
+      (when (!= network.family family)
+        (body
+          (return (Result "cidr" family network.family))))
+      (when (!= network.bits width) (body (return (Result "cidr" width network.bits))))
+      (let clear (- length width))
+      (let low
+        (select (>= clear 64) (u64 0) (& lo (<< (u64 0xffffffffffffffff) clear))))
+      (let high
+        (select
+          (<= clear 64) hi
+          (select
+            (== clear 128)
+            (u64 0)
+            (& hi (<< (u64 0xffffffffffffffff) (- clear 64))))))
+      (when (!= network.hi high) (body (return (Result "cidr" high network.hi))))
+      (when (!= network.lo low) (body (return (Result "cidr" low network.lo))))
+      (return (Result "cidr" 1 (u64 (cidr-contains (ref network) (ref host)))))))
+
+  (fn compare (params (seed u64) (parts (slice u64))) Result
+    (uses (read parts))
+
+    (body
+      (let count (len parts))
+      (when (== count 0) (body (return (Result "" 0 0))))
+      (var g Generator (Generator seed))
+      (var key (array u8 32))
+      (var salt (array u8 32))
+      (var message (array u8 516))
+      (call gen-bytes (ref g) key)
+      (call gen-bytes (ref g) salt)
+      (var size u64 0)
+      (assert (<= count 4))
+      (for i 0 count
+        (body
+          (set! size (+ size (at parts i)))))
+
+      (let data (window message 0 size))
+      (call gen-bytes (ref g) data)
+      (let v4 (ip 4 0 (gen-u64 (ref g) 0 0xffffffff) (% size 33)))
+      (when (!= v4.expected v4.actual) (body (return v4)))
+      (let hi (next-u64 (ref g)))
+      (let v6 (ip 6 hi (next-u64 (ref g)) (% size 129)))
+      (when (!= v6.expected v6.actual) (body (return v6)))
+      (let sha (hashes data parts))
+      (when (!= sha.expected sha.actual) (body (return sha)))
+      (let mac (authenticators key data))
+      (when (!= mac.expected mac.actual) (body (return mac)))
+      (let xor (chunks key data parts))
+      (when (!= xor.expected xor.actual) (body (return xor)))
+      (return (records key salt data parts))))
+
+  (fn without (params (seed u64) (parts (slice u64)) (skip u64) (trial (mut-slice u64)))
+    bool
+    (uses (read parts) (write trial))
+
+    (body
+      (let count (u64 (- (len parts) 1)))
+      (assert (<= count 3))
+      (for j 0 count
+        (body
+          (put trial j (at parts (select (< j skip) j (+ j 1))))))
+
+      (let test (compare seed (window trial 0 count)))
+      (return (== test.expected test.actual))))
+
+  (fn shrink (params (seed u64) (parts (array u64 4))) u64
+    (uses (write parts))
+
+    (body
+      (var trial (array u64 4))
+      (for width 1 4
+        (body
+          (for mask 1 15
+            (body
+              (var n u64 0)
+              (for i 0 4
+                (body
+                  (when (!= (& mask (<< 1 i)) 0)
+                    (body
+                      (put trial n (at parts i))
+                      (set! n (+ n 1))))))
+
+              (when (== n width)
+                (body
+                  (let test (compare seed (window trial 0 n)))
+                  (when (!= test.expected test.actual)
+                    (body
+                      (for i 0 4
+                        (body
+                          (put parts i (at trial i))))
+
+                      (return n)))))))))
+
+      (return 4)))
+
+  (fn first-failure (params (single bool) (seed u64) (parts (array u64 4))) u64
+    (uses (write parts))
+
+    (body
+      (for k 1 257
+        (body
+          (let value (select single seed k))
+          (var g Generator (Generator value))
+          (for i 0 4
+            (body
+              (put parts i (at Edges (gen-u64 (ref g) 0 17)))))
+
+          (let test (compare value parts))
+          (when (!= test.expected test.actual) (body (return k)))
+          (when single (body (return 0)))))
+
+      (return 0)))
+
+  (fn report (params (seed u64) (parts (array u64 4))) unit
+    (uses linux (write parts))
+
+    (body
+      (let n (u64 (shrink seed parts)))
+      (let trace (window parts 0 n))
+      (var trial (array u64 4))
+      (assert (<= n 4))
+      (for i 0 n
+        (body
+          (assert (without seed trace i trial))))
+
+      (let fail (compare seed trace))
+      (call report-failure fail.name seed fail.expected fail.actual)
+      (call report-text " initial=empty trace:")
+      (for i 0 n
+        (body
+          (call report-number " chunk " (at trace i))))
+
+      (call report-text "\n")
+      (return unit)))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (let args (replay-args))
+      (when (not args.valid) (body (return 2)))
+      (var parts (array u64 4))
+      (let first (first-failure args.single args.seed parts))
+      (when (== first 0) (body (return 0)))
+      (let seed (select args.single args.seed first))
+      (call report seed parts)
+      (return 1))))

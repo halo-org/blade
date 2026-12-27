@@ -1,0 +1,134 @@
+(module PacketProperty
+  (export main)
+  (import Generators PropertyCli Noise X25519 Ed25519 ChaCha20)
+
+  (const Alice (slice u8) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+  (const Bob (slice u8) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+  (fn cross-check (params (key (slice u8)) (block (array u8 64)) (stream (array u8 64)))
+    bool
+    (meta ct true)
+    (uses (read key) (write block stream))
+
+    (body
+      (var zero (array u8 64))
+      (call chacha20-block key 1 "nonce-000002" block)
+      (return (chacha20-xor key 1 "nonce-000002" zero stream))))
+
+  (fn handshake (params (a (array u8 193)) (b (array u8 193))) bool
+    (uses (write a b))
+
+    (body
+      (var g Generator (Generator 0xd514040d6541a22a))
+      (var ap (array u8 32))
+      (var bp (array u8 32))
+      (call x25519-base Alice ap)
+      (call x25519-base Bob bp)
+      (var ae (array u8 32))
+      (var be (array u8 32))
+      (call gen-bytes (ref g) ae)
+      (call gen-bytes (ref g) be)
+      (when (not (noise-init a true Alice bp ae "0123456789abcdef0123456789abcdef"))
+        (body
+          (return false)))
+      (when (not (noise-init b false Bob ap be "0123456789abcdef0123456789abcdef"))
+        (body
+          (return false)))
+      (var wire (array u8 48))
+      (when (not (noise-first a wire)) (body (return false)))
+      (when (not (noise-accept b wire)) (body (return false)))
+      (when (not (noise-reply b wire)) (body (return false)))
+      (when (not (noise-complete a wire)) (body (return false)))
+      (return true)))
+
+  (fn packet
+    (params (a (array u8 193)) (b (array u8 193)) (seed u64) (plain (mut-slice u8)))
+    bool
+    (uses (write a b plain))
+
+    (body
+      (var g Generator (Generator seed))
+      (var wire (array u8 48))
+      (call gen-bytes (ref g) plain)
+      (var block (array u8 64))
+      (var stream (array u8 64))
+      (when (not (cross-check plain block stream)) (body (return false)))
+      (for i 0 64
+        (body
+          (when (!= (at block i) (at stream i)) (body (return false)))))
+
+      (when (not (noise-seal a plain wire)) (body (return false)))
+      (var copy (array u8 193))
+      (for i 0 193
+        (body
+          (put copy i (at b i))))
+
+      (var out (array u8 32))
+      (let index (% seed 48))
+      (let saved (at wire index))
+      (put wire index (^ saved 1))
+      (when (noise-open copy wire out) (body (return false)))
+      (for i 0 193
+        (body
+          (when (!= (at copy i) 0) (body (return false)))))
+
+      (put wire index saved)
+      (when (not (noise-open b wire out)) (body (return false)))
+      (for j 0 32
+        (body
+          (when (!= (at plain j) (at out j)) (body (return false)))))
+
+      (return true)))
+
+  (fn signed-log (params (data (mut-slice u8))) bool
+    (uses (write data))
+
+    (body
+      (var pk (array u8 32))
+      (var sig (array u8 64))
+      (let seed "test-only-ed25519-seed-000000000")
+      (when (not (ed25519-public-key seed pk)) (body (return false)))
+      (when (not (ed25519-sign seed data sig)) (body (return false)))
+      (when (not (ed25519-verify pk data sig)) (body (return false)))
+      (for n 0 64
+        (body
+          (when (ed25519-verify pk data (window sig 0 n)) (body (return false)))))
+
+      (put data 0 (^ 1 (at data 0)))
+      (return (not (ed25519-verify pk data sig)))))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (let args (replay-args))
+      (when (not args.valid) (body (return 2)))
+      (var a (array u8 193))
+      (var b (array u8 193))
+      (when (not (handshake a b))
+        (body
+          (call report-failure "noise-init" 1 1 0)
+          (return 1)))
+      (var messages (array u8 8192))
+      (let inside (and (> args.seed 0) (<= args.seed 256)))
+      (let limit (select args.single (select inside args.seed (u64 1)) (u64 256)))
+      (for i 0 256
+        (body
+          (when (< i limit)
+            (body
+              (let seed (select (and args.single (not inside)) args.seed (+ i 1)))
+              (when (not (packet a b seed (window messages (* i 32) 32)))
+                (body
+                  (call report-failure "noise" seed 1 0)
+                  (return 1)))))))
+
+      (call noise-close a)
+      (call noise-close b)
+      (when (not (signed-log (window messages 0 (* 32 limit))))
+        (body
+          (call report-failure "ed25519" (select args.single args.seed (u64 256)) 1 0)
+          (return 1)))
+      (return 0))))
