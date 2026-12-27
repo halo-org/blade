@@ -2,7 +2,17 @@
   (export pipeline-checks)
   (import Process NativeTest LibraryCases BootFiles FdIo)
 
-  (const std
+  (const SyscallFailure u64 46)
+
+  (const ControlCount u64 12)
+
+  (const ProofFailure u64 6)
+
+  (const SyntaxFailure u64 3)
+
+  (const TypeFailure u64 4)
+
+  (const standard-inputs
     (slice u8)
     "src/std/system/linux.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade test/blade/support.blade test/blade/stdlib/std.blade")
 
@@ -10,82 +20,83 @@
     (slice u8)
     "src/lex.blade src/parse.blade src/fmt.blade src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade src/opt.blade src/x64.blade src/elf64.blade src/tval.blade test/blade/support.blade test/blade/compiler/pipeline.blade")
 
-  (fn program (params (s (ref Launch)) (expr (slice u8))) unit
-    (uses linux (read s expr))
+  (fn program (params (session (ref Launch)) (expression (slice u8))) unit
+    (uses linux (read session expression))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
     (body
       (save
-        (path s "@/input")
+        (path session "@/input")
         (join
           "(module Case (export main) (import) (fn main (params) u64 (bounds (stack 64) (heap 0) (steps 64)) (body (return "
-          (join expr "))))\n")))))
+          (join expression "))))\n")))))
 
-  (fn denied (params (s (ref Launch)) (command (slice u8)) (expected u64)) unit
-    (uses linux (write s) (read command))
+  (fn denied (params (session (ref Launch)) (command (slice u8)) (expected u64)) unit
+    (uses linux (write session) (read command))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
     (body
-      (execute s
+      (execute session
         (args command "--certificate=@/bad.btv @/input -o @/rejected") expected)
-      (no-output s (path s "@/rejected"))
-      (no-output s (path s "@/bad.btv"))))
+      (no-output session (path session "@/rejected"))
+      (no-output session (path session "@/bad.btv"))))
 
-  (fn roundtrip (params (s (ref Launch)) (compiler (slice u8)) (mode (slice u8)))
+  (fn roundtrip (params (session (ref Launch)) (compiler (slice u8)) (mode (slice u8)))
     (slice u8)
-    (uses linux (write s) (read compiler mode))
+    (uses linux (write session) (read compiler mode))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
     (body
-      (build-image s (args compiler std) "@/std")
+      (build-image session (args compiler standard-inputs) "@/std")
       (let file (join "@/" (join mode ".roundtrip")))
-      (execute s (args "@/std" file) 0)
-      (require s (same (load (path s file)) "Blade") "round trip")
-      (return (join s.output ""))))
+      (execute session (args "@/std" file) 0)
+      (require session (same (load (path session file)) "Blade") "round trip")
+      (return (join session.output ""))))
 
-  (fn pipeline-checks (params (s (ref Launch))) unit
-    (uses linux (write s))
+  (fn pipeline-checks (params (session (ref Launch))) unit
+    (uses linux (write session))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (body
-      (let expected (roundtrip s "@/bin/blade_rel build" "build"))
-      (let n (decimal expected))
-      (need (> n 0) "standard checks")
+      (let expected (roundtrip session "@/bin/blade_rel build" "build"))
+      (let standard-count (decimal expected))
+      (need (> standard-count 0) "standard checks")
       (let (mut total) 0)
-      (for i 0 2
+      (for tier 0 2
         (body
-          (let mode (select (== i 0) "dev" "release"))
-          (let cc (select (== i 0) "@/bin/blade1" "@/bin/blade_rel"))
-          (let raw (args cc (join "--internal-" mode)))
-          (let cert (args cc (select (== i 0) "--internal-dev" "build")))
-          (require s (same (roundtrip s raw mode) expected) mode)
-          (build-image s (args raw stages) "@/pipeline")
-          (feed s "@/pipeline" (load "test/blade/compiler/pipeline.blade") 0)
-          (let count (decimal s.output))
-          (require s (> count 0) "pipeline checks")
+          (let mode (select (== tier 0) "dev" "release"))
+          (let compiler (select (== tier 0) "@/bin/blade1" "@/bin/blade_rel"))
+          (let raw (args compiler (join "--internal-" mode)))
+          (let certified (args compiler (select (== tier 0) "--internal-dev" "build")))
+          (require session (same (roundtrip session raw mode) expected) mode)
+          (build-image session (args raw stages) "@/pipeline")
+          (feed session "@/pipeline" (load "test/blade/compiler/pipeline.blade") 0)
+          (let count (decimal session.output))
+          (require session (> count 0) "pipeline checks")
           (need
-            (write-str 1 (args (join mode ":") (join "std=" (number n))))
+            (write-str 1 (args (join mode ":") (join "std=" (number standard-count))))
             "pipeline report")
           (count-field " pipeline=" count)
-          (set! total (+ total n count))
-          (save (path s "@/input") "(module Broken")
-          (denied s cert 3)
-          (program s "missing")
-          (denied s cert 4)
-          (program s "(/ 3 0)")
-          (denied s cert 6)
-          (program s "(+ 18446744073709551615 1)")
-          (denied s cert 6)
-          (program s "(syscall1 257 0)")
-          (execute s (args raw "@/input -o @/rejected") 46)
-          (no-output s (path s "@/rejected"))
-          (program s "(+ 3 6)")
+          (set! total (+ total standard-count count))
+          (save (path session "@/input") "(module Broken")
+          (denied session certified SyntaxFailure)
+          (program session "missing")
+          (denied session certified TypeFailure)
+          (program session "(/ 3 0)")
+          (denied session certified ProofFailure)
+          (program session "(+ 18446744073709551615 1)")
+          (denied session certified ProofFailure)
+          (program session "(syscall1 257 0)")
+          (execute session (args raw "@/input -o @/rejected") SyscallFailure)
+          (no-output session (path session "@/rejected"))
+          (program session "(+ 3 6)")
           (let image (join "@/" mode))
-          (let btv (join image ".btv"))
-          (execute s
-            (args cert (args (join "--certificate=" btv) (args "@/input -o" image))) 0)
-          (fresh s (path s btv))
-          (execute s image 9)))
+          (let certificate (join image ".btv"))
+          (execute session
+            (args certified
+              (args (join "--certificate=" certificate) (args "@/input -o" image))) 0)
+          (fresh session (path session certificate))
+          (execute session image 9)))
 
       (need (write-str 1 (join "native checks=" (number total))) "pipeline report")
-      (count-field " controls=" 12))))
+      (count-field " controls=" ControlCount))))
