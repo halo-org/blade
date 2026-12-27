@@ -118,6 +118,13 @@ cat "$tmp/compiler" "$tmp/src" "$tmp/dev" >"$tmp/cut"
 reject 3 "$@" <"$tmp/cut"
 cat "$tmp/input" "$tmp/dev" >"$tmp/extra"
 reject 3 "$@" <"$tmp/extra"
+# Templates carry no evidence. A purported verified template is malformed.
+{
+    cat "$tmp/compiler"
+    printf '%s\n' 'template Bad.fn (verified)'
+    cat "$tmp/src" "$tmp/dev" "$tmp/release"
+} >"$tmp/template"
+reject 3 "$@" <"$tmp/template"
 # Missing bounds and duplicate ranks must not change the report silently.
 grep -Fv '  bounds [unproved] (steps ' "$tmp/compiler" >"$tmp/weak"
 cat "$tmp/src" "$tmp/dev" "$tmp/release" >>"$tmp/weak"
