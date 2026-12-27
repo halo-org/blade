@@ -105,4 +105,47 @@ done
 format=table cache=yes
 stripped ./bench/scoreboard.sh --samples 1 --cache >"$d/output"
 validate <"$d/output"
+
+# Use a private copy for the stack controls. Run only the short workload,
+# so the schema test doesn't need GCC or the full suite's 800 MB input.
+fixture=$d/bench/blade
+mkdir -p "$fixture"
+cp bench/run_native.sh bench/metrics.sh "$d/bench/"
+cp bench/blade/checksums.txt bench/blade/mini_compile.blade "$fixture/"
+ln -s "$PWD/bench/blade/native" "$fixture/native"
+ln -s "$PWD/bench/blade/lib" "$fixture/lib"
+case $bin in /*) cc=$bin/blade_rel ;; *) cc=$PWD/$bin/blade_rel ;; esac
+native() { BLADE_REL=$cc stripped "$d/bench/run_native.sh" --trials 1 --workload "$@" >"$d/output"; }
+for mode in raw checked; do
+    set -- mini_compile
+    if [ "$mode" = checked ]; then set -- "$@" --checked; fi
+    native "$@"
+    grep -Eq "Native: .*[(]$mode" "$d/output"
+    grep -Exq 'mini_compile +[1-9][0-9]* +[0-9]+[.][0-9]{6} c8e78958eef6414b' "$d/output"
+    grep -Fxq '1/1 checksums verified' "$d/output"
+    rows=$((rows+1))
+done
+grep -v '^mini_compile ' bench/blade/checksums.txt >"$fixture/checksums.txt"
+printf 'mini_compile 0000000000000000\n' >>"$fixture/checksums.txt"
+expect_status 1 native mini_compile --checked 2>"$d/log"
+grep -Fq 'expected mini_compile 0000000000000000' "$d/log"
+[ ! -s "$d/output" ]
+cp bench/blade/checksums.txt "$fixture/"
+
+"$cc" build bench/blade/byte_scan.blade bench/blade/native/byte_scan.blade \
+    bench/blade/lib/*.blade -o "$d/scan"
+verify_both 0 "$d/scan"
+for name in byte_scan mini_compile; do
+    case $name in byte_scan) fn=classify ;; mini_compile) fn=register_id ;; esac
+    lower_bound "$fn" stack <"bench/blade/$name.blade" >"$fixture/$name.blade"
+    native "$name" --checked --compare-c 2>"$d/log"
+    grep -Fq 'native CFG peak requires' "$d/log"
+    grep -Exq "$name +refused +- +- +- +-" "$d/output"
+    grep -Fxq '0/1 checksums verified, 1 refused' "$d/output"
+    rows=$((rows+1))
+done
+# A compiler error other than an audit refusal must publish no table.
+: >"$fixture/mini_compile.blade"
+expect_status 1 native mini_compile --checked 2>"$d/log"
+[ ! -s "$d/output" ]
 printf 'scoreboard_rows=%d\n' "$rows"
