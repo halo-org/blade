@@ -3,14 +3,16 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
+mutation_groups='mutations mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri'
 case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
     1:--cli) groups='cli_checks' ;;
     1:--proof-cache-bench) groups='proof_benchmark' ;;
+    1:--mutations) groups=$mutation_groups ;;
     *:--witness) groups= ;;
-    1:--full) groups='core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
-                     audits caches replay schedules compiler mutations stdlib_mutations parity targets checksums' ;;
-    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
+    1:--full) groups="core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
+                     audits caches replay schedules compiler $mutation_groups parity targets checksums" ;;
+    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--mutations|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
 esac
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
@@ -280,12 +282,6 @@ mutations() {
     run 'mutation witnesses' 'mutation_witnesses mutation_controls' "$tmp/witness" "$tmp/witnesses"
 }
 
-stdlib_mutations() {
-    build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
-        test/blade/support.blade test/runner/process.blade test/mutation/campaign.blade -o "$tmp/campaign"
-    run 'stdlib mutation kills' 'stdlib_test_kills stdlib_proof_kills' "$tmp/campaign" "$tmp/stdlib-mutants"
-}
-
 compiler() {
     native verify_seed 'seed simulator' undefined_flag_controls
     native seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
@@ -367,11 +363,21 @@ build/blade_rel build src/std/encoding/io.blade src/std/system/fd_io.blade test/
     test/runner/process.blade test/runner/boot_files.blade test/runner/workspace.blade \
     test/runner/fixtures.blade test/runner/tree.blade test/runner/syntax.blade test/runner/parity/*.blade -o "$tmp/matrix"
 set -f
+if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
+    build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
+        test/blade/support.blade test/runner/process.blade test/mutation/campaign.blade -o "$tmp/campaign"
+fi
 jobs=
 for group in $groups; do
     (
         total=0
-        "$group"
+        case $group in
+            mutate_*)
+                suite=${group#mutate_}
+                run "$suite mutation kills" 'stdlib_test_kills stdlib_proof_kills' "$tmp/campaign" "$tmp/$group" "$suite"
+                if [ "$groups" = "$mutation_groups" ]; then printf '%s\n' "$output"; fi ;;
+            *) "$group" ;;
+        esac
         printf '%s\n' "$total" >"$tmp/$group.count"
     ) >"$tmp/$group.out" 2>"$tmp/$group.err" &
     jobs="$jobs $!:$group"
