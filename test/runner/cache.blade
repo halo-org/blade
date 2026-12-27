@@ -756,6 +756,128 @@
       (no-output s (path s "@/resident/Base.biface"))
       (return unit)))
 
+  (const meter-inputs
+    (slice u8)
+    "@/meter.blade @/client.blade @/wc.blade @/host.blade @/host_data.blade @/host_mem.blade @/replay.blade @/io.blade @/generators.blade @/property_cli.blade")
+
+  (fn meter-project (params (s (ref Launch)) (original (slice u8))) unit
+    (uses linux (read s original))
+    (bounds (stack 65536) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (copy-files
+        "examples/wc.blade src/std/system/host.blade src/std/system/host_data.blade src/std/system/host_mem.blade src/std/encoding/io.blade src/std/testing/generators.blade src/std/testing/property_cli.blade"
+        s.directory)
+      (write-file s "@/replay.blade" (load "src/std/entry/host_mem.blade"))
+      (write-file s "@/client.blade"
+        (replacement
+          (load "test/property/teaching.blade") "Client u64 0" "Client u64 2"))
+      (write-file s "@/meter.blade" original)))
+
+  (fn discover-tick (params (s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (let target (args "Meters.tick" meter-inputs))
+      (let (mut rows) (Cursor (load "test/runner/fixtures/meter.queries")))
+      (for i 0 6
+        (body
+          (let flag (rest (split (ref rows) 10) 2))
+          (exact-output s
+            (args cc (args "inspect" (args flag target)))
+            (section (ref rows)))
+          (add-checks t 1)))
+
+      (need (== (len rows.data) 0) "unexpected meter query")))
+
+  (fn optimize-tick
+    (params (dir (slice u8)) (t (ref Tally)) (cc (slice u8)) (code (slice u8))) unit
+    (uses linux (write t) (read dir cc code))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let (mut session) (type Launch))
+      (let s (ref session))
+      (start s dir)
+      (let original (source "examples/meter/meter.blade"))
+      (let file "@/meter.blade")
+      (meter-project s original.data)
+      (let inputs (sources dir "" ""))
+      (let entries (len (directory-data dir)))
+      (discover-tick s t cc)
+      (let audit (args cc (args "audit --status" meter-inputs)))
+      (let cost (args cc (args "cost" meter-inputs)))
+      (execute s audit 0)
+      (let claims (join s.output ""))
+      (require s
+        (has claims
+          "export fn Meters.tick\n  bounds [unproved] (stack 24)\n  bounds [unproved] (steps 15)\n  ensures [unproved] (== result (< (value (old meter)) 100))")
+        "meter audit")
+      (execute s cost 0)
+      (let budgets (join s.output ""))
+      (require s
+        (exact-line budgets
+          "(cost Meters.tick (frame 2) (stack (bound 24) (peak 24) (spare 0)) (heap (bound 0) (charged 0) (inferred 0) (spare 0)) (steps (bound 15) (charged 15) (inferred 15) (spare 0)))")
+        "meter budget")
+      (let command (args cc (args "session" (args meter-inputs "-o @/mutant"))))
+      (let other-tier (select (same cc dev) release dev))
+      (let clean (args other-tier (args "build" meter-inputs)))
+      (let request "(build)\n")
+      (let rebuilt "(ok rebuilt)\n")
+      (let peer (open-peer s command))
+      (exchange s peer request rebuilt)
+      (build-image s clean "@/clean")
+      (same-file s "@/clean" "@/mutant")
+      (verify-both s "@/mutant" 0)
+      (exact-output s "@/mutant" "")
+      (let baseline (read-file s "@/clean"))
+      (let changed (replace-function-body original "tick" code))
+      (write-file s file changed)
+      (canonical s file)
+      (exchange s peer request rebuilt)
+      (exact-output s audit claims)
+      (exact-output s cost budgets)
+      (verify-both s "@/mutant" 0)
+      (exact-output s "@/mutant" "")
+      (let candidate (read-file s "@/mutant"))
+      (need (not (same baseline candidate)) "tick swap did not change the ELF")
+      (build-image s clean "@/clean")
+      (same-file s "@/clean" "@/mutant")
+      (write-file s file
+        (replacement changed "(<= meter.ticks 99)" "(< meter.ticks 99)"))
+      (exchange s peer request rebuilt)
+      (verify-both s "@/mutant" 0)
+      (exact-output s audit claims)
+      (exact-output s cost budgets)
+      (let deletions (verify-witness s "meter" "1f755e expected=1 actual=0"))
+      (need (== deletions 3) "meter witness minimality")
+      (set! t.controls (+ t.controls 1))
+      (write-file s file changed)
+      (exchange s peer request rebuilt)
+      (equal t candidate (read-file s "@/mutant") "restored tick")
+      (write-file s file (replacement changed "(stack 24)" "(stack 23)"))
+      (exchange s peer request "")
+      (close-peer s peer 8)
+      (stderr-has s "error[E008]: session native verification failed")
+      (equal t candidate (read-file s "@/mutant") "bad budget replaced good image")
+      (feed s (replacement command "@/mutant" "@/denied") request 8)
+      (stderr-has s "error[E008]: session native verification failed")
+      (no-output s (path s "@/denied"))
+      (set! t.controls (+ t.controls 2))
+      (write-file s file original.data)
+      (let recovery (open-peer s command))
+      (exchange s recovery request rebuilt)
+      (exchange s recovery request "(ok unchanged)\n")
+      (close-peer s recovery 0)
+      (equal t baseline (read-file s "@/mutant") "recovered baseline")
+      (verify-both s "@/mutant" 0)
+      (exact-output s "@/mutant --hex 1f755e" "")
+      (remove (path s "@/mutant"))
+      (remove (path s "@/clean"))
+      (equal t inputs (sources dir "" "") "unexpected sidecar")
+      (need (== entries (len (directory-data dir))) "hidden sidecar")))
+
   (fn cache-suite (params (s (ref Launch)) (timed bool)) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -774,8 +896,13 @@
       (chain s t timed)
       (resident s t)
       (replay-edits s t)
+      (fixtures s "test/runner/fixtures/teaching.bodies")
+      (let body-text (read-file s "@/meter.body"))
+      (let code (window body-text 0 (- (len body-text) 1)))
+      (optimize-tick (path s "@/agent-dev") t dev code)
+      (optimize-tick (path s "@/agent-release") t release code)
       (need
-        (and (== t.controls 21) (== t.checks (select timed (u64 1045) (u64 185))))
+        (and (== t.controls 27) (== t.checks (select timed (u64 1065) (u64 205))))
         "proof cache coverage")
       (metric "cache_checks=" t.checks)
       (metric " cache_controls=" t.controls)
