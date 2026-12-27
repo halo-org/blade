@@ -76,7 +76,8 @@
               (need (has data.data (select (== sep 125) "}" ",")) line)))
           (when (and (not json) (== i 11)) (body (need (not (has data.data ",")) line)))
           (let field (split (ref data) sep))
-          (let quoted (and json (or (< i 2) (== i 6))))
+          (let quoted
+            (and json (or (< i 2) (== i 6) (and (== i 4) (not (same expected "-"))))))
           (let value (select quoted (join "\"" (join expected "\"")) expected))
           (field-value field value (select json "null" ""))))
 
@@ -221,6 +222,13 @@
         (exact-line s.output
           "native_build,simd_dot,123,0.000016,00000000c54602aa,5,unpinned,,,0.000003,0.188,")
         "metric csv")
+      (feed s (args (replacement cmd "native_build" "native_refused") "no") sample 1)
+      (require s (== (len s.output) 0) "refused measurement")
+      (let bad-hash "zzzzzzzzzzzzzzzz")
+      (feed s
+        (args (replacement cmd "00000000c54602aa" bad-hash) "no")
+        (replacement sample "00000000c54602aa" bad-hash) 1)
+      (require s (== (len s.output) 0) "malformed checksum")
       (let cmd3 "@/metrics native native_build simd_dot 00000000c54602aa 123 3 yes")
       (let blade-trials
         (join
@@ -388,6 +396,161 @@
       (execute-env s checked 1 vars)
       (return (require s (== (len s.output) 0) "table after compiler error"))))
 
+  (fn invalid-rows (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (let first "native simd_dot 123 0.000016 00000000c54602aa 5 - 0.000032 2.000\n")
+      (let (mut cases) (Cursor (load "test/runner/scoreboard.cases")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (let line (split (ref cases) 10))
+          (let data (join first (join line "\n")))
+          (feed s "@/metrics render json 0 yes no" data 1)
+          (require s (and (== (len s.output) 0) (has s.errors "metrics:")) line)))
+
+      (let refused "native_refused simd_dot - - - -\n")
+      (feed s "@/metrics render json 0 yes no" (join refused refused) 1)
+      (require s
+        (and (== (len s.output) 0) (has s.errors "duplicate")) "duplicate refusal")
+      (feed s "@/metrics render csv 0 no no" first 1)
+      (require s (== (len s.output) 0) "unexpected reference columns")
+      (feed s "@/metrics render json 0\" yes no" first 1)
+      (return (require s (== (len s.output) 0) "invalid CPU label"))))
+
+  (fn paired-rows (params (s (ref Launch)) (manifest (slice u8)) (refusal bool)) unit
+    (uses linux (read s manifest))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let (mut rows) (Cursor s.output))
+      (need (same (split (ref rows) 10) "[") "paired JSON header")
+      (for i 0 27
+        (body
+          (let line (split (ref rows) 10))
+          (need (and (has line "\"cpu\":\"0\"") (not (has line "native"))) line)))
+
+      (let (mut cases) (Cursor manifest))
+      (for i 0 8
+        (body
+          (let (mut item) (Cursor (split (ref cases) 10)))
+          (let name (next-item (ref item)))
+          (let data
+            (args name
+              (args "positive 0.000016" (args item.data "5 0 - - 0.000032 2.000 -"))))
+          (machine (split (ref rows) 10) (args "native" data) true false)
+          (let denied (and refusal (same name "quicksort")))
+          (let expected
+            (select denied "native_refused quicksort - - - - 0 - - - - -"
+              (args "native_build" data)))
+          (machine (split (ref rows) 10) expected true false)))
+
+      (let verified (select refusal "7" "8"))
+      (let denied (select refusal "1" "0"))
+      (machine
+        (split (ref rows) 10)
+        (args "checked checksums_verified - - - - 0" (args verified "- - - -")) true
+        false)
+      (machine
+        (split (ref rows) 10)
+        (args "checked audit_refusals - - - - 0" (args denied "- - - -")) true true)
+      (return (require s (same rows.data "]\n") "paired JSON end"))))
+
+  (fn stage-tools (params (s (ref Launch)) (dir (slice u8))) unit
+    (uses linux (read s dir))
+    (bounds (stack 65536) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (directory (path s dir))
+      (let (mut tools) (Cursor "hex0 asm0 lisp0 blade0 blade1 blade_rel"))
+      (for i 0 6
+        (body
+          (let tool (next-item (ref tools)))
+          (install-image s (join dir (join "/" tool)) (load (join "build/" tool)))))
+
+      (return unit)))
+
+  (fn failed-trial (params (s (ref Launch)) (name (slice u8)) (expected (slice u8)))
+    unit
+    (uses linux (write s) (read name expected))
+    (bounds (stack 65536) (heap 2097152) (steps 18446744073709551615))
+
+    (body
+      (directory name)
+      (let gcc (select (same name "absent") "./missing" "./reference"))
+      (let cmd (args "./native pass/blade_rel" (args name (args "0" gcc))))
+      (execute s (args cmd ". 1 --checked --compare-c --workload quicksort") 1)
+      (return (require s (and (== (len s.output) 0) (has s.errors expected)) name))))
+
+  (fn paired (params (s (ref Launch)) (root (slice u8))) unit
+    (uses linux (write s) (read root))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (fixtures s "test/runner/scoreboard.sources")
+      (directory (path s "@/paired"))
+      (let support
+        "build/blade_rel build --std test/blade/support.blade test/runner/process.blade test/runner/workspace.blade")
+      (let base
+        (args support
+          "test/runner/fixtures.blade test/runner/boot_files.blade test/runner/tree.blade bench/control.blade bench/score_native.blade"))
+      (build-image s (args support "@/reference") "@/paired/reference")
+      (build-image s (args base "bench/native_driver.blade") "@/paired/native")
+      (build-image s
+        (args base
+          "bench/blade/lib/timing.blade bench/score_sources.blade bench/scoreboard.blade")
+        "@/paired/score")
+      (stage-tools s "@/paired/pass")
+      (stage-tools s "@/paired/refuse")
+      (let driver (load (path s "@/driver")))
+      (let manifest (load "bench/blade/checksums.txt"))
+      (enter (path s "@/paired"))
+      (directory "bench")
+      (directory "bench/blade")
+      (directory "bench/blade/native")
+      (let (mut dirs) (Cursor "src test boot examples bench/blade/lib"))
+      (for i 0 5
+        (body
+          (let dir (next-item (ref dirs)))
+          (link (join root dir) dir)))
+
+      (link "reference" "missing")
+      (save "bench/metrics.blade" (load (join root "bench/metrics.blade")))
+      (save "bench/blade/checksums.txt" manifest)
+      (save "checksums" manifest)
+      (let (mut cases) (Cursor manifest))
+      (for i 0 8
+        (body
+          (let (mut item) (Cursor (split (ref cases) 10)))
+          (let name (next-item (ref item)))
+          (let file (join name ".blade"))
+          (save
+            (join "bench/blade/" file)
+            "(module Sample (export) (import) (const N u64 0))\n")
+          (save
+            (join "bench/blade/native/" file)
+            (replacement (replacement driver "NAME" name) "HASH" item.data))))
+
+      (let options
+        "123 0 ./reference . --paired --samples 1 --checked --compare-c --json")
+      (execute s (args "./score pass" options) 0)
+      (paired-rows s manifest false)
+      (let file "bench/blade/native/quicksort.blade")
+      (let good (load file))
+      (save file (replacement good "stack 512" "stack 1"))
+      (execute s (args "./score refuse" options) 8)
+      (require s (has s.errors "native CFG peak requires") "missing checked refusal")
+      (paired-rows s manifest true)
+      (save file (replacement good "return 0" "return 23"))
+      (failed-trial s "failed" "Expected exit 0, got 23")
+      (save file good)
+      (failed-trial s "absent" "absent/work/ref-quicksort")
+      (save "checksums" (replacement manifest "d6fd6e2255493875" "0000000000000000"))
+      (failed-trial s "poison" "checksum mismatch, expected quicksort")
+      (return (enter root))))
+
   (fn scoreboard (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
@@ -435,5 +598,7 @@
           (set! rows (+ rows (validate s format cache modules)))))
 
       (records s)
+      (invalid-rows s)
+      (paired s root)
       (workloads s vars root)
-      (return (count-field "scoreboard_rows=" (+ rows 5))))))
+      (return (count-field "scoreboard_rows=" (+ rows 5 18 18))))))

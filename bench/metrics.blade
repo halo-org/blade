@@ -220,6 +220,40 @@
 
       (return (median times))))
 
+  (fn label (params (name (slice u8))) unit
+    (uses linux (read name))
+    (bounds (stack 512) (steps 1000000000000))
+
+    (body
+      (require (> (len name) 0) "metrics: missing label")
+      (for i 0 (len name)
+        (body
+          (let c (at name i))
+          (require
+            (or
+              (and (>= c 97) (<= c 122))
+              (and (>= c 48) (<= c 57))
+              (== c 95)
+              (== c 43)
+              (== c 46)) "metrics: invalid label")))
+
+      (return unit)))
+
+  (fn digest (params (hash (slice u8))) unit
+    (uses linux (read hash))
+    (bounds (stack 512) (steps 1000000000000))
+
+    (body
+      (require (== (len hash) 16) "metrics: invalid checksum length")
+      (for i 0 16
+        (body
+          (let c (at hash i))
+          (require
+            (or (and (>= c 97) (<= c 102)) (and (>= c 48) (<= c 57)))
+            "metrics: invalid checksum")))
+
+      (return unit)))
+
   (fn native (params) unit
     (uses linux)
     (bounds (stack 2048) (heap 17179869184) (steps 11000000000000000000))
@@ -227,7 +261,14 @@
     (body
       (let trials (unsigned (argv 6)))
       (let compare (equal-bytes (argv 7) "yes"))
-      (require (> trials 0) "metrics: missing trial count")
+      (require (and (> trials 0) (<= trials 4096)) "metrics: invalid trial count")
+      (require (or compare (equal-bytes (argv 7) "no")) "metrics: invalid mode")
+      (require
+        (or (equal-bytes (argv 2) "native") (equal-bytes (argv 2) "native_build"))
+        "metrics: invalid result type")
+      (label (argv 3))
+      (digest (argv 4))
+      (require (> (unsigned (argv 5)) 0) "metrics: invalid image size")
       (let times (view-as u64 (mmap (* trials 8))))
       (let data (mmap (* trials 512)))
       (let samples (Cursor (load data)))
@@ -290,6 +331,195 @@
     (compact bool)
     (compare bool)
     (wasm bool))
+
+  (fn ratio (params (s (slice u8))) u64
+    (uses linux (read s))
+    (bounds (stack 1024) (steps 2000000000000))
+
+    (body
+      (require (and (>= (len s) 5) (<= (len s) 20)) "metrics: invalid ratio")
+      (let dot (- (len s) 4))
+      (let fraction (parse-u64-dec (window s (+ dot 1) 3)))
+      (require (and (== (at s dot) 46) fraction.ok) "metrics: invalid ratio")
+      (return (+ (* 1000 (unsigned (window s 0 dot))) fraction.value))))
+
+  (struct Outcome
+    (name (slice u8)))
+
+  (struct Counts
+    (passed u64)
+    (refused u64)
+    (summaries u64)
+    (raw u64)
+    (name (slice u8))
+    (hash (slice u8))
+    (checked (mut-slice Outcome)))
+
+  (fn validate-row (params (line (slice u8)) (options Table) (counts (ref Counts))) unit
+    (uses linux (read line) (write counts))
+    (bounds (stack 2048) (steps 20000000000000))
+
+    (body
+      (let fields (Cursor line))
+      (let row (ref fields))
+      (let section (next-field row))
+      (let name (next-field row))
+      (label name)
+      (let size (next-field row))
+      (let ms (next-field row))
+      (let hash (next-field row))
+      (let samples (next-field row))
+      (let (mut width) 6)
+      (let (mut actual) 1)
+      (for i 0 (len line)
+        (body
+          (when (== (at line i) 32) (body (set! actual (+ actual 1))))))
+
+      (let untimed (and (equal-bytes ms "-") (equal-bytes samples "-")))
+      (let empty (and untimed (equal-bytes size "-") (equal-bytes hash "-")))
+      (let built (equal-bytes section "native_build"))
+      (let refused (equal-bytes section "native_refused"))
+      (let native-row (or (equal-bytes section "native") built refused))
+      (require (or native-row (not options.compact)) "metrics: expected native row")
+      (when (or built refused)
+        (body
+          (let n (+ counts.passed counts.refused))
+          (require
+            (and (== counts.summaries 0) (< n (len counts.checked)))
+            "metrics: unexpected outcome")
+          (for i 0 n
+            (body
+              (require
+                (not (equal-bytes (at counts.checked i name) name))
+                "metrics: duplicate outcome")))
+
+          (set! (at counts.checked n) (Outcome name))
+          (when (> counts.raw 0)
+            (body
+              (require
+                (and
+                  (== counts.raw (+ n 1))
+                  (equal-bytes name counts.name)
+                  (or refused (equal-bytes hash counts.hash)))
+                "metrics: unpaired result")))))
+      (when (equal-bytes section "native")
+        (body
+          (set! counts.raw (+ counts.raw 1))
+          (set! counts.name name)
+          (set! counts.hash hash)))
+      (cond
+        (on refused
+          (body
+            (require empty "metrics: measured refusal")
+            (set! counts.refused (+ counts.refused 1))))
+        (on native-row
+          (body
+            (require
+              (and (> (unsigned size) 0) (equal-bytes samples "5"))
+              "metrics: invalid native result")
+            (digest hash)
+            (let elapsed (nanos ms))
+            (when built (body (set! counts.passed (+ counts.passed 1))))
+            (when options.compare
+              (body
+                (set! width 9)
+                (require (equal-bytes (next-field row) "-") "metrics: unexpected count")
+                (let reference (nanos (next-field row)))
+                (let expected (/ (+ (* reference 1000) (/ elapsed 2)) elapsed))
+                (require
+                  (== (ratio (next-field row)) expected) "metrics: wrong speedup")))))
+        (on (equal-bytes section "wasm32")
+          (body
+            (set! width 10)
+            (require
+              (and options.wasm untimed (> (unsigned size) 0))
+              "metrics: invalid wasm row")
+            (if (equal-bytes name "total")
+              (body
+                (require (equal-bytes hash "-") "metrics: wasm total checksum"))
+              (body
+                (digest hash)))
+            (for i 0 3
+              (body
+                (require
+                  (equal-bytes (next-field row) "-")
+                  "metrics: unexpected wasm metric")))
+
+            (require
+              (> (unsigned (next-field row)) 0) "metrics: empty wasm reference")))
+        (on (equal-bytes section "stage")
+          (body
+            (require
+              (and untimed (> (unsigned size) 0) (equal-bytes hash "-"))
+              "metrics: invalid stage")))
+        (on (equal-bytes section "bootstrap")
+          (body
+            (require
+              (and
+                (equal-bytes size "-")
+                (> (unsigned ms) 0)
+                (equal-bytes hash "-")
+                (equal-bytes samples "1")) "metrics: invalid bootstrap")))
+        (on
+          (or
+            (equal-bytes section "self_compile")
+            (equal-bytes section "app_build")
+            (equal-bytes section "verify"))
+          (body
+            (require
+              (and
+                (> (unsigned size) 0)
+                (> (nanos ms) 0)
+                (equal-bytes hash "-")
+                (> (unsigned samples) 0)) "metrics: invalid timing")))
+        (body
+          (set! width 7)
+          (require empty "metrics: invalid count row")
+          (let n (unsigned (next-field row)))
+          (if (equal-bytes section "checked")
+            (body
+              (let first (== counts.summaries 0))
+              (require
+                (and
+                  (< counts.summaries 2)
+                  (equal-bytes name
+                    (select first "checksums_verified" "audit_refusals"))
+                  (== n (select first counts.passed counts.refused)))
+                "metrics: inconsistent checked summary")
+              (set! counts.summaries (+ counts.summaries 1)))
+            (body
+              (require
+                (or (equal-bytes section "audit") (equal-bytes section "loc"))
+                "metrics: unknown section")))))
+      (return
+        (require
+          (and (== actual width) (== (len row.data) 0))
+          "metrics: wrong column count"))))
+
+  (fn validate (params (data (slice u8)) (options Table)) unit
+    (uses linux (read data))
+    (bounds (stack 3072) (steps 2000000000000000000))
+
+    (body
+      (let (mut rows) (Cursor data))
+      (let (mut checked) (type (array Outcome 8)))
+      (let (mut counts) (Counts 0 0 0 0 "" "" checked))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (validate-row (take (ref rows) 10) options (ref counts))))
+
+      (let outcomes (+ counts.passed counts.refused))
+      (require
+        (or (== counts.raw 0) (== outcomes 0) (== counts.raw outcomes))
+        "metrics: incomplete pairs")
+      (when
+        (or (> counts.summaries 0) (and (> outcomes 0) (starts-with data "bootstrap ")))
+        (body
+          (require
+            (and (== counts.summaries 2) (== outcomes 8))
+            "metrics: incomplete checked report")))
+      (return unit)))
 
   (fn table-row (params (options Table) (line (slice u8)) (header bool)) unit
     (uses linux (read line))
@@ -392,7 +622,7 @@
 
   (fn render (params) unit
     (uses linux)
-    (bounds (stack 2048) (heap 65536) (steps 12000000000000000))
+    (bounds (stack 4096) (heap 65536) (steps 3000000000000000000))
 
     (body
       (let format (argv 2))
@@ -408,6 +638,16 @@
       (let input (mmap 65536))
       (let rows (Cursor (load input)))
       (require (> (len rows.data) 0) "metrics: empty report")
+      (when (not (equal-bytes cpu "unpinned"))
+        (body
+          (let _ (unsigned cpu))))
+      (for i 4 6
+        (body
+          (require
+            (or (equal-bytes (argv i) "yes") (equal-bytes (argv i) "no"))
+            "metrics: invalid mode")))
+
+      (validate rows.data options)
       (when json (body (text "[")))
       (when csv (body (machine-row "" cpu false true)))
       (when (not (or csv json))
