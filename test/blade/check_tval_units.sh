@@ -22,7 +22,7 @@ cat >"$d/fixture" <<'BLADE'
     (body
       (return (leaf)))))
 BLADE
-expose tval 'rewrite-ok tuned-register index-ordinary ordinary'
+expose tval 'rewrite-ok tuned-register index-ordinary ordinary feature-probe partition-prefix prefix-search guarded-vector'
 checks=0
 for mode in dev release; do
     "$blade" --mode="$mode" "$d/fixture" -o "$d/image"
@@ -32,5 +32,20 @@ for mode in dev release; do
     n=$("$d/units" <"$d/image") || fail "$mode TVal unit failed: $?"
     [ "$n" = 727 ] || fail "$mode: expected 727 TVal checks, got $n"
     checks=$((checks+n))
+    # Decode the emitted blocks, truncate them at every byte and perturb
+    # each byte separately. Only data and legal dynamic fields may vary.
+    for name in quicksort btree_ops byte_scan simd_dot; do
+        case $name in
+            quicksort) expected=924 ;;
+            btree_ops) expected=305 ;;
+            byte_scan) expected=723 ;;
+            simd_dot) expected=763 ;;
+        esac
+        "$blade" --mode=release "bench/blade/$name.blade" "bench/blade/native/$name.blade" \
+            bench/blade/lib/*.blade -o "$d/$name"
+        n=$("$d/units" "$name" <"$d/$name") || fail "$mode $name TVal unit failed: $?"
+        [ "$n" = "$expected" ] || fail "$mode $name: expected $expected TVal checks, got $n"
+        checks=$((checks+n))
+    done
 done
 printf 'tval_unit_checks=%s\n' "$checks"

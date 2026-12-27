@@ -878,7 +878,7 @@
 
   (fn mark-body (params (seen (mut-slice u64)) (k u64) (n u64)) bool
     (uses (write seen))
-    (bounds (stack 56) (steps 4096))
+    (bounds (stack 56) (steps 32768))
 
     (body
       (for j 1 n
@@ -964,9 +964,419 @@
           (when (== op 0xd1) (body (return n)))))
       (return 0)))
 
-  (fn frame-cfg (params (a (ref Machine)) (i u64)) bool
+  (fn instruction-bytes (params (r (ref Reader)) (pattern (slice u8))) unit
+    (uses (write r) (read pattern))
+    (bounds (stack 88) (steps 65536))
+
+    (body
+      (var i u64 0)
+      (while (< i (len pattern))
+        (decreases (- (len pattern) i))
+        (body
+          (let hi (at pattern i))
+          (set! i (+ i 1))
+          (when (!= hi 32)
+            (body
+              (when (>= i (len pattern)) (body (return (mismatch r))))
+              (let b (+ (<< (policy-digit hi) 4) (policy-digit (at pattern i))))
+              (when (or (>= r.pc r.limit) (!= b (at r.data r.pc)))
+                (body
+                  (return (mismatch r))))
+              (set! r.pc (+ r.pc 1))
+              (set! i (+ i 1))))))
+
+      (return unit)))
+
+  (fn immediate (params (r (ref Reader)) (width u64)) u64
+    (uses (write r))
+    (bounds (stack 128) (steps 131072))
+
+    (body
+      (when (or r.bad (> (+ r.pc width) r.limit))
+        (body
+          (set! r.bad true)
+          (return 0)))
+      (let v (fetch r.data r.pc width))
+      (set! r.pc (+ r.pc width))
+      (return v)))
+
+  (fn near-target (params (r (ref Reader))) u64
+    (uses (write r))
+    (bounds (stack 168) (steps 262144))
+
+    (body
+      (let delta (immediate r 4))
+      (return (u32 (+ r.pc delta)))))
+
+  (fn feature-probe (params (data (slice u8)) (start u64) (limit u64)) u64
+    (uses (read data))
+    (bounds (stack 288) (steps 2097152))
+
+    (body
+      (when (>= (+ start 11) limit) (body (return 0)))
+      (var scan Reader)
+      (let r (ref scan))
+      (set! r.data data)
+      (set! r.limit limit)
+      (set! r.pc (+ start 11))
+      (when (== (at data (+ start 5)) 0x83) (body (set! r.pc (+ start 8))))
+      (when (!= (at data r.pc) 0x53) (body (return 0)))
+      (call instruction-bytes r "53 4531f6 31c0 0fa2 83f807 0f82")
+      (let restore (near-target r))
+      (call instruction-bytes r
+        "b801000000 0fa2 4189c8 b807000000 31c9 0fa2 4489c2 81e200020800 81fa00020800 0f85")
+      (let avx (near-target r))
+      (call instruction-bytes r "4189de 4181e600000020")
+      (when (!= avx r.pc) (body (return 0)))
+      (call instruction-bytes r "4181e000008018 4181f800008018 0f85")
+      (call target r restore)
+      (call instruction-bytes r "31c9 0f01d0 25e6000000 3de6000000 0f85")
+      (call target r restore)
+      (call instruction-bytes r "81e300000100 4109de")
+      (when (!= restore r.pc) (body (return 0)))
+      (call expect r 0x5b 1)
+      (when r.bad (body (return 0)))
+      (return r.pc)))
+
+  (fn compress-lanes (params (r (ref Reader)) (zmm u64) (partial bool)) unit
+    (uses (write r))
+    (bounds (stack 120) (steps 524288))
+
+    (body
+      (call expect r 0xf362 2)
+      (call expect r (- 0xfd (* 8 zmm)) 1)
+      (if partial
+        (body
+          (call instruction-bytes r "4b1ec801 c5e447d1 4c29d6"))
+        (body
+          (call instruction-bytes r "481ec801 c5f844d1")))
+      (call instruction-bytes r "c5f893c1 f30fb8c0 62f2fd498b")
+      (call expect r (+ 7 (* zmm 8)) 1)
+      (if partial
+        (body
+          (call instruction-bytes r "488d34c6"))
+        (body
+          (call instruction-bytes r "488d74c6c0")))
+      (call instruction-bytes r "62f2fd4a8b")
+      (call expect r (+ 6 (* zmm 8)) 1)
+      (return (instruction-bytes r "488d3cc7"))))
+
+  (fn partition-prefix (params (data (slice u8)) (first u64) (limit u64)) u64
+    (uses (read data))
+    (bounds (stack 296) (steps 4194304))
+
+    (body
+      (var scan Reader)
+      (let r (ref scan))
+      (set! r.data data)
+      (set! r.pc first)
+      (set! r.limit limit)
+      (call instruction-bytes r "41f7c600000100 0f84")
+      (let slow (near-target r))
+      (call instruction-bytes r "4c8b4528 8b7d20 8b7518 493b7008 0f87")
+      (call target r 141)
+      (call instruction-bytes r "488d4710 4839f0 0f87")
+      (call target r slow)
+      (call instruction-bytes r
+        "4d8b00 498d3cf8 498d34f0 62f2fd48594502 62f1fe486f0f 62f1fe486f56ff 488d5740 488d4ec0")
+      (let loop r.pc)
+      (call instruction-bytes r "4989ca 4929d2 4983fa40 0f82")
+      (let tail (near-target r))
+      (call instruction-bytes r
+        "4c8d49c0 4c8d5f40 4c39da 490f43c9 4c0f42ca 4c8d5a40 490f42d3 62d1fe486f19")
+      (call compress-lanes r 3 false)
+      (call expect r 0xe9 1)
+      (call target r loop)
+      (when (!= tail r.pc) (body (return 0)))
+      (call instruction-bytes r
+        "62f1fe486f1a 4489d1 c1e903 b801000000 d3e0 ffc8 c5f892d8")
+      (call compress-lanes r 1 false)
+      (call compress-lanes r 2 false)
+      (call compress-lanes r 3 true)
+      (call instruction-bytes r "4889f8 4c29c0 48c1e803 c5f877 c9 c3")
+      (when (or r.bad (!= slow r.pc)) (body (return 0)))
+      (return slow)))
+
+  (fn prefix-search (params (data (slice u8)) (pc u64) (limit u64)) u64
+    (uses (read data))
+    (bounds (stack 328) (steps 8388608))
+
+    (body
+      (var scan Reader)
+      (let r (ref scan))
+      (set! r.data data)
+      (set! r.pc pc)
+      (set! r.limit limit)
+      (call expect r 0xbe8b 2)
+      (when (> (immediate r 4) 65536) (body (return 0)))
+      (call instruction-bytes r
+        "81f100000080 660f6ec1 660f70c000 660f76c9 660f72f11f b8")
+      (let stop-bit (immediate r 4))
+      (var cap u64 0)
+      (for n 4 31
+        (body
+          (when (== stop-bit (<< (u64 1) n)) (body (set! cap n)))))
+
+      (when (== cap 0) (body (return 0)))
+      (var base u64 0)
+      (for group 0 (>> (+ cap 3) 2)
+        (body
+          (var offset u64 (* group 4))
+          (when (> (+ offset 4) cap) (body (set! offset (- cap 4))))
+          (call instruction-bytes r "f30f6f")
+          (let address (immediate r 1))
+          (var disp u64 0)
+          (if (== address 0x56)
+            (body
+              (set! disp (immediate r 1))
+              (when (>= disp 128) (body (return 0))))
+            (body
+              (when (!= address 0x96) (body (return 0)))
+              (set! disp (immediate r 4))
+              (when (< disp 128) (body (return 0)))))
+          (when (== group 0) (body (set! base disp)))
+          (when (or (> base 65536) (!= disp (+ base (* offset 4)))) (body (return 0)))
+          (call instruction-bytes r "660fefd1 660f6fd8 660f66da 0f50d3")
+          (when (!= group 0)
+            (body
+              (call expect r 0xe2c1 2)
+              (call expect r offset 1)))
+          (call expect r 0xd009 2)))
+
+      (call instruction-bytes r "f7d0 0fbcc0 39f8 0f47c7 83f8")
+      (call expect r cap 1)
+      (call expect r 0x870f 2)
+      (call target r 141)
+      (when r.bad (body (return 0)))
+      (return (- r.pc pc))))
+
+  (fn avx2-probe (params (r (ref Reader))) u64
+    (uses (write r))
+    (bounds (stack 200) (steps 1048576))
+
+    (body
+      (call instruction-bytes r "53 31c0 0fa2 5b 83f807 0f82")
+      (let slow (near-target r))
+      (call instruction-bytes r "53 b801000000 0fa2 81e100000018 81f900000018 5b 0f85")
+      (call target r slow)
+      (call instruction-bytes r "31c9 0f01d0 2406 3c06 0f85")
+      (call target r slow)
+      (call instruction-bytes r "53 b807000000 31c9 0fa2 f6c320 5b 0f84")
+      (call target r slow)
+      (when (or r.bad (<= slow r.pc)) (body (return 0)))
+      (return slow)))
+
+  (fn vector-home (params (r (ref Reader)) (saved u64) (locals u64) (accumulator bool))
+    u64
+    (uses (write r))
+    (bounds (stack 216) (steps 524288))
+
+    (body
+      (let op (immediate r 3))
+      (when (and (== op 0xd88948) (> saved 0)) (body (return 3)))
+      (when (== (& op 0xc7ffff) 0xc0894c)
+        (body
+          (let reg (+ 8 (& (>> op 19) 7)))
+          (when (writable-home reg saved) (body (return reg)))))
+      (let short (== (>> op 16) 0x45))
+      (when (not (or short (== (>> op 16) 0x85))) (body (return 0)))
+      (let width (- 4 (* 3 (u64 short))))
+      (let disp (immediate r width))
+      (when (and (not accumulator) (== (& op 65535) 0x8b48))
+        (body
+          (when (or (< disp 16) (> disp 8192) (!= (& disp 7) 0)) (body (return 0)))
+          (when (!= short (< disp 128)) (body (return 0)))
+          (return disp)))
+      (when (!= (& op 65535) 0x8d48) (body (return 0)))
+      (let depth (- (<< (u64 1) (* width 8)) disp))
+      (let min-depth (+ 16 (* 16 (u64 accumulator))))
+      (when (or (< depth min-depth) (> depth locals) (!= (& depth 7) 0))
+        (body
+          (return 0)))
+      (when (!= short (<= depth 128)) (body (return 0)))
+      (return depth)))
+
+  (fn shuffle-region (params (r (ref Reader)) (count u64) (slow u64)) unit
+    (uses (write r))
+    (bounds (stack 168) (steps 524288))
+
+    (body
+      (when (or (== count 0) (> count 0x7fffffff) (!= (& count 31) 0))
+        (body
+          (return (mismatch r))))
+      (call instruction-bytes r "4889f8 4829f0 483d")
+      (call expect r count 4)
+      (call expect r 0x820f 2)
+      (call target r slow)
+      (call expect r 0xe9 1)
+      (call expect r 80 4)
+      (let data r.pc)
+      (when (> (+ data 80) r.limit) (body (return (mismatch r))))
+      (call expect r 0x0f0f0f0f0f0f0f0f 8)
+      (call expect r 0x0f0f0f0f0f0f0f0f 8)
+      (set! r.pc (+ data 80))
+      (for row 0 5
+        (body
+          (call expect r 0x5a7de2c4 4)
+          (call expect r (+ 5 (* row 8)) 1)
+          (call target r (+ data (* row 16)))))
+
+      (call expect r 0xc931 2)
+      (let loop r.pc)
+      (call instruction-bytes r
+        "c5fe6f2c0e c5cd71d504 c5d5dbe8 c5cddbf0 c4e27500fd c4626d00c6 c4c145dbf8 c4626500cd c4625d00d6 c44135dbca c4c145ebf9 c5fe7f3c0f 83c120 81f9")
+      (call expect r count 4)
+      (call expect r 0x820f 2)
+      (return (target r loop))))
+
+  (fn accumulator-slot (params (r (ref Reader)) (lane u64) (ymm bool) (store bool)) unit
+    (uses (write r))
+    (bounds (stack 136) (steps 4096))
+
+    (body
+      (let opcode (+ 0x10 (u64 store)))
+      (when ymm
+        (body
+          (call expect r 0xfcc5 2)
+          (call expect r opcode 1)
+          (return (expect r (* lane 8) 1))))
+      (let first (* lane 16))
+      (for half 0 2
+        (body
+          (call expect r 0xf8c5 2)
+          (call expect r opcode 1)
+          (call expect r (+ first (* half 0x48)) 1)))
+
+      (return (expect r 16 1))))
+
+  (fn dot-region (params (r (ref Reader)) (count u64) (saved u64) (locals u64)) unit
+    (uses (write r))
+    (bounds (stack 432) (steps 8388608))
+
+    (body
+      (var lanes u64 0)
+      (var ymm bool false)
+      (for i 0 4
+        (body
+          (when
+            (and
+              (not r.bad)
+              (<= (+ r.pc 3) r.limit)
+              (!= (fetch r.data r.pc 3) 0x968d48))
+            (body
+              (let home (vector-home r saved locals true))
+              (when (or (== home 0) (> (+ r.pc 2) r.limit))
+                (body
+                  (return (mismatch r))))
+              (put r.held i home)
+              (when (== i 0) (body (set! ymm (== (at r.data (+ r.pc 1)) 0xfc))))
+              (call accumulator-slot r i ymm false)
+              (set! lanes (+ lanes 1))))))
+
+      (when (or (== lanes 0) (!= ymm (< lanes 3))) (body (return (mismatch r))))
+      (let width (* lanes 8))
+      (when (or (== count 0) (> count (* 16777215 width)) (!= (% count width) 0))
+        (body
+          (return (mismatch r))))
+      (call expect r 0x968d48 3)
+      (call expect r (* count 4) 4)
+      (let loop r.pc)
+      (if ymm
+        (body
+          (for i 0 lanes
+            (body
+              (call expect r 0x10fcc5 3)
+              (call expect r (+ 0x66 (* i 8)) 1)
+              (call expect r (* i 32) 1)
+              (call expect r 0xc5 1)
+              (call expect r (- 0xdc (* i 8)) 1)
+              (call expect r 0x59 1)
+              (call expect r (+ 0x67 (* i 8)) 1)
+              (call expect r (* i 32) 1))))
+        (body
+          (for i 0 (* 2 lanes)
+            (body
+              (call expect r 0x1078c5 3)
+              (call expect r (+ 0x46 (* i 8)) 1)
+              (call expect r (* i 16) 1)))
+
+          (for i 0 (* 2 lanes)
+            (body
+              (call expect r 0xc5 1)
+              (call expect r (- 0x38 (* i 8)) 1)
+              (call expect r 0x59 1)
+              (call expect r (+ 0x47 (* i 8)) 1)
+              (call expect r (* i 16) 1)))))
+      (let advance (- 256 (* lanes 32)))
+      (call expect r 0xee8348 3)
+      (call expect r advance 1)
+      (call expect r 0xef8348 3)
+      (call expect r advance 1)
+      (if ymm
+        (body
+          (for i 0 lanes
+            (body
+              (call expect r 0xc5 1)
+              (call expect r (- 0xfc (* i 8)) 1)
+              (call expect r 0x58 1)
+              (call expect r (+ 0xc4 (* i 9)) 1))))
+        (body
+          (for i 0 (* 2 lanes)
+            (body
+              (call expect r 0xc1c4 2)
+              (call expect r (- 0x78 (* i 8)) 1)
+              (call expect r 0x58 1)
+              (call expect r (+ 0xc0 (* i 9)) 1)))))
+      (call instruction-bytes r "4839d6 0f82")
+      (call target r loop)
+      (for i 0 lanes
+        (body
+          (when (!= (at r.held i) (vector-home r saved locals true))
+            (body
+              (return (mismatch r))))
+          (call accumulator-slot r i ymm true)))
+
+      (return unit)))
+
+  (fn guarded-vector
+    (params (data (slice u8)) (pc u64) (limit u64) (saved u64) (locals u64)) u64
+    (uses (read data))
+    (bounds (stack 608) (steps 16777216))
+
+    (body
+      (var scan Reader)
+      (let r (ref scan))
+      (set! r.data data)
+      (set! r.pc pc)
+      (set! r.limit limit)
+      (let slow (avx2-probe r))
+      (when (or (== slow 0) (> slow (+ pc 512))) (body (return 0)))
+      (var count u64 0)
+      (for i 0 2
+        (body
+          (when (== (vector-home r saved locals false) 0) (body (return 0)))
+          (call instruction-bytes r "488b5008 488b00 4881fa")
+          (let size (immediate r 4))
+          (when (and (!= i 0) (!= size count)) (body (return 0)))
+          (set! count size)
+          (call expect r 0x820f 2)
+          (call target r slow)
+          (call expect r (+ 0xc68948 (<< i 16)) 3)))
+
+      (when (or r.bad (> (+ r.pc 3) limit)) (body (return 0)))
+      (if (== (fetch data r.pc 3) 0xf88948)
+        (body
+          (call shuffle-region r count slow))
+        (body
+          (call dot-region r count saved locals)))
+      (call instruction-bytes r "c5f877 e9")
+      (let done (near-target r))
+      (when (or r.bad (!= r.pc slow) (<= done slow) (>= done limit)) (body (return 0)))
+      (return (| (<< done 32) (- slow pc)))))
+
+  (fn frame-cfg (params (a (ref Machine)) (i u64) (entry u64) (features u64)) bool
     (uses (write a))
-    (bounds (stack 672) (steps 70368744177664))
+    (bounds (stack 1000) (steps 70368744177664))
 
     (body
       (let f (ref (at a.fs i)))
@@ -979,15 +1389,26 @@
       (when (== f.policy 8) (body (return false)))
       (var first u64 (enter-frame a i))
       (when (== first 0) (body (return false)))
+      (let locals (- f.local 16))
+      (let probe (and (== entry i) (!= features 0)))
       (var saved u64 0)
       (when (not wide)
         (body
-          (set! saved (saved-count d first))
+          (when probe (body (set! first features)))
+          (when (and (!= features 0) (== (fetch d first 3) 0xc6f741))
+            (body
+              (set! first (partition-prefix d first limit))
+              (when (== first 0) (body (return false)))))
+          (when (!= (fetch d first 5) 0xa20fc03153)
+            (body
+              (set! saved (saved-count d first))))
+          (when (and (!= features 0) (> saved 3)) (body (return false)))
           (when (!= saved 0)
             (body
               (set! first (+ first (- (* saved 2) 1)))
               (set! f.local (+ f.local (* saved 8)))))))
       (let base f.local)
+      (when (and probe (== saved 0)) (body (set! f.local (+ base 8))))
       (put pending 0 (| (<< first 32) base))
       (var top u64 1)
       (var work u64 524288)
@@ -1092,6 +1513,19 @@
                   (when (and (== v 0x2a0f48f3) (!= (at d (+ pc 4)) 192))
                     (body
                       (return false)))
+                  (when (and (not wide) (== v 0x0fc03153))
+                    (body
+                      (let region (guarded-vector d pc limit saved locals))
+                      (when (or (== region 0) (>= top PendingLimit))
+                        (body
+                          (return false)))
+                      (set! n (u32 region))
+                      (put pending top (| (& region 0xffffffff00000000) level))
+                      (set! top (+ top 1))
+                      (when (> (+ level 8) f.local) (body (set! f.local (+ level 8))))))
+                  (when (and (not wide) (== w 0xbe8b))
+                    (body
+                      (set! n (prefix-search d pc limit))))
                   (when (== n 0) (body (set! n (ordinary pending v))))
                   (when (and (not wide) (== n 0))
                     (body
@@ -1987,7 +2421,7 @@
       (a (ref Machine))
       (info (mut-slice u64))) u64
     (uses (read d) (write work a info))
-    (bounds (stack 1208) (steps 504403158265495552))
+    (bounds (stack 1456) (steps 504403158265495552))
 
     (body
       (let size (len d))
@@ -2038,11 +2472,15 @@
       (let root (ref (at fs entry)))
       (let guarded (!= (& 7 root.policy) 0))
       (when (or guarded (!= root.cleanup 0)) (body (return (note info 6 entry 0 0))))
+      (var features u64 0)
+      (when (and (not wide) (== root.policy 0))
+        (body
+          (set! features (feature-probe d root.start root.limit))))
       (for i 0 n
         (invariant (<= i n))
         (body
           (let f (ref (at fs i)))
-          (when (and (!= f.policy 8) (not (frame-cfg a i)))
+          (when (and (!= f.policy 8) (not (frame-cfg a i entry features)))
             (body
               (return (note info 7 i f.start f.limit))))))
 
@@ -2052,7 +2490,7 @@
   (fn measure-native
     (params (d (slice u8)) (work (mut-slice u8)) (rows (mut-slice StackPeak))) u64
     (uses (read d) (write work rows))
-    (bounds (stack 1432) (steps 576460752303423488))
+    (bounds (stack 1680) (steps 576460752303423488))
     (spec
       (requires (disjoint d work rows))
       (ensures
@@ -2074,7 +2512,7 @@
 
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
     (uses (read d) (write work))
-    (bounds (stack 1408) (steps 576460752303423488))
+    (bounds (stack 1656) (steps 576460752303423488))
     (spec
       (requires (disjoint d work))
       (ensures
@@ -2119,7 +2557,7 @@
   (fn audit-diagnose
     (params (d (slice u8)) (work (mut-slice u8)) (info (mut-slice u64))) u64
     (uses (read d) (write work info))
-    (bounds (stack 1472) (steps 1152921504606846976))
+    (bounds (stack 1720) (steps 1152921504606846976))
     (spec
       (requires (disjoint d work info) (>= (len info) 4))
       (ensures (<= result 11) (diagnosed-native-audit d work info result)))

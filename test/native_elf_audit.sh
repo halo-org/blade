@@ -123,6 +123,165 @@ for name in mini_compile sexpr_parse; do
     audit_pair 0 "$tmp/good"
 done
 
+# Check each tuned compact image itself, not the checked scalar fallback.
+# Pin the bytes of each edited instruction or trailer field first.
+tuned() {
+    compile "$tmp/good" --mode=release "bench/blade/$1.blade" "bench/blade/native/$1.blade" \
+        bench/blade/lib/*.blade
+    audit_pair 0 "$tmp/good"
+    size=$(wc -c <"$tmp/good")
+}
+short_stack() {
+    bytes_at "$((size - $1))" 2 "$2"
+    mutate "$((size - $1))" "$3" 2>"$tmp/log"
+    grep -Fq 'declared stack bound exceeded' "$tmp/log"
+}
+tuned sat_tiny
+short_stack 344 '\300\112' '\277' # search: 19135 instead of 19136
+short_stack 328 '\020\113' '\017' # solve: 19215 instead of 19216
+short_stack 296 '\140\113' '\137' # benchmark: 19295 instead of 19296
+
+tuned btree_ops
+short_stack 440 '\170\000' '\167' # permute: 119 instead of 120
+bytes_at $((0x2f6)) 4 '\146\017\156\301'
+mutate $((0x2f6)) '\362' # malformed SSE2 prefix
+bytes_at $((0x30d)) 5 '\363\017\157\126\004'
+mutate $((0x310)) '\125' # RBP in place of RSI
+mutate $((0x311)) '\204' # negative vector offset
+bytes_at $((0x355)) 5 '\363\017\157\126\060'
+mutate $((0x359)) '\064' # partial last group must overlap its predecessor
+bytes_at $((0x369)) 3 '\301\342\013'
+mutate $((0x36b)) '\014' # shifted past the stop bit
+bytes_at $((0x37b)) 6 '\017\207\014\375\377\377'
+mutate $((0x37d)) '\015' # not the trap stub
+
+# Entry feature discovery must save RBX, check OS support before XGETBV,
+# and retain R14 as a feature mask on the way to the partition fast path.
+tuned quicksort
+bytes_at $((0x8c7)) 8 '\123\105\061\366\061\300\017\242'
+mutate $((0x8c7)) '\120' # push RAX
+mutate $((0x8ce)) '\005' # SYSCALL instead of CPUID
+bytes_at $((0x8d2)) 6 '\017\202\144\000\000\000'
+mutate $((0x8d4)) '\145' # skip the POP
+bytes_at $((0x918)) 6 '\017\205\036\000\000\000'
+mutate $((0x919)) '\204' # inverted OSXSAVE check
+bytes_at $((0x920)) 3 '\017\001\320'
+mutate $((0x922)) '\321' # XSETBV
+bytes_at $((0x93c)) 2 '\133\123'
+mutate $((0x93c)) '\134' # POP RSP
+bytes_at $((0xb3)) 9 '\101\367\306\000\000\001\000\017\204'
+mutate $((0xb8)) '\000' # remove the AVX-512F bit
+mutate $((0xbc)) '\111' # bypass the fallback's first save
+bytes_at $((0xce)) 6 '\017\207\271\377\377\377'
+mutate $((0xcf)) '\206' # inverted end bound
+bytes_at $((0xec)) 7 '\142\362\375\110\131\105\002'
+mutate $((0xee)) '\371' # EVEX reserved bit
+bytes_at $((0x14c)) 6 '\142\362\375\111\213\037'
+mutate $((0x14f)) '\110' # unmasked store
+mutate $((0x151)) '\034' # unlisted SIB
+bytes_at $((0x161)) 5 '\351\242\377\377\377'
+mutate $((0x162)) '\243' # branch inside the first loop instruction
+bytes_at $((0x203)) 5 '\305\370\167\311\303'
+mutate $((0x204)) '\374' # VZEROALL
+mutate $((0x206)) '\133' # POP RBX without a save on this path
+bytes_at $((0x217)) 3 '\111\211\305'
+mutate $((0x219)) '\306' # overwrite R14
+
+# Stop immediately after the feature probe. Its temporary RBX save
+# raises the 16 + 120 byte frame to exactly 144 even with no callee saves.
+bytes_at $((0x93d)) 2 '\123\101'
+bytes_at "$((size - 280))" 2 '\000\100'
+patch_bytes "$tmp/good" $((0x93d)) '\311\303'
+patch_bytes "$tmp/good" "$((size - 280))" '\220\000'
+audit_pair 0 "$tmp/good"
+short_stack 280 '\220\000' '\217'
+
+# An AVX2 region is atomic to the surrounding CFG. The lookup bytes may
+# spell arbitrary data, but even an otherwise valid jump there must fail.
+tuned byte_scan
+bytes_at $((0x58d)) 6 '\123\061\300\017\242\133'
+mutate $((0x592)) '\135' # POP RBP
+bytes_at $((0x5b9)) 3 '\017\001\320'
+mutate $((0x5bb)) '\321'
+bytes_at $((0x5d4)) 6 '\017\204\033\001\000\000'
+mutate $((0x5d6)) '\034' # fallback not at slow-path entry
+bytes_at $((0x620)) 5 '\351\120\000\000\000'
+mutate $((0x621)) '\117' # jump lands within the table
+bytes_at $((0x675)) 9 '\304\342\175\132\005\247\377\377\377'
+mutate $((0x676)) '\341' # unlisted VEX map
+mutate $((0x67a)) '\246' # RIP-relative read before the table
+bytes_at $((0x6d9)) 5 '\305\376\177\074\017'
+mutate $((0x6dd)) '\014' # RSP as SIB base
+bytes_at $((0x6e7)) 6 '\017\202\267\377\377\377'
+mutate $((0x6e9)) '\270' # skip VEX prefix on second iteration
+bytes_at $((0x635)) 2 '\000\000'
+patch_bytes "$tmp/good" $((0x635)) '\353\376'
+audit_pair 0 "$tmp/good"
+bytes_at $((0x701)) 6 '\017\203\104\000\000\000'
+mutate $((0x703)) '\056\377\377\377' # branch back to 0x635
+
+# Return through the four callee restores at both exits to isolate the
+# additional probe word. 16 frame + 32 saves + 8 transient = 56.
+bytes_at $((0x6f5)) 2 '\061\300'
+bytes_at $((0x74b)) 2 '\061\300'
+bytes_at "$((size - 296))" 2 '\300\000'
+for pc in $((0x6f5)) $((0x74b)); do
+    patch_bytes "$tmp/good" "$pc" '\101\136\101\135\101\134\133\311\303'
+done
+patch_bytes "$tmp/good" "$((size - 296))" '\070'
+audit_pair 0 "$tmp/good"
+short_stack 296 '\070\000' '\067'
+
+tuned simd_dot
+bytes_at $((0x377)) 4 '\110\215\105\200'
+mutate $((0x37a)) '\370' # 32-byte accumulator crosses the saved RBP
+bytes_at $((0x38b)) 5 '\305\170\020\106\000'
+mutate $((0x38c)) '\174' # wider load than the group stride
+bytes_at $((0x3b3)) 5 '\305\070\131\107\000'
+mutate $((0x3b7)) '\200' # negative displacement
+bytes_at $((0x3e3)) 5 '\304\301\170\130\300'
+mutate $((0x3e5)) '\171' # unlisted VEX prefix
+bytes_at $((0x414)) 3 '\114\211\310'
+mutate $((0x416)) '\320' # store through a different accumulator
+bytes_at $((0x440)) 5 '\305\370\021\170\020'
+mutate $((0x444)) '\030' # past the end of the accumulator
+bytes_at $((0x448)) 5 '\351\035\003\000\000'
+mutate $((0x449)) '\035\005\000\000' # join after this procedure
+
+# One or two groups use 256-bit operations. Three or four groups split
+# into pairs of 128-bit operations. Test the smaller shapes separately.
+for lanes in 1 2 3; do
+    second= third=
+    if [ "$lanes" -gt 1 ]; then second='(set! b (+ b (* (load8 x (+ i 8)) (load8 y (+ i 8)))))'; fi
+    if [ "$lanes" -gt 2 ]; then third='(set! c (+ c (* (load8 x (+ i 16)) (load8 y (+ i 16)))))'; fi
+    cat >"$tmp/input" <<BLADE
+(module Group (export main dot) (import load8 splat8)
+  (fn dot (params (x (slice f32)) (y (slice f32))) u64
+    (uses (read x y)) (bounds (stack 2048) (steps 1000000000))
+    (body
+      (var a (vec f32 8) (splat8 (f32 0)))
+      (var b (vec f32 8) (splat8 (f32 0)))
+      (var c (vec f32 8) (splat8 (f32 0)))
+      (for batch 0 1024
+        (body
+          (let i (* batch $((lanes*8))))
+          (set! a (+ a (* (load8 x i) (load8 y i))))
+          $second $third))
+      (return 0)))
+  (fn main (params) u64 (bounds (stack 32) (steps 16)) (body (return 0))))
+BLADE
+    compile "$tmp/good" --mode=release "$tmp/input" bench/blade/lib/load8.blade bench/blade/lib/splat8.blade
+    audit_pair 0 "$tmp/good"
+    case $lanes in
+        1) bytes_at $((0x1c8)) 5 '\305\334\131\147\000'
+           mutate $((0x1c9)) '\330' ;; # narrow multiply
+        2) bytes_at $((0x1e0)) 5 '\305\324\131\157\040'
+           mutate $((0x1e4)) '\100' ;; # out of group
+        3) bytes_at $((0x24b)) 5 '\304\301\120\130\355'
+           mutate $((0x24f)) '\354' ;; # wrong accumulator
+    esac
+done
+
 # Force the exact maximum stack depth. The entry frame starts at 16
 # bytes and every zero argument is xor eax,eax followed by push rax.
 for n in 4 5 6; do
