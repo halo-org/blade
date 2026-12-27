@@ -191,7 +191,9 @@
     (index u64)
     (hit bool)
     (same-api bool)
-    (extra u32))
+    (extra u32)
+    (name-start u32)
+    (name-size u32))
 
   (fn same-bytes (params (a (slice u8)) (b (slice u8))) bool
     (uses (read a b))
@@ -236,28 +238,70 @@
       (call sha256 (window buf 0 (- (len buf) 32)) digest)
       (return (same-bytes digest (trailer buf)))))
 
+  (fn path-key (params (path (slice u8))) (slice u8)
+    (uses (read path))
+    (bounds (stack 72) (steps 1048576))
+
+    (body
+      (var i u64 0)
+      (while
+        (and (< (+ i 1) (len path)) (and (== (at path i) 46) (== (at path (+ i 1)) 47)))
+        (decreases (- (len path) i))
+        (body
+          (set! i (+ i 2))))
+
+      (return (window path i (- (len path) i)))))
+
   (fn transfer
-    (params (source (slice u8)) (suffix (slice u8)) (buf (mut-slice u8)) (save bool))
-    u64
-    (uses linux (read source suffix) (write buf))
-    (bounds (stack 4352) (steps 4294967296))
+    (params
+      (row (ref CacheEntry))
+      (dir (slice u8))
+      (suffix (slice u8))
+      (buf (mut-slice u8))
+      (save bool)) u64
+    (uses linux (read row dir suffix) (write buf))
+    (bounds (stack 4496) (steps 42949672960))
 
     (body
       (let error (+ (len buf) 1))
-      (let size (+ (len source) (len suffix)))
-      (when (>= size 4096) (body (return error)))
+      (var source (slice u8) row.path)
       (var path (array u8 4096))
-      (call copy-in path 0 source)
-      (call copy-in path (len source) suffix)
+      (var pos u64 0)
+      (when (!= (len dir) 0)
+        (body
+          (when (>= (len dir) 4096) (body (return error)))
+          (set! source (window row.src row.name-start row.name-size))
+          (set! pos (copy-in path 0 dir))
+          (when (!= (at path (- pos 1)) 47)
+            (body
+              (put path pos 47)
+              (set! pos (+ pos 1))))))
+      (let size (+ pos (+ (len source) (len suffix))))
+      (when (>= size 4096) (body (return error)))
+      (call copy-in path (copy-in path pos source) suffix)
       (put path size 0)
       (let name (window path 0 size))
-      (when (same-bytes name (argv (- (argc) 1))) (body (return error)))
+      (var first u64 1)
+      (when (== pos 0) (body (set! first (- (argc) 1))))
+      (let key (path-key name))
+      (for i first (argc)
+        (body
+          (when (same-bytes key (path-key (argv i)))
+            (body
+              (call write 2 "Cache path conflicts with input or output: ")
+              (call write 2 name)
+              (call write 2 "\n")
+              (return error)))))
+
       (var flags u64 133120)
       (when save (body (set! flags 133697)))
       (let fd (openat 4294967196 name flags 420))
       (when (< fd 0)
         (body
           (when (and (not save) (== (u64 fd) 0xfffffffffffffffe)) (body (return 0)))
+          (call write 2 "Cannot open cache file: ")
+          (call write 2 name)
+          (call write 2 "\n")
           (return error)))
       (var used u64 0)
       (while (< used (len buf))
@@ -280,12 +324,13 @@
       (when (or (!= (close fd) 0) (not save)) (body (return error)))
       (return used)))
 
-  (fn lookup (params (row (ref CacheEntry)) (tmp (mut-slice u8)) (cap u64)) bool
-    (uses linux (write row tmp))
-    (bounds (stack 4728) (steps 103079215104))
+  (fn lookup
+    (params (row (ref CacheEntry)) (dir (slice u8)) (tmp (mut-slice u8)) (cap u64)) bool
+    (uses linux (read dir) (write row tmp))
+    (bounds (stack 4880) (steps 206158430208))
 
     (body
-      (let n (transfer row.path ApiSuffix tmp false))
+      (let n (transfer row dir ApiSuffix tmp false))
       (when (> n (len tmp)) (body (return false)))
       (var old (array u8 32))
       (var magic (slice u8) ProofMagic)
@@ -307,7 +352,7 @@
               (set! magic "BPROOF01")
               (set! alignment 8)))
           (call copy-in old 0 (trailer prior))))
-      (let m (transfer row.path ProofSuffix tmp false))
+      (let m (transfer row dir ProofSuffix tmp false))
       (when (or (> m (len tmp)) (!= (== n 0) (== m 0))) (body (return false)))
       (var key (array u8 32))
       (call sha256 row.src key)
@@ -481,6 +526,7 @@
   (fn cache-prepare
     (params
       (rows (mut-slice CacheEntry))
+      (dir (slice u8))
       (nodes (slice Node))
       (symbols (slice u32))
       (source (slice u8))
@@ -492,8 +538,8 @@
       (roots u64)
       (options u8)
       (memory (mut-slice u8))) bool
-    (uses linux (read nodes symbols source command selection) (write rows memory))
-    (bounds (stack 5272) (steps 281474976710656))
+    (uses linux (read nodes symbols source command selection dir) (write rows memory))
+    (bounds (stack 5440) (steps 281474976710656))
     (spec
       (requires
         (parsed-modules rows nodes symbols source)
@@ -508,6 +554,15 @@
 
     (body
       (when (!= (len memory) 33554432) (body (return false)))
+      (when (!= (len dir) 0)
+        (body
+          (let fd (openat 4294967196 dir 65536 0))
+          (when (or (< fd 0) (!= (close fd) 0))
+            (body
+              (call write 2 "Cannot open cache directory: ")
+              (call write 2 dir)
+              (call write 2 "\n")
+              (return false)))))
       (let total (len rows))
       (when (== total 0) (body (return true)))
       (var mode u8 (profile nodes source end release command))
@@ -570,12 +625,12 @@
                       (let count (- (field (at nodes root) end) (u32 root)))
                       (let cap (+ 104 (* 40 (+ row.extra count))))
                       (set! row.iface (window dst 0 n))
-                      (when (not (lookup row (window dst n 16777216) cap))
+                      (when (not (lookup row dir (window dst n 16777216) cap))
                         (body
                           (call write 2 "Invalid cache pair: ")
                           (call write 2 row.path)
                           (call write 2
-                            "\n  = note: cached .biface/.bproof pair is incomplete, corrupted, or fails digest check\n  = help: delete the stale .biface and .bproof files next to this source file and rebuild\n")
+                            "\n  = note: could not read a complete, valid .biface/.bproof pair\n  = help: check file paths and permissions or retry with a fresh cache directory\n")
                           (return false)))
                       (set! pos (+ pos (+ n (len row.records))))
                       (set! ready (+ ready 1))))))))
@@ -697,9 +752,9 @@
           (put tag 0 (| n (<< (u32 wide) 15)))))
       (return (record row cert n wide))))
 
-  (fn cache-finish (params (rows (mut-slice CacheEntry))) bool
-    (uses linux (write rows))
-    (bounds (stack 4568) (steps 4398046511104))
+  (fn cache-finish (params (rows (mut-slice CacheEntry)) (dir (slice u8))) bool
+    (uses linux (read dir) (write rows))
+    (bounds (stack 4720) (steps 8796093022208))
     (spec
       (requires (replayed-module-proofs rows))
       (ensures (implies result (complete-sidecars rows))))
@@ -730,10 +785,10 @@
               (when
                 (and
                   (not row.same-api)
-                  (!= (transfer path ApiSuffix api true) (len api)))
+                  (!= (transfer row dir ApiSuffix api true) (len api)))
                 (body
                   (return false)))
-              (when (!= (transfer path ProofSuffix proof true) (len proof))
+              (when (!= (transfer row dir ProofSuffix proof true) (len proof))
                 (body
                   (return false)))
               (call write 2 "cache miss: ")))

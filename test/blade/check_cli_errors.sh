@@ -30,6 +30,7 @@ for cc in blade1 blade_rel; do
 done
 cmp "$d/blade1.--help" "$d/blade_rel.--help"
 grep -Fq 'Usage:' "$d/blade1.--help"
+grep -Fq -- '--cache=DIR' "$d/blade1.--help"
 grep -Fq 'blade build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz' "$d/blade1.--help"
 grep -Fq 'blade verify fizzbuzz' "$d/blade1.--help"
 
@@ -122,6 +123,41 @@ reject() {
 
 "$bin/blade1" dev "$d/previous" "$d/old.elf" "$d/old.btv"
 controls=0
+
+# The module, not the source basename or cwd, selects each cache pair.
+obj="$d/object files"
+mkdir "$obj" "$d/a" "$d/b"
+printf '%s\n' '(module App (export main) (import Lib) (fn main (params) u64
+  (bounds (stack 128) (steps 64)) (body (return (value)))))' >"$d/a/unit"
+printf '%s\n' '(module Lib (export value) (import) (fn value (params) u64
+  (bounds (stack 64) (steps 32)) (body (return 0))))' >"$d/b/unit"
+cp "$d/a/unit" "$d/a/unit.biface"
+(
+    trap 'chmod 755 "$d/a" "$d/b"' 0
+    chmod 555 "$d/a" "$d/b"
+    "$bin/blade1" build --cache="$obj/" "$d/a/unit" "$d/b/unit" -o "$d/cold" 2>"$d/log"
+    [ "$(grep -c '^cache miss: ' "$d/log")" -eq 2 ]
+    cc=$(cd "$bin" && pwd)/blade_rel
+    (
+        cd "$d"
+        rc=0
+        "$cc" build --cache=. a/unit b/unit -o App.biface 2>log || rc=$?
+        [ "$rc" -eq 8 ] && [ ! -e App.biface ] && [ ! -e Lib.bproof ] || exit 1
+        "$cc" '--cache=object files' build a/unit b/unit -o warm 2>log
+    )
+    [ "$(grep -c '^cache hit: ' "$d/log")" -eq 2 ]
+    cmp "$d/cold" "$d/warm"
+)
+cmp "$d/a/unit" "$d/a/unit.biface"
+[ ! -e "$d/a/unit.bproof" ] && [ ! -e "$d/b/unit.biface" ] && [ ! -e "$d/b/unit.bproof" ] || exit 1
+rm "$d/a/unit.biface"
+"$bin/blade_rel" build --cache "$d/a/unit" "$d/b/unit" -o "$d/bare" 2>"$d/log"
+cmp "$d/cold" "$d/bare"
+for suffix in biface bproof; do
+    cmp "$obj/App.$suffix" "$d/a/unit.$suffix"
+    cmp "$obj/Lib.$suffix" "$d/b/unit.$suffix"
+done
+
 for state in fresh existing; do
     if [ "$state" = existing ]; then
         cp "$d/old.elf" "$elf"
@@ -178,6 +214,19 @@ for state in fresh existing; do
     reject 6 build test/multimodule/bad-return.blade -o "$elf"
     reject 6 build --invariants "$nf/inv-literal.blade" -o "$elf"
     reject 8 build --cache "$d/app" "$d/lib" -o "$elf"
+    reject 1 build --cache= "$good" -o "$elf"
+    reject 1 --cache="$obj" build --cache "$good" -o "$elf"
+    reject 8 build --cache="$d/missing" "$good" -o "$elf"
+    reject 8 build --cache="$obj" "$d/a/unit" "$d/b/unit" -o "$obj/App.bproof"
+    grep -Fq 'Cache path conflicts' "$d/blade1.err"
+    cmp "$obj/App.bproof" "$d/a/unit.bproof"
+    cp "$d/a/unit" "$d/App.biface"
+    reject 8 build --cache="$d" "$d/App.biface" "$d/b/unit" -o "$elf"
+    grep -Fq 'Cache path conflicts' "$d/blade1.err"
+    cmp "$d/a/unit" "$d/App.biface"
+    printf x >>"$obj/Lib.bproof"
+    reject 8 build --cache="$obj" "$d/a/unit" "$d/b/unit" -o "$elf"
+    cp "$d/b/unit.bproof" "$obj/Lib.bproof"
     reject 8 build "$good" "$ct" -o "$elf"
     reject 12 build "$d/scope" -o "$elf"
     reject 21 build "$d/type" -o "$elf"

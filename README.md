@@ -79,6 +79,7 @@ to stdout. Never redirect it over the input.
   before the files to fill missing imports from `src/std`. `--std=LinuxHost`
   and `--std=Replay` also select an entry module. For acyclic imports,
   `--cache` writes `.biface` and `.bproof` beside sources and replays proofs.
+  Use `--cache=DIR` to store them by module name in an existing directory.
 - **Conditional imports.** Replace the files and `--std` with
   `--manifest FILE --row NAME`. Use `check --manifest FILE --all-rows` to
   compare [interfaces](test/conditional/platforms.blade), not behavior.
