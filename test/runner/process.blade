@@ -1,7 +1,7 @@
 (module Process
-  (export decimal exact-line args Launch dev release start execute invoke require append
-    join path save remove no-output fresh artifact need load find has lines rest split
-    Cursor next-item lookup prefix-lines exact-count)
+  (export decimal exact-line args Launch dev release start execute invoke executable
+    feed pipeline require append join path save remove no-output fresh artifact need
+    load find has lines rest split Cursor next-item lookup prefix-lines exact-count)
   (import NativeTest FdIo)
 
   (axiom clone-child (nr 56) (args flags stack ptid ctid tls))
@@ -13,6 +13,10 @@
   (axiom anonymous-file (nr 319) (args name flags))
 
   (axiom redirect (nr 33) (args from to))
+
+  (axiom pipe-pair (nr 293) (args fds flags))
+
+  (axiom access-file (nr 21) (args name mode))
 
   (axiom seek (nr 8) (args fd offset origin))
 
@@ -397,28 +401,40 @@
       (assert (== (at words 1) (len data)))
       (return (at words 0))))
 
-  (fn invoke (params (session (ref Launch)) (command (slice u8)) (closed bool)) u64
-    (uses linux
-      (syscall clone-child)
-      (syscall redirect)
-      (syscall anonymous-file)
-      (syscall execute-file)
-      (syscall wait-child)
-      (write session)
-      (read command))
-    (bounds (stack 32768) (heap 8192) (steps 9007199254740992))
+  (fn executable (params (session (ref Launch)) (file (slice u8))) unit
+    (uses linux (syscall access-file) (read session file))
+    (bounds (stack 24576) (steps 4398046511104))
+
+    (body
+      (call fresh session file)
+      (var name (array u8 4096))
+      (put name (append name 0 file) 0)
+      (return (require session (== (syscall2 21 (ptr name) 1) 0) file))))
+
+  (fn temporary (params) u64
+    (uses linux (syscall anonymous-file))
+    (bounds (stack 1024) (steps 2199023255552))
 
     (body
       (var name (array u8 1))
-      (let out (syscall2 319 (ptr name) close-on-exec))
-      (let err (syscall2 319 (ptr name) close-on-exec))
-      (call need
-        (and (>= out 3) (>= err 3) (< out 0x80000000) (< err 0x80000000)) "memfd")
-      (set! session.command (path session command))
+      (let fd (syscall2 319 (ptr name) close-on-exec))
+      (call need (and (>= fd 3) (< fd 0x80000000)) "memfd")
+      (return fd)))
+
+  (fn spawn (params (command (slice u8)) (input u64) (out u64) (err u64) (closed bool))
+    i64
+    (uses linux
+      (syscall clone-child)
+      (syscall redirect)
+      (syscall execute-file)
+      (read command))
+    (bounds (stack 16384) (steps 9007199254740992))
+
+    (body
       (var bytes (array u8 8192))
       (var pointers (array u64 128))
-      (call need (< (len session.command) (len bytes)) "command length")
-      (let size (append bytes 0 session.command))
+      (call need (< (len command) (len bytes)) "command length")
+      (let size (append bytes 0 command))
       (put bytes size 0)
       (put pointers 0 (address bytes))
       (var count u64 1)
@@ -437,36 +453,68 @@
       (let pid (i64 (syscall5 56 signal-child 0 0 0 0)))
       (when (== pid 0)
         (body
-          (when (== (syscall2 33 out 1) 1)
+          (when
+            (and
+              (or (== input 0) (== (syscall2 33 input 0) 0))
+              (== (syscall2 33 out 1) 1)
+              (or (== err 2) (== (syscall2 33 err 2) 2)))
             (body
-              (when (== (syscall2 33 err 2) 2)
+              (when closed
                 (body
-                  (when closed
-                    (body
-                      (when (!= (close 1) 0) (body (call exit-group exec-failed)))))
-                  (call syscall3 59 (ptr bytes) (ptr (view-as u8 pointers)) 0)))))
+                  (when (!= (close 1) 0) (body (call exit-group exec-failed)))))
+              (call syscall3 59 (ptr bytes) (ptr (view-as u8 pointers)) 0)))
           (call exit-group exec-failed)))
       (call need (> pid 0) "clone")
+      (return pid)))
+
+  (fn wait-status (params (pid i64)) u64
+    (uses linux (syscall wait-child))
+    (bounds (stack 1024) (steps 2199023255552))
+
+    (body
       (var status (array u32 1))
       (let waited (i64 (syscall4 61 pid (ptr (view-as u8 status)) 0 0)))
       (call need (== waited pid) "wait4")
+      (return (at status 0))))
+
+  (fn collect (params (session (ref Launch)) (out u64) (err u64)) unit
+    (uses linux (write session))
+    (bounds (stack 2048) (steps 4398046511104))
+
+    (body
       (set! session.output (capture out (window session.memory 0 524288)))
       (set! session.errors
         (capture err (window session.memory 524288 (- (len session.memory) 524288))))
-      (let code (u64 (at status 0)))
+      (return unit)))
+
+  (fn run-file
+    (params (session (ref Launch)) (command (slice u8)) (input u64) (closed bool)) u64
+    (uses linux (write session) (read command))
+    (bounds (stack 24576) (heap 8192) (steps 18014398509481984))
+
+    (body
+      (let out (temporary))
+      (let err (temporary))
+      (set! session.command (path session command))
+      (let code (wait-status (spawn session.command input out err closed)))
+      (call collect session out err)
       (call require session (== (& code 255) 0) "child terminated by signal")
       (let result (>> code 8))
       (call require session (!= result exec-failed) "exec failed")
       (return result)))
 
-  (fn execute (params (session (ref Launch)) (command (slice u8)) (expected u64)) unit
+  (fn invoke (params (session (ref Launch)) (command (slice u8)) (closed bool)) u64
     (uses linux (write session) (read command))
-    (bounds (stack 49152) (heap 8192) (steps 18014398509481984))
+    (bounds (stack 32768) (heap 8192) (steps 36028797018963968))
 
     (body
-      (call need
-        (and (<= expected 255) (!= expected exec-failed)) "invalid expected exit")
-      (let result (invoke session command false))
+      (return (run-file session command 0 closed))))
+
+  (fn expect-status (params (session (ref Launch)) (expected u64) (result u64)) unit
+    (uses linux (read session))
+    (bounds (stack 4096) (steps 9007199254740992))
+
+    (body
       (when (!= expected result)
         (body
           (call write-str 2 "Expected exit ")
@@ -475,4 +523,77 @@
           (call write-u64 2 result)
           (call write-str 2 "\n")
           (call require session false "unexpected child status")))
-      (return unit))))
+      (return unit)))
+
+  (fn execute (params (session (ref Launch)) (command (slice u8)) (expected u64)) unit
+    (uses linux (write session) (read command))
+    (bounds (stack 49152) (heap 8192) (steps 72057594037927936))
+
+    (body
+      (call need
+        (and (<= expected 255) (!= expected exec-failed)) "invalid expected exit")
+      (let result (invoke session command false))
+      (return (expect-status session expected result))))
+
+  (fn feed
+    (params
+      (session (ref Launch))
+      (command (slice u8))
+      (input (slice u8))
+      (expected u64)) unit
+    (uses linux (syscall seek) (write session) (read command input))
+    (bounds (stack 32768) (heap 8192) (steps 36028797018963968))
+
+    (body
+      (call need
+        (and (<= expected 255) (!= expected exec-failed)) "invalid expected exit")
+      (let fd (temporary))
+      (call need (write-str fd input) "write child input")
+      (call need (== (syscall3 8 fd 0 0) 0) "rewind child input")
+      (let result (run-file session command fd false))
+      (call expect-status session expected result)
+      (call need (== (close fd) 0) "close child input")
+      (return unit)))
+
+  (fn connect (params (ends (mut-slice u32))) unit
+    (uses linux (syscall pipe-pair) (write ends))
+    (bounds (stack 1024) (steps 2199023255552))
+
+    (body
+      (assert (== (len ends) 2))
+      (let flags 0x80000)
+      (call need (== (syscall2 293 (ptr (view-as u8 ends)) flags) 0) "pipe2")
+      (return unit)))
+
+  (fn pipeline
+    (params
+      (session (ref Launch))
+      (source (slice u8))
+      (guest (slice u8))
+      (checker (slice u8))) unit
+    (uses linux (write session) (read source guest checker))
+    (bounds (stack 32768) (heap 24576) (steps 72057594037927936))
+
+    (body
+      (var input (array u32 2))
+      (var output (array u32 2))
+      (call connect input)
+      (call connect output)
+      (let out (temporary))
+      (let err (temporary))
+      (set! session.command (path session guest))
+      (let writer (spawn (path session source) 0 (at input 1) 2 false))
+      (let process (spawn session.command (at input 0) (at output 1) err false))
+      (let reader (spawn (path session checker) (at output 0) out 2 false))
+      (for i 0 2
+        (body
+          (call need (== (close (at input i)) 0) "close input pipe")
+          (call need (== (close (at output i)) 0) "close output pipe")))
+
+      (let produced (wait-status writer))
+      (let ran (wait-status process))
+      (let checked (wait-status reader))
+      (call collect session out err)
+      (call require session (== produced 0) source)
+      (call require session (== ran 0) guest)
+      (return (require session (== checked 0) checker)))))
