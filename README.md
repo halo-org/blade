@@ -60,7 +60,11 @@ an image matches its source. Raw `--mode=dev`, `--mode=release` and
 ## Write and build your own program
 
 Use one [module](grammar/blade.ebnf) per file. Put the operator first, as in
-`(+ c.bytes size)`. Declare `bounds` on each function. Audit requires a
+`(+ c.bytes size)`. A final expression in a function body returns its value:
+`(body (+ x y))` and `(body (return (+ x y)))` compile to the same code.
+Use `return` inside nested blocks or to exit early.
+
+Declare `bounds` on each function. Audit requires a
 `spec` on exported functions. Keep storage alive while slices refer to it.
 Blade specializes [generics](test/blade/generics_fn.blade) and
 [effect handlers](test/effects/contract.blade) at compile time

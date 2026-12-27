@@ -71,7 +71,7 @@ for limit in '(stack x)' '' '(bounds (heap 0) (stack 1) (steps 10))' \
     '(bounds (stack 0) (heap 0))' '(bounds (stack -1) (heap 0) (steps 1))'; do
     bad fn '(return n)' '' "$limit"
 done
-for stmt in '(let x)' '(var x)' '(set x 1)' '(set! 3 n)' '(set! (old n) n)' \
+for stmt in '(let x)' '(var x)' '(set x 1) (return n)' '(set! 3 n)' '(set! (old n) n)' \
     '(return)' '(return n n)' '(while n)' '(if true (body))' '(when 1 (return n))' \
     '(for i 0 (body))' '(for i 0 n (invariant) (body))' '(call)' '(call 1)' \
     '(proof (by ok))' '(put n i)' '(assert)' '(by)' '(meta ct true)'; do bad fn "$stmt"; done
@@ -80,13 +80,16 @@ for expr in 0x 0Xff 0xz 00 012 -2 1abc x-y. a..b x- a--b a# nil '#t' \
 line"' '"a"b' '(1 2)' '(+ 1)' '(- n 1 2)' '(not true false)' '(old)' \
     '(or true)' '(len a b)' '(at x)' '(ref a b)' '(= a b)' '(field n 1)' \
     '(true)' '(false)' '(body n)' '(! n)' '(| n)'; do bad fn "(return $expr)"; done
+for stmt in 'n n' '(f n) (let x 0)' '(when true (body n))' '(escape)' '(escape n n)'; do
+    bad fn "$stmt"
+done
 # NULs must go straight to the file, never through a shell variable.
 for expr in '"\000"' 'a\000'; do
     escaped=$(fn "(return $expr)")
     printf '%b' "$escaped" >"$d/input"
     reject_file
 done
-[ "$rejected" -eq 121 ] || fail "grammar corpus size: $rejected"
+[ "$rejected" -eq 126 ] || fail "grammar corpus size: $rejected"
 
 good mod '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
 for slot in '' "$spec" "$proof" "$spec$proof"; do good fn '(return n)' "$slot"; done
@@ -102,7 +105,10 @@ good mod "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write 
 good fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)'
 good fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))'
 good fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
-[ "$accepted" -eq 33 ] || fail "grammar positive size: $accepted"
+for expr in n '(let x n) (+ x 1)' '(f n)' '(op n)' '(escape n)' '(return (escape n n))'; do
+    good fn "$expr"
+done
+[ "$accepted" -eq 39 ] || fail "grammar positive size: $accepted"
 printf 'frontend_rejections=%d frontend_positives=%d\n' "$rejected" "$accepted"
 
 nested=true

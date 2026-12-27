@@ -86,7 +86,12 @@ EOF
 while IFS= read -r stmt; do invalid fn "$stmt"; done <<'EOF'
 (let x)
 (var x)
-(set x 1)
+(set x 1) (return n)
+n n
+(f n) (let x 0)
+(when true (body n))
+(escape)
+(escape n n)
 (set! 3 n)
 (set! (old n) n)
 (return)
@@ -183,7 +188,10 @@ valid fn '(match n (case A (body (cond (on true (body)) (body)))))'
 valid fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)'
 valid fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))'
 valid fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
-[ "$bad" = 136 ] && [ "$good" = 36 ] || fail "syntax vector counts: $bad $good"
+for expr in n '(let x n) (+ x 1)' '(f n)' '(op n)' '(escape n)' '(return (escape n n))'; do
+    valid fn "$expr"
+done
+[ "$bad" = 141 ] && [ "$good" = 42 ] || fail "syntax vector counts: $bad $good"
 # Export just the table builder from a private copy. Core omits exactly
 # one token (vec), so relax the builder's full-vocabulary count only for it.
 while IFS= read -r line; do

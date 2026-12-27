@@ -3,8 +3,8 @@ case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 set -f
 checks=0 controls=0
 
-for style in auto explicit; do
-    if [ "$style" = auto ]; then
+for style in auto explicit tail; do
+    if [ "$style" != explicit ]; then
         envelope='(t T) (choice Option) (xs (slice u16)) (counter (ref T))'
         fields='(inv (< self.x 10)) (x u8) (y u64) (z (array u16 4)) (q u32)'
         flat='(x u8) (y u32) (z u8)'
@@ -31,6 +31,12 @@ for style in auto explicit; do
         guard='(and (and d true) false)'
         proved='(^ (^ (^ (^ (& (& 255 3) 6) (| (| 1 2) 4)) 1) (+ (+ 0 0) 0)) (* (* 0 0) 0))'
     fi
+    literal=true
+    if [ "$style" != tail ]; then
+        result="(return $result)"
+        proved="(return $proved)"
+        literal='(return true)'
+    fi
     cat >"$d/native.$style" <<EOF
 (module X (export main) (import)
   (struct Envelope $envelope)
@@ -38,31 +44,31 @@ for style in auto explicit; do
   (struct Wire (layout 32 8) (tag u8 0) (code u64 16))
   (struct T $fields)
   (fn skip (params (n u64)) bool (uses linux) (bounds (stack 256) (steps 512))
-    (body (call exit-group 99) (return true)))
+    (body (call exit-group 99) $literal))
   (fn main (params) u64 (uses linux) (bounds (stack 1024) (steps 65536))
     (body
       (var t T) (var envelope Envelope) (var w Wire)
       (set! w.code 3) (set! t.x 2) (set! t.y w.code) (put t.z 2 4) (set! t.q 5)
       (let a $sum) (let b $product) (let d $value)
       (when $branch (body (return 255)))
-      (return $result))))
+      $result)))
 EOF
     cat >"$d/flat.$style" <<EOF
 (module X (export run) (import)
   (struct T $flat)
-  (fn skip (params (n u32)) bool (bounds (stack 128) (steps 512)) (body (return true)))
+  (fn skip (params (n u32)) bool (bounds (stack 128) (steps 512)) (body $literal))
   (fn run (params (t (ref T)) (m u32) (s u32)) u32 (uses (write t))
     (bounds (stack 1024) (steps 65536))
     (body
       (set! t.x (u8 2)) (set! t.y 9) (set! t.z (u8 3))
       (let a $small) (let b $product) (let d $value)
       (when $branch (body (return 255)))
-      (return $result))))
+      $result)))
 EOF
     cat >"$d/mir.$style" <<EOF
 (module X (export main) (import) (struct T $flat)
   (fn main (params) u64 (bounds (stack 1024) (steps 65536))
-    (body (let d $logic) (when $guard (body (return 7))) (return $proved))))
+    (body (let d $logic) (when $guard (body (return 7))) $proved)))
 EOF
     "$blade" fmt "$d/native.$style" >"$d/first"
     "$blade" fmt "$d/first" >"$d/second"
@@ -70,9 +76,12 @@ EOF
     "$blade" core "$d/first"
     grep -Fq "$sum" "$d/first"
     grep -Fq '(code u64 16)' "$d/first"
-    if [ "$style" = auto ]; then
+    if [ "$style" != explicit ]; then
         grep -Fxq '  (struct T' "$d/first"
         grep -Fxq '    (z (array u16 4))' "$d/first"
+    fi
+    if [ "$style" = tail ]; then
+        grep -Fxq "      $result)))" "$d/first"
     fi
     checks=$((checks + 1))
 done
@@ -89,30 +98,31 @@ grep -Fxq '(struct T (inv (< (+ self.x 1 2) 10)) (x u8) (y u64))' "$d/view"
 grep -Fq '(ensures (== result (^ x 1 2 3)))' "$d/view"
 checks=$((checks + 2))
 
-pair() {
+compare() {
     source=$1; shift
-    for style in auto explicit; do
+    for style in auto explicit tail; do
         fresh_build "$d/$style" "$@" "$d/$source.$style"
     done
     cmp "$d/auto" "$d/explicit"
-    checks=$((checks + 1))
+    cmp "$d/auto" "$d/tail"
+    checks=$((checks + 2))
 }
 for mode in build --mode=dev --mode=release --mode=trace boot; do
     if [ "$mode" = boot ]; then
-        pair native "$bin/lisp0" boot/boot.lisp
+        compare native "$bin/lisp0" boot/boot.lisp
         chmod +x "$d/auto"
     else
-        pair native "$blade" "$mode"
+        compare native "$blade" "$mode"
         if [ "$mode" = build ]; then verify_both 0 "$d/auto"; fi
     fi
     status 39 "$d/auto"
     checks=$((checks + 1))
 done
 for target in wasm32 arm64; do
-    pair flat "$blade" build "--target=$target"
+    compare flat "$blade" build "--target=$target"
 done
 for mode in dev release; do
-    for style in auto explicit; do
+    for style in auto explicit tail; do
         clear_output "$d/$style"
         clear_output "$d/$style.btv"
         "$blade" "$mode" "$d/mir.$style" "$d/$style" "$d/$style.btv"
@@ -123,7 +133,9 @@ for mode in dev release; do
     done
     cmp "$d/auto" "$d/explicit"
     cmp "$d/auto.btv" "$d/explicit.btv"
-    checks=$((checks + 2))
+    cmp "$d/auto" "$d/tail"
+    cmp "$d/auto.btv" "$d/tail.btv"
+    checks=$((checks + 4))
 done
 
 reject() {
@@ -136,6 +148,43 @@ reject() {
     }
     controls=$((controls + 1))
 }
+proof() {
+    cat >"$d/bad" <<EOF
+(module X (export main) (import)
+  (fn id (params (x u64)) u64 (bounds (stack 128) (steps 64))
+    (spec (ensures (== result x))) (body $1))
+  (fn main (params) u64 (bounds (stack 256) (steps 512))
+    ${3-} (body (let y 42) $2)))
+EOF
+}
+post='(spec (ensures (== result 42)))'
+proof '(return x)' '(return (id y))' "$post"
+"$blade" audit --status "$d/bad" >"$d/explicit.status"
+proof x '(id y)' "$post"
+"$blade" audit --status "$d/bad" >"$d/tail.status"
+cmp "$d/explicit.status" "$d/tail.status"
+grep -Fq 'ensures [proved] (== result 42)' "$d/tail.status"
+fresh_build "$d/cold" "$blade" build --cache "$d/bad" 2>"$d/log"
+grep -Fq 'cache miss:' "$d/log"
+fresh_build "$d/hot" "$blade" build --cache "$d/bad" 2>"$d/log"
+grep -Fq 'cache hit:' "$d/log"
+cmp "$d/cold" "$d/hot"
+status 42 "$d/hot"
+checks=$((checks + 6))
+proof x '(id 41)' "$post"
+reject 6 'Unproved VC: ensures main' "$blade" build --cache
+proof x 'true'
+reject 21 "expected 'u64', found 'bool'" "$blade" build
+grep -Fq '^^^^ incompatible type here' "$d/log"
+proof x '(set y 42)'
+reject 12 "unresolved name 'set'" "$blade" build
+proof x 'y (return 0)'
+reject 3 "expected ')'" "$blade" build
+proof x '(when true (body y)) y'
+reject 3 'expected a statement' "$blade" build
+proof x '(proof)'
+reject 3 'a final expression' "$blade" build
+
 for fields in '(layout 16 4) (x u64 0)' '(layout 16 8) (x u64 1)' \
               '(layout 16 8) (x u64 0) (x u64 8)' '(layout 16 8) (x u64 0) (y u64 0)' \
               '(layout 18 8) (x u64 0)' '(layout 16 3) (x u64 0)' \
@@ -187,6 +236,8 @@ checks=$((checks + 1))
 expression "(^$args 1)"
 reject 9 E009 "$blade" build
 grep -Fq 'depth exceeds 256' "$d/log"
+proof x "(^$args 1)"
+reject 9 'depth exceeds 256' "$blade" build
 args=' 1'
 while [ "${#args}" -lt 65536 ]; do args=$args$args; done
 expression "(^$args)"
