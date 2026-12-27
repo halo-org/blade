@@ -21,7 +21,7 @@ def function(body='(return n)', slots='', bounds=BOUNDS):
     return module(f'(fn run (params (n u64)) u64 (uses) {bounds} {slots} (body {body}))')
 
 
-TOKEN = re.compile(r'[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|[^() \n\t\r"]+')
+TOKEN = re.compile(r'\((?=[ \n\t\r]*[()])|[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|[^() \n\t\r"]+')
 
 
 def tokens(source):
@@ -45,6 +45,9 @@ def tokens(source):
 
 
 def negatives():
+    for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x u64) x)', '(fn () x y)',
+                '(fn ((x u64)))', '(fn name (params) true)', '(())']:
+        yield function(bad)
     yield module('(ct)')
     yield module('(fn f (params) u64 (ct true) (body 0))')
     yield module('(fn f (params) u64 (stack-fuel x) (body 0))')
@@ -126,6 +129,9 @@ def negatives():
 
 
 def positives():
+    yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
+    yield function('(fold n 0 (fn ((a u64) (x u8)) (+ a (u64 x))))')
+    yield function('(fn f (  (x u64) ) (spec (ensures (== result x))) x) (f n)')
     yield module('(fn f (params) u64 (ct) (intrinsic sha256-block) (body 0))')
     yield module('(fn f (params) u64 (stack-fuel 1) (body 0))')
     yield module('(checked-slices) (linear-memory) (arm64-linux "p")')
