@@ -7,9 +7,10 @@ case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
     1:--cli) groups='cli_checks' ;;
     1:--proof-cache-bench) groups='proof_benchmark' ;;
+    *:--witness) groups= ;;
     1:--full) groups='core cli_checks resources platform ct x25519 streams formats signatures tokens kdf examples library collections system
                      audits caches replay schedules compiler mutations stdlib_mutations parity targets checksums' ;;
-    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench]" >&2; exit 1 ;;
+    *) echo "usage: ./test.sh [--full|--cli|--proof-cache-bench|--witness [bytering|btree INDEX [--replay HEX]]]" >&2; exit 1 ;;
 esac
 
 # /proc/uptime supplies monotonic centiseconds without an external date or
@@ -263,8 +264,16 @@ schedules() {
     native status_app 'status board' 'status_schedules status_controls status_budgets'
 }
 
+build_witness() {
+    build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
+        src/std/testing/property_cli.blade test/blade/support.blade test/runner/process.blade test/runner/fixtures.blade \
+        test/mutation/witness.blade -o "$tmp/witness"
+}
+
 mutations() {
     run 'AST mutation testing' mutation_cases ./test/mutation/check.sh build
+    build_witness
+    run 'mutation witnesses' 'mutation_witnesses mutation_controls' "$tmp/witness" "$tmp/witnesses"
 }
 
 stdlib_mutations() {
@@ -341,6 +350,12 @@ tmp=
 trap 'wait; rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 tmp=$(mktemp -d build/suite.XXXXXXXX)
+if [ "${1:-}" = --witness ]; then
+    shift
+    build_witness
+    "$tmp/witness" "$tmp/witnesses" "$@"
+    exit 0
+fi
 set +f
 build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
     test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
