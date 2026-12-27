@@ -8,24 +8,17 @@ case $bin in /*) ;; *) bin=$PWD/$bin ;; esac
 case $d in /*) ;; *) d=$PWD/$d ;; esac
 root=$PWD
 
-# Every provider (including irregular spellings and entry modules) occurs
-# exactly once. The zero-filled name/path table shares the cache mapping.
-map=
-while IFS= read -r line; do
-    case $line in *'"'*' src/std/'*' src/std/'*) map=${line#*\"}; map=${map%%\"*} ;; esac
-done <src/direct.blade
-[ "${#map}" -lt 2048 ] || fail 'std catalog overflows path space'
-providers=' '
-set -- $map
-for file in src/std/*.blade src/std/entry/*.blade; do
+# Match the catalog to the module headers, including the entry modules.
+"$blade" fmt src/std/catalog >"$d/catalog"
+cmp "$d/catalog" src/std/catalog
+map=$(cat src/std/catalog)
+set -- src/std/*.blade src/std/entry/*.blade
+[ "$(grep -c '(meta source ' src/std/catalog)" = "$#" ] || fail 'wrong catalog size'
+for file do
     read -r kind name extra <"$file"
     [ "$kind" = '(module' ] || fail "no module header in $file"
-    case $providers in *" $name "*) fail "duplicate provider: $name" ;; esac
-    providers="$providers$name "
-    case " $map " in *" $name $file "*) ;; *) fail "missing $name $file" ;; esac
-    shift 2
+    case $map in *"(meta source $name \"${file#src/std/}\")"*) ;; *) fail "missing $name $file" ;; esac
 done
-[ "$#" = 0 ] || fail 'extra std catalog entries'
 
 expect() {
     rc=$1; shift
@@ -103,6 +96,26 @@ for compiler in blade1 blade_rel; do
     expect 1 build --std=Unknown m -o image
     expect 1 fmt --std m
     expect 1 core --std m
+    # Explicit inputs work outside the checkout, without a catalog.
+    echo '(module App (export main) (import Io)
+      (fn main (params) u64 (bounds (stack 64) (steps 32)) (body (return 0))))' >app
+    "$cc" build app empty -o explicit
+    expect 3 check --std m
+    grep -Fq 'src/std/catalog' log
+    echo '(module Std (export) (import) (meta source Io "entry/moved file"))' >src/std/catalog
+    cp empty 'src/std/entry/moved file'
+    "$cc" build --std app -o moved
+    cmp explicit moved
+    checks=$((checks+1))
+    expect 1 build --std m -o src/std/catalog
+    expect 1 build --std m -o 'src/std/entry/moved file'
+    for bad in '(meta source Io "a") (meta source Io "b")' \
+               '(meta source Io "a") (meta source B "a")' \
+               '(meta source Io "/absolute")' '(meta source Io "a" true)'; do
+        echo "(module Std (export) (import) $bad)" >src/std/catalog
+        expect 4 check --std m
+    done
+    cp "$root/src/std/catalog" src/std/catalog
     expect 1 build --std m -o src/std/io.blade
     expect 4 check --std unknown
     expect 4 check --std vec
@@ -129,7 +142,7 @@ for compiler in blade1 blade_rel; do
     expect 9 check --std two "$@"
     expect 1 check --std m "$@" empty
 
-    # Fill all 64 cache rows while sharing the mapping with the std catalog.
+    # Fill all 64 cache rows with both explicit and implicit imports.
     shift 3 # 59 extra files, main and four imports leave room for the flags.
     cat >full <<'BLADE'
 (module Full (export main) (import Bytes Slab Ring Csv)
