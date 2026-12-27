@@ -1296,3 +1296,314 @@ file invalid
 END
 case pattern-secret 8 build --nonfunc @/invalid -o @/out.elf
 secret-dependent;native verification failed
+
+# Project the actual CLI diagnostics into Diag's byte-offset records. These
+# fixtures use single-line tokens, at most one related site and unclipped marks.
+file project
+(module DiagnosticProjection
+  (export main)
+  (import Diag Process)
+
+  (fn span (params (stderr (slice u8)) (prefix (slice u8)) (mark (slice u8)))
+    DiagnosticSpan
+    (uses linux (read stderr prefix mark))
+    (bounds (stack 32768) (heap 2097152) (steps 1152921504606846976))
+
+    (body
+      (let start (find stderr prefix))
+      (assert (< start (len stderr)))
+      (let (mut where) (Cursor (rest stderr (+ start (len prefix)))))
+      (let path (split (ref where) 58))
+      (let line (decimal (split (ref where) 58)))
+      (let column (decimal (split (ref where) 10)))
+      (call split (ref where) 10)
+      (call split (ref where) 10)
+      (let underline (split (ref where) 10))
+      (let (mut caret) (Cursor (rest underline (find underline mark))))
+      (let width (len (next-item (ref caret))))
+      (let bytes (load path))
+      (let (mut src) (Cursor bytes))
+      (for i 1 line
+        (body
+          (call split (ref src) 10)))
+
+      (let offset (+ (- (len bytes) (len src.data)) (- column 1)))
+      (assert (and (> width 0) (<= (+ offset width) (len bytes))))
+      (return (DiagnosticSpan (rest path (len (argv 2))) offset (+ offset width)))))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 65536) (heap 8388608) (steps 8070450532247928832))
+
+    (body
+      (let stderr (load (argv 1)))
+      (let header (rest stderr (+ (find stderr "error[E") 7)))
+      (let code (decimal (window header 0 3)))
+      (let (mut title) (Cursor (rest header 6)))
+      (let (mut help) (Cursor (rest stderr (+ (find stderr "= help: ") 8))))
+      (let reason (join (split (ref title) 10) (join "\n" (split (ref help) 10))))
+      (let primary (span stderr "--> " "^"))
+      (let (mut related) (type (array DiagnosticSpan 1)))
+      (let named (has stderr "::: "))
+      (when named (body (set! (at related 0) (span stderr "::: " "-"))))
+      (assert (diag-sexp code (ref primary) (window related 0 (u64 named)) reason))
+      (return 0))))
+END
+canonical @/project
+run 0 build/blade1 build src/lex.blade src/parse.blade src/check.blade src/diag.blade src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade @/project -o @/encode-blade1
+run 0 build/blade_rel build src/lex.blade src/parse.blade src/check.blade src/diag.blade src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade test/runner/process.blade @/project -o @/encode-blade_rel
+identical @/encode-blade1 @/encode-blade_rel
+
+file borrow
+(module App (export main) (import)
+  (struct R (n u64))
+  (fn bump (params (x (mut-ref R)) (y (ref R))) unit (body (set! x.n y.n)))
+  (fn main (params) u64 (body
+    (let (mut a) (type R))
+    (call bump (mut-ref a) (ref a)) 0)))
+END
+case feature-borrow 24 build @/borrow -o @/out.elf
+error[E024]: overlapping call loans;--> @/borrow:6:29;^^^ cannot prove these arguments disjoint;::: @/borrow:6:17;------- exclusive loan here;= help: pass independent roots or non-overlapping constant ranges
+record (diagnostic (code E024) (span "borrow" 217 220) (related (span "borrow" 205 212)) (reason "overlapping call loans%0apass independent roots or non-overlapping constant ranges"))
+
+file shared
+(module App (export main) (import)
+  (struct R (n u64))
+  (fn bump (params (x (mut-ref R)) (y (ref R))) unit (body (set! x.n y.n)))
+  (fn main (params) u64 (body
+    (let (mut a) (type R))
+    (call bump (ref a) (ref a)) 0)))
+END
+case feature-shared 24 build @/shared -o @/out.elf
+error[E024]: invalid borrow;--> @/shared:6:17;^^^ write requires a known exclusive loan;= help: pass '(mut-ref x)' from writable storage to a '(mut-ref T)' parameter
+
+file live
+(module App (export main) (import)
+  (struct R (n u64))
+  (fn bump (params (x (mut-ref R)) (y (ref R))) unit (body (set! x.n y.n)))
+  (fn main (params) u64 (body
+    (let (mut a) (type R))
+    (let loan (mut-ref a))
+    (set! a.n 1) loan.n)))
+END
+case feature-live 24 build @/live -o @/out.elf
+error[E024]: conflicting live loans;--> @/live:7:11;^^^ write overlaps a live loan;::: @/live:6:10;---- loan still in use;= help: finish using the loan before accessing its parent
+record (diagnostic (code E024) (span "live" 226 229) (related (span "live" 198 202)) (reason "conflicting live loans%0afinish using the loan before accessing its parent"))
+
+file row
+(module App (export main) (import)
+  (struct R (n u64))
+  (fn bump (params (x (mut-ref R)) (y (ref R))) unit (uses (read x y)) (body (set! x.n y.n)))
+  (fn main (params) u64 (body
+    (let (mut a) (type R))
+    (call bump (mut-ref a) (ref a)) 0)))
+END
+case feature-row 24 build @/row -o @/out.elf
+error[E024]: invalid borrow;--> @/row:3:61;^^^^ access row contradicts the declared loan mode;::: @/row:3:24;------- parameter type here;= help: use 'read' for shared access and 'write' for exclusive access
+
+file caller
+(module App (export main) (import Wallet)
+  (fn main (params) u64 (body
+    (let coin (mint 1))
+    coin.balance)))
+END
+file wallet
+(module Wallet (export Coin mint) (import)
+  (struct Coin (secret u64))
+  (fn mint (params (n u64)) Coin (body (Coin n))))
+END
+case feature-caller 23 build @/caller @/wallet -o @/out.elf
+error[E023]: private record representation;--> @/caller:4:5;^^^^^^^^^^^^ without (open-record) the representation is only available inside its module;= help: use an exported constructor or operation from the defining module
+absent secret;did you mean;available fields
+record (diagnostic (code E023) (span "caller" 100 112) (related) (reason "private record representation%0ause an exported constructor or operation from the defining module"))
+
+file immutable
+(module App (export main) (import)
+  (fn main (params) u64 (body
+    (let x (type u64 2))
+    (set! x 1) x)))
+END
+case feature-immutable 24 build @/immutable -o @/out.elf
+error[E024]: cannot write to an immutable local;--> @/immutable:4:11;^ write requires a mutable binding;::: @/immutable:3:10;- the binding has no mut marker;= help: use (let (mut name) value) to allow mutation
+record (diagnostic (code E024) (span "immutable" 100 101) (related (span "immutable" 74 75)) (reason "cannot write to an immutable local%0ause (let (mut name) value) to allow mutation"))
+
+file capture
+(module App (export main) (import)
+  (fn main (params) u64 (body
+    (let (mut x) (u64 2))
+    (fn inc ((v u64)) (+ v x))
+    (inc 1))))
+END
+case feature-capture 4 build @/capture -o @/out.elf
+error[E004]: invalid static operation;--> @/capture:4:28;^ only immutable scalar bindings can be captured;::: @/capture:3:15;- not an immutable binding;= help: remove 'mut' or capture an immutable scalar copy
+record (diagnostic (code E004) (span "capture" 118 119) (related (span "capture" 79 80)) (reason "invalid static operation%0aremove 'mut' or capture an immutable scalar copy"))
+
+file anonymous
+(module App (export main) (import)
+  (fn main (params) u64 (body
+    (let (mut x) (u64 2))
+    (let f (fn () true))
+    (inc 1))))
+END
+case feature-anonymous 4 build @/anonymous -o @/out.elf
+error[E004]: invalid static operation;--> @/anonymous:4:13;^^ anonymous functions are only valid in a static argument slot;= help: pass a scalar function or '(fn ((x u64)) (+ x 1))' matching the required signature
+record (diagnostic (code E004) (span "anonymous" 103 105) (related) (reason "invalid static operation%0apass a scalar function or '(fn ((x u64)) (+ x 1))' matching the required signature"))
+
+file operation
+(module App (export main) (import)
+  (fn test (generic T (needs pred (params (x T)) bool))
+    (params (v T)) bool (body (pred v)))
+  (fn main (params) u64 (body
+    (assert (test (u64 3) (fn ((v u64)) (u64 2)))) 0)))
+END
+case feature-operation 4 build @/operation -o @/out.elf
+error[E004]: invalid static operation;--> @/operation:5:42;^^^ operation result type mismatch;::: @/operation:2:50;---- expected this result type;= help: return a scalar of the required type
+record (diagnostic (code E004) (span "operation" 203 206) (related (span "operation" 84 88)) (reason "invalid static operation%0areturn a scalar of the required type"))
+
+file param
+(module App (export main) (import)
+  (fn test (generic T (needs pred (params (x u64)) bool))
+    (params (v T)) bool (body (pred v)))
+  (fn main (params) u64 (body
+    (assert (test (u64 3) (fn ((v u8)) true))) 0)))
+END
+case feature-param 4 build @/param -o @/out.elf
+error[E004]: invalid static operation;--> @/param:5:35;^^ operation parameter does not match the required scalar type;::: @/param:2:46;--- required type here;= help: match the operation's parameter and result types exactly
+record (diagnostic (code E004) (span "param" 198 200) (related (span "param" 80 83)) (reason "invalid static operation%0amatch the operation's parameter and result types exactly"))
+
+file condition
+(module App (export main) (import)
+  (enum Opt u8 (None 0) (Some 1 u64))
+  (fn main (params) u64 (body
+    (let v (if 1 2 3)) v)))
+END
+case feature-condition 45 build @/condition -o @/out.elf
+error[E045]: condition must have type 'bool': expected 'bool', found 'integer';--> @/condition:4:16;^ incompatible type here;use an explicit comparison such as '(!= x 0)'
+record (diagnostic (code E045) (span "condition" 118 119) (related) (reason "condition must have type 'bool': expected 'bool', found 'integer'%0aconditions must be boolean; use an explicit comparison such as '(!= x 0)'"))
+
+file if
+(module App (export main) (import)
+  (enum Opt u8 (None 0) (Some 1 u64))
+  (fn main (params) u64 (body
+    (let v (if true (u64 1) false)) v)))
+END
+case feature-if 21 build @/if -o @/out.elf
+error[E021]: conditional branches have different types: expected 'u64', found 'bool';--> @/if:4:29;^^^^^ incompatible branch result;::: @/if:4:22;--- expected type from this branch;= help: end each reachable arm with a value of the same type
+record (diagnostic (code E021) (span "if" 131 136) (related (span "if" 124 127)) (reason "conditional branches have different types: expected 'u64', found 'bool'%0aend each reachable arm with a value of the same type"))
+
+file cond
+(module App (export main) (import)
+  (enum Opt u8 (None 0) (Some 1 u64))
+  (fn main (params) u64 (body
+    (let v (cond (on true (u8 1)) false)) v)))
+END
+case feature-cond 21 build @/cond -o @/out.elf
+error[E021]: conditional branches have different types: expected 'u8', found 'bool';--> @/cond:4:35;^^^^^ incompatible branch result;::: @/cond:4:28;-- expected type from this branch;= help: end each reachable arm with a value of the same type
+record (diagnostic (code E021) (span "cond" 137 142) (related (span "cond" 130 132)) (reason "conditional branches have different types: expected 'u8', found 'bool'%0aend each reachable arm with a value of the same type"))
+
+file match
+(module App (export main) (import)
+  (enum Opt u8 (None 0) (Some 1 u64))
+  (fn main (params) u64 (body
+    (let v (match (Some 1) (case Some x (body x)) (case None false))) v)))
+END
+case feature-match 21 build @/match -o @/out.elf
+error[E021]: conditional branches have different types: expected 'u64', found 'bool';--> @/match:4:62;^^^^^ incompatible branch result;::: @/match:4:47;- expected type from this branch;= help: end each reachable arm with a value of the same type
+record (diagnostic (code E021) (span "match" 164 169) (related (span "match" 149 150)) (reason "conditional branches have different types: expected 'u64', found 'bool'%0aend each reachable arm with a value of the same type"))
+
+file out-of-range
+(module App (export main) (import)
+  (enum Opt u8 (None 0) (Some 1 u64))
+  (fn main (params) u64 (body
+    (let v (if true (u8 1) 256)) v)))
+END
+case feature-out-of-range 21 build @/out-of-range -o @/out.elf
+error[E021]: conditional branches have different types: expected 'u8', found 'integer';--> @/out-of-range:4:28;^^^ incompatible branch result;::: @/out-of-range:4:22;-- expected type from this branch;= help: end each reachable arm with a value of the same type
+
+file fuel
+(module App (export main) (import)
+  (const X u64 (comptime
+    (body (for i 0 1048576 (body 0)) 1)))
+  (fn main (params) u64 (body X)))
+END
+case feature-fuel 4 build @/fuel -o @/out.elf
+error[E004]: comptime step limit exceeded;--> @/fuel:3:12;^^^ cannot evaluate this operation;::: @/fuel:2:17;-------- required by this comptime constant;the module shares 1048576 steps
+record (diagnostic (code E004) (span "fuel" 71 74) (related (span "fuel" 51 59)) (reason "comptime step limit exceeded%0areduce iterations; the module shares 1048576 steps"))
+
+file effects
+(module App (export main) (import)
+  (const X u64 (comptime
+    (if false (argc) 0)))
+  (fn main (params) u64 (body X)))
+END
+case feature-effects 4 build @/effects -o @/out.elf
+error[E004]: effectful or unsupported comptime operation;--> @/effects:3:16;^^^^ cannot evaluate this operation;::: @/effects:2:17;-------- required by this comptime constant;every branch must be pure and bounded
+record (diagnostic (code E004) (span "effects" 75 79) (related (span "effects" 51 59)) (reason "effectful or unsupported comptime operation%0amove effects to runtime; every branch must be pure and bounded"))
+
+file declared
+(module App (export main) (import)
+  (fn env (params) u64 (uses linux) (body (argc)))
+  (const X u64 (comptime (env)))
+  (fn main (params) u64 (body X)))
+END
+case feature-declared 4 build @/declared -o @/out.elf
+error[E004]: effectful or unsupported comptime operation;--> @/declared:2:25;^^^^ cannot evaluate this operation;::: @/declared:3:17;-------- required by this comptime constant;every branch must be pure and bounded
+record (diagnostic (code E004) (span "declared" 59 63) (related (span "declared" 102 110)) (reason "effectful or unsupported comptime operation%0amove effects to runtime; every branch must be pure and bounded"))
+
+file storage
+(module App (export main) (import)
+  (const X u64 (comptime
+    (body (let (mut a) (type (array u64 65536))) (let (mut b) (type (array u64 65536))) 1)))
+  (fn main (params) u64 (body X)))
+END
+case feature-storage 4 build @/storage -o @/out.elf
+error[E004]: comptime storage limit exceeded;--> @/storage:3:51;^^^ cannot evaluate this operation;::: @/storage:2:17;-------- required by this comptime constant;= help: reduce array sizes and live locals (1 MiB workspace, 1024 bindings)
+record (diagnostic (code E004) (span "storage" 110 113) (related (span "storage" 51 59)) (reason "comptime storage limit exceeded%0areduce array sizes and live locals (1 MiB workspace, 1024 bindings)"))
+
+file output
+(module App (export main) (import)
+  (const A (array u8 65536) (comptime (body (let v (type (array u8 65536))) v)))
+  (const B u64 (comptime 3))
+  (fn main (params) u64 (body B)))
+END
+case feature-output 4 build @/output -o @/out.elf
+error[E004]: comptime output limit exceeded;--> @/output:3:26;^ cannot evaluate this operation;::: @/output:3:17;-------- required by this comptime constant;= help: shrink the folded constants to 65536 bytes per module
+record (diagnostic (code E004) (span "output" 141 142) (related (span "output" 132 140)) (reason "comptime output limit exceeded%0ashrink the folded constants to 65536 bytes per module"))
+
+file trap
+(module App (export main) (import)
+  (const X u64 (comptime
+    (/ 10 0)))
+  (fn main (params) u64 (body X)))
+END
+case feature-trap 4 build @/trap -o @/out.elf
+error[E004]: comptime evaluation trapped;--> @/trap:3:6;^ cannot evaluate this operation;::: @/trap:2:17;-------- required by this comptime constant;= help: check assertions, arithmetic ranges and divisors before folding
+
+file steps
+(module App (export main) (import)
+  (fn inc (params (v u64)) u64 (body (+ 1 v)))
+  (fn main (params) u64 (bounds (stack 512) (steps 8))
+    (body (inc 2))))
+END
+case feature-steps 53 build @/steps -o @/out.elf
+error[E053]: function 'main' exceeds declared steps budget;--> @/steps:3:52;^ declared steps budget exceeded;= note: declared steps budget is 8 steps, requires at least 9 steps;= help: increase '(steps ...)' to at least 9
+record (diagnostic (code E053) (span "steps" 133 134) (related) (reason "function 'main' exceeds declared steps budget%0aincrease '(steps ...)' to at least 9"))
+
+file heap
+(module App (export main) (import)
+  (fn alloc (params) u64 (uses linux) (body (len (mmap 128))))
+  (fn main (params) u64 (uses linux) (bounds (stack 512) (heap 64) (steps 512))
+    (body (alloc))))
+END
+case feature-heap 52 build @/heap -o @/out.elf
+error[E052]: function 'main' exceeds declared heap budget;--> @/heap:3:64;^^ declared heap budget exceeded;= note: declared heap budget is 64 bytes, requires at least 128 bytes;= help: increase '(heap ...)' to at least 128
+record (diagnostic (code E052) (span "heap" 161 163) (related) (reason "function 'main' exceeds declared heap budget%0aincrease '(heap ...)' to at least 128"))
+
+file stack
+(module App (export main) (import)
+  (fn inc (params (v u64)) u64 (body (+ 1 v)))
+  (fn main (params) u64 (bounds (stack 1) (steps 1024))
+    (body (inc 2))))
+END
+case feature-stack 8 build @/stack -o @/out.elf
+error[E008]: ELF verification failed for '@/out.elf': declared stack bound exceeded;= note: function #1 declared 1 bytes, but native CFG peak requires 40 bytes;= help: increase '(bounds (stack ...))' to at least 40;--> @/stack:3:7;^^^^ native verification failed for this function;::: @/stack:3:40;- declared stack ceiling
