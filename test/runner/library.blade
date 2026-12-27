@@ -257,13 +257,45 @@
       (call append out (append out pos new) (rest data (+ pos n)))
       (return out)))
 
-  (fn lower (params (session (ref Launch)) (src Source) (id u64) (cost (slice u8))) unit
-    (uses linux (read session src cost))
-    (bounds (stack 8192) (heap 2097152) (steps 36028797018963968))
+  (fn prefer-instance (params (src Source) (first u64) (chosen u64)) (slice u8)
+    (uses linux (read src))
+    (bounds (stack 4096) (heap 2097152) (steps 36028797018963968))
 
     (body
+      (let position (- (field (at src.nodes first) start) 1))
+      (let start (- (field (at src.nodes chosen) start) 1))
+      (let tail (rest src.data start))
+      (let end (find tail ")"))
+      (call need (and (< position start) (< end (len tail))) "instance span")
+      (let size (+ end 1))
+      (let remaining (replace src.data start size ""))
+      (return (replace remaining position 0 (window tail 0 size)))))
+
+  (fn lower (params (session (ref Launch)) (src Source) (id u64) (cost (slice u8))) unit
+    (uses linux (read session src cost))
+    (bounds (stack 8192) (heap 4194304) (steps 72057594037927936))
+
+    (body
+      (var decl u64 id)
+      (var data (slice u8) src.data)
+      (when (== (field (at src.nodes id) kind) Tok.Instance)
+        (body
+          (let template (spelling src (+ id 2)))
+          (var first u64 id)
+          (for i 0 id
+            (body
+              (let k (field (at src.nodes i) kind))
+              (when (and (== k Tok.Fn) (same template (spelling src (+ i 1))))
+                (body
+                  (set! decl i)))
+              (when (and (== k Tok.Instance) (same template (spelling src (+ i 2))))
+                (body
+                  (when (< i first) (body (set! first i)))))))
+
+          (call need (< decl first) template)
+          (when (< first id) (body (set! data (prefer-instance src first id))))))
       (var index u64 0)
-      (for i (+ id 2) (field (at src.nodes id) end)
+      (for i (+ decl 2) (field (at src.nodes decl) end)
         (body
           (when (== (field (at src.nodes i) kind) Tok.Bounds)
             (body
@@ -276,7 +308,7 @@
 
       (when (same cost "ensures")
         (body
-          (for i (+ id 2) (field (at src.nodes id) end)
+          (for i (+ decl 2) (field (at src.nodes decl) end)
             (body
               (when (== (field (at src.nodes i) kind) Tok.Ensures)
                 (body
@@ -295,7 +327,7 @@
       (return
         (save
           (path session "@/short.blade")
-          (replace src.data node.start node.size value)))))
+          (replace data node.start node.size value)))))
 
   (fn check-budget
     (params
@@ -371,11 +403,18 @@
           (let name (next-item (ref functions)))
           (let all (same name "*"))
           (var count u64 0)
+          (var templates u64 0)
           (for i 0 (len src.nodes)
             (body
+              (let kind (field (at src.nodes i) kind))
+              (let template-fn
+                (and
+                  (== kind Tok.Fn)
+                  (== (field (at src.nodes (+ i 2)) kind) Tok.Generic)))
+              (when template-fn (body (set! templates (+ templates 1))))
               (when
                 (and
-                  (== (field (at src.nodes i) kind) Tok.Fn)
+                  (or (and (== kind Tok.Fn) (not template-fn)) (== kind Tok.Instance))
                   (or all (same (spelling src (+ i 1)) name)))
                 (body
                   (call check-budget session plan src i files)
@@ -383,7 +422,11 @@
 
           (if all
             (body
-              (call need (== count (lines src.data "  (fn ")) "function count"))
+              (call need
+                (==
+                  (+ count templates)
+                  (+ (lines src.data "  (fn ") (lines src.data "  (instance ")))
+                "function count"))
             (body
               (call need (== count 1) name)))
           (set! seen (+ seen count))))
@@ -598,6 +641,8 @@
               name))))
       (when
         (or
+          (same name "checksum")
+          (same name "utf8")
           (same name "dns")
           (same name "html")
           (same name "h2frame")
@@ -606,6 +651,22 @@
           (same name "cbor"))
         (body
           (call execute session (args "build/blade_rel audit --status" libs) 0)))
+      (when (same name "checksum")
+        (body
+          (call require session
+            (== (lines session.output "ensures [proved] (== result state)") 2)
+            "both finish instances")
+          (call require session
+            (>=
+              (lines session.output "requires [proved] (<= (len input) 0xffffffff)") 5)
+            "four updates and CRC fold")))
+      (when (same name "utf8")
+        (body
+          (call require session
+            (and
+              (has session.output "ensures [proved] (>= result 3)")
+              (has session.output "ensures [proved] (<= result 4)"))
+            "UTF-8 long sequence width")))
       (when (same name "html")
         (body
           (var rows Cursor (Cursor session.output))

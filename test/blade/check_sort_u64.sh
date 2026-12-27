@@ -56,6 +56,39 @@ printf 'error[E-PROPERTY]: sort --replay 1 expected=1 actual=0 initial=n:64 high
 cmp "$d/expected" "$d/witness"
 expect 255 "$d/narrow" >/dev/full
 
+# Replay all four instantiated length contracts at capacity, then move
+# each width past its limit. Keep the two search results observable.
+cat >"$d/full.blade" <<'BLADE'
+(module Witness
+  (export main)
+  (import Sort)
+
+  (fn main (params) u64
+    (bounds (stack 16384) (steps 300000000))
+    (spec (ensures (== result 0)))
+
+    (body
+      (var small (array u32 1024))
+      (var large (array u64 1024))
+      (call quicksort small)
+      (call quicksort-u64 large)
+      (let first (binary_search small 1))
+      (let second (binary-search-u64 large 1))
+      (assert (== first 1024))
+      (assert (== second 1024))
+      (return 0))))
+BLADE
+"$cc" audit --status "$lib" "$d/full.blade" >"$d/audit"
+[ "$(grep -Fxc '  requires [proved] (<= (len a) 1024)' "$d/audit")" = 4 ]
+fresh_build "$d/full" "$cc" build --nonfunc "$lib" "$d/full.blade"
+"$d/full"
+for type in u32 u64; do
+    change "(array $type 1024)" "(array $type 1025)" <"$d/full.blade" >"$d/oversize.blade"
+    expect 6 "$cc" build --nonfunc "$lib" "$d/oversize.blade" -o "$d/oversize" 2>"$d/err"
+    grep -q '^Unproved VC: requires main:' "$d/err"
+    no_output "$d/oversize"
+done
+
 # Check both resource limits across the call, plus a statically known
 # oversize slice. None of these failures may publish the executable.
 reject() {

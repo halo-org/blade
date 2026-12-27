@@ -56,5 +56,17 @@ reference foobar 666f6f626172 Zm9vYmFy
 compare abcdef 616263646566 YWJjZGVm
 compare foobar FFFFFFFFFFFF Zm9vYmF!
 
+# The arithmetic proof must reject a non-bit mask, independently of the
+# vector tests. Ignoring one padding bit instead compiles but accepts Zh==.
+"$bin/blade_rel" audit --status "$lib" >"$d/status"
+grep -Fq 'ensures [proved] (<= result 1)' "$d/status"
+change '(return (u64 (< offset width)))' '(return (+ 1 (u64 (< offset width))))' \
+    <"$lib" >"$d/mask.blade"
+status 6 "$bin/blade_rel" audit --status "$d/mask.blade" 2>"$d/err"
+grep -Fxq 'Unproved VC: ensures in-range: <=' "$d/err"
+change '(& second-value LowNibble)' '(& second-value 14)' <"$lib" >"$d/padding.blade"
+fresh_build "$d/padding" "$bin/blade_rel" build --nonfunc "$d/padding.blade" "$test"
+status 255 "$d/padding"
+
 printf 'encoding_rfc_vectors=14 encoding_alphabet_bytes=512 encoding_ct_verified=%d encoding_trace_pairs=%d\n' \
     "$verified" "$pairs"
