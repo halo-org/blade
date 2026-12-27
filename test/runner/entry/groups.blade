@@ -2,6 +2,22 @@
   (export run-group)
   (import Process NativeTest BootFiles FdIo LibraryCases RunnerTree)
 
+  (const BothTiers (slice u8) "both:")
+
+  (const TitleWidth u64 24)
+
+  (const CountWidth u64 6)
+
+  (const WorkloadCount u64 8)
+
+  (const Tab u8 9)
+
+  (const Newline u8 10)
+
+  (const Space u8 32)
+
+  (const ColumnSeparator u8 124)
+
   (fn print (params (text (slice u8))) unit
     (uses linux (read text))
     (bounds (stack 1024) (steps 2199023255552))
@@ -9,14 +25,14 @@
     (body
       (need (write-str 1 text) "write test report")))
 
-  (fn spaces (params (n u64) (width u64)) unit
+  (fn spaces (params (used u64) (width u64)) unit
     (uses linux)
     (bounds (stack 2048) (steps 4398046511104))
 
     (body
-      (when (< n width)
+      (when (< used width)
         (body
-          (print (window "                        " n (- width n)))))
+          (print (window "                        " used (- width used)))))
       (return unit)))
 
   (fn ok (params (title (slice u8)) (count u64)) unit
@@ -27,9 +43,9 @@
       (need (> count 0) (args "FAIL missing check count:" title))
       (print "ok  ")
       (print title)
-      (spaces (len title) 24)
+      (spaces (len title) TitleWidth)
       (print " ")
-      (spaces (len (number count)) 6)
+      (spaces (len (number count)) CountWidth)
       (count-field "" count)))
 
   (fn token (params (input (ref Cursor))) (slice u8)
@@ -38,25 +54,25 @@
 
     (body
       (let data input.data)
-      (for i 0 (len data)
+      (for offset 0 (len data)
         (body
-          (let byte (at data i))
-          (when (or (== byte 32) (== byte 9) (== byte 10))
+          (let byte (at data offset))
+          (when (or (== byte Space) (== byte Tab) (== byte Newline))
             (body
-              (set! input.data (rest data (+ i 1)))
-              (return (window data 0 i))))))
+              (set! input.data (rest data (+ offset 1)))
+              (return (window data 0 offset))))))
 
       (set! input.data "")
       (return data)))
 
-  (fn counter (params (s (ref Launch)) (key (slice u8))) u64
-    (uses linux (read s key))
+  (fn counter (params (session (ref Launch)) (key (slice u8))) u64
+    (uses linux (read session key))
     (bounds (stack 16384) (heap 4194304) (steps 18446744073709551615))
 
     (body
-      (let both (and (> (len key) 5) (== (find key "both:") 0)))
-      (let prefix (join (rest key (select both 5 0)) "="))
-      (let (mut input) (Cursor s.output))
+      (let both (and (> (len key) (len BothTiers)) (== (find key BothTiers) 0)))
+      (let prefix (join (rest key (select both (len BothTiers) (u64 0))) "="))
+      (let (mut input) (Cursor session.output))
       (let (mut tier) "")
       (let (mut seen) 0)
       (let (mut value) 0)
@@ -68,20 +84,22 @@
           (when (and (>= (len field) (len prefix)) (== (find field prefix) 0))
             (body
               (let digits (rest field (len prefix)))
-              (let n (decimal digits))
-              (require s (same digits (number n)) key)
+              (let parsed-count (decimal digits))
+              (require session (same digits (number parsed-count)) key)
               (when both
                 (body
-                  (require s (same tier (select (== seen 0) "dev" "release")) key)
-                  (require s (or (== seen 0) (== n value)) key)))
+                  (require session (same tier (select (== seen 0) "dev" "release")) key)
+                  (require session (or (== seen 0) (== parsed-count value)) key)))
               (set! seen (+ seen 1))
-              (set! value n)))))
+              (set! value parsed-count)))))
 
-      (require s (== seen (select both 2 1)) (args "missing or duplicate counter:" key))
+      (require session
+        (== seen (select both 2 1))
+        (args "missing or duplicate counter:" key))
       (return value)))
 
-  (fn account (params (s (ref Launch)) (title (slice u8)) (keys (slice u8))) u64
-    (uses linux (read s title keys))
+  (fn account (params (session (ref Launch)) (title (slice u8)) (keys (slice u8))) u64
+    (uses linux (read session title keys))
     (bounds (stack 32768) (heap 134217728) (steps 18446744073709551615))
 
     (body
@@ -91,7 +109,7 @@
         (decreases (len fields.data))
         (body
           (let key (next-item (ref fields)))
-          (set! count (+ count (counter s key)))))
+          (set! count (+ count (counter session key)))))
 
       (ok title count)
       (return count)))
@@ -102,7 +120,7 @@
 
     (body
       (print output)
-      (when (or (== (len output) 0) (!= (at output (- (len output) 1)) 10))
+      (when (or (== (len output) 0) (!= (at output (- (len output) 1)) Newline))
         (body
           (print "\n")))
       (return unit)))
@@ -154,30 +172,32 @@
 
       (return unit)))
 
-  (fn checksums (params (s (ref Launch))) u64
-    (uses linux (write s))
+  (fn checksums (params (session (ref Launch))) u64
+    (uses linux (write session))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
     (body
-      (let libs (module-files "bench/blade/lib"))
-      (let (mut data) (Cursor (load "bench/blade/checksums.txt")))
+      (let libraries (module-files "bench/blade/lib"))
+      (let (mut manifest) (Cursor (load "bench/blade/checksums.txt")))
       (let (mut count) 0)
-      (while (> (len data.data) 0)
-        (decreases (len data.data))
+      (while (> (len manifest.data) 0)
+        (decreases (len manifest.data))
         (body
-          (let (mut row) (Cursor (split (ref data) 10)))
+          (let (mut row) (Cursor (split (ref manifest) Newline)))
           (let name (next-item (ref row)))
           (let file (join name ".blade"))
           (let pair (args (join "bench/blade/" file) (join "bench/blade/native/" file)))
-          (build-image s
-            (args "build/blade_rel --internal-release" (args pair libs)) "@/bench")
-          (execute s "@/bench --check" 0)
-          (require s
-            (or (same s.output row.data) (same s.output (join row.data "\n")))
+          (build-image session
+            (args "build/blade_rel --internal-release" (args pair libraries)) "@/bench")
+          (execute session "@/bench --check" 0)
+          (require session
+            (or
+              (same session.output row.data)
+              (same session.output (join row.data "\n")))
             (args "checksum:" name))
           (set! count (+ count 1))))
 
-      (need (== count 8) "expected eight checksums")
+      (need (== count WorkloadCount) "expected eight checksums")
       (ok "bench checksums (8/8)" count)
       (return count)))
 
@@ -194,56 +214,57 @@
         (body
           (return "./bench/check_report.sh --check build")))
       (when (same runner "witness") (body (return (args tool scratch))))
-      (let cmd (args tool (args suite scratch)))
-      (when (same runner "entry") (body (return (args cmd "build"))))
+      (let invocation (args tool (args suite scratch)))
+      (when (same runner "entry") (body (return (args invocation "build"))))
       (need (or (same runner "matrix") (same runner "runner")) runner)
       (when (or (same suite "portable") (same suite "effects_demo"))
         (body
-          (return (join cmd (join " " node)))))
-      (return cmd)))
+          (return (join invocation (join " " node)))))
+      (return invocation)))
 
   (fn suites
     (params
-      (s (ref Launch))
+      (session (ref Launch))
       (root (slice u8))
       (group (slice u8))
       (mode (slice u8))
       (node (slice u8))) u64
-    (uses linux (write s) (read root group mode node))
+    (uses linux (write session) (read root group mode node))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (body
-      (when (same group "checksums") (body (return (checksums s))))
+      (when (same group "checksums") (body (return (checksums session))))
       (when (== (find group "mutate_") 0)
         (body
           (let suite (rest group (len "mutate_")))
-          (execute s (args (join root "campaign") (args (join root group) suite)) 0)
-          (let n
-            (account s
+          (execute session
+            (args (join root "campaign") (args (join root group) suite)) 0)
+          (let mutation-count
+            (account session
               (args suite "mutation kills") "stdlib_test_kills stdlib_proof_kills"))
-          (when (same mode "--mutations") (body (echo s.output)))
-          (return n)))
+          (when (same mode "--mutations") (body (echo session.output)))
+          (return mutation-count)))
       (let (mut input) (Cursor (load "test/runner/entry/groups.cases")))
       (let (mut total) 0)
       (while (> (len input.data) 0)
         (decreases (len input.data))
         (body
-          (let (mut row) (Cursor (split (ref input) 10)))
-          (when (same (split (ref row) 124) group)
+          (let (mut row) (Cursor (split (ref input) Newline)))
+          (when (same (split (ref row) ColumnSeparator) group)
             (body
-              (let runner (split (ref row) 124))
-              (let name (split (ref row) 124))
-              (let title (split (ref row) 124))
+              (let runner (split (ref row) ColumnSeparator))
+              (let name (split (ref row) ColumnSeparator))
+              (let title (split (ref row) ColumnSeparator))
               (let suite
                 (select (and (same name "std") (same mode "--full")) "std_full" name))
-              (execute s (command root runner suite node) 0)
-              (set! total (+ total (account s title row.data)))
-              (details s.output suite mode)
+              (execute session (command root runner suite node) 0)
+              (set! total (+ total (account session title row.data)))
+              (details session.output suite mode)
               (when (and (same suite "effects") (> (len node) 0))
                 (body
-                  (execute s
+                  (execute session
                     (args node (args "test/effects/validate.js" (join root suite))) 0)
-                  (print s.output)))
+                  (print session.output)))
               (when (or (same runner "runner") (same runner "matrix"))
                 (body
                   (save (join root (join suite ".ran")) "ok")))))))
@@ -252,14 +273,17 @@
       (return total)))
 
   (fn run-group
-    (params (dir (slice u8)) (group (slice u8)) (mode (slice u8)) (node (slice u8)))
-    unit
-    (uses linux (read dir group mode node))
+    (params
+      (directory (slice u8))
+      (group (slice u8))
+      (mode (slice u8))
+      (node (slice u8))) unit
+    (uses linux (read directory group mode node))
     (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
 
     (body
       (let (mut session) (type Launch))
-      (let root (join dir "/"))
+      (let root (join directory "/"))
       (start (ref session) (join root (join "job-" group)))
       (let total (suites (ref session) root group mode node))
       (save (join root (join group ".count")) (join (number total) "\n")))))
