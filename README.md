@@ -162,6 +162,10 @@ library and examples only use `(by trust ...)` to name declared Linux syscall
 assumptions. Use `audit --status` to distinguish replayed proofs from claims
 that still need a test or a proof.
 
+Builds do not cache by default. For acyclic imports, add `--cache=DIR` to
+write one `.biface` and `.bproof` pair per module in an existing directory.
+The compiler never chooses a cache path beside a source file.
+
 **Resources.** `audit` leaves bounds unproved. `build --nonfunc` checks stack,
 heap and steps, rejecting unknown costs. Heap counts bytes requested, not
 live storage. Steps count work, including calls, not time. This build also
