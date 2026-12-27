@@ -24,13 +24,14 @@
       (copy out (+ 1 (length a)) b 0 (length b)) (read out)))))
 
 ; Long unsigned literals come from read-s1 as @<digits>.
+(define digit (lambda (d) (- d (if (< d 58) 48 (if (< d 97) 55 87)))))
 (define wide-words (lambda (s i base hi lo)
   (if (= i (length s)) (cons hi lo)
-    (let ((d (bytes-ref s i)))
-      (let ((n (+ (* lo base) (- d (if (< d 58) 48 (if (< d 97) 55 87))))))
-        (let ((h (+ (* hi base) (/ n 4294967296))))
-          (if (>= h 4294967296) (error "u64 literal overflow")
-            (wide-words s (+ i 1) base h (% n 4294967296)))))))))
+    (begin
+      (set! lo (+ (* lo base) (digit (bytes-ref s i))))
+      (set! hi (+ (* hi base) (/ lo 4294967296)))
+      (if (>= hi 4294967296) (error "u64 literal overflow")
+        (wide-words s (+ i 1) base hi (% lo 4294967296)))))))
 
 ; One flat RX ELF segment. Positions include the 120-byte ELF header.
 (define image #f) (define pc 0) (define trap 0)
@@ -42,7 +43,8 @@
 (define patch (lambda (pos n) (store-le! image pos n 4)))
 (define rel (lambda (p dest)
   (if (pair? p) (begin (rel (car p) dest) (rel (cdr p) dest)) (patch p (- dest (+ p 4))))))
-(define jump (lambda (op n) (le op n) (hole)))
+; Write the one- or two-byte branch opcode and its zero rel32 together.
+(define jump (lambda (op n) (le op (+ n 4)) (- pc 4)))
 (define guard (lambda (cc) (le (+ 15 (* cc 256)) 2) (dword (- trap (+ pc 4)))))
 ; A temporary push can set the exact stack peak in a leaf. Keep the
 ; original operand form until this function has emitted a call.
@@ -63,7 +65,13 @@
 
 ; Module-private declarations shadow imports. Exported names may also be
 ; referred to as Module.name. Index all definitions before lowering any body.
-(define modules nil) (define active #f) (define public nil)
+(define modules (vector 1024)) (define active #f) (define public (vector 1024))
+; Keep all colliding symbols. An untouched vector slot is zero, not nil.
+(define chain (lambda (b) (if (pair? b) b nil)))
+(define fetch (lambda (table key) (assq key (chain (vector-ref table (symbol-slot key))))))
+(define insert (lambda (table key value)
+  (vector-set! table (symbol-slot key)
+    (bind key value (chain (vector-ref table (symbol-slot key)))))))
 (define owners nil) (define functions nil) (define entry #f)
 (define addresses nil) (define calls nil) (define entry-calls nil)
 (define exports (lambda (m) (cdr (third m))))
@@ -82,8 +90,8 @@
   (if (= (head (third m)) 'export) nil (error "expected export"))
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
-  (if (assq (second m) modules) (fail "duplicate module" (second m)) nil)
-  (let ((names nil))
+  (if (fetch modules (second m)) (fail "duplicate module" (second m)) nil)
+  (let ((names (vector 1024)))
     (each (lambda (d)
       (if (if (= (car d) 'struct) (= (head (third d)) 'open-record) #f)
         (set-cdr! (cdr d) (cdr (rest2 d))) nil)
@@ -94,24 +102,25 @@
         (fail "generic declarations require Direct" (second d)) nil)
       (if (member (car d) '(fn const struct enum type))
         (let ((key (second d)) (item (cons m d)))
-          (if (assq key names) (fail "duplicate declaration" key) nil)
-          (set! names (bind key item names))
+          (if (fetch names key) (fail "duplicate declaration" key) nil)
+          (insert names key item)
           (if (member (car d) '(struct enum)) (set! owners (bind d m owners)) nil)
           (if (member key (exports m))
-            (set! public (bind (qualify (second m) key) item public)) nil)
+            (insert public (qualify (second m) key) item) nil)
           (if (= (car d) 'fn)
             (begin (set! functions (cons item functions))
               (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)) nil))
       (rest2 (rest2 m)))
-    (set! modules (bind (second m) names modules)))))
+    (insert modules (second m) names))))
 ; Lisp0 lowers let to a call that boxes the enclosing frame. Pass temporary
 ; results to named helpers instead on hot lookup and lowering paths.
+(define declarations (lambda (m) (required m (fetch modules m))))
 (define try-import (lambda (key imports binding)
   (if (if binding (member key (exports (second binding))) #f)
     binding (imported key (cdr imports)))))
 (define imported (lambda (key imports)
   (if (null? imports) #f
-    (try-import key imports (assq key (lookup (car imports) modules))))))
+    (try-import key imports (fetch (declarations (car imports)) key)))))
 ; Payload constructors follow declarations in lookup order. Only the
 ; enclosing enum must be exported for an imported variant to be visible.
 (define unions nil)
@@ -125,15 +134,16 @@
         (constructor key (cdr ts) found))))))
 ; Cache misses too: dotted field references also need exact lookup first.
 (define resolutions (vector 1024))
+(define find-import (lambda (key p)
+  (if p p (imported key (cdr (fourth active))))))
 (define find (lambda (key p)
-  (if p p (let ((q (assq key public)))
-    (if q q (imported key (cdr (fourth active))))))))
+  (if p p (find-import key (fetch public key)))))
 (define cache-resolution (lambda (key binding)
   (vector-set! resolutions (symbol-slot key) (cons active (cons key binding))) binding))
 (define resolve-slot (lambda (key cached)
   (if (if (pair? cached) (if (= active (car cached)) (= key (second cached)) #f) #f)
     (rest2 cached)
-    (cache-resolution key (find key (assq key (lookup (second active) modules)))))))
+    (cache-resolution key (find key (fetch (declarations (second active)) key))))))
 (define find-name (lambda (key) (resolve-slot key (vector-ref resolutions (symbol-slot key)))))
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
@@ -296,6 +306,8 @@
       (if (null? (rest3 f)) nil (fail "bad offset" f))
       (let ((ty (member-type t (second f))) (lo (third f)))
         (let ((b (record-align ty)) (hi (+ lo (width ty))))
+          ; Reuse the owner-resolved type at every field access and constructor.
+          (set-car! (cdr f) ty)
           (if (if (<= b a) (= (% lo b) 0) #f) nil (fail "bad alignment" f))
           (if (if (>= lo 0) (<= hi size) #f) nil (fail "field outside layout" f))
           (each (lambda (p)
@@ -307,17 +319,14 @@
 (define checked-field (lambda (t ft off x)
   (if (> (+ off (width ft)) (width t)) (fail "field beyond layout" x) ft)))
 (define field-slot (lambda (x value t f)
-  (read-field value (checked-field t (member-type t (car f)) (second f) x) (second f))))
+  (read-field value (checked-field t (car f) (second f) x) (second f))))
 (define field-at (lambda (x value t)
   (if (= (head t) 'struct) (field-slot x value t (lookup (third x) (fields t)))
     (fail "field of non-struct" x))))
 (define field (lambda (x value) (field-at x value (effective (expr (second x))))))
 
-; Slot collisions share a bucket; assq compares the actual symbols.
 (define ops (vector 1024))
-(define install (lambda (keys f) (each (lambda (key)
-  (let ((i (symbol-slot key)))
-    (let ((p (vector-ref ops i))) (vector-set! ops i (bind key f (if (pair? p) p nil)))))) keys)))
+(define install (lambda (keys f) (each (lambda (key) (insert ops key f)) keys)))
 ; A sequence is unpacked into RAX=base and RDX=element count.
 (define unpack (lambda (t)
   (if (= (head t) 'array) (begin (byte 0xba) (dword (third t)))
@@ -404,8 +413,8 @@
     (let ((off (cleared (width t))))
       (if (member (car x) '(array values)) (fill-array (cdr x) (second t) off (third t)) nil)
       (frame off) t)
-    (if (small-int t x)
-      (begin (literal x) t) (convert t (if (symbol? x) (identifier x t) (expr x)))))))
+    (if (symbol? x) (convert t (identifier x t))
+      (if (small-int t x) (begin (literal x) t) (convert t (expr x)))))))
 (define fits-literal (lambda (t x)
   (if (= t 'u64) #t
     (if (number? x)
@@ -480,27 +489,25 @@
 ; e.g. a literal on the left still needs the RHS width and signedness.
 (define small-int (lambda (t x) (if (small x) (if (= t 'bool) #f (assq t widths)) #f)))
 (define push-small (lambda (n t) (le (+ 0x6a (* n 256)) 2) t))
+(define emit-int (lambda (n t emit) (if (small-int t n) (emit n t) #f)))
+(define emit-enum (lambda (t name emit)
+  (if (assq t unions) #f (emit-int (car (lookup name (rest3 t))) (third t) emit))))
 (define emit-tag (lambda (m emit)
-  (if (= (car m) 'tag)
-    (let ((t (canonical (second m))))
-      (if (assq t unions) #f
-        (let ((n (car (lookup (third m) (rest3 t)))))
-          (if (small-int (third t) n) (emit n (third t)) #f)))) #f)))
+  (if (= (car m) 'tag) (emit-enum (canonical (second m)) (third m) emit) #f)))
+(define emit-constant (lambda (d emit)
+  (if (= (car d) 'const) (emit-int (fourth d) (third d) emit) #f)))
+(define emit-dotted (lambda (x s emit)
+  (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form x s) emit))))
 (define emit-name (lambda (x p emit)
-  (if p
-    (let ((d (rest2 p)))
-      (if (if (= (car d) 'const) (small-int (third d) (fourth d)) #f)
-        (emit (fourth d) (third d)) #f))
-    (let ((s (symbol->bytes x)))
-      (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form x s) emit))))))
+  (if p (emit-constant (rest2 p) emit) (emit-dotted x (symbol->bytes x) emit))))
 (define push-name (lambda (x b t emit)
   (if (builtin? x) #f
     (if b (if (if (word? t) (word? (second b)) #f) (push-slot (rest2 b) (second b)) #f)
       (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
         (emit-name x (find-name x) emit) #f)))))
 (define push-simple (lambda (t x emit)
-  (if (small-int t x) (emit x t)
-    (if (symbol? x) (push-name x (assq x env) t emit) #f))))
+  (if (symbol? x) (push-name x (assq x env) t emit)
+    (if (small-int t x) (emit x t) #f))))
 (define push-arg (lambda (t x) (if (push-simple t x push-small) nil (begin (typed t x) (byte 0x50)))))
 ; Both paths leave RAX=left, RCX=right. Only spill the left when necessary.
 (define rhs (lambda (a b t)
@@ -560,7 +567,7 @@
     (let ((f (car fields)))
       (if (null? xs) (error "missing field") nil)
       (frame (+ base (third f)))
-      (write-value (checked-field t (member-type t (second f)) (third f) f) (car xs))
+      (write-value (checked-field t (second f) (third f) f) (car xs))
       (init-fields t (cdr fields) (cdr xs) base)))))
 (define construct (lambda (t xs)
   (let ((off (cleared (width t))))
@@ -674,9 +681,8 @@
   (if p (application x (cdr p) (rest2 p))
     (let ((v (constructor (car x) unions #f))) (make-variant (car v) (cdr v) (cdr x))))))
 (define dispatch (lambda (x p) (if p ((cdr p) x) (named-call x (find-name (car x))))))
-(define operation (lambda (x bucket) (dispatch x (if (pair? bucket) (assq (car x) bucket) #f))))
 (define expr (lambda (x)
-  (if (pair? x) (operation x (vector-ref ops (symbol-slot (car x))))
+  (if (pair? x) (dispatch x (fetch ops (car x)))
     (if (symbol? x) (identifier x #f)
       (if (number? x) (literal x) (string-value x))))))
 
@@ -735,7 +741,8 @@
       (begin
         (if (if (= (car arm) 'on) (= (count arm) 3) #f) nil (error "expected on"))
         (if (= (expr (second arm)) 'bool) nil (error "expected bool"))
-        (let ((no (jump 0x840fc08548 5)))
+        (le 0xc08548 3)
+        (let ((no (jump 0x840f 2)))
           (block (third arm))
           (let ((end (jump 0xe9 1))) (rel no pc) (choices (cdr arms)) (rel end pc))))))))
 (stmt 'cond (lambda (x)
@@ -780,8 +787,8 @@
 (define block (lambda (x) (lower-block x #f)))
 (define params (lambda (xs base)
   (if (null? xs) base
-    (let ((pos (params (cdr xs) base)))
-      (local (car (car xs)) (second (car xs)) pos) (+ 8 pos)))))
+    (begin (set! base (params (cdr xs) base))
+      (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
 (define function (lambda (item)
   (let ((d (cdr item)))
     (set! active (car item)) (set! env nil) (set! frame-size 0)

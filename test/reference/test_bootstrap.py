@@ -116,6 +116,30 @@ def module_cases(tmp, compiler, mode):
     reject_output(6, out, *cmd, app, lib)
 
 
+def lookup_cases(tmp, vm):
+    # More symbols than slots force collisions. Also check an imported
+    # field whose type name means something else in the caller.
+    lib, app, out = tmp / 'owner.blade', tmp / 'consumer.blade', tmp / 'names'
+    lib.write_text(f'''(module Owner (export Box Word make) (import)
+        (struct Word (open-record) (n u32)) (struct Box (open-record) (value Word))
+        (fn make (params) Box {BOUNDS} (body (return (Box (Word 1024))))))''')
+    names = range(1025)
+    decls = ' '.join(f'(const k{i} u64 {i})' for i in names)
+    checks = ' '.join(f'(when (!= k{i} {i}) (body (return 1)))' for i in names)
+    app.write_text(f'''(module Consumer (export main) (import Owner) (struct Word (n u8))
+        {decls} (fn main (params) u64 (bounds (stack 256) (steps 65536))
+        (body {checks} (let b (make)) (return (u64 (>> b.value.n 8))))))''')
+    boot = (vm, ROOT / 'boot' / 'boot.lisp', app, lib, '-o', out)
+    run(*boot)
+    read_exe(out)
+    run(out, expected=4)
+    out.unlink()
+    app.write_text(app.read_text().replace('(fn main', '(const k0 u64 7) (fn main'))
+    error = checked(*boot, status=1, error=None)
+    assert b'duplicate declaration' in error.stderr
+    assert not out.exists() and not out.is_symlink()
+
+
 def operand_cases(tmp, compiler):
     # Cross both signed-disp8 boundaries with parameters and local copies.
     ns = range(1, 19)
@@ -228,6 +252,7 @@ def test_bootstrap(samples=1):
             for mode in ('dev', 'release'):
                 verified_cases(tmp, root / name, mode)
                 module_cases(tmp, root / name, mode)
+        lookup_cases(tmp, root / 'lisp0')
         operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
