@@ -135,10 +135,10 @@ while IFS= read -r file; do
     row= group=
     case $file in
         examples/status_app/*) row=status_app ;;
-        examples/effects_demo/*) row=effects_demo ;;
+        test/integration/effects_demo/*) row=effects_demo ;;
         test/blade/std_host*.blade) row=host; group=fixtures ;;
-        src/std/entry/*|examples/b2sum.blade|examples/fizzbuzz.blade|examples/hexdump.blade|\
-            examples/nl.blade|examples/sha256sum.blade|examples/wc.blade|examples/portable/host.blade) row=host ;;
+        src/std/entry/*|examples/fizzbuzz.blade|examples/wc.blade|\
+            test/integration/cli/*|test/integration/portable/host.blade) row=host ;;
         src/std/*|test/integration/sans_io/*|examples/unikernel/image.blade|\
             test/integration/html_template/gen_core.blade|test/integration/html_template/page.blade) group=library ;;
         test/integration/*) group=examples ;;

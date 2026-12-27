@@ -2,7 +2,7 @@
 # Check the same Filter source against fixed output bytes on all three targets.
 export CDPATH=
 . "${0%/*}/unit_common.sh"
-src=examples/portable
+src=test/integration/portable
 checks=0
 runs=0
 v8=0

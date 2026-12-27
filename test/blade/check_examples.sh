@@ -25,9 +25,8 @@ zeros() {
     dd if=/dev/zero bs="$1" count=1 >"$d/input" 2>/dev/null
 }
 
-set -- wc sha256sum b2sum hexdump nl
-for name do
-    file=examples/$name.blade
+set -- examples/wc.blade test/integration/cli/*.blade
+for file do
     "$blade" fmt "$file" >"$d/fmt"
     cmp "$file" "$d/fmt"
     checks=$((checks + 1))
@@ -37,15 +36,16 @@ done
 # obligations too. Fail on any unproved export outside of these dependencies,
 # and require both the application and the forwarding entry to prove status.
 app() {
-    case $1 in
-        wc) set -- "$1" ;;
+    name=${1##*/}; name=${name%.blade}
+    case $name in
+        wc) ;;
         sha256sum) set -- "$1" src/std/sha256.blade ;;
         b2sum) set -- "$1" src/std/blake2s.blade ;;
         fizzbuzz|nl) set -- "$1" src/std/io.blade src/std/entry/stream.blade ;;
         hexdump) set -- "$1" src/std/entry/stream.blade ;;
+        *) fail "unknown application: $1" ;;
     esac
-    name=$1; shift
-    set -- "examples/$name.blade" "$@" src/std/host.blade src/std/entry/host_linux.blade
+    set -- "$@" src/std/host.blade src/std/entry/host_linux.blade
     if [ "$mode" != audit ]; then
         rm -f "$d/$name"
         "$cc" "$mode" --nonfunc "$@" -o "$d/$name"
@@ -90,8 +90,8 @@ EOF
 }
 mode=audit
 for cc in "$bin/blade1" "$blade"; do
-    for name in "$@" fizzbuzz; do
-        app "$name"
+    for file in "$@" examples/fizzbuzz.blade; do
+        app "$file"
         checks=$((checks + 1))
     done
 done
@@ -100,8 +100,8 @@ done
 for mode in --mode=dev build --mode=release; do
     cc=$blade
     if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
-    for name do
-        app "$name"
+    for file do
+        app "$file"
         exe=$d/$name
         if [ "$mode" != --mode=release ]; then
             "$blade" verify "$exe"
@@ -237,4 +237,20 @@ fresh_build "$d/invert" "$blade" build --nonfunc test/mutation/invert.blade \
 printf 'x\nxy' >"$d/input"
 mutation count examples/wc.blade '1 2 4' '3 2 4' src/std/host.blade src/std/entry/host_linux.blade
 mutation count-byte src/std/bytes.blade 1 3 test/mutation/lines.blade
+
+# The client exercises every transition through saturation. Reject both an
+# invalid transition inside the owner and a direct field read outside it.
+client=examples/meter/main.blade
+meter=examples/meter/meter.blade
+fresh_build "$d/meter" "$blade" build --nonfunc "$client" "$meter"
+"$d/meter"
+change '(+ meter.ticks 1)' '(+ meter.ticks 2)' <"$meter" >"$d/invalid"
+status 6 "$blade" build --nonfunc "$client" "$d/invalid" -o "$d/rejected" 2>"$d/log"
+grep -Fq 'struct invariant tick' "$d/log"
+no_output "$d/rejected"
+change '(value (ref meter)) 100' 'meter.ticks 100' <"$client" >"$d/leak"
+status 23 "$blade" build --nonfunc "$d/leak" "$meter" -o "$d/rejected" 2>"$d/log"
+grep -Fq 'private record representation' "$d/log"
+no_output "$d/rejected"
+checks=$((checks + 3))
 printf 'example_checks=%s\n' "$checks"

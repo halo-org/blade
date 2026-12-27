@@ -78,7 +78,7 @@ sweep() {
     fi
     verify_both 0 "$release"
     certified=$((certified + 1))
-    case $case_name in examples/*)
+    case $case_name in examples/*|test/integration/cli/*)
         for image in "$dev" "$release"; do
             flip "$image" 127 '\0350' '\0351' # entry CALL -> JMP
             flip "$image" 198 '\0125' '\0124' # first function PUSH RBP -> PUSH RSP
@@ -86,9 +86,10 @@ sweep() {
     esac
 }
 
-# For Metal the native image is the host program, not its Multiboot guest.
 lib=src/std
-for file in examples/*.blade examples/unikernel/metal.blade; do
+sweep examples/meter/main.blade 0 --nonfunc examples/meter/main.blade examples/meter/meter.blade
+# For Metal the native image is the host program, not its Multiboot guest.
+for file in examples/*.blade test/integration/cli/*.blade examples/unikernel/metal.blade; do
     case ${file##*/} in
         metal.blade) sweep "$file" 0 --nonfunc examples/unikernel/image.blade "$file"; continue ;;
         b2sum.blade) set -- "$lib/blake2s.blade" ;;

@@ -8,12 +8,13 @@ case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 with_app() {
     program=$1 callback=$2; shift 2
     case $program in
-        fizzbuzz|nl) set -- "examples/$program.blade" src/std/io.blade src/std/entry/stream.blade "$@" ;;
-        hexdump) set -- examples/hexdump.blade src/std/entry/stream.blade "$@" ;;
+        fizzbuzz) set -- examples/fizzbuzz.blade src/std/io.blade src/std/entry/stream.blade "$@" ;;
+        nl) set -- test/integration/cli/nl.blade src/std/io.blade src/std/entry/stream.blade "$@" ;;
+        hexdump) set -- test/integration/cli/hexdump.blade src/std/entry/stream.blade "$@" ;;
         wc) set -- examples/wc.blade "$@" ;;
-        b2sum) set -- examples/b2sum.blade src/std/blake2s.blade "$@" ;;
-        sha256sum) set -- examples/sha256sum.blade src/std/sha256.blade "$@" ;;
-        adler32|utf8) set -- "examples/portable/$program.blade" examples/portable/host.blade "$@" ;;
+        b2sum) set -- test/integration/cli/b2sum.blade src/std/blake2s.blade "$@" ;;
+        sha256sum) set -- test/integration/cli/sha256sum.blade src/std/sha256.blade "$@" ;;
+        adler32|utf8) set -- "test/integration/portable/$program.blade" test/integration/portable/host.blade "$@" ;;
         *) exit 1 ;;
     esac
     "$callback" "$@"
@@ -29,15 +30,15 @@ if [ "${1:-}" = --cli ]; then
         src/std/entry/host_linux.blade)
             set -- "$file" src/std/host.blade examples/wc.blade ;;
         src/std/entry/stream.blade)
-            set -- "$file" src/std/host.blade src/std/io.blade examples/nl.blade src/std/entry/host_linux.blade ;;
+            set -- "$file" src/std/host.blade src/std/io.blade test/integration/cli/nl.blade src/std/entry/host_linux.blade ;;
         test/blade/std_host_stream.blade)
-            set -- --std "$file" examples/hexdump.blade ;;
+            set -- --std "$file" test/integration/cli/hexdump.blade ;;
         test/blade/std_host*.blade)
             case $file in *linux*) kind=linux ;; *) kind=mem ;; esac
             set -- src/std/host.blade src/std/host_data.blade "src/std/host_$kind.blade" test/blade/std_host.blade "test/blade/std_host_$kind.blade" ;;
-        examples/portable/host.blade)
-            set -- "$file" examples/portable/adler32.blade src/std/host.blade src/std/entry/host_linux.blade ;;
-        examples/*.blade)
+        test/integration/portable/host.blade)
+            set -- "$file" test/integration/portable/adler32.blade src/std/host.blade src/std/entry/host_linux.blade ;;
+        examples/*.blade|test/integration/cli/*.blade)
             name=${file##*/}
             with_app "${name%.blade}" cli_module src/std/host.blade src/std/entry/host_linux.blade ;;
         *) exit 1 ;;
@@ -51,7 +52,7 @@ for f in src/std/host*.blade src/std/entry/*.blade test/blade/std_host*.blade; d
     "$blade" fmt "$f" >"$d/fmt" || exit $?
     cmp "$f" "$d/fmt" || exit $?
 done
-for f in examples/*.blade examples/portable/host.blade; do
+for f in examples/*.blade test/integration/cli/*.blade test/integration/portable/host.blade; do
     expect_miss "unexpected OS operation in $f" grep -Eq 'linux|[(](read|write) [0-9]|[(](openat|close|argc|argv|mmap|syscall[0-9])' "$f"
     grep -Fq '(uses Console' "$f" || exit $?
     checks=$((checks+1))
@@ -248,7 +249,7 @@ for mode in --mode=dev build; do
     # Replay bytes 0x00..0x10. The first n bytes produce 3n-1 bytes before
     # EOF. Cycle write limits from 1 to 5 and stop at each output prefix,
     # including just before the final LF.
-    compile --std test/blade/std_host_stream.blade examples/hexdump.blade
+    compile --std test/blade/std_host_stream.blade test/integration/cli/hexdump.blade
     "$d/image" || {
         rc=$?
         if [ "$rc" -le 17 ]; then

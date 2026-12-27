@@ -2,7 +2,7 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
-base=examples/effects_demo
+base=test/integration/effects_demo
 color=$base/color.blade
 app=$base/app.blade
 trial=$base/replay.blade

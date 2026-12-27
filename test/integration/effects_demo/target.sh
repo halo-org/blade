@@ -3,8 +3,8 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) base=${0%/*} ;; *) base=. ;; esac
-. "$base/../../test/blade/check_common.sh"
-cc=${2:-$base/../../build/blade_rel}
+. "$base/../../blade/check_common.sh"
+cc=${2:-$base/../../../build/blade_rel}
 case ${1:-}:$# in
     wasm32:[12]|arm64:[12]) source=$base/color.blade ;;
     linux:[12]) source=$base/app.blade ;;

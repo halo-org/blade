@@ -130,7 +130,7 @@ for compiler in blade1 blade_rel; do
         mkdir -p "$dst"
         cp "$dir"/*.blade "$dst"
     done
-    cp "$root"/examples/*.blade examples
+    cp "$root"/examples/*.blade "$root"/test/integration/cli/*.blade examples
     echo 'not a module' >src/std/json.blade
     expect 4 check --std dup
     expect 0 check --std m
