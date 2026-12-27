@@ -81,7 +81,13 @@ sweep() {
     case $case_name in examples/*|test/integration/cli/*)
         for image in "$dev" "$release"; do
             flip "$image" 127 '\0350' '\0351' # entry CALL -> JMP
-            flip "$image" 198 '\0125' '\0124' # first function PUSH RBP -> PUSH RSP
+            first=198
+            if [ "$image" = "$release" ]; then
+                dd if="$image" bs=1 skip=166 count=2 >"$d/start" 2>/dev/null
+                printf '\127\303' >"$d/compact"
+                if cmp -s "$d/start" "$d/compact"; then first=168; fi
+            fi
+            flip "$image" "$first" '\0125' '\0124' # first function PUSH RBP -> PUSH RSP
         done ;;
     esac
 }
