@@ -27,15 +27,25 @@
 
   (axiom sys_epoll_ctl
     (nr 233)
-    (args ep op fd event)
+    (args poller operation fd event)
     (pre (readable event 12))
-    (post (or (negative_errno rax 1 4095) (updated ep fd op))))
+    (post (or (negative_errno rax 1 4095) (updated poller fd op))))
 
   (axiom sys_epoll_wait
     (nr 232)
-    (args ep event maxevents timeout)
+    (args poller event maxevents timeout)
     (pre (writable event (* maxevents 12)))
     (post (or (negative_errno rax 1 4095) (returned_events event rax))))
+
+  (const UnixDomain u64 1)
+
+  (const ShutdownWrite u64 1)
+
+  (const StreamPairFlags u64 0x80801)
+
+  (const NoSignal u64 0x4000)
+
+  (const CloseOnExec u64 0x80000)
 
   (struct StreamPair (open-record)
     (server u64)
@@ -52,8 +62,8 @@
 
     (body
       (var fds (array u32 2))
-      (let rc (syscall4 53 1 0x80801 0 (ptr (view-as u8 fds))))
-      (when (!= rc 0) (body (return (StreamPair rc rc))))
+      (let status (syscall4 53 UnixDomain StreamPairFlags 0 (ptr (view-as u8 fds))))
+      (when (!= status 0) (body (return (StreamPair status status))))
       (return (StreamPair (at fds 0) (at fds 1)))))
 
   (fn reactor-finish (params (fd u64)) u64
@@ -63,7 +73,7 @@
       (ensures (or (negative_errno result 1 4095) (write_end_closed fd))))
 
     (body
-      (return (syscall2 48 fd 1))))
+      (return (syscall2 48 fd ShutdownWrite))))
 
   (fn reactor-send (params (fd u64) (src (slice u8))) u64
     (uses (syscall sys_sendto) (read src))
@@ -72,7 +82,7 @@
       (ensures (or (negative_errno result 1 4095) (sent_prefix fd src result))))
 
     (body
-      (return (syscall6 44 fd (ptr src) (len src) 0x4000 0 0))))
+      (return (syscall6 44 fd (ptr src) (len src) NoSignal 0 0))))
 
   (fn reactor-open (params) u64
     (uses (syscall sys_epoll_create1))
@@ -81,7 +91,7 @@
       (ensures (or (negative_errno result 1 4095) (owned_epoll result))))
 
     (body
-      (return (syscall1 291 0x80000))))
+      (return (syscall1 291 CloseOnExec))))
 
   (fn reactor-watch
     (params (ep u64) (fd u64) (token u32) (action FrameAction) (add bool)) u64
@@ -96,8 +106,8 @@
       (var words (array u32 3))
       (put words 0 (select (== action FrameAction.Read) 1 4))
       (put words 1 token)
-      (let op (select (> action FrameAction.Write) 2 (select add 1 3)))
-      (return (syscall4 233 ep op fd (ptr (view-as u8 words))))))
+      (let operation (select (> action FrameAction.Write) 2 (select add 1 3)))
+      (return (syscall4 233 ep operation fd (ptr (view-as u8 words))))))
 
   (fn reactor-poll (params (ep u64) (timeout-ms u16)) u64
     (uses (syscall sys_epoll_wait))
@@ -108,20 +118,20 @@
 
     (body
       (var words (array u32 3))
-      (let rc (syscall4 232 ep (ptr (view-as u8 words)) 1 timeout-ms))
-      (when (!= rc 1) (body (return rc)))
+      (let status (syscall4 232 ep (ptr (view-as u8 words)) 1 timeout-ms))
+      (when (!= status 1) (body (return status)))
       (return (at words 1))))
 
   (const AgainErrno u64 0xfffffffffffffff5)
 
   (const InterruptedErrno u64 0xfffffffffffffffc)
 
-  (fn failed (params (s (ref FrameState)) (rc u64)) FramePlan
+  (fn failed (params (s (ref FrameState)) (status u64)) FramePlan
     (uses (write s))
     (bounds (stack 360) (steps 4823))
 
     (body
-      (let retry (or (== rc AgainErrno) (== rc InterruptedErrno)))
+      (let retry (or (== status AgainErrno) (== status InterruptedErrno)))
       (return (frame-step s (select retry FrameEvent.Again FrameEvent.Reset) "" 0))))
 
   (fn reactor-drive (params (fd u64) (s (ref FrameState)) (limit u64)) FramePlan
@@ -138,11 +148,11 @@
       (let n (select (< remaining limit) remaining limit))
       (when (== p.action FrameAction.Read)
         (body
-          (var buf (array u8 64))
-          (let count (u64 (read fd (window buf 0 n))))
+          (var input (array u8 64))
+          (let count (u64 (read fd (window input 0 n))))
           (when (> count n) (body (return (failed s count))))
           (let event (select (== count 0) FrameEvent.Eof FrameEvent.Input))
-          (return (frame-step s event (window buf 0 count) 0))))
+          (return (frame-step s event (window input 0 count) 0))))
       (when (== p.action FrameAction.Write)
         (body
           (let sent (reactor-send fd (window s.data p.start n)))
