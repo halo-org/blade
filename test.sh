@@ -117,7 +117,7 @@ core() {
 }
 
 platform() {
-    check std_cli 'std module discovery' std_cli_checks
+    native std_cli 'std module discovery' std_cli_checks
     native cli_errors 'CLI exit contracts' cli_exit_controls
     native effects 'effect specialization' 'effects_checks effects_controls'
     if command -v node >/dev/null 2>&1; then
