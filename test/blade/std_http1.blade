@@ -327,6 +327,7 @@
       (for i 0 8
         (body
           (let e (http-read (ref d) (window field-bytes 0 1026) false))
+          (assert (== e.consumed (select (== i 7) 994 1026)))
           (assert (== e.kind (select (== i 7) HttpKind.Bad HttpKind.Header)))))
 
       (assert (== (field (http-meta (ref d)) framing) 8192))
@@ -399,12 +400,124 @@
 
       (return unit)))
 
+  (fn strict-lines (params) unit
+    (bounds (stack 12288) (steps 4294967296))
+
+    (body
+      (var r HttpReader (http-init))
+      (call event (ref r) "A / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref r) "Xost: z^\n" HttpKind.Header)
+      (assert (not (field (http-meta (ref r)) host)))
+      (call event (ref r) "Host: a^\n" HttpKind.Header)
+      (call event (ref r) "Content-Length: 1^\n" HttpKind.Header)
+      (call event (ref r) "^\n" HttpKind.Headers)
+      (call event (ref r) "a" HttpKind.Data)
+      (assert (http-next (ref r)))
+      (let reset (http-meta (ref r)))
+      (assert (and (== reset.framing 0) (== reset.remaining 0) (not reset.length)))
+      (call event (ref r) " / HTTP/1.1^\n" HttpKind.Bad)
+      (set! r (http-init))
+      (call event (ref r) "G:/ HTTP/1.1^\n" HttpKind.Bad)
+      (set! r (http-init))
+      (call event (ref r) "GET /xHTTP/1.1^\n" HttpKind.Bad)
+      (set! r (http-init))
+      (call event (ref r) "GET / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref r) ":x^\n" HttpKind.Bad)
+      (set! r (http-init))
+      (call event (ref r) "GET / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref r) "Upgrade: h2^\n" HttpKind.Bad)
+      (set! r (http-init))
+      (let control (http-read (ref r) "GET\n" false))
+      (assert (and (== control.kind HttpKind.Bad) (== control.consumed 4)))
+      (set! r (http-init))
+      (var low (array u8 1))
+      (let invalid (http-read (ref r) low false))
+      (assert (and (== invalid.kind HttpKind.Bad) (== invalid.consumed 1)))
+      (set! r (http-init))
+      (let tilde (http-read (ref r) "GET /~" false))
+      (assert (and (== tilde.kind HttpKind.More) (== tilde.consumed 6)))
+      (var block (array u8 1024))
+      (set! r (http-init))
+      (call event (ref r) "GET / HTTP/1.1^\n" HttpKind.Request)
+      (call event (ref r) "Host: x^\n" HttpKind.Header)
+      (call event (ref r) "Transfer-Encoding: chunked^\n" HttpKind.Header)
+      (call event (ref r) "^\n" HttpKind.Headers)
+      (call event (ref r) "100000^\n" HttpKind.Frame)
+      (for i 0 1024
+        (body
+          (let body-part (http-read (ref r) block false))
+          (assert (== body-part.consumed 1024))))
+
+      (call event (ref r) "^\n" HttpKind.Frame)
+      (call event (ref r) "0^\n" HttpKind.Frame)
+      (return unit)))
+
+  (fn boundaries (params (large (slice u8))) unit
+    (uses (read large))
+    (bounds (stack 16384) (steps 8589934592))
+
+    (body
+      (call strict-lines)
+      (var out (array u8 2048))
+      (assert (== (len large) 1048577))
+      (assert (== (http-response out 200 "OK" large false) 0))
+      (assert (> (http-request out "!09Z" "/%99-" "a-b:65535" "" false) 0))
+      (assert (> (http-request out "GET" "/" "a:1" "" false) 0))
+      (assert (== (http-request out "GET" "/" "a:0" "" false) 0))
+      (assert (== (http-request out "GET" "/" "a:a" "" false) 0))
+      (assert (== (http-request out "GET" "/" "a-b-" "" false) 0))
+      (assert (== (http-request out "GET" "/" "-x" "" false) 0))
+      (assert (== (http-request out "GET" "/" "-:1" "" false) 0))
+      (assert (== (http-request out "GET" "/" "a..b" "" false) 0))
+      (assert (== (http-request out "GET" "/" "a.-b" "" false) 0))
+      (assert (== (http-request out "GET" "/" "a.:1" "" false) 0))
+      (assert (== (http-request out "GET" "x" "a" "" false) 0))
+      (assert (== (http-request out "GET" "" "a" "" false) 0))
+      (assert (== (http-request out "GET" "/%hh" "a" "" false) 0))
+      (assert (== (http-request out "" "/" "a" "" false) 0))
+      (assert (> (http-request out "CONNECTX" "/" "a" "" false) 0))
+      (assert (== (http-request out "GET" "/" ":11" "" false) 0))
+      (assert (== (http-request out "CONNECT" "/" "a" "" false) 0))
+      (assert (> (http-request out "G" "/" "a" "" false) 0))
+      (assert (> (http-request out "GET" "/longer" "a" "" false) 0))
+      (var text (array u8 1025))
+      (for i 0 1025
+        (body
+          (put text i 97)))
+
+      (assert (> (http-request out "GET" "/" (window text 0 63) "" false) 0))
+      (assert (== (http-request out "GET" "/" (window text 0 64) "" false) 0))
+      (assert (== (http-request out "GET" "/" (window text 0 65) "" false) 0))
+      (assert (== (http-request out text "/" "a" "" false) 0))
+      (assert (> (http-request out (window text 0 1013) "/" "a" "" false) 0))
+      (assert (== (http-request out (window text 0 1014) "/" "a" "" false) 0))
+      (assert (> (http-response out 599 " ~" "x" false) 0))
+      (assert (== (http-response out 205 "Reset" "" false) 0))
+      (assert (== (http-response out 200 "\n" "" false) 0))
+      (assert (== (http-response out 200 (window text 0 1012) "" false) 0))
+      (assert (> (http-response out 200 (window text 0 1011) "" false) 0))
+      (let n (http-response out 200 "OK" "x" true))
+      (assert (> n 7))
+      (assert (and (== (at out (- n 7)) 13) (== (at out (- n 5)) 48)))
+      (for i 2 255
+        (body
+          (put text i 48)))
+
+      (put text 63 49)
+      (assert (== (http-request out "GET" "/" (window text 0 64) "" false) 0))
+      (put text 63 48)
+      (put text 255 49)
+      (assert (== (http-request out "GET" "/" (window text 0 256) "" false) 0))
+      (return unit)))
+
   (fn main (params) u64
-    (bounds (stack 8832) (heap 0) (steps 18137697444983))
+    (uses linux)
+    (bounds (stack 17408) (heap 1048577) (steps 18146287379579))
     (spec
       (ensures (== result 0) (http1-simulations-passed)))
 
     (body
+      (call boundaries (mmap 1048577))
       (call valid-cases)
       (call invalid-cases)
       (call pipeline)
