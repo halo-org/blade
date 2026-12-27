@@ -207,7 +207,7 @@
 
   (fn write-prim (params (c (ref Driver)) (t u64)) unit
     (uses linux (read c))
-    (bounds (stack 192) (steps 2048))
+    (bounds (stack 200) (steps 2048))
 
     (body
       (let names "bool u8 u16 u32 u64 i8 i16 i32 i64 unit integer linux f32 never ")
@@ -227,14 +227,14 @@
 
       (when (and (>= t 256) (< (+ (- t 256) 1) c.count))
         (body
-          (call diag-write (word c (+ (- t 256) 1)))
+          (call diag-write (word c (+ (public-record c (- t 256)) 1)))
           (return unit)))
       (call diag-write "<unknown>")
       (return unit)))
 
   (fn write-type (params (c (ref Driver)) (ty u64)) unit
     (uses linux (read c))
-    (bounds (stack 232) (steps 8192))
+    (bounds (stack 240) (steps 8192))
 
     (body
       (let sh (shape ty))
@@ -1115,9 +1115,10 @@
 
   (fn index-file (params (c (ref Driver)) (start u64) (base u64)) unit
     (uses (write c))
-    (bounds (stack 1216) (steps 562949953421312))
+    (bounds (stack 1224) (steps 562949953421312))
 
     (body
+      (var aliases bool false)
       (for i start c.count
         (invariant (< i 262145))
         (body
@@ -1125,6 +1126,7 @@
           (set! node.start (+ base node.start))
           (set! node.end (+ start node.end))
           (put c.module-id i start)
+          (when (== node.kind TokType) (body (set! aliases true)))
           (when (or (== node.kind TokName) (== node.kind TokHead))
             (body
               (if (>= node.flat 0x80000000)
@@ -1134,6 +1136,7 @@
                 (body
                   (put c.symbol i (intern c i node.start node.size))))))))
 
+      (when aliases (body (call index-records c start)))
       (return unit)))
 
   (fn find-module (params (c (ref Driver)) (id u64) (skip u64)) u64
@@ -1214,7 +1217,9 @@
               (== k TokInstance)
               (or
                 (or (== k TokFn) (== k TokStruct))
-                (or (or (== k TokEnum) (== k TokEffect)) (or (== k 58) (== k 24)))))
+                (or
+                  (or (== k TokEnum) (== k TokEffect))
+                  (or (== k TokType) (== k 24)))))
             (body
               (let key (at c.symbol (+ d 1)))
               (when (== (at c.binding key) start)
@@ -1379,6 +1384,206 @@
     (body
       (return (and (>= t 256) (!= (shape t) 1)))))
 
+  (fn published (params (c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 136) (steps 536870912))
+
+    (body
+      (return (contains c (+ (owner c d) 2) (+ d 1)))))
+
+  (fn public-record (params (c (ref Driver)) (d u64)) u64
+    (uses (read c))
+    (bounds (stack 72) (steps 256))
+
+    (body
+      (let source (at c.symbol d))
+      (when (== (kind c source) TokType) (body (return source)))
+      (return d)))
+
+  (fn field-label (params (c (ref Driver)) (id u64)) bool
+    (uses (read c))
+    (bounds (stack 72) (steps 536870912))
+
+    (body
+      (var parent u64 (- id 1))
+      (while (and (> parent 0) (<= (next c parent) id))
+        (decreases parent)
+        (body
+          (set! parent (- parent 1))))
+
+      (and (== (kind c parent) TokField) (== (next c parent) (+ id 1)))))
+
+  (fn check-header (params (c (ref Driver)) (d u64)) unit
+    (uses (read c))
+    (bounds (stack 840) (steps 4398046511104))
+
+    (body
+      (let generic (== (kind c (+ d 2)) TokGeneric))
+      (var term-end u64 0)
+      (var post-end u64 0)
+      (var args u64 0)
+      (for i (+ d 2) (next c d)
+        (body
+          (let k (kind c i))
+          (when (or (== k TokProof) (== k TokBody)) (body (return unit)))
+          (when (== k TokParams) (body (set! args i)))
+          (when (== k TokEnsures) (body (set! post-end (next c i))))
+          (when
+            (or
+              (== k TokInv)
+              (== k TokSpec)
+              (== k TokUses)
+              (and (== (kind c d) TokConst) (== i (after-second c d))))
+            (body
+              (set! term-end (next c i))))
+          (when
+            (and
+              (or (== k TokName) (and (== k TokHead) (< i term-end)))
+              (!= (kind c (- i 1)) TokOp)
+              (!= (kind c (- i 1)) TokNeeds))
+            (body
+              (let rep (at c.binding (at c.symbol i)))
+              (let alias (at c.symbol rep))
+              (when (and (> rep (+ (owner c d) 2)) (!= alias 0) (!= alias d))
+                (body
+                  (var binder u64 0)
+                  (when generic (body (set! binder (formal c d i))))
+                  (let value
+                    (and
+                      (< i term-end)
+                      (or
+                        (!= binder 0)
+                        (and (< i post-end) (result-name c i))
+                        (and
+                          (== k TokName)
+                          (or
+                            (and (!= args 0) (contains c args i))
+                            (field-label c i))))))
+                  (when (not (or value (== (kind c binder) TokName)))
+                    (body
+                      (call die-span2 c i
+                        (+ alias 1) 23 "private representation in exported signature"
+                        "this name is private to the module" "public name declared here"
+                        "use the public type name instead")))))))))
+
+      (return unit)))
+
+  (fn index-records (params (c (ref Driver)) (m u64)) unit
+    (uses (write c))
+    (bounds (stack 960) (steps 140737488355328))
+
+    (body
+      (let exports (+ m 2))
+      (let first (next c (next c exports)))
+      (for i (+ exports 1) (next c exports)
+        (body
+          (put c.binding (at c.symbol i) exports)))
+
+      (var d u64 first)
+      (while (< d (next c m))
+        (decreases (- (next c m) d))
+        (body
+          (let key (at c.symbol (+ d 1)))
+          (when
+            (and
+              (== (kind c d) TokStruct)
+              (!= (kind c (+ d 2)) TokGeneric)
+              (!= (at c.binding key) exports))
+            (body
+              (put c.binding key d)))
+          (set! d (next c d))))
+
+      (set! d first)
+      (while (< d (next c m))
+        (decreases (- (next c m) d))
+        (body
+          (when
+            (and
+              (== (kind c d) TokType)
+              (== (kind c (+ d 2)) TokName)
+              (== (at c.binding (at c.symbol (+ d 1))) exports))
+            (body
+              (let rep (at c.binding (at c.symbol (+ d 2))))
+              (when (> rep exports)
+                (body
+                  (when
+                    (or
+                      (!= (primitive (word c (+ d 1))) 0)
+                      (!= (primitive (word c (+ d 2))) 0))
+                    (body
+                      (call die-msg c
+                        (+ d 1) 23 "invalid private record alias"
+                        "name conflicts with a primitive type"
+                        "rename the record or its alias")))
+                  (when (!= (at c.symbol rep) 0)
+                    (body
+                      (call die-span2 c
+                        (+ d 1)
+                        (+ (at c.symbol rep) 1) 23 "ambiguous private record export"
+                        "second public name for the same record" "first public name"
+                        "export only one name for this record")))
+                  (put c.symbol rep d)
+                  (put c.symbol d rep)))))
+          (set! d (next c d))))
+
+      (set! d first)
+      (while (< d (next c m))
+        (decreases (- (next c m) d))
+        (body
+          (when
+            (and (!= (kind c d) 39) (== (at c.binding (at c.symbol (+ d 1))) exports))
+            (body
+              (call check-header c d)))
+          (set! d (next c d))))
+
+      (return unit)))
+
+  (fn lexical-owner (params (c (ref Driver))) u64
+    (uses (read c))
+    (bounds (stack 64) (steps 1024))
+
+    (body
+      (when c.preserving (body (return (owner c (+ c.subject 2)))))
+      (return (owner c (+ c.current 2)))))
+
+  (fn representation (params (c (ref Driver)) (site u64) (ty u64)) unit
+    (uses (read c))
+    (bounds (stack 1096) (steps 35184372088832))
+
+    (body
+      (let t (elem ty))
+      (when (< t 256) (body (return unit)))
+      (let d (- t 256))
+      (when (and (!= (owner c d) (lexical-owner c)) (not (published c d)))
+        (body
+          (let request (at c.symbol d))
+          (when
+            (and
+              (== (kind c request) TokInstance)
+              (== (lexical-owner c) (owner c (resolve c (+ request 2)))))
+            (body
+              (return unit)))
+          (call die-msg c site 23 "private record representation"
+            "representation is only available inside its module"
+            "use an exported constructor or operation instead")))
+      (return unit)))
+
+  (fn fresh-storage (params (c (ref Driver)) (site u64) (ty u64)) unit
+    (uses (read c))
+    (bounds (stack 1152) (steps 70368744177664))
+
+    (body
+      (let t (elem ty))
+      (when (< t 256) (body (return unit)))
+      (call representation c site ty)
+      (let required (field (at c.nodes (- t 256)) flat))
+      (when (and (!= required 0) (!= required (lexical-owner c)))
+        (body
+          (call die-msg c site 23 "private record storage"
+            "implicit initialization and raw access would expose a private representation"
+            "construct this aggregate explicitly with a value supplied by its owner")))
+      (return unit)))
+
   (fn has-payload (params (c (ref Driver)) (d u64)) bool
     (uses (read c))
     (bounds (stack 80) (steps 16777216))
@@ -1526,6 +1731,7 @@
       (let t (primitive (word c id)))
       (when (!= t 0) (body (return t)))
       (let d (resolve c id))
+      (when (== (kind c d) TokType) (body (set! d (at c.symbol d))))
       (when (== (kind c d) TokStruct) (body (return (+ d 256))))
       (when (== (kind c d) TokEnum)
         (body
@@ -3155,6 +3361,14 @@
       (call le o 0xc80148 3)
       (return unit)))
 
+  (fn project-field (params (c (ref Driver)) (site u64) (ty u64) (key u64)) u64
+    (uses (read c))
+    (bounds (stack 1136) (steps 70368744177664))
+
+    (body
+      (call representation c site ty)
+      (return (field-id c (- (elem ty) 256) key))))
+
   (fn field-slot (params (c (ref Driver)) (id u64) (ty u64) (key u64) (value bool)) u64
     (uses (write c))
     (bounds (stack 1288) (steps 1125899906842624))
@@ -3172,7 +3386,7 @@
             (+ (- t 256) 1) 25 "cannot access struct field on enum type"
             "field access on non-struct" "type declared as enum here"
             "use '(match ...)' or '(payload ...)' to inspect enum values")))
-      (let f (field-id c (- t 256) key))
+      (let f (project-field c id t key))
       (let off (number c (last-child c f)))
       (let ft (resolve-type c (+ f 1)))
       (when c.matches
@@ -3496,7 +3710,7 @@
       (when (or (== r 0) (or (!= (shape ty) 1) (< (elem ty) 256))) (body (return 0)))
       (let d (- (elem ty) 256))
       (when (!= (kind c d) TokStruct) (body (return 0)))
-      (let f (field-id c d (+ id 3)))
+      (let f (project-field c id ty (+ id 3)))
       (let t (resolve-type c (+ f 1)))
       (let item (elem t))
       (when (or (!= (shape t) 4) (and (!= item 8) (!= item 4))) (body (return 0)))
@@ -3507,7 +3721,7 @@
           (== (kind c index) 29)
           (and (== (kind c (+ index 1)) TokName) (same c name (+ index 1))))
         (body
-          (let key (field-id c d (+ index 2)))
+          (let key (project-field c index ty (+ index 2)))
           (let slot (resolve-type c (+ key 1)))
           (when (and (!= slot 8) (!= slot 4)) (body (return 0)))
           (call mov o 0 r)
@@ -4771,8 +4985,8 @@
           (return false)))
       (let ty (resolve-type c (at vars 19)))
       (when (or (< ty 256) (!= (kind c (- ty 256)) TokStruct)) (body (return false)))
-      (let size (field-id c (- ty 256) (at vars 13)))
-      (let data (field-id c (- ty 256) (at vars 0)))
+      (let size (project-field c (at vars 13) ty (at vars 13)))
+      (let data (project-field c (at vars 0) ty (at vars 0)))
       (let arr (resolve-type c (+ data 1)))
       (when (!= (resolve-type c (+ size 1)) 4) (body (return false)))
       (when (or (!= (shape arr) 4) (!= (elem arr) 4)) (body (return false)))
@@ -5324,9 +5538,15 @@
           (call result-slot c id off)
           (return (+ parent 256))))
       (var x u64 arg)
+      (when (and (== (kind c d) TokType) (!= (at c.symbol d) 0))
+        (body
+          (call die-msg c id 23 "private record representation"
+            "a type export does not expose its constructor"
+            "use an exported constructor instead")))
       (when (== (kind c d) TokStruct)
         (body
           (let t (+ d 256))
+          (call representation c id t)
           (let off (reserve c (width c t)))
           (call clear-object c off (width c t))
           (var f u64 (members c d))
@@ -5558,6 +5778,15 @@
               (or (equal s "openat") (equal s "close"))
               (or (equal s "exit-group") (equal s "mmap"))))))))
 
+  (fn raw-item (params (c (ref Driver)) (site u64) (ty u64)) u64
+    (uses (write c))
+    (bounds (stack 1200) (steps 140737488355328))
+
+    (body
+      (let item (unpack c site ty false))
+      (call fresh-storage c site item)
+      (return item)))
+
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
     (bounds (stack 244880) (steps 72057594037927936))
@@ -5770,7 +5999,8 @@
           (call arity c id end 2)
           (let ty (resolve-type c a))
           (let base (expression c b))
-          (let orig (unpack c b base false))
+          (let orig (raw-item c b base))
+          (call fresh-storage c id ty)
           (call le o 0xd26948 3)
           (call le o (width c orig) 4)
           (call le o 0xb9d231d0894850 7)
@@ -5844,7 +6074,7 @@
           (let ty (expression c b))
           (call prefix-pop c 1)
           (when (and (equal s "read") (== (shape ty) 2)) (body (call die c b 43)))
-          (let item (unpack c b ty false))
+          (let item (raw-item c b ty))
           (call le o 0xd26948 3)
           (call le o (width c item) 4)
           (call le o 0x5fc68948 4)
@@ -5876,7 +6106,7 @@
           (call expression c a)
           (call byte o 0x50)
           (call prefix-push c 1)
-          (call unpack c b (expression c b) false)
+          (call raw-item c b (expression c b))
           (call prefix-pop c 1)
           (call byte o 0x50)
           (let flags (next c b))
@@ -6101,7 +6331,7 @@
       (when (or (== r 0) (or (> (shape ty) 1) (< (elem ty) 256))) (body (return false)))
       (let d (- (elem ty) 256))
       (when (!= (kind c d) TokStruct) (body (return false)))
-      (let f (field-id c d (+ a 2)))
+      (let f (project-field c a ty (+ a 2)))
       (let off (number c (last-child c f)))
       (when (>= off 128) (body (return false)))
       (return (leaf-store c (resolve-type c (+ f 1)) v r off))))
@@ -7337,6 +7567,7 @@
           (let init (next c b))
           (if (== init (next c id))
             (body
+              (call fresh-storage c id t)
               (call initialize c a t 0))
             (body
               (call convert c t (expression c init) init true)
@@ -8134,11 +8365,12 @@
 
   (fn positive (params (c (ref Driver)) (root u64)) unit
     (uses linux (write c))
-    (bounds (stack 1240) (steps 2251799813685248))
+    (bounds (stack 1248) (steps 2251799813685248))
 
     (body
       (let queue c.calls)
       (let seen c.pc)
+      (var required u64 0)
       (put queue 0 (Fixup 0 root))
       (put seen root (| (<< root 3) 1))
       (var end u64 1)
@@ -8176,7 +8408,10 @@
                       (let target (resolve c t))
                       (let tag (kind c target))
                       (when
-                        (not (or (== tag TokEnum) (or (== tag TokStruct) (== tag 58))))
+                        (not
+                          (or
+                            (== tag TokEnum)
+                            (or (== tag TokStruct) (== tag TokType))))
                         (body
                           (call reject c t 50)))
                       (when
@@ -8185,6 +8420,13 @@
                           (or (== edge 2) (and (== edge 0) (!= tag TokEnum))))
                         (body
                           (call reject c t 50)))
+                      (when
+                        (and (== tag TokStruct) (!= (public-record c target) target))
+                        (body
+                          (when (== required 0) (body (set! required (owner c target))))
+                          (when (!= required (owner c target))
+                            (body
+                              (set! required 0xffffffff)))))
                       (let bit (<< (u64 1) edge))
                       (var stamp u64 (at seen target))
                       (when (!= (>> stamp 3) root) (body (set! stamp (<< root 3))))
@@ -8195,6 +8437,9 @@
                           (set! end (+ end 1))))))))
               (set! child (next c child))))))
 
+      (when (!= (kind c root) TokType)
+        (body
+          (set! (field (at c.nodes root) flat) required)))
       (return unit)))
 
   (fn prove-rank (params (c (ref Driver)) (site u64) (fuel u64) (step u64)) unit
@@ -8781,7 +9026,7 @@
         (body
           (let d (u64 (at c.decl j)))
           (let k (kind c d))
-          (when (or (== k TokStruct) (or (== k TokEnum) (== k 58)))
+          (when (or (== k TokStruct) (or (== k TokEnum) (== k TokType)))
             (body
               (call positive c d)))))
 
@@ -11129,7 +11374,7 @@
               (let d (- (elem t) 256))
               (when (== (kind c d) TokStruct)
                 (body
-                  (return (| (<< base 20) (field-id c d field-key)))))))))
+                  (return (| (<< base 20) (project-field c id t field-key)))))))))
       (when writing
         (body
           (when (== (kind c id) 29)
@@ -11166,7 +11411,7 @@
               (let t (field (at c.values (+ id 1)) ty))
               (when (and (>= (elem t) 256) (<= (shape t) 1))
                 (body
-                  (let f (field-id c (- (elem t) 256) (next c (+ id 1))))
+                  (let f (project-field c id t (next c (+ id 1))))
                   (let ty (inv-type c (+ f 1)))
                   (when address (body (return (inv-value (+ 0x100000 ty) 0))))
                   (return (inv-value ty 0))))))
@@ -11216,6 +11461,7 @@
             (body
               (when (== (kind c d) TokStruct)
                 (body
+                  (call representation c id (+ d 256))
                   (when (== (kind c (+ d 5)) TokInv)
                     (body
                       (call inv-clauses c s (InvSite 3 d end 0 a))))
@@ -11323,6 +11569,7 @@
       (let d (inv-decl c ty))
       (when (and (!= d 0) zero)
         (body
+          (call fresh-storage c id ty)
           (when (!= (shape ty) 0) (body (call proof-error c id 43)))
           (call inv-clauses c s (InvSite 4 d 0 0 0))))
       (when (and s.pure (or (inv-number ty) (descriptor ty)))
@@ -11828,6 +12075,7 @@
               (return v)))
           (call generic-error c id)))
       (let d (resolve c id))
+      (when (== (kind c d) TokType) (body (set! d (at c.symbol d))))
       (when (!= (kind c d) TokStruct) (body (call generic-error c id)))
       (var f u64 (members c d))
       (while (< f (next c d))
@@ -15815,6 +16063,9 @@
           (when (== node.start (field (at c.nodes (- i 1)) start))
             (body
               (return true)))))
+      (when (and (== k TokName) (> i 2) (== (kind c (- i 2)) TokType))
+        (body
+          (return (!= (at c.symbol (- i 2)) 0))))
       (when (and c.signature (== k TokBounds)) (body (return true)))
       (when (or (== k TokProof) (== k TokBody)) (body (return true)))
       (when (and (== k 59) (== count 1)) (body (return true)))
@@ -16354,7 +16605,7 @@
           (when
             (and
               (or (== (kind c d) TokStruct) (== (kind c d) TokEnum))
-              (!= (at c.symbol d) 0))
+              (== (kind c (at c.symbol d)) TokInstance))
             (body
               (call text o "instance ")
               (call text o (word c (+ (owner c d) 1)))
@@ -16381,7 +16632,7 @@
             (body
               (let root (owner c d))
               (let exported
-                (and (== (method-spec c d) 0) (contains c (+ root 2) (+ d 1))))
+                (and (== (method-spec c d) 0) (published c (public-record c d))))
               (if exported
                 (body
                   (call text o "export "))
@@ -16395,7 +16646,7 @@
               (call byte o 32)
               (call text o (word c (+ root 1)))
               (call byte o 46)
-              (call text o (word c (+ d 1)))
+              (call text o (word c (+ (public-record c d) 1)))
               (call byte o 10)
               (for i (+ d 1) (next c d)
                 (body
@@ -16405,7 +16656,9 @@
                       (or (== k TokInv) (== k TokBounds))
                       (or
                         (== k 35)
-                        (and (== (method-spec c d) 0) (or (== k 49) (== k 26)))))
+                        (and
+                          (== (method-spec c d) 0)
+                          (or (== k 49) (== k TokEnsures)))))
                     (body
                       (call show-clauses c i exported (ref counts))))))))))
 

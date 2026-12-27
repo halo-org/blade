@@ -88,8 +88,10 @@ checks=$((checks+1))
 # client's private actual. Each change must invalidate consuming code.
 provider() {
     cat >"$d/provider" <<END
-(module Provider (export Box) (import)
+(module Provider (export Box prefix-id) (import)
   (struct Private (layout $1 $1) (id u$2 0))
+  (fn prefix-id (params (p Private)) u64 (uses (read p)) (bounds (stack 64) (steps 16))
+    (spec (ensures (== result (u64 p.id)))) (body (return (u64 p.id))))
   (struct Box (generic T) (prefix Private) (value T) (tail $3)))
 END
 }
@@ -100,7 +102,7 @@ client() {
   (instance Value Box Private)
   (fn main (params) u64 (bounds (stack 512) (steps 128)) (spec (ensures (== result 0)))
     (body (var v Value) (let prefix v.prefix) (let inner v.value)
-      (assert (== prefix.id 0)) (assert (== inner.id 0)) (return 0))))
+      (assert (== ${3:-(prefix-id prefix)} 0)) (assert (== inner.id 0)) (return 0))))
 END
 }
 cache() {
@@ -139,6 +141,31 @@ reject() { reject_generic "$@"; checks=$((checks+1)); }
 cp "$d/client" "$d/bad"
 patch_bytes "$d/client.bproof" 0 X
 reject 8 "$cc" build --cache --nonfunc "$d/client" "$d/provider" -o "$d/rejected"
+client 8 64 prefix.id
+reject 23 "$cc" build --nonfunc "$d/client" "$d/provider" -o "$d/rejected"
+grep -Fq "private record representation" "$d/err"
+client 8 64 '(prefix-id inner)'
+reject 21 "$cc" build --nonfunc "$d/client" "$d/provider" -o "$d/rejected"
+
+# A template keeps its defining module's field permissions.
+for op in '(var v T)' '(let v (T 2))' '(let v x.n)' \
+    '(var a (array u8 8)) (let v (view-as T a))' '(let v (T 0))'; do
+    inv=
+    if [ "$op" = '(let v (T 0))' ]; then inv='(inv (> self.n 0))'; fi
+    cat >"$d/instance" <<END
+(module M (export Meter main) (import G) (type Meter Rep) (struct Rep $inv (n u64))
+  (instance run generic-op Rep)
+  (fn main (params) u64 (bounds (stack 1024) (steps 4096))
+    (body (let v (run (Rep 3))) (return v.n))))
+END
+    cat >"$d/bad" <<END
+(module G (export generic-op) (import)
+  (fn generic-op (generic T) (params (x T)) T (bounds (stack 512) (steps 1024))
+    (body $op (return x))))
+END
+    reject 23 "$cc" build --nonfunc "$d/instance" "$d/bad" -o "$d/rejected"
+    grep -Fq 'private record representation' "$d/err"
+done
 reject 6 "$cc" audit --strict "$run" "$lib"
 cap='(bounds (stack 1024) (steps 1024))'
 entry="(fn main (params) u64 $cap (body (return 0)))"

@@ -314,4 +314,180 @@ while [ "${#args}" -lt 65536 ]; do args=$args$args; done
 expression "(^$args)"
 reject 9 E009 "$blade" build --target=wasm32
 grep -Fq 'exceeds node capacity' "$d/log"
+
+# A type export names the private record without granting access to it.
+meter() {
+    cat <<END
+(module M (export Meter make-meter read-meter ${3:-}) (import)
+  $1
+  (struct $2 ${4:-} (n u64))
+  (fn make-meter (params (n u64)) Meter (bounds (stack 128) (steps 100))
+    (spec (ensures (meter-value result n))) (body (return ($2 ${5:-} n))))
+  (fn read-meter (params (m (ref Meter))) u64 (uses (read m))
+    (bounds (stack 128) (steps 100)) (spec (ensures (meter-value m result)))
+    (body (return m.n))))
+END
+}
+meter '(type Meter Rep)' Rep >"$d/opaque"
+meter '' Meter >"$d/open"
+"$blade" audit "$d/opaque" >"$d/view"
+grep -Fxq '(type Meter)' "$d/view"
+expect_miss 'private representation in public API' grep -Fq Rep "$d/view"
+checks=$((checks + 2))
+
+consumer() {
+    cat >"$d/bad" <<END
+(module App (export main) (import M) $1
+  (fn main (params) u64 (uses linux) (bounds (stack 512) (steps 1024))
+    (body (var m Meter (make-meter 21)) (let r (ref m)) $2 (return (read-meter r)))))
+END
+}
+wrap='(struct Pair (a Meter) (b Meter)) (struct Nest (p Pair))
+  (fn copy (generic T) (params (x T)) T (bounds (stack 128) (steps 128))
+    (body (var y T x) (return y))) (instance copy-meter copy Meter)
+  (struct Wrap (generic T) (m T)) (instance Box Wrap Meter)
+  (enum Answer u8 (Some 1 Meter) (Absent 0))'
+consumer "$wrap" '(let p (Pair (copy-meter m) m)) (let z (Nest p)) (let box (Box z.p.a))
+  (let ans (Some box.m)) (set! m (payload ans Some))'
+cp "$d/bad" "$d/client"
+consumer '' '(let alias r) (set! (field alias n) 3)'
+for mode in build --mode=dev --mode=release --mode=trace; do
+    for api in open opaque; do
+        fresh_build "$d/$api.exe" "$blade" "$mode" --nonfunc "$d/client" "$d/$api"
+    done
+    cmp "$d/open.exe" "$d/opaque.exe"
+    status 21 "$d/opaque.exe" 2>/dev/null
+    checks=$((checks + 2))
+    reject 23 'private record representation' "$blade" "$mode" "$d/opaque"
+    expect_miss 'private field declaration' grep -Fq 'struct Rep' "$d/log"
+done
+# Recheck both access and layout when the same source paths are cached.
+cp "$d/open" "$d/api"
+fresh_build "$d/field" "$blade" build --cache "$d/api" "$d/bad" 2>"$d/log"
+cp "$d/opaque" "$d/api"
+reject 23 'private record representation' "$blade" build --cache "$d/api"
+fresh_build "$d/narrow" "$blade" build --cache "$d/api" "$d/client" 2>"$d/log"
+meter '(type Meter Rep)' Rep '' '(pad u64)' 18 >"$d/api"
+fresh_build "$d/wide" "$blade" build --cache "$d/api" "$d/client" 2>"$d/log"
+fresh_build "$d/fresh" "$blade" build "$d/api" "$d/client"
+cmp "$d/fresh" "$d/wide"
+expect_miss 'layout shift unchanged' cmp -s "$d/narrow" "$d/wide"
+status 21 "$d/wide"
+checks=$((checks + 3))
+for action in check audit; do
+    expect_status 23 "$blade" "$action" --std "$d/bad" "$d/opaque" 2>"$d/log"
+    grep -Fq 'private record representation' "$d/log"
+    controls=$((controls + 1))
+done
+for attempt in '(var x Meter)' '(var x (ref Meter))' '(var x (array Meter 2))' \
+    '(let x (Meter 1))' '(let x m.n)' '(let x (field r n))' '(set! r.n 1)' \
+    '(let x (view-as u8 (ref-window r)))' '(var a (array u8 8)) (let x (view-as Meter a))' \
+    '(call openat 0 (ref-window r) 0 0)' \
+    '(call read 0 (ref-window r))' '(call write 1 (ref-window r))'; do
+    consumer '' "$attempt"
+    reject 23 'private record representation' "$blade" build "$d/opaque"
+done
+for attempt in '(var x Pair)' '(var x (array Nest 2))' '(var x Answer)' '(var x Box)' \
+    '(var x (array u8 16)) (let y (view-as Nest x))' \
+    '(var x Box (Box m)) (let y (view-as u8 (ref-window (ref x))))' \
+    '(var x Pair (Pair m m)) (call read 0 (ref-window (ref x)))'; do
+    consumer "$wrap" "$attempt"
+    reject 23 'private record storage' "$blade" build "$d/opaque"
+done
+consumer "$wrap" '(let p (Pair m))'
+reject 29 'wrong number of fields' "$blade" build "$d/opaque"
+consumer '(struct Mixed (layout 8 8) (m Meter 0) (n u64 0))' ''
+reject 42 'overlaps previous field' "$blade" build "$d/opaque"
+meter '(type Meter Rep) (struct Local (m Rep)) (struct Outer (inner Local))' Rep Outer >"$d/nested"
+consumer '' '(var box Outer)'
+reject 23 'private record storage' "$blade" build "$d/nested"
+# An unused private alias does not seal a pre-existing public aggregate.
+meter '(type Unused Private) (struct Private (n u64)) (struct Outer (p Private))' Meter Outer >"$d/helper"
+fresh_build "$d/legacy" "$blade" build "$d/helper" "$d/bad"
+status 21 "$d/legacy"
+checks=$((checks + 1))
+
+# The public name is unique and owns the hidden invariant's obligations.
+meter '(type Meter Rep) (type Span Rep)' Rep Span >"$d/bad"
+reject 23 'ambiguous private record export' "$blade" build "$d/client"
+meter '(type Meter Rep) (struct Public (m Rep))' Rep Public >"$d/bad"
+reject 23 'private representation in exported signature' "$blade" build "$d/client"
+meter '(type Meter Rep)
+  (fn leak (params (p (ref Rep))) u64 (bounds (stack 64) (steps 64))
+    (spec (ensures (== result 7))) (body (return 7)))' Rep leak >"$d/bad"
+expect_status 23 "$blade" audit "$d/bad" >"$d/view" 2>"$d/log"
+grep -Fq 'private representation in exported signature' "$d/log"
+[ ! -s "$d/view" ]
+controls=$((controls + 1))
+# Value and generic type binders hide the private name only in their scope.
+cat >"$d/units" <<'END'
+(module Units (export Meter Counter value copy use) (import)
+  (type Counter result) (struct result (count u64))
+  (type Meter Rep)
+  (fn value (params (Rep u64)) u64 (bounds (stack 64) (steps 64))
+    (spec (ensures (== result Rep))) (body Rep))
+  (fn copy (generic Rep) (params (x Rep)) Rep (bounds (stack 64) (steps 64))
+    (spec (ensures (== result x))) (body x))
+  (fn use (generic T (needs Rep (params (n T)) T)) (params (x T)) T
+    (bounds (stack 128) (steps 256)) (spec (ensures (== result (Rep x)))) (body (Rep x)))
+  (struct Rep (n u64)))
+END
+"$blade" audit --strict "$d/units" >"$d/view"
+grep -Fq 'ensures [proved] (== result Rep)' "$d/view"
+cat >"$d/bad" <<'END'
+(module App (export main) (import Units) (instance clone copy u64)
+  (instance run use u64 value)
+  (fn main (params) u64 (bounds (stack 256) (steps 1024)) (body (clone (run 42)))))
+END
+fresh_build "$d/shadow" "$blade" build --nonfunc "$d/units" "$d/bad"
+status 42 "$d/shadow"
+checks=$((checks + 2))
+# A label in a projection is not a reference to the hidden type.
+cat >"$d/fields" <<'END'
+(module Fields (export Meter Box Nest read-box) (import)
+  (type Meter Rep) (struct Rep (n u64))
+  (struct Box (Rep u64)) (struct Nest (box Box))
+  (fn read-box (params (x Nest)) u64 (uses (read x)) (bounds (stack 64) (steps 128))
+    (spec (ensures (value-of result (field (field x box) Rep)))) (body x.box.Rep)))
+END
+"$blade" audit "$d/fields" >"$d/view"
+grep -Fq '(value-of result x.box.Rep)' "$d/view"
+checks=$((checks + 1))
+cat >"$d/units" <<'END'
+(module Units (export Meter) (import)
+  (type Meter Rep) (struct Rep (inv (> self.n 0)) (n u64)))
+END
+cat >"$d/bad" <<'END'
+(module App (export main) (import Units)
+  (fn main (params) u64 (bounds (stack 256) (steps 1024)) (body (var m Meter) 0)))
+END
+for tier in --invariants --nonfunc; do
+    reject 23 'private record representation' "$blade" build "$tier" "$d/units"
+    expect_miss 'private invariant' grep -Fq self.n "$d/log"
+done
+meter '(type Meter Rep) (const leak Meter (Rep 1))' Rep leak >"$d/bad"
+reject 23 'private representation in exported signature' "$blade" build "$d/client"
+for signature in '(params (Rep u64)) Rep' '(generic T (needs f (params (x Rep)) T)) (params (x T)) T'; do
+    meter "(type Meter Rep) (fn leak $signature (bounds (stack 64) (steps 64)) (body 0))" Rep leak >"$d/bad"
+    reject 23 'private representation in exported signature' "$blade" build "$d/client"
+done
+meter '(type Meter Rep)' Rep '' '(inv (<= self.n 42))' >"$d/state"
+"$blade" audit "$d/state" >"$d/view"
+expect_miss 'private invariant' grep -Fq self.n "$d/view"
+expect_status 6 "$blade" audit --strict "$d/state" >"$d/view" 2>"$d/log"
+grep -Fxq 'export struct M.Meter' "$d/view"
+grep -Fq 'unproved_export_clauses=3 ' "$d/view"
+checks=$((checks + 3))
+cat >"$d/time" <<'END'
+(module Time (export Minute one) (import)
+  (struct Rep (n u64)) (type Minute Rep)
+  (fn one (params) Minute (bounds (stack 128) (steps 64)) (body (return (Rep 1)))))
+END
+cat >"$d/bad" <<'END'
+(module App (export main) (import M Time)
+  (fn main (params) u64 (bounds (stack 512) (steps 512))
+    (body (var m Meter (one)) (return 1))))
+END
+reject 21 "expected 'Meter', found 'Minute'" "$blade" build "$d/opaque" "$d/time"
+
 printf 'ergonomics_checks=%d ergonomics_controls=%d\n' "$checks" "$controls"
