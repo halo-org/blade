@@ -279,6 +279,13 @@ checks that a zero-byte result stops retries. The original must pass the
 same probe. Only the exact edits justified in
 `test/mutation/equivalent.cases` may survive.
 
+Expensive campaigns use a subset of the ordinary test vectors. The full
+suite still runs all vectors against the unmodified library. For edits
+that can stall SHA-512 or force millions of PBKDF rounds, the runner
+builds and verifies the full mutant but executes only the reduced model.
+Checks of private loop counts, scratch clearing and simulated socket
+errors also count as reduced tests, not public API failures.
+
 For example, replacing `(> b 13)` with `(>= b 13)` still counts `red green`
 correctly but treats a carriage return as part of a word.
 `printf 'red\rgreen\n' | build/wc` prints `1 2 10`. The changed version prints

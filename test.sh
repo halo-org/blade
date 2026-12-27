@@ -6,7 +6,10 @@ case $0 in */*) cd "${0%/*}" ;; esac
 mutation_groups='mutations mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri
                  mutate_http1 mutate_h2frame mutate_websocket mutate_mux mutate_dns mutate_compress mutate_netaddr
                  mutate_utf8 mutate_csv mutate_sexpr mutate_bytes mutate_token-1 mutate_token-2 mutate_html-1 mutate_html-2
-                 mutate_checksum mutate_blake2s mutate_sha256 mutate_chacha20 mutate_trace mutate_fd_io'
+                 mutate_checksum mutate_blake2s mutate_sha256 mutate_chacha20 mutate_trace mutate_fd_io
+                 mutate_sha512 mutate_hmac mutate_hkdf mutate_kdf mutate_aead_stream mutate_ed25519-1
+                 mutate_ed25519-2 mutate_x25519 mutate_noise-1 mutate_noise-2 mutate_noise-3 mutate_noise-4
+                 mutate_reactor mutate_consensus mutate_host_mem mutate_host_data'
 case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
     1:--parity-cold) groups=parity_cold ;;
@@ -64,7 +67,7 @@ set -f
 if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
     build_witness
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
-        test/blade/support.blade test/runner/process.blade test/mutation/campaign.blade -o "$tmp/campaign"
+        test/blade/support.blade test/runner/process.blade test/mutation/models.blade test/mutation/campaign.blade -o "$tmp/campaign"
 fi
 . ./test/blade/check_common.sh
 build_entry build "$tmp/entry"

@@ -1,6 +1,6 @@
 (module MutationCampaign
   (export main)
-  (import Lex Parse Mutate NativeTest Process Io FdIo)
+  (import Lex Parse Mutate NativeTest Process Io FdIo LibraryProbes)
 
   (struct Totals
     (rejected u64)
@@ -34,10 +34,8 @@
           (args release (args "fmt" raw))
           (mmap 1024)))))
 
-  (fn run-image
-    (params (s (ref Launch)) (cmd (ref Commands)) (build (slice u8)) (test (slice u8)))
-    Verdict
-    (uses linux (write s) (read cmd build test))
+  (fn build-image (params (s (ref Launch)) (cmd (ref Commands)) (build (slice u8))) u64
+    (uses linux (write s) (read cmd build))
     (bounds (stack 65536) (heap 65536) (steps 144115188075855872))
 
     (body
@@ -68,13 +66,26 @@
                     (or
                       (has s.errors "error[E053]: cannot bound step cost")
                       (has s.errors
+                        "error[E053]: function 'accumulate' exceeds declared steps budget")
+                      (has s.errors
                         "error[E053]: function 'ip-literal' exceeds declared steps budget"))))
                 "unexpected build failure")))
-          (return (classify-mutation code 0))))
+          (return code)))
       (call require s (== (len s.errors) 0) "unexpected compiler diagnostic")
       (call fresh s image)
       (call execute s cmd.verify-release 0)
       (call execute s cmd.verify-dev 0)
+      (return 0)))
+
+  (fn run-image
+    (params (s (ref Launch)) (cmd (ref Commands)) (build (slice u8)) (test (slice u8)))
+    Verdict
+    (uses linux (write s) (read cmd build test))
+    (bounds (stack 67584) (heap 81920) (steps 216172782113783808))
+
+    (body
+      (let code (build-image s cmd build))
+      (when (!= code 0) (body (return (classify-mutation code 0))))
       (let result (invoke s test false))
       (call require s (== (len s.errors) 0) "unexpected test diagnostic")
       (call require s
@@ -128,18 +139,6 @@
       (return unit)))
 
   (const BTreeFile (slice u8) "src/std/collections/btree.blade")
-
-  (fn substitute
-    (params (data (slice u8)) (pattern (slice u8)) (replacement (slice u8))) (slice u8)
-    (uses linux (read data pattern replacement))
-    (bounds (stack 2048) (heap 4194304) (steps 17592186044416))
-
-    (body
-      (let pos (find data pattern))
-      (call need (< pos (len data)) pattern)
-      (let suffix (rest data (+ pos (len pattern))))
-      (call need (not (has suffix pattern)) pattern)
-      (return (join (window data 0 pos) (join replacement suffix)))))
 
   (fn tree-probe
     (params (s (ref Launch)) (source (slice u8)) (command (slice u8)) (tail (slice u8)))
@@ -230,128 +229,19 @@
 
   (const CsvFile (slice u8) "src/std/encoding/csv.blade")
 
-  (fn taint-site (params (file (slice u8)) (index u64)) bool
-    (uses (read file))
-    (bounds (stack 512) (steps 8796093022208))
-
-    (body
-      (when (same file "src/std/crypto/blake2s.blade")
-        (body
-          (return (or (== index 17) (== index 65)))))
-      (when (same file "src/std/crypto/sha256.blade") (body (return (== index 43))))
-      (when (same file "src/std/crypto/chacha20.blade")
-        (body
-          (return
-            (or
-              (== index 1)
-              (== index 7)
-              (== index 25)
-              (== index 30)
-              (== index 51)
-              (== index 118)
-              (== index 177)))))
-      (return (and (same file "src/std/encoding/token.blade") (== index 37)))))
-
-  (const WriteFile (slice u8) "src/std/system/fd_io.blade")
-
-  (enum Probe u64
-    (NoProbe 0)
-    (WriteLimit 1)
-    (LastBlock 2)
-    (StreamLimit 3)
-    (MessageLimit 4))
-
-  (fn probe-for (params (file (slice u8)) (index u64)) u64
-    (uses (read file))
-    (bounds (stack 512) (steps 8796093022208))
-
-    (body
-      (when
-        (and
-          (same file WriteFile)
-          (or
-            (== index 4)
-            (== index 7)
-            (== index 11)
-            (== index 13)
-            (== index 16)
-            (== index 18)
-            (== index 19)))
-        (body
-          (return Probe.WriteLimit)))
-      (when
-        (and
-          (same file "src/std/crypto/checksum.blade")
-          (or (== index 28) (== index 76) (== index 105)))
-        (body
-          (return Probe.LastBlock)))
-      (when
-        (and
-          (same file "src/std/crypto/chacha20.blade")
-          (or (== index 74) (and (>= index 166) (<= index 168))))
-        (body
-          (return Probe.StreamLimit)))
-      (when
-        (and
-          (same file "src/std/crypto/blake2s.blade")
-          (or (== index 27) (== index 56)))
-        (body
-          (return Probe.MessageLimit)))
-      (return Probe.NoProbe)))
-
   (fn edge-test
     (params (s (ref Launch)) (command (slice u8)) (source (slice u8)) (probe u64))
     Verdict
     (uses linux (write s) (read command source))
-    (bounds (stack 131072) (heap 33554432) (steps 576460752303423488))
+    (bounds (stack 131072) (heap 134217728) (steps 576460752303423488))
 
     (body
-      (var reduced (slice u8) source)
-      (var closure (slice u8) "")
-      (let test "@/image")
-      (cond
-        (on (== probe Probe.WriteLimit)
-          (body
-            (let start (find reduced "(fn write-all "))
-            (let stop (find reduced "(fn write-str "))
-            (call need
-              (and (< start stop) (< stop (len reduced))) "missing write-all body")
-            (set! reduced
-              (join "(module FdIo (export write-all) (import) "
-                (join (window reduced start (- stop start)) ")")))
-            (set! reduced (substitute reduced "(stack 96)" "(stack 128)"))
-            (set! reduced (substitute reduced "count 0xffffffff" "count 20"))
-            (set! reduced (substitute reduced "0xffffffff\n" "20\n"))
-            (set! reduced
-              (substitute reduced "(write fd (window text"
-                "(if (== fd 42) (body (assert (== attempt 0)) (i64 0)) (write fd (window (window text"))
-            (set! reduced
-              (substitute reduced "count written))))" "count written)) 0 1))))"))
-            (set! closure "test/mutation/short.blade")))
-        (on (== probe Probe.LastBlock)
-          (body
-            (set! reduced (substitute reduced "0x3fffffff\n" "5\n"))
-            (set! reduced (substitute reduced "0x33333333\n" "4\n"))
-            (set! closure "test/mutation/blocks.blade")))
-        (on (== probe Probe.StreamLimit)
-          (body
-            (set! reduced
-              (substitute reduced "MaxBytes u64 274877906880" "MaxBytes u64 64"))
-            (set! reduced
-              (substitute reduced "(export quarter-round"
-                "(export carry quarter-round"))
-            (set! closure "test/mutation/stream_size.blade")))
-        (body
-          (call need (== probe Probe.MessageLimit) "invalid limit model")
-          (set! reduced (substitute reduced "274877906880) (!=" "64) (!="))
-          (set! reduced
-            (substitute reduced "(var prefix u64 0)" "(var prefix u64 4294967296)"))
-          (set! closure "test/mutation/hash_size.blade")))
+      (let model (library-model source probe))
       (let target (path s "@/edge.blade"))
       (call remove target)
-      (call save target reduced)
-      (let build (args (args command target) (args closure "-o @/image")))
-      (let verdict (check-image s build test))
+      (call save target model.source)
+      (let build (args (args command target) (args model.closure "-o @/image")))
+      (let verdict (check-image s build "@/image"))
       (call require s
         (or (== verdict Verdict.Survived) (== verdict Verdict.TestKilled))
         "limit model must compile and verify")
@@ -428,7 +318,8 @@
       (totals (ref Totals))
       (plan (ref Cursor))
       (allowed (ref Cursor))
-      (part u64)) unit
+      (part u64)
+      (pieces u64)) unit
     (uses linux (write s totals allowed plan))
     (bounds (stack 1572864) (heap 1073741824) (steps 18446744073709551615))
 
@@ -438,7 +329,7 @@
       (let rejected (decimal (split plan 124)))
       (let reduced (decimal (split plan 124)))
       (let file (split plan 124))
-      (let closure (split plan 124))
+      (let closure (vector-closure s file (split plan 124) part))
       (let seed (split plan 124))
       (let extra plan.data)
       (let model (same file "src/std/encoding/json.blade"))
@@ -453,9 +344,9 @@
       (var sites (array Mutation 640))
       (let count (mutations source tokens nodes spans sites))
       (call need (and (> count 0) (<= count (len sites))) file)
-      (let middle (/ (+ count 1) 2))
-      (let first (select (== part 2) middle (u64 0)))
-      (let end (select (== part 1) middle count))
+      (let first
+        (select (== part 0) (u64 0) (/ (+ (* (- part 1) count) (- pieces 1)) pieces)))
+      (let end (select (== part 0) count (/ (+ (* part count) (- pieces 1)) pieces)))
       (call need (== (- end first) expected) file)
       (var rows (array u8 65536))
       (var used u64 0)
@@ -533,11 +424,19 @@
           (let limit (and limited (limit-site utf8 index)))
           (let slow (and utf8 (or (== index 48) (== index 52))))
           (let control (select (== index 48) "@/image valid" "@/image invalid"))
-          (var verdict Verdict
-            (run-image s
-              (ref cmd)
-              (select slow scalar-build build)
-              (select slow control (select repeats cmd.image test))))
+          (var verdict Verdict Verdict.Survived)
+          (if
+            (probe-only probe index (window source site.start (- site.end site.start)))
+            (body
+              (require s
+                (== (build-image s (ref cmd) build) 0)
+                "model requires verified mutant"))
+            (body
+              (set! verdict
+                (run-image s
+                  (ref cmd)
+                  (select slow scalar-build build)
+                  (select slow control (select repeats cmd.image test))))))
           (when
             (and
               (same file WriteFile)
@@ -610,11 +509,17 @@
                       (has s.errors "constant-time '(meta ct true)' check failed"))
                     (select
                       (== site.change Change.Constant)
-                      (and
-                        (same file "src/std/net/uri.blade")
-                        (== i 163)
-                        (has s.errors
-                          "error[E053]: function 'ip-literal' exceeds declared steps budget"))
+                      (or
+                        (and
+                          (same file "src/std/crypto/kdf.blade")
+                          (== index 3)
+                          (has s.errors
+                            "error[E053]: function 'accumulate' exceeds declared steps budget"))
+                        (and
+                          (same file "src/std/net/uri.blade")
+                          (== i 163)
+                          (has s.errors
+                            "error[E053]: function 'ip-literal' exceeds declared steps budget")))
                       (and
                         (or
                           (== site.change Change.Boundary)
@@ -665,7 +570,8 @@
       (var plans Cursor (Cursor (load "test/mutation/campaign.cases")))
       (call split (ref plans) 10)
       (var pending (slice u8) "")
-      (for i 0 33
+      (var previous u64 0)
+      (for i 0 49
         (body
           (var plan Cursor (Cursor (split (ref plans) 10)))
           (let group (split (ref plan) 124))
@@ -673,7 +579,11 @@
           (var name Cursor (Cursor group))
           (let base (split (ref name) 45))
           (let part (select (== (len name.data) 0) (u64 0) (decimal name.data)))
-          (call need (and (<= part 2) (== (== part 2) (> (len pending) 0))) group)
+          (let pieces (select (same base "noise") (u64 4) (u64 2)))
+          (call need
+            (and
+              (<= part pieces)
+              (or (and (== part 0) (== previous 0)) (== part (+ previous 1)))) group)
           (when (!= part 0)
             (body
               (var copy Cursor (Cursor plan.data))
@@ -688,12 +598,13 @@
                 (body
                   (call need
                     (same key pending)
-                    "campaign halves must use the same module and tests")
-                  (set! pending "")))))
+                    "campaign parts must use the same module and tests")))
+              (set! previous (select (== part pieces) (u64 0) part))
+              (when (== previous 0) (body (set! pending "")))))
           (let old totals.equivalent)
           (if (or (== (len suite) 0) (same group suite) (same base suite))
             (body
-              (call campaign s (ref totals) (ref plan) (ref cases) part)
+              (call campaign s (ref totals) (ref plan) (ref cases) part pieces)
               (call need
                 (== (- totals.equivalent old) count) "unexpected equivalence count"))
             (body
@@ -702,7 +613,7 @@
                   (call split (ref cases) 10)
                   (call split (ref cases) 10)))))))
 
-      (call need (== (len pending) 0) "missing second campaign half")
+      (call need (== (len pending) 0) "missing campaign part")
       (call need (== (len plans.data) 0) "unrun campaign")
       (call need (== (len cases.data) 0) "stale equivalent mutation")
       (call need (> totals.tests 0) "unknown suite")
