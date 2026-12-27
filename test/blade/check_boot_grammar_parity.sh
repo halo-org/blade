@@ -9,6 +9,8 @@ suite=test/blade/parity
 checks=0 controls=0
 built=
 if [ "${1:-}" = --built ]; then built=${2:?missing bootstrap directory}; shift 2; fi
+vector_runner=
+if [ "${1:-}" = --runner ]; then vector_runner=$2; shift 2; fi
 case $#:${1-} in
     0:|1:cold|1:seed|1:lisp|1:boot|1:grammar|1:bootstrap) ;;
     *) printf "usage: %s [--built DIR] [cold|seed|lisp|boot|grammar|bootstrap]\n" "$0" >&2; exit 2;;
@@ -110,8 +112,8 @@ for path in "$suite"/*.blade; do
 done
 oracle=$d/oracle
 quiet 0 "$blade" --mode=release "$suite/oracle.blade" -o "$oracle"
-# check_seed already covers the 39 mnemonics, check_lisp_boot executes
-# eight erased fixtures, and check_grammar_table reconstructs LL(1) tables.
+# The seed suite covers the 39 mnemonics, lisp_boot executes
+# eight erased fixtures, and grammar_table reconstructs LL(1) tables.
 # These additions cover the independent vectors and controls instead.
 for section in seed lisp boot grammar bootstrap; do
     if [ "$#" = 0 ] || [ "$1" = "$section" ]; then

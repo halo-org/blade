@@ -77,8 +77,8 @@ native() {
 
 common() {
     run 'CLI' 'checks controls' ./test/test_cli_native.sh build
-    run 'hex0/asm0' seed_checks ./test/blade/check_seed.sh
-    run 'Lisp0/boot' 'lisp_checks identical_erased native_runs' ./test/blade/check_lisp_boot.sh build/lisp0
+    native seed 'hex0/asm0' seed_checks
+    native lisp_boot 'Lisp0/boot' 'lisp_checks identical_erased native_runs'
     run 'native dev/release' 'checks controls' ./test_native.sh build
     run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
     run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
@@ -207,10 +207,9 @@ system() {
 }
 
 audits() {
-    check strict_corpus 'strict proof corpus' \
+    native strict_corpus 'strict proof corpus' \
         'strict_exports strict_loops strict_images strict_runs strict_controls'
-    run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
-        ./test/blade/check_contracts.sh
+    native contracts 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls'
     native fast 'release intrinsics' 'fast_checks fast_controls'
     run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
     native opt_edges 'optimizer edges' 'opt_edge_checks opt_edge_controls'
@@ -230,7 +229,7 @@ replay() {
     native width_guard 'integer widths' width_checks
     check tval_units 'native audit units' tval_unit_checks
     check verify_sweep 'native audit sweep' 'certified_images gap_cases tampered_images'
-    check grammar_table 'grammar tables' 'grammar_bytes grammar_controls'
+    native grammar_table 'grammar tables' 'grammar_bytes grammar_controls'
 }
 
 schedules() {
@@ -246,26 +245,26 @@ compiler() {
     build/blade_rel build src/lex.blade src/parse.blade src/mutate.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
         test/blade/support.blade test/runner/process.blade test/mutation/campaign.blade -o "$tmp/campaign"
     run 'stdlib mutation kills' 'stdlib_test_kills stdlib_proof_kills' "$tmp/campaign" "$tmp/stdlib-mutants"
-    check verify_seed 'seed simulator' undefined_flag_controls
-    check seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
-    check frontend_controls 'frontend controls' 'table_and_arena_checks attribute_controls frontend_rejections frontend_positives
+    native verify_seed 'seed simulator' undefined_flag_controls
+    native seed_elf_audit 'seed ELF audit' 'seed_elf_checks seed_elf_controls'
+    native frontend_controls 'frontend controls' 'table_and_arena_checks attribute_controls frontend_rejections frontend_positives
         depth_controls frontend_roundtrips erasure_checks'
     check frontend_fuzz 'frontend properties' 'frontend_valid frontend_invalid frontend_fuzz_controls'
     check diff_fuzz 'differential fuzzer' 'diff_batches diff_functions diff_runs diff_verifications'
+    native middle 'middle pipelines' 'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches'
     check compiler_units 'compiler units' \
-        'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches
-        proof_checks boot_proof_matches backend_checks boot_cli_cases boot_backend_runs
+        'proof_checks boot_proof_matches backend_checks boot_cli_cases boot_backend_runs
         backend_interface_checks library_checks digest_pairs byte_comparisons
         library_checked_replays library_precondition_rejections'
 }
 
 parity() {
     check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
-    run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build
+    run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build --runner "$tmp/runner"
     check rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
-    check boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
+    native boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
     check decisions 'cond and match' 'decision_checks decision_controls'
-    check kernel_self 'kernel self-check' \
+    native kernel_self 'kernel self-check' \
         'replayed_sequents rejected_controls source_mutants_rejected linked_kernel_mutants_rejected'
     check kernel_fuzz 'kernel property tests' 'fuzz_proofs fuzz_words fuzz_false_goals'
 }
@@ -312,12 +311,10 @@ tmp=
 trap 'wait; rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 tmp=$(mktemp -d build/suite.XXXXXXXX)
-if [ "${1:-}" = --full ]; then
-    set +f
-    build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
-        test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
-    set -f
-fi
+set +f
+build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
+    test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
+set -f
 jobs=
 for group in $groups; do
     (
@@ -342,7 +339,8 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in diagnostics cli_errors arm64 wasm_pure ct_verify; do
+    for suite in diagnostics cli_errors arm64 wasm_pure ct_verify seed lisp_boot contracts strict_corpus verify_seed \
+        seed_elf_audit grammar_table frontend_controls boot_erasure middle kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases; do

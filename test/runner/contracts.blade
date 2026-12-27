@@ -1,0 +1,88 @@
+(module ContractCases
+  (export contracts)
+  (import Process NativeTest BootFiles RunnerTree)
+
+  (const support
+    (slice u8)
+    "build/blade_rel --mode=release src/lex.blade src/parse.blade src/fmt.blade test/blade/support.blade test/blade/contract_source.blade test/blade/contract_budgets.blade test/blade/contract_stack.blade")
+
+  (fn probe (params (s (ref Launch)) (stack-size (slice u8)) (contract (slice u8))) unit
+    (uses linux (write s) (read stack-size contract))
+    (bounds (stack 65536) (heap 8388608) (steps 288230376151711744))
+
+    (body
+      (let prefix
+        "(module Probe (export pass) (import) (fn pass (params (n u64)) u64 (bounds (stack ")
+      (let signature (join (join prefix stack-size) ") (steps 32))"))
+      (call save
+        (path s "@/raw")
+        (args signature (args contract "(body (return n))))\n")))
+      (call execute s "build/blade_rel fmt @/raw" 0)
+      (return (save (path s "@/probe.blade") s.output))))
+
+  (fn reject (params (s (ref Launch)) (cmd (slice u8)) (reason (slice u8))) unit
+    (uses linux (write s) (read cmd reason))
+    (bounds (stack 65536) (heap 65536) (steps 288230376151711744))
+
+    (body
+      (call execute s cmd 1)
+      (var message Cursor (Cursor s.errors))
+      (return
+        (require s (same (split (ref message) 10) (args "contracts:" reason)) reason))))
+
+  (fn contracts (params (s (ref Launch)) (listing bool)) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let files (module-files "src"))
+      (var required Cursor
+        (Cursor
+          "arena lex parse fmt check mir vcgen kernel solver opt x64 elf64 tval direct wasm32 main"))
+      (while (> (len required.data) 0)
+        (decreases (len required.data))
+        (body
+          (let file (join "src/" (join (next-item (ref required)) ".blade")))
+          (call need (has files file) file)))
+
+      (call execute s (args "build/blade_rel core" files) 0)
+      (call execute s (args "build/blade_rel audit" files) 0)
+      (call require s
+        (not (or (has s.output "(external ") (has s.output "(ambiguous ")))
+        "open compiler imports")
+      (call execute s (args support "test/blade/check_contracts.blade -o @/check") 0)
+      (let boot (args "build/lisp0 boot/boot.lisp" files))
+      (call execute s (args boot "-o @/blade0") 0)
+      (call execute s
+        (args (select listing "@/check --list @/blade0" "@/check @/blade0") files) 0)
+      (call need (== (write 1 s.output) (len s.output)) "report")
+      (let valid "(spec (ensures (== result n)))")
+      (call probe s "16" valid)
+      (call execute s "build/blade_rel audit @/probe.blade" 0)
+      (call execute s (args boot "@/probe.blade -o @/control") 0)
+      (let inputs (args "@/control" (args files "@/probe.blade")))
+      (let checker (args "@/check" inputs))
+      (call execute s checker 0)
+      (call execute s (args support "test/blade/contract_controls.blade -o @/mutate") 0)
+      (var faults Cursor
+        (Cursor
+          "heap main mmap budget|steps step ceiling|frame stack mismatch|join unbalanced CFG join|unaligned not an instruction boundary|negative invalid RSP adjustment|misaligned invalid RSP adjustment"))
+      (for i 0 7
+        (body
+          (var row Cursor (Cursor (split (ref faults) 124)))
+          (let fault (next-item (ref row)))
+          (call reject s (args "@/mutate" (args fault inputs)) row.data)))
+
+      (call probe s "24" valid)
+      (call reject s checker "stack mismatch")
+      (call probe s "16" "(spec (requires true) (ensures (> result 0)))")
+      (call reject s checker "pass")
+      (var rejected Cursor
+        (Cursor
+          "|(spec (requires false) (ensures (== result n)))|(spec (requires true) (ensures (== n n)))|(spec (requires true) (ensures (or (> result n) (not (> result n)))))"))
+      (for i 0 4
+        (body
+          (call probe s "16" (split (ref rejected) 124))
+          (call execute s "build/blade_rel audit @/probe.blade" 4)))
+
+      (return (count-field "contract_negative_controls=" 13)))))

@@ -1,6 +1,6 @@
 # Lisp0: x86-64 Linux. Assemble on stdin with seed/asm0.hex.
 # Local two-byte branches carry their mnemonic and label in a rel8
-# annotation. After edits check both bytes with check_verify_seed.sh.
+# annotation. After edits check both bytes with the verify_seed suite.
 # Even words encode signed fixnums (x2). Immediate odds: nil=1, false=3,
 # true=5, unbound=7, then tagged opcodes. Other odds point one byte past
 # an aligned header (count << 8 | kind): pair=2 symbol=4 bytes=6 vector=8

@@ -1,0 +1,141 @@
+(module Erasure
+  (export check-erasure)
+  (import BootFiles Process NativeTest)
+
+  (const fixture (slice u8) "test/blade/boot_erasure_parity.blade")
+
+  (const project (slice u8) "build/lisp0 test/blade/lisp0_check.lisp")
+
+  (const heads (slice u8) "proof spec meta inv invariant decreases assert by all")
+
+  (const boot (slice u8) "build/lisp0 boot/boot.lisp")
+
+  (fn generate-inputs (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (call execute s (args "build/blade_rel fmt" fixture) 0)
+      (call require s (same s.output (load fixture)) "format")
+      (call execute s (args "build/blade_rel audit" fixture) 0)
+      (call require s
+        (has s.output "trust BootParity BootParity.stdout BootParity.input") "audit")
+      (var pending Cursor (Cursor heads))
+      (while (> (len pending.data) 0)
+        (decreases (len pending.data))
+        (body
+          (let head (next-item (ref pending)))
+          (let action (select (same head "all") "erase" (args "omit" head)))
+          (call execute s (args project (args action fixture)) 0)
+          (call save (path s (join "@/" head)) s.output)))
+
+      (let prefix
+        "(module Guard (export main) (import) (fn main (params) u64 (uses linux) (bounds (stack 256) (steps 64)) (body ")
+      (call save (path s "@/plain") (join prefix "(return 23))))\n"))
+      (call save (path s "@/code") (join prefix "(return 24))))\n"))
+      (call save
+        (path s "@/guard")
+        (join prefix "(assert (== (argc) 1)) (return 23))))\n"))
+      (return (save (path s "@/evidence") (join prefix "(by simp) (return 23))))\n")))))
+
+  (fn payload-input (params (legacy bool) (explicit bool)) (slice u8)
+    (uses linux)
+    (bounds (stack 32768) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let src (load "test/runner/fixtures/payload.in"))
+      (let uses-clause (replacement src "$1" (select explicit "(uses)" "")))
+      (let heap-clause (replacement uses-clause "$2" (select explicit "(heap 0)" "")))
+      (let pre (replacement heap-clause "$3" (select explicit "(requires true)" "")))
+      (let skip (replacement pre "$skip" (select legacy "(tag Choice Skip)" "(Skip)")))
+      (return
+        (replacement skip "$take"
+          (select legacy "(tag Choice Take 0x2a00000000000003)"
+            "(Take 0x2a00000000000003)")))))
+
+  (fn build
+    (params (s (ref Launch)) (mode (slice u8)) (input (slice u8)) (file (slice u8)))
+    (slice u8)
+    (uses linux (write s) (read mode input file))
+    (bounds (stack 65536) (heap 4194304) (steps 72057594037927936))
+
+    (body
+      (let output (path s file))
+      (call remove output)
+      (call execute s (args mode (args input (args "-o" file))) 0)
+      (call fresh s output)
+      (when (same mode boot) (body (call chmod-image output)))
+      (return (load output))))
+
+  (fn exercise (params (s (ref Launch)) (command (slice u8))) unit
+    (uses linux (write s) (read command))
+    (bounds (stack 196608) (heap 8388608) (steps 288230376151711744))
+
+    (body
+      (let text "(proof) (assert false)\n")
+      (call compare-fed s command 42 "" (join text (binary "ff000103060a0f07")))
+      (return
+        (compare-fed s
+          (args command "extra") 43 ""
+          (join text (binary "ff000103060a0ffb"))))))
+
+  (fn compare-images (params (s (ref Launch)) (mode (slice u8))) unit
+    (uses linux (write s) (read mode))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let reference (build s mode fixture "@/annotated"))
+      (call exercise s "@/annotated")
+      (var pending Cursor (Cursor heads))
+      (for i 0 9
+        (body
+          (let head (next-item (ref pending)))
+          (let stripped (build s mode (join "@/" head) "@/stripped"))
+          (call need (same reference stripped) head)
+          (call exercise s "@/stripped")))
+
+      (let legacy (same mode boot))
+      (for i 0 2
+        (body
+          (let image (select (== i 0) "@/compact" "@/explicit"))
+          (call save (path s "@/input") (payload-input legacy (== i 1)))
+          (call build s mode "@/input" image)
+          (call quiet s image 17)
+          (call quiet s (args image "extra") 45)))
+
+      (call need
+        (same (load (path s "@/compact")) (load (path s "@/explicit"))) "defaults")
+      (let plain (build s mode "@/plain" "@/plain.elf"))
+      (let edited (build s mode "@/code" "@/code.elf"))
+      (let guard (build s mode "@/guard" "@/guard.elf"))
+      (call need (not (same plain edited)) "runtime edit erased")
+      (call quiet s "@/plain.elf" 23)
+      (call quiet s "@/code.elf" 24)
+      (call quiet s "@/guard.elf" 23)
+      (if legacy
+        (body
+          (let evidence (build s mode "@/evidence" "@/by.elf"))
+          (call need
+            (and (same plain guard) (same plain evidence)) "boot proof erasure")
+          (call quiet s "@/guard.elf extra" 23)
+          (call quiet s "@/by.elf" 23))
+        (body
+          (call quiet s "@/guard.elf extra" 255)
+          (call remove (path s "@/by.elf"))
+          (call execute s (args mode "@/evidence -o @/by.elf") 40)
+          (call no-output s (path s "@/by.elf"))
+          (call require s (has s.errors "Core check failed: by") "body evidence")))
+      (return unit)))
+
+  (fn check-erasure (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call generate-inputs s)
+      (call compare-images s boot)
+      (call compare-images s "build/blade1 --mode=dev")
+      (call compare-images s "build/blade_rel --mode=release")
+      (call count-field "erased_images=" (+ (* 3 10) 2))
+      (call count-field "erasure_runs=" (+ (* 3 27) 4))
+      (return (count-field "erasure_controls=" (+ 3 2))))))

@@ -1,0 +1,78 @@
+(module GrammarChecks
+  (export grammar-table)
+  (import Process NativeTest BootFiles)
+
+  (fn table (params (s (ref Launch)) (mode (slice u8))) (slice u8)
+    (uses linux (write s) (read mode))
+    (bounds (stack 65536) (heap 4194304) (steps 1152921504606846976))
+
+    (body
+      (call remove (path s "@/table"))
+      (call execute s
+        (args
+          (join "build/blade_rel --mode=" mode)
+          "src/lex.blade test/blade/check_grammar_table.blade -o @/table") 0)
+      (call execute s "@/table grammar/blade.ebnf src/parse.blade" 0)
+      (return (join s.output ""))))
+
+  (fn grammar-table (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let src "test/blade/check_grammar_table.blade")
+      (call execute s (args "build/blade_rel check" src) 0)
+      (call execute s (args "build/blade_rel fmt" src) 0)
+      (call need (same (load src) s.output) src)
+      (let stats (table s "dev"))
+      (let other (table s "release"))
+      (call need (same stats other) "grammar stats")
+      (var keys Cursor (Cursor "states tokens columns edges grammar_bytes"))
+      (var data Cursor (Cursor stats))
+      (while (> (len keys.data) 0)
+        (decreases (len keys.data))
+        (body
+          (let key (next-item (ref keys)))
+          (call need (> (next-field (ref data) key) 0) key)))
+
+      (call end-fields data.data)
+      (call write 1 stats)
+      (let parser (load "src/parse.blade"))
+      (var tables Cursor (Cursor "Column Row Edges"))
+      (for i 0 3
+        (body
+          (let header (args "(const" (next-item (ref tables))))
+          (let start (find parser header))
+          (call need (and (< start (len parser)) (== (lines parser header) 1)) header)
+          (let pos (+ start (+ 1 (find (rest parser start) "\""))))
+          (let flip (select (== (at parser pos) 48) "1" "0"))
+          (let altered (join (window parser 0 pos) (join flip (rest parser (+ pos 1)))))
+          (call save (path s "@/altered") altered)
+          (call execute s "@/table grammar/blade.ebnf @/altered" (+ 8 i))
+          (call require s (== (len s.output) 0) header)))
+
+      (let grammar (load "grammar/blade.ebnf"))
+      (var results Cursor (Cursor "0 5 6 9"))
+      (for i 0 4
+        (body
+          (let code (decimal (next-item (ref results))))
+          (var changed (slice u8) "")
+          (if (or (== i 1) (== i 2))
+            (body
+              (let start (find grammar (select (== i 1) "\nmodule " "\nexpr ")))
+              (let tail (rest grammar (+ start 1)))
+              (let pos (+ (+ start 1) (find tail "\n")))
+              (let extra (select (== i 1) " | module" " | name"))
+              (set! changed
+                (join (window grammar 0 pos) (join extra (rest grammar pos)))))
+            (body
+              (set! changed
+                (replacement grammar "step+"
+                  (select (== i 0) "step step*" "step step+")))))
+          (call need (not (same changed grammar)) "inactive grammar mutation")
+          (call save (path s "@/changed.ebnf") changed)
+          (call execute s "@/table @/changed.ebnf src/parse.blade" code)
+          (call require s
+            (same s.output (select (== i 0) stats "")) "grammar mutation")))
+
+      (return (count-field "grammar_controls=" 6)))))

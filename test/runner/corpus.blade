@@ -1,0 +1,154 @@
+(module StrictCorpus
+  (export strict-corpus)
+  (import RunnerTree Process NativeTest BootFiles)
+
+  (const root (slice u8) "test/blade/strict_corpus/")
+
+  (const sources (slice u8) "main monitor history frame layout")
+
+  (fn source (params (name (slice u8))) (slice u8)
+    (uses linux (read name))
+    (bounds (stack 2048) (heap 8192) (steps 1099511627776))
+
+    (body
+      (return (join root (join name ".blade")))))
+
+  (fn bundle (params (edited (slice u8))) (slice u8)
+    (uses linux (read edited))
+    (bounds (stack 8192) (heap 65536) (steps 36028797018963968))
+
+    (body
+      (var names Cursor (Cursor sources))
+      (var files (slice u8) "")
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (let name (next-item (ref names)))
+          (set! files
+            (args files (select (same name edited) "@/mutant.blade" (source name))))))
+
+      (return files)))
+
+  (fn report-checks (params (data (slice u8))) unit
+    (uses linux (read data))
+    (bounds (stack 8192) (steps 288230376151711744))
+
+    (body
+      (call need (== (lines data "export fn ") 8) "exports")
+      (call need (== (lines data "requires [proved]") 10) "requires")
+      (call need (== (lines data "ensures [proved]") 10) "ensures")
+      (call need (== (lines data "invariant [proved]") 3) "invariants")
+      (call need (exact-line data "private struct History.Window") "window")
+      (call need (exact-line data "  inv [unproved] (private)") "window invariant")
+      (return
+        (need
+          (exact-line data
+            "proved_clauses=23 unproved_clauses=1 unproved_export_clauses=0 unproved_bounds=18")
+          "proof summary"))))
+
+  (fn image (params (s (ref Launch)) (command (slice u8))) unit
+    (uses linux (write s) (read command))
+    (bounds (stack 65536) (heap 65536) (steps 36028797018963968))
+
+    (body
+      (let out (path s "@/app"))
+      (call remove out)
+      (call execute s (args command "-o @/app") 0)
+      (return (fresh s out))))
+
+  (fn packets (params (s (ref Launch)) (compiler (slice u8)) (files (slice u8))) unit
+    (uses linux (write s) (read compiler files))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (call image s (args compiler (args "--invariants" files)))
+      (let original (load (path s "@/app")))
+      (call image s (args compiler (args "--nonfunc" files)))
+      (call need (same original (load (path s "@/app"))) "strict images differ")
+      (call execute s "build/blade1 verify @/app" 0)
+      (call execute s "build/blade_rel verify @/app" 0)
+      (call feed s "@/app" "@xDDDD\n" 0)
+      (call feed s "@/app" "@HIJK&\n" 0)
+      (call feed s "@/app" "@HJKL)\n" 2)
+      (call feed s "@/app" "@#mmmj\n" 2)
+      (call feed s "@/app" (binary "4000000000000a") 0)
+      (call feed s "@/app" (binary "40fffffffffc0a") 2)
+      (call feed s "@/app" "!xDDDD\n" 1)
+      (call feed s "@/app" "@xDDDC\n" 1)
+      (call feed s "@/app" "@xDDDD!" 1)
+      (return (feed s "@/app" "@xDDD" 3))))
+
+  (fn mutate (params (s (ref Launch)) (tool (slice u8))) u64
+    (uses linux (write s) (read tool))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (var cases Cursor (Cursor (load "test/runner/fixtures/corpus.edits")))
+      (var controls u64 0)
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (split (ref cases) 10)))
+          (let module-name (split (ref row) 124))
+          (let needle (split (ref row) 124))
+          (let new (split (ref row) 124))
+          (let code (decimal (split (ref row) 124)))
+          (let reason (split (ref row) 124))
+          (let text (load (source module-name)))
+          (call save (path s "@/mutant.blade") (replacement text needle new))
+          (let files (bundle module-name))
+          (when (== code 8)
+            (body
+              (call image s (args tool (args "--mode=dev --nonfunc" files)))
+              (call execute s (args tool "verify @/app") 8)
+              (set! controls (+ controls 1))))
+          (let command (args tool (args row.data files)))
+          (let audit (same row.data "audit --strict"))
+          (let out (path s "@/app"))
+          (call remove out)
+          (call execute s (select audit command (args command "-o @/app")) code)
+          (call no-output s out)
+          (when (> (len reason) 0)
+            (body
+              (call require s (or (has s.output reason) (has s.errors reason)) reason)))
+          (set! controls (+ controls 1))))
+
+      (call need (== controls 24) "strict controls")
+      (return controls)))
+
+  (fn strict-corpus (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let files (bundle ""))
+      (var inputs Cursor (Cursor (module-files "test/blade/strict_corpus")))
+      (while (> (len inputs.data) 0)
+        (decreases (len inputs.data))
+        (body
+          (let name (next-item (ref inputs)))
+          (call execute s (args "build/blade_rel fmt" name) 0)
+          (call require s (same s.output (load name)) name)))
+
+      (var first (slice u8) "")
+      (var controls u64 0)
+      (for i 0 2
+        (body
+          (let tool (select (== i 0) dev release))
+          (call execute s (args tool (args "audit --strict" files)) 0)
+          (call report-checks s.output)
+          (if (== i 0)
+            (body
+              (set! first (join s.output "")))
+            (body
+              (call require s (same first s.output) "strict report")))
+          (call packets s (args tool "--mode=dev") files)
+          (call packets s (args tool "build") files)
+          (set! controls (+ controls (mutate s tool)))))
+
+      (call count-field "strict_exports=" 20)
+      (call count-field "strict_loops=" 3)
+      (call count-field "unproved_export_clauses=" 0)
+      (call count-field "strict_images=" 4)
+      (call count-field "strict_runs=" 40)
+      (return (count-field "strict_controls=" controls)))))
