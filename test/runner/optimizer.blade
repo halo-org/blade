@@ -241,6 +241,69 @@
       (call need (== controls 10) "missing intrinsic trap")
       (return controls)))
 
+  (fn index-guards (params (s (ref Launch)) (modes (slice u8))) u64
+    (uses linux (write s) (read modes))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let file "test/blade/codegen/index_guards.blade")
+      (call canonical s file)
+      (let (mut tiers) (type Cursor (Cursor modes)))
+      (let (mut count) (type u64 0))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (let inline (or (same tier "build") (same tier "--internal-release")))
+          (call build-image s (args release (args tier file)) "@/index")
+          (call execute s "build/blade_rel verify @/index" 0)
+          (let bytes (load (path s "@/index")))
+          (call need
+            (== inline (has bytes (hex-bytes "4889c1585a4839d10f83")))
+            "stack index guard")
+          (call need
+            (== inline (has bytes (hex-bytes "488b00488d0488"))) "register index guard")
+          (call need (has bytes (hex-bytes "b280e8")) "128-byte stride lost fallback")
+          (when (same tier "--internal-release")
+            (body
+              (call save (path s "@/raw-index") bytes)))
+          (when (same tier "build") (body (call same-file s "@/raw-index" "@/index")))
+          (call execute s "@/index" 0)
+          (call require s (same s.output "i") "index evaluated more than once")
+          (call execute s "@/index end" 255)
+          (call require s (same s.output "i") "missing index side effect before trap")
+          (call execute s "@/index before store" 255)
+          (call require s (same s.output "") "evaluated after first trap")
+          (call execute s "@/index negative record index" 255)
+          (call execute s "@/index large stride upper bound" 255)
+          (call execute s "@/index effect before array upper bound" 255)
+          (call require s (same s.output "i") "wrong array trap order")
+          (set! count (+ count 10))))
+
+      (call fixtures s "test/runner/optimizer.sources")
+      (let out (path s "@/failed"))
+      (call remove out)
+      (call execute s "build/blade_rel build @/alias -o @/failed" 24)
+      (call require s (has s.errors "overlapping call loans") "aliased element")
+      (call no-output s out)
+      (let src (source file))
+      (let altered (path s "@/altered"))
+      (call save altered (edit-source src "row" "(stack 512)" "(stack 1)"))
+      (call execute s "build/blade_rel build @/altered -o @/failed" 8)
+      (call require s
+        (has s.errors "declared stack bound exceeded") "index stack limit")
+      (call no-output s out)
+      (call save altered
+        (edit-source src "row" "(uses (read s))" "(meta ct true) (uses (read s))"))
+      (call execute s "build/blade_rel build @/altered -o @/failed" 8)
+      (call require s (has s.errors "constant-time") "secret index")
+      (call no-output s out)
+      (call build-image s "build/blade_rel --internal-release @/altered" "@/secret")
+      (call need
+        (has (load (path s "@/secret")) (hex-bytes "b20ce8"))
+        "secret record index inlined")
+      (return (+ count 5))))
+
   (fn fast (params (s (ref Launch)) (modes (slice u8))) u64
     (uses linux (write s) (read modes))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -299,11 +362,12 @@
         (same reference (fast-log s libs "--internal-release")) "scalar mismatch")
       (call metric "fast_controls=" (+ traps 1))
       (call write 1 " ")
+      (let guards (index-guards s modes))
       (let ranges (* 3 65))
       (let sets (* 13 256))
       (let operations (* 3 (+ (* 5 258) 2)))
       (let blocks (* 2 128))
-      (return (+ ranges sets operations blocks (cache s libs)))))
+      (return (+ ranges sets operations blocks guards (cache s libs)))))
 
   (fn optimizer (params (s (ref Launch)) (name (slice u8))) bool
     (uses linux (write s) (read name))
