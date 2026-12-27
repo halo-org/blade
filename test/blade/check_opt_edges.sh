@@ -25,6 +25,16 @@ for mode in build dev release trace; do
         "$cc" verify "$d/test"
         checks=$((checks+1))
     fi
+    # In local-words, x, y and last use one value. The loop header,
+    # unlike y and last, has a second predecessor with a different RAX.
+    if [ "$mode" = build ] || [ "$mode" = dev ]; then
+        stores=$(printf '\110\211\105\370\110\211\105\360\110\211\105\350')
+        grep -aqF "$stores" "$d/test" || {
+            echo "$mode: expected three adjacent word stores" >&2
+            exit 1
+        }
+        checks=$((checks+1))
+    fi
     "$d/test" >"$d/$mode"
     expect_output "$bytes" wc -c <"$d/$mode"
     checks=$((checks+1))
