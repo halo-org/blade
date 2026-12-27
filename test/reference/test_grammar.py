@@ -65,7 +65,9 @@ def negatives():
                 '(module X (export) (import) prose)', function()+' extra', function()+function(),
                 function()[:-1], function()+')', function()+'; notes', '// notes\n'+function(),
                 '/* note */'+function(), '(module X (export a) (import ;bad\n) (meta checked-slices true))']
-    for decl in ['(axiom)', '(axiom hw)', '(axiom "mmio" true)', '(meta "description")',
+    for decl in ['(struct S (open-record) (open-record) (n u64))',
+                 '(struct S (open-record true) (n u64))', '(struct S (n u64) (open-record))',
+                 '(axiom)', '(axiom hw)', '(axiom "mmio" true)', '(meta "description")',
                  '(meta checked-slices)', '(type T)', '(const N 0)', '(record X (a u8))',
                  '(struct S (generic T) (v T 0))', '(struct S (generic) (v T))',
                  '(enum E (generic T) (Some 0 T))', '(enum E (generic) u8 (V 0))',
@@ -111,6 +113,9 @@ def positives():
     yield module('(fn f (params) u64 (body))')
     for slot in ['', SPEC, PROOF, SPEC+PROOF]:
         yield function(slots=slot, bounds='')
+    yield module('(struct S (open-record) (n u64))')
+    yield module('(struct S (open-record) (generic T) (n T))')
+    yield module('(struct S (open-record) (layout 8 8) (n u64 0))')
     for expr in ['n', '(let x n) (+ x 1)', '(f n)', '(op n)', '(escape n)', '(return (escape n n))']:
         yield function(expr)
     yield module('(struct S (x u8) (y u64))')

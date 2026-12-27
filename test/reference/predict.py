@@ -91,7 +91,7 @@ class Grammar:
         self.rules, self.lexical, terms, self.count = read(ROOT/'grammar'/filename)
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
-        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape'
+        heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record'
         extra = [f'"({name}"' for name in heads.split()]
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
@@ -180,8 +180,8 @@ def check_tables(grammar):
             constants[name] = value[1:-1] if value.startswith('"') else value
     # Keyword rows 65 and up skip close, literals and general identifiers.
     heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:]]
-    assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 10 for h in heads)
-    assert constants['Heads'] == ''.join(h.ljust(10) for h in heads)
+    assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 12 for h in heads)
+    assert constants['Heads'] == ''.join(h.ljust(12) for h in heads)
     slots = ['~']*256
     for i, word in enumerate(heads):
         second = word[1] if len(word) > 1 else word[0]

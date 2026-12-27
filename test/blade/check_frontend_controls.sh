@@ -159,7 +159,8 @@ $base" "/* note */$base" '(module X (export a) (import ;bad
 ) (meta checked-slices true))'; do bad printf %s "$source"; done
 for decl in '(axiom)' '(axiom hw)' '(axiom "mmio" true)' '(meta "description")' \
     '(meta checked-slices)' '(type T)' '(const N 0)' '(record X (a u8))' \
-    '(struct S (a u64 0))' '(struct S (layout 8 8) (a u64))' \
+    '(struct S (open-record 1) (n u64))' '(struct S (open-record) (open-record) (n u64))' \
+    '(struct S (n u64) (open-record))' '(struct S (a u64 0))' '(struct S (layout 8 8) (a u64))' \
     '(struct S (layout 8 8) (inv) (x u64 0))' '(struct S (layout 8 8) (inv true))' \
     '(struct S (layout 8) (a u64 0))' '(enum E u8 (A))' '(enum E u8)' \
     '(type S (slice u32 64))' '(type A (array u8))' '(type S (mut-slice))' \
@@ -198,7 +199,7 @@ for expr in '"\000"' 'a\000'; do
     printf '%b' "$escaped" >"$d/input"
     reject_file
 done
-[ "$rejected" -eq 126 ] || fail "grammar corpus size: $rejected"
+[ "$rejected" -eq 129 ] || fail "grammar corpus size: $rejected"
 
 good mod '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
 good mod '(fn f (params) u64 (body))'
@@ -214,6 +215,9 @@ good mod '(const heap-size u64 0x1000) (type io.byte_slice (slice u8))'
 good mod '(axiom clock (monotone ticks))'
 good mod '(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))'
 good mod '(struct S (layout 16 8) (ptr u64 0) (size u64 8))'
+good mod '(struct S (open-record) (n u64))'
+good mod '(struct S (open-record) (generic T) (n T))'
+good mod '(struct S (open-record) (layout 16 8) (ptr u64 0) (size u64 8))'
 good mod "(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) $bounds (body (let fd (openat os 0 \"x\" 0 0)) (let p (mmap os 4096)) (let n (read fd a)) (call write 1 a) (call close fd) (call munmap p 4096) (when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))"
 good fn '(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) (decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)'
 good fn '(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))'
@@ -221,7 +225,7 @@ good fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
 for expr in n '(let x n) (+ x 1)' '(f n)' '(op n)' '(escape n)' '(return (escape n n))'; do
     good fn "$expr"
 done
-[ "$accepted" -eq 44 ] || fail "grammar positive size: $accepted"
+[ "$accepted" -eq 47 ] || fail "grammar positive size: $accepted"
 printf 'frontend_rejections=%d frontend_positives=%d\n' "$rejected" "$accepted"
 
 nested=true

@@ -85,6 +85,8 @@
   (if (assq (second m) modules) (fail "duplicate module" (second m)) nil)
   (let ((names nil))
     (each (lambda (d)
+      (if (if (= (car d) 'struct) (= (head (third d)) 'open-record) #f)
+        (set-cdr! (cdr d) (cdr (rest2 d))) nil)
       (if (= (car d) 'effect) (no-effects d) nil)
       (if (= (car d) 'fn) (each check-uses (rest2 d)) nil)
       (if (= (car d) 'pure) (error "misplaced (pure)") nil)
