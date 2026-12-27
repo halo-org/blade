@@ -53,6 +53,9 @@ def negatives():
                  '(handle x (with E (state) (op f (params) u64 (body))))']:
         yield function(f'(return {expr})')
     yield function('(escape)')
+    for bad in ['n n', '(f n) (let x 0)', '(when true (body n))', '(escape n n)',
+                '(handle x (with E (op f (params) u64 (body 1))))']:
+        yield function(bad)
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
         yield f'(module X {header} (meta k 0))'
@@ -85,7 +88,7 @@ def negatives():
     for bad in ['(stack x)', '', '(bounds (heap 0) (stack 1) (steps 10))',
                 '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
         yield function(bounds=bad)
-    for stmt in ['(let x)', '(var x)', '(set x 1)', '(set! 3 n)', '(set! (old n) n)',
+    for stmt in ['(let x)', '(var x)', '(set x 1) (return n)', '(set! 3 n)', '(set! (old n) n)',
                  '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1 (return n))',
                  '(cond)', '(cond (body))', '(cond (on true (body)))',
                  '(cond (on (body)) (body))', '(cond (on true 0 (body)) (body))',
@@ -105,6 +108,8 @@ def negatives():
 
 
 def positives():
+    for expr in ['n', '(let x n) (+ x 1)', '(f n)', '(op n)', '(escape n)', '(return (escape n n))']:
+        yield function(expr)
     yield module('(struct S (x u8) (y u64))')
     yield module('(struct S (inv (< self.x 8)) (x u8))')
     for op in '+ * & | ^ and or'.split():
