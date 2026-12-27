@@ -161,6 +161,27 @@ for mode in build --mode=dev --mode=release --mode=trace; do
     checks=$((checks + 2))
 done
 
+# Only a zero hint rules out a local. After shadowing, the last slot for
+# keep can be out of scope or reused. Both lookups need the outer keep.
+cat >"$d/scopes" <<'EOF'
+(module Scopes (export main) (import)
+  (const Limit u64 42)
+  (fn main (params) u64 (bounds (stack 256) (steps 512))
+    (body
+      (let keep Limit)
+      (when true (body (let keep 17) (let Limit keep) (assert (== Limit 17))))
+      (assert (== keep 42))
+      (let a 3) (let b a)
+      (assert (== keep Limit))
+      (assert (== b 3))
+      keep)))
+EOF
+for mode in build --mode=dev --mode=release --mode=trace; do
+    fresh_build "$d/slots" "$blade" "$mode" "$d/scopes"
+    status 42 "$d/slots"
+    checks=$((checks + 1))
+done
+
 # The last inferred field offset belongs to the struct and its module.
 cat >"$d/consumer" <<'EOF'
 (module App (export main) (import Records Values)
