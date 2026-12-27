@@ -1134,11 +1134,145 @@
 
       (return total)))
 
+  (fn suffix (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let file "test/runner/fixtures/suffix.blade")
+      (let src (source file))
+      (call canonical s file)
+      (let command "build/blade_rel audit --strict")
+      (call execute s (args command file) 0)
+      (let claim "(preserved-suffix (old buf) buf result)")
+      (call require s (exact-line s.output (args "  ensures [proved]" claim)) file)
+      (var edits Cursor (Cursor (load "test/runner/fixtures/suffix.cases")))
+      (var checks u64 1)
+      (while (> (len edits.data) 0)
+        (decreases (len edits.data))
+        (body
+          (var row Cursor (Cursor (split (ref edits) 10)))
+          (when (and (> (len row.data) 0) (!= (at row.data 0) 35))
+            (body
+              (let before (split (ref row) 124))
+              (call save (path s "@/bad.blade") (edit-source src "*" before row.data))
+              (call execute s (args command "@/bad.blade") 6)
+              (call require s
+                (and
+                  (exact-line s.output (args "  ensures [unproved]" claim))
+                  (has s.errors "unproved exported 'ensures' clause")) before)
+              (set! checks (+ checks 1))))))
+
+      (let io "src/std/encoding/io.blade")
+      (let decimal (source io))
+      (call execute s (args "build/blade_rel audit --status" io) 0)
+      (call require s
+        (and
+          (has-post s.output "u64-to-dec"
+            "  ensures [proved] (preserved-suffix (old out) out result)")
+          (has-post s.output "u64-to-dec" "  ensures [proved] (<= result 20)")
+          (has-post s.output "decimal-digit" "  ensures [proved] (>= result 48)")
+          (has-post s.output "decimal-digit" "  ensures [proved] (<= result 57)")) io)
+      (call save
+        (path s "@/bad.blade")
+        (edit-source decimal "u64-to-dec" "(window out 0 size)" "out"))
+      (call execute s "build/blade_rel audit --status @/bad.blade" 0)
+      (call require s
+        (has-post s.output "u64-to-dec"
+          "  ensures [unproved] (preserved-suffix (old out) out result)") io)
+      (call save
+        (path s "@/bad.blade")
+        (edit-source decimal "decimal-digit" "(% n 10)" "(% n 11)"))
+      (call execute s "build/blade_rel audit --status @/bad.blade" 6)
+      (call require s (has s.errors "Unproved VC: ensures decimal-digit: <=") io)
+      (return (+ checks 6))))
+
+  (fn substitute (params (src Source) (name (slice u8)) (replacement (slice u8)))
+    (slice u8)
+    (uses linux (read src name replacement))
+    (bounds (stack 16384) (heap 4194304) (steps 1152921504606846976))
+
+    (body
+      (let id (function-id src name))
+      (let end (field (at src.nodes id) end))
+      (call need (< end (len src.nodes)) name)
+      (let stop (- (field (at src.nodes end) start) 1))
+      (for i (+ id 2) end
+        (body
+          (let node (at src.nodes i))
+          (when (and (== node.kind Tok.Body) (== node.end end))
+            (body
+              (let start (- node.start 1))
+              (return
+                (replace-bytes src.data start
+                  (- stop start)
+                  (join replacement ")\n\n  ")))))))
+
+      (call need false name)
+      (return "")))
+
+  (fn swap (params (s (ref Launch)) (row (ref Cursor)) (replacement (slice u8))) unit
+    (uses linux (write s row) (read replacement))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (let file (split row 124))
+      (let name (split row 124))
+      (let model (split row 124))
+      (let before (split row 124))
+      (let after (split row 124))
+      (let failure (args "error[E-PROPERTY]:" row.data))
+      (let alt (path s "@/alt.blade"))
+      (call save alt (substitute (source file) name replacement))
+      (let changed (source alt))
+      (call execute s (args "build/blade_rel audit" file) 0)
+      (let surface (join s.output ""))
+      (call execute s "build/blade_rel audit @/alt.blade" 0)
+      (call require s (same s.output surface) name)
+      (call save (path s "@/bad.blade") (edit-source changed name before after))
+      (var modes Cursor (Cursor "dev build"))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let compiler (args (compile-mode (next-item (ref modes))) "--nonfunc --std"))
+          (var variants Cursor (Cursor (args file "@/alt.blade @/bad.blade")))
+          (while (> (len variants.data) 0)
+            (decreases (len variants.data))
+            (body
+              (let lib (next-item (ref variants)))
+              (call build-image s (args compiler (args lib model)) "@/trial")
+              (call verify-both s "@/trial" 0)
+              (if (same lib "@/bad.blade")
+                (body
+                  (call execute s "@/trial" 1)
+                  (call require s (exact-line s.output failure) name)
+                  (call execute s "@/trial --replay 1" 1)
+                  (call require s (exact-line s.output failure) name))
+                (body
+                  (call execute s "@/trial" 0)
+                  (call require s (== (len s.output) 0) name)))))))
+
+      (return unit)))
+
   (fn proving (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (body
       (call metric "hint_audits=" (hint-audit))
+      (call metric " frame_checks=" (suffix s))
+      (var tests Cursor (Cursor (load "test/runner/fixtures/swaps.cases")))
+      (call need (== (len (split (ref tests) 64)) 0) "expected @module")
+      (var count u64 0)
+      (while (> (len tests.data) 0)
+        (decreases (len tests.data))
+        (body
+          (var row Cursor (Cursor (split (ref tests) 10)))
+          (let replacement (split (ref tests) 64))
+          (call swap s (ref row) (window replacement 0 (- (len replacement) 1)))
+          (set! count (+ count 1))))
+
+      (call need (== count 2) "implementation swaps")
+      (call metric " swaps=" count)
       (call write 1 "\n")
       (return unit))))
