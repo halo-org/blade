@@ -74,10 +74,14 @@ reject_raw() {
 charge() {
     cat >"$tmp/cost" <<BLADE
 (module Demo (export main) (import)
-  (fn main (params) u64 (uses linux) (bounds (stack $1) (heap $2) (steps $3))
+  (fn main (params) u64 (uses linux)
+    (bounds (stack $1) (heap $2) (steps $3))
     (body (for i 0 2 (body (for j 0 3 (body (call take))))) (call once) (return 0)))
-  (fn once (params) u64 (bounds (stack 128) (steps 42)) (body (return 0)))
-  (fn take (params) u64 (uses linux) (bounds (stack 128) (heap 16) (steps 16))
+  (fn once (params) u64
+    (bounds (stack 128) (steps 42))
+    (body (return 0)))
+  (fn take (params) u64 (uses linux)
+    (bounds (stack 128) (heap 16) (steps 16))
     (body (return (len (mmap 12))))))
 BLADE
 }
@@ -88,6 +92,15 @@ cost_error() {
     [ ! -s "$tmp/out" ]
     reject_new cost "$rc" build --nonfunc "$@"
     checks=$((checks+2))
+}
+
+# Keep the original bodies and guards. The only erased lines are complete
+# resource clauses in these canonical fixtures.
+infer() {
+    while IFS= read -r line; do
+        case $line in '    (bounds '*) continue ;; esac
+        echo "$line"
+    done <"$1" >"$tmp/auto"
 }
 
 checks=0
@@ -105,12 +118,65 @@ for mode in dev release; do
     no_output "$tmp/cost.bproof"
     no_output "$tmp/cost.biface"
     IFS= read -r row <"$tmp/rows.$mode"
-    [ "$row" = '(cost Demo.main (frame 1) (stack (bound 64) (peak 64) (spare 0) (via Demo.take (frame 3))) (heap (bound 96) (charged 96) (inferred 72) (spare 0) (via Demo.take (frame 3) (repeat 6) (at 160))) (steps (bound 210) (charged 210) (inferred 105) (spare 0) (via Demo.take (frame 3) (repeat 6) (at 160))) (loop (at 126) (trips 2) (repeat 2)) (loop (at 143) (trips 3) (repeat 6)))' ]
+    [ "$row" = '(cost Demo.main (frame 1) (stack (bound 64) (peak 64) (spare 0) (via Demo.take (frame 3))) (heap (bound 96) (charged 96) (inferred 72) (spare 0) (via Demo.take (frame 3) (repeat 6) (at 164))) (steps (bound 210) (charged 210) (inferred 105) (spare 0) (via Demo.take (frame 3) (repeat 6) (at 164))) (loop (at 130) (trips 2) (repeat 2)) (loop (at 147) (trips 3) (repeat 6)))' ]
     fresh_build "$tmp/exact" "$compiler" build --nonfunc "$tmp/cost"
     "$compiler" verify "$tmp/exact"
     expect_failure cost 1 cost "$tmp/cost" -o "$tmp/not-an-image"
     no_output "$tmp/not-an-image"
     expect_failure cost 1 cost --cache "$tmp/cost"
+    infer "$tmp/cost"
+    "$compiler" cost "$tmp/auto" >"$tmp/inferred"
+    grep -Fq '(stack (bound inferred) (peak 64)' "$tmp/inferred"
+    grep -Fq '(heap (bound inferred) (charged 72) (inferred 72)' "$tmp/inferred"
+    grep -Fq '(steps (bound inferred) (charged 105) (inferred 105)' "$tmp/inferred"
+    fresh_build "$tmp/strict-auto" "$compiler" build --nonfunc "$tmp/auto"
+    fresh_build "$tmp/built-auto" "$compiler" build "$tmp/auto"
+    cmp "$tmp/strict-auto" "$tmp/built-auto"
+    "$compiler" verify "$tmp/built-auto"
+    emit raw-auto "$tmp/auto"
+    "$compiler" verify "$tmp/raw-auto"
+    # Three fixed-size seal rows plus trailer. Lower main's sealed peak by one.
+    size=$(wc -c <"$tmp/built-auto")
+    patch_bytes "$tmp/built-auto" "$((size-56))" '?'
+    expect_failure stack 8 verify "$tmp/built-auto"
+    grep -Fq 'declared stack bound exceeded' "$tmp/err"
+    expect_failure certificate 4 "$mode" "$tmp/auto" "$tmp/unavailable" "$tmp/cert"
+    no_output "$tmp/unavailable"
+    no_output "$tmp/cert"
+    for target in arm64 wasm32; do
+        reject_new explicit 4 build "--target=$target" "$tmp/auto"
+        grep -Fq 'requires explicit' "$tmp/err"
+    done
+    checks=$((checks+10))
+
+    infer "$fixtures/cycle.blade"; cost_error 54 "$tmp/auto"
+    infer "$fixtures/missing.blade"; cost_error 51 "$tmp/auto"
+    reject_new missing 51 build "$tmp/auto"
+    infer test/effects/abort.blade
+    "$compiler" cost "$tmp/auto" >"$tmp/inferred"
+    grep -Fq '(cost Early.check (frame ' "$tmp/inferred"
+    fresh_build "$tmp/effects-auto" "$compiler" build "$tmp/auto"
+    "$tmp/effects-auto"
+    cat >"$tmp/auto" <<'BLADE'
+(module Rec (export main) (import)
+  (fn id (generic T) (params (x T)) T (body (return x)))
+  (instance copy id u64)
+  (fn down (params (n u8)) u64 (meta stack-fuel 3) (proof (decreases n))
+    (body (when (== n 0) (body (return 0))) (return (down (- n 1)))))
+  (fn main (params) u64 (body (return (copy (down 3))))))
+BLADE
+    "$compiler" cost "$tmp/auto" >"$tmp/inferred"
+    grep -Fq '(depth 256)' "$tmp/inferred"
+    grep -Fq '(cost Rec.copy ' "$tmp/inferred"
+    echo '(module P (export) (import) (meta rows (row run x86_64-linux release)) (meta source Rec "auto" true))' >"$tmp/rows"
+    "$compiler" cost --manifest "$tmp/rows" --row run >"$tmp/selected"
+    cmp "$tmp/inferred" "$tmp/selected"
+    fresh_build "$tmp/rec" "$compiler" build --cache="$tmp" "$tmp/auto" 2>"$tmp/cache-log"
+    fresh_build "$tmp/warm" "$compiler" build --cache="$tmp" "$tmp/auto" 2>"$tmp/cache-log"
+    cmp "$tmp/rec" "$tmp/warm"
+    "$compiler" verify "$tmp/warm"
+    "$tmp/warm"
+    checks=$((checks+9))
     charge 63 96 210; cost_error 8 "$tmp/cost"
     charge 64 95 210; cost_error 52 "$tmp/cost"
     charge 64 96 209; cost_error 53 "$tmp/cost"

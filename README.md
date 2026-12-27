@@ -40,13 +40,15 @@ true to one and false to zero, so `c.words` increases only on entering a word.
 Passing `c` by reference preserves `c.inside` across reads. A word spanning
 two buffers counts once.
 
-A function declares parameters, a result type, effects (`uses`) and resource
-limits (`bounds`). Its last expression gives the result. `return` exits early.
+A function declares parameters and a result type. It can also declare effects
+(`uses`) and resource limits (`bounds`). Its last expression gives the result.
+`return` exits early.
 
 ## What the checks establish
 
 ```sh
 build/blade_rel audit --strict --std=LinuxHost examples/wc.blade
+build/blade_rel cost --std=LinuxHost examples/wc.blade
 build/blade_rel verify build/wc
 ```
 
@@ -66,13 +68,24 @@ live storage. Steps count work, including calls, not time. This build also
 checks struct invariants like the [meter's limit](examples/meter/meter.blade)
 of 100 ticks.
 
+Omit `bounds` on a native function to infer all three limits. This enables
+resource checks for the whole build. Explicit limits are ceilings. For
+example, `(bounds (stack 64) (steps 100))` allows no heap allocation.
+
+`cost` runs the same checks as `build --nonfunc` without writing an executable.
+Each row identifies a function and its machine-code frame. Follow `via` to
+find the largest contributing calls. `repeat` includes enclosing loops.
+`charged` counts a callee's declared limits when present. `inferred` uses its
+body instead. The check uses `charged` to compute the remaining `spare`.
+
 **Machine code.** Native `build` checks control flow, calls and stack use.
 `verify` repeats those checks without source. For `(meta ct true)` functions,
 it looks for branches and addresses that depend on secrets. It does not
 measure timing or prove that the executable matches its source.
 
 Raw `--mode=dev`, `--mode=release` and `--mode=trace` skip the final machine
-check. ARM64 and Wasm32 accept a restricted subset and lack this check.
+check only when all functions declare bounds. ARM64, Wasm32 and certificate
+builds require explicit bounds.
 
 ## Test what the contract leaves open
 
@@ -101,7 +114,9 @@ from 38 turns to 8 and replays it.
 ## Work with modules
 
 Run `build/blade_rel --help` for all commands. Put `--std` before source
-files to resolve standard library imports.
+files to resolve standard library imports. From another working directory,
+use `--std-dir DIR` to read `DIR/catalog` and resolve imports relative to it.
+There is no fallback to the checkout.
 
 - `fmt FILE` prints formatted source. Never redirect it over the input.
 - `inspect FILE...` shows declarations without proving them.

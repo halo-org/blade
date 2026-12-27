@@ -163,7 +163,7 @@ for decl in '(axiom)' '(axiom hw)' '(axiom "mmio" true)' '(meta "description")' 
     '(struct S (layout 8 8) (inv) (x u64 0))' '(struct S (layout 8 8) (inv true))' \
     '(struct S (layout 8) (a u64 0))' '(enum E u8 (A))' '(enum E u8)' \
     '(type S (slice u32 64))' '(type A (array u8))' '(type S (mut-slice))' \
-    '(type V (vec u32 x))' '(type T (ref u8 4))' '(fn f (params) u64 (body))' \
+    '(type V (vec u32 x))' '(type T (ref u8 4))' '(fn f (params) u64 (bounds (stack 8) (steps 1)))' \
     '(fn run (params) u64 (bounds) (uses) (body))'; do bad mod "$decl"; done
 for decl in '(meta checked-slices true)' '(const N u64 0)' '(type U u64)' \
     '(struct S (layout 8 8) (x u64 0))' '(enum E u8 (A 0))'; do
@@ -176,7 +176,7 @@ for slot in "$spec$spec" "$proof$proof" "$proof$spec" '(spec)' '(proof)' \
     '(body)' '(requires true)' '(invariant true)' '(uses)'; do
     bad fn '(return n)' "$slot"
 done
-for limit in '(stack x)' '' '(bounds (heap 0) (stack 1) (steps 10))' \
+for limit in '(stack x)' '(bounds (steps 1))' '(bounds (heap 0) (stack 1) (steps 10))' \
     '(bounds (stack 0) (heap 0))' '(bounds (stack -1) (heap 0) (steps 1))'; do
     bad fn '(return n)' '' "$limit"
 done
@@ -201,7 +201,11 @@ done
 [ "$rejected" -eq 126 ] || fail "grammar corpus size: $rejected"
 
 good mod '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
-for slot in '' "$spec" "$proof" "$spec$proof"; do good fn '(return n)' "$slot"; done
+good mod '(fn f (params) u64 (body))'
+for slot in '' "$spec" "$proof" "$spec$proof"; do
+    good fn '(return n)' "$slot"
+    good fn '(return n)' "$slot" ''
+done
 for op in + - '*' / % == '!=' '<' '<=' '>' '>=' '&' '|' '^' '<<' '>>' and or at; do
     good fn "(return ($op n 0x1F))"
 done
@@ -217,7 +221,7 @@ good fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
 for expr in n '(let x n) (+ x 1)' '(f n)' '(op n)' '(escape n)' '(return (escape n n))'; do
     good fn "$expr"
 done
-[ "$accepted" -eq 39 ] || fail "grammar positive size: $accepted"
+[ "$accepted" -eq 44 ] || fail "grammar positive size: $accepted"
 printf 'frontend_rejections=%d frontend_positives=%d\n' "$rejected" "$accepted"
 
 nested=true

@@ -51,7 +51,7 @@ while IFS= read -r text; do invalid wrap "$text"; done <<'EOF'
 (type S (mut-slice))
 (type V (vec u32 x))
 (type T (ref u8 4))
-(fn f (params) u64 (body))
+(fn f (params) u64 (bounds (stack 8) (steps 1)))
 (fn run (params) u64 (bounds) (uses) (body))
 EOF
 while IFS= read -r decl; do invalid wrap "$decl (axiom late true)"; done <<'EOF'
@@ -78,7 +78,7 @@ while IFS= read -r slots; do invalid fn '(return n)' "$slots"; done <<'EOF'
 EOF
 while IFS= read -r bound; do invalid fn '(return n)' '' "$bound"; done <<'EOF'
 (stack x)
-
+(bounds (steps 1))
 (bounds (heap 0) (stack 1) (steps 10))
 (bounds (stack 0) (heap 0))
 (bounds (stack -1) (heap 0) (steps 1))
@@ -169,7 +169,11 @@ EOF
 { printf '%s' "${base% n*} "; "$oracle" r 260 '(not '; printf true; "$oracle" r 264 ')'; } >"$src"
 reject 3 "$blade" fmt "$src"
 valid wrap '(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) (fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) (spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))'
-for slots in '' "$spec" "$proof" "$spec$proof"; do valid fn '(return n)' "$slots"; done
+valid wrap '(fn f (params) u64 (body))'
+for slots in '' "$spec" "$proof" "$spec$proof"; do
+    valid fn '(return n)' "$slots"
+    valid fn '(return n)' "$slots" ''
+done
 for op in + - '*' / % == '!=' '<' '<=' '>' '>=' '&' '|' '^' '<<' '>>' and or at; do
     valid fn "(return ($op n 0x1F))"
 done
@@ -191,7 +195,7 @@ valid fn '(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))'
 for expr in n '(let x n) (+ x 1)' '(f n)' '(op n)' '(escape n)' '(return (escape n n))'; do
     valid fn "$expr"
 done
-[ "$bad" = 141 ] && [ "$good" = 42 ] || fail "syntax vector counts: $bad $good"
+[ "$bad" = 141 ] && [ "$good" = 47 ] || fail "syntax vector counts: $bad $good"
 # Export just the table builder from a private copy. Core omits exactly
 # one token (vec), so relax the builder's full-vocabulary count only for it.
 while IFS= read -r line; do

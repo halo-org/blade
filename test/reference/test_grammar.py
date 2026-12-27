@@ -73,7 +73,7 @@ def negatives():
                  '(struct S (layout 8 8) (inv) (x u64 0))', '(struct S (layout 8 8) (inv true))',
                  '(struct S (layout 8) (a u64 0))', '(enum E u8 (A))', '(enum E u8)',
                  '(type S (slice u32 64))', '(type A (array u8))', '(type S (mut-slice))',
-                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (body))',
+                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (bounds (stack 8) (steps 1)))',
                  '(fn run (params) u64 (bounds) (uses) (body))']:
         yield module(decl)
     for decl in ['(meta checked-slices true)', '(const N u64 0)', '(type U u64)',
@@ -85,7 +85,7 @@ def negatives():
                  '(spec (ensures true) (requires true))', '(proof (return n))', '(proof (by))',
                  '(body)', '(requires true)', '(invariant true)', '(uses)']:
         yield function(slots=slot)
-    for bad in ['(stack x)', '', '(bounds (heap 0) (stack 1) (steps 10))',
+    for bad in ['(stack x)', '(bounds (steps 1))', '(bounds (heap 0) (stack 1) (steps 10))',
                 '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
         yield function(bounds=bad)
     for stmt in ['(let x)', '(var x)', '(set x 1) (return n)', '(set! 3 n)', '(set! (old n) n)',
@@ -108,6 +108,9 @@ def negatives():
 
 
 def positives():
+    yield module('(fn f (params) u64 (body))')
+    for slot in ['', SPEC, PROOF, SPEC+PROOF]:
+        yield function(slots=slot, bounds='')
     for expr in ['n', '(let x n) (+ x 1)', '(f n)', '(op n)', '(escape n)', '(return (escape n n))']:
         yield function(expr)
     yield module('(struct S (x u8) (y u64))')
