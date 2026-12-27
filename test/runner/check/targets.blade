@@ -63,6 +63,133 @@
       (call execute s "@/sim @/arm64 @/arm --linux" 0)
       (return (execute s "@/validate @/wasm32" 0))))
 
+  (fn target-fault
+    (params
+      (s (ref Launch))
+      (src (slice u8))
+      (before (slice u8))
+      (after (slice u8))
+      (status u64)
+      (reason (slice u8))) unit
+    (uses linux (write s) (read src before after reason))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (call save (path s "@/invalid") (replacement src before after))
+      (call reject s "build/blade_rel build --target=arm64 @/invalid" status reason)
+      (return
+        (reject s "build/blade_rel build --target=wasm32 @/invalid" status reason))))
+
+  (fn feature-image
+    (params
+      (s (ref Launch))
+      (name (slice u8))
+      (arm (slice u8))
+      (wasm u64)
+      (body-text (slice u8))) (slice u8)
+    (uses linux (write s) (read name arm body-text))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let file (join "test/runner/fixtures/targets/" name))
+      (call execute s (args "build/blade_rel audit" file) 0)
+      (let src (load file))
+      (let test
+        (join "(fn main (params) u64 (bounds (stack 4096) (steps 1048576)) (body "
+          (join body-text " 0)) (fn run ")))
+      (call save
+        (path s "@/native.blade")
+        (replacement (replacement src "(export run)" "(export main)") "(fn run " test))
+      (call build-image s "build/blade_rel build --nonfunc @/native.blade" "@/native")
+      (call execute s "build/blade_rel verify @/native" 0)
+      (call execute s "@/native" 0)
+      (call target s "arm64" file)
+      (call target s "wasm32" file)
+      (call remove (path s "@/arm"))
+      (call execute s "@/sim @/arm64 @/arm --count" 0)
+      (call require s (same s.output arm) "ARM64 image bytes and decoded code length")
+      (call execute s "@/validate @/wasm32" 0)
+      (call require s (== (len (load (path s "@/wasm32"))) wasm) "Wasm module length")
+      (return src)))
+
+  (fn feature-run
+    (params
+      (s (ref Launch))
+      (node (slice u8))
+      (a u32)
+      (b u32)
+      (c u32)
+      (data (slice u8))
+      (result (slice u8))
+      (count (slice u8))) unit
+    (uses linux (write s) (read node data result count))
+    (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (var header (array u32 6))
+      (put header 0 a)
+      (put header 1 b)
+      (put header 2 c)
+      (put header 3 (u32 (len data)))
+      (put header 4 a)
+      (put header 5 (u32 (len data)))
+      (let request (join (view-as u8 header) data))
+      (let status (select (== (len result) 0) 67 0))
+      (call feed s "@/arm" request status)
+      (call require s (same s.output result) "ARM64 return value and memory")
+      (call require s (same s.errors count) "executed ARM64 instruction count")
+      (when (> (len node) 0)
+        (body
+          (call feed s
+            (args node "test/runner/fixtures/targets/target.mjs @/wasm32") request
+            status)
+          (call require s (same s.output result) "Wasm return value and memory")))
+      (return unit)))
+
+  (fn features (params (s (ref Launch)) (node (slice u8))) unit
+    (uses linux (write s) (read node))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let indexed
+        (feature-image s "indexed.blade" "268 148" 156
+          "(let (mut a) (type (array u32 2))) (set! (at a 1) 258) (assert (== (run a 1) 271)) (assert (== (at a 1) 271))"))
+      (call feature-run s node 32768 2 1
+        (hex-bytes "0500000002010000")
+        (hex-bytes "0f010000050000000f010000") "32")
+      (call feature-run s node 32768 2 2 "" "" "")
+      (call target-fault s indexed "(mut-slice u32)" "(slice u32)" 4
+        "rejected by wasm32 backend")
+      (let refs
+        (feature-image s "borrowed.blade" "372 252" 181
+          "(let (mut s) (type State)) (set! s.flag (u8 4)) (set! s.value 7) (assert (== (run (mut-ref s) 5 3) 38)) (assert (== s.flag 27)) (assert (== s.value 34))"))
+      (call feature-run s node 32768 5 3
+        (hex-bytes "0400000007000000")
+        (hex-bytes "260000001b00000022000000") "60")
+      (call feature-run s node 131068 5 3 "" "" "")
+      (call target-fault s refs "(bump r n)" "(set! s.value n) (bump r n)" 24
+        "conflicting live loans")
+      (call target-fault s refs "(tag count)" "(tag count extra)" 25
+        "record pattern arity mismatch")
+      (call target-fault s refs "(+ v scale)" "(+ v n)" 4 "invalid static operation")
+      (call target-fault s refs "(steps 65536)" "(steps 1)" 53 "steps budget: run")
+      (let folded
+        (feature-image s "folded.blade" "204 84" 100 "(assert (== (run 42 2 0) 55))"))
+      (call feature-run s node 42 2 0 "" (hex-bytes "37000000") "19")
+      (call feature-run s node 42 4 0 "" "" "")
+      (call target-fault s folded "(+ 4 5)" "(/ 4 0)" 4 "comptime evaluation trapped")
+      (let rows
+        (feature-image s "projection.blade" "384 264" 223
+          "(let (mut rows) (type (array Entry 2))) (set! (at rows 1 flag) (u8 5)) (set! (at rows 1 value) 19) (assert (== (run rows 1) 309)) (assert (== (at rows 1 value) 103))"))
+      (call feature-run s node 32768 2 1
+        (hex-bytes "040000000700000005aabbcc13000000")
+        (hex-bytes "350100000400000007000000c9aabbcc67000000") "59")
+      (call feature-run s node 32768 2 2 "" "" "")
+      (call feature-run s node 32768 12289 1 "" "" "")
+      (return
+        (target-fault s rows "index flag) (u8 201)" "index missing) (u8 201)" 23
+          "unknown field 'missing'"))))
+
   (fn portable (params (s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
     (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
@@ -72,6 +199,7 @@
       (call build-image s
         "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
         "@/validate")
+      (call features s node)
       (var cases Cursor (Cursor (load "test/runner/check/portable.cases")))
       (let zeros (repeat-text "0" 32768))
       (var runs u64 0)
@@ -106,9 +234,9 @@
               (set! v8 (+ v8 1))))))
 
       (call end-fields cases.data)
-      (call count-field "portable_checks=" 16)
-      (call count-field "portable_runs=" runs)
-      (call count-field "portable_v8_runs=" v8)
+      (call count-field "portable_checks=" (+ 16 14 (* 4 9) 9))
+      (call count-field "portable_runs=" (+ runs 4 9))
+      (call count-field "portable_v8_runs=" (+ v8 (select (> (len node) 0) 9 0)))
       (when (== (len node) 0) (body (call write 1 "V8 skipped: node not found\n")))
       (return unit)))
 
