@@ -357,6 +357,34 @@ printf '%s\n' '(module Wrong (export main) (import) (fn main (params) u64 (bound
 reject 6 audit --status "$probe"
 reject 6 audit --strict "$probe"
 
+# Erased proof commands are unsupported, even when the postcondition holds.
+proof_step() {
+    cat >"$probe" <<BLADE
+(module Claimed (export main) (import)
+  (fn main (params) u64 (bounds (stack 128) (steps 512))
+    (spec (ensures (== result 7)))
+    (proof (by simp) ($1))
+    (body (assert true) (return 7))))
+BLADE
+}
+proof_step 'decreases 0'
+report 0 "$probe"
+line '  ensures [proved] (== result 7)'
+for step in 'show false' 'assert false' 'show true'; do
+    proof_step "$step"
+    "$blade" audit "$probe" >"$tmp/plain"
+    "$blade" build --cache "$probe" -o "$tmp/erased" 2>"$tmp/cache-log"
+    expect_status 7 "$tmp/erased"
+    for mode in --status --strict; do
+        reject 6 audit "$mode" "$probe"
+        grep -Fxq "error[E006]: unsupported proof command '${step% *}'" "$tmp/error"
+        grep -Fq "$probe:4:23" "$tmp/error"
+    done
+    reject 6 build --nonfunc --cache "$probe" -o "$tmp/unsupported"
+    grep -Fq 'unsupported proof command' "$tmp/error"
+    [ ! -e "$tmp/unsupported" ]
+done
+
 # Private axioms, cyclic imports and references from a proof-only slot.
 a=$tmp/a.blade
 b=$tmp/b.blade
