@@ -1,6 +1,7 @@
-/* Independent cases for the byte extents and direct projection rules.
+/* Independent cases for the byte extents and proof projections.
    Query is the little-endian x86-64 wire record consumed by query.blade.
    No compiler declarations or generated certificates are inputs here. */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,22 +12,29 @@ typedef struct { uint8_t op, type; uint16_t aux; uint32_t a, b; } Inst;
 typedef struct { uint32_t kind, site, path, a, b; } Claim;
 typedef struct {
     Extent extents[2];
-    Inst code[7];
+    Inst code[8];
     Claim claims[2];
-    uint32_t mode, id, count;
-    Word cert[4];
+    uint32_t mode, id, count, length;
+    Word cert[24];
 } Query;
-_Static_assert(sizeof(Query) == 248, "unexpected query layout");
-enum { BLOCK=23, LITERAL=2, U64=5, DIRECT=9, ACCUMULATOR=18, RESIDUAL, BIT_BOUND };
-enum { ADD=3, SUB, SHL=8, SHR, AND, OR, XOR };
+_Static_assert(sizeof(Query) == 424, "unexpected query layout");
+enum { EXTENT, PROJECTION, GUARD, IDENTITY, INDEXED, MODES };
+enum { PARAMETER=1, LITERAL=2, BLOCK=23, POSTCONDITION=29 };
+enum { BOOL=1, U8, U16, U32, U64 };
+enum { GATE=2, EVALUATE, CYCLE, EQUALITY, CONFLICT, DIRECT=9 };
+enum { POST=9, RETURN_POST=12, ACCUMULATOR=18, RESIDUAL, BIT_BOUND };
+enum { ADD=3, SUB, SHL=8, SHR, AND, OR, XOR, EQ, NE, LT, LE, GT, GE };
 #define LENGTH(a) (sizeof(a)/sizeof((a)[0]))
 static FILE *input, *output;
-static unsigned counts[2][2], forged;
+static unsigned counts[MODES][2], forged[MODES];
 
 static void emit(const Query *q, int expected) {
     if (fwrite(q, sizeof *q, 1, input) != 1 || fputc(expected, output) == EOF) exit(2);
     ++counts[q->mode][expected];
 }
+
+#define FORGE(field, value) do { Query bad = q; bad.field = (value); \
+    emit(&bad,0); ++forged[q.mode]; } while (0)
 
 static int valid(Extent x) {
     return x.root && x.storage && x.storage < 4 && x.hi <= x.limit && x.lo <= x.hi;
@@ -62,6 +70,31 @@ static void extents(void) {
     }
 }
 
+/* The layout, including padding and element stride, comes from C, not
+   from Blade. Exercise whole-record loans, nested fields, subwindows and
+   adjacent array elements both locally and through argument roots. */
+static void fields(void) {
+    typedef struct { uint8_t tag; uint16_t left[3]; uint32_t right[2]; } Row;
+    typedef struct { uint64_t count; Row rows[2]; } Record;
+    for (Word storage = 1; storage <= 3; ++storage) {
+#define FIELD(member) {1,storage,sizeof(Record),offsetof(Record,member), \
+    offsetof(Record,member) + sizeof(((Record *)0)->member)}
+        Extent parts[] = {
+            {1,storage,sizeof(Record),0,sizeof(Record)}, FIELD(count), FIELD(rows),
+            FIELD(rows[0]), FIELD(rows[0].tag), FIELD(rows[0].left),
+            FIELD(rows[0].left[2]), FIELD(rows[0].right), FIELD(rows[0].right[1]),
+            FIELD(rows[1]), FIELD(rows[1].tag), FIELD(rows[1].left), FIELD(rows[1].right)
+        };
+#undef FIELD
+        for (size_t i = 0; i < LENGTH(parts); ++i) for (size_t j = 0; j < LENGTH(parts); ++j) {
+            Query q = {.extents={parts[i],parts[j]}};
+            emit(&q, separate(parts[i],parts[j]));
+            q.extents[1].root = 2;
+            emit(&q, storage != 2);
+        }
+    }
+}
+
 /* Evaluate the sufficient bound, not just a sample of concrete operands.
    Detect carry independently of the kernel's subtraction-based checks. */
 static int bound(unsigned op, Word a, Word b, Word upper, Word width) {
@@ -77,7 +110,8 @@ static int bound(unsigned op, Word a, Word b, Word upper, Word width) {
 }
 
 static void projection(unsigned kind, unsigned op, Word a, Word b, Word c, Word d) {
-    Query q = {.mode=1, .id=1, .count=4, .cert={DIRECT,1,6,kind}};
+    Query q = {.mode=kind == RETURN_POST ? INDEXED : PROJECTION, .length=7,
+               .id=1, .count=4, .cert={DIRECT,1,6,kind}};
     q.code[1].op = BLOCK;
     Word args[] = {a,b,c,d};
     for (unsigned i = 0; i < 4; ++i)
@@ -89,30 +123,28 @@ static void projection(unsigned kind, unsigned op, Word a, Word b, Word c, Word 
         ok = op == ADD && !a && b < 2 && !c && d == 1;
     else if (kind == RESIDUAL)
         ok = op == SUB && a+b >= a && c <= b && (d <= a || d-a <= c);
+    else if (kind == RETURN_POST)
+        ok = (op == LE && a <= b && b <= c && c <= d) ||
+             (op == EQ && a == b && b == c && c == d);
     else ok = bound(op,a,b,c,d);
     emit(&q, ok);
     if (!ok) return;
     /* Change one part of an otherwise accepted proof. In particular, test
        the claim's anchors separately from the certificate that names it. */
     for (unsigned i = 0; i < 4; ++i) {
-        Query bad = q;
-        bad.cert[i] ^= UINT64_C(1) << 32;
-        emit(&bad, 0);
-        bad = q;
-        bad.code[i+2].op = 1;
-        emit(&bad, 0);
-        bad = q;
-        bad.code[i+2].type = 4;
-        emit(&bad, 0);
-        forged += 3;
+        FORGE(cert[i], q.cert[i] ^ (UINT64_C(1) << 32));
+        FORGE(code[i+2].op, PARAMETER);
+        FORGE(code[i+2].type, U32);
     }
-#define FORGE(field, value) do { Query bad = q; bad.field = (value); emit(&bad,0); ++forged; } while (0)
     FORGE(id,0); FORGE(id,2); FORGE(count,3); FORGE(count,8);
     FORGE(cert[0],1); FORGE(cert[1],0); FORGE(cert[2],5); FORGE(cert[3],kind-1);
     FORGE(claims[1].path,2); FORGE(claims[1].site,7); FORGE(claims[1].a,3);
     FORGE(claims[1].b,5); FORGE(code[1].op,1); FORGE(code[6].type,4);
     FORGE(code[6].op,kind+22); FORGE(code[6].a,3); FORGE(code[6].b,5);
-#undef FORGE
+    if (kind == RETURN_POST) {
+        FORGE(code[6].type,U8); FORGE(code[6].type,U16);
+        FORGE(code[6].aux,ADD); FORGE(length,8);
+    }
 }
 
 static void projections(void) {
@@ -195,13 +227,132 @@ static void edges(void) {
     }
 }
 
+/* A widened indexed load may return every value of its element type. */
+static void indexed(void) {
+    const Word maxima[] = {UINT8_MAX, UINT16_MAX, UINT32_MAX};
+    for (size_t i = 0; i < LENGTH(maxima); ++i) {
+        Word m = maxima[i];
+        for (size_t j = 0; j < LENGTH(maxima); ++j)
+            projection(RETURN_POST,LE,0,m,maxima[j],maxima[j]);
+        projection(RETURN_POST,LE,0,m,m-1,m-1);
+        projection(RETURN_POST,LE,0,m,m+1,m+1);
+        projection(RETURN_POST,LE,0,m+1,m,m);
+        projection(RETURN_POST,LE,m+1,m,m,m);
+        projection(RETURN_POST,LE,0,m,m,m-1);
+        projection(RETURN_POST,EQ,m,m,m,m);
+        projection(RETURN_POST,EQ,0,m,m,m);
+    }
+}
+
+static void corrupt_post(Query q) {
+    unsigned site = q.claims[1].site;
+    FORGE(claims[1].site,site-1); FORGE(claims[1].path,2);
+    FORGE(claims[1].a,2); FORGE(code[site].a,2); FORGE(code[site].b,1);
+    FORGE(code[site].op,BLOCK); FORGE(length,site); FORGE(id,UINT32_MAX);
+    FORGE(length,UINT32_MAX); FORGE(count,q.count-1); FORGE(count,q.count-4); FORGE(count,q.count+4);
+    for (unsigned i = 0; i < q.count; i += 4) {
+        FORGE(cert[i],UINT64_MAX); FORGE(cert[i+3],1);
+    }
+}
+
+/* A getter and a matched constructor member project to x == x. Add a
+   second independent parameter to distinguish a swapped member of the
+   same type. Numeric goals can also be proved by bitwise evaluation. */
+static void identities(void) {
+    for (unsigned type = BOOL; type <= U64; ++type)
+        for (unsigned a = 2; a <= 3; ++a) for (unsigned b = 2; b <= 3; ++b) {
+            unsigned goal = a == 2 && b == 2 ? 3 : 4;
+            Query q = {.mode=IDENTITY, .length=goal+2, .id=1, .count=8,
+                       .cert={type == BOOL ? EQUALITY : EVALUATE,goal,0,0,CONFLICT}};
+            q.code[1].op = BLOCK;
+            for (unsigned i = 2; i < goal; ++i)
+                q.code[i] = (Inst){PARAMETER,type,0,i-2,0};
+            q.code[goal] = (Inst){EQ,BOOL,0,a,b};
+            q.code[goal+1] = (Inst){POSTCONDITION,BOOL,0,goal,0};
+            q.claims[1] = (Claim){POST,goal+1,1,goal,0};
+            emit(&q,a == b);
+            if (a != b) continue;
+            corrupt_post(q);
+            FORGE(code[goal].op,NE); FORGE(code[goal].a,goal);
+            FORGE(code[goal].b,UINT32_MAX); FORGE(cert[1],UINT64_MAX);
+            FORGE(cert[2],1);
+        }
+}
+
+static int relation(unsigned op, Word x, Word y) {
+    switch (op) {
+    case EQ: return x == y;
+    case NE: return x != y;
+    case LT: return x < y;
+    case LE: return x <= y;
+    case GT: return x > y;
+    case GE: return x >= y;
+    default: exit(2);
+    }
+}
+
+/* The two operands are shared after alias/constant matching. Check the
+   complete truth table (<, =, >) independently of the proof recipe. */
+static void guard(unsigned test, unsigned claim, Word constant) {
+    Word y = constant ? constant : 1;
+    int ok = 1;
+    for (Word x = y-1; x <= y+1; ++x)
+        ok &= relation(test,x,y) ^ relation(claim,x,y);
+    Query q = {.mode=GUARD, .length=8, .id=1, .count=24,
+               .cert={GATE,6,1,0, GATE,6,2,0, 0,0,0,0, 0,0,0,0,
+                      CONFLICT,8,0,0, CONFLICT,0,0,0}};
+    q.code[1].op = BLOCK;
+    q.code[2] = (Inst){PARAMETER,U64,0,0,0};
+    q.code[3] = constant ? (Inst){LITERAL,U64,0,(uint32_t)y,(uint32_t)(y >> 32)}
+                         : (Inst){PARAMETER,U64,0,1,0};
+    q.code[4] = (Inst){test,BOOL,0,2,3};
+    q.code[5] = (Inst){claim,BOOL,0,2,3};
+    q.code[6] = (Inst){XOR,BOOL,0,4,5};
+    q.code[7] = (Inst){POSTCONDITION,BOOL,0,6,0};
+    q.claims[1] = (Claim){POST,7,1,6,0};
+    /* Negated XOR equates bits 4 and 5. Exclude both being true and
+       both being false by congruence or by two strict-order cycles.
+       Propagating first with bit 4 false, then unconditionally, closes. */
+    const Word a = 8, b = 16;
+    if (test == EQ || test == NE) {
+        q.cert[8] = q.cert[12] = EQUALITY;
+        q.cert[9] = 4; q.cert[10] = test == EQ ? b << 30 : b;
+        q.cert[13] = 5; q.cert[14] = test == EQ ? a : a << 30;
+    } else {
+        q.cert[8] = q.cert[12] = CYCLE;
+        q.cert[9] = a | b; q.cert[13] = (a | b) << 30;
+    }
+    emit(&q,ok);
+    if (!ok) return;
+    corrupt_post(q);
+    FORGE(code[6].a,5); FORGE(code[6].b,4); FORGE(code[6].op,AND);
+    FORGE(code[5].b,2); FORGE(code[5].a,UINT32_MAX);
+    FORGE(code[6].b,8); FORGE(code[7].a,4);
+    FORGE(cert[1],7); FORGE(cert[2],4); FORGE(cert[9],UINT64_MAX);
+    FORGE(cert[17],UINT64_C(1) << 60);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 || !(input=fopen(argv[1],"wb")) || !(output=fopen(argv[2],"wb"))) return 1;
     extents();
+    fields();
     projections();
     edges();
+    indexed();
+    identities();
+    for (unsigned test = EQ; test <= GE; ++test) for (unsigned claim = EQ; claim <= GE; ++claim) {
+        guard(test,claim,0);
+        guard(test,claim,4096);
+        guard(test,claim,UINT64_C(1) << 32);
+    }
     if (fclose(input) || fclose(output)) return 2;
-    printf("extent_accept=%u extent_reject=%u direct_accept=%u direct_reject=%u forged_direct=%u\n",
-           counts[0][1], counts[0][0], counts[1][1], counts[1][0], forged);
-    return !(counts[0][0] && counts[0][1] && counts[1][0] > forged && counts[1][1] && forged);
+    const char *names[] = {"extent","direct","guard","identity","indexed"};
+    for (unsigned i = 0; i < MODES; ++i) {
+        printf("%s_accept=%u %s_reject=%u", names[i], counts[i][1], names[i], counts[i][0]);
+        if (i != EXTENT) printf(" forged_%s=%u", names[i], forged[i]);
+        putchar('\n');
+        if (!counts[i][1] || counts[i][0] <= forged[i] || (i != EXTENT && !forged[i])) return 1;
+    }
+    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11231 &&
+             counts[GUARD][1] == 18 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 12);
 }
