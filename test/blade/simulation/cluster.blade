@@ -1,0 +1,627 @@
+(module Cluster
+  (pure)
+  (export run-cluster Restarted TimedOut QueueFull Dequeued Dropped Duplicated Drained
+    Partitioned Offline)
+  (import MemHost Consensus Mux Frames)
+
+  (const Restarted u64 80)
+
+  (const TimedOut u64 81)
+
+  (const QueueFull u64 82)
+
+  (const Dequeued u64 83)
+
+  (const Dropped u64 84)
+
+  (const Duplicated u64 85)
+
+  (const Drained u64 86)
+
+  (const Partitioned u64 87)
+
+  (const Offline u64 88)
+
+  (const StaleReply u8 1)
+
+  (const VoteChanged u8 2)
+
+  (const BadRestart u8 3)
+
+  (const DualLeader u8 4)
+
+  (const NotElected u8 5)
+
+  (const EarlyCommit u8 6)
+
+  (const SplitCommit u8 7)
+
+  (const LostPrefix u8 8)
+
+  (const NoProgress u8 9)
+
+  (const FrameLeak u8 10)
+
+  (const BadCredit u8 11)
+
+  (const SlotLeak u8 12)
+
+  (const ClockDrift u8 13)
+
+  (const BadPacket u8 14)
+
+  (const LostVote u8 15)
+
+  (struct Trial
+    (tape (slice u8))
+    (cursor u64)
+    (trace (mut-slice u8))
+    (position u64)
+    (fault u8)
+    (tx Multiplexer)
+    (rx Multiplexer)
+    (frame FrameState)
+    (leaders (array u64 8))
+    (ledger (array Entry 8))
+    (committed u64)
+    (mail (array Message 16))
+    (pending u64))
+
+  (fn event (params (t (ref Trial)) (tag u64) (value u64)) unit
+    (uses (write t))
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (when (!= t.fault 0) (body (return unit)))
+      (assert (<= tag 255))
+      (assert (<= value 255))
+      (set! (at t.trace t.position) (u8 tag))
+      (set! (at t.trace (+ t.position 1)) (u8 value))
+      (set! t.position (+ t.position 2))
+      (return unit)))
+
+  (fn check (params (t (ref Trial)) (ok bool) (reason u8)) unit
+    (uses (write t))
+    (bounds (stack 256) (steps 1024))
+
+    (body
+      (when (and (not ok) (== t.fault 0))
+        (body
+          (event t 255 reason)
+          (set! t.fault reason)))
+      (return unit)))
+
+  (fn draw (params (t (ref Trial)) (limit u64)) u64
+    (uses (write t))
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (let next (at t.tape t.cursor))
+      (set! t.cursor (+ t.cursor 1))
+      (return (% (u64 next) limit))))
+
+  (fn connect (params (t (ref Trial))) unit
+    (uses (write t))
+    (bounds (stack 2048) (steps 1000000))
+
+    (body
+      (mux-init (ref t.tx) true)
+      (mux-init (ref t.rx) false)
+      (for i 0 3
+        (body
+          (let id (u8 (+ 1 (* 2 i))))
+          (let (mut header) (type (array u8 3)))
+          (let syn (mux-send (ref t.tx) Syn id 0 "" header))
+          (let ack (mux-step (ref t.rx) header))
+          (check t
+            (and (== syn.used 3) (== ack.status MuxStatus.Accepted) (== ack.id id))
+            BadCredit)))
+
+      (return unit)))
+
+  (fn close-streams (params (t (ref Trial)) (abort bool)) unit
+    (uses (write t))
+    (bounds (stack 2048) (steps 1000000))
+
+    (body
+      (let kind (select abort Rst Fin))
+      (for i 0 3
+        (body
+          (let id (u8 (+ 1 (* 2 i))))
+          (let (mut buf) (type (array u8 3)))
+          (let sent (mux-send (ref t.tx) kind id 0 "" buf))
+          (let seen (mux-step (ref t.rx) buf))
+          (check t (and (== sent.used 3) (== seen.status MuxStatus.Accepted)) SlotLeak)
+          (when (not abort)
+            (body
+              (let reply (mux-send (ref t.rx) Fin id 0 "" buf))
+              (let received (mux-step (ref t.tx) buf))
+              (check t
+                (and (== reply.used 3) (== received.status MuxStatus.Accepted))
+                SlotLeak)))
+          (let left (mux-stream (ref t.tx) id))
+          (let right (mux-stream (ref t.rx) id))
+          (let expected (select abort MuxPhase.Reset MuxPhase.Closed))
+          (check t
+            (and
+              (== left.phase expected)
+              (== right.phase expected)
+              (== left.tx 64)
+              (== right.rx 64)) SlotLeak)))
+
+      (return unit)))
+
+  (fn wire (params (t (ref Trial)) (m Message)) Message
+    (uses (write t) (read m))
+    (bounds (stack 4096) (steps 1000000))
+
+    (body
+      (let id (u8 (- (* m.sender 2) 1)))
+      (let (mut data) (type (array u8 10)))
+      (set! (at data 0) (u8 m.kind))
+      (set! (at data 1) (u8 m.sender))
+      (set! (at data 2) (u8 m.target))
+      (set! (at data 3) (u8 m.term))
+      (set! (at data 4) (u8 m.index))
+      (set! (at data 5) (u8 m.prev))
+      (set! (at data 6) (u8 m.stamp))
+      (set! (at data 7) (u8 m.value))
+      (set! (at data 8) (u8 m.commit))
+      (set! (at data 9) (u8 m.ok))
+      (let (mut buf) (type (array u8 14)))
+      (set! (at buf 0) 13)
+      (let sent (mux-send (ref t.tx) Data id 10 data (window buf 1 13)))
+      (let debited (mux-stream (ref t.tx) id))
+      (check t (and (== sent.used 13) (== debited.tx 54)) BadCredit)
+      (let split (+ 4 (draw t 10)))
+      (event t (+ 16 m.kind) split)
+      (let first (frame-step (ref t.frame) FrameEvent.Input (window buf 0 split) 0))
+      (let wait (frame-step (ref t.frame) FrameEvent.Again "" 0))
+      (check t
+        (and
+          (== first.consumed split)
+          (== wait.action FrameAction.Read)
+          (== wait.start split)) FrameLeak)
+      (when (!= t.fault 0) (body (return m)))
+      (let second
+        (frame-step (ref t.frame) FrameEvent.Input (window buf split (- 14 split)) 0))
+      (check t
+        (and
+          (== second.action FrameAction.Write)
+          (== second.start 0)
+          (== second.end 14)) FrameLeak)
+      (let (mut forwarded) (type (array u8 14)))
+      (for i 0 14
+        (body
+          (set! (at forwarded i) (at t.frame.data i))))
+
+      (let start (mux-step (ref t.rx) (window forwarded 1 (- split 1))))
+      (let before (mux-stream (ref t.rx) id))
+      (check t (and (== start.status MuxStatus.NeedInput) (== before.rx 64)) BadCredit)
+      (let partial (frame-step (ref t.frame) FrameEvent.Sent "" split))
+      (let received (mux-step (ref t.rx) (window forwarded split (- 14 split))))
+      (let end (frame-step (ref t.frame) FrameEvent.Sent "" (- 14 split)))
+      (let drained (and (== t.frame.have 0) (== t.frame.sent 0)))
+      (check t
+        (and (== partial.start split) (== end.action FrameAction.Read) drained)
+        FrameLeak)
+      (let after (mux-stream (ref t.rx) id))
+      (let buffered t.rx.buffered)
+      (check t
+        (and
+          (== received.status MuxStatus.Accepted)
+          (== received.id id)
+          (== after.rx 54)
+          (== buffered 0)) BadCredit)
+      (let body-bytes (window t.rx.inbox 3 10))
+      (for i 0 10
+        (body
+          (let byte (at body-bytes i))
+          (check t (== byte (at data i)) BadPacket)))
+
+      (let decoded
+        (Message
+          (at body-bytes 0)
+          (at body-bytes 1)
+          (at body-bytes 2)
+          (at body-bytes 3)
+          (at body-bytes 4)
+          (at body-bytes 5)
+          (at body-bytes 6)
+          (at body-bytes 7)
+          (at body-bytes 8)
+          (at body-bytes 9)))
+      (let (mut update) (type (array u8 3)))
+      (let issued (mux-send (ref t.rx) WindowUpdate id 10 "" update))
+      (let applied (mux-step (ref t.tx) update))
+      (let sender (mux-stream (ref t.tx) id))
+      (let peer (mux-stream (ref t.rx) id))
+      (check t
+        (and
+          (== issued.used 3)
+          (== applied.status MuxStatus.Accepted)
+          (== sender.tx 64)
+          (== peer.rx 64)) BadCredit)
+      (return decoded)))
+
+  (fn matches-entry (params (a Entry) (b Entry)) bool
+    (uses (read a b))
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (return (and (== a.term b.term) (== a.value b.value)))))
+
+  (fn observe (params (t (ref Trial)) (r (ref Replica))) unit
+    (uses (write t) (read r))
+    (bounds (stack 2048) (steps 100000))
+
+    (body
+      (let state (raft-status r))
+      (event t (+ 32 state.id) (+ (* 8 state.role) state.term))
+      (event t state.used state.commit)
+      (when (== state.role Leader)
+        (body
+          (let leader (at t.leaders state.term))
+          (check t (or (== leader 0) (== leader state.id)) DualLeader)
+          (set! (at t.leaders state.term) state.id)))
+      (check t (<= state.commit state.used) LostPrefix)
+      (for i 0 state.commit
+        (body
+          (let e (raft-entry r i))
+          (event t (+ 64 e.term) e.value)
+          (if (< i t.committed)
+            (body
+              (let agrees (matches-entry (at t.ledger i) e))
+              (check t agrees SplitCommit))
+            (body
+              (set! (at t.ledger i) e)
+              (set! t.committed (+ i 1))))))
+
+      (return unit)))
+
+  (fn deliver (params (t (ref Trial)) (r (ref Replica)) (m Message)) Message
+    (uses (write t r) (read m))
+    (bounds (stack 8192) (steps 2000000))
+
+    (body
+      (let (mut none) (type Message))
+      (when (!= t.fault 0) (body (return none)))
+      (let prior (raft-status r))
+      (check t (and (!= m.kind 0) (== m.target prior.id)) BadPacket)
+      (when (!= t.fault 0) (body (return none)))
+      (event t m.sender m.target)
+      (event t m.term m.index)
+      (let incoming (wire t m))
+      (when (!= t.fault 0) (body (return none)))
+      (let reply (raft-receive r incoming))
+      (let now (raft-status r))
+      (check t (and (>= now.term prior.term) (>= now.commit prior.commit)) LostPrefix)
+      (when (and (== prior.term now.term) (!= prior.vote 0))
+        (body
+          (check t (== now.vote prior.vote) VoteChanged)))
+      (when (< m.term prior.term)
+        (body
+          (check t
+            (and
+              (== prior.role now.role)
+              (== prior.used now.used)
+              (== prior.commit now.commit)
+              (== reply.ok 0)) StaleReply)))
+      (when (== m.kind AppendEntries)
+        (body
+          (let confirmed (+ m.index (u64 (!= m.stamp 0))))
+          (when (== reply.ok 1)
+            (body
+              (check t (== reply.index confirmed) BadPacket)
+              (when (> now.commit prior.commit)
+                (body
+                  (check t
+                    (and (<= now.commit m.commit) (<= now.commit confirmed))
+                    EarlyCommit)))))))
+      (observe t r)
+      (return reply)))
+
+  (fn restart (params (t (ref Trial)) (r (ref Replica))) unit
+    (uses (write t r))
+    (bounds (stack 4096) (steps 200000))
+
+    (body
+      (let before (raft-status r))
+      (event t Restarted before.id)
+      (raft-restart r)
+      (let after (raft-status r))
+      (check t
+        (and
+          (== after.role Follower)
+          (== after.term before.term)
+          (== after.vote before.vote)
+          (== after.used before.used)
+          (== after.commit before.commit)) BadRestart)
+      (observe t r)
+      (return unit)))
+
+  (fn timeout (params (t (ref Trial)) (r (ref Replica)) (clock (ref FakeClock))) unit
+    (uses (write t r clock))
+    (bounds (stack 4096) (steps 200000))
+
+    (body
+      (let start clock.now)
+      (let delay (+ 5 (draw t 10)))
+      (let (mut elapsed) (type u64 0))
+      (for i 0 16
+        (body
+          (when (< elapsed delay)
+            (body
+              (set! elapsed (- (mem-ns clock) start))
+              (event t 89 elapsed)
+              (check t (== elapsed (* i clock.step)) ClockDrift)))))
+
+      (check t (>= elapsed delay) ClockDrift)
+      (event t TimedOut elapsed)
+      (check t (raft-timeout r) NotElected)
+      (let state (raft-status r))
+      (check t (and (== state.role Candidate) (== state.vote state.id)) LostVote)
+      (observe t r)
+      (return unit)))
+
+  (fn exchange (params (t (ref Trial)) (sender (ref Replica)) (peer (ref Replica))) unit
+    (uses (write t sender peer))
+    (bounds (stack 12288) (steps 5000000))
+
+    (body
+      (let status (raft-status peer))
+      (let request (raft-send sender status.id))
+      (let reply (deliver t peer request))
+      (let _ (deliver t sender reply))
+      (return unit)))
+
+  (fn offer (params (t (ref Trial)) (message Message)) unit
+    (uses (write t) (read message))
+    (bounds (stack 512) (steps 4096))
+
+    (body
+      (when (== t.pending (len t.mail))
+        (body
+          (event t QueueFull message.target)
+          (return unit)))
+      (set! (at t.mail t.pending) message)
+      (set! t.pending (+ t.pending 1))
+      (return unit)))
+
+  (fn log-prefix (params (t (ref Trial)) (a (ref Replica)) (b (ref Replica))) unit
+    (uses (write t) (read a b))
+    (bounds (stack 2048) (steps 100000))
+
+    (body
+      (let left (raft-status a))
+      (let right (raft-status b))
+      (let common (select (< left.used right.used) left.used right.used))
+      (let (mut identical) (type bool true))
+      (for i 0 common
+        (body
+          (let x (raft-entry a i))
+          (let y (raft-entry b i))
+          (set! identical (and identical (matches-entry x y)))
+          (when (or (== x.term y.term) (and (< i left.commit) (< i right.commit)))
+            (body
+              (check t identical SplitCommit)))))
+
+      (return unit)))
+
+  (fn drain
+    (params (t (ref Trial)) (a (ref Replica)) (b (ref Replica)) (c (ref Replica))) unit
+    (uses (write t a b c))
+    (bounds (stack 12288) (steps 100000000))
+
+    (body
+      (let one (raft-status a))
+      (let three (raft-status c))
+      (let remaining t.pending)
+      (event t Drained remaining)
+      (for i 0 remaining
+        (body
+          (set! t.pending (- t.pending 1))
+          (let m (at t.mail t.pending))
+          (cond
+            (on (== m.target one.id)
+              (body
+                (let reply (deliver t a m))
+                (let _ (deliver t b reply))))
+            (on (== m.target three.id)
+              (body
+                (let reply (deliver t c m))
+                (let _ (deliver t b reply))))
+            (body
+              (let _ (deliver t b m))))))
+
+      (let empty (== t.pending 0))
+      (check t empty SlotLeak)
+      (return unit)))
+
+  (fn noise
+    (params
+      (t (ref Trial))
+      (a (ref Replica))
+      (b (ref Replica))
+      (c (ref Replica))
+      (skew u64)) unit
+    (uses (write t a b c))
+    (bounds (stack 16384) (steps 500000000))
+
+    (body
+      (let one (raft-status a))
+      (let two (raft-status b))
+      (let three (raft-status c))
+      (let cut (+ 4 (% skew 5)))
+      (let down (+ cut (draw t 3)))
+      (for i 0 24
+        (body
+          (when (!= t.fault 0) (body (return unit)))
+          (log-prefix t a b)
+          (log-prefix t a c)
+          (log-prefix t b c)
+          (when (== i down) (body (restart t c)))
+          (when (== i 9) (body (check t (raft-propose b 93) NoProgress)))
+          (offer t (raft-send b one.id))
+          (offer t (raft-send b three.id))
+          (let count (select (== i 0) (u64 2) (+ 1 (draw t 4))))
+          (for j 0 count
+            (body
+              (when (and (> t.pending 0) (== t.fault 0))
+                (body
+                  (let waiting t.pending)
+                  (let slot (select (== i 0) (- (u64 1) j) (draw t waiting)))
+                  (let m (at t.mail slot))
+                  (set! t.pending (- t.pending 1))
+                  (set! (at t.mail slot) (at t.mail t.pending))
+                  (event t Dequeued slot)
+                  (let chance (select (== i 0) (u64 1) (draw t 7)))
+                  (let offline
+                    (and
+                      (>= i down)
+                      (< i (+ down 3))
+                      (or (== m.sender three.id) (== m.target three.id))))
+                  (let partition
+                    (and (< i cut) (== m.sender two.id) (== m.target one.id)))
+                  (if (or offline partition (== chance 0))
+                    (body
+                      (event t
+                        (select partition Partitioned (select offline Offline Dropped))
+                        m.target))
+                    (body
+                      (when (== chance 1)
+                        (body
+                          (offer t m)
+                          (event t Duplicated m.target)))
+                      (when (== m.target one.id)
+                        (body
+                          (let reply (deliver t a m))
+                          (offer t reply)))
+                      (when (== m.target three.id)
+                        (body
+                          (let reply (deliver t c m))
+                          (offer t reply)))
+                      (when (== m.target two.id)
+                        (body
+                          (let _ (deliver t b m))))))))))))
+
+      (drain t a b c)
+      (return unit)))
+
+  (fn campaign
+    (params (t (ref Trial)) (a (ref Replica)) (b (ref Replica)) (c (ref Replica))) unit
+    (uses (write t a b c))
+    (bounds (stack 24576) (steps 1000000000))
+
+    (body
+      (let two (raft-status b))
+      (let three (raft-status c))
+      (let (mut fast) (type FakeClock (FakeClock (draw t 200) (+ 3 (draw t 4)))))
+      (let (mut slow) (type FakeClock (FakeClock (draw t 200) (+ 1 (draw t 2)))))
+      (connect t)
+      (timeout t a (ref fast))
+      (let delayed (deliver t b (raft-send a two.id)))
+      (timeout t a (ref fast))
+      (let _ (deliver t a delayed))
+      (when (!= t.fault 0) (body (return unit)))
+      (let request (raft-send a two.id))
+      (let vote (deliver t b request))
+      (let again (deliver t b request))
+      (check t (and (== vote.ok 1) (== again.ok 1)) LostVote)
+      (let _ (deliver t a vote))
+      (let _ (deliver t a again))
+      (let elected (raft-status a))
+      (check t (== elected.role Leader) NotElected)
+      (check t (raft-propose a 41) NoProgress)
+      (let late (deliver t c (raft-send a three.id)))
+      (let local (raft-status a))
+      (check t (== local.commit 0) EarlyCommit)
+      (exchange t a b)
+      (let quorum (raft-status a))
+      (check t (== quorum.commit 1) NoProgress)
+      (exchange t a b)
+      (exchange t a c)
+      (when (!= t.fault 0) (body (return unit)))
+      (check t (raft-propose a 77) NoProgress)
+      (let orphan (raft-send a three.id))
+      (restart t a)
+      (close-streams t true)
+      (connect t)
+      (timeout t b (ref slow))
+      (exchange t b c)
+      (let replacement (raft-status b))
+      (check t (== replacement.role Leader) NotElected)
+      (let _ (deliver t c orphan))
+      (let _ (deliver t a late))
+      (when (!= t.fault 0) (body (return unit)))
+      (check t (raft-propose b 92) NoProgress)
+      (exchange t b c)
+      (let before (raft-status b))
+      (check t (== before.commit 1) EarlyCommit)
+      (exchange t b c)
+      (let after (raft-status b))
+      (check t (== after.commit 2) NoProgress)
+      (noise t a b c (+ fast.now slow.now))
+      (when (!= t.fault 0) (body (return unit)))
+      (check t (raft-propose b 94) NoProgress)
+      (for i 0 6
+        (body
+          (exchange t b a)
+          (exchange t b c)))
+
+      (restart t b)
+      (timeout t c (ref fast))
+      (timeout t b (ref slow))
+      (exchange t c a)
+      (exchange t b a)
+      (let winner (raft-status c))
+      (let loser (raft-status b))
+      (check t (and (== winner.role Leader) (== loser.role Candidate)) DualLeader)
+      (exchange t c b)
+      (let settled (raft-status b))
+      (check t (== settled.role Follower) NoProgress)
+      (close-streams t false)
+      (return unit)))
+
+  (fn converged (params (t (ref Trial)) (r (ref Replica))) unit
+    (uses (read r) (write t))
+    (bounds (stack 4096) (steps 200000))
+
+    (body
+      (let state (raft-status r))
+      (check t (and (== state.commit 4) (== state.used 4)) NoProgress)
+      (for i 0 4
+        (body
+          (let e (raft-entry r i))
+          (let expected (select (== i 0) (u64 41) (+ 91 i)))
+          (check t
+            (and (== e.value expected) (== e.term (select (== i 0) 2 3))) LostPrefix)))
+
+      (observe t r)
+      (return unit)))
+
+  (fn run-cluster
+    (params
+      (tape (slice u8))
+      (trace (mut-slice u8))
+      (a (ref Replica))
+      (b (ref Replica))
+      (c (ref Replica))) u64
+    (uses (read tape) (write trace a b c))
+    (bounds (stack 49152) (steps 10000000000))
+    (spec
+      (ensures (first-failure-or-convergence tape trace result)))
+
+    (body
+      (let (mut trial) (type Trial))
+      (set! trial.tape tape)
+      (set! trial.trace trace)
+      (set! trial.position 1)
+      (campaign (ref trial) a b c)
+      (converged (ref trial) a)
+      (converged (ref trial) b)
+      (converged (ref trial) c)
+      (set! (at trace 0) trial.fault)
+      (let n trial.position)
+      (assert (<= n (len trace)))
+      (return n))))
