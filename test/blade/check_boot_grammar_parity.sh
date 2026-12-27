@@ -133,7 +133,7 @@ native_section() {
 for section in seed lisp boot grammar bootstrap; do
     if [ "$#" = 0 ] || [ "$1" = "$section" ]; then
         case $section in
-            lisp|bootstrap) native_section "$section" ;;
+            seed|lisp|bootstrap) native_section "$section" ;;
             *) . "$suite/$section.sh" ;;
         esac
     fi
