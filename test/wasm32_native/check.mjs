@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {algorithms} from './algorithms.mjs';
 import {checkBytes, compile, dir, emit, factory, median, sha256, sizes, target} from './harness.mjs';
 
 const reference = process.argv[3];
@@ -9,6 +10,7 @@ assert(process.argv.length <= 4, 'usage: check.mjs [build-dir [reference-dir]]')
 const load = (...args) => factory(...args)();
 const fixtureFile = name => load(compile(name + '.blade', name));
 const compiler = join(dir, 'blade_rel');
+console.log(algorithms(compile('../runner/fixtures/targets/algorithms.blade', 'algorithms')));
 
 // Unaligned byte addresses and disjoint word buffers beyond both data regions.
 const src = 70000, rhs = 94000, out = 128000, scratch = 129024;

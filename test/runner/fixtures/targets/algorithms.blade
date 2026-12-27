@@ -1,0 +1,218 @@
+(module PortableAlgorithms
+  (pure)
+  (export run)
+  (import)
+
+  (checked-slices)
+
+  (struct Command (open-record)
+    (kind u32)
+    (argument u32))
+
+  (const Weights
+    (array u8 16)
+    (comptime
+      (body
+        (let (mut data) (type (array u8 16)))
+        (for i 0 16
+          (body
+            (set! (at data i) (u8 (+ 3 (* i i))))))
+
+        data)))
+
+  (fn reduce (generic T A (needs combine (params (acc A) (item T)) A))
+    (params (xs (slice T)) (initial A)) A
+    (bounds (stack 1024) (steps 4194304))
+
+    (body
+      (let (mut total) (type A initial))
+      (for i 0 64
+        (body
+          (when (== i (len xs)) (body (return total)))
+          (set! total (combine total (at xs i)))))
+
+      total))
+
+  (fn weighted (params (xs (slice u8)) (factor u32)) u32
+    (bounds (stack 2048) (steps 8388608))
+
+    (body
+      (let scale (u32 (at Weights (& factor 15))))
+      (reduce xs (u32 0) (fn ((acc u32) (item u8)) (+ acc (* scale (u32 item)))))))
+
+  (fn sort-and-find (params (data (mut-slice u8)) (key u32)) u32
+    (bounds (stack 512) (steps 1048576))
+
+    (body
+      (for pass 0 64
+        (body
+          (when (< pass (len data))
+            (body
+              (for i 1 64
+                (body
+                  (when (< (+ pass i) (len data))
+                    (body
+                      (let before (at data (- i 1)))
+                      (let after (at data i))
+                      (when (> before after)
+                        (body
+                          (set! (at data (- i 1)) after)
+                          (set! (at data i) before)))))))))))
+
+      (for i 0 64
+        (body
+          (when (== i (len data)) (body (return (u32 i))))
+          (when (== (u32 (at data i)) key) (body (return (u32 i))))))
+
+      (u32 (len data))))
+
+  (fn fifo (params (data (mut-slice u8))) u32
+    (bounds (stack 512) (steps 131072))
+
+    (body
+      (assert (>= (len data) 5))
+      (let (mut head) (type u32 0))
+      (let (mut size) (type u32 0))
+      (for i 5 64
+        (body
+          (when (== i (len data)) (body (return size)))
+          (let cmd (at data i))
+          (if (== cmd 255)
+            (body
+              (when (> size 0)
+                (body
+                  (set! (at data i) (at data head))
+                  (set! head (% (+ head 1) 5))
+                  (set! size (- size 1)))))
+            (body
+              (when (< size 5)
+                (body
+                  (set! (at data (% (+ head size) 5)) cmd)
+                  (set! size (+ size 1))))))))
+
+      size))
+
+  (fn scalar-count (params (data (slice u8))) u32
+    (bounds (stack 512) (steps 131072))
+
+    (body
+      (let (mut count) (type u32 0))
+      (let (mut remaining) (type u32 0))
+      (let (mut value) (type u32 0))
+      (let (mut minimum) (type u32 0))
+      (for i 0 64
+        (body
+          (when (< i (len data))
+            (body
+              (let byte (u32 (at data i)))
+              (if (== remaining 0)
+                (body
+                  (set! count (+ count 1))
+                  (when (>= byte 128)
+                    (body
+                      (when (or (< byte 0xc2) (> byte 0xf4)) (body (return 0xffffffff)))
+                      (set! remaining 1)
+                      (set! minimum 0x80)
+                      (when (>= byte 0xe0)
+                        (body
+                          (set! remaining 2)
+                          (set! minimum 0x800)))
+                      (when (>= byte 0xf0)
+                        (body
+                          (set! remaining 3)
+                          (set! minimum 0x10000)))
+                      (set! value (& byte (>> 63 remaining))))))
+                (body
+                  (when (!= (& byte 0xc0) 0x80) (body (return 0xffffffff)))
+                  (set! value (| (<< value 6) (& byte 63)))
+                  (set! remaining (- remaining 1))
+                  (when (== remaining 0)
+                    (body
+                      (when
+                        (or
+                          (< value minimum)
+                          (> value 0x10ffff)
+                          (and (>= value 0xd800) (<= value 0xdfff)))
+                        (body
+                          (return 0xffffffff)))))))))))
+
+      (when (!= remaining 0) (body (return 0xffffffff)))
+      count))
+
+  (fn decimal (params (out (mut-slice u8)) (value u32)) u32
+    (bounds (stack 512) (steps 65536))
+
+    (body
+      (let (mut width) (type u32 1))
+      (let (mut rest) (type u32 value))
+      (for i 0 9
+        (body
+          (when (>= rest 10)
+            (body
+              (set! rest (/ rest 10))
+              (set! width (+ width 1))))))
+
+      (when (< (len out) width) (body (return 0)))
+      (set! rest value)
+      (for i 0 10
+        (body
+          (when (< i width)
+            (body
+              (set! (at out (- width (+ (u32 i) 1))) (u8 (+ 48 (% rest 10))))
+              (set! rest (/ rest 10))))))
+
+      width))
+
+  (fn unsigned-cbor (params (out (mut-slice u8)) (value u32)) u32
+    (bounds (stack 512) (steps 65536))
+
+    (body
+      (let (mut extra) (type u32 0))
+      (let (mut lead) (type u32 value))
+      (when (>= value 24)
+        (body
+          (set! extra 1)
+          (set! lead 24)))
+      (when (>= value 256)
+        (body
+          (set! extra 2)
+          (set! lead 25)))
+      (when (>= value 65536)
+        (body
+          (set! extra 4)
+          (set! lead 26)))
+      (when (<= (len out) extra) (body (return 0)))
+      (set! (at out 0) (u8 lead))
+      (for i 0 4
+        (body
+          (when (< i extra)
+            (body
+              (set! (at out (- extra (u32 i))) (u8 (>> value (* 8 i))))))))
+
+      (+ extra 1)))
+
+  (fn compute (params (data (mut-slice u8)) (kind u32) (value u32)) u32
+    (bounds (stack 4096) (steps 67108864))
+
+    (body
+      (assert (<= (len data) 64))
+      (when (== kind 1) (body (return (sort-and-find data value))))
+      (when (== kind 2) (body (return (fifo data))))
+      (when (== kind 3) (body (return (scalar-count data))))
+      (when (== kind 4) (body (return (weighted data value))))
+      (when (== kind 5) (body (return (decimal data value))))
+      (when (== kind 6) (body (return (unsigned-cbor data value))))
+      (when (== kind 7) (body (return (u32 (at data value)))))
+      (assert (== kind 8))
+      (let left (u32 (at data 0)))
+      (assert (<= value (- 0xffffffff left)))
+      (+ value left)))
+
+  (fn run (params (request (mut-ref Command)) (data (mut-slice u8))) u32
+    (bounds (stack 8192) (steps 134217728))
+
+    (body
+      (let (kind argument) request)
+      (let answer (compute data kind argument))
+      (set! request.argument answer)
+      answer)))

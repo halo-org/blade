@@ -1,0 +1,135 @@
+(module LibraryOracle
+  (export main)
+  (import PortableAlgorithms ByteRings Sort Utf8 Seq Json Cbor Io)
+
+  (enum Operation u8
+    (Find 1 u32)
+    (Queue 2)
+    (Text 3)
+    (Scale 4 u32)
+    (Decimal 5 u32)
+    (Unsigned 6 u32)
+    (Index 7 u32)
+    (Plus 8 u32))
+
+  (fn decode (params (kind u32) (arg u32)) Operation
+
+    (body
+      (when (== kind 1) (body (return (Find arg))))
+      (when (== kind 2) (body (return (Queue))))
+      (when (== kind 3) (body (return (Text))))
+      (when (== kind 4) (body (return (Scale arg))))
+      (when (== kind 5) (body (return (Decimal arg))))
+      (when (== kind 6) (body (return (Unsigned arg))))
+      (when (== kind 7) (body (return (Index arg))))
+      (assert (== kind 8))
+      (Plus arg)))
+
+  (fn locate (params (data (mut-slice u8)) (key u32)) u32
+
+    (body
+      (let n (len data))
+      (assert (<= n 64))
+      (let (mut words) (type (array u32 64)))
+      (for i 0 n
+        (body
+          (set! (at words i) (u32 (at data i)))))
+
+      (let sorted (window words 0 (len data)))
+      (quicksort sorted)
+      (for i 0 n
+        (body
+          (set! (at data i) (u8 (at sorted i)))))
+
+      (u32 (binary_search sorted key))))
+
+  (fn queue (params (data (mut-slice u8))) u32
+
+    (body
+      (let n (len data))
+      (assert (<= n 64))
+      (let (mut storage) (type (array u8 5)))
+      (for i 0 5
+        (body
+          (set! (at storage i) (at data i))))
+
+      (let (mut ring) (type ByteRing (ring-init storage)))
+      (for i 5 n
+        (body
+          (let cmd (at data i))
+          (if (== cmd 255)
+            (body
+              (let next (ring-pop-byte (mut-ref ring)))
+              (when (< next 256) (body (set! (at data i) (u8 next)))))
+            (body
+              (let _ (ring-push-byte (mut-ref ring) cmd))))))
+
+      (let count (ring-len (mut-ref ring)))
+      (for i 0 5
+        (body
+          (set! (at data i) (at storage i))))
+
+      (u32 count)))
+
+  (fn model (params (op Operation) (data (mut-slice u8))) u32
+
+    (body
+      (match op
+        (case Find key (body (return (locate data key))))
+        (case Queue (body (return (queue data))))
+        (case Text (body (return (u32 (count-scalars data)))))
+        (case Scale seed
+          (body
+            (let nibble (% seed 16))
+            (let factor (u32 (+ 3 (* nibble nibble))))
+            (return
+              (fold data
+                (u32 0)
+                (fn ((sum u32) (item u8)) (+ sum (* factor (u32 item))))))))
+        (case Decimal value
+          (body
+            (let (mut digits) (type (array u8 20)))
+            (let count (u64-to-dec digits value))
+            (let (mut writer) (type JsonWriter (json-writer)))
+            (return
+              (u32
+                (json-write
+                  (mut-ref writer) data JsonKind.Number
+                  (window digits 0 count))))))
+        (case Unsigned value
+          (body
+            (let (mut writer) (type CborState (cbor-init)))
+            (let status (cbor-write (mut-ref writer) data 0 value ""))
+            (when (== status CborStatus.Space) (body (return 0)))
+            (assert (== status CborStatus.Item))
+            (let p (cbor-position (ref writer)))
+            (return (u32 p.pos))))
+        (case Index offset (body (return (u32 (at data offset)))))
+        (case Plus value
+          (body
+            (let sum (+ (u64 value) (u64 (at data 0))))
+            (assert (<= sum 0xffffffff))
+            (return (u32 sum)))))))
+
+  (fn main (params) u64
+    (uses linux)
+
+    (body
+      (let (mut header) (type (array Command 1)))
+      (let (mut bytes) (type (array u8 64)))
+      (let (mut out) (type (array u32 1)))
+      (assert (== (read 0 header) 8))
+      (let size (read 0 bytes))
+      (let req (mut-ref (at header 0)))
+      (let data (window bytes 0 size))
+      (if (== (argc) 1)
+        (body
+          (set! (at out 0) (run req data)))
+        (body
+          (let result (model (decode req.kind req.argument) data))
+          (set! req.argument result)
+          (set! (at out 0) result)))
+      (assert (== (write 1 out) 4))
+      (assert (== (write 1 header) 8))
+      (assert (== (write 1 data) size))
+      0)))
