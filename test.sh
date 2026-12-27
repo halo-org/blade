@@ -5,6 +5,12 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 mutation_groups='mutations self6_constants self6_limits-layout self6_limits-bounds self6_limits-loops
                  self6_limits-calls self6_limits-costs self6_limits-contracts
+                 self2_lex-1 self2_lex-2 self2_lex-3 self2_lex-4 self2_parse-1 self2_parse-2
+                 self2_parse-3 self2_parse-4 self2_parse-5 self2_parse-6 self2_parse-7 self2_check-1
+                 self2_check-2 self2_check-3 self2_check-4 self2_check-5 self2_check-6 self2_check-7
+                 self2_check-8 self2_check-9 self2_mir-1 self2_mir-2 self2_mir-3 self2_mir-4
+                 self2_mir-5 self2_vcgen-1 self2_vcgen-2 self2_vcgen-3 self2_vcgen-4 self2_vcgen-5
+                 self2_vcgen-6 self2_x64-1 self2_x64-2
                  self3_relopt self3_elf64 self3_session self3_manifest self3_patterns self3_mutate
                  self3_comptime self3_comptime-limits
                  self4_diag-format self4_diag self4_cache-files self4_cache self4_cache-search
@@ -89,6 +95,7 @@ if [ "${1:-}" = --full ] || [ "${1:-}" = --mutations ]; then
     build_witness
     build_compiler_campaign wave6
     build_compiler_campaign wave3
+    build_compiler_campaign wave2
     build_compiler_campaign wave4
     build_compiler_campaign wave7
     build_compiler_campaign wave8
