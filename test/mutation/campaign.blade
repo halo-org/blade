@@ -9,12 +9,39 @@
     (models u64)
     (equivalent u64))
 
-  (fn check-image (params (s (ref Launch)) (build (slice u8)) (test (slice u8))) Verdict
-    (uses linux (write s) (read build test))
-    (bounds (stack 65536) (heap 65536) (steps 144115188075855872))
+  (struct Commands
+    (image (slice u8))
+    (verify-dev (slice u8))
+    (verify-release (slice u8))
+    (mutant (slice u8))
+    (raw (slice u8))
+    (format (slice u8))
+    (line (mut-slice u8)))
+
+  (fn commands (params (s (ref Launch))) Commands
+    (uses linux (read s))
+    (bounds (stack 4096) (heap 66560) (steps 8796093022208))
 
     (body
       (let image (path s "@/image"))
+      (let verify (args "verify" image))
+      (let raw (path s "@/raw.blade"))
+      (return
+        (Commands image
+          (args dev verify)
+          (args release verify)
+          (path s "@/mutant.blade") raw
+          (args release (args "fmt" raw))
+          (mmap 1024)))))
+
+  (fn run-image
+    (params (s (ref Launch)) (cmd (ref Commands)) (build (slice u8)) (test (slice u8)))
+    Verdict
+    (uses linux (write s) (read cmd build test))
+    (bounds (stack 65536) (heap 65536) (steps 144115188075855872))
+
+    (body
+      (let image cmd.image)
       (call remove image)
       (let code (invoke s build false))
       (call require s (== (len s.output) 0) "unexpected compiler output")
@@ -42,34 +69,45 @@
           (return (classify-mutation code 0))))
       (call require s (== (len s.errors) 0) "unexpected compiler diagnostic")
       (call fresh s image)
-      (call execute s (args release "verify @/image") 0)
-      (call execute s (args dev "verify @/image") 0)
+      (call execute s cmd.verify-release 0)
+      (call execute s cmd.verify-dev 0)
       (let result (invoke s test false))
       (call require s (== (len s.errors) 0) "unexpected test diagnostic")
       (call require s
         (or (== result 0) (== result 255)) "expected success or assertion trap")
       (return (classify-mutation code result))))
 
+  (fn check-image (params (s (ref Launch)) (build (slice u8)) (test (slice u8))) Verdict
+    (uses linux (write s) (read build test))
+    (bounds (stack 69632) (heap 132096) (steps 288230376151711744))
+
+    (body
+      (let cmd (commands s))
+      (return (run-image s (ref cmd) build test))))
+
   (fn edit
     (params
       (s (ref Launch))
+      (cmd (ref Commands))
       (source (slice u8))
       (file (slice u8))
       (site (ref Mutation))
       (index u64)) unit
-    (uses linux (write s) (read source file site))
+    (uses linux (write s cmd) (read source file site))
     (bounds (stack 131072) (heap 131072) (steps 144115188075855872))
 
     (body
       (var buf (array u8 32768))
       (let size (emit-mutant source site buf))
       (call need (> size 0) "failed to emit mutation")
-      (var digits (array u8 20))
-      (let number (window digits 0 (u64-to-dec digits index)))
-      (call execute s (args release (args "mutate --index" (args number file))) 0)
+      (let line cmd.line)
+      (let start (append line (append line 0 release) " mutate --index "))
+      (let pos (+ start (u64-to-dec (window line start 20) index)))
+      (let end (append line (append line pos " ") file))
+      (call execute s (window line 0 end) 0)
       (call require s
         (and (> (len s.output) 0) (not (same s.output source))) "unchanged mutation")
-      (let changed (path s "@/mutant.blade"))
+      (let changed cmd.mutant)
       (call remove changed)
       (call save changed s.output)
       (let bytes (window buf 0 size))
@@ -77,10 +115,10 @@
         (body
           (var cli (array u8 32768))
           (let n (append cli 0 s.output))
-          (let raw (path s "@/raw.blade"))
+          (let raw cmd.raw)
           (call remove raw)
           (call save raw bytes)
-          (call execute s (args release "fmt @/raw.blade") 0)
+          (call execute s cmd.format 0)
           (call require s
             (same s.output (window cli 0 n)) "CLI and engine edits disagree")))
       (return unit)))
@@ -219,14 +257,15 @@
         (same s.output (window rows 0 used)) "CLI and engine sites disagree")
       (let command (args release "build --nonfunc --invariants"))
       (let tail (args closure "-o @/image"))
-      (let test (args "@/image" seed))
-      (let baseline (check-image s (args command (args file tail)) test))
+      (var cmd Commands (commands s))
+      (let test (args cmd.image seed))
+      (let baseline (run-image s (ref cmd) (args command (args file tail)) test))
       (call require s (== baseline Verdict.Survived) "unmodified module failed")
       (var trace (array u8 40960))
       (call require s
         (== (== (len s.output) 0) (== (len seed) 0)) "unexpected baseline trace")
       (let reference (window trace 0 (append trace 0 s.output)))
-      (let build (args command (args "@/mutant.blade" tail)))
+      (let build (path s (args command (args "@/mutant.blade" tail))))
       (let tree (same file BTreeFile))
       (when tree
         (body
@@ -246,8 +285,8 @@
       (for i 0 count
         (body
           (let site (ref (at sites i)))
-          (call edit s source file site (+ i 1))
-          (var verdict Verdict (check-image s build test))
+          (call edit s (ref cmd) source file site (+ i 1))
+          (var verdict Verdict (run-image s (ref cmd) build test))
           (when (and tree (== verdict Verdict.Survived))
             (body
               (call require s (same reference s.output) "surviving model trace differs")
