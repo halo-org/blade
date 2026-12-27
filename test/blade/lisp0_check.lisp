@@ -13,6 +13,12 @@
   (if (= n 0) #f (if (= extra 42) (even (- n 1)) (error "tail-call frame")))))
 (define fib (lambda (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
 
+; Branches resume at a local, global or literal load. Keep a pending
+; operand across the call and exercise both the return and push paths.
+(define fallback 37)
+(define choose (lambda (x)
+  (if (pair? x) (car x) (if (number? x) (if (< x 10) x fallback) 0))))
+
 ; More than four 16 MiB semispaces of short-lived objects. The caller keeps
 ; live cycles, shared subobjects and a pending operand across collections.
 (define churn (lambda (n last)
@@ -53,6 +59,10 @@
     (check (= ((cdr b)) 1) "distinct binding"))
   (check (not (even 1000001)) "odd mutual tail recursion")
   (check (even 1000000) "even mutual tail recursion")
+  (check (= (+ 2 (choose '(40))) 42) "pair return")
+  (check (= (+ 35 (choose 7)) 42) "local return")
+  (check (= (+ 5 (choose 10)) 42) "global return")
+  (check (= (+ 42 (choose #f)) 42) "literal return")
   (gc-check)
   (let ((b (make-bytes 10)))
     (check (= (store-le! b 1 -258 8) 9) "store-le cursor")

@@ -113,7 +113,7 @@
     db 0x49 db 0xc7 db 6 dd 1  # mov qword [r14], NIL
     db 0x4d db 0x8d db 0x6e db 8  # lea r13,[r14+8]
     mov r15, 0x1900000  # code
-    jmp next
+    jmp resume_dispatch
 
 :do_end
     xor rdi, rdi
@@ -1101,13 +1101,14 @@
 # VM: r15 IP, r14 frame, r13 next value slot, r12 allocation frontier.
 # Frames contain callee, arguments and temporaries. The native stack
 # holds return IPs and nonmoving frame bases, never unrooted heap values.
-# Hot opcodes inline next: distinct indirect branch sites let the CPU
-# predict common bytecode successors. The four raw bytes are jmp [r10+rax*8].
+# Branch directly to the three most frequent loads. Other opcodes still
+# use the dispatch table. Both paths enter the full handler with r15
+# past the opcode and rax holding its number.
 :do_get
     mov rax, [r15]
     mov rax, [rax]
     cmp rax, 7  # UNBOUND
-    db 0x74 db 37  # rel8 je unbound
+    db 0x74 db 49  # rel8 je unbound
     add r15, 8
 :push_result
     cmp r13, 0x2300000
@@ -1118,6 +1119,12 @@
 :next
     movb rax, [r15]
     inc r15
+    db 0x3c db 4  # cmp al,OP_local
+    db 0x74 db 110  # rel8 je do_local
+    db 0x3c db 2  # cmp al,OP_get
+    db 0x74 db 201  # rel8 je do_get
+    db 0x3c db 1  # cmp al,OP_const
+    db 0x74 db 92  # rel8 je do_const
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
 :unbound
     call fatal
@@ -1154,16 +1161,9 @@
 :do_local
     call slot_kind
 :push_or_return
-    movb r11, [r15]
-    cmp r11, 12
+    db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
     je return_value
-    cmp r13, 0x2300000
-    jae stack_error
-    mov [r13], rax
-    add r13, 8
-    mov rax, r11
-    inc r15
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    jmp push_result
 :local_car
 :local_cdr
     mov rdx, rax  # adjacent opcodes 68 and 69
@@ -1172,7 +1172,7 @@
     jne type_error
     and rdx, 1
     db 0x48 db 0x8b db 0x44 db 0xd0 db 7  # mov rax,[rax+rdx*8+7]
-    db 0xeb db 181  # rel8 jmp push_or_return
+    db 0xeb db 212  # rel8 jmp push_or_return
 :local_predicate
     mov rdx, rax
     call slot_kind
@@ -1188,12 +1188,11 @@
 :test_pair
     cmp r11, 2
 :predicate
-    db 0x75 db 19  # rel8 jne predicate_false
+    db 0x75 db 15  # rel8 jne predicate_false
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
-    db 0x75 db 57  # rel8 jne local_yes
-    movb rax, [r15+9]
-    add r15, 10
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    db 0x75 db 53  # rel8 jne local_yes
+    add r15, 9  # skip JF and target
+    jmp next
 :predicate_false
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
     db 0x75 db 48  # rel8 jne local_no
@@ -1207,7 +1206,7 @@
     db 0x41 db 0x3a db 0x7f db 1  # cmp dil,[r15+1]
     db 0x75 db 6  # rel8 jne resume
     add r15, 2
-    db 0xeb db 173  # rel8 jmp classify
+    db 0xeb db 177  # rel8 jmp classify
 :resume
     jmp next
 :local_yes
@@ -1220,26 +1219,25 @@
     call slot_value
     test r11, r11
     jne type_error
-    db 0xeb db 72  # rel8 jmp math_ready
+    db 0xeb db 68  # rel8 jmp math_ready
 :math_other
     cmp rdx, 60  # ADD_LOCAL; otherwise LT_LOCAL or LT_GUARD
     db 0x75 db 11  # rel8 jne lt_ready
     add rax, rcx
     jo arithmetic
-    db 0xeb db 78  # rel8 jmp local_result
+    db 0xeb db 74  # rel8 jmp local_result
 :lt_ready
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
-    db 0x75 db 25  # rel8 jne lt_value
+    db 0x75 db 21  # rel8 jne lt_value
     inc r15
     cmp rax, rcx
     jge do_jmp
-    movb rax, [r15+8]
-    add r15, 9
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    add r15, 8
+    jmp next
 :lt_value
     cmp rax, rcx
-    db 0x7c db 167  # rel8 jl local_yes
-    db 0xeb db 175  # rel8 jmp local_no
+    db 0x7c db 171  # rel8 jl local_yes
+    db 0xeb db 179  # rel8 jmp local_no
 # All three local arithmetic operations take the same slot and fixnum
 # immediate. Only an odd operand needs the slower box check.
 :local_math
@@ -1248,12 +1246,12 @@
     movb rdi, [r15]
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     db 0xa8 db 1  # test al, 1
-    db 0x75 db 168  # rel8 jne math_box
+    db 0x75 db 172  # rel8 jne math_box
 :math_ready
     mov rcx, [r15+2]
     add r15, 10
     cmp rdx, 61  # SUB_LOCAL
-    db 0x75 db 170  # rel8 jne math_other
+    db 0x75 db 174  # rel8 jne math_other
     sub rax, rcx
     jo arithmetic
 # A unary call frequently consumes a freshly computed argument.
@@ -1278,25 +1276,22 @@
     cmp rsp, [r10-80]
     jb stack_error
     add r15, 2
-    movb r11, [rdx+1]
-    cmp r11, 66
-    db 0x75 db 15  # rel8 jne call_enter
+    db 0x80 db 0x7a db 1 db 66  # cmp byte [rdx+1],LT_GUARD
+    db 0x75 db 10  # rel8 jne call_enter
 # With one argument, the guarded slot is necessarily 0. A true
 # comparison returns the argument without constructing a frame.
     cmp rax, [rdx+4]
-    db 0x7c db 28  # rel8 jl guard_return
+    db 0x7c db 17  # rel8 jl guard_return
     add rdx, 23
-    movb r11, [rdx+1]
 :call_enter
     push r15
     push r14
     db 0x4d db 0x8d db 0x75 db 0xf0  # lea r14,[r13-16]
-    db 0x4c db 0x8d db 0x7a db 2  # lea r15,[rdx+2]
-    mov rax, r11
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    jmp Lenter
 :guard_return
     sub r13, 8
-    jmp replace
+    mov [r13-8], rax
+    jmp resume_dispatch
 :do_outer
     call captured
     mov rax, [rax+7]
@@ -1377,16 +1372,13 @@
     jmp next
 :do_jmp
     mov r15, [r15]
-    movb rax, [r15]
-    inc r15
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    jmp next
 :do_jf
     sub r13, 8
     db 0x49 db 0x83 db 0x7d db 0 db 3  # cmp qword [r13],FALSE
-    db 0x74 db 229  # rel8 je do_jmp
-    movb rax, [r15+8]
-    add r15, 9
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    db 0x74 db 236  # rel8 je do_jmp
+    add r15, 8
+    jmp next
 
 :do_call
 :do_tail
@@ -1397,14 +1389,14 @@
     db 0x49 db 0x8d db 0x74 db 0xf5 db 0  # lea rsi,[r13+rsi*8] (callee)
     mov rdx, [rsi]
     db 0xf6 db 0xc2 db 1  # test dl,1
-    db 0x74 db 75  # rel8 je not_callable
+    db 0x74 db 71  # rel8 je not_callable
     cmp rdx, 512  # FIRST_PTR
-    db 0x72 db 89  # rel8 jb Lprim_call
+    db 0x72 db 85  # rel8 jb Lprim_call
     db 0x80 db 0x7a db 0xff db 10  # cmp byte [rdx-1],CLOSURE
-    db 0x75 db 60  # rel8 jne not_callable
+    db 0x75 db 56  # rel8 jne not_callable
     mov rdx, [rdx+7]
     db 0x3a db 0x0a  # cmp cl,[rdx] (arity)
-    db 0x75 db 57  # rel8 jne arity_error
+    db 0x75 db 53  # rel8 jne arity_error
     db 0x3c db 11  # cmp al,OP_tail
     db 0x74 db 19  # rel8 je Lreuse
     cmp rsp, [r10-80]  # guard
@@ -1422,9 +1414,8 @@
     db 0x75 db 249  # rel8 jne Ltail_arg
     mov r13, rdi
 :Lenter
-    movb rax, [rdx+1]
-    db 0x4c db 0x8d db 0x7a db 2  # lea r15,[rdx+2]
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    db 0x4c db 0x8d db 0x7a db 1  # lea r15,[rdx+1]
+    jmp next
 :not_callable
     jmp type_error
 :arity_error
@@ -1454,6 +1445,10 @@
     mov [r14], rax
     pop r14
     pop r15
+# Entry and returns may resume at top level without a saved frame.
+# Keep this table dispatch distinct: the seed ELF audit tracks native
+# stack slots up to each dispatch, including both pops above.
+:resume_dispatch
     movb rax, [r15]
     inc r15
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
@@ -1479,14 +1474,10 @@
     db 0xf6 db 0xc2 db 1  # test dl, 1
     jne type_error
     add rax, rcx
-    db 0x70 db 59  # rel8 jo arithmetic
-    movb r11, [r15]
-    cmp r11, 12
-    db 0x74 db 158  # rel8 je return_value
-    mov [r13-8], rax
-    mov rax, r11
-    inc r15
-    db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
+    db 0x70 db 45  # rel8 jo arithmetic
+    db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
+    db 0x74 db 163  # rel8 je return_value
+    jmp replace
 :do_sub
     call numbers
     sub rax, rcx
