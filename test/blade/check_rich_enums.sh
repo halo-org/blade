@@ -64,7 +64,11 @@ cat >"$d/narrow" <<'EOF'
     (body (let x (u8 1)) (return (+ x Wide.Small)))))
 EOF
 tags='(enum Op u8 (Zero 0) (Add 3) (Max 127) (Named 99))'
-echo "(module Tags (export Op Wide) (import) $tags (enum Wide u32 (Small 3) (Big 259)))" >"$d/public"
+cat >"$d/public" <<EOF
+(module Tags (export Op Wide Data) (import) $tags
+  (enum Wide u32 (Small 3) (Big 259))
+  (enum Data u8 (Small 3) (More 4 u16)))
+EOF
 echo "(module Tags (export) (import) $tags)" >"$d/private"
 for tier in boot dev release audited; do
     compile "$d/literals" "$d/public"
@@ -116,6 +120,7 @@ tag_proof 3 Op.Zero '' fail
 tag_proof 3 Op.Add '(let Op (Box 9))' fail
 tag_proof 3 Op.Add '(let Op.Add (u8 9))' fail
 tag_proof 3 Wide.Small '' fail
+tag_proof 3 Data.Small '' fail
 tag_proof 7 '(u8 Wide.Big)' '' fail
 
 probe() {
