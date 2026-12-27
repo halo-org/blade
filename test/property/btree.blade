@@ -1,0 +1,185 @@
+(module TreeProperty
+  (export main)
+  (import BTrees Generators Properties PropertyCli)
+
+  (const KeyMask u64 31)
+
+  (const RemoveBit u64 32)
+
+  (const ValueShift u64 6)
+
+  (struct Storage
+    (pool (mut-slice u64)))
+
+  (fn first-wins (params (tree (ref BTree)) (key u64) (value u64)) bool
+    (uses (write tree))
+    (bounds (stack 448) (steps 2500))
+
+    (body
+      (return (or (field (btree-get tree key) found) (btree-insert tree key value)))))
+
+  (fn stale-delete (params (tree (ref BTree)) (key u64)) bool
+    (uses (read tree))
+    (bounds (stack 336) (steps 512))
+
+    (body
+      (return (field (btree-get tree key) found))))
+
+  (fn strict-lower-bound (params (tree (ref BTree)) (key u64)) BEntry
+    (uses (read tree))
+    (bounds (stack 432) (steps 576))
+
+    (body
+      (return (btree-lower-bound tree (+ key 1)))))
+
+  (fn exclusive-end
+    (params
+      (tree (ref BTree))
+      (lo u64)
+      (hi u64)
+      (keys (mut-slice u64))
+      (values (mut-slice u64))) u64
+    (uses (read tree) (write keys values))
+    (bounds (stack 400) (steps 13200))
+
+    (body
+      (when (== hi 0) (body (return 0)))
+      (return (btree-range tree lo (- hi 1) keys values))))
+
+  (fn compare-entry (params (expected BEntry) (actual BEntry)) Comparison
+    (uses (read expected actual))
+    (bounds (stack 80) (steps 64))
+
+    (body
+      (when (!= expected.found actual.found)
+        (body
+          (return (Comparison (u64 expected.found) (u64 actual.found)))))
+      (when (!= expected.key actual.key)
+        (body
+          (return (Comparison expected.key actual.key))))
+      (return (Comparison expected.value actual.value))))
+
+  (fn ordered (params (tree (ref BTree)) (slots (slice BEntry)) (key u64)) Comparison
+    (uses (read tree slots))
+    (bounds (stack 1536) (steps 18200))
+
+    (body
+      (var keys (array u64 32))
+      (var values (array u64 32))
+      (let count (btree-range tree 0 key keys values))
+      (let exact (btree-get tree key))
+      (let lookup (compare-entry (at slots key) exact))
+      (when (!= lookup.expected lookup.actual) (body (return lookup)))
+      (var size u64 0)
+      (var prefix u64 0)
+      (var first BEntry)
+      (for i 0 32
+        (body
+          (let entry (at slots i))
+          (when entry.found
+            (body
+              (set! size (+ size 1))
+              (when (<= i key)
+                (body
+                  (when (>= prefix count)
+                    (body
+                      (return (Comparison (+ prefix 1) count))))
+                  (let k (at keys prefix))
+                  (let v (at values prefix))
+                  (when (!= k i) (body (return (Comparison i k))))
+                  (when (!= v entry.value) (body (return (Comparison entry.value v))))
+                  (set! prefix (+ prefix 1))))
+              (when (and (>= i key) (not first.found)) (body (set! first entry)))))))
+
+      (when (!= count prefix) (body (return (Comparison prefix count))))
+      (let actual (btree-len tree))
+      (when (!= size actual) (body (return (Comparison size actual))))
+      (return (compare-entry first (btree-lower-bound tree key)))))
+
+  (fn matches (params (trace (slice u64)) (pool (mut-slice u64))) Comparison
+    (uses (read trace) (write pool))
+    (bounds (stack 2560) (steps 1650000))
+
+    (body
+      (var tree BTree (btree-init pool))
+      (var slots (array BEntry 32))
+      (let n (len trace))
+      (assert (<= n 64))
+      (for i 0 n
+        (body
+          (let action (at trace i))
+          (let key (& action KeyMask))
+          (let erase (!= (& action RemoveBit) 0))
+          (let value (>> action ValueShift))
+          (let expected (or (not erase) (field (at slots key) found)))
+          (if erase
+            (body
+              (put slots key (BEntry false 0 0)))
+            (body
+              (put slots key (BEntry true key value))))
+          (var changed bool)
+          (if erase
+            (body
+              (set! changed (btree-remove (ref tree) key)))
+            (body
+              (set! changed (btree-insert (ref tree) key value))))
+          (when (!= expected changed)
+            (body
+              (return (Comparison (u64 expected) (u64 changed)))))
+          (let check (ordered (ref tree) slots key))
+          (when (!= check.expected check.actual) (body (return check)))))
+
+      (return (Comparison n n))))
+
+  (fn run (params (seed u64)) bool
+    (uses linux)
+    (bounds (stack 11264) (steps 4100000000000))
+
+    (body
+      (var g Generator (Generator seed))
+      (var choices (array u64 64))
+      (call gen-actions (ref g) choices 256 (u8 (| RemoveBit KeyMask)))
+      (var pool (array u64 560))
+      (var storage Storage (Storage pool))
+      (let out
+        (handle (check-property choices 0)
+          (with Property (state storage)
+            (op holds (params (trace (slice u64))) bool
+              (body
+                (let check (matches trace storage.pool))
+                (return (== check.expected check.actual)))))))
+      (when out.ok (body (return true)))
+      (let witness (matches (window choices 0 out.count) pool))
+      (call report-failure "btree" seed witness.expected witness.actual)
+      (call report-text " initial=empty trace:")
+      (let n (u64 out.count))
+      (assert (<= n 64))
+      (for i 0 n
+        (body
+          (let action (at choices i))
+          (let key (& action KeyMask))
+          (if (!= (& action RemoveBit) 0)
+            (body
+              (call report-number " remove " key))
+            (body
+              (call report-number " put " key)
+              (call report-number "=" (>> action ValueShift))))))
+
+      (call report-text "\n")
+      (return false)))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 12288) (steps 1100000000000000))
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (let args (replay-args))
+      (when (not args.valid) (body (return 2)))
+      (when args.single (body (return (u64 (not (run args.seed))))))
+      (for seed 1 257
+        (body
+          (when (not (run seed)) (body (return 1)))))
+
+      (return 0))))

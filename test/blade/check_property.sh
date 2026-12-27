@@ -1,5 +1,5 @@
 #!/bin/sh
-# Check the real implementations first. Substitute one candidate call without
+# Check the real implementations first. Make one source edit without
 # changing the generator, oracle or shrinker. A trap never counts as detection.
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
 checks=0 replays=0 rejected=0
@@ -18,10 +18,17 @@ for mode in --mode=dev build; do
     checks=$((checks+1))
 done
 
+property_image() {
+    image=$1; shift
+    if [ -n "$harness" ]; then set -- "$harness" "$@"; fi
+    fresh_build "$image" "$blade" build --nonfunc --std "$@"
+    verify_both 0 "$image"
+}
+
 positive() {
-    source=test/property/$1.blade
-    fresh_build "$d/good" "$blade" build --nonfunc --std "$source"
-    verify_both 0 "$d/good"
+    source=test/property/$1.blade harness=
+    if [ "$#" = 2 ]; then harness=$source; source=$2; fi
+    property_image "$d/good" "$source"
     "$d/good" >"$d/log"
     [ ! -s "$d/log" ] || fail "$source: unexpected report"
     checks=$((checks+1))
@@ -34,8 +41,7 @@ positive() {
 
 negative() {
     change "$1" "$2" <"$source" >"$d/candidate.blade"
-    fresh_build "$d/bad" "$blade" build --nonfunc --std "$d/candidate.blade"
-    verify_both 0 "$d/bad"
+    property_image "$d/bad" "$d/candidate.blade"
     printf 'error[E-PROPERTY]: %s --replay 1 expected=%s actual=%s %s\n' \
         "$label" "$3" "$4" "$5" >"$d/expected"
     status 1 "$d/bad" >"$d/log"
@@ -72,13 +78,37 @@ negative '(ring-pop-byte (ref ring))' '(double-pop (ref ring))' 49 256 "$initial
 negative '(ring-push-byte (ref ring) byte)' '(short-push (ref ring) byte cap)' \
     1 0 "$initial push 0 push 0"
 
+# Replay operations against a direct-address table. The same prefix must
+# give the same ordered entries and first key at or above the query key.
+positive btree
+label=btree
+initial='initial=empty trace:'
+negative '(btree-insert (ref tree)' '(first-wins (ref tree)' 0 1 "$initial put 1=1 put 1=0"
+negative '(btree-remove (ref tree)' '(stale-delete (ref tree)' 0 1 "$initial put 2=0 remove 2"
+negative '(let exact (btree-get tree key))' '(let exact (btree-lower-bound tree key))' \
+    0 1 "$initial put 1=0 remove 0"
+negative '(btree-lower-bound tree key)' '(strict-lower-bound tree key)' 1 0 "$initial put 0=0"
+negative '(btree-range tree 0 key' '(exclusive-end tree 0 key' 1 0 "$initial put 0=0"
+
+# Only the disposable copy exposes the incremental counter. Shrink against
+# count, then run the same bytes through app and check its entire report.
+# Nine-byte reads split words while allowing the longest report in one write.
+expose ../examples/wc 'Counts count'
+positive wc "$d/wc.blade"
+label=wc
+initial='initial=empty,chunk:9 bytes:'
+negative '(== b 10)' '(== b 13)' 0 1 "$initial 13"
+negative '(> b 13)' '(>= b 13)' 2 1 "$initial 0 13 0"
+negative '(and inside (not c.inside))' '(and c.inside (not inside))' 1 0 "$initial 0"
+negative '(+ c.bytes size)' 'size' 10 1 "$initial 0 0 0 0 0 0 0 0 0 0"
+
 positive io
 label=u64-to-dec
 initial='initial=fill:165,capacity:0..24'
 negative '(u64-to-dec (window dst' '(reversed (window dst' 49 48 "$initial value=10"
 negative '(u64-to-dec (window dst' '(wrong-length (window dst' 1 2 "$initial value=0"
 negative '(u64-to-dec (window dst' '(overwrite-tail (window dst' 165 0 "$initial value=0"
-[ "$rejected" = 12 ]
+[ "$rejected" = 21 ]
 # The seed itself, including its top bit, must survive parse and report.
 status 1 "$d/bad" --replay FFFFFFFFFFFFFFFF >"$d/log"
 grep -Fxq "error[E-PROPERTY]: $label --replay ffffffffffffffff expected=165 actual=0 $initial value=0" "$d/log"

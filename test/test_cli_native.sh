@@ -184,6 +184,9 @@ while IFS= read -r file; do
     if [ "$group" = library ]; then continue; fi
     case $file in
         test/mutation/wc_oracle.blade) "$blade" check "$file" examples/wc.blade src/std/host.blade ;;
+        test/property/wc.blade)
+            change '(export app)' '(export Counts count app)' <examples/wc.blade >"$tmp/wc.blade"
+            "$blade" check --std "$file" "$tmp/wc.blade" ;;
         test/property/*.blade) "$blade" check --std "$file" ;;
         test/effects/wire.blade) "$blade" check "$file" test/effects/app.blade test/effects/services.blade ;;
         test/effects/probe.blade) "$blade" check "$file" test/effects/io.blade test/effects/services.blade ;;
