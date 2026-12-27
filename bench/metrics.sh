@@ -51,32 +51,21 @@ pin_cpu() {
     esac
 }
 
+# The same checked helper clocks the compiler and validates kernel records.
 build_timer() {
-    "$1" --mode=release bench/blade/timer.blade bench/blade/lib/timing.blade -o "$2"
+    metrics=$2
+    "$1" build --std bench/metrics.blade bench/blade/lib/timing.blade -o "$metrics"
 }
 
-# Small samples. Find the middle ranks without an external sort. For
-# even counts round the mean of the two middle samples to the nearest ns.
-median_ns() {
-    lower=$((($# + 1) / 2)) upper=$(($# / 2 + 1))
-    for point do
-        less=0 more=0
-        for other do
-            if [ "$other" -lt "$point" ]; then less=$((less + 1))
-            elif [ "$other" -gt "$point" ]; then more=$((more + 1))
-            fi
-        done
-        if [ "$less" -lt "$lower" ] && [ "$more" -lt "$upper" ]; then left=$point; fi
-        if [ "$more" -lt "$lower" ] && [ "$less" -lt "$upper" ]; then right=$point; fi
-    done
-    printf '%s\n' "$(((left + right + 1) / 2))"
+median_ns() { "$metrics" median "$@"; }
+decimal3() { "$metrics" decimal3 "$1"; }
+ratio3() { "$metrics" ratio3 "$1" "$2"; }
+
+# Private rows: section name bytes ms checksum samples [count gcc_ms speedup clang_bytes].
+# Stage the complete report before publishing even its header.
+render() {
+    "$metrics" render "$1" "$cpu" "$compare" "$2" <"$tmp/rows" >"$tmp/report"
 }
-
-ms() { printf '%d.%06d' "$(($1 / 1000000))" "$(($1 % 1000000))"; }
-
-# Format thousandths as decimal, including ratios rounded to three places.
-decimal3() { printf '%d.%03d' "$(($1 / 1000))" "$(($1 % 1000))"; }
-ratio3() { decimal3 "$((($1 * 1000 + $2 / 2) / $2))"; }
 
 # BLADETV1 has no names. Derive labels from canonical declarations, not
 # the audit stream, and use them only for byte-identical self-compiles.
@@ -106,45 +95,15 @@ self_profile() {
     "$tmp/profile" "$image" "$@" >"$tmp/$mode"
 }
 
-# Parse a complete Blade line or C CSV record. Both drivers report ms
-# with six decimal places. Keep checksums as strings, even with leading zeros.
-sample_ns() {
-    set -f
-    "$@" >"$tmp/sample" || die "$name: $1 failed on trial $((i+1))"
-    {
-        IFS= read -r line || die "$name: missing or truncated result"
-        if IFS= read -r extra || [ -n "$extra" ]; then die "$name: extra result data"; fi
-    } <"$tmp/sample" || return 1
-    if [ "$#" = 1 ]; then
-        set -- $line
-        [ "$#" = 3 ] && [ "${2#ms=}" != "$2" ] || die "bad result: $line"
-        time=${2#ms=} hash=$3
-    else
-        IFS=,
-        set -- $line
-        [ "$#" = 9 ] && [ "$2" = gcc-O3 ] || die "bad reference: $line"
-        time=$6 hash=$5
-    fi
-    [ "$1:$hash" = "$name:$expected" ] || die "expected $name $expected, got $line"
-    case $time in
-        *[!0-9.]*|*.*.*|.*|0[0-9]*) die "bad time: $time" ;;
-        *.??????)
-            # Nine whole digits leave room for the speedup numerator.
-            [ "${#time}" -le 16 ] || die "bad time: $time"
-            ns=$((${time%.*} * 1000000 + 1${time#*.} - 1000000)) ;;
-        *) die "bad time: $time" ;;
-    esac
-    [ "$ns" -gt 0 ] || die "bad time: $time"
-    printf '%s\n' "$ns"
-}
+# NUL frames each trial independently. A missing line in one trial cannot
+# be made up by a second line in another, even if the checksums agree.
 measure() {
-    times= i=0
+    i=0
     while [ "$i" -lt "$trials" ]; do
-        ns=$(sample_ns "$@") || return 1
-        times="$times $ns"
+        "$@" || die "$name: $1 failed on trial $((i+1))"
+        printf '\0'
         i=$((i+1))
     done
-    median_ns $times
 }
 
 # Both drivers check the same samples. Never substitute a raw image for a
@@ -170,22 +129,18 @@ native_rows() {
             bench/blade/lib/*.blade -o "$image" || {
             [ "$mode:$?" = build:8 ] && [ ! -e "$image" ] && [ ! -L "$image" ] ||
                 die "$name: compilation failed"
-            refused_row "$name"
+            printf 'native_refused %s - - - -\n' "$name" >>"$tmp/rows"
             refused=$((refused+1))
             continue
         }
-        elapsed=$(measure "$image")
         size=$(file_bytes "$image")
-        blade_ms=$(ms "$elapsed")
-        set -- "$name" "$size" "$blade_ms" "$expected"
+        measure "$image" >"$tmp/samples"
         if [ "$compare" = yes ]; then
             gcc -O3 -std=c11 bench/ref_c/main.c "bench/ref_c/$name.c" -o "$tmp/ref-$name"
-            ref=$(measure "$tmp/ref-$name" "$name" gcc-O3 0 --csv)
-            ref_ms=$(ms "$ref")
-            speedup=$(ratio3 "$ref" "$elapsed")
-            set -- "$@" "$ref_ms" "${speedup}x"
+            measure "$tmp/ref-$name" "$name" gcc-O3 0 --csv >>"$tmp/samples"
         fi
-        native_row "$@"
+        "$metrics" native "$native_section" "$name" "$expected" "$size" "$trials" "$compare" \
+            <"$tmp/samples" >>"$tmp/rows" || die "expected $name $expected"
         passed=$((passed+1))
     done <bench/blade/checksums.txt
     [ -z "$name$expected" ] || die 'truncated checksum list'

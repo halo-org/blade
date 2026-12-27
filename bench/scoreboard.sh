@@ -40,6 +40,7 @@ while [ "$#" -gt 0 ]; do
                 '--native: raw --mode=release, no final audit (8 workloads, warmup + 5 samples; 800 MB).' \
                 '--checked: run native workloads with blade build instead. No timings on audit refusal.' \
                 'Native sections: native (raw), native_build (checked), native_refused.' \
+                '--checked also counts verified checksums and audit refusals in the checked section.' \
                 '--compare-c: include native workloads, GCC -O3 times and GCC ms / Blade ms.' \
                 '--wasm32: compare 8 canonical modules with Clang -Oz in V8 (Node, Wasm linker).' \
                 'LOC includes blanks. Skip build/, tmp/, symlinks and hidden paths.' \
@@ -83,7 +84,7 @@ time_image() {
     while [ "$i" -lt "$samples" ]; do
         output=$tmp/output-$mode-$i
         j=0
-        t0=$("$tmp/timer")
+        t0=$("$metrics")
         while [ "$j" -lt "$batch" ]; do
             if [ "$action" = verify ]; then
                 "$image" verify "$image"
@@ -95,7 +96,7 @@ time_image() {
             }
             j=$((j+1))
         done
-        t1=$("$tmp/timer")
+        t1=$("$metrics")
         if [ "$action" != verify ]; then
             while [ "$j" -gt 0 ]; do
                 j=$((j-1))
@@ -103,13 +104,11 @@ time_image() {
             done
         fi
         if [ "$mode" = release_cached ]; then cmp "$tmp/hits" "$tmp/log" >&2; fi
-        uint "$t0" && uint "$t1" && [ "$t1" -gt "$t0" ] || die "invalid $action interval"
-        times="$times $(((t1 - t0 + batch/2) / batch))"
+        times="$times $t0 $t1"
         i=$((i+1))
     done
-    elapsed=$(median_ns $times)
+    duration=$("$metrics" batch "$batch" "$samples" $times)
     size=$(file_bytes "$reference")
-    duration=$(ms "$elapsed")
     printf '%s %s %s %s - %d\n' "$action" "$mode" "$size" "$duration" "$samples" >>"$tmp/rows"
 }
 
@@ -233,14 +232,13 @@ for ext in blade lisp asm hex ebnf c h python; do
     count_lines loc "$ext" "$@"
 done
 
-native_row() {
-    ratio=${6:--}
-    printf '%s %s %s %s %s 5 - %s %s\n' "$native_section" "$1" "$2" "$3" "$4" "${5:--}" "${ratio%x}" >>"$tmp/rows"
-}
-refused_row() { printf 'native_refused %s - - - -\n' "$1" >>"$tmp/rows"; }
 if [ "$native" = yes ]; then
     native_rows "$tmp/blade_rel" 1 "$native_mode" >"$tmp/native"
     [ ! -s "$tmp/native" ] || die 'unexpected output from native tools'
+    if [ "$native_mode" = build ]; then
+        count checked checksums_verified "$passed"
+        count checked audit_refusals "$refused"
+    fi
 fi
 
 if [ "$wasm" = yes ]; then
@@ -258,56 +256,13 @@ if [ "$wasm" = yes ]; then
     ' <"$tmp/wasm" >>"$tmp/rows"
 fi
 
-# Keep the original seven CSV columns first. Counts represent contracts,
-# modules or physical lines, not bytes or timings. Missing JSON values are null.
-columns='section name bytes ms checksum samples cpu count fixed_point gcc_O3_ms speedup clang_Oz_bytes'
-row='%-13s %-23s %8s %8s %13s %16s %7s'
-case $format in
-    json) printf '[' ;;
-    csv) (set -- $columns; IFS=,; printf '%s\n' "$*") ;;
-    table)
-        printf 'Blade scoreboard  CPU: %s  Dev/Release fixed points: exact' "$cpu"
-        if [ "$native" = yes ]; then printf '  Native: %s' "$native_label"; fi
-        printf '\n'
-        printf "$row" section name count bytes ms checksum samples
-        if [ "$compare" = yes ]; then printf ' %13s %9s' gcc-O3-ms speedup; fi
-        if [ "$wasm" = yes ]; then printf ' %14s' clang-Oz-bytes; fi
-        printf '\n' ;;
-esac
-sep=
-while read -r section name bytes elapsed hash n total gcc ratio clang; do
-    if [ "$format" = table ]; then
-        printf "$row" "$section" "$name" "${total:--}" "$bytes" "$elapsed" "$hash" "$n"
-        if [ "$compare" = yes ]; then
-            case $ratio in ''|-) ratio=- ;; *) ratio=${ratio}x ;; esac
-            printf ' %13s %9s' "${gcc:--}" "$ratio"
-        fi
-        if [ "$wasm" = yes ]; then printf ' %14s' "${clang:--}"; fi
-        printf '\n'
-        continue
-    fi
-    fixed=-
-    if [ "$section" = self_compile ]; then fixed=true; fi
-    set -- "$section" "$name" "$bytes" "$elapsed" "$hash" "$n" "$cpu" "$total" \
-        "$fixed" "$gcc" "$ratio" "$clang"
-    if [ "$format" = json ]; then printf '%s\n  {' "$sep"; sep=,; fi
-    comma=
-    for key in $columns; do
-        value=$1; shift
-        if [ "$value" = - ]; then value=; fi
-        if [ "$format" = json ]; then
-            case $key in
-                section|name|checksum|cpu) if [ -n "$value" ]; then value="\"$value\""; fi ;;
-            esac
-            printf '%s"%s":%s' "$comma" "$key" "${value:-null}"
-        else
-            printf '%s%s' "$comma" "$value"
-        fi
-        comma=,
-    done
-    if [ "$format" = json ]; then printf '}'; else printf '\n'; fi
-done <"$tmp/rows"
-if [ "$format" = json ]; then printf '\n]\n'; fi
+render "$format" "$wasm"
+if [ "$format" = table ]; then
+    printf 'Blade scoreboard  CPU: %s  Dev/Release fixed points: exact' "$cpu"
+    if [ "$native" = yes ]; then printf '  Native: %s' "$native_label"; fi
+    printf '\n'
+fi
+cat "$tmp/report"
 if [ "$format" = table ]; then
     if [ "$native" = yes ]; then printf '%s\n' "$native_summary"; fi
     if [ "$wasm" = yes ]; then printf 'V8: 8/8 checksums and stage-0/Dev/Release encodings verified\n'; fi

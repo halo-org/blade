@@ -123,11 +123,34 @@ validate <"$d/output"
 # so the schema test doesn't need GCC or the full suite's 800 MB input.
 fixture=$d/bench/blade
 mkdir -p "$fixture"
-cp bench/run_native.sh bench/metrics.sh "$d/bench/"
+cp bench/run_native.sh bench/metrics.sh bench/metrics.blade "$d/bench/"
+ln -s "$PWD/src" "$d/src"
 cp bench/blade/checksums.txt bench/blade/mini_compile.blade "$fixture/"
 ln -s "$PWD/bench/blade/native" "$fixture/native"
 ln -s "$PWD/bench/blade/lib" "$fixture/lib"
 case $bin in /*) cc=$bin/blade_rel ;; *) cc=$PWD/$bin/blade_rel ;; esac
+# Exercise whole records without a C compiler, scheduler noise or a large input.
+metrics=$d/metrics
+"$cc" build --std bench/metrics.blade bench/blade/lib/timing.blade -o "$metrics"
+verify_both 0 "$metrics"
+[ "$("$metrics" median 8 4 1 4 7 5)" = 5 ]
+[ "$("$metrics" batch 16 2 100 124 200 248)" = 0.000003 ]
+expect_status 1 "$metrics" batch 16 1 9 8 2>"$d/log"
+hash=00000000c54602aa
+trial() { "$metrics" native native_build simd_dot "$hash" 123 1 "$1" >"$d/output"; }
+printf 'simd_dot ms=0.000016 %s\n\0simd_dot,gcc-O3,10,items/s,%s,0.000003,1.0,456,0\n\0' \
+    "$hash" "$hash" | trial yes
+grep -Fxq "native_build simd_dot 123 0.000016 $hash 5 - 0.000003 0.188" "$d/output"
+"$metrics" render csv unpinned yes no <"$d/output" >"$d/csv"
+grep -Fxq "native_build,simd_dot,123,0.000016,$hash,5,unpinned,,,0.000003,0.188," "$d/csv"
+record="simd_dot ms=0.000001 $hash"
+for bad in "$record" "$record\n" "$record\n\n\0" "$record\n\0$record\n\0" \
+    "other ms=0.000001 $hash\n\0" "simd_dot ms=0.000000 $hash\n\0" \
+    "simd_dot ms=01.234567 $hash\n\0" "simd_dot ms=0.12345 $hash\n\0"; do
+    printf '%b' "$bad" | expect_status 1 trial no 2>"$d/log"
+    [ ! -s "$d/output" ]
+done
+
 native() { BLADE_REL=$cc stripped "$d/bench/run_native.sh" --trials 1 --workload "$@" >"$d/output"; }
 for mode in raw checked; do
     set -- mini_compile

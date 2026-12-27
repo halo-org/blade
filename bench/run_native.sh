@@ -39,21 +39,10 @@ pin_cpu
 mkdir -p build
 workspace build bench
 
-row='%-14s %10s %13s %16s'
-if [ "$compare" = yes ]; then
-    row="$row %13s %9s"
-fi
-native_row() { printf "$row\n" "$@" >>"$tmp/rows"; }
-refused_row() {
-    set -- "$1" refused - -
-    if [ "$compare" = yes ]; then set -- "$@" - -; fi
-    native_row "$@"
-}
-native_rows "$compiler" "$trials" "$native_mode" "$workload" >"$tmp/extra"
+build_timer "$compiler" "$tmp/metrics" >"$tmp/extra"
+native_rows "$compiler" "$trials" "$native_mode" "$workload" >>"$tmp/extra"
 [ ! -s "$tmp/extra" ] || die 'unexpected output from native tools'
+render native no
 printf 'CPU: %s  Trials: %s (5 timed samples each)  Native: %s\n' "$cpu" "$trials" "$native_label"
-set -- workload ELF-bytes Blade-ms checksum
-if [ "$compare" = yes ]; then set -- "$@" gcc-O3-ms speedup; fi
-printf "$row\n" "$@"
-cat "$tmp/rows"
+cat "$tmp/report"
 printf '%s\n' "$native_summary"
