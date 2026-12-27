@@ -210,9 +210,9 @@ audits() {
         'strict_exports strict_loops strict_images strict_runs strict_controls'
     run 'compiler contracts' 'exported_contracts stage0_stack_checks contract_negative_controls' \
         ./test/blade/check_contracts.sh
-    run 'release intrinsics' 'fast_checks fast_controls' ./test/blade/check_fast.sh build/blade_rel
+    native fast 'release intrinsics' 'fast_checks fast_controls'
     run 'release loops' 'loop_checks loop_controls' ./test/blade/check_loops.sh build/blade_rel
-    run 'optimizer edges' 'opt_edge_checks opt_edge_controls' ./test/blade/check_opt_edges.sh build/blade_rel
+    native opt_edges 'optimizer edges' 'opt_edge_checks opt_edge_controls'
 }
 
 caches() {
@@ -226,7 +226,7 @@ replay() {
     run 'compiler size and audit' 'report_rows report_controls' ./bench/check_report.sh --check build
     run 'ELF profile' 'profile_rows profile_controls' ./test/blade/check_elf_profile.sh
     run 'native ELF audit' native_audit_checks ./test/native_elf_audit.sh build
-    check width_guard 'integer widths' width_checks
+    native width_guard 'integer widths' width_checks
     check tval_units 'native audit units' tval_unit_checks
     check verify_sweep 'native audit sweep' 'certified_images gap_cases tampered_images'
     check grammar_table 'grammar tables' 'grammar_bytes grammar_controls'
@@ -341,7 +341,7 @@ if [ "${1:-}" = --full ]; then
     for suite in diagnostics cli_errors; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
-    for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases; do
+    for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases; do
         while IFS='|' read -r suite fields; do
             case $suite in ''|'#'*) continue ;; esac
             if [ ! -f "$tmp/$suite.ran" ]; then

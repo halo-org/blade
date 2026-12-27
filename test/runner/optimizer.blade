@@ -1,0 +1,287 @@
+(module OptimizerCases
+  (export optimizer)
+  (import Process NativeTest LibraryCases Workspace Fixtures)
+
+  (fn widths (params (s (ref Launch)) (modes (slice u8))) u64
+    (uses linux (write s) (read modes))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (call fixtures s "test/runner/optimizer.sources")
+      (let out (path s "@/image"))
+      (var checks u64 0)
+      (var cases Cursor (Cursor (load "test/runner/optimizer.widths")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (split (ref cases) 10)))
+          (let status (decimal (next-item (ref row))))
+          (let ty (next-item (ref row)))
+          (let prefix
+            "(module Widths\n  (export main)\n  (import)\n  (const Wide u64 1)\n  (const Limit u32 127)\n  (fn f (params (x ")
+          (let body-text
+            ") (a u32) (b u64) (n u64) (t bool)) u64\n    (bounds (stack 1024) (steps 65535))\n    (body (let v ")
+          (let suffix
+            ") (return 0)))\n  (fn main (params) u64 (bounds (stack 2048) (steps 999999))\n    (body (return (f 1 2 3 4 false)))))\n")
+          (call save
+            (path s "@/probe")
+            (join (join prefix ty) (join body-text (join row.data suffix))))
+          (for i 0 2
+            (body
+              (let cc (select (== i 0) dev release))
+              (var tiers Cursor (Cursor modes))
+              (while (> (len tiers.data) 0)
+                (decreases (len tiers.data))
+                (body
+                  (let command (args cc (next-item (ref tiers))))
+                  (call remove out)
+                  (call execute s (args command "@/probe -o @/image") status)
+                  (if (== status 0)
+                    (body
+                      (call fresh s out)
+                      (call execute s "@/image" 0))
+                    (body
+                      (call no-output s out)
+                      (call require s
+                        (has s.errors
+                          "error[E028]: narrow integer operand, use explicit cast")
+                        row.data)))
+                  (set! checks (+ checks 1))))))))
+
+      (for i 0 2
+        (body
+          (let cc (select (== i 0) dev release))
+          (for j 0 2
+            (body
+              (let tier (select (== j 0) "dev" "release"))
+              (call build-image s
+                (args cc (join "--mode=" (args tier "@/pack"))) "@/image")
+              (call execute s "@/image" 0)
+              (call remove (path s "@/lit"))
+              (call remove (path s "@/lit.btv"))
+              (call execute s (args cc (args tier "@/literal @/lit @/lit.btv")) 0)
+              (call fresh s (path s "@/lit.btv"))
+              (call execute s "@/lit" 1)
+              (set! checks (+ checks 2))))))
+
+      (return checks)))
+
+  (fn edges (params (s (ref Launch)) (modes (slice u8))) u64
+    (uses linux (write s) (read modes))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let file "test/blade/opt_edge_cases.blade")
+      (call canonical s file)
+      (let stores (hex-bytes "488945f8488945f0488945e8"))
+      (let size (+ (* 18 18 16) (* 66 5 100) 4))
+      (var checks u64 0)
+      (var controls u64 0)
+      (var reference (slice u8) "")
+      (var tiers Cursor (Cursor modes))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (call build-image s (args release (args tier file)) "@/test")
+          (when (not (same tier "--mode=release"))
+            (body
+              (call execute s "build/blade_rel verify @/test" 0)
+              (set! checks (+ checks 1))))
+          (when (or (same tier "build") (same tier "--mode=dev"))
+            (body
+              (call need
+                (has (load (path s "@/test")) stores)
+                "expected three adjacent word stores")
+              (set! checks (+ checks 1))))
+          (call execute s "@/test" 0)
+          (call require s (== (len s.output) size) "edge log length")
+          (if (same tier "build")
+            (body
+              (set! reference (join s.output "")))
+            (body
+              (call require s (same s.output reference) "edge logs differ")
+              (set! checks (+ checks 1))))
+          (var probes Cursor
+            (Cursor
+              "div-zero rem-zero min-div-neg-one shl32 shr63 shl64 short-input short-output short-alias empty-scan radix-overflow missing-stop index-end index-underflow array-end array-negative array-high large-end"))
+          (var command (slice u8) "@/test")
+          (while (> (len probes.data) 0)
+            (decreases (len probes.data))
+            (body
+              (set! command (args command (next-item (ref probes))))
+              (call execute s command 255)
+              (call require s (== (len s.output) 0) "output on trap")
+              (set! controls (+ controls 1))))
+
+          (call execute s (args command "extra") 1)
+          (set! checks (+ checks 2))))
+
+      (call need (== controls 72) "missing optimizer boundary")
+      (call metric "opt_edge_controls=" controls)
+      (call write 1 " ")
+      (return checks)))
+
+  (fn fast-log (params (s (ref Launch)) (libs (slice u8)) (tier (slice u8))) (slice u8)
+    (uses linux (write s) (read libs tier))
+    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
+
+    (body
+      (let files (args "@/sort.blade @/sha.blade test/blade/fast_ops.blade" libs))
+      (call build-image s (args release (args tier files)) "@/check")
+      (call execute s "@/check" 0)
+      (call require s (== (len s.output) 4096) "fast operation trace length")
+      (return (join s.output ""))))
+
+  (fn cache (params (s (ref Launch)) (libs (slice u8))) u64
+    (uses linux (write s) (read libs))
+    (bounds (stack 131072) (heap 67108864) (steps 1152921504606846976))
+
+    (body
+      (let dir (path s "@/lib"))
+      (call directory dir)
+      (var files Cursor (Cursor libs))
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (let file (next-item (ref files)))
+          (call save (join dir (rest file (len "bench/blade/lib"))) (load file))))
+
+      (let local-files (sources dir "" ".blade"))
+      (var checks u64 0)
+      (for i 0 2
+        (body
+          (let name (select (== i 0) "quicksort.blade" "sha256.blade"))
+          (let local (join "@/" name))
+          (call save (path s local) (load (join "bench/blade/" name)))
+          (let driver (path s "@/driver.blade"))
+          (call remove driver)
+          (call save driver (load (join "bench/blade/native/" name)))
+          (let command
+            (args "build/blade_rel --mode=release --cache"
+              (args local (args driver local-files))))
+          (call build-image s command "@/cold")
+          (call build-image s command "@/warm")
+          (call require s (exact-line s.errors (args "cache hit:" (path s local))) name)
+          (call same-file s "@/cold" "@/warm")
+          (set! checks (+ checks 2))))
+
+      (return checks)))
+
+  (fn trap-cases (params (s (ref Launch)) (libs (slice u8))) u64
+    (uses linux (write s) (read libs))
+    (bounds (stack 131072) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let prefix
+        "(module Trap (export main) (import QuickSort Sha256 ror32 be32)\n  (fn main (params) u64 (uses linux) (bounds (stack 8192) (heap 0) (steps 200000))\n    (body (var s (array u32 8)) (var b (array u8 64)) (var a (array u64 16))\n          ")
+      (let command
+        (args "build/blade_rel --mode=release @/sort.blade @/sha.blade @/trap.blade"
+          libs))
+      (var cases Cursor (Cursor (load "test/runner/optimizer.traps")))
+      (var controls u64 0)
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (let stmt (split (ref cases) 10))
+          (call save
+            (path s "@/trap.blade")
+            (join prefix (join stmt " (return 0))))\n")))
+          (call build-image s command "@/check")
+          (call execute s "@/check" 255)
+          (set! controls (+ controls 1))))
+
+      (call need (== controls 10) "missing intrinsic trap")
+      (return controls)))
+
+  (fn fast (params (s (ref Launch)) (modes (slice u8))) u64
+    (uses linux (write s) (read modes))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (var tiers Cursor (Cursor modes))
+      (while (> (len tiers.data) 0)
+        (decreases (len tiers.data))
+        (body
+          (let tier (next-item (ref tiers)))
+          (let compiler (args release tier))
+          (when (or (same tier "build") (same tier "--mode=release"))
+            (body
+              (call build-image s
+                (args compiler
+                  "bench/blade/quicksort.blade bench/blade/lib/random64.blade bench/blade/lib/fold.blade test/blade/quicksort_ranges.blade")
+                "@/ranges")
+              (call execute s "@/ranges" 0)))
+          (call build-image s (args compiler "test/blade/byte_sets.blade") "@/sets")
+          (call execute s "@/sets" 0)))
+
+      (let libs (sources "bench/blade/lib" "" ".blade"))
+      (let sha (path s "@/sha.blade"))
+      (let sort (path s "@/sort.blade"))
+      (call save sha
+        (edit-source
+          (source "bench/blade/sha256.blade") "*" "(export digest benchmark)"
+          "(export digest benchmark initial K compress)"))
+      (call save sort
+        (edit-source
+          (source "bench/blade/quicksort.blade") "*" "(export benchmark sort_range)"
+          "(export benchmark sort_range split)"))
+      (let reference (fast-log s libs "--mode=dev"))
+      (call need
+        (same reference (fast-log s libs "--mode=release")) "intrinsic mismatch")
+      (let traps (trap-cases s libs))
+      (let quicksort (source sort))
+      (call save
+        (path s "@/wrong.blade")
+        (edit-source quicksort "*" "(pivot u64)" "(pivot u32)"))
+      (call execute s
+        (args
+          "build/blade_rel --mode=release @/wrong.blade bench/blade/native/quicksort.blade"
+          (args libs "-o @/bad")) 21)
+      (call no-output s (path s "@/bad"))
+      (let plain-sort (edit-source quicksort "*" "(meta intrinsic split-lt-u64)" "-"))
+      (let plain-sha
+        (edit-source (source sha) "*" "ct true intrinsic sha256-block" "ct true"))
+      (call save sort plain-sort)
+      (call save sha plain-sha)
+      (call need
+        (and (same plain-sort (load sort)) (same plain-sha (load sha)))
+        "unchanged fixture")
+      (call need (same reference (fast-log s libs "--mode=release")) "scalar mismatch")
+      (call metric "fast_controls=" (+ traps 1))
+      (call write 1 " ")
+      (let ranges (* 3 65))
+      (let sets (* 13 256))
+      (let operations (* 3 (+ (* 5 258) 2)))
+      (let blocks (* 2 128))
+      (return (+ ranges sets operations blocks (cache s libs)))))
+
+  (fn optimizer (params (s (ref Launch)) (name (slice u8))) bool
+    (uses linux (write s) (read name))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var row Cursor (Cursor (lookup "test/runner/optimizer.cases" name)))
+      (when (== (len row.data) 0) (body (return false)))
+      (let expected (decimal (split (ref row) 124)))
+      (var checks u64 0)
+      (var label (slice u8) "")
+      (cond
+        (on (same name "width_guard")
+          (body
+            (set! checks (widths s row.data))
+            (set! label "width_checks=")))
+        (on (same name "opt_edges")
+          (body
+            (set! checks (edges s row.data))
+            (set! label "opt_edge_checks=")))
+        (on (same name "fast")
+          (body
+            (set! checks (fast s row.data))
+            (set! label "fast_checks=")))
+        (body
+          (call need false name)))
+      (call need (== checks expected) name)
+      (call metric label checks)
+      (call write 1 "\n")
+      (return true))))

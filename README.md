@@ -150,9 +150,10 @@ diagnostics from deliberate failures and a final `PASS`.
 
 After bootstrap, compile the native runner to rerun a single
 [library](test/runner/library.cases), [cryptography](test/runner/crypto.cases)
-or [system](test/runner/system.cases) suite. Pass its name (the first
-column) and a new scratch directory. The [diagnostics](test/runner/diagnostics.cases)
-and [CLI exit checks](test/runner/cli.errors) use the same runner:
+[system](test/runner/system.cases) or [optimizer](test/runner/optimizer.cases)
+suite. Pass its name (the first column) and a new scratch directory. The
+[diagnostics](test/runner/diagnostics.cases) and [CLI exit checks](test/runner/cli.errors)
+use the same runner:
 
 ```sh
 build/blade_rel build src/lex.blade src/parse.blade src/std/io.blade \
