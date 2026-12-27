@@ -16,25 +16,5 @@ die() { printf 'dst: %s\n' "$*" >&2; exit 1; }
 cpu=${CPU:-auto}
 pin_cpu
 check_workspace build/dst-bench.XXXXXXXX
-scratch=$d
-build_timer build/blade_rel "$scratch/timer"
-
-# The benchmark writes a single little-endian u64. Check the warmup against
-# the expected value, then compare every timed run with that exact output.
-checksum=298109
-write_words "$checksum" 0 >"$scratch/expected"
-build/dst-release bench >"$scratch/warmup"
-cmp "$scratch/expected" "$scratch/warmup"
-set --
-while [ "$#" -lt 7 ]; do
-    start=$("$scratch/timer")
-    build/dst-release bench >"$scratch/run"
-    end=$("$scratch/timer")
-    [ "$end" -gt "$start" ]
-    cmp "$scratch/warmup" "$scratch/run"
-    set -- "$@" "$((end - start))"
-done
-median=$(median_ns "$@")
-steps=$((65536 * 64))
-printf 'cpu=%s steps_per_round=%d rounds=%d checksum=%s median_ns=%d sim_steps_per_sec=%d\n' \
-    "$cpu" "$steps" "$#" "$checksum" "$median" "$((steps * 1000000000 / median))"
+build_control build/blade_rel "$d/bench" bench/blade/lib/timing.blade bench/dst_driver.blade
+"$d/bench" "$d" "$cpu"

@@ -22,12 +22,6 @@ workspace() {
     [ "$interrupted" -eq 0 ] || exit 1
 }
 
-# Require canonical decimals small enough for signed shell arithmetic.
-uint() {
-    case $1 in ''|0?*|*[!0-9]*) return 1 ;; esac
-    [ "${#1}" -le 18 ]
-}
-
 # Auto pinning is optional. An explicit CPU request must succeed.
 pin_cpu() {
     case $cpu in
@@ -45,45 +39,9 @@ pin_cpu() {
     esac
 }
 
-# The same checked helper clocks the compiler and validates kernel records.
-build_timer() {
-    metrics=$2
-    "$1" build --std bench/metrics.blade bench/blade/lib/timing.blade -o "$metrics"
-}
-
 build_control() {
     cc=$1 dest=$2; shift 2
     "$cc" build --std test/blade/support.blade test/runner/process.blade \
         test/runner/fixtures.blade test/runner/workspace.blade test/runner/boot_files.blade \
         test/runner/tree.blade bench/control.blade "$@" -o "$dest"
-}
-
-median_ns() { "$metrics" median "$@"; }
-
-# BLADETV1 has no names. Derive labels from canonical declarations, not
-# the audit stream, and use them only for byte-identical self-compiles.
-compiler_names() {
-    for file in src/*.blade; do
-        grep -e '^(module ' -e '^  (fn ' "$file" || return 1
-    done >"$tmp/decls" || return 1
-    while read -r tag name rest; do
-        case $tag in
-            '(module') module=$name ;;
-            '(fn') printf '%s.%s\n' "$module" "$name" || return 1 ;;
-        esac
-    done <"$tmp/decls"
-}
-
-label() {
-    uint "$id" && [ "$id" -gt 0 ] && [ "$id" -le "$#" ] || return 1
-    shift "$((id - 1))"
-    printf '%s\n' "$1"
-}
-
-self_profile() {
-    compiler=$1 mode=$2 image=$3
-    shift 3
-    "$compiler" --internal-"$mode" src/*.blade -o "$tmp/self-$mode"
-    cmp "$image" "$tmp/self-$mode" >&2
-    "$tmp/profile" "$image" "$@" >"$tmp/$mode"
 }

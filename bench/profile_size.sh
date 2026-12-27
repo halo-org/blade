@@ -33,31 +33,12 @@ if [ -n "$elf" ]; then
     exit 0
 fi
 
-self_profile "$cc" dev "$bin/blade1" "$@"
-self_profile "$cc" release "$cc" "$@"
-names=$(compiler_names)
-# Blade identifiers contain neither whitespace nor shell glob characters.
-limit=20
-if [ "$#" -eq 1 ]; then limit=4096; fi
-set -f
-set -- $names
-if [ "$#" -lt "$limit" ]; then limit=$#; fi
+# BLADETV1 has no names. Only label exact self-compiles, in declaration order.
 for mode in dev release; do
-    image=$label_dir/blade1
-    if [ "$mode" = release ]; then image=$label_dir/blade_rel; fi
-    {
-        read -r summary
-        case $summary in *" fn_count=$# "*) ;; *) echo 'Source count mismatch' >&2; exit 1 ;; esac
-        read -r columns
-        [ "$columns" = 'rank id start size declared_stack' ]
-        rows=0
-        printf '%s %s\n%s function\n' "$image" "$summary" "$columns"
-        while read -r rank id start size stack; do
-            rows=$((rows+1))
-            [ "$rank" = "$rows" ]
-            printf '%4d %3d %6d %4d %14d ' "$rank" "$id" "$start" "$size" "$stack"
-            label "$@"
-        done
-        [ "$rows" -eq "$limit" ]
-    } <"$tmp/$mode"
+    case $mode in dev) image=$bin/blade1 ;; release) image=$cc ;; esac
+    "$cc" --internal-"$mode" src/*.blade -o "$tmp/self"
+    cmp "$image" "$tmp/self" >&2
+    "$tmp/profile" "$image" "$@" >"$tmp/$mode"
 done
+build_control "$cc" "$tmp/report" bench/report_driver.blade
+"$tmp/report" labels "$label_dir" "$tmp/dev" "$tmp/release" "$@"

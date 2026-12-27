@@ -36,16 +36,6 @@ verify_both() (
     done
 )
 
-# Keep NUL bytes out of shell variables. Check the encoder separately from
-# the write so a failed substitution cannot look like a valid empty prefix.
-write_words() {
-    for word do
-        octets=$(printf '\\0%03o' "$((word & 255))" "$(((word >> 8) & 255))" \
-            "$(((word >> 16) & 255))" "$(((word >> 24) & 255))") || exit $?
-        printf '%b' "$octets" || exit $?
-    done
-}
-
 # A dangling symlink still counts as a published output.
 no_output() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 
