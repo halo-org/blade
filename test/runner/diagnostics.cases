@@ -1042,3 +1042,257 @@ initializer literal out of range
 literal invalid (module U (export main) (import) (struct R (v u64)) (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192)) (body (let (mut x) (type (array R 3))) (set! (at x 1 oops) 4) (at x 1 v))))
 case binding-unknown 23 build --nonfunc @/invalid -o @/out.elf
 unknown field 'oops'
+
+# Product patterns introduce neither heap objects nor extra projections.
+file product
+(module Pattern
+  (export main)
+  (import)
+
+  (struct Pair
+    (a u64)
+    (b u64))
+
+  (struct Parts
+    (first Pair)
+    (second Pair))
+
+  (enum Maybe u8
+    (None 0)
+    (Some 1 Pair))
+
+  (fn sum (params ((x y) Pair)) u64
+    (bounds (stack 2048) (steps 2048))
+
+    (body
+      (+ x y)))
+
+  (fn decode (params (value Maybe)) u64
+    (bounds (stack 2048) (steps 2048))
+
+    (body
+      (match value
+        (case (Some (u v)) (+ u v))
+        (case None 0))))
+
+  (fn main (params) u64
+    (bounds (stack 8192) (steps 16384))
+
+    (body
+      (let p (Pair 1 2))
+      (let (x y) p)
+      (let ((mut z) _) (Pair 3 4))
+      (set! z (+ z 1))
+      (let ((left _) (_ right)) (Parts (Pair 5 6) (Pair 7 8)))
+      (+ x y z left right (sum (Pair 9 10)) (decode (Some (Pair 1 2)))))))
+END
+file by-hand
+(module Pattern
+  (export main)
+  (import)
+
+  (struct Pair
+    (a u64)
+    (b u64))
+
+  (struct Parts
+    (first Pair)
+    (second Pair))
+
+  (enum Maybe u8
+    (None 0)
+    (Some 1 Pair))
+
+  (fn sum (params (pair Pair)) u64
+    (bounds (stack 2048) (steps 2048))
+
+    (body
+      (let x pair.a)
+      (let y pair.b)
+      (+ x y)))
+
+  (fn decode (params (value Maybe)) u64
+    (bounds (stack 2048) (steps 2048))
+
+    (body
+      (match value
+        (case (Some payload)
+          (body
+            (let u payload.a)
+            (let v payload.b)
+            (+ u v)))
+        (case None 0))))
+
+  (fn main (params) u64
+    (bounds (stack 8192) (steps 16384))
+
+    (body
+      (let p (Pair 1 2))
+      (let x p.a)
+      (let y p.b)
+      (let z0 (Pair 3 4))
+      (let (mut z) z0.a)
+      (set! z (+ z 1))
+      (let parts (Parts (Pair 5 6) (Pair 7 8)))
+      (let left parts.first.a)
+      (let right parts.second.b)
+      (+ x y z left right (sum (Pair 9 10)) (decode (Some (Pair 1 2)))))))
+END
+canonical @/product
+positive 42 build --nonfunc @/product
+run 0 build/blade_rel verify @/out.elf
+run 0 build/blade_rel build --nonfunc @/by-hand -o @/checked-manual
+run 0 build/blade_rel build --nonfunc @/product -o @/checked-pattern
+identical @/checked-manual @/checked-pattern
+run 42 @/checked-pattern
+run 0 build/blade_rel --mode=dev @/by-hand -o @/dev-manual
+run 0 build/blade_rel --mode=dev @/product -o @/dev-pattern
+identical @/dev-manual @/dev-pattern
+run 42 @/dev-pattern
+run 0 build/blade_rel --mode=release @/by-hand -o @/release-manual
+run 0 build/blade_rel --mode=release @/product -o @/release-pattern
+identical @/release-manual @/release-pattern
+run 42 @/release-pattern
+
+file once
+(module Once (export main) (import)
+  (struct Pair (a u64) (b u64))
+  (struct State (calls u64))
+  (fn next (params (s (mut-ref State))) Pair
+    (bounds (stack 128) (steps 512))
+    (body (set! s.calls (+ s.calls 1)) (Pair s.calls s.calls)))
+  (fn main (params) u64 (bounds (stack 2048) (steps 2048))
+    (body (let (mut s) (type State (State 0)))
+          (let (x y) (next (mut-ref s))) (+ x y s.calls))))
+END
+positive 3 build --nonfunc @/once
+run 0 build/blade_rel verify @/out.elf
+
+file pattern-params
+(module P (export main) (import)
+  (struct Pair (a u64) (b u64))
+  (struct Both (first Pair) (last Pair))
+  (fn sum (params (((a _) (_ b)) Both)) u64 (body (+ a b)))
+  (fn main (params) u64
+    (body (let p (Pair 20 22)) (let (_ _) p) (let (p q) p)
+          (let (l r) (type Pair (Pair p q))) (sum (Both (Pair l 0) (Pair 0 r))))))
+END
+positive 42 build --nonfunc @/pattern-params
+run 0 build/blade_rel verify @/out.elf
+
+file sealed
+(module Sealed (export Pair pair) (import)
+  (struct Pair (secret u64) (other u64))
+  (fn pair (params) Pair (bounds (stack 256) (steps 256)) (body (Pair 20 22))))
+END
+file opened
+(module Sealed (export Pair pair) (import)
+  (struct Pair (open-record) (secret u64) (other u64))
+  (fn pair (params) Pair (bounds (stack 256) (steps 256)) (body (Pair 20 22))))
+END
+file user
+(module Client (export main) (import Sealed)
+  (fn main (params) u64 (body (let (x y) (pair)) (+ x y))))
+END
+case sealed-let 23 build --nonfunc @/user @/sealed -o @/out.elf
+private record representation;only available inside its module
+absent secret;other;available fields
+positive 42 build --nonfunc @/user @/opened
+run 0 build/blade_rel verify @/out.elf
+file user
+(module Client (export main) (import Sealed)
+  (fn main (params) u64 (body (let (_ _) (pair)) 42)))
+END
+case sealed-discard 23 build --nonfunc @/user @/sealed -o @/out.elf
+private record representation;only available inside its module
+absent secret;other;available fields
+positive 42 build --nonfunc @/user @/opened
+run 0 build/blade_rel verify @/out.elf
+file user
+(module Client (export main) (import Sealed)
+  (fn sum (params ((x y) Pair)) u64 (body (+ x y))) (fn main (params) u64 (body (sum (pair)))))
+END
+case sealed-param 23 build --nonfunc @/user @/sealed -o @/out.elf
+private record representation;only available inside its module
+absent secret;other;available fields
+positive 42 build --nonfunc @/user @/opened
+run 0 build/blade_rel verify @/out.elf
+file user
+(module Client (export main) (import Sealed)
+  (enum Opt u8 (Some 1 Pair) (None 0)) (fn main (params) u64 (body (match (Some (pair)) (case (Some (a b)) (+ a b)) (case None 0)))))
+END
+case sealed-payload 23 build --nonfunc @/user @/sealed -o @/out.elf
+private record representation;only available inside its module
+absent secret;other;available fields
+positive 42 build --nonfunc @/user @/opened
+run 0 build/blade_rel verify @/out.elf
+file user
+(module Client (export main) (import Sealed)
+  (struct Nest (a Pair) (b u64)) (fn main (params) u64 (body (let ((x y) _) (Nest (pair) 0)) (+ x y))))
+END
+case sealed-nested 23 build --nonfunc @/user @/sealed -o @/out.elf
+private record representation;only available inside its module
+absent secret;other;available fields
+positive 42 build --nonfunc @/user @/opened
+run 0 build/blade_rel verify @/out.elf
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let (x y z) (Pair 20 22)) x)))
+case pattern-arity 25 build --nonfunc @/invalid -o @/out.elf
+record pattern arity mismatch
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let (_ _ _) (Pair 20 22)) 42)))
+case pattern-discard-arity 25 build --nonfunc @/invalid -o @/out.elf
+record pattern arity mismatch
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let (x y) 42) x)))
+case pattern-scalar 25 build --nonfunc @/invalid -o @/out.elf
+cannot access field on non-struct type
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let ((x y) _) (Pair 20 22)) x)))
+case pattern-nested 25 build --nonfunc @/invalid -o @/out.elf
+cannot access field on non-struct type
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let (a a) (Pair 20 22)) a)))
+case pattern-duplicate 4 build --nonfunc @/invalid -o @/out.elf
+duplicate binder in product pattern
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let (p.a b) (Pair 20 22)) b)))
+case pattern-name 4 build --nonfunc @/invalid -o @/out.elf
+pattern binders must be simple names
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let ((mut _) b) (Pair 20 22)) b)))
+case pattern-mut-discard 4 build --nonfunc @/invalid -o @/out.elf
+cannot mutate a discarded binding
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (let (a b) (Pair 20 22)) (set! a b) a)))
+case pattern-write 24 build --nonfunc @/invalid -o @/out.elf
+cannot write to an immutable local
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Some _) 1) (case (Some p) 2) (case None 0)))))
+case pattern-duplicate-tag 36 build --nonfunc @/invalid -o @/out.elf
+duplicate 'match' arm
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Some _) 1) (case (None x) 0)))))
+case pattern-empty-tag 36 build --nonfunc @/invalid -o @/out.elf
+unit enum variant cannot bind a payload variable
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Some (a b)) (+ a b))))))
+case pattern-incomplete 36 build --nonfunc @/invalid -o @/out.elf
+non-exhaustive 'match'
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Other _) 1) (case None 0)))))
+case pattern-unknown-tag 23 build --nonfunc @/invalid -o @/out.elf
+unknown variant 'Other'
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Some x y) (+ x y)) (case None 0)))))
+case pattern-malformed 4 build --nonfunc @/invalid -o @/out.elf
+expected (case (Tag pattern) expression)
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Some (a a)) a) (case None 0)))))
+case pattern-payload 4 build --nonfunc @/invalid -o @/out.elf
+duplicate binder in product pattern
+literal invalid (module P (export main) (import) (struct Pair (a u64) (b u64)) (enum Opt u8 (None 0) (Some 1 Pair)) (fn main (params) u64 (body (match (Some (Pair 20 22)) (case (Some p) (body (set! p.a 2) p.a)) (case None 0)))))
+case pattern-mut-payload 24 build --nonfunc @/invalid -o @/out.elf
+cannot write to an immutable local
+file invalid
+(module P (export main) (import)
+  (struct Pair (x u64) (y u64))
+  (fn sum (params ((a b) Pair) (a u64)) u64 (body (+ a b)))
+  (fn main (params) u64 (body 0)))
+END
+case pattern-duplicate-param 4 build --nonfunc @/invalid -o @/out.elf
+duplicate parameter binder
+file invalid
+(module P (export main) (import)
+  (struct Pair (x u64) (y u64))
+  (fn choose (params ((a b) Pair)) u64 (ct) (body (if (> a 0) a b)))
+  (fn main (params) u64 (body (choose (Pair 42 43)))))
+END
+case pattern-secret 8 build --nonfunc @/invalid -o @/out.elf
+secret-dependent;native verification failed

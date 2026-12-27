@@ -78,15 +78,32 @@ steps; its last expression supplies the branch value.
 ```lisp
 (let sign (if negative 1 0))
 (let width (cond (on (< n 128) 1) (on (< n 16384) 2) 3))
-(let value (match option (case Empty 0) (case Full x (body x))))
+(let value (match option (case Empty 0) (case (Full x) x)))
 (set! (at buffer i) value)
 (advance cursor)
 ```
 
-A payload arm binds its value before the `body`. Name every variant once.
+Name every variant once. A payload arm binds its value only on a match.
 The indexed `set!` is equivalent to `(put buffer i value)`. A call such as
 `(advance cursor)` can stand on its own when it returns `unit`. Use the
 explicit `call` form to discard a non-unit result.
+
+### Unpack a record
+
+In native functions, use the same pattern in a `let`, a parameter or a
+variant payload. For `(struct Pair (x u64) (y u64))`:
+
+```lisp
+(let (a b) (Pair 20 22))
+(fn sum (params ((a b) Pair)) u64 (body (+ a b)))
+(match option (case Empty 0) (case (Full (a b)) (+ a b)))
+```
+
+Give one binding per field in declaration order. Skip a field with `_` or
+use `(mut name)` to change a local copy. Patterns nest: `((a _) (_ b))`
+selects the first and last values from a record of two pairs. The compiler
+evaluates the source once and uses ordinary field reads, not a new tuple.
+Outside the defining module, the struct must declare `(open-record)`.
 
 ### Compute a constant during compilation
 
