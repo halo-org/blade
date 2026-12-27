@@ -109,6 +109,7 @@ mutate 212 '\001'
 
 # The first product rounds to 1 before adding -1. Check every lane against
 # scalar operations, including cancellation and distinct NaN payloads.
+# The second fold reuses a destination, so its updates cannot be split.
 cat >"$tmp/input" <<'BLADE'
 (module Lanes (export main) (import load8 bits32 splat8)
   (fn run (params (x (slice f32)) (y (slice f32))) u64
@@ -129,6 +130,17 @@ cat >"$tmp/input" <<'BLADE'
         (let first (+ minus (* (at x j) (at y j))))
         (let e (+ first (* (at x (+ j 32)) (at y (+ j 32)))))
         (when (!= (bits32 (at v lane)) (bits32 e)) (body (return 7)))))
+      (var total (vec f32 8) (splat8 minus))
+      (for batch 0 4 (body
+        (let base (* batch 16))
+        (set! total (+ total (* (load8 x base) (load8 y base))))
+        (set! total (+ total (* (load8 x (+ base 8)) (load8 y (+ base 8)))))))
+      (for lane 0 8 (body
+        (var sum f32 minus)
+        (for block 0 8 (body
+          (let pos (+ (* block 8) lane))
+          (set! sum (+ sum (* (at x pos) (at y pos))))))
+        (assert (== (bits32 (at total lane)) (bits32 sum)))))
       (return 0)))
   (fn main (params) u64 (uses linux) (bounds (stack 4096) (steps 131072))
     (body
@@ -142,12 +154,14 @@ cat >"$tmp/input" <<'BLADE'
       (return (run (window (view-as f32 x) 1 (select (== (argc) 2) 63 64))
                    (window (view-as f32 y) 1 (select (== (argc) 3) 63 64)))))))
 BLADE
-compile "$tmp/good" build "$tmp/input" bench/blade/lib/load8.blade \
-    bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+for mode in --mode=dev --mode=release build; do
+    compile "$tmp/good" "$mode" "$tmp/input" bench/blade/lib/load8.blade \
+        bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+    expect 0 "$tmp/good"
+    expect 255 "$tmp/good" short-x
+    expect 255 "$tmp/good" short-y only
+done
 audit_pair 0 "$tmp/good"
-expect 0 "$tmp/good"
-expect 255 "$tmp/good" short-x
-expect 255 "$tmp/good" short-y only
 # MOVUPS twice, MULPS, ADDPS. Test operand encodings and the backward edge.
 bytes_at 396 18 '\104\017\020\106\000\104\017\020\117\000\105\017\131\301\101\017\130\300'
 bytes_at 540 8 '\110\203\356\200\110\203\357\200'
@@ -167,9 +181,19 @@ cat >"$tmp/swapped" <<'BLADE'
     (body (var v (vec f32 8))
       (for j 0 8 (body (put v (^ j 1) (at a (+ pos j))))) (return v))))
 BLADE
-compile "$tmp/image" build "$tmp/input" "$tmp/swapped" \
-    bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
-expect 7 "$tmp/image"
+# The loader looks canonical except that the loop index shadows the offset.
+cat >"$tmp/shadow" <<'BLADE'
+(module load8 (export load8) (import)
+  (fn load8 (params (a (slice f32)) (j u64)) (vec f32 8)
+    (uses (read a)) (bounds (stack 256) (steps 512))
+    (body (var v (vec f32 8))
+      (for j 0 8 (body (put v j (at a (+ j j))))) (return v))))
+BLADE
+for helper in "$tmp/swapped" "$tmp/shadow"; do
+    compile "$tmp/image" build "$tmp/input" "$helper" \
+        bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+    expect 7 "$tmp/image"
+done
 
 # Only the exact raw exit_group sequence can include UD2. The ordinary
 # epilogue is still checked even though the syscall does not return.
