@@ -86,7 +86,7 @@ common() {
     native seed 'hex0/asm0' seed_checks
     native lisp_boot 'Lisp0/boot' 'lisp_checks identical_erased native_runs'
     run 'native dev/release' 'checks controls' ./test_native.sh build
-    run 'nonfunctional gates' nonfunc_checks ./test/nonfunc_native.sh build
+    native nonfunc 'nonfunctional gates' nonfunc_checks
     run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
     native generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
     native generic_types 'generic data types' 'datatype_comparisons datatype_controls'
@@ -353,7 +353,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in projections diagnostics cli_errors arm64 wasm_pure ct_verify proof_cache seed lisp_boot contracts strict_corpus verify_seed \
+    for suite in projections diagnostics cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
