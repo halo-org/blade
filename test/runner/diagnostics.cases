@@ -82,10 +82,18 @@ case lex-clip 3 check @/lex_clip.blade
 lex_clip.blade:1:115;   |                                                                                                                   ^ unexpected
 exact  1 |                                                                                                                   ;   ~Z
 
-file parse_typo.blade
+file call_typo.blade
 (module A (export main) (import)
   (fn main (params) u64 (bounds (stack 64) (steps 64))
     (body (whne true (body (return 1))) (return 0))))
+END
+case call-typo 12 build @/call_typo.blade -o @/out.elf
+error[E012]:;unresolved name 'whne';:3:12;not found in this scope
+
+file parse_typo.blade
+(module A (export main) (import)
+  (fn main (params) u64 (bounds (stack 64) (steps 64))
+    (body (whne true (return 1)) (return 0))))
 END
 case parse-typo 3 check @/parse_typo.blade
 error[E003]:;unexpected 'whne';:3:12;:::;did you mean '(when ...)'?
@@ -610,3 +618,305 @@ file bad_arm64.blade
 END
 case arm64-inst 7 build --target=arm64 @/bad_arm64.blade -o @/out.elf
 error[E007]:;invalid ARM64 instruction;:2:16;^
+
+# Expression control: lazy evaluation, lexical scope, aggregate values and joins.
+file lazy
+(module Lazy
+  (export main)
+  (import)
+
+  (enum Opt u8
+    (Empty 0)
+    (Full 1 u64))
+
+  (struct Pair
+    (x u64)
+    (y u64))
+
+  (fn bump (params (s (mut-slice u8))) u64
+    (uses (write s))
+    (bounds (stack 128) (steps 128))
+
+    (body
+      (set! (at s 0) (+ (at s 0) 1))
+      (u64 (at s 0))))
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 16384))
+
+    (body
+      (var s (array u8 2))
+      (let x (+ (bump s) (if true
+            (body
+              (let y (bump s))
+              (* 10 y))
+            (bump s))))
+      (let y (cond
+          (on false (bump s))
+          (on (== (bump s) 3) 20)
+          (bump s)))
+      (let z
+        (match (Full (bump s))
+          (case Empty (bump s))
+          (case Full n
+            (body
+              (if (== n 4) n 99)))))
+      (let p (if false (Pair 0 1) (Pair 2 3)))
+      (let q (if false
+          (body
+            (return 91))
+          (body
+            (let t 7)
+            (+ p.x t))))
+      (assert (and (== x 21) (== y 20) (== z 4) (== q 9)))
+      (+ x y z q (u64 (at s 0))))))
+END
+canonical @/lazy
+positive 58 build --nonfunc @/lazy
+run 0 build/blade_rel verify @/out.elf
+positive 58 --mode=dev @/lazy
+positive 58 --mode=release @/lazy
+
+# Full ELF equality, including the verification trailer, not just equal output.
+file manual
+(module Wave (export main) (import)
+ (enum Opt u8 (Empty 0) (Full 1 u64))
+ (fn tick (params (a (mut-slice u8))) unit (uses (write a)) (bounds (stack 128) (steps 256))
+   (body (put a 0 (+ (at a 0) 1))))
+ (fn choose (params (flag bool) (v Opt)) u64 (bounds (stack 1024) (steps 512))
+   (body (if flag (body (cond (on false (body (return 19))) (body (return 7)))) (body (match v (case Empty (body (return 21))) (case Full x (body (return x))))))))
+ (fn main (params) u64 (bounds (stack 4096) (steps 4096))
+   (body (var a (array u8 1)) (put a 0 4) (call tick a)
+         (return (+ (choose true (Full 42)) (choose false (Full (u64 (at a 0)))))))))
+END
+file sugar
+(module Wave
+  (export main)
+  (import)
+
+  (enum Opt u8
+    (Empty 0)
+    (Full 1 u64))
+
+  (fn tick (params (a (mut-slice u8))) unit
+    (uses (write a))
+    (bounds (stack 128) (steps 256))
+
+    (body
+      (set! (at a 0) (+ (at a 0) 1))))
+
+  (fn choose (params (flag bool) (v Opt)) u64
+    (bounds (stack 1024) (steps 512))
+
+    (body
+      (if flag
+        (cond
+          (on false 19)
+          7)
+        (match v
+          (case Empty 21)
+          (case Full x (body x))))))
+
+  (fn main (params) u64
+    (bounds (stack 4096) (steps 4096))
+
+    (body
+      (var a (array u8 1))
+      (set! (at a 0) 4)
+      (tick a)
+      (return (+ (choose true (Full 42)) (choose false (Full (u64 (at a 0)))))))))
+END
+canonical @/sugar
+run 0 build/blade_rel build --nonfunc @/manual -o @/checked-manual
+run 0 build/blade_rel build --nonfunc @/sugar -o @/checked-sugar
+identical @/checked-manual @/checked-sugar
+run 0 build/blade_rel verify @/checked-sugar
+run 12 @/checked-sugar
+run 0 build/blade_rel --mode=dev @/manual -o @/dev-manual
+run 0 build/blade_rel --mode=dev @/sugar -o @/dev-sugar
+identical @/dev-manual @/dev-sugar
+run 0 build/blade_rel verify @/dev-sugar
+run 12 @/dev-sugar
+run 0 build/blade_rel --mode=release @/manual -o @/release-manual
+run 0 build/blade_rel --mode=release @/sugar -o @/release-sugar
+identical @/release-manual @/release-sugar
+run 0 build/blade_rel verify @/release-sugar
+run 12 @/release-sugar
+
+# Proof replay checks every live arm, even one not exercised by main.
+file joined
+(module P (export main) (import)
+ (fn val (params (flag bool)) u64 (bounds (stack 128) (steps 128)) (spec (ensures (<= result 5))) (body (let v (if flag 3 5)) v))
+ (fn main (params) u64 (bounds (stack 256) (steps 256)) (spec (ensures (<= result 5))) (body (val true))))
+END
+run 0 build/blade_rel audit --strict @/joined
+positive 3 build --nonfunc @/joined
+file outside
+(module P (export main) (import)
+ (fn val (params (flag bool)) u64 (bounds (stack 128) (steps 128)) (spec (ensures (<= result 5))) (body (let v (if flag 3 6)) v))
+ (fn main (params) u64 (bounds (stack 256) (steps 256)) (spec (ensures (<= result 5))) (body (val true))))
+END
+case post-join 6 build --nonfunc @/outside -o @/out.elf
+Unproved VC: ensures val;postcondition could not be proved
+file secret
+(module Ct (export main) (import)
+ (fn choose (params (k bool)) u64 (meta ct true) (bounds (stack 128) (steps 128)) (body (let v (if k 3 5)) v))
+ (fn main (params) u64 (bounds (stack 256) (steps 256)) (body (choose true))))
+END
+case secret-branch 8 build --nonfunc @/secret -o @/out.elf
+constant-time '(meta ct true)' check failed;secret-dependent
+
+# Body items are syntactically expressions. Reject bad uses after parsing.
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (escape))))
+case no-escape-value 9 build --nonfunc @/invalid -o @/out.elf
+invalid escape statement;exactly one value
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (escape n n))))
+case two-escape-values 9 build --nonfunc @/invalid -o @/out.elf
+invalid escape statement;exactly one value
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) n n)))
+case discard-value 40 build --nonfunc @/invalid -o @/out.elf
+unsupported statement form 'n'
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (f n) (let x 0))))
+case missing-tail 21 build --nonfunc @/invalid -o @/out.elf
+missing result in tail block
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (when true (body n)))))
+case when-value 21 build --nonfunc @/invalid -o @/out.elf
+missing result in tail block
+literal invalid (module E (export main) (import) (effect E (op f (params) u64)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (handle (E.f) (with E (op f (params) u64 (body 1 2)))))))
+case method-items 40 build --nonfunc @/invalid -o @/out.elf
+unsupported statement form '1'
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (set x 1) (return n))))
+case set-typo 12 build --nonfunc @/invalid -o @/out.elf
+unresolved name 'set'
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (match n (case A x)))))
+case missing-enum 36 build --nonfunc @/invalid -o @/out.elf
+scrutinee must have an enum type
+literal invalid (module E (export main) (import) (fn id (params (v u64)) u64 (bounds (stack 64) (steps 128)) (body v)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (id n) 0)))
+case implicit-discard 21 build --nonfunc @/invalid -o @/out.elf
+unused call result;expected 'unit'
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (if 1 n 3)) v)))
+case bad-condition 45 build --nonfunc @/invalid -o @/out.elf
+condition must have type 'bool'
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (if true (body (let local 3) local) local)) v)))
+case arm-scope 12 build --nonfunc @/invalid -o @/out.elf
+unresolved name 'local'
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (if false n (body)))))
+case empty-tail 21 build --nonfunc @/invalid -o @/out.elf
+missing result in tail block
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (if true n false)) v)))
+case mixed-if 21 build --nonfunc @/invalid -o @/out.elf
+conditional branches have different types
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (cond (on true true) n)) v)))
+case mixed-cond 21 build --nonfunc @/invalid -o @/out.elf
+conditional branches have different types
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (if true (u8 1) 256)) v)))
+case literal-range 21 build --nonfunc @/invalid -o @/out.elf
+conditional branches have different types
+literal invalid (module E (export main) (import) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (var a (array u8 1)) (set! (at a 5) 0) n)))
+case indexed-proof 6 build --nonfunc @/invalid -o @/out.elf
+Unproved VC: slice index main
+literal invalid (module E (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (match (Full n) (case Full x (body x)))) v)))
+case missing-arm 36 build --nonfunc @/invalid -o @/out.elf
+non-exhaustive
+literal invalid (module E (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (match (Full n) (case Empty 1) (case Empty 2) (case Full x (body x)))) v)))
+case duplicate-arm 36 build --nonfunc @/invalid -o @/out.elf
+duplicate 'match' arm
+literal invalid (module E (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (match (Full n) (case Empty 1) (case Full n))) v)))
+case unbound-arm 36 build --nonfunc @/invalid -o @/out.elf
+requires a payload binder
+literal invalid (module E (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (match (Full n) (case Empty 1) (case Full (f n) (body n)))) v)))
+case invalid-arm 9 build --nonfunc @/invalid -o @/out.elf
+invalid match payload binder
+literal invalid (module E (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64)) (fn main (params) u64 (bounds (stack 1024) (steps 1024)) (body (let n (u64 2)) (let v (match (Full n) (case Empty false) (case Full x (body x)))) v)))
+case mixed-arm 21 build --nonfunc @/invalid -o @/out.elf
+conditional branches have different types
+
+# Both arms may exit, but only live values can contribute proof facts.
+file exits
+(module Joins
+  (export main)
+  (import)
+
+  (enum State u8
+    (Off 0)
+    (On 1))
+
+  (fn exit-via-arm (params (flag bool)) u64
+    (bounds (stack 64) (steps 128))
+
+    (body
+      (return (if flag
+          (body
+            (return 5))
+          (body
+            (return 4))))))
+
+  (fn main (params) u64
+    (bounds (stack 1024) (steps 2048))
+
+    (body
+      (var n u64 1)
+      (let skip (and false (body
+            (set! n 9)
+            true)))
+      (let result (cond
+          (on skip n)
+          (on false 0)
+          3))
+      (let tag (if skip State.Off State.On))
+      (+ n result (match tag
+          (case Off 10)
+          (case On (exit-via-arm skip)))))))
+END
+canonical @/exits
+positive 8 build --nonfunc @/exits
+run 0 build/blade_rel verify @/out.elf
+file mutation
+(module Built (export main) (import)
+ (struct Valid (inv (< self.x 10)) (x u64))
+ (fn main (params) u64 (bounds (stack 1024) (steps 4096))
+   (body (var r Valid (Valid 1)) (let t (if true (body (set! r.x 12) r.x) 0)) t)))
+END
+case branch-mutation 6 build --nonfunc @/mutation -o @/out.elf
+Unproved VC: struct invariant main;set!
+file skipped
+(module Skip (export main) (import)
+ (fn main (params) u64 (bounds (stack 256) (steps 256))
+   (spec (ensures (== result 9)))
+   (body (var n u64 0) (let unused (and false (body (set! n 9) true))) n)))
+END
+case skipped-assignment 6 build --nonfunc @/skipped -o @/out.elf
+Unproved VC: ensures main;postcondition could not be proved
+
+# A live join must not add bytes over explicit assignment on both edges.
+file join-old
+(module V (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64))
+ (fn choose (params (flag bool) (opt Opt)) u64 (bounds (stack 2048) (steps 2048)) (body (var v u64) (if flag (body (set! v 5)) (body (set! v 8))) (var w u64) (cond (on flag (body (set! w 7))) (body (set! w 3))) (var z u64) (match opt (case Empty (body (set! z 1))) (case Full x (body (set! z (+ x 1))))) (+ v w z)))
+ (fn main (params) u64 (bounds (stack 4096) (steps 8192)) (body (+ (choose true (Full 4)) (choose false (Full 8))))))
+END
+file join-new
+(module V (export main) (import) (enum Opt u8 (Empty 0) (Full 1 u64))
+ (fn choose (params (flag bool) (opt Opt)) u64 (bounds (stack 2048) (steps 2048)) (body (let v (if flag 5 8)) (let w (cond (on flag 7) 3)) (let z (match opt (case Empty 1) (case Full x (body (+ x 1))))) (+ v w z)))
+ (fn main (params) u64 (bounds (stack 4096) (steps 8192)) (body (+ (choose true (Full 4)) (choose false (Full 8))))))
+END
+run 0 build/blade_rel build --nonfunc @/join-old -o @/values-checked-old
+run 0 build/blade_rel verify @/values-checked-old
+run 37 @/values-checked-old
+run 0 build/blade_rel build --nonfunc @/join-new -o @/values-checked-new
+run 0 build/blade_rel verify @/values-checked-new
+run 37 @/values-checked-new
+not-larger @/values-checked-old @/values-checked-new
+run 0 build/blade_rel --mode=dev @/join-old -o @/values-dev-old
+run 0 build/blade_rel verify @/values-dev-old
+run 37 @/values-dev-old
+run 0 build/blade_rel --mode=dev @/join-new -o @/values-dev-new
+run 0 build/blade_rel verify @/values-dev-new
+run 37 @/values-dev-new
+not-larger @/values-dev-old @/values-dev-new
+run 0 build/blade_rel --mode=release @/join-old -o @/values-release-old
+run 0 build/blade_rel verify @/values-release-old
+run 37 @/values-release-old
+run 0 build/blade_rel --mode=release @/join-new -o @/values-release-new
+run 0 build/blade_rel verify @/values-release-new
+run 37 @/values-release-new
+not-larger @/values-release-old @/values-release-new

@@ -44,6 +44,23 @@ A function declares parameters and a result type. It can also declare effects
 (`uses`) and resource limits (`bounds`). Its last expression gives the result.
 `return` exits early.
 
+In native code, `if`, `cond` and `match` can also supply a value inside a
+larger expression. Only the selected branch runs. Use `body` for several
+steps; its last expression supplies the branch value.
+
+```lisp
+(let sign (if negative 1 0))
+(let width (cond (on (< n 128) 1) (on (< n 16384) 2) 3))
+(let value (match option (case Empty 0) (case Full x (body x))))
+(set! (at buffer i) value)
+(advance cursor)
+```
+
+A payload arm binds its value before the `body`. Name every variant once.
+The indexed `set!` is equivalent to `(put buffer i value)`. A call such as
+`(advance cursor)` can stand on its own when it returns `unit`. Use the
+explicit `call` form to discard a non-unit result.
+
 ## What the checks establish
 
 ```sh

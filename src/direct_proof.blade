@@ -1,7 +1,8 @@
 (module DirectProof
   (export proof-error prove-arithmetic index-witness prove-loop prove-prefix has-pre
     next-conjunct reverse-relation method-spec preflight inv-decl inv-pass)
-  (import DirectContext DirectEffects Cache Check Diag Kernel Lex Mir Solver Vcgen)
+  (import DirectContext DirectEffects Cache Check Diag Kernel Lex Mir Parse Solver
+    Vcgen)
 
   (fn proof-error (params (c (ref Driver)) (id u64) (goal u64)) unit
     (uses linux (read c))
@@ -1937,7 +1938,9 @@
           (for j (+ r 1) (next c r)
             (body
               (let k (kind c j))
-              (when (or (== k Tok.Head) (== k 29)) (body (set! inline false)))))))
+              (when (or (== k Tok.Head) (== k Tok.Body) (== k 29))
+                (body
+                  (set! inline false)))))))
       (let ty (span-type c (after-second c d)))
       (var value ProofSpan (as-type (unknown-span) ty))
       (when (or (!= spec-id 0) inline)
@@ -1966,34 +1969,119 @@
           (set! c.base base)))
       (return value)))
 
-  (fn inspect-expr (params (c (ref Driver)) (id u64)) ProofSpan
+  (fn join-results (params (left ProofSpan) (right ProofSpan)) ProofSpan
+    (bounds (stack 200) (steps 512))
+
+    (body
+      (when (== left.ty 14) (body (return right)))
+      (when (== right.ty 14) (body (return left)))
+      (var ty u64 left.ty)
+      (when (== ty 11) (body (set! ty right.ty)))
+      (when
+        (or
+          (== ty 0)
+          (and
+            (!= left.ty right.ty)
+            (or (< ty 2) (> ty 5) (and (!= left.ty 11) (!= right.ty 11)))))
+        (body
+          (return (unknown-span))))
+      (var lo u64 left.lo)
+      (var hi u64 left.hi)
+      (when (< right.lo lo) (body (set! lo right.lo)))
+      (when (> right.hi hi) (body (set! hi right.hi)))
+      (return (span-record lo hi ty 0))))
+
+  (fn inspect-operand (params (c (ref Driver)) (j u64)) unit
     (uses linux (write c))
-    (bounds (stack 4584) (steps 36028797018963968))
+    (bounds (stack 4576) (steps 36028797018963968))
 
     (body
       (let vals c.values)
-      (var j u64 (next c id))
+      (let k (kind c j))
+      (when (== k 48)
+        (body
+          (let p (bound-local c (+ j 1)))
+          (when (!= p 0)
+            (body
+              (when (and c.strict-vc (not (and c.effects (== (at c.flow j) 1))))
+                (body
+                  (call proof-error c j 35)))
+              (put vals p (as-type (unknown-span) (field (at vals p) ty)))))))
+      (if (and (== k Tok.Head) (!= (& (at c.pc (at c.symbol j)) 2) 0))
+        (body
+          (put vals j (check-call c j (next c j))))
+        (body
+          (put vals j (span-value c j k false))))
+      (return unit)))
+
+  (fn inspect-structured (params (c (ref Driver)) (id u64)) ProofSpan
+    (meta stack-fuel 1)
+    (uses linux (write c))
+    (bounds (stack 264096) (steps 288230376151711744))
+
+    (body
+      (let k (kind c id))
+      (let vals c.values)
+      (let test (+ id 1))
+      (when (== k Tok.If)
+        (body
+          (call inspect-expr c test)
+          (let slot (guarded-slot c test))
+          (let first (next c test))
+          (var arm u64 first)
+          (while (< arm (next c id))
+            (decreases (- (next c id) arm))
+            (body
+              (var prior ProofSpan)
+              (when (!= slot 0)
+                (body
+                  (set! prior (at vals slot))
+                  (put vals slot (guarded-span c test prior (== arm first)))))
+              (put vals arm (inspect-expr c arm))
+              (when (!= slot 0) (body (put vals slot prior)))
+              (call invalidate c arm)
+              (set! arm (next c arm))))
+
+          (return (join-results (at vals first) (at vals (next c first))))))
+      (var arg u64 test)
+      (while (< arg (next c id))
+        (decreases (- (next c id) arg))
+        (body
+          (put vals arg (inspect-expr c arg))
+          (when (and (!= arg test) (or (== k Tok.And) (== k Tok.Or)))
+            (body
+              (call invalidate c arg)))
+          (set! arg (next c arg))))
+
+      (call inspect-operand c id)
+      (return (at vals id))))
+
+  (fn inspect-expr (params (c (ref Driver)) (id u64)) ProofSpan
+    (uses linux (write c))
+    (bounds (stack 263792) (steps 288230376151711744))
+
+    (body
+      (when (== (kind c id) Tok.Body)
+        (body
+          (put c.values id (unknown-span))
+          (when (scan-block c id true) (body (return (span-record 0 0 14 0))))
+          (return (at c.values id))))
+      (let end (next c id))
+      (for i id end
+        (body
+          (when (== (kind c i) Tok.Body)
+            (body
+              (put c.values id (inspect-structured c id))
+              (return (at c.values id))))))
+
+      (var j u64 end)
       (while (> j id)
         (decreases (- j id))
         (body
           (set! j (- j 1))
-          (let k (kind c j))
-          (when (== k 48)
-            (body
-              (let p (bound-local c (+ j 1)))
-              (when (!= p 0)
-                (body
-                  (when (and c.strict-vc (not (and c.effects (== (at c.flow j) 1))))
-                    (body
-                      (call proof-error c j 35)))
-                  (put vals p (as-type (unknown-span) (field (at vals p) ty)))))))
-          (if (and (== k Tok.Head) (!= (& (at c.pc (at c.symbol j)) 2) 0))
-            (body
-              (put vals j (check-call c j (next c j))))
-            (body
-              (put vals j (span-value c j k false))))))
+          (call inspect-operand c j)))
 
-      (return (at vals id))))
+      (return (at c.values id))))
 
   (fn check-return (params (c (ref Driver)) (x ProofSpan) (value u64)) unit
     (uses linux (write c))
@@ -2207,8 +2295,9 @@
       (return 0)))
 
   (fn scan-simple (params (c (ref Driver)) (id u64) (k u64) (a u64) (b u64)) bool
+    (meta stack-fuel 1)
     (uses linux (write c))
-    (bounds (stack 5336) (steps 144115188075855872))
+    (bounds (stack 264592) (steps 288230376151711744))
 
     (body
       (let vals c.values)
@@ -2269,6 +2358,13 @@
               (call check-call c a (next c id))))))
       (when (== k Tok.Assert)
         (body
+          (for i a b
+            (body
+              (when (== (kind c i) Tok.Body)
+                (body
+                  (call inspect-expr c a)
+                  (return false)))))
+
           (call invalidate c id)
           (while (< a b)
             (decreases (- b a))
@@ -2330,10 +2426,10 @@
       (put (order-slots c) (- slot 1) (u32 (| root mark)))
       (return slot)))
 
-  (fn scan-block (params (c (ref Driver)) (block-id u64)) bool
-    (meta stack-fuel 4)
+  (fn scan-block (params (c (ref Driver)) (block-id u64) (value bool)) bool
+    (meta stack-fuel 1)
     (uses linux (write c))
-    (bounds (stack 208904) (steps 288230376151711744))
+    (bounds (stack 264632) (steps 288230376151711744))
 
     (body
       (let saved c.top)
@@ -2347,6 +2443,12 @@
           (let k (kind c id))
           (let a (+ id 1))
           (let b (next c a))
+          (when
+            (and value (== (next c id) end) (or (== k Tok.If) (not (is-statement k))))
+            (body
+              (put vals block-id (inspect-expr c id))
+              (set! c.top saved)
+              (return returned)))
           (when (scan-simple c id k a b) (body (set! returned true)))
           (when (or (== k Tok.If) (== k Tok.When))
             (body
@@ -2365,7 +2467,7 @@
                     (body
                       (set! prior (at vals p))
                       (put vals p (guarded-span c a prior (== arm b)))))
-                  (when (not (scan-block c arm)) (body (set! all-return false)))
+                  (when (not (scan-block c arm false)) (body (set! all-return false)))
                   (when (!= p 0) (body (put vals p prior)))
                   (call invalidate c arm)
                   (set! arm (next c arm))))
@@ -2438,7 +2540,7 @@
                           (when (!= rank 0)
                             (body
                               (set! before (evaluate-term c (+ rank 1) false))))
-                          (if (scan-block c nested)
+                          (if (scan-block c nested false)
                             (body
                               (set! returned true)
                               (set! running false))
@@ -2464,7 +2566,7 @@
                     (body
                       (when c.strict-vc (body (call proof-error c id 42)))
                       (call abstract-loop c id inv nested block-id)
-                      (call scan-block c nested)
+                      (call scan-block c nested false)
                       (call invalidate c nested)
                       (set! running false)))))
 
@@ -2641,7 +2743,7 @@
 
   (fn check-body (params (c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 209024) (steps 432345564227567616))
+    (bounds (stack 263752) (steps 432345564227567616))
 
     (body
       (set! c.subject d)
@@ -2665,7 +2767,7 @@
               (call refine-pre c (+ spec-id 1)))
             (body
               (call prove-list c (+ spec-id 1) 34 false false 0)))))
-      (when (not (scan-block c (last-child c d)))
+      (when (not (scan-block c (last-child c d) false))
         (body
           (call check-return c (point-span 0 5) 0)
           (when c.effects (body (put c.flow (+ d 2) 1)))))
@@ -2850,7 +2952,7 @@
 
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 209192) (steps 576460752303423488))
+    (bounds (stack 263920) (steps 576460752303423488))
     (spec
       (ensures
         (all
@@ -3339,12 +3441,20 @@
     (params (c (ref Driver)) (s (ref InvState)) (id u64) (end u64) (head bool))
     ProofSpan
     (uses linux (write c s))
-    (bounds (stack 3456) (steps 9007199254740992))
+    (bounds (stack 3528) (steps 9007199254740992))
 
     (body
       (let k (kind c id))
       (let a (+ id 1))
       (let vs c.values)
+      (when (== k Tok.Body)
+        (body
+          (when (== a end) (body (return (unknown-span))))
+          (return (at vs (last-child c id)))))
+      (when (== k Tok.If)
+        (body
+          (let left (next c a))
+          (return (join-results (at vs left) (at vs (next c left))))))
       (when (== k Tok.On) (body (return (inv-value 1 id))))
       (when (== k Tok.Case)
         (body
@@ -3556,13 +3666,31 @@
     (params (c (ref Driver)) (s (ref InvState)) (first u64) (end u64) (stmt-call bool))
     unit
     (uses linux (write c s))
-    (bounds (stack 3744) (steps 18014398509481984))
+    (bounds (stack 3832) (steps 18014398509481984))
 
     (body
       (set! s.pure (not stmt-call))
       (for i first end
         (body
-          (when (== (kind c i) Tok.Head)
+          (let tag (kind c i))
+          (when (and (is-statement tag) (!= tag Tok.If))
+            (body
+              (set! s.pure false)
+              (when (or (== tag Tok.Let) (== tag Tok.Var) (== tag Tok.For))
+                (body
+                  (when (!= (bound-local c (+ i 1)) 0)
+                    (body
+                      (call proof-error c i 43)))))
+              (when (and (== tag Tok.Var) (!= (inv-decl c (inv-type c (+ i 2))) 0))
+                (body
+                  (call proof-error c i 43)))
+              (when (== tag Tok.Set)
+                (body
+                  (let p (bound-local c (+ i 1)))
+                  (when (or (== p 0) (not (inv-number (field (at c.values p) ty))))
+                    (body
+                      (call proof-error c i 43)))))))
+          (when (== tag Tok.Head)
             (body
               (let d (find-decl c i))
               (let w (word c i))
@@ -3601,7 +3729,7 @@
 
   (fn inv-function (params (c (ref Driver)) (s (ref InvState)) (d u64)) unit
     (uses linux (write c s))
-    (bounds (stack 4112) (steps 36028797018963968))
+    (bounds (stack 4200) (steps 36028797018963968))
 
     (body
       (set! c.top 0)
@@ -3902,7 +4030,7 @@
 
   (fn inv-pass (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 4400) (steps 72057594037927936))
+    (bounds (stack 4488) (steps 72057594037927936))
     (spec
       (ensures
         (and

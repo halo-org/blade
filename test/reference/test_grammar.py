@@ -52,9 +52,9 @@ def negatives():
                  '(handle x (with E (op f (params) u64)))',
                  '(handle x (with E (state) (op f (params) u64 (body))))']:
         yield function(f'(return {expr})')
-    yield function('(escape)')
-    for bad in ['n n', '(f n) (let x 0)', '(when true (body n))', '(escape n n)',
-                '(handle x (with E (op f (params) u64 (body 1 2))))']:
+    yield function('(if true)')
+    for bad in ['(if true n n n)', '(f n (let x 0))', '(when true n)', '(cond (on true) n)',
+                '(handle x (with E (op f (params) u64 (body (let x)))))']:
         yield function(bad)
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
@@ -90,13 +90,13 @@ def negatives():
     for bad in ['(stack x)', '(bounds (steps 1))', '(bounds (heap 0) (stack 1) (steps 10))',
                 '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
         yield function(bounds=bad)
-    for stmt in ['(let x)', '(var x)', '(set x 1) (return n)', '(set! 3 n)', '(set! (old n) n)',
+    for stmt in ['(let x)', '(var x)', '(set! x 1 n) (return n)', '(set! 3 n)', '(set! (old n) n)',
                  '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1 (return n))',
                  '(cond)', '(cond (body))', '(cond (on true (body)))',
                  '(cond (on (body)) (body))', '(cond (on true 0 (body)) (body))',
                  '(cond (on true (body)) (body) (body))', '(on true (body))', '(match)',
                  '(match n)', '(match (case A (body)))', '(match n (case (body)))',
-                 '(match n (case A x y (body)))', '(match n (case A x))',
+                 '(match n (case A x y (body)))', '(match n (case A))',
                  '(match n (case A (body)) (body))', '(case A (body))',
                  '(for i 0 (body))', '(for i 0 n (invariant) (body))', '(call)', '(call 1)',
                  '(proof (by ok))', '(put n i)', '(assert)', '(by)', '(meta ct true)']:
@@ -105,7 +105,7 @@ def negatives():
                  'a--b', 'a#', 'nil', '#t', '"unterminated', '"bad\\q"', '"raw\nline"',
                  '"a"b', '"\x00"', 'a\x00', '(1 2)', '(+ 1)', '(- n 1 2)', '(not true false)',
                  '(old)', '(or false)', '(len a b)', '(at x)', '(ref a b)', '(= a b)',
-                 '(field n 1)', '(true)', '(false)', '(body n)', '(! n)', '(| n)']:
+                 '(field n 1)', '(true)', '(false)', '(body (return))', '(! n)', '(| n)']:
         yield function(f'(return {expr})')
 
 
@@ -116,6 +116,9 @@ def positives():
     yield module('(struct S (open-record) (n u64))')
     yield module('(struct S (open-record) (generic T) (n T))')
     yield module('(struct S (open-record) (layout 8 8) (n u64 0))')
+    for expr in ['(return (body n))', '(if true n 3)', '(cond (on true n) 0)',
+                 '(let v (match n (case A x) (case B y (body y)))) v', '(f n) (return n)']:
+        yield function(expr)
     for expr in ['n', '(let x n) (+ x 1)', '(f n)', '(op n)', '(escape n)', '(return (escape n n))']:
         yield function(expr)
     yield module('(struct S (x u8) (y u64))')
