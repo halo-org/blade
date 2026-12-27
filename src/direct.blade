@@ -15192,44 +15192,119 @@
       (set! o.used 0)
       (return unit)))
 
+  (struct ProviderHeader
+    (path (slice u8))
+    (text (slice u8)))
+
+  (fn signature-excerpt (params (s (slice u8)) (pos u64)) unit
+    (uses linux (read s))
+    (bounds (stack 120) (steps 1048576))
+
+    (body
+      (when (== pos (len s)) (body (return (write-line "    <end of exports>"))))
+      (var start u64 pos)
+      (while (and (> start 0) (< (- pos start) 60) (!= (at s (- start 1)) 10))
+        (decreases start)
+        (body
+          (set! start (- start 1))))
+
+      (var end u64 pos)
+      (while (and (< end (len s)) (< (- end start) 120) (!= (at s end) 10))
+        (decreases (- (len s) end))
+        (body
+          (set! end (+ end 1))))
+
+      (call diag-write "    ")
+      (call write-line (window s start (- end start)))
+      (for i start (+ pos 4)
+        (body
+          (call diag-write " ")))
+
+      (return (write-line "^"))))
+
   (fn compatible (params (c (ref Driver)) (p (ref Plan)) (m u64)) bool
     (uses linux (write c p))
-    (bounds (stack 5648) (steps 4503599627370496))
+    (bounds (stack 5856) (steps 4503599627370496))
 
     (body
       (let o c.out)
       (let name (word c (+ m 1)))
+      (var path (slice u8) "")
       (set! c.signature true)
       (for i 0 c.file-count
         (body
           (let file (ref (at c.files i)))
-          (when (and (== file.root m) (!= file.marker 0))
+          (when (== file.root m)
             (body
-              (call text o "(pure)")))))
+              (set! path file.path)
+              (when (!= file.marker 0) (body (call text o "(pure)")))))))
 
       (for i (+ m 3) (after-second c m)
         (body
           (call compact c (resolve c i))))
 
       (set! c.signature false)
-      (when o.error (body (return false)))
       (let header (window o.data 0 o.used))
       (set! o.used 0)
-      (for j 0 (len p.files)
+      (var j u64 0)
+      (while (and (< j (len p.files)) (not (equal name (field (at p.files j) name))))
+        (decreases (- (len p.files) j))
         (body
-          (when (equal name (field (at p.files j) name))
-            (body
-              (let base (* j 33))
-              (let saved (window p.headers (+ base 1) 32))
-              (when (== (at p.headers base) 0)
-                (body
-                  (call sha256 header saved)
-                  (put p.headers base 1)
-                  (return true)))
-              (var current (array u8 32))
-              (call sha256 header current)
-              (return (equal saved current))))))
+          (set! j (+ j 1))))
 
+      (var prior ProviderHeader)
+      (when (and (not o.error) (< j (len p.files)))
+        (body
+          (let base (* j 33))
+          (let saved (window p.headers (+ base 1) 32))
+          (let spare (- (len p.headers) (* 33 (len p.files))))
+          (let stride (* 8 (/ spare (* 8 (len p.files)))))
+          (let slot (window p.headers (- (len p.headers) (* (+ j 1) stride)) stride))
+          (let records (view-as ProviderHeader slot))
+          (when (== (at p.headers base) 0)
+            (body
+              (call sha256 header saved)
+              (put p.headers base 1)
+              (when (<= (+ 32 (len header)) stride)
+                (body
+                  (let dst (window slot 32 (len header)))
+                  (for i 0 (len header)
+                    (body
+                      (put dst i (at header i))))
+
+                  (put records 0 (ProviderHeader path dst))
+                  (put p.headers base 2)))
+              (return true)))
+          (var current (array u8 32))
+          (call sha256 header current)
+          (when (equal saved current) (body (return true)))
+          (when (== (at p.headers base) 2) (body (set! prior (at records 0))))))
+      (call diag-write "Incompatible provider exports: ")
+      (call write-line name)
+      (call diag-header-item 4 "provider " name
+        " has inconsistent exports across manifest rows")
+      (call diag-node c (+ m 1) "incompatible public signature in this manifest row")
+      (when (and (!= (len prior.path) 0) (!= (len path) 0))
+        (body
+          (var pos u64 0)
+          (while
+            (and
+              (< pos (len header))
+              (< pos (len prior.text))
+              (== (at header pos) (at prior.text pos)))
+            (decreases (- (len header) pos))
+            (body
+              (set! pos (+ pos 1))))
+
+          (call diag-write "  = expected signature from ")
+          (call write-line prior.path)
+          (call signature-excerpt prior.text pos)
+          (call diag-write "  = found signature in ")
+          (call write-line path)
+          (call signature-excerpt header pos)))
+      (call diag-help
+        "keep exports in the same order with identical types, contracts and purity")
+      (call die-note-core c (+ m 1))
       (return false)))
 
   (fn inspect-row
@@ -15241,7 +15316,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 281576) (steps 2131680369521507210))
+    (bounds (stack 281544) (steps 2131680369521504906))
 
     (body
       (let o c.out)
@@ -15273,20 +15348,7 @@
           (while (and (< module-id c.count) (== (kind c module-id) TokModule))
             (decreases (- c.count module-id))
             (body
-              (when (not (compatible c p module-id))
-                (body
-                  (call diag-write "Incompatible provider exports: ")
-                  (call write-line (word c (+ module-id 1)))
-                  (call diag-header-item 4 "provider "
-                    (word c (+ module-id 1))
-                    " exports differ from another row's provider for the same logical module")
-                  (call diag-node c
-                    (+ module-id 1)
-                    "incompatible public signature in this manifest row")
-                  (call diag-help
-                    "ensure all providers of a logical module export the exact same names and signatures")
-                  (call die-note-core c (+ module-id 1))
-                  (call exit-group 4)))
+              (when (not (compatible c p module-id)) (body (call exit-group 4)))
               (set! module-id (next c module-id))))))
       (when (equal (argv 1) "audit")
         (body
@@ -15470,7 +15532,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 285632) (heap 61345792) (steps 17778241193000697423))
+    (bounds (stack 285600) (heap 61345792) (steps 17778241193000678991))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -15598,7 +15660,7 @@
         (body
           (set! p.rows (view-as u64 (window memory 655360 64)))
           (set! p.selected (view-as Provider (window memory 657984 2560)))
-          (set! p.headers (window memory 660672 2112))
+          (set! p.headers (window memory 660672 2880))
           (call plan-rows p first stop inspect)
           (when inspect
             (body
@@ -16525,7 +16587,7 @@
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 282072) (steps 2305843009213693952))
+    (bounds (stack 282040) (steps 2305843009213693952))
 
     (body
       (let o c.out)
