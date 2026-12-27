@@ -69,6 +69,137 @@ reject 3 inspect "$query" "$tmp/bad"
 expect_status 2 "$blade" inspect "$query" >/dev/full 2>"$tmp/error"
 grep -Fq 'stdout' "$tmp/error"
 
+# Semantic queries need a closed program, not just names in source text.
+# Alpha.pick and Beta.pick share a spelling. Calls.run uses only Alpha,
+# both as a statement and in a return, and must appear exactly once.
+cat >"$tmp/alpha" <<'BLADE'
+(module Alpha (export pick) (import)
+  (fn pick (params (x u64)) u64 (bounds (stack 64) (steps 64))
+    (spec (requires (< x 10)) (ensures (== result x)))
+    (body (return x))))
+BLADE
+cat >"$tmp/beta" <<'BLADE'
+(module Beta (export pick other) (import)
+  (fn pick (params (x u64)) u64 (bounds (stack 64) (steps 64))
+    (spec (ensures (== result x))) (body (return x)))
+  (fn other (params) u64 (bounds (stack 128) (steps 256))
+    (spec (ensures (== result 0))) (body (return (pick 0)))))
+BLADE
+cat >"$tmp/calls" <<'BLADE'
+(module Calls (export run) (import Alpha)
+  (fn run (params) u64 (bounds (stack 128) (steps 256))
+    (spec (ensures (== result 1)))
+    (body (call pick 0) (return (pick 1)))))
+BLADE
+cat >"$tmp/generic" <<'BLADE'
+(module Generic (export run id) (import)
+  (fn copy (generic T) (params (x T)) T
+    (bounds (stack 64) (steps 32))
+    (spec (ensures (== result x))) (body (return x)))
+  (instance id copy u64)
+  (fn run (params) u64 (bounds (stack 256) (steps 256))
+    (spec (ensures (== result 0))) (body (return (id 0)))))
+BLADE
+cat >"$tmp/loop" <<'BLADE'
+(module Cycle (export) (import)
+  (fn a (params (x u64)) u64 (bounds (stack 512) (steps 512)) (body (return (b x))))
+  (fn b (params (x u64)) u64 (bounds (stack 512) (steps 512)) (body (return (a x)))))
+BLADE
+cat >"$tmp/dupes" <<'BLADE'
+(module Dupe (export a) (import) (const a u64 1) (const a u64 2))
+BLADE
+cat >"$tmp/choice" <<'BLADE'
+(module Choice (export) (import)
+  (fn choose (params (a bool)) u64 (bounds (stack 64) (steps 32))
+    (body (if a (body (return 1)) (body (return 0))))))
+BLADE
+check_query() {
+    expected=$1
+    shift
+    printf '%s\n' "$expected" >"$tmp/expected"
+    for cc in "$D/blade1" "$blade"; do
+        "$cc" "$@" >"$tmp/out" 2>"$tmp/quiet"
+        [ ! -s "$tmp/quiet" ]
+        cmp "$tmp/expected" "$tmp/out"
+    done
+}
+check_query '(describe Alpha.pick export (fn pick (params (x u64)) u64 (bounds (stack 64) (steps 64)) (spec (requires (< x 10)) (ensures (== result x)))))' \
+    inspect --describe Alpha.pick "$tmp/alpha"
+check_query '(callers Alpha.pick Calls.run)' inspect --callers Alpha.pick "$tmp/alpha" "$tmp/calls" "$tmp/beta"
+check_query '(callers Beta.pick Beta.other)' inspect --callers Beta.pick "$tmp/alpha" "$tmp/calls" "$tmp/beta"
+check_query '(callers Calls.run)' inspect --callers Calls.run "$tmp/calls" "$tmp/alpha"
+check_query '(callers Generic.id Generic.run)' inspect --callers Generic.id "$tmp/generic"
+check_query '(describe Generic.id export (fn id (params (x u64)) u64 (bounds (stack 64) (steps 32)) (spec (ensures (== result x)))))' \
+    inspect --describe Generic.id "$tmp/generic"
+check_query '(effects Cycle.a (uses))' inspect --effects Cycle.a "$tmp/loop"
+check_query '(callers Cycle.a Cycle.b)' inspect --callers Cycle.a "$tmp/loop"
+check_query '(effects NestedExit.main (uses) (reachable NestedExit.wrap (uses Outer)) (reachable NestedExit.step (uses Inner)))' \
+    inspect --effects NestedExit.main test/effects/nested.blade
+check_query '(effects App.app (uses Console Clock Log) (reachable App.emit (uses Console)))' \
+    inspect --effects App.app --std test/effects/app.blade test/effects/services.blade
+check_query '(why-unproved App.app (not-verified open-effect) (ensures no-replayable-proof (<= result 255)))' \
+    inspect --why-unproved App.app test/effects/app.blade test/effects/services.blade
+check_query '(why-unproved Alpha.pick (bounds no-replayable-proof (stack 64)) (bounds no-replayable-proof (steps 64)) (requires no-caller-evidence (< x 10)))' \
+    inspect --why-unproved Alpha.pick "$tmp/alpha"
+check_query '(why-unproved Alpha.pick (bounds no-replayable-proof (stack 64)) (bounds no-replayable-proof (steps 64)))' \
+    inspect --why-unproved Alpha.pick "$tmp/alpha" "$tmp/calls"
+check_query '(why-unproved Partial.choose (bounds no-replayable-proof (stack 64)) (bounds no-replayable-proof (steps 128)) (requires partial-evidence (<= x 9)) (ensures partial-evidence (== result 9)) (ensures no-replayable-proof (accepted x)))' \
+    inspect --why-unproved Partial.choose test/blade/audit_partial.blade
+check_query '(why-unproved Partial.Buffer (inv preservation-not-checked (<= self.used 32)))' \
+    inspect --why-unproved Partial.Buffer test/blade/audit_partial.blade
+for option in --describe --callers --effects --why-unproved; do
+    reject 1 inspect "$option" Alpha.pick
+    reject 4 inspect "$option" Alpha.unknown "$tmp/alpha"
+    grep -Fq 'Alpha.unknown' "$tmp/error"
+    reject 4 inspect "$option" Calls.run "$tmp/calls"
+    reject 3 inspect "$option" Alpha.pick "$tmp/alpha" "$tmp/alpha"
+    reject 3 inspect "$option" Alpha.pick "$tmp/alpha" "$tmp/dupes"
+    reject 3 inspect "$option" Alpha.pick "$tmp/alpha" "$tmp/bad"
+done
+reject 1 inspect --describe Alpha.pick --manifest "$tmp/alpha" --all-rows
+reject 1 inspect --callers Alpha.pick "$tmp/alpha" -o "$tmp/unrequested"
+[ ! -e "$tmp/unrequested" ]
+expect_status 2 "$blade" inspect --effects Alpha.pick "$tmp/alpha" >/dev/full 2>"$tmp/error"
+grep -Fq 'stdout' "$tmp/error"
+
+# Sites exclude the contracts and count across files. --index must still
+# validate later files before writing the single formatted mutant.
+for option in '' --list; do
+    check_query '(mutation 1 (file 1) (at 4 12) return)
+(mutation 2 (file 2) (at 4 22) constant)
+(mutation 3 (file 2) (at 4 26) return)
+(mutation 4 (file 2) (at 4 39) constant)' mutate $option "$tmp/alpha" "$tmp/calls"
+done
+check_query '(mutation 1 (file 1) (at 3 12) swap (swap 115 132 133 150))
+(mutation 2 (file 1) (at 3 31) constant (replace 129 130 "0"))
+(mutation 3 (file 1) (at 3 49) constant (replace 147 148 "1"))' mutate --all "$tmp/choice"
+cat >"$tmp/changed" <<'BLADE'
+(module Calls (export run) (import Alpha)
+  (fn run (params) u64 (bounds (stack 128) (steps 256))
+    (spec (ensures (== result 1)))
+    (body (call pick 0) (return 0))))
+BLADE
+"$blade" fmt "$tmp/changed" >"$tmp/expected"
+for cc in "$D/blade1" "$blade"; do
+    "$cc" mutate --index 3 "$tmp/alpha" "$tmp/calls" >"$tmp/out"
+    cmp "$tmp/expected" "$tmp/out"
+done
+reject 1 mutate
+reject 1 mutate --all
+reject 1 mutate --index
+reject 1 mutate --list --all "$tmp/alpha"
+for index in 0 -1 1a 2 18446744073709551617; do
+    reject 1 mutate --index "$index" "$tmp/alpha"
+done
+reject 3 mutate --list "$tmp/alpha" "$tmp/bad"
+reject 3 mutate --index 1 "$tmp/alpha" "$tmp/bad"
+reject 2 mutate --all "$tmp/alpha" "$tmp/missing"
+printf '%s\n' '(module Bad (export) (import) (meta ct 7))' >"$tmp/bad-meta"
+reject 4 mutate --index 1 "$tmp/alpha" "$tmp/bad-meta"
+reject 4 inspect --callers Alpha.pick "$tmp/alpha" "$tmp/bad-meta"
+expect_status 2 "$blade" mutate "$tmp/alpha" >/dev/full 2>"$tmp/error"
+grep -Fq 'stdout' "$tmp/error"
+
 # The legacy certificate path cannot erase a handler.
 "$blade" build --nonfunc --invariants test/effects/abort.blade -o "$tmp/abort"
 "$D/blade1" verify "$tmp/abort"

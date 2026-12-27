@@ -85,6 +85,13 @@ correctly but treats a carriage return as part of a word.
 `printf 'red\rgreen\n' | build/wc` prints `1 2 10`. The changed version prints
 `1 1 10`.
 
+To see possible changes without running tests, use
+`build/blade_rel mutate --list examples/wc.blade`. Each record gives a
+mutation number, file number, line, column and kind. Numbers start at one.
+`--all` adds byte edits. Ranges start at zero and exclude the end byte.
+`--index N` prints the formatted module with change `N`, not the other
+input files. Keep the same file order when selecting a change.
+
 **Deterministic simulation testing (DST)** uses a seed to reproduce event
 order, timing and faults. Run `./test/blade/check_dst.sh build`. Seed 32
 exposes an injected bug in a [replicated log](test/blade/dst_test.blade):
@@ -102,6 +109,18 @@ files to resolve standard library imports.
   but cannot perform external I/O.
 - `build FILE... -o OUT` builds a native program. Export one `main` taking
   no arguments and returning `u64`.
+
+To query a specific declaration, supply its module and all imports:
+
+```sh
+build/blade_rel inspect --callers App.count --std examples/wc.blade
+```
+
+The result, `(callers App.count App.app)`, lists direct callers only.
+Use `--describe` for the signature and contract, or `--effects` for the
+function's declared uses and those of reachable functions. A caller can
+handle a reachable effect locally. `--why-unproved` lists audit gaps,
+distinguishing missing caller evidence from partial proofs.
 
 ## Repository guide
 

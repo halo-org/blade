@@ -1,0 +1,246 @@
+(module DirectQuery
+  (export inspect-query)
+  (import DirectContext DirectAudit Lex Diag X64)
+
+  (fn qualified-name (params (c (ref Driver)) (d u64)) unit
+    (uses (write c))
+    (bounds (stack 152) (steps 1073741824))
+
+    (body
+      (call text c.out (word c (+ (owner c d) 1)))
+      (call byte c.out 46)
+      (return (text c.out (word c (+ d 1))))))
+
+  (fn inline-view (params (c (ref Driver)) (d u64)) unit
+    (uses (write c))
+    (bounds (stack 5416) (steps 281474976710656))
+
+    (body
+      (call compact c d)
+      (when (not c.out.error) (body (set! c.out.used (- c.out.used 1))))
+      (return unit)))
+
+  (fn query-edges (params (c (ref Driver)) (d u64) (target u64) (tail u64)) u64
+    (uses (write c))
+    (bounds (stack 944) (steps 36028797018963968))
+
+    (body
+      (var size u64 tail)
+      (var i u64 (last-child c d))
+      (while (< i (next c d))
+        (decreases (- (next c d) i))
+        (body
+          (let k (kind c i))
+          (when (or (== k Tok.Head) (== k Tok.Call))
+            (body
+              (let callee (find-decl c (+ i (u64 (== k Tok.Call)))))
+              (when (and (!= callee 0) (== (kind c callee) Tok.Fn))
+                (body
+                  (when (== target callee) (body (return 1)))
+                  (when (and (== target 0) (== (at c.pc callee) 0))
+                    (body
+                      (put c.pc callee 1)
+                      (put c.scratch size callee)
+                      (set! size (+ size 1))))))))
+          (cond
+            (on (== k Tok.Op) (body (set! i (last-child c i))))
+            (on
+              (or
+                (== k Tok.Invariant)
+                (== k Tok.Decreases)
+                (== k Tok.By)
+                (== k Tok.Proof))
+              (body
+                (set! i (next c i))))
+            (body
+              (set! i (+ i 1))))))
+
+      (return size)))
+
+  (fn query-effects (params (c (ref Driver)) (root u64)) unit
+    (uses (write c))
+    (bounds (stack 5504) (steps 72057594037927936))
+
+    (body
+      (let o c.out)
+      (for i 0 c.count
+        (body
+          (put c.pc i 0)))
+
+      (put c.pc root 1)
+      (put c.scratch 0 root)
+      (var head u64 0)
+      (var tail u64 1)
+      (while (< head tail)
+        (decreases (- (len c.scratch) head))
+        (body
+          (let d (at c.scratch head))
+          (let row (slot c d Tok.Uses))
+          (if (== head 0)
+            (body
+              (call byte o 32)
+              (if (== row 0)
+                (body
+                  (call text o "(uses)"))
+                (body
+                  (call inline-view c row))))
+            (body
+              (when (and (!= row 0) (> (next c row) (+ row 1)))
+                (body
+                  (call text o " (reachable ")
+                  (call qualified-name c d)
+                  (call byte o 32)
+                  (call inline-view c row)
+                  (call byte o 41)))))
+          (set! tail (query-edges c d 0 tail))
+          (set! head (+ head 1))))
+
+      (return unit)))
+
+  (fn query-gaps (params (c (ref Driver)) (d u64)) unit
+    (uses (write c))
+    (bounds (stack 5536) (steps 36028797018963968))
+
+    (body
+      (let o c.out)
+      (for list (+ d 1) (next c d)
+        (body
+          (let k (kind c list))
+          (when
+            (or
+              (== k Tok.Inv)
+              (== k Tok.Invariant)
+              (== k Tok.Requires)
+              (== k Tok.Ensures)
+              (== k Tok.Bounds))
+            (body
+              (var i u64 (+ list 1))
+              (while (< i (next c list))
+                (decreases (- (next c list) i))
+                (body
+                  (let gap (uncovered c i))
+                  (when (!= gap 0)
+                    (body
+                      (let mark (at c.evidence gap))
+                      (call text o " (")
+                      (call text o (word c list))
+                      (var reason (slice u8) " no-replayable-proof ")
+                      (when (== mark 3) (body (set! reason " partial-evidence ")))
+                      (when (and (== k Tok.Requires) (== mark 0))
+                        (body
+                          (set! reason " no-caller-evidence ")))
+                      (when (== k Tok.Inv)
+                        (body
+                          (set! reason " preservation-not-checked ")))
+                      (call text o reason)
+                      (call inline-view c i)
+                      (call byte o 41)))
+                  (set! i (next c i))))))))
+
+      (return unit)))
+
+  (fn inspect-query
+    (params (c (ref Driver)) (decls (slice u64)) (mode (slice u8)) (name (slice u8)))
+    u64
+    (uses linux (write c) (read decls mode name))
+    (bounds (stack 5776) (steps 144115188075855872))
+    (spec
+      (requires (resolved-interfaces c) (source-declarations c decls))
+      (ensures
+        (implies
+          (== result 0)
+          (and (not c.out.error) (reported-declaration c name mode)))))
+
+    (body
+      (let o c.out)
+      (var target u64 0)
+      (var index u64 0)
+      (for j 0 (len decls)
+        (body
+          (let d (at decls j))
+          (let prefix (word c (+ (owner c d) 1)))
+          (let start (+ (len prefix) 1))
+          (when
+            (and
+              (prefixed name prefix)
+              (equal (window name start (- (len name) start)) (word c (+ d 1))))
+            (body
+              (when (!= target 0)
+                (body
+                  (call diag-header-item 4 "ambiguous declaration " name "")
+                  (return 4)))
+              (set! target d)
+              (set! index j)))))
+
+      (when (== target 0)
+        (body
+          (call diag-header-item 4 "unknown declaration " name "")
+          (return 4)))
+      (call byte o 40)
+      (call text o (window mode 2 (- (len mode) 2)))
+      (call byte o 32)
+      (call qualified-name c target)
+      (cond
+        (on (equal mode "--describe")
+          (body
+            (if (published c target)
+              (body
+                (call text o " export "))
+              (body
+                (call text o " private ")))
+            (call inline-view c target)))
+        (on (equal mode "--why-unproved")
+          (body
+            (let code (at c.decl index))
+            (cond
+              (on (== (kind c target) Tok.Generic)
+                (body
+                  (call text o " (not-verified template)")))
+              (on (== code 0)
+                (body
+                  (call text o " (not-verified open-effect)")
+                  (let spec-id (slot c target Tok.Spec))
+                  (when (!= spec-id 0) (body (call query-gaps c spec-id)))))
+              (body
+                (call query-gaps c code)
+                (when (and c.effects (== (kind c target) Tok.Fn))
+                  (body
+                    (for j (len decls) c.globals
+                      (body
+                        (let d (at c.decl j))
+                        (when
+                          (and
+                            (== (kind c d) Tok.Fn)
+                            (==
+                              (field (at c.nodes d) start)
+                              (field (at c.nodes target) start))
+                            (same c (+ d 1) (+ target 1)))
+                          (body
+                            (call show-count o " (specialization " j)
+                            (call query-gaps c d)
+                            (call byte o 41)))))))))))
+        (on (!= (kind c target) Tok.Fn)
+          (body
+            (call diag-header-item 4 "expected a concrete function, found " name "")
+            (return 4)))
+        (on (equal mode "--callers")
+          (body
+            (for j 0 (len decls)
+              (body
+                (let d (at decls j))
+                (when (and (== (kind c d) Tok.Fn) (!= (query-edges c d target 0) 0))
+                  (body
+                    (call byte o 32)
+                    (call qualified-name c d)))))))
+        (body
+          (call query-effects c target)))
+      (call text o ")\n")
+      (when o.error
+        (body
+          (call diag-header 9 "inspection exceeds 4 MiB output limit")
+          (return 9)))
+      (let code (send-output c))
+      (when (== code 2)
+        (body
+          (call diag-header 2 "could not write inspection to stdout")))
+      (return code))))
