@@ -3,7 +3,7 @@
 export CDPATH=
 . "${0%/*}/unit_common.sh"
 . test/blade/check_common.sh
-src=examples/html_template
+src=test/integration/html_template
 html=src/std/html.blade
 lex=src/std/sexpr.blade
 tpl=$src/page.html.sexp

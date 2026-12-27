@@ -3,7 +3,8 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) base=${0%/*} ;; *) base=. ;; esac
-. "$base/../../test/blade/check_common.sh"
+root=$base/../../..
+. "$root/test/blade/check_common.sh"
 if [ "$#" -ne 4 ]; then
     echo "usage: $0 BUILD HTMLGEN TEMPLATE CALLER" >&2
     exit 9
@@ -46,7 +47,7 @@ done <"$d/spans"
 [ -s "$d/module.blade" ] || rejected fmt
 "$cc" fmt "$d/module.blade" >"$d/repeat" || rejected fmt
 cmp "$d/module.blade" "$d/repeat" >&2 || rejected canonicality
-lib=$base/../../src/std/html.blade
+lib=$root/src/std/html.blade
 "$cc" check "$lib" "$d/module.blade" "$caller" >&2 || rejected check
 "$cc" audit "$lib" "$d/module.blade" "$caller" >"$d/audit" || rejected audit
 grep '^pure Tpl_' "$d/audit" >/dev/null || rejected audit
