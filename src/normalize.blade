@@ -124,7 +124,7 @@
       (count u64)
       (scratch (mut-slice u32))) u64
     (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 2176) (steps 549755813888))
+    (bounds (stack 2184) (steps 549755813888))
     (spec
       (ensures (<= result count)))
 
@@ -189,15 +189,15 @@
 
   (fn plan-body (params (nodes (mut-slice Node)) (plans (mut-slice u32)) (i u64)) unit
     (uses (write nodes plans))
-    (bounds (stack 208) (steps 17179869184))
+    (bounds (stack 176) (steps 17179869184))
 
     (body
-      (let block (at nodes i))
+      (let block (ref (at nodes i)))
       (var child u64 (+ i 1))
       (while (< child block.end)
         (decreases (- block.end child))
         (body
-          (let item (at nodes child))
+          (let item (ref (at nodes child)))
           (if (== item.end block.end)
             (body
               (call plan-result nodes plans child block.flat false))
@@ -212,10 +212,10 @@
   (fn plan-control (params (nodes (mut-slice Node)) (plans (mut-slice u32)) (i u64))
     bool
     (uses (write nodes plans))
-    (bounds (stack 256) (steps 17179869184))
+    (bounds (stack 224) (steps 17179869184))
 
     (body
-      (let group (at nodes i))
+      (let group (ref (at nodes i)))
       (var mode u32 0)
       (when (or (== group.flat Destination.Statement) (== group.flat Destination.Tail))
         (body
@@ -225,7 +225,7 @@
       (while (< arm group.end)
         (decreases (- group.end arm))
         (body
-          (let branch (at nodes arm))
+          (let branch (ref (at nodes arm)))
           (var value u64 arm)
           (when (== branch.kind Tok.On)
             (body
@@ -257,7 +257,7 @@
       (count u64)
       (scratch (mut-slice u32))) bool
     (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 2112) (steps 549755812864))
+    (bounds (stack 2120) (steps 549755812864))
 
     (body
       (let gaps (+ count 1))
@@ -271,7 +271,7 @@
       (var total u64 0)
       (for i 0 count
         (body
-          (let gap (at scratch (+ gaps i)))
+          (let gap (at plans i))
           (if (or (== gap Gap.Return) (>= gap Gap.Call))
             (body
               (put scratch i total)
@@ -282,84 +282,90 @@
               (put scratch i total)))
           (let node (ref (at nodes i)))
           (let kind node.kind)
-          (when (== kind Tok.At)
+          (when (or (< kind Tok.Close) (> kind Tok.Name))
             (body
-              (let index (field (at nodes (+ i 1)) end))
-              (when (< (field (at nodes index) end) node.end)
+              (when (== kind Tok.At)
                 (body
-                  (set! total (+ total 1))))))
-          (when (and (>= kind Tok.Ct) (<= kind Tok.Source))
-            (body
-              (set! total (+ total 1 (u64 (flag kind))))
+                  (let index (field (at nodes (+ i 1)) end))
+                  (when (< (field (at nodes index) end) node.end)
+                    (body
+                      (set! total (+ total 1))))))
+              (when (and (>= kind Tok.Ct) (<= kind Tok.Source))
+                (body
+                  (set! total (+ total 1 (u64 (flag kind))))
+                  (when
+                    (and
+                      (== kind Tok.Ct)
+                      (== (field (at nodes node.end) kind) Tok.Intrinsic))
+                    (body
+                      (let suffix (ref (at nodes node.end)))
+                      (set! node.end suffix.end)
+                      (set! suffix.kind Tok.Name)
+                      (set! suffix.end (+ i 2))))))
+              (when
+                (or
+                  (== kind Tok.Op)
+                  (and
+                    (== kind Tok.Fn)
+                    (!= (field (at nodes (+ i 1)) kind) Tok.Group)
+                    (!= (field (at nodes (+ i 2)) kind) Tok.Group)))
+                (body
+                  (let last (last-child nodes i))
+                  (when
+                    (and (< last node.end) (== (field (at nodes last) kind) Tok.Body))
+                    (body
+                      (set! (field (at nodes last) flat) Destination.Tail)))))
+              (when (or (== kind Tok.While) (== kind Tok.When) (== kind Tok.For))
+                (body
+                  (set!
+                    (field (at nodes (last-child nodes i)) flat)
+                    Destination.Statement)))
               (when
                 (and
-                  (== kind Tok.Ct)
-                  (== (field (at nodes node.end) kind) Tok.Intrinsic))
+                  (== kind Tok.Escape)
+                  (or
+                    (== (+ i 1) node.end)
+                    (!= (field (at nodes (+ i 1)) end) node.end)))
                 (body
-                  (let suffix (ref (at nodes node.end)))
-                  (set! node.end suffix.end)
-                  (set! suffix.kind Tok.Name)
-                  (set! suffix.end (+ i 2))))))
-          (when
-            (or
-              (== kind Tok.Op)
-              (and
-                (== kind Tok.Fn)
-                (!= (field (at nodes (+ i 1)) kind) Tok.Group)
-                (!= (field (at nodes (+ i 2)) kind) Tok.Group)))
-            (body
-              (let last (last-child nodes i))
-              (when (and (< last node.end) (== (field (at nodes last) kind) Tok.Body))
+                  (call diag-header 3 "invalid escape statement")
+                  (call diag-span path src node.start node.size
+                    "expected exactly one value")
+                  (return false)))
+              (when (== kind Tok.Body) (body (call plan-body nodes plans i)))
+              (when (and (control kind) (not (plan-control nodes plans i)))
                 (body
-                  (set! (field (at nodes last) flat) Destination.Tail)))))
-          (when (or (== kind Tok.While) (== kind Tok.When) (== kind Tok.For))
-            (body
-              (set!
-                (field (at nodes (last-child nodes i)) flat) Destination.Statement)))
-          (when
-            (and
-              (== kind Tok.Escape)
-              (or (== (+ i 1) node.end) (!= (field (at nodes (+ i 1)) end) node.end)))
-            (body
-              (call diag-header 3 "invalid escape statement")
-              (call diag-span path src node.start node.size
-                "expected exactly one value")
-              (return false)))
-          (when (== kind Tok.Body) (body (call plan-body nodes plans i)))
-          (when (and (control kind) (not (plan-control nodes plans i)))
-            (body
-              (call diag-header 3 "invalid match payload binder")
-              (call diag-span path src node.start node.size
-                "expected a single variable before the case body")
-              (return false)))
-          (when (== kind Tok.Struct)
-            (body
-              (var j u64 (+ i 2))
-              (let first (field (at nodes j) kind))
-              (when (and (!= first Tok.Layout) (!= first Tok.Generic))
+                  (call diag-header 3 "invalid match payload binder")
+                  (call diag-span path src node.start node.size
+                    "expected a single variable before the case body")
+                  (return false)))
+              (when (== kind Tok.Struct)
                 (body
-                  (put scratch (+ gaps j) Gap.Layout)
-                  (when (== first Tok.Inv) (body (set! j (field (at nodes j) end))))
+                  (var j u64 (+ i 2))
+                  (let first (field (at nodes j) kind))
+                  (when (and (!= first Tok.Layout) (!= first Tok.Generic))
+                    (body
+                      (put plans j Gap.Layout)
+                      (when (== first Tok.Inv) (body (set! j (field (at nodes j) end))))
+                      (while (< j node.end)
+                        (decreases (- node.end j))
+                        (body
+                          (set! j (field (at nodes j) end))
+                          (put plans j Gap.Offset)))))))
+              (when
+                (and
+                  (or (<= kind Tok.And) (== kind Tok.Or) (== kind Tok.Bor))
+                  (> node.end (+ i 3))
+                  (is-foldable kind))
+                (body
+                  (var j u64 (field (at nodes (field (at nodes (+ i 1)) end)) end))
                   (while (< j node.end)
                     (decreases (- node.end j))
                     (body
-                      (set! j (field (at nodes j) end))
-                      (put scratch (+ gaps j) Gap.Offset)))))))
-          (when
-            (and
-              (or (<= kind Tok.And) (== kind Tok.Or) (== kind Tok.Bor))
-              (> node.end (+ i 3))
-              (is-foldable kind))
-            (body
-              (var j u64 (field (at nodes (field (at nodes (+ i 1)) end)) end))
-              (while (< j node.end)
-                (decreases (- node.end j))
-                (body
-                  (set! total (+ total 1))
-                  (set! j (field (at nodes j) end))))))
+                      (set! total (+ total 1))
+                      (set! j (field (at nodes j) end))))))))
           (set! total (+ total 1))))
 
-      (set! total (+ total (at scratch (+ gaps count))))
+      (set! total (+ total (at plans count)))
       (put scratch count total)
       (when (== total count) (body (return true)))
       (when (> total (len nodes))
@@ -375,11 +381,17 @@
           (let i (- (- count 1) reverse))
           (let target (u64 (at scratch i)))
           (var destination u64 target)
-          (when (!= destination i) (body (put nodes destination (at nodes i))))
+          (let original (ref (at nodes i)))
           (let node (ref (at nodes destination)))
-          (let kind node.kind)
-          (let gap (at scratch (+ gaps node.end)))
-          (var end u64 (at scratch node.end))
+          (let kind original.kind)
+          (let gap (at plans original.end))
+          (var end u64 (at scratch original.end))
+          (when (!= destination i)
+            (body
+              (set! node.kind kind)
+              (set! node.start original.start)
+              (set! node.size original.size)
+              (set! node.flat original.flat)))
           (if (and (== gap 0) (== right-edge (+ destination 1)))
             (body
               (set! node.end end))
