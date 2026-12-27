@@ -1,6 +1,6 @@
 #!/bin/sh
 case $0 in */*) . "${0%/*}/unit_common.sh" ;; *) . ./unit_common.sh ;; esac
-lib=src/std/dns.blade
+lib=src/std/net/dns.blade
 suite=test/blade/std_dns.blade
 ./check.sh --built "$bin" "$lib" "$suite" >"$d/view"
 grep -Fxq 'trust Dns' "$d/view"

@@ -103,7 +103,8 @@ done
 # Distinguish the module with a minimal entry from a closed CT harness
 # supplying public arguments and from the full functional test program.
 t=test/blade
-for file in "$lib"/*.blade; do
+for file in "$lib"/*.blade "$lib"/*/*.blade; do
+    case $file in "$lib"/entry/*) continue ;; esac
     name=${file##*/}
     case $name in
         aead_stream.blade) set -- "$lib/chacha20.blade" "$lib/ct.blade" "$lib/sha256.blade" \

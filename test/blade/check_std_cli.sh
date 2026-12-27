@@ -12,7 +12,7 @@ root=$PWD
 "$blade" fmt src/std/catalog >"$d/catalog"
 cmp "$d/catalog" src/std/catalog
 map=$(cat src/std/catalog)
-set -- src/std/*.blade src/std/entry/*.blade
+set -- src/std/*.blade src/std/*/*.blade
 [ "$(grep -c '(meta source ' src/std/catalog)" = "$#" ] || fail 'wrong catalog size'
 for file do
     read -r kind name extra <"$file"
@@ -124,8 +124,12 @@ for compiler in blade1 blade_rel; do
     expect 0 check --std m empty
     cp unknown src/std/io.blade
     expect 3 check --std m
-    cp "$root"/src/std/*.blade src/std
-    cp "$root"/src/std/entry/*.blade src/std/entry
+    for dir in "$root"/src/std "$root"/src/std/*; do
+        [ -d "$dir" ] || continue
+        dst=${dir#"$root"/}
+        mkdir -p "$dst"
+        cp "$dir"/*.blade "$dst"
+    done
     cp "$root"/examples/*.blade examples
     echo 'not a module' >src/std/json.blade
     expect 4 check --std dup
@@ -133,6 +137,8 @@ for compiler in blade1 blade_rel; do
     expect 3 check --std=LinuxHost examples/wc.blade src/std/entry/host_linux.blade
     expect 0 check --std=Replay examples/fizzbuzz.blade
     expect 0 check --std src/std/config.blade
+    echo '(module Need (export) (import Dns NetAddr Uri) (type Z u64))' >network
+    expect 0 check --std network
     set --
     while [ "$#" -lt 62 ]; do
         echo "(module M$# (export) (import) (type Z u64))" >"m$#"

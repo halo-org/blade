@@ -10,7 +10,7 @@ case ${1:-} in
     -h|--help)
         printf '%s\n' 'Usage: bench/check_report.sh [--check] [BUILD]' \
             'Print deterministic space-separated key=value rows. BUILD defaults to build.' \
-            'Audit compiler (src/*.blade) and all src (including src/std/*.blade).' \
+            'Audit the compiler and standard library except app entry modules.' \
             'Profile byte-identical Dev and Release self-compiles. IDs start at 1.' \
             'Function bytes include inline data. Stack bounds are declarations.' \
             '--check validates the report and prints only test counts.'
@@ -35,7 +35,12 @@ verify "$tmp/profile"
 self_profile "$bin/blade1" dev "$bin/blade1"
 self_profile "$cc" release "$cc"
 "$cc" audit --status src/*.blade >"$tmp/compiler"
-"$cc" audit --status src/std/*.blade >"$tmp/std"
+set --
+for file in src/std/*.blade src/std/*/*.blade; do
+    case $file in src/std/entry/*) continue ;; esac
+    set -- "$@" "$file"
+done
+"$cc" audit --status "$@" >"$tmp/std"
 # Keep all clause rows, but emit one combined summary for the full tree.
 p=0 u=0 e=0 b=0
 for f in compiler std; do
