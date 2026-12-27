@@ -277,6 +277,41 @@ cat >"$d/gen_arity.blade" <<'EOF'
 EOF
 expect_diag generic-arity 4 'Invalid generic declaration or instance:' 'too many type or operation arguments' ':::' -- build "$d/gen_arity.blade" -o "$d/out.elf"
 
+cat >"$d/coins.blade" <<'EOF'
+(module Coins (export Coin mint price project) (import)
+  (type Coin CoinImpl)
+  (struct CoinImpl (amount u64))
+  (fn mint (params (n u64)) Coin (bounds (stack 128) (steps 128))
+    (spec (ensures (worth result n))) (body (return (CoinImpl n))))
+  (fn price (params (x Coin)) u64 (uses (read x)) (bounds (stack 128) (steps 128))
+    (spec (ensures (worth x result))) (body (return x.amount)))
+  (fn project (generic T (needs work (params (x T)) u64))
+    (params (data T)) u64 (bounds (stack 512) (steps 1024))
+    (spec (ensures (== result (work data)))) (body (return (work data)))))
+EOF
+coin_case() {
+    cat >"$d/client.blade" <<EOF
+(module App (export main) (import Coins)
+  (instance value project Coin price)
+  (fn main (params) u64 (bounds (stack 2048) (steps 4096))
+    (body (let c (mint 42)) (return $1))))
+EOF
+}
+coin_case '(project c)'
+expect_diag generic-call 30 'error[E030]: cannot call a generic function directly' \
+    "--> $d/client.blade:4:38" '^^^^^^^ expected an instance name' \
+    "::: $d/coins.blade:8:7" "call the name declared by '(instance name template ...)' instead" \
+    -- build "$d/client.blade" "$d/coins.blade" -o "$d/out.elf"
+coin_case '(field c amonut)'
+expect_diag private-field 23 'error[E023]: private record representation' 'client.blade:4:38' \
+    'use an exported constructor or operation' -- build "$d/client.blade" "$d/coins.blade" -o "$d/out.elf"
+expect_miss 'suggested private member' grep -Eq 'CoinImpl|amount|did you mean|available fields' "$d/blade_rel.err"
+coin_case '(value c)'
+for cc in blade1 blade_rel; do
+    fresh_build "$d/out.elf" "$bin/$cc" build "$d/client.blade" "$d/coins.blade"
+    expect_status 42 "$d/out.elf"
+done
+
 cat >"$d/vc_div.blade" <<'EOF'
 (module D (export main) (import)
   (fn main (params) u64 (bounds (stack 64) (steps 64)) (body (return (/ 10 0)))))
