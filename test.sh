@@ -258,7 +258,7 @@ schedules() {
     check dst 'DST replay' 'replay_deterministic replayed replay_controls'
     run 'DST DAG/cache/trust' 'dst_dag_checks dst_dag_controls dst_dag_trace_matches dst_dag_cli_controls' \
         ./test/blade/check_dst_dag.sh --built build
-    check status_app 'status board' 'status_schedules status_controls status_budgets'
+    native status_app 'status board' 'status_schedules status_controls status_budgets'
 }
 
 mutations() {
@@ -365,6 +365,7 @@ done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
     for suite in projections diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
+        loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
