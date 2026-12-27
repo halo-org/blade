@@ -172,6 +172,38 @@ reject 8 "$cc" build --cache "$d/client" "$d/provider" -o "$d/rejected"
 reject 6 "$cc" audit --strict "$d/client" "$d/provider"
 reject 3 "$cc" build "$d/client" "$d/provider" "$d/provider" -o "$d/rejected"
 
+# Main also calls both operations directly. Keep those calls and declarations
+# identical; the concrete loops use the primitive expressions themselves.
+iterators=test/blade/generic_iterators.blade
+"$cc" fmt "$iterators" >"$d/fmt"
+cmp "$iterators" "$d/fmt"
+while IFS= read -r line; do
+    case $line in
+        '  (fn count-if '*) line='  (fn count-above' ;;
+        '  (fn any '*) line='  (fn any-above' ;;
+        '  (fn fold '*) line='  (fn fold-bits' ;;
+        '  (instance '*) continue ;;
+        *)
+            for t in T A C; do replace " $t" ' u32'; done
+            replace '(test ' '(> '
+            replace '(step ' '(^ ' ;;
+    esac
+    printf '%s\n' "$line"
+done <"$iterators" >"$d/inline"
+for mode in build --mode=dev; do
+    fresh_build "$d/app" "$cc" "$mode" --nonfunc "$iterators"
+    fresh_build "$d/base" "$cc" "$mode" --nonfunc "$d/inline"
+    cmp "$d/base" "$d/app"
+    verify_both 0 "$d/app"
+    "$d/app"
+done
+for fn in count-if any fold; do
+    lower_bound "$fn" stack <"$iterators" >"$d/bad"
+    reject 8 "$cc" build --nonfunc "$d/bad" -o "$d/rejected"
+    lower_bound "$fn" steps <"$iterators" >"$d/bad"
+    reject 53 "$cc" build --nonfunc "$d/bad" -o "$d/rejected"
+done
+
 # Unlike the ordinary backend, boot must not erase an unresolved template.
 code=0
 "$bin/lisp0" boot/boot.lisp "$lib" "$run" -o "$d/rejected" >"$d/log" 2>&1 || code=$?
@@ -215,6 +247,25 @@ bad 4 "(fn f (generic T) (params (x T)) T $leaf (body (return (g x))))
        (fn g (generic U) (params (x U)) U $leaf (body (return x))) (instance a f u32)"
 actual="$comparison (instance i compare u32 op)"
 args='(params (x u32) (y u32))'
+# Reversed parameters and implicit width conversions must keep their meanings.
+cat >"$d/fallback" <<EOF
+(module Fallback (export main) (import)
+  (fn narrow (params (x u8) (y u8)) bool $leaf (body (return (< x y))))
+  (fn reversed $args bool $leaf (body (return (< y x))))
+  (fn main (params) u64 $cap
+    (body (let x (u32 256)) (let y (u32 1))
+      (assert (narrow x y)) (assert (reversed x y)) (return 0))))
+EOF
+fresh_build "$d/app" "$cc" build --nonfunc "$d/fallback"
+"$d/app"
+bad 6 "(fn guarded $args bool $leaf (spec (requires (< x 10)) (ensures (<= result 1)))
+       (body (return (> x y))))" "(fn main (params) u64 $cap
+       (body (let x (u32 256)) (let y (u32 1)) (return (u64 (guarded x y)))))"
+grep -Fq 'Unproved VC: requires main' "$d/err"
+bad 21 "$less (fn invalid (params (x bool) (y bool)) bool $cap (body (return (less x y))))"
+bad 34 "$less (fn invalid $args bool $cap (body (return (less x))))"
+bad 34 "$less (fn invalid $args bool $cap (body (return (less x y x))))"
+
 bad 4 "$actual (fn op $args u32 $leaf (body (return x)))"
 bad 4 "$actual (fn op (params (x u32)) bool $leaf (body (return false)))"
 bad 4 "$actual (fn op $args bool (uses (write x)) $leaf (body (return false)))"
@@ -274,4 +325,4 @@ EOF
         if [ "$branch" = no ]; then "$cc" verify "$d/ct"; else reject 8 "$cc" verify "$d/ct"; fi
     done
 done
-printf 'generic_image_comparisons=2 generic_controls=%d\n' "$rejected"
+printf 'generic_image_comparisons=4 generic_controls=%d\n' "$rejected"
