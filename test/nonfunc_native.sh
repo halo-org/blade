@@ -101,7 +101,8 @@ for mode in dev release; do
     checks=$((checks+1))
     # Direct checks every declaration, not just functions reachable from main.
     modules=0
-    for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade; do
+    for module in src/arena.blade src/lex.blade src/parse.blade src/std/*.blade src/std/*/*.blade; do
+        case $module in src/std/entry/*) continue ;; esac
         if [ "$module" = "$uring" ]; then continue; fi
         entry=entry
         set -- "$module"
@@ -139,7 +140,8 @@ for mode in dev release; do
         fi
     done
     set -- src/arena.blade src/lex.blade src/parse.blade
-    for module in src/std/*.blade; do
+    for module in src/std/*.blade src/std/*/*.blade; do
+        case $module in src/std/entry/*) continue ;; esac
         if [ "$module" != "$uring" ]; then
             set -- "$@" "$module"
         fi
