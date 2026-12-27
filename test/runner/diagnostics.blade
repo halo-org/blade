@@ -1,6 +1,6 @@
 (module DiagnosticCases
   (export diagnostics)
-  (import Process NativeTest Io)
+  (import Process NativeTest Io Fixtures Workspace)
 
   (axiom symlink (nr 88) (args target name))
 
@@ -20,6 +20,349 @@
 
       (return unit)))
 
+  (fn consume (params (c (ref Cursor)) (text (slice u8))) unit
+    (uses linux (write c) (read text))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (body
+      (let n (len text))
+      (need (and (<= n (len c.data)) (same (window c.data 0 n) text)) text)
+      (set! c.data (rest c.data n))
+      (return unit)))
+
+  (fn position (params (c (ref Cursor)) (n u64)) unit
+    (uses linux (write c))
+    (bounds (stack 8192) (steps 4398046511104))
+
+    (body
+      (let (mut digits) (type (array u8 20)))
+      (consume c " ")
+      (return (consume c (window digits 0 (u64-to-dec digits n))))))
+
+  (fn quoted-bytes (params (c (ref Cursor)) (start u64) (size u64)) unit
+    (uses linux (write c))
+    (bounds (stack 8192) (steps 1125899906842624))
+
+    (body
+      (consume c "\"")
+      (let hex "0123456789abcdef")
+      (for i start (+ start size)
+        (body
+          (let data c.data)
+          (need (> (len data) 0) "unfinished string")
+          (if (and (>= i 32) (< i 127) (!= i 34) (!= i 37) (!= i 92))
+            (body
+              (need (== (at data 0) i) "printable byte escaped or changed")
+              (set! c.data (rest data 1)))
+            (body
+              (need
+                (and
+                  (>= (len data) 3)
+                  (== (at data 0) 37)
+                  (== (at data 1) (at hex (/ i 16)))
+                  (== (at data 2) (at hex (% i 16)))) "expected lowercase %hh")
+              (set! c.data (rest data 3))))))
+
+      (return (consume c "\""))))
+
+  (fn record-span (params (c (ref Cursor)) (byte u64) (size u64) (start u64) (end u64))
+    unit
+    (uses linux (write c))
+    (bounds (stack 16384) (steps 2251799813685248))
+
+    (body
+      (consume c " (span ")
+      (quoted-bytes c byte size)
+      (position c start)
+      (position c end)
+      (return (consume c ")"))))
+
+  (fn check-records (params (data (slice u8))) unit
+    (uses linux (read data))
+    (bounds (stack 32768) (steps 9223372036854775808))
+
+    (body
+      (let (mut input) (Cursor data))
+      (let c (ref input))
+      (for i 0 256
+        (body
+          (consume c "(diagnostic (code E")
+          (let code (split c 41))
+          (need (and (== (len code) 3) (== (decimal code) (+ i 1))) "diagnostic code")
+          (record-span c i 1 i (+ i 1))
+          (consume c " (related")
+          (record-span c (- 255 i) 1 0 i)
+          (consume c ") (reason ")
+          (quoted-bytes c i 1)
+          (consume c "))\n")))
+
+      (consume c "(diagnostic (code E999)")
+      (record-span c 0 0 0 0xffffffffffffffff)
+      (consume c " (related")
+      (for i 0 64
+        (body
+          (record-span c i 1 i i)))
+
+      (consume c ") (reason ")
+      (quoted-bytes c 0 256)
+      (consume c "))\n")
+      (return (need (== (len c.data) 0) "invalid calls emitted diagnostics"))))
+
+  (fn record-pair (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 65536) (heap 8388608) (steps 18446744073709551615))
+
+    (body
+      (let sources
+        "src/lex.blade src/parse.blade src/check.blade src/diag.blade test/blade/compiler/diagnostic_bytes.blade -o @/messages")
+      (let (mut first) (type (slice u8) ""))
+      (for tier 0 2
+        (body
+          (let cc
+            (select
+              (== tier 0) "build/blade1 --internal-dev"
+              "build/blade_rel --internal-release"))
+          (execute s (args cc sources) 0)
+          (execute s "@/messages" 0)
+          (require s (== (len s.output) 0) "records on stdout")
+          (if (== tier 0)
+            (body
+              (check-records s.errors)
+              (set! first (join s.errors "")))
+            (body
+              (require s (same first s.errors) "record tiers differ")))
+          (remove (path s "@/messages"))))
+
+      (return unit)))
+
+  (fn reject-pair
+    (params
+      (s (ref Launch))
+      (command (slice u8))
+      (input (slice u8))
+      (status u64)
+      (label (slice u8))) unit
+    (uses linux (write s) (read command input label))
+    (bounds (stack 57344) (heap 1048576) (steps 288230376151711744))
+
+    (body
+      (need (!= status 0) label)
+      (let image (path s "@/out.elf"))
+      (let cert (path s "@/out.cert"))
+      (remove image)
+      (remove cert)
+      (let (mut first) (type (slice u8) ""))
+      (for tier 0 2
+        (body
+          (let cc (select (== tier 0) dev release))
+          (if (== (len input) 0)
+            (body
+              (execute s (args cc command) status))
+            (body
+              (feed s (args cc command) input status)))
+          (require s (and (== (len s.output) 0) (> (len s.errors) 0)) label)
+          (no-output s image)
+          (no-output s cert)
+          (if (== tier 0)
+            (body
+              (set! first (join s.errors "")))
+            (body
+              (require s (same first s.errors) label)))))
+
+      (return unit)))
+
+  (fn syntax-error (params (s (ref Launch)) (text (slice u8)) (message (slice u8))) unit
+    (uses linux (write s) (read text message))
+    (bounds (stack 73728) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (save (path s "@/input") text)
+      (reject-pair s "build @/input -o @/out.elf" "" 3 message)
+      (require s
+        (and (== (find s.errors "error[E003]: ") 0) (has s.errors message)) message)
+      (for i 0 (len s.errors)
+        (body
+          (let b (at s.errors i))
+          (require s
+            (or (== b 10) (== b 9) (and (>= b 32) (< b 127))) "raw diagnostic byte")))
+
+      (return unit)))
+
+  (fn binary-inputs (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 81920) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let (mut buf) (type (array u8 128)))
+      (let (mut pairs) (u64 0))
+      (for kind 0 2
+        (body
+          (let at-name (== kind 0))
+          (let pos
+            (append buf 0
+              (select at-name "(module Fi"
+                "(module File (export) (import) (const X (slice u8) \"a")))
+          (let end
+            (append buf
+              (+ pos 1)
+              (select at-name "le (export) (import) (type X u8))" "z\"))")))
+          (for byte 0 256
+            (body
+              (when (or (< byte 32) (>= byte 127))
+                (body
+                  (set! (at buf pos) (u8 byte))
+                  (let space (or (== byte 9) (== byte 10) (== byte 13)))
+                  (let newline (or (== byte 10) (== byte 13)))
+                  (let message
+                    (select
+                      (and at-name space) "syntax error: unexpected 'le'"
+                      (select
+                        (and (not at-name) newline) "raw newline inside string literal"
+                        "unexpected non-ASCII or control byte")))
+                  (syntax-error s (window buf 0 end) message)
+                  (let location
+                    (select
+                      (not at-name) "input:1:54"
+                      (select
+                        (== byte 10) "input:2:1"
+                        (select space "input:1:12" "input:1:11"))))
+                  (require s (has s.errors location) "wrong invalid byte column")
+                  (set! pairs (+ pairs 1))))))))
+
+      (return pairs)))
+
+  (fn truncated (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 81920) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let complete "(module File (export) (import) (const X (slice u8) \"a\\\"b\"))")
+      (save (path s "@/input") complete)
+      (execute s (args dev "check @/input") 0)
+      (execute s (args release "check @/input") 0)
+      (for n 0 (len complete)
+        (body
+          (syntax-error s (window complete 0 n) "input:")))
+
+      (let buf (mmap 16384))
+      (let (mut pos)
+        (append buf 0
+          "(module App (export main) (import) (fn main (params) u64 (bounds (stack 32) (steps 128)) (body (return "))
+      (for i 0 1024
+        (body
+          (set! pos (append buf pos "(+ 1 "))))
+
+      (set! pos (append buf pos "1"))
+      (for i 0 1028
+        (body
+          (set! pos (append buf pos ")"))))
+
+      (syntax-error s (window buf 0 pos) "nesting exceeds 256 forms")
+      (syntax-error s "(module Foo (export) (import) ;unfinished"
+        "comments are not allowed")
+      (syntax-error s "(module Foo (export) (import) (const X (slice u8) \"end\\"
+        "unterminated string literal")
+      (return (+ (len complete) 3))))
+
+  (fn invalid-command (params (s (ref Launch)) (input (slice u8))) unit
+    (uses linux (write s) (read input))
+    (bounds (stack 73728) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (reject-pair s "session @/app -o @/out.elf" input 1 "invalid session frame")
+      (return
+        (require s
+          (has s.errors "expected (build) or (quit) followed by a newline")
+          "session frame diagnostic"))))
+
+  (fn transcripts (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 81920) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let line "(build)\n")
+      (for n 1 (len line)
+        (body
+          (invalid-command s (window line 0 n))))
+
+      (let (mut frame) (type (array u8 16)))
+      (for n 0 (len line)
+        (body
+          (let _ (append frame (append frame 0 line) line))
+          (set! (at frame n) 0)
+          (invalid-command s frame)
+          (set! (at frame n) 255)
+          (invalid-command s frame)))
+
+      (let _ (append frame 0 "(quit)"))
+      (set! (at frame 6) 13)
+      (set! (at frame 7) 10)
+      (invalid-command s (window frame 0 8))
+      (invalid-command s "(check)\n(quit)\n")
+      (return (+ (* 3 (len line)) 1))))
+
+  (fn unchanged-files (params (dir (slice u8)) (empty bool)) unit
+    (uses linux (read dir))
+    (bounds (stack 16384) (heap 2097152) (steps 288230376151711744))
+
+    (body
+      (let (mut data) (directory-data dir))
+      (while (> (len data) 0)
+        (decreases (len data))
+        (body
+          (let width (+ (u64 (at data 16)) (<< (u64 (at data 17)) 8)))
+          (need (and (> width 19) (<= width (len data))) dir)
+          (let (mut file) (Cursor (window data 19 (- width 19))))
+          (let leaf (split (ref file) 0))
+          (need
+            (or
+              (same leaf ".")
+              (same leaf "..")
+              (and
+                (not empty)
+                (or
+                  (same leaf "input")
+                  (same leaf "app")
+                  (same leaf "cycle")
+                  (same leaf "protected")))) leaf)
+          (set! data (rest data width))))
+
+      (return unit)))
+
+  (const CurrentDirectory u64 4294967196)
+
+  (const ExclusiveCreate u64 193)
+
+  (const OwnerReadWrite u64 384)
+
+  (const OwnerReadSearch u64 320)
+
+  (const OwnerDirectory u64 448)
+
+  (fn protected-cache (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 81920) (heap 8388608) (steps 576460752303423488))
+
+    (body
+      (let dir (path s "@/protected"))
+      (directory dir)
+      (permissions dir OwnerReadSearch)
+      (let probe (path s "@/protected/probe"))
+      (let (mut name) (type (array u8 4096)))
+      (set! (at name (append name 0 probe)) 0)
+      (let fd (openat CurrentDirectory name ExclusiveCreate OwnerReadWrite))
+      (let (mut cache) (type (slice u8) "@/protected"))
+      (when (>= fd 0)
+        (body
+          (need (== (close fd) 0) probe)
+          (remove probe)
+          (set! cache "/proc/self/fd")))
+      (let command (args (join "build --cache=" cache) "@/app -o @/out.elf"))
+      (reject-pair s command "" 8 "read-only cache")
+      (require s (has s.errors "Cannot open cache file:") "read-only cache")
+      (permissions dir OwnerDirectory)
+      (return (unchanged-files dir true))))
+
   (fn diagnostic-pair
     (params (session (ref Launch)) (c (ref Cursor)) (expected (slice u8))) u64
     (uses linux (write session c) (read expected))
@@ -28,24 +371,7 @@
     (body
       (let label (next-item c))
       (let status (decimal (next-item c)))
-      (let image (path session "@/out.elf"))
-      (let cert (path session "@/out.cert"))
-      (remove image)
-      (remove cert)
-      (let (mut first) (type (slice u8) ""))
-      (for tier 0 2
-        (body
-          (let compiler (select (== tier 0) dev release))
-          (execute session (args compiler c.data) status)
-          (require session (== (len session.output) 0) label)
-          (no-output session image)
-          (no-output session cert)
-          (if (== tier 0)
-            (body
-              (set! first (join session.errors "")))
-            (body
-              (require session (same first session.errors) label)))))
-
+      (reject-pair session c.data "" status label)
       (let (mut checks) (type u64 0))
       (let (mut terms) (type Cursor (Cursor expected)))
       (while (> (len terms.data) 0)
@@ -136,6 +462,8 @@
 
     (body
       (let (mut checks) (type u64 0))
+      (let workspace session.directory)
+      (let (mut swept) (u64 0))
       (let (mut controls) (type u64 0))
       (let (mut records) (u64 0))
       (let (mut input) (type Cursor (Cursor data)))
@@ -147,6 +475,19 @@
           (cond
             (on (or (same op "#") (== (len op) 0))
               (body))
+            (on (same op "isolate")
+              (body
+                (set! session.directory (path session "@/negative"))
+                (directory session.directory)))
+            (on (same op "sweep")
+              (body
+                (record-pair session)
+                (protected-cache session)
+                (set! swept
+                  (+ 1
+                    (binary-inputs session)
+                    (truncated session)
+                    (transcripts session)))))
             (on (same op "file")
               (body
                 (let n (find input.data "\nEND\n"))
@@ -223,8 +564,13 @@
               (prepare session op)))))
 
       (need
-        (and (>= checks 541) (>= controls 156) (>= records 19))
+        (and (>= checks 573) (>= controls 178) (>= records 19))
         "truncated diagnostics corpus")
+      (need (>= swept 410) "missing generated invalid inputs")
+      (unchanged-files session.directory false)
+      (set! session.directory workspace)
+      (set! controls (+ controls swept))
+      (set! checks (+ checks swept 257))
       (let _ (write 1 "diag_checks="))
       (report checks)
       (let _ (write 1 " diag_controls="))
