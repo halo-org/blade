@@ -61,7 +61,8 @@
                     (or
                       (has s.errors "constant-time '(meta ct true)' check failed")
                       (has s.errors
-                        "constant-time call-site taint evidence check failed")))
+                        "constant-time call-site taint evidence check failed")
+                      (has s.errors "declared stack bound exceeded")))
                   (and
                     (== code 53)
                     (or
@@ -169,6 +170,26 @@
         "layout test did not build")
       (return result)))
 
+  (fn rfc-image (params (s (ref Launch)) (file (slice u8)) (extra (slice u8))) Verdict
+    (uses linux (write s) (read file extra))
+    (bounds (stack 131072) (heap 1048576) (steps 576460752303423488))
+
+    (body
+      (let command (args release "--mode=release --nonfunc --invariants"))
+      (let image (path s "@/rfc"))
+      (call remove image)
+      (call execute s (args (args command file) (args extra "-o @/rfc")) 0)
+      (call fresh s image)
+      (call execute s (args release "verify @/rfc") 8)
+      (call require s
+        (has s.errors "constant-time '(meta ct true)' check failed")
+        "unexpected RFC verifier result")
+      (let status (invoke s "@/rfc" false))
+      (call require s
+        (and (== (len s.errors) 0) (or (== status 0) (== status 255)))
+        "RFC vector execution failed")
+      (return (classify-mutation 0 status))))
+
   (fn supplement
     (params
       (s (ref Launch))
@@ -181,6 +202,9 @@
     (bounds (stack 131072) (heap 16777216) (steps 576460752303423488))
 
     (body
+      (when (same extra "test/blade/std_chacha20.blade")
+        (body
+          (return (rfc-image s file extra))))
       (var input (slice u8) file)
       (when model
         (body
@@ -208,10 +232,130 @@
 
   (fn taint-site (params (file (slice u8)) (index u64)) bool
     (uses (read file))
-    (bounds (stack 2048) (steps 1099511627776))
+    (bounds (stack 512) (steps 8796093022208))
 
     (body
+      (when (same file "src/std/crypto/blake2s.blade")
+        (body
+          (return (or (== index 17) (== index 65)))))
+      (when (same file "src/std/crypto/sha256.blade") (body (return (== index 43))))
+      (when (same file "src/std/crypto/chacha20.blade")
+        (body
+          (return
+            (or
+              (== index 1)
+              (== index 7)
+              (== index 25)
+              (== index 30)
+              (== index 51)
+              (== index 118)
+              (== index 177)))))
       (return (and (same file "src/std/encoding/token.blade") (== index 37)))))
+
+  (const WriteFile (slice u8) "src/std/system/fd_io.blade")
+
+  (enum Probe u64
+    (NoProbe 0)
+    (WriteLimit 1)
+    (LastBlock 2)
+    (StreamLimit 3)
+    (MessageLimit 4))
+
+  (fn probe-for (params (file (slice u8)) (index u64)) u64
+    (uses (read file))
+    (bounds (stack 512) (steps 8796093022208))
+
+    (body
+      (when
+        (and
+          (same file WriteFile)
+          (or
+            (== index 4)
+            (== index 7)
+            (== index 11)
+            (== index 13)
+            (== index 16)
+            (== index 18)
+            (== index 19)))
+        (body
+          (return Probe.WriteLimit)))
+      (when
+        (and
+          (same file "src/std/crypto/checksum.blade")
+          (or (== index 28) (== index 76) (== index 105)))
+        (body
+          (return Probe.LastBlock)))
+      (when
+        (and
+          (same file "src/std/crypto/chacha20.blade")
+          (or (== index 74) (and (>= index 166) (<= index 168))))
+        (body
+          (return Probe.StreamLimit)))
+      (when
+        (and
+          (same file "src/std/crypto/blake2s.blade")
+          (or (== index 27) (== index 56)))
+        (body
+          (return Probe.MessageLimit)))
+      (return Probe.NoProbe)))
+
+  (fn edge-test
+    (params (s (ref Launch)) (command (slice u8)) (source (slice u8)) (probe u64))
+    Verdict
+    (uses linux (write s) (read command source))
+    (bounds (stack 131072) (heap 33554432) (steps 576460752303423488))
+
+    (body
+      (var reduced (slice u8) source)
+      (var closure (slice u8) "")
+      (let test "@/image")
+      (cond
+        (on (== probe Probe.WriteLimit)
+          (body
+            (let start (find reduced "(fn write-all "))
+            (let stop (find reduced "(fn write-str "))
+            (call need
+              (and (< start stop) (< stop (len reduced))) "missing write-all body")
+            (set! reduced
+              (join "(module FdIo (export write-all) (import) "
+                (join (window reduced start (- stop start)) ")")))
+            (set! reduced (substitute reduced "(stack 96)" "(stack 128)"))
+            (set! reduced (substitute reduced "count 0xffffffff" "count 20"))
+            (set! reduced (substitute reduced "0xffffffff\n" "20\n"))
+            (set! reduced
+              (substitute reduced "(write fd (window text"
+                "(if (== fd 42) (body (assert (== attempt 0)) (i64 0)) (write fd (window (window text"))
+            (set! reduced
+              (substitute reduced "count written))))" "count written)) 0 1))))"))
+            (set! closure "test/mutation/short.blade")))
+        (on (== probe Probe.LastBlock)
+          (body
+            (set! reduced (substitute reduced "0x3fffffff\n" "5\n"))
+            (set! reduced (substitute reduced "0x33333333\n" "4\n"))
+            (set! closure "test/mutation/blocks.blade")))
+        (on (== probe Probe.StreamLimit)
+          (body
+            (set! reduced
+              (substitute reduced "MaxBytes u64 274877906880" "MaxBytes u64 64"))
+            (set! reduced
+              (substitute reduced "(export quarter-round"
+                "(export carry quarter-round"))
+            (set! closure "test/mutation/stream_size.blade")))
+        (body
+          (call need (== probe Probe.MessageLimit) "invalid limit model")
+          (set! reduced (substitute reduced "274877906880) (!=" "64) (!="))
+          (set! reduced
+            (substitute reduced "(var prefix u64 0)" "(var prefix u64 4294967296)"))
+          (set! closure "test/mutation/hash_size.blade")))
+      (let target (path s "@/edge.blade"))
+      (call remove target)
+      (call save target reduced)
+      (let build (args (args command target) (args closure "-o @/image")))
+      (let verdict (check-image s build test))
+      (call require s
+        (or (== verdict Verdict.Survived) (== verdict Verdict.TestKilled))
+        "limit model must compile and verify")
+      (return verdict)))
 
   (fn limit-site (params (utf8 bool) (index u64)) bool
     (bounds (stack 64) (steps 128))
@@ -380,6 +524,12 @@
           (let site (ref (at sites i)))
           (call edit s (ref cmd) source file site (+ i 1))
           (let index (+ i 1))
+          (let probe (probe-for file index))
+          (let repeats (and (same file WriteFile) (== site.change Change.OmitStore)))
+          (when repeats
+            (body
+              (call need
+                (and (== probe Probe.WriteLimit) (== i 15)) "unbounded write model")))
           (let limit (and limited (limit-site utf8 index)))
           (let slow (and utf8 (or (== index 48) (== index 52))))
           (let control (select (== index 48) "@/image valid" "@/image invalid"))
@@ -387,14 +537,22 @@
             (run-image s
               (ref cmd)
               (select slow scalar-build build)
-              (select slow control test)))
+              (select slow control (select repeats cmd.image test))))
+          (when
+            (and
+              (same file WriteFile)
+              (not repeats)
+              (== verdict Verdict.Survived)
+              (not (same reference s.output)))
+            (body
+              (set! verdict Verdict.TestKilled)))
           (when (and tree (== verdict Verdict.Survived))
             (body
               (call require s (same reference s.output) "surviving model trace differs")
               (set! verdict
                 (tree-probe s (load (path s "@/mutant.blade")) command tail))))
-          (let scaled (or limit (and model (== index 248))))
-          (when scaled
+          (let scaled (or (!= probe Probe.NoProbe) limit (and model (== index 248))))
+          (when (and scaled (== probe Probe.NoProbe))
             (body
               (call need
                 (and (> (len extra) 0) (== verdict Verdict.Survived))
@@ -410,6 +568,14 @@
                 (select limit
                   (bounded-test s command mutant extra utf8 index)
                   (supplement s command mutant extra model true)))))
+          (when (!= probe Probe.NoProbe)
+            (body
+              (call require s (== verdict Verdict.Survived) "expected limit survivor")
+              (call require s
+                (== (edge-test s command source probe) Verdict.Survived)
+                "original failed limit model")
+              (set! verdict
+                (edge-test s command (load (path s "@/mutant.blade")) probe))))
           (when scaled
             (body
               (if (and utf8 (== index 48))
@@ -438,7 +604,10 @@
                   (has s.errors "constant-time call-site taint evidence check failed")
                   (select
                     (== site.change Change.Arithmetic)
-                    (has s.errors "constant-time '(meta ct true)' check failed")
+                    (select
+                      (and (same file "src/std/system/trace.blade") (== index 44))
+                      (has s.errors "declared stack bound exceeded")
+                      (has s.errors "constant-time '(meta ct true)' check failed"))
                     (select
                       (== site.change Change.Constant)
                       (and
@@ -496,7 +665,7 @@
       (var plans Cursor (Cursor (load "test/mutation/campaign.cases")))
       (call split (ref plans) 10)
       (var pending (slice u8) "")
-      (for i 0 27
+      (for i 0 33
         (body
           (var plan Cursor (Cursor (split (ref plans) 10)))
           (let group (split (ref plan) 124))

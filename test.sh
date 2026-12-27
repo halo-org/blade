@@ -5,7 +5,8 @@ export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
 mutation_groups='mutations mutate_core mutate_map mutate_config mutate_json mutate_cbor mutate_resp mutate_uri
                  mutate_http1 mutate_h2frame mutate_websocket mutate_mux mutate_dns mutate_compress mutate_netaddr
-                 mutate_utf8 mutate_csv mutate_sexpr mutate_bytes mutate_token-1 mutate_token-2 mutate_html-1 mutate_html-2'
+                 mutate_utf8 mutate_csv mutate_sexpr mutate_bytes mutate_token-1 mutate_token-2 mutate_html-1 mutate_html-2
+                 mutate_checksum mutate_blake2s mutate_sha256 mutate_chacha20 mutate_trace mutate_fd_io'
 case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
     1:--parity-cold) groups=parity_cold ;;
