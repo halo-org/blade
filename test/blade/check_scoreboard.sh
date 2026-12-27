@@ -21,6 +21,8 @@ if [ "$#" -eq 0 ]; then stripped ./bootstrap.sh "$bin"; fi
 "$bin/blade_rel" build src/*.blade -o "$d/checked"
 "$bin/blade1" verify "$d/checked"
 checked=$(wc -c <"$d/checked")
+"$d/checked" build --std=LinuxHost examples/wc.blade -o "$d/wc"
+wc_bytes=$(wc -c <"$d/wc")
 
 fail() { printf 'scoreboard %s: %s\n' "$format" "$*" >&2; exit 1; }
 expect() {
@@ -41,7 +43,7 @@ row() {
     case $1 in
         bootstrap) ms=$positive samples=1 ;;
         stage) bytes=$3 ;;
-        self_compile|verify)
+        self_compile|verify|app_build)
             bytes=$3 ms='(0|[1-9][0-9]*)[.][0-9]{6}' samples=$runs
             if [ "$1" = self_compile ]; then fixed=true; fi ;;
         audit|loc) count=${3:-$positive} ;;
@@ -87,6 +89,7 @@ validate() {
     if [ "$cache" = yes ]; then row self_compile release_cached "$release"; fi
     row self_compile build "$checked"
     row verify build "$checked"
+    row app_build wc_mean_16 "$wc_bytes"
     set -- src/*.blade
     row audit total_src_loc
     row audit modules "$#"

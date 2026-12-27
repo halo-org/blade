@@ -33,6 +33,9 @@ while [ "$#" -gt 0 ]; do
                 'Self-compile and verify: median of N runs (default 3), monotonic wall clock.' \
                 'dev and release use raw modes. build includes the machine check.' \
                 'Each compiler must reproduce itself. verify checks the build image separately.' \
+                'app_build wc_mean_16: median of N samples, in ms per checked wc build.' \
+                'Each sample averages 16 builds including process startup and output.' \
+                'Byte comparisons follow each sample. Strict audit and execution are untimed.' \
                 '--cache: time Release rebuilds after priming a private proof cache.' \
                 '--native: raw --mode=release, no final audit (8 workloads, warmup + 5 samples; 800 MB).' \
                 '--checked: run native workloads with blade build instead. No timings on audit refusal.' \
@@ -74,27 +77,38 @@ build_timer "$tmp/blade_rel" "$tmp/timer"
 time_image() {
     action=$1 mode=$2 image=$3
     shift 3
+    batch=1 reference=$image
+    if [ "$action" = app_build ]; then batch=16; reference=$tmp/wc; fi
     times= i=0
     while [ "$i" -lt "$samples" ]; do
         output=$tmp/output-$mode-$i
+        j=0
         t0=$("$tmp/timer")
-        if [ "$action" = verify ]; then
-            "$image" verify "$image"
-        else
-            "$image" "$@" -o "$output"
-        fi >"$tmp/log" 2>&1 || {
-            cat "$tmp/log" >&2
-            die "$mode $action failed"
-        }
+        while [ "$j" -lt "$batch" ]; do
+            if [ "$action" = verify ]; then
+                "$image" verify "$image"
+            else
+                "$image" "$@" -o "$output-$j"
+            fi >"$tmp/log" 2>&1 || {
+                cat "$tmp/log" >&2
+                die "$mode $action failed"
+            }
+            j=$((j+1))
+        done
         t1=$("$tmp/timer")
-        if [ "$action" = self_compile ]; then cmp "$image" "$output" >&2; fi
+        if [ "$action" != verify ]; then
+            while [ "$j" -gt 0 ]; do
+                j=$((j-1))
+                cmp "$reference" "$output-$j" >&2
+            done
+        fi
         if [ "$mode" = release_cached ]; then cmp "$tmp/hits" "$tmp/log" >&2; fi
         uint "$t0" && uint "$t1" && [ "$t1" -gt "$t0" ] || die "invalid $action interval"
-        times="$times $((t1 - t0))"
+        times="$times $(((t1 - t0 + batch/2) / batch))"
         i=$((i+1))
     done
     elapsed=$(median_ns $times)
-    size=$(file_bytes "$image")
+    size=$(file_bytes "$reference")
     duration=$(ms "$elapsed")
     printf '%s %s %s %s - %d\n' "$action" "$mode" "$size" "$duration" "$samples" >>"$tmp/rows"
 }
@@ -127,6 +141,22 @@ set -- src/*.blade
 "$tmp/blade1" build "$@" -o "$tmp/checked" >&2
 time_image self_compile build "$tmp/checked" build "$@"
 time_image verify build "$tmp/checked"
+
+# Amortize the timer launch over distinct processes, not in-process compilations.
+set -- --std=LinuxHost examples/wc.blade
+"$tmp/checked" audit --strict "$@" >"$tmp/wc-audit" || {
+    cat "$tmp/wc-audit" >&2
+    die 'wc strict audit failed'
+}
+grep -q ' unproved_export_clauses=0 ' "$tmp/wc-audit" || die 'wc public contract audit failed'
+"$tmp/blade1" build "$@" -o "$tmp/wc"
+"$tmp/checked" verify "$tmp/wc"
+printf 'a b\n' >"$tmp/in"
+printf '1 2 4\n' >"$tmp/expected"
+"$tmp/wc" <"$tmp/in" >"$tmp/actual"
+cmp "$tmp/expected" "$tmp/actual" >&2
+time_image app_build wc_mean_16 "$tmp/checked" build "$@"
+set -- src/*.blade
 
 # Count the same two projections as the compiler contract audit. Only the
 # public view compacts headers and includes the transitive trust lines.
