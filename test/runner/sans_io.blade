@@ -1,0 +1,310 @@
+(module ClosureCases
+  (export run-sans_io)
+  (import Process NativeTest LibraryCases Fixtures Workspace Trials)
+
+  (struct Counts
+    (checks u64)
+    (controls u64))
+
+  (const inputs (slice u8) "@/replay.blade @/rpc.blade")
+
+  (fn roots (params (s (ref Launch)) (rpc bool) (replay bool)) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (for i 0 2
+        (body
+          (let name (select (== i 0) "rpc.blade" "replay.blade"))
+          (let code (load (join "test/integration/sans_io/" name)))
+          (let plain (changed code "  (pure)\n" ""))
+          (call store s
+            (join "@/" name)
+            (select (select (== i 0) rpc replay) code plain))))
+
+      (return unit)))
+
+  (fn failure
+    (params
+      (s (ref Launch))
+      (counts (ref Counts))
+      (command (slice u8))
+      (code u64)
+      (reason (slice u8))) unit
+    (uses linux (write s counts) (read command reason))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call execute s command code)
+      (call require s (has s.errors reason) reason)
+      (call no-output s (path s "@/bad"))
+      (set! counts.controls (+ counts.controls 1))
+      (return unit)))
+
+  (fn policy
+    (params
+      (s (ref Launch))
+      (counts (ref Counts))
+      (phase (slice u8))
+      (files (slice u8))
+      (reason (slice u8))) unit
+    (uses linux (write s counts) (read phase files reason))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let tool (select (same phase "--mode=dev") dev release))
+      (let query (or (same phase "audit") (same phase "check")))
+      (let command (args (args tool phase) files))
+      (return
+        (failure s counts
+          (select query command (args command "-o @/bad")) 56
+          (join "pure: " reason)))))
+
+  (fn all-phases
+    (params
+      (s (ref Launch))
+      (counts (ref Counts))
+      (files (slice u8))
+      (reason (slice u8))) unit
+    (uses linux (write s counts) (read files reason))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var phases Cursor (Cursor "--mode=dev build audit check"))
+      (while (> (len phases.data) 0)
+        (decreases (len phases.data))
+        (body
+          (call policy s counts (next-item (ref phases)) files reason)))
+
+      (return unit)))
+
+  (fn closure (params (s (ref Launch)) (counts (ref Counts))) unit
+    (uses linux (write s counts))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (call roots s true true)
+      (call check-sources s (path s inputs))
+      (var modes Cursor (Cursor "dev build tuned"))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let mode (next-item (ref modes)))
+          (let command
+            (args (args (compile-mode mode) "--nonfunc --invariants") inputs))
+          (call roots s false false)
+          (call build-image s command "@/plain")
+          (call roots s true true)
+          (call assemble s command)
+          (call same-file s "@/plain" "@/app")
+          (when (not (same mode "tuned"))
+            (body
+              (call verify-both s "@/app" 0)
+              (set! counts.checks (+ counts.checks 2))))
+          (call execute s "@/app" 0)
+          (set! counts.checks (+ counts.checks 2))))
+
+      (for i 0 3
+        (body
+          (var flag (slice u8) "")
+          (when (== i 1) (body (set! flag "--status")))
+          (when (== i 2) (body (set! flag "--strict")))
+          (call execute s
+            (args (args "build/blade_rel audit" flag) inputs)
+            (select (== i 2) (u64 6) (u64 0)))
+          (call require s
+            (exact-line s.output
+              "pure Replay Replay.offered Replay.exchange Replay.reject Replay.main Rpc.advance Rpc.stop Rpc.send Rpc.tick")
+            "Replay closure")
+          (call require s
+            (exact-line s.output "pure Rpc Rpc.advance Rpc.stop Rpc.send Rpc.tick")
+            "Rpc closure")
+          (call require s (== (prefix-lines s.output "pure ") 2) "closure size")
+          (set! counts.checks (+ counts.checks 4))))
+
+      (var phases Cursor (Cursor "build --mode=dev audit check"))
+      (while (> (len phases.data) 0)
+        (decreases (len phases.data))
+        (body
+          (call failure s counts
+            (args
+              (args release (next-item (ref phases)))
+              "--sans-io Missing @/absent -o @/bad") 1 "unknown option '--sans-io'")))
+
+      (call failure s counts "build/blade_rel check @/replay.blade" 4 "imported module")
+      (call policy s counts "--mode=trace" inputs "Replay.main: trace")
+      (call roots s false false)
+      (let cached (args "build/blade_rel build --cache" inputs))
+      (call build-image s cached "@/plain")
+      (for i 0 3
+        (body
+          (call roots s (!= i 1) (!= i 0))
+          (for j 0 2
+            (body
+              (call assemble s cached)
+              (call require s
+                (==
+                  (prefix-lines s.errors (select (== j 0) "cache miss:" "cache hit:"))
+                  2) "pure marker cache")
+              (call same-file s "@/plain" "@/app")
+              (set! counts.checks (+ counts.checks 2))))))
+
+      (return unit)))
+
+  (fn unsafe-cache (params (s (ref Launch)) (counts (ref Counts)) (probe (slice u8)))
+    unit
+    (uses linux (write s counts) (read probe))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let code "|||(call write 1 \"x\")")
+      (call store s "@/app.blade" (formatted probe code))
+      (call build-image s "build/blade_rel build --nonfunc --cache @/app.blade"
+        "@/unsafe")
+      (call execute s "build/blade_rel verify @/unsafe" 0)
+      (call execute s "build/blade_rel audit --strict @/app.blade" 0)
+      (let api (fetch s "@/app.blade.biface"))
+      (let proof (fetch s "@/app.blade.bproof"))
+      (call store s "@/app.blade" (formatted probe (join "(pure)" code)))
+      (call policy s counts "build --cache --nonfunc" "@/app.blade" "Bad.main: write")
+      (call need (same api (fetch s "@/app.blade.biface")) "overwritten API")
+      (call need (same proof (fetch s "@/app.blade.bproof")) "overwritten proof")
+      (set! counts.checks (+ counts.checks 3))
+      (return unit)))
+
+  (fn effects (params (s (ref Launch)) (counts (ref Counts)) (probe (slice u8))) unit
+    (uses linux (write s counts) (read probe))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let copy (fetch s "@/copy"))
+      (call store s "@/lib"
+        (join "(module Lib (pure) (export copy) (import) " (join copy ")\n")))
+      (var rows Cursor (Cursor (load "test/runner/sans_io.cases")))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref rows))))
+          (let phase (split (ref row) 124))
+          (let why (split (ref row) 124))
+          (let decl (split (ref row) 124))
+          (let local (not (same decl "Lib")))
+          (let header
+            (select local
+              (join "(pure)||" (select (same decl "copy") copy decl)) "|Lib|"))
+          (let files (select local "@/app.blade" "@/app.blade @/lib"))
+          (call store s "@/app.blade"
+            (formatted probe (join header (join "|" row.data))))
+          (cond
+            (on (same phase "all") (body (call all-phases s counts files why)))
+            (on (> (len why) 0) (body (call policy s counts phase files why)))
+            (body
+              (cond
+                (on (same phase "run")
+                  (body
+                    (call assemble s (args "build/blade_rel build" files))
+                    (call execute s "@/app" 0)))
+                (on (same phase "check")
+                  (body
+                    (call execute s (args "build/blade_rel check" files) 0)))
+                (body
+                  (call need (same phase "--mode=trace") phase)
+                  (call assemble s (args "build/blade_rel --mode=trace" files))))
+              (set! counts.checks (+ counts.checks 1))))))
+
+      (var ops Cursor
+        (Cursor
+          "read openat close mmap munmap exit-group exit_group argc argv clock_gettime ptr view-as unknown syscall0 syscall1 syscall2 syscall3 syscall4 syscall5 syscall6"))
+      (while (> (len ops.data) 0)
+        (decreases (len ops.data))
+        (body
+          (let op (next-item (ref ops)))
+          (call store s "@/app.blade"
+            (formatted probe (join "(pure)|||(call " (join op " 0)"))))
+          (call all-phases s counts "@/app.blade" (join "Bad.main: " op))))
+
+      (call store s "@/app.blade"
+        "(module Empty (pure) (export) (import) (meta checked-slices true))\n")
+      (call execute s "build/blade_rel audit @/app.blade" 0)
+      (call require s (exact-line s.output "pure Empty") "empty root")
+      (set! counts.checks (+ counts.checks 1))
+      (call store s "@/app.blade"
+        "(module Empty (pure) (export) (import) (axiom oracle true))\n")
+      (call policy s counts "audit" "@/app.blade" "Empty: axiom")
+      (var headers Cursor
+        (Cursor
+          "(pure) (pure) (export) (import)|(pure 1) (export) (import)|(export) (pure) (import)|(export) (import) (pure)"))
+      (while (> (len headers.data) 0)
+        (decreases (len headers.data))
+        (body
+          (call store s "@/app.blade"
+            (formatted "(module Bad $1 (meta checked-slices true))\n"
+              (split (ref headers) 124)))
+          (call failure s counts "build/blade_rel build @/app.blade -o @/bad" 3
+            "error[E003]")
+          (call failure s counts "build/blade_rel core @/app.blade" 3 "error[E003]")))
+
+      (return unit)))
+
+  (fn platforms (params (s (ref Launch)) (counts (ref Counts)) (probe (slice u8))) unit
+    (uses linux (write s counts) (read probe))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let port (fetch s "@/provider"))
+      (call store s "@/app.blade" (formatted probe "(pure)|Port||(call submit)"))
+      (var cases Cursor (Cursor (load "test/runner/sans_io.ports")))
+      (while (> (len cases.data) 0)
+        (decreases (len cases.data))
+        (body
+          (var row Cursor (Cursor (next-case (ref cases))))
+          (let why (split (ref row) 124))
+          (call store s "@/port.blade" (formatted port row.data))
+          (call all-phases s counts "@/app.blade @/port.blade" why)))
+
+      (let live (fetch s "@/port.blade"))
+      (let mock (formatted port "||0||"))
+      (call store s "@/mock.blade" mock)
+      (call store s "@/port.blade" (formatted port "||0||(pure)"))
+      (let manifest "--manifest @/platforms.blade")
+      (let rows (args manifest "--all-rows"))
+      (let build-live (args manifest "--row live"))
+      (call failure s counts
+        (args "build/blade_rel check" rows) 4 "Incompatible provider exports")
+      (call store s "@/port.blade" mock)
+      (call execute s (args "build/blade_rel audit" rows) 0)
+      (call require s
+        (== (exact-count s.output "pure Bad Bad.main Port.forward Port.submit") 2)
+        "manifest closures")
+      (call assemble s (args "build/blade_rel build --cache" build-live))
+      (call execute s "@/app" 0)
+      (call store s "@/port.blade" live)
+      (call policy s counts "build --cache" build-live "Port.forward: write")
+      (call policy s counts "audit" rows "Port.forward: write")
+      (call assemble s (args "build/blade_rel build" (args manifest "--row local")))
+      (call execute s "@/app" 0)
+      (set! counts.checks (+ counts.checks 3))
+      (call store s "@/platforms.blade"
+        "(module Bad (pure) (export) (import) (meta rows true))\n")
+      (return
+        (failure s counts
+          (args "build/blade_rel audit" rows) 4 "manifest cannot declare"))))
+
+  (fn run-sans_io (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (var counts Counts)
+      (call fixtures s "test/runner/sans_io.sources")
+      (let probe (fetch s "@/probe"))
+      (call closure s (ref counts))
+      (call unsafe-cache s (ref counts) probe)
+      (call effects s (ref counts) probe)
+      (call platforms s (ref counts) probe)
+      (call need
+        (and (>= counts.checks 45) (>= counts.controls 160))
+        "incomplete purity coverage")
+      (call report-counts "sans_io_schedules" 87360 false)
+      (call report-counts "sans_io_checks" counts.checks false)
+      (return (report-counts "sans_io_controls" counts.controls true)))))

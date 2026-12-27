@@ -100,7 +100,7 @@ common() {
     native generic_types 'generic data types' 'datatype_comparisons datatype_controls'
     native ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
     run 'conditional compilation' 'manifest_checks manifest_controls' ./test/conditional/check.sh build
-    run 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls' ./test/sans_io/check.sh build
+    native sans_io 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls'
     run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
     run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
     run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls
