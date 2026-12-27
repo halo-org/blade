@@ -177,12 +177,24 @@ for mode in dev release; do
     # The ordinary verifier deliberately leaves struct clauses as metadata.
     # Require the additional proof gate to reject the intended obligation.
     for bad in "$fixtures"/inv-*.blade; do
-        emit plain "$bad"
+        if [ "$bad" = "$fixtures/inv-descriptor.blade" ]; then
+            reject_new inv-descriptor 24 "--mode=$mode" "$bad"
+            grep -Fq 'error[E024]: cannot rebind a read-only slice parameter' "$tmp/err"
+            checks=$((checks+1))
+        else
+            emit plain "$bad"
+        fi
         name=${bad##*/}
         reject "${name%.blade}" 6 'Unproved VC'
         case $message in
             'Unproved VC: struct invariant '*) ;;
             *) printf 'wrong invariant diagnostic: %s\n' "$message" >&2; exit 1 ;;
+        esac
+        case $name in
+            inv-descriptor.blade|inv-mutable-descriptor.blade)
+                reject_new "$name" 6 "--mode=$mode" --invariants "$bad"
+                grep -Fq 'Unproved VC: struct invariant clear: s' "$tmp/err"
+                checks=$((checks+1)) ;;
         esac
     done
     emit structs --nonfunc "$fixtures/structs.blade"

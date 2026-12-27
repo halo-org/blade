@@ -92,6 +92,47 @@ BLADE
     done
 done
 
+# Replacing the borrowed descriptor is invalid even via a forwarding call.
+# A local with the same name owns its descriptor and can be reassigned.
+for copy in '' '(var s (slice u8) s)'; do
+    cat >"$d/rebind.blade" <<BLADE
+(module Rebind (export main) (import)
+  (struct Row (data (slice u8)))
+  (fn replace (params (s (slice u8))) u64
+    (uses (read s)) (bounds (stack 512) (steps 4096))
+    (body
+      (for i 0 (len s) (body (when (== (at s i) 0) (body (return i)))))
+      $copy
+      (set! s "longer")
+      (return (len s))))
+  (fn forward (params (s (slice u8))) u64
+    (uses (read s)) (bounds (stack 1024) (steps 8192)) (body (return (replace s))))
+  (fn main (params) u64 (bounds (stack 2048) (steps 32768))
+    (body
+      (var row Row (Row ""))
+      (set! row.data "abc")
+      (assert (== (replace "abc") 6))
+      (assert (== (forward (window row.data 0 3)) 6))
+      (assert (== (forward row.data) 6))
+      (return (- (len row.data) 3)))))
+BLADE
+    for mode in --mode=dev build --mode=release --mode=trace; do
+        cc=$bin/blade_rel
+        if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
+        if [ -z "$copy" ]; then
+            status 24 "$cc" "$mode" "$d/rebind.blade" -o "$d/rejected" 2>"$d/err"
+            no_output "$d/rejected"
+            grep -Fq 'error[E024]: cannot rebind a read-only slice parameter' "$d/err"
+            grep -Fq "copy the slice into a local 'var'" "$d/err"
+            controls=$((controls+1))
+        else
+            fresh_build "$d/program" "$cc" "$mode" "$d/rebind.blade"
+            "$d/program"
+            runs=$((runs+1))
+        fi
+    done
+done
+
 for mode in --mode=dev build --mode=release; do
     rm -f "$d/program"
     cc=$bin/blade_rel
