@@ -159,7 +159,7 @@ def positives():
     yield function('(let x (type u64 n)) (let (mut y) (type u8 2)) x')
     yield function('(let (mut xs) (type (array Row 2))) (set! (at xs 0 n) n) (at xs 0 n)')
     yield module('(fn swap (params (a (mut-ref Item)) (b (ref Item))) unit '
-                 '(body (call swap (mut-ref x) (ref y))))')
+                 '(body (swap (mut-ref x) (ref y))))')
     yield module('(fn f (params) u64 (body))')
     for slot in ['', SPEC, PROOF, SPEC+PROOF]:
         yield function(slots=slot, bounds='')
@@ -182,7 +182,7 @@ def positives():
     yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
     yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '
                  + BOUNDS + ' (body (return (escape (state (with (op (effect handle))))))))')
-    yield '(module X (pure) (export) (import) (meta checked-slices true))'
+    yield '(module X (pure) (export) (import) (checked-slices))'
     yield module('(struct S (layout 8 8) (pure u64 0)) (fn f (params (pure u64)) u64 '
                  + BOUNDS + ' (body (return (pure pure))))')
     yield module('(struct R (generic T) (inv (<= self.n 4)) (n u8) (items (array T 4))) '
@@ -206,11 +206,12 @@ def positives():
     yield module('(struct S (layout 16 8) (ptr u64 0) (size u64 8))')
     yield module('(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) '
                  +BOUNDS+' (body (let fd (openat os 0 "x" 0 0)) (let p (mmap os 4096)) '
-                 '(let n (read fd a)) (call write 1 a) (call close fd) (call munmap p 4096) '
-                 '(when (== (argc) 1) (body (call exit_group 2))) (return (argv 0))))')
-    yield function('(var arr (array u8 8)) (var i u64 0) (while (< i n) (invariant (<= i n)) '
-                   '(decreases (- n i)) (body (put arr i 0) (set! i (+ i 1)))) (return i)')
-    yield function('(var s T) (set! (field s x) n) (assert true) (by simp) (return (f (ref s)))')
+                 '(let n (read fd a)) (let _ (write 1 a)) (let _ (close fd)) (let _ (munmap p 4096)) '
+                 '(when (== (argc) 1) (body (let _ (exit_group 2)))) (return (argv 0))))')
+    yield function('(let (mut arr) (type (array u8 8))) (let (mut i) (type u64 0)) '
+                   '(while (< i n) (invariant (<= i n)) '
+                   '(decreases (- n i)) (body (set! (at arr i) 0) (set! i (+ i 1)))) (return i)')
+    yield function('(let (mut s) (type T)) (set! s.x n) (assert true) (by simp) (return (f (ref s)))')
     yield function('(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')
 
 
@@ -232,8 +233,8 @@ def verify(exe, bench):
                 exe.text(mode, data=source, expected=0 if ok else 3)
     exe.text('fmt', data=function('(return '+'(not '*260+'true'+')'*261), expected=3)
     assert exe.text('fmt', data=function()) != function()
-    marked = '(module X (pure) (export) (import) (meta checked-slices true))'
-    assert exe.text('fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta checked-slices true))\n'
+    marked = '(module X (pure) (export) (import) (checked-slices))'
+    assert exe.text('fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (checked-slices))\n'
     for decl in ['(rows (row native x86_64-linux release)) (source P "p.blade" true)',
                  '(source P "p.blade")']:
         text = module(decl)
@@ -251,13 +252,13 @@ def verify(exe, bench):
         '(when true (body (assert true) (for i 0 n (body (assert true))))) '
         '(for i 0 n (body (assert true))) (while false (body (assert true))) (return n)',
         SPEC+PROOF)
-    src = src.replace('(import io)', '(import io) (axiom hw true) (meta checked-slices true)')
+    src = src.replace('(import io)', '(import io) (axiom hw true) (checked-slices)')
     formatted = exe.text('fmt', data=src.replace(' ', '\n\n\n'))
-    assert re.findall(r'\n\n +[(](\w+)', formatted) == ['axiom', 'meta', 'fn', 'body', 'while', 'return']
+    assert re.findall(r'\n\n +[(]([\w-]+)', formatted) == ['axiom', 'checked-slices', 'fn', 'body', 'while', 'return']
     assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
     assert '          (assert true)\n          (for i 0 n\n' in formatted
     # Flat single-action guards stay on one line up to 88 columns including closes.
-    actions = ['(call step n)', '(set! n 1)', '(put a 0 1)', '(assert true)']
+    actions = ['(step n)', '(set! n 1)', '(set! (at a 0) 1)', '(assert true)']
     guards = [f'(when true (body {action}))' for action in actions]
     guard_src = function(' '.join(guards) +
         ' (when true (body (let k 1))) (when true (body (return 1) (return 2))) '
