@@ -14,6 +14,7 @@ proved=$(grep -c '^  ensures \[proved\]' "$d/status") || exit $?
 [ "$proved" -ge 7 ]
 
 audits=0 controls=0
+printf 'seed=1 capacity=2 write 3 pop\n' >"$d/expected"
 for mode in --mode=dev build --mode=trace --mode=release; do
     rm -f "$d/test"
     compiler=$cc
@@ -31,10 +32,13 @@ for mode in --mode=dev build --mode=trace --mode=release; do
 
     # A second pop must fail after shrinking, but neither operation alone
     # can expose the extra removal. Pin the same witness across all modes.
-    trace=$("$d/property") || fail "byte ring property ($mode): $trace"
-    [ "$trace" = 'seed=1 capacity=2 write 3 pop' ] || fail "unexpected witness ($mode): $trace"
+    if ! "$d/property" >"$d/trace" || ! cmp "$d/expected" "$d/trace"; then
+        cat "$d/trace" >&2
+        fail "byte ring property ($mode)"
+    fi
+    if [ "$mode" = build ]; then status 255 "$d/property" >/dev/full; fi
 done
-controls=$((controls + 1))
+controls=$((controls + 2))
 
 # Delete one guard at a time from the actual constructor, reservation or
 # advance. An unchecked field update must fail before ELF publication.
