@@ -608,7 +608,8 @@
     (edges (mut-slice CallEdge))
     (seen (mut-slice u64))
     (pending (mut-slice u64))
-    (used u64))
+    (used u64)
+    (features bool))
 
   (fn fetch (params (d (slice u8)) (p u64) (n u64)) u64
     (uses (read d))
@@ -2007,6 +2008,139 @@
           (set! both 4)))
       (return (ct-write s rm both n))))
 
+  (const XmmPublic u64 1)
+
+  (const XmmSecret u64 2)
+
+  (fn ct-vector-op (params (x (mut-slice u64)) (v u64)) u64
+    (uses (write x))
+    (bounds (stack 200) (steps 4096))
+
+    (body
+      (let vector (== (& v 255) 0x66))
+      (var word u64 (>> v (* (u64 vector) 8)))
+      (var n u64 (+ 3 (u64 vector)))
+      (var rex u64 0)
+      (when (and vector (or (== (& word 255) 0x41) (== (& word 255) 0x44)))
+        (body
+          (set! rex (& word 7))
+          (set! word (>> word 8))
+          (set! n (+ n 1))))
+      (let op (& word 65535))
+      (let map (or (== op 0x380f) (== op 0x3a0f)))
+      (let extra (& (>> word 16) 255))
+      (when map (body (set! n (+ n 1))))
+      (let m (& (>> word (+ 16 (* (u64 map) 8))) 255))
+      (when (< m 192) (body (return 0)))
+      (let dst (mod-reg m rex))
+      (let src (at x (mod-rm m rex)))
+      (when (== src 0) (body (return 0)))
+      (when (and vector (== op 0x6f0f)) (body (return (ct-write x dst src n))))
+      (when (and vector (== op 0x700f)) (body (return (ct-write x dst src (+ n 1)))))
+      (let left (at x dst))
+      (when (== left 0) (body (return 0)))
+      (var tag u64 (| left src))
+      (if vector
+        (body
+          (let blend (and (== op 0x3a0f) (or (== extra 14) (== extra 15))))
+          (let shuffle (and (== op 0x380f) (== extra 0)))
+          (when (not (or blend (or shuffle (== op 0xfe0f)))) (body (return 0)))
+          (when (and shuffle (!= src XmmPublic)) (body (return 0)))
+          (when blend (body (set! n (+ n 1)))))
+        (body
+          (when (!= op 0x380f) (body (return 0)))
+          (when (or (< extra 0xcb) (> extra 0xcd)) (body (return 0)))
+          (when (== extra 0xcb)
+            (body
+              (when (== (at x 0) 0) (body (return 0)))
+              (set! tag (| tag (at x 0)))))))
+      (when (!= tag XmmPublic) (body (set! tag XmmSecret)))
+      (return (ct-write x dst tag n))))
+
+  (fn ct-vector-memory (params (r (ref Reader)) (x (mut-slice u64))) bool
+    (uses (write r x))
+    (bounds (stack 240) (steps 1048576))
+
+    (body
+      (let op (immediate r 3))
+      (when (== op 0x0f44f3)
+        (body
+          (call instruction-bytes r
+            "6f15 02000000 eb10 03020100 07060504 0b0a0908 0f0e0d0c")
+          (put x 10 XmmPublic)
+          (return (not r.bad))))
+      (let store (== op 0x7f0ff3))
+      (when (not (or store (== op 0x6f0ff3))) (body (return false)))
+      (let m (immediate r 1))
+      (let base (& m 7))
+      (when (or (> base 2) (>= m 192)) (body (return false)))
+      (when (and store (!= base 0)) (body (return false)))
+      (let reg (& (>> m 3) 7))
+      (var stream u64 base)
+      (when store (body (set! stream 3)))
+      (let offset (at r.held stream))
+      (var limit u64 32)
+      (when (== base 1) (body (set! limit 256)))
+      (when (== base 2) (body (set! limit 64)))
+      (when (>= offset limit) (body (return false)))
+      (let width (disp-size m))
+      (var expected u64 (u64 (or (== base 2) (!= offset 0))))
+      (when (== base 1) (body (set! expected 4)))
+      (when (!= width expected) (body (return false)))
+      (when (!= (immediate r width) offset) (body (return false)))
+      (put r.held stream (+ offset 16))
+      (when store (body (return (and (not r.bad) (!= (at x reg) 0)))))
+      (put x reg XmmSecret)
+      (return (not r.bad))))
+
+  (fn ct-sha (params (data (slice u8)) (start u64) (limit u64) (x (mut-slice u64))) u64
+    (uses (read data) (write x))
+    (bounds (stack 392) (steps 1073741824))
+
+    (body
+      (var scan Reader)
+      (let r (ref scan))
+      (set! r.data data)
+      (set! r.pc start)
+      (set! r.limit limit)
+      (call instruction-bytes r "41f7c600000020 0f84")
+      (let slow (near-target r))
+      (when (or r.bad (or (<= slow r.pc) (>= slow limit))) (body (return 0)))
+      (set! r.limit slow)
+      (call instruction-bytes r "488b4520 488b5518 488b4d10")
+      (call instruction-bytes r "4883780808 0f82")
+      (call target r 141)
+      (call instruction-bytes r "48837a0840 0f82")
+      (call target r 141)
+      (call instruction-bytes r "4883790840 0f82")
+      (call target r 141)
+      (call instruction-bytes r "488b00 488b12 488b09")
+      (when r.bad (body (return 0)))
+      (for i 0 16
+        (invariant (<= i 16))
+        (body
+          (put x i 0)))
+
+      (var fuel u64 256)
+      (while (< (+ r.pc 4) slow)
+        (decreases fuel)
+        (body
+          (when (or (== fuel 0) (> (+ r.pc 8) slow)) (body (return 0)))
+          (set! fuel (- fuel 1))
+          (if (== (at data r.pc) 0xf3)
+            (body
+              (when (not (ct-vector-memory r x)) (body (return 0))))
+            (body
+              (let n (ct-vector-op x (fetch data r.pc 8)))
+              (when (== n 0) (body (return 0)))
+              (set! r.pc (+ r.pc n))))))
+
+      (when (or (!= (at r.held 0) 32) (!= (at r.held 3) 32)) (body (return 0)))
+      (when (or (!= (at r.held 1) 256) (!= (at r.held 2) 64)) (body (return 0)))
+      (call instruction-bytes r "31c0 c9 c3")
+      (when (or r.bad (!= r.pc slow)) (body (return 0)))
+      (return slow)))
+
   (fn ct-site (params (s (mut-slice u64)) (dest u64) (callee (ref FrameInfo))) bool
     (uses (write s callee))
     (bounds (stack 104) (steps 524288))
@@ -2086,13 +2220,13 @@
 
   (fn ct-cfg (params (a (ref Machine)) (i u64)) bool
     (uses (write a))
-    (bounds (stack 552) (steps 70368744177664))
+    (bounds (stack 608) (steps 70368744177664))
 
     (body
       (let f (ref (at a.fs i)))
       (let s a.pending)
       (when (!= f.policy 8) (body (return false)))
-      (let entry (enter-frame a i))
+      (var entry u64 (enter-frame a i))
       (when (== entry 0) (body (return false)))
       (let base f.local)
       (for j 0 395
@@ -2106,6 +2240,13 @@
       (put s 389 i)
       (put s 390 (+ 0x400000 (len a.data)))
       (put s 393 f.prev)
+      (when (and a.features (== (fetch a.data entry 3) 0xc6f741))
+        (body
+          (when (!= (& f.prev 7) 0) (body (return false)))
+          (set! entry (ct-sha a.data entry f.limit (window s 400 16)))
+          (when (== entry 0) (body (return false)))
+          (put s 391 7)
+          (put s 394 1)))
       (when (not (ct-join s entry)) (body (return false)))
       (var work u64 524288)
       (while (ct-next s)
@@ -2138,6 +2279,7 @@
               (when (== n 0) (body (set! n (ct-memory s v))))
               (when (== n 0) (body (set! n (ct-alu s v))))
               (when (or (== n 0) (> (+ pc n) f.limit)) (body (return false)))
+              (when (and a.features (!= (at s 14) 526)) (body (return false)))
               (when (== old 0)
                 (body
                   (put a.seen k depth)
@@ -2153,7 +2295,7 @@
 
   (fn ct-scan (params (a (ref Machine)) (entry u64)) bool
     (uses (write a))
-    (bounds (stack 776) (steps 360287970189639680))
+    (bounds (stack 832) (steps 360287970189639680))
 
     (body
       (let fs a.fs)
@@ -2476,6 +2618,7 @@
       (when (and (not wide) (== root.policy 0))
         (body
           (set! features (feature-probe d root.start root.limit))))
+      (set! a.features (!= features 0))
       (for i 0 n
         (invariant (<= i n))
         (body
@@ -2490,7 +2633,7 @@
   (fn measure-native
     (params (d (slice u8)) (work (mut-slice u8)) (rows (mut-slice StackPeak))) u64
     (uses (read d) (write work rows))
-    (bounds (stack 1680) (steps 576460752303423488))
+    (bounds (stack 1688) (steps 576460752303423488))
     (spec
       (requires (disjoint d work rows))
       (ensures
@@ -2512,7 +2655,7 @@
 
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
     (uses (read d) (write work))
-    (bounds (stack 1656) (steps 576460752303423488))
+    (bounds (stack 1664) (steps 576460752303423488))
     (spec
       (requires (disjoint d work))
       (ensures
@@ -2557,7 +2700,7 @@
   (fn audit-diagnose
     (params (d (slice u8)) (work (mut-slice u8)) (info (mut-slice u64))) u64
     (uses (read d) (write work info))
-    (bounds (stack 1720) (steps 1152921504606846976))
+    (bounds (stack 1728) (steps 1152921504606846976))
     (spec
       (requires (disjoint d work info) (>= (len info) 4))
       (ensures (<= result 11) (diagnosed-native-audit d work info result)))
