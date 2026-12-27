@@ -39,7 +39,7 @@
       (count u64)
       (scratch (mut-slice u32))) u64
     (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 1904) (steps 549755813888))
+    (bounds (stack 1968) (steps 549755813888))
     (spec
       (ensures (<= result count)))
 
@@ -65,7 +65,7 @@
       (count u64)
       (scratch (mut-slice u32))) bool
     (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 1848) (steps 549755812864))
+    (bounds (stack 1912) (steps 549755812864))
 
     (body
       (when (!= count (field (at nodes 0) end))
@@ -73,10 +73,12 @@
           (call diag-header 9 "inconsistent parse tree size")
           (return false)))
       (let gaps (+ count 1))
-      (for j 0 gaps
+      (let blocks (view-as u64 (window scratch gaps gaps)))
+      (for j 0 (len blocks)
         (body
-          (put scratch (+ gaps j) 0)))
+          (put blocks j 0)))
 
+      (put scratch (+ gaps count) 0)
       (var total u64 0)
       (for i 0 count
         (body
@@ -112,7 +114,11 @@
                     (body
                       (set! j (field (at nodes j) end))
                       (put scratch (+ gaps j) Gap.Offset)))))))
-          (when (and (> node.end (+ i 3)) (is-foldable kind))
+          (when
+            (and
+              (or (<= kind Tok.And) (== kind Tok.Or) (== kind Tok.Bor))
+              (> node.end (+ i 3))
+              (is-foldable kind))
             (body
               (var j u64 (field (at nodes (field (at nodes (+ i 1)) end)) end))
               (while (< j node.end)
@@ -132,50 +138,60 @@
             "no space for implicit fields, returns or operator prefixes")
           (call diag-help "split the module into smaller inputs")
           (return false)))
+      (var right-edge u64 total)
       (for reverse 0 count
         (body
           (let i (- (- count 1) reverse))
-          (var destination u64 (at scratch i))
-          (put nodes destination (at nodes i))
+          (let target (u64 (at scratch i)))
+          (var destination u64 target)
+          (when (!= destination i) (body (put nodes destination (at nodes i))))
           (let node (ref (at nodes destination)))
           (let kind node.kind)
           (let gap (at scratch (+ gaps node.end)))
           (var end u64 (at scratch node.end))
-          (when (== gap Gap.Layout)
+          (if (and (== gap 0) (== right-edge (+ destination 1)))
             (body
-              (set! end (- end 3))
-              (put nodes end (Node Tok.Layout node.start 0 (+ end 3) 0))
-              (put nodes (+ end 1) (Node Tok.Integer node.start 0 (+ end 2) 0))
-              (put nodes (+ end 2) (Node Tok.Integer node.start 0 (+ end 3) 0))))
-          (when (and (== gap Gap.Offset) (!= kind Tok.Struct) (!= kind Tok.Module))
+              (set! node.end end))
             (body
-              (if (== kind Tok.Head)
+              (when (== gap Gap.Layout)
                 (body
-                  (put nodes (- end 1) (Node Tok.Integer node.start 0 end 0)))
+                  (set! end (- end 3))
+                  (put nodes end (Node Tok.Layout node.start 0 (+ end 3) 0))
+                  (put nodes (+ end 1) (Node Tok.Integer node.start 0 (+ end 2) 0))
+                  (put nodes (+ end 2) (Node Tok.Integer node.start 0 (+ end 3) 0))))
+              (when (and (== gap Gap.Offset) (!= kind Tok.Struct) (!= kind Tok.Module))
                 (body
-                  (set! end (- end 1))))))
-          (set! node.end end)
-          (when (== (at scratch (+ gaps i)) Gap.Return)
-            (body
-              (put nodes (+ destination 1) (at nodes destination))
-              (set! node.kind Tok.Return)
-              (set! destination (+ destination 1))))
-          (var j u64 (at scratch (+ i 1)))
-          (when (and (> j (+ destination 1)) (is-foldable kind))
-            (body
-              (var right u64 (field (at nodes j) end))
-              (while (> j (+ destination 1))
-                (decreases j)
+                  (if (== kind Tok.Head)
+                    (body
+                      (put nodes (- end 1) (Node Tok.Integer node.start 0 end 0)))
+                    (body
+                      (set! end (- end 1))))))
+              (set! node.end end)
+              (when (== (at scratch (+ gaps i)) Gap.Return)
                 (body
-                  (set! j (- j 1))
-                  (set! right (field (at nodes right) end))
-                  (put nodes j (at nodes destination))
-                  (set! (field (at nodes j) flat) FoldPrefix)
-                  (set! (field (at nodes j) end) right)))))))
+                  (put nodes (+ destination 1) (at nodes destination))
+                  (set! node.kind Tok.Return)
+                  (set! destination (+ destination 1))))
+              (var j u64 right-edge)
+              (when (and (> j (+ destination 1)) (is-foldable kind))
+                (body
+                  (var right u64 (field (at nodes j) end))
+                  (while (> j (+ destination 1))
+                    (decreases j)
+                    (body
+                      (set! j (- j 1))
+                      (set! right (field (at nodes right) end))
+                      (put nodes j (at nodes destination))
+                      (set! (field (at nodes j) flat) FoldPrefix)
+                      (set! (field (at nodes j) end) right)))))))
+          (set! right-edge target)))
 
       (var frames (array u32 256))
       (var depth u64 0)
-      (for j 0 total
+      (var j u64 0)
+      (while (< j total)
+        (invariant (<= depth 256) (<= j total))
+        (decreases (- total j))
         (body
           (while (and (> depth 0) (>= j (at frames (- depth 1))))
             (decreases depth)
@@ -183,18 +199,24 @@
               (set! depth (- depth 1))))
 
           (let current (ref (at nodes j)))
-          (when (is-head current.kind)
+          (let end (u64 current.end))
+          (if (and (> end j) (<= (- end j) (- 256 depth)))
             (body
-              (when (>= depth 256)
+              (set! j end))
+            (body
+              (when (is-head current.kind)
                 (body
-                  (call diag-header 9 "expanded expression depth exceeds 256")
-                  (call diag-span path src current.start current.size
-                    "too deeply nested after normalization")
-                  (call diag-help
-                    "bind intermediate results to reduce expression depth")
-                  (return false)))
-              (put frames depth current.end)
-              (set! depth (+ depth 1))))))
+                  (when (>= depth 256)
+                    (body
+                      (call diag-header 9 "expanded expression depth exceeds 256")
+                      (call diag-span path src current.start current.size
+                        "too deeply nested after normalization")
+                      (call diag-help
+                        "bind intermediate results to reduce expression depth")
+                      (return false)))
+                  (put frames depth current.end)
+                  (set! depth (+ depth 1))))
+              (set! j (+ j 1))))))
 
       (return true)))
 
@@ -318,7 +340,7 @@
           (call append-node expansion variant Tok.Name 0 0)))
       (return (+ body-index 1))))
 
-  (fn has-control (params (nodes (slice Node)) (start u64) (end u64)) bool
+  (fn first-control (params (nodes (slice Node)) (start u64) (end u64)) u64
     (uses (read nodes))
     (bounds (stack 56) (steps 16777216))
 
@@ -326,9 +348,9 @@
       (for i start end
         (body
           (let kind (field (at nodes i) kind))
-          (when (or (== kind Tok.Cond) (== kind Tok.Match)) (body (return true)))))
+          (when (or (== kind Tok.Cond) (== kind Tok.Match)) (body (return i)))))
 
-      (return false)))
+      (return end)))
 
   (fn expand-node (params (expansion (ref Expansion)) (src (mut-slice Node)) (i u64))
     u64
@@ -345,7 +367,7 @@
         (body
           (call start-arms expansion src i)
           (return (+ i 1))))
-      (when (and (== expansion.depth 1) (not (has-control src i node.end)))
+      (when (and (== expansion.depth 1) (== (first-control src i node.end) node.end))
         (body
           (let end (u64 node.end))
           (let output-end (+ expansion.count (- end i)))
@@ -371,7 +393,7 @@
   (fn expand-control
     (params (nodes (mut-slice Node)) (count u64) (scratch (mut-slice Node))) u64
     (uses (write nodes scratch))
-    (bounds (stack 1624) (steps 35184372088832))
+    (bounds (stack 1648) (steps 35184372088832))
     (spec
       (requires (valid-tree nodes count) (disjoint nodes scratch))
       (ensures
@@ -379,17 +401,33 @@
         (implies (!= result 0) (bounded-tree nodes result 256))))
 
     (body
-      (when (not (has-control nodes 0 count)) (body (return count)))
+      (let first (first-control nodes 0 count))
+      (when (== first count) (body (return count)))
       (when (> count (len scratch)) (body (return 0)))
-      (for i 0 count
-        (body
-          (put scratch i (at nodes i))))
-
       (var frames (array u32 256))
       (var expansion Expansion)
       (set! expansion.out nodes)
       (set! expansion.open (window frames 0 256))
-      (var i u64 0)
+      (var start u64 0)
+      (while (< start first)
+        (decreases (- first start))
+        (body
+          (let end (field (at nodes start) end))
+          (if (<= end first)
+            (body
+              (set! start end))
+            (body
+              (when (>= expansion.depth 256) (body (return 0)))
+              (put expansion.open expansion.depth start)
+              (set! expansion.depth (+ expansion.depth 1))
+              (set! start (+ start 1))))))
+
+      (set! expansion.count start)
+      (for i start count
+        (body
+          (put scratch i (at nodes i))))
+
+      (var i u64 start)
       (while (and (< i count) (not expansion.error))
         (decreases (- count i))
         (body
@@ -398,7 +436,7 @@
 
       (call close-lists (ref expansion) count)
       (var blank Node)
-      (for j 0 count
+      (for j start count
         (body
           (put scratch j blank)))
 
