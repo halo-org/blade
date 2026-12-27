@@ -8,11 +8,6 @@ fn() { wrap "(fn run (params (n u64)) u64 (uses) ${3-$bounds} ${2-} (body ${1-(r
 src=$d/input.blade
 # The same syntax vectors exercise the native front end and the CLI. Keep
 # the exact input bytes here for both independent grammar interpreters.
-if [ -z "$vector_runner" ]; then
-    vector_runner=$d/runner
-    "$blade" build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
-        test/blade/support.blade test/runner/*.blade -o "$vector_runner"
-fi
 "$vector_runner" grammar_vectors "$d/vectors" >"$d/totals"
 read -r good bad <"$d/totals"
 [ "$bad" = 155 ] && [ "$good" = 61 ] || fail "syntax vector counts: $bad $good"

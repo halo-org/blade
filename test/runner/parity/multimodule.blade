@@ -1,0 +1,242 @@
+(module ReplayCases
+  (export multimodule)
+  (import Process NativeTest BootFiles RunnerTree Fixtures Workspace)
+
+  (const base (slice u8) "test/multimodule/")
+
+  (const lib (slice u8) "test/multimodule/checked.blade")
+
+  (const negatives (slice u8) "test/multimodule/packet-controls")
+
+  (const proofs
+    (slice u8)
+    "src/arena.blade src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade src/solver.blade src/kernel.blade test/multimodule/corrupt.blade")
+
+  (struct Matrix
+    (s (ref Launch))
+    (cc (slice u8))
+    (mode (slice u8))
+    (dir (slice u8))
+    (checks u64)
+    (controls u64)
+    (flips u64))
+
+  (fn deny (params (m (ref Matrix)) (cmd (slice u8)) (reason (slice u8))) unit
+    (uses linux (write m) (read cmd reason))
+    (bounds (stack 131072) (heap 8388608) (steps 144115188075855872))
+
+    (body
+      (call execute m.s (args cmd "-o @/rejected") 6)
+      (call no-output m.s (path m.s "@/rejected"))
+      (call require m.s
+        (has (field m.s errors) (join "Unproved VC: " (join reason " "))) reason)
+      (set! m.controls (+ m.controls 1))
+      (return unit)))
+
+  (fn cache
+    (params (m (ref Matrix)) (cmd (slice u8)) (files (slice u8)) (state (slice u8)))
+    unit
+    (uses linux (write m) (read cmd files state))
+    (bounds (stack 131072) (heap 8388608) (steps 288230376151711744))
+
+    (body
+      (call execute m.s (args cmd (args "--cache" (args files "-o @/replay"))) 0)
+      (var list Cursor (Cursor files))
+      (var log Cursor (Cursor (field m.s errors)))
+      (while (> (len list.data) 0)
+        (decreases (len list.data))
+        (body
+          (let wanted (args state (next-item (ref list))))
+          (call require m.s (same (split (ref log) 10) wanted) wanted)))
+
+      (call require m.s
+        (and
+          (== (len log.data) 0)
+          (== (at (field m.s errors) (- (len (field m.s errors)) 1)) 10))
+        "ordered packet cache log")
+      (call execute m.s "@/replay" 0)
+      (set! m.checks (+ m.checks 2))
+      (return unit)))
+
+  (fn packet (params (m (ref Matrix)) (cmd (slice u8)) (files (slice u8))) unit
+    (uses linux (write m) (read cmd files))
+    (bounds (stack 262144) (heap 67108864) (steps 1152921504606846976))
+
+    (body
+      (call cache m cmd files "cache miss:")
+      (var orders u64 0)
+      (for permutation 0 256
+        (body
+          (var i u64 permutation)
+          (var order (slice u8) "")
+          (var mask u64 0)
+          (for j 0 4
+            (body
+              (let slot (& i 3))
+              (set! i (>> i 2))
+              (set! mask (| mask (<< (u64 1) slot)))
+              (var left Cursor (Cursor files))
+              (for k 0 slot
+                (body
+                  (call next-item (ref left))))
+
+              (set! order (args order (next-item (ref left))))))
+
+          (when (== mask 15)
+            (body
+              (call execute m.s (args m.cc (args "audit --strict" order)) 0)
+              (call require m.s
+                (and
+                  (has
+                    (field m.s output)
+                    "proved_clauses=14 unproved_clauses=1 unproved_export_clauses=0")
+                  (== (lines (field m.s output) "invariant [proved]") 2)) order)
+              (call execute m.s (args cmd (args order "-o @/plain")) 0)
+              (call execute m.s "@/plain" 0)
+              (call cache m cmd order "cache hit:")
+              (call same-file m.s "@/plain" "@/replay")
+              (set! m.checks (+ m.checks 4))
+              (set! orders (+ orders 1))))))
+
+      (call need (== orders 24) "all 24 packet orders")
+      (return
+        (deny m
+          (args "@/tampered" (args m.mode (args "--invariants" files)))
+          "certificate replay"))))
+
+  (fn controls
+    (params (m (ref Matrix)) (mode (slice u8)) (cmd (slice u8)) (files (slice u8))) unit
+    (uses linux (write m) (read mode cmd files))
+    (bounds (stack 262144) (heap 268435456) (steps 4611686018427387904))
+
+    (body
+      (var table Cursor (Cursor (load "test/runner/parity/multimodule.cases")))
+      (while (> (len table.data) 0)
+        (decreases (len table.data))
+        (body
+          (var row Cursor (Cursor (split (ref table) 10)))
+          (let kind (split (ref row) 124))
+          (let reason (split (ref row) 124))
+          (cond
+            (on (same kind "packet")
+              (body
+                (let file (join m.dir (join "/" (join (split (ref row) 124) ".blade"))))
+                (let source (load file))
+                (let before (split (ref row) 124))
+                (call save file (replacement source before row.data))
+                (call deny m (args cmd (args "--cache" files)) reason)
+                (call save file source)))
+            (on (same kind "cycle")
+              (body
+                (call deny m (args cmd (sources negatives row.data ".blade")) reason)))
+            (on (same kind "caller")
+              (body
+                (let libs
+                  (args (join m.dir "/layout.blade") (join m.dir "/bytes.blade")))
+                (let bad (join negatives (join "/" (join row.data ".blade"))))
+                (call deny m (args cmd (args libs bad)) reason)))
+            (on (same kind "static")
+              (body
+                (let prefix
+                  "(module Demo (export main) (import) (fn main (params) u64 (uses linux) (bounds (stack 64) (heap 0) (steps 64)) (body (return ")
+                (call save
+                  (path m.s "@/static.blade")
+                  (join prefix (join row.data "))))\n")))
+                (call deny m (args mode "@/static.blade") reason)))
+            (body
+              (call need (or (same kind "checked") (same kind "bounds")) kind)
+              (let libs
+                (select
+                  (same kind "checked") lib
+                  (args lib "test/multimodule/bounds.blade")))
+              (while (> (len row.data) 0)
+                (decreases (len row.data))
+                (body
+                  (let file (join base (join (next-item (ref row)) ".blade")))
+                  (call deny m (args mode (args file libs)) reason)))))))
+
+      (return unit)))
+
+  (fn assertions (params (m (ref Matrix)) (cmd (slice u8))) unit
+    (uses linux (write m) (read cmd))
+    (bounds (stack 262144) (heap 134217728) (steps 1152921504606846976))
+
+    (body
+      (let files (args "@/assert-call.blade" lib))
+      (let checked (args m.cc (args "build --nonfunc" files)))
+      (let fixture
+        "(module Calls (export main) (import Checked) (fn probe (params (k u64)) u64 (bounds (stack 256) (steps 8192)) (spec (requires (< k 41)) (ensures (== result 42))) (body (assert (<= (successor (+ k 1)) 42)) (return 42))) (fn main (params) u64 (bounds (stack 512) (steps 32768)) (spec (ensures (== result 42))) (body (return (probe 40)))))\n")
+      (let file (path m.s "@/assert-call.blade"))
+      (call save file fixture)
+      (call execute m.s (args m.cc (args "audit --status" files)) 0)
+      (call require m.s
+        (has (field m.s output) "requires [proved] (and (> x 0) (< x 42))")
+        "successor requires")
+      (call execute m.s (args checked "-o @/asserted") 0)
+      (call execute m.s "@/asserted" 42)
+      (call save file (replacement fixture "(+ k 1)" "(+ k 2)"))
+      (call deny m checked "requires probe:")
+      (call deny m (args cmd files) "requires probe:")
+      (let good (args lib "test/multimodule/good.blade"))
+      (call execute m.s (args cmd (args good "-o @/good")) 0)
+      (call execute m.s "@/good" 42)
+      (call execute m.s (args cmd (args proofs "-o @/corrupt")) 0)
+      (call execute m.s "@/corrupt" 0)
+      (set! m.controls (+ m.controls 2))
+      (set! m.flips (+ m.flips 256))
+      (call execute m.s
+        (args cmd "--cache @/facade.blade @/bounds.blade @/checked.blade -o @/cold") 0)
+      (call execute m.s
+        (args cmd "--cache @/bounds.blade @/checked.blade @/facade.blade -o @/warm") 0)
+      (call require m.s
+        (== (prefix-lines (field m.s errors) "cache hit: ") 3) "warm cache")
+      (call execute m.s "@/cold" 42)
+      (call execute m.s "@/warm" 42)
+      (set! m.checks (+ m.checks 6))
+      (return (deny m (args "@/tampered" (args m.mode good)) "certificate replay"))))
+
+  (fn multimodule (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let solver (load "src/solver.blade"))
+      (call save
+        (path s "@/solver.blade")
+        (replacement solver "(body (return 4)))"
+          "(body (when (> (field v kind) 10) (body (put cert 1 0))) (return 4)))"))
+      (let files (replacement (module-files "src") "src/solver.blade" "@/solver.blade"))
+      (call execute s (args "build/blade1 --mode=dev" (args files "-o @/tampered")) 0)
+      (let original (module-files "test/multimodule/packet"))
+      (var fixtures Cursor (Cursor (args original (module-files negatives))))
+      (while (> (len fixtures.data) 0)
+        (decreases (len fixtures.data))
+        (body
+          (call canonical s (next-item (ref fixtures)))))
+
+      (call copy-files
+        "test/multimodule/facade.blade test/multimodule/bounds.blade test/multimodule/checked.blade"
+        s.directory)
+      (var matrix Matrix)
+      (let m (ref matrix))
+      (set! m.s s)
+      (for i 0 2
+        (body
+          (set! m.cc (select (== i 0) dev release))
+          (set! m.mode (select (== i 0) "--mode=dev" "--mode=release"))
+          (set! m.dir (path s (select (== i 0) "@/dev" "@/release")))
+          (call directory m.dir)
+          (call copy-files original m.dir)
+          (let group (module-files m.dir))
+          (let cmd (args m.cc m.mode))
+          (let inv (args cmd "--invariants"))
+          (call packet m inv group)
+          (call assertions m cmd)
+          (call controls m cmd inv group)))
+
+      (call need
+        (and (== m.checks 304) (== m.controls 82) (== m.flips 512))
+        "multimodule matrix")
+      (call count-field "checks=" m.checks)
+      (call count-field "controls=" m.controls)
+      (return (count-field "cert_flips=" m.flips)))))

@@ -74,7 +74,11 @@ check() {
 
 # Native tables share a verified runner, not a workspace or output image.
 native() {
-    run "$2" "$3" "$tmp/runner" "$1" "$tmp/$1"
+    case $1 in
+        multimodule|conditional) runner=$tmp/matrix ;;
+        *) runner=$tmp/runner ;;
+    esac
+    run "$2" "$3" "$runner" "$1" "$tmp/$1"
     : >"$tmp/$1.ran"
 }
 
@@ -96,11 +100,11 @@ common() {
     native seed 'hex0/asm0' seed_checks
     native lisp_boot 'Lisp0/boot' 'lisp_checks identical_erased native_runs'
     run 'native dev/release' 'checks controls' ./test_native.sh build
-    run 'multi-module proofs' 'checks controls cert_flips' ./test/multimodule/check.sh build
+    native multimodule 'multi-module proofs' 'checks controls cert_flips'
     native generics_fn 'generic functions' 'generic_image_comparisons generic_controls'
     native generic_types 'generic data types' 'datatype_comparisons datatype_controls'
     native ergonomics 'layouts and n-ary ops' 'ergonomics_checks ergonomics_controls'
-    run 'conditional compilation' 'manifest_checks manifest_controls' ./test/conditional/check.sh build
+    native conditional 'conditional compilation' 'manifest_checks manifest_controls'
     native sans_io 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls'
     run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
     run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
@@ -299,7 +303,7 @@ compiler() {
 
 parity() {
     check effects_demo 'portable color handlers' 'effects_demo_checks effects_demo_controls'
-    run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build --runner "$tmp/runner"
+    run 'boot/grammar parity' 'parity_checks parity_controls' ./test/blade/check_boot_grammar_parity.sh --built build --runner "$tmp/runner" --matrix "$tmp/matrix"
     native rich_enums 'rich enum payloads' 'enum_runs enum_audits enum_controls'
     native boot_erasure 'boot erasure parity' 'erased_images erasure_runs erasure_controls'
     native decisions 'cond and match' 'decision_checks decision_controls'
@@ -359,6 +363,9 @@ fi
 set +f
 build/blade_rel build src/lex.blade src/parse.blade src/std/encoding/io.blade src/std/system/fd_io.blade \
     test/blade/support.blade test/runner/*.blade -o "$tmp/runner"
+build/blade_rel build src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade \
+    test/runner/process.blade test/runner/boot_files.blade test/runner/workspace.blade \
+    test/runner/fixtures.blade test/runner/tree.blade test/runner/syntax.blade test/runner/parity/*.blade -o "$tmp/matrix"
 set -f
 jobs=
 for group in $groups; do
@@ -384,7 +391,7 @@ for job in $jobs; do
 done
 # Every executable Blade check belongs in the full run.
 if [ "${1:-}" = --full ]; then
-    for suite in projections diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
+    for suite in projections multimodule conditional diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         loops examples std_cli host cache_dag status_app sans_io \
         seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
         std_full bytes sort_u64 timer opaque btree property stream_properties packet_properties bytering scoreboard compiler_units; do

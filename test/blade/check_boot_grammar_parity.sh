@@ -11,6 +11,8 @@ built=
 if [ "${1:-}" = --built ]; then built=${2:?missing bootstrap directory}; shift 2; fi
 vector_runner=
 if [ "${1:-}" = --runner ]; then vector_runner=$2; shift 2; fi
+matrix=
+if [ "${1:-}" = --matrix ]; then matrix=$2; shift 2; fi
 case $#:${1-} in
     0:|1:cold|1:seed|1:lisp|1:boot|1:grammar|1:bootstrap) ;;
     *) printf "usage: %s [--built DIR] [cold|seed|lisp|boot|grammar|bootstrap]\n" "$0" >&2; exit 2;;
@@ -115,9 +117,25 @@ quiet 0 "$blade" --mode=release "$suite/oracle.blade" -o "$oracle"
 # The seed suite covers the 39 mnemonics, lisp_boot executes
 # eight erased fixtures, and grammar_table reconstructs LL(1) tables.
 # These additions cover the independent vectors and controls instead.
+if [ -z "$matrix" ]; then
+    matrix=$d/matrix
+    "$blade" build src/std/encoding/io.blade src/std/system/fd_io.blade test/blade/support.blade \
+        test/runner/process.blade test/runner/boot_files.blade test/runner/workspace.blade \
+        test/runner/fixtures.blade test/runner/tree.blade test/runner/syntax.blade test/runner/parity/*.blade -o "$matrix"
+fi
+if [ -z "$vector_runner" ]; then vector_runner=$matrix; fi
+native_section() {
+    "$matrix" "parity-$1" "$d/$1-run" >"$d/totals"
+    read -r positive negative <"$d/totals"
+    checks=$((checks+positive))
+    controls=$((controls+negative))
+}
 for section in seed lisp boot grammar bootstrap; do
     if [ "$#" = 0 ] || [ "$1" = "$section" ]; then
-        . "$suite/$section.sh"
+        case $section in
+            lisp|bootstrap) native_section "$section" ;;
+            *) . "$suite/$section.sh" ;;
+        esac
     fi
 done
 printf 'parity_checks=%d parity_controls=%d fixed_points=2\n' "$checks" "$controls"
