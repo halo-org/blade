@@ -1,6 +1,6 @@
 (module ManifestCases
   (export conditional)
-  (import Process NativeTest Workspace BootFiles RunnerTree)
+  (import Process NativeTest Workspace BootFiles RunnerTree Fixtures)
 
   (const manifest (slice u8) "--manifest @/portable~example/platforms.blade")
 
@@ -364,6 +364,133 @@
 
       (return unit)))
 
+  (const selection (slice u8) "--manifest plans/platforms.blade")
+
+  (fn parity
+    (params (c (ref Fixture)) (cc (slice u8)) (image (slice u8)) (report (slice u8)))
+    unit
+    (uses linux (write c) (read cc image report))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let s c.s)
+      (let audit (args cc (args "audit --status" selection)))
+      (let (mut separate) (type (slice u8) ""))
+      (for i 0 2
+        (body
+          (let host (== i 0))
+          (execute s (args audit (select host "--row host" "--row web")) 0)
+          (let row (join s.output ""))
+          (set! separate (join separate row))
+          (execute s
+            (args audit (select host "--target x86_64-linux" "--target wasm32")) 0)
+          (confirm c (same row s.output) "row and target transcript")
+          (execute s (args audit (select host "--all-rows" "--all-targets")) 0)
+          (confirm c (same s.output report) "all rows across compilers and directories")
+          (let mode (select host "--internal-release" "build"))
+          (let options (select host "--row host" "--target x86_64-linux"))
+          (let cmd (args cc (args mode (args selection options))))
+          (remove "selected")
+          (execute s (args cmd "-o selected") 0)
+          (confirm c (same image (load "selected")) "selected executable")))
+
+      (return (confirm c (same separate report) "concatenated status"))))
+
+  (fn rejected-plan
+    (params (c (ref Fixture)) (action (slice u8)) (code u64) (why (slice u8))) unit
+    (uses linux (write c) (read action why))
+    (bounds (stack 131072) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let s c.s)
+      (execute s (args dev action) code)
+      (require s (has s.errors why) why)
+      (no-output s (path s "@/failed-plan"))
+      (let errors (join s.errors ""))
+      (let output (join s.output ""))
+      (execute s (args release action) code)
+      (require s
+        (and (same errors s.errors) (same output s.output))
+        "identical plan diagnostics")
+      (no-output s (path s "@/failed-plan"))
+      (set! c.controls (+ c.controls 2))
+      (return unit)))
+
+  (fn bad-plans (params (c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (body
+      (let manifest-file (file c "platforms.blade"))
+      (let original (load manifest-file))
+      (let (mut data) (type Cursor (Cursor (load "test/conditional/denied.cases"))))
+      (while (> (len data.data) 0)
+        (decreases (len data.data))
+        (body
+          (let (mut row) (type Cursor (Cursor (split (ref data) 10))))
+          (let code (decimal (split (ref row) 124)))
+          (let why (split (ref row) 124))
+          (let selector (split (ref row) 124))
+          (let before (split (ref row) 124))
+          (save manifest-file (replacement original before row.data))
+          (let opts (args "--manifest @/plans/platforms.blade" selector))
+          (rejected-plan c (args "check" opts) code why)
+          (let second
+            (select
+              (== (find selector "--all-") 0)
+              (args "audit --status" opts)
+              (args "build" (args opts "-o @/failed-plan"))))
+          (rejected-plan c second code why)))
+
+      (return (save manifest-file original))))
+
+  (fn relocated (params (c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 393216) (heap 268435456) (steps 9223372036854775808))
+
+    (body
+      (let s c.s)
+      (let root (working-directory))
+      (let dir (path s "@/plans"))
+      (directory dir)
+      (directory (path s "@/cwd"))
+      (link "../plans" (path s "@/cwd/plans"))
+      (link (join root "/build") (path s "@/tools"))
+      (set! c.dir (join dir "/"))
+      (save (file c "base.blade") seven)
+      (save (file c "private.blade") (replacement seven "(export n)" "(export)"))
+      (save (file c "cycle.blade") (replacement seven "(import)" "(import Entry)"))
+      (save
+        (file c "entry.blade")
+        "(module Entry (export main) (import Base) (fn main (params) u64 (bounds (stack 32) (steps 64)) (spec (ensures (<= result 255))) (body (return (u8 n)))))\n")
+      (plan c "(row host x86_64-linux release) (row web wasm32 release)"
+        "(source Entry \"entry.blade\" true) (source Base \"base.blade\" true)")
+      (let original (sources dir "" ""))
+      (let moved (path s "@/cwd"))
+      (let before (sources moved "" ""))
+      (enter s.directory)
+      (execute s
+        (args "./tools/blade_rel build" (args selection "--row host -o baseline")) 0)
+      (execute s "./baseline" 7)
+      (let image (load "baseline"))
+      (execute s
+        (args "./tools/blade_rel audit --status" (args selection "--all-rows")) 0)
+      (let report (join s.output ""))
+      (confirm c
+        (== (lines report "ensures [proved] (<= result 255)") 2) "proof in both rows")
+      (parity c "./tools/blade1" image report)
+      (parity c "./tools/blade_rel" image report)
+      (enter "cwd")
+      (parity c "../tools/blade1" image report)
+      (parity c "../tools/blade_rel" image report)
+      (remove "selected")
+      (enter root)
+      (confirm c (same before (sources moved "" "")) "no implicit cwd sidecars")
+      (bad-plans c)
+      (return
+        (confirm c
+          (same original (sources dir "" "")) "no implicit manifest sidecars"))))
+
   (fn conditional (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -381,6 +508,7 @@
       (features c)
       (differences c)
       (invalid-plans c)
-      (need (and (== c.checks 76) (== c.controls 39)) "manifest matrix")
+      (relocated c)
+      (need (and (== c.checks 107) (== c.controls 87)) "manifest matrix")
       (count-field "manifest_checks=" c.checks)
       (return (count-field "manifest_controls=" c.controls)))))
