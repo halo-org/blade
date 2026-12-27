@@ -154,7 +154,7 @@ for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(return p)').replace('(p u32)', '(p u64)'),
         fixture('(return p)').replace('(p u32)', '(p u32) (p u32)'),
         fixture('(return p)').replace('(export run)', '(export run run)'),
-        fixture('(put p 0 0) (return 0)').replace('(p u32)', '(p (slice u8))'),
+        fixture('(set! (at p 0) 0) (return 0)').replace('(p u32)', '(p (slice u8))'),
         fixture('(when true (body (let x 7))) (return x)'),
         fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source);
 assert.deepEqual([traps, rejections], [1, 14]);
@@ -167,13 +167,12 @@ const linear = example('linear', linearProgram('(store32 p 1 0x89abcdef) (memory
 assert.equal(linear.run(13), 1);
 assert.deepEqual([...new Uint8Array(linear.memory.buffer, 14, 5)], [239,239,205,171,137]);
 trap(() => linear.run(-1), new Uint8Array(linear.memory.buffer));
-const raw = body => fixture(body).replace('(import)', '(import) (meta linear-memory true)');
 for (const source of [fixture('(return (load32 p 0))'),
-        raw('(return (load32 p p))'), raw('(return (load32 p 1 2))'),
-        raw('(return (load64 p 0))'), raw('(call store64 p 0 3) (return 1)'),
-        raw('(return (f32-bits (load-v128 p 0)))'), raw('(return (select 1 p))'),
-        raw('(return (memory-fill p 0 5))'), raw('(call trap p) (return 0)'),
-        raw('(return 0)').replace('linear-memory true', 'linear-memory false')]) reject(source);
+        linearProgram('(return (load32 p p))'), linearProgram('(return (load32 p 1 2))'),
+        linearProgram('(return (load64 p 0))'), linearProgram('(store64 p 0 3) (return 1)'),
+        linearProgram('(return (f32-bits (load-v128 p 0)))'), linearProgram('(return (select 1 p))'),
+        linearProgram('(return (memory-fill p 0 5))'), linearProgram('(trap p) (return 0)'),
+        linearProgram('(return 0)').replace('(linear-memory)', '(linear-memory) (linear-memory)')]) reject(source);
 assert.deepEqual([traps, rejections], [2, 24]);
 console.log('linear_memory=true typed_rejections=10');
 
@@ -274,14 +273,14 @@ for (const call of [() => slices.sum(-1, 0), () => slices.sum(end, 1),
                    () => slices.word(67, 0x40000001, 101, 1, 0)]) {
     trap(call, memory);
 }
-const checked = body => fixture(body).replace('(import)', '(import) (meta checked-slices true)');
+const checked = body => fixture(body).replace('(import)', '(import) (checked-slices)');
 reject(fixture('(return (len p))').replace('(p u32)', '(p (slice u8))'));
 reject(checked('(return (len p))'));
-reject(checked('(put "abc" 0 0) (return p)'));
+reject(checked('(set! (at "abc" 0) 0) (return p)'));
 reject(checked('(return (len "' + 'A'.repeat(65537) + '"))'));
 reject(checked('(return (len p))').replace('(p u32)', '(p (slice u16))'));
 reject(checked('(return (run "a"))').replace('(p u32)', '(p (mut-slice u8))'));
-reject(checked('(return p)').replace('checked-slices true', 'checked-slices false'));
+reject(checked('(return p)').replace('(checked-slices)', '(checked-slices) (checked-slices)'));
 assert.deepEqual([traps, rejections], [15, 31]);
 console.log('checked_slices=true bounds_traps=11 slice_rejections=7');
 

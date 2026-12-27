@@ -57,7 +57,7 @@ def module_cases(tmp, compiler, mode):
     app.write_text(f'''(module App (export main) (import PairLib)
       (fn main (params) u64 (uses linux) {BOUNDS}
         (body (let p (make 12)) (let a (mmap 8))
-          (set! (at a 1) (field p right)) (return (+ (field p left) (at a (argc)))))))''')
+          (set! (at a 1) p.right) (return (+ p.left (at a (argc)))))))''')
     previous = None
     for n in (3, 37):
         lib.write_text(f'''(module PairLib (export Pair make) (import)
@@ -72,7 +72,6 @@ def module_cases(tmp, compiler, mode):
         run(out, *['x'] * 7, expected=255)  # guard traps before the read
         out.unlink()
     # Compact and explicit equivalents must emit the same machine code.
-    app.write_text(app.read_text().replace('(field p left)', 'p.left').replace('(field p right)', 'p.right'))
     lib.write_text(lib.read_text().replace('(left u64 0)', '(inv (> self.left 0)) (left u64 0)')
                    .replace('(uses) ', '').replace('(heap 0) ', ''))
     run(*cmd, app, lib, '-o', out)
