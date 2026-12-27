@@ -30,7 +30,9 @@ while [ "$#" -gt 0 ]; do
                 'Usage: bench/scoreboard.sh [--cpu ID] [--samples N] [--cache] [--native] [--checked] [--compare-c] [--wasm32] [--csv|--json]' \
                 'Rebuild from seeds in a new directory. Pin to first allowed CPU if possible.' \
                 'Cold bootstrap: one run (Linux uptime, 10 ms resolution), both fixed points.' \
-                'Self-compile: median of N runs per mode (default 3), monotonic wall clock.' \
+                'Self-compile and verify: median of N runs (default 3), monotonic wall clock.' \
+                'dev and release use raw modes. build includes the machine check.' \
+                'Each compiler must reproduce itself. verify checks the build image separately.' \
                 '--cache: time Release rebuilds after priming a private proof cache.' \
                 '--native: raw --mode=release, no final audit (8 workloads, warmup + 5 samples; 800 MB).' \
                 '--checked: run native workloads with blade build instead. No timings on audit refusal.' \
@@ -45,7 +47,7 @@ while [ "$#" -gt 0 ]; do
     [ "$#" -gt 0 ] || die 'missing option value'
     shift
 done
-case $samples in ''|0*|*[!0-9]*|???*) die 'expected 1..99 self-compile samples' ;; esac
+case $samples in ''|0*|*[!0-9]*|???*) die 'expected 1..99 samples' ;; esac
 pin_cpu
 
 require() { command -v "$1" >/dev/null 2>&1 || die "missing executable: $1"; }
@@ -67,29 +69,34 @@ end=$(uptime_ms)
 [ "$end" -gt "$start" ] || die 'invalid bootstrap interval'
 build_timer "$tmp/blade_rel" "$tmp/timer"
 
-# Median wall time including process startup and output. Compare every
-# image against the same-mode compiler, outside the measured interval.
-self_compile() {
-    mode=$1 image=$2
-    shift 2
+# Include process startup and output, not byte comparisons. The checked
+# compiler must reproduce itself, not the raw Release image.
+time_image() {
+    action=$1 mode=$2 image=$3
+    shift 3
     times= i=0
     while [ "$i" -lt "$samples" ]; do
+        output=$tmp/output-$mode-$i
         t0=$("$tmp/timer")
-        "$image" "$@" -o "$tmp/output-$mode-$i" 2>"$tmp/log" || {
+        if [ "$action" = verify ]; then
+            "$image" verify "$image"
+        else
+            "$image" "$@" -o "$output"
+        fi >"$tmp/log" 2>&1 || {
             cat "$tmp/log" >&2
-            die "$mode self-compile failed"
+            die "$mode $action failed"
         }
         t1=$("$tmp/timer")
-        cmp "$image" "$tmp/output-$mode-$i" >&2
+        if [ "$action" = self_compile ]; then cmp "$image" "$output" >&2; fi
         if [ "$mode" = release_cached ]; then cmp "$tmp/hits" "$tmp/log" >&2; fi
-        uint "$t0" && uint "$t1" && [ "$t1" -gt "$t0" ] || die 'invalid self-compile interval'
+        uint "$t0" && uint "$t1" && [ "$t1" -gt "$t0" ] || die "invalid $action interval"
         times="$times $((t1 - t0))"
         i=$((i+1))
     done
     elapsed=$(median_ns $times)
     size=$(file_bytes "$image")
     duration=$(ms "$elapsed")
-    printf 'self_compile %s %s %s - %d\n' "$mode" "$size" "$duration" "$samples" >>"$tmp/rows"
+    printf '%s %s %s %s - %d\n' "$action" "$mode" "$size" "$duration" "$samples" >>"$tmp/rows"
 }
 
 # Collect first, so a bad image, nonzero benchmark exit or truncated
@@ -102,8 +109,8 @@ for stage in hex0 asm0 lisp0 blade0 blade1 blade_rel; do
     printf 'stage %s %s - - -\n' "$stage" "$size" >>"$tmp/rows"
 done
 printf 'stage hex0+asm0 %s - - -\n' "$seed_bytes" >>"$tmp/rows"
-self_compile dev "$tmp/blade1" --mode=dev src/*.blade
-self_compile release "$tmp/blade_rel" --mode=release src/*.blade
+time_image self_compile dev "$tmp/blade1" --mode=dev src/*.blade
+time_image self_compile release "$tmp/blade_rel" --mode=release src/*.blade
 if [ "$cache" = yes ]; then
     mkdir "$tmp/src"
     cp src/*.blade "$tmp/src/"
@@ -113,12 +120,16 @@ if [ "$cache" = yes ]; then
     "$tmp/blade_rel" --mode=release --cache "$@" -o "$tmp/cold" 2>"$tmp/log"
     cmp "$tmp/misses" "$tmp/log" >&2
     cmp "$tmp/blade_rel" "$tmp/cold" >&2
-    self_compile release_cached "$tmp/blade_rel" --mode=release --cache "$@"
+    time_image self_compile release_cached "$tmp/blade_rel" --mode=release --cache "$@"
 fi
+
+set -- src/*.blade
+"$tmp/blade1" build "$@" -o "$tmp/checked" >&2
+time_image self_compile build "$tmp/checked" build "$@"
+time_image verify build "$tmp/checked"
 
 # Count the same two projections as the compiler contract audit. Only the
 # public view compacts headers and includes the transitive trust lines.
-set -- src/*.blade
 "$tmp/blade_rel" core "$@"
 "$tmp/blade_rel" audit "$@" >"$tmp/public"
 "$tmp/blade_rel" --mode=release src/lex.blade src/parse.blade src/fmt.blade \

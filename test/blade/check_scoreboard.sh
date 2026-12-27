@@ -17,6 +17,11 @@ stripped() { PATH="$PWD/$d/bin" CPU=auto "$@"; }
 bin=${1:-$d/boot}
 if [ "$#" -eq 0 ]; then stripped ./bootstrap.sh "$bin"; fi
 
+# Build a separate checked reference. Its size need not match raw Release.
+"$bin/blade_rel" build src/*.blade -o "$d/checked"
+"$bin/blade1" verify "$d/checked"
+checked=$(wc -c <"$d/checked")
+
 fail() { printf 'scoreboard %s: %s\n' "$format" "$*" >&2; exit 1; }
 expect() {
     IFS= read -r actual || fail "missing row: $1"
@@ -36,7 +41,9 @@ row() {
     case $1 in
         bootstrap) ms=$positive samples=1 ;;
         stage) bytes=$3 ;;
-        self_compile) bytes=$3 ms='(0|[1-9][0-9]*)[.][0-9]{6}' samples=1 fixed=true ;;
+        self_compile|verify)
+            bytes=$3 ms='(0|[1-9][0-9]*)[.][0-9]{6}' samples=$runs
+            if [ "$1" = self_compile ]; then fixed=true; fi ;;
         audit|loc) count=${3:-$positive} ;;
     esac
     case $format in
@@ -78,6 +85,8 @@ validate() {
     row self_compile dev "$dev"
     row self_compile release "$release"
     if [ "$cache" = yes ]; then row self_compile release_cached "$release"; fi
+    row self_compile build "$checked"
+    row verify build "$checked"
     set -- src/*.blade
     row audit total_src_loc
     row audit modules "$#"
@@ -94,16 +103,17 @@ validate() {
     if IFS= read -r extra || [ -n "$extra" ]; then fail 'trailing data'; fi
 }
 
+runs=1
 for cache in no yes; do
-    set -- --samples 1
+    set -- --samples "$runs"
     if [ "$cache" = yes ]; then set -- "$@" --cache; fi
     for format in json csv; do
         stripped ./bench/scoreboard.sh "$@" "--$format" >"$d/output"
         validate <"$d/output"
     done
 done
-format=table cache=yes
-stripped ./bench/scoreboard.sh --samples 1 --cache >"$d/output"
+format=table cache=yes runs=2
+stripped ./bench/scoreboard.sh --samples "$runs" --cache >"$d/output"
 validate <"$d/output"
 
 # Use a private copy for the stack controls. Run only the short workload,
