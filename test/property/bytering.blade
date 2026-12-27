@@ -38,8 +38,9 @@
           (return 0)))
       (return (ring-push-byte ring value))))
 
-  (fn fifo (params (trace (slice u64)) (cap u64)) Comparison
-    (uses (read trace))
+  (fn observe-fifo (params (trace (slice u64)) (cap u64) (o (ref Observation)))
+    Comparison
+    (uses (read trace) (write o))
     (bounds (stack 2048) (steps 305000000))
 
     (body
@@ -64,6 +65,7 @@
                 (let byte (u8 value))
                 (let pushed (ring-push-byte (ref ring) byte))
                 (let expected (u64 (< used cap)))
+                (call sample o pushed)
                 (when (!= pushed expected) (body (return (Comparison expected pushed))))
                 (when (< used cap)
                   (body
@@ -73,6 +75,7 @@
               (body
                 (let got (ring-pop-byte (ref ring)))
                 (let expected (select (== used 0) (u64 256) (u64 (at model first))))
+                (call sample o got)
                 (when (!= got expected) (body (return (Comparison expected got))))
                 (when (!= used 0) (body (set! first (+ first 1))))))
             (on (== op 4)
@@ -87,6 +90,7 @@
                         (set! end (+ end 1))))))
 
                 (let written (ring-write (ref ring) src))
+                (call sample o written)
                 (when (!= written (- end start))
                   (body
                     (return (Comparison (- end start) written))))))
@@ -97,6 +101,7 @@
                     (put dst j 165)))
 
                 (let read-count (ring-read (ref ring) (window dst 0 request)))
+                (call sample o read-count)
                 (when (!= read-count removed)
                   (body
                     (return (Comparison removed read-count))))
@@ -104,6 +109,7 @@
                   (body
                     (let expected
                       (select (< j removed) (at model (+ first j)) (u8 165)))
+                    (call sample o (at dst j))
                     (when (!= (at dst j) expected)
                       (body
                         (return (Comparison expected (at dst j)))))))
@@ -112,10 +118,12 @@
             (on (== op 6)
               (body
                 (let skipped (ring-skip (ref ring) request))
+                (call sample o skipped)
                 (when (!= skipped removed) (body (return (Comparison removed skipped))))
                 (set! first (+ first removed))))
             (body
               (let cleared (ring-clear (ref ring)))
+              (call sample o cleared)
               (when (!= cleared used) (body (return (Comparison used cleared))))
               (set! first end)))
           (for j 0 16
@@ -124,14 +132,50 @@
                 (body
                   (let got (ring-peek (ref ring) j))
                   (let expected (at model (+ first j)))
+                  (call sample o got)
                   (when (!= got expected) (body (return (Comparison expected got))))))))
 
           (let past-end (ring-peek (ref ring) (- end first)))
+          (call sample o past-end)
           (when (!= past-end 256) (body (return (Comparison 256 past-end))))))
 
       (return (Comparison n n))))
 
-  (fn run (params (seed u64)) bool
+  (fn fifo (params (trace (slice u64)) (cap u64)) Comparison
+    (uses (read trace))
+    (bounds (stack 2176) (steps 306000000))
+
+    (body
+      (var o Observation)
+      (return (observe-fifo trace cap (ref o)))))
+
+  (fn describe-bytes (params (choices (slice u64)) (capacity u64)) unit
+    (uses linux (read choices))
+    (bounds (stack 448) (steps 320000))
+
+    (body
+      (call report-number " initial=empty,capacity:" capacity)
+      (call report-text " trace:")
+      (for i 0 64
+        (body
+          (when (< i (len choices))
+            (body
+              (let value (at choices i))
+              (let op (>> value 8))
+              (let request (& value 15))
+              (cond
+                (on (< op 3) (body (call report-number " push " (u8 value))))
+                (on (== op 3) (body (call report-text " pop")))
+                (on (== op 4) (body (call report-number " write " request)))
+                (on (== op 5) (body (call report-number " read " request)))
+                (on (== op 6) (body (call report-number " skip " request)))
+                (body
+                  (call report-text " clear")))))))
+
+      (call report-text "\n")
+      (return unit)))
+
+  (fn run-byte-seed (params (seed u64)) bool
     (uses linux)
     (bounds (stack 6500) (steps 4100000000000))
 
@@ -156,25 +200,7 @@
               (let single (fifo (window choices i 1) config.capacity))
               (assert (== single.expected single.actual))))))
       (call report-failure "byte-ring" seed witness.expected witness.actual)
-      (call report-number " initial=empty,capacity:" config.capacity)
-      (call report-text " trace:")
-      (for i 0 64
-        (body
-          (when (< i out.count)
-            (body
-              (let value (at choices i))
-              (let op (>> value 8))
-              (let request (& value 15))
-              (cond
-                (on (< op 3) (body (call report-number " push " (u8 value))))
-                (on (== op 3) (body (call report-text " pop")))
-                (on (== op 4) (body (call report-number " write " request)))
-                (on (== op 5) (body (call report-number " read " request)))
-                (on (== op 6) (body (call report-number " skip " request)))
-                (body
-                  (call report-text " clear")))))))
-
-      (call report-text "\n")
+      (call describe-bytes (window choices 0 out.count) config.capacity)
       (return false)))
 
   (fn main (params) u64
@@ -186,9 +212,9 @@
     (body
       (let args (replay-args))
       (when (not args.valid) (body (return 2)))
-      (when args.single (body (return (u64 (not (run args.seed))))))
+      (when args.single (body (return (u64 (not (run-byte-seed args.seed))))))
       (for seed 1 1025
         (body
-          (when (not (run seed)) (body (return 1)))))
+          (when (not (run-byte-seed seed)) (body (return 1)))))
 
       (return 0))))
