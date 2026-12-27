@@ -1,6 +1,6 @@
 (module ContractStack
   (export stacks)
-  (import NativeTest ContractSource)
+  (import NativeTest ContractSource TVal)
 
   (const Plain u64 1)
 
@@ -138,7 +138,7 @@
       (let (mut n)
         (type u64
           (add table 0 0
-            "4889e5 4891 488b00 8b00 486300 0fb600 0fb700 480fbe00 480fbf00 8807 668907 8907 488907")))
+            "4889e5 488b00 8b00 486300 0fb600 0fb700 480fbe00 480fbf00 8807 668907 8907 488907")))
       (set! n
         (add table n 0
           "0fb6c0 0fb7c0 89c0 4863c0 480fbec0 480fbfc0 4889c7 4889c6 4889c1 4889c2 4889d0 4889d6 4889f2 488b5008 488d4108 488d0441 488d0481 488d04c1 f3a4 f3aa f30f6f00 f30f7f07 660fefc0 f30f7f00"))
@@ -150,10 +150,10 @@
           "0f92c0 0f93c0 0f94c0 0f95c0 0f96c0 0f97c0 0f9cc0 0f9dc0 0f9ec0 0f9fc0 31c0 31d2 31ff 4531c9 0f05 498b07 493b07 498b44c708 48ffc2 803c1000 f7d0 89c1 d3c8 d3c0"))
       (set! n
         (add table n 1
-          "f30f6f48 f30f7f4f f30f7f40 4883f9 4883f8 4883c0 486bc0 486bc9 486bd2 0fb645 0fb745 480fbe45 480fbf45 8b45 486345 0fb640 0fb740 480fbe40 480fbf40 8b40 486340 488b40 488d45 488d7d 488b45 488945 488955 483b45 48ff45"))
+          "f30f6f48 f30f7f4f f30f7f40 4883f9 4883f8 4883c0 486bc0 486bc9 486bd2 0fb645 0fb745 480fbe45 480fbf45 8b45 486345 0fb640 0fb740 480fbe40 480fbf40 8b40 486340 488b40 488d45 488d7d 488b45 488b4d 488945 488955 483b45 48ff45"))
       (set! n
         (add table n 4
-          "b8 b9 ba c700 48c700 41ba 49c7c0 48c7c2 488d85 488dbd 488985 488995 488b85 483b85 48ff85 4869c0 4869c9 4869d2 0fb685 0fb785 480fbe85 480fbf85 8b85 486385 0fb680 0fb780 480fbe80 480fbf80 8b80 486380 488b80 4881c0 483d"))
+          "b8 b9 ba c700 48c700 41ba 49c7c0 48c7c2 488d85 488dbd 488985 488995 488b85 488b8d 483b85 48ff85 4869c0 4869c9 4869d2 0fb685 0fb785 480fbe85 480fbf85 8b85 486385 0fb680 0fb780 480fbe80 480fbf80 8b80 486380 488b80 4881c0 4881f8 483d"))
       (return (add table n 8 "48b8"))))
 
   (fn target (params (after u64) (disp u64) (modulus u64)) u64
@@ -182,17 +182,12 @@
           (return (Op Pop (+ pc 2) 8 0 0))))
       (when (or (== b 0x6a) (== pair 0x30ff)) (body (return (Op Push (+ pc 2) 8 0 0))))
       (when (== triple 0x0870ff) (body (return (Op Push (+ pc 3) 8 0 0))))
-      (let push-slot (or (== pair 0x75ff) (== pair 0xb5ff)))
-      (let pop-slot (or (== pair 0x458f) (== pair 0x858f)))
-      (when (or push-slot pop-slot)
+      (when (or (== pair 0x75ff) (== pair 0xb5ff))
         (body
-          (let short (or (== pair 0x75ff) (== pair 0x458f)))
+          (let short (== pair 0x75ff))
           (let offset (& (>> w 16) (select short 255 0xffffffff)))
-          (let after (+ pc (select short 3 6)))
           (need (and (>= offset 16) (== (% offset 8) 0)) "invalid frame slot")
-          (when push-slot (body (return (Op Push after 8 0 0))))
-          (need (>= offset (select short 128 0x80000000)) "nonlocal POP slot")
-          (return (Op Pop after 8 0 0))))
+          (return (Op Push (+ pc (select short 3 6)) 8 0 0))))
       (when (== triple 0xc48348)
         (body
           (let n (& (>> w 24) 255))
@@ -404,8 +399,54 @@
       (set! f.memo (+ high f.extra))
       (return f.memo)))
 
-  (fn verify (params (g (ref Graph)) (ds (slice Decl)) (listing bool)) unit
-    (uses linux (write g) (read ds))
+  (fn native-peaks (params (file (slice u8)) (count u64)) (slice StackPeak)
+    (uses linux (read file))
+    (bounds (stack 65536) (heap 33554432) (steps 1152921504606846976))
+
+    (body
+      (let rows (view-as StackPeak (mmap 65536)))
+      (let n (measure-native (load file 4194304) (mmap 16777216) rows))
+      (need (== n count) "native frame count")
+      (return (window rows 0 n))))
+
+  (fn token (params (data (slice u8)) (prefix (slice u8))) (slice u8)
+    (uses linux (read data prefix))
+    (bounds (stack 2048) (steps 2097152))
+
+    (body
+      (need (>= (len data) (len prefix)) "missing stage-0 delta")
+      (need (same (window data 0 (len prefix)) prefix) "stage-0 delta name")
+      (return (window data (len prefix) (- (len data) (len prefix))))))
+
+  (fn consume-delta (params (data (slice u8)) (d (ref Decl)) (expected u64)) (slice u8)
+    (uses linux (read data d))
+    (bounds (stack 4096) (steps 16777216))
+
+    (body
+      (let digits (token (token (token (token data d.owner) ".") d.name) " "))
+      (let (mut gap) (u64 0))
+      (for i 0 (len digits)
+        (body
+          (let b (at digits i))
+          (when (== b 10)
+            (body
+              (need (== gap expected) "stage-0 delta size")
+              (return (window digits (+ i 1) (- (len digits) (+ i 1))))))
+          (need (and (< i 9) (>= b 48) (<= b 57)) "invalid stage-0 delta")
+          (set! gap (+ (* gap 10) (- b 48)))))
+
+      (need false "unterminated stage-0 delta")
+      (return "")))
+
+  (fn verify
+    (params
+      (g (ref Graph))
+      (ds (slice Decl))
+      (listing bool)
+      (dev (slice StackPeak))
+      (release (slice StackPeak))
+      (deltas (slice u8))) unit
+    (uses linux (write g) (read ds dev release deltas))
     (bounds (stack 1310720) (steps 2305843009213693952))
 
     (body
@@ -433,6 +474,7 @@
               (set! f.previous f.memo)
               (set! f.memo 0)))))
 
+      (let (mut remaining) deltas)
       (let (mut main-bytes) (type u64 0))
       (for i 0 n
         (invariant (<= i n))
@@ -446,27 +488,40 @@
               (text d.name)
               (field-count " " measured)
               (text "\n")))
-          (when (!= measured d.stack-limit)
+          (let dev-peak (at dev i bytes))
+          (let release-peak (at release i bytes))
+          (let native (select (> dev-peak release-peak) dev-peak release-peak))
+          (let ceiling (select (> native measured) native measured))
+          (when (!= ceiling d.stack-limit)
             (body
               (text d.owner)
               (text ".")
               (text d.name)
               (field-count " declared=" d.stack-limit)
               (field-count " stage0_cfg_peak=" measured)
+              (field-count " dev=" dev-peak)
+              (field-count " release=" release-peak)
               (text "\n")
               (need false "stack mismatch")))
+          (when (> ceiling measured)
+            (body
+              (set! remaining (consume-delta remaining (ref d) (- ceiling measured)))))
           (when (named d "Main" "main") (body (set! main-bytes measured)))))
 
+      (need (== (len remaining) 0) "extra stage-0 delta")
       (need (> main-bytes 0) "missing Main.main")
       (field-count "stage0_stack_checks=" n)
       (field-count " main_bytes=" main-bytes)
       (return (text "\n"))))
 
-  (fn stacks (params (ds (slice Decl)) (image (slice u8)) (listing bool)) unit
+  (fn stacks (params (ds (slice Decl)) (image (slice u8)) (listing bool) (first u64))
+    unit
     (uses linux (read ds image))
-    (bounds (stack 1572864) (heap 268435456) (steps 3458764513820540928))
+    (bounds (stack 1572864) (heap 335544320) (steps 5764607523034234880))
     (spec
-      (ensures (exact-stage0-peaks ds image listing)))
+      (ensures
+        (exact-stage0-peaks ds image listing)
+        (tight-cross-tier-bounds ds first)))
 
     (body
       (let n (len image))
@@ -484,4 +539,7 @@
       (need
         (and (> label 0) (named (at ds (- label 1)) "Main" "main"))
         "entry call is not Main.main")
-      (return (verify (ref g) ds listing)))))
+      (let dev (native-peaks (argv first) (len ds)))
+      (let release (native-peaks (argv (+ first 1)) (len ds)))
+      (return
+        (verify (ref g) ds listing dev release (load (argv (+ first 2)) 65536))))))
