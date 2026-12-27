@@ -1,12 +1,40 @@
 (module ReplayStatus
   (pure)
-  (export main)
+  (export main counterexample)
   (import Host MemHost StatusDriver)
 
   (struct Schedule
-    (a u64)
-    (b u64)
-    (c u64))
+    (first u64)
+    (second u64)
+    (third u64))
+
+  (enum Profile u64
+    (Ordinary 0)
+    (Escaped 1)
+    (Full 2)
+    (ReadError 3)
+    (WriteError 4)
+    (NoSpace 5)
+    (Partial 6)
+    (DuplicateKey 7)
+    (Dropped 8)
+    (Delayed 9)
+    (Replaced 10)
+    (RetryRead 11)
+    (RetryWrite 12)
+    (SecondRegressed 13)
+    (ThirdRegressed 14)
+    (Overflow 15))
+
+  (enum Mismatch u64
+    (None 0)
+    (Retry 1)
+    (Result 2)
+    (Consumed 3)
+    (Length 4)
+    (Diagnostics 5)
+    (Canary 6)
+    (Content 7))
 
   (fn exchange (params (m (ref Memory)) (t Schedule)) u64
     (uses (write m) (read t))
@@ -14,7 +42,7 @@
 
     (body
       (return
-        (handle (drive t.a t.b t.c)
+        (handle (drive t.first t.second t.third)
           (with Console (state m)
             (op read-in (params (buf (mut-slice u8))) i64
               (body
@@ -41,7 +69,7 @@
 
       (return (+ pos n))))
 
-  (fn trial
+  (fn compare
     (params
       (src (slice u8))
       (want (slice u8))
@@ -49,9 +77,10 @@
       (chunk u64)
       (faults u64)
       (cap u64)
-      (rc u64)) unit
+      (rc u64)
+      (retry bool)) Mismatch
     (uses (read src want t))
-    (bounds (stack 8296) (heap 0) (steps 2512580772))
+    (bounds (stack 8304) (heap 0) (steps 5025127584))
 
     (body
       (var out (array u8 1026))
@@ -67,23 +96,51 @@
           (put err i 90)))
 
       (var m Memory (Memory src (window out 1 cap) (window err 1 1) 0 0 0 chunk faults))
-      (let result-code (exchange (ref m) t))
-      (assert (== result-code rc))
-      (assert (== m.ip (select (== faults 1) (u64 0) (len src))))
-      (assert (== m.opos (len want)))
-      (assert (== m.ep 0))
+      (when retry
+        (body
+          (let stopped (exchange (ref m) t))
+          (let consumed (select (== faults 1) (u64 0) (len src)))
+          (when (or (!= stopped 1) (!= m.ip consumed) (!= m.opos 0) (!= m.ep 0))
+            (body
+              (return Mismatch.Retry)))
+          (set! m.faults 0)
+          (set! m.ip 0)))
+      (when (!= (exchange (ref m) t) rc) (body (return Mismatch.Result)))
+      (when (!= m.ip (select (== m.faults 1) (u64 0) (len src)))
+        (body
+          (return Mismatch.Consumed)))
+      (when (!= m.opos (len want)) (body (return Mismatch.Length)))
+      (when (!= m.ep 0) (body (return Mismatch.Diagnostics)))
       (for i 0 3
         (invariant (<= i 3))
         (body
-          (assert (== (at err i) 90))))
+          (when (!= (at err i) 90) (body (return Mismatch.Diagnostics)))))
 
-      (assert (== (at out 0) 165))
+      (when (!= (at out 0) 165) (body (return Mismatch.Canary)))
       (for i 0 1025
         (invariant (<= i 1025))
         (body
           (let expected (select (< i (len want)) (at want i) (u8 165)))
-          (assert (== (at out (+ i 1)) expected))))
+          (when (!= (at out (+ i 1)) expected)
+            (body
+              (return (select (< i (len want)) Mismatch.Content Mismatch.Canary))))))
 
+      (return Mismatch.None)))
+
+  (fn trial
+    (params
+      (src (slice u8))
+      (want (slice u8))
+      (t Schedule)
+      (chunk u64)
+      (faults u64)
+      (cap u64)
+      (rc u64)) unit
+    (uses (read src want t))
+    (bounds (stack 8384) (heap 0) (steps 5025127599))
+
+    (body
+      (assert (== (compare src want t chunk faults cap rc false) Mismatch.None))
       (return unit)))
 
   (fn timeline (params (i u64)) Schedule
@@ -99,43 +156,68 @@
       (when (== i 6) (body (return (Schedule 99 100 101))))
       (return (Schedule 4294967293 4294967294 4294967295))))
 
-  (fn stride (params (i u64)) u64
-    (bounds (stack 16) (heap 0) (steps 26))
+  (fn stride (params (index u64) (descending bool)) u64
+    (bounds (stack 24) (heap 0) (steps 61))
     (spec
-      (requires (< i 8))
+      (requires (< index 8))
       (ensures (>= result 1) (<= result 16)))
 
     (body
-      (when (< i 5) (body (return (+ i 1))))
+      (let i (select descending (- (u64 7) index) index))
+      (when (== i 0) (body (return 1)))
+      (when (== i 1) (body (return 2)))
+      (when (== i 2) (body (return 3)))
+      (when (== i 3) (body (return 4)))
+      (when (== i 4) (body (return 5)))
       (when (== i 5) (body (return 7)))
       (when (== i 6) (body (return 13)))
       (return 16)))
 
-  (fn fixture (params (dst (mut-slice u8)) (profile u64)) u64
+  (fn post (params (dst (mut-slice u8)) (start u64) (profile u64)) u64
     (uses (write dst))
-    (bounds (stack 112) (heap 0) (steps 16879))
+    (bounds (stack 112) (heap 0) (steps 14072))
 
     (body
       (var p u64
-        (append dst 0
+        (append dst start
           "POST /status HTTP/1.1^\nHost: demo^\nContent-Type: application/json^\nContent-Length: "))
       (cond
-        (on (== profile 1)
+        (on (== profile Profile.Escaped)
           (body
             (set! p (append dst p "23^\n^\n{\"message\":\"<a\\\"&'>\\\\\"}"))))
-        (on (== profile 2)
+        (on (== profile Profile.Full)
           (body
             (set! p
               (append dst p
                 "46^\n^\n{\"message\":\"0123456789abcdef0123456789abcdef\"}"))))
-        (on (== profile 7)
+        (on (== profile Profile.DuplicateKey)
           (body
             (set! p (append dst p "29^\n^\n{\"message\":\"a\",\"message\":\"b\"}"))))
         (body
           (set! p (append dst p "20^\n^\n{\"message\":\"<ops>&\"}"))))
-      (return
-        (append dst p
-          "GET /status HTTP/1.1^\nHost: demo^\n^\nGET / HTTP/1.1^\nHost: demo^\n^\n"))))
+      (return p)))
+
+  (fn fixture (params (dst (mut-slice u8)) (profile u64)) u64
+    (uses (write dst))
+    (bounds (stack 176) (heap 0) (steps 67577))
+
+    (body
+      (let read-card "GET /status HTTP/1.1^\nHost: demo^\n^\n")
+      (var pos u64 0)
+      (cond
+        (on (== profile Profile.Dropped) (body (set! pos (append dst 0 read-card))))
+        (on (== profile Profile.Delayed)
+          (body
+            (set! pos (append dst 0 read-card))
+            (set! pos (post dst pos Profile.Ordinary))))
+        (on (== profile Profile.Replaced)
+          (body
+            (set! pos (post dst 0 Profile.Ordinary))
+            (set! pos (post dst pos Profile.Escaped))))
+        (body
+          (set! pos (post dst 0 profile))
+          (set! pos (append dst pos read-card))))
+      (return (append dst pos "GET / HTTP/1.1^\nHost: demo^\n^\n"))))
 
   (fn security (params (dst (mut-slice u8)) (pos u64) (last bool)) u64
     (uses (write dst))
@@ -169,11 +251,11 @@
       (let p (append dst pos "HTTP/1.1 200 OK^\nContent-Type: application/json^\n"))
       (var n u64 (security dst p false))
       (cond
-        (on (== profile 1)
+        (on (== profile Profile.Escaped)
           (body
             (set! n (append dst n (select stale "36" "37")))
             (set! n (append dst n "^\n^\n{\"message\":\"<a\\\"&'>\\\\\","))))
-        (on (== profile 2)
+        (on (== profile Profile.Full)
           (body
             (set! n (append dst n (select stale "59" "60")))
             (set! n
@@ -193,12 +275,12 @@
         (append dst pos "HTTP/1.1 200 OK^\nContent-Type: text/html; charset=utf-8^\n"))
       (var n u64 (security dst p true))
       (cond
-        (on (== profile 1)
+        (on (== profile Profile.Escaped)
           (body
             (set! n
               (append dst n
                 "103^\n^\n<div><h1>Status</h1><p title=\"&lt;a&quot;&amp;&#39;&gt;\\\">&lt;a\"&amp;'&gt;\\</p>"))))
-        (on (== profile 2)
+        (on (== profile Profile.Full)
           (body
             (set! n
               (append dst n
@@ -211,36 +293,87 @@
         (append dst n
           (select stale "<span>stale</span></div>" "<span>fresh</span></div>")))))
 
-  (fn scenario (params (profile u64) (clock u64) (chunk u64)) unit
-    (bounds (stack 10096) (heap 0) (steps 2512701932))
+  (fn expected (params (want (mut-slice u8)) (profile u64) (clock u64)) u64
+    (uses (write want))
+    (bounds (stack 240) (heap 0) (steps 239226))
+
+    (body
+      (var size u64 0)
+      (when (== profile Profile.Dropped)
+        (body
+          (set! size (error-reply want 0 false false))
+          (return (error-reply want size false true))))
+      (when (or (== profile Profile.Delayed) (== profile Profile.Replaced))
+        (body
+          (var latest u64 Profile.Ordinary)
+          (if (== profile Profile.Delayed)
+            (body
+              (set! size (error-reply want 0 false false)))
+            (body
+              (set! size (json-reply want 0 Profile.Ordinary false))
+              (set! latest Profile.Escaped)))
+          (set! size (json-reply want size latest false))
+          (return (page-reply want size latest (or (== clock 2) (== clock 5))))))
+      (when
+        (or
+          (<= profile Profile.Full)
+          (== profile Profile.RetryRead)
+          (== profile Profile.RetryWrite))
+        (body
+          (set! size (json-reply want 0 profile false))
+          (set! size (json-reply want size profile (or (== clock 3) (== clock 5))))
+          (return (page-reply want size profile (and (!= clock 0) (!= clock 4))))))
+      (when (== profile Profile.Partial)
+        (body
+          (return (append want 0 "HTTP/1.1 200 OK^\n"))))
+      (when (== profile Profile.DuplicateKey)
+        (body
+          (return (error-reply want 0 true true))))
+      (return 0)))
+
+  (fn scenario (params (profile u64) (clock u64) (chunk u64)) Mismatch
+    (bounds (stack 10072) (heap 0) (steps 5025434605))
 
     (body
       (var src (array u8 512))
       (var want (array u8 1024))
       (let n (fixture src profile))
-      (var size u64 0)
-      (cond
-        (on (< profile 3)
-          (body
-            (set! size (json-reply want 0 profile false))
-            (set! size (json-reply want size profile (or (== clock 3) (== clock 5))))
-            (set! size (page-reply want size profile (and (!= clock 0) (!= clock 4))))))
-        (on (== profile 6) (body (set! size (append want 0 "HTTP/1.1 200 OK^\n"))))
+      (let size (expected want profile clock))
+      (var ticks Schedule (timeline clock))
+      (when (== profile Profile.SecondRegressed)
         (body
-          (when (== profile 7) (body (set! size (error-reply want 0 true true))))))
-      (let faults (select (== profile 3) 1 (select (== profile 4) 2 0)))
-      (let cap (select (== profile 5) 0 (select (== profile 6) 17 1024)))
-      (let failed (and (>= profile 3) (<= profile 6)))
-      (call trial
-        (window src 0 n)
-        (window want 0 size)
-        (timeline clock) chunk faults cap
-        (u64 failed))
-      (return unit)))
+          (set! ticks.second ticks.first)
+          (set! ticks.first (+ ticks.first 1))))
+      (when (== profile Profile.ThirdRegressed)
+        (body
+          (set! ticks.third ticks.second)
+          (set! ticks.second (+ ticks.second 1))))
+      (when (== profile Profile.Overflow)
+        (body
+          (set! ticks.third (+ ticks.third 4294967296))))
+      (let retry (or (== profile Profile.RetryRead) (== profile Profile.RetryWrite)))
+      (let read-fault
+        (or (== profile Profile.ReadError) (== profile Profile.RetryRead)))
+      (let write-fault
+        (or (== profile Profile.WriteError) (== profile Profile.RetryWrite)))
+      (let faults (select read-fault 1 (select write-fault 2 0)))
+      (let cap
+        (select
+          (== profile Profile.NoSpace) 0
+          (select (== profile Profile.Partial) 17 1024)))
+      (let failed
+        (or
+          (and (>= profile Profile.ReadError) (<= profile Profile.Partial))
+          (>= profile Profile.SecondRegressed)))
+      (return
+        (compare
+          (window src 0 n)
+          (window want 0 size) ticks chunk faults cap
+          (u64 failed) retry))))
 
   (fn malformed (params (wire (slice u8)) (post bool)) unit
     (uses (read wire))
-    (bounds (stack 9264) (heap 0) (steps 2512603385))
+    (bounds (stack 9352) (heap 0) (steps 5025150212))
 
     (body
       (var src (array u8 512))
@@ -257,7 +390,7 @@
       (return unit)))
 
   (fn rejects (params) unit
-    (bounds (stack 10168) (heap 0) (steps 37689062092))
+    (bounds (stack 10256) (heap 0) (steps 75377315195))
 
     (body
       (call malformed "GET / HTTP/1.1^\n^\n" false)
@@ -320,7 +453,7 @@
       (return unit)))
 
   (fn boundaries (params) unit
-    (bounds (stack 10504) (heap 0) (steps 62814747128))
+    (bounds (stack 10624) (heap 0) (steps 130653596115))
 
     (body
       (var src (array u8 513))
@@ -333,6 +466,7 @@
       (let size (page-reply want b 0 true))
       (assert (== size 634))
       (call trial (window src 0 512) (window want 0 size) t 1 0 size 0)
+      (call trial (window src 0 512) (window want 0 size) t 65 0 size 0)
       (call trial (window src 0 512) (window want 0 (- size 1)) t 16 0 (- size 1) 1)
       (call trial src "" t 16 0 1024 1)
       (let n (fixture src 0))
@@ -357,26 +491,62 @@
       (call trial (window src 0 mix) (window want 0 final-size) t 5 0 1024 0)
       (return unit)))
 
+  (fn shrink (params (profile u64) (clock u64) (transfer u64) (failure Mismatch)) u64
+    (uses (read failure))
+    (bounds (stack 10128) (heap 0) (steps 321627821278))
+
+    (body
+      (for tick 0 8
+        (invariant (<= tick 8))
+        (body
+          (for chunk 0 8
+            (invariant (<= chunk 8))
+            (body
+              (when
+                (and
+                  (<= tick clock)
+                  (<= chunk transfer)
+                  (== (scenario profile tick (stride chunk false)) failure))
+                (body
+                  (return (+ 1 (* 64 profile) (* 8 tick) chunk))))))))
+
+      (assert false)
+      (return 0)))
+
+  (fn counterexample (params) u64
+    (bounds (stack 10232) (heap 0) (steps 334492934135348))
+    (spec
+      (ensures (<= result 1024)))
+
+    (body
+      (var cases u64 0)
+      (for profile 0 16
+        (invariant (<= profile 16))
+        (body
+          (for i 0 8
+            (invariant (<= i 8))
+            (body
+              (for j 0 8
+                (invariant (<= j 8))
+                (body
+                  (let clock (- (u64 7) i))
+                  (let transfer (- (u64 7) j))
+                  (let failure (scenario profile clock (stride j true)))
+                  (when (!= failure Mismatch.None)
+                    (body
+                      (return (shrink profile clock transfer failure))))
+                  (set! cases (+ cases 1))))))))
+
+      (assert (== cases 1024))
+      (return 0)))
+
   (fn main (params) u64
-    (bounds (stack 10552) (heap 0) (steps 1387007223276))
+    (bounds (stack 10640) (heap 0) (steps 334698965046669))
     (spec
       (ensures (== result 0)))
 
     (body
-      (var cases u64 0)
-      (for profile 0 8
-        (invariant (<= profile 8))
-        (body
-          (for clock 0 8
-            (invariant (<= clock 8))
-            (body
-              (for chunk 0 8
-                (invariant (<= chunk 8))
-                (body
-                  (call scenario profile clock (stride chunk))
-                  (set! cases (+ cases 1))))))))
-
-      (assert (== cases 512))
+      (assert (== (counterexample) 0))
       (call rejects)
       (call boundaries)
       (return 0))))

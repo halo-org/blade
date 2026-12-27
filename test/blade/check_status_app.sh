@@ -134,7 +134,8 @@ audit() {
         set -- Http1.http-read Http1.http-response Json.json-next Json.json-write Page.status-page \
             Html.html-text Status.session Status.monotonic-ns Status.save Status.load Status.saved-at
         case $line in 'pure ReplayStatus '*)
-            set -- "$@" StatusDriver.drive MemHost.mem-in MemHost.mem-out MemHost.mem-err ReplayStatus.scenario ;;
+            set -- "$@" StatusDriver.drive MemHost.mem-in MemHost.mem-out MemHost.mem-err \
+                ReplayStatus.scenario ReplayStatus.shrink ReplayStatus.counterexample ;;
         esac
         for member do
             case " $line " in *" $member "*) ;; *) fail "missing $member in pure closure" ;; esac
@@ -233,10 +234,13 @@ mutated() {
         if [ -f "$d/${f##*/}" ]; then f=$d/${f##*/}; fi
         set -- "$@" "$f"
     done
-    "$blade" build --nonfunc --invariants "$@" -o "$d/image"
-    verify_both 0 "$d/image"
-    : >"$d/want"
-    run "$expected"
+    for mode in --mode=dev build; do
+        cc=$blade
+        if [ "$mode" = --mode=dev ]; then cc=$bin/blade1; fi
+        "$cc" "$mode" --nonfunc --invariants "$@" -o "$d/image"
+        verify_both 0 "$d/image"
+        run "$expected"
+    done
 }
 for mutation in oracle short; do
     if [ "$mutation" = oracle ]; then
@@ -250,9 +254,50 @@ for mutation in oracle short; do
         standard stale
         expected=1
     fi
+    : >"$d/want"
     with_row "$row" mutated
 done
 controls=$((controls+2))
+rm "$d/replay.blade" "$d/driver.blade"
+
+# The sweep starts at clock 7 and transfer 7. Preserve the failure class
+# while shrinking both coordinates. The one-based replay id encodes
+# 64 * profile + 8 * clock + transfer. Check the actual minimized id, not
+# just the assertion trap. Each mutant must still pass machine validation.
+kill_status() {
+    change "$1" "$2" <"$app/status.blade" >"$d/status.blade"
+    expected=255
+    : >"$d/input"; : >"$d/want"
+    with_row replay mutated
+    # Give the probe the replay entry's budget, not a separate ceiling.
+    while IFS= read -r line; do
+        case $line in '  (fn main '*) IFS= read -r budget; break ;; esac
+    done <"$app/replay.blade"
+    cat >"$d/probe" <<BLADE
+(module Witness (pure) (export main) (import ReplayStatus)
+  (fn main (params) u64
+$budget
+    (spec (ensures (== result 0)))
+    (body (assert (== (counterexample) $3)) (return 0))))
+BLADE
+    change '(export main counterexample)' '(export counterexample)' <"$app/replay.blade" >"$d/library"
+    change '(fn main (params)' '(fn run-all (params)' <"$d/library" >"$d/replay.blade"
+    expected=0
+    with_row replay mutated "$d/probe"
+    rm "$d/status.blade" "$d/replay.blade"
+    controls=$((controls+2))
+}
+kill_status '(>= (- now saved) 2)' '(> (- now saved) 2)' 9
+kill_status '(set! book.saved now)' '(set! book.saved 0)' 33
+kill_status '(or (== q.route Route.Missing) (== n 0))' '(== q.route Route.Missing)' 513
+
+# Invert the application exit code without perturbing the driver's output.
+change '(!= (drive' '(== (drive' <"$app/app.blade" >"$d/app.blade"
+standard stale
+expected=1
+with_row linux mutated
+rm "$d/app.blade"
+controls=$((controls+1))
 
 # Reuse a cached Linux row only while the clock provider is unchanged.
 # Never write cache artifacts next to repository sources.
@@ -279,4 +324,4 @@ cache_row() {
     done
 }
 with_row linux cache_row
-printf 'status_schedules=512 status_controls=%d status_budgets=%d\n' "$controls" "$budgets"
+printf 'status_schedules=1024 status_controls=%d status_budgets=%d\n' "$controls" "$budgets"
