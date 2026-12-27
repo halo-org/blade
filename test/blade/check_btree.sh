@@ -86,4 +86,52 @@ trap_mutant balance '(call delete-entry right 0)' '(call delete-entry right 1)'
 trap_mutant balance '(call insert-entry right 0' '(call insert-entry right 1'
 trap_mutant btree-range '(> key hi)' '(>= key hi)'
 
+# The benchmark only checks lookups before deletion and an empty final tree.
+# Check all intermediate trees against a bitmap, including internal deletes.
+expose ../bench/blade/btree_ops 'allocate insert erase lookup'
+cat >"$d/erase.blade" <<'BLADE'
+(module Erase (export main) (import BTreeOps)
+  (fn trial (params (start u64) (stride u64)) unit
+    (bounds (stack 16384) (steps 2000000000))
+    (body
+      (var t Tree)
+      (var pool (array Node 80))
+      (var gone (array bool 513))
+      (set! t.root (allocate (ref t) pool))
+      (for i 1 513 (body (call insert (ref t) pool (u32 i))))
+      (for i 0 512 (body
+        (let key (+ 1 (& (+ start (* i stride)) 511)))
+        (assert (not (at gone key)))
+        (put gone key true)
+        (let root (ref (at pool t.root)))
+        (call erase pool root (u32 key))
+        (when (== root.n 0) (body (set! t.root (at root.child 0))))
+        (for j 1 513 (body
+          (let want (select (at gone j) (u32 0) (u32 j)))
+          (assert (== (lookup pool t.root (u32 j)) want))))))
+      (assert (== t.root 0))
+      (return unit)))
+  (fn main (params) u64 (bounds (stack 32768) (steps 7000000000))
+    (body
+      (call trial 0 1)
+      (call trial 511 511)
+      (call trial 73 239)
+      (return 0))))
+BLADE
+lib=$d/btree_ops.blade
+probe() {
+    "$cc" "$1" "$2" "$d/erase.blade" bench/blade/lib/random64.blade \
+        bench/blade/lib/fold.blade -o "$d/probe"
+}
+probe --mode=release "$lib"
+"$d/probe"
+probe build "$lib"
+verify_both 0 "$d/probe"
+audits=$((audits + 2))
+"$d/probe"
+mutate erase '(at p.key (- p.n 1))' '(at p.key 0)'
+probe build "$d/mutant.blade"
+status 255 "$d/probe"
+controls=$((controls + 1))
+
 printf 'btree_ops=8192 btree_audits=%d btree_controls=%d\n' "$audits" "$controls"
