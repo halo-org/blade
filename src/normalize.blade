@@ -4,19 +4,18 @@
 
   (const FoldPrefix u32 0)
 
-  (fn fold-op (params (kind u32)) bool
+  (fn is-foldable (params (kind u32)) bool
     (bounds (stack 24) (steps 64))
 
     (body
+      (when (> kind Tok.And) (body (return (or (== kind Tok.Or) (== kind Tok.Bor)))))
       (return
         (or
           (== kind Tok.Add)
           (== kind Tok.Mul)
           (== kind Tok.Band)
-          (== kind Tok.Bor)
           (== kind Tok.Xor)
-          (== kind Tok.And)
-          (== kind Tok.Or)))))
+          (== kind Tok.And)))))
 
   (fn last-child (params (nodes (slice Node)) (parent u64)) u64
     (uses (read nodes))
@@ -37,47 +36,52 @@
       (path (slice u8))
       (src (slice u8))
       (nodes (mut-slice Node))
-      (n u64)
+      (count u64)
       (scratch (mut-slice u32))) u64
     (uses linux (read path src) (write nodes scratch))
     (bounds (stack 1904) (steps 549755813888))
     (spec
-      (ensures (<= result n)))
+      (ensures (<= result count)))
 
     (body
-      (when (or (or (== n 0) (> n (len nodes))) (>= n (/ (len scratch) 2)))
+      (when (or (or (== count 0) (> count (len nodes))) (>= count (/ (len scratch) 2)))
         (body
           (call diag-header 9 "insufficient normalization workspace")
           (call diag-span path src 0 1 "module exceeds the scratch buffer")
           (return 0)))
-      (when (not (expand-tree path src nodes n scratch)) (body (return 0)))
-      (return n)))
+      (when (not (expand-tree path src nodes count scratch)) (body (return 0)))
+      (return count)))
+
+  (enum Gap u32
+    (Offset 1)
+    (Return 2)
+    (Layout 3))
 
   (fn expand-tree
     (params
       (path (slice u8))
       (src (slice u8))
       (nodes (mut-slice Node))
-      (n u64)
+      (count u64)
       (scratch (mut-slice u32))) bool
     (uses linux (read path src) (write nodes scratch))
     (bounds (stack 1848) (steps 549755812864))
 
     (body
-      (when (!= n (field (at nodes 0) end))
+      (when (!= count (field (at nodes 0) end))
         (body
           (call diag-header 9 "inconsistent parse tree size")
           (return false)))
-      (let gaps (+ n 1))
+      (let gaps (+ count 1))
       (for j 0 gaps
         (body
           (put scratch (+ gaps j) 0)))
 
       (var total u64 0)
-      (for i 0 n
+      (for i 0 count
         (body
           (let gap (at scratch (+ gaps i)))
-          (if (== gap Tok.Return)
+          (if (== gap Gap.Return)
             (body
               (put scratch i total)
               (set! total (+ total 1)))
@@ -85,8 +89,8 @@
               (set! total (+ total gap))
               (put scratch i total)))
           (let node (ref (at nodes i)))
-          (let k node.kind)
-          (when (== k Tok.Body)
+          (let kind node.kind)
+          (when (== kind Tok.Body)
             (body
               (let last (last-child nodes i))
               (when
@@ -94,21 +98,21 @@
                   (< last node.end)
                   (not (is-statement (field (at nodes last) kind))))
                 (body
-                  (put scratch (+ gaps last) Tok.Return)))))
-          (when (== k Tok.Struct)
+                  (put scratch (+ gaps last) Gap.Return)))))
+          (when (== kind Tok.Struct)
             (body
               (var j u64 (+ i 2))
               (let first (field (at nodes j) kind))
               (when (and (!= first Tok.Layout) (!= first Tok.Generic))
                 (body
-                  (put scratch (+ gaps j) 3)
+                  (put scratch (+ gaps j) Gap.Layout)
                   (when (== first Tok.Inv) (body (set! j (field (at nodes j) end))))
                   (while (< j node.end)
                     (decreases (- node.end j))
                     (body
                       (set! j (field (at nodes j) end))
-                      (put scratch (+ gaps j) 1)))))))
-          (when (fold-op k)
+                      (put scratch (+ gaps j) Gap.Offset)))))))
+          (when (and (> node.end (+ i 3)) (is-foldable kind))
             (body
               (var j u64 (field (at nodes (field (at nodes (+ i 1)) end)) end))
               (while (< j node.end)
@@ -118,9 +122,9 @@
                   (set! j (field (at nodes j) end))))))
           (set! total (+ total 1))))
 
-      (set! total (+ total (at scratch (+ gaps n))))
-      (put scratch n total)
-      (when (== total n) (body (return true)))
+      (set! total (+ total (at scratch (+ gaps count))))
+      (put scratch count total)
+      (when (== total count) (body (return true)))
       (when (> total (len nodes))
         (body
           (call diag-header 9 "expanded syntax tree exceeds node capacity")
@@ -128,44 +132,44 @@
             "no space for implicit fields, returns or operator prefixes")
           (call diag-help "split the module into smaller inputs")
           (return false)))
-      (for rev 0 n
+      (for reverse 0 count
         (body
-          (let i (- (- n 1) rev))
-          (var dst u64 (at scratch i))
-          (put nodes dst (at nodes i))
-          (let node (ref (at nodes dst)))
-          (let k node.kind)
+          (let i (- (- count 1) reverse))
+          (var destination u64 (at scratch i))
+          (put nodes destination (at nodes i))
+          (let node (ref (at nodes destination)))
+          (let kind node.kind)
           (let gap (at scratch (+ gaps node.end)))
           (var end u64 (at scratch node.end))
-          (when (== gap 3)
+          (when (== gap Gap.Layout)
             (body
               (set! end (- end 3))
               (put nodes end (Node Tok.Layout node.start 0 (+ end 3) 0))
               (put nodes (+ end 1) (Node Tok.Integer node.start 0 (+ end 2) 0))
               (put nodes (+ end 2) (Node Tok.Integer node.start 0 (+ end 3) 0))))
-          (when (and (== gap 1) (!= k Tok.Struct) (!= k Tok.Module))
+          (when (and (== gap Gap.Offset) (!= kind Tok.Struct) (!= kind Tok.Module))
             (body
-              (if (== k Tok.Head)
+              (if (== kind Tok.Head)
                 (body
                   (put nodes (- end 1) (Node Tok.Integer node.start 0 end 0)))
                 (body
                   (set! end (- end 1))))))
           (set! node.end end)
-          (when (== (at scratch (+ gaps i)) Tok.Return)
+          (when (== (at scratch (+ gaps i)) Gap.Return)
             (body
-              (put nodes (+ dst 1) (at nodes dst))
+              (put nodes (+ destination 1) (at nodes destination))
               (set! node.kind Tok.Return)
-              (set! dst (+ dst 1))))
+              (set! destination (+ destination 1))))
           (var j u64 (at scratch (+ i 1)))
-          (when (and (> j (+ dst 1)) (fold-op k))
+          (when (and (> j (+ destination 1)) (is-foldable kind))
             (body
               (var right u64 (field (at nodes j) end))
-              (while (> j (+ dst 1))
+              (while (> j (+ destination 1))
                 (decreases j)
                 (body
                   (set! j (- j 1))
                   (set! right (field (at nodes right) end))
-                  (put nodes j (at nodes dst))
+                  (put nodes j (at nodes destination))
                   (set! (field (at nodes j) flat) FoldPrefix)
                   (set! (field (at nodes j) end) right)))))))
 
@@ -178,21 +182,25 @@
             (body
               (set! depth (- depth 1))))
 
-          (when (is-head (field (at nodes j) kind))
+          (let current (ref (at nodes j)))
+          (when (is-head current.kind)
             (body
               (when (>= depth 256)
                 (body
-                  (let at-node (ref (at nodes j)))
                   (call diag-header 9 "expanded expression depth exceeds 256")
-                  (call diag-span path src at-node.start at-node.size
+                  (call diag-span path src current.start current.size
                     "too deeply nested after normalization")
                   (call diag-help
                     "bind intermediate results to reduce expression depth")
                   (return false)))
-              (put frames depth (field (at nodes j) end))
+              (put frames depth current.end)
               (set! depth (+ depth 1))))))
 
       (return true)))
+
+  (const MatchFallback u32 0xffffffff)
+
+  (const SyntheticName u64 0x80000000)
 
   (struct Expansion
     (out (mut-slice Node))
@@ -201,56 +209,59 @@
     (depth u64)
     (error bool))
 
-  (fn append-node (params (e (ref Expansion)) (src Node) (k u32) (end u64) (flat u64))
+  (fn append-node
+    (params (expansion (ref Expansion)) (source Node) (kind u32) (end u64) (flat u64))
     unit
-    (uses (write e))
+    (uses (write expansion))
     (bounds (stack 48) (steps 1024))
 
     (body
-      (let p e.count)
-      (when (or (>= p (len e.out)) (and (!= end 0) (>= e.depth 256)))
+      (let position expansion.count)
+      (when
+        (or (>= position (len expansion.out)) (and (!= end 0) (>= expansion.depth 256)))
         (body
-          (set! e.error true)
+          (set! expansion.error true)
           (return unit)))
-      (let dst (ref (at e.out p)))
-      (set! dst.kind k)
-      (set! dst.start src.start)
-      (set! dst.size src.size)
-      (set! dst.flat flat)
-      (set! e.count (+ p 1))
+      (let node (ref (at expansion.out position)))
+      (set! node.kind kind)
+      (set! node.start source.start)
+      (set! node.size source.size)
+      (set! node.flat flat)
+      (set! expansion.count (+ position 1))
       (if (== end 0)
         (body
-          (set! dst.end (+ p 1)))
+          (set! node.end (+ position 1)))
         (body
-          (set! dst.end end)
-          (put e.open e.depth p)
-          (set! e.depth (+ e.depth 1))))
+          (set! node.end end)
+          (put expansion.open expansion.depth position)
+          (set! expansion.depth (+ expansion.depth 1))))
       (return unit)))
 
-  (fn close-lists (params (e (ref Expansion)) (i u64)) unit
-    (uses (write e))
+  (fn close-lists (params (expansion (ref Expansion)) (i u64)) unit
+    (uses (write expansion))
     (bounds (stack 144) (steps 8388608))
 
     (body
-      (while (and (> e.depth 0) (not e.error))
-        (decreases (+ (* 4 (- (len e.out) e.count)) e.depth))
+      (while (and (> expansion.depth 0) (not expansion.error))
+        (decreases (+ (* 4 (- (len expansion.out) expansion.count)) expansion.depth))
         (body
-          (let top (- e.depth 1))
-          (let n (ref (at e.out (at e.open top))))
-          (when (> n.end i) (body (return unit)))
-          (set! n.end e.count)
-          (set! e.depth top)
-          (when (and (== n.kind Tok.Body) (== n.flat 0xffffffff))
+          (let top (- expansion.depth 1))
+          (let node (ref (at expansion.out (at expansion.open top))))
+          (when (> node.end i) (body (return unit)))
+          (set! node.end expansion.count)
+          (set! expansion.depth top)
+          (when (and (== node.kind Tok.Body) (== node.flat MatchFallback))
             (body
-              (call append-node e (at e.out (at e.open top)) Tok.Body i 0)
-              (let h (at e.out (at e.open top)))
-              (call append-node e h 17 i 0xffffffff)
-              (call append-node e h Tok.False 0 0)))))
+              (let fallback (at expansion.out (at expansion.open top)))
+              (call append-node expansion fallback Tok.Body i 0)
+              (call append-node expansion fallback Tok.Assert i MatchFallback)
+              (call append-node expansion fallback Tok.False 0 0)))))
 
       (return unit)))
 
-  (fn start-arms (params (e (ref Expansion)) (src (mut-slice Node)) (i u64)) unit
-    (uses (write e src))
+  (fn start-arms (params (expansion (ref Expansion)) (src (mut-slice Node)) (i u64))
+    unit
+    (uses (write expansion src))
     (bounds (stack 128) (steps 16777216))
 
     (body
@@ -259,53 +270,53 @@
       (when (== group.kind Tok.Match)
         (body
           (set! arm (field (at src arm) end))
-          (call append-node e (at src i) 38 arm 0)
-          (set! group.flat (| 0x80000000 e.count))
-          (call append-node e (at src i) Tok.Name 0 group.flat)))
+          (call append-node expansion (at src i) Tok.Let arm 0)
+          (set! group.flat (| SyntheticName expansion.count))
+          (call append-node expansion (at src i) Tok.Name 0 group.flat)))
       (while (< arm group.end)
         (decreases (- group.end arm))
         (body
-          (let a (ref (at src arm)))
-          (when (== a.kind Tok.Body) (body (return unit)))
-          (set! a.flat i)
-          (set! arm a.end)))
+          (let branch (ref (at src arm)))
+          (when (== branch.kind Tok.Body) (body (return unit)))
+          (set! branch.flat i)
+          (set! arm branch.end)))
 
       (return unit)))
 
-  (fn expand-arm (params (e (ref Expansion)) (src (slice Node)) (i u64)) u64
-    (uses (write e) (read src))
+  (fn expand-arm (params (expansion (ref Expansion)) (src (slice Node)) (i u64)) u64
+    (uses (write expansion) (read src))
     (bounds (stack 304) (steps 16777216))
 
     (body
-      (let a (at src i))
-      (let group a.flat)
+      (let arm (at src i))
+      (let group arm.flat)
       (let root (at src group))
       (let end root.end)
       (var first u64 (+ group 1))
-      (when (== a.kind Tok.Case) (body (set! first (field (at src first) end))))
-      (when (!= first i) (body (call append-node e a Tok.Body end 0)))
-      (call append-node e a Tok.If end 0)
-      (when (== a.kind Tok.On) (body (return (+ i 1))))
-      (let temp root.flat)
+      (when (== arm.kind Tok.Case) (body (set! first (field (at src first) end))))
+      (when (!= first i) (body (call append-node expansion arm Tok.Body end 0)))
+      (call append-node expansion arm Tok.If end 0)
+      (when (== arm.kind Tok.On) (body (return (+ i 1))))
+      (let temporary root.flat)
       (let variant (at src (+ i 1)))
-      (var b u64 (+ i 2))
-      (let bind (== (field (at src b) kind) Tok.Name))
-      (when bind (body (set! b (+ b 1))))
-      (call append-node e a Tok.On b (u64 bind))
-      (call append-node e root Tok.Name 0 temp)
-      (call append-node e variant Tok.Name 0 0)
-      (call close-lists e b)
-      (var mark u64 0)
-      (when (== a.end end) (body (set! mark 0xffffffff)))
-      (call append-node e (at src b) Tok.Body a.end mark)
-      (when bind
+      (var body-index u64 (+ i 2))
+      (let has-binding (== (field (at src body-index) kind) Tok.Name))
+      (when has-binding (body (set! body-index (+ body-index 1))))
+      (call append-node expansion arm Tok.On body-index (u64 has-binding))
+      (call append-node expansion root Tok.Name 0 temporary)
+      (call append-node expansion variant Tok.Name 0 0)
+      (call close-lists expansion body-index)
+      (var marker u64 0)
+      (when (== arm.end end) (body (set! marker MatchFallback)))
+      (call append-node expansion (at src body-index) Tok.Body arm.end marker)
+      (when has-binding
         (body
-          (call append-node e a 38 (+ b 1) 0)
-          (call append-node e (at src (+ i 2)) Tok.Name 0 0)
-          (call append-node e a Tok.Case (+ b 1) 0)
-          (call append-node e root Tok.Name 0 temp)
-          (call append-node e variant Tok.Name 0 0)))
-      (return (+ b 1))))
+          (call append-node expansion arm Tok.Let (+ body-index 1) 0)
+          (call append-node expansion (at src (+ i 2)) Tok.Name 0 0)
+          (call append-node expansion arm Tok.Case (+ body-index 1) 0)
+          (call append-node expansion root Tok.Name 0 temporary)
+          (call append-node expansion variant Tok.Name 0 0)))
+      (return (+ body-index 1))))
 
   (fn has-control (params (nodes (slice Node)) (start u64) (end u64)) bool
     (uses (read nodes))
@@ -314,44 +325,47 @@
     (body
       (for i start end
         (body
-          (let k (field (at nodes i) kind))
-          (when (or (== k Tok.Cond) (== k Tok.Match)) (body (return true)))))
+          (let kind (field (at nodes i) kind))
+          (when (or (== kind Tok.Cond) (== kind Tok.Match)) (body (return true)))))
 
       (return false)))
 
-  (fn expand-node (params (e (ref Expansion)) (src (mut-slice Node)) (i u64)) u64
-    (uses (write e src))
+  (fn expand-node (params (expansion (ref Expansion)) (src (mut-slice Node)) (i u64))
+    u64
+    (uses (write expansion src))
     (bounds (stack 416) (steps 67108864))
 
     (body
-      (let n (ref (at src i)))
-      (let k n.kind)
-      (when (or (== k Tok.On) (== k Tok.Case)) (body (return (expand-arm e src i))))
-      (when (or (== k Tok.Cond) (== k Tok.Match))
+      (let node (ref (at src i)))
+      (let kind node.kind)
+      (when (or (== kind Tok.On) (== kind Tok.Case))
         (body
-          (call start-arms e src i)
+          (return (expand-arm expansion src i))))
+      (when (or (== kind Tok.Cond) (== kind Tok.Match))
+        (body
+          (call start-arms expansion src i)
           (return (+ i 1))))
-      (when (and (== e.depth 1) (not (has-control src i n.end)))
+      (when (and (== expansion.depth 1) (not (has-control src i node.end)))
         (body
-          (let end (u64 n.end))
-          (let out (+ e.count (- end i)))
-          (when (> out (len e.out))
+          (let end (u64 node.end))
+          (let output-end (+ expansion.count (- end i)))
+          (when (> output-end (len expansion.out))
             (body
-              (set! e.error true)
+              (set! expansion.error true)
               (return end)))
-          (when (!= e.count i)
+          (when (!= expansion.count i)
             (body
               (for j i end
                 (body
-                  (let p (+ e.count (- j i)))
-                  (put e.out p (at src j))
-                  (let moved (ref (at e.out p)))
-                  (set! moved.end (+ e.count (- (u64 moved.end) i)))))))
-          (set! e.count out)
+                  (let destination (+ expansion.count (- j i)))
+                  (put expansion.out destination (at src j))
+                  (let moved (ref (at expansion.out destination)))
+                  (set! moved.end (+ expansion.count (- (u64 moved.end) i)))))))
+          (set! expansion.count output-end)
           (return end)))
       (var end u64 0)
-      (when (is-head k) (body (set! end n.end)))
-      (call append-node e (at src i) k end n.flat)
+      (when (is-head kind) (body (set! end node.end)))
+      (call append-node expansion (at src i) kind end node.flat)
       (return (+ i 1))))
 
   (fn expand-control
@@ -372,21 +386,21 @@
           (put scratch i (at nodes i))))
 
       (var frames (array u32 256))
-      (var e Expansion)
-      (set! e.out nodes)
-      (set! e.open (window frames 0 256))
+      (var expansion Expansion)
+      (set! expansion.out nodes)
+      (set! expansion.open (window frames 0 256))
       (var i u64 0)
-      (while (and (< i count) (not e.error))
+      (while (and (< i count) (not expansion.error))
         (decreases (- count i))
         (body
-          (call close-lists (ref e) i)
-          (set! i (expand-node (ref e) scratch i))))
+          (call close-lists (ref expansion) i)
+          (set! i (expand-node (ref expansion) scratch i))))
 
-      (call close-lists (ref e) count)
+      (call close-lists (ref expansion) count)
       (var blank Node)
       (for j 0 count
         (body
           (put scratch j blank)))
 
-      (when (or e.error (!= e.depth 0)) (body (return 0)))
-      (return e.count))))
+      (when (or expansion.error (!= expansion.depth 0)) (body (return 0)))
+      (return expansion.count))))
