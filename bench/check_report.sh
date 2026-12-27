@@ -78,6 +78,7 @@ coverage() (
     while read -r kind status rest; do
         case $kind in
             export|private) owner=$kind; continue ;;
+            open) owner=export; continue ;;
             requires|ensures|invariant|inv) ;;
             *) continue ;;
         esac
@@ -155,6 +156,16 @@ reject 3 "$@" <"$tmp/extra"
     cat "$tmp/src" "$tmp/dev" "$tmp/release"
 } >"$tmp/template"
 reject 3 "$@" <"$tmp/template"
+# Open effects report public contracts, but never evidence or bounds.
+for claim in 'requires [proved] (== x 1)' 'ensures [proved] (== result 1)'; do
+    {
+        cat "$tmp/compiler"
+        printf 'export fn Good.fn\nopen Bad.fn (not verified)\n  %s\n' "$claim"
+        echo 'proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=0'
+        cat "$tmp/dev" "$tmp/release"
+    } >"$tmp/invalid"
+    reject 3 "$@" <"$tmp/invalid"
+done
 # Consistent numeric totals cannot turn a budget into a proof or attach
 # a record invariant to a function.
 for claim in 'bounds [proved] (stack 8)' 'inv [proved] (== x x)'; do
