@@ -19,9 +19,13 @@ FIXTURES := $(CASES:%=$(BUILD)/%.elf)
 CORE := image.c verify.c digest.c seed.c manifest.c
 HEADERS := verify.h decode.h digest.h manifest.h
 AUDIT := main.c $(CORE) $(HEADERS)
+TUNED := tuned.c $(CORE)
+PROGRAMS := byte_scan simd_dot quicksort sha256
+IMAGES := $(PROGRAMS:%=$(BUILD)/tuned-%.elf)
+BENCH := ../../bench/blade
 
 .DELETE_ON_ERROR:
-.PHONY: all check test bench sanitize clean
+.PHONY: all check test bench sanitize clean tuned-images
 all: $(BUILD)/elf_audit
 
 $(BUILD):
@@ -52,10 +56,28 @@ $(BUILD)/gcc $(BUILD)/clang: $(AUDIT) | $(BUILD)
 $(BUILD)/san: $(AUDIT) | $(BUILD)
 	gcc $(WARN) $(SAN) main.c $(CORE) -o $@
 
-sanitize: $(BUILD)/san $(FIXTURES) $(BUILD)/peak
+$(BUILD)/tuned-gcc $(BUILD)/tuned-clang: $(TUNED) $(HEADERS) | $(BUILD)
+	$(@F:tuned-%=%) $(WARN) $(CFLAGS) $(TUNED) -o $@
+
+$(BUILD)/tuned-san: $(TUNED) $(HEADERS) | $(BUILD)
+	gcc $(WARN) $(SAN) $(TUNED) -o $@
+
+# Compile fresh images, but never execute the optional ISA paths on the host.
+tuned-images: | $(BUILD)
+	../../bootstrap.sh "$(abspath $(BUILD))/compiler"
+	@set -e; for p in $(PROGRAMS); do \
+	    $(BUILD)/compiler/blade_rel --mode=release $(BENCH)/$$p.blade \
+	        $(BENCH)/native/$$p.blade $(BENCH)/lib/*.blade -o $(BUILD)/tuned-$$p.elf; \
+	    $(BUILD)/compiler/blade1 verify $(BUILD)/tuned-$$p.elf; \
+	done
+
+sanitize: $(BUILD)/san $(FIXTURES) $(BUILD)/peak $(BUILD)/tuned-san tuned-images
+	$(BUILD)/tuned-san $(IMAGES)
 	python3 $(TEST) $(BUILD)/san $(BUILD)
 
-check: $(BUILD)/gcc $(BUILD)/clang sanitize
+check: $(BUILD)/gcc $(BUILD)/clang $(BUILD)/tuned-gcc $(BUILD)/tuned-clang sanitize
+	$(BUILD)/tuned-gcc $(IMAGES)
+	$(BUILD)/tuned-clang $(IMAGES)
 	python3 $(TEST) $(BUILD)/gcc $(BUILD)
 	python3 $(TEST) $(BUILD)/clang $(BUILD)
 
