@@ -530,6 +530,13 @@ static int frame(Graph *g, unsigned i) {
             uint64_t amount = read_n(&c,p[1] == 0x83 ? 1 : 4);
             if ((amount & 7) || amount > level-base || (p[1] == 0x83 && amount >= 128)) return 0;
             level -= amount;
+        } else if (g->wide && left >= 6 && le(p,6) == UINT64_C(0x07110f00100f)) {
+            /* Private aggregate transfer: MOVUPS [rax] to xmm0, then [rdi]. */
+            c.n += 6;
+        } else if (g->wide && left >= 14 && le(p,7) == UINT64_C(0x1048100f00100f) &&
+                   le(p+7,7) == UINT64_C(0x104f110f07110f)) {
+            /* Both halves of a 32-byte aggregate are read before either store. */
+            c.n += 14;
         } else if (left >= 9 && le(p,8) == UINT64_C(0x0f050f000000e7b8) && p[8] == 0x0b) {
             c.n += 9;
         } else {

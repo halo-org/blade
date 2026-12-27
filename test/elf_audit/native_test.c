@@ -157,6 +157,10 @@ static void compiler(size_t table) {
     size_t gate = locate(0x880fcbff40,5,table);
     replace("guard-edge",gate+5,4,0);
     replace("guard-counter",gate+16,1,0xc1);
+    size_t pair = locate(UINT64_C(0x07110f00100f),6,table);
+    replace("private-pair-base",pair+5,1,0x06);
+    size_t quad = locate(UINT64_C(0x104f110f07110f),7,table);
+    replace("private-quad-disp",quad+6,1,0x20);
     size_t feature = locate(0xa9f87e0f4466,6,table);
     replace("feature-fallback",feature+12,4,1);
 }
