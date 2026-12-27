@@ -12,14 +12,6 @@ test -x "$boot/blade_rel" && test -x "$boot/blade1" || {
 mkdir -p build
 check_workspace build/native.XXXXXXXX
 
-# Preserve the audited library implementations. Only expand constructs not
-# yet accepted by Direct (payload enums, array initializers, assert, add32).
-"$boot/blade_rel" --mode=release src/lex.blade src/parse.blade \
-    test/blade/lower_std.blade -o "$d/lower"
-for module in linux ct sha256 slab ring sort; do
-    "$d/lower" < "src/std/$module.blade" > "$d/$module.blade"
-done
-
 expect() { expect_status "$@"; controls=$((controls+1)); }
 
 program() {
@@ -33,14 +25,19 @@ reject() {
     no_output "$d/bad.btv"
 }
 
+set -- src/std/linux.blade src/std/ct.blade src/std/sha256.blade src/std/slab.blade \
+    src/std/ring.blade src/std/sort.blade test/blade/support.blade test/blade/std.blade
 printf Blade > "$d/expected"
+fresh_build "$d/std" "$boot/blade_rel" build "$@"
+checked=$("$d/std" "$d/build.roundtrip")
+cmp "$d/expected" "$d/build.roundtrip"
 controls=0
 total=0
 for mode in dev release; do
     case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
-    fresh_build "$d/std" "$compiler" --mode="$mode" "$d"/*.blade test/blade/ops.blade \
-        test/blade/support.blade test/blade/std.blade
+    fresh_build "$d/std" "$compiler" --mode="$mode" "$@"
     std=$("$d/std" "$d/$mode.roundtrip")
+    test "$std" = "$checked"
     cmp "$d/expected" "$d/$mode.roundtrip"
     fresh_build "$d/pipeline" "$compiler" --mode="$mode" src/lex.blade src/parse.blade src/fmt.blade \
         src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade \

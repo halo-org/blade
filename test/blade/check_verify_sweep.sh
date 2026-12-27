@@ -163,19 +163,17 @@ for file in "$lib"/*.blade "$lib"/*/*.blade; do
     sweep "std_$name" "$want" --nonfunc "$@" "$t/std_$name"
 done
 
-# Use the actual aggregate and compatibility harnesses with their own inputs.
+# Use the original modules for all three aggregate harnesses.
 set -- "$lib/linux.blade" "$lib/ct.blade" "$lib/sha256.blade" "$lib/slab.blade" \
     "$lib/ring.blade" "$lib/sort.blade"
 sweep std_test 0 "$@" "$t/std_test.blade"
 sweep std_stress 8 "$@" "$lib/io.blade" "$lib/fd_io.blade" "$lib/hmac.blade" "$lib/chacha20.blade" "$t/std_stress.blade"
-"$blade" --mode=release src/lex.blade src/parse.blade "$t/lower_std.blade" -o "$d/lower"
-for file do "$d/lower" <"$file" >"$d/${file##*/}"; done
-sweep std_lowered 8 "$d"/*.blade "$t/ops.blade" "$t/support.blade" "$t/std.blade"
+sweep std_native 0 "$@" "$t/support.blade" "$t/std.blade"
 expose std/linux decode
 expose std/sha256 K
 set -- "$t/library_reference.blade" "$t/support.blade"
 sweep library_controls 8 "$lib/ct.blade" "$lib/slab.blade" "$lib/ring.blade" "$lib/sort.blade" \
     "$d/linux.blade" "$d/sha256.blade" "$@" "$t/library_controls.blade"
-sweep library_trace 8 "$lib/ct.blade" "$lib/sha256.blade" "$@" "$t/library_trace.blade"
+sweep library_trace 0 "$lib/ct.blade" "$lib/sha256.blade" "$@" "$t/library_trace.blade"
 printf 'verify_sweep_cases=%d certified_images=%d gap_cases=%d tampered_images=%d\n' \
     "$((certified + gaps))" "$((2 * certified))" "$gaps" "$controls"
