@@ -46,6 +46,10 @@ With `--status`, [Kernel](src/kernel.blade) replays proofs. Here
 covers supplied calls, not future clients. `--strict` exits 6 for unproved
 exported contracts or struct invariants.
 
+A `(by name)` label alone proves nothing. Inside `proof`, `show` and `assert`
+are unsupported: `audit --status`, `audit --strict` and `build --nonfunc`
+reject them. Put a postcondition in `ensures` or a runtime check in the body.
+
 **Resources.** Audit leaves bounds unproved. Native `build --nonfunc` checks
 stack, steps, heap and struct invariants. Unknown costs fail. Steps include
 calls and do not measure time. Heap defaults to zero and counts bytes
