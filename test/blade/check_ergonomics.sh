@@ -192,4 +192,64 @@ while [ "${#args}" -lt 65536 ]; do args=$args$args; done
 expression "(^$args)"
 reject 9 E009 "$blade" build --target=wasm32
 grep -Fq 'exceeds node capacity' "$d/log"
+
+# A type export names the private record without granting access to it.
+meter() {
+    cat <<END
+(module M (export Meter make-meter read-meter ${3:-}) (import)
+  $1
+  (struct $2 (n u64))
+  (fn make-meter (params (n u64)) Meter (bounds (stack 128) (steps 100))
+    (spec (ensures (meter-value result n))) (body (return ($2 n))))
+  (fn read-meter (params (m (ref Meter))) u64 (uses (read m))
+    (bounds (stack 128) (steps 100)) (spec (ensures (meter-value m result)))
+    (body (return m.n))))
+END
+}
+meter '(type Meter Rep)' Rep >"$d/opaque"
+meter '' Meter >"$d/open"
+"$blade" audit "$d/opaque" >"$d/view"
+grep -Fxq '(type Meter)' "$d/view"
+expect_miss 'private representation in public API' grep -Fq Rep "$d/view"
+checks=$((checks + 2))
+
+consumer() {
+    cat >"$d/bad" <<END
+(module App (export main) (import M) $1
+  (fn main (params) u64 (uses linux) (bounds (stack 512) (steps 1024))
+    (body (var m Meter (make-meter 21)) (let r (ref m)) $2 (return (read-meter r)))))
+END
+}
+consumer '' ''
+cp "$d/bad" "$d/client"
+consumer '' '(let alias r) (set! (field alias n) 3)'
+for mode in build --mode=dev --mode=release --mode=trace; do
+    for api in open opaque; do
+        fresh_build "$d/$api.exe" "$blade" "$mode" --nonfunc "$d/client" "$d/$api"
+    done
+    cmp "$d/open.exe" "$d/opaque.exe"
+    status 21 "$d/opaque.exe" 2>/dev/null
+    checks=$((checks + 2))
+    reject 23 'private record representation' "$blade" "$mode" "$d/opaque"
+done
+for action in check audit; do
+    expect_status 23 "$blade" "$action" --std "$d/bad" "$d/opaque" 2>"$d/log"
+    grep -Fq 'private record representation' "$d/log"
+    controls=$((controls + 1))
+done
+for attempt in '(var x Meter)' '(var x (ref Meter))' '(var x (array Meter 2))' \
+    '(let x (Meter 1))' '(let x m.n)' '(let x (field r n))' '(set! r.n 1)' \
+    '(let x (view-as u8 (ref-window r)))' '(var a (array u8 8)) (let x (view-as Meter a))' \
+    '(call openat 0 (ref-window r) 0 0)' \
+    '(call read 0 (ref-window r))' '(call write 1 (ref-window r))'; do
+    consumer '' "$attempt"
+    reject 23 'private record representation' "$blade" build "$d/opaque"
+done
+for aggregate in '(struct Box (m (array Meter 2)))' '(enum Box u8 (Some 1 Meter))' \
+    '(struct Wrap (generic T) (m T)) (instance Box Wrap Meter)'; do
+    consumer "$aggregate" '(var x Box)'
+    reject 23 'implicit initialization' "$blade" build "$d/opaque"
+done
+meter '(type Meter Rep) (struct Local (m Rep)) (struct Outer (inner Local))' Rep Outer >"$d/bad"
+reject 23 'implicit initialization' "$blade" build "$d/client"
 printf 'ergonomics_checks=%d ergonomics_controls=%d\n' "$checks" "$controls"
