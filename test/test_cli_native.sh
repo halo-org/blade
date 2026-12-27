@@ -618,6 +618,10 @@ probe="$tmp/contract"
 printf '%s\n' '(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))' >"$probe"
 report 6 "$probe"
 grep -Fq 'build --invariants' "$tmp/reason"
+line '  inv [unproved] (private)'
+expect_miss 'hidden invariant field' grep -Fq 'self.n' "$tmp/reason" "$tmp/status"
+check_query '(why-unproved State.S (inv preservation-not-checked (private)))' \
+    inspect --why-unproved State.S "$probe"
 line 'proved_clauses=0 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=0'
 printf '%s\n' '(module Private (export) (import) (fn hidden (params) u64 (bounds (stack 32) (steps 16)) (spec (ensures (opaque result))) (body (return 1))))' >"$probe"
 report 0 "$probe"

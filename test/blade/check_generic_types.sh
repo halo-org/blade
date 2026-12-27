@@ -11,9 +11,9 @@ grep -Fxq 'trust Concrete' "$d/audit"
 grep -Fxq 'template Families.Option (not verified)' "$d/status"
 grep -Fxq 'instance Concrete.Headers size=12 align=4 (enum Headers u8 (Headers.None 0) (Headers.Some 1 Header))' "$d/status"
 grep -Fxq 'instance Concrete.FramePoll size=24 align=8 (enum FramePoll u32 (FramePoll.Pending 0) (FramePoll.Ready 1 Frame))' "$d/status"
-grep -Fxq 'instance Concrete.Nested (struct Nested (layout 24 8) (left u16 0) (right Frame 8))' "$d/status"
-grep -Fq 'instance Concrete.Bytes (struct Bytes (layout 24 8)' "$d/status"
-grep -Fq 'instance Concrete.Words (struct Words (layout 48 8)' "$d/status"
+grep -Fxq 'instance Concrete.Nested (struct Nested (open-record) (layout 24 8) (left u16 0) (right Frame 8))' "$d/status"
+grep -Fq 'instance Concrete.Bytes (struct Bytes (open-record) (layout 24 8)' "$d/status"
+grep -Fq 'instance Concrete.Words (struct Words (open-record) (layout 48 8)' "$d/status"
 grep -Fxq 'export struct Concrete.Words' "$d/status"
 grep -Fq 'inv [unproved] (<= self.size 4)' "$d/status"
 grep -Fq 'ensures [proved] (== result 0)' "$d/status"
@@ -88,11 +88,13 @@ checks=$((checks+1))
 # client's private actual. Each change must invalidate consuming code.
 provider() {
     cat >"$d/provider" <<END
-(module Provider (export Box prefix-id) (import)
+(module Provider (export Box prefix-id empty-prefix) (import)
   (struct Private (layout $1 $1) (id u$2 0))
+  (fn empty-prefix (params) Private (bounds (stack 64) (steps 16))
+    (spec (ensures (empty-prefix-result result))) (body (return (Private 0))))
   (fn prefix-id (params (p Private)) u64 (uses (read p)) (bounds (stack 64) (steps 16))
     (spec (ensures (== result (u64 p.id)))) (body (return (u64 p.id))))
-  (struct Box (generic T) (prefix Private) (value T) (tail $3)))
+  (struct Box (open-record) (generic T) (prefix Private) (value T) (tail $3)))
 END
 }
 client() {
@@ -101,7 +103,7 @@ client() {
   (struct Private (layout $1 $1) (id u$2 0))
   (instance Value Box Private)
   (fn main (params) u64 (bounds (stack 512) (steps 128)) (spec (ensures (== result 0)))
-    (body (var v Value) (let prefix v.prefix) (let inner v.value)
+    (body (let v (Value (empty-prefix) (Private 0) 0)) (let prefix v.prefix) (let inner v.value)
       (assert (== ${3:-(prefix-id prefix)} 0)) (assert (== inner.id 0)) (return 0))))
 END
 }
@@ -119,7 +121,7 @@ cache() {
     cp "$d/client.biface" "$d/previous"
     cp "$d/client.bproof" "$d/proof"
     "$cc" audit --status "$d/client" "$d/provider" >"$d/view"
-    grep -Fq "instance Consumer.Value (struct Value (layout $3 8) (prefix Private 0) (value Private $4)" "$d/view"
+    grep -Fq "instance Consumer.Value (struct Value (open-record) (layout $3 8) (prefix Private 0) (value Private $4)" "$d/view"
     "$d/app"
 }
 provider 8 64 u8

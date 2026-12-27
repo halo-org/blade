@@ -60,7 +60,7 @@ def module_cases(tmp, compiler, mode):
     previous = None
     for n in (3, 37):
         lib.write_text(f'''(module PairLib (export Pair make) (import)
-          (struct Pair (layout 16 8) (left u64 0) (right u64 8))
+          (struct Pair (open-record) (layout 16 8) (left u64 0) (right u64 8))
           (fn make (params (x u64)) Pair (uses) {BOUNDS}
             (body (return (Pair x {n})))))''')
         run(*cmd, app, lib, '-o', out)

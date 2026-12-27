@@ -201,6 +201,7 @@ done
 while IFS= read -r line; do
     case $line in
         '  (export main)') line='  (export Symbol Choice Grammar Machine scan contents label generate)' ;;
+        '  (struct '*) line="$line (open-record)" ;;
         '  (fn main '*) printf ')\n'; break;;
         *'(call demand (== total BadToken) 4)'*)
             line='      (call demand (or (== total BadToken) (and (equal (argv 1) "grammar/blade_core.ebnf") (== (+ 1 total) BadToken))) 4)' ;;

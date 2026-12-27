@@ -5,6 +5,8 @@ open_record() (
     while IFS= read -r line; do
         case $line in
             "  (type $public $private)") found=$((found + 1)); continue ;;
+            "  (struct $private"|"  (struct $private "*) line="  (struct $public (open-record)${line#*"$private"}" ;;
+            '  (struct Frame'|'  (struct Stream') line="$line (open-record)" ;;
             *"$private"*) line=${line%%"$private"*}$public${line#*"$private"} ;;
         esac
         printf '%s\n' "$line"

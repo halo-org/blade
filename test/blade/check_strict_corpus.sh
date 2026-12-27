@@ -92,7 +92,7 @@ for tool in "$bin/blade1" "$bin/blade_rel"; do
     # Source audit does not prove struct preservation or resource bounds.
     # The sole private invariant is mandatory in both build checks below.
     grep -Fxq 'private struct History.Window' "$d/report"
-    grep -Fxq '  inv [unproved] (< self.next 3)' "$d/report"
+    grep -Fxq '  inv [unproved] (private)' "$d/report"
     grep -Fxq 'proved_clauses=23 unproved_clauses=1 unproved_export_clauses=0 unproved_bounds=18' "$d/report"
     for tier in --mode=dev build; do
         bundle "$tier" --invariants

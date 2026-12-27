@@ -34,7 +34,7 @@ denied() {
 pair_lib() {
     cat <<EOF
 (module $1 (export Pair make) (import)
-  (struct Pair (layout 16 8) $inv (left u64 0) (right u64 8))
+  (struct Pair (open-record) (layout 16 8) $inv (left u64 0) (right u64 8))
   (fn make (params (x u64)) Pair $uses (bounds (stack 64) $heap (steps 64))
     (body (return (Pair x $2)))))
 EOF

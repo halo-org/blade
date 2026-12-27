@@ -88,13 +88,13 @@ done
 
 cat >"$d/public" <<'EOF'
 (module X (export T f) (import)
-  (struct T (inv (< (+ self.x 1 2) 10)) (x u8) (y u64))
+  (struct T (open-record) (inv (< (+ self.x 1 2) 10)) (x u8) (y u64))
   (fn f (params (x u64)) u64 (bounds (stack 256) (steps 65536))
     (spec (ensures (== result (^ x 1 2 3))))
     (body (return (^ x 1 2 3)))))
 EOF
 "$blade" audit "$d/public" >"$d/view"
-grep -Fxq '(struct T (inv (< (+ self.x 1 2) 10)) (x u8) (y u64))' "$d/view"
+grep -Fxq '(struct T (open-record) (inv (< (+ self.x 1 2) 10)) (x u8) (y u64))' "$d/view"
 grep -Fq '(ensures (== result (^ x 1 2 3)))' "$d/view"
 checks=$((checks + 2))
 
@@ -192,7 +192,7 @@ cat >"$d/consumer" <<'EOF'
       (put buf 1 x) (let y (at buf 1))
       (return (+ (u64 y.tag) y.base (at y.tail 2) (u64 Right))))))
 EOF
-header='(module Records (export Packet) (import) (struct Packet'
+header='(module Records (export Packet) (import) (struct Packet (open-record)'
 for inv in '' '(inv (< self.tag 10))'; do
     printf '%s\n' "$header $inv (tag u8) (base u64) (tail (array u16 3))))" >"$d/last"
     printf '%s\n' "$header (layout 24 8) $inv (tag u8 0) (base u64 8) (tail (array u16 3) 16)))" >"$d/layout"
@@ -350,7 +350,11 @@ meter() {
 END
 }
 meter '(type Meter Rep)' Rep >"$d/opaque"
-meter '' Meter >"$d/open"
+meter '' Meter '' '(open-record)' >"$d/open"
+meter '' Meter >"$d/closed"
+"$blade" audit "$d/closed" >"$d/view"
+grep -Fxq '(type Meter)' "$d/view"
+expect_miss 'private field declaration in public API' grep -Fq '(struct Meter' <"$d/view"
 "$blade" audit "$d/opaque" >"$d/view"
 grep -Fxq '(type Meter)' "$d/view"
 expect_miss 'private representation in public API' grep -Fq Rep "$d/view"
@@ -373,18 +377,22 @@ consumer "$wrap" '(let p (Pair (copy-meter m) m)) (let z (Nest p)) (let box (Box
 cp "$d/bad" "$d/client"
 consumer '' '(let alias r) (set! (field alias n) 3)'
 for mode in build --mode=dev --mode=release --mode=trace; do
-    for api in open opaque; do
+    for api in open closed opaque; do
         fresh_build "$d/$api.exe" "$blade" "$mode" --nonfunc "$d/client" "$d/$api"
     done
     cmp "$d/open.exe" "$d/opaque.exe"
+    cmp "$d/open.exe" "$d/closed.exe"
     status 21 "$d/opaque.exe" 2>/dev/null
-    checks=$((checks + 2))
+    checks=$((checks + 3))
+    reject 23 'private record representation' "$blade" "$mode" "$d/closed"
     reject 23 'private record representation' "$blade" "$mode" "$d/opaque"
     expect_miss 'private field declaration' grep -Fq 'struct Rep' "$d/log"
 done
 # Recheck both access and layout when the same source paths are cached.
 cp "$d/open" "$d/api"
 fresh_build "$d/field" "$blade" build --cache "$d/api" "$d/bad" 2>"$d/log"
+cp "$d/closed" "$d/api"
+reject 23 'private record representation' "$blade" build --cache "$d/api"
 cp "$d/opaque" "$d/api"
 reject 23 'private record representation' "$blade" build --cache "$d/api"
 fresh_build "$d/narrow" "$blade" build --cache "$d/api" "$d/client" 2>"$d/log"
@@ -407,6 +415,7 @@ for attempt in '(var x Meter)' '(var x (ref Meter))' '(var x (array Meter 2))' \
     '(call read 0 (ref-window r))' '(call write 1 (ref-window r))'; do
     consumer '' "$attempt"
     reject 23 'private record representation' "$blade" build "$d/opaque"
+    reject 23 'private record representation' "$blade" build "$d/closed"
 done
 for attempt in '(var x Pair)' '(var x (array Nest 2))' '(var x Answer)' '(var x Box)' \
     '(var x (array u8 16)) (let y (view-as Nest x))' \
@@ -414,16 +423,53 @@ for attempt in '(var x Pair)' '(var x (array Nest 2))' '(var x Answer)' '(var x 
     '(var x Pair (Pair m m)) (call read 0 (ref-window (ref x)))'; do
     consumer "$wrap" "$attempt"
     reject 23 'private record storage' "$blade" build "$d/opaque"
+    reject 23 'private record storage' "$blade" build "$d/closed"
+done
+# Instantiating a template in a client does not transfer authority over
+# that template, even if the client reexports the specialized name.
+for visibility in '' '(open-record)'; do
+    cat >"$d/box" <<END
+(module Boxes (export Box) (import) (struct Box $visibility (generic T) (secret T)))
+END
+    cat >"$d/bad" <<'END'
+(module User (export main Concrete) (import Boxes) (instance Concrete Box u64)
+  (fn main (params) u64 (bounds (stack 128) (steps 128))
+    (body (var b Concrete (Concrete 17)) (return b.secret))))
+END
+    if [ -z "$visibility" ]; then
+        reject 23 'private record representation' "$blade" build "$d/box"
+        "$blade" audit "$d/box" >"$d/view"
+        expect_miss 'private template layout' grep -Fq secret "$d/view"
+    else
+        fresh_build "$d/record" "$blade" build "$d/box" "$d/bad"
+        status 17 "$d/record"
+    fi
+    checks=$((checks+1))
+done
+consumer '(type Alias Meter)' '(var forged Alias)'
+reject 15 "does not refer to a type" "$blade" build "$d/closed"
+consumer '' '(let typo (field m nn))'
+reject 23 'private record representation' "$blade" build "$d/closed"
+expect_miss 'private field suggestion' grep -Eq 'available fields|did you mean|struct Meter' "$d/log"
+consumer '' '(let typo m.unknown-field)'
+reject 23 'private record representation' "$blade" build "$d/closed"
+for claim in '(== result x.n)' '(== result (field (old x) n))' '(== x (Meter 0))' \
+    '(== result (field (make-meter 12) n))'; do
+    consumer "(fn probe (params (x Meter)) u64 (uses (read x))
+        (bounds (stack 128) (steps 128)) (spec (ensures (observed $claim))) (body (return 0)))" ''
+    reject 23 'private record representation' "$blade" build "$d/closed"
+    fresh_build "$d/spec" "$blade" build "$d/open" "$d/bad"
+    checks=$((checks + 1))
 done
 consumer "$wrap" '(let p (Pair m))'
 reject 29 'wrong number of fields' "$blade" build "$d/opaque"
 consumer '(struct Mixed (layout 8 8) (m Meter 0) (n u64 0))' ''
 reject 42 'overlaps previous field' "$blade" build "$d/opaque"
-meter '(type Meter Rep) (struct Local (m Rep)) (struct Outer (inner Local))' Rep Outer >"$d/nested"
+meter '(type Meter Rep) (struct Local (m Rep)) (struct Outer (open-record) (inner Local))' Rep Outer >"$d/nested"
 consumer '' '(var box Outer)'
 reject 23 'private record storage' "$blade" build "$d/nested"
 # An unused private alias does not seal a pre-existing public aggregate.
-meter '(type Unused Private) (struct Private (n u64)) (struct Outer (p Private))' Meter Outer >"$d/helper"
+meter '(type Unused Private) (struct Private (open-record) (n u64)) (struct Outer (open-record) (p Private))' Meter Outer >"$d/helper"
 fresh_build "$d/legacy" "$blade" build "$d/helper" "$d/bad"
 status 21 "$d/legacy"
 checks=$((checks + 1))

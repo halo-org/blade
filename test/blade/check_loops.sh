@@ -102,7 +102,7 @@ BLADE
 record() {
     cat >"$d/case" <<BLADE
 (module Counter (export State) (import)
-  (struct State (layout 8 8) (inv (<= self.used 8)) (used u64 0))
+  (struct State (open-record) (layout 8 8) (inv (<= self.used 8)) (used u64 0))
   (fn init (params) State (bounds (stack 128) (steps 1024)) (body (return (State $2))))
   (fn update (params (s (ref State))) unit (uses (write s))
     (bounds (stack 128) (steps 1024)) (body $3 (return unit))))
