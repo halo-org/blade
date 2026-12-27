@@ -51,8 +51,10 @@ assert cmp "$tmp/all" "$tmp/separate"
 "$b" audit --manifest "$m" --row web >"$tmp/web"
 assert cmp "$tmp/target" "$tmp/web"
 status=0
-"$b" audit --strict --manifest "$m" --all-targets >"$tmp/all" || status=$?
+"$b" audit --strict --manifest "$m" --all-targets >"$tmp/all" 2>"$tmp/reason" || status=$?
 assert test "$status" -eq 6
+assert test "$(grep -Fc "error[E006]: unproved exported 'ensures' clause" "$tmp/reason")" -eq 1
+assert grep -Fq "$d/io.blade:11:10" "$tmp/reason"
 assert test "$(grep -c '^proved_clauses=' "$tmp/all")" -eq 5
 
 reject 'unknown row' check --manifest "$m" --row unknown

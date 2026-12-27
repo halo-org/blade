@@ -200,12 +200,21 @@ reject 1 audit --strict
 report() {
     expected=$1
     shift
-    "$D/blade1" audit --status "$@" >"$tmp/dev"
-    "$blade" audit --status "$@" >"$tmp/status"
+    "$D/blade1" audit --status "$@" >"$tmp/dev" 2>"$tmp/quiet"
+    "$blade" audit --status "$@" >"$tmp/status" 2>>"$tmp/quiet"
+    [ ! -s "$tmp/quiet" ]
     cmp "$tmp/dev" "$tmp/status"
-    expect_status "$expected" "$blade" audit --strict "$@" >"$tmp/strict"
+    expect_status "$expected" "$D/blade1" audit --strict "$@" >"$tmp/dev" 2>"$tmp/dev.err"
+    expect_status "$expected" "$blade" audit --strict "$@" >"$tmp/strict" 2>"$tmp/reason"
+    cmp "$tmp/dev" "$tmp/strict"
     cmp "$tmp/status" "$tmp/strict"
-    if [ "$expected" != 0 ]; then controls=$((controls + 1)); fi
+    cmp "$tmp/dev.err" "$tmp/reason"
+    if [ "$expected" = 0 ]; then
+        [ ! -s "$tmp/reason" ]
+    else
+        [ "$(grep -Fc 'error[E006]: unproved exported ' "$tmp/reason")" -eq 1 ]
+        controls=$((controls + 1))
+    fi
 }
 line() { grep -Fxq "$1" "$tmp/status"; }
 checked=test/multimodule/checked.blade
@@ -221,6 +230,9 @@ line '  bounds [unproved] (steps 64)'
 line 'proved_clauses=10 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=12'
 # Refining parameters at definition time is not proof at a call site.
 report 6 "$checked"
+grep -Fxq "error[E006]: unproved exported 'requires' clause" "$tmp/reason"
+grep -Fq "$checked:9:23" "$tmp/reason"
+grep -Fq 'no caller evidence' "$tmp/reason"
 line '  requires [unproved] (and (> x 0) (< x 42))'
 line '  requires [unproved] (< i (len s))'
 line 'proved_clauses=4 unproved_clauses=2 unproved_export_clauses=2 unproved_bounds=6'
@@ -324,6 +336,8 @@ BLADE
 }
 width width 20
 report 6 "$tmp/width"
+grep -Fq "$tmp/width:3:50" "$tmp/reason"
+grep -Fq 'no replayable proof' "$tmp/reason"
 line '  invariant [proved] (<= width 20)'
 line '  ensures [proved] (>= result 1)'
 line '  ensures [proved] (<= result 20)'
@@ -331,6 +345,8 @@ line '  ensures [unproved] (opaque result)'
 for value in n '(+ width n)'; do
     width "$value" 20
     report 6 "$tmp/width"
+    grep -Fq "$tmp/width:3:21" "$tmp/reason"
+    grep -Fq 'proved at some sites but not all' "$tmp/reason"
     line '  ensures [unproved] (>= result 1)'
     line '  ensures [unproved] (<= result 20)'
 done
@@ -346,6 +362,7 @@ grep -Fq 'Unproved VC: arithmetic ' "$tmp/error"
 probe="$tmp/contract"
 printf '%s\n' '(module State (export S) (import) (struct S (layout 8 8) (inv (<= self.n 8)) (n u64 0)))' >"$probe"
 report 6 "$probe"
+grep -Fq 'build --invariants' "$tmp/reason"
 line 'proved_clauses=0 unproved_clauses=1 unproved_export_clauses=1 unproved_bounds=0'
 printf '%s\n' '(module Private (export) (import) (fn hidden (params) u64 (bounds (stack 32) (steps 16)) (spec (ensures (opaque result))) (body (return 1))))' >"$probe"
 report 0 "$probe"
