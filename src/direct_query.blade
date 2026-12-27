@@ -2,13 +2,15 @@
   (export inspect-query)
   (import DirectContext DirectAudit DirectLoans DirectStatic Lex Diag X64)
 
+  (const CallerFound u64 1)
+
   (fn qualified-name (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 144) (steps 1073741824))
 
     (body
       (text c.out (word c (+ (owner c d) 1)))
-      (byte c.out 46)
+      (byte c.out Punctuation.Dot)
       (return (text c.out (word c (+ d 1))))))
 
   (fn inline-view (params (c (ref Driver)) (d u64)) unit
@@ -19,6 +21,11 @@
       (compact c d)
       (when (not c.out.error) (body (set! c.out.used (- c.out.used 1))))
       (return unit)))
+
+  (enum Visit u64
+    (Unseen 0)
+    (Seen 1)
+    (ConstantName 2))
 
   (struct Dependency
     (first u64)
@@ -43,9 +50,9 @@
     (bounds (stack 920) (steps 35184372088832))
 
     (body
-      (let r (static-request c d))
-      (when (== r 0) (body (return d)))
-      (return (find-decl c (+ r 2)))))
+      (let request (static-request c d))
+      (when (== request 0) (body (return d)))
+      (return (find-decl c (+ request 2)))))
 
   (fn row-view (params (c (ref Driver)) (d u64) (label u64) (root bool)) unit
     (uses (write c))
@@ -59,7 +66,7 @@
         (body
           (text o " (reachable ")
           (qualified-name c label)))
-      (byte o 32)
+      (byte o Punctuation.Space)
       (if (== row 0)
         (body
           (text o "(uses"))
@@ -77,20 +84,20 @@
           (when
             (and
               (or (== k Tok.Ref) (== k Tok.Slice) (== k Tok.MutSlice))
-              (== (declared-mode c row p) 0))
+              (== (declared-mode c row p) LoanMode.None))
             (body
               (set! active true)
-              (if (== (parameter-access c p) 2)
+              (if (== (parameter-access c p) LoanMode.Write)
                 (body
                   (text o " (write "))
                 (body
                   (text o " (read ")))
               (text o (word c p))
-              (byte o 41)))
+              (byte o Punctuation.Close)))
           (set! p (next c p))))
 
       (cond
-        (on root (body (byte o 41)))
+        (on root (body (byte o Punctuation.Close)))
         (on active (body (text o "))")))
         (body
           (set! o.used saved)))
@@ -103,16 +110,18 @@
 
     (body
       (let (mut size) (type u64 tail))
-      (let r (static-request c d))
-      (when (and (!= r 0) (or reverse (!= target 0)))
+      (let request (static-request c d))
+      (when (and (!= request 0) (or reverse (!= target 0)))
         (body
-          (for arg (+ r 3) (next c r)
+          (for arg (+ request 3) (next c request)
             (body
-              (let op (static-actual c arg))
-              (when (and (!= op 0) (== (kind c (+ op 2)) Tok.Params))
+              (let actual (static-actual c arg))
+              (when (and (!= actual 0) (== (kind c (+ actual 2)) Tok.Params))
                 (body
                   (let fn-id (find-decl c arg))
-                  (when (and (!= target 0) (== target fn-id)) (body (return 1)))
+                  (when (and (!= target 0) (== target fn-id))
+                    (body
+                      (return CallerFound)))
                   (when (and reverse (!= fn-id 0))
                     (body
                       (reverse-edge c d fn-id arg)))))))))
@@ -124,7 +133,7 @@
           (when
             (and reverse
               (== k Tok.Name)
-              (== (at c.pc (at c.symbol i)) 2)
+              (== (at c.pc (at c.symbol i)) Visit.ConstantName)
               (!= (kind c (- i 1)) Tok.Let)
               (!= (kind c (- i 1)) Tok.Var)
               (== (binding-at c d i i) 0))
@@ -146,11 +155,12 @@
                         (== (kind c target) Tok.Generic)
                         (== (at c.nodes callee start) (at c.nodes target start))))
                     (body
-                      (return 1)))
+                      (return CallerFound)))
                   (when reverse (body (reverse-edge c d callee i)))
-                  (when (and (not reverse) (== target 0) (== (at c.pc callee) 0))
+                  (when
+                    (and (not reverse) (== target 0) (== (at c.pc callee) Visit.Unseen))
                     (body
-                      (set! (at c.pc callee) 1)
+                      (set! (at c.pc callee) Visit.Seen)
                       (set! (at c.scratch size) callee)
                       (set! size (+ size 1))))))))
           (cond
@@ -175,9 +185,9 @@
     (body
       (for i 0 c.count
         (body
-          (set! (at c.pc i) 0)))
+          (set! (at c.pc i) Visit.Unseen)))
 
-      (set! (at c.pc root) 1)
+      (set! (at c.pc root) Visit.Seen)
       (set! (at c.scratch 0) root)
       (let (mut head) (type u64 0))
       (let (mut tail) (type u64 1))
@@ -186,17 +196,18 @@
         (body
           (let d (at c.scratch head))
           (let label (source-label c d))
-          (when (or (== d label) (== (at c.pc label) 0))
+          (when (or (== d label) (== (at c.pc label) Visit.Unseen))
             (body
-              (set! (at c.pc label) 1)
+              (set! (at c.pc label) Visit.Seen)
               (row-view c d label (== head 0))))
           (set! tail (query-edges c d 0 tail false))
           (set! head (+ head 1))))
 
       (return unit)))
 
-  (fn query-affected (params (c (ref Driver)) (decls (slice u64)) (target u64)) unit
-    (uses (write c) (read decls))
+  (fn query-affected (params (c (ref Driver)) (declarations (slice u64)) (target u64))
+    unit
+    (uses (write c) (read declarations))
     (bounds (stack 1352) (steps 72057594037927936))
 
     (body
@@ -205,7 +216,7 @@
       (let graph (view-as Dependency c.values))
       (for i 0 c.count
         (body
-          (set! (at c.pc i) 0)
+          (set! (at c.pc i) Visit.Unseen)
           (set! (at graph i first) 0)))
 
       (if modules
@@ -218,16 +229,16 @@
                 (body
                   (reverse-edge c root (find-module c i 0) i))))))
         (body
-          (for j 0 (len decls)
+          (for j 0 (len declarations)
             (body
-              (let d (at decls j))
+              (let d (at declarations j))
               (when (== (kind c d) Tok.Const)
                 (body
-                  (set! (at c.pc (at c.symbol (+ d 1))) 2)))))
+                  (set! (at c.pc (at c.symbol (+ d 1))) Visit.ConstantName)))))
 
-          (for j 0 (len decls)
+          (for j 0 (len declarations)
             (body
-              (let d (at decls j))
+              (let d (at declarations j))
               (when
                 (and
                   (== (kind c target) Tok.Generic)
@@ -241,25 +252,25 @@
 
           (for i 0 c.count
             (body
-              (set! (at c.pc i) 0)))))
+              (set! (at c.pc i) Visit.Unseen)))))
       (set! (at c.scratch 0) target)
-      (set! (at c.pc target) 1)
+      (set! (at c.pc target) Visit.Seen)
       (let (mut head) (type u64 0))
       (let (mut tail) (type u64 1))
       (while (< head tail)
         (decreases (- (len c.scratch) head))
         (body
           (let d (at c.scratch head))
-          (when (not modules) (body (set! (at c.pc (owner c d)) 1)))
+          (when (not modules) (body (set! (at c.pc (owner c d)) Visit.Seen)))
           (let (mut edge) (type u64 (at graph d first)))
           (let (mut left) (type u64 c.count))
           (while (!= edge 0)
             (decreases left)
             (body
               (let caller (at graph edge caller))
-              (when (== (at c.pc caller) 0)
+              (when (== (at c.pc caller) Visit.Unseen)
                 (body
-                  (set! (at c.pc caller) 1)
+                  (set! (at c.pc caller) Visit.Seen)
                   (set! (at c.scratch tail) caller)
                   (set! tail (+ tail 1))))
               (set! edge (at graph edge next))
@@ -270,7 +281,7 @@
       (for j 0 c.file-count
         (body
           (let root (at c.files j root))
-          (when (!= (at c.pc root) 0)
+          (when (!= (at c.pc root) Visit.Unseen)
             (body
               (text o " (module ")
               (text o (word c (+ root 1)))
@@ -278,9 +289,9 @@
               (let exports (+ root 2))
               (for i (+ exports 1) (next c exports)
                 (body
-                  (when (or modules (!= (at c.pc (find-decl c i)) 0))
+                  (when (or modules (!= (at c.pc (find-decl c i)) Visit.Unseen))
                     (body
-                      (byte o 32)
+                      (byte o Punctuation.Space)
                       (text o (word c i))))))
 
               (text o "))")))))
@@ -305,7 +316,7 @@
                   (== (kind c (+ p 1)) Tok.Ref)
                   (not (exclusive-ref c (+ p 1)))
                   (contains c clause p)
-                  (== (declared-mode c row p) 2))
+                  (== (declared-mode c row p) LoanMode.Write))
                 (body
                   (return " needs-mut-ref ")))
               (set! p (next c p))))))
@@ -339,20 +350,22 @@
                       (text o " (")
                       (text o (word c list))
                       (let (mut reason) (type (slice u8) " no-replayable-proof "))
-                      (when (== mark 3) (body (set! reason " partial-evidence ")))
-                      (when (and (== k Tok.Requires) (== mark 0))
+                      (when (== mark Evidence.Partial)
+                        (body
+                          (set! reason " partial-evidence ")))
+                      (when (and (== k Tok.Requires) (== mark Evidence.Missing))
                         (body
                           (set! reason " no-caller-evidence ")))
                       (when
                         (and
                           (== k Tok.Requires)
-                          (== mark 0)
+                          (== mark Evidence.Missing)
                           (== (kind c gap) Tok.Head)
                           (equal (word c gap) "disjoint")
                           (== (find-decl c gap) 0))
                         (body
                           (set! reason (separation-gap c d gap))))
-                      (when (and (== k Tok.Invariant) (!= mark 3))
+                      (when (and (== k Tok.Invariant) (!= mark Evidence.Partial))
                         (body
                           (set! reason " no-inductive-proof ")))
                       (when (== k Tok.Inv)
@@ -364,18 +377,21 @@
                           (text o "(private)"))
                         (body
                           (inline-view c i)))
-                      (byte o 41)))
+                      (byte o Punctuation.Close)))
                   (set! i (next c i))))))))
 
       (return unit)))
 
   (fn inspect-query
-    (params (c (ref Driver)) (decls (slice u64)) (mode (slice u8)) (name (slice u8)))
-    u64
-    (uses linux (write c) (read decls mode name))
+    (params
+      (c (ref Driver))
+      (declarations (slice u64))
+      (mode (slice u8))
+      (name (slice u8))) u64
+    (uses linux (write c) (read declarations mode name))
     (bounds (stack 5992) (steps 144115188075855872))
     (spec
-      (requires (resolved-interfaces c) (source-declarations c decls))
+      (requires (resolved-interfaces c) (source-declarations c declarations))
       (ensures
         (implies
           (== result 0)
@@ -392,27 +408,28 @@
               (let root (at c.files j root))
               (when (equal name (word c (+ root 1))) (body (set! target root)))))))
       (let (mut index) (type u64 0))
-      (for j 0 (len decls)
+      (for j 0 (len declarations)
         (body
-          (let d (at decls j))
+          (let d (at declarations j))
           (when (and (named-query c d name) (== (static-request c d) 0))
             (body
               (when (!= target 0)
                 (body
-                  (diag-header-item 4 "ambiguous declaration " name "")
-                  (return 4)))
+                  (diag-header-item AuditStatus.Invalid "ambiguous declaration " name
+                    "")
+                  (return AuditStatus.Invalid)))
               (set! target d)
               (set! index j)))))
 
       (when (== target 0)
         (body
-          (diag-header-item 4 "unknown declaration " name "")
-          (return 4)))
+          (diag-header-item AuditStatus.Invalid "unknown declaration " name "")
+          (return AuditStatus.Invalid)))
       (let template
         (and (== (kind c target) Tok.Generic) (== (at c.nodes target flat) Tok.Fn)))
-      (byte o 40)
+      (byte o Punctuation.Open)
       (text o (window mode 2 (- (len mode) 2)))
-      (byte o 32)
+      (byte o Punctuation.Space)
       (text o name)
       (cond
         (on
@@ -422,7 +439,7 @@
               (== (kind c target) Tok.Module)
               (== (kind c target) Tok.Const) template))
           (body
-            (query-affected c decls target)))
+            (query-affected c declarations target)))
         (on (equal mode "--describe")
           (body
             (if (published c target)
@@ -447,7 +464,7 @@
                 (query-gaps c code)
                 (when (and c.effects (== (kind c target) Tok.Fn))
                   (body
-                    (for j (len decls) c.globals
+                    (for j (len declarations) c.globals
                       (body
                         (let d (at c.decl j))
                         (when
@@ -458,41 +475,44 @@
                           (body
                             (show-count o " (specialization " j)
                             (query-gaps c d)
-                            (byte o 41)))))))))))
+                            (byte o Punctuation.Close)))))))))))
         (on
           (and
             (!= (kind c target) Tok.Fn)
             (not (and template (equal mode "--callers"))))
           (body
-            (diag-header-item 4 "expected a concrete function, found " name "")
-            (return 4)))
+            (diag-header-item AuditStatus.Invalid "expected a concrete function, found "
+              name "")
+            (return AuditStatus.Invalid)))
         (on (equal mode "--callers")
           (body
-            (for j 0 (len decls)
+            (for j 0 (len declarations)
               (body
-                (set! (at c.pc (at decls j)) 0)))
+                (set! (at c.pc (at declarations j)) Visit.Unseen)))
 
-            (for j 0 (len decls)
+            (for j 0 (len declarations)
               (body
-                (let d (at decls j))
+                (let d (at declarations j))
                 (when
                   (and
                     (or (== (kind c d) Tok.Fn) (== (kind c d) Tok.Const))
                     (!= (query-edges c d target 0 false) 0))
                   (body
                     (let label (source-label c d))
-                    (when (== (at c.pc label) 0)
+                    (when (== (at c.pc label) Visit.Unseen)
                       (body
-                        (set! (at c.pc label) 1)
-                        (byte o 32)
+                        (set! (at c.pc label) Visit.Seen)
+                        (byte o Punctuation.Space)
                         (qualified-name c label)))))))))
         (body
           (query-effects c target)))
       (text o ")\n")
       (when o.error
         (body
-          (diag-header 9 "inspection exceeds 4 MiB output limit")
-          (return 9)))
+          (diag-header AuditStatus.Capacity "inspection exceeds 4 MiB output limit")
+          (return AuditStatus.Capacity)))
       (let code (send-output c))
-      (when (== code 2) (body (diag-header 2 "could not write inspection to stdout")))
+      (when (== code AuditStatus.Output)
+        (body
+          (diag-header AuditStatus.Output "could not write inspection to stdout")))
       (return code))))
