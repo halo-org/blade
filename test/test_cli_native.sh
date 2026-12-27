@@ -3,10 +3,9 @@
 set -eu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac
-tmp=
-trap 'rm -rf "$tmp"' 0
-trap 'exit 1' HUP INT TERM
-tmp=$(mktemp -d)
+. ./test/blade/check_common.sh
+check_workspace
+tmp=$d
 D=${1:-$tmp/build}
 if [ "$#" -eq 0 ]; then ./bootstrap.sh "$D"; fi
 blade=$D/blade_rel
@@ -17,11 +16,11 @@ controls=0
 reject() {
     status=$1 rc=0
     shift
-    if [ "$1" = gate ]; then
-        shift; set -- ./check.sh --built "$D" "$@"
-    else
-        set -- "$blade" "$@"
-    fi
+    case $1 in
+        gate) shift; set -- ./check.sh --built "$D" "$@" ;;
+        compare) shift; set -- "$tmp/compare" "$@" ;;
+        *) set -- "$blade" "$@" ;;
+    esac
     "$@" >"$tmp/out" 2>"$tmp/error" || rc=$?
     if [ "$rc" != "$status" ] || [ -s "$tmp/out" ]; then
         printf 'expected rc=%d, no output; got rc=%d for %s\n' "$status" "$rc" "$*" >&2
@@ -61,128 +60,113 @@ sources() {
         fi
     done
 }
+
+# Audit a single module with its required pure imports. Applications use
+# the same closed source sets as their integration tests.
+inspect() {
+    case $file in
+        src/std/host_linux.blade|src/std/host_mem.blade)
+            ./test/blade/check_host.sh --cli "$blade" audit "$file" "$tmp/row"; return ;;
+        src/std/cbor.blade|src/std/json.blade) set -- src/std/utf8.blade ;;
+        src/std/config.blade) set -- src/std/io.blade src/std/utf8.blade ;;
+        examples/html_template/gen_core.blade) set -- src/std/sexpr.blade src/std/html.blade ;;
+        examples/html_template/page.blade) set -- src/std/html.blade ;;
+        examples/sans_io/replay.blade) set -- examples/sans_io/rpc.blade ;;
+    esac
+    "$blade" audit "$file" "$@"
+}
+project() { "./test/blade/check_$row.sh" --cli "$1" "$2" "$file" "$tmp/row"; }
+
+"$blade" --mode=release src/lex.blade src/parse.blade src/fmt.blade src/std/bytes.blade \
+    test/blade/support.blade test/blade/contract_source.blade test/blade/roundtrip.blade -o "$tmp/compare"
+# The two inputs have the same byte length. Each alone is an incomplete audit.
+printf 'module X\n' >"$tmp/head"
+printf '\ntrust X\n' >"$tmp/tail"
+reject 1 compare "$tmp/head" "$tmp/tail" "$tmp/head"
+reject 2 compare "$tmp/head" "$tmp/head" "$tmp/tail"
+reject 3 compare "$tmp/head" "$tmp/head" "$tmp/head" "$tmp/head"
+reject 3 compare "$tmp/head" "$tmp/head" "$tmp/head" "$tmp/tail"
+
 for tree in src bench/blade grammar/examples examples test; do sources "$tree"; done >"$tmp/paths"
-: >"$tmp/core"
-set --
-fixtures=0 vectors=0
-# Some fixtures deliberately lack export contracts. All sources must
-# still round-trip byte for byte through both native compiler stages.
+fixtures=0 vectors=0 files=0
 while IFS= read -r file; do
     "$blade" fmt "$file" >"$tmp/fmt"
-    cmp "$file" "$tmp/fmt"
     "$D/blade1" fmt "$file" >"$tmp/dev"
-    cmp "$tmp/dev" "$tmp/fmt"
+    row= group=
     case $file in
-        test/*) fixtures=$((fixtures+1)) ;;
-        *)
-            set -- "$@" "$file"
-            case $file in
-                examples/status_app/*) ./test/blade/check_status_app.sh --cli "$blade" audit "$file" "$tmp/status" >"$tmp/view" ;;
-                examples/effects_demo/*) ./test/blade/check_effects_demo.sh --cli "$blade" audit "$file" "$tmp/colors" >"$tmp/view" ;;
-                src/std/entry/*|src/std/host_linux.blade|src/std/host_mem.blade|examples/b2sum.blade|examples/fizzbuzz.blade|examples/hexdump.blade|examples/nl.blade|examples/sha256sum.blade|examples/wc.blade|examples/portable/host.blade) ./test/blade/check_host.sh --cli "$blade" audit "$file" "$tmp/host" >"$tmp/view" ;;
-                src/std/cbor.blade|src/std/json.blade)
-                    "$blade" audit "$file" src/std/utf8.blade >"$tmp/view" ;;
-                src/std/config.blade)
-                    "$blade" audit "$file" src/std/io.blade src/std/utf8.blade >"$tmp/view" ;;
-                examples/html_template/gen_core.blade)
-                    "$blade" audit "$file" src/std/sexpr.blade src/std/html.blade >"$tmp/view" ;;
-                examples/html_template/page.blade)
-                    "$blade" audit "$file" src/std/html.blade >"$tmp/view" ;;
-                examples/sans_io/replay.blade)
-                    "$blade" audit "$file" examples/sans_io/rpc.blade >"$tmp/view" ;;
-                *) "$blade" audit "$file" >"$tmp/view" ;;
-            esac
-            grep -q '^module ' "$tmp/view"
-            grep -q '^trust ' "$tmp/view" ;;
+        examples/status_app/*) row=status_app ;;
+        examples/effects_demo/*) row=effects_demo ;;
+        src/std/entry/*|test/blade/std_host*.blade|examples/b2sum.blade|examples/fizzbuzz.blade|examples/hexdump.blade|\
+            examples/nl.blade|examples/sha256sum.blade|examples/wc.blade|examples/portable/host.blade) row=host ;;
+        src/std/*|examples/sans_io/*|examples/unikernel/image.blade|\
+            examples/html_template/gen_core.blade|examples/html_template/page.blade) group=library ;;
+        src/*) group=compiler ;;
+        examples/*|bench/*|grammar/*) group=${file%%/*} ;;
     esac
+    set -- "$file" "$tmp/fmt" "$tmp/dev"
+    case $file in
+        test/*) fixtures=$((fixtures+1)) ;; # Some fixtures lack export contracts.
+        *)
+            files=$((files+1))
+            if [ -n "$row" ]; then
+                project "$blade" audit >"$tmp/view"
+                cat "$tmp/view" >>"$tmp/all"
+                project "$D/blade1" audit >>"$tmp/all.dev"
+            else
+                inspect >"$tmp/view"
+                printf '%s\n' "$file" >>"$tmp/$group"
+            fi
+            set -- "$@" "$tmp/view" ;;
+    esac
+    "$tmp/compare" "$@" || {
+        cmp "$file" "$tmp/fmt"
+        cmp "$file" "$tmp/dev"
+        echo "$file: round-trip failed (expected audit module before trust)" >&2
+        exit 1
+    }
     case $file in
         test/blade/loop_check.blade|bench/blade/simd_dot.blade|bench/blade/lib/load8.blade|bench/blade/lib/splat8.blade|grammar/examples/sha256.blade)
             reject 4 check "$file"
             reject 4 core "$file"
-            vectors=$((vectors+1)) ;;
-        *) printf '%s\n' "$file" >>"$tmp/core" ;;
+            vectors=$((vectors+1)); continue ;;
+    esac
+    printf '%s\n' "$file" >>"$tmp/core"
+    if [ -n "$row" ]; then project "$blade" check; continue; fi
+    if [ "$group" = library ]; then continue; fi
+    case $file in
+        test/blade/effects_wire.blade) "$blade" check "$file" test/blade/effects_app.blade test/blade/effects_services.blade ;;
+        test/blade/effects_probe.blade) "$blade" check "$file" test/blade/effects_io.blade test/blade/effects_services.blade ;;
+        test/blade/effects_app.blade|test/blade/effects_io.blade) "$blade" check "$file" test/blade/effects_services.blade ;;
+        test/blade/effects_*.blade) "$blade" check "$file" ;;
+        *) printf '%s\n' "$file" >>"$tmp/check" ;;
     esac
 done <"$tmp/paths"
-[ "$#" -ge 58 ]; [ "$fixtures" -ge 39 ]; [ "$vectors" -eq 5 ]
-batch() {
-    sub=$1; shift
-    # Pure modules require resolved imports. Keep the library and the
-    # replay program together, apart from unrelated entry points.
-    if [ "$sub" = check ]; then "$blade" check src/std/*.blade examples/sans_io/*.blade examples/unikernel/image.blade \
-        examples/html_template/gen_core.blade examples/html_template/page.blade; fi
+[ "$files" -ge 58 ]; [ "$fixtures" -ge 39 ]; [ "$vectors" -eq 5 ]
+for sub in check core; do
+    set --
     while IFS= read -r file; do
-        case $sub:$file in
-            check:examples/status_app/*) ./test/blade/check_status_app.sh --cli "$blade" check "$file" "$tmp/status"; continue ;;
-            check:examples/effects_demo/*) ./test/blade/check_effects_demo.sh --cli "$blade" check "$file" "$tmp/colors"; continue ;;
-            check:src/std/entry/*|check:test/blade/std_host*.blade|check:examples/b2sum.blade|check:examples/fizzbuzz.blade|check:examples/hexdump.blade|check:examples/nl.blade|check:examples/sha256sum.blade|check:examples/wc.blade|check:examples/portable/host.blade) ./test/blade/check_host.sh --cli "$blade" check "$file" "$tmp/host"; continue ;;
-            check:src/std/*|check:examples/sans_io/*|check:examples/unikernel/image.blade|\
-                check:examples/html_template/gen_core.blade|check:examples/html_template/page.blade) continue ;;
-            check:test/blade/effects_wire.blade)
-                "$blade" check "$file" test/blade/effects_app.blade test/blade/effects_services.blade
-                continue ;;
-            check:test/blade/effects_probe.blade)
-                "$blade" check "$file" test/blade/effects_io.blade test/blade/effects_services.blade
-                continue ;;
-            check:test/blade/effects_app.blade|check:test/blade/effects_io.blade)
-                "$blade" check "$file" test/blade/effects_services.blade
-                continue ;;
-            check:test/blade/effects_*.blade) "$blade" check "$file"; continue ;;
-        esac
         set -- "$@" "$file"
         if [ "$#" = 60 ]; then "$blade" "$sub" "$@"; set --; fi
-    done <"$tmp/core"
+    done <"$tmp/$sub"
     if [ "$#" -gt 0 ]; then "$blade" "$sub" "$@"; fi
-}
-batch check
-batch core
-# Audit closed source groups separately so total tracked files can exceed 64.
-audit_all() {
-    tool=$1; out=$2; shift 2
-    : >"$out"
-    for prefix in 'src/compiler' 'library' 'examples' 'bench/*' 'grammar/*'; do
-        : >"$tmp/group"
-        for f do
-            case $prefix:$f in
-                'src/compiler':src/std/*) ;;
-                'src/compiler':src/*) printf '%s\n' "$f" >>"$tmp/group" ;;
-                examples:examples/status_app/*) ./test/blade/check_status_app.sh --cli "$tool" audit "$f" "$tmp/status" >>"$out" ;;
-                examples:examples/effects_demo/*) ./test/blade/check_effects_demo.sh --cli "$tool" audit "$f" "$tmp/colors" >>"$out" ;;
-                library:src/std/entry/*|examples:examples/b2sum.blade|examples:examples/fizzbuzz.blade|examples:examples/hexdump.blade|examples:examples/nl.blade|examples:examples/sha256sum.blade|examples:examples/wc.blade|examples:examples/portable/host.blade) ./test/blade/check_host.sh --cli "$tool" audit "$f" "$tmp/host" >>"$out" ;;
-                'library':src/std/*|'library':examples/sans_io/*|'library':examples/unikernel/image.blade|\
-                'library':examples/html_template/gen_core.blade|'library':examples/html_template/page.blade) printf '%s\n' "$f" >>"$tmp/group" ;;
-                'examples':examples/sans_io/*|'examples':examples/unikernel/image.blade|\
-                'examples':examples/html_template/gen_core.blade|'examples':examples/html_template/page.blade) ;;
-                examples:examples/*|'bench/*':bench/*|'grammar/*':grammar/*) printf '%s\n' "$f" >>"$tmp/group" ;;
-            esac
-        done
-        if [ -s "$tmp/group" ]; then
-            (
-                set --
-                while IFS= read -r gf; do set -- "$@" "$gf"; done <"$tmp/group"
-                "$tool" audit "$@"
-            ) >>"$out"
-        fi
-    done
-}
-audit_all "$blade" "$tmp/all" "$@"
-audit_all "$D/blade1" "$tmp/dev" "$@"
-cmp "$tmp/all" "$tmp/dev"
-for tag in module trust; do
-    lines=$(grep -c "^$tag " "$tmp/all")
-    [ "$lines" = "$#" ]
 done
-if grep -Eq '[(](body|proof|field) |[(]tag [A-Za-z_][A-Za-z0-9_]* [A-Za-z_][A-Za-z0-9_]*[)]|[(](meta ct false|heap 0|requires true|uses)[)]' "$tmp/all"; then
-    echo 'unprojected audit form' >&2
-    exit 1
-else
-    [ "$?" -eq 1 ]
-fi
+# Audit closed source groups separately so total tracked files can exceed 64.
+for group in compiler library examples bench grammar; do
+    set --
+    while IFS= read -r file; do set -- "$@" "$file"; done <"$tmp/$group"
+    if [ "$group" = library ]; then "$blade" check "$@"; fi
+    "$blade" audit "$@" >>"$tmp/all"
+    "$D/blade1" audit "$@" >>"$tmp/all.dev"
+done
+cmp "$tmp/all" "$tmp/all.dev"
+for tag in module trust; do expect_output "$files" grep -c "^$tag " "$tmp/all"; done
+expect_miss 'unprojected audit form' grep -Eq '[(](body|proof|field) |[(]tag [A-Za-z_][A-Za-z0-9_]* [A-Za-z_][A-Za-z0-9_]*[)]|[(](meta ct false|heap 0|requires true|uses)[)]' "$tmp/all"
 grep -Fq 'Result.Ok' "$tmp/all"
 grep -Fq 'a.used' "$tmp/all"
 grep -Eq '^trust Main .*Arena[.]mmap' "$tmp/all"
-count=$(($# + fixtures))
+count=$((files + fixtures))
 printf 'native_files=%d core_files=%d full_s1_only=%d audit_files=%d\n' \
-    "$count" "$((count - vectors))" "$vectors" "$#"
+    "$count" "$((count - vectors))" "$vectors" "$files"
 printf 'compact (lines words bytes): '; wc -lwc <"$tmp/all"
 
 # Closed developer sets reject unknown imports and noncanonical bytes.
@@ -213,9 +197,7 @@ report() {
     "$D/blade1" audit --status "$@" >"$tmp/dev"
     "$blade" audit --status "$@" >"$tmp/status"
     cmp "$tmp/dev" "$tmp/status"
-    rc=0
-    "$blade" audit --strict "$@" >"$tmp/strict" || rc=$?
-    [ "$rc" = "$expected" ]
+    expect_status "$expected" "$blade" audit --strict "$@" >"$tmp/strict"
     cmp "$tmp/status" "$tmp/strict"
     if [ "$expected" != 0 ]; then controls=$((controls + 1)); fi
 }
@@ -246,9 +228,7 @@ line '  invariant [proved] (== pos (* j 4))'
 line 'proved_clauses=8 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=4'
 for mode in dev release; do
     "$blade" --mode="$mode" --nonfunc "$offsets" -o "$tmp/store"
-    rc=0
-    "$tmp/store" || rc=$?
-    [ "$rc" -eq 16 ]
+    expect_status 16 "$tmp/store"
 done
 cat >"$tmp/past" <<'BLADE'
 (module BadOffset (export) (import AuditBlocks)
