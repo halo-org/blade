@@ -88,6 +88,40 @@ The indexed `set!` is equivalent to `(put buffer i value)`. A call such as
 `(advance cursor)` can stand on its own when it returns `unit`. Use the
 explicit `call` form to discard a non-unit result.
 
+### Compute a constant during compilation
+
+In a native module, put `(comptime expression)` in a typed constant
+initializer. For example, generate a table once instead of filling it at
+startup:
+
+```lisp
+(const Answer u64 (comptime (+ 20 22)))
+(const Squares (array u8 8)
+  (comptime
+    (body
+      (let (mut table) (type (array u8 8)))
+      (for i 0 (len table)
+        (body (set! (at table i) (u8 (* i i)))))
+      table)))
+```
+
+Read an entry with `(at Squares 7)`. It yields 49. The compiler emits the
+same immutable data as `(items 0 1 4 9 16 25 36 49)`. Use `blade audit` to
+see the values of exported constants.
+
+Use booleans, unsigned integers, fixed arrays of unsigned integers and
+previously computed scalar constants. A helper must have scalar arguments
+and result, no effects, attributes or proof clauses, and no recursion.
+You can mutate private locals, branch and use `for`. The compiler checks
+calls even in skipped branches. It never runs host code or reads files on
+behalf of the expression.
+
+Each module gets 1,048,576 steps, 256 active frames, 1 MiB of evaluator
+storage and 64 KiB of results. Validation, expression visits, calls and
+loop iterations consume steps. Zeroing arrays and copying results also
+cost one step per byte. A trap, unsupported operation or exceeded limit
+stops compilation, even for an unused constant.
+
 ## What the checks establish
 
 ```sh

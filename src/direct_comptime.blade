@@ -1,0 +1,346 @@
+(module DirectComptime
+  (export fold-constants)
+  (import Comptime DirectContext Lex Parse X64)
+
+  (fn problem (params (fault u64)) (slice u8)
+    (bounds (stack 24) (steps 256))
+
+    (body
+      (when (== fault CtFault.Fuel) (body (return "comptime step limit exceeded")))
+      (when (== fault CtFault.Space) (body (return "comptime storage limit exceeded")))
+      (when (== fault CtFault.Depth) (body (return "comptime frame limit exceeded")))
+      (when (== fault CtFault.Output) (body (return "comptime output limit exceeded")))
+      (when (== fault CtFault.Type) (body (return "invalid comptime type or binding")))
+      (when (== fault CtFault.Unknown) (body (return "unresolved comptime input")))
+      (when (== fault CtFault.Bounds)
+        (body
+          (return "comptime array index out of bounds")))
+      (when (== fault CtFault.Trap) (body (return "comptime evaluation trapped")))
+      (when (== fault CtFault.Cycle) (body (return "recursive comptime call graph")))
+      (return "effectful or unsupported comptime operation")))
+
+  (fn reject (params (c (ref Driver)) (root u64) (id u64) (fault u64)) unit
+    (uses linux (read c))
+    (bounds (stack 768) (steps 2147483648))
+
+    (body
+      (call die-span2 c id root 4
+        (problem fault) "cannot evaluate this operation"
+        "required by this comptime constant"
+        "use closed, bounded unsigned or boolean expressions and local arrays")
+      (return unit)))
+
+  (fn scalar (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 160) (steps 8796093022208))
+
+    (body
+      (when (!= (kind c id) Tok.Name) (body (return 0)))
+      (let ty (primitive (word c id)))
+      (when (> ty 5) (body (return 0)))
+      (return ty)))
+
+  (fn supported-type (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 1248) (steps 562949953421312))
+
+    (body
+      (when (!= (kind c id) Tok.Array) (body (return (scalar c id))))
+      (when (< (scalar c (+ id 1)) 2) (body (return 0)))
+      (return (resolve-type c id))))
+
+  (fn push-name (params (v (ref CtMachine)) (key u64) (start u64) (end u64)) unit
+    (uses (write v))
+    (bounds (stack 64) (steps 256))
+
+    (body
+      (when (>= v.count 1024)
+        (body
+          (set! v.fault CtFault.Space)
+          (return unit)))
+      (put v.locals v.count (CtLocal key start end false))
+      (set! v.count (+ v.count 1))
+      (return unit)))
+
+  (fn input (params (c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
+    (uses (write c v))
+    (bounds (stack 1208) (steps 281474976710656))
+
+    (body
+      (let key (at c.symbol i))
+      (for j v.base v.count
+        (body
+          (let entry (ref (at v.locals j)))
+          (when (and (== key entry.name) (>= i entry.ty)) (body (return unit)))))
+
+      (let d (find-decl c i))
+      (when (or (== d 0) (!= (kind c d) Tok.Const))
+        (body
+          (set! v.fault CtFault.Unknown)
+          (return unit)))
+      (let ty (scalar c (+ d 2)))
+      (let x (+ d 3))
+      (let k (kind c x))
+      (cond
+        (on (and (== ty 1) (or (== k Tok.False) (== k Tok.True)))
+          (body
+            (put c.pc x (u64 (== k Tok.True)))))
+        (on (and (>= ty 2) (== k Tok.Integer))
+          (body
+            (let n (number c x))
+            (when (and (< ty 5) (>= n (<< (u64 1) (<< 8 (- ty 2)))))
+              (body
+                (set! v.fault CtFault.Type)
+                (return unit)))
+            (put c.pc x n)))
+        (body
+          (set! v.fault CtFault.Unknown)
+          (return unit)))
+      (put c.pc d ty)
+      (put c.pc i (+ d 256))
+      (return unit)))
+
+  (fn enter (params (c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
+    (uses (write c v))
+    (bounds (stack 1056) (steps 1125899906842624))
+
+    (body
+      (let cast (primitive (word c i)))
+      (when (and (>= cast 2) (<= cast 5))
+        (body
+          (when (or (== (+ i 1) (next c i)) (!= (next c (+ i 1)) (next c i)))
+            (body
+              (set! v.fault CtFault.Type)
+              (return unit)))
+          (put c.pc i cast)
+          (return unit)))
+      (let d (find-decl c i))
+      (when (or (== d 0) (!= (kind c d) Tok.Fn) (!= (kind c (+ d 2)) Tok.Params))
+        (body
+          (set! v.fault CtFault.Effect)
+          (return unit)))
+      (put c.pc i (+ d 256))
+      (let mark (at c.pc d))
+      (when (== mark 128)
+        (body
+          (set! v.fault CtFault.Cycle)
+          (return unit)))
+      (when (!= mark 0) (body (return unit)))
+      (when (>= v.depth 256)
+        (body
+          (set! v.fault CtFault.Depth)
+          (return unit)))
+      (let t (after-second c d))
+      (let result-type (scalar c t))
+      (when (== result-type 0)
+        (body
+          (set! v.fault CtFault.Type)
+          (return unit)))
+      (var b u64 (next c t))
+      (when (and (== (kind c b) Tok.Uses) (== (next c b) (+ b 1)))
+        (body
+          (set! b (next c b))))
+      (when (== (kind c b) Tok.Bounds) (body (set! b (next c b))))
+      (when (!= (kind c b) Tok.Body)
+        (body
+          (set! v.fault CtFault.Effect)
+          (return unit)))
+      (put c.pc d 128)
+      (put c.pc (+ d 2) b)
+      (put v.frames v.depth (CtFrame d 0 b v.base v.count 0 (next c d) result-type))
+      (set! v.depth (+ v.depth 1))
+      (set! v.base v.count)
+      (var p u64 (+ d 3))
+      (while (< p t)
+        (decreases (- t p))
+        (body
+          (let ty (scalar c (+ p 1)))
+          (when (== ty 0)
+            (body
+              (set! v.fault CtFault.Type)
+              (return unit)))
+          (put c.pc p ty)
+          (call push-name v (at c.symbol p) b (next c d))
+          (set! p (next c p))))
+
+      (return unit)))
+
+  (fn annotate (params (c (ref Driver)) (v (ref CtMachine)) (sp u64)) unit
+    (uses (write c v))
+    (bounds (stack 1352) (steps 2251799813685248))
+
+    (body
+      (let f (ref (at v.frames sp)))
+      (let i f.cursor)
+      (when (>= i (next c f.id))
+        (body
+          (when (!= sp 0) (body (put c.pc f.id f.ty)))
+          (set! v.base f.base)
+          (set! v.count f.count)
+          (set! v.depth sp)
+          (return unit)))
+      (set! v.site i)
+      (while (and (> v.count v.base) (>= i (field (at v.locals (- v.count 1)) value)))
+        (decreases v.count)
+        (body
+          (let j (- v.count 1))
+          (let entry (ref (at v.locals j)))
+          (when (== entry.name 0) (body (set! f.left entry.ty)))
+          (set! v.count j)))
+
+      (let k (kind c i))
+      (let a (+ i 1))
+      (set! f.cursor a)
+      (when (== k Tok.Body)
+        (body
+          (call push-name v 0 f.left (next c i))
+          (set! f.left (next c i))
+          (return unit)))
+      (when (or (== k Tok.Var) (== k Tok.Let) (== k Tok.For))
+        (body
+          (set! f.cursor (+ a 1))
+          (let key (at c.symbol a))
+          (when (== k Tok.For)
+            (body
+              (return (push-name v key (last-child c i) (next c i)))))
+          (when (== k Tok.Var)
+            (body
+              (let t (+ i 2))
+              (let ty (supported-type c t))
+              (when (== ty 0)
+                (body
+                  (set! v.fault CtFault.Type)
+                  (return unit)))
+              (put c.pc i ty)
+              (set! f.cursor (next c t))))
+          (return (push-name v key (next c i) f.left))))
+      (when (== k Tok.Head) (body (return (enter c v i))))
+      (when (== k Tok.Name) (body (return (input c v i))))
+      (when (== k Tok.Integer)
+        (body
+          (put c.pc i (number c i))
+          (return unit)))
+      (when
+        (and
+          (== k Tok.At)
+          (or (!= (kind c a) Tok.Name) (!= (next c (+ a 1)) (next c i))))
+        (body
+          (set! v.fault CtFault.Type)
+          (return unit)))
+      (when (and (or (== k Tok.Set) (== k Tok.Put)) (!= (kind c a) Tok.Name))
+        (body
+          (set! v.fault CtFault.Type)
+          (return unit)))
+      (when
+        (or
+          (<= k Tok.And)
+          (== k Tok.Or)
+          (== k Tok.Bor)
+          (== k Tok.True)
+          (== k Tok.False)
+          (== k Tok.If)
+          (== k Tok.When)
+          (== k Tok.Not)
+          (== k Tok.Len)
+          (== k Tok.Assert)
+          (== k Tok.Set)
+          (== k Tok.Put)
+          (== k Tok.At)
+          (and (== k Tok.Return) (!= sp 0)))
+        (body
+          (return unit)))
+      (set! v.fault CtFault.Effect)
+      (return unit)))
+
+  (fn validate (params (c (ref Driver)) (v (ref CtMachine)) (root u64)) unit
+    (uses linux (write c v))
+    (bounds (stack 1456) (steps 18014398509481984))
+
+    (body
+      (put v.frames 0 (CtFrame root 0 (+ root 1) 0 0 0 (next c root) 0))
+      (set! v.depth 1)
+      (set! v.base 0)
+      (set! v.count 0)
+      (set! v.fault 0)
+      (while (and (!= v.depth 0) (> v.fuel 0))
+        (decreases v.fuel)
+        (body
+          (set! v.fuel (- v.fuel 1))
+          (call annotate c v (- v.depth 1))
+          (when (!= v.fault 0) (body (call reject c root v.site v.fault)))))
+
+      (when (!= v.depth 0) (body (call reject c root root CtFault.Fuel)))
+      (return unit)))
+
+  (fn materialize (params (c (ref Driver)) (v (ref CtMachine)) (root u64) (total u64))
+    u64
+    (uses linux (write c v))
+    (bounds (stack 1312) (steps 140737488355328))
+
+    (body
+      (let ty v.ty)
+      (let size (type-width c ty))
+      (when (> size (- CtOutput total)) (body (call reject c root root CtFault.Output)))
+      (when (> size v.fuel) (body (call reject c root root CtFault.Fuel)))
+      (set! v.fuel (- v.fuel size))
+      (let node (ref (at c.nodes root)))
+      (var out Buffer (Buffer c.source c.size false))
+      (cond
+        (on (== (shape ty) 4)
+          (body
+            (call text (ref out) (window v.bytes v.value size))
+            (set! node.flat (+ FoldedTable (u32 c.size)))))
+        (on (== ty 1)
+          (body
+            (set! node.kind Tok.False)
+            (when (!= v.value 0) (body (set! node.kind Tok.True)))))
+        (body
+          (call show-count (ref out) "" v.value)
+          (set! node.kind Tok.Integer)
+          (set! node.start (u32 c.size))
+          (set! node.size (u32 (- out.used c.size)))))
+      (when out.error (body (call reject c root root CtFault.Space)))
+      (set! c.size out.used)
+      (return (+ total size))))
+
+  (fn fold-constants (params (c (ref Driver))) unit
+    (uses linux (write c))
+    (bounds (stack 50904) (steps 72057594037927936))
+    (spec
+      (ensures (validated-static-constants c.decl c.nodes c.source)))
+
+    (body
+      (var machine CtMachine)
+      (let v (ref machine))
+      (set! v.nodes c.nodes)
+      (set! v.symbols c.symbol)
+      (set! v.arguments c.pc)
+      (set! v.bytes (window (view-as u8 c.calls) 0 (- CtStorage CtStack)))
+      (var module-id u64 0)
+      (var total u64 0)
+      (for j 0 c.globals
+        (body
+          (let d (u64 (at c.decl j)))
+          (when (== (kind c d) Tok.Const)
+            (body
+              (let root (after-second c d))
+              (when (== (kind c root) Tok.Comptime)
+                (body
+                  (when (!= module-id (owner c d))
+                    (body
+                      (set! module-id (owner c d))
+                      (set! total 0)
+                      (set! v.fuel CtSteps)))
+                  (let ty (supported-type c (+ d 2)))
+                  (when (== ty 0) (body (call reject c root (+ d 2) CtFault.Type)))
+                  (call validate c v root)
+                  (when (not (ce-eval v (+ root 1) ty))
+                    (body
+                      (call reject c root v.site v.fault)))
+                  (set! total (materialize c v root total))))))))
+
+      (for i 0 c.count
+        (body
+          (put c.pc i 0)))
+
+      (return unit))))

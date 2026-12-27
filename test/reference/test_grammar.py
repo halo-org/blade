@@ -45,6 +45,8 @@ def tokens(source):
 
 
 def negatives():
+    yield module('(const X u64 (comptime))')
+    yield module('(const X u64 (comptime 1 2))')
     for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x u64) x)', '(fn () x y)',
                 '(fn ((x u64)))', '(fn name (params) true)', '(())']:
         yield function(bad)
@@ -129,6 +131,9 @@ def negatives():
 
 
 def positives():
+    yield module('(const X u64 (comptime (+ 20 22)))')
+    yield module('(const T (array u8 8) (comptime (body (let (mut t) (type (array u8 8))) '
+                 '(for i 0 8 (body (set! (at t i) (u8 i)))) t)))')
     yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
     yield function('(fold n 0 (fn ((a u64) (x u8)) (+ a (u64 x))))')
     yield function('(fn f (  (x u64) ) (spec (ensures (== result x))) x) (f n)')
