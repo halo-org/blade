@@ -2,6 +2,14 @@
   (export Solver prepare solve benchmark)
   (import random64 fold)
 
+  (const ClausesPerFormula u32 750)
+
+  (const VariableCount u32 200)
+
+  (const SearchLimit u32 4000000)
+
+  (const AttemptLimit u32 1000000)
+
   (struct Solver (open-record)
     (value (array i32 200))
     (bias (array i32 200))
@@ -10,207 +18,238 @@
     (head (array i32 400))
     (next (array i32 2250)))
 
-  (fn assign (params (s (ref Solver)) (lit i32)) unit
-    (uses (write s))
+  (fn assign (params (solver (ref Solver)) (literal i32)) unit
+    (uses (write solver))
     (bounds (stack 32) (steps 32))
     (spec
-      (requires (consistent_trail s) (unassigned s lit) (valid_literal lit 200))
-      (ensures (extended_by (old s) s lit)))
+      (requires
+        (consistent_trail solver)
+        (unassigned solver literal)
+        (valid_literal literal VariableCount))
+      (ensures (extended_by (old solver) solver literal)))
 
     (body
-      (assert (< (field s used) 200))
-      (put (field s trail) (field s used) lit)
-      (put (field s value) (>> lit 1) (& lit 1))
-      (set! (field s used) (+ (field s used) 1))
+      (assert (< (field solver used) 200))
+      (put (field solver trail) (field solver used) literal)
+      (put (field solver value) (>> literal 1) (& literal 1))
+      (set! (field solver used) (+ (field solver used) 1))
       (return unit)))
 
   (struct ClausePeers
-    (a i32)
-    (b i32))
+    (first-literal i32)
+    (second-literal i32))
 
   (fn propagate
-    (params (s (ref Solver)) (f (slice i32)) (peers (slice ClausePeers)) (cursor i32))
-    bool
-    (uses (read f peers) (write s))
+    (params
+      (solver (ref Solver))
+      (formula (slice i32))
+      (peers (slice ClausePeers))
+      (cursor i32)) bool
+    (uses (read formula peers) (write solver))
     (bounds (stack 120) (steps 1000000))
     (spec
       (requires
-        (indexed_cnf s f)
-        (other_literals peers f)
-        (consistent_trail s)
-        (pending_from s cursor))
-      (ensures (unit_closure_or_conflict f (old s) s result)))
+        (indexed_cnf solver formula)
+        (other_literals peers formula)
+        (consistent_trail solver)
+        (pending_from solver cursor))
+      (ensures (unit_closure_or_conflict formula (old solver) solver result)))
 
     (body
-      (while (> (field s used) cursor)
-        (decreases (- 200 cursor))
+      (while (> (field solver used) cursor)
+        (decreases (- VariableCount cursor))
         (body
-          (let lost (^ (at (field s trail) cursor) 1))
+          (let falsified (^ (at (field solver trail) cursor) 1))
           (set! cursor (+ cursor 1))
-          (var k i32 (at (field s head) lost))
-          (while (>= k 0)
-            (decreases (+ k 1))
+          (var occurrence i32 (at (field solver head) falsified))
+          (while (>= occurrence 0)
+            (decreases (+ occurrence 1))
             (body
-              (let pair (ref (at peers k)))
-              (let a pair.a)
-              (let b pair.b)
-              (let x (at (field s value) (>> a 1)))
-              (let y (at (field s value) (>> b 1)))
-              (when (and (!= x (& a 1)) (!= y (& b 1)))
+              (let pair (ref (at peers occurrence)))
+              (let first-literal pair.first-literal)
+              (let second-literal pair.second-literal)
+              (let first-value (at (field solver value) (>> first-literal 1)))
+              (let second-value (at (field solver value) (>> second-literal 1)))
+              (when
+                (and
+                  (!= first-value (& first-literal 1))
+                  (!= second-value (& second-literal 1)))
                 (body
-                  (when (and (>= x 0) (>= y 0)) (body (return false)))
-                  (when (or (>= x 0) (>= y 0))
+                  (when (and (>= first-value 0) (>= second-value 0))
                     (body
-                      (call assign s (select (< x 0) a b))))))
-              (set! k (at (field s next) k))))))
+                      (return false)))
+                  (when (or (>= first-value 0) (>= second-value 0))
+                    (body
+                      (call assign solver
+                        (select (< first-value 0) first-literal second-literal))))))
+              (set! occurrence (at (field solver next) occurrence))))))
 
       (return true)))
 
-  (fn search (params (s (ref Solver)) (f (slice i32)) (v i32)) bool
-    (uses (read f) (write s))
+  (fn search (params (solver (ref Solver)) (formula (slice i32)) (variable i32)) bool
+    (uses (read formula) (write solver))
     (bounds (stack 19136) (steps 10000000000000))
     (spec
       (requires
-        (indexed_cnf s f)
-        (decided_prefix s v)
-        (search_nodes_at_most s f 4000000))
-      (ensures (== result (extendible (old s) f)) (or (not result) (satisfies s f))))
+        (indexed_cnf solver formula)
+        (decided_prefix solver variable)
+        (search_nodes_at_most solver formula SearchLimit))
+      (ensures
+        (== result (extendible (old solver) formula))
+        (or (not result) (satisfies solver formula))))
 
     (body
       (var peers (array ClausePeers 2250))
-      (for i 0 750
+      (for clause 0 750
         (body
-          (let k (* i 3))
-          (let a (at f k))
-          (let b (at f (+ k 1)))
-          (let c (at f (+ k 2)))
-          (put peers k (ClausePeers b c))
-          (put peers (+ k 1) (ClausePeers c a))
-          (put peers (+ k 2) (ClausePeers a b))))
+          (let offset (* clause 3))
+          (let first-literal (at formula offset))
+          (let second-literal (at formula (+ offset 1)))
+          (let third-literal (at formula (+ offset 2)))
+          (put peers offset (ClausePeers second-literal third-literal))
+          (put peers (+ offset 1) (ClausePeers third-literal first-literal))
+          (put peers (+ offset 2) (ClausePeers first-literal second-literal))))
 
       (var pending (array i32 201))
       (var depth u32 0)
-      (put pending 0 (field s used))
+      (put pending 0 (field solver used))
       (for node 0 4000000
-        (invariant (<= depth 200) (<= depth (field s used)) (<= v 200))
+        (invariant
+          (<= depth VariableCount)
+          (<= depth (field solver used))
+          (<= variable VariableCount))
         (body
-          (while (and (< v 200) (>= (at (field s value) v) 0))
-            (decreases (- 200 v))
+          (while (and (< variable 200) (>= (at (field solver value) variable) 0))
+            (decreases (- VariableCount variable))
             (body
-              (set! v (+ v 1))))
+              (set! variable (+ variable 1))))
 
-          (when (== v 200) (body (return true)))
-          (var saved i32 (field s used))
+          (when (== variable 200) (body (return true)))
+          (var checkpoint i32 (field solver used))
           (set! depth (+ depth 1))
-          (put pending depth saved)
-          (let first (+ (* v 2) (i32 (> (at (field s bias) v) 0))))
-          (call assign s first)
-          (while (not (propagate s f peers saved))
+          (put pending depth checkpoint)
+          (let decision
+            (+ (* variable 2) (i32 (> (at (field solver bias) variable) 0))))
+          (call assign solver decision)
+          (while (not (propagate solver formula peers checkpoint))
             (decreases (+ depth 1))
             (body
-              (set! saved (at pending depth))
-              (var used i32 (field s used))
-              (while (> used saved)
-                (decreases (- used saved))
+              (set! checkpoint (at pending depth))
+              (var used i32 (field solver used))
+              (while (> used checkpoint)
+                (decreases (- used checkpoint))
                 (body
                   (set! used (- used 1))
-                  (let lit (at (field s trail) used))
-                  (put (field s value) (>> lit 1) (i32 0xffffffff))))
+                  (let literal (at (field solver trail) used))
+                  (put (field solver value) (>> literal 1) (i32 0xffffffff))))
 
-              (set! (field s used) saved)
+              (set! (field solver used) checkpoint)
               (when (== depth 0) (body (return false)))
               (set! depth (- depth 1))
-              (let first-lit (at (field s trail) saved))
-              (set! v (>> first-lit 1))
-              (call assign s (^ first-lit 1))))
+              (let first-lit (at (field solver trail) checkpoint))
+              (set! variable (>> first-lit 1))
+              (call assign solver (^ first-lit 1))))
 
-          (set! v (+ v 1))))
+          (set! variable (+ variable 1))))
 
       (assert false)
       (return false)))
 
-  (fn solve (params (s (ref Solver)) (f (slice i32))) bool
-    (uses (read f) (write s))
+  (fn solve (params (solver (ref Solver)) (formula (slice i32))) bool
+    (uses (read formula) (write solver))
     (bounds (stack 19216) (steps 11000000000000))
     (spec
-      (requires (valid_instance f 200 750) (dpll_nodes_at_most f 4000000))
-      (ensures (== result (satisfiable f)) (or (not result) (satisfies s f))))
+      (requires
+        (valid_instance formula VariableCount ClausesPerFormula)
+        (dpll_nodes_at_most formula SearchLimit))
+      (ensures
+        (== result (satisfiable formula))
+        (or (not result) (satisfies solver formula))))
 
     (body
-      (set! (field s used) 0)
-      (for i 0 200
+      (set! (field solver used) 0)
+      (for variable 0 200
         (body
-          (put (field s value) i (i32 0xffffffff))
-          (put (field s bias) i 0)))
+          (put (field solver value) variable (i32 0xffffffff))
+          (put (field solver bias) variable 0)))
 
-      (for i 0 400
+      (for variable 0 400
         (body
-          (put (field s head) i (i32 0xffffffff))))
+          (put (field solver head) variable (i32 0xffffffff))))
 
-      (for k 0 2250
+      (for occurrence 0 2250
         (body
-          (let lit (at f k))
-          (let i (/ lit 2))
-          (let delta (select (== (% lit 2) 1) (i32 1) (i32 0xffffffff)))
-          (put (field s bias) i (+ (at (field s bias) i) delta))
-          (put (field s next) k (at (field s head) lit))
-          (put (field s head) lit (i32 k))))
+          (let literal (at formula occurrence))
+          (let variable (/ literal 2))
+          (let delta (select (== (% literal 2) 1) (i32 1) (i32 0xffffffff)))
+          (put (field solver bias) variable (+ (at (field solver bias) variable) delta))
+          (put (field solver next) occurrence (at (field solver head) literal))
+          (put (field solver head) literal (i32 occurrence))))
 
-      (return (search s f 0))))
+      (return (search solver formula 0))))
 
   (fn prepare (params (formulas (mut-slice i32))) unit
     (uses (write formulas))
     (bounds (stack 1536) (steps 500000000))
     (spec
       (requires (== (len formulas) 18000))
-      (ensures (planted_3sat formulas 5 8 200 750)))
+      (ensures (planted_3sat formulas 5 8 VariableCount ClausesPerFormula)))
 
     (body
       (var seed u64 5)
       (var attempts u32 0)
       (var model (array i32 200))
-      (for i 0 8
+      (for instance 0 8
         (body
-          (for j 0 200
+          (for index 0 200
             (body
-              (put model j (i32 (& (random64 (ref seed)) 1)))))
+              (put model index (i32 (& (random64 (ref seed)) 1)))))
 
-          (let start (* i 2250))
-          (for j 0 750
+          (let start (* instance 2250))
+          (for index 0 750
             (body
-              (let offset (+ start (* j 3)))
-              (var ok bool false)
-              (while (not ok)
-                (decreases (- 1000000 attempts))
+              (let offset (+ start (* index 3)))
+              (var accepted bool false)
+              (while (not accepted)
+                (decreases (- AttemptLimit attempts))
                 (body
                   (assert (< attempts 1000000))
                   (set! attempts (+ attempts 1))
-                  (for k 0 3
-                    (body
-                      (put formulas (+ offset k) (i32 (% (random64 (ref seed)) 400)))))
-
-                  (let a (at formulas offset))
-                  (let b (at formulas (+ offset 1)))
-                  (let c (at formulas (+ offset 2)))
-                  (let x (/ a 2))
-                  (let y (/ b 2))
-                  (let z (/ c 2))
-                  (let distinct (and (!= x y) (and (!= x z) (!= y z))))
-                  (let sat
-                    (or
-                      (== (at model x) (% a 2))
-                      (or (== (at model y) (% b 2)) (== (at model z) (% c 2)))))
-                  (set! ok (and distinct sat))))))
-
-          (when (== (% i 4) 3)
-            (body
-              (for j 0 8
-                (body
-                  (for k 0 3
+                  (for term 0 3
                     (body
                       (put formulas
-                        (+ start (+ (* j 3) k))
-                        (i32 (+ (* 2 k) (& (>> j k) 1))))))))))))
+                        (+ offset term)
+                        (i32 (% (random64 (ref seed)) 400)))))
+
+                  (let first-literal (at formulas offset))
+                  (let second-literal (at formulas (+ offset 1)))
+                  (let third-literal (at formulas (+ offset 2)))
+                  (let first-variable (/ first-literal 2))
+                  (let second-variable (/ second-literal 2))
+                  (let third-variable (/ third-literal 2))
+                  (let distinct
+                    (and
+                      (!= first-variable second-variable)
+                      (and
+                        (!= first-variable third-variable)
+                        (!= second-variable third-variable))))
+                  (let satisfied
+                    (or
+                      (== (at model first-variable) (% first-literal 2))
+                      (or
+                        (== (at model second-variable) (% second-literal 2))
+                        (== (at model third-variable) (% third-literal 2)))))
+                  (set! accepted (and distinct satisfied))))))
+
+          (when (== (% instance 4) 3)
+            (body
+              (for index 0 8
+                (body
+                  (for term 0 3
+                    (body
+                      (put formulas
+                        (+ start (+ (* index 3) term))
+                        (i32 (+ (* 2 term) (& (>> index term) 1))))))))))))
 
       (return unit)))
 
@@ -223,23 +262,24 @@
     (bounds (stack 19296) (steps 90000000000000))
     (spec
       (requires
-        (planted_3sat formulas 5 8 200 750)
+        (planted_3sat formulas 5 8 VariableCount ClausesPerFormula)
         (== (len states) 8)
         (== (len verdict) 8))
       (ensures (checked_models formulas states verdict) (== result 0xffb6a6c13b6e5208)))
 
     (body
-      (var h u64 0)
-      (for i 0 8
+      (var checksum u64 0)
+      (for instance 0 8
         (body
-          (let s (ref (at states i)))
-          (let ok (solve s (window formulas (* i 2250) 2250)))
-          (put verdict i (i32 ok))
-          (set! h (fold h (u64 ok)))
-          (when ok
+          (let solver (ref (at states instance)))
+          (let satisfiable (solve solver (window formulas (* instance 2250) 2250)))
+          (put verdict instance (i32 satisfiable))
+          (set! checksum (fold checksum (u64 satisfiable)))
+          (when satisfiable
             (body
-              (for j 0 200
+              (for variable 0 200
                 (body
-                  (set! h (fold h (u64 (at (field s value) j))))))))))
+                  (set! checksum
+                    (fold checksum (u64 (at (field solver value) variable))))))))))
 
-      (return h))))
+      (return checksum))))
