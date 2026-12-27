@@ -1,5 +1,5 @@
 (module TVal
-  (export prove replay-image audit-native audit-diagnose)
+  (export prove replay-image audit-native audit-diagnose StackPeak measure-native)
   (import Mir Opt X64 Elf64)
 
   (struct Reader
@@ -597,7 +597,12 @@
     (dest u64)
     (level u64))
 
+  (struct StackPeak
+    (bytes u64)
+    (via u64))
+
   (struct Machine
+    (measurements (mut-slice StackPeak))
     (data (slice u8))
     (fs (mut-slice FrameInfo))
     (edges (mut-slice CallEdge))
@@ -1896,18 +1901,21 @@
 
   (fn peaks (params (a (ref Machine)) (info (mut-slice u64))) u64
     (uses (write a info))
-    (bounds (stack 632) (steps 72057594037927936))
+    (bounds (stack 656) (steps 72057594037927936))
 
     (body
       (let fs a.fs)
       (let order a.pending)
       (let n (u64 (len fs)))
+      (let measuring (!= (len a.measurements) 0))
+      (when (and measuring (< (len a.measurements) n)) (body (return 1)))
       (let shared-ids (window order n n))
       (var shared-count u64 0)
       (for i 0 n
         (invariant (<= i n))
         (body
           (let f (ref (at fs i)))
+          (when measuring (body (put a.measurements i (StackPeak 0 0))))
           (when (== f.policy 8) (body (set! f.extra 0)))
           (when (== f.policy 1)
             (body
@@ -1938,7 +1946,12 @@
                   (let shared (== g.policy 1))
                   (when shared (body (set! size g.prev)))
                   (set! size (+ size edge.level))
-                  (when (> size high) (body (set! high size)))
+                  (when (> size high)
+                    (body
+                      (set! high size)
+                      (when measuring
+                        (body
+                          (set! (field (at a.measurements idx) via) (+ edge.dest 1))))))
                   (when (== pass 0)
                     (body
                       (if (or shared (!= g.first g.last))
@@ -1950,7 +1963,7 @@
 
               (when (== pass 0) (body (set! f.last dynamic-end)))
               (set! f.peak (+ high f.extra))
-              (when (> f.peak f.bound)
+              (when (and (> f.peak f.bound) (not measuring))
                 (body
                   (return (note info 10 idx f.bound f.peak))))
               (when (!= f.first f.last)
@@ -2036,9 +2049,32 @@
       (when (not (ct-scan a entry)) (body (return (note info 11 entry 0 0))))
       (return (peaks a info))))
 
+  (fn measure-native
+    (params (d (slice u8)) (work (mut-slice u8)) (rows (mut-slice StackPeak))) u64
+    (uses (read d) (write work rows))
+    (bounds (stack 1432) (steps 576460752303423488))
+    (spec
+      (requires (disjoint d work rows))
+      (ensures
+        (<= result (len rows))
+        (implies (!= result 0) (measured-native-frames d rows result))))
+
+    (body
+      (when (== (len rows) 0) (body (return 0)))
+      (var state Machine)
+      (set! state.measurements rows)
+      (var info (array u64 4))
+      (when (!= (audit-image d work (ref state) (window info 0 4)) 0) (body (return 0)))
+      (let count (len state.fs))
+      (for i 0 count
+        (body
+          (set! (field (at rows i) bytes) (field (at state.fs i) peak))))
+
+      (return count)))
+
   (fn audit-native (params (d (slice u8)) (work (mut-slice u8))) bool
     (uses (read d) (write work))
-    (bounds (stack 1392) (steps 576460752303423488))
+    (bounds (stack 1408) (steps 576460752303423488))
     (spec
       (requires (disjoint d work))
       (ensures
@@ -2083,7 +2119,7 @@
   (fn audit-diagnose
     (params (d (slice u8)) (work (mut-slice u8)) (info (mut-slice u64))) u64
     (uses (read d) (write work info))
-    (bounds (stack 1456) (steps 1152921504606846976))
+    (bounds (stack 1472) (steps 1152921504606846976))
     (spec
       (requires (disjoint d work info) (>= (len info) 4))
       (ensures (<= result 11) (diagnosed-native-audit d work info result)))

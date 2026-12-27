@@ -2528,7 +2528,7 @@
 
   (fn fallthrough-cc (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 1112) (steps 70368744177664))
+    (bounds (stack 1104) (steps 70368744177664))
 
     (body
       (let cc (reuse-cc c.out (expression-kind c id) 6))
@@ -2941,7 +2941,7 @@
 
   (fn expression-kind (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1064) (steps 35184372088832))
+    (bounds (stack 1056) (steps 35184372088832))
 
     (body
       (let k (kind c id))
@@ -2966,9 +2966,8 @@
       (when (or (!= (primitive (word c (+ x 1))) ty) (not (same c (+ x 1) (+ y 1))))
         (body
           (return k)))
-      (let bounds (next c ret))
-      (when (!= (kind c bounds) Tok.Bounds) (body (return k)))
-      (let body-id (next c bounds))
+      (var body-id u64 (next c ret))
+      (when (== (kind c body-id) Tok.Bounds) (body (set! body-id (next c body-id))))
       (when
         (or
           (!= (kind c body-id) Tok.Body)
@@ -6454,7 +6453,7 @@
 
   (fn seal-core (params (c (ref Driver)) (root u64)) unit
     (uses (write c))
-    (bounds (stack 1272) (steps 18014398509481984))
+    (bounds (stack 1280) (steps 18014398509481984))
 
     (body
       (let o c.out)
@@ -6472,21 +6471,45 @@
           (when (== (kind c d) Tok.Fn)
             (body
               (let b (slot c d Tok.Bounds))
-              (when (== b 0)
-                (body
-                  (call die-msg c
-                    (+ d 1) 45 "function is missing required '(bounds ...)' declaration"
-                    "no '(bounds ...)' clause on this function"
-                    "add '(bounds (stack N) (steps M))' to this function")))
+              (var stack u64 0)
+              (when (!= b 0) (body (set! stack (number c (+ b 2)))))
               (call le o (at c.pc d) 4)
               (call le o (machine-policy c d) 2)
               (call le o (>> (at c.pc d) 32) 2)
-              (call le o (number c (+ b 2)) 8)
+              (call le o stack 8)
               (set! count (+ count 1))))))
 
       (call le o count 8)
       (call le o 0x3156544544414c42 8)
       (return unit)))
+
+  (fn infer-stacks
+    (params (c (ref Driver)) (work (mut-slice u8)) (peaks (mut-slice StackPeak))) bool
+    (uses (write c work peaks))
+    (bounds (stack 1552) (steps 720575940379279360))
+
+    (body
+      (let o c.out)
+      (let count (measure-native (window o.data 0 o.used) work peaks))
+      (when (== count 0) (body (return false)))
+      (let table (- o.used (* (+ count 1) 16)))
+      (var row u64 0)
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when (== (kind c d) Tok.Fn)
+            (body
+              (when (>= row count) (body (return false)))
+              (let offset (+ table (* row 16)))
+              (when (!= (read-le o offset 4) (& (at c.pc d) 0xffffffff))
+                (body
+                  (return false)))
+              (when (== (slot c d Tok.Bounds) 0)
+                (body
+                  (call patch o (+ offset 8) (field (at peaks row) bytes) 8)))
+              (set! row (+ row 1))))))
+
+      (return (and (== row count) (not o.error)))))
 
   (fn cache-flag (params (arg (slice u8))) bool
     (uses (read arg))
@@ -6756,7 +6779,8 @@
               (return false)))))
       (when (!= c.pure-roots 0) (body (call check-pure c checked)))
       (call check-types c)
-      (when c.raw-release (body (call select-profile c)))
+      (when (and c.inferred (not checking)) (body (set! c.strict true)))
+      (when (and c.raw-release (not c.inferred)) (body (call select-profile c)))
       (when c.strict (body (call check-limits c)))
       (call preflight c)
       (call header o)
@@ -7336,7 +7360,7 @@
       (table (ref Predictor))
       (view (ref Portable))) u64
     (uses linux (read table) (write c tokens view))
-    (bounds (stack 281624) (steps 2305843009213693952))
+    (bounds (stack 281632) (steps 2305843009213693952))
 
     (body
       (set! c.buffered true)
@@ -7413,7 +7437,11 @@
               (let first pos)
               (set! pos (portable-copy c out pos d (next c d)))
               (set! (field (at out first) flat) (at c.flow d))
-              (let cap (number c (+ (slot c d Tok.Bounds) 2)))
+              (let limits (slot c d Tok.Bounds))
+              (when (== limits 0)
+                (body
+                  (call fx-error c d 0 "portable effects require explicit bounds")))
+              (let cap (number c (+ limits 2)))
               (set! (field (at out (+ first 1)) flat) (u32 cap))
               (when (> cap 4294967295)
                 (body
@@ -7435,7 +7463,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 314656) (heap 60821504) (steps 17778241193014313854))
+    (bounds (stack 314744) (heap 60821504) (steps 17778241193014314115))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -7673,9 +7701,17 @@
             (body
               (return 8)))))
       (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
-      (when checked
+      (when (or checked c.inferred)
         (body
-          (set! memory (window (view-as u8 c.values) 0 2424832))
+          (let workspace (view-as u8 c.values))
+          (set! memory (window workspace 0 2424832))
+          (when c.inferred
+            (body
+              (let peaks (view-as StackPeak (window workspace 2424832 65536)))
+              (when (not (infer-stacks c memory peaks))
+                (body
+                  (call diag-header 8 "could not infer verified native stack peaks")
+                  (return 8)))))
           (let image (window o.data 0 o.used))
           (when (not (audit-native image memory))
             (body
