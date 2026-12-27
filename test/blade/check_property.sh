@@ -171,7 +171,7 @@ initial='initial=fill:165,capacity:0..24'
 negative '(u64-to-dec (window dst' '(reversed (window dst' 49 48 "$initial value=10"
 negative '(u64-to-dec (window dst' '(wrong-length (window dst' 1 2 "$initial value=0"
 negative '(u64-to-dec (window dst' '(overwrite-tail (window dst' 165 0 "$initial value=0"
-[ "$rejected" = 75 ]
+[ "$rejected" = 95 ]
 # The seed itself, including its top bit, must survive parse and report.
 status 1 "$d/bad" --replay FFFFFFFFFFFFFFFF >"$d/log"
 grep -Fxq "error[E-PROPERTY]: $label --replay ffffffffffffffff expected=165 actual=0 $initial value=0" "$d/log"
