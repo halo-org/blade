@@ -5,54 +5,42 @@ case $0 in */*) cd "${0%/*}/../.." ;; esac
 bin=${1:-build}
 cc=$bin/blade_rel
 [ -x "$cc" ] || ./bootstrap.sh "$bin"
-d=$(mktemp -d "$bin/sans.XXXXXXXX")
-trap 'rm -rf "$d"' 0
-trap 'exit 1' HUP INT TERM
+. test/blade/check_common.sh
+check_workspace "$bin/sans.XXXXXXXX"
 checks=0 controls=0
 check() {
     "$@" || { printf 'purity assertion failed: %s\n' "$*" >&2; exit 1; }
     checks=$((checks+1))
 }
-reject() {
-    reason=$1 rc=0
-    shift
-    compiler=$cc
-    if [ "$1" = --mode=dev ]; then compiler=$bin/blade1; fi
-    "$compiler" "$@" >"$d/out" 2>"$d/err" || rc=$?
-    if [ "$rc" -ne 56 ] || ! grep -Fq "pure: $reason" "$d/err" || [ -e "$d/bad" ]; then
-        printf 'expected purity rejection (%s), got %s: %s\n' "$reason" "$rc" "$*" >&2
-        cat "$d/err" >&2
-        exit 1
-    fi
-    controls=$((controls+1))
-}
-
 failure() {
     want=$1 reason=$2 rc=0
     shift 2
-    "$cc" "$@" >"$d/out" 2>"$d/err" || rc=$?
-    if [ "$rc" -ne "$want" ] || ! grep -Fq "$reason" "$d/err" || [ -e "$d/bad" ]; then
-        cat "$d/err" >&2
-        printf 'expected status %s (%s), got %s: %s\n' "$want" "$reason" "$rc" "$*" >&2
-        exit 1
+    err=$("$@" 2>&1 >"$d/out") || rc=$?
+    if [ "$rc" -eq "$want" ] && no_output "$d/bad"; then
+        case $err in *"$reason"*) controls=$((controls+1)); return 0 ;; esac
     fi
-    controls=$((controls+1))
+    printf '%s\nexpected status %s (%s), got %s: %s\n' "$err" "$want" "$reason" "$rc" "$*" >&2
+    exit 1
+}
+reject() {
+    reason=$1
+    shift
+    compiler=$cc
+    if [ "$1" = --mode=dev ]; then compiler=$bin/blade1; fi
+    failure 56 "pure: $reason" "$compiler" "$@"
 }
 
 # Keep input paths fixed while switching the set of marked roots.
+src=test/integration/sans_io
+rpc=$(cat "$src/rpc.blade")
+replay=$(cat "$src/replay.blade")
+plain_rpc=$(grep -Fvx '  (pure)' "$src/rpc.blade")
+plain_replay=$(grep -Fvx '  (pure)' "$src/replay.blade")
 select_roots() {
-    for module in replay rpc; do
-        while IFS= read -r line; do
-            case $line in
-                '  (pure)') continue ;;
-                '(module '*)
-                    printf '%s\n' "$line"
-                    case $1 in both|"$module") printf '%s\n' '  (pure)' ;; esac
-                    continue ;;
-            esac
-            printf '%s\n' "$line"
-        done <"test/integration/sans_io/$module.blade" >"$d/$module.blade"
-    done
+    case $1 in both|rpc) text=$rpc ;; *) text=$plain_rpc ;; esac
+    printf '%s\n' "$text" >"$d/rpc.blade"
+    case $1 in both|replay) text=$replay ;; *) text=$plain_replay ;; esac
+    printf '%s\n' "$text" >"$d/replay.blade"
 }
 set -- "$d/replay.blade" "$d/rpc.blade"
 select_roots both
@@ -81,9 +69,9 @@ for option in '' --status --strict; do
     check test "$(grep -c '^pure ' "$d/view")" -eq 2
 done
 for cmd in build --mode=dev audit check; do
-    failure 1 "unknown option '--sans-io'" "$cmd" --sans-io Missing "$d/absent" -o "$d/bad"
+    failure 1 "unknown option '--sans-io'" "$cc" "$cmd" --sans-io Missing "$d/absent" -o "$d/bad"
 done
-failure 4 'imported module' check "$d/replay.blade"
+failure 4 'imported module' "$cc" check "$d/replay.blade"
 reject 'Replay.main: trace' --mode=trace "$@" -o "$d/bad"
 select_roots neither
 "$cc" build --cache "$@" -o "$d/plain" 2>"$d/log"
@@ -96,12 +84,9 @@ done
 
 app=$d/app.blade
 probe() {
-    cat >"$app" <<BLADE
-(module Bad ${4-(pure)} (export main) (import $1)
-  $2
-  (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192))
-    (spec (ensures (== result 0))) (body $3 (return 0))))
-BLADE
+    printf '%s\n' "(module Bad ${4-(pure)} (export main) (import $1)" "  $2" \
+        '  (fn main (params) u64 (uses) (bounds (stack 2048) (steps 8192))' \
+        "    (spec (ensures (== result 0))) (body $3 (return 0))))" >"$app"
 }
 both() {
     why=$1
@@ -155,8 +140,8 @@ reject 'Empty: axiom' audit "$app"
 for header in '(pure) (pure) (export) (import)' '(pure 1) (export) (import)' \
               '(export) (pure) (import)' '(export) (import) (pure)'; do
     printf '(module Bad %s (meta k 0))\n' "$header" >"$app"
-    failure 3 'error[E003]' build "$app" -o "$d/bad"
-    failure 3 'error[E003]' core "$app"
+    failure 3 'error[E003]' "$cc" build "$app" -o "$d/bad"
+    failure 3 'error[E003]' "$cc" core "$app"
 done
 for uses in '(read a a)' '(read a) (write a)' '(read a ghost)'; do
     probe '' "(fn helper (params (a (slice u8))) unit (uses $uses) (bounds (stack 64) (steps 64)) (body (return unit)))" ''
@@ -218,7 +203,7 @@ cp "$port" "$d/live"
 provider '' '' 0 ''
 cp "$port" "$d/mock.blade"
 provider '' '' 0 '' '(pure)'
-failure 4 'Incompatible provider exports' check --manifest "$m" --all-rows
+failure 4 'Incompatible provider exports' "$cc" check --manifest "$m" --all-rows
 cp "$d/mock.blade" "$port"
 "$cc" audit --manifest "$m" --all-rows >"$d/rows"
 check test "$(grep -c '^pure Bad Bad.main Port.forward Port.submit$' "$d/rows")" -eq 2
@@ -230,5 +215,5 @@ reject 'Port.forward: write' audit --manifest "$m" --all-rows
 "$cc" build --manifest "$m" --row local -o "$d/mock"
 check "$d/mock"
 printf '%s\n' '(module Bad (pure) (export) (import) (meta rows true))' >"$m"
-failure 4 'manifest cannot declare' audit --manifest "$m" --all-rows
+failure 4 'manifest cannot declare' "$cc" audit --manifest "$m" --all-rows
 printf 'sans_io_schedules=87360 sans_io_checks=%d sans_io_controls=%d\n' "$checks" "$controls"
