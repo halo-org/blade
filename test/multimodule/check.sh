@@ -146,6 +146,19 @@ for file in "$cases"/packet/*.blade "$cases"/packet-controls/*.blade; do
     cmp "$file" "$tmp/fmt"
 done
 
+# A runtime assertion still executes its calls. The caller guarantees
+# k <= 40, so only the first offset satisfies successor's strict bound.
+assertion_case() {
+    cat >"$tmp/assert-call.blade" <<EOF
+(module Calls (export main) (import Checked)
+  (fn probe (params (k u64)) u64 (bounds (stack 256) (steps 8192))
+    (spec (requires (< k 41)) (ensures (== result 42)))
+    (body (assert (<= (successor (+ k $1)) 42)) (return 42)))
+  (fn main (params) u64 (bounds (stack 512) (steps 32768))
+    (spec (ensures (== result 42))) (body (return (probe 40)))))
+EOF
+}
+
 # Keep sidecars out of the fixture directory. List the facade first, then
 # replay with both libraries before it in the input order.
 cp "$cases/facade.blade" "$cases/bounds.blade" "$cases/checked.blade" "$tmp"
@@ -153,6 +166,16 @@ for mode in dev release; do
     case $mode in dev) compiler=$boot/blade1 ;; release) compiler=$boot/blade_rel ;; esac
     packet_suite
     lib=$cases/checked.blade
+    set -- "$tmp/assert-call.blade" "$lib"
+    assertion_case 1
+    "$compiler" audit --status "$@" >"$tmp/audit"
+    grep -Fq 'requires [proved] (and (> x 0) (< x 42))' "$tmp/audit"
+    checks=$((checks + 1))
+    "$compiler" build --nonfunc "$@" -o "$tmp/asserted"
+    expect_42 asserted
+    assertion_case 2
+    reject 'requires probe:' "$compiler" build --nonfunc "$@"
+    reject 'requires probe:' "$compiler" --mode="$mode" "$@"
     "$compiler" --mode="$mode" "$lib" "$cases/good.blade" -o "$tmp/good"
     expect_42 good
     "$compiler" --mode="$mode" src/arena.blade src/lex.blade src/parse.blade \
