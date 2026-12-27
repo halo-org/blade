@@ -1355,11 +1355,14 @@
       (let (mut deletions) (type u64 0))
       (for mode 0 2
         (body
-          (let compiler
-            (args (compile-mode (select (== mode 0) "dev" "build")) "--nonfunc --std"))
+          (let tool (compile-mode (select (== mode 0) "dev" "build")))
+          (let compiler (args tool "--nonfunc --std"))
           (for choice 0 2
             (body
               (let lib (select (== choice 0) file "@/provider.blade"))
+              (let baseline (and (same plan.suite "benchmark") (== choice 0)))
+              (let flags (select baseline (args tool "--std") compiler))
+              (let image (select baseline "@/baseline" "@/clean"))
               (for suite 0 3
                 (body
                   (let files
@@ -1368,8 +1371,8 @@
                       (select (== suite 1) plan.extra model)))
                   (when (!= (len files) 0)
                     (body
-                      (checked-provider s compiler lib files "@/clean")
-                      (execute s "@/clean" 0)
+                      (checked-provider s flags lib files image)
+                      (execute s image 0)
                       (require s (== (len s.output) 0) file)))))))
 
           (execute s "@/clean --hex -" 0)
@@ -1380,7 +1383,8 @@
             (decreases (len edits.data))
             (body
               (let (mut row) (type Cursor (Cursor (split (ref edits) 10))))
-              (when (same plan.name (split (ref row) 124))
+              (let scope (split (ref row) 124))
+              (when (or (same plan.name "*") (same plan.name scope))
                 (body
                   (let name (split (ref row) 124))
                   (let old (split (ref row) 124))
@@ -1392,6 +1396,11 @@
                     (same surface (audit-pair s (args plan.audit "@/bad.blade"))) name)
                   (checked-provider s compiler "@/bad.blade" model "@/mutant")
                   (let probes (verify-witness s plan.suite row.data))
+                  (when (same plan.suite "benchmark")
+                    (body
+                      (execute s
+                        (args "@/baseline --hex" (window row.data 0 (* probes 2))) 0)
+                      (require s (== (len s.output) 0) row.data)))
                   (set! deletions (+ deletions probes))
                   (set! controls (+ controls 1))))))))
 
@@ -1487,7 +1496,7 @@
       (let (mut bodies)
         (type Cursor (Cursor (load "test/runner/fixtures/ground.bodies"))))
       (need (== (len (split (ref bodies) 64)) 0) "expected @function")
-      (let model "test/property/ground.blade")
+      (let model "test/property/ground.blade test/property/byte_trials.blade")
       (let lexer "src/lex.blade")
       (let parser "src/parse.blade")
       (let client "test/blade/nonfunc/frontend.blade")
@@ -1526,6 +1535,126 @@
       (frontend-parity s)
       (+ io tokens syntax)))
 
+  (fn declaration (params (src Source) (name (slice u8))) (slice u8)
+    (uses linux (read src name))
+    (bounds (stack 4096) (steps 36028797018963968))
+
+    (body
+      (for i 0 (len src.nodes)
+        (body
+          (let node (at src.nodes i))
+          (when
+            (and
+              (or
+                (== node.kind Tok.Const)
+                (== node.kind Tok.Struct)
+                (== node.kind Tok.Fn))
+              (same (spelling src (+ i 1)) name))
+            (body
+              (let start (- node.start 1))
+              (let stop
+                (select
+                  (== node.end (len src.nodes))
+                  (- (len src.data) 2)
+                  (u64 (- (at src.nodes node.end start) 1))))
+              (return (window src.data start (- stop start)))))))
+
+      (need false name)
+      (return "")))
+
+  (fn benchmark-check
+    (params
+      (s (ref Launch))
+      (files (slice u8))
+      (changed (slice u8))
+      (checksum (slice u8))) unit
+    (uses linux (write s) (read files changed checksum))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (for i 0 2
+        (body
+          (let audit (select (== i 0) "audit" "audit --status"))
+          (let original (audit-pair s (args audit files)))
+          (require s (same original (audit-pair s (args audit changed))) changed)
+          (let compiler (compile-mode (select (== i 0) "dev" "build")))
+          (for variant 0 2
+            (body
+              (let inputs (select (== variant 0) files changed))
+              (checked-provider s compiler inputs "" "@/workload")
+              (execute s "@/workload --check" 0)
+              (require s (same s.output (join checksum "\n")) inputs)))))
+
+      (return unit)))
+
+  (fn benchmark-swaps (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let libraries (module-files "bench/blade/lib"))
+      (let (mut manifest) (Cursor (load "bench/blade/checksums.txt")))
+      (let (mut swaps) (Cursor (load "test/runner/fixtures/benchmark.bodies")))
+      (let (mut cases) (Cursor (load "test/runner/fixtures/benchmark.cases")))
+      (let (mut leaves) (type (slice u8) (split (ref swaps) 64)))
+      (let (mut bodies) (type (slice u8) ""))
+      (for i 0 8
+        (body
+          (let (mut row) (Cursor (split (ref manifest) 10)))
+          (let bench (next-item (ref row)))
+          (let file (join bench ".blade"))
+          (let (mut plan) (Cursor (split (ref swaps) 10)))
+          (need (and (same bench (next-item (ref plan))) (== (len row.data) 16)) bench)
+          (let original (join "bench/blade/" (join (next-item (ref plan)) ".blade")))
+          (let name (next-item (ref plan)))
+          (let code (source original))
+          (let replacement (split (ref swaps) 64))
+          (let body-text (window replacement 0 (- (len replacement) 1)))
+          (save
+            (path s "@/alternate.blade")
+            (replace-function-body code name body-text))
+          (let files
+            (args
+              (join "bench/blade/" file)
+              (args (join "bench/blade/native/" file) libraries)))
+          (let offset (find files original))
+          (need (< offset (len files)) original)
+          (let changed (replace-bytes files offset (len original) "@/alternate.blade"))
+          (benchmark-check s files changed row.data)
+          (while (> (len plan.data) 0)
+            (decreases (len plan.data))
+            (body
+              (set! leaves (join leaves (declaration code (next-item (ref plan)))))))
+
+          (set! leaves (join leaves (declaration code name)))
+          (set! bodies (join bodies (join name (join "\n" (join replacement "@")))))
+          (let (mut prior) (type (slice u8) ""))
+          (for fault 0 2
+            (body
+              (let (mut edit) (Cursor (split (ref cases) 10)))
+              (need
+                (and
+                  (same bench (split (ref edit) 124))
+                  (same name (split (ref edit) 124))) bench)
+              (let old (split (ref edit) 124))
+              (need (and (has body-text old) (not (same prior old))) name)
+              (set! prior old)))))
+
+      (need
+        (== (+ (len swaps.data) (len cases.data) (len manifest.data)) 0)
+        "unused benchmark cases")
+      (save (path s "@/reference.blade") (join leaves ")\n"))
+      (let model
+        "src/lex.blade bench/blade/lib/bits32.blade test/property/byte_trials.blade test/property/benchmark.blade")
+      (let (mut inputs) (Cursor bodies))
+      (let checks
+        (exercise-swap s
+          (SwapPlan "benchmark" "*"
+            (path s "@/reference.blade") "audit --status" "" "" model 8 16)
+          (ref inputs)))
+      (need (== (len inputs.data) 0) "unused benchmark replacement bodies")
+      (return checks)))
+
   (fn proving (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1553,7 +1682,8 @@
       (need (== (len bodies.data) 0) "unused replacement bodies")
       (let protocols (protocol-swaps s))
       (let ground (ground-swaps s))
-      (metric " swaps=" (+ count 8))
-      (metric " witness_checks=" (+ sort tree protocols ground))
+      (let benchmarks (benchmark-swaps s))
+      (metric " swaps=" (+ count 16))
+      (metric " witness_checks=" (+ sort tree protocols ground benchmarks))
       (let _ (write 1 "\n"))
       (return unit))))
