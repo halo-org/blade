@@ -1,6 +1,6 @@
 (module ExampleCases
   (export run-examples)
-  (import Process NativeTest LibraryCases Fixtures Trials Lex)
+  (import Process NativeTest LibraryCases Fixtures Trials Lex Workspace BootFiles)
 
   (const host (slice u8) "src/std/system/host.blade src/std/entry/host_linux.blade")
 
@@ -151,7 +151,7 @@
       (feed s program input 0)
       (return (require s (same s.output wanted) "stdout mismatch"))))
 
-  (fn stream (params (s (ref Launch))) u64
+  (fn stream (params (s (ref Launch)) (complete bool)) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
@@ -171,10 +171,14 @@
             (body
               (set! input (hex-bytes data.data))))
           (expect s "@/wc" input (join (split (ref row) 124) "\n"))
-          (expect s "@/sha256sum" input (join (split (ref row) 124) "\n"))
-          (expect s "@/b2sum" input (join row.data "\n"))
-          (set! checks (+ checks 3))))
+          (let sha (split (ref row) 124))
+          (when complete
+            (body
+              (expect s "@/sha256sum" input (join sha "\n"))
+              (expect s "@/b2sum" input (join row.data "\n"))))
+          (set! checks (+ checks (select complete 3 1)))))
 
+      (when (not complete) (body (return checks)))
       (expect s "@/nl" "" "")
       (expect s "@/hexdump" "" "")
       (let binary (hex-bytes "00ff090b0c0d0a5a"))
@@ -301,6 +305,160 @@
       (reject s (args command (args "@/leak" owner)) 23 "private record representation")
       (return checks)))
 
+  (struct Lesson
+    (name (slice u8))
+    (file (slice u8))
+    (method (slice u8))
+    (deps (slice u8))
+    (client u64)
+    (controls u64))
+
+  (fn validated
+    (params (s (ref Launch)) (compiler (slice u8)) (files (slice u8)) (dest (slice u8)))
+    unit
+    (uses linux (write s) (read compiler files dest))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (build-image s (args compiler files) dest)
+      (verify-both s dest 0)))
+
+  (fn positive
+    (params (s (ref Launch)) (lesson Lesson) (compiler (slice u8)) (client (slice u8)))
+    unit
+    (uses linux (write s) (read lesson compiler client))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let (mut expected) (type (slice u8) ""))
+      (let (mut original) (type (slice u8) ""))
+      (for choice 0 2
+        (body
+          (let source-file (select (== choice 0) lesson.file "@/alternate.blade"))
+          (let wc (same lesson.name "wc"))
+          (let program (select wc "@/wc" "@/native"))
+          (validated s compiler (args source-file lesson.deps) program)
+          (let executable (fetch s program))
+          (if (== choice 0)
+            (body
+              (set! original executable))
+            (body
+              (need (not (same original executable)) "unchanged teaching ELF")))
+          (cond
+            (on wc
+              (body
+                (let _ (stream s false))
+                (store s "@/exposed.blade"
+                  (changed
+                    (fetch s source-file) "(export app)" "(export Counts count app)"))
+                (validated s compiler "--std @/exposed.blade test/property/wc.blade"
+                  "@/suite")
+                (quiet s "@/suite" 0)))
+            (on (same lesson.name "fizzbuzz")
+              (body
+                (execute s program 0)
+                (if (== choice 0)
+                  (body
+                    (set! expected (snapshot s.output)))
+                  (body
+                    (require s (same expected s.output) "changed FizzBuzz lines")))
+                (validated s compiler
+                  (args "--std" (args source-file "@/replay.blade")) "@/suite")
+                (quiet s "@/suite" 0)))
+            (body
+              (quiet s program 0)))
+          (validated s compiler (args "--std" (args source-file client)) "@/clean")
+          (quiet s "@/clean" 0)
+          (quiet s "@/clean --hex -" 0)
+          (quiet s "@/clean --hex a" 2)
+          (quiet s "@/clean --hex gg" 2)))
+
+      unit))
+
+  (fn exercise (params (s (ref Launch)) (lesson Lesson)) u64
+    (uses linux (write s) (read lesson))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let name lesson.name)
+      (let code (fetch s (join "@/" (join name ".body"))))
+      (let variant (path s "@/alternate.blade"))
+      (let original (source lesson.file))
+      (save variant
+        (replace-function-body original lesson.method (window code 0 (- (len code) 1))))
+      (canonical s variant)
+      (let alternate (source variant))
+      (need (not (same original.data alternate.data)) name)
+      (let stock (args lesson.file lesson.deps))
+      (let surface (audit-pair s (args "audit" stock)))
+      (let claims (audit-pair s (args "audit --status" stock)))
+      (let swapped (args "@/alternate.blade" lesson.deps))
+      (need (same surface (audit-pair s (args "audit" swapped))) name)
+      (need (same claims (audit-pair s (args "audit --status" swapped))) name)
+      (let template "test/property/teaching.blade")
+      (store s "@/client.blade"
+        (changed
+          (load template) "Client u64 0"
+          (args "Client u64" (digits-of lesson.client))))
+      (let support
+        (select (same name "meter") "examples/wc.blade" "examples/meter/meter.blade"))
+      (let client (args "@/client.blade" support))
+      (let cases (load "test/runner/fixtures/teaching.cases"))
+      (let (mut probes) 0)
+      (for tier 0 2
+        (body
+          (let compiler
+            (args (compile-mode (select (== tier 0) "dev" "build")) "--nonfunc"))
+          (positive s lesson compiler client)
+          (let (mut rows) (Cursor cases))
+          (let (mut controls) 0)
+          (while (> (len rows.data) 0)
+            (decreases (len rows.data))
+            (body
+              (let (mut row) (Cursor (split (ref rows) 10)))
+              (when (same (split (ref row) 124) name)
+                (body
+                  (let before (split (ref row) 124))
+                  (let after (split (ref row) 124))
+                  (store s "@/bad.blade"
+                    (edit-source alternate lesson.method before after))
+                  (let inputs (args "@/bad.blade" lesson.deps))
+                  (when (== tier 0)
+                    (body
+                      (need (same surface (audit-pair s (args "audit" inputs))) before)
+                      (need
+                        (same claims (audit-pair s (args "audit --status" inputs)))
+                        before)))
+                  (validated s compiler inputs "@/faulty")
+                  (validated s compiler (args "--std @/bad.blade" client) "@/mutant")
+                  (let removed (verify-witness s name row.data))
+                  (set! probes (+ probes removed 1))
+                  (set! controls (+ controls 1))))))
+
+          (need (== controls lesson.controls) name)))
+
+      (+ probes 1)))
+
+  (fn teaching (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (fixtures s "test/runner/fixtures/teaching.bodies")
+      (store s "@/replay.blade"
+        (join
+          (load "test/runner/host_replay.fixture")
+          (load "test/runner/host_fizzbuzz.fixture")))
+      (let wc (exercise s (Lesson "wc" "examples/wc.blade" "count" host 0 6)))
+      (let deps (args "src/std/encoding/io.blade src/std/entry/stream.blade" host))
+      (let fizz
+        (exercise s (Lesson "fizzbuzz" "examples/fizzbuzz.blade" "app" deps 1 6)))
+      (let meter
+        (exercise s
+          (Lesson "meter" "examples/meter/meter.blade" "tick"
+            "examples/meter/main.blade" 2 5)))
+      (+ wc fizz meter)))
+
   (fn run-examples (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -315,7 +473,7 @@
         (decreases (len modes.data))
         (body
           (set! checks (+ checks (programs s (next-item (ref modes)))))
-          (set! checks (+ checks (stream s)))))
+          (set! checks (+ checks (stream s true)))))
 
       (build-image s
         (args
@@ -326,4 +484,5 @@
       (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
       (set! checks (+ checks 6 (meter s)))
       (need (>= checks 210) "example coverage")
+      (set! checks (+ checks (teaching s)))
       (return (report-counts "example_checks" checks true)))))
