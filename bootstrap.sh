@@ -13,20 +13,21 @@ fi
 decode() (
     set -f
     IFS=$(printf ' \t\v\f\r')
-    digits=
+    digits= operands=
     while IFS= read -r line || [ -n "$line" ]; do
         for group in ${line%%#*}; do
             case $group in *[!0-9A-Fa-f]*) echo 'invalid hex seed' >&2; exit 1;; esac
             digits=$digits$group
             while [ "${#digits}" -ge 2 ]; do
                 tail=${digits#??}
-                set -- "$@" "0x${digits%"$tail"}"
+                operands="$operands 0x${digits%"$tail"}"
                 digits=$tail
             done
         done
     done
-    [ -z "$digits" ] && [ "$#" -gt 0 ] || { echo 'incomplete hex seed' >&2; exit 1; }
-    octets=$(printf '\\0%03o' "$@")
+    [ -z "$digits" ] && [ -n "$operands" ] || { echo 'incomplete hex seed' >&2; exit 1; }
+    # Split the validated 0xNN words once instead of rebuilding "$@" per byte.
+    octets=$(printf '\\0%03o' $operands)
     printf '%b' "$octets"
 )
 executable() {
