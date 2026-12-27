@@ -148,7 +148,35 @@ plan "$rows" '(meta source Base "base.blade" (and (flag simd) (cpu avx2))) (meta
 assert grep -q '^source Base .*base.blade$' "$tmp/fast"
 printf '%s\n' '(module Base (export n) (import) (const n u64 8))' >"$d/other.blade"
 reject 'Incompatible provider exports' check --manifest "$m" --all-rows
+assert grep -Fxq "  = expected signature from $d/other.blade" "$tmp/err"
+assert grep -Fxq "  = found signature in $d/base.blade" "$tmp/err"
+assert grep -Fxq '    (const n u64 8)' "$tmp/err"
+assert grep -Fxq '    (const n u64 7)' "$tmp/err"
+assert test "$(grep -Fxc '                 ^' "$tmp/err")" -eq 2
+printf '(module Base (export) (import) (const n u64 7))\n' >"$d/other.blade"
+reject 'Incompatible provider exports' audit --manifest "$m" --all-rows
+assert grep -Fxq '    <end of exports>' "$tmp/err"
+interface() {
+    printf '(module Base (export %s) (import) (fn %s (params (x %s)) u64 (bounds (stack 64) (steps 128)) (spec (ensures (%s result x))) (body (return x))))\n' "$1" "$1" "$2" "$3"
+}
+interface echo u64 matches >"$d/other.blade"
+different() {
+    interface "$@" >"$d/base.blade"
+    reject 'Incompatible provider exports' check --manifest "$m" --all-targets
+    assert grep -Fq '(fn echo (params (x u64)) u64 (spec (ensures (matches result x)))' "$tmp/err"
+    assert grep -Fq "(fn $1 (params (x $2)) u64 (spec (ensures ($3 result x)))" "$tmp/err"
+}
+different send u64 matches
+different echo u32 matches
+different echo u64 related
+for file in base other; do
+    printf '(module Base (export n) (import) (const n (slice u8) "%2048s"))\n' "$file" >"$d/$file.blade"
+done
+reject 'Incompatible provider exports' check --manifest "$m" --all-rows
+assert grep -Fq -- "--> $d/base.blade:1:9" "$tmp/err"
+printf '(module Base (export n) (import) (const n u64 7))\n' >"$d/base.blade"
 bad 'ambiguous provider' "$base (meta source Base \"other.blade\" true)"
+assert grep -Fq "normal: $d/base.blade and $d/other.blade" "$tmp/err"
 bad 'duplicate source path' "$base $base"
 bad 'Missing provider' "$entry"
 bad 'cyclic manifest' '(meta source P "platforms.blade" true)'
