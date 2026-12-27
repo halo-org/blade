@@ -1,6 +1,8 @@
 (module Opt
-  (export Step Proc lookup optimize first-edge is-edge)
-  (import Mir)
+  (export Step Proc ShiftImmediate lookup optimize first-edge is-edge)
+  (import Check Mir)
+
+  (const ShiftImmediate u64 34)
 
   (struct Step
     (op u64)
@@ -56,13 +58,13 @@
       (requires (< i (len code)))
       (ensures
         (== result (successor code i target))
-        (implies result (!= (field (at code i) op) 27))))
+        (implies result (!= (field (at code i) op) Opcode.Return))))
 
     (body
       (let t (at code i))
-      (when (== t.op 25) (body (return (== t.a target))))
-      (when (== t.op 27) (body (return false)))
-      (return (or (== (+ i 1) target) (and (== t.op 24) (== t.b target))))))
+      (when (== t.op Opcode.Jump) (body (return (== t.a target))))
+      (when (== t.op Opcode.Return) (body (return false)))
+      (return (or (== (+ i 1) target) (and (== t.op Opcode.Branch) (== t.b target))))))
 
   (fn first-edge (params (code (slice Inst)) (end u64) (target u64)) u64
     (uses (read code))
@@ -97,19 +99,21 @@
       (when (not g.verified) (body (return unit)))
       (let code g.code)
       (when (or (>= (- g.end 5) 2) (> g.end (len code))) (body (return unit)))
-      (let j (+ 1 (u64 (== (field (at code 1) op) 23))))
+      (let j (+ 1 (u64 (== (field (at code 1) op) Opcode.Block))))
       (when (!= g.end (+ j 4)) (body (return unit)))
       (for k 0 2
         (invariant (<= k 2))
         (body
           (let param (ref (at code (+ j k))))
-          (when (or (!= param.op 1) (!= param.a k)) (body (return unit)))))
+          (when (or (!= param.op Opcode.Parameter) (!= param.a k))
+            (body
+              (return unit)))))
 
       (let v (ref (at code (+ j 2))))
       (let ret (ref (at code (+ j 3))))
-      (when (>= (- v.op 3) 3) (body (return unit)))
+      (when (>= (- v.op Opcode.Add) 3) (body (return unit)))
       (when (or (!= v.a j) (!= v.b (+ j 1))) (body (return unit)))
-      (when (or (!= ret.op 27) (!= ret.a (+ j 2))) (body (return unit)))
+      (when (or (!= ret.op Opcode.Return) (!= ret.a (+ j 2))) (body (return unit)))
       (set! t.op v.op)
       (set! t.a (field (at p.code t.b) a))
       (set! t.b (field (at p.code (+ t.b 1)) a))
@@ -124,45 +128,52 @@
 
     (body
       (let plan p.plan)
-      (let s (ref (at plan i)))
-      (let op s.op)
-      (when (< (- op 3) 3)
+      (let step (ref (at plan i)))
+      (let op step.op)
+      (when (< (- op Opcode.Add) 3)
         (body
-          (let a (ref (at plan s.a)))
-          (let b (ref (at plan s.b)))
-          (when (and (== a.op 2) (== b.op 2))
+          (let a (ref (at plan step.a)))
+          (let b (ref (at plan step.b)))
+          (when (and (== a.op Opcode.Literal) (== b.op Opcode.Literal))
             (body
               (let x a.imm)
               (let y b.imm)
               (let max 0xffffffffffffffff)
               (var safe bool (>= x y))
-              (when (== op 3) (body (set! safe (<= x (- max y)))))
-              (when (== op 5) (body (set! safe (or (== y 0) (<= x (/ max y))))))
+              (when (== op Opcode.Add) (body (set! safe (<= x (- max y)))))
+              (when (== op Opcode.Multiply)
+                (body
+                  (set! safe (or (== y 0) (<= x (/ max y))))))
               (when safe
                 (body
-                  (when (== op 3) (body (set! s.imm (+ x y))))
-                  (when (== op 4) (body (set! s.imm (- x y))))
-                  (when (== op 5) (body (set! s.imm (* x y))))
-                  (set! s.op 2)))))
-          (let m b.imm)
-          (when (and (and (== s.op 5) (== b.op 2)) (and (> m 0) (== (& m (- m 1)) 0)))
+                  (when (== op Opcode.Add) (body (set! step.imm (+ x y))))
+                  (when (== op Opcode.Subtract) (body (set! step.imm (- x y))))
+                  (when (== op Opcode.Multiply) (body (set! step.imm (* x y))))
+                  (set! step.op Opcode.Literal)))))
+          (let factor b.imm)
+          (when
+            (and
+              (and (== step.op Opcode.Multiply) (== b.op Opcode.Literal))
+              (and (> factor 0) (== (& factor (- factor 1)) 0)))
             (body
-              (var k u64 0)
-              (while (> (>> m k) 1)
-                (decreases (- 63 k))
+              (var shift u64 0)
+              (while (> (>> factor shift) 1)
+                (decreases (- 63 shift))
                 (body
-                  (set! k (+ k 1))))
+                  (set! shift (+ shift 1))))
 
-              (set! s.op 34)
-              (set! s.imm k)))))
-      (for j (+ s.block 1) i
+              (set! step.op ShiftImmediate)
+              (set! step.imm shift)))))
+      (for j (+ step.block 1) i
         (invariant (<= j i))
         (body
-          (let t (ref (at plan j)))
+          (let prior (ref (at plan j)))
           (when
-            (and (and (== t.op s.op) (== t.imm s.imm)) (and (== t.a s.a) (== t.b s.b)))
+            (and
+              (and (== prior.op step.op) (== prior.imm step.imm))
+              (and (== prior.a step.a) (== prior.b step.b)))
             (body
-              (set! s.root t.root)
+              (set! step.root prior.root)
               (return unit)))))
 
       (return unit)))
@@ -182,6 +193,8 @@
       (set! s.live true)
       (when (> use s.last) (body (set! s.last use)))
       (return again)))
+
+  (const OperandCounts u64 0x40058436aaaaaaaa)
 
   (fn demand (params (p (ref Proc))) unit
     (uses (write p))
@@ -204,25 +217,25 @@
               (set! i (- i 1))
               (let s (ref (at p.plan i)))
               (let op s.op)
-              (when (and (== op 25) (< s.a header)) (body (set! header s.a)))
+              (when (and (== op Opcode.Jump) (< s.a header)) (body (set! header s.a)))
               (when (and (== pass 0) (>= i header))
                 (body
-                  (when (== op 2) (body (set! s.lift true)))
-                  (when (and (>= op 10) (<= op 18))
+                  (when (== op Opcode.Literal) (body (set! s.lift true)))
+                  (when (and (>= op Opcode.BitAnd) (<= op Opcode.GreaterEqual))
                     (body
                       (set! s.lift
                         (and
-                          (== (field (at p.code s.a) op) 1)
-                          (== (field (at p.code s.b) op) 1)))))))
-              (when (and s.live (>= op 3))
+                          (== (field (at p.code s.a) op) Opcode.Parameter)
+                          (== (field (at p.code s.b) op) Opcode.Parameter)))))))
+              (when (and s.live (>= op Opcode.Add))
                 (body
-                  (let count (& (>> 0x40058436aaaaaaaa (* 2 (- op 3))) 3))
+                  (let count (& (>> OperandCounts (* 2 (- op Opcode.Add))) 3))
                   (when (> count 0) (body (set! again (or (mark p.plan s.a i) again))))
                   (when (> count 1) (body (set! again (or (mark p.plan s.b i) again))))
                   (when (> count 2)
                     (body
                       (set! again (or (mark p.plan s.aux i) again))))
-                  (when (== op 22)
+                  (when (== op Opcode.Invoke)
                     (body
                       (let args (u64 s.aux))
                       (for j 0 args
@@ -261,21 +274,34 @@
           (let t (at p.code i))
           (let s (ref (at p.plan i)))
           (let op t.op)
-          (when (or (== op 0) (> op 33)) (body (return false)))
-          (when (< (- t.ty 6) 4) (body (return false)))
-          (when (== op 23) (body (set! block i)))
+          (when (or (== op Opcode.Invalid) (> op Opcode.Argument))
+            (body
+              (return false)))
+          (when (< (- t.ty ValueType.I8) 4) (body (return false)))
+          (when (== op Opcode.Block) (body (set! block i)))
           (put p.plan i
             (Step op t.a t.b t.aux 0 i i 0 0 0 block 0
-              (and (<= op 28) (or (not release) (and (>= op 21) (!= op 26)))) false))
-          (when (== op 2) (body (set! s.imm (| (u64 t.a) (<< (u64 t.b) 32)))))
-          (when (== op 22)
+              (and
+                (<= op Opcode.Assume)
+                (or (not release) (and (>= op Opcode.Store) (!= op Opcode.Phi))))
+              false))
+          (when (== op Opcode.Literal)
+            (body
+              (set! s.imm (| (u64 t.a) (<< (u64 t.b) 32)))))
+          (when (== op Opcode.Invoke)
             (body
               (when (> t.aux 6) (body (return false)))
               (when release (body (call inline-small fs p i)))))
-          (when (and release (and (>= op 2) (<= op 18))) (body (call simplify p i)))
-          (when (and (== op 1) (>= t.a 3)) (body (set! p.flow true)))
-          (when (== s.op 22) (body (set! p.flow true)))
-          (when (and (>= op 24) (<= op 26)) (body (set! p.flow true)))))
+          (when (and release (and (>= op Opcode.Literal) (<= op Opcode.GreaterEqual)))
+            (body
+              (call simplify p i)))
+          (when
+            (or
+              (and (== op Opcode.Parameter) (>= t.a 3))
+              (== s.op Opcode.Invoke)
+              (and (>= op Opcode.Branch) (<= op Opcode.Phi)))
+            (body
+              (set! p.flow true)))))
 
       (when release (body (call demand p)))
       (return true))))

@@ -1,7 +1,7 @@
 (module X64
   (export Buffer byte fixed le patch rel simd encode relocate mov reg-op step-reg
     preserve alu-op setcc-op)
-  (import Mir Opt)
+  (import Check Mir Opt)
 
   (struct Buffer
     (data (mut-slice u8))
@@ -124,6 +124,44 @@
           (return unit)))
       (return (patch o pc (- (+ 4294967296 target) (+ pc 4)) 4))))
 
+  (const X86Escape u64 0xf)
+
+  (const X86Rex u64 0x40)
+
+  (const X86RexB u64 0x41)
+
+  (const X86RexW u64 0x48)
+
+  (const X86Push u64 0x50)
+
+  (const X86Operand16 u64 0x66)
+
+  (const X86Below u64 0x72)
+
+  (const X86NoCarry u64 0x73)
+
+  (const X86Immediate8 u64 0x83)
+
+  (const X86FrameDisp32 u64 0x85)
+
+  (const X86Move u64 0x89)
+
+  (const X86Register u64 0xc0)
+
+  (const X86Vex3 u64 0xc4)
+
+  (const X86Call u64 0xe8)
+
+  (const X86Jump u64 0xe9)
+
+  (const X86PackedXor u64 0xef)
+
+  (const X86PackedSub32 u64 0xfa)
+
+  (const X86PackedAdd32 u64 0xfe)
+
+  (const X86Group5 u64 0xff)
+
   (fn simd (params (o (ref Buffer)) (avx bool) (opcode u64) (dst u64) (a u64) (b u64))
     bool
     (uses (write o))
@@ -139,22 +177,26 @@
 
     (body
       (when (>= (| dst (| a b)) 16) (body (return false)))
-      (when (not (or (== opcode 254) (or (== opcode 250) (== opcode 239))))
+      (when
+        (not
+          (or
+            (== opcode X86PackedAdd32)
+            (or (== opcode X86PackedSub32) (== opcode X86PackedXor))))
         (body
           (return false)))
       (let hi (+ (* 4 (>> dst 3)) (>> b 3)))
       (if avx
         (body
-          (call byte o 196)
+          (call byte o X86Vex3)
           (call byte o (- 225 (* hi 32)))
           (call byte o (+ 5 (* 8 (- 15 a)))))
         (body
           (when (!= dst a) (body (return false)))
-          (call byte o 102)
-          (when (!= hi 0) (body (call byte o (+ 64 hi))))
-          (call byte o 15)))
+          (call byte o X86Operand16)
+          (when (!= hi 0) (body (call byte o (+ hi X86Rex))))
+          (call byte o X86Escape)))
       (call byte o opcode)
-      (call byte o (+ 192 (+ (* 8 (& dst 7)) (& b 7))))
+      (call byte o (+ (+ (* 8 (& dst 7)) (& b 7)) X86Register))
       (return (not o.error))))
 
   (fn reg-op (params (o (ref Buffer)) (opcode u64) (dst u64) (src u64)) unit
@@ -165,9 +207,9 @@
       (ensures (or o.error (rex-w-modrm o opcode dst src))))
 
     (body
-      (call byte o (+ (+ (* (>> src 3) 4) (>> dst 3)) 72))
+      (call byte o (+ (+ (* (>> src 3) 4) (>> dst 3)) X86RexW))
       (call byte o opcode)
-      (return (byte o (+ (+ (* (& src 7) 8) (& dst 7)) 192)))))
+      (return (byte o (+ (+ (* (& src 7) 8) (& dst 7)) X86Register)))))
 
   (fn step-reg (params (o (ref Buffer)) (r u64) (wide bool) (sub bool) (n u64)) unit
     (uses (write o))
@@ -177,14 +219,14 @@
       (ensures (or o.error (increment-mod-width r wide sub n))))
 
     (body
-      (let rex (+ (+ (>> r 3) (* (u64 wide) 8)) 64))
-      (when (!= rex 64) (body (call byte o rex)))
-      (let rm (+ (& r 7) 192))
+      (let rex (+ (+ (>> r 3) (* (u64 wide) 8)) X86Rex))
+      (when (!= rex X86Rex) (body (call byte o rex)))
+      (let rm (+ (& r 7) X86Register))
       (when (== n 1)
         (body
-          (call byte o 255)
+          (call byte o X86Group5)
           (return (byte o (+ (* (u64 sub) 8) rm)))))
-      (call byte o 131)
+      (call byte o X86Immediate8)
       (call byte o (+ (* (u64 sub) 40) rm))
       (return (byte o n))))
 
@@ -203,8 +245,8 @@
           (when restore (body (set! r (- 15 i))))
           (when (!= (& mask (<< 1 r)) 0)
             (body
-              (when (>= r 8) (body (call byte o 65)))
-              (call byte o (+ (+ (& r 7) (* (u64 restore) 8)) 80))))))
+              (when (>= r 8) (body (call byte o X86RexB)))
+              (call byte o (+ (+ (& r 7) (* (u64 restore) 8)) X86Push))))))
 
       (return unit)))
 
@@ -216,7 +258,7 @@
       (ensures (or o.error (copy-reg dst src))))
 
     (body
-      (return (reg-op o 137 dst src))))
+      (return (reg-op o X86Move dst src))))
 
   (fn stack-op (params (o (ref Buffer)) (load bool) (r u64) (id u64) (offset u64)) unit
     (uses (write o))
@@ -226,9 +268,9 @@
       (ensures (or o.error (access-frame-slot id offset load r))))
 
     (body
-      (call byte o (+ (* (>> r 3) 4) 72))
-      (call byte o (+ (* (u64 load) 2) 0x89))
-      (call byte o (+ (* (& r 7) 8) 133))
+      (call byte o (+ (* (>> r 3) 4) X86RexW))
+      (call byte o (+ (* (u64 load) 2) X86Move))
+      (call byte o (+ (* (& r 7) 8) X86FrameDisp32))
       (return (le o (- (+ offset 4294967296) (* id 16)) 4))))
 
   (fn transfer (params (o (ref Buffer)) (p (ref Proc)) (id u64) (reg u64) (load bool))
@@ -262,7 +304,7 @@
         (invariant (<= i p.end))
         (body
           (let s (ref (at p.plan i)))
-          (when (and s.live (or (< s.op 21) (== s.op 34)))
+          (when (and s.live (or (< s.op Opcode.Store) (== s.op ShiftImmediate)))
             (body
               (var slot u64 0)
               (while (and (< slot 4) (> (at last slot) i))
@@ -287,15 +329,21 @@
     (body
       (return (le o (+ cc 0x0b0f0200) 4))))
 
+  (const GroupOneFields u64 0x1ffffe300005000)
+
+  (const UnsignedConditions u64 0x376254)
+
+  (const SignedConditions u64 0xdfec54)
+
   (fn alu-op (params (op u64)) u64
     (bounds (stack 40) (steps 128))
     (spec
       (ensures (== result (group-one-opcode-or-zero op))))
 
     (body
-      (when (> op 18) (body (return 0)))
-      (let ext (& (>> 0x1ffffe300005000 (* 3 op)) 7))
-      (when (and (== ext 0) (!= op 3)) (body (return 0)))
+      (when (> op Opcode.GreaterEqual) (body (return 0)))
+      (let ext (& (>> GroupOneFields (* 3 op)) 7))
+      (when (and (== ext 0) (!= op Opcode.Add)) (body (return 0)))
       (return (+ (* ext 8) 1))))
 
   (fn setcc-op (params (op u64) (signed bool)) u64
@@ -305,9 +353,9 @@
       (ensures (== result (comparison-setcc op signed))))
 
     (body
-      (var codes u64 0x376254)
-      (when signed (body (set! codes 0xdfec54)))
-      (return (| (& (>> codes (* (- op 13) 4)) 15) 0x90))))
+      (var codes u64 UnsignedConditions)
+      (when signed (body (set! codes SignedConditions)))
+      (return (| (& (>> codes (* (- op Opcode.Equal) 4)) 15) 0x90))))
 
   (fn binary (params (o (ref Buffer)) (op u64) (checked bool)) unit
     (uses (write o))
@@ -319,18 +367,18 @@
     (body
       (let alu (alu-op op))
       (when (!= alu 0) (body (call reg-op o alu 0 1)))
-      (when (== op 5) (body (call le o 0xe1f748 3)))
-      (when (and checked (<= op 5)) (body (call guard o 115)))
-      (when (or (== op 6) (== op 7))
+      (when (== op Opcode.Multiply) (body (call le o 0xe1f748 3)))
+      (when (and checked (<= op Opcode.Multiply)) (body (call guard o X86NoCarry)))
+      (when (or (== op Opcode.Divide) (== op Opcode.Remainder))
         (body
           (when checked (body (call le o 0x0b0f0275c98548 7)))
           (call le o 0xf1f748d231 5)
-          (when (== op 7) (body (call mov o 0 2)))))
-      (when (or (== op 8) (== op 9))
+          (when (== op Opcode.Remainder) (body (call mov o 0 2)))))
+      (when (or (== op Opcode.ShiftLeft) (== op Opcode.ShiftRight))
         (body
           (when checked (body (call le o 0x0b0f027240f98348 8)))
-          (call le o (+ 0xe0d348 (<< (- op 8) 19)) 3)))
-      (when (>= op 13)
+          (call le o (+ 0xe0d348 (<< (- op Opcode.ShiftLeft) 19)) 3)))
+      (when (>= op Opcode.Equal)
         (body
           (call le o (+ 0xc0b60f48c0000f (<< (setcc-op op false) 8)) 7)))
       (return unit)))
@@ -355,7 +403,7 @@
         (invariant (<= j end))
         (body
           (let phi (ref (at plan j)))
-          (when (!= phi.op 26) (body (return unit)))
+          (when (!= phi.op Opcode.Phi) (body (return unit)))
           (when (== j (+ target 1)) (body (set! first (first-edge p.code end target))))
           (when phi.live
             (body
@@ -381,21 +429,21 @@
         (body
           (call le o 0x8d3b48 3)
           (call le o (- 4294967304 (* 16 s.a)) 4)
-          (call guard o 114)))
-      (if (== s.op 21)
+          (call guard o X86Below)))
+      (if (== s.op Opcode.Store)
         (body
           (let ty (field (at p.code s.aux) ty))
           (call transfer o p s.aux 2 true)
-          (when (== ty 2) (body (return (le o 0x081488 3))))
-          (when (== ty 3) (body (return (le o 0x48148966 4))))
-          (when (== ty 4) (body (return (le o 0x881489 3))))
-          (when (== ty 5) (body (return (le o 0xc8148948 4)))))
+          (when (== ty ValueType.U8) (body (return (le o 0x081488 3))))
+          (when (== ty ValueType.U16) (body (return (le o 0x48148966 4))))
+          (when (== ty ValueType.U32) (body (return (le o 0x881489 3))))
+          (when (== ty ValueType.U64) (body (return (le o 0xc8148948 4)))))
         (body
           (let ty (field (at p.code i) ty))
-          (when (== ty 2) (body (return (le o 0x0804b60f48 5))))
-          (when (== ty 3) (body (return (le o 0x4804b70f48 5))))
-          (when (== ty 4) (body (return (le o 0x88048b 3))))
-          (when (== ty 5) (body (return (le o 0xc8048b48 4))))))
+          (when (== ty ValueType.U8) (body (return (le o 0x0804b60f48 5))))
+          (when (== ty ValueType.U16) (body (return (le o 0x4804b70f48 5))))
+          (when (== ty ValueType.U32) (body (return (le o 0x88048b 3))))
+          (when (== ty ValueType.U64) (body (return (le o 0xc8048b48 4))))))
       (set! o.error true)
       (return unit)))
 
@@ -408,7 +456,7 @@
     (body
       (return (& (>> 0x981267 (* 4 slot)) 15))))
 
-  (fn row (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
+  (fn encode-step (params (o (ref Buffer)) (p (ref Proc)) (i u64)) unit
     (uses (write o) (write p))
     (bounds (stack 424) (steps 4194304))
     (spec
@@ -420,9 +468,9 @@
       (let op s.op)
       (let a s.a)
       (let b s.b)
-      (when (== op 1)
+      (when (== op Opcode.Parameter)
         (body
-          (let pair (>= (field (at p.code i) ty) 10))
+          (let pair (>= (field (at p.code i) ty) ValueType.Slice))
           (when (>= (+ a (u64 pair)) 6)
             (body
               (set! o.error true)
@@ -430,29 +478,29 @@
           (call mov o 0 (arg-reg a))
           (call transfer o p i 0 false)
           (when pair (body (call stack-op o false (arg-reg (+ a 1)) i 8)))))
-      (when (== op 2)
+      (when (== op Opcode.Literal)
         (body
           (call le o 0xb848 2)
           (call le o s.imm 8)))
-      (when (and (>= op 3) (<= op 18))
+      (when (and (>= op Opcode.Add) (<= op Opcode.GreaterEqual))
         (body
           (call transfer o p a 0 true)
           (call transfer o p b 1 true)
           (call binary o op (not p.release))))
-      (when (== op 34)
+      (when (== op ShiftImmediate)
         (body
           (call transfer o p a 0 true)
           (call le o (+ 0xe0c148 (<< s.imm 24)) 4)))
-      (when (or (== op 19) (== op 21)) (body (call memory o p i)))
-      (when (== op 20) (body (call stack-op o true 0 a 8)))
-      (when (== op 22)
+      (when (or (== op Opcode.Load) (== op Opcode.Store)) (body (call memory o p i)))
+      (when (== op Opcode.Length) (body (call stack-op o true 0 a 8)))
+      (when (== op Opcode.Invoke)
         (body
           (var slot u64 0)
           (for j 0 s.aux
             (invariant (<= j 6))
             (body
               (let arg (field (at p.plan (+ b j)) a))
-              (let pair (>= (field (at p.code arg) ty) 10))
+              (let pair (>= (field (at p.code arg) ty) ValueType.Slice))
               (when (>= (+ slot (u64 pair)) 6)
                 (body
                   (set! o.error true)
@@ -461,33 +509,39 @@
               (when pair (body (call stack-op o true (arg-reg (+ slot 1)) arg 8)))
               (set! slot (+ (+ slot 1) (u64 pair)))))
 
-          (call byte o 232)))
-      (when (== op 24)
+          (call byte o X86Call)))
+      (when (== op Opcode.Branch)
         (body
           (call edge-copy o p i b)
           (call edge-copy o p i (+ i 1))
           (call transfer o p a 0 true)
           (call le o 0x840fc08548 5)))
-      (when (== op 25)
+      (when (== op Opcode.Jump)
         (body
           (call edge-copy o p i a)
-          (call byte o 233)))
-      (when (or (== op 22) (or (== op 24) (== op 25)))
+          (call byte o X86Jump)))
+      (when (or (== op Opcode.Invoke) (or (== op Opcode.Branch) (== op Opcode.Jump)))
         (body
           (set! s.patch o.used)
           (call le o 0 4)))
-      (when (== op 26) (body (call stack-op o true 0 i 8)))
-      (when (or (and (>= op 2) (<= op 20)) (or (== op 22) (or (== op 26) (== op 34))))
+      (when (== op Opcode.Phi) (body (call stack-op o true 0 i 8)))
+      (when
+        (or
+          (and (>= op Opcode.Literal) (<= op Opcode.Length))
+          (or (== op Opcode.Invoke) (or (== op Opcode.Phi) (== op ShiftImmediate))))
         (body
           (call transfer o p i 0 false)))
-      (when (== op 28)
+      (when (== op Opcode.Assume)
         (body
           (call transfer o p a 0 true)
           (call le o 0x0b0f0275c08548 7)))
-      (when (== op 27)
+      (when (== op Opcode.Return)
         (body
-          (when (== a 0) (body (call le o 0xc031 2)))
-          (when (!= a 0) (body (call transfer o p a 0 true)))
+          (if (== a 0)
+            (body
+              (call le o 0xc031 2))
+            (body
+              (call transfer o p a 0 true)))
           (call le o 0xc3c9 2)))
       (return unit)))
 
@@ -515,17 +569,20 @@
             (invariant (<= i end))
             (body
               (let s (ref (at plan i)))
-              (let pre (or (== s.op 1) s.lift))
+              (let pre (or (== s.op Opcode.Parameter) s.lift))
               (when (== pre (== phase 0))
                 (body
-                  (when (and (== s.op 23) (> i 1))
+                  (when (and (== s.op Opcode.Block) (> i 1))
                     (body
                       (let prev (field (at plan (- i 1)) op))
-                      (when (or (== prev 26) (or (< prev 24) (> prev 27)))
+                      (when
+                        (or
+                          (== prev Opcode.Phi)
+                          (or (< prev Opcode.Branch) (> prev Opcode.Return)))
                         (body
                           (call edge-copy o p (- i 1) i)))))
                   (set! s.pc o.used)
-                  (when s.live (body (call row o p i)))
+                  (when s.live (body (call encode-step o p i)))
                   (set! s.stop o.used)))))))
 
       (set! p.tail o.used)
@@ -545,12 +602,16 @@
         (body
           (let s (ref (at plan i)))
           (let op s.op)
-          (when (== op 22)
+          (when (== op Opcode.Invoke)
             (body
               (let id (lookup fs s.a))
               (when (>= id (len fs)) (body (return false)))
               (call rel o s.patch (field (at fs id) base))))
-          (when (== op 24) (body (call rel o s.patch (field (at plan s.b) pc))))
-          (when (== op 25) (body (call rel o s.patch (field (at plan s.a) pc))))))
+          (when (== op Opcode.Branch)
+            (body
+              (call rel o s.patch (field (at plan s.b) pc))))
+          (when (== op Opcode.Jump)
+            (body
+              (call rel o s.patch (field (at plan s.a) pc))))))
 
       (return (not o.error)))))

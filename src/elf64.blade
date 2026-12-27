@@ -2,6 +2,16 @@
   (export link manifest header)
   (import Mir Opt X64)
 
+  (const StartupBytes u64 141)
+
+  (const LoadFileSize u64 96)
+
+  (const LoadMemorySize u64 104)
+
+  (const EntryCall u64 128)
+
+  (const ManifestMagic u64 0x31565442)
+
   (fn header (params (o (ref Buffer))) unit
     (uses (write o))
     (bounds (stack 152) (steps 32768))
@@ -10,7 +20,7 @@
       (ensures (== o.used (min 141 (len o.data))) (or o.error (== o.used 141))))
 
     (body
-      (when (< (len o.data) 141)
+      (when (< (len o.data) StartupBytes)
         (body
           (set! o.error true)
           (set! o.used (len o.data))
@@ -21,21 +31,23 @@
         (fixed o
           "0000000000000000 0000400000000000 0000400000000000 0000000000000000 0000000000000000 0010000000000000 488b3c24 48ffcf e800000000 89c7 b8e7000000 0f05"))))
 
-  (fn prepare (params (fs (mut-slice Proc)) (entry u64) (release bool)) bool
-    (uses (write fs))
+  (fn prepare (params (procedures (mut-slice Proc)) (entry u64) (release bool)) bool
+    (uses (write procedures))
     (bounds (stack 600) (steps 17179869184))
     (spec
-      (requires (< entry (len fs)) (<= (len fs) 64))
-      (ensures (implies result (closed-reachable-set fs entry))))
+      (requires (< entry (len procedures)) (<= (len procedures) 64))
+      (ensures (implies result (closed-reachable-set procedures entry))))
 
     (body
-      (let n (len fs))
+      (let n (len procedures))
       (for i 0 n
         (invariant (<= i n))
         (body
-          (let f (ref (at fs i)))
-          (when (or (not f.verified) (!= (lookup fs f.node) i)) (body (return false)))
-          (when (not (optimize fs f release)) (body (return false)))
+          (let f (ref (at procedures i)))
+          (when (or (not f.verified) (!= (lookup procedures f.node) i))
+            (body
+              (return false)))
+          (when (not (optimize procedures f release)) (body (return false)))
           (set! f.live (== i entry))))
 
       (var queue (array u8 64))
@@ -46,81 +58,84 @@
         (invariant (<= used n))
         (decreases (- n next))
         (body
-          (let f (ref (at fs (at queue next))))
+          (let f (ref (at procedures (at queue next))))
           (set! next (+ next 1))
           (for j 1 f.end
             (invariant (<= j f.end))
             (body
               (let s (ref (at f.plan j)))
-              (when (== s.op 22)
+              (when (== s.op Opcode.Invoke)
                 (body
-                  (let callee (lookup fs s.a))
+                  (let callee (lookup procedures s.a))
                   (when (>= callee n) (body (return false)))
-                  (when (not (field (at fs callee) live))
+                  (when (not (field (at procedures callee) live))
                     (body
-                      (set! (field (at fs callee) live) true)
+                      (set! (field (at procedures callee) live) true)
                       (put queue used callee)
                       (set! used (+ used 1))))))))))
 
       (return true)))
 
-  (fn link (params (fs (mut-slice Proc)) (entry u64) (release bool) (o (ref Buffer)))
+  (fn link
+    (params (procedures (mut-slice Proc)) (entry u64) (release bool) (o (ref Buffer)))
     bool
-    (uses (write fs o))
+    (uses (write procedures o))
     (bounds (stack 696) (steps 274877906944))
     (spec
-      (requires (verified-program fs) (< (len o.data) 2147483648))
+      (requires (verified-program procedures) (< (len o.data) 2147483648))
       (ensures
         (buffer-bounded o)
         (implies result
           (all
-            (static-rx-elf o entry fs)
-            (< entry (len fs))
-            (<= (len fs) 64)
+            (static-rx-elf o entry procedures)
+            (< entry (len procedures))
+            (<= (len procedures) 64)
             (>= o.used 141)
             (elf-load-sizes o 96 104 o.used)))))
 
     (body
-      (let n (len fs))
+      (let n (len procedures))
       (set! o.used 0)
       (set! o.error false)
-      (when (or (>= entry n) (> (len fs) 64)) (body (return false)))
-      (when (not (prepare fs entry release)) (body (return false)))
+      (when (or (>= entry n) (> (len procedures) 64)) (body (return false)))
+      (when (not (prepare procedures entry release)) (body (return false)))
       (call header o)
       (for i 0 n
         (invariant (<= i n))
         (body
-          (let f (ref (at fs i)))
+          (let f (ref (at procedures i)))
           (when (and f.live (not (encode o f))) (body (return false)))))
 
-      (call patch o 96 o.used 8)
-      (call patch o 104 o.used 8)
-      (call rel o 128 (field (at fs entry) base))
+      (call patch o LoadFileSize o.used 8)
+      (call patch o LoadMemorySize o.used 8)
+      (call rel o EntryCall (field (at procedures entry) base))
       (for i 0 n
         (invariant (<= i n))
         (body
-          (let f (ref (at fs i)))
-          (when (and f.live (not (relocate o f fs))) (body (return false)))))
+          (let f (ref (at procedures i)))
+          (when (and f.live (not (relocate o f procedures))) (body (return false)))))
 
       (return (not o.error))))
 
-  (fn manifest (params (fs (slice Proc)) (entry u64) (o (ref Buffer)) (m (ref Buffer)))
+  (fn manifest
+    (params (procedures (slice Proc)) (entry u64) (o (ref Buffer)) (m (ref Buffer)))
     bool
-    (uses (read fs o) (write m))
+    (uses (read procedures o) (write m))
     (bounds (stack 168) (steps 268435456))
     (spec
-      (requires (static-rx-elf o entry fs) (disjoint o m) (<= o.used 2097152))
+      (requires (static-rx-elf o entry procedures) (disjoint o m) (<= o.used 2097152))
       (ensures
         (buffer-bounded m)
-        (implies result (and (exact-image-witness m fs o) (>= m.used (+ 16 o.used))))))
+        (implies result
+          (and (exact-image-witness m procedures o) (>= m.used (+ 16 o.used))))))
 
     (body
       (set! m.used 0)
       (set! m.error false)
-      (call le m 0x31565442 4)
+      (call le m ManifestMagic 4)
       (call le m o.used 4)
-      (call le m (field (at fs entry) node) 4)
-      (call le m (len fs) 4)
+      (call le m (field (at procedures entry) node) 4)
+      (call le m (len procedures) 4)
       (when (or m.error (> o.used (- (len m.data) m.used)))
         (body
           (set! m.error true)
@@ -132,11 +147,11 @@
           (put m.data (+ m.used i) (at o.data i))))
 
       (set! m.used (+ m.used n))
-      (set! n (len fs))
+      (set! n (len procedures))
       (for i 0 n
         (invariant (<= i n))
         (body
-          (let f (ref (at fs i)))
+          (let f (ref (at procedures i)))
           (call le m f.node 4)
           (call le m f.obligations 4)
           (if f.live
