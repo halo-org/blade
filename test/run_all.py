@@ -18,7 +18,7 @@ def suites(bench):
     # A missing mandatory suite must be reported as a failure, not skipped.
     for stage in ('hex0', 'asm0', 'lisp0', 'grammar', 'boot', 'bootstrap'):
         extra = ['--bench'] if bench and stage in ('grammar', 'bootstrap') else []
-        yield stage, [sys.executable, TEST / f'test_{stage}.py', *extra]
+        yield stage, [sys.executable, TEST / 'reference' / f'test_{stage}.py', *extra]
     yield 'cli_native', [TEST / 'test_cli_native.sh']
     # Let make overlap independent compilations on a cold quick run.
     targets = ['check', 'bench'] if bench else ['-j4', 'check']

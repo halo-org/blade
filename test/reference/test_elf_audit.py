@@ -4,7 +4,6 @@ from pathlib import Path
 import struct
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from native_cli import ROOT, checked, header, workspace
 from test_hex0 import bootstrap, write_exe
 

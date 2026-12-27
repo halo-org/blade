@@ -1,4 +1,4 @@
-"""Native Lisp0: python3 test/test_lisp0.py [--build DIR]."""
+"""Native Lisp0: python3 test/reference/test_lisp0.py [--build DIR]."""
 from pathlib import Path
 import random
 import re
