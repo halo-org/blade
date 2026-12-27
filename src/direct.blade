@@ -96,6 +96,9 @@
     (pure-roots u64)
     (boundary u64)
     (effects bool)
+    (strict-audit bool)
+    (audit-kind u8)
+    (audit-gap u32)
     (flow (mut-slice u32))
     (catches (mut-slice Catch))
     (tags u64)
@@ -15231,7 +15234,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (write c tokens marks p))
-    (bounds (stack 281608) (steps 2131680367910895690))
+    (bounds (stack 281576) (steps 2131680369521507210))
 
     (body
       (let o c.out)
@@ -15301,10 +15304,7 @@
                               (call text o (word c (+ d 1)))))))
 
                       (call byte o 10)))))))
-          (var status u64 0)
-          (when report
-            (body
-              (set! status (emit-clauses c (equal (argv 2) "--strict")))))
+          (when report (body (call emit-clauses c)))
           (let report-end o.used)
           (for i 0 c.count
             (body
@@ -15318,9 +15318,7 @@
               (set! m (next c m))))
 
           (when (and report (== p.count 0)) (body (set! o.used report-end)))
-          (let code (send-output o))
-          (when (!= code 0) (body (return code)))
-          (return status)))
+          (return (send-output c))))
       (return 0)))
 
   (struct Portable
@@ -15465,7 +15463,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 285664) (heap 63770624) (steps 17778241180115805200))
+    (bounds (stack 285632) (heap 63770624) (steps 17778241193000697459))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -15524,6 +15522,7 @@
       (when (!= (len view.source) 0) (body (return (portable-view c tokens view))))
       (var first u64 (- (argc) n))
       (let report (== first 3))
+      (set! c.strict-audit (and report (equal (argv 2) "--strict")))
       (var stop u64 (argc))
       (when (not inspect)
         (body
@@ -15612,6 +15611,7 @@
                           (call diag-write "Manifest row: ")
                           (call write-line p.name)
                           (return code)))
+                      (set! c.strict-audit false)
                       (set! status code)))
                   (when (< (+ i 1) p.stop) (body (call clear-row (ref row))))))
 
@@ -15695,11 +15695,12 @@
           (when (not (cache-finish c.memo c.cache-dir)) (body (return 8)))))
       (return 0)))
 
-  (fn send-output (params (o (ref Buffer))) u64
-    (uses linux (read o))
-    (bounds (stack 88) (steps 536870912))
+  (fn send-output (params (c (ref Driver))) u64
+    (uses linux (read c))
+    (bounds (stack 768) (steps 2147483648))
 
     (body
+      (let o c.out)
       (when o.error (body (return 9)))
       (var pos u64 0)
       (while (< pos o.used)
@@ -15709,7 +15710,21 @@
           (when (<= n 0) (body (return 2)))
           (set! pos (+ pos (u64 n)))))
 
-      (return 0)))
+      (let gap c.audit-gap)
+      (when (== gap 0) (body (return 0)))
+      (let k c.audit-kind)
+      (call diag-header-item 6 "unproved exported " (token-label (u32 k)) " clause")
+      (let mark (at c.evidence gap))
+      (var note (slice u8) "no replayable proof for this clause")
+      (when (== mark 3) (body (set! note "proved at some sites but not all")))
+      (when (and (== k 49) (== mark 0))
+        (body
+          (set! note "no caller evidence; include a caller in the audit")))
+      (when (== k TokInv)
+        (body
+          (set! note "audit does not check preservation; use 'build --invariants'")))
+      (call diag-node c gap note)
+      (return 6)))
 
   (fn text (params (o (ref Buffer)) (s (slice u8))) unit
     (uses (read s) (write o))
@@ -16236,7 +16251,7 @@
     (exports u64)
     (bounds-count u64))
 
-  (fn covered (params (c (ref Driver)) (id u64)) bool
+  (fn uncovered (params (c (ref Driver)) (id u64)) u64
     (uses (read c))
     (bounds (stack 112) (steps 1073741824))
 
@@ -16245,16 +16260,16 @@
       (while (< i (next c id))
         (decreases (- (next c id) i))
         (body
-          (when (and (!= (kind c i) 15) (!= (at c.evidence i) 1)) (body (return false)))
+          (when (and (!= (kind c i) TokAnd) (!= (at c.evidence i) 1)) (body (return i)))
           (set! i (next-conjunct c i))))
 
-      (return true)))
+      (return 0)))
 
   (fn show-clauses
     (params (c (ref Driver)) (list u64) (exported bool) (counts (ref ClauseCounts)))
     unit
     (uses (write c counts))
-    (bounds (stack 5456) (steps 281474976710656))
+    (bounds (stack 5464) (steps 281474976710656))
 
     (body
       (let o c.out)
@@ -16265,7 +16280,8 @@
         (body
           (call text o "  ")
           (call text o (word c list))
-          (if (covered c i)
+          (let gap (uncovered c i))
+          (if (== gap 0)
             (body
               (call text o " [proved] ")
               (set! counts.proved (+ counts.proved 1)))
@@ -16278,6 +16294,10 @@
                   (set! counts.unproved (+ counts.unproved 1))
                   (when (and exported (!= k 35))
                     (body
+                      (when (and c.strict-audit (== counts.exports 0))
+                        (body
+                          (set! c.audit-kind k)
+                          (set! c.audit-gap gap)))
                       (set! counts.exports (+ counts.exports 1))))))))
           (call compact c i)
           (set! i (next c i))))
@@ -16304,9 +16324,9 @@
 
       (return unit)))
 
-  (fn clause-view (params (c (ref Driver)) (strict bool)) u64
+  (fn clause-view (params (c (ref Driver))) u64
     (uses linux (write c))
-    (bounds (stack 221720) (steps 864691128455135232))
+    (bounds (stack 221704) (steps 864691128455135232))
 
     (body
       (let o c.out)
@@ -16345,16 +16365,14 @@
       (call bind-globals c)
       (call check-types c)
       (call preflight c)
-      (let status (emit-clauses c strict))
-      (let code (send-output o))
-      (when (!= code 0) (body (return code)))
-      (return status)))
+      (call emit-clauses c)
+      (return (send-output c))))
 
   (fn show-spec
     (params (c (ref Driver)) (spec-id u64) (exported bool) (counts (ref ClauseCounts)))
     unit
     (uses (write c counts))
-    (bounds (stack 5512) (steps 562949953421312))
+    (bounds (stack 5520) (steps 562949953421312))
 
     (body
       (var list u64 (+ spec-id 1))
@@ -16368,7 +16386,7 @@
 
   (fn open-report (params (c (ref Driver)) (counts (ref ClauseCounts))) unit
     (uses (write c counts))
-    (bounds (stack 5632) (steps 18014398509481984))
+    (bounds (stack 5640) (steps 18014398509481984))
 
     (body
       (let o c.out)
@@ -16389,7 +16407,7 @@
 
   (fn op-report (params (c (ref Driver)) (e u64) (counts (ref ClauseCounts))) unit
     (uses (write c counts))
-    (bounds (stack 5664) (steps 18014398509481984))
+    (bounds (stack 5672) (steps 18014398509481984))
 
     (body
       (let o c.out)
@@ -16423,9 +16441,9 @@
 
       (return unit)))
 
-  (fn emit-clauses (params (c (ref Driver)) (strict bool)) u64
+  (fn emit-clauses (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 5920) (steps 144115188075855872))
+    (bounds (stack 5928) (steps 144115188075855872))
 
     (body
       (let o c.out)
@@ -16497,12 +16515,11 @@
       (call show-count o " unproved_export_clauses=" counts.exports)
       (call show-count o " unproved_bounds=" counts.bounds-count)
       (call byte o 10)
-      (when (and strict (!= counts.exports 0)) (body (return 6)))
-      (return 0)))
+      (return unit)))
 
   (fn inspect-files (params (c (ref Driver)) (tokens (mut-slice Token)) (first u64)) u64
     (uses linux (write c tokens))
-    (bounds (stack 282120) (steps 2305843009213693952))
+    (bounds (stack 282072) (steps 2305843009213693952))
 
     (body
       (let o c.out)
@@ -16528,7 +16545,7 @@
                   (window c.nodes 1 (- c.count 1)) o.data))
               (when (== size 0) (body (return 9)))
               (set! o.used size)
-              (return (send-output o)))
+              (return (send-output c)))
             (body
               (if view
                 (body
@@ -16574,8 +16591,6 @@
               (when (not (public-view c m)) (body (call exit-group 4)))
               (set! m (next c m))))
 
-          (when (== first 3)
-            (body
-              (return (clause-view c (equal (argv 2) "--strict")))))
-          (return (send-output o))))
+          (when (== first 3) (body (return (clause-view c))))
+          (return (send-output c))))
       (return 0))))
