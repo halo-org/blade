@@ -23,6 +23,7 @@ TUNED := tuned.c $(CORE)
 PROGRAMS := byte_scan simd_dot quicksort sha256
 IMAGES := $(PROGRAMS:%=$(BUILD)/tuned-%.elf)
 BENCH := ../../bench/blade
+MODULES := $(addprefix ../../src/,lex.blade parse.blade check.blade mir.blade opt.blade x64.blade elf64.blade tval.blade)
 
 .DELETE_ON_ERROR:
 .PHONY: all check test bench sanitize clean tuned-images
@@ -72,12 +73,19 @@ tuned-images: | $(BUILD)
 	done
 
 sanitize: $(BUILD)/san $(FIXTURES) $(BUILD)/peak $(BUILD)/tuned-san tuned-images
-	$(BUILD)/tuned-san $(IMAGES)
+	$(BUILD)/tuned-san $(IMAGES) $(BUILD)/san.cases
 	python3 $(TEST) $(BUILD)/san $(BUILD)
 
 check: $(BUILD)/gcc $(BUILD)/clang $(BUILD)/tuned-gcc $(BUILD)/tuned-clang sanitize
-	$(BUILD)/tuned-gcc $(IMAGES)
-	$(BUILD)/tuned-clang $(IMAGES)
+	$(BUILD)/tuned-gcc $(IMAGES) $(BUILD)/gcc.cases
+	$(BUILD)/tuned-clang $(IMAGES) $(BUILD)/clang.cases
+	cmp $(BUILD)/gcc.cases $(BUILD)/clang.cases
+	cmp $(BUILD)/gcc.cases $(BUILD)/san.cases
+	$(BUILD)/compiler/blade1 --internal-dev $(MODULES) replay.blade -o $(BUILD)/replay-dev
+	$(BUILD)/compiler/blade_rel --internal-release $(MODULES) replay.blade -o $(BUILD)/replay-release
+	$(BUILD)/replay-dev <$(BUILD)/gcc.cases
+	$(BUILD)/replay-release <$(BUILD)/clang.cases
+	@echo tuned_replay=2
 	python3 $(TEST) $(BUILD)/gcc $(BUILD)
 	python3 $(TEST) $(BUILD)/clang $(BUILD)
 

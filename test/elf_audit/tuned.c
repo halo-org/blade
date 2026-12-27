@@ -59,7 +59,7 @@ static enum Result inspect(const Form *f, const uint8_t *p, unsigned left,
 static int controls(const Form *f, const uint8_t *p, unsigned n) {
     uint8_t edit[15];
     unsigned size;
-    if (n > sizeof edit) return 0;
+    if (n < 2 || n > sizeof edit) return 0;
     memcpy(edit, p, n);
     for (unsigned i = 0; i < n; ++i) {
         if (inspect(f,p,i,0,&size) != INVALID) return 0;
@@ -78,6 +78,8 @@ static int controls(const Form *f, const uint8_t *p, unsigned n) {
         if (inspect(f,p,n,bit(r),&size) != (used ? DEPENDENT : SAFE)) return 0;
         dependent += used;
     }
+    edit[0] = edit[1] = 0;
+    if (inspect(f,edit,n,0,&size) != INVALID) return 0;
     ++witnesses;
     return 1;
 }
@@ -105,9 +107,13 @@ static int feature_guard(const uint8_t *p, size_t n, unsigned mask) {
            secret.leak == SECRET_BRANCH && secret.leak_pc == 7;
 }
 
+/* replay.blade reads a header and the original ELF for each program. The
+   invalid two-byte prefix exists only in a private, non-executable copy. */
+typedef struct { uint64_t size, count, sites[36]; } Record;
+_Static_assert(sizeof(Record) == 304, "replay layout");
 static Image image;
 static uint8_t bytes[MAX_FILE+1];
-static int check(enum Program program, const char *path) {
+static int check(enum Program program, const char *path, FILE *tape) {
     FILE *fp = fopen(path,"rb");
     if (!fp) return 0;
     size_t n = fread(bytes,1,sizeof bytes,fp);
@@ -125,6 +131,7 @@ static int check(enum Program program, const char *path) {
         unsigned mask = program == SORT ? 1u << 16 : 1u << 29;
         if (end <= guard || end > stub || !feature_guard(bytes+guard,end-guard,mask)) return 0;
     }
+    Record record = {.size=n};
     for (size_t j = 0; j < sizeof forms / sizeof forms[0]; ++j) {
         const Form *f = &forms[j];
         if (f->program != program) continue;
@@ -138,6 +145,8 @@ static int check(enum Program program, const char *path) {
                 unsigned size;
                 if (inspect(f,bytes+pc,end-pc,0,&size) != SAFE) continue;
                 if (!controls(f,bytes+pc,size)) return 0;
+                if (record.count >= sizeof record.sites / sizeof record.sites[0]) return 0;
+                record.sites[record.count++] = pc;
                 ++hits;
             }
         }
@@ -146,16 +155,19 @@ static int check(enum Program program, const char *path) {
             return 0;
         }
     }
-    return 1;
+    return !tape || (fwrite(&record,sizeof record,1,tape) == 1 && fwrite(bytes,n,1,tape) == 1);
 }
 
 int main(int argc, char **argv) {
-    if (argc != PROGRAMS+1) return 1;
+    if (argc != PROGRAMS+1 && argc != PROGRAMS+2) return 1;
+    FILE *tape = NULL;
+    if (argc == PROGRAMS+2 && !(tape = fopen(argv[PROGRAMS+1],"wb"))) return 1;
     for (int i = 0; i < PROGRAMS; ++i)
-        if (!check(i,argv[i+1])) {
+        if (!check(i,argv[i+1],tape)) {
             fprintf(stderr,"invalid tuned fixture: %s\n",argv[i+1]);
             return 1;
         }
+    if (tape && fclose(tape)) return 1;
     printf("tuned_witnesses=%u instruction_bit_flips=%u truncated=%u labelled_addresses=%u feature_branches=%u\n",
            witnesses,altered,truncated,dependent,guards);
     return 0;
