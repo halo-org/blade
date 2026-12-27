@@ -89,6 +89,23 @@ for tier in boot dev release audited; do
     controls=$((controls+1))
 done
 
+# A loop selects tuned emission for the entire Release image.
+tier=release
+for arg in 3 Op.Add; do
+    cat >"$d/loop" <<EOF
+(module Arithmetic (export main) (import Tags)
+  (fn main (params) u64 (bounds (stack 128) (steps 2048))
+    (body (var x u8 0)
+          (for i 0 14 (body (set! x (+ x $arg))))
+          (when (== (& x $arg) $arg) (body (return 1)))
+          (return x))))
+EOF
+    compile "$d/loop" "$d/public"
+    if [ "$arg" = 3 ]; then cp "$d/image" "$d/reference"; fi
+done
+cmp "$d/image" "$d/reference" || fail 'loop tag differs from immediate operand'
+run 42
+
 # Resolve all actuals before binding the first parameter, also named Op.
 tag_proof() {
     cat >"$d/use" <<EOF
