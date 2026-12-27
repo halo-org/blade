@@ -103,14 +103,14 @@ common() {
     native sans_io 'sans-I/O closure' 'sans_io_schedules sans_io_checks sans_io_controls'
     run 'x86-64 ISA' 'checks negative_controls' ./test/blade/check_isa.sh --check
     run 'Multiboot2 image' checks ./examples/unikernel/check.sh build
-    run 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls
+    native "${1:-std}" 'standard library' 'sha_vectors slab_cycles ring_states permutations trace_pairs negative_controls
         hmac_rfc4231 hmac_extra_vectors hmac_tag_mutations hmac_trace_pairs
         hkdf_rfc5869 hkdf_prk_mutations hkdf_rejected_lengths hkdf_prefixes hkdf_trace_pairs
-        native_ct_scalar_verified native_ct_full_verified' ./test/blade/check_std.sh --built "$@"
+        native_ct_scalar_verified native_ct_full_verified'
 }
 
 core() {
-    common --require-ct
+    common std_full
     for field in $output; do
         case $field in native_ct_full_verified=*) printf '    standalone Dev subset: %s\n' "$field";; esac
     done
@@ -162,7 +162,7 @@ formats() {
         h2frame_invalid h2frame_verifications h2frame_controls'
     native sexpr 'streaming S-expressions' 'sexpr_images sexpr_step_controls sexpr_stack_controls'
     native html 'HTML fragments' 'html_images html_step_controls html_stack_controls html_controls'
-    check bytes 'byte slices' 'bytes_runs bytes_controls'
+    native bytes 'byte slices' 'bytes_runs bytes_controls'
     native blake2s 'BLAKE2s-256' 'blake2s_vectors blake2s_digest_mutations blake2s_trace_pairs
         blake2s_ct_images blake2s_step_controls blake2s_invalid_lengths'
 }
@@ -204,18 +204,18 @@ library() {
     native uri 'URI references' 'uri_runs uri_controls'
     native config 'bounded configuration' 'config_runs config_audits config_raw_bytes config_controls'
     native compress 'LZ77 blocks' 'compress_runs compress_audits compress_controls'
-    check sort_u64 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls'
+    native sort_u64 'bounded u64 sort' 'sort_u64_permutations sort_u64_audits sort_u64_controls'
 }
 
 collections() {
     native collections 'bounded collections' 'collection_runs collection_audits collection_controls'
-    check timer 'virtual clock and timers' 'timer_images timer_audits timer_controls'
-    check opaque 'opaque state' 'opaque_controls opaque_images'
+    native timer 'virtual clock and timers' 'timer_images timer_audits timer_controls'
+    native opaque 'opaque state' 'opaque_controls opaque_images'
     native trace 'structured trace ring' 'trace_positions trace_bit_flips trace_truncations trace_controls'
-    check btree 'ordered B-tree' 'btree_ops btree_audits btree_controls'
+    native btree 'ordered B-tree' 'btree_ops btree_audits btree_controls'
     native mux 'sans-IO stream mux' 'mux_splits mux_transfers mux_bad_frames mux_audits mux_controls'
-    check property 'property testing' 'property_checks property_replays property_rejected'
-    check bytering 'byte ring invariants' 'bytering_states bytering_audits bytering_controls'
+    native property 'property testing' 'property_checks property_replays property_rejected'
+    native bytering 'byte ring invariants' 'bytering_states bytering_audits bytering_controls'
 }
 
 system() {
@@ -240,7 +240,7 @@ caches() {
     native proof_cache 'proof cache' 'cache_checks cache_controls'
     run 'cache invalidation' 'cache_checks cache_controls' ./test/blade/check_cache.sh
     native cache_dag 'cache diamond DAG' 'dag_matches dag_vc_controls dag_bit_flips'
-    check scoreboard 'scoreboard schema' scoreboard_rows
+    native scoreboard 'scoreboard schema' scoreboard_rows
 }
 
 replay() {
@@ -280,7 +280,7 @@ compiler() {
     check diff_fuzz 'differential fuzzer' 'diff_batches diff_functions diff_runs diff_verifications'
     native middle 'middle pipelines' 'arithmetic_checks middle_pipelines middle_rejections boot_middle_matches'
     native proof 'proof replay' 'proof_checks boot_proof_matches proof_adapter_matches'
-    check compiler_units 'compiler units' \
+    native compiler_units 'compiler units' \
         'backend_checks boot_cli_cases boot_backend_runs
         backend_interface_checks library_checks digest_pairs byte_comparisons
         library_checked_replays library_precondition_rejections'
@@ -369,7 +369,8 @@ done
 if [ "${1:-}" = --full ]; then
     for suite in projections diagnostics cli_native cli_errors arm64 wasm_pure ct_verify proof_cache nonfunc seed lisp_boot contracts strict_corpus verify_seed \
         loops examples std_cli host cache_dag status_app sans_io \
-        seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self; do
+        seed_elf_audit grammar_table frontend_controls boot_erasure middle proof kernel_self \
+        std_full bytes sort_u64 timer opaque btree property bytering scoreboard compiler_units; do
         [ -f "$tmp/$suite.ran" ] || { echo "FAIL omitted $suite" >&2; exit 1; }
     done
     for table in test/runner/library.cases test/runner/crypto.cases test/runner/system.cases test/runner/optimizer.cases test/runner/language.cases; do

@@ -1,0 +1,412 @@
+(module ScoreboardCases
+  (export scoreboard)
+  (import Process NativeTest Workspace LibraryCases BootFiles RunnerTree Language
+    Fixtures)
+
+  (const columns
+    (slice u8)
+    "section,name,bytes,ms,checksum,samples,cpu,count,fixed_point,gcc_O3_ms,speedup,clang_Oz_bytes")
+
+  (fn compact (params (line (slice u8))) (slice u8)
+    (uses linux (read line))
+    (bounds (stack 2048) (heap 4096) (steps 1099511627776))
+
+    (body
+      (let bytes (mmap (len line)))
+      (var n u64 0)
+      (for i 0 (len line)
+        (body
+          (when (or (== i 0) (!= (at line i) 32) (!= (at line (- i 1)) 32))
+            (body
+              (put bytes n (at line i))
+              (set! n (+ n 1))))))
+
+      (return (window bytes 0 n))))
+
+  (fn timing (params (data (slice u8)) (integer bool)) unit
+    (uses linux (read data))
+    (bounds (stack 8192) (heap 4096) (steps 1099511627776))
+
+    (body
+      (var parts Cursor (Cursor data))
+      (let head (split (ref parts) 46))
+      (let n (decimal head))
+      (call need (same head (number n)) data)
+      (when integer (body (return (need (and (> n 0) (same head data)) data))))
+      (call need (== (len parts.data) 6) data)
+      (return (need (> (+ n (decimal parts.data)) 0) data))))
+
+  (fn field-value (params (actual (slice u8)) (wanted (slice u8)) (empty (slice u8)))
+    unit
+    (uses linux (read actual wanted empty))
+    (bounds (stack 16384) (heap 8192) (steps 36028797018963968))
+
+    (body
+      (when (same wanted "positive") (body (return (timing actual true))))
+      (when (same wanted "millis") (body (return (timing actual false))))
+      (let expected (select (same wanted "-") empty wanted))
+      (return
+        (need (same actual expected) (args "scoreboard field expected" expected)))))
+
+  (fn machine (params (line (slice u8)) (fields (slice u8)) (json bool) (last bool))
+    unit
+    (uses linux (read line fields))
+    (bounds (stack 65536) (heap 2097152) (steps 1152921504606846976))
+
+    (body
+      (var data Cursor (Cursor line))
+      (when json
+        (body
+          (call need (== (find line "  {") 0) line)
+          (set! data.data (rest line 3))))
+      (var keys Cursor (Cursor columns))
+      (var values Cursor (Cursor fields))
+      (for i 0 12
+        (body
+          (let key (split (ref keys) 44))
+          (let expected (next-item (ref values)))
+          (when json
+            (body
+              (let prefix (join "\"" (join key "\":")))
+              (call need (== (find data.data prefix) 0) line)
+              (set! data.data (rest data.data (len prefix)))))
+          (let sep (select (and json (== i 11)) 125 44))
+          (when (or json (!= i 11))
+            (body
+              (call need (has data.data (select (== sep 125) "}" ",")) line)))
+          (when (and (not json) (== i 11))
+            (body
+              (call need (not (has data.data ",")) line)))
+          (let field (split (ref data) sep))
+          (let quoted (and json (or (< i 2) (== i 6))))
+          (let value (select quoted (join "\"" (join expected "\"")) expected))
+          (call field-value field value (select json "null" ""))))
+
+      (return (need (same data.data (select (and json (not last)) "," "")) line))))
+
+  (fn row
+    (params
+      (rows (ref Cursor))
+      (format (slice u8))
+      (name (slice u8))
+      (value (slice u8))
+      (runs (slice u8))) unit
+    (uses linux (write rows) (read format name value runs))
+    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
+
+    (body
+      (var words Cursor (Cursor name))
+      (let kind (next-item (ref words)))
+      (let cold (same kind "bootstrap"))
+      (let compile (same kind "self_compile"))
+      (let timed (or compile (same kind "verify") (same kind "app_build")))
+      (let count (select (or (same kind "audit") (same kind "loc")) value "-"))
+      (let bytes (select (or timed (same kind "stage")) value "-"))
+      (let ms (select cold "positive" (select timed "millis" "-")))
+      (let samples (select cold "1" (select timed runs "-")))
+      (let line (split rows 10))
+      (let common (args bytes (args ms (args "-" samples))))
+      (when (same format "table")
+        (body
+          (var want Cursor (Cursor (args name (args count common))))
+          (var actual Cursor (Cursor (compact line)))
+          (for i 0 7
+            (body
+              (call field-value (next-item (ref actual)) (next-item (ref want)) "-")))
+
+          (return
+            (need
+              (and (== (len actual.data) 0) (!= (at line (- (len line) 1)) 32)) line))))
+      (let suffix
+        (args "unpinned" (args count (select compile "true - - -" "- - - -"))))
+      (return
+        (machine line
+          (args name (args common suffix))
+          (same format "json")
+          (same name "loc python")))))
+
+  (fn validate (params (s (ref Launch)) (format (slice u8)) (cache bool) (modules u64))
+    u64
+    (uses linux (read s format))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (var rows Cursor (Cursor s.output))
+      (let json (same format "json"))
+      (let table (same format "table"))
+      (let runs (select table "2" "1"))
+      (call need
+        (and (> (len s.output) 0) (== (at s.output (- (len s.output) 1)) 10))
+        "scoreboard final newline")
+      (let first (split (ref rows) 10))
+      (if table
+        (body
+          (call need
+            (same first
+              "Blade scoreboard  CPU: unpinned  Dev/Release fixed points: exact") first)
+          (call need
+            (same
+              (compact (split (ref rows) 10))
+              "section name count bytes ms checksum samples") "table header"))
+        (body
+          (call need (same first (select json "[" columns)) first)))
+      (call row (ref rows) format "bootstrap cold" "-" runs)
+      (var stages Cursor (Cursor "hex0 asm0 lisp0 blade0 blade1 blade_rel"))
+      (var seed u64 0)
+      (for i 0 6
+        (body
+          (let stage (next-item (ref stages)))
+          (let size (len (load (join "build/" stage))))
+          (call need (> size 0) stage)
+          (call row (ref rows) format (args "stage" stage) (number size) runs)
+          (when (< i 2) (body (set! seed (+ seed size))))))
+
+      (call row (ref rows) format "stage hex0+asm0" (number seed) runs)
+      (call row (ref rows) format "self_compile dev" (number (len (load dev))) runs)
+      (let raw (number (len (load release))))
+      (call row (ref rows) format "self_compile release" raw runs)
+      (when cache
+        (body
+          (call row (ref rows) format "self_compile release_cached" raw runs)))
+      (let checked (number (len (load (path s "@/checked")))))
+      (call row (ref rows) format "self_compile build" checked runs)
+      (call row (ref rows) format "verify build" checked runs)
+      (call row
+        (ref rows) format "app_build wc_mean_16"
+        (number (len (load (path s "@/wc")))) runs)
+      (call row (ref rows) format "audit total_src_loc" "positive" runs)
+      (call row (ref rows) format "audit modules" (number modules) runs)
+      (call row (ref rows) format "audit exported_contracts" "positive" runs)
+      (call row (ref rows) format "audit public_trust_view_lines" "positive" runs)
+      (call row (ref rows) format "audit spec_audit_lines" "positive" runs)
+      (let boot (count-lines (load "boot/boot.lisp")))
+      (call need (> boot 0) "boot lines")
+      (call row (ref rows) format "loc boot.lisp" (number boot) runs)
+      (var types Cursor (Cursor "blade lisp asm hex ebnf c h python"))
+      (for i 0 8
+        (body
+          (call row
+            (ref rows) format
+            (args "loc" (next-item (ref types))) "positive" runs)))
+
+      (when json
+        (body
+          (call need (same (split (ref rows) 10) "]") "scoreboard closing bracket")))
+      (call need (== (len rows.data) 0) "trailing scoreboard data")
+      (return (+ 27 (u64 cache)))))
+
+  (fn records (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (call build-image s
+        "build/blade_rel build --std bench/metrics.blade bench/blade/lib/timing.blade"
+        "@/metrics")
+      (call verify-both s "@/metrics" 0)
+      (call execute s "@/metrics median 8 4 1 4 7 5" 0)
+      (call require s (same s.output "5") "median")
+      (call execute s "@/metrics batch 16 2 100 124 200 248" 0)
+      (call require s (same s.output "0.000003") "batch")
+      (call execute s "@/metrics batch 16 1 9 8" 1)
+      (let cmd "@/metrics native native_build simd_dot 00000000c54602aa 123 1")
+      (let zero (hex-bytes "00"))
+      (let sample (join "simd_dot ms=0.000016 00000000c54602aa\n" zero))
+      (let ref-data
+        (join "simd_dot,gcc-O3,10,items/s,00000000c54602aa,0.000003,1.0,456,0\n" zero))
+      (call feed s (args cmd "yes") (join sample ref-data) 0)
+      (call need
+        (exact-line s.output
+          "native_build simd_dot 123 0.000016 00000000c54602aa 5 - 0.000003 0.188")
+        "metric record")
+      (call feed s "@/metrics render csv unpinned yes no" s.output 0)
+      (call need
+        (exact-line s.output
+          "native_build,simd_dot,123,0.000016,00000000c54602aa,5,unpinned,,,0.000003,0.188,")
+        "metric csv")
+      (let record "simd_dot ms=0.000001 00000000c54602aa")
+      (let eol (join "\n" zero))
+      (let single (join record eol))
+      (var bad Cursor
+        (Cursor
+          "other ms=0.000001|simd_dot ms=0.000000|simd_dot ms=01.234567|simd_dot ms=0.12345"))
+      (for i 0 8
+        (body
+          (var data (slice u8) record)
+          (cond
+            (on (== i 1) (body (set! data (join record "\n"))))
+            (on (== i 2) (body (set! data (join record (join "\n" eol)))))
+            (on (== i 3) (body (set! data (join single single))))
+            (on (>= i 4)
+              (body
+                (set! data (join (args (split (ref bad) 124) "00000000c54602aa") eol))))
+            (body))
+          (call feed s (args cmd "no") data 1)
+          (call require s (== (len s.output) 0) "malformed native record")))
+
+      (return unit)))
+
+  (fn stack-cuts (params (s (ref Launch)) (name (slice u8)) (scan bool)) unit
+    (uses linux (write s) (read name))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (body
+      (let wide (select scan "80" "40"))
+      (let narrow (select scan "56" "32"))
+      (let target (select scan "classify" "register_id"))
+      (let code (join "bench/blade/" (join name ".blade")))
+      (let driver (join "@/bench/blade/native/" (join name ".blade")))
+      (let files (args driver (module-files "bench/blade/lib")))
+      (let src (source code))
+      (call lower s src (function-id src target) "stack")
+      (call build-image s
+        (args "build/blade_rel --mode=dev @/short.blade" files) "@/wide")
+      (let message (args "native CFG peak requires" (args wide "bytes")))
+      (for j 0 2
+        (body
+          (call execute s (args (select (== j 0) dev release) "verify @/wide") 8)
+          (call require s (has s.errors message) message)))
+
+      (let exact (path s "@/exact.blade"))
+      (call save exact
+        (edit-source src target
+          (join "(stack " (join wide ")"))
+          (join "(stack " (join narrow ")"))))
+      (call build-image s
+        (args "build/blade_rel build @/exact.blade" files) "@/compact")
+      (call verify-both s "@/compact" 0)
+      (let tuned (source exact))
+      (call lower s tuned (function-id tuned target) "stack")
+      (return (save (path s (join "@/" code)) (load (path s "@/short.blade"))))))
+
+  (fn workloads (params (s (ref Launch)) (vars (slice u8)) (root (slice u8))) unit
+    (uses linux (write s) (read vars root))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (body
+      (call directory (path s "@/bench"))
+      (call directory (path s "@/bench/blade"))
+      (var files Cursor
+        (Cursor
+          "bench/run_native.sh bench/metrics.sh bench/metrics.blade bench/blade/checksums.txt bench/blade/mini_compile.blade"))
+      (for i 0 5
+        (body
+          (let file (next-item (ref files)))
+          (call save (path s (join "@/" file)) (load file))))
+
+      (call chmod-image (path s "@/bench/run_native.sh"))
+      (var dirs Cursor (Cursor "src bench/blade/native bench/blade/lib"))
+      (for i 0 3
+        (body
+          (let dir (next-item (ref dirs)))
+          (call link (join root dir) (path s (join "@/" dir)))))
+
+      (let native "@/bench/run_native.sh --trials 1 --workload")
+      (let checked (args native "mini_compile --checked"))
+      (for i 0 2
+        (body
+          (let mode (select (== i 0) "(raw" "(checked"))
+          (call execute-env s
+            (select (== i 0) (args native "mini_compile") checked) 0 vars)
+          (let pos (find s.output "Native: "))
+          (var rest-data Cursor (Cursor (rest s.output pos)))
+          (call require s (has (split (ref rest-data) 10) mode) mode)
+          (var rows Cursor (Cursor s.output))
+          (var matched bool false)
+          (while (> (len rows.data) 0)
+            (decreases (len rows.data))
+            (body
+              (var row-data Cursor (Cursor (compact (split (ref rows) 10))))
+              (when (same (next-item (ref row-data)) "mini_compile")
+                (body
+                  (call timing (next-item (ref row-data)) true)
+                  (call timing (next-item (ref row-data)) false)
+                  (call need
+                    (same row-data.data "c8e78958eef6414b") "mini_compile checksum")
+                  (set! matched true)))))
+
+          (call require s
+            (and matched (exact-line s.output "1/1 checksums verified"))
+            "native summary")))
+
+      (let file (path s "@/bench/blade/checksums.txt"))
+      (let sums (load file))
+      (call save file
+        (replacement sums "mini_compile c8e78958eef6414b"
+          "mini_compile 0000000000000000"))
+      (call execute-env s checked 1 vars)
+      (call require s
+        (and
+          (== (len s.output) 0)
+          (has s.errors "expected mini_compile 0000000000000000")) "checksum mismatch")
+      (call save file sums)
+      (call build-image s
+        (args
+          "build/blade_rel build bench/blade/byte_scan.blade bench/blade/native/byte_scan.blade"
+          (module-files "bench/blade/lib")) "@/scan")
+      (call verify-both s "@/scan" 0)
+      (for i 0 2
+        (body
+          (let scan (== i 0))
+          (let name (select scan "byte_scan" "mini_compile"))
+          (call stack-cuts s name scan)
+          (call execute-env s (args native (args name "--checked --compare-c")) 0 vars)
+          (call require s (has s.errors "native CFG peak requires") name)
+          (call require s
+            (exact-line (compact s.output) (args name "refused - - - -")) "refusal row")
+          (call require s
+            (exact-line s.output "0/1 checksums verified, 1 refused")
+            "refusal summary")))
+
+      (call save (path s "@/bench/blade/mini_compile.blade") "")
+      (call execute-env s checked 1 vars)
+      (return (require s (== (len s.output) 0) "table after compiler error"))))
+
+  (fn scoreboard (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let root (join (working-directory) "/"))
+      (let dir (path s "@/bin"))
+      (call directory dir)
+      (var tools Cursor (Cursor "mkdir rm chmod cmp mktemp cp cat dd grep ln wc"))
+      (while (> (len tools.data) 0)
+        (decreases (len tools.data))
+        (body
+          (let name (next-item (ref tools)))
+          (let system (join "/usr/bin/" name))
+          (call link
+            (select (artifact system false) (join "/bin/" name) system)
+            (join dir (join "/" name)))))
+
+      (let full (select (== (at dir 0) 47) dir (join root dir)))
+      (let vars
+        (join "PATH=" (join full (join "\nCPU=auto\nBLADE_REL=" (join root release)))))
+      (let files (module-files "src"))
+      (var names Cursor (Cursor files))
+      (var modules u64 0)
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (body
+          (call next-item (ref names))
+          (set! modules (+ modules 1))))
+
+      (call build-image s (args "build/blade_rel build" files) "@/checked")
+      (call execute s "build/blade1 verify @/checked" 0)
+      (call build-image s "@/checked build --std=LinuxHost examples/wc.blade" "@/wc")
+      (var rows u64 0)
+      (for i 0 5
+        (body
+          (let format (select (== i 4) "table" (select (== (% i 2) 0) "json" "csv")))
+          (let cache (>= i 2))
+          (let flags
+            (select
+              (== i 4) "2 --cache"
+              (args (select cache "1 --cache" "1") (join "--" format))))
+          (call execute-env s (args "./bench/scoreboard.sh --samples" flags) 0 vars)
+          (set! rows (+ rows (validate s format cache modules)))))
+
+      (call records s)
+      (call workloads s vars root)
+      (return (count-field "scoreboard_rows=" (+ rows 4))))))
