@@ -6364,9 +6364,9 @@
 
       (return 256)))
 
-  (fn shuffle-table (params (c (ref Driver)) (id u64) (table (mut-slice u8))) bool
+  (fn byte-table (params (c (ref Driver)) (id u64) (table (mut-slice u8))) bool
     (uses (read c) (write table))
-    (bounds (stack 3040) (steps 18014398509481984))
+    (bounds (stack 2648) (steps 18014398509481984))
 
     (body
       (let d (loop-helper c id))
@@ -6375,16 +6375,23 @@
         (body
           (return false)))
       (when (not (equal (word c (after-second c d)) "u8")) (body (return false)))
+      (when (!= (machine-policy c d) 0) (body (return false)))
       (let root (last-child c d))
       (when (> (- (next c root) root) 128) (body (return false)))
-      (var truth-table (array u8 256))
       (for i 0 256
         (invariant (<= i 256))
         (body
           (let v (byte-result c (at args 23) root i))
           (when (> v 255) (body (return false)))
-          (put truth-table i v)))
+          (put table i v)))
 
+      (return true)))
+
+  (fn shuffle-table (params (truth-table (slice u8)) (table (mut-slice u8))) bool
+    (uses (read truth-table) (write table))
+    (bounds (stack 184) (steps 1048576))
+
+    (body
       (for split 0 16
         (invariant (<= split 16))
         (body
@@ -6603,25 +6610,94 @@
       (call le o 0xd63948 3)
       (return top)))
 
+  (fn overlap-edge (params (c (ref Driver)) (source-size u64) (dest-size u64)) u64
+    (uses (write c))
+    (bounds (stack 192) (steps 65536))
+
+    (body
+      (let o c.out)
+      (call fixed o "4829c8 4805")
+      (call le o (- source-size 1) 4)
+      (call fixed o "4889c2 4881fa")
+      (call le o (- (+ source-size dest-size) 1) 4)
+      (return (jump c 0x820f))))
+
+  (fn lookup-loop
+    (params
+      (c (ref Driver))
+      (vars (slice u64))
+      (table (slice u8))
+      (n u64)
+      (slow (mut-slice u64))) u64
+    (uses (write c slow) (read vars table))
+    (bounds (stack 1240) (steps 17592186044416))
+
+    (body
+      (let o c.out)
+      (call mov o 1 0)
+      (for i 0 2
+        (body
+          (call location c (at vars (+ 23 i)) true)
+          (put slow (+ 2 i) (overlap-edge c 16 n))))
+
+      (call fixed o "4889f2 4889d0")
+      (put slow 6 (overlap-edge c n n))
+      (let skip (jump c 0xe9))
+      (let data (+ 0x400000 o.used))
+      (for i 0 256
+        (body
+          (call byte o (at table i))))
+
+      (call bind o skip)
+      (call fixed o "4889f2 4889d0 4805")
+      (call le o n 4)
+      (call fixed o "4889c1 4889d0")
+      (let top o.used)
+      (var width u64 1)
+      (when (== (& n 1) 0) (body (set! width 2)))
+      (when (== (& n 7) 0) (body (set! width 8)))
+      (for i 0 width
+        (body
+          (when (!= i 0) (body (call mov o 0 2)))
+          (call fixed o "0fb640")
+          (call byte o i)
+          (call fixed o "0fb6")
+          (call mark-site c 8)
+          (call byte o 0x80)
+          (call le o data 4)
+          (call fixed o "8807 4883efff")))
+
+      (call fixed o "4883ea")
+      (call byte o (- 256 width))
+      (call fixed o "4889d0 4839c8")
+      (return top)))
+
   (fn guarded-loop (params (c (ref Driver)) (id u64) (trips u64)) u64
     (uses (write c))
-    (bounds (stack 3632) (steps 36028797018963968))
+    (bounds (stack 3576) (steps 36028797018963968))
 
     (body
       (let root (last-child c id))
       (var vars (array u64 26))
       (var table (array u8 64))
+      (var values (array u8 256))
       (var lanes u64 0)
       (var count u64 trips)
       (var bytes u64 trips)
       (if (== (- (next c root) root) 8)
         (body
-          (when (or (not c.tuned) (!= (& trips 31) 0)) (body (return 0)))
+          (if c.tuned
+            (body
+              (when (!= (& trips 31) 0) (body (return 0))))
+            (body
+              (when (or (< trips 64) (> trips 1073741824)) (body (return 0)))))
           (put vars 8 (+ id 1))
           (when (not (fits c root "(body (put Y I (F (at X I))))" vars 0))
             (body
               (return 0)))
-          (when (not (shuffle-table c (at vars 5) table)) (body (return 0))))
+          (when (!= (machine-policy c c.current) 0) (body (return 0)))
+          (when (not (byte-table c (at vars 5) values)) (body (return 0)))
+          (when (and c.tuned (not (shuffle-table values table))) (body (return 0))))
         (body
           (set! lanes (groups c id root vars))
           (when (or (== lanes 0) (> trips 16777215)) (body (return 0)))
@@ -6670,12 +6746,16 @@
         (body
           (set! top (product-loop c vars lanes bytes)))
         (body
-          (call le o 0x3d48f02948f88948 8)
-          (call le o bytes 4)
-          (put slow 6 (jump c 0x820f))
-          (set! top (shuffle-loop o table))
-          (call le o 0xf981 2)
-          (call le o bytes 4)))
+          (if c.tuned
+            (body
+              (call le o 0x3d48f02948f88948 8)
+              (call le o bytes 4)
+              (put slow 6 (jump c 0x820f))
+              (set! top (shuffle-loop o table))
+              (call le o 0xf981 2)
+              (call le o bytes 4))
+            (body
+              (set! top (lookup-loop c vars values bytes slow))))))
       (call rel o (jump c 0x820f) top)
       (when dot
         (body
@@ -6771,7 +6851,7 @@
 
   (fn loop-version (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 3688) (steps 72057594037927936))
+    (bounds (stack 3632) (steps 72057594037927936))
 
     (body
       (when (or (not c.release) (or c.trace c.effects)) (body (return 0)))

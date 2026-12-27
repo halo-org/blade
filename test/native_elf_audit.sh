@@ -171,6 +171,65 @@ compile "$tmp/image" build "$tmp/input" "$tmp/swapped" \
     bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
 expect 7 "$tmp/image"
 
+# Compare the complete buffer to a forward scalar oracle on all byte values,
+# including backwards, in-place and write-ahead overlap. Exercise each unroll width.
+for limit in 256 257 260 261; do
+    # The lookup must not erase an assertion in an otherwise pure helper.
+    guard=
+    if [ "$limit" = 261 ]; then guard='(assert (!= v 173))'; fi
+    cat >"$tmp/input" <<BLADE
+(module Map (export main) (import)
+  (fn transform (params (x (slice u8)) (y (mut-slice u8))) unit
+    (uses (read x) (write y)) (bounds (stack 256) (steps 65536))
+    (body (for i 0 $limit (body (put y i (mark (at x i))))) (return unit)))
+  (fn mark (params (v u8)) u8 (bounds (stack 80) (steps 64))
+    (body $guard (let edge (<= (u8 (- v 247)) 12))
+      (return (| (u8 edge) (<< (u8 (== v 173)) 5)))))
+  (fn main (params) u64 (uses linux) (bounds (stack 2048) (steps 1048576))
+    (body
+      (var a (array u8 528)) (var b (array u8 528))
+      (for mode 0 4 (body
+        (for i 0 528 (body
+          (let v (u8 (+ 17 (* i 197)))) (put a i v) (put b i v)))
+        (let dst (select (== mode 0) (u64 266) mode))
+        (call transform (window a 2 (- $limit (u64 (== (argc) 2))))
+                        (window a dst (- $limit (u64 (== (argc) 3)))))
+        (for i 0 $limit (body
+          (let v (at b (+ i 2)))
+          (put b (+ i dst) (select (== v 173) (u8 32) (u8 (or (< v 4) (> v 246)))))))
+        (for i 0 528 (body (when (!= (at a i) (at b i)) (body (return 7)))))))
+      (return 0))))
+BLADE
+    compile "$tmp/good" build "$tmp/input"
+    audit_pair 0 "$tmp/good"
+    if [ -n "$guard" ]; then expect 255 "$tmp/good"; continue; fi
+    expect 0 "$tmp/good"
+    expect 255 "$tmp/good" short-x
+    expect 255 "$tmp/good" short-y only
+    # MOVZX from the input followed by MOVZX from the 256-byte table.
+    bytes_at 631 7 '\017\266\100\000\017\266\200'
+done
+
+# A handler can stop in the middle of the loop, before the current store.
+cat >"$tmp/input" <<'BLADE'
+(module Early (export main) (import)
+  (effect Map (op mark (params (v u8)) u8))
+  (fn transform (params (x (slice u8)) (y (mut-slice u8))) u64
+    (uses Map (read x) (write y)) (bounds (stack 256) (steps 65536))
+    (body (for i 0 256 (body (put y i (Map.mark (at x i))))) (return 0)))
+  (fn main (params) u64 (bounds (stack 2048) (steps 1048576))
+    (body (var x (array u8 256)) (var y (array u8 256)) (put x 129 3)
+      (let r (handle (transform x y) (with Map
+        (op mark (params (v u8)) u8
+          (body (when (== v 3) (body (escape 77))) (return 1))))))
+      (when (!= r 77) (body (return 8)))
+      (for i 0 256 (body (when (!= (at y i) (u8 (< i 129))) (body (return 9)))))
+      (return 0))))
+BLADE
+compile "$tmp/good" build "$tmp/input"
+audit_pair 0 "$tmp/good"
+expect 0 "$tmp/good"
+
 # Only the exact raw exit_group sequence can include UD2. The ordinary
 # epilogue is still checked even though the syscall does not return.
 cat >"$tmp/input" <<'BLADE'
