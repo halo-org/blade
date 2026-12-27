@@ -50,7 +50,10 @@ plain_tags() {
   (fn shadow (params) u64 (bounds (stack 256) (steps 512))
     (body (let Op (Box 10)) (return (classify Op.Add))))
   (fn main (params) u64 (bounds (stack 512) (steps 2048))
-    (body (return (+ (classify $1) (classify $2) (classify $3) (shadow) (classify Op.Named))))))
+    (body (var xs (array u8 6)) (put xs $2 $3)
+          (let tail (window xs $2 $2))
+          (when (or (!= (len tail) 3) (!= (at tail $1) 127)) (body (return 1)))
+          (return (+ (classify $1) (classify $2) (classify $3) (shadow) (classify Op.Named))))))
 EOF
 }
 plain_tags Op.Zero Op.Add Op.Max >"$d/tagged"

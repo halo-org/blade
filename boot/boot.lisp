@@ -331,7 +331,7 @@
   (let ((op (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48)))))
     (if op (le (second op) 4) (begin (scale 0xc06b48 n) (le 0xc80148 3))))))
 (define index-from (lambda (elem i)
-  (expr i) (le 0xd039485a59 5) (guard 0x83) ; pop base, count; cmp index, count
+  (typed 'u64 i) (le 0xd039485a59 5) (guard 0x83) ; pop base, count; cmp index, count
   (indexed (width elem)) elem))
 (define index-address (lambda (x) (index-from (push-sequence (effective (expr (second x)))) (third x))))
 ; Lisp0 already reads dotted names as symbols. Only expand expressions
@@ -355,7 +355,7 @@
 (install '(window) (lambda (x)
   (let ((base (effective (expr (second x)))))
     (let ((elem (push-sequence base)))
-      (expr (third x)) (byte 0x50) (expr (fourth x))
+      (typed 'u64 (third x)) (byte 0x50) (typed 'u64 (fourth x))
       (emit '(0x48 0x89 0xc2 0x59 0x58 0x5e 0x48 0x29 0xce)) (guard 0x82)
       (le 0xd63948 3) (guard 0x82)
       (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))))
