@@ -1,0 +1,267 @@
+(module GroundProperty
+  (export main)
+  (import Io Lex Parse Generators PropertyCli)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (fn digits (params (text (mut-slice u8)) (number u64)) u64
+    (uses (write text))
+
+    (body
+      (let (mut place) (type u64 10000000000000000000))
+      (let (mut width) (type u64 0))
+      (for i 0 20
+        (body
+          (when (or (>= number place) (== place 1))
+            (body
+              (set! (at text width) (+ 48 (% (/ number place) 10)))
+              (set! width (+ width 1))))
+          (set! place (/ place 10))))
+
+      width))
+
+  (fn formatted (params (number u64)) Comparison
+
+    (body
+      (let (mut expected) (type (array u8 20)))
+      (let width (digits expected number))
+      (let (mut guarded) (type (array u8 23)))
+      (for pass 0 3
+        (body
+          (let capacity (select (== pass 2) (u64 21) (+ (- width 1) pass)))
+          (for j 0 23
+            (body
+              (set! (at guarded j) (+ 180 j))))
+
+          (let count (u64-to-dec (window guarded 1 capacity) number))
+          (let wanted (select (== pass 0) (u64 0) width))
+          (when (!= wanted count) (body (return (Comparison wanted count))))
+          (for j 0 23
+            (body
+              (let byte
+                (select
+                  (and (> j 0) (<= j wanted))
+                  (u64 (at expected (- j 1)))
+                  (+ 180 j)))
+              (when (!= byte (at guarded j))
+                (body
+                  (return (Comparison byte (at guarded j)))))))))
+
+      (Comparison width width)))
+
+  (fn decimal-edges (params) unit
+
+    (body
+      (for i 0 65536
+        (body
+          (let check (formatted i))
+          (assert (== check.expected check.actual))))
+
+      (let (mut power) (type u64 1))
+      (for i 0 20
+        (body
+          (for delta 0 3
+            (body
+              (let check (formatted (+ (- power 1) delta)))
+              (assert (== check.expected check.actual))))
+
+          (when (< i 19) (body (set! power (* power 10))))))
+
+      (let largest (formatted 0xffffffffffffffff))
+      (assert (== largest.expected largest.actual))
+      unit))
+
+  (fn number-token (params (trace (slice u8)) (mode u64)) Comparison
+    (uses (read trace))
+
+    (body
+      (let (mut source) (type (array u8 11)))
+      (set! (at source 0) 32)
+      (set! (at source 1) (select (== mode 0) (u8 57) (u8 48)))
+      (set! (at source 2) 120)
+      (let start (+ 2 (u64 (== mode 2))))
+      (let count (len trace))
+      (assert (<= count 8))
+      (let (mut valid) (type bool (!= mode 1)))
+      (for j 0 count
+        (body
+          (let index (& (at trace j) 15))
+          (set! (at source (+ start j)) (at "0129aAfFgGXx.:/_" index))
+          (when (>= index (select (== mode 2) (u8 8) (u8 4)))
+            (body
+              (set! valid false)))))
+
+      (when (and (== mode 1) (== (at source 2) 120) (> count 1))
+        (body
+          (set! valid true)
+          (for j 1 count
+            (body
+              (when (>= (& (at trace j) 15) 8) (body (set! valid false)))))))
+      (let (mut tokens) (type (array Token 1)))
+      (let length (+ start count))
+      (let got (lex (window source 0 length) tokens))
+      (when (!= got (u64 valid)) (body (return (Comparison (u64 valid) got))))
+      (when valid
+        (body
+          (let token (at tokens 0))
+          (when (!= token.kind Tok.Integer)
+            (body
+              (return (Comparison Tok.Integer token.kind))))
+          (when (!= token.start 1) (body (return (Comparison 1 token.start))))
+          (return (Comparison (- length 1) token.size))))
+      (Comparison 0 0)))
+
+  (fn statement (params (kind u32)) bool
+
+    (body
+      (when (== kind Tok.Head) (body (return false)))
+      (let label (token-label kind))
+      (or
+        (matches-word label "assert")
+        (matches-word label "by")
+        (matches-word label "call")
+        (matches-word label "for")
+        (matches-word label "if")
+        (matches-word label "let")
+        (matches-word label "put")
+        (matches-word label "return")
+        (matches-word label "set!")
+        (matches-word label "var")
+        (matches-word label "when")
+        (matches-word label "while")
+        (matches-word label "cond")
+        (matches-word label "match")
+        (matches-word label "escape"))))
+
+  (fn compare (params (trace (slice u8))) Comparison
+    (uses (read trace))
+
+    (body
+      (let count (len trace))
+      (when (== count 0) (body (return (Comparison 0 0))))
+      (assert (<= count 8))
+      (let (mut number) (type u64 0))
+      (for i 0 count
+        (body
+          (let byte (at trace i))
+          (let want (statement byte))
+          (let got (is-statement byte))
+          (when (!= want got) (body (return (Comparison (u64 want) (u64 got)))))
+          (set! number (+ (* number 256) byte))))
+
+      (for mode 0 3
+        (body
+          (let token (number-token trace mode))
+          (when (!= token.expected token.actual) (body (return token)))))
+
+      (formatted number)))
+
+  (fn report (params (trace (slice u8))) u64
+    (uses linux (read trace))
+
+    (body
+      (let failure (compare trace))
+      (when (== failure.expected failure.actual) (body (return 0)))
+      (let hex "0123456789abcdef")
+      (let (mut text) (type (array u8 20)))
+      (let count (len trace))
+      (assert (<= count 8))
+      (for i 0 count
+        (body
+          (let byte (at trace i))
+          (set! (at text (* i 2)) (at hex (>> byte 4)))
+          (set! (at text (+ (* i 2) 1)) (at hex (& byte 15)))))
+
+      (report-text "error[E-PROPERTY]: ground --hex ")
+      (report-text (window text 0 (* count 2)))
+      (report-text " expected=")
+      (let width (digits text failure.expected))
+      (report-text (window text 0 width))
+      (report-text " actual=")
+      (let actual-width (digits text failure.actual))
+      (report-text (window text 0 actual-width))
+      (report-text "\n")
+      1))
+
+  (fn minimize (params (trace (mut-slice u8))) u64
+    (uses (write trace))
+
+    (body
+      (let (mut count) (type u64 (len trace)))
+      (assert (<= count 8))
+      (let (mut skip) (type u64 0))
+      (for trial 0 36
+        (body
+          (when (== skip count) (body (return count)))
+          (let removed (at trace skip))
+          (let end (u64 (- count 1)))
+          (assert (<= end 7))
+          (for j skip end
+            (body
+              (set! (at trace j) (at trace (+ j 1)))))
+
+          (let check (compare (window trace 0 end)))
+          (if (!= check.expected check.actual)
+            (body
+              (set! count end)
+              (set! skip 0))
+            (body
+              (for j skip end
+                (body
+                  (let slot (- end (- j skip)))
+                  (set! (at trace slot) (at trace (- slot 1)))))
+
+              (set! (at trace skip) removed)
+              (set! skip (+ skip 1))))))
+
+      (assert (== count skip))
+      count))
+
+  (fn replay (params (text (slice u8))) u64
+    (uses linux (read text))
+
+    (body
+      (when (matches-word text "-") (body (return (report ""))))
+      (let count (u64 (/ (len text) 2)))
+      (when (or (== count 0) (> count 8) (!= (* count 2) (len text))) (body (return 2)))
+      (assert (<= count 8))
+      (let (mut trace) (type (array u8 8)))
+      (for i 0 count
+        (body
+          (let byte (parse-u64-hex (window text (* i 2) 2)))
+          (when (not byte.ok) (body (return 2)))
+          (set! (at trace i) (u8 byte.value))))
+
+      (report (window trace 0 count))))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (when (and (== (argc) 3) (matches-word (argv 1) "--hex"))
+        (body
+          (return (replay (argv 2)))))
+      (when (!= (argc) 1) (body (return 2)))
+      (let (mut generator) (type Generator (Generator 0x123)))
+      (let (mut trace) (type (array u8 8)))
+      (let (mut size) (type u64 0))
+      (for i 0 512
+        (body
+          (when (== size 0)
+            (body
+              (gen-bytes (ref generator) trace)
+              (set! (at trace 0) (u8 i))
+              (let length (select (< i 256) (u64 8) (+ 1 (& (>> i 4) 7))))
+              (let check (compare (window trace 0 length)))
+              (when (!= check.expected check.actual) (body (set! size length)))))))
+
+      (when (!= size 0)
+        (body
+          (let final (minimize (window trace 0 size)))
+          (return (report (window trace 0 final)))))
+      (decimal-edges)
+      0)))
