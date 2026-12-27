@@ -154,9 +154,23 @@ cat >"$tmp/input" <<'BLADE'
       (return (run (window (view-as f32 x) 1 (select (== (argc) 2) 63 64))
                    (window (view-as f32 y) 1 (select (== (argc) 3) 63 64)))))))
 BLADE
+for end in 0x08 0x07 08; do
+    cat >"$tmp/load-$end" <<BLADE
+(module load8 (export load8) (import)
+  (fn load8 (params (a (slice f32)) (pos u64)) (vec f32 0x8)
+    (uses (read a)) (bounds (stack 256) (steps 512))
+    (body (var v (vec f32 0x08))
+      (for j 0x0 $end (body (put v j (at a (+ pos j))))) (return v))))
+BLADE
+done
+expect 3 "$compiler" build "$tmp/load-08" -o "$tmp/invalid" 2>"$tmp/invalid.err"
+grep -Fq 'leading zeros are not allowed' "$tmp/invalid.err"
 for mode in --mode=dev --mode=release build; do
     compile "$tmp/good" "$mode" "$tmp/input" bench/blade/lib/load8.blade \
         bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+    compile "$tmp/hex" "$mode" "$tmp/input" "$tmp/load-0x08" \
+        bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
+    cmp "$tmp/good" "$tmp/hex"
     expect 0 "$tmp/good"
     expect 255 "$tmp/good" short-x
     expect 255 "$tmp/good" short-y only
@@ -189,7 +203,7 @@ cat >"$tmp/shadow" <<'BLADE'
     (body (var v (vec f32 8))
       (for j 0 8 (body (put v j (at a (+ j j))))) (return v))))
 BLADE
-for helper in "$tmp/swapped" "$tmp/shadow"; do
+for helper in "$tmp/swapped" "$tmp/shadow" "$tmp/load-0x07"; do
     compile "$tmp/image" build "$tmp/input" "$helper" \
         bench/blade/lib/bits32.blade bench/blade/lib/splat8.blade
     expect 7 "$tmp/image"
