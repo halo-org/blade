@@ -51,7 +51,7 @@ select_roots() {
                     continue ;;
             esac
             printf '%s\n' "$line"
-        done <"examples/sans_io/$module.blade" >"$d/$module.blade"
+        done <"test/integration/sans_io/$module.blade" >"$d/$module.blade"
     done
 }
 set -- "$d/replay.blade" "$d/rpc.blade"

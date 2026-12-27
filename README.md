@@ -84,7 +84,7 @@ to stdout. Never redirect it over the input.
   TVal. For a native subset, the separate `release FILE ELF CERT` command
   emits a translation certificate. `verify` cannot read certificates.
 
-## Run the examples
+## Run examples and integration checks
 
 Pass `build` to each script, as in `./test/blade/check_effects_demo.sh build`.
 

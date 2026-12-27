@@ -69,9 +69,9 @@ inspect() {
             ./test/blade/check_host.sh --cli "$blade" audit "$file" "$tmp/row"; return ;;
         src/std/cbor.blade|src/std/json.blade) set -- src/std/utf8.blade ;;
         src/std/config.blade) set -- src/std/io.blade src/std/utf8.blade ;;
-        examples/html_template/gen_core.blade) set -- src/std/sexpr.blade src/std/html.blade ;;
-        examples/html_template/page.blade) set -- src/std/html.blade ;;
-        examples/sans_io/replay.blade) set -- examples/sans_io/rpc.blade ;;
+        test/integration/html_template/gen_core.blade) set -- src/std/sexpr.blade src/std/html.blade ;;
+        test/integration/html_template/page.blade) set -- src/std/html.blade ;;
+        test/integration/sans_io/replay.blade) set -- test/integration/sans_io/rpc.blade ;;
     esac
     "$blade" audit "$file" "$@"
 }
@@ -96,16 +96,19 @@ while IFS= read -r file; do
     case $file in
         examples/status_app/*) row=status_app ;;
         examples/effects_demo/*) row=effects_demo ;;
-        src/std/entry/*|test/blade/std_host*.blade|examples/b2sum.blade|examples/fizzbuzz.blade|examples/hexdump.blade|\
+        test/blade/std_host*.blade) row=host; group=fixtures ;;
+        src/std/entry/*|examples/b2sum.blade|examples/fizzbuzz.blade|examples/hexdump.blade|\
             examples/nl.blade|examples/sha256sum.blade|examples/wc.blade|examples/portable/host.blade) row=host ;;
-        src/std/*|examples/sans_io/*|examples/unikernel/image.blade|\
-            examples/html_template/gen_core.blade|examples/html_template/page.blade) group=library ;;
+        src/std/*|test/integration/sans_io/*|examples/unikernel/image.blade|\
+            test/integration/html_template/gen_core.blade|test/integration/html_template/page.blade) group=library ;;
+        test/integration/*) group=examples ;;
+        test/*) group=fixtures ;;
         src/*) group=compiler ;;
         examples/*|bench/*|grammar/*) group=${file%%/*} ;;
     esac
     set -- "$file" "$tmp/fmt" "$tmp/dev"
-    case $file in
-        test/*) fixtures=$((fixtures+1)) ;; # Some fixtures lack export contracts.
+    case $group in
+        fixtures) fixtures=$((fixtures+1)) ;; # Some fixtures lack export contracts.
         *)
             files=$((files+1))
             if [ -n "$row" ]; then
