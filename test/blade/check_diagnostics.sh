@@ -69,8 +69,11 @@ mkdir "$d/dir"
 expect_diag io-eisdir 2 'error[E002]:' 'EISDIR' 'directory' -- build test/blade/ct_verify_entry.blade -o "$d/dir"
 
 # 2. Lexer diagnostics
-printf '; comment\n(module A (export) (import))\n' >"$d/lex_comment.blade"
-expect_diag lex-comment 3 'error[E003]:' 'comments are not allowed' '--> ' ':1:1' '^' '(meta ' -- check "$d/lex_comment.blade"
+for comment in '; comment' '// comment' '/* comment */'; do
+    printf '%s\n' "$comment" '(module A (export) (import) (type T u8))' >"$d/lex_comment.blade"
+    expect_diag lex-comment 3 'error[E003]:' 'comments are not allowed' '--> ' ':1:1' '^' \
+        'remove the comment' 'spec or a test' -- check "$d/lex_comment.blade"
+done
 
 printf '(module A (export main) (import)\n  (fn main (params) u64 (bounds (stack 64) (steps 64)) (body (return + 1 2))))\n' >"$d/lex_op.blade"
 expect_diag lex-op 3 'error[E003]:' 'operator must appear at the start of a parenthesized form' ':2:' '^' -- check "$d/lex_op.blade"
