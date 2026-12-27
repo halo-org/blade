@@ -1,0 +1,688 @@
+(module RecordProperty
+  (export main)
+  (import Collections Config Json Csv Cbor Resp Uri Generators PropertyCli)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (enum Domain u8
+    (Map 0)
+    (Config 1)
+    (Csv 2)
+    (Json 3)
+    (Cbor 4)
+    (Resp 5)
+    (Uri 6))
+
+  (fn bytes (params (expected (slice u8)) (actual (slice u8))) Comparison
+    (uses (read expected actual))
+
+    (body
+      (let n (len expected))
+      (when (!= n (len actual)) (body (return (Comparison n (len actual)))))
+      (assert (<= n 256))
+      (for i 0 n
+        (body
+          (when (!= (at expected i) (at actual i))
+            (body
+              (return (Comparison (at expected i) (at actual i)))))))
+
+      (return (Comparison n n))))
+
+  (fn dictionary (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var keys (array u64 4))
+      (var values (array u64 4))
+      (var states (array u64 4))
+      (var table Map (map-new keys values states))
+      (var present (array bool 6))
+      (var expected (array u64 6))
+      (var count u64 0)
+      (let n (len trace))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (let op (at trace i))
+          (let index (% op 6))
+          (let key (* index 4))
+          (let found (at present index))
+          (if (< op 12)
+            (body
+              (let value (select (< op 6) key (u64 0xffffffffffffffff)))
+              (let room (or found (< count 4)))
+              (let ok (map-put (ref table) key value))
+              (when (!= ok room) (body (return (Comparison (u64 room) (u64 ok)))))
+              (when room
+                (body
+                  (when (not found) (body (set! count (+ count 1))))
+                  (put present index true)
+                  (put expected index value))))
+            (body
+              (let ok (map-delete (ref table) key))
+              (when (!= ok found) (body (return (Comparison (u64 found) (u64 ok)))))
+              (when found
+                (body
+                  (set! count (- count 1))
+                  (put present index false)
+                  (put expected index 0)))))
+          (let size (map-count (ref table)))
+          (when (!= count size) (body (return (Comparison count size))))
+          (for j 0 6
+            (body
+              (let got (map-get (ref table) (* j 4)))
+              (when (!= got.found (at present j))
+                (body
+                  (return (Comparison (u64 (at present j)) (u64 got.found)))))
+              (when (!= got.value (at expected j))
+                (body
+                  (return (Comparison (at expected j) got.value))))))))
+
+      (return (Comparison n n))))
+
+  (struct Text
+    (data (mut-slice u8))
+    (used u64))
+
+  (fn add (params (dst (ref Text)) (value (slice u8))) unit
+    (uses (write dst) (read value))
+
+    (body
+      (let n (len value))
+      (assert (<= n 16))
+      (for i 0 n
+        (body
+          (put dst.data (+ dst.used i) (at value i))))
+
+      (set! dst.used (+ dst.used n))
+      (return unit)))
+
+  (fn section (params (op u64)) (slice u8)
+
+    (body
+      (return (select (< (% op 12) 6) "a" "b"))))
+
+  (fn key-name (params (op u64)) (slice u8)
+
+    (body
+      (return (window "uvwxyz" (% op 6) 1))))
+
+  (fn setting (params (op u64)) (slice u8)
+
+    (body
+      (when (< op 12) (body (return "42")))
+      (when (< op 24) (body (return "true")))
+      (when (< op 36) (body (return "-5")))
+      (return "\"a#b\\n\"")))
+
+  (fn settings (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var input (array u8 256))
+      (var canonical (array u8 128))
+      (var raw Text (Text input 0))
+      (var want Text (Text canonical 0))
+      (var seen (array bool 12))
+      (var previous u64 2)
+      (var expect u64 0)
+      (var used u64 0)
+      (let n (len trace))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (let op (at trace i))
+          (let index (% op 12))
+          (let group (/ index 6))
+          (let header (select (== group 0) "[a]" "[b]"))
+          (call add (ref raw) header)
+          (call add (ref raw) "\n ")
+          (call add (ref raw) (key-name op))
+          (call add (ref raw) " = ")
+          (call add (ref raw) (setting op))
+          (call add (ref raw) " # note\n")
+          (when (> i 0) (body (call add (ref want) "\n")))
+          (when (!= group previous)
+            (body
+              (call add (ref want) header)
+              (call add (ref want) "\n")
+              (set! previous group)))
+          (call add (ref want) (key-name op))
+          (call add (ref want) "=")
+          (call add (ref want) (setting op))
+          (when (== expect 0)
+            (body
+              (cond
+                (on (at seen index) (body (set! expect 2)))
+                (on (== i 4) (body (set! expect 3)))
+                (body
+                  (put seen index true)
+                  (when (>= op 36) (body (set! used (+ used 4))))))))))
+
+      (var pool (array u8 32))
+      (var entries (array ConfigEntry 4))
+      (var table ConfigTable (config-init entries pool))
+      (let status (config-parse (ref table) (window input 0 raw.used)))
+      (when (!= expect status) (body (return (Comparison expect status))))
+      (let usage (config-usage (ref table)))
+      (let count (select (== expect 0) n (u64 0)))
+      (when (!= count usage.entries) (body (return (Comparison count usage.entries))))
+      (when (!= status 0) (body (set! used 0)))
+      (when (!= used usage.text-bytes)
+        (body
+          (return (Comparison used usage.text-bytes))))
+      (for i 0 n
+        (body
+          (let op (at trace i))
+          (let wanted (select (== expect 0) i (u64 64)))
+          (let got (config-find (ref table) (section op) (key-name op)))
+          (when (!= got wanted) (body (return (Comparison wanted got))))))
+
+      (var actual (array u8 128))
+      (let length (config-write (ref table) actual))
+      (let size (select (== expect 0) want.used (u64 0)))
+      (when (!= size length) (body (return (Comparison size length))))
+      (return (bytes (window canonical 0 size) (window actual 0 length)))))
+
+  (fn csv-code (params (op u64)) u8
+
+    (body
+      (let index (% op 6))
+      (when (== index 4) (body (return 13)))
+      (when (== index 5) (body (return 10)))
+      (return (at "a~,\"" index))))
+
+  (fn csv-field (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (let n (len trace))
+      (assert (<= n 8))
+      (let last (or (== n 0) (>= (at trace 0) 6)))
+      (var raw (array u8 8))
+      (var encoded (array u8 20))
+      (var size u64 1)
+      (put encoded 0 34)
+      (for i 0 n
+        (body
+          (let c (csv-code (at trace i)))
+          (put raw i c)
+          (put encoded size c)
+          (set! size (+ size 1))
+          (when (== c 34)
+            (body
+              (put encoded size c)
+              (set! size (+ size 1))))))
+
+      (put encoded size 34)
+      (put encoded (+ size 1) (select last 13 44))
+      (set! size (+ size 2))
+      (when last
+        (body
+          (put encoded size 10)
+          (set! size (+ size 1))))
+      (var wire (array u8 21))
+      (put wire size 165)
+      (let length (csv-write wire (window raw 0 n) last))
+      (when (!= size length) (body (return (Comparison size length))))
+      (when (!= (at wire size) 165) (body (return (Comparison 165 (at wire size)))))
+      (let prefix (bytes (window encoded 0 size) (window wire 0 size)))
+      (when (!= prefix.expected prefix.actual) (body (return prefix)))
+      (var r CsvReader (csv-init))
+      (var out (array u8 20))
+      (var used u64 0)
+      (let parts (u64 size))
+      (assert (<= parts 20))
+      (for i 0 parts
+        (body
+          (let event (csv-read (ref r) (window wire i 1) (window out used 1) false))
+          (let kind
+            (select
+              (== (+ i 1) size)
+              (select last CsvKind.Row CsvKind.Field) CsvKind.More))
+          (when (!= event.kind kind)
+            (body
+              (return (Comparison (u64 kind) (u64 event.kind)))))
+          (when (!= event.consumed 1) (body (return (Comparison 1 event.consumed))))
+          (when (> event.written 1) (body (return (Comparison 1 event.written))))
+          (set! used (+ used event.written))))
+
+      (return (bytes (window raw 0 n) (window out 0 used)))))
+
+  (struct Element
+    (kind JsonKind)
+    (text (slice u8))
+    (wire (slice u8)))
+
+  (fn element (params (op u64)) Element
+
+    (body
+      (when (== op 0) (body (return (Element JsonKind.True "" "true"))))
+      (when (== op 1) (body (return (Element JsonKind.False "" "false"))))
+      (when (== op 2) (body (return (Element JsonKind.Null "" "null"))))
+      (when (== op 3) (body (return (Element JsonKind.Number "-3.5e+2" "-3.5e+2"))))
+      (when (== op 4) (body (return (Element JsonKind.String "" "\"\""))))
+      (when (== op 5) (body (return (Element JsonKind.String "\n" "\"\\u000a\""))))
+      (when (== op 6) (body (return (Element JsonKind.String "\"" "\"\\\"\""))))
+      (return (Element JsonKind.String "\\" "\"\\\\\""))))
+
+  (fn json-item (params (trace (slice u64)) (i u64)) Element
+    (uses (read trace))
+
+    (body
+      (when (== i 0) (body (return (Element JsonKind.Array "" "["))))
+      (when (> i (len trace)) (body (return (Element JsonKind.EndArray "" "]"))))
+      (return (element (at trace (- i 1))))))
+
+  (fn json-array (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var writer JsonWriter (json-writer))
+      (var reader JsonReader (json-reader))
+      (var event JsonEvent)
+      (var wire (array u8 96))
+      (let n (len trace))
+      (assert (<= n 8))
+      (var end u64 0)
+      (let count (u64 (+ n 2)))
+      (assert (<= count 10))
+      (for i 0 count
+        (body
+          (var item Element (json-item trace i))
+          (let comma (and (> i 1) (<= i n)))
+          (let size (+ (len item.wire) (u64 comma)))
+          (let wrote
+            (json-write (ref writer) (window wire end (- 96 end)) item.kind item.text))
+          (when (!= size wrote) (body (return (Comparison size wrote))))
+          (when (and comma (!= (at wire end) 44))
+            (body
+              (return (Comparison 44 (at wire end)))))
+          (let got (bytes item.wire (window wire (+ end (u64 comma)) (len item.wire))))
+          (when (!= got.expected got.actual) (body (return got)))
+          (set! end (+ end size))
+          (let complete (json-complete (ref writer)))
+          (when (!= complete (> i n))
+            (body
+              (return (Comparison (u64 (> i n)) (u64 complete)))))))
+
+      (var pos u64 0)
+      (for i 0 count
+        (body
+          (let result-item (json-item trace i))
+          (let kind
+            (json-next (ref reader) (window wire pos (- end pos)) true (ref event)))
+          (when (!= result-item.kind kind)
+            (body
+              (return (Comparison (u64 result-item.kind) (u64 kind)))))
+          (when (!= result-item.kind event.kind)
+            (body
+              (return (Comparison (u64 result-item.kind) (u64 event.kind)))))
+          (let depth (u64 (and (> i 0) (<= i n))))
+          (when (!= depth event.depth) (body (return (Comparison depth event.depth))))
+          (when (and (> i 1) (<= i n)) (body (set! pos (+ pos 1))))
+          (when (!= pos event.begin) (body (return (Comparison pos event.begin))))
+          (set! pos (+ pos (len result-item.wire)))
+          (when (!= pos event.end) (body (return (Comparison pos event.end))))))
+
+      (return
+        (Comparison
+          (u64 JsonKind.Done)
+          (u64 (json-next (ref reader) "" true (ref event)))))))
+
+  (struct Argument
+    (value u64)
+    (tag u64)
+    (extra u64))
+
+  (fn argument (params (op u64)) Argument
+
+    (body
+      (when (== op 0) (body (return (Argument 0 0 0))))
+      (when (== op 1) (body (return (Argument 23 23 0))))
+      (when (== op 2) (body (return (Argument 24 24 1))))
+      (when (== op 3) (body (return (Argument 255 24 1))))
+      (when (== op 4) (body (return (Argument 256 25 2))))
+      (when (== op 5) (body (return (Argument 65535 25 2))))
+      (when (== op 6) (body (return (Argument 65536 26 4))))
+      (when (== op 7) (body (return (Argument 0x100000000 27 8))))
+      (return (Argument 0xffffffffffffffff 27 8))))
+
+  (fn cbor-array (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (var writer CborState (cbor-init))
+      (var reader CborState (cbor-init))
+      (var wire (array u8 80))
+      (let n (len trace))
+      (assert (<= n 8))
+      (var pos u64 0)
+      (let count (u64 (+ n 1)))
+      (assert (<= count 9))
+      (for i 0 count
+        (body
+          (var major u64 4)
+          (var item Argument (Argument n n 0))
+          (when (> i 0)
+            (body
+              (let code (at trace (- i 1)))
+              (set! major (/ code 9))
+              (set! item (argument (% code 9)))))
+          (let end (+ pos 1 item.extra))
+          (let result (cbor-write (ref writer) wire major item.value ""))
+          (when (!= result CborStatus.Item) (body (return (Comparison 1 (u64 result)))))
+          (let cursor (cbor-position (ref writer)))
+          (when (!= cursor.pos end) (body (return (Comparison end cursor.pos))))
+          (let tag (+ (* major 32) item.tag))
+          (when (!= (at wire pos) tag) (body (return (Comparison tag (at wire pos)))))
+          (var magnitude u64 item.value)
+          (let width (u64 item.extra))
+          (assert (<= width 8))
+          (for j 0 width
+            (body
+              (let byte (at wire (- end (+ 1 j))))
+              (when (!= byte (% magnitude 256))
+                (body
+                  (return (Comparison (% magnitude 256) byte))))
+              (set! magnitude (/ magnitude 256))))
+
+          (let short (cbor-next (ref reader) (window wire 0 (- end 1)) false))
+          (when (!= short.status CborStatus.More)
+            (body
+              (return (Comparison 0 (u64 short.status)))))
+          (let event (cbor-next (ref reader) (window wire 0 end) false))
+          (when (!= event.status CborStatus.Item)
+            (body
+              (return (Comparison 1 (u64 event.status)))))
+          (when (!= event.major major) (body (return (Comparison major event.major))))
+          (when (!= event.arg item.value)
+            (body
+              (return (Comparison item.value event.arg))))
+          (let depth (u64 (< i n)))
+          (when (!= depth cursor.depth) (body (return (Comparison depth cursor.depth))))
+          (let read (cbor-position (ref reader)))
+          (when (!= read.pos end) (body (return (Comparison end read.pos))))
+          (when (!= depth read.depth) (body (return (Comparison depth read.depth))))
+          (set! pos end)))
+
+      (let final (cbor-next (ref reader) (window wire 0 pos) true))
+      (return (Comparison (u64 CborStatus.Done) (u64 final.status)))))
+
+  (struct Reply
+    (value RespValue)
+    (literal (slice u8)))
+
+  (fn reply (params (op u64)) Reply
+
+    (body
+      (when (== op 0) (body (return (Reply (RespValue RespKind.Simple 0 "OK") "+OK"))))
+      (when (== op 1) (body (return (Reply (RespValue RespKind.Boolean 1 "") "#t"))))
+      (when (== op 2) (body (return (Reply (RespValue RespKind.Boolean 0 "") "#f"))))
+      (when (== op 3) (body (return (Reply (RespValue RespKind.Null 0 "") "_"))))
+      (when (== op 4) (body (return (Reply (RespValue RespKind.Integer 42 "") ":42"))))
+      (when (== op 5)
+        (body
+          (return
+            (Reply (RespValue RespKind.Integer (i64 0xfffffffffffffffb) "") ":-5"))))
+      (when (== op 6) (body (return (Reply (RespValue RespKind.Bulk 0 "abc") "$3"))))
+      (return (Reply (RespValue RespKind.Error 0 "ERR") "-ERR"))))
+
+  (fn crlf (params (dst (ref Text))) unit
+    (uses (write dst))
+
+    (body
+      (put dst.data dst.used 13)
+      (put dst.data (+ dst.used 1) 10)
+      (set! dst.used (+ dst.used 2))
+      (return unit)))
+
+  (fn responses (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (let n (len trace))
+      (assert (<= n 8))
+      (var data (array u8 80))
+      (var want Text (Text data 2))
+      (put data 0 42)
+      (put data 1 (+ 48 n))
+      (call crlf (ref want))
+      (var values (array RespValue 9))
+      (put values 0 (RespValue RespKind.Array (i64 n) ""))
+      (for i 0 n
+        (body
+          (let item (reply (at trace i)))
+          (put values (+ i 1) item.value)
+          (call add (ref want) item.literal)
+          (call crlf (ref want))
+          (when (== item.value.kind RespKind.Bulk)
+            (body
+              (call add (ref want) "abc")
+              (call crlf (ref want))))))
+
+      (let count (u64 (+ n 1)))
+      (assert (<= count 9))
+      (var wire (array u8 80))
+      (let length (resp-write wire (window values 0 count)))
+      (when (!= length want.used) (body (return (Comparison want.used length))))
+      (let got (bytes (window data 0 want.used) (window wire 0 length)))
+      (when (!= got.expected got.actual) (body (return got)))
+      (var r RespReader (resp-init))
+      (var pos u64 0)
+      (for j 0 count
+        (body
+          (let expected (at values j))
+          (let consumed (resp-read (ref r) (window wire pos (- length pos)) true))
+          (let actual (resp-event (ref r)))
+          (when (!= actual.kind expected.kind)
+            (body
+              (return (Comparison (u64 expected.kind) (u64 actual.kind)))))
+          (when (!= actual.value expected.value)
+            (body
+              (return (Comparison (u64 expected.value) (u64 actual.value)))))
+          (let depth (u64 (< j n)))
+          (when (!= actual.depth depth) (body (return (Comparison depth actual.depth))))
+          (let part
+            (bytes expected.data (window wire (+ pos actual.start) actual.size)))
+          (when (!= part.expected part.actual) (body (return part)))
+          (set! pos (+ pos consumed))))
+
+      (return (Comparison length pos))))
+
+  (fn octet (params (op u64)) u8
+
+    (body
+      (when (== op 11) (body (return 0)))
+      (when (== op 12) (body (return 255)))
+      (return (at "Az0.-_~ /%+" op))))
+
+  (fn escapes (params (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (let n (len trace))
+      (assert (<= n 8))
+      (var data (array u8 8))
+      (var canonical (array u8 24))
+      (var want Text (Text canonical 0))
+      (for i 0 n
+        (body
+          (let op (at trace i))
+          (put data i (octet op))
+          (if (< op 7)
+            (body
+              (call add (ref want) (window "Az0.-_~" op 1)))
+            (body
+              (call add (ref want) (window "%20%2F%25%2B%00%FF" (* 3 (- op 7)) 3))))))
+
+      (var wire (array u8 24))
+      (let size (percent-encode (window data 0 n) wire))
+      (when (!= size want.used) (body (return (Comparison want.used size))))
+      (let got (bytes (window canonical 0 want.used) (window wire 0 size)))
+      (when (!= got.expected got.actual) (body (return got)))
+      (var out (array u8 8))
+      (let length (percent-decode (window wire 0 size) out))
+      (when (!= length n) (body (return (Comparison n length))))
+      (return (bytes (window data 0 n) (window out 0 length)))))
+
+  (fn compare (params (domain u8) (trace (slice u64))) Comparison
+    (uses (read trace))
+
+    (body
+      (when (== domain Domain.Map) (body (return (dictionary trace))))
+      (when (== domain Domain.Config) (body (return (settings trace))))
+      (when (== domain Domain.Csv) (body (return (csv-field trace))))
+      (when (== domain Domain.Json) (body (return (json-array trace))))
+      (when (== domain Domain.Resp) (body (return (responses trace))))
+      (when (== domain Domain.Uri) (body (return (escapes trace))))
+      (return (cbor-array trace))))
+
+  (fn without
+    (params (domain u8) (trace (slice u64)) (skip u64) (trial (mut-slice u64))) bool
+    (uses (read trace) (write trial))
+
+    (body
+      (let n (u64 (- (len trace) 1)))
+      (assert (<= n 7))
+      (for j 0 n
+        (body
+          (put trial j (at trace (select (< j skip) j (+ j 1))))))
+
+      (let check (compare domain (window trial 0 n)))
+      (return (== check.expected check.actual))))
+
+  (fn shrink (params (domain u8) (trace (mut-slice u64))) u64
+    (uses (write trace))
+
+    (body
+      (var trial (array u64 8))
+      (var n u64 (len trace))
+      (var i u64 0)
+      (assert (<= n 8))
+      (for attempt 0 36
+        (body
+          (when (== i n) (body (return n)))
+          (if (without domain (window trace 0 n) i trial)
+            (body
+              (set! i (+ i 1)))
+            (body
+              (set! n (- n 1))
+              (set! i 0)
+              (for j 0 8
+                (body
+                  (when (< j n) (body (put trace j (at trial j))))))))))
+
+      (assert (== i n))
+      (return n)))
+
+  (fn name (params (domain u8)) (slice u8)
+
+    (body
+      (when (== domain Domain.Map) (body (return "map")))
+      (when (== domain Domain.Config) (body (return "config")))
+      (when (== domain Domain.Csv) (body (return "csv")))
+      (when (== domain Domain.Json) (body (return "json")))
+      (when (== domain Domain.Resp) (body (return "resp")))
+      (when (== domain Domain.Uri) (body (return "uri")))
+      (return "cbor")))
+
+  (fn alphabet (params (domain u8)) u64
+
+    (body
+      (when (== domain Domain.Config) (body (return 48)))
+      (when (== domain Domain.Csv) (body (return 12)))
+      (when (== domain Domain.Json) (body (return 8)))
+      (when (== domain Domain.Resp) (body (return 8)))
+      (when (== domain Domain.Uri) (body (return 13)))
+      (return 18)))
+
+  (fn describe (params (domain u8) (op u64)) unit
+    (uses linux)
+
+    (body
+      (when (== domain Domain.Map)
+        (body
+          (let key (* 4 (% op 6)))
+          (when (>= op 12) (body (return (report-number " delete " key))))
+          (call report-number " put " key)
+          (return (report-number "=" (select (< op 6) key (u64 0xffffffffffffffff))))))
+      (when (== domain Domain.Config)
+        (body
+          (call report-text " ")
+          (call report-text (section op))
+          (call report-text ".")
+          (call report-text (key-name op))
+          (call report-text "=")
+          (return (report-text (setting op)))))
+      (when (== domain Domain.Resp)
+        (body
+          (call report-text " ")
+          (let entry (reply op))
+          (call report-text entry.literal)
+          (when (== op 6) (body (call report-text ":abc")))
+          (return unit)))
+      (when (== domain Domain.Uri) (body (return (report-number " " (octet op)))))
+      (when (== domain Domain.Csv) (body (return (report-number " " (csv-code op)))))
+      (when (== domain Domain.Json)
+        (body
+          (call report-text " ")
+          (return (report-text (field (element op) wire)))))
+      (return
+        (report-number
+          (select (< op 9) " uint " " neg ")
+          (field (argument (% op 9)) value)))))
+
+  (fn run (params (domain u8) (seed u64)) bool
+    (uses linux)
+
+    (body
+      (var g Generator (Generator seed))
+      (var choices (array u64 8))
+      (let actions (window choices 0 (- 8 (% seed 8))))
+      (call gen-actions (ref g) actions (alphabet domain) 0)
+      (let test (compare domain actions))
+      (when (== test.expected test.actual) (body (return true)))
+      (let n (u64 (shrink domain actions)))
+      (let trace (window actions 0 n))
+      (var trial (array u64 8))
+      (assert (<= n 8))
+      (for i 0 n
+        (body
+          (assert (without domain trace i trial))))
+
+      (let failure (compare domain trace))
+      (call report-failure (name domain) seed failure.expected failure.actual)
+      (call report-text " initial=empty trace:")
+      (when (== domain Domain.Csv)
+        (body
+          (let last (or (== n 0) (>= (at trace 0) 6)))
+          (call report-text (select last " row" " field"))))
+      (for i 0 n
+        (body
+          (call describe domain (at trace i))))
+
+      (call report-text "\n")
+      (return false)))
+
+  (fn main (params) u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (body
+      (let args (replay-args))
+      (when (not args.valid) (body (return 2)))
+      (for seed 1 257
+        (body
+          (for domain 0 7
+            (body
+              (when (not (run (u8 domain) (select args.single args.seed seed)))
+                (body
+                  (return 1)))))
+
+          (when args.single (body (return 0)))))
+
+      (return 0))))

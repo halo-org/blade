@@ -153,13 +153,22 @@ negative '(>= value FirstSurrogate)' '(> value FirstSurrogate)' 0 3 "$initial sc
 negative '(< value (select (== width 3) 0x800 0x10000))' '(< value (select (== width 3) 0 0x10000))' \
     0 3 "$initial scalar 128"
 
+# Larger codec costs need shorter traces than the 64-step Property handler.
+# The independent models retry every single deletion after shrinking.
+positive records
+harness=$source
+while IFS='|' read -r module label before after expected actual trace seed; do
+    source=src/std/$module.blade
+    negative "$before" "$after" "$expected" "$actual" "initial=empty trace: $trace" "$seed"
+done <test/property/records.cases
+
 positive io
 label=u64-to-dec
 initial='initial=fill:165,capacity:0..24'
 negative '(u64-to-dec (window dst' '(reversed (window dst' 49 48 "$initial value=10"
 negative '(u64-to-dec (window dst' '(wrong-length (window dst' 1 2 "$initial value=0"
 negative '(u64-to-dec (window dst' '(overwrite-tail (window dst' 165 0 "$initial value=0"
-[ "$rejected" = 40 ]
+[ "$rejected" = 75 ]
 # The seed itself, including its top bit, must survive parse and report.
 status 1 "$d/bad" --replay FFFFFFFFFFFFFFFF >"$d/log"
 grep -Fxq "error[E-PROPERTY]: $label --replay ffffffffffffffff expected=165 actual=0 $initial value=0" "$d/log"
