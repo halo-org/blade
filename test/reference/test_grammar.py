@@ -45,6 +45,20 @@ def tokens(source):
 
 
 def negatives():
+    yield module('(ct)')
+    yield module('(fn f (params) u64 (ct true) (body 0))')
+    yield module('(fn f (params) u64 (stack-fuel x) (body 0))')
+    yield module('(fn f (params) u64 (intrinsic) (body 0))')
+    yield module('(fn f (params) u64 (checked-slices) (body 0))')
+    yield module('(checked-slices true)')
+    yield module('(arm64-linux false)')
+    yield module('(rows)')
+    yield module('(source M)')
+    yield function('(let (mut) n) n')
+    yield function('(let (mut x y) n) n')
+    yield function('(let x (type u64 n n)) x')
+    yield function('(at xs 0 n n)')
+    yield function('(set! (at xs 0 1) n) n')
     yield module('(type Invalid (mut-ref Item Extra))')
     yield function('(return (mut-ref a b))')
     for d in ['(effect E)', '(effect E (op f (params)))', '(op f (params) u64)',
@@ -112,6 +126,15 @@ def negatives():
 
 
 def positives():
+    yield module('(fn f (params) u64 (ct) (intrinsic sha256-block) (body 0))')
+    yield module('(fn f (params) u64 (stack-fuel 1) (body 0))')
+    yield module('(checked-slices) (linear-memory) (arm64-linux "p")')
+    yield '(module M (export) (import) (arm64 (ret 30)))'
+    yield module('(struct Row (rows u64) (source u64))')
+    yield function('(source n) (arm64 n)')
+    yield function('(let (mut i) n) (set! i 2) i')
+    yield function('(let x (type u64 n)) (let (mut y) (type u8 2)) x')
+    yield function('(let (mut xs) (type (array Row 2))) (set! (at xs 0 n) n) (at xs 0 n)')
     yield module('(fn swap (params (a (mut-ref Item)) (b (ref Item))) unit '
                  '(body (call swap (mut-ref x) (ref y))))')
     yield module('(fn f (params) u64 (body))')
@@ -188,6 +211,17 @@ def verify(exe, bench):
     assert exe.text('fmt', data=function()) != function()
     marked = '(module X (pure) (export) (import) (meta checked-slices true))'
     assert exe.text('fmt', data=marked) == '(module X\n  (pure)\n  (export)\n  (import)\n\n  (meta checked-slices true))\n'
+    for decl in ['(rows (row native x86_64-linux release)) (source P "p.blade" true)',
+                 '(source P "p.blade")']:
+        text = module(decl)
+        for grammar in [full, core]:
+            assert grammar.accepts(tokens(text))
+        exe.text('fmt', data=text)
+        exe.text('core', data=text, expected=4)  # Only manifests and catalogs admit these.
+    wide = function('(let (mut n) (type u64 (' + 'f' * 65 + ' 0))) (return n)')
+    formatted = exe.text('fmt', data=wide)
+    assert '(let (mut n)\n        (type u64' in formatted
+    assert exe.text('fmt', data=formatted) == formatted
     exe.canonical(FILES, core=False)
     # Blank lines appear before declarations, function bodies, and after loops followed by statements.
     src = function(

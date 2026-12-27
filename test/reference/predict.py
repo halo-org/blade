@@ -92,6 +92,7 @@ class Grammar:
         self.prediction = predict(self.rules, terms)
         # Append heads without renumbering existing Core tokens.
         heads = 'inv cond on match case generic needs instance pure effect op handle with state escape open-record mut-ref'
+        heads += ' mut ct stack-fuel intrinsic checked-slices linear-memory arm64-linux arm64 rows source'
         extra = [f'"({name}"' for name in heads.split()]
         self.terms = sorted(terms.difference(extra)) + extra
         self.literal = {t[1:-1]: t for t in self.terms if t.startswith('"')}
@@ -180,15 +181,22 @@ def check_tables(grammar):
             constants[name] = value[1:-1] if value.startswith('"') else value
     # Keyword rows 65 and up skip close, literals and general identifiers.
     heads = [x[2:-1] for x in grammar.terms[:65] + grammar.terms[72:]]
-    assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 12 for h in heads)
-    assert constants['Heads'] == ''.join(h.ljust(12) for h in heads)
+    assert heads[:65] == sorted(heads[:65]) and heads[65] == "inv" and all(len(h) < 15 for h in heads)
+    assert constants['Heads'] == ''.join(h.ljust(15) for h in heads)
     slots = ['~']*256
-    for i, word in enumerate(heads):
+    split = heads.index("mut")
+    for i, word in enumerate(heads[:split]):
         second = word[1] if len(word) > 1 else word[0]
         h = (91*len(word)+((79*ord(word[0])) ^ (41*ord(second)) ^ ord(word[-1]))) & 255
         assert slots[h] == '~'
         slots[h] = chr(40+i)
     assert constants['Slots'] == ''.join(slots).replace(chr(92), chr(92)*2)
+    extra = ['~']*32
+    for i, word in enumerate(heads[split:]):
+        h = (len(word)+((2*ord(word[0])) ^ (15*ord(word[1])) ^ ord(word[-1]))) & 31
+        assert extra[h] == '~'
+        extra[h] = chr(65+i)
+    assert constants['ExtraSlots'] == ''.join(extra)
     assert int(constants['BadToken']) == len(grammar.terms)
     kinds, = [d for d in lex[4:] if d[:2] == ('enum', 'Tok')]
     assert kinds[2] == 'u32'

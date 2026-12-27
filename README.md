@@ -39,6 +39,22 @@ Here is how `count` detects the start of a word:
 zero, so `c.words` increases only on entering a word. Passing `c` by reference
 preserves `c.inside` across reads. A word spanning two buffers counts once.
 
+Use `(mut name)` when you plan to change a local or its fields. A `type`
+initializer gives the storage type; omit the value to zero-initialize
+storage where allowed. For example, given `(struct Row (count u64))`:
+
+```lisp
+(let (mut rows) (type (array Row 8)))
+(let (mut i) 0)
+(set! (at rows i count) 42)
+(let first (type u64 (at rows i count)))
+(set! i (+ i 1))
+```
+
+`(at rows i count)` selects the field of the indexed row directly. An
+immutable binding can still hold an exclusive loan: writing through it
+changes the borrowed storage, not the binding.
+
 Use `(ref Item)` for shared access and `(mut-ref Item)` for exclusive
 access in native code. For example, [trace-pop](src/std/system/trace.blade)
 takes two exclusive references. Pass an existing loan directly or borrow
@@ -107,9 +123,16 @@ Each S-expression identifies a function and its machine-code frame. Follow
 body instead. The check uses `charged` to compute the remaining `spare`.
 
 **Machine code.** Native `build` checks control flow, calls and stack use.
-`verify` repeats those checks without source. For `(meta ct true)` functions,
+`verify` repeats those checks without source. For `(ct)` functions,
 it looks for branches and addresses that depend on secrets. It does not
 measure timing or prove that the executable matches its source.
+
+Put `(ct)` after the function result type, before `uses` or `bounds`.
+Only `(intrinsic NAME)` may follow it as a second attribute. A function
+can instead declare `(stack-fuel N)`, with `N` from 1 to 4. Module options
+such as `(checked-slices)` and `(arm64-linux "prefix")` are declarations.
+Manifests use `(rows ...)` and `(source App "app.blade" true)`. The compiler
+still checks the older `meta` syntax; do not mix both styles on a function.
 
 Raw `--mode=dev`, `--mode=release` and `--mode=trace` skip the final machine
 check only when all functions declare bounds. ARM64, Wasm32 and certificate
