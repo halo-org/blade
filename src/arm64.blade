@@ -8,7 +8,7 @@
 
   (const Bad64 u64 4294967296)
 
-  (fn a-pick (params (test bool) (yes u64) (no u64)) u64
+  (fn select-word (params (test bool) (yes u64) (no u64)) u64
     (bounds (stack 16) (steps 64))
 
     (body
@@ -22,7 +22,7 @@
     (body
       (return (window src node.start node.size))))
 
-  (fn a64-equal (params (lhs (slice u8)) (rhs (slice u8))) bool
+  (fn same-spelling (params (lhs (slice u8)) (rhs (slice u8))) bool
     (uses (read lhs rhs))
     (bounds (stack 56) (steps 2048))
 
@@ -35,7 +35,7 @@
 
       (return true)))
 
-  (fn a64-uint (params (s (slice u8)) (base u64)) u64
+  (fn read-unsigned (params (s (slice u8)) (base u64)) u64
     (uses (read s))
     (bounds (stack 88) (steps 2048))
 
@@ -66,25 +66,49 @@
       (when (or (>= x (* width 4096)) (!= (% x width) 0)) (body (return Bad64)))
       (return (<< (/ x width) 10))))
 
+  (enum A64Field u8
+    (Empty 46)
+    (Address 97)
+    (Branch 98)
+    (Condition 99)
+    (Destination 100)
+    (Halfword 104)
+    (ByteOffset 105)
+    (ConditionalBranch 106)
+    (Immediate16 107)
+    (SourceM 109)
+    (SourceN 110)
+    (SelectCondition 113)
+    (DoublewordOffset 120)
+    (VectorOffset 121))
+
   (fn a64-field (params (slot u8) (x u64) (pc u64) (count u64)) u64
     (bounds (stack 80) (steps 1024))
 
     (body
-      (when (and (== slot 100) (< x 32)) (body (return x)))
-      (when (and (== slot 110) (< x 32)) (body (return (<< x 5))))
-      (when (and (== slot 109) (< x 32)) (body (return (<< x 16))))
-      (when (and (== slot 99) (< x 16)) (body (return x)))
-      (when (and (== slot 113) (< x 16)) (body (return (<< x 12))))
-      (when (and (== slot 107) (< x 65536)) (body (return (<< x 5))))
+      (when (< x 32)
+        (body
+          (when (== slot A64Field.Destination) (body (return x)))
+          (when (== slot A64Field.SourceN) (body (return (<< x 5))))
+          (when (== slot A64Field.SourceM) (body (return (<< x 16))))))
+      (when (< x 16)
+        (body
+          (when (== slot A64Field.Condition) (body (return x)))
+          (when (== slot A64Field.SelectCondition) (body (return (<< x 12))))))
+      (when (and (== slot A64Field.Immediate16) (< x 65536)) (body (return (<< x 5))))
       (let halfword (and (< x 64) (== (& x 15) 0)))
-      (when (and (== slot 104) halfword) (body (return (<< x 17))))
-      (when (== slot 105) (body (return (scaled-offset x 1))))
-      (when (== slot 120) (body (return (scaled-offset x 8))))
-      (when (== slot 121) (body (return (scaled-offset x 16))))
-      (when (or (> x count) (and (== x count) (!= slot 97))) (body (return Bad64)))
+      (when (and (== slot A64Field.Halfword) halfword) (body (return (<< x 17))))
+      (when (== slot A64Field.ByteOffset) (body (return (scaled-offset x 1))))
+      (when (== slot A64Field.DoublewordOffset) (body (return (scaled-offset x 8))))
+      (when (== slot A64Field.VectorOffset) (body (return (scaled-offset x 16))))
+      (when (or (> x count) (and (== x count) (!= slot A64Field.Address)))
+        (body
+          (return Bad64)))
       (let delta (- (+ 67108864 x) pc))
-      (when (== slot 98) (body (return (& delta 67108863))))
-      (when (or (== slot 97) (== slot 106)) (body (return (<< (& delta 524287) 5))))
+      (when (== slot A64Field.Branch) (body (return (& delta 67108863))))
+      (when (or (== slot A64Field.Address) (== slot A64Field.ConditionalBranch))
+        (body
+          (return (<< (& delta 524287) 5))))
       (return Bad64)))
 
   (fn a64-word
@@ -104,19 +128,19 @@
           (let row (* r 20))
           (let start (+ row 12))
           (let fits (== (at table (+ start n)) 32))
-          (when (and fits (a64-equal name (window table start n)))
+          (when (and fits (same-spelling name (window table start n)))
             (body
               (let fields (+ row 8))
-              (when (and (< arity 4) (!= (at table (+ fields arity)) 46))
+              (when (and (< arity 4) (!= (at table (+ fields arity)) A64Field.Empty))
                 (body
                   (return Bad64)))
-              (var bits u64 (a64-uint (window table row 8) 16))
+              (var bits u64 (read-unsigned (window table row 8) 16))
               (for k 0 arity
                 (invariant (<= k arity))
                 (body
                   (let arg (ref (at nodes (+ (+ i 1) k))))
                   (when (!= arg.kind Tok.Integer) (body (return Bad64)))
-                  (let x (a64-uint (a64-name src arg) 10))
+                  (let x (read-unsigned (a64-name src arg) 10))
                   (let mask (a64-field (at table (+ fields k)) x pc count))
                   (when (== mask Bad64) (body (return Bad64)))
                   (set! bits (| bits mask))))
@@ -133,7 +157,7 @@
       (assert (== (% (+ (len words) 1) 9) 0))
       (for i 0 (/ (+ (len words) 1) 9)
         (body
-          (call le o (a64-uint (window words (* i 9) 8) 16) 4)))
+          (call le o (read-unsigned (window words (* i 9) 8) 16) 4)))
 
       (return unit)))
 
@@ -244,7 +268,7 @@
 
   (const A64Imm u64 0x100000000)
 
-  (fn to-reg (params (a (ref AState)) (d u64) (v u64)) unit
+  (fn to-register (params (a (ref AState)) (d u64) (v u64)) unit
     (uses (write a))
     (bounds (stack 160) (steps 16384))
 
@@ -275,32 +299,57 @@
     (body
       (return (put-word a (+ opcode (delta target (field a.out used)))))))
 
+  (const SimdBase u64 256)
+
+  (const AddF32 u64 0x92)
+
+  (const F32ToBits u64 0xbc)
+
+  (const BitsToF32 u64 0xbe)
+
+  (const MemoryCopy u64 10)
+
+  (const BulkPrefix u64 0xfc)
+
+  (const SimdPrefix u64 0xfd)
+
+  (const LoadV128 u64 0x100)
+
+  (const StoreV128 u64 0x10b)
+
+  (const AddF32x4 u64 0x1e4)
+
+  (const MulF32x4 u64 0x1e6)
+
   (fn read-op (params (a (ref AState))) u64
     (uses (write a))
     (bounds (stack 160) (steps 32768))
 
     (body
       (var op u64 (pick-byte a))
-      (when (== op 253) (body (set! op (+ 256 (leb32 a false)))))
-      (set! a.memory (or (< (- op 40) 19) (or (== op 256) (== op 267))))
-      (when (== op 252)
+      (when (== op SimdPrefix) (body (set! op (+ SimdBase (leb32 a false)))))
+      (set! a.memory
+        (or (< (- op WOp.Load32) 19) (or (== op LoadV128) (== op StoreV128))))
+      (when (== op BulkPrefix)
         (body
           (let sub (pick-byte a))
           (call pick-byte a)
-          (when (== sub 10) (body (call pick-byte a)))
-          (set! a.arg (+ 64 (u32 (!= sub 10))))
+          (when (== sub MemoryCopy) (body (call pick-byte a)))
+          (set! a.arg (+ 64 (u32 (!= sub MemoryCopy))))
           (put a.params-map a.arg 3)
-          (return 16)))
-      (when (or (< (- op 2) 3) (or (== op 16) (< (- op 32) 3)))
+          (return WOp.Call)))
+      (when (or (< (- op WOp.Block) 3) (or (== op WOp.Call) (< (- op WOp.LocalGet) 3)))
         (body
           (set! a.arg (pick-byte a))))
       (when a.memory (body (call pick-byte a)))
-      (when (or a.memory (or (== op 12) (or (== op 13) (== op 65))))
+      (when
+        (or a.memory
+          (or (== op WOp.Branch) (or (== op WOp.BranchIf) (== op WOp.Const32))))
         (body
-          (set! a.arg (leb32 a (== op 65)))))
+          (set! a.arg (leb32 a (== op WOp.Const32)))))
       (return op)))
 
-  (fn operand-reg (params (a (ref AState)) (i u64)) u64
+  (fn operand-register (params (a (ref AState)) (i u64)) u64
     (uses (write a))
     (bounds (stack 208) (steps 32768))
 
@@ -309,7 +358,7 @@
       (when (< v 31) (body (return v)))
       (when (== v 31) (body (return i)))
       (when (and (> v A64Imm) (== v (+ A64Imm a.mask))) (body (return 13)))
-      (call to-reg a i v)
+      (call to-register a i v)
       (put a.values i i)
       (return i)))
 
@@ -323,12 +372,12 @@
           (let v (at a.values i))
           (when (and (!= v 31) (or (== home 0) (== home v)))
             (body
-              (call to-reg a i v)
+              (call to-register a i v)
               (put a.values i i)))))
 
       (return unit)))
 
-  (fn result-reg (params (a (ref AState)) (i u64)) u64
+  (fn result-register (params (a (ref AState)) (i u64)) u64
     (uses (write a))
     (bounds (stack 288) (steps 524288))
 
@@ -339,7 +388,7 @@
         (body
           (set! home (at a.homes (at a.ir (+ a.cur 1))))))
       (when (!= home 0) (body (call sync-prefix a i home)))
-      (let d (a-pick (== home 0) i home))
+      (let d (select-word (== home 0) i home))
       (put a.values i d)
       (return d)))
 
@@ -352,18 +401,20 @@
       (let home (at a.homes index))
       (let top a.top)
       (let word (+ a.slot-base (<< index 10)))
-      (when (== op 32)
+      (when (== op WOp.LocalGet)
         (body
           (when (== home 0) (body (call put-word a (+ (+ word 0x400000) (u32 top)))))
-          (put a.values top (a-pick (== home 0) top home))
+          (put a.values top (select-word (== home 0) top home))
           (set! a.top (+ top 1))
           (return unit)))
       (let i (- top 1))
       (when (== home a.base-reg) (body (set! a.base-reg 0)))
-      (when (== op 33) (body (set! a.top i)))
-      (when (== home 0) (body (return (put-word a (+ word (u32 (operand-reg a i)))))))
+      (when (== op WOp.LocalSet) (body (set! a.top i)))
+      (when (== home 0)
+        (body
+          (return (put-word a (+ word (u32 (operand-register a i)))))))
       (call sync-prefix a i home)
-      (call to-reg a home (at a.values i))
+      (call to-register a home (at a.values i))
       (put a.values i home)
       (return unit)))
 
@@ -376,33 +427,35 @@
     (body
       (let j a.depth)
       (var branch u64 a.branch)
-      (when (or (== op 4) (== op 13))
+      (when (or (== op WOp.If) (== op WOp.BranchIf))
         (body
           (set! a.top (- a.top 1))
-          (when (== branch 0) (body (set! branch (+ 0x35000000 (operand-reg a a.top)))))
-          (let invert (a-pick (>= branch 0x54000000) 1 0x1000000))
-          (when (== op 4) (body (set! branch (^ branch invert))))
+          (when (== branch 0)
+            (body
+              (set! branch (+ 0x35000000 (operand-register a a.top)))))
+          (let invert (select-word (>= branch 0x54000000) 1 0x1000000))
+          (when (== op WOp.If) (body (set! branch (^ branch invert))))
           (set! a.branch 0)))
       (call sync-prefix a a.top 0)
       (let here (field a.out used))
-      (when (< (- op 2) 3)
+      (when (< (- op WOp.Block) 3)
         (body
           (when (>= j (len a.label)) (body (return (fail-op a))))
-          (var target u64 (a-pick (== op 3) here 0))
-          (when (== op 4)
+          (var target u64 (select-word (== op WOp.Loop) here 0))
+          (when (== op WOp.If)
             (body
               (set! target (+ here (<< branch 32)))
               (call put-word a 0)))
-          (when (== op 2) (body (set! target AnswerChain)))
+          (when (== op WOp.Block) (body (set! target AnswerChain)))
           (put a.label j target)
           (put a.levels j a.top)
           (set! a.depth (+ j 1))
           (return unit)))
-      (when (or (== op 5) (== op 11))
+      (when (or (== op WOp.Else) (== op WOp.End))
         (body
           (let slot (- j 1))
           (let target (at a.label slot))
-          (when (== op 5) (body (call put-word a 0)))
+          (when (== op WOp.Else) (body (call put-word a 0)))
           (when (== (>> target 32) (>> AnswerChain 32))
             (body
               (var site u64 (& target 0xffffffff))
@@ -423,9 +476,9 @@
               (let dist (delta (field a.out used) site))
               (let conditional (!= code 0x14000000))
               (when (and conditional (>= dist 262144)) (body (return (fail-op a))))
-              (let bits (a-pick conditional (<< dist 5) dist))
+              (let bits (select-word conditional (<< dist 5) dist))
               (call patch a.out site (+ code bits) 4)))
-          (when (== op 11)
+          (when (== op WOp.End)
             (body
               (set! a.depth slot)
               (return unit)))
@@ -434,7 +487,7 @@
           (return unit)))
       (let row (- j (+ a.arg 1)))
       (let target (at a.label row))
-      (when (== op 12)
+      (when (== op WOp.Branch)
         (body
           (when (== (>> target 32) (>> AnswerChain 32))
             (body
@@ -459,12 +512,12 @@
         (body
           (let imm (scaled-offset (+ (- addr A64Imm) offset) size))
           (when (!= imm Bad64) (body (return (+ 0x10001e0 imm))))))
-      (let r (operand-reg a i))
+      (let r (operand-register a i))
       (when (== offset 0) (body (return (+ 0x2049e0 (<< r 16)))))
       (when (or (== r i) (!= r a.base-reg))
         (body
           (call put-word a (+ 0x8b0001ec (<< r 16)))
-          (set! a.base-reg (u32 (a-pick (== r i) 0 r)))))
+          (set! a.base-reg (u32 (select-word (== r i) 0 r)))))
       (let bits (scaled-offset offset size))
       (when (!= bits Bad64) (body (return (+ 0x1000180 bits))))
       (set! a.base-reg 0)
@@ -472,7 +525,7 @@
         (body
           (call put-word a (+ 0x9100018c (<< offset 10))))
         (body
-          (call to-reg a 13 (+ A64Imm offset))
+          (call to-register a 13 (+ A64Imm offset))
           (call put-word a 0x8b0d018c)))
       (return 0x1000180)))
 
@@ -481,30 +534,30 @@
     (bounds (stack 400) (steps 1048576))
 
     (body
-      (let vector (>= op 256))
-      (let store (and (>= op 54) (!= op 256)))
+      (let vector (>= op SimdBase))
+      (let store (and (>= op WOp.Store32) (!= op LoadV128)))
       (var base u64 0)
-      (when (or (== op 40) (== op 54)) (body (set! base 0xb8000000)))
-      (when (or (== op 41) (== op 55)) (body (set! base 0xf8000000)))
-      (when (== op 42) (body (set! base 0xbc000000)))
-      (when (or (== op 45) (== op 58)) (body (set! base 0x38000000)))
+      (when (or (== op WOp.Load32) (== op WOp.Store32)) (body (set! base 0xb8000000)))
+      (when (or (== op WOp.Load64) (== op WOp.Store64)) (body (set! base 0xf8000000)))
+      (when (== op WOp.LoadF32) (body (set! base 0xbc000000)))
+      (when (or (== op WOp.Load8) (== op WOp.Store8)) (body (set! base 0x38000000)))
       (when vector (body (set! base 0x3c800000)))
       (when (== base 0) (body (return (fail-op a))))
       (let i (- a.top 1))
       (let address (- i (u64 store)))
-      (let size (a-pick vector 16 (<< 1 (>> base 30))))
+      (let size (select-word vector 16 (<< 1 (>> base 30))))
       (let bits (+ base (address-bits a address size)))
       (when store
         (body
           (set! a.top address)
           (when (== (at a.values i) A64Imm) (body (return (put-word a (+ bits 31)))))
-          (return (put-word a (+ bits (operand-reg a i))))))
+          (return (put-word a (+ bits (operand-register a i))))))
       (let load (+ bits 0x400000))
-      (when (or (== op 42) vector)
+      (when (or (== op WOp.LoadF32) vector)
         (body
           (put a.values i 31)
           (return (put-word a (+ load i)))))
-      (return (put-word a (+ load (result-reg a i))))))
+      (return (put-word a (+ load (result-register a i))))))
 
   (fn stack-edge (params (a (ref AState)) (id u64) (bytes u64)) unit
     (uses (write a))
@@ -534,7 +587,7 @@
               (set! needed true)
               (let scalar (+ 0xf90003e0 (<< i 11)))
               (let quad (+ 0x3d8003e0 (<< i 10)))
-              (let store (a-pick (== v i) scalar quad))
+              (let store (select-word (== v i) scalar quad))
               (call put-word a (+ (+ store load) i))))))
 
       (when (and restore needed) (body (call put-word a (+ 0x910003ff size))))
@@ -553,22 +606,25 @@
       (var dest u64 live)
       (let pair (>= signature 512))
       (when (and pair (> live 10)) (body (return (fail-op a))))
-      (when (and (not pair) (>= signature 256)) (body (set! dest (result-reg a live))))
+      (when (and (not pair) (>= signature 256))
+        (body
+          (set! dest (result-register a live))))
       (let spill (spill-prefix a live false))
       (when (!= (len a.space) 0)
         (body
-          (call stack-edge a id (a-pick spill (* 16 live) 0))))
+          (call stack-edge a id (select-word spill (* 16 live) 0))))
       (for i 0 n
         (body
-          (call to-reg a i (a-pick (== i 0) first-arg (at a.values (+ live i))))))
+          (call to-register a i
+            (select-word (== i 0) first-arg (at a.values (+ live i))))))
 
       (call emit-branch a 0x94000000 (at a.pc id))
       (when pair
         (body
-          (call to-reg a (+ live 1) 1)
+          (call to-register a (+ live 1) 1)
           (put a.values (+ live 1) (+ live 1))
           (put a.values live live)))
-      (when (>= signature 256) (body (call to-reg a dest 0)))
+      (when (>= signature 256) (body (call to-register a dest 0)))
       (call spill-prefix a live true)
       (set! a.top (+ live (>> signature 8)))
       (return unit)))
@@ -581,28 +637,28 @@
 
     (body
       (let y (- a.top 1))
-      (let i (- y (u64 (!= op 69))))
-      (let x (operand-reg a i))
+      (let i (- y (u64 (!= op WOp.EqZero))))
+      (let x (operand-register a i))
       (let next (at a.ir a.cur))
       (let branch (and (== i 0) (or (== next 4) (== next 13))))
-      (let cc (- (u64 (at Conditions (- op 69))) 48))
+      (let cc (- (u64 (at Conditions (- op WOp.EqZero))) 48))
       (set! a.top (+ i 1))
-      (when (and branch (== op 69))
+      (when (and branch (== op WOp.EqZero))
         (body
           (set! a.branch (+ 0x34000000 x))
           (return unit)))
       (when (== next 27)
         (body
-          (call operand-reg a (- i 2))
-          (call operand-reg a (- i 1))))
-      (let v (a-pick (== op 69) A64Imm (at a.values y)))
+          (call operand-register a (- i 2))
+          (call operand-register a (- i 1))))
+      (let v (select-word (== op WOp.EqZero) A64Imm (at a.values y)))
       (if (< (- v A64Imm) 4096)
         (body
           (call put-word a (+ (+ 0x7100001f (<< x 5)) (<< (- v A64Imm) 10))))
         (body
-          (let cmp (a-pick (> op 79) 0xeb00001f 0x6b00001f))
-          (call put-word a (+ (+ cmp (<< x 5)) (<< (operand-reg a y) 16)))))
-      (let guard (and a.checked (or (== op 75) (== op 79))))
+          (let cmp (select-word (> op WOp.GreaterEqualU) 0xeb00001f 0x6b00001f))
+          (call put-word a (+ (+ cmp (<< x 5)) (<< (operand-register a y) 16)))))
+      (let guard (and a.checked (or (== op WOp.GreaterU) (== op WOp.GreaterEqualU))))
       (when (and guard (== (ir-word a) 0x0b004004))
         (body
           (set! a.cur (+ a.cur 4))
@@ -613,32 +669,34 @@
         (body
           (set! a.branch (+ 0x54000000 cc))
           (return unit)))
-      (let d (result-reg a i))
+      (let d (result-register a i))
       (return (put-word a (+ (+ 0x1a9f07e0 d) (<< (^ cc 1) 12))))))
 
-  (fn imm-op (params (op u64) (x u64) (value u64)) u64
+  (fn immediate-op (params (op u64) (x u64) (value u64)) u64
     (bounds (stack 88) (steps 2048))
 
     (body
-      (when (or (== op 106) (== op 107))
+      (when (or (== op WOp.Add) (== op WOp.Subtract))
         (body
           (let neg (> value 0xfffff000))
-          (let base (a-pick (!= (== op 106) neg) 0x11000000 0x51000000))
-          (let v (a-pick neg (- A64Imm value) value))
+          (let base (select-word (!= (== op WOp.Add) neg) 0x11000000 0x51000000))
+          (let v (select-word neg (- A64Imm value) value))
           (when (< v 4096) (body (return (+ base (<< v 10)))))))
       (let shift (& value 31))
-      (when (== op 116)
+      (when (== op WOp.ShiftLeft)
         (body
           (return (+ (+ 0x53000000 (<< (& (- 32 shift) 31) 16)) (<< (- 31 shift) 10)))))
-      (when (== op 118) (body (return (+ 0x53007c00 (<< shift 16)))))
-      (when (== op 120) (body (return (+ (+ 0x13800000 (<< x 16)) (<< shift 10)))))
+      (when (== op WOp.ShiftRightU) (body (return (+ 0x53007c00 (<< shift 16)))))
+      (when (== op WOp.RotateRight)
+        (body
+          (return (+ (+ 0x13800000 (<< x 16)) (<< shift 10)))))
       (return 0)))
 
   (const BinaryOps
     (slice u8)
     "0b000000 4b000000 1b007c00 00000000 1ac00800 00000000 00000000 0a000000 2a000000 4a000000 1ac02000 00000000 1ac02400 00000000 1ac02c00")
 
-  (fn save-regs (params (a (ref AState)) (restore bool)) unit
+  (fn save-registers (params (a (ref AState)) (restore bool)) unit
     (uses (write a))
     (bounds (stack 192) (steps 65536))
 
@@ -665,9 +723,9 @@
       (when (== a.results 2)
         (body
           (when (< a.top 2) (body (return (fail-op a))))
-          (call to-reg a 0 (at a.values (- a.top 2)))
-          (return (to-reg a 1 (at a.values (- a.top 1))))))
-      (when (!= a.top 0) (body (call to-reg a 0 (at a.values 0))))
+          (call to-register a 0 (at a.values (- a.top 2)))
+          (return (to-register a 1 (at a.values (- a.top 1))))))
+      (when (!= a.top 0) (body (call to-register a 0 (at a.values 0))))
       (return unit)))
 
   (fn arm-op (params (a (ref AState)) (op u64)) unit
@@ -675,10 +733,10 @@
     (bounds (stack 568) (steps 8388608))
 
     (body
-      (when (or (<= op 16) (== op 112)) (body (set! a.base-reg 0)))
-      (when (== op 0) (body (return (put-word a 0xd4200000))))
-      (when (< op 15) (body (return (control-op a op))))
-      (when (== op 15)
+      (when (or (<= op WOp.Call) (== op WOp.RemainderU)) (body (set! a.base-reg 0)))
+      (when (== op WOp.Trap) (body (return (put-word a 0xd4200000))))
+      (when (< op WOp.Return) (body (return (control-op a op))))
+      (when (== op WOp.Return)
         (body
           (call emit-results a)
           (set! a.top 0)
@@ -687,73 +745,74 @@
               (set! a.top (at a.levels (- a.depth 1)))))
           (when (== a.frame 0) (body (return (put-word a 0xd65f03c0))))
           (return (emit-branch a 0x14000000 a.exit-pc))))
-      (when (== op 16) (body (return (call-op a a.arg))))
-      (when (== op 26)
+      (when (== op WOp.Call) (body (return (call-op a a.arg))))
+      (when (== op WOp.Drop)
         (body
           (set! a.top (- a.top 1))
           (return unit)))
-      (when (< (- op 32) 3) (body (return (local-op a op))))
-      (when (== op 65)
+      (when (< (- op WOp.LocalGet) 3) (body (return (local-op a op))))
+      (when (== op WOp.Const32)
         (body
           (put a.values a.top (+ A64Imm a.arg))
           (set! a.top (+ a.top 1))
           (return unit)))
       (when a.memory (body (return (emit-memory a op))))
-      (when (< (- op 69) 18) (body (return (compare-op a op))))
+      (when (< (- op WOp.EqZero) 18) (body (return (compare-op a op))))
       (let y (- a.top 1))
-      (when (== op 188)
+      (when (== op F32ToBits)
         (body
-          (return (put-word a (+ (+ 0x1e260000 (<< y 5)) (result-reg a y))))))
-      (when (== op 190)
+          (return (put-word a (+ (+ 0x1e260000 (<< y 5)) (result-register a y))))))
+      (when (== op BitsToF32)
         (body
-          (call put-word a (+ (+ 0x1e270000 (<< (operand-reg a y) 5)) y))
+          (call put-word a (+ (+ 0x1e270000 (<< (operand-register a y) 5)) y))
           (put a.values y 31)
           (return unit)))
-      (when (== op 27)
+      (when (== op WOp.Select)
         (body
           (let i (- y 2))
-          (let pair (+ (<< (operand-reg a i) 5) (<< (operand-reg a (+ i 1)) 16)))
+          (let pair
+            (+ (<< (operand-register a i) 5) (<< (operand-register a (+ i 1)) 16)))
           (when (== a.branch 0)
             (body
-              (call put-word a (+ 0x7100001f (<< (operand-reg a y) 5)))
+              (call put-word a (+ 0x7100001f (<< (operand-register a y) 5)))
               (set! a.branch 1)))
           (call put-word a
-            (+ (+ (+ 0x1a800000 pair) (<< (& a.branch 15) 12)) (result-reg a i)))
+            (+ (+ (+ 0x1a800000 pair) (<< (& a.branch 15) 12)) (result-register a i)))
           (set! a.branch 0)
           (set! a.top (+ i 1))
           (return unit)))
       (let i (- y 1))
-      (let x (operand-reg a i))
+      (let x (operand-register a i))
       (set! a.top y)
       (let v (at a.values y))
       (var imm u64 0)
-      (when (>= v A64Imm) (body (set! imm (imm-op op x (- v A64Imm)))))
+      (when (>= v A64Imm) (body (set! imm (immediate-op op x (- v A64Imm)))))
       (when (!= imm 0)
         (body
-          (return (put-word a (+ (+ imm (<< x 5)) (result-reg a i))))))
-      (let rhs (operand-reg a y))
+          (return (put-word a (+ (+ imm (<< x 5)) (result-register a i))))))
+      (let rhs (operand-register a y))
       (let pair (+ (<< x 5) (<< rhs 16)))
-      (when (or (== op 110) (== op 112))
+      (when (or (== op WOp.DivideU) (== op WOp.RemainderU))
         (body
           (when (<= v A64Imm)
             (body
               (call put-word a (+ 0x35000040 rhs))
               (call put-word a 0xd4200000)))
-          (when (== op 112)
+          (when (== op WOp.RemainderU)
             (body
               (call put-word a (+ 0x1ac0080c pair))
               (let msub (+ (+ 0x1b008180 (<< rhs 16)) (<< x 10)))
-              (return (put-word a (+ msub (result-reg a i))))))))
+              (return (put-word a (+ msub (result-register a i))))))))
       (var opcode u64 0)
-      (when (< (- op 106) 15)
+      (when (< (- op WOp.Add) 15)
         (body
-          (set! opcode (a64-uint (window BinaryOps (* 9 (- op 106)) 8) 16))))
-      (when (== op 146) (body (set! opcode 0x1e202800)))
-      (when (== op 484) (body (set! opcode 0x4e20d400)))
-      (when (== op 486) (body (set! opcode 0x6e20dc00)))
+          (set! opcode (read-unsigned (window BinaryOps (* 9 (- op WOp.Add)) 8) 16))))
+      (when (== op AddF32) (body (set! opcode 0x1e202800)))
+      (when (== op AddF32x4) (body (set! opcode 0x4e20d400)))
+      (when (== op MulF32x4) (body (set! opcode 0x6e20dc00)))
       (when (== opcode 0) (body (return (fail-op a))))
       (var d u64 i)
-      (when (< op 146) (body (set! d (result-reg a i))))
+      (when (< op AddF32) (body (set! d (result-register a i))))
       (return (put-word a (+ (+ opcode pair) d)))))
 
   (fn assign-locals (params (a (ref AState)) (count u64) (end u64) (entry bool)) unit
@@ -775,33 +834,37 @@
         (decreases (- end a.cur))
         (body
           (let op (read-op a))
-          (when (== op 16) (body (set! a.leaf false)))
+          (when (== op WOp.Call) (body (set! a.leaf false)))
           (when (and a.memory (>= a.arg 4096)) (body (set! a.mask 0xffffffff)))
-          (when (and (and (== op 65) (> loops 0)) (== a.mask 0))
+          (when (and (and (== op WOp.Const32) (> loops 0)) (== a.mask 0))
             (body
               (when (< (- (at a.ir a.cur) 113) 3) (body (set! a.mask a.arg)))))
-          (when (< (- op 2) 3)
+          (when (< (- op WOp.Block) 3)
             (body
               (when (>= depth (len a.label)) (body (return (fail-op a))))
               (put a.label depth loops)
               (set! depth (+ depth 1))
-              (when (and (== op 3) (< loops 3)) (body (set! loops (+ loops 1))))))
-          (when (or (== op 5) (== op 11))
+              (when (and (== op WOp.Loop) (< loops 3))
+                (body
+                  (set! loops (+ loops 1))))))
+          (when (or (== op WOp.Else) (== op WOp.End))
             (body
               (for i 0 count
                 (body
                   (when (> (at a.homes i) depth) (body (put a.homes i 0)))))))
-          (when (== op 11)
+          (when (== op WOp.End)
             (body
               (set! depth (- depth 1))
               (set! loops (at a.label depth))))
-          (when (< (- op 32) 3)
+          (when (< (- op WOp.LocalGet) 3)
             (body
               (let slot a.arg)
               (var rank u64 (at a.scores slot))
               (let first (== (at a.homes slot) 0))
-              (when (and first (== op 32)) (body (set! rank (| rank A64Imm))))
-              (when (and first (!= op 32)) (body (put a.homes slot (+ depth 1))))
+              (when (and first (== op WOp.LocalGet)) (body (set! rank (| rank A64Imm))))
+              (when (and first (!= op WOp.LocalGet))
+                (body
+                  (put a.homes slot (+ depth 1))))
               (put a.scores slot (+ rank (<< 1 (* loops 2))))))))
 
       (set! a.cur start)
@@ -811,8 +874,8 @@
 
       (set! a.saved (u64 (not a.leaf)))
       (put a.saves 0 30)
-      (let free (a-pick a.leaf (a-pick entry 7 5) 0))
-      (for r 0 (a-pick a.leaf 17 12)
+      (let free (select-word a.leaf (select-word entry 7 5) 0))
+      (for r 0 (select-word a.leaf 17 12)
         (body
           (var best u64 0)
           (var local u64 0)
@@ -831,7 +894,7 @@
               (set! reg (& (>> 0x11100e0b0a0908 (* r 8)) 255)))
             (body
               (let slot (- r free))
-              (set! reg (+ slot (a-pick (< slot 10) 19 6)))
+              (set! reg (+ slot (select-word (< slot 10) 19 6)))
               (put a.saves a.saved (u8 reg))
               (set! a.saved (+ a.saved 1))))
           (put a.homes local reg)))
@@ -880,27 +943,29 @@
           (put a.space (+ 4096 id) a.frame)
           (put a.space (+ 4160 id) a.frame)))
       (when (!= frame 0) (body (call put-word a (+ 0xd10003ff (<< a.frame 10)))))
-      (call save-regs a false)
+      (call save-registers a false)
       (for i 0 count
         (body
           (when (>= (at a.scores i) A64Imm)
             (body
               (let home (at a.homes i))
               (let param (< i params-n))
-              (when (!= home 0) (body (call to-reg a home (a-pick param i A64Imm))))
+              (when (!= home 0)
+                (body
+                  (call to-register a home (select-word param i A64Imm))))
               (when (== home 0)
                 (body
                   (let slot (+ a.slot-base (u32 (<< i 10))))
-                  (call put-word a (+ slot (u32 (a-pick param i 31))))))))))
+                  (call put-word a (+ slot (u32 (select-word param i 31))))))))))
 
       (when (or (not a.leaf) (== a.mask 0xffffffff)) (body (set! a.mask 0)))
-      (when (!= a.mask 0) (body (call to-reg a 13 (+ A64Imm a.mask))))
+      (when (!= a.mask 0) (body (call to-register a 13 (+ A64Imm a.mask))))
       (set! a.exit-pc (at a.epilogues id))
       (set! a.base-reg 0)
       (set! a.top 0)
       (set! a.depth 0)
       (set! a.branch 0)
-      (let limit (a-pick a.leaf 8 12))
+      (let limit (select-word a.leaf 8 12))
       (while (and (< (+ a.cur 1) end) (not a.failed))
         (decreases (- end a.cur))
         (body
@@ -912,10 +977,10 @@
             (body
               (return (fail-op a))))))
 
-      (when (or (!= (pick-byte a) 11) (!= a.depth 0)) (body (set! a.failed true)))
+      (when (or (!= (pick-byte a) WOp.End) (!= a.depth 0)) (body (set! a.failed true)))
       (when (!= a.top 0) (body (call emit-results a)))
       (put a.epilogues id (field a.out used))
-      (call save-regs a true)
+      (call save-registers a true)
       (when (!= a.frame 0) (body (call put-word a (+ 0x910003ff (<< a.frame 10)))))
       (return (put-word a 0xd65f03c0))))
 
@@ -939,7 +1004,7 @@
           (let x (ir-word a))
           (when (== x Bad64) (body (return (fail-op a))))
           (set! a.cur (+ a.cur 4))
-          (call to-reg a 12 (+ A64Imm x))
+          (call to-register a 12 (+ A64Imm x))
           (if (< i 4096)
             (body
               (call put-word a (+ 0xb90001ec (<< i 10))))
@@ -967,17 +1032,17 @@
               (set! escaped true))
             (body
               (when (>= n 16380) (body (return false)))
-              (let c (a-pick (and escaped (== b 110)) 10 b))
+              (let c (select-word (and escaped (== b 110)) 10 b))
               (set! escaped false)
               (set! word (| word (<< c (* 8 (% n 4)))))
               (set! n (+ n 1))
               (when (or (== (% n 4) 0) (== (+ i 2) (len s)))
                 (body
-                  (call to-reg a 12 (+ A64Imm word))
+                  (call to-register a 12 (+ A64Imm word))
                   (call put-word a (+ 0xb90001ac (<< (/ (+ n 3) 4) 10)))
                   (set! word 0)))))))
 
-      (call to-reg a 12 (+ A64Imm n))
+      (call to-register a 12 (+ A64Imm n))
       (call put-word a 0xb90001ac)
       (return true)))
 
@@ -995,7 +1060,7 @@
         (body
           (when (not a.standalone)
             (body
-              (call put-word a (a-pick pair 0xaa0403ef 0xaa0303ef))))))
+              (call put-word a (select-word pair 0xaa0403ef 0xaa0303ef))))))
       (while (and (not a.failed) (< a.cur (len a.ir)))
         (decreases (- (len a.ir) a.cur))
         (body
@@ -1037,7 +1102,7 @@
             (body
               (set! a.cur (+ a.cur 4))
               (let bytes (leb32 a false))
-              (when (> bytes (a-pick process 16384 65536)) (body (return false)))
+              (when (> bytes (select-word process 16384 65536)) (body (return false)))
               (call store-table a (/ bytes 4))))
           (set! a.cur end)))
 
@@ -1079,13 +1144,13 @@
             (body
               (call put-block o
                 "52800000 914021e1 52900002 528007e8 d4000001 7100001f 540002cb 340002c0 2a0003e1 52900000 52a00022")
-              (call emit-branch a 0x94000000 (a-pick abi.pair adapter target))
+              (call emit-branch a 0x94000000 (select-word abi.pair adapter target))
               (call put-block o
                 "7140401f 540001e8 34fffe40 2a0003f3 914041f4 52800020 aa1403e1 2a1303e2 52800808 d4000001 7100001f 540000ad 8b000294 4b000273 35fffef3 17ffffe5 52800820 52800bc8 d4000001 d4200000")
               (when abi.pair
                 (body
                   (set! adapter o.used)
-                  (call to-reg a 3 (+ A64Imm 65536))
+                  (call to-register a 3 (+ A64Imm 65536))
                   (call emit-branch a 0x14000000 target))))
             (body
               (when (!= a.entry 0) (body (call emit-branch a 0x14000000 target)))))
@@ -1132,7 +1197,7 @@
           (when (== node.kind Tok.Struct)
             (body
               (when (>= (+ i 4) node.end) (body (return false)))
-              (when (a64-equal (a64-name src (ref (at nodes (+ i 1)))) key)
+              (when (same-spelling (a64-name src (ref (at nodes (+ i 1)))) key)
                 (body
                   (when (== (field (at nodes (+ i 4)) size) 0)
                     (body
@@ -1155,15 +1220,17 @@
         (body
           (let node (ref (at nodes i)))
           (let k node.kind)
-          (when (or (== k 39) (== k Tok.Fn))
+          (when (or (== k Tok.Meta) (== k Tok.Fn))
             (body
               (when (>= (+ i 1) node.end) (body (return 0)))
               (let name (a64-name src (ref (at nodes (+ i 1)))))
-              (when (and (== k Tok.Fn) (a64-equal name "run")) (body (set! entry i)))
-              (when (and (== k 39) (a64-equal name "checked-slices"))
+              (when (and (== k Tok.Fn) (same-spelling name "run"))
+                (body
+                  (set! entry i)))
+              (when (and (== k Tok.Meta) (same-spelling name "checked-slices"))
                 (body
                   (set! abi.checked true)))
-              (when (and (== k 39) (a64-equal name "arm64-linux"))
+              (when (and (== k Tok.Meta) (same-spelling name "arm64-linux"))
                 (body
                   (let size (- node.end (u32 i)))
                   (when (or abi.process (or (< size 3) (> size 4)))
@@ -1190,17 +1257,17 @@
         (body
           (when (>= count 4) (body (return 0)))
           (let k (field (at nodes (+ i 1)) kind))
-          (when (and (== k 48) (word-record src nodes (+ i 2)))
+          (when (and (== k Tok.Ref) (word-record src nodes (+ i 2)))
             (body
               (set! abi.align-mask (u8 (| abi.align-mask (u8 (<< 1 count)))))))
-          (when (and abi.checked (or (== k 41) (== k 53)))
+          (when (and abi.checked (or (== k Tok.MutSlice) (== k Tok.Slice)))
             (body
               (when abi.process
                 (body
-                  (let output (and (== count 2) (== k 41)))
+                  (let output (and (== count 2) (== k Tok.MutSlice)))
                   (when (and (!= count 0) (not output)) (body (return 0)))
                   (let elem (a64-name src (ref (at nodes (+ i 2)))))
-                  (when (not (a64-equal elem "u8")) (body (return 0)))))
+                  (when (not (same-spelling elem "u8")) (body (return 0)))))
               (set! slices (+ slices 1))
               (set! count (+ count 1))))
           (set! count (+ count 1))
@@ -1217,7 +1284,7 @@
       (when (>= (argc) 4) (body (return (argv 3))))
       (return "<arm64>")))
 
-  (fn a64-err (params (src (slice u8)) (node (ref Node)) (text (slice u8))) bool
+  (fn arm-error (params (src (slice u8)) (node (ref Node)) (text (slice u8))) bool
     (uses linux (read src node text))
     (bounds (stack 616) (steps 1073741824))
 
@@ -1229,8 +1296,11 @@
         (body
           (when (== (at text i) 10)
             (body
-              (when (!= start 0) (body (set! end i)))
-              (when (== start 0) (body (set! start (+ i 1))))))))
+              (if (== start 0)
+                (body
+                  (set! start (+ i 1)))
+                (body
+                  (set! end i)))))))
 
       (assert (!= start 0))
       (call diag-header 7 (window text 0 (- start 1)))
@@ -1270,40 +1340,49 @@
             (body
               (let op (read-op a))
               (cond
-                (on (< (- op 2) 3)
+                (on (< (- op WOp.Block) 3)
                   (body
                     (when (>= depth (len a.levels)) (body (return false)))
-                    (set! height (- height (u64 (== op 4))))
+                    (set! height (- height (u64 (== op WOp.If))))
                     (put a.levels depth height)
                     (set! depth (+ depth 1))))
-                (on (or (== op 5) (== op 15))
+                (on (or (== op WOp.Else) (== op WOp.Return))
                   (body
                     (set! height 0)
                     (when (!= depth 0) (body (set! height (at a.levels (- depth 1)))))))
-                (on (== op 11) (body (set! depth (- depth 1))))
-                (on (== op 16)
+                (on (== op WOp.End) (body (set! depth (- depth 1))))
+                (on (== op WOp.Call)
                   (body
                     (let sig (at a.params-map a.arg))
                     (set! height (- height (& sig 255)))
                     (call stack-edge a a.arg (* 4 height))
                     (set! height (+ height (>> sig 8)))))
-                (on (or (== op 32) (== op 65)) (body (set! height (+ height 1))))
-                (on (or (== op 54) (== op 58)) (body (set! height (- height 2))))
-                (on (or (or (== op 13) (== op 26)) (or (== op 33) (< (- op 70) 51)))
+                (on (or (== op WOp.LocalGet) (== op WOp.Const32))
+                  (body
+                    (set! height (+ height 1))))
+                (on (or (== op WOp.Store32) (== op WOp.Store8))
+                  (body
+                    (set! height (- height 2))))
+                (on
+                  (or
+                    (or (== op WOp.BranchIf) (== op WOp.Drop))
+                    (or (== op WOp.LocalSet) (< (- op WOp.Equal) 51)))
                   (body
                     (set! height (- height 1))))
                 (body
                   (when
                     (not
                       (or
-                        (or (== op 0) (== op 12))
-                        (or (or (== op 34) (== op 69)) (or (== op 40) (== op 45)))))
+                        (or (== op WOp.Trap) (== op WOp.Branch))
+                        (or
+                          (or (== op WOp.LocalTee) (== op WOp.EqZero))
+                          (or (== op WOp.Load32) (== op WOp.Load8)))))
                     (body
                       (return false)))))
               (when (> height 65536) (body (return false)))
               (when (> height peak) (body (set! peak height)))))
 
-          (when (or (!= depth 0) (!= (pick-byte a) 11)) (body (return false)))
+          (when (or (!= depth 0) (!= (pick-byte a) WOp.End)) (body (return false)))
           (put space (+ 4096 i) (* 4 slots))
           (put space (+ 4160 i) (* 4 (+ slots peak)))))
 
@@ -1429,7 +1508,7 @@
       (when
         (or
           (!= (field (at nodes 2) end) 4)
-          (not (a64-equal (a64-name src (ref (at nodes 3))) "run")))
+          (not (same-spelling (a64-name src (ref (at nodes 3))) "run")))
         (body
           (call diag-header 7 "ARM64 effect modules must export only run")
           (return 7)))
@@ -1486,7 +1565,7 @@
       (when (<= n 6)
         (body
           (return
-            (a64-err src
+            (arm-error src
               (ref (at nodes 0))
               "incomplete ARM64 module\nmissing ARM64 declarations\nARM64 modules must export 'run' or declare '(meta arm64 (instruction ...) ...)'"))))
       (for i 0 n
@@ -1495,7 +1574,7 @@
           (when (or (== k Tok.Generic) (== k Tok.Instance))
             (body
               (return
-                (a64-err src
+                (arm-error src
                   (ref (at nodes i))
                   "generic declarations and instances are not supported on the ARM64 backend\nunsupported generic form"))))))
 
@@ -1505,20 +1584,20 @@
       (when
         (and
           (and (== exports 4) (== (field (at nodes 4) end) 5))
-          (a64-equal (a64-name src (ref (at nodes 3))) "run"))
+          (same-spelling (a64-name src (ref (at nodes 3))) "run"))
         (body
           (var abi Entry)
           (let entry (scan-entry src (window nodes 0 n) (ref abi)))
           (when (== entry Bad64)
             (body
               (return
-                (a64-err src
+                (arm-error src
                   (ref (at nodes 1))
                   "invalid '(meta arm64-linux ...)' option in ARM64 module\ninvalid Linux filter option"))))
           (when (== entry 0)
             (body
               (return
-                (a64-err src
+                (arm-error src
                   (ref (at nodes 3))
                   "invalid 'run' entry signature for ARM64 target\nunsupported 'run' signature\ncheck parameter and return types for the ARM64 linear Core ABI"))))
           (var module-name Node (at nodes 1))
@@ -1527,28 +1606,28 @@
               (and
                 (== (wasm-build src (ref tmp)) 0)
                 (emit-linear (window tmp.data 0 tmp.used) o (ref abi)))
-              (a64-err src
+              (arm-error src
                 (ref module-name)
                 "ARM64 linear Core lowering failed\nunsupported operation, register pressure, or branch displacement")))))
       (when (or (!= exports 3) (!= (field (at nodes 3) end) 4))
         (body
           (return
-            (a64-err src
+            (arm-error src
               (ref (at nodes 2))
               "ARM64 module must export 'run' (with empty imports) or use empty '(export)'/'(import)' with '(meta arm64 ...)'\nunexpected export or import list"))))
       (when
         (or
           (!= (field (at nodes 4) end) n)
-          (not (a64-equal (a64-name src (ref (at nodes 4))) "meta")))
+          (not (same-spelling (a64-name src (ref (at nodes 4))) "meta")))
         (body
           (return
-            (a64-err src
+            (arm-error src
               (ref (at nodes 4))
               "expected a single '(meta arm64 ...)' block in ARM64 assembly module\nexpected '(meta arm64 ...)'"))))
-      (when (not (a64-equal (a64-name src (ref (at nodes 5))) "arm64"))
+      (when (not (same-spelling (a64-name src (ref (at nodes 5))) "arm64"))
         (body
           (return
-            (a64-err src
+            (arm-error src
               (ref (at nodes 5))
               "expected '(meta arm64 ...)' block\nexpected 'arm64' meta topic"))))
       (var pos u64 6)
@@ -1561,18 +1640,18 @@
           (when (or (!= width 0) (!= node.kind Tok.Head))
             (body
               (return
-                (a64-err src node
+                (arm-error src node
                   "invalid item inside '(meta arm64 ...)'\nexpected instruction form or trailing '(bytes ...)' / '(words ...)'"))))
           (let name (a64-name src node))
-          (when (a64-equal name "bytes") (body (set! width 1)))
-          (when (a64-equal name "words") (body (set! width 8)))
+          (when (same-spelling name "bytes") (body (set! width 1)))
+          (when (same-spelling name "words") (body (set! width 8)))
           (when (== width 0) (body (set! count (+ count 1))))
           (set! pos node.end)))
 
       (when (== count 0)
         (body
           (return
-            (a64-err src
+            (arm-error src
               (ref (at nodes 5))
               "'(meta arm64 ...)' contains no instructions\nempty instruction list"))))
       (set! pos 6)
@@ -1583,7 +1662,7 @@
           (when (>= bits Bad64)
             (body
               (return
-                (a64-err src
+                (arm-error src
                   (ref (at nodes pos))
                   "invalid ARM64 instruction, register, immediate, or branch target\ncannot encode instruction\ncheck mnemonic spelling, register index (0..31), immediate range, and branch target"))))
           (call le o bits 4)
@@ -1596,13 +1675,13 @@
           (when (!= item.kind Tok.Integer)
             (body
               (return
-                (a64-err src item
+                (arm-error src item
                   "expected integer literal in ARM64 data section\nnon-integer data element"))))
-          (let value (a64-uint (a64-name src item) 10))
+          (let value (read-unsigned (a64-name src item) 10))
           (when (or (>= value Bad64) (and (== width 1) (> value 255)))
             (body
               (return
-                (a64-err src item
+                (arm-error src item
                   "data literal out of range for '(bytes ...)' or '(words ...)'\nliteral out of range"))))
           (call le o value width)))
 
