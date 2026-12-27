@@ -180,6 +180,16 @@ for mode in --mode=dev build --mode=release; do
     printf '%s\n' "$row" >"$d/want"
     expect hexdump
 
+    # A second full block needs a leading separator. The output now fills
+    # the shared buffer up to and including the last input byte.
+    i=0
+    while [ "$i" -lt 512 ]; do
+        printf '0123456789abcdef'
+        printf '30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66\n' >&3
+        i=$((i + 1))
+    done >"$d/input" 3>"$d/want"
+    expect hexdump
+
     # Cross decimal widths and a read boundary with consecutive newlines.
     i=1
     while [ "$i" -le 1025 ]; do
