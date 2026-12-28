@@ -106,6 +106,161 @@
     (need (== controls 24) "strict controls")
     (return controls))
 
+  (struct StrictTotals
+    (clauses u64)
+    (loops u64)
+    (images u64)
+    (runs u64)
+    (controls u64))
+
+  (fn fixture ((name (slice u8)) (suffix (slice u8))) (slice u8)
+    (uses linux (read name suffix))
+    (bounds (stack 2048) (heap 8192) (steps 1099511627776))
+
+    (return (join "test/blade/proof/" (join name suffix))))
+
+  (fn vectors ((s (ref Launch)) (name (slice u8))) u64
+    (uses linux (write s) (read name))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (when (same name "widths")
+      (quiet s "@/app" 0)
+      (return 1))
+    (if (same name "limits")
+      (body
+        (feed s "@/app" (binary "00000000") 0)
+        (feed s "@/app" (binary "ffffffff") 4)
+        (feed s "@/app" (binary "ff00ff00") 127)
+        (feed s "@/app" (binary "00010203") 1)
+        (feed s "@/app" (binary "010203") 250))
+      (body
+        (need (same name "aliases") name)
+        (feed s "@/app" (binary "ff01") 253)
+        (feed s "@/app" (binary "1234") 122)
+        (feed s "@/app" (binary "1010") 48)
+        (feed s "@/app" (binary "8289") 144)
+        (feed s "@/app" (binary "ff") 250)))
+    (return 5))
+
+  (fn certify
+    ((s (ref Launch)) (t (ref StrictTotals)) (name (slice u8)) (owner (slice u8))) unit
+    (uses linux (write s t) (read name owner))
+    (bounds (stack 163840) (heap 67108864) (steps 18446744073709551615))
+
+    (let file (fixture name ".blade"))
+    (let expected (load (fixture name ".expected")))
+    (need (has expected "unproved_clauses=0 unproved_export_clauses=0 ") name)
+    (need (has expected " unproved_bounds=0") name)
+    (execute s (args "build/blade_rel fmt" file) 0)
+    (require s (same s.output (load file)) file)
+    (for i 0 2
+      (let tool (select (== i 0) dev release))
+      (execute s (args tool (args "audit --strict --nonfunc" file)) 0)
+      (require s (same s.output expected) name))
+
+    (let clauses
+      (+ (lines expected "requires [proved]") (lines expected "ensures [proved]")))
+    (set! t.clauses (+ t.clauses clauses))
+    (set! t.loops (+ t.loops (lines expected "invariant [proved]")))
+    (let stem (path s (join "@/" owner)))
+    (let proof-file (join stem ".bproof"))
+    (let api-file (join stem ".biface"))
+    (for tier 0 2
+      (let mode (select (== tier 0) "--internal-dev" "build"))
+      (remove proof-file)
+      (remove api-file)
+      (let (mut first) (type (slice u8) ""))
+      (for i 0 2
+        (let tool (select (== i tier) dev release))
+        (let compiler (args tool mode))
+        (image s (args compiler (args "--invariants" file)))
+        (let plain (load (path s "@/app")))
+        (image s (args compiler (args "--nonfunc --cache=@" file)))
+        (let cache (select (== i 0) "cache miss:" "cache hit:"))
+        (require s (exact-line s.errors (args cache file)) cache)
+        (fresh s proof-file)
+        (fresh s api-file)
+        (require s (same plain (load (path s "@/app"))) "strict cached image")
+        (if (== i 0)
+          (body
+            (set! first plain))
+          (body
+            (require s (same first plain) "strict compiler images")))
+        (execute s "build/blade1 verify @/app" 0)
+        (execute s "build/blade_rel verify @/app" 0)
+        (set! t.images (+ t.images 1))
+        (set! t.runs (+ t.runs (vectors s name)))))
+
+    (return unit))
+
+  (fn reject-change ((s (ref Launch)) (line (slice u8))) unit
+    (uses linux (write s) (read line))
+    (bounds (stack 131072) (heap 4194304) (steps 18446744073709551615))
+
+    (let (mut row) (type Cursor (Cursor line)))
+    (let file (fixture (split (ref row) 124) ".blade"))
+    (let mode (split (ref row) 124))
+    (let needle (split (ref row) 124))
+    (let edit (split (ref row) 124))
+    (let code (decimal (split (ref row) 124)))
+    (let header (path s (split (ref row) 124)))
+    (let detail row.data)
+    (let changed "@/mutant.blade")
+    (save (path s changed) (replacement (load file) needle edit))
+    (let status (same mode "status"))
+    (let build (same mode "build"))
+    (let strict (same mode "strict"))
+    (need (or build strict status (same mode "audit")) line)
+    (let audit (select strict "audit --strict" "audit --strict --nonfunc"))
+    (let command
+      (select build
+        (args "build --nonfunc" (args changed "-o @/app"))
+        (args audit changed)))
+    (let out (path s "@/app"))
+    (let (mut report) (type (slice u8) ""))
+    (let (mut errors) (type (slice u8) ""))
+    (for i 0 2
+      (let tool (select (== i 0) dev release))
+      (remove out)
+      (execute s (args tool command) code)
+      (no-output s out)
+      (require s (exact-line s.errors header) line)
+      (if (== i 0)
+        (body
+          (set! report (join s.output ""))
+          (set! errors (join s.errors "")))
+        (body
+          (require s (and (same s.output report) (same s.errors errors)) line)))
+      (if status
+        (body
+          (require s (exact-line report detail) line)
+          (require s (has report "unproved_clauses=1 unproved_export_clauses=1 ") line)
+          (execute s (args tool (args "audit --status --nonfunc" changed)) 0)
+          (require s (same s.output report) line))
+        (body
+          (when (> (len detail) 0) (require s (has s.errors detail) line)))))
+
+    (return unit))
+
+  (fn extra-strict ((s (ref Launch))) StrictTotals
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let (mut totals) (type StrictTotals (StrictTotals 0 0 0 0 0)))
+    (certify s (ref totals) "limits" "CheckedOffsets")
+    (certify s (ref totals) "aliases" "WindowChecks")
+    (certify s (ref totals) "widths" "Widths")
+    (need (and (== totals.clauses 30) (== totals.loops 3)) "strict proof totals")
+    (need (and (== totals.images 12) (== totals.runs 44)) "strict proof images")
+    (let (mut cases) (type Cursor (Cursor (load "test/blade/negative/strict.cases"))))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (reject-change s (split (ref cases) 10))
+      (set! totals.controls (+ totals.controls 2)))
+
+    (need (== totals.controls 114) "strict proof controls")
+    (return totals))
+
   (fn strict-corpus ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
@@ -133,9 +288,10 @@
       (packets s (args tool "build") files)
       (set! controls (+ controls (mutate s tool))))
 
-    (count-field "strict_exports=" 20)
-    (count-field "strict_loops=" 3)
+    (let extra (extra-strict s))
+    (count-field "strict_exports=" (+ 20 extra.clauses))
+    (count-field "strict_loops=" (+ 3 extra.loops))
     (count-field "unproved_export_clauses=" 0)
-    (count-field "strict_images=" 4)
-    (count-field "strict_runs=" 40)
-    (return (count-field "strict_controls=" controls))))
+    (count-field "strict_images=" (+ 4 extra.images))
+    (count-field "strict_runs=" (+ 40 extra.runs))
+    (return (count-field "strict_controls=" (+ controls extra.controls)))))
