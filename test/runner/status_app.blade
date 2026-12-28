@@ -375,6 +375,85 @@
     (proved report "App.app")
     (return (proved report "LinuxHost.main")))
 
+  (fn pipeline-reply ((route u64) (card u64) (stale bool) (last bool)) (slice u8)
+    (uses linux)
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let plain "text/plain; charset=utf-8")
+    (when (> route 4) (return (reply "400 Bad Request" plain true "Bad Request")))
+    (when (or (== card 0) (== route 2))
+      (return (reply "404 Not Found" plain last "Not Found")))
+    (when (== route 1)
+      (let text (select (== card 3) "&lt;a&gt;" "b&amp;"))
+      (let age (select stale "stale" "fresh"))
+      (let html
+        (formatted "<div><h1>Status</h1><p title=\"$1\">$1</p><span>$2</span></div>"
+          (field-list text age)))
+      (return (reply "200 OK" "text/html; charset=utf-8" last html)))
+    (let value (select (== card 3) "<a>" "b&"))
+    (let data
+      (formatted "{\"message\":\"$1\",\"stale\":$2}"
+        (field-list value (select stale "true" "false"))))
+    (return (reply "200 OK" "application/json" last data)))
+
+  (struct Request
+    (data (slice u8)))
+
+  (fn pipelines ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut requests) (type (array Request 7)))
+    (set! (at requests 0 data) (get "/status"))
+    (set! (at requests 1 data) (get "/"))
+    (set! (at requests 2 data) (get "/absent"))
+    (set! (at requests 3 data) (submit "<a>"))
+    (set! (at requests 4 data) (submit "b&"))
+    (set! (at requests 5 data) (submit ""))
+    (set! (at requests 6 data) (changed (submit "b&") "application/json" "text/plain"))
+    (let (mut completed) (type u64 0))
+    (let (mut rejected) (type u64 0))
+    (for sequence 0 343
+      (let (mut code) (type u64 sequence))
+      (let (mut input) (type (slice u8) ""))
+      (let (mut output) (type (slice u8) ""))
+      (let (mut card) (type u64 0))
+      (let (mut saved) (type u64 0))
+      (let (mut closed) (type bool false))
+      (for tick 0 3
+        (let route (% code 7))
+        (set! code (/ code 7))
+        (set! input (join input (at requests route data)))
+        (when (not closed)
+          (when (or (== route 3) (== route 4))
+            (set! card route)
+            (set! saved tick))
+          (let stale (== (- tick saved) 2))
+          (set! output (join output (pipeline-reply route card stale (== tick 2))))
+          (set! closed (> route 4))))
+
+      (run s (Transcript input output) 0)
+      (if closed
+        (body
+          (set! rejected (+ rejected 1)))
+        (body
+          (set! completed (+ completed 1)))))
+
+    (need (and (== completed 125) (== rejected 218)) "status pipelines")
+    (let first (at requests 3 data))
+    (let second (at requests 4 data))
+    (let accepted (pipeline-reply 3 3 false false))
+    (let failed (join accepted (pipeline-reply 5 3 false true)))
+    (run s (Transcript first (pipeline-reply 3 3 false true)) 0)
+    (for cut 1 (len second)
+      (run s (Transcript (join first (window second 0 cut)) failed) 0)
+      (set! rejected (+ rejected 1)))
+
+    (run s
+      (Transcript (join first second) (join accepted (pipeline-reply 4 4 false true)))
+      0)
+    (return rejected))
+
   (fn validate ((s (ref Launch)) (files (slice u8)) (memory bool)) u64
     (uses linux (write s) (read files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -401,7 +480,7 @@
           (run s (Transcript "" "") 0))
         (body
           (exercise s)
-          (set! extra (+ extra (boundaries s) (escape-positions s))))))
+          (set! extra (+ extra (boundaries s) (escape-positions s) (pipelines s))))))
 
     (return extra))
 
