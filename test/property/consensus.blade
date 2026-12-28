@@ -9,37 +9,33 @@
     (published u64)
     (ack u64))
 
-  (fn elect (params (candidate (ref Replica)) (voter (ref Replica))) unit
+  (fn elect ((candidate (ref Replica)) (voter (ref Replica))) unit
     (uses (write candidate voter))
     (bounds (stack 1024) (steps 2048))
 
-    (body
-      (assert (raft-timeout candidate))
-      (let ballot (raft-send candidate 3))
-      (let vote (raft-receive voter ballot))
-      (let _ (raft-receive candidate vote))
-      (let status (raft-status candidate))
-      (assert (== status.role Leader))
-      (return unit)))
+    (assert (raft-timeout candidate))
+    (let ballot (raft-send candidate 3))
+    (let vote (raft-receive voter ballot))
+    (let _ (raft-receive candidate vote))
+    (let status (raft-status candidate))
+    (assert (== status.role Leader))
+    (return unit))
 
-  (fn agrees (params (r (ref Replica)) (prefix u64)) bool
+  (fn agrees ((r (ref Replica)) (prefix u64)) bool
     (uses (read r))
     (bounds (stack 256) (steps 512))
 
-    (body
-      (let current (raft-status r))
-      (when (== prefix 0)
-        (body
-          (let first (raft-entry r 0))
-          (return (and (== current.used 1) (== first.term 1) (== first.value 99)))))
-      (when (!= current.used prefix) (body (return false)))
-      (for i 0 4
-        (body
-          (when (== i prefix) (body (return true)))
-          (let entry (raft-entry r i))
-          (when (or (!= entry.term 2) (!= entry.value (+ i 1))) (body (return false)))))
+    (let current (raft-status r))
+    (when (== prefix 0)
+      (let first (raft-entry r 0))
+      (return (and (== current.used 1) (== first.term 1) (== first.value 99))))
+    (when (!= current.used prefix) (return false))
+    (for i 0 4
+      (when (== i prefix) (return true))
+      (let entry (raft-entry r i))
+      (when (or (!= entry.term 2) (!= entry.value (+ i 1))) (return false)))
 
-      true))
+    true)
 
   (struct Run
     (old-log (array Entry 4))
@@ -50,136 +46,116 @@
     (voter-match (array u64 3))
     (mail (array Link 2)))
 
-  (fn matches (params (trace (slice u64))) Comparison
+  (fn matches ((trace (slice u64))) Comparison
     (uses (read trace))
     (bounds (stack 3100) (steps 200000))
 
-    (body
-      (let (mut r) (type Run))
-      (let (mut old) (type Replica (raft-init 1 r.old-log r.old-match)))
-      (let (mut leader) (type Replica (raft-init 2 r.leader-log r.leader-match)))
-      (let (mut voter) (type Replica (raft-init 3 r.voter-log r.voter-match)))
-      (elect (ref old) (ref voter))
-      (assert (raft-propose (ref old) 99))
-      (assert (raft-timeout (ref leader)))
-      (elect (ref leader) (ref voter))
-      (let (mut link) (type Link))
-      (set! link.request (raft-send (ref leader) 1))
-      (for i 0 2
+    (let (mut r) (type Run))
+    (let (mut old) (type Replica (raft-init 1 r.old-log r.old-match)))
+    (let (mut leader) (type Replica (raft-init 2 r.leader-log r.leader-match)))
+    (let (mut voter) (type Replica (raft-init 3 r.voter-log r.voter-match)))
+    (elect (ref old) (ref voter))
+    (assert (raft-propose (ref old) 99))
+    (assert (raft-timeout (ref leader)))
+    (elect (ref leader) (ref voter))
+    (let (mut link) (type Link))
+    (set! link.request (raft-send (ref leader) 1))
+    (for i 0 2
+      (set! (at r.mail i) link))
+
+    (for i 1 5
+      (assert (raft-propose (ref leader) i)))
+
+    (let (mut copied) (type u64 0))
+    (let (mut observed) (type u64 0))
+    (let (mut confirmed) (type u64 0))
+    (let n (len trace))
+    (assert (<= n 64))
+    (for i 0 n
+      (let choice (at trace i))
+      (let slot (& choice 1))
+      (set! link (at r.mail slot))
+      (cond
+        (on (< choice 2)
+          (body
+            (set! link.request (raft-send (ref leader) 1))
+            (set! link.sent (+ confirmed (u64 (< confirmed 4))))
+            (set! link.published confirmed)))
+        (on (< choice 4)
+          (body
+            (set! link.reply (raft-receive (ref old) link.request))
+            (set! link.ack link.sent)
+            (when (> link.sent copied) (set! copied link.sent))
+            (when (> link.published observed) (set! observed link.published))))
+        (on (< choice 6)
+          (body
+            (when (!= link.reply.kind 0)
+              (let _ (raft-receive (ref leader) link.reply)))
+            (when (> link.ack confirmed) (set! confirmed link.ack))))
         (body
-          (set! (at r.mail i) link)))
+          (raft-restart (ref old))))
+      (set! (at r.mail slot) link)
+      (let primary (raft-status (ref leader)))
+      (let follower (raft-status (ref old)))
+      (when (!= primary.commit confirmed)
+        (return (Comparison confirmed primary.commit)))
+      (when (!= (at r.leader-match 0) confirmed)
+        (return (Comparison confirmed (at r.leader-match 0))))
+      (when (!= follower.commit observed)
+        (return (Comparison observed follower.commit)))
+      (when (or (not (agrees (ref old) copied)) (not (agrees (ref leader) 4)))
+        (return (Comparison 1 0))))
 
-      (for i 1 5
-        (body
-          (assert (raft-propose (ref leader) i))))
+    (return (Comparison n n)))
 
-      (let (mut copied) (type u64 0))
-      (let (mut observed) (type u64 0))
-      (let (mut confirmed) (type u64 0))
-      (let n (len trace))
-      (assert (<= n 64))
-      (for i 0 n
-        (body
-          (let choice (at trace i))
-          (let slot (& choice 1))
-          (set! link (at r.mail slot))
-          (cond
-            (on (< choice 2)
-              (body
-                (set! link.request (raft-send (ref leader) 1))
-                (set! link.sent (+ confirmed (u64 (< confirmed 4))))
-                (set! link.published confirmed)))
-            (on (< choice 4)
-              (body
-                (set! link.reply (raft-receive (ref old) link.request))
-                (set! link.ack link.sent)
-                (when (> link.sent copied) (body (set! copied link.sent)))
-                (when (> link.published observed)
-                  (body
-                    (set! observed link.published)))))
-            (on (< choice 6)
-              (body
-                (when (!= link.reply.kind 0)
-                  (body
-                    (let _ (raft-receive (ref leader) link.reply))))
-                (when (> link.ack confirmed) (body (set! confirmed link.ack)))))
-            (body
-              (raft-restart (ref old))))
-          (set! (at r.mail slot) link)
-          (let primary (raft-status (ref leader)))
-          (let follower (raft-status (ref old)))
-          (when (!= primary.commit confirmed)
-            (body
-              (return (Comparison confirmed primary.commit))))
-          (when (!= (at r.leader-match 0) confirmed)
-            (body
-              (return (Comparison confirmed (at r.leader-match 0)))))
-          (when (!= follower.commit observed)
-            (body
-              (return (Comparison observed follower.commit))))
-          (when (or (not (agrees (ref old) copied)) (not (agrees (ref leader) 4)))
-            (body
-              (return (Comparison 1 0))))))
-
-      (return (Comparison n n))))
-
-  (fn holds (params (trace (slice u64))) bool
+  (fn holds ((trace (slice u64))) bool
     (uses (read trace))
     (bounds (stack 3200) (steps 201000))
 
-    (body
-      (let check (matches trace))
-      (return (== check.expected check.actual))))
+    (let check (matches trace))
+    (return (== check.expected check.actual)))
 
-  (fn run (params (seed u64)) bool
+  (fn run ((seed u64)) bool
     (uses linux)
     (bounds (stack 7000) (steps 4100000000000))
 
-    (body
-      (let (mut choices) (type (array u64 64)))
-      (let (mut g) (type Generator (Generator seed)))
-      (for i 0 64
-        (body
-          (set! (at choices i) (gen-u64 (ref g) 0 7))))
+    (let (mut choices) (type (array u64 64)))
+    (let (mut g) (type Generator (Generator seed)))
+    (for i 0 64
+      (set! (at choices i) (gen-u64 (ref g) 0 7)))
 
-      (let out
-        (handle (check-property choices 0)
-          (with Property
-            (op holds (params (trace (slice u64))) bool
-              (body
-                (return (holds trace)))))))
-      (when out.ok (body (return true)))
-      (let witness (window choices 0 out.count))
-      (let check (matches witness))
-      (when (== out.count 2)
-        (body
-          (assert (holds (window witness 0 1)))
-          (assert (holds (window witness 1 1)))))
-      (let names " send:0 send:1 recv:0 recv:1 resp:0 resp:1 reboot reboot")
-      (report-failure "consensus" seed check.expected check.actual)
-      (report-text " initial=old:99,leader:1..4 prefix:")
-      (for j 0 64
-        (body
-          (when (< j out.count)
-            (body
-              (let offset (* 7 (at witness j)))
-              (report-text (window names offset 7))))))
+    (let out
+      (handle (check-property choices 0)
+        (with Property
+          (op holds ((trace (slice u64))) bool
+            (return (holds trace))))))
+    (when out.ok (return true))
+    (let witness (window choices 0 out.count))
+    (let check (matches witness))
+    (when (== out.count 2)
+      (assert (holds (window witness 0 1)))
+      (assert (holds (window witness 1 1))))
+    (let names " send:0 send:1 recv:0 recv:1 resp:0 resp:1 reboot reboot")
+    (report-failure "consensus" seed check.expected check.actual)
+    (report-text " initial=old:99,leader:1..4 prefix:")
+    (for j 0 64
+      (when (< j out.count)
+        (let offset (* 7 (at witness j)))
+        (report-text (window names offset 7))))
 
-      (report-text "\n")
-      (return false)))
+    (report-text "\n")
+    (return false))
 
-  (fn main (params) u64
+  (fn main () u64
     (uses linux)
     (bounds (stack 8192) (steps 1100000000000000))
     (spec
       (ensures (<= result 2)))
 
-    (body
-      (let args (replay-args))
-      (when (not args.valid) (body (return 2)))
-      (when args.single (body (return (u64 (not (run args.seed))))))
-      (for seed 1 257
-        (body
-          (when (not (run seed)) (body (return 1)))))
+    (let args (replay-args))
+    (when (not args.valid) (return 2))
+    (when args.single (return (u64 (not (run args.seed)))))
+    (for seed 1 257
+      (when (not (run seed)) (return 1)))
 
-      (return 0))))
+    (return 0)))

@@ -18,7 +18,7 @@ def module(decl):
 
 
 def function(body='(return n)', slots='', bounds=BOUNDS):
-    return module(f'(fn run (params (n u64)) u64 (uses) {bounds} {slots} (body {body}))')
+    return module(f'(fn run ((n u64)) u64 (uses) {bounds} {slots} {body})')
 
 
 TOKEN = re.compile(r'\((?=[ \n\t\r]*[()])|[ \n\t\r]+|\([ \n\t\r]*[^() \t\n\r]+|\)|"(?:[^"\\]|\\.)*"|[^() \n\t\r"]+')
@@ -45,11 +45,21 @@ def tokens(source):
 
 
 def negatives():
+    for declaration in ['(fn f (params) u64 0)', '(fn f (params (x u64)) u64 x)',
+                        '(fn f () u64)', '(fn f () u64 (body 0))',
+                        '(effect E (op f (params) u64))',
+                        '(fn f (generic T (needs add (params (x T)) T)) () T 0)']:
+        yield module(declaration)
+    for body in ['(for i 0 n)', '(when n (body (return n)))', '(while n (body))',
+                 '(for i 0 n (body (assert true)))', '(match n (case Some x (body x)))',
+                 '(match n (case (Some x)))', '(match n (case (or A B)))',
+                 '(handle x (with E (op f () u64 (body 0))))']:
+        yield function(body)
     for obsolete in ['(call sink n)', '(var x u64 n)', '(put a 0 n)',
                      '(return (field p x))', '(set! (field p x) n)']:
         yield function(obsolete)
     yield module('(meta checked-slices true)')
-    yield module('(fn f (params) u64 (meta ct true) (body 0))')
+    yield module('(fn f () u64 (meta ct true) 0)')
     yield module('(const X u64 (comptime))')
     yield module('(const X u64 (comptime 1 2))')
     yield function('(let () n) n')
@@ -60,15 +70,15 @@ def negatives():
     yield function('(match n (case (or A) 0))')
     yield function('(match n (case (or A 1) 0))')
     yield function('(match n (case (or A (Some x)) 0))')
-    yield module('(fn f (params ((x y))) u64 (body x))')
+    yield module('(fn f (((x y))) u64 x)')
     for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x (y u64)) x)', '(fn () x y)',
                 '(fn ((x u64)))', '(fn name (params) true)', '(())']:
         yield function(bad)
     yield module('(ct)')
-    yield module('(fn f (params) u64 (ct true) (body 0))')
-    yield module('(fn f (params) u64 (stack-fuel x) (body 0))')
-    yield module('(fn f (params) u64 (intrinsic) (body 0))')
-    yield module('(fn f (params) u64 (checked-slices) (body 0))')
+    yield module('(fn f () u64 (ct true) 0)')
+    yield module('(fn f () u64 (stack-fuel x) 0)')
+    yield module('(fn f () u64 (intrinsic) 0)')
+    yield module('(fn f () u64 (checked-slices) 0)')
     yield module('(checked-slices true)')
     yield module('(arm64-linux false)')
     yield module('(rows)')
@@ -80,16 +90,16 @@ def negatives():
     yield function('(set! (at xs 0 1) n) n')
     yield module('(type Invalid (mut-ref Item Extra))')
     yield function('(return (mut-ref a b))')
-    for d in ['(effect E)', '(effect E (op f (params)))', '(op f (params) u64)',
-              '(effect E (op f (params) u64 (body (return 0))))']:
+    for d in ['(effect E)', '(effect E (op f ()))', '(op f () u64)',
+              '(effect E (op f () u64 (return 0)))']:
         yield module(d)
     for expr in ['(handle x)', '(handle x (with E))', '(handle x (with E (state s)))',
-                 '(handle x (with E (op f (params) u64)))',
-                 '(handle x (with E (state) (op f (params) u64 (body))))']:
+                 '(handle x (with E (op f () u64)))',
+                 '(handle x (with E (state) (op f () u64 unit)))']:
         yield function(f'(return {expr})')
     yield function('(if true)')
-    for bad in ['(if true n n n)', '(f n (let x 0))', '(when true n)', '(cond (on true) n)',
-                '(handle x (with E (op f (params) u64 (body (let x)))))']:
+    for bad in ['(if true n n n)', '(f n (let x 0))', '(when true (body n))', '(cond (on true) n)',
+                '(handle x (with E (op f () u64 (let x))))']:
         yield function(bad)
     for header in ['(pure) (pure) (export) (import)', '(pure true) (export) (import)',
                    '(export) (pure) (import)', '(export) (import) (pure)']:
@@ -110,8 +120,8 @@ def negatives():
                  '(struct S (layout 8 8) (inv) (x u64 0))', '(struct S (layout 8 8) (inv true))',
                  '(struct S (layout 8) (a u64 0))', '(enum E u8 (A))', '(enum E u8)',
                  '(type S (slice u32 64))', '(type A (array u8))', '(type S (mut-slice))',
-                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f (params) u64 (bounds (stack 8) (steps 1)))',
-                 '(fn run (params) u64 (bounds) (uses) (body))']:
+                 '(type V (vec u32 x))', '(type T (ref u8 4))', '(fn f () u64 (bounds (stack 8) (steps 1)))',
+                 '(fn run () u64 (bounds) (uses) unit)']:
         yield module(decl)
     for decl in ['(checked-slices)', '(const N u64 0)', '(type U u64)',
                  '(struct S (layout 8 8) (x u64 0))', '(enum E u8 (A 0))']:
@@ -126,7 +136,7 @@ def negatives():
                 '(bounds (stack 0) (heap 0))', '(bounds (stack -1) (heap 0) (steps 1))']:
         yield function(bounds=bad)
     for stmt in ['(let x)', '(var x)', '(set! x 1 n) (return n)', '(set! 3 n)', '(set! (old n) n)',
-                 '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1 (return n))',
+                 '(return)', '(return n n)', '(while n)', '(if true (body))', '(when 1)',
                  '(cond)', '(cond (body))', '(cond (on true (body)))',
                  '(cond (on (body)) (body))', '(cond (on true 0 (body)) (body))',
                  '(cond (on true (body)) (body) (body))', '(on true (body))', '(match)',
@@ -147,21 +157,21 @@ def negatives():
 def positives():
     yield module('(const X u64 (comptime (+ 20 22)))')
     yield module('(const T (array u8 8) (comptime (body (let (mut t) (type (array u8 8))) '
-                 '(for i 0 8 (body (set! (at t i) (u8 i)))) t)))')
+                 '(for i 0 8 (set! (at t i) (u8 i))) t)))')
     yield function('(let (a b) n) (+ a b)')
     yield function('(let ((mut l) (h _)) n) (+ h l)')
     yield function('(let ((a _) (_ b)) (type Box n)) (+ a b)')
     yield function('(match n (case None 0) (case (Some x) x))')
     yield function('(match n (case (or Add Sub Mul) 1) (case (or Div Rem) 2) (case _ 0))')
-    yield function('(match n (case (Some (a b)) (body (let c (+ a b)) c)) (case None 0))')
-    yield module('(fn f (params ((x y) Pair) (((a _) (_ d)) Box)) u64 (body (+ a d x y)))')
+    yield function('(match n (case (Some (a b)) (let c (+ a b)) c) (case None 0))')
+    yield module('(fn f (((x y) Pair) (((a _) (_ d)) Box)) u64 (+ a d x y))')
     yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
     yield function('(fold n 0 (fn ((a u64) (x u8)) (+ a (u64 x))))')
     yield function('(fold n 0 (fn (a x) (+ a (u64 x))))')
     yield function('(fn large (r) (> r.id n)) (large n)')
     yield function('(fn f (  (x u64) ) (spec (ensures (== result x))) x) (f n)')
-    yield module('(fn f (params) u64 (ct) (intrinsic sha256-block) (body 0))')
-    yield module('(fn f (params) u64 (stack-fuel 1) (body 0))')
+    yield module('(fn f () u64 (ct) (intrinsic sha256-block) 0)')
+    yield module('(fn f () u64 (stack-fuel 1) 0)')
     yield module('(checked-slices) (linear-memory) (arm64-linux "p")')
     yield '(module M (export) (import) (arm64 (ret 30)))'
     yield module('(struct Row (rows u64) (source u64))')
@@ -169,16 +179,16 @@ def positives():
     yield function('(let (mut i) n) (set! i 2) i')
     yield function('(let x (type u64 n)) (let (mut y) (type u8 2)) x')
     yield function('(let (mut xs) (type (array Row 2))) (set! (at xs 0 n) n) (at xs 0 n)')
-    yield module('(fn swap (params (a (mut-ref Item)) (b (ref Item))) unit '
-                 '(body (swap (mut-ref x) (ref y))))')
-    yield module('(fn f (params) u64 (body))')
+    yield module('(fn swap ((a (mut-ref Item)) (b (ref Item))) unit '
+                 '(swap (mut-ref x) (ref y)))')
+    yield module('(fn f () u64 unit)')
     for slot in ['', SPEC, PROOF, SPEC+PROOF]:
         yield function(slots=slot, bounds='')
     yield module('(struct S (open-record) (n u64))')
     yield module('(struct S (open-record) (generic T) (n T))')
     yield module('(struct S (open-record) (layout 8 8) (n u64 0))')
     for expr in ['(return (body n))', '(if true n 3)', '(cond (on true n) 0)',
-                 '(let v (match n (case A x) (case B y (body y)))) v', '(f n) (return n)']:
+                 '(let v (match n (case A x) (case (B y) y))) v', '(f n) (return n)']:
         yield function(expr)
     for expr in ['n', '(let x n) (+ x 1)', '(f n)', '(op n)', '(escape n)', '(return (escape n n))']:
         yield function(expr)
@@ -187,25 +197,25 @@ def positives():
     for op in '+ * & | ^ and or'.split():
         yield function(f'(return ({op} n n n n))')
     yield function('(return (or true false true))')
-    yield module('(effect E (op f (params (a u64)) u64 (uses) (spec (ensures (== result a)))))')
-    for body in ['', '1', '(let x 1) (+ x 1)']:
-        yield function(f'(handle x (with E (op f (params) u64 (body {body}))))')
-    yield function('(return (handle (E.f) (with E (state s) (op f (params) u64 (body (escape n))))))')
-    yield module('(struct S (layout 8 8) (handle u64 0)) (fn f (params (handle u64)) u64 '
-                 + BOUNDS + ' (body (return (escape (state (with (op (effect handle))))))))')
+    yield module('(effect E (op f ((a u64)) u64 (uses) (spec (ensures (== result a)))))')
+    for body in ['unit', '1', '(let x 1) (+ x 1)']:
+        yield function(f'(handle x (with E (op f () u64 {body})))')
+    yield function('(return (handle (E.f) (with E (state s) (op f () u64 (escape n)))))')
+    yield module('(struct S (layout 8 8) (handle u64 0)) (fn f ((handle u64)) u64 '
+                 + BOUNDS + ' (return (escape (state (with (op (effect handle)))))))')
     yield '(module X (pure) (export) (import) (checked-slices))'
-    yield module('(struct S (layout 8 8) (pure u64 0)) (fn f (params (pure u64)) u64 '
-                 + BOUNDS + ' (body (return (pure pure))))')
+    yield module('(struct S (layout 8 8) (pure u64 0)) (fn f ((pure u64)) u64 '
+                 + BOUNDS + ' (return (pure pure)))')
     yield module('(struct R (generic T) (inv (<= self.n 4)) (n u8) (items (array T 4))) '
                  '(instance Bytes R u8)')
     yield module('(enum Result (generic T E) u16 (Ok 0 T) (Err 1 E)) '
                  '(instance Outcome Result u64 u32)')
     yield function('(cond (on false (body)) (on (== n 1) (body (return 2))) (body (return 3)))')
-    yield function('(match (f n) (case None (body)) (case Some x (body (return x))))')
-    yield function('(match n (case A (body (cond (on true (body)) (body)))))')
+    yield function('(match (f n) (case None unit) (case (Some x) (return x)))')
+    yield function('(match n (case A (cond (on true (body)) (body))))')
     yield module('(struct S (layout 8 8) (inv (< self.x 11) (ok self)) (x u64 0)) '
-                 '(fn run (params (s S)) u64 (bounds (stack 64) (steps 64)) '
-                 '(spec (ensures (== result s.x))) (body (set! s.x E.Zero) (return s.x)))')
+                 '(fn run ((s S)) u64 (bounds (stack 64) (steps 64)) '
+                 '(spec (ensures (== result s.x))) (set! s.x E.Zero) (return s.x))')
     for slots in ['', SPEC, PROOF, SPEC+PROOF]:
         yield function(slots=slots)
     for op in '+ - * / % == != < <= > >= & | ^ << >> and or at'.split():
@@ -215,22 +225,22 @@ def positives():
     yield module('(axiom clock (monotone ticks))')
     yield module('(axiom hw true) (axiom clock (monotone ticks)) (enum Value u32 (Nil 0) (Number 1 u64))')
     yield module('(struct S (layout 16 8) (ptr u64 0) (size u64 8))')
-    yield module('(fn run (params (os linux) (a (mut-slice u8))) u64 (uses linux (write a)) '
-                 +BOUNDS+' (body (let fd (openat os 0 "x" 0 0)) (let p (mmap os 4096)) '
+    yield module('(fn run ((os linux) (a (mut-slice u8))) u64 (uses linux (write a)) '
+                 +BOUNDS+' (let fd (openat os 0 "x" 0 0)) (let p (mmap os 4096)) '
                  '(let n (read fd a)) (let _ (write 1 a)) (let _ (close fd)) (let _ (munmap p 4096)) '
-                 '(when (== (argc) 1) (body (let _ (exit_group 2)))) (return (argv 0))))')
+                 '(when (== (argc) 1) (let _ (exit_group 2))) (return (argv 0)))')
     yield function('(let (mut arr) (type (array u8 8))) (let (mut i) (type u64 0)) '
                    '(while (< i n) (invariant (<= i n)) '
-                   '(decreases (- n i)) (body (set! (at arr i) 0) (set! i (+ i 1)))) (return i)')
+                   '(decreases (- n i)) (set! (at arr i) 0) (set! i (+ i 1))) (return i)')
     yield function('(let (mut s) (type T)) (set! s.x n) (assert true) (by simp) (return (f (ref s)))')
-    yield function('(for i 0 n (body)) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')
+    yield function('(for i 0 n unit) (set! (at a 0) 1) (return (foo-bar.baz_2 n))')
 
 
 def grammar_controls(grammar):
-    assert grammar.count == 46
+    assert grammar.count == 47
     # None of the old heads may have an action, even in unreachable contexts.
     rows = grammar.machine()
-    for word in ('call', 'put', 'var', 'field', 'meta'):
+    for word in ('call', 'put', 'var', 'field', 'meta', 'params'):
         index = grammar.terms.index(f'"({word}"')
         assert all(row[index] == 0 for row in rows), word
     # Introduce one FIRST/FIRST and one FIRST/FOLLOW collision. Both must
@@ -304,42 +314,42 @@ def verify(exe, bench):
         exe.text('core', data=text, expected=4)  # Only manifests and catalogs admit these.
     wide = function('(let (mut n) (type u64 (' + 'f' * 65 + ' 0))) (return n)')
     formatted = exe.text('fmt', data=wide)
-    assert '(let (mut n)\n        (type u64' in formatted
+    assert '(let (mut n)\n      (type u64' in formatted
     assert exe.text('fmt', data=formatted) == formatted
     exe.canonical(FILES, core=False)
     # Blank lines appear before declarations, function bodies, and after loops followed by statements.
     src = function(
-        '(when true (body (assert true) (for i 0 n (body (assert true))))) '
-        '(for i 0 n (body (assert true))) (while false (body (assert true))) (return n)',
+        '(when true (assert true) (for i 0 n (assert true))) '
+        '(for i 0 n (assert true)) (while false (assert true)) (return n)',
         SPEC+PROOF)
     src = src.replace('(import io)', '(import io) (axiom hw true) (checked-slices)')
     formatted = exe.text('fmt', data=src.replace(' ', '\n\n\n'))
-    assert re.findall(r'\n\n +[(]([\w-]+)', formatted) == ['axiom', 'checked-slices', 'fn', 'body', 'while', 'return']
-    assert '\n\n\n' not in formatted and '(when true\n        (body' in formatted
-    assert '          (assert true)\n          (for i 0 n\n' in formatted
+    assert re.findall(r'\n\n +[(]([\w-]+)', formatted) == ['axiom', 'checked-slices', 'fn', 'when', 'while', 'return']
+    assert '\n\n\n' not in formatted and '(when true\n      (assert' in formatted
+    assert '      (assert true)\n      (for i 0 n\n' in formatted
     # Flat single-action guards stay on one line up to 88 columns including closes.
     actions = ['(step n)', '(set! n 1)', '(set! (at a 0) 1)', '(assert true)']
-    guards = [f'(when true (body {action}))' for action in actions]
+    guards = [f'(when true {action})' for action in actions]
     guard_src = function(' '.join(guards) +
-        ' (when true (body (let k 1))) (when true (body (return 1) (return 2))) '
+        ' (when true (let k 1)) (when true (return 1) (return 2)) '
         '(cond (on (== n 0) (body (return 0))) (body (return n))) '
-        '(match x (case A (body (return 1))) (case B v (body (return v)))) '
-        '(when (== n 0) (body (return n)))')
+        '(match x (case A (return 1)) (case (B v) (return v))) '
+        '(when (== n 0) (return n))')
     guard_fmt = exe.text('fmt', data=guard_src)
     assert guard_fmt == exe.text('fmt', data=guard_fmt)
     for guard in guards:
-        assert '      ' + guard in guard_fmt, guard
-    for flat in ['        (on (== n 0) (body (return 0)))', '        (case A (body (return 1)))',
-                 '        (case B v (body (return v))))', '      (when (== n 0) (body (return n))))))']:
+        assert '    ' + guard in guard_fmt, guard
+    for flat in ['      (on (== n 0) (body (return 0)))', '      (case A (return 1))',
+                 '      (case (B v) (return v)))', '    (when (== n 0) (return n))))']:
         assert flat in guard_fmt, flat
-    assert '      (when true\n        (body\n          (let k 1)))' in guard_fmt
-    assert '      (when true\n        (body\n          (return 1)\n          (return 2)))' in guard_fmt
+    assert '    (when true\n      (let k 1))' in guard_fmt
+    assert '    (when true\n      (return 1)\n      (return 2))' in guard_fmt
     # Exact 88 vs 89 column boundary, including indent and trailing closes.
-    fit88 = exe.text('fmt', data=function(f'(when x (body (return {"a" * 54})))'))
-    over89 = exe.text('fmt', data=function(f'(when x (body (return {"a" * 55})))'))
-    line88 = f'      (when x (body (return {"a" * 54})))))' + ')'
+    fit88 = exe.text('fmt', data=function(f'(when x (return {"a" * 64}))'))
+    over89 = exe.text('fmt', data=function(f'(when x (return {"a" * 65}))'))
+    line88 = f'    (when x (return {"a" * 64}))))'
     assert len(line88) == 88 and line88 in fit88
-    assert f'      (when x\n        (body\n          (return {"a" * 55}))))))' in over89
+    assert f'    (when x\n      (return {"a" * 65}))))' in over89
     rng = Random(17)
     total = 0
     for f in FILES:

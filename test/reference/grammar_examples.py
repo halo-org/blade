@@ -87,7 +87,7 @@ class Return(Exception):
 
 def execute(fn, *args, trace=None):
     form = functions[fn]
-    env = dict(zip((x[0] for x in form[2][1:]), args, strict=True))
+    env = dict(zip((x[0] for x in form[2]), args, strict=True))
     assert len(env) == len(args), fn
     env.update({'true': True, 'false': False, 'unit': None, 'std.K': K})
 
@@ -117,7 +117,7 @@ def execute(fn, *args, trace=None):
         return ops[op](*vals)
 
     def block(body):
-        for op, *a in body[1:]:
+        for op, *a in body:
             if op == 'return':
                 raise Return(expr(a[0]))
             if op == 'let' and isinstance(a[0], tuple):
@@ -141,7 +141,7 @@ def execute(fn, *args, trace=None):
                 if trace is not None:
                     trace.append((op, cond))
                 if cond or op == 'if':
-                    block(a[1] if cond else a[2])
+                    block(a[1:] if op == 'when' else a[1 if cond else 2][1:])
             elif op == 'for':
                 start, end = expr(a[1]), expr(a[2])
                 if trace is not None:
@@ -151,22 +151,25 @@ def execute(fn, *args, trace=None):
                     if sorting:
                         assert all(expr(e) for e in a[3][1:]), 'partition invariant'
                     if i < end:
-                        block(a[4])
+                        block(a[4:])
             else:
                 result = expr((op, *a))
                 assert result is None, f'unused result of {op}'
 
     if sorting:
-        assert all(expr(e) for e in form[-3][1][1:]), 'precondition'
+        spec = next(slot for slot in form[4:] if slot[0] == 'spec')
+        assert all(expr(e) for e in spec[1][1:]), 'precondition'
     try:
-        body = form[-1]
+        body = form[4:]
+        while body[0][0] in ('uses', 'bounds', 'ct', 'spec', 'proof', 'intrinsic'):
+            body = body[1:]
         tail = body[-1]
         if isinstance(tail, str) or tail[0] != 'return':
             body = (*body[:-1], ('return', tail))
         block(body)
     except Return as value:
         if sorting:
-            assert all(expr(e) for e in form[-3][2][1:]), 'postcondition'
+            assert all(expr(e) for e in spec[2][1:]), 'postcondition'
         return value.args[0]
     raise AssertionError(fn + ' did not return')
 

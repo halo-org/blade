@@ -12,164 +12,134 @@
   (const moved
     (slice u8) "(module Std (export) (import) (source Io \"entry/moved file\"))\n")
 
-  (fn callees (params (src Source) (start u64) (known (slice u8))) (slice u8)
+  (fn callees ((src Source) (start u64) (known (slice u8))) (slice u8)
     (uses linux (read src known))
     (bounds (stack 4096) (heap 4194304) (steps 18446744073709551615))
 
-    (body
-      (let decl (at src.nodes start))
-      (let (mut names) known)
-      (let (mut executable) (== decl.kind Tok.Instance))
-      (for i start decl.end
-        (body
-          (let node (at src.nodes i))
-          (let k node.kind)
-          (when (or (== k Tok.Spec) (== k Tok.Body)) (body (set! executable true)))
-          (when
-            (and executable (or (== k Tok.Head) (== k Tok.Call) (== k Tok.Instance)))
-            (body
-              (let offset (select (== k Tok.Instance) (u64 2) (u64 (== k Tok.Call))))
-              (let name (spelling src (+ i offset)))
-              (when (not (exact-line names name))
-                (body
-                  (set! names (join names (join name "\n")))))))))
+    (let decl (at src.nodes start))
+    (let (mut names) known)
+    (let (mut executable) (== decl.kind Tok.Instance))
+    (for i start decl.end
+      (let node (at src.nodes i))
+      (let k node.kind)
+      (when (or (== k Tok.Spec) (== k Tok.Body)) (set! executable true))
+      (when (and executable (or (== k Tok.Head) (== k Tok.Call) (== k Tok.Instance)))
+        (let offset (select (== k Tok.Instance) (u64 2) (u64 (== k Tok.Call))))
+        (let name (spelling src (+ i offset)))
+        (when (not (exact-line names name))
+          (set! names (join names (join name "\n"))))))
 
-      (return names)))
+    (return names))
 
-  (fn surface (params (src Source) (prior (slice u8))) (slice u8)
+  (fn surface ((src Source) (prior (slice u8))) (slice u8)
     (uses linux (read src prior))
     (bounds (stack 8192) (heap 16777216) (steps 18446744073709551615))
 
-    (body
-      (let (mut public) prior)
+    (let (mut public) prior)
+    (for i 0 (len src.nodes)
+      (let node (at src.nodes i))
+      (when (== node.kind Tok.Export)
+        (for j (+ i 1) node.end
+          (let name (spelling src j))
+          (need (not (exact-line public name)) (args "duplicate std export:" name))
+          (set! public (join public (join name "\n"))))))
+
+    (let (mut reachable) (rest public (len prior)))
+    (let seen (mmap (len src.nodes)))
+    (for pass 0 (len src.nodes)
+      (let (mut dead) (type (slice u8) ""))
+      (let before (len reachable))
       (for i 0 (len src.nodes)
-        (body
-          (let node (at src.nodes i))
-          (when (== node.kind Tok.Export)
+        (let node (at src.nodes i))
+        (when
+          (and
+            (or (== node.kind Tok.Fn) (== node.kind Tok.Instance))
+            (== (at seen i) 0))
+          (let name (spelling src (+ i 1)))
+          (if (exact-line reachable name)
             (body
-              (for j (+ i 1) node.end
-                (body
-                  (let name (spelling src j))
-                  (need
-                    (not (exact-line public name))
-                    (args "duplicate std export:" name))
-                  (set! public (join public (join name "\n")))))))))
-
-      (let (mut reachable) (rest public (len prior)))
-      (let seen (mmap (len src.nodes)))
-      (for pass 0 (len src.nodes)
-        (body
-          (let (mut dead) (type (slice u8) ""))
-          (let before (len reachable))
-          (for i 0 (len src.nodes)
+              (set! (at seen i) 1)
+              (set! reachable (callees src i reachable)))
             (body
-              (let node (at src.nodes i))
-              (when
-                (and
-                  (or (== node.kind Tok.Fn) (== node.kind Tok.Instance))
-                  (== (at seen i) 0))
-                (body
-                  (let name (spelling src (+ i 1)))
-                  (if (exact-line reachable name)
-                    (body
-                      (set! (at seen i) 1)
-                      (set! reachable (callees src i reachable)))
-                    (body
-                      (set! dead name)))))))
+              (set! dead name)))))
 
-          (when (== (len dead) 0) (body (return public)))
-          (need (> (len reachable) before) (args "unreachable std helper:" dead))))
+      (when (== (len dead) 0) (return public))
+      (need (> (len reachable) before) (args "unreachable std helper:" dead)))
 
-      (need false "stdlib reachability did not converge")
-      (return public)))
+    (need false "stdlib reachability did not converge")
+    (return public))
 
-  (fn catalog-files (params (s (ref Launch))) (slice u8)
+  (fn catalog-files ((s (ref Launch))) (slice u8)
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (canonical s catalog-path)
-      (let map (load catalog-path))
-      (let (mut dirs) (type Cursor (Cursor (sources "src/std" "" ""))))
-      (let (mut result) (type (slice u8) ""))
-      (let (mut exports) (type (slice u8) ""))
-      (let (mut count) (type u64 0))
-      (while (> (len dirs.data) 0)
-        (decreases (len dirs.data))
-        (body
-          (let dir (next-item (ref dirs)))
-          (when (not (same dir catalog-path))
-            (body
-              (need (not (has dir ".blade")) dir)
-              (let modules (module-files dir))
-              (set! result (args result modules))
-              (let (mut files) (type Cursor (Cursor modules)))
-              (while (> (len files.data) 0)
-                (decreases (len files.data))
-                (body
-                  (let file (next-item (ref files)))
-                  (let src (source file))
-                  (set! exports (surface src exports))
-                  (let name (spelling src 1))
-                  (let entry
-                    (formatted "(source $1 \"$2\")"
-                      (join name (join "|" (rest file 8)))))
-                  (need (has map entry) entry)
-                  (set! count (+ count 1))))))))
+    (canonical s catalog-path)
+    (let map (load catalog-path))
+    (let (mut dirs) (type Cursor (Cursor (sources "src/std" "" ""))))
+    (let (mut result) (type (slice u8) ""))
+    (let (mut exports) (type (slice u8) ""))
+    (let (mut count) (type u64 0))
+    (while (> (len dirs.data) 0)
+      (decreases (len dirs.data))
+      (let dir (next-item (ref dirs)))
+      (when (not (same dir catalog-path))
+        (need (not (has dir ".blade")) dir)
+        (let modules (module-files dir))
+        (set! result (args result modules))
+        (let (mut files) (type Cursor (Cursor modules)))
+        (while (> (len files.data) 0)
+          (decreases (len files.data))
+          (let file (next-item (ref files)))
+          (let src (source file))
+          (set! exports (surface src exports))
+          (let name (spelling src 1))
+          (let entry
+            (formatted "(source $1 \"$2\")" (join name (join "|" (rest file 8)))))
+          (need (has map entry) entry)
+          (set! count (+ count 1)))))
 
-      (need (== count (lines map "(source ")) catalog-path)
-      (report-counts "std_exports" (newlines exports) false)
-      (return result)))
+    (need (== count (lines map "(source ")) catalog-path)
+    (report-counts "std_exports" (newlines exports) false)
+    (return result))
 
-  (fn argument (params (text (slice u8))) (slice u8)
+  (fn argument ((text (slice u8))) (slice u8)
     (uses linux (read text))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let buf (mmap (len text)))
-      (for i 0 (len text)
-        (body
-          (let byte (at text i))
-          (set! (at buf i) (select (== byte 32) (u8 9) byte))))
+    (let buf (mmap (len text)))
+    (for i 0 (len text)
+      (let byte (at text i))
+      (set! (at buf i) (select (== byte 32) (u8 9) byte)))
 
-      (return buf)))
+    (return buf))
 
-  (fn expect (params (s (ref Launch)) (cc (slice u8)) (flags (slice u8)) (code u64))
-    unit
+  (fn expect ((s (ref Launch)) (cc (slice u8)) (flags (slice u8)) (code u64)) unit
     (uses linux (write s) (read cc flags))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (execute s (args cc flags) code)
-      (return (no-output s "image"))))
+    (execute s (args cc flags) code)
+    (return (no-output s "image")))
 
-  (fn phase
-    (params (s (ref Launch)) (cc (slice u8)) (cases (slice u8)) (name (slice u8))) u64
+  (fn phase ((s (ref Launch)) (cc (slice u8)) (cases (slice u8)) (name (slice u8))) u64
     (uses linux (write s) (read cc cases name))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut rows) (type Cursor (Cursor cases)))
-      (let (mut checks) (type u64 0))
-      (while (> (len rows.data) 0)
-        (decreases (len rows.data))
-        (body
-          (let (mut row) (type Cursor (Cursor (next-case (ref rows)))))
-          (when (same name (split (ref row) 124))
-            (body
-              (let code (decimal (split (ref row) 124)))
-              (expect s cc (split (ref row) 124) code)
-              (when (> (len row.data) 0)
-                (body
-                  (require s (has s.errors row.data) row.data)))
-              (set! checks (+ checks 1))))))
+    (let (mut rows) (type Cursor (Cursor cases)))
+    (let (mut checks) (type u64 0))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (type Cursor (Cursor (next-case (ref rows)))))
+      (when (same name (split (ref row) 124))
+        (let code (decimal (split (ref row) 124)))
+        (expect s cc (split (ref row) 124) code)
+        (when (> (len row.data) 0) (require s (has s.errors row.data) row.data))
+        (set! checks (+ checks 1))))
 
-      (need (> checks 0) name)
-      (return checks)))
+    (need (> checks 0) name)
+    (return checks))
 
   (fn catalog-controls
-    (params
-      (s (ref Launch))
+    ((s (ref Launch))
       (cc (slice u8))
       (cases (slice u8))
       (override (slice u8))
@@ -177,120 +147,107 @@
     (uses linux (write s) (read cc cases override map))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (build-image s (args cc "build app empty") "explicit")
-      (let (mut checks) (type u64 (phase s cc cases "empty")))
-      (directory "src")
-      (for i 0 2
-        (body
-          (let dir (select (== i 0) "src/std" "std files"))
-          (directory dir)
-          (directory (join dir "/entry"))
-          (save (join dir "/catalog") moved)
-          (save (join dir "/entry/moved file") (load "empty"))))
+    (build-image s (args cc "build app empty") "explicit")
+    (let (mut checks) (type u64 (phase s cc cases "empty")))
+    (directory "src")
+    (for i 0 2
+      (let dir (select (== i 0) "src/std" "std files"))
+      (directory dir)
+      (directory (join dir "/entry"))
+      (save (join dir "/catalog") moved)
+      (save (join dir "/entry/moved file") (load "empty")))
 
-      (build-image s (args cc "build --std app") "moved")
-      (same-file s "explicit" "moved")
-      (set! checks (+ (+ checks 1) (phase s cc cases "moved")))
-      (save catalog-path "invalid\n")
-      (build-image s
-        (args cc (join "build --std-dir " (join override "/ app"))) "relocated")
-      (same-file s "explicit" "relocated")
-      (set! checks (+ (+ checks 1) (phase s cc cases "relocated")))
-      (let (mut bad) (type Cursor (Cursor (load "bad-catalogs"))))
-      (while (> (len bad.data) 0)
-        (decreases (len bad.data))
-        (body
-          (save catalog-path
-            (formatted "(module Std (export) (import) $1)\n" (split (ref bad) 10)))
-          (expect s cc "check --std m" 4)
-          (set! checks (+ checks 1))))
+    (build-image s (args cc "build --std app") "moved")
+    (same-file s "explicit" "moved")
+    (set! checks (+ (+ checks 1) (phase s cc cases "moved")))
+    (save catalog-path "invalid\n")
+    (build-image s
+      (args cc (join "build --std-dir " (join override "/ app"))) "relocated")
+    (same-file s "explicit" "relocated")
+    (set! checks (+ (+ checks 1) (phase s cc cases "relocated")))
+    (let (mut bad) (type Cursor (Cursor (load "bad-catalogs"))))
+    (while (> (len bad.data) 0)
+      (decreases (len bad.data))
+      (save catalog-path
+        (formatted "(module Std (export) (import) $1)\n" (split (ref bad) 10)))
+      (expect s cc "check --std m" 4)
+      (set! checks (+ checks 1)))
 
-      (save catalog-path map)
-      (directory "src/std/encoding")
-      (set! checks (+ checks (phase s cc cases "missing")))
-      (save io-file (load "unknown"))
-      (expect s cc "check --std m" 3)
-      (return (+ checks 1))))
+    (save catalog-path map)
+    (directory "src/std/encoding")
+    (set! checks (+ checks (phase s cc cases "missing")))
+    (save io-file (load "unknown"))
+    (expect s cc "check --std m" 3)
+    (return (+ checks 1)))
 
-  (fn copy-modules (params (root (slice u8)) (modules (slice u8))) unit
+  (fn copy-modules ((root (slice u8)) (modules (slice u8))) unit
     (uses linux (read root modules))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut files) (type Cursor (Cursor modules)))
-      (let (mut previous) (type (slice u8) ""))
-      (while (> (len files.data) 0)
-        (decreases (len files.data))
-        (body
-          (let file (next-item (ref files)))
-          (let tail (rest file 8))
-          (let dir (window file 0 (+ 8 (find tail "/"))))
-          (when
-            (and
-              (not (same dir previous))
-              (not (same dir "src/std/entry"))
-              (not (same dir "src/std/encoding")))
-            (body
-              (directory dir)))
-          (set! previous dir)
-          (save file (load (join root (join "/" file))))))
+    (let (mut files) (type Cursor (Cursor modules)))
+    (let (mut previous) (type (slice u8) ""))
+    (while (> (len files.data) 0)
+      (decreases (len files.data))
+      (let file (next-item (ref files)))
+      (let tail (rest file 8))
+      (let dir (window file 0 (+ 8 (find tail "/"))))
+      (when
+        (and
+          (not (same dir previous))
+          (not (same dir "src/std/entry"))
+          (not (same dir "src/std/encoding")))
+        (directory dir))
+      (set! previous dir)
+      (save file (load (join root (join "/" file)))))
 
-      (save "src/std/encoding/json.blade" "not a module\n")
-      (return unit)))
+    (save "src/std/encoding/json.blade" "not a module\n")
+    (return unit))
 
-  (fn parity
-    (params (s (ref Launch)) (cc (slice u8)) (root (slice u8)) (apps (slice u8))) u64
+  (fn parity ((s (ref Launch)) (cc (slice u8)) (root (slice u8)) (apps (slice u8))) u64
     (uses linux (write s) (read cc root apps))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (directory "examples")
-      (let (mut rows) (type Cursor (Cursor apps)))
-      (let (mut checks) (type u64 0))
-      (while (> (len rows.data) 0)
-        (decreases (len rows.data))
-        (body
-          (let (mut row) (type Cursor (Cursor (next-case (ref rows)))))
-          (let file (join "examples/" (join (next-item (ref row)) ".blade")))
-          (save file (load (join root (join "/" (next-item (ref row))))))
-          (let explicit (args file (args host row.data)))
-          (let auto (args "--std=LinuxHost" file))
-          (let (mut modes)
-            (type Cursor
-              (Cursor
-                "build --nonfunc|--internal-dev|--internal-release|check|audit|audit --status")))
-          (for i 0 6
-            (body
-              (let cmd (args cc (split (ref modes) 124)))
-              (if (< i 3)
-                (body
-                  (build-image s (args cmd explicit) "explicit")
-                  (build-image s (args cmd auto) "auto")
-                  (same-file s "explicit" "auto")
-                  (when (== i 0)
-                    (body
-                      (let image (load "auto"))
-                      (require s (same (window image 166 3) (hex-bytes "57c355")) file)
-                      (save "checked" image)
-                      (execute s (args cc "verify auto") 0)
-                      (set! checks (+ checks 2))))
-                  (when (== i 2)
-                    (body
-                      (same-file s "checked" "auto")
-                      (set! checks (+ checks 1)))))
-                (body
-                  (execute s (args cmd explicit) 0)
-                  (let wanted (snapshot s.output))
-                  (execute s (args cmd auto) 0)
-                  (require s (same wanted s.output) explicit)))
-              (set! checks (+ checks 1))))))
+    (directory "examples")
+    (let (mut rows) (type Cursor (Cursor apps)))
+    (let (mut checks) (type u64 0))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (type Cursor (Cursor (next-case (ref rows)))))
+      (let file (join "examples/" (join (next-item (ref row)) ".blade")))
+      (save file (load (join root (join "/" (next-item (ref row))))))
+      (let explicit (args file (args host row.data)))
+      (let auto (args "--std=LinuxHost" file))
+      (let (mut modes)
+        (type Cursor
+          (Cursor
+            "build --nonfunc|--internal-dev|--internal-release|check|audit|audit --status")))
+      (for i 0 6
+        (let cmd (args cc (split (ref modes) 124)))
+        (if (< i 3)
+          (body
+            (build-image s (args cmd explicit) "explicit")
+            (build-image s (args cmd auto) "auto")
+            (same-file s "explicit" "auto")
+            (when (== i 0)
+              (let image (load "auto"))
+              (require s (same (window image 166 3) (hex-bytes "57c355")) file)
+              (save "checked" image)
+              (execute s (args cc "verify auto") 0)
+              (set! checks (+ checks 2)))
+            (when (== i 2)
+              (same-file s "checked" "auto")
+              (set! checks (+ checks 1))))
+          (body
+            (execute s (args cmd explicit) 0)
+            (let wanted (snapshot s.output))
+            (execute s (args cmd auto) 0)
+            (require s (same wanted s.output) explicit)))
+        (set! checks (+ checks 1))))
 
-      (return checks)))
+    (return checks))
 
   (fn cached
-    (params
-      (s (ref Launch))
+    ((s (ref Launch))
       (cc (slice u8))
       (action (slice u8))
       (opt (slice u8))
@@ -298,207 +255,180 @@
     (uses linux (write s) (read cc action opt files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut input) (type Cursor (Cursor files)))
-      (let (mut command) (type (slice u8) (args (args cc "build --cache=.") opt)))
-      (let (mut log) (type (slice u8) ""))
-      (let (mut count) (type u64 0))
-      (while (> (len input.data) 0)
-        (decreases (len input.data))
-        (body
-          (let file (next-item (ref input)))
-          (set! log
-            (join log (join (args "cache" (join action (join ": " file))) "\n")))
-          (when (or (== (len opt) 0) (!= (find file "src/std/") 0))
-            (body
-              (set! command (args command file))))
-          (set! count (+ count 1))))
+    (let (mut input) (type Cursor (Cursor files)))
+    (let (mut command) (type (slice u8) (args (args cc "build --cache=.") opt)))
+    (let (mut log) (type (slice u8) ""))
+    (let (mut count) (type u64 0))
+    (while (> (len input.data) 0)
+      (decreases (len input.data))
+      (let file (next-item (ref input)))
+      (set! log (join log (join (args "cache" (join action (join ": " file))) "\n")))
+      (when (or (== (len opt) 0) (!= (find file "src/std/") 0))
+        (set! command (args command file)))
+      (set! count (+ count 1)))
 
-      (when (== (find files "full ") 0) (body (need (== count 64) files)))
-      (build-image s command "cached")
-      (require s (same s.errors log) log)
-      (return 1)))
+    (when (== (find files "full ") 0) (need (== count 64) files))
+    (build-image s command "cached")
+    (require s (same s.errors log) log)
+    (return 1))
 
-  (fn cache-tests (params (s (ref Launch)) (cc (slice u8)) (fillers (slice u8))) u64
+  (fn cache-tests ((s (ref Launch)) (cc (slice u8)) (fillers (slice u8))) u64
     (uses linux (write s) (read cc fillers))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut extra) (type Cursor (Cursor fillers)))
-      (for i 0 3
-        (body
-          (let _ (next-item (ref extra)))))
+    (let (mut extra) (type Cursor (Cursor fillers)))
+    (for i 0 3
+      (let _ (next-item (ref extra))))
 
-      (let full
-        (args
-          (args "full" extra.data)
-          "src/std/encoding/bytes.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/encoding/csv.blade"))
-      (let (mut checks) (type u64 (cached s cc "miss" "--std" full)))
-      (set! checks (+ checks (cached s cc "hit" "--std" full)))
-      (let files
-        (args
-          (args "examples/fizzbuzz.blade" host)
-          "src/std/encoding/io.blade src/std/entry/stream.blade"))
-      (set! checks (+ checks (cached s cc "miss" "--std=LinuxHost" files)))
-      (set! checks (+ checks (cached s cc "hit" "--std=LinuxHost" files)))
-      (set! checks (+ checks (cached s cc "hit" "" files)))
-      (no-output s "src/std/encoding/json.blade.bproof")
-      (let probe
-        "probe src/std/encoding/config.blade src/std/encoding/io.blade src/std/encoding/utf8.blade")
-      (set! checks (+ checks (cached s cc "miss" "--std" probe)))
-      (set! checks (+ checks (cached s cc "hit" "--std" probe)))
-      (save io-file (join (load io-file) "\n"))
-      (set! checks (+ checks (cached s cc "miss" "--std" probe)))
-      (save "Io.bproof" "corrupt\n")
-      (expect s cc "build --cache=. --std probe -o image" 8)
-      (return (+ checks 1))))
+    (let full
+      (args
+        (args "full" extra.data)
+        "src/std/encoding/bytes.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/encoding/csv.blade"))
+    (let (mut checks) (type u64 (cached s cc "miss" "--std" full)))
+    (set! checks (+ checks (cached s cc "hit" "--std" full)))
+    (let files
+      (args
+        (args "examples/fizzbuzz.blade" host)
+        "src/std/encoding/io.blade src/std/entry/stream.blade"))
+    (set! checks (+ checks (cached s cc "miss" "--std=LinuxHost" files)))
+    (set! checks (+ checks (cached s cc "hit" "--std=LinuxHost" files)))
+    (set! checks (+ checks (cached s cc "hit" "" files)))
+    (no-output s "src/std/encoding/json.blade.bproof")
+    (let probe
+      "probe src/std/encoding/config.blade src/std/encoding/io.blade src/std/encoding/utf8.blade")
+    (set! checks (+ checks (cached s cc "miss" "--std" probe)))
+    (set! checks (+ checks (cached s cc "hit" "--std" probe)))
+    (save io-file (join (load io-file) "\n"))
+    (set! checks (+ checks (cached s cc "miss" "--std" probe)))
+    (save "Io.bproof" "corrupt\n")
+    (expect s cc "build --cache=. --std probe -o image" 8)
+    (return (+ checks 1)))
 
-  (fn newlines (params (text (slice u8))) u64
+  (fn newlines ((text (slice u8))) u64
     (uses linux (read text))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut n) (type u64 0))
-      (for i 0 (len text)
-        (body
-          (when (== (at text i) 10) (body (set! n (+ n 1))))))
+    (let (mut n) (type u64 0))
+    (for i 0 (len text)
+      (when (== (at text i) 10) (set! n (+ n 1))))
 
-      (return n)))
+    (return n))
 
-  (fn help-example (params (s (ref Launch)) (cc (slice u8))) u64
+  (fn help-example ((s (ref Launch)) (cc (slice u8))) u64
     (uses linux (write s) (read cc))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (execute s (args cc "--help") 0)
-      (require s
-        (exact-line s.output
-          "  blade build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz")
-        "build help")
-      (require s (exact-line s.output "  blade verify fizzbuzz") "verify help")
-      (build-image s
-        (args cc "build --std=LinuxHost examples/fizzbuzz.blade") "fizzbuzz")
-      (execute s (args cc "verify fizzbuzz") 0)
-      (execute s "./fizzbuzz" 0)
-      (require s (== (newlines s.output) 100) "100 FizzBuzz lines")
-      (return 2)))
+    (execute s (args cc "--help") 0)
+    (require s
+      (exact-line s.output
+        "  blade build --std=LinuxHost examples/fizzbuzz.blade -o fizzbuzz")
+      "build help")
+    (require s (exact-line s.output "  blade verify fizzbuzz") "verify help")
+    (build-image s (args cc "build --std=LinuxHost examples/fizzbuzz.blade") "fizzbuzz")
+    (execute s (args cc "verify fizzbuzz") 0)
+    (execute s "./fizzbuzz" 0)
+    (require s (== (newlines s.output) 100) "100 FizzBuzz lines")
+    (return 2))
 
-  (fn record-surface (params (src Source) (seen (slice u8)) (allowed (slice u8)))
-    (slice u8)
+  (fn record-surface ((src Source) (seen (slice u8)) (allowed (slice u8))) (slice u8)
     (uses linux (read src seen allowed))
     (bounds (stack 16384) (heap 16777216) (steps 18446744073709551615))
 
-    (body
-      (let nodes src.nodes)
-      (let owner (spelling src 1))
-      (let (mut names) seen)
-      (let (mut exports) (type u64 0))
-      (let (mut i) (type u64 2))
-      (while (< i (len nodes))
-        (decreases (- (len nodes) i))
-        (body
-          (let decl (at nodes i))
-          (when (== decl.kind Tok.Export) (body (set! exports i)))
-          (when (or (== decl.kind Tok.Struct) (== decl.kind Tok.Type))
-            (body
-              (need (!= exports 0) owner)
-              (let name (spelling src (+ i 1)))
-              (let open (== (at nodes (+ i 2) kind) Tok.OpenRecord))
-              (let (mut public) false)
-              (for j (+ exports 1) (at nodes exports end)
-                (body
-                  (when (same (spelling src j) name) (body (set! public true)))))
+    (let nodes src.nodes)
+    (let owner (spelling src 1))
+    (let (mut names) seen)
+    (let (mut exports) (type u64 0))
+    (let (mut i) (type u64 2))
+    (while (< i (len nodes))
+      (decreases (- (len nodes) i))
+      (let decl (at nodes i))
+      (when (== decl.kind Tok.Export) (set! exports i))
+      (when (or (== decl.kind Tok.Struct) (== decl.kind Tok.Type))
+        (need (!= exports 0) owner)
+        (let name (spelling src (+ i 1)))
+        (let open (== (at nodes (+ i 2) kind) Tok.OpenRecord))
+        (let (mut public) false)
+        (for j (+ exports 1) (at nodes exports end)
+          (when (same (spelling src j) name) (set! public true)))
 
-              (when (or open public)
-                (body
-                  (let qualified (join owner (join "." name)))
-                  (let (mut access) (type (slice u8) "sealed"))
-                  (when open
-                    (body
-                      (set! access "open")
-                      (for j (+ i 3) decl.end
-                        (body
-                          (when (== (at nodes j kind) Tok.Inv)
-                            (body
-                              (set! access "snapshot")))))))
-                  (let key (args qualified access))
-                  (need (exact-line allowed key) (args "unreviewed record:" key))
-                  (need (not (exact-line names key)) key)
-                  (set! names (join names (join key "\n")))))))
-          (set! i decl.end)))
+        (when (or open public)
+          (let qualified (join owner (join "." name)))
+          (let (mut access) (type (slice u8) "sealed"))
+          (when open
+            (set! access "open")
+            (for j (+ i 3) decl.end
+              (when (== (at nodes j kind) Tok.Inv) (set! access "snapshot"))))
+          (let key (args qualified access))
+          (need (exact-line allowed key) (args "unreviewed record:" key))
+          (need (not (exact-line names key)) key)
+          (set! names (join names (join key "\n")))))
+      (set! i decl.end))
 
-      names))
+    names)
 
-  (fn record-policy (params) u64
+  (fn record-policy () u64
     (uses linux)
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let allowed (load "test/runner/fixtures/records.cases"))
-      (let (mut files) (Cursor (catalog "src" false)))
-      (let tokens (view-as Token (mmap 3145728)))
-      (let nodes (view-as Node (mmap 5242880)))
-      (let (mut seen) (type (slice u8) ""))
-      (while (> (len files.data) 0)
-        (decreases (len files.data))
-        (body
-          (let file (split (ref files) 10))
-          (when (not (same file catalog-path))
-            (body
-              (let data (load file))
-              (let count (parse (window tokens 0 (lex data tokens)) nodes))
-              (need (> count 0) file)
-              (let src (Source data (window nodes 0 count)))
-              (set! seen (record-surface src seen allowed))))))
+    (let allowed (load "test/runner/fixtures/records.cases"))
+    (let (mut files) (Cursor (catalog "src" false)))
+    (let tokens (view-as Token (mmap 3145728)))
+    (let nodes (view-as Node (mmap 5242880)))
+    (let (mut seen) (type (slice u8) ""))
+    (while (> (len files.data) 0)
+      (decreases (len files.data))
+      (let file (split (ref files) 10))
+      (when (not (same file catalog-path))
+        (let data (load file))
+        (let count (parse (window tokens 0 (lex data tokens)) nodes))
+        (need (> count 0) file)
+        (let src (Source data (window nodes 0 count)))
+        (set! seen (record-surface src seen allowed))))
 
-      (let count (newlines seen))
-      (need (== count (newlines allowed)) "stale record allowlist")
-      count))
+    (let count (newlines seen))
+    (need (== count (newlines allowed)) "stale record allowlist")
+    count)
 
-  (fn run-std_cli (params (s (ref Launch))) unit
+  (fn run-std_cli ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let records (record-policy))
-      (let modules (catalog-files s))
-      (let root (working-directory))
-      (let map (load catalog-path))
-      (let table (load "test/runner/std_cli.cases"))
-      (let apps (load "test/runner/examples.cases"))
-      (let base s.directory)
-      (let (mut checks) (type u64 0))
-      (for i 0 2
-        (body
-          (let compiler (select (== i 0) "blade1" "blade_rel"))
-          (let cc (argument (join root (join "/build/" compiler))))
-          (let dir (join base (join "/" compiler)))
-          (directory dir)
-          (set! s.directory dir)
-          (fixtures s "test/runner/std_cli.sources")
-          (enter dir)
-          (set! s.directory "@")
-          (let override (argument (join (working-directory) "/std files")))
-          (let (mut files) (type (slice u8) ""))
-          (for j 0 62
-            (body
-              (let id (digits-of j))
-              (let file (join "m" id))
-              (save file (formatted "(module M$1 (export) (import) (type Z u64))\n" id))
-              (set! files (args files file))))
+    (let records (record-policy))
+    (let modules (catalog-files s))
+    (let root (working-directory))
+    (let map (load catalog-path))
+    (let table (load "test/runner/std_cli.cases"))
+    (let apps (load "test/runner/examples.cases"))
+    (let base s.directory)
+    (let (mut checks) (type u64 0))
+    (for i 0 2
+      (let compiler (select (== i 0) "blade1" "blade_rel"))
+      (let cc (argument (join root (join "/build/" compiler))))
+      (let dir (join base (join "/" compiler)))
+      (directory dir)
+      (set! s.directory dir)
+      (fixtures s "test/runner/std_cli.sources")
+      (enter dir)
+      (set! s.directory "@")
+      (let override (argument (join (working-directory) "/std files")))
+      (let (mut files) (type (slice u8) ""))
+      (for j 0 62
+        (let id (digits-of j))
+        (let file (join "m" id))
+        (save file (formatted "(module M$1 (export) (import) (type Z u64))\n" id))
+        (set! files (args files file)))
 
-          (let vars
-            (join override
-              (join "|" (join (argument root) (join (argument "| |") files)))))
-          (let cases (formatted table vars))
-          (set! checks (+ checks (catalog-controls s cc cases override map)))
-          (copy-modules root modules)
-          (set! checks (+ checks (parity s cc root apps)))
-          (set! checks (+ checks (phase s cc cases "unrelated")))
-          (set! checks (+ checks (help-example s cc)))
-          (set! checks (+ checks (cache-tests s cc files)))
-          (enter root)
-          (set! s.directory base)))
+      (let vars
+        (join override (join "|" (join (argument root) (join (argument "| |") files)))))
+      (let cases (formatted table vars))
+      (set! checks (+ checks (catalog-controls s cc cases override map)))
+      (copy-modules root modules)
+      (set! checks (+ checks (parity s cc root apps)))
+      (set! checks (+ checks (phase s cc cases "unrelated")))
+      (set! checks (+ checks (help-example s cc)))
+      (set! checks (+ checks (cache-tests s cc files)))
+      (enter root)
+      (set! s.directory base))
 
-      (need (>= checks 220) "std discovery controls")
-      (return (report-counts "std_cli_checks" (+ checks records) true)))))
+    (need (>= checks 220) "std discovery controls")
+    (return (report-counts "std_cli_checks" (+ checks records) true))))

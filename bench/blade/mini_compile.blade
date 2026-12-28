@@ -16,63 +16,60 @@
 
   (const registers (array u8 8) (items 0 1 2 6 7 8 9 10))
 
-  (fn register_id (params (program (slice u8)) (cursor u32)) u32
+  (fn register_id ((program (slice u8)) (cursor u32)) u32
     (uses (read program))
     (bounds (stack 40) (steps 32))
     (spec
       (requires (register_token program cursor))
       (ensures (mapped_register program cursor result) (< result 11)))
 
-    (body
-      (assert (== (at program cursor) 114))
-      (let digit (at program (+ cursor 1)))
-      (assert (and (>= digit 48) (< digit 56)))
-      (return (at registers (- digit 48)))))
+    (assert (== (at program cursor) 114))
+    (let digit (at program (+ cursor 1)))
+    (assert (and (>= digit 48) (< digit 56)))
+    (return (at registers (- digit 48))))
 
-  (fn prepare (params (program (mut-slice u8))) unit
+  (fn prepare ((program (mut-slice u8))) unit
     (uses (write program))
     (bounds (stack 256) (steps 50000000))
     (spec
       (requires (== (len program) ProgramBytes))
       (ensures (toy_ir program 6 InstructionCount BlockLength)))
 
-    (body
-      (let (mut seed) (type u64 6))
-      (let (mut cursor) (type u32 0))
-      (for instruction 0 50000
-        (invariant (<= cursor (* instruction 24)))
+    (let (mut seed) (type u64 6))
+    (let (mut cursor) (type u32 0))
+    (for instruction 0 50000
+      (invariant (<= cursor (* instruction 24)))
+      (let line-in-block (% instruction 100))
+      (let random-word (u32 (random64 (ref seed))))
+      (if (< line-in-block 8)
         (body
-          (let line-in-block (% instruction 100))
-          (let random-word (u32 (random64 (ref seed))))
-          (if (< line-in-block 8)
+          (set! cursor (append_text program cursor "mov r"))
+          (set! cursor (append_u32 program cursor line-in-block))
+          (set! (at program cursor) 32)
+          (set! cursor (append_u32 program (+ cursor 1) random-word)))
+        (body
+          (if (== line-in-block ReturnLine)
             (body
-              (set! cursor (append_text program cursor "mov r"))
-              (set! cursor (append_u32 program cursor line-in-block))
-              (set! (at program cursor) 32)
-              (set! cursor (append_u32 program (+ cursor 1) random-word)))
+              (set! cursor (append_text program cursor "ret")))
             (body
-              (if (== line-in-block ReturnLine)
-                (body
-                  (set! cursor (append_text program cursor "ret")))
-                (body
-                  (let opcode-index (% random-word 4))
-                  (let mnemonic
-                    (select
-                      (== opcode-index 0) "add r"
-                      (select
-                        (== opcode-index 1) "sub r"
-                        (select (== opcode-index 2) "xor r" "mul r"))))
-                  (set! cursor (append_text program cursor mnemonic))
-                  (set! cursor (append_u32 program cursor (% (>> random-word 2) 8)))
-                  (set! cursor (append_text program cursor " r"))
-                  (set! cursor (append_u32 program cursor (% (>> random-word 5) 8)))))))
-          (set! (at program cursor) 10)
-          (set! cursor (+ cursor 1))))
+              (let opcode-index (% random-word 4))
+              (let mnemonic
+                (select
+                  (== opcode-index 0) "add r"
+                  (select
+                    (== opcode-index 1) "sub r"
+                    (select (== opcode-index 2) "xor r" "mul r"))))
+              (set! cursor (append_text program cursor mnemonic))
+              (set! cursor (append_u32 program cursor (% (>> random-word 2) 8)))
+              (set! cursor (append_text program cursor " r"))
+              (set! cursor (append_u32 program cursor (% (>> random-word 5) 8)))))))
+      (set! (at program cursor) 10)
+      (set! cursor (+ cursor 1)))
 
-      (set! (at program cursor) 0)
-      (return unit)))
+    (set! (at program cursor) 0)
+    (return unit))
 
-  (fn compile_all (params (program (slice u8)) (machine-code (mut-slice u8))) u32
+  (fn compile_all ((program (slice u8)) (machine-code (mut-slice u8))) u32
     (uses (read program) (write machine-code))
     (bounds (stack 512) (steps 100000000))
     (spec
@@ -84,79 +81,74 @@
         (sysv_translation program machine-code 500)
         (<= result (len machine-code))))
 
-    (body
-      (let (mut cursor) (type u32 0))
-      (let (mut code-size) (type u32 0))
-      (for instruction 0 50000
-        (invariant
-          (<= code-size (* instruction 6))
-          (translated_prefix program cursor machine-code code-size instruction))
+    (let (mut cursor) (type u32 0))
+    (let (mut code-size) (type u32 0))
+    (for instruction 0 50000
+      (invariant
+        (<= code-size (* instruction 6))
+        (translated_prefix program cursor machine-code code-size instruction))
+      (let mnemonic-start cursor)
+      (set! cursor (+ cursor 4))
+      (if (matches program mnemonic-start "ret\n")
         (body
-          (let mnemonic-start cursor)
-          (set! cursor (+ cursor 4))
-          (if (matches program mnemonic-start "ret\n")
+          (set! (at machine-code code-size) 0xc3)
+          (set! code-size (+ code-size 1)))
+        (body
+          (assert (== (at program (+ mnemonic-start 3)) Space))
+          (let destination (register_id program cursor))
+          (assert (== (at program (+ cursor 2)) Space))
+          (set! cursor (+ cursor 3))
+          (if (matches program mnemonic-start "mov")
             (body
-              (set! (at machine-code code-size) 0xc3)
-              (set! code-size (+ code-size 1)))
-            (body
-              (assert (== (at program (+ mnemonic-start 3)) Space))
-              (let destination (register_id program cursor))
-              (assert (== (at program (+ cursor 2)) Space))
-              (set! cursor (+ cursor 3))
-              (if (matches program mnemonic-start "mov")
-                (body
-                  (let (mut immediate) (type u64 0))
-                  (let first-digit cursor)
-                  (while (and (>= (at program cursor) 48) (<= (at program cursor) 57))
-                    (body
-                      (set! immediate (+ (* immediate 10) (- (at program cursor) 48)))
-                      (assert (<= immediate 0xffffffff))
-                      (set! cursor (+ cursor 1))))
+              (let (mut immediate) (type u64 0))
+              (let first-digit cursor)
+              (while (and (>= (at program cursor) 48) (<= (at program cursor) 57))
+                (set! immediate (+ (* immediate 10) (- (at program cursor) 48)))
+                (assert (<= immediate 0xffffffff))
+                (set! cursor (+ cursor 1)))
 
-                  (assert (> cursor first-digit))
-                  (when (>= destination 8)
-                    (body
-                      (set! (at machine-code code-size) 0x41)
-                      (set! code-size (+ code-size 1))))
-                  (set! (at machine-code code-size) (u8 (| 0xb8 (& destination 7))))
+              (assert (> cursor first-digit))
+              (when (>= destination 8)
+                (set! (at machine-code code-size) 0x41)
+                (set! code-size (+ code-size 1)))
+              (set! (at machine-code code-size) (u8 (| 0xb8 (& destination 7))))
+              (set! code-size (+ code-size 1))
+              (for byte-index 0 4
+                (set!
+                  (at machine-code (+ code-size (u32 byte-index)))
+                  (u8 (>> immediate (* 8 byte-index)))))
+
+              (set! code-size (+ code-size 4)))
+            (body
+              (let source-register (register_id program cursor))
+              (set! cursor (+ cursor 2))
+              (set!
+                (at machine-code code-size)
+                (u8 (| 0x48 (| (<< (>> destination 3) 2) (>> source-register 3)))))
+              (set! code-size (+ code-size 1))
+              (if (matches program mnemonic-start "mul ")
+                (body
+                  (set! (at machine-code code-size) 0x0f)
                   (set! code-size (+ code-size 1))
-                  (for byte-index 0 4
-                    (body
-                      (set!
-                        (at machine-code (+ code-size (u32 byte-index)))
-                        (u8 (>> immediate (* 8 byte-index))))))
-
-                  (set! code-size (+ code-size 4)))
+                  (set! (at machine-code code-size) 0xaf))
                 (body
-                  (let source-register (register_id program cursor))
-                  (set! cursor (+ cursor 2))
+                  (let add (matches program mnemonic-start "add "))
+                  (let sub (matches program mnemonic-start "sub "))
+                  (assert (or add (or sub (matches program mnemonic-start "xor "))))
                   (set!
                     (at machine-code code-size)
-                    (u8 (| 0x48 (| (<< (>> destination 3) 2) (>> source-register 3)))))
-                  (set! code-size (+ code-size 1))
-                  (if (matches program mnemonic-start "mul ")
-                    (body
-                      (set! (at machine-code code-size) 0x0f)
-                      (set! code-size (+ code-size 1))
-                      (set! (at machine-code code-size) 0xaf))
-                    (body
-                      (let add (matches program mnemonic-start "add "))
-                      (let sub (matches program mnemonic-start "sub "))
-                      (assert (or add (or sub (matches program mnemonic-start "xor "))))
-                      (set!
-                        (at machine-code code-size)
-                        (select add 0x03 (select sub 0x2b 0x33)))))
-                  (set!
-                    (at machine-code (+ code-size 1))
-                    (u8 (| 0xc0 (| (<< (& destination 7) 3) (& source-register 7)))))
-                  (set! code-size (+ code-size 2))))
-              (assert (== (at program cursor) 10))
-              (set! cursor (+ cursor 1))))))
+                    (select add 0x03 (select sub 0x2b 0x33)))))
+              (set!
+                (at machine-code (+ code-size 1))
+                (u8 (| 0xc0 (| (<< (& destination 7) 3) (& source-register 7)))))
+              (set! code-size (+ code-size 2))))
+          (assert (== (at program cursor) 10))
+          (set! cursor (+ cursor 1)))))
 
-      (assert (== (at program cursor) 0))
-      (return code-size)))
+    (assert (== (at program cursor) 0))
+    (return code-size))
 
-  (fn benchmark (params (program (slice u8)) (machine-code (mut-slice u8))) u64
+  (fn benchmark ((program (slice u8)) (machine-code (mut-slice u8))) u64
     (uses (read program) (write machine-code))
     (bounds (stack 512) (steps 100000000))
     (spec
@@ -168,11 +160,9 @@
         (sysv_translation program machine-code 500)
         (== result 0xc8e78958eef6414b)))
 
-    (body
-      (let code-size (compile_all program machine-code))
-      (let (mut checksum) (type u64 code-size))
-      (for offset 0 code-size
-        (body
-          (set! checksum (fold checksum (at machine-code offset)))))
+    (let code-size (compile_all program machine-code))
+    (let (mut checksum) (type u64 code-size))
+    (for offset 0 code-size
+      (set! checksum (fold checksum (at machine-code offset))))
 
-      (return checksum))))
+    (return checksum)))

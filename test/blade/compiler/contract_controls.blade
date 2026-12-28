@@ -2,103 +2,89 @@
   (export main)
   (import NativeTest ContractSource ContractBudgets ContractStack)
 
-  (fn change-limit (params (ds (mut-slice Decl)) (fault (slice u8))) unit
+  (fn change-limit ((ds (mut-slice Decl)) (fault (slice u8))) unit
     (uses linux (write ds) (read fault))
     (bounds (stack 1048576) (steps 4611686018427387904))
 
-    (body
-      (let count (u64 (len ds)))
-      (let backend (or (same fault "backend-high") (same fault "backend-low")))
-      (for i 0 count
-        (invariant (<= i count))
+    (let count (u64 (len ds)))
+    (let backend (or (same fault "backend-high") (same fault "backend-low")))
+    (for i 0 count
+      (invariant (<= i count))
+      (let d (ref (at ds i)))
+      (if backend
         (body
-          (let d (ref (at ds i)))
-          (if backend
-            (body
-              (when (and (same d.owner "X64") (same d.name "mov"))
-                (body
-                  (set! d.step-limit
-                    (select
-                      (same fault "backend-low")
-                      (- d.step-limit 1)
-                      (+ d.step-limit 1)))
-                  (return (resources ds)))))
-            (body
-              (when (and (same d.owner "Main") (same d.name "main"))
-                (body
-                  (if (same fault "heap")
-                    (body
-                      (set! d.heap-limit (+ d.heap-limit 4096)))
-                    (body
-                      (set! d.step-limit (+ d.step-limit 1))))
-                  (return (resources ds))))))))
+          (when (and (same d.owner "X64") (same d.name "mov"))
+            (set! d.step-limit
+              (select (same fault "backend-low") (- d.step-limit 1) (+ d.step-limit 1)))
+            (return (resources ds))))
+        (body
+          (when (and (same d.owner "Main") (same d.name "main"))
+            (if (same fault "heap")
+              (body
+                (set! d.heap-limit (+ d.heap-limit 4096)))
+              (body
+                (set! d.step-limit (+ d.step-limit 1))))
+            (return (resources ds))))))
 
-      (return (need false "missing budget control target"))))
+    (return (need false "missing budget control target")))
 
-  (fn corrupt (params (image (mut-slice u8)) (fault (slice u8))) unit
+  (fn corrupt ((image (mut-slice u8)) (fault (slice u8))) unit
     (uses linux (write image) (read fault))
     (bounds (stack 2048) (steps 8388608))
 
-    (body
-      (need (and (> (len image) 165) (== (at image 149) 0x55)) "probe prologue")
-      (when (same fault "frame")
-        (body
-          (need (and (== (at image 155) 0xec) (== (at image 156) 0)) "probe frame")
-          (set! (at image 156) 8)
-          (return unit)))
-      (need
+    (need (and (> (len image) 165) (== (at image 149) 0x55)) "probe prologue")
+    (when (same fault "frame")
+      (need (and (== (at image 155) 0xec) (== (at image 156) 0)) "probe frame")
+      (set! (at image 156) 8)
+      (return unit))
+    (need
+      (and
+        (and (== (at image 160) 0x48) (== (at image 161) 0x8b))
         (and
-          (and (== (at image 160) 0x48) (== (at image 161) 0x8b))
-          (and
-            (== (at image 162) 0x45)
-            (and (== (at image 163) 16) (== (at image 164) 0xc9)))) "probe load")
-      (when (or (same fault "negative") (same fault "misaligned"))
-        (body
-          (set! (at image 161) 0x83)
-          (set! (at image 162) 0xc4)
-          (set! (at image 163) (select (same fault "negative") 0xf8 1))
-          (return unit)))
-      (let join (same fault "join"))
-      (need (or join (same fault "unaligned")) "unknown fault")
-      (set! (at image 160) 0x75)
-      (set! (at image 161) (select join 2 0xff))
-      (set! (at image 162) 0x50)
-      (set! (at image 163) 0x50)
-      (return unit)))
+          (== (at image 162) 0x45)
+          (and (== (at image 163) 16) (== (at image 164) 0xc9)))) "probe load")
+    (when (or (same fault "negative") (same fault "misaligned"))
+      (set! (at image 161) 0x83)
+      (set! (at image 162) 0xc4)
+      (set! (at image 163) (select (same fault "negative") 0xf8 1))
+      (return unit))
+    (let join (same fault "join"))
+    (need (or join (same fault "unaligned")) "unknown fault")
+    (set! (at image 160) 0x75)
+    (set! (at image 161) (select join 2 0xff))
+    (set! (at image 162) 0x50)
+    (set! (at image 163) 0x50)
+    (return unit))
 
-  (fn copy (params (data (slice u8))) (mut-slice u8)
+  (fn copy ((data (slice u8))) (mut-slice u8)
     (uses linux (read data))
     (bounds (stack 256) (heap 4194304) (steps 4294967296))
 
-    (body
-      (let size (u64 (len data)))
-      (let image (mmap size))
-      (for i 0 size
-        (invariant (<= i size))
-        (body
-          (set! (at image i) (at data i))))
+    (let size (u64 (len data)))
+    (let image (mmap size))
+    (for i 0 size
+      (invariant (<= i size))
+      (set! (at image i) (at data i)))
 
-      (return image)))
+    (return image))
 
-  (fn main (params) u64
+  (fn main () u64
     (uses linux)
     (bounds (stack 2097152) (heap 3221225472) (steps 8070450532247928832))
     (spec
       (ensures (== result 0)))
 
-    (body
-      (let table (view-as Decl (mmap 212992)))
-      (let n (collect table 6))
-      (let ds (window table 0 n))
-      (let fault (argv 1))
-      (when
-        (or
-          (or (same fault "heap") (same fault "steps"))
-          (or (same fault "backend-high") (same fault "backend-low")))
-        (body
-          (change-limit ds fault)
-          (return 0)))
-      (let image (copy (load (argv 2) 4194304)))
-      (corrupt image fault)
-      (stacks ds image false 3)
-      (return 0))))
+    (let table (view-as Decl (mmap 212992)))
+    (let n (collect table 6))
+    (let ds (window table 0 n))
+    (let fault (argv 1))
+    (when
+      (or
+        (or (same fault "heap") (same fault "steps"))
+        (or (same fault "backend-high") (same fault "backend-low")))
+      (change-limit ds fault)
+      (return 0))
+    (let image (copy (load (argv 2) 4194304)))
+    (corrupt image fault)
+    (stacks ds image false 3)
+    (return 0)))

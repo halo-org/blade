@@ -194,7 +194,7 @@ for (const [before, after, status] of [
     ['(at values 1)', '(at values 4)', 6],
     ['(array u32 4)', '(array u32 126)', 4],
     ['(fn mix', '(struct Nested (lane Lane)) (fn mix', 4],
-    ['(fn mix (params (lane Lane)', '(struct Other (tag u8) (word u32)) (fn mix (params (lane Other)', 21],
+    ['(fn mix ((lane Lane)', '(struct Other (tag u8) (word u32)) (fn mix ((lane Other)', 21],
 ]) {
     const changed = source.replaceAll(before, after);
     assert.notEqual(changed, source);

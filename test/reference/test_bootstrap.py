@@ -28,8 +28,8 @@ def reject_output(status, out, *args):
 
 
 def demo(expr):
-    return ('(module Demo (export main) (import) (fn main (params) u64 '
-            f'(bounds (stack 64) (steps 64)) (body (return {expr}))))')
+    return ('(module Demo (export main) (import) (fn main () u64 '
+            f'(bounds (stack 64) (steps 64)) (return {expr})))')
 
 
 def verified_cases(tmp, compiler, mode):
@@ -58,15 +58,15 @@ def module_cases(tmp, compiler, mode):
     lib, app, out = tmp / 'pair.blade', tmp / 'app.blade', tmp / 'native'
     cmd = [compiler, '--internal-' + mode]
     app.write_text(f'''(module App (export main) (import PairLib)
-      (fn main (params) u64 (uses linux) {BOUNDS}
-        (body (let p (make 12)) (let a (mmap 8))
-          (set! (at a 1) p.right) (return (+ p.left (at a (argc)))))))''')
+      (fn main () u64 (uses linux) {BOUNDS}
+        (let p (make 12)) (let a (mmap 8))
+        (set! (at a 1) p.right) (return (+ p.left (at a (argc))))))''')
     previous = None
     for n in (3, 37):
         lib.write_text(f'''(module PairLib (export Pair make) (import)
           (struct Pair (open-record) (layout 16 8) (left u64 0) (right u64 8))
-          (fn make (params (x u64)) Pair (uses) {BOUNDS}
-            (body (return (Pair x {n})))))''')
+          (fn make ((x u64)) Pair (uses) {BOUNDS}
+            (return (Pair x {n}))))''')
         run(*cmd, app, lib, '-o', out)
         image = read_exe(out)
         assert image != previous
@@ -104,8 +104,8 @@ def module_cases(tmp, compiler, mode):
     # A field and a local of the same name remain distinct.
     app.write_text('''(module Demo (export main) (import)
       (struct S (layout 8 8) (inv (<= self.x 10)) (x u64 0))
-      (fn main (params) u64 (bounds (stack 256) (steps 128))
-        (body (let (mut r) (type S)) (set! r.x 5) (let x 7) (return (+ x r.x)))))''')
+      (fn main () u64 (bounds (stack 256) (steps 128))
+        (let (mut r) (type S)) (set! r.x 5) (let x 7) (return (+ x r.x))))''')
     run(*cmd, '--nonfunc', app, '-o', out)
     run(out, expected=12)
     out.unlink()
@@ -122,10 +122,10 @@ def module_cases(tmp, compiler, mode):
 def binding_cases(tmp, compiler, vm):
     app, out = tmp / 'binding.blade', tmp / 'binding'
     for params, stmt in [('', '(let x.y 7)'), ('', '(let (mut x.y) (type u64))'),
-                         ('', '(for i.x 0 1 (body))'), ('(x.y u64)', '')]:
+                         ('', '(for i.x 0 1 (assert true))'), ('(x.y u64)', '')]:
         app.write_text(f"""(module Demo (export main) (import)
-          (fn f (params {params}) u64 {BOUNDS} (body {stmt} (return 0)))
-          (fn main (params) u64 {BOUNDS} (body (return 0))))""")
+          (fn f ({params}) u64 {BOUNDS} {stmt} (return 0))
+          (fn main () u64 {BOUNDS} (return 0)))""")
         for command, status, message in [
                 ([compiler, 'build'], 9, b'error[E003]: dotted local binding'),
                 ([vm, ROOT / 'boot' / 'boot.lisp'], 1, b'dotted local binding')]:
@@ -136,6 +136,26 @@ def binding_cases(tmp, compiler, vm):
 
 def retired_forms(tmp, compiler, vm):
     app, out = tmp / 'retired.blade', tmp / 'retired'
+
+    def reject(reason, hint):
+        for command, status, message in [
+                ([compiler, 'build'], 3, b'error[E003]'),
+                ([vm, ROOT / 'boot' / 'boot.lisp'], 1, reason)]:
+            error = checked(*command, app, '-o', out, status=status, error=None)
+            assert message in error.stderr, error.stderr
+            if status == 3 and hint:
+                assert hint in error.stderr, error.stderr
+            assert not out.exists() and not out.is_symlink()
+
+    for signature, reason, hint in [
+            ('(params) u64 0', b'write ((name T)', b'write parameters'),
+            ('() u64 (body 0)', b'retired form', b'write the items directly'),
+            ('() u64 (for i 0 1 (invariant true)) 0', b'missing statement', None),
+            ('() u64 (while false (decreases 0)) 0', b'missing statement', None),
+            ('() u64 (when false) 0', b'missing statement', None),
+            ('() u64 (uses)', b'missing implementation', None)]:
+        app.write_text(f'(module Demo (export main) (import) (fn main {signature}))')
+        reject(reason, hint)
     for decl, attr, statement, reason, hint in [
             ('(meta checked-slices true)', '', '', b'unexpected meta', b'write the attribute directly'),
             ('', '(meta ct true)', '', b'unexpected meta', b'write the attribute directly'),
@@ -146,18 +166,11 @@ def retired_forms(tmp, compiler, vm):
             ('', '', '(set! (field r value) 1)', b'not assignable', b'record.member')]:
         app.write_text(f"""(module Demo (export main) (import) {decl}
           (struct R (value u64))
-          (fn sink (params) unit {BOUNDS} (body unit))
-          (fn main (params) u64 {attr} {BOUNDS}
-            (body (let (mut data) (type (array u8 2)))
-              (let (mut r) (type R)) {statement} (return 0))))""")
-        for command, status, message in [
-                ([compiler, 'build'], 3, b'error[E003]'),
-                ([vm, ROOT / 'boot' / 'boot.lisp'], 1, reason)]:
-            error = checked(*command, app, '-o', out, status=status, error=None)
-            assert message in error.stderr, error.stderr
-            if status == 3:
-                assert hint in error.stderr, error.stderr
-            assert not out.exists() and not out.is_symlink()
+          (fn sink () unit {BOUNDS} unit)
+          (fn main () u64 {attr} {BOUNDS}
+            (let (mut data) (type (array u8 2)))
+            (let (mut r) (type R)) {statement} (return 0)))""")
+        reject(reason, hint)
 
 
 def lookup_cases(tmp, vm):
@@ -166,13 +179,13 @@ def lookup_cases(tmp, vm):
     lib, app, out = tmp / 'owner.blade', tmp / 'consumer.blade', tmp / 'names'
     lib.write_text(f'''(module Owner (export Box Word make) (import)
         (struct Word (open-record) (n u32)) (struct Box (open-record) (value Word))
-        (fn make (params) Box {BOUNDS} (body (return (Box (Word 1024))))))''')
+        (fn make () Box {BOUNDS} (return (Box (Word 1024)))))''')
     names = range(1025)
     decls = ' '.join(f'(const k{i} u64 {i})' for i in names)
-    checks = ' '.join(f'(when (!= k{i} {i}) (body (return 1)))' for i in names)
+    checks = ' '.join(f'(when (!= k{i} {i}) (return 1))' for i in names)
     app.write_text(f'''(module Consumer (export main) (import Owner) (struct Word (n u8))
-        {decls} (fn main (params) u64 (bounds (stack 256) (steps 65536))
-        (body {checks} (let b (make)) (return (u64 (>> b.value.n 8))))))''')
+        {decls} (fn main () u64 (bounds (stack 256) (steps 65536))
+          {checks} (let b (make)) (return (u64 (>> b.value.n 8)))))''')
     boot = (vm, ROOT / 'boot' / 'boot.lisp', app, lib, '-o', out)
     run(*boot)
     read_exe(out)
@@ -206,18 +219,18 @@ def operand_cases(tmp, compiler):
         '(== (at (view-as u32 buf) 1) 4294901760)',
         '(== (at (view-as u64 buf) 0) 18446462598732840960)',
     ]
-    checks = ' '.join(f'(when (not {expr}) (body (return {i})))'
+    checks = ' '.join(f'(when (not {expr}) (return {i}))'
                       for i, expr in enumerate(tests, 1))
     source = tmp / 'operands.blade'
     source.write_text(f'''(module Operands (export main) (import)
-      (fn test (params {params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
-        (body {copies} (let (mut a) (type i8 (i8 255))) (let (mut b) (type i16 (i16 65535)))
-              (let (mut c) (type i32 (i32 4294967295)))
-              (let (mut d) (type u16 65535))
-              (let (mut buf) (type (array u16 4))) (set! (at buf 3) d)
-              {checks} (return 0)))
-      (fn main (params) u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
-        (body (return (test {args})))))''')
+      (fn test ({params}) u64 (uses) (bounds (stack 512) (heap 0) (steps 4096))
+        {copies} (let (mut a) (type i8 (i8 255))) (let (mut b) (type i16 (i16 65535)))
+        (let (mut c) (type i32 (i32 4294967295)))
+        (let (mut d) (type u16 65535))
+        (let (mut buf) (type (array u16 4))) (set! (at buf 3) d)
+        {checks} (return 0))
+      (fn main () u64 (uses) (bounds (stack 1024) (heap 0) (steps 8192))
+        (return (test {args}))))''')
     sizes = []
     for mode in ('dev', 'release'):
         out = tmp / f'operands-{mode}'
@@ -314,7 +327,7 @@ def check_replay(tmp, compiler):
     # A compiler whose kernel always refuses must not publish the next stage.
     kernel = ROOT / 'src/kernel.blade'
     text = kernel.read_text()
-    marker = text.index('(body', text.index('(fn verify')) + len('(body')
+    marker = text.index('\n\n', text.index('(fn verify'))
     reject_mutant(kernel, text[:marker] + ' (return false)' + text[marker:], 6, *SOURCES)
 
     # A changed call target, guard, or return sequence must invalidate
@@ -331,22 +344,21 @@ def check_replay(tmp, compiler):
 
 
 APP = '''(module App (export main) (import Gauge)
-  (fn main (params) u64 (spec (ensures (known-score result))) (body (score "abcd" (Pair 3 5)))))
+  (fn main () u64 (spec (ensures (known-score result))) (score "abcd" (Pair 3 5))))
 '''
 GAUGE = '''(module Gauge
   (export Pair score Limit)
   (import Seq)
   (struct Pair (open-record) (x u64) (y u64))
-  (fn bump (params (n u64)) u64 (body (^ n 1)))
+  (fn bump ((n u64)) u64 (^ n 1))
   (const Limit u64 (comptime (bump 99)))
-  (fn total (params ((a b) Pair)) u64 (body (if (< a b) (| a b) a)))
-  (fn score (params (xs (slice u8)) (p Pair)) u64
+  (fn total (((a b) Pair)) u64 (if (< a b) (| a b) a))
+  (fn score ((xs (slice u8)) (p Pair)) u64
     (uses (read xs))
     (spec (ensures (<= result 255)))
-    (body
-      (let threshold (u8 Limit))
-      (let n (count-if xs (fn ((x u8)) (> x threshold))))
-      (u64 (u8 (^ n (total p)))))))
+    (let threshold (u8 Limit))
+    (let n (count-if xs (fn ((x u8)) (> x threshold))))
+    (u64 (u8 (^ n (total p))))))
 '''
 
 
@@ -407,8 +419,8 @@ def query_cases(compiler, files):
 
     queries = [
         'describe Gauge.Limit export (const Limit u64 98)',
-        'describe Gauge.total private (fn total (params (_ Pair)) u64)',
-        'describe Gauge.score export (fn score (params (xs (slice u8)) (p Pair)) u64 '
+        'describe Gauge.total private (fn total ((_ Pair)) u64)',
+        'describe Gauge.score export (fn score ((xs (slice u8)) (p Pair)) u64 '
         '(uses (read xs)) (spec (ensures (<= result 255))))',
         'callers Gauge.bump Gauge.Limit',
         'callers Gauge.total Gauge.score',
@@ -468,12 +480,12 @@ def query_cases(compiler, files):
 def mutation_cases(work, compiler, files):
     # Pin both coordinate systems. Derive expected mutant syntax from the
     # original bytes, not from Blade's formatter or another compiler tier.
-    cases = [(1, 2, 70, 'return', 109, 134, '0', 0),
-             (2, 5, 40, 'return', 141, 148, '0', 3),
-             (2, 5, 44, 'constant', 146, 147, '0', 6),
-             (2, 7, 46, 'swap', 248, 255, (256, 257), 1),
-             (2, 7, 50, 'boundary', 241, 242, '<=', 5),
-             (2, 14, 8, 'return', 476, 502, '0', 0)]
+    cases = [(1, 2, 58, 'return', 97, 122, '0', 0),
+             (2, 5, 27, 'return', 128, 135, '0', 3),
+             (2, 5, 31, 'constant', 133, 134, '0', 6),
+             (2, 7, 33, 'swap', 221, 228, (229, 230), 1),
+             (2, 7, 37, 'boundary', 214, 215, '<=', 5),
+             (2, 13, 6, 'return', 425, 451, '0', 0)]
     source = [APP, GAUGE]
     listed, patches = [], []
     command = (compiler, 'mutate')

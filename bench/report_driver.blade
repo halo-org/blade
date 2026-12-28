@@ -7,203 +7,169 @@
   (struct Label
     (name (slice u8)))
 
-  (fn profile
-    (params (s (ref Launch)) (cc (slice u8)) (mode (slice u8)) (files (slice u8)))
+  (fn profile ((s (ref Launch)) (cc (slice u8)) (mode (slice u8)) (files (slice u8)))
     (slice u8)
     (uses linux (write s) (read cc mode files))
     (bounds (stack 262144) (heap 16777216) (steps 18446744073709551615))
 
-    (body
-      (let image (join "@/self-" mode))
-      (require-ok s
-        (args (args cc (join "--internal-" mode)) (args files (args "-o" image))))
-      (require s (same (saved s cc) (saved s image)) "self compile differs")
-      (return (run s (args "@/profile" cc)))))
+    (let image (join "@/self-" mode))
+    (require-ok s
+      (args (args cc (join "--internal-" mode)) (args files (args "-o" image))))
+    (require s (same (saved s cc) (saved s image)) "self compile differs")
+    (return (run s (args "@/profile" cc))))
 
-  (fn totals (params) (slice u8)
+  (fn totals () (slice u8)
     (bounds (stack 128) (steps 1024))
 
-    (body
-      (return
-        "proved_clauses unproved_clauses unproved_export_clauses unproved_bounds")))
+    (return "proved_clauses unproved_clauses unproved_export_clauses unproved_bounds"))
 
-  (fn merge-audit (params (out (ref Text)) (counts (mut-slice u64)) (data (slice u8)))
-    unit
+  (fn merge-audit ((out (ref Text)) (counts (mut-slice u64)) (data (slice u8))) unit
     (uses linux (write out counts) (read data))
     (bounds (stack 65536) (steps 18446744073709551615))
 
-    (body
-      (let (mut input) (type Cursor (Cursor data)))
-      (while (> (len input.data) 0)
-        (decreases (len input.data))
-        (body
-          (let line (split (ref input) 10))
-          (when (starts line "proved_clauses=")
-            (body
-              (let (mut fields) (type Cursor (Cursor line)))
-              (let (mut keys) (type Cursor (Cursor (totals))))
-              (for i 0 4
-                (body
-                  (need
-                    (same (split (ref fields) 61) (next-item (ref keys)))
-                    "audit fields")
-                  (set!
-                    (at counts i)
-                    (+ (at counts i) (decimal (next-item (ref fields)))))))
+    (let (mut input) (type Cursor (Cursor data)))
+    (while (> (len input.data) 0)
+      (decreases (len input.data))
+      (let line (split (ref input) 10))
+      (when (starts line "proved_clauses=")
+        (let (mut fields) (type Cursor (Cursor line)))
+        (let (mut keys) (type Cursor (Cursor (totals))))
+        (for i 0 4
+          (need (same (split (ref fields) 61) (next-item (ref keys))) "audit fields")
+          (set! (at counts i) (+ (at counts i) (decimal (next-item (ref fields))))))
 
-              (return
-                (need
-                  (and (== (len fields.data) 0) (== (len input.data) 0))
-                  "trailing audit data"))))
-          (when (not (starts line "pure "))
-            (body
-              (add out line)
-              (newline out)))))
+        (return
+          (need
+            (and (== (len fields.data) 0) (== (len input.data) 0))
+            "trailing audit data")))
+      (when (not (starts line "pure "))
+        (add out line)
+        (newline out)))
 
-      (return (need false "missing audit summary"))))
+    (return (need false "missing audit summary")))
 
-  (fn combined (params (core (slice u8)) (std (slice u8))) (slice u8)
+  (fn combined ((core (slice u8)) (std (slice u8))) (slice u8)
     (uses linux (read core std))
     (bounds (stack 131072) (heap 1048576) (steps 18446744073709551615))
 
-    (body
-      (let (mut counts) (type (array u64 4)))
-      (let buffer (text 524288))
-      (let out (ref buffer))
-      (merge-audit out counts core)
-      (when (!= (len std) 0) (body (merge-audit out counts std)))
-      (let (mut keys) (type Cursor (Cursor (totals))))
-      (for i 0 4
-        (body
-          (when (!= i 0) (body (add out " ")))
-          (add out (next-item (ref keys)))
-          (add out "=")
-          (add-number out (at counts i))))
+    (let (mut counts) (type (array u64 4)))
+    (let buffer (text 524288))
+    (let out (ref buffer))
+    (merge-audit out counts core)
+    (when (!= (len std) 0) (merge-audit out counts std))
+    (let (mut keys) (type Cursor (Cursor (totals))))
+    (for i 0 4
+      (when (!= i 0) (add out " "))
+      (add out (next-item (ref keys)))
+      (add out "=")
+      (add-number out (at counts i)))
 
-      (newline out)
-      (return (bytes out))))
+    (newline out)
+    (return (bytes out)))
 
-  (fn coverage (params (out (ref Text)) (scope (slice u8)) (data (slice u8))) unit
+  (fn coverage ((out (ref Text)) (scope (slice u8)) (data (slice u8))) unit
     (uses linux (write out) (read scope data))
     (bounds (stack 65536) (heap 1048576) (steps 18446744073709551615))
 
-    (body
-      (let (mut input) (type Cursor (Cursor data)))
-      (let (mut hidden) (type bool false))
-      (let (mut count) (type (array u64 5)))
-      (let (mut proved) (type (array u64 5)))
-      (let (mut summary) (type (slice u8) ""))
-      (while (> (len input.data) 0)
-        (decreases (len input.data))
-        (body
-          (let line (split (ref input) 10))
-          (when (starts line "proved_clauses=") (body (set! summary line)))
-          (when (or (starts line "export ") (starts line "open "))
-            (body
-              (set! hidden false)))
-          (when (starts line "private ") (body (set! hidden true)))
-          (when (starts line "  ")
-            (body
-              (let (mut clause) (type Cursor (Cursor (rest line 2))))
-              (let tag (next-item (ref clause)))
-              (let (mut index) (type u64 5))
-              (when (same tag "ensures") (body (set! index 0)))
-              (when (same tag "requires") (body (set! index 1)))
-              (when (same tag "inv") (body (set! index 2)))
-              (when (and hidden (< index 3)) (body (set! index 4)))
-              (when (same tag "invariant") (body (set! index 3)))
-              (when (< index 5)
-                (body
-                  (let ok (same (next-item (ref clause)) "[proved]"))
-                  (set! (at count index) (+ (at count index) 1))
-                  (set! (at proved index) (+ (at proved index) (u64 ok)))))))))
+    (let (mut input) (type Cursor (Cursor data)))
+    (let (mut hidden) (type bool false))
+    (let (mut count) (type (array u64 5)))
+    (let (mut proved) (type (array u64 5)))
+    (let (mut summary) (type (slice u8) ""))
+    (while (> (len input.data) 0)
+      (decreases (len input.data))
+      (let line (split (ref input) 10))
+      (when (starts line "proved_clauses=") (set! summary line))
+      (when (or (starts line "export ") (starts line "open ")) (set! hidden false))
+      (when (starts line "private ") (set! hidden true))
+      (when (starts line "  ")
+        (let (mut clause) (type Cursor (Cursor (rest line 2))))
+        (let tag (next-item (ref clause)))
+        (let (mut index) (type u64 5))
+        (when (same tag "ensures") (set! index 0))
+        (when (same tag "requires") (set! index 1))
+        (when (same tag "inv") (set! index 2))
+        (when (and hidden (< index 3)) (set! index 4))
+        (when (same tag "invariant") (set! index 3))
+        (when (< index 5)
+          (let ok (same (next-item (ref clause)) "[proved]"))
+          (set! (at count index) (+ (at count index) 1))
+          (set! (at proved index) (+ (at proved index) (u64 ok))))))
 
-      (add out "audit=")
-      (add out scope)
-      (let (mut keys)
-        (type Cursor
-          (Cursor "export_ensures export_requires export_inv loops private")))
-      (for i 0 5
-        (body
-          (add out " ")
-          (add out (next-item (ref keys)))
-          (add out "=")
-          (add-number out (at proved i))
-          (add out "/")
-          (add-number out (at count i))))
-
+    (add out "audit=")
+    (add out scope)
+    (let (mut keys)
+      (type Cursor (Cursor "export_ensures export_requires export_inv loops private")))
+    (for i 0 5
       (add out " ")
-      (add out summary)
-      (return (newline out))))
+      (add out (next-item (ref keys)))
+      (add out "=")
+      (add-number out (at proved i))
+      (add out "/")
+      (add-number out (at count i)))
 
-  (fn names (params (files (slice u8)) (labels (mut-slice Label))) u64
+    (add out " ")
+    (add out summary)
+    (return (newline out)))
+
+  (fn names ((files (slice u8)) (labels (mut-slice Label))) u64
     (uses linux (read files) (write labels))
     (bounds (stack 65536) (heap 268435456) (steps 18446744073709551615))
 
-    (body
-      (let (mut paths) (type Cursor (Cursor files)))
-      (let (mut count) (type u64 0))
-      (while (> (len paths.data) 0)
-        (decreases (len paths.data))
-        (body
-          (let (mut input) (type Cursor (Cursor (load (next-item (ref paths))))))
-          (let (mut owner) (type (slice u8) ""))
-          (while (> (len input.data) 0)
-            (decreases (len input.data))
-            (body
-              (let line (split (ref input) 10))
-              (when (starts line "(module ")
-                (body
-                  (set! owner (join (rest line 8) "."))))
-              (when (starts line "  (fn ")
-                (body
-                  (let (mut words) (type Cursor (Cursor (rest line 6))))
-                  (need (and (> (len owner) 0) (< count (len labels))) line)
-                  (set! (at labels count) (Label (join owner (next-item (ref words)))))
-                  (set! count (+ count 1))))))))
+    (let (mut paths) (type Cursor (Cursor files)))
+    (let (mut count) (type u64 0))
+    (while (> (len paths.data) 0)
+      (decreases (len paths.data))
+      (let (mut input) (type Cursor (Cursor (load (next-item (ref paths))))))
+      (let (mut owner) (type (slice u8) ""))
+      (while (> (len input.data) 0)
+        (decreases (len input.data))
+        (let line (split (ref input) 10))
+        (when (starts line "(module ") (set! owner (join (rest line 8) ".")))
+        (when (starts line "  (fn ")
+          (let (mut words) (type Cursor (Cursor (rest line 6))))
+          (need (and (> (len owner) 0) (< count (len labels))) line)
+          (set! (at labels count) (Label (join owner (next-item (ref words)))))
+          (set! count (+ count 1)))))
 
-      (return count)))
+    (return count))
 
   (fn ranking
-    (params (out (ref Text)) (tier (slice u8)) (data (slice u8)) (labels (slice Label)))
-    unit
+    ((out (ref Text)) (tier (slice u8)) (data (slice u8)) (labels (slice Label))) unit
     (uses linux (write out) (read tier data labels))
     (bounds (stack 32768) (heap 1048576) (steps 18446744073709551615))
 
-    (body
-      (let (mut input) (type Cursor (Cursor data)))
-      (add out "profile=")
+    (let (mut input) (type Cursor (Cursor data)))
+    (add out "profile=")
+    (add out tier)
+    (add out " ")
+    (add out (split (ref input) 10))
+    (newline out)
+    (need
+      (same (split (ref input) 10) "rank id start size declared_stack")
+      "profile header")
+    (for i 1 6
+      (let (mut row) (type Cursor (Cursor (split (ref input) 10))))
+      (need (== i (decimal (next-item (ref row)))) "wrong rank")
+      (let id (decimal (next-item (ref row))))
+      (need (and (> id 0) (<= id (len labels))) "function id")
+      (let _ (next-item (ref row)))
+      (add out "tier=")
       (add out tier)
-      (add out " ")
-      (add out (split (ref input) 10))
-      (newline out)
-      (need
-        (same (split (ref input) 10) "rank id start size declared_stack")
-        "profile header")
-      (for i 1 6
-        (body
-          (let (mut row) (type Cursor (Cursor (split (ref input) 10))))
-          (need (== i (decimal (next-item (ref row)))) "wrong rank")
-          (let id (decimal (next-item (ref row))))
-          (need (and (> id 0) (<= id (len labels))) "function id")
-          (let _ (next-item (ref row)))
-          (add out "tier=")
-          (add out tier)
-          (add out " rank=")
-          (add-number out i)
-          (add out " id=")
-          (add-number out id)
-          (add out " function=")
-          (add out (at labels (- id 1) name))
-          (add out " bytes=")
-          (add out (next-item (ref row)))
-          (newline out)))
+      (add out " rank=")
+      (add-number out i)
+      (add out " id=")
+      (add-number out id)
+      (add out " function=")
+      (add out (at labels (- id 1) name))
+      (add out " bytes=")
+      (add out (next-item (ref row)))
+      (newline out))
 
-      (return unit)))
+    (return unit))
 
   (fn expected
-    (params
-      (stages (slice u8))
+    ((stages (slice u8))
       (files (slice u8))
       (core (slice u8))
       (all (slice u8))
@@ -212,102 +178,88 @@
     (uses linux (read stages files core all first second))
     (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
 
-    (body
-      (let buffer (text 65536))
-      (let out (ref buffer))
-      (let (mut tools) (type Cursor (Cursor stages)))
-      (let (mut keys) (type Cursor (Cursor (stage-list))))
-      (let (mut seed) (type u64 0))
-      (for i 0 6
-        (body
-          (let size (len (load (next-item (ref tools)))))
-          (when (!= i 0) (body (add out " ")))
-          (add out (next-item (ref keys)))
-          (add out "_bytes=")
-          (add-number out size)
-          (when (< i 2) (body (set! seed (+ seed size))))
-          (when (== i 1)
-            (body
-              (add out " seed_bytes=")
-              (add-number out seed)))))
+    (let buffer (text 65536))
+    (let out (ref buffer))
+    (let (mut tools) (type Cursor (Cursor stages)))
+    (let (mut keys) (type Cursor (Cursor (stage-list))))
+    (let (mut seed) (type u64 0))
+    (for i 0 6
+      (let size (len (load (next-item (ref tools)))))
+      (when (!= i 0) (add out " "))
+      (add out (next-item (ref keys)))
+      (add out "_bytes=")
+      (add-number out size)
+      (when (< i 2) (set! seed (+ seed size)))
+      (when (== i 1)
+        (add out " seed_bytes=")
+        (add-number out seed)))
 
-      (newline out)
-      (coverage out "compiler" core)
-      (coverage out "src" all)
-      (let (mut labels) (type (array Label 4096)))
-      (let count (names files labels))
-      (ranking out "dev" first (window labels 0 count))
-      (ranking out "release" second (window labels 0 count))
-      (return (bytes out))))
+    (newline out)
+    (coverage out "compiler" core)
+    (coverage out "src" all)
+    (let (mut labels) (type (array Label 4096)))
+    (let count (names files labels))
+    (ranking out "dev" first (window labels 0 count))
+    (ranking out "release" second (window labels 0 count))
+    (return (bytes out)))
 
-  (fn reject
-    (params (s (ref Launch)) (stages (slice u8)) (input (slice u8)) (status u64)) u64
+  (fn reject ((s (ref Launch)) (stages (slice u8)) (input (slice u8)) (status u64)) u64
     (uses linux (write s) (read stages input))
     (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
 
-    (body
-      (feed s (args "@/report" stages) input status)
-      (require s (== (len s.output) 0) "report published a prefix")
-      (return 1)))
+    (feed s (args "@/report" stages) input status)
+    (require s (== (len s.output) 0) "report published a prefix")
+    (return 1))
 
-  (fn edited (params (data (slice u8)) (tag (slice u8))) (slice u8)
+  (fn edited ((data (slice u8)) (tag (slice u8))) (slice u8)
     (uses linux (read data tag))
     (bounds (stack 65536) (heap 1048576) (steps 18446744073709551615))
 
-    (body
-      (let (mut input) (type Cursor (Cursor data)))
-      (let (mut changed) (type u64 0))
-      (let buffer (text 524288))
-      (let out (ref buffer))
-      (while (> (len input.data) 0)
-        (decreases (len input.data))
+    (let (mut input) (type Cursor (Cursor data)))
+    (let (mut changed) (type u64 0))
+    (let buffer (text 524288))
+    (let out (ref buffer))
+    (while (> (len input.data) 0)
+      (decreases (len input.data))
+      (let line (split (ref input) 10))
+      (if (starts line tag)
         (body
-          (let line (split (ref input) 10))
-          (if (starts line tag)
-            (body
-              (set! changed (+ changed 1))
-              (when (same tag "2 ")
-                (body
-                  (add out "1 ")
-                  (add out (rest line 2))
-                  (newline out)))
-              (when (same tag "20 ")
-                (body
-                  (let (mut fields) (type Cursor (Cursor line)))
-                  (for i 0 4
-                    (body
-                      (add out (next-item (ref fields)))
-                      (add out " ")))
+          (set! changed (+ changed 1))
+          (when (same tag "2 ")
+            (add out "1 ")
+            (add out (rest line 2))
+            (newline out))
+          (when (same tag "20 ")
+            (let (mut fields) (type Cursor (Cursor line)))
+            (for i 0 4
+              (add out (next-item (ref fields)))
+              (add out " "))
 
-                  (add out "18446744073709551616\n"))))
-            (body
-              (add out line)
-              (newline out)))))
+            (add out "18446744073709551616\n")))
+        (body
+          (add out line)
+          (newline out))))
 
-      (need (> changed 0) tag)
-      (return (bytes out))))
+    (need (> changed 0) tag)
+    (return (bytes out)))
 
-  (fn blocked-write (params (s (ref Launch)) (stages (slice u8)) (input (slice u8)))
-    unit
+  (fn blocked-write ((s (ref Launch)) (stages (slice u8)) (input (slice u8))) unit
     (uses linux (syscall redirect-input) (write s) (read stages input))
     (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
 
-    (body
-      (let file (path s "@/input"))
-      (save file input)
-      (let (mut name) (type (array u8 4096)))
-      (set! (at name (append name 0 file)) 0)
-      (let fd (openat 4294967196 name 0 0))
-      (need (>= fd 0) file)
-      (when (!= fd 0)
-        (body
-          (need (== (syscall2 33 (u64 fd) 0) 0) "redirect report input")
-          (need (== (close fd) 0) "close report input")))
-      (return (full-output s (args "@/report" stages) 4))))
+    (let file (path s "@/input"))
+    (save file input)
+    (let (mut name) (type (array u8 4096)))
+    (set! (at name (append name 0 file)) 0)
+    (let fd (openat 4294967196 name 0 0))
+    (need (>= fd 0) file)
+    (when (!= fd 0)
+      (need (== (syscall2 33 (u64 fd) 0) 0) "redirect report input")
+      (need (== (close fd) 0) "close report input"))
+    (return (full-output s (args "@/report" stages) 4)))
 
   (fn controls
-    (params
-      (s (ref Launch))
+    ((s (ref Launch))
       (stages (slice u8))
       (core (slice u8))
       (all (slice u8))
@@ -317,67 +269,60 @@
     (uses linux (write s) (read stages core all first second full))
     (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
 
-    (body
-      (let (mut fields) (type Cursor (Cursor stages)))
-      (let seed (next-item (ref fields)))
-      (let (mut n) (type u64 (reject s "" "" 1)))
-      (set! n (+ n (reject s (args "@/missing" fields.data) full 2)))
-      (set! n (+ n (reject s (args "/dev/null" fields.data) full 2)))
-      (set! n (+ n (reject s stages "" 3)))
-      (let (mut prefix) (type (slice u8) seed))
-      (for i 0 3
-        (body
-          (set! prefix (args prefix (next-item (ref fields))))))
+    (let (mut fields) (type Cursor (Cursor stages)))
+    (let seed (next-item (ref fields)))
+    (let (mut n) (type u64 (reject s "" "" 1)))
+    (set! n (+ n (reject s (args "@/missing" fields.data) full 2)))
+    (set! n (+ n (reject s (args "/dev/null" fields.data) full 2)))
+    (set! n (+ n (reject s stages "" 3)))
+    (let (mut prefix) (type (slice u8) seed))
+    (for i 0 3
+      (set! prefix (args prefix (next-item (ref fields)))))
 
-      (let _ (next-item (ref fields)))
-      (set! n (+ n (reject s (args prefix (args seed fields.data)) full 3)))
-      (let cut (window full 0 (- (len full) (len second))))
-      (set! n (+ n (reject s stages cut 3)))
-      (set! n (+ n (reject s stages (join full first) 3)))
-      (let tail (rest full (len core)))
-      (set! n
-        (+ n
-          (reject s stages (join core (join "template Bad.fn (verified)\n" tail)) 3)))
-      (let profiles (join first second))
-      (let fake
-        (join
-          "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=0\n"
-          profiles))
-      (let (mut claims)
-        (type Cursor
-          (Cursor
-            "requires [proved] (== x 1)|ensures [proved] (== result 1)|bounds [proved] (stack 8)|inv [proved] (== x x)")))
-      (for i 0 4
-        (body
-          (let owner
-            (select
-              (< i 2) "export fn Good.fn\nopen Bad.fn (not verified)\n  "
-              "export fn Bad.fn\n  "))
-          (let bad (join owner (join (split (ref claims) 124) "\n")))
-          (set! n (+ n (reject s stages (join core (join bad fake)) 3)))))
+    (let _ (next-item (ref fields)))
+    (set! n (+ n (reject s (args prefix (args seed fields.data)) full 3)))
+    (let cut (window full 0 (- (len full) (len second))))
+    (set! n (+ n (reject s stages cut 3)))
+    (set! n (+ n (reject s stages (join full first) 3)))
+    (let tail (rest full (len core)))
+    (set! n
+      (+ n (reject s stages (join core (join "template Bad.fn (verified)\n" tail)) 3)))
+    (let profiles (join first second))
+    (let fake
+      (join
+        "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=0\n"
+        profiles))
+    (let (mut claims)
+      (type Cursor
+        (Cursor
+          "requires [proved] (== x 1)|ensures [proved] (== result 1)|bounds [proved] (stack 8)|inv [proved] (== x x)")))
+    (for i 0 4
+      (let owner
+        (select
+          (< i 2) "export fn Good.fn\nopen Bad.fn (not verified)\n  "
+          "export fn Bad.fn\n  "))
+      (let bad (join owner (join (split (ref claims) 124) "\n")))
+      (set! n (+ n (reject s stages (join core (join bad fake)) 3))))
 
-      (let weak (edited core "  bounds [unproved] (steps "))
-      (set! n (+ n (reject s stages (join weak (join all profiles)) 3)))
-      (set! n (+ n (reject s stages (join cut (edited second "2 ")) 3)))
-      (set! n (+ n (reject s stages (join cut (edited second "20 ")) 3)))
-      (blocked-write s stages full)
-      (return (+ n 1))))
+    (let weak (edited core "  bounds [unproved] (steps "))
+    (set! n (+ n (reject s stages (join weak (join all profiles)) 3)))
+    (set! n (+ n (reject s stages (join cut (edited second "2 ")) 3)))
+    (set! n (+ n (reject s stages (join cut (edited second "20 ")) 3)))
+    (blocked-write s stages full)
+    (return (+ n 1)))
 
-  (fn right (params (out (ref Text)) (width u64) (value u64)) unit
+  (fn right ((out (ref Text)) (width u64) (value u64)) unit
     (uses linux (write out))
     (bounds (stack 8192) (heap 20) (steps 288230376151711744))
 
-    (body
-      (let digits (number value))
-      (when (< (len digits) width)
-        (body
-          (add out (window "              " 0 (- width (len digits))))))
-      (add out digits)
-      (add out " ")))
+    (let digits (number value))
+    (when (< (len digits) width)
+      (add out (window "              " 0 (- width (len digits)))))
+    (add out digits)
+    (add out " "))
 
   (fn labelled
-    (params
-      (out (ref Text))
+    ((out (ref Text))
       (image (slice u8))
       (data (slice u8))
       (labels (slice Label))
@@ -385,108 +330,101 @@
     (uses linux (write out) (read image data labels))
     (bounds (stack 32768) (heap 8388608) (steps 18446744073709551615))
 
-    (body
-      (let (mut input) (Cursor data))
-      (let summary (split (ref input) 10))
-      (let header (split (ref input) 10))
+    (let (mut input) (Cursor data))
+    (let summary (split (ref input) 10))
+    (let header (split (ref input) 10))
+    (need
+      (has summary (join " fn_count=" (join (number (len labels)) " ")))
+      "Source count mismatch")
+    (need (same header "rank id start size declared_stack") "profile header")
+    (add out (args image summary))
+    (newline out)
+    (add out (args header "function\n"))
+    (let n (select (or all (< (len labels) 20)) (len labels) (u64 20)))
+    (for i 0 n
+      (let (mut row) (Cursor (split (ref input) 10)))
+      (let rank (decimal (next-item (ref row))))
+      (let id (next-item (ref row)))
+      (let index (decimal id))
+      (need (== rank (+ i 1)) "wrong profile rank")
       (need
-        (has summary (join " fn_count=" (join (number (len labels)) " ")))
-        "Source count mismatch")
-      (need (same header "rank id start size declared_stack") "profile header")
-      (add out (args image summary))
-      (newline out)
-      (add out (args header "function\n"))
-      (let n (select (or all (< (len labels) 20)) (len labels) (u64 20)))
-      (for i 0 n
-        (body
-          (let (mut row) (Cursor (split (ref input) 10)))
-          (let rank (decimal (next-item (ref row))))
-          (let id (next-item (ref row)))
-          (let index (decimal id))
-          (need (== rank (+ i 1)) "wrong profile rank")
-          (need
-            (and (same id (number index)) (> index 0) (<= index (len labels)))
-            "invalid profile id")
-          (right out 4 rank)
-          (right out 3 index)
-          (right out 6 (decimal (next-item (ref row))))
-          (right out 4 (decimal (next-item (ref row))))
-          (right out 14 (decimal row.data))
-          (let label (at labels (- index 1)))
-          (add out label.name)
-          (newline out)))
+        (and (same id (number index)) (> index 0) (<= index (len labels)))
+        "invalid profile id")
+      (right out 4 rank)
+      (right out 3 index)
+      (right out 6 (decimal (next-item (ref row))))
+      (right out 4 (decimal (next-item (ref row))))
+      (right out 14 (decimal row.data))
+      (let label (at labels (- index 1)))
+      (add out label.name)
+      (newline out))
 
-      (end-fields input.data)))
+    (end-fields input.data))
 
-  (fn label-profiles (params) unit
+  (fn label-profiles () unit
     (uses linux)
     (bounds (stack 196608) (heap 536870912) (steps 18446744073709551615))
 
-    (body
-      (let (mut labels) (type (array Label 4096)))
-      (let count (names (compiler-list) labels))
-      (let table (window labels 0 count))
-      (let out (text 1048576))
-      (let all (== (argc) 6))
-      (when all (body (need (same (argv 5) "--all") "expected --all")))
-      (labelled (ref out) (join (argv 2) "/blade1") (load (argv 3)) table all)
-      (labelled (ref out) (join (argv 2) "/blade_rel") (load (argv 4)) table all)
-      (publish (bytes (ref out)))))
+    (let (mut labels) (type (array Label 4096)))
+    (let count (names (compiler-list) labels))
+    (let table (window labels 0 count))
+    (let out (text 1048576))
+    (let all (== (argc) 6))
+    (when all (need (same (argv 5) "--all") "expected --all"))
+    (labelled (ref out) (join (argv 2) "/blade1") (load (argv 3)) table all)
+    (labelled (ref out) (join (argv 2) "/blade_rel") (load (argv 4)) table all)
+    (publish (bytes (ref out))))
 
-  (fn main (params) u64
+  (fn main () u64
     (uses linux)
     (bounds (stack 1048576) (heap 2147483648) (steps 18446744073709551615))
 
-    (body
-      (when (and (or (== (argc) 5) (== (argc) 6)) (same (argv 1) "labels"))
-        (body
-          (label-profiles)
-          (return 0)))
-      (need (== (argc) 4) "expected build directory, workspace and report mode")
-      (let bin (argv 1))
-      (let check (same (argv 3) "check"))
-      (let (mut session) (type Launch))
-      (let s (ref session))
-      (start s (join (argv 2) "/work"))
-      (let cc (join bin "/blade_rel"))
-      (let dev-cc (join bin "/blade1"))
-      (let report-source
-        "src/std/encoding/io.blade src/std/system/fd_io.blade bench/report.blade")
-      (let build (args cc "build --nonfunc"))
-      (images s bin (args build report-source) "@/report")
-      (images s bin (args build "bench/elf_profile.blade") "@/profile")
-      (let files (compiler-list))
-      (let first (profile s dev-cc "dev" files))
-      (let second (profile s cc "release" files))
-      (let audit (args cc "audit --status"))
-      (let core (combined (run s (args audit files)) ""))
-      (let all (combined core (run s (args audit (std-list)))))
-      (let full (join (join core all) (join first second)))
-      (let (mut stages) (type (slice u8) ""))
-      (let (mut keys) (type Cursor (Cursor (stage-list))))
-      (while (> (len keys.data) 0)
-        (decreases (len keys.data))
-        (body
-          (set! stages (args stages (join bin (join "/" (next-item (ref keys))))))))
+    (when (and (or (== (argc) 5) (== (argc) 6)) (same (argv 1) "labels"))
+      (label-profiles)
+      (return 0))
+    (need (== (argc) 4) "expected build directory, workspace and report mode")
+    (let bin (argv 1))
+    (let check (same (argv 3) "check"))
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (join (argv 2) "/work"))
+    (let cc (join bin "/blade_rel"))
+    (let dev-cc (join bin "/blade1"))
+    (let report-source
+      "src/std/encoding/io.blade src/std/system/fd_io.blade bench/report.blade")
+    (let build (args cc "build --nonfunc"))
+    (images s bin (args build report-source) "@/report")
+    (images s bin (args build "bench/elf_profile.blade") "@/profile")
+    (let files (compiler-list))
+    (let first (profile s dev-cc "dev" files))
+    (let second (profile s cc "release" files))
+    (let audit (args cc "audit --status"))
+    (let core (combined (run s (args audit files)) ""))
+    (let all (combined core (run s (args audit (std-list)))))
+    (let full (join (join core all) (join first second)))
+    (let (mut stages) (type (slice u8) ""))
+    (let (mut keys) (type Cursor (Cursor (stage-list))))
+    (while (> (len keys.data) 0)
+      (decreases (len keys.data))
+      (set! stages (args stages (join bin (join "/" (next-item (ref keys)))))))
 
-      (feed s (args "@/report" stages) full 0)
-      (let actual (output s))
-      (when (not check)
-        (body
-          (publish actual)
-          (return 0)))
-      (let gate (args "./check.sh --built" bin))
-      (execute s (args gate report-source) 0)
-      (execute s (args gate "bench/elf_profile.blade") 0)
-      (images s bin
-        (args (args dev-cc "--internal-dev --nonfunc") report-source) "@/dev-report")
-      (feed s (args "@/dev-report" stages) full 0)
-      (require s (same actual s.output) "Dev and Release report differ")
-      (need
-        (same actual (expected stages files core all first second))
-        "independent recount differs")
-      (need (== (total-lines actual) 15) "report row count")
-      (let n (controls s stages core all first second full))
-      (need (== n 16) "missing report control")
-      (publish (join "report_rows=15 report_controls=" (join (number n) "\n")))
-      (return 0))))
+    (feed s (args "@/report" stages) full 0)
+    (let actual (output s))
+    (when (not check)
+      (publish actual)
+      (return 0))
+    (let gate (args "./check.sh --built" bin))
+    (execute s (args gate report-source) 0)
+    (execute s (args gate "bench/elf_profile.blade") 0)
+    (images s bin
+      (args (args dev-cc "--internal-dev --nonfunc") report-source) "@/dev-report")
+    (feed s (args "@/dev-report" stages) full 0)
+    (require s (same actual s.output) "Dev and Release report differ")
+    (need
+      (same actual (expected stages files core all first second))
+      "independent recount differs")
+    (need (== (total-lines actual) 15) "report row count")
+    (let n (controls s stages core all first second full))
+    (need (== n 16) "missing report control")
+    (publish (join "report_rows=15 report_controls=" (join (number n) "\n")))
+    (return 0)))

@@ -115,14 +115,14 @@ function example(name, source) {
     return load(compile(sample, name));
 }
 const prefix = '(uses) (bounds (stack 4096) (heap 0) (steps 1000000))';
-const fixture = body => '(module Test (export run) (import) (fn run (params (p u32)) u32 ' + prefix + ' (body ' + body + ')))';
+const fixture = body => '(module Test (export run) (import) (fn run ((p u32)) u32 ' + prefix + ' ' + body + '))';
 const wide = '(let (mut x) (type u32 p))' + '(set! x (+ x 1))'.repeat(2500) + '(return x)';
 assert.equal(example('wide', fixture(wide)).run(-1), 2499);
 const control = example('control', '(module Test (export run reset) (import) ' +
-    '(fn run (params (n u32)) u32 ' + prefix +
-    ' (body (if (or (== n 0) (== (/ 7 n) 1)) (body (return (later 0x80000000))) (body (return (later 0xffffffff))))))' +
-    '(fn later (params (x u32)) u32 ' + prefix + ' (body (return (^ x 64))))' +
-    '(fn reset (params (dst (mut-slice u8))) unit ' + prefix + ' (body (set! (at dst 1) 512) (return unit))))');
+    '(fn run ((n u32)) u32 ' + prefix +
+    ' (if (or (== n 0) (== (/ 7 n) 1)) (body (return (later 0x80000000))) (body (return (later 0xffffffff)))))' +
+    '(fn later ((x u32)) u32 ' + prefix + ' (return (^ x 64)))' +
+    '(fn reset ((dst (mut-slice u8))) unit ' + prefix + ' (set! (at dst 1) 512) (return unit)))');
 assert.equal(control.run(0), 0x80000000 ^ 64);
 assert.equal(control.run(5), 0x80000000 ^ 64);
 assert.equal(control.run(2), -1 ^ 64);
@@ -131,7 +131,7 @@ u8.fill(3, 0, 4); control.reset(1);
 assert.deepEqual([...u8.slice(0, 4)], [3, 3, 0, 3]);
 trap(() => control.reset(u8.length), u8);
 const captured = example('captured', fixture('(let (mut x) (type u32 p)) (let (mut count) (type u32 0)) ' +
-    '(for i 0 x (body (set! x 0) (set! count (+ count 1)))) (return count)'));
+    '(for i 0 x (set! x 0) (set! count (+ count 1))) (return count)'));
 assert.equal(captured.run(0), 0);
 assert.equal(captured.run(20), 20);
 const rejected = join(dir, 'rejected.wasm');
@@ -155,7 +155,7 @@ for (const source of [fixture('(return unknown)'), fixture('(return (run))'),
         fixture('(return p)').replace('(p u32)', '(p u32) (p u32)'),
         fixture('(return p)').replace('(export run)', '(export run run)'),
         fixture('(set! (at p 0) 0) (return 0)').replace('(p u32)', '(p (slice u8))'),
-        fixture('(when true (body (let x 7))) (return x)'),
+        fixture('(when true (let x 7)) (return x)'),
         fixture('(let x 0)'.repeat(127) + '(return 1)')]) reject(source);
 assert.deepEqual([traps, rejections], [1, 14]);
 console.log('stage0_dev_release_equal=true wide_leb=true negative_cases=14');
@@ -200,18 +200,18 @@ assert.equal(reload.run(5), 9-91);
 const eager = example('eager', fixture('(let x (/ 7 p)) (let y (+ 5 p)) (return (and (!= p 0) (+ x y)))'));
 trap(() => eager.run(0));
 const guards = example('guards', fixture('(let (mut s) (type u32 0)) (while (and (!= p 0) (and (> (/ 32 p) 1) (> p 0))) ' +
-    '(body (let (mut z) (type u32 0)) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1)))) (return s)'));
+    '(let (mut z) (type u32 0)) (set! z (+ z p)) (set! s (+ s z)) (set! p (- p 1))) (return s)'));
 assert.equal(guards.run(0), 0);
 assert.equal(guards.run(5), 15);
 assert.equal(guards.run(60), 0);
 assert.equal(example('normalized', fixture('(let (mut n) (type u32 0)) (while (> p 0) ' +
-    '(body (set! n (+ n 1)) (set! p (- p 1)))) (return (!= n 0))')).run(7), 1);
+    '(set! n (+ n 1)) (set! p (- p 1))) (return (!= n 0))')).run(7), 1);
 console.log('local_forwarding=true loop_guards=true');
 
 // Splitting a zero assignment must not exceed the local limit or change the
 // value carried by a loop. A new outer local must not inherit a dead slot.
-assert.equal(example('split', fixture('(let (mut acc) (type u32 p)) (for i 0 3 (body (let tmp (+ i acc)) ' +
-    '(set! acc tmp))) (let old acc) (set! acc 0) (return (+ old acc))')).run(15), 18);
+assert.equal(example('split', fixture('(let (mut acc) (type u32 p)) (for i 0 3 (let tmp (+ i acc)) ' +
+    '(set! acc tmp)) (let old acc) (set! acc 0) (return (+ old acc))')).run(15), 18);
 assert.equal(example('full', fixture('(let x 0)'.repeat(126) + '(set! p 0) (return p)')).run(7), 0);
 
 // Compare shifted indices with ordinary wrapping i32 arithmetic, including
@@ -219,13 +219,13 @@ assert.equal(example('full', fixture('(let x 0)'.repeat(126) + '(set! p 0) (retu
 for (const [lo, hi, shift, mixed] of [[0, 23, 3, false], [7, 11, 34, false],
         [1073741821, 1073741825, 2, false], [4, 17, 2, true]]) {
     const use = mixed ? '(+ i (<< i ' +shift+ '))' : '(<< i ' +shift+ ')';
-    const stride = example('stride', fixture('(for i ' +lo+ ' ' +hi+ ' (body (set! p (+ p ' +use+ ')))) (return p)'));
+    const stride = example('stride', fixture('(for i ' +lo+ ' ' +hi+ ' (set! p (+ p ' +use+ '))) (return p)'));
     let expected = 123;
     for (let i = lo; i < hi; ++i) expected = (expected + (i << shift) + (mixed ? i : 0))|0;
     assert.equal(stride.run(123), expected);
 }
-assert.equal(example('mutating', fixture('(for i 0 5 (body (set! p (+ p (<< i 2))) ' +
-    '(set! i (+ i 1)))) (return p)')).run(0), 24);
+assert.equal(example('mutating', fixture('(for i 0 5 (set! p (+ p (<< i 2))) ' +
+    '(set! i (+ i 1))) (return p)')).run(0), 24);
 console.log('fresh_locals=true scaled_induction=true');
 
 // Positive SLEB boundaries are one byte wider than their negatives.
@@ -321,7 +321,7 @@ for (const body of ['(return p.y)', '(return p.x.y)', '(return p)', '(return (at
 reject(record(scalar, '(return p.x)').replace('(ref T)', '(ref U)'));
 reject(record(scalar, '(return p.x)').replace('(import)', '(import) (struct T ' + scalar + ')'));
 reject(record(scalar, '(return (other p))').replace('(import)', '(import) (struct U ' + scalar +
-    ') (fn other (params (q (ref U))) u32 ' + prefix + ' (body (return q.x)))'));
+    ') (fn other ((q (ref U))) u32 ' + prefix + ' (return q.x))'));
 assert.deepEqual([traps, rejections], [19, 47]);
 console.log('struct_calls=128 struct_traps=4 struct_rejections=16');
 
@@ -345,12 +345,12 @@ console.log('enum_rejections=20');
 
 const nested = example('nested-enums', '(module Counter (export run) (import) ' +
     '(enum Op u32 (First 4) (Next 8) (Last 16)) (struct State (op Op) (count u32)) ' +
-    '(fn take (params (s (ref State))) Op (uses (write s)) (bounds (stack 512) (steps 4096)) ' +
-    '(body (set! s.count (+ s.count 1)) s.op)) ' +
-    '(fn run (params (s (ref State)) (other Op) (n u32)) u32 (uses (write s)) ' +
-    '(bounds (stack 1024) (steps 65536)) (body (let v (match (take s) ' +
+    '(fn take ((s (ref State))) Op (uses (write s)) (bounds (stack 512) (steps 4096)) ' +
+    '(set! s.count (+ s.count 1)) s.op) ' +
+    '(fn run ((s (ref State)) (other Op) (n u32)) u32 (uses (write s)) ' +
+    '(bounds (stack 1024) (steps 65536)) (let v (match (take s) ' +
     '(case First (match other (case Next n) (case _ Op.Last))) ' +
-    '(case (or Next Last) (+ 1 n)))) (+ v s.count))))');
+    '(case (or Next Last) (+ 1 n)))) (+ v s.count)))');
 const state = new Uint32Array(nested.memory.buffer, 128, 2);
 for (const [op, other, expected] of [[4, 8, 43], [4, 16, 17], [8, 17, 44], [16, 4, 44], [4, 17], [17, 4]]) {
     state.set([op, 0]);

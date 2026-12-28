@@ -34,12 +34,11 @@ Its `invariant` states a condition that must hold on every pass.
 ```lisp
 (for i 0 size
   (invariant (<= i size))
-  (body
-    (let b (at data i))
-    (set! c.lines (+ c.lines (u64 (== b 10))))
-    (let inside (and (!= b 32) (or (< b 9) (> b 13))))
-    (set! c.words (+ c.words (u64 (and inside (not c.inside)))))
-    (set! c.inside inside)))
+  (let b (at data i))
+  (set! c.lines (+ c.lines (u64 (== b 10))))
+  (let inside (and (!= b 32) (or (< b 9) (> b 13))))
+  (set! c.words (+ c.words (u64 (and inside (not c.inside)))))
+  (set! c.inside inside))
 ```
 
 `let` names a value. `set!` updates a variable or field. `u64` converts
@@ -76,9 +75,8 @@ for shared reads and `mut-ref` or `mut-slice` for exclusive writes. In the
 ```lisp
 (let (mut meter) (type Meter (empty-meter)))
 (for i 0 100
-  (body
-    (assert (== (value (ref meter)) i))
-    (assert (tick (mut-ref meter)))))
+  (assert (== (value (ref meter)) i))
+  (assert (tick (mut-ref meter))))
 ```
 
 An exclusive loan grants write access even in an immutable binding.
@@ -129,10 +127,15 @@ retry. See the [in-memory stream tests](test/property/buffered.blade).
 
 ### Choose a value
 
-A function declares parameters, a result type and optionally effects
-(`uses`) and resource limits (`bounds`). Its last expression gives the result.
-`return` exits early. In native code `if`, `cond` and `match` can supply a
-value. Only the selected branch runs. Use `body` for a series of steps.
+A function declares its parameters as `((name T) ...)`, or `()` for none.
+The result type comes next, followed by optional clauses such as `uses`
+and `bounds`. Then write one or more steps. The last expression gives the
+result. Use `return` to exit early.
+
+Handler operations, `for`, `while`, `when` and `case` also take one or more
+steps directly. In native code `if`, `cond` and `match` can supply a value.
+Only the selected branch runs. Use `(body ...)` to group steps where a
+single expression is required, such as an arm of `if` or a local function.
 
 ```lisp
 (let sign (if negative 1 0))
@@ -155,15 +158,22 @@ Use the same pattern in a `let`, a parameter or a variant. A final wildcard
 the other cases already cover the enum.
 
 ```lisp
-(struct Pair (x u64) (y u64))
-(enum MaybePair u8 (Missing 0) (Present 1 Pair))
+(struct Pair
+  (x u64)
+  (y u64))
 
-(fn sum (params ((a b) Pair)) u64 (body (+ a b)))
+(enum MaybePair u8
+  (Missing 0)
+  (Present 1 Pair))
 
-(fn total (params (option MaybePair)) u64
-  (body
-    (let (x y) (Pair 20 22))
-    (match option (case (Present (a b)) (+ a b)) (case _ (+ x y)))))
+(fn sum (((a b) Pair)) u64
+  (+ a b))
+
+(fn total ((option MaybePair)) u64
+  (let (x y) (Pair 20 22))
+  (match option
+    (case (Present (a b)) (+ a b))
+    (case _ (+ x y))))
 ```
 
 Bind fields in declaration order. Skip a field with `_` or use `mut` to
@@ -180,8 +190,7 @@ to compare two pairs of timestamps.
 (fn regressed ((earlier u64) (later u64)) (> earlier later))
 (when
   (or (regressed first second) (or (regressed second third) (> third 0xffffffff)))
-  (body
-    (return 0)))
+  (return 0))
 ```
 
 The [status tests](test/runner/status_app.blade) check that writing out the
@@ -248,29 +257,40 @@ instead of filling it at startup.
 
 ```lisp
 (const Answer u64 (comptime (+ 20 22)))
-(const Squares (array u8 8)
+
+(const Squares
+  (array u8 8)
   (comptime
     (body
       (let (mut table) (type (array u8 8)))
       (for i 0 (len table)
-        (body (set! (at table i) (u8 (* i i)))))
+        (set! (at table i) (u8 (* i i))))
+
       table)))
 
-(enum Phase u8 (Idle 0) (Ready 1))
-(struct Slot (code u16) (state Phase))
+(enum Phase u8
+  (Idle 0)
+  (Ready 1))
 
-(fn make-slot (params (i u64)) Slot
-  (body
-    (let (mut r) (Slot 0 Phase.Idle))
-    (when (> i 0)
-      (body (set! r.code (u16 (* i 42))) (set! r.state Phase.Ready)))
-    r))
+(struct Slot
+  (code u16)
+  (state Phase))
 
-(const Slots (array Slot 2)
+(fn make-slot ((i u64)) Slot
+  (let (mut r) (Slot 0 Phase.Idle))
+  (when (> i 0)
+    (set! r.code (u16 (* i 42)))
+    (set! r.state Phase.Ready))
+  r)
+
+(const Slots
+  (array Slot 2)
   (comptime
     (body
       (let (mut rows) (type (array Slot 2)))
-      (for i 0 (len rows) (body (set! (at rows i) (make-slot i))))
+      (for i 0 (len rows)
+        (set! (at rows i) (make-slot i)))
+
       rows)))
 ```
 

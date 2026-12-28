@@ -6,186 +6,162 @@
 
   (const bytes-file (slice u8) "src/std/encoding/bytes.blade")
 
-  (fn audit-app (params (s (ref Launch)) (compiler (slice u8)) (files (slice u8))) unit
+  (fn audit-app ((s (ref Launch)) (compiler (slice u8)) (files (slice u8))) unit
     (uses linux (write s) (read compiler files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let status (invoke s (args (args compiler "audit --strict") files) false))
-      (let (mut rows) (type Cursor (Cursor s.output)))
-      (let (mut active) (type (slice u8) ""))
-      (let (mut app) (type u64 0))
-      (let (mut main-count) (type u64 0))
-      (let (mut expected) (type u64 255))
-      (while (> (len rows.data) 0)
-        (decreases (len rows.data))
+    (let status (invoke s (args (args compiler "audit --strict") files) false))
+    (let (mut rows) (type Cursor (Cursor s.output)))
+    (let (mut active) (type (slice u8) ""))
+    (let (mut app) (type u64 0))
+    (let (mut main-count) (type u64 0))
+    (let (mut expected) (type u64 255))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let line (split (ref rows) 10))
+      (cond
+        (on (== (find line "proved_clauses=") 0)
+          (body
+            (need (== expected 255) line)
+            (let (mut totals) (type AuditTotals))
+            (add-summary (ref totals) line)
+            (set! expected (select (> (at totals.counts UnprovedExports) 0) 6 0))))
+        (on (== (find line "private ") 0) (body (set! active "")))
+        (on (== (find line "export ") 0)
+          (body
+            (set! active "")
+            (cond
+              (on (same line "export fn App.app") (body (set! active "app")))
+              (on (same line "export fn LinuxHost.main") (body (set! active "main")))
+              (body
+                (need
+                  (or
+                    (== (find line "export fn Blake2s.") 0)
+                    (== (find line "export fn Io.") 0)
+                    (== (find line "export fn Sha256.") 0)
+                    (== (find line "export fn Stream.") 0)) line)))))
+        (on (same line "  ensures [proved] (<= result 1)")
+          (body
+            (when (same active "app") (set! app (+ app 1)))
+            (when (same active "main") (set! main-count (+ main-count 1)))))
         (body
-          (let line (split (ref rows) 10))
-          (cond
-            (on (== (find line "proved_clauses=") 0)
-              (body
-                (need (== expected 255) line)
-                (let (mut totals) (type AuditTotals))
-                (add-summary (ref totals) line)
-                (set! expected (select (> (at totals.counts UnprovedExports) 0) 6 0))))
-            (on (== (find line "private ") 0) (body (set! active "")))
-            (on (== (find line "export ") 0)
-              (body
-                (set! active "")
-                (cond
-                  (on (same line "export fn App.app") (body (set! active "app")))
-                  (on (same line "export fn LinuxHost.main")
-                    (body
-                      (set! active "main")))
-                  (body
-                    (need
-                      (or
-                        (== (find line "export fn Blake2s.") 0)
-                        (== (find line "export fn Io.") 0)
-                        (== (find line "export fn Sha256.") 0)
-                        (== (find line "export fn Stream.") 0)) line)))))
-            (on (same line "  ensures [proved] (<= result 1)")
-              (body
-                (when (same active "app") (body (set! app (+ app 1))))
-                (when (same active "main") (body (set! main-count (+ main-count 1))))))
-            (body
-              (when (and (> (len active) 0) (!= (find line "  bounds ") 0))
-                (body
-                  (need (not (has line "[unproved]")) line)))))))
+          (when (and (> (len active) 0) (!= (find line "  bounds ") 0))
+            (need (not (has line "[unproved]")) line)))))
 
-      (return
-        (require s
-          (and (!= expected 255) (== expected status) (== app 1) (== main-count 1))
-          files))))
+    (return
+      (require s
+        (and (!= expected 255) (== expected status) (== app 1) (== main-count 1))
+        files)))
 
-  (fn applications (params (s (ref Launch))) u64
+  (fn applications ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut checks) (type u64 0))
-      (let (mut files)
-        (type Cursor
-          (Cursor
-            (args "examples/wc.blade" (sources "test/integration/cli" "" ".blade")))))
-      (while (> (len files.data) 0)
-        (decreases (len files.data))
-        (body
-          (canonical s (next-item (ref files)))
-          (set! checks (+ checks 1))))
+    (let (mut checks) (type u64 0))
+    (let (mut files)
+      (type Cursor
+        (Cursor
+          (args "examples/wc.blade" (sources "test/integration/cli" "" ".blade")))))
+    (while (> (len files.data) 0)
+      (decreases (len files.data))
+      (canonical s (next-item (ref files)))
+      (set! checks (+ checks 1)))
 
-      (let (mut cases) (type Cursor (Cursor (load "test/runner/examples.cases"))))
-      (while (> (len cases.data) 0)
-        (decreases (len cases.data))
-        (body
-          (let (mut row) (type Cursor (Cursor (next-case (ref cases)))))
-          (let _ (next-item (ref row)))
-          (audit-app s dev (args row.data host))
-          (audit-app s release (args row.data host))
-          (set! checks (+ checks 2))))
+    (let (mut cases) (type Cursor (Cursor (load "test/runner/examples.cases"))))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (type Cursor (Cursor (next-case (ref cases)))))
+      (let _ (next-item (ref row)))
+      (audit-app s dev (args row.data host))
+      (audit-app s release (args row.data host))
+      (set! checks (+ checks 2)))
 
-      (return checks)))
+    (return checks))
 
-  (fn programs (params (s (ref Launch)) (mode (slice u8))) u64
+  (fn programs ((s (ref Launch)) (mode (slice u8))) u64
     (uses linux (write s) (read mode))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut cases) (type Cursor (Cursor (load "test/runner/examples.cases"))))
-      (let (mut checks) (type u64 0))
-      (while (> (len cases.data) 0)
-        (decreases (len cases.data))
-        (body
-          (let (mut row) (type Cursor (Cursor (next-case (ref cases)))))
-          (let name (next-item (ref row)))
-          (when (not (same name "fizzbuzz"))
-            (body
-              (let image (join "@/" name))
-              (build-image s
-                (args (args (compile-mode mode) "--nonfunc") (args row.data host))
-                image)
-              (when (not (same mode "tuned"))
-                (body
-                  (execute s (args "build/blade_rel verify" image) 0)
-                  (set! checks (+ checks 1))))
-              (closed-stream s image
-                (select (or (same name "nl") (same name "hexdump")) "x" ""))
-              (set! checks (+ checks 2))))))
+    (let (mut cases) (type Cursor (Cursor (load "test/runner/examples.cases"))))
+    (let (mut checks) (type u64 0))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (type Cursor (Cursor (next-case (ref cases)))))
+      (let name (next-item (ref row)))
+      (when (not (same name "fizzbuzz"))
+        (let image (join "@/" name))
+        (build-image s
+          (args (args (compile-mode mode) "--nonfunc") (args row.data host)) image)
+        (when (not (same mode "tuned"))
+          (execute s (args "build/blade_rel verify" image) 0)
+          (set! checks (+ checks 1)))
+        (closed-stream s image
+          (select (or (same name "nl") (same name "hexdump")) "x" ""))
+        (set! checks (+ checks 2))))
 
-      (return checks)))
+    (return checks))
 
   (fn expect
-    (params
-      (s (ref Launch))
-      (program (slice u8))
-      (input (slice u8))
-      (wanted (slice u8))) unit
+    ((s (ref Launch)) (program (slice u8)) (input (slice u8)) (wanted (slice u8))) unit
     (uses linux (write s) (read program input wanted))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (feed s program input 0)
-      (return (require s (same s.output wanted) "stdout mismatch"))))
+    (feed s program input 0)
+    (return (require s (same s.output wanted) "stdout mismatch")))
 
-  (fn stream (params (s (ref Launch)) (complete bool)) u64
+  (fn stream ((s (ref Launch)) (complete bool)) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut cases) (type Cursor (Cursor (load "test/runner/examples.vectors"))))
-      (let (mut checks) (type u64 0))
-      (while (> (len cases.data) 0)
-        (decreases (len cases.data))
+    (let (mut cases) (type Cursor (Cursor (load "test/runner/examples.vectors"))))
+    (let (mut checks) (type u64 0))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (type Cursor (Cursor (next-case (ref cases)))))
+      (let (mut data) (type Cursor (Cursor (split (ref row) 124))))
+      (let (mut input) (type (slice u8) ""))
+      (if (has data.data ":")
         (body
-          (let (mut row) (type Cursor (Cursor (next-case (ref cases)))))
-          (let (mut data) (type Cursor (Cursor (split (ref row) 124))))
-          (let (mut input) (type (slice u8) ""))
-          (if (has data.data ":")
-            (body
-              (let n (decimal (split (ref data) 58)))
-              (set! input (join (mmap n) (hex-bytes data.data))))
-            (body
-              (set! input (hex-bytes data.data))))
-          (expect s "@/wc" input (join (split (ref row) 124) "\n"))
-          (let sha (split (ref row) 124))
-          (when complete
-            (body
-              (expect s "@/sha256sum" input (join sha "\n"))
-              (expect s "@/b2sum" input (join row.data "\n"))))
-          (set! checks (+ checks (select complete 3 1)))))
-
-      (when (not complete) (body (return checks)))
-      (expect s "@/nl" "" "")
-      (expect s "@/hexdump" "" "")
-      (let binary (hex-bytes "00ff090b0c0d0a5a"))
-      (expect s "@/nl" binary (hex-bytes "310900ff090b0c0d0a32095a"))
-      (expect s "@/hexdump" binary "00 ff 09 0b 0c 0d 0a 5a\n")
-      (let large (join (mmap 4097) " end\n"))
-      (expect s "@/nl" large (join (hex-bytes "3109") large))
-      (let line "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n")
-      (expect s "@/hexdump" large (join (repeat-text line 256) "00 20 65 6e 64 0a\n"))
-      (expect s "@/hexdump" (mmap 16) line)
-      (expect s "@/hexdump"
-        (repeat-text "0123456789abcdef" 512)
-        (repeat-text "30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66\n" 512))
-      (let numbered (mmap 8192))
-      (let (mut pos) (type u64 0))
-      (let tail (hex-bytes "090a"))
-      (for i 1 1026
+          (let n (decimal (split (ref data) 58)))
+          (set! input (join (mmap n) (hex-bytes data.data))))
         (body
-          (set! pos (append numbered (append numbered pos (digits-of i)) tail))))
+          (set! input (hex-bytes data.data))))
+      (expect s "@/wc" input (join (split (ref row) 124) "\n"))
+      (let sha (split (ref row) 124))
+      (when complete
+        (expect s "@/sha256sum" input (join sha "\n"))
+        (expect s "@/b2sum" input (join row.data "\n")))
+      (set! checks (+ checks (select complete 3 1))))
 
-      (expect s "@/nl" (repeat-text "\n" 1025) (window numbered 0 pos))
-      (expect s "@/b2sum"
-        (mmap 65536)
-        "6803017426bf90e3be35b660779bf2e17b183a761d5fb34ef5d8371b9918d1ab\n")
-      (feed s "@/b2sum" (join (mmap 65536) "x") 1)
-      (require s (== (len s.output) 0) "oversized input produced a prefix digest")
-      (return (+ checks 11))))
+    (when (not complete) (return checks))
+    (expect s "@/nl" "" "")
+    (expect s "@/hexdump" "" "")
+    (let binary (hex-bytes "00ff090b0c0d0a5a"))
+    (expect s "@/nl" binary (hex-bytes "310900ff090b0c0d0a32095a"))
+    (expect s "@/hexdump" binary "00 ff 09 0b 0c 0d 0a 5a\n")
+    (let large (join (mmap 4097) " end\n"))
+    (expect s "@/nl" large (join (hex-bytes "3109") large))
+    (let line "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n")
+    (expect s "@/hexdump" large (join (repeat-text line 256) "00 20 65 6e 64 0a\n"))
+    (expect s "@/hexdump" (mmap 16) line)
+    (expect s "@/hexdump"
+      (repeat-text "0123456789abcdef" 512)
+      (repeat-text "30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66\n" 512))
+    (let numbered (mmap 8192))
+    (let (mut pos) (type u64 0))
+    (let tail (hex-bytes "090a"))
+    (for i 1 1026
+      (set! pos (append numbered (append numbered pos (digits-of i)) tail)))
+
+    (expect s "@/nl" (repeat-text "\n" 1025) (window numbered 0 pos))
+    (expect s "@/b2sum"
+      (mmap 65536) "6803017426bf90e3be35b660779bf2e17b183a761d5fb34ef5d8371b9918d1ab\n")
+    (feed s "@/b2sum" (join (mmap 65536) "x") 1)
+    (require s (== (len s.output) 0) "oversized input produced a prefix digest")
+    (return (+ checks 11)))
 
   (fn mutate
-    (params
-      (s (ref Launch))
+    ((s (ref Launch))
       (name (slice u8))
       (file (slice u8))
       (files (slice u8))
@@ -194,92 +170,79 @@
     (uses linux (write s) (read name file files correct wrong))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (feed s (args "@/invert" name) (load file) 0)
-      (store s "@/mutant" s.output)
-      (for i 0 2
-        (body
-          (let target (select (== i 0) file "@/mutant"))
-          (assemble s (args "build/blade_rel build --nonfunc" (args target files)))
-          (execute s "build/blade_rel verify @/app" 0)
-          (expect s "@/app" "x\nxy" (select (== i 0) correct wrong))))
+    (feed s (args "@/invert" name) (load file) 0)
+    (store s "@/mutant" s.output)
+    (for i 0 2
+      (let target (select (== i 0) file "@/mutant"))
+      (assemble s (args "build/blade_rel build --nonfunc" (args target files)))
+      (execute s "build/blade_rel verify @/app" 0)
+      (expect s "@/app" "x\nxy" (select (== i 0) correct wrong)))
 
-      (return (need (not (same correct wrong)) "mutant not distinguished"))))
+    (return (need (not (same correct wrong)) "mutant not distinguished")))
 
-  (fn excerpt (params (file (slice u8)) (opening (slice u8)) (indent (slice u8))) unit
+  (fn excerpt ((file (slice u8)) (opening (slice u8)) (indent (slice u8))) unit
     (uses linux (read file opening indent))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let doc (load "README.md"))
-      (let code (load file))
-      (let fence "```lisp\n")
-      (let begin (find doc (join fence opening)))
-      (let start (find code (join indent opening)))
-      (need (and (< begin (len doc)) (< start (len code))) opening)
-      (let (mut rows) (type Cursor (Cursor (rest doc (+ begin (len fence))))))
-      (let (mut source-lines) (type Cursor (Cursor (rest code start))))
-      (while (> (len rows.data) 0)
-        (decreases (len rows.data))
-        (body
-          (let line (split (ref rows) 10))
-          (when (same line "```") (body (return unit)))
-          (need (same (split (ref source-lines) 10) (join indent line)) file)))
+    (let doc (load "README.md"))
+    (let code (load file))
+    (let fence "```lisp\n")
+    (let begin (find doc (join fence opening)))
+    (let start (find code (join indent opening)))
+    (need (and (< begin (len doc)) (< start (len code))) opening)
+    (let (mut rows) (type Cursor (Cursor (rest doc (+ begin (len fence))))))
+    (let (mut source-lines) (type Cursor (Cursor (rest code start))))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let line (split (ref rows) 10))
+      (when (same line "```") (return unit))
+      (need (same (split (ref source-lines) 10) (join indent line)) file))
 
-      (need false file)))
+    (need false file))
 
-  (fn meter (params (s (ref Launch))) u64
+  (fn meter ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let owner "examples/meter/meter.blade")
-      (let client "examples/meter/main.blade")
-      (let files (args client owner))
-      (let command "build/blade_rel build --nonfunc")
-      (assemble s (args command files))
-      (execute s "@/app" 0)
-      (store s "@/shared"
-        (changed
-          (load client) "(not (tick (mut-ref meter)))" "(not (tick (ref meter)))"))
-      (reject s (args command (args "@/shared" owner)) 24 "exclusive loan")
-      (let (mut checks) (type u64 4))
-      (for i 0 2
-        (body
-          (let target (select (== i 0) owner client))
-          (let data (source target))
-          (let args-list (changed files target "@/short.blade"))
-          (for j 0 (len data.nodes)
+    (let owner "examples/meter/meter.blade")
+    (let client "examples/meter/main.blade")
+    (let files (args client owner))
+    (let command "build/blade_rel build --nonfunc")
+    (assemble s (args command files))
+    (execute s "@/app" 0)
+    (store s "@/shared"
+      (changed (load client) "(not (tick (mut-ref meter)))" "(not (tick (ref meter)))"))
+    (reject s (args command (args "@/shared" owner)) 24 "exclusive loan")
+    (let (mut checks) (type u64 4))
+    (for i 0 2
+      (let target (select (== i 0) owner client))
+      (let data (source target))
+      (let args-list (changed files target "@/short.blade"))
+      (for j 0 (len data.nodes)
+        (when (== (at data.nodes j kind) Tok.Fn)
+          (price s data j args-list "steps" true)
+          (if (same (spelling data (+ j 1)) "tick")
             (body
-              (when (== (at data.nodes j kind) Tok.Fn)
-                (body
-                  (price s data j args-list "steps" true)
-                  (if (same (spelling data (+ j 1)) "tick")
-                    (body
-                      (build-image s
-                        (args "build/blade1 --internal-dev --nonfunc" files) "@/meter")
-                      (verify-both s "@/meter" 0)
-                      (price s data j args-list "stack" false)
-                      (store s "@/short.blade"
-                        (changed (load owner) "(stack 24)" "(stack 16)"))
-                      (assemble s (args command args-list))
-                      (execute s "@/app" 0)
-                      (store s "@/short.blade"
-                        (changed (load owner) "(stack 24)" "(stack 15)"))
-                      (reject s
-                        (args command args-list) 8 "declared stack bound exceeded")
-                      (set! checks (+ checks 3)))
-                    (body
-                      (price s data j args-list "stack" true)))
-                  (set! checks (+ checks 2))))))))
+              (build-image s
+                (args "build/blade1 --internal-dev --nonfunc" files) "@/meter")
+              (verify-both s "@/meter" 0)
+              (price s data j args-list "stack" false)
+              (store s "@/short.blade" (changed (load owner) "(stack 24)" "(stack 16)"))
+              (assemble s (args command args-list))
+              (execute s "@/app" 0)
+              (store s "@/short.blade" (changed (load owner) "(stack 24)" "(stack 15)"))
+              (reject s (args command args-list) 8 "declared stack bound exceeded")
+              (set! checks (+ checks 3)))
+            (body
+              (price s data j args-list "stack" true)))
+          (set! checks (+ checks 2)))))
 
-      (store s "@/invalid"
-        (changed (load owner) "(+ meter.ticks 1)" "(+ meter.ticks 2)"))
-      (reject s (args command (args client "@/invalid")) 6 "struct invariant tick")
-      (store s "@/leak"
-        (changed (load client) "(value (ref meter)) 100" "meter.ticks 100"))
-      (reject s (args command (args "@/leak" owner)) 23 "private record representation")
-      (return checks)))
+    (store s "@/invalid" (changed (load owner) "(+ meter.ticks 1)" "(+ meter.ticks 2)"))
+    (reject s (args command (args client "@/invalid")) 6 "struct invariant tick")
+    (store s "@/leak"
+      (changed (load client) "(value (ref meter)) 100" "meter.ticks 100"))
+    (reject s (args command (args "@/leak" owner)) 23 "private record representation")
+    (return checks))
 
   (struct Lesson
     (name (slice u8))
@@ -290,325 +253,292 @@
     (controls u64))
 
   (fn validated
-    (params (s (ref Launch)) (compiler (slice u8)) (files (slice u8)) (dest (slice u8)))
-    unit
+    ((s (ref Launch)) (compiler (slice u8)) (files (slice u8)) (dest (slice u8))) unit
     (uses linux (write s) (read compiler files dest))
     (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
 
-    (body
-      (build-image s (args compiler files) dest)
-      (verify-both s dest 0)))
+    (build-image s (args compiler files) dest)
+    (verify-both s dest 0))
 
   (fn positive
-    (params (s (ref Launch)) (lesson Lesson) (compiler (slice u8)) (client (slice u8)))
-    unit
+    ((s (ref Launch)) (lesson Lesson) (compiler (slice u8)) (client (slice u8))) unit
     (uses linux (write s) (read lesson compiler client))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let (mut expected) (type (slice u8) ""))
-      (let (mut original) (type (slice u8) ""))
-      (for choice 0 2
+    (let (mut expected) (type (slice u8) ""))
+    (let (mut original) (type (slice u8) ""))
+    (for choice 0 2
+      (let source-file (select (== choice 0) lesson.file "@/alternate.blade"))
+      (let wc (same lesson.name "wc"))
+      (let program (select wc "@/wc" "@/native"))
+      (validated s compiler (args source-file lesson.deps) program)
+      (let executable (fetch s program))
+      (if (== choice 0)
         (body
-          (let source-file (select (== choice 0) lesson.file "@/alternate.blade"))
-          (let wc (same lesson.name "wc"))
-          (let program (select wc "@/wc" "@/native"))
-          (validated s compiler (args source-file lesson.deps) program)
-          (let executable (fetch s program))
-          (if (== choice 0)
-            (body
-              (set! original executable))
-            (body
-              (need (not (same original executable)) "unchanged teaching ELF")))
-          (cond
-            (on wc
+          (set! original executable))
+        (body
+          (need (not (same original executable)) "unchanged teaching ELF")))
+      (cond
+        (on wc
+          (body
+            (let _ (stream s false))
+            (store s "@/exposed.blade"
+              (changed
+                (fetch s source-file) "(export app)" "(export Counts count app)"))
+            (validated s compiler "--std @/exposed.blade test/property/wc.blade"
+              "@/suite")
+            (quiet s "@/suite" 0)))
+        (on (same lesson.name "fizzbuzz")
+          (body
+            (execute s program 0)
+            (if (== choice 0)
               (body
-                (let _ (stream s false))
-                (store s "@/exposed.blade"
-                  (changed
-                    (fetch s source-file) "(export app)" "(export Counts count app)"))
-                (validated s compiler "--std @/exposed.blade test/property/wc.blade"
-                  "@/suite")
-                (quiet s "@/suite" 0)))
-            (on (same lesson.name "fizzbuzz")
+                (set! expected (snapshot s.output)))
               (body
-                (execute s program 0)
-                (if (== choice 0)
-                  (body
-                    (set! expected (snapshot s.output)))
-                  (body
-                    (require s (same expected s.output) "changed FizzBuzz lines")))
-                (validated s compiler
-                  (args "--std" (args source-file "@/replay.blade")) "@/suite")
-                (quiet s "@/suite" 0)))
-            (body
-              (quiet s program 0)))
-          (validated s compiler (args "--std" (args source-file client)) "@/clean")
-          (quiet s "@/clean" 0)
-          (quiet s "@/clean --hex -" 0)
-          (quiet s "@/clean --hex a" 2)
-          (quiet s "@/clean --hex gg" 2)))
+                (require s (same expected s.output) "changed FizzBuzz lines")))
+            (validated s compiler
+              (args "--std" (args source-file "@/replay.blade")) "@/suite")
+            (quiet s "@/suite" 0)))
+        (body
+          (quiet s program 0)))
+      (validated s compiler (args "--std" (args source-file client)) "@/clean")
+      (quiet s "@/clean" 0)
+      (quiet s "@/clean --hex -" 0)
+      (quiet s "@/clean --hex a" 2)
+      (quiet s "@/clean --hex gg" 2))
 
-      unit))
+    unit)
 
-  (fn exercise (params (s (ref Launch)) (lesson Lesson)) u64
+  (fn exercise ((s (ref Launch)) (lesson Lesson)) u64
     (uses linux (write s) (read lesson))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let name lesson.name)
-      (let code (fetch s (join "@/" (join name ".body"))))
-      (let variant (path s "@/alternate.blade"))
-      (let original (source lesson.file))
-      (save variant
-        (replace-function-body original lesson.method (window code 0 (- (len code) 1))))
-      (canonical s variant)
-      (let alternate (source variant))
-      (need (not (same original.data alternate.data)) name)
-      (let stock (args lesson.file lesson.deps))
-      (let surface (audit-pair s (args "audit" stock)))
-      (let claims (audit-pair s (args "audit --status" stock)))
-      (let swapped (args "@/alternate.blade" lesson.deps))
-      (need (same surface (audit-pair s (args "audit" swapped))) name)
-      (need (same claims (audit-pair s (args "audit --status" swapped))) name)
-      (let template "test/property/teaching.blade")
-      (store s "@/client.blade"
-        (changed
-          (load template) "Client u64 0"
-          (args "Client u64" (digits-of lesson.client))))
-      (let support
-        (select (same name "meter") "examples/wc.blade" "examples/meter/meter.blade"))
-      (let client (args "@/client.blade" support))
-      (let cases (load "test/runner/fixtures/teaching.cases"))
-      (let (mut probes) 0)
-      (for tier 0 2
-        (body
-          (let compiler
-            (args (compile-mode (select (== tier 0) "dev" "build")) "--nonfunc"))
-          (positive s lesson compiler client)
-          (let (mut rows) (Cursor cases))
-          (let (mut controls) 0)
-          (while (> (len rows.data) 0)
-            (decreases (len rows.data))
-            (body
-              (let (mut row) (Cursor (split (ref rows) 10)))
-              (when (same (split (ref row) 124) name)
-                (body
-                  (let before (split (ref row) 124))
-                  (let after (split (ref row) 124))
-                  (store s "@/bad.blade"
-                    (edit-source alternate lesson.method before after))
-                  (let inputs (args "@/bad.blade" lesson.deps))
-                  (when (== tier 0)
-                    (body
-                      (need (same surface (audit-pair s (args "audit" inputs))) before)
-                      (need
-                        (same claims (audit-pair s (args "audit --status" inputs)))
-                        before)))
-                  (validated s compiler inputs "@/faulty")
-                  (validated s compiler (args "--std @/bad.blade" client) "@/mutant")
-                  (let removed (verify-witness s name row.data))
-                  (set! probes (+ probes removed 1))
-                  (set! controls (+ controls 1))))))
+    (let name lesson.name)
+    (let code (fetch s (join "@/" (join name ".body"))))
+    (let variant (path s "@/alternate.blade"))
+    (let original (source lesson.file))
+    (save variant
+      (replace-function-body original lesson.method (window code 0 (- (len code) 1))))
+    (canonical s variant)
+    (let alternate (source variant))
+    (need (not (same original.data alternate.data)) name)
+    (let stock (args lesson.file lesson.deps))
+    (let surface (audit-pair s (args "audit" stock)))
+    (let claims (audit-pair s (args "audit --status" stock)))
+    (let swapped (args "@/alternate.blade" lesson.deps))
+    (need (same surface (audit-pair s (args "audit" swapped))) name)
+    (need (same claims (audit-pair s (args "audit --status" swapped))) name)
+    (let template "test/property/teaching.blade")
+    (store s "@/client.blade"
+      (changed
+        (load template) "Client u64 0"
+        (args "Client u64" (digits-of lesson.client))))
+    (let support
+      (select (same name "meter") "examples/wc.blade" "examples/meter/meter.blade"))
+    (let client (args "@/client.blade" support))
+    (let cases (load "test/runner/fixtures/teaching.cases"))
+    (let (mut probes) 0)
+    (for tier 0 2
+      (let compiler
+        (args (compile-mode (select (== tier 0) "dev" "build")) "--nonfunc"))
+      (positive s lesson compiler client)
+      (let (mut rows) (Cursor cases))
+      (let (mut controls) 0)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (let (mut row) (Cursor (split (ref rows) 10)))
+        (when (same (split (ref row) 124) name)
+          (let before (split (ref row) 124))
+          (let after (split (ref row) 124))
+          (store s "@/bad.blade" (edit-source alternate lesson.method before after))
+          (let inputs (args "@/bad.blade" lesson.deps))
+          (when (== tier 0)
+            (need (same surface (audit-pair s (args "audit" inputs))) before)
+            (need (same claims (audit-pair s (args "audit --status" inputs))) before))
+          (validated s compiler inputs "@/faulty")
+          (validated s compiler (args "--std @/bad.blade" client) "@/mutant")
+          (let removed (verify-witness s name row.data))
+          (set! probes (+ probes removed 1))
+          (set! controls (+ controls 1))))
 
-          (need (== controls lesson.controls) name)))
+      (need (== controls lesson.controls) name))
 
-      (+ probes 1)))
+    (+ probes 1))
 
-  (fn teaching (params (s (ref Launch))) u64
+  (fn teaching ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (fixtures s "test/runner/fixtures/teaching.bodies")
-      (store s "@/replay.blade"
-        (join
-          (load "test/runner/host_replay.fixture")
-          (load "test/runner/host_fizzbuzz.fixture")))
-      (let wc (exercise s (Lesson "wc" "examples/wc.blade" "count" host 0 6)))
-      (let deps (args "src/std/encoding/io.blade src/std/entry/stream.blade" host))
-      (let fizz
-        (exercise s (Lesson "fizzbuzz" "examples/fizzbuzz.blade" "app" deps 1 6)))
-      (let meter
-        (exercise s
-          (Lesson "meter" "examples/meter/meter.blade" "tick"
-            "examples/meter/main.blade" 2 5)))
-      (+ wc fizz meter)))
+    (fixtures s "test/runner/fixtures/teaching.bodies")
+    (store s "@/replay.blade"
+      (join
+        (load "test/runner/host_replay.fixture")
+        (load "test/runner/host_fizzbuzz.fixture")))
+    (let wc (exercise s (Lesson "wc" "examples/wc.blade" "count" host 0 6)))
+    (let deps (args "src/std/encoding/io.blade src/std/entry/stream.blade" host))
+    (let fizz (exercise s (Lesson "fizzbuzz" "examples/fizzbuzz.blade" "app" deps 1 6)))
+    (let meter
+      (exercise s
+        (Lesson "meter" "examples/meter/meter.blade" "tick" "examples/meter/main.blade"
+          2 5)))
+    (+ wc fizz meter))
 
-  (fn kv-prices (params (s (ref Launch)) (file (slice u8)) (files (slice u8))) u64
+  (fn kv-prices ((s (ref Launch)) (file (slice u8)) (files (slice u8))) u64
     (uses linux (write s) (read file files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (canonical s file)
-      (let src (source file))
-      (need (empty-heap src) file)
-      (let inputs (changed files file "@/short.blade"))
-      (let command (args "build/blade_rel build --nonfunc" inputs))
-      (execute s (args "build/blade_rel cost" files) 0)
-      (let peaks (snapshot s.output))
-      (let (mut cuts) (type u64 0))
-      (for i 0 (len src.nodes)
-        (body
-          (when (== (at src.nodes i kind) Tok.Fn)
-            (body
-              (price s src i inputs "steps" false)
-              (price s src i inputs "steps" true)
-              (price s src i inputs "stack" false)
-              (compact-cut s peaks src i command)
-              (reject s command 8 "declared stack bound exceeded")
-              (set! cuts (+ cuts 4))))))
+    (canonical s file)
+    (let src (source file))
+    (need (empty-heap src) file)
+    (let inputs (changed files file "@/short.blade"))
+    (let command (args "build/blade_rel build --nonfunc" inputs))
+    (execute s (args "build/blade_rel cost" files) 0)
+    (let peaks (snapshot s.output))
+    (let (mut cuts) (type u64 0))
+    (for i 0 (len src.nodes)
+      (when (== (at src.nodes i kind) Tok.Fn)
+        (price s src i inputs "steps" false)
+        (price s src i inputs "steps" true)
+        (price s src i inputs "stack" false)
+        (compact-cut s peaks src i command)
+        (reject s command 8 "declared stack bound exceeded")
+        (set! cuts (+ cuts 4))))
 
-      (need (== cuts (* 4 (lines src.data ") (heap 0) (steps "))) file)
-      cuts))
+    (need (== cuts (* 4 (lines src.data ") (heap 0) (steps "))) file)
+    cuts)
 
-  (fn kv-audit (params (s (ref Launch)) (files (slice u8)) (memory bool)) unit
+  (fn kv-audit ((s (ref Launch)) (files (slice u8)) (memory bool)) unit
     (uses linux (write s) (read files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let view (audit-pair s (args "audit" files)))
-      (need (== (prefix-lines view "pure Kv ") 1) "pure store")
-      (when memory
+    (let view (audit-pair s (args "audit" files)))
+    (need (== (prefix-lines view "pure Kv ") 1) "pure store")
+    (when memory
+      (need (not (has view "linux")) "ambient replay I/O")
+      (let start (find view "pure KvReplay "))
+      (need (< start (len view)) "pure replay")
+      (let (mut rows) (Cursor (rest view start)))
+      (let closure (split (ref rows) 10))
+      (let (mut names)
+        (Cursor
+          "KvService.serve Kv.respond Resp.resp-read Resp.resp-write Buffered.write-slice MemHost.mem-in MemHost.mem-out MemHost.mem-ns"))
+      (while (> (len names.data) 0)
+        (decreases (len names.data))
+        (let name (next-item (ref names)))
+        (need (has closure name) name)))
+    (let report (audit-pair s (args "audit --status --nonfunc" files)))
+    (let (mut rows) (Cursor report))
+    (let (mut active) false)
+    (let (mut claims) 0)
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let line (split (ref rows) 10))
+      (if (== (find line "  ") 0)
         (body
-          (need (not (has view "linux")) "ambient replay I/O")
-          (let start (find view "pure KvReplay "))
-          (need (< start (len view)) "pure replay")
-          (let (mut rows) (Cursor (rest view start)))
-          (let closure (split (ref rows) 10))
-          (let (mut names)
-            (Cursor
-              "KvService.serve Kv.respond Resp.resp-read Resp.resp-write Buffered.write-slice MemHost.mem-in MemHost.mem-out MemHost.mem-ns"))
-          (while (> (len names.data) 0)
-            (decreases (len names.data))
-            (body
-              (let name (next-item (ref names)))
-              (need (has closure name) name)))))
-      (let report (audit-pair s (args "audit --status --nonfunc" files)))
-      (let (mut rows) (Cursor report))
-      (let (mut active) false)
-      (let (mut claims) 0)
-      (while (> (len rows.data) 0)
-        (decreases (len rows.data))
+          (when active
+            (need (not (has line "[unproved]")) line)
+            (when (has line "ensures [proved]") (set! claims (+ claims 1)))))
         (body
-          (let line (split (ref rows) 10))
-          (if (== (find line "  ") 0)
-            (body
-              (when active
-                (body
-                  (need (not (has line "[unproved]")) line)
-                  (when (has line "ensures [proved]")
-                    (body
-                      (set! claims (+ claims 1)))))))
-            (body
-              (set! active
-                (or
-                  (== (find line "export fn Kv") 0)
-                  (== (find line "private fn Kv") 0)))))))
+          (set! active
+            (or
+              (== (find line "export fn Kv") 0)
+              (== (find line "private fn Kv") 0))))))
 
-      (need (>= claims 8) "missing KV postconditions")))
+    (need (>= claims 8) "missing KV postconditions"))
 
-  (fn kv-linux (params (s (ref Launch))) unit
+  (fn kv-linux ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let crlf (hex-bytes "0d0a"))
-      (let requests "*1|+STATS|*3|+SET|+k|+V|*2|+GET|+k|*2|+DEL|+k|*2|+GET|+k|")
-      (expect s "@/kv"
-        (swap-all requests "|" crlf 15)
-        (swap-all "*2|:0|:0|+OK|$1|V|:1|$-1|" "|" crlf 8))
-      (let ping (repeat-text (swap-all "*1|+PING|" "|" crlf 2) 44))
-      (let bulk (repeat-text (swap-all "*1|$4|PING|" "|" crlf 3) 2))
-      (let full (join ping bulk))
-      (let replies (repeat-text (join "+PONG" crlf) 46))
-      (need (== (len full) 512) "maximum session")
-      (expect s "@/kv" full replies)
-      (feed s "@/kv" (join full "*") 1)
-      (require s
-        (same s.output (join replies (join "-ERR protocol" crlf)))
-        "oversized session")))
+    (let crlf (hex-bytes "0d0a"))
+    (let requests "*1|+STATS|*3|+SET|+k|+V|*2|+GET|+k|*2|+DEL|+k|*2|+GET|+k|")
+    (expect s "@/kv"
+      (swap-all requests "|" crlf 15)
+      (swap-all "*2|:0|:0|+OK|$1|V|:1|$-1|" "|" crlf 8))
+    (let ping (repeat-text (swap-all "*1|+PING|" "|" crlf 2) 44))
+    (let bulk (repeat-text (swap-all "*1|$4|PING|" "|" crlf 3) 2))
+    (let full (join ping bulk))
+    (let replies (repeat-text (join "+PONG" crlf) 46))
+    (need (== (len full) 512) "maximum session")
+    (expect s "@/kv" full replies)
+    (feed s "@/kv" (join full "*") 1)
+    (require s
+      (same s.output (join replies (join "-ERR protocol" crlf))) "oversized session"))
 
-  (fn kv (params (s (ref Launch))) u64
+  (fn kv ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (let groups "test/runner/project.groups")
-      (let entry "examples/resp_kv/linux.blade")
-      (let replay "examples/resp_kv/replay.blade")
-      (let core "examples/resp_kv/store.blade")
-      (let native (lookup groups entry))
-      (let memory (lookup groups replay))
-      (kv-audit s native false)
-      (kv-audit s memory true)
-      (let (mut files) (Cursor (sources "examples/resp_kv" "" ".blade")))
-      (let (mut count) 0)
-      (while (> (len files.data) 0)
-        (decreases (len files.data))
-        (body
-          (let file (next-item (ref files)))
-          (when (not (same file entry)) (body (no-os file)))
-          (set! count
-            (+ count (kv-prices s file (select (same file entry) native memory))))))
+    (let groups "test/runner/project.groups")
+    (let entry "examples/resp_kv/linux.blade")
+    (let replay "examples/resp_kv/replay.blade")
+    (let core "examples/resp_kv/store.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (kv-audit s native false)
+    (kv-audit s memory true)
+    (let (mut files) (Cursor (sources "examples/resp_kv" "" ".blade")))
+    (let (mut count) 0)
+    (while (> (len files.data) 0)
+      (decreases (len files.data))
+      (let file (next-item (ref files)))
+      (when (not (same file entry)) (no-os file))
+      (set! count
+        (+ count (kv-prices s file (select (same file entry) native memory)))))
 
-      (need (>= count 72) "missing KV cost controls")
-      (let command "build/blade_rel build --nonfunc")
-      (store s "@/bad.blade"
-        (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
-      (reject s
-        (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
-      (let alternate (changed memory core "@/bad.blade"))
-      (store s "@/bad.blade"
-        (changed (load core) "(let (mut s)" "(let _ (argc)) (let (mut s)"))
-      (reject s (args command alternate) 56 "pure: Kv.start: argc")
-      (store s "@/bad.blade"
-        (changed (load core) "(set! s.arity arity)" "(set! s.arity 4)"))
-      (reject s
-        (args "build/blade_rel build --invariants" alternate) 6
-        "Unproved VC: struct invariant submit:")
-      (store s "@/bad.blade"
-        (changed (load core) "(i64 (!= index 4))" "(i64 (== index 4))"))
-      (let (mut modes) (Cursor "dev tuned build"))
-      (while (> (len modes.data) 0)
-        (decreases (len modes.data))
-        (body
-          (let cc
-            (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
-          (validated s cc native "@/kv")
-          (kv-linux s)
-          (validated s cc memory "@/replay")
-          (execute s "@/replay" 0)
-          (validated s cc alternate "@/mutant")
-          (execute s "@/mutant" 255)
-          (set! count (+ count 5))))
+    (need (>= count 72) "missing KV cost controls")
+    (let command "build/blade_rel build --nonfunc")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (let alternate (changed memory core "@/bad.blade"))
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut s)" "(let _ (argc)) (let (mut s)"))
+    (reject s (args command alternate) 56 "pure: Kv.start: argc")
+    (store s "@/bad.blade"
+      (changed (load core) "(set! s.arity arity)" "(set! s.arity 4)"))
+    (reject s
+      (args "build/blade_rel build --invariants" alternate) 6
+      "Unproved VC: struct invariant submit:")
+    (store s "@/bad.blade"
+      (changed (load core) "(i64 (!= index 4))" "(i64 (== index 4))"))
+    (let (mut modes) (Cursor "dev tuned build"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/kv")
+      (kv-linux s)
+      (validated s cc memory "@/replay")
+      (execute s "@/replay" 0)
+      (validated s cc alternate "@/mutant")
+      (execute s "@/mutant" 255)
+      (set! count (+ count 5)))
 
-      (+ count 5)))
+    (+ count 5))
 
-  (fn run-examples (params (s (ref Launch))) unit
+  (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
-    (body
-      (excerpt "examples/wc.blade" "(for i 0 size" "      ")
-      (excerpt "examples/meter/main.blade" "(let (mut meter) " "      ")
-      (excerpt "examples/status_app/status.blade" "(fn regressed " "      ")
-      (let (mut checks) (type u64 (+ 3 (applications s))))
-      (let (mut modes) (type Cursor (Cursor "dev build tuned")))
-      (while (> (len modes.data) 0)
-        (decreases (len modes.data))
-        (body
-          (set! checks (+ checks (programs s (next-item (ref modes)))))
-          (set! checks (+ checks (stream s true)))))
+    (excerpt "examples/wc.blade" "(for i 0 size" "    ")
+    (excerpt "examples/meter/main.blade" "(let (mut meter) " "    ")
+    (excerpt "examples/status_app/status.blade" "(fn regressed " "    ")
+    (let (mut checks) (type u64 (+ 3 (applications s))))
+    (let (mut modes) (type Cursor (Cursor "dev build tuned")))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (set! checks (+ checks (programs s (next-item (ref modes)))))
+      (set! checks (+ checks (stream s true))))
 
-      (build-image s
-        (args
-          "build/blade_rel build --nonfunc test/mutation/invert.blade src/lex.blade src/parse.blade"
-          bytes-file) "@/invert")
-      (execute s "build/blade_rel verify @/invert" 0)
-      (mutate s "count" "examples/wc.blade" host "1 2 4\n" "3 2 4\n")
-      (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
-      (set! checks (+ checks 6 (meter s)))
-      (need (>= checks 210) "example coverage")
-      (set! checks (+ checks (teaching s) (kv s)))
-      (return (report-counts "example_checks" checks true)))))
+    (build-image s
+      (args
+        "build/blade_rel build --nonfunc test/mutation/invert.blade src/lex.blade src/parse.blade"
+        bytes-file) "@/invert")
+    (execute s "build/blade_rel verify @/invert" 0)
+    (mutate s "count" "examples/wc.blade" host "1 2 4\n" "3 2 4\n")
+    (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
+    (set! checks (+ checks 6 (meter s)))
+    (need (>= checks 210) "example coverage")
+    (set! checks (+ checks (teaching s) (kv s)))
+    (return (report-counts "example_checks" checks true))))

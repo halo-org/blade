@@ -98,7 +98,7 @@ class Grammar:
             extra.append('"("')
         # The lexer retains these kinds for lowered nodes. Their source
         # spellings are reserved, with no parser action in any state.
-        internal = {f'"({name}"' for name in ('var', 'put', 'field', 'call', 'meta')}
+        internal = {f'"({name}"' for name in ('var', 'put', 'field', 'call', 'meta', 'params')}
         assert terms.isdisjoint(internal)
         assert all(not self.lexical['head'].fullmatch(t[1:-1]) for t in internal)
         self.terms = sorted((terms | internal).difference(extra)) + extra
@@ -163,6 +163,7 @@ class Grammar:
                 row.append(action)
             rows.append(row)
         assert len(rows) < 256
+        self.states = ids
         return rows
 
 
@@ -210,6 +211,10 @@ def check_tables(grammar):
     assert kinds[3:] == tuple((tag(t), str(i)) for i, t in enumerate(grammar.terms))
     # Sparse triples: column equivalence class, child, resume state.
     rows = grammar.machine()
+    # The adapter recognizes the continuation of the first sequence item
+    # and the child state of a declaration's parameter group.
+    for key, name in [('ItemTail', 'item*'), ('Parameters', 'parameter*')]:
+        assert int(constants[key]) == grammar.states[name, '")"']
     # One 16-bit offset per state plus a sentinel, one byte per token.
     assert len(constants['Row']) == 4 * (len(rows) + 1)
     assert len(constants['Column']) == 2 * len(grammar.terms)

@@ -72,8 +72,8 @@ def guards(vm, directory):
     for expr in ('(at a 2)', '(at a (- 0 1))', '(len (window a 1 2))',
                  '(/ 1 0)', '(<< 1 64)', '(% (i64 0x8000000000000000) (- 0 1))', '(len (argv 1))'):
         source.write_text(f'''(module Guard (export main) (import)
-            (fn main (params) u64 (uses) (bounds (stack 256) (heap 0) (steps 100))
-              (body (let (mut a) (type (array u8 2))) (return {expr}))))''')
+            (fn main () u64 (uses) (bounds (stack 256) (heap 0) (steps 100))
+              (let (mut a) (type (array u8 2))) (return {expr})))''')
         compile_program(vm, [source], image)
         run(image, status=255)
 

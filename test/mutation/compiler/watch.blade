@@ -1,62 +1,71 @@
 (module Watch
   (export watch rewrite overhead)
-  (import NativeTest Process Io)
+  (import NativeTest Process Io Lex)
 
-  (fn overhead (params (source (slice u8)) (marker (slice u8)) (bytes u64)) (slice u8)
+  (fn overhead ((source (slice u8)) (marker (slice u8)) (bytes u64)) (slice u8)
     (uses linux (read source marker))
     (bounds (stack 16384) (heap 8388608) (steps 18446744073709551615))
 
-    (body
-      (let start (find source marker))
-      (need (< start (len source)) marker)
-      (let header (rest source start))
-      (let stack (find header "(stack "))
-      (need (< stack (find header "(body")) marker)
-      (let begin (+ start (+ stack (len "(stack "))))
-      (let suffix (rest source begin))
-      (let size (find suffix ")"))
-      (let limit (decimal (window suffix 0 size)))
-      (let (mut digits) (type (array u8 20)))
-      (let used (u64-to-dec digits (+ limit bytes)))
-      (need (> used 0) marker)
-      (join (window source 0 begin) (join (window digits 0 used) (rest suffix size)))))
+    (let start (find source marker))
+    (need (< start (len source)) marker)
+    (let header (rest source start))
+    (let stack (find header "(stack "))
+    (need (< stack (find header "\n\n")) marker)
+    (let begin (+ start (+ stack (len "(stack "))))
+    (let suffix (rest source begin))
+    (let size (find suffix ")"))
+    (let limit (decimal (window suffix 0 size)))
+    (let (mut digits) (type (array u8 20)))
+    (let used (u64-to-dec digits (+ limit bytes)))
+    (need (> used 0) marker)
+    (join (window source 0 begin) (join (window digits 0 used) (rest suffix size))))
 
-  (fn rewrite (params (source (slice u8)) (marker (slice u8)) (replacement (slice u8)))
+  (fn rewrite ((source (slice u8)) (marker (slice u8)) (replacement (slice u8)))
     (slice u8)
     (uses linux (read source marker replacement))
     (bounds (stack 8192) (heap 4194304) (steps 1152921504606846976))
 
-    (body
-      (let pos (find source marker))
-      (need (< pos (len source)) marker)
-      (join
-        (window source 0 pos)
-        (join replacement (rest source (+ pos (len marker)))))))
+    (let pos (find source marker))
+    (need (< pos (len source)) marker)
+    (join (window source 0 pos) (join replacement (rest source (+ pos (len marker))))))
 
-  (fn watch (params (source (slice u8))) (slice u8)
+  (fn loop-start ((tokens (slice Token)) (first u64) (end u64)) u64
+    (uses linux (read tokens))
+    (bounds (stack 8192) (steps 1152921504606846976))
+
+    (let (mut depth) 0)
+    (for i first end
+      (let token (at tokens i))
+      (let k token.kind)
+      (when (and (== depth 0) (> i first) (!= k Tok.Invariant) (!= k Tok.Decreases))
+        (need (!= k Tok.Close) "loop body")
+        (return (- token.start (u32 (and (is-head k) (!= k Tok.Group))))))
+      (when (is-head k) (set! depth (+ depth 1)))
+      (when (== k Tok.Close) (set! depth (- depth 1))))
+
+    (need false "incomplete loop")
+    0)
+
+  (fn watch ((source (slice u8))) (slice u8)
     (uses linux (read source))
     (bounds (stack 8192) (heap 1048576) (steps 18446744073709551615))
 
-    (body
-      (let buffer (mmap 1048576))
-      (let (mut count) 0)
-      (let (mut data) source)
-      (while (> (len data) 0)
-        (decreases (len data))
-        (body
-          (let i (find data "(while "))
-          (when (>= i (len data))
-            (body
-              (return (window buffer 0 (append buffer count data)))))
-          (set! count (append buffer count (window data 0 i)))
-          (set! count (append buffer count "(let (mut watch-fuel) 0) "))
-          (let loop (rest data i))
-          (let pos (find loop "(body"))
-          (need (< pos (len loop)) "loop body")
-          (set! count (append buffer count (window loop 0 (+ pos 5))))
-          (set! count
-            (append buffer count
-              " (set! watch-fuel (+ watch-fuel 1)) (assert (<= watch-fuel 32768)) "))
-          (set! data (rest loop (+ pos 5)))))
+    (let tokens (view-as Token (mmap 786432)))
+    (let n (lex source tokens))
+    (need (> n 0) "watch tokens")
+    (let buffer (mmap 262144))
+    (let (mut count) 0)
+    (let (mut start) 0)
+    (for i 0 n
+      (let token (at tokens i))
+      (when (== token.kind Tok.While)
+        (let loop (- (u64 token.start) 1))
+        (set! count (append buffer count (window source start (- loop start))))
+        (set! count (append buffer count "(let (mut watch-fuel) 0) "))
+        (set! start (loop-start tokens (+ i 1) n))
+        (set! count (append buffer count (window source loop (- start loop))))
+        (set! count
+          (append buffer count
+            "(set! watch-fuel (+ watch-fuel 1)) (assert (<= watch-fuel 32768)) "))))
 
-      (window buffer 0 count))))
+    (window buffer 0 (append buffer count (rest source start)))))

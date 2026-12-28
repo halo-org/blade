@@ -5,227 +5,194 @@
   (struct Case
     (capacity u64))
 
-  (fn missing (params (ring (ref ByteRing)) (offset u64)) u64
+  (fn missing ((ring (ref ByteRing)) (offset u64)) u64
     (uses (read ring))
     (bounds (stack 64) (steps 16))
 
-    (body
-      (return 256)))
+    (return 256))
 
-  (fn double-pop (params (ring (mut-ref ByteRing))) u64
+  (fn double-pop ((ring (mut-ref ByteRing))) u64
     (uses (write ring))
     (bounds (stack 224) (steps 384))
 
-    (body
-      (let got (ring-pop-byte ring))
-      (let _ (ring-pop-byte ring))
-      (return got)))
+    (let got (ring-pop-byte ring))
+    (let _ (ring-pop-byte ring))
+    (return got))
 
-  (fn acknowledge-only (params (ring (ref ByteRing)) (value u8) (capacity u64)) u64
+  (fn acknowledge-only ((ring (ref ByteRing)) (value u8) (capacity u64)) u64
     (uses (read ring))
     (bounds (stack 192) (steps 80))
 
-    (body
-      (return (u64 (== (ring-peek ring (- capacity 1)) 256)))))
+    (return (u64 (== (ring-peek ring (- capacity 1)) 256))))
 
-  (fn short-push (params (ring (mut-ref ByteRing)) (value u8) (capacity u64)) u64
+  (fn short-push ((ring (mut-ref ByteRing)) (value u8) (capacity u64)) u64
     (uses (write ring))
     (bounds (stack 192) (steps 192))
 
-    (body
-      (when (or (== capacity 1) (!= (ring-peek ring (- capacity 2)) 256))
-        (body
-          (return 0)))
-      (return (ring-push-byte ring value))))
+    (when (or (== capacity 1) (!= (ring-peek ring (- capacity 2)) 256)) (return 0))
+    (return (ring-push-byte ring value)))
 
-  (fn observe-fifo (params (trace (slice u64)) (cap u64) (o (mut-ref Observation)))
-    Comparison
+  (fn observe-fifo ((trace (slice u64)) (cap u64) (o (mut-ref Observation))) Comparison
     (uses (read trace) (write o))
     (bounds (stack 2048) (steps 305000000))
 
-    (body
-      (let (mut buf) (type (array u8 16)))
-      (let (mut ring) (type ByteRing (ring-init (window buf 0 cap))))
-      (let (mut model) (type (array u8 1024)))
-      (let (mut first) (type u64 0))
-      (let (mut end) (type u64 0))
-      (let (mut dst) (type (array u8 16)))
-      (let n (len trace))
-      (assert (<= n 64))
-      (for i 0 n
+    (let (mut buf) (type (array u8 16)))
+    (let (mut ring) (type ByteRing (ring-init (window buf 0 cap))))
+    (let (mut model) (type (array u8 1024)))
+    (let (mut first) (type u64 0))
+    (let (mut end) (type u64 0))
+    (let (mut dst) (type (array u8 16)))
+    (let n (len trace))
+    (assert (<= n 64))
+    (for i 0 n
+      (let value (at trace i))
+      (let op (>> value 8))
+      (let request (& value 15))
+      (let used (- end first))
+      (let removed (select (< used request) used request))
+      (cond
+        (on (< op 3)
+          (body
+            (let byte (u8 value))
+            (let pushed (ring-push-byte (mut-ref ring) byte))
+            (let expected (u64 (< used cap)))
+            (sample o pushed)
+            (when (!= pushed expected) (return (Comparison expected pushed)))
+            (when (< used cap)
+              (set! (at model end) byte)
+              (set! end (+ end 1)))))
+        (on (== op 3)
+          (body
+            (let got (ring-pop-byte (mut-ref ring)))
+            (let expected (select (== used 0) (u64 256) (u64 (at model first))))
+            (sample o got)
+            (when (!= got expected) (return (Comparison expected got)))
+            (when (!= used 0) (set! first (+ first 1)))))
+        (on (== op 4)
+          (body
+            (let src (window "0123456789abcdef" 0 request))
+            (let start end)
+            (for j 0 16
+              (when (and (< j request) (< (- end first) cap))
+                (set! (at model end) (at src j))
+                (set! end (+ end 1))))
+
+            (let written (ring-write (mut-ref ring) src))
+            (sample o written)
+            (when (!= written (- end start))
+              (return (Comparison (- end start) written)))))
+        (on (== op 5)
+          (body
+            (for j 0 16
+              (set! (at dst j) 165))
+
+            (let read-count (ring-read (mut-ref ring) (window dst 0 request)))
+            (sample o read-count)
+            (when (!= read-count removed) (return (Comparison removed read-count)))
+            (for j 0 16
+              (let expected (select (< j removed) (at model (+ first j)) (u8 165)))
+              (sample o (at dst j))
+              (when (!= (at dst j) expected) (return (Comparison expected (at dst j)))))
+
+            (set! first (+ first removed))))
+        (on (== op 6)
+          (body
+            (let skipped (ring-skip (mut-ref ring) request))
+            (sample o skipped)
+            (when (!= skipped removed) (return (Comparison removed skipped)))
+            (set! first (+ first removed))))
         (body
-          (let value (at trace i))
-          (let op (>> value 8))
-          (let request (& value 15))
-          (let used (- end first))
-          (let removed (select (< used request) used request))
-          (cond
-            (on (< op 3)
-              (body
-                (let byte (u8 value))
-                (let pushed (ring-push-byte (mut-ref ring) byte))
-                (let expected (u64 (< used cap)))
-                (sample o pushed)
-                (when (!= pushed expected) (body (return (Comparison expected pushed))))
-                (when (< used cap)
-                  (body
-                    (set! (at model end) byte)
-                    (set! end (+ end 1))))))
-            (on (== op 3)
-              (body
-                (let got (ring-pop-byte (mut-ref ring)))
-                (let expected (select (== used 0) (u64 256) (u64 (at model first))))
-                (sample o got)
-                (when (!= got expected) (body (return (Comparison expected got))))
-                (when (!= used 0) (body (set! first (+ first 1))))))
-            (on (== op 4)
-              (body
-                (let src (window "0123456789abcdef" 0 request))
-                (let start end)
-                (for j 0 16
-                  (body
-                    (when (and (< j request) (< (- end first) cap))
-                      (body
-                        (set! (at model end) (at src j))
-                        (set! end (+ end 1))))))
+          (let cleared (ring-clear (mut-ref ring)))
+          (sample o cleared)
+          (when (!= cleared used) (return (Comparison used cleared)))
+          (set! first end)))
+      (for j 0 16
+        (when (< j (- end first))
+          (let got (ring-peek (ref ring) j))
+          (let expected (at model (+ first j)))
+          (sample o got)
+          (when (!= got expected) (return (Comparison expected got)))))
 
-                (let written (ring-write (mut-ref ring) src))
-                (sample o written)
-                (when (!= written (- end start))
-                  (body
-                    (return (Comparison (- end start) written))))))
-            (on (== op 5)
-              (body
-                (for j 0 16
-                  (body
-                    (set! (at dst j) 165)))
+      (let past-end (ring-peek (ref ring) (- end first)))
+      (sample o past-end)
+      (when (!= past-end 256) (return (Comparison 256 past-end))))
 
-                (let read-count (ring-read (mut-ref ring) (window dst 0 request)))
-                (sample o read-count)
-                (when (!= read-count removed)
-                  (body
-                    (return (Comparison removed read-count))))
-                (for j 0 16
-                  (body
-                    (let expected
-                      (select (< j removed) (at model (+ first j)) (u8 165)))
-                    (sample o (at dst j))
-                    (when (!= (at dst j) expected)
-                      (body
-                        (return (Comparison expected (at dst j)))))))
+    (return (Comparison n n)))
 
-                (set! first (+ first removed))))
-            (on (== op 6)
-              (body
-                (let skipped (ring-skip (mut-ref ring) request))
-                (sample o skipped)
-                (when (!= skipped removed) (body (return (Comparison removed skipped))))
-                (set! first (+ first removed))))
-            (body
-              (let cleared (ring-clear (mut-ref ring)))
-              (sample o cleared)
-              (when (!= cleared used) (body (return (Comparison used cleared))))
-              (set! first end)))
-          (for j 0 16
-            (body
-              (when (< j (- end first))
-                (body
-                  (let got (ring-peek (ref ring) j))
-                  (let expected (at model (+ first j)))
-                  (sample o got)
-                  (when (!= got expected) (body (return (Comparison expected got))))))))
-
-          (let past-end (ring-peek (ref ring) (- end first)))
-          (sample o past-end)
-          (when (!= past-end 256) (body (return (Comparison 256 past-end))))))
-
-      (return (Comparison n n))))
-
-  (fn fifo (params (trace (slice u64)) (cap u64)) Comparison
+  (fn fifo ((trace (slice u64)) (cap u64)) Comparison
     (uses (read trace))
     (bounds (stack 2176) (steps 306000000))
 
-    (body
-      (let (mut o) (type Observation))
-      (return (observe-fifo trace cap (mut-ref o)))))
+    (let (mut o) (type Observation))
+    (return (observe-fifo trace cap (mut-ref o))))
 
-  (fn bytes-actions (params (choices (slice u64))) unit
+  (fn bytes-actions ((choices (slice u64))) unit
     (uses linux (read choices))
     (bounds (stack 368) (steps 318000))
 
-    (body
-      (for i 0 64
-        (body
-          (when (< i (len choices))
-            (body
-              (let value (at choices i))
-              (let op (>> value 8))
-              (let request (& value 15))
-              (cond
-                (on (< op 3) (body (report-number " push " (u8 value))))
-                (on (== op 3) (body (report-text " pop")))
-                (on (== op 4) (body (report-number " write " request)))
-                (on (== op 5) (body (report-number " read " request)))
-                (on (== op 6) (body (report-number " skip " request)))
-                (body
-                  (report-text " clear")))))))
+    (for i 0 64
+      (when (< i (len choices))
+        (let value (at choices i))
+        (let op (>> value 8))
+        (let request (& value 15))
+        (cond
+          (on (< op 3) (body (report-number " push " (u8 value))))
+          (on (== op 3) (body (report-text " pop")))
+          (on (== op 4) (body (report-number " write " request)))
+          (on (== op 5) (body (report-number " read " request)))
+          (on (== op 6) (body (report-number " skip " request)))
+          (body
+            (report-text " clear")))))
 
-      unit))
+    unit)
 
-  (fn describe-bytes (params (choices (slice u64)) (capacity u64)) unit
+  (fn describe-bytes ((choices (slice u64)) (capacity u64)) unit
     (uses linux (read choices))
     (bounds (stack 448) (steps 320000))
 
-    (body
-      (report-number " initial=empty,capacity:" capacity)
-      (report-text " trace:")
-      (bytes-actions choices)
-      (report-text "\n")
-      (return unit)))
+    (report-number " initial=empty,capacity:" capacity)
+    (report-text " trace:")
+    (bytes-actions choices)
+    (report-text "\n")
+    (return unit))
 
-  (fn run-byte-seed (params (seed u64)) bool
+  (fn run-byte-seed ((seed u64)) bool
     (uses linux)
     (bounds (stack 6500) (steps 4100000000000))
 
-    (body
-      (let (mut choices) (type (array u64 64)))
-      (let (mut g) (type Generator (Generator seed)))
-      (gen-actions (ref g) choices 8 255)
-      (let (mut config) (type Case (Case (+ 1 (% seed 16)))))
-      (let out
-        (handle (check-property choices 0)
-          (with Property (state config)
-            (op holds (params (trace (slice u64))) bool
-              (body
-                (let check (fifo trace config.capacity))
-                (return (== check.expected check.actual)))))))
-      (when out.ok (body (return true)))
-      (let witness (fifo (window choices 0 out.count) config.capacity))
-      (when (== out.count 2)
-        (body
-          (for i 0 2
-            (body
-              (let single (fifo (window choices i 1) config.capacity))
-              (assert (== single.expected single.actual))))))
-      (assert (== (report-violation "byte-ring" false) 1))
-      (report-number "empty,capacity:" config.capacity)
-      (report-text " / actions:")
-      (bytes-actions (window choices 0 out.count))
-      (assert (== (report-replay seed witness.expected witness.actual) 1))
-      (return false)))
+    (let (mut choices) (type (array u64 64)))
+    (let (mut g) (type Generator (Generator seed)))
+    (gen-actions (ref g) choices 8 255)
+    (let (mut config) (type Case (Case (+ 1 (% seed 16)))))
+    (let out
+      (handle (check-property choices 0)
+        (with Property (state config)
+          (op holds ((trace (slice u64))) bool
+            (let check (fifo trace config.capacity))
+            (return (== check.expected check.actual))))))
+    (when out.ok (return true))
+    (let witness (fifo (window choices 0 out.count) config.capacity))
+    (when (== out.count 2)
+      (for i 0 2
+        (let single (fifo (window choices i 1) config.capacity))
+        (assert (== single.expected single.actual))))
+    (assert (== (report-violation "byte-ring" false) 1))
+    (report-number "empty,capacity:" config.capacity)
+    (report-text " / actions:")
+    (bytes-actions (window choices 0 out.count))
+    (assert (== (report-replay seed witness.expected witness.actual) 1))
+    (return false))
 
-  (fn main (params) u64
+  (fn main () u64
     (uses linux)
     (bounds (stack 7000) (steps 4300000000000000))
     (spec
       (ensures (<= result 2)))
 
-    (body
-      (let args (replay-args))
-      (when (not args.valid) (body (return 2)))
-      (when args.single (body (return (u64 (not (run-byte-seed args.seed))))))
-      (for seed 1 1025
-        (body
-          (when (not (run-byte-seed seed)) (body (return 1)))))
+    (let args (replay-args))
+    (when (not args.valid) (return 2))
+    (when args.single (return (u64 (not (run-byte-seed args.seed)))))
+    (for seed 1 1025
+      (when (not (run-byte-seed seed)) (return 1)))
 
-      (return 0))))
+    (return 0)))

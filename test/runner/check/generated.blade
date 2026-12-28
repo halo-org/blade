@@ -8,276 +8,247 @@
 
   (const emitter (slice u8) "src/opt.blade src/x64.blade src/elf64.blade")
 
-  (fn clock (params) u64
+  (fn clock () u64
     (uses linux)
     (bounds (stack 256) (steps 128))
 
-    (body
-      (let (mut ts) (type (array u64 2)))
-      (assert (== (clock_gettime 1 ts) 0))
-      (return (+ (* (at ts 0) 1000000000) (at ts 1)))))
+    (let (mut ts) (type (array u64 2)))
+    (assert (== (clock_gettime 1 ts) 0))
+    (return (+ (* (at ts 0) 1000000000) (at ts 1))))
 
-  (fn isa (params (s (ref Launch)) (bench bool)) unit
+  (fn isa ((s (ref Launch)) (bench bool)) unit
     (uses linux (write s))
     (bounds (stack 196608) (heap 8388608) (steps 18446744073709551615))
 
-    (body
-      (build-image s
-        (args "build/blade_rel --internal-release"
-          (args middle (args emitter "test/blade/codegen/isa_check.blade")))
-        "@/generate")
-      (let (mut controls) (type u64 0))
-      (for group 0 9
-        (body
-          (let image (select (== group 0) "@/native" "@/control"))
-          (remove (path s image))
-          (let option (select (== group 0) "" (number group)))
-          (execute s (args "@/generate" (args image option)) 0)
-          (require s (same s.output "25217\n") "ISA generation count")
-          (executable s (path s image))
-          (execute s image group)
-          (when (> group 0) (body (set! controls (+ controls 1))))))
+    (build-image s
+      (args "build/blade_rel --internal-release"
+        (args middle (args emitter "test/blade/codegen/isa_check.blade"))) "@/generate")
+    (let (mut controls) (type u64 0))
+    (for group 0 9
+      (let image (select (== group 0) "@/native" "@/control"))
+      (remove (path s image))
+      (let option (select (== group 0) "" (number group)))
+      (execute s (args "@/generate" (args image option)) 0)
+      (require s (same s.output "25217\n") "ISA generation count")
+      (executable s (path s image))
+      (execute s image group)
+      (when (> group 0) (set! controls (+ controls 1))))
 
-      (count-field "checks=" 25217)
-      (count-field "negative_controls=" controls)
-      (when bench
-        (body
-          (let start-time (clock))
-          (for i 0 100
-            (body
-              (execute s "@/native" 0)))
+    (count-field "checks=" 25217)
+    (count-field "negative_controls=" controls)
+    (when bench
+      (let start-time (clock))
+      (for i 0 100
+        (execute s "@/native" 0))
 
-          (let end-time (clock))
-          (need (> end-time start-time) "ISA time")
-          (count-field "native_bytes=" (len (load (path s "@/native"))))
-          (count-field "runs=" 100)
-          (count-field "mean_ns=" (/ (- end-time start-time) 100))))
-      (return unit)))
+      (let end-time (clock))
+      (need (> end-time start-time) "ISA time")
+      (count-field "native_bytes=" (len (load (path s "@/native"))))
+      (count-field "runs=" 100)
+      (count-field "mean_ns=" (/ (- end-time start-time) 100)))
+    (return unit))
 
-  (fn differential (params (s (ref Launch))) unit
+  (fn differential ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
 
-    (body
-      (canonical s "test/blade/compiler/diff_fuzz.blade")
-      (build-image s "build/blade_rel build test/blade/compiler/diff_fuzz.blade"
-        "@/gen")
-      (let (mut runs) (type u64 0))
-      (let (mut verifications) (type u64 0))
-      (let (mut functions) (type u64 0))
-      (for batch 0 8
-        (body
-          (execute s (args "@/gen" (number batch)) 0)
-          (save (path s "@/raw") s.output)
-          (execute s "build/blade_rel fmt @/raw" 0)
-          (save (path s "@/batch") s.output)
-          (canonical s "@/batch")
-          (let (mut declarations) (type u64 0))
-          (let (mut rows) (type Cursor (Cursor s.output)))
-          (while (> (len rows.data) 0)
-            (decreases (len rows.data))
+    (canonical s "test/blade/compiler/diff_fuzz.blade")
+    (build-image s "build/blade_rel build test/blade/compiler/diff_fuzz.blade" "@/gen")
+    (let (mut runs) (type u64 0))
+    (let (mut verifications) (type u64 0))
+    (let (mut functions) (type u64 0))
+    (for batch 0 8
+      (execute s (args "@/gen" (number batch)) 0)
+      (save (path s "@/raw") s.output)
+      (execute s "build/blade_rel fmt @/raw" 0)
+      (save (path s "@/batch") s.output)
+      (canonical s "@/batch")
+      (let (mut declarations) (type u64 0))
+      (let (mut rows) (type Cursor (Cursor s.output)))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (let line (split (ref rows) 10))
+        (when
+          (and
+            (> (len line) 8)
+            (== (find line "  (fn fn") 0)
+            (>= (at line 8) 48)
+            (<= (at line 8) 57))
+          (set! declarations (+ declarations 1))))
+
+      (require s (== declarations 128) "generated function count")
+      (set! functions (+ functions declarations))
+      (let (mut expected) (type (slice u8) ""))
+      (for tier 0 4
+        (let command
+          (select
+            (< tier 2)
+            (select (== tier 0) "build/blade1 --internal-dev" "build/blade_rel build")
+            (select
+              (== tier 2) "build/blade_rel --internal-release"
+              "build/blade_rel trace")))
+        (let image (select (== tier 0) "@/dev" "@/other"))
+        (build-image s (args command "@/batch") image)
+        (cond
+          (on (< tier 2)
             (body
-              (let line (split (ref rows) 10))
-              (when
-                (and
-                  (> (len line) 8)
-                  (== (find line "  (fn fn") 0)
-                  (>= (at line 8) 48)
-                  (<= (at line 8) 57))
-                (body
-                  (set! declarations (+ declarations 1))))))
-
-          (require s (== declarations 128) "generated function count")
-          (set! functions (+ functions declarations))
-          (let (mut expected) (type (slice u8) ""))
-          (for tier 0 4
+              (verify-both s image 0)
+              (set! verifications (+ verifications 2))))
+          (on (or (== tier 3) (< batch 3) (== batch 6))
             (body
-              (let command
-                (select
-                  (< tier 2)
-                  (select
-                    (== tier 0) "build/blade1 --internal-dev" "build/blade_rel build")
-                  (select
-                    (== tier 2) "build/blade_rel --internal-release"
-                    "build/blade_rel trace")))
-              (let image (select (== tier 0) "@/dev" "@/other"))
-              (build-image s (args command "@/batch") image)
-              (cond
-                (on (< tier 2)
-                  (body
-                    (verify-both s image 0)
-                    (set! verifications (+ verifications 2))))
-                (on (or (== tier 3) (< batch 3) (== batch 6))
-                  (body
-                    (execute s (args "build/blade_rel verify" image) 0)
-                    (set! verifications (+ verifications 1))))
-                (body
-                  (need
-                    (not (same (load (path s "@/dev")) (load (path s image))))
-                    "missing tuned changes")))
-              (execute s image 0)
-              (when (== tier 0) (body (set! expected (join s.output ""))))
-              (require s
-                (and (== (len s.output) 17) (same s.output expected))
-                "differential run")
-              (set! runs (+ runs 1))))))
+              (execute s (args "build/blade_rel verify" image) 0)
+              (set! verifications (+ verifications 1))))
+          (body
+            (need
+              (not (same (load (path s "@/dev")) (load (path s image))))
+              "missing tuned changes")))
+        (execute s image 0)
+        (when (== tier 0) (set! expected (join s.output "")))
+        (require s
+          (and (== (len s.output) 17) (same s.output expected)) "differential run")
+        (set! runs (+ runs 1))))
 
-      (count-field "diff_batches=" 8)
-      (count-field "diff_functions=" functions)
-      (count-field "diff_runs=" runs)
-      (return (count-field "diff_verifications=" verifications))))
+    (count-field "diff_batches=" 8)
+    (count-field "diff_functions=" functions)
+    (count-field "diff_runs=" runs)
+    (return (count-field "diff_verifications=" verifications)))
 
-  (fn frontend (params (s (ref Launch))) unit
+  (fn frontend ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
 
-    (body
-      (canonical s "test/blade/compiler/frontend_fuzz.blade")
-      (build-image s
-        "build/blade_rel build src/lex.blade src/parse.blade src/fmt.blade src/check.blade src/diag.blade src/manifest.blade src/normalize.blade src/std/encoding/bytes.blade test/blade/compiler/frontend_fuzz.blade"
-        "@/fuzz")
-      (execute s "@/fuzz --manifest plan.blade --all-rows" 0)
-      (require s
-        (same s.output "frontend_valid=10240 frontend_invalid=30720\n")
-        "frontend fuzz totals")
-      (let _ (write 1 s.output))
-      (let (mut cases)
-        (type Cursor
-          (Cursor
-            "0 1 2 3 10232 10233 4 10239 limit malformed truncated deep overflow hex")))
-      (let (mut controls) (type u64 0))
-      (while (> (len cases.data) 0)
-        (decreases (len cases.data))
+    (canonical s "test/blade/compiler/frontend_fuzz.blade")
+    (build-image s
+      "build/blade_rel build src/lex.blade src/parse.blade src/fmt.blade src/check.blade src/diag.blade src/manifest.blade src/normalize.blade src/std/encoding/bytes.blade test/blade/compiler/frontend_fuzz.blade"
+      "@/fuzz")
+    (execute s "@/fuzz --manifest plan.blade --all-rows" 0)
+    (require s
+      (same s.output "frontend_valid=10240 frontend_invalid=30720\n")
+      "frontend fuzz totals")
+    (let _ (write 1 s.output))
+    (let (mut cases)
+      (type Cursor
+        (Cursor
+          "0 1 2 3 10232 10233 4 10239 limit malformed truncated deep overflow hex")))
+    (let (mut controls) (type u64 0))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let id (next-item (ref cases)))
+      (execute s (args "@/fuzz" id) 0)
+      (save (path s "@/case") s.output)
+      (cond
+        (on (< controls 6)
+          (body
+            (when (< controls 2)
+              (save (path s (select (== controls 0) "@/a.blade" "@/b.blade")) s.output))
+            (execute s "build/blade_rel audit --strict @/case" 0)
+            (require s (has s.output "ensures [proved] (== result 0)") id)
+            (build-image s "build/blade_rel build --nonfunc @/case" "@/program")
+            (execute s "@/program" 0)))
+        (on (< controls 8)
+          (body
+            (execute s "build/blade_rel audit --strict --manifest @/case --all-rows" 0)
+            (require s
+              (and
+                (exact-line s.output (path s "source Probe @/a.blade"))
+                (exact-line s.output (path s "source Probe @/b.blade"))) id)))
+        (on (same id "limit")
+          (body
+            (execute s "build/blade_rel fmt @/case" 0)
+            (require s (> (len s.output) 0) "empty format output")
+            (save (path s "@/once") s.output)
+            (canonical s "@/once")))
         (body
-          (let id (next-item (ref cases)))
-          (execute s (args "@/fuzz" id) 0)
-          (save (path s "@/case") s.output)
-          (cond
-            (on (< controls 6)
-              (body
-                (when (< controls 2)
-                  (body
-                    (save
-                      (path s (select (== controls 0) "@/a.blade" "@/b.blade"))
-                      s.output)))
-                (execute s "build/blade_rel audit --strict @/case" 0)
-                (require s (has s.output "ensures [proved] (== result 0)") id)
-                (build-image s "build/blade_rel build --nonfunc @/case" "@/program")
-                (execute s "@/program" 0)))
-            (on (< controls 8)
-              (body
-                (execute s "build/blade_rel audit --strict --manifest @/case --all-rows"
-                  0)
-                (require s
-                  (and
-                    (exact-line s.output (path s "source Probe @/a.blade"))
-                    (exact-line s.output (path s "source Probe @/b.blade"))) id)))
-            (on (same id "limit")
-              (body
-                (execute s "build/blade_rel fmt @/case" 0)
-                (require s (> (len s.output) 0) "empty format output")
-                (save (path s "@/once") s.output)
-                (canonical s "@/once")))
-            (body
-              (let code (select (or (same id "overflow") (same id "hex")) 14 3))
-              (execute s "build/blade_rel audit --strict @/case" code)
-              (execute s "build/blade_rel build --nonfunc @/case -o @/bad" code)
-              (no-output s (path s "@/bad"))))
-          (set! controls (+ controls 1))))
+          (let code (select (or (same id "overflow") (same id "hex")) 14 3))
+          (execute s "build/blade_rel audit --strict @/case" code)
+          (execute s "build/blade_rel build --nonfunc @/case -o @/bad" code)
+          (no-output s (path s "@/bad"))))
+      (set! controls (+ controls 1)))
 
-      (return (count-field "frontend_fuzz_controls=" controls))))
+    (return (count-field "frontend_fuzz_controls=" controls)))
 
-  (fn kernel-report (params (output (slice u8))) unit
+  (fn kernel-report ((output (slice u8))) unit
     (uses linux (read output))
     (bounds (stack 65536) (heap 8192) (steps 1152921504606846976))
 
-    (body
-      (let (mut rows) (type Cursor (Cursor output)))
-      (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
-      (need
-        (and (== (len rows.data) 0) (== (find output "\n") (- (len output) 1)))
-        "kernel report lines")
-      (let (mut names)
-        (type Cursor
-          (Cursor
-            "fuzz_proofs fuzz_words fuzz_false_goals fuzz_rules fuzz_kinds fuzz_fingerprint")))
-      (for i 0 6
-        (body
-          (let key (next-item (ref names)))
-          (let (mut item) (type Cursor (Cursor (split (ref row) 32))))
-          (need (same key (split (ref item) 61)) key)
-          (need (> (len item.data) 0) key)
-          (when (< i 3) (body (need (!= (at item.data 0) 48) key)))
-          (when (== i 3) (body (need (same item.data "766") key)))
-          (when (== i 4) (body (need (same item.data "262142") key)))
-          (for j 0 (len item.data)
-            (body
-              (let b (at item.data j))
-              (need (and (>= b 48) (<= b 57)) key)))))
+    (let (mut rows) (type Cursor (Cursor output)))
+    (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
+    (need
+      (and (== (len rows.data) 0) (== (find output "\n") (- (len output) 1)))
+      "kernel report lines")
+    (let (mut names)
+      (type Cursor
+        (Cursor
+          "fuzz_proofs fuzz_words fuzz_false_goals fuzz_rules fuzz_kinds fuzz_fingerprint")))
+    (for i 0 6
+      (let key (next-item (ref names)))
+      (let (mut item) (type Cursor (Cursor (split (ref row) 32))))
+      (need (same key (split (ref item) 61)) key)
+      (need (> (len item.data) 0) key)
+      (when (< i 3) (need (!= (at item.data 0) 48) key))
+      (when (== i 3) (need (same item.data "766") key))
+      (when (== i 4) (need (same item.data "262142") key))
+      (for j 0 (len item.data)
+        (let b (at item.data j))
+        (need (and (>= b 48) (<= b 57)) key)))
 
-      (need (!= (at output (- (len output) 2)) 32) "trailing space")
-      (return (end-fields row.data))))
+    (need (!= (at output (- (len output) 2)) 32) "trailing space")
+    (return (end-fields row.data)))
 
-  (fn twin-runs (params (s (ref Launch)) (stress bool)) unit
+  (fn twin-runs ((s (ref Launch)) (stress bool)) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
 
-    (body
-      (let file
-        (select stress "test/blade/stdlib/std_stress.blade"
-          "test/blade/compiler/kernel_fuzz.blade"))
-      (canonical s file)
-      (let inputs
-        (args
-          (select stress
-            "src/std/system/linux.blade src/std/encoding/io.blade src/std/system/fd_io.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade src/std/crypto/chacha20.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade"
-            (args middle
-              "src/vcgen.blade src/kernel.blade src/solver.blade test/blade/support.blade"))
-          file))
-      (execute s (args "build/blade_rel core" (select stress inputs file)) 0)
-      (let (mut expected) (type (slice u8) ""))
-      (for i 0 2
-        (body
-          (let compiler (select (and stress (== i 0)) dev release))
-          (let mode (select (== i 0) "dev" "release"))
-          (build-image s
-            (args compiler (args (join "--internal-" mode) inputs)) "@/image")
-          (execute s "@/image" 0)
-          (when stress
-            (body
-              (let _ (write 1 (args mode s.errors)))))
-          (when (== i 0) (body (set! expected (join s.output ""))))
-          (require s (same expected s.output) "different transcripts")))
+    (let file
+      (select stress "test/blade/stdlib/std_stress.blade"
+        "test/blade/compiler/kernel_fuzz.blade"))
+    (canonical s file)
+    (let inputs
+      (args
+        (select stress
+          "src/std/system/linux.blade src/std/encoding/io.blade src/std/system/fd_io.blade src/std/core/ct.blade src/std/crypto/sha256.blade src/std/crypto/hmac.blade src/std/crypto/chacha20.blade src/std/collections/slab.blade src/std/collections/ring.blade src/std/collections/sort.blade"
+          (args middle
+            "src/vcgen.blade src/kernel.blade src/solver.blade test/blade/support.blade"))
+        file))
+    (execute s (args "build/blade_rel core" (select stress inputs file)) 0)
+    (let (mut expected) (type (slice u8) ""))
+    (for i 0 2
+      (let compiler (select (and stress (== i 0)) dev release))
+      (let mode (select (== i 0) "dev" "release"))
+      (build-image s (args compiler (args (join "--internal-" mode) inputs)) "@/image")
+      (execute s "@/image" 0)
+      (when stress
+        (let _ (write 1 (args mode s.errors))))
+      (when (== i 0) (set! expected (join s.output "")))
+      (require s (same expected s.output) "different transcripts"))
 
-      (if stress
-        (body
-          (let (mut transcript) (type Cursor (Cursor expected)))
-          (let count (split (ref transcript) 10))
-          (need (and (> (len count) 0) (!= (at count 0) 48)) "missing stress count")
-          (count-field "stress_cases=" (decimal count))
-          (count-field "transcript_bytes=" (len expected)))
-        (body
-          (kernel-report expected)
-          (let _ (write 1 expected))))
-      (return unit)))
+    (if stress
+      (body
+        (let (mut transcript) (type Cursor (Cursor expected)))
+        (let count (split (ref transcript) 10))
+        (need (and (> (len count) 0) (!= (at count 0) 48)) "missing stress count")
+        (count-field "stress_cases=" (decimal count))
+        (count-field "transcript_bytes=" (len expected)))
+      (body
+        (kernel-report expected)
+        (let _ (write 1 expected))))
+    (return unit))
 
-  (fn generated-checks (params (s (ref Launch)) (suite (slice u8)) (node (slice u8)))
-    bool
+  (fn generated-checks ((s (ref Launch)) (suite (slice u8)) (node (slice u8))) bool
     (uses linux (write s) (read suite node))
     (bounds (stack 786432) (heap 1006632960) (steps 18446744073709551615))
 
-    (body
-      (cond
-        (on (or (same suite "isa") (same suite "isa_bench"))
-          (body
-            (isa s (same suite "isa_bench"))))
-        (on (same suite "frontend_fuzz") (body (frontend s)))
-        (on (same suite "diff_fuzz")
-          (body
-            (differential s)
-            (feature-fuzz s node)))
-        (on (same suite "std_stress") (body (twin-runs s true)))
-        (on (same suite "kernel_fuzz") (body (twin-runs s false)))
+    (cond
+      (on (or (same suite "isa") (same suite "isa_bench"))
         (body
-          (return false)))
-      (return true))))
+          (isa s (same suite "isa_bench"))))
+      (on (same suite "frontend_fuzz") (body (frontend s)))
+      (on (same suite "diff_fuzz")
+        (body
+          (differential s)
+          (feature-fuzz s node)))
+      (on (same suite "std_stress") (body (twin-runs s true)))
+      (on (same suite "kernel_fuzz") (body (twin-runs s false)))
+      (body
+        (return false)))
+    (return true)))
