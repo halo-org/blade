@@ -563,12 +563,29 @@
       (when (!= length want.used) (body (return (Comparison want.used length))))
       (let got (bytes (window data 0 want.used) (window wire 0 length)))
       (when (!= got.expected got.actual) (body (return got)))
+      (return (check-responses (window values 0 count) (window wire 0 length)))))
+
+  (fn check-payload (params (expected RespValue) (actual (slice u8))) Comparison
+    (uses (read expected actual))
+
+    (body
+      (return (bytes expected.data actual))))
+
+  (fn check-responses (params (values (slice RespValue)) (wire (slice u8))) Comparison
+    (uses (read values wire))
+
+    (body
+      (let count (len values))
+      (assert (> count 0))
+      (assert (<= count 9))
+      (let n (- count 1))
+      (let length (len wire))
       (let (mut r) (type RespReader (resp-init)))
       (let (mut pos) (type u64 0))
       (for j 0 count
         (body
           (let expected (at values j))
-          (let consumed (resp-read (ref r) (window wire pos (- length pos)) true))
+          (let consumed (resp-read (mut-ref r) (window wire pos (- length pos)) true))
           (let actual (resp-event (ref r)))
           (when (!= actual.kind expected.kind)
             (body
@@ -590,11 +607,11 @@
             (body
               (return (Comparison (- consumed actual.start) actual.size))))
           (let part
-            (bytes expected.data (window wire (+ pos actual.start) actual.size)))
+            (check-payload expected (window wire (+ pos actual.start) actual.size)))
           (when (!= part.expected part.actual) (body (return part)))
           (set! pos (+ pos consumed))))
 
-      (let used (resp-read (ref r) "" true))
+      (let used (resp-read (mut-ref r) "" true))
       (when (!= used 0) (body (return (Comparison 0 used))))
       (let final (resp-event (ref r)))
       (when (!= final.kind RespKind.Done)
@@ -988,13 +1005,21 @@
       (when (== op 6) (body (return "\"\\\"\"")))
       (return "\"\\\\\"")))
 
+  (fn emit-token (params (op u64) (buf (mut-slice u8))) u64
+    (uses (write buf))
+
+    (body
+      (let (mut src) (type Text (Text buf 0)))
+      (add (ref src) (sexpr-token op))
+      (return src.used)))
+
   (fn forms (params (trace (slice u64))) Comparison
     (uses (read trace))
 
     (body
       (let (mut r) (type SexprReader (sexpr-reader 1 7)))
       (let (mut e) (type SexprEvent))
-      (let open (sexpr-next (ref r) "(" false (ref e)))
+      (let open (sexpr-next (mut-ref r) "(" false (mut-ref e)))
       (when (!= open SexprKind.Open)
         (body
           (return (Comparison (u64 SexprKind.Open) (u64 open)))))
@@ -1004,15 +1029,12 @@
       (for i 0 n
         (body
           (let op (at trace i))
-          (let token (sexpr-token op))
           (let (mut buf) (type (array u8 5)))
-          (let (mut src) (type Text (Text buf 0)))
-          (add (ref src) token)
-          (let size (len token))
+          (let size (u64 (emit-token op buf)))
           (assert (<= size 5))
           (for j 0 size
             (body
-              (let more (sexpr-next (ref r) (window buf j 1) false (ref e)))
+              (let more (sexpr-next (mut-ref r) (window buf j 1) false (mut-ref e)))
               (when (!= more SexprKind.More)
                 (body
                   (return (Comparison (u64 SexprKind.More) (u64 more)))))
@@ -1024,7 +1046,7 @@
 
           (let comment ";)\n")
           (let wanted (select (< op 3) SexprKind.Atom SexprKind.String))
-          (let got (sexpr-next (ref r) comment false (ref e)))
+          (let got (sexpr-next (mut-ref r) comment false (mut-ref e)))
           (when (!= got wanted) (body (return (Comparison (u64 wanted) (u64 got)))))
           (when (!= e.kind wanted)
             (body
@@ -1035,30 +1057,35 @@
           (when (!= e.end end) (body (return (Comparison end e.end))))
           (let cursor (sexpr-position (ref r)))
           (when (!= cursor.offset end) (body (return (Comparison end cursor.offset))))
-          (let skip (sexpr-next (ref r) comment false (ref e)))
+          (let skip (sexpr-next (mut-ref r) comment false (mut-ref e)))
           (when (!= skip SexprKind.More)
             (body
               (return (Comparison (u64 SexprKind.More) (u64 skip)))))
           (set! begin (+ end (len comment)))))
 
-      (let close (sexpr-next (ref r) ")" true (ref e)))
+      (let close (sexpr-next (mut-ref r) ")" true (mut-ref e)))
       (when (!= close SexprKind.Close)
         (body
           (return (Comparison (u64 SexprKind.Close) (u64 close)))))
       (when (!= e.begin begin) (body (return (Comparison begin e.begin))))
       (when (!= e.end (+ begin 1)) (body (return (Comparison (+ begin 1) e.end))))
       (when (!= e.depth 0) (body (return (Comparison 0 e.depth))))
-      (let done (sexpr-next (ref r) "" true (ref e)))
+      (let done (sexpr-next (mut-ref r) "" true (mut-ref e)))
       (when (!= done SexprKind.Done)
         (body
           (return (Comparison (u64 SexprKind.Done) (u64 done)))))
-      (sexpr-init (ref r) 1)
+      (sexpr-init (mut-ref r) 1)
       (let quoted (and (> n 0) (>= (at trace 0) 3)))
-      (let malformed (select quoted "\"\\z" "x\""))
       (let problem (select quoted SexprKind.BadEscape SexprKind.MissingSeparator))
-      (let bad (sexpr-next (ref r) malformed true (ref e)))
+      (let bad
+        (select quoted
+          (sexpr-next (mut-ref r) "\"\\z" true (mut-ref e))
+          (sexpr-next (mut-ref r) "x\"" true (mut-ref e))))
       (when (!= problem bad) (body (return (Comparison (u64 problem) (u64 bad)))))
-      (return (Comparison (u64 problem) (u64 (sexpr-next (ref r) "()" true (ref e)))))))
+      (return
+        (Comparison
+          (u64 problem)
+          (u64 (sexpr-next (mut-ref r) "()" true (mut-ref e)))))))
 
   (struct Markup
     (raw (slice u8))
