@@ -1,0 +1,29 @@
+#ifndef BLADE_REF_STDLIB_H
+#define BLADE_REF_STDLIB_H
+
+#include "../bench.h"
+
+/* The driver calls these across translation units. Even on constant input,
+   each iteration must parse the data or write the full output buffer. */
+size_t csv_field(const uint8_t *s, size_t n, uint8_t out[128], size_t *written, int row);
+size_t json_events(const uint8_t *s, size_t n, uint64_t *hash);
+size_t resp_bulk(const uint8_t *s, size_t n, size_t *start, size_t *bytes);
+size_t scalar_count(const uint8_t *s, size_t n);
+
+size_t pack(const uint8_t *s, size_t n, uint8_t *out, size_t capacity);
+size_t unpack(const uint8_t *s, size_t n, uint8_t *out, size_t capacity);
+void init_tables(void);
+void test_kernels(void);
+typedef uint64_t sum_fn(const uint8_t *s, size_t n);
+sum_fn crc32_ieee, crc32c, adler32, fnv1a64;
+typedef int codec(const uint8_t *s, size_t n, uint8_t *out, size_t size);
+codec hex_encode, hex_decode, base64_encode, base64_decode;
+
+void sha256_bytes(const uint8_t *s, size_t n, uint8_t out[32]);
+void blake2s(const uint8_t key[32], const uint8_t *s, size_t n, uint8_t out[32]);
+void chacha20(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *s,
+              size_t n, uint8_t *out);
+void seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t *s,
+          size_t n, uint8_t *out, uint8_t tag[16]);
+
+#endif

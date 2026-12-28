@@ -1,0 +1,189 @@
+(module StdlibReport
+  (export main)
+  (import BenchControl Process NativeTest BootFiles)
+
+  (const Names
+    (slice u8)
+    "csv json resp utf8 lz77-pack lz77-unpack crc32 crc32c adler32 fnv1a64 hex-encode hex-decode base64-encode base64-decode sha256 blake2s chacha20 chacha20-poly1305")
+
+  (const ParserEnd u64 4)
+
+  (const EncodeEnd u64 14)
+
+  (struct Samples
+    (blade (array u64 101))
+    (gcc (array u64 101))
+    (ratio (array u64 101)))
+
+  (fn median ((times (mut-slice u64))) u64
+    (uses (write times))
+    (bounds (stack 256) (steps 1099511627776))
+
+    (let n (len times))
+    (assert (and (> n 0) (<= n 101)))
+    (for i 1 n
+      (let sample (at times i))
+      (let (mut j) (type u64 i))
+      (while (and (> j 0) (> (at times (- j 1)) sample))
+        (decreases j)
+        (set! (at times j) (at times (- j 1)))
+        (set! j (- j 1)))
+
+      (set! (at times j) sample))
+
+    (return (/ (+ (at times (/ (- n 1) 2)) (at times (/ n 2))) 2)))
+
+  (fn sample ((row (ref Samples)) (index u64) (blade u64) (gcc u64)) unit
+    (uses linux (write row))
+    (bounds (stack 1024) (steps 1099511627776))
+
+    (need
+      (and (> gcc 0) (<= gcc 1000000000000) (> blade 0) (<= blade 1000000000000))
+      "invalid interval")
+    (when (> index 0)
+      (let i (- index 1))
+      (set! (at row.blade i) blade)
+      (set! (at row.gcc i) gcc)
+      (set! (at row.ratio i) (/ (+ (* gcc 1000000) (/ blade 2)) blade)))
+    (return unit))
+
+  (fn render ((out (ref Text)) (row (ref Samples)) (n u64) (units u64)) unit
+    (uses linux (write out row))
+    (bounds (stack 32768) (heap 4096) (steps 1152921504606846976))
+
+    (let blade (median (window row.blade 0 n)))
+    (let gcc (median (window row.gcc 0 n)))
+    (add out " blade_ns=")
+    (add-number out blade)
+    (add out " gcc_ns=")
+    (add-number out gcc)
+    (add out " blade_Bps=")
+    (add-number out (/ (* units 1000000000) blade))
+    (add out " gcc_Bps=")
+    (add-number out (/ (* units 1000000000) gcc))
+    (add out " speedup=")
+    (let scaled (median (window row.ratio 0 n)))
+    (add-number out (/ scaled 1000000))
+    (add out ".")
+    (return (add out (rest (number (+ 1000000 (% scaled 1000000))) 1))))
+
+  (fn matching
+    ((data (slice u8)) (name (slice u8)) (hash (slice u8)) (units u64) (sexpr bool)) u64
+    (uses linux (read data name hash))
+    (bounds (stack 32768) (heap 33554432) (steps 1152921504606846976))
+
+    (let key (join (select sexpr (join "(workload " name) name) " "))
+    (let prefix
+      (join
+        (select sexpr "(checksum " "checksum=")
+        (join hash (select sexpr ") (elapsed-ns " " ns="))))
+    (let (mut input) (type Cursor (Cursor data)))
+    (let (mut ns) (type u64 0))
+    (while (> (len input.data) 0)
+      (decreases (len input.data))
+      (let line (split (ref input) 10))
+      (when (starts line key)
+        (let fields (rest line (len key)))
+        (when (or (!= ns 0) (not (starts fields prefix))) (return 0))
+        (let (mut tail) (type Cursor (Cursor (rest fields (len prefix)))))
+        (set! ns (decimal (split (ref tail) (select sexpr (u8 41) (u8 32)))))
+        (when (== ns 0) (return 0))
+        (let rate (number (/ (* units 1000000000) ns)))
+        (let expected
+          (select sexpr
+            (join " (bytes-per-second " (join rate "))"))
+            (join "bytes-per-second=" rate)))
+        (when (not (same tail.data expected)) (return 0))))
+
+    (return ns))
+
+  (fn controls () unit
+    (uses linux)
+    (bounds (stack 65536) (heap 268435456) (steps 18446744073709551615))
+
+    (let line "x checksum=0xfedcba9876543210 ns=10 bytes-per-second=200000000\n")
+    (let hash "0xfedcba9876543210")
+    (need (== (matching line "x" hash 2 false) 10) "valid row")
+    (need (== (matching line "x" "0xfedcba9876543211" 2 false) 0) "wrong checksum")
+    (need (== (matching line "y" hash 2 false) 0) "missing row")
+    (need (== (matching line "x" hash 3 false) 0) "wrong byte count")
+    (need (== (matching (join line line) "x" hash 2 false) 0) "duplicate row")
+    (let crypto
+      "(workload y (checksum 0x12) (elapsed-ns 20) (bytes-per-second 100000000))\n")
+    (need (== (matching crypto "y" "0x12" 2 true) 20) "crypto row")
+    (need (== (matching crypto "y" "0x1" 2 true) 0) "truncated crypto checksum")
+    (let (mut samples) (type Samples))
+    (let row (ref samples))
+    (sample row 0 999 999)
+    (sample row 1 10 40)
+    (sample row 2 20 10)
+    (sample row 3 100 25)
+    (let out (text 256))
+    (render (ref out) row 3 2)
+    (need
+      (same
+        (bytes (ref out))
+        " blade_ns=20 gcc_ns=25 blade_Bps=100000000 gcc_Bps=80000000 speedup=0.500000")
+      "expected median of paired ratios")
+    (return unit))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 2147483648) (steps 18446744073709551615))
+
+    (need (== (argc) 4) "use bench/ref_c/stdlib.sh")
+    (controls)
+    (let dir (argv 1))
+    (let n (decimal (argv 2)))
+    (need (<= n 101) "too many pairs")
+    (let (mut session) (type Launch))
+    (let s (ref session))
+    (start s (join dir "/work"))
+    (let gcc (join dir "/gcc"))
+    (let (mut rows) (type (array Samples 18)))
+    (let result (text 8192))
+    (let out (ref result))
+    (when (> n 0)
+      (add out "compiler=gcc-O3 cpu=")
+      (add out (argv 3))
+      (add out " warmup=1 pairs=")
+      (add-number out n)
+      (newline out))
+    (for i 0 (+ n 1)
+      (let gcc-first (== (& i 1) 0))
+      (let (mut ref-data) (type (slice u8) ""))
+      (when gcc-first (set! ref-data (run s gcc)))
+      (let parsers (run s (join dir "/parsers")))
+      (let codecs (run s (join dir "/crypto_encode")))
+      (let crypto (run s (join dir "/crypto")))
+      (when (not gcc-first) (set! ref-data (run s gcc)))
+      (let (mut names) (type Cursor (Cursor Names)))
+      (let (mut refs) (type Cursor (Cursor ref-data)))
+      (for j 0 18
+        (let name (next-item (ref names)))
+        (let (mut c) (type Cursor (Cursor (split (ref refs) 10))))
+        (need (same name (next-item (ref c))) (args "expected C workload" name))
+        (let hash (next-item (ref c)))
+        (let elapsed (decimal (next-item (ref c))))
+        (let units (decimal c.data))
+        (need (and (> units 0) (<= units 1073741824)) "invalid byte count")
+        (let data
+          (select (< j ParserEnd) parsers (select (< j EncodeEnd) codecs crypto)))
+        (let ns (matching data name hash units (>= j EncodeEnd)))
+        (need (> ns 0) (args "Blade/GCC mismatch:" (args name hash)))
+        (let row (ref (at rows j)))
+        (sample row i ns elapsed)
+        (when (== i n)
+          (add out name)
+          (add out " checksum=")
+          (add out hash)
+          (add out " bytes=")
+          (add-number out units)
+          (when (> n 0) (render out row n units))
+          (newline out)))
+
+      (need
+        (and (== (len refs.data) 0) (== (len names.data) 0)) "unexpected workloads"))
+
+    (publish (bytes out))
+    (return 0)))
