@@ -1,7 +1,6 @@
 #!/bin/sh
 # Label self-compiled images only. Never execute an input ELF.
 set -eu
-export LC_ALL=C CDPATH=
 usage() {
     printf '%s\n' 'Usage: bench/profile_size.sh [BUILD|ELF] [--all]' \
         'Show the largest 20 Direct ELF functions, or all with --all.' \
@@ -9,9 +8,9 @@ usage() {
         'Sizes are file bytes. Code excludes the 120-byte ELF header and trailer.' \
         'IDs start at 1 in declaration order. Stack bounds are declared, not measured.'
 }
-case ${1:-} in -h|--help) usage; exit 0 ;; esac
 bin=build label_dir=build elf=
 case ${1:-} in
+    -h|--help) usage; exit 0 ;;
     ''|--all) ;;
     -*) usage >&2; exit 1 ;;
     *)
@@ -25,20 +24,17 @@ case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
 bench_root
 cc=$bin/blade_rel
 [ -x "$cc" ] || { echo "Run ./bootstrap.sh $label_dir first" >&2; exit 1; }
-workspace "$bin" profile
-"$cc" build --nonfunc bench/elf_profile.blade -o "$tmp/profile"
-"$cc" verify "$tmp/profile"
-if [ -n "$elf" ]; then
-    "$tmp/profile" "$elf" "$@"
-    exit 0
-fi
+check_workspace "$bin/profile.XXXXXXXX"
+"$cc" build --nonfunc bench/elf_profile.blade -o "$d/profile"
+"$cc" verify "$d/profile"
+if [ -n "$elf" ]; then "$d/profile" "$elf" "$@"; exit 0; fi
 
 # BLADETV1 has no names. Only label exact self-compiles, in declaration order.
 for mode in dev release; do
     case $mode in dev) image=$bin/blade1 ;; release) image=$cc ;; esac
-    "$cc" --internal-"$mode" src/*.blade -o "$tmp/self"
-    cmp "$image" "$tmp/self" >&2
-    "$tmp/profile" "$image" "$@" >"$tmp/$mode"
+    "$cc" --internal-"$mode" src/*.blade -o "$d/self"
+    cmp "$image" "$d/self" >&2
+    "$d/profile" "$image" "$@" >"$d/$mode"
 done
-build_control "$cc" "$tmp/report" bench/report_driver.blade
-"$tmp/report" labels "$label_dir" "$tmp/dev" "$tmp/release" "$@"
+build_control "$cc" "$d/report" bench/report_driver.blade
+"$d/report" labels "$label_dir" "$d/dev" "$d/release" "$@"

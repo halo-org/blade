@@ -6,16 +6,12 @@ set -eu
 case $0 in */*) . "${0%/*}/check_common.sh" ;; *) . ./check_common.sh ;; esac
 check_root
 case $#:${1:-} in
-    0:|1:--check) ;;
+    0:) ./test.sh --dst ;;
+    1:--check) exec ./test.sh --dst ;;
     *) echo 'usage: dst.sh [--check]' >&2; exit 1 ;;
 esac
-./test.sh --dst
-if [ "$#" = 1 ]; then exit 0; fi
-
-die() { printf 'dst: %s\n' "$*" >&2; exit 1; }
 . ./bench/metrics.sh
-cpu=${CPU:-auto}
-pin_cpu
-check_workspace build/dst-bench.XXXXXXXX
+tool=dst cpu=${CPU:-auto}
+prepare_benchmark dst-bench
 build_control build/blade_rel "$d/bench" bench/blade/lib/timing.blade bench/dst_driver.blade
 "$d/bench" "$d" "$cpu"
