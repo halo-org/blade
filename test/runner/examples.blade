@@ -394,6 +394,24 @@
           2 5)))
     (+ wc fizz meter))
 
+  (fn broker-stack
+    ((s (ref Launch)) (src Source) (i u64) (inputs (slice u8)) (peaks (slice u8))) unit
+    (uses linux (write s) (read src inputs peaks))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (lower s src i "stack")
+    (build-image s (args "build/blade1 --internal-dev --nonfunc" inputs) "@/small")
+    (let status (invoke s "build/blade1 verify @/small" false))
+    (need (or (== status 0) (== status 8)) "broker dev stack check")
+    (verify-both s "@/small" status)
+    (let tuned (args "build/blade_rel --internal-release --nonfunc" inputs))
+    (when (== status 8)
+      (require s (has s.errors "CFG peak requires") "broker dev stack refusal")
+      (compact-cut s peaks src i tuned))
+    (build-image s tuned "@/small")
+    (verify-both s "@/small" 8)
+    (require s (has s.errors "CFG peak requires") (spelling src (+ i 1))))
+
   (fn app-prices ((s (ref Launch)) (file (slice u8)) (files (slice u8))) u64
     (uses linux (write s) (read file files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -410,9 +428,13 @@
       (when (== (at src.nodes i kind) Tok.Fn)
         (price s src i inputs "steps" false)
         (price s src i inputs "steps" true)
-        (price s src i inputs "stack" false)
-        (compact-cut s peaks src i command)
-        (reject s command 8 "declared stack bound exceeded")
+        (if (starts file "examples/mux_broker/")
+          (body
+            (broker-stack s src i inputs peaks))
+          (body
+            (price s src i inputs "stack" false)
+            (compact-cut s peaks src i command)
+            (reject s command 8 "declared stack bound exceeded")))
         (set! cuts (+ cuts 4))))
 
     (need (== cuts (* 4 (lines src.data ") (heap 0) (steps "))) file)
@@ -770,6 +792,103 @@
         "(window raw 23 64)")
       (replay-fault s cc memory service "serve" "(timely start now)" "(timely now now)")
       (set! count (+ count 15)))
+
+    (+ count 5))
+
+  (fn broker-denied ((s (ref Launch)) (input (slice u8))) unit
+    (uses linux (write s) (read input))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s "/bin/sh @/run-broker @/broker @/key" input 1)
+    (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "broker rejected"))
+
+  (fn mux-broker ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/mux_broker/linux.blade")
+    (let core "examples/mux_broker/logic.blade")
+    (let service "examples/mux_broker/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/mux_broker/replay.blade"))
+    (app-audit s native "Broker" "" 22)
+    (app-audit s memory "Broker" "" 21)
+    (let view (audit-pair s (args "audit" memory)))
+    (need (not (has view "linux")) "ambient broker replay I/O")
+    (let (mut rows) (Cursor (rest view (find view "pure Broker "))))
+    (let closure (split (ref rows) 10))
+    (need
+      (and
+        (has closure "Mux.mux-step")
+        (has closure "Mux.mux-send")
+        (has closure "ByteRings.ring-write")) "pure broker routing")
+    (need
+      (and (has view "module AeadStream\n") (has view "module MemHost\n"))
+      "broker dependencies")
+    (let (mut count) (app-budgets s "examples/mux_broker" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/mux_broker" entry native memory)))
+    (need (>= count 145) "missing broker cost controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let (mut status)" "(let _ (mmap 1)) (let (mut status)"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut packet)" "(let _ (argc)) (let (mut packet)"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Broker.deliver: argc")
+    (let sample
+      (hex-bytes
+        "1a00000001000000432eadc7745eb720f93e72db9d1d3832731b8194b6783f925dfd39eda39be95fd8cececcee06d8c86b4d"))
+    (let key
+      (hex-bytes "3412edfe00000000000000000000000000000000000000000000000000000000"))
+    (let reply
+      (hex-bytes
+        "0c00000001000000add604940a3ee18ef1eb0e78e867cc688232379a5c9a79254de96244"))
+    (let altered (join (window sample 0 49) "N"))
+    (let torn
+      (hex-bytes
+        "10000000010000009e1fc8636b7c60545ca047dc4c91c3dcba6bae24fc55304332d208ed5173b381"))
+    (store s "@/run-broker" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/run-broker @/broker @/key")
+    (let blocked "/bin/sh @/run-broker @/blocked @/key")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/broker")
+      (store s "@/key" (window key 0 31))
+      (broker-denied s sample)
+      (store s "@/key" (join key "x"))
+      (broker-denied s sample)
+      (store s "@/key" (repeat-text "0" 32))
+      (broker-denied s sample)
+      (store s "@/key"
+        (hex-bytes "dd00000000000000000000000000000000000000000000000000000000000000"))
+      (broker-denied s torn)
+      (store s "@/key" key)
+      (expect s cmd sample reply)
+      (broker-denied s "")
+      (broker-denied s altered)
+      (broker-denied s (window sample 0 49))
+      (broker-denied s (join sample "x"))
+      (broker-denied s (repeat-text "0" 217))
+      (closed-stream s cmd sample)
+      (blocked-adapter s cc native entry "(read 3 (window key used room))" blocked
+        sample "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked sample "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked sample "" "")
+      (validated s cc memory "@/broker-replay")
+      (quiet s "@/broker-replay" 0)
+      (replay-fault s cc memory core "deliver" "(== (at topics i) (at message 0))"
+        "(!= (at topics i) (at message 0))")
+      (replay-fault s cc memory core "dispatch" "(at data 1)" "(at data 0)")
+      (replay-fault s cc memory service "authenticate"
+        "mux-broker/v1/request/0000000000" "mux-broker/v1/replies/0000000000")
+      (replay-fault s cc memory service "serve" "(timely start now)" "(timely now now)")
+      (set! count (+ count 21)))
 
     (+ count 5))
 
@@ -1673,6 +1792,8 @@
       "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
     (prepare-guide s "dns_filter" 2
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
+    (prepare-guide s "mux_broker" 3
+      "512 schedules|Replay exits silently with status 0|192 bytes")
     (prepare-guide s "noise_chat" 2
       "verified 4 messages|Replay exits silently with status 0")
     (prepare-guide s "webhook_relay" 3
@@ -1708,12 +1829,14 @@
     (need
       (same (fetch s "@/run-dns_filter/build/dns-log") "DENY\nB\nDENY\n")
       "DNS guide trace")
+    (run-guide s "mux_broker"
+      " 0c 00 00 00 01 00 00 00 ad d6 04 94 0a 3e e1 8e\n f1 eb 0e 78 e8 67 cc 68 82 32 37 9a 5c 9a 79 25\n 4d e9 62 44\n")
     (run-guide s "noise_chat" "verified 4 messages\n")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    36)
+    39)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1742,6 +1865,7 @@
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (cap-gateway s)))
     (set! checks (+ checks (webhook-relay s)))
+    (set! checks (+ checks (mux-broker s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks
       (+ checks
