@@ -32,6 +32,7 @@ replay the same logic with a console and clock in memory.
 | [HTTP status board](examples/status_app/README.md) | Post a message, then read it as JSON and HTML. |
 | [RESP key-value service](examples/resp_kv/README.md) | Send several commands in one stream. |
 | [WebSocket relay](examples/ws_relay/README.md) | Echo a message and send a copy to a subscriber. |
+| [DNS filter](examples/dns_filter/README.md) | Route a DNS question by client address. |
 
 ## Read a Blade program
 
