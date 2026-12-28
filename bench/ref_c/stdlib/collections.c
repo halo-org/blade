@@ -295,3 +295,20 @@ uint64_t filter_sum(const uint32_t *data, size_t n, uint32_t limit, uint64_t tot
         if (data[i] < limit) total += (uint32_t)(data[i]*3);
     return total;
 }
+
+uint64_t zip_sum(const uint32_t *xs, const uint32_t *ys, size_t n, uint64_t sum) {
+    for (size_t i = 0; i < n; ++i) sum += (uint32_t)(xs[i]*ys[i]);
+    return sum;
+}
+
+size_t partition_below(uint32_t *xs, size_t n, uint32_t limit) {
+    size_t count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (xs[i] < limit) {
+            uint32_t v = xs[i];
+            xs[i] = xs[count];
+            xs[count++] = v;
+        }
+    }
+    return count;
+}

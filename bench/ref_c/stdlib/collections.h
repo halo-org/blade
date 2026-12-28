@@ -44,6 +44,8 @@ int word_put(struct word_map *m, uint64_t key, uint64_t value);
 int word_get(const struct word_map *m, uint64_t key, uint64_t *value);
 int word_delete(struct word_map *m, uint64_t key);
 uint64_t filter_sum(const uint32_t *data, size_t n, uint32_t limit, uint64_t total);
+uint64_t zip_sum(const uint32_t *xs, const uint32_t *ys, size_t n, uint64_t sum);
+size_t partition_below(uint32_t *xs, size_t n, uint32_t limit);
 
 size_t cardinality(const uint64_t *words, size_t n);
 size_t first_free(const uint64_t *words, size_t n);
