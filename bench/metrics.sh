@@ -17,11 +17,16 @@ die() { printf '%s: %s\n' "$tool" "$*" >&2; exit 1; }
 
 bench_options() {
     bench_root
-    tool=$1 cpu=${CPU:-auto} previous= wasm=no; shift
-    for option do
-        if [ "$previous" = --cpu ]; then cpu=$option; fi
-        case $option in --wasm32) wasm=yes ;; -h|--help) help_page "${tool#run_}" ;; esac
-        previous=$option
+    tool=$1 cpu=${CPU:-auto} wasm=no; shift
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --cpu)
+                [ "$#" -ge 2 ] || die 'missing CPU number'
+                cpu=$2; shift ;;
+            --wasm32) wasm=yes ;;
+            -h|--help) help_page "${tool#run_}" ;;
+        esac
+        shift
     done
 }
 
@@ -30,6 +35,7 @@ pin_cpu() {
     case $cpu in
         auto)
             cpu=unpinned
+            [ -r /proc/self/status ] || return 0
             command -v taskset >/dev/null 2>&1 || return 0
             while read -r key list rest; do
                 [ "$key" = Cpus_allowed_list: ] || continue
