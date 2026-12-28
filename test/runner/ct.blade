@@ -226,8 +226,9 @@
       (t (ref Totals))
       (options (slice u8))
       (left (slice u8))
-      (right (slice u8))) u64
-    (uses linux (write s t) (read options left right))
+      (right (slice u8))
+      (stripe (slice u8))) u64
+    (uses linux (write s t) (read options left right stripe))
     (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
 
     (let (mut modes) (type Cursor (Cursor "dev release")))
@@ -243,7 +244,7 @@
       (when (> (len traced) 0)
         (need (same traced binary) "CT trace compilers disagree"))
       (set! traced binary)
-      (set! pairs (+ pairs (label-traces s image left right)))
+      (set! pairs (+ pairs (label-traces s image left right stripe)))
       (checked-image s t (args host "build") options 0))
 
     (return pairs))
@@ -279,17 +280,92 @@
 
     (return unit))
 
-  (fn labels ((s (ref Launch)) (t (ref Totals))) u64
+  (fn argument-roles
+    ((s (ref Launch))
+      (t (ref Totals))
+      (program (slice u8))
+      (marker (slice u8))
+      (data (slice u8))
+      (result (slice u8))) unit
+    (uses linux (write s t) (read program marker data result))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let source (load program))
+    (let imports "(import ")
+    (need (== (lines source imports) 1) program)
+    (let linked-source
+      (replace-bytes source (+ (find source imports) (len imports)) 0 "Lane "))
+    (need (== (exact-count linked-source marker) 1) program)
+    (let pos (+ (find linked-source marker) (len marker)))
+    (let value (join "(u64 " (join result ")")))
+    (let width (join "(len " (join data ")")))
+    (let lane "test/blade/ct/ct_verify_lane.blade")
+    (let options (args "--nonfunc --std" (args lane control)))
+    (for i 0 2
+      (let actuals (select (== i 0) (args value width) (args width value)))
+      (let call (join "\n    (let _ (transform 13 " (join (args actuals data) "))")))
+      (save (path s control) (replace-bytes linked-source pos 0 call))
+      (canonical s control)
+      (if (== i 0)
+        (body
+          (checked-image s t (compile-mode "dev") options 0)
+          (checked-image s t (compile-mode "release") options 0)
+          (checked-image s t "build/blade1 build" options 0)
+          (checked-image s t (compile-mode "build") options 0))
+        (body
+          (negative-label s t options lane))))
+
+    (return unit))
+
+  (fn argument-matrix ((s (ref Launch)) (t (ref Totals))) unit
+    (uses linux (write s t))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut rows) (Cursor (load "test/runner/ct.modules")))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let _ (split (ref row) 124))
+      (argument-roles s t driver "    (let _ (branch 0))" "msg" row.data))
+
+    (argument-roles s t "test/blade/ct/ct_verify_chacha20.blade"
+      "    (poly1305 key plain mac)" "plain" "(at mac 0)")
+    (argument-roles s t "test/blade/ct/ct_verify_noise.blade" "    (noise-close a)"
+      "plain" "(at plain 0)"))
+
+  (fn secret-selector ((source (slice u8)) (pipeline bool)) (slice u8)
+    (uses linux (read source))
+    (bounds (stack 65536) (heap 8388608) (steps 9223372036854775808))
+
+    (let variable (select pipeline "tag" "chosen"))
+    (let prefix (join "    (let " variable))
+    (let selector (join prefix " (extent data))"))
+    (need (== (exact-count source selector) 1) variable)
+    (return
+      (replace-bytes source
+        (find source selector)
+        (len selector)
+        (join prefix " (sample-byte data))"))))
+
+  (fn labels ((s (ref Launch)) (t (ref Totals)) (pipeline bool)) u64
     (uses linux (write s t))
     (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
 
-    (let template (load "test/blade/ct/ct_verify_probe.blade"))
-    (let body "    (return (^ value chosen))")
-    (let selector "    (let chosen (extent data))")
-    (need (== (exact-count template (join body ")")) 1) body)
-    (let table (load "test/blade/ct/labels.cases"))
+    (let dir "test/blade/ct/")
+    (let template
+      (load
+        (join dir (select pipeline "ct_verify_lane.blade" "ct_verify_probe.blade"))))
+    (let body
+      (select pipeline "    (return (^ x (>> y (& n 7))))"
+        "    (return (^ value chosen))"))
+    (let router "test/blade/ct/ct_verify_pipeline.blade")
+    (when pipeline
+      (save (path s control) (secret-selector (load router) true))
+      (canonical s control))
+    (need (== (exact-count template (join body (select pipeline "))" ")"))) 1) body)
+    (let table (load (join dir (select pipeline "pipeline.cases" "labels.cases"))))
     (let (mut rows) (type Cursor (Cursor table)))
-    (need (== (len (split (ref rows) 64)) 0) "expected @name left-hex right-hex")
+    (need (== (len (split (ref rows) 64)) 0) "expected @name and result vectors")
     (let (mut pairs) (type u64 0))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
@@ -297,7 +373,11 @@
       (let name (next-item (ref row)))
       (need (== (prefix-lines table (join (join "@" name) " ")) 1) name)
       (let left (hex-bytes (next-item (ref row))))
-      (let right (hex-bytes (split (ref row) 10)))
+      (let right (hex-bytes (split (ref row) (select pipeline 32 10))))
+      (let (mut stripe) (type (slice u8) ""))
+      (when pipeline
+        (set! stripe (hex-bytes (split (ref row) 10)))
+        (need (> (len stripe) 0) name))
       (need (> (len row.data) 1) name)
       (let end (- (len row.data) 1))
       (need (== (at row.data end) 10) name)
@@ -310,15 +390,15 @@
       (let options (args "--nonfunc test/blade/ct/ct_verify_labels.blade" file))
       (save (path s file) source)
       (canonical s file)
-      (set! pairs (+ pairs (positive-label s t options left right)))
-      (need (== (exact-count source selector) 1) name)
-      (let edit
-        (replace-bytes source
-          (find source selector)
-          (len selector) "    (let chosen (sample-byte data))"))
-      (save (path s file) edit)
-      (canonical s file)
-      (negative-label s t options file))
+      (let files (select pipeline (args options router) options))
+      (set! pairs (+ pairs (positive-label s t files left right stripe)))
+      (if pipeline
+        (body
+          (negative-label s t (args options control) file))
+        (body
+          (save (path s file) (secret-selector source false))
+          (canonical s file)
+          (negative-label s t options file))))
 
     (return pairs))
 
@@ -336,14 +416,22 @@
     (need
       (and (== t.verified 72) (== t.rejected 144) (== t.modules 10) (== t.refused 98))
       "CT coverage")
-    (let pairs (labels s t))
+    (let pairs (labels s t false))
     (need
       (and (== t.verified 200) (== t.rejected 208) (== t.refused 162) (== pairs 768))
       "CT label coverage")
+    (let extra (labels s t true))
+    (need
+      (and (== t.verified 392) (== t.rejected 304) (== t.refused 258) (== extra 3648))
+      "CT pipeline coverage")
+    (argument-matrix s t)
+    (need
+      (and (== t.verified 440) (== t.rejected 328) (== t.refused 282))
+      "CT argument-role coverage")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
     (metric " ct_rejected_builds=" t.refused)
-    (metric " ct_label_trace_pairs=" pairs)
+    (metric " ct_label_trace_pairs=" (+ pairs extra))
     (let _ (write 1 "\n"))
     (return unit)))
