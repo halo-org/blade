@@ -1170,7 +1170,7 @@
 # Initial entry and returns still go through resume_dispatch (see below).
 :common
     db 0x3c db 4  # cmp al,OP_local
-    db 0x74 db 116  # rel8 je do_local
+    db 0x74 db 78  # rel8 je do_local
     db 0x3c db 2  # cmp al,OP_get
     db 0x74 db 201  # rel8 je do_get
     db 0x3c db 1  # cmp al,OP_const
@@ -1182,9 +1182,9 @@
     db 0x3c db 8  # cmp al,OP_jmp
     db 0x74 db 155  # rel8 je do_jmp
     db 0x3c db 68  # cmp al,local_car
-    db 0x74 db 125  # rel8 je local_car
+    db 0x74 db 87  # rel8 je local_car
     db 0x3c db 69  # cmp al,local_cdr
-    db 0x74 db 121  # rel8 je local_cdr
+    db 0x74 db 83  # rel8 je local_cdr
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
 :unbound
     call fatal
@@ -1197,20 +1197,6 @@
 :do_const
     mov rax, [r15]
     add r15, 8
-    db 0xeb db 51  # rel8 jmp push_or_return
-# A previous lambda might have captured the frame. Its branch might
-# also have been skipped, leaving the slot unboxed.
-:captured_local
-    movb rdi, [r15]
-    inc r15
-    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
-    db 0xa8 db 1  # test al,1
-    db 0x74 db 34  # rel8 je push_or_return
-    cmp rax, 512
-    db 0x72 db 25  # rel8 jb push_or_return
-    db 0x80 db 0x78 db 0xff db 12  # cmp byte [rax-1],BOX
-    db 0x75 db 19  # rel8 jne push_or_return
-    mov rax, [rax+7]
     db 0xeb db 13  # rel8 jmp push_or_return
 :do_local
     movb rdi, [r15]
@@ -1246,6 +1232,20 @@
     db 0x77 db 175  # rel8 ja push_or_return
     inc r15
     db 0xeb db 210  # rel8 jmp pair_chain
+# A previous lambda might have captured the frame. Its branch might
+# also have been skipped, leaving the slot unboxed.
+:captured_local
+    movb rdi, [r15]
+    inc r15
+    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
+    db 0xa8 db 1  # test al,1
+    db 0x74 db 153  # rel8 je push_or_return
+    cmp rax, 512
+    db 0x72 db 144  # rel8 jb push_or_return
+    db 0x80 db 0x78 db 0xff db 12  # cmp byte [rax-1],BOX
+    db 0x75 db 138  # rel8 jne push_or_return
+    mov rax, [rax+7]
+    db 0xeb db 132  # rel8 jmp push_or_return
 :local_equal
 :local_predicate
     mov rdx, rax
@@ -1257,19 +1257,23 @@
     mov rcx, [r15+1]
     add r15, 9
     cmp rax, rcx
-    db 0xeb db 27  # rel8 jmp predicate
+    db 0xeb db 34  # rel8 jmp predicate
 :classify
     cmp rdx, 71
     db 0x74 db 12  # rel8 je test_pair
     db 0x72 db 4  # rel8 jb test_nil
     db 0xa8 db 1  # test al,1
-    db 0xeb db 15  # rel8 jmp predicate
+    db 0xeb db 22  # rel8 jmp predicate
 :test_nil
     cmp rax, 1
-    db 0xeb db 9  # rel8 jmp predicate
+    db 0xeb db 16  # rel8 jmp predicate
 :test_pair
-    call kind
-    cmp r11, 2
+# Reject fixnums and immediate tags before reading a heap header.
+    db 0xa8 db 1  # test al,1
+    db 0x74 db 26  # rel8 je predicate_false
+    db 0x48 db 0x3d dd 512  # cmp rax,512
+    db 0x72 db 18  # rel8 jb predicate_false
+    db 0x80 db 0x78 db 0xff db 2  # cmp byte [rax-1],PAIR
 :predicate
     db 0x75 db 12  # rel8 jne predicate_false
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
@@ -1278,7 +1282,7 @@
     db 0xeb db 39  # rel8 jmp resume
 :predicate_false
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
-    db 0x75 db 48  # rel8 jne local_no
+    db 0x75 db 46  # rel8 jne local_no
     mov r15, [r15+1]
 # Reuse the slot value. Only pair? needs its object kind.
     movb rdx, [r15]
@@ -1289,16 +1293,18 @@
     db 0x41 db 0x3a db 0x7f db 1  # cmp dil,[r15+1]
     db 0x75 db 6  # rel8 jne resume
     add r15, 2
-    db 0xeb db 176  # rel8 jmp classify
+    db 0xeb db 169  # rel8 jmp classify
 :resume
     jmp next
 :local_yes
-    mov rax, 5
+    db 0x6a db 5  # push TRUE
+    pop rax
 :local_result_done
     jmp push_result
 :local_no
-    mov rax, 3
-    db 0xeb db 244  # rel8 jmp local_result_done
+    db 0x6a db 3  # push FALSE
+    pop rax
+    db 0xeb db 246  # rel8 jmp local_result_done
 :math_other
     cmp rdx, 60  # ADD_LOCAL; otherwise LT_LOCAL or LT_GUARD
     db 0x75 db 11  # rel8 jne lt_ready
@@ -1312,11 +1318,11 @@
     cmp rax, rcx
     jge do_jmp
     add r15, 8
-    db 0xeb db 193  # rel8 jmp resume
+    db 0xeb db 197  # rel8 jmp resume
 :lt_value
     cmp rax, rcx
-    db 0x7c db 193  # rel8 jl local_yes
-    db 0xeb db 201  # rel8 jmp local_no
+    db 0x7c db 197  # rel8 jl local_yes
+    db 0xeb db 203  # rel8 jmp local_no
 # All three local arithmetic operations take the same slot and fixnum
 # immediate. Odd values are never fixnums.
 :local_math
@@ -1775,16 +1781,14 @@
     db 0x4c db 0x8d db 4 db 0x37  # lea r8,[rdi+rsi]
     cmp r8, rcx
     db 0x77 db 131  # rel8 ja bounds
-    add rdi, rax
-:store_next
-    test rsi, rsi
-    db 0x74 db 16  # rel8 je stored
-    movb [rdi+7], rdx
-    inc rdi
-    sar rdx, 8
-    dec rsi
-    db 0xeb db 235  # rel8 jmp store_next
-:stored
+# The stack already stores words little-endian. Copy only the checked
+# low bytes. No allocation or VM call can occur with the word on RSP.
+    db 0x48 db 0x8d db 0x7c db 0x07 db 7  # lea rdi,[rdi+rax+7]
+    mov rcx, rsi
+    push rdx
+    mov rsi, rsp
+    db 0xf3 db 0xa4  # rep movsb
+    pop rdx
     db 0x4b db 0x8d db 4 db 0  # lea rax,[r8+r8]
 # A cursor update often stores the returned offset into a global.
     db 0x41 db 0x80 db 0x3f db 3  # cmp byte [r15],OP_put

@@ -258,6 +258,13 @@ def extensions(vm, temp):
         (print ((lambda (op x) (op x)) car '(7)))
         (print ((lambda (n) (if (< n 5) 2 1)) 6))
     ''', b'3\n15\n#t\n#f\n5\n5\n7\n1\n')
+    check("""
+        (define classify (lambda (x)
+          (if (pair? x) (car x) (if (number? x) 2 (if (null? x) 3 4)))))
+        (print (classify '(1))) (print (classify -1)) (print (classify nil))
+        (print (classify #t)) (print (classify 's)) (print (classify "abc"))
+        (print (classify (vector 0))) (print (classify (cons 5 6)))
+    """, b'1\n2\n3\n4\n4\n4\n4\n5\n')
     # A guarded return can consume a computed unary argument directly,
     # but the same expression must also honor a changed callee or body.
     check('''
@@ -307,6 +314,14 @@ def extensions(vm, temp):
          b'(const n u64 0xffffffffffffffff) 1234567890123456\n'
          b'(1234567890123456)\n1234567890123456\n((a 4660 123456789012345 1234567890123456))\n'
          b'(@1234567890123456)\n#t\n(a 1)\n#f\n#t\n')
+    # Check every width, including the bytes on either side of the store.
+    value = -0x123456789abcdef
+    for width in range(9):
+        initial = b'0123456789'
+        expected = initial[:1] + struct.pack('<q', value)[:width] + initial[1+width:]
+        check(f'(define dst "0123456789")(print (store-le! dst 1 {value} {width}))'
+              + ''.join(f'(print (bytes-ref dst {i}))' for i in range(10)),
+              ''.join(f'{n}\n' for n in [width+1, *expected]).encode())
     # Vary symbol lengths over padding boundaries. Collections must find
     # every global cell without visiting the sparse hash table.
     names = ['prefix' + 'x'*i for i in range(40)]
