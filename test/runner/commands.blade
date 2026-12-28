@@ -431,11 +431,61 @@
 
   (const graph-inputs (slice u8) "@/root @/inc @/twice @/seed")
 
+  (fn format-variants
+    ((s (ref Launch))
+      (t (ref Tally))
+      (cc (slice u8))
+      (file (slice u8))
+      (gold (slice u8))
+      (status u64)) unit
+    (uses linux (write s t) (read cc file gold))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (let original (read-file s file))
+    (let (mut gaps) (Cursor "09 0d0a 200920 200d0a090d0a20"))
+    (for i 0 4
+      (let gap (hex-bytes (next-item (ref gaps))))
+      (let header
+        (replacement original "(export main)" (join "(export" (join gap "main)"))))
+      (let input
+        (join gap
+          (join (replacement header "(import)" (join "(import" (join gap ")"))) gap)))
+      (write-file s "@/variant" input)
+      (exact-output s (args cc "fmt @/variant") gold)
+      (need (same (read-file s "@/variant") input) "formatter overwrote source")
+      (write-file s "@/again" s.output)
+      (exact-output s (args cc "fmt @/again") gold)
+      (build-image s (args cc "build --nonfunc @/variant") "@/spaced")
+      (same-file s "@/spaced" "@/before-fmt")
+      (quiet s (args cc "verify @/spaced") 0)
+      (quiet s "@/spaced" status)
+      (add-checks t 6))
+
+    (let (mut bad) (Cursor "29 307867 22 097f 286d6f64756c65 eof"))
+    (let (mut reasons)
+      (Cursor
+        "unexpected closing ')'|invalid hexadecimal digit 'g'|unterminated string literal|unexpected non-ASCII or control byte|unexpected tokens after top-level module|unexpected end of file"))
+    (for i 0 6
+      (let token (next-item (ref bad)))
+      (let (mut text) (window gold 0 (- (len gold) 2)))
+      (when (not (same token "eof")) (set! text (join gold (hex-bytes token))))
+      (write-file s "@/malformed" text)
+      (fail-quiet s t 3 (args cc "fmt @/malformed"))
+      (let header (join "error[E003]: " (split (ref reasons) 124)))
+      (require s (exact-line s.errors header) header)
+      (let expected (join s.errors ""))
+      (fail-quiet s t 3 (args cc "check @/malformed"))
+      (require s (same expected s.errors) "formatter diagnostic differs from checker")
+      (need (same (read-file s "@/malformed") text) "formatter changed rejected input"))
+
+    (return unit))
+
   (fn format-roundtrips ((s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
     (uses linux (write s t) (read cc))
     (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
 
     (let (mut cases) (Cursor (load "test/integration/cli/workflow.format")))
+    (let before t.controls)
     (let (mut count) 0)
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
@@ -455,9 +505,11 @@
       (same-file s "@/before-fmt" "@/after-fmt")
       (quiet s (args cc "verify @/after-fmt") 0)
       (quiet s "@/after-fmt" status)
+      (format-variants s t cc file gold status)
       (add-checks t 6)
       (set! count (+ count 1)))
 
+    (need (== (- t.controls before) (* count 12)) "formatter refusal coverage")
     (return (need (>= count 4) "formatter round trips")))
 
   (fn workflow-reports ((s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
