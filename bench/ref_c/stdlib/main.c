@@ -191,5 +191,6 @@ int main(void) {
     bench_elections();
     bench_sessions();
     bench_numbers();
+    bench_draws();
     return fflush(stdout) != 0;
 }
