@@ -947,6 +947,113 @@
 
     (+ count 4))
 
+  (fn chat-bytes ((src (slice u8)) (name (slice u8))) (slice u8)
+    (uses linux (read src name))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let start (find src (args "(const" name)))
+    (need (< start (len src)) name)
+    (let (mut tail) (Cursor (rest src start)))
+    (let _ (split (ref tail) 34))
+    (hex-bytes (split (ref tail) 34)))
+
+  (fn chat-linux ((s (ref Launch)) (src (slice u8))) u64
+    (uses linux (write s) (read src))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let a (chat-bytes src "Initiator"))
+    (let b (chat-bytes src "Relay"))
+    (let f (chat-bytes src "Forward"))
+    (let r (chat-bytes src "Reverse"))
+    (let plain (window a 193 16))
+    (let cmd "/bin/sh @/run-chat @/chat @/setup")
+    (store s "@/run-chat" "exec \"$1\" 3<\"$2\"\n")
+    (store s "@/setup" (join "P" (window a 1 32)))
+    (expect s cmd "" (window b 33 32))
+    (store s "@/setup" a)
+    (feed s cmd r 0)
+    (require s (and (same s.output f) (same s.errors plain)) "chat initiator")
+    (store s "@/setup" b)
+    (feed s cmd f 0)
+    (require s (and (same s.output r) (same s.errors plain)) "chat relay")
+    (feed s cmd (window f 0 258) 1)
+    (require s
+      (and (same s.output (window r 0 133)) (same s.errors (window plain 0 12)))
+      "truncated record")
+    (feed s cmd (replace-bytes f 108 1 (hex-bytes "00")) 1)
+    (require s
+      (and (same s.output (window r 0 49)) (== (len s.errors) 0)) "modified record")
+    (store s "@/setup" (repeat-text "I" 326))
+    (quiet s cmd 1)
+    6)
+
+  (fn noise-chat ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/noise_chat/linux.blade")
+    (let replay "examples/noise_chat/replay.blade")
+    (let core "examples/noise_chat/chat.blade")
+    (let schedule "examples/noise_chat/schedule.blade")
+    (let service "examples/noise_chat/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Chat" "" 23)
+    (app-audit s memory "Chat"
+      "ChatReplay.read-part ChatReplay.write-part ChatReplay.clock-sample MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns"
+      25)
+    (let view (audit-pair s (args "audit" memory)))
+    (let (mut rows) (Cursor (rest view (find view "pure Chat "))))
+    (let pure-core (split (ref rows) 10))
+    (need
+      (and (has pure-core "Frames.frame-step") (has pure-core "Utf8.validate-utf8"))
+      "pure chat frames and text")
+    (need
+      (and (has view "module Noise\n") (has view "module AeadStream\n"))
+      "chat crypto adapters")
+    (let (mut count) (app-budgets s "examples/noise_chat" entry native memory))
+    (need (>= count 216) "missing chat cost controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let n (len data))" "(let _ (argc)) (let n (len data))"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Chat.valid-local: argc")
+    (store s "@/bad.blade"
+      (changed (load schedule) "(let pos m.ip)" "(let pos m.ip) (let _ (add64 pos 1))"))
+    (reject s
+      (args command (changed memory schedule "@/bad.blade")) 56
+      "pure: ChatReplay.read-part: add64")
+    (let source (load service))
+    (store s "@/publish.blade"
+      (changed source "(send t (window plain 0 (+ n 1)) true)"
+        "(send t (window plain 0 (+ n 1)) false)"))
+    (store s "@/clock.blade"
+      (changed source "(in-time t.last now)" "(in-time now now)"))
+    (store s "@/status.blade" (changed source "(!= status 0)" "(> status 1)"))
+    (let (mut modes) (Cursor "dev tuned build"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/chat")
+      (set! count (+ count (chat-linux s (load replay))))
+      (validated s cc memory "@/replay")
+      (quiet s "@/replay" 0)
+      (let (mut edits) (Cursor "@/publish.blade @/clock.blade @/status.blade"))
+      (while (> (len edits.data) 0)
+        (decreases (len edits.data))
+        (validated s cc (changed memory service (next-item (ref edits))) "@/mutant")
+        (execute s "@/mutant" 255))
+
+      (set! count (+ count 9)))
+
+    (+ count 6))
+
   (fn raft-answers () (slice u8)
     (uses linux)
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1113,6 +1220,8 @@
       "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
     (prepare-guide s "dns_filter" 2
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
+    (prepare-guide s "noise_chat" 2
+      "verified 4 messages|Replay exits silently with status 0")
     (prepare-guide s "audit_log" 3
       "`0 7 42 3 6f6b`|prints nothing and exits\nwith status 1|Success is silent\nand returns status 0")
     (let report
@@ -1140,8 +1249,9 @@
     (need
       (same (fetch s "@/run-dns_filter/build/dns-log") "DENY\nB\nDENY\n")
       "DNS guide trace")
+    (run-guide s "noise_chat" "verified 4 messages\n")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
-    24)
+    26)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1169,5 +1279,5 @@
     (set! checks (+ checks (board-faults s)))
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
-    (set! checks (+ checks (raft-kv s) (example-guides s)))
+    (set! checks (+ checks (noise-chat s) (raft-kv s) (example-guides s)))
     (return (report-counts "example_checks" checks true))))
