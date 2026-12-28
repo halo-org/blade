@@ -92,6 +92,35 @@ separate storage, distinct fields or provably separate ranges. Unknown
 overlap is an error. Do not store or return an exclusive loan. These checks
 emit no runtime code.
 
+### Buffer a stream
+
+[Buffered](src/std/io/buffered.blade) moves bytes without allocating or
+calling the host. Create a `BufferedReader` with `(reader (len input))` or a
+`BufferedWriter` with `(writer (len output))`. Use 1 to 4096 bytes per buffer.
+Each cursor records the capacity, not the storage. Pass the same buffer on
+every call and use `mut-ref` to advance the cursor.
+
+When `buffered-count` is zero, fill the input buffer and pass the byte count
+to `commit-input`. With `Console`, `refill` from `BufferedInput` returns a positive
+count, zero at EOF or a negative error. Both `read-byte` and `peek-buffered`
+return `NoByte` (256) when the requested byte is unavailable. A peek uses an
+offset from the next unread byte and does not advance the cursor.
+
+`read-until` copies through the delimiter into a separate destination.
+`read-line` uses LF. Check `count` for the number copied and `stop` for the
+reason. `ReadStop.Delimiter` includes the delimiter. Otherwise `ReadStop.Full`
+means the destination filled and `ReadStop.Empty` means to refill the input.
+
+`write-byte` returns false when full. `write-slice` returns the count accepted.
+For `write-u64-dec`, start at offset zero. If `complete` is false, make room
+and retry the same value at offset `next`.
+
+With `Console`, pass only `(window output 0 (pending-count (ref w)))` to
+`flush` from `BufferedOutput`. It returns the count accepted, stopping on an
+error or lack of progress. Pass this count and the whole output buffer to
+`consume-output` even on a short write. This keeps just the unsent suffix for
+retry. See the [in-memory stream tests](test/property/buffered.blade).
+
 ### Choose a value
 
 A function declares parameters, a result type and optionally effects
