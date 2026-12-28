@@ -1,0 +1,303 @@
+(module DirectFragments
+  (export Fragment Archive open-archive restore-fragment save-fragments StringPoolBits
+    string-bucket note-string erase-bytes copy-snapshot)
+  (import DirectContext DirectImage Lex X64)
+
+  (const StringPoolBits u64 13)
+
+  (struct Kilobyte
+    (bytes (array u64 128)))
+
+  (fn erase-bytes (params (s (mut-slice u8))) unit
+    (uses (write s))
+    (bounds (stack 1112) (steps 536870912))
+    (spec
+      (ensures (all-zero s)))
+
+    (body
+      (let blocks (view-as Kilobyte s))
+      (let empty (type Kilobyte))
+      (for i 0 (len blocks)
+        (body
+          (set! (at blocks i) empty)))
+
+      (for i (* 1024 (len blocks)) (len s)
+        (body
+          (set! (at s i) 0)))
+
+      (return unit)))
+
+  (fn copy-snapshot (params (dst (mut-slice u8)) (src (slice u8)) (n u64)) unit
+    (uses (read src) (write dst))
+    (bounds (stack 168) (steps 536870912))
+    (spec
+      (requires (<= n (len dst)) (<= n (len src)) (disjoint dst src))
+      (ensures (same-contents (window dst 0 n) (window src 0 n))))
+
+    (body
+      (let blocks (view-as Kilobyte (window src 0 n)))
+      (let out (view-as Kilobyte (window dst 0 n)))
+      (for i 0 (len blocks)
+        (body
+          (set! (at out i) (at blocks i))))
+
+      (for i (* 1024 (len blocks)) n
+        (body
+          (set! (at dst i) (at src i))))
+
+      (return unit)))
+
+  (struct Fragment (open-record)
+    (end u64)
+    (globals u64)
+    (links u64)
+    (sites u64)
+    (strings u64))
+
+  (struct Archive (open-record)
+    (code (mut-slice u8))
+    (sites (mut-slice u32))
+    (calls (mut-slice Fixup))
+    (pcs (mut-slice u64))
+    (frames (mut-slice Fragment))
+    (strings (mut-slice u64)))
+
+  (fn open-archive (params (c (ref Driver)) (a (ref Archive)) (pages (mut-slice u8)))
+    unit
+    (uses (write c a pages))
+    (bounds (stack 256) (steps 4096))
+    (spec
+      (requires (== (len pages) 3670016))
+      (ensures
+        (disjoint c.string-log a.strings)
+        (== (len a.code) 1048576)
+        (== (len c.string-log) (len a.strings))))
+
+    (body
+      (set! a.code (window pages 0 1048576))
+      (set! a.sites (view-as u32 (window pages 1048576 1048576)))
+      (set! a.calls (view-as Fixup (window pages 2097152 1048576)))
+      (set! a.pcs (view-as u64 (window pages 3145728 32768)))
+      (set! a.frames (view-as Fragment (window pages 3178496 4096)))
+      (set! a.strings (view-as u64 (window pages 3182592 243712)))
+      (set! c.string-log (view-as u64 (window pages 3426304 243712)))
+      (return unit)))
+
+  (fn string-bucket (params (s (slice u8))) u64
+    (uses (read s))
+    (bounds (stack 72) (steps 4294967296))
+    (spec
+      (ensures
+        (and (> result 0) (<= result (<< (u64 1) StringPoolBits)))
+        (== result
+          (+ 1
+            (>> (* (polynomial-hash s 33) 0x9e3779b97f4a7c15) (- 64 StringPoolBits))))))
+
+    (body
+      (let (mut key) (type u64 0))
+      (let n (len s))
+      (for i 0 n
+        (invariant (<= i n))
+        (body
+          (set! key (+ (* key 33) (at s i)))))
+
+      (return (+ 1 (>> (* key 0x9e3779b97f4a7c15) (- 64 StringPoolBits))))))
+
+  (fn node-handle (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 64) (steps 1024))
+    (spec
+      (requires (< id c.count) (<= c.count 262144) (<= (owner c id) id))
+      (ensures (== (& result 0x3ffff) (- id (owner c id)))))
+
+    (body
+      (let m (owner c id))
+      (return (| (- id m) (<< (u64 (at c.visibility m)) 18)))))
+
+  (fn restore-node (params (c (ref Driver)) (key u64)) u64
+    (uses (read c))
+    (bounds (stack 40) (steps 1024))
+
+    (body
+      (let root (at c.files (& (>> key 18) 63) root))
+      (return (+ root (& key 0x3ffff)))))
+
+  (fn note-string (params (c (ref Driver)) (id u64) (hit bool)) unit
+    (uses (write c))
+    (bounds (stack 128) (steps 4096))
+    (spec
+      (requires (!= (len c.string-log) 0) (disjoint c.string-log c.out.data))
+      (ensures (== (at c.string-log 0) (+ (old (at c.string-log 0)) 1))))
+
+    (body
+      (let log c.string-log)
+      (let i (+ (at log 0) 1))
+      (set! (at log 0) i)
+      (when (< i (len log))
+        (body
+          (set!
+            (at log i)
+            (| (node-handle c id) (<< (u64 hit) 24) (<< c.out.used 32)))))
+      (return unit)))
+
+  (fn replay-strings (params (c (ref Driver)) (events (slice u64)) (shift u64)) bool
+    (uses (write c) (read events))
+    (bounds (stack 448) (steps 1099511627776))
+
+    (body
+      (let log c.string-log)
+      (let start (+ (at log 0) 1))
+      (when (> (+ start (len events)) (len log)) (body (return false)))
+      (let n (<< (u64 1) StringPoolBits))
+      (let pool (view-as u8 (window c.values 1 n)))
+      (let saved (view-as u8 (window c.values (+ n 1) n)))
+      (copy-snapshot saved pool (len pool))
+      (let o c.out)
+      (for i 0 (len events)
+        (body
+          (let event (+ (at events i) (<< shift 32)))
+          (set! (at log (+ start i)) event)
+          (let id (restore-node c event))
+          (let literal (word c id))
+          (let row (ref (at c.values (string-bucket literal))))
+          (let shared (and (!= row.lo 0) (equal literal (word c row.lo))))
+          (when (!= (u64 shared) (& (>> event 24) 1))
+            (body
+              (copy-snapshot pool saved (len pool))
+              (return false)))
+          (let p (+ (>> event 32) 1))
+          (if shared
+            (body
+              (patch o p row.hi 4))
+            (body
+              (set! row.lo id)
+              (set! row.hi (read-le o p 4))))))
+
+      (set! (at log 0) (- (+ start (len events)) 1))
+      (return true)))
+
+  (fn move-sites (params (c (ref Driver)) (src (slice u32)) (base u64) (shift u64)) unit
+    (uses (write c) (read src))
+    (bounds (stack 376) (steps 68719476736))
+    (spec
+      (requires (<= (+ c.sites (len src)) (len (view-as u32 c.relocs))))
+      (ensures (rebased-sites c.relocs c.sites src base shift)))
+
+    (body
+      (let o c.out)
+      (let dst (window (view-as u32 c.relocs) c.sites (len src)))
+      (when (== shift 0)
+        (body
+          (copy-snapshot (view-as u8 dst) (view-as u8 src) (* 4 (len src)))
+          (return unit)))
+      (for j 0 (len src)
+        (body
+          (let site (u64 (at src j)))
+          (let old (>> site 4))
+          (let pos (+ old shift))
+          (let tag (& site 15))
+          (set! (at dst j) (+ site (<< shift 4)))
+          (when (== tag 7) (body (patch o pos (+ pos 0x400010) 8)))
+          (when (== tag 8)
+            (body
+              (patch o (+ pos 1) (+ shift (read-le o (+ pos 1) 4)) 4)))
+          (when (<= tag 6)
+            (body
+              (let width (+ 5 (u64 (== tag 6))))
+              (let disp (- (+ pos width) 4))
+              (let target (u32 (+ old width (read-le o disp 4))))
+              (when (< (u64 target) base) (body (rel o disp target)))))))
+
+      (return unit)))
+
+  (fn restore-fragment
+    (params
+      (c (ref Driver))
+      (a (ref Archive))
+      (lo Fragment)
+      (hi Fragment)
+      (start u64)
+      (stop u64)) bool
+    (uses (write c) (read a))
+    (bounds (stack 680) (steps 4398046511104))
+    (spec
+      (requires (<= start stop) (<= stop c.globals) (<= lo.end (len a.code)))
+      (ensures
+        (implies result
+          (and
+            (== c.out.used (+ (old c.out.used) (- hi.end lo.end)))
+            (== c.links (+ (old c.links) (- hi.links lo.links)))
+            (relocated-body c a lo hi start stop)))
+        (implies (not result) (== c.out.used (old c.out.used)))))
+
+    (body
+      (let o c.out)
+      (when (or (== hi.end 0) (!= (- stop start) (- hi.globals lo.globals)))
+        (body
+          (return false)))
+      (let size (- hi.end lo.end))
+      (let links (- hi.links lo.links))
+      (let sites (- hi.sites lo.sites))
+      (when
+        (or
+          (> (+ o.used size) (len a.code))
+          (> (+ c.links links) (len c.calls))
+          (> (+ (u64 c.sites) sites) (len a.sites)))
+        (body
+          (return false)))
+      (let shift (- o.used lo.end))
+      (copy-snapshot (window o.data o.used size) (window a.code lo.end size) size)
+      (set! o.used (+ o.used size))
+      (move-sites c (window a.sites lo.sites sites) lo.end shift)
+      (when (!= hi.strings lo.strings)
+        (body
+          (let log (window a.strings (+ lo.strings 1) (- hi.strings lo.strings)))
+          (when (not (replay-strings c log shift))
+            (body
+              (set! o.used (- o.used size))
+              (return false)))))
+      (for j start stop
+        (body
+          (let d (at c.decl j))
+          (when (== (kind c d) Tok.Fn)
+            (body
+              (set! (at c.pc d) (+ (at a.pcs (+ lo.globals (- j start))) shift))))))
+
+      (for j 0 links
+        (body
+          (let f (at a.calls (+ lo.links j)))
+          (set!
+            (at c.calls (+ c.links j))
+            (Fixup (+ f.atpc shift) (restore-node c f.dest)))))
+
+      (set! c.links (+ c.links links))
+      (set! c.sites (+ (u64 c.sites) sites))
+      (return true)))
+
+  (fn save-fragments (params (c (ref Driver)) (a (ref Archive)) (saved u64)) unit
+    (uses (write c a))
+    (bounds (stack 376) (steps 68719476736))
+    (spec
+      (requires (<= saved c.file-count) (<= saved (len a.frames)))
+      (ensures (== (len c.string-log) 0) (unlinked-prefix a c saved)))
+
+    (body
+      (when (!= saved 0)
+        (body
+          (let last (at a.frames (- saved 1)))
+          (copy-snapshot a.code c.out.data last.end)
+          (copy-snapshot (view-as u8 a.sites) c.relocs (* last.sites 4))
+          (copy-snapshot
+            (view-as u8 a.strings)
+            (view-as u8 c.string-log)
+            (* (+ last.strings 1) 8))
+          (for j 0 last.links
+            (body
+              (let f (at c.calls j))
+              (set! (at a.calls j) (Fixup f.atpc (node-handle c f.dest)))))
+
+          (for j 0 last.globals
+            (body
+              (set! (at a.pcs j) (at c.pc (at c.decl j)))))))
+      (set! c.string-log (window c.string-log 0 0))
+      (return unit))))

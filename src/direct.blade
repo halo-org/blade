@@ -1,9 +1,9 @@
 (module Direct
   (export build-core Portable)
-  (import DirectAudit DirectImage DirectMatch DirectRegisters DirectProviders
-    DirectQuery DirectSources DirectContext DirectEffects DirectGenerics DirectProof
-    DirectResources Arena Cache Check Diag Elf64 Fmt Lex Manifest Mir Normalize Parse
-    RelOpt Session TVal Vcgen X64)
+  (import DirectAudit DirectFragments DirectImage DirectMatch DirectRegisters
+    DirectProviders DirectQuery DirectSources DirectContext DirectEffects DirectGenerics
+    DirectProof DirectResources Arena Cache Check Diag Elf64 Fmt Lex Manifest Mir
+    Normalize Parse RelOpt Session TVal Vcgen X64)
 
   (fn write-prim (params (c (ref Driver)) (t u64)) unit
     (uses linux (read c))
@@ -1791,8 +1791,6 @@
       (indexed c id ty (== k Tok.Put) fast reading)
       (return item)))
 
-  (const StringPoolBits u64 13)
-
   (fn reset-pool (params (pool (mut-slice ProofSpan)) (types bool)) unit
     (uses (write pool))
     (bounds (stack 56) (steps 1048576))
@@ -1838,7 +1836,7 @@
 
   (fn string-address (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 344) (steps 8589934592))
+    (bounds (stack 312) (steps 8589934592))
 
     (body
       (let s (word c id))
@@ -1846,14 +1844,7 @@
       (let (mut bucket) (type u64 0))
       (when (pool-strings c)
         (body
-          (let (mut key) (type u64 0))
-          (let n (len s))
-          (for i 0 n
-            (invariant (<= i n))
-            (body
-              (set! key (+ (* key 33) (at s i)))))
-
-          (set! bucket (+ 1 (>> (* key 0x9e3779b97f4a7c15) (- 64 StringPoolBits))))
+          (set! bucket (string-bucket s))
           (let row (ref (at c.values bucket)))
           (when (and (!= row.lo 0) (equal s (word c row.lo))) (body (return row.hi)))))
       (let skip (jump c 0xe9))
@@ -1894,10 +1885,12 @@
 
   (fn string-value (params (c (ref Driver)) (id u64) (push bool)) u64
     (uses (write c))
-    (bounds (stack 384) (steps 17179869184))
+    (bounds (stack 360) (steps 17179869184))
 
     (body
+      (let start c.out.used)
       (let addr (string-address c id))
+      (when (!= (len c.string-log) 0) (body (note-string c id (== start c.out.used))))
       (mark-site c 8)
       (if push
         (body
@@ -7253,7 +7246,7 @@
 
   (fn emit-core (params (c (ref Driver)) (checking bool) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 197592) (steps 648518346341351424))
+    (bounds (stack 197192) (steps 648518346341351424))
 
     (body
       (let o c.out)
@@ -7366,7 +7359,7 @@
 
   (fn emit-wide (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 197768) (steps 720575940379279360))
+    (bounds (stack 197368) (steps 720575940379279360))
     (spec
       (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
@@ -7729,111 +7722,23 @@
     (seen bool)
     (changed bool))
 
-  (struct Kilobyte
-    (bytes (array u64 128)))
-
-  (fn erase-bytes (params (s (mut-slice u8))) unit
-    (uses (write s))
-    (bounds (stack 1112) (steps 536870912))
-
-    (body
-      (let blocks (view-as Kilobyte s))
-      (let empty (type Kilobyte))
-      (for i 0 (len blocks)
-        (body
-          (set! (at blocks i) empty)))
-
-      (for i (* 1024 (len blocks)) (len s)
-        (body
-          (set! (at s i) 0)))
-
-      (return unit)))
-
-  (struct Fragment
-    (end u64)
-    (globals u64)
-    (links u64)
-    (sites u64)
-    (strings u64))
-
-  (struct PooledString
-    (bucket u32)
-    (node u32)
-    (address u32))
-
-  (fn new-strings (params (c (ref Driver)) (first u64)) bool
-    (uses (read c))
-    (bounds (stack 72) (steps 33554432))
-
-    (body
-      (let sites (view-as u32 c.relocs))
-      (for j first c.sites
-        (body
-          (when (== (& (at sites j) 15) 7) (body (return true)))))
-
-      (return false)))
-
   (fn emit-fragments (params (c (ref Driver)) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 197488) (steps 630503947831869440))
+    (bounds (stack 197088) (steps 630503947831869440))
 
     (body
-      (let code (window pages 0 1048576))
-      (let sites (window pages 1048576 1048576))
-      (let calls (view-as Fixup (window pages 2097152 1048576)))
-      (let pcs (view-as u64 (window pages 3145728 32768)))
-      (let frames (view-as Fragment (window pages 3178496 4096)))
-      (let strings (view-as PooledString (window pages 3182592 487424)))
+      (let (mut archive) (type Archive))
+      (let a (ref archive))
+      (open-archive c a pages)
+      (set! (at c.string-log 0) 0)
       (let o c.out)
-      (let (mut i) (type u64 0))
+      (let (mut prior) (type Fragment (Fragment o.used 0 0 (u64 c.sites) 0)))
       (let (mut start) (type u64 0))
-      (let (mut entries) (type u64 0))
-      (while (and (< i c.file-count) (at c.tapes i reuse) (!= (at frames i end) 0))
-        (decreases (- c.file-count i))
-        (body
-          (set! i (+ i 1))))
-
-      (when (!= i 0)
-        (body
-          (let prefix (at frames (- i 1)))
-          (set! start prefix.globals)
-          (set! entries prefix.strings)
-          (copy-snapshot o.data code prefix.end)
-          (set! o.used prefix.end)
-          (copy-snapshot c.relocs sites (* prefix.sites 4))
-          (set! c.sites prefix.sites)
-          (for j 0 start
-            (body
-              (let d (at c.decl j))
-              (when (== (kind c d) Tok.Fn) (body (set! (at c.pc d) (at pcs j))))))
-
-          (for j 0 prefix.links
-            (body
-              (let f (at calls j))
-              (let root (at c.files (>> f.dest 32) root))
-              (set! (at c.calls j) (Fixup f.atpc (+ root (u32 f.dest))))))
-
-          (set! c.links prefix.links)
-          (for j 0 entries
-            (body
-              (let item (at strings j))
-              (let row (ref (at c.values item.bucket)))
-              (set! row.lo item.node)
-              (set! row.hi item.address)))))
-      (let (mut storable) (type bool true))
       (let (mut saved) (type u64 0))
-      (for file i c.file-count
+      (for file 0 c.file-count
         (body
           (let tape (ref (at c.tapes file)))
-          (when tape.reuse
-            (body
-              (set! tape.used tape.emission)
-              (set! tape.boundary tape.emission)
-              (set! tape.reuse false)))
-          (set! tape.emission tape.used)
-          (let begin o.used)
-          (let link c.links)
-          (let last-site c.sites)
+          (let current (at a.frames file))
           (let root (at c.files file root))
           (let (mut end) (type u64 start))
           (while (and (< end c.globals) (== (owner c (at c.decl end)) root))
@@ -7841,51 +7746,27 @@
             (body
               (set! end (+ end 1))))
 
-          (when (not (emit-functions c start end)) (body (return false)))
-          (let frame (ref (at frames file)))
-          (set! frame.end 0)
-          (when (or (> o.used (len code)) (not tape.complete))
+          (when (not (and tape.reuse (restore-fragment c a prior current start end)))
             (body
-              (set! storable false)))
-          (when (and storable (new-strings c last-site))
-            (body
-              (for bucket 1 (+ 1 (<< (u64 1) StringPoolBits))
+              (when tape.reuse
                 (body
-                  (let row (ref (at c.values bucket)))
-                  (when (and (!= row.lo 0) (>= row.hi (+ 0x400000 begin)))
-                    (body
-                      (if (< entries (len strings))
-                        (body
-                          (set!
-                            (at strings entries)
-                            (PooledString (u32 bucket) (u32 row.lo) (u32 row.hi)))
-                          (set! entries (+ entries 1)))
-                        (body
-                          (set! storable false)))))))))
-          (when storable
+                  (set! tape.used tape.emission)
+                  (set! tape.boundary tape.emission)
+                  (set! tape.reuse false)))
+              (set! tape.emission tape.used)
+              (when (not (emit-functions c start end)) (body (return false)))))
+          (set! prior current)
+          (set! (at a.frames file end) 0)
+          (let entries (at c.string-log 0))
+          (when (and (<= o.used (len a.code)) (< entries (len a.strings)))
             (body
               (set! saved (+ file 1))
-              (for j link c.links
-                (body
-                  (let f (at c.calls j))
-                  (let m (owner c f.dest))
-                  (let dest (| (- f.dest m) (<< (u64 (at c.visibility m)) 32)))
-                  (set! (at calls j) (Fixup f.atpc dest))))
-
-              (for j start end
-                (body
-                  (set! (at pcs j) (at c.pc (at c.decl j)))))
-
               (set!
-                (at frames file)
+                (at a.frames file)
                 (Fragment o.used end c.links (u64 c.sites) entries))))
           (set! start end)))
 
-      (when (!= saved 0)
-        (body
-          (let prefix (at frames (- saved 1)))
-          (copy-snapshot code o.data prefix.end)
-          (copy-snapshot sites c.relocs (* prefix.sites 4))))
+      (save-fragments c a saved)
       (return (== start c.globals))))
 
   (fn reset-workspace (params (c (ref Driver)) (r (ref Revision))) unit
@@ -7996,26 +7877,6 @@
 
       (when r.changed (body (copy-snapshot r.source c.source base)))
       (return true)))
-
-  (fn copy-snapshot (params (dst (mut-slice u8)) (src (slice u8)) (n u64)) unit
-    (uses (read src) (write dst))
-    (bounds (stack 168) (steps 536870912))
-    (spec
-      (requires (<= n (len dst)) (<= n (len src)) (disjoint dst src))
-      (ensures (same-contents (window dst 0 n) (window src 0 n))))
-
-    (body
-      (let blocks (view-as Kilobyte (window src 0 n)))
-      (let out (view-as Kilobyte (window dst 0 n)))
-      (for i 0 (len blocks)
-        (body
-          (set! (at out i) (at blocks i))))
-
-      (for i (* 1024 (len blocks)) n
-        (body
-          (set! (at dst i) (at src i))))
-
-      (return unit)))
 
   (fn revision-file
     (params
@@ -8226,7 +8087,7 @@
       (stop u64)
       (memory (mut-slice u8))) u64
     (uses linux (trust Session.linux-io) (read table) (write tokens memory seed))
-    (bounds (stack 266024) (heap 0) (steps 5620497837616801308))
+    (bounds (stack 266040) (heap 0) (steps 5620497837616801308))
 
     (body
       (let (mut prior) (type Revision))
@@ -8269,7 +8130,7 @@
       (source-only bool)
       (inspect bool)) u64
     (uses linux (write p tokens w) (read inputs table))
-    (bounds (stack 21656) (steps 864691128455135232))
+    (bounds (stack 21672) (steps 864691128455135232))
 
     (body
       (let (mut spec) (type Driver))
@@ -8316,7 +8177,7 @@
       (costing bool)
       (resources bool)) u64
     (uses linux (write c))
-    (bounds (stack 198240) (steps 5764607523034234880))
+    (bounds (stack 197840) (steps 5764607523034234880))
 
     (body
       (let o c.out)
@@ -8377,7 +8238,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 303688) (heap 60825600) (steps 17778242326969110975))
+    (bounds (stack 303736) (heap 60825600) (steps 17778242326969110975))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
