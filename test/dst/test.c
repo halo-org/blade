@@ -864,6 +864,95 @@ static void cache_lookahead(void)
     printf("cache_orders=%u lookup_traces=%u\n", orders, orders*256*2);
 }
 
+/* Two independent slots have verified work in flight. Delay both writes
+   and publish in either order. When the injected lookup bug accepts an
+   old certificate early, every later turn of that slot is idle. */
+static void staged(CachePlan *p, unsigned id, unsigned cost, unsigned faults,
+                   enum Outcome want, unsigned pending)
+{
+    if (p->done & (1u << id)) cache_step(p, id, faults, IDLE, cost-1, 0);
+    else cache_step(p, id, faults, want, want == PUBLISH ? cost : 0, pending);
+}
+
+static void publish_pair(CachePlan *p, unsigned base, unsigned order, unsigned mask, bool bug)
+{
+    const unsigned work[] = {3, 11, 15, 28};
+    unsigned slots[] = {base, base+2};
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned id = slots[i ^ (order & 1)], cost = work[id/2];
+        bool retry = base == 4 && i == 0;
+        if (retry) {
+            cache_step(p, id, IO_ERROR | DROP, IO_FAILED, 0, 0);
+            cache_step(p, id, IO_ERROR, BACKOFF, 0, 0);
+        } else cache_step(p, id, DROP, DROPPED, 0, 0);
+        if (retry && bug) cache_step(p, id, 0, CACHE_HIT, cost-1, 0);
+        else cache_step(p, id, 0, CACHE_MISS, 0, 0);
+        if (mask & (1u << (id/2)))
+            staged(p, id, cost, OOM | DROP, NO_MEMORY, 0);
+        staged(p, id, cost, IO_ERROR | DROP, VERIFY, cost);
+    }
+    /* A blocked downstream lookup must not start its own retry clock.
+       Module 5 stays unscheduled, so the root cannot proceed even when
+       one of its other dependencies was incorrectly reported as done. */
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned id = slots[i], cost = work[id/2];
+        staged(p, id, cost, IO_ERROR | DROP | OOM, IO_FAILED, cost);
+        if (mask & (16u << (id/2))) staged(p, id, cost, DROP, BACKOFF, cost);
+        else cache_step(p, base ? 7 : id+4, IO_ERROR, IDLE, 0, 0);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned id = slots[i ^ ((order >> 1) & 1)], cost = work[id/2];
+        if (mask & (256u << (id/2))) staged(p, id, cost, DROP | OOM, DROPPED, cost);
+        staged(p, id, cost, OOM, PUBLISH, cost);
+    }
+}
+
+/* The normal root costs 9+15+24+28. Exactly one intermediate lookup
+   retries, so a faulty run loses one unit. Retrying the root can mask
+   that loss. Compare both runs of exactly the same choices, including
+   each pending value and deadline before publication. */
+static void publication_barriers(void)
+{
+    _Static_assert(STEPS >= 2+4*8+1+8, "publication schedule capacity");
+    unsigned cases = 0, stale = 0, masked = 0, events = 0;
+    for (unsigned order = 0; order < 16; ++order)
+    for (unsigned mask = 0; mask < 4096; ++mask)
+    for (unsigned retry = 0; retry < 2; ++retry) {
+        CachePlan plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            CachePlan *p = &plans[bug];
+            cache_step(p, 1, 0, CACHE_HIT, 7, 0);
+            cache_step(p, 3, 0, CACHE_HIT, 13, 0);
+            publish_pair(p, 0, order, mask, bug);
+            publish_pair(p, 4, order >> 2, mask, bug);
+            cache_step(p, 7, IO_ERROR | DROP, IDLE, 0, 0);
+            cache_step(p, 5, 0, CACHE_HIT, 24, 0);
+            if (retry) {
+                cache_step(p, 7, IO_ERROR, IO_FAILED, 0, 0);
+                cache_step(p, 7, 0, BACKOFF, 0, 0);
+            }
+            bool lost = bug && !retry;
+            cache_step(p, 7, 0, lost ? CACHE_MISS : CACHE_HIT, lost ? 0 : 76, 0);
+            cache_step(p, 7, OOM, lost ? NO_MEMORY : IDLE, lost ? 0 : 76, 0);
+            cache_step(p, 7, 0, lost ? VERIFY : IDLE, lost ? 0 : 76, lost ? 75 : 0);
+            cache_step(p, 7, 0, lost ? PUBLISH : IDLE, lost ? 75 : 76, lost ? 75 : 0);
+            Trace t;
+            enum Finding want = lost ? STALE_PROOF : HOLDS;
+            CHECK(run(CACHE, bug, &p->s, &t) == want && t.count == p->s.count);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, p->expected+i, sizeof(Event)));
+            events += t.count;
+            stale += lost;
+            masked += bug && retry;
+        }
+        CHECK(!memcmp(&plans[0].s, &plans[1].s, sizeof(Schedule)));
+        ++cases;
+    }
+    CHECK(cases == 131072 && stale == 65536 && masked == stale);
+    CHECK(events == 2*cases*38);
+    printf("publication_schedules=%u events=%u stale=%u masked=%u\n", cases, events, stale, masked);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -948,6 +1037,7 @@ int main(void)
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
+    TEST(publication_barriers());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
