@@ -1,27 +1,21 @@
 #!/bin/sh
 # Label self-compiled images only. Never execute an input ELF.
 set -eu
-usage() {
-    printf '%s\n' 'Usage: bench/profile_size.sh [BUILD|ELF] [--all]' \
-        'Show the largest 20 Direct ELF functions, or all with --all.' \
-        'BUILD (default build) labels both compilers. ELF reports numeric IDs only.' \
-        'Sizes are file bytes. Code excludes the 120-byte ELF header and trailer.' \
-        'IDs start at 1 in declaration order. Stack bounds are declared, not measured.'
-}
+caller=$PWD
+case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
+bench_root
 bin=build label_dir=build elf=
 case ${1:-} in
-    -h|--help) usage; exit 0 ;;
+    -h|--help) help_page profile_size ;;
     ''|--all) ;;
-    -*) usage >&2; exit 1 ;;
+    -*) help_page profile_size 1 >&2 ;;
     *)
-        case $1 in /*) path=$1 ;; *) path=$PWD/$1 ;; esac
+        case $1 in /*) path=$1 ;; *) path=$caller/$1 ;; esac
         if [ -d "$path" ]; then bin=$path; label_dir=$1
         else elf=$path; fi
         shift ;;
 esac
-case $#:${1:-} in 0:|1:--all) ;; *) usage >&2; exit 1 ;; esac
-case $0 in */*) . "${0%/*}/metrics.sh" ;; *) . ./metrics.sh ;; esac
-bench_root
+case $#:${1:-} in 0:|1:--all) ;; *) help_page profile_size 1 >&2 ;; esac
 cc=$bin/blade_rel
 [ -x "$cc" ] || { echo "Run ./bootstrap.sh $label_dir first" >&2; exit 1; }
 check_workspace "$bin/profile.XXXXXXXX"

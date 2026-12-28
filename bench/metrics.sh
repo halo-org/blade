@@ -1,3 +1,8 @@
+#!/bin/sh
+case $0 in
+    */metrics.sh) exec "${0%/*}/check_report.sh" "$@" ;;
+    metrics.sh) exec ./check_report.sh "$@" ;;
+esac
 bench_root() {
     case $0 in */*) . "${0%/*}/../test/blade/check_common.sh" ;; *) . ../test/blade/check_common.sh ;; esac
     check_root ..
@@ -5,7 +10,7 @@ bench_root() {
 
 help_page() {
     while IFS= read -r line; do printf '%s\n' "$line"; done <"bench/$1.help"
-    exit 0
+    exit "${2:-0}"
 }
 
 die() { printf '%s: %s\n' "$tool" "$*" >&2; exit 1; }
