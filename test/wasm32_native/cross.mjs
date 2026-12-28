@@ -641,6 +641,61 @@ for (const start of [1, 1024, 65533]) {
 assert.equal(spliceCases, 84);
 console.log(JSON.stringify({spliceCases, bytes: splices.bytes}));
 
+// Nested disjunctions can select a previous predicate, but arithmetic
+// consumes that fact. Store the answers separately so errors cannot cancel.
+const predicateFile = fixture('predicates.blade');
+const predicates = portable(predicateFile, 'predicates', false, true);
+assert(predicates.bytes <= 194, 'predicate fixture grew');
+const arena = Buffer.from(predicates.memory.buffer);
+let predicateCases = 0, predicateTraps = 0, predicateRejects = 0;
+const spans = [[1, 1], [1023, 1027], [65531, 65535], [131060, 131056], [511, 4096]];
+for (const [p, out] of spans) {
+    for (let i = 0; i < edges.length; ++i) {
+        const x = edges[i];
+        for (let j = 0; j < edges.length; ++j) {
+            const y = edges[j], mask = edges[(i + j) % edges.length];
+            for (const z of [0, 0x80000000, 0xffffffff]) {
+                const data = wire(x, y, z);
+                const input = Buffer.concat([wire(p, mask, out, data.length, out, 16), data]);
+                arena.fill(0xa5);
+                data.copy(arena, p);
+                const expected = Buffer.from(arena);
+                const bit = Number(x === 0 || ((y - 1) >>> 0) <= x || ((x + y) >>> 0) === 0);
+                const mixed = (mask + Number(x === y)) | Number(((x + 1) >>> 0) >= z);
+                wire(bit, mixed).copy(expected, out);
+                const call = () => predicates.run(p, mask, out);
+                if ((z & 31) === 31) {
+                    compare(predicates.host, input, Buffer.alloc(0), 65);
+                    assert.throws(call, WebAssembly.RuntimeError);
+                    ++predicateTraps;
+                } else {
+                    const last = Number(x !== y || (z & mask) === 0);
+                    wire(x === y ? 0x12345678 : 0xfedcba98, last).copy(expected, out + 8);
+                    const result = Number(z > x || y <= mask) | (bit << 31);
+                    compare(predicates.host, input, Buffer.concat([wire(result), expected.subarray(out, out + 16)]));
+                    assert.equal(call(), result);
+                    ++predicateCases;
+                }
+                assert.deepEqual(arena, expected, 'writes before and after conditional trap');
+            }
+        }
+    }
+}
+const predicateSource = readFileSync(predicateFile, 'utf8');
+for (const [before, after] of [
+    ['(classify x y)', '(classify x)'],
+    ['(load32 p 8)', '(load32 p mask)'],
+    ['(store32 out 0 bit)', '(store32 out 0)'],
+    ['(== x 0)', '(== x missing)'],
+    ['(linear-memory)', ''],
+]) {
+    const changed = predicateSource.replace(before, after);
+    assert.notEqual(changed, predicateSource);
+    predicateRejects += rejectPortable(changed, 4);
+}
+assert.deepEqual([predicateCases, predicateTraps, predicateRejects], [640, 320, 10]);
+console.log(JSON.stringify({predicateCases, predicateTraps, predicateRejects, bytes: predicates.bytes}));
+
 // A compact non-tail return branches to a typed block. Both validators
 // must check the value at the actual branch, not just at the final end.
 function resultBlock(body, valid) {
