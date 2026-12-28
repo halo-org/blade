@@ -26,7 +26,7 @@ check the word count.
 ## Choose an example
 
 Start with the [meter](examples/meter/README.md) to try shared and exclusive
-loans without I/O. For a larger program, choose one of these eight services.
+loans without I/O. For a larger program, choose one of these nine services.
 Each separates protocol logic from I/O (Sans-I/O). Run it over Linux pipes,
 then replay the same logic with an in-memory console and clock. None of the
 examples needs a network connection.
@@ -41,9 +41,10 @@ examples needs a network connection.
 | [Signed audit log](examples/audit_log/README.md) | Reject a whole batch of signed CBOR records on a duplicate. |
 | [Replicated key-value store](examples/raft_kv/README.md) | Isolate a Raft leader and replace an uncommitted write. |
 | [HTTP audit proxy](examples/http_proxy/README.md) | Check a client address and forward a signed HTTP request. |
+| [Rate limiter](examples/rate_limiter/README.md) | Set tenant quotas and replay bursts, clock faults and short writes. |
 
 The [full test suite](test.sh) (`--full`) runs the
-[commands in all nine guides](test/runner/example.commands) and checks
+[commands in all ten guides](test/runner/example.commands) and checks
 the output and exit status.
 
 ## Read a Blade program
