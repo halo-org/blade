@@ -79,6 +79,57 @@ def guards(vm, directory):
         run(image, status=255)
 
 
+def shared_guards(vm, directory):
+    source, image = directory / 'guards.blade', directory / 'guard'
+    cmp = bytes.fromhex('48 39 d0')
+
+    def compile_checks(body):
+        source.write_text(f"""(module Guard (export main) (import)
+            (fn main () u64 (uses argv) (bounds (stack 256) (heap 0) (steps 1024))
+              (let (mut a) (type (array u8 2)))
+              {body}
+              (return 42)))""")
+        compile_program(vm, [source], image)
+        code = image.read_bytes()
+        sites = [i + len(cmp) for i in range(149, len(code)) if code.startswith(cmp, i)]
+        for pc in sites:
+            if code[pc] == 0x73:
+                target = pc + 2 + struct.unpack_from('b', code, pc + 1)[0]
+                assert target in sites and target < pc
+                assert code[target:target+2] == bytes.fromhex('0f 83')
+            else:
+                assert code[pc:pc+2] == bytes.fromhex('0f 83')
+                assert pc + 6 + struct.unpack_from('<i', code, pc + 2)[0] == 137
+        return [code[pc] for pc in sites]
+
+    # The first when shrinks around both sites. Its long guard can
+    # still serve the third check, but not across the next open when.
+    assert compile_checks("""
+        (when (> (argc) 1)
+          (let _ (at a 0))
+          (let _ (at a (- (argc) 2))))
+        (let _ (at a 0))
+        (when (> (argc) 1) (let _ (at a 0)))""") == [0x0f, 0x73, 0x73, 0x0f]
+    run(image, status=42)
+    run(image, 'a', 'b', status=42)
+    run(image, 'a', 'b', 'c', status=255)
+
+    # The RHS is evaluated with the left operand on the stack. It gets
+    # its own guard, then the next statement can reuse the outer guard.
+    assert compile_checks("""
+        (let _ (at a 0))
+        (let _ (+ 1 (at a (argc))))
+        (let _ (at a 1))""") == [0x0f, 0x0f, 0x73]
+    run(image, status=42)
+    run(image, 'a', status=255)
+
+    # A 99-byte gap gives a displacement of -128. One more byte needs rel32.
+    check = '(let _ (at a 0))'
+    for padding, expected in [('(let _ (argc))' * 33, 0x73), ('(let _ 0)' * 50, 0x0f)]:
+        assert compile_checks(check + padding + check) == [0x0f, expected]
+        run(image, status=42)
+
+
 def frame_arithmetic(vm, directory):
     source, image = directory / 'arithmetic.blade', directory / 'arithmetic'
     # A parameter uses disp8. The local beyond gap needs disp32.
@@ -134,6 +185,7 @@ def main(directory):
         assert alternate.read_bytes() == images[name].read_bytes()
     native(images, directory)
     guards(vm, directory)
+    shared_guards(vm, directory)
     frame_arithmetic(vm, directory)
     windows = directory / 'windows.blade'
     windows.write_text(WINDOW_SOURCE)
