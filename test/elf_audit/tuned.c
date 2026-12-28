@@ -16,12 +16,12 @@ typedef struct {
 } Form;
 /* Prefixes include the opcode, not ModRM. Displacements are encoded units
    (EVEX compressed disp8 uses the tuple scale). NO_REG as base denotes a
-   register source. The inverted VEX.R bit selects the high dot registers. */
+   register source. */
 static const Form forms[] = {
     {SCAN,2,{0xc5,0xfe,0x6f},3,0, 5,SI,CX,0},        /* vmovdqu load */
     {SCAN,2,{0xc5,0xfe,0x7f},3,0, 7,DI,CX,0},        /* vmovdqu store */
-    {DOT,1,{0xc5,0x78,0x10},3,4, 8,SI,NO_REG,0},     /* vmovups */
-    {DOT,1,{0xc5,0x38,0x59},3,4, 8,DI,NO_REG,0},     /* vmulps */
+    {DOT,1,{0xc5,0xf8,0x10},3,0, 0,SI,NO_REG,0},     /* vmovups */
+    {DOT,1,{0xc5,0xf8,0x59},3,0, 0,DI,NO_REG,0},     /* vmulps */
     {SORT,1,{0x62,0xf2,0xfd,0x48,0x59},5,0, 0,BP,NO_REG,2},
     {SORT,1,{0x62,0xf1,0xfe,0x48,0x6f},5,0, 1,DI,NO_REG,0},
     {SORT,1,{0x62,0xf1,0xfe,0x48,0x6f},5,0, 2,SI,NO_REG,-1},
