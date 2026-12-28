@@ -110,6 +110,35 @@ static void fields(void) {
     }
 }
 
+/* Place the last row flush with the maximum representable endpoint.
+   Test each row against its children, its neighbors and a window that
+   straddles the two rows by a single byte on each side. */
+static void array_frames(void) {
+    typedef uint32_t Row[3];
+    typedef Row Table[4];
+    const Word limit=UINT64_MAX, base=limit-sizeof(Table);
+    for (Word storage=1; storage<=3; ++storage) {
+        Extent parts[1+4*(1+3)+3*3];
+        size_t n=0;
+        parts[n++]=(Extent){1,storage,limit,base,limit};
+        for (Word i=0; i<4; ++i) {
+            Word lo=base+i*sizeof(Row);
+            parts[n++]=(Extent){1,storage,limit,lo,lo+sizeof(Row)};
+            for (Word j=0; j<3; ++j) {
+                Word cell=lo+j*sizeof(uint32_t);
+                parts[n++]=(Extent){1,storage,limit,cell,cell+sizeof(uint32_t)};
+            }
+            if (i) {
+                parts[n++]=(Extent){1,storage,limit,lo-1,lo};
+                parts[n++]=(Extent){1,storage,limit,lo,lo+1};
+                parts[n++]=(Extent){1,storage,limit,lo-1,lo+1};
+            }
+        }
+        if (n!=LENGTH(parts)) exit(2);
+        field_pairs(parts,n);
+    }
+}
+
 /* Evaluate the sufficient bound, not just a sample of concrete operands.
    Detect carry independently of the kernel's subtraction-based checks. */
 static int bound(unsigned op, Word a, Word b, Word upper, Word width) {
@@ -148,9 +177,12 @@ static void projection(unsigned kind, unsigned op, Word a, Word b, Word c, Word 
        the claim's anchors separately from the certificate that names it. */
     for (unsigned i = 0; i < 4; ++i) {
         FORGE(cert[i], q.cert[i] ^ (UINT64_C(1) << 32));
+        FORGE(cert[i], q.cert[i] ^ (UINT64_C(1) << 63));
         FORGE(code[i+2].op, PARAMETER);
         FORGE(code[i+2].type, U32);
     }
+    FORGE(id,UINT32_MAX); FORGE(count,5); FORGE(length,6);
+    FORGE(claims[1].kind,kind+1);
     FORGE(id,0); FORGE(id,2); FORGE(count,3); FORGE(count,8);
     FORGE(cert[0],1); FORGE(cert[1],0); FORGE(cert[2],5); FORGE(cert[3],kind-1);
     FORGE(claims[1].path,2); FORGE(claims[1].site,7); FORGE(claims[1].a,3);
@@ -171,6 +203,11 @@ static void shift_limits(void) {
     for (unsigned width=8; width<=64; width*=2) {
         Word mask=UINT64_MAX >> (64-width);
         for (unsigned n=0; n<width; ++n) {
+            /* A bounded right-shift count includes zero, so even the
+               single high bit of the input must fit the output bound. */
+            Word bit=UINT64_C(1)<<n;
+            projection(BIT_BOUND,SHR,bit,n,bit,width);
+            projection(BIT_BOUND,SHR,bit,n,bit-1,width);
             Word last=mask >> n, result=last << n;
             projection(BIT_BOUND,SHL,last,n,result,width);
             projection(BIT_BOUND,SHL,last,n,result-1,width);
@@ -178,8 +215,8 @@ static void shift_limits(void) {
             projection(BIT_BOUND,SHL,last,(UINT64_C(1)<<32)+n,result,width);
         }
     }
-    if (counts[PROJECTION][1]-accepted != 120 ||
-        counts[PROJECTION][0]-rejected != 359+forged[PROJECTION]-edits) exit(2);
+    if (counts[PROJECTION][1]-accepted != 240 ||
+        counts[PROJECTION][0]-rejected != 479+forged[PROJECTION]-edits) exit(2);
 }
 
 static void projections(void) {
@@ -392,6 +429,7 @@ int main(int argc, char **argv) {
     if (argc != 3 || !(input=fopen(argv[1],"wb")) || !(output=fopen(argv[2],"wb"))) return 1;
     extents();
     fields();
+    array_frames();
     projections();
     edges();
     indexed();
@@ -415,6 +453,6 @@ int main(int argc, char **argv) {
         putchar('\n');
         if (!counts[i][1] || counts[i][0] <= forged[i] || (i != EXTENT && !forged[i])) return 1;
     }
-    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11447 &&
+    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11447 + 3*2*26*26 &&
              counts[GUARD][1] == 42 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 19);
 }

@@ -230,6 +230,41 @@ static void check_intervals(void) {
     CHECK(valid==360 && negatives-before==9*valid);
 }
 
+/* x >= t, y >= x + d, y < t + d. Different scales on the three
+   constraints force the coefficients of both coordinates to cancel.
+   Moving the upper endpoint by one admits (t,t+d) regardless of sign. */
+static void check_translated_intervals(void) {
+    const int32_t limits[]={INT32_MIN/32,0,INT32_MAX/32};
+    size_t valid=0, before=negatives;
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=1; y<=2*DIM; ++y) if (x!=y)
+    for (size_t i=0; i<COUNT(limits); ++i)
+    for (int d=-2; d<=2; d+=2)
+    for (unsigned signs=0; signs<8; ++signs) {
+        int32_t t=limits[i];
+        Goal g={.atoms=3,.hyps=3,.hyp={{1,0},{2,0},{4,0}},
+                .atom={GE(-3*t),GE(-5*d),GE(17*(t+d)-1)}};
+        g.atom[0].linear[x]=3;
+        g.atom[1].linear[x]=-5;
+        g.atom[1].linear[y]=5;
+        g.atom[2].linear[y]=-17;
+        for (unsigned k=0; k<3; ++k) if (signs & POS(k)) {
+            g.hyp[k]=(Clause){0,POS(k)};
+            g.atom[k].linear[0]=-1-g.atom[k].linear[0];
+            g.atom[k].linear[x]*=-1;
+            g.atom[k].linear[y]*=-1;
+        }
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,FALSE,3,85,51,15};
+        CHECK(VERIFY(g,p)==4);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[9],84),EDIT(p[10],50),EDIT(p[11],14));
+        g.atom[2].linear[0] += signs & 4 ? -1 : 1;
+        REJECT(g,p);
+    }
+    CHECK(valid==2160 && negatives-before==4*valid);
+    printf("affine_valid=%zu affine_invalid=%zu\n",valid,negatives-before);
+}
+
 /* Instantiate x in a DAG of repeated x+x or xs++xs expressions. Each
    incoming edge must target the same substituted child, even on a node
    that is shared at every level. Keep all edited terms well sorted. */
@@ -337,6 +372,25 @@ static void check_bitvectors(void) {
     puts("false_equation_masks_rejected=512 x86_hardware_pairs=100000");
 }
 
+/* A carry from adding c and a borrow from subtracting the same c
+   coincide at every bit, in either order. Flipping just one bit in
+   the second constant gives a nonzero difference even for input zero. */
+static void check_inverse_words(void) {
+    const uint64_t values[]={0,UINT64_MAX,UINT64_C(0xaaaaaaaa55555555),UINT64_C(1)<<63};
+    size_t before=negatives;
+    for (unsigned sub=0; sub<=1; ++sub) for (size_t i=0; i<COUNT(values); ++i) {
+        Goal g={.words=5,.atoms=1,.atom={ATOM(WORD_EQ,4,0)},.goal={1,0},
+            .word={VAR(0),{.op=CONST,.constant=values[i]},WORD(sub ? SUB : ADD,0,1),
+                   {.op=CONST,.constant=values[i]},WORD(sub ? ADD : SUB,2,3)}};
+        CHECK(VERIFY(g,scale)==1);
+        for (unsigned bit=0; bit<64; ++bit) {
+            g.word[3].constant=values[i] ^ (UINT64_C(1)<<bit);
+            REJECT(g,scale);
+        }
+    }
+    CHECK(negatives-before==2*COUNT(values)*64);
+}
+
 /* Exercise bytecode dispatch and index checks against known false goals.
    A countermodel for the first has P,Q,R,S,T all true. For the second,
    x=y=0 satisfies the weakened assumptions. */
@@ -366,6 +420,49 @@ static void mutations(void) {
 
 static int holds(Clause c, unsigned model) {
     return (c.pos & model) || (c.neg & ~model);
+}
+
+/* A or B, A => C, B => D, C => E, D => E, E => F. Start with the
+   32 models of !F. Under a unit hint exactly half the live models
+   survive. The final hint must remove the last one. This uses whole
+   truth tables, not the checker's two partial-assignment masks. */
+static void check_diamond(void) {
+    const Clause rows[] = {{3,0},{4,1},{8,2},{16,4},{16,8},{32,16}};
+    Goal g = {.atoms=6, .hyps=6};
+    for (unsigned i=0; i<6; ++i) g.atom[i].op=PROP;
+    size_t valid=0, before=negatives;
+    for (unsigned sign=0; sign<64; ++sign) {
+        uint64_t models[6]={0};
+        for (unsigned i=0; i<6; ++i) {
+            unsigned flip=sign & (rows[i].pos | rows[i].neg);
+            g.hyp[i]=(Clause){rows[i].pos ^ flip,rows[i].neg ^ flip};
+            for (unsigned m=0; m<64; ++m)
+                if (holds(g.hyp[i],m)) models[i] |= UINT64_C(1)<<m;
+        }
+        g.goal=(Clause){32 & ~sign,32 & sign};
+        uint64_t initial=0;
+        for (unsigned m=0; m<64; ++m)
+            if (!holds(g.goal,m)) initial |= UINT64_C(1)<<m;
+        for (unsigned order=0; order<720; ++order) {
+            uint8_t p[]={HYP,0,HYP,0,HYP,0,HYP,0,HYP,0,HYP,0,RUP,6,1,sign & 32 ? NEG|5 : 5};
+            unsigned ids[]={0,1,2,3,4,5}, rank=order;
+            uint64_t live=initial;
+            int ok=1;
+            for (unsigned n=6; n; --n) {
+                unsigned k=rank%n, id=ids[k], left=0;
+                ids[k]=ids[n-1]; rank/=n;
+                p[2*(6-n)+1]=id;
+                live &= models[id];
+                for (uint64_t bits=live; bits; bits &= bits-1) ++left;
+                if (left != (n==1 ? 0 : POS(n-2))) ok=0;
+            }
+            CHECK(live==0);
+            if (ok) { CHECK(VERIFY(g,p)==7); ++valid; }
+            else REJECT(g,p);
+        }
+    }
+    CHECK(valid==64*16 && negatives-before==64*(720-16));
+    printf("diamond_valid=%zu diamond_invalid=%zu\n",valid,negatives-before);
 }
 
 static Clause clause(unsigned i) {
@@ -601,6 +698,10 @@ int main(int argc, char **argv) {
     check_fork();
     check_intervals();
     check_shared_instances();
+    check_diamond();
+    check_translated_intervals();
+    check_inverse_words();
+    CHECK(negatives >= 154606);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
