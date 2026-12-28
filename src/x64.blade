@@ -12,8 +12,8 @@
     (uses (write o))
     (bounds (stack 32) (steps 26))
     (spec
-      (requires (buffer-bounded o))
-      (ensures (buffer-bounded o) (or o.error (appended-le o (& x 255) 1))))
+      (requires (<= o.used (len o.data)))
+      (ensures (<= o.used (len o.data)) (or o.error (appended-le o (& x 255) 1))))
 
     (body
       (let i o.used)
@@ -62,8 +62,8 @@
     (uses (write o))
     (bounds (stack 56) (steps 512))
     (spec
-      (requires (<= width 8) (buffer-bounded o))
-      (ensures (buffer-bounded o) (or o.error (appended-le o x width))))
+      (requires (<= width 8) (<= o.used (len o.data)))
+      (ensures (<= o.used (len o.data)) (or o.error (appended-le o x width))))
 
     (body
       (let (mut cursor) (type u64 o.used))
@@ -92,7 +92,7 @@
     (uses (write o))
     (bounds (stack 48) (steps 256))
     (spec
-      (requires (<= width 8) (buffer-bounded o))
+      (requires (<= width 8) (<= o.used (len o.data)))
       (ensures
         (unchanged o.used)
         (or o.error (patched-le o.data (old pc) width value))))
@@ -122,7 +122,7 @@
     (bounds (stack 96) (steps 279))
     (spec
       (requires
-        (buffer-bounded o)
+        (<= o.used (len o.data))
         (< o.used 2147483648)
         (<= pc o.used)
         (<= 4 (- o.used pc)))
@@ -178,9 +178,9 @@
     (uses (write o))
     (bounds (stack 72) (steps 312))
     (spec
-      (requires (buffer-bounded o))
+      (requires (<= o.used (len o.data)))
       (ensures
-        (buffer-bounded o)
+        (<= o.used (len o.data))
         (implies result
           (and
             (packed-dword-op o.data avx opcode dst a b)
@@ -306,7 +306,12 @@
     (uses (write p))
     (bounds (stack 88) (steps 32768))
     (spec
-      (requires (simulation-plan p))
+      (requires
+        (and p.verified
+          (> p.end 1)
+          (<= p.end (len p.code))
+          (<= p.end (len p.plan))
+          (forall i 1 p.end (equivalent-site p i))))
       (ensures (nonoverlapping-live-locations p)))
 
     (body
@@ -361,7 +366,7 @@
     (bounds (stack 32) (steps 25))
     (spec
       (requires (>= op 13) (<= op 18))
-      (ensures (== result (comparison-setcc op signed))))
+      (ensures (<= result 0x9f) (== result (comparison-setcc op signed))))
 
     (body
       (let (mut codes) (type u64 UnsignedConditions))
@@ -398,7 +403,13 @@
     (uses (read p) (write o))
     (bounds (stack 288) (steps 1048576))
     (spec
-      (requires (simulation-plan p) (< target p.end))
+      (requires
+        (and p.verified
+          (> p.end 1)
+          (<= p.end (len p.code))
+          (<= p.end (len p.plan))
+          (forall i 1 p.end (equivalent-site p i)))
+        (< target p.end))
       (ensures (or o.error (parallel-edge-copy p i target))))
 
     (body
@@ -429,7 +440,13 @@
     (uses (read p) (write o))
     (bounds (stack 248) (steps 8192))
     (spec
-      (requires (simulation-plan p) (< i p.end))
+      (requires
+        (and p.verified
+          (> p.end 1)
+          (<= p.end (len p.code))
+          (<= p.end (len p.plan))
+          (forall i 1 p.end (equivalent-site p i)))
+        (< i p.end))
       (ensures (or o.error (slice-access p i))))
 
     (body
@@ -471,7 +488,13 @@
     (uses (write o) (write p))
     (bounds (stack 416) (steps 4194304))
     (spec
-      (requires (simulation-plan p) (< i p.end))
+      (requires
+        (and p.verified
+          (> p.end 1)
+          (<= p.end (len p.code))
+          (<= p.end (len p.plan))
+          (forall i 1 p.end (equivalent-site p i)))
+        (< i p.end))
       (ensures (or o.error (encoded-row p i))))
 
     (body
@@ -560,11 +583,23 @@
     (uses (write o p))
     (bounds (stack 536) (steps 2147483648))
     (spec
-      (requires (simulation-plan p) (buffer-bounded o))
+      (requires
+        (and p.verified
+          (> p.end 1)
+          (<= p.end (len p.code))
+          (<= p.end (min 257 (len p.plan)))
+          (forall i 1 p.end (equivalent-site p i)))
+        (<= o.used (len o.data)))
       (ensures
-        (buffer-bounded o)
+        (<= o.used (len o.data))
         (implies result
-          (all (encoded-function p o) (== p.base (old o.used)) (== p.tail o.used)))))
+          (and
+            (not o.error)
+            (== p.base (old o.used))
+            (== p.tail o.used)
+            (forall s
+              (window p.plan 1 (- p.end 1))
+              (and (<= p.base s.pc) (<= s.pc s.stop) (<= s.stop p.tail)))))))
 
     (body
       (let end p.end)
@@ -603,8 +638,28 @@
     (uses (write o) (read fs p))
     (bounds (stack 192) (steps 1048576))
     (spec
-      (requires (encoded-function p o) (<= (len fs) 64))
-      (ensures (implies result (resolved-edges p fs)) (unchanged o.used)))
+      (requires
+        (and p.verified
+          (> p.end 1)
+          (<= p.tail o.used)
+          (<= o.used (len o.data))
+          (<= p.end (min 257 (len p.plan)))
+          (forall s
+            (window p.plan 1 (- p.end 1))
+            (and (<= p.base s.pc) (<= s.pc s.stop) (<= s.stop p.tail))))
+        (<= (len fs) 64))
+      (ensures
+        (implies result
+          (forall s
+            (window p.plan 1 (- p.end 1))
+            (implies
+              (one-of s.op Opcode.Invoke Opcode.Jump Opcode.Branch)
+              (rel32-target o.data s.patch
+                (select
+                  (== s.op Opcode.Invoke)
+                  (at fs (lookup fs s.a) base)
+                  (at p.plan (select (== s.op Opcode.Jump) s.a s.b) pc))))))
+        (unchanged o.used)))
 
     (body
       (let plan p.plan)
