@@ -3,9 +3,21 @@ bench_root() {
     check_root ..
 }
 
-workspace() {
-    check_workspace "$1/$2.XXXXXXXX"
-    tmp=$d
+help_page() {
+    while IFS= read -r line; do printf '%s\n' "$line"; done <"bench/$1.help"
+    exit 0
+}
+
+die() { printf '%s: %s\n' "$tool" "$*" >&2; exit 1; }
+
+bench_options() {
+    bench_root
+    tool=$1 cpu=${CPU:-auto} previous= wasm=no; shift
+    for option do
+        if [ "$previous" = --cpu ]; then cpu=$option; fi
+        case $option in --wasm32) wasm=yes ;; -h|--help) help_page "${tool#run_}" ;; esac
+        previous=$option
+    done
 }
 
 # Auto pinning is optional. An explicit CPU request must succeed.
@@ -23,6 +35,12 @@ pin_cpu() {
         ''|0?*|*[!0-9]*) die 'expected a CPU number' ;;
         *) taskset -pc "$cpu" $$ >/dev/null || die "cannot pin CPU $cpu" ;;
     esac
+}
+
+prepare_benchmark() {
+    pin_cpu
+    [ -d build ] || mkdir -p build
+    check_workspace "build/$1.XXXXXXXX"
 }
 
 build_control() {
