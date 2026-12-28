@@ -44,4 +44,18 @@ int word_put(struct word_map *m, uint64_t key, uint64_t value);
 int word_get(const struct word_map *m, uint64_t key, uint64_t *value);
 int word_delete(struct word_map *m, uint64_t key);
 uint64_t filter_sum(const uint32_t *data, size_t n, uint32_t limit, uint64_t total);
+
+size_t cardinality(const uint64_t *words, size_t n);
+size_t first_free(const uint64_t *words, size_t n);
+size_t first_equal(const uint64_t *a, size_t n, uint64_t key);
+size_t dedup(uint32_t *a, size_t n);
+size_t find_slice(const uint8_t *s, size_t n, const char *needle);
+size_t trim_span(const uint8_t *s, size_t n, size_t *start);
+
+struct bucket {
+    uint64_t anchor, due[4];
+    unsigned capacity, tokens, used, head;
+};
+int quota(struct bucket accounts[2], uint64_t now, const char *request, size_t n,
+          uint8_t out[4]);
 #endif

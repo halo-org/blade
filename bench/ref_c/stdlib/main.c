@@ -181,5 +181,9 @@ int main(void) {
     bench_suite();
     bench_streams();
     bench_state();
+    bench_access();
+    bench_boundaries();
+    bench_blocks();
+    bench_messages();
     return fflush(stdout) != 0;
 }

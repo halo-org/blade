@@ -54,7 +54,9 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_wire.c" "$src/frames.c" "$src/routing.c" "$src/text.c" \
     "$src/bench_collections.c" "$src/collections.c" "$src/bench_public.c" \
     "$src/bench_protocols.c" "$src/bench_streams.c" "$src/streams.c" \
-    "$src/bench_state.c" "$src/state.c" "$src/tests.c" -lcrypto -o "$d/gcc"; then
+    "$src/bench_state.c" "$src/state.c" \
+    "$src/bench_access.c" "$src/access.c" "$src/bench_boundaries.c" "$src/boundaries.c" \
+    "$src/bench_blocks.c" "$src/bench_messages.c" "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
 build_control "$bin/blade_rel" "$d/report" "$src/report.blade"
@@ -62,7 +64,12 @@ suites='parsers crypto_encode crypto http_ws net_routing codecs collections_extr
 for suite in $suites; do
     "$bin/blade_rel" build --std "bench/std/$suite.blade" -o "$d/$suite"
 done
-for suite in report $suites; do
+"$bin/blade_rel" build --std examples/rate_limiter/quota.blade "$src/metrics.blade" "$src/access.blade" -o "$d/access"
+edges='boundaries blocks messages'
+for suite in $edges; do
+    "$bin/blade_rel" build --std "$src/metrics.blade" "$src/$suite.blade" -o "$d/$suite"
+done
+for suite in report $suites access $edges; do
     "$bin/blade1" verify "$d/$suite"
     "$bin/blade_rel" verify "$d/$suite"
 done
