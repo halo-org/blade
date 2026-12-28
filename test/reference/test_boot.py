@@ -205,6 +205,79 @@ def frame_arithmetic(vm, directory):
     assert grown.read_bytes() == image.read_bytes()
 
 
+def scalar_slots(vm, directory):
+    source, image = directory / 'slots.blade', directory / 'slots'
+    source.write_text("""(module Slots (export main) (import)
+        (fn extend ((n u64) (m u64) (v i8)) i64 (bounds (stack 128) (steps 128))
+          (return (+ (i64 v) (+ n m))))
+        (fn normalized ((b bool)) u64 (bounds (stack 128) (steps 128))
+          (return (u64 b)))
+        (fn main () u64 (uses) (bounds (stack 1024) (steps 2048))
+          (let (mut count) (type u64 0))
+          (for i 127 127 (return 1))
+          (for i 127 128 (set! count (+ count 1)))
+          (for i 2147483646 2147483647 (set! count (+ count 1)))
+          (for i 2147483647 2147483648 (set! count (+ count 1)))
+          (let (mut stop) (type u64 3))
+          (for i 0 stop (set! stop 0) (set! count (+ count 1)))
+          (when (!= count 6) (return 2))
+          (let v (i8 255))
+          (when (>= v 0) (return 3))
+          (when (!= (extend count 37 v) 42) (return 4))
+          (let (mut bytes) (type (array u8 1)))
+          (set! (at bytes 0) 2)
+          (let raw (at (view-as bool bytes) 0))
+          (when (!= (normalized raw) 1) (return 5))
+          (let fresh (i8 255))
+          (return (u64 (extend count 37 fresh)))))""")
+    compile_program(vm, [source], image)
+    run(image, status=42)
+    code = image.read_bytes()[149:]
+    # Keep the signed-immediate boundaries, and snapshot every dynamic limit.
+    assert bytes.fromhex('48 83 7d f0 7f') in code
+    assert bytes.fromhex('48 3d 80 00 00 00') in code
+    assert bytes.fromhex('48 3d ff ff ff 7f') in code
+    assert bytes.fromhex('48 3d 00 00 00 80') not in code
+    # A frame push and an immediate push both preserve the fresh value in RAX.
+    assert bytes.fromhex('ff 75 f8 6a 25 50 e8') in code
+
+
+def slice_slots(vm, directory):
+    source, image = directory / 'slices.blade', directory / 'slices'
+    program = """(module Slices (export main) (import)
+        (struct Box (layout 24 8) (tag u64 0) (data (slice u8) 8))
+        (struct Trio (layout 3 1) (first u8 0))
+        (fn count ((b Box)) u64 (uses (read b)) (bounds (stack 128) (steps 128))
+          (return (len b.data)))
+        (fn main () u64 (uses) (bounds (stack 2048) (steps 2048))
+          (let (mut words) (type (array u32 4)))
+          (let bytes (view-as u8 words))
+          (when (!= (len bytes) 16) (return 1))
+          (let cut (window bytes 1 15))
+          (let box (Box 0 cut))
+          (when (!= (len box.data) 15) (return 2))
+          (when (!= (count box) 15) (return 3))
+          (let scaled (view-as u32 cut))
+          (when (!= (len scaled) 3) (return 4))
+          (when (!= (len (view-as Trio cut)) 5) (return 5))
+          (when (== (len words) 4)
+            (let tail (window cut 14 1))
+            (set! (at tail 0) 42))
+          (return (u64 (at bytes 15)))))"""
+    source.write_text(program)
+    compile_program(vm, [source], image)
+    run(image, status=42)
+    code = image.read_bytes()[149:]
+    # Store the descriptor once, then load its count directly from the slot.
+    assert bytes.fromhex('48 89 45 d0 48 89 55 d8 48 8b 45 d8') in code
+    assert bytes.fromhex('48 8b 40 10') in code  # length through the parameter
+    assert bytes.fromhex('48 c1 e8 02') in code  # divide by four, dropping the tail
+    assert code.count(bytes.fromhex('48 f7 f1')) == 1  # only Trio needs DIV
+    source.write_text(program.replace('window bytes 1 15', 'window bytes 2 15'))
+    compile_program(vm, [source], image)
+    run(image, status=255)
+
+
 def shared_returns(vm, directory):
     source, image = directory / 'returns.blade', directory / 'returns'
 
@@ -306,6 +379,8 @@ def main(directory):
     crossing_branches(vm, directory)
     frame_tests(vm, directory)
     frame_arithmetic(vm, directory)
+    scalar_slots(vm, directory)
+    slice_slots(vm, directory)
     windows = directory / 'windows.blade'
     windows.write_text(WINDOW_SOURCE)
     compile_program(vm, [windows], directory / 'windows-boot')

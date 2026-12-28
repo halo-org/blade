@@ -90,7 +90,7 @@
   (if (> zero-pc p) (set! zero-pc (- zero-pc n)) nil)
   (if (> ret-pc p) (set! ret-pc (- ret-pc n)) nil)
   (if (pair? targets) (slide targets p n) nil)
-  (slide calls p n) (set! held #f) (set! bool-end #f)))
+  (slide calls p n) (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
 (define compact (lambda (p cc delta)
   (shorten p cc (if (= cc 0xe9) 3 4) delta))) ; jmp shrinks by 3, Jcc by 4
 ; Even a short crossing jump may precede a long suffix. Bound each
@@ -395,25 +395,26 @@
   (set! frame-size (+ frame-size (* 8 (/ (+ n 7) 8))))
   (if (> frame-size 2147483647) (error "frame too large") (- 0 frame-size))))
 ; Short displacement and immediate forms sign-extend their last byte.
-(define small (lambda (n) (if (number? n) (if (< n 128) (>= n 0) #f) #f)))
+(define small (lambda (n) (if (number? n) (if (< n 0) #f (< n 128)) #f)))
 ; Sign-extended arithmetic immediates must stay nonnegative at 32 bits.
-(define immediate-int? (lambda (n) (if (number? n) (if (>= n 0) (< n 2147483648) #f) #f)))
+(define immediate-int? (lambda (n) (if (number? n) (if (< n 0) #f (< n 2147483648)) #f)))
 ; The accumulator form omits ModRM and takes just two opcode bytes
 ; before imm32. Other instructions keep their three-byte opcode.
 (define immediate (lambda (short full n)
-  (if (if (< n 128) (>= n -128) #f)
+  (if (if (< n -128) #f (< n 128))
     (le (+ short (* n 0x1000000)) 4)
     (if (< full 65536) (le (+ full (* n 65536)) 6) (le (+ full (* n 0x1000000)) 7)))))
 ; Frame and field loads dominate emission. Pack the displacement once;
 ; changing ModRM from mod=01 to mod=10 selects disp32 instead of disp8.
+; Use two local < tests so Lisp0 can fuse each comparison and branch.
 (define offset (lambda (op n)
   (set! op (+ op (* n 0x1000000)))
-  (if (if (< n 128) (>= n -128) #f)
+  (if (if (< n -128) #f (< n 128))
     (if (> pc limit) (slow-le op 4) (set! pc (store-le! image pc op 4)))
     (le (+ op 0x400000) 7))))
 (define offset2 (lambda (op n)
   (set! op (+ op (* n 65536)))
-  (if (if (< n 128) (>= n -128) #f)
+  (if (if (< n -128) #f (< n 128))
     (if (> pc limit) (slow-le op 3) (set! pc (store-le! image pc op 3)))
     (le (+ op 0x4000) 6))))
 (define frame (lambda (n) (offset 0x458d48 n)))
@@ -431,7 +432,8 @@
     (frame off)
     (clear-block size (assq size clear-ops))
     off)))
-; A fresh word binding leaves its value in RAX. Reset on code motion or loop entry.
+; A fresh scalar binding leaves its value in RAX. Code motion and loop
+; entry invalidate the marker. Direct argument pushes preserve RAX.
 (define held #f) (define held-offset 0)
 ; A local is always a simple name. Cache only checked symbols, not slots.
 (define simple-names (vector 1024))
@@ -448,7 +450,7 @@
   (if op
     (begin
       (set! op (cdr op)) ; bits, length, ModRM place
-      (if (if (< off 128) (>= off -128) #f)
+      (if (if (< off -128) #f (< off 128))
         (le (+ (car op) (* (+ (+ base 64) (* 256 off)) (car (cdr (cdr op))))) (+ 1 (car (cdr op))))
         (begin (le (+ (car op) (* (+ base 128) (car (cdr (cdr op))))) (car (cdr op))) (dword off))))
     (offset (if (= base 5) 0x458b48 0x408b48) off))))
@@ -459,13 +461,18 @@
 (define capture (lambda (t base size off)
   (offset base off) (offset size (+ off 8)) (cons 'captured (cdr t))))
 ; Parameters hold aggregate pointers. Locals store aggregates inline.
+; For 'len, return the same marker if RAX already has the count instead
+; of an address. A slice parameter still needs a pointer load first.
 (define slot (lambda (value t off)
   (if (if (pair? t) (aggregate t) #f)
-    (if (if (= value 'index) (if (< off 0) (slice? t) #f) #f)
-      (set! t (capture t 0x4d8b48 0x558b48 off))
-      (offset (if (> off 0) 0x458b48 0x458d48) off))
+    (if (if (= value 'len) (= (head t) 'array) #f)
+      (begin (literal (third t)) (set! t 'len))
+      (if (if (< off 0) (if (assq value '((index) (len))) (slice? t) #f) #f)
+        (if (= value 'index) (set! t (capture t 0x4d8b48 0x558b48 off))
+          (begin (offset 0x458b48 (+ off 8)) (set! t 'len)))
+        (offset (if (> off 0) 0x458b48 0x458d48) off)))
     (if value
-      (if (if (= pc held) (if (= held-offset off) (word? t) #f) #f) nil
+      (if (if (= pc held) (= held-offset off) #f) nil
         (if (= t 'u64) (offset 0x458b48 off) (load-at 5 off (assq t load-ops))))
       (frame off))) t))
 (define effective (lambda (t)
@@ -498,7 +505,9 @@
     (if (= off 0) (load ft)
       (if (= ft 'u64) (offset 0x408b48 off) (load-at 0 off (assq ft load-ops))))
     (if (if (= value 'index) (if (> off 0) (slice? ft) #f) #f)
-      (set! ft (capture ft 0x488b48 0x508b48 off)) (add-offset off))) ft))
+      (set! ft (capture ft 0x488b48 0x508b48 off))
+      (if (if (= value 'len) (slice? ft) #f)
+        (begin (offset 0x408b48 (+ off 8)) (set! ft 'len)) (add-offset off)))) ft))
 ; Both reads and constructors operate on the finalized (layout size align).
 (define checked-field (lambda (t ft off x)
   (set! t (car (cdr (cdr t))))
@@ -529,8 +538,16 @@
   (if (= (head t) 'array) (begin (byte 0xba) (dword (third t)))
     (if (slice? t) (le 0x008b4808508b48 7) (fail "not an array or slice" t)))
   (second t)))
+; The final two stores and LEA have no internal branches. If a binding
+; immediately consumes this fresh descriptor, save-at can redirect both
+; stores without copying the descriptor or changing the frame layout.
+(define descriptor-end #f) (define descriptor-start 0)
+(define store-descriptor (lambda (off)
+  (offset 0x458948 off) (offset 0x558948 (+ off 8))))
 (define descriptor-at (lambda (elem off)
-  (offset 0x458948 off) (offset 0x558948 (+ off 8)) (frame off) (pair 'mut-slice elem)))
+  (set! descriptor-start pc)
+  (store-descriptor off) (frame off)
+  (set! descriptor-end pc) (pair 'mut-slice elem)))
 (define descriptor (lambda (elem) (descriptor-at elem (reserve 16))))
 (define scale (lambda (short size)
   (if (= size 1) nil (immediate short (- short 0x200) size)))) ; IMUL r,r,imm8 or imm32
@@ -618,11 +635,19 @@
       (le 0xf572d63948 5) ; cmp rsi,rdx; jb -11
       (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))))
 (define byte-count (lambda (elem) (scale 0xd26b48 (width elem))))
+; RDX holds an unsigned byte count. SHR discards partial elements just
+; like DIV for power-of-two widths. A byte view needs neither operation.
+(define element-count (lambda (n)
+  (if (= n 1) nil
+    (let ((shift (assq n '((2 1) (4 2) (8 3) (16 4) (32 5) (64 6)))))
+      (le 0xd0894850 4) ; push rax; mov rax,rdx
+      (if shift (le (+ 0xe8c148 (* (second shift) 0x1000000)) 4)
+        (begin (le 0xb9d231 3) (dword n) (le 0xf1f748 3)))
+      (le 0x58c28948 4))))) ; mov rdx,rax; pop rax
 (install '(view-as) (lambda (x)
   (let ((elem (canonical (second x))) (base (expr (third x))))
     (byte-count (unpack base))
-    (le 0xb9d231d0894850 7) (dword (width elem))
-    (le 0x58c28948f1f748 7) (view-type base elem))))
+    (element-count (width elem)) (view-type base elem))))
 (define pointer (lambda (t) (if (slice? t) (le 0x008b48 3) nil) 'u64))
 (define convert-block (lambda (t from)
   (if (assq t unions) (fail "enum mismatch" t) nil)
@@ -747,8 +772,10 @@
 ; Small literals fit every integer type. Named constants keep their type:
 ; e.g. a literal on the left still needs the RHS width and signedness.
 (define small-int (lambda (t x) (if (small x) (if (= t 'bool) #f (assq t widths)) #f)))
-(define push-small (lambda (n t) (le (+ 0x6a (* n 256)) 2) t))
-(define push-int (lambda (n) (le (+ 0x68 (* n 256)) 5)))
+(define push-small (lambda (n t)
+  (le (+ 0x6a (* n 256)) 2) (if (= held (- pc 2)) (set! held pc) nil) t))
+(define push-int (lambda (n)
+  (le (+ 0x68 (* n 256)) 5) (if (= held (- pc 5)) (set! held pc) nil)))
 (define emit-int (lambda (n t emit) (if (small-int t n) (emit n t) #f)))
 (define emit-enum (lambda (t name emit)
   (if (assq t unions) #f
@@ -817,7 +844,9 @@
     (if (assq t '((u8) (i8) (bool))) (offset2 0x7d80 off) (offset2 0x7d83 off)))
   (byte b) (if (signed t) (third op) (car (cdr op)))))
 (define compare-local (lambda (op t off b n)
-  (if (number? n) (frame-condition op t off n) (cmp op (slot #t t off) b))))
+  (if (number? n)
+    (if (if (= pc held) (= held-offset off) #f) (cmp op t n) (frame-condition op t off n))
+    (cmp op (slot #t t off) b))))
 (define local-condition (lambda (op a b entry)
   (if (if entry (not (assq a builtins)) #f)
     (begin (set! entry (cdr entry))
@@ -842,7 +871,8 @@
 ; Compare that byte with zero, not one. Loads may see any nonzero value.
 (define test-name (lambda (x binding)
   (if (if binding (if (= (car (cdr binding)) 'bool) (not (assq x builtins)) #f) #f)
-    (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0))
+    (if (if (= pc held) (= held-offset (cdr (cdr binding))) #f) (le 0xc085 2)
+      (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0)))
     (test (expr x)))))
 (define branch-on (lambda (x yes)
   (if (pair? x) (branch-op x yes (car x))
@@ -867,13 +897,18 @@
   (set-car! (cdr item) (canonical (car (cdr item))))
   (if (= (head (car item)) 'params) (error "write ((name T) ...) or ()") nil)
   (each param-type (car item))))
-; Match each actual once. A whole word on the frame needs no conversion
-; or intermediate accumulator, but a narrower local must be extended.
-; Aggregate parameters, unlike local aggregates, already hold pointers.
+; Every scalar slot is a word. For identical narrow types, the callee
+; reads and extends just the declared bytes. Bool still needs conversion
+; to 0 or 1. Only parameters hold aggregate pointers; locals are inline.
 (define arg-slot (lambda (t from off)
-  (if (if (word? t) (word? from)
-        (if (> off 0) (if (slice? t) (slice? from) (if (= t from) (aggregate t) #f)) #f))
-    (offset2 0x75ff off) (begin (convert t (slot #t from off)) (byte 0x50))) #t))
+  (if (if (= t from)
+        (if (pair? t) (if (> off 0) #t (assq (car t) references)) (not (= t 'bool)))
+        (if (word? t) (word? from)
+          (if (> off 0) (if (slice? t) (slice? from) #f) #f)))
+    (if (= held pc)
+      (begin (if (= off held-offset) (byte 0x50) (offset2 0x75ff off)) (set! held pc))
+      (offset2 0x75ff off))
+    (begin (convert t (slot #t from off)) (byte 0x50))) #t))
 (define name-arg (lambda (t x b)
   (if (assq x builtins) (if (assq t widths) (push-small (if (= x 'true) 1 0) t) #f)
     (if b (arg-slot t (car (cdr b)) (cdr (cdr b)))
@@ -923,7 +958,7 @@
       (set! env saved) t))))
 (define tag-literal (lambda (n t) (literal n) t))
 (define member-value (lambda (m t)
-  (if (= (car m) 'field) (field m (if (= t 'index) t #t))
+  (if (= (car m) 'field) (field m (if t t #t))
     (let ((v (if (if t (not (aggregate t)) #f) (emit-tag m tag-literal) #f)))
       (if v v (tag-value m))))))
 (define global-value (lambda (x t s item)
@@ -932,7 +967,7 @@
   (if (= (bytes-ref s 0) 64) (wide (wide-value s)) (global-value x t s (find-name x)))))
 ; For a local, consume the type/offset pair directly in the VM.
 (define name-value (lambda (x b t)
-  (if b (begin (set! b (cdr b)) (slot (if (= t 'index) t #t) (car b) (cdr b)))
+  (if b (begin (set! b (cdr b)) (slot (if t t #t) (car b) (cdr b)))
     (named-value x t (symbol->bytes x)))))
 (define identifier (lambda (x t)
   (if (assq x builtins)
@@ -1016,7 +1051,10 @@
 (define emit-length (lambda (t)
   (if (slice? t) (le 0x08408b48 4)
     (if (= (head t) 'array) (literal (third t)) (fail "not an array or slice" t))) 'u64))
-(install '(len) (lambda (x) (emit-length (expr (car (cdr x))))))
+(define length-value (lambda (x)
+  (set! x (if (symbol? x) (identifier x 'len) (expr x)))
+  (if (= x 'len) 'u64 (emit-length x))))
+(install '(len) (lambda (x) (length-value (car (cdr x)))))
 (install '(data ptr) (lambda (x) (pointer (expr (second x)))))
 (install '(view) (lambda (x) (descriptor (unpack (expr (second x))))))
 (install '(buffer slice mut-slice) (lambda (x)
@@ -1050,7 +1088,9 @@
 ; word, so scalar bindings can store it directly without a stack spill.
 (define save-at (lambda (t off)
   (if (if (pair? t) (aggregate t) #f)
-    (begin (offset 0x7d8d48 off) (copy-bytes (width t)))
+    (if (if (= pc descriptor-end) (slice? t) #f)
+      (begin (set! pc descriptor-start) (set! descriptor-end #f) (store-descriptor off))
+      (begin (offset 0x7d8d48 off) (copy-bytes (width t))))
     (offset 0x458948 off)) off))
 (define save (lambda (t) (save-at t (reserve (width t)))))
 (define bind-value (lambda (key t)
@@ -1149,14 +1189,22 @@
 (stmt 'while (lambda (x)
   (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f))))
 (define save-bound (lambda (x) (typed 'u64 x) (save 'u64)))
+; Keep the original slot reservation even when the limit fits in the
+; compare. Negative displacements denote bounds evaluated once at entry.
+(define loop-bound (lambda (x)
+  (if (immediate-int? x) (begin (reserve 8) x) (save-bound x))))
 (define for-body (lambda (xs idx top end)
   (sequence xs) (offset 0x45ff48 idx) (loop-end top end)))
 (define for-test (lambda (x idx limit top)
-  (local (car x) 'u64 idx) (offset 0x458b48 idx) (offset 0x453b48 limit)
+  (local (car x) 'u64 idx)
+  (if (>= limit 0)
+    (if (small limit) (begin (offset 0x7d8348 idx) (byte limit))
+      (begin (offset 0x458b48 idx) (compare-int limit 'u64)))
+    (begin (offset 0x458b48 idx) (offset 0x453b48 limit)))
   (for-body (cdr (cdr (cdr x))) idx top (jump 0x830f 2))))
 (stmt 'for (lambda (x)
   (set! x (cdr x))
-  (restore-env env (for-test x (save-bound (car (cdr x))) (save-bound (car (cdr (cdr x)))) pc))))
+  (restore-env env (for-test x (save-bound (car (cdr x))) (loop-bound (third x)) pc))))
 ; cond requires a bool even though when accepts integer conditions.
 ; Boolean operators and comparisons can branch without a SETcc round trip.
 (define choice-test (lambda (x)
