@@ -400,12 +400,12 @@
 
   (const host (slice u8) "--manifest @/plan --row host")
 
-  (fn reject-composition ((m (ref Matrix))) unit
-    (uses linux (write m))
+  (fn reject-composition ((m (ref Matrix)) (table (slice u8)) (inputs (slice u8))) unit
+    (uses linux (write m) (read table inputs))
     (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
 
     (let s m.s)
-    (let (mut rows) (type Cursor (Cursor (load "test/multimodule/composition.cases"))))
+    (let (mut rows) (type Cursor (Cursor (load table))))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
       (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
@@ -419,7 +419,7 @@
       (for i 0 3
         (let action
           (select (== i 0) "check" (select (== i 1) "audit --status" "build")))
-        (let command (args m.cc (args action host)))
+        (let command (args m.cc (args action inputs)))
         (execute s (select (== i 2) (args command "-o @/rejected") command) status)
         (require s (has s.errors reason) reason)
         (no-output s (path s "@/rejected"))
@@ -507,9 +507,197 @@
       (verify-both s "@/selected" 0)
       (execute s "@/selected" 42)
       (set! m.checks (+ m.checks 5))
-      (reject-composition m))
+      (reject-composition m "test/multimodule/composition.cases" host))
 
     (return (revise-composition m)))
+
+  (const braided (slice u8) "--manifest @/braid-plan --row host")
+
+  (fn braid-order ((k u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 32768) (heap 4194304) (steps 288230376151711744))
+
+    (let (mut stems)
+      (type Cursor
+        (Cursor
+          "root sum east west blend red blue bridge lower upper join left right leaf pipeline token")))
+    (let (mut paths) (type (array Block 16)))
+    (for i 0 16
+      (let name (next-item (ref stems)))
+      (set! (at paths i text) (join "@/woven/" (join name ".blade"))))
+
+    (let (mut order) (type (slice u8) ""))
+    (let (mut seen) (type u64 0))
+    (for j 0 16
+      (let i (% (+ k (* j (+ 1 (* 2 k)))) 16))
+      (set! seen (| seen (<< (u64 1) i)))
+      (set! order (args order (at paths i text))))
+
+    (need (== seen 65535) "all generic and opaque providers")
+    (return order))
+
+  (fn braid-proof ((m (ref Matrix)) (order (slice u8))) unit
+    (uses linux (write m) (read order))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+
+    (let s m.s)
+    (let cmd (args "audit --status" order))
+    (execute s (args dev cmd) 0)
+    (let report (join s.output ""))
+    (execute s (args release cmd) 0)
+    (require s (same report s.output) "identical proof replay in both compilers")
+    (require s
+      (exact-line report
+        "proved_clauses=16 unproved_clauses=13 unproved_export_clauses=1 unproved_bounds=68")
+      "braided graph summary")
+    (require s (== (lines report "requires [proved] (<= x 255)") 1) "shared leaf")
+    (require s
+      (== (lines report "ensures [proved] (<= result 255)") 9)
+      "six arms, leaf, token and root")
+    (require s (== (lines report "ensures [proved] (<= result 510)") 3) "three joins")
+    (require s (== (lines report "ensures [proved] (<= result 1023)") 1) "bridge")
+    (require s
+      (== (lines report "ensures [unproved] (twice result v)") 6)
+      "outer generic obligations")
+    (require s
+      (== (lines report "ensures [unproved] (applied result v)") 6)
+      "nested generic obligations")
+    (let (mut arms) (type Cursor (Cursor "Left Right Red Blue East West")))
+    (for i 0 6
+      (let prefix (args "private fn" (next-item (ref arms))))
+      (require s (exact-line report (join prefix ".advance")) prefix)
+      (require s (exact-line report (join prefix ".apply-one")) prefix)
+      (set! m.checks (+ m.checks 2)))
+
+    (execute s (args m.cc (args "audit" order)) 0)
+    (require s (== (prefix-lines s.output "module ") 16) "complete public graph")
+    (require s (exact-line s.output "(type Token)") "opaque provider")
+    (require s (not (has s.output "Cell")) "hidden token layout")
+    (require s (not (has s.output "advance")) "private instances")
+    (set! m.checks (+ m.checks 12))
+    (return unit))
+
+  (fn braid-images ((m (ref Matrix)) (k u64)) unit
+    (uses linux (write m))
+    (bounds (stack 393216) (heap 268435456) (steps 9223372036854775808))
+
+    (let s m.s)
+    (let order (braid-order k))
+    (set! m.cc (select (== (% k 2) 0) dev release))
+    (braid-proof m order)
+    (let first (args m.cc "build --nonfunc --invariants"))
+    (let other (select (same m.cc dev) release dev))
+    (let second (args other "build --nonfunc --invariants --cache=@/braid-pairs"))
+    (build-image s (args first order) "@/uncached")
+    (build-image s (args second order) "@/replayed")
+    (cache-log s (path s order) (select (== k 0) "cache miss:" "cache hit:"))
+    (same-file s "@/uncached" "@/replayed")
+    (verify-both s "@/replayed" 0)
+    (execute s "@/replayed" 29)
+    (build-image s
+      (args m.cc (args "--internal-dev --nonfunc --invariants" order)) "@/checked")
+    (verify-both s "@/checked" 0)
+    (execute s "@/checked" 29)
+    (set! m.checks (+ m.checks 8))
+    (when (== k 0)
+      (build-image s (args first braided) "@/manifest-image")
+      (same-file s "@/uncached" "@/manifest-image")
+      (set! m.checks (+ m.checks 1)))
+    (return unit))
+
+  (fn proof-controls ((m (ref Matrix)) (owner (slice u8)) (sibling (slice u8))) unit
+    (uses linux (write m) (read owner sibling))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+
+    (let s m.s)
+    (let dir (path s "@/braid-pairs/"))
+    (let file (join dir (join owner ".bproof")))
+    (let original (load file))
+    (let peer (load (join dir (join sibling ".bproof"))))
+    (need
+      (and (== (len original) (len peer)) (not (same original peer)))
+      "distinct same-sized sibling proofs")
+    (need (> (len original) 33) file)
+    (let pos (- (len original) 33))
+    (let (mut byte) (type (array u8 1)))
+    (let command
+      (args "build --nonfunc --invariants --cache=@/braid-pairs"
+        (args braided "-o @/rejected")))
+    (for fault 0 9
+      (let (mut changed) peer)
+      (when (< fault 8)
+        (set! (at byte 0) (^ (at original pos) (u8 (<< 1 fault))))
+        (set! changed (replace-bytes original pos 1 byte))
+        (set! m.flips (+ m.flips 1)))
+      (save file changed)
+      (for tier 0 2
+        (execute s (args (select (== tier 0) dev release) command) 8)
+        (no-output s (path s "@/rejected"))
+        (require s (has s.errors "Invalid cache pair:") owner)
+        (need (same changed (load file)) "failed replay must not publish")
+        (set! m.controls (+ m.controls 1))))
+
+    (return (save file original)))
+
+  (fn isolate-replay ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 262144) (heap 67108864) (steps 4611686018427387904))
+
+    (let s m.s)
+    (let tool "@/tampered build --nonfunc --invariants")
+    (let cached (args tool (args "--cache=@/braid-pairs" braided)))
+    (deny m (args tool braided) "certificate replay seal:")
+    (build-image s cached "@/warm")
+    (cache-log s (path s (braid-order 0)) "cache hit:")
+    (same-file s "@/manifest-image" "@/warm")
+    (let iface (path s "@/braid-pairs/Leaf.biface"))
+    (let cert (path s "@/braid-pairs/Leaf.bproof"))
+    (let original (load iface))
+    (let proof (load cert))
+    (remove iface)
+    (remove cert)
+    (deny m cached "certificate replay seal:")
+    (no-output s iface)
+    (no-output s cert)
+    (save iface original)
+    (save cert proof)
+    (set! m.checks (+ m.checks 4))
+    (return unit))
+
+  (fn braid ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let s m.s)
+    (directory (path s "@/braid-pairs"))
+    (fixtures s "test/multimodule/braid.sources")
+    (for k 0 16
+      (braid-images m k))
+
+    (let select-row (args m.cc "build --nonfunc --invariants --cache=@/braid-pairs"))
+    (build-image s (args select-row braided) "@/row-image")
+    (cache-log s (path s (braid-order 0)) "cache miss:")
+    (same-file s "@/manifest-image" "@/row-image")
+    (set! m.checks (+ m.checks 2))
+    (let (mut arms)
+      (type Cursor
+        (Cursor "Left Right Right Left Red Blue Blue Red East West West East")))
+    (for pair 0 6
+      (let owner (next-item (ref arms)))
+      (proof-controls m owner (next-item (ref arms))))
+
+    (isolate-replay m)
+    (for tier 0 2
+      (set! m.cc (select (== tier 0) dev release))
+      (reject-composition m "test/multimodule/braid.cases" braided)
+      (let command (args m.cc "build --nonfunc --invariants --cache=@/braid-pairs"))
+      (build-image s (args command braided) "@/restored")
+      (cache-log s (path s (braid-order 0)) "cache hit:")
+      (same-file s "@/manifest-image" "@/restored")
+      (execute s "@/restored" 29)
+      (set! m.checks (+ m.checks 3)))
+
+    (return unit))
 
   (fn multimodule ((s (ref Launch))) unit
     (uses linux (write s))
@@ -553,6 +741,10 @@
       (and (== m.checks 704) (== m.controls 84) (== m.flips 512)) "multimodule matrix")
     (composition m)
     (need (and (== m.checks 750) (== m.controls 206)) "composition matrix")
+    (braid m)
+    (need
+      (and (== m.checks 1275) (== m.controls 472) (== m.flips 560))
+      "braided proof matrix")
     (count-field "checks=" m.checks)
     (count-field "controls=" m.controls)
     (return (count-field "cert_flips=" m.flips))))
