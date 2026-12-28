@@ -35,14 +35,16 @@
     (save (path s "@/guard") (join prefix "(assert (== (argc) 1)) (return 23)))\n"))
     (return (save (path s "@/evidence") (join prefix "(by simp) (return 23)))\n"))))
 
-  (fn payload-input ((legacy bool) (explicit bool)) (slice u8)
+  (fn payload-input ((legacy bool) (mask u64)) (slice u8)
     (uses linux)
     (bounds (stack 32768) (heap 16777216) (steps 1152921504606846976))
 
     (let src (load "test/runner/fixtures/payload.in"))
-    (let uses-clause (replacement src "$1" (select explicit "(uses)" "")))
-    (let heap-clause (replacement uses-clause "$2" (select explicit "(heap 0)" "")))
-    (let pre (replacement heap-clause "$3" (select explicit "(requires true)" "")))
+    (let uses-clause (replacement src "$1" (select (!= (& mask 1) 0) "(uses)" "")))
+    (let heap-clause
+      (replacement uses-clause "$2" (select (!= (& mask 2) 0) "(heap 0)" "")))
+    (let pre
+      (replacement heap-clause "$3" (select (!= (& mask 4) 0) "(requires true)" "")))
     (let skip (replacement pre "$skip" (select legacy "(tag Choice Skip)" "(Skip)")))
     (return
       (replacement skip "$take"
@@ -131,6 +133,40 @@
 
     (need (== (- c.controls start) 8) "erasure edit coverage"))
 
+  (fn defaults ((s (ref Launch)) (mode (slice u8)) (legacy bool) (counts (ref Counts)))
+    unit
+    (uses linux (write s counts) (read mode))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (let reference (load (path s "@/compact")))
+    (for mask 1 7
+      (save (path s "@/input") (payload-input legacy mask))
+      (let candidate (build s mode "@/input" "@/mixed"))
+      (need (same reference candidate) "partially explicit defaults")
+      (quiet s "@/mixed" 17)
+      (quiet s "@/mixed extra" 45)
+      (set! counts.images (+ counts.images 1))
+      (set! counts.runs (+ counts.runs 2)))
+
+    (let (mut edits)
+      (Cursor
+        "(== x 1)|(== x 2)|45 17 0x2a00000000000003|0x180000000000000a|17 34 (return 17)|(return 19)|19 45 (& n 255)|(& n 1)|17 43"))
+    (for mask 1 5
+      (let from (split (ref edits) 124))
+      (let to (split (ref edits) 124))
+      (let first (decimal (next-item (ref edits))))
+      (let second (decimal (next-item (ref edits))))
+      (save (path s "@/input") (replacement (payload-input legacy mask) from to))
+      (let candidate (build s mode "@/input" "@/variant"))
+      (need (not (same reference candidate)) from)
+      (quiet s "@/variant" first)
+      (quiet s "@/variant extra" second)
+      (set! counts.images (+ counts.images 1))
+      (set! counts.runs (+ counts.runs 2))
+      (set! counts.controls (+ counts.controls 1)))
+
+    (need (== (len edits.data) 0) "payload controls"))
+
   (fn compare-images ((s (ref Launch)) (mode (slice u8)) (counts (ref Counts))) unit
     (uses linux (write s counts) (read mode))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -148,12 +184,13 @@
     (let legacy (same mode boot))
     (for i 0 2
       (let image (select (== i 0) "@/compact" "@/explicit"))
-      (save (path s "@/input") (payload-input legacy (== i 1)))
+      (save (path s "@/input") (payload-input legacy (* i 7)))
       (let _ (build s mode "@/input" image))
       (quiet s image 17)
       (quiet s (args image "extra") 45))
 
     (need (same (load (path s "@/compact")) (load (path s "@/explicit"))) "defaults")
+    (defaults s mode legacy counts)
     (let plain (build s mode "@/plain" "@/plain.elf"))
     (let edited (build s mode "@/code" "@/code.elf"))
     (let guard (build s mode "@/guard" "@/guard.elf"))
