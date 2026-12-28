@@ -246,6 +246,110 @@
     (compare s t "@/plain")
     (return (run s t 42)))
 
+  (const graph (slice u8) "@/Arm @/Entry @/Left @/Right @/Seed @/Spare")
+
+  (fn generation ((s (ref Launch)) (t (ref Tally)) (name (slice u8))) unit
+    (uses linux (write s t) (read name))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let source (join "@/" name))
+    (let reason (path s (args "Invalid cache pair:" source)))
+    (let record (join "@/current/" name))
+    (let previous (join "@/previous/" name))
+    (let iface (join record ".biface"))
+    (let cert (join record ".bproof"))
+    (let now-api (read-file s iface))
+    (let now-proof (read-file s cert))
+    (let old-api (read-file s (join previous ".biface")))
+    (let old-proof (read-file s (join previous ".bproof")))
+    (need (and (not (same old-api now-api)) (not (same old-proof now-proof))) name)
+    (let options (args "build --cache=@/current" graph))
+    (for half 0 2
+      (let api-first (== half 0))
+      (let file (select api-first iface cert))
+      (let mate (select api-first cert iface))
+      (let old (select api-first old-api old-proof))
+      (let present (select api-first now-api now-proof))
+      (let intact (select api-first now-proof now-api))
+      (for state 0 2
+        (let absent (== state 0))
+        (if absent
+          (body
+            (remove (path s file)))
+          (body
+            (write-file s file old)))
+        (let (mut first) (type (slice u8) ""))
+        (for tier 0 2
+          (let cc (select (== tier 0) dev release))
+          (reject s (args cc options) 8 reason)
+          (require s (and (== (len s.output) 0) (exact-line s.errors reason)) name)
+          (when (== tier 0) (set! first (join s.errors "")))
+          (require s (same first s.errors) "split cache diagnostics")
+          (if absent
+            (body
+              (no-output s (path s file)))
+            (body
+              (need (same old (read-file s file)) file)))
+          (need (same intact (read-file s mate)) mate)
+          (set! t.controls (+ t.controls 1))))
+
+      (write-file s file present))
+
+    (for tier 0 2
+      (write-file s iface old-api)
+      (write-file s cert old-proof)
+      (build s t (args (select (== tier 0) dev release) options) 1 5)
+      (require s (exact-line s.errors (path s (args "cache miss:" source))) name)
+      (equal t now-api (read-file s iface) iface)
+      (equal t now-proof (read-file s cert) cert)
+      (compare s t "@/clean-graph")
+      (verify-both s image 0)
+      (run s t 41))
+
+    (return unit))
+
+  (fn generations ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (directory (path s "@/current"))
+    (directory (path s "@/previous"))
+    (simple s "@/Entry" "Entry" "main" "Right Arm" "(+ (right) (arm))")
+    (simple s "@/Arm" "Arm" "arm" "Left" "(+ (left) 10)")
+    (simple s "@/Left" "Left" "left" "Seed" "(+ (seed) 1)")
+    (simple s "@/Right" "Right" "right" "Seed" "(+ (seed) 2)")
+    (simple s "@/Spare" "Spare" "spare" "" "77")
+    (for version 0 2
+      (simple s "@/Seed" "Seed" "seed" "" (select (== version 0) "13" "14"))
+      (build-image s (args "build/blade_rel build" graph) "@/clean-graph")
+      (for tier 0 2
+        (let cc (select (== tier version) dev release))
+        (let hits (select (== tier 0) version (u64 6)))
+        (build s t (args cc (args "build --cache=@/current" graph)) (- 6 hits) hits)
+        (when (== hits 1)
+          (require s
+            (exact-line s.errors (path s "cache hit: @/Spare")) "isolated node"))
+        (compare s t "@/clean-graph")
+        (verify-both s image 0)
+        (run s t (+ 39 (* 2 version))))
+
+      (when (== version 0)
+        (copy-sources s "@/previous/" (sources (path s "@/current") "" ""))))
+
+    (equal t
+      (read-file s "@/current/Spare.biface")
+      (read-file s "@/previous/Spare.biface") "Spare interface")
+    (equal t
+      (read-file s "@/current/Spare.bproof")
+      (read-file s "@/previous/Spare.bproof") "Spare proof")
+    (let start t.controls)
+    (let (mut names) (Cursor "Seed Left Arm Right Entry"))
+    (while (> (len names.data) 0)
+      (decreases (len names.data))
+      (generation s t (next-item (ref names))))
+
+    (need (== (- t.controls start) 40) "split cache generation coverage"))
+
   (fn seal ((s (ref Launch)) (prefix (slice u8))) unit
     (uses linux (write s) (read prefix))
     (bounds (stack 131072) (heap 4194304) (steps 288230376151711744))
@@ -848,6 +952,7 @@
     (vectors s t)
     (pairs s t)
     (record-cuts s t)
+    (generations s t)
     (malformed s t)
     (edits s t)
     (objects s t)
@@ -861,7 +966,7 @@
     (optimize-tick (path s "@/agent-dev") t dev code)
     (optimize-tick (path s "@/agent-release") t release code)
     (need
-      (and (== t.controls 155) (== t.checks (select timed (u64 1327) (u64 467))))
+      (and (== t.controls 195) (== t.checks (select timed (u64 1405) (u64 545))))
       "proof cache coverage")
     (metric "cache_checks=" t.checks)
     (metric " cache_controls=" t.controls)
