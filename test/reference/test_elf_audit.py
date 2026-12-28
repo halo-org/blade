@@ -394,6 +394,60 @@ def compact_indices(tmp):
     print(f'compact_guards={guards} index_runs={runs}')
 
 
+def region_manifest(tmp):
+    # Exercise the full sixteen-region policy. Intervals are half-open,
+    # not (base, size) pairs on the wire. Order matters even when ranges
+    # are disjoint and the underlying image and stack bound stay fixed.
+    data = multi_rx()
+    path, witness = tmp/'regions', tmp/'regions.bin'
+    path.write_bytes(data)
+    end = 2**64 - 1
+    regions = [(0, 8)] + [(2**k-8, 2**k+8) for k in range(8, 64, 4)] + [(end-8, end)]
+    assert len(regions) == 16
+
+    def flags(entries):
+        return [f'--memory={lo:#x}:{hi-lo}' for lo, hi in entries]
+
+    policy = flags(regions)
+    report = audit(path, *policy, '--emit='+str(witness))
+    check_report(data, report, 16, witness, regions=regions)
+    match = '--manifest='+str(witness)
+    trusted = witness.read_bytes()
+    # Decimal and hexadecimal input must serialize identically, including
+    # an exclusive endpoint equal to UINT64_MAX.
+    decimal = [f'--memory={lo}:{hi-lo:#x}' for lo, hi in regions]
+    assert 'trust=matched' in audit(path, *decimal, match)[0]
+    audit(path, *policy, '--memory=9:1', error='memory')
+    audit(path, *policy[:-1], f'--memory={end-8}:9', error='memory')
+
+    changed = 0
+    for i, (lo, hi) in enumerate(regions):
+        variants = [[], [(lo+1, hi)], [(lo, hi-1)]]
+        for replacement in variants:
+            alternative = flags(regions[:i] + replacement + regions[i+1:])
+            check_report(data, audit(path, *alternative), 16)
+            audit(path, *alternative, match, error='manifest-mismatch')
+            changed += 1
+        if i:
+            alternative = policy.copy()
+            alternative[i-1], alternative[i] = alternative[i], alternative[i-1]
+            check_report(data, audit(path, *alternative), 16)
+            audit(path, *alternative, match, error='manifest-mismatch')
+            changed += 1
+    assert changed == 63 and witness.read_bytes() == trusted
+
+    first = struct.calcsize('<8sQQ32sHHII')
+    payload = b''.join(struct.pack('<QQ', *row) for row in regions)
+    assert trusted[first:first+len(payload)] == payload
+    for offset in range(first, first+len(payload)):
+        witness.write_bytes(flipped(trusted, offset))
+        audit(path, *policy, match, error='manifest-mismatch')
+    witness.write_bytes(trusted)
+    assert 'trust=matched' in audit(path, *policy, match)[0]
+    print(f'region_mismatches={changed} region_byte_rejections={len(payload)}')
+    return changed + len(payload)
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -503,6 +557,10 @@ def integrity(tmp, seed_rejections):
         audit(path,error='elf')
     attempts = sum(size for _, _, size, _ in executable(data)) + 7 + len(trusted) + 3 + 6
     attempts += len(variants) + len(policies) + 4
+    assert attempts == rejected
+    # Three changes per region, adjacent swaps and every encoded byte.
+    attempts += 16*3 + 15 + 16*16
+    rejected += region_manifest(tmp)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 

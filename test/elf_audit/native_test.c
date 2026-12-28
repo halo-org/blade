@@ -187,6 +187,33 @@ static void slot_pops(size_t table, int wide) {
     control(NULL);
 }
 
+/* The same source has a register and a stack calling convention. Check
+   the metadata for every frame, including the unused wide helper. The
+   saved frame pointer and return address alone cost two words in
+   addition to the local allocation, before any calls or spills. */
+static void frame_rows(size_t table, const char *profile) {
+    unsigned count = le(file+image.length-16,8), before = rejected;
+    check(count >= (le(file+table,4) == 198 ? 18u : 17u),"missing register homes frames");
+    for (unsigned i = 0; i < count; ++i) {
+        size_t row = table+16*i, start = le(file+row,4);
+        unsigned drop = le(file+row+6,2);
+        check(start+11 <= table && file[start] == 0x55 && !(drop & 7),profile);
+        unsigned opcode = file[start+5];
+        check(opcode == 0x81 || opcode == 0x83,profile);
+        uint64_t minimum = 16+le(file+start+7,opcode == 0x81 ? 4 : 1);
+        check(minimum <= le(file+row+8,8),profile);
+        char name[64];
+        snprintf(name,sizeof name,"%s-frame-start-%u",profile,i);
+        replace(name,row,4,start+1);
+        snprintf(name,sizeof name,"%s-frame-drop-%u",profile,i);
+        replace(name,row+6,2,drop+1);
+        snprintf(name,sizeof name,"%s-frame-minimum-%u",profile,i);
+        replace(name,row+8,8,minimum-1);
+    }
+    check(rejected-before == 3*count,"frame metadata coverage");
+    control(NULL);
+}
+
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
@@ -291,6 +318,7 @@ static void encoded(const char *path, size_t table) {
     } else if (!strcmp(file_name,"homes.elf")) {
         /* The immutable limit lives in a register. Rebinding the input in
            the second loop requires a distinct snapshot in the frame. */
+        frame_rows(table,"compact");
         saved_left(table,"compact");
         slot_pops(table,0);
         DAMAGE("narrow-index+1",2,0x61,0x41,0x8d,0x49,0x01);
@@ -305,6 +333,7 @@ static void encoded(const char *path, size_t table) {
         DAMAGE("dispatch-arg",3,0x58,0x48,0x89,0xc3,0x50,0xe8);
         DAMAGE("signed-field",2,0x20,0x48,0x63,0x00,0x4c,0x39,0xc0);
     } else if (!strcmp(file_name,"homes-wide.elf")) {
+        frame_rows(table,"wide");
         saved_left(table,"wide");
         partial_slots(table);
         slot_pops(table,1);

@@ -33,6 +33,7 @@ static const Form forms[] = {
     {SHA,16,{0x0f,0x38,0xcb},3,0, 1,NO_REG,2,0}
 };
 enum Result { INVALID, SAFE, DEPENDENT };
+static unsigned mismatched, pairs, dependent_pairs;
 static unsigned witnesses, altered, truncated, dependent, guards;
 static unsigned bit(int r) { return r < 0 ? 0 : 1u << r; }
 
@@ -77,6 +78,27 @@ static int controls(const Form *f, const uint8_t *p, unsigned n) {
         int used = f->base != NO_REG && (r == f->base || r == f->index);
         if (inspect(f,p,n,bit(r),&size) != (used ? DEPENDENT : SAFE)) return 0;
         dependent += used;
+    }
+    /* The prefix alone does not identify the instruction witness. Try
+       every other contract with that exact prefix, including both
+       register orders and neighboring lane displacements. */
+    for (size_t i = 0; i < sizeof forms / sizeof *forms; ++i) {
+        const Form *other = forms+i;
+        if (f == other || f->len != other->len || memcmp(f->prefix,other->prefix,f->len))
+            continue;
+        if (inspect(other,p,n,0,&size) != INVALID) return 0;
+        ++mismatched;
+    }
+    /* Independently combine two labels. The dependency must survive
+       when just one address register is marked alongside an unrelated
+       register, and two unrelated labels must not create a dependency. */
+    for (int i = 0; i < 16; ++i) for (int j = i+1; j < 16; ++j) {
+        int address = f->base != NO_REG &&
+            (i == f->base || j == f->base || i == f->index || j == f->index);
+        enum Result expected = address ? DEPENDENT : SAFE;
+        if (inspect(f,p,n,bit(i) | bit(j),&size) != expected) return 0;
+        ++pairs;
+        dependent_pairs += address;
     }
     edit[0] = edit[1] = 0;
     if (inspect(f,edit,n,0,&size) != INVALID) return 0;
@@ -168,6 +190,9 @@ int main(int argc, char **argv) {
             return 1;
         }
     if (tape && fclose(tape)) return 1;
+    if (mismatched != 38 || pairs != 5400 || dependent_pairs != 251) return 1;
+    printf("tuned_mismatches=%u labelled_pairs=%u dependent_pairs=%u\n",
+           mismatched,pairs,dependent_pairs);
     printf("tuned_witnesses=%u instruction_bit_flips=%u truncated=%u labelled_addresses=%u feature_branches=%u\n",
            witnesses,altered,truncated,dependent,guards);
     return 0;
