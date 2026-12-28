@@ -471,8 +471,15 @@ module and follow input order.
 `--why-slow` requires a complete program. It checks the same native image
 as `build` without writing it. It reports the compiler's choice of code,
 stack peaks, vector paths and source loops. A guarded path depends on CPU
-features at run time. Loop counts describe literal ranges, not observed
-executions.
+features at run time.
+
+Each frame reports local stack allocation in `frame-bytes`. The stack
+peak also includes calls and temporary pushes. `register-spills` counts
+registers saved across call sites. `bounds-checks` counts emitted index
+and slice guards that trap on failure. It excludes proved accesses and
+branches that only select a fast path.
+`loop-depth` gives the maximum nesting of source loops. The counts are
+static, not weighted by trips or measured at run time.
 
 `--describe` shows a function's contract or a constant's evaluated value.
 Exporting a struct does not expose its fields or constructor. Put
