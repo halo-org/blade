@@ -1,6 +1,6 @@
 (module SystemCases
   (export system-cases)
-  (import Process NativeTest LibraryCases)
+  (import Process NativeTest LibraryCases Trials Lex)
 
   (struct Plan
     (name (slice u8))
@@ -108,6 +108,77 @@
     (metric "io_outputs=" p.runs)
     (return unit))
 
+  (fn ceilings ((s (ref Launch)) (p (ref Plan)) (src Source)) u64
+    (uses linux (write s) (read p src))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let pure (same p.name "io_uring"))
+    (let (mut files) (Cursor p.primary))
+    (let _ (next-item (ref files)))
+    (let closure (args "@/short.blade" (select pure "" files.data)))
+    (let minimum
+      (cond
+        (on pure 4)
+        (on (same p.name "io") 13)
+        (on (same p.name "netaddr") 20)
+        6))
+    (let end (select pure (function-id src "order") (len src.nodes)))
+    (let (mut count) (type u64 0))
+    (for j 0 end
+      (when
+        (and
+          (== (at src.nodes j kind) Tok.Fn)
+          (== (at src.nodes (+ j 2) kind) Tok.Params))
+        (for i 0 2
+          (price s src j closure "steps" (== i 1))
+          (price s src j closure "stack" (== i 1)))
+
+        (set! count (+ count 1))))
+
+    (need (>= count minimum) "system budget coverage")
+    (return (* 2 count)))
+
+  (fn cidrs ((s (ref Launch)) (p (ref Plan)) (suite (slice u8))) u64
+    (uses linux (write s p) (read suite))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let start (find suite "  (fn main "))
+    (need (< start (len suite)) "NetAddrTest entry")
+    (let program (mmap 65536))
+    (let base (append program 0 (window suite 0 start)))
+    (let (mut pos)
+      (type u64
+        (append program base "(fn main () u64 (bounds (stack 2048) (steps 22000000))")))
+    (let (mut count) (type u64 0))
+    (for i 0 2
+      (let ipv4 (== i 0))
+      (let width (select ipv4 (u64 32) (u64 128)))
+      (let host (select ipv4 "0.0.0.1/" "::1/"))
+      (let subnet (select ipv4 "0.0.0.0/" "::/"))
+      (for prefix 0 (+ width 1)
+        (let bits (digits-of prefix))
+        (let net (select (== prefix width) host subnet))
+        (let widths (join bits (join "|0" bits)))
+        (let fields (join host (join "|" (join net (join "|" widths)))))
+        (let pair "(vector \"$1$3\" \"$2$3\" true) (bad \"$1$4\")")
+        (set! pos (append program pos (formatted pair fields)))
+        (set! count (+ count 1))))
+
+    (let n (append program pos "(return 0)))"))
+    (save (path s "@/prefixes") (window program 0 n))
+    (for i 0 2
+      (let tier (select (== i 0) "dev" "build"))
+      (let command
+        (args
+          (compile-mode tier)
+          "--nonfunc --invariants src/std/net/netaddr.blade @/prefixes"))
+      (build-image s command "@/net")
+      (check-image s p tier "@/net" 0)
+      (execute s "@/net" 0))
+
+    (need (== count 162) "CIDR width coverage")
+    (return count))
+
   (fn routing ((s (ref Launch)) (p (ref Plan)) (src Source) (audit (slice u8))) unit
     (uses linux (write s p) (read src audit))
     (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
@@ -141,8 +212,9 @@
     (let vectors (prefix-lines data "    (vector "))
     (let bad (prefix-lines data "    (bad "))
     (need (and (>= vectors 37) (>= bad 60)) suite)
-    (metric "netaddr_vectors=" vectors)
-    (metric " netaddr_malformed=" bad)
+    (let more (cidrs s p data))
+    (metric "netaddr_vectors=" (+ vectors more))
+    (metric " netaddr_malformed=" (+ bad more))
     (metric " netaddr_roundtrips=512 netaddr_containment=" (+ (* 33 32) (* 129 128)))
     (metric " netaddr_lpm=162 netaddr_audits=" p.audits)
     (return unit))
@@ -340,14 +412,17 @@
     (let (mut files) (type Cursor (Cursor p.primary)))
     (let src (source (next-item (ref files))))
     (let (mut key) (type (slice u8) name))
+    (let (mut cuts) (type u64 0))
     (if (same name "io_uring")
       (body
         (let pure (ledger s src.data))
+        (set! cuts (ceilings s p pure))
         (ownership s p)
         (edited-controls s p pure)
         (uring s p)
         (set! key "uring"))
       (body
+        (set! cuts (ceilings s p src))
         (edited-controls s p src)
         (cond
           (on (same name "netaddr") (body (routing s p src audit)))
@@ -359,6 +434,6 @@
           (body
             (need false name)))))
     (need (== p.controls expected) "missing system control")
-    (metric (join " " (join key "_controls=")) p.controls)
+    (metric (join " " (join key "_controls=")) (+ p.controls cuts))
     (let _ (write 1 "\n"))
     (return true)))
