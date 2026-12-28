@@ -14,7 +14,8 @@
     (verified u64)
     (rejected u64)
     (refused u64)
-    (modules u64))
+    (modules u64)
+    (captures (mut-slice u8)))
 
   (fn verify-image ((s (ref Launch)) (t (ref Totals)) (status u64)) unit
     (uses linux (write s t))
@@ -227,8 +228,9 @@
       (options (slice u8))
       (left (slice u8))
       (right (slice u8))
-      (stripe (slice u8))) u64
-    (uses linux (write s t) (read options left right stripe))
+      (stripe (slice u8))
+      (ramp (slice u8))) u64
+    (uses linux (write s t) (read options left right stripe ramp))
     (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
 
     (let (mut modes) (type Cursor (Cursor "dev release")))
@@ -244,7 +246,7 @@
       (when (> (len traced) 0)
         (need (same traced binary) "CT trace compilers disagree"))
       (set! traced binary)
-      (set! pairs (+ pairs (label-traces s image left right stripe)))
+      (set! pairs (+ pairs (label-traces s t.captures image left right stripe ramp)))
       (checked-image s t (args host "build") options 0))
 
     (return pairs))
@@ -391,7 +393,7 @@
       (save (path s file) source)
       (canonical s file)
       (let files (select pipeline (args options router) options))
-      (set! pairs (+ pairs (positive-label s t files left right stripe)))
+      (set! pairs (+ pairs (positive-label s t files left right stripe "")))
       (if pipeline
         (body
           (negative-label s t (args options control) file))
@@ -400,6 +402,80 @@
           (canonical s file)
           (negative-label s t options file))))
 
+    (return pairs))
+
+  (fn substitute ((source (slice u8)) (site (slice u8)) (edit (slice u8))) (slice u8)
+    (uses linux (read source site edit))
+    (bounds (stack 65536) (heap 8388608) (steps 9223372036854775808))
+
+    (let start (find source site))
+    (need (< start (len source)) site)
+    (need (not (has (rest source (+ start 1)) site)) site)
+    (return (replace-bytes source start (len site) edit)))
+
+  (fn variant ((row (slice u8)) (source (slice u8)) (site (slice u8))) (slice u8)
+    (uses linux (read row source site))
+    (bounds (stack 98304) (heap 16777216) (steps 18446744073709551615))
+
+    (need (> (len row) 1) site)
+    (let end (- (len row) 1))
+    (need (== (at row end) 10) site)
+    (return (substitute source site (window row 0 end))))
+
+  (fn projection-matrix ((s (ref Launch)) (t (ref Totals))) u64
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (let gate (load "test/blade/ct/ct_verify_gate.blade"))
+    (let relay "test/blade/ct/ct_verify_relay.blade")
+    (let project (load "test/blade/ct/ct_verify_project.blade"))
+    (let dispatch "test/blade/ct/ct_verify_dispatch.blade")
+    (let projections (load "test/blade/ct/projections.cases"))
+    (let channels (load "test/blade/ct/channels.cases"))
+    (let (mut cases) (Cursor projections))
+    (need (== (len (split (ref cases) 64)) 0) "expected @projection")
+    (let (mut count) (type u64 0))
+    (let (mut pairs) (type u64 0))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (Cursor (split (ref cases) 64)))
+      (let name (split (ref row) 10))
+      (need (== (exact-count projections (join "@" name)) 1) name)
+      (let file (join (join "@/project-" name) ".blade"))
+      (let source (variant row.data project "    (let value (u64 (at input 0)))"))
+      (save (path s file) source)
+      (canonical s file)
+      (let swap
+        (substitute source "(relay value width input)" "(relay width value input)"))
+      (save (path s control) swap)
+      (canonical s control)
+      (let (mut ops) (Cursor channels))
+      (need (== (len (split (ref ops) 64)) 0) "expected @channel")
+      (let (mut cells) (type u64 0))
+      (while (> (len ops.data) 0)
+        (decreases (len ops.data))
+        (let (mut body) (Cursor (split (ref ops) 64)))
+        (let channel (split (ref body) 10))
+        (need (== (exact-count channels (join "@" channel)) 1) channel)
+        (let target (join (join "@/gate-" channel) ".blade"))
+        (when (== count 0)
+          (let operation (variant body.data gate "    (return (+ value limit))"))
+          (save (path s target) operation)
+          (canonical s target))
+        (let options (args "--nonfunc" (args target relay)))
+        (let left (projection-vector name channel "LEFT"))
+        (let right (projection-vector name channel "RIGHT"))
+        (let stripe (projection-vector name channel "STRIPE"))
+        (let ramp (projection-vector name channel "RAMP"))
+        (let program (args options (args file dispatch)))
+        (set! pairs (+ pairs (positive-label s t program left right stripe ramp)))
+        (negative-label s t (args options (args control dispatch)) target)
+        (set! cells (+ cells 1)))
+
+      (need (== cells 10) name)
+      (set! count (+ count 1)))
+
+    (need (== count 8) "CT projection count")
     (return pairs))
 
   (fn ct-suite ((s (ref Launch))) unit
@@ -416,6 +492,7 @@
     (need
       (and (== t.verified 72) (== t.rejected 144) (== t.modules 10) (== t.refused 98))
       "CT coverage")
+    (set! t.captures (mmap (* 3 (len s.memory))))
     (let pairs (labels s t false))
     (need
       (and (== t.verified 200) (== t.rejected 208) (== t.refused 162) (== pairs 768))
@@ -428,10 +505,17 @@
     (need
       (and (== t.verified 440) (== t.rejected 328) (== t.refused 282))
       "CT argument-role coverage")
+    (let projected (projection-matrix s t))
+    (need
+      (and
+        (== t.verified 760)
+        (== t.rejected 488)
+        (== t.refused 442)
+        (== projected 9120)) "CT projection coverage")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
     (metric " ct_rejected_builds=" t.refused)
-    (metric " ct_label_trace_pairs=" (+ pairs extra))
+    (metric " ct_label_trace_pairs=" (+ (+ pairs extra) projected))
     (let _ (write 1 "\n"))
     (return unit)))
