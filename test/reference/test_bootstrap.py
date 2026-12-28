@@ -468,6 +468,57 @@ def operand_rows(tmp, root):
     print(f'ordered_operand_rows={rows} index_traps={traps}')
 
 
+def arithmetic_rows(tmp, root):
+    # Feed signed and unsigned views of each word to different operators.
+    # Check truncation toward zero without floating point or Python floor
+    # division on negative operands, and mask only the left shift result.
+    rows = traps = 0
+    for width in (8, 16, 32, 64):
+        body = f"""
+          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+            (let (mut src) (type (array u64 192)))
+            (let (mut dst) (type (array u64 256)))
+            (assert (== (read 0 src) 1536))
+            (for i 0 64
+              (let p (* i 3)) (let q (* i 4))
+              (let x (i{width} (at src p)))
+              (let y (i{width} (at src (+ p 1))))
+              (let k (u{width} (at src (+ p 2))))
+              (set! (at dst q) (u64 (/ x y)))
+              (set! (at dst (+ q 1)) (u64 (% x y)))
+              (set! (at dst (+ q 2)) (u64 (<< (u{width} x) k)))
+              (set! (at dst (+ q 3)) (u64 (>> (u{width} x) k))))
+            (assert (== (write 1 dst) 2048)) 0))"""
+        low = -(1 << (width-1))
+        high, mask = ~low, (1 << width)-1
+        batches = []
+        for n, divisor in enumerate((1, -1, 2, -2, 3, -3, low, high)):
+            data, expected = bytearray(), bytearray()
+            for i in range(64):
+                x = (low, -16, 0, high-15)[i//16] + i%16
+                y = 5 if x == low and divisor == -1 else divisor
+                k = (i+n) % width
+                data += pack('<qqQ', x, y, k)
+                q = abs(x) // abs(y)
+                if (x < 0) != (y < 0):
+                    q = -q
+                expected += pack('<qqQQ', q, x-q*y, (x << k) & mask, (x & mask) >> k)
+            batches.append((data, expected))
+        for out in register_profiles(tmp, root, f'arithmetic{width}', body):
+            for data, expected in batches:
+                assert checked(out, data=data).stdout == expected, out
+                rows += 64
+            for item in (0, 63):
+                for col, bad in ((1, 0), (2, width), (2, width+1), (2, mask)):
+                    altered = bytearray(batches[0][0])
+                    at = (3*item+col)*8
+                    altered[at:at+8] = pack('<Q', bad)
+                    assert not checked(out, data=altered, status=255).stdout
+                    traps += 1
+    assert (rows, traps) == (12288, 192)
+    print(f'signed_division_shift_rows={rows} arithmetic_traps={traps}')
+
+
 def expression_cases(tmp, compiler):
     # Run only after the seed-only fixed points. The C model neither reads
     # the Blade source nor supplies any artifact to bootstrap.sh.
@@ -889,6 +940,7 @@ def test_bootstrap(samples=1):
         quotient_cases(tmp, root)
         register_cases(tmp, root)
         operand_rows(tmp, root)
+        arithmetic_rows(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
