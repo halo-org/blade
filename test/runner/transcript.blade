@@ -142,16 +142,20 @@
     (return (need (== (- t.checks before) 29) "block report coverage")))
 
   (fn block-refusals
-    ((s (ref Launch)) (t (ref Tally)) (status u64) (site (slice u8)) (note (slice u8)))
-    unit
-    (uses linux (write s t) (read site note))
+    ((s (ref Launch))
+      (t (ref Tally))
+      (files (slice u8))
+      (status u64)
+      (site (slice u8))
+      (note (slice u8))) unit
+    (uses linux (write s t) (read files site note))
     (bounds (stack 196608) (heap 16777216) (steps 18446744073709551615))
 
     (let (mut modes)
       (Cursor "cost|audit --status --nonfunc|audit --strict --nonfunc|build --nonfunc"))
     (for i 0 4
       (let mode (split (ref modes) 124))
-      (let cmd (args mode (select (== i 3) "@/blocks -o @/no-blocks" "@/blocks")))
+      (let cmd (args mode (select (== i 3) (args files "-o @/no-blocks") files)))
       (bad-command s t status cmd)
       (stderr-has s site)
       (require s (exact-line s.errors note) note)
@@ -212,7 +216,7 @@
         (let site (join "@/blocks:17:" (number column)))
         (write-file s "@/blocks"
           (replacement exact (select memory charged total) (args kind short)))
-        (block-refusals s t (+ 52 i) site note)))
+        (block-refusals s t "@/blocks" (+ 52 i) site note)))
 
     (need (== (- t.checks valid) 80) "block prices")
     (need (== (- t.controls before) 128) "block price controls"))
@@ -283,10 +287,94 @@
           (let note (args budget (args change (args (number price) units))))
           (let old (join (args kind (number price)) ")"))
           (write-file s "@/blocks" (replacement exact old (join (args kind short) ")")))
-          (block-refusals s t (+ 52 k) site note))))
+          (block-refusals s t "@/blocks" (+ 52 k) site note))))
 
     (need (== (- t.checks valid) 80) "multi-caller price coverage")
     (need (== (- t.controls before) 384) "multi-caller cuts"))
+
+  (fn choice-source ((allocated u64) (workload u64) (left-first bool)) (slice u8)
+    (uses linux)
+    (bounds (stack 32768) (heap 8388608) (steps 1152921504606846976))
+
+    (let top
+      "(module Split (export main) (import Allocation)\n(fn left () u64 (uses linux)\n")
+    (let left
+      "(let (mut n) (type u64 0)) (for i 0 2 (set! n (+ n (reserve)))) (return n))\n(fn right () u64 (uses linux)\n")
+    (let right
+      "(let (mut n) (type u64 0)) (for i 0 5 (set! n (+ n (reserve)))) (return n))\n(fn choose ((pick bool)) u64 (uses linux)\n")
+    (let choose
+      (select left-first
+        "(if pick (body (return (left))) (body (return (right)))))\n(fn main () u64 (uses linux)\n"
+        "(if pick (body (return (right))) (body (return (left)))))\n(fn main () u64 (uses linux)\n"))
+    (let entry
+      (select left-first
+        "(assert (== (choose false) 35)) (assert (== (choose true) 14)) (return 0)))\n"
+        "(assert (== (choose true) 35)) (assert (== (choose false) 14)) (return 0)))\n"))
+    (let a (join top (join (fan-bounds "160" allocated workload) left)))
+    (let b (join a (join (fan-bounds "160" 35 122) right)))
+    (let c (join b (join (fan-bounds "320" (+ allocated 35) (+ workload 131)) choose)))
+    (let total (fan-bounds "640" (* 2 (+ allocated 35)) (+ (* 2 (+ workload 131)) 13)))
+    (return (join c (join total (join "(spec (ensures (== result 0)))\n" entry)))))
+
+  (fn choice-prices ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (let before t.controls)
+    (let valid t.checks)
+    (let files "@/allocation @/blocks")
+    (write-file s "@/allocation"
+      "(module Allocation (export reserve) (import) (fn reserve () u64 (uses linux) (bounds (stack 64) (heap 7) (steps 12)) (spec (ensures (== result 7))) (let bytes (mmap 7)) (assert (== (len bytes) 7)) (return 7)))")
+    (for allocated 34 37
+      (for workload 121 124
+        (for side 0 2
+          (let first (== side 0))
+          (let source (choice-source allocated workload first))
+          (write-file s "@/blocks" source)
+          (execute s (args dev (args "cost" files)) 0)
+          (require s (== (len s.errors) 0) files)
+          (let report (join s.output ""))
+          (exact-output s (args release (args "cost" files)) report)
+          (audit s t 0 (args "--nonfunc" files))
+          (line s
+            "proved_clauses=2 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=15 unproved_bounds=0")
+          (let build (args "build --nonfunc" files))
+          (build-image s (args dev build) "@/choice-dev")
+          (build-image s (args release build) "@/choice-rel")
+          (same-file s "@/choice-dev" "@/choice-rel")
+          (verify-both s "@/choice-dev" 0)
+          (execute s "@/choice-dev" 0)
+          (add-checks t 12)
+          (for k 0 2
+            (let work (== k 1))
+            (let kind (select work "steps" "heap"))
+            (let diff (select work (- workload 121) (- allocated 34)))
+            (let via-left (or (== diff 2) (and first (== diff 1))))
+            (let witness
+              (select via-left "(via Split.left (frame 2)"
+                "(via Split.right (frame 3)"))
+            (let price (select work (+ workload 131) (+ allocated 35)))
+            (let choose (charge kind (number price) (select work "187" "49")))
+            (require s (has report (args choose witness)) choose)
+            (let total (+ (* 2 price) (select work (u64 13) (u64 0))))
+            (let caller (charge kind (number total) (select work "387" "98")))
+            (require s (has report (args caller "(via Split.choose (frame 4)")) caller)
+            (for level 0 2
+              (let main (== level 1))
+              (let cost (select main total price))
+              (let short (number (- cost 1)))
+              (let units (select work "steps" "bytes"))
+              (let budget (args "  = note: declared" (args kind "budget is")))
+              (let change (args (join (args short units) ",") "requires at least"))
+              (let note (args budget (args change (args (number cost) units))))
+              (let col (select work (select main "39" "38") "27"))
+              (let site (join (select main "@/blocks:12:" "@/blocks:9:") col))
+              (write-file s "@/blocks"
+                (replacement source (args kind (number cost)) (args kind short)))
+              (block-refusals s t files (+ 52 k) site note))))))
+
+    (need (== (- t.checks valid) 216) "conditional callers")
+    (need (== (- t.controls before) 576) "conditional caller cuts"))
 
   (fn block-limits ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
@@ -323,7 +411,7 @@
       (let site (join "@/blocks:" (split (ref row) 124)))
       (let note (join "  = note: " row.data))
       (write-file s "@/blocks" (replacement base old-text new-text))
-      (block-refusals s t status site note))
+      (block-refusals s t "@/blocks" status site note))
 
     (return (need (== (- t.controls before) 80) "block limit controls")))
 
@@ -643,6 +731,7 @@
     (block-limits s t)
     (block-prices s t)
     (fan-prices s t)
+    (choice-prices s t)
     (cursors s t)
     (literals s t)
     (return (defaults s t))))
