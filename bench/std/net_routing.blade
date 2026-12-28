@@ -1,0 +1,148 @@
+(module NetRoutingBench
+  (export main)
+  (import NativeHost Host FdIo H2Frame NetAddr)
+
+  (fn mix ((hash u64) (x u64)) u64
+    (* (^ hash x) 1099511628211))
+
+  (fn frames () u64
+    (let (mut tx) (type H2State (h2-new true)))
+    (let (mut rx) (type H2State (h2-new true)))
+    (let (mut wire) (type (array u8 265)))
+    (let (mut sent) (type (array u8 256)))
+    (let (mut received) (type (array u8 256)))
+    (for i 0 256
+      (set! (at sent i) (u8 (+ (* 13 i) 31))))
+
+    (let settings (h2-write (ref tx) wire 4 0 0 "" 65535 65535))
+    (assert (== settings 33))
+    (assert (== (h2-read (ref rx) (window wire 0 settings) received) settings))
+    (assert (== (h2-status (ref rx)) H2Status.Ok))
+    (let (mut hash) (type u64 1))
+    (for i 0 131072
+      (let stream (+ (* 2 (& i 255)) 1))
+      (let headers (== (& i 7) 0))
+      (let kind (u8 headers))
+      (let flags (select headers (u8 4) (u8 0)))
+      (let probe (& i 255))
+      (set! (at sent probe) (u8 (>> i 8)))
+      (let n (h2-write (ref tx) wire kind flags stream sent 65535 65535))
+      (assert (== n 265))
+      (let split (select (== (& i 3) 0) (% i 9) (% i n)))
+      (when (!= split 0)
+        (assert (== (h2-read (ref rx) (window wire 0 split) received) split))
+        (assert (== (h2-status (ref rx)) H2Status.More)))
+      (let left (- n split))
+      (assert (== (h2-read (ref rx) (window wire split left) received) left))
+      (when (not headers)
+        (assert (== (h2-status (ref rx)) H2Status.Credit))
+        (assert (== (h2-credit (ref rx) 65535 65535) H2Status.Ok)))
+      (assert (== (h2-status (ref rx)) H2Status.Ok))
+      (let e (h2-event (ref rx)))
+      (assert (== e.stream stream))
+      (assert (== e.kind kind))
+      (assert (== e.count 256))
+      (set! hash (mix hash (+ e.stream (at received probe)))))
+
+    (assert (== (h2-end (ref rx)) H2Status.Ok))
+    hash)
+
+  (fn parse ((v6 bool)) u64
+    (let (mut hash) (type u64 1))
+    (for i 0 262144
+      (let n (& i 3))
+      (let v4
+        (select
+          (== n 0) "192.0.2.123/24"
+          (select
+            (== n 1) "10.0.0.1/8"
+            (select (== n 2) "198.51.100.17/32" "203.0.113.129/25"))))
+      (let wide
+        (select
+          (== n 0) "2001:db8:1122:3344::ffff/64"
+          (select
+            (== n 1) "fe80::c3:eff:fe42:122/96"
+            (select
+              (== n 2) "::ffff:192.0.2.15/120"
+              "2001:db8:0:abcd:1234:5678:90ab:cdef/128"))))
+      (let a (parse-cidr (select v6 wide v4)))
+      (assert (== a.family (select v6 6 4)))
+      (set! hash (mix (mix hash a.hi) (+ a.lo a.bits))))
+
+    hash)
+
+  (fn populate ((t (ref RouteTable))) unit
+    (uses (write t))
+
+    (for i 0 64
+      (let base (+ 0x0a000000 (<< i 16)))
+      (let net (+ 0x20010db800000000 (<< i 16)))
+      (let (mut v4) (type Address (Address 4 16 0 base)))
+      (let (mut v6) (type Address (Address 6 48 net 0)))
+      (let (mut sub4) (type Address (Address 4 24 0 (+ base 0x100))))
+      (let (mut sub6) (type Address (Address 6 64 (+ net 1) 0)))
+      (assert (route-put t (ref v4) (+ i 1)))
+      (assert (route-put t (ref v6) (+ i 65)))
+      (assert (route-put t (ref sub4) (+ i 129)))
+      (assert (route-put t (ref sub6) (+ i 193))))
+
+    unit)
+
+  (fn lookup ((t (ref RouteTable))) u64
+    (uses (read t))
+
+    (let (mut hash) (type u64 1))
+    (let (mut seed) (type u64 20261228))
+    (for i 0 32768
+      (set! seed (+ (* seed 6364136223846793005) 1442695040888963407))
+      (let key (& (>> seed 32) 127))
+      (let sub (& (>> seed 42) 1))
+      (let v6 (== (& (>> seed 54) 1) 1))
+      (let hi (| 0x20010db800000000 (<< key 16) sub))
+      (let lo (| 0x0a000000 (<< key 16) (<< sub 8) (& seed 255)))
+      (let (mut ip)
+        (type Address (select v6 (Address 6 128 hi seed) (Address 4 32 0 lo))))
+      (let route (route-lookup t (ref ip)))
+      (let id (+ 1 (+ key (+ (* 64 (u64 v6)) (* 128 sub)))))
+      (assert (== route.value (select (< key 64) id (u64 0))))
+      (set! hash (mix hash (+ route.value route.prefix.bits))))
+
+    hash)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+
+    (let stop (linux-ns))
+    (assert (and (!= stop ClockFailed) (> stop start)))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (assert (write-str 1 " ns="))
+    (assert (write-u64 1 (- stop start)))
+    (assert (write-str 1 " ops-per-second="))
+    (assert (write-u64 1 (/ (* units 1000000000) (- stop start))))
+    (assert (write-line 1 ""))
+    (assert (== hash expected))
+    unit)
+
+  (fn routes () unit
+    (uses linux)
+
+    (let (mut slots) (type (array Route 256)))
+    (let (mut table) (type RouteTable (routes-init slots)))
+    (populate (ref table))
+    (assert (== (route-count (ref table)) 256))
+    (measure "route-lookup" 32768 (linux-ns) (lookup (ref table)) 0xb497db334146dee3)
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (== result 0)))
+
+    (measure "h2-frame" 131072 (linux-ns) (frames) 0x299ffe6b80496801)
+    (measure "ipv4-cidr" 262144 (linux-ns) (parse false) 0x2cdff5ccd0000001)
+    (measure "ipv6-cidr" 262144 (linux-ns) (parse true) 0x42b4ecbcb8e80001)
+    (routes)
+    0))
