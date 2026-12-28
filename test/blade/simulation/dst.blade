@@ -62,6 +62,12 @@
     (logs (mut-slice u64))
     (events (mut-slice Event)))
 
+  (const SplitMixStep u64 0x9e3779b97f4a7c15)
+
+  (const WrapAt u64 0x61c8864680b583eb)
+
+  (const ActorNibbles u64 0x3332221114400000)
+
   (fn mix (params (state u64)) u64
     (bounds (stack 128) (steps 128))
 
@@ -81,16 +87,21 @@
       (let (mut state) (type u64 seed))
       (for i 0 Turns
         (body
-          (set! state (+ state 0x9e3779b97f4a7c15))
+          (if (>= state WrapAt)
+            (body
+              (set! state (- state WrapAt)))
+            (body
+              (set! state (+ state SplitMixStep))))
           (let x (mix state))
-          (let r (& x 15))
-          (let (mut actor) (type u64 (select (< r 5) Writer Reboot)))
-          (when (>= r 7) (body (set! actor (+ SyncA (/ (- r 7) 3)))))
-          (let (mut faults) (type u64 0))
-          (when (== (& (>> x 6) 7) 0) (body (set! faults (| faults IoError))))
-          (when (== (& (>> x 9) 7) 0) (body (set! faults (| faults Drop))))
-          (when (== (& (>> x 12) 7) 0) (body (set! faults (| faults Oom))))
-          (set! (at schedule i) (Choice actor (+ 1 (& (>> x 4) 3)) faults (>> x 32)))))
+          (let actor (& (>> ActorNibbles (* (& x 15) 4)) 15))
+          (let io (u64 (== (& x 0x1c0) 0)))
+          (let drop (u64 (== (& x 0xe00) 0)))
+          (let oom (u64 (== (& x 0x7000) 0)))
+          (let c (ref (at schedule i)))
+          (set! c.actor actor)
+          (set! c.ticks (+ 1 (& (>> x 4) 3)))
+          (set! c.faults (| io (<< drop 1) (<< oom 2)))
+          (set! c.value (>> x 32))))
 
       (return true)))
 
@@ -100,9 +111,8 @@
     (body
       (let low (select (< a b) a b))
       (let high (select (< a b) b a))
-      (when (< c low) (body (return low)))
-      (when (> c high) (body (return high)))
-      (return c)))
+      (let upper (select (> c high) high c))
+      (return (select (< c low) low upper))))
 
   (fn sync-disk
     (params (d (ref Replica)) (end u64) (now u64) (faults u64) (inject bool)) u64
@@ -133,8 +143,8 @@
       (set! d.reported reply)
       (return Synced)))
 
-  (fn propose (params (logs (mut-slice u64)) (end u64) (c Choice)) u64
-    (uses (write logs))
+  (fn propose (params (logs (mut-slice u64)) (end u64) (c (ref Choice))) u64
+    (uses (read c) (write logs))
     (bounds (stack 256) (steps 512))
 
     (body
@@ -169,7 +179,11 @@
               (for k 0 end
                 (body
                   (set! (at logs (+ base k)) (at logs (+ source k)))))))
-          (set! (at disks j) (Replica end end 0 0))))
+          (let d (ref (at disks j)))
+          (set! d.durable end)
+          (set! d.reported end)
+          (set! d.cutoff 0)
+          (set! d.retry 0)))
 
       (return intact)))
 
@@ -188,7 +202,7 @@
       (when (or (< (len disks) 3) (< (len logs) (* 4 Turns))) (body (return Invalid)))
       (for i 0 (len s)
         (body
-          (let c (at s i))
+          (let c (ref (at s i)))
           (when (or (> c.actor Reboot) (> c.faults 7)) (body (return Invalid)))
           (when (or (== c.ticks 0) (> c.ticks 4)) (body (return Invalid)))
           (when (> c.value 0xffffffff) (body (return Invalid)))))
@@ -197,13 +211,16 @@
         (body
           (set! (at disks j) (Replica 0 0 0 0))))
 
+      (let a (ref (at disks 0)))
+      (let b (ref (at disks 1)))
+      (let z (ref (at disks 2)))
       (let (mut now) (type u64 0))
       (let (mut end) (type u64 0))
       (let (mut ack) (type u64 0))
       (let (mut durable) (type u64 0))
       (for i 0 (len s)
         (body
-          (let c (at s i))
+          (let c (ref (at s i)))
           (let actor c.actor)
           (set! now (+ now c.ticks))
           (let (mut intact) (type bool true))
@@ -221,15 +238,19 @@
             (body
               (let d (ref (at disks (- actor SyncA))))
               (set! outcome (sync-disk d end now c.faults inject))
-              (let a (at disks 0))
-              (let b (at disks 1))
-              (let z (at disks 2))
-              (set! durable (quorum a.durable b.durable z.durable))
-              (let reply (quorum a.reported b.reported z.reported))
-              (when (> reply ack) (body (set! ack reply)))))
-          (let (mut last) (type u64 0))
-          (when (> end 0) (body (set! last (at logs (- end 1)))))
-          (set! (at events i) (Event now outcome end durable ack last))
+              (let changed (or (== outcome Synced) (== outcome Dropped)))
+              (when (or changed (< ack durable))
+                (body
+                  (set! durable (quorum a.durable b.durable z.durable))
+                  (let reply (quorum a.reported b.reported z.reported))
+                  (when (> reply ack) (body (set! ack reply)))))))
+          (let e (ref (at events i)))
+          (set! e.now now)
+          (set! e.outcome outcome)
+          (set! e.end end)
+          (set! e.durable durable)
+          (set! e.ack ack)
+          (set! e.last (select (> end 0) (at logs (- end 1)) (u64 0)))
           (when (not intact) (body (return (+ i 1))))))
 
       (return 0)))
@@ -285,20 +306,20 @@
           (for shift 0 3
             (body
               (let bit (<< 1 shift))
-              (let (mut c) (type Choice (at s i)))
-              (when (!= (& c.faults bit) 0)
+              (when (!= (& (at s i faults) bit) 0)
                 (body
+                  (let (mut c) (type Choice (at s i)))
                   (set! c.faults (^ c.faults bit))
                   (when (replace s i c m) (body (set! changed true)))))))
 
-          (let (mut faster) (type Choice (at s i)))
-          (when (> faster.ticks 1)
+          (when (> (at s i ticks) 1)
             (body
+              (let (mut faster) (type Choice (at s i)))
               (set! faster.ticks (- faster.ticks 1))
               (when (replace s i faster m) (body (set! changed true)))))
-          (let (mut zero) (type Choice (at s i)))
-          (when (!= zero.value 0)
+          (when (!= (at s i value) 0)
             (body
+              (let (mut zero) (type Choice (at s i)))
               (set! zero.value 0)
               (when (replace s i zero m) (body (set! changed true)))))))
 
@@ -324,11 +345,19 @@
             (decreases n)
             (body
               (let (mut i) (type u64 0))
+              (let (mut rebuild) (type bool true))
               (while (<= (+ i n) count)
                 (decreases (- count i))
                 (body
-                  (let next (cut (window s 0 count) i n tmp))
-                  (if (witness (window tmp 0 next) m)
+                  (let next (- count n))
+                  (if rebuild
+                    (body
+                      (let _ (cut (window s 0 count) i n tmp)))
+                    (body
+                      (let restored (- i 1))
+                      (set! (at tmp restored) (at s restored))))
+                  (set! rebuild (witness (window tmp 0 next) m))
+                  (if rebuild
                     (body
                       (set! count next)
                       (for j 0 count
