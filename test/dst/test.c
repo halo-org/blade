@@ -372,13 +372,14 @@ typedef struct {
     Schedule schedule;
     Event expected[2][STEPS];
     unsigned ticks[REBOOT+1], now, losses;
-    bool replaced;
+    bool replaced, new_tail;
 } Partition;
 
 static void turn(Partition *p, unsigned actor, unsigned faults, enum Outcome outcome,
                  unsigned end, unsigned durable, unsigned ack, unsigned injected)
 {
-    const uint32_t values[] = {0, UINT32_MAX, p->replaced ? 22u : 0x80000000u, 33, 44};
+    const uint32_t values[] = {0, UINT32_MAX, p->replaced ? 22u : 0x80000000u,
+                               p->new_tail ? 333u : 33u, p->new_tail ? 444u : 44u};
     unsigned i = p->schedule.count, dt = p->ticks[actor];
     CHECK(i+1 < STEPS && ack <= durable && durable <= end && end <= 4);
     p->now += dt;
@@ -817,6 +818,112 @@ static void successive_recoveries(void)
        of schedules, and at the next two cuts in half of schedules. */
     CHECK(cases == 73728 && cuts == 3502080 && losses == cases/4 + cases);
     printf("successive_recoveries=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
+static void fault_pair(Partition *p, unsigned id, unsigned end, unsigned durable,
+                       unsigned ack, unsigned injected)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        turn(p, id, i ? IO_ERROR : IO_ERROR | DROP, IO_FAILED, end, durable, ack, injected);
+        if (p->ticks[id] == 1) turn(p, id, DROP, BACKOFF, end, durable, ack, injected);
+    }
+}
+
+/* A silent repair closes the first loss interval. Abandon two writes
+   while one disk has the whole tail and another is waiting to retry.
+   Replace both records after reboot. Only disk 0 retries the new third
+   record, so the injected fourth vote now needs a reply from disk 2.
+   Deliver that reply even if its original completion was dropped. */
+static void abandoned_pair(void)
+{
+    unsigned cases = 0, cuts = 0, losses = 0, reopened = 0;
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned early = 0; early < 6; ++early)
+    for (unsigned late = 0; late < 6; ++late)
+    for (unsigned clocks = 0; clocks < 8; ++clocks)
+    for (unsigned drops = 0; drops < 64; ++drops) {
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        unsigned disk[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            disk[j] = SYNC_A + permutations[submit][j];
+            p.ticks[disk[j]] = 1 + ((clocks >> j) & 1);
+        }
+        turn(&p, WRITER, 0, APPEND, 1, 0, 0, 0);
+        for (unsigned j = 0; j < 2; ++j) {
+            turn(&p, disk[j], 0, SYNC_START, 1, 0, 0, 0);
+            fault_pair(&p, disk[j], 1, 0, 0, 0);
+        }
+        turn(&p, WRITER, DROP | OOM, DROPPED, 1, 0, 0, 0);
+        turn(&p, WRITER, 0, APPEND, 2, 0, 0, 0);
+        turn(&p, disk[2], 0, SYNC_START, 2, 0, 0, 0);
+        unsigned delivered = 0;
+        for (unsigned j = 0; j < 3; ++j) {
+            unsigned i = permutations[early][j];
+            bool drop = drops & (1u << i);
+            delivered += !drop;
+            turn(&p, disk[i], drop ? DROP : 0, drop ? DROPPED : SYNCED,
+                 2, j != 0, delivered >= 2, delivered >= 2 ? 2 : 0);
+        }
+        unsigned ack = delivered >= 2, bad = 2*ack;
+        turn(&p, disk[1], 0, SYNC_START, 2, 1, ack, bad);
+        fault_pair(&p, disk[1], 2, 1, ack, bad);
+        turn(&p, disk[1], DROP, DROPPED, 2, 2, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 2, 2, ack, bad);
+
+        turn(&p, WRITER, 0, APPEND, 3, 2, ack, bad);
+        turn(&p, disk[0], 0, SYNC_START, 3, 2, 2, 2);
+        turn(&p, disk[1], 0, SYNC_START, 3, 2, 2, 2);
+        turn(&p, disk[0], IO_ERROR, IO_FAILED, 3, 2, 2, 2);
+        turn(&p, WRITER, 0, APPEND, 4, 2, 2, 2);
+        turn(&p, disk[2], 0, SYNC_START, 4, 2, 2, 2);
+        turn(&p, disk[2], DROP, DROPPED, 4, 2, 2, 2);
+        turn(&p, REBOOT, 0, RECOVER, 2, 2, 2, 2);
+        turn(&p, disk[0], 0, IDLE, 2, 2, 2, 2);
+
+        p.new_tail = true;
+        turn(&p, WRITER, 0, APPEND, 3, 2, 2, 2);
+        turn(&p, disk[0], 0, SYNC_START, 3, 2, 2, 2);
+        turn(&p, disk[1], 0, SYNC_START, 3, 2, 2, 2);
+        fault_pair(&p, disk[0], 3, 2, 2, 2);
+        turn(&p, WRITER, IO_ERROR | OOM, NO_MEMORY, 3, 2, 2, 2);
+        turn(&p, WRITER, 0, APPEND, 4, 2, 2, 2);
+        turn(&p, disk[2], 0, SYNC_START, 4, 2, 2, 2);
+        unsigned replies[3] = {2,2,2}, injected[3] = {2,2,2};
+        for (unsigned j = 0; j < 3; ++j) {
+            unsigned i = permutations[late][j];
+            bool drop = drops & (8u << i);
+            if (!drop) {
+                replies[i] = i == 2 ? 4 : 3;
+                injected[i] = i == 1 ? 3 : 4;
+            }
+            turn(&p, disk[i], drop ? DROP : 0, drop ? DROPPED : SYNCED,
+                 4, j ? 3 : 2, votes(replies), votes(injected));
+        }
+        bool resend = replies[2] == 2;
+        reopened += resend && injected[0] == 4;
+        replies[2] = injected[2] = 4;
+        ack = votes(replies);
+        bad = votes(injected);
+        turn(&p, disk[2], 0, resend ? SYNCED : IDLE, 4, 3, ack, bad);
+        turn(&p, disk[1], 0, SYNC_START, 4, 3, ack, bad);
+        turn(&p, disk[1], IO_ERROR, IO_FAILED, 4, 3, ack, bad);
+        if (p.ticks[disk[1]] == 1) turn(&p, disk[1], 0, BACKOFF, 4, 3, ack, bad);
+        turn(&p, disk[1], DROP, DROPPED, 4, 4, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, ack, bad);
+        turn(&p, disk[1], 0, IDLE, 4, 4, 4, 4);
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    CHECK(cases == 110592 && reopened == cases/4);
+    CHECK(cuts == 5363712);
+    /* Mean loss cuts over all clocks and masks. The early quorum
+       contributes 1/4 + 1/2, then four repair turns at 1/2.
+       The late quorum needs disks 0 and 2 (1/12, then 1/4),
+       followed by 3.5 turns at 1/2 after retransmission. */
+    CHECK(losses == 29*cases/6);
+    printf("abandoned_pairs=%u recovery_points=%u injected_losses=%u reopened=%u\n",
+           cases, cuts, losses, reopened);
 }
 
 /* Delay one or both stale intermediate lookups. A dependent root cannot
@@ -1300,6 +1407,7 @@ int main(void)
     TEST(restart_barriers());
     TEST(reordered_epochs());
     TEST(successive_recoveries());
+    TEST(abandoned_pair());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());

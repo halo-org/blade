@@ -1560,6 +1560,101 @@ static void check_congruence_cuts(void) {
     printf("congruence_cuts=%zu congruence_cuts_rejected=%zu\n",valid,negatives-before);
 }
 
+/* From A or B or C and three two-edge paths to T, learn A => T,
+   B => T, C => T separately. Under !T two of these are needed before
+   the ternary premise becomes unit. The third can go on either side
+   of that premise. No single edge can replace an entire learned path. */
+static void check_three_way_rup(void) {
+    const unsigned id[]={0,15,31,1,16,30,7};
+    const unsigned order[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    size_t valid=0, before=negatives, cuts=prefixes;
+    Goal g={.atoms=MAX,.hyps=7};
+    for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+    for (unsigned signs=0; signs<128; ++signs) {
+        uint8_t lit[7];
+        uint32_t flipped=0;
+        for (unsigned i=0; i<7; ++i) {
+            lit[i]=id[i] | (signs & POS(i) ? NEG : 0);
+            if (lit[i] & NEG) flipped|=POS(id[i]);
+        }
+        g.hyp[0]=(Clause){POS(id[0])|POS(id[1])|POS(id[2]),0};
+        for (unsigned i=0; i<3; ++i) {
+            g.hyp[1+2*i]=(Clause){POS(id[3+i]),POS(id[i])};
+            g.hyp[2+2*i]=(Clause){POS(id[6]),POS(id[3+i])};
+        }
+        for (unsigned i=0; i<7; ++i) {
+            Clause *row=&g.hyp[i];
+            uint32_t changes=flipped & (row->pos|row->neg);
+            row->pos^=changes; row->neg^=changes;
+        }
+        g.goal=(Clause){POS(id[6]) & ~flipped,POS(id[6]) & flipped};
+        for (unsigned reverse=0; reverse<8; ++reverse)
+        for (unsigned perm=0; perm<COUNT(order); ++perm)
+        for (unsigned fork=2; fork<=3; ++fork) {
+            uint8_t p[42];
+            for (unsigned i=0; i<3; ++i) {
+                unsigned base=1+2*i, back=(reverse>>i)&1;
+                uint8_t learn[]={HYP,base+back,HYP,base+1-back,RUP,2,2,lit[i]^NEG,lit[6],SAVE};
+                memcpy(p+10*i,learn,sizeof learn);
+            }
+            for (unsigned i=0; i<4; ++i) {
+                p[30+2*i]=i==fork ? HYP : LOAD;
+                p[31+2*i]=i==fork ? 0 : order[perm][i-(i>fork)];
+            }
+            p[38]=RUP; p[39]=4; p[40]=1; p[41]=lit[6];
+            CHECK(VERIFY(g,p)==17);
+            ++valid;
+            for (unsigned i=0; i<4; ++i) {
+                uint8_t *at=p+30+2*i, op=at[0], slot=at[1];
+                /* Replacing one slot with another can produce
+                   the same duplicate hint list from two permutations.
+                   Only duplicate an earlier hint at a later position. */
+                if (op==LOAD) for (unsigned j=0; j<i; ++j) if (p[30+2*j]==LOAD) {
+                    at[1]=p[31+2*j];
+                    REJECT(g,p);
+                }
+                at[0]=HYP;
+                for (unsigned j=1; j<7; ++j) {
+                    at[1]=j;
+                    REJECT(g,p);
+                }
+                at[0]=op; at[1]=slot;
+            }
+            /* A missing or reversed edge has a concrete countermodel:
+               activate just that path up to the changed implication. */
+            if (!reverse && !perm && fork==2) for (unsigned i=0; i<7; ++i) {
+                uint32_t model=flipped;
+                if (i) {
+                    unsigned path=(i-1)/2;
+                    model^=POS(id[path]);
+                    if (!(i&1)) model^=POS(id[3+path]);
+                }
+                Clause row=g.hyp[i];
+                for (unsigned j=0; j<7; ++j) {
+                    uint32_t bit=POS(id[j]);
+                    if (!(bit & (row.pos|row.neg))) continue;
+                    g.hyp[i]=(Clause){row.pos^bit,row.neg^bit};
+                    CHECK(!holds(g.goal,model));
+                    for (unsigned k=0; k<7; ++k) CHECK(holds(g.hyp[k],model));
+                    REJECT(g,p);
+                    g.hyp[i]=row;
+                }
+            }
+            /* The first three hints uniquely determine the final one.
+               Exercise earlier cuts once per signed premise set. */
+            size_t first=(!reverse && !perm && fork==2) ? 0 : 36;
+            for (size_t n=first; n<sizeof p; ++n) {
+                CHECK(!check_goal(&g,p,n,&arena));
+                ++prefixes;
+            }
+            CHECK(VERIFY(g,p)==17);
+        }
+    }
+    CHECK(valid==12288 && negatives-before==27*valid+128*15);
+    CHECK(prefixes-cuts==6*valid+128*36);
+    printf("three_way_rup=%zu three_way_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -1621,6 +1716,8 @@ int main(int argc, char **argv) {
     check_induction_scope();
     check_congruence_cuts();
     CHECK(negatives >= 1200000);
+    check_three_way_rup();
+    CHECK(negatives >= 1500000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

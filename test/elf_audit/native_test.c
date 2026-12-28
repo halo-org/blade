@@ -340,6 +340,44 @@ static void three_frame_contracts(size_t table, const char *sample, unsigned min
     control(NULL);
 }
 
+/* Pick the first four different cleanup sizes starting at each row.
+   All six cycles change every selected frame while preserving the set
+   of aligned cleanup sizes, frame starts and stack ceilings. The first
+   changed row and the cycle identify a unique negative control. */
+static void cleanup_cycles(size_t table, const char *sample, unsigned minimum) {
+    static const unsigned cycles[][4] = {
+        {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1}, {0,3,1,2}, {0,3,2,1}
+    };
+    unsigned count = le(file+image.length-16,8), before = rejected, groups = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        size_t slots[4];
+        uint8_t saved[4][2];
+        unsigned n = 0;
+        for (unsigned j = i; j < count && n < 4; ++j) {
+            size_t at = table+16*j+6;
+            unsigned k = 0;
+            while (k < n && memcmp(saved[k],file+at,2)) ++k;
+            if (k < n) continue;
+            check(!(le(file+at,2) & 7),sample);
+            slots[n] = at;
+            memcpy(saved[n++],file+at,2);
+        }
+        if (n < 4) break;
+        for (unsigned j = 0; j < 6; ++j) {
+            const unsigned *cycle = cycles[j];
+            for (unsigned k = 0; k < 4; ++k)
+                memcpy(file+slots[cycle[k]],saved[cycle[(k+1)%4]],2);
+            char name[64];
+            snprintf(name,sizeof name,"%s-cleanup-cycle-%u-%u",sample,i,j);
+            control(name);
+        }
+        for (unsigned k = 0; k < 4; ++k) memcpy(file+slots[k],saved[k],2);
+        ++groups;
+    }
+    check(groups >= minimum && rejected-before == 6*groups,sample);
+    control(NULL);
+}
+
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
@@ -347,11 +385,13 @@ static void encoded(const char *path, size_t table) {
         transposed_bounds(table,"json",20);
         paired_contracts(table,"json",30);
         three_frame_contracts(table,"json",40);
+        cleanup_cycles(table,"json",40);
     }
     if (!strcmp(file_name,"status.elf")) {
         transposed_bounds(table,"status",60);
         paired_contracts(table,"status",95);
         three_frame_contracts(table,"status",120);
+        cleanup_cycles(table,"status",120);
     }
     if (!strcmp(file_name,"ct-crypto-rel-build.elf")) {
         DAMAGE("not-rsp",2,0xd4,0x48,0xf7,0xd0);
@@ -768,7 +808,7 @@ int main(int argc, char **argv) {
         small += out.compact;
     }
     check(exercised == 16,"missing native instruction controls");
-    check(rejected >= 2200,"native structural coverage");
+    check(rejected >= 3000,"native structural coverage");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;
