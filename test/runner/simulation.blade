@@ -148,12 +148,13 @@
     (report rounds)
     (return (count-field " median_ns=" (median (window samples 0 rounds)))))
 
-  (fn branch-trace ((s (ref Launch)) (pc u64) (op u8) (ok bool) (expected-count u64))
+  (fn branch-trace
+    ((s (ref Launch)) (sim (slice u8)) (pc u64) (op u8) (ok bool) (expected-count u64))
     unit
-    (uses linux (write s))
+    (uses linux (write s) (read sim))
     (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
 
-    (execute s "@/sim @/guest-only @/empty" (select ok 0 65))
+    (execute s (args sim "@/guest-only @/empty") (select ok 0 65))
     (require s (== (len s.output) 0) "branch output")
     (if ok
       (body
@@ -249,12 +250,93 @@
           (let branch-step (+ before 1 (u64 backward)))
           (let nops (select taken (u64 backward) gap))
           (let steps (select ok (+ branch-step nops 3) branch-step))
-          (branch-trace s pc op ok steps)
+          (branch-trace s "@/sim" pc op ok steps)
           (when ok (set! checks (+ checks 1)))
           (when (not ok) (set! controls (+ controls 1))))))
 
     (need (and (== checks 576) (== controls 544)) "condition-code coverage")
     controls)
+
+  (fn shift-flags ((count u64) (right bool) (byte bool) (preset bool)) (slice u8)
+    (uses linux)
+    (bounds (stack 4096) (steps 4096))
+
+    (let n (% count 32))
+    (when (== n 0) (return (select preset "0101111" "???????")))
+    (when (== n 1) (return (select right "1101011" "0101111")))
+    (when (== n 2) (return (select right "?0000??" "?1010??")))
+    (when (== n 7)
+      (when (not right) (return "?0001??"))
+      (return (select byte "?1010??" "?0000??")))
+    (need (or (== n 8) (== n 31)) "shift distance")
+    (when byte (return "??1?0??"))
+    (when (== n 8) (return (select right "?0000??" "?1010??")))
+    (return (select right "?1010??" "?0001??")))
+
+  (fn shifts ((s (ref Launch)) (hex (slice u8))) u64
+    (uses linux (write s) (read hex))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (quiet s
+      "build/blade1 --internal-dev test/blade/bootstrap/verify_seed.blade -o @/sim-dev"
+      0)
+    (let jo-jb-je-jbe-js-jl-jle (binary "70727476787c7e"))
+    (let prior (binary "31c083e801"))
+    (let al (binary "b0c1"))
+    (let eax (binary "b8010000c1"))
+    (let halt (binary "90909031ffb83c0000000f05"))
+    (let image (mmap (len hex)))
+    (let _ (append image 0 hex))
+    (let (mut accepted) (type u64 0))
+    (let (mut rejected) (type u64 0))
+    (let (mut distances) (Cursor "0 1 2 7 8 31 32 33 34 39 40 255"))
+    (for i 0 12
+      (let n (decimal (next-item (ref distances))))
+      (for init 0 (+ 1 (u64 (== (% n 32) 0)))
+        (let preset (== init 1))
+        (let pos (append image 120 (select preset prior "")))
+        (for form 0 3
+          (let byte (== form 0))
+          (let cl (== form 2))
+          (let start (append image pos (select byte al eax)))
+          (let pc (+ start 3 (u64 cl)))
+          (let step (+ 3 (* 2 init) (u64 cl)))
+          (for direction 0 2
+            (let right (== direction 1))
+            (let operand (select right (u8 0xe8) (u8 0xe0)))
+            (if cl
+              (body
+                (set! (at image start) 0xb1)
+                (set! (at image (+ start 1)) n)
+                (set! (at image (+ start 2)) 0xd3)
+                (set! (at image (+ start 3)) operand))
+              (body
+                (set! (at image start) (select byte (u8 0xc0) (u8 0xc1)))
+                (set! (at image (+ start 1)) operand)
+                (set! (at image (+ start 2)) n)))
+            (set! (at image (+ pc 1)) 3)
+            (let _ (append image (+ pc 2) halt))
+            (let outcomes (shift-flags n right byte preset))
+            (for j 0 7
+              (let outcome (at outcomes j))
+              (let ok (!= outcome 63))
+              (for flip 0 2
+                (let op (+ (at jo-jb-je-jbe-js-jl-jle j) (u8 flip)))
+                (set! (at image pc) op)
+                (save (path s "@/guest-only") image)
+                (let taken (!= (== outcome 49) (== flip 1)))
+                (let steps (select ok (+ step (select taken 3 6)) step))
+                (branch-trace s "@/sim" pc op ok steps)
+                (branch-trace s "@/sim-dev" pc op ok steps)
+                (if ok
+                  (body
+                    (set! accepted (+ accepted 2)))
+                  (body
+                    (set! rejected (+ rejected 2))))))))))
+
+    (need (and (== accepted 1376) (== rejected 976)) "shift flag coverage")
+    (count-field "shift_branches=" accepted)
+    (return rejected))
 
   (fn flag-cases ((s (ref Launch))) unit
     (uses linux (write s))
@@ -286,7 +368,9 @@
       (set! count (+ count 1)))
 
     (need (== count 15) "flag coverage")
-    (return (count-field "undefined_flag_controls=" (+ count (branch-pairs s hex)))))
+    (let pairs (branch-pairs s hex))
+    (let extra (shifts s hex))
+    (return (count-field "undefined_flag_controls=" (+ count pairs extra))))
 
   (fn simulate ((s (ref Launch)) (rounds u64)) unit
     (uses linux (write s))
