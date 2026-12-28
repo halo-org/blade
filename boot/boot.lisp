@@ -214,7 +214,7 @@
 (define resolve-slot (lambda (key cached)
   (if (if (pair? cached) (if (= active (car cached)) (= key (car (cdr cached))) #f) #f)
     (cdr (cdr cached))
-    (cache-resolution key (find key (fetch (declarations (second active)) key))))))
+    (cache-resolution key (find key (fetch (declarations (car (cdr active))) key))))))
 (define find-name (lambda (key) (resolve-slot key (vector-ref resolutions (symbol-slot key)))))
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
@@ -302,12 +302,12 @@
       (if (> (+ a n) 1048576) (fail "oversized enum" t) nil)
       (set! unions (bind t (pair (* a (+ 1 (/ (+ n (- a 1)) a))) a) unions))) nil)))
 (define width (lambda (t)
-  (if (symbol? t) (if (= t 'u64) 8 (car (lookup t widths)))
+  (if (= t 'u64) 8 (if (symbol? t) (car (lookup t widths))
     (if (assq (car t) references) 8 (if (slice? t) 16
       (if (= (car t) 'array) (* (width (second t)) (third t))
         (if (= (car t) 'struct) (begin (arrange t) (second (third t)))
           (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
-            (if p (second p) (width (third t)))) (fail "bad type" t)))))))))
+            (if p (second p) (width (third t)))) (fail "bad type" t))))))))))
 
 ; Opcode tables store little-endian bits and byte count.
 (define packed (lambda (p) (le (car p) (car (cdr p)))))
@@ -323,8 +323,9 @@
 (define bool-end #f)
 (define test (lambda (t) (if (assq t load-ops) (le 0xc085 2) (le 0xc08548 3)) t))
 (define cast (lambda (t)
-  (if (= t 'bool) (if (= pc bool-end) nil (begin (le 0xc08548 3) (flag 0x95)))
-    (narrow (assq t load-ops))) t))
+  (if (= t 'u64) nil
+    (if (= t 'bool) (if (= pc bool-end) nil (begin (le 0xc08548 3) (flag 0x95)))
+      (narrow (assq t load-ops)))) t))
 (define scalar-load (lambda (p) (if p (packed (cdr p)) (le 0x008b48 3))))
 (define load (lambda (t) (if (aggregate t) nil (scalar-load (assq t load-ops))) t))
 ; SSE2 is baseline on x86-64. Cover a small aggregate with two unaligned
@@ -402,9 +403,11 @@
 ; Displaced scalar loads use RBP for a frame slot or RAX for a field.
 (define load-at (lambda (base off op)
   (if op
-    (if (if (< off 128) (>= off -128) #f)
-      (le (+ (second op) (* (+ (+ base 64) (* 256 off)) (fourth op))) (+ 1 (third op)))
-      (begin (le (+ (second op) (* (+ base 128) (fourth op))) (third op)) (dword off)))
+    (begin
+      (set! op (cdr op)) ; bits, length, ModRM place
+      (if (if (< off 128) (>= off -128) #f)
+        (le (+ (car op) (* (+ (+ base 64) (* 256 off)) (car (cdr (cdr op))))) (+ 1 (car (cdr op))))
+        (begin (le (+ (car op) (* (+ base 128) (car (cdr (cdr op))))) (car (cdr op))) (dword off))))
     (offset (if (= base 5) 0x458b48 0x408b48) off))))
 ; A simple index leaves both RCX and RDX intact. Capture the two
 ; descriptor words directly at their known frame or field offsets.
@@ -449,7 +452,8 @@
           (set! ranges (cons (cons lo hi) ranges))))) (fields t)))))
 (define read-field (lambda (value ft off)
   (if (if value (if (pair? ft) (not (aggregate ft)) #t) #f)
-    (if (= off 0) (load ft) (load-at 0 off (assq ft load-ops)))
+    (if (= off 0) (load ft)
+      (if (= ft 'u64) (offset 0x408b48 off) (load-at 0 off (assq ft load-ops))))
     (if (if (= value 'index) (if (> off 0) (slice? ft) #f) #f)
       (set! ft (capture ft 0x488b48 0x508b48 off)) (add-offset off))) ft))
 ; Both reads and constructors operate on the finalized (layout size align).
@@ -465,14 +469,15 @@
 ; field offset into the slot, without materializing a base address first.
 (define local-field (lambda (x value t off f)
   (slot value (checked-field t (car f) (car (cdr f)) x) (+ off (car (cdr f))))))
-(define field-value (lambda (x value entry)
+(define field-value (lambda (x value name entry)
   (if (if entry (not (assq (car (cdr x)) builtins)) #f)
     (begin (set! entry (cdr entry))
       (if (if (< (cdr entry) 0) (= (head (car entry)) 'struct) #f)
-        (local-field x value (car entry) (cdr entry) (lookup (third x) (fields (car entry))))
-        (field-at x value (effective (slot #t (car entry) (cdr entry))) (third x))))
-    (field-at x value (effective (expr (car (cdr x)))) (third x)))))
-(define field (lambda (x value) (field-value x value (assq (car (cdr x)) env))))
+        (local-field x value (car entry) (cdr entry) (lookup name (fields (car entry))))
+        (field-at x value (effective (slot #t (car entry) (cdr entry))) name)))
+    (field-at x value (effective (expr (car (cdr x)))) name))))
+(define field (lambda (x value)
+  (field-value x value (car (cdr (cdr x))) (assq (car (cdr x)) env))))
 
 (define ops (vector 1024))
 (define install (lambda (keys f) (each (lambda (key) (insert ops key f)) keys)))
@@ -514,7 +519,7 @@
           (begin (unpack t) (le 0xc18948 3)))) ; mov rcx,rax
       (typed 'u64 operand))
     (begin (push-sequence t) (typed 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
-  (le 0xd03948 3) (guard 0x83) (second t))) ; cmp index,count
+  (le 0xd03948 3) (guard 0x83) (car (cdr t)))) ; cmp index,count
 ; A scalar read can use [rcx+rax*width] after the bounds check. Keep
 ; address-taking, field selection and aggregate reads on the general path.
 (define indexed-loads '((u8 0x0104b60f 4) (bool 0x0104b60f 4) (u16 0x4104b70f 4)
@@ -525,11 +530,13 @@
   (if (null? (cdr (cdr (cdr x))))
     (if value (read-indexed t (assq t indexed-loads)) (begin (indexed (width t)) t))
     (begin (indexed (width t)) (field-at x value t (fourth x))))))
-(define index-base (lambda (x i operand)
+(define index-base (lambda (x i)
+  (index-from-place x i (index-operand i))))
+(define index-from-place (lambda (x i operand)
   (index-from
     (effective (if (if operand (symbol? x) #f) (identifier x 'index) (expr x))) i operand)))
 (define indexed-place (lambda (x value)
-  (select-indexed x value (index-base (second x) (third x) (index-operand (third x))))))
+  (select-indexed x value (index-base (car (cdr x)) (car (cdr (cdr x)))))))
 ; Cache a dotted name as the common field form. Recheck the base in
 ; the current scope each time: it can also denote an enum.
 (define splits (vector 1024))
@@ -616,7 +623,7 @@
       (if (assq (car x) '((array) (values))) (fill-array (cdr x) (second t) off (third t)) nil)
       (frame off) t)
     (if (symbol? x) (convert t (identifier x t))
-      (if (small-int t x) (begin (literal x) t) (convert t (expr x)))))))
+      (if (if (number? x) (small-int t x) #f) (begin (literal x) t) (convert t (expr x)))))))
 (define fits-literal (lambda (t x)
   (if (= t 'u64) #t
     (if (number? x)
@@ -689,8 +696,9 @@
   (if (if (pair? t) (= (car t) 'enum) #f) (load (third t)) t)))
 (define builtins '((true) (false) (unit)))
 (define word? (lambda (t)
-  (if (pair? t) (assq (car t) references)
-    (assq t '((u64) (i64) (linux) (literal))))))
+  (if (= t 'u64) #t
+    (if (pair? t) (assq (car t) references)
+      (assq t '((i64) (linux) (literal)))))))
 ; Small literals fit every integer type. Named constants keep their type:
 ; e.g. a literal on the left still needs the RHS width and signedness.
 (define small-int (lambda (t x) (if (small x) (if (= t 'bool) #f (assq t widths)) #f)))
@@ -750,7 +758,7 @@
 ; patch other short-circuit exits just past the RHS.
 (define merge-exits (lambda (a b shared) (if shared (cons a b) (begin (rel a) b))))
 (define short-circuit (lambda (x yes skip)
-  (merge-exits (branch-on (second x) skip) (branch-on (third x) yes) (= yes skip))))
+  (merge-exits (branch-on (car (cdr x)) skip) (branch-on (car (cdr (cdr x))) yes) (= yes skip))))
 ; Convert SETcc to Jcc and invert the low condition bit for a false exit.
 (define jcc (lambda (yes cc)
   (jump (+ 15 (* 256 (- cc (if yes 16 (if (= (% cc 2) 0) 15 17))))) 2)))
@@ -795,7 +803,7 @@
 ; Stack ABI: source-order pushes; aggregate results use a final hidden
 ; caller-owned destination. Callees may recurse or reference later modules.
 ; Resolve all signatures in their declaring modules before lowering calls.
-(define param-type (lambda (p) (set-car! (cdr p) (canonical (second p)))))
+(define param-type (lambda (p) (set-car! (cdr p) (canonical (car (cdr p))))))
 (define signature (lambda (item)
   (set! active (car item))
   (set! item (cdr item))
@@ -991,7 +999,7 @@
 (define bind-value (lambda (key t)
   (set! held-offset (save t)) (local key t held-offset)
   ; An aggregate leaves its address, not its first field, in RAX.
-  (set! held (if (aggregate t) #f pc))))
+  (set! held (if (if (pair? t) (aggregate t) #f) #f pc))))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
 (define typed-local (lambda (key t init)
@@ -1006,10 +1014,11 @@
 (define increment? (lambda (k x)
   (if (pair? x) (if (= (car x) '+) (if (= (second x) k) (= (third x) 1) #f) #f) #f)))
 (define assign (lambda (k x b)
-  (if (if b (if (increment? k x) (if (assq k builtins) #f (word? (second b))) #f) #f)
-    (offset 0x45ff48 (rest2 b))
-    (if (if b (not (aggregate (second b))) #f)
-      (begin (typed (second b) x) (offset 0x458948 (rest2 b)))
+  (if b (set! b (cdr b)) nil)
+  (if (if b (if (increment? k x) (if (assq k builtins) #f (word? (car b))) #f) #f)
+    (offset 0x45ff48 (cdr b))
+    (if (if b (not (aggregate (car b))) #f)
+      (begin (typed (car b) x) (offset 0x458948 (cdr b)))
       (write-value (address k) x)))))
 (stmt 'set! (lambda (x) (set! x (cdr x))
   (assign (car x) (car (cdr x)) (if (symbol? (car x)) (assq (car x) env) #f))))
@@ -1020,13 +1029,13 @@
     (pair (+ 0xc2c9 (* n 65536)) 4) '(0xc3c9 2)))))
 (define return-value (lambda (x)
   (typed result-type x)
-  (if (aggregate result-type)
+  (if (if (pair? result-type) (aggregate result-type) #f)
     (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
   (packed epilogue)))
 (stmt 'return (lambda (x) (return-value (car (cdr x)))))
 (define else-body (lambda (x no end) (rel no) (block (fourth x)) (rel end)))
 (define branch-body (lambda (x no)
-  (if (= (car x) 'when) (begin (sequence (rest2 x)) (rel no))
+  (if (= (car x) 'when) (begin (sequence (cdr (cdr x))) (rel no))
     (begin (block (third x)) (else-body x no (jump 0xe9 1))))))
 (define branch (lambda (x) (branch-body x (branch-on (car (cdr x)) #f))))
 (stmt 'if branch) (stmt 'when branch)
