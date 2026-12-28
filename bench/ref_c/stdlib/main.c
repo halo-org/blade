@@ -188,5 +188,6 @@ int main(void) {
     bench_profiles();
     bench_exchange();
     bench_pressure();
+    bench_elections();
     return fflush(stdout) != 0;
 }
