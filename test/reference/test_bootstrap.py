@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+from itertools import product
 import re
 from select import select
 import shutil
@@ -11,6 +12,7 @@ from time import perf_counter_ns
 
 from cross_fuzz import check_cross_fuzz
 from native_cli import ROOT, checked, forms, read_exe, workspace
+from window_cases import WINDOW_SOURCE, check_windows
 
 SOURCES = sorted((ROOT / 'src').glob('*.blade'))
 BOUNDS = '(bounds (stack 64) (heap 0) (steps 64))'
@@ -312,6 +314,61 @@ def expression_cases(tmp, compiler):
         refused = checked(compiler, tier, invalid, '-o', out, status=24, error=None)
         assert b'error[E024]' in refused.stderr and not out.exists() and not out.is_symlink()
     print('expression_cross_checks=3072 overlapping_loans_rejected=3')
+
+
+def loan_cases(tmp, root):
+    # Borrow the middle row as a whole, then check a single cell against
+    # it in both argument orders. Touching endpoints are disjoint.
+    source, out = tmp / 'loans.blade', tmp / 'loans'
+    accepted = rejected = 0
+    for width, right, kind, reverse, row in product(
+            (1, 2, 4, 8), (False, True), ('ref', 'mut-ref'), (False, True), range(3)):
+        field = 'right' if right else 'left'
+        slot = 2 * row + right
+        start = slot * width
+        overlap = start < 4 * width and 2 * width < start + width
+        value = (1 << (8 * width - 1)) + 37
+        parent = f'rows bytes [{2 * width}, {4 * width})'
+        child = f'rows bytes [{start}, {start + width})'
+        params = [f'(src ({kind} Pair))', '(dst (mut-ref Cell))']
+        args = [f'({kind} (at rows 1))', f'(mut-ref (at rows {row} {field}))']
+        if reverse:
+            params.reverse()
+            args.reverse()
+        source.write_text(f'''(module Loans (export main) (import)
+          (struct Cell (n u{8 * width})) (struct Pair (left Cell) (right Cell))
+          (fn copy ({' '.join(params)}) unit (let r src.right) (set! dst.n r.n))
+          (fn main () u64 (uses linux) (bounds (stack 1024) (steps 1048576))
+            (spec (ensures (== result 0)))
+            (let (mut rows) (type (array Pair 3)))
+            (for i 0 3
+              (set! (at rows i) (Pair (Cell (u{8 * width} (+ i 1))) (Cell (u{8 * width} (+ i 4))))))
+            (set! (at rows 1 right) (Cell {value}))
+            (copy {' '.join(args)})
+            (let (mut data) (type (array u{8 * width} 6)))
+            (for i 0 3 (let a (at rows i left)) (let b (at rows i right))
+              (set! (at data (* i 2)) a.n) (set! (at data (+ (* i 2) 1)) b.n))
+            (let bytes (view-as u8 data)) (let _ (write 1 bytes)) 0))''')
+        cells = [1, 4, 2, value, 3, 6]
+        cells[slot] = value
+        expected = b''.join(x.to_bytes(width, 'little') for x in cells)
+        for compiler, command in [(root / 'blade1', '--internal-dev'), (root / 'blade_rel', 'build')]:
+            audit = [compiler, 'audit', '--strict', '--nonfunc', source]
+            build = [compiler, command, '--nonfunc', source, '-o', out]
+            if overlap:
+                conflict = f'{parent} and {child}' if reverse else f'{child} and {parent}'
+                for cmd in (audit, build):
+                    p = checked(*cmd, status=24, error=None)
+                    assert b'error[E024]' in p.stderr and conflict.encode() in p.stderr, p.stderr
+                    assert not out.exists() and not out.is_symlink()
+                    rejected += 1
+            else:
+                checked(*audit)
+                checked(*build)
+                assert checked(out).stdout == expected, (width, args)
+                out.unlink()
+                accepted += 1
+    print(f'disjoint_loan_images={accepted} contained_loans_rejected={rejected}')
 
 
 def check_replay(tmp, compiler):
@@ -642,6 +699,13 @@ def test_bootstrap(samples=1):
         operand_cases(tmp, root / 'blade_rel')
         check_replay(tmp, root / 'blade1')
         expression_cases(tmp, root / 'blade_rel')
+        loan_cases(tmp, root)
+        windows = tmp / 'windows.blade'
+        windows.write_text(WINDOW_SOURCE)
+        for compiler, command in [(root / 'blade1', '--internal-dev'), (root / 'blade_rel', 'build')]:
+            probe = tmp / f'windows-{compiler.name}'
+            run(compiler, command, windows, '-o', probe)
+            check_windows(probe)
         encoding_cases(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)

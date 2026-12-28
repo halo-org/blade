@@ -8,6 +8,7 @@ from time import perf_counter_ns
 
 from native_cli import ROOT, checked, forms, read_exe, workspace
 from test_lisp0 import build
+from window_cases import WINDOW_SOURCE, check_windows
 
 BOOT = ROOT / 'boot' / 'boot.lisp'
 PROGRAMS = ROOT / 'test' / 'boot'
@@ -134,6 +135,10 @@ def main(directory):
     native(images, directory)
     guards(vm, directory)
     frame_arithmetic(vm, directory)
+    windows = directory / 'windows.blade'
+    windows.write_text(WINDOW_SOURCE)
+    compile_program(vm, [windows], directory / 'windows-boot')
+    check_windows(directory / 'windows-boot')
     cold = []
     for i in range(9):
         path = directory / f'cold-{i}'

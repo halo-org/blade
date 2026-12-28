@@ -352,6 +352,51 @@ static void check_wide_gates(void) {
     FALSE_TRACE(g,mismatch);
 }
 
+/* The last saved slot is the only proof of Q. Reuse the same arena to
+   ensure a shorter proof cannot see the previous proof's final save. */
+static void check_saved_slots(void) {
+    Goal g = {.atoms=2, .hyps=2, .atom={{.op=PROP},{.op=PROP}},
+              .hyp={{1,0},{2,0}}, .goal={2,0}};
+    uint8_t p[3*STACK+2];
+    for (unsigned i=0; i<STACK; ++i) {
+        p[3*i] = HYP;
+        p[3*i+1] = i == STACK-1;
+        p[3*i+2] = SAVE;
+    }
+    p[3*STACK] = LOAD;
+    p[3*STACK+1] = STACK-1;
+    CHECK(VERIFY(g,p) == 2*STACK+1);
+    CHECK(!check_goal(&g,p+3,sizeof p-3,&arena));
+    ++negatives;
+    p[3*STACK+1] = STACK-2; REJECT(g,p);
+    p[3*STACK+1] = STACK; REJECT(g,p);
+    p[3*STACK+1] = STACK-1;
+    CHECK(VERIFY(g,p) == 2*STACK+1);
+}
+
+/* Clause 1 is true, 2 is its negation. Copy clause 1 until the empty
+   resolvent occupies exactly the last slot, then exceed it by one. */
+static size_t copy_chain(int last, int reference) {
+    int p[3*(CLAUSES-2)+5];
+    size_t n = 0;
+    CHECK(last <= CLAUSES);
+    for (int id=3; id<=last; ++id) {
+        p[n++] = CHAIN; p[n++] = id == 3 ? 1 : id-1; p[n++] = 0;
+    }
+    int end[] = {CHAIN,reference,-1,2,0};
+    memcpy(p+n,end,sizeof end);
+    Circuit g = {.n=1, .nh=1, .hyp={-1}};
+    return refute(&g,p,n+COUNT(end),&replay);
+}
+
+static void check_clause_limit(void) {
+    CHECK(copy_chain(CLAUSES-1,CLAUSES-1) == CLAUSES-2);
+    CHECK(!copy_chain(CLAUSES-2,CLAUSES-1)); /* stale or forward reference */
+    CHECK(!copy_chain(CLAUSES,CLAUSES));     /* no room for the resolvent */
+    negatives += 2;
+    CHECK(copy_chain(CLAUSES-2,CLAUSES-2) == CLAUSES-3);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -365,6 +410,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     check_structure();
+    check_saved_slots();
+    check_clause_limit();
     check_induction();
     check_traces();
     check_wide_gates();
@@ -374,7 +421,7 @@ int main(int argc, char **argv) {
     check_bitvectors();
     mutations();
     truth_tables();
-    CHECK(negatives >= 137 && prefixes >= 313);
+    CHECK(negatives >= 142 && prefixes >= 313);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

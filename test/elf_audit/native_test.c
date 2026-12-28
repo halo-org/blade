@@ -190,10 +190,30 @@ static void trailer(size_t table) {
         control(size == n ? NULL : name);
     }
 }
+/* Two paths join at LEAVE. One skips all pushes and pops; the other
+   needs exactly depth extra words. Derive the bound from the fixture,
+   not the auditor. Never execute the synthetic bodies. */
+static void stack_joins(size_t start, size_t table) {
+    uint8_t *body = file+start+8, saved[16];
+    memcpy(saved,body,sizeof saved);
+    for (unsigned depth = 1; depth <= 6; ++depth) {
+        body[0] = 0x75; body[1] = 2*depth;
+        memset(body+2,0x50,depth);
+        memset(body+2+depth,0x58,depth);
+        body[2+2*depth] = 0xc9; body[3+2*depth] = 0xc3;
+        unsigned peak = 16+file[start+7]+8*depth;
+        char name[64];
+        snprintf(name,sizeof name,"join-ceiling-%u",depth);
+        replace(NULL,table+8,8,peak);
+        replace(name,table+8,8,peak-1);
+    }
+    memcpy(body,saved,sizeof saved);
+}
 static void compact(size_t table, uint64_t peak) {
     size_t start = le(file+table,4), next = le(file+table+16,4);
     check(start == 198 && next >= start+24 && file[start+5] == 0x83,"compact entry");
     trailer(table);
+    stack_joins(start,table);
     replace("magic",image.length-1,1,0);
     replace("count",image.length-16,8,UINT64_MAX);
     replace("row-overlap",table+16,4,start);

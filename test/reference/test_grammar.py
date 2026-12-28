@@ -44,6 +44,24 @@ def tokens(source):
     return ts
 
 
+def concise_pairs():
+    # One edit per pair, e.g. distinguish a destructuring parameter from
+    # a list of typed parameters, and a field projection from an index.
+    cases = [
+        (module('(fn f ((((mut x) (y _)) Pair)) u64 x)'), '(y _)', '(y)'),
+        (function('(let ((mut a) (_ b)) n) b'), '(mut a)', '(mut (a b))'),
+        (function('(match n (case (Some ((mut x) _)) x))'), '((mut x) _)', '((mut x))'),
+        (function('(match n (case (or A B) n) (case _ 0))'), '(or A B)', '(or A (B _))'),
+        (function('(fn f ((a u64) (b u64)) (+ a b)) (f n n)'), '(b u64)', 'b'),
+        (module('(fn f ((r (mut-ref Row))) u64 r.n)'), '(mut-ref Row)', '(mut-ref (ref Row))'),
+        (function('(touch (mut-ref (at rows n cell))) n'), '(at rows n cell)', '(at rows n 0)'),
+        (function('(set! (at rows n cell) n) n'), '(at rows n cell)', '(at rows n (cell n))'),
+    ]
+    for good, before, after in cases:
+        assert good.count(before) == 1
+        yield good, good.replace(before, after)
+
+
 def negatives():
     for declaration in ['(fn f (params) u64 0)', '(fn f (params (x u64)) u64 x)',
                         '(fn f () u64)', '(fn f () u64 (body 0))',
@@ -293,6 +311,13 @@ def verify(exe, bench):
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
     bad, good = list(negatives()), list(positives())
+    for clean, malformed in concise_pairs():
+        good.append(clean)
+        bad.append(malformed)
+        spaced = clean.replace('(', '( \r\n\t')
+        formatted = exe.text('fmt', data=spaced)
+        assert tokens(formatted) == tokens(clean), formatted
+        assert exe.text('fmt', data=formatted) == formatted
     assert len(bad) == len(set(bad)) >= 154 and len(good) >= 43
     assert set(bad).isdisjoint(good)
     for ok, cases in [(False, bad), (True, good)]:
