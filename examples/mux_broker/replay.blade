@@ -1,0 +1,238 @@
+(module BrokerReplay
+  (export main)
+  (import BrokerService Host MemHost AeadStream Io Ct)
+
+  (const Request (slice u8) "0101000103000105000201020102020302010202050402026f6b")
+
+  (const Delivery (slice u8) "020103026f6b020303026f6b")
+
+  (struct Timer
+    (clock FakeClock)
+    (last u64)
+    (calls u64))
+
+  (fn sample ((t (ref Timer))) u64
+    (uses (write t))
+    (bounds (stack 80) (heap 0) (steps 66))
+
+    (assert (< t.calls 2))
+    (set! t.calls (+ t.calls 1))
+    (let now (mem-ns (ref t.clock)))
+    (when (and (== t.calls 2) (or (< t.last now) (== t.last ClockFailed)))
+      (return t.last))
+    now)
+
+  (fn exchange ((key (slice u8)) (m (ref Memory)) (timer (ref Timer))) u64
+    (uses (read key) (write m timer))
+    (bounds (stack 3728) (heap 0) (steps 181188923592881))
+
+    (handle (serve key)
+      (with Console (state m)
+        (op read-in ((buf (mut-slice u8))) i64
+          (mem-in m buf))
+        (op write-out ((msg (slice u8))) i64
+          (mem-out m msg))
+        (op write-err ((msg (slice u8))) i64
+          (mem-err m msg)))
+      (with Clock (state timer)
+        (op monotonic-ns () u64
+          (sample timer)))))
+
+  (fn fixture ((text (slice u8)) (bytes (mut-slice u8))) unit
+    (uses (read text) (write bytes))
+    (bounds (stack 304) (heap 0) (steps 336985))
+
+    (assert (== (len text) (* 2 (len bytes))))
+    (assert (<= (len bytes) 192))
+    (for i 0 192
+      (invariant (<= i 192))
+      (when (== i (len bytes)) (return unit))
+      (let n (parse-u64-hex (window text (* 2 i) 2)))
+      (assert n.ok)
+      (set! (at bytes i) (u8 n.value)))
+
+    unit)
+
+  (fn issue ((key (slice u8)) (plain (slice u8)) (mode u64) (wire (mut-slice u8))) u64
+    (uses (read key plain) (write wire))
+    (bounds (stack 2400) (heap 0) (steps 72421846623948))
+
+    (let n (len plain))
+    (let frame (window wire 0 (+ 24 n)))
+    (let (mut writer) (type (array u8 45)))
+    (assert (stream-init writer key "mux-broker/v1/request/0000000000" true))
+    (let final (!= mode 3))
+    (assert (stream-seal writer plain final frame))
+    (assert (== (stream-finish writer) final))
+    (when (== mode 1) (set! (at frame (+ 23 n)) (^ (at frame (+ 23 n)) 1)))
+    (when (== mode 2) (set! (at frame 4) 3))
+    (when (== mode 4) (set! (at frame 0) 0))
+    (when (== mode 6) (return (+ 23 n)))
+    (len frame))
+
+  (fn check-delivery ((key (slice u8)) (frame (slice u8)) (want (slice u8))) unit
+    (uses (read key frame want))
+    (bounds (stack 2584) (heap 0) (steps 72421850294005))
+
+    (assert (== (len frame) (+ 24 (len want))))
+    (let (mut decoded) (type (array u8 192)))
+    (let plain (window decoded 0 (len want)))
+    (let (mut reader) (type (array u8 45)))
+    (assert (stream-init reader key "mux-broker/v1/replies/0000000000" false))
+    (assert (stream-open reader frame plain))
+    (assert (stream-finish reader))
+    (assert (== (ct_eq_bytes plain want) 1))
+    unit)
+
+  (fn run
+    ((serial u64)
+      (packet (slice u8))
+      (mode u64)
+      (first u64)
+      (last u64)
+      (chunk u64)
+      (faults u64)
+      (room u64)
+      (want (slice u8))) unit
+    (uses (read packet want))
+    (bounds (stack 4576) (heap 0) (steps 326032620518791))
+
+    (let (mut key) (type (array u8 32)))
+    (for i 0 8
+      (invariant (<= i 8))
+      (set! (at key i) (u8 (>> serial (* 8 i)))))
+
+    (let (mut wire) (type (array u8 216)))
+    (let n (issue key packet mode wire))
+    (when (== mode 5) (set! (at key 31) 1))
+    (let (mut out) (type (array u8 218)))
+    (let (mut err) (type (array u8 1)))
+    (for i 0 218
+      (invariant (<= i 218))
+      (set! (at out i) 165))
+
+    (let (mut m)
+      (type Memory
+        (Memory (window wire 0 n) (window out 1 room) err 0 0 0 chunk faults)))
+    (let step (select (>= last first) (- last first) (u64 0)))
+    (let (mut timer) (type Timer (Timer (FakeClock first step) last 0)))
+    (let status (exchange key (ref m) (ref timer)))
+    (let stopped (or (== first ClockFailed) (== chunk 0) (!= (& faults 1) 0)))
+    (assert (== m.ip (select stopped (u64 0) n)))
+    (assert (== m.ep 0))
+    (assert (== timer.calls (select stopped (u64 1) (u64 2))))
+    (let size (select (== (len want) 0) (u64 0) (+ 24 (len want))))
+    (let written (select (< room size) room size))
+    (let success (and (> size 0) (== size written)))
+    (assert (== status (u64 (not success))))
+    (assert (== m.opos written))
+    (assert (== (at out 0) 165))
+    (for i 0 217
+      (invariant (<= i 217))
+      (when (>= i written) (assert (== (at out (+ i 1)) 165))))
+
+    (when success (check-delivery key (window out 1 size) want))
+    unit)
+
+  (fn trial
+    ((serial u64)
+      (packet (slice u8))
+      (mode u64)
+      (first u64)
+      (last u64)
+      (chunk u64)
+      (faults u64)
+      (room u64)
+      (want (slice u8))) unit
+    (uses (read packet want))
+    (bounds (stack 5096) (heap 0) (steps 326032621192809))
+
+    (let (mut a) (type (array u8 192)))
+    (let (mut b) (type (array u8 192)))
+    (let request (window a 0 (/ (len packet) 2)))
+    (let expected (window b 0 (/ (len want) 2)))
+    (fixture packet request)
+    (fixture want expected)
+    (run serial request mode first last chunk faults room expected))
+
+  (fn matrix () unit
+    (bounds (stack 5232) (heap 0) (steps 166928702050727276))
+
+    (for chunk 1 17
+      (invariant (<= chunk 17))
+      (for faults 0 4
+        (invariant (<= faults 4))
+        (let serial (+ (* chunk 32) (* faults 8)))
+        (let want (window Delivery 0 (select (== faults 0) (len Delivery) (u64 0))))
+        (trial serial Request 0 0 0 chunk faults 36 want)
+        (trial (+ serial 1) Request 0 5 5000000005 chunk faults 36 want)
+        (trial
+          (+ serial 2) Request 0
+          (- ClockFailed 2)
+          (- ClockFailed 1) chunk faults 36 want)
+        (trial (+ serial 3) Request 0 5 5000000006 chunk faults 36 "")
+        (trial (+ serial 4) Request 0 5 4 chunk faults 36 "")
+        (trial (+ serial 5) Request 0 ClockFailed 3 chunk faults 36 "")
+        (trial (+ serial 6) Request 0 5 ClockFailed chunk faults 36 "")
+        (trial (+ serial 7) Request 1 1 2 chunk faults 36 "")))
+
+    unit)
+
+  (fn capacity () unit
+    (bounds (stack 5120) (heap 0) (steps 652065250137070))
+
+    (let (mut raw) (type (array u8 96)))
+    (let (mut delivered) (type (array u8 192)))
+    (for i 0 8
+      (invariant (<= i 8))
+      (let id (+ (* i 2) 1))
+      (let join (window raw (* 8 i) 8))
+      (fixture "0101000201020101" join)
+      (set! (at join 1) id)
+      (set! (at join 4) id)
+      (for j 0 2
+        (invariant (<= j 2))
+        (let item (window delivered (+ (* 96 j) (* 12 i)) 12))
+        (fixture "020109016162636465666768" item)
+        (set! (at item 1) id)))
+
+    (let publication "02010a02016162636465666768")
+    (fixture publication (window raw 64 13))
+    (fixture publication (window raw 77 13))
+    (fixture "020103020178" (window raw 90 6))
+    (run 730 (window raw 0 90) 0 1 2 1 0 216 delivered)
+    (run 731 raw 0 1 2 8 0 216 ""))
+
+  (fn main () u64
+    (bounds (stack 5248) (heap 0) (steps 185838594087662753))
+    (spec
+      (ensures (== result 0)))
+
+    (matrix)
+    (for room 0 36
+      (invariant (<= room 36))
+      (trial (+ 600 room) Request 0 1 2 7 0 room Delivery))
+
+    (for mode 1 7
+      (invariant (<= mode 7))
+      (trial (+ 700 mode) Request mode 1 2 5 0 216 ""))
+
+    (trial 710 Request 0 1 2 0 0 216 "")
+    (trial 711 "010200" 0 1 2 1 0 216 "")
+    (trial 712 "010100010100" 0 1 2 4 0 216 "")
+    (trial 713 "0201020101" 0 1 2 2 0 216 "")
+    (trial 714 "0101000201020109" 0 1 2 6 0 216 "")
+    (trial 715 "01010002010402026f6b" 0 1 2 7 0 216 "")
+    (trial 716 "010100020102010202010402026f6b02" 0 1 2 3 0 216 "")
+    (trial 717 "010100020102010202010402026f6b060000" 0 1 2 3 0 216 "")
+    (trial 718 "010100020102010202010402026f6b" 0 1 2 3 0 216 "020103026f6b")
+    (trial 719 "0101000103000105000201020101020302010202050402026f6b02050402016869" 0 1
+      2 11 0 216 "020303026f6b020103016869")
+    (trial 720
+      "01010001030001050002010201010203120201000102030405060708090a0b0c0d0e0f0203120201000102030405060708090a0b0c0d0e0f0205120201000102030405060708090a0b0c0d0e0f0205120201000102030405060708090a0b0c0d0e0f"
+      0 1 2 15 0 216 "")
+    (trial 721 "0101000201020101020102010202010402026f6b" 0 1 2 9 0 216 "020103026f6b")
+    (trial 722 "010100020102010202010402026f6b0201020109" 0 1 2 9 0 216 "")
+    (trial 723 "010100020102010202010402026f6b0201020202" 0 1 2 9 0 216 "")
+    (capacity)
+    0))
