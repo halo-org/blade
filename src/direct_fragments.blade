@@ -1,7 +1,8 @@
 (module DirectFragments
-  (export Fragment Archive open-archive restore-fragment save-fragments StringPoolBits
-    string-bucket note-string erase-bytes copy-snapshot)
-  (import DirectContext DirectImage Lex X64)
+  (export relaxation-map type-pages transfer-layouts Fragment Archive open-archive
+    restore-fragment save-fragments relax-revision StringPoolBits string-bucket
+    note-string erase-bytes copy-snapshot)
+  (import Cache DirectContext DirectImage Lex X64)
 
   (const StringPoolBits u64 13)
 
@@ -60,12 +61,13 @@
     (calls (mut-slice Fixup))
     (pcs (mut-slice u64))
     (frames (mut-slice Fragment))
-    (strings (mut-slice u64)))
+    (strings (mut-slice u64))
+    (mapping (mut-slice u64)))
 
   (fn open-archive (params (c (ref Driver)) (a (ref Archive)) (pages (mut-slice u8)))
     unit
     (uses (write c a pages))
-    (bounds (stack 256) (steps 4096))
+    (bounds (stack 336) (steps 4096))
     (spec
       (requires (== (len pages) 3670016))
       (ensures
@@ -74,13 +76,14 @@
         (== (len c.string-log) (len a.strings))))
 
     (body
+      (set! a.mapping (relaxation-map pages))
       (set! a.code (window pages 0 1048576))
       (set! a.sites (view-as u32 (window pages 1048576 1048576)))
       (set! a.calls (view-as Fixup (window pages 2097152 1048576)))
       (set! a.pcs (view-as u64 (window pages 3145728 32768)))
       (set! a.frames (view-as Fragment (window pages 3178496 4096)))
-      (set! a.strings (view-as u64 (window pages 3182592 243712)))
-      (set! c.string-log (view-as u64 (window pages 3426304 243712)))
+      (set! a.strings (view-as u64 (window pages 3182592 178144)))
+      (set! c.string-log (view-as u64 (window pages 3360736 178144)))
       (return unit)))
 
   (fn string-bucket (params (s (slice u8))) u64
@@ -142,16 +145,16 @@
 
   (fn replay-strings (params (c (ref Driver)) (events (slice u64)) (shift u64)) bool
     (uses (write c) (read events))
-    (bounds (stack 448) (steps 1099511627776))
+    (bounds (stack 400) (steps 1099511627776))
 
     (body
       (let log c.string-log)
       (let start (+ (at log 0) 1))
       (when (> (+ start (len events)) (len log)) (body (return false)))
       (let n (<< (u64 1) StringPoolBits))
-      (let pool (view-as u8 (window c.values 1 n)))
-      (let saved (view-as u8 (window c.values (+ n 1) n)))
-      (copy-snapshot saved pool (len pool))
+      (when (> (len events) n) (body (return false)))
+      (let saved (window c.values (+ n 1) n))
+      (let (mut undo) (type u64 0))
       (let o c.out)
       (for i 0 (len events)
         (body
@@ -159,17 +162,29 @@
           (set! (at log (+ start i)) event)
           (let id (restore-node c event))
           (let literal (word c id))
-          (let row (ref (at c.values (string-bucket literal))))
+          (let bucket (string-bucket literal))
+          (let row (ref (at c.values bucket)))
           (let shared (and (!= row.lo 0) (equal literal (word c row.lo))))
           (when (!= (u64 shared) (& (>> event 24) 1))
             (body
-              (copy-snapshot pool saved (len pool))
+              (while (> undo 0)
+                (decreases undo)
+                (body
+                  (set! undo (- undo 1))
+                  (let before (ref (at saved undo)))
+                  (set! (at c.values before.root lo) before.lo)
+                  (set! (at c.values before.root hi) before.hi)))
+
               (return false)))
           (let p (+ (>> event 32) 1))
           (if shared
             (body
               (patch o p row.hi 4))
             (body
+              (set! (at saved undo lo) row.lo)
+              (set! (at saved undo hi) row.hi)
+              (set! (at saved undo root) bucket)
+              (set! undo (+ undo 1))
               (set! row.lo id)
               (set! row.hi (read-le o p 4))))))
 
@@ -219,7 +234,7 @@
       (start u64)
       (stop u64)) bool
     (uses (write c) (read a))
-    (bounds (stack 680) (steps 4398046511104))
+    (bounds (stack 632) (steps 4398046511104))
     (spec
       (requires (<= start stop) (<= stop c.globals) (<= lo.end (len a.code)))
       (ensures
@@ -276,12 +291,26 @@
 
   (fn save-fragments (params (c (ref Driver)) (a (ref Archive)) (saved u64)) unit
     (uses (write c a))
-    (bounds (stack 376) (steps 68719476736))
+    (bounds (stack 432) (steps 68719476736))
     (spec
       (requires (<= saved c.file-count) (<= saved (len a.frames)))
       (ensures (== (len c.string-log) 0) (unlinked-prefix a c saved)))
 
     (body
+      (let size (* (u64 c.sites) 4))
+      (when
+        (not
+          (and
+            (== saved c.file-count)
+            (== c.sites (at a.mapping 1))
+            (same-bytes (window (view-as u8 a.sites) 0 size) (window c.relocs 0 size))))
+        (body
+          (set! (at a.mapping 0) 0)))
+      (if (== saved c.file-count)
+        (body
+          (set! (at a.mapping 1) c.sites))
+        (body
+          (set! (at a.mapping 1) 0xffffffff)))
       (when (!= saved 0)
         (body
           (let last (at a.frames (- saved 1)))
@@ -300,4 +329,171 @@
             (body
               (set! (at a.pcs j) (at c.pc (at c.decl j)))))))
       (set! c.string-log (window c.string-log 0 0))
-      (return unit))))
+      (return unit)))
+
+  (fn relaxation-map (params (pages (mut-slice u8))) (mut-slice u64)
+    (uses (write pages))
+    (bounds (stack 72) (steps 512))
+    (spec
+      (requires (== (len pages) 3670016))
+      (ensures (== result (view-as u64 (window pages 3669952 64)))))
+
+    (body
+      (return (view-as u64 (window pages 3669952 64)))))
+
+  (fn copied-byte (params (sites (slice u32)) (pc u64)) bool
+    (uses (read sites))
+    (bounds (stack 80) (steps 4096))
+    (spec
+      (requires (<= (len sites) 262144) (ordered-relocations sites))
+      (ensures (== result (outside-relocations sites pc))))
+
+    (body
+      (let (mut lo) (type u64 0))
+      (let (mut hi) (type u64 (len sites)))
+      (while (< lo hi)
+        (decreases (- hi lo))
+        (body
+          (let mid (>> (+ lo hi) 1))
+          (if (<= (>> (at sites mid) 4) pc)
+            (body
+              (set! lo (+ mid 1)))
+            (body
+              (set! hi mid)))))
+
+      (when (== lo 0) (body (return true)))
+      (let site (at sites (- lo 1)))
+      (let tag (& site 15))
+      (let (mut width) (type u64 5))
+      (when (== tag 6) (body (set! width 6)))
+      (when (== tag 7) (body (set! width 8)))
+      (when (== tag 11) (body (set! width 11)))
+      (return (>= (- pc (>> site 4)) width))))
+
+  (fn patch-runs
+    (params
+      (c (ref Driver))
+      (linked (mut-slice u8))
+      (relaxed (mut-slice u8))
+      (cuts (slice u32))) bool
+    (uses (write c linked relaxed) (read cuts))
+    (bounds (stack 376) (steps 1073741824))
+
+    (body
+      (let o c.out)
+      (let src (view-as u64 (window o.data 0 o.used)))
+      (let old (view-as u64 linked))
+      (let stop (* (len src) 8))
+      (let tail (- o.used stop))
+      (when (not (same-bytes (window o.data stop tail) (window linked stop tail)))
+        (body
+          (return false)))
+      (let sites (window (view-as u32 c.relocs) 0 c.sites))
+      (let (mut changed) (type u64 0))
+      (for i 0 (len src)
+        (body
+          (when (!= (at src i) (at old i))
+            (body
+              (set! changed (+ changed 1))
+              (when (> changed 512) (body (return false)))
+              (for j (* i 8) (* (+ i 1) 8)
+                (body
+                  (when (!= (at o.data j) (at linked j))
+                    (body
+                      (when (not (copied-byte sites j)) (body (return false)))
+                      (set! (at relaxed (- j (at cuts (>> j 2)))) (at o.data j))))))
+
+              (set! (at old i) (at src i))))))
+
+      (return true)))
+
+  (fn relax-revision (params (c (ref Driver)) (pages (mut-slice u8))) bool
+    (uses (write c pages))
+    (bounds (stack 864) (steps 34359738368))
+    (spec
+      (requires (== (len pages) 3670016) (disjoint pages c.out.data))
+      (ensures
+        (implies result
+          (and
+            (<= c.out.used (old c.out.used))
+            (relocated-targets (old c.out) c.out (old c.pc) c.pc)))))
+
+    (body
+      (let o c.out)
+      (let n o.used)
+      (let mapping (relaxation-map pages))
+      (let prior (at mapping 0))
+      (set! (at mapping 0) 0)
+      (when (or (!= (len o.data) 4194304) (> (+ n 64 (* c.globals 16)) 1048576))
+        (body
+          (return (relax-image c))))
+      (let linked (window o.data 1048576 1048576))
+      (let relaxed (window o.data 2097152 1048576))
+      (let cuts (window o.data 3145728 1048576))
+      (let moves (view-as u32 cuts))
+      (if (and (== n prior) (patch-runs c linked relaxed moves))
+        (body
+          (set! o.used (at mapping 2))
+          (copy-snapshot (window o.data 0 o.used) relaxed o.used)
+          (for j 0 c.globals
+            (body
+              (let d (at c.decl j))
+              (when (== (kind c d) Tok.Fn)
+                (body
+                  (let pc (at c.pc d))
+                  (set! (at c.pc d) (- pc (at moves (>> (u32 pc) 2)))))))))
+        (body
+          (copy-snapshot linked (window o.data 0 n) n)
+          (when (not (relax-image c)) (body (return false)))
+          (copy-snapshot relaxed (window o.data 0 o.used) o.used)
+          (copy-snapshot cuts (view-as u8 c.values) (* (+ (>> n 2) 1) 4))))
+      (set! (at mapping 0) n)
+      (set! (at mapping 2) o.used)
+      (return true)))
+
+  (fn type-pages (params (pages (mut-slice u8))) (mut-slice u64)
+    (uses (write pages))
+    (bounds (stack 72) (steps 1024))
+    (spec
+      (requires (== (len pages) 3670016))
+      (ensures (== result (view-as u64 (window pages 3538880 131072)))))
+
+    (body
+      (return (view-as u64 (window pages 3538880 131072)))))
+
+  (fn transfer-layouts (params (c (ref Driver)) (state (mut-slice u64)) (load bool))
+    bool
+    (uses (write c state))
+    (bounds (stack 120) (steps 34359738368))
+    (spec
+      (requires (== (len state) 16384) (unchanged-type-declarations c))
+      (ensures (implies result (record-layout-facts c.nodes c.pc state))))
+
+    (body
+      (when (and load (== (at state 0) 0)) (body (return false)))
+      (let (mut p) (type u64 1))
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (let k (kind c d))
+          (when (or (== k Tok.Struct) (== k Tok.Enum) (== k Tok.Type))
+            (body
+              (let stop (next c d))
+              (when (> (+ p 1 (- stop d)) (len state)) (body (return false)))
+              (if load
+                (body
+                  (set! (at c.pc d) (at state p)))
+                (body
+                  (set! (at state p) (at c.pc d))))
+              (set! p (+ p 1))
+              (for i d stop
+                (body
+                  (if load
+                    (body
+                      (set! (at c.nodes i flat) (at state p)))
+                    (body
+                      (set! (at state p) (at c.nodes i flat))))
+                  (set! p (+ p 1))))))))
+
+      (set! (at state 0) p)
+      (return true))))
