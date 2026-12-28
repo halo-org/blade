@@ -101,31 +101,18 @@
     (has bool)
     (tag u64))
 
-  (fn earlier (params (q (ref TimerQueue)) (i u64) (j u64)) bool
+  (fn earlier (params (q (ref TimerQueue)) (a u8) (b u8)) bool
     (uses (read q))
-    (bounds (stack 64) (heap 0) (steps 36))
+    (bounds (stack 40) (heap 0) (steps 28))
 
     (body
-      (let a (at q.order i))
-      (let b (at q.order j))
       (let x (at q.deadlines a))
       (let y (at q.deadlines b))
-      (return (select (== x y) (< (at q.handles a) (at q.handles b)) (< x y)))))
+      (when (!= x y) (body (return (< x y))))
+      (return (< (at q.handles a) (at q.handles b)))))
 
-  (fn exchange (params (q (mut-ref TimerQueue)) (i u64) (j u64)) unit
-    (bounds (stack 48) (heap 0) (steps 31))
-
-    (body
-      (let a (at q.order i))
-      (let b (at q.order j))
-      (set! (at q.order i) b)
-      (set! (at q.order j) a)
-      (set! (at q.position a) (u8 j))
-      (set! (at q.position b) (u8 i))
-      (return unit)))
-
-  (fn sift (params (q (mut-ref TimerQueue)) (start u64) (up bool)) unit
-    (bounds (stack 136) (heap 0) (steps 1144))
+  (fn sift (params (start u64) (up bool) (slot u8) (q (mut-ref TimerQueue))) u64
+    (bounds (stack 120) (heap 0) (steps 916))
 
     (body
       (let (mut i) (type u64 start))
@@ -135,25 +122,27 @@
           (let (mut next) (type u64))
           (if up
             (body
-              (when (== i 0) (body (return unit)))
+              (when (== i 0) (body (return 0)))
               (set! next (>> (- i 1) 1)))
             (body
               (set! next (+ (* i 2) 1))
-              (when (>= next q.count) (body (return unit)))
-              (let right (+ next 1))
-              (when (and (< right q.count) (earlier q right next))
+              (when (>= next q.count) (body (return i)))
+              (when
+                (and
+                  (< (+ next 1) q.count)
+                  (earlier q (at q.order (+ next 1)) (at q.order next)))
                 (body
-                  (set! next right)))))
-          (when (not (earlier q (select up i next) (select up next i)))
-            (body
-              (return unit)))
-          (exchange q i next)
+                  (set! next (+ next 1))))))
+          (let other (at q.order next))
+          (when (!= up (earlier q slot other)) (body (return i)))
+          (set! (at q.order i) other)
+          (set! (at q.position other) (u8 i))
           (set! i next)))
 
-      (return unit)))
+      (return i)))
 
   (fn schedule (params (q (mut-ref TimerQueue)) (deadline u64) (tag u64)) u64
-    (bounds (stack 208) (heap 0) (steps 1237))
+    (bounds (stack 208) (heap 0) (steps 1015))
     (spec
       (ensures
         (implies (== result 0) (unchanged q))
@@ -176,14 +165,15 @@
       (let slot (at q.order i))
       (let handle (| (<< q.serial 6) slot))
       (set! (at q.handles slot) handle)
-      (set! (at q.position slot) (u8 i))
       (set! (at q.deadlines slot) deadline)
       (set! (at q.tags slot) tag)
-      (sift q i true)
+      (let pos (sift i true slot q))
+      (set! (at q.order pos) slot)
+      (set! (at q.position slot) (u8 pos))
       (return handle)))
 
   (fn cancel (params (q (mut-ref TimerQueue)) (handle u64)) bool
-    (bounds (stack 208) (heap 0) (steps 1283))
+    (bounds (stack 208) (heap 0) (steps 1031))
     (spec
       (ensures (== result (pending (old q) handle)) (not (pending q handle))))
 
@@ -192,14 +182,18 @@
       (when (or (== handle 0) (!= (at q.handles slot) handle)) (body (return false)))
       (let i (u64 (at q.position slot)))
       (let last (- q.count 1))
-      (exchange q i last)
+      (let moved (at q.order last))
+      (set! (at q.order last) (u8 slot))
       (set! (at q.handles slot) 0)
       (assert (<= last q.allocated))
       (set! q.count last)
       (when (< i last)
         (body
-          (let up (and (> i 0) (earlier q i (>> (- i 1) 1))))
-          (sift q i up)))
+          (let pos
+            (sift i
+              (and (> i 0) (earlier q moved (at q.order (>> (- i 1) 1)))) moved q))
+          (set! (at q.order pos) moved)
+          (set! (at q.position moved) (u8 pos))))
       (return true)))
 
   (fn next-deadline (params (q (ref TimerQueue))) NextDeadline
@@ -215,7 +209,7 @@
       (return (NextDeadline true (at q.deadlines (at q.order 0))))))
 
   (fn pop-expired (params (q (mut-ref TimerQueue)) (now u64)) TimerEvent
-    (bounds (stack 312) (heap 0) (steps 1327))
+    (bounds (stack 312) (heap 0) (steps 1075))
     (spec
       (ensures
         (== result.has (expired (old q) now))

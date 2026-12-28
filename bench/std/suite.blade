@@ -1,7 +1,7 @@
 (module StdBench
   (export main)
-  (import NativeHost Host FdIo Bytes Json ByteRings Sort Seq Collections Utf8
-    Generators)
+  (import NativeHost Host FdIo Bytes Json ByteRings Sort Seq Collections Utf8 Generators
+    BTrees Slab Ring Timers)
 
   (enum Work u8
     (Decode 0)
@@ -10,7 +10,11 @@
     (Records 3)
     (Table 4)
     (Text 5)
-    (Pipeline 6))
+    (Pipeline 6)
+    (Tree 7)
+    (Pages 8)
+    (Queue 9)
+    (Alarms 10))
 
   (fn mix (params (hash u64) (word u64)) u64
 
@@ -186,6 +190,99 @@
 
       total))
 
+  (fn trees (params) u64
+
+    (body
+      (let (mut pool) (type (array u64 560)))
+      (let (mut tree) (type BTree (btree-init pool)))
+      (let (mut hash) (type u64 0))
+      (for round 0 256
+        (body
+          (for i 0 128
+            (body
+              (let id (& (+ i round) 127))
+              (assert
+                (btree-insert (mut-ref tree) (* id 0x9e3779b97f4a7c15) (+ id round)))))
+
+          (for i 0 256
+            (body
+              (let id (& (+ (* i 173) round) 255))
+              (let item (btree-get (ref tree) (* id 0x9e3779b97f4a7c15)))
+              (set! hash (mix hash (select item.found (+ item.value 1) (u64 0))))))
+
+          (for i 0 128
+            (body
+              (let id (& (+ (* i 43) round) 127))
+              (assert (btree-remove (mut-ref tree) (* id 0x9e3779b97f4a7c15)))))
+
+          (assert (== (btree-len (ref tree)) 0))))
+
+      hash))
+
+  (fn pages (params) u64
+
+    (body
+      (let (mut slab) (type Slab (slab_init)))
+      (let (mut hash) (type u64 0))
+      (for i 0 64
+        (body
+          (let _ (payload (slab_alloc (mut-ref slab)) Allocated))))
+
+      (for round 0 4096
+        (body
+          (for i 0 32
+            (body
+              (assert (slab_free (mut-ref slab) (& (+ (* i 13) round) 63)))))
+
+          (for i 0 32
+            (body
+              (let page (payload (slab_alloc (mut-ref slab)) Allocated))
+              (set! hash (mix hash page))))))
+
+      hash))
+
+  (fn fifo (params) u64
+
+    (body
+      (let (mut queue) (type Ring (ring_init)))
+      (let (mut hash) (type u64 0))
+      (for round 0 16384
+        (body
+          (for i 0 48
+            (body
+              (assert (push (mut-ref queue) (+ (* round 48) i)))))
+
+          (for i 0 48
+            (body
+              (set! hash (mix hash (payload (pop (mut-ref queue)) Value)))))))
+
+      hash))
+
+  (fn timers (params) u64
+
+    (body
+      (let (mut q) (type TimerQueue (timer-init)))
+      (let (mut handles) (type (array u64 64)))
+      (let (mut hash) (type u64 0))
+      (for round 0 1024
+        (body
+          (for i 0 64
+            (body
+              (let deadline (& (+ (* i 19) round) 31))
+              (set! (at handles i) (schedule (mut-ref q) deadline (+ (* round 64) i)))))
+
+          (for i 0 16
+            (body
+              (assert (cancel (mut-ref q) (at handles (* i 4))))))
+
+          (for i 0 48
+            (body
+              (let event (pop-expired (mut-ref q) 31))
+              (assert event.has)
+              (set! hash (mix hash event.tag))))))
+
+      hash))
+
   (fn run (params (work Work)) u64
 
     (body
@@ -196,6 +293,10 @@
         (case Records (body (return (records))))
         (case Table (body (return (maps))))
         (case Text (body (return (utf8))))
+        (case Tree (body (return (trees))))
+        (case Pages (body (return (pages))))
+        (case Queue (body (return (fifo))))
+        (case Alarms (body (return (timers))))
         (case Pipeline (body (return (pipeline)))))))
 
   (fn check-result (params (name (slice u8)) (expected u64) (actual u64)) unit
@@ -255,6 +356,8 @@
 
   (fn main (params) u64
     (uses linux)
+    (spec
+      (ensures (<= result 1)))
 
     (body
       (let check (and (== (argc) 2) (equal-bytes (argv 1) "--check")))
@@ -266,4 +369,8 @@
       (measure Work.Table "map-ops" 262144 0x784d7e04b1f77800 check)
       (measure Work.Text "utf8-bytes" 1048576 0xfb287528ad87af80 check)
       (measure Work.Pipeline "seq-items" 1048576 0xfcf61800 check)
+      (measure Work.Tree "btree-ops" 131072 0xc85cd59febff59d0 check)
+      (measure Work.Pages "slab-ops" 262208 0x3d7ac8d04e7c3600 check)
+      (measure Work.Queue "ring-ops" 1572864 0x37c98f72a3500000 check)
+      (measure Work.Alarms "timer-ops" 131072 0x447330eda0e4000 check)
       0)))
