@@ -100,6 +100,59 @@
     (let scan "bench/blade/byte_scan.blade bench/blade/native/byte_scan.blade")
     (return (+ checks (certificate-case s (args scan libs) 1))))
 
+  (fn corrupt-range ((s (ref Launch)) (image (slice u8)) (start u64) (length u64)) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (let file (path s "@/corrupt"))
+    (let (mut byte) (type (array u8 1)))
+    (let (mut checked) (type u64 0))
+    (for i 0 length
+      (let offset (+ start i))
+      (set! (at byte 0) (^ (at image offset) (u8 (<< 1 (% i 8)))))
+      (save file (replace-bytes image offset 1 byte))
+      (verify-both s "@/corrupt" 8)
+      (require s
+        (and (== (len s.output) 0) (has s.errors "error[E008]:")) "malformed ELF")
+      (set! checked (+ checked 1)))
+
+    (return checked))
+
+  (fn image-fields ((s (ref Launch)) (image (slice u8))) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let n (len image))
+    (let header (view-as u64 (window image 0 120)))
+    (need
+      (and
+        (== (at header 3) 4194424)
+        (== (at header 4) 64)
+        (== (at header 5) 0)
+        (== (at header 6) 0x0038004000000000)
+        (== (at header 7) 1)) "ELF entry and section layout")
+    (need
+      (and
+        (== (at header 8) 0x0000000500000001)
+        (== (at header 9) 0)
+        (== (at header 10) 4194304)
+        (== (at header 11) 4194304)
+        (== (at header 12) n)
+        (== (at header 13) n)
+        (== (at header 14) 4096)) "single RX load segment")
+    (let frames (at (view-as u64 (window image (- n 16) 8)) 0))
+    (let stub (+ 132 (u64 (at (view-as u32 (window image 128 4)) 0))))
+    (need
+      (and (== frames 2) (== (+ stub 28 (* frames 16) 16) n)) "entry call relocation")
+    (let checked
+      (+
+        (corrupt-range s image 0 132)
+        (corrupt-range s image stub 28)
+        (corrupt-range s image (- n 16) 16)))
+    (verify-both s "@/image" 0)
+    (require s (same (load (path s "@/image")) image) "verification changed input")
+    (return checked))
+
   (fn units ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
@@ -136,6 +189,7 @@
               (args (join "bench/blade/" file) (join "bench/blade/native/" file)))
             (build-image s
               (args "build/blade_rel --internal-release" (args files libs)) "@/image")))
+        (when (== j 0) (set! checks (+ checks (image-fields s (fetch s "@/image")))))
         (feed s (args "@/units" name) (fetch s "@/image") 0)
         (let expected (next-item (ref counts)))
         (require s (same s.output expected) (args "TVal controls" name))
@@ -185,7 +239,15 @@
         (flip s data 127 232 233)
         (let compact (and (== i 1) (== (at data 166) 87) (== (at data 167) 195)))
         (flip s data (select compact 168 198) 85 84)
-        (set! r.controls (+ r.controls 2))))
+        (let n (len data))
+        (let frames (at (view-as u64 (window data (- n 16) 8)) 0))
+        (let table (- n (* (+ frames 1) 16)))
+        (let reloc (- table 4))
+        (flip s data reloc (at data reloc) (^ (at data reloc) 1))
+        (flip s data (+ table 5) 0 1)
+        (flip s data (+ table 6) (at data (+ table 6)) (| (at data (+ table 6)) 1))
+        (flip s data (- n 8) 66 98)
+        (set! r.controls (+ r.controls 6))))
     (return unit))
 
   (fn basename ((file (slice u8))) (slice u8)

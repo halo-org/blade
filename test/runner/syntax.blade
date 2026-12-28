@@ -77,6 +77,51 @@
     (when (not grammar) (feed s "@/front fmt" text 3))
     (return unit))
 
+  (fn byte-accepted ((lane u64) (c u64)) bool
+    (bounds (stack 128) (steps 4096))
+
+    (when (== lane 0) (return (and (>= c 32) (<= c 126) (!= c 34) (!= c 92))))
+    (when (== lane 1) (return (or (== c 34) (== c 92) (== c 110))))
+    (when (and (>= c 48) (<= c 57)) (return true))
+    (return
+      (and (== lane 2) (or (and (>= c 65) (<= c 70)) (and (>= c 97) (<= c 102))))))
+
+  (struct LiteralStats
+    (accepted u64)
+    (rejected u64))
+
+  (fn byte-vectors () LiteralStats
+    (uses linux)
+    (bounds (stack 65536) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut tokens) (type (array Token 128)))
+    (let (mut tree) (type (array Node 128)))
+    (let (mut byte) (type (array u8 1)))
+    (let (mut before) (Cursor "\"|\"\\|0x|1"))
+    (let (mut stats) (type LiteralStats))
+    (for lane 0 4
+      (let head (join "(return " (split (ref before) 124)))
+      (let tail (select (< lane 2) "\")" (select (== lane 2) ")" "2)")))
+      (for c 0 256
+        (set! (at byte 0) (u8 c))
+        (let text (body-fn (join head (join byte tail))))
+        (let count (lex text tokens))
+        (let n (parse (window tokens 0 count) tree))
+        (when (!= (> n 0) (byte-accepted lane c))
+          (need false (args "literal lane and byte" (args (number lane) (number c)))))
+        (when (== n 0) (set! stats.rejected (+ stats.rejected 1)))
+        (when (> n 0)
+          (need (== (lex text (window tokens 0 (- count 1))) 0) "short token window")
+          (need (== (lex text (window tokens 0 count)) count) "exact token window")
+          (let input (window tokens 0 count))
+          (need (== (parse input (window tree 0 (- n 1))) 0) "short parse window")
+          (need (== (parse input (window tree 0 n)) n) "exact parse window")
+          (set! stats.accepted (+ stats.accepted 1)))))
+
+    (need
+      (and (== stats.accepted 128) (== stats.rejected 896)) "literal byte acceptance")
+    (return stats))
+
   (fn syntax-vectors ((s (ref Launch)) (grammar bool)) unit
     (uses linux (write s))
     (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
@@ -118,8 +163,9 @@
         (count-field " " bad))
       (body
         (need (and (== good 74) (== bad 172)) "frontend counts")
-        (count-field "frontend_rejections=" bad)
-        (count-field "frontend_positives=" good)))
+        (let stats (byte-vectors))
+        (count-field "frontend_rejections=" (+ bad stats.rejected))
+        (count-field "frontend_positives=" (+ good stats.accepted))))
     (return unit))
 
   (const sample (slice u8) "test/runner/fixtures/formatter.blade")

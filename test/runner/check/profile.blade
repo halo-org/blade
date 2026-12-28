@@ -275,6 +275,73 @@
     (execute s "@/profile @/bad" 3)
     (return (require s (== (len s.output) 0) "invalid profile output")))
 
+  (fn tied-rows ((s (ref Launch)) (n u64)) u64
+    (uses linux (write s))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut src) (type (slice u8) "(module Tied (export main) (import)"))
+    (for i 0 n
+      (let name (select (== (+ i 1) n) "main" (join "leaf" (number i))))
+      (let stack (number (+ 64 (* 8 i))))
+      (set! src
+        (join src
+          (args " (fn"
+            (args name
+              (args "() u64 (bounds (stack"
+                (join stack ") (steps 8)) (return 3))")))))))
+
+    (save (path s "@/tied.blade") (join src ")"))
+    (build-image s "build/blade_rel build --nonfunc @/tied.blade" "@/tied")
+    (verify-both s "@/tied" 0)
+    (let image (fetch s "@/tied"))
+    (let table (- (len image) (* 16 (+ n 1))))
+    (let first (little image table 4))
+    (let span (- table (+ first 28)))
+    (need (and (> span 0) (== (% span n) 0)) "equal size frames")
+    (let width (/ span n))
+    (execute s "@/profile @/tied --all" 0)
+    (let all (join s.output ""))
+    (let (mut rows) (Cursor all))
+    (summary (heading (ref rows)) (len image) n span (+ 56 (* 8 n)))
+    (let (mut shown) (type u64 (len all)))
+    (for i 0 n
+      (when (== i 20) (set! shown (- (len all) (len rows.data))))
+      (let row (read-row (ref rows)))
+      (need
+        (and
+          (== row.id (+ i 1))
+          (== row.rank row.id)
+          (== row.size width)
+          (== row.start (+ first (* i width)))
+          (== row.stack-size (+ 64 (* 8 i)))) "tie order"))
+
+    (end-fields rows.data)
+    (execute s "@/profile @/tied" 0)
+    (require s (same s.output (window all 0 shown)) "default profile tie cutoff")
+    (return n))
+
+  (fn frame-controls ((s (ref Launch)) (image (slice u8))) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let n (little image (- (len image) 16) 8))
+    (need (== n SampleFrames) "profile sample directory")
+    (let table (- (len image) (* 16 (+ n 1))))
+    (let zero (hex-bytes "00000000"))
+    (invalid s (replace-bytes image (- table 4) 4 zero))
+    (let (mut checked) (type u64 1))
+    (for i 0 n
+      (let row (+ table (* 16 i)))
+      (let (mut address) (type (slice u8) zero))
+      (when (> i 0) (set! address (window image (- row 16) 4)))
+      (invalid s (replace-bytes image row 4 address))
+      (invalid s (replace-bytes image (+ row 4) 2 (hex-bytes "0500")))
+      (invalid s (replace-bytes image (+ row 6) 2 (hex-bytes "0100")))
+      (invalid s (window image 0 (+ row 15)))
+      (set! checked (+ checked 4)))
+
+    (return checked))
+
   (fn profile-checks ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
@@ -285,12 +352,15 @@
     (build-image s (args "build/blade_rel build --nonfunc" file) "@/profile")
     (execute s "build/blade_rel verify @/profile" 0)
     (sample s "--internal-dev" 198)
+    (let wide (frame-controls s (fetch s "@/elf")))
     (sample s "build" 168)
+    (let compact (frame-controls s (fetch s "@/elf")))
     (sample s "--internal-release" 168)
     (let previous (compiler s))
     (let compiler-rows (fresh-frames s true))
     (let workload-rows (fresh-frames s false))
-    (count-field "profile_rows=" (+ previous compiler-rows workload-rows))
+    (let tied (+ (tied-rows s 19) (tied-rows s 20) (tied-rows s 21)))
+    (count-field "profile_rows=" (+ previous compiler-rows workload-rows tied))
     (let data (fetch s "@/elf"))
     (let size (len data))
     (invalid s (load file))
@@ -307,4 +377,4 @@
     (for i 0 (len offsets)
       (invalid s (replace-bytes data (at offsets i) 1 byte)))
 
-    (return (count-field "profile_controls=" (+ 5 (len offsets))))))
+    (return (count-field "profile_controls=" (+ 5 (len offsets) wide compact)))))
