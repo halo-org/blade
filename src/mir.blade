@@ -105,6 +105,9 @@
           (when (== (at m.nodes j kind) Tok.Set)
             (body
               (let dest (at m.facts (+ j 1) decl))
+              (when (and (== tag Tok.While) (< j (at m.nodes (+ i 1) end)))
+                (body
+                  (return false)))
               (when (< dest i) (body (set! d dest)))))
           (let binding (ref (at m.facts d)))
           (when (and (!= d 0) (!= binding.mark i))
@@ -147,7 +150,9 @@
               (set! record.b binding.pc)
               (set! binding.pc record.a)))
 
-          (set! control.mark (emit-inst m Opcode.Jump 0 0 0 0))
+          (when (== control.value 0)
+            (body
+              (set! control.mark (emit-inst m Opcode.Jump 0 0 0 0))))
           (set! (at m.code control.edge b) (at m.facts 0 pc)))
         (body
           (let branch (or (== tag Tok.If) (== tag Tok.When)))
@@ -159,13 +164,17 @@
 
   (fn close-control (params (m (ref Lowering)) (i u32)) bool
     (uses (write m))
-    (bounds (stack 256) (steps 20000000))
+    (bounds (stack 288) (steps 20000000))
 
     (body
       (let tag (at m.nodes i kind))
       (let loop (or (== tag Tok.For) (== tag Tok.While)))
       (let control (ref (at m.facts i)))
       (let state (ref (at m.facts 0)))
+      (when (and (== tag Tok.If) (!= control.value 0))
+        (body
+          (set! state.saved control.saved)
+          (return (== state.edge 0))))
       (when (== tag Tok.For)
         (body
           (set! control.pc
@@ -196,6 +205,14 @@
                 (emit-inst m Opcode.Phi binding.ty 0 prior binding.pc))))))
 
       (set! state.saved control.saved)
+      (when (and (== tag Tok.If) (!= control.ty ValueType.Unit))
+        (body
+          (let yes (at m.nodes (+ i 1) end))
+          (let no (at m.nodes yes end))
+          (let a (at m.facts (at m.facts yes decl) pc))
+          (let b (at m.facts (at m.facts no decl) pc))
+          (when (or (== a 0) (== b 0)) (body (return false)))
+          (set! control.pc (emit-inst m Opcode.Phi control.ty 0 a b))))
       (return (== state.edge 0))))
 
   (fn operands (params (m (ref Lowering)) (i u32) (op u8)) bool
@@ -228,13 +245,14 @@
 
   (fn expression (params (m (ref Lowering)) (i u32)) u32
     (uses (write m))
-    (bounds (stack 312) (steps 10000748))
+    (bounds (stack 432) (steps 30000869))
 
     (body
       (let n (ref (at m.nodes i)))
       (let kind n.kind)
       (let node (ref (at m.facts i)))
       (let ty node.ty)
+      (when (== kind Tok.If) (body (return node.pc)))
       (when (or (== kind Tok.Integer) (== kind Tok.Name))
         (body
           (let (mut source) (type u32 i))
@@ -258,6 +276,11 @@
           (return (emit-inst m Opcode.Invoke ty count node.decl start))))
       (when (>= (+ i 1) n.end) (body (return 0)))
       (let a (at m.facts (+ i 1) pc))
+      (when (and (== kind Tok.Head) (numeric ty))
+        (body
+          (let mask (maximum ty))
+          (let bits (emit-inst m Opcode.Literal ty 0 (u32 mask) (u32 (>> mask 32))))
+          (return (emit-inst m Opcode.BitAnd ty 0 a bits))))
       (when (or (== kind Tok.Ref) (or (== kind Tok.Old) (== kind Tok.Head)))
         (body
           (return a)))
@@ -274,7 +297,7 @@
       (let b (at m.facts second pc))
       (when (or (== kind Tok.And) (== kind Tok.Or))
         (body
-          (set! (at m.code node.edge b) (emit-inst m Opcode.Block 0 0 0 0))
+          (when (not (close-control m i)) (body (return 0)))
           (return (emit-inst m Opcode.Phi ValueType.Bool 0 a b))))
       (let op (opcode kind))
       (when (== op Opcode.Invalid) (body (return 0)))
@@ -282,7 +305,7 @@
 
   (fn bind-value (params (m (ref Lowering)) (i u32)) u32
     (uses (write m))
-    (bounds (stack 376) (steps 10001021))
+    (bounds (stack 496) (steps 50001156))
 
     (body
       (let (mut v) (type u32 (expression m i)))
@@ -292,6 +315,10 @@
       (let tag (at m.nodes p kind))
       (when (and (== i (+ p 1)) (or (== tag Tok.And) (== tag Tok.Or)))
         (body
+          (when (not (open-control m p))
+            (body
+              (set! (at m.facts 0 edge) 1)
+              (return p)))
           (when (== tag Tok.Or)
             (body
               (set! v
@@ -303,7 +330,7 @@
 
   (fn postconditions (params (m (ref Lowering)) (i u32)) bool
     (uses (write m))
-    (bounds (stack 440) (steps 300000000))
+    (bounds (stack 560) (steps 300000000))
 
     (body
       (when (== i 0) (body (return true)))
@@ -323,7 +350,7 @@
 
   (fn finish-node (params (m (ref Lowering)) (i u32)) bool
     (uses (write m))
-    (bounds (stack 584) (steps 400000000))
+    (bounds (stack 704) (steps 400000000))
 
     (body
       (let facts m.facts)
@@ -356,13 +383,14 @@
         (body
           (let fn-info (ref (at facts (at facts i fnid))))
           (set! fn-info.pc 0)
-          (when (!= fn-info.ty ValueType.Unit) (body (set! fn-info.pc (at facts a pc))))
+          (when (!= fn-info.ty ValueType.Unit)
+            (body
+              (set! fn-info.pc (at facts a pc))
+              (when (== fn-info.pc 0) (body (return false)))))
           (when (not (postconditions m fn-info.edge)) (body (return false)))
           (return (!= (emit-inst m Opcode.Return fn-info.ty 0 fn-info.pc 0) 0))))
-      (when (or (== kind Tok.If) (== kind Tok.When))
-        (body
-          (return (close-control m i))))
-      (when (or (== kind Tok.For) (== kind Tok.While))
+      (when (and (== kind Tok.If) (not (close-control m i))) (body (return false)))
+      (when (or (== kind Tok.When) (== kind Tok.For) (== kind Tok.While))
         (body
           (return (close-control m i))))
       (let p (bind-value m i))
@@ -383,7 +411,7 @@
       (id u32)
       (code (mut-slice Inst))) u32
     (uses (read nodes) (write facts code))
-    (bounds (stack 832) (steps 100000000000000))
+    (bounds (stack 952) (steps 100000000000000))
     (spec
       (requires
         (Check.typed nodes facts)

@@ -911,10 +911,50 @@
         (and (== node.kind Tok.Var) (!= node.flat ImmutableBinding))
         (and (== node.kind Tok.Let) (== node.flat MutableBinding)))))
 
+  (fn branch-type (params (nodes (slice Node)) (facts (mut-slice Fact)) (i u32)) bool
+    (uses (read nodes) (write facts))
+    (bounds (stack 216) (steps 4096))
+
+    (body
+      (let branch (ref (at facts i)))
+      (let yes (end nodes (+ i 1)))
+      (let no (end nodes yes))
+      (when
+        (or
+          (not (fits facts (+ i 1) ValueType.Bool))
+          (!= branch.zone Zone.Body)
+          (!= (kind nodes yes) Tok.Body)
+          (!= (kind nodes no) Tok.Body))
+        (body
+          (return false)))
+      (let a (at facts yes decl))
+      (let b (at facts no decl))
+      (when (and (!= (at facts yes value) 0) (!= (at facts no value) 0))
+        (body
+          (set! branch.value 1)))
+      (when
+        (and (== branch.want ValueType.Unit) (== (kind nodes branch.parent) Tok.Body))
+        (body
+          (return (typed branch ValueType.Unit))))
+      (let left (kind nodes a))
+      (let right (kind nodes b))
+      (when
+        (or
+          (and (is-statement left) (!= left Tok.If))
+          (and (is-statement right) (!= right Tok.If)))
+        (body
+          (return false)))
+      (let (mut t) (type u32 (at facts a ty)))
+      (when (== t ValueType.Unknown) (body (set! t (at facts b ty))))
+      (when (== t ValueType.Unknown) (body (set! t branch.want)))
+      (when (== t ValueType.Unknown) (body (set! t ValueType.U64)))
+      (return
+        (and (<= t ValueType.I64) (fits facts a t) (fits facts b t) (typed branch t)))))
+
   (fn infer
     (params (src (slice u8)) (nodes (slice Node)) (facts (mut-slice Fact)) (i u32)) bool
     (uses (read src nodes) (write facts))
-    (bounds (stack 464) (steps 300000000))
+    (bounds (stack 480) (steps 300000000))
 
     (body
       (let fact (ref (at facts i)))
@@ -972,8 +1012,8 @@
 
           (return true)))
       (when (== tag Tok.Decreases) (body (return (numeric (at facts first ty)))))
-      (when
-        (or (== tag Tok.If) (== tag Tok.When) (== tag Tok.While) (== tag Tok.Assert))
+      (when (== tag Tok.If) (body (return (branch-type nodes facts i))))
+      (when (or (== tag Tok.When) (== tag Tok.While) (== tag Tok.Assert))
         (body
           (return (fits facts first ValueType.Bool))))
       (when (== tag Tok.Not)
@@ -1027,6 +1067,18 @@
               (== tag Tok.Head)
               (and (< first syntax.end) (== (end nodes first) syntax.end)))
             (body
+              (let cast (integer-type src syntax.start syntax.size))
+              (when (and (>= cast ValueType.U8) (<= cast ValueType.U64))
+                (body
+                  (let ty (at facts first ty))
+                  (return
+                    (and
+                      (or
+                        (and (>= ty ValueType.Bool) (<= ty ValueType.U64))
+                        (and
+                          (== (kind nodes first) Tok.Integer)
+                          (fits facts first ValueType.U64)))
+                      (typed fact cast)))))
               (when (named src syntax "move") (body (set! action Ownership.Move)))
               (when (named src syntax "borrow_mut")
                 (body
@@ -1129,7 +1181,7 @@
 
   (fn charge (params (nodes (slice Node)) (facts (mut-slice Fact)) (i u32)) bool
     (uses (read nodes) (write facts))
-    (bounds (stack 224) (steps 10000000))
+    (bounds (stack 232) (steps 10000000))
     (spec
       (requires (< i (len nodes)) (<= (len nodes) (len facts)))
       (ensures (implies result (> (at facts i work) 0))))
@@ -1172,8 +1224,13 @@
       (when (== tag Tok.For)
         (body
           (let high (end nodes (+ i 2)))
-          (when (!= (kind nodes high) Tok.Integer) (body (return false)))
-          (set! bound (at facts high value))))
+          (let c (at facts high decl))
+          (if (== (kind nodes high) Tok.Integer)
+            (body
+              (set! bound (at facts high value)))
+            (body
+              (when (!= (kind nodes c) Tok.Const) (body (return false)))
+              (set! bound (at facts c value))))))
       (when (== bound WordMax) (body (return false)))
       (let rounds (+ 1 bound))
       (let room (/ WordMax rounds))
@@ -1235,6 +1292,18 @@
         (body
           (set! node.ty ValueType.U64)
           (return (and (reserve facts node.fnid 8) (bind facts (+ i 1) i 0)))))
+      (when (== tag Tok.Body)
+        (body
+          (set! node.want ValueType.Unit)
+          (when (== parent-kind Tok.If)
+            (body
+              (set! node.want (at facts parent want))))))
+      (when (== parent-kind Tok.Body)
+        (body
+          (when (== tag Tok.If) (body (set! node.want ValueType.Unit)))
+          (when (== (end nodes i) (end nodes parent))
+            (body
+              (set! node.want (at facts parent want))))))
       (when (== parent-kind Tok.Return) (body (set! node.want (at facts node.fnid ty))))
       (when (== parent-kind Tok.Var) (body (set! node.want (at facts parent ty))))
       (let target (+ parent 1))
@@ -1274,7 +1343,7 @@
       (facts (mut-slice Fact))
       (out (mut-slice u64))) u64
     (uses (read src nodes) (write facts out))
-    (bounds (stack 784) (steps 66900000000000))
+    (bounds (stack 776) (steps 66900000000000))
     (spec
       (requires (Parse.valid src nodes) (disjoint src nodes facts out) (>= (len out) 4))
       (ensures (<= result 9) (diagnosed-check src nodes facts out result)))
@@ -1313,6 +1382,15 @@
                   (when (not (charge nodes facts j))
                     (body
                       (return (note out 6 j 0 0))))))
+              (when (== (kind nodes j) Tok.Body)
+                (body
+                  (set! fact.decl last)
+                  (let tail (kind nodes last))
+                  (set! fact.value
+                    (u64
+                      (or
+                        (== tail Tok.Return)
+                        (and (== tail Tok.If) (!= (at facts last value) 0)))))))
               (when (and (== (kind nodes j) Tok.Body) (== (kind nodes parent) Tok.Fn))
                 (body
                   (let budget (at facts parent saved))
@@ -1324,11 +1402,8 @@
                   (when (> fact.heapSize heap)
                     (body
                       (return (note out 7 budget heap fact.heapSize))))
-                  (let owner (kind nodes (at facts i parent)))
                   (let name (+ parent 1))
-                  (let returns
-                    (or (== owner Tok.Return) (== (kind nodes last) Tok.Return)))
-                  (when (not returns) (body (return (note out 8 name 0 0))))
+                  (when (== fact.value 0) (body (return (note out 8 name 0 0))))
                   (when (not (bind facts name parent count))
                     (body
                       (return (note out 9 name 0 0))))))
@@ -1339,7 +1414,7 @@
 
   (fn check (params (src (slice u8)) (nodes (slice Node)) (facts (mut-slice Fact))) bool
     (uses (read src nodes) (write facts))
-    (bounds (stack 880) (steps 67000000000000))
+    (bounds (stack 872) (steps 67000000000000))
     (spec
       (requires (Parse.valid src nodes) (disjoint src nodes facts))
       (ensures
