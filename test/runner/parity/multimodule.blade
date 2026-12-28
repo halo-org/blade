@@ -1,6 +1,7 @@
 (module ReplayCases
   (export multimodule)
-  (import Process NativeTest BootFiles RunnerTree Fixtures Workspace Trials)
+  (import Process NativeTest BootFiles RunnerTree Fixtures Workspace Trials
+    LibraryCases)
 
   (const base (slice u8) "test/multimodule/")
 
@@ -397,6 +398,119 @@
     (set! m.checks (+ m.checks 6))
     (return (deny m (args "@/tampered" (args m.mode good)) "certificate replay")))
 
+  (const host (slice u8) "--manifest @/plan --row host")
+
+  (fn reject-composition ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (let s m.s)
+    (let (mut rows) (type Cursor (Cursor (load "test/multimodule/composition.cases"))))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
+      (let status (decimal (split (ref row) 124)))
+      (let reason (split (ref row) 124))
+      (let name (join "@/woven/" (join (split (ref row) 124) ".blade")))
+      (let file (path s name))
+      (let before (split (ref row) 124))
+      (let original (load file))
+      (save file (replacement original before row.data))
+      (for i 0 3
+        (let action
+          (select (== i 0) "check" (select (== i 1) "audit --status" "build")))
+        (let command (args m.cc (args action host)))
+        (execute s (select (== i 2) (args command "-o @/rejected") command) status)
+        (require s (has s.errors reason) reason)
+        (no-output s (path s "@/rejected"))
+        (set! m.controls (+ m.controls 1)))
+
+      (save file original))
+
+    (return unit))
+
+  (fn revise-composition ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 262144) (heap 134217728) (steps 4611686018427387904))
+
+    (let s m.s)
+    (let api (path s "@/woven/token.blade"))
+    (let client (path s "@/woven/left.blade"))
+    (let token (load api))
+    (let left (load client))
+    (let padded (replacement token "(struct Cell" "(struct Cell (padding u64)"))
+    (save api (replacement padded "(Cell n)" "(Cell 17 n)"))
+    (for i 0 2
+      (when (== i 1) (save client (replacement left "(+ x 1)" "(+ x 2)")))
+      (let compile (args m.cc "build --nonfunc --invariants"))
+      (build-image s (args compile (args "--cache=@/woven-cache" host)) "@/revised")
+      (build-image s (args compile host) "@/fresh")
+      (same-file s "@/revised" "@/fresh")
+      (require s
+        (not (same (fetch s "@/selected") (fetch s "@/revised"))) "stale composition")
+      (execute s "@/revised" (select (== i 0) 42 46))
+      (set! m.checks (+ m.checks 3)))
+
+    (save client left)
+    (return (save api token)))
+
+  (fn composition ((m (ref Matrix))) unit
+    (uses linux (write m))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let s m.s)
+    (directory (path s "@/woven"))
+    (directory (path s "@/woven-cache"))
+    (fixtures s "test/multimodule/composition.sources")
+    (let order
+      "@/woven/entry.blade @/woven/lower.blade @/woven/upper.blade @/woven/join.blade @/woven/left.blade @/woven/right.blade @/woven/leaf.blade @/woven/pipeline.blade @/woven/token.blade")
+    (for i 0 2
+      (set! m.cc (select (== i 0) dev release))
+      (execute s (args m.cc (args "audit --status" host)) 0)
+      (let report s.output)
+      (require s (== (prefix-lines report "source ") 9) "nine-module graph")
+      (require s (exact-line report "(type Token)") "abstract Token")
+      (require s (not (has report "Cell")) "opaque representation")
+      (require s
+        (exact-line report "template Pipeline.apply-one (not verified)")
+        "inner template")
+      (require s
+        (exact-line report "template Pipeline.pipe (not verified)") "outer template")
+      (require s (exact-line report "private fn Left.apply-one") "left specialization")
+      (require s
+        (exact-line report "private fn Right.apply-one") "right specialization")
+      (require s
+        (== (lines report "requires [proved] (<= x 255)") 1) "seal precondition")
+      (require s (== (lines report "ensures [proved] (<= result 255)") 4) "both paths")
+      (require s (== (lines report "ensures [proved] (<= result 510)") 1) "inner join")
+      (require s (== (lines report "ensures [proved] (<= result 511)") 1) "lower")
+      (require s (== (lines report "ensures [proved] (<= result 512)") 1) "upper")
+      (require s (== (lines report "ensures [proved] (<= result 1023)") 1) "outer join")
+      (require s
+        (== (lines report "ensures [unproved] (token-value result n)") 1)
+        "opaque contract")
+      (require s
+        (exact-line report
+          "proved_clauses=9 unproved_clauses=5 unproved_export_clauses=1 unproved_bounds=30")
+        "composed proof summary")
+      (set! m.checks (+ m.checks 15))
+      (execute s (args m.cc (args "audit --strict" host)) 6)
+      (require s
+        (has s.errors "unproved exported 'ensures' clause") "strict opaque provider")
+      (require s (has s.errors "woven/token.blade:") "provider location")
+      (set! m.controls (+ m.controls 1))
+      (let compile (args m.cc "build --nonfunc --invariants"))
+      (build-image s (args compile order) "@/direct")
+      (build-image s (args compile (args "--cache=@/woven-cache" host)) "@/selected")
+      (cache-log s (path s order) (select (== i 0) "cache miss:" "cache hit:"))
+      (same-file s "@/selected" "@/direct")
+      (verify-both s "@/selected" 0)
+      (execute s "@/selected" 42)
+      (set! m.checks (+ m.checks 5))
+      (reject-composition m))
+
+    (return (revise-composition m)))
+
   (fn multimodule ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -437,6 +551,8 @@
     (diamonds m)
     (need
       (and (== m.checks 704) (== m.controls 84) (== m.flips 512)) "multimodule matrix")
+    (composition m)
+    (need (and (== m.checks 750) (== m.controls 206)) "composition matrix")
     (count-field "checks=" m.checks)
     (count-field "controls=" m.controls)
     (return (count-field "cert_flips=" m.flips))))
