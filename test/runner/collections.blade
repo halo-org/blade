@@ -84,6 +84,106 @@
     (build-image s build "@/probe")
     (return (execute s "@/probe" 255)))
 
+  (fn tree-boundary () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut probe)
+      (type
+        (slice u8)
+        "(let (mut buf) (type (array u64 560))) (let (mut tree) (btree-init buf))"))
+    (set! probe
+      (args probe
+        "(let t (mut-ref tree)) (let (mut model) (type Model)) (let m (mut-ref model))"))
+    (set! probe
+      (args probe "(for i 0 64 (change m t true i 1) (change m t true (- Max i) 2))"))
+    (set! probe
+      (args probe
+        "(assert (== (btree-len t) 128)) (change m t true 64 3) (change m t true Max 4)"))
+    (set! probe
+      (args probe "(scan m t 63 (- Max 63) 2 1) (scan m t 63 (- Max 63) 1 2)"))
+    (set! probe
+      (args probe
+        "(for i 0 64 (change m t false (* i 2) 0) (change m t false (- Max (* i 2)) 0))"))
+    (set! probe
+      (args probe
+        "(assert (== (btree-len t) 64)) (change m t true 64 5) (queries m t 63)"))
+    (return
+      (Boundary "exercise" probe "(btree-len t) 128" "(btree-len t) 127"
+        "(btree-len t) 64" "(btree-len t) 63")))
+
+  (fn timer-boundary () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut probe)
+      (type
+        (slice u8)
+        "(let (mut timers) (type TimerQueue (timer-init))) (let q (mut-ref timers))"))
+    (set! probe
+      (args probe
+        "(let stale (schedule q Forever 0)) (for i 1 64 (assert (!= (schedule q Forever i) 0)))"))
+    (set! probe
+      (args probe "(assert (== (schedule q 0 65) 0)) (assert (cancel q stale))"))
+    (set! probe
+      (args probe
+        "(assert (!= (schedule q Forever 64) 0)) (assert (not (cancel q stale)))"))
+    (set! probe
+      (args probe
+        "(for i 1 65 (let event (pop-expired q Forever)) (assert (and event.has (== event.tag i))))"))
+    (set! probe (args probe "(assert (== (timer-len q) 0))"))
+    (return
+      (Boundary "capacity" probe "(schedule q 0 65) 0" "(schedule q 0 65) 1"
+        "event.tag i" "event.tag (- i 1)")))
+
+  (fn ring-boundary () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut probe)
+      (type
+        (slice u8)
+        "(let (mut buf) (type (array u8 19))) (set! (at buf 0) 39) (set! (at buf 18) 73)"))
+    (set! probe
+      (args probe
+        "(let (mut q) (type ByteRing (ring-init (window buf 1 17)))) (let r (mut-ref q))"))
+    (set! probe (args probe "(for i 0 17 (assert (== (ring-push-byte r (u8 i)) 1)))"))
+    (set! probe
+      (args probe
+        "(for i 0 1025 (assert (== (ring-push-byte r 0) 0)) (assert (== (ring-pop-byte r) (u8 i)))"))
+    (set! probe
+      (args probe
+        "(assert (== (ring-push-byte r (u8 (+ i 17))) 1)) (assert (== (ring-peek r 16) (u8 (+ i 17)))))"))
+    (set! probe
+      (args probe
+        "(assert (== (ring-skip r 16) 16)) (assert (== (ring-pop-byte r) 17))"))
+    (set! probe
+      (args probe
+        "(assert (== (ring-pop-byte r) 256)) (assert (and (== (at buf 0) 39) (== (at buf 18) 73)))"))
+    (return
+      (Boundary "all-states" probe "ring-peek r 16" "ring-peek r 15"
+        "ring-pop-byte r) 17" "ring-pop-byte r) 16")))
+
+  (fn sort-boundary () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut probe)
+      (type
+        (slice u8) "(let (mut buf) (type (array u64 23))) (let a (window buf 1 21))"))
+    (set! probe
+      (args probe
+        "(for i 0 21 (set! (at a i) (at Keys (% (* 5 i) 7)))) (quicksort-u64 a)"))
+    (set! probe
+      (args probe
+        "(for i 0 7 (assert (== (binary-search-u64 a (at Keys i)) (* 3 i))))"))
+    (set! probe
+      (args probe "(assert (== (binary-search-u64 a 0x8000000000000001) 21))"))
+    (set! probe (args probe "(assert (and (== (at buf 0) 0) (== (at buf 22) 0)))"))
+    (return
+      (Boundary "permutations" probe "(* 3 i)" "(+ 1 (* 3 i))" "0x8000000000000001) 21"
+        "0x8000000000000001) 15")))
+
   (fn btree ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -113,9 +213,10 @@
     (let controls (mutants s "btree" lib client))
     (need (== controls 28) "btree edits")
     (erase s)
+    (let extra (exercise-boundary s lib (source client) (tree-boundary)))
     (count-field "btree_ops=" 8192)
     (count-field "btree_audits=" 6)
-    (return (count-field "btree_controls=" (+ (+ privacy controls) 1))))
+    (return (count-field "btree_controls=" (+ privacy controls 1 extra))))
 
   (fn timers ((s (ref Launch))) unit
     (uses linux (write s))
@@ -151,9 +252,10 @@
     (reject s cmd 53 "steps budget: sift")
     (lower s src id "stack")
     (reject s cmd 8 "CFG peak requires")
+    (let extra (exercise-boundary s lib (source client) (timer-boundary)))
     (count-field "timer_images=" 3)
     (count-field "timer_audits=" 4)
-    (return (count-field "timer_controls=" (+ (+ a b) (+ controls 2)))))
+    (return (count-field "timer_controls=" (+ a b controls 2 extra))))
 
   (const ring-suite (slice u8) "test/blade/stdlib/std_bytering.blade")
 
@@ -247,9 +349,14 @@
         "@/trap")
       (execute s "@/trap" 255))
 
+    (let vectors (source ring-suite))
+    (let wrap (ring-boundary))
+    (let primary (exercise-boundary s original-ring vectors wrap))
+    (let alternate
+      (exercise-boundary s "test/property/bytering_cursors.blade" vectors wrap))
     (count-field "bytering_states=" 1632)
     (count-field "bytering_audits=" audits)
-    (count-field "bytering_controls=" (+ (+ privacy controls) 4))
+    (count-field "bytering_controls=" (+ privacy controls 4 primary alternate))
     (return (count-field "bytering_proved_posts=" proved)))
 
   (const sort-lib (slice u8) "src/std/collections/sort.blade")
@@ -353,9 +460,10 @@
       "high-word comparison")
     (full-output s "@/narrow" 255)
     (sort-widths s)
+    (let extra (exercise-boundary s sort-lib (source suite) (sort-boundary)))
     (count-field "sort_u64_permutations=" 5040)
     (count-field "sort_u64_audits=" 4)
-    (return (count-field "sort_u64_controls=" 17)))
+    (return (count-field "sort_u64_controls=" (+ 17 extra))))
 
   (fn collection-cases ((s (ref Launch)) (suite (slice u8))) bool
     (uses linux (write s) (read suite))
