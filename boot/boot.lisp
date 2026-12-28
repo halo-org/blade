@@ -87,7 +87,7 @@
 ; Traps use the same deferred rel32 fixups as calls.
 (define trap-target #f)
 (define guard (lambda (cc)
-  (le (+ 15 (* cc 256)) 6) (set! calls (bind (- pc 4) trap-target calls))))
+  (le (+ 15 (* cc 256)) 6) (set! calls (cons (cons (- pc 4) trap-target) calls))))
 (define literal (lambda (n)
   (if (= n 0) (le 0xc031 2)
     (if (if (< n 256) (> n 0) #f) (le (+ 0xb0c031 (* n 0x1000000)) 4) ; xor eax,eax; mov al,n
@@ -127,31 +127,38 @@
 ; not establish purity. The native compiler checks the resolved closure.
 (define module-header (lambda (m)
   (if (= (head (third m)) 'pure)
-    (if (null? (cdr (third m))) (cons (car m) (cons (second m) (rest3 m)))
-      (error "expected (pure)")) m)))
+    (if (null? (cdr (third m))) (set-cdr! (cdr m) (rest3 m))
+      (error "expected (pure)")) nil)))
 (define no-effects (lambda (x) (error "effects require Direct")))
 (define capability (lambda (c)
   (if (symbol? c) (if (member c '(linux stdin stdout argv)) nil (no-effects c)) nil)))
 (define check-uses (lambda (x)
   (if (= (head x) 'uses) (each capability (cdr x))
     (if (= (head x) 'meta) (error "unexpected meta") nil))))
-(define register-module (lambda (m)
-  (set! m (module-header m))
+; Discard ghost clauses as each module arrives. This keeps them out of
+; the live set if the reader collects before processing a later file.
+(define prepare-decl (lambda (d)
+  (if (if (= (car d) 'struct) (= (head (third d)) 'open-record) #f)
+    (set-cdr! (cdr d) (cdr (rest2 d))) nil)
+  (if (= (car d) 'meta) (error "unexpected meta") nil)
+  (if (= (car d) 'effect) (no-effects d) nil)
+  (if (= (car d) 'pure) (error "misplaced (pure)") nil)
+  (if (if (member (car d) '(fn struct enum)) (= (head (third d)) 'generic) (= (car d) 'instance))
+    (fail "generic declarations require Direct" (second d)) nil)
+  (if (= (car d) 'fn)
+    (begin (each check-uses (rest2 d))
+      (set-cdr! (rest3 d) (cons (last d) nil))) nil)))
+(define prepare-module (lambda (m)
+  (module-header m)
   (if (= (head (third m)) 'export) nil (error "expected export"))
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
+  (each prepare-decl (rest2 (rest2 m)))))
+(define register-module (lambda (m)
   (if (fetch modules (second m)) (fail "duplicate module" (second m)) nil)
   (index-exports (exports m))
   (let ((names (vector 1024)))
     (each (lambda (d)
-      (if (if (= (car d) 'struct) (= (head (third d)) 'open-record) #f)
-        (set-cdr! (cdr d) (cdr (rest2 d))) nil)
-      (if (= (car d) 'meta) (error "unexpected meta") nil)
-      (if (= (car d) 'effect) (no-effects d) nil)
-      (if (= (car d) 'fn) (each check-uses (rest2 d)) nil)
-      (if (= (car d) 'pure) (error "misplaced (pure)") nil)
-      (if (if (member (car d) '(fn struct enum)) (= (head (third d)) 'generic) (= (car d) 'instance))
-        (fail "generic declarations require Direct" (second d)) nil)
       (if (member (car d) '(fn const struct enum type))
         (let ((key (second d)) (item (cons m d)))
           (if (fetch names key) (fail "duplicate declaration" key) nil)
@@ -161,8 +168,6 @@
             (insert public (qualify (second m) key) item) nil)
           (if (= (car d) 'fn)
             (begin
-              ; After checking uses only the signature and body survive.
-              (set-cdr! (rest3 d) (cons (last d) nil))
               (set! functions (cons item functions))
               (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)) nil))
       (rest2 (rest2 m)))
@@ -207,7 +212,7 @@
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
 (define ref-call (lambda (item)
-  (le 0xe8 5) (set! calls (bind (- pc 4) item calls))))
+  (le 0xe8 5) (set! calls (cons (cons (- pc 4) item) calls))))
 
 ; Scalars travel in RAX. Aggregate expressions yield an address. Array and
 ; record storage is inline, slices are {address, count}.
@@ -386,7 +391,7 @@
   (if (= name (vector-ref simple-names (symbol-slot name))) nil
     (begin (simple-name (symbol->bytes name) 0)
       (vector-set! simple-names (symbol-slot name) name)))
-  (set! env (bind name (cons t off) env))))
+  (set! env (cons (cons name (cons t off)) env))))
 ; Displaced scalar loads use RBP for a frame slot or RAX for a field.
 (define load-at (lambda (base off op)
   (if op
@@ -394,10 +399,18 @@
       (le (+ (second op) (* (+ (+ base 64) (* 256 off)) (fourth op))) (+ 1 (third op)))
       (begin (le (+ (second op) (* (+ base 128) (fourth op))) (third op)) (dword off)))
     (offset (if (= base 5) 0x458b48 0x408b48) off))))
+; A simple index leaves both RCX and RDX intact. Capture the two
+; descriptor words directly at their known frame or field offsets.
+; 'index asks for that register pair if available; 'captured marks a
+; result whose descriptor no longer needs to be fetched through RAX.
+(define capture (lambda (t base size off)
+  (offset base off) (offset size (+ off 8)) (cons 'captured (cdr t))))
 ; Parameters hold aggregate pointers. Locals store aggregates inline.
 (define slot (lambda (value t off)
   (if (if (pair? t) (aggregate t) #f)
-    (offset (if (> off 0) 0x458b48 0x458d48) off)
+    (if (if (= value 'index) (if (< off 0) (slice? t) #f) #f)
+      (set! t (capture t 0x4d8b48 0x558b48 off))
+      (offset (if (> off 0) 0x458b48 0x458d48) off))
     (if value
       (if (if (= pc held) (if (= held-offset off) (word? t) #f) #f) nil
         (if (= t 'u64) (offset 0x458b48 off) (load-at 5 off (assq t load-ops))))
@@ -429,7 +442,9 @@
           (set! ranges (cons (cons lo hi) ranges))))) (fields t)))))
 (define read-field (lambda (value ft off)
   (if (if value (if (pair? ft) (not (aggregate ft)) #t) #f)
-    (if (= off 0) (load ft) (load-at 0 off (assq ft load-ops))) (add-offset off)) ft))
+    (if (= off 0) (load ft) (load-at 0 off (assq ft load-ops)))
+    (if (if (= value 'index) (if (> off 0) (slice? ft) #f) #f)
+      (set! ft (capture ft 0x488b48 0x508b48 off)) (add-offset off))) ft))
 ; Both reads and constructors operate on the finalized (layout size align).
 (define checked-field (lambda (t ft off x)
   (if (> (+ off (width ft)) (second (third t))) (fail "field beyond layout" x) ft)))
@@ -486,8 +501,9 @@
   (if operand
     (begin
       ; Capture the slice directly in RCX and RDX. Simple indices only use RAX.
-      (if (slice? t) (le 0x08508b48088b48 7) ; mov rcx,[rax]; mov rdx,[rax+8]
-        (begin (unpack t) (le 0xc18948 3))) ; mov rcx,rax
+      (if (if (pair? t) (= (car t) 'captured) #f) nil
+        (if (slice? t) (le 0x08508b48088b48 7) ; mov rcx,[rax]; mov rdx,[rax+8]
+          (begin (unpack t) (le 0xc18948 3)))) ; mov rcx,rax
       (typed 'u64 operand))
     (begin (push-sequence t) (typed 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
   (le 0xd03948 3) (guard 0x83) (second t))) ; cmp index,count
@@ -501,9 +517,11 @@
   (if (null? (cdr (cdr (cdr x))))
     (if value (read-indexed t (assq t indexed-loads)) (begin (indexed (width t)) t))
     (begin (indexed (width t)) (field-at x value t (fourth x))))))
+(define index-base (lambda (x i operand)
+  (index-from
+    (effective (if (if operand (symbol? x) #f) (identifier x 'index) (expr x))) i operand)))
 (define indexed-place (lambda (x value)
-  (select-indexed x value
-    (index-from (effective (expr (second x))) (third x) (index-operand (third x))))))
+  (select-indexed x value (index-base (second x) (third x) (index-operand (third x))))))
 ; Cache a dotted name as the common field form. Recheck the base in
 ; the current scope each time: it can also denote an enum.
 (define splits (vector 1024))
@@ -556,18 +574,22 @@
   (if (= t from) (if (= t 'bool) (cast t) t)
     (if (if (pair? t) (aggregate t) #f)
       (convert-block t from) (begin (untag from) (cast t))))))
-; Pool read-only strings as in the release compiler. Length and outer
-; bytes pick a slot, but only a full byte comparison permits reuse.
+; Remember two strings per bucket so colliding literals can share code
+; without an unbounded chain. Always compare the full byte sequence.
 (define strings (vector 8192))
-(define emit-string (lambda (s key addr) (freeze)
-  (vector-set! strings key (cons s addr))
+(define emit-string (lambda (s key addr previous) (freeze)
+  (vector-set! strings key (cons (cons s addr) previous))
   (le (+ addr 16) 8) (le (length s) 8)
   (grow (length s)) (set! pc (bytes-copy! image pc s)) (byte 0) addr))
-(define intern-string (lambda (s key hit)
-  (if (if (pair? hit) (bytes-eq? s (car hit)) #f) (cdr hit)
-    (begin (set! hit (+ 17 (length s)))
-      (if (< hit 128) (le (+ 0xeb (* 256 hit)) 2) (le (+ 0xe9 (* 256 hit)) 5))
-      (emit-string s key (+ pc 0x400000))))))
+(define new-string (lambda (s key previous skip)
+  (if (< skip 128) (le (+ 0xeb (* 256 skip)) 2) (le (+ 0xe9 (* 256 skip)) 5))
+  (emit-string s key (+ pc 0x400000) previous)))
+(define intern-string (lambda (s key hits)
+  (if (pair? hits)
+    (if (bytes-eq? s (car (car hits))) (cdr (car hits))
+      (if (if (cdr hits) (bytes-eq? s (car (cdr hits))) #f) (cdr (cdr hits))
+        (new-string s key (car hits) (+ 17 (length s)))))
+    (new-string s key #f (+ 17 (length s))))))
 (define string-key (lambda (s n)
   (if (= n 0) 0 (% (+ (* n 131) (+ (bytes-ref s 0) (* 7 (bytes-ref s (- n 1))))) 8192))))
 (define string-slot (lambda (s key) (intern-string s key (vector-ref strings key))))
@@ -825,7 +847,7 @@
       (set! env saved) t))))
 (define tag-literal (lambda (n t) (literal n) t))
 (define member-value (lambda (m t)
-  (if (= (car m) 'field) (field m #t)
+  (if (= (car m) 'field) (field m (if (= t 'index) t #t))
     (let ((v (if (if t (not (aggregate t)) #f) (emit-tag m tag-literal) #f)))
       (if v v (tag-value m))))))
 (define global-value (lambda (x t s item)
@@ -834,7 +856,7 @@
   (if (= (bytes-ref s 0) 64) (wide (wide-value s)) (global-value x t s (find-name x)))))
 ; For a local, consume the type/offset pair directly in the VM.
 (define name-value (lambda (x b t)
-  (if b (begin (set! b (cdr b)) (slot #t (car b) (cdr b)))
+  (if b (begin (set! b (cdr b)) (slot (if (= t 'index) t #t) (car b) (cdr b)))
     (named-value x t (symbol->bytes x)))))
 (define identifier (lambda (x t)
   (if (assq x builtins)
@@ -903,10 +925,10 @@
   (test (expr (second x))) (flag 0x94)))
 (install '(ref mut-ref) (lambda (x) (pair 'ref (address (second x)))))
 (install '(at) (lambda (x) (indexed-place x #t)))
-(install '(len) (lambda (x)
-  (let ((t (expr (second x))))
-    (if (slice? t) (le 0x08408b48 4)
-      (if (= (head t) 'array) (literal (third t)) (fail "not an array or slice" t))) 'u64)))
+(define emit-length (lambda (t)
+  (if (slice? t) (le 0x08408b48 4)
+    (if (= (head t) 'array) (literal (third t)) (fail "not an array or slice" t))) 'u64))
+(install '(len) (lambda (x) (emit-length (expr (car (cdr x))))))
 (install '(data ptr) (lambda (x) (pointer (expr (second x)))))
 (install '(view) (lambda (x) (descriptor (unpack (expr (second x))))))
 (install '(buffer slice mut-slice) (lambda (x)
@@ -1088,9 +1110,13 @@
       (cons (car args) (sources (cdr args)))))))
 (define files (sources (command 1)))
 (if output nil (begin (set! output (car files)) (set! files (cdr files))))
-; The reader reserves room before parsing. Register in command-line order
-; and drop each source bytevector before opening the next file.
-(each (lambda (file) (each register-module (read-s1 (read-file file)))) files)
+; Let read-s1 use the free heap before allocating per-module declaration
+; indexes. Keep file order, discarding each source bytevector immediately.
+(define prepare (lambda (ms) (each prepare-module ms) ms))
+(define read-modules (lambda (xs)
+  (if (null? xs) nil
+    (cons (prepare (read-s1 (read-file (car xs)))) (read-modules (cdr xs))))))
+(each (lambda (ms) (each register-module ms)) (read-modules files))
 (each (lambda (p)
   (let ((t (car p)))
     (if (= (car t) 'enum) (layout-enum t) (explicit-record t)))) owners)
