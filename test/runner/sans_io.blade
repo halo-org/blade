@@ -254,6 +254,85 @@
       (failure s counts
         (args "build/blade_rel audit" rows) 4 "manifest cannot declare")))
 
+  (fn bridge ((provider (slice u8)) (name (slice u8)) (op (slice u8))) (slice u8)
+    (uses linux (read provider name op))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let renamed (swap-all (changed provider "Port" name) "submit" op 2))
+    (formatted
+      (changed renamed "(import)" "(import Leaf)") "||0|(assert (== (submit) 0))|"))
+
+  (fn diamond ((s (ref Launch)) (counts (ref Counts)) (probe (slice u8))) unit
+    (uses linux (write s counts) (read probe))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let provider (fetch s "@/provider"))
+    (store s "@/north" (bridge provider "North" "send"))
+    (store s "@/south" (bridge provider "South" "echo"))
+    (let base (changed provider "Port" "Leaf"))
+    (let short (changed base "(steps 1024)" "(steps 8)"))
+    (let leaf (changed short "(steps 2048)" "(steps 24)"))
+    (let helper (join (fetch s "@/outside") "||0|"))
+    (let root
+      (formatted probe
+        "(pure)|North South||(assert (== (send) 0)) (assert (== (echo) 0))"))
+    (let edits (fetch s "@/diamond-edits"))
+    (for i 0 2
+      (let normal (== i 0))
+      (let files
+        (select normal "@/root @/north @/south @/leaf" "@/leaf @/south @/north @/root"))
+      (let expected
+        (select normal
+          "pure Bad Bad.main North.forward North.send South.forward South.echo Leaf.forward Leaf.submit"
+          "pure Bad Leaf.forward Leaf.submit South.forward South.echo North.forward North.send Bad.main"))
+      (store s "@/leaf" (formatted leaf (join helper "|")))
+      (for tier 0 2
+        (let cc (select (== tier 0) dev release))
+        (let mode (compile-mode (select (== tier 0) "dev" "build")))
+        (let command (args mode (args "--nonfunc" files)))
+        (store s "@/root" (changed root "(pure)" ""))
+        (build-image s command "@/unchecked")
+        (store s "@/root" root)
+        (execute s (args cc (args "audit --strict" files)) 0)
+        (require s
+          (and (== (prefix-lines s.output "pure ") 1) (exact-line s.output expected))
+          "diamond closure")
+        (require s (exact-line s.output "private fn Leaf.outside") "unreachable helper")
+        (require s
+          (== (exact-count s.output "  ensures [proved] (== result 0)") 4)
+          "shared contracts")
+        (assemble s command)
+        (same-file s "@/unchecked" "@/app")
+        (verify-both s "@/app" 0)
+        (execute s "@/app" 0)
+        (require s (== (+ (len s.output) (len s.errors)) 0) "unreachable write")
+        (set! counts.checks (+ counts.checks 7)))
+
+      (let start counts.controls)
+      (let (mut rows) (Cursor edits))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (let (mut row) (Cursor (next-case (ref rows))))
+        (let owner (split (ref row) 124))
+        (let op (split (ref row) 124))
+        (let reason (join "Leaf." (join owner (join ": " op))))
+        (let header
+          (join "error[E056]: pure module boundary violated by '" (join op "'")))
+        (store s "@/leaf" (formatted leaf (join helper (join row.data "|"))))
+        (let (mut phases) (Cursor "--internal-dev build audit check"))
+        (for stage 0 4
+          (policy s counts (next-item (ref phases)) files reason)
+          (require s
+            (and
+              (exact-line s.errors (join "pure: " reason))
+              (exact-line s.errors header)
+              (has s.errors (path s "--> @/leaf:"))
+              (has s.errors (path s "::: @/root:"))) "diamond boundary")))
+
+      (need (== (- counts.controls start) 28) "diamond edit coverage"))
+
+    (return unit))
+
   (fn handler-images
     ((s (ref Launch)) (counts (ref Counts)) (file (slice u8)) (source (slice u8))) unit
     (uses linux (write s counts) (read file source))
@@ -388,6 +467,7 @@
     (platforms s (ref counts) probe)
     (need
       (and (>= counts.checks 45) (>= counts.controls 160)) "incomplete purity coverage")
+    (diamond s (ref counts) probe)
     (cascade s (ref counts))
     (relay s (ref counts))
     (report-counts "sans_io_schedules" (+ 87360 4096) false)
