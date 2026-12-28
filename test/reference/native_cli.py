@@ -116,7 +116,147 @@ class Blade:
         with path.open('rb') as src:
             data = checked(self.reader, stdin=src, timeout=12).stdout
         (_, _, _, _, *decls), = forms(path.read_bytes())
-        expected = [tuple(x for x in d if not isinstance(x, tuple) or x[0] not in ('proof', 'body'))
-                    for d in decls if d[0] in ('fn', 'axiom') or d[0] == 'struct' and d[3][0] == 'inv']
+        expected = []
+        for d in decls:
+            if d[0] == 'fn':
+                # Function bodies are sequences, not necessarily a (body ...)
+                # slot. Retain formals, result type and header clauses only.
+                end = 5 if d[2][:1] == ('generic',) else 4
+                while end < len(d) and isinstance(d[end], tuple) and d[end][0] in (
+                        'ct', 'stack-fuel', 'intrinsic', 'uses', 'bounds', 'spec'):
+                    end += 1
+                expected.append(d[:end])
+            elif d[0] == 'axiom' or (d[0] == 'struct' and any(x[0] == 'inv' for x in d[2:])):
+                expected.append(d)
         assert forms(data) == expected, f'{path}: header omission or implementation leak'
         return data
+
+
+def check_inspection(exe, library, client):
+    expected = {
+        ('--describe', 'Ops.plus'): '(describe Ops.plus export (fn plus ((x u64)) u64 '
+                                    '(bounds (stack 80) (steps 20))))',
+        ('--callers', 'Ops.plus'): '(callers Ops.plus Cli.main)',
+        ('--callers', 'Cli.main'): '(callers Cli.main)',
+        ('--effects', 'Cli.main'): '(effects Cli.main (uses))',
+    }
+    for order in ((library, client), (client, library)):
+        for args, answer in expected.items():
+            out = checked(exe, 'inspect', *args, *order).stdout
+            assert forms(out) == forms(answer.encode()), (args, order, out)
+        # --affected must preserve input order, not traversal order.
+        names = {library: ('module', 'Ops', ('export', 'plus')),
+                 client: ('module', 'Cli', ('export', 'main'))}
+        for target in ('Ops', 'Ops.plus'):
+            out = checked(exe, 'inspect', '--affected', target, *order).stdout
+            assert forms(out) == [('affected', target, *(names[f] for f in order))]
+
+
+def check_edits(exe, library, client):
+    # Check reported byte spans against raw CRLF input. Independently apply
+    # each edit, then compare the parsed output of --index and execute it.
+    expected = {(library, 'return'): (b'(+ x 7)', b'0', 0),
+                (library, 'arithmetic'): (b'+', b'-', 23),
+                (client, 'return'): (b'(plus 30)', b'0', 0)}
+    work = library.parent
+    for order in ((library, client), (client, library)):
+        rows = forms(checked(exe, 'mutate', '--all', *order).stdout)
+        seen = set()
+        for n, row in enumerate(rows, 1):
+            kind, number, file, location, op, change = row
+            assert (kind, number, file[0], location[0], change[0]) == (
+                'mutation', str(n), 'file', 'at', 'replace')
+            assert 1 <= int(file[1]) <= len(order)
+            path = order[int(file[1]) - 1]
+            before, after, status = expected[path, op]
+            assert (path, op) not in seen
+            seen.add((path, op))
+            data = path.read_bytes()
+            keyword = b'return' if op == 'return' else b'+'
+            assert location == ('at', '2', str(data.splitlines()[1].index(keyword) + 1))
+            start, end = map(int, change[1:3])
+            assert data[start:end] == before and change[3] == f'"{after.decode()}"'
+            patched = data[:start] + after + data[end:]
+            emitted = checked(exe, 'mutate', '--index', str(n), *order).stdout
+            assert forms(emitted) == forms(patched), row
+            candidate = work / 'mutant.blade'
+            candidate.write_bytes(emitted)
+            inputs = [candidate if f == path else f for f in order]
+            image = work / 'mutant'
+            image.unlink(missing_ok=True)
+            checked(exe, 'build', '--nonfunc', *inputs, '-o', image)
+            checked(exe, 'verify', image)
+            assert checked(image, status=status).stdout == b'', row
+        assert seen == expected.keys()
+
+
+def check_diagnostics(compilers, work):
+    # Compute locations from the deliberately noncanonical source, not from
+    # formatted output. Refusing a file must not leave an executable behind.
+    path = work / 'bad input.blade'
+    out = work / 'refused'
+    prefix = b'(module Bad (export main) (import)\r\n  (fn main () u64\r\n    (return '
+    for value, code, offset in [(b'123q', 3, 3), (b'unknown', 12, 0), (b'false', 21, 0)]:
+        path.write_bytes(prefix + value + b')))\n')
+        where = f'{path}:3:{len(prefix.splitlines()[-1]) + 1 + offset}'.encode()
+        errors = []
+        for exe in compilers:
+            p = checked(exe, 'build', path, '-o', out, status=code, error=None)
+            assert not p.stdout and not out.exists()
+            assert p.stderr.startswith(f'error[E{code:03}]:'.encode()), p.stderr
+            assert p.stderr.splitlines()[1].strip() == b'--> ' + where, p.stderr
+            errors.append(p.stderr)
+        assert len(set(errors)) == 1
+
+
+def check_headers(cli):
+    for path in sorted((ROOT / 'grammar/examples').glob('*.blade')):
+        assert cli.headers(path)
+    # Invariants may follow layout information; ordinary records are not
+    # exported by the header reader. A proof/body change must be invisible.
+    source = b"""(module Headers (export) (import)
+      (struct Plain (x u64))
+      (struct Pair (open-record) (layout 16 8) (inv (<= self.a self.b))
+        (a u64 0) (b u64 8))
+      (fn id (generic T) ((arg T)) T arg)
+      (fn answer () u64 (bounds (stack 64) (steps 32))
+        (spec (ensures (<= result 10))) (proof (show true))
+        (let x 5) (return (+ x 1))))"""
+    cli.input.write_bytes(source)
+    baseline = cli.headers(cli.input)
+    assert b'Pair' in baseline and b'Plain' not in baseline
+    cli.input.write_bytes(source.replace(b'(show true)', b'(by fresh)').replace(b'(+ x 1)', b'x'))
+    assert cli.headers(cli.input) == baseline
+    cli.input.write_bytes(source.replace(b'result 10', b'result 11'))
+    assert cli.headers(cli.input) != baseline
+
+
+def check_cli(cli):
+    work = cli.exe.parent
+    library, client = work / 'math ops.blade', work / 'use ops.blade'
+    library.write_bytes(b'(module Ops (export plus) (import)\r\n'
+                        b'  (fn plus ((x u64)) u64 (bounds (stack 80) (steps 20)) (return (+ x 7))))\r\n')
+    client.write_bytes(b'(module Cli (export main) (import Ops)\r\n'
+                       b'  (fn main () u64 (bounds (stack 256) (steps 256)) (return (plus 30))))\r\n')
+    compilers = (work / 'blade1', cli.exe)
+    for exe in compilers:
+        for path in (library, client):
+            formatted = checked(exe, 'fmt', path).stdout
+            assert forms(formatted) == forms(path.read_bytes())
+            assert formatted == cli.run('fmt', data=formatted)
+        image = work / 'native program'
+        image.unlink(missing_ok=True)
+        checked(exe, 'build', '--nonfunc', library, client, '-o', image)
+        for verifier in compilers:
+            checked(verifier, 'verify', image)
+        assert checked(image, status=37).stdout == b''
+        check_inspection(exe, library, client)
+        check_edits(exe, library, client)
+    check_diagnostics(compilers, work)
+    check_headers(cli)
+    print('native_cli: 2 compilers, 24 queries, 12 edits, 6 diagnostic and 8 header checks')
+
+
+if __name__ == '__main__':
+    with workspace() as directory:
+        check_cli(Blade(directory))

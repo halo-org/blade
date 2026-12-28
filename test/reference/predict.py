@@ -230,3 +230,82 @@ def check_tables(grammar):
     for key, data in [('Column', labels), ('Row', offsets), ('Edges', edges)]:
         assert data.hex() == constants[key], key
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
+
+def machine_cases(grammar):
+    """Reach each parser row, then exercise every lookahead in that context.
+
+    A row encodes two independent continuations: the contents of a newly
+    opened list and the following siblings. A close completes the current
+    list, not a transition back to the module start (also numbered 1).
+    """
+    rows = grammar.machine()
+    words = {'name': 'x', 'integer': '1', 'head': '(f', 'bytes': '"b"'}
+    examples = [words.get(t, t[1:-1]) for t in grammar.terms]
+
+    def edges(state):
+        for word, action in zip(examples, rows[state], strict=True):
+            if action:
+                child, resume = divmod(action, 256)
+                if word == ')':
+                    assert action == 1
+                    resume = 0
+                yield word, child, resume
+
+    # Relax lengths to a fixed point. Every continuation must have a
+    # finite completion, including recursive declarations and expressions.
+    finish = {0: ()}
+    changed = True
+    while changed:
+        changed = False
+        for state in range(1, len(rows)):
+            for word, child, resume in edges(state):
+                if child in finish and resume in finish:
+                    candidate = (word,) + finish[child] + finish[resume]
+                    if state not in finish or len(candidate) < len(finish[state]):
+                        finish[state] = candidate
+                        changed = True
+    assert len(finish) == len(rows), 'unproductive parser state'
+
+    # Carry the parent's suffix into the child. Conversely, fill a child
+    # before trying an action at its sibling continuation.
+    contexts = {1: ((), ()), 0: (finish[1], ())}
+    todo = [1]
+    for state in todo:
+        left, right = contexts[state]
+        for word, child, resume in edges(state):
+            if child not in contexts:
+                contexts[child] = left + (word,), finish[resume] + right
+                todo.append(child)
+            if resume not in contexts:
+                contexts[resume] = left + (word,) + finish[child], right
+                todo.append(resume)
+    assert len(contexts) == len(rows), 'unreachable parser state'
+    for state, (left, right) in contexts.items():
+        accepts = {word: finish[child] + finish[resume] for word, child, resume in edges(state)}
+        for word in examples:
+            # For a missing action, insert that lookahead immediately
+            # before an otherwise complete, valid suffix.
+            stream = left + (word,) + accepts.get(word, finish[state]) + right
+            yield state, word, stream, word in accepts
+
+
+def check_predictions(grammar):
+    # Compare packed machine witnesses to a direct walk over productions.
+    valid, invalid = set(), set()
+    for state, word, stream, accepted in machine_cases(grammar):
+        assert grammar.accepts(stream) == accepted, (state, word, stream)
+        if accepted:
+            valid.add(stream)
+        elif word in ('x', '(f', '1', ')'):
+            invalid.add(stream)
+    assert valid.isdisjoint(invalid)
+    print(f'prediction_cells={len(grammar.states) * len(grammar.terms)} '
+          f'unique_witnesses={len(valid)} rejection_samples={len(invalid)}')
+    return valid, invalid
+
+
+if __name__ == '__main__':
+    full = Grammar('blade.ebnf')
+    check_tables(full)
+    check_predictions(full)
+    check_predictions(Grammar('blade_core.ebnf'))

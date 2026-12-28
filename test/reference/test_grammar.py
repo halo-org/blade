@@ -261,9 +261,11 @@ def grammar_controls(grammar):
     for word in ('call', 'put', 'var', 'field', 'meta', 'params'):
         index = grammar.terms.index(f'"({word}"')
         assert all(row[index] == 0 for row in rows), word
-    # Introduce one FIRST/FIRST and one FIRST/FOLLOW collision. Both must
+    # Introduce FIRST/FIRST and FIRST/FOLLOW collisions. Each must
     # fail during table construction, not just reject a particular input.
-    for rule, extra in [('parameter', ['member', 'member']), ('uses?', ['bounds'])]:
+    for rule, extra in [('parameter', ['member', 'member']), ('uses?', ['bounds']),
+                        ('state?', ['method']), ('proof?', ['item']),
+                        ('binding', ['name', 'binding']), ('step', ['decreases', 'step'])]:
         altered = grammar.rules | {rule: grammar.rules[rule] + [extra]}
         try:
             predict.predict(altered, grammar.terms)
@@ -301,6 +303,52 @@ def legacy_controls(exe, grammars):
     print(f'legacy_rejections={2 * len(pairs) * len(commands)}')
 
 
+def check_machine(exe, full, core):
+    valid, invalid = predict.check_predictions(full)
+    core_valid, core_invalid = predict.check_predictions(core)
+    assert core_valid <= valid
+    assert not (valid & core_invalid)
+    # A few synthetic expansions spelling '(' followed by a name re-lex
+    # as a fused head. Compare the actual scanner stream to native output.
+    for accepted, streams in [(True, valid), (False, invalid | core_invalid)]:
+        for stream in sorted(streams):
+            source = ' '.join(stream)
+            scanned = tokens(source)
+            assert full.accepts(scanned) == accepted, source
+            formatted = exe.text('fmt', data=source, expected=0 if accepted else 3)
+            if accepted:
+                assert tokens(formatted) == scanned, (source, formatted)
+    # Exercise the single Full-only type production in every generated
+    # context, including nested types, independent of the table numbering.
+    different = [stream for stream in valid if not core.accepts(stream)]
+    assert different and all('(vec' in stream for stream in different)
+    for stream in sorted(different):
+        exe.text('core', data=' '.join(stream), expected=4)
+    print(f'native_machine_accepts={len(valid)} native_machine_rejects={len(invalid | core_invalid)} '
+          f'full_only={len(different)}')
+
+
+def lexical_boundaries(exe, grammars):
+    # A quoted atom may touch a parenthesis but never a bare atom. Exercise
+    # tiny byte literals one character at a time, including escaped quotes.
+    examples = ['""', r'"\n"', r'"\\"', r'"\""', '"# ; ( )"']
+    examples += [f'"{chr(i)}"' for i in range(32, 127) if chr(i) not in '"\\']
+    for literal in examples:
+        source = function(f'(return {literal})')
+        scanned = tokens(source)
+        assert all(g.accepts(scanned) for g in grammars), literal
+        formatted = exe.text('fmt', data=source)
+        assert tokens(formatted) == scanned and literal in formatted
+        bad = function(f'(return {literal}x)')
+        assert not tokens(bad)
+        exe.text('fmt', data=bad, expected=3)
+    for escape in 'abefrtvx0123456789':
+        source = function(f'(return "\\{escape}")')
+        assert all(not g.accepts(tokens(source)) for g in grammars)
+        exe.text('fmt', data=source, expected=3)
+    print(f'quoted_atom_pairs={len(examples)}')
+
+
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
@@ -308,6 +356,8 @@ def verify(exe, bench):
         grammar_controls(grammar)
     legacy_controls(exe, (full, core))
     predict.check_tables(full)
+    check_machine(exe, full, core)
+    lexical_boundaries(exe, (full, core))
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
     bad, good = list(negatives()), list(positives())

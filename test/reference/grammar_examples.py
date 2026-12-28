@@ -56,6 +56,12 @@ def access(a, i):
     return a[i]
 
 
+def window(a, start, size):
+    # Python slices otherwise clip an overlong subarray silently.
+    assert 0 <= start <= len(a) and 0 <= size <= len(a) - start
+    return a[start:start+size]
+
+
 def add32(*xs):
     return sum(xs) & 0xffffffff
 
@@ -67,7 +73,7 @@ ops = {
     'permutation': lambda a, b: sorted(a) == sorted(b),
     'all_le': lambda a, i, j, p: all(x <= p for x in a[i:j]),
     'all_gt': lambda a, i, j, p: all(x > p for x in a[i:j]),
-    'window': lambda a, i, n: a[i:i+n], 'put8': store(1), 'put16le': store(2),
+    'window': window, 'put8': store(1), 'put16le': store(2),
     'put32le': store(4), 'put64le': store(8), 'bit64': bit, '|': or_,
     '&': and_, 'not64': lambda a: a ^ ((1 << 64) - 1),
     'ctz64': lambda a: (a & -a).bit_length() - 1 if a else 64,
@@ -182,12 +188,25 @@ def check_sort():
             execute('quicksort', a)
             assert list(a) == sorted(seq)
             count += 1
-    print(f'quicksort: {count} permutations, invariants and contracts')
+    # Sort views with nonzero offsets in both directions and across ties.
+    # The interpreter checks each partition and the old-value contract.
+    rng = Random(97)
+    for n in (7, 8, 15, 16, 31, 32, 63):
+        values = [rng.getrandbits(32) for _ in range(n)]
+        for seq in (values, sorted(values), sorted(values, reverse=True),
+                    [0xffffffff] * n, [i % 3 for i in range(n)]):
+            data = array('I', [0xdeadbeef, *seq, 0xcafebabe])
+            execute('quicksort', memoryview(data)[1:-1])
+            assert list(data) == [0xdeadbeef, *sorted(seq), 0xcafebabe]
+            count += 1
+    print(f'quicksort: {count} inputs, partition invariants and contracts')
 
 
 def check_sha():
     reference = None
-    for msg in [b'', b'abc', bytes(range(55)), bytes(range(56)), bytes(range(256))]:
+    lengths = (0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255, 256)
+    messages = [b'abc', *(bytes(range(n)) for n in lengths)]
+    for msg in messages:
         padded = msg + b'\x80' + bytes((55 - len(msg)) % 64) + struct.pack('>Q', 8 * len(msg))
         state = IV.copy()
         for i in range(0, len(padded), 64):
@@ -197,7 +216,7 @@ def check_sha():
             assert trace == reference
         assert struct.pack('>8I', *state) == sha256(msg).digest()
     assert reference, 'missing control/address trace'
-    print(f'sha256: 5 hashlib matches, equal {len(reference)}-event control/address traces')
+    print(f'sha256: {len(messages)} hashlib matches, equal {len(reference)}-event control/address traces')
 
 
 def check_pool():
@@ -216,15 +235,30 @@ def check_pool():
             execute('release', pool, page)
             free.add(page)
             assert pool['used'] == sum(bit(i) for i in range(64) if i not in free)
-    print('slab: 5 full allocation/exhaustion/shuffled release cycles')
+    # Interleave releases and reacquisitions; pages must be reused in
+    # index order even when several nonadjacent holes are available.
+    owned = set()
+    for _ in range(2048):
+        if owned and (len(owned) == 64 or rng.randrange(3) == 0):
+            page = rng.choice(sorted(owned))
+            execute('release', pool, page)
+            owned.remove(page)
+        else:
+            page = execute('take', pool)
+            assert page == min(set(range(64)) - owned)
+            owned.add(page)
+        assert pool['used'] == sum(1 << i for i in owned)
+    print('slab: 5 exhaustion cycles and 2048 interleaved operations')
 
 
 def check_elf():
-    for entry in (0x400078, 0x401000, 0x123456789abc):
-        out = bytearray([255] * 64)
-        execute('header', out, entry)
-        assert out == header(entry)
-    print('ELF64: 3 byte-exact headers')
+    entries = (0x400078, 0x401000, 0x123456789abc, 2**32 - 1, 2**32, 2**63, 2**64 - 1)
+    for entry in entries:
+        for fill in (0, 0x55, 0xff):
+            data = bytearray([fill] * 66)
+            execute('header', memoryview(data)[1:-1], entry)
+            assert data == bytes([fill]) + header(entry) + bytes([fill])
+    print(f'ELF64: {3 * len(entries)} byte-exact headers in guarded views')
 
 
 def check_kernel():
@@ -238,6 +272,24 @@ def check_kernel():
         expected = goal == claim and ((rule == 0 and claim in (0, 2)) or
                                       (rule == 1 and (claim, j, k) == (1, 0, 1)))
         assert execute('check', terms, hyps, prefix + [line], goal) == expected
+    # Chain A -> B and B -> C. The derived B exists as a line, not as an
+    # assumption; confusing indices of terms and lines must fail here.
+    terms = [dict(tag=0, lhs=i, rhs=0) for i in range(3)]
+    terms.extend([dict(tag=1, lhs=0, rhs=1), dict(tag=1, lhs=1, rhs=2)])
+    hyps = [True, False, False, True, True]
+    lines = [dict(rule=0, claim=i, major=0, minor=0) for i in (3, 0, 4)]
+    lines.append(dict(rule=1, claim=1, major=0, minor=1))
+    for j, k, goal in product(range(6), range(6), range(6)):
+        line = dict(rule=1, claim=2, major=j, minor=k)
+        assert execute('check', terms, hyps, lines + [line], goal) == ((j, k, goal) == (2, 3, 2))
+        count += 1
+    chain = lines + [dict(rule=1, claim=2, major=2, minor=3)]
+    for i, line in enumerate(chain):
+        for field in ('claim', 'rule'):
+            broken = chain.copy()
+            broken[i] = line | {field: 255}
+            assert not execute('check', terms, hyps, broken, 2)
+            count += 1
     print(f'kernel: empty derivation and {count} assumption/MP variations')
 
 
