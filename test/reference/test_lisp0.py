@@ -101,6 +101,17 @@ def check_programs(vm, temp):
         (define odd (lambda (n x) (begin x (if (= n 0) #f (even (- n 1))))))
         (print (even 1000001))
     ''', '#f\n')
+    # The same read sees a box only if the lambda ran. Discarding the
+    # call result must retain earlier operands even across a collection.
+    check("""
+        (define read-x (lambda (x capture)
+          (if capture ((lambda () (set! x (cons 42 nil)))) nil)
+          (gc) x))
+        (read-x 0 #f)
+        (print (cons 1 (begin (read-x nil #t) (read-x 'plain #f))))
+        (print (read-x 0 #t))
+        (print (read-x #f #f))
+    """, '(1 . plain)\n(42)\n#f\n')
     # Live cycles, aliasing, globals and captured operands survive copying.
     check('''(define root (vector 3))
         (vector-set! root 0 root)

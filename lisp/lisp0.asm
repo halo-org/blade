@@ -1175,16 +1175,16 @@
     db 0x74 db 201  # rel8 je do_get
     db 0x3c db 1  # cmp al,OP_const
     db 0x74 db 60  # rel8 je do_const
-    db 0x3c db 7  # cmp al,OP_pop
-    db 0x74 db 148  # rel8 je do_pop
-    db 0x3c db 9  # cmp al,OP_jf
-    db 0x74 db 172  # rel8 je do_jf
-    db 0x3c db 8  # cmp al,OP_jmp
-    db 0x74 db 155  # rel8 je do_jmp
     db 0x3c db 68  # cmp al,local_car
-    db 0x74 db 87  # rel8 je local_car
+    db 0x74 db 99  # rel8 je local_car
     db 0x3c db 69  # cmp al,local_cdr
-    db 0x74 db 83  # rel8 je local_cdr
+    db 0x74 db 95  # rel8 je local_cdr
+    db 0x3c db 9  # cmp al,OP_jf
+    db 0x74 db 168  # rel8 je do_jf
+    db 0x3c db 8  # cmp al,OP_jmp
+    db 0x74 db 151  # rel8 je do_jmp
+    db 0x3c db 7  # cmp al,OP_pop
+    db 0x74 db 132  # rel8 je do_pop
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
 :unbound
     call fatal
@@ -1237,15 +1237,10 @@
 :captured_local
     movb rdi, [r15]
     inc r15
-    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
-    db 0xa8 db 1  # test al,1
-    db 0x74 db 153  # rel8 je push_or_return
-    cmp rax, 512
-    db 0x72 db 144  # rel8 jb push_or_return
-    db 0x80 db 0x78 db 0xff db 12  # cmp byte [rax-1],BOX
-    db 0x75 db 138  # rel8 jne push_or_return
-    mov rax, [rax+7]
-    db 0xeb db 132  # rel8 jmp push_or_return
+    db 0x49 db 0x8d db 0x7c db 0xfe db 8  # lea rdi,[r14+rdi*8+8]
+    call box_slot
+    mov rax, [rdi]
+    db 0xeb db 146  # rel8 jmp push_or_return
 :local_equal
 :local_predicate
     mov rdx, rax
@@ -1539,9 +1534,16 @@
 # Entry and returns may resume at top level without a saved frame.
 # Keep this table dispatch distinct: the seed ELF audit tracks native
 # stack slots up to each dispatch, including both pops above.
+# A discarded call result needs no indirect branch to do_pop. Keep
+# the next instruction on this same entry-safe dispatch path.
 :resume_dispatch
     movb rax, [r15]
     inc r15
+    db 0x3c db 7  # cmp al,OP_pop
+    db 0x75 db 6  # rel8 jne resume_table
+    sub r13, 8
+    db 0xeb db 238  # rel8 jmp resume_dispatch
+:resume_table
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
 
 # Arithmetic is checked on tagged values; div/rem truncate toward zero.
@@ -1567,7 +1569,7 @@
     add rax, rcx
     db 0x70 db 39  # rel8 jo arithmetic
     db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
-    db 0x74 db 163  # rel8 je return_value
+    db 0x74 db 153  # rel8 je return_value
 :numeric_done
     jmp replace
 :do_sub
