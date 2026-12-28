@@ -392,3 +392,89 @@ for (const [op, other, expected] of [[4, 8, 43], [4, 16, 17], [8, 17, 44], [16, 
     else assert.equal(nested.run(128, other, 42), expected);
     assert.equal(state[1], 1, 'match must evaluate its scrutinee exactly once');
 }
+
+// Keep the original words on the operand stack only when both stores are
+// disjoint and a read-only loop preserves the base. Compare the full heap,
+// including the partial result when the second update traps.
+function writeback(name, offset, step, fault = false) {
+    const update = {move: '(set! p (+ p 1))', store: '(store32 p 0 a)',
+        fill: '(memory-fill p 47 8)', pure: ''}[step];
+    const source = linearProgram(
+        '(let (mut a) (type u32 (load32 p 0))) ' +
+        '(let (mut b) (type u32 (load32 p ' + offset + '))) ' +
+        '(for i 0 3 (set! a (^ a 17)) (set! b (+ b 1)) ' + update + ') ' +
+        '(store32 p 0 (+ (load32 p 0) a)) ' +
+        '(store32 p ' + offset + ' (' + (fault ? '/' : '^') + ' (load32 p ' + offset + ') b)) ' +
+        '(return a)');
+    const {run, memory} = example(name, source);
+    const data = Buffer.from(memory.buffer);
+    if (name === 'forwarded') {
+        const image = readFileSync(join(dir, name + '.wasm'));
+        assert(image.includes(Buffer.from('200020002800002201200020002800042202', 'hex')));
+    }
+    for (const start of [0, 1, 65534, 130800]) {
+        data.fill(0xa5);
+        data.writeUInt32LE(0x89abcdef, start);
+        data.writeUInt32LE(fault ? 0xfffffffd : 0x34567890, start + offset);
+        const expected = Buffer.from(data);
+        let p = start, a = data.readUInt32LE(p), b = data.readUInt32LE(p + offset);
+        for (let j = 0; j < 3; ++j) {
+            a = (a ^ 17) >>> 0;
+            b = (b + 1) >>> 0;
+            if (step === 'move') ++p;
+            if (step === 'store') expected.writeUInt32LE(a, p);
+            if (step === 'fill') expected.fill(47, p, p + 8);
+        }
+        expected.writeUInt32LE((expected.readUInt32LE(p) + a) >>> 0, p);
+        if (fault) {
+            assert.throws(() => run(start), WebAssembly.RuntimeError);
+        } else {
+            expected.writeUInt32LE((expected.readUInt32LE(p + offset) ^ b) >>> 0, p + offset);
+            assert.equal(run(start) >>> 0, a);
+        }
+        assert.deepEqual(data, expected, name);
+    }
+}
+writeback('forwarded', 4, 'pure');
+writeback('offset', 20, 'pure');
+writeback('wide-offset', 128, 'pure');
+writeback('overlap', 2, 'pure');
+writeback('loop-base', 4, 'move');
+writeback('loop-store', 4, 'store');
+writeback('loop-fill', 4, 'fill');
+writeback('late-fault', 4, 'pure', true);
+
+// A select treats any nonzero word as true; only comparisons are known
+// to produce a multiplier of exactly zero or one.
+for (const [op, delta] of [['+', 129], ['-', -129]]) {
+    const scaled = example('scaled-select', linearProgram(
+        '(return (select (' + op + ' p 129) p (< p 257)))'));
+    const truthy = example('truthy', linearProgram(
+        '(return (select (' + op + ' p 129) p p))'));
+    for (const p of [0, 1, 2, 255, 256, 257, 0x80000000, 0xffffffff]) {
+        assert.equal(scaled.run(p) >>> 0, (p < 257 ? p + delta : p) >>> 0);
+        assert.equal(truthy.run(p) >>> 0, (p ? p + delta : p) >>> 0);
+    }
+}
+console.log('writeback_cases=32 scaled_choices=32');
+
+// Local tee scheduling cannot move an earlier read past a clobber, a
+// changed address, a possible trap, or a branch that skips its first use.
+for (const [middle, answer] of [
+    ['', 19],
+    ['(store32 p 0 99)', 19],
+    ['(set! p (+ p 4))', 24],
+    ['(set! x 27)', 39],
+    ['(when (== p 0) (return 42))', 42],
+]) {
+    const {run, memory} = example('defer-read', linearProgram(
+        '(let (mut x) (type u32 (load32 p 0))) ' + middle + ' (return (+ (load32 p 4) x))'));
+    new Uint32Array(memory.buffer).set([7, 12, 17]);
+    assert.equal(run(0), answer);
+    assert.throws(() => run(131071), WebAssembly.RuntimeError);
+}
+const firstRead = example('early-fault', linearProgram(
+    '(let x (load32 p 0)) (store32 0 0 1) (return (+ (load32 0 4) x))'));
+assert.throws(() => firstRead.run(-1), WebAssembly.RuntimeError);
+assert.equal(new Uint32Array(firstRead.memory.buffer)[0], 0);
+console.log('deferred_read_cases=11');
