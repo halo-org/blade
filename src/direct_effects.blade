@@ -238,12 +238,19 @@
     (check-header c d)
     (return unit))
 
+  (fn binding-form ((k u64)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures (== result (or (== k Tok.Let) (== k Tok.Var) (== k Tok.For)))))
+
+    (return (or (== k Tok.Let) (== k Tok.Var) (== k Tok.For))))
+
   (fn local-root ((c (ref Driver)) (d u64) (x u64)) u64
     (uses linux (read c))
     (bounds (stack 928) (steps 70368744177664))
 
     (let (mut root) (type u64 0))
-    (let (mut p) (type u64 (+ d 3)))
+    (let (mut p) (+ d 3))
     (let end (u64 (after-second c d)))
     (assert (<= end 262144))
     (for arg p end
@@ -254,18 +261,18 @@
           (set! root p))
         (set! p (next c p))))
 
-    (let (mut i) (type u64 (last-child c d)))
+    (let (mut i) (last-child c d))
     (assert (<= x 262144))
     (for visit i x
       (assert (<= visit i))
       (when (== visit i)
         (let k (kind c i))
-        (let complete (<= (next c i) x))
+        (let complete (< (next c i) (next c x)))
         (if (and (== k Tok.Body) complete)
           (body
             (set! i (next c i)))
           (body
-            (when (and (or (== k 38) (or (== k 60) (== k Tok.For))) complete)
+            (when (and (binding-form k) complete)
               (let name (+ i 1))
               (when (fx-refers c x name)
                 (when (!= root 0) (effect-error c d x "alias"))
@@ -274,11 +281,18 @@
 
     root)
 
+  (fn borrowed-type ((k u64)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures (== result (or (== k Tok.MutSlice) (== k Tok.Ref) (== k Tok.Slice)))))
+
+    (return (or (== k Tok.MutSlice) (== k Tok.Ref) (== k Tok.Slice))))
+
   (fn borrow-root ((c (ref Driver)) (d u64) (id u64) (writing bool)) u64
     (uses linux (read c))
     (bounds (stack 1216) (steps 281474976710656))
 
-    (let (mut x) (type u64 id))
+    (let (mut x) id)
     (let external (== (at c.values d lo) 0))
     (assert (<= id 262144))
     (for hop 0 id
@@ -312,13 +326,13 @@
           (when
             (not
               (or
-                (or (or (== k 18) (== k 29)) view)
-                (or (== k 48) (and builtin (equal (word c x) "window")))))
+                (or (or (== k Tok.At) (== k Tok.Field)) view)
+                (or (== k Tok.Ref) (and builtin (equal (word c x) "window")))))
             (effect-error c d x (word c x)))
           (set! x (+ (+ x 1) (u64 view)))
           (when (>= x stop) (effect-error c d id "place"))))
 
-      (let (mut root) (type u64 (local-root c d x)))
+      (let (mut root) (local-root c d x))
       (when (== root 0)
         (when (not writing)
           (set! root (find-decl c x))
@@ -330,13 +344,13 @@
           (effect-error c d x (word c root)))
         (return root))
       (let binding (kind c (- root 1)))
-      (when (== binding 60)
+      (when (== binding Tok.Var)
         (let ty (kind c (+ root 1)))
-        (when (or (== ty 41) (or (== ty 48) (== ty 53))) (effect-error c d x "alias"))
+        (when (borrowed-type ty) (effect-error c d x "alias"))
         (return root))
       (when
         (or
-          (!= binding 38)
+          (!= binding Tok.Let)
           (and writing (not external) (not (exclusive-ref c (+ root 1)))))
         (effect-error c d x "alias"))
       (set! x (+ root 1)))
@@ -380,7 +394,7 @@
                     (when (!= other x)
                       (check-reference c d root other)
                       (let t (kind c (+ formal 1)))
-                      (when (or (== t 16) (or (== t 41) (or (== t 48) (== t 53))))
+                      (when (or (== t Tok.Array) (borrowed-type t))
                         (when (== root (borrow-root c d other false))
                           (effect-error c d other "alias"))))
                     (set! formal (next c formal))
@@ -389,7 +403,7 @@
               (when
                 (and
                   (!= (kind c x) Tok.Bytes)
-                  (or (or (== ty 16) (== ty 41)) (or (== ty 48) (== ty 53))))
+                  (or (== ty Tok.Array) (borrowed-type ty)))
                 (let _ (borrow-root c d x false)))))
           (set! p (next c p))
           (set! x (next c x)))))
@@ -432,6 +446,28 @@
       (effect-error c d id s))
     (return 0))
 
+  (fn call-form ((k u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (or (== k Tok.Head) (== k Tok.Call)))))
+
+    (return (or (== k Tok.Head) (== k Tok.Call))))
+
+  (fn write-form ((k u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (or (== k Tok.Put) (== k Tok.Set)))))
+
+    (return (or (== k Tok.Put) (== k Tok.Set))))
+
+  (fn ghost-form ((k u64)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures
+        (== result (or (== k Tok.By) (== k Tok.Invariant) (== k Tok.Decreases)))))
+
+    (return (or (== k Tok.By) (== k Tok.Invariant) (== k Tok.Decreases))))
+
   (fn check-closure ((c (ref Driver)) (root u64)) unit
     (uses linux (write c))
     (bounds (stack 1608) (steps 18014398509481984))
@@ -453,14 +489,14 @@
         (body
           (set! mark.lo (+ i 1))
           (let k (kind c i))
-          (when (or (== k 22) (or (== k 35) (== k 25)))
+          (when (ghost-form k)
             (pure-ghost c d i (next c i))
             (set! mark.lo (next c i)))
           (when (and (== k Tok.Name) (equal (word c i) "linux"))
             (effect-error c d i "linux"))
-          (when (or (== k 47) (== k 51))
+          (when (write-form k)
             (let _ (borrow-root c d (+ i 1) true)))
-          (when (or (== k Tok.Head) (== k 23))
+          (when (call-form k)
             (let target (pure-call c d i))
             (when (!= target 0)
               (let child (ref (at c.values target)))
@@ -486,7 +522,7 @@
       (when (== visit i)
         (let node (ref (at c.nodes i)))
         (let k node.kind)
-        (when (or (== k Tok.Head) (== k Tok.Call))
+        (when (call-form k)
           (let id (+ i (u64 (== k Tok.Call))))
           (let target (find-decl c id))
           (when
@@ -1448,7 +1484,7 @@
     (assert (<= stop 262144))
     (for i start stop
       (let k (kind c i))
-      (when (or (== k Tok.Head) (== k 23))
+      (when (call-form k)
         (let call-id (find-decl c (+ i (u64 (== k 23)))))
         (when (or (== call-id root) (== call-id target)) (return true))))
 
@@ -1863,7 +1899,7 @@
         (when (and (== k Tok.Escape) (>= i method-end))
           (fx-error c i d "escape outside handler operation"))
         (when (== k Tok.Handle) (fx-handler c i))
-        (when (or (== k Tok.Head) (== k 23))
+        (when (call-form k)
           (let id (+ i (u64 (== k 23))))
           (fx-resolve c d id))
         (if (== k Tok.Op)
@@ -1901,9 +1937,9 @@
     (assert (<= stop 262144))
     (for i start stop
       (let k (kind c i))
-      (when (and method (or (== k 47) (== k 51)))
+      (when (and method (write-form k))
         (let _ (borrow-root c d (+ i 1) true)))
-      (when (or (== k Tok.Head) (== k 23))
+      (when (call-form k)
         (let id (+ i (u64 (== k 23))))
         (let via (ref (at c.values id)))
         (when (!= via.root 0)
@@ -1941,7 +1977,7 @@
         (body
           (set! mark.lo (+ i 1))
           (let k (kind c i))
-          (when (or (== k Tok.Head) (== k 23))
+          (when (call-form k)
             (let id (+ i (u64 (== k 23))))
             (let target (find-decl c id))
             (when (and (== target 0) (ambient (word c id)))
@@ -2055,7 +2091,7 @@
         (assert (<= stop 262144))
         (for i start stop
           (let k (kind c i))
-          (when (or (== k Tok.Head) (== k 23))
+          (when (call-form k)
             (let t (find-decl c (+ i (u64 (== k 23)))))
             (when (and (== (kind c t) Tok.Fn) (== (at c.values t hi) 1))
               (when (>= tail capacity) (fx-room c t))
@@ -2076,6 +2112,16 @@
     (exits u64)
     (caught u64))
 
+  (fn exit-bits ((exits u64) (caught u64)) ExitBits
+    (bounds (stack 40) (steps 5))
+    (spec
+      (ensures
+        (== result (ExitBits exits caught))
+        (== result.exits exits)
+        (== result.caught caught)))
+
+    (return (ExitBits exits caught)))
+
   (fn escaping ((c (ref Driver)) (d u64)) ExitBits
     (uses linux (read c))
     (bounds (stack 992) (steps 2251799813685248))
@@ -2089,11 +2135,11 @@
       (let k (kind c i))
       (when (== k Tok.Handle)
         (set! caught (| caught (<< (u64 1) (- (at c.nodes i flat) 1)))))
-      (when (or (== k Tok.Head) (== k 23))
+      (when (call-form k)
         (let target (find-decl c (+ i (u64 (== k 23)))))
         (when (== (kind c target) Tok.Fn) (set! exits (| exits (at c.flow target))))))
 
-    (ExitBits exits caught))
+    (exit-bits exits caught))
 
   (fn fx-exits ((c (ref Driver))) unit
     (uses linux (write c))
