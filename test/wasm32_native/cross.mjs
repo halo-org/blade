@@ -696,6 +696,71 @@ for (const [before, after] of [
 assert.deepEqual([predicateCases, predicateTraps, predicateRejects], [640, 320, 10]);
 console.log(JSON.stringify({predicateCases, predicateTraps, predicateRejects, bytes: predicates.bytes}));
 
+// The first two scans have the same trip guard. Even on the zero-trip
+// path the updated end must be visible before the sentinel scan traps.
+const scanFile = fixture('scans.blade');
+const scans = portable(scanFile, 'scans', false, true);
+assert(scans.bytes <= 282, 'adjacent scan fixture grew');
+const mutated = join(dir, 'changed-scan.blade');
+const scanSource = readFileSync(scanFile, 'utf8');
+writeFileSync(mutated, scanSource.replace('(set! sum (+ sum', '(set! n 0) (set! sum (+ sum')
+    .replace('(>= p end)', '(> p end)'));
+const changedScan = portable(mutated, 'changed-scan', false, true);
+let scanCases = 0, scanTraps = 0;
+for (const p of [1, 1023, 65535]) {
+    const out = 4095;
+    for (const n of [0, 1, 2, 7, 16, 31]) {
+        for (const zero of new Set([-1, 0, n >>> 1, n - 1])) {
+            if (zero >= n) continue;
+            const data = Buffer.alloc(3 * n, 255);
+            if (zero >= 0) data[2 * n + zero] = 0;
+            const input = Buffer.concat([wire(p, n, out, data.length, out, 12), data]);
+            for (const probe of [scans, changedScan]) {
+                const mem = Buffer.from(probe.memory.buffer);
+                mem.fill(0);
+                data.copy(mem, p);
+                const expected = Buffer.from(mem);
+                const second = probe === scans ? n : 0;
+                let sum = n * 255;
+                for (let i = 0; i < second; ++i) sum = Math.imul(sum, 3);
+                const end = p + n + second;
+                // Adjacent scaled indices meet at 12. The last range
+                // starts at unscaled 5, not the preceding scaled 20.
+                const output = wire(sum, end, 4 * (1 + 2 + 3 + 4) + 5 + 6);
+                output.copy(expected, out);
+                const call = () => probe.run(p, n, out);
+                if (probe === scans && zero < 0) {
+                    compare(probe.host, input, Buffer.alloc(0), 65);
+                    assert.throws(call, WebAssembly.RuntimeError);
+                    ++scanTraps;
+                } else {
+                    const result = end + (probe === scans ? zero : 0);
+                    compare(probe.host, input, Buffer.concat([wire(result), output]));
+                    assert.equal(call(), result);
+                    ++scanCases;
+                }
+                assert.deepEqual(mem, expected, 'scan writes');
+            }
+        }
+    }
+}
+const scanHex = readFileSync(join(dir, 'scans.wasm')).toString('hex');
+execFileSync(validator, [join(dir, 'scans.wasm')]);
+for (const [before, after] of [
+    ['470d000b0b', '470d030b0b'], // branch beyond the shared guard and function
+    ['470d000b0b', '920d000b0b'], // floating-point backedge comparison
+    ['4f0440000b', '4f047f000b'], // result guard without an else
+    ['410c490d000b0340', '410c490d000b037e'], // wrong loop result type
+]) {
+    assert.equal(scanHex.split(before).length, 2);
+    const blob = Buffer.from(scanHex.replace(before, after), 'hex');
+    assert.equal(WebAssembly.validate(blob), false, before);
+    writeFileSync(moduleFile, blob);
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}
+assert.deepEqual([scanCases, scanTraps], [90, 18]);
+console.log(JSON.stringify({scanCases, scanTraps, bytes: scans.bytes}));
+
 // A compact non-tail return branches to a typed block. Both validators
 // must check the value at the actual branch, not just at the final end.
 function resultBlock(body, valid) {

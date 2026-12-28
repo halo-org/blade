@@ -144,10 +144,12 @@
     (strings (mut-slice Token))
     (elaborated bool)
     (compact bool)
+    (next-loop u16)
     (exits u32)
     (level u32)
     (labels (array u32 32))
-    (answers (array u8 32)))
+    (answers (array u8 32))
+    (index-limit u32))
 
   (fn choose-word ((test bool) (yes u64) (no u64)) u64
     (bounds (stack 16) (steps 7))
@@ -2083,9 +2085,16 @@
                 (when (>= (literal-word c start) limit) (set! limit 0)))
               (set! step (loop-stride c i limit))
               (set! limit (* limit step))
-              (let fresh (and (and outer (== j c.peak)) (zero-literal c start)))
-              (when (and (not fresh) (== step 1)) (emit-expression c start WType.Word))
-              (when (and (not fresh) (!= step 1))
+              (let ready
+                (or
+                  (and (and outer (== j c.peak)) (zero-literal c start))
+                  (and
+                    (== c.next-loop i)
+                    (< j c.peak)
+                    (!= limit 0)
+                    (== c.index-limit (* step (literal-word c start))))))
+              (when (and (not ready) (== step 1)) (emit-expression c start WType.Word))
+              (when (and (not ready) (!= step 1))
                 (const-word o (* step (literal-word c start))))
               (when (== limit 0)
                 (emit-expression c bound WType.Word)
@@ -2094,7 +2103,7 @@
               (when (!= step 1) (set! c.scaled a))
               (when (== limit 0)
                 (let _ (bind-slot c 0 WType.Word)))
-              (when (not fresh) (emit-immediate o WOp.LocalSet j)))
+              (when (not ready) (emit-immediate o WOp.LocalSet j)))
             (emit-immediate o WOp.Loop EmptyBlock)
             (when (== k Tok.While)
               (set! depth (emit-guards c a true false))
@@ -2120,6 +2129,14 @@
               (for d 0 depth
                 (byte o WOp.End)))
             (byte o WOp.End)
+            (when
+              (and c.compact c.linear
+                (not c.checked)
+                (!= limit 0)
+                (< after end)
+                (== (at c.slots j pending) 0))
+              (set! c.next-loop (u16 after))
+              (set! c.index-limit (u32 limit)))
             (set! c.top j)
             (set! c.scaled 0)
             (set! c.barrier o.used)))
@@ -2502,6 +2519,159 @@
 
     false)
 
+  (fn guarded-loop ((o (ref Buffer)) (b (slice u8)) (i u64)) u64
+    (uses (read b) (write o))
+    (bounds (stack 280) (steps 268435456))
+
+    (when
+      (or
+        (> (+ i 23) (len b))
+        (!= (at b (+ i 1)) EmptyBlock)
+        (!= (at b (+ i 2)) WOp.LocalGet)
+        (!= (at b (+ i 4)) WOp.LocalGet)
+        (>= (- (at b (+ i 6)) WOp.Equal) 10)
+        (!= (at b (+ i 7)) WOp.If)
+        (!= (at b (+ i 8)) EmptyBlock))
+      (return 0))
+    (let (mut p) (type u64 (+ i 9)))
+    (let (mut inner) (type bool false))
+    (for j 0 128
+      (when (> (+ p 14) (len b)) (return 0))
+      (let op (at b p))
+      (let arg (at b (+ p 1)))
+      (when (== op WOp.Branch)
+        (let q (+ p 5))
+        (let cmp (u64 (at b (+ i 6))))
+        (when
+          (or
+            (not inner)
+            (!= arg 2)
+            (!= (at b (+ p 2)) WOp.End)
+            (!= (at b (+ p 3)) WOp.End)
+            (!= (at b (+ p 4)) WOp.End)
+            (not (equal-bytes (window b (+ i 2) 4) (window b q 4)))
+            (!= (at b (+ q 4)) (^ cmp (choose-word (<= cmp WOp.NotEqual) 1 6)))
+            (!= (at b (+ q 5)) WOp.If)
+            (!= (at b (+ q 6)) EmptyBlock)
+            (!= (at b (+ q 7)) WOp.Trap)
+            (!= (at b (+ q 8)) WOp.End))
+          (return 0))
+        (emit-immediate o WOp.Loop EmptyBlock)
+        (emit-bytes o (window b q 9))
+        (emit-bytes o (window b (+ i 9) (- p (+ i 9))))
+        (emit-immediate o WOp.Branch 1)
+        (byte o WOp.End)
+        (byte o WOp.End)
+        (return (+ q 9)))
+      (when
+        (and
+          (not inner)
+          (< (- op WOp.LocalSet) 2)
+          (or (== arg (at b (+ i 3))) (== arg (at b (+ i 5)))))
+        (return 0))
+      (when (< op WOp.Call)
+        (when (or inner (!= op WOp.If) (!= arg EmptyBlock)) (return 0))
+        (set! inner true))
+      (set! p (next-op b p)))
+
+    0)
+
+  (const SpanHeader u64 16)
+
+  (fn span-tail ((b (slice u8)) (i u64)) u64
+    (uses (read b))
+    (bounds (stack 216) (steps 1048576))
+
+    (let index (at b (+ i 1)))
+    (let count (at b (+ i 3)))
+    (let (mut p) (type u64 (+ i SpanHeader)))
+    (let (mut depth) (type u64 0))
+    (for j 0 512
+      (when (> (+ p 6) (len b)) (return 0))
+      (let op (at b p))
+      (let arg (at b (+ p 1)))
+      (when (and (< (- op WOp.LocalSet) 2) (== arg count)) (return 0))
+      (when
+        (and
+          (== depth 0)
+          (== op WOp.LocalSet)
+          (== arg index)
+          (== (at b (+ p 2)) WOp.Branch)
+          (== (at b (+ p 3)) 1)
+          (== (at b (+ p 4)) WOp.End)
+          (== (at b (+ p 5)) WOp.End))
+        (return p))
+      (when (and (< (- op WOp.Branch) 2) (or (>= arg 128) (>= arg depth))) (return 0))
+      (when (< (- op WOp.Block) 3) (set! depth (+ depth 1)))
+      (when (or (== op WOp.End) (== op WOp.Else))
+        (when (== depth 0) (return 0))
+        (when (== op WOp.End) (set! depth (- depth 1))))
+      (set! p (next-op b p)))
+
+    0)
+
+  (fn span-loops ((o (ref Buffer)) (b (slice u8)) (i u64)) u64
+    (uses (read b) (write o))
+    (bounds (stack 392) (steps 8589934592))
+
+    (when
+      (or
+        (> (+ i SpanHeader) (len b))
+        (!= (at b (+ i 2)) WOp.LocalGet)
+        (!= (at b (+ i 4)) WOp.Add)
+        (!= (at b (+ i 5)) WOp.LocalSet)
+        (!= (at b (+ i 7)) WOp.Loop)
+        (!= (at b (+ i 8)) EmptyBlock)
+        (!= (at b (+ i 9)) WOp.LocalGet)
+        (!= (at b (+ i 11)) WOp.LocalGet)
+        (!= (at b (+ i 13)) WOp.NotEqual)
+        (!= (at b (+ i 14)) WOp.If)
+        (!= (at b (+ i 15)) EmptyBlock))
+      (return 0))
+    (let index (at b (+ i 1)))
+    (let count (at b (+ i 3)))
+    (let limit (at b (+ i 6)))
+    (when
+      (or
+        (!= index (at b (+ i 10)))
+        (!= limit (at b (+ i 12)))
+        (== index limit)
+        (== limit count))
+      (return 0))
+    (let saved o.used)
+    (let (mut p) (type u64 i))
+    (let (mut tail) (type u64 (span-tail b p)))
+    (when (== tail 0) (return 0))
+    (emit-bytes o (window b i 7))
+    (local-get o count)
+    (emit-immediate o WOp.If EmptyBlock)
+    (while (!= tail 0)
+      (decreases (- (len b) p))
+      (when (!= p i) (emit-bytes o (window b p 7)))
+      (emit-immediate o WOp.Loop EmptyBlock)
+      (let start (+ p SpanHeader))
+      (emit-bytes o (window b start (- tail start)))
+      (emit-immediate o WOp.LocalTee index)
+      (local-get o limit)
+      (byte o WOp.NotEqual)
+      (emit-immediate o WOp.BranchIf 0)
+      (byte o WOp.End)
+      (let first (== p i))
+      (set! p (+ tail 6))
+      (set! tail 0)
+      (when
+        (and
+          (< (- p i) 1024)
+          (<= (+ p SpanHeader) (len b))
+          (equal-bytes (window b i SpanHeader) (window b p SpanHeader)))
+        (set! tail (span-tail b p)))
+      (when (and first (== tail 0))
+        (set! o.used saved)
+        (return 0)))
+
+    (byte o WOp.End)
+    p)
+
   (fn compact-body ((c (ref Wasm)) (start u64)) unit
     (uses (write c))
     (bounds (stack 568) (steps 281474976710656))
@@ -2523,6 +2693,8 @@
           (== (at b i) WOp.LocalGet)
           (or (== (at b (+ i 2)) WOp.Load32) (== (at b (+ i 2)) WOp.Load8))))
       (let (mut end) (type u64 0))
+      (when (and (not load) (== (at b i) WOp.LocalGet)) (set! end (span-loops o b i)))
+      (when (== (at b i) WOp.Loop) (set! end (guarded-loop o b i)))
       (when load
         (set! end (forward-loads o b i))
         (when (and (== end 0) (defer-load b i)) (set! end (+ i 2))))
