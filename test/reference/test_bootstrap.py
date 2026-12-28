@@ -1029,6 +1029,32 @@ def agent_cli_cases(tmp, root):
     print('session_tiers=2 mutation_edits=14 witness_replays=2 witness_controls=4')
 
 
+def fixed_point_cases(tmp, root, images):
+    # Exercise the actual Lisp0 gate independently of the shell driver.
+    # A mismatch in any input must suppress the success marker.
+    gate = (root / 'lisp0', ROOT / 'boot/fixed.lisp')
+    paths = [root / name for name in
+             ('blade1', 'blade2', 'blade_rel', 'blade_rel0', 'blade_rel2')]
+    assert checked(*gate, *paths).stdout == b'1\n'
+    bad = tmp / 'mismatch'
+    for i, path in enumerate(paths):
+        data = images[path.name]
+        args = paths[:i] + [bad] + paths[i + 1:]
+        if i < 2:
+            error = b'blade1 and blade2 differ\n'
+        elif i < 4:
+            error = b'blade_rel and blade_rel0 differ\n'
+        else:
+            error = b'blade_rel and blade_rel2 differ\n'
+        for offset in (0, len(data) // 2, len(data) - 1):
+            mutant = bytearray(data)
+            mutant[offset] ^= 1
+            bad.write_bytes(mutant)
+            assert checked(*gate, *args, status=1, error=error).stdout == b''
+        bad.write_bytes(data[:-1])
+        assert checked(*gate, *args, status=1, error=error).stdout == b''
+
+
 def test_bootstrap(samples=1):
     assert samples > 0
     with workspace() as tmp:
@@ -1048,9 +1074,9 @@ def test_bootstrap(samples=1):
             for name in ('hex0', 'asm0', 'lisp0'):
                 read_exe(root / name)
             images = {name: read_exe(root / name) for name in
-                      ('blade0', 'blade1', 'blade2', 'blade_rel', 'blade_rel2')}
+                      ('blade0', 'blade1', 'blade2', 'blade_rel0', 'blade_rel', 'blade_rel2')}
             assert images['blade1'] == images['blade2']
-            assert images['blade_rel'] == images['blade_rel2']
+            assert images['blade_rel0'] == images['blade_rel'] == images['blade_rel2']
             assert len(set(images.values())) == 3
             assert baseline is None or images == baseline
             baseline = images
@@ -1059,6 +1085,7 @@ def test_bootstrap(samples=1):
                 timings[mode].append(run(root / name, '--internal-' + mode, *SOURCES,
                                          '-o', out, env=env))
                 assert read_exe(out) == images[name]
+        fixed_point_cases(tmp, root, images)
         run(root / 'blade_rel2', '--internal-dev', *SOURCES, '-o', tmp / 'roundtrip')
         assert read_exe(tmp / 'roundtrip') == images['blade1']
         for name in images:

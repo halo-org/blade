@@ -354,6 +354,31 @@ def crossing_branches(vm, directory):
                 '48 ff 45 f8 ' + back) in code
 
 
+def wide_literals(vm, directory):
+    # read-s1 changes representation at 16 characters. Check each byte
+    # independently when the decimal and hex spellings cross that edge.
+    source, image = directory / 'wide.blade', directory / 'wide'
+    header = """(module Wide (export main) (import)
+        (fn main () u64 (uses) (bounds (stack 512) (steps 8192))"""
+    for n in (2**32 + 1, 10**15 - 1, 10**15, 2**52 - 1, 2**52,
+              2**63 - 1, 2**63 + 1, 2**64 - 1):
+        tests = ''.join(f'(when (!= (& (>> v {i}) 255) {(n >> i) & 255}) (return 1))'
+                        for i in range(0, 64, 8))
+        images = []
+        for literal in (str(n), hex(n)):
+            source.write_text(f'{header} (let v (type u64 {literal})) {tests} (return 42)))')
+            compile_program(vm, [source], image)
+            assert run(image, status=42) == b''
+            images.append(image.read_bytes())
+            assert b'\x48\xb8' + struct.pack('<Q', n) in images[-1]
+        assert images[0] == images[1]
+    image.unlink()
+    for literal in (str(2**64), hex(2**64)):
+        source.write_text(f'{header} (return {literal})))')
+        p = checked(vm, BOOT, source, '-o', image, status=1, error=b'u64 literal overflow\n')
+        assert p.stdout == b'' and not image.exists()
+
+
 def main(directory):
     vm = build(directory)
     read_exe(vm)
@@ -377,6 +402,7 @@ def main(directory):
     shared_guards(vm, directory)
     shared_returns(vm, directory)
     crossing_branches(vm, directory)
+    wide_literals(vm, directory)
     frame_tests(vm, directory)
     frame_arithmetic(vm, directory)
     scalar_slots(vm, directory)
