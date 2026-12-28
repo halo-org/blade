@@ -96,6 +96,14 @@ def check_programs(vm, temp):
         (print (f * 6 7)) (print (f (lambda (a b) (- a b)) 6 7))
         (print ((if #t gc +)))
     ''', '3\n6\n7\n123\n42\n-1\n#t\n')
+    # Operand bytes are unsigned. Exercise the highest arity and slot.
+    params = [f'x{i}' for i in range(255)]
+    args = [str(i) for i in range(255)]
+    check(f"(define last (lambda ({' '.join(params)}) x254)) (print (last {' '.join(args)}))",
+          '254\n')
+    # Leave room to box the captured frame in the 4 KiB semispace.
+    check(f"""(define capture (lambda ({' '.join(params[:129])}) (lambda () x128)))
+        (define saved (capture {' '.join(args[:129])})) (gc) (print (saved))""", '128\n')
     # More calls than the value stack can hold, changing frame width.
     check('''(define even (lambda (n) (if (= n 0) #t (odd (- n 1) 99))))
         (define odd (lambda (n x) (begin x (if (= n 0) #f (even (- n 1))))))

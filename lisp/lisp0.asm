@@ -1136,24 +1136,26 @@
 :do_pop
     sub r13, 8
     db 0x41 db 0x80 db 0x3f db 2  # cmp byte [r15],OP_get
-    db 0x75 db 74  # rel8 jne next
+    db 0x75 db 72  # rel8 jne next
     inc r15
     db 0xeb db 30  # rel8 jmp do_get
 :do_jmp
     mov r15, [r15]
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],OP_jf
-    db 0x75 db 59  # rel8 jne next
+    db 0x75 db 57  # rel8 jne next
     inc r15
 :do_jf
     sub r13, 8
     db 0x49 db 0x83 db 0x7d db 0 db 3  # cmp qword [r13],FALSE
     db 0x74 db 232  # rel8 je do_jmp
     add r15, 8
-    db 0xeb db 39  # rel8 jmp next
+    db 0xeb db 37  # rel8 jmp next
 
+# Read cells and inline operands with mod=00. The RAX and R15 bases
+# need no displacement byte. Slot and arity bytes are unsigned.
 :do_get
-    mov rax, [r15]
-    mov rax, [rax]
+    db 0x49 db 0x8b db 7  # mov rax, [r15]
+    db 0x48 db 0x8b db 0  # mov rax, [rax]
     add r15, 8
     cmp rax, 7  # UNBOUND
     db 0x74 db 65  # rel8 je unbound
@@ -1170,21 +1172,21 @@
 # Initial entry and returns still go through resume_dispatch (see below).
 :common
     db 0x3c db 4  # cmp al,OP_local
-    db 0x74 db 78  # rel8 je do_local
+    db 0x74 db 77  # rel8 je do_local
     db 0x3c db 2  # cmp al,OP_get
-    db 0x74 db 201  # rel8 je do_get
+    db 0x74 db 203  # rel8 je do_get
     db 0x3c db 1  # cmp al,OP_const
     db 0x74 db 60  # rel8 je do_const
     db 0x3c db 68  # cmp al,local_car
-    db 0x74 db 99  # rel8 je local_car
+    db 0x74 db 97  # rel8 je local_car
     db 0x3c db 69  # cmp al,local_cdr
-    db 0x74 db 95  # rel8 je local_cdr
-    db 0x3c db 9  # cmp al,OP_jf
-    db 0x74 db 168  # rel8 je do_jf
-    db 0x3c db 8  # cmp al,OP_jmp
-    db 0x74 db 151  # rel8 je do_jmp
+    db 0x74 db 93  # rel8 je local_cdr
     db 0x3c db 7  # cmp al,OP_pop
-    db 0x74 db 132  # rel8 je do_pop
+    db 0x74 db 142  # rel8 je do_pop
+    db 0x3c db 8  # cmp al,OP_jmp
+    db 0x74 db 153  # rel8 je do_jmp
+    db 0x3c db 9  # cmp al,OP_jf
+    db 0x74 db 162  # rel8 je do_jf
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
 :unbound
     call fatal
@@ -1195,11 +1197,11 @@
     add r15, 8
     jmp store_slot
 :do_const
-    mov rax, [r15]
+    db 0x49 db 0x8b db 7  # mov rax, [r15]
     add r15, 8
-    db 0xeb db 13  # rel8 jmp push_or_return
+    db 0xeb db 12  # rel8 jmp push_or_return
 :do_local
-    movb rdi, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x3f  # movzx rdi,byte [r15]
     inc r15
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
 :push_or_return
@@ -1211,40 +1213,40 @@
 :local_car
 :local_cdr
     mov rdx, rax  # adjacent opcodes 68 and 69
-    movb rdi, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x3f  # movzx rdi,byte [r15]
     inc r15
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     and rdx, 1
 # Keep chained car/cdr results in RAX. Fetch the next opcode while
 # checking the current value, before dereferencing its payload.
 :pair_chain
-    movb rdi, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x3f  # movzx rdi,byte [r15]
     db 0xa8 db 1  # test al,1
-    db 0x74 db 222  # rel8 je bad_pair
+    db 0x74 db 224  # rel8 je bad_pair
     db 0x48 db 0x3d dd 512  # cmp rax,512
-    db 0x72 db 214  # rel8 jb bad_pair
+    db 0x72 db 216  # rel8 jb bad_pair
     db 0x80 db 0x78 db 0xff db 2  # cmp byte [rax-1],PAIR
-    db 0x75 db 208  # rel8 jne bad_pair
+    db 0x75 db 210  # rel8 jne bad_pair
     db 0x48 db 0x8b db 0x44 db 0xd0 db 7  # mov rax,[rax+rdx*8+7]
     mov rdx, rdi
     sub rdx, 21
     cmp rdx, 1
-    db 0x77 db 175  # rel8 ja push_or_return
+    db 0x77 db 177  # rel8 ja push_or_return
     inc r15
-    db 0xeb db 210  # rel8 jmp pair_chain
+    db 0xeb db 211  # rel8 jmp pair_chain
 # A previous lambda might have captured the frame. Its branch might
 # also have been skipped, leaving the slot unboxed.
 :captured_local
-    movb rdi, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x3f  # movzx rdi,byte [r15]
     inc r15
     db 0x49 db 0x8d db 0x7c db 0xfe db 8  # lea rdi,[r14+rdi*8+8]
     call box_slot
     mov rax, [rdi]
-    db 0xeb db 146  # rel8 jmp push_or_return
+    db 0xeb db 149  # rel8 jmp push_or_return
 :local_equal
 :local_predicate
     mov rdx, rax
-    movb rdi, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x3f  # movzx rdi,byte [r15]
     inc r15
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     cmp rdx, 66  # EQ_LOCAL
@@ -1272,15 +1274,15 @@
 :predicate
     db 0x75 db 12  # rel8 jne predicate_false
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
-    db 0x75 db 50  # rel8 jne local_yes
+    db 0x75 db 49  # rel8 jne local_yes
     add r15, 9  # skip JF and target
-    db 0xeb db 39  # rel8 jmp resume
+    db 0xeb db 38  # rel8 jmp resume
 :predicate_false
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
-    db 0x75 db 46  # rel8 jne local_no
+    db 0x75 db 45  # rel8 jne local_no
     mov r15, [r15+1]
 # Reuse the slot value. Only pair? needs its object kind.
-    movb rdx, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x17  # movzx rdx,byte [r15]
     cmp rdx, 70
     db 0x72 db 18  # rel8 jb resume
     cmp rdx, 72
@@ -1288,7 +1290,7 @@
     db 0x41 db 0x3a db 0x7f db 1  # cmp dil,[r15+1]
     db 0x75 db 6  # rel8 jne resume
     add r15, 2
-    db 0xeb db 169  # rel8 jmp classify
+    db 0xeb db 170  # rel8 jmp classify
 :resume
     jmp next
 :local_yes
@@ -1305,7 +1307,7 @@
     db 0x75 db 11  # rel8 jne lt_ready
     add rax, rcx
     jo arithmetic
-    db 0xeb db 75  # rel8 jmp local_result
+    db 0xeb db 74  # rel8 jmp local_result
 :lt_ready
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
     db 0x75 db 18  # rel8 jne lt_value
@@ -1323,14 +1325,14 @@
 :local_math
 :local_lt
     mov rdx, rax
-    movb rdi, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x3f  # movzx rdi,byte [r15]
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     db 0xa8 db 1  # test al, 1
     jne type_error
     mov rcx, [r15+2]
     add r15, 10
     cmp rdx, 61  # SUB_LOCAL
-    db 0x75 db 173  # rel8 jne math_other
+    db 0x75 db 174  # rel8 jne math_other
     sub rax, rcx
     jo arithmetic
 # A unary call frequently consumes a freshly computed argument.
@@ -1396,7 +1398,7 @@
     inc r15
     jmp do_pop
 :captured
-    movb rcx, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x0f  # movzx rcx,byte [r15]
     movb rdx, [r15+1]
     add r15, 2
     mov rax, [r14]
@@ -1454,7 +1456,7 @@
 
 :do_call
 :do_tail
-    movb rcx, [r15]
+    db 0x49 db 0x0f db 0xb6 db 0x0f  # movzx rcx,byte [r15]
     inc r15
     mov rsi, rcx
     not rsi
