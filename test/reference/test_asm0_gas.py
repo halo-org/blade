@@ -110,6 +110,46 @@ def operands():
                 yield f'movb {mem}, {dst}', f'{prefix}{rex}mov {mem}, {LOW[i]}'
 
 
+def boundary_operands():
+    # Cross the narrow-displacement transitions with independent upper-byte
+    # patterns. Hex input and decimal GAS spellings must denote the same word.
+    edges = (2, 125, 130, 257, 32769, 65408, 0x1007f, 0x7fffff80)
+    for i, reg in enumerate(REGS):
+        for base in REGS:
+            for value in edges:
+                for disp in (value, -value):
+                    seed = f'[{base}{disp:+#x}]'
+                    gas = f'[{base}{disp:+}]'
+                    for op in ('mov', *ALU, 'test'):
+                        yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
+                        yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
+                    yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
+                    rex = 'rex ' if i < 4 and base in REGS[:8] else ''
+                    yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
+
+
+def interleaved():
+    # References to several live forward chains are resolved throughout
+    # the block. Other users point back over already patched instructions.
+    labels = [f'node_{i}' for i in range(64)]
+    jumps = 'jmp jo jb jae je jne jbe ja js jns jl jge jle jg call'.split()
+    for i, here in enumerate(labels):
+        yield f':{here} db {i}', f'{here}: .byte {i}'
+        for j, op in enumerate(jumps):
+            target = labels[(i + j * 17) % len(labels)]
+            line = f'{op} {target}'
+            yield line, line if op == 'call' else '{disp32} ' + line
+        for j, reg in enumerate(REGS):
+            target = labels[(63 - i + j * 13) % len(labels)]
+            yield f'lea {reg},{target}', f'lea {reg},[rip+{target}]'
+        value = (i + 1) * 0x01010101
+        yield f'dd {value}', f'.long {value}'
+        yield f'dq {-value}', f'.quad {-value}'
+        if i in (0, 15, 31, 47, 62):
+            gap = (i + 1) * 1024 + 1
+            yield '"' + 'q' * gap + '"', f'.fill {gap}, 1, 113'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -156,6 +196,16 @@ def outside_seed():
         for aliases in (LOW, WORD, DWORD):
             yield f'mov {aliases[i]}, {aliases[15 - i]}'
             yield f'add {aliases[i]}, 7'
+        for op in ('rol', 'ror', 'rcl', 'rcr', 'bt', 'btr', 'bts', 'btc'):
+            yield f'{op} {reg}, 7'
+        for op in ('movsx', 'movzx'):
+            yield f'{op} {reg}, {LOW[15 - i]}'
+            yield f'{op} {reg}, word ptr [{reg}+2]'
+        for op in ('bswap', 'mul'):
+            yield f'{op} {reg}'
+        for alias in (LOW[i], WORD[i], DWORD[i]):
+            yield f'mov {alias}, [{reg}-128]'
+            yield f'test [{reg}+128], {alias}'
         yield f'div {reg}'
         yield f'imul {reg}, {reg}, 17'
         yield f'shl {reg}, cl'
@@ -205,9 +255,15 @@ def differential(asm):
     while block := list(islice(pairs, 16384)):
         extra += cross_check(asm, block)
     assert extra == 87112, extra
-    fixups = cross_check(asm, branches())
+    pairs = boundary_operands()
+    edges = 0
+    while block := list(islice(pairs, 16384)):
+        edges += cross_check(asm, block)
+    assert edges == 73728, edges
+    fixups = cross_check(asm, branches()) + cross_check(asm, interleaved())
+    assert fixups == 2899, fixups
     unsupported, malformed = rejected(asm)
-    print(f'GNU as: exact seed match, {len(batch) + 6 + extra} instructions, '
+    print(f'GNU as: exact seed match, {len(batch) + 6 + extra + edges} instructions, '
           f'{fixups} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 

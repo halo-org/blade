@@ -293,6 +293,33 @@ def machine_cases(grammar):
             yield state, word, stream, word in accepts
 
 
+def group_edits(stream):
+    """Operate on complete child spans rather than individual tokens."""
+    stack = []
+    for i, word in enumerate(stream):
+        if word.startswith('('):
+            stack.append(i)
+        elif word == ')':
+            start = stack.pop()
+            if not stack:
+                continue
+            end = i + 1
+            before, group, after = stream[:start], stream[start:end], stream[end:]
+            yield before + after
+            yield before + group + group + after
+            yield before + ('x',) + after
+            yield before + ('(f', '1', ')') + after
+            yield before + group  # unfinished parent at EOF
+            # Exchange a closed list and the next atom without changing
+            # the net nesting depth or the number of children.
+            if after and after[0] != ')' and not after[0].startswith('('):
+                yield before + after[:1] + group + after[1:]
+            for head in ('(if', '(not', '(let', '(body'):
+                if head != group[0]:
+                    yield before + (head,) + group[1:] + after
+    assert not stack
+
+
 def check_continuations(grammar, valid):
     # The prediction walk expands productions onto one flat stack. Here
     # run the generated machine instead, saving exactly one continuation
@@ -301,26 +328,26 @@ def check_continuations(grammar, valid):
     columns = {word: i for i, word in enumerate(witness_words(grammar))}
     assert len(columns) == len(grammar.terms)
 
-    def accepts(stream):
+    def error_at(stream):
         state, stack = 1, []
-        for word in stream:
+        for i, word in enumerate(stream):
             action = rows[state][columns[word]]
             if not action:
-                return False
+                return i
             if word == ')':
                 if not stack:
-                    return False
+                    return i
                 state = stack.pop()
             elif word.startswith('('):
                 state, resume = divmod(action, 256)
                 stack.append(resume)
             else:
                 state = action
-        return state == 0 and not stack
+        return None if state == 0 and not stack else len(stream)
 
     edits = set()
     for stream in valid:
-        assert accepts(stream), stream
+        assert error_at(stream) is None, stream
         for i in range(len(stream)):
             edits.add(stream[:i] + stream[i+1:])
             edits.add(stream[:i+1] + stream[i:])
@@ -330,10 +357,34 @@ def check_continuations(grammar, valid):
     accepted = 0
     for stream in edits:
         expected = grammar.accepts(stream)
-        assert accepts(stream) == expected, stream
+        assert (error_at(stream) is None) == expected, stream
         accepted += expected
     assert 0 < accepted < len(edits)
     print(f'continuation_edit_accepts={accepted} continuation_edit_rejects={len(edits) - accepted}')
+
+    # Compare the first missing action as well as final acceptance. A bad
+    # resume can reject a valid sibling or defer a failure until EOF.
+    symbols = dict(zip(witness_words(grammar), grammar.terms, strict=True))
+    group_cases = {edit for stream in valid for edit in group_edits(stream)}
+    group_cases.difference_update(valid, edits)
+    complete = premature = missing = 0
+    for stream in group_cases:
+        pending = ('module',)
+        for i, word in enumerate(stream):
+            pending = grammar.advance(pending, symbols[word])
+            if pending is None:
+                expected = i
+                missing += 1
+                break
+        else:
+            expected = len(stream) if pending else None
+            complete += not pending
+            premature += bool(pending)
+        assert error_at(stream) == expected, (stream, expected)
+        assert grammar.accepts(stream) == (expected is None), stream
+    assert complete and premature and missing
+    print(f'continuation_group_accepts={complete} continuation_group_eof={premature} '
+          f'continuation_group_rejects={missing}')
 
 
 def check_predictions(grammar):

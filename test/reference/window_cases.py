@@ -44,7 +44,11 @@ def check_windows(image):
 
 WORD_SOURCE = '''(module Words (export main) (import) (checked-slices)
   (fn amount ((n u64)) u64 (bounds (stack 128) (steps 128))
-    (when (== n 11) (return 0xffffffffffffffff)) (return n))
+    (when (== n 11) (return 0xffffffffffffffff))
+    (when (== n 12) (return 0xfffffffffffffffe))
+    (when (== n 13) (return 0x8000000000000000))
+    (when (== n 14) (return 0x4000000000000000))
+    (when (== n 15) (return 0x2000000000000000)) (return n))
   (fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))
     (let (mut data) (type (array {word} 9)))
     (for i 0 9 (set! (at data i) ({word} (+ 0x1020304050607080 i))))
@@ -69,11 +73,29 @@ def word_windows(image, width):
     parents = [(0, 0), (0, 9), (1, 8), (3, 3), (4, 5), (8, 1), (9, 0),
                (9, 1), (10, 0), (maximum, 0), (maximum, 2), (1, maximum)]
     valid = trapped = 0
-    for base, length in parents:
+    original = len(parents)
+    # Enumerate every legal parent, then exactly one element too many
+    # for each base. No host-side index calculation uses wrapping arithmetic.
+    extras = [(base, size) for base in range(10) for size in range(11 - base)]
+    # An unchecked conversion from elements to bytes could alias index
+    # zero at these offsets. Check the outer and inner ranges separately.
+    sentinels = [maximum, maximum - 1, 2**63, 2**62, 2**61]
+    lengths = {n: 11 + i for i, n in enumerate(sentinels)}
+    for high in sentinels[1:]:
+        extras.extend([(high, 0), (high, 3), (0, high), (high, high)])
+    parents = list(dict.fromkeys(parents + extras))
+    for index, (base, length) in enumerate(parents):
+        if index == original:
+            assert (valid, trapped) == (45, 228)
+
         end = min(length, 9)
         positions = sorted({0, 1, max(end - 1, 0), end, end + 1, maximum})
-        for pos, size in product(positions, repeat=2):
-            args = ['x' * (11 if i == maximum else i) for i in (base, length, pos, size)]
+        pairs = list(product(positions, repeat=2))
+        if index >= original and base + length <= 9:
+            for high in sentinels[1:]:
+                pairs.extend([(high, 0), (0, high), (high, high), (high, 2), (2, high)])
+        for pos, size in pairs:
+            args = ['x' * lengths.get(i, i) for i in (base, length, pos, size)]
             if base + length > 9 or pos + size > length:
                 assert checked(image, *args, status=255).stdout == b'', args
                 trapped += 1
@@ -89,7 +111,7 @@ def word_windows(image, width):
                                 for x in words[start:start + size] + words)
             assert checked(image, *args, status=size).stdout == expected, args
             valid += 1
-    assert (valid, trapped) == (45, 228)
+    assert (valid, trapped) == (365, 2913), (valid, trapped)
     return valid, trapped
 
 
@@ -105,7 +127,7 @@ def compare_tiers(cli):
         image = work / f'windows-{name}'
         checked(exe, mode, source, '-o', image)
         check_windows(image)
-    for width in (2, 4, 8):
+    for width in (1, 2, 4, 8):
         word = f'u{8 * width}'
         source.write_text(WORD_SOURCE.format(word=word))
         for name, exe, mode in compilers:

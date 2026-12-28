@@ -176,6 +176,70 @@ def immediate_forms(asm):
     print(f'asm0_immediate_encodings={len(source)}')
 
 
+def unary_and_product(asm):
+    source, code = [], bytearray()
+    # In the unary groups the ModRM reg field selects the operation.
+    # In the binary forms that same field extends through REX.R instead.
+    for i, reg in enumerate(REGS):
+        rex = 0x48 | (i >> 3)
+        for name, opcode, group in [('inc', 0xff, 0), ('dec', 0xff, 1),
+                                    ('not', 0xf7, 2), ('neg', 0xf7, 3), ('idiv', 0xf7, 7)]:
+            source.append(f'{name} {reg}')
+            code.extend([rex, opcode, 0xc0 | (group << 3) | (i & 7)])
+        for j, other in enumerate(REGS):
+            source.append(f'test {reg},{other}')
+            code.extend([rex | ((j >> 3) << 2), 0x85, 0xc0 | (j & 7) << 3 | (i & 7)])
+            source.append(f'imul {other},{reg}')
+            code.extend([rex | ((j >> 3) << 2), 0x0f, 0xaf, 0xc0 | (j & 7) << 3 | (i & 7)])
+        for value in (-2**31, -65536, -129, -128, -1, 0, 1, 127, 128, 65536, 2**31 - 1):
+            source.append(f'test {reg},{value:#x}')
+            if i == 0:
+                code.extend([rex, 0xa9])
+            else:
+                code.extend([rex, 0xf7, 0xc0 | (i & 7)])
+            code.extend(pack('<i', value))
+    assert len(source) == 768
+    assert run(asm, '\n'.join(source).encode()) == elf(code)
+    print(f'asm0_unary_test_product={len(source)}')
+
+
+def relative_fields(asm):
+    # Derive the PC for each displacement directly from its instruction
+    # length. No forward-reference map or external assembler is involved.
+    forms = [('jmp', b'\xe9'), ('call', b'\xe8')]
+    for op, condition in zip('jo jb jae je jne jbe ja js jns jl jge jle jg'.split(),
+                             (0, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15), strict=True):
+        forms.append((op, bytes([0x0f, 0x80 + condition])))
+    for i, reg in enumerate(REGS):
+        forms.append((f'lea {reg},', bytes([0x48 | (i >> 3) << 2, 0x8d, 5 | (i & 7) << 3])))
+    count = 0
+    for gap in (0, 1, 117, 118, 119, 120, 121, 122, 126, 127, 128, 129, 255, 256, 257,
+                32767, 32768, 65535, 65536):
+        # A single data region is shared by all references, so a wide
+        # displacement does not require a large source for every opcode.
+        size = sum(len(prefix) + 4 for _, prefix in forms)
+        source, code = [':left'], bytearray()
+        for name, prefix in forms:
+            source.append(f'{name} right')
+            code.extend(prefix)
+            code.extend(pack('<i', size + gap - len(code) - 4))
+        if gap:
+            source.append('"' + 'X' * gap + '"')
+            code.extend(b'X' * gap)
+        source.append(':right')
+        for name, prefix in reversed(forms):
+            source.append(f'{name} left')
+            code.extend(prefix)
+            code.extend(pack('<i', -len(code) - 4))
+        text = '\n'.join(source).encode()
+        assert run(asm, text) == elf(code), gap
+        for bad in (text.replace(b':right', b':RIGHT'), text + b' :left'):
+            assert run(asm, bad, 1) == b'', gap
+        count += 2 * len(forms)
+    assert count == 1178
+    print(f'asm0_relative_fields={count}')
+
+
 def wide_moves(asm):
     # A 32-bit destination clears the upper half. A sign-extended imm32
     # and an exact 64-bit literal require different opcodes. Compare both
@@ -342,6 +406,8 @@ if __name__ == '__main__':
         encodings(assembler)
         addressing(assembler)
         immediate_forms(assembler)
+        unary_and_product(assembler)
+        relative_fields(assembler)
         wide_moves(assembler)
         fixups(assembler)
         malformed_operands(assembler)
