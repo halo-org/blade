@@ -720,6 +720,8 @@ def mutation_cases(work, compiler, files):
              (2, 5, 31, 'constant', 133, 134, '0', 6),
              (2, 7, 33, 'swap', 221, 228, (229, 230), 1),
              (2, 7, 37, 'boundary', 214, 215, '<=', 5),
+             # Count 'b' too at the inclusive boundary: (3 xor 7) == 4.
+             (2, 12, 39, 'boundary', 403, 404, '>=', 4),
              (2, 13, 6, 'return', 425, 451, '0', 0)]
     source = [APP, GAUGE]
     listed, patches = [], []
@@ -749,8 +751,8 @@ def mutation_cases(work, compiler, files):
         out.unlink()
     assert checked(*command, *files[:2]).stdout == ''.join(listed).encode()
     assert checked(*command, '--all', *files[:2]).stdout == ''.join(patches).encode()
-    bad = checked(*command, '--index', '7', *files[:2], status=1, error=None)
-    assert not bad.stdout and bad.stderr.startswith(b"error[E001]: mutation index out of range: '7'\n")
+    bad = checked(*command, '--index', '8', *files[:2], status=1, error=None)
+    assert not bad.stdout and bad.stderr.startswith(b"error[E001]: mutation index out of range: '8'\n")
 
 
 def witness_cases(work, root):
@@ -831,7 +833,7 @@ def agent_cli_cases(tmp, root):
         assert set(work.iterdir()) == set(files)
         assert [path.read_text() for path in files] == sources
     witness_cases(tmp / 'reproduction', root)
-    print('session_tiers=2 mutation_edits=12 witness_replays=2 witness_controls=4')
+    print('session_tiers=2 mutation_edits=14 witness_replays=2 witness_controls=4')
 
 
 def test_bootstrap(samples=1):
