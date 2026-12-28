@@ -48,9 +48,11 @@
 
   (const Orbit u64 4194304)
 
-  (const Features u64 23)
+  (const Tandem u64 8388608)
 
-  (const Full u64 8388607)
+  (const Features u64 24)
+
+  (const Full u64 16777215)
 
   (struct Recipe
     (parts u64)
@@ -932,16 +934,112 @@
 
     (view-as u8 data))
 
-  (fn feature-audit ((s (ref Launch)) (file (slice u8)) (with-choices bool)) unit
-    (uses linux (write s) (read file))
+  (fn move-source ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (emit t "(module Move (export transfer) (import) (fn transfer (generic T) (")
+    (emit t
+      (if (enabled seed 64)
+        "(src (ref T)) (dst (mut-ref T)) "
+        "(dst (mut-ref T)) (src (ref T)) "))
+    (emit t "(salt u64)) u64 (uses (write dst) (read src)) ")
+    (emit t "(spec (ensures (<= result 255))) ")
+    (emit t "(set! dst.lo (^ dst.lo src.hi salt)) ")
+    (emit t "(set! dst.hi (^ (| dst.hi src.lo) dst.lo)) (u8 (^ dst.lo dst.hi))))")
+    (window t.data 0 t.used))
+
+  (fn tandem-args ((t (ref Text)) (dst u64) (src u64) (reverse bool)) unit
+    (uses (write t))
+    (bounds (stack 16384) (steps 8796093022208))
+
+    (emit t "(mix ")
+    (for i 0 2
+      (let shared (== reverse (== i 0)))
+      (let slot (if shared src dst))
+      (emit t (if shared "(ref " "(mut-ref "))
+      (cell t (/ slot 2) (enabled slot 1))
+      (emit t ") "))
+
+    unit)
+
+  (fn tandem-source ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (let dst (% seed 8))
+    (let src (% (+ dst 1 (% (/ seed 8) 7)) 8))
+    (emit t "(module Tandem (export main) (import Move) (checked-slices) ")
+    (emit t "(struct Cell (open-record) (lo u64) (hi u64)) ")
+    (emit t "(struct Pair (left Cell) (right Cell)) ")
+    (emit t "(struct Frame (a Pair) (b Pair) (c Pair) (d Pair) (sum u64)) ")
+    (emit t "(instance mix transfer Cell) (fn run ((index u64)) Frame ")
+    (emit t "(let (mut pairs) (type (array Pair 4))) ")
+    (for i 0 4
+      (emit t "(set! (at pairs ")
+      (digits t i)
+      (emit t ") (Pair ")
+      (for j 0 2
+        (let slot (+ (* i 4) (* j 2)))
+        (emit t "(Cell ")
+        (digits t (sample (+ seed slot) 5))
+        (emit t " ")
+        (digits t (sample (+ seed slot 1) 5))
+        (emit t ")"))
+
+      (emit t ")) "))
+
+    (emit t "(let first ")
+    (tandem-args t dst src (enabled seed 64))
+    (digits t seed)
+    (emit t ")) (let second ")
+    (tandem-args t src dst (enabled seed 64))
+    (emit t
+      "first)) (Frame (at pairs index) (at pairs 1) (at pairs 2) (at pairs 3) second)) ")
+    (emit t
+      "(fn main () u64 (uses linux) (bounds (stack 4096) (heap 0) (steps 32768)) ")
+    (emit t "(spec (ensures (== result 0))) (let (mut out) (type (array Frame 1))) ")
+    (emit t "(set! (at out 0) (run (if (> (argc) 1) 4 0))) ")
+    (emit t "(assert (== (write 1 (view-as u8 out)) 136)) 0))")
+    (window t.data 0 t.used))
+
+  (fn tandem-model ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 8192) (heap 136) (steps 1073741824))
+
+    (let words (view-as u64 (mmap 136)))
+    (for i 0 16
+      (set! (at words i) (sample (+ seed i) 5)))
+
+    (let a (* 2 (% seed 8)))
+    (let b (% (+ a 2 (* 2 (% (/ seed 8) 7))) 16))
+    (let (mut salt) seed)
+    (for i 0 2
+      (let dst (if (== i 0) a b))
+      (let src (if (== i 0) b a))
+      (let low (^ (at words dst) (at words (+ src 1)) salt))
+      (let combined (| (at words (+ dst 1)) (at words src)))
+      (set! (at words dst) low)
+      (set! (at words (+ dst 1)) (^ low combined))
+      (set! salt (% combined 256)))
+
+    (set! (at words 16) salt)
+    (view-as u8 words))
+
+  (fn feature-audit ((s (ref Launch)) (file (slice u8)) (clauses (slice u8))) unit
+    (uses linux (write s) (read file clauses))
     (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
 
     (mark " audit")
     (let audit (args "audit --strict --nonfunc --std" file))
     (let summary
-      (if with-choices
-        "proved_clauses=9 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"
-        "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"))
+      (join "proved_clauses="
+        (join clauses
+          " unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0")))
     (execute s (args dev audit) 0)
     (require s
       (and (exact-line s.output summary) (== (len s.errors) 0)) "feature audit")
@@ -961,6 +1059,8 @@
 
     (let image (join "@/" name))
     (let file (join image ".blade"))
+    (let paired (same name "tandem"))
+    (when paired (canonical s "@/move.blade"))
     (save (path s file) source)
     (canonical s file)
     (for tier 0 3
@@ -969,7 +1069,11 @@
       (mark mode)
       (remove (path s image))
       (let input (if (== tier 1) "@/formatted.blade" file))
-      (quiet s (args mode (args input (args "-o" image))))
+      (let files
+        (if paired
+          (if (== tier 1) (args input "@/move.blade") (args "@/move.blade" input))
+          input))
+      (quiet s (args mode (args files (args "-o" image))))
       (compare-image s image expected)
       (let (mut command) (type (slice u8) image))
       (for i 0 traps
@@ -978,7 +1082,7 @@
         (execute s command 255)
         (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "aggregate trap")))
 
-    (feature-audit s file false))
+    (feature-audit s (if paired (args "@/move.blade" file) file) (if paired "2" "1")))
 
   (fn feature-trial ((s (ref Launch)) (seed u64) (mask u64)) unit
     (uses linux (write s))
@@ -1007,7 +1111,7 @@
         (require s (has s.errors "overlapping call loans") "alias accepted")
         (no-output s (path s "@/denied"))))
 
-    (feature-audit s "@/features.blade" (enabled mask Choices))
+    (feature-audit s "@/features.blade" (if (enabled mask Choices) "9" "1"))
     (when (enabled mask Loans)
       (mark " alias audit")
       (for i 0 2
@@ -1060,7 +1164,11 @@
       (aggregate-trial s "division" (division-source seed) (division-model seed) 4))
     (when (enabled mask Orbit)
       (mark " orbit")
-      (aggregate-trial s "orbit" (orbit-source seed) (orbit-model seed) 3)))
+      (aggregate-trial s "orbit" (orbit-source seed) (orbit-model seed) 3))
+    (when (enabled mask Tandem)
+      (mark " tandem")
+      (save (path s "@/move.blade") (move-source seed))
+      (aggregate-trial s "tandem" (tandem-source seed) (tandem-model seed) 1)))
 
   (fn hex ((value u64)) (slice u8)
     (uses linux)
@@ -1088,6 +1196,8 @@
     (uses (read log))
     (bounds (stack 4096) (steps 1099511627776))
 
+    (let tandem (find log " tandem"))
+    (when (< tandem (len log)) (return (rest log tandem)))
     (let orbit (find log " orbit"))
     (when (< orbit (len log)) (return (rest log orbit)))
     (let division (find log " division"))
@@ -1129,6 +1239,9 @@
           (save (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
           (let _ (write-line 2 source)))
 
+        (when (enabled mask Tandem)
+          (save (path s "@/move.blade") (move-source run.seed))
+          (save (path s "@/tandem.blade") (tandem-source run.seed)))
         (when (enabled mask Orbit)
           (save (path s "@/orbit.blade") (orbit-source run.seed)))
         (when (enabled mask Division)
