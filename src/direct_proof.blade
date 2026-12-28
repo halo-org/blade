@@ -2154,9 +2154,31 @@
 
       (return 0)))
 
+  (fn copy-kind (params (c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 1008) (steps 140737488355328))
+
+    (body
+      (when (!= (kind c id) Tok.Name) (body (return (span-type c id))))
+      (let t (primitive (word c id)))
+      (when (and (!= t 0) (<= t ValueType.I64)) (body (return t)))
+      (let e (nominal-type c id))
+      (when (or (== e 0) (has-payload c e)) (body (return 0)))
+      (return (+ 256 e))))
+
+  (fn identity-word (params (c (ref Driver)) (ty u64)) u64
+    (uses (read c))
+    (bounds (stack 192) (steps 17179869184))
+
+    (body
+      (when (<= ty ValueType.U64) (body (return ty)))
+      (when (<= ty ValueType.I64) (body (return (+ (- ty ValueType.I8) ValueType.U8))))
+      (when (> ty 256) (body (return (span-type c (+ (- ty 256) 2)))))
+      (return 0)))
+
   (fn getter-clause (params (c (ref Driver)) (value u64) (i u64)) bool
     (uses linux (write c))
-    (bounds (stack 1480) (steps 2251799813685248))
+    (bounds (stack 1488) (steps 2251799813685248))
 
     (body
       (when (or (== value 0) (!= (kind c i) Tok.Eq)) (body (return false)))
@@ -2168,11 +2190,11 @@
       (let (mut claim) (type u64 first))
       (when (result-name c first) (body (set! claim second)))
       (let ret (after-second c c.subject))
-      (let ty (span-type c ret))
+      (let ty (copy-kind c ret))
+      (let word-type (identity-word c ty))
       (when
         (or
-          (== ty 0)
-          (> ty 5)
+          (== word-type 0)
           (!= value (+ (last-child c c.subject) 2))
           (!= (next c value) (next c c.subject))
           (and (!= (kind c value) Tok.Field) (!= (kind c value) Tok.Name))
@@ -2185,17 +2207,17 @@
       (while (< p ret)
         (decreases (- ret p))
         (body
-          (let f (getter-field c claim p false))
+          (let f (getter-field c claim p true))
           (when (!= f 0)
             (body
               (when
                 (or
-                  (!= ty (span-type c (+ f 1)))
+                  (!= ty (copy-kind c (+ f 1)))
                   (not (member-name c value f (word c p))))
                 (body
                   (proof-error c i 35)))
               (let code c.proof-code)
-              (identity-goal code ty)
+              (identity-goal code word-type)
               (return (try-replay c 5))))
           (set! p (next c p))))
 
@@ -2350,7 +2372,7 @@
 
     (body
       (let p (bound-local c name))
-      (when (!= p 0) (body (return (span-type c (+ p 1)))))
+      (when (!= p 0) (body (return (copy-kind c (+ p 1)))))
       (let text (word c name))
       (when (prefixed text "result") (body (return 0)))
       (let (mut dots) (type u64 0))
@@ -2365,7 +2387,7 @@
         (decreases (- ret arg))
         (body
           (let f (getter-field c name arg true))
-          (when (!= f 0) (body (return (span-type c (+ f 1)))))
+          (when (!= f 0) (body (return (copy-kind c (+ f 1)))))
           (set! arg (next c arg))))
 
       (return 0)))
@@ -2406,13 +2428,46 @@
 
       (return (== j stop))))
 
-  (fn replay-field (params (c (ref Driver)) (f u64) (arg u64) (rhs u64)) bool
+  (fn enum-literal (params (c (ref Driver)) (id u64) (d u64)) u64
     (uses (write c))
-    (bounds (stack 1528) (steps 2251799813685248))
+    (bounds (stack 1344) (steps 1125899906842624))
 
     (body
-      (let ty (span-type c (+ f 1)))
-      (when (or (== ty 0) (> ty ValueType.U64)) (body (return false)))
+      (when (not (value-name c id)) (body (return 0)))
+      (let parts (dotted-parts c id false))
+      (let root (& parts 0xffffffff))
+      (when (or (== parts 0) (!= (find-slot c root) 0) (!= (resolve-key c id root) d))
+        (body
+          (return 0)))
+      (let (mut j) (+ d 3))
+      (while (< j (next c d))
+        (decreases (- (next c d) j))
+        (body
+          (when (and (same c j (>> parts 32)) (== (kind c (+ j 1)) Tok.Integer))
+            (body
+              (return (+ j 1))))
+          (set! j (next c j))))
+
+      (return 0)))
+
+  (fn replay-field (params (c (ref Driver)) (f u64) (arg u64) (rhs u64)) bool
+    (uses (write c))
+    (bounds (stack 1544) (steps 2251799813685248))
+
+    (body
+      (let ty (copy-kind c (+ f 1)))
+      (let word-type (identity-word c ty))
+      (when (== word-type 0) (body (return false)))
+      (when (> ty 256)
+        (body
+          (let tag (enum-literal c rhs (- ty 256)))
+          (when (!= tag 0)
+            (body
+              (set! rhs tag)
+              (when (and (!= arg 0) (value-name c arg))
+                (body
+                  (set! arg (enum-literal c arg (- ty 256)))
+                  (when (== arg 0) (body (return false)))))))))
       (when (and (!= arg 0) (value-name c arg))
         (body
           (let name (+ rhs (u64 (== (kind c rhs) Tok.Old))))
@@ -2423,7 +2478,8 @@
               (not (result-name c name))
               (same c arg name)
               (== (copied-type c name) ty)
-              (replay-identity c ty)))))
+              (replay-identity c word-type)))))
+      (when (and (>= ty ValueType.I8) (<= ty ValueType.I64)) (body (return false)))
       (let k (kind c rhs))
       (let (mut actual) (type u64 0))
       (let (mut expected) (type u64 0))
@@ -2445,7 +2501,7 @@
             (body
               (when (!= (kind c arg) Tok.Integer) (body (return false)))
               (set! actual (number c arg))
-              (when (> actual (span-max ty)) (body (return false)))))))
+              (when (> actual (span-max word-type)) (body (return false)))))))
       (return
         (replay-constants c CheckOp.ReturnPostcondition Opcode.Equal actual actual
           expected expected))))
@@ -2537,12 +2593,7 @@
               (not (same-read c arg rhs true)))
             (body
               (return false)))
-          (let (mut ty) (type u64 (span-type c (+ f 1))))
-          (when (== ty 0)
-            (body
-              (let e (nominal-type c (+ f 1)))
-              (when (or (== e 0) (has-payload c e)) (body (return false)))
-              (set! ty (span-type c (+ e 2)))))
+          (let (mut ty) (type u64 (copy-kind c (+ f 1))))
           (when (== ty 12)
             (body
               (let p (find-parameter c (+ c.subject 2) arg))
@@ -2558,7 +2609,8 @@
                 (body
                   (return false)))
               (set! ty ValueType.U64)))
-          (when (or (== ty 0) (> ty 5) (not (replay-identity c ty)))
+          (let word-type (identity-word c ty))
+          (when (or (== word-type 0) (not (replay-identity c word-type)))
             (body
               (return false)))
           (set! arg (next c arg))
@@ -2594,7 +2646,7 @@
 
   (fn stored-field (params (c (ref Driver)) (stop u64) (claim u64) (rhs u64)) bool
     (uses (write c))
-    (bounds (stack 1640) (steps 4503599627370496))
+    (bounds (stack 1656) (steps 4503599627370496))
 
     (body
       (when (or (not (value-name c claim)) (result-name c claim)) (body (return false)))
@@ -2622,7 +2674,7 @@
 
   (fn initialized-field (params (c (ref Driver)) (value u64) (i u64)) bool
     (uses (write c))
-    (bounds (stack 1800) (steps 6755399441055744))
+    (bounds (stack 1816) (steps 6755399441055744))
 
     (body
       (when
@@ -2936,6 +2988,7 @@
                 (equal (word c i) "disjoint"))
               (and (== goal 36) (!= witness 0) (counter-clause c witness i))
               (and (== goal 35) (getter-clause c witness i))
+              (and (== goal 35) checkable (initialized-field c witness i))
               (and
                 (== goal 35)
                 (or checkable (!= (len c.evidence) 0))
