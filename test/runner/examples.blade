@@ -531,6 +531,160 @@
 
     (+ count 5))
 
+  (fn tuned-steps
+    ((s (ref Launch))
+      (directory (slice u8))
+      (entry (slice u8))
+      (native (slice u8))
+      (memory (slice u8))) u64
+    (uses linux (write s) (read directory entry native memory))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let compiler (args (compile-mode "tuned") "--nonfunc --invariants"))
+    (let (mut files) (Cursor (sources directory "" ".blade")))
+    (let (mut checks) 0)
+    (while (> (len files.data) 0)
+      (decreases (len files.data))
+      (let file (next-item (ref files)))
+      (let data (source file))
+      (let inputs (select (same file entry) native memory))
+      (let command (args compiler (changed inputs file "@/short.blade")))
+      (let (mut count) 0)
+      (for i 0 (len data.nodes)
+        (when
+          (and
+            (== (at data.nodes i kind) Tok.Fn)
+            (== (at data.nodes (+ i 2) kind) Tok.Params))
+          (lower s data i "steps")
+          (let reason (args "steps budget:" (spelling data (+ i 1))))
+          (reject s command 53 reason)
+          (require s (exact-line s.errors reason) reason)
+          (set! count (+ count 1))))
+
+      (need (== count (prefix-lines data.data "  (fn ")) file)
+      (set! checks (+ checks count)))
+
+    checks)
+
+  (fn would-block
+    ((s (ref Launch))
+      (cc (slice u8))
+      (files (slice u8))
+      (entry (slice u8))
+      (input (slice u8))
+      (before-stderr (slice u8))) u64
+    (uses linux (write s) (read cc files entry input before-stderr))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let total (select (== (len before-stderr) 0) (u64 2) (u64 3)))
+    (let adapter (load entry))
+    (let alternate (changed files entry "@/blocked.blade"))
+    (let eagain "(i64 0xfffffffffffffff5)")
+    (for i 0 total
+      (let call
+        (select
+          (== i 0) "(read 0 buf)"
+          (select (== i 1) "(write 1 msg)" "(write 2 msg)")))
+      (store s "@/blocked.blade" (changed adapter call eagain))
+      (validated s cc alternate "@/blocked")
+      (feed s "@/blocked" input 1)
+      (let prefix (select (== i 2) before-stderr ""))
+      (require s (and (same s.output prefix) (== (len s.errors) 0)) call))
+
+    total)
+
+  (fn replay-fault
+    ((s (ref Launch))
+      (cc (slice u8))
+      (files (slice u8))
+      (file (slice u8))
+      (method (slice u8))
+      (before (slice u8))
+      (after (slice u8))) unit
+    (uses linux (write s) (read cc files file method before after))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (store s "@/fault.blade" (edit-source (source file) method before after))
+    (validated s cc (changed files file "@/fault.blade") "@/fault")
+    (execute s "@/fault" 255))
+
+  (fn board-faults ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let app "examples/status_app/app.blade")
+    (let entry "src/std/entry/host_linux.blade")
+    (let replay "examples/status_app/replay.blade")
+    (let driver "examples/status_app/driver.blade")
+    (let memory (lookup groups replay))
+    (let native (lookup groups app))
+    (let (mut checks) (tuned-steps s "examples/status_app" app native memory))
+    (let crlf (hex-bytes "0d0a"))
+    (let get (swap-all "GET /status HTTP/1.1|Host: demo||" "|" crlf 3))
+    (let missing
+      (swap-all
+        "HTTP/1.1 404 Not Found|Content-Type: text/plain; charset=utf-8|X-Content-Type-Options: nosniff|Content-Security-Policy: default-src 'none'|Connection: close|Content-Length: 9||Not Found"
+        "|" crlf 7))
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/board")
+      (expect s "@/board" get missing)
+      (validated s cc memory "@/board-replay")
+      (quiet s "@/board-replay" 0)
+      (set! checks (+ checks (would-block s cc native entry get "")))
+      (replay-fault s cc memory driver "drive" "(== written size)" "(<= written size)")
+      (replay-fault s cc memory replay "interrupted" "0 cut 1" "0 cut 0")
+      (set! checks (+ checks 6)))
+
+    checks)
+
+  (fn kv-clients ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let a (open-peer s "@/kv"))
+    (let b (open-peer s "@/kv"))
+    (let crlf (hex-bytes "0d0a"))
+    (let set-key (swap-all "*3|+SET|+key|$2|" "|" crlf 4))
+    (let get (swap-all "*2|+GET|+key|" "|" crlf 3))
+    (let del (swap-all "*2|+DEL|+key|" "|" crlf 3))
+    (let ok (join "+OK" crlf))
+    (exchange s a (join set-key "A") "")
+    (exchange s b (join set-key (join "B2" crlf)) ok)
+    (exchange s a (join "1" crlf) ok)
+    (exchange s a get (swap-all "$2|A1|" "|" crlf 2))
+    (exchange s b del (join ":1" crlf))
+    (exchange s a get (swap-all "$2|A1|" "|" crlf 2))
+    (exchange s b get (join "$-1" crlf))
+    (close-peer s a 0)
+    (require s (== (len s.errors) 0) "first KV client")
+    (close-peer s b 0)
+    (require s (== (len s.errors) 0) "second KV client")
+    9)
+
+  (fn relay-clients ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let a (open-peer s "@/relay"))
+    (let b (open-peer s "@/relay"))
+    (let text (hex-bytes "8103e282ac"))
+    (let binary (hex-bytes "82026162"))
+    (exchange s a (hex-bytes "018100000000e289810000000021") (hex-bytes "8a0121"))
+    (exchange s b (hex-bytes "028100000000618981000000003f") (hex-bytes "8a013f"))
+    (exchange s a (hex-bytes "008100000000828a8000000000") "")
+    (exchange s b (hex-bytes "80810000000062") binary)
+    (exchange s a (hex-bytes "808100000000ac") text)
+    (exchange s b (hex-bytes "09810000000061") (hex-bytes "880203ea"))
+    (close-peer s b 1)
+    (require s (same s.errors binary) "fragmented Ping reached subscriber")
+    (close-peer s a 0)
+    (require s (same s.errors text) "UTF-8 across control frames")
+    8)
+
   (fn kv-linux ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -558,14 +712,16 @@
     (let entry "examples/resp_kv/linux.blade")
     (let replay "examples/resp_kv/replay.blade")
     (let core "examples/resp_kv/store.blade")
+    (let service "examples/resp_kv/service.blade")
     (let native (lookup groups entry))
     (let memory (lookup groups replay))
-    (app-audit s native "Kv" "" 8)
+    (app-audit s native "Kv" "" 11)
     (app-audit s memory "Kv"
       "KvService.serve Kv.respond Resp.resp-read Resp.resp-write Buffered.write-slice MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
-      8)
+      11)
     (let (mut count) (app-budgets s "examples/resp_kv" entry native memory))
-    (need (>= count 72) "missing KV cost controls")
+    (set! count (+ count (tuned-steps s "examples/resp_kv" entry native memory)))
+    (need (>= count 90) "missing KV cost controls")
     (let command "build/blade_rel build --nonfunc")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -588,6 +744,12 @@
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/kv")
       (kv-linux s)
+      (let ping (swap-all "*1|+PING|" "|" (hex-bytes "0d0a") 2))
+      (set! count (+ count (kv-clients s) (would-block s cc native entry ping "")))
+      (replay-fault s cc memory service "serve" "(- now first)" "(- now last)")
+      (replay-fault s cc memory core "dispatch" "(Pair (at s.args 1) (at s.args 2))"
+        "(Pair (at s.args 2) (at s.args 1))")
+      (set! count (+ count 4))
       (validated s cc memory "@/replay")
       (execute s "@/replay" 0)
       (validated s cc alternate "@/mutant")
@@ -656,10 +818,11 @@
     (let memory (lookup groups replay))
     (let closure
       "RelayService.serve Relay.reply Relay.post-size Http1.http-read Http1.http-response WebSocket.ws-read WebSocket.ws-start WebSocket.ws-write MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
-    (app-audit s native "Relay" "" 13)
-    (app-audit s memory "Relay" closure 13)
+    (app-audit s native "Relay" "" 15)
+    (app-audit s memory "Relay" closure 15)
     (let (mut count) (app-budgets s "examples/ws_relay" entry native memory))
-    (need (>= count 104) "missing relay cost controls")
+    (set! count (+ count (tuned-steps s "examples/ws_relay" entry native memory)))
+    (need (>= count 130) "missing relay cost controls")
     (let command "build/blade_rel build --nonfunc --invariants")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -680,7 +843,16 @@
       (decreases (len modes.data))
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/relay")
-      (set! count (+ count (relay-linux s)))
+      (set! count (+ count (relay-linux s) (relay-clients s)))
+      (set! count
+        (+ count
+          (would-block s cc native entry
+            (hex-bytes "81810000000041")
+            (hex-bytes "810141"))))
+      (replay-fault s cc memory service "serve" "(== e.kind WsKind.Fragment)"
+        "(== e.kind WsKind.Ping)")
+      (replay-fault s cc memory replay "main" "8a01218103e282ac" "8a01218103e282ad")
+      (set! count (+ count 4))
       (validated s cc memory "@/replay")
       (quiet s "@/replay" 0)
       (validated s cc (changed memory core "@/ping.blade") "@/mutant")
@@ -816,13 +988,15 @@
     (let core "examples/raft_kv/cluster.blade")
     (let service "examples/raft_kv/service.blade")
     (let native (lookup groups entry))
-    (let memory (lookup groups "examples/raft_kv/replay.blade"))
+    (let replay "examples/raft_kv/replay.blade")
+    (let memory (lookup groups replay))
     (let closure
-      "QuorumService.serve Quorum.step Consensus.raft-timeout Consensus.raft-propose Consensus.raft-send Consensus.raft-receive Consensus.raft-entry Resp.resp-read Resp.resp-write Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
-    (app-audit s native "Quorum" "" 9)
-    (app-audit s memory "Quorum" closure 9)
+      "QuorumService.serve Quorum.step Consensus.raft-timeout Consensus.raft-propose Consensus.raft-restart Consensus.raft-send Consensus.raft-receive Consensus.raft-entry Resp.resp-read Resp.resp-write Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
+    (app-audit s native "Quorum" "" 10)
+    (app-audit s memory "Quorum" closure 10)
     (let (mut count) (app-budgets s "examples/raft_kv" entry native memory))
-    (need (>= count 104) "missing Raft cost controls")
+    (set! count (+ count (tuned-steps s "examples/raft_kv" entry native memory)))
+    (need (>= count 140) "missing Raft cost controls")
     (let build "build/blade_rel build --nonfunc --invariants")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -849,6 +1023,15 @@
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/raft")
       (set! count (+ count (raft-pipe s)))
+      (let crlf (hex-bytes "0d0a"))
+      (set! count
+        (+ count
+          (would-block s cc native entry (join "+VOTE 1" crlf) (join "+OK" crlf))))
+      (replay-fault s cc memory replay "recovery"
+        "(when early (raft-restart (mut-ref a)))" "")
+      (replay-fault s cc memory replay "recovery" "(raft-send (ref a) 3)"
+        "(raft-send (ref a) 2)")
+      (set! count (+ count 4))
       (validated s cc memory "@/replay")
       (quiet s "@/replay" 0)
       (validated s cc (changed memory core "@/pending.blade") "@/mutant")
@@ -983,6 +1166,7 @@
     (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
     (set! checks (+ checks 6 (meter s)))
     (need (>= checks 210) "example coverage")
+    (set! checks (+ checks (board-faults s)))
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks (+ checks (raft-kv s) (example-guides s)))
