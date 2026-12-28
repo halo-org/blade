@@ -17,13 +17,11 @@
 (define pair (lambda (a b) (cons a (cons b nil))))
 (define head (lambda (x) (if (pair? x) (car x) x)))
 (define references '((ref) (mut-ref)))
-(define copy (lambda (to at from i end) (if (< i end)
-  (begin (bytes-set! to at (bytes-ref from i)) (copy to (+ at 1) from (+ i 1) end)) at)))
 (define qualify (lambda (mod name)
   (let ((a (symbol->bytes mod)) (b (symbol->bytes name)))
     (let ((out (make-bytes (+ 1 (+ (length a) (length b))))))
-      (copy out 0 a 0 (length a)) (bytes-set! out (length a) 46)
-      (copy out (+ 1 (length a)) b 0 (length b)) (read out)))))
+      (bytes-copy! out 0 a) (bytes-set! out (length a) 46)
+      (bytes-copy! out (+ 1 (length a)) b) (read out)))))
 
 ; Long unsigned literals come from read-s1 as @<digits>.
 (define digit (lambda (d) (- d (if (< d 58) 48 (if (< d 97) 55 87)))))
@@ -491,7 +489,7 @@
 ; Jump past a read-only descriptor and its NUL-terminated contents.
 (define emit-string (lambda (s skip addr)
   (le (+ addr 16) 8) (le (length s) 8)
-  (set! pc (copy image pc s 0 (length s))) (byte 0)
+  (set! pc (bytes-copy! image pc s)) (byte 0)
   (rel skip pc) (literal addr) '(slice u8)))
 ; Arguments evaluate left to right: capture the address after the jump.
 (define string-value (lambda (s) (emit-string s (jump 0xe9 1) (+ pc 0x400000))))

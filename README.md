@@ -446,7 +446,7 @@ This is a compiler API, not a command-line flag.
 Dev and Release must each reproduce themselves byte for byte. This checks
 reproducibility, not correctness.
 
-Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,907 bytes.
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 7,046 bytes.
 
 ```sh
 ./check.sh --built build >build/audit.txt

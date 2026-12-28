@@ -640,14 +640,14 @@
     jb stack_error
     call kind
     cmp r11, 2  # PAIR
-    db 0x74 db 110  # rel8 je application
+    db 0x74 db 112  # rel8 je application
     cmp r11, 4  # SYMBOL
-    db 0x75 db 87  # rel8 jne literal
+    db 0x75 db 89  # rel8 jne literal
     call lookup
-    db 0x73 db 55  # rel8 jae Lglobal
+    db 0x73 db 57  # rel8 jae Lglobal
     test rdx, rdx
-    db 0x75 db 16  # rel8 jne Lfree
-    db 0x41 db 0xb3 db 4  # emit local
+    db 0x75 db 18  # rel8 jne Lfree
+    movb r11, [r10-8]  # OP_local or OP_captured_local
 :emit_index
     call emit
     movb [r15], rcx
@@ -732,7 +732,7 @@
     cmp rax, 255
     ja arity_error
     test rcx, rcx
-    db 0x74 db 104  # rel8 je Lindirect
+    db 0x74 db 110  # rel8 je Lindirect
     lea r11, arity
     add r11, rcx
     db 0x41 db 0x3a db 0x43 db 0xf3  # cmp al,[r11-13] (arity)
@@ -742,11 +742,13 @@
     mov r11, r15
     sub r11, rsi
     cmp r11, 2
-    db 0x74 db 38  # rel8 je unary_local
+    db 0x74 db 44  # rel8 je unary_local
     cmp r11, 11
-    db 0x75 db 58  # rel8 jne ordinary
+    db 0x75 db 64  # rel8 jne ordinary
     db 0x80 db 0x7e db 2 db 1  # cmp byte [rsi+2],const
-    db 0x75 db 52  # rel8 jne ordinary
+    db 0x75 db 58  # rel8 jne ordinary
+    cmp rcx, 19
+    db 0x74 db 38  # rel8 je fuse_local
     db 0xf6 db 0x46 db 3 db 1  # test byte [rsi+3],1 (fixnum)
     db 0x75 db 46  # rel8 jne ordinary
     cmp rcx, 13
@@ -807,7 +809,7 @@
     call operand
     pop rcx
     pop rdx
-    db 0x41 db 0xb3 db 55  # emit assign
+    db 0x41 db 0xb3 db 62  # emit assign
     jmp emit_slot
 :Lif
     call take
@@ -855,7 +857,7 @@
     movb rax, [rsi+1]
     db 0x3a db 0x46 db 21  # cmp al,[rsi+21]
     db 0x75 db 3  # rel8 jne plain_else
-    db 0xc6 db 6 db 66  # mov byte [rsi], LT_GUARD
+    db 0xc6 db 6 db 67  # mov byte [rsi], LT_GUARD
 :plain_else
     call last
 :tail_expr
@@ -930,8 +932,14 @@
     mov rdx, rbp
     call reader_pair
     mov rbp, rax
+# All bytecode branches within a function go forward. Before the first
+# nested lambda the current frame cannot have been captured, so emit
+# direct slot reads. Once we return to the parent it may need unboxing.
+# Reuse the read-s1 selector while compiling; neither opcode is 59.
+    db 0x41 db 0xc6 db 0x42 db 0xf8 db 4  # mov byte [r10-8],OP_local
     mov rdx, 1
     call Lbegin
+    db 0x41 db 0xc6 db 0x42 db 0xf8 db 63  # mov byte [r10-8],OP_captured_local
     db 0x41 db 0xb3 db 12  # emit ret
     call emit
     mov rbp, [rbp+15]
@@ -1128,11 +1136,11 @@
     movb rax, [r15]
     inc r15
     db 0x3c db 4  # cmp al,OP_local
-    db 0x74 db 109  # rel8 je do_local
+    db 0x74 db 96  # rel8 je do_local
     db 0x3c db 2  # cmp al,OP_get
     db 0x74 db 201  # rel8 je do_get
     db 0x3c db 1  # cmp al,OP_const
-    db 0x74 db 91  # rel8 je do_const
+    db 0x74 db 40  # rel8 je do_const
     db 0x41 db 0xff db 0x24 db 0xc2  # jmp [r10+rax*8]
 :unbound
     call fatal
@@ -1142,42 +1150,28 @@
     mov rdi, [r15]
     add r15, 8
     jmp store_slot
-# Ordinary calls use raw stack slots. Only captured locals are boxed,
-# once per frame slot, so closures and set! share the same location.
-# r15 points to the slot index; boxes still reflect capture and set!.
-:slot_kind
-    movb rdi, [r15]
-    inc r15
-    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
-:slot_value
-    mov r11, rax
-    and r11, 1
-    db 0x74 db 28  # rel8 je slot_ready
-    db 0x48 db 0x3d dd 512  # cmp rax,512
-    db 0x72 db 20  # rel8 jb slot_ready
-    movb r11, [rax-1]
-    cmp r11, 12
-    db 0x75 db 9  # rel8 jne slot_ready
-    mov rax, [rax+7]
-    jmp kind
-:slot_ready
-    ret
 :do_const
     mov rax, [r15]
     add r15, 8
-    db 0xeb db 36  # rel8 jmp push_or_return
-:do_local
-# Plain local loads need only unbox a captured slot, not return a kind.
+    db 0xeb db 51  # rel8 jmp push_or_return
+# A previous lambda might have captured the frame. Its branch might
+# also have been skipped, leaving the slot unboxed.
+:captured_local
     movb rdi, [r15]
     inc r15
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     db 0xa8 db 1  # test al,1
-    db 0x74 db 19  # rel8 je push_or_return
+    db 0x74 db 34  # rel8 je push_or_return
     cmp rax, 512
-    db 0x72 db 10  # rel8 jb push_or_return
+    db 0x72 db 25  # rel8 jb push_or_return
     db 0x80 db 0x78 db 0xff db 12  # cmp byte [rax-1],BOX
-    db 0x75 db 4  # rel8 jne push_or_return
+    db 0x75 db 19  # rel8 jne push_or_return
     mov rax, [rax+7]
+    db 0xeb db 13  # rel8 jmp push_or_return
+:do_local
+    movb rdi, [r15]
+    inc r15
+    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
 :push_or_return
     db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
     je return_value
@@ -1185,15 +1179,33 @@
 :local_car
 :local_cdr
     mov rdx, rax  # adjacent opcodes 68 and 69
-    call slot_kind
-    cmp r11, 2
-    jne type_error
+    movb rdi, [r15]
+    inc r15
+    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     and rdx, 1
+# Sequences like (car (cdr xs)) can keep each checked pair in RAX.
+:pair_chain
+    call require_pair
     db 0x48 db 0x8b db 0x44 db 0xd0 db 7  # mov rax,[rax+rdx*8+7]
-    db 0xeb db 212  # rel8 jmp push_or_return
+    movb rdx, [r15]
+    sub rdx, 21
+    cmp rdx, 1
+    db 0x77 db 196  # rel8 ja push_or_return
+    inc r15
+    db 0xeb db 226  # rel8 jmp pair_chain
+:local_equal
 :local_predicate
     mov rdx, rax
-    call slot_kind
+    movb rdi, [r15]
+    inc r15
+    db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
+    call kind
+    cmp rdx, 66  # EQ_LOCAL
+    db 0x75 db 13  # rel8 jne classify
+    mov rcx, [r15+1]
+    add r15, 9
+    cmp rax, rcx
+    db 0xeb db 23  # rel8 jmp predicate
 :classify
     cmp rdx, 71
     db 0x74 db 13  # rel8 je test_pair
@@ -1234,17 +1246,12 @@
 :local_no
     mov rax, 3
     db 0xeb db 244  # rel8 jmp local_result_done
-:math_box
-    call slot_value
-    test r11, r11
-    jne type_error
-    db 0xeb db 65  # rel8 jmp math_ready
 :math_other
     cmp rdx, 60  # ADD_LOCAL; otherwise LT_LOCAL or LT_GUARD
     db 0x75 db 11  # rel8 jne lt_ready
     add rax, rcx
     jo arithmetic
-    db 0xeb db 71  # rel8 jmp local_result
+    db 0xeb db 75  # rel8 jmp local_result
 :lt_ready
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
     db 0x75 db 18  # rel8 jne lt_value
@@ -1252,25 +1259,24 @@
     cmp rax, rcx
     jge do_jmp
     add r15, 8
-    db 0xeb db 177  # rel8 jmp resume
+    db 0xeb db 193  # rel8 jmp resume
 :lt_value
     cmp rax, rcx
-    db 0x7c db 177  # rel8 jl local_yes
-    db 0xeb db 185  # rel8 jmp local_no
+    db 0x7c db 193  # rel8 jl local_yes
+    db 0xeb db 201  # rel8 jmp local_no
 # All three local arithmetic operations take the same slot and fixnum
-# immediate. Only an odd operand needs the slower box check.
+# immediate. Odd values are never fixnums.
 :local_math
 :local_lt
     mov rdx, rax
     movb rdi, [r15]
     db 0x49 db 0x8b db 0x44 db 0xfe db 8  # mov rax,[r14+rdi*8+8]
     db 0xa8 db 1  # test al, 1
-    db 0x75 db 175  # rel8 jne math_box
-:math_ready
+    jne type_error
     mov rcx, [r15+2]
     add r15, 10
     cmp rdx, 61  # SUB_LOCAL
-    db 0x75 db 177  # rel8 jne math_other
+    db 0x75 db 173  # rel8 jne math_other
     sub rax, rcx
     jo arithmetic
 # A unary call frequently consumes a freshly computed argument.
@@ -1295,7 +1301,7 @@
     cmp rsp, [r10-80]
     jb stack_error
     add r15, 2
-    db 0x80 db 0x7a db 1 db 66  # cmp byte [rdx+1],LT_GUARD
+    db 0x80 db 0x7a db 1 db 67  # cmp byte [rdx+1],LT_GUARD
     db 0x75 db 10  # rel8 jne call_enter
 # With one argument, the guarded slot is necessarily 0. A true
 # comparison returns the argument without constructing a frame.
@@ -1533,22 +1539,22 @@
 :do_gt
     call numbers
     db 0x7f db 84  # rel8 jg Lyes
-    db 0xeb db 87  # rel8 jmp Lno
+    db 0xeb db 106  # rel8 jmp Lno
 :do_le
     call numbers
     db 0x7e db 75  # rel8 jle Lyes
-    db 0xeb db 78  # rel8 jmp Lno
+    db 0xeb db 97  # rel8 jmp Lno
 :do_ge
     call numbers
     db 0x7d db 66  # rel8 jge Lyes
-    db 0xeb db 69  # rel8 jmp Lno
+    db 0xeb db 88  # rel8 jmp Lno
 :do_not
     db 0x49 db 0x83 db 0x7d db 0xf8 db 3  # cmp qword [r13-8],FALSE
     db 0xeb db 55  # rel8 jmp eq_result
 :do_lt
     call numbers
     db 0x7c db 50  # rel8 jl Lyes
-    db 0xeb db 53  # rel8 jmp Lno
+    db 0xeb db 72  # rel8 jmp Lno
 :do_equal
     sub r13, 8
     mov rax, [r13]
@@ -1572,13 +1578,27 @@
 :is_kind
     call top_kind
     cmp r11, rdx
+# A following JF consumes the predicate immediately. Leave the value
+# stack at the same height as if the boolean had been pushed and popped.
 :eq_result
-    db 0x75 db 5  # rel8 jne Lno
+    db 0x75 db 24  # rel8 jne Lno
 :Lyes
+    db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
+    db 0x75 db 13  # rel8 jne true_value
+    sub r13, 8
+    add r15, 9
+    jmp next
+:true_value
     db 0x6a db 5  # push TRUE
     pop rax
-    db 0xeb db 46  # rel8 jmp value_done
+    db 0xeb db 65  # rel8 jmp value_done
 :Lno
+    db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
+    db 0x75 db 13  # rel8 jne false_value
+    sub r13, 8
+    mov r15, [r15+1]
+    jmp next
+:false_value
     db 0x6a db 3  # push FALSE
     pop rax
     db 0xeb db 41  # rel8 jmp value_done
@@ -1727,6 +1747,26 @@
     db 0x74 db 206  # rel8 je store_result
     mov rcx, [rcx+15]
     db 0xeb db 213  # rel8 jmp assq_more
+# (bytes-copy! dst offset src) returns offset+length. Aliasing is
+# harmless: an entire self-copy fits only at offset zero.
+:do_copy
+    sub r13, 16
+    call top_byte_length
+    mov rdi, rax
+    mov rdx, rcx
+    mov rax, [r13+8]
+    call byte_length
+    db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
+    mov rax, [r13]
+    shr rax, 1
+    jb type_error
+    db 0x48 db 0x8d db 0x7c db 7 db 7  # lea rdi,[rdi+rax+7]
+    add rax, rcx
+    cmp rax, rdx
+    ja bounds
+    db 0xf3 db 0xa4  # rep movsb
+    add rax, rax
+    db 0xeb db 134  # rel8 jmp store_result
 :do_beq
     sub r13, 8
     call top_byte_length
@@ -2208,11 +2248,11 @@
     db 1 db 1 db 1 db 1 db 1 db 1 db 2 db 3  # 24
     db 1 db 2 db 3 db 1 db 1 db 2 db 1 db 1  # 32
     db 1 db 1 db 0 db 2 db 2 db 2 db 1 db 2  # 40
-    db 2 db 1 db 3 db 2 db 1 db 1 db 1 db 0  # 48
+    db 2 db 1 db 3 db 2 db 1 db 1 db 1 db 3  # 48
     db 1 db 4 db 2 db 1  # 56
 :builtins
 # Sequential opcodes from 13. A zero prefix resets the opcode for
-# aliases and the gap at 55. Two zero bytes terminate the list.
+# aliases. Two zero bytes terminate the list.
     "+" db 0  # 13
     "-" db 0  # 14
     "*" db 0  # 15
@@ -2258,7 +2298,8 @@
     db 0 db 19 "eq?" db 0  # 19
     db 0 db 19 "==" db 0  # 19
     db 0 db 35 "vector-len" db 0  # 35
-    db 0 db 56 "symbol-slot" db 0  # 56
+    db 0 db 55 "bytes-copy!" db 0  # 55
+    "symbol-slot" db 0  # 56
     "store-le!" db 0  # 57
     "assq" db 0  # 58
     "read-s1" db 0  # 59
@@ -2327,21 +2368,21 @@
     jmp do_all  # 52 read-all-from-bytes
     jmp do_error  # 53 error
     jmp do_symbytes  # 54 symbol->bytes
-    jmp do_assign  # 55 lexical assignment
+    jmp do_copy  # 55 bytes-copy!
     jmp do_slot  # 56 symbol-slot
     jmp do_store_le  # 57 store-le!
     jmp do_assq  # 58 assq
     jmp do_all  # 59 read-s1
-# Compiler-only local superinstructions. The primitive number plus 47
-# selects a handler, except that 66 is a separately marked guard.
+# Fused local operations use the primitive opcode plus 47. Slots for
+# unfused operations also hold assignment, capture and the LT guard.
     jmp local_math  # 60 +
     jmp local_math  # 61 -
-    jmp syntax      # 62 unused
-    jmp syntax      # 63 unused
+    jmp do_assign   # 62 lexical assignment
+    jmp captured_local  # 63 possibly boxed local
     jmp syntax      # 64 unused
     jmp local_lt    # 65 <
-    jmp local_lt    # 66 guarded <
-    jmp syntax      # 67 unused
+    jmp local_equal # 66 =
+    jmp local_lt    # 67 guarded <
     jmp local_car   # 68 car
     jmp local_cdr   # 69 cdr
     jmp local_predicate  # 70 null?
