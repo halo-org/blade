@@ -1,7 +1,7 @@
 (module QuorumReplay
   (pure)
   (export main)
-  (import Host MemHost QuorumService)
+  (import Host MemHost QuorumService Quorum Consensus)
 
   (struct Timeline
     (clock FakeClock)
@@ -23,7 +23,7 @@
 
   (fn exchange ((m (ref Memory)) (t (ref Timeline))) u64
     (uses (write m t))
-    (bounds (stack 3624) (heap 0) (steps 1517809748059))
+    (bounds (stack 3624) (heap 0) (steps 1471815522568))
 
     (handle (serve)
       (with Console (state m)
@@ -67,7 +67,7 @@
       (plan Schedule)
       (status u64)) unit
     (uses (read script answers audit plan))
-    (bounds (stack 4048) (heap 0) (steps 1517809756332))
+    (bounds (stack 4048) (heap 0) (steps 1471815530841))
 
     (let (mut out) (type (array u8 130)))
     (let (mut log) (type (array u8 18)))
@@ -120,7 +120,7 @@
     ((script (slice u8)) (answers (slice u8)) (audit (slice u8)) (p Peers) (chunk u64))
     unit
     (uses (read script answers audit p))
-    (bounds (stack 4672) (heap 0) (steps 1517809800224))
+    (bounds (stack 4672) (heap 0) (steps 1471815574733))
 
     (let (mut input) (type (array u8 256)))
     (let (mut out) (type (array u8 128)))
@@ -136,7 +136,7 @@
 
   (fn partitions ((p Peers) (chunk u64)) unit
     (uses (read p))
-    (bounds (stack 4728) (heap 0) (steps 6071239200925))
+    (bounds (stack 4728) (heap 0) (steps 5887262298961))
 
     (scenario
       "+VOTE @|+PUT @ x 42|+CUT @|+PUT @ x 99|+GET @ x|+VOTE %|+PUT % x 7|+GET @ x|+GET ? x|+CUT 0|+SYNC %|+GET @ x|+GET % x|+GET ? x|"
@@ -156,7 +156,7 @@
       "C0+\nS@+\nG?:\nG?:\n" p chunk))
 
   (fn transfers ((chunk u64)) unit
-    (bounds (stack 4768) (heap 0) (steps 69819248821747))
+    (bounds (stack 4768) (heap 0) (steps 67703514449161))
 
     (let peers (Peers 49 50 51))
     (let (mut input) (type (array u8 64)))
@@ -194,14 +194,14 @@
 
   (fn reject ((text (slice u8)) (chunk u64)) unit
     (uses (read text))
-    (bounds (stack 4264) (heap 0) (steps 1517809770975))
+    (bounds (stack 4264) (heap 0) (steps 1471815545484))
 
     (let (mut input) (type (array u8 64)))
     (let n (wire input text (Peers 49 50 51)))
     (run (window input 0 n) "" "" (Schedule chunk 128 16 0 32 false) 1))
 
   (fn invalid ((chunk u64)) unit
-    (bounds (stack 4928) (heap 0) (steps 24284956306402))
+    (bounds (stack 4928) (heap 0) (steps 23549048698546))
 
     (reject "+VOTE 0|" chunk)
     (reject "+SYNC 4|" chunk)
@@ -221,8 +221,89 @@
     (run long "" "" (Schedule chunk 128 16 0 32 false) 1)
     (run "" "" "" (Schedule chunk 128 16 0 32 false) 0))
 
+  (fn decision
+    ((a (mut-ref Replica))
+      (b (mut-ref Replica))
+      (c (mut-ref Replica))
+      (route (mut-ref Route))
+      (command (slice u8))
+      (answer (slice u8))) unit
+    (uses (write a b c route) (read command answer))
+    (bounds (stack 1784) (heap 0) (steps 45912993256))
+
+    (let (mut out) (type (array u8 16)))
+    (let (mut want) (type (array u8 16)))
+    (let n (step a b c route command out))
+    (assert (== n (wire want answer (Peers 49 50 51))))
+    (for i 0 16
+      (invariant (<= i 16))
+      (assert (== (at out i) (at want i))))
+
+    unit)
+
+  (fn recovery ((early bool)) unit
+    (bounds (stack 3224) (heap 0) (steps 596868914918))
+
+    (let (mut la) (type (array Entry 8)))
+    (let (mut lb) (type (array Entry 8)))
+    (let (mut lc) (type (array Entry 8)))
+    (let (mut ma) (type (array u64 3)))
+    (let (mut mb) (type (array u64 3)))
+    (let (mut mc) (type (array u64 3)))
+    (let (mut a) (type Replica (raft-init 1 la ma)))
+    (let (mut b) (type Replica (raft-init 2 lb mb)))
+    (let (mut c) (type Replica (raft-init 3 lc mc)))
+    (let (mut route) (type Route (Route 0 0 0)))
+    (assert (raft-timeout (mut-ref a)))
+    (assert (raft-timeout (mut-ref b)))
+    (assert (raft-timeout (mut-ref c)))
+    (let vote (raft-send (ref a) 3))
+    (raft-restart (mut-ref c))
+    (let refused (raft-receive (mut-ref c) vote))
+    (assert (and (== refused.kind VoteReply) (== refused.ok 0)))
+    (let _ (raft-receive (mut-ref a) refused))
+    (let split (raft-status (ref a)))
+    (assert (and (== split.role Candidate) (== split.term 1)))
+    (let saved (raft-status (ref c)))
+    (assert (and (== saved.vote 3) (== saved.role Follower)))
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "VOTE 1" "+OK|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "PUT 1 x 5" "+OK|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "CUT 1" "+OK|")
+    (decision
+      (mut-ref a)
+      (mut-ref b)
+      (mut-ref c)
+      (mut-ref route) "PUT 1 x 9" "-PENDING|")
+    (let stale (raft-send (ref a) 2))
+    (assert (and (== stale.kind AppendEntries) (== stale.index 1) (== stale.term 2)))
+    (when early (raft-restart (mut-ref a)))
+    (let pending (raft-status (ref a)))
+    (assert (and (== pending.commit 1) (== pending.used 2)))
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "GET 1 x" ":5|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "VOTE 2" "+OK|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "PUT 2 x 7" "+OK|")
+    (when (not early) (raft-restart (mut-ref a)))
+    (decision
+      (mut-ref a)
+      (mut-ref b)
+      (mut-ref c)
+      (mut-ref route) "PUT 1 x 8" "-FOLLOWER|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "CUT 0" "+OK|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "SYNC 2" "+OK|")
+    (let rejected (raft-receive (mut-ref b) stale))
+    (assert
+      (and (== rejected.kind AppendReply) (== rejected.ok 0) (== rejected.term 3)))
+    (raft-restart (mut-ref a))
+    (raft-restart (mut-ref b))
+    (raft-restart (mut-ref c))
+    (let repaired (raft-entry (ref a) 1))
+    (assert (== repaired.term 3))
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "GET 1 x" ":7|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "GET 2 x" ":7|")
+    (decision (mut-ref a) (mut-ref b) (mut-ref c) (mut-ref route) "GET 3 x" ":7|"))
+
   (fn main () u64
-    (bounds (stack 5008) (heap 0) (steps 2088506245341608))
+    (bounds (stack 5008) (heap 0) (steps 2026411928895834))
     (spec
       (ensures (== result 0)))
 
@@ -236,4 +317,6 @@
         (partitions (Peers a b c) chunk)
         (partitions (Peers a c b) chunk)))
 
+    (recovery true)
+    (recovery false)
     0))
