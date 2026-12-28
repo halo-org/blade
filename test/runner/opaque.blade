@@ -222,6 +222,49 @@
     (need (and (== counts.programs 55) (== counts.rejections 122)) "authority coverage")
     (return counts))
 
+  (fn field-aliases
+    ((s (ref Launch))
+      (sealed (slice u8))
+      (plain (slice u8))
+      (owner (slice u8))
+      (name (slice u8))
+      (setup (slice u8))
+      (member (slice u8))
+      (counts (ref AuthorityCounts))) unit
+    (uses linux (write s counts) (read sealed plain owner name setup member))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let source (load "test/runner/fixtures/field_alias.in"))
+    (let imported (replacement source "$owner" owner))
+    (let typed (replacement imported "$type" name))
+    (let client (replacement typed "$setup" setup))
+    (let file "@/loan.blade")
+    (let positive (replacement client "$access" "(set! copy snapshot)"))
+    (save (path s file) positive)
+    (for i 0 3
+      (let mode (select (== i 0) "dev" "build"))
+      (let cc (select (== i 2) "build/blade1 build" (compile-mode mode)))
+      (compare-images s (args cc "--nonfunc --invariants") sealed plain file)
+      (verify-both s "@/sealed" 0)
+      (execute s "@/sealed" 0)
+      (set! counts.programs (+ counts.programs 1)))
+
+    (let (mut probes)
+      (Cursor
+        "(let leaked loan.$field)|(let leaked snapshot.$field)|(let alias (ref copy)) (let leaked alias.$field)|(set! copy.$field 1)"))
+    (for i 0 4
+      (let leak (replacement (split (ref probes) 124) "$field" member))
+      (save (path s file) (replacement client "$access" leak))
+      (let (mut modes) (Cursor "dev build release"))
+      (for j 0 3
+        (let cc (compile-mode (next-item (ref modes))))
+        (build-image s (args cc (args plain file)) "@/allowed")
+        (reject s (args cc (args sealed file)) 23 "private record representation")
+        (require s (has s.errors (path s file)) name)
+        (set! counts.rejections (+ counts.rejections 1))))
+
+    (need (== (len probes.data) 0) "private field probes"))
+
   (fn opaque ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
@@ -229,6 +272,7 @@
     (let (mut rows) (type Cursor (Cursor (load "test/runner/fixtures/opaque.cases"))))
     (let (mut images) (type u64 0))
     (let (mut rejected) (predictor-boundary s))
+    (let (mut loans) (type AuthorityCounts))
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
       (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
@@ -247,6 +291,7 @@
       (let sealed (args row.data lib))
       (let plain (args row.data "@/open.blade"))
       (save (path s "@/open.blade") (opened (load lib) name hidden))
+      (field-aliases s sealed plain owner name setup member (ref loans))
       (set! rejected
         (+ rejected (private-record s sealed plain owner name setup member ctor view)))
       (let (mut modes) (type Cursor (Cursor "dev build release")))
@@ -257,6 +302,9 @@
         (set! images (+ images 1))))
 
     (need (and (== images 48) (== rejected 267)) "opaque suite coverage")
+    (need
+      (and (== loans.programs 48) (== loans.rejections 192)) "private field coverage")
     (let matrix (authority s))
-    (count-field "opaque_controls=" (+ rejected matrix.rejections))
-    (return (count-field "opaque_images=" (+ images (* 2 matrix.programs))))))
+    (count-field "opaque_controls=" (+ rejected matrix.rejections loans.rejections))
+    (return
+      (count-field "opaque_images=" (+ images loans.programs (* 2 matrix.programs))))))
