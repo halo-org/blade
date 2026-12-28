@@ -301,6 +301,7 @@
 
       (let (mut prose) (Cursor doc))
       (let (mut source) (load "test/runner/readme.template"))
+      (let (mut shell) (type (slice u8) "\n"))
       (let (mut blocks) 0)
       (let (mut files) 0)
       (while (> (len prose.data) 0)
@@ -311,12 +312,22 @@
             (body
               (need (has prose.data "`") "unterminated README code")
               (let text (split (ref prose) 96))
-              (if (or (starts text "lisp\n") (starts text "(count-if "))
+              (if (starts text "lisp\n")
                 (body
-                  (let block (rest text (select (starts text "lisp\n") 5 0)))
+                  (let block (rest text 5))
                   (set! blocks (+ blocks 1))
                   (set! source (replacement source (join "$" (number blocks)) block)))
                 (body
+                  (when (starts text "sh\n")
+                    (body
+                      (set! shell (join shell (rest text 3)))))
+                  (when
+                    (or
+                      (starts text "build/")
+                      (starts text "./")
+                      (starts text "printf "))
+                    (body
+                      (set! shell (join shell (join text "\n")))))
                   (set! files (+ files (guide-files text)))))))))
 
       (need (and (== blocks 9) (>= files 20)) "README code coverage")
@@ -326,13 +337,27 @@
         "@/guide")
       (verify-both s "@/guide" 0)
       (quiet s "@/guide" 0)
-      (return (+ blocks files))))
+      (need (has doc "`1 2 10`") "README word count")
+      (return (+ (+ blocks files) (guide-commands s shell)))))
 
-  (fn guide-commands (params (s (ref Launch)) (doc (slice u8))) u64
-    (uses linux (write s) (read doc))
+  (fn covered (params (remaining (ref Cursor)) (cmd (slice u8))) unit
+    (uses linux (write remaining) (read cmd))
+    (bounds (stack 16384) (heap 4194304) (steps 144115188075855872))
+
+    (body
+      (set! remaining.data
+        (replacement remaining.data (join "\n" (join cmd "\n")) "\n"))
+      unit))
+
+  (fn guide-commands (params (s (ref Launch)) (shell (slice u8))) u64
+    (uses linux (write s) (read shell))
     (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
 
     (body
+      (let (mut pending) (Cursor shell))
+      (let todo (ref pending))
+      (covered todo "./bootstrap.sh build")
+      (covered todo "./test.sh --cli")
       (let (mut commands) (Cursor (load "test/runner/readme.commands")))
       (let (mut n) 0)
       (while (> (len commands.data) 0)
@@ -341,39 +366,65 @@
           (let (mut line) (Cursor (split (ref commands) 10)))
           (let expected (split (ref line) 124))
           (let cmd line.data)
-          (need (or (exact-line doc cmd) (has doc (join "`" (join cmd "`")))) cmd)
-          (execute s cmd 0)
-          (require s (has s.output expected) expected)
+          (covered todo cmd)
+          (if (== (len expected) 0)
+            (body
+              (quiet s cmd 0))
+            (body
+              (execute s cmd 0)
+              (require s (has s.output expected) expected)))
+          (when (starts cmd "build/blade_rel mutate --index ")
+            (body
+              (write-file s "@/guide-mutant.blade" s.output)))
           (set! n (+ n 1))))
 
-      (need (>= n 9) "missing README commands")
-      (let wc "build/blade_rel build --nonfunc --std=LinuxHost examples/wc.blade")
-      (let ordered "build/blade_rel build --nonfunc --std test/property/ordered.blade")
-      (need (exact-line doc (args wc "-o build/wc")) wc)
-      (need (exact-line doc "build/blade_rel verify build/wc") "README verify")
-      (need (exact-line doc "printf 'red green\\n' | build/wc") "README input")
-      (need (has doc "`printf 'red\\rgreen\\n' | build/wc`") "README carriage return")
-      (need (has doc "`1 2 10`") "README word count")
-      (build-image s wc "@/guide-wc")
+      (need (>= n 19) "missing README commands")
+      (let wc "build/blade_rel build --nonfunc --std=LinuxHost")
+      (covered todo (args wc "examples/wc.blade -o build/wc"))
+      (covered todo "build/blade_rel verify build/wc")
+      (covered todo "printf 'red green\\n' | build/wc")
+      (covered todo "printf 'red\\rgreen\\n' | build/wc")
+      (build-image s (args wc "examples/wc.blade") "@/guide-wc")
       (verify-both s "@/guide-wc" 0)
+      (let input (join "red" (join (hex-bytes "0d") "green\n")))
       (compare-fed s "@/guide-wc" 0 "red green\n" "1 2 10\n")
-      (compare-fed s "@/guide-wc" 0
-        (join "red" (join (hex-bytes "0d") "green\n")) "1 2 10\n")
-      (need (exact-line doc (args ordered "-o build/ordered")) ordered)
-      (need (exact-line doc "build/ordered --hex 7f5b") "README ordered replay")
+      (compare-fed s "@/guide-wc" 0 input "1 2 10\n")
+      (build-image s (args wc "@/guide-mutant.blade") "@/guide-mutant")
+      (compare-fed s "@/guide-mutant" 0 "red green\n" "1 2 10\n")
+      (compare-fed s "@/guide-mutant" 0 input "1 1 10\n")
+      (let bits "build/blade_rel build --nonfunc --std test/property/model.blade")
+      (covered todo (args bits "-o build/bits"))
+      (covered todo "build/bits --seed 2")
+      (build-image s bits "@/guide-bits")
+      (quiet s "@/guide-bits --seed 2" 0)
+      (let ordered "build/blade_rel build --nonfunc --std test/property/ordered.blade")
+      (covered todo (args ordered "-o build/ordered"))
+      (covered todo "build/ordered --hex 7f5b")
       (build-image s ordered "@/guide-ordered")
       (quiet s "@/guide-ordered --hex 7f5b" 0)
       (quiet s "@/guide-ordered --hex -" 0)
       (let cert
         "build/blade_rel build --certificate=build/probe.btv test/blade/nonfunc/entry.blade")
-      (need (exact-line doc (args cert "-o build/probe")) cert)
+      (covered todo (args cert "-o build/probe"))
       (build-image s (replacement cert "build/probe.btv" "@/guide.btv") "@/guide-probe")
       (fresh s (path s "@/guide.btv"))
       (quiet s "@/guide-probe" 0)
       (let trace "build/blade_rel trace --std=LinuxHost examples/wc.blade")
-      (need (exact-line doc (args trace "-o build/wc-trace")) trace)
+      (covered todo (args trace "-o build/wc-trace"))
       (build-image s trace "@/guide-trace")
-      (return (+ n 9))))
+      (let session "build/blade_rel session examples/meter/*.blade")
+      (covered todo
+        (args "printf '(build)\\n(build)\\n(quit)\\n' |"
+          (args session "-o build/counter")))
+      (let meter
+        (replacement session "examples/meter/*.blade" (module-files "examples/meter")))
+      (compare-fed s
+        (args meter "-o @/guide-counter") 0 "(build)\n(build)\n(quit)\n"
+        "(ok rebuilt)\n(ok unchanged)\n")
+      (verify-both s "@/guide-counter" 0)
+      (quiet s "@/guide-counter" 0)
+      (need (same pending.data "\n") pending.data)
+      (return (+ n 13))))
 
   (fn native-commands (params (s (ref Launch))) unit
     (uses linux (write s))
@@ -397,7 +448,6 @@
       (let doc (load "README.md"))
       (add-checks t (guide-links doc))
       (add-checks t (guide-snippets s doc))
-      (add-checks t (guide-commands s doc))
       (need (>= t.controls 165) "CLI control coverage")
       (metric "cli checks=" t.checks)
       (metric " controls=" t.controls)
