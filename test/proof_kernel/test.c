@@ -151,6 +151,109 @@ static void check_rup_orders(void) {
     printf("rup_orders_valid=%u rup_orders_invalid=%u\n",valid,invalid);
 }
 
+/* A entails B and C, both are needed to derive D, then D entails E.
+   With E false this set is minimally inconsistent. A proper hint prefix
+   must expose exactly one new variable per clause. The last one conflicts.
+   Flipping any one premise literal leaves a countermodel. */
+static void check_fork(void) {
+    const Clause rows[] = {{1,0},{2,1},{4,1},{8,6},{16,8}};
+    Goal g = {.atoms=5, .hyps=5};
+    for (unsigned i=0; i<5; ++i) g.atom[i].op=PROP;
+    size_t before=negatives, valid=0;
+    for (unsigned sign=0; sign<32; ++sign) {
+        for (unsigned i=0; i<5; ++i) {
+            unsigned flip=(rows[i].pos | rows[i].neg) & sign;
+            g.hyp[i]=(Clause){rows[i].pos ^ flip,rows[i].neg ^ flip};
+        }
+        g.goal=(Clause){16 & ~sign,16 & sign};
+        for (unsigned order=0; order<120; ++order) {
+            uint8_t p[]={HYP,0,HYP,0,HYP,0,HYP,0,HYP,0,RUP,5,1,sign & 16 ? NEG|4 : 4};
+            unsigned seen=16, rank=order, ids[]={0,1,2,3,4};
+            int ok=1;
+            for (unsigned n=5; n; --n) {
+                unsigned k=rank%n, id=ids[k];
+                ids[k]=ids[n-1]; rank/=n;
+                p[2*(5-n)+1]=id;
+                unsigned fresh=(rows[id].pos | rows[id].neg) & ~seen;
+                if (n>1 && (!fresh || (fresh & (fresh-1)))) ok=0;
+                seen |= fresh;
+            }
+            if (!ok) { REJECT(g,p); continue; }
+            CHECK(VERIFY(g,p)==6);
+            ++valid;
+            for (unsigned i=0; i<5; ++i) {
+                Clause saved=g.hyp[i];
+                for (unsigned v=1; v<32; v*=2) if (v & (saved.pos | saved.neg)) {
+                    g.hyp[i]=(Clause){saved.pos ^ v,saved.neg ^ v};
+                    REJECT(g,p);
+                }
+                g.hyp[i]=saved;
+            }
+        }
+    }
+    CHECK(valid==32*16 && negatives-before==32*(120-16)+10*valid);
+}
+
+/* The only possible common endpoint is x=t. The second inequality
+   excludes it by one unit. Encode either side as an integer negation. */
+static void check_intervals(void) {
+    const int32_t limits[]={INT32_MIN/255,0,INT32_MAX/255};
+    const int scales[]={1,127,128,254,255};
+    size_t before=negatives, valid=0;
+    for (unsigned axis=1; axis<=2*DIM; ++axis)
+    for (size_t i=0; i<COUNT(limits); ++i)
+    for (size_t j=0; j<COUNT(scales); ++j)
+    for (unsigned signs=0; signs<4; ++signs) {
+        int32_t t=limits[i], a=255, b=scales[j];
+        Goal g={.atoms=2,.hyps=2,.atom={GE(-a*t), GE(b*t-1)},.hyp={{1,0},{2,0}}};
+        g.atom[0].linear[axis]=a;
+        g.atom[1].linear[axis]=-b;
+        for (unsigned k=0; k<2; ++k) if (signs & POS(k)) {
+            g.hyp[k]=(Clause){0,POS(k)};
+            g.atom[k].linear[0]=-1-g.atom[k].linear[0];
+            g.atom[k].linear[axis]*=-1;
+        }
+        uint8_t p[]={HYP,0,HYP,1,FARKAS,FALSE,2,b,a};
+        CHECK(VERIFY(g,p)==3);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[7],b-1),EDIT(p[8],a-1),EDIT(p[6],1),EDIT(p[6],3));
+        /* A free neighboring coordinate permits both inequalities. */
+        unsigned other=axis%(2*DIM)+1;
+        for (unsigned k=0; k<2; ++k) {
+            g.atom[k].linear[other]=1; REJECT(g,p);
+            g.atom[k].linear[other]=-1; REJECT(g,p);
+            g.atom[k].linear[other]=0;
+        }
+        g.atom[1].linear[0] += signs & 2 ? -1 : 1;
+        REJECT(g,p);
+    }
+    CHECK(valid==360 && negatives-before==9*valid);
+}
+
+/* Instantiate x in a DAG of repeated x+x or xs++xs expressions. Each
+   incoming edge must target the same substituted child, even on a node
+   that is shared at every level. Keep all edited terms well sorted. */
+static void check_shared_instances(void) {
+    const uint8_t proof[]={REFL,0,INST,1,0,1};
+    size_t before=negatives, valid=0;
+    for (unsigned type=NAT; type<=LIST; ++type) {
+        Goal g={.atoms=2,.goal={2,0},.obj={{.op=type},{.op=type}}};
+        for (unsigned i=2; i<MAX; i+=2) {
+            unsigned op=type==NAT ? PLUS : CAT;
+            g.obj[i]=(Object){op,i-2,i-2};
+            g.obj[i+1]=(Object){op,i-1,i-1};
+            g.objects=i+2;
+            g.atom[0]=(Atom)E(i,i);
+            g.atom[1]=(Atom)E(i+1,i+1);
+            CHECK(VERIFY(g,proof)==2);
+            ++valid;
+            for (unsigned j=3; j<=i+1; j+=2)
+                BAD_FIELDS(g,proof,EDIT(g.obj[j].arg,j-3),EDIT(g.obj[j].symbol,j-3));
+        }
+    }
+    CHECK(valid==30 && negatives-before==480);
+}
+
 static void check_arithmetic(void) {
     Goal g = arithmetic;
     g.atom[2].linear[0] = -1; REJECT(g,bounds); /* equality is not strict */
@@ -495,6 +598,9 @@ int main(int argc, char **argv) {
     check_rup_orders();
     check_order_cycles();
     CHECK(negatives == before + 128*(720-32) + 3*8 && prefixes == cuts + 8*14);
+    check_fork();
+    check_intervals();
+    check_shared_instances();
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
