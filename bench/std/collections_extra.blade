@@ -1,0 +1,142 @@
+(module CollectionBench
+  (export main)
+  (import NativeHost Host FdIo Bytes BTrees ByteRings Slab)
+
+  (fn mix ((hash u64) (word u64)) u64
+    (* (^ hash word) 1099511628211))
+
+  (fn churn () u64
+    (let (mut pool) (type (array u64 560)))
+    (let (mut tree) (type BTree (btree-init pool)))
+    (let (mut hash) (type u64 1))
+    (for round 0 256
+      (for i 0 128
+        (let id (& (+ (* i 61) round) 127))
+        (let key (* id 0x9e3779b97f4a7c15))
+        (assert (btree-insert (mut-ref tree) key (+ id round))))
+
+      (for i 0 256
+        (let id (& (+ (* i 173) round) 255))
+        (let row (btree-get (ref tree) (* id 0x9e3779b97f4a7c15)))
+        (assert (== row.found (< id 128)))
+        (set! hash (mix hash (^ row.key row.value))))
+
+      (for i 0 128
+        (let id (& (+ (* i 43) round) 127))
+        (assert (btree-remove (mut-ref tree) (* id 0x9e3779b97f4a7c15))))
+
+      (assert (== (btree-len (ref tree)) 0)))
+
+    hash)
+
+  (fn ranges () u64
+    (let (mut pool) (type (array u64 560)))
+    (let (mut tree) (type BTree (btree-init pool)))
+    (let (mut keys) (type (array u64 16)))
+    (let (mut values) (type (array u64 16)))
+    (for i 0 128
+      (let id (& (* i 29) 127))
+      (assert (btree-insert (mut-ref tree) (+ (* id 2) 1) i)))
+
+    (let (mut hash) (type u64 1))
+    (for query 0 32768
+      (let lo (% (* query 79) 225))
+      (let first (btree-lower-bound (ref tree) lo))
+      (let n (btree-range (ref tree) lo (+ lo 31) keys values))
+      (assert (== n 16))
+      (assert (and first.found (== first.key (at keys 0))))
+      (let index (& query 15))
+      (set! hash (mix hash (+ (* (at keys index) 128) (at values index)))))
+
+    hash)
+
+  (fn singles () u64
+    (let (mut storage) (type (array u8 257)))
+    (let (mut ring) (type ByteRing (ring-init storage)))
+    (let (mut hash) (type u64 1))
+    (for round 0 8192
+      (for i 0 47
+        (assert (== (ring-push-byte (mut-ref ring) (u8 (+ round i))) 1)))
+
+      (assert (== (ring-peek (ref ring) 46) (u8 (+ round 46))))
+      (for i 0 47
+        (set! hash (mix hash (ring-pop-byte (mut-ref ring))))))
+
+    (assert (== (ring-len (ref ring)) 0))
+    hash)
+
+  (fn blocks () u64
+    (let (mut storage) (type (array u8 509)))
+    (let (mut ring) (type ByteRing (ring-init storage)))
+    (let (mut input) (type (array u8 127)))
+    (let (mut output) (type (array u8 127)))
+    (for i 0 127
+      (set! (at input i) (u8 (* 37 i))))
+
+    (let (mut hash) (type u64 1))
+    (for block 0 32768
+      (let index (% block 127))
+      (set! (at input index) (u8 block))
+      (assert (== (ring-write (mut-ref ring) input) 127))
+      (assert (== (ring-read (mut-ref ring) output) 127))
+      (set! hash (mix hash (+ (* (u64 (at output index)) 256) (at output 0)))))
+
+    hash)
+
+  (fn pages () u64
+    (let (mut slab) (type Slab (slab_init)))
+    (for i 0 64
+      (assert (== (payload (slab_alloc (mut-ref slab)) Allocated) i)))
+
+    (let (mut hash) (type u64 1))
+    (for round 0 16384
+      (for i 0 32
+        (let page (& (+ (* i 13) round) 63))
+        (assert (slab_free (mut-ref slab) page)))
+
+      (for i 0 32
+        (let page (payload (slab_alloc (mut-ref slab)) Allocated))
+        (set! hash (mix hash page)))
+
+      (assert (is (slab_alloc (mut-ref slab)) Full)))
+
+    hash)
+
+  (fn measure
+    ((name (slice u8)) (units u64) (start u64) (hash u64) (expected u64) (check bool))
+    unit
+    (uses linux (read name))
+
+    (let stop (linux-ns))
+    (assert (write-str 1 name))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (not check)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    (assert (== hash expected))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (<= result 1)))
+
+    (let check (and (== (argc) 2) (equal-bytes (argv 1) "--check")))
+    (when (and (not check) (!= (argc) 1)) (return 1))
+    (measure "btree-ops" (* 256 512) (linux-ns) (churn) 0x65b8c675f0fb2361 check)
+    (measure "btree-ranges" 32768 (linux-ns) (ranges) 0x56ad4aeb93f1fc70 check)
+    (measure "ring-single-bytes"
+      (* 8192 47)
+      (linux-ns)
+      (singles) 0x66f5d0795166c001 check)
+    (measure "ring-block-bytes"
+      (* 32768 127)
+      (linux-ns)
+      (blocks) 0xf9f5c02d265043c2 check)
+    (measure "slab-ops" (+ 64 (* 16384 65)) (linux-ns) (pages) 0x6cfc4111c4598801 check)
+    0))

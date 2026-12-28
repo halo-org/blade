@@ -555,18 +555,18 @@ def witness_cases(work, root):
 
     plus = bytering.index('+ cursor', write)
 
-    ring = (f'fast: SURVIVED 55 src/std/collections/bytering.blade:{location(bytering, read + 1)}:'
+    ring = (f'fast: SURVIVED 58 src/std/collections/bytering.blade:{location(bytering, read + 1)}:'
             'omit-store (set! cursor (+ cursor 1)) -> <omit>\n')
     fifo = (ring + 'witness seed=0x2 observation=10 original=0 mutant=1 model=0 '
             'initial=empty,capacity:3 trace: push 1 push 0 read 2\n'
-            'replay: ./test.sh --witness bytering 55 --replay 2\n')
-    tree = (f'fast: SURVIVED 204 src/std/collections/btree.blade:{location(btree, start)}:'
+            'replay: ./test.sh --witness bytering 58 --replay 2\n')
+    tree = (f'fast: SURVIVED 208 src/std/collections/btree.blade:{location(btree, start)}:'
             'constant 0 -> 1\n'
             'witness seed=0x2 observation=389 original=7 mutant=8 model=7 initial=empty trace: '
             'put 11=0 put 6=0 put 12=0 put 10=0 put 4=0 put 2=0 put 3=0 put 9=0 put 8=0 '
             'put 13=0 put 7=0 put 1=0 put 16=0 put 5=0 put 14=0 put 0=0 remove 0 put 7=0\n'
-            'replay: ./test.sh --witness btree 204 --replay 2\n')
-    for model, index, expected in [('bytering', '55', fifo), ('btree', '204', tree)]:
+            'replay: ./test.sh --witness btree 208 --replay 2\n')
+    for model, index, expected in [('bytering', '58', fifo), ('btree', '208', tree)]:
         check(model, f'{model} {index}', expected)
         check(model + '-replay', f'{model} {index} --replay 2', expected)
         src = ROOT / 'src/std/collections' / f'{model}.blade'
@@ -574,12 +574,12 @@ def witness_cases(work, root):
         assert changed == mutants[model].encode()
         assert changed == (work / (model + '-replay') / 'mutant.blade').read_bytes()
         assert forms(changed) == forms(checked(compiler, 'mutate', '--index', index, src).stdout)
-    check('miss', 'bytering 55 --replay 1', ring + 'no distinguishing input in seeded search\n', 1)
-    check('trap', 'bytering 45',
-          f'fast: SURVIVED 45 src/std/collections/bytering.blade:{location(bytering, plus)}:'
+    check('miss', 'bytering 58 --replay 1', ring + 'no distinguishing input in seeded search\n', 1)
+    check('trap', 'bytering 48',
+          f'fast: SURVIVED 48 src/std/collections/bytering.blade:{location(bytering, plus)}:'
           'arithmetic (+ cursor 1) -> (- cursor 1)\ntrap during property search; no semantic witness\n', 1)
     check('zero', 'bytering 0', '', 1, b'invalid mutation index\n')
-    check('bad', 'bytering 55 --replay x', '', 1,
+    check('bad', 'bytering 58 --replay x', '', 1,
           b'./test.sh --witness [bytering|btree INDEX [--replay HEX]]\n')
 
 
