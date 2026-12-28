@@ -487,6 +487,125 @@
     (return
       (confirm c (same original (sources dir "" "")) "no implicit manifest sidecars")))
 
+  (const tunes (slice u8) "scalar base128 index wide lanes packed")
+
+  (fn variants ((c (ref Fixture)) (template (slice u8)) (names (slice u8)) (stride u64))
+    unit
+    (uses linux (read c template names))
+    (bounds (stack 65536) (heap 33554432) (steps 1152921504606846976))
+
+    (let pattern (load (file c template)))
+    (let (mut input) (type Cursor (Cursor names)))
+    (let (mut value) (type u64 0))
+    (while (> (len input.data) 0)
+      (decreases (len input.data))
+      (let path (file c (join (next-item (ref input)) ".blade")))
+      (save path (replacement pattern "$1" (number value)))
+      (set! value (+ value stride)))
+
+    (return unit))
+
+  (fn active-source ((c (ref Fixture)) (module-name (slice u8)) (stem (slice u8))) unit
+    (uses linux (write c) (read module-name stem))
+    (bounds (stack 32768) (heap 8388608) (steps 144115188075855872))
+
+    (let target (file c (join stem ".blade")))
+    (let line (args (args "source" module-name) target))
+    (return (confirm c (exact-line c.s.output line) line)))
+
+  (fn isolate-tunes
+    ((c (ref Fixture))
+      (cc (slice u8))
+      (opts (slice u8))
+      (selected (slice u8))
+      (original (slice u8))) unit
+    (uses linux (write c) (read cc opts selected original))
+    (bounds (stack 131072) (heap 67108864) (steps 2305843009213693952))
+
+    (let (mut input) (type Cursor (Cursor tunes)))
+    (let cmd (quoted (args cc (args "audit --status" (args manifest opts)))))
+    (for i 0 6
+      (let name (next-item (ref input)))
+      (let path (file c (join name ".blade")))
+      (let valid (load path))
+      (let ok (args "(return" (join (number (* i 8)) ")")))
+      (save path (replacement valid ok "(return 41)"))
+      (if (same name selected)
+        (body
+          (execute c.s cmd 6)
+          (require c.s
+            (and (has c.s.errors "Unproved VC: ensures tune: <=") (has c.s.errors path))
+            name)
+          (set! c.controls (+ c.controls 1)))
+        (body
+          (execute c.s cmd 0)
+          (confirm c
+            (same original c.s.output) "inactive implementation affected audit")))
+      (save path valid))
+
+    (return unit))
+
+  (fn cross-targets ((c (ref Fixture)) (cc (slice u8))) (slice u8)
+    (uses linux (write c) (read cc))
+    (bounds (stack 262144) (heap 268435456) (steps 9223372036854775808))
+
+    (let s c.s)
+    (let status (args cc (args "audit --status" manifest)))
+    (execute s (quoted (args cc (args "check" (args manifest "--all-rows")))) 0)
+    (execute s (quoted (args status "--all-rows")) 0)
+    (let all (join s.output ""))
+    (confirm c (== (prefix-lines all "row ") 8) "complete target matrix")
+    (let (mut combined) (type (slice u8) ""))
+    (let (mut rows) (type Cursor (Cursor (load (file c "matrix")))))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (type Cursor (Cursor (split (ref rows) 10))))
+      (let header (split (ref row) 124))
+      (let action (split (ref row) 124))
+      (let tier (split (ref row) 124))
+      (let tune (split (ref row) 124))
+      (let options (split (ref row) 124))
+      (let opts (args "--row" (window header 0 (find header " "))))
+      (execute s (quoted (args status opts)) 0)
+      (let report (join s.output ""))
+      (set! combined (join combined report))
+      (confirm c (exact-line report (args "row" header)) header)
+      (confirm c (== (prefix-lines report "source ") 4) "target source count")
+      (active-source c "Cross" "cross")
+      (active-source c "Tier" tier)
+      (active-source c "Tune" tune)
+      (active-source c "Options" options)
+      (confirm c (== (lines report "ensures [proved] (<= result 7)") 1) tier)
+      (confirm c (== (lines report "ensures [proved] (<= result 40)") 1) tune)
+      (confirm c (== (lines report "ensures [proved] (<= result 192)") 1) options)
+      (isolate-tunes c cc opts tune report)
+      (let files (args manifest (args opts (args "-o" bin))))
+      (remove (file c "bin"))
+      (if (same action "-")
+        (body
+          (execute s (quoted (args cc (args "build" files))) 4)
+          (require s (has s.errors "unsupported manifest build target") header)
+          (no-output s (file c "bin"))
+          (set! c.controls (+ c.controls 1)))
+        (body
+          (execute s (quoted (args cc (args action files))) 0)
+          (confirm c (== (invoke s (quoted bin) false) (decimal row.data)) header))))
+
+    (confirm c (same all combined) "target row order")
+    (return all))
+
+  (fn platform-matrix ((c (ref Fixture))) unit
+    (uses linux (write c))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (fixtures c.s "test/conditional/cross.sources")
+    (variants c "tier-template" "local record native mobile browser" 1)
+    (variants c "tune-template" tunes 8)
+    (variants c "options-template" "single pair both fallback" 64)
+    (let report (cross-targets c dev))
+    (let second (cross-targets c release))
+    (return (confirm c (same report second) "target status across compilers")))
+
   (fn conditional ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -509,5 +628,9 @@
     (set! c.dir (join dir "/"))
     (profiles c)
     (need (and (== c.checks 162) (== c.controls 116)) "profile matrix")
+    (platform-matrix c)
+    (set! c.dir (join (path s "@/plans") "/"))
+    (bad-plans c "test/conditional/hidden.cases")
+    (need (and (== c.checks 399) (== c.controls 172)) "target and feature matrix")
     (count-field "manifest_checks=" c.checks)
     (return (count-field "manifest_controls=" c.controls))))
