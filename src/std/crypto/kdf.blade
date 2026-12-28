@@ -3,12 +3,14 @@
     hkdf-sha512)
   (import Hmac Sha256 Sha512)
 
+  (const IpadXorOpad u8 0x6a)
+
   (const PadAndDigestBits u64 768)
 
   (fn accumulate ((key (array u8 64)) (iterations u64) (block (array u8 32))) unit
     (ct)
     (uses (read key) (write block))
-    (bounds (stack 912) (heap 0) (steps 395472535827))
+    (bounds (stack 912) (heap 0) (steps 389130748557))
 
     (let (mut inner) (type (array u32 8)))
     (let (mut outer) (type (array u32 8)))
@@ -36,12 +38,18 @@
     ((password (slice u8)) (salt (slice u8)) (iterations u64) (out (mut-slice u8))) bool
     (ct)
     (uses (read password salt) (write out))
-    (bounds (stack 2264) (heap 0) (steps 101249138003334))
+    (bounds (stack 2264) (heap 0) (steps 99625640471864))
     (spec
       (requires
         (public (len password) (len salt) iterations (len out))
         (disjoint out password salt))
       (ensures
+        (implies result (!= iterations 0))
+        (implies result (<= iterations 16777216))
+        (implies result (!= (len out) 0))
+        (implies result (<= (len out) 8192))
+        (implies result (<= (len salt) 1024))
+        (implies result (<= (len password) 65536))
         (== result
           (and
             (and (<= (len password) 65536) (<= (len salt) 1024))
@@ -63,7 +71,7 @@
       (body
         (digest password block)
         (for i 0 32
-          (invariant (<= (+ i 32) (len key)) (<= i (len block)))
+          (invariant (<= (* i 8) 256) (<= (+ i 32) (len key)) (<= i (len block)))
           (set! (at key i) (at block i))))
       (body
         (for i 0 64
@@ -74,27 +82,27 @@
       (invariant (<= i size))
       (set! (at message i) (at salt i)))
 
-    (for i 0 256
-      (invariant (<= i 256))
-      (let offset (* 32 i))
-      (when (>= offset (len out)) (return true))
+    (let blocks (u64 (>> (+ (len out) 31) 5)))
+    (assert (<= blocks 256))
+    (for i 0 blocks
+      (invariant (<= i blocks))
       (for j 0 4
-        (invariant (<= (* 8 j) 32))
-        (set! (at message (+ size j)) (u8 (>> (+ i 1) (* 8 (- 3 j))))))
+        (invariant (<= j 4) (<= (* 8 j) 32))
+        (set! (at message (+ size (- 3 j))) (u8 (>> (+ i 1) (* 8 j)))))
 
       (hmac-sha256 key (window message 0 (+ size 4)) block)
       (when (>= iterations 2) (accumulate key iterations block))
       (for j 0 32
         (invariant (<= j 32))
-        (let pos (+ offset j))
-        (when (< pos (len out)) (set! (at out pos) (at block j)))))
+        (when (< (+ (* 32 i) j) (len out))
+          (set! (at out (+ (* 32 i) j)) (at block j)))))
 
     (return true))
 
   (fn hmac-sha512 ((key (slice u8)) (message (slice u8)) (out (mut-slice u8))) bool
     (ct)
     (uses (read key message) (write out))
-    (bounds (stack 1376) (heap 0) (steps 3411680579245))
+    (bounds (stack 1376) (heap 0) (steps 3411680578989))
     (spec
       (requires (public-lengths key message out) (disjoint out key message))
       (ensures
@@ -124,14 +132,14 @@
     (assert (sha512-prefixed pad message inner))
     (for i 0 128
       (invariant (<= i (len pad)))
-      (set! (at pad i) (^ (at pad i) (^ 0x36 0x5c))))
+      (set! (at pad i) (^ (at pad i) IpadXorOpad)))
 
     (return (sha512-prefixed pad inner out)))
 
   (fn hkdf-extract-sha512 ((salt (slice u8)) (ikm (slice u8)) (prk (mut-slice u8))) bool
     (ct)
     (uses (read salt ikm) (write prk))
-    (bounds (stack 1440) (heap 0) (steps 3411680579251))
+    (bounds (stack 1440) (heap 0) (steps 3411680578995))
     (spec
       (requires (public-lengths salt ikm prk) (disjoint prk salt ikm))
       (ensures
@@ -146,10 +154,13 @@
   (fn hkdf-expand-sha512 ((prk (slice u8)) (info (slice u8)) (out (mut-slice u8))) bool
     (ct)
     (uses (read prk info) (write out))
-    (bounds (stack 2696) (heap 0) (steps 581122924803445))
+    (bounds (stack 2696) (heap 0) (steps 581122924786118))
     (spec
       (requires (public-lengths prk info out) (disjoint out prk info))
       (ensures
+        (implies result (and (>= (len prk) 64) (<= (len prk) 4294967295)))
+        (implies result (<= (len out) 16320))
+        (implies result (<= (len info) 1024))
         (== result
           (and
             (and (>= (len prk) 64) (<= (len prk) 4294967295))
@@ -175,18 +186,21 @@
       (invariant (<= i size))
       (set! (at message (+ 64 i)) (at info i)))
 
-    (for i 0 255
-      (invariant (<= i 255))
+    (let blocks (u64 (>> (+ (len out) 63) 6)))
+    (assert (<= blocks 255))
+    (for i 0 blocks
+      (invariant (<= i blocks))
       (let offset (* 64 i))
-      (when (>= offset (len out)) (return true))
-      (let start (select (== i 0) (u64 64) (u64 0)))
       (set! (at message (+ 64 size)) (u8 (+ i 1)))
-      (assert (sha512-prefixed ipad (window message start (- (+ size 65) start)) inner))
+      (assert
+        (sha512-prefixed ipad
+          (window message
+            (select (== i 0) (u64 64) (u64 0))
+            (- (+ size 65) (select (== i 0) (u64 64) (u64 0)))) inner))
       (assert (sha512-prefixed opad inner (window message 0 64)))
       (for j 0 64
         (invariant (<= j 64))
-        (let pos (+ offset j))
-        (when (< pos (len out)) (set! (at out pos) (at message j)))))
+        (when (< (+ offset j) (len out)) (set! (at out (+ offset j)) (at message j)))))
 
     (return true))
 
@@ -207,7 +221,7 @@
     ((salt (slice u8)) (ikm (slice u8)) (info (slice u8)) (out (mut-slice u8))) bool
     (ct)
     (uses (read salt ikm info) (write out))
-    (bounds (stack 2856) (heap 0) (steps 584534605382716))
+    (bounds (stack 2856) (heap 0) (steps 584534605365133))
     (spec
       (requires (public-lengths salt ikm info out) (disjoint out salt ikm info))
       (ensures
@@ -246,7 +260,7 @@
   (fn finish-digest ((prefix (array u32 8)) (data (array u8 64))) unit
     (ct)
     (uses (read prefix) (write data))
-    (bounds (stack 648) (heap 0) (steps 11464))
+    (bounds (stack 648) (heap 0) (steps 11275))
 
     (let (mut state) (type (array u32 8)))
     (for i 0 8
@@ -254,8 +268,10 @@
       (set! (at state i) (at prefix i)))
 
     (compress state data)
-    (for i 0 32
-      (invariant (<= i 32) (<= (>> i 2) 8))
-      (set! (at data i) (u8 (>> (at state (>> i 2)) (* 8 (- 3 (& i 3)))))))
+    (for i 16 32
+      (invariant (>= i 16) (<= i 32) (<= (>> i 2) 8))
+      (let shift (* 8 (- 3 (& i 3))))
+      (set! (at data i) (>> (at state (>> i 2)) shift))
+      (set! (at data (- i 16)) (>> (at state (- (>> i 2) 4)) shift)))
 
     (return unit)))
