@@ -1,5 +1,7 @@
 #include "../simd_dot.c"
 #include "cases.h"
+#include <float.h>
+#include <math.h>
 
 enum { prefix = 10000, suffix = 97 };
 _Static_assert(sizeof(float) == 4, "f32 inputs");
@@ -48,5 +50,30 @@ int main(int argc, char **argv) {
         expected += a[j] * b[j];
     }
     exercise(expected);
+    /* Fixed-size kernel: vary the active suffix across SIMD groups and
+       reduction lanes. Powers of two keep the reference order-independent. */
+    memset(a, 0, prefix * sizeof *a);
+    memset(b, 0, prefix * sizeof *b);
+    const int widths[] = {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, suffix};
+    for (unsigned i = 0; i < sizeof widths / sizeof *widths; ++i) {
+        expected = 0;
+        for (int j = 1; j <= suffix; ++j) {
+            a[count - j] = j <= widths[i] ? (float)j : 0;
+            b[count - j] = j % 2 ? 0.125f : -0.25f;
+            expected += a[count - j] * b[count - j];
+        }
+        exercise(expected);
+    }
+    memset(a + count - suffix, 0, suffix * sizeof *a);
+    a[lanes - 1] = FLT_MAX;
+    b[lanes - 1] = 1;
+    exercise(FLT_MAX);
+    b[lanes - 1] = 2;
+    exercise(INFINITY);
+    b[lanes - 1] = -2;
+    exercise(-INFINITY);
+    a[lanes - 1] = FLT_MIN;
+    b[lanes - 1] = 0.5f;
+    exercise(FLT_MIN / 2);
     finish_cases();
 }

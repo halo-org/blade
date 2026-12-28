@@ -3,8 +3,8 @@
 
 _Static_assert(sizeof(node) == 16, "four u32 fields");
 
-static void exercise(void) {
-    feed(source, size);
+static void exercise(size_t bytes) {
+    feed(source + size - bytes, bytes);
     run();
     check(cursor == size && used <= size, "parse extent");
     for (uint32_t i = 1; i <= used; ++i) {
@@ -23,12 +23,57 @@ static void exercise(void) {
     observe(ast, (used + 1) * sizeof *ast);
 }
 
+/* Keep malformed cases in separate processes. The C parser reports the
+   first error via check(), whereas read_all leaves the reader reset. */
+static void malformed(const char *name) {
+    const char *text = NULL;
+    if (!strcmp(name, "close")) text = "(ok);)\n)";
+    if (!strcmp(name, "list")) text = "(a(b) ; )";
+    if (!strcmp(name, "depth")) text = "(((((((((((((((((x";
+    if (!strcmp(name, "string")) text = "(x) \"still open";
+    if (!strcmp(name, "escape")) text = "\"trailing\\";
+    if (!strcmp(name, "quote")) text = "\"escaped\\\"";
+    check(text != NULL, "unknown error case");
+    memset(source, ' ', size);
+    memcpy(source + size - strlen(text), text, strlen(text));
+    feed(source, sizeof source);
+    finish_cases();
+    run();
+}
+
+static void boundaries(void) {
+    /* Each forest ends on the final byte. Alternate odd and even runs of
+       backslashes before quotes, including a quote that starts a sibling. */
+    for (unsigned depth = 0; depth <= 16; ++depth) {
+        size_t p = size;
+        memset(source, '\n', size);
+        memset(source + (p -= depth), ')', depth);
+        for (unsigned n = 0; n <= 32; ++n) {
+            source[--p] = '"';
+            if (n % 2) source[--p] = '"';
+            memset(source + (p -= n), '\\', n);
+            source[--p] = '"';
+        }
+        memset(source + (p -= depth), '(', depth);
+        const char *comment = "; (ignore)\";\\\n";
+        memcpy(source + p - strlen(comment), comment, strlen(comment));
+        check(size - p + strlen(comment) <= 1024, "forest exceeds suffix");
+        exercise(1024);
+        check(used == depth + 33 && ast[depth ? 1 : used].end == size, "EOF forest");
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3) {
+        begin_cases(2, argv);
+        malformed(argv[2]);
+        return 0;
+    }
     begin_cases(argc, argv);
     const char *text = "; skip\n(f (g) () \"a;)\\\"b\") x";
     memset(source, ' ', size);
     memcpy(source, text, strlen(text));
-    exercise();
+    exercise(size);
     check(cursor == size && used == 7, "parse length");
     check(ast[0].first == 1 && ast[1].next == 7 && !ast[7].next, "siblings");
     check(ast[1].first == 2 && ast[2].next == 3 && ast[3].first == 4, "nesting");
@@ -37,7 +82,7 @@ int main(int argc, char **argv) {
 
     memset(source, '\t', size);
     memcpy(source + size - 6, ";(skip", 6);
-    exercise();
+    exercise(size);
     check(!used && !ast[0].first, "comment at EOF");
 
     /* The native parser has sixteen open-list slots. Mix lists up to that
@@ -59,7 +104,8 @@ int main(int argc, char **argv) {
         pos += depth;
     }
     memcpy(source + size - 4, "last", 4);
-    exercise();
+    exercise(size);
     check(used > 16 && ast[used].start == size - 4 && ast[used].end == size, "last atom");
+    boundaries();
     finish_cases();
 }

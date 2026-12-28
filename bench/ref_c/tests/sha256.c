@@ -25,6 +25,13 @@ int main(int argc, char **argv) {
         {65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
         {119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"},
         {120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"},
+        {127, "c57e9278af78fa3cab38667bef4ce29d783787a2f731d4e12200270f0c32320a"},
+        {128, "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"},
+        {129, "c12cb024a2e5551cca0e08fce8f1c5e314555cc3fef6329ee994a3db752166ae"},
+        {191, "311834ddbafe20677dddbf9f4beb2b5b0b9e6ee97dddb70fce4e8f62c1b7518d"},
+        {192, "7cee24628d290c16183532716cc5a8a889bc951b4b0a1507c32b8e29cee01052"},
+        {193, "33f93a9879ef18f9779150b2dbace6f8cc17b29e1af6be4e1048fc647489f1c2"},
+        {4097, "4e369b5618643c3abddd027b650bfa54810be3b418028a7c9d82299a59d008e8"},
         {1000000, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
@@ -46,5 +53,22 @@ int main(int argc, char **argv) {
     feed(input + size - span, span);
     run();
     observe(digest, sizeof digest);
+    /* Compare all eight words for binary messages at every possible
+       padding offset, with non-aligned starts in the C implementation. */
+    const uint32_t longer[] = {511, 512, 513, 4095, 4096, 4097, 8191, 8192, 8193};
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        for (unsigned i = 0; i < 258 + sizeof longer / sizeof *longer; ++i) {
+            uint32_t n = i < 258 ? i : longer[i - 258];
+            uint8_t *msg = input + i % 64;
+            for (unsigned j = 0; j < n; ++j) {
+                uint8_t patterns[] = {0, 255, 'a', (uint8_t)j, (uint8_t)random64(&seed)};
+                msg[j] = patterns[mode];
+            }
+            feed(&n, sizeof n);
+            feed(msg, n);
+            sha256(digest, msg, n);
+            observe(digest, sizeof digest);
+        }
+    }
     finish_cases();
 }
