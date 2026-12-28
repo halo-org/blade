@@ -7,6 +7,7 @@ import re
 from select import select
 import shutil
 from statistics import median
+from struct import pack
 import subprocess
 from time import perf_counter_ns
 
@@ -289,6 +290,54 @@ def encoding_cases(tmp, root):
     run(probe, expected=3 + 7 + 3 * ord('1'))
     run(probe, 'a', expected=255)
     run(probe, 'a', 'b', expected=255)
+
+
+def quotient_cases(tmp, root):
+    # Keep the dividend dynamic so folding cannot substitute for the
+    # checked power-of-two lowering. Include both imm32 mask boundaries.
+    shifts = [1, 2, 7, 8, 15, 16, 31, 32, 33, 62, 63]
+    probes = [(width, 1 << k) for width in (32, 64) for k in shifts if k < width]
+    writes = []
+    for width, divisor in probes:
+        for op in ('/', '%'):
+            expr = f'({op} (u{width} x) {divisor})'
+            writes.append(f'(set! (at dst {len(writes)}) (u64 {expr}))')
+    size = len(writes) + 1
+    source = tmp / 'quotients.blade'
+    source.write_text(f"""(module Quotients (export main) (import)
+      (fn main () u64 (uses linux) (bounds (stack 4096) (steps 1048576))
+        (let (mut src) (type (array u64 2)))
+        (let (mut dst) (type (array u64 {size})))
+        (assert (== (read 0 src) 16))
+        (let x (at src 0))
+        {' '.join(writes)}
+        (let (mut sum) (type u64 0))
+        (let start (at src 1))
+        (for i start 5 (set! sum (+ sum i)))
+        (for j 125 128 (set! sum (+ sum j)))
+        (set! (at dst {size-1}) sum)
+        (assert (== (write 1 dst) {size*8}))
+        (return 0)))""")
+    maximum = (1 << 64) - 1
+    values = {0, maximum, 0xaaaaaaaa55555555, 0x55555555aaaaaaaa}
+    values.update((1 << k) + d for k in shifts for d in (-1, 0, 1))
+    dev, rel = root / 'blade1', root / 'blade_rel'
+    runs = 0
+    for compiler, mode in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
+        out = tmp / ('quotients-' + mode)
+        run(compiler, mode, '--nonfunc', source, '-o', out)
+        for verifier in dev, rel:
+            run(verifier, 'verify', out)
+        for x in sorted(values):
+            results = []
+            for width, divisor in probes:
+                results.extend(divmod(x % (1 << width), divisor))
+            for start in (0, 4, 5, 6, maximum):
+                total = sum(range(start, 5)) + sum(range(125, 128))
+                actual = checked(out, data=pack('<QQ', x, start)).stdout
+                assert actual == pack(f'<{size}Q', *results, total), (mode, x, start)
+                runs += 1
+    print(f'quotient_pairs={runs*len(probes)} counted_loop_runs={runs}')
 
 
 def expression_cases(tmp, compiler):
@@ -707,6 +756,7 @@ def test_bootstrap(samples=1):
             run(compiler, command, windows, '-o', probe)
             check_windows(probe)
         encoding_cases(tmp, root)
+        quotient_cases(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
