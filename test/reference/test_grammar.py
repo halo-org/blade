@@ -57,6 +57,9 @@ def negatives():
     yield function('(let ((a b)) n) a')
     yield function('(let (x 4) n) x')
     yield function('(match n (case (Some) 0))')
+    yield function('(match n (case (or A) 0))')
+    yield function('(match n (case (or A 1) 0))')
+    yield function('(match n (case (or A (Some x)) 0))')
     yield module('(fn f (params ((x y))) u64 (body x))')
     for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x u64) x)', '(fn () x y)',
                 '(fn ((x u64)))', '(fn name (params) true)', '(())']:
@@ -149,6 +152,7 @@ def positives():
     yield function('(let ((mut l) (h _)) n) (+ h l)')
     yield function('(let ((a _) (_ b)) (type Box n)) (+ a b)')
     yield function('(match n (case None 0) (case (Some x) x))')
+    yield function('(match n (case (or Add Sub Mul) 1) (case (or Div Rem) 2) (case _ 0))')
     yield function('(match n (case (Some (a b)) (body (let c (+ a b)) c)) (case None 0))')
     yield module('(fn f (params ((x y) Pair) (((a _) (_ d)) Box)) u64 (body (+ a d x y)))')
     yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
@@ -221,7 +225,7 @@ def positives():
 
 
 def grammar_controls(grammar):
-    assert grammar.count == 45
+    assert grammar.count == 46
     # None of the old heads may have an action, even in unreachable contexts.
     rows = grammar.machine()
     for word in ('call', 'put', 'var', 'field', 'meta'):

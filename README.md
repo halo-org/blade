@@ -112,8 +112,13 @@ Its last expression supplies the branch value.
 (advance cursor)
 ```
 
-Name each variant once. `Full` carries a value that `match` binds to `x`
-only when selected. A call like `(advance cursor)` can stand on its own
+Each variant must be covered exactly once. `Full` carries a value that
+`match` binds to `x` only when selected. To group variants without payloads,
+write `(case (or Add Sub Mul) true)`. A final `(case _ false)` covers all
+remaining variants, including those with payloads. Omit the wildcard if
+the other cases already cover the enum.
+
+A call like `(advance cursor)` can stand on its own
 when it returns `unit`. Discard a non-unit result explicitly with
 `(let _ (write 1 bytes))`. Use simple names for locals and parameters:
 `cursor.offset` selects a field.

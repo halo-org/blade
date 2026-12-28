@@ -105,9 +105,27 @@
       (let _ (exit-group status))
       (return unit)))
 
+  (fn prior-key (params (c (ref Driver)) (first u64) (limit u64) (v u64)) u64
+    (uses (read c))
+    (bounds (stack 120) (steps 8589934592))
+
+    (body
+      (let (mut arm) (type u64 first))
+      (while (and (< arm limit) (== (kind c arm) Tok.If))
+        (decreases (- limit arm))
+        (body
+          (for key (+ arm 3) (next c (+ arm 1))
+            (body
+              (when (== key limit) (body (return 0)))
+              (when (== (at c.nodes key flat) v) (body (return key)))))
+
+          (set! arm (next-arm c arm))))
+
+      0))
+
   (fn die-match-missing (params (c (ref Driver)) (id u64) (d u64)) unit
     (uses linux (read c))
-    (bounds (stack 768) (steps 1073741824))
+    (bounds (stack 752) (steps 68719476736))
 
     (body
       (let first (next c id))
@@ -120,20 +138,12 @@
       (while (< v (next c d))
         (decreases (- (next c d) v))
         (body
-          (let (mut covered) (type bool false))
-          (let (mut arm) (type u64 first))
-          (while (== (kind c arm) Tok.If)
-            (decreases (- (next c first) arm))
-            (body
-              (when (same c v (+ arm 3)) (body (set! covered true)))
-              (set! arm (next-arm c arm))))
-
-          (when (not covered)
+          (when (== (prior-key c first (next c first) v) 0)
             (body
               (when (== first-missing 0) (body (set! first-missing v)))
-              (when (> shown 0) (body (diag-write ", ")))
               (when (< shown 6)
                 (body
+                  (when (> shown 0) (body (diag-write ", ")))
                   (diag-write "'")
                   (diag-write (word c v))
                   (diag-write "'")))
@@ -1403,9 +1413,81 @@
     (body
       (return (+ (next c (next c (+ arm 1))) 1))))
 
-  (fn check-match (params (c (ref Driver)) (id u64) (d u64) (t u64)) unit
+  (fn match-variants (params (c (ref Driver)) (d u64) (t u64)) u64
     (uses (read c))
-    (bounds (stack 1232) (steps 2251799813685248))
+    (bounds (stack 1184) (steps 1125899906842624))
+
+    (body
+      (when (>= t 256) (body (return (count-list c (+ d 3) (next c d)))))
+      (let (mut count) (type u64 0))
+      (let (mut high) (type u64 0))
+      (let (mut v) (type u64 (+ d 3)))
+      (while (< v (next c d))
+        (decreases (- (next c d) v))
+        (body
+          (let code (number c (+ v 1)))
+          (when (> code (maximum (u32 t)))
+            (body
+              (die-msg c v 36 "enum variant tag exceeds scrutinee integer width"
+                "tag value does not fit in scrutinee type"
+                "widen the scrutinee type or enum tag type")))
+          (if (> code high)
+            (body
+              (set! high code))
+            (body
+              (let (mut prev) (type u64 (+ d 3)))
+              (while (< prev v)
+                (decreases (- v prev))
+                (body
+                  (when (== code (number c (+ prev 1)))
+                    (body
+                      (die-span2 c v prev 36 "duplicate enum variant tag value"
+                        "tag value already used" "first used here"
+                        "assign a unique integer tag to each variant")))
+                  (set! prev (next c prev))))))
+          (set! count (+ count 1))
+          (set! v (next c v))))
+
+      count))
+
+  (fn check-case-key (params (c (ref Driver)) (first u64) (key u64) (d u64) (mode u32))
+    unit
+    (uses (write c))
+    (bounds (stack 848) (steps 1125899906842624))
+
+    (body
+      (let v (field-id c d key))
+      (let bind (== mode CasePattern.Payload))
+      (when (!= bind (> (next c v) (+ v 2)))
+        (body
+          (when (== mode CasePattern.Alternatives)
+            (body
+              (die-span2 c key v 36 "'or' patterns require unit enum variants"
+                "this variant carries a payload" "payload declared here"
+                "give this variant its own '(case (Name x) ...)' arm")))
+          (if bind
+            (body
+              (die-span2 c key v 36 "unit enum variant cannot bind a payload variable"
+                "unexpected payload binding on unit variant"
+                "variant declared without payload here"
+                "remove the payload variable from this '(case ...)' arm"))
+            (body
+              (die-span2 c key v 36 "payload enum variant requires a payload binder"
+                "missing payload variable in '(case ...)' arm"
+                "variant declared with payload here"
+                "bind the payload with '(case (Name x) ...)'")))))
+      (let prev (prior-key c first key v))
+      (when (!= prev 0)
+        (body
+          (die-span2 c key prev 36 "duplicate 'match' arm for enum variant"
+            "variant already matched" "first matched here"
+            "remove the duplicate variant")))
+      (set! (at c.nodes key flat) v)
+      (return unit)))
+
+  (fn check-match (params (c (ref Driver)) (id u64) (d u64) (t u64)) unit
+    (uses (write c))
+    (bounds (stack 1312) (steps 2251799813685248))
 
     (body
       (when (or (== d 0) (or (!= (kind c d) Tok.Enum) (!= (shape t) 0)))
@@ -1421,61 +1503,39 @@
       (let first (next c id))
       (let (mut arm) (type u64 first))
       (let (mut count) (type u64 0))
+      (let variants (match-variants c d t))
       (while (== (kind c arm) Tok.If)
         (decreases (- (next c first) arm))
         (body
-          (let key (+ arm 3))
-          (let v (field-id c d key))
-          (let bind (!= (at c.nodes (+ arm 1) flat) 0))
-          (when (!= bind (> (next c v) (+ v 2)))
+          (let test (+ arm 1))
+          (let mode (case-pattern c.source c.nodes test))
+          (when (== mode CasePattern.Wildcard)
             (body
-              (if bind
+              (let key (+ arm 3))
+              (when (!= (at c.nodes test flat) 0)
                 (body
-                  (die-span2 c key v 36
-                    "unit enum variant cannot bind a payload variable"
-                    "unexpected payload binding on unit variant"
-                    "variant declared without payload here"
-                    "remove the payload variable from this '(case ...)' arm"))
+                  (die-msg c key 36 "wildcard cannot bind a payload" "unexpected binder"
+                    "use '(case _ expression)'")))
+              (let later (next-arm c arm))
+              (when (== (kind c later) Tok.If)
                 (body
-                  (die-span2 c key v 36 "payload enum variant requires a payload binder"
-                    "missing payload variable in '(case ...)' arm"
-                    "variant declared with payload here"
-                    "bind the payload with '(case (Name x) ...)'")))))
-          (let code (number c (+ v 1)))
-          (when (and (not payload) (> code (maximum (u32 t))))
+                  (die-span2 c later key 36 "unreachable arm after wildcard"
+                    "this arm cannot match" "wildcard covers all remaining variants"
+                    "move '(case _ ...)' to the end of the match")))
+              (when (== count variants)
+                (body
+                  (die-msg c key 36 "redundant wildcard in 'match'"
+                    "all variants already matched" "remove the wildcard arm")))
+              (set! (at c.nodes key flat) first)
+              (return unit)))
+          (for key (+ arm 3) (next c test)
             (body
-              (die-msg c key 36 "enum variant tag exceeds scrutinee integer width"
-                "tag value does not fit in scrutinee type"
-                "widen the scrutinee type or enum tag type")))
-          (let (mut earlier) (type u64 first))
-          (while (< earlier arm)
-            (decreases (- arm earlier))
-            (body
-              (let prev (field-id c d (+ earlier 3)))
-              (when (== code (number c (+ prev 1)))
-                (body
-                  (die-span2 c key
-                    (+ earlier 3) 36 "duplicate 'match' arm for enum variant"
-                    "variant already matched" "first matched here"
-                    "remove the duplicate '(case ...)' arm")))
-              (set! earlier (next-arm c earlier))))
+              (check-case-key c first key d mode)
+              (set! count (+ count 1))))
 
-          (set! count (+ count 1))
           (set! arm (next-arm c arm))))
 
-      (let (mut v) (type u64 (+ d 3)))
-      (while (< v (next c d))
-        (decreases (- (next c d) v))
-        (body
-          (when (== count 0) (body (die-match-missing c id d)))
-          (set! count (- count 1))
-          (set! v (next c v))))
-
-      (when (!= count 0)
-        (body
-          (die-msg c id 36 "'match' has more arms than enum variants"
-            "extra unreachable arm"
-            "each variant of the enum must appear exactly once")))
+      (when (< count variants) (body (die-match-missing c id d)))
       (return unit)))
 
   (fn initialize (params (c (ref Driver)) (id u64) (t u64) (init u64)) unit
@@ -2131,7 +2191,7 @@
 
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 245208) (steps 288230376151711744))
+    (bounds (stack 239088) (steps 288230376151711744))
 
     (body
       (let k (kind c id))
@@ -2975,7 +3035,7 @@
 
   (fn arith (params (c (ref Driver)) (id u64) (k u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 245264) (steps 288230376151711744))
+    (bounds (stack 239144) (steps 288230376151711744))
 
     (body
       (let (mut a) (type u64 (+ id 1)))
@@ -3200,7 +3260,7 @@
 
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 245184) (steps 288230376151711744))
+    (bounds (stack 239064) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -3800,6 +3860,108 @@
       (store c t pos arg)
       (return unit)))
 
+  (fn compare-tag (params (o (ref Buffer)) (tag u64)) unit
+    (uses (write o))
+    (bounds (stack 96) (steps 4096))
+
+    (body
+      (cond
+        (on (< tag 128)
+          (body
+            (le o 0xf88348 3)
+            (byte o tag)))
+        (on (<= tag 0xffffffff)
+          (body
+            (byte o 0xb9)
+            (le o tag 4)
+            (le o 0xc83948 3)))
+        (body
+          (le o 0xb84850 3)
+          (le o tag 8)
+          (le o 0xc8394858c18948 7)))
+      (return unit)))
+
+  (fn dense-tags (params (c (ref Driver)) (start u64) (stop u64) (wildcard bool)) u64
+    (uses (read c))
+    (bounds (stack 1184) (steps 1125899906842624))
+
+    (body
+      (let (mut i) (type u64 start))
+      (let (mut low) (type u64 0xffffffffffffffff))
+      (let (mut high) (type u64 0))
+      (let (mut count) (type u64 0))
+      (while (< i stop)
+        (decreases (- stop i))
+        (body
+          (let (mut v) (type u64 (at c.nodes i flat)))
+          (when wildcard (body (set! v i)))
+          (let tag (number c (+ v 1)))
+          (when (< tag low) (body (set! low tag)))
+          (when (> tag high) (body (set! high tag)))
+          (set! count (+ count 1))
+          (set! i (next c i))))
+
+      (when (or (< count 2) (> low 127) (!= (- high low) (- count 1)))
+        (body
+          (return 0)))
+      (| (<< count 8) low)))
+
+  (fn match-cc (params (c (ref Driver)) (id u64)) u64
+    (uses (write c))
+    (bounds (stack 1360) (steps 2251799813685248))
+
+    (body
+      (let o c.out)
+      (let temp (+ id 1))
+      (let ty (location c temp true))
+      (let d (at c.locals (- (find-slot c temp) 1) nominal))
+      (when (>= ty 256)
+        (body
+          (let _ (load o (primitive (word c (+ d 2)))))))
+      (let first (+ id 2))
+      (let wildcard (== (case-pattern c.source c.nodes id) CasePattern.Wildcard))
+      (let (mut i) (type u64 first))
+      (let (mut stop) (type u64 (next c id)))
+      (when wildcard
+        (body
+          (set! i (+ d 3))
+          (set! stop (next c d))))
+      (when (> stop (+ i 1))
+        (body
+          (let dense (dense-tags c i stop wildcard))
+          (when (!= dense 0)
+            (body
+              (let low (& dense 255))
+              (when (!= low 0)
+                (body
+                  (le o 0xe88348 3)
+                  (byte o low)))
+              (compare-tag o (>> dense 8))
+              (return 0x92)))))
+      (let (mut hits) (type u64 0))
+      (let (mut tested) (type bool false))
+      (while (< i stop)
+        (decreases (- stop i))
+        (body
+          (let (mut v) (type u64 (at c.nodes i flat)))
+          (when wildcard (body (set! v i)))
+          (when
+            (not (and wildcard (!= (prior-key c (at c.nodes first flat) (- id 1) v) 0)))
+            (body
+              (when tested
+                (body
+                  (mark-site c 6)
+                  (le o 0x840f 2)
+                  (let pos o.used)
+                  (le o hits 4)
+                  (set! hits pos)))
+              (compare-tag o (number c (+ v 1)))
+              (set! tested true)))
+          (set! i (next c i))))
+
+      (bind-chain o hits false)
+      (return 0x94)))
+
   (fn variant (params (c (ref Driver)) (ty u64) (key u64) (test bool)) u64
     (uses (write c))
     (bounds (stack 1288) (steps 1125899906842624))
@@ -3887,7 +4049,7 @@
 
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 245392) (steps 288230376151711744))
+    (bounds (stack 239272) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -4148,7 +4310,7 @@
 
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 245840) (steps 288230376151711744))
+    (bounds (stack 239696) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -4331,22 +4493,10 @@
           (when (!= (shape ty) 1) (body (die c a 44)))
           (le o 0x1ba 5)
           (return (pack c id (elem ty)))))
-      (when
-        (or
-          (or (== (kind c id) Tok.On) (== (kind c id) Tok.Case))
-          (or (equal s "is") (equal s "payload")))
+      (when (or (== (kind c id) Tok.Case) (equal s "is") (equal s "payload"))
         (body
           (arity c id end 2)
-          (let ty (expression c a))
-          (when (and (== (kind c id) Tok.On) (< ty 256))
-            (body
-              (let d (at c.locals (- (find-slot c a) 1) nominal))
-              (let v (field-id c d b))
-              (byte o 0x50)
-              (literal c (number c (+ v 1)))
-              (le o 0xc8394859 4)
-              (return (flag o 0x94))))
-          (return (variant c ty b (or (== (kind c id) Tok.On) (equal s "is"))))))
+          (return (variant c (expression c a) b (equal s "is")))))
       (when (equal s "tag")
         (body
           (arity c id end 2)
@@ -4507,7 +4657,7 @@
   (fn value-block (params (c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 246304) (steps 288230376151711744))
+    (bounds (stack 240160) (steps 288230376151711744))
 
     (body
       (let saved c.top)
@@ -4602,7 +4752,7 @@
 
   (fn value-if (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 245472) (steps 288230376151711744))
+    (bounds (stack 239352) (steps 288230376151711744))
 
     (body
       (let test (+ id 1))
@@ -4638,7 +4788,7 @@
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 246032) (steps 288230376151711744))
+    (bounds (stack 239888) (steps 288230376151711744))
 
     (body
       (let k (expression-kind c id))
@@ -4733,7 +4883,8 @@
           (when (not (descriptor t)) (body (die-slice c a t)))
           (le o 0x08408b48 4)
           (return 5)))
-      (when (or (== k Tok.On) (== k Tok.Case)) (body (return (apply c id (next c id)))))
+      (when (== k Tok.On) (body (return (flag o (match-cc c id)))))
+      (when (== k Tok.Case) (body (return (apply c id (next c id)))))
       (when (== k Tok.Head)
         (body
           (when c.tuned
@@ -4901,7 +5052,7 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 245352) (steps 288230376151711744))
+    (bounds (stack 239232) (steps 288230376151711744))
 
     (body
       (when (== (kind c a) Tok.Name)
@@ -5914,7 +6065,7 @@
   (fn branch-if (params (c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 245384) (steps 288230376151711744))
+    (bounds (stack 239264) (steps 288230376151711744))
 
     (body
       (let k (expression-kind c id))
@@ -5948,9 +6099,9 @@
               (bind-chain o skip false)
               (return last))))
         (body
-          (if (comparison k)
-            (body
-              (set! cc (arith c id k true)))
+          (cond
+            (on (== k Tok.On) (body (set! cc (match-cc c id))))
+            (on (comparison k) (body (set! cc (arith c id k true))))
             (body
               (condition c id (expression c id))
               (test-boolean c)))))
@@ -6192,7 +6343,7 @@
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 246224) (steps 288230376151711744))
+    (bounds (stack 240080) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -6615,7 +6766,7 @@
   (fn block (params (c (ref Driver)) (id u64) (resume u64) (parent-loop u64)) unit
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 246328) (steps 288230376151711744))
+    (bounds (stack 240184) (steps 288230376151711744))
 
     (body
       (when (!= (at c.nodes id kind) Tok.Body) (body (die c id 41)))
@@ -6812,7 +6963,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 245624) (steps 576460752303423488))
+    (bounds (stack 239504) (steps 576460752303423488))
 
     (body
       (let o c.out)
@@ -7092,7 +7243,7 @@
 
   (fn emit-functions (params (c (ref Driver)) (first u64) (stop u64)) bool
     (uses linux (write c))
-    (bounds (stack 245688) (steps 612489549322387456))
+    (bounds (stack 239568) (steps 612489549322387456))
 
     (body
       (let o c.out)
@@ -7110,7 +7261,7 @@
 
   (fn emit-core (params (c (ref Driver)) (checking bool) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 246568) (steps 648518346341351424))
+    (bounds (stack 240448) (steps 648518346341351424))
 
     (body
       (let o c.out)
@@ -7223,7 +7374,7 @@
 
   (fn emit-wide (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 246744) (steps 720575940379279360))
+    (bounds (stack 240624) (steps 720575940379279360))
     (spec
       (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
@@ -7605,7 +7756,7 @@
 
   (fn emit-fragments (params (c (ref Driver)) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 246464) (steps 630503947831869440))
+    (bounds (stack 240344) (steps 630503947831869440))
 
     (body
       (let code (window pages 0 1048576))
@@ -7850,7 +8001,7 @@
       (table (ref Predictor))
       (r (ref Revision))) bool
     (uses linux (read table) (write c tokens r))
-    (bounds (stack 20720) (steps 4503599627370496))
+    (bounds (stack 20960) (steps 4503599627370496))
 
     (body
       (let idx c.file-count)
@@ -8094,7 +8245,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 304640) (heap 60829696) (steps 17778242292540468061))
+    (bounds (stack 305120) (heap 60829696) (steps 17778242292540468061))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
