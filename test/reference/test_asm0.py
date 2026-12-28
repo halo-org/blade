@@ -125,6 +125,102 @@ def encodings(asm):
         assert run(asm, f'{op} .L :.L ret'.encode()) == elf(bytes([15, 128 + condition, 0, 0, 0, 0, 195]))
 
 
+def addressing(asm):
+    # Check the complete base/register matrix without binutils. The SIB for
+    # RSP/R12 has scale 1, no index and the same low bits as the base.
+    source, code = [], bytearray()
+    for i, base in enumerate(REGS):
+        for j, reg in enumerate(REGS):
+            for offset in (-2**31, -129, -128, -1, 0, 1, 127, 128, 2**31 - 1):
+                short = -128 <= offset <= 127
+                disp = pack('b' if short else '<i', offset)
+                mem = f'[{base}{offset:+}]'
+                modrm = (0x40 if short else 0x80) | ((j & 7) << 3) | (i & 7)
+                sib = b'\x24' if i & 7 == 4 else b''
+                rex = 0x48 | (4 if j >= 8 else 0) | (1 if i >= 8 else 0)
+                for op, prefix, opcode in [(f'mov {reg},{mem}', rex, b'\x8b'),
+                                            (f'mov {mem},{reg}', rex, b'\x89'),
+                                            (f'movb {reg},{mem}', rex, b'\x0f\xb6'),
+                                            (f'movb {mem},{reg}', rex - 8, b'\x88')]:
+                    source.append(op)
+                    code.extend(bytes([prefix]) + opcode + bytes([modrm]) + sib + disp)
+    assert run(asm, '\n'.join(source).encode()) == elf(code)
+    print(f'asm0_memory_encodings={len(source)}')
+
+
+def immediate_forms(asm):
+    source, code = [], bytearray()
+    for i, reg in enumerate(REGS):
+        rex, low = 0x48 + (i >> 3), i & 7
+        for op, group in [('shl', 4), ('shr', 5), ('sar', 7)]:
+            for count in range(64):
+                source.append(f'{op} {reg},{count}')
+                implicit = op == 'sar' and count == 1
+                code.extend([rex, 0xd1 if implicit else 0xc1, 0xc0 | group << 3 | low])
+                if not implicit:
+                    code.append(count)
+        # Group-1 arithmetic always uses the ModRM form, even for RAX.
+        for op, group in [('add', 0), ('or', 1), ('and', 4), ('sub', 5), ('xor', 6), ('cmp', 7)]:
+            for value in (-2**31, -129, -128, -1, 0, 1, 127, 128, 2**31 - 1):
+                source.append(f'{op} {reg},{value}')
+                short = -128 <= value <= 127
+                code.extend([rex, 0x83 if short else 0x81, 0xc0 | group << 3 | low])
+                code.extend(pack('b' if short else '<i', value))
+    assert run(asm, ' '.join(source).encode()) == elf(code)
+    print(f'asm0_immediate_encodings={len(source)}')
+
+
+def fixups(asm):
+    # Interleave patch chains, including names with identical folded keys.
+    # Labels are resolved in reverse order; only the end PC sets rel32.
+    names = ['loop', 'Loop', 'LOOP', '.loop', '_loop', 'loop0', 'loop00']
+    source, code, holes, labels = [':start'], bytearray(), [], {'start': 0}
+    for i in range(4096):
+        label = names[i % len(names)]
+        op, prefix = [('jmp', b'\xe9'), ('call', b'\xe8'), ('je', b'\x0f\x84'),
+                      ('lea r15,', b'\x4c\x8d\x3d')][i % 4]
+        source.append(f'{op} {label}')
+        code.extend(prefix)
+        holes.append((len(code), label))
+        code.extend(bytes(4))
+    for label in reversed(names):
+        labels[label] = len(code)
+        source.append(f':{label} lea r8,start')
+        code.extend(b'\x4c\x8d\x05')
+        code.extend(pack('<i', -len(code) - 4))
+    for pos, name in holes:
+        code[pos:pos+4] = pack('<i', labels[name] - pos - 4)
+    data = '\n'.join(source).encode()
+    assert run(asm, data) == elf(code)
+    # An unresolved final chain or late duplicate must discard all output.
+    for suffix in (b' call absent', b' :Loop'):
+        assert run(asm, data + suffix, 1) == b''
+    print(f'asm0_forward_fixups={len(holes)}')
+
+
+def malformed_operands(asm):
+    cases = []
+    for reg in ('rax', 'rsp', 'rbp', 'r8', 'r12', 'r13', 'r15'):
+        for disp in ('+2147483648', '-2147483649', '+0x80000000', '-0x80000001',
+                     '+', '-', '+0x', '+12q', '+r9', '*2'):
+            cases.extend([f'mov r15,[{reg}{disp}]', f'movb [{reg}{disp}],rdx'])
+        for op in ('add', 'or', 'and', 'sub', 'xor', 'cmp', 'test'):
+            for value in ('-2147483649', '2147483648'):
+                cases.append(f'{op} {reg},{value}')
+        for op in ('shl', 'shr', 'sar'):
+            for count in ('64', '-1', '0x100'):
+                cases.append(f'{op} {reg},{count}')
+    for decl, bad in [('db', (256, 2**32)), ('dd', (2**32, 2**63)),
+                      ('dq', (2**64, -2**63 - 1))]:
+        for value in bad:
+            cases.extend([f'{decl} {value}', f'{decl} {value:#x}'])
+    for incomplete in ('mov rax,', 'mov rax,[r12+', 'mov [rbp],', 'call', 'lea r9,', 'db'):
+        cases.append(incomplete + ' # 1 ] ret')
+    for text in cases:
+        assert run(asm, b'ret ' + text.encode(), 1) == b'', text
+    print(f'asm0_operand_rejections={len(cases)}')
+
+
 def boundaries(asm):
     # Equal low bytes or words are not equal keys. Case folding is only for probing symbols.
     assert key('jx') == key('db') + 256
@@ -207,6 +303,10 @@ if __name__ == '__main__':
     with workspace() as tmp:
         assembler = build(tmp)
         encodings(assembler)
+        addressing(assembler)
+        immediate_forms(assembler)
+        fixups(assembler)
+        malformed_operands(assembler)
         boundaries(assembler)
         signed_arithmetic(assembler)
         benchmark(assembler, fibonacci(assembler))

@@ -1,6 +1,7 @@
 """Build the buffered seed, run native checks, and time dense hex input."""
 
 from pathlib import Path
+import re
 import resource
 import signal
 from statistics import median
@@ -76,6 +77,58 @@ def build_hex0(directory):
     return exe
 
 
+def decode_prefix(data):
+    """Whole-input oracle: ignore comments before pairing the nibbles."""
+    clean = re.sub(rb'[#;][^\r\n]*', b'', data).translate(None, b' \t\r\n\v\f')
+    digits = re.match(rb'[0-9a-fA-F]*', clean)[0]
+    paired = len(digits) // 2 * 2
+    return bytes.fromhex(digits[:paired].decode('ascii')), int(paired != len(clean))
+
+
+def stream_boundaries(exe):
+    # Run identical input through a pipe and a file. Only the latter pins
+    # the split precisely to the seed's 16 KiB read boundary.
+    path = exe.with_suffix('.stream')
+    cases = 0
+
+    def compare(data):
+        nonlocal cases
+        expected, status = decode_prefix(data)
+        check(exe, data, expected, status)
+        path.write_bytes(data)
+        with path.open('rb') as inp:
+            got = checked(exe, stdin=inp, status=status).stdout
+        assert got == expected, (cases, len(expected), len(got))
+        cases += 1
+
+    # Every byte value with whitespace or comments between its nibbles.
+    for separator in (b' ', b'\t\r\n', b'\v\f', b'#A0\xff;Z\r', b';#\x00ab\n'):
+        stream = b''.join(f'{n >> 4:X}'.encode() + separator + f'{n & 15:x}'.encode()
+                          for n in range(256))
+        assert decode_prefix(stream) == (bytes(range(256)), 0)
+        compare(stream)
+    dense = b'aF' * BLOCK
+    for marker in (b'#', b';'):
+        for end in (b'\r', b'\n', b'\r\n'):
+            for shift in range(-2, 3):
+                # A pending nibble spans a whole block of ignored bytes.
+                prefix = dense[:BLOCK-2] + b'B'
+                junk = (b'\xff#;?ab\x00' * BLOCK)[:BLOCK + shift]
+                data = prefix + marker + junk + end + b'4'
+                compare(data)
+                compare(data + b'0!ff')
+                compare(data + b'a' + marker + b'0')
+    # No invalid input may lose a previously decoded byte, or decode
+    # any trailing digits after the first bad character.
+    for cut in (BLOCK, 2*BLOCK, 3*BLOCK):
+        for shift in (-2, -1, 0, 1, 2):
+            prefix = (dense * 2)[:cut + shift]
+            for bad in (b'!', b'\x00', b'\x80', b'\xff'):
+                compare(prefix + bad + b'0000')
+            compare(prefix)
+    print(f'hex_stream_pairs={cases}')
+
+
 def verify(exe):
     check(exe, SOURCE.read_bytes(), exe.read_bytes())
     print("self_host_exact_match=1")
@@ -107,6 +160,7 @@ def verify(exe):
             assert checked(exe, stdin=inp, timeout=5).stdout == b"\xda\xbc\x01", pad
     check(exe, b"A0" * BLOCK + b"Z", b"\xa0" * BLOCK, 1)
     check(exe, b"ff" * BLOCK + b"#" * BLOCK, b"\xff" * BLOCK)
+    stream_boundaries(exe)
     io_errors(exe, b'ff')
 
     # The kernel clips the first write, then returns EFBIG on the retry.
