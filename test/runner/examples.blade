@@ -1,6 +1,7 @@
 (module ExampleCases
   (export run-examples)
-  (import Process NativeTest LibraryCases Fixtures Trials Lex Workspace BootFiles)
+  (import Process NativeTest LibraryCases Fixtures Trials Lex Workspace BootFiles
+    TestData)
 
   (const host (slice u8) "src/std/system/host.blade src/std/entry/host_linux.blade")
 
@@ -774,6 +775,98 @@
 
     (+ count 4))
 
+  (fn prepare-guide
+    ((s (ref Launch)) (name (slice u8)) (blocks u64) (claims (slice u8))) unit
+    (uses linux (write s) (read name claims))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let file (join "examples/" (join name "/README.md")))
+    (let doc (load file))
+    (let (mut parts) (Cursor claims))
+    (while (> (len parts.data) 0)
+      (decreases (len parts.data))
+      (need (has doc (split (ref parts) 124)) file))
+
+    (let prefix (join "@/guide-" name))
+    (let (mut script) (type (slice u8) "cd \"$1\"\n"))
+    (let (mut left) (type (slice u8) doc))
+    (for i 0 blocks
+      (let offset (find left "```"))
+      (need (finishes (window left 0 offset) "\n") file)
+      (let open (rest left offset))
+      (need (starts open "```sh\n") file)
+      (let body (rest open 6))
+      (let end (find body "```"))
+      (need (starts (rest body end) "```\n") file)
+      (let expected (fetch s (join prefix (join "-" (digits-of (+ i 1))))))
+      (need (same (window body 0 end) expected) file)
+      (set! left (rest body (+ end 3)))
+      (if (and (same name "audit_log") (== i 1))
+        (body
+          (set! script (join script (join "set +e\n" expected)))
+          (set! script (join script "status=$?\nset -e\ntest \"$status\" -eq 1\n")))
+        (body
+          (set! script (join script expected)))))
+
+    (need (not (has left "```")) file)
+    (store s prefix script))
+
+  (fn run-guide ((s (ref Launch)) (name (slice u8)) (want (slice u8))) unit
+    (uses linux (write s) (read name want))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let root (working-directory))
+    (let work (join "@/run-" name))
+    (let dir (path s work))
+    (directory dir)
+    (directory (join dir "/build"))
+    (link (join root "/src") (join dir "/src"))
+    (link (join root "/examples") (join dir "/examples"))
+    (link (join root "/build/blade_rel") (join dir "/build/blade_rel"))
+    (let cmd (args (join "/bin/sh -eu @/guide-" name) work))
+    (execute-env s cmd 0 "PATH=/usr/bin:/bin\nLC_ALL=C")
+    (require s (and (same s.output want) (== (len s.errors) 0)) name))
+
+  (fn example-guides ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (fixtures s "test/runner/example.commands")
+    (prepare-guide s "meter" 1 "`[unproved]`|exits silently on success")
+    (prepare-guide s "status_app" 2
+      "`{\"message\":\"ok\",\"stale\":false}`|`HTTP/1.1 200 OK`|`ok` and `stale` in HTML|Replay exits silently on success")
+    (prepare-guide s "resp_kv" 2 "`+PONG` followed by CRLF|exits silently on success")
+    (prepare-guide s "ws_relay" 3
+      "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
+    (prepare-guide s "dns_filter" 2
+      "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
+    (prepare-guide s "audit_log" 3
+      "`0 7 42 3 6f6b`|prints nothing and exits\nwith status 1|Success is silent\nand returns status 0")
+    (let report
+      (audit-pair s
+        "audit --status --nonfunc examples/meter/main.blade examples/meter/meter.blade"))
+    (run-guide s "meter" report)
+    (let crlf (hex-bytes "0d0a"))
+    (let json
+      (swap-all
+        "HTTP/1.1 200 OK|Content-Type: application/json|X-Content-Type-Options: nosniff|Content-Security-Policy: default-src 'none'|Content-Length: 30||{\"message\":\"ok\",\"stale\":false}"
+        "|" crlf 6))
+    (let html
+      (swap-all
+        "HTTP/1.1 200 OK|Content-Type: text/html; charset=utf-8|X-Content-Type-Options: nosniff|Content-Security-Policy: default-src 'none'|Connection: close|Content-Length: 64||<div><h1>Status</h1><p title=\"ok\">ok</p><span>stale</span></div>"
+        "|" crlf 7))
+    (run-guide s "status_app" (join json (join json html)))
+    (run-guide s "resp_kv" (join "+PONG" crlf))
+    (run-guide s "ws_relay"
+      (swap-all " 81 02 48 69\nHTTP/1.1 200 OK|Content-Length: 0|| 82 03 61 62 63\n" "|"
+        crlf 3))
+    (run-guide s "dns_filter" "A\nDENY\nB\nDENY\nDENY\nB\nDENY\n")
+    (need
+      (same (fetch s "@/run-dns_filter/build/dns-log") "DENY\nB\nDENY\n")
+      "DNS guide trace")
+    (run-guide s "audit_log" "0 7 42 3 6f6b\n")
+    20)
+
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -799,4 +892,5 @@
     (need (>= checks 210) "example coverage")
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
+    (set! checks (+ checks (example-guides s)))
     (return (report-counts "example_checks" checks true))))
