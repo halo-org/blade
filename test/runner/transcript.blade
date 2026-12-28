@@ -141,6 +141,82 @@
     (add-checks t 1)
     (return (need (== (- t.checks before) 29) "block report coverage")))
 
+  (fn block-refusals
+    ((s (ref Launch)) (t (ref Tally)) (status u64) (site (slice u8)) (note (slice u8)))
+    unit
+    (uses linux (write s t) (read site note))
+    (bounds (stack 196608) (heap 16777216) (steps 18446744073709551615))
+
+    (let (mut modes)
+      (Cursor "cost|audit --status --nonfunc|audit --strict --nonfunc|build --nonfunc"))
+    (for i 0 4
+      (let mode (split (ref modes) 124))
+      (let cmd (args mode (select (== i 3) "@/blocks -o @/no-blocks" "@/blocks")))
+      (bad-command s t status cmd)
+      (stderr-has s site)
+      (require s (exact-line s.errors note) note)
+      (let errors (join s.errors ""))
+      (fail-quiet s t status (args dev cmd))
+      (require s (same s.errors errors) cmd)
+      (no-output s (path s "@/no-blocks"))))
+
+  (fn charge ((kind (slice u8)) (budget (slice u8)) (inferred (slice u8))) (slice u8)
+    (uses linux (read kind budget inferred))
+    (bounds (stack 4096) (heap 32768) (steps 36028797018963968))
+
+    (let bound (join kind (join " (bound " (join budget ")"))))
+    (let charged (join " (charged " (join budget ")")))
+    (let actual (join " (inferred " (join inferred ") (spare 0)")))
+    (return (join bound (join charged actual))))
+
+  (fn block-prices ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (let src (load "test/blade/nonfunc/blocks.blade"))
+    (let before t.controls)
+    (let valid t.checks)
+    (let (mut rows) (Cursor "2 3 4 5 9 10 99 100"))
+    (for r 0 8
+      (let spare (decimal (next-item (ref rows))))
+      (let heap (+ 42 (* 6 spare)))
+      (let steps (+ 168 (* 12 spare)))
+      (let charged (args "heap" (number heap)))
+      (let total (args "steps" (number steps)))
+      (let a (replacement src "heap 7" (args "heap" (number (+ 7 spare)))))
+      (let b (replacement a "steps 12" (args "steps" (number (+ 12 (* 2 spare))))))
+      (let exact (replacement (replacement b "heap 42" charged) "steps 168" total))
+      (write-file s "@/blocks" exact)
+      (execute s (args dev "cost @/blocks") 0)
+      (require s (== (len s.errors) 0) "block cost")
+      (require s (has s.output (charge "heap" (number heap) "42")) charged)
+      (require s (has s.output (charge "steps" (number steps) "168")) total)
+      (exact-output s (args release "cost @/blocks") (join s.output ""))
+      (audit s t 0 "--nonfunc @/blocks")
+      (line s (join "  bounds [proved] (" (join charged ")")))
+      (line s (join "  bounds [proved] (" (join total ")")))
+      (build-image s (args release "build --nonfunc @/blocks") "@/charged")
+      (verify-both s "@/charged" 0)
+      (execute s "@/charged" 42)
+      (add-checks t 10)
+      (for i 0 2
+        (let memory (== i 0))
+        (let kind (select memory "heap" "steps"))
+        (let price (select memory heap steps))
+        (let units (select memory "bytes" "steps"))
+        (let short (number (- price 1)))
+        (let budget (args "  = note: declared" (args kind "budget is")))
+        (let change (args (join (args short units) ",") "requires at least"))
+        (let note (args budget (args change (args (number price) units))))
+        (let column (select memory (u64 30) (+ 39 (len (number heap)))))
+        (let site (join "@/blocks:17:" (number column)))
+        (write-file s "@/blocks"
+          (replacement exact (select memory charged total) (args kind short)))
+        (block-refusals s t (+ 52 i) site note)))
+
+    (need (== (- t.checks valid) 80) "block prices")
+    (need (== (- t.controls before) 128) "block price controls"))
+
   (fn block-limits ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
@@ -176,19 +252,7 @@
       (let site (join "@/blocks:" (split (ref row) 124)))
       (let note (join "  = note: " row.data))
       (write-file s "@/blocks" (replacement base old-text new-text))
-      (let (mut modes)
-        (Cursor
-          "cost|audit --status --nonfunc|audit --strict --nonfunc|build --nonfunc"))
-      (for i 0 4
-        (let mode (split (ref modes) 124))
-        (let cmd (args mode (select (== i 3) "@/blocks -o @/no-blocks" "@/blocks")))
-        (bad-command s t status cmd)
-        (stderr-has s site)
-        (require s (exact-line s.errors note) note)
-        (let errors (join s.errors ""))
-        (fail-quiet s t status (args dev cmd))
-        (require s (same s.errors errors) cmd)
-        (no-output s (path s "@/no-blocks"))))
+      (block-refusals s t status site note))
 
     (return (need (== (- t.controls before) 80) "block limit controls")))
 
@@ -506,6 +570,7 @@
     (report-cases s t)
     (resource-errors s t)
     (block-limits s t)
+    (block-prices s t)
     (cursors s t)
     (literals s t)
     (return (defaults s t))))
