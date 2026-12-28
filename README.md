@@ -220,21 +220,27 @@ and send one `(build)` line per request:
 printf '(build)\n(build)\n(quit)\n' | build/blade_rel session src/*.blade -o build/next
 ```
 
-The replies are `(ok rebuilt)` and `(ok unchanged)`. After an edit the
-compiler reuses unchanged syntax trees and regenerates machine code. It
-checks proofs again for changed modules and their direct and indirect
-importers. For other modules it can recheck saved proof certificates
-instead of searching for proofs again. If all input bytes are unchanged,
-it reuses the image. Both paths recheck the machine code and write the
-executable from memory. Neither reads the old output or writes cache files.
+The replies are `(ok rebuilt)` and `(ok unchanged)`. If every input byte is
+unchanged, the compiler reuses the image. Otherwise it reuses unchanged
+syntax trees and can keep the symbol index for leading unchanged files.
+An edit invalidates proofs in the changed module and all direct and
+indirect importers. For other modules the compiler can replay saved
+proof certificates instead of searching for proofs again.
+
+For the wide native profile, the compiler can also keep unlinked code
+for leading modules with valid proofs. It emits the rest, resolves calls
+again and checks the final machine code. Put frequently edited modules
+last when practical. Profile changes, whole-program checks and full
+buffers can require more work. Even an unchanged request checks the
+machine code and writes the executable from memory. The compiler never
+reads the old output or writes cache files.
 
 Keep file names, output and flags fixed. Use explicit files with optional
 `--nonfunc` or `--invariants`, not `--std`, `--manifest` or `--cache=DIR`.
-Send `(quit)` or close stdin to stop. An error ends the session with a
-nonzero exit status. If the compiler replies `(restart)`, start a new
-process and resend the unfinished request. The session budget covers up
-to seven rebuilds. Unchanged requests, extra checks, fallback builds and
-stack inference also consume that budget.
+The compiler reuses fixed buffers. The step budget covers one request,
+not the lifetime of the process. There is no request limit. Send `(quit)`
+or close stdin to stop. An error ends the session with a nonzero exit
+status.
 
 **Resources.** `audit` leaves bounds unproved. `build --nonfunc` checks stack,
 heap and steps, rejecting unknown costs. Heap counts bytes requested, not

@@ -299,7 +299,12 @@
       (let build (get ds "build-core"))
       (let workspace (heap-bytes (get ds "fresh-workspace")))
       (let repeats (heap-bytes (get ds "serve")))
-      (need (== repeats 0) "session workspace budget")
+      (need
+        (and
+          (== repeats 0)
+          (== (heap-bytes (get ds "publish-revision")) 0)
+          (== (heap-bytes (get ds "rebuild")) 0)
+          (== (heap-bytes (get ds "emit-fragments")) 0)) "session workspace budget")
       (let core-heap (plus (mapped build.file build.code) (plus workspace repeats)))
       (need (== core-heap build.heap-limit) "build-core mmap budget")
       (let core (plus core-heap (mapped f first)))
@@ -379,62 +384,33 @@
           (plus setup verify)
           (plus (plus per seed) (times (* 31 1024) decision))))))
 
-  (fn session-limit (params (f Source) (name (slice u8))) u64
-    (uses linux (read f name))
-    (bounds (stack 4096) (steps 2199023255552))
-
-    (body
-      (let (mut i) (type u64 (end f (end f (exports f)))))
-      (while (< i (len f.tree))
-        (decreases (- (len f.tree) i))
-        (body
-          (when (and (== (kind f i) Tok.Const) (same (word f (+ i 1)) name))
-            (body
-              (return (number f (+ i 3)))))
-          (set! i (end f i))))
-
-      (need false name)
-      (return 0)))
-
-  (fn session-cost (params (ds (slice Decl)) (fallback u64)) u64
+  (fn session-request (params (ds (slice Decl)) (fallback u64)) u64
     (uses linux (read ds))
     (bounds (stack 16384) (steps 1125899906842624))
 
     (body
-      (let server (get ds "serve"))
-      (let request (session-limit server.file "RequestSteps"))
-      (let dirty (session-limit server.file "RevisionSteps"))
-      (let credits (session-limit server.file "SessionSteps"))
-      (let refresh (plus (budget ds "refresh-inputs") (budget ds "reset-workspace")))
-      (let publish (plus (budget ds "save") (budget ds "write-all")))
-      (let fixed (plus (budget ds "audit-native") (plus refresh publish)))
-      (need (<= fixed request) "session request charge")
       (let files (times 64 (budget ds "revision-file")))
       (let resolve-cost (plus (budget ds "instantiate") (budget ds "prepare-modules")))
       (let select-cost
         (plus (budget ds "select-profile") (budget ds "index-visibility")))
-      (let tune (session-limit server.file "TuneSteps"))
-      (let extra (session-limit server.file "ExtraSteps"))
-      (let prep
-        (plus (plus files resolve-cost) (plus select-cost (budget ds "begin-tapes"))))
+      (let tapes (plus (budget ds "cache-profile") (budget ds "begin-tapes")))
+      (let prep (plus (plus files resolve-cost) (plus select-cost tapes)))
       (let revision (plus prep (budget ds "assemble")))
-      (let rebuild (budget ds "rebuild"))
-      (need (<= (budget ds "audit-native") tune) "session tuned audit")
-      (need
-        (<= (max2 (budget ds "emit-wide") (budget ds "infer-stacks")) extra)
-        "session fallback and inference")
-      (need
-        (and
-          (<= revision dirty)
-          (<= (plus revision (plus fallback (budget ds "infer-stacks"))) rebuild))
-        "session revision charge")
-      (need
-        (<= (plus (times 7 dirty) (times 8 request)) credits)
-        "six edits and one unchanged request")
-      (let local-cost (times 32 (plus (local ds "serve") (budget ds "read-command"))))
-      (let total (plus credits (plus local-cost (budget ds "restart-session"))))
-      (need (<= total server.step-limit) "session step budget")
-      (return server.step-limit)))
+      (let rebuild
+        (plus
+          (times 130 (local ds "rebuild"))
+          (plus revision (plus fallback (budget ds "infer-stacks")))))
+      (need (<= rebuild (budget ds "rebuild")) "session revision charge")
+      (let refresh (plus (budget ds "refresh-inputs") (budget ds "reset-workspace")))
+      (let publish (plus (budget ds "save") (budget ds "write-all")))
+      (let fixed (plus (budget ds "audit-native") (plus refresh publish)))
+      (let request
+        (plus fixed (plus (local ds "publish-revision") (budget ds "rebuild"))))
+      (exact ds "publish-revision" request)
+      (let dispatch (plus (times 65 (local ds "serve")) (budget ds "read-command")))
+      (let total (plus request dispatch))
+      (exact ds "serve" total)
+      (return total)))
 
   (fn resources (params (ds (slice Decl))) unit
     (uses linux (read ds))
@@ -534,7 +510,7 @@
       (let session
         (plus
           (plus (budget ds "make-predictor") (budget ds "first-input"))
-          (plus build (session-cost ds fallback))))
+          (plus build (session-request ds fallback))))
       (let core (plus (budget ds "fresh-workspace") (max2 batch session)))
       (let wasm (plus (plus (budget ds "wasm-build") save) io))
       (let query (max2 (budget ds "inspect-sources") (budget ds "mutate-sources")))
