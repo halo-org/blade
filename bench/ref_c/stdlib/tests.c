@@ -4,6 +4,7 @@
 #include "collections.h"
 #include "streams.h"
 #include "state.h"
+#include "numbers.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -388,6 +389,21 @@ static void checksum_splits(void) {
     }
 }
 
+static void numbers_cases(void) {
+    uint8_t out[20] = {42};
+    struct number x = read_number(TEXT("-9223372036854775808"), signed_decimal);
+    check(x.ok && x.bits == (uint64_t)INT64_MIN, "minimum signed decimal");
+    check(!write_number(out, 19, x.bits, signed_decimal) && out[0] == 42, "short integer buffer");
+    check(write_number(out, 20, x.bits, signed_decimal) == 20 &&
+          !memcmp(out, "-9223372036854775808", 20), "format signed minimum");
+    x = read_number(TEXT("18446744073709551615"), decimal);
+    check(x.ok && x.bits == UINT64_MAX, "maximum unsigned decimal");
+    check(!read_number(TEXT("18446744073709551616"), decimal).ok, "decimal overflow");
+    check(!read_number(TEXT("00000000000000000"), hexadecimal).ok, "hex width");
+    check(!read_number(TEXT("-"), signed_decimal).ok, "missing digits");
+    check(write_number(out, 20, 0xabc, hexadecimal) == 3 && !memcmp(out, "abc", 3), "format hex");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -406,4 +422,5 @@ void test_kernels(void) {
     checksum_splits();
     exchange_cases();
     profile_cases();
+    numbers_cases();
 }

@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 156 workloads once without pinning or printing
+The first command checks 168 workloads once without pinning or printing
 times. The second also measures performance on CPU 5 using `taskset`. Set
 `CPU` to another allowed CPU number if needed. Pinning must succeed.
 
@@ -26,7 +26,7 @@ sanitized program with its default runtime, the runner tries GCC's
 
 ## What runs
 
-The runner builds the [Blade benchmarks](../../std) and eight boundary
+The runner builds the [Blade benchmarks](../../std) and the boundary
 suites in this directory with checked Release builds. Dev and Release
 both verify each executable. The C driver and kernels compile as C11
 at `-O3` without LTO. Separate translation units keep repeated calls
@@ -54,6 +54,7 @@ on fixed inputs from collapsing into one operation.
 | [exchange](exchange.blade) | Chunked and pipelined requests, HTTP/2 settings, continuations and credit, WebSocket fragmentation, control frames and split masks |
 | [pressure](pressure.blade) | B+ tree splits and deletes, timer order, ring saturation, partial transfers, slab and map reuse, sequence operations and sorting |
 | [elections](elections.blade) | Raft elections, delayed replies, log catch-up, replacement of uncommitted entries and rejection of conflicting commits |
+| [numbers](numbers.blade) | Integer parsing, overflow boundaries, formatting, short buffers and round trips |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -81,7 +82,7 @@ proposals. The AEAD stream rate counts both sealing and opening. Mux and
 reactor rates count 64 bytes per transfer, excluding credit messages and
 the return trip respectively.
 
-The eight boundary suites count one operation per outer iteration.
+The boundary suites count one operation per outer iteration.
 For example, a B+ tree operation in `pressure` inserts 128 keys and runs
 128 lookups or removals. Each Raft operation runs one scenario from
 fresh replicas. A short AEAD operation seals and opens one record.
