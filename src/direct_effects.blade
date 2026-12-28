@@ -3,48 +3,66 @@
     prepare-modules)
   (import DirectContext Diag Lex X64)
 
+  (fn suggest-module ((c (ref Driver)) (i u64) (end u64)) unit
+    (uses linux (read c))
+    (bounds (stack 424) (steps 140737488355328))
+
+    (let (mut best-d) (type u64 3))
+    (let (mut best-m) (type u64 0))
+    (let (mut cand) (type u64 1))
+    (assert (<= end 262144))
+    (for scan cand end
+      (assert (or (<= scan cand) (!= (kind c cand) Tok.Module)))
+      (when (== scan cand)
+        (when (== (kind c cand) Tok.Module)
+          (let dist (edit-distance (word c i) (word c (+ cand 1))))
+          (when (and (> dist 0) (< dist best-d))
+            (set! best-d dist)
+            (set! best-m cand))
+          (set! cand (next c cand)))))
+
+    (when (!= best-m 0) (diag-did-you-mean (word c (+ best-m 1))))
+    unit)
+
   (fn interfaces ((c (ref Driver))) bool
     (uses linux (read c))
-    (bounds (stack 1240) (steps 281474976710656))
+    (bounds (stack 1200) (steps 281474976710656))
 
     (let (mut m) (type u64 1))
-    (let end c.count)
-    (while (and (< m end) (== (kind c m) Tok.Module))
-      (decreases (- end m))
-      (let exports (+ m 2))
-      (let imports (next c exports))
-      (for i (+ exports 1) imports
-        (invariant (<= i imports))
-        (when (!= (owner c (resolve c i)) m)
-          (diag-header-item 4 "exported symbol "
-            (word c i) " is not declared in this module")
-          (diag-node c i "cannot re-export symbol from another module")
-          (diag-help
-            "define this symbol in this module or remove it from '(export ...)'")
-          (return false)))
+    (let end (u64 c.count))
+    (assert (<= end 262144))
+    (for visit m end
+      (assert (or (<= visit m) (!= (kind c m) Tok.Module)))
+      (when (== visit m)
+        (when (== (kind c m) Tok.Module)
+          (let exports (+ m 2))
+          (let imports (u64 (next c exports)))
+          (assert (<= imports 262144))
+          (let first (+ exports 1))
+          (for i first imports
+            (invariant (<= i imports))
+            (when (!= (owner c (resolve c i)) m)
+              (diag-header-item 4 "exported symbol "
+                (word c i) " is not declared in this module")
+              (diag-node c i "cannot re-export symbol from another module")
+              (diag-help
+                "define this symbol in this module or remove it from '(export ...)'")
+              (return false)))
 
-      (for i (+ imports 1) (next c imports)
-        (invariant (<= i (next c imports)))
-        (when (== (find-module c i m) 0)
-          (diag-header-item 4 "imported module " (word c i) " was not provided")
-          (diag-node c i "no input file defines this module")
-          (let (mut best-d) (type u64 3))
-          (let (mut best-m) (type u64 0))
-          (let (mut cand) (type u64 1))
-          (while (and (< cand end) (== (kind c cand) Tok.Module))
-            (decreases (- end cand))
-            (let dist (edit-distance (word c i) (word c (+ cand 1))))
-            (when (and (> dist 0) (< dist best-d))
-              (set! best-d dist)
-              (set! best-m cand))
-            (set! cand (next c cand)))
+          (let start (+ imports 1))
+          (let stop (u64 (next c imports)))
+          (assert (<= stop 262144))
+          (for i start stop
+            (invariant (<= i (next c imports)))
+            (when (== (find-module c i m) 0)
+              (diag-header-item 4 "imported module " (word c i) " was not provided")
+              (diag-node c i "no input file defines this module")
+              (suggest-module c i end)
+              (diag-help
+                "pass the file defining this module on the command line or remove the unused import")
+              (return false)))
 
-          (when (!= best-m 0) (diag-did-you-mean (word c (+ best-m 1))))
-          (diag-help
-            "pass the file defining this module on the command line or remove the unused import")
-          (return false)))
-
-      (set! m (next c m)))
+          (set! m (next c m)))))
 
     (return true))
 
@@ -100,6 +118,7 @@
     (uses linux (read c))
     (bounds (stack 960) (steps 70368744177664))
 
+    (assert (<= stop 262144))
     (for i first stop
       (let op (word c i))
       (when (or (equal op "trust") (or (equal op "admit") (equal op "assume")))
@@ -113,9 +132,18 @@
 
     (return unit))
 
+  (fn row-access ((c (ref Driver)) (i u64)) u64
+    (uses (read c))
+    (bounds (stack 136) (steps 4294967296))
+
+    (let s (word c i))
+    (when (equal s "write") (return 2))
+    (when (equal s "read") (return 1))
+    0)
+
   (fn capability ((c (ref Driver)) (d u64) (p u64)) u64
     (uses linux (read c))
-    (bounds (stack 976) (steps 4398046511104))
+    (bounds (stack 952) (steps 4398046511104))
 
     (let row (slot c d Tok.Uses))
     (when (== row 0)
@@ -123,29 +151,28 @@
       (return (parameter-access c p)))
     (let op (== (kind c d) Tok.Op))
     (let (mut mode) (type u64 0))
-    (let (mut i) (type u64 (+ row 1)))
-    (while (< i (next c row))
-      (decreases (- (next c row) i))
-      (let s (word c i))
-      (let writing (equal s "write"))
-      (let access (or writing (equal s "read")))
-      (when (or (!= (kind c i) Tok.Head) (not access))
-        (when op (fx-error c i d "operations permit only read and write access"))
-        (when (!= c.boundary 64) (effect-error c d i s)))
-      (let (mut first) (type u64 (+ i 1)))
-      (when (not access) (set! first (next c i)))
-      (for j first (next c i)
-        (when (or op (== p d))
-          (when (== (find-parameter c (+ d 2) j) 0)
-            (when op (fx-error c j d "unknown operation parameter"))
-            (effect-error c d j (word c j))))
-        (when (or (== p d) (same c p j))
-          (when (and (!= p d) (!= mode 0))
-            (when op (fx-error c j p "duplicate operation access"))
-            (effect-error c d j (word c j)))
-          (set! mode (| mode (+ 1 (u64 writing))))))
-
-      (set! i (next c i)))
+    (let (mut head) (type u64 (+ row 1)))
+    (let stop (u64 (next c row)))
+    (assert (<= stop 262144))
+    (for j head stop
+      (when (== j (next c head)) (set! head j))
+      (let access (row-access c head))
+      (if (== j head)
+        (body
+          (when (or (!= (kind c head) Tok.Head) (== access 0))
+            (when op (fx-error c head d "operations permit only read and write access"))
+            (when (!= c.boundary 64) (effect-error c d head (word c head)))))
+        (body
+          (when (!= access 0)
+            (when (or op (== p d))
+              (when (== (find-parameter c (+ d 2) j) 0)
+                (when op (fx-error c j d "unknown operation parameter"))
+                (effect-error c d j (word c j))))
+            (when (or (== p d) (same c p j))
+              (when (and (!= p d) (!= mode 0))
+                (when op (fx-error c j p "duplicate operation access"))
+                (effect-error c d j (word c j)))
+              (set! mode (| mode access)))))))
 
     (when (and (== mode 0) (!= d p)) (return (parameter-access c p)))
     (return mode))
@@ -154,23 +181,53 @@
     (uses linux (write c))
     (bounds (stack 1032) (steps 140737488355328))
 
-    (let mark (ref (at c.values m)))
-    (when (!= mark.hi 0) (return unit))
-    (set! mark.hi 1)
-    (let (mut decl) (type u64 (next c (after-second c m))))
-    (while (< decl (next c m))
-      (decreases (- (next c m) decl))
-      (let k (kind c decl))
-      (when (== k Tok.Axiom) (effect-error c d decl "axiom"))
-      (when (and (!= k Tok.Effect) (and (!= k Tok.Fn) (!= k Tok.Generic)))
-        (pure-ghost c d decl (next c decl)))
-      (set! decl (next c decl)))
+    (when (!= (at c.values m hi) 0) (return unit))
+    (set! (at c.values m hi) 1)
+    (let stop (u64 (next c m)))
+    (assert (<= stop 262144))
+    (set! m (next c (after-second c m)))
+    (for visit m stop
+      (assert (<= visit m))
+      (when (== visit m)
+        (when (== (kind c m) Tok.Axiom) (effect-error c d m "axiom"))
+        (when
+          (and
+            (!= (kind c m) Tok.Effect)
+            (and (!= (kind c m) Tok.Fn) (!= (kind c m) Tok.Generic)))
+          (pure-ghost c d m (next c m)))
+        (set! m (next c m))))
 
     (return unit))
 
+  (fn check-header ((c (ref Driver)) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1104) (steps 281474976710656))
+
+    (let params-end (u64 (after-second c d)))
+    (let (mut p) (type u64 (+ d 3)))
+    (assert (<= params-end 262144))
+    (for param p params-end
+      (assert (<= param p))
+      (when (== param p)
+        (let access (capability c d p))
+        (when (and (== (primitive (word c (+ p 1))) 0) (== access 0))
+          (effect-error c d p (word c p)))
+        (pure-ghost c d (+ p 1) (next c p))
+        (set! p (next c p))))
+
+    (let stop (u64 (last-child c d)))
+    (assert (<= stop 262144))
+    (for visit p stop
+      (assert (<= visit p))
+      (when (== visit p)
+        (when (!= (kind c p) 59) (pure-ghost c d p (next c p)))
+        (set! p (next c p))))
+
+    unit)
+
   (fn effect-header ((c (ref Driver)) (d u64)) unit
     (uses linux (write c))
-    (bounds (stack 1232) (steps 562949953421312))
+    (bounds (stack 1176) (steps 562949953421312))
 
     (pure-module c (owner c d) d)
     (pure-module c (owner c (last-child c d)) d)
@@ -180,77 +237,31 @@
     (when (and (!= limits 0) (!= (budget-heap c limits) 0))
       (effect-error c d (slot c limits 32) "heap"))
     (let _ (capability c d d))
-    (let params-end (after-second c d))
-    (let (mut p) (type u64 (+ d 3)))
-    (while (< p params-end)
-      (decreases (- params-end p))
-      (let access (capability c d p))
-      (when (and (== (primitive (word c (+ p 1))) 0) (== access 0))
-        (effect-error c d p (word c p)))
-      (pure-ghost c d (+ p 1) (next c p))
-      (set! p (next c p)))
-
-    (while (< p (last-child c d))
-      (decreases (- (last-child c d) p))
-      (when (!= (kind c p) 59) (pure-ghost c d p (next c p)))
-      (set! p (next c p)))
-
+    (check-header c d)
     (return unit))
 
-  (fn borrow-root ((c (ref Driver)) (d u64) (id u64) (writing bool)) u64
+  (fn local-root ((c (ref Driver)) (d u64) (x u64)) u64
     (uses linux (read c))
-    (bounds (stack 1264) (steps 281474976710656))
+    (bounds (stack 928) (steps 70368744177664))
 
-    (let (mut x) (type u64 id))
-    (let external (== (at c.values d lo) 0))
-    (for hop 0 (+ id 1)
-      (let stop (next c x))
-      (while (!= (kind c x) Tok.Name)
-        (decreases (- stop x))
-        (let k (kind c x))
-        (when (and (not writing) (== k Tok.Bytes)) (return x))
-        (let builtin (and (== k Tok.Head) (== (find-decl c x) 0)))
-        (when (and (not writing) (== k Tok.If))
-          (let yes (next c (+ x 1)))
-          (let no (next c yes))
-          (when
-            (and
-              (== no (+ yes 2))
-              (== (next c x) (+ no 2))
-              (== (kind c (+ yes 1)) Tok.Bytes)
-              (== (kind c (+ no 1)) Tok.Bytes))
-            (return x)))
-        (when (and (and builtin (not writing)) (equal (word c x) "select"))
-          (when (< (+ x 1) stop)
-            (let arm (next c (+ x 1)))
-            (when
-              (and
-                (== (+ arm 2) (next c x))
-                (and (== (kind c arm) Tok.Bytes) (== (kind c (+ arm 1)) Tok.Bytes)))
-              (return x))))
-        (let view (and (and builtin external) (equal (word c x) "view-as")))
-        (when
-          (not
-            (or
-              (or (or (== k 18) (== k 29)) view)
-              (or (== k 48) (and builtin (equal (word c x) "window")))))
-          (effect-error c d x (word c x)))
-        (set! x (+ (+ x 1) (u64 view)))
-        (when (>= x stop) (effect-error c d id "place")))
-
-      (let (mut root) (type u64 0))
-      (let (mut p) (type u64 (+ d 3)))
-      (let end (after-second c d))
-      (while (< p end)
-        (decreases (- end p))
+    (let (mut root) (type u64 0))
+    (let (mut p) (type u64 (+ d 3)))
+    (let end (u64 (after-second c d)))
+    (assert (<= end 262144))
+    (for arg p end
+      (assert (<= arg p))
+      (when (== arg p)
         (when (fx-refers c x p)
           (when (!= root 0) (effect-error c d x "alias"))
           (set! root p))
-        (set! p (next c p)))
+        (set! p (next c p))))
 
-      (let (mut i) (type u64 (last-child c d)))
-      (while (< i x)
-        (decreases (- x i))
+    (let (mut i) (type u64 (last-child c d)))
+    (let bound (u64 x))
+    (assert (<= bound 262144))
+    (for visit i bound
+      (assert (<= visit i))
+      (when (== visit i)
         (let k (kind c i))
         (if (and (== k Tok.Body) (<= (next c i) x))
           (body
@@ -261,8 +272,56 @@
               (when (fx-refers c x name)
                 (when (!= root 0) (effect-error c d x "alias"))
                 (set! root name)))
-            (set! i (+ i 1)))))
+            (set! i (+ i 1))))))
 
+    root)
+
+  (fn borrow-root ((c (ref Driver)) (d u64) (id u64) (writing bool)) u64
+    (uses linux (read c))
+    (bounds (stack 1232) (steps 281474976710656))
+
+    (let (mut x) (type u64 id))
+    (let external (== (at c.values d lo) 0))
+    (let limit (u64 (+ id 1)))
+    (assert (<= limit 262145))
+    (for hop 0 limit
+      (let stop (u64 (next c x)))
+      (assert (<= stop 262144))
+      (for node x stop
+        (when (and (== node x) (!= (kind c x) Tok.Name))
+          (let k (kind c x))
+          (when (and (not writing) (== k Tok.Bytes)) (return x))
+          (let builtin (and (== k Tok.Head) (== (find-decl c x) 0)))
+          (when (and (not writing) (== k Tok.If))
+            (let yes (next c (+ x 1)))
+            (let no (next c yes))
+            (when
+              (and
+                (== no (+ yes 2))
+                (== (next c x) (+ no 2))
+                (== (kind c (+ yes 1)) Tok.Bytes)
+                (== (kind c (+ no 1)) Tok.Bytes))
+              (return x)))
+          (when (and (and builtin (not writing)) (equal (word c x) "select"))
+            (when (< (+ x 1) stop)
+              (let arm (next c (+ x 1)))
+              (when
+                (and
+                  (== (+ arm 2) (next c x))
+                  (and (== (kind c arm) Tok.Bytes) (== (kind c (+ arm 1)) Tok.Bytes)))
+                (return x))))
+          (let view (and (and builtin external) (equal (word c x) "view-as")))
+          (when
+            (not
+              (or
+                (or (or (== k 18) (== k 29)) view)
+                (or (== k 48) (and builtin (equal (word c x) "window")))))
+            (effect-error c d x (word c x)))
+          (set! x (+ (+ x 1) (u64 view)))
+          (when (>= x stop) (effect-error c d id "place"))))
+
+      (let end (after-second c d))
+      (let (mut root) (type u64 (local-root c d x)))
       (when (== root 0)
         (when (not writing)
           (set! root (find-decl c x))
@@ -292,48 +351,61 @@
     (effect-error c d id "alias")
     (return 0))
 
+  (fn check-reference ((c (ref Driver)) (d u64) (root u64) (other u64)) unit
+    (uses linux (read c))
+    (bounds (stack 864) (steps 70368744177664))
+
+    (let stop (u64 (next c other)))
+    (assert (<= stop 262144))
+    (for i other stop
+      (when (fx-refers c i root) (effect-error c d i "alias")))
+
+    unit)
+
   (fn call-access ((c (ref Driver)) (d u64) (target u64) (first u64) (stop u64)) unit
     (uses linux (read c))
-    (bounds (stack 1400) (steps 1125899906842624))
+    (bounds (stack 1384) (steps 1125899906842624))
 
-    (let end (after-second c target))
+    (let end (u64 (after-second c target)))
     (when (< (capability c target target) 2) (return unit))
     (let (mut p) (type u64 (+ target 3)))
     (let (mut x) (type u64 first))
-    (while (and (< p end) (< x stop))
-      (decreases (- end p))
-      (let ty (kind c (+ p 1)))
-      (if (>= (capability c target p) 2)
-        (body
-          (let root (borrow-root c d x true))
-          (let (mut other) (type u64 first))
-          (let (mut formal) (type u64 (+ target 3)))
-          (while (and (< other stop) (< formal end))
-            (decreases (- stop other))
-            (when (!= other x)
-              (for i other (next c other)
-                (when (fx-refers c i root) (effect-error c d i "alias")))
-
-              (let t (kind c (+ formal 1)))
-              (when (or (== t 16) (or (== t 41) (or (== t 48) (== t 53))))
-                (when (== root (borrow-root c d other false))
-                  (effect-error c d other "alias"))))
-            (set! formal (next c formal))
-            (set! other (next c other))))
-        (body
-          (when
-            (and
-              (!= (kind c x) Tok.Bytes)
-              (or (or (== ty 16) (== ty 41)) (or (== ty 48) (== ty 53))))
-            (let _ (borrow-root c d x false)))))
-      (set! p (next c p))
-      (set! x (next c x)))
+    (assert (<= end 262144))
+    (for arg p end
+      (when (== arg p)
+        (when (< x stop)
+          (let ty (kind c (+ p 1)))
+          (if (>= (capability c target p) 2)
+            (body
+              (let root (borrow-root c d x true))
+              (let (mut other) (type u64 first))
+              (let (mut formal) (type u64 (+ target 3)))
+              (assert (<= stop 262144))
+              (for scan other stop
+                (when (== scan other)
+                  (when (< formal end)
+                    (when (!= other x)
+                      (check-reference c d root other)
+                      (let t (kind c (+ formal 1)))
+                      (when (or (== t 16) (or (== t 41) (or (== t 48) (== t 53))))
+                        (when (== root (borrow-root c d other false))
+                          (effect-error c d other "alias"))))
+                    (set! formal (next c formal))
+                    (set! other (next c other))))))
+            (body
+              (when
+                (and
+                  (!= (kind c x) Tok.Bytes)
+                  (or (or (== ty 16) (== ty 41)) (or (== ty 48) (== ty 53))))
+                (let _ (borrow-root c d x false)))))
+          (set! p (next c p))
+          (set! x (next c x)))))
 
     (return unit))
 
   (fn pure-call ((c (ref Driver)) (d u64) (node u64)) u64
     (uses linux (read c))
-    (bounds (stack 1512) (steps 4503599627370496))
+    (bounds (stack 1496) (steps 4503599627370496))
 
     (let id (+ node (u64 (== (kind c node) 23))))
     (let s (word c id))
@@ -369,10 +441,13 @@
 
   (fn check-closure ((c (ref Driver)) (root u64)) unit
     (uses linux (write c))
-    (bounds (stack 1632) (steps 18014398509481984))
+    (bounds (stack 1624) (steps 18014398509481984))
 
     (let (mut d) (type u64 root))
-    (for step 0 (+ c.count 1)
+    (let limit (u64 (+ c.count 1)))
+    (assert (<= limit 262145))
+    (for step 0 limit
+      (invariant (<= step limit))
       (let mark (ref (at c.values d)))
       (when (== mark.lo 0)
         (effect-header c d)
@@ -411,23 +486,25 @@
 
     (let (mut i) (type u64 (last-child c d)))
     (let end (u64 (at c.nodes d end)))
-    (while (< i end)
-      (decreases (- end i))
-      (let node (ref (at c.nodes i)))
-      (let k node.kind)
-      (when (or (== k Tok.Head) (== k Tok.Call))
-        (let id (+ i (u64 (== k Tok.Call))))
-        (let target (find-decl c id))
-        (when
-          (and
-            (!= target 0)
-            (and (== (at c.nodes target kind) Tok.Fn) (!= (at c.values target hi) 0)))
-          (call-access c d target (+ id 1) node.end)))
-      (if (or (== k Tok.By) (or (== k Tok.Invariant) (== k Tok.Decreases)))
-        (body
-          (set! i node.end))
-        (body
-          (set! i (+ i 1)))))
+    (assert (<= end 262144))
+    (for visit i end
+      (assert (<= visit i))
+      (when (== visit i)
+        (let node (ref (at c.nodes i)))
+        (let k node.kind)
+        (when (or (== k Tok.Head) (== k Tok.Call))
+          (let id (+ i (u64 (== k Tok.Call))))
+          (let target (find-decl c id))
+          (when
+            (and
+              (!= target 0)
+              (and (== (at c.nodes target kind) Tok.Fn) (!= (at c.values target hi) 0)))
+            (call-access c d target (+ id 1) node.end)))
+        (if (or (== k Tok.By) (or (== k Tok.Invariant) (== k Tok.Decreases)))
+          (body
+            (set! i node.end))
+          (body
+            (set! i (+ i 1))))))
 
     (return unit))
 
@@ -449,14 +526,17 @@
 
   (fn incoming-modules ((c (ref Driver))) u64
     (uses (read c))
-    (bounds (stack 120) (steps 4398046511104))
+    (bounds (stack 96) (steps 176158))
 
     (when (not c.indexed-scopes) (return AllModules))
     (let (mut mask) (type u64 0))
-    (for i 0 c.globals
+    (let limit (u64 c.globals))
+    (assert (<= limit 4096))
+    (for i 0 limit
+      (invariant (<= i limit))
       (let d (at c.decl i))
-      (when (and (== (kind c d) Tok.Fn) (!= (at c.values d hi) 0))
-        (set! mask (| mask (<< (u64 1) (at c.visibility (owner c d)))))))
+      (when (and (== (at c.nodes d kind) Tok.Fn) (!= (at c.values d hi) 0))
+        (set! mask (| mask (<< (u64 1) (at c.visibility (at c.module-id d)))))))
 
     (return mask))
 
@@ -466,7 +546,9 @@
     (spec
       (ensures (closed-pure-roots c.pure-roots c.decl c.globals checked)))
 
-    (for i 0 (len checked)
+    (let capacity (len checked))
+    (assert (<= capacity 4096))
+    (for i 0 capacity
       (set! (at checked i) 0))
 
     (let declarations (u64 c.globals))
@@ -593,51 +675,69 @@
 
   (fn fx-name ((c (ref Driver)) (id u64)) unit
     (uses linux (read c))
-    (bounds (stack 768) (steps 68719476736))
+    (bounds (stack 744) (steps 68719476736))
 
-    (let s (word c id))
-    (for j 0 (len s)
-      (when (== (at s j) 46)
+    (let size (u64 (at c.nodes id size)))
+    (assert (<= size 2097152))
+    (for j 0 size
+      (invariant (<= j size))
+      (when (== (at c.source (+ j (at c.nodes id start))) 46)
         (fx-error c id 0 "effect and operation names must be undotted")))
 
     (return unit))
+
+  (fn require-effect ((c (ref Driver)) (id u64) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 720) (steps 4294967296))
+
+    (when (or (== d 0) (!= (kind c d) Tok.Effect)) (fx-error c id d "unknown effect"))
+    unit)
 
   (fn fx-effect ((c (ref Driver)) (id u64)) u64
     (uses linux (read c))
     (bounds (stack 920) (steps 35184372088832))
 
     (let d (find-decl c id))
-    (when (or (== d 0) (!= (kind c d) Tok.Effect)) (fx-error c id d "unknown effect"))
+    (require-effect c id d)
     (return d))
 
   (fn fx-op ((c (ref Driver)) (e u64) (name (slice u8))) u64
     (uses (read c name))
-    (bounds (stack 136) (steps 1099511627776))
+    (bounds (stack 120) (steps 1099511627776))
 
     (let (mut p) (type u64 (+ e 2)))
-    (while (< p (next c e))
-      (decreases (- (next c e) p))
-      (when (and (== (kind c p) Tok.Op) (equal name (word c (+ p 1)))) (return p))
-      (set! p (next c p)))
+    (let stop (u64 (at c.nodes e end)))
+    (assert (<= stop 262144))
+    (for visit p stop
+      (assert (<= visit p))
+      (when (== visit p)
+        (when
+          (and
+            (== (at c.nodes p kind) Tok.Op)
+            (equal name
+              (window c.source (at c.nodes (+ p 1) start) (at c.nodes (+ p 1) size))))
+          (return p))
+        (set! p (at c.nodes p end))))
 
     (return 0))
 
-  (fn fx-unique ((c (ref Driver)) (first u64) (id u64) (offset u64) (reason (slice u8)))
-    unit
-    (uses linux (read c reason))
-    (bounds (stack 728) (steps 4398046511104))
+  (fn fx-previous ((c (ref Driver)) (first u64) (current u64) (offset u64)) u64
+    (uses (read c))
+    (bounds (stack 56) (steps 9437196))
 
-    (let (mut q) (type u64 first))
-    (while (< q id)
-      (decreases (- id q))
-      (when (same c (+ id offset) (+ q offset)) (fx-error c id q reason))
-      (set! q (next c q)))
+    (assert (<= current 262144))
+    (for visit first current
+      (assert (<= visit first))
+      (when (== visit first)
+        (when (== (at c.symbol (+ current offset)) (at c.symbol (+ first offset)))
+          (return first))
+        (set! first (at c.nodes first end))))
 
-    (return unit))
+    0)
 
-  (fn fx-interface ((c (ref Driver)) (e u64)) unit
+  (fn check-effect-name ((c (ref Driver)) (e u64)) unit
     (uses linux (read c))
-    (bounds (stack 1344) (steps 1125899906842624))
+    (bounds (stack 808) (steps 1099511627776))
 
     (fx-name c (+ e 1))
     (let name (word c (+ e 1)))
@@ -648,26 +748,46 @@
           (or (equal name "read") (equal name "write"))
           (or (equal name "trust") (equal name "syscall"))))
       (fx-error c (+ e 1) e "effect collides with a built-in capability"))
-    (let (mut op) (type u64 (+ e 2)))
-    (while (< op (next c e))
-      (decreases (- (next c e) op))
-      (let key (+ op 1))
-      (fx-name c key)
-      (let first (fx-op c e (word c key)))
-      (when (!= first op) (fx-error c key first "duplicate operation"))
-      (let _ (capability c op op))
-      (let ret (after-second c op))
-      (let _ (resolve-type c ret))
-      (let (mut p) (type u64 (+ op 3)))
-      (while (< p ret)
-        (decreases (- ret p))
-        (fx-unique c (+ op 3) p 0 "duplicate operation parameter")
-        (let _ (resolve-type c (+ p 1)))
-        (when (and (== (capability c op p) 0) (== (primitive (word c (+ p 1))) 0))
-          (fx-error c p key "missing operation parameter access"))
-        (set! p (next c p)))
+    unit)
 
-      (set! op (next c op)))
+  (fn check-operation-name ((c (ref Driver)) (e u64) (op u64) (key u64)) unit
+    (uses linux (read c))
+    (bounds (stack 800) (steps 4398046511104))
+
+    (fx-name c key)
+    (let first (fx-op c e (word c key)))
+    (when (!= first op) (fx-error c key first "duplicate operation"))
+    unit)
+
+  (fn fx-interface ((c (ref Driver)) (e u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1336) (steps 1125899906842624))
+
+    (check-effect-name c e)
+    (let (mut op) (type u64 (+ e 2)))
+    (let stop (u64 (next c e)))
+    (assert (<= stop 262144))
+    (for visit op stop
+      (assert (<= visit op))
+      (when (== visit op)
+        (let key (+ op 1))
+        (check-operation-name c e op key)
+        (let _ (capability c op op))
+        (let ret (u64 (after-second c op)))
+        (let _ (resolve-type c ret))
+        (let (mut p) (type u64 (+ op 3)))
+        (assert (<= ret 262144))
+        (for arg p ret
+          (assert (<= arg p))
+          (when (== arg p)
+            (let prior (fx-previous c (+ op 3) p 0))
+            (when (!= prior 0) (fx-error c p prior "duplicate operation parameter"))
+            (let _ (resolve-type c (+ p 1)))
+            (when (and (== (capability c op p) 0) (== (primitive (word c (+ p 1))) 0))
+              (fx-error c p key "missing operation parameter access"))
+            (set! p (next c p))))
+
+        (set! op (next c op))))
 
     (return unit))
 
@@ -685,20 +805,50 @@
     (uses linux (read c))
     (bounds (stack 1320) (steps 2251799813685248))
 
-    (let (mut a) (type u64 (+ op 3)))
-    (let (mut b) (type u64 (+ method 3)))
-    (let ret (after-second c op))
+    (let ret (u64 (after-second c op)))
     (let actual (after-second c method))
-    (while (and (< a ret) (< b actual))
-      (decreases (- ret a))
-      (when (or (not (same c a b)) (not (fx-same-type c (+ a 1) (+ b 1))))
-        (fx-error c b a "operation signature mismatch"))
-      (set! a (next c a))
-      (set! b (next c b)))
+    (assert (<= ret 262144))
+    (set! op (+ op 3))
+    (set! method (+ method 3))
+    (for arg op ret
+      (assert (or (<= arg op) (>= method actual)))
+      (when (== arg op)
+        (when (< method actual)
+          (when
+            (or (not (same c op method)) (not (fx-same-type c (+ op 1) (+ method 1))))
+            (fx-error c method op "operation signature mismatch"))
+          (set! op (next c op))
+          (set! method (next c method)))))
 
-    (when (or (or (!= a ret) (!= b actual)) (not (fx-same-type c ret actual)))
+    (when (or (or (!= op ret) (!= method actual)) (not (fx-same-type c ret actual)))
       (fx-error c actual ret "operation signature mismatch"))
     (return unit))
+
+  (fn operation-target ((c (ref Driver)) (w u64) (e u64) (p u64)) u64
+    (uses linux (read c))
+    (bounds (stack 760) (steps 4398046511104))
+
+    (let name (word c (+ p 1)))
+    (let op (fx-op c e name))
+    (when (== op 0) (fx-error c (+ p 1) e "unknown operation"))
+    (when (!= (fx-op c w name) p) (fx-error c (+ p 1) op "duplicate operation"))
+    op)
+
+  (fn check-complete ((c (ref Driver)) (w u64) (e u64)) unit
+    (uses linux (read c))
+    (bounds (stack 768) (steps 4398046511104))
+
+    (let (mut p) (type u64 (+ e 2)))
+    (let ops (u64 (next c e)))
+    (assert (<= ops 262144))
+    (for check p ops
+      (assert (<= check p))
+      (when (== check p)
+        (when (== (fx-op c w (word c (+ p 1))) 0)
+          (fx-error c w (+ p 1) "missing operation"))
+        (set! p (next c p))))
+
+    unit)
 
   (fn fx-handler ((c (ref Driver)) (h u64)) unit
     (uses linux (read c))
@@ -706,52 +856,61 @@
 
     (let first (next c (+ h 1)))
     (let (mut w) (type u64 first))
-    (while (< w (next c h))
-      (decreases (- (next c h) w))
-      (let e (fx-effect c (+ w 1)))
-      (fx-unique c first w 1 "duplicate handler")
-      (let (mut p) (type u64 (+ w 2)))
-      (when (== (kind c p) Tok.State) (set! p (next c p)))
-      (while (< p (next c w))
-        (decreases (- (next c w) p))
-        (let name (word c (+ p 1)))
-        (let op (fx-op c e name))
-        (when (== op 0) (fx-error c (+ p 1) e "unknown operation"))
-        (when (!= (fx-op c w name) p) (fx-error c (+ p 1) op "duplicate operation"))
-        (fx-signature c op p)
-        (set! p (next c p)))
+    (let stop (u64 (next c h)))
+    (assert (<= stop 262144))
+    (for visit w stop
+      (assert (<= visit w))
+      (when (== visit w)
+        (let e (fx-effect c (+ w 1)))
+        (let prior (fx-previous c first w 1))
+        (when (!= prior 0) (fx-error c w prior "duplicate handler"))
+        (let (mut p) (type u64 (+ w 2)))
+        (when (== (kind c p) Tok.State) (set! p (next c p)))
+        (let methods (u64 (next c w)))
+        (assert (<= methods 262144))
+        (for method p methods
+          (assert (<= method p))
+          (when (== method p)
+            (fx-signature c (operation-target c w e p) p)
+            (set! p (next c p))))
 
-      (set! p (+ e 2))
-      (while (< p (next c e))
-        (decreases (- (next c e) p))
-        (when (== (fx-op c w (word c (+ p 1))) 0)
-          (fx-error c w (+ p 1) "missing operation"))
-        (set! p (next c p)))
-
-      (set! w (next c w)))
+        (check-complete c w e)
+        (set! w (next c w))))
 
     (return unit))
 
   (fn fx-permit ((c (ref Driver)) (d u64) (id u64) (e u64)) unit
     (uses linux (read c))
-    (bounds (stack 1008) (steps 281474976710656))
+    (bounds (stack 984) (steps 281474976710656))
 
-    (let row (slot c d 59))
+    (let start (last-child c d))
+    (let (mut row) (type u64 (slot c d 59)))
     (when (!= row 0)
-      (let (mut p) (type u64 (+ row 1)))
-      (while (< p (next c row))
-        (decreases (- (next c row) p))
-        (when
-          (and (and (== (kind c p) Tok.Name) (same c p (+ e 1))) (== (fx-effect c p) e))
-          (return unit))
-        (set! p (next c p))))
-    (for i (last-child c d) id
+      (let stop (u64 (next c row)))
+      (assert (<= stop 262144))
+      (set! row (+ row 1))
+      (for visit row stop
+        (assert (<= visit row))
+        (when (== visit row)
+          (when (and (== (kind c row) Tok.Name) (same c row (+ e 1)))
+            (set! d (resolve-key c row (at c.symbol row)))
+            (require-effect c row d)
+            (when (== d e) (return unit)))
+          (set! row (next c row)))))
+    (assert (<= id 262144))
+    (for i start id
       (when (and (== (kind c i) Tok.Handle) (< id (next c (+ i 1))))
-        (let (mut w) (type u64 (next c (+ i 1))))
-        (while (< w (next c i))
-          (decreases (- (next c i) w))
-          (when (== (fx-effect c (+ w 1)) e) (return unit))
-          (set! w (next c w)))))
+        (set! row (next c (+ i 1)))
+        (let handlers (u64 (next c i)))
+        (assert (<= handlers 262144))
+        (for scan row handlers
+          (assert (<= scan row))
+          (when (== scan row)
+            (set! d (+ row 1))
+            (let decl (resolve-key c d (at c.symbol d)))
+            (require-effect c d decl)
+            (when (== decl e) (return unit))
+            (set! row (next c row))))))
 
     (diag-header-item 4 "unhandled effect " (word c (+ e 1)) "")
     (diag-node c id "this call requires the effect")
@@ -770,15 +929,19 @@
     (let row (slot c d 59))
     (when (== row 0) (return false))
     (let (mut open) (type bool false))
-    (let (mut i) (type u64 (+ row 1)))
-    (while (< i (next c row))
-      (decreases (- (next c row) i))
-      (when (and (== (kind c i) Tok.Name) (not (fx-reserved (word c i))))
-        (let e (fx-effect c i))
-        (set! open true)
-        (fx-unique c (+ row 1) i 0 "duplicate effect in uses")
-        (when (!= caller 0) (fx-permit c caller id e)))
-      (set! i (next c i)))
+    (set! d (+ row 1))
+    (let stop (u64 (next c row)))
+    (assert (<= stop 262144))
+    (for visit d stop
+      (assert (<= visit d))
+      (when (== visit d)
+        (when (and (== (kind c d) Tok.Name) (not (fx-reserved (word c d))))
+          (let e (fx-effect c d))
+          (set! open true)
+          (let prior (fx-previous c (+ row 1) d 0))
+          (when (!= prior 0) (fx-error c d prior "duplicate effect in uses"))
+          (when (!= caller 0) (fx-permit c caller id e)))
+        (set! d (next c d))))
 
     (return open))
 
@@ -835,6 +998,7 @@
     (bounds (stack 816) (steps 68719476736))
 
     (let delta (- c.count start))
+    (assert (<= stop 262144))
     (for i start stop
       (let x (fx-append c i (kind c i)))
       (set! (at c.nodes x end) (+ delta (next c i))))
@@ -859,37 +1023,51 @@
     (set! plan.count (+ j 1))
     (return j))
 
+  (fn state-binding ((c (ref Driver)) (d u64) (name u64) (h u64)) u64
+    (uses linux (read c))
+    (bounds (stack 792) (steps 35184372088832))
+
+    (let (mut binding) (type u64 0))
+    (let (mut p) (type u64 (+ d 3)))
+    (let end (u64 (after-second c d)))
+    (assert (<= end 262144))
+    (for arg p end
+      (assert (<= arg p))
+      (when (== arg p)
+        (when (same c name p) (set! binding p))
+        (set! p (next c p))))
+
+    (let (mut i) (type u64 (last-child c d)))
+    (assert (<= h 262144))
+    (for visit i h
+      (assert (<= visit i))
+      (when (== visit i)
+        (let k (kind c i))
+        (if (and (== k Tok.Body) (<= (next c i) h))
+          (body
+            (set! i (next c i)))
+          (body
+            (when
+              (and
+                (and (or (== k 60) (== k 38)) (<= (next c i) h))
+                (same c name (+ i 1)))
+              (when (or (!= binding 0) (!= k 60))
+                (fx-error c name i "handler state must be an unshadowed writable root"))
+              (set! binding (+ i 1)))
+            (set! i (+ i 1))))))
+
+    binding)
+
   (fn fx-state ((c (ref Driver)) (plan (ref Elaboration)) (link u64) (h u64)) unit
     (uses linux (write c plan))
-    (bounds (stack 1144) (steps 281474976710656))
+    (bounds (stack 1136) (steps 281474976710656))
 
     (let item (ref (at plan.links link)))
     (let name (+ item.clause 3))
     (let job (ref (at plan.jobs plan.current)))
     (let d job.original)
-    (let (mut binding) (type u64 0))
-    (let (mut p) (type u64 (+ d 3)))
+    (let binding (state-binding c d name h))
     (let end (after-second c d))
-    (while (< p end)
-      (decreases (- end p))
-      (when (same c name p) (set! binding p))
-      (set! p (next c p)))
-
-    (let (mut i) (type u64 (last-child c d)))
-    (while (< i h)
-      (decreases (- h i))
-      (let k (kind c i))
-      (if (and (== k Tok.Body) (<= (next c i) h))
-        (body
-          (set! i (next c i)))
-        (body
-          (when
-            (and (and (or (== k 60) (== k 38)) (<= (next c i) h)) (same c name (+ i 1)))
-            (when (or (!= binding 0) (!= k 60))
-              (fx-error c name i "handler state must be an unshadowed writable root"))
-            (set! binding (+ i 1)))
-          (set! i (+ i 1)))))
-
     (when (== binding 0) (fx-error c name h "unknown handler state"))
     (let (mut ty) (type u64 (+ binding 1)))
     (when (< binding end)
@@ -901,20 +1079,25 @@
     (let record (find-decl c ty))
     (when (or (!= (kind c ty) Tok.Name) (!= (kind c record) Tok.Struct))
       (fx-error c name binding "handler state must be a nominal struct"))
-    (for x (+ h 1) (next c (+ h 1))
+    (let expr (+ h 1))
+    (let stop (u64 (next c expr)))
+    (assert (<= stop 262144))
+    (for x expr stop
       (when (and (== (kind c x) Tok.Name) (fx-refers c x name))
         (fx-error c x name "handler state is exclusively borrowed by the subject")))
 
     (let (mut bit) (type u64 1))
     (let (mut prior) (type u64 item.previous))
-    (while (!= prior 0)
-      (decreases prior)
-      (let other (ref (at plan.links prior)))
-      (when (!= other.bit 0)
-        (when (and (== other.holder plan.current) (same c name other.name))
-          (fx-error c name other.name "duplicate handler state loan"))
-        (set! bit (<< bit 1)))
-      (set! prior other.previous))
+    (let capacity (u64 prior))
+    (assert (<= capacity 10922))
+    (for hop 0 capacity
+      (when (!= prior 0)
+        (let other (ref (at plan.links prior)))
+        (when (!= other.bit 0)
+          (when (and (== other.holder plan.current) (same c name other.name))
+            (fx-error c name other.name "duplicate handler state loan"))
+          (set! bit (<< bit 1)))
+        (set! prior other.previous)))
 
     (when (== bit 0) (fx-room c name))
     (set! item.bit bit)
@@ -928,64 +1111,79 @@
 
   (fn fx-link ((plan (ref Elaboration)) (scope u64) (effect u64)) u64
     (uses (read plan))
-    (bounds (stack 40) (steps 1073741824))
+    (bounds (stack 32) (steps 327638))
 
-    (let (mut i) (type u64 scope))
-    (while (!= i 0)
-      (decreases i)
-      (let e (ref (at plan.links i)))
-      (when (== e.effect effect) (return i))
-      (set! i e.previous))
+    (for hop 0 10921
+      (when (== scope 0) (return 0))
+      (when (== (at plan.links scope effect) effect) (return scope))
+      (set! scope (at plan.links scope previous)))
 
     (return 0))
 
   (fn fx-needed ((c (ref Driver)) (plan (ref Elaboration)) (d u64) (scope u64)) u64
     (uses linux (read c plan))
-    (bounds (stack 1032) (steps 281474976710656))
+    (bounds (stack 1024) (steps 281474976710656))
 
     (let row (slot c d 59))
     (when (== row 0) (return 0))
     (let (mut mask) (type u64 0))
     (let (mut i) (type u64 (+ row 1)))
-    (while (< i (next c row))
-      (decreases (- (next c row) i))
-      (when (and (== (kind c i) Tok.Name) (not (fx-reserved (word c i))))
-        (set! mask (| mask (at plan.links (fx-link plan scope (fx-effect c i)) mask))))
-      (set! i (next c i)))
+    (let stop (u64 (next c row)))
+    (assert (<= stop 262144))
+    (for visit i stop
+      (assert (<= visit i))
+      (when (== visit i)
+        (when (and (== (kind c i) Tok.Name) (not (fx-reserved (word c i))))
+          (let effect (fx-effect c i))
+          (set! mask (| mask (at plan.links (fx-link plan scope effect) mask))))
+        (set! i (next c i))))
 
     (return mask))
 
   (fn fx-refers ((c (ref Driver)) (x u64) (binding u64)) bool
     (uses (read c))
-    (bounds (stack 160) (steps 1073741824))
+    (bounds (stack 120) (steps 1073741824))
 
-    (return (or (same c x binding) (prefixed (word c x) (word c binding)))))
+    (when (same c x binding) (return true))
+    (let n (u64 (at c.nodes binding size)))
+    (when (<= (at c.nodes x size) (+ n 1)) (return false))
+    (let start (u64 (at c.nodes x start)))
+    (return
+      (and
+        (== (at c.source (+ start n)) 46)
+        (equal
+          (window c.source start n)
+          (window c.source (at c.nodes binding start) n)))))
 
   (fn fx-local ((c (ref Driver)) (d u64) (limit u64) (id u64)) u64
     (uses (read c))
-    (bounds (stack 232) (steps 1099511627776))
+    (bounds (stack 224) (steps 1099511627776))
 
-    (let (mut p) (type u64 (+ d 3)))
-    (let stop (after-second c d))
-    (while (< p stop)
-      (decreases (- stop p))
-      (when (fx-refers c id p) (return p))
-      (set! p (next c p)))
+    (let stop (u64 (at c.nodes (+ d 2) end)))
+    (assert (<= stop 262144))
+    (let (mut param) (type u64 (+ d 3)))
+    (for arg param stop
+      (assert (<= arg param))
+      (when (== arg param)
+        (when (fx-refers c id param) (return param))
+        (set! param (next c param))))
 
     (let (mut i) (type u64 (last-child c d)))
-    (while (< i limit)
-      (decreases (- limit i))
-      (let k (kind c i))
-      (if (and (or (== k Tok.Body) (== k Tok.With)) (<= (next c i) limit))
-        (body
-          (set! i (next c i)))
-        (body
-          (when
-            (or
-              (and (or (== k 60) (== k 38)) (<= (next c i) limit))
-              (and (== k Tok.For) (< limit (next c i))))
-            (when (fx-refers c id (+ i 1)) (return (+ i 1))))
-          (set! i (+ i 1)))))
+    (assert (<= limit 262144))
+    (for visit i limit
+      (assert (<= visit i))
+      (when (== visit i)
+        (let k (kind c i))
+        (if (and (or (== k Tok.Body) (== k Tok.With)) (<= (next c i) limit))
+          (body
+            (set! i (next c i)))
+          (body
+            (when
+              (or
+                (and (or (== k 60) (== k 38)) (<= (next c i) limit))
+                (and (== k Tok.For) (< limit (next c i))))
+              (when (fx-refers c id (+ i 1)) (return (+ i 1))))
+            (set! i (+ i 1))))))
 
     (return 0))
 
@@ -1004,11 +1202,14 @@
         (fx-error c ret name "handler state cannot escape through the result"))
       (let p (find-parameter c (+ d 2) name))
       (when (!= p 0) (fx-error c p name "operation parameter shadows handler state")))
-    (for i (last-child c d) (next c d)
+    (let start (last-child c d))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for i start stop
       (let k (kind c i))
       (when (and (== k Tok.Name) (or (== name 0) (not (fx-refers c i name))))
-        (let outer (at plan.jobs (- job.parent 1) original))
-        (let captured (fx-local c outer item.clause i))
+        (let captured
+          (fx-local c (at plan.jobs (- job.parent 1) original) item.clause i))
         (when (and (!= captured 0) (== (fx-local c d i i) 0))
           (fx-error c i captured "implicit lexical capture in handler method")))
       (when (!= name 0)
@@ -1016,12 +1217,13 @@
           (fx-error c (+ i 1) name "local shadows handler state"))
         (when (or (== k 51) (or (== k 47) (== k 38)))
           (let value (last-child c i))
-          (for x value (next c i)
+          (let bound (u64 (next c i)))
+          (assert (<= bound 262144))
+          (for x value bound
             (when (and (== (kind c x) Tok.Name) (same c x name))
               (fx-error c x name "cannot store a handler state loan")))))
       (when (or (== k Tok.Head) (== k 23))
-        (let id (+ i (u64 (== k 23))))
-        (let info (ref (at c.values id)))
+        (let info (ref (at c.values (+ i (u64 (== k 23))))))
         (when (!= info.lo 0)
           (if (!= info.hi 0)
             (body
@@ -1059,50 +1261,96 @@
 
     (let job (ref (at plan.jobs idx)))
     (when (== job.mask 0) (return unit))
-    (let (mut cursor) (type u64 job.scope))
-    (when (!= job.binding 0) (set! cursor job.binding))
-    (while (!= cursor 0)
-      (decreases cursor)
-      (let item (ref (at plan.links cursor)))
-      (when (!= (& item.bit job.mask) 0)
-        (let actual (== mode 2))
-        (let local (and actual (== item.holder plan.current)))
-        (let before c.count)
-        (when (and local item.local)
-          (let _ (fx-append c item.name Tok.Ref))
-          (fx-spelling c before "mut-ref" 0)
-          (set! (at c.flow before) 1))
-        (let direct (or local (and (not actual) (== cursor job.binding))))
-        (let (mut tag) (type u64 Tok.Name))
-        (when (== mode 0) (set! tag Tok.Head))
-        (let name (fx-append c item.name tag))
-        (when (not direct)
-          (if (== item.hidden 0)
-            (body
-              (fx-spelling c name "$loan" cursor)
-              (set! item.hidden name))
-            (body
-              (copy-token c name name item.hidden c.count)
-              (set! (at c.nodes name kind) tag))))
-        (when (== mode 0)
-          (let typ (fx-append c item.name Tok.Ref))
-          (let exclusive (or item.local (exclusive-ref c (- item.record 1))))
-          (if exclusive
-            (body
-              (fx-spelling c typ "mut-ref" 0))
-            (body
-              (fx-spelling c typ "ref" 0)))
-          (when (or exclusive (not direct)) (set! (at c.flow typ) 1))
-          (let _ (fx-append c item.record Tok.Name))
-          (finish-form c typ))
-        (finish-form c before))
-      (if (== cursor job.binding)
-        (body
-          (set! cursor job.scope))
-        (body
-          (set! cursor item.previous))))
+    (set! idx job.scope)
+    (when (!= job.binding 0) (set! idx job.binding))
+    (let limit (u64 (+ job.scope 1)))
+    (assert (<= limit 10923))
+    (for hop 0 limit
+      (when (!= idx 0)
+        (let item (ref (at plan.links idx)))
+        (when (!= (& item.bit job.mask) 0)
+          (let before c.count)
+          (when (and (and (== mode 2) (== item.holder plan.current)) item.local)
+            (let _ (fx-append c item.name Tok.Ref))
+            (fx-spelling c before "mut-ref" 0)
+            (set! (at c.flow before) 1))
+          (let (mut tag) (type u64 Tok.Name))
+          (when (== mode 0) (set! tag Tok.Head))
+          (let name (fx-append c item.name tag))
+          (let direct
+            (or
+              (and (== mode 2) (== item.holder plan.current))
+              (and (!= mode 2) (== idx job.binding))))
+          (when (not direct)
+            (if (== item.hidden 0)
+              (body
+                (fx-spelling c name "$loan" idx)
+                (set! item.hidden name))
+              (body
+                (copy-token c name name item.hidden c.count)
+                (set! (at c.nodes name kind) tag))))
+          (when (== mode 0)
+            (let typ (fx-append c item.name Tok.Ref))
+            (let exclusive (or item.local (exclusive-ref c (- item.record 1))))
+            (if exclusive
+              (body
+                (fx-spelling c typ "mut-ref" 0))
+              (body
+                (fx-spelling c typ "ref" 0)))
+            (when (or exclusive (not direct)) (set! (at c.flow typ) 1))
+            (let _ (fx-append c item.record Tok.Name))
+            (finish-form c typ))
+          (finish-form c before))
+        (if (== idx job.binding)
+          (body
+            (set! idx job.scope))
+          (body
+            (set! idx item.previous)))))
 
     (return unit))
+
+  (fn forward-io
+    ((c (ref Driver)) (job (ref Concrete)) (id u64) (arg u64) (ret u64) (p u64)) bool
+    (uses linux (read c job))
+    (bounds (stack 1256) (steps 562949953421312))
+
+    (let access (row-access c id))
+    (let read-in (== access 1))
+    (when (== access 0) (return false))
+    (when (or (!= (next c id) (+ id 3)) (or (>= p ret) (!= (next c p) ret)))
+      (return false))
+    (when (or (!= (kind c arg) Tok.Integer) (!= (resolve-type c ret) 9)) (return false))
+    (when
+      (or
+        (!= (resolve-type c (+ p 1)) (+ 0x200002 (* 0x100000 (u64 read-in))))
+        (!= (capability c job.operation (+ job.operation 3)) (+ 1 (u64 read-in))))
+      (return false))
+    true)
+
+  (fn forward-names ((c (ref Driver)) (id u64) (first u64) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 80) (steps 12845103))
+
+    (let (mut arg) (type u64 first))
+    (let stop (u64 (at c.nodes id end)))
+    (let ret (u64 (at c.nodes (+ d 2) end)))
+    (let (mut p) (type u64 (+ d 3)))
+    (assert (<= ret 262144))
+    (for param p ret
+      (assert (<= param p))
+      (when (== param p)
+        (when
+          (or
+            (>= arg stop)
+            (or
+              (!= (at c.nodes arg kind) Tok.Name)
+              (!= (at c.symbol p) (at c.symbol arg))))
+          (return false))
+        (set! p (at c.nodes p end))
+        (set! arg (+ arg 1))))
+
+    (when (!= arg stop) (return false))
+    true)
 
   (fn fx-forward ((c (ref Driver)) (job (ref Concrete))) u64
     (uses linux (read c job))
@@ -1110,66 +1358,69 @@
 
     (when (!= (slot c job.operation Tok.Spec) 0) (return 0))
     (when (or c.trace (!= job.mask 0)) (return 0))
-    (let d job.original)
-    (let stmt (+ (last-child c d) 1))
+    (let stmt (+ (last-child c job.original) 1))
     (when
-      (or (>= stmt (next c d)) (or (!= (kind c stmt) 50) (!= (next c stmt) (next c d))))
+      (or
+        (>= stmt (next c job.original))
+        (or (!= (kind c stmt) 50) (!= (next c stmt) (next c job.original))))
       (return 0))
     (let id (+ stmt 1))
     (when (!= (kind c id) Tok.Head) (return 0))
-    (let target (find-decl c id))
-    (let ret (after-second c d))
+    (let (mut target) (type u64 (find-decl c id)))
+    (let ret (u64 (after-second c job.original)))
     (let (mut arg) (type u64 (+ id 1)))
-    (let (mut p) (type u64 (+ d 3)))
+    (let (mut p) (type u64 (+ job.original 3)))
     (if (== target 0)
       (body
-        (let name (word c id))
-        (let read-in (equal name "read"))
-        (when (not (or read-in (equal name "write"))) (return 0))
-        (when (or (!= (next c id) (+ id 3)) (or (>= p ret) (!= (next c p) ret)))
-          (return 0))
-        (when (or (!= (kind c arg) Tok.Integer) (!= (resolve-type c ret) 9)) (return 0))
-        (let ty (resolve-type c (+ p 1)))
-        (when
-          (or
-            (!= ty (+ 0x200002 (* 0x100000 (u64 read-in))))
-            (!= (capability c job.operation (+ job.operation 3)) (+ 1 (u64 read-in))))
-          (return 0))
+        (when (not (forward-io c job id arg ret p)) (return 0))
         (set! arg (+ arg 1)))
       (body
         (when (or (!= (kind c target) Tok.Fn) (!= (at c.values target hi) 0))
           (return 0))
         (let end (after-second c target))
         (when (not (fx-same-type c ret end)) (return 0))
-        (let (mut q) (type u64 (+ target 3)))
-        (while (and (< arg (next c id)) (== (kind c arg) Tok.Integer))
-          (decreases (- (next c id) arg))
-          (when (or (>= q end) (== (primitive (word c (+ q 1))) 0)) (return 0))
-          (set! q (next c q))
-          (set! arg (+ arg 1)))
+        (set! target (+ target 3))
+        (let stop (u64 (next c id)))
+        (assert (<= stop 262144))
+        (for index arg stop
+          (when (== index arg)
+            (when (== (kind c arg) Tok.Integer)
+              (when (or (>= target end) (== (primitive (word c (+ target 1))) 0))
+                (return 0))
+              (set! target (next c target))
+              (set! arg (+ arg 1)))))
 
-        (let (mut x) (type u64 p))
-        (while (< x ret)
-          (decreases (- ret x))
-          (when (or (>= q end) (not (fx-same-type c (+ x 1) (+ q 1)))) (return 0))
-          (set! x (next c x))
-          (set! q (next c q)))
+        (assert (<= ret 262144))
+        (for check p ret
+          (assert (<= check p))
+          (when (== check p)
+            (when (or (>= target end) (not (fx-same-type c (+ p 1) (+ target 1))))
+              (return 0))
+            (set! p (next c p))
+            (set! target (next c target))))
 
-        (when (!= q end) (return 0))))
-    (while (< p ret)
-      (decreases (- ret p))
-      (when
-        (or (>= arg (next c id)) (or (!= (kind c arg) Tok.Name) (not (same c p arg))))
-        (return 0))
-      (set! p (next c p))
-      (set! arg (+ arg 1)))
-
-    (when (!= arg (next c id)) (return 0))
+        (when (!= target end) (return 0))))
+    (when (not (forward-names c id arg job.original)) (return 0))
     (return id))
+
+  (fn copy-prefix ((c (ref Driver)) (to u64)) unit
+    (uses linux (write c))
+    (bounds (stack 816) (steps 1099511627776))
+
+    (let (mut a) (type u64 (+ to 1)))
+    (let stop (u64 (next c to)))
+    (assert (<= stop 262144))
+    (for visit a stop
+      (when (== visit a)
+        (when (== (kind c a) Tok.Integer)
+          (let _ (fx-append c a Tok.Integer))
+          (set! a (+ a 1)))))
+
+    unit)
 
   (fn fx-retarget ((c (ref Driver)) (plan (ref Elaboration)) (target u64) (id u64)) unit
     (uses linux (write c plan))
-    (bounds (stack 1504) (steps 9007199254740992))
+    (bounds (stack 1496) (steps 9007199254740992))
 
     (let to (at plan.jobs target forward))
     (when (== to 0)
@@ -1182,18 +1433,28 @@
     (let callee (find-decl c to))
     (when (!= callee 0)
       (set! (at c.nodes id flat) (| 0x40000000 (- (at c.values callee lo) 1))))
-    (let (mut a) (type u64 (+ to 1)))
-    (while (and (< a (next c to)) (== (kind c a) Tok.Integer))
-      (decreases (- (next c to) a))
-      (let _ (fx-append c a Tok.Integer))
-      (set! a (+ a 1)))
-
+    (copy-prefix c to)
     (set! (at c.values id) (span-record 0 0 c.count (+ target 1)))
     (return unit))
 
+  (fn entry-referenced ((c (ref Driver)) (d u64) (root u64) (target u64)) bool
+    (uses (read c))
+    (bounds (stack 960) (steps 70368744177664))
+
+    (let start (last-child c d))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for i start stop
+      (let k (kind c i))
+      (when (or (== k Tok.Head) (== k 23))
+        (let call-id (find-decl c (+ i (u64 (== k 23)))))
+        (when (or (== call-id root) (== call-id target)) (return true))))
+
+    false)
+
   (fn fx-entry ((c (ref Driver)) (root u64)) u64
     (uses linux (write c))
-    (bounds (stack 1344) (steps 2251799813685248))
+    (bounds (stack 1320) (steps 2251799813685248))
     (spec
       (ensures
         (or (== result root) (and (== c.entry result) (== (kind c result) Tok.Fn)))))
@@ -1222,18 +1483,16 @@
     (when (or (!= (slot c root Tok.Proof) 0) (!= (slot c target Tok.Proof) 0))
       (return root))
     (let (mut entry-slot) (type u64 0))
-    (for j 0 c.globals
+    (let limit (u64 c.globals))
+    (assert (<= limit 4096))
+    (for j 0 limit
       (let d (at c.decl j))
       (when (== (kind c d) Tok.Fn)
         (if (== d root)
           (body
             (set! entry-slot j))
           (body
-            (for i (last-child c d) (next c d)
-              (let k (kind c i))
-              (when (or (== k Tok.Head) (== k 23))
-                (let call-id (find-decl c (+ i (u64 (== k 23)))))
-                (when (or (== call-id root) (== call-id target)) (return root))))))))
+            (when (entry-referenced c d root target) (return root))))))
 
     (let root-limits (slot c root Tok.Bounds))
     (let target-limits (slot c target Tok.Bounds))
@@ -1247,56 +1506,83 @@
 
   (fn fx-catch ((c (ref Driver)) (h u64) (d u64)) u64
     (uses linux (write c))
-    (bounds (stack 752) (steps 4398046511104))
+    (bounds (stack 736) (steps 4398046511104))
 
-    (let (mut i) (type u64 (next c (+ h 1))))
-    (while (< i (next c h))
-      (decreases (- (next c h) i))
-      (when (== (kind c i) Tok.Escape)
-        (let tag c.tags)
-        (when (>= tag (len c.catches)) (fx-room c h))
-        (set! (at c.catches tag) (Catch d 0 0 0))
-        (set! c.tags (+ tag 1))
-        (return c.tags))
-      (if (== (kind c i) Tok.Handle)
-        (body
-          (set! i (next c i)))
-        (body
-          (set! i (+ i 1)))))
+    (when (not (has-escape c h)) (return 0))
+    (when (>= c.tags (len c.catches)) (fx-room c h))
+    (set! (at c.catches c.tags) (Catch d 0 0 0))
+    (set! c.tags (+ c.tags 1))
+    (return c.tags))
 
-    (return 0))
+  (fn has-escape ((c (ref Driver)) (h u64)) bool
+    (uses (read c))
+    (bounds (stack 64) (steps 12320798))
+
+    (let (mut i) (type u64 (at c.nodes (+ h 1) end)))
+    (let stop (u64 (at c.nodes h end)))
+    (assert (<= stop 262144))
+    (for visit i stop
+      (assert (<= visit i))
+      (when (== visit i)
+        (when (== (at c.nodes i kind) Tok.Escape) (return true))
+        (if (== (at c.nodes i kind) Tok.Handle)
+          (body
+            (set! i (at c.nodes i end)))
+          (body
+            (set! i (+ i 1))))))
+
+    (return false))
+
+  (fn open-link
+    ((plan (ref Elaboration))
+      (link u64)
+      (e u64)
+      (w u64)
+      (outer u64)
+      (scope u64)
+      (tag u64)) unit
+    (uses (write plan))
+    (bounds (stack 128) (steps 1024))
+
+    (set!
+      (at plan.links link)
+      (Evidence e w outer scope plan.count 0 0 0 0 0 0 false tag))
+    unit)
 
   (fn fx-group ((c (ref Driver)) (plan (ref Elaboration)) (h u64) (outer u64)) u64
     (uses linux (write c plan))
-    (bounds (stack 1656) (steps 18014398509481984))
+    (bounds (stack 1592) (steps 18014398509481984))
 
     (let (mut scope) (type u64 outer))
     (let tag (fx-catch c h (at plan.jobs plan.current code)))
     (let (mut w) (type u64 (next c (+ h 1))))
-    (while (< w (next c h))
-      (decreases (- (next c h) w))
-      (let e (fx-effect c (+ w 1)))
-      (let link plan.groups)
-      (when (>= link (len plan.links)) (fx-room c w))
-      (set! plan.groups (+ link 1))
-      (set!
-        (at plan.links link)
-        (Evidence e w outer scope plan.count 0 0 0 0 0 0 false tag))
-      (set! scope link)
-      (let (mut method) (type u64 (+ w 2)))
-      (when (== (kind c method) Tok.State)
-        (fx-state c plan link h)
-        (set! method (next c method)))
-      (while (< method (next c w))
-        (decreases (- (next c w) method))
-        (let op (fx-op c e (word c (+ method 1))))
-        (let idx (fx-push c plan method outer link op))
-        (fx-method c plan idx)
-        (let job (ref (at plan.jobs idx)))
-        (set! job.forward (fx-forward c job))
-        (set! method (next c method)))
+    (let stop (u64 (next c h)))
+    (assert (<= stop 262144))
+    (for visit w stop
+      (assert (<= visit w))
+      (when (== visit w)
+        (let e (fx-effect c (+ w 1)))
+        (let link plan.groups)
+        (when (>= link (len plan.links)) (fx-room c w))
+        (set! plan.groups (+ link 1))
+        (open-link plan link e w outer scope tag)
+        (set! scope link)
+        (let (mut method) (type u64 (+ w 2)))
+        (when (== (kind c method) Tok.State)
+          (fx-state c plan link h)
+          (set! method (next c method)))
+        (let methods (u64 (next c w)))
+        (assert (<= methods 262144))
+        (for scan method methods
+          (assert (<= scan method))
+          (when (== scan method)
+            (let idx
+              (fx-push c plan method outer link (fx-op c e (word c (+ method 1)))))
+            (fx-method c plan idx)
+            (set! (at plan.jobs idx forward) (fx-forward c (ref (at plan.jobs idx))))
+            (set! method (next c method))))
 
-      (set! w (next c w)))
+        (set! w (next c w))))
 
     (return scope))
 
@@ -1305,12 +1591,15 @@
     (uses linux (read c) (write plan))
     (bounds (stack 1216) (steps 2251799813685248))
 
+    (let jobs (u64 plan.count))
+    (assert (<= jobs 4096))
     (let call-info (ref (at c.values id)))
     (let target call-info.lo)
     (when (!= call-info.hi 0)
-      (let link (fx-link plan scope target))
+      (let (mut link) (type u64 (fx-link plan scope target)))
       (when (!= link 0)
-        (for j (at plan.links link first) plan.count
+        (set! link (at plan.links link first))
+        (for j link jobs
           (when (== (at plan.jobs j operation) call-info.hi) (return j))))
       (fx-error c id target "unhandled operation"))
     (let info (ref (at c.values target)))
@@ -1323,12 +1612,13 @@
       (set! initial.mask (fx-needed c plan target scope))
       (set! initial.parent (+ plan.current 1))
       (return original))
-    (for j 0 plan.count
+    (for j 0 jobs
       (let job (ref (at plan.jobs j)))
       (when (and (== job.original target) (== job.scope scope)) (return j)))
 
     (let (mut parent) (type u64 (+ plan.current 1)))
-    (for k 0 plan.count
+    (for k 0 jobs
+      (invariant (<= k jobs))
       (when (!= parent 0)
         (let job (ref (at plan.jobs (- parent 1))))
         (when (== job.original target)
@@ -1339,9 +1629,25 @@
     (set! (at plan.jobs fresh mask) (fx-needed c plan target scope))
     (return fresh))
 
+  (fn copy-row ((c (ref Driver)) (row u64)) unit
+    (uses linux (write c))
+    (bounds (stack 904) (steps 1099511627776))
+
+    (let (mut i) (type u64 (+ row 1)))
+    (when (!= row 0)
+      (let stop (u64 (next c row)))
+      (assert (<= stop 262144))
+      (for visit i stop
+        (assert (<= visit i))
+        (when (== visit i)
+          (when (or (!= (kind c i) Tok.Name) (fx-reserved (word c i)))
+            (fx-copy c i (next c i)))
+          (set! i (next c i)))))
+    unit)
+
   (fn fx-header ((c (ref Driver)) (plan (ref Elaboration)) (job (ref Concrete))) u64
     (uses linux (read job) (write c plan))
-    (bounds (stack 1584) (steps 18014398509481984))
+    (bounds (stack 1560) (steps 18014398509481984))
 
     (let d job.original)
     (let code (fx-append c d Tok.Fn))
@@ -1374,13 +1680,7 @@
         (fx-spelling c writes "write" 0)
         (fx-states c plan plan.current 1)
         (finish-form c writes))
-      (let (mut i) (type u64 (+ row 1)))
-      (while (and (!= row 0) (< i (next c row)))
-        (decreases (- (next c row) i))
-        (when (or (!= (kind c i) Tok.Name) (fx-reserved (word c i)))
-          (fx-copy c i (next c i)))
-        (set! i (next c i)))
-
+      (copy-row c row)
       (finish-form c uses-id))
     (let limit (slot c owner-id Tok.Bounds))
     (if method
@@ -1400,7 +1700,7 @@
 
   (fn fx-lower ((c (ref Driver)) (plan (ref Elaboration))) unit
     (uses linux (write c plan))
-    (bounds (stack 1840) (steps 72057594037927936))
+    (bounds (stack 1808) (steps 72057594037927936))
 
     (let job (ref (at plan.jobs plan.current)))
     (let d job.original)
@@ -1409,62 +1709,67 @@
       (set! (at c.nodes code flat) (| (at c.nodes code flat) 0x10000000)))
     (set! job.code code)
     (set! (at c.flow code) 0)
-    (let pending plan.pending)
-    (let (mut depth) (type u64 0))
+    (let (mut active) (type u64 0))
     (let (mut scope) (type u64 job.scope))
     (let (mut i) (type u64 (last-child c d)))
-    (while (< i (next c d))
-      (decreases (- (next c d) i))
-      (while (and (!= depth 0) (<= (next c (at pending (- depth 1))) i))
-        (decreases depth)
-        (set! depth (- depth 1))
-        (finish-form c (at pending depth)))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for visit i stop
+      (assert (<= visit i))
+      (when (== visit i)
+        (let open (u64 active))
+        (assert (<= open 256))
+        (for close 0 open
+          (let level (- open (+ close 1)))
+          (when (<= (next c (at plan.pending level)) i)
+            (set! active level)
+            (finish-form c (at plan.pending active))))
 
-      (let k (kind c i))
-      (if (== k Tok.With)
-        (body
-          (let link (ref (at plan.links scope)))
-          (set! i (next c link.clause))
-          (set! scope link.outer))
-        (body
-          (let (mut start) (type u64 0))
-          (if (== k Tok.Handle)
-            (body
-              (set! scope (fx-group c plan i scope))
-              (let tag (at plan.links scope tag))
-              (when (!= tag 0)
-                (when (>= depth 256) (fx-room c d))
+        (let k (kind c i))
+        (if (== k Tok.With)
+          (body
+            (set! i (next c (at plan.links scope clause)))
+            (set! scope (at plan.links scope outer)))
+          (body
+            (let (mut start) (type u64 0))
+            (if (== k Tok.Handle)
+              (body
+                (set! scope (fx-group c plan i scope))
+                (let tag (at plan.links scope tag))
+                (when (!= tag 0)
+                  (when (>= active 256) (fx-room c d))
+                  (set! start (fx-append c i k))
+                  (set! (at c.nodes start flat) tag)))
+              (body
                 (set! start (fx-append c i k))
-                (set! (at c.nodes start flat) tag)))
-            (body
-              (set! start (fx-append c i k))
-              (when (== k Tok.Escape)
-                (when (== job.binding 0)
-                  (fx-error c i d "escape outside handler operation"))
-                (let tag (at plan.links job.binding tag))
-                (when (== tag 0) (fx-room c i))
-                (set! (at c.nodes start flat) tag)
-                (set! (at c.flow code) (<< (u64 1) (- tag 1))))))
-          (when (and (!= start 0) (or (== k Tok.Handle) (> (next c i) (+ i 1))))
-            (when (>= depth 256) (fx-room c d))
-            (set! (at pending depth) start)
-            (set! depth (+ depth 1))
-            (set! (at c.nodes start end) (next c i)))
-          (when (or (== k Tok.Head) (== k 23))
-            (let (mut id) (type u64 start))
-            (when (== k 23)
-              (set! i (+ i 1))
-              (set! id (fx-append c i Tok.Name)))
-            (when (!= (at c.values i lo) 0)
-              (let target (fx-destination c plan i scope))
-              (fx-retarget c plan target id)
-              (when (and (== k Tok.Head) (== (next c i) (+ i 1)))
-                (finish-form c start))))
-          (set! i (+ i 1)))))
+                (when (== k Tok.Escape)
+                  (when (== job.binding 0)
+                    (fx-error c i d "escape outside handler operation"))
+                  (let tag (at plan.links job.binding tag))
+                  (when (== tag 0) (fx-room c i))
+                  (set! (at c.nodes start flat) tag)
+                  (set! (at c.flow code) (<< (u64 1) (- tag 1))))))
+            (when (and (!= start 0) (or (== k Tok.Handle) (> (next c i) (+ i 1))))
+              (when (>= active 256) (fx-room c d))
+              (set! (at plan.pending active) start)
+              (set! active (+ active 1))
+              (set! (at c.nodes start end) (next c i)))
+            (when (or (== k Tok.Head) (== k 23))
+              (let (mut id) (type u64 start))
+              (when (== k 23)
+                (set! i (+ i 1))
+                (set! id (fx-append c i Tok.Name)))
+              (when (!= (at c.values i lo) 0)
+                (fx-retarget c plan (fx-destination c plan i scope) id)
+                (when (and (== k Tok.Head) (== (next c i) (+ i 1)))
+                  (finish-form c start))))
+            (set! i (+ i 1))))))
 
+    (let depth (u64 active))
+    (assert (<= depth 256))
     (for j 0 depth
       (invariant (<= j depth))
-      (finish-form c (at pending j)))
+      (finish-form c (at plan.pending j)))
 
     (finish-form c code)
     (instance-size c d (- c.count code))
@@ -1472,15 +1777,34 @@
 
   (fn fx-pure ((c (ref Driver)) (d u64)) bool
     (uses (write c))
-    (bounds (stack 88) (steps 1073741824))
+    (bounds (stack 64) (steps 2004))
 
-    (for i 0 c.file-count
+    (let limit (u64 c.file-count))
+    (assert (<= limit 64))
+    (for i 0 limit
+      (invariant (<= i limit))
       (let file (ref (at c.files i)))
-      (when (and (== file.root (owner c d)) (!= file.marker 0))
+      (when (and (== file.root (at c.module-id d)) (!= file.marker 0))
         (set! c.boundary i)
         (return true)))
 
     (return false))
+
+  (fn check-effect-types ((c (ref Driver)) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1272) (steps 1125899906842624))
+
+    (let result-id (u64 (after-second c d)))
+    (let _ (resolve-type c result-id))
+    (let (mut param) (type u64 (+ d 3)))
+    (assert (<= result-id 262144))
+    (for arg param result-id
+      (assert (<= arg param))
+      (when (== arg param)
+        (let _ (resolve-type c (+ param 1)))
+        (set! param (next c param))))
+
+    unit)
 
   (fn fx-source ((c (ref Driver)) (plan (ref Elaboration)) (j u64)) unit
     (uses linux (write c plan))
@@ -1491,55 +1815,62 @@
     (when (== (kind c d) Tok.Effect) (fx-interface c d))
     (when (!= (kind c d) Tok.Fn) (return unit))
     (let open (fx-row c d 0 0))
-    (when open
-      (let result-id (after-second c d))
-      (let _ (resolve-type c result-id))
-      (let (mut param) (type u64 (+ d 3)))
-      (while (< param result-id)
-        (decreases (- result-id param))
-        (let _ (resolve-type c (+ param 1)))
-        (set! param (next c param))))
+    (when open (check-effect-types c d))
     (when (and open (contains c (+ (owner c d) 2) (+ d 1)))
       (when (fx-pure c d) (effect-error c d (slot c d 59) "open effect")))
     (when (and open (== d c.entry))
       (fx-error c (+ d 1) (slot c d 59) "unhandled effect at entry"))
-    (let info (ref (at c.values d)))
-    (set! info.lo (+ j 1))
-    (set! info.hi (u64 open))
+    (set! (at c.values d lo) (+ j 1))
+    (set! (at c.values d hi) (u64 open))
     (let (mut i) (type u64 (last-child c d)))
     (let (mut method-end) (type u64 0))
-    (while (< i (next c d))
-      (decreases (- (next c d) i))
-      (let k (kind c i))
-      (when (== k Tok.Op) (set! method-end (next c i)))
-      (when (and (== k Tok.Escape) (>= i method-end))
-        (fx-error c i d "escape outside handler operation"))
-      (when (== k Tok.Handle) (fx-handler c i))
-      (when (or (== k Tok.Head) (== k 23))
-        (let id (+ i (u64 (== k 23))))
-        (fx-resolve c d id))
-      (if (== k Tok.Op)
-        (body
-          (set! i (last-child c i)))
-        (body
-          (set! i (+ i 1)))))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for visit i stop
+      (assert (<= visit i))
+      (when (== visit i)
+        (let k (kind c i))
+        (when (== k Tok.Op) (set! method-end (next c i)))
+        (when (and (== k Tok.Escape) (>= i method-end))
+          (fx-error c i d "escape outside handler operation"))
+        (when (== k Tok.Handle) (fx-handler c i))
+        (when (or (== k Tok.Head) (== k 23))
+          (let id (+ i (u64 (== k 23))))
+          (fx-resolve c d id))
+        (if (== k Tok.Op)
+          (body
+            (set! i (last-child c i)))
+          (body
+            (set! i (+ i 1))))))
 
     (return unit))
 
-  (fn fx-borrows ((c (ref Driver)) (d u64)) unit
-    (uses linux (write c))
-    (bounds (stack 1560) (steps 2251799813685248))
+  (fn check-borrows ((c (ref Driver)) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1040) (steps 35184372088832))
 
-    (let method (== (at c.values d hi) 2))
-    (when method
-      (let (mut p) (type u64 (+ d 3)))
-      (let end (after-second c d))
-      (while (< p end)
-        (decreases (- end p))
+    (let (mut p) (type u64 (+ d 3)))
+    (let end (u64 (after-second c d)))
+    (assert (<= end 262144))
+    (for arg p end
+      (assert (<= arg p))
+      (when (== arg p)
         (when (and (== (primitive (word c (+ p 1))) 0) (== (capability c d p) 0))
           (fx-error c p d "handler helper needs explicit aggregate access"))
         (set! p (next c p))))
-    (for i (last-child c d) (next c d)
+
+    unit)
+
+  (fn fx-borrows ((c (ref Driver)) (d u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1528) (steps 2251799813685248))
+
+    (let method (== (at c.values d hi) 2))
+    (when method (check-borrows c d))
+    (let start (last-child c d))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for i start stop
       (let k (kind c i))
       (when (and method (or (== k 47) (== k 51)))
         (let _ (borrow-root c d (+ i 1) true)))
@@ -1567,7 +1898,10 @@
     (bounds (stack 1312) (steps 4503599627370496))
 
     (let (mut d) (type u64 root))
-    (for step 0 (+ c.count 1)
+    (let limit (u64 (+ c.count 1)))
+    (assert (<= limit 262145))
+    (for step 0 limit
+      (invariant (<= step limit))
       (let mark (ref (at c.values d)))
       (when (== mark.lo 0) (set! mark.lo (last-child c d)))
       (let i mark.lo)
@@ -1575,8 +1909,7 @@
         (body
           (set! mark.hi 1)
           (when (== d root) (return unit))
-          (let parent (ref (at c.values mark.root)))
-          (set! parent.ty (| parent.ty mark.ty))
+          (set! (at c.values mark.root ty) (| (at c.values mark.root ty) mark.ty))
           (set! d mark.root))
         (body
           (set! mark.lo (+ i 1))
@@ -1608,23 +1941,55 @@
     (fx-room c root)
     (return unit))
 
+  (const LinuxHost (slice u8) "linux")
+
+  (fn host-row ((c (ref Driver)) (d u64)) bool
+    (uses (read c))
+    (bounds (stack 88) (steps 43515934))
+
+    (when (!= d 0)
+      (let stop (u64 (at c.nodes d end)))
+      (assert (<= stop 262144))
+      (set! d (+ d 1))
+      (for visit d stop
+        (assert (<= visit d))
+        (when (== visit d)
+          (when (and (== (at c.nodes d kind) Tok.Name) (== (at c.nodes d size) 5))
+            (let (mut matches) true)
+            (for j 0 5
+              (when (!= (at c.source (+ j (at c.nodes d start))) (at LinuxHost j))
+                (set! matches false)))
+
+            (when matches (return true)))
+          (set! d (at c.nodes d end)))))
+    (return false))
+
   (fn fx-host ((c (ref Driver)) (d u64)) bool
     (uses (read c))
-    (bounds (stack 136) (steps 1099511627776))
+    (bounds (stack 120) (steps 1099511627776))
 
-    (let row (slot c d 59))
-    (when (!= row 0)
-      (let (mut cap) (type u64 (+ row 1)))
-      (while (< cap (next c row))
-        (decreases (- (next c row) cap))
-        (when (and (== (kind c cap) Tok.Name) (equal (word c cap) "linux"))
-          (return true))
-        (set! cap (next c cap))))
-    (return false))
+    (return (host-row c (slot c d Tok.Uses))))
+
+  (fn check-host ((c (ref Driver)) (plan (ref Elaboration)) (job (ref Concrete))) unit
+    (uses linux (read c plan job))
+    (bounds (stack 1264) (steps 1125899906842624))
+
+    (let depth (u64 (- job.parent 1)))
+    (assert (<= depth 4096))
+    (let (mut owner-id) (type u64 depth))
+    (for ancestor 0 depth
+      (let parent (ref (at plan.jobs owner-id)))
+      (when (!= parent.operation 0) (set! owner-id (- parent.parent 1))))
+
+    (let host (at plan.jobs owner-id original))
+    (when (or (== (machine-policy c job.code) 8) (not (fx-host c host)))
+      (fx-error c job.original host
+        "handler requires explicit linux capability on its defining function"))
+    unit)
 
   (fn fx-graph ((c (ref Driver)) (plan (ref Elaboration))) unit
     (uses linux (write c plan))
-    (bounds (stack 1816) (steps 36028797018963968))
+    (bounds (stack 1784) (steps 36028797018963968))
 
     (let jobs (u64 plan.count))
     (assert (<= jobs 4096))
@@ -1640,15 +2005,7 @@
       (when (!= d 0)
         (when (== (at c.values d hi) 0) (fx-calls c d))
         (when (and (!= job.operation 0) (!= (at c.values d ty) 0))
-          (let (mut owner-id) (type u64 (- job.parent 1)))
-          (while (!= (at plan.jobs owner-id operation) 0)
-            (decreases owner-id)
-            (set! owner-id (- (at plan.jobs owner-id parent) 1)))
-
-          (let host (at plan.jobs owner-id original))
-          (when (or (== (machine-policy c d) 8) (not (fx-host c host)))
-            (fx-error c job.original host
-              "handler requires explicit linux capability on its defining function")))))
+          (check-host c plan job))))
 
     (let (mut tail) (type u64 0))
     (for seed 0 jobs
@@ -1664,7 +2021,10 @@
       (invariant (<= head jobs))
       (when (< head tail)
         (let d (at plan.pending head))
-        (for i (last-child c d) (next c d)
+        (let start (last-child c d))
+        (let stop (u64 (next c d)))
+        (assert (<= stop 262144))
+        (for i start stop
           (let k (kind c i))
           (when (or (== k Tok.Head) (== k 23))
             (let t (find-decl c (+ i (u64 (== k 23)))))
@@ -1683,30 +2043,46 @@
     (set! c.boundary 0)
     (return unit))
 
+  (struct ExitBits
+    (exits u64)
+    (caught u64))
+
+  (fn escaping ((c (ref Driver)) (d u64)) ExitBits
+    (uses linux (read c))
+    (bounds (stack 992) (steps 2251799813685248))
+
+    (let (mut exits) (type u64 (at c.flow d)))
+    (let (mut caught) (type u64 0))
+    (let start (last-child c d))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for i start stop
+      (let k (kind c i))
+      (when (== k Tok.Handle)
+        (set! caught (| caught (<< (u64 1) (- (at c.nodes i flat) 1)))))
+      (when (or (== k Tok.Head) (== k 23))
+        (let target (find-decl c (+ i (u64 (== k 23)))))
+        (when (== (kind c target) Tok.Fn) (set! exits (| exits (at c.flow target))))))
+
+    (ExitBits exits caught))
+
   (fn fx-exits ((c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 1312) (steps 18014398509481984))
 
     (when (== c.tags 0) (return unit))
-    (for pass 0 (+ c.globals 1)
+    (let limit (u64 (+ c.globals 1)))
+    (assert (<= limit 4097))
+    (for pass 0 limit
+      (invariant (<= pass limit))
       (let (mut changed) (type bool false))
-      (for j 0 c.globals
-        (let d (at c.decl j))
+      (for j 1 limit
+        (let d (at c.decl (- j 1)))
         (when (== (kind c d) Tok.Fn)
-          (let (mut exits) (type u64 (at c.flow d)))
-          (let (mut caught) (type u64 0))
-          (for i (last-child c d) (next c d)
-            (let k (kind c i))
-            (when (== k Tok.Handle)
-              (set! caught (| caught (<< (u64 1) (- (at c.nodes i flat) 1)))))
-            (when (or (== k Tok.Head) (== k 23))
-              (let target (find-decl c (+ i (u64 (== k 23)))))
-              (when (== (kind c target) Tok.Fn)
-                (set! exits (| exits (at c.flow target))))))
-
-          (when (and (!= (| caught exits) 0) (== (machine-policy c d) 8))
+          (let bits (escaping c d))
+          (when (and (!= (| bits.caught bits.exits) 0) (== (machine-policy c d) 8))
             (fx-error c d (last-child c d) "escape in constant-time function"))
-          (set! exits (& exits (^ caught 0xffffffff)))
+          (let exits (& bits.exits (^ bits.caught 0xffffffff)))
           (when (!= exits (at c.flow d))
             (when (== (& (at c.nodes d flat) 0x50000000) 0)
               (fx-error c d 0 "uncaught handler escape"))
@@ -1738,7 +2114,7 @@
 
   (fn prepare-modules ((c (ref Driver)) (tokens (mut-slice Token)) (checking bool)) bool
     (uses linux (write c tokens))
-    (bounds (stack 2296) (steps 144115188075855872))
+    (bounds (stack 2288) (steps 144115188075855872))
     (spec
       (ensures
         (implies result
@@ -1762,39 +2138,50 @@
     (set! c.flow (view-as u32 (window scratch 2097152 1048576)))
     (set! c.open-head 0)
     (set! c.tags 0)
-    (for i 0 c.count
+    (let limit (u64 c.count))
+    (assert (<= limit 262144))
+    (for i 0 limit
       (set! (at c.values i) (span-record 0 0 0 0)))
 
-    (for j 0 c.globals
+    (let count (u64 c.globals))
+    (assert (<= count 4096))
+    (for j 0 count
       (fx-source c plan j))
 
-    (for pass 0 (+ 1 (len c.decl))
+    (let passes (u64 (+ 1 (len c.decl))))
+    (assert (<= passes 4097))
+    (for pass 0 passes
       (let (mut changed) (type bool false))
-      (for j 0 plan.count
+      (let jobs (u64 plan.count))
+      (assert (<= jobs 4096))
+      (for j 0 jobs
         (let job (ref (at plan.jobs j)))
-        (let d job.original)
         (when (and (== job.code 0) (fx-function c job))
           (when
-            (or (!= job.operation 0) (or (== (at c.values d hi) 0) (!= job.scope 0)))
+            (or
+              (!= job.operation 0)
+              (or (== (at c.values job.original hi) 0) (!= job.scope 0)))
             (set! plan.current j)
             (fx-lower c plan)
             (set! changed true))))
 
       (when (not changed)
-        (for j 0 plan.count
+        (let ready (u64 plan.count))
+        (assert (<= ready 4096))
+        (for j 0 ready
           (let job (ref (at plan.jobs j)))
-          (let d job.original)
           (when (fx-function c job)
             (when (== job.code 0)
-              (when (fx-pure c d) (effect-error c d (+ d 1) "open effect"))
+              (when (fx-pure c job.original)
+                (effect-error c job.original (+ job.original 1) "open effect"))
               (when (not checking)
                 (fx-error c
-                  (+ d 1)
-                  (slot c d 59) "unhandled effect: no concrete handler"))
-              (when (contains c (+ (owner c d) 2) (+ d 1))
-                (set! (at c.flow d) c.open-head)
-                (set! c.open-head d)))
-            (when (== d c.entry) (set! c.entry job.code))
+                  (+ job.original 1)
+                  (slot c job.original 59) "unhandled effect: no concrete handler"))
+              (when (contains c (+ (owner c job.original) 2) (+ job.original 1))
+                (set! (at c.flow job.original) c.open-head)
+                (set! c.open-head job.original)))
+            (when (== job.original c.entry) (set! c.entry job.code))
             (set! (at c.decl j) job.code)))
 
         (set! c.globals plan.count)
