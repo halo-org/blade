@@ -173,3 +173,107 @@ void bench_collections(void) {
     start = now_ns();
     measure("timer", 8192*128, start, alarms(1), 0xdfebb86b22b40001);
 }
+
+static uint64_t json_docs(void) {
+    static const uint8_t doc[] = "{\"id\":1701,\"ok\":true,\"name\":\"blade\","
+        "\"values\":[1,-2.3e4,0,null],\"tags\":{\"env\":\"dev\",\"port\":8080}}";
+    uint64_t hash = 0;
+    for (unsigned i = 0; i < 8192; ++i)
+        check(json_events(doc, sizeof doc - 1, &hash) == 22, "suite JSON");
+    return hash;
+}
+
+static int compare_keys(const void *left, const void *right) {
+    uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+static uint64_t sort_keys(void) {
+    uint64_t keys[1024], seed = 1, hash = 0;
+    for (unsigned pass = 0; pass < 128; ++pass) {
+        for (unsigned i = 0; i < 1024; ++i) keys[i] = random64(&seed);
+        qsort(keys, 1024, sizeof *keys, compare_keys);
+        for (unsigned i = 0; i < 1024; ++i) hash = fold(hash, keys[i]);
+    }
+    return hash;
+}
+
+struct event { uint32_t key, id; };
+
+static int compare_records(const void *left, const void *right) {
+    const struct event *a = left, *b = right;
+    if (a->key != b->key) return a->key > b->key ? 1 : -1;
+    return (a->id > b->id) - (a->id < b->id);
+}
+
+static uint64_t sort_records(void) {
+    struct event rows[4096];
+    uint64_t seed = 1, hash = 0;
+    for (unsigned pass = 0; pass < 16; ++pass) {
+        for (unsigned i = 0; i < 4096; ++i)
+            rows[i] = (struct event){random64(&seed) & 4095, i};
+        qsort(rows, 4096, sizeof *rows, compare_records);
+        for (unsigned i = 0; i < 4096; ++i)
+            hash = fold(hash, rows[i].key*4096 + rows[i].id);
+    }
+    return hash;
+}
+
+static uint64_t maps(void) {
+    struct word_map m;
+    uint64_t hash = 0, step = 2654435761;
+    for (unsigned round = 0; round < 32; ++round) {
+        memset(m.state, 0, sizeof m.state);
+        for (unsigned i = 0; i < 3072; ++i) check(word_put(&m, i*step, i+round), "map put");
+        for (unsigned i = 0; i < 1024; ++i) check(word_delete(&m, 3*i*step), "map remove");
+        for (unsigned i = 0; i < 4096; ++i) {
+            uint64_t value;
+            hash = fold(hash, word_get(&m, i*step, &value) ? value + 1 : 0);
+        }
+    }
+    return hash;
+}
+
+static uint64_t utf8_bytes(void) {
+    static const uint8_t message[] = "Time: \xc2\xa3\xe2\x82\xac\xf0\x90\x8d\x88\n";
+    uint8_t data[4096];
+    for (size_t i = 0; i < sizeof data; ++i) data[i] = message[i % (sizeof message - 1)];
+    uint64_t hash = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        data[4095] = i;
+        hash = fold(hash, scalar_count(data, sizeof data) != SIZE_MAX);
+    }
+    return hash;
+}
+
+static uint64_t pipeline(void) {
+    uint32_t data[8192];
+    for (unsigned i = 0; i < 8192; ++i) data[i] = (i*39119) & 8191;
+    uint64_t total = 0;
+    for (unsigned i = 0; i < 128; ++i) total = filter_sum(data, 8192, i*64, total);
+    return total;
+}
+
+static uint64_t fifo(void) {
+    struct word_ring q = {0};
+    uint64_t hash = 0;
+    for (unsigned r = 0; r < 16384; ++r) {
+        for (unsigned i = 0; i < 48; ++i) check(word_push(&q, r*48+i), "queue push");
+        for (unsigned i = 0; i < 48; ++i) {
+            uint64_t value;
+            check(word_pop(&q, &value), "queue pop");
+            hash = fold(hash, value);
+        }
+    }
+    return hash;
+}
+
+void bench_suite(void) {
+    suite("json-docs", 8192, json_docs, 0x1c6338d5f3cdc000);
+    suite("sort-u64-keys", 131072, sort_keys, 0xa3644e1de6ad72bf);
+    suite("sort-by-records", 65536, sort_records, 0x3f82aaa07fcac42e);
+    suite("map-ops", 262144, maps, 0x784d7e04b1f77800);
+    suite("utf8-bytes", 1048576, utf8_bytes, 0xfb287528ad87af80);
+    suite("seq-items", 1048576, pipeline, 0xfcf61800);
+    suite("ring-ops", 1572864, fifo, 0x37c98f72a3500000);
+}

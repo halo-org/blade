@@ -1,6 +1,8 @@
 #include "reference.h"
 #include "wire.h"
 #include "collections.h"
+#include "streams.h"
+#include "state.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -181,6 +183,100 @@ static void collections(void) {
           slab_alloc(&mask) == 63, "last slab page");
 }
 
+static void input_streams(void) {
+    uint8_t out[8];
+    struct reader r = {4, 0, 0};
+    const uint8_t *wire = (const uint8_t *)"a\nb\n";
+    check(commit_input(&r, 1) && !read_line(&r, wire, out, 8), "partial line");
+    check(!commit_input(&r, 4) && commit_input(&r, 3), "reader limit");
+    check(!read_line(&r, wire, out, 1) && read_line(&r, wire, out, 2) == 2 &&
+          out[0] == 'a' && out[1] == '\n', "line delimiter");
+    check(read_line(&r, wire, out, 2) == 2 && out[0] == 'b' && !r.end, "reader reset");
+    uint64_t hash = 0;
+    check(sexpr_events(TEXT("(x \"a\")"), &hash) == 4 &&
+          hash == fold(fold(fold(fold(0, 257), 770), 1030), 519), "S-expression offsets");
+    check(!sexpr_events(TEXT("(x"), &hash) && !sexpr_events(TEXT("() )"), &hash) &&
+          !sexpr_events(TEXT("(\"x)"), &hash), "unbalanced S-expression");
+
+    const char *src = "# url\n[service]\nendpoint = \"a=b#c\"\nflag = true\nx = -2\n";
+    const char *canonical = "[service]\nendpoint=\"a=b#c\"\nflag=true\nx=-2";
+    size_t pos;
+    char text[64];
+    check(config_roundtrip(src, text, sizeof text, &pos) == strlen(canonical) &&
+          pos == 0 && !strcmp(text, canonical), "config canonical form");
+    check(!config_roundtrip(src, text, strlen(canonical) - 1, &pos), "config short output");
+    check(!config_roundtrip("[service]\nendpoint=1\nendpoint=2", text, sizeof text, &pos),
+          "config duplicate");
+}
+
+static void split_frames(void) {
+    uint8_t data[64], wire[67];
+    for (unsigned i = 0; i < 64; ++i) data[i] = i;
+    struct echo_frame f = {0};
+    check(!frame_input(&f, data, 64), "empty echo frame");
+    data[0] = 63;
+    check(frame_input(&f, data, 1) == 1 && !f.ready &&
+          frame_input(&f, data + 1, 63) == 63 && f.ready, "split frame");
+    check(frame_ack(&f, 5) && !frame_ack(&f, 60) && frame_ack(&f, 59) && !f.ready,
+          "partial ack");
+    struct mux client = {.odd = 1}, server = {0};
+    check(!mux_send(&client, syn, 2, 0, NULL, wire), "mux stream parity");
+    check(mux_send(&client, syn, 1, 0, NULL, wire) == 3 &&
+          mux_step(&server, wire, 3) == 1, "open stream");
+    check(!mux_send(&server, grant, 1, 1, NULL, wire), "excess credit");
+    for (size_t i = 0; i <= 67; ++i) {
+        check(mux_send(&client, data_frame, 1, 64, data, wire) == 67 &&
+              !mux_send(&client, data_frame, 1, 1, data, wire), "credit exhausted");
+        check(mux_step(&server, wire, i) == (i == 67), "partial mux");
+        if (i < 67) check(mux_step(&server, wire+i, 67-i) == 1, "mux end");
+        check(!memcmp(server.inbox+3, data, sizeof data), "mux split payload");
+        check(mux_send(&server, grant, 1, 64, NULL, wire) == 3 &&
+              mux_step(&client, wire, 3) == 1, "credit restored");
+    }
+}
+
+static void suite_cases(void) {
+    struct word_ring q = {0};
+    uint64_t value;
+    for (unsigned i = 0; i < 64; ++i) check(word_push(&q, i), "word queue");
+    check(!word_push(&q, 0), "full queue");
+    for (unsigned i = 0; i < 64; ++i)
+        check(word_pop(&q, &value) && value == i, "word order");
+    check(!word_pop(&q, &value), "empty queue");
+    struct word_map m = {0};
+    check(word_put(&m, 0, 1) && word_put(&m, 4096, 2) && word_delete(&m, 0), "collision");
+    check(word_put(&m, 4096, 3) && word_get(&m, 4096, &value) && value == 3,
+          "map update beyond tombstone");
+    check(word_delete(&m, 4096) && !word_get(&m, 4096, &value), "map delete");
+    const uint32_t numbers[] = {5, 8, 7, 1};
+    check(filter_sum(numbers, 4, 7, 9) == 27, "strict filter");
+}
+
+static void states(void) {
+    uint8_t buf[65];
+    struct byte_ring q = {buf, sizeof buf, 63, 0};
+    struct trace_event event = {7, 8, 9, 1, {55}}, output;
+    check(record_event(&q, &event), "wrapped trace");
+    buf[0] ^= 1;
+    check(!pop_event(&q, 7, &output) && q.size == 64, "trace integrity");
+    buf[0] ^= 1;
+    check(!pop_event(&q, 8, &output) && pop_event(&q, 7, &output) &&
+          output.time == 8 && output.actor == 9 && output.kind == 1 && output.data[0] == 55,
+          "trace sequence");
+    struct node a = {.id = 1}, b = {.id = 2};
+    check(timeout_node(&a) && !propose(&a, 9), "candidate cannot append");
+    receive(&a, receive(&b, request(&a, 2)));
+    check(propose(&a, 9) && a.commit == 0, "proposal before majority");
+    struct message m = request(&a, 2);
+    m.prev = 42;
+    check(!receive(&b, m).ok && !b.used, "reject wrong log prefix");
+    m.prev = 0;
+    receive(&a, receive(&b, m));
+    check(a.commit == 1 && b.log[0].value == 9 && b.commit == 0, "quorum commit");
+    receive(&b, request(&a, 2));
+    check(b.used == 1 && b.commit == 1, "heartbeat commits follower");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -189,4 +285,8 @@ void test_kernels(void) {
     routing();
     documents();
     collections();
+    input_streams();
+    split_frames();
+    suite_cases();
+    states();
 }

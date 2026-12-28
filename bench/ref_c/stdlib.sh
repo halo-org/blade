@@ -8,6 +8,7 @@ usage() {
     echo 'Usage: bench/ref_c/stdlib.sh [--check | --pairs N] [BUILD]'
     echo 'Compare checked Blade stdlib workloads with gcc -O3.'
     echo '--check runs one checksum pass without timing reports or taskset.'
+    echo 'For --check only, CC selects the C compiler and SANITIZE=1 enables ASan/UBSan.'
     echo 'Otherwise use CPU 5 (override with CPU), one warmup and N alternating'
     echo 'pairs (1..101, default 21). Speedup = median(GCC ns / Blade ns).'
 }
@@ -31,15 +32,33 @@ check_workspace 'build/stdlib.XXXXXXXX'
 src=bench/ref_c/stdlib
 # Keep the driver and kernels separate. Drop the unused 64 MiB canonical
 # benchmark input from the translation unit that shares its SHA-256 code.
-if ! gcc -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
+compiler=gcc
+set --
+if [ "$pairs" -eq 0 ]; then
+    compiler=${CC:-gcc}
+    case ${SANITIZE:-0} in
+        0) ;;
+        1)
+            set -- -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+            # Some Linux distributions package Clang without compiler-rt.
+            if "$compiler" --version | grep -qi clang &&
+               ! printf '%s\n' 'int main(void) { return 0; }' |
+                   "$compiler" "$@" -x c - -o "$d/probe" 2>/dev/null; then
+                set -- "$@" -fno-sanitize-link-runtime -lasan -lubsan
+            fi ;;
+        *) die 'expected SANITIZE=0 or 1' ;;
+    esac
+fi
+if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
     -Wl,--gc-sections "$src/main.c" "$src/codecs.c" "$src/crypto.c" "$src/parsers.c" \
     "$src/bench_wire.c" "$src/frames.c" "$src/routing.c" "$src/text.c" \
     "$src/bench_collections.c" "$src/collections.c" "$src/bench_public.c" \
-    "$src/tests.c" -lcrypto -o "$d/gcc"; then
-    die 'C reference build failed. Check GCC and the OpenSSL development headers and libcrypto.'
+    "$src/bench_protocols.c" "$src/bench_streams.c" "$src/streams.c" \
+    "$src/bench_state.c" "$src/state.c" "$src/tests.c" -lcrypto -o "$d/gcc"; then
+    die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
 build_control "$bin/blade_rel" "$d/report" "$src/report.blade"
-suites='parsers crypto_encode crypto http_ws net_routing codecs collections_extra suite uri_timer pk_crypto'
+suites='parsers crypto_encode crypto http_ws net_routing codecs collections_extra suite uri_timer pk_crypto protocols mux'
 for suite in $suites; do
     "$bin/blade_rel" build --std "bench/std/$suite.blade" -o "$d/$suite"
 done

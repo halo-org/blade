@@ -35,4 +35,13 @@ int pop_due(struct timers *q, uint64_t now, uint64_t *tag);
 unsigned slab_alloc(uint64_t *mask);
 int slab_free(uint64_t *mask, unsigned page);
 
+struct word_ring { uint64_t data[64]; unsigned head, size; };
+int word_push(struct word_ring *q, uint64_t value);
+int word_pop(struct word_ring *q, uint64_t *value);
+
+struct word_map { uint64_t keys[4096], values[4096], state[4096]; };
+int word_put(struct word_map *m, uint64_t key, uint64_t value);
+int word_get(const struct word_map *m, uint64_t key, uint64_t *value);
+int word_delete(struct word_map *m, uint64_t key);
+uint64_t filter_sum(const uint32_t *data, size_t n, uint32_t limit, uint64_t total);
 #endif
