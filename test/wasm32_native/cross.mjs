@@ -82,7 +82,10 @@ console.log(JSON.stringify({cross_cases: cases, cross_bounds_traps: traps}));
 
 function portable(source, name, slices = false) {
     const arm = join(dir, name + '-arm64');
-    emit(compiler, ['build', '--target=arm64', source], arm);
+    const args = ['build', '--target=arm64', source];
+    const stage0 = emit(join(dir, 'blade0'), args, arm);
+    assert.deepEqual(emit(join(dir, 'blade1'), args, arm), stage0, name + ': ARM64 dev');
+    assert.deepEqual(emit(compiler, args, arm), stage0, name + ': ARM64 release');
     const host = arm + '.host';
     rmSync(host, {force: true});
     execFileSync(simulator, slices ? [arm, host, '--slices'] : [arm, host]);
@@ -215,6 +218,85 @@ for (const [before, after, status] of [
     rejections += rejectPortable(changed, status);
 }
 console.log(JSON.stringify({aggregate_rejections: rejections, aggregate_bounds_traps: 6}));
+
+// Raw Packet storage is private. Put the x86 stdin adapter inside the same
+// module, leaving the tested functions and declarations byte-for-byte intact.
+const taggedFile = fixture('payloads.blade');
+const tagged = readFileSync(taggedFile, 'utf8');
+const nativeSource = join(dir, 'payloads-main.blade');
+const nativeTagged = join(dir, 'payloads-native');
+writeFileSync(nativeSource, tagged.trimEnd().slice(0, -1).replace('(export run)', '(export main)') +
+    ' (fn main () u64 (uses linux) (bounds (stack 4096) (steps 262144)) ' +
+    '(spec (ensures (<= result 2))) ' +
+    '(let (mut args) (type (array Packet 1))) ' +
+    '(when (!= (read 0 (view-as u8 args)) 12) (return 1)) ' +
+    '(let (mut result) (type (array u32 1))) ' +
+    '(set! (at result 0) (run (at args 0))) ' +
+    '(when (!= (write 1 (view-as u8 result)) 4) (return 2)) 0))');
+execFileSync(compiler, ['audit', nativeSource]);
+emit(compiler, ['build', '--nonfunc', nativeSource], nativeTagged);
+execFileSync(compiler, ['verify', nativeTagged]);
+const packet = {audited: nativeTagged, ...portable(taggedFile, 'payloads')};
+const box = scalarTargets('box', 'box');
+assert(packet.bytes <= 657 && box.bytes <= 467, 'payload code grew');
+let payloadCases = 0, payloadTraps = 0, payloadRejections = 0;
+function checkPayload({audited, host, run}, x, y, z, answer) {
+    const trap = answer === undefined;
+    const expected = trap ? Buffer.alloc(0) : wire(answer);
+    compare(audited, wire(x, y, z), expected, trap ? 255 : 0);
+    compare(host, wire(x, y, z, 0, 0, 0), expected, trap ? 65 : 0);
+    if (trap) {
+        assert.throws(() => run(x, y, z), WebAssembly.RuntimeError);
+        ++payloadTraps;
+    } else {
+        assert.equal(run(x, y, z) >>> 0, answer >>> 0);
+        ++payloadCases;
+    }
+}
+for (const y of edges) {
+    for (const z of edges) {
+        for (const x of [0, 1, 2, 3]) {
+            const bias = x === 1 ? z & 255 : x === 2 ? Number(y < z) : 5;
+            checkPayload(box, x, y, z, (y ^ bias) ^ (x === 3 ? z : y & 255) ^ x);
+        }
+        checkPayload(packet, 0, y, z, 4);
+        checkPayload(packet, 1, y, z, (y ^ 17) ^ (y | 11));
+        checkPayload(packet, 4, y, z, (y ^ (z >>> 1)) ^ z);
+        checkPayload(packet, 7, y, z, y ^ z ^ 2 ^ 7);
+        checkPayload(packet, 8, y, z, [0, 215][y]);
+        checkPayload(packet, 9, y, z); // valid unit tag; invalid Word projection
+        checkPayload(packet, 10, y, z, (y & 255) ^ z ^ 7);
+        checkPayload(packet, 12, y, z, (y & 255) ^ 7);
+        checkPayload(packet, 0x40000000, y, z, 20);
+    }
+}
+// Check the complete low-byte tag range, including every hole caught by
+// wildcard matching, plus two values immediately below the upper tag.
+for (const tag of [...Array(256).keys(), 0x3ffffffe, 0x3fffffff]) {
+    if (![0, 1, 4, 7, 8, 9, 10, 12].includes(tag)) checkPayload(packet, tag, 13, 27);
+}
+for (const [before, after, status] of [
+    ['(payload p Word)', '(payload p Empty)', 36],
+    ['(payload p Word)', '(payload p Missing)', 23],
+    ['(fn fold', '(struct Nested (wrap Packet)) (fn fold', 4],
+    ['(fn fold', '(enum Nested u32 (Wrap 1 Packet)) (fn fold', 42],
+    ['(fn fold', '(enum Huge u32 (Big 1 u64)) (fn fold', 4],
+    ['(fn fold', '(enum Ptr u32 (Ref 1 (ref Pair))) (fn fold', 42],
+    ['(case Bad', '(case Empty', 36],
+    ['(Pair (payload p Word) 11)', '13', 21],
+    ['(case _ 19)', '(case (Other n) n)', 36],
+    ['(at (payload p Bytes) 0)', '(at (payload p Bytes) 2)', 4],
+    ['(Other 0x40000000)', '(Other 4)', 42],
+    ['(Word pair.right)', '(Word)', 34],
+    ['(Word pair.right)', '(Empty 1)', 34],
+]) {
+    const changed = tagged.replace(before, after);
+    assert.notEqual(changed, tagged);
+    payloadRejections += rejectPortable(changed, status);
+}
+assert.deepEqual([payloadCases, payloadTraps, payloadRejections], [720, 362, 26]);
+console.log(JSON.stringify({payloadCases, payloadTraps, payloadRejections,
+    boxBytes: box.bytes, packetBytes: packet.bytes}));
 
 let windowCases = 0, windowTraps = 0, windowRejections = 0;
 function probeWindows(name, limit, exe) {

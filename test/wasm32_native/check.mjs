@@ -332,7 +332,7 @@ for (const [from, to, code] of [
     ['match op', 'match x', 36], ['case _', 'case And', 36],
     ['(case _ (& x bias))', '(case _ (& x bias)) (case And bias)', 36],
     ['Join 0', 'Join 0 u32', 36], ['Flag u8', 'Flag u64', 4],
-    ['(import)', '(import) (enum Box u32 (Some 1 u32))', 4],
+    ['(import)', '(import) (enum Box u32 (Some 1 u64))', 4],
 ]) {
     const changed = enums.replace(from, to);
     assert.notEqual(changed, enums);
