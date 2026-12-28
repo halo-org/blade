@@ -147,6 +147,26 @@ static void projection(unsigned kind, unsigned op, Word a, Word b, Word c, Word 
     }
 }
 
+/* For each legal immediate, shift the largest input that still fits.
+   Then lower the postcondition, raise the input or alter only the high
+   half of the count. None may reuse the successful certificate. */
+static void shift_limits(void) {
+    unsigned accepted=counts[PROJECTION][1], rejected=counts[PROJECTION][0];
+    unsigned edits=forged[PROJECTION];
+    for (unsigned width=8; width<=64; width*=2) {
+        Word mask=UINT64_MAX >> (64-width);
+        for (unsigned n=0; n<width; ++n) {
+            Word last=mask >> n, result=last << n;
+            projection(BIT_BOUND,SHL,last,n,result,width);
+            projection(BIT_BOUND,SHL,last,n,result-1,width);
+            if (last != UINT64_MAX) projection(BIT_BOUND,SHL,last+1,n,result,width);
+            projection(BIT_BOUND,SHL,last,(UINT64_C(1)<<32)+n,result,width);
+        }
+    }
+    if (counts[PROJECTION][1]-accepted != 120 ||
+        counts[PROJECTION][0]-rejected != 359+forged[PROJECTION]-edits) exit(2);
+}
+
 static void projections(void) {
     const Word points[] = {0,1,2,UINT64_MAX-1,UINT64_MAX};
     for (size_t i = 0; i < LENGTH(points); ++i)
@@ -359,6 +379,7 @@ int main(int argc, char **argv) {
     edges();
     indexed();
     wide_indexed();
+    shift_limits();
     identities();
     for (unsigned test = EQ; test <= GE; ++test) for (unsigned claim = EQ; claim <= GE; ++claim) {
         guard(test,claim,0);
