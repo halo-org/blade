@@ -148,6 +148,33 @@
     (report rounds)
     (return (count-field " median_ns=" (median (window samples 0 rounds)))))
 
+  (fn branch-trace ((s (ref Launch)) (pc u64) (op u8) (ok bool) (expected-count u64))
+    unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (execute s "@/sim @/guest-only @/empty" (select ok 0 65))
+    (require s (== (len s.output) 0) "branch output")
+    (if ok
+      (body
+        (let (mut stats) (Cursor s.errors))
+        (need
+          (== (next-field (ref stats) "instructions") expected-count) "branch steps")
+        (need (== (next-field (ref stats) "stack") 0) "branch stack")
+        (need (== (next-field (ref stats) "touch") 0) "branch touch")
+        (need (== (next-field (ref stats) "undefined") 0) "known flags")
+        (need (== (next-field (ref stats) "output") 0) "branch output")
+        (need (> (next-field (ref stats) "ns") 0) "branch time")
+        (end-fields stats.data))
+      (body
+        (let (mut error) (Cursor s.errors))
+        (need (== (next-field (ref error) "pc") (+ 0x400000 pc)) "branch PC")
+        (need (== (next-field (ref error) "opcode") op) "branch opcode")
+        (need (== (next-field (ref error) "steps") expected-count) "branch steps")
+        (need (== (next-field (ref error) "undefined") 1) "missing flag rejection")
+        (end-fields error.data)))
+    (return unit))
+
   (fn branch-pairs ((s (ref Launch)) (hex (slice u8))) u64
     (uses linux (write s) (read hex))
     (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
@@ -156,59 +183,77 @@
     (let borrow (binary "31c083e801"))
     (let overflow (binary "b8ffffff7f83c001"))
     (let shift-zero (binary "48c1e000"))
-    (let skip-two-nops (binary "02909031ffb83c0000000f05"))
+    (let masked-zero (binary "48c1e040"))
+    (let shift-two (binary "31c048c1e002"))
+    (let shift-byte (binary "31c0c0e008"))
+    (let multiply (binary "31c048f7e3"))
+    (let halt (binary "31ffb83c0000000f05"))
+    (let large (load "build/asm0"))
     (let (mut rows)
       (Cursor
-        "70 001 71 110 72 010 73 101 74 100 75 011 76 110 77 001 78 011 79 100 7c 010 7d 101 7e 110 7f 001"))
+        "70 001 O 71 110 O 72 010 C 73 101 C 74 100 Z 75 011 Z 76 110 CZ 77 001 CZ 78 011 S 79 100 S 7c 010 SO 7d 101 SO 7e 110 SOZ 7f 001 SOZ"))
     (let (mut checks) (type u64 0))
     (let (mut controls) (type u64 0))
     (save (path s "@/empty") "")
     (while (> (len rows.data) 0)
       (decreases (len rows.data))
-      (let branch (binary (next-item (ref rows))))
+      (let op (at (binary (next-item (ref rows))) 0))
       (let expected (next-item (ref rows)))
+      (let flags (next-item (ref rows)))
       (need (== (len expected) 3) "branch outcomes")
-      (for mode 0 5
+      (for mode 0 10
         (let prefix
           (cond
             (on (== mode 0) zero)
             (on (== mode 1) borrow)
             (on (== mode 2) overflow)
             (on (== mode 3) "")
-            shift-zero))
-        (let image (mmap (len hex)))
-        (let _ (append image 0 hex))
-        (let pc (append image 120 prefix))
-        (let _ (append image pc (join branch skip-two-nops)))
-        (save (path s "@/guest-only") image)
-        (let ok (< mode 3))
-        (execute s "@/sim @/guest-only @/empty" (select ok 0 65))
-        (require s (== (len s.output) 0) "branch output")
-        (if ok
-          (body
-            (let taken (== (at expected mode) 49))
-            (let steps (+ 5 (u64 (!= mode 0)) (* 2 (u64 (not taken)))))
-            (let (mut stats) (Cursor s.errors))
-            (need (== (next-field (ref stats) "instructions") steps) expected)
-            (need (== (next-field (ref stats) "stack") 0) "branch stack")
-            (need (== (next-field (ref stats) "touch") 0) "branch touch")
-            (need (== (next-field (ref stats) "undefined") 0) "known flags")
-            (need (== (next-field (ref stats) "output") 0) "branch output")
-            (need (> (next-field (ref stats) "ns") 0) "branch time")
-            (end-fields stats.data)
-            (set! checks (+ checks 1)))
-          (body
-            (let (mut error) (Cursor s.errors))
-            (need (== (next-field (ref error) "pc") (+ 0x400000 pc)) "branch PC")
-            (need (== (next-field (ref error) "opcode") (at branch 0)) "branch opcode")
-            (need
-              (== (next-field (ref error) "steps") (select (== mode 3) 1 2))
-              "branch steps")
-            (need (== (next-field (ref error) "undefined") 1) "missing flag rejection")
-            (end-fields error.data)
-            (set! controls (+ controls 1))))))
+            (on (== mode 4) shift-zero)
+            (on (== mode 5) (join zero masked-zero))
+            (on (== mode 6) shift-two)
+            (on (== mode 7) shift-byte)
+            (on (== mode 8) multiply)
+            masked-zero))
+        (let ok
+          (cond
+            (on (== mode 6) (not (has flags "O")))
+            (on (== mode 7) (not (or (has flags "O") (has flags "C"))))
+            (on (== mode 8) (or (same flags "C") (same flags "O")))
+            (or (< mode 3) (== mode 5))))
+        (let taken (== (at expected (select (< mode 3) mode (u64 0))) 49))
+        (let single (or (== mode 0) (== mode 4) (== mode 9)))
+        (let before (select (== mode 3) (u64 0) (select single (u64 1) (u64 2))))
+        (let (mut distances) (Cursor "0 1 2 63 127 128 192 244"))
+        (for j 0 8
+          (let delta (decimal (next-item (ref distances))))
+          (let backward (>= delta 128))
+          (let template (select (< delta 127) hex large))
+          (let image (mmap (len template)))
+          (let _ (append image 0 template))
+          (let start (append image 120 prefix))
+          (let span (select backward (- 256 delta) (u64 0)))
+          (let pc (+ start span))
+          (when backward
+            (set! (at image start) 0xeb)
+            (set! (at image (+ start 1)) (u8 (- span 2)))
+            (set! (at image (+ start 2)) 0x90)
+            (let _ (append image (+ start 3) halt)))
+          (set! (at image pc) op)
+          (set! (at image (+ pc 1)) (u8 delta))
+          (let gap (select backward (u64 0) delta))
+          (for i 0 gap
+            (set! (at image (+ pc 2 i)) 0x90))
 
-    (need (and (== checks 42) (== controls 28)) "condition-code coverage")
+          (let _ (append image (+ pc 2 gap) halt))
+          (save (path s "@/guest-only") image)
+          (let branch-step (+ before 1 (u64 backward)))
+          (let nops (select taken (u64 backward) gap))
+          (let steps (select ok (+ branch-step nops 3) branch-step))
+          (branch-trace s pc op ok steps)
+          (when ok (set! checks (+ checks 1)))
+          (when (not ok) (set! controls (+ controls 1))))))
+
+    (need (and (== checks 576) (== controls 544)) "condition-code coverage")
     controls)
 
   (fn flag-cases ((s (ref Launch))) unit
