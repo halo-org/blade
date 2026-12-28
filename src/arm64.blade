@@ -267,6 +267,9 @@
     (BoundsTrap 0xd4200020)
     (SetCondition 0x1a9f07e0)
     (SelectOrOne 0x1a9f0400)
+    (SelectZero 0x1a8003e0)
+    (TestWord 0x6a00001f)
+    (SetEqual 0x1a9f17e0)
     (ShiftLogicalRight 0x00400000)
     (ShiftRotateRight 0x00c00000)
     (ShiftLeftImmediate 0x53000000)
@@ -697,9 +700,38 @@
 
   (const WasmTrapBlock u64 0x0b004004)
 
+  (const OrSelect u64 0x1b72)
+
+  (fn predicate-code ((a (ref AState)) (i u64) (next u64)) u64
+    (uses (write a))
+    (bounds (stack 152) (steps 512))
+
+    (let (mut op) (type u64 AOp.SetCondition))
+    (when (and (> i 0) (== i a.predicate) (or (== next WOp.Or) (== next WOp.And)))
+      (set! a.cur (+ a.cur 1))
+      (set! a.top i)
+      (let bit (at a.values (- i 1)))
+      (set! op
+        (select-word
+          (== next WOp.Or)
+          (+ AOp.SelectOrOne (<< bit 5))
+          (+ AOp.SelectZero (<< bit 16)))))
+    (set! a.predicate (u8 a.top))
+    (when
+      (and
+        (== next WOp.LocalGet)
+        (== (>> (ir-word a) 16) OrSelect)
+        (< (at a.ir (+ a.cur 1)) 128))
+      (let source (at a.homes (at a.ir (+ a.cur 1))))
+      (when (!= source 0)
+        (set! a.cur (+ a.cur 3))
+        (set! a.predicate 0)
+        (set! op (+ AOp.SelectOrOne (<< source 5)))))
+    op)
+
   (fn compare-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 496) (steps 268131))
+    (bounds (stack 480) (steps 267155))
 
     (let y (- a.top 1))
     (let i (- y (u64 (!= wasm-op WOp.EqZero))))
@@ -735,12 +767,7 @@
     (when (or branch (== next WOp.Select))
       (set! a.branch (+ AOp.BranchConditional condition))
       (return unit))
-    (let (mut op) (type u64 AOp.SetCondition))
-    (when (and (> i 0) (== i a.predicate) (== next WOp.Or))
-      (set! a.cur (+ a.cur 1))
-      (set! a.top i)
-      (set! op (+ AOp.SelectOrOne (<< (operand-register a (- i 1)) 5))))
-    (set! a.predicate (u8 a.top))
+    (let op (predicate-code a i next))
     (let destination (result-register a (- a.top 1)))
     (put-word a (+ op destination (<< (^ condition 1) 12))))
 
@@ -797,7 +824,7 @@
 
   (fn arm-op ((a (ref AState)) (wasm-op u64)) unit
     (uses (write a))
-    (bounds (stack 816) (steps 4229690))
+    (bounds (stack 816) (steps 4228714))
 
     (when (or (<= wasm-op WOp.Call) (== wasm-op WOp.RemainderU)) (set! a.base-reg 0))
     (when (== wasm-op WOp.Trap) (return (put-word a AOp.Trap)))
@@ -937,6 +964,18 @@
           (set! a.saved (+ a.saved 1))))
       (set! (at a.homes local) reg)))
 
+  (fn mask-test ((a (ref AState))) unit
+    (uses (write a))
+    (bounds (stack 408) (steps 524288))
+
+    (let i (- a.top 2))
+    (let x (operand-register a i))
+    (let y (operand-register a (+ i 1)))
+    (set! a.top (+ i 1))
+    (set! a.cur (+ a.cur 1))
+    (put-word a (+ AOp.TestWord (<< x 5) (<< y 16)))
+    (put-word a (+ AOp.SetEqual (result-register a i))))
+
   (fn shifted-op ((a (ref AState)) (op u64)) bool
     (uses (write a))
     (bounds (stack 424) (steps 524288))
@@ -1024,7 +1063,11 @@
     (while (and (< (+ a.cur 1) end) (not a.failed))
       (decreases (- end a.cur))
       (let wasm-op (read-op a))
-      (when (not (shifted-op a wasm-op)) (arm-op a wasm-op))
+      (if (and (== wasm-op WOp.And) (== (at a.ir a.cur) WOp.EqZero))
+        (body
+          (mask-test a))
+        (body
+          (when (not (shifted-op a wasm-op)) (arm-op a wasm-op))))
       (let depth a.top)
       (when
         (or
