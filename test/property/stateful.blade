@@ -1,7 +1,7 @@
 (module StatefulProperty
   (export main)
   (import Consensus Mux Frames H2Frame ByteRings Slab Ring Timers BTrees Generators
-    PropertyCli Io)
+    PropertyCli Io NetAddr Trace Json Cbor Html Sexpr Resp Config)
 
   (struct Comparison
     (expected u64)
@@ -548,12 +548,566 @@
 
     (Comparison 0 0))
 
+  (fn routes ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut storage) (type (array Route 4)))
+    (let (mut table) (type RouteTable (routes-init storage)))
+    (let (mut values) (type (array u64 32)))
+    (let (mut count) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let base (select (== (& b 32) 0) (u64 0) (u64 16)))
+      (let level (& (>> b 3) 3))
+      (let width (select (== base 0) (u64 32) (u64 128)))
+      (let size (>> (u64 8) level))
+      (let key (+ base (/ 8 size) (/ (& b 7) size)))
+      (let invalid (== (>> b 6) 3))
+      (let bits (select (== level 0) (u64 0) (- (+ width level) 3)))
+      (let (mut prefix)
+        (type Address
+          (Address
+            (select (== base 0) 4 6)
+            (select invalid (+ width 1) bits) 0
+            (& b 7))))
+      (let update (!= (at values key) 0))
+      (let accept (and (not invalid) (or update (< count 4))))
+      (let ok (route-put (ref table) (ref prefix) (+ i 1)))
+      (when (!= ok accept) (return (Comparison (u64 accept) (u64 ok))))
+      (when accept
+        (when (not update) (set! count (+ count 1)))
+        (set! (at values key) (+ i 1)))
+      (let recorded (route-count (ref table)))
+      (when (!= count recorded) (return (Comparison count recorded)))
+      (for j 0 16
+        (let low (% j 8))
+        (let offset (* 16 (/ j 8)))
+        (let (mut ip)
+          (type Address (Address (select (< j 8) 4 6) (select (< j 8) 32 128) 0 low)))
+        (let found (route-lookup (ref table) (ref ip)))
+        (let (mut best) (type u64 0))
+        (let (mut network) (type u64 0))
+        (let (mut length) (type u64 0))
+        (for depth 0 4
+          (let step (>> (u64 8) depth))
+          (let value (at values (+ offset (/ 8 step) (/ low step))))
+          (when (!= value 0)
+            (set! best value)
+            (set! network (* (/ low step) step))
+            (set! length (select (== depth 0) (u64 0) (- (+ ip.bits depth) 3)))))
+
+        (when (!= found.value best) (return (Comparison best found.value)))
+        (when (!= found.prefix.bits length)
+          (return (Comparison length found.prefix.bits)))
+        (when (!= found.prefix.lo network)
+          (return (Comparison network found.prefix.lo)))
+        (let family (select (== best 0) (u64 0) ip.family))
+        (when (!= found.prefix.family family)
+          (return (Comparison family found.prefix.family)))))
+
+    (Comparison 0 0))
+
+  (fn events ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut storage) (type (array u8 97)))
+    (let replace (>= (at actions 0) 128))
+    (let (mut ring) (type TraceRing (trace-init storage replace)))
+    (let (mut sizes) (type (array u64 8)))
+    (let (mut tags) (type (array u64 8)))
+    (let (mut first) (type u64 0))
+    (let (mut next) (type u64 0))
+    (let (mut used) (type u64 0))
+    (let (mut consumed) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 12
+      (let (mut b) (type u64 0))
+      (when (< i n) (set! b (at actions i)))
+      (if (== (& b 3) 0)
+        (body
+          (let (mut event) (type TraceEvent))
+          (let ok (trace-pop (mut-ref ring) (mut-ref event)))
+          (when (!= ok (< first next))
+            (return (Comparison (u64 (< first next)) (u64 ok))))
+          (when ok
+            (let size (at sizes first))
+            (let tag (at tags first))
+            (when (!= event.seq first) (return (Comparison first event.seq)))
+            (when (!= event.size size) (return (Comparison size event.size)))
+            (when (!= event.kind tag) (return (Comparison tag event.kind)))
+            (when (!= event.actor-id (+ tag 256))
+              (return (Comparison (+ tag 256) event.actor-id)))
+            (when (!= event.virtual-time (* tag 1000))
+              (return (Comparison (* tag 1000) event.virtual-time)))
+            (for j 0 32
+              (when (< j size)
+                (let want (u8 (+ tag j)))
+                (when (!= want (at event.payload j))
+                  (return (Comparison want (at event.payload j))))))
+
+            (set! first (+ first 1))
+            (set! used (- used (+ 32 size)))
+            (set! consumed (+ consumed 32 size))))
+        (body
+          (let size (% b 34))
+          (let (mut payload) (type (array u8 33)))
+          (for j 0 33
+            (set! (at payload j) (u8 (+ b j))))
+
+          (let accept (and (<= size 32) (or replace (<= (+ used 32 size) 97))))
+          (let written
+            (trace-record
+              (mut-ref ring)
+              (u16 b)
+              (u32 (+ b 256))
+              (* 1000 b)
+              (window payload 0 size)))
+          (when (!= written accept) (return (Comparison (u64 accept) (u64 written))))
+          (when accept
+            (for j 0 3
+              (when (> (+ used 32 size) 97)
+                (let skip (+ 32 (at sizes first)))
+                (set! consumed (+ consumed skip))
+                (set! used (- used skip))
+                (set! first (+ first 1))))
+
+            (set! (at tags next) b)
+            (set! (at sizes next) size)
+            (set! next (+ next 1))
+            (set! used (+ used 32 size)))))
+      (let status (trace-status (ref ring)))
+      (when (!= status.head (% consumed 97))
+        (return (Comparison (% consumed 97) status.head)))
+      (when (!= status.used used) (return (Comparison used status.used)))
+      (when (!= status.first first) (return (Comparison first status.first)))
+      (when (!= status.next next) (return (Comparison next status.next))))
+
+    (Comparison 0 used))
+
+  (fn json-kind ((op u64)) JsonKind
+    (when (== op 0) (return JsonKind.Array))
+    (when (== op 1) (return JsonKind.Object))
+    (when (== op 2) (return JsonKind.EndArray))
+    (when (== op 3) (return JsonKind.EndObject))
+    (when (== op 4) (return JsonKind.Key))
+    (when (== op 5) (return JsonKind.String))
+    (when (== op 6) (return JsonKind.Number))
+    JsonKind.Null)
+
+  (fn copy ((dst (mut-slice u8)) (text (slice u8))) u64
+    (uses (write dst) (read text))
+
+    (let n (len text))
+    (assert (<= n 16))
+    (assert (<= n (len dst)))
+    (for i 0 n
+      (set! (at dst i) (at text i)))
+
+    n)
+
+  (fn json-text ((op u64) (dst (mut-slice u8))) u64
+    (uses (write dst))
+
+    (when (== op 4) (return (copy dst "k")))
+    (when (== op 5) (return (copy dst "a\n")))
+    (when (== op 6) (return (copy dst "-2.5")))
+    (copy dst ""))
+
+  (fn json-literal ((op u64) (dst (mut-slice u8))) u64
+    (uses (write dst))
+
+    (when (== op 0) (return (copy dst "[")))
+    (when (== op 1) (return (copy dst "{")))
+    (when (== op 2) (return (copy dst "]")))
+    (when (== op 3) (return (copy dst "}")))
+    (when (== op 4) (return (copy dst "\"k\"")))
+    (when (== op 5) (return (copy dst "\"a\\u000a\"")))
+    (when (== op 6) (return (copy dst "-2.5")))
+    (copy dst "null"))
+
+  (fn json-actions ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut writer) (type JsonWriter (json-writer)))
+    (let (mut object) (type (array bool 9)))
+    (let (mut items) (type (array u64 9)))
+    (let (mut depth) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let op (& b 7))
+      (let kind (json-kind op))
+      (let closing (or (== op 2) (== op 3)))
+      (let count (at items depth))
+      (let map (at object depth))
+      (let pending (and map (== (% count 2) 1)))
+      (let accept
+        (if closing
+          (and (!= depth 0) (not pending) (== map (== op 3)))
+          (and (or (!= depth 0) (== count 0)) (== (and map (not pending)) (== op 4)))))
+      (let prefix (u64 (and (not closing) (!= count 0))))
+      (let (mut literal) (type (array u8 12)))
+      (let bytes (+ (json-literal op literal) prefix))
+      (let cap (u64 (& (>> b 3) 15)))
+      (let need (select (and accept (<= bytes cap)) bytes (u64 0)))
+      (let (mut out) (type (array u8 16)))
+      (for j 0 16
+        (set! (at out j) 165))
+
+      (let (mut input) (type (array u8 4)))
+      (let size (json-text op input))
+      (let wrote
+        (json-write (mut-ref writer) (window out 0 cap) kind (window input 0 size)))
+      (when (!= wrote need) (return (Comparison need wrote)))
+      (for j 0 16
+        (let (mut want) (type u8 165))
+        (when (< j need)
+          (if (< j prefix)
+            (body
+              (set! want (select pending 58 44)))
+            (body
+              (set! want (at literal (- j prefix))))))
+        (when (!= want (at out j)) (return (Comparison want (at out j)))))
+
+      (when (!= need 0)
+        (if closing
+          (body
+            (set! depth (- depth 1)))
+          (body
+            (set! (at items depth) (+ count 1))
+            (when (< op 2)
+              (set! depth (+ depth 1))
+              (set! (at object depth) (== op 1))
+              (set! (at items depth) 0)))))
+      (let state (json-context (ref writer)))
+      (when (!= depth state.depth) (return (Comparison depth state.depth)))
+      (let complete (and (== depth 0) (!= (at items 0) 0)))
+      (let done (json-complete (ref writer)))
+      (when (!= complete done) (return (Comparison (u64 complete) (u64 done)))))
+
+    (Comparison 0 0))
+
+  (fn cbor-items ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut reader) (type CborState (cbor-init)))
+    (let (mut wire) (type (array u8 33)))
+    (let n (len actions))
+    (assert (<= n 8))
+    (set! (at wire 0) (+ 128 n))
+    (let header (cbor-next (mut-ref reader) (window wire 0 1) false))
+    (when (!= header.status CborStatus.Item)
+      (return (Comparison CborStatus.Item header.status)))
+    (when (!= header.arg n) (return (Comparison n header.arg)))
+    (let (mut pos) (type u64 1))
+    (for i 0 n
+      (let b (u64 (at actions i)))
+      (let major (& b 3))
+      (let (mut arg) (type u64 (>> b 2)))
+      (when (>= major 2) (set! arg (% arg 4)))
+      (let width (select (< arg 24) (u64 1) (u64 2)))
+      (let payload (+ pos width))
+      (let end (+ payload (select (< major 2) (u64 0) arg)))
+      (set! (at wire pos) (+ (* major 32) (select (< arg 24) arg (u64 24))))
+      (when (== width 2) (set! (at wire (+ pos 1)) arg))
+      (for j 0 3
+        (when (< (+ payload j) end) (set! (at wire (+ payload j)) (+ 97 j))))
+
+      (for j 0 4
+        (when (< (+ pos j) end)
+          (let partial (cbor-next (mut-ref reader) (window wire 0 (+ pos j)) false))
+          (when (!= partial.status CborStatus.More)
+            (return (Comparison CborStatus.More partial.status)))
+          (let prior (cbor-position (ref reader)))
+          (when (!= prior.pos pos) (return (Comparison pos prior.pos)))
+          (when (!= prior.depth 1) (return (Comparison 1 prior.depth)))))
+
+      (let event (cbor-next (mut-ref reader) (window wire 0 end) false))
+      (when (!= event.status CborStatus.Item)
+        (return (Comparison CborStatus.Item event.status)))
+      (when (!= event.major major) (return (Comparison major event.major)))
+      (when (!= event.arg arg) (return (Comparison arg event.arg)))
+      (when (!= event.payload payload) (return (Comparison payload event.payload)))
+      (let state (cbor-position (ref reader)))
+      (when (!= state.pos end) (return (Comparison end state.pos)))
+      (let left (u64 (< (+ i 1) n)))
+      (when (!= state.depth left) (return (Comparison left state.depth)))
+      (set! pos end))
+
+    (let done (cbor-next (mut-ref reader) (window wire 0 pos) true))
+    (Comparison CborStatus.Done done.status))
+
+  (fn markup ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut writer) (type HtmlWriter (html-writer false 0)))
+    (let (mut attrs) (type (array HtmlAttr 1)))
+    (let (mut data) (type (array u8 19)))
+    (let (mut expected) (type (array u8 19)))
+    (let (mut stack) (type (array u8 8)))
+    (let (mut depth) (type u64 0))
+    (let (mut used) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (when (>= b 192)
+        (html-reset-buffer (mut-ref writer))
+        (set! used 0))
+      (let op (% b 6))
+      (let close (and (>= op 2) (< op 4)))
+      (let match
+        (or (not close) (and (> depth 0) (== (at stack (- depth 1)) (- op 2)))))
+      (let (mut token) (type (array u8 10)))
+      (let size
+        (cond
+          (on (== op 0) (copy token "<em>"))
+          (on (== op 1) (copy token "<span>"))
+          (on (== op 2) (copy token "</em>"))
+          (on (== op 3) (copy token "</span>"))
+          (on (== op 4) (copy token "<br>"))
+          (copy token "&amp;&lt;")))
+      (let need (+ used size))
+      (let status
+        (select
+          (not match) HtmlStatus.Mismatch
+          (select (> need 19) HtmlStatus.Capacity HtmlStatus.Ok)))
+      (let (mut tag) (type (array u8 4)))
+      (let width
+        (cond
+          (on (== op 4) (copy tag "br"))
+          (on (== (& op 1) 1) (copy tag "span"))
+          (copy tag "em")))
+      (let result
+        (cond
+          (on close (html-close (mut-ref writer) data (window tag 0 width)))
+          (on (== op 5) (html-text (mut-ref writer) data "&<"))
+          (html-open (mut-ref writer) data (window tag 0 width) (window attrs 0 0))))
+      (when (!= result.status status) (return (Comparison status result.status)))
+      (let required (select match need (u64 0)))
+      (when (!= result.required required)
+        (return (Comparison required result.required)))
+      (when (== status HtmlStatus.Ok)
+        (for j 0 10
+          (when (< j size) (set! (at expected (+ used j)) (at token j))))
+
+        (set! used need)
+        (when (< op 2)
+          (set! (at stack depth) op)
+          (set! depth (+ depth 1)))
+        (when close (set! depth (- depth 1))))
+      (when (!= result.used used) (return (Comparison used result.used)))
+      (let position (html-position (ref writer)))
+      (when (!= position.depth depth) (return (Comparison depth position.depth)))
+      (when (!= position.used used) (return (Comparison used position.used)))
+      (let final (html-finish (ref writer)))
+      (let want (select (== depth 0) HtmlStatus.Ok HtmlStatus.Unclosed))
+      (when (!= want final.status) (return (Comparison want final.status)))
+      (for j 0 19
+        (when (!= (at expected j) (at data j))
+          (return (Comparison (at expected j) (at data j))))))
+
+    (Comparison 0 0))
+
+  (fn lists ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut reader) (type SexprReader (sexpr-reader 3 0)))
+    (let (mut event) (type SexprEvent))
+    (let (mut offset) (type u64 0))
+    (let (mut depth) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let op (% b 4))
+      (let (mut bytes) (type (array u8 6)))
+      (let size
+        (cond
+          (on (== op 0) (copy bytes "("))
+          (on (== op 1) (copy bytes ")"))
+          (on (== op 2) (copy bytes "abc"))
+          (copy bytes "\"x\\n\"")))
+      (let expected
+        (cond
+          (on (== op 0) (select (== depth 3) SexprKind.TooDeep SexprKind.Open))
+          (on (== op 1) (select (== depth 0) SexprKind.UnexpectedClose SexprKind.Close))
+          (on (== op 2) SexprKind.Atom)
+          SexprKind.String))
+      (let cut (% (u64 (>> b 2)) size))
+      (let partial
+        (sexpr-next (mut-ref reader) (window bytes 0 cut) false (mut-ref event)))
+      (when (!= partial SexprKind.More) (return (Comparison SexprKind.More partial)))
+      (let (mut result)
+        (type SexprKind
+          (sexpr-next
+            (mut-ref reader)
+            (window bytes cut (- size cut)) false
+            (mut-ref event))))
+      (when (>= op 2)
+        (when (!= result SexprKind.More) (return (Comparison SexprKind.More result)))
+        (set! result (sexpr-next (mut-ref reader) " " false (mut-ref event))))
+      (when (!= result expected) (return (Comparison expected result)))
+      (when (>= expected SexprKind.Done)
+        (let held (sexpr-next (mut-ref reader) " " true (mut-ref event)))
+        (return (Comparison expected held)))
+      (when (== op 1) (set! depth (- depth 1)))
+      (when (!= event.depth depth) (return (Comparison depth event.depth)))
+      (when (!= event.begin offset) (return (Comparison offset event.begin)))
+      (set! offset (+ offset size))
+      (when (!= event.end offset) (return (Comparison offset event.end)))
+      (when (== op 0) (set! depth (+ depth 1)))
+      (let space (sexpr-next (mut-ref reader) " " false (mut-ref event)))
+      (when (!= space SexprKind.More) (return (Comparison SexprKind.More space)))
+      (set! offset (+ offset 1))
+      (let state (sexpr-position (ref reader)))
+      (when (!= state.offset offset) (return (Comparison offset state.offset)))
+      (when (!= state.depth depth) (return (Comparison depth state.depth))))
+
+    (let done (sexpr-next (mut-ref reader) "" true (mut-ref event)))
+    (Comparison (select (== depth 0) SexprKind.Done SexprKind.UnclosedList) done))
+
+  (fn replies ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut parser) (type RespReader (resp-init)))
+    (let (mut wire) (type (array u8 8)))
+    (let n (len actions))
+    (assert (<= n 8))
+    (let _ (copy wire "*0 \n"))
+    (set! (at wire 2) 13)
+    (set! (at wire 1) (+ 48 n))
+    (let header (resp-read (mut-ref parser) (window wire 0 4) false))
+    (when (!= header 4) (return (Comparison 4 header)))
+    (let start (resp-event (ref parser)))
+    (when (!= start.kind RespKind.Array)
+      (return (Comparison RespKind.Array start.kind)))
+    (when (!= (u64 start.value) n) (return (Comparison n (u64 start.value))))
+    (let (mut frame) (type u64 4))
+    (for i 0 n
+      (let b (at actions i))
+      (let op (& b 3))
+      (let size
+        (cond
+          (on (== op 0) (copy wire ":123 \n"))
+          (on (== op 1) (copy wire "#t \n"))
+          (on (== op 2) (copy wire "_ \n"))
+          (copy wire "$2 \nxy \n")))
+      (set! (at wire (- size 2)) 13)
+      (when (== op 3) (set! (at wire 2) 13))
+      (let expected (at wire 0))
+      (let cut (% (u64 (>> b 2)) size))
+      (let used (resp-read (mut-ref parser) (window wire 0 cut) false))
+      (when (!= used cut) (return (Comparison cut used)))
+      (let partial (resp-event (ref parser)))
+      (when (!= partial.kind RespKind.More)
+        (return (Comparison RespKind.More partial.kind)))
+      (when (!= partial.frame (+ frame cut))
+        (return (Comparison (+ frame cut) partial.frame)))
+      (let (mut truncated) (type RespReader parser))
+      (let _ (resp-read (mut-ref truncated) "" true))
+      (let error (resp-event (ref truncated)))
+      (when (!= error.kind RespKind.Bad) (return (Comparison RespKind.Bad error.kind)))
+      (let tail (- size cut))
+      (let taken (resp-read (mut-ref parser) (window wire cut tail) false))
+      (when (!= taken tail) (return (Comparison tail taken)))
+      (let done (resp-event (ref parser)))
+      (when (!= expected done.kind) (return (Comparison expected done.kind)))
+      (let value (select (== op 0) (u64 123) (u64 (== op 1))))
+      (when (!= (u64 done.value) value) (return (Comparison value (u64 done.value))))
+      (let depth (u64 (< (+ i 1) n)))
+      (when (!= depth done.depth) (return (Comparison depth done.depth)))
+      (set! frame (* depth (+ frame size)))
+      (when (!= frame done.frame) (return (Comparison frame done.frame))))
+
+    (let _ (resp-read (mut-ref parser) "" true))
+    (let final (resp-event (ref parser)))
+    (Comparison RespKind.Done final.kind))
+
+  (fn settings ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut slots) (type (array ConfigEntry 4)))
+    (let (mut pool) (type (array u8 2)))
+    (let (mut table) (type ConfigTable (config-init slots pool)))
+    (let (mut source) (type (array u8 48)))
+    (let (mut lines) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (if (and (>= b 208) (> lines 0))
+        (body
+          (set! lines (- lines 1)))
+        (body
+          (let row (window source (* lines 6) 6))
+          (let _
+            (cond
+              (on (< b 96) (copy row "a=\"x\"\n"))
+              (on (< b 192) (copy row "a=123\n"))
+              (copy row "a=bad\n")))
+          (set! (at row 0) (+ 97 (% b 6)))
+          (set! lines (+ lines 1))))
+      (let (mut seen) (type (array u64 6)))
+      (let (mut text) (type u64 0))
+      (let (mut status) (type ConfigStatus ConfigStatus.Ok))
+      (for j 0 8
+        (when (and (< j lines) (== status ConfigStatus.Ok))
+          (let key (- (at source (* j 6)) 97))
+          (let first (at source (+ (* j 6) 2)))
+          (cond
+            (on (!= (at seen key) 0) (body (set! status ConfigStatus.Duplicate)))
+            (on (>= j 4) (body (set! status ConfigStatus.EntriesFull)))
+            (on (== first 98) (body (set! status ConfigStatus.Invalid)))
+            (on (and (== first 34) (== text 2))
+              (body
+                (set! status ConfigStatus.TextFull)))
+            (body
+              (when (== first 34) (set! text (+ text 1)))
+              (set! (at seen key) (+ j 1))))))
+
+      (let result (config-parse (mut-ref table) (window source 0 (* lines 6))))
+      (when (!= result status) (return (Comparison status result)))
+      (let usage (config-usage (ref table)))
+      (let ok (== status ConfigStatus.Ok))
+      (let count (select ok lines (u64 0)))
+      (when (!= usage.entries count) (return (Comparison count usage.entries)))
+      (when (not ok) (set! text 0))
+      (when (!= usage.text-bytes text) (return (Comparison text usage.text-bytes)))
+      (for key 0 6
+        (let rank (at seen key))
+        (let position (if (and ok (!= rank 0)) (- rank 1) (u64 64)))
+        (let index (config-find (ref table) "" (window "abcdef" key 1)))
+        (when (!= index position) (return (Comparison position index)))))
+
+    (Comparison 0 0))
+
+  (fn compare-format ((model u64) (actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (assert (and (> (len actions) 0) (<= (len actions) 8)))
+    (cond
+      (on (== model 0) (routes actions))
+      (on (== model 1) (events actions))
+      (on (== model 2) (json-actions actions))
+      (on (== model 3) (cbor-items actions))
+      (on (== model 4) (markup actions))
+      (on (== model 5) (lists actions))
+      (on (== model 6) (replies actions))
+      (settings actions)))
+
   (fn compare ((trace (slice u8))) Comparison
     (uses (read trace))
 
     (when (< (len trace) 2) (return (Comparison 0 0)))
     (let actions (window trace 1 (- (len trace) 1)))
-    (let model (& (at trace 0) 7))
+    (let tag (at trace 0))
+    (when (and (>= tag 8) (< tag 16)) (return (compare-format (- tag 8) actions)))
+    (let model (& tag 7))
     (cond
       (on (== model 0) (follower actions))
       (on (== model 1) (channel actions))
@@ -641,15 +1195,16 @@
     (let (mut trace) (type (array u8 9)))
     (let (mut witness) (type (array u8 9)))
     (let (mut checked) (type u64 0))
-    (for seed 0 4096
-      (gen-bytes (ref g) trace)
-      (set! (at trace 0) (u8 (& seed 7)))
-      (let check (compare trace))
-      (when (!= check.expected check.actual)
-        (let n (shortest trace witness))
-        (let reduced (window witness 0 n))
-        (return (report reduced (compare reduced))))
-      (set! checked (+ checked 1)))
+    (for batch 0 2
+      (for seed 0 4096
+        (gen-bytes (ref g) trace)
+        (set! (at trace 0) (u8 (+ (* batch 8) (& seed 7))))
+        (let check (compare trace))
+        (when (!= check.expected check.actual)
+          (let n (shortest trace witness))
+          (let reduced (window witness 0 n))
+          (return (report reduced (compare reduced))))
+        (set! checked (+ checked 1))))
 
     (report-number "" checked)
     0))
