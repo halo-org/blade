@@ -1,7 +1,124 @@
 #include "../mini_compile.c"
 #include "cases.h"
 
+static void exercise(size_t want) {
+    feed(source, sizeof source);
+    memset(code, 0xa5, sizeof code);
+    run();
+    check(length == want, "generated IR length");
+    for (size_t i = length; i < sizeof code; ++i) check(code[i] == 0xa5, "code overrun");
+    observe(code, length);
+}
+
+/* Decode the emitted register-only subset as data. Never execute it. */
+static void returns(uint64_t expected, int functions) {
+    uint64_t r[16] = {0};
+    for (size_t p = 0; p < length;) {
+        unsigned op = code[p++];
+        if (op == 0xc3) {
+            check(r[0] == expected, "translated expression result");
+            memset(r, 0, sizeof r);
+            --functions;
+        } else if (op == 0x41 || (op & 0xf8) == 0xb8) {
+            unsigned hi = op == 0x41;
+            check(p + hi + 4 <= length, "short immediate");
+            if (hi) op = code[p++];
+            check((op & 0xf8) == 0xb8, "mov encoding");
+            uint32_t imm = 0;
+            for (int j = 0; j < 4; ++j) imm |= (uint32_t)code[p++] << (8 * j);
+            r[8 * hi + (op & 7)] = imm;
+        } else {
+            check((op & 0xfa) == 0x48 && p + 2 <= length, "unknown prefix");
+            unsigned alu = code[p++];
+            if (alu == 0x0f) check(p + 2 <= length && code[p++] == 0xaf, "imul encoding");
+            unsigned mod = code[p++];
+            check(mod >= 0xc0, "unexpected memory operand");
+            unsigned dst = ((op & 4) << 1) | ((mod >> 3) & 7);
+            unsigned src = ((op & 1) << 3) | (mod & 7);
+            switch (alu) {
+                case 0x03: r[dst] += r[src]; break;
+                case 0x2b: r[dst] -= r[src]; break;
+                case 0x33: r[dst] ^= r[src]; break;
+                case 0x0f: r[dst] *= r[src]; break;
+                default: check(0, "unexpected ALU opcode");
+            }
+        }
+    }
+    check(functions == 0 && code[length - 1] == 0xc3, "wrong return count");
+}
+
+static void pressure(void) {
+    /* The IR has no stack operations. Keep every register live while
+       threading one dependency through the entire instruction budget. */
+    const char *ops[] = {"add", "sub", "xor", "mul"};
+    uint64_t values[regs];
+    size_t pos = 0, want = 0;
+    for (int i = 0; i < lines; ++i) {
+        int n;
+        if (i < regs) {
+            unsigned v = UINT32_MAX - 2u * (unsigned)i;
+            values[i] = v;
+            n = snprintf(source + pos, 24, "mov r%d %u\n", i, v);
+            want += i < 5 ? 5 : 6;
+        } else if (i == lines - 1) {
+            n = snprintf(source + pos, 24, "ret\n");
+            ++want;
+        } else {
+            unsigned src = (unsigned)(i + 1) % regs, dst = (src + 1) % regs;
+            unsigned op = (unsigned)(i + i / regs) % 4;
+            n = snprintf(source + pos, 24, "%s r%u r%u\n", ops[op], dst, src);
+            want += op == 3 ? 4 : 3;
+            if (op == 0) values[dst] += values[src];
+            if (op == 1) values[dst] -= values[src];
+            if (op == 2) values[dst] ^= values[src];
+            if (op == 3) values[dst] *= values[src];
+        }
+        check(n > 0 && n < 24, "deep IR overflow");
+        pos += (size_t)n;
+    }
+    exercise(want);
+    returns(values[0], 1);
+}
+
+static void constants(void) {
+    /* Pair a pre-folded constant with its expression. Reversible
+       operations preserve r0 through each 100-instruction function. */
+    const char *ops[] = {"add", "sub", "xor", "xor"};
+    size_t pos = 0;
+    for (int i = 0; i < lines; ++i) {
+        int j = i % per_function, folded = i / per_function % 2, n;
+        if (!j) n = snprintf(source + pos, 24, "mov r0 %d\n", folded ? 15 : 7);
+        else if (j == 1) n = snprintf(source + pos, 24, "mov r1 %d\n", folded ? 0 : 8);
+        else if (j == 99) n = snprintf(source + pos, 24, "ret\n");
+        else n = snprintf(source + pos, 24, "%s r0 r1\n", j == 2 ? "add" : ops[(j - 3) % 4]);
+        check(n > 0 && n < 24, "constant IR overflow");
+        pos += (size_t)n;
+    }
+    exercise((2 * 5 + 97 * 3 + 1) * (lines / per_function));
+    returns(15, lines / per_function);
+}
+
+static void malformed(const char *name) {
+    const char *bad = NULL;
+    if (!strcmp(name, "branch")) bad = "jmp r0 r1\n";
+    if (!strcmp(name, "spill")) bad = "mov r8 1\n";
+    if (!strcmp(name, "overflow")) bad = "mov r0 4294967296\n";
+    if (!strcmp(name, "operand")) bad = "mul r7 r9\n";
+    if (!strcmp(name, "newline")) bad = "sub r0 r1 ";
+    check(bad != NULL, "unknown error case");
+    for (int i = 0; i < lines - 1; ++i) memcpy(source + 4 * i, "ret\n", 4);
+    strcpy(source + 4 * (lines - 1), bad);
+    feed(source, sizeof source);
+    finish_cases();
+    run();
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3) {
+        begin_cases(2, argv);
+        malformed(argv[2]);
+        return 0;
+    }
     begin_cases(argc, argv);
     const char *program = "mov r0 4294967295\nmov r7 1\nadd r1 r0\nsub r2 r5\n"
                           "mul r6 r7\nxor r5 r4\nret\n";
@@ -50,11 +167,17 @@ int main(int argc, char **argv) {
         check(n > 0 && n < 24, "test IR overflow");
         pos += (size_t)n;
     }
-    feed(source, sizeof source);
-    memset(code, 0xa5, sizeof code);
-    run();
-    check(length == want && code[length - 1] == 0xc3, "generated IR length");
-    for (size_t i = length; i < sizeof code; ++i) check(code[i] == 0xa5, "code overrun");
-    observe(code, length);
+    exercise(want);
+    check(code[length - 1] == 0xc3, "missing final return");
+    pressure();
+    constants();
+    for (int i = 0; i < lines; ++i) memcpy(source + 4 * i, "ret\n", 4);
+    source[4 * lines] = 0;
+    exercise(lines);
+    returns(0, lines);
+    const char wide[] = "mov r7 4294967295\n";
+    for (int i = 0; i < lines; ++i) memcpy(source + i * (sizeof wide - 1), wide, sizeof wide - 1);
+    source[lines * (sizeof wide - 1)] = 0;
+    exercise(sizeof code);
     finish_cases();
 }

@@ -4,15 +4,15 @@
 
 enum { block = 2 * 256 * 256 };
 
-static void verify(size_t start) {
-    for (size_t pos = start; pos < start + block; ++pos) {
+static void verify(size_t start, size_t n) {
+    for (size_t pos = start; pos < start + n; ++pos) {
         int i = source[pos];
         int want = isspace(i) ? 1 : i && strchr("()[]{}", i) ? 2 :
                    i && strchr(",:;", i) ? 4 : i == '"' ? 8 : 0;
         check(flags[pos] == want, "byte class");
     }
-    feed(source + start, block);
-    observe(flags + start, block);
+    feed(source + start, n);
+    observe(flags + start, n);
 }
 
 int main(int argc, char **argv) {
@@ -27,8 +27,34 @@ int main(int argc, char **argv) {
     }
     memset(flags, 0xff, sizeof flags);
     run();
-    verify(0);
-    verify(size - block);
+    verify(0, block);
+    verify(size - block, block);
     for (size_t i = block; i < size - block; ++i) check(!flags[i], "NUL class");
+
+    /* Disjoint 256-byte slots place each window at every cache-line
+       offset. Include its two neighbors in the byte comparison. */
+    static const unsigned lengths[] = {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33,
+                                       63, 64, 65, 127, 128, 129};
+    const char hits[] = " \t\r\n\v\f()[]{}:;,\"";
+    const char misses[] = "0123!#Aaz@/.$?<>";
+    enum { widths = sizeof lengths / sizeof *lengths, windows = 4 * widths * 64 };
+    for (unsigned w = 0; w < windows; ++w) {
+        unsigned mode = w / (widths * 64), n = lengths[w / 64 % widths];
+        size_t start = block + w * 256 + w % 64;
+        source[start] = '(';
+        source[start + n + 1] = '"';
+        for (unsigned j = 0; j < n; ++j) {
+            int hit = mode == 0 || (mode == 2 && j + 1 == n) || (mode == 3 && !(j % 2));
+            source[start + j + 1] = hit ? hits[j % (sizeof hits - 1)] :
+                                          misses[j % (sizeof misses - 1)];
+        }
+    }
+    memset(flags, 0xff, sizeof flags);
+    run();
+    for (unsigned w = 0; w < windows; ++w) {
+        uint32_t range[] = {w % 64, lengths[w / 64 % widths]};
+        feed(range, sizeof range);
+        verify(block + w * 256 + range[0], range[1] + 2);
+    }
     finish_cases();
 }
