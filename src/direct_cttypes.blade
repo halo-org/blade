@@ -32,6 +32,52 @@
     (when (or (== n 0) (> n 65536)) (return 0))
     (| (<< n 24) 0x400000 item))
 
+  (fn layout-members ((c (ref Driver)) (v (ref CtMachine)) (d u64) (record bool)) bool
+    (uses (read c) (write v))
+    (bounds (stack 232) (steps 140737488355328))
+
+    (let meta v.info)
+    (let def (ref (at meta d)))
+    (let size def.ty)
+    (let (mut m) (type u64 (members c d)))
+    (let stop (u64 (next c d)))
+    (assert (<= stop 262144))
+    (for visit m stop
+      (assert (<= visit m))
+      (when (== visit m)
+        (let part (ref (at meta m)))
+        (let base (elem part.ty))
+        (let invalid-zero (and (>= base 256) (!= (at meta (- base 256) parent) 0)))
+        (let (mut offset) (type u64 part.offset))
+        (if record
+          (body
+            (when invalid-zero (set! def.parent 1)))
+          (body
+            (when (and (== part.offset 0) (not invalid-zero)) (set! def.parent 0))
+            (when (> part.offset (maximum (u32 def.source))) (return false))
+            (set! offset def.offset)
+            (let (mut earlier) (type u64 (members c d)))
+            (let end (u64 m))
+            (assert (<= end 262144))
+            (for check earlier end
+              (assert (<= check earlier))
+              (when (== check earlier)
+                (when (== v.fuel 0)
+                  (set! v.fault CtFault.Fuel)
+                  (return false))
+                (set! v.fuel (- v.fuel 1))
+                (when (or (== part.offset (at meta earlier offset)) (same c earlier m))
+                  (return false))
+                (set! earlier (next c earlier))))))
+        (when
+          (and
+            (!= part.ty CtType.Unit)
+            (or (> offset size) (> (size-of v part.ty) (- size offset))))
+          (return false))
+        (set! m (next c m))))
+
+    true)
+
   (fn prepare-data ((c (ref Driver)) (v (ref CtMachine)) (ty u64) (site u64)) bool
     (uses (read c) (write v))
     (bounds (stack 1368) (steps 18014398509481984))
@@ -52,8 +98,13 @@
       (when (and (!= owner-id 0) (!= owner-id (owner c site))) (return false)))
     (when (!= (at meta d ty) 0) (return true))
     (set! (at meta d parent) 0)
-    (while (> v.fuel 0)
-      (decreases v.fuel)
+    (let fuel (u64 v.fuel))
+    (assert (<= fuel 1048576))
+    (for step 0 fuel
+      (invariant (<= step fuel))
+      (when (== v.fuel 0)
+        (set! v.fault CtFault.Fuel)
+        (return false))
       (set! v.fuel (- v.fuel 1))
       (let def (ref (at meta d)))
       (let record (== (kind c d) Tok.Struct))
@@ -63,10 +114,11 @@
       (let member def.source)
       (if (>= member (next c d))
         (body
+          (let nominal (+ d 256))
           (let (mut size) (type u64 0))
           (if record
             (body
-              (set! size (type-width c (+ d 256)))
+              (set! size (type-width c nominal))
               (set! def.source 0))
             (body
               (let tag (named c (+ d 2)))
@@ -74,57 +126,27 @@
               (set! def.source tag)
               (set! def.offset (& (at c.pc d) 255))
               (set! size (type-width c tag))
-              (when (!= def.offset 0) (set! size (type-width c (+ d 256))))))
+              (when (!= def.offset 0) (set! size (type-width c nominal)))))
           (when (or (== size 0) (> size CtStorage)) (return false))
           (set! def.ty size)
           (let parent def.parent)
           (set! def.parent (u64 (not record)))
-          (let (mut m) (type u64 (members c d)))
-          (while (< m (next c d))
-            (decreases (- (next c d) m))
-            (let part (ref (at meta m)))
-            (let base (elem part.ty))
-            (let invalid-zero (and (>= base 256) (!= (at meta (- base 256) parent) 0)))
-            (let (mut offset) (type u64 part.offset))
-            (if record
-              (body
-                (when invalid-zero (set! def.parent 1)))
-              (body
-                (when (and (== part.offset 0) (not invalid-zero)) (set! def.parent 0))
-                (when (> part.offset (maximum (u32 def.source))) (return false))
-                (set! offset def.offset)
-                (let (mut earlier) (type u64 (members c d)))
-                (while (< earlier m)
-                  (decreases (- m earlier))
-                  (when (== v.fuel 0)
-                    (set! v.fault CtFault.Fuel)
-                    (return false))
-                  (set! v.fuel (- v.fuel 1))
-                  (when
-                    (or (== part.offset (at meta earlier offset)) (same c earlier m))
-                    (return false))
-                  (set! earlier (next c earlier)))))
-            (when
-              (and
-                (!= part.ty CtType.Unit)
-                (or (> offset size) (> (size-of v part.ty) (- size offset))))
-              (return false))
-            (set! m (next c m)))
-
+          (when (not (layout-members c v d record)) (return false))
           (when (== parent 0) (return true))
           (set! d parent))
         (body
           (let part (ref (at meta member)))
+          (let field (+ member 1))
+          (let payload (+ member 2))
           (set! def.source (next c member))
           (if record
             (body
               (set! part.offset (number c (last-child c member)))
-              (set! part.ty (declared c (+ member 1))))
+              (set! part.ty (declared c field)))
             (body
-              (set! part.offset (number c (+ member 1)))
+              (set! part.offset (number c field))
               (set! part.ty CtType.Unit)
-              (when (< (+ member 2) (next c member))
-                (set! part.ty (declared c (+ member 2))))))
+              (when (< payload (next c member)) (set! part.ty (declared c payload)))))
           (when (== part.ty 0) (return false))
           (let base (elem part.ty))
           (when (>= base 256)
@@ -139,19 +161,23 @@
 
   (fn member-id ((c (ref Driver)) (d u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 112) (steps 4294967296))
+    (bounds (stack 96) (steps 4294967296))
 
-    (let (mut i) (type u64 (members c d)))
-    (while (< i (next c d))
-      (decreases (- (next c d) i))
-      (when (== (at c.symbol i) key) (return i))
-      (set! i (next c i)))
+    (let (mut i) (type u64 (after-second c d)))
+    (when (== (at c.nodes i kind) Tok.Inv) (set! i (at c.nodes i end)))
+    (let stop (u64 (at c.nodes d end)))
+    (assert (<= stop 262144))
+    (for step i stop
+      (assert (<= step i))
+      (when (== step i)
+        (when (== (at c.symbol i) key) (return i))
+        (set! i (at c.nodes i end))))
 
     0)
 
   (fn field-index ((c (ref Driver)) (id u64) (t u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 168) (steps 8589934592))
+    (bounds (stack 152) (steps 8589934592))
 
     (when (or (< t 256) (!= (shape t) 0)) (return 0))
     (let d (- t 256))
@@ -162,14 +188,13 @@
 
   (fn find-local ((c (ref Driver)) (v (ref CtMachine)) (id u64) (key u64)) u64
     (uses (read c v))
-    (bounds (stack 56) (steps 524288))
+    (bounds (stack 56) (steps 46092))
 
-    (let (mut j) (type u64 v.count))
-    (while (> j v.base)
-      (decreases j)
-      (set! j (- j 1))
-      (let entry (ref (at v.locals j)))
-      (when (and (!= entry.name 0) (>= id entry.ty) (== key (at c.symbol entry.name)))
+    (for index 0 1024
+      (invariant (<= index 1024))
+      (when (>= (+ index v.base) v.count) (return 0))
+      (let entry (ref (at v.locals (- (- v.count 1) index))))
+      (when (and (!= entry.name 0) (>= id entry.ty) (== (at c.symbol entry.name) key))
         (return entry.name)))
 
     0)
@@ -214,12 +239,14 @@
       (return true))
     (when (!= (& (at c.binding key) 0x3ffff) 0) (return false))
     (let s (word c id))
-    (let start (at c.nodes id start))
+    (let limit (u64 (+ (len s) 1)))
+    (assert (<= limit 2097153))
     (let (mut from) (type u64 0))
-    (for i 0 (+ (len s) 1)
+    (for i 0 limit
+      (invariant (<= i limit))
       (when (or (== i (len s)) (== (at s i) 46))
         (when (or (== i from) (and (== from 0) (== i (len s)))) (return false))
-        (let part (intern c 0 (+ start (u32 from)) (- i from)))
+        (let part (intern c 0 (+ (at c.nodes id start) (u32 from)) (- i from)))
         (when (== part 0) (return false))
         (if (== from 0)
           (body
@@ -328,6 +355,25 @@
 
     0)
 
+  (fn covered-arms
+    ((c (ref Driver)) (v (ref CtMachine)) (d u64) (binder u64) (wildcard bool)) u64
+    (uses (read c v))
+    (bounds (stack 64) (steps 9699363))
+
+    (let (mut m) (type u64 (at c.nodes (+ d 2) end)))
+    (let last (u64 (at c.nodes d end)))
+    (assert (<= last 262144))
+    (for step m last
+      (assert (<= step m))
+      (when (== step m)
+        (when (!= (at v.info m parent) binder)
+          (when wildcard (return CtType.Bool))
+          (return 0))
+        (set! m (at c.nodes m end))))
+
+    (when wildcard (return 0))
+    CtType.Bool)
+
   (fn arm-type ((c (ref Driver)) (v (ref CtMachine)) (id u64) (ty u64)) u64
     (uses (read c) (write v))
     (bounds (stack 248) (steps 1125899906842624))
@@ -343,44 +389,48 @@
     (let binder (at v.info (+ id 1) source))
     (when (== binder 0) (return 0))
     (let first (next c (- binder 1)))
+    (let (mut cursor) (type u64 first))
     (when (!= first (- id 1)) (return CtType.Bool))
-    (let (mut arm) (type u64 first))
-    (let (mut wildcard) (type bool false))
-    (while (== (kind c arm) Tok.If)
-      (decreases (- (next c first) arm))
-      (let test (+ arm 1))
-      (let mode (case-pattern c.source c.nodes test))
-      (when wildcard (return 0))
-      (set! wildcard (== mode CasePattern.Wildcard))
-      (if wildcard
-        (body
-          (when (!= (at c.nodes test flat) 0) (return 0))
-          (set! (at v.info (+ test 2) source) 0))
-        (body
-          (for key (+ test 2) (next c test)
-            (let member (member-id c d (at c.symbol key)))
-            (when
-              (or
-                (== member 0)
-                (== (at v.info member parent) binder)
-                (!=
-                  (== mode CasePattern.Payload)
-                  (!= (at v.info member ty) CtType.Unit)))
-              (return 0))
-            (set! (at v.info member parent) binder)
-            (set! (at v.info key source) member))))
-      (set! arm (+ (next c (next c test)) 1)))
+    (let end (u64 (next c cursor)))
+    (assert (<= end 262144))
+    (let (mut limit) (type u64 cursor))
+    (let (mut mode) (type u32 CasePattern.Tag))
+    (for visit first end
+      (assert (<= visit cursor))
+      (when (== visit cursor)
+        (if (== cursor limit)
+          (body
+            (when (== (kind c cursor) Tok.If)
+              (when (== mode CasePattern.Wildcard) (return 0))
+              (let test (+ cursor 1))
+              (set! mode (case-pattern c.source c.nodes test))
+              (when (and (== mode CasePattern.Wildcard) (!= (at c.nodes test flat) 0))
+                (return 0))
+              (set! limit (next c test))
+              (set! cursor (+ cursor 3)))
+            (when (== cursor limit) (set! cursor end)))
+          (body
+            (if (== mode CasePattern.Wildcard)
+              (body
+                (set! (at v.info cursor source) 0))
+              (body
+                (let member (member-id c d (at c.symbol cursor)))
+                (when
+                  (or
+                    (== member 0)
+                    (== (at v.info member parent) binder)
+                    (!=
+                      (== mode CasePattern.Payload)
+                      (!= (at v.info member ty) CtType.Unit)))
+                  (return 0))
+                (set! (at v.info member parent) binder)
+                (set! (at v.info cursor source) member)))
+            (set! cursor (+ cursor 1))
+            (when (== cursor limit)
+              (set! cursor (+ (next c limit) 1))
+              (set! limit cursor))))))
 
-    (let (mut m) (type u64 (members c d)))
-    (while (< m (next c d))
-      (decreases (- (next c d) m))
-      (when (!= (at v.info m parent) binder)
-        (when wildcard (return CtType.Bool))
-        (return 0))
-      (set! m (next c m)))
-
-    (when wildcard (return 0))
-    CtType.Bool)
+    (return (covered-arms c v d binder (== mode CasePattern.Wildcard))))
 
   (fn join ((c (ref Driver)) (v (ref CtMachine)) (a u64) (b u64)) u64
     (uses (read c v))
