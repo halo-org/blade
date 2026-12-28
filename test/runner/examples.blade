@@ -1153,6 +1153,105 @@
 
     (+ count 5))
 
+  (fn accepted () (slice u8)
+    (uses linux)
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (swap-all "HTTP/1.1 202 Accepted|Content-Length: 2||ok" "|" (hex-bytes "0d0a") 3))
+
+  (fn denied ((s (ref Launch)) (input (slice u8))) unit
+    (uses linux (read input) (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s "@/proxy" input 1)
+    (require s (and (== (len s.output) 0) (same s.errors "denied\n")) "proxy denial"))
+
+  (fn proxy-pipe ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let request
+      (swap-all "POST /audit HTTP/1.1|Host: audit.test|Content-Length: 2||ok" "|"
+        (hex-bytes "0d0a") 4))
+    (for i 0 2
+      (let client (select (== i 0) "192.0.2.255\n" "2001:db8:42::\n"))
+      (let record (join client request))
+      (feed s "@/proxy" record 0)
+      (require s (and (== (len s.output) 484) (== (len s.errors) 0)) "signed request")
+      (let token (snapshot s.output))
+      (expect s "@/proxy" token (accepted))
+      (require s (== (len s.errors) 0) "accepted request")
+      (let flip (select (== (at token 450) 65) "B" "A"))
+      (denied s (join (window token 0 450) (join flip (rest token 451))))
+      (denied s (window token 0 483))
+      (denied s (join token "\n"))
+      (denied s (window record 0 (- (len record) 1)))
+      (denied s (changed record "/audit" "/other")))
+
+    (denied s (join "192.0.3.0\n" request))
+    (denied s (join "2001:db8:43::\n" request))
+    16)
+
+  (fn http-proxy ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/http_proxy/linux.blade")
+    (let core "examples/http_proxy/proxy.blade")
+    (let service "examples/http_proxy/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/http_proxy/replay.blade"))
+    (let closure
+      "ProxyService.serve Proxy.approved-size Proxy.forward Proxy.deliver Proxy.response-size Http1.http-read Http1.http-response NetAddr.parse-ip NetAddr.parse-cidr NetAddr.cidr-contains Capability.token-issue Capability.token-verify Utf8.validate-utf8 MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
+    (app-audit s native "Proxy" "" 24)
+    (app-audit s memory "Proxy" closure 24)
+    (let (mut count) (app-budgets s "examples/http_proxy" entry native memory))
+    (need (>= count 112) "missing HTTP proxy cost controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut addr)" "(let _ (argc)) (let (mut addr)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56 "pure: Proxy.allowed: argc")
+    (store s "@/range.blade" (changed (load core) "192.0.2.0/24" "192.0.2.0/23"))
+    (store s "@/scope.blade" (changed (load core) "(at target 2) 1" "(at target 2) 2"))
+    (store s "@/utf.blade"
+      (changed
+        (load core) "(window record (- (len record) n) n)" "(window record 0 0)"))
+    (store s "@/response.blade"
+      (changed (load core) "http-response out 202" "http-response out 201"))
+    (store s "@/pause.blade"
+      (changed (load service) "0xfffffffffffffff5" "0xfffffffffffffff6"))
+    (store s "@/time.blade"
+      (changed (load service) "(clock-error start now)" "(clock-error now now)"))
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/proxy")
+      (set! count (+ count (proxy-pipe s)))
+      (validated s cc memory "@/replay")
+      (quiet s "@/replay" 0)
+      (validated s cc (changed memory core "@/range.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory core "@/scope.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory core "@/utf.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory core "@/response.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory service "@/pause.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory service "@/time.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (set! count (+ count 15)))
+
+    (set! count (+ count (tuned-steps s "examples/http_proxy" entry native memory)))
+    (+ count 4))
+
   (fn prepare-guide
     ((s (ref Launch)) (name (slice u8)) (blocks u64) (claims (slice u8))) unit
     (uses linux (write s) (read name claims))
@@ -1216,6 +1315,8 @@
     (prepare-guide s "resp_kv" 2 "`+PONG` followed by CRLF|exits silently on success")
     (prepare-guide s "raft_kv" 2
       "`-PENDING`|`:42`|`:7`|`G3:`, `C0+`, `S2+` and `G1:`|Replay exits silently with status 0|1,360 schedules")
+    (prepare-guide s "http_proxy" 2
+      "HTTP/1.1 202 Accepted|484-byte|Replay exits silently with status 0")
     (prepare-guide s "ws_relay" 3
       "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
     (prepare-guide s "dns_filter" 2
@@ -1242,6 +1343,7 @@
     (let trace "G3:\nC0+\nS2+\nG1:\n")
     (run-guide s "raft_kv" (join (raft-answers) trace))
     (need (same (fetch s "@/run-raft_kv/build/raft-trace") trace) "Raft guide trace")
+    (run-guide s "http_proxy" (accepted))
     (run-guide s "ws_relay"
       (swap-all " 81 02 48 69\nHTTP/1.1 200 OK|Content-Length: 0|| 82 03 61 62 63\n" "|"
         crlf 3))
@@ -1251,7 +1353,7 @@
       "DNS guide trace")
     (run-guide s "noise_chat" "verified 4 messages\n")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
-    26)
+    28)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1279,5 +1381,6 @@
     (set! checks (+ checks (board-faults s)))
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
-    (set! checks (+ checks (noise-chat s) (raft-kv s) (example-guides s)))
+    (set! checks
+      (+ checks (noise-chat s) (raft-kv s) (http-proxy s) (example-guides s)))
     (return (report-counts "example_checks" checks true))))
