@@ -126,6 +126,13 @@
 
     (return unit))
 
+  (fn primitive-argument ((d u64) (result-pos bool)) bool
+    (bounds (stack 16) (steps 11))
+    (spec
+      (ensures (== result (or (<= d ValueType.I64) (and result-pos (== d 10))))))
+
+    (return (or (<= d ValueType.I64) (and result-pos (== d 10)))))
+
   (fn generic-type ((c (ref Driver)) (id u64) (result-pos bool)) u64
     (uses linux (read c))
     (bounds (stack 1080) (steps 562949953421312))
@@ -133,7 +140,7 @@
     (when (!= (kind c id) Tok.Name) (generic-error c id))
     (let (mut d) (primitive (word c id)))
     (when (!= d 0)
-      (when (or (<= d ValueType.I64) (and result-pos (== d 10))) (return d))
+      (when (primitive-argument d result-pos) (return d))
       (generic-error c id))
     (set! d (resolve c id))
     (when (== (kind c d) Tok.Type) (set! d (at c.symbol d)))
@@ -203,6 +210,13 @@
     (parameter-names c t params-id)
     (return (next c (next c params-id))))
 
+  (fn template-binder ((k u64)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures (== result (or (== k Tok.Let) (== k Tok.Var) (== k Tok.For)))))
+
+    (return (or (== k Tok.Let) (== k Tok.Var) (== k Tok.For))))
+
   (fn template-header ((c (ref Driver)) (t u64)) unit
     (uses linux (read c))
     (bounds (stack 1384) (steps 4503599627370496))
@@ -250,8 +264,7 @@
       (let body-id (u64 (last-child c t)))
       (for local body-id end
         (invariant (>= local body-id))
-        (when
-          (or (== (kind c local) 38) (== (kind c local) 60) (== (kind c local) Tok.For))
+        (when (template-binder (kind c local))
           (when (!= (formal c t (+ local 1)) 0) (generic-error c (+ local 1))))))
     (return unit))
 
@@ -367,6 +380,20 @@
 
     (return (Node Tok.Integer 0 0 end 0)))
 
+  (fn substitution-candidate ((field-kind u64) (k u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (and (!= field-kind Tok.Inv) (== k Tok.Name)))))
+
+    (return (and (!= field-kind Tok.Inv) (== k Tok.Name))))
+
+  (fn implicit-offset ((record bool) (field-kind u64)) bool
+    (bounds (stack 16) (steps 7))
+    (spec
+      (ensures (== result (and record (== field-kind Tok.Head)))))
+
+    (return (and record (== field-kind Tok.Head))))
+
   (fn clone-data ((c (ref Driver)) (r u64) (t u64) (k u32)) u64
     (uses linux (write c))
     (bounds (stack 1536) (steps 4503599627370496))
@@ -403,13 +430,13 @@
         (let field-kind (kind c f))
         (let offset (- j f))
         (let field-end (u64 (next c f)))
-        (let limit (+ (+ offset field-end) (u64 (and record (== field-kind Tok.Head)))))
+        (let limit (+ (+ offset field-end) (u64 (implicit-offset record field-kind))))
         (when (> limit (len c.nodes)) (generic-error c (+ r 1)))
         (assert (<= field-end 262144))
         (for i f field-end
           (invariant (>= i f))
           (let (mut id) (type u64 i))
-          (when (and (!= field-kind Tok.Inv) (== (kind c i) Tok.Name))
+          (when (substitution-candidate field-kind (kind c i))
             (let key (formal c t i))
             (when (!= key 0) (set! id (+ r (- key t)))))
           (copy-token c (+ i offset) i id (+ offset (next c i))))
@@ -636,6 +663,20 @@
 
     (return id))
 
+  (fn non-name-token ((k u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (and (!= k Tok.Name) (!= k Tok.Head)))))
+
+    (return (and (!= k Tok.Name) (!= k Tok.Head))))
+
+  (fn call-position ((k u64) (before u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (or (== k Tok.Head) (== before Tok.Call)))))
+
+    (return (or (== k Tok.Head) (== before Tok.Call))))
+
   (fn specialized-name
     ((c (ref Driver)) (t u64) (r u64) (id u64) (first u64) (type-pos bool) (code bool))
     u64
@@ -643,8 +684,8 @@
     (bounds (stack 1280) (steps 9007199254740992))
 
     (let k (kind c id))
-    (when (and (!= k Tok.Name) (!= k Tok.Head)) (return id))
-    (let call-pos (or (== k Tok.Head) (== (kind c (- id 1)) 23)))
+    (when (non-name-token k) (return id))
+    (let call-pos (call-position k (kind c (- id 1))))
     (let f (formal c t id))
     (when (!= f 0)
       (when (== (kind c f) Tok.Needs)
@@ -677,13 +718,21 @@
 
     (return (and (== (kind c head) Tok.Head) (equal (word c head) "view-as"))))
 
+  (fn invalid-function-template ((node (ref Node))) bool
+    (uses (read node))
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (or (!= node.kind Tok.Generic) (!= node.flat Tok.Fn)))))
+
+    (return (or (!= node.kind Tok.Generic) (!= node.flat Tok.Fn))))
+
   (fn specialize ((c (ref Driver)) (r u64) (first u64)) u64
     (uses linux (write c))
     (bounds (stack 1880) (steps 72057594037927936))
 
     (let t (resolve c (+ r 2)))
     (when (!= (primitive (word c (+ r 1))) 0) (generic-error c (+ r 1)))
-    (when (or (!= (kind c t) Tok.Generic) (!= (at c.nodes t flat) Tok.Fn))
+    (when (invalid-function-template (ref (at c.nodes t)))
       (generic-fail c
         (+ r 2)
         (+ t 1) "instance target is not a generic function template"
@@ -783,6 +832,27 @@
 
     (return true))
 
+  (fn impure-form ((k u64)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures (== result (or (== k Tok.Put) (== k Tok.Set) (== k Tok.Ref)))))
+
+    (return (or (== k Tok.Put) (== k Tok.Set) (== k Tok.Ref))))
+
+  (fn call-site ((k u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (or (== k Tok.Head) (== k Tok.Call)))))
+
+    (return (or (== k Tok.Head) (== k Tok.Call))))
+
+  (fn propagate-mode ((state u64) (pure bool)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures (== result (or (== state 0) (and pure (!= (& state 1) 0))))))
+
+    (return (or (== state 0) (and pure (!= (& state 1) 0)))))
+
   (fn instance-edges ((c (ref Driver)) (d u64) (mode u64) (changed (mut-slice u8))) bool
     (uses linux (write c changed))
     (bounds (stack 976) (steps 1125899906842624))
@@ -796,18 +866,18 @@
     (for i start end
       (invariant (>= i start))
       (let k (kind c i))
-      (when (and pure (or (== k Tok.Put) (== k Tok.Set) (== k Tok.Ref)))
+      (when (and pure (impure-form k))
         (generic-fail c i
           (+ d 1) "static operation helper must be pure"
           "remove mutation or borrowing from the operation's call graph"))
-      (when (or (== k Tok.Head) (== k 23))
-        (let id (+ i (u64 (== k 23))))
+      (when (call-site k)
+        (let id (+ i (u64 (== k Tok.Call))))
         (let target (resolve-key c id (at c.symbol id)))
         (if (== (kind c target) Tok.Fn)
           (body
             (when (or (!= target d) pure)
               (let state (at c.pc target))
-              (when (or (== state 0) (and pure (!= (& state 1) 0)))
+              (when (propagate-mode state pure)
                 (set! (at changed 0) 1)
                 (set! (at c.pc target) mode))
               (when (<= (at c.pc target) 2) (set! ready false))))
@@ -818,6 +888,13 @@
                 "only call pure helpers and scalar conversions"))))))
 
     (return ready))
+
+  (fn pending-mode ((mode u64)) bool
+    (bounds (stack 16) (steps 9))
+    (spec
+      (ensures (== result (and (> mode 0) (<= mode 2)))))
+
+    (return (and (> mode 0) (<= mode 2))))
 
   (fn instance-graph ((c (ref Driver)) (requests (slice u64))) unit
     (uses linux (write c) (read requests))
@@ -840,7 +917,7 @@
         (invariant (<= j declarations))
         (let d (at c.decl j))
         (let mode (at c.pc d))
-        (when (and (> mode 0) (<= mode 2))
+        (when (pending-mode mode)
           (if
             (and
               (instance-edges c d mode changed)
