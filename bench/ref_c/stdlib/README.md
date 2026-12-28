@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 112 workloads once without pinning or printing
+The first command checks 156 workloads once without pinning or printing
 times. The second also measures performance on CPU 5 using `taskset`. Set
 `CPU` to another allowed CPU number if needed. Pinning must succeed.
 
@@ -26,7 +26,7 @@ sanitized program with its default runtime, the runner tries GCC's
 
 ## What runs
 
-The runner builds the [Blade benchmarks](../../std) and four boundary
+The runner builds the [Blade benchmarks](../../std) and eight boundary
 suites in this directory with checked Release builds. Dev and Release
 both verify each executable. The C driver and kernels compile as C11
 at `-O3` without LTO. Separate translation units keep repeated calls
@@ -49,7 +49,11 @@ on fixed inputs from collapsing into one operation.
 | [access](access.blade) | Bitmap population and vacancy, map tombstones, full B+ tree updates, wrapped ring reads, stale timers, duplicate keys, byte searches, trimming and rate limiting |
 | [boundaries](boundaries.blade) | DNS pointers and questions, HTTP chunks, maximum HTTP/2 DATA, WebSocket length changes, IPv6, URI escapes, CSV, RESP, UTF-8 cuts, CBOR widths, nested S-expressions and bytewise frames |
 | [blocks](blocks.blade) | Digest padding and prefixes, long HMAC keys, empty salt and partial HKDF blocks, split checksums and overlapping LZ77 copies |
-| [messages](messages.blade) | ChaCha20 tails, short AEAD records, empty Ed25519 messages and the first Noise KK flight |
+| [messages](messages.blade) | ChaCha20 tails, short AEAD records, Ed25519 signatures, X25519 agreement, Noise KK and altered tags |
+| [profiles](profiles.blade) | DNS compression depth and label limits, CBOR nesting, map order, 64-bit arguments and rejected tags and indefinite lengths |
+| [exchange](exchange.blade) | Chunked and pipelined requests, HTTP/2 settings, continuations and credit, WebSocket fragmentation, control frames and split masks |
+| [pressure](pressure.blade) | B+ tree splits and deletes, timer order, ring saturation, partial transfers, slab and map reuse, sequence operations and sorting |
+| [elections](elections.blade) | Raft elections, delayed replies, log catch-up, replacement of uncommitted entries and rejection of conflicting commits |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -77,21 +81,26 @@ proposals. The AEAD stream rate counts both sealing and opening. Mux and
 reactor rates count 64 bytes per transfer, excluding credit messages and
 the return trip respectively.
 
-The four boundary suites count one operation per outer iteration. For
-example, one frame operation includes 64 single-byte inputs and two
-acknowledgments. A short AEAD operation seals and opens one record. The
-Noise operation initializes the initiator, emits its first flight and
-closes the state. It does not time a full handshake.
+The eight boundary suites count one operation per outer iteration.
+For example, a B+ tree operation in `pressure` inserts 128 keys and runs
+128 lookups or removals. Each Raft operation runs one scenario from
+fresh replicas. A short AEAD operation seals and opens one record.
+`noise-first` times only the initiator's first flight. `noise-kk` includes
+both participants, both flights and a 32-byte request and echo. The
+altered reply and record cases stop at the failed authentication check.
 
 ## Scope of comparison
 
 These rows compare work on the same inputs, not equivalent API guarantees.
 The C parsers handle the benchmark formats, not arbitrary protocol peers.
-The DNS rows read an uncompressed A record, expand a name with two
-backward pointers and write an Internet-class question. The HTTP/2 reader
-accepts a complete client preface and initial SETTINGS frame, then handles
-split DATA and HEADERS frames. CIDR parsing uses the system `inet_pton`
-for the address and C code for prefix masking and route lookup.
+The DNS rows include chains of up to 17 backward pointers and names
+at the 255-byte limit. The CBOR profile rejects tags, indefinite lengths
+and unordered or duplicate map keys. The HTTP/1 reader handles complete
+requests with a Host header and rejects nonempty trailers. The HTTP/2
+reader handles the client preface, SETTINGS and split DATA and HEADERS
+frames. The control writer checks stream continuity and credit overflow.
+CIDR parsing uses the system `inet_pton` for the address and C code for
+prefix masking and route lookup.
 
 The [rate limiter](../../../examples/rate_limiter/quota.blade) handles
 two tenants at 125 ms intervals. The C reference tracks each tenant's
@@ -100,12 +109,15 @@ last four grants in a FIFO. Neither tenant reaches the idle timeout.
 The multiplexer implements stream opening, data and credit updates. The
 reactor drives a nonblocking Unix socket pair. The configuration parser
 handles the benchmark's unescaped strings, booleans and decimal integers.
-The consensus workload exercises two replicas in a three-member cluster
-with no failed deliveries. The sorting rows use the system `qsort`.
+The `consensus` row uses two replicas in a three-member cluster with no
+failed deliveries. The `raft-` rows also exercise competing candidates,
+restarts, reordered messages and higher terms. Sorting uses `qsort` in C.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
-cryptographic rows in the boundary suites use OpenSSL. The fixed-key
-Ed25519 rows and AEAD stream exclude setup. The empty-message row
-includes key setup, signing and verification. All keys are public fixtures.
+cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
+Ed25519 rows and AEAD stream exclude setup. The message suite includes
+Ed25519 key setup, signing and verification in each signature operation.
+All keys are public fixtures. The C Noise driver caches static key objects
+across iterations. Blade initializes each session from raw key bytes.
 The standalone crypto references assume whole blocks and are not
 constant-time. Do not use these benchmarks for secrets.

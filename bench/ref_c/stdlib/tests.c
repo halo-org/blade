@@ -1,5 +1,6 @@
 #include "reference.h"
 #include "wire.h"
+#include "exchange.h"
 #include "collections.h"
 #include "streams.h"
 #include "state.h"
@@ -336,6 +337,46 @@ static void boundary_cases(void) {
           "CBOR negative argument width");
 }
 
+static void exchange_cases(void) {
+    uint64_t hash = 1;
+    static const uint8_t batch[] = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"
+                                   "GET / HTTP/1.1\r\nHost: b\r\n\r\n";
+    for (size_t n = 0; n + 1 < sizeof batch; ++n)
+        check(!request_batch(batch, n, 2, &hash), "incomplete pipeline");
+    check(request_batch(batch, sizeof batch - 1, 2, &hash) &&
+          !request_batch(batch, sizeof batch - 1, 1, &hash), "exact request count");
+    check(!request_batch(TEXT("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\ng\r\n"),
+                         1, &hash), "invalid chunk length");
+    struct writer tx = {0};
+    uint8_t out[32], delta[] = {0, 0, 0, 2};
+    check(!h2_control(&tx, out, 8, 0, 0, delta, 4, 0, 0), "missing SETTINGS");
+    check(h2_control(&tx, out, 4, 0, 0, NULL, 0, 0, 0) == 9, "start control stream");
+    check(!h2_control(&tx, out, 8, 0, 0, delta, 4, INT32_MAX-1, 0) && tx.status == 3,
+          "connection credit overflow");
+    check(h2_control(&tx, out, 8, 0, 1, delta, 4, INT32_MAX-1, 0) == 13 &&
+          out[3] == 8 && out[8] == 1 && !memcmp(out+9, delta, 4), "stream credit only");
+    struct fragment fragment = {0};
+    check(!ws_frame(&fragment, out, 0, 1, 0, TEXT("x")), "orphan continuation");
+    check(ws_frame(&fragment, out, 1, 0, 0, TEXT("\xc2")) == 3 &&
+          !ws_frame(&fragment, out, 0, 1, 0, TEXT("x")), "split invalid UTF-8");
+}
+
+static void profile_cases(void) {
+    uint8_t wide[] = {0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    check(cbor_valid(wide, sizeof wide), "negative 64-bit argument");
+    for (size_t n = 0; n < sizeof wide; ++n)
+        check(!cbor_valid(wide, n), "incomplete 64-bit argument");
+    wide[0] = 0xbb;
+    check(!cbor_valid(wide, sizeof wide), "map length overflow");
+    check(cbor_valid(TEXT("\xa2\x01\xf4\x02\xf6")) &&
+          !cbor_valid(TEXT("\xa2\x01\xf4\x01\xf6")), "duplicate CBOR key");
+    uint32_t x[] = {UINT32_MAX, 2, 0, 1}, y[] = {2, 1, 0, 0};
+    check(zip_sum(x, y, 0, 17) == 17 && zip_sum(x, y, 4, 0) == (UINT64_C(1) << 32),
+          "32-bit products, 64-bit sum");
+    check(partition_below(x, 4, 2) == 2 && !x[0] && x[1] == 1 && x[2] == UINT32_MAX && x[3] == 2,
+          "stable selected prefix");
+}
+
 static void checksum_splits(void) {
     static const uint8_t data[] = "123456789";
     size_t n = sizeof data - 1;
@@ -363,4 +404,6 @@ void test_kernels(void) {
     quota_cases();
     boundary_cases();
     checksum_splits();
+    exchange_cases();
+    profile_cases();
 }
