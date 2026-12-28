@@ -1,5 +1,6 @@
 (module Properties
-  (export Comparison Property PropertyResult check-property Observation sample)
+  (export Comparison Property PropertyResult check-property Observation sample Subject
+    ModelResult check-model)
   (import)
 
   (struct Comparison (open-record)
@@ -95,31 +96,36 @@
 
   (fn shrink-together (params (trace (mut-slice u64))) unit
     (uses Property (write trace))
-    (bounds (stack 4800) (steps 20000000000))
+    (bounds (stack 4800) (steps 22500000000))
 
     (body
       (let n (len trace))
       (assert (<= n 64))
       (let (mut trial) (type (array u64 64)))
-      (for attempt 0 64
+      (for attempt 0 72
         (body
+          (let clear-arguments (< attempt 8))
+          (let mask
+            (if clear-arguments (<< (u64 0xffffffffffffffff) (- 8 attempt)) (u64 0)))
           (let (mut changed) (type bool false))
           (for i 0 n
             (body
               (let value (at trace i))
-              (when (!= value 0) (body (set! changed true)))
-              (set! (at trial i) (>> value 1))))
+              (let smaller (select clear-arguments (& value mask) (>> value 1)))
+              (when (!= value smaller) (body (set! changed true)))
+              (set! (at trial i) smaller)))
 
-          (when (or (not changed) (Property.holds (window trial 0 n)))
+          (if (and changed (not (Property.holds (window trial 0 n))))
             (body
-              (return unit)))
-          (for i 0 n
+              (for i 0 n
+                (body
+                  (set! (at trace i) (at trial i)))))
             (body
-              (set! (at trace i) (at trial i))))))
+              (when (not clear-arguments) (body (return unit)))))))
 
-      (return unit)))
+      unit))
 
-  (fn shrink-element (params (trace (mut-slice u64)) (i u64)) unit
+  (fn shrink-element (params (trace (mut-slice u64)) (i u64) (exact bool)) unit
     (uses Property (write trace))
     (bounds (stack 4200) (steps 20200000000))
 
@@ -128,17 +134,37 @@
       (when (== best 0) (body (return unit)))
       (set! (at trace i) 0)
       (when (not (Property.holds trace)) (body (return unit)))
+      (let exhaustive (and exact (<= best 64)))
       (for bit 0 64
         (body
           (let step (>> (u64 0x8000000000000000) bit))
-          (when (< step best)
+          (let trial (select exhaustive (+ bit 1) (sub64 best step)))
+          (when (< trial best)
             (body
-              (let trial (- best step))
               (set! (at trace i) trial)
               (when (not (Property.holds trace)) (body (set! best trial)))))))
 
       (set! (at trace i) best)
       (return unit)))
+
+  (fn check-deletions (params (trace (slice u64))) unit
+    (uses Property (read trace))
+    (bounds (stack 4800) (steps 20000000000))
+
+    (body
+      (let n (len trace))
+      (assert (<= n 64))
+      (let (mut trial) (type (array u64 64)))
+      (for i 1 n
+        (body
+          (set! (at trial (- i 1)) (at trace i))))
+
+      (for i 0 n
+        (body
+          (assert (Property.holds (window trial 0 (- n 1))))
+          (set! (at trial i) (at trace i))))
+
+      unit))
 
   (fn check-property (params (trace (mut-slice u64)) (minimum u64)) PropertyResult
     (uses Property (write trace))
@@ -160,12 +186,71 @@
       (shrink-together (window trace 0 count))
       (for i 0 count
         (body
-          (shrink-element (window trace 0 count) (- count (+ i 1)))))
+          (shrink-element (window trace 0 count) (- count (+ i 1)) true)))
 
       (for i 0 count
         (body
-          (shrink-element (window trace 0 count) i)))
+          (shrink-element (window trace 0 count) i false)))
 
       (let n (shrink-length (window trace 0 count) minimum))
+      (when (> n minimum) (body (check-deletions (window trace 0 n))))
       (assert (not (Property.holds (window trace 0 n))))
-      (return (PropertyResult false n)))))
+      (return (PropertyResult false n))))
+
+  (effect Subject
+    (op init (params) unit)
+    (op step (params (action u64)) u64)
+    (op observe (params) u64))
+
+  (struct ModelResult (open-record)
+    (ok bool)
+    (count u64)
+    (state-error bool)
+    (expected u64)
+    (actual u64))
+
+  (fn check-model
+    (generic S
+      (needs initial (params) S)
+      (needs evolve (params (s S) (action u64)) S)
+      (needs post (params (s S) (action u64)) u64)
+      (needs observe-model (params (s S)) u64)) (params (actions (mut-slice u64)))
+    ModelResult
+    (uses Subject (write actions))
+    (spec
+      (requires (<= (len actions) 64))
+      (ensures
+        (<= result.count (len actions))
+        (== result.ok (== result.expected result.actual))
+        (implies result.ok (== result.count (len actions)))))
+
+    (body
+      (let (mut failure) (type ModelResult))
+      (let outcome
+        (handle (check-property actions 0)
+          (with Property (state failure)
+            (op holds (params (trace (slice u64))) bool
+              (body
+                (Subject.init)
+                (let (mut state) (type S (initial)))
+                (let n (len trace))
+                (assert (<= n 64))
+                (for i 0 65
+                  (body
+                    (set! failure.state-error true)
+                    (set! failure.expected (observe-model state))
+                    (set! failure.actual (Subject.observe))
+                    (when (!= failure.expected failure.actual) (body (return false)))
+                    (when (== i n) (body (return true)))
+                    (let op (at trace i))
+                    (set! failure.state-error false)
+                    (set! failure.expected (post state op))
+                    (set! failure.actual (Subject.step op))
+                    (when (!= failure.expected failure.actual) (body (return false)))
+                    (set! state (evolve state op))))
+
+                true)))))
+      (set! failure.state-error (and (not outcome.ok) failure.state-error))
+      (set! failure.ok outcome.ok)
+      (set! failure.count outcome.count)
+      failure)))

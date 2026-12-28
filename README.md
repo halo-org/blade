@@ -329,6 +329,13 @@ for ByteRing change 55. The changed code reads 1 twice instead of 1 then 0.
 A trap is not a witness. A single-change command exits nonzero if it finds
 no witness. That does not prove equivalence.
 
+To check a stateful implementation, see the [bit set example](test/property/model.blade).
+`check-model` compares each operation and the resulting state with a pure
+model. An E142 diagnostic gives a reduced trace and a hex seed to replay
+with `--seed`. No single allowed deletion preserves the failure, but a
+shorter trace may exist. `./test.sh` also checks that each [broken
+implementation](test/property/negative.cases) fails again on replay.
+
 The [ordered collection tests](test/property/ordered.blade) compare sort
 and B-tree operations against simple models. The sort model breaks ties
 using original indices rather than assuming a stable sort. Replay up to
