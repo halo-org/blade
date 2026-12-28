@@ -619,6 +619,48 @@ def comparison_rows(tmp, root):
     print(f'double_word_comparisons={rows}')
 
 
+def window_rows(tmp, root):
+    # Slide a word-sized window across two limbs, with zero fill beyond
+    # the high word. No branch may evaluate a shift by its operand width.
+    rows = 0
+    for width in (8, 16, 32, 64):
+        body = f"""
+          (fn extract ((lo u{width}) (hi u{width}) (k u{width})) u{width}
+            (bounds (stack 256) (steps 1024))
+            (when (== k 0) (return lo))
+            (when (>= k {2*width}) (return 0))
+            (when (>= k {width}) (return (>> hi (- k {width}))))
+            (return (| (>> lo k) (<< hi (- (u{width} {width}) k)))))
+          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+            (let (mut src) (type (array u64 192)))
+            (let (mut dst) (type (array u64 64)))
+            (assert (== (read 0 src) 1536))
+            (for i 0 64
+              (let p (* i 3))
+              (let lo (u{width} (at src p)))
+              (let hi (u{width} (at src (+ p 1))))
+              (let k (u{width} (at src (+ p 2))))
+              (set! (at dst i) (extract lo hi k)))
+            (assert (== (write 1 dst) 512)) 0))"""
+        half = 1 << (width-1)
+        mask = 2*half-1
+        padding = (1 << 64)-1-mask
+        values = (0, 1, mask//3, half-1, half, half+1, 2*mask//3, mask)
+        batches = []
+        for k in range(2*width+1):
+            data, expected = bytearray(), bytearray()
+            for lo, hi in product(values, repeat=2):
+                data += pack('<3Q', lo | padding, hi, k | padding)
+                expected += pack('<Q', (((hi << width) | lo) >> k) & mask)
+            batches.append((data, expected))
+        for out in register_profiles(tmp, root, f'window{width}', body):
+            for k, (data, expected) in enumerate(batches):
+                assert checked(out, data=data).stdout == expected, (out, k)
+                rows += 64
+    assert rows == 93696
+    print(f'double_word_windows={rows}')
+
+
 def expression_cases(tmp, compiler):
     # Run only after the seed-only fixed points. The C model neither reads
     # the Blade source nor supplies any artifact to bootstrap.sh.
@@ -1043,6 +1085,7 @@ def test_bootstrap(samples=1):
         arithmetic_rows(tmp, root)
         double_word_rows(tmp, root)
         comparison_rows(tmp, root)
+        window_rows(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')

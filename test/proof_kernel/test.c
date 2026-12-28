@@ -589,6 +589,63 @@ static int holds(Clause c, unsigned model) {
     return (c.pos & model) || (c.neg & ~model);
 }
 
+/* Six facts feed five binary conjunctions. A gate consumes each child
+   separately and saves the partially resolved clause between them.
+   Complementing an atom reverses the required operand order at its use. */
+static void check_resolution_tree(void) {
+    const unsigned children[][2]={{0,1},{2,3},{4,5},{6,7},{8,9}};
+    enum { LEAVES=6, NODES=11, ROOT=NODES-1 };
+    size_t before=negatives;
+    for (unsigned sign=0; sign<POS(NODES); ++sign) {
+        Goal g={.atoms=NODES,.hyps=NODES};
+        uint8_t p[3*NODES+7*ROOT+2];
+        unsigned slot[NODES], uses[ROOT], n=0, saved=0, edges=0;
+        for (unsigned i=0; i<NODES; ++i) {
+            g.atom[i].op=PROP;
+            Clause row={POS(i),0};
+            p[n++]=HYP; p[n++]=i; p[n++]=SAVE;
+            slot[i]=saved++;
+            if (i>=LEAVES) for (unsigned j=0; j<2; ++j) {
+                unsigned k=children[i-LEAVES][j];
+                row.neg |= POS(k);
+                unsigned reversed=sign & POS(k);
+                uses[edges++]=n;
+                p[n++]=LOAD; p[n++]=reversed ? slot[i] : slot[k];
+                p[n++]=LOAD; p[n++]=reversed ? slot[k] : slot[i];
+                p[n++]=RES; p[n++]=k; p[n++]=SAVE;
+                slot[i]=saved++;
+            }
+            unsigned flip=sign & (row.pos|row.neg);
+            g.hyp[i]=(Clause){row.pos^flip,row.neg^flip};
+        }
+        g.goal=(Clause){POS(ROOT) & ~sign,POS(ROOT) & sign};
+        p[n++]=LOAD; p[n++]=slot[ROOT];
+        CHECK(n==sizeof p && edges==ROOT && VERIFY(g,p)==63);
+        for (unsigned i=0; i<edges; ++i) {
+            uint8_t *at=p+uses[i];
+            BAD_FIELDS(g,p,EDIT(at[1],at[3]),EDIT(at[3],at[1]),EDIT(at[5],ROOT));
+        }
+        /* Reverse one conclusion. Evaluate all gates in source order,
+           independently of the proof slots, to witness a false root. */
+        for (unsigned cut=0; cut<NODES; ++cut) {
+            unsigned values=0;
+            for (unsigned i=0; i<NODES; ++i) {
+                if (i==cut) continue;
+                if (i<LEAVES || ((values & POS(children[i-LEAVES][0])) &&
+                                 (values & POS(children[i-LEAVES][1])))) values |= POS(i);
+            }
+            Clause row=g.hyp[cut];
+            g.hyp[cut]=(Clause){row.pos^POS(cut),row.neg^POS(cut)};
+            CHECK(!holds(g.goal,values^sign));
+            for (unsigned i=0; i<NODES; ++i) CHECK(holds(g.hyp[i],values^sign));
+            REJECT(g,p);
+            g.hyp[cut]=row;
+        }
+    }
+    CHECK(negatives-before==POS(NODES)*(3*ROOT+NODES));
+    printf("resolution_trees=%u tree_rejected=%zu\n",POS(NODES),negatives-before);
+}
+
 /* Prove A => D once, then use it together with E => A and E => !D to
    derive !E. Both saved slots must be loaded in order. Every premise
    literal is essential: exhibit a model of the altered set with E true. */
@@ -1069,6 +1126,8 @@ int main(int argc, char **argv) {
     CHECK(negatives >= 263500);
     check_transfers();
     CHECK(negatives >= 355660);
+    check_resolution_tree();
+    CHECK(negatives >= 439628);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

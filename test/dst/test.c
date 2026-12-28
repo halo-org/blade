@@ -771,6 +771,99 @@ static void cache_paths(void)
     printf("cache_paths=%u stale_roots=%u\n", cases, stale);
 }
 
+/* Start each lookup one place early in every topological order. A
+   sibling can enter backoff while its neighbour runs; a dependent
+   cannot even start its retry clock before the premise is visible. */
+typedef struct {
+    Schedule s;
+    Event expected[STEPS];
+    unsigned done, retry[MODULES];
+} CachePlan;
+
+static void cache_step(CachePlan *p, unsigned id, unsigned faults, enum Outcome outcome,
+                       unsigned visible, unsigned pending)
+{
+    unsigned i = p->s.count++;
+    if (outcome == IO_FAILED) p->retry[id] = i+3;
+    if (outcome == CACHE_MISS) p->retry[id] = 0;
+    if (outcome == CACHE_HIT || outcome == PUBLISH) p->done |= 1u << id;
+    p->s.steps[i] = (Choice){id, 1, faults, 0};
+    p->expected[i] = (Event){i+1, outcome, {p->done, visible, pending, p->retry[id]}};
+}
+
+static bool start_lookup(CachePlan *p, unsigned id, unsigned mask)
+{
+    unsigned inputs = id < 4 ? 0 : id == 7 ? 0x70 : 3u << (id-4);
+    bool ready = (p->done & inputs) == inputs;
+    bool retry = mask & (1u << id);
+    enum Outcome want = !ready ? IDLE : retry ? IO_FAILED : DROPPED;
+    cache_step(p, id, retry ? IO_ERROR | DROP : DROP, want, 0, 0);
+    return ready;
+}
+
+static unsigned cache_orders(unsigned *order, unsigned depth, unsigned used)
+{
+    if (depth < MODULES) {
+        unsigned cases = 0;
+        for (unsigned id = 0; id < MODULES; ++id) {
+            if (used & (1u << id)) continue;
+            if (id == 7 && depth != 7) continue;
+            if (id >= 4 && id < 7 && (!(used & (1u << (id-4))) || !(used & (1u << (id-3)))))
+                continue;
+            order[depth] = id;
+            cases += cache_orders(order, depth+1, used | (1u << id));
+        }
+        return cases;
+    }
+    _Static_assert(STEPS >= 7*MODULES, "lookup trace capacity");
+    unsigned stale = 0, masked = 0;
+    for (unsigned mask = 0; mask < 256; ++mask)
+    for (unsigned bug = 0; bug < 2; ++bug) {
+        /* Count lost units along each path. Retrying a fresh lookup
+           at 5 or 7 can conceal a stale input under the injected bug. */
+        unsigned old = bug ? mask : 0;
+        bool x = old & 1, y = old & 4, a = old & 16, b = old & 32, c = old & 64;
+        unsigned loss = (x || a) + (y && !b) + (y || c);
+        bool hide = loss && (old & 128);
+        bool hit[] = {x, true, y, true, a, !y || b, c, !loss || hide};
+        unsigned cost[] = {3-x, 7, 11-y, 13, 15-(x || a), 24-(y && !b),
+                           28-(y || c), hide ? 76 : 76-loss};
+        CachePlan p = {0};
+        bool started = false;
+        for (unsigned i = 0; i < MODULES; ++i) {
+            unsigned id = order[i];
+            if (!started) start_lookup(&p, id, mask);
+            started = i+1 < MODULES && start_lookup(&p, order[i+1], mask);
+            if (p.s.count+1 < p.retry[id]) cache_step(&p, id, DROP, BACKOFF, 0, 0);
+            if (hit[id]) {
+                cache_step(&p, id, 0, CACHE_HIT, cost[id], 0);
+            } else {
+                cache_step(&p, id, 0, CACHE_MISS, 0, 0);
+                cache_step(&p, id, OOM, NO_MEMORY, 0, 0);
+                cache_step(&p, id, IO_ERROR | DROP, VERIFY, 0, cost[id]);
+                cache_step(&p, id, 0, PUBLISH, cost[id], cost[id]);
+            }
+        }
+        Trace t;
+        enum Finding want = loss && !hide ? STALE_PROOF : HOLDS;
+        CHECK(run(CACHE, bug, &p.s, &t) == want && t.count == p.s.count);
+        for (unsigned i = 0; i < t.count; ++i)
+            CHECK(!memcmp(t.events+i, p.expected+i, sizeof(Event)));
+        stale += want == STALE_PROOF;
+        masked += hide;
+    }
+    CHECK(stale == 120 && masked == 120);
+    return 1;
+}
+
+static void cache_lookahead(void)
+{
+    unsigned order[MODULES];
+    unsigned orders = cache_orders(order, 0, 0);
+    CHECK(orders == 272);
+    printf("cache_orders=%u lookup_traces=%u\n", orders, orders*256*2);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -854,6 +947,7 @@ int main(void)
     TEST(restart_barriers());
     TEST(cache_fan_in());
     TEST(cache_paths());
+    TEST(cache_lookahead());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
