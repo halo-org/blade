@@ -608,6 +608,73 @@
     (validated s cc (changed files file "@/fault.blade") "@/fault")
     (execute s "@/fault" 255))
 
+  (fn gateway-denied ((s (ref Launch)) (input (slice u8))) unit
+    (uses linux (write s) (read input))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s "@/gateway" input 1)
+    (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "gateway rejected"))
+
+  (fn cap-gateway ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/cap_gateway/linux.blade")
+    (let core "examples/cap_gateway/logic.blade")
+    (let service "examples/cap_gateway/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/cap_gateway/replay.blade"))
+    (app-audit s native "Gateway" "" 16)
+    (app-audit s memory "Gateway"
+      "GatewayService.serve Gateway.authorize Gateway.respond GatewayReplay.matrix Capability.token-issue Capability.token-verify Cbor.cbor-next H2Frame.h2-read H2Frame.h2-credit H2Frame.h2-write NetAddr.parse-ip NetAddr.parse-cidr NetAddr.cidr-contains MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
+      16)
+    (let (mut count) (app-budgets s "examples/cap_gateway" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/cap_gateway" entry native memory)))
+    (need (>= count 115) "missing gateway cost controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut key)" "(let _ (argc)) (let (mut key)"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Gateway.authorize: argc")
+    (let sample (load "examples/cap_gateway/sample.token"))
+    (need (and (== (len sample) 485) (== (at sample 484) 10)) "gateway token")
+    (let prefix
+      (hex-bytes
+        "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a0000000400000000000000090104000000018387840104676174650001e4000100000001"))
+    (let input (join prefix (window sample 0 484)))
+    (let flip (select (== (at input 503) 65) "B" "A"))
+    (let altered (join (window input 0 503) (join flip (rest input 504))))
+    (let reply
+      (hex-bytes
+        "000000040000000000000000040100000000000001010400000001880000030001000000016f6b0a"))
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/gateway")
+      (expect s "@/gateway" input reply)
+      (gateway-denied s altered)
+      (gateway-denied s (window input 0 543))
+      (gateway-denied s (join input "x"))
+      (gateway-denied s (changed input "gate" "fake"))
+      (closed-stream s "@/gateway" input)
+      (set! count (+ count (would-block s cc native entry input "")))
+      (validated s cc memory "@/gateway-replay")
+      (quiet s "@/gateway-replay" 0)
+      (replay-fault s cc memory core "allowed" "192.0.2.0/24" "192.0.2.0/23")
+      (replay-fault s cc memory core "endpoint" "0 443" "0 444")
+      (replay-fault s cc memory core "extract" "0 1 1" "0 0 1")
+      (replay-fault s cc memory service "serve" "(timely start now)" "(timely now now)")
+      (set! count (+ count 13)))
+
+    (+ count 5))
+
   (fn board-faults ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1402,6 +1469,8 @@
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
     (prepare-guide s "noise_chat" 2
       "verified 4 messages|Replay exits silently with status 0")
+    (prepare-guide s "cap_gateway" 3
+      "576 combinations|Replay exits silently with status 0|40-byte response")
     (prepare-guide s "audit_log" 3
       "`0 7 42 3 6f6b`|prints nothing and exits\nwith status 1|Success is silent\nand returns status 0")
     (let report
@@ -1433,7 +1502,9 @@
       "DNS guide trace")
     (run-guide s "noise_chat" "verified 4 messages\n")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
-    30)
+    (run-guide s "cap_gateway"
+      " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
+    33)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1460,6 +1531,7 @@
     (need (>= checks 210) "example coverage")
     (set! checks (+ checks (board-faults s)))
     (set! checks (+ checks (audit-log s)))
+    (set! checks (+ checks (cap-gateway s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks
       (+ checks
