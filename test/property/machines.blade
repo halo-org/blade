@@ -33,7 +33,7 @@
             (body
               (if remove
                 (body
-                  (let item (pop (ref r)))
+                  (let item (pop (mut-ref r)))
                   (let present (is item Value))
                   (when (!= present (!= size 0))
                     (body
@@ -52,7 +52,7 @@
                 (body
                   (let value
                     (select batch j (select (== op 3) (u64 0xffffffffffffffff) op)))
-                  (let ok (push (ref r) value))
+                  (let ok (push (mut-ref r) value))
                   (when (!= ok (< size 64))
                     (body
                       (return (Comparison (u64 (< size 64)) (u64 ok)))))
@@ -104,7 +104,7 @@
               (for j 0 count
                 (body
                   (let expected (first-hole in-use))
-                  (let page (slab_alloc (ref s)))
+                  (let page (slab_alloc (mut-ref s)))
                   (let got (is page Allocated))
                   (when (!= got (< expected 64))
                     (body
@@ -119,7 +119,7 @@
             (body
               (let page (- op 65))
               (let occupied (and (< page 64) (!= (at in-use page) 0)))
-              (let freed (slab_free (ref s) page))
+              (let freed (slab_free (mut-ref s) page))
               (when (!= freed occupied)
                 (body
                   (return (Comparison (u64 occupied) (u64 freed)))))
@@ -135,8 +135,8 @@
       (return (Comparison n n))))
 
   (struct Alarm
-    (deadline u64)
     (handle u64)
+    (deadline u8)
     (pending bool))
 
   (fn earliest (params (log (slice Alarm)) (count u64)) u64
@@ -158,12 +158,12 @@
 
       (return first)))
 
-  (fn alarms (params (trace (slice u64)) (log (mut-slice Alarm))) Comparison
-    (uses (read trace) (write log))
-    (bounds (stack 3824) (steps 1300000))
+  (fn check-alarms (params (q (mut-ref TimerQueue)) (trace (slice u64))) Comparison
+    (uses (read trace))
+    (bounds (stack 2112) (steps 1299980))
 
     (body
-      (let (mut q) (type TimerQueue (timer-init)))
+      (let (mut log) (type (array Alarm 64)))
       (let (mut count) (type u64 0))
       (let (mut active) (type u64 0))
       (let n (len trace))
@@ -174,9 +174,9 @@
           (cond
             (on (< op 4)
               (body
-                (let handle (schedule (ref q) op (+ count 1)))
+                (let handle (schedule q op (+ count 1)))
                 (when (== handle 0) (body (return (Comparison 1 0))))
-                (set! (at log count) (Alarm op handle true))
+                (set! (at log count) (Alarm handle (u8 op) true))
                 (set! count (+ count 1))
                 (set! active (+ active 1))))
             (on (< op 8)
@@ -184,31 +184,30 @@
                 (let now (- op 4))
                 (let first (earliest log count))
                 (let due (and (< first count) (<= (at log first deadline) now)))
-                (let e (pop-expired (ref q) now))
+                (let e (pop-expired q now))
                 (when (!= due e.has) (body (return (Comparison (u64 due) (u64 e.has)))))
                 (when due
                   (body
                     (when (!= e.tag (+ first 1))
                       (body
                         (return (Comparison (+ first 1) e.tag))))
-                    (let item (at log first))
-                    (set! (at log first) (Alarm item.deadline item.handle false))
+                    (set! (at log first pending) false)
                     (set! active (- active 1))))))
             (body
               (let index (- op 8))
               (let (mut item) (type Alarm))
               (when (< index count) (body (set! item (at log index))))
-              (let removed (cancel (ref q) item.handle))
+              (let removed (cancel q item.handle))
               (when (!= removed item.pending)
                 (body
                   (return (Comparison (u64 item.pending) (u64 removed)))))
               (when removed
                 (body
-                  (set! (at log index) (Alarm item.deadline item.handle false))
+                  (set! (at log index pending) false)
                   (set! active (- active 1))))))
-          (let size (timer-len (ref q)))
+          (let size (timer-len q))
           (when (!= active size) (body (return (Comparison active size))))
-          (let head (next-deadline (ref q)))
+          (let head (next-deadline q))
           (when (!= head.has (!= active 0))
             (body
               (return (Comparison (u64 (!= active 0)) (u64 head.has)))))
@@ -220,6 +219,14 @@
                   (return (Comparison deadline head.deadline))))))))
 
       (return (Comparison n n))))
+
+  (fn alarms (params (trace (slice u64))) Comparison
+    (uses (read trace))
+    (bounds (stack 3824) (steps 1300000))
+
+    (body
+      (let (mut q) (timer-init))
+      (check-alarms (mut-ref q) trace)))
 
   (fn ticks (params (op u64)) u64
     (bounds (stack 64) (steps 32))
@@ -246,11 +253,11 @@
             (type u64 (select (< sum now) (u64 0xffffffffffffffff) sum)))
           (let (mut actual) (type u64))
           (cond
-            (on (< op 6) (body (set! actual (clock-advance (ref c) amount))))
+            (on (< op 6) (body (set! actual (clock-advance (mut-ref c) amount))))
             (on (< op 12)
               (body
                 (set! expected (select (> now amount) now amount))
-                (set! actual (advance-to (ref c) amount))))
+                (set! actual (advance-to (mut-ref c) amount))))
             (body
               (set! actual (clock-after (ref c) amount))))
           (when (!= expected actual) (body (return (Comparison expected actual))))
@@ -336,18 +343,16 @@
       (return (Comparison n n))))
 
   (struct Suite
-    (domain u64)
-    (log (mut-slice Alarm)))
+    (domain u64))
 
-  (fn compare (params (domain u64) (log (mut-slice Alarm)) (trace (slice u64)))
-    Comparison
-    (uses (write log) (read trace))
+  (fn compare (params (domain u64) (trace (slice u64))) Comparison
+    (uses (read trace))
     (bounds (stack 3944) (steps 45000000))
 
     (body
       (when (== domain Queue) (body (return (queue trace))))
       (when (== domain Pages) (body (return (pages trace))))
-      (when (== domain Alarms) (body (return (alarms trace log))))
+      (when (== domain Alarms) (body (return (alarms trace))))
       (when (== domain Clock) (body (return (clock trace))))
       (return (unicode trace))))
 
@@ -389,8 +394,8 @@
           (return (report-number action (ticks op)))))
       (return (report-number " scalar " op))))
 
-  (fn minimal (params (s (ref Suite)) (trace (slice u64))) unit
-    (uses (write s) (read trace))
+  (fn minimal (params (domain u64) (trace (slice u64))) unit
+    (uses (read trace))
     (bounds (stack 4800) (steps 3100000000))
 
     (body
@@ -406,7 +411,7 @@
                 (body
                   (set! (at trial j) (at trace (select (< j skip) j (+ j 1))))))))
 
-          (let check (compare s.domain s.log (window trial 0 (- n 1))))
+          (let check (compare domain (window trial 0 (- n 1))))
           (assert (== check.expected check.actual))))
 
       (return unit)))
@@ -453,20 +458,19 @@
     (body
       (let (mut choices) (type (array u64 64)))
       (generate domain seed choices)
-      (let (mut log) (type (array Alarm 64)))
-      (let (mut suite) (type Suite (Suite domain log)))
+      (let (mut suite) (type Suite (Suite domain)))
       (let out
         (handle (check-property choices 0)
           (with Property (state suite)
             (op holds (params (trace (slice u64))) bool
               (body
                 (let kind (u64 suite.domain))
-                (let check (compare kind suite.log trace))
+                (let check (compare kind trace))
                 (return (== check.expected check.actual)))))))
       (when out.ok (body (return true)))
       (let trace (window choices 0 out.count))
-      (minimal (ref suite) trace)
-      (let witness (compare suite.domain suite.log trace))
+      (minimal domain trace)
+      (let witness (compare domain trace))
       (report-failure (name domain) seed witness.expected witness.actual)
       (report-text
         (select
