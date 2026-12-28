@@ -1,6 +1,6 @@
 """Native stack witnesses and an independent ELF and manifest reader."""
 from hashlib import sha256
-from itertools import permutations
+from itertools import combinations, permutations
 from pathlib import Path
 import struct
 import sys
@@ -448,6 +448,34 @@ def region_manifest(tmp):
     return changed + len(payload)
 
 
+def register_manifest(tmp):
+    # This image has no data-dependent branches or memory addresses. Every
+    # label set is admissible, but it must match the exact mask on disk.
+    data = multi_rx()
+    path = tmp/'labels'
+    path.write_bytes(data)
+    registers = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
+    allowed = [i for i, reg in enumerate(registers) if reg != 'rsp']
+    mismatches = 0
+    for size in (1, 2):
+        for group in combinations(allowed, size):
+            mask = sum(1 << i for i in group)
+            witness = tmp/f'labels-{mask}.bin'
+            names = [registers[i] for i in group]
+            report = audit(path, '--secrets='+','.join(names), '--emit='+str(witness))
+            check_report(data, report, 16, witness, mask)
+            match = '--manifest='+str(witness)
+            reordered = ['--secrets='+name for name in reversed(names)]
+            assert 'trust=matched' in audit(path, *reordered, match)[0]
+            # Both removing the sole label and replacing a pair with its
+            # lower-numbered member must invalidate the old policy.
+            audit(path, *reordered[1:], match, error='manifest-mismatch')
+            mismatches += 1
+    assert mismatches == 120
+    print(f'register_policy_mismatches={mismatches}')
+    return mismatches
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -561,6 +589,9 @@ def integrity(tmp, seed_rejections):
     # Three changes per region, adjacent swaps and every encoded byte.
     attempts += 16*3 + 15 + 16*16
     rejected += region_manifest(tmp)
+    assert attempts == rejected
+    attempts += 15 + 15*14//2
+    rejected += register_manifest(tmp)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 

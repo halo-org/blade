@@ -570,6 +570,55 @@ def double_word_rows(tmp, root):
     print(f'double_word_rows={rows}')
 
 
+def comparison_rows(tmp, root):
+    # The low limb breaks ties as an unsigned word even when the high
+    # limb is signed. Compare complete Python integers, including inputs
+    # whose nonzero upper bits must disappear before the comparison.
+    rows = 0
+    for width in (8, 16, 32, 64):
+        body = f"""
+          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+            (let (mut src) (type (array u64 256)))
+            (let (mut dst) (type (array u64 256)))
+            (assert (== (read 0 src) 2048))
+            (for i 0 64
+              (let p (* i 4))
+              (let lo (u{width} (at src p)))
+              (let hi (u{width} (at src (+ p 1))))
+              (let x (u{width} (at src (+ p 2))))
+              (let y (u{width} (at src (+ p 3))))
+              (let lower (and (== hi y) (< lo x)))
+              (let upper (and (== hi y) (>= lo x)))
+              (set! (at dst p) (u64 (or (< hi y) lower)))
+              (set! (at dst (+ p 1)) (u64 (or (> hi y) upper)))
+              (set! (at dst (+ p 2)) (u64 (or (< (i{width} hi) (i{width} y)) lower)))
+              (set! (at dst (+ p 3)) (u64 (or (> (i{width} hi) (i{width} y)) upper))))
+            (assert (== (write 1 dst) 2048)) 0))"""
+        sign = 1 << (2*width-1)
+        half = 1 << (width-1)
+        mask = 2*half-1
+        padding = (1 << 64)-1-mask
+        values = (0, 1, 2, half-1, half, half+1, mask-1, mask)
+        batches = []
+        for lo, hi in product(values, repeat=2):
+            left = (hi << width) | lo
+            signed_left = left if left < sign else left - 2*sign
+            data, expected = bytearray(), bytearray()
+            for x, y in product(values, repeat=2):
+                data += pack('<4Q', lo | padding, hi, x, y | padding)
+                right = (y << width) | x
+                signed_right = right if right < sign else right - 2*sign
+                expected += pack('<4Q', left < right, left >= right,
+                                 signed_left < signed_right, signed_left >= signed_right)
+            batches.append((data, expected))
+        for out in register_profiles(tmp, root, f'compare{width}', body):
+            for i, (data, expected) in enumerate(batches):
+                assert checked(out, data=data).stdout == expected, (out, i)
+                rows += 64
+    assert rows == 98304
+    print(f'double_word_comparisons={rows}')
+
+
 def expression_cases(tmp, compiler):
     # Run only after the seed-only fixed points. The C model neither reads
     # the Blade source nor supplies any artifact to bootstrap.sh.
@@ -993,6 +1042,7 @@ def test_bootstrap(samples=1):
         operand_rows(tmp, root)
         arithmetic_rows(tmp, root)
         double_word_rows(tmp, root)
+        comparison_rows(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')

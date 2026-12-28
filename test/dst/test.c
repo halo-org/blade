@@ -582,6 +582,69 @@ static void overlapping_retries(void)
     printf("wal_overlap=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
 }
 
+/* A restart repairs the replicas but does not deliver their replies.
+   Consecutive restarts and failed writes must leave the old client
+   frontier intact until a disk actually takes a turn. Probe every
+   combination of writer faults on either side of that boundary. */
+static void restart_barriers(void)
+{
+    const enum Outcome denied[] = {APPEND, IO_FAILED, DROPPED, DROPPED,
+                                    NO_MEMORY, NO_MEMORY, DROPPED, DROPPED};
+    unsigned cases = 0, losses = 0, cuts = 0;
+    for (unsigned a = SYNC_A; a <= SYNC_C; ++a)
+    for (unsigned b = SYNC_A; b <= SYNC_C; ++b) if (a != b)
+    for (unsigned fault = 1; fault < 8; ++fault)
+    for (unsigned drops = 0; drops < 8; ++drops)
+    for (unsigned clocks = 0; clocks < 64; ++clocks) {
+        unsigned c = SYNC_A + SYNC_B + SYNC_C - a - b;
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        p.ticks[a] = 1 + (clocks & 3);
+        p.ticks[b] = 1 + ((clocks >> 2) & 3);
+        p.ticks[c] = 1 + (clocks >> 4);
+        unsigned old = !(drops & 3);
+        turn(&p, WRITER, 0, APPEND, 1, 0, 0, 0);
+        turn(&p, a, 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, b, 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, a, IO_ERROR, IO_FAILED, 1, 0, 0, 0);
+        turn(&p, b, IO_ERROR | DROP, IO_FAILED, 1, 0, 0, 0);
+        turn(&p, WRITER, fault, denied[fault], 1, 0, 0, 0);
+        turn(&p, a, drops & 1 ? DROP : 0, drops & 1 ? DROPPED : SYNCED, 1, 0, 0, 0);
+        turn(&p, b, drops & 2 ? DROP : 0, drops & 2 ? DROPPED : SYNCED, 1, 1, old, old);
+        turn(&p, WRITER, 0, APPEND, 2, 1, old, old);
+        turn(&p, c, 0, SYNC_START, 2, 1, old, old);
+        turn(&p, c, DROP, DROPPED, 2, 1, old, old);
+        turn(&p, a, 0, SYNC_START, 2, 1, old, old);
+        turn(&p, a, IO_ERROR, IO_FAILED, 2, 1, old, old);
+        turn(&p, REBOOT, 0, RECOVER, 1, 1, old, old);
+        turn(&p, WRITER, fault, denied[fault], 1, 1, old, old);
+        turn(&p, REBOOT, 0, RECOVER, 1, 1, old, old);
+
+        p.replaced = true;
+        turn(&p, WRITER, 0, APPEND, 2, 1, old, old);
+        turn(&p, a, 0, SYNC_START, 2, 1, 1, 1);
+        turn(&p, a, IO_ERROR, IO_FAILED, 2, 1, 1, 1);
+        turn(&p, WRITER, 0, APPEND, 3, 1, 1, 1);
+        turn(&p, b, 0, SYNC_START, 3, 1, 1, 1);
+        turn(&p, b, drops & 4 ? DROP : 0, drops & 4 ? DROPPED : SYNCED, 3, 1, 1, 1);
+        unsigned ack = drops & 4 ? 1 : 2, bad = drops & 4 ? 1 : 3;
+        turn(&p, a, 0, SYNCED, 3, 2, ack, bad);
+        turn(&p, WRITER, fault, denied[fault], 3, 2, ack, bad);
+        turn(&p, c, 0, SYNC_START, 3, 2, ack, bad);
+        turn(&p, c, IO_ERROR | DROP, IO_FAILED, 3, 2, ack, bad);
+        if (p.ticks[c] == 1) turn(&p, c, 0, BACKOFF, 3, 2, ack, bad);
+        turn(&p, c, DROP, DROPPED, 3, 3, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 3, 3, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 3, 3, ack, bad);
+        turn(&p, a, 0, IDLE, 3, 3, 3, 3);
+        CHECK(p.losses == (drops & 4 ? 0u : 4u + (p.ticks[c] == 1)));
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    CHECK(cases == 21504 && cuts == 650496 && losses == 45696);
+    printf("restart_barriers=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
 /* Delay one or both stale intermediate lookups. A dependent root cannot
    publish while either branch is incomplete. The injected cache hit is
    visible at the link only after a separate write-back retry. */
@@ -639,6 +702,73 @@ static void cache_fan_in(void)
                 ++cases;
             }
     printf("cache_fan_in=%u\n", cases);
+}
+
+/* A stale source at 0 affects one intermediate, while source 2 feeds
+   two. An initially fresh intermediate (5) must rebuild if source 2
+   supplied its old certificate. Check the whole trace against costs
+   derived from these paths rather than the simulator's packed keys. */
+static void cache_paths(void)
+{
+    _Static_assert(STEPS >= 7*MODULES + 4 + 3, "cache trace capacity");
+    const unsigned faults[] = {0, OOM, IO_ERROR | DROP, IO_ERROR | DROP, 0, DROP, 0};
+    const enum Outcome miss[] = {CACHE_MISS, NO_MEMORY, VERIFY, IO_FAILED,
+                                 BACKOFF, DROPPED, PUBLISH};
+    unsigned cases = 0, stale = 0;
+    for (unsigned a = 4; a <= 6; ++a)
+    for (unsigned b = 4; b <= 6; ++b) if (a != b)
+    for (unsigned first = 0; first <= 2; first += 2)
+    for (unsigned mask = 0; mask < 4; ++mask)
+    for (unsigned delay = 1; delay <= 4; ++delay)
+    for (unsigned bug = 0; bug < 2; ++bug) {
+        unsigned x = bug && (mask & 1), y = bug && (mask & 2);
+        unsigned order[] = {1, first, 3, 2-first, a, b, 15-a-b, 7};
+        unsigned cost[] = {3-x, 7, 11-y, 13, 15-x, 24-y, 28-y, 76-x-2*y};
+        bool hit[] = {x, true, y, true, false, !y, false, !x && !y};
+        unsigned done = 0, now = 0;
+        Schedule s = {0};
+        Event expected[STEPS];
+        for (unsigned i = 0; i < MODULES; ++i) {
+            unsigned id = order[i], deadline = 0, ticks = 1;
+            if ((id == 0 || id == 2) && (mask & (1u << (id/2)))) {
+                deadline = now+3;
+                expected[s.count] = (Event){++now, IO_FAILED, {done, 0, 0, deadline}};
+                s.steps[s.count++] = (Choice){id, 1, IO_ERROR | DROP, 0};
+                ticks = delay;
+                if (delay == 1) {
+                    expected[s.count] = (Event){++now, BACKOFF, {done, 0, 0, deadline}};
+                    s.steps[s.count++] = (Choice){id, 1, DROP, 0};
+                }
+            }
+            if (id >= 4 && id < 7) {
+                /* A premature root lookup cannot arm an I/O retry. */
+                expected[s.count] = (Event){++now, IDLE, {done, 0, 0, 0}};
+                s.steps[s.count++] = (Choice){7, 1, IO_ERROR, 0};
+            }
+            if (!hit[id]) deadline = 0;
+            for (unsigned j = 0; j < 7; ++j) {
+                enum Outcome outcome = hit[id] ? (j ? IDLE : CACHE_HIT) : miss[j];
+                now += ticks;
+                if (outcome == IO_FAILED) deadline = now+2;
+                if (hit[id] || j == 6) done |= 1u << id;
+                unsigned visible = hit[id] || j == 6 ? cost[id] : 0;
+                unsigned pending = !hit[id] && j >= 2 ? cost[id] : 0;
+                expected[s.count] = (Event){now, outcome, {done, visible, pending, deadline}};
+                s.steps[s.count++] = (Choice){id, ticks, faults[j], 0};
+                ticks = 1;
+            }
+        }
+        Trace t;
+        enum Finding want = x || y ? STALE_PROOF : HOLDS;
+        CHECK(done == 255 && s.count <= STEPS);
+        CHECK(run(CACHE, bug, &s, &t) == want && t.count == s.count);
+        for (unsigned i = 0; i < t.count; ++i)
+            CHECK(!memcmp(t.events+i, expected+i, sizeof(Event)));
+        stale += want == STALE_PROOF;
+        ++cases;
+    }
+    CHECK(cases == 384 && stale == 144);
+    printf("cache_paths=%u stale_roots=%u\n", cases, stale);
 }
 
 static void regression(enum Workload w)
@@ -721,7 +851,9 @@ int main(void)
     TEST(partitions());
     TEST(replace_tail());
     TEST(overlapping_retries());
+    TEST(restart_barriers());
     TEST(cache_fan_in());
+    TEST(cache_paths());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
