@@ -383,7 +383,7 @@
           2 5)))
     (+ wc fizz meter))
 
-  (fn kv-prices ((s (ref Launch)) (file (slice u8)) (files (slice u8))) u64
+  (fn app-prices ((s (ref Launch)) (file (slice u8)) (files (slice u8))) u64
     (uses linux (write s) (read file files))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
@@ -407,27 +407,32 @@
     (need (== cuts (* 4 (lines src.data ") (heap 0) (steps "))) file)
     cuts)
 
-  (fn kv-audit ((s (ref Launch)) (files (slice u8)) (memory bool)) unit
-    (uses linux (write s) (read files))
+  (fn app-audit
+    ((s (ref Launch))
+      (files (slice u8))
+      (prefix (slice u8))
+      (deps (slice u8))
+      (minimum u64)) unit
+    (uses linux (write s) (read files prefix deps))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let view (audit-pair s (args "audit" files)))
-    (need (== (prefix-lines view "pure Kv ") 1) "pure store")
-    (when memory
+    (need (== (prefix-lines view (join (args "pure" prefix) " ")) 1) prefix)
+    (when (> (len deps) 0)
       (need (not (has view "linux")) "ambient replay I/O")
-      (let start (find view "pure KvReplay "))
+      (let start (find view (join (args "pure" prefix) "Replay ")))
       (need (< start (len view)) "pure replay")
       (let (mut rows) (Cursor (rest view start)))
       (let closure (split (ref rows) 10))
-      (let (mut names)
-        (Cursor
-          "KvService.serve Kv.respond Resp.resp-read Resp.resp-write Buffered.write-slice MemHost.mem-in MemHost.mem-out MemHost.mem-ns"))
+      (let (mut names) (Cursor deps))
       (while (> (len names.data) 0)
         (decreases (len names.data))
         (let name (next-item (ref names)))
         (need (has closure name) name)))
     (let report (audit-pair s (args "audit --status --nonfunc" files)))
     (let (mut rows) (Cursor report))
+    (let public (args "export fn" prefix))
+    (let local (args "private fn" prefix))
     (let (mut active) false)
     (let (mut claims) 0)
     (while (> (len rows.data) 0)
@@ -439,12 +444,29 @@
             (need (not (has line "[unproved]")) line)
             (when (has line "ensures [proved]") (set! claims (+ claims 1)))))
         (body
-          (set! active
-            (or
-              (== (find line "export fn Kv") 0)
-              (== (find line "private fn Kv") 0))))))
+          (set! active (or (== (find line public) 0) (== (find line local) 0))))))
 
-    (need (>= claims 8) "missing KV postconditions"))
+    (need (>= claims minimum) prefix))
+
+  (fn app-budgets
+    ((s (ref Launch))
+      (directory (slice u8))
+      (entry (slice u8))
+      (native (slice u8))
+      (memory (slice u8))) u64
+    (uses linux (write s) (read directory entry native memory))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut files) (Cursor (sources directory "" ".blade")))
+    (let (mut count) 0)
+    (while (> (len files.data) 0)
+      (decreases (len files.data))
+      (let file (next-item (ref files)))
+      (when (not (same file entry)) (no-os file))
+      (set! count
+        (+ count (app-prices s file (select (same file entry) native memory)))))
+
+    count)
 
   (fn kv-linux ((s (ref Launch))) unit
     (uses linux (write s))
@@ -475,17 +497,11 @@
     (let core "examples/resp_kv/store.blade")
     (let native (lookup groups entry))
     (let memory (lookup groups replay))
-    (kv-audit s native false)
-    (kv-audit s memory true)
-    (let (mut files) (Cursor (sources "examples/resp_kv" "" ".blade")))
-    (let (mut count) 0)
-    (while (> (len files.data) 0)
-      (decreases (len files.data))
-      (let file (next-item (ref files)))
-      (when (not (same file entry)) (no-os file))
-      (set! count
-        (+ count (kv-prices s file (select (same file entry) native memory)))))
-
+    (app-audit s native "Kv" "" 8)
+    (app-audit s memory "Kv"
+      "KvService.serve Kv.respond Resp.resp-read Resp.resp-write Buffered.write-slice MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
+      8)
+    (let (mut count) (app-budgets s "examples/resp_kv" entry native memory))
     (need (>= count 72) "missing KV cost controls")
     (let command "build/blade_rel build --nonfunc")
     (store s "@/bad.blade"
@@ -517,6 +533,103 @@
 
     (+ count 5))
 
+  (fn relay-linux ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let peer (open-peer s "@/relay"))
+    (exchange s peer (hex-bytes "0181010203044089810102030420") (hex-bytes "8a0121"))
+    (exchange s peer (hex-bytes "8a800102030480810102030443") (hex-bytes "81024142"))
+    (exchange s peer
+      (hex-bytes "829000000000000102030405060708090a0b0c0d0e0f")
+      (hex-bytes "8210000102030405060708090a0b0c0d0e0f"))
+    (exchange s peer (hex-bytes "88820000000003e8") (hex-bytes "880203e8"))
+    (close-peer s peer 0)
+    (require s
+      (same s.errors (hex-bytes "810241428210000102030405060708090a0b0c0d0e0f"))
+      "control frame reached subscriber")
+    (let maximum (join (hex-bytes "82fe008000000000") (mmap 128)))
+    (let wide (join (hex-bytes "827e0080") (mmap 128)))
+    (expect s "@/relay" maximum wide)
+    (require s (same s.errors wide) "extended binary frame")
+    (let full (repeat-text (hex-bytes "8282112233447040") 64))
+    (let replies (repeat-text (hex-bytes "82026162") 64))
+    (expect s "@/relay" full replies)
+    (require s (same s.errors replies) "512 byte session")
+    (feed s "@/relay" (join full "x") 1)
+    (require s
+      (and
+        (same s.output (join replies (hex-bytes "880203f1")))
+        (same s.errors replies)) "oversized session")
+    (feed s "@/relay" (hex-bytes "810141") 1)
+    (require s
+      (and (same s.output (hex-bytes "880203ea")) (== (len s.errors) 0))
+      "unmasked input")
+    (let crlf (hex-bytes "0d0a"))
+    (let request
+      (swap-all "POST /broadcast HTTP/1.1|Host: demo|Content-Length: 3||abc" "|" crlf
+        4))
+    (expect s "@/relay" request
+      (swap-all "HTTP/1.1 200 OK|Content-Length: 0||" "|" crlf 3))
+    (require s (same s.errors (hex-bytes "8203616263")) "HTTP broadcast")
+    (let bad (swap-all "HTTP/1.1 400 Bad Request|Content-Length: 0||" "|" crlf 3))
+    (feed s "@/relay" (changed request "/broadcast" "/wrong") 1)
+    (require s (and (same s.output bad) (== (len s.errors) 0)) "unknown route")
+    (feed s "@/relay" (join request "d") 1)
+    (require s (and (same s.output bad) (== (len s.errors) 0)) "trailing data")
+    (closed-stream s "@/relay" maximum)
+    14)
+
+  (fn relay ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/ws_relay/linux.blade")
+    (let replay "examples/ws_relay/replay.blade")
+    (let core "examples/ws_relay/relay.blade")
+    (let service "examples/ws_relay/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (let closure
+      "RelayService.serve Relay.reply Relay.post-size Http1.http-read Http1.http-response WebSocket.ws-read WebSocket.ws-start WebSocket.ws-write MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
+    (app-audit s native "Relay" "" 13)
+    (app-audit s memory "Relay" closure 13)
+    (let (mut count) (app-budgets s "examples/ws_relay" entry native memory))
+    (need (>= count 104) "missing relay cost controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let n (parse-post" "(let _ (argc)) (let n (parse-post"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Relay.post-size: argc")
+    (store s "@/ping.blade" (changed (load core) "(u8 10) (u8 8)" "(u8 9) (u8 8)"))
+    (store s "@/echo.blade"
+      (changed (load service) "(send wire true)" "(send wire false)"))
+    (store s "@/clock.blade"
+      (changed (load service) "(expired last now)" "(expired now now)"))
+    (let (mut modes) (Cursor "dev tuned build"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/relay")
+      (set! count (+ count (relay-linux s)))
+      (validated s cc memory "@/replay")
+      (quiet s "@/replay" 0)
+      (validated s cc (changed memory core "@/ping.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory service "@/echo.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory service "@/clock.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (set! count (+ count 9)))
+
+    (+ count 4))
+
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -540,5 +653,5 @@
     (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
     (set! checks (+ checks 6 (meter s)))
     (need (>= checks 210) "example coverage")
-    (set! checks (+ checks (teaching s) (kv s)))
+    (set! checks (+ checks (teaching s) (kv s) (relay s)))
     (return (report-counts "example_checks" checks true))))

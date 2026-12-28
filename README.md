@@ -569,6 +569,8 @@ three trial medians, each from five samples after a warmup.
   [HTTP status board](examples/status_app/).
 - The [RESP key-value service](examples/resp_kv/) runs the same command loop
   over Linux pipes or a simulated console and clock.
+- The [WebSocket relay](examples/ws_relay/) echoes messages and broadcasts
+  them to a second pipe. It also accepts HTTP posts.
 - [grammar/](grammar/blade.ebnf) defines the syntax. [src/](src/) contains
   the compiler and [standard library](src/std/).
 - The [test runner](test/runner/) checks [sample programs](test/blade/),

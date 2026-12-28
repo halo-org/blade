@@ -1,0 +1,118 @@
+(module RelayService
+  (export serve)
+  (import Host WebSocket Http1 Relay)
+
+  (fn send ((data (slice u8)) (subscriber bool)) bool
+    (uses Console (read data))
+    (bounds (stack 152) (heap 0) (steps 598372))
+
+    (let (mut sent) (type u64 0))
+    (for i 0 132
+      (invariant (<= i 132))
+      (let left (- (len data) sent))
+      (let bytes (window data sent left))
+      (let n (select subscriber (Console.write-err bytes) (Console.write-out bytes)))
+      (when (or (<= n 0) (> (u64 n) left)) (return false))
+      (set! sent (+ sent (u64 n)))
+      (when (== sent (len data)) (return true)))
+
+    false)
+
+  (fn publication ((request (slice u8)) (n u64) (out (mut-slice u8))) u64
+    (bounds (stack 672) (heap 0) (steps 20711271))
+
+    (when (> n (len request)) (return 0))
+    (frame 2 (window request (- (len request) n) n) out))
+
+  (fn publish ((request (slice u8))) u64
+    (uses Clock Console (read request))
+    (bounds (stack 2696) (heap 0) (steps 57118309))
+    (spec
+      (ensures (<= result 1)))
+
+    (let (mut out) (type (array u8 132)))
+    (let n (post-size request))
+    (when (== n 0)
+      (let size (http-response out 400 "Bad Request" "" false))
+      (let _ (send (window out 0 size) false))
+      (return 1))
+    (when (== (Clock.monotonic-ns) ClockFailed) (return 1))
+    (let size (publication request n out))
+    (when (not (send (window out 0 size) true)) (return 1))
+    (let ack (http-response out 200 "OK" "" false))
+    (when (not (send (window out 0 ack) false)) (return 1))
+    0)
+
+  (fn reject ((code u16)) u64
+    (uses Console)
+    (bounds (stack 768) (heap 0) (steps 21309683))
+    (spec
+      (ensures (== result 1)))
+
+    (let (mut out) (type (array u8 4)))
+    (let n (failure code out))
+    (let _ (send (window out 0 n) false))
+    1)
+
+  (fn deliver ((rx (ref Ws)) (e WsEvent) (message (slice u8))) bool
+    (uses Console (read rx e message))
+    (bounds (stack 1128) (heap 0) (steps 63332635))
+
+    (when (or (== e.kind WsKind.Fragment) (== e.kind WsKind.Pong)) (return true))
+    (let (mut out) (type (array u8 132)))
+    (let n (reply rx e message out))
+    (when (== n 0) (return false))
+    (let wire (window out 0 n))
+    (when (not (send wire false)) (return false))
+    (when (or (== e.kind WsKind.Text) (== e.kind WsKind.Binary))
+      (return (send wire true)))
+    true)
+
+  (fn serve () u64
+    (uses Console Clock)
+    (bounds (stack 3808) (heap 0) (steps 93946775058))
+    (spec
+      (ensures (<= result 1)))
+
+    (let (mut rx) (type Ws (ws-open true)))
+    (let (mut input) (type (array u8 513)))
+    (let (mut message) (type (array u8 128)))
+    (let (mut pos) (type u64 0))
+    (let (mut end) (type u64 0))
+    (let (mut post) (type bool false))
+    (let (mut partial) (type bool false))
+    (let (mut fragmented) (type bool false))
+    (let (mut last) (type u64 ClockFailed))
+    (for i 0 513
+      (invariant (<= i 513))
+      (when (== pos end)
+        (let room (select (== end 512) (u64 1) (- 512 end)))
+        (let got (Console.read-in (window input end room)))
+        (when (or (< got 0) (> (u64 got) room)) (return 1))
+        (set! end (+ end (u64 got)))
+        (when (and (== pos 0) (!= end 0)) (set! post (== (at input 0) 80)))
+        (when (or (== got 0) (> end 512))
+          (when post (return (publish (window input 0 end))))
+          (when (> end 512) (return (reject 1009)))
+          (when (or partial fragmented) (return (reject 1002)))
+          (return 0)))
+      (if post
+        (body
+          (set! pos end))
+        (body
+          (let data (window input pos (- end pos)))
+          (let e (ws-read (mut-ref rx) data message))
+          (when (or (== e.consumed 0) (> e.consumed (len data))) (return 1))
+          (set! pos (+ pos e.consumed))
+          (set! partial (== e.kind WsKind.More))
+          (when (not partial)
+            (let now (Clock.monotonic-ns))
+            (when (expired last now) (return 1))
+            (set! last now)
+            (when (not (deliver (ref rx) e message)) (return 1))
+            (when (== e.kind WsKind.Error) (return 1))
+            (when (== e.kind WsKind.Close) (return 0))
+            (when (and (!= e.kind WsKind.Ping) (!= e.kind WsKind.Pong))
+              (set! fragmented (== e.kind WsKind.Fragment)))))))
+
+    1))
