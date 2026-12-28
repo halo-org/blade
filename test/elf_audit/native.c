@@ -211,6 +211,12 @@ static int prefix_search(Cursor *c) {
            bytes(c,"0f87") && relative(c) == TRAP;
 }
 
+static int below_loop(Cursor *c, unsigned loop) {
+    if (!bytes(c,"72")) return 0;
+    uint64_t d = read_n(c,1);
+    return c->n <= c->left && d >= 128 && c->n + d == loop + 256;
+}
+
 static int shuffle(Cursor *c, unsigned count, uint64_t slow) {
     if (!count || count > INT32_MAX || (count & 31) || !bytes(c,"4889f8 4829f0 483d") ||
         read_n(c,4) != count || !bytes(c,"0f82") || relative(c) != slow ||
@@ -224,17 +230,16 @@ static int shuffle(Cursor *c, unsigned count, uint64_t slow) {
     unsigned loop = c->n;
     return bytes(c,"c5fe6f2c0e c5cd71d504 c5d5dbe8 c5cddbf0 c4e27500fd c4626d00c6"
                    "c4c145dbf8 c4626500cd c4625d00d6 c44135dbca c4c145ebf9"
-                   "c5fe7f3c0f 83c120 81f9") && read_n(c,4) == count && bytes(c,"0f82") &&
-           relative(c) == loop;
+                   "c5fe7f3c0f 83c120 81f9") && read_n(c,4) == count && below_loop(c,loop);
 }
 
-/* Four paired XMM accumulators at the same homes on load and store. The
+/* Four paired accumulators in XMM8..15 at the same homes on load and store. The
    fourth occupies [-128,-96) within the already allocated local area. */
 static int accumulators(Cursor *c, unsigned op) {
     static const char *const home[] = {"4c89c8","4c89d0","4c89d8","488d4580"};
     for (unsigned i = 0; i < 4; ++i)
-        if (!bytes(c,home[i]) || !bytes(c,"c5f8") || read_n(c,1) != op ||
-            read_n(c,1) != i*16 || !bytes(c,"c5f8") || read_n(c,1) != op ||
+        if (!bytes(c,home[i]) || !bytes(c,"c578") || read_n(c,1) != op ||
+            read_n(c,1) != i*16 || !bytes(c,"c578") || read_n(c,1) != op ||
             read_n(c,1) != i*16+0x48 || read_n(c,1) != 16) return 0;
     return 1;
 }
@@ -243,15 +248,15 @@ static int dot(Cursor *c, unsigned count, unsigned locals) {
         !accumulators(c,0x10) || !bytes(c,"488d96") || read_n(c,4) != count*4) return 0;
     unsigned loop = c->n;
     for (unsigned i = 0; i < 8; ++i)
-        if (!bytes(c,"c57810") || read_n(c,1) != 0x46+8*i || read_n(c,1) != 16*i) return 0;
+        if (!bytes(c,"c5f810") || read_n(c,1) != 0x46+8*i || read_n(c,1) != 16*i) return 0;
     for (unsigned i = 0; i < 8; ++i)
-        if (!bytes(c,"c5") || read_n(c,1) != 0x38-8*i || !bytes(c,"59") ||
+        if (!bytes(c,"c5") || read_n(c,1) != 0xf8-8*i || !bytes(c,"59") ||
             read_n(c,1) != 0x47+8*i || read_n(c,1) != 16*i) return 0;
     if (!bytes(c,"4883ee80 4883ef80")) return 0;
     for (unsigned i = 0; i < 8; ++i)
-        if (!bytes(c,"c4c1") || read_n(c,1) != 0x78-8*i || !bytes(c,"58") ||
+        if (!bytes(c,"c5") || read_n(c,1) != 0x38-8*i || !bytes(c,"58") ||
             read_n(c,1) != 0xc0+9*i) return 0;
-    return bytes(c,"4839d6 0f82") && relative(c) == loop && accumulators(c,0x11);
+    return bytes(c,"4839d6") && below_loop(c,loop) && accumulators(c,0x11);
 }
 
 /* All four AVX2 checks restore RBX before leaving. Both slice lengths and
