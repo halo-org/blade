@@ -1,5 +1,5 @@
 (module PartitionChecks
-  (export partitions)
+  (export partitions trace-digest)
   (import Process NativeTest BootFiles LibraryCases Fixtures Workspace Trials)
 
   (const sources-cluster
@@ -31,7 +31,7 @@
 
     (return dev-trace))
 
-  (fn digest ((bytes (slice u8))) u64
+  (fn trace-digest ((bytes (slice u8))) u64
     (uses (read bytes))
     (bounds (stack 256) (steps 1099511627776))
 
@@ -46,6 +46,19 @@
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
     (let (mut cases) (type Cursor (Cursor (load "test/runner/check/partition.cases"))))
+    (for i 0 64
+      (let (mut row) (Cursor (next-case (ref cases))))
+      (let seed (split (ref row) 124))
+      (let bytes (decimal (split (ref row) 124)))
+      (need (== (decimal seed) (+ 65472 i)) "partition seed range")
+      (let trace (witness s seed 0))
+      (require s
+        (and
+          (== (len trace) bytes)
+          (== (at trace 0) 0)
+          (== (% bytes 2) 1)
+          (same (digits-of (trace-digest trace)) row.data)) seed))
+
     (let (mut count) (type u64 0))
     (while (> (len cases.data) 0)
       (decreases (len cases.data))
@@ -69,11 +82,18 @@
           (== (at trace 0) reason)
           (== (at trace (- bytes 2)) 255)
           (== (at trace (- bytes 1)) reason)
-          (same (digits-of (digest trace)) checksum)) name)
+          (same (digits-of (trace-digest trace)) checksum)) name)
       (set! count (+ count 1)))
 
-    (need (== count 21) "incomplete cluster controls")
+    (need (== count 61) "incomplete cluster controls")
     (return count))
+
+  (fn invalid-arity ((s (ref Launch)) (image (slice u8)) (args-text (slice u8))) unit
+    (uses linux (write s) (read image args-text))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (execute s (args image args-text) 2)
+    (return (require s (== (len s.output) 0) args-text)))
 
   (fn partitions ((s (ref Launch))) unit
     (uses linux (write s))
@@ -96,11 +116,18 @@
       (let trace (witness s seed 0))
       (require s (and (> (len trace) 1024) (== (at trace 0) 0)) seed))
 
-    (let (mut invalid) (type Cursor (Cursor "-1 65536 42x")))
-    (for i 0 3
-      (let arg (next-item (ref invalid)))
-      (execute s (args "@/cluster-build --replay" arg) 2)
-      (require s (== (len s.output) 0) arg))
+    (for tier 0 2
+      (let image (select (== tier 0) "@/cluster-dev" "@/cluster-build"))
+      (let (mut invalid) (Cursor "-1 65536 42x 000000 99999 +1 1.2 0xff 655350"))
+      (while (> (len invalid.data) 0)
+        (decreases (len invalid.data))
+        (let arg (next-item (ref invalid)))
+        (execute s (args image (args "--replay" arg)) 2)
+        (require s (== (len s.output) 0) arg))
 
-    (count-field "partition_seeds=" 512)
+      (invalid-arity s image "--replay")
+      (invalid-arity s image "--replay 32 extra")
+      (invalid-arity s image "replay 32"))
+
+    (count-field "partition_seeds=" (+ 512 64))
     (return (count-field "partition_faults=" (mutants s)))))

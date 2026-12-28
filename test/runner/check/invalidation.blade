@@ -44,18 +44,95 @@
     (feed s (args "@/edit" op) (load (path s input)) 0)
     (return (save (path s out) s.output)))
 
+  (fn broken-pair
+    ((s (ref Launch))
+      (mode (slice u8))
+      (source-path (slice u8))
+      (file (slice u8))
+      (damaged (slice u8))) unit
+    (uses linux (write s) (read mode source-path file damaged))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (store s file damaged)
+    (let problem (join "Invalid cache pair: " (path s source-path)))
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (let cmd (args (args cc mode) (args "--cache=@" files)))
+      (no-output s (path s "@/rejected"))
+      (execute s (args cmd "-o @/rejected") 8)
+      (require s
+        (and
+          (== (len s.output) 0)
+          (exact-line s.errors problem)
+          (has s.errors "could not read a complete, valid .biface/.bproof pair"))
+        problem)
+      (no-output s (path s "@/rejected"))
+      (need (same damaged (fetch s file)) file))
+
+    (return unit))
+
+  (fn damage
+    ((s (ref Launch)) (mode (slice u8)) (source-path (slice u8)) (file (slice u8))) u64
+    (uses linux (write s) (read mode source-path file))
+    (bounds (stack 917504) (heap 1073741824) (steps 18446744073709551615))
+
+    (let original (fetch s file))
+    (let n (len original))
+    (need (>= n 104) file)
+    (let copy (mmap n))
+    (let _ (append copy 0 original))
+    (let (mut count) (type u64 0))
+    (for i 0 32
+      (let j (+ (- n 32) i))
+      (set! (at copy j) (^ (at original j) (u8 (<< 1 (% i 8)))))
+      (broken-pair s mode source-path file copy)
+      (set! (at copy j) (at original j))
+      (set! count (+ count 1)))
+
+    (let (mut cuts) (Cursor "0 1 7 8 18 39 40 71 72 103"))
+    (while (> (len cuts.data) 0)
+      (decreases (len cuts.data))
+      (let end (decimal (next-item (ref cuts))))
+      (broken-pair s mode source-path file (window original 0 end))
+      (set! count (+ count 1)))
+
+    (broken-pair s mode source-path file (join original "x"))
+    (broken-pair s mode source-path file (join original original))
+    (store s file original)
+    (return (+ count 2)))
+
+  (fn stale-key
+    ((s (ref Launch))
+      (mode (slice u8))
+      (name (slice u8))
+      (states (slice u8))
+      (code u64)) unit
+    (uses linux (write s) (read mode name states))
+    (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
+
+    (let file (join name ".bproof"))
+    (let original (fetch s file))
+    (let manifest (fetch s (join name ".biface")))
+    (edit s "seal 39" file file)
+    (need (not (same original (fetch s file))) file)
+    (parity s mode code states)
+    (need (same original (fetch s file)) file)
+    (need (same manifest (fetch s (join name ".biface"))) name)
+    (return unit))
+
   (fn invalidation ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
 
     (fixtures s "test/runner/check/cache.sources")
+    (store s "@/independent" (fetch s "@/side"))
     (build-image s
       "build/blade_rel --internal-release src/cache.blade src/lex.blade src/parse.blade src/check.blade src/mir.blade src/vcgen.blade src/kernel.blade src/solver.blade test/blade/support.blade @/edit.blade"
       "@/edit")
     (let (mut vectors) (type Cursor (Cursor (load "test/runner/check/digest.cases"))))
     (let (mut checks) (type u64 0))
     (let (mut controls) (type u64 0))
-    (for i 0 5
+    (for i 0 32
       (let key (split (ref vectors) 124))
       (feed s "build/hex0" (join (split (ref vectors) 10) "\n") 0)
       (let expected (snapshot s.output))
@@ -71,6 +148,21 @@
       (let (mut row) (type Cursor (Cursor (split (ref cases) 10))))
       (let op (next-item (ref row)))
       (cond
+        (on (same op "damage")
+          (body
+            (let name (next-item (ref row)))
+            (let file row.data)
+            (let a (damage s mode file (join name ".biface")))
+            (let b (damage s mode file (join name ".bproof")))
+            (need (and (== a 44) (== b 44)) name)
+            (set! controls (+ controls a b))))
+        (on (same op "recover")
+          (body
+            (let name (next-item (ref row)))
+            (let code (decimal (next-item (ref row))))
+            (stale-key s mode name row.data code)
+            (set! checks (+ checks 9))))
+        (on (same op "side") (body (store s "@/side" (fetch s row.data))))
         (on (same op "change")
           (body
             (let floor (next-item (ref row)))
@@ -121,6 +213,6 @@
           (parity s mode code row.data)
           (set! checks (+ checks 6)))))
 
-    (need (and (== checks 108) (== controls 24)) "cache case count")
+    (need (and (== checks 219) (== controls 376)) "cache case count")
     (count-field "cache_checks=" checks)
     (return (count-field "cache_controls=" controls))))
