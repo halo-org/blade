@@ -3,28 +3,32 @@
     hkdf-sha512)
   (import Hmac Sha256 Sha512)
 
-  (fn accumulate
-    ((key (slice u8)) (message (slice u8)) (iterations u64) (block (array u8 32))) unit
+  (const PadAndDigestBits u64 768)
+
+  (fn accumulate ((key (array u8 64)) (iterations u64) (block (array u8 32))) unit
     (ct)
-    (uses (read key message) (write block))
-    (bounds (stack 1208) (heap 0) (steps 534731733073574))
+    (uses (read key) (write block))
+    (bounds (stack 912) (heap 0) (steps 395489312845))
 
-    (let (mut previous) (type (array u8 32)))
-    (let (mut next) (type (array u8 32)))
-    (hmac-sha256 key message previous)
-    (for j 0 32
-      (invariant (<= j (len previous)))
-      (set! (at block j) (at previous j)))
+    (let (mut inner) (type (array u32 8)))
+    (let (mut outer) (type (array u32 8)))
+    (pad-state key 0x36 inner)
+    (pad-state key 0x5c outer)
+    (let (mut previous) (type (array u8 64)))
+    (for i 0 32
+      (invariant (<= i 32))
+      (set! (at previous i) (at block i)))
 
+    (set! (at previous 32) 0x80)
+    (set! (at previous 62) (>> PadAndDigestBits 8))
     (for round 1 16777216
       (invariant (<= round 16777216))
       (when (== round iterations) (return unit))
-      (hmac-sha256 key previous next)
+      (finish-digest inner previous)
+      (finish-digest outer previous)
       (for j 0 32
-        (invariant (<= j (len next)))
-        (let byte (at next j))
-        (set! (at block j) (^ (at block j) byte))
-        (set! (at previous j) byte)))
+        (invariant (<= j 32))
+        (set! (at block j) (^ (at block j) (at previous j)))))
 
     (return unit))
 
@@ -32,7 +36,7 @@
     ((password (slice u8)) (salt (slice u8)) (iterations u64) (out (mut-slice u8))) bool
     (ct)
     (uses (read password salt) (write out))
-    (bounds (stack 2496) (heap 0) (steps 136891323677728140))
+    (bounds (stack 2264) (heap 0) (steps 101253434106764))
     (spec
       (requires
         (public (len password) (len salt) iterations (len out))
@@ -78,7 +82,8 @@
         (invariant (<= (* 8 j) 32))
         (set! (at message (+ size j)) (u8 (>> (+ i 1) (* 8 (- 3 j))))))
 
-      (accumulate key (window message 0 (+ size 4)) iterations block)
+      (hmac-sha256 key (window message 0 (+ size 4)) block)
+      (when (>= iterations 2) (accumulate key iterations block))
       (for j 0 32
         (invariant (<= j 32))
         (let pos (+ offset j))
@@ -193,4 +198,43 @@
 
     (let (mut prk) (type (array u8 64)))
     (when (not (hkdf-extract-sha512 salt ikm prk)) (return false))
-    (return (hkdf-expand-sha512 prk info out))))
+    (return (hkdf-expand-sha512 prk info out)))
+
+  (const Sha256Initial
+    (array u32 8)
+    (u32s 0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab
+      0x5be0cd19))
+
+  (fn pad-state ((key (array u8 64)) (pad u8) (state (array u32 8))) unit
+    (ct)
+    (uses (read key) (write state))
+    (bounds (stack 680) (heap 0) (steps 11557))
+
+    (let (mut data) (type (array u8 64)))
+    (for i 0 64
+      (invariant (<= i 64))
+      (set! (at data i) (^ pad (at key i))))
+
+    (for i 0 8
+      (invariant (<= i 8))
+      (set! (at state i) (at Sha256Initial i)))
+
+    (compress state data)
+    (return unit))
+
+  (fn finish-digest ((prefix (array u32 8)) (data (array u8 64))) unit
+    (ct)
+    (uses (read prefix) (write data))
+    (bounds (stack 648) (heap 0) (steps 11466))
+
+    (let (mut state) (type (array u32 8)))
+    (for i 0 8
+      (invariant (<= i 8))
+      (set! (at state i) (at prefix i)))
+
+    (compress state data)
+    (for i 0 32
+      (invariant (<= i 32) (<= (>> i 2) 8))
+      (set! (at data i) (u8 (>> (at state (>> i 2)) (* 8 (- 3 (& i 3)))))))
+
+    (return unit)))
