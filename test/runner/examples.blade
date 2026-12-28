@@ -775,6 +775,94 @@
 
     (+ count 4))
 
+  (fn raft-answers () (slice u8)
+    (uses linux)
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (swap-all "+OK|+OK|+OK|-PENDING|:42|+OK|+OK|:42|:7|+OK|+OK|:7|" "|"
+      (hex-bytes "0d0a") 12))
+
+  (fn raft-pipe ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let crlf (hex-bytes "0d0a"))
+    (let script
+      "+VOTE 1|+PUT 1 x 42|+CUT 1|+PUT 1 x 99|+GET 1 x|+VOTE 2|+PUT 2 x 7|+GET 1 x|+GET 3 x|+CUT 0|+SYNC 2|+GET 1 x|")
+    (expect s "@/raft" (swap-all script "|" crlf 12) (raft-answers))
+    (require s (same s.errors "G3:\nC0+\nS2+\nG1:\n") "replacement leader trace")
+    (let full (repeat-text (join "+PUT 3 x 12345" crlf) 32))
+    (need (== (len full) 512) "Raft batch limit")
+    (expect s "@/raft" full (repeat-text (join "-FOLLOWER" crlf) 32))
+    (require s (same s.errors (repeat-text "P3-\n" 4)) "last four rejected writes")
+    (feed s "@/raft" (join full "+") 1)
+    (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "oversized Raft batch")
+    (feed s "@/raft" (repeat-text (join "+CUT 0" crlf) 33) 1)
+    (require s
+      (and (same s.output (repeat-text (join "+OK" crlf) 32)) (== (len s.errors) 0))
+      "33rd Raft command")
+    (feed s "@/raft" (swap-all "+VOTE 3|+PUT 3 a 4" "|" crlf 1) 1)
+    (require s
+      (and (same s.output (join "+OK" crlf)) (== (len s.errors) 0))
+      "truncated Raft write")
+    8)
+
+  (fn raft-kv ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/raft_kv/linux.blade")
+    (let core "examples/raft_kv/cluster.blade")
+    (let service "examples/raft_kv/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/raft_kv/replay.blade"))
+    (let closure
+      "QuorumService.serve Quorum.step Consensus.raft-timeout Consensus.raft-propose Consensus.raft-send Consensus.raft-receive Consensus.raft-entry Resp.resp-read Resp.resp-write Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
+    (app-audit s native "Quorum" "" 9)
+    (app-audit s memory "Quorum" closure 9)
+    (let (mut count) (app-budgets s "examples/raft_kv" entry native memory))
+    (need (>= count 104) "missing Raft cost controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (let bad (args build (changed memory core "@/bad.blade")))
+    (store s "@/bad.blade" (changed (load core) "(let bad " "(let _ (argc)) (let bad "))
+    (reject s bad 56 "pure: Quorum.parse-command: argc")
+    (store s "@/bad.blade"
+      (changed (load core) "(set! route.cut actor)" "(set! route.cut 4)"))
+    (reject s bad 6 "Unproved VC: struct invariant step:")
+    (store s "@/pending.blade"
+      (changed (load core) "(let end status.commit)" "(let end status.used)"))
+    (store s "@/partition.blade"
+      (changed
+        (load core) "(connected source.id other.id cut)"
+        "(connected source.id other.id 0)"))
+    (store s "@/trace.blade"
+      (changed (load service) "(trace-init buf true)" "(trace-init buf false)"))
+    (store s "@/time.blade"
+      (changed (load service) "(clock-error last now)" "(clock-error now now)"))
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/raft")
+      (set! count (+ count (raft-pipe s)))
+      (validated s cc memory "@/replay")
+      (quiet s "@/replay" 0)
+      (validated s cc (changed memory core "@/pending.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory core "@/partition.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory service "@/trace.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (validated s cc (changed memory service "@/time.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (set! count (+ count 11)))
+
+    (+ count 5))
+
   (fn prepare-guide
     ((s (ref Launch)) (name (slice u8)) (blocks u64) (claims (slice u8))) unit
     (uses linux (write s) (read name claims))
@@ -836,6 +924,8 @@
     (prepare-guide s "status_app" 2
       "`{\"message\":\"ok\",\"stale\":false}`|`HTTP/1.1 200 OK`|`ok` and `stale` in HTML|Replay exits silently on success")
     (prepare-guide s "resp_kv" 2 "`+PONG` followed by CRLF|exits silently on success")
+    (prepare-guide s "raft_kv" 2
+      "`-PENDING`|`:42`|`:7`|`G3:`, `C0+`, `S2+` and `G1:`|Replay exits silently with status 0|1,360 schedules")
     (prepare-guide s "ws_relay" 3
       "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
     (prepare-guide s "dns_filter" 2
@@ -857,6 +947,9 @@
         "|" crlf 7))
     (run-guide s "status_app" (join json (join json html)))
     (run-guide s "resp_kv" (join "+PONG" crlf))
+    (let trace "G3:\nC0+\nS2+\nG1:\n")
+    (run-guide s "raft_kv" (join (raft-answers) trace))
+    (need (same (fetch s "@/run-raft_kv/build/raft-trace") trace) "Raft guide trace")
     (run-guide s "ws_relay"
       (swap-all " 81 02 48 69\nHTTP/1.1 200 OK|Content-Length: 0|| 82 03 61 62 63\n" "|"
         crlf 3))
@@ -865,7 +958,7 @@
       (same (fetch s "@/run-dns_filter/build/dns-log") "DENY\nB\nDENY\n")
       "DNS guide trace")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
-    20)
+    24)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -892,5 +985,5 @@
     (need (>= checks 210) "example coverage")
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
-    (set! checks (+ checks (example-guides s)))
+    (set! checks (+ checks (raft-kv s) (example-guides s)))
     (return (report-counts "example_checks" checks true))))
