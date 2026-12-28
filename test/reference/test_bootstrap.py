@@ -439,7 +439,8 @@ def query_cases(compiler, files):
         size, peak = match.groups()
         assert text == (f'(why-slow {name} (profile wide) (blocked inferred-bounds) '
                         f'(frame {frame} (code-bytes {size}) (simd) (stack (bound inferred) '
-                        f'(peak {peak}){via}){loop}))\n')
+                        f'(peak {peak}){via}) (frame-bytes 16) (register-spills 0) '
+                        f'(bounds-checks {int(bool(loop))}) (loop-depth {int(bool(loop))}){loop}))\n')
         peaks.append(int(peak))
     assert peaks[0] > peaks[1]
     for flag in ('describe', 'callers', 'effects', 'affected', 'why-slow', 'why-unproved'):

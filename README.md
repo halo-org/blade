@@ -379,9 +379,9 @@ build/blade_rel inspect --why-slow App.app --std=LinuxHost examples/wc.blade
   exclusive access. Each gap lists the clause kind, reason and expression
   (showing only unproved conjuncts, such as `uninterpreted-predicate`).
 - `--why-slow` needs a complete program. It checks the native image without
-  writing it. It reports generated code, stack peaks, vector paths and
-  loops, not timings. A guarded path depends on CPU features at run time.
-  Loop counts describe literal ranges, not observed executions.
+  writing it. It reports generated code, `frame-bytes`, verified stack peaks,
+  `register-spills`, emitted `bounds-checks`, vector paths and static
+  `loop-depth`, not timings. A guarded path depends on CPU features at run time.
 
 ### Reuse work across builds
 
