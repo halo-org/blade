@@ -1,7 +1,10 @@
 """Independent byte and scalar models for the generated cross-feature images."""
 
 from itertools import cycle, islice
+from pathlib import Path
+from shutil import which
 from struct import pack
+import sys
 
 from native_cli import ROOT, checked, workspace
 
@@ -91,6 +94,145 @@ def spin(seed, value, error):
     return out
 
 
+def division(seed):
+    # divmod on magnitudes avoids Python's floor rounding for negative quotients.
+    raw = next(splitmix(seed))
+    signed = int.from_bytes(pack('<Q', raw), 'little', signed=True)
+    least = -(1 << 63)
+    pairs = bytearray()
+    for x in (least, ~least, -7, signed):
+        for y in (1, least if x == least else -1, 3, -3):
+            q, r = divmod(abs(x), abs(y))
+            if (x < 0) != (y < 0):
+                q = -q
+            if x < 0:
+                r = -r
+            assert x == q * y + r
+            pairs += pack('<qq', q, r)
+    return pairs
+
+
+def orbit(seed):
+    words = [next(splitmix(seed + i)) for i in range(16)]
+    start, count = 3 + (seed // 9) % 5, seed % 9
+    n = seed % 64
+    state = words[0]
+    for i, x in enumerate(words[start:start + count]):
+        value = (state ^ x, state + (x & 255), state - widen('i16', x), state)[i % 4] & MASK
+        state = (((value << n) | (value >> (64 - n))) ^ (value >> 17)) & MASK
+        words[start + i] = state
+    return pack('<16Q', *words)
+
+
+NATIVE = (('blade1', '--internal-dev'), ('blade_rel', '--internal-release'),
+          ('blade_rel', 'build'), ('blade_rel', 'trace'))
+
+
+def check_arithmetic_errors(case, root):
+    specs = ROOT / 'test/blade/negative/arithmetic.cases'
+    rows = specs.read_text().splitlines()
+    assert len(rows) == 8
+    path, image = case / 'invalid.blade', case / 'invalid'
+    for row in rows:
+        name, status, reason, before, after = row.split('|', 4)
+        text = (case / f'{name}.blade').read_text()
+        assert text.count(before) == 1
+        path.write_text(text.replace(before, after))
+        for compiler, tier in NATIVE:
+            p = checked(root / compiler, tier, '--nonfunc', path, '-o', image,
+                        status=int(status), error=None)
+            assert not image.exists() and not p.stdout
+            assert reason.encode() in p.stderr, (row, tier, p.stderr)
+
+
+def cascade_rows(shift):
+    rng = splitmix(shift)
+    data = [next(rng) & 0xffffffff for _ in range(16)]
+    data[:4] = [0, 8, 0, 8]
+    # Force all five variants, with nonzero quotient and remainder divisors.
+    for i, tag in enumerate((1, 2, 3, 4, 0, 1, 2, 1), 4):
+        data[i] = (data[i] & ~7) | tag
+    data[6] = 8 * (shift + 1) + 3
+    data[7] = 8 * (shift + 2) + 4
+    data[12] = 5
+    data[14] = (data[14] & ~31) | shift
+    yield 'ok', data
+    start = shift % 9
+    size = 8 - start
+    inner = size if shift % 2 else size // 2
+    yield 'ok', [start, size, inner, size - inner, *data[4:12], 8, *data[13:]]
+    yield 'bounds', [start, size, inner, size - inner + 1, *data[4:]]
+    yield 'tag', [*data[:12], 1, *data[13:]]
+    for divisor in (3, 4):
+        yield 'zero', [*data[:11], divisor, *data[12:]]
+
+
+def cascade_result(words):
+    # Flatten both windows only in the reference. Mutations outside the
+    # selected region will differ from the saved input in the final image.
+    mask = (1 << 32) - 1
+    outer, width, inner, count = words[:4]
+    assert outer + width <= 8 and inner + count <= width
+    start = 4 + outer + inner
+    strict, state, shift = words[12:15]
+    shift %= 32
+    out = words.copy()
+    for i, x in enumerate(words[start:start + count]):
+        kind = x & 7
+        if i == strict:
+            assert kind == 1
+            state = (state + x) & mask
+        if kind == 1:
+            v = state ^ x
+            state = ((v << shift) | (v >> (32 - shift))) & mask
+        elif kind == 2:
+            state = (state + (x & 255)) & mask
+        elif kind in (3, 4):
+            state = divmod(state, x >> 3)[kind - 3]
+        else:
+            state = 1 << 31
+        out[start + i] = (state ^ (state << 1) ^ (state >> 31) ^ (state >> 5)) & mask
+    return pack('<17I', state, *out)
+
+
+def check_cascade(work, root, sim):
+    base = ROOT / 'test/blade/fuzz'
+    src = base / 'cascade.blade'
+    commands = []
+    for compiler, tier in NATIVE:
+        exe = work / f'cascade-{tier}'
+        checked(root / compiler, tier, '--nonfunc', src, base / 'run_cascade.blade', '-o', exe)
+        commands.append(('native', (exe,)))
+    for target in ('arm64', 'wasm32'):
+        checked(root / 'blade_rel', 'build', f'--target={target}', src, '-o', work / target)
+    arm = work / 'cascade-arm'
+    checked(sim, work / 'arm64', arm)
+    commands.append(('arm64', (arm,)))
+    node = which('node')
+    if node:
+        runner = ROOT / 'test/runner/fixtures/targets/target.mjs'
+        commands.append(('wasm32', (node, runner, work / 'wasm32')))
+    runs = traps = 0
+    for shift in range(32):
+        for outcome, words in cascade_rows(shift):
+            data = pack('<16I', *words)
+            header = pack('<6I', 32768, 16, words[14], 64, 32768, 64)
+            expected = cascade_result(words) if outcome == 'ok' else b''
+            for target, command in commands:
+                packet = data if target == 'native' else header + data
+                if expected:
+                    status = 0
+                    runs += 1
+                else:
+                    status = {'native': 255, 'arm64': 67 if outcome == 'bounds' else 65,
+                              'wasm32': 67}[target]
+                    traps += 1
+                assert checked(*command, data=packet, status=status).stdout == expected, (
+                    target, outcome, shift, words)
+    assert (runs, traps) == (64 * len(commands), 128 * len(commands))
+    print(f'cascade_runs={runs} cascade_traps={traps}')
+
+
 def check_neighbor(case, seed, root):
     # Move the adjacent loan one cell toward the pair. The two regions
     # now overlap by exactly eight bytes, at the near endpoint.
@@ -135,13 +277,12 @@ def lane_result(words, shift):
     return pack('<14I', hi ^ (lo >> 31), lo, hi, start, size, *cells, strict)
 
 
-def check_lanes(work, root):
+def check_lanes(work, root, sim):
     # Sweep every immediate, including the two endpoints. The freestanding
     # simulator takes the same six metadata words as the Wasm32 runner.
     base = ROOT / 'test/blade/fuzz'
     template = (base / 'lanes.blade').read_text()
-    src, sim = work / 'lanes.blade', work / 'sim'
-    checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
+    src = work / 'lanes.blade'
     header = pack('<6I', 32768, 32776, 11, 52, 32768, 52)
     for shift in range(32):
         prog = template.replace(' n 1)', f' n {shift})').replace(' n 31)', f' n {shift})')
@@ -207,7 +348,7 @@ def check_reduction(work, root, name, mask):
     assert f'minimal --trial 2a {mask:x}'.encode() in result.stderr.splitlines(), result.stderr
     file = f'{name}.blade'
     assert (work / directory / file).read_bytes() == (work / 'seed-2a' / file).read_bytes()
-    for other in {'features', 'flow', 'spin'} - {name}:
+    for other in {'features', 'flow', 'spin', 'division', 'orbit'} - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
 
@@ -220,10 +361,10 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(128), MASK)
+    seeds = (*range(256), 1 << 63, MASK - 1, MASK)
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', '1fffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', '7fffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -242,6 +383,12 @@ def check_cross_fuzz(tmp, root):
         actual = checked(case / 'spin').stdout
         assert actual == expected, (seed, actual.hex(), expected.hex())
         assert not checked(case / 'spin', 'trap', status=255).stdout
+        for name, model, traps in (('division', division, 4), ('orbit', orbit, 3)):
+            assert checked(case / name).stdout == model(seed), (name, seed)
+            for n in range(1, traps + 1):
+                assert not checked(case / name, *(['trap'] * n), status=255).stdout
+        if seed in (0, 1, 8, MASK):
+            check_arithmetic_errors(case, root)
         check_neighbor(case, seed, root)
         if value == error and value not in ('bool', 'u64'):
             check_literals(case, source, value, root)
@@ -250,12 +397,22 @@ def check_cross_fuzz(tmp, root):
         offset = (seed % 7) * 16 + (seed & 8)
         region = f'pairs bytes [{offset}, {offset + 8})'
         assert f'{region} and {region}'.encode() in conflict.stderr, (seed, conflict.stderr)
-    check_lanes(work, root)
+    sim = work / 'sim'
+    checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
+    check_lanes(work, root, sim)
+    check_cascade(work, root, sim)
     check_reduction(work, root, 'flow', 1 << 19)
     check_reduction(work, root, 'spin', 1 << 20)
+    check_reduction(work, root, 'division', 1 << 21)
+    check_reduction(work, root, 'orbit', 1 << 22)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 2:
+        raise SystemExit('usage: cross_fuzz.py [path/to/blade_rel]')
+    compiler = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else ROOT / 'build/blade_rel'
+    if compiler.name != 'blade_rel':
+        raise SystemExit('expected path to blade_rel')
     with workspace() as tmp:
-        check_cross_fuzz(tmp, ROOT / 'build')
+        check_cross_fuzz(tmp, compiler.parent)
