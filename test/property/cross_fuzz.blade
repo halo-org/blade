@@ -1,0 +1,523 @@
+(module CrossFuzz
+  (export main)
+  (import Process Generators NativeTest FdIo Io)
+
+  (const Count u64 1)
+
+  (const Sort u64 2)
+
+  (const Fold u64 4)
+
+  (const Checksum u64 8)
+
+  (const Branch u64 16)
+
+  (const Capture u64 32)
+
+  (const Getter u64 64)
+
+  (const Bump u64 128)
+
+  (const Typed u64 256)
+
+  (const Named u64 512)
+
+  (const Local u64 1024)
+
+  (const Width u64 2048)
+
+  (const Twist u64 4096)
+
+  (const Scale u64 8192)
+
+  (const Bias u64 16384)
+
+  (const Stride u64 32768)
+
+  (const Features u64 16)
+
+  (const Full u64 65535)
+
+  (struct Recipe
+    (parts u64)
+    (width u64)
+    (twist u64)
+    (scale u64)
+    (bias u64)
+    (stride u64)
+    (pick u64)
+    (phase u64)
+    (alternate bool)
+    (inclusive bool)
+    (literal bool))
+
+  (fn enabled (params (parts u64) (bit u64)) bool
+    (bounds (stack 32) (steps 128))
+
+    (body
+      (!= (& parts bit) 0)))
+
+  (fn recipe (params (seed u64) (mask u64) (edit u64)) Recipe
+    (bounds (stack 8192) (steps 1048576))
+
+    (body
+      (let (mut random) (type Generator (Generator seed)))
+      (let g (ref random))
+      (let options (next-u64 g))
+      (let varying (| Typed Named Local))
+      (let parts (& mask (| options (^ Full varying))))
+      (let size (gen-u64 g 2 36))
+      (let bits (gen-u64 g 0 127))
+      (let multiplier (gen-u64 g 2 23))
+      (let offset (gen-u64 g 1 255))
+      (let radix (gen-u64 g 2 129))
+      (let width (if (enabled parts Width) size (u64 1)))
+      (let twist (if (enabled parts Twist) (^ bits edit) (u64 0)))
+      (let scale (if (enabled parts Scale) multiplier (u64 1)))
+      (let bias (if (enabled parts Bias) offset (u64 0)))
+      (let stride (if (enabled parts Stride) radix (u64 1)))
+      (let pick (% (next-u64 g) width))
+      (let phase (^ (gen-u64 g 0 3) (<< edit (& options 1))))
+      (Recipe parts width twist scale bias stride pick phase
+        (enabled options 1)
+        (enabled options 2)
+        (enabled options 4))))
+
+  (struct Text
+    (data (mut-slice u8))
+    (used u64))
+
+  (fn emit (params (t (ref Text)) (s (slice u8))) unit
+    (uses (write t) (read s))
+    (bounds (stack 512) (steps 4294967296))
+
+    (body
+      (set! t.used (append t.data t.used s))))
+
+  (fn digits (params (t (ref Text)) (n u64)) unit
+    (uses (write t))
+    (bounds (stack 2048) (steps 21474836480))
+
+    (body
+      (let (mut buf) (type (array u8 20)))
+      (let size (u64-to-dec buf n))
+      (emit t (window buf 0 size))))
+
+  (fn variant (params (phase u64)) (slice u8)
+    (bounds (stack 128) (steps 512))
+
+    (body
+      (cond
+        (on (== phase 0) "Cold")
+        (on (== phase 1) "Warm")
+        (on (== phase 2) "Hot")
+        "Mixed")))
+
+  (fn begin-arm (params (t (ref Text)) (c Recipe)) unit
+    (uses (write t) (read c))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (when (enabled c.parts Branch)
+        (body
+          (emit t "(match State (case (or ")
+          (emit t (if c.alternate "Cold Warm" "Cold Hot"))
+          (emit t ") ")))))
+
+  (fn pivot (params (t (ref Text)) (c Recipe)) unit
+    (uses (write t) (read c))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (emit t (if (enabled c.parts Capture) "Chosen.key" "0"))))
+
+  (fn predicate (params (t (ref Text)) (c Recipe)) unit
+    (uses (write t) (read c))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (let named (enabled c.parts Named))
+      (when (not named) (body (emit t "(set! (at out 1) (count-if data ")))
+      (emit t (if named "(fn accepts " "(fn "))
+      (emit t (if (enabled c.parts Typed) "((r Row)) " "(r) "))
+      (when (enabled c.parts Local) (body (emit t "(body (let value r.key) ")))
+      (begin-arm t c)
+      (emit t (if c.inclusive "(<= " "(< "))
+      (emit t (if (enabled c.parts Local) "value " "r.key "))
+      (pivot t c)
+      (emit t ")")
+      (when (enabled c.parts Branch)
+        (body
+          (emit t ") (case _ (!= r.key ")
+          (pivot t c)
+          (emit t ")))")))
+      (when (enabled c.parts Local) (body (emit t ")")))
+      (emit t (if named ") (set! (at out 1) (count-if data accepts)) " "))) "))))
+
+  (fn ordering (params (t (ref Text)) (c Recipe)) unit
+    (uses (write t) (read c))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (let capture (enabled c.parts Capture))
+      (when capture (body (emit t "(let sample (Row Chosen.key Chosen.score)) ")))
+      (emit t "(sort-by data (fn ")
+      (emit t (if (enabled c.parts Typed) "((a Row) (b Row)) " "(a b) "))
+      (begin-arm t c)
+      (emit t "(> (^ a.key ")
+      (emit t (if capture "sample.key" "0"))
+      (emit t ") (^ b.key ")
+      (emit t (if capture "sample.key" "0"))
+      (emit t "))")
+      (when (enabled c.parts Branch) (body (emit t ") (case _ (< a.score b.score)))")))
+      (emit t ")) ")))
+
+  (fn reduction (params (t (ref Text)) (c Recipe)) unit
+    (uses (write t) (read c))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (emit t "(set! (at out 2) (fold data 0 (fn ")
+      (emit t (if (enabled c.parts Typed) "((n u64) (r Row)) " "(n r) "))
+      (begin-arm t c)
+      (emit t "(+ (* n ")
+      (digits t c.stride)
+      (emit t ") (^ r.score ")
+      (pivot t c)
+      (emit t "))")
+      (when (enabled c.parts Branch) (body (emit t ") (case _ (+ (* n 3) r.key)))")))
+      (emit t "))) ")))
+
+  (fn loop-body (params (t (ref Text)) (c Recipe)) unit
+    (uses (write t) (read c))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (body
+      (if c.literal
+        (body
+          (emit t "(for i 0 ")
+          (digits t c.width))
+        (body
+          (emit t "(let end (len data)) (assert (<= end 36)) (for i 0 end")))
+      (emit t " (body (set! (at data i) (at Rows i)) ")
+      (when (enabled c.parts Checksum)
+        (body
+          (emit t
+            (if (enabled c.parts Getter)
+              "(let n (score (at data i))) "
+              "(let n (at data i score)) "))
+          (emit t "(set! (at out 0) (+ (at out 0) ")
+          (emit t (if (enabled c.parts Bump) "(bump n)" "n"))
+          (emit t "))")))
+      (emit t ")) ")))
+
+  (fn generate (params (c Recipe) (edit u64)) (slice u8)
+    (uses linux (read c))
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (body
+      (let (mut text) (Text (mmap 8192) 0))
+      (let t (ref text))
+      (let uses-op (!= (& c.parts (| Count Sort Fold)) 0))
+      (emit t "(module Cross (export main) (import Seq)\n")
+      (emit t "(struct Row (key u64) (score u64))\n(const Rows (array Row ")
+      (digits t c.width)
+      (emit t ") (comptime (body (let (mut rows) (type (array Row ")
+      (digits t c.width)
+      (emit t "))) (for i 0 (len rows) (body (set! (at rows i) (Row (^ i ")
+      (digits t c.twist)
+      (emit t ") (+ (* i ")
+      (digits t c.scale)
+      (emit t ") ")
+      (digits t c.bias)
+      (emit t "))))) rows)))\n")
+      (when (and uses-op (enabled c.parts Capture))
+        (body
+          (emit t "(const Chosen Row (comptime (at Rows ")
+          (digits t c.pick)
+          (emit t ")))\n")))
+      (when (and uses-op (enabled c.parts Branch))
+        (body
+          (emit t
+            "(enum Phase u8 (Cold 0) (Warm 1) (Hot 2) (Mixed 3)) (const State Phase (comptime Phase.")
+          (emit t (variant c.phase))
+          (emit t "))\n")))
+      (when (enabled c.parts Checksum)
+        (body
+          (when (enabled c.parts Getter)
+            (body
+              (emit t "(fn score (params (r Row)) u64 (body r.score))\n")))
+          (when (enabled c.parts Bump)
+            (body
+              (emit t "(fn bump (params (x u64)) u64 (body (+ x ")
+              (digits t c.bias)
+              (emit t ")))\n")))))
+      (emit t
+        "(fn main (params) u64 (uses linux) (body (let (mut data) (type (array Row ")
+      (digits t c.width)
+      (emit t "))) (let (mut out) (type (array u64 3)))\n")
+      (loop-body t c)
+      (when (enabled c.parts Count) (body (predicate t c)))
+      (when (enabled c.parts Sort) (body (ordering t c)))
+      (when (enabled c.parts Fold) (body (reduction t c)))
+      (emit t
+        "(let _ (write 1 (view-as u8 out))) (let _ (write 1 (view-as u8 data))) 0)))\n")
+      (when (!= edit 0) (body (emit t "\n")))
+      (window t.data 0 t.used)))
+
+  (fn reference (params (c Recipe)) (slice u8)
+    (uses linux (read c))
+    (bounds (stack 32768) (heap 4096) (steps 18446744073709551615))
+
+    (body
+      (let expected (view-as u64 (mmap (* 8 (+ 3 (* 2 c.width))))))
+      (let pivot-key (if (enabled c.parts Capture) (^ c.pick c.twist) (u64 0)))
+      (let primary
+        (or
+          (not (enabled c.parts Branch))
+          (== c.phase 0)
+          (== c.phase (if c.alternate (u64 1) (u64 2)))))
+      (for i 0 c.width
+        (body
+          (let key (^ i c.twist))
+          (let score (+ (* i c.scale) c.bias))
+          (when (enabled c.parts Checksum)
+            (body
+              (let extra (if (enabled c.parts Bump) c.bias (u64 0)))
+              (set! (at expected 0) (+ (at expected 0) score extra))))
+          (when (enabled c.parts Count)
+            (body
+              (let low (if c.inclusive (<= key pivot-key) (< key pivot-key)))
+              (when (if primary low (!= key pivot-key))
+                (body
+                  (set! (at expected 1) (+ (at expected 1) 1))))))
+          (let (mut rank) i)
+          (when (enabled c.parts Sort)
+            (body
+              (set! rank (- c.width (+ i 1)))
+              (when primary
+                (body
+                  (set! rank 0)
+                  (for j 0 c.width
+                    (body
+                      (when (< (^ (^ j c.twist) pivot-key) (^ key pivot-key))
+                        (body
+                          (set! rank (+ rank 1))))))))))
+          (set! (at expected (+ 3 (* 2 rank))) key)
+          (set! (at expected (+ 4 (* 2 rank))) score)))
+
+      (when (enabled c.parts Fold)
+        (body
+          (for i 0 c.width
+            (body
+              (let key (at expected (+ 3 (* 2 i))))
+              (let score (at expected (+ 4 (* 2 i))))
+              (let factor (if primary c.stride (u64 3)))
+              (let value (if primary (^ score pivot-key) key))
+              (set! (at expected 2) (+ (* factor (at expected 2)) value))))))
+      (view-as u8 expected)))
+
+  (const Inputs (slice u8) "src/std/collections/seq.blade @/case.blade")
+
+  (fn mark (params (stage (slice u8))) unit
+    (uses linux (read stage))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (body
+      (assert (write-str 1 stage))))
+
+  (fn quiet (params (s (ref Launch)) (command (slice u8))) unit
+    (uses linux (write s) (read command))
+    (bounds (stack 65536) (heap 32768) (steps 1152921504606846976))
+
+    (body
+      (execute s command 0)
+      (require s (and (== (len s.output) 0) (== (len s.errors) 0)) command)))
+
+  (fn compare-image (params (s (ref Launch)) (image (slice u8)) (expected (slice u8)))
+    unit
+    (uses linux (write s) (read image expected))
+    (bounds (stack 131072) (heap 65536) (steps 2305843009213693952))
+
+    (body
+      (mark " verify")
+      (quiet s (args "build/blade_rel verify" image))
+      (quiet s (args "build/blade1 verify" image))
+      (mark " run")
+      (execute s image 0)
+      (require s (== (len s.errors) 0) "unexpected runtime diagnostic")
+      (mark " compare")
+      (when (not (same s.output expected))
+        (body
+          (let (mut i) 0)
+          (while
+            (and
+              (< i (len expected))
+              (< i (len s.output))
+              (== (at s.output i) (at expected i)))
+            (decreases (- (len expected) i))
+            (body
+              (set! i (+ i 1))))
+
+          (let _ (write-str 2 "rows or aggregates differ from reference at byte "))
+          (let _ (write-u64 2 i))
+          (let _ (write-line 2 ""))
+          (let _ (exit-group 1))))))
+
+  (fn canonical (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 4194304) (steps 2305843009213693952))
+
+    (body
+      (mark " fmt")
+      (execute s "build/blade_rel fmt @/case.blade" 0)
+      (require s (and (> (len s.output) 0) (== (len s.errors) 0)) "format source")
+      (let first (join s.output ""))
+      (save (path s "@/formatted.blade") first)
+      (mark " reformat")
+      (execute s "build/blade_rel fmt @/formatted.blade" 0)
+      (require s
+        (and (same s.output first) (== (len s.errors) 0)) "non-idempotent format")))
+
+  (fn trial (params (s (ref Launch)) (seed u64) (mask u64)) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (body
+      (let file (path s "@/case.blade"))
+      (save file (generate (recipe seed mask 0) 0))
+      (let peer
+        (open-peer s (args "build/blade_rel session" (args Inputs "-o @/live"))))
+      (for edit 0 2
+        (body
+          (mark (if (== edit 0) "initial:" "\nedit:"))
+          (let c (recipe seed mask edit))
+          (when (!= edit 0) (body (save file (generate c edit))))
+          (canonical s)
+          (let expected (reference c))
+          (for tier 0 2
+            (body
+              (mark (if (== tier 0) " dev" " release"))
+              (let cc
+                (if (== tier 0) "build/blade1 --internal-dev" "build/blade_rel build"))
+              (remove (path s "@/cold"))
+              (quiet s (args cc (args Inputs "-o @/cold")))
+              (compare-image s "@/cold" expected)))
+
+          (mark " session")
+          (exchange s peer "(build)\n" "(ok rebuilt)\n")
+          (compare-image s "@/live" expected)
+          (mark " unchanged")
+          (exchange s peer "(build)\n" "(ok unchanged)\n")))
+
+      (mark " quit")
+      (exchange s peer "(quit)\n" "")
+      (close-peer s peer 0)
+      (require s (== (len s.errors) 0) "session diagnostic")))
+
+  (fn hex (params (value u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 2048) (heap 2097152) (steps 17179869184))
+
+    (body
+      (let (mut digits) (type (array u8 16)))
+      (let n (u64-to-hex digits value))
+      (join (window digits 0 n) "")))
+
+  (struct Campaign
+    (seed u64)
+    (attempts u64))
+
+  (fn attempt (params (s (ref Launch)) (run (ref Campaign)) (mask u64)) bool
+    (uses linux (write s run))
+    (bounds (stack 131072) (heap 4194304) (steps 2305843009213693952))
+
+    (body
+      (let dir (join "@/trial-" (hex run.attempts)))
+      (set! run.attempts (+ run.attempts 1))
+      (let flags (args "--trial" (args (hex run.seed) (hex mask))))
+      (let command (args (argv 0) (args dir flags)))
+      (!= (invoke s command false) 0)))
+
+  (fn minimize (params (s (ref Launch)) (run (ref Campaign))) unit
+    (uses linux (write s run))
+    (bounds (stack 262144) (heap 2147483648) (steps 18446744073709551615))
+
+    (body
+      (let phase (join s.output ""))
+      (let _ (write-str 2 "cross-fuzz --replay "))
+      (let _ (write-line 2 (hex run.seed)))
+      (let _ (write-line 2 phase))
+      (let _ (write-str 2 s.errors))
+      (let (mut mask) (type u64 Full))
+      (for pass 0 (+ Features 1)
+        (body
+          (let before mask)
+          (for bit 0 Features
+            (body
+              (let flag (<< 1 bit))
+              (when (enabled mask flag)
+                (body
+                  (let candidate (^ mask flag))
+                  (when (and (attempt s run candidate) (same s.output phase))
+                    (body
+                      (set! mask candidate)))))))
+
+          (when (== before mask)
+            (body
+              (need
+                (and (attempt s run mask) (same s.output phase))
+                "non-reproducible failure")
+              (let _ (write-str 2 "minimal --trial "))
+              (let _ (write-line 2 (args (hex run.seed) (hex mask))))
+              (let _ (write-str 2 s.errors))
+              (for edit 0 2
+                (body
+                  (let source (generate (recipe run.seed mask edit) edit))
+                  (save
+                    (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
+                  (let _ (write-line 2 source))))
+
+              (let _ (exit-group 1))))))
+
+      (need false "incomplete reduction")))
+
+  (fn seed-of (params (text (slice u8))) u64
+    (uses linux (read text))
+    (bounds (stack 2048) (steps 4398046511104))
+
+    (body
+      (let parsed (parse-u64-hex text))
+      (when (not parsed.ok)
+        (body
+          (let _ (exit-group 2))))
+      parsed.value))
+
+  (fn main (params) u64
+    (uses linux)
+    (bounds (stack 1048576) (heap 4294967296) (steps 18446744073709551615))
+
+    (body
+      (let single (and (== (argc) 4) (same (argv 2) "--replay")))
+      (let child (and (== (argc) 5) (same (argv 2) "--trial")))
+      (when (not (or single child (== (argc) 2)))
+        (body
+          (let _ (write-line 2 "usage: cross-fuzz NEW-DIRECTORY [--replay HEX]"))
+          (return 2)))
+      (let (mut launch) (type Launch))
+      (let s (ref launch))
+      (start s (argv 1))
+      (when child
+        (body
+          (trial s (seed-of (argv 3)) (seed-of (argv 4)))
+          (return 0)))
+      (let (mut run) (type Campaign))
+      (let rounds (if single (u64 1) (u64 128)))
+      (for i 0 rounds
+        (body
+          (set! run.seed i)
+          (when single (body (set! run.seed (seed-of (argv 3)))))
+          (when (attempt s (ref run) Full) (body (minimize s (ref run))))))
+
+      (report (* rounds 2))
+      0)))

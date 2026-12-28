@@ -1,6 +1,6 @@
 (module PropertyCases
-  (export properties counterexamples stream-properties system-properties transitions
-    storage-inputs storage-properties)
+  (export CrossFiles properties counterexamples stream-properties system-properties
+    transitions storage-inputs storage-properties)
   (import Process NativeTest LibraryCases BootFiles RunnerTree)
 
   (struct Coverage
@@ -290,6 +290,54 @@
 
       unit))
 
+  (const CrossFiles
+    (slice u8) "--std test/blade/support.blade test/runner/process.blade")
+
+  (fn cross-fuzz (params (s (ref Launch)) (c (ref Coverage)) (full bool)) unit
+    (uses linux (write s c))
+    (bounds (stack 327680) (heap 268435456) (steps 18446744073709551615))
+
+    (body
+      (let file "test/property/cross_fuzz.blade")
+      (let build (args "build/blade_rel build" CrossFiles))
+      (build-image s (args build file) "@/cross")
+      (verify-both s "@/cross" 0)
+      (execute s "@/cross @/replay --replay 2A" 0)
+      (require s (and (same s.output "2") (== (len s.errors) 0)) "cross-feature replay")
+      (set! c.replays (+ c.replays 2))
+      (when (not full) (body (return unit)))
+      (execute s "@/cross @/sweep" 0)
+      (require s
+        (and (same s.output "256") (== (len s.errors) 0))
+        "cross-feature differential sweep")
+      (set! c.checks (+ c.checks 256))
+      (execute s "@/cross @/invalid --replay 1z" 2)
+      (let stale
+        (replacement
+          (load file) "(compare-image s \"@/live\" expected)"
+          "(compare-image s \"@/live\" (reference (recipe seed mask 0)))"))
+      (save (path s "@/stale.blade") stale)
+      (build-image s (args build "@/stale.blade") "@/stale")
+      (verify-both s "@/stale" 0)
+      (execute s "@/stale @/reduce --replay 2a" 1)
+      (require s
+        (and
+          (has s.errors "cross-fuzz --replay 2a\n")
+          (has s.errors "minimal --trial 2a 1000\n"))
+        "shrink stale session result to a single key edit")
+      (let first (load (path s "@/reduce/initial.blade")))
+      (let second (load (path s "@/reduce/edit.blade")))
+      (execute s "@/stale @/reduced --trial 2a 1000" 1)
+      (require s
+        (and
+          (has s.errors "rows or aggregates differ from reference")
+          (not (same first second))
+          (same second (load (path s "@/reduced/case.blade"))))
+        "replay minimized stale session result")
+      (execute s "@/stale @/deleted --trial 2a 0" 0)
+      (set! c.replays (+ c.replays 2))
+      (set! c.rejected (+ c.rejected 3))))
+
   (fn buffered-controls (params (s (ref Launch)) (c (ref Coverage))) unit
     (uses linux (write s c))
     (bounds (stack 327680) (heap 268435456) (steps 18446744073709551615))
@@ -341,6 +389,7 @@
           (require s (== (len s.output) 0) "invalid seed produced a report")
           (set! c.checks (+ c.checks 1))))
 
+      (cross-fuzz s c false)
       (buffered-controls s c)
       (report c)))
 
@@ -384,6 +433,7 @@
           (require s (== (len s.output) 0) "invalid arguments produced a report")
           (set! c.checks (+ c.checks 1))))
 
+      (cross-fuzz s c true)
       (wire-properties s c)
       (return (report c))))
 
