@@ -1916,7 +1916,7 @@
     call object_length
 :tagged_length
     db 0x48 db 0x8d db 4 db 9  # lea rax,[rcx+rcx]
-    jmp replace
+    db 0xeb db 83  # rel8 jmp sequence_result
 
 # Vector ref/set are opcodes 30/31; byte ref/set are 33/34. Collapse
 # operands and validate the container and index before either access.
@@ -1936,13 +1936,13 @@
     sub r13, 8
     call top_kind
     cmp r11, rdx
-    db 0x75 db 180  # rel8 jne bad_slice
+    db 0x75 db 183  # rel8 jne bad_slice
     mov rdi, rax
     mov rcx, [rax-1]
     shr rcx, 8
     mov rsi, [r13]
     shr rsi, 1
-    db 0x72 db 159  # rel8 jb bad_slice
+    db 0x72 db 162  # rel8 jb bad_slice
     cmp rsi, rcx
     db 0x73 db 29  # rel8 jae bad_index
     cmp r8, 31  # vector-set!
@@ -2115,6 +2115,7 @@
     mov rdx, r9
     call write_all
     call close_fd
+:wrote_value
     jmp Lyes
 
 :write_all
@@ -2139,7 +2140,7 @@
     call checked_byte
     mov rax, rdx
     call char
-    jmp Lyes
+    db 0xeb db 198  # rel8 jmp wrote_value
 
 :char
     push rax
@@ -2152,7 +2153,7 @@
 :stdout
     db 0x6a db 1  # push 1
     pop rdi
-    db 0xeb db 181  # rel8 jmp write_all
+    db 0xeb db 184  # rel8 jmp write_all
 
 :do_error
     call top_byte_length
@@ -2241,7 +2242,7 @@
     db 0xeb db 189  # rel8 jmp display_bytes
 :Lprint_pair
     test rdx, rdx
-    jl show_cycle
+    db 0x7c db 121  # rel8 jl show_cycle
     push rbx
     push rbp
     mov rbp, rsp
@@ -2257,16 +2258,15 @@
     call display
     mov rbx, [rbx+15]
     cmp rbx, 1  # NIL
-    db 0x74 db 52  # rel8 je unmark_pairs
+    db 0x74 db 49  # rel8 je unmark_pairs
     db 0xb0 db 32  # mov al, character
     call char
     mov rax, rbx
     call kind
     cmp r11, 2
-    db 0x75 db 9  # rel8 jne Ldotted
-    mov r11, [rbx-1]
-    test r11, r11
-    db 0x7d db 190  # rel8 jge Lprint_item
+    db 0x75 db 6  # rel8 jne Ldotted
+    db 0x80 db 0x7b db 6 db 0  # cmp byte [rbx+6],0 (header sign)
+    db 0x7d db 193  # rel8 jge Lprint_item
 :Ldotted
     db 0xb0 db 46  # mov al, character
     call char
@@ -2284,16 +2284,15 @@
     pop rbx
     db 0xb0 db 41  # mov al, character
     jmp char
-:Lprint_vector
-# Display cannot allocate. Mark and restore the header around recursion.
-    db 0x48 db 0x0f db 0xba db 0x68 db 0xff db 0x3f  # bts qword ptr [rax-1], 63
-    db 0x73 db 15  # rel8 jae Lvec_start
 :show_cycle
     lea rsi, cycle_text
     db 0x6a db 8  # push 8
     pop rdx
     jmp stdout
-:Lvec_start
+:Lprint_vector
+# Display cannot allocate. Mark and restore the header around recursion.
+    db 0x48 db 0x0f db 0xba db 0x68 db 0xff db 0x3f  # bts qword ptr [rax-1], 63
+    db 0x72 db 233  # rel8 jb show_cycle
     push rbx
     push rax
     push rbp
