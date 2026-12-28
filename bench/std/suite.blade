@@ -1,0 +1,269 @@
+(module StdBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Json ByteRings Sort Seq Collections Utf8
+    Generators)
+
+  (enum Work u8
+    (Decode 0)
+    (Transfer 1)
+    (Integers 2)
+    (Records 3)
+    (Table 4)
+    (Text 5)
+    (Pipeline 6))
+
+  (fn mix (params (hash u64) (word u64)) u64
+
+    (body
+      (* (^ hash word) 1099511628211)))
+
+  (fn document (params (bytes (slice u8)) (seed u64)) u64
+
+    (body
+      (let (mut reader) (type JsonReader (json-reader)))
+      (let (mut event) (type JsonEvent))
+      (let (mut hash) (type u64 seed))
+      (for i 0 32
+        (body
+          (let pos (json-position (ref reader)))
+          (let rest (window bytes pos.offset (- (len bytes) pos.offset)))
+          (let kind (json-next (mut-ref reader) rest true (mut-ref event)))
+          (when (== kind JsonKind.Done) (body (return hash)))
+          (assert (and (> kind JsonKind.More) (< kind JsonKind.Done)))
+          (set! hash (mix hash (+ (* (u64 kind) 256) event.end)))))
+
+      0))
+
+  (fn json (params) u64
+
+    (body
+      (let line
+        "{\"id\":1701,\"ok\":true,\"name\":\"blade\",\"values\":[1,-2.3e4,0,null],\"tags\":{\"env\":\"dev\",\"port\":8080}}")
+      (let (mut hash) (type u64 0))
+      (for i 0 8192
+        (body
+          (set! hash (document line hash))))
+
+      hash))
+
+  (fn bytering (params) u64
+
+    (body
+      (let (mut buf) (type (array u8 4093)))
+      (let (mut ring) (type ByteRing (ring-init buf)))
+      (let (mut input) (type (array u8 1024)))
+      (let (mut output) (type (array u8 1024)))
+      (for i 0 1024
+        (body
+          (set! (at input i) (u8 (* 37 i)))))
+
+      (let (mut hash) (type u64 0))
+      (for block 0 2048
+        (body
+          (set! (at input 0) (u8 block))
+          (assert (== (ring-write (mut-ref ring) input) 1024))
+          (assert (== (ring-read (mut-ref ring) output) 1024))
+          (for i 0 1024
+            (body
+              (set! hash (mix hash (at output i)))))))
+
+      hash))
+
+  (fn integers (params) u64
+
+    (body
+      (let (mut keys) (type (array u64 1024)))
+      (let (mut gen) (type Generator (Generator 1)))
+      (let (mut hash) (type u64 0))
+      (for pass 0 128
+        (body
+          (for i 0 1024
+            (body
+              (set! (at keys i) (next-u64 (mut-ref gen)))))
+
+          (quicksort-u64 keys)
+          (for i 0 1024
+            (body
+              (set! hash (mix hash (at keys i)))))))
+
+      hash))
+
+  (struct Event
+    (key u32)
+    (id u32))
+
+  (fn after (params (a Event) (b Event)) bool
+
+    (body
+      (or (> a.key b.key) (and (== a.key b.key) (> a.id b.id)))))
+
+  (instance order-events sort-by Event after)
+
+  (fn records (params) u64
+
+    (body
+      (let (mut rows) (type (array Event 4096)))
+      (let (mut gen) (type Generator (Generator 1)))
+      (let (mut hash) (type u64 0))
+      (for pass 0 16
+        (body
+          (for i 0 4096
+            (body
+              (set!
+                (at rows i)
+                (Event (u32 (& (next-u64 (mut-ref gen)) 4095)) (u32 i)))))
+
+          (order-events rows)
+          (for i 0 4096
+            (body
+              (set! hash
+                (mix hash (+ (* (u64 (at rows i key)) 4096) (at rows i id))))))))
+
+      hash))
+
+  (fn maps (params) u64
+
+    (body
+      (let (mut keys) (type (array u64 4096)))
+      (let (mut values) (type (array u64 4096)))
+      (let (mut states) (type (array u64 4096)))
+      (let (mut hash) (type u64 0))
+      (for round 0 32
+        (body
+          (let (mut table) (type Map (map-new keys values states)))
+          (for i 0 3072
+            (body
+              (assert (map-put (mut-ref table) (* i 2654435761) (+ i round)))))
+
+          (for i 0 1024
+            (body
+              (assert (map-delete (mut-ref table) (* (* i 3) 2654435761)))))
+
+          (for i 0 4096
+            (body
+              (let item (map-get (ref table) (* i 2654435761)))
+              (set! hash (mix hash (select item.found (+ item.value 1) (u64 0))))))))
+
+      hash))
+
+  (const Message
+    (array u8 16)
+    (items 84 105 109 101 58 32 0xc2 0xa3 0xe2 0x82 0xac 0xf0 0x90 0x8d 0x88 10))
+
+  (fn utf8 (params) u64
+
+    (body
+      (let (mut data) (type (array u8 4096)))
+      (for i 0 4096
+        (body
+          (set! (at data i) (at Message (% i 16)))))
+
+      (let (mut hash) (type u64 0))
+      (for pass 0 256
+        (body
+          (set! (at data 4095) (u8 pass))
+          (set! hash (mix hash (u64 (validate-utf8 data))))))
+
+      hash))
+
+  (fn pipeline (params) u64
+
+    (body
+      (let (mut data) (type (array u32 8192)))
+      (for i 0 8192
+        (body
+          (set! (at data i) (u32 (& (* i 39119) 8191)))))
+
+      (let (mut total) (type u64 0))
+      (for pass 0 128
+        (body
+          (let limit (u32 (* pass 64)))
+          (set! total
+            (filter-map-fold data total
+              (fn ((x u32)) (< x limit))
+              (fn ((x u32)) (* x 3))
+              (fn ((acc u64) (x u32)) (+ acc (u64 x)))))))
+
+      total))
+
+  (fn run (params (work Work)) u64
+
+    (body
+      (match work
+        (case Decode (body (return (json))))
+        (case Transfer (body (return (bytering))))
+        (case Integers (body (return (integers))))
+        (case Records (body (return (records))))
+        (case Table (body (return (maps))))
+        (case Text (body (return (utf8))))
+        (case Pipeline (body (return (pipeline)))))))
+
+  (fn check-result (params (name (slice u8)) (expected u64) (actual u64)) unit
+    (uses linux (read name))
+
+    (body
+      (when (!= expected actual)
+        (body
+          (assert (write-str 2 name))
+          (assert (write-str 2 ": expected 0x"))
+          (assert (write-hex 2 expected))
+          (assert (write-str 2 ", got 0x"))
+          (assert (write-hex 2 actual))
+          (assert (write-line 2 ""))
+          (let _ (exit-group 1))))
+      unit))
+
+  (fn median (params (work Work) (label (slice u8)) (expected u64)) u64
+    (uses linux (read label))
+
+    (body
+      (let (mut times) (type (array u64 5)))
+      (for pass 0 5
+        (body
+          (let start (linux-ns))
+          (let hash (run work))
+          (let stop (linux-ns))
+          (check-result label expected hash)
+          (assert (and (!= stop ClockFailed) (> stop start)))
+          (set! (at times pass) (- stop start))))
+
+      (quicksort-u64 times)
+      (at times 2)))
+
+  (fn measure
+    (params (work Work) (label (slice u8)) (units u64) (expected u64) (check bool)) unit
+    (uses linux (read label))
+
+    (body
+      (let warmup (run work))
+      (check-result label expected warmup)
+      (let ns (select check (u64 0) (median work label expected)))
+      (assert (write-str 1 "(workload "))
+      (assert (write-str 1 label))
+      (assert (write-str 1 " (checksum 0x"))
+      (assert (write-hex 1 warmup))
+      (assert (write-str 1 ")"))
+      (when (not check)
+        (body
+          (assert (write-str 1 " (median-ns "))
+          (assert (write-u64 1 ns))
+          (assert (write-str 1 ") (per-second "))
+          (assert (write-u64 1 (/ (* units 1000000000) ns)))
+          (assert (write-str 1 ")"))))
+      (assert (write-line 1 ")"))
+      unit))
+
+  (fn main (params) u64
+    (uses linux)
+
+    (body
+      (let check (and (== (argc) 2) (equal-bytes (argv 1) "--check")))
+      (when (and (not check) (!= (argc) 1)) (body (return 1)))
+      (measure Work.Decode "json-docs" 8192 0x1c6338d5f3cdc000 check)
+      (measure Work.Transfer "ring-bytes" 2097152 0x412eb5bed8c00000 check)
+      (measure Work.Integers "sort-u64-keys" 131072 0xa3644e1de6ad72bf check)
+      (measure Work.Records "sort-by-records" 65536 0x3f82aaa07fcac42e check)
+      (measure Work.Table "map-ops" 262144 0x784d7e04b1f77800 check)
+      (measure Work.Text "utf8-bytes" 1048576 0xfb287528ad87af80 check)
+      (measure Work.Pipeline "seq-items" 1048576 0xfcf61800 check)
+      0)))
