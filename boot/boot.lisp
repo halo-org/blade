@@ -141,7 +141,7 @@
 (define exported (vector 1024)) (define checked-imports #f)
 (define owners nil) (define functions nil) (define entry #f)
 (define addresses nil) (define calls nil)
-(define exports (lambda (m) (cdr (third m))))
+(define exports (lambda (m) (cdr (car (cdr (cdr m))))))
 ; Turn each module's export list into an assq set. Also index export names
 ; across all modules so projections need not scan every import.
 (define index-exports (lambda (xs)
@@ -175,7 +175,7 @@
   (if (if (assq (car d) '((fn) (struct) (enum))) (= (head (third d)) 'generic) (= (car d) 'instance))
     (fail "generic declarations require Direct" (second d)) nil)
   (if (= (car d) 'fn)
-    (set-cdr! (rest3 d) (implementation (cdr (rest3 d)))) nil)))
+    (begin (set! d (cdr (cdr (cdr d)))) (set-cdr! d (implementation (cdr d)))) nil)))
 (define prepare-module (lambda (m)
   (module-header m)
   (if (= (head (third m)) 'export) nil (error "expected export"))
@@ -262,7 +262,7 @@
     (if (assq t widths) t
       (if (pair? t)
         (if (assq (car t) '((struct) (enum))) t
-          (cons (car t) (cons (canonical (second t)) (rest2 t))))
+          (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t)))))
         (named-type t (find-name t)))))))
 (define member-type (lambda (t ft)
   (if (assq ft widths) ft (in-module (lookup t owners) (lambda () (canonical ft))))))
@@ -288,7 +288,7 @@
         (payload-align ty))))))
 (define padded (lambda (x a) (* a (/ (+ x (- a 1)) a))))
 (define arrange (lambda (t)
-  (if (= (head (third t)) 'layout) nil
+  (if (= (head (car (cdr (cdr t)))) 'layout) nil
     (let ((size 0) (align 1) (names nil) (fs (rest2 t)))
       (if (member t visiting) (fail "recursive struct" t) nil)
       (set! visiting (cons t visiting))
@@ -326,7 +326,7 @@
   (if (= t 'u64) 8 (if (symbol? t) (car (lookup t widths))
     (if (assq (car t) references) 8 (if (slice? t) 16
       (if (= (car t) 'array) (* (width (second t)) (third t))
-        (if (= (car t) 'struct) (begin (arrange t) (second (third t)))
+        (if (= (car t) 'struct) (begin (arrange t) (second (car (cdr (cdr t)))))
           (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
             (if p (second p) (width (third t)))) (fail "bad type" t))))))))))
 
@@ -567,7 +567,7 @@
       (pair (read (bytes-slice s 0 i)) (read (bytes-slice s (+ i 1) (length s))))
       (split-member s (- i 1))))))
 (define classify-member (lambda (form item)
-  (if (if item (= (third item) 'enum) #f) (cons 'tag (cdr form)) form)))
+  (if (if item (= (car (cdr (cdr item))) 'enum) #f) (cons 'tag (cdr form)) form)))
 (define resolve-member (lambda (x s cached)
   (if (if (pair? cached) (= (car cached) x) #f) nil
     (begin (set! cached (cons x (cons 'field (split-member s (- (length s) 1)))))
@@ -727,9 +727,12 @@
 (define push-int (lambda (n) (le (+ 0x68 (* n 256)) 5)))
 (define emit-int (lambda (n t emit) (if (small-int t n) (emit n t) #f)))
 (define emit-enum (lambda (t name emit)
-  (if (assq t unions) #f (emit-int (car (lookup name (rest3 t))) (third t) emit))))
+  (if (assq t unions) #f
+    (begin (set! t (cdr (cdr t))) ; underlying type followed by variants
+      (emit-int (car (lookup name (cdr t))) (car t) emit)))))
 (define emit-tag (lambda (m emit)
-  (if (= (car m) 'tag) (emit-enum (canonical (second m)) (third m) emit) #f)))
+  (if (= (car m) 'tag)
+    (begin (set! m (cdr m)) (emit-enum (canonical (car m)) (car (cdr m)) emit)) #f)))
 (define emit-constant (lambda (d emit)
   (if (= (car d) 'const) (emit-int (fourth d) (third d) emit) #f)))
 (define emit-dotted (lambda (x s emit)
@@ -827,10 +830,10 @@
 (define param-type (lambda (p) (set-car! (cdr p) (canonical (car (cdr p))))))
 (define signature (lambda (item)
   (set! active (car item))
-  (set! item (cdr item))
-  (set-car! (rest3 item) (canonical (fourth item)))
-  (if (= (head (third item)) 'params) (error "write ((name T) ...) or ()") nil)
-  (each param-type (third item))))
+  (set! item (cdr (cdr (cdr item)))) ; parameters, result type and body
+  (set-car! (cdr item) (canonical (car (cdr item))))
+  (if (= (head (car item)) 'params) (error "write ((name T) ...) or ()") nil)
+  (each param-type (car item))))
 ; Match each actual once. A whole word on the frame needs no conversion
 ; or intermediate accumulator, but a narrower local must be extended.
 ; Aggregate parameters, unlike local aggregates, already hold pointers.
@@ -1027,10 +1030,10 @@
   (if (null? init) (local key t (cleared (width t))) (bind-value key (typed t (car init))))))
 (define let-value (lambda (key v)
   (if (= (head v) 'type)
-    (typed-local (if (= (head key) 'mut) (second key) key) (canonical (second v)) (rest2 v))
+    (typed-local (if (= (head key) 'mut) (car (cdr key)) key)
+      (canonical (car (cdr v))) (cdr (cdr v)))
     (if (= key '_) (expr v)
-      (bind-value (if (= (head key) 'mut) (second key) key) (expr v))))))
-(stmt 'let (lambda (x) (set! x (cdr x)) (let-value (car x) (car (cdr x)))))
+      (bind-value (if (= (head key) 'mut) (car (cdr key)) key) (expr v))))))
 (install '(handle) no-effects) (stmt 'escape no-effects)
 (define increment? (lambda (k x)
   (if (pair? x) (if (= (car x) '+) (if (= (second x) k) (= (third x) 1) #f) #f) #f)))
@@ -1041,8 +1044,6 @@
     (if (if b (not (aggregate (car b))) #f)
       (begin (typed (car b) x) (offset 0x458948 (cdr b)))
       (write-value (address k) x)))))
-(stmt 'set! (lambda (x) (set! x (cdr x))
-  (assign (car x) (car (cdr x)) (if (symbol? (car x)) (assq (car x) env) #f))))
 ; LEAVE; RET or LEAVE; RET imm16. Count the hidden result pointer too.
 (define epilogue #f)
 (define cleanup (lambda (n)
@@ -1053,13 +1054,12 @@
   (if (if (pair? result-type) (aggregate result-type) #f)
     (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
   (packed epilogue)))
-(stmt 'return (lambda (x) (return-value (car (cdr x)))))
 (define else-body (lambda (x no end) (rel no) (block (fourth x)) (rel end)))
 (define branch-body (lambda (x no)
   (if (= (car x) 'when) (begin (sequence (cdr (cdr x))) (rel no))
     (begin (block (third x)) (else-body x no (jump 0xe9 1))))))
 (define branch (lambda (x) (branch-body x (branch-on (car (cdr x)) #f))))
-(stmt 'if branch) (stmt 'when branch)
+(stmt 'if branch)
 (stmt 'while (lambda (x) (set! held #f)
   (let ((top pc) (end (branch-on (second x) #f)))
     (sequence (rest2 x)) (back top) (rel end))))
@@ -1115,13 +1115,22 @@
   (if (assq k '((spec) (proof) (invariant) (decreases) (assert) (by))) prev
     (if tail (begin (return-value x) 'return)
       (if (if k (assq (expr x) '((unit) (never))) (= x 'unit)) 'unit (fail "unused call result" k))))))
-(define statement (lambda (x prev tail handler)
-  (if handler (begin ((cdr handler) x) (car handler))
-    (other-statement x prev tail (if (pair? x) (car x) #f)))))
+; The four frequent forms account for most statements. Branch on a
+; local symbol before searching the list of remaining handlers.
+(define statement (lambda (x prev tail k)
+  (if (= k 'let) (begin (let-value (car (cdr x)) (car (cdr (cdr x)))) k)
+    (if (= k 'when) (begin (branch x) k)
+      (if (= k 'return) (begin (return-value (car (cdr x))) k)
+        (if (= k 'set!)
+          (begin (set! x (cdr x))
+            (assign (car x) (car (cdr x)) (if (symbol? (car x)) (assq (car x) env) #f)) k)
+          (slow-statement x prev tail k (assq k statements))))))))
+(define slow-statement (lambda (x prev tail k handler)
+  (if handler (begin ((cdr handler) x) k) (other-statement x prev tail k))))
 (define body (lambda (xs prev outer)
   (if (null? xs) (= prev 'return)
     (body (cdr xs) (statement (car xs) prev (if outer (null? (cdr xs)) #f)
-      (if (pair? (car xs)) (assq (car (car xs)) statements) #f)) outer))))
+      (if (pair? (car xs)) (car (car xs)) #f)) outer))))
 (define restore-env (lambda (saved result) (set! env saved) result))
 (define sequence (lambda (xs)
   (if (null? xs) (error "missing statement")
@@ -1134,18 +1143,19 @@
   (if (null? xs) base
     (begin (set! base (params (cdr xs) base))
       (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
-(define emit-body (lambda (d size)
-  (if (body (cdr (rest3 d)) #f #t) nil (begin (le 0xc031 2) (packed epilogue)))
+(define emit-body (lambda (result size)
+  (if (body (cdr result) #f #t) nil (begin (le 0xc031 2) (packed epilogue)))
   (patch size frame-size)
   ; Only the signature is needed for later calls. Drop the lowered body
   ; so a collection does not copy it along with the remaining syntax.
-  (set-cdr! (rest3 d) nil)))
+  (set-cdr! result nil)))
 (define emit-function (lambda (item d)
   (set! active (car item)) (set! env nil) (set! frame-size 0) (set! bounds-site #f)
   (set! addresses (bind item pc addresses))
-  (set! result-type (fourth d))
-  (cleanup (- (params (third d) (if (aggregate result-type) 24 16)) 16))
-  (le 0xec8148e5894855 7) (emit-body d (hole))))
+  (set! d (cdr (cdr d))) ; skip the function head and name
+  (set! result-type (car (cdr d)))
+  (cleanup (- (params (car d) (if (aggregate result-type) 24 16)) 16))
+  (le 0xec8148e5894855 7) (emit-body (cdr d) (hole))))
 (define function (lambda (item) (emit-function item (cdr item))))
 (define startup (lambda ()
   (if (not entry) (error "missing main") nil)
