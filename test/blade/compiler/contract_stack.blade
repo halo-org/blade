@@ -44,7 +44,9 @@
     (root bool)
     (previous u64)
     (memo u64)
-    (busy bool))
+    (busy bool)
+    (cleanup u64)
+    (has-ret bool))
 
   (struct Graph
     (ops (mut-slice Op))
@@ -138,7 +140,7 @@
       (let (mut n)
         (type u64
           (add table 0 0
-            "4889e5 488b08 0fb60401 0fb70441 8b0481 488b04c1 488b00 8b00 486300 0fb600 0fb700 480fbe00 480fbf00 8807 668907 8907 488907")))
+            "4889e5 488b08 8b08 48890f 890f 31c9 488908 8908 48ffc0 48ffc8 0fb60401 0fb70441 8b0481 488b04c1 488b00 8b00 486300 0fb600 0fb700 480fbe00 480fbf00 8807 668907 8907 488907")))
       (set! n
         (add table n 0
           "0fb6c0 0fb7c0 89c0 4863c0 480fbec0 480fbfc0 4889c7 4889c6 4889c1 4889c2 4889d0 4889d6 4889f2 488b5008 488d4108 488d0441 488d0481 488d04c1 f3a4 f3aa f30f6f00 f30f7f07 660fefc0 f30f7f00"))
@@ -150,10 +152,10 @@
           "0f92c0 0f93c0 0f94c0 0f95c0 0f96c0 0f97c0 0f9cc0 0f9dc0 0f9ec0 0f9fc0 31c0 31d2 31ff 4531c9 0f05 498b07 493b07 498b44c708 48ffc2 803c1000 f7d0 89c1 d3c8 d3c0"))
       (set! n
         (add table n 1
-          "48c1e0 48c1e8 48c1f8 f30f6f48 f30f7f4f f30f7f40 4883f9 4883f8 4883c0 486bc0 486bc9 486bd2 0fb645 0fb745 480fbe45 480fbf45 8b45 486345 0fb640 0fb740 480fbe40 480fbf40 8b40 486340 488b40 488d45 488d7d 488b45 488b4d 488945 488955 483b45 48ff45"))
+          "48c1e0 48c1e8 48c1f8 f30f6f48 f30f7f4f f30f7f40 4883f9 4883f8 4883c0 4883e0 4883c8 4883f0 8b50 8957 8948 486bc0 486bc9 486bd2 0fb645 0fb745 480fbe45 480fbf45 8b45 486345 0fb640 0fb740 480fbe40 480fbf40 8b40 486340 488b40 488d45 488d7d 488b45 488b4d 488945 488955 483b45 48ff45"))
       (set! n
         (add table n 4
-          "b8 b9 ba c700 48c700 41ba 49c7c0 48c7c2 488d85 488dbd 488985 488995 488b85 488b8d 483b85 48ff85 4869c0 4869c9 4869d2 0fb685 0fb785 480fbe85 480fbf85 8b85 486385 0fb680 0fb780 480fbe80 480fbf80 8b80 486380 488b80 4881c0 4881f8 483d"))
+          "b8 b9 ba c700 48c700 41ba 49c7c0 48c7c2 488d85 488dbd 488985 488995 488b85 488b8d 483b85 48ff85 4869c0 4869c9 4869d2 0fb685 0fb785 480fbe85 480fbf85 8b85 486385 0fb680 0fb780 480fbe80 480fbf80 8b80 486380 488b80 4881c0 4881f8 4805 4825 480d 4835 483d"))
       (return (add table n 8 "48b8"))))
 
   (fn target (params (after u64) (disp u64) (modulus u64)) u64
@@ -200,6 +202,14 @@
           (return (Op (select (== triple 0xec8148) Push Pop) (+ pc 7) n 0 0))))
       (when (== b 0xc9) (body (return (Op Leave (+ pc 1) 0 0 0))))
       (when (== b 0xc3) (body (return (Op Ret (+ pc 1) 0 0 0))))
+      (when (== b 0xc2)
+        (body
+          (let n (& (>> w 8) 65535))
+          (need (== (% n 8) 0) "invalid ret cleanup")
+          (return (Op Ret (+ pc 3) n 0 0))))
+      (when (== b 0xeb)
+        (body
+          (return (Op Jump (+ pc 2) (target (+ pc 2) (>> pair 8) 256) 0 0))))
       (when (or (== b 0xe8) (== b 0xe9))
         (body
           (let dest (target (+ pc 5) (& (>> w 8) 0xffffffff) 0x100000000))
@@ -229,12 +239,12 @@
 
   (fn index-image (params (image (slice u8)) (g (ref Graph))) unit
     (uses linux (read image) (write g))
-    (bounds (stack 32768) (heap 4096) (steps 1099511627776))
+    (bounds (stack 32768) (heap 4800) (steps 1099511627776))
 
     (body
       (header image)
-      (let scratch (view-as Encoding (mmap 3840)))
-      (need (== (len scratch) 160) "decode table")
+      (let scratch (view-as Encoding (mmap 4800)))
+      (need (== (len scratch) 200) "decode table")
       (let table (window scratch 0 (encodings scratch)))
       (let fs g.frames)
       (let ops g.ops)
@@ -254,16 +264,26 @@
               (set! op.label left)
               (set! left (- left 1))
               (set! (at fs left start) pc)))
+          (when (== op.tag Ret)
+            (body
+              (need (< left (len fs)) "return before function")
+              (let cur (ref (at fs left)))
+              (if cur.has-ret
+                (body
+                  (need (== cur.cleanup op.arg) "inconsistent ret cleanup"))
+                (body
+                  (set! cur.cleanup op.arg)
+                  (set! cur.has-ret true)))))
           (set! (at ops pc) op)
           (let (mut next) (type u64 op.after))
           (need (<= next size) "truncated instruction")
-          (when (and (== op.tag Jump) (<= (+ pc 21) size))
+          (when (and (== op.tag Jump) (<= (+ next 16) size))
             (body
-              (when (== (le image next 8) (+ 0x400015 pc))
+              (when (== (le image next 8) (+ 0x400010 next))
                 (body
                   (let bytes (le image (+ next 8) 8))
-                  (need (< bytes (- size (+ pc 21))) "string bounds")
-                  (set! next (+ (+ pc 22) bytes))
+                  (need (< bytes (- size (+ next 16))) "string bounds")
+                  (set! next (+ (+ next 17) bytes))
                   (need
                     (and (== next op.arg) (== (at image (- next 1)) 0))
                     "string descriptor")))))
@@ -362,7 +382,13 @@
             (body
               (need (>= depth (+ op.arg 8)) "stack underflow")
               (set! depth (- depth op.arg))))
-          (when (== op.tag Invoke) (body (site g f d op.arg depth)))
+          (when (== op.tag Invoke)
+            (body
+              (site g f d op.arg depth)
+              (let callee-label (at g.ops op.arg label))
+              (let cleanup (at g.frames (- callee-label 1) cleanup))
+              (need (>= depth (+ cleanup 8)) "stack underflow")
+              (set! depth (- depth cleanup))))
           (when (or (== op.tag Branch) (== op.tag Jump))
             (body
               (when (!= op.arg 137) (body (enqueue g f op.arg depth)))))
@@ -526,7 +552,7 @@
     (body
       (let n (len image))
       (let ops (view-as Op (mmap (* n 40))))
-      (let fs (view-as Frame (mmap (* (len ds) 72))))
+      (let fs (view-as Frame (mmap (* (len ds) 88))))
       (let edges (view-as Edge (mmap (* 24 (+ 1 (/ n 5))))))
       (let pending (view-as u64 (mmap (* n 8))))
       (need (and (== (len ops) n) (== (len pending) n)) "instruction buffers")
