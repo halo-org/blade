@@ -175,6 +175,30 @@ def check_programs(vm, temp):
     check_emit(vm, temp)
 
 
+def check_tail_frames(vm, temp):
+    # Grow a one-argument frame over the source, then shrink it to just
+    # the closure. At arity 255 the move must copy 256 full-width words.
+    source = temp / 'tail.lisp'
+    check = program_checker(vm, source)
+    for n in (0, 1, 2, 7, 31, 127, 128, 254, 255):
+        params = [f'p{i}' for i in range(n)]
+        values = [str((-1)**i * (2**59 + i * (2**32 + 1))) for i in range(n)]
+        args = values.copy()
+        if n:
+            args[n // 2] = "(cons 'live 73)"
+            values[n // 2] = '(live . 73)'
+        body = ' '.join(f'(print {p})' for p in params)
+        check(f"""(define finish (lambda (result) (lambda () (gc) result)))
+            (define make (lambda (done) (lambda ({' '.join(params)}) (gc) {body} (done))))
+            (define wide (make (finish 42)))
+            (define forward (lambda (go) (go {' '.join(args)})))
+            (print (forward wide))""", '\n'.join(values + ['42', '']))
+        if n == 255:
+            source.write_text(f"""(define wide (lambda ({' '.join(params)}) 0))
+                (define forward (lambda () (wide {' '.join(args[:-1])}))) (forward)""")
+            reject(vm, 'wrong arity', source)
+
+
 def check_read_file(vm, temp):
     source = temp / 'reader.lisp'
     data = temp / 'source'
@@ -478,7 +502,7 @@ def test(temp):
     ns = median_ns(11, vm, build, temp)
     print(f'bootstrap_hex0_asm0_lisp0_ms={ns / 1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
-    assert vm.stat().st_size < 7200
+    assert vm.stat().st_size < 6850
     asm = SOURCE.read_bytes()
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
@@ -487,6 +511,7 @@ def test(temp):
     for exe in (vm, tiny):
         read_exe(exe)
         check_programs(exe, temp)
+        check_tail_frames(exe, temp)
         check_read_file(exe, temp)
         extensions(exe, temp)
     check_blade(vm, temp)
