@@ -151,6 +151,21 @@
 
       (return unit)))
 
+  (struct Transfer
+    (frame FrameState)
+    (plan FramePlan))
+
+  (fn transfer
+    (params (start FrameState) (event FrameEvent) (input (slice u8)) (count u64))
+    Transfer
+    (uses (read start input))
+    (bounds (stack 1024) (steps 8192))
+
+    (body
+      (let (mut frame) (type FrameState start))
+      (let plan (frame-step (mut-ref frame) event input count))
+      (return (Transfer frame plan))))
+
   (fn wire (params (t (ref Trial)) (m Message)) Message
     (uses (write t) (read m))
     (bounds (stack 4096) (steps 1000000))
@@ -175,36 +190,41 @@
       (check t (and (== sent.used 13) (== debited.tx 54)) BadCredit)
       (let split (+ 4 (draw t 10)))
       (event t (+ 16 m.kind) split)
-      (let first (frame-step (ref t.frame) FrameEvent.Input (window buf 0 split) 0))
-      (let wait (frame-step (ref t.frame) FrameEvent.Again "" 0))
+      (let first (transfer t.frame FrameEvent.Input (window buf 0 split) 0))
+      (let wait (transfer first.frame FrameEvent.Again "" 0))
       (check t
         (and
-          (== first.consumed split)
-          (== wait.action FrameAction.Read)
-          (== wait.start split)) FrameLeak)
-      (when (!= t.fault 0) (body (return m)))
+          (== first.plan.consumed split)
+          (== wait.plan.action FrameAction.Read)
+          (== wait.plan.start split)) FrameLeak)
+      (when (!= t.fault 0)
+        (body
+          (set! t.frame wait.frame)
+          (return m)))
       (let second
-        (frame-step (ref t.frame) FrameEvent.Input (window buf split (- 14 split)) 0))
+        (transfer wait.frame FrameEvent.Input (window buf split (- 14 split)) 0))
       (check t
         (and
-          (== second.action FrameAction.Write)
-          (== second.start 0)
-          (== second.end 14)) FrameLeak)
+          (== second.plan.action FrameAction.Write)
+          (== second.plan.start 0)
+          (== second.plan.end 14)) FrameLeak)
       (let (mut forwarded) (type (array u8 14)))
       (for i 0 14
         (body
-          (set! (at forwarded i) (at t.frame.data i))))
+          (set! (at forwarded i) (at second.frame.data i))))
 
       (let start (mux-step (ref t.rx) (window forwarded 1 (- split 1))))
       (let before (mux-stream (ref t.rx) id))
       (check t (and (== start.status MuxStatus.NeedInput) (== before.rx 64)) BadCredit)
-      (let partial (frame-step (ref t.frame) FrameEvent.Sent "" split))
+      (let partial (transfer second.frame FrameEvent.Sent "" split))
       (let received (mux-step (ref t.rx) (window forwarded split (- 14 split))))
-      (let end (frame-step (ref t.frame) FrameEvent.Sent "" (- 14 split)))
+      (let end (transfer partial.frame FrameEvent.Sent "" (- 14 split)))
+      (set! t.frame end.frame)
       (let drained (and (== t.frame.have 0) (== t.frame.sent 0)))
       (check t
-        (and (== partial.start split) (== end.action FrameAction.Read) drained)
-        FrameLeak)
+        (and
+          (== partial.plan.start split)
+          (== end.plan.action FrameAction.Read) drained) FrameLeak)
       (let after (mux-stream (ref t.rx) id))
       (let buffered (mux-buffered (ref t.rx)))
       (check t
