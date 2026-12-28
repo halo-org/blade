@@ -2,8 +2,8 @@
   (export build-core Portable)
   (import DirectAudit DirectFragments DirectImage DirectMatch DirectRegisters
     DirectProviders DirectQuery DirectSources DirectContext DirectEffects DirectGenerics
-    DirectProof DirectResources Arena Cache Check Diag Elf64 Fmt Lex Manifest Mir
-    Normalize Parse RelOpt Session TVal Vcgen X64)
+    DirectLoans DirectProof DirectResources Arena Cache Check Diag Elf64 Fmt Lex
+    Manifest Mir Normalize Parse RelOpt Session TVal Vcgen X64)
 
   (fn write-prim ((c (ref Driver)) (t u64)) unit
     (uses linux (read c))
@@ -727,6 +727,7 @@
       (return t))
     (when (and (descriptor t) (== (elem t) (elem from)))
       (when (== (shape from) 4)
+        (when (and (== (shape t) 3) (shared-source c id)) (die c id 43))
         (let _ (pack c id (unpack c id from false)))
         (return t))
       (when (and (== (shape t) 2) (descriptor from)) (return t)))
@@ -783,6 +784,40 @@
     (when (== t 1) (return (== (kind c v) Tok.False)))
     (return (and (>= t 2) (<= t 9) (== (kind c v) Tok.Integer) (== (number c v) 0))))
 
+  (const SharedPlace u32 0x10000000)
+
+  (fn shared-source ((c (ref Driver)) (id u64)) bool
+    (uses (read c))
+    (bounds (stack 112) (steps 67108864))
+
+    (let end (next c id))
+    (while (< id end)
+      (decreases (- end id))
+      (let k (kind c id))
+      (when (!= (& (at c.nodes id flat) SharedPlace) 0) (return true))
+      (when (== k Tok.Name)
+        (let i (find-slot c id))
+        (return (and (!= i 0) (at c.locals (- i 1) shared))))
+      (when (not (or (== k Tok.Ref) (== k Tok.At) (== k Tok.Field))) (return false))
+      (set! id (+ id 1)))
+
+    (return false))
+
+  (fn mark-shared ((c (ref Driver)) (id u64)) unit
+    (uses (write c))
+    (bounds (stack 32) (steps 64))
+
+    (set! (at c.nodes id flat) (| (at c.nodes id flat) SharedPlace))
+    (return unit))
+
+  (fn view-type ((c (ref Driver)) (source u64) (base u64) (packed u64)) u64
+    (uses (read c))
+    (bounds (stack 144) (steps 134217728))
+
+    (when (or (== (shape base) 2) (shared-source c source))
+      (return (+ 0x200000 (elem packed))))
+    (return packed))
+
   (fn initialize ((c (ref Driver)) (id u64) (t u64) (init u64)) unit
     (uses (write c))
     (bounds (stack 1352) (steps 140737488355328))
@@ -793,9 +828,8 @@
       (when (== r 0) (set! r (inherit-home c id))))
     (let o c.out)
     (let (mut pos) (type u64 0))
-    (let zero (== init 0))
     (when (or (== r 0) (aggregate-value t))
-      (if zero
+      (if (== init 0)
         (body
           (let n (type-width c t))
           (set! pos (reserve c n))
@@ -825,11 +859,13 @@
         (body
           (address o pos))
         (body
-          (when zero (literal c 0))))
+          (when (== init 0) (literal c 0))))
       (mov o r 0)
       (when (== (machine-policy c c.current) 0) (set! c.held-word (| (<< o.used 32) r)))
       (activate c r))
+    (let shared (and (== (shape t) 1) (shared-source c init)))
     (local c id t (| pos (<< r 32)))
+    (set! (at c.locals (- c.top 1) shared) shared)
     (return unit))
 
   (fn read-location ((c (ref Driver)) (id u64) (value bool) (reg u64) (project bool))
@@ -1019,6 +1055,8 @@
             (set! t (field-slot c id t key (or value (< i (len s)))))))
         (set! start (+ i 1))))
 
+    (set! root (find-slot c root))
+    (when (and (!= root 0) (at c.locals (- root 1) shared)) (mark-shared c id))
     (return t))
 
   (fn index-first ((c (ref Driver)) (base u64) (idx u64)) bool
@@ -1339,6 +1377,7 @@
     (let ix (find-slot c name))
     (when (== ix 0) (return 0))
     (let record (ref (at c.locals (- ix 1))))
+    (when record.shared (return 0))
     (let r (>> record.pos 32))
     (let ty record.ty)
     (when (or (== r 0) (or (!= (shape ty) 1) (< (elem ty) 256))) (return 0))
@@ -1430,6 +1469,7 @@
         (let _ (location c base true))))
     (when (!= (read-location c idx true 8 false) 5) (die c id 8))
     (let item (elem t))
+    (when (== (shape t) 2) (mark-shared c id))
     (scaled-address c item (not writing))
     (return item))
 
@@ -1575,7 +1615,9 @@
     (when (== ty 0) (set! ty (expression c base)))
     (when (== k 29) (return (field-slot c id ty idx reading)))
     (when (and (!= k Tok.At) (!= k Tok.Put)) (die c id 26))
-    (when (and (== k Tok.Put) (== (shape ty) 2)) (die c base 43))
+    (when (== (shape ty) 2)
+      (when (== k Tok.Put) (die c base 43))
+      (mark-shared c id))
     (when (literal-offset c id ty idx reading 0 0) (return (elem ty)))
     (let short (or (and early (not c.tuned)) (reg-index c ty idx)))
     (let (mut item) (type u64 (elem ty)))
@@ -3493,6 +3535,12 @@
       (decreases (- ret p))
       (when (>= arg end) (die-arity c id d 31 0 end))
       (argument c arg (emission-type c (+ p 1)))
+      (when
+        (and
+          (== (kind c (+ p 1)) Tok.Ref)
+          (shared-source c arg)
+          (== (declared-mode c (slot c d Tok.Uses) p) LoanMode.Write))
+        (die c arg 43))
       (prefix-push c 1)
       (set! arg (next c arg))
       (set! p (next c p))
@@ -3854,13 +3902,16 @@
       (when (!= other-ty ty)
         (die-type c (next c b) 21 "'select' branch type mismatch" ty other-ty))
       (bind o done)
+      (when
+        (and (== (shape ty) 1) (or (shared-source c b) (shared-source c (next c b))))
+        (mark-shared c id))
       (return ty))
     (when (equal s "ref-window")
       (arity c id end 1)
       (let ty (expression c a))
       (when (!= (shape ty) 1) (die c a 44))
       (le o 0x1ba 5)
-      (return (pack c id (elem ty))))
+      (return (view-type c a ty (pack c id (elem ty)))))
     (when (or (== (kind c id) Tok.Case) (equal s "is") (equal s "payload"))
       (arity c id end 2)
       (return (variant c (expression c a) b (equal s "is"))))
@@ -3879,8 +3930,7 @@
       (le o (type-width c ty) 4)
       (le o 0x58c28948f1f748 7)
       (let packed (pack c id ty))
-      (when (== (shape base) 2) (return (+ 0x200000 ty)))
-      (return packed))
+      (return (view-type c b base packed)))
     (when (equal s "window")
       (arity c id end 3)
       (let base (expression c a))
@@ -3899,8 +3949,7 @@
       (trap-edge c 0x820f)
       (advance o (type-width c item) c.tuned)
       (let packed (pack c id item))
-      (when (== (shape base) 2) (return base))
-      (return packed))
+      (return (view-type c a base packed)))
     (when (and c.web (ambient s)) (die c id 46))
     (when (equal s "argc")
       (arity c id end 0)
@@ -4011,7 +4060,9 @@
         (body
           (set! result-type (expression c i))
           (when c.matches
-            (set! (at c.nodes id flat) (| 0x40000000 (nominal-value c i result-type)))))
+            (set! (at c.nodes id flat) (| 0x40000000 (nominal-value c i result-type))))
+          (when (and (== (shape result-type) 1) (shared-source c i))
+            (mark-shared c id)))
         (body
           (statement c i)
           (when
@@ -4121,6 +4172,7 @@
       (when (== left 14) (set! first second))
       (when (or (== first second) (== right 14))
         (set! (at c.nodes id flat) (| 0x40000000 first))))
+    (when (or (shared-source c yes) (shared-source c no)) (mark-shared c id))
     (when (== left 11) (return (join-value c yes left no right)))
     (return (join-value c no right yes left)))
 
@@ -4130,7 +4182,6 @@
     (bounds (stack 196888) (steps 288230376151711744))
 
     (let k (expression-kind c id))
-    (let o c.out)
     (let a (+ id 1))
     (when (== k Tok.If) (return (value-if c id)))
     (when (== k Tok.Body) (return (value-block c id)))
@@ -4141,7 +4192,7 @@
       (when (or (> answer 11) (== answer 0))
         (fx-error c id a "escape requires a scalar or unit handle result"))
       (set! dest.answer answer)
-      (bind-chain o dest.jumps false)
+      (bind-chain c.out dest.jumps false)
       (return answer))
     (when (== k Tok.Name)
       (when (== (at c.symbol id) c.unit-name)
@@ -4184,21 +4235,22 @@
       (when (and c.release (membership c id)) (return 1))
       (condition c a)
       (trace-point c id)
-      (let (mut op) (type u64 (normalize-bool o (expression-kind c a) true)))
+      (let (mut op) (type u64 (normalize-bool c.out (expression-kind c a) true)))
       (when (== k Tok.And) (set! op (^ op 1)))
       (let skip (jump c (| 0x800f (<< op 8))))
       (condition c (next c a))
-      (let _ (normalize-bool o (expression-kind c (next c a)) false))
-      (bind o skip)
-      (le o 0xc0b60f 3)
+      (let _ (normalize-bool c.out (expression-kind c (next c a)) false))
+      (bind c.out skip)
+      (le c.out 0xc0b60f 3)
       (return 1))
     (when (== k Tok.Not)
       (condition c a)
       (test-boolean c)
-      (return (flag o 0x94)))
+      (return (flag c.out 0x94)))
     (when (== k Tok.Ref)
+      (let item (place c a false))
       (when (exclusive-ref c id) (writable-place c a false))
-      (return (+ 0x100000 (place c a false))))
+      (return (+ 0x100000 item)))
     (when (or (== k Tok.At) (== k Tok.Field)) (return (place c id true)))
     (when (== k Tok.Len)
       (let t (expression c a))
@@ -4206,9 +4258,9 @@
         (literal c (>> t 24))
         (return 5))
       (when (not (descriptor t)) (die-slice c a t))
-      (le o 0x08408b48 4)
+      (le c.out 0x08408b48 4)
       (return 5))
-    (when (== k Tok.On) (return (flag o (match-cc c id))))
+    (when (== k Tok.On) (return (flag c.out (match-cc c id))))
     (when (== k Tok.Case) (return (apply c id (next c id))))
     (when (== k Tok.Head)
       (when c.tuned
@@ -4224,7 +4276,7 @@
         (set! mask 0))
       (when (!= mask 0) (spill-call c mask))
       (let t (apply c id (next c id)))
-      (when (!= mask 0) (preserve o mask true))
+      (when (!= mask 0) (preserve c.out mask true))
       (return t))
     (die c id 39)
     (return 0))
@@ -4323,6 +4375,7 @@
     (let (mut root) (type u64 id))
     (while (or (== (kind c root) Tok.At) (== (kind c root) Tok.Field))
       (decreases (- (next c id) root))
+      (when (!= (& (at c.nodes root flat) SharedPlace) 0) (die c (+ root 1) 43))
       (set! root (+ root 1)))
 
     (when (!= (kind c root) Tok.Name) (return unit))
@@ -4341,6 +4394,7 @@
       (set! index (find-slot c key)))
     (when (== index 0) (return unit))
     (let local (ref (at c.locals (- index 1))))
+    (when (and (not whole) local.shared) (die c root 43))
     (when (and (not whole) (or (== (shape local.ty) 1) (descriptor local.ty)))
       (return unit))
     (when
@@ -5777,8 +5831,14 @@
       (when c.matches (set! (at c.locals (- c.top 1) nominal) (nominal-type c b)))
       (return unit))
     (when (== k Tok.Set)
-      (writable-place c a true)
       (assign c a b)
+      (writable-place c a true)
+      (when
+        (and
+          (== (shape (local-type c a)) 1)
+          (shared-source c b)
+          (not (shared-source c a)))
+        (die c b 43))
       (return unit))
     (when (== k Tok.Put)
       (let t (place c id false))
@@ -5912,6 +5972,7 @@
               (let _ (expression c stop))
               (set! limit (stash c 5))))))
       (local c a 5 pos)
+      (set! (at c.locals (- c.top 1) shared) false)
       (let (mut edge) (type u64 0))
       (when
         (and c.tuned (!= limit 0) (== c.loop-id id) (== (machine-policy c c.current) 0))
@@ -6265,6 +6326,7 @@
     (while (< p ret)
       (decreases (- ret p))
       (local c p (emission-type c (+ p 1)) 0)
+      (set! (at c.locals (- c.top 1) shared) false)
       (when c.matches (set! (at c.locals (- c.top 1) nominal) (nominal-type c (+ p 1))))
       (set! p (next c p)))
 
