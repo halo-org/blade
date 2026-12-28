@@ -154,7 +154,8 @@ native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/nati
 	    $(BUILD)/native-clang - $(NATIVE_IMAGES); \
 	    $(BUILD)/native-san - $(NATIVE_IMAGES); \
 	    for bad in $$dir/*; do \
-	        reject native-structure $$bad --native; \
+	        case $$bad in */incomplete-*) reason=elf;; *) reason=native-structure;; esac; \
+	        reject $$reason $$bad --native; \
 	        for c in blade1 blade_rel; do \
 	            rc=0; $(COMPILER)/$$c verify $$bad >/dev/null 2>&1 || rc=$$?; \
 	            test $$rc = 8 || { echo "unexpected $$c verify for $$bad: $$rc"; exit 1; }; \

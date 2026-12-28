@@ -457,7 +457,7 @@ def register_manifest(tmp):
     registers = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
     allowed = [i for i, reg in enumerate(registers) if reg != 'rsp']
     mismatches = 0
-    for size in (1, 2):
+    for size in (1, 2, 3):
         for group in combinations(allowed, size):
             mask = sum(1 << i for i in group)
             witness = tmp/f'labels-{mask}.bin'
@@ -467,11 +467,13 @@ def register_manifest(tmp):
             match = '--manifest='+str(witness)
             reordered = ['--secrets='+name for name in reversed(names)]
             assert 'trust=matched' in audit(path, *reordered, match)[0]
-            # Both removing the sole label and replacing a pair with its
-            # lower-numbered member must invalidate the old policy.
-            audit(path, *reordered[1:], match, error='manifest-mismatch')
-            mismatches += 1
-    assert mismatches == 120
+            # Each label must participate in matching the saved policy,
+            # regardless of its position or how the flags were grouped.
+            for i in range(size):
+                subset = reordered[:i] + reordered[i+1:]
+                audit(path, *subset, match, error='manifest-mismatch')
+                mismatches += 1
+    assert mismatches == 1590
     print(f'register_policy_mismatches={mismatches}')
     return mismatches
 
@@ -782,7 +784,7 @@ def integrity(tmp, seed_rejections):
     attempts += 16*3 + 15 + 16*16
     rejected += region_manifest(tmp)
     assert attempts == rejected
-    attempts += 15 + 15*14//2
+    attempts += 15 + 15*14 + 15*14*13//2
     rejected += register_manifest(tmp)
     assert attempts == rejected
     attempts += 9*8*2

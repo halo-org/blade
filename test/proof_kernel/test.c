@@ -403,8 +403,26 @@ static void check_length_instances(void) {
         BAD_FIELDS(g,p,EDIT(p[4],other),EDIT(p[5],other),EDIT(p[5],5),
                    EDIT(g.obj[12].symbol,actual),EDIT(g.obj[13].symbol,6),
                    EDIT(g.obj[13].arg,7),EDIT(g.obj[15].arg,7),EDIT(g.obj[16].arg,10));
+
+        /* Instantiate the other list with the same value. Both sides
+           now contain the shared tail xs ++ xs. Its length is one less
+           than the length after prepending an element, even for xs=[]. */
+        g.objects=22;
+        g.obj[17]=(Object){CAT,actual,actual};
+        g.obj[18]=(Object){CONS,5,17};
+        g.obj[19]=(Object){LEN,0,18};
+        g.obj[20]=(Object){LEN,0,17};
+        g.obj[21]=(Object){SUCC,0,20};
+        g.atoms=4;
+        g.atom[2]=(Atom)E(19,21);
+        g.atom[3]=(Atom)E(21,19);
+        g.goal=(Clause){POS(3),0};
+        uint8_t both[]={DEF,0,INST,1,formal,actual,INST,2,other,actual,SYM,3};
+        CHECK(VERIFY(g,both)==4);
+        g.atom[3]=(Atom)E(20,19);
+        REJECT(g,both);
     }
-    CHECK(valid==60 && negatives-before==8*valid);
+    CHECK(valid==60 && negatives-before==9*valid);
 }
 
 /* Instantiate x in a DAG of repeated x+x or xs++xs expressions. Each
@@ -816,6 +834,64 @@ static int satisfied(const Atom *a, const int *point, int negated) {
     int64_t value=a->linear[0];
     for (unsigned i=1; i<=2*DIM; ++i) value+=(int64_t)a->linear[i]*point[i];
     return negated ? value<0 : value>=0;
+}
+
+/* The least point satisfying x >= t, y >= x+d, z >= y+e lies exactly
+   on the excluded endpoint z < t+d+e. Relax each bound in turn and
+   exhibit an integer solution before asking about the same deduction. */
+static void check_three_coordinates(void) {
+    const int scales[][4]={{2,3,5,7},{1,3,5,255}};
+    const int offsets[]={-128,0,127};
+    /* Keep room for two offsets and a one-unit change in either sign. */
+    const int starts[]={INT32_MIN/255+257,0,INT32_MAX/255-257};
+    size_t valid=0, before=negatives;
+    for (size_t row=0; row<COUNT(scales); ++row)
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=1; y<=2*DIM; ++y) if (y!=x)
+    for (unsigned z=1; z<=2*DIM; ++z) if (z!=x && z!=y)
+    for (size_t i=0; i<COUNT(starts); ++i)
+    for (size_t j=0; j<COUNT(offsets); ++j)
+    for (size_t k=0; k<COUNT(offsets); ++k)
+    for (unsigned signs=0; signs<16; ++signs) {
+        const int *a=scales[row];
+        int t=starts[i], d=offsets[j], e=offsets[k];
+        int common=row ? 255 : 210;
+        Goal g={.atoms=4, .hyps=4,
+                .atom={GE(-a[0]*t),GE(-a[1]*d),GE(-a[2]*e),GE(a[3]*(t+d+e)-1)}};
+        g.atom[0].linear[x]=a[0];
+        g.atom[1].linear[x]=-a[1];
+        g.atom[1].linear[y]=a[1];
+        g.atom[2].linear[y]=-a[2];
+        g.atom[2].linear[z]=a[2];
+        g.atom[3].linear[z]=-a[3];
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,HYP,3,FARKAS,FALSE,4,
+                     common/a[0],common/a[1],common/a[2],common/a[3]};
+        for (unsigned n=0; n<4; ++n) {
+            g.hyp[n].pos=POS(n);
+            if (signs & POS(n)) {
+                g.hyp[n]=(Clause){0,POS(n)};
+                for (unsigned b=0; b<=2*DIM; ++b) g.atom[n].linear[b]*=-1;
+                --g.atom[n].linear[0];
+            }
+        }
+        CHECK(VERIFY(g,p)==5);
+        ++valid;
+        for (unsigned n=0; n<4; ++n) {
+            int point[2*DIM+1]={0};
+            point[x]=t-(n==0);
+            point[y]=t+d-(n<=1);
+            point[z]=t+d+e-(n<=2);
+            int change=(g.hyp[n].neg ? -1 : 1)*(n==3 ? 1 : a[n]);
+            CHECK(!satisfied(&g.atom[n],point,g.hyp[n].neg));
+            g.atom[n].linear[0]+=change;
+            for (unsigned m=0; m<4; ++m)
+                CHECK(satisfied(&g.atom[m],point,g.hyp[m].neg));
+            REJECT(g,p);
+            g.atom[n].linear[0]-=change;
+        }
+    }
+    CHECK(valid==103680 && negatives-before==4*valid);
+    printf("coordinate_chains=%zu feasible_neighbors=%zu\n",valid,negatives-before);
 }
 
 /* Transfer a fixed amount between three counters. In coordinates measured
@@ -1718,6 +1794,8 @@ int main(int argc, char **argv) {
     CHECK(negatives >= 1200000);
     check_three_way_rup();
     CHECK(negatives >= 1500000);
+    check_three_coordinates();
+    CHECK(negatives >= 1900000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

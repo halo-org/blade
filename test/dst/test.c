@@ -926,6 +926,82 @@ static void abandoned_pair(void)
            cases, cuts, losses, reopened);
 }
 
+/* Three different snapshots survive the first round, independently of
+   which reports arrived. Reboot twice before polling: truncation and
+   repair do not, by themselves, advance the client's acknowledgment.
+   Replace records 3 and 4. This time all snapshots stop at record 3,
+   so only retried replies can claim 4 before the two silent repairs. */
+static void split_reports(void)
+{
+    unsigned cases = 0, cuts = 0, losses = 0;
+    for (unsigned last = 3; last <= 4; ++last)
+    for (unsigned start = 0; start < 6; ++start)
+    for (unsigned order = 0; order < 6; ++order)
+    for (unsigned first = 0; first < 8; ++first)
+    for (unsigned retry = 0; retry < 8; ++retry)
+    for (unsigned second = 0; second < 8; ++second) {
+        Partition p = {.ticks = {1, 1, 1, 1, 1}};
+        unsigned disk[3], lengths[] = {1, 2, last};
+        unsigned durable[3] = {0}, reported[3] = {0}, injected[3] = {2, 2, 2};
+        for (unsigned j = 0; j < 3; ++j) disk[j] = SYNC_A + permutations[start][j];
+        for (unsigned n = 1; n <= 4; ++n) {
+            turn(&p, WRITER, 0, APPEND, n, 0, 0, 0);
+            if (n <= 2 || n == last)
+                turn(&p, disk[n <= 2 ? n-1 : 2], 0, SYNC_START, n, 0, 0, 0);
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned j = permutations[order][i];
+            bool drop = first & (1u << j);
+            durable[j] = lengths[j];
+            if (!drop) reported[j] = lengths[j];
+            turn(&p, disk[j], drop ? DROP : 0, drop ? DROPPED : SYNCED,
+                 4, votes(durable), votes(reported), votes(reported));
+        }
+        unsigned ack = votes(reported);
+        turn(&p, REBOOT, 0, RECOVER, 2, 2, ack, ack);
+        turn(&p, REBOOT, 0, RECOVER, 2, 2, ack, ack);
+        turn(&p, disk[0], 0, IDLE, 2, 2, 2, 2);
+        p.new_tail = true;
+        turn(&p, WRITER, 0, APPEND, 3, 2, 2, 2);
+        for (unsigned j = 0; j < 3; ++j) {
+            reported[j] = 2;
+            turn(&p, disk[j], 0, SYNC_START, 3, 2, 2, 2);
+            if (retry & (1u << j)) {
+                turn(&p, disk[j], IO_ERROR, IO_FAILED, 3, 2, 2, 2);
+                turn(&p, disk[j], DROP, BACKOFF, 3, 2, 2, 2);
+            }
+        }
+        turn(&p, WRITER, 0, APPEND, 4, 2, 2, 2);
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned j = permutations[order][2-i];
+            bool drop = second & (1u << j);
+            if (!drop) {
+                reported[j] = 3;
+                injected[j] = retry & (1u << j) ? 4 : 3;
+            }
+            turn(&p, disk[j], drop ? DROP : 0, drop ? DROPPED : SYNCED,
+                 4, i ? 3 : 2, votes(reported), votes(injected));
+        }
+        ack = votes(reported);
+        unsigned bad = votes(injected);
+        for (unsigned j = 0; j < 2; ++j) {
+            turn(&p, disk[j], 0, SYNC_START, 4, 3, ack, bad);
+            turn(&p, disk[j], DROP, DROPPED, 4, 3+j, ack, bad);
+        }
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, ack, bad);
+        turn(&p, disk[2], 0, IDLE, 4, 4, 4, 4);
+        cuts += p.schedule.count;
+        losses += p.losses;
+        ++cases;
+    }
+    /* A retried and delivered reply has probability 1/4. There is one
+       cut with two replies and four cuts with three before repair. */
+    CHECK(cases == 36864 && cuts == 31*cases);
+    CHECK(losses == cases/16 + 4*5*cases/32);
+    printf("split_reports=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
 /* Delay one or both stale intermediate lookups. A dependent root cannot
    publish while either branch is incomplete. The injected cache hit is
    visible at the link only after a separate write-back retry. */
@@ -1324,6 +1400,81 @@ static void retry_fanout(void)
     printf("retry_fanout=%u events=%u stale=%u masked=%u\n", cases, events, stale, cases-stale);
 }
 
+/* Replay the same choices whether a lookup hits or not. A fresh hit
+   and a retried stale hit both make subsequent work on that slot idle. */
+static void lookup_publish(CachePlan *p, unsigned id, bool retry, bool hit,
+                           unsigned cost, bool pressure, bool drop)
+{
+    if (retry) {
+        cache_step(p, id, IO_ERROR | DROP, IO_FAILED, 0, 0);
+        cache_step(p, id, DROP, BACKOFF, 0, 0);
+    } else cache_step(p, id, DROP, DROPPED, 0, 0);
+    cache_step(p, id, 0, hit ? CACHE_HIT : CACHE_MISS, hit ? cost : 0, 0);
+    if (pressure) after_lookup(p, id, hit, cost, OOM, NO_MEMORY);
+    after_lookup(p, id, hit, cost, 0, VERIFY);
+    if (drop) after_lookup(p, id, hit, cost, DROP, DROPPED);
+    after_lookup(p, id, hit, cost, 0, PUBLISH);
+}
+
+/* Sources 0 and 2 can independently lose one unit on a retried hit.
+   At 4 and 6, changing the first prerequisite gives the same total as
+   the cached entry's outdated SECOND prerequisite. The key still differs:
+   require a miss and the full build sequence, not just a matching cost. */
+static void independent_sources(void)
+{
+    _Static_assert(STEPS >= 4+2+2*6+3+3*7+5, "two-source schedule capacity");
+    unsigned cases = 0, events = 0, missing[4] = {0};
+    for (unsigned start = 0; start < 4; ++start)
+    for (unsigned order = 0; order < 6; ++order)
+    for (unsigned reads = 0; reads < 64; ++reads)
+    for (unsigned writes = 0; writes < 32; ++writes)
+    for (unsigned pressure = 0; pressure < 8; ++pressure) {
+        CachePlan plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            CachePlan *p = &plans[bug];
+            bool a = bug && (reads & 1), b = bug && (reads & 2);
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned id = (start+i) % 4;
+                cache_step(p, id < 2 ? 4 : 6, IO_ERROR, IDLE, 0, 0);
+                if (id & 1) cache_step(p, id, 0, CACHE_HIT, id == 1 ? 7 : 13, 0);
+                else {
+                    unsigned bit = 1u << (id/2);
+                    bool hit = id ? b : a;
+                    lookup_publish(p, id, reads & bit, hit, (id ? 11u : 3u)-hit,
+                                   false, writes & bit);
+                }
+            }
+            bool hit[] = {bug && (reads & 4), !b || (reads & 8), bug && (reads & 16)};
+            unsigned costs[] = {15-(a || hit[0]), 23+hit[1], 28-(b || hit[2])};
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[order][i], bit = 4u << j;
+                cache_step(p, 7, IO_ERROR, IDLE, 0, 0);
+                lookup_publish(p, j+4, reads & bit, hit[j], costs[j],
+                               pressure & (1u << j), writes & bit);
+            }
+            unsigned rebuilt = 9+costs[0]+costs[1]+costs[2];
+            bool cached = rebuilt == 76 || (bug && (reads & 32));
+            unsigned root = cached ? 76 : rebuilt;
+            lookup_publish(p, 7, reads & 32, cached, root, false, false);
+            Trace t;
+            CHECK(run(CACHE, bug, &p->s, &t) == (root == 76 ? HOLDS : STALE_PROOF));
+            CHECK(t.count == p->s.count && p->done == 255);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, p->expected+i, sizeof(Event)));
+            if (bug) ++missing[76-root];
+            events += t.count;
+        }
+        CHECK(!memcmp(&plans[0].s, &plans[1].s, sizeof(Schedule)));
+        ++cases;
+    }
+    /* Of the 64 read masks, 32 reuse the final link and two more
+       leave every parent fresh. The others lose one to three units. */
+    CHECK(cases == 393216 && events == 80*cases);
+    CHECK(missing[0] == 34*cases/64 && missing[1] == 10*cases/64);
+    CHECK(missing[2] == 14*cases/64 && missing[3] == 6*cases/64);
+    printf("source_pairs=%u events=%u stale_links=%u\n", cases, events, cases-missing[0]);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -1408,11 +1559,13 @@ int main(void)
     TEST(reordered_epochs());
     TEST(successive_recoveries());
     TEST(abandoned_pair());
+    TEST(split_reports());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
     TEST(publication_barriers());
     TEST(retry_fanout());
+    TEST(independent_sources());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
