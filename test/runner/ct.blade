@@ -1,6 +1,6 @@
 (module CtCases
   (export ct-suite)
-  (import Process NativeTest Fixtures LibraryCases CryptoCases)
+  (import Process NativeTest Fixtures LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
 
@@ -221,6 +221,107 @@
 
     (return unit))
 
+  (fn positive-label
+    ((s (ref Launch))
+      (t (ref Totals))
+      (options (slice u8))
+      (left (slice u8))
+      (right (slice u8))) u64
+    (uses linux (write s t) (read options left right))
+    (bounds (stack 196608) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut modes) (type Cursor (Cursor "dev release")))
+    (let (mut traced) (type (slice u8) ""))
+    (let (mut pairs) (type u64 0))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let mode (next-item (ref modes)))
+      (let host (select (same mode "dev") dev release))
+      (audit s t (compile-mode mode) options 0)
+      (build-image s (args host (args "trace" options)) "@/trace")
+      (let binary (load (path s "@/trace")))
+      (when (> (len traced) 0)
+        (need (same traced binary) "CT trace compilers disagree"))
+      (set! traced binary)
+      (set! pairs (+ pairs (label-traces s image left right)))
+      (checked-image s t (args host "build") options 0))
+
+    (return pairs))
+
+  (fn negative-label
+    ((s (ref Launch)) (t (ref Totals)) (options (slice u8)) (file (slice u8))) unit
+    (uses linux (write s t) (read options file))
+    (bounds (stack 196608) (heap 8388608) (steps 9223372036854775808))
+
+    (let (mut modes) (type Cursor (Cursor "dev release")))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let mode (next-item (ref modes)))
+      (build-image s (args (compile-mode mode) options) image)
+      (let (mut hosts) (type Cursor (Cursor "build/blade1 build/blade_rel")))
+      (while (> (len hosts.data) 0)
+        (decreases (len hosts.data))
+        (execute s (args (next-item (ref hosts)) (args "verify" image)) 8)
+        (require s
+          (and
+            (has s.errors "error[E008]")
+            (has s.errors "constant-time '(ct)' check failed")
+            (has s.errors "unsupported or secret-dependent operation in function #"))
+          file))
+
+      (set! t.rejected (+ t.rejected 1))
+      (let host (select (same mode "dev") dev release))
+      (checked-image s t (args host "build") options 8)
+      (require s
+        (and
+          (has s.errors (path s file))
+          (has s.errors "native verification failed for this function")) file))
+
+    (return unit))
+
+  (fn labels ((s (ref Launch)) (t (ref Totals))) u64
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (let template (load "test/blade/ct/ct_verify_probe.blade"))
+    (let body "    (return (^ value chosen))")
+    (let selector "    (let chosen (extent data))")
+    (need (== (exact-count template (join body ")")) 1) body)
+    (let table (load "test/blade/ct/labels.cases"))
+    (let (mut rows) (type Cursor (Cursor table)))
+    (need (== (len (split (ref rows) 64)) 0) "expected @name left-hex right-hex")
+    (let (mut pairs) (type u64 0))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (type Cursor (Cursor (split (ref rows) 64))))
+      (let name (next-item (ref row)))
+      (need (== (prefix-lines table (join (join "@" name) " ")) 1) name)
+      (let left (hex-bytes (next-item (ref row))))
+      (let right (hex-bytes (split (ref row) 10)))
+      (need (> (len row.data) 1) name)
+      (let end (- (len row.data) 1))
+      (need (== (at row.data end) 10) name)
+      (let source
+        (replace-bytes template
+          (find template body)
+          (len body)
+          (window row.data 0 end)))
+      (let file (join (join "@/label-" name) ".blade"))
+      (let options (args "--nonfunc test/blade/ct/ct_verify_labels.blade" file))
+      (save (path s file) source)
+      (canonical s file)
+      (set! pairs (+ pairs (positive-label s t options left right)))
+      (need (== (exact-count source selector) 1) name)
+      (let edit
+        (replace-bytes source
+          (find source selector)
+          (len selector) "    (let chosen (sample-byte data))"))
+      (save (path s file) edit)
+      (canonical s file)
+      (negative-label s t options file))
+
+    (return pairs))
+
   (fn ct-suite ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -235,9 +336,14 @@
     (need
       (and (== t.verified 72) (== t.rejected 144) (== t.modules 10) (== t.refused 98))
       "CT coverage")
+    (let pairs (labels s t))
+    (need
+      (and (== t.verified 200) (== t.rejected 208) (== t.refused 162) (== pairs 768))
+      "CT label coverage")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
     (metric " ct_rejected_builds=" t.refused)
+    (metric " ct_label_trace_pairs=" pairs)
     (let _ (write 1 "\n"))
     (return unit)))
