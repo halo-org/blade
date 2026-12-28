@@ -484,3 +484,67 @@ for (const [before, after] of [
     writeFileSync(moduleFile, Buffer.from(changed, 'hex'));
     assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
 }
+
+// A branch that is not taken must not check its window. Each iteration
+// replaces the entire record twice on even indices, including a self-swap.
+const rolling = fixture('rolling.blade'), rollingExe = join(dir, 'rolling-native');
+emit(compiler, ['build', '--nonfunc', rolling, fixture('native/rolling_main.blade')], rollingExe);
+execFileSync(compiler, ['verify', rollingExe]);
+const probeRolling = probeWindows('rolling', 626, rollingExe);
+const initialCases = windowCases, initialTraps = windowTraps;
+for (const n of [0, 1, 3, 8, 16, 17, 0xffffffff]) {
+    for (const offset of [0, 1, 8, 16, 17, 0xffffffff]) {
+        for (const mode of [0, 9]) {
+            for (const initial of [0, 0x80000000, 0xffffffff]) {
+                const input = wire(n, mode, offset, initial, ...lanes);
+                const output = Buffer.alloc(64);
+                const start = mode ? offset : 0;
+                let answer;
+                if (start + n <= 16) {
+                    let first = initial, last = 13;
+                    for (let j = 0; j < n; ++j) {
+                        [first, last] = [(last ^ lanes[start + j]) >>> 0, first];
+                        output.writeUInt32LE(first, j * 4);
+                        if (!(j & 1)) [first, last] = [last, first];
+                    }
+                    answer = (first ^ (last >>> 1)) >>> 0;
+                }
+                probeRolling(input, 20, 16, output, answer);
+            }
+        }
+    }
+}
+const rollSource = readFileSync(rolling, 'utf8');
+let rollRejections = 0;
+for (const [before, after, status] of [
+    ['(window src p n)', 'p', 21],
+    ['(window src p n)', '(window "a" p n)', 21],
+    ['(roll s (at data j))', 'path', 21],
+    ['(roll s (at data j))', '(roll path (at data j))', 21],
+    ['(case (Right p)', '(case (Left p)', 36],
+    ['(choose (window src 4 16) path n)', '(choose (window src 4 16) path)', 31],
+]) {
+    const changed = rollSource.replace(before, after);
+    assert.notEqual(changed, rollSource);
+    rollRejections += rejectPortable(changed, status);
+}
+const rollCases = windowCases - initialCases, rollTraps = windowTraps - initialTraps;
+assert.deepEqual([rollCases, rollTraps, rollRejections], [132, 120, 12]);
+console.log(JSON.stringify({rollCases, rollTraps, rollRejections}));
+
+// Invalidate the generated loop at instruction boundaries, keeping section
+// lengths intact. Require independent agreement from V8 and the Blade reader.
+const rollingHex = readFileSync(join(dir, 'rolling.wasm')).toString('hex');
+execFileSync(validator, [join(dir, 'rolling.wasm')]);
+for (const [before, after] of [
+    ['1001210a2109', '1000210a2109'],         // call needs five arguments, not three
+    ['200a2009210a21090b', '200a2009220a21090b'], // one lane leaks out of the swap
+    ['0c010b0b', '0c030b0b'],                 // branch beyond the function
+    ['0c010b0b', '0d010b0b'],                 // backedge consumes a missing condition
+]) {
+    assert.equal(rollingHex.split(before).length, 2);
+    const changed = Buffer.from(rollingHex.replace(before, after), 'hex');
+    assert.equal(WebAssembly.validate(changed), false, before);
+    writeFileSync(moduleFile, changed);
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}

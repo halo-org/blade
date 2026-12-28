@@ -208,6 +208,28 @@ assert.equal(example('normalized', fixture('(let (mut n) (type u32 0)) (while (>
     '(set! n (+ n 1)) (set! p (- p 1))) (return (!= n 0))')).run(7), 1);
 console.log('local_forwarding=true loop_guards=true');
 
+// Reuse the exact guard load across pure stack operations, not across a
+// changed address, a write, or an update that is live on the backedge.
+const scan = example('guard-load', linearProgram('(let (mut n) (type u32 0)) ' +
+    '(while (< (- (load8 p 1) 48) 10) (set! n (+ (* n 10) (- (load8 p 1) 48))) ' +
+    '(set! p (+ p 1))) (let (mut z) (type u32 0)) (return (+ n z))'));
+const scanBytes = new Uint8Array(scan.memory.buffer);
+scanBytes.set([51, 50, 53, 56, 120], 3);
+assert.equal(scan.run(2), 3258);
+assert.equal(scan.run(6), 0);
+assert.throws(() => scan.run(scanBytes.length - 1), WebAssembly.RuntimeError);
+for (const [name, op, value] of [
+    ['store', '(store32 p 0 15)', 15],
+    ['address', '(set! p (+ p 4))', 19],
+]) {
+    const changed = example('guard-' + name, linearProgram('(while (< (load32 p 0) 12) ' +
+        op + ' (return (load32 p 0))) (return 0)'));
+    new DataView(changed.memory.buffer).setUint32(4, 19, true);
+    assert.equal(changed.run(0), value);
+}
+assert.equal(example('guard-carried', fixture('(let (mut n) (type u32 0)) (while (!= p 0) ' +
+    '(set! n (+ n 1)) (set! p (- p 1))) (return n)')).run(5), 5);
+
 // Splitting a zero assignment must not exceed the local limit or change the
 // value carried by a loop. A new outer local must not inherit a dead slot.
 assert.equal(example('split', fixture('(let (mut acc) (type u32 p)) (for i 0 3 (let tmp (+ i acc)) ' +
