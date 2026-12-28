@@ -155,16 +155,20 @@
 
   (const FrameCounts (slice u8) "1 2 3 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129")
 
-  (fn argument-frame ((i u64) (n u64) (entry u64) (ceiling (slice u8))) (slice u8)
+  (fn argument-frame ((i u64) (n u64) (entry u64) (ceiling (slice u8)) (wide bool))
+    (slice u8)
     (uses linux (read ceiling))
     (bounds (stack 16384) (heap 8388608) (steps 288230376151711744))
 
     (let main (== i entry))
-    (let target (select main (% (+ i 1) n) i))
+    (let adjacent (select wide (- (+ i n) 1) (+ i 1)))
+    (let target (select main (% adjacent n) i))
     (let leaf (join "leaf" (number target)))
     (let signature (select main "main" leaf))
-    (let last (% (* 5 target) 8))
-    (let (mut widths) (Cursor "u8 u32 u16 u64 u16 u32 u8 u64"))
+    (let slot (% (* 5 target) 8))
+    (let last (+ slot (select wide 8 0)))
+    (let (mut widths)
+      (Cursor "u8 u32 u16 u64 u16 u32 u8 u64 u8 u32 u16 u64 u16 u32 u8 u64"))
     (let (mut params) (type (slice u8) ""))
     (let (mut result) (type (slice u8) (join "(" leaf)))
     (for j 0 (+ last 1)
@@ -175,7 +179,10 @@
           (let field (args (join "(x" (number j)) (next-item (ref widths))))
           (set! params (args params (join field ")"))))))
 
-    (let value (select main (join result ")") (join "(u64 x" (join (number last) ")"))))
+    (let end (join "(u64 x" (join (number last) ")")))
+    (let first (join "(u64 x" (join (number slot) ")")))
+    (let both (join "(^ " (join (args first end) ")")))
+    (let value (select main (join result ")") (select wide both end)))
     (let header (args " (fn" (args signature (join "(" params))))
     (let steps (select main ") (steps 1024)) (return " ") (steps 512)) (return "))
     (let budget (join ") u64 (bounds (stack " (join ceiling steps)))
@@ -183,23 +190,27 @@
 
   (const ArgumentCounts (array u32 8) (u32s 1 6 3 8 5 2 7 4))
 
-  (fn argument-result ((entry u64) (n u64)) u64
+  (fn argument-result ((entry u64) (n u64) (wide bool)) u64
     (bounds (stack 128) (steps 4096))
 
-    (let callee (select (== (+ entry 1) n) (u64 0) (+ entry 1)))
-    (return (- (* 17 (u64 (at ArgumentCounts (% callee 8)))) 14)))
+    (let next (select (== (+ entry 1) n) (u64 0) (+ entry 1)))
+    (let previous (- (select (== entry 0) n entry) 1))
+    (let callee (select wide previous next))
+    (let low (- (* 17 (u64 (at ArgumentCounts (% callee 8)))) 14))
+    (return (select wide (& (^ low (+ low 136)) 255) low)))
 
-  (fn frame-source ((n u64) (entry u64) (arguments bool)) (slice u8)
+  (fn frame-source ((n u64) (entry u64) (kind u64)) (slice u8)
     (uses linux)
     (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615))
 
+    (let arguments (!= kind 0))
     (let (mut src) (type (slice u8) "(module Frames (export main) (import)"))
     (for i 0 n
       (let base (select arguments 2048 64))
       (let stack (number (+ base (* 8 (% (* 29 i) n)))))
       (if arguments
         (body
-          (set! src (join src (argument-frame i n entry stack))))
+          (set! src (join src (argument-frame i n entry stack (== kind 2)))))
         (body
           (let name (select (== i entry) "main" (join "leaf" (number i))))
           (let value (number (+ 2 (* i 3) (select (== (% i 2) 0) 0 4294967296))))
@@ -218,14 +229,15 @@
     (while (> (len sizes.data) 0)
       (decreases (len sizes.data))
       (let n (decimal (next-item (ref sizes))))
-      (for kind 0 (select (== n 1) 1 2)
-        (let arguments (== kind 1))
+      (for kind 0 (select (== n 1) 1 3)
+        (let arguments (!= kind 0))
+        (let wide (== kind 2))
         (let entry (/ n 2))
-        (store s "@/frames" (frame-source n entry arguments))
+        (store s "@/frames" (frame-source n entry kind))
         (build-image s (args cc "--nonfunc @/frames") "@/layout")
         (verify-both s "@/layout" 0)
         (execute s "@/layout"
-          (select arguments (argument-result entry n) (+ 2 (* 3 entry))))
+          (select arguments (argument-result entry n wide) (+ 2 (* 3 entry))))
         (let image (fetch s "@/layout"))
         (let count (at (view-as u64 (window image (- (len image) 16) 8)) 0))
         (need (== count n) "directory length")
@@ -247,7 +259,7 @@
           (let arity
             (select
               (and arguments (!= i entry))
-              (u64 (at ArgumentCounts (% i 8)))
+              (+ (u64 (at ArgumentCounts (% i 8))) (select wide 8 0))
               (u64 0)))
           (need
             (== (u64 (at rows (+ row 1))) (<< (* arity 8) 16))
@@ -505,7 +517,7 @@
       (let n (decimal (next-item (ref sizes))))
       (for pos 0 (select (== n 1) 1 2)
         (let entry (* pos (- n 1)))
-        (store s "@/frames" (frame-source n entry false))
+        (store s "@/frames" (frame-source n entry 0))
         (sweep s (ref r) "frames" 0 "--nonfunc @/frames")
         (let code (% (+ 2 (* 3 entry)) 256))
         (execute s "@/dev" code)
@@ -514,11 +526,15 @@
       (when (> n 1)
         (for pos 0 (select (== n 2) 2 3)
           (let entry (select (== pos 0) (u64 0) (select (== pos 1) (- n 1) (/ n 2))))
-          (store s "@/frames" (frame-source n entry true))
-          (sweep s (ref r) "arguments" 0 "--nonfunc @/frames")
-          (let code (argument-result entry n))
-          (execute s "@/dev" code)
-          (execute s "@/release" code))))
+          (for kind 1 3
+            (let wide (== kind 2))
+            (store s "@/frames" (frame-source n entry kind))
+            (sweep s
+              (ref r)
+              (select wide "stack-arguments" "arguments") 0 "--nonfunc @/frames")
+            (let code (argument-result entry n wide))
+            (execute s "@/dev" code)
+            (execute s "@/release" code)))))
 
     (count-field "verify_sweep_cases=" (+ r.certified r.gaps))
     (count-field "certified_images=" (* 2 r.certified))

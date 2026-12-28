@@ -275,6 +275,47 @@
     (execute s "@/profile @/bad" 3)
     (return (require s (== (len s.output) 0) "invalid profile output")))
 
+  (fn striped-rows ((s (ref Launch)) (image (slice u8)) (n u64) (table u64) (wide u64))
+    u64
+    (uses linux (write s) (read image))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (let first (little image table 4))
+    (let second (little image (+ table 16) 4))
+    (let third (little image (+ table 32) 4))
+    (let stride (- third first))
+    (let even (- second first))
+    (let odd (- third second))
+    (need (select (== wide 0) (> even odd) (> odd even)) "different frame sizes")
+    (let span (+ (* (/ n 2) stride) (* (% n 2) even)))
+    (need (== (+ first span 28) table) "alternating frame span")
+    (execute s "@/profile @/tied --all" 0)
+    (let all (join s.output ""))
+    (let (mut rows) (Cursor all))
+    (summary (heading (ref rows)) (len image) n span (+ 56 (* 8 n)))
+    (let (mut shown) (type u64 (len all)))
+    (let (mut rank) (type u64 0))
+    (for group 0 2
+      (let parity (^ wide group))
+      (for pair 0 (/ (- (+ n 1) parity) 2)
+        (when (== rank 20) (set! shown (- (len all) (len rows.data))))
+        (set! rank (+ rank 1))
+        (let row (read-row (ref rows)))
+        (let index (+ (* 2 pair) parity))
+        (need
+          (and
+            (== row.rank rank)
+            (== row.id (+ index 1))
+            (== row.size (select (== parity 0) even odd))
+            (== row.start (+ first (* pair stride) (* parity even)))
+            (== row.stack-size (+ 64 (* 8 index)))) "striped frame rank")))
+
+    (end-fields rows.data)
+    (need (== rank n) "striped profile length")
+    (execute s "@/profile @/tied" 0)
+    (require s (same s.output (window all 0 shown)) "striped profile cutoff")
+    (return rank))
+
   (fn tied-rows ((s (ref Launch)) (n u64) (cc (slice u8)) (order u64)) u64
     (uses linux (write s) (read cc))
     (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
@@ -286,22 +327,23 @@
       (let zigzag (select (== (% i 2) 0) (/ i 2) (- n (+ 1 (/ i 2)))))
       (let index
         (select
-          (< order 2)
-          (select (== order 0) i reverse)
+          (or (< order 2) (>= order 4))
+          (select (== order 1) reverse i)
           (select (== order 2) zigzag (- n 1))))
+      (let wide (and (>= order 4) (== (% i 2) (% order 2))))
+      (let tail
+        (select wide ") (steps 8)) (return 4294967299))" ") (steps 8)) (return 3))"))
       (let stack (number (+ 64 (* 8 index))))
       (set! src
         (join src
-          (args " (fn"
-            (args name
-              (args "() u64 (bounds (stack"
-                (join stack ") (steps 8)) (return 3))")))))))
+          (args " (fn" (args name (args "() u64 (bounds (stack" (join stack tail)))))))
 
     (save (path s "@/tied.blade") (join src ")"))
     (build-image s (args cc "--nonfunc @/tied.blade") "@/tied")
     (verify-both s "@/tied" 0)
     (let image (fetch s "@/tied"))
     (let table (- (len image) (* 16 (+ n 1))))
+    (when (>= order 4) (return (striped-rows s image n table (- order 4))))
     (let first (little image table 4))
     (let span (- table (+ first 28)))
     (need (and (> span 0) (== (% span n) 0)) "equal size frames")
@@ -383,7 +425,7 @@
       (while (> (len sizes.data) 0)
         (decreases (len sizes.data))
         (let n (decimal (next-item (ref sizes))))
-        (for order 0 (select (< n 3) 2 4)
+        (for order 0 (select (< n 3) 2 6)
           (set! tied (+ tied (tied-rows s n cc order))))))
 
     (count-field "profile_rows=" (+ previous compiler-rows workload-rows tied))
