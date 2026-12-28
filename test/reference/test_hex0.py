@@ -126,6 +126,23 @@ def stream_boundaries(exe):
             for bad in (b'!', b'\x00', b'\x80', b'\xff'):
                 compare(prefix + bad + b'0000')
             compare(prefix)
+    # Hold the lexical state fixed just before a file read, then exercise
+    # every possible first byte of the next block in each of three states.
+    # After the comment, CR and LF must restart pairing independently.
+    for byte in range(256):
+        tail = bytes([byte]) + b'F0;9\r4A\n1D'
+        compare(dense[:BLOCK] + tail)
+        compare(b' ' + dense[:BLOCK - 1] + tail)
+        compare(b'B#' + b'f' * (BLOCK - 2) + tail)
+    # Also cross an output block with the two digits of a single byte in
+    # different reads. Check success, a dangling high nibble and bad text.
+    for count in (BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK - 1, 2 * BLOCK):
+        for marker in (b'#', b';'):
+            prefix = b'A5' * count + b'C' + marker
+            padding = b'0' * ((-len(prefix) - 1) % BLOCK)
+            for tail in (b'\r7', b'\n', b'\n7\x00AF'):
+                compare(prefix + padding + tail)
+    assert cases == 968
     print(f'hex_stream_pairs={cases}')
 
 

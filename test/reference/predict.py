@@ -231,6 +231,11 @@ def check_tables(grammar):
         assert data.hex() == constants[key], key
     return b''.join(action.to_bytes(2,'little') for row in rows for action in row)
 
+def witness_words(grammar):
+    words = {'name': 'x', 'integer': '1', 'head': '(f', 'bytes': '"b"'}
+    return [words.get(t, t[1:-1]) for t in grammar.terms]
+
+
 def machine_cases(grammar):
     """Reach each parser row, then exercise every lookahead in that context.
 
@@ -239,8 +244,7 @@ def machine_cases(grammar):
     list, not a transition back to the module start (also numbered 1).
     """
     rows = grammar.machine()
-    words = {'name': 'x', 'integer': '1', 'head': '(f', 'bytes': '"b"'}
-    examples = [words.get(t, t[1:-1]) for t in grammar.terms]
+    examples = witness_words(grammar)
 
     def edges(state):
         for word, action in zip(examples, rows[state], strict=True):
@@ -289,6 +293,49 @@ def machine_cases(grammar):
             yield state, word, stream, word in accepts
 
 
+def check_continuations(grammar, valid):
+    # The prediction walk expands productions onto one flat stack. Here
+    # run the generated machine instead, saving exactly one continuation
+    # per open group. Edits can change the nesting or just the next sibling.
+    rows = grammar.machine()
+    columns = {word: i for i, word in enumerate(witness_words(grammar))}
+    assert len(columns) == len(grammar.terms)
+
+    def accepts(stream):
+        state, stack = 1, []
+        for word in stream:
+            action = rows[state][columns[word]]
+            if not action:
+                return False
+            if word == ')':
+                if not stack:
+                    return False
+                state = stack.pop()
+            elif word.startswith('('):
+                state, resume = divmod(action, 256)
+                stack.append(resume)
+            else:
+                state = action
+        return state == 0 and not stack
+
+    edits = set()
+    for stream in valid:
+        assert accepts(stream), stream
+        for i in range(len(stream)):
+            edits.add(stream[:i] + stream[i+1:])
+            edits.add(stream[:i+1] + stream[i:])
+            if i and stream[i-1] != stream[i]:
+                edits.add(stream[:i-1] + (stream[i], stream[i-1]) + stream[i+1:])
+    edits.difference_update(valid)
+    accepted = 0
+    for stream in edits:
+        expected = grammar.accepts(stream)
+        assert accepts(stream) == expected, stream
+        accepted += expected
+    assert 0 < accepted < len(edits)
+    print(f'continuation_edit_accepts={accepted} continuation_edit_rejects={len(edits) - accepted}')
+
+
 def check_predictions(grammar):
     # Compare packed machine witnesses to a direct walk over productions.
     valid, invalid = set(), set()
@@ -299,6 +346,7 @@ def check_predictions(grammar):
         elif word in ('x', '(f', '1', ')'):
             invalid.add(stream)
     assert valid.isdisjoint(invalid)
+    check_continuations(grammar, valid)
     print(f'prediction_cells={len(grammar.states) * len(grammar.terms)} '
           f'unique_witnesses={len(valid)} rejection_samples={len(invalid)}')
     return valid, invalid

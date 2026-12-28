@@ -1,5 +1,6 @@
 """Independent GNU as checks. The seed and native tests require no binutils."""
 
+from itertools import islice
 import re
 
 from native_cli import checked, elf, workspace
@@ -56,6 +57,7 @@ def instructions():
 
 # The seed names a whole register even for byte and zero-extending moves.
 LOW = 'al cl dl bl spl bpl sil dil'.split() + [f'r{i}b' for i in range(8, 16)]
+WORD = 'ax cx dx bx sp bp si di'.split() + [f'r{i}w' for i in range(8, 16)]
 DWORD = 'eax ecx edx ebx esp ebp esi edi'.split() + [f'r{i}d' for i in range(8, 16)]
 ALU = ('add', 'or', 'and', 'sub', 'xor', 'cmp')
 
@@ -91,7 +93,10 @@ def operands():
             # Even AL..BL receive the neutral REX prefix from asm0.
             rex = 'rex ' if i < 4 and j < 4 else ''
             yield f'movb {dst}, {src}', f'{rex}mov {LOW[i]}, {LOW[j]}'
-            for disp in (-2**31, -129, -128, -1, 0, 1, 127, 128, 2**31 - 1):
+            # Include disp32 values whose low byte or word, taken alone,
+            # would look like an in-range signed displacement.
+            for disp in (-2**31, -2**24, -65537, -32768, -256, -129, -128, -127,
+                         -1, 0, 1, 126, 127, 128, 255, 256, 32767, 65536, 2**24, 2**31 - 1):
                 mem = f'[{src}{disp:+}]' if disp else f'[{src}]'
                 # asm0 always emits a displacement, including for RSP/R12
                 # bases with a mandatory SIB and no explicit offset.
@@ -121,6 +126,14 @@ def branches():
         for label in ('here_0_0', 'finish'):
             yield f'lea {reg}, {label}', f'lea {reg}, [rip+{label}]'
     yield ':finish ret', 'finish: ret'
+    for gap in (1, 120, 121, 122, 127, 128, 255, 256, 32767, 32768):
+        head, tail = f'head_{gap}', f'tail_{gap}'
+        for reg in REGS:
+            yield f'lea {reg}, {tail}', f'lea {reg}, [rip+{tail}]'
+        yield f':{head} "' + 'A' * gap + '"', f'{head}: .fill {gap}, 1, 65'
+        yield f':{tail} ret', f'{tail}: ret'
+        for reg in REGS:
+            yield f'lea {reg}, {head}', f'lea {reg}, [rip+{head}]'
 
 
 def cross_check(asm, pairs):
@@ -137,6 +150,43 @@ def cross_check(asm, pairs):
     return len(source)
 
 
+def outside_seed():
+    """Real x86 forms that asm0 deliberately does not accept."""
+    for i, reg in enumerate(REGS):
+        for aliases in (LOW, WORD, DWORD):
+            yield f'mov {aliases[i]}, {aliases[15 - i]}'
+            yield f'add {aliases[i]}, 7'
+        yield f'div {reg}'
+        yield f'imul {reg}, {reg}, 17'
+        yield f'shl {reg}, cl'
+        for scale in (1, 2, 4, 8):
+            yield f'mov {reg}, [{reg}+rdx*{scale}+128]'
+        for cc in 'o no b ae e ne be a s ns p np l ge le g'.split():
+            yield f'cmov{cc} {reg}, {REGS[15 - i]}'
+            yield f'set{cc} {LOW[i]}'
+
+
+def rejected(asm):
+    lines = list(outside_seed())
+    assert assemble(asm.parent, '\n'.join(lines))
+    for line in lines:
+        assert run(asm, f'ret {line}'.encode(), 1) == b'', line
+    # Also reject malformed operands in both dialects. Include a valid
+    # instruction first to ensure no partial output survives either error.
+    obj = asm.parent / 'bad.o'
+    count = 0
+    for reg in ('rax', 'rsp', 'rbp', 'r8', 'r12', 'r13', 'r15'):
+        for line in (f'mov [{reg}], [{reg}]', f'mov {reg}, [{reg}+r9*3]',
+                     f'neg {reg}, 7', f'shr {reg}, r8', f'test {reg},', f'add {reg}, [rsp'):
+            obj.unlink(missing_ok=True)
+            source = f'.intel_syntax noprefix\n.text\nret\n{line}\n'.encode()
+            result = checked('as', '--64', '-o', obj, data=source, status=1, error=None)
+            assert result.stderr and not obj.exists(), line
+            assert run(asm, f'ret {line}'.encode(), 1) == b'', line
+            count += 1
+    return len(lines), count
+
+
 def differential(asm):
     directory = asm.parent
     assert assemble(directory, '\n'.join(seed_annotations())) == asm.read_bytes()
@@ -148,10 +198,18 @@ def differential(asm):
         source = f':back {op} forward "' + 'x' * 128 + f'" :forward {op} back'
         reference = f'back: {op} forward\n.fill 128, 1, 120\nforward: {op} back'
         assert run(asm, source.encode()) == elf(assemble(directory, reference)), op
-    extra = cross_check(asm, operands())
+    # Split only independent instructions. Each assembler invocation has
+    # a 1 MiB source limit. Keep all label definitions and uses together.
+    pairs = operands()
+    extra = 0
+    while block := list(islice(pairs, 16384)):
+        extra += cross_check(asm, block)
+    assert extra == 87112, extra
     fixups = cross_check(asm, branches())
+    unsupported, malformed = rejected(asm)
     print(f'GNU as: exact seed match, {len(batch) + 6 + extra} instructions, '
-          f'{fixups} branch, data and RIP-relative lines')
+          f'{fixups} branch, data and RIP-relative lines, '
+          f'{unsupported} seed rejects, {malformed} shared rejects')
 
 
 if __name__ == '__main__':

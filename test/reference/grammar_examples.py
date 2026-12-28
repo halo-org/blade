@@ -1,7 +1,7 @@
 """Execute example bodies against independent oracles, not a proof checker."""
 from array import array
 from hashlib import sha256
-from itertools import product
+from itertools import permutations, product
 from math import isqrt
 from operator import add, eq, le, lt, mul, ne, or_, sub, and_, not_, rshift, xor
 from random import Random
@@ -199,6 +199,26 @@ def check_sort():
             execute('quicksort', memoryview(data)[1:-1])
             assert list(data) == [0xdeadbeef, *sorted(seq), 0xcafebabe]
             count += 1
+    # Two nonzero offsets must compose, not reset to the backing array.
+    # Empty slices at the right edge still have to preserve both guards.
+    original = [rng.getrandbits(32) for _ in range(20)]
+    for start in range(17):
+        for length in range(17 - start):
+            data = array('I', original)
+            outer = window(memoryview(data), 2, 16)
+            execute('quicksort', window(outer, start, length))
+            expected = original.copy()
+            lo, hi = start + 2, start + 2 + length
+            expected[lo:hi] = sorted(original[lo:hi])
+            assert list(data) == expected
+            count += 1
+    too_long = array('I', range(1025))
+    try:
+        execute('quicksort', memoryview(too_long))
+    except AssertionError as error:
+        assert str(error) == 'precondition', error
+    else:
+        raise AssertionError('accepted oversized quicksort input')
     print(f'quicksort: {count} inputs, partition invariants and contracts')
 
 
@@ -253,6 +273,8 @@ def check_pool():
 
 def check_elf():
     entries = (0x400078, 0x401000, 0x123456789abc, 2**32 - 1, 2**32, 2**63, 2**64 - 1)
+    carries = {2**bit + delta for bit in range(0, 64, 8) for delta in (-1, 0, 1)}
+    entries = sorted(carries.union(entries))
     for entry in entries:
         for fill in (0, 0x55, 0xff):
             data = bytearray([fill] * 66)
@@ -290,6 +312,25 @@ def check_kernel():
             broken[i] = line | {field: 255}
             assert not execute('check', terms, hyps, broken, 2)
             count += 1
+    # Reorder initial proof lines without renumbering the terms. The
+    # chain requires exactly the three assumptions, independently of
+    # whether either derived proposition is also a hypothesis.
+    for order in permutations((0, 3, 4)):
+        assumptions = [dict(rule=0, claim=i, major=0, minor=0) for i in order]
+        first = dict(rule=1, claim=1, major=order.index(3), minor=order.index(0))
+        last = dict(rule=1, claim=2, major=order.index(4), minor=3)
+        proof = assumptions + [first, last]
+        for flags in product((False, True), repeat=len(terms)):
+            expected = all(flags[i] for i in order)
+            assert execute('check', terms, flags, proof, 2) == expected
+            count += 1
+        for row in (3, 4):
+            for key in ('major', 'minor'):
+                for index in (row, row + 1, 65535):
+                    broken = proof.copy()
+                    broken[row] = proof[row] | {key: index}
+                    assert not execute('check', terms, hyps, broken, 2)
+                    count += 1
     print(f'kernel: empty derivation and {count} assumption/MP variations')
 
 

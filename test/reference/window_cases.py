@@ -42,6 +42,57 @@ def check_windows(image):
     print(f'window_image={image.name} window_valid={valid} window_trapped={invalid}')
 
 
+WORD_SOURCE = '''(module Words (export main) (import) (checked-slices)
+  (fn amount ((n u64)) u64 (bounds (stack 128) (steps 128))
+    (when (== n 11) (return 0xffffffffffffffff)) (return n))
+  (fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))
+    (let (mut data) (type (array {word} 9)))
+    (for i 0 9 (set! (at data i) ({word} (+ 0x1020304050607080 i))))
+    (let base (amount (len (argv 1))))
+    (let length (amount (len (argv 2))))
+    (let pos (amount (len (argv 3))))
+    (let size (amount (len (argv 4))))
+    (let outer (window data base length))
+    (let inner (window outer pos size))
+    (when (> size 0)
+      (set! (at inner 0) ({word} 0x1122334455667788))
+      (set! (at outer (- (+ pos size) 1)) ({word} 0xffeeddccbbaa9988)))
+    (let _ (write 1 (view-as u8 inner)))
+    (let _ (write 1 (view-as u8 data)))
+    (return (len inner))))'''
+
+
+def word_windows(image, width):
+    # An end position exactly equal to the parent length is legal only
+    # for an empty window. Include additions that would wrap in u64.
+    maximum = 2**64 - 1
+    parents = [(0, 0), (0, 9), (1, 8), (3, 3), (4, 5), (8, 1), (9, 0),
+               (9, 1), (10, 0), (maximum, 0), (maximum, 2), (1, maximum)]
+    valid = trapped = 0
+    for base, length in parents:
+        end = min(length, 9)
+        positions = sorted({0, 1, max(end - 1, 0), end, end + 1, maximum})
+        for pos, size in product(positions, repeat=2):
+            args = ['x' * (11 if i == maximum else i) for i in (base, length, pos, size)]
+            if base + length > 9 or pos + size > length:
+                assert checked(image, *args, status=255).stdout == b'', args
+                trapped += 1
+                continue
+            words = [0x1020304050607080 + i for i in range(9)]
+            start = base + pos
+            if size:
+                words[start] = 0x1122334455667788
+                words[start + size - 1] = 0xffeeddccbbaa9988
+            # Check aliasing in both directions, including singleton
+            # windows where the parent write must overwrite the child.
+            expected = b''.join(x.to_bytes(8, 'little')[:width]
+                                for x in words[start:start + size] + words)
+            assert checked(image, *args, status=size).stdout == expected, args
+            valid += 1
+    assert (valid, trapped) == (45, 228)
+    return valid, trapped
+
+
 def compare_tiers(cli):
     work = cli.exe.parent
     source = work / 'windows.blade'
@@ -54,6 +105,14 @@ def compare_tiers(cli):
         image = work / f'windows-{name}'
         checked(exe, mode, source, '-o', image)
         check_windows(image)
+    for width in (2, 4, 8):
+        word = f'u{8 * width}'
+        source.write_text(WORD_SOURCE.format(word=word))
+        for name, exe, mode in compilers:
+            image = work / f'windows-{word}-{name}'
+            checked(exe, mode, source, '-o', image)
+            valid, trapped = word_windows(image, width)
+            print(f'window_image={image.name} window_valid={valid} window_trapped={trapped}')
 
 
 if __name__ == '__main__':

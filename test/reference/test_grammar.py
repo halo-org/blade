@@ -349,6 +349,48 @@ def lexical_boundaries(exe, grammars):
     print(f'quoted_atom_pairs={len(examples)}')
 
 
+def nesting_edges(exe, grammars):
+    # The grammar itself has no nesting limit. The native stack permits
+    # 256 levels including the module, function, return and leaf. Exercise
+    # the continuations of both the first and last argument of a form.
+    shapes = [('(not ', ')'), ('(+ ', ' n)'), ('(if true ', ' n)'),
+              ('(f ', ')'), ('(at data ', ')'), ('(window data 0 ', ')')]
+    accepted = rejected = 0
+    for prefix, suffix in shapes:
+        for depth in (1, 2, 31, 32, 127, 128, 249, 250, 251, 252, 253, 254, 255, 256):
+            expr = prefix * depth + 'n' + suffix * depth
+            text = function(f'(return {expr})')
+            stream = tokens(text)
+            assert all(g.accepts(stream) for g in grammars), text
+            status = 0 if depth <= 252 else 3
+            formatted = exe.text('fmt', data=text, expected=status)
+            exe.text('core', data=text, expected=status)
+            if not status:
+                assert tokens(formatted) == stream, text
+                assert exe.text('fmt', data=formatted) == formatted, text
+                accepted += 1
+            else:
+                rejected += 1
+    # Keep balanced lists and valid surrounding siblings. A missing or
+    # surplus child must not be borrowed from a parent continuation.
+    for pair in [('(not n)', '(not n n)'), ('(if true n n)', '(if true n)'),
+                 ('(at data n)', '(at data)'), ('(== n 0)', '(== n 0 1)'),
+                 ('(cond (on true n) n)', '(cond (on true n))'),
+                 ('(match n (case A n))', '(match n (case A))')]:
+        for depth in (0, 1, 2, 7, 31, 127):
+            for i, leaf in enumerate(pair):
+                nested = '(if true ' * depth + leaf + ' n)' * depth
+                source = function(f'(let x {nested}) (return x)')
+                stream = tokens(source)
+                assert all(g.accepts(stream) == (i == 0) for g in grammars), source
+                for mode in ('fmt', 'core'):
+                    exe.text(mode, data=source, expected=3 * i)
+                accepted += i == 0
+                rejected += i == 1
+    assert (accepted, rejected) == (96, 60)
+    print(f'nested_accepts={accepted} nested_rejections={rejected}')
+
+
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
@@ -358,6 +400,7 @@ def verify(exe, bench):
     predict.check_tables(full)
     check_machine(exe, full, core)
     lexical_boundaries(exe, (full, core))
+    nesting_edges(exe, (full, core))
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
     bad, good = list(negatives()), list(positives())
