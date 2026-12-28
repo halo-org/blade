@@ -360,51 +360,77 @@
       (need (== total d.heap-limit) "main mmap budget")
       (return total)))
 
-  (fn verifier (params (ds (slice Decl))) u64
-    (uses linux (read ds))
-    (bounds (stack 16384) (steps 1125899906842624))
+  (fn proof-trips (params (f Source) (i u64)) u64
+    (uses linux (read f))
+    (bounds (stack 8192) (steps 4398046511104))
 
     (body
-      (let per (local ds "verify"))
-      (let replay
-        (max2
-          (plus (budget ds "propagate-units") (budget ds "flip-signs"))
-          (max2 (budget ds "positive-bit") (budget ds "derive-clause"))))
-      (let worst (max2 (budget ds "prove-direct") (times 1024 (plus replay per))))
-      (return
-        (plus
-          (plus (budget ds "valid-context") (budget ds "positive-bit"))
-          (plus per worst)))))
+      (let lo (number f (+ i 2)))
+      (let hi (word f (+ i 3)))
+      (when (and (== lo 1) (same hi "end")) (body (return 30)))
+      (need (== lo 0) "proof loop start")
+      (when (same hi "steps") (body (return 1024)))
+      (when (same hi "rows") (body (return 5)))
+      (when (same hi "depth") (body (return 30)))
+      (let dispatches (* 31 1024))
+      (need (== (number f (+ i 3)) dispatches) "proof dispatch limit")
+      (return dispatches)))
 
-  (fn solver (params (ds (slice Decl)) (verify u64)) u64
-    (uses linux (read ds))
-    (bounds (stack 16384) (steps 1125899906842624))
+  (fn proof-charge (params (ds (slice Decl)) (d Decl) (i u64)) u64
+    (uses linux (read ds d))
+    (bounds (stack 262144) (steps 1125899906842624))
 
     (body
-      (let per (local ds "solve"))
-      (let flip (budget ds "flip-signs"))
-      (let cycle (budget ds "find-cycle"))
-      (let derive (budget ds "derive-clause"))
-      (let emit (budget ds "emit-step"))
-      (let seed (times 180 (plus (plus derive emit) per)))
-      (let jump
-        (plus
-          (plus (budget ds "conflict-core") (budget ds "jump-depth"))
-          (times 2 flip)))
-      (let pick
-        (max2 (plus (budget ds "equality-mask") derive) (budget ds "choose-literal")))
-      (let conflict (plus cycle (plus (budget ds "equality-conflict") pick)))
-      (let branch (max2 jump (max2 (plus cycle flip) conflict)))
-      (let decision
-        (plus (plus (budget ds "propagate-units") emit) (plus (times 31 per) branch)))
-      (let setup
-        (plus
-          (budget ds "valid-context")
-          (plus (budget ds "prove-direct") (budget ds "positive-bit"))))
-      (return
-        (plus
-          (plus setup verify)
-          (plus (plus per seed) (times (* 31 1024) decision))))))
+      (let f d.file)
+      (let k (kind f i))
+      (when (not (is-head k)) (body (return 1)))
+      (need (!= k Tok.While) "uncounted proof loop")
+      (when (== k Tok.For)
+        (body
+          (let body-id (slot f i "body"))
+          (let header (- body-id i))
+          (let per (plus header (proof-charge ds d body-id)))
+          (return (plus (+ header 1) (times (proof-trips f i) per)))))
+      (let (mut work) (type u64 1))
+      (when (== k Tok.Head)
+        (body
+          (let target (resolve ds d (word f i)))
+          (when (< target (len ds))
+            (body
+              (set! work (plus work (at ds target step-limit)))))))
+      (let (mut arity) (type u64 0))
+      (let (mut j) (type u64 (+ i 1)))
+      (while (< j (end f i))
+        (decreases (- (end f i) j))
+        (body
+          (when (and (== k Tok.Body) (== (kind f j) Tok.Head))
+            (body
+              (set! work (plus work 1))))
+          (set! work (plus work (proof-charge ds d j)))
+          (set! arity (+ arity 1))
+          (set! j (end f j))))
+
+      (when (and (== k Tok.Let) (== (kind f (+ i 1)) Tok.Mut))
+        (body
+          (return (- work 2))))
+      (when (and (== k Tok.Set) (== (kind f (+ i 1)) Tok.At))
+        (body
+          (return (- work 1))))
+      (when (and (== k Tok.At) (== arity 3)) (body (return (plus work 1))))
+      (when (and (or (== k Tok.Or) (== k Tok.And)) (> arity 2))
+        (body
+          (return (plus work (- arity 2)))))
+      (return work)))
+
+  (fn proof-budget (params (ds (slice Decl)) (name (slice u8))) u64
+    (uses linux (read ds name))
+    (bounds (stack 524288) (steps 4503599627370496))
+
+    (body
+      (let d (get ds name))
+      (let work (proof-charge ds d d.code))
+      (exact ds name work)
+      (return work)))
 
   (fn session-request (params (ds (slice Decl)) (fallback u64)) u64
     (uses linux (read ds))
@@ -452,8 +478,9 @@
 
       (need (== checked 84) "missing backend step check")
       (let heap (mappings ds))
-      (let verify (verifier ds))
-      (let solve (solver ds verify))
+      (let verify (proof-budget ds "verify"))
+      (let _ (proof-budget ds "search-clauses"))
+      (let solve (proof-budget ds "solve"))
       (let per (local ds "verify-body"))
       (let body-cost
         (plus
@@ -553,8 +580,6 @@
       (exact ds "finish-audit" finish)
       (exact ds "inspect-row" inspect)
       (exact ds "build-core" core)
-      (exact ds "verify" verify)
-      (exact ds "solve" solve)
       (exact ds "verify-body" body-cost)
       (exact ds "backend" backend)
       (exact ds "compile" compile-cost)
