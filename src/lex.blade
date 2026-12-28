@@ -175,6 +175,25 @@
 
   (const KeywordWidth u32 15)
 
+  (fn little-word (params (bytes (slice u8)) (start u64)) u64
+    (uses (read bytes))
+    (bounds (stack 40) (steps 256))
+    (spec
+      (requires (<= start (len bytes)) (<= 8 (- (len bytes) start)))
+      (ensures (== result (little-endian (window bytes start 8)))))
+
+    (body
+      (return
+        (|
+          (u64 (at bytes start))
+          (<< (u64 (at bytes (+ start 1))) 8)
+          (<< (u64 (at bytes (+ start 2))) 16)
+          (<< (u64 (at bytes (+ start 3))) 24)
+          (<< (u64 (at bytes (+ start 4))) 32)
+          (<< (u64 (at bytes (+ start 5))) 40)
+          (<< (u64 (at bytes (+ start 6))) 48)
+          (<< (u64 (at bytes (+ start 7))) 56)))))
+
   (fn keyword-match (params (src (slice u8)) (lo u64) (size u64) (row u32)) bool
     (uses (read src))
     (bounds (stack 80) (steps 372))
@@ -353,16 +372,37 @@
 
       (return 0)))
 
-  (fn skip-spaces (params (src (slice u8)) (pos u64)) u64
+  (fn skip-spaces (params (src (slice u8)) (start u64)) u64
     (uses (read src))
-    (bounds (stack 40) (steps 67108864))
+    (bounds (stack 144) (steps 134217728))
     (spec
-      (requires (<= pos (len src)) (<= (len src) 2097152))
-      (ensures (<= pos result) (<= result (len src)) (all-spaces src pos result)))
+      (requires (<= start (len src)) (<= (len src) 2097152))
+      (ensures (<= start result) (<= result (len src)) (all-spaces src start result)))
 
     (body
       (let limit (len src))
       (assert (<= limit 2097152))
+      (let (mut pos) (type u64 start))
+      (let blocks (u64 (>> (- limit start) 3)))
+      (assert (<= blocks 262144))
+      (for i 0 blocks
+        (invariant (<= i blocks) (<= pos limit))
+        (body
+          (let block (little-word src pos))
+          (let (mut diff) (type u64 (^ block 0x2020202020202020)))
+          (when (!= diff 0)
+            (body
+              (when (== (u32 diff) 0)
+                (body
+                  (set! pos (+ pos 4))
+                  (set! diff (>> diff 32))))
+              (when (== (u16 diff) 0)
+                (body
+                  (set! pos (+ pos 2))
+                  (set! diff (>> diff 16))))
+              (return (+ pos (u64 (== (u8 diff) 0))))))
+          (set! pos (+ pos 8))))
+
       (for i pos limit
         (invariant (<= i limit))
         (body
@@ -457,15 +497,20 @@
                       (let row (- (at PrefixHints index) SlotBase))
                       (when (< row Tok.Close)
                         (body
-                          (let n (- (at PrefixHints (+ index 1)) 48))
+                          (let n (u64 (- (at PrefixHints (+ index 1)) 48)))
                           (when
-                            (and
-                              (<=
-                                (at classes (at src (+ start n))) ByteClass.Parenthesis)
-                              (keyword-match src start n row))
+                            (<= (at classes (at src (+ start n))) ByteClass.Parenthesis)
                             (body
-                              (set! kind row)
-                              (set! end (+ start n))))))))
+                              (when
+                                (==
+                                  (<<
+                                    (^
+                                      (little-word src start)
+                                      (little-word Heads (* (u64 row) KeywordWidth)))
+                                    (* 8 (- 8 n))) 0)
+                                (body
+                                  (set! kind row)
+                                  (set! end (+ start n))))))))))
                   (when (== kind Tok.Name)
                     (body
                       (let atom (scan-atom classes src start c))
