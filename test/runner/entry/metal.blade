@@ -4,7 +4,7 @@
 
   (const GuestBytes u64 24576)
 
-  (const PairCount u64 16)
+  (const PairCount u64 26)
 
   (const BudgetChecks u64 6)
 
@@ -28,11 +28,11 @@
 
   (const ImageControls u64 8)
 
-  (const ImplementationControls u64 28)
+  (const ImplementationControls u64 54)
 
   (const EditBytes u64 3)
 
-  (const EditCount u64 172)
+  (const EditCount u64 196)
 
   (const PurityFailure u64 56)
 
@@ -393,10 +393,55 @@
     (feed s "@/bin/image-fixture" image 255)
     (feed s "@/fixture-rel" image 255))
 
+  (fn field32 ((image (slice u8)) (offset u64)) u64
+    (uses (read image))
+    (bounds (stack 256) (steps 65536))
+
+    (return (u64 (at (view-as u32 (window image offset 4)) 0))))
+
+  (fn entry-links ((image (slice u8))) bool
+    (uses (read image))
+    (bounds (stack 4096) (steps 1048576))
+
+    (when (!= (len image) GuestBytes) (return false))
+    (let header (view-as u64 (window image 0 176)))
+    (let origin (at header 11))
+    (let entry (at header 3))
+    (let writable (at header 18))
+    (let stack-top (+ writable (at header 20)))
+    (when
+      (or
+        (!= origin 0x100000)
+        (!= entry (+ origin 0x100))
+        (!= entry (field32 image 216))
+        (!= writable (+ origin 4096)))
+      (return false))
+    (let continuation (field32 image 0x13d))
+    (when (!= continuation (+ origin 0x200)) (return false))
+    (let landing (- continuation origin))
+    (let gdt (field32 image 0x10e))
+    (let idt (+ continuation 23 (field32 image (+ landing 19))))
+    (return
+      (and
+        (== (field32 image 0x102) 0x36d76289)
+        (== (+ 0x108 (u64 (at image 0x107))) 0x10b)
+        (== gdt (+ origin 0x818))
+        (== (at image 0x117) 0x20)
+        (== (field32 image 0x11c) writable)
+        (== (field32 image 0x124) 0xc0000080)
+        (== (field32 image 0x12b) 0x900)
+        (== (field32 image 0x135) 0x80010001)
+        (== (at (view-as u16 (window image 0x141 2)) 0) 8)
+        (== (field32 image (+ landing 1)) 16)
+        (== (field32 image (+ landing 12)) stack-top)
+        (== idt (+ gdt 8))
+        (== (field32 image 0x822) (+ writable 16384)))))
+
   (fn writer-faults ((session (ref Launch)) (image (slice u8))) u64
     (uses linux (write session) (read image))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
 
+    (need (entry-links image) "boot entry links")
     (let writer (source (path session "@/headers.blade")))
     (let (mut edits) (Cursor (load "test/runner/entry/metal.faults")))
     (let (mut count) 0)
@@ -413,7 +458,12 @@
         (feed session (args "@/bin/image-fixture" (args offset row.data)) image 0)
         (let expected (join session.output ""))
         (capture session "@/broken.blade" expected)
-        (reject-layout session)
+        (if (same scope "boot32")
+          (body
+            (need (not (entry-links session.output)) "accepted boot operand fault")
+            (reject-image session InvalidGuest))
+          (body
+            (reject-layout session)))
         (set! count (+ count 1))))
 
     (need (== count ImplementationControls) "missing guest implementation control")
@@ -484,6 +534,38 @@
 
     (return (+ EditCount boundaries PairCount IdtGates)))
 
+  (fn scan-bits ((session (ref Launch)) (image (slice u8))) u64
+    (uses linux (write session) (read image))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let files (args core-file "@/scan.blade"))
+    (let (mut rejected) (type u64 0))
+    (for tier 0 2
+      (let cc (select (== tier 0) baseline checked))
+      (build-image session (args cc files) "@/scan")
+      (quiet session "@/bin/blade_rel verify @/scan" 0)
+      (execute session "@/scan" 0)
+      (require session
+        (and (== (len session.output) (* 2 GuestBytes)) (== (len session.errors) 0))
+        "guest scan size")
+      (require session
+        (same image (window session.output 0 GuestBytes)) "guest scan restoration")
+      (let masks (window session.output GuestBytes GuestBytes))
+      (let (mut count) (type u64 0))
+      (for offset 0 GuestBytes
+        (let mask (u64 (at masks offset)))
+        (let lane (& (+ offset (>> offset 3)) 7))
+        (let expected (select (< offset 0x404) (u64 255) (<< (u64 1) lane)))
+        (when (!= mask expected)
+          (need false (args "accepted guest edit at" (number offset))))
+        (for bit 0 8
+          (set! count (+ count (& (>> mask bit) 1)))))
+
+      (need (== count (+ GuestBytes (* 7 0x404))) "guest bit scan coverage")
+      (set! rejected count))
+
+    (return rejected))
+
   (fn image-checks ((session (ref Launch))) unit
     (uses linux (write session))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -497,12 +579,14 @@
     (let checks (proofs session))
     (probes session image)
     (let rejected (alterations session image))
+    (let scanned (scan-bits session image))
     (let faults (writer-faults session image))
     (metric "image_bytes=" GuestBytes)
     (metric " paging_entries=" PagingEntries)
     (metric " idt_gates=" IdtGates)
     (metric " axioms=" GuestAxioms)
     (metric " rejected=" rejected)
+    (metric " scanned_bits=" scanned)
     (metric " host_audits=" HostAudits)
     (metric " guest_controls=" OperandControls)
     (metric " budget_controls=" controls)
@@ -511,5 +595,5 @@
     (metric " swaps=" swaps)
     (metric " implementation_controls=" faults)
     (count-field " checks="
-      (+ PagingEntries IdtGates GuestAxioms rejected HostAudits OperandControls controls
-        ImageControls swaps faults checks))))
+      (+ PagingEntries IdtGates GuestAxioms rejected scanned HostAudits OperandControls
+        controls ImageControls swaps faults checks))))
