@@ -5,15 +5,21 @@
 
 /* Keep the same boundaries, iteration counts, sampling and units as the
    verified executables. Each row includes the checksum fold in its timing. */
-static void measure(const char *name, uint64_t bytes, uint64_t start,
-                    uint64_t hash, uint64_t expected) {
-    uint64_t end = now_ns();
-    check(end > start, "non-positive interval");
+void emit_sample(const char *name, uint64_t units, uint64_t elapsed,
+                 uint64_t hash, uint64_t expected) {
+    check(elapsed > 0, "non-positive interval");
     if (hash != expected) {
         fprintf(stderr, "%s: got %#" PRIx64 ", expected %#" PRIx64 "\n", name, hash, expected);
         exit(1);
     }
-    printf("%s 0x%" PRIx64 " %" PRIu64 " %" PRIu64 "\n", name, hash, end - start, bytes);
+    printf("%s 0x%" PRIx64 " %" PRIu64 " %" PRIu64 "\n", name, hash, elapsed, units);
+}
+
+void measure(const char *name, uint64_t units, uint64_t start,
+             uint64_t hash, uint64_t expected) {
+    uint64_t end = now_ns();
+    check(end > start, "non-positive interval");
+    emit_sample(name, units, end - start, hash, expected);
 }
 
 static void parsers(void) {
@@ -168,5 +174,8 @@ int main(void) {
     parsers();
     crypto_encode();
     crypto();
+    bench_wire();
+    bench_collections();
+    bench_public();
     return fflush(stdout) != 0;
 }

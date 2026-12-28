@@ -2,13 +2,20 @@
   (export main)
   (import BenchControl Process NativeTest BootFiles)
 
-  (const Names
-    (slice u8)
-    "csv json resp utf8 lz77-pack lz77-unpack crc32 crc32c adler32 fnv1a64 hex-encode hex-decode base64-encode base64-decode sha256 blake2s chacha20 chacha20-poly1305")
+  (enum Format u8
+    (Bytes 0)
+    (Crypto 1)
+    (Operations 2)
+    (Ops 3)
+    (Elapsed 4)
+    (Collections 5)
+    (Suite 6)
+    (Public 7))
 
-  (const ParserEnd u64 4)
-
-  (const EncodeEnd u64 14)
+  (struct Batch
+    (data (slice u8))
+    (format Format)
+    (names (slice u8)))
 
   (struct Samples
     (blade (array u64 101))
@@ -47,7 +54,8 @@
       (set! (at row.ratio i) (/ (+ (* gcc 1000000) (/ blade 2)) blade)))
     (return unit))
 
-  (fn render ((out (ref Text)) (row (ref Samples)) (n u64) (units u64)) unit
+  (fn render ((out (ref Text)) (row (ref Samples)) (n u64) (units u64) (byte-rate bool))
+    unit
     (uses linux (write out row))
     (bounds (stack 32768) (heap 4096) (steps 1152921504606846976))
 
@@ -57,9 +65,9 @@
     (add-number out blade)
     (add out " gcc_ns=")
     (add-number out gcc)
-    (add out " blade_Bps=")
+    (add out (select byte-rate " blade_Bps=" " blade_ops_per_sec="))
     (add-number out (/ (* units 1000000000) blade))
-    (add out " gcc_Bps=")
+    (add out (select byte-rate " gcc_Bps=" " gcc_ops_per_sec="))
     (add-number out (/ (* units 1000000000) gcc))
     (add out " speedup=")
     (let scaled (median (window row.ratio 0 n)))
@@ -67,16 +75,30 @@
     (add out ".")
     (return (add out (rest (number (+ 1000000 (% scaled 1000000))) 1))))
 
+  (fn rate-name ((format Format)) (slice u8)
+    (bounds (stack 256) (steps 4096))
+
+    (when (or (== format Format.Bytes) (== format Format.Crypto))
+      (return "bytes-per-second"))
+    (when (== format Format.Operations) (return "operations-per-second"))
+    (when (or (== format Format.Ops) (== format Format.Public))
+      (return "ops-per-second"))
+    (return "per-second"))
+
   (fn matching
-    ((data (slice u8)) (name (slice u8)) (hash (slice u8)) (units u64) (sexpr bool)) u64
+    ((data (slice u8)) (name (slice u8)) (hash (slice u8)) (units u64) (format Format))
+    u64
     (uses linux (read data name hash))
     (bounds (stack 32768) (heap 33554432) (steps 1152921504606846976))
 
+    (let sexpr
+      (or (== format Format.Crypto) (== format Format.Public) (== format Format.Suite)))
+    (let timing (select (== format Format.Suite) ") (median-ns " ") (elapsed-ns "))
     (let key (join (select sexpr (join "(workload " name) name) " "))
     (let prefix
       (join
         (select sexpr "(checksum " "checksum=")
-        (join hash (select sexpr ") (elapsed-ns " " ns="))))
+        (join hash (select sexpr timing " ns="))))
     (let (mut input) (type Cursor (Cursor data)))
     (let (mut ns) (type u64 0))
     (while (> (len input.data) 0)
@@ -88,12 +110,17 @@
         (let (mut tail) (type Cursor (Cursor (rest fields (len prefix)))))
         (set! ns (decimal (split (ref tail) (select sexpr (u8 41) (u8 32)))))
         (when (== ns 0) (return 0))
-        (let rate (number (/ (* units 1000000000) ns)))
-        (let expected
-          (select sexpr
-            (join " (bytes-per-second " (join rate "))"))
-            (join "bytes-per-second=" rate)))
-        (when (not (same tail.data expected)) (return 0))))
+        (if (== format Format.Elapsed)
+          (body
+            (when (!= (len tail.data) 0) (return 0)))
+          (body
+            (let rate (number (/ (* units 1000000000) ns)))
+            (let field (rate-name format))
+            (let expected
+              (select sexpr
+                (join " (" (join field (join " " (join rate "))"))))
+                (join field (join "=" rate))))
+            (when (not (same tail.data expected)) (return 0))))))
 
     (return ns))
 
@@ -103,15 +130,28 @@
 
     (let line "x checksum=0xfedcba9876543210 ns=10 bytes-per-second=200000000\n")
     (let hash "0xfedcba9876543210")
-    (need (== (matching line "x" hash 2 false) 10) "valid row")
-    (need (== (matching line "x" "0xfedcba9876543211" 2 false) 0) "wrong checksum")
-    (need (== (matching line "y" hash 2 false) 0) "missing row")
-    (need (== (matching line "x" hash 3 false) 0) "wrong byte count")
-    (need (== (matching (join line line) "x" hash 2 false) 0) "duplicate row")
+    (need (== (matching line "x" hash 2 Format.Bytes) 10) "valid row")
+    (need
+      (== (matching line "x" "0xfedcba9876543211" 2 Format.Bytes) 0) "wrong checksum")
+    (need (== (matching line "y" hash 2 Format.Bytes) 0) "missing row")
+    (need (== (matching line "x" hash 3 Format.Bytes) 0) "wrong byte count")
+    (need (== (matching (join line line) "x" hash 2 Format.Bytes) 0) "duplicate row")
     (let crypto
       "(workload y (checksum 0x12) (elapsed-ns 20) (bytes-per-second 100000000))\n")
-    (need (== (matching crypto "y" "0x12" 2 true) 20) "crypto row")
-    (need (== (matching crypto "y" "0x1" 2 true) 0) "truncated crypto checksum")
+    (need (== (matching crypto "y" "0x12" 2 Format.Crypto) 20) "crypto row")
+    (need
+      (== (matching crypto "y" "0x1" 2 Format.Crypto) 0) "truncated crypto checksum")
+    (let median-row
+      "(workload y (checksum 0x12) (median-ns 20) (per-second 100000000))")
+    (need (== (matching median-row "y" "0x12" 2 Format.Suite) 20) "median row")
+    (need (== (matching median-row "y" "0x12" 2 Format.Public) 0) "wrong sample type")
+    (let ops "z checksum=0x5 ns=10 ops-per-second=300000000")
+    (need (== (matching ops "z" "0x5" 3 Format.Ops) 10) "operations rate")
+    (need (== (matching ops "z" "0x5" 3 Format.Bytes) 0) "wrong units")
+    (need (== (matching ops "z" "0x5" 3 Format.Elapsed) 0) "trailing fields")
+    (need
+      (== (matching "z checksum=0x5 ns=10" "z" "0x5" 3 Format.Elapsed) 10)
+      "elapsed only")
     (let (mut samples) (type Samples))
     (let row (ref samples))
     (sample row 0 999 999)
@@ -119,7 +159,7 @@
     (sample row 2 20 10)
     (sample row 3 100 25)
     (let out (text 256))
-    (render (ref out) row 3 2)
+    (render (ref out) row 3 2 true)
     (need
       (same
         (bytes (ref out))
@@ -140,8 +180,9 @@
     (let s (ref session))
     (start s (join dir "/work"))
     (let gcc (join dir "/gcc"))
-    (let (mut rows) (type (array Samples 18)))
-    (let result (text 8192))
+    (let (mut rows) (type (array Samples 48)))
+    (let (mut batches) (type (array Batch 11)))
+    (let result (text 16384))
     (let out (ref result))
     (when (> n 0)
       (add out "compiler=gcc-O3 cpu=")
@@ -154,36 +195,84 @@
       (let (mut ref-data) (type (slice u8) ""))
       (when gcc-first (set! ref-data (run s gcc)))
       (let parsers (run s (join dir "/parsers")))
-      (let codecs (run s (join dir "/crypto_encode")))
-      (let crypto (run s (join dir "/crypto")))
+      (set! (at batches 0) (Batch parsers Format.Bytes "csv json resp utf8"))
+      (set!
+        (at batches 1)
+        (Batch
+          (run s (join dir "/crypto_encode")) Format.Bytes
+          "lz77-pack lz77-unpack crc32 crc32c adler32 fnv1a64 hex-encode hex-decode base64-encode base64-decode"))
+      (set!
+        (at batches 2)
+        (Batch
+          (run s (join dir "/crypto")) Format.Crypto
+          "sha256 blake2s chacha20 chacha20-poly1305"))
+      (set!
+        (at batches 3)
+        (Batch parsers Format.Bytes "http websocket websocket-masked cbor dns"))
+      (set!
+        (at batches 4)
+        (Batch
+          (run s (join dir "/http_ws")) Format.Operations
+          "http-request http-response ws-client ws-server ws-mask"))
+      (set!
+        (at batches 5)
+        (Batch
+          (run s (join dir "/net_routing")) Format.Ops
+          "h2-frame ipv4-cidr ipv6-cidr route-lookup"))
+      (set!
+        (at batches 6)
+        (Batch (run s (join dir "/codecs")) Format.Elapsed "cbor-text cbor-items html"))
+      (set!
+        (at batches 7)
+        (Batch
+          (run s (join dir "/collections_extra")) Format.Collections
+          "btree-ops btree-ranges ring-single-bytes ring-block-bytes slab-ops"))
+      (set!
+        (at batches 8)
+        (Batch (run s (join dir "/suite")) Format.Suite "ring-bytes timer-ops"))
+      (set!
+        (at batches 9)
+        (Batch (run s (join dir "/uri_timer")) Format.Ops "uri timer"))
+      (set!
+        (at batches 10)
+        (Batch
+          (run s (join dir "/pk_crypto")) Format.Public
+          "sha512-16KiB x25519 ed25519-sign ed25519-verify"))
       (when (not gcc-first) (set! ref-data (run s gcc)))
-      (let (mut names) (type Cursor (Cursor Names)))
       (let (mut refs) (type Cursor (Cursor ref-data)))
-      (for j 0 18
-        (let name (next-item (ref names)))
-        (let (mut c) (type Cursor (Cursor (split (ref refs) 10))))
-        (need (same name (next-item (ref c))) (args "expected C workload" name))
-        (let hash (next-item (ref c)))
-        (let elapsed (decimal (next-item (ref c))))
-        (let units (decimal c.data))
-        (need (and (> units 0) (<= units 1073741824)) "invalid byte count")
-        (let data
-          (select (< j ParserEnd) parsers (select (< j EncodeEnd) codecs crypto)))
-        (let ns (matching data name hash units (>= j EncodeEnd)))
-        (need (> ns 0) (args "Blade/GCC mismatch:" (args name hash)))
-        (let row (ref (at rows j)))
-        (sample row i ns elapsed)
-        (when (== i n)
-          (add out name)
-          (add out " checksum=")
-          (add out hash)
-          (add out " bytes=")
-          (add-number out units)
-          (when (> n 0) (render out row n units))
-          (newline out)))
+      (let (mut j) (type u64 0))
+      (for batch 0 (len batches)
+        (let group (at batches batch))
+        (let (mut names) (type Cursor (Cursor group.names)))
+        (while (> (len names.data) 0)
+          (decreases (len names.data))
+          (let name (next-item (ref names)))
+          (let (mut c) (type Cursor (Cursor (split (ref refs) 10))))
+          (need (same name (next-item (ref c))) (args "expected C workload" name))
+          (let hash (next-item (ref c)))
+          (let elapsed (decimal (next-item (ref c))))
+          (let units (decimal c.data))
+          (need (and (> units 0) (<= units 1073741824)) "invalid workload size")
+          (let ns (matching group.data name hash units group.format))
+          (need (> ns 0) (args "Blade/GCC mismatch:" (args name hash)))
+          (let row (ref (at rows j)))
+          (sample row i ns elapsed)
+          (when (== i n)
+            (let byte-rate
+              (or
+                (== group.format Format.Bytes)
+                (== group.format Format.Crypto)
+                (starts name "ring-")))
+            (add out name)
+            (add out " checksum=")
+            (add out hash)
+            (add out (select byte-rate " bytes=" " ops="))
+            (add-number out units)
+            (when (> n 0) (render out row n units byte-rate))
+            (newline out))
+          (set! j (+ j 1))))
 
-      (need
-        (and (== (len refs.data) 0) (== (len names.data) 0)) "unexpected workloads"))
+      (need (and (== (len refs.data) 0) (== j (len rows))) "unexpected workloads"))
 
     (publish (bytes out))
     (return 0)))
