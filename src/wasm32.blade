@@ -1,5 +1,6 @@
 (module Wasm32
-  (export WOp WSection WMode wasm-build wasm-checked portable-tree parameter-lanes)
+  (export WOp WSection WMode wasm-build wasm-checked portable-tree parameter-lanes
+    reverse-pair)
   (import Normalize Arena Lex Parse X64 Diag)
 
   (enum WOp u8
@@ -2693,6 +2694,49 @@
     (byte o WOp.End)
     p)
 
+  (fn tail-guard ((o (ref Buffer)) (b (slice u8)) (i u64)) u64
+    (uses (write o) (read b))
+    (bounds (stack 256) (steps 268435456))
+
+    (when (!= (at b (+ i 1)) EmptyBlock) (return 0))
+    (let (mut p) (type u64 (+ i 2)))
+    (let (mut split) (type u64 0))
+    (for j 0 128
+      (when (> (+ p 4) (len b)) (return 0))
+      (let op (at b p))
+      (when (< op WOp.Call)
+        (let jump (== op WOp.Branch))
+        (let end (+ p (* 2 (u64 jump))))
+        (let next (at b (+ end 1)))
+        (when
+          (or
+            (== split 0)
+            (and jump (>= (- (at b (+ p 1)) 1) 127))
+            (!= (at b end) WOp.End)
+            (and (!= next WOp.End) (!= next WOp.Else)))
+          (return 0))
+        (let cmp (u64 (at b split)))
+        (emit-bytes o (window b i (- split i)))
+        (when (!= cmp WOp.EqZero)
+          (byte o (^ cmp (choose-word (<= cmp WOp.NotEqual) 1 6))))
+        (emit-immediate o WOp.BranchIf 0)
+        (emit-bytes o (window b (+ split 3) (- p (+ split 3))))
+        (when jump (emit-immediate o WOp.Branch (- (at b (+ p 1)) 1)))
+        (return (+ end 1)))
+      (if
+        (and
+          (== split 0)
+          (< (- op WOp.EqZero) 11)
+          (== (at b (+ p 1)) WOp.If)
+          (== (at b (+ p 2)) EmptyBlock))
+        (body
+          (set! split p)
+          (set! p (+ p 3)))
+        (body
+          (set! p (next-op b p)))))
+
+    0)
+
   (fn conditional-step ((o (ref Buffer)) (b (slice u8)) (i u64)) u64
     (uses (write o) (read b))
     (bounds (stack 192) (steps 16384))
@@ -2725,6 +2769,56 @@
     (byte o WOp.Add)
     (emit-immediate o WOp.LocalTee local)
     (+ i 13))
+
+  (const Rotate8MaskOdd u64 0x7883fe8041780841)
+
+  (const Rotate24MaskEven u64 0x07fc81ff41781841)
+
+  (const IgnoreRotateHighBits u64 0xffffffffffff9fff)
+
+  (fn reverse-pair ((b (slice u8))) bool
+    (uses (read b))
+    (bounds (stack 128) (steps 512))
+    (spec
+      (ensures (implies result (>= (len (old b)) 23))))
+
+    (when
+      (or
+        (< (len b) 23)
+        (!= (at b 0) WOp.LocalGet)
+        (>= (at b 1) 128)
+        (!= (at b 2) WOp.Const32)
+        (!= (at b 10) WOp.And)
+        (!= (at b 11) WOp.LocalGet)
+        (!= (at b 1) (at b 12))
+        (!= (at b 21) WOp.And))
+      (return false))
+    (let op (at b 22))
+    (when (not (or (== op WOp.Or) (== op WOp.Xor) (== op WOp.Add))) (return false))
+    (let x (& (at (view-as u64 (window b 2 8)) 0) IgnoreRotateHighBits))
+    (let y (& (at (view-as u64 (window b 13 8)) 0) IgnoreRotateHighBits))
+    (or
+      (and (== x Rotate8MaskOdd) (== y Rotate24MaskEven))
+      (and (== y Rotate8MaskOdd) (== x Rotate24MaskEven))))
+
+  (fn compact-reverse ((o (ref Buffer)) (b (slice u8)) (i u64)) u64
+    (uses (write o) (read b))
+    (bounds (stack 192) (steps 32768))
+
+    (when (not (reverse-pair (window b i (- (len b) i)))) (return 0))
+    (let x (at b (+ i 1)))
+    (local-get o x)
+    (local-get o x)
+    (const-word o 16)
+    (byte o WOp.RotateRight)
+    (byte o WOp.Xor)
+    (const-word o 0xff00ff00)
+    (byte o WOp.And)
+    (local-get o x)
+    (byte o WOp.Xor)
+    (const-word o 8)
+    (byte o WOp.RotateRight)
+    (+ i 23))
 
   (fn compact-local ((o (ref Buffer)) (b (slice u8)) (i u64)) u64
     (uses (write o) (read b))
@@ -2764,8 +2858,10 @@
       (let (mut end) (type u64 0))
       (when (and (not load) (== (at b i) WOp.LocalGet))
         (set! end (compact-local o b i))
+        (when (== end 0) (set! end (compact-reverse o b i)))
         (when (== end 0) (set! end (span-loops o b i))))
       (when (== (at b i) WOp.Loop) (set! end (guarded-loop o b i)))
+      (when (== (at b i) WOp.If) (set! end (tail-guard o b i)))
       (when (< (- (at b i) WOp.EqZero) 11) (set! end (conditional-step o b i)))
       (when load
         (set! end (forward-loads o b i))

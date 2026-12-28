@@ -641,6 +641,32 @@ for (const start of [1, 1024, 65533]) {
 assert.equal(spliceCases, 84);
 console.log(JSON.stringify({spliceCases, bytes: splices.bytes}));
 
+// The masked halves reverse the same four bytes only when both rotate
+// counts, masks and source words agree. Use byte order as the oracle.
+const reverse = portable(fixture('reverse.blade'), 'reverse', false, true);
+assert(reverse.bytes <= 235, 'byte reversal fixture grew');
+const reverseArena = Buffer.from(reverse.memory.buffer);
+let reverseCases = 0;
+for (const x of [0, 1, 0x11223344, 0x3fffffff, 0x017fff80, 0x1555aaaa]) {
+    for (const y of [...edges, 0xaaff0180, 0x11223344]) {
+        for (const out of [1, 4096, reverseArena.length - 24]) {
+            const a = wire(x).readUInt32BE(), b = wire(y).readUInt32BE();
+            const hi = a & 0xff00ff00, lo = a & 0x00ff00ff;
+            const result = wire(b, a, hi | (b & 0x00ff00ff), a & ~1,
+                hi | ((x >>> 16 | x << 16) & 0x00ff00ff), hi - lo);
+            compare(reverse.host, wire(x, y, out, 0, out, result.length), Buffer.concat([wire(a), result]));
+            reverseArena.fill(0xa5);
+            const expected = Buffer.from(reverseArena);
+            result.copy(expected, out);
+            assert.equal(reverse.run(x, y, out) >>> 0, a);
+            assert.deepEqual(reverseArena, expected);
+            ++reverseCases;
+        }
+    }
+}
+assert.equal(reverseCases, 180);
+console.log(JSON.stringify({reverseCases, bytes: reverse.bytes}));
+
 // Nested disjunctions can select a previous predicate, but arithmetic
 // consumes that fact. Store the answers separately so errors cannot cancel.
 const predicateFile = fixture('predicates.blade');
@@ -695,6 +721,57 @@ for (const [before, after] of [
 }
 assert.deepEqual([predicateCases, predicateTraps, predicateRejects], [640, 320, 10]);
 console.log(JSON.stringify({predicateCases, predicateTraps, predicateRejects, bytes: predicates.bytes}));
+
+// A failed inner test can branch to the end of an enclosing arm, but
+// must neither enter its else nor skip code after a non-tail condition.
+const nested = portable(fixture('nested.blade'), 'nested', false, true);
+assert(nested.bytes <= 195, 'nested guard fixture grew');
+const nestedArena = Buffer.from(nested.memory.buffer);
+let nestedCases = 0;
+for (const n of [0, 1, 2, 5, 8, 23]) {
+    for (const p of [1, 65533, nestedArena.length - n]) {
+        for (const first of [0, 1, 127, 128, 255]) {
+            for (const stop of [0, n >> 1, n]) {
+                const data = Buffer.alloc(n, first);
+                if (stop < n) data[stop] = 10;
+                let h = 0;
+                for (const byte of data) {
+                    if (byte === 10) break;
+                    h = (Math.imul(h, 31) + byte) >>> 0;
+                }
+                const end = stop === n, out = 8193;
+                const result = wire(end ? Number(!h) : 2, n && h <= 127 ? h : 0,
+                    end ? 0 : h > 127 ? 3 : 4);
+                const value = (h + Number(!end)) >>> 0;
+                const input = Buffer.concat([wire(p, n, out, n, out, result.length), data]);
+                compare(nested.host, input, Buffer.concat([wire(value), result]));
+                nestedArena.fill(0);
+                data.copy(nestedArena, p);
+                const expected = Buffer.from(nestedArena);
+                result.copy(expected, out);
+                assert.equal(nested.run(p, n, out) >>> 0, value);
+                assert.deepEqual(nestedArena, expected);
+                ++nestedCases;
+            }
+        }
+    }
+}
+assert.equal(nestedCases, 270);
+const nestedHex = readFileSync(join(dir, 'nested.wasm')).toString('hex');
+execFileSync(validator, [join(dir, 'nested.wasm')]);
+for (const [before, after] of [
+    ['410a460d00', '410a460d03'], // conditional branch beyond function
+    ['21000c010b0b', '21000c030b0b'], // rebased backedge beyond function
+    ['20040d002002', '20040d022002'], // else guard beyond function
+    ['41ff004b0d00', '41ff00920d00'], // floating addition on word operands
+]) {
+    assert.equal(nestedHex.split(before).length, 2, before);
+    const blob = Buffer.from(nestedHex.replace(before, after), 'hex');
+    assert.equal(WebAssembly.validate(blob), false, before);
+    writeFileSync(moduleFile, blob);
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}
+console.log(JSON.stringify({nestedCases, nestedRejections: 4, bytes: nested.bytes}));
 
 // The first two scans have the same trip guard. Even on the zero-trip
 // path the updated end must be visible before the sentinel scan traps.
