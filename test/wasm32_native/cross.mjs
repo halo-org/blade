@@ -761,6 +761,82 @@ for (const [before, after] of [
 assert.deepEqual([scanCases, scanTraps], [90, 18]);
 console.log(JSON.stringify({scanCases, scanTraps, bytes: scans.bytes}));
 
+// A helper returning zero from inside a loop can branch straight past a
+// one-armed caller. A nonzero early return or a caller else must not.
+const gateFile = fixture('gates.blade');
+const gateSource = readFileSync(gateFile, 'utf8');
+const gateVariants = [
+    ['gates', gateSource],
+    ['nonzero-exit', gateSource.replace('(return 0)', '(return 7)')
+        .replace('(- a 8)', '(- a 0xffffffc0)')],
+    ['caller-else', gateSource.replace('(when (accept x y)', '(if (accept x y) (body')
+        .replace('(when (!= p 0)', '(body (set! value (+ value 17)))) (when (!= p 0)')],
+];
+let gateCases = 0, gateTraps = 0;
+for (const [name, text] of gateVariants) {
+    const path = join(dir, name + '.blade');
+    writeFileSync(path, text);
+    const {host, bytes, memory, run} = portable(path, name, false, true);
+    if (name === 'gates') assert(bytes <= 353, 'inlined guard grew');
+    const mem = Buffer.from(memory.buffer);
+    for (const [p, out] of [[0, 32], [1023, 1023], [131063, 131056]]) {
+        for (const x of edges) {
+            for (const delta of [0, 1, 2]) {
+                const y = (x + delta) >>> 0;
+                for (const mask of [0, 1, 2, 0x80000000, 0xffffffff]) {
+                    const ch = (x + delta + 48) & 255;
+                    const data = wire(x, y, ch).subarray(0, 9);
+                    mem.fill(0xa5);
+                    data.copy(mem, p);
+                    const expected = Buffer.from(mem);
+                    const raw = Number(x === y) | mask;
+                    const output = wire(Number(x <= y && y !== mask), raw ? 17 : 99, raw,
+                        Number(ch >= 48 && ch <= 51));
+                    output.copy(expected, out);
+                    const input = Buffer.concat([wire(p, mask, out, 9, out, 16), data]);
+                    const accept = x === 0 ? name === 'nonzero-exit' : delta === 2;
+                    if (accept && mask === 0xffffffff) {
+                        compare(host, input, Buffer.alloc(0), 65);
+                        assert.throws(() => run(p, mask, out), WebAssembly.RuntimeError);
+                        ++gateTraps;
+                    } else {
+                        const step = name === 'nonzero-exit' ? 64 : -8;
+                        let value = y + (x <= mask ? step : 0) + x + Number(x === y) + ch;
+                        if (accept) value ^= 0x80000000;
+                        else if (name === 'caller-else') value += 17;
+                        if (p) {
+                            // The 0..2 induction slot exits as zero, not two.
+                            for (const [base, lo, hi] of [[3,0,2], [5,2,4], [7,0,2], [11,1,2], [13,0,2]]) {
+                                for (let i = lo; i < hi; ++i) value = Math.imul(value, base) + i;
+                            }
+                        }
+                        compare(host, input, Buffer.concat([wire(value), output]));
+                        assert.equal(run(p, mask, out) >>> 0, value >>> 0, name);
+                        ++gateCases;
+                    }
+                    assert.deepEqual(mem, expected, name + ': writes up to trap');
+                }
+            }
+        }
+    }
+}
+assert.deepEqual([gateCases, gateTraps], [1008, 72]);
+const gateHex = readFileSync(join(dir, 'gates.wasm')).toString('hex');
+execFileSync(validator, [join(dir, 'gates.wasm')]);
+for (const [before, after] of [
+    ['460d01200d', '460d03200d'], // past loop, guard and function
+    ['450d000340', '450d020340'], // past guard and function
+    ['41786c2007', '4178922007'], // float operation on a word step
+    ['45220d0d00', '45217e0d00'], // missing induction slot
+]) {
+    assert.equal(gateHex.split(before).length, 2);
+    const blob = Buffer.from(gateHex.replace(before, after), 'hex');
+    assert.equal(WebAssembly.validate(blob), false, before);
+    writeFileSync(moduleFile, blob);
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}
+console.log(JSON.stringify({gateCases, gateTraps, gateRejections: 4}));
+
 // A compact non-tail return branches to a typed block. Both validators
 // must check the value at the actual branch, not just at the final end.
 function resultBlock(body, valid) {

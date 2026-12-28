@@ -264,6 +264,31 @@ initial('guard', '(if (== x 0) (body (set! x 7)) (body (set! x 2)))', 14);
 initial('skipped', '(while (!= p 0) (set! x 7) (set! p 0))', 7);
 console.log('fresh_locals=true scaled_induction=true overwritten_initializers=true');
 
+// An assignment can take an index outside {0,1}. In particular, the
+// wrapping increment after UINT_MAX enters the loop again at zero.
+const changedIndex = example('changed-index', linearProgram(
+    '(for i 0 2 (when (== p 0) (set! i 0xffffffff)) (set! p (+ p 1))) (return p)'));
+assert.equal(changedIndex.run(0), 3);
+assert.equal(changedIndex.run(1), 3);
+
+// A conditional add/sub followed by a read may consume a comparison,
+// not a raw word. Negating the one-byte -64 immediate needs two bytes.
+let conditionalCases = 0;
+for (const n of [-65, -64, -63, -1, 0, 1, 63, 64, 65]) {
+    for (const [op, delta] of [['+', n], ['-', -n]]) {
+        const body = '(set! p (' + op + ' p ' + (n >>> 0) + '))) (return p)';
+        const step = example('step', linearProgram('(when (<= p 0x80000000) ' + body));
+        const raw = example('raw-step', linearProgram('(when p ' + body));
+        for (const p of [0, 1, 2, 0x80000000, 0xffffffff]) {
+            assert.equal(step.run(p) >>> 0, (p <= 0x80000000 ? p + delta : p) >>> 0);
+            assert.equal(raw.run(p) >>> 0, (p ? p + delta : p) >>> 0);
+            conditionalCases += 2;
+        }
+    }
+}
+assert.equal(conditionalCases, 180);
+console.log('mutated_index_cases=2 conditional_steps=' + conditionalCases);
+
 // Positive SLEB boundaries are one byte wider than their negatives.
 for (const n of [64, 8192, 1048576, 134217728]) {
     const {run} = example('signed-boundary', fixture('(return (^ (+ p ' + n + ') (| (<< (>= p ' + n +
