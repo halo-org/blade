@@ -83,8 +83,14 @@ for shared reads and `mut-ref` or `mut-slice` for exclusive writes. In the
 
 An exclusive loan grants write access even in an immutable binding.
 A write changes the borrowed storage, not the binding. The word counter
-instead declares `(uses (write c) (read data))`. This permits writes
-through a shared reference but does not prove exclusivity.
+passes `(mut-ref counts)` to `count`, which takes an exclusive loan on
+the counters.
+
+A handler can pass its state to a `mut-ref` helper if the state is a
+mutable local or a `mut-ref` parameter. In the
+[status app](examples/status_app/status.blade), `(state times)` lets the
+clock handler call `(advance times)`. A `write` row on a `ref` parameter
+permits writes but does not prove exclusivity.
 
 The compiler checks loans through their last use, including uses in the
 next loop iteration. Shared loans may overlap. For exclusive access, use
