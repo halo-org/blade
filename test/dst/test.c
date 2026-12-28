@@ -371,12 +371,13 @@ typedef struct {
     Schedule schedule;
     Event expected[2][STEPS];
     unsigned ticks[REBOOT+1], now, losses;
+    bool replaced;
 } Partition;
 
 static void turn(Partition *p, unsigned actor, unsigned faults, enum Outcome outcome,
                  unsigned end, unsigned durable, unsigned ack, unsigned injected)
 {
-    static const uint32_t values[] = {0, UINT32_MAX, 0x80000000, 33, 44};
+    const uint32_t values[] = {0, UINT32_MAX, p->replaced ? 22u : 0x80000000u, 33, 44};
     unsigned i = p->schedule.count, dt = p->ticks[actor];
     CHECK(i+1 < STEPS && ack <= durable && durable <= end && end <= 4);
     p->now += dt;
@@ -453,6 +454,65 @@ static void partitions(void)
     }
     CHECK(cases == 4608 && losses == cases && cuts == 114048);
     printf("wal_partitions=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
+/* Crash during a failed sync, replace an abandoned record at the same
+   index and crash again after rejoining. One mask bit per completion
+   on either side of the crash: a reply lost on the old log says nothing
+   about delivery after the disks have been repaired. */
+static void replace_tail(void)
+{
+    unsigned cases = 0, losses = 0, cuts = 0;
+    for (unsigned a = SYNC_A; a <= SYNC_C; ++a)
+    for (unsigned b = SYNC_A; b <= SYNC_C; ++b) if (a != b)
+    for (unsigned mask = 0; mask < 16; ++mask)
+    for (unsigned clocks = 0; clocks < 64; ++clocks) {
+        unsigned c = SYNC_A + SYNC_B + SYNC_C - a - b;
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        p.ticks[a] = 1 + (clocks & 3);
+        p.ticks[b] = 1 + ((clocks >> 2) & 3);
+        p.ticks[c] = 1 + (clocks >> 4);
+        unsigned old = !(mask & 3);
+        turn(&p, WRITER, 0, APPEND, 1, 0, 0, 0);
+        turn(&p, a, 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, b, 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, a, mask & 1 ? DROP : 0, mask & 1 ? DROPPED : SYNCED, 1, 0, 0, 0);
+        turn(&p, b, mask & 2 ? DROP : 0, mask & 2 ? DROPPED : SYNCED, 1, 1, old, old);
+        turn(&p, WRITER, 0, APPEND, 2, 1, old, old);
+        turn(&p, b, 0, SYNC_START, 2, 1, old, old);
+        turn(&p, b, DROP, DROPPED, 2, 1, old, old);
+        turn(&p, c, 0, SYNC_START, 2, 1, old, old);
+        turn(&p, c, IO_ERROR, IO_FAILED, 2, 1, old, old);
+        /* Durable lengths are now (1,2,0). The first sync after recovery
+           must see all three at one and no unfinished retry or reply. */
+        turn(&p, REBOOT, 0, RECOVER, 1, 1, old, old);
+        turn(&p, c, 0, IDLE, 1, 1, 1, 1);
+        turn(&p, b, 0, IDLE, 1, 1, 1, 1);
+        turn(&p, a, 0, IDLE, 1, 1, 1, 1);
+
+        p.replaced = true;
+        turn(&p, WRITER, 0, APPEND, 2, 1, 1, 1);
+        turn(&p, c, 0, SYNC_START, 2, 1, 1, 1);
+        turn(&p, WRITER, 0, APPEND, 3, 1, 1, 1);
+        turn(&p, a, 0, SYNC_START, 3, 1, 1, 1);
+        turn(&p, a, mask & 4 ? DROP : 0, mask & 4 ? DROPPED : SYNCED, 3, 1, 1, 1);
+        turn(&p, c, IO_ERROR, IO_FAILED, 3, 1, 1, 1);
+        if (p.ticks[c] == 1) turn(&p, c, 0, BACKOFF, 3, 1, 1, 1);
+        /* If both replies arrive, the mutant exposes record three before
+           a quorum has it. Otherwise even the mutant must stay at one. */
+        unsigned ack = mask & 12 ? 1 : 2, injected = mask & 12 ? 1 : 3;
+        turn(&p, c, mask & 8 ? DROP : 0, mask & 8 ? DROPPED : SYNCED, 3, 2, ack, injected);
+        turn(&p, b, 0, SYNC_START, 3, 2, ack, injected);
+        turn(&p, b, DROP, DROPPED, 3, 3, ack, injected);
+        turn(&p, REBOOT, 0, RECOVER, 3, 3, ack, injected);
+        turn(&p, c, 0, IDLE, 3, 3, 3, 3);
+        CHECK(p.losses == (mask & 12 ? 0u : 2u));
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    CHECK(cases == 6144 && cuts == 155136 && losses == 3072);
+    printf("wal_replacements=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
 }
 
 /* Delay one or both stale intermediate lookups. A dependent root cannot
@@ -592,6 +652,7 @@ int main(void)
     TEST(retry_clocks());
     TEST(reordered_syncs());
     TEST(partitions());
+    TEST(replace_tail());
     TEST(cache_fan_in());
     TEST(regression(WAL));
     TEST(regression(CACHE));
