@@ -90,8 +90,29 @@
     (le (+ 0xe9 (* 256 (- top (+ pc 5)))) 5)) (freeze)))
 ; Traps use the same deferred rel32 fixups as calls.
 (define trap-target #f)
+; A taken JAE keeps CF clear, so it can branch back to another JAE
+; that targets the trap. Remember the rel32 fixup, not its position:
+; slide-calls updates it when a preceding branch shrinks. Do not cross
+; an open jump that could still shrink between the two sites.
+(define bounds-site #f)
+(define nearby (lambda (site)
+  ; From the end of the short jump to the opcode two bytes before the fixup.
+  (if (if site (<= (- pc (car site)) 124) #f)
+    (if (null? pending) #t (< (car pending) (car site))) #f)))
 (define guard (lambda (cc)
-  (le (+ 15 (* cc 256)) 6) (set! calls (cons (cons (- pc 4) trap-target) calls))))
+  (if (if (= cc 0x83) (nearby bounds-site) #f)
+    (le (+ 0x73 (* 256 (- (car bounds-site) (+ pc 4)))) 2)
+    (begin (le (+ 15 (* cc 256)) 6)
+      (set! calls (cons (cons (- pc 4) trap-target) calls))
+      (if (= cc 0x83) (set! bounds-site (car calls)) nil)))))
+; A shared branch target must also have the same stack depth. Give
+; operands evaluated under a temporary push their own guard site and
+; restore the caller's site for use after the matching pop.
+(define unspill (lambda (site t) (set! bounds-site site) t))
+(define spilled (lambda (x)
+  (unspill bounds-site (begin (set! bounds-site #f) (expr x)))))
+(define spilled-as (lambda (t x)
+  (unspill bounds-site (begin (set! bounds-site #f) (typed t x)))))
 (define literal (lambda (n)
   (if (= n 0) (le 0xc031 2)
     (if (if (< n 256) (> n 0) #f) (le (+ 0xb0c031 (* n 0x1000000)) 4) ; xor eax,eax; mov al,n
@@ -518,7 +539,7 @@
         (if (slice? t) (le 0x08508b48088b48 7) ; mov rcx,[rax]; mov rdx,[rax+8]
           (begin (unpack t) (le 0xc18948 3)))) ; mov rcx,rax
       (typed 'u64 operand))
-    (begin (push-sequence t) (typed 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
+    (begin (push-sequence t) (spilled-as 'u64 i) (le 0x5a59 2))) ; pop rcx; pop rdx
   (le 0xd03948 3) (guard 0x83) (car (cdr t)))) ; cmp index,count
 ; A scalar read can use [rcx+rax*width] after the bounds check. Keep
 ; address-taking, field selection and aggregate reads on the general path.
@@ -567,7 +588,7 @@
 (install '(window) (lambda (x)
   (let ((base (effective (expr (second x)))))
     (let ((elem (push-sequence base)))
-      (typed 'u64 (third x)) (byte 0x50) (typed 'u64 (fourth x))
+      (spilled-as 'u64 (third x)) (byte 0x50) (spilled-as 'u64 (fourth x))
       ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
       (le 0x485e5859c28948 7) (le 0xce29 2) (guard 0x82)
       (le 0xd63948 3) (guard 0x82)
@@ -610,7 +631,7 @@
 (define string-slot (lambda (s key) (intern-string s key (vector-ref strings key))))
 (define string-address (lambda (s) (string-slot s (string-key s (length s)))))
 (define string-value (lambda (s) (literal (string-address s)) '(slice u8)))
-(define write-value (lambda (t x) (byte 0x50) (typed t x) (store t)))
+(define write-value (lambda (t x) (byte 0x50) (spilled-as t x) (store t)))
 (define fill-array (lambda (xs elem at left)
   (if (null? xs) nil
     (begin (if (= left 0) (error "array initializer too long") nil)
@@ -648,7 +669,7 @@
     (if (null? xs) nil
       (let ((ty (member-type t (second v))))
         (frame (+ off (second (lookup t unions)))) (byte 0x50)
-        (let ((from (expr (car xs))))
+        (let ((from (spilled (car xs))))
           (if (payload-type ty from (car xs)) (store (convert ty from)) (fail "variant type" ty)))))
     (frame off) t)))
 (define tag-value (lambda (x)
@@ -732,7 +753,7 @@
 (define literal-rhs (lambda (n t) (le (+ 0xb9 (* n 256)) 5) t)) ; mov ecx,imm32
 (define rhs (lambda (a b t restore)
   (if t nil
-    (begin (byte 0x50) (set! t (untag (expr b)))
+    (begin (byte 0x50) (set! t (untag (spilled b)))
       (if restore (le 0x58c18948 4) (byte 0x59)))) ; mov rcx,rax; pop rax or just pop rcx
   (if (= a 'literal) t a)))
 (define inputs (lambda (op a b)
@@ -828,7 +849,7 @@
           (if (small-int t x) (push-small x t)
             (if (if (immediate-int? x) (fits-literal t x) #f) (begin (push-int x) #t) #f))
           (if (if (bytes? x) (slice? t) #f) (begin (push-int (string-address x)) #t) #f)))
-    nil (begin (typed t x) (byte 0x50)))))
+    nil (begin (spilled-as t x) (byte 0x50)))))
 (define push-args (lambda (params xs n)
   (if (null? params) (if (null? xs) n (error "too many arguments"))
     (begin (if (null? xs) (error "missing argument") nil)
@@ -889,7 +910,7 @@
 (define sys (lambda (nr) (byte 0xb8) (dword nr) (le 0x050f 2)))
 (define sys-args (lambda (xs regs)
   (if (null? xs) nil
-    (begin (pointer (expr (car xs))) (byte 0x50)
+    (begin (pointer (spilled (car xs))) (byte 0x50)
       (sys-args (cdr xs) (cdr regs)) (emit (car regs))))))
 (define mapping (lambda (size)
   (expr size)
@@ -902,7 +923,7 @@
   (if (= n arity)
     (begin (sys-args args '((0x5f) (0x5e) (0x5a) (0x41 0x5a) (0x41 0x58) (0x41 0x59))) (sys nr) 'i64)
     (if (if (= n 2) (assq op '((read) (write))) #f)
-      (begin (expr (car args)) (byte 0x50) (byte-count (unpack (expr (second args))))
+      (begin (expr (car args)) (byte 0x50) (byte-count (unpack (spilled (second args))))
         (le 0x5fc68948 4) (sys nr) 'i64)
       (if (if (= op 'mmap) (assq n '((1) (2))) #f) (mapping (last args))
         (if (if (= n 1) (= op 'munmap) #f)
@@ -963,7 +984,7 @@
 (install '(data ptr) (lambda (x) (pointer (expr (second x)))))
 (install '(view) (lambda (x) (descriptor (unpack (expr (second x))))))
 (install '(buffer slice mut-slice) (lambda (x)
-  (expr (third x)) (byte 0x50) (expr (fourth x)) (le 0x58c28948 4)
+  (expr (third x)) (byte 0x50) (spilled (fourth x)) (le 0x58c28948 4)
   (descriptor (canonical (second x)))))
 (install '(tag) tag-value)
 (install '(is payload) variant)
@@ -974,7 +995,7 @@
 (install '(u8 u16 u32 u64 i8 i16 i32 i64 bool) (lambda (x) (untag (expr (second x))) (cast (car x))))
 (install '(not32) (lambda (x) (expr (second x)) (le 0xd0f7 2) 'u32))
 (install '(ror32 rol32) (lambda (x)
-  (expr (second x)) (byte 0x50) (expr (third x)) (le 0xd358c189 4)
+  (expr (second x)) (byte 0x50) (spilled (third x)) (le 0xd358c189 4)
   (byte (if (= (car x) 'ror32) 0xc8 0xc0)) 'u32))
 ; Avoid let closures and boxes on the hot expression dispatch path.
 (define named-call (lambda (x p)
@@ -1120,7 +1141,7 @@
   ; so a collection does not copy it along with the remaining syntax.
   (set-cdr! (rest3 d) nil)))
 (define emit-function (lambda (item d)
-  (set! active (car item)) (set! env nil) (set! frame-size 0)
+  (set! active (car item)) (set! env nil) (set! frame-size 0) (set! bounds-site #f)
   (set! addresses (bind item pc addresses))
   (set! result-type (fourth d))
   (cleanup (- (params (third d) (if (aggregate result-type) 24 16)) 16))
