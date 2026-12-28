@@ -8,6 +8,7 @@
 (define last (lambda (x) (if (null? (cdr x)) (car x) (last (cdr x)))))
 (define count (lambda (x) (if (null? x) 0 (+ 1 (count (cdr x))))))
 (define each (lambda (f xs) (if (null? xs) nil (begin (f (car xs)) (each f (cdr xs))))))
+; Use assq with literal sets. Dynamic lists still use member.
 (define member (lambda (k xs) (if (null? xs) #f (if (= k (car xs)) #t (member k (cdr xs))))))
 (define fail (lambda (why x) (print x) (error why)))
 (define required (lambda (k p) (if p (cdr p) (fail "unbound name" k))))
@@ -44,11 +45,14 @@
       (let ((next (make-bytes (* 2 (length image)))))
         (bytes-copy! next 0 image) (set! image next)
         (set! limit (- (length next) 8)) (grow n))) nil)))
+; Keep the fast store in tail position. A separate growth check would
+; make Lisp0 load and discard a result even when the write fits.
+(define slow-le (lambda (n width) (grow width) (set! pc (store-le! image pc n width))))
 (define le (lambda (n width)
-  (if (> pc limit) (grow width) nil) (set! pc (store-le! image pc n width))))
-(define byte (lambda (n) (if (> pc limit) (grow 1) nil) (set! pc (store-le! image pc n 1))))
+  (if (> pc limit) (slow-le n width) (set! pc (store-le! image pc n width)))))
+(define byte (lambda (n) (if (> pc limit) (slow-le n 1) (set! pc (store-le! image pc n 1)))))
 (define emit (lambda (xs) (each byte xs)))
-(define dword (lambda (n) (if (> pc limit) (grow 4) nil) (set! pc (store-le! image pc n 4))))
+(define dword (lambda (n) (if (> pc limit) (slow-le n 4) (set! pc (store-le! image pc n 4)))))
 (define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
 ; Open forward jumps form a stack. Shorten them inside out, moving
@@ -131,13 +135,13 @@
       (error "expected (pure)")) nil)))
 (define no-effects (lambda (x) (error "effects require Direct")))
 (define capability (lambda (c)
-  (if (symbol? c) (if (member c '(linux stdin stdout argv)) nil (no-effects c)) nil)))
+  (if (symbol? c) (if (assq c '((linux) (stdin) (stdout) (argv))) nil (no-effects c)) nil)))
 (define check-uses (lambda (x)
   (if (= (head x) 'uses) (each capability (cdr x))
     (if (= (head x) 'meta) (error "unexpected meta") nil))))
 (define implementation (lambda (xs)
   (if (null? xs) (error "missing implementation")
-    (if (member (head (car xs)) '(ct intrinsic stack-fuel uses bounds spec proof meta))
+    (if (assq (head (car xs)) '((ct) (intrinsic) (stack-fuel) (uses) (bounds) (spec) (proof) (meta)))
       (begin (check-uses (car xs)) (implementation (cdr xs))) xs))))
 ; Discard ghost clauses as each module arrives. This keeps them out of
 ; the live set if the reader collects before processing a later file.
@@ -147,7 +151,7 @@
   (if (= (car d) 'meta) (error "unexpected meta") nil)
   (if (= (car d) 'effect) (no-effects d) nil)
   (if (= (car d) 'pure) (error "misplaced (pure)") nil)
-  (if (if (member (car d) '(fn struct enum)) (= (head (third d)) 'generic) (= (car d) 'instance))
+  (if (if (assq (car d) '((fn) (struct) (enum))) (= (head (third d)) 'generic) (= (car d) 'instance))
     (fail "generic declarations require Direct" (second d)) nil)
   (if (= (car d) 'fn)
     (set-cdr! (rest3 d) (implementation (cdr (rest3 d)))) nil)))
@@ -162,11 +166,11 @@
   (index-exports (exports m))
   (let ((names (vector 1024)))
     (each (lambda (d)
-      (if (member (car d) '(fn const struct enum type))
+      (if (assq (car d) '((fn) (const) (struct) (enum) (type)))
         (let ((key (second d)) (item (cons m d)))
           (if (fetch names key) (fail "duplicate declaration" key) nil)
           (insert names key item)
-          (if (member (car d) '(struct enum)) (set! owners (bind d m owners)) nil)
+          (if (assq (car d) '((struct) (enum))) (set! owners (bind d m owners)) nil)
           (if (assq key (exports m))
             (insert public (qualify (second m) key) item) nil)
           (if (= (car d) 'fn)
@@ -236,7 +240,7 @@
   (if (= t 'bytes) '(slice u8)
     (if (assq t widths) t
       (if (pair? t)
-        (if (member (car t) '(struct enum)) t
+        (if (assq (car t) '((struct) (enum))) t
           (cons (car t) (cons (canonical (second t)) (rest2 t))))
         (named-type t (find-name t)))))))
 (define member-type (lambda (t ft)
@@ -251,8 +255,8 @@
     (if (slice? t) 8
       (if (= (head t) 'struct)
         (let ((a (begin (arrange t) (third (third t)))))
-          (if (member a '(1 2 4 8)) a (fail "bad struct alignment" t)))
-        (if (member t '(u8 u16 u32 u64 i8 i16 i32 i64 bool f32)) (width t)
+          (if (assq a '((1) (2) (4) (8))) a (fail "bad struct alignment" t)))
+        (if (assq t '((u8) (u16) (u32) (u64) (i8) (i16) (i32) (i64) (bool) (f32))) (width t)
           (fail "bad enum payload" t)))))))
 (define visiting nil)
 (define record-align (lambda (ty)
@@ -361,12 +365,12 @@
 (define offset (lambda (op n)
   (set! op (+ op (* n 0x1000000)))
   (if (if (< n 128) (>= n -128) #f)
-    (begin (if (> pc limit) (grow 4) nil) (set! pc (store-le! image pc op 4)))
+    (if (> pc limit) (slow-le op 4) (set! pc (store-le! image pc op 4)))
     (le (+ op 0x400000) 7))))
 (define offset2 (lambda (op n)
   (set! op (+ op (* n 65536)))
   (if (if (< n 128) (>= n -128) #f)
-    (begin (if (> pc limit) (grow 3) nil) (set! pc (store-le! image pc op 3)))
+    (if (> pc limit) (slow-le op 3) (set! pc (store-le! image pc op 3)))
     (le (+ op 0x4000) 6))))
 (define frame (lambda (n) (offset 0x458d48 n)))
 ; Zero short blocks directly. For 12 bytes, clear a word and its
@@ -425,7 +429,7 @@
     (if (= n -1) (le 0xc8ff48 3) (immediate 0xc08348 0x0548 n))))))
 ; inv belongs to the contract, not the record's runtime layout.
 (define fields (lambda (t)
-  (set! t (rest3 t)) (if (= (head (car t)) 'inv) (cdr t) t)))
+  (set! t (cdr (cdr (cdr t)))) (if (= (head (car t)) 'inv) (cdr t) t)))
 (define explicit-record (lambda (t)
   (let ((size (width t)) (a (payload-align t)) (names nil) (ranges nil))
     (if (null? (rest3 (third t))) nil (fail "bad layout" t))
@@ -450,7 +454,8 @@
       (set! ft (capture ft 0x488b48 0x508b48 off)) (add-offset off))) ft))
 ; Both reads and constructors operate on the finalized (layout size align).
 (define checked-field (lambda (t ft off x)
-  (if (> (+ off (width ft)) (second (third t))) (fail "field beyond layout" x) ft)))
+  (set! t (car (cdr (cdr t))))
+  (if (> (+ off (width ft)) (car (cdr t))) (fail "field beyond layout" x) ft)))
 (define field-slot (lambda (x value t f)
   (read-field value (checked-field t (car f) (car (cdr f)) x) (car (cdr f)))))
 (define field-at (lambda (x value t name)
@@ -606,9 +611,9 @@
       (fill-array (cdr xs) elem (+ at (width elem)) (- left 1))))))
 (define typed (lambda (t x)
   (if (if (if (pair? t) (= (car t) 'array) #f)
-        (member (head x) '(array values zeros zeros32)) #f)
+        (assq (head x) '((array) (values) (zeros) (zeros32))) #f)
     (let ((off (cleared (width t))))
-      (if (member (car x) '(array values)) (fill-array (cdr x) (second t) off (third t)) nil)
+      (if (assq (car x) '((array) (values))) (fill-array (cdr x) (second t) off (third t)) nil)
       (frame off) t)
     (if (symbol? x) (convert t (identifier x t))
       (if (small-int t x) (begin (literal x) t) (convert t (expr x)))))))
@@ -658,8 +663,10 @@
 
 ; Binary evaluation preserves the left operand across calls. Quotients and
 ; comparisons are signed for signed source types. Narrow results wrap.
-(define math-ops '((+ 0xc80148 3) (- 0xc82948 3) (* 0xc1af0f48 4)
-  (& 0xc82148 3) (| 0xc80948 3) (^ 0xc83148 3)))
+; Register opcode and size, then the RAX,[RBP+disp8] form. IMUL has
+; a two-byte opcode, so its frame form uses the wider load-at encoder.
+(define math-ops '((+ 0xc80148 3 0x450348) (- 0xc82948 3 0x452b48) (* 0xc1af0f48 4)
+  (& 0xc82148 3 0x452348) (| 0xc80948 3 0x450b48) (^ 0xc83148 3 0x453348)))
 (define comparisons '((== 0x94 0x94) (!= 0x95 0x95) (< 0x92 0x9c) (<= 0x96 0x9e)
   (> 0x97 0x9f) (>= 0x93 0x9d)))
 (define divide (lambda (op t)
@@ -673,7 +680,7 @@
   (if (= op '%) (le 0xd08948 3) nil)))
 (define arithmetic (lambda (op t a)
   (if a (packed (cdr a))
-    (if (member op '(/ %)) (divide op t)
+    (if (assq op '((/) (%))) (divide op t)
       (begin
         (le 0xf98348 3) (byte (* 8 (width t))) (guard 0x83)
         (le 0xd348 2) (byte (if (= op '<<) 0xe0 (if (signed t) 0xf8 0xe8))))))
@@ -886,10 +893,10 @@
 (define syscall (lambda (op args n nr arity)
   (if (= n arity)
     (begin (sys-args args '((0x5f) (0x5e) (0x5a) (0x41 0x5a) (0x41 0x58) (0x41 0x59))) (sys nr) 'i64)
-    (if (if (= n 2) (member op '(read write)) #f)
+    (if (if (= n 2) (assq op '((read) (write))) #f)
       (begin (expr (car args)) (byte 0x50) (byte-count (unpack (expr (second args))))
         (le 0x5fc68948 4) (sys nr) 'i64)
-      (if (if (= op 'mmap) (member n '(1 2)) #f) (mapping (last args))
+      (if (if (= op 'mmap) (assq n '((1) (2))) #f) (mapping (last args))
         (if (if (= n 1) (= op 'munmap) #f)
           (begin (byte-count (unpack (expr (car args)))) (le 0xd68948c78948 6) (sys nr) 'i64)
           (fail "wrong syscall arity" op)))))))
@@ -904,6 +911,16 @@
 
 ; Reuse field offsets and array scales for arithmetic immediates.
 (define immediate-ops '((+) (-) (*) (& 0xe08348 0x2548) (| 0xc88348 0x0d48) (^ 0xf08348 0x3548)))
+; Only a whole word can be read from the frame without extension.
+; The left operand has already run, so the read observes its effects.
+(define frame-math (lambda (op t b entry binding)
+  (if (if binding (if (assq b builtins) #f (word? (car (cdr binding)))) #f)
+    (begin
+      (set! binding (cdr binding))
+      (if (= op '*) (load-at 5 (cdr binding) '(* 0xaf0f48 4 0x1000000))
+        (offset (fourth entry) (cdr binding)))
+      (cast (if (= t 'literal) (car binding) t)))
+    (arithmetic op (inputs op t b) entry))))
 (define math (lambda (op t b entry)
   (if entry
     (begin
@@ -916,12 +933,14 @@
       (begin
         (le (+ (if (= op '<<) 0xe0c148 (if (signed t) 0xf8c148 0xe8c148)) (* b 0x1000000)) 4)
         (cast t))
-      (arithmetic op (inputs op t b) (assq op math-ops))))))
+      (begin (set! entry (assq op math-ops))
+        (if (if entry (symbol? b) #f) (frame-math op t b entry (assq b env))
+          (arithmetic op (inputs op t b) entry)))))))
 (define binary (lambda (op t b)
   (math op t b (if (immediate-int? b) (assq op immediate-ops) #f))))
 (install '(+ - * / % & | ^ << >>) (lambda (x)
   (if (null? (cdr (cdr (cdr x)))) nil
-    (if (member (car x) '(+ * & | ^)) (set! x (fold-form x)) (fail "invalid binary arity" x)))
+    (if (assq (car x) '((+) (*) (&) (|) (^))) (set! x (fold-form x)) (fail "invalid binary arity" x)))
   (binary (car x) (untag (expr (car (cdr x)))) (car (cdr (cdr x))))))
 (install '(== != < <= > >=) (lambda (x) (flag (condition x (assq (car x) comparisons)))))
 (install '(not) (lambda (x)
@@ -1065,7 +1084,7 @@
 (define other-statement (lambda (x prev tail k)
   (if (assq k '((spec) (proof) (invariant) (decreases) (assert) (by))) prev
     (if tail (begin (return-value x) 'return)
-      (if (if k (member (expr x) '(unit never)) (= x 'unit)) 'unit (fail "unused call result" k))))))
+      (if (if k (assq (expr x) '((unit) (never))) (= x 'unit)) 'unit (fail "unused call result" k))))))
 (define statement (lambda (x prev tail handler)
   (if handler (begin ((cdr handler) x) (car handler))
     (other-statement x prev tail (if (pair? x) (car x) #f)))))
@@ -1076,7 +1095,7 @@
 (define restore-env (lambda (saved result) (set! env saved) result))
 (define sequence (lambda (xs)
   (if (null? xs) (error "missing statement")
-    (if (member (head (car xs)) '(invariant decreases)) (sequence (cdr xs))
+    (if (assq (head (car xs)) '((invariant) (decreases))) (sequence (cdr xs))
       (restore-env env (body xs #f #f))))))
 (define block (lambda (x)
   (if (not (= (car x) 'body)) (error "expected body") nil)

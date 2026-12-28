@@ -78,6 +78,41 @@ def guards(vm, directory):
         run(image, status=255)
 
 
+def frame_arithmetic(vm, directory):
+    source, image = directory / 'arithmetic.blade', directory / 'arithmetic'
+    # A parameter uses disp8. The local beyond gap needs disp32.
+    ops = [('+', '03', 25), ('-', '2b', 11), ('*', '0faf', 126),
+           ('&', '23', 2), ('|', '0b', 23), ('^', '33', 21)]
+    checks = '\n'.join(f'(when (!= ({op} 18 {name}) {expected}) (return 1))'
+                       for name in ('x', 'y') for op, _, expected in ops)
+    source.write_text(f"""(module Arithmetic (export main) (import)
+        (fn calc ((x i64)) u64 (uses) (bounds (stack 512) (steps 1024))
+          (let (mut gap) (type (array u64 20)))
+          (let y (u64 7))
+          {checks}
+          (when (not (< (- 0 x) 0)) (return 2))
+          (let narrow (i8 255))
+          (when (!= (+ 11 narrow) 10) (return 3))
+          (return (+ 10 (* 2 (+ x y)))))
+        (fn main () u64 (uses) (bounds (stack 1024) (steps 2048))
+          (return (calc 7))))""")
+    compile_program(vm, [source], image)
+    run(image, status=38)
+    code = image.read_bytes()[120:]
+    for _, opcode, _ in ops:
+        assert bytes.fromhex(f'48 {opcode} 45 10') in code
+        assert bytes.fromhex(f'48 {opcode} 85') + struct.pack('<i', -168) in code
+    # Force primitive stores across several growth boundaries. Relocations
+    # and the final image must be independent of the initial buffer size.
+    tiny = directory / 'grow.lisp'
+    boot = BOOT.read_bytes()
+    assert boot.count(b'(- 1048576 8)') == 1
+    tiny.write_bytes(boot.replace(b'(- 1048576 8)', b'(- 128 8)'))
+    grown = directory / 'grown'
+    run(vm, tiny, source, '-o', grown)
+    assert grown.read_bytes() == image.read_bytes()
+
+
 def main(directory):
     vm = build(directory)
     read_exe(vm)
@@ -98,6 +133,7 @@ def main(directory):
         assert alternate.read_bytes() == images[name].read_bytes()
     native(images, directory)
     guards(vm, directory)
+    frame_arithmetic(vm, directory)
     cold = []
     for i in range(9):
         path = directory / f'cold-{i}'
