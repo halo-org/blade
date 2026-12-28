@@ -197,6 +197,52 @@ def translation_pair(tmp):
     audit(elf, '--native')
 
 
+def compact_indices(tmp):
+    # The original source includes a half-word immediate store outside
+    # the structural subset. Check the native footer and guard geometry
+    # independently and run only unmodified, verified compiler output.
+    dev, rel = BUILD/'compiler'/'blade1', BUILD/'compiler'/'blade_rel'
+    source = ROOT/'test/blade/codegen/compact_indices.blade'
+    guards = runs = 0
+    for compiler, tier in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
+        path = tmp/('indices-' + tier)
+        checked(compiler, tier, '--nonfunc', source, '-o', path)
+        for verifier in dev, rel:
+            checked(verifier, 'verify', path)
+        assert checked(path).stdout == b'storestore'
+        runs += 1
+        for argc in range(2, 8):
+            assert not checked(path, *['x']*(argc-1), status=255).stdout
+            runs += 1
+        if compiler == dev:
+            continue
+        image = path.read_bytes()
+        count, magic = struct.unpack_from('<Q8s', image, len(image)-16)
+        assert magic == b'BLADETV1' and count >= 4
+        table = len(image)-16*(count+1)
+        start, = struct.unpack_from('<I', image, table)
+        assert 141 < start < table-28
+        assert image[141:153] == bytes.fromhex('bfff000000 b8e7000000 0f05')
+        # JAE must reach the exit stub; fall-through must compute or load
+        # the correct half-word. Slices dereference the descriptor first.
+        for cmp, base, accesses in [('483b4808', '488b00', 'WL'),
+                                    ('4883f97f', '', 'LLWL'),
+                                    ('4881f980000000', '', 'WLWL')]:
+            prefix = bytes.fromhex(cmp + '0f83')
+            offset = start
+            for access in accesses:
+                branch = image.index(prefix, offset, table-28) + len(prefix)
+                offset = branch+4
+                delta, = struct.unpack_from('<i', image, branch)
+                assert offset + delta == 141
+                op = '488d0448' if access == 'W' else '0fb70448'
+                assert image.startswith(bytes.fromhex(base + op), offset)
+                guards += 1
+            assert image.find(prefix, offset, table-28) < 0
+    assert (guards, runs) == (20, 21)
+    print(f'compact_guards={guards} index_runs={runs}')
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -315,5 +361,6 @@ if __name__ == '__main__':
     with workspace(BUILD) as tmp:
         exact, expected = fixtures()
         translation_pair(tmp)
+        compact_indices(tmp)
         integrity(tmp, seeds(tmp))
         print(f'native_peaks={exact + 3} stack_exact_pct={100*(exact+3)/(expected+3):.2f}')

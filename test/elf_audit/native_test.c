@@ -60,6 +60,25 @@ static void damage(size_t table, const char *name, unsigned byte, unsigned value
     check(n <= 8 && byte < n && value != witness[byte],name);
     replace(name,locate(le(witness,n),n,table)+byte,1,value);
 }
+/* Check the actual unsigned control transfer, not just the presence of
+   the CMP. Each malformed target is one byte into a valid instruction. */
+static void index_guard(size_t table, const char *name, const uint8_t *cmp, unsigned n) {
+    size_t branch = locate(le(cmp,n),n,table)+n;
+    uint64_t disp = le(file+branch+2,4);
+    check(le(file+branch,2) == 0x830f && disp == (uint32_t)(141-(branch+6)),name);
+    replace(name,branch+2,4,disp+1);
+}
+static void rotated(size_t table, const char *name, const uint8_t *cmp, unsigned n) {
+    size_t next = locate(le(cmp,n),n,table)+n+2;
+    unsigned disp = file[next-1];
+    check(file[next-2] == 0x72 && disp >= 128 && next+disp >= 256,name);
+    const uint8_t *body = file+(next+disp-256);
+    /* The first move reads the accumulator from r8 or [rbp-8]. */
+    check(cmp[0] == 0x49 ? le(body,3) == 0xc0894c : le(body,4) == 0xf8458b48,name);
+    replace(name,next-1,1,disp+1);
+}
+#define EDGE(fn,name,...) \
+    fn(table,name,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
 #define DAMAGE(name,byte,value,...) \
     damage(table,name,byte,value,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
 static void encoded(const char *path, size_t table) {
@@ -143,10 +162,31 @@ static void encoded(const char *path, size_t table) {
         DAMAGE("mulps-xmm1",2,0xcd,0x0f,0x59,0xcb);
         DAMAGE("addps-xmm0",2,0xc4,0x0f,0x58,0xc2);
         DAMAGE("addps-xmm1",2,0xcd,0x0f,0x58,0xcb);
+    } else if (!strcmp(file_name,"indices.elf")) {
+        EDGE(index_guard,"index-slice",0x48,0x3b,0x48,8);
+        EDGE(index_guard,"index-127",0x48,0x83,0xf9,127);
+        EDGE(index_guard,"index-128",0x48,0x81,0xf9,128,0,0,0);
+    } else if (!strcmp(file_name,"loops.elf")) {
+        EDGE(rotated,"register-127",0x49,0x83,0xf9,127);
+        EDGE(rotated,"register-128",0x49,0x81,0xf9,128,0,0,0);
+        EDGE(rotated,"register-max",0x49,0x81,0xf9,255,255,255,127);
+        DAMAGE("quotient32",2,0xec,0x48,0xc1,0xe8,2);
+        DAMAGE("quotient64",2,0xec,0x48,0xc1,0xe8,63);
+        DAMAGE("remainder8",2,0xe4,0x48,0x83,0xe0,127);
+        DAMAGE("remainder32",2,0xe4,0x48,0x81,0xe0,255,255,255,127);
+        /* A mask wider than signed imm32 and a signed quotient still
+           require division. Check the fallback paths separately. */
+        DAMAGE("unsigned-wide",2,0xc9,0x48,0xf7,0xf1);
+        DAMAGE("signed-default",2,0xc9,0x48,0xf7,0xf9);
+    } else if (!strcmp(file_name,"loops-wide.elf")) {
+        EDGE(rotated,"stack-127",0x48,0x83,0x7d,0xf0,127);
+        EDGE(rotated,"stack-128",0x48,0x81,0x7d,0xe8,128,0,0,0);
+        EDGE(rotated,"stack-max",0x48,0x81,0x7d,0xe0,255,255,255,127);
     } else return;
     ++exercised;
 }
 #undef DAMAGE
+#undef EDGE
 
 static void compiler(size_t table) {
     /* The E9 displacement ends exactly where the first frame row begins. */
@@ -271,7 +311,7 @@ int main(int argc, char **argv) {
         ops += out.instructions;
         small += out.compact;
     }
-    check(exercised == 9,"missing native instruction controls");
+    check(exercised == 12,"missing native instruction controls");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;

@@ -79,8 +79,9 @@ CT_MODULES := $(addprefix ../../,$(shell cut -d'|' -f1 ../runner/ct.modules))
 CT_CASES := public core sha hmac hkdf chacha crypto
 CT_IMAGES := $(foreach c,$(CT_CASES),$(addprefix $(BUILD)/ct-$(c)-,dev.elf rel.elf dev-build.elf rel-build.elf))
 CHECKED := btree_ops byte_scan mini_compile quicksort sat_tiny sexpr_parse sha256 simd_dot
+CODEGEN := $(BUILD)/indices.elf $(BUILD)/loops.elf $(BUILD)/loops-wide.elf
 NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) \
-                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf)
+                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN)
 APP := ../../examples/status_app
 STD := --std --std-dir ../../src/std
 
@@ -94,6 +95,14 @@ native-images: | $(BUILD)
 	$(COMPILER)/blade_rel build --nonfunc $(STD) ../blade/stdlib/std_json.blade -o $(BUILD)/json.elf
 	$(COMPILER)/blade_rel build --nonfunc $(STD) $(APP)/page.blade $(APP)/status.blade \
 	    $(APP)/driver.blade $(APP)/replay.blade -o $(BUILD)/status.elf
+	# Keep the sentinel in a register: immediate half-word stores are outside
+	# the structural subset. The Python check uses the unmodified fixture.
+	sed 's/(set! (at short i) 0xffff)/(set! (at short i) (u16 0xffff))/' \
+	    ../blade/codegen/compact_indices.blade >$(BUILD)/indices.blade
+	$(COMPILER)/blade_rel build --nonfunc $(BUILD)/indices.blade -o $(BUILD)/indices.elf
+	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/counted_loops.blade -o $(BUILD)/loops.elf
+	echo '(module Wide (export) (import) (fn unused () u64 (stack-fuel 1) (bounds (stack 32) (steps 8)) (return 0)))' >$(BUILD)/wide.blade
+	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/counted_loops.blade $(BUILD)/wide.blade -o $(BUILD)/loops-wide.elf
 	@set -e; ct() { name=$(BUILD)/ct-$$1; shift; \
 	    $(COMPILER)/blade1 --internal-dev "$$@" -o $$name-dev.elf; \
 	    $(COMPILER)/blade_rel --internal-release "$$@" -o $$name-rel.elf; \
@@ -132,7 +141,7 @@ native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/nati
 	    reject back-edge $$image; \
 	    reject options $$image --native --secrets=rdi; \
 	    reject options $$image --native --emit=$$dir/manifest; \
-	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf); do \
+	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN); do \
 	        $$audit $$good --native | grep -q '^accepted native structural-only '; \
 	    done; \
 	    $(BUILD)/native-gcc $$dir $(NATIVE_IMAGES); \
