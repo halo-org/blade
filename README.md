@@ -402,10 +402,24 @@ for each specialization:
 build/blade_rel audit --status --std test/blade/stdlib/std_seq.blade
 ```
 
-`sort-by` takes at most 256 elements. Its predicate returns true when the
-left element belongs **after** the right. The other operations take at most
-65,536 elements. Give `map-into` and `filter-into` a separate output buffer
-at least as long as the input. Both return the number of elements written.
+Seq operations take at most 65,536 elements. Give `map-into` and
+`filter-into` a separate output buffer at least as long as the input. Both
+return the number of elements written. To reduce matches without a buffer,
+use `(fold-filter xs initial test combine)`. The
+[fused benchmark](test/property/seq_bench.blade) uses
+`(filter-map-fold xs initial test transform combine)` to transform only
+matching elements and accumulate them in input order.
+
+`find-index` and `rfind-index` return the first and last matching index,
+respectively, or `(len xs)` if there is no match. `partition-by` moves
+matches to the front in place and returns their count. The order of the
+remaining elements is unspecified.
+
+For `sort-by`, `min-index-by` and `max-index-by`, supply a strict ordering
+predicate that returns true when the left element belongs **after** the
+right. The index operations return the first index on ties and zero for
+an empty input. `sort-by` uses in-place introsort with a fixed stack. It
+makes O(n log n) comparisons and may reorder equivalent elements.
 
 Diagnostics go to standard error. The [Diag](src/diag.blade) function
 `diag-sexp` writes a diagnostic as one S-expression. It encodes bytes outside
