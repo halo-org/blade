@@ -1,25 +1,11 @@
-# Run the driver from the repository root. Resolve relative PATH entries
-# (including empty entries) before changing directories.
 bench_root() {
-    pending=$PATH: absolute=
-    while [ -n "$pending" ]; do
-        part=${pending%%:*}; pending=${pending#*:}
-        case $part in /*) ;; *) part=$PWD/$part ;; esac
-        absolute=${absolute:+$absolute:}$part
-    done
-    export PATH="$absolute"
-    case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac || exit $?
+    case $0 in */*) . "${0%/*}/../test/blade/check_common.sh" ;; *) . ../test/blade/check_common.sh ;; esac
+    check_root ..
 }
 
-# Defer signals until the parent knows the directory to remove. Keep
-# the scratch directory private even under a permissive caller umask.
 workspace() {
-    interrupted=0
-    trap 'interrupted=1' HUP INT TERM
-    tmp=$(trap '' HUP INT TERM; umask 077; mktemp -d "$1/$2.XXXXXXXX") || exit $?
-    trap 'trap "" HUP INT TERM; rm -rf "$tmp" || exit 1' 0
-    trap 'exit 1' HUP INT TERM
-    [ "$interrupted" -eq 0 ] || exit 1
+    check_workspace "$1/$2.XXXXXXXX"
+    tmp=$d
 }
 
 # Auto pinning is optional. An explicit CPU request must succeed.

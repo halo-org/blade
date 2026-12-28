@@ -9,7 +9,8 @@ check_root() {
         tool_path=${tool_path:+$tool_path:}$component
     done
     export PATH="$tool_path"
-    case $0 in */*) cd "${0%/*}/../.." ;; *) cd ../.. ;; esac || exit $?
+    levels=${1:-../..}
+    case $0 in */*) cd "${0%/*}/$levels" ;; *) cd "$levels" ;; esac || exit $?
 }
 
 # A signal between mktemp and trap installation must not orphan a directory.
