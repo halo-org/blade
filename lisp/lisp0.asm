@@ -1563,18 +1563,11 @@
     cmp rax, rcx  # pass flags back to ordered comparisons
     ret
 :do_add
-# Inline the tag check on the hot add/return path.
-    sub r13, 8
-    mov rax, [r13-8]
-    mov rcx, [r13]
-    mov rdx, rax
-    or rdx, rcx
-    db 0xf6 db 0xc2 db 1  # test dl, 1
-    jne type_error
+    call numbers
     add rax, rcx
     db 0x70 db 39  # rel8 jo arithmetic
     db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
-    db 0x74 db 153  # rel8 je return_value
+    db 0x74 db 175  # rel8 je return_value
 :numeric_done
     jmp replace
 :do_sub
@@ -1663,7 +1656,7 @@
 :true_value
     db 0x6a db 5  # push TRUE
     pop rax
-    db 0xeb db 75  # rel8 jmp value_done
+    db 0xeb db 74  # rel8 jmp value_done
 :Lno
     db 0x41 db 0x80 db 0x3f db 9  # cmp byte [r15],JF
     db 0x75 db 13  # rel8 jne false_value
@@ -1675,7 +1668,7 @@
     pop rax
     db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
     je return_value
-    db 0xeb db 41  # rel8 jmp value_done
+    db 0xeb db 40  # rel8 jmp value_done
 
 :do_cons
     mov rax, 0x202
@@ -1685,12 +1678,12 @@
     mov [rax+7], rcx
     mov rcx, [r13]
     mov [rax+15], rcx
-    db 0xeb db 9  # rel8 jmp value_done
+    db 0xeb db 8  # rel8 jmp value_done
 # The first opcode of each pair (car) is odd, the second (cdr) even.
 :do_car
 :do_cdr
     call pair_field
-    mov rax, [rcx]
+    db 0x48 db 0x8b db 1  # mov rax, [rcx]
 :value_done
     jmp replace
 :do_setcar
@@ -1698,8 +1691,8 @@
     sub r13, 8
     call pair_field
     mov rax, [r13]
-    mov [rcx], rax
-    db 0xeb db 232  # rel8 jmp value_done
+    db 0x48 db 0x89 db 1  # mov [rcx], rax
+    db 0xeb db 233  # rel8 jmp value_done
 
 :do_vector
     db 0x6a db 8  # push VECTOR
@@ -1710,17 +1703,17 @@
     pop rdx
 :Lallocate
     mov rax, [r13-8]
-    shr rax, 1
-    db 0x72 db 91  # rel8 jb type_error
+    db 0x48 db 0xd1 db 0xe8  # shr rax, 1
+    db 0x72 db 87  # rel8 jb type_error
     cmp rax, [r10-16]  # unsigned check rejects negative sizes
-    db 0x77 db 102  # rel8 ja bounds
+    db 0x77 db 98  # rel8 ja bounds
     shl rax, 8
     or rax, rdx
     call alloc
     db 0x48 db 0x8d db 0x78 db 7  # lea rdi,[rax+7]
     mov [r13-8], rax
     dec rcx
-    xor rax, rax
+    db 0x31 db 0xc0  # xor eax, eax
     db 0xf3 db 0x48 db 0xab  # rep stosq
     jmp next
 
@@ -1730,7 +1723,7 @@
 :byte_length
     call kind
     cmp r11, 6
-    db 0x75 db 36  # rel8 jne type_error
+    db 0x75 db 33  # rel8 jne type_error
 :object_length
     mov rcx, [rax-1]
     shr rcx, 8
@@ -1740,10 +1733,10 @@
 :do_slot
     call top_kind
     cmp r11, 4
-    db 0x75 db 16  # rel8 jne type_error
+    db 0x75 db 13  # rel8 jne type_error
 # Address bits 5..14 are the slot. Leave bit zero clear for the fixnum tag.
-    shr rax, 4
-    and rax, 2046
+    db 0xc1 db 0xe8 db 4  # shr eax, 4
+    db 0x25 dd 2046  # and eax, 2046
     jmp replace
 
 :type_error
@@ -1755,17 +1748,17 @@
     "index or size out of bounds" db 10 db 0
 
 :pair_field
-    mov rcx, rax
-    and rcx, 1
+    db 0x89 db 0xc1  # mov ecx, eax
+    db 0x83 db 0xe1 db 1  # and ecx, 1
     neg rcx
     mov rax, [r13-8]
 # Rule out fixnums and immediate tags before reading the header.
     db 0xa8 db 1  # test al, 1
-    db 0x74 db 187  # rel8 je type_error
+    db 0x74 db 189  # rel8 je type_error
     db 0x48 db 0x3d dd 512  # cmp rax,512
-    db 0x72 db 179  # rel8 jb type_error
+    db 0x72 db 181  # rel8 jb type_error
     db 0x80 db 0x78 db 0xff db 2  # cmp byte [rax-1], PAIR
-    db 0x75 db 173  # rel8 jne type_error
+    db 0x75 db 175  # rel8 jne type_error
     db 0x48 db 0x8d db 0x4c db 0xc8 db 15  # lea rcx,[rax+rcx*8+15]
     ret
 # (store-le! bytes offset value width) returns the next offset. Validate
@@ -1775,19 +1768,19 @@
     sub r13, 24
     call top_byte_length
     mov rdi, [r13]
-    shr rdi, 1
-    db 0x72 db 148  # rel8 jb type_error
+    db 0x48 db 0xd1 db 0xef  # shr rdi, 1
+    db 0x72 db 151  # rel8 jb type_error
     mov rdx, [r13+8]
     sar rdx, 1
-    db 0x72 db 139  # rel8 jb type_error
+    db 0x72 db 142  # rel8 jb type_error
     mov rsi, [r13+16]
-    shr rsi, 1
-    db 0x72 db 129  # rel8 jb type_error
+    db 0x48 db 0xd1 db 0xee  # shr rsi, 1
+    db 0x72 db 133  # rel8 jb type_error
     cmp rsi, 8
-    db 0x77 db 140  # rel8 ja bounds
+    db 0x77 db 144  # rel8 ja bounds
     db 0x4c db 0x8d db 4 db 0x37  # lea r8,[rdi+rsi]
     cmp r8, rcx
-    db 0x77 db 131  # rel8 ja bounds
+    db 0x77 db 135  # rel8 ja bounds
 # The stack already stores words little-endian. Copy only the checked
 # low bytes. No allocation or VM call can occur with the word on RSP.
     db 0x48 db 0x8d db 0x7c db 0x07 db 7  # lea rdi,[rdi+rax+7]
@@ -1846,8 +1839,8 @@
     call byte_length
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     mov rax, [r13]
-    shr rax, 1
-    db 0x72 db 213  # rel8 jb bad_operand
+    db 0x48 db 0xd1 db 0xe8  # shr rax, 1
+    db 0x72 db 214  # rel8 jb bad_operand
     db 0x48 db 0x8d db 0x7c db 7 db 7  # lea rdi,[rdi+rax+7]
     add rax, rcx
     cmp rax, rdx
@@ -1882,10 +1875,10 @@
     sub r13, 16
     call top_byte_length
     mov rsi, [r13]
-    shr rsi, 1
-    db 0x72 db 76  # rel8 jb bad_slice
+    db 0x48 db 0xd1 db 0xee  # shr rsi, 1
+    db 0x72 db 75  # rel8 jb bad_slice
     mov rdx, [r13+8]
-    shr rdx, 1
+    db 0x48 db 0xd1 db 0xea  # shr rdx, 1
     db 0x72 db 66  # rel8 jb bad_slice
     cmp rdx, rcx
     ja bounds
@@ -1921,7 +1914,7 @@
     call object_length
 :tagged_length
     db 0x48 db 0x8d db 4 db 9  # lea rax,[rcx+rcx]
-    db 0xeb db 83  # rel8 jmp sequence_result
+    db 0xeb db 82  # rel8 jmp sequence_result
 
 # Vector ref/set are opcodes 30/31; byte ref/set are 33/34. Collapse
 # operands and validate the container and index before either access.
@@ -1946,8 +1939,8 @@
     mov rcx, [rax-1]
     shr rcx, 8
     mov rsi, [r13]
-    shr rsi, 1
-    db 0x72 db 162  # rel8 jb bad_slice
+    db 0x48 db 0xd1 db 0xee  # shr rsi, 1
+    db 0x72 db 163  # rel8 jb bad_slice
     cmp rsi, rcx
     db 0x73 db 29  # rel8 jae bad_index
     cmp r8, 31  # vector-set!
@@ -1977,10 +1970,10 @@
 # Return an untagged byte in rdx and preserve the Lisp result in rax.
 :checked_byte
     mov rdx, rax
-    shr rdx, 1
+    db 0x48 db 0xd1 db 0xea  # shr rdx, 1
     jb type_error
     cmp rdx, 255
-    db 0x77 db 195  # rel8 ja bad_index
+    db 0x77 db 196  # rel8 ja bad_index
     ret
 
 :do_gc
@@ -1990,12 +1983,12 @@
 # guaranteed trailing NUL. Reject embedded terminators before openat.
 :filename
     call byte_length
-    db 0x74 db 35  # rel8 je io_error
+    db 0x74 db 33  # rel8 je io_error
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     mov rdi, rsi
-    xor rax, rax
+    db 0x31 db 0xc0  # xor eax, eax
     db 0xf2 db 0xae  # repne scasb
-    db 0x74 db 21  # rel8 je io_error
+    db 0x74 db 20  # rel8 je io_error
     mov rdi, rsi
     ret
 
@@ -2003,7 +1996,7 @@
     db 0x6a db 255  # push -1
     pop rcx
     push rdi
-    xor rax, rax
+    db 0x31 db 0xc0  # xor eax, eax
     db 0xf2 db 0xae  # repne scasb
     not rcx
     dec rcx
@@ -2037,22 +2030,22 @@
 
 # Return the input base in rdi and the number of bytes in rcx.
 :read_path
-    xor rdx, rdx
+    db 0x31 db 0xd2  # xor edx, edx
     call open_path
     mov rsi, 0x2300000  # input
 :Lread
     mov rdx, 0x2700001  # input+INPUT+1
     sub rdx, rsi
     je full
-    xor rax, rax
+    db 0x31 db 0xc0  # xor eax, eax
     syscall
     cmp rax, -4
-    db 0x74 db 231  # rel8 je Lread
+    db 0x74 db 232  # rel8 je Lread
     test rax, rax
-    db 0x7c db 153  # rel8 jl io_error
+    db 0x7c db 155  # rel8 jl io_error
     db 0x74 db 5  # rel8 je Leof
     add rsi, rax
-    db 0xeb db 219  # rel8 jmp Lread
+    db 0xeb db 220  # rel8 jmp Lread
 :Leof
     call close_fd
     db 0xc6 db 6 db 0  # mov byte [rsi],0
@@ -2079,9 +2072,9 @@
 # input scratch in place, keeping the usual reservation and root scan.
 # Fall back to ordinary allocation when the file fills a semispace.
     db 0x41 db 0x80 db 0x3f db 59  # cmp byte [r15],read-s1
-    db 0x75 db 64  # rel8 jne Lcopy_bytes
+    db 0x75 db 63  # rel8 jne Lcopy_bytes
     cmp rcx, [r10-16]
-    db 0x73 db 58  # rel8 jae Lcopy_bytes
+    db 0x73 db 57  # rel8 jae Lcopy_bytes
     inc r15
     db 0x41 db 0xc6 db 0x42 db 0xf8 db 59  # mov byte [r10-8],read-s1
     sub rdi, 7  # static base for parse_room; no header access
@@ -2089,7 +2082,7 @@
     jmp reserve_parse
 :do_argv
     mov rax, [r13-8]
-    shr rax, 1
+    db 0x48 db 0xd1 db 0xe8  # shr rax, 1
     jb type_error
     cmp rax, [r10-88]  # argc
     jae Lno
@@ -2201,7 +2194,7 @@
     db 0x72 db 36  # rel8 jb Lprocedure
     mov rdx, [rax-1]
     cmp r11, 2  # PAIR
-    db 0x74 db 113  # rel8 je Lprint_pair
+    db 0x74 db 110  # rel8 je Lprint_pair
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     cmp r11, 6  # BYTES
     db 0x74 db 32  # rel8 je Lraw
@@ -2230,13 +2223,13 @@
     db 0x6a db 10  # push 10
     pop rdi
 :Ldigits
-    xor rdx, rdx
+    db 0x31 db 0xd2  # xor edx, edx
     db 0x48 db 0xf7 db 0xf7  # div rdi
     add rdx, 48
     dec rsi
-    movb [rsi], rdx
+    db 0x88 db 0x16  # mov byte [rsi], dl
     test rax, rax
-    db 0x75 db 234  # rel8 jne Ldigits
+    db 0x75 db 237  # rel8 jne Ldigits
     test r8, r8
     db 0x7d db 6  # rel8 jge Lnum_out
     dec rsi
@@ -2244,7 +2237,7 @@
 :Lnum_out
     mov rdx, 0x821020  # number+32
     sub rdx, rsi
-    db 0xeb db 189  # rel8 jmp display_bytes
+    db 0xeb db 192  # rel8 jmp display_bytes
 :Lprint_pair
     test rdx, rdx
     db 0x7c db 121  # rel8 jl show_cycle
@@ -2310,20 +2303,20 @@
     call char
 :Lvec_item
     cmp rbx, rbp
-    db 0x73 db 27  # rel8 jae Lvec_done
-    mov rax, [rbx]
+    db 0x73 db 26  # rel8 jae Lvec_done
+    db 0x48 db 0x8b db 3  # mov rax, [rbx]
     call display
     add rbx, 8
     cmp rbx, rbp
     db 0x73 db 9  # rel8 jae Lvec_done
     db 0xb0 db 32  # mov al, character
     call char
-    db 0xeb db 224  # rel8 jmp Lvec_item
+    db 0xeb db 225  # rel8 jmp Lvec_item
 :Lvec_done
     pop rbp
     pop rax
     db 0x48 db 0x0f db 0xba db 0x70 db 0xff db 0x3f  # btr qword ptr [rax-1], 63
-    db 0xeb db 155  # rel8 jmp Lclose
+    db 0xeb db 156  # rel8 jmp Lclose
 :prefix "lisp0: "
 :nil_text "()#f#t"
 :func_text "#<procedure>"
