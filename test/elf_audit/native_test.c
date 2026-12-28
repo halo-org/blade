@@ -60,13 +60,39 @@ static void damage(size_t table, const char *name, unsigned byte, unsigned value
     check(n <= 8 && byte < n && value != witness[byte],name);
     replace(name,locate(le(witness,n),n,table)+byte,1,value);
 }
-/* Check the actual unsigned control transfer, not just the presence of
-   the CMP. Each malformed target is one byte into a valid instruction. */
+/* Check the actual control transfer, not just the presence of the
+   comparison. Each malformed target is one byte into the trap stub. */
+static void trap_target(size_t field, const char *name) {
+    uint64_t disp = le(file+field,4);
+    check(disp == (uint32_t)(141-(field+4)),name);
+    replace(name,field,4,disp+1);
+}
 static void index_guard(size_t table, const char *name, const uint8_t *cmp, unsigned n) {
     size_t branch = locate(le(cmp,n),n,table)+n;
-    uint64_t disp = le(file+branch+2,4);
-    check(le(file+branch,2) == 0x830f && disp == (uint32_t)(141-(branch+6)),name);
-    replace(name,branch+2,4,disp+1);
+    check(le(file+branch,2) == 0x830f,name);
+    trap_target(branch+2,name);
+}
+static void trap_edge(size_t table, const char *name, const uint8_t *prefix, unsigned n) {
+    trap_target(locate(le(prefix,n),n,table)+n,name);
+}
+/* Resolve the forward exit inside its own frame. Reaching the next
+   function is invalid even though its first instruction is well formed. */
+static void home_exit(size_t table, unsigned row, const char *name,
+                      const uint8_t *prefix, unsigned n) {
+    check(le(file+image.length-16,8) > row+1,name);
+    size_t first = le(file+table+16*row,4), end = le(file+table+16*(row+1),4);
+    unsigned width = prefix[n-1] & 0x80 ? 4 : 1;
+    for (size_t pc = first; pc+n+width <= end; ++pc) {
+        if (memcmp(file+pc,prefix,n)) continue;
+        size_t field = pc+n, limit = end-(field+width);
+        uint64_t span = le(file+field,width);
+        check(span && span+2 <= limit && (width == 4 || limit <= 127),name);
+        const uint8_t *target = file+field+width+span;
+        check(row == 3 ? le(target,2) == 0xc031 : target[0] == 0x48,name);
+        replace(name,field,width,limit);
+        return;
+    }
+    check(0,name);
 }
 static void rotated(size_t table, const char *name, const uint8_t *cmp, unsigned n) {
     size_t next = locate(le(cmp,n),n,table)+n+2;
@@ -79,6 +105,8 @@ static void rotated(size_t table, const char *name, const uint8_t *cmp, unsigned
 }
 #define EDGE(fn,name,...) \
     fn(table,name,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
+#define HOME(row,name,...) \
+    home_exit(table,row,name,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
 #define DAMAGE(name,byte,value,...) \
     damage(table,name,byte,value,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
 static void encoded(const char *path, size_t table) {
@@ -182,9 +210,40 @@ static void encoded(const char *path, size_t table) {
         EDGE(rotated,"stack-127",0x48,0x83,0x7d,0xf0,127);
         EDGE(rotated,"stack-128",0x48,0x81,0x7d,0xe8,128,0,0,0);
         EDGE(rotated,"stack-max",0x48,0x81,0x7d,0xe0,255,255,255,127);
+    } else if (!strcmp(file_name,"homes.elf")) {
+        /* The immutable limit lives in a register. Rebinding the input in
+           the second loop requires a distinct snapshot in the frame. */
+        HOME(1,"indexed-exit",0x4d,0x39,0xec,0x0f,0x83);
+        HOME(2,"snapshot-exit",0x4c,0x3b,0x6d,0xf8,0x0f,0x83);
+        HOME(3,"limit-exit",0x4c,0x3b,0x45,0x10,0x0f,0x82);
+        DAMAGE("forward-add",2,0xc4,0x48,0x83,0xc0,4,0x49,0x89,0xc5);
+        DAMAGE("forward-sub",2,0xe4,0x4c,0x29,0xe0,0x48,0x89,0xc3);
+        DAMAGE("dispatch-arg",3,0x58,0x48,0x89,0xc3,0x50,0xe8);
+        DAMAGE("signed-field",2,0x20,0x48,0x63,0x00,0x4c,0x39,0xc0);
+    } else if (!strcmp(file_name,"homes-wide.elf")) {
+        HOME(1,"wide-indexed",0x48,0x3b,0x45,0xe8,0x73);
+        HOME(2,"wide-snapshot",0x48,0x3b,0x45,0xe8,0x73);
+        HOME(3,"wide-limits",0x48,0x3b,0x45,0x10,0x72);
+        DAMAGE("wide-argument",2,0xc4,0x48,0x89,0x45,0x10,0x48,0x8b);
+        DAMAGE("wide-forward",6,0xc4,0x48,0x89,0x45,0xf8,0x48,0x83,0xc0,2);
+        DAMAGE("wide-return",2,72,0xc9,0xc2,80,0);
+    } else if (!strcmp(file_name,"guards.elf")) {
+        EDGE(trap_edge,"word-short",0x48,0x83,0xea,8,0x0f,0x82);
+        EDGE(trap_edge,"word-end",0x48,0x39,0xd1,0x0f,0x87);
+        EDGE(trap_edge,"row-limit",0x48,0x83,0xf9,3,0x0f,0x83);
+        DAMAGE("row-scale",2,0xe1,0x48,0x6b,0xc9,12,0x48,0x01,0xc8);
+        DAMAGE("data-sib-dst",1,0x24,0x8b,0x04,0x88,0xc9,0xc2,16);
+    } else if (!strcmp(file_name,"routes.elf")) {
+        EDGE(trap_edge,"window-start",0x48,0x29,0xce,0x0f,0x82);
+        EDGE(trap_edge,"window-length",0x48,0x39,0xd6,0x0f,0x82);
+        EDGE(trap_edge,"payload-ok",0x48,0x85,0xc0,0x58,0x0f,0x85);
+        EDGE(trap_edge,"payload-err",0x48,0x83,0xf8,1,0x58,0x0f,0x85);
+        DAMAGE("payload-slot",1,0x60,0x8b,0x40,4,0x89,0x45,0xd0);
+        DAMAGE("payload-byte",2,0x60,0x0f,0xb6,0x40,4,0x49,0x89,0xc0);
     } else return;
     ++exercised;
 }
+#undef HOME
 #undef DAMAGE
 #undef EDGE
 
@@ -311,7 +370,7 @@ int main(int argc, char **argv) {
         ops += out.instructions;
         small += out.compact;
     }
-    check(exercised == 12,"missing native instruction controls");
+    check(exercised == 16,"missing native instruction controls");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;
