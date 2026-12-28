@@ -201,13 +201,15 @@
       (backend u64)
       (cmd (slice u8))
       (request (slice u8))
-      (expected (slice u8))) unit
+      (expected (slice u8))
+      (wrong-tag bool)) unit
     (uses linux (write s totals) (read cmd request expected))
     (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
 
     (let portable (>= backend 4))
     (let fail (== (len expected) 0))
-    (let status (if fail (if portable 67 255) 0))
+    (let arm-trap (if (and (== backend 4) wrong-tag) (u64 65) (u64 67)))
+    (let status (if fail (if portable arm-trap 255) 0))
     (feed s cmd (if portable request (rest request 24)) status)
     (require s (same s.output expected) "generated return and memory mismatch")
     (if (and (== backend 4) (not fail))
@@ -263,7 +265,7 @@
         (set! (at words field-index) update)
         (set! (at result 0) (+ (u32 flag) update))
         (set! expected (join (view-as u8 result) (view-as u8 words))))
-      (run-request s totals backend cmd packet expected))
+      (run-request s totals backend cmd packet expected false))
 
     unit)
 
@@ -274,10 +276,6 @@
     (canonical s Rows)
     (canonical s Driver)
     (let base (load Rows))
-    (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
-    (build-image s
-      "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
-      "@/validate")
     (let host (args node "test/runner/fixtures/targets/target.mjs @/wasm32"))
     (for mode 0 4
       (let bias (+ 20 (* mode 83)))
@@ -306,21 +304,155 @@
       "required step product overflows u64")
     unit)
 
+  (const Routes (slice u8) "test/blade/fuzz/routes.blade")
+
+  (const RunRoutes (slice u8) "test/blade/fuzz/run_routes.blade")
+
+  (fn route-model ((data (mut-slice u32))) (slice u8)
+    (uses linux (write data))
+    (bounds (stack 32768) (heap 2097152) (steps 1152921504606846976))
+
+    (let start (u64 (at data 12)))
+    (let count (u64 (at data 1)))
+    (let require-ok (!= (at data 11) 0))
+    (when (> (+ start count) 8) (return ""))
+    (let (mut sum) (type u32 (at data 2)))
+    (for i 0 count
+      (let pos (+ 3 start i))
+      (let word (at data pos))
+      (let missing (!= (& word 1) 0))
+      (when (and require-ok (or missing (== word 0))) (return ""))
+      (let (mut delta) (type u32 word))
+      (when missing (set! delta (& word 255)))
+      (when (== word 0) (set! delta (+ 0x80000000 (u32 i))))
+      (set! sum (+ sum delta))
+      (when (not require-ok) (set! sum (^ sum word)))
+      (set! (at data pos) sum))
+
+    (set! (at data 0) (+ (at data 0) sum))
+    (let (mut result) (type (array u32 1)))
+    (set! (at result 0) (^ (at data 0) (>> sum 11)))
+    (join (view-as u8 result) (view-as u8 data)))
+
+  (fn route-requests
+    ((s (ref Launch)) (totals (ref Totals)) (backend u64) (cmd (slice u8)) (mode u64))
+    unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 1) 32772)
+    (set! (at header 2) 12)
+    (set! (at header 3) 52)
+    (set! (at header 4) 32768)
+    (set! (at header 5) 52)
+    (let (mut rows) (type Cursor (Cursor (load "test/blade/fuzz/routes.cases"))))
+    (for i 0 22
+      (let line (split (ref rows) 10))
+      (let (mut row) (type Cursor (Cursor line)))
+      (let start (decimal (next-item (ref row))))
+      (let count (decimal (next-item (ref row))))
+      (let require-ok (decimal (next-item (ref row))))
+      (let (mut data) (type (array u32 13)))
+      (fill (view-as u8 data) (+ i (* 257 mode)))
+      (set! (at data 12) start)
+      (set! (at data 1) count)
+      (set! (at data 11) require-ok)
+      (set! (at data 3) 0)
+      (set! (at data 4) 1)
+      (set! (at data 5) 127)
+      (set! (at data 6) 128)
+      (set! (at data 7) 0x80000000)
+      (set! (at data 8) 0x7fffffff)
+      (set! (at data 9) 0xffffffff)
+      (let packet (join (view-as u8 header) (view-as u8 data)))
+      (let expected (route-model data))
+      (let outcome
+        (if (> (+ start count) 8) "bounds" (if (== (len expected) 0) "tag" "ok")))
+      (need (same row.data outcome) line)
+      (run-request s totals backend cmd packet expected (same outcome "tag")))
+
+    (need (== (len rows.data) 0) "unused route request")
+    unit)
+
+  (fn route-controls ((s (ref Launch)) (totals (ref Totals)) (base (slice u8))) unit
+    (uses linux (write s totals) (read base))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut cases) (type Cursor (Cursor (load "test/blade/negative/routes.cases"))))
+    (for i 0 22
+      (let (mut row) (type Cursor (Cursor (split (ref cases) 10))))
+      (let code (decimal (split (ref row) 124)))
+      (let reason (split (ref row) 124))
+      (let old (split (ref row) 124))
+      (let src (replacement base old row.data))
+      (save (path s "@/bad") (replacement src "(export run)" "(export run Meter)"))
+      (deny s totals (args "--nonfunc @/bad" RunRoutes) code reason)
+      (save (path s "@/bad") src)
+      (for j 0 2
+        (let kind (select (== j 0) "arm64" "wasm32"))
+        (reject s
+          (args (join "build/blade_rel build --target=" kind) "@/bad") code reason)
+        (require s (== (len s.output) 0) "unexpected target output")
+        (set! totals.rejected (+ totals.rejected 1))))
+
+    (need (== (len cases.data) 0) "unused route control")
+    unit)
+
+  (fn route-checks ((s (ref Launch)) (totals (ref Totals)) (node (slice u8))) unit
+    (uses linux (write s totals) (read node))
+    (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
+
+    (canonical s Routes)
+    (canonical s RunRoutes)
+    (let base (load Routes))
+    (let host (args node "test/runner/fixtures/targets/target.mjs @/wasm32"))
+    (for mode 0 2
+      (let (mut src) base)
+      (when (== mode 1)
+        (set! src (replacement src "(Some 1 u32)" "(Some 257 u32)"))
+        (set! src (replacement src "(Err 1 u8)" "(Err 0x40000000 u8)")))
+      (save (path s "@/routes") src)
+      (save (path s "@/native") (replacement src "(export run)" "(export run Meter)"))
+      (for kind 0 4
+        (native s totals kind (args "--nonfunc @/native" RunRoutes))
+        (when (== kind 1)
+          (verify-both s "@/program" 0)
+          (set! totals.verified (+ totals.verified 2)))
+        (route-requests s totals kind "@/program" mode))
+
+      (target s "arm64" "@/routes")
+      (remove (path s "@/arm"))
+      (execute s "@/sim @/arm64 @/arm --count" 0)
+      (route-requests s totals 4 "@/arm" mode)
+      (target s "wasm32" "@/routes")
+      (execute s "@/validate @/wasm32" 0)
+      (set! totals.verified (+ totals.verified 1))
+      (when (> (len node) 0) (route-requests s totals 5 host mode)))
+
+    (route-controls s totals base))
+
   (fn feature-fuzz ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
     (bounds (stack 524288) (heap 805306368) (steps 18446744073709551615))
 
     (let (mut totals) (type Totals))
     (pipelines s (ref totals))
+    (build-image s "build/blade_rel --internal-dev test/arm64/sim.blade" "@/sim")
+    (build-image s
+      "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
+      "@/validate")
     (row-checks s (ref totals) node)
+    (route-checks s (ref totals) node)
     (let with-v8 (> (len node) 0))
     (need
       (and
         (== totals.samples 4096)
-        (== totals.runs (select with-v8 160 144))
-        (== totals.verified 124)
-        (== totals.rejected 68)
-        (== totals.traps (select with-v8 48 40))) "generated feature check counts")
+        (== totals.runs (select with-v8 304 264))
+        (== totals.verified 142)
+        (== totals.rejected 200)
+        (== totals.traps (select with-v8 168 140))) "generated feature check counts")
     (count-field "feature_samples=" totals.samples)
     (count-field "feature_runs=" totals.runs)
     (count-field "feature_verified=" totals.verified)
