@@ -1,10 +1,10 @@
 (module DirectCtTypes
   (export declared prepare-data type-node check-input compatible)
-  (import Check Comptime DirectContext Lex Parse)
+  (import Check Comptime Diag DirectContext Lex Parse)
 
   (fn named ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 928) (steps 281474976710656))
+    (bounds (stack 928) (steps 43707649237))
 
     (when (!= (kind c id) Tok.Name) (return 0))
     (let scalar (primitive-scalar c id ValueType.U64))
@@ -14,9 +14,48 @@
       (return (+ d 256)))
     0)
 
+  (fn layout-value ((c (ref Driver)) (id u64)) u64
+    (uses (read c))
+    (bounds (stack 952) (steps 459382753))
+
+    (let node (ref (at c.nodes id)))
+    (when (!= node.kind Tok.Integer)
+      (describe c id 13 13 true
+        "expected integer literal, found \nexpected an integer constant")
+      (die-note-core c id)
+      (let _ (exit-group 13)))
+    (when (== node.size 0) (return node.flat))
+    (let token (word c id))
+    (let n (len token))
+    (let (mut base) (type u64 10))
+    (let (mut first) (type u64 0))
+    (when (and (>= n 3) (== (at token 1) 120))
+      (set! base 16)
+      (set! first 2))
+    (let (mut failed) false)
+    (let (mut value) (type u64 0))
+    (assert (<= n 2097152))
+    (for i first n
+      (invariant (>= i first))
+      (let (mut digit) (u64 (at token i)))
+      (if (> digit 57)
+        (body
+          (set! digit (- (| digit 32) 87)))
+        (body
+          (set! digit (- digit 48))))
+      (when (> value (/ (- 0xffffffffffffffff digit) base)) (set! failed true))
+      (set! value (+ (* value base) digit)))
+
+    (when failed
+      (diag-header-item 14 "integer literal " (word c id) " overflows u64")
+      (diag-node c id "exceeds maximum u64 value 18446744073709551615")
+      (die-note-core c id)
+      (let _ (exit-group 14)))
+    (return value))
+
   (fn declared ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1152) (steps 562949953421312))
+    (bounds (stack 1008) (steps 44167032052))
     (spec
       (ensures
         (implies
@@ -25,62 +64,68 @@
             (or (== (shape result) 0) (== (shape result) 4))
             (< (elem result) (+ (len c.nodes) 256))))))
 
-    (when (!= (kind c id) Tok.Array) (return (named c id)))
-    (let item (named c (+ id 1)))
+    (let array (== (kind c id) Tok.Array))
+    (let item (named c (+ id (u64 array))))
+    (when (not array) (return item))
     (when (< item CtType.U8) (return 0))
-    (let n (number c (+ id 2)))
+    (let n (layout-value c (+ id 2)))
     (when (or (== n 0) (> n 65536)) (return 0))
     (| (<< n 24) 0x400000 item))
 
   (fn layout-members ((c (ref Driver)) (v (ref CtMachine)) (d u64) (record bool)) bool
     (uses (read c) (write v))
-    (bounds (stack 232) (steps 140737488355328))
+    (bounds (stack 224) (steps 407896185))
 
     (let meta v.info)
     (let def (ref (at meta d)))
     (let size def.ty)
-    (let (mut m) (type u64 (members c d)))
+    (let first (u64 (members c d)))
     (let stop (u64 (next c d)))
     (assert (<= stop 262144))
-    (for visit m stop
-      (assert (<= visit m))
-      (when (== visit m)
-        (let part (ref (at meta m)))
+    (let turns (u64 (+ (count-list c first stop) v.fuel)))
+    (assert (<= turns 1310720))
+    (let (mut m) (type u64 first))
+    (let (mut earlier) (type u64 first))
+    (for turn 0 turns
+      (invariant (<= turn turns))
+      (assert (<= earlier m))
+      (assert (<= m stop))
+      (when (== m stop) (return true))
+      (let part (ref (at meta m)))
+      (when (== earlier first)
         (let base (elem part.ty))
         (let invalid-zero (and (>= base 256) (!= (at meta (- base 256) parent) 0)))
-        (let (mut offset) (type u64 part.offset))
         (if record
           (body
             (when invalid-zero (set! def.parent 1)))
           (body
             (when (and (== part.offset 0) (not invalid-zero)) (set! def.parent 0))
-            (when (> part.offset (maximum (u32 def.source))) (return false))
-            (set! offset def.offset)
-            (let (mut earlier) (type u64 (members c d)))
-            (let end (u64 m))
-            (assert (<= end 262144))
-            (for check earlier end
-              (assert (<= check earlier))
-              (when (== check earlier)
-                (when (== v.fuel 0)
-                  (set! v.fault CtFault.Fuel)
-                  (return false))
-                (set! v.fuel (- v.fuel 1))
-                (when (or (== part.offset (at meta earlier offset)) (same c earlier m))
-                  (return false))
-                (set! earlier (next c earlier))))))
-        (when
-          (and
-            (!= part.ty CtType.Unit)
-            (or (> offset size) (> (size-of v part.ty) (- size offset))))
-          (return false))
-        (set! m (next c m))))
+            (when (> part.offset (maximum (u32 def.source))) (return false)))))
+      (if (and (not record) (< earlier m))
+        (body
+          (when (== v.fuel 0)
+            (set! v.fault CtFault.Fuel)
+            (return false))
+          (set! v.fuel (- v.fuel 1))
+          (when (or (== part.offset (at meta earlier offset)) (same c earlier m))
+            (return false))
+          (set! earlier (next c earlier)))
+        (body
+          (let (mut offset) (type u64 part.offset))
+          (when (not record) (set! offset def.offset))
+          (when
+            (and
+              (!= part.ty CtType.Unit)
+              (or (> offset size) (> (size-of v part.ty) (- size offset))))
+            (return false))
+          (set! m (next c m))
+          (set! earlier first))))
 
     true)
 
   (fn prepare-data ((c (ref Driver)) (v (ref CtMachine)) (ty u64) (site u64)) bool
     (uses (read c) (write v))
-    (bounds (stack 1368) (steps 18014398509481984))
+    (bounds (stack 1200) (steps 11927410813960368))
     (spec
       (ensures
         (implies result
@@ -98,8 +143,11 @@
       (when (and (!= owner-id 0) (!= owner-id (owner c site))) (return false)))
     (when (!= (at meta d ty) 0) (return true))
     (set! (at meta d parent) 0)
-    (let fuel (u64 v.fuel))
-    (assert (<= fuel 1048576))
+    (assert (<= v.fuel 1048576))
+    (let (mut visits) (type u64 v.fuel))
+    (when (>= visits 262145) (set! visits 262144))
+    (let fuel (u64 visits))
+    (assert (<= fuel 262144))
     (for step 0 fuel
       (invariant (<= step fuel))
       (when (== v.fuel 0)
@@ -112,23 +160,40 @@
         (when (== (kind c (after-second c d)) Tok.Inv) (return false))
         (set! def.source (members c d)))
       (let member def.source)
-      (if (>= member (next c d))
+      (let done (>= member (next c d)))
+      (let (mut field) (type u64 0))
+      (if done
         (body
-          (let nominal (+ d 256))
-          (let (mut size) (type u64 0))
+          (when (not record)
+            (set! field (+ d 2))
+            (when (!= (kind c field) Tok.Name) (return false))))
+        (body
+          (set! def.source (next c member))
+          (let (mut pos) (type u64 (+ member 1)))
           (if record
             (body
-              (set! size (type-width c nominal))
+              (set! field pos)
+              (set! pos (last-child c member)))
+            (body
+              (when (< (+ pos 1) def.source) (set! field (+ pos 1)))))
+          (set! (at meta member offset) (layout-value c pos))))
+      (let (mut value) (type u64 CtType.Unit))
+      (when (!= field 0) (set! value (declared c field)))
+      (if done
+        (body
+          (if record
+            (body
+              (set! def.ty (layout-value c (+ d 3)))
               (set! def.source 0))
             (body
-              (let tag (named c (+ d 2)))
-              (when (or (< tag CtType.U8) (> tag CtType.U64)) (return false))
-              (set! def.source tag)
+              (when (or (< value CtType.U8) (> value CtType.U64)) (return false))
+              (set! def.source value)
               (set! def.offset (& (at c.pc d) 255))
-              (set! size (type-width c tag))
-              (when (!= def.offset 0) (set! size (type-width c nominal)))))
-          (when (or (== size 0) (> size CtStorage)) (return false))
-          (set! def.ty size)
+              (set! def.ty (size-of v value))
+              (when (!= def.offset 0) (set! def.ty (>> (at c.pc d) 8)))))
+          (when (or (== def.ty 0) (> def.ty CtStorage))
+            (set! def.ty 0)
+            (return false))
           (let parent def.parent)
           (set! def.parent (u64 (not record)))
           (when (not (layout-members c v d record)) (return false))
@@ -136,17 +201,7 @@
           (set! d parent))
         (body
           (let part (ref (at meta member)))
-          (let field (+ member 1))
-          (let payload (+ member 2))
-          (set! def.source (next c member))
-          (if record
-            (body
-              (set! part.offset (number c (last-child c member)))
-              (set! part.ty (declared c field)))
-            (body
-              (set! part.offset (number c field))
-              (set! part.ty CtType.Unit)
-              (when (< payload (next c member)) (set! part.ty (declared c payload)))))
+          (set! part.ty value)
           (when (== part.ty 0) (return false))
           (let base (elem part.ty))
           (when (>= base 256)
@@ -161,7 +216,7 @@
 
   (fn member-id ((c (ref Driver)) (d u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 96) (steps 4294967296))
+    (bounds (stack 96) (steps 7864371))
 
     (let (mut i) (type u64 (after-second c d)))
     (when (== (at c.nodes i kind) Tok.Inv) (set! i (at c.nodes i end)))
@@ -177,7 +232,7 @@
 
   (fn field-index ((c (ref Driver)) (id u64) (t u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 152) (steps 8589934592))
+    (bounds (stack 152) (steps 7864495))
 
     (when (or (< t 256) (!= (shape t) 0)) (return 0))
     (let d (- t 256))
@@ -201,7 +256,7 @@
 
   (fn path-root ((c (ref Driver)) (v (ref CtMachine)) (id u64) (key u64)) bool
     (uses (write c v))
-    (bounds (stack 1448) (steps 27021597764222976))
+    (bounds (stack 1280) (steps 11927498392726937))
 
     (let binder (find-local c v id key))
     (let node (ref (at v.info id)))
@@ -225,9 +280,21 @@
     (set! node.ty (+ d 256))
     (prepare-data c v (+ d 256) id))
 
+  (fn separator ((s (slice u8))) u64
+    (uses (read s))
+    (bounds (stack 40) (steps 37748756))
+
+    (let n (len s))
+    (assert (<= n 2097152))
+    (for i 0 n
+      (invariant (<= i n))
+      (when (== (at s i) 46) (return i)))
+
+    n)
+
   (fn check-input ((c (ref Driver)) (v (ref CtMachine)) (id u64)) bool
     (uses (write c v))
-    (bounds (stack 1608) (steps 36028797018963968))
+    (bounds (stack 1488) (steps 29623101514478633))
     (spec
       (ensures (implies (and result (== v.fault 0)) (!= (at v.info id ty) 0))))
 
@@ -239,39 +306,40 @@
       (return true))
     (when (!= (& (at c.binding key) 0x3ffff) 0) (return false))
     (let s (word c id))
-    (let limit (u64 (+ (len s) 1)))
-    (assert (<= limit 2097153))
-    (let (mut from) (type u64 0))
+    (let head (separator s))
+    (when (== head (len s)) (return false))
+    (let root (intern c 0 (at c.nodes id start) head))
+    (when (or (== root 0) (not (path-root c v id root))) (return false))
+    (let (mut from) (type u64 (+ head 1)))
+    (let limit (u64 (+ c.globals 1)))
+    (assert (<= limit 4097))
     (for i 0 limit
       (invariant (<= i limit))
-      (when (or (== i (len s)) (== (at s i) 46))
-        (when (or (== i from) (and (== from 0) (== i (len s)))) (return false))
-        (let part (intern c 0 (+ (at c.nodes id start) (u32 from)) (- i from)))
-        (when (== part 0) (return false))
-        (if (== from 0)
-          (body
-            (when (not (path-root c v id part)) (return false)))
-          (body
-            (let node (ref (at v.info id)))
-            (if (== (at c.pc id) CtOperand.Tag)
-              (body
-                (let member (member-id c (- node.ty 256) part))
-                (when (or (== member 0) (!= i (len s))) (return false))
-                (set! node.offset (at v.info member offset)))
-              (body
-                (let member (field-index c id node.ty part))
-                (when (== member 0)
-                  (set! v.fault CtFault.Type)
-                  (return true))
-                (set! node.offset (+ node.offset (at v.info member offset)))
-                (set! node.ty (at v.info member ty))))))
-        (set! from (+ i 1))))
+      (let width (separator (window s from (- (len s) from))))
+      (let stop (+ from width))
+      (let part (intern c 0 (+ (at c.nodes id start) (u32 from)) width))
+      (when (== part 0) (return false))
+      (let node (ref (at v.info id)))
+      (if (== (at c.pc id) CtOperand.Tag)
+        (body
+          (let member (member-id c (- node.ty 256) part))
+          (when (or (== member 0) (!= stop (len s))) (return false))
+          (set! node.offset (at v.info member offset)))
+        (body
+          (let member (field-index c id node.ty part))
+          (when (== member 0)
+            (set! v.fault CtFault.Type)
+            (return true))
+          (set! node.offset (+ node.offset (at v.info member offset)))
+          (set! node.ty (at v.info member ty))))
+      (when (== stop (len s)) (return true))
+      (set! from (+ stop 1)))
 
-    true)
+    false)
 
   (fn compatible ((c (ref Driver)) (v (ref CtMachine)) (ty u64) (arg u64)) bool
     (uses (read c v))
-    (bounds (stack 104) (steps 4096))
+    (bounds (stack 104) (steps 71))
     (spec
       (ensures
         (implies result (one-of (at v.info arg ty) ty CtType.Literal CtType.Never))))
@@ -287,7 +355,7 @@
         (or (!= (kind c arg) Tok.Integer) (<= (at c.pc arg) (maximum (u32 ty)))))))
 
   (fn unsigned ((t u64)) bool
-    (bounds (stack 16) (steps 64))
+    (bounds (stack 16) (steps 13))
     (spec
       (ensures
         (== result
@@ -297,7 +365,7 @@
 
   (fn writable ((c (ref Driver)) (v (ref CtMachine)) (id u64)) bool
     (uses (read c v))
-    (bounds (stack 80) (steps 1024))
+    (bounds (stack 80) (steps 83))
 
     (when (and (!= (kind c id) Tok.Name) (!= (kind c id) Tok.Field)) (return false))
     (let name (at v.info id source))
@@ -310,7 +378,7 @@
 
   (fn application ((c (ref Driver)) (v (ref CtMachine)) (id u64)) u64
     (uses (read c v))
-    (bounds (stack 232) (steps 1120670608))
+    (bounds (stack 232) (steps 35651972))
 
     (let (mut op) (type u64 (at c.pc id)))
     (let (mut arg) (type u64 (+ id 1)))
@@ -376,7 +444,7 @@
 
   (fn arm-type ((c (ref Driver)) (v (ref CtMachine)) (id u64) (ty u64)) u64
     (uses (read c) (write v))
-    (bounds (stack 248) (steps 1125899906842624))
+    (bounds (stack 248) (steps 2061790609661))
 
     (when (or (< ty 256) (!= (shape ty) 0)) (return 0))
     (let d (- ty 256))
@@ -434,7 +502,7 @@
 
   (fn join ((c (ref Driver)) (v (ref CtMachine)) (a u64) (b u64)) u64
     (uses (read c v))
-    (bounds (stack 168) (steps 16384))
+    (bounds (stack 168) (steps 177))
 
     (let x (at v.info a ty))
     (let y (at v.info b ty))
@@ -444,7 +512,7 @@
 
   (fn type-node ((c (ref Driver)) (v (ref CtMachine)) (id u64) (result-type u64)) u64
     (uses (read c) (write v))
-    (bounds (stack 368) (steps 2251799813685248))
+    (bounds (stack 368) (steps 2061839894958))
     (spec
       (requires (annotated-children c.nodes v.info id))
       (ensures
