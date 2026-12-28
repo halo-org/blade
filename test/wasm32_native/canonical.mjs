@@ -108,9 +108,15 @@ function edges(name, wasm) {
     }
 }
 
+const byteLimits = {
+    quicksort: 281, sha256: 898, byte_scan: 161, sexpr_parse: 398,
+    btree_ops: 1068, simd_dot: 188, sat_tiny: 676, mini_compile: 429,
+};
+
 function check(name) {
     assert(expected.has(name), 'unknown workload: ' + name);
     const blade = compile('canonical/' + name + '.blade', name + '.blade');
+    assert(blade.length <= byteLimits[name], name + ': canonical module grew');
     const oz = baseline(name), o3 = compare ? baseline(name, 'O3') : undefined;
     assert(blade.length < oz.length, name + ': no size win');
     const [n, capacity, prepare] = workloads[name];
@@ -184,7 +190,7 @@ const rows = names.map(check);
 const sum = field => rows.reduce((total, row) => total+row[field], 0);
 const summary = {v8_checksums:names.length, smaller_than_Oz:names.length,
     stage0_dev_release_equal:true, bytes:sum('bytes'), clang_Oz_bytes:sum('clang_Oz_bytes')};
-if (!only.length) assert(summary.bytes <= 4149, 'canonical modules grew');
+if (!only.length) assert(summary.bytes <= 4099, 'canonical modules grew');
 if (compare) {
     Object.assign(summary, {v8:process.versions.v8, trials, warmups_per_chunk:warmups,
         clang_O3_bytes:sum('clang_O3_bytes'),
