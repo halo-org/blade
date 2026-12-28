@@ -1,7 +1,7 @@
 // Compare complete outputs, not exit codes or a digest of the prefix words.
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {rmSync} from 'node:fs';
+import {existsSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {compile, dir, emit, factory} from './harness.mjs';
@@ -80,26 +80,36 @@ for (const random of [false, true]) {
 }
 console.log(JSON.stringify({cross_cases: cases, cross_bounds_traps: traps}));
 
-const enums = fixture('enums.blade');
-const files = [enums, fixture('native/enum_main.blade')];
-const audited = join(dir, 'enum-native');
-execFileSync(compiler, ['audit', ...files]);
-emit(compiler, ['build', '--nonfunc', ...files], audited);
-execFileSync(compiler, ['verify', audited]);
-const arm = join(dir, 'enum-arm64');
-emit(compiler, ['build', '--target=arm64', enums], arm);
-rmSync(arm + '.host', {force: true});
-execFileSync(simulator, [arm, arm + '.host']);
-const blob = compile(enums, 'enums');
-const scalar = factory(blob, ['run'])();
-assert(blob.length <= 131, 'scalar matches grew');
+function portable(source, name) {
+    const arm = join(dir, name + '-arm64');
+    emit(compiler, ['build', '--target=arm64', source], arm);
+    const host = arm + '.host';
+    rmSync(host, {force: true});
+    execFileSync(simulator, [arm, host]);
+    const blob = compile(source, name);
+    const {run} = factory(blob, ['run'])();
+    return {host, run, bytes: blob.length};
+}
+
+function scalarTargets(name, main) {
+    const source = fixture(name + '.blade');
+    const files = [source, fixture('native/' + main + '_main.blade')];
+    const audited = join(dir, name + '-native');
+    execFileSync(compiler, ['audit', ...files]);
+    emit(compiler, ['build', '--nonfunc', ...files], audited);
+    execFileSync(compiler, ['verify', audited]);
+    return {audited, ...portable(source, name)};
+}
+
+const scalar = scalarTargets('enums', 'enum');
+assert(scalar.bytes <= 131, 'scalar matches grew');
 const wire = (...words) => Buffer.from(Uint32Array.from(words).buffer);
 let values = 0, invalid = 0;
 function match(x, op, flag, answer) {
     const bad = answer === undefined;
     const expected = bad ? Buffer.alloc(0) : wire(answer);
-    compare(audited, wire(x, op, flag), expected, bad ? 255 : 0);
-    compare(arm + '.host', wire(x, op, flag, 0, 0, 0), expected, bad ? 65 : 0);
+    compare(scalar.audited, wire(x, op, flag), expected, bad ? 255 : 0);
+    compare(scalar.host, wire(x, op, flag, 0, 0, 0), expected, bad ? 65 : 0);
     if (bad) {
         assert.throws(() => scalar.run(x, op, flag), WebAssembly.RuntimeError);
         ++invalid;
@@ -119,4 +129,83 @@ for (const x of [0, 1, 4, 11, 65535]) {
 for (const flag of [0, 1, 3, 6, 9, 255]) match(42, 1, flag);
 for (const op of [2, 4, 6, 63, 65, 0x7fffffff, 0x80000001, 0xfffffffe]) match(42, op, 8);
 assert.deepEqual([values, invalid], [90, 14]);
-console.log(JSON.stringify({enum_cases: values, invalid_tag_traps: invalid, bytes: blob.length}));
+console.log(JSON.stringify({enum_cases: values, invalid_tag_traps: invalid, bytes: scalar.bytes}));
+
+function wordsExpected(x, y, z) {
+    let tag = z & 255, word = x;
+    const entries = [];
+    for (let i = 0; i < 4; ++i) {
+        entries.push((word | y) ^ tag);
+        word = (z >>> 1) ^ (x | i);
+        tag = (i ^ x) & 255;
+    }
+    return entries.reduce((acc, v) => v ^ (acc >>> 3), (entries[1] | word) ^ (y & 255)) >>> 0;
+}
+
+function bytesExpected(x, y, z) {
+    let prior = z;
+    for (let i = 0; i < 5; ++i) {
+        const value = (x ^ i ^ (i === 1 ? y : 0)) & 255;
+        prior = (prior >>> 1) ^ value;
+    }
+    return prior ^ 5;
+}
+
+for (const [name, oracle, limit] of [['flat', wordsExpected, 285], ['flat_bytes', bytesExpected, 311]]) {
+    const {audited, host, run, bytes} = scalarTargets(name, name);
+    assert(bytes <= limit, name + ' grew');
+    let cases = 0;
+    for (const x of [0, 11, 255, 65535]) {
+        for (const y of [0, 1, 0x80000000, 0xabcdef]) {
+            for (const z of [0, 1, 3, 255, 256, 0xffffffff]) {
+                const answer = oracle(x, y, z);
+                const expected = wire(answer);
+                compare(audited, wire(x, y, z), expected);
+                compare(host, wire(x, y, z, 0, 0, 0), expected);
+                assert.equal(run(x, y, z) >>> 0, answer);
+                ++cases;
+            }
+        }
+    }
+    assert.equal(cases, 96);
+    console.log(JSON.stringify({name, cases, bytes}));
+}
+
+// An external caller need not respect the source precondition. Do not let
+// an out-of-range selector silently pick a register or discard a write.
+const file = join(dir, 'flat-control.blade');
+const source = readFileSync(fixture('flat.blade'), 'utf8');
+for (const [kind, before, after] of [
+    ['read', '(at values 1)', '(at values y)'],
+    ['write', '(at values i)', '(at values y)'],
+]) {
+    const guarded = source.replace('(spec', '(spec (requires (< y 4))').replace(before, after);
+    writeFileSync(file, guarded);
+    const {host, run} = portable(file, 'bad-' + kind);
+    for (const y of [4, 0x80000000, 0xffffffff]) {
+        compare(host, wire(11, y, 7, 0, 0, 0), Buffer.alloc(0), 65);
+        assert.throws(() => run(11, y, 7), WebAssembly.RuntimeError);
+    }
+}
+
+const bad = join(dir, 'rejected-aggregate');
+let rejections = 0;
+for (const [before, after, status] of [
+    ['(at values 1)', '(at values 4)', 6],
+    ['(array u32 4)', '(array u32 126)', 4],
+    ['(fn mix', '(struct Nested (lane Lane)) (fn mix', 4],
+    ['(fn mix (params (lane Lane)', '(struct Other (tag u8) (word u32)) (fn mix (params (lane Other)', 21],
+]) {
+    const changed = source.replaceAll(before, after);
+    assert.notEqual(changed, source);
+    writeFileSync(file, changed);
+    for (const target of ['arm64', 'wasm32']) {
+        rmSync(bad, {force: true});
+        const p = spawnSync(compiler, ['build', '--target=' + target, file, '-o', bad]);
+        assert.ifError(p.error);
+        assert.equal(p.status, status, p.stderr.toString());
+        assert(!existsSync(bad));
+        ++rejections;
+    }
+}
+console.log(JSON.stringify({aggregate_rejections: rejections, aggregate_bounds_traps: 6}));
