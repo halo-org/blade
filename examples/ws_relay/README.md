@@ -5,11 +5,11 @@ text and binary messages on standard output. It also sends each message
 to one subscriber on standard error. Both outputs use unmasked WebSocket
 frames, so redirect standard error to a file or pipe.
 
-Build from the repository root after building the compiler:
+Run from the repository root after building the compiler.
 
 ```sh
 ws=examples/ws_relay
-build/blade_rel build --invariants --nonfunc --std "$ws/linux.blade" \
+build/blade_rel build --nonfunc --std "$ws/linux.blade" \
   "$ws/relay.blade" "$ws/service.blade" -o build/relay
 printf '\201\202\001\002\003\004Ik' | build/relay 2>build/sub >build/echo
 cmp build/echo build/sub
@@ -26,7 +26,7 @@ An initial `P` selects HTTP instead. Send one HTTP/1.1
 `POST /broadcast` with only `Host` and `Content-Length` headers and close
 the input. The body must contain 1 to 128 bytes. The relay publishes it as a
 binary frame before replying `200 OK`. A malformed request gets
-`400 Bad Request` and publishes nothing.
+`400 Bad Request` and publishes nothing. The process then exits with status 1.
 
 ```sh
 printf 'POST /broadcast HTTP/1.1\r\nHost: demo\r\nContent-Length: 3\r\n\r\nabc' |
@@ -51,14 +51,14 @@ Close reply and exit status 1. I/O or clock failure also exits with status 1.
 The relay checks for clock regressions and gaps over 30 seconds between
 complete frames. This check does not interrupt a blocking read.
 
-## Replay without Linux I/O
+## Replay in memory
 
 The [service](service.blade) calls the [pure relay](relay.blade) and uses
 only the `Console` and `Clock` effects. Replace the [Linux handlers](linux.blade)
 with [MemHost handlers](replay.blade) to check the same service in memory:
 
 ```sh
-build/blade_rel build --invariants --nonfunc --std "$ws/replay.blade" \
+build/blade_rel build --nonfunc --std "$ws/replay.blade" \
   "$ws/relay.blade" "$ws/service.blade" -o build/relay-replay
 build/relay-replay
 ```

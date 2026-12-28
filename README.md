@@ -18,6 +18,21 @@ printf 'red green\n' | build/wc
 
 The output `1 2 10` means one newline, two words and ten bytes.
 
+## Choose an example
+
+The [meter](examples/meter/README.md) checks a counter's limit using shared
+and exclusive loans. It needs no I/O.
+
+The following [examples](examples/) separate protocol logic from I/O
+(Sans-I/O). They use Linux pipes, not sockets. Each guide shows how to
+replay the same logic with a console and clock in memory.
+
+| Example | Try it |
+| --- | --- |
+| [HTTP status board](examples/status_app/README.md) | Post a message, then read it as JSON and HTML. |
+| [RESP key-value service](examples/resp_kv/README.md) | Send several commands in one stream. |
+| [WebSocket relay](examples/ws_relay/README.md) | Echo a message and send a copy to a subscriber. |
+
 ## Read a Blade program
 
 Each file defines one module. [wc.blade](examples/wc.blade) exports `app`
@@ -25,6 +40,12 @@ and imports [Host](src/std/system/host.blade). The declaration `(uses Console)`
 requests console access. `--std=LinuxHost` supplies `main` and connects the
 console to Linux. The [host tests](test/runner/host.blade) connect it to
 memory buffers instead to simulate short reads and failed writes.
+
+A function starts with its name, parameters and result type. For example,
+`(fn app () u64 ...)` takes no arguments and returns a `u64`. Write each
+parameter as `(name T)`, as in `(fn report ((c (ref Counts))) bool ...)`.
+After optional clauses such as `uses` and `bounds`, write the steps directly.
+The last expression gives the result. Use `return` to exit early.
 
 The operation comes first, then its arguments. For example, `(!= b 32)`
 asks whether byte `b` differs from a space. Here `count` detects the start
@@ -127,15 +148,10 @@ retry. See the [in-memory stream tests](test/property/buffered.blade).
 
 ### Choose a value
 
-A function declares its parameters as `((name T) ...)`, or `()` for none.
-The result type comes next, followed by optional clauses such as `uses`
-and `bounds`. Then write one or more steps. The last expression gives the
-result. Use `return` to exit early.
-
-Handler operations, `for`, `while`, `when` and `case` also take one or more
-steps directly. In native code `if`, `cond` and `match` can supply a value.
-Only the selected branch runs. Use `(body ...)` to group steps where a
-single expression is required, such as an arm of `if` or a local function.
+Like functions, handler operations, `for`, `while`, `when` and `case` take
+one or more steps directly. In native code `if`, `cond` and `match` can supply
+a value. Only the selected branch runs. Use `(body ...)` to group steps where
+one expression is required, such as an arm of `if` or a local function.
 
 ```lisp
 (let sign (if negative 1 0))
@@ -504,8 +520,9 @@ project. Run them from a writable directory. The runner checks that the
 original builds and passes, then stages each change in a private directory
 without editing the source. It emits one verdict per site in the order
 shown by `mutate --all`, then a summary.
-`(survived (mutation 2 ...))` means the test still passed. Use `--index 2`
-on the same source file to inspect the change.
+The meter client catches all changes in this example. If you see
+`(survived (mutation 2 ...))`, use `--index 2` on the same source file to
+inspect the change that passed the test.
 
 Tests should return zero for success and one for failure. An assertion
 failure also kills a mutant. The runner exits 0 if none survived, 1 if
@@ -549,28 +566,54 @@ timing and faults. In the [replicated log](test/blade/simulation/dst_test.blade)
 seed 32 exposes an injected bug. A restart loses acknowledged data. The
 `--dst` tests reduce the failure from 38 turns to 8 and replay it.
 
+## Measure proof coverage and size
+
+Run the report after bootstrapping the current sources. Use `--check` to
+compare Dev and Release output, recount the report independently and test
+how the reporter handles bad input.
+
+```sh
+./bench/check_report.sh build
+./bench/check_report.sh --check build
+```
+
+The first row gives executable sizes in bytes. `seed_bytes` counts only
+`hex0` and `asm0`. The profile rows show the size of each compiler and its
+five largest functions, including inline data.
+
+Read each coverage ratio as proved clauses out of total clauses.
+`audit=compiler` covers the compiler alone. `audit=src` includes the
+compiler and the standard library except [entry modules](src/std/entry/).
+
+- `export_clauses` combines exported `ensures`, `requires` and struct
+  invariants. Clauses under `open` count as unproved.
+- `clauses` adds private clauses and loop invariants. Each loop invariant
+  counts once, even in a private function.
+
+These counts come from `audit --status`, not `--strict`. They exclude
+uninstantiated templates and resource bounds. Use `--nonfunc` on a complete
+program to check its bounds.
+
 ## Measure performance
 
-On one 2.90 GHz Intel Xeon core, the [simulation benchmark](test/blade/dst.sh)
-ran about 29 million steps per second (median of seven runs). On the same
-core, checked Blade executables ran faster than the C versions built with
-GCC 15.2 at `-O3` on all eight [native workloads](bench/blade/checksums.txt).
-They ran 1.01 times as fast for `simd_dot` and 4.99 times as fast for
-`sha256`. All eight checksums matched. Results vary by machine and workload.
+Run `bench/scoreboard.sh --paired --samples 3` to time a cold bootstrap,
+self-compilation and verification. The runner then rotates three builds of
+each [native workload](bench/blade/checksums.txt) on one CPU. It compares
+raw Release (no final audit), checked Blade (`blade build`) and GCC (`-O3`).
+This command needs GCC, `taskset` and 800 MB of memory.
 
-To repeat the comparison, use the [native benchmark](bench/run_native.sh)
-with `--checked --compare-c --trials 3`. The runner reports the median of
-three trial medians, each from five samples after a warmup.
-[scoreboard.sh](bench/scoreboard.sh) also reports build times and sizes.
+To compare just checked Blade and GCC with the compiler you built, run
+`bench/run_native.sh --checked --compare-c --trials 3`. Each trial checks
+the workload checksum and times five samples after a warmup. For each
+workload, both commands report the median of the trial medians. A speedup
+above one means Blade took less time. Use `--cpu ID` to select the same CPU
+across runs.
+
+Run `test/blade/dst.sh` to check the replicated log and measure simulation
+steps per second. It reports the median of seven runs after a warmup.
 
 ## Repository guide
 
-- [examples/](examples/) includes a [counter](examples/meter/) and an
-  [HTTP status board](examples/status_app/).
-- The [RESP key-value service](examples/resp_kv/) runs the same command loop
-  over Linux pipes or a simulated console and clock.
-- The [WebSocket relay](examples/ws_relay/) echoes messages and broadcasts
-  them to a second pipe. It also accepts HTTP posts.
 - [grammar/](grammar/blade.ebnf) defines the syntax. [src/](src/) contains
   the compiler and [standard library](src/std/).
 - The [test runner](test/runner/) checks [sample programs](test/blade/),
