@@ -435,6 +435,156 @@
             "examples/meter/main.blade" 2 5)))
       (+ wc fizz meter)))
 
+  (fn kv-prices (params (s (ref Launch)) (file (slice u8)) (files (slice u8))) u64
+    (uses linux (write s) (read file files))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (canonical s file)
+      (let src (source file))
+      (need (empty-heap src) file)
+      (let inputs (changed files file "@/short.blade"))
+      (let command (args "build/blade_rel build --nonfunc" inputs))
+      (execute s (args "build/blade_rel cost" files) 0)
+      (let peaks (snapshot s.output))
+      (let (mut cuts) (type u64 0))
+      (for i 0 (len src.nodes)
+        (body
+          (when (== (at src.nodes i kind) Tok.Fn)
+            (body
+              (price s src i inputs "steps" false)
+              (price s src i inputs "steps" true)
+              (price s src i inputs "stack" false)
+              (compact-cut s peaks src i command)
+              (reject s command 8 "declared stack bound exceeded")
+              (set! cuts (+ cuts 4))))))
+
+      (need (== cuts (* 4 (lines src.data ") (heap 0) (steps "))) file)
+      cuts))
+
+  (fn kv-audit (params (s (ref Launch)) (files (slice u8)) (memory bool)) unit
+    (uses linux (write s) (read files))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let view (audit-pair s (args "audit" files)))
+      (need (== (prefix-lines view "pure Kv ") 1) "pure store")
+      (when memory
+        (body
+          (need (not (has view "linux")) "ambient replay I/O")
+          (let start (find view "pure KvReplay "))
+          (need (< start (len view)) "pure replay")
+          (let (mut rows) (Cursor (rest view start)))
+          (let closure (split (ref rows) 10))
+          (let (mut names)
+            (Cursor
+              "KvService.serve Kv.respond Resp.resp-read Resp.resp-write Buffered.write-slice MemHost.mem-in MemHost.mem-out MemHost.mem-ns"))
+          (while (> (len names.data) 0)
+            (decreases (len names.data))
+            (body
+              (let name (next-item (ref names)))
+              (need (has closure name) name)))))
+      (let report (audit-pair s (args "audit --status --nonfunc" files)))
+      (let (mut rows) (Cursor report))
+      (let (mut active) false)
+      (let (mut claims) 0)
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let line (split (ref rows) 10))
+          (if (== (find line "  ") 0)
+            (body
+              (when active
+                (body
+                  (need (not (has line "[unproved]")) line)
+                  (when (has line "ensures [proved]")
+                    (body
+                      (set! claims (+ claims 1)))))))
+            (body
+              (set! active
+                (or
+                  (== (find line "export fn Kv") 0)
+                  (== (find line "private fn Kv") 0)))))))
+
+      (need (>= claims 8) "missing KV postconditions")))
+
+  (fn kv-linux (params (s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let crlf (hex-bytes "0d0a"))
+      (let requests "*1|+STATS|*3|+SET|+k|+V|*2|+GET|+k|*2|+DEL|+k|*2|+GET|+k|")
+      (expect s "@/kv"
+        (swap-all requests "|" crlf 15)
+        (swap-all "*2|:0|:0|+OK|$1|V|:1|$-1|" "|" crlf 8))
+      (let ping (repeat-text (swap-all "*1|+PING|" "|" crlf 2) 44))
+      (let bulk (repeat-text (swap-all "*1|$4|PING|" "|" crlf 3) 2))
+      (let full (join ping bulk))
+      (let replies (repeat-text (join "+PONG" crlf) 46))
+      (need (== (len full) 512) "maximum session")
+      (expect s "@/kv" full replies)
+      (feed s "@/kv" (join full "*") 1)
+      (require s
+        (same s.output (join replies (join "-ERR protocol" crlf)))
+        "oversized session")))
+
+  (fn kv (params (s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let groups "test/runner/project.groups")
+      (let entry "examples/resp_kv/linux.blade")
+      (let replay "examples/resp_kv/replay.blade")
+      (let core "examples/resp_kv/store.blade")
+      (let native (lookup groups entry))
+      (let memory (lookup groups replay))
+      (kv-audit s native false)
+      (kv-audit s memory true)
+      (let (mut files) (Cursor (sources "examples/resp_kv" "" ".blade")))
+      (let (mut count) 0)
+      (while (> (len files.data) 0)
+        (decreases (len files.data))
+        (body
+          (let file (next-item (ref files)))
+          (when (not (same file entry)) (body (no-os file)))
+          (set! count
+            (+ count (kv-prices s file (select (same file entry) native memory))))))
+
+      (need (>= count 72) "missing KV cost controls")
+      (let command "build/blade_rel build --nonfunc")
+      (store s "@/bad.blade"
+        (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+      (reject s
+        (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+      (let alternate (changed memory core "@/bad.blade"))
+      (store s "@/bad.blade"
+        (changed (load core) "(let (mut s)" "(let _ (argc)) (let (mut s)"))
+      (reject s (args command alternate) 56 "pure: Kv.start: argc")
+      (store s "@/bad.blade"
+        (changed (load core) "(set! s.arity arity)" "(set! s.arity 4)"))
+      (reject s
+        (args "build/blade_rel build --invariants" alternate) 6
+        "Unproved VC: struct invariant submit:")
+      (store s "@/bad.blade"
+        (changed (load core) "(i64 (!= index 4))" "(i64 (== index 4))"))
+      (let (mut modes) (Cursor "dev tuned build"))
+      (while (> (len modes.data) 0)
+        (decreases (len modes.data))
+        (body
+          (let cc
+            (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+          (validated s cc native "@/kv")
+          (kv-linux s)
+          (validated s cc memory "@/replay")
+          (execute s "@/replay" 0)
+          (validated s cc alternate "@/mutant")
+          (execute s "@/mutant" 255)
+          (set! count (+ count 5))))
+
+      (+ count 5)))
+
   (fn run-examples (params (s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -460,5 +610,5 @@
       (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
       (set! checks (+ checks 6 (meter s)))
       (need (>= checks 210) "example coverage")
-      (set! checks (+ checks (teaching s)))
+      (set! checks (+ checks (teaching s) (kv s)))
       (return (report-counts "example_checks" checks true)))))
