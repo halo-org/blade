@@ -264,7 +264,7 @@
 
   (fn read-header ((s (ref Ws)) (wire (slice u8)) (capacity u64)) u64
     (uses (write s) (read wire))
-    (bounds (stack 152) (heap 0) (steps 6274))
+    (bounds (stack 152) (heap 0) (steps 6218))
     (spec
       (ensures (<= result 14)))
 
@@ -287,10 +287,7 @@
             (and (> marker 125) (!= (& (at s.header 0) 8) 0)))
           (set! s.error 1002))
         (set! s.need (u8 (+ (+ 2 (extension marker)) (* 4 (u64 s.server))))))
-      (when
-        (and
-          (>= s.have 2)
-          (and (== s.error 0) (== s.have (- s.need (* 4 (u8 s.server))))))
+      (when (and (== s.error 0) (== (+ s.have (* 4 (u8 s.server))) s.need))
         (set! s.error (read-length s capacity)))
       (when (!= s.error 0) (return (+ i 1))))
 
@@ -335,26 +332,62 @@
 
     (return n))
 
+  (fn failure ((used u64) (code u16)) WsEvent
+    (bounds (stack 48) (heap 0) (steps 7))
+    (spec
+      (ensures
+        (== result (WsEvent used 0 WsKind.Error code))
+        (== result.consumed used)
+        (== result.size 0)
+        (== result.kind WsKind.Error)
+        (== result.code code)))
+
+    (return (WsEvent used 0 WsKind.Error code)))
+
+  (fn incomplete ((used u64)) WsEvent
+    (bounds (stack 48) (heap 0) (steps 7))
+    (spec
+      (ensures
+        (== result (WsEvent used 0 WsKind.More 0))
+        (== result.consumed used)
+        (== result.size 0)
+        (== result.kind WsKind.More)
+        (== result.code 0)))
+
+    (return (WsEvent used 0 WsKind.More 0)))
+
+  (fn delivered ((used u64) (size u64) (kind WsKind)) WsEvent
+    (bounds (stack 48) (heap 0) (steps 7))
+    (spec
+      (ensures
+        (== result (WsEvent used size kind 0))
+        (== result.consumed used)
+        (== result.size size)
+        (== result.kind kind)
+        (== result.code 0)))
+
+    (return (WsEvent used size kind 0)))
+
   (fn receive ((s (ref Ws)) (wire (slice u8)) (message (mut-slice u8))) WsEvent
     (uses (write s message) (read wire))
-    (bounds (stack 568) (heap 0) (steps 19733199))
+    (bounds (stack 568) (heap 0) (steps 19733183))
 
-    (when (!= s.error 0) (return (WsEvent 0 0 WsKind.Error s.error)))
-    (when s.received (return (WsEvent 0 0 WsKind.Closed 0)))
+    (when (!= s.error 0) (return (failure 0 s.error)))
+    (when s.received (return (delivered 0 0 WsKind.Closed)))
     (let head (read-header s wire (len message)))
-    (when (!= s.error 0) (return (WsEvent head 0 WsKind.Error s.error)))
-    (when (< s.have s.need) (return (WsEvent head 0 WsKind.More 0)))
+    (when (!= s.error 0) (return (failure head s.error)))
+    (when (< s.have s.need) (return (incomplete head)))
     (let op (& (at s.header 0) 15))
     (let final (>= (at s.header 0) 128))
     (let control (>= op 8))
     (let base (select control (u64 0) s.rx.size))
     (when (and (not control) (> (+ base s.length) (len message)))
       (set! s.error 1009)
-      (return (WsEvent head 0 WsKind.Error s.error)))
+      (return (failure head s.error)))
     (let n (read-payload s (window wire head (- (len wire) head)) message control base))
     (let consumed (+ head n))
     (set! s.offset (+ s.offset n))
-    (when (< s.offset s.length) (return (WsEvent consumed 0 WsKind.More 0)))
+    (when (< s.offset s.length) (return (incomplete consumed)))
     (set! s.offset 0)
     (set! s.have 0)
     (let kind (select final (select (== op 0) s.rx.kind (u8 op)) (u8 WsKind.Fragment)))
@@ -367,12 +400,12 @@
       (when (== s.error 0)
         (set! s.received true)
         (return (WsEvent consumed length WsKind.Close (close-status data)))))
-    (when (!= s.error 0) (return (WsEvent consumed 0 WsKind.Error s.error)))
-    (return (WsEvent consumed (select final (+ base length) (u64 0)) kind 0)))
+    (when (!= s.error 0) (return (failure consumed s.error)))
+    (return (delivered consumed (select final (+ base length) (u64 0)) kind)))
 
   (fn ws-read ((s (mut-ref Ws)) (src (slice u8)) (message (mut-slice u8))) WsEvent
     (uses (write s message) (read src))
-    (bounds (stack 640) (heap 0) (steps 19733232))
+    (bounds (stack 640) (heap 0) (steps 19733216))
     (spec
       (requires
         (disjoint s src message)
@@ -448,7 +481,7 @@
 
   (fn ws-write ((s (mut-ref Ws)) (data (slice u8)) (out (mut-slice u8))) u64
     (uses (write s out) (read data))
-    (bounds (stack 72) (heap 0) (steps 4850728))
+    (bounds (stack 72) (heap 0) (steps 4785187))
     (spec
       (requires (disjoint s data out) (ws.pending-data s data))
       (ensures
@@ -459,7 +492,8 @@
     (when (!= (len data) s.payload) (return 0))
     (let head (- (+ s.pending s.written) s.payload))
     (for i 0 65550
-      (when (or (== i (len out)) (== s.pending 0))
+      (when (or (== i (len out)) (== i s.pending))
+        (set! s.pending (- s.pending i))
         (assert (<= i (len out)))
         (return i))
       (if (< s.written head)
@@ -470,11 +504,12 @@
           (set!
             (at out i)
             (select
-              (== s.key (u32 0))
+              (== s.key 0)
               (at data j)
               (^ (at data j) (u8 (>> s.key (<< (- 3 (& j 3)) 3))))))))
-      (set! s.written (+ s.written 1))
-      (set! s.pending (- s.pending 1)))
+      (set! s.written (+ s.written 1)))
 
+    (set! s.pending (- s.pending 65550))
+    (assert (== s.pending 0))
     (assert (<= 65550 (len out)))
     (return 65550)))
