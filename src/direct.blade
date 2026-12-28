@@ -1730,6 +1730,55 @@
       (le o 0xc80148 3)
       (return unit)))
 
+  (fn at-offset (params (o (ref Buffer)) (off u64) (ft u64) (value bool)) unit
+    (uses (write o))
+    (bounds (stack 144) (steps 4096))
+
+    (body
+      (when (and value (not (aggregate ft)))
+        (body
+          (load-op o ft)
+          (if (== off 0)
+            (body
+              (byte o 0))
+            (body
+              (offset o 0 off)))
+          (return unit)))
+      (when (!= off 0)
+        (body
+          (le o 0x8d48 2)
+          (offset o 0 off)))
+      (return unit)))
+
+  (fn literal-offset
+    (params
+      (c (ref Driver))
+      (id u64)
+      (ty u64)
+      (idx u64)
+      (reading bool)
+      (reg u64)
+      (start u64)) bool
+    (uses linux (write c))
+    (bounds (stack 1800) (steps 2251799813685248))
+
+    (body
+      (when (!= (shape ty) 4) (body (return false)))
+      (let v (constant-rhs c idx ValueType.U64))
+      (when (or (!= (kind c v) Tok.Integer) (== (machine-policy c c.current) 8))
+        (body
+          (return false)))
+      (let i (number c v))
+      (let n (>> ty 24))
+      (when (>= i n) (body (return false)))
+      (let t (elem ty))
+      (let off (+ start (* i (type-width c t))))
+      (when (>= off 0x80000000) (body (return false)))
+      (prove-prefix c id (+ i 1) n)
+      (when (!= reg 0) (body (mov c.out 0 reg)))
+      (at-offset c.out off t reading)
+      (return true)))
+
   (fn field-slot (params (c (ref Driver)) (id u64) (ty u64) (key u64) (value bool)) u64
     (uses (write c))
     (bounds (stack 1336) (steps 1125899906842624))
@@ -1762,19 +1811,7 @@
             (body
               (address o (+ (>> ty 32) off))))
           (return ft)))
-      (when (and value (not (aggregate ft)))
-        (body
-          (load-op o ft)
-          (if (== off 0)
-            (body
-              (byte o 0))
-            (body
-              (offset o 0 off)))
-          (return ft)))
-      (when (!= off 0)
-        (body
-          (le o 0x8d48 2)
-          (offset o 0 off)))
+      (at-offset o off ft value)
       (return ft)))
 
   (fn tag-value (params (c (ref Driver)) (id u64) (d u64) (key u64)) u64
@@ -1839,7 +1876,12 @@
     (bounds (stack 1440) (steps 4503599627370496))
 
     (body
-      (when (>= (kind c idx) 15) (body (return false)))
+      (when
+        (and
+          (>= (kind c idx) Tok.And)
+          (not (and c.tuned (or (== (kind c idx) Tok.At) (== (kind c idx) Tok.Field)))))
+        (body
+          (return false)))
       (if c.tuned
         (body
           (let (mut name) (type u64 base))
@@ -1866,6 +1908,10 @@
           (when
             (and
               (and (>= k 15) (!= k Tok.Bor))
+              (not
+                (and c.tuned
+                  (or (== k Tok.At) (== k Tok.Field))
+                  (== (machine-policy c c.current) 0)))
               (and (!= k Tok.Name) (!= k Tok.Integer)))
             (body
               (when (or c.tuned (!= k Tok.Head)) (body (return false)))
@@ -2197,7 +2243,7 @@
 
   (fn fixed-access (params (c (ref Driver)) (id u64) (writing bool)) u64
     (uses linux (write c))
-    (bounds (stack 1976) (steps 4503599627370496))
+    (bounds (stack 2016) (steps 4503599627370496))
 
     (body
       (let base (local-projection c (+ id 1)))
@@ -2214,9 +2260,11 @@
       (let f (project-field c id ty (>> base 32)))
       (let t (emission-type c (+ f 1)))
       (let item (elem t))
-      (when (or (!= (shape t) 4) (and (!= item 8) (!= item 4))) (body (return 0)))
       (let o c.out)
       (let index (next c (+ id 1)))
+      (let off (number c (last-child c f)))
+      (when (literal-offset c id t index (not writing) r off) (body (return item)))
+      (when (or (!= (shape t) 4) (and (!= item 8) (!= item 4))) (body (return 0)))
       (let member (local-projection c index))
       (if (and (!= member 0) (same c name (& member 0xffffffff)))
         (body
@@ -2229,7 +2277,6 @@
         (body
           (when (not (field-subscript c id)) (body (return 0)))))
       (fixed-limit c id (>> t 24) writing)
-      (let off (number c (last-child c f)))
       (let (mut op) (type u64 0x8b40))
       (when (== item 8) (body (set! op 0x6348)))
       (when writing (body (set! op 0x8d48)))
@@ -2248,7 +2295,7 @@
 
   (fn proven-access (params (c (ref Driver)) (id u64) (writing bool)) u64
     (uses linux (write c))
-    (bounds (stack 2104) (steps 9007199254740992))
+    (bounds (stack 2144) (steps 9007199254740992))
 
     (body
       (let loop c.loop-id)
@@ -2420,7 +2467,7 @@
 
   (fn place (params (c (ref Driver)) (id u64) (reading bool)) u64
     (uses (write c))
-    (bounds (stack 239120) (steps 288230376151711744))
+    (bounds (stack 239096) (steps 288230376151711744))
 
     (body
       (let k (kind c id))
@@ -2433,11 +2480,13 @@
       (let base (+ id 1))
       (let idx (next c base))
       (let (mut ty) (type u64 0))
-      (when (and reading (== k 18))
+      (when (and reading (== k Tok.At))
         (body
           (set! ty (byte-window-load c id))
-          (when (!= ty 0) (body (return ty)))
-          (let proved (proven-access c id false))
+          (when (!= ty 0) (body (return ty)))))
+      (when (or (== k Tok.Put) (and reading (== k Tok.At)))
+        (body
+          (let proved (proven-access c id (== k Tok.Put)))
           (when (!= proved 0) (body (return proved)))))
       (let early (and (== k 18) (index-first c base idx)))
       (when early
@@ -2449,7 +2498,9 @@
           (set! ty (read-location c base true 0 true))))
       (when (== ty 0) (body (set! ty (expression c base))))
       (when (== k 29) (body (return (field-slot c id ty idx reading))))
-      (when (!= k 18) (body (die c id 26)))
+      (when (and (!= k Tok.At) (!= k Tok.Put)) (body (die c id 26)))
+      (when (and (== k Tok.Put) (== (shape ty) 2)) (body (die c base 43)))
+      (when (literal-offset c id ty idx reading 0 0) (body (return (elem ty))))
       (let short (or (and early (not c.tuned)) (reg-index c ty idx)))
       (let (mut item) (type u64 (elem ty)))
       (when (not short) (body (set! item (unpack c base ty (not c.tuned)))))
@@ -2460,7 +2511,7 @@
           (prefix-push c 2)
           (when (>= (expression c idx) 256) (body (die c idx 27)))
           (prefix-pop c 2)))
-      (indexed c id ty false fast reading)
+      (indexed c id ty (== k Tok.Put) fast reading)
       (return item)))
 
   (const StringPoolBits u64 13)
@@ -3381,7 +3432,7 @@
 
   (fn arith (params (c (ref Driver)) (id u64) (k u64) (flags bool)) u64
     (uses (write c))
-    (bounds (stack 239176) (steps 288230376151711744))
+    (bounds (stack 239152) (steps 288230376151711744))
 
     (body
       (let (mut a) (type u64 (+ id 1)))
@@ -3600,7 +3651,7 @@
 
   (fn argument (params (c (ref Driver)) (id u64) (t u64)) unit
     (uses (write c))
-    (bounds (stack 239096) (steps 288230376151711744))
+    (bounds (stack 239072) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -4458,7 +4509,7 @@
 
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 239304) (steps 288230376151711744))
+    (bounds (stack 239280) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -4777,7 +4828,7 @@
 
   (fn apply (params (c (ref Driver)) (id u64) (end u64)) u64
     (uses (write c))
-    (bounds (stack 239728) (steps 288230376151711744))
+    (bounds (stack 239704) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -5128,7 +5179,7 @@
   (fn value-block (params (c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 240192) (steps 288230376151711744))
+    (bounds (stack 240144) (steps 288230376151711744))
 
     (body
       (let saved c.top)
@@ -5223,7 +5274,7 @@
 
   (fn value-if (params (c (ref Driver)) (id u64)) u64
     (uses (write c))
-    (bounds (stack 239416) (steps 288230376151711744))
+    (bounds (stack 239368) (steps 288230376151711744))
 
     (body
       (let test (+ id 1))
@@ -5274,7 +5325,7 @@
   (fn expression (params (c (ref Driver)) (id u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 239920) (steps 288230376151711744))
+    (bounds (stack 239896) (steps 288230376151711744))
 
     (body
       (let k (expression-kind c id))
@@ -5540,7 +5591,7 @@
 
   (fn assign (params (c (ref Driver)) (a u64) (v u64)) unit
     (uses (write c))
-    (bounds (stack 239264) (steps 288230376151711744))
+    (bounds (stack 239240) (steps 288230376151711744))
 
     (body
       (when (== (kind c a) Tok.Name)
@@ -6680,7 +6731,7 @@
   (fn branch-if (params (c (ref Driver)) (id u64) (yes bool) (chain u64)) u64
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 239296) (steps 288230376151711744))
+    (bounds (stack 239272) (steps 288230376151711744))
 
     (body
       (let k (expression-kind c id))
@@ -6965,7 +7016,7 @@
 
   (fn statement (params (c (ref Driver)) (id u64)) unit
     (uses (write c))
-    (bounds (stack 240112) (steps 288230376151711744))
+    (bounds (stack 240064) (steps 288230376151711744))
 
     (body
       (let o c.out)
@@ -7031,25 +7082,7 @@
           (return unit)))
       (when (== k Tok.Put)
         (body
-          (let (mut t) (type u64 (proven-access c id true)))
-          (when (== t 0)
-            (body
-              (let ty (expression c a))
-              (when (== (shape ty) 2) (body (die c a 43)))
-              (let short (reg-index c ty b))
-              (if short
-                (body
-                  (set! t (elem ty)))
-                (body
-                  (set! t (unpack c a ty (not c.tuned)))))
-              (let fast (or short (!= (simple-index c b) 0)))
-              (when (not fast)
-                (body
-                  (when c.tuned (body (le o 0x5052 2)))
-                  (prefix-push c 2)
-                  (when (>= (expression c b) 256) (body (die c b 27)))
-                  (prefix-pop c 2)))
-              (indexed c id ty true fast false)))
+          (let t (place c id false))
           (writable-place c a false)
           (let value (next c b))
           (when (leaf-store c t value 0 0) (body (return unit)))
@@ -7393,7 +7426,7 @@
   (fn block (params (c (ref Driver)) (id u64) (resume u64) (parent-loop u64)) unit
     (stack-fuel 1)
     (uses (write c))
-    (bounds (stack 240216) (steps 288230376151711744))
+    (bounds (stack 240168) (steps 288230376151711744))
 
     (body
       (when (!= (at c.nodes id kind) Tok.Body) (body (die c id 41)))
@@ -7591,7 +7624,7 @@
 
   (fn function (params (c (ref Driver)) (d u64)) unit
     (uses (write c))
-    (bounds (stack 239536) (steps 576460752303423488))
+    (bounds (stack 239488) (steps 576460752303423488))
 
     (body
       (let o c.out)
@@ -7850,7 +7883,7 @@
 
   (fn emit-functions (params (c (ref Driver)) (first u64) (stop u64)) bool
     (uses linux (write c))
-    (bounds (stack 239600) (steps 612489549322387456))
+    (bounds (stack 239552) (steps 612489549322387456))
 
     (body
       (let o c.out)
@@ -7868,7 +7901,7 @@
 
   (fn emit-core (params (c (ref Driver)) (checking bool) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 240480) (steps 648518346341351424))
+    (bounds (stack 240432) (steps 648518346341351424))
 
     (body
       (let o c.out)
@@ -7981,7 +8014,7 @@
 
   (fn emit-wide (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 240656) (steps 720575940379279360))
+    (bounds (stack 240608) (steps 720575940379279360))
     (spec
       (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
@@ -8390,7 +8423,7 @@
 
   (fn emit-fragments (params (c (ref Driver)) (pages (mut-slice u8))) bool
     (uses linux (write c pages))
-    (bounds (stack 240376) (steps 630503947831869440))
+    (bounds (stack 240328) (steps 630503947831869440))
 
     (body
       (let code (window pages 0 1048576))
