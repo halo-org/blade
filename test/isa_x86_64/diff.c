@@ -397,6 +397,103 @@ static void indexed_edges(uint64_t base)
     }
 }
 
+/* Probe both ModR/M directions. The destination merges narrow results,
+   but a write to a 32-bit register clears its high half. */
+static unsigned carry_edges(void)
+{
+    static const uint64_t edge[] = {
+        0, 1, 15, 16, 0x55aa55aa55aa55aa, 0xaa55aa55aa55aa55,
+        INT8_MAX, INT8_MIN, INT16_MAX, INT16_MIN, INT32_MAX, INT32_MIN,
+        INT64_MAX, INT64_MIN, -2, -1
+    };
+    const uint8_t data[PAGE] = {0};
+    unsigned tested = 0;
+    for (unsigned w = 8; w <= 64; w *= 2) {
+        uint64_t mask = UINT64_MAX >> (64 - w), sign = UINT64_C(1) << (w - 1);
+        for (unsigned i = 0; i < LENGTH(edge); ++i) {
+            for (unsigned j = 0; j < LENGTH(edge); ++j) {
+                initial.gpr[R8] = edge[i];
+                initial.gpr[R9] = edge[j];
+                uint64_t a = edge[i] & mask, b = edge[j] & mask;
+                for (unsigned mode = 0; mode < 8; ++mode) {
+                    unsigned carry = mode & 1, sub = mode & 2, store = mode >> 2;
+                    initial.rflags = 0x202 | (STATUS & ~CF) | carry;
+                    Sequence seq = {0}, *s = &seq;
+                    XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+                    PUT(sub ? SBB : ADC, x_alu(c, sub ? X_SBB : X_ADC, w,
+                        store ? X_R9 : X_R8, xr(store ? X_R8 : X_R9), store));
+                    s->n = c->n;
+                    uint64_t z = (sub ? a - b - carry : a + b + carry) & mask;
+                    uint64_t result = z | (w < 32 ? edge[i] & ~mask : 0);
+                    int cf = sub ? a < b || (carry && a == b)
+                                 : a > mask - b || (carry && a == mask - b);
+                    int af = sub ? (a & 15) < (b & 15) + carry
+                                 : (a & 15) + (b & 15) + carry > 15;
+                    int ov = !!(a & sign) != !!(z & sign) &&
+                             (!!(a & sign) != !!(b & sign)) == !!sub;
+                    unsigned parity = 1;
+                    for (unsigned bit = 0; bit < 8; ++bit) parity ^= (z >> bit) & 1;
+                    unsigned flags = cf * CF | parity * PF | af * AF | (z == 0) * ZF |
+                                     !!(z & sign) * SF | ov * OF;
+                    if (!check(0, s, data) || actual.gpr[R8] != result ||
+                        actual.gpr[R9] != edge[j] || (actual.rflags & STATUS) != flags)
+                        fail(tested, s, "ADC/SBB operand width or flags");
+                    ++tested;
+                }
+            }
+        }
+    }
+    return tested;
+}
+
+/* Exhaust every shuffle immediate before a signed pairwise dot product.
+   INT16_MIN squared twice is the one positive sum outside int32_t. */
+static unsigned shuffle_edges(void)
+{
+    const uint8_t data[PAGE] = {0};
+    Vector words = {.w = {INT16_MIN, INT16_MIN, 1, -2, 255, 1024, INT16_MAX, -5,
+                          -1, 0, INT16_MIN, 7, 31, 127, 1023, -4096}};
+    Vector weights = {.w = {INT16_MIN, INT16_MIN, -1, -3, 1, 5, -256, INT16_MAX,
+                            512, -512, 9, -11, 8192, 9, -3, 127}};
+    initial.ymm[14] = words;
+    initial.ymm[13] = weights;
+    memset(&initial.ymm[9], 0xa5, sizeof(Vector));
+    memset(&initial.ymm[11], 0x5a, sizeof(Vector));
+    initial.rflags = 0x202 | CF | ZF | OF;
+    unsigned tested = 0;
+    for (unsigned vl = 0; vl <= 256; vl += 128) {
+        for (unsigned imm = 0; imm < 256; ++imm) {
+            Sequence seq = {0}, *s = &seq;
+            XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+            PUT(vl ? VPSHUFD : PSHUFD, x_vec(c, XV_PSHUFD, vl, 9, 0, xr(14), imm));
+            PUT(vl ? VMOVDQU : MOVDQU, x_vec(c, XV_MOVDQU, vl, 11, 0, xr(9), 0));
+            PUT(vl ? VPMADDWD : PMADDWD, x_vec(c, XV_PMADDWD, vl, 9, 9, xr(13), 0));
+            PUT(vl ? VPMOVMSKB : PMOVMSKB,
+                x_vec(c, XV_PMOVMSKB, vl, X_R8, 0, xr(9), 0));
+            s->n = c->n;
+            Vector perm = {0}, result = {0};
+            if (!vl) { perm = initial.ymm[11]; result = initial.ymm[9]; }
+            unsigned lanes = vl == 256 ? 8 : 4;
+            for (unsigned i = 0; i < lanes; ++i) {
+                unsigned src = 4 * (i / 4) + ((imm >> (2 * (i % 4))) & 3);
+                perm.d[i] = words.d[src];
+                int64_t a = words.w[2 * src], b = words.w[2 * src + 1];
+                result.d[i] = (uint32_t)(a * weights.w[2 * i] + b * weights.w[2 * i + 1]);
+            }
+            uint64_t mask = 0;
+            for (unsigned i = 4 * lanes; i; --i)
+                mask = 2 * mask + (result.b[i - 1] >= 128);
+            if (!check(0, s, data) || actual.gpr[R8] != mask ||
+                memcmp(&actual.ymm[11], &perm, sizeof perm) ||
+                memcmp(&actual.ymm[9], &result, sizeof result) ||
+                actual.rflags != initial.rflags)
+                fail(tested, s, "shuffle / dot product / byte mask");
+            ++tested;
+        }
+    }
+    return tested;
+}
+
 /* Additional fixed, bounded inputs. Do not advance the random suite's seed. */
 static void fixed_cases(uint64_t base)
 {
@@ -461,6 +558,8 @@ static void differential(unsigned count)
     pages[1] = READ | EXEC;
     fixed_cases(base);
     indexed_edges(base);
+    unsigned carries = carry_edges();
+    unsigned shuffles = shuffle_edges();
     for (unsigned i = 0; i < count; ++i) {
         Sequence seq = {0};
         uint8_t data[PAGE];
@@ -481,6 +580,7 @@ static void differential(unsigned count)
             exit(1);
         }
     }
+    printf("fixed_carries=%u fixed_shuffles=%u\n", carries, shuffles);
     printf("instructions_modeled=%u diff_sequences=%u diff_mismatches=%u\n",
            (unsigned)OP_COUNT, passed, mismatches);
 }

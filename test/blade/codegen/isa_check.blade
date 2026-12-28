@@ -357,6 +357,95 @@
     (let carry (& (>> x (- k 1)) 1))
     (return (flags s (select (== k 1) 0x8c5 0xc5) (| (szp z) carry))))
 
+  (fn carry-case ((s (ref Suite)) (x u64) (y u64) (width u64) (sub bool) (cin u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 524288))
+
+    (let o (ref s.out))
+    (imm o 8 x)
+    (imm o 9 y)
+    (byte o (+ 0xf8 cin))
+    (when (== width 16) (byte o 0x66))
+    (byte o (select (== width 64) 0x4d 0x45))
+    (byte o (+ (select sub 0x18 0x10) (bit (!= width 8))))
+    (byte o 0xc8)
+    (le o 0x5a419c 3)
+    (let mask (>> 0xffffffffffffffff (- 64 width)))
+    (let a (& x mask))
+    (let b (& y mask))
+    (let z (& mask (select sub (- (- a b) cin) (+ (+ a b) cin))))
+    (let upper (select (< width 32) (& x (^ mask 0xffffffffffffffff)) (u64 0)))
+    (expect s 8 (| upper z) 10)
+    (expect s 9 y 11)
+    (let carry
+      (select sub
+        (or (< a b) (and (== a b) (== cin 1)))
+        (or (< z a) (and (== z a) (== cin 1)))))
+    (let top (- width 1))
+    (let overflow (>> (& (^ a z) (select sub (^ a b) (^ b z))) top))
+    (let aux (& (^ (^ a b) z) 16))
+    (let signs (| (szp z) (<< (>> z top) 7)))
+    (le o 0x8d5e28141 7)
+    (expect s 10 (| (| (bit carry) aux) (| signs (<< overflow 11))) 12)
+    (return unit))
+
+  (fn bit-case ((s (ref Suite)) (x u64) (index u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 524288))
+
+    (let o (ref s.out))
+    (let keep 0xa537c76b84fe1200)
+    (let value (& (>> x (& index 63)) 1))
+    (imm o 8 x)
+    (imm o 9 index)
+    (imm o 10 (| keep 0xff))
+    (le o 0xc8a30f4d 4)
+    (le o 0xc2920f41 4)
+    (expect s 10 (| keep value) 13)
+    (expect s 8 x 13)
+    (le o 0xe0ba0f49 4)
+    (byte o index)
+    (le o 0xc2930f41 4)
+    (expect s 10 (| keep (^ value 1)) 13)
+    (expect s 8 x 13)
+    (return unit))
+
+  (fn shuffle-cases ((s (ref Suite)) (lo u64) (hi u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 134217728))
+
+    (let o (ref s.out))
+    (imm o 0 lo)
+    (le o 0xe0458948 4)
+    (imm o 0 hi)
+    (le o 0xe8458948 4)
+    (le o 0xe0456f0f44f3 6)
+    (for order 0 256
+      (le o 0xc8700f4566 5)
+      (byte o order)
+      (le o 0xd04d7f0f44f3 6)
+      (le o 0xc1d70f4566 5)
+      (let (mut mask) (type u64 0))
+      (for half 0 2
+        (let (mut pair) (type u64 0))
+        (for j 0 2
+          (let lane (+ (* 2 half) j))
+          (let slot (& (>> order (* 2 lane)) 3))
+          (let source (select (< slot 2) lo hi))
+          (let word (& (>> source (* 32 (& slot 1))) 0xffffffff))
+          (set! pair (| pair (<< word (* 32 j))))
+          (for octet 0 4
+            (let high (& (>> word (+ 7 (* octet 8))) 1))
+            (set! mask (| mask (<< high (+ (* 4 lane) octet))))))
+
+        (le o 0x4d8b4c 3)
+        (byte o (+ 0xd0 (* 8 half)))
+        (expect s 9 pair 14))
+
+      (expect s 8 mask 15))
+
+    (return unit))
+
   (fn exercise ((s (ref Suite)) (pc (slice u64)) (xs (slice u64))) unit
     (uses (write s) (read pc xs))
     (bounds (stack 32768) (steps 99999999999))
@@ -364,6 +453,16 @@
     (let o (ref s.out))
     (for i 0 (len xs)
       (let x (at xs i))
+      (shuffle-cases s x (at xs (% (+ i 7) (len xs))))
+      (for index 0 128
+        (bit-case s x index))
+
+      (for j 0 (len xs)
+        (for k 0 4
+          (for cin 0 2
+            (carry-case s x (at xs j) (<< 8 k) false cin)
+            (carry-case s x (at xs j) (<< 8 k) true cin))))
+
       (indexed-extensions s x)
       (add-immediate s x 127 1)
       (add-immediate s x 0xffffffffffffff80 1)
@@ -445,10 +544,13 @@
     (when (or (< (argc) 2) (> (argc) 3)) (return 1))
     (when (== (argc) 3)
       (let arg (argv 2))
-      (when (!= (len arg) 1) (return 1))
-      (let c (at arg 0))
-      (when (or (< c 49) (> c 57)) (return 1))
-      (set! s.control (- c 48)))
+      (when (or (== (len arg) 0) (> (len arg) 2)) (return 1))
+      (for i 0 (len arg)
+        (let c (at arg i))
+        (when (or (< c 48) (> c 57)) (return 1))
+        (set! s.control (+ (* s.control 10) (- c 48))))
+
+      (when (or (== (at arg 0) 48) (> s.control 15)) (return 1)))
     (let xs (view-as u64 (mmap 128)))
     (set! (at xs 0) 0)
     (set! (at xs 1) 1)
@@ -471,7 +573,7 @@
     (let pc (view-as u64 (mmap 256)))
     (header o)
     (set! s.fail o.used)
-    (for group 0 10
+    (for group 0 16
       (byte o 184)
       (le o group 4)
       (le o 0xc3c9 2))
