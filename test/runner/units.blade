@@ -6,6 +6,80 @@
     (slice u8)
     "build/blade_rel --internal-release src/lex.blade src/parse.blade src/check.blade src/mir.blade")
 
+  (struct WidthStats
+    (safe u64)
+    (traps u64)
+    (rejected u64))
+
+  (fn width-case
+    ((s (ref Launch))
+      (stats (ref WidthStats))
+      (ty (slice u8))
+      (expr (slice u8))
+      (kinds (slice u8))
+      (status u64)) unit
+    (uses linux (write s stats) (read ty expr kinds))
+    (bounds (stack 131072) (heap 524288) (steps 1152921504606846976))
+
+    (let header
+      (join "(module T (export f) (import) (fn f ((x " (join ty (join ")) " ty))))
+    (let body-text " (uses) (bounds (stack 128) (heap 0) (steps 10000)) (return (")
+    (let raw (join header (join body-text (join expr "))))"))))
+    (save (path s "@/input") raw)
+    (execute s "build/blade1 fmt @/input" 0)
+    (let formatted (join s.output ""))
+    (execute s "build/blade_rel fmt @/input" 0)
+    (require s (same s.output formatted) expr)
+    (for i 0 2
+      (let image (select (== i 0) "@/middle-dev" "@/middle"))
+      (feed s (args image kinds) formatted status)
+      (when (!= status 1)
+        (feed s (args image "999") formatted 31)
+        (feed s (args image (select (== (len kinds) 1) "0" "00")) formatted 32)))
+
+    (feed s "@/boot-middle" raw status)
+    (when (== status 0) (set! stats.safe (+ stats.safe 1)))
+    (when (== status 1) (set! stats.rejected (+ stats.rejected 1)))
+    (when (== status 2) (set! stats.traps (+ stats.traps 1)))
+    (return unit))
+
+  (fn integer-widths ((s (ref Launch))) WidthStats
+    (uses linux (write s))
+    (bounds (stack 163840) (heap 100663296) (steps 18446744073709551615))
+
+    (let (mut types) (Cursor "u8 u16 u32 u64 i8 i16 i32 i64"))
+    (let (mut stats) (type WidthStats))
+    (let w (ref stats))
+    (while (> (len types.data) 0)
+      (decreases (len types.data))
+      (let ty (next-item (ref types)))
+      (let width (decimal (rest ty 1)))
+      (let signed-word (== (at ty 0) 105))
+      (let division (select signed-word "31" "3"))
+      (for shift 0 3
+        (let n (number (+ (- width 1) shift)))
+        (width-case s w ty (join ">> x " n) "4" (select (== shift 0) 0 2)))
+
+      (width-case s w ty "<< x 0" "41" (select signed-word 2 0))
+      (width-case s w ty (join "<< x " (number width)) "41" 2)
+      (width-case s w ty "/ x 2" division 0)
+      (width-case s w ty "/ x 0" division 2)
+      (width-case s w ty "% x 1" division 0)
+      (width-case s w ty "% x 0" division 2)
+      (width-case s w ty "+ x 0" "1" 0)
+      (width-case s w ty "+ x 1" "1" 2)
+      (width-case s w ty "- x 0" "1" 0)
+      (width-case s w ty "- x 1" "1" 2)
+      (width-case s w ty "* x 0" "1" 0)
+      (width-case s w ty "* x 2" "1" 2)
+      (width-case s w ty "* x true" "-" 1)
+      (width-case s w ty "+ x y" "-" 1))
+
+    (need
+      (and (== stats.safe 52) (== stats.traps 68) (== stats.rejected 16))
+      "integer width coverage")
+    (return stats))
+
   (fn middle ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
@@ -22,7 +96,13 @@
       (args compile
         "src/diag.blade src/normalize.blade @/vcgen.blade test/blade/support.blade test/blade/compiler/middle_controls.blade -o @/middle")
       0)
+    (execute s
+      "build/blade1 --internal-dev src/lex.blade src/parse.blade src/check.blade src/mir.blade src/diag.blade src/normalize.blade @/vcgen.blade test/blade/support.blade test/blade/compiler/middle_controls.blade -o @/middle-dev"
+      0)
+    (execute s "@/middle-dev" 0)
+    (let dev-stats (join s.output ""))
     (execute s "@/middle" 0)
+    (need (same dev-stats s.output) "middle arithmetic differs across tiers")
     (let (mut stats) (type Cursor (Cursor s.output)))
     (let arithmetic (decimal (split (ref stats) 10)))
     (end-fields stats.data)
@@ -44,6 +124,9 @@
       (set! count (+ count 1)))
 
     (need (and (== rejections 38) (== count 66)) "middle case count")
+    (let extra (integer-widths s))
+    (set! count (+ count extra.safe extra.traps extra.rejected))
+    (set! rejections (+ rejections extra.rejected))
     (count-field "arithmetic_pairs=" 917504)
     (count-field "arithmetic_checks=" arithmetic)
     (count-field "middle_pipelines=" (- count rejections))
