@@ -1,0 +1,100 @@
+::ct_verify_pair.blade
+(module LabelPair
+  (export Blend read-pair)
+  (import)
+
+  (effect Blend
+    (op sample ((left (slice u8)) (right (slice u8))) u64
+      (uses (read left right)))
+    (op combine ((picked u64) (pivot u64)) u64))
+
+  (fn read-pair ((left (slice u8)) (right (slice u8)) (separate bool)) u64
+    (ct)
+    (uses Blend (read left right))
+    (bounds (stack 8192) (steps 63100000000000))
+
+    (let n (len left))
+    (when (or (== n 0) (!= n (len right))) (return 0))
+    (let picked (Blend.sample left right))
+    (let value (Blend.combine picked (at left (- n 1))))
+    (when separate (return (Blend.combine value (at right 0))))
+    (return value)))
+::ct_verify_windows.blade
+(module LabelWindows
+  (export Publish fold-windows)
+  (import LabelPair)
+
+  (effect Publish
+    (op finish ((value u64) (width u64) (data (slice u8))) u64
+      (uses (read data))))
+
+  (fn fold-windows ((data (slice u8))) u64
+    (ct)
+    (uses Blend Publish (read data))
+    (bounds (stack 12288) (steps 63200000000000))
+
+    (let n (len data))
+    (when (== n 0) (return 0))
+    (let offset (>> n 1))
+    (let span (- n offset))
+    (let left (window data 0 span))
+    (let right (window data offset span))
+    (let value (read-pair left right (== offset span)))
+    (let width (+ 1 span))
+    (return (Publish.finish value width data))))
+::ct_verify_handler.blade
+(module LabelHandler
+  (export main)
+  (import LabelWindows LabelPair LabelGate Ct LabelPick)
+
+  (fn run ((input (slice u8))) u64
+    (ct)
+    (uses (read input))
+    (bounds (stack 16384) (steps 63300000000000))
+
+    (return
+      (handle (fold-windows input)
+        (with Blend
+          (op sample ((left (slice u8)) (right (slice u8))) u64
+            (return (pick left right)))
+          (op combine ((picked u64) (pivot u64)) u64
+            (return
+              (ct_select_u64
+                (u64 (< picked pivot))
+                (+ picked pivot)
+                (^ picked pivot)))))
+        (with Publish
+          (op finish ((value u64) (width u64) (data (slice u8))) u64
+            (return (consume value width data)))))))
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 32768) (steps 63400000000000))
+
+    (when (!= (argc) 2) (return 0))
+    (let data (argv 1))
+    (let n (len data))
+    (when (== n 0) (return 1))
+    (when (> n 64) (return 1))
+    (let (mut result) (type (array u8 2)))
+    (for i 0 n
+      (set! (at result 0) (+ (at result 0) (at data i))))
+
+    (set! (at result 1) (u8 (run data)))
+    (let _ (write 1 result))
+    (return 0)))
+::ct_verify_pick.blade
+(module LabelPick
+  (export pick)
+  (import Ct Blake2s)
+
+  (fn pick ((left (slice u8)) (right (slice u8))) u64
+    (ct)
+    (uses (read left right))
+    (bounds (stack 4096) (steps 63000000000000))
+
+    (let n (len left))
+    (when (or (== n 0) (> n 32) (!= n (len right))) (return 0))
+    (let x (u64 (at left 0)))
+    (let y (u64 (at right (- n 1))))
+    (return (ct_select_u64 (& x 1) y x))))
