@@ -44,9 +44,21 @@
 
   (const StackGuardIndex u64 6)
 
+  (fn interrupt-gate ((image (mut-slice u8)) (gate u64) (handler u32)) unit
+    (uses (write image))
+    (bounds (stack 32) (steps 47))
+
+    (set! (at image gate) (u8 handler))
+    (set! (at image (+ gate 1)) (u8 (>> handler 8)))
+    (set! (at image (+ gate 2)) 8)
+    (set! (at image (+ gate 5)) 0x8e)
+    (set! (at image (+ gate 6)) (u8 (>> handler 16)))
+    (set! (at image (+ gate 7)) (u8 (>> handler 24)))
+    unit)
+
   (fn tables ((image (mut-slice u8))) unit
     (uses (write image))
-    (bounds (stack 112) (steps 55440))
+    (bounds (stack 112) (steps 22357))
 
     (emit image 0x808 0x00af9b000000ffff 8)
     (emit image 0x810 0x00cf93000000ffff 8)
@@ -58,13 +70,19 @@
     (emit image 0x45c0 (| NoExecute 0xb801b) 8)
     (emit image 0x4800 0x100001 8)
     (for i 1 11
-      (invariant (<= i 11))
-      (when (!= i StackGuardIndex)
-        (emit image (+ 0x4800 (* i 8)) (| NoExecute (+ 0x100003 (* i 4096))) 8)))
+      (invariant
+        (>= i 1)
+        (<= i 11)
+        (<= (+ 0x4800 (* i 8)) 0x4858)
+        (<= (+ 0x100000 (* 4096 i)) 0x10b000))
+      (emit image
+        (+ 0x4800 (* i 8))
+        (select (== i StackGuardIndex) (u64 0) (| NoExecute (+ 0x100003 (* i 4096))))
+        8))
 
     (for i 0 256
       (invariant (<= i 256) (<= (+ 0x5000 (* i 16)) Size))
-      (emit image (+ 0x5000 (* i 16)) 0x00108e0000080400 8))
+      (interrupt-gate image (+ 0x5000 (* i 16)) 0x100400))
 
     unit)
 
@@ -128,7 +146,7 @@
 
   (fn build-image ((b (mut-slice u8))) unit
     (uses (write b))
-    (bounds (stack 216) (steps 73083))
+    (bounds (stack 216) (steps 40000))
     (spec
       (requires (== (len b) Size) (zeroed b))
       (ensures (constructed-image b)))
@@ -149,22 +167,40 @@
       (| (<< (& packed 0x00ff00ff00ff00ff) 8) (& (>> packed 8) 0x00ff00ff00ff00ff)))
     (| (<< (& adjacent 0x0000ffff0000ffff) 16) (& (>> adjacent 16) 0x0000ffff0000ffff)))
 
+  (fn valid-checksum ((magic u32) (size u32) (checksum u32)) bool
+    (bounds (stack 24) (steps 12))
+    (spec
+      (ensures (== result (== (+ (u64 magic) (u64 size) (u64 checksum)) 0x100000000))))
+
+    (return (== (+ (u64 magic) (u64 size) (u64 checksum)) 0x100000000)))
+
+  (fn table-pointer ((base u32) (limit u16)) u64
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== result (+ (* (u64 base) 65536) (u64 limit)))))
+
+    (return (+ (* (u64 base) 65536) (u64 limit))))
+
   (fn valid-headers ((image (slice u8))) bool
     (uses (read image))
-    (bounds (stack 152) (steps 1512))
+    (bounds (stack 152) (steps 1450))
 
     (let magic (word image 192))
     (let length-and-checksum (word image 200))
     (let size (u64 (u32 length-and-checksum)))
     (when (!= magic 0xe85250d6) (return false))
     (when (!= size 40) (return false))
-    (when (!= (u32 (+ (+ magic size) (>> length-and-checksum 32))) 0) (return false))
+    (when
+      (not (valid-checksum (u32 magic) (u32 size) (u32 (>> length-and-checksum 32))))
+      (return false))
     (when (!= (word image 208) 0xc00000003) (return false))
     (when (!= (word image 224) 0x800000000) (return false))
     (when (!= (word image 216) 0x100100) (return false))
     (when (!= (word image 24) 0x100100) (return false))
     (when (!= (word image 0) 0x10102464c457f) (return false))
-    (when (!= (| (word image 8) (word image 40)) 0) (return false))
+    (when
+      (!= (| (| (be32 image 8) (be32 image 12)) (| (be32 image 40) (be32 image 44))) 0)
+      (return false))
     (when (!= (word image 16) 0x1003e0002) (return false))
     (when (!= (word image 32) 64) (return false))
     (when (!= (word image 48) 0x38004000000000) (return false))
@@ -222,13 +258,13 @@
 
   (fn valid-tables ((image (slice u8))) bool
     (uses (read image))
-    (bounds (stack 104) (steps 20751))
+    (bounds (stack 104) (steps 20736))
 
-    (when (!= (word image 0x800) 0) (return false))
+    (when (!= (| (be32 image 0x800) (be32 image 0x804)) 0) (return false))
     (when (!= (word image 0x808) 0xaf9b000000ffff) (return false))
     (when (!= (word image 0x810) 0xcf93000000ffff) (return false))
-    (when (!= (word image 0x818) 0x1008000017) (return false))
-    (when (!= (word image 0x820) 0x1050000fff) (return false))
+    (when (!= (word image 0x818) (table-pointer 0x100800 23)) (return false))
+    (when (!= (word image 0x820) (table-pointer 0x105000 4095)) (return false))
     (when (!= (be32 image 0x828) 0) (return false))
     (for i 0 256
       (invariant (<= i 256))
@@ -243,7 +279,7 @@
 
   (fn inspect-image ((b (slice u8))) bool
     (uses (read b))
-    (bounds (stack 1304) (steps 166795))
+    (bounds (stack 1304) (steps 166718))
     (spec
       (ensures
         (implies result (== (len b) Size))
