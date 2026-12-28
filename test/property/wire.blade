@@ -88,6 +88,26 @@
           (return (Comparison record.ttl parsed.ttl))))
       (let payload (match-bytes octets parsed.data))
       (when (!= payload.expected payload.actual) (body (return payload)))
+      (let (mut expected) (type (array u8 17)))
+      (set! (at expected 0) 1)
+      (set! (at expected 1) (at name.labels 1))
+      (set! (at expected 4) 1)
+      (set! (at expected 6) 1)
+      (set! (at expected 7) 1)
+      (set! (at expected 9) (at octets 1))
+      (set! (at expected 10) (at octets 3))
+      (set! (at expected 12) 4)
+      (for i 0 4
+        (body
+          (set! (at expected (+ i 13)) (at octets i))))
+
+      (let encoded (match-bytes expected wire))
+      (when (!= encoded.expected encoded.actual) (body (return encoded)))
+      (when (!= parsed.owner.size 3) (body (return (Comparison 3 parsed.owner.size))))
+      (when (!= parsed.kind 1) (body (return (Comparison 1 parsed.kind))))
+      (when (!= parsed.class 1) (body (return (Comparison 1 parsed.class))))
+      (let label (match-bytes (window expected 0 3) (window parsed.owner.labels 0 3)))
+      (when (!= label.expected label.actual) (body (return label)))
       (set! (at wire 12) 3)
       (let malformed (dns-read-record wire 0 (ref parsed)))
       (when (!= malformed 0) (body (return (Comparison 0 malformed))))
@@ -153,6 +173,17 @@
                 (body
                   (return (Comparison (* n 2) info.size))))
               (when (not (http-next (mut-ref reader))) (body (return (Comparison 1 0))))
+              (when (not (and info.host info.chunked (not info.length)))
+                (body
+                  (return (Comparison 1 0))))
+              (let reset (http-meta (ref reader)))
+              (let bits
+                (| reset.framing reset.size reset.remaining
+                  (u64 reset.host)
+                  (u64 reset.length)
+                  (u64 reset.chunked)))
+              (when (!= bits 0) (body (return (Comparison 0 bits))))
+              (when (http-next (mut-ref reader)) (body (return (Comparison 0 1))))
               (let cut (http-read (mut-ref reader) (window wire 0 8) true))
               (when (!= cut.kind HttpKind.Bad)
                 (body
@@ -214,6 +245,29 @@
           (let guard (guards bytes n))
           (when (!= guard.expected guard.actual) (body (return guard)))))
 
+      (let (mut frame) (type (array u8 16)))
+      (set! (at frame 2) n)
+      (set! (at frame 8) 1)
+      (assert (<= n 7))
+      (for i 0 n
+        (body
+          (set! (at frame (+ 9 i)) (at data i))))
+
+      (let taken (h2-read (ref reader) (window frame 0 (+ n 9)) bytes))
+      (when (!= taken (+ n 9)) (body (return (Comparison (+ n 9) taken))))
+      (let pause (h2-status (ref reader)))
+      (when (!= pause H2Status.Credit)
+        (body
+          (return (Comparison (u64 H2Status.Credit) (u64 pause)))))
+      (let applied (h2-credit (ref reader) (i64 (+ n 11)) (i64 (+ n 7))))
+      (when (!= applied H2Status.Ok) (body (return (Comparison 0 (u64 applied)))))
+      (let retry (h2-credit (ref reader) 0 0))
+      (when (!= retry H2Status.Ok) (body (return (Comparison 0 (u64 retry)))))
+      (let balance (h2-event (ref reader)))
+      (when (!= balance.connection 11)
+        (body
+          (return (Comparison 11 (u64 balance.connection)))))
+      (when (!= balance.credit 7) (body (return (Comparison 7 (u64 balance.credit)))))
       (let duplicate (h2-read (ref reader) (window wire 0 9) bytes))
       (when (!= duplicate 9) (body (return (Comparison 9 duplicate))))
       (Comparison (u64 H2Status.Protocol) (u64 (h2-status (ref reader))))))
@@ -223,6 +277,47 @@
 
     (body
       (match-bytes expected (ws-control reader))))
+
+  (fn masked (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let n (len data))
+      (assert (<= n 7))
+      (let (mut client) (type Ws (ws-open false)))
+      (let (mut server) (type Ws (ws-open true)))
+      (let (mut packet) (type (array u8 13)))
+      (let (mut out) (type (array u8 7)))
+      (when (not (ws-start (mut-ref client) 2 true data 0x44636241))
+        (body
+          (return (Comparison 1 0))))
+      (let total (u64 (+ n 6)))
+      (assert (<= total 13))
+      (for i 0 total
+        (body
+          (let p (ws-progress (ref client)))
+          (let left (- (+ n 6) i))
+          (when (!= p.pending left) (body (return (Comparison left p.pending))))
+          (when (!= p.written i) (body (return (Comparison i p.written))))
+          (when (ws-start (mut-ref client) 2 true data 0)
+            (body
+              (return (Comparison 0 1))))
+          (let piece (window packet i 1))
+          (let written (ws-write (mut-ref client) data piece))
+          (when (!= written 1) (body (return (Comparison 1 written))))
+          (let (mut want) (type u8 130))
+          (when (== i 1) (body (set! want (+ n 128))))
+          (when (and (>= i 2) (< i 6)) (body (set! want (at "DcbA" (- i 2)))))
+          (when (>= i 6)
+            (body
+              (set! want (^ (at data (- i 6)) (at "DcbA" (% (- i 6) 4))))))
+          (when (!= (at piece 0) want) (body (return (Comparison want (at piece 0)))))
+          (let e (ws-read (mut-ref server) piece out))
+          (when (!= e.consumed 1) (body (return (Comparison 1 e.consumed))))
+          (let kind (select (== left 1) WsKind.Binary WsKind.More))
+          (when (!= e.kind kind) (body (return (Comparison (u64 kind) (u64 e.kind)))))))
+
+      (match-bytes data (window out 0 n))))
 
   (fn text-frames (params (data (slice u8))) Comparison
     (uses (read data))
@@ -279,7 +374,7 @@
           (let guard (guards bytes 3))
           (when (!= guard.expected guard.actual) (body (return guard)))))
 
-      (Comparison 0 0)))
+      (masked data)))
 
   (fn nested-reply (params (data (slice u8))) Comparison
     (uses (read data))
@@ -335,10 +430,51 @@
 
       (guards bytes n)))
 
+  (fn query-fields (params (data (slice u8))) Comparison
+    (uses (read data))
+
+    (body
+      (let (mut text) (type (array u8 28)))
+      (let n (len data))
+      (assert (<= n 7))
+      (for i 0 n
+        (body
+          (let start (* 4 i))
+          (let b (at data i))
+          (set! (at text start) (+ 65 (& b 15)))
+          (set! (at text (+ start 1)) (select (< b 128) 61 45))
+          (set! (at text (+ start 2)) (select (< b 128) 61 49))
+          (set! (at text (+ start 3)) 38)))
+
+      (let end (- (* n 4) 1))
+      (let query (window text 0 end))
+      (for i 0 n
+        (body
+          (let start (* 4 i))
+          (let next (+ start (select (== (+ i 1) n) 3 4)))
+          (let part (query-next query start))
+          (when (!= part.next next) (body (return (Comparison next part.next))))
+          (let present (< (at data i) 128))
+          (when (!= part.value.present present)
+            (body
+              (return (Comparison (u64 present) (u64 part.value.present)))))
+          (let width (select present (u64 1) (u64 3)))
+          (let key (match-bytes (window query start width) (uri-part query part.key)))
+          (when (!= key.expected key.actual) (body (return key)))
+          (when present
+            (body
+              (let value (match-bytes "=" (uri-part query part.value)))
+              (when (!= value.expected value.actual) (body (return value)))))))
+
+      (let last (query-next query end))
+      (Comparison 0 (u64 last.key.present))))
+
   (fn normalized (params (segments (slice u8))) Comparison
     (uses (read segments))
 
     (body
+      (let query (query-fields segments))
+      (when (!= query.expected query.actual) (body (return query)))
       (let (mut wire) (type (array u8 40)))
       (let (mut expected) (type (array u8 16)))
       (let (mut bytes) (type (array u8 18)))
