@@ -1,0 +1,116 @@
+(module Projection
+  (export project)
+  (import NativeTest Process Io)
+
+  (fn check-proof (params (audit (slice u8))) unit
+    (uses linux (read audit))
+    (bounds (stack 16384) (steps 18446744073709551615))
+
+    (body
+      (need (> (prefix-lines audit "pure Color ") 0) "missing pure Color")
+      (need (exact-line audit "export fn Color.run") "missing exported Color.run")
+      (let (mut rows) (Cursor audit))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let line (split (ref rows) 10))
+          (when (and (> (len line) 0) (== (find line "proved_clauses=") 0))
+            (body
+              (let (mut tail) (Cursor (rest line (len "proved_clauses="))))
+              (let digits (next-item (ref tail)))
+              (let n (decimal digits))
+              (let complete
+                "unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=")
+              (need
+                (and
+                  (> n 0)
+                  (!= (at digits 0) 48)
+                  (>= (len tail.data) (len complete))
+                  (== (find tail.data complete) 0)) "incomplete proof")
+              (let unproved (parse-u64-dec (rest tail.data (len complete))))
+              (need unproved.ok "missing bound count")
+              (return unit)))))
+
+      (need false "missing proof summary")))
+
+  (fn budget
+    (params (table (slice u8)) (target (slice u8)) (name (slice u8)) (line (slice u8)))
+    (slice u8)
+    (uses linux (read table target name line))
+    (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615))
+
+    (body
+      (let key (join target (join ":" name)))
+      (let (mut row) (Cursor (lookup table key)))
+      (need (> (len row.data) 0) (args "missing target budget:" key))
+      (let stack (next-item (ref row)))
+      (let prefix (join "    (bounds (stack " (join stack ") (heap 0) (steps ")))
+      (when (same target "linux") (body (return (join prefix (join row.data "))")))))
+      (let p (find line "(steps "))
+      (need (< p (len line)) line)
+      (join prefix (rest line (+ p (len "(steps "))))))
+
+  (fn rewrite (params (table (slice u8)) (target (slice u8)) (src (slice u8)))
+    (slice u8)
+    (uses linux (read table target src))
+    (bounds (stack 65536) (heap 536870912) (steps 18446744073709551615))
+
+    (body
+      (let (mut lines-left) (Cursor src))
+      (let (mut name) "")
+      (let (mut exports) 0)
+      (let (mut pure-markers) 0)
+      (let (mut bounds-count) 0)
+      (let out (mmap 1048576))
+      (let (mut n) 0)
+      (while (> (len lines-left.data) 0)
+        (decreases (len lines-left.data))
+        (body
+          (let (mut line) (split (ref lines-left) 10))
+          (if (same line "  (pure)")
+            (body
+              (set! pure-markers (+ pure-markers 1)))
+            (body
+              (when (same line "  (export run Line Letters)")
+                (body
+                  (set! exports (+ exports 1))
+                  (set! line "  (export run)")))
+              (when (and (> (len line) 0) (== (find line "  (fn ") 0))
+                (body
+                  (let (mut header) (Cursor (rest line (len "  (fn "))))
+                  (set! name (next-item (ref header)))))
+              (when (and (> (len line) 0) (== (find line "    (bounds ") 0))
+                (body
+                  (set! line (budget table target name line))
+                  (set! bounds-count (+ bounds-count 1))
+                  (set! name "")))
+              (set! n (append out (append out n line) "\n"))))))
+
+      (let linux-app (same target "linux"))
+      (need
+        (and
+          (== exports pure-markers)
+          (== exports (u64 (not linux-app)))
+          (== bounds-count (select linux-app 4 6))) "incomplete target projection")
+      (window out 0 n)))
+
+  (fn project
+    (params (root (slice u8)) (dir (slice u8)) (cc (slice u8)) (target (slice u8)))
+    (slice u8)
+    (uses linux (read root dir cc target))
+    (bounds (stack 131072) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let base (join root "/test/integration/effects_demo/"))
+      (let color (join base "color.blade"))
+      (check-proof (capture-lines (join cc (join "\naudit\n--strict\n" color))))
+      (let file (select (same target "linux") (join base "app.blade") color))
+      (let fmt (join cc "\nfmt\n"))
+      (let source (capture-lines (join fmt file)))
+      (need (same source (load file)) "noncanonical input")
+      (let table (join root "/test/runner/integration/projection.cases"))
+      (let output (rewrite table target source))
+      (let dest (join dir "/target"))
+      (save dest output)
+      (need (same output (capture-lines (join fmt dest))) "noncanonical projection")
+      output)))

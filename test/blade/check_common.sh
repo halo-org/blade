@@ -24,43 +24,6 @@ check_workspace() {
     [ "$interrupted" -eq 0 ] || exit 1
 }
 
-# Check the requested exit code independently in both verifier images.
-verify_both() (
-    for verifier in "$bin/blade1" "$bin/blade_rel"; do
-        rc=0
-        "$verifier" verify "$2" || rc=$?
-        if [ "$rc" -ne "$1" ]; then
-            echo "$verifier verify $2: expected $1, got $rc" >&2
-            if [ "$rc" -eq 0 ]; then exit 1; fi
-            exit "$rc"
-        fi
-    done
-)
-
-# A dangling symlink still counts as a published output.
-no_output() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
-
-# Check cleanup even inside a function called on the left of ||, where
-# errexit is disabled. Never mistake a cleanup error for a compiler exit.
-clear_output() {
-    if ! no_output "$1"; then
-        rm -f "$1" || exit $?
-        no_output "$1" || exit 1
-    fi
-}
-
-# Usage: fresh_build OUTPUT COMPILER [ARGS...]. A successful but empty
-# build must not pass cmp or let a negative verifier test reuse old bytes.
-fresh_build() {
-    fresh_image=$1; shift
-    clear_output "$fresh_image"
-    "$@" -o "$fresh_image" || return $?
-    [ -f "$fresh_image" ] && [ -s "$fresh_image" ] && [ ! -L "$fresh_image" ] || {
-        printf 'missing build output: %s\n' "$fresh_image" >&2
-        exit 1
-    }
-}
-
 # Pass the build directory as a single argument, including embedded spaces.
 build_entry() (
     set +f
@@ -73,4 +36,12 @@ build_entry() (
 run_entry() {
     build_entry "$bin" "$d/entry"
     "$d/entry" "$1" "$d/run" "$bin"
+}
+
+run_integration() {
+    check_workspace
+    "$1" build "$root"/src/std/encoding/io.blade "$root"/src/std/system/fd_io.blade \
+        "$root"/test/blade/support.blade "$root"/test/runner/process.blade \
+        "$root"/test/runner/integration/*.blade -o "$d/driver"
+    "$d/driver" "$root" "$d" "$@"
 }
