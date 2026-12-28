@@ -141,7 +141,7 @@ function reject(source, status = 4, args = [...target(sample), '-o', rejected]) 
     const p = spawnSync(compiler, args, {encoding: 'utf8'});
     assert.ifError(p.error);
     assert.equal(p.status, status, p.stderr);
-    assert(p.stderr.includes('error[E00' + status + ']:'), p.stderr);
+    assert(p.stderr.includes('error[E' + String(status).padStart(3, '0') + ']:'), p.stderr);
     assert.equal(readFileSync(rejected, 'utf8'), 'unchanged');
     assert.equal(readFileSync(sample, 'utf8'), source);
     ++rejections;
@@ -324,3 +324,37 @@ reject(record(scalar, '(return (other p))').replace('(import)', '(import) (struc
     ') (fn other (params (q (ref U))) u32 ' + prefix + ' (body (return q.x)))'));
 assert.deepEqual([traps, rejections], [19, 47]);
 console.log('struct_calls=128 struct_traps=4 struct_rejections=16');
+
+const enums = readFileSync(new URL('enums.blade', import.meta.url), 'utf8');
+for (const [from, to, code] of [
+    ['Set Flip', 'Set Set', 36], ['Set Flip', 'Set Unknown', 23],
+    ['Merge 1', 'Merge 0', 36], ['Flip 8', 'Flip 256', 36],
+    ['match op', 'match x', 36], ['case _', 'case And', 36],
+    ['(case _ (& x bias))', '(case _ (& x bias)) (case And bias)', 36],
+    ['Join 0', 'Join 0 u32', 36], ['Flag u8', 'Flag u64', 4],
+    ['(import)', '(import) (enum Box u32 (Some 1 u32))', 4],
+]) {
+    const changed = enums.replace(from, to);
+    assert.notEqual(changed, enums);
+    for (const backend of ['wasm32', 'arm64']) {
+        reject(changed, code, ['build', '--target=' + backend, sample, '-o', rejected]);
+    }
+}
+assert.equal(rejections, 67);
+console.log('enum_rejections=20');
+
+const nested = example('nested-enums', '(module Counter (export run) (import) ' +
+    '(enum Op u32 (First 4) (Next 8) (Last 16)) (struct State (op Op) (count u32)) ' +
+    '(fn take (params (s (ref State))) Op (uses (write s)) (bounds (stack 512) (steps 4096)) ' +
+    '(body (set! s.count (+ s.count 1)) s.op)) ' +
+    '(fn run (params (s (ref State)) (other Op) (n u32)) u32 (uses (write s)) ' +
+    '(bounds (stack 1024) (steps 65536)) (body (let v (match (take s) ' +
+    '(case First (match other (case Next n) (case _ Op.Last))) ' +
+    '(case (or Next Last) (+ 1 n)))) (+ v s.count))))');
+const state = new Uint32Array(nested.memory.buffer, 128, 2);
+for (const [op, other, expected] of [[4, 8, 43], [4, 16, 17], [8, 17, 44], [16, 4, 44], [4, 17], [17, 4]]) {
+    state.set([op, 0]);
+    if (expected === undefined) assert.throws(() => nested.run(128, other, 42), WebAssembly.RuntimeError);
+    else assert.equal(nested.run(128, other, 42), expected);
+    assert.equal(state[1], 1, 'match must evaluate its scrutinee exactly once');
+}

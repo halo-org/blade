@@ -79,3 +79,44 @@ for (const random of [false, true]) {
     }
 }
 console.log(JSON.stringify({cross_cases: cases, cross_bounds_traps: traps}));
+
+const enums = fixture('enums.blade');
+const files = [enums, fixture('native/enum_main.blade')];
+const audited = join(dir, 'enum-native');
+execFileSync(compiler, ['audit', ...files]);
+emit(compiler, ['build', '--nonfunc', ...files], audited);
+execFileSync(compiler, ['verify', audited]);
+const arm = join(dir, 'enum-arm64');
+emit(compiler, ['build', '--target=arm64', enums], arm);
+rmSync(arm + '.host', {force: true});
+execFileSync(simulator, [arm, arm + '.host']);
+const blob = compile(enums, 'enums');
+const scalar = factory(blob, ['run'])();
+assert(blob.length <= 131, 'scalar matches grew');
+const wire = (...words) => Buffer.from(Uint32Array.from(words).buffer);
+let values = 0, invalid = 0;
+function match(x, op, flag, answer) {
+    const bad = answer === undefined;
+    const expected = bad ? Buffer.alloc(0) : wire(answer);
+    compare(audited, wire(x, op, flag), expected, bad ? 255 : 0);
+    compare(arm + '.host', wire(x, op, flag, 0, 0, 0), expected, bad ? 65 : 0);
+    if (bad) {
+        assert.throws(() => scalar.run(x, op, flag), WebAssembly.RuntimeError);
+        ++invalid;
+    } else {
+        assert.equal(scalar.run(x, op, flag), answer);
+        ++values;
+    }
+}
+for (const x of [0, 1, 4, 11, 65535]) {
+    for (const flag of [2, 7, 8]) {
+        const bias = flag === 2 ? 5 : 1;
+        for (const op of [0, 1]) match(x, op, flag, x | bias);
+        for (const op of [5, 64]) match(x, op, flag, x ^ bias);
+        for (const op of [0x80000000, 0xffffffff]) match(x, op, flag, x & bias);
+    }
+}
+for (const flag of [0, 1, 3, 6, 9, 255]) match(42, 1, flag);
+for (const op of [2, 4, 6, 63, 65, 0x7fffffff, 0x80000001, 0xfffffffe]) match(42, op, 8);
+assert.deepEqual([values, invalid], [90, 14]);
+console.log(JSON.stringify({enum_cases: values, invalid_tag_traps: invalid, bytes: blob.length}));
