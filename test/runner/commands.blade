@@ -429,6 +429,219 @@
     (need (same pending.data "\n") pending.data)
     (return (+ n 13 mutations)))
 
+  (const graph-inputs (slice u8) "@/root @/inc @/twice @/seed")
+
+  (fn format-roundtrips ((s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut cases) (Cursor (load "test/integration/cli/workflow.format")))
+    (let (mut count) 0)
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let header (split (ref cases) 10))
+      (need (starts header "::") header)
+      (let (mut input) (Cursor (rest header 2)))
+      (let file (next-item (ref input)))
+      (let status (decimal input.data))
+      (let gold (section (ref cases)))
+      (exact-output s (args cc (args "fmt" file)) gold)
+      (write-file s "@/pretty" s.output)
+      (exact-output s (args cc "fmt @/pretty") gold)
+      (quiet s (args cc "check @/pretty") 0)
+      (let build (args cc "build --nonfunc"))
+      (build-image s (args build file) "@/before-fmt")
+      (build-image s (args build "@/pretty") "@/after-fmt")
+      (same-file s "@/before-fmt" "@/after-fmt")
+      (quiet s (args cc "verify @/after-fmt") 0)
+      (quiet s "@/after-fmt" status)
+      (add-checks t 6)
+      (set! count (+ count 1)))
+
+    (return (need (>= count 4) "formatter round trips")))
+
+  (fn workflow-reports ((s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut cases) (Cursor (load "test/integration/cli/workflow.reports")))
+    (let (mut strict) false)
+    (let before t.checks)
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let header (split (ref cases) 10))
+      (need (starts header "::") header)
+      (let command (rest header 2))
+      (let gold (section (ref cases)))
+      (exact-output s (args cc command) gold)
+      (add-checks t 1)
+      (when (same command (args "audit --status --nonfunc" graph-inputs))
+        (execute s (args cc (replacement command "--status" "--strict")) 6)
+        (require s (same s.output gold) "strict audit lost proof evidence")
+        (require s
+          (same s.errors (path s (read-file s "@/unproved.err")))
+          "strict audit diagnostic")
+        (set! strict true)
+        (set! t.controls (+ t.controls 1))))
+
+    (need (>= (- t.checks before) 11) "CLI report coverage")
+    (return (need strict "strict audit control")))
+
+  (fn error-target ((verb (slice u8))) (slice u8)
+    (uses (read verb))
+    (bounds (stack 4096) (steps 17592186044416))
+
+    (when (starts verb "build ") (return "@/limit-image"))
+    (when (starts verb "audit ") (return "<audit>"))
+    (when (starts verb "inspect ") (return "<why-slow>"))
+    (return "<cost>"))
+
+  (fn workflow-errors ((s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 196608) (heap 268435456) (steps 18446744073709551615))
+
+    (let budget (read-file s "@/budget"))
+    (write-file s "@/low-stack" (replacement budget "stack 32" "stack 31"))
+    (write-file s "@/low-heap" (replacement budget "heap 19" "heap 18"))
+    (write-file s "@/low-steps" (replacement budget "steps 7" "steps 6"))
+    (build-image s (args cc "build --nonfunc @/budget") "@/limit-image")
+    (quiet s (args cc "verify @/limit-image") 0)
+    (quiet s "@/limit-image" 19)
+    (add-checks t 3)
+    (let published (read-file s "@/limit-image"))
+    (let (mut cases) (Cursor (load "test/integration/cli/workflow.errors")))
+    (let before t.controls)
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let header (split (ref cases) 10))
+      (need (starts header "::") header)
+      (let (mut commands) (Cursor (rest header 2)))
+      (let status (decimal (next-item (ref commands))))
+      (let inputs (split (ref commands) 124))
+      (let gold (section (ref cases)))
+      (while (> (len commands.data) 0)
+        (decreases (len commands.data))
+        (let verb (split (ref commands) 124))
+        (let build (starts verb "build "))
+        (let cmd (args (args cc verb) inputs))
+        (let out (select build "-o @/limit-image" ""))
+        (fail-quiet s t status (args cmd out))
+        (let (mut expected) gold)
+        (when (has gold "$target")
+          (set! expected (replacement gold "$target" (error-target verb))))
+        (require s (same s.errors (path s expected)) expected)
+        (when build
+          (require s
+            (same published (read-file s "@/limit-image"))
+            "replaced published image on error"))))
+
+    (return (need (>= (- t.controls before) 39) "CLI diagnostic coverage")))
+
+  (fn cached-graph
+    ((s (ref Launch))
+      (t (ref Tally))
+      (cc (slice u8))
+      (command (slice u8))
+      (expected (slice u8))
+      (status u64)) unit
+    (uses linux (write s t) (read cc command expected))
+    (bounds (stack 131072) (heap 8388608) (steps 1152921504606846976))
+
+    (build-image s command "@/flow-image")
+    (require s (and (== (len s.output) 0) (same s.errors (path s expected))) expected)
+    (same-file s "@/flow-plain" "@/flow-image")
+    (quiet s (args cc "verify @/flow-image") 0)
+    (quiet s "@/flow-image" status)
+    (return (add-checks t 4)))
+
+  (fn broken-pairs
+    ((s (ref Launch)) (t (ref Tally)) (directory-name (slice u8)) (command (slice u8)))
+    unit
+    (uses linux (write s t) (read directory-name command))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut pairs)
+      (Cursor
+        "Root.bproof @/root Inc.biface @/inc Twice.bproof @/twice Seed.biface @/seed"))
+    (let advice
+      "\n  = note: could not read a complete, valid .biface/.bproof pair\n  = help: check file paths and permissions or retry with a fresh cache directory\n")
+    (while (> (len pairs.data) 0)
+      (decreases (len pairs.data))
+      (let file (join directory-name (next-item (ref pairs))))
+      (let source (next-item (ref pairs)))
+      (let expected (join (args "Invalid cache pair:" source) advice))
+      (let original (read-file s file))
+      (need (> (len original) 1) file)
+      (for i 0 2
+        (let shorter (window original 0 (- (len original) 1)))
+        (let damaged (select (== i 0) shorter (join original "!")))
+        (write-file s file damaged)
+        (fail-quiet s t 8 (args command "-o @/flow-image"))
+        (require s (same s.errors (path s expected)) expected)
+        (same-file s "@/flow-plain" "@/flow-image")
+        (require s (same damaged (read-file s file)) "overwrote invalid pair"))
+
+      (write-file s file original))
+
+    (return unit))
+
+  (fn cache-workflow ((s (ref Launch)) (t (ref Tally)) (cc (slice u8)) (dir (slice u8)))
+    unit
+    (uses linux (write s t) (read cc dir))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (directory (path s dir))
+    (let build (args cc "build --nonfunc"))
+    (let command (args (args build (join "--cache=" dir)) graph-inputs))
+    (let cold
+      "cache miss: @/root\ncache miss: @/inc\ncache miss: @/twice\ncache miss: @/seed\n")
+    (let warm
+      "cache hit: @/root\ncache hit: @/inc\ncache hit: @/twice\ncache hit: @/seed\n")
+    (quiet s (args cc (args "check" graph-inputs)) 0)
+    (add-checks t 1)
+    (build-image s (args build graph-inputs) "@/flow-plain")
+    (cached-graph s t cc command cold 124)
+    (cached-graph s t cc command warm 124)
+    (let proof (join dir "Inc.bproof"))
+    (let api (join dir "Inc.biface"))
+    (let first-proof (read-file s proof))
+    (let first-api (read-file s api))
+    (write-file s "@/inc" (join (read-file s "@/inc") "\n"))
+    (cached-graph s t cc command (replacement warm "hit: @/inc" "miss: @/inc") 124)
+    (require s (not (same first-proof (read-file s proof))) "stale source proof")
+    (require s (same first-api (read-file s api)) "whitespace changed interface")
+    (add-checks t 2)
+    (write-file s "@/seed" (replacement (read-file s "@/seed") "41" "37"))
+    (build-image s (args build graph-inputs) "@/flow-plain")
+    (cached-graph s t cc command cold 112)
+    (require s (not (same first-api (read-file s api))) "stale dependent interface")
+    (add-checks t 1)
+    (broken-pairs s t dir command)
+    (cached-graph s t cc command warm 112)
+    (let image (read-file s "@/flow-image"))
+    (for i 0 2
+      (let shorter (window image 0 (- (len image) 1)))
+      (write-file s "@/bad-image" (select (== i 0) shorter (join image "!")))
+      (fail-quiet s t 8 (args cc "verify @/bad-image"))
+      (stderr-has s
+        "error[E008]: ELF verification failed for '@/bad-image': missing or corrupt 'BLADETV1' trailer"))
+
+    (return unit))
+
+  (fn cli-workflows ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
+
+    (for tier 0 2
+      (let cc (select (== tier 0) dev release))
+      (fixtures s "test/integration/cli/workflow.sources")
+      (format-roundtrips s t cc)
+      (workflow-reports s t cc)
+      (workflow-errors s t cc)
+      (cache-workflow s t cc (select (== tier 0) "@/flow-dev/" "@/flow-rel/")))
+
+    (return unit))
+
   (fn native-commands ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 786432) (heap 8589934592) (steps 18446744073709551615))
@@ -451,6 +664,7 @@
     (add-checks t (guide-links doc))
     (add-checks t (guide-snippets s doc))
     (need (>= t.controls 165) "CLI control coverage")
+    (cli-workflows s t)
     (metric "cli checks=" t.checks)
     (metric " controls=" t.controls)
     (let _ (write 1 "\n"))
