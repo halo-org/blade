@@ -597,6 +597,23 @@ static void call_stack(size_t start, size_t next, size_t table) {
     check(rejected-before == 27,"call coverage");
     control(NULL);
 }
+/* Optional skip from just after the retained words to the first pop. */
+static void slot_call(size_t body, size_t next, unsigned keep, unsigned args, int skip) {
+    check(2*keep+args+(skip ? 9 : 7) <= 17 && body+17 <= next,"slot call extent");
+    size_t at = body+keep;
+    memset(file+body,0x50,keep);
+    if (skip) {
+        file[at++] = 0x75;
+        file[at++] = args+5;
+    }
+    memset(file+at,0x50,args);
+    size_t call = at+args, pop = call+5;
+    file[call] = 0xe8;
+    for (unsigned k = 0; k < 4; ++k) file[call+1+k] = (next-pop) >> (8*k);
+    memset(file+pop,0x58,keep);
+    file[pop+keep] = 0xc9; file[pop+keep+1] = 0xc3;
+}
+
 /* A caller retains temporary words across a call. Only the argument
    words are consumed by the callee. Check the two stack contracts
    independently even when either frame has a large local allocation. */
@@ -613,12 +630,7 @@ static void live_slots(size_t start, size_t next, size_t table) {
     for (unsigned keep = 1; keep <= 3; ++keep)
     for (unsigned args = 1; args <= 4; ++args) {
         unsigned pushed = keep+args;
-        size_t call = body+pushed, pop = call+5;
-        memset(file+body,0x50,pushed);
-        file[call] = 0xe8;
-        for (unsigned k = 0; k < 4; ++k) file[call+1+k] = (next-pop) >> (8*k);
-        memset(file+pop,0x58,keep);
-        file[pop+keep] = 0xc9; file[pop+keep+1] = 0xc3;
+        slot_call(body,next,keep,args,0);
         file[start+7] = locals[i][0];
         file[next+7] = locals[i][1];
         file[ret] = file[table+22] = 8*args;
@@ -647,6 +659,49 @@ static void live_slots(size_t start, size_t next, size_t table) {
     check(rejected-before == 108,"live slots coverage");
     control(NULL);
 }
+/* Join the call and skip paths with the same temporaries still live.
+   Move a fixed 120 bytes of locals between frames: the caller peak
+   stays the same, but the callee must pay for its own allocation. */
+static void joined_calls(size_t start, size_t next, size_t table) {
+    size_t body = start+8, ret = table-30;
+    uint8_t saved[17], rows[32];
+    unsigned before = rejected;
+    check(body+sizeof saved <= next && !file[start+7] && !file[next+7] &&
+          file[ret] == 8 && file[table+22] == 8,"joined call fixture");
+    memcpy(saved,file+body,sizeof saved);
+    memcpy(rows,file+table,sizeof rows);
+    for (unsigned local = 0; local <= 120; local += 8)
+    for (unsigned keep = 1; keep <= 3; ++keep)
+    for (unsigned args = 2; 2*keep+args+9 <= sizeof saved; ++args) {
+        slot_call(body,next,keep,args,1);
+        file[start+7] = local; file[next+7] = 120-local;
+        file[ret] = file[table+22] = 8*args;
+        uint64_t outer = 32+120+8*(keep+args), inner = 16+120-local;
+        for (unsigned k = 0; k < 8; ++k) {
+            file[table+8+k] = outer >> (8*k);
+            file[table+24+k] = inner >> (8*k);
+        }
+        control(NULL);
+        char name[64];
+        snprintf(name,sizeof name,"join-parent-%u-%u-%u",local,keep,args);
+        replace(name,table+8,8,outer-1);
+        snprintf(name,sizeof name,"join-child-%u-%u-%u",local,keep,args);
+        replace(name,table+24,8,inner-1);
+        /* Keep the callee's return and its declaration consistent.
+           Only the call path arrives at the join one word off. */
+        for (unsigned drop = args-1; drop <= args+1; drop += 2) {
+            snprintf(name,sizeof name,"join-drop-%u-%u-%u-%u",local,keep,args,drop);
+            file[ret] = 8*drop;
+            replace(name,table+22,2,8*drop);
+        }
+    }
+    file[start+7] = file[next+7] = 0;
+    file[ret] = 8;
+    memcpy(file+table,rows,sizeof rows);
+    memcpy(file+body,saved,sizeof saved);
+    check(rejected-before == 16*9*4,"joined call coverage");
+    control(NULL);
+}
 static void compact(size_t table, uint64_t peak) {
     size_t start = le(file+table,4), next = le(file+table+16,4);
     check(start == 198 && next >= start+24 && file[start+5] == 0x83,"compact entry");
@@ -654,6 +709,7 @@ static void compact(size_t table, uint64_t peak) {
     stack_joins(start,table);
     call_stack(start,next,table);
     live_slots(start,next,table);
+    joined_calls(start,next,table);
     replace("magic",image.length-1,1,0);
     replace("count",image.length-16,8,UINT64_MAX);
     replace("row-overlap",table+16,4,start);
@@ -712,7 +768,7 @@ int main(int argc, char **argv) {
         small += out.compact;
     }
     check(exercised == 16,"missing native instruction controls");
-    check(rejected >= 1500,"native structural coverage");
+    check(rejected >= 2200,"native structural coverage");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;

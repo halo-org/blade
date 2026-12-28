@@ -593,6 +593,40 @@ def partition_manifest(tmp):
     return mismatches
 
 
+def paired_policies(tmp):
+    # Cross the low/high register mask boundary and slide one memory
+    # interval by one byte. Neither the label count nor the length changes.
+    # Every combination must authorize only its own complete witness.
+    path = tmp/'paired'
+    data = multi_rx()
+    path.write_bytes(data)
+    regs = 'rax rcx rdx rbx rsp rbp rsi rdi'.split()
+    starts = [0] + [2**n-4 for n in (8, 12, 16, 32, 48, 63)] + [2**64-10]
+    mismatches = 0
+    for bit, reg in enumerate(regs):
+        if reg == 'rsp':
+            continue
+        for base in starts:
+            policies = []
+            for bank, delta in product(range(2), repeat=2):
+                name = f'r{bit+8}' if bank else reg
+                lo = base+delta
+                flags = ('--secrets='+name, f'--memory={lo:#x}:8')
+                witness = tmp/f'paired-{name}-{lo}.bin'
+                report = audit(path, *flags, '--emit='+str(witness))
+                check_report(data, report, 16, witness, 1 << (bit+8*bank), [(lo, lo+8)])
+                policies.append((flags, '--manifest='+str(witness)))
+            for flags, own in policies:
+                assert 'trust=matched' in audit(path, *flags, own)[0]
+                for _, other in policies:
+                    if own != other:
+                        audit(path, *flags, other, error='manifest-mismatch')
+                        mismatches += 1
+    assert mismatches == 672
+    print(f'paired_policy_mismatches={mismatches}')
+    return mismatches
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -718,6 +752,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 8*46*2
     rejected += partition_manifest(tmp)
+    assert attempts == rejected
+    attempts += 7*8*4*3
+    rejected += paired_policies(tmp)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 

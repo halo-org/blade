@@ -726,6 +726,99 @@ static void reordered_epochs(void)
     printf("reordered_epochs=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
 }
 
+/* Recover twice with writes still outstanding. The first crash shortens
+   a two-record log. The second retains its replacement tail, but cancels
+   two retries. In the third epoch the same disks race a later snapshot.
+   Only the injected reporter can acknowledge four before two copies exist. */
+static void successive_recoveries(void)
+{
+    unsigned cases = 0, cuts = 0, losses = 0;
+    for (unsigned start = 0; start < 6; ++start)
+    for (unsigned order = 0; order < 6; ++order)
+    for (unsigned clocks = 0; clocks < 8; ++clocks)
+    for (unsigned drops = 0; drops < 256; ++drops) {
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        const unsigned *finish = permutations[order];
+        unsigned disk[3], stored[3] = {1,1,1}, replies[3] = {1,1,1};
+        for (unsigned i = 0; i < 3; ++i) {
+            disk[i] = SYNC_A + permutations[start][i];
+            p.ticks[disk[i]] = 1 + ((clocks >> i) & 1);
+        }
+        turn(&p, WRITER, 0, APPEND, 1, 0, 0, 0);
+        turn(&p, disk[0], 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, WRITER, 0, APPEND, 2, 0, 0, 0);
+        turn(&p, disk[1], 0, SYNC_START, 2, 0, 0, 0);
+        turn(&p, disk[2], 0, SYNC_START, 2, 0, 0, 0);
+        turn(&p, disk[2], IO_ERROR | DROP, IO_FAILED, 2, 0, 0, 0);
+        unsigned ack = !(drops & 3);
+        turn(&p, disk[0], drops & 1 ? DROP : 0, drops & 1 ? DROPPED : SYNCED, 2, 0, 0, 0);
+        turn(&p, disk[1], drops & 2 ? DROP : 0, drops & 2 ? DROPPED : SYNCED, 2, 1, ack, ack);
+        turn(&p, REBOOT, 0, RECOVER, 1, 1, ack, ack);
+        turn(&p, disk[2], 0, IDLE, 1, 1, 1, 1);
+
+        p.replaced = true;
+        turn(&p, WRITER, 0, APPEND, 2, 1, 1, 1);
+        for (unsigned i = 0; i < 3; ++i)
+            turn(&p, disk[i], 0, SYNC_START, 2, 1, 1, 1);
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned j = finish[i], id = disk[j];
+            bool lost = drops & (4u << j);
+            ack = votes(replies);
+            turn(&p, id, IO_ERROR | DROP, IO_FAILED, 2, votes(stored), ack, ack);
+            if (p.ticks[id] == 1) turn(&p, id, DROP, BACKOFF, 2, votes(stored), ack, ack);
+            stored[j] = 2;
+            if (!lost) replies[j] = 2;
+            ack = votes(replies);
+            turn(&p, id, lost ? DROP : 0, lost ? DROPPED : SYNCED, 2, votes(stored), ack, ack);
+        }
+        /* A second drop applies only to a disk with an undelivered reply.
+           Let the first finisher resend before racing the next append. */
+        for (unsigned i = 0; i < 3; ++i)
+            turn(&p, disk[i], DROP, replies[i] == 1 ? DROPPED : IDLE, 2, 2, ack, ack);
+        unsigned first = finish[0];
+        bool retry = replies[first] == 1;
+        replies[first] = 2;
+        ack = votes(replies);
+        turn(&p, disk[first], 0, retry ? SYNCED : IDLE, 2, 2, ack, ack);
+        turn(&p, WRITER, 0, APPEND, 3, 2, ack, ack);
+        for (unsigned i = 0; i < 2; ++i) {
+            turn(&p, disk[i], 0, SYNC_START, 3, 2, ack, ack);
+            turn(&p, disk[i], IO_ERROR, IO_FAILED, 3, 2, ack, ack);
+        }
+        turn(&p, REBOOT, 0, RECOVER, 2, 2, ack, ack);
+        turn(&p, disk[0], 0, IDLE, 2, 2, 2, 2);
+
+        turn(&p, WRITER, 0, APPEND, 3, 2, 2, 2);
+        for (unsigned i = 0; i < 2; ++i) {
+            turn(&p, disk[i], 0, SYNC_START, 3, 2, 2, 2);
+            turn(&p, disk[i], IO_ERROR, IO_FAILED, 3, 2, 2, 2);
+        }
+        turn(&p, WRITER, 0, APPEND, 4, 2, 2, 2);
+        turn(&p, disk[2], 0, SYNC_START, 4, 2, 2, 2);
+        turn(&p, WRITER, OOM | IO_ERROR, NO_MEMORY, 4, 2, 2, 2);
+        unsigned delivered = 0, bad = 2;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned j = finish[2-i];
+            bool lost = drops & (32u << j);
+            delivered += !lost;
+            ack = delivered >= 2 ? 3 : 2;
+            bad = delivered >= 2 ? 4 : 2;
+            turn(&p, disk[j], lost ? DROP : 0, lost ? DROPPED : SYNCED, 4, i ? 3 : 2, ack, bad);
+        }
+        turn(&p, disk[0], 0, SYNC_START, 4, 3, ack, bad);
+        turn(&p, disk[0], DROP, DROPPED, 4, 4, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, ack, bad);
+        turn(&p, disk[1], 0, IDLE, 4, 4, 4, 4);
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    /* The injected quorum is visible after two deliveries in one quarter
+       of schedules, and at the next two cuts in half of schedules. */
+    CHECK(cases == 73728 && cuts == 3502080 && losses == cases/4 + cases);
+    printf("successive_recoveries=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
 /* Delay one or both stale intermediate lookups. A dependent root cannot
    publish while either branch is incomplete. The injected cache hit is
    visible at the link only after a separate write-back retry. */
@@ -1206,6 +1299,7 @@ int main(void)
     TEST(overlapping_retries());
     TEST(restart_barriers());
     TEST(reordered_epochs());
+    TEST(successive_recoveries());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
