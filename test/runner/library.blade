@@ -2,7 +2,8 @@
   (export proving library Source source spelling filename compile-mode check-sources
     build-image reject lower edit-source no-capabilities empty-heap metric calls
     function-id verify-both compact-cut replace-function-body verify-witness audit-pair
-    AuditTotals AuditKeys UnprovedExports check-view add-summary)
+    Boundary exercise-boundary AuditTotals AuditKeys UnprovedExports check-view
+    add-summary)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree)
 
   (struct Suite
@@ -738,13 +739,277 @@
     (report value)
     (return unit))
 
-  (fn totals ((plan (ref Suite)) (vectors Source)) unit
+  (const BoundaryTiers u64 2)
+
+  (struct Boundary (open-record)
+    (target (slice u8))
+    (client (slice u8))
+    (first (slice u8))
+    (wrong-first (slice u8))
+    (second (slice u8))
+    (wrong-second (slice u8)))
+
+  (fn exercise-boundary
+    ((s (ref Launch)) (files (slice u8)) (vectors Source) (test Boundary)) u64
+    (uses linux (write s) (read files vectors test))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (let input "@/boundary.blade")
+    (let file (path s input))
+    (let main (same test.target "main"))
+    (let call (select main test.client (join "(" (join test.target ")"))))
+    (save file (replace-function-body vectors "main" (args call "(return 0)")))
+    (when (not main)
+      (save file
+        (replace-function-body
+          (source file) test.target
+          (args test.client "(return unit)"))))
+    (let src (source file))
+    (let a (edit-source src test.target test.first test.wrong-first))
+    (let b (edit-source src test.target test.second test.wrong-second))
+    (need
+      (and (not (same src.data a)) (not (same src.data b)) (not (same a b)))
+      "boundary oracles")
+    (edit-budget s src (function-id src "main") "steps" 1)
+    (let (mut controls) (type u64 0))
+    (for tier 0 BoundaryTiers
+      (let cc (compile-mode (select (== tier 0) "dev" "build")))
+      (let command (args (args cc "--nonfunc") files))
+      (for i 0 3
+        (save file (select (== i 0) src.data (select (== i 1) a b)))
+        (build-image s (args command input) "@/probe")
+        (verify-both s "@/probe" 0)
+        (execute s "@/probe" (select (== i 0) 0 255))
+        (require s (== (len s.output) 0) "unexpected boundary output")
+        (when (!= i 0) (set! controls (+ controls 1))))
+
+      (reject s (args command "@/short.blade") 53 "steps budget: main")
+      (set! controls (+ controls 1)))
+
+    (need (== controls (* BoundaryTiers 3)) "boundary controls")
+    (return controls))
+
+  (fn wire-case ((name (slice u8))) Boundary
+    (uses linux (read name))
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (when (same name "utf8")
+      (let (mut probe)
+        (type (slice u8) "(vector 0xed9fbe 3 0xd7fe) (vector 0xeda081 3 0xffffffff)"))
+      (set! probe
+        (args probe "(vector 0xee8081 3 0xe001) (vector 0xf48fbfbe 4 0x10fffe)"))
+      (set! probe
+        (args probe "(vector 0xf4908081 4 0xffffffff) (vector 0xf48fbf 3 0xffffffff)"))
+      (return
+        (Boundary "main" probe "0x10fffe" "0x10ffff" "0xeda081 3 0xffffffff"
+          "0xeda081 3 0xd801")))
+    (when (same name "cbor")
+      (let (mut probe)
+        (type (slice u8) "(vector \"8261ff4100\" false) (vector \"8241ff4100\" true)"))
+      (set! probe
+        (args probe
+          "(vector \"a2181800181901\" true) (vector \"a2181900181801\" false)"))
+      (set! probe
+        (args probe
+          "(vector \"8264f48fbfbff5\" true) (vector \"8264f4908080f5\" false)"))
+      (return
+        (Boundary "main" probe "\"8241ff4100\" true" "\"8241ff4100\" false"
+          "\"8264f4908080f5\" false" "\"8264f4908080f5\" true")))
+    (when (same name "uri")
+      (let (mut probe)
+        (type
+          (slice u8) "(check \"//u%40v@[::ffff:255.255.255.255]:65535/?a=%23#\" true)"))
+      (set! probe
+        (args probe "(check \"//u%40v@[::ffff:255.255.255.255]:65536/?a=%23#\" false)"))
+      (set! probe
+        (args probe
+          "(check \"//x:%38%30\" false) (check \"p:q?x=%f0%9f%8d%8e#%3f\" true)"))
+      (set! probe (args probe "(check \"p:q?x=%f0%9f%8d%8e#%3\" false)"))
+      (return
+        (Boundary "main" probe "65535/?a=%23#\" true" "65535/?a=%23#\" false"
+          "#%3\" false" "#%3\" true")))
+    (when (same name "csv")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(let (mut r) (csv-init)) (expect (mut-ref r) \"\\\"a,\" false 2 CsvKind.More 3 \"a,\")"))
+      (set! probe
+        (args probe "(expect (mut-ref r) \"b\\\"\" false 1 CsvKind.More 2 \"b\")"))
+      (set! probe
+        (args probe "(expect (mut-ref r) \",z\" true 0 CsvKind.Field 1 \"\")"))
+      (set! probe
+        (args probe "(expect (mut-ref r) \"z\\n\" false 1 CsvKind.Row 2 \"z\")"))
+      (set! probe
+        (args probe
+          "(expect (mut-ref r) \"\\\"q\\\"\\\"\" false 2 CsvKind.More 4 \"q\\\"\")"))
+      (set! probe
+        (args probe "(expect (mut-ref r) \"\" true 0 CsvKind.Malformed 0 \"\")"))
+      (return
+        (Boundary "main" probe "CsvKind.Field 1" "CsvKind.Row 1" "CsvKind.Malformed 0"
+          "CsvKind.End 0")))
+    (when (same name "resp")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(let (mut src) (type (array u8 10))) (wire src \"$4|\\n@^|\\n|\\n\")"))
+      (set! probe
+        (args probe
+          "(let (mut reader) (type RespReader (resp-init))) (assert (== (resp-read (mut-ref reader) src true) 10))"))
+      (set! probe
+        (args probe
+          "(let item (type RespEvent (resp-event (ref reader)))) (assert (== item.kind RespKind.Bulk))"))
+      (set! probe (args probe "(assert (and (== item.start 4) (== item.size 4)))"))
+      (set! probe
+        (args probe
+          "(reject \"$4|\\n@^|\\n|\") (reject \"%1|\\n+ok|\\n$4|\\n@^|\\n|x\")"))
+      (return
+        (Boundary "stream" probe "item.start 4" "item.start 5" "item.size 4"
+          "item.size 3")))
+    (when (same name "http1")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(exercise \"POST /a HTTP/1.1^\\nHost: b^\\nContent-Length: 0003^\\n^\\na\\nb\" true \"a\\nb\")"))
+      (set! probe
+        (args probe
+          "(reject \"POST /a HTTP/1.1^\\nHost: b^\\nContent-Length: 0004^\\n^\\na\\nb\")"))
+      (set! probe
+        (args probe
+          "(exercise \"PUT / HTTP/1.1^\\nHost: h^\\nTransfer-Encoding: CHUNKED^\\n^\\n01^\\na^\\n2^\\nbc^\\n0^\\n^\\n\" true \"abc\")"))
+      (set! probe
+        (args probe
+          "(reject \"PUT / HTTP/1.1^\\nHost: h^\\nTransfer-Encoding: CHUNKED^\\n^\\n01^\\na^\\n2^\\nbc^\\n0^\\n^\")"))
+      (return
+        (Boundary "main" probe "true \"a\\nb\"" "true \"a b\"" "true \"abc\""
+          "true \"acb\"")))
+    (when (same name "dns")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(let (mut wire) (type (array u8 82))) (let (mut name) (type DnsName))"))
+      (set! probe
+        (args probe
+          "(set! (at wire 12) 63) (set! (at wire 75) 90) (set! (at wire 77) 2)"))
+      (set! probe
+        (args probe
+          "(copy wire 78 \"ab\") (set! (at wire 80) 192) (set! (at wire 81) 12)"))
+      (set! probe
+        (args probe
+          "(assert (== (dns-read-name wire 77 (ref name)) 5)) (assert (== name.size 68))"))
+      (set! probe (args probe "(assert (== (at name.labels 66) 90))"))
+      (set! probe
+        (args probe "(assert (== (dns-read-name (window wire 0 81) 77 (ref name)) 0))"))
+      (set! probe
+        (args probe
+          "(set! (at wire 12) 64) (assert (== (dns-read-name wire 77 (ref name)) 0))"))
+      (return
+        (Boundary "main" probe "name.size 68" "name.size 67" "81) 77 (ref name)) 0"
+          "81) 77 (ref name)) 5")))
+    (when (same name "websocket")
+      (let (mut probe) (type (slice u8) "(accepted-close 3001) (accepted-close 4998)"))
+      (set! probe
+        (args probe
+          "(malformed \"88021389\" false 1002) (malformed \"8104f4908081\" false 1007)"))
+      (set! probe
+        (args probe
+          "(malformed \"880603e8f4908081\" false 1007) (malformed \"8103edafbf\" false 1007)"))
+      (return
+        (Boundary "main" probe "\"88021389\" false 1002" "\"88021389\" false 1007"
+          "\"8104f4908081\" false 1007" "\"8104f4908081\" false 1002")))
+    (when (same name "config")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(let (mut store) (type (array ConfigEntry 2))) (let (mut pool) (type (array u8 24)))"))
+      (set! probe
+        (args probe
+          "(let (mut table) (type ConfigTable (config-init store pool))) (let t (ref table))"))
+      (set! probe
+        (args probe
+          "(assert (== (config-parse t \"[a]\\nx=-9223372036854775808\\n[b]\\nx=18446744073709551615\") ConfigStatus.Ok))"))
+      (set! probe
+        (args probe "(reject t \"[a]\\nx=3\\n[a]\\nx=4\" ConfigStatus.Duplicate)"))
+      (set! probe
+        (args probe
+          "(reject t \"[a]\\nx=3\\n[b]\\nx=18446744073709551616\" ConfigStatus.Invalid)"))
+      (set! probe
+        (args probe "(assert (== (config-parse t \"[b]\\nx=true\") ConfigStatus.Ok))"))
+      (return
+        (Boundary "malformed" probe "18446744073709551615\") ConfigStatus.Ok"
+          "18446744073709551615\") ConfigStatus.Invalid" "ConfigStatus.Duplicate"
+          "ConfigStatus.Invalid")))
+    (when (same name "compress")
+      (let (mut probe)
+        (type (slice u8) "(round-trip \"abcaabc\" 10) (round-trip \"abcaabca\" 10)"))
+      (set! probe
+        (args probe
+          "(let (mut block) (type (array u8 7))) (let (mut dst) (type (array u8 5)))"))
+      (set! probe
+        (args probe
+          "(set! (at block 0) 5) (set! (at block 3) 90) (set! (at block 4) 128) (set! (at block 5) 1)"))
+      (set! probe
+        (args probe
+          "(let decoded (decompress-block block dst)) (assert (== decoded.status BlockStatus.Ok))"))
+      (set! probe
+        (args probe
+          "(assert (== decoded.size 5)) (for i 0 5 (assert (== (at dst i) 90)))"))
+      (set! probe
+        (args probe
+          "(set! (at block 5) 2) (malformed block) (set! (at block 5) 0) (malformed block)"))
+      (return
+        (Boundary "main" probe "decoded.size 5" "decoded.size 4" "(at dst i) 90"
+          "(at dst i) 91")))
+    (when (same name "mux")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(let (mut client) (type Multiplexer (mux-new true))) (let (mut server) (type Multiplexer (mux-new false)))"))
+      (set! probe
+        (args probe
+          "(let a (ref client)) (let b (ref server)) (send a b Syn 15 0 7) (send b a Syn 16 0 8)"))
+      (set! probe
+        (args probe "(send a b Data 15 64 9) (refuse a Data 15 1 MuxStatus.Blocked)"))
+      (set! probe
+        (args probe
+          "(send b a Data 16 63 10) (refuse a WindowUpdate 16 64 MuxStatus.Rejected)"))
+      (set! probe
+        (args probe
+          "(send b a WindowUpdate 15 1 11) (send a b Data 15 1 12) (send b a Data 16 1 13)"))
+      (return
+        (Boundary "lifecycle" probe "MuxStatus.Blocked" "MuxStatus.Rejected"
+          "MuxStatus.Rejected" "MuxStatus.Blocked")))
+    (when (same name "collections")
+      (let (mut probe)
+        (type
+          (slice u8)
+          "(let (mut keys) (type (array u64 4))) (let (mut vals) (type (array u64 4)))"))
+      (set! probe
+        (args probe
+          "(let (mut slots) (type (array u64 4))) (let (mut table) (type Map (map-new keys vals slots)))"))
+      (set! probe
+        (args probe
+          "(let m (mut-ref table)) (for i 0 4 (assert (map-put m (* i 4) (+ i 1))))"))
+      (set! probe
+        (args probe "(assert (not (map-put m Max 12))) (assert (map-delete m 4))"))
+      (set! probe
+        (args probe
+          "(assert (map-put m 12 99)) (assert (== (map-count m) 3)) (expect m 12 true 99)"))
+      (set! probe
+        (args probe
+          "(assert (map-put m Max 12)) (expect m 4 false 0) (expect m Max true 12)"))
+      (return
+        (Boundary "map-edges" probe "map-count m) 3" "map-count m) 4" "4 false 0"
+          "4 true 2")))
+    (return (Boundary "" "" "" "" "" "")))
+
+  (fn totals ((plan (ref Suite)) (vectors Source) (extra u64)) unit
     (uses linux (read plan vectors))
     (bounds (stack 8192) (steps 1152921504606846976))
 
     (let name plan.name)
-    (let controls (+ plan.controls plan.step-cuts plan.stacks))
-    (need (>= controls plan.minimum-controls) "missing negative controls")
+    (let baseline (+ plan.controls plan.step-cuts plan.stacks))
+    (need (>= baseline plan.minimum-controls) "missing negative controls")
+    (let controls (+ baseline extra))
     (cond
       (on (same name "checksum")
         (body
@@ -781,9 +1046,11 @@
           (metric " h2frame_controls=" controls)))
       (on (same name "cbor")
         (body
+          (need (> extra BoundaryTiers) "CBOR boundary controls")
           (metric "cbor_appendix=" (appendix vectors))
           (metric " cbor_mutations=" (+ (* 2 256) (* 6 4)))
-          (metric " cbor_bound_controls=" controls)))
+          (metric " cbor_bound_controls=" (+ baseline BoundaryTiers))
+          (metric " cbor_oracle_controls=" (- extra BoundaryTiers))))
       (on (same name "http1")
         (body
           (metric "http1_images=" plan.runs)
@@ -978,7 +1245,11 @@
     (when (same name "html") (budgets session plan vectors true))
     (edits session plan lib)
     (misuse session plan)
-    (totals plan vectors)
+    (let test (wire-case name))
+    (let (mut extra) (type u64 0))
+    (when (> (len test.client) 0)
+      (set! extra (exercise-boundary session (args plan.deps plan.lib) vectors test)))
+    (totals plan vectors extra)
     (return unit))
 
   (fn checked-hints ((src Source) (linux-module bool)) bool
