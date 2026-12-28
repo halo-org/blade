@@ -1427,6 +1427,139 @@ static void check_tagged_chains(void) {
     printf("tagged_chains=256 links=%d tagged_chains_rejected=%zu\n",links,negatives-before);
 }
 
+/* Prove (x+x) - (x<<1) = 0 for low and high slices of every width.
+   The add and shift carry together, and subtraction never borrows.
+   Toggle one bit of the second addend or the subtrahend. At x=0 the result is
+   then +/-2^bit, nonzero even if only the sign bit changed. */
+static void check_slice_carries(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned width=1; width<=64; ++width)
+    for (unsigned high=0; high<(width==64 ? 1u : 2u); ++high) {
+        unsigned shift=64-width;
+        uint64_t mask=high ? UINT64_MAX<<shift : UINT64_MAX>>shift;
+        Goal g={.words=11,.atoms=1,.atom={ATOM(WORD_EQ,9,10)},.goal={1,0},
+            .word={VAR(0),{.op=CONST,.constant=mask},WORD(AND,0,1),
+                   {.op=CONST},WORD(XOR,2,3),WORD(ADD,2,4),WORD(DOUBLE,2,0),
+                   {.op=CONST},WORD(XOR,6,7),WORD(SUB,5,8),{.op=CONST}}};
+        CHECK(VERIFY(g,scale)==1);
+        ++valid;
+        for (unsigned bit=0; bit<64; ++bit) {
+            for (unsigned i=3; i<=7; i+=4) {
+                g.word[i].constant=UINT64_C(1)<<bit;
+                REJECT(g,scale);
+                g.word[i].constant=0;
+            }
+        }
+        BAD(g,BLAST,0,8);  /* no initial tuple */
+        BAD(g,BLAST,0,25); /* admits a spurious borrow */
+        /* Only a carry produced at bit 63 may leave the invariant. */
+        const uint8_t zero[]={BLAST,0,1};
+        if (mask==(UINT64_C(1)<<63)) CHECK(VERIFY(g,zero)==1);
+        else REJECT(g,zero);
+    }
+    CHECK(valid==127 && negatives-before==131*valid-1);
+    printf("slice_carries=%zu slice_carries_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Induct on x to show cat(x,nil)=x. The base is a specialization of
+   cat(nil,y)=y. The step needs a head fresh for the theorem and may
+   neither reuse a saved base fact nor generalize the hypothesis. */
+static void check_induction_scope(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned x=1; x<=11; ++x)
+    for (unsigned y=1; y<=11; ++y) if (x!=y)
+    for (unsigned head=16; head<=28; ++head) {
+        Goal g={.objects=MAX,.atoms=6,.formal=x+1,.zero=12,.successor=29,
+            .base=1,.next=4,.goal={POS(5),0},
+            .obj={[12]={.op=NIL},{CAT,12,x},{CAT,12,12},{CAT,y,12},
+                  [29]={CONS,head,x},{CAT,12,29},{CONS,head,13}},
+            .atom={E(15,y),E(14,12),E(30,31),E(31,29),E(30,29),E(13,x)}};
+        g.obj[0].op=OBJ;
+        for (int i=1; i<=11; ++i) g.obj[i].op=LIST;
+        for (int i=16; i<=28; ++i) g.obj[i].op=OBJ;
+        uint8_t p[]={DEF,0,SAVE,LOAD,0,INST,1,y,12,STEP,DEF,2,IH,CONG,3,TRANS,4};
+        CHECK(VERIFY(g,p)==9);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(g.formal,y+1),EDIT(g.successor,MAX),EDIT(g.base,0),
+                   EDIT(g.next,2),EDIT(g.obj[29].arg,y),EDIT(g.obj[31].arg,14),
+                   EDIT(g.obj[31].symbol,head==16 ? 28 : head-1),EDIT(p[7],x),EDIT(p[8],x));
+        BAD(g,DEF,2,SAVE,DEF,1,STEP,LOAD,0,IH,CONG,3,TRANS,4);
+        BAD(g,DEF,1,STEP,DEF,2,IH,INST,5,x,x,CONG,3,TRANS,4);
+        /* Substituting the successor into IH would prove the goal in one step. */
+        BAD(g,DEF,1,STEP,IH,INST,4,x,29);
+        /* Replace both heads once per variable pair with a nonfresh object. */
+        if (head==16) {
+            g.obj[29].symbol=g.obj[31].symbol=0;
+            REJECT(g,p);
+        }
+    }
+    CHECK(valid==1430 && negatives-before==12*valid+110);
+    printf("induction_scope=%zu induction_scope_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Lift a=b and b=c through nine unary applications. Before the cut
+   keep two saved equalities per level, then compose by transitivity and
+   carry one equality to the final predicate. Each row uses a distinct
+   sequence of the two extreme function labels. */
+static void check_congruence_cuts(void) {
+    enum { links=9, last=3*links };
+    const unsigned cuts[]={0,1,4,links-1,links};
+    size_t before=negatives, valid=0, lifts=0;
+    for (unsigned labels=0; labels<POS(links); ++labels)
+    for (unsigned row=0; row<COUNT(cuts); ++row) {
+        unsigned cut=cuts[row];
+        Goal g={.objects=last+3,.atoms=MAX,.hyps=3,.goal={POS(31),0},
+            .hyp={{1,0},{2,0},{POS(30),0}},
+            .atom={[30]=ATOM(PRED,255,last),ATOM(PRED,255,last+2)}};
+        uint8_t p[6+10*links+7+6]={HYP,0,SAVE,HYP,1,SAVE};
+        unsigned n=6, slots=2, join=0;
+        for (unsigned i=0; i<=links; ++i) {
+            unsigned a=3*i;
+            for (unsigned j=a; j<a+3; ++j)
+                g.obj[j]=i ? (Object){APP,labels & POS(i-1) ? 255 : 0,j-3}
+                           : (Object){.op=OBJ};
+            g.atom[a]=(Atom)E(a,a+1);
+            g.atom[a+1]=(Atom)E(a+1,a+2);
+            g.atom[a+2]=(Atom)E(a,a+2);
+            unsigned width=i<=cut ? 2 : 1;
+            if (i) for (unsigned j=0; j<width; ++j) {
+                uint8_t lift[]={LOAD,slots-width,CONG,a+(width==2 ? j : 2),SAVE};
+                memcpy(p+n,lift,sizeof lift);
+                n+=sizeof lift;
+                ++slots;
+            }
+            if (i==cut) {
+                uint8_t compose[]={LOAD,slots-2,LOAD,slots-1,TRANS,a+2,SAVE};
+                join=n;
+                memcpy(p+n,compose,sizeof compose);
+                n+=sizeof compose;
+                ++slots;
+            }
+        }
+        uint8_t end[]={LOAD,slots-1,HYP,2,SUBST,31};
+        memcpy(p+n,end,sizeof end);
+        Fixture f={&g,p,n+sizeof end};
+        CHECK(check_goal(f.goal,p,f.size,&arena)==11+3*(links+cut));
+        ++valid;
+        for (unsigned off=6; off<n; ) {
+            if (off==join) { off+=7; continue; }
+            Atom eq=g.atom[p[off+3]];
+            Edit edits[]={EDIT(p[off+1],p[off+1]+1),EDIT(p[off+1],255),
+                          EDIT(p[off+3],p[off+3]-3),EDIT(g.obj[eq.b].symbol,17),
+                          EDIT(g.obj[eq.a].arg,eq.b-3),EDIT(g.obj[eq.b].arg,eq.a-3)};
+            reject_edits(f,edits,COUNT(edits));
+            ++lifts;
+            off+=5;
+        }
+        Edit edits[]={EDIT(p[join+1],p[join+3]),EDIT(p[join+3],p[join+1]),
+                      EDIT(p[join+5],3*cut),EDIT(p[n+1],slots),
+                      EDIT(g.atom[31].a,0),EDIT(g.atom[31].b,last+1)};
+        reject_edits(f,edits,COUNT(edits));
+    }
+    CHECK(valid==2560 && lifts==34304 && negatives-before==6*(valid+lifts));
+    printf("congruence_cuts=%zu congruence_cuts_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -1484,6 +1617,10 @@ int main(int argc, char **argv) {
     check_shared_binders();
     check_tagged_chains();
     CHECK(negatives >= 946284);
+    check_slice_carries();
+    check_induction_scope();
+    check_congruence_cuts();
+    CHECK(negatives >= 1200000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
