@@ -56,7 +56,7 @@
 
   (fn transition (params (l (ref Ledger)) (slot u64) (to u8)) unit
     (uses (write l))
-    (bounds (stack 96) (steps 103))
+    (bounds (stack 88) (steps 98))
 
     (body
       (let from (phase l slot))
@@ -64,28 +64,27 @@
         (on (== to SlotState.SubmittedToKernel)
           (body
             (assert (== from SlotState.Free))
-            (let (mut n) (type u64 (+ l.issued 1)))
+            (let n (+ l.issued 1))
             (assert (<= n 8))
             (assert (<= l.reaped n))
             (set! l.issued n)))
         (on (== to SlotState.Completed)
           (body
             (assert (== from SlotState.SubmittedToKernel))
-            (let (mut n) (type u64 (+ l.reaped 1)))
+            (let n (+ l.reaped 1))
             (assert (<= n l.issued))
             (set! l.reaped n)))
         (body
           (assert (== to SlotState.Free))
           (assert (== from SlotState.Completed))))
-      (let bits (<< (u64 (^ from to)) (* slot 2)))
-      (let (mut word) (type u64 (^ l.phases bits)))
+      (let (mut word) (type u64 (^ l.phases (<< (u64 (^ from to)) (* slot 2)))))
       (assert (<= word 65535))
       (set! l.phases word)
       (return unit)))
 
   (fn complete (params (l (ref Ledger)) (token u64) (base u64) (n u64)) u64
     (uses (write l))
-    (bounds (stack 144) (steps 124))
+    (bounds (stack 136) (steps 119))
 
     (body
       (assert (>= token base))
@@ -153,7 +152,7 @@
       (return (at words 0))))
 
   (struct Sqe (layout 64 8)
-    (op u8 0)
+    (op UringOp 0)
     (fd u32 4)
     (address u64 16)
     (size u32 24)
@@ -223,27 +222,26 @@
 
       (return unit)))
 
-  (fn stage (params (j (ref UringJob)) (token u64) (buf (mut-slice u8))) Sqe
-    (uses (read j) (write buf))
-    (bounds (stack 176) (steps 122997))
+  (fn stage (params (sq (ref Sqe)) (src (slice u8)) (buf (mut-slice u8))) unit
+    (uses (read src) (write sq buf))
+    (bounds (stack 120) (steps 122995))
 
     (body
-      (let (mut sq) (type Sqe))
-      (set! sq.op j.op)
-      (set! sq.fd j.fd)
-      (set! sq.token token)
-      (when (or (== j.op UringOp.Read) (== j.op UringOp.Write))
-        (body
-          (assert (<= (len j.buf) (len buf)))
-          (set! sq.address (address-of buf))
-          (set! sq.size (u32 (len j.buf)))
-          (when (== j.op UringOp.Write) (body (copy-slot j.buf buf)))))
-      (when (== j.op UringOp.PollIn) (body (set! sq.flags 1)))
-      (when (== j.op UringOp.Cancel)
-        (body
-          (set! sq.fd 0xffffffff)
-          (set! sq.address (- token 1))))
-      (return sq)))
+      (match sq.op
+        (case (or Read Write)
+          (body
+            (assert (<= (len src) (len buf)))
+            (set! sq.address (address-of buf))
+            (set! sq.size (len src))
+            (when (== sq.op UringOp.Write) (body (copy-slot src buf)))))
+        (case PollIn (body (set! sq.flags 1)))
+        (case Cancel
+          (body
+            (set! sq.fd 0xffffffff)
+            (set! sq.address (- sq.token 1))))
+        (case Nop
+          (body)))
+      (return unit)))
 
   (fn submit (params (r (ref Ring)) (n u64) (head u32)) unit
     (uses (syscall ring-enter) (write r))
@@ -270,7 +268,7 @@
     (params (r (ref Ring)) (jobs (mut-slice UringJob)) (base u64) (data (mut-slice u8)))
     unit
     (uses linux (write r jobs data))
-    (bounds (stack 464) (steps 1975631))
+    (bounds (stack 424) (steps 1975591))
 
     (body
       (let (mut ledger) (type Ledger))
@@ -285,9 +283,11 @@
         (invariant (<= i n))
         (body
           (assert (== (phase (ref ledger) i) SlotState.Free))
-          (let buf (window data (* i 8192) 8192))
           (let slot (& (+ i tail) 7))
-          (set! (at r.sqes slot) (stage (ref (at jobs i)) (+ base i) buf))
+          (let j (ref (at jobs i)))
+          (let (mut sq) (Sqe j.op j.fd 0 0 0 (+ base i)))
+          (stage (ref sq) j.buf (window data (* i 8192) 8192))
+          (set! (at r.sqes slot) sq)
           (set! (at r.words (+ r.sq-array slot)) slot)
           (transition (ref ledger) i SlotState.SubmittedToKernel)))
 
@@ -316,19 +316,13 @@
       (assert (== ledger.phases 0))
       (return unit)))
 
-  (fn batch-size (params (left u64) (width u64)) u64
-    (bounds (stack 16) (steps 8))
-
-    (body
-      (return (select (< left width) left width))))
-
   (fn uring-run (params (jobs (mut-slice UringJob)) (width u64)) u64
     (uses linux
       (syscall ring-setup)
       (syscall ring-map)
       (syscall ring-unmap)
       (write jobs))
-    (bounds (stack 66448) (steps 274877906944))
+    (bounds (stack 66408) (steps 274877906944))
     (spec
       (requires (exclusive-jobs jobs) (progress jobs))
       (ensures
@@ -345,14 +339,16 @@
       (let total (len jobs))
       (when (or (== width 0) (> width 8)) (body (return 22)))
       (when (or (== total 0) (> total 4096)) (body (return 22)))
+      (fn batch-size (left) (if (< left width) left width))
       (let batches (u64 (+ 1 (/ (- total 1) width))))
       (assert (<= batches 4096))
       (for i 0 batches
         (invariant (<= i batches))
         (body
-          (let at-job (* i width))
-          (let n (batch-size (- total at-job) width))
-          (when (not (valid-batch (window jobs at-job n))) (body (return 22)))))
+          (let start (* i width))
+          (when (not (valid-batch (window jobs start (batch-size (- total start)))))
+            (body
+              (return 22)))))
 
       (let (mut p) (type (array u32 30)))
       (let fd (syscall2 425 8 (ptr (view-as u8 p))))
@@ -364,9 +360,11 @@
       (for i 0 batches
         (invariant (<= i batches))
         (body
-          (let at-job (* i width))
-          (let n (batch-size (- total at-job) width))
-          (batch (ref ring) (window jobs at-job n) (+ 1 at-job) data)))
+          (let start (* i width))
+          (batch
+            (ref ring)
+            (window jobs start (batch-size (- total start)))
+            (+ 1 start) data)))
 
       (assert (== (syscall2 11 b 4096) 0))
       (assert (== (syscall2 11 a 4096) 0))
