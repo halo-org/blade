@@ -542,6 +542,8 @@ three trial medians, each from five samples after a warmup.
 
 - [examples/](examples/) includes a [counter](examples/meter/) and an
   [HTTP status board](examples/status_app/).
+- The [RESP key-value service](examples/resp_kv/) runs the same command loop
+  over Linux pipes or a simulated console and clock.
 - [grammar/](grammar/blade.ebnf) defines the syntax. [src/](src/) contains
   the compiler and [standard library](src/std/).
 - The [test runner](test/runner/) checks [sample programs](test/blade/),
