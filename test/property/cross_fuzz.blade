@@ -50,9 +50,11 @@
 
   (const Tandem u64 8388608)
 
-  (const Features u64 24)
+  (const Ribbon u64 16777216)
 
-  (const Full u64 16777215)
+  (const Features u64 25)
+
+  (const Full u64 33554431)
 
   (struct Recipe
     (parts u64)
@@ -1030,6 +1032,92 @@
     (set! (at words 16) salt)
     (view-as u8 words))
 
+  (fn ribbon-source ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (let count (+ 1 (% seed 8)))
+    (let a (% (/ seed 8) 3))
+    (let b (% (/ seed 24) 3))
+    (let c (% (/ seed 72) 3))
+    (emit t "(module Ribbon (export main) (import) (checked-slices) ")
+    (emit t
+      "(enum Step u32 (Empty 0) (Wide 7 u64) (Nib 0x80000000 u8) (Drop 257 i16)) ")
+    (emit t "(fn score ((s Step)) u64 (match s (case Empty 0x8000000000000001) ")
+    (emit t "(case (Wide x) (^ x 37)) (case (Nib x) (* (u64 x) 257)) ")
+    (emit t
+      "(case (Drop x) (- (u64 0) (u64 x))))) (fn choose ((x u64) (kind u64)) Step ")
+    (emit t
+      "(when (== kind 0) (return (Wide x))) (when (== kind 1) (return (Drop (i16 x)))) ")
+    (emit t "(when (== kind 2) (return (Nib (u8 x)))) (Empty)) ")
+    (emit t "(fn walk ((rows (mut-slice u64)) (n u64)) unit (uses (write rows)) ")
+    (emit t "(let part (window rows ")
+    (digits t c)
+    (emit t " (+ ")
+    (digits t count)
+    (emit t " (u64 (== n 2))))) (let (mut op) (type Step (Wide ")
+    (digits t seed)
+    (emit t "))) (for i 0 ")
+    (digits t count)
+    (emit t " (let before (score op)) (let word (at part i)) ")
+    (emit t "(set! op (choose (^ word before) (% (+ i ")
+    (digits t (% (/ seed 16) 4))
+    (emit t ") 4))) (when (== n 5) (set! op (Nib (u8 word))) ")
+    (emit t "(set! op (Wide (payload op Wide)))) (when (== i ")
+    (digits t (/ count 2))
+    (emit t
+      ") (set! op (Wide (+ (score op) before)))) (set! (at part i) (+ (score op) word))) ")
+    (emit t "(when (== n 6) (set! (at part (len part)) (score op))) ")
+    (emit t "(when (== n 7) (set! (at part (- n 8)) (score op))) unit) ")
+    (emit t "(fn middle ((rows (mut-slice u64)) (n u64)) unit (uses (write rows)) ")
+    (emit t "(walk (window rows (+ ")
+    (digits t b)
+    (emit t " (u64 (== n 3))) ")
+    (digits t (+ c count))
+    (emit t
+      ") n)) (fn outer ((rows (mut-slice u64)) (n u64)) unit (uses (write rows)) ")
+    (emit t "(middle (window rows (+ ")
+    (digits t a)
+    (emit t " (if (== n 4) 15 0)) ")
+    (digits t (+ b c count))
+    (emit t
+      ") n)) (fn main () u64 (uses linux) (bounds (stack 2048) (heap 0) (steps 32768)) ")
+    (emit t "(spec (ensures (== result 0))) (let (mut words) (type (array u64 16))) ")
+    (for i 0 16
+      (word-init t i (sample (+ seed i) 5)))
+
+    (emit t "(outer (window words 1 14) (argc)) ")
+    (emit t "(assert (== (write 1 (view-as u8 words)) 128)) 0))")
+    (window t.data 0 t.used))
+
+  (fn ribbon-model ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 8192) (heap 128) (steps 1073741824))
+
+    (let words (view-as u64 (mmap 128)))
+    (for i 0 16
+      (set! (at words i) (sample (+ seed i) 5)))
+
+    (let count (+ 1 (% seed 8)))
+    (let start (+ 1 (% (/ seed 8) 3) (% (/ seed 24) 3) (% (/ seed 72) 3)))
+    (let (mut carry) (type u64 (^ seed 37)))
+    (for i 0 count
+      (let index (+ start i))
+      (let word (at words index))
+      (let x (^ word carry))
+      (let kind (% (+ i (/ seed 16)) 4))
+      (let (mut next) (type u64 0x8000000000000001))
+      (when (== kind 0) (set! next (^ x 37)))
+      (when (== kind 1) (set! next (- 0 (widen 6 x))))
+      (when (== kind 2) (set! next (* 257 (% x 256))))
+      (when (== i (/ count 2)) (set! next (^ (+ next carry) 37)))
+      (set! (at words index) (+ word next))
+      (set! carry next))
+
+    (view-as u8 words))
+
   (fn feature-audit ((s (ref Launch)) (file (slice u8)) (clauses (slice u8))) unit
     (uses linux (write s) (read file clauses))
     (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
@@ -1168,7 +1256,10 @@
     (when (enabled mask Tandem)
       (mark " tandem")
       (save (path s "@/move.blade") (move-source seed))
-      (aggregate-trial s "tandem" (tandem-source seed) (tandem-model seed) 1)))
+      (aggregate-trial s "tandem" (tandem-source seed) (tandem-model seed) 1))
+    (when (enabled mask Ribbon)
+      (mark " ribbon")
+      (aggregate-trial s "ribbon" (ribbon-source seed) (ribbon-model seed) 6)))
 
   (fn hex ((value u64)) (slice u8)
     (uses linux)
@@ -1196,6 +1287,8 @@
     (uses (read log))
     (bounds (stack 4096) (steps 1099511627776))
 
+    (let ribbon (find log " ribbon"))
+    (when (< ribbon (len log)) (return (rest log ribbon)))
     (let tandem (find log " tandem"))
     (when (< tandem (len log)) (return (rest log tandem)))
     (let orbit (find log " orbit"))
@@ -1239,6 +1332,8 @@
           (save (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
           (let _ (write-line 2 source)))
 
+        (when (enabled mask Ribbon)
+          (save (path s "@/ribbon.blade") (ribbon-source run.seed)))
         (when (enabled mask Tandem)
           (save (path s "@/move.blade") (move-source run.seed))
           (save (path s "@/tandem.blade") (tandem-source run.seed)))
