@@ -12,7 +12,7 @@ static void verify(size_t start, size_t n) {
         check(flags[pos] == want, "byte class");
     }
     feed(source + start, n);
-    observe(flags + start, n);
+    complete(flags + start, n);
 }
 
 int main(int argc, char **argv) {
@@ -49,12 +49,29 @@ int main(int argc, char **argv) {
                                           misses[j % (sizeof misses - 1)];
         }
     }
+    /* One distinguished byte in the center of a 65-byte window, at
+       each offset modulo 64. Mix arbitrary neighbors with delimiters so
+       the two surrounding classifications need not match. */
+    enum { base = block + windows * 256, probes = 256 * 64 };
+    _Static_assert(base + probes * 256 <= size - block, "scan windows overlap");
+    for (unsigned w = 0; w < probes; ++w) {
+        unsigned char *p = source + base + w * 256 + w % 64;
+        for (unsigned j = 0; j < 67; ++j) p[j] = (unsigned char)random64(&seed);
+        p[32] = hits[w % (sizeof hits - 1)];
+        p[33] = (unsigned char)(w / 64);
+        p[34] = misses[w % (sizeof misses - 1)];
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
         uint32_t range[] = {w % 64, lengths[w / 64 % widths]};
         feed(range, sizeof range);
         verify(block + w * 256 + range[0], range[1] + 2);
+    }
+    for (unsigned w = 0; w < probes; ++w) {
+        uint32_t range[] = {w % 64, 65};
+        feed(range, sizeof range);
+        verify(base + w * 256 + range[0], range[1] + 2);
     }
     finish_cases();
 }

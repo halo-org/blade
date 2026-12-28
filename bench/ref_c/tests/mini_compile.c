@@ -7,7 +7,7 @@ static void exercise(size_t want) {
     run();
     check(length == want, "generated IR length");
     for (size_t i = length; i < sizeof code; ++i) check(code[i] == 0xa5, "code overrun");
-    observe(code, length);
+    complete(code, length);
 }
 
 /* Decode the emitted register-only subset as data. Never execute it. */
@@ -98,6 +98,25 @@ static void constants(void) {
     returns(15, lines / per_function);
 }
 
+/* Exercise decimal zero padding, both register banks, and wrapping
+   products. Each add/sub and xor/xor pair must cancel before the return. */
+static void products(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (int i = 0; i < lines / 10; ++i) {
+        unsigned r = 1 + i % (regs - 1);
+        int digits = 1 + i % 13;
+        int n = snprintf(source + pos, sizeof source - pos,
+            "mov r0 %0*u\nmov r%u %0*u\nmul r0 r%u\nmul r0 r%u\n"
+            "add r0 r%u\nsub r0 r%u\nxor r0 r%u\nxor r0 r%u\nmul r0 r%u\nret\n",
+            digits, x, r, digits, y, r, r, r, r, r, r, r);
+        check(n > 0 && (size_t)n < sizeof source - pos, "product IR overflow");
+        pos += (size_t)n;
+        want += 5 + (r < 5 ? 5 : 6) + 3 * 4 + 4 * 3 + 1;
+    }
+    exercise(want);
+    returns((uint64_t)x * y * y * y, lines / 10);
+}
+
 static void malformed(const char *name) {
     const char *bad = NULL;
     if (!strcmp(name, "branch")) bad = "jmp r0 r1\n";
@@ -105,9 +124,22 @@ static void malformed(const char *name) {
     if (!strcmp(name, "overflow")) bad = "mov r0 4294967296\n";
     if (!strcmp(name, "operand")) bad = "mul r7 r9\n";
     if (!strcmp(name, "newline")) bad = "sub r0 r1 ";
+    if (!strcmp(name, "trailing")) bad = "ret\nret\n";
+    if (!strcmp(name, "crlf")) bad = "add r1 r0\r\n";
+    if (!strcmp(name, "missing")) bad = "mov r2 \n";
+    if (!strcmp(name, "negative")) bad = "mov r3 -1\n";
+    if (!strcmp(name, "padded")) bad = "mov r7 0004294967296\n";
+    if (!strcmp(name, "comma")) bad = "sub r2,r1\n";
+    if (!strcmp(name, "tab")) bad = "mul\tr1 r0\n";
+    if (!strcmp(name, "truncated")) bad = "";
+    if (!strcmp(name, "prefix")) bad = "xor x7 r1\n";
     check(bad != NULL, "unknown error case");
-    for (int i = 0; i < lines - 1; ++i) memcpy(source + 4 * i, "ret\n", 4);
-    strcpy(source + 4 * (lines - 1), bad);
+    int position = lines - 1;
+    if (!strcmp(name, "prefix")) position = 0;
+    if (!strcmp(name, "tab")) position = per_function;
+    if (!strcmp(name, "comma")) position = lines / 2;
+    for (int i = 0; i < position; ++i) memcpy(source + 4 * i, "ret\n", 4);
+    strcpy(source + 4 * position, bad);
     feed(source, sizeof source);
     finish_cases();
     run();
@@ -171,6 +203,10 @@ int main(int argc, char **argv) {
     check(code[length - 1] == 0xc3, "missing final return");
     pressure();
     constants();
+    products(0, 1);
+    products(1, UINT32_MAX);
+    products(0x80000001, 0x7fffffff);
+    products(UINT32_MAX, UINT32_MAX);
     for (int i = 0; i < lines; ++i) memcpy(source + 4 * i, "ret\n", 4);
     source[4 * lines] = 0;
     exercise(lines);
