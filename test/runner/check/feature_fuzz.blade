@@ -202,13 +202,13 @@
       (cmd (slice u8))
       (request (slice u8))
       (expected (slice u8))
-      (wrong-tag bool)) unit
+      (arithmetic-or-tag bool)) unit
     (uses linux (write s totals) (read cmd request expected))
     (bounds (stack 131072) (heap 1048576) (steps 1152921504606846976))
 
     (let portable (>= backend 4))
     (let fail (== (len expected) 0))
-    (let arm-trap (if (and (== backend 4) wrong-tag) (u64 65) (u64 67)))
+    (let arm-trap (if (and (== backend 4) arithmetic-or-tag) (u64 65) (u64 67)))
     (let status (if fail (if portable arm-trap 255) 0))
     (feed s cmd (if portable request (rest request 24)) status)
     (require s (same s.output expected) "generated return and memory mismatch")
@@ -304,9 +304,11 @@
       "required step product overflows u64")
     unit)
 
-  (const Routes (slice u8) "test/blade/fuzz/routes.blade")
-
-  (const RunRoutes (slice u8) "test/blade/fuzz/run_routes.blade")
+  (struct Kernel
+    (name (slice u8))
+    (exports (slice u8))
+    (variants u64)
+    (controls u64))
 
   (fn route-model ((data (mut-slice u32))) (slice u8)
     (uses linux (write data))
@@ -378,16 +380,105 @@
     (set! (at result 0) (^ (at data 1) (u32 (>= lo 0x80000000))))
     (join (view-as u8 result) (view-as u8 data)))
 
+  (fn rotate-model ((x u32) (shift u64)) u32
+    (bounds (stack 128) (steps 512))
+
+    (let factor (<< (u64 1) shift))
+    (u32 (+ (* (u64 x) factor) (/ (u64 x) (/ 0x100000000 factor)))))
+
+  (fn cascade-model ((data (mut-slice u32)) (mode u64) (result (mut-slice u32)))
+    (slice u8)
+    (uses (write data result))
+    (bounds (stack 4096) (steps 1048576))
+
+    (let outer (u64 (at data 0)))
+    (let width (u64 (at data 1)))
+    (let inner (u64 (at data 2)))
+    (let count (u64 (at data 3)))
+    (when (or (> (+ outer width) 8) (> (+ inner count) width)) (return "bounds"))
+    (let (mut state) (type u32 (at data 13)))
+    (let shift (% (u64 (at data 14)) 32))
+    (for i 0 count
+      (let pos (+ 4 outer inner i))
+      (let word (at data pos))
+      (let kind (% word 8))
+      (when (== i (at data 12))
+        (when (!= kind 1) (return "tag"))
+        (set! state (+ state word)))
+      (cond
+        (on (== kind 1) (body (set! state (rotate-model (^ state word) shift))))
+        (on (== kind 2) (body (set! state (+ state (% word 256)))))
+        (on (or (== kind 3) (== kind 4))
+          (body
+            (let d (/ word 8))
+            (when (== d 0) (return (if (== kind 3) "div" "rem")))
+            (let q (/ state d))
+            (set! state (if (== kind 3) q (- state (* q d))))))
+        (body
+          (set! state 0x80000000)))
+      (set!
+        (at data pos)
+        (^ state (rotate-model state (lane-shift mode)) (/ state 32))))
+
+    (set! (at result 0) state)
+    "ok")
+
+  (fn cascade-requests
+    ((s (ref Launch)) (totals (ref Totals)) (backend u64) (cmd (slice u8)) (mode u64))
+    unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 1) 16)
+    (set! (at header 3) 64)
+    (set! (at header 4) 32768)
+    (set! (at header 5) 64)
+    (let file "test/blade/fuzz/cascade.cases")
+    (let (mut rows) (type Cursor (Cursor (load file))))
+    (for i 0 36
+      (let line (split (ref rows) 10))
+      (let (mut row) (type Cursor (Cursor line)))
+      (let (mut data) (type (array u32 16)))
+      (fill (view-as u8 data) (+ i (* 513 mode)))
+      (for j 0 4
+        (set! (at data j) (decimal (next-item (ref row)))))
+
+      (set! (at data 12) (decimal (next-item (ref row))))
+      (set! (at data 4) 0x80000001)
+      (set! (at data 5) 0xfffffffa)
+      (set! (at data 6) 0x8000001b)
+      (set! (at data 7) 0x8000001c)
+      (set! (at data 8) 0)
+      (set! (at data 9) 0xfffffff9)
+      (set! (at data 10) 26)
+      (set! (at data 11) (decimal (next-item (ref row))))
+      (when (== i 0) (set! (at data 14) (lane-shift mode)))
+      (set! (at header 2) (at data 14))
+      (let packet (join (view-as u8 header) (view-as u8 data)))
+      (let (mut result) (type (array u32 1)))
+      (let outcome (cascade-model data mode result))
+      (need (same row.data outcome) line)
+      (let expected
+        (if (same outcome "ok") (join (view-as u8 result) (view-as u8 data)) ""))
+      (run-request s totals backend cmd packet expected (not (same outcome "bounds"))))
+
+    (need (== (len rows.data) 0) file)
+    unit)
+
   (fn kernel-requests
     ((s (ref Launch))
       (totals (ref Totals))
       (backend u64)
       (cmd (slice u8))
       (mode u64)
-      (lanes bool)) unit
-    (uses linux (write s totals) (read cmd))
+      (name (slice u8))) unit
+    (uses linux (write s totals) (read cmd name))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
 
+    (when (same name "cascade") (return (cascade-requests s totals backend cmd mode)))
+    (let lanes (same name "lanes"))
     (let (mut header) (type (array u32 6)))
     (set! (at header 0) 32768)
     (set! (at header 1) (select lanes 32776 32772))
@@ -444,23 +535,20 @@
     ((s (ref Launch))
       (totals (ref Totals))
       (base (slice u8))
-      (lanes bool)
-      (exports (slice u8))
+      (k Kernel)
       (driver (slice u8))) unit
-    (uses linux (write s totals) (read base exports driver))
+    (uses linux (write s totals) (read base k driver))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
 
-    (let file
-      (select lanes "test/blade/negative/lanes.cases"
-        "test/blade/negative/routes.cases"))
+    (let file (join "test/blade/negative/" (join k.name ".cases")))
     (let (mut cases) (type Cursor (Cursor (load file))))
-    (for i 0 (select lanes 24 22)
+    (for i 0 k.controls
       (let (mut row) (type Cursor (Cursor (split (ref cases) 10))))
       (let code (decimal (split (ref row) 124)))
       (let reason (split (ref row) 124))
       (let old (split (ref row) 124))
       (let src (replacement base old row.data))
-      (save (path s "@/bad") (replacement src "(export run)" exports))
+      (save (path s "@/bad") (replacement src "(export run)" k.exports))
       (deny s totals (args "--nonfunc @/bad" driver) code reason)
       (save (path s "@/bad") src)
       (for j 0 2
@@ -474,45 +562,50 @@
     unit)
 
   (fn kernel-checks
-    ((s (ref Launch)) (totals (ref Totals)) (node (slice u8)) (lanes bool)) unit
-    (uses linux (write s totals) (read node))
+    ((s (ref Launch)) (totals (ref Totals)) (node (slice u8)) (k Kernel)) unit
+    (uses linux (write s totals) (read node k))
     (bounds (stack 393216) (heap 536870912) (steps 18446744073709551615))
 
-    (let kernel (select lanes "test/blade/fuzz/lanes.blade" Routes))
-    (let driver (select lanes "test/blade/fuzz/run_lanes.blade" RunRoutes))
-    (let exports (select lanes "(export run Pair)" "(export run Meter)"))
+    (let suffix (join k.name ".blade"))
+    (let kernel (join "test/blade/fuzz/" suffix))
+    (let driver (join "test/blade/fuzz/run_" suffix))
     (canonical s kernel)
     (canonical s driver)
     (let base (load kernel))
     (let host (args node "test/runner/fixtures/targets/target.mjs @/wasm32"))
-    (for mode 0 (select lanes 4 2)
+    (for mode 0 k.variants
       (let (mut src) base)
-      (when lanes
+      (when (same k.name "lanes")
         (let shift (join (number (lane-shift mode)) ")"))
         (set! src (replacement src "(<< n 1)" (join "(<< n " shift)))
         (set! src (replacement src "(>> n 1)" (join "(>> n " shift))))
-      (when (and (not lanes) (== mode 1))
+      (when (same k.name "cascade")
+        (let shift (join (number (lane-shift mode)) ")"))
+        (set! src (replacement src "(rotate state 1)" (join "(rotate state " shift)))
+        (when (>= mode 2)
+          (set! src (replacement src "(Roll 7 u32)" "(Roll 0x40000000 u32)"))))
+      (when (and (same k.name "routes") (== mode 1))
         (set! src (replacement src "(Some 1 u32)" "(Some 257 u32)"))
         (set! src (replacement src "(Err 1 u8)" "(Err 0x40000000 u8)")))
       (save (path s "@/kernel") src)
-      (save (path s "@/native") (replacement src "(export run)" exports))
+      (save (path s "@/native") (replacement src "(export run)" k.exports))
       (for kind 0 4
         (native s totals kind (args "--nonfunc @/native" driver))
         (when (== kind 1)
           (verify-both s "@/program" 0)
           (set! totals.verified (+ totals.verified 2)))
-        (kernel-requests s totals kind "@/program" mode lanes))
+        (kernel-requests s totals kind "@/program" mode k.name))
 
       (target s "arm64" "@/kernel")
       (remove (path s "@/arm"))
       (execute s "@/sim @/arm64 @/arm --count" 0)
-      (kernel-requests s totals 4 "@/arm" mode lanes)
+      (kernel-requests s totals 4 "@/arm" mode k.name)
       (target s "wasm32" "@/kernel")
       (execute s "@/validate @/wasm32" 0)
       (set! totals.verified (+ totals.verified 1))
-      (when (> (len node) 0) (kernel-requests s totals 5 host mode lanes)))
+      (when (> (len node) 0) (kernel-requests s totals 5 host mode k.name)))
 
-    (kernel-controls s totals base lanes exports driver))
+    (kernel-controls s totals base k driver))
 
   (fn feature-fuzz ((s (ref Launch)) (node (slice u8))) unit
     (uses linux (write s) (read node))
@@ -525,16 +618,17 @@
       "build/blade_rel --internal-release test/wasm32_native/validate_wasm.blade"
       "@/validate")
     (row-checks s (ref totals) node)
-    (kernel-checks s (ref totals) node false)
-    (kernel-checks s (ref totals) node true)
+    (kernel-checks s (ref totals) node (Kernel "routes" "(export run Meter)" 2 22))
+    (kernel-checks s (ref totals) node (Kernel "lanes" "(export run Pair)" 4 24))
+    (kernel-checks s (ref totals) node (Kernel "cascade" "(export run)" 4 28))
     (let with-v8 (> (len node) 0))
     (need
       (and
         (== totals.samples 4096)
-        (== totals.runs (select with-v8 616 524))
-        (== totals.verified 178)
-        (== totals.rejected 344)
-        (== totals.traps (select with-v8 432 360))) "generated feature check counts")
+        (== totals.runs (select with-v8 1048 884))
+        (== totals.verified 214)
+        (== totals.rejected 512)
+        (== totals.traps (select with-v8 864 720))) "generated feature check counts")
     (count-field "feature_samples=" totals.samples)
     (count-field "feature_runs=" totals.runs)
     (count-field "feature_verified=" totals.verified)
