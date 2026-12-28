@@ -573,3 +573,26 @@ for (const p of [0, 131068, 131069, 0xffffffff]) {
     assert.deepEqual(contents, expected);
 }
 console.log('single_caller_cases=68 single_caller_traps=2');
+
+// Reuse a source read only within a straight-line region. Even an earlier
+// assignment of the destination matters if it would overwrite the new tee.
+for (const middle of ['', '(set! z 9)', '(store32 0 8 z)', '(set! x (+ x 1))',
+        '(when (== y 0) (return z))']) {
+    const {run, memory} = example('copy-barrier',
+        '(module Test (export run) (import) (linear-memory)' +
+        ' (fn run ((x u32) (y u32) (z u32)) u32 ' + prefix +
+        ' (store32 0 0 x) ' + middle + ' (set! z x) (store32 0 4 y) (return z)))');
+    const data = new Uint32Array(memory.buffer);
+    for (const x of limits) {
+        for (const y of [0, 1]) {
+            const z = x ^ 0xdeadbeef;
+            const early = middle.startsWith('(when') && !y;
+            const answer = early ? z : x + Number(middle.startsWith('(set! x'));
+            data.fill(17);
+            assert.equal(run(x, y, z), answer | 0);
+            assert.deepEqual(data.slice(0, 4), Uint32Array.of(x, early ? 17 : y,
+                middle.startsWith('(store32') ? z : 17, 17));
+        }
+    }
+}
+console.log('copy_barriers=80');

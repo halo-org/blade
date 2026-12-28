@@ -984,3 +984,75 @@ for (const body of [
     '410704400c010b4101', // nothing carried from the inner frame
     '41071a',           // empty fallthrough
 ]) resultBlock(body, false);
+
+// Forward the copies through a commutative tree, never through subtraction
+// or a tee which writes the other operand. record exits both from outside
+// the loop and across the back edge after two nested guards are removed.
+const relaySource = readFileSync(fixture('relays.blade'), 'utf8');
+let relayCases = 0, relayTraps = 0;
+for (const [name, source] of [
+    ['relays', relaySource],
+    ['subtract', relaySource.replace('(& (^ a b) c)', '(- (^ a b) c)')],
+    ['clobber', relaySource.replace('(set! d c)', '(set! a c)').replace('(set! b a)', '(set! b d)')],
+]) {
+    if (name !== 'relays') assert.notEqual(source, relaySource);
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, source);
+    const {host, memory, run, bytes} = portable(file, name, false, true);
+    if (name === 'relays') assert(bytes <= 245, 'copy chain or tail loop grew');
+    const mem = Buffer.from(memory.buffer);
+    for (const [p, out] of [[1, 32], [101, 104], [131056, 131052]]) {
+        for (const x of edges) {
+            for (const n of [0, 1, 2, 5, 7, 8, 0x80000000, 0xffffffff]) {
+                let a = x, b = ~x + n, c = x ^ 0x5a5a5a5a, d = x + 13;
+                const data = wire(a, b, c, d);
+                const input = Buffer.concat([wire(p, n, out, 16, out, 20), data]);
+                mem.fill(0xa5);
+                data.copy(mem, p);
+                const expected = Buffer.from(mem);
+                let mark = n ? n + 10 : 0;
+                if (n < 8) {
+                    for (let j = n; j > 1 && j !== (x & 7); --j) mark = j;
+                }
+                if (n === 0xffffffff) {
+                    wire(mark).copy(expected, out);
+                    compare(host, input, Buffer.alloc(0), 65);
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    ++relayTraps;
+                } else {
+                    for (let i = 0; i < 4; ++i) {
+                        const v = name === 'subtract' ? (a ^ b) - c : (a ^ b) & c;
+                        const next = (d + v) | 0;
+                        if (name === 'clobber') [a, b, c] = [next, d, b];
+                        else [a, b, c, d] = [next, a, b, c];
+                    }
+                    const output = wire(mark, a, b, c, d);
+                    const answer = (a + b) ^ (c - d);
+                    output.copy(expected, out);
+                    compare(host, input, Buffer.concat([wire(answer), output]));
+                    assert.equal(run(p, n, out), answer, name);
+                    ++relayCases;
+                }
+                assert.deepEqual(mem, expected, name + ': partial writes and aliases');
+            }
+        }
+    }
+}
+assert.deepEqual([relayCases, relayTraps], [504, 72]);
+const relayHex = readFileSync(join(dir, 'relays.wasm')).toString('hex');
+execFileSync(validator, [join(dir, 'relays.wasm')]);
+for (const [before, after] of [
+    ['450d002000', '450d012000'], // past the function return
+    ['41014d0d01', '41014d0d02'], // beyond loop and enclosing function
+    ['21010c000b', '21010c020b'], // stale depth on the back edge
+    ['2005220620', '2005227e20'], // no such copy destination
+    ['2003220473', '2003210473'], // set consumes the operand needed by xor
+    ['220473716a', '2204737192'], // not an integer operation
+]) {
+    assert.equal(relayHex.split(before).length, 2);
+    const blob = Buffer.from(relayHex.replace(before, after), 'hex');
+    assert.equal(WebAssembly.validate(blob), false, before);
+    writeFileSync(moduleFile, blob);
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}
+console.log(JSON.stringify({relayCases, relayTraps, relayRejections: 6}));

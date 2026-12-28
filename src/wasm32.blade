@@ -3095,6 +3095,236 @@
     (when site.block (byte o WOp.End))
     site.after)
 
+  (fn commutative-word ((op u8)) bool
+    (bounds (stack 16) (steps 256))
+    (spec
+      (ensures
+        (== result
+          (or
+            (== op WOp.Add)
+            (== op WOp.Multiply)
+            (== op WOp.And)
+            (== op WOp.Or)
+            (== op WOp.Xor)))))
+
+    (or
+      (== op WOp.Add)
+      (== op WOp.Multiply)
+      (== op WOp.And)
+      (== op WOp.Or)
+      (== op WOp.Xor)))
+
+  (fn independent-tee ((b (slice u8)) (i u64) (first u8) (second u8)) bool
+    (uses (read b))
+    (bounds (stack 32) (steps 256))
+    (spec
+      (ensures (implies result (>= (len (old b)) 5))))
+
+    (when (or (< (len b) 5) (> i (- (len b) 5))) (return false))
+    (and
+      (== (at b i) WOp.LocalGet)
+      (< (at b (+ i 1)) 128)
+      (== (at b (+ i 2)) WOp.LocalTee)
+      (< (at b (+ i 3)) 128)
+      (!= (at b (+ i 3)) first)
+      (!= (at b (+ i 3)) second)))
+
+  (fn commute-copy ((b (mut-slice u8)) (source u8) (dest u8)) unit
+    (uses (write b))
+    (bounds (stack 128) (steps 1073741824))
+
+    (when (< (len b) 7) (return unit))
+    (let first (at b 1))
+    (when (>= first 128) (return unit))
+    (let (mut left) (type u64 2))
+    (when (!= first source)
+      (when
+        (or
+          (!= (at b 2) WOp.LocalGet)
+          (!= (at b 3) source)
+          (not (commutative-word (at b 4))))
+        (return unit))
+      (set! left 5))
+    (when (not (independent-tee b left first source)) (return unit))
+    (let (mut end) (type u64 (+ left 4)))
+    (when (!= (at b (+ left 1)) dest)
+      (when
+        (or
+          (not (independent-tee b end first source))
+          (!= (at b (+ end 1)) dest)
+          (not (commutative-word (at b (+ end 4)))))
+        (return unit))
+      (set! end (+ end 5)))
+    (when (or (>= end (len b)) (not (commutative-word (at b end)))) (return unit))
+    (reverse-bytes b 0 left)
+    (reverse-bytes b left end)
+    (reverse-bytes b 0 end))
+
+  (fn tee-copy ((o (ref Buffer)) (low u64) (source u8) (dest u8)) bool
+    (uses (write o))
+    (bounds (stack 280) (steps 549755813888))
+
+    (when (== source dest) (return true))
+    (when (or o.error (> (- o.used low) 256)) (return false))
+    (let b (window o.data low (- o.used low)))
+    (let (mut p) (type u64 0))
+    (let (mut site) (type u64 0))
+    (while (< p (len b))
+      (decreases (- (len b) p))
+      (let op (at b p))
+      (when (< (- op WOp.LocalGet) 3)
+        (when (== op WOp.LocalGet)
+          (commute-copy (window b p (- (len b) p)) source dest))
+        (let key (at b (+ p 1)))
+        (when (or (== key dest) (and (== key source) (!= op WOp.LocalGet)))
+          (set! site 0))
+        (when (and (== key source) (!= op WOp.LocalSet)) (set! site (+ p 2))))
+      (set! p (next-op b p)))
+
+    (when (== site 0) (return false))
+    (emit-immediate o WOp.LocalTee dest)
+    (when o.error (return true))
+    (let tail (- (len b) site))
+    (for i 0 tail
+      (invariant (<= i tail))
+      (let index (- (+ low (len b)) (+ 1 i)))
+      (set! (at o.data (+ index 2)) (at o.data index)))
+
+    (set! (at o.data (+ low site)) WOp.LocalTee)
+    (set! (at o.data (+ low site 1)) dest)
+    true)
+
+  (fn branch-tail ((b (slice u8)) (i u64) (skip u64)) bool
+    (uses (read b))
+    (bounds (stack 216) (steps 1048576))
+
+    (let (mut p) (type u64 (+ i 2)))
+    (let (mut depth) (type u64 0))
+    (for j 0 256
+      (invariant (<= j 256))
+      (when (>= p (len b)) (return false))
+      (let op (at b p))
+      (when (and (== op WOp.Else) (== depth 0)) (return false))
+      (when (< (- op WOp.Block) 3) (set! depth (+ depth 1)))
+      (when (== op WOp.End)
+        (when (== depth 0)
+          (when (>= (+ p 1 skip) (len b)) (return false))
+          (for k 0 skip
+            (invariant (<= k skip))
+            (when (!= (at b (+ p 1 k)) WOp.End) (return false)))
+
+          (let next (at b (+ p 1 skip)))
+          (return (or (== next WOp.End) (== next WOp.Else))))
+        (set! depth (- depth 1)))
+      (set! p (next-op b p)))
+
+    false)
+
+  (const LabelDepth u8 63)
+
+  (const LoopLabel u8 64)
+
+  (const ValueLabel u8 128)
+
+  (fn trim-body ((o (ref Buffer)) (start u64) (results u64)) bool
+    (uses (write o))
+    (bounds (stack 552) (steps 4398046511104))
+
+    (let b (window o.data start (- o.used start)))
+    (set! o.used start)
+    (let (mut p) (type u64 0))
+    (let (mut depth) (type u64 0))
+    (let (mut kept) (type u64 0))
+    (let (mut low) (type u64 o.used))
+    (let (mut prev) (type u64 0))
+    (let (mut labels) (type (array u8 64)))
+    (let (mut gone) (type u64 0))
+    (set! (at labels 0) (choose-word (== results 0) 0 ValueLabel))
+    (while (< p (len b))
+      (decreases (- (len b) p))
+      (let op (at b p))
+      (let (mut q) (type u64 (next-op b p)))
+      (let (mut copy) (type bool true))
+      (when (== op WOp.SimdPrefix) (return false))
+      (cond
+        (on
+          (and
+            (== op WOp.LocalGet)
+            (<= (+ p 4) (len b))
+            (== (at b q) WOp.LocalSet)
+            (< (at b (+ p 1)) 128)
+            (< (at b (+ q 1)) 128)
+            (tee-copy o low (at b (+ p 1)) (at b (+ q 1))))
+          (body
+            (set! copy false)
+            (set! q (+ q 2))))
+        (on
+          (and
+            (== op WOp.If)
+            (== (at b (+ p 1)) EmptyBlock)
+            (<= (+ p 4) (len b))
+            (== results 0)
+            (== (at b (+ p 2)) WOp.Return)
+            (== (at b (+ p 3)) WOp.End))
+          (body
+            (emit-immediate o WOp.BranchIf kept)
+            (set! copy false)
+            (set! q (+ p 4))))
+        (on (< (- op WOp.Block) 3)
+          (body
+            (when (>= depth LabelDepth) (return false))
+            (let (mut skip) (type u64 0))
+            (while (!= (& (at labels (- depth skip)) LoopLabel) 0)
+              (decreases (- depth skip))
+              (set! skip (+ skip 1)))
+
+            (let outer (at labels (- depth skip)))
+            (let cut
+              (and
+                (<= outer LabelDepth)
+                (== op WOp.If)
+                (== (at b (+ p 1)) EmptyBlock)
+                (< (- prev WOp.EqZero) 11)
+                (branch-tail b p skip)))
+            (set! depth (+ depth 1))
+            (set! gone (| (<< gone 1) (u64 cut)))
+            (if cut
+              (body
+                (set! o.used (- o.used 1))
+                (when (!= prev WOp.EqZero)
+                  (byte o (^ prev (choose-word (<= prev WOp.NotEqual) 1 6))))
+                (emit-immediate o WOp.BranchIf (- kept outer))
+                (set! (at labels depth) outer)
+                (set! copy false))
+              (body
+                (set! kept (+ kept 1))
+                (set!
+                  (at labels depth)
+                  (| kept
+                    (choose-word
+                      (== op WOp.Loop) LoopLabel
+                      (choose-word (== (at b (+ p 1)) EmptyBlock) 0 ValueLabel))))))))
+        (on (== op WOp.End)
+          (body
+            (when (> depth 0)
+              (set! copy (== (& gone 1) 0))
+              (set! gone (>> gone 1))
+              (set! kept (- kept (u64 copy)))
+              (set! depth (- depth 1)))))
+        (on (< (- op WOp.Branch) 2)
+          (body
+            (let arg (at b (+ p 1)))
+            (when (> arg depth) (return false))
+            (emit-immediate o op (- kept (& (at labels (- depth arg)) LabelDepth)))
+            (set! copy false)))
+        (body))
+      (when copy (emit-bytes o (window b p (- q p))))
+      (when (< op WOp.Call) (set! low o.used))
+      (set! prev op)
+      (set! p q))
+
+    true)
+
   (fn rewrite-caller
     ((c (ref Wasm)) (o (ref Buffer)) (b (slice u8)) (links (slice WLink)) (j u64)) unit
     (uses (write o) (read c b links))
@@ -3134,6 +3364,8 @@
       (set! site.back1 p)
       (set! p q))
 
+    (when (and (not o.error) (not (trim-body o (+ size SectionReservation) d.results)))
+      (set! o.error true))
     (let count (- peak (at c.procs j arity)))
     (let locals (choose-word (== count 0) 0 (| LocalWordGroup (<< count 8))))
     (close-section o size locals (choose-word (== count 0) 1 3)))
@@ -3144,7 +3376,7 @@
 
     (let out c.out)
     (let n (- out.used start))
-    (when (or (>= n 16384) (< c.count 2)) (return unit))
+    (when (>= n 16384) (return unit))
     (let b (window out.data start n))
     (let (mut links) (type (array WLink 64)))
     (when (not (index-calls c b links)) (return unit))
@@ -3179,7 +3411,6 @@
           (word-types o d.arity)
           (word-types o d.results))))
 
-    (when (== count c.count) (return unit))
     (close-section o ts types 1)
     (emit-immediate o WSection.Functions (+ count 1))
     (byte o count)

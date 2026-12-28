@@ -109,8 +109,8 @@ function edges(name, wasm) {
 }
 
 const byteLimits = {
-    quicksort: 281, sha256: 895, byte_scan: 161, sexpr_parse: 397,
-    btree_ops: 1067, simd_dot: 188, sat_tiny: 675, mini_compile: 429,
+    quicksort: 274, sha256: 883, byte_scan: 161, sexpr_parse: 391,
+    btree_ops: 1066, simd_dot: 188, sat_tiny: 674, mini_compile: 429,
 };
 
 function check(name) {
