@@ -1,0 +1,132 @@
+(module ChoiceProperty
+  (export main)
+  (import Option Result Properties Generators PropertyCli)
+
+  (instance Top Option u8)
+
+  (instance Write Result u8 u8)
+
+  (instance byte-or unwrap-or Top u8)
+
+  (instance stored-or value-or Write u8)
+
+  (fn empty () u64
+    1)
+
+  (fn evolve ((packed u64) (action u64)) u64
+    (when (< action 256)
+      (when (>= packed 0x100000000) (return packed))
+      (return (| (<< packed 8) action)))
+    (when (and (< action 512) (!= packed 1)) (return (>> packed 8)))
+    packed)
+
+  (fn expected ((packed u64) (action u64)) u64
+    (when (< action 256) (return (if (< packed 0x100000000) action (+ 256 action))))
+    (when (== packed 1) (return (+ 256 (& action 255))))
+    (& packed 255))
+
+  (fn snapshot ((packed u64)) u64
+    packed)
+
+  (instance check-stack check-model u64 empty evolve expected snapshot)
+
+  (struct Stack
+    (data (array u8 6))
+    (size u64))
+
+  (fn store ((slot (mut-slice u8)) (value u8)) unit
+    (set! (at slot 0) value)
+    unit)
+
+  (fn push ((s (mut-ref Stack)) (value u8)) Write
+    (when (== s.size 4) (return (Write.Err value)))
+    (store (window (window s.data 1 4) s.size 1) value)
+    (set! s.size (+ s.size 1))
+    (Write.Ok value))
+
+  (fn top ((s (ref Stack))) Top
+    (uses (read s))
+
+    (let used (window (window s.data 1 4) 0 s.size))
+    (when (== (len used) 0) (return (Top.None)))
+    (Top.Some (at used (- (len used) 1))))
+
+  (const PayloadMismatch u64 512)
+
+  (fn step-stack ((s (mut-ref Stack)) (action u64)) u64
+    (let arg (u8 action))
+    (when (< action 256)
+      (let r (push s arg))
+      (match r
+        (case (Write.Ok byte)
+          (when (!= byte (stored-or r 0)) (return PayloadMismatch))
+          (return byte))
+        (case (Write.Err rejected) (return (+ 256 (u64 (stored-or r rejected)))))))
+    (let item (top s))
+    (match item
+      (case (Top.Some value)
+        (when (< action 512) (set! s.size (- s.size 1)))
+        (when (!= value (byte-or item arg)) (return PayloadMismatch))
+        (return value))
+      (case Top.None (return (+ 256 (u64 (byte-or item arg)))))))
+
+  (fn observe-stack ((s (ref Stack))) u64
+    (uses (read s))
+
+    (when (or (!= (at s.data 0) 165) (!= (at s.data 5) 90)) (return 0))
+    (let n (u64 s.size))
+    (assert (<= n 4))
+    (let (mut packed) (type u64 1))
+    (for i 0 n
+      (set! packed (+ (* packed 256) (at s.data (+ i 1)))))
+
+    packed)
+
+  (fn run ((seed u64)) bool
+    (uses linux)
+
+    (let (mut g) (type Generator (Generator seed)))
+    (let (mut actions) (type (array u64 64)))
+    (gen-actions (ref g) actions 3 255)
+    (let (mut s) (type Stack))
+    (let result
+      (handle (check-stack actions)
+        (with Subject (state s)
+          (op init () unit
+            (set! s.size 0)
+            (for i 1 5
+              (set! (at s.data i) 0))
+
+            (set! (at s.data 0) 165)
+            (set! (at s.data 5) 90)
+            unit)
+          (op step ((action u64)) u64
+            (step-stack s action))
+          (op observe () u64
+            (observe-stack s)))))
+    (when result.ok (return true))
+    (report-failure "choices" seed result.expected result.actual)
+    (report-text " initial=empty trace:")
+    (let n (u64 result.count))
+    (assert (<= n 64))
+    (when (== n 0) (report-text " []"))
+    (for i 0 n
+      (let op (at actions i))
+      (let name (select (< op 256) " put " (select (< op 512) " pop " " peek ")))
+      (report-number name (& op 255)))
+
+    (report-text "\n")
+    false)
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (<= result 2)))
+
+    (let args (replay-args))
+    (when (not args.valid) (return 2))
+    (when args.single (return (u64 (not (run args.seed)))))
+    (for seed 1 257
+      (when (not (run seed)) (return 1)))
+
+    0))
