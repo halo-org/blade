@@ -80,15 +80,15 @@ for (const random of [false, true]) {
 }
 console.log(JSON.stringify({cross_cases: cases, cross_bounds_traps: traps}));
 
-function portable(source, name) {
+function portable(source, name, slices = false) {
     const arm = join(dir, name + '-arm64');
     emit(compiler, ['build', '--target=arm64', source], arm);
     const host = arm + '.host';
     rmSync(host, {force: true});
-    execFileSync(simulator, [arm, host]);
+    execFileSync(simulator, slices ? [arm, host, '--slices'] : [arm, host]);
     const blob = compile(source, name);
-    const {run} = factory(blob, ['run'])();
-    return {host, run, bytes: blob.length};
+    const exports = factory(blob, slices ? ['memory', 'run'] : ['run'])();
+    return {host, ...exports, bytes: blob.length};
 }
 
 function scalarTargets(name, main) {
@@ -189,6 +189,20 @@ for (const [kind, before, after] of [
 }
 
 const bad = join(dir, 'rejected-aggregate');
+function rejectPortable(changed, status, armStatus = status) {
+    let checked = 0;
+    writeFileSync(file, changed);
+    for (const target of ['arm64', 'wasm32']) {
+        rmSync(bad, {force: true});
+        const p = spawnSync(compiler, ['build', '--target=' + target, file, '-o', bad]);
+        assert.ifError(p.error);
+        assert.equal(p.status, target === 'arm64' ? armStatus : status, p.stderr.toString());
+        assert(!existsSync(bad));
+        ++checked;
+    }
+    return checked;
+}
+
 let rejections = 0;
 for (const [before, after, status] of [
     ['(at values 1)', '(at values 4)', 6],
@@ -198,14 +212,113 @@ for (const [before, after, status] of [
 ]) {
     const changed = source.replaceAll(before, after);
     assert.notEqual(changed, source);
-    writeFileSync(file, changed);
-    for (const target of ['arm64', 'wasm32']) {
-        rmSync(bad, {force: true});
-        const p = spawnSync(compiler, ['build', '--target=' + target, file, '-o', bad]);
-        assert.ifError(p.error);
-        assert.equal(p.status, status, p.stderr.toString());
-        assert(!existsSync(bad));
-        ++rejections;
-    }
+    rejections += rejectPortable(changed, status);
 }
 console.log(JSON.stringify({aggregate_rejections: rejections, aggregate_bounds_traps: 6}));
+
+let windowCases = 0, windowTraps = 0, windowRejections = 0;
+function probeWindows(name, limit, exe) {
+    const {host, run, memory, bytes} = portable(fixture(name + '.blade'), name, true);
+    assert(bytes <= limit, name + ' grew');
+    const heap = Buffer.from(memory.buffer);
+    return (input, n, capacity, output, answer, status = 67) => {
+        const fault = answer === undefined;
+        const expected = fault ? Buffer.alloc(0) : Buffer.concat([wire(answer), output]);
+        if (exe) compare(exe, input, expected, fault ? 255 : 0);
+        const header = wire(src, n, dst, input.length, dst, output.length, capacity);
+        compare(host, Buffer.concat([header, input]), expected, fault ? status : 0);
+
+        input.copy(heap, src);
+        heap.fill(0, dst, dst + output.length);
+        const after = Buffer.from(heap);
+        output.copy(after, dst);
+        if (fault) {
+            assert.throws(() => run(src, n, dst, capacity), WebAssembly.RuntimeError);
+            ++windowTraps;
+        } else {
+            assert.equal(run(src, n, dst, capacity) >>> 0, answer);
+            ++windowCases;
+        }
+        // No scratch memory, even when a later access traps after some effects.
+        assert.deepEqual(heap, after);
+    };
+}
+
+const windows = fixture('windows.blade'), windowsExe = join(dir, 'windows-native');
+emit(compiler, ['build', '--nonfunc', windows, fixture('native/windows_main.blade')], windowsExe);
+execFileSync(compiler, ['verify', windowsExe]);
+const probeWords = probeWindows('windows', 652, windowsExe);
+const lanes = edges.concat([...edges].reverse());
+function testWindow(start, count, offset, i) {
+    const input = wire(start, count, offset, i, ...lanes);
+    const output = Buffer.alloc(64);
+    let answer;
+    if (start + count <= 16 && offset + count <= 16 && (count ? i < count : i === 0)) {
+        answer = 0;
+        if (count) {
+            const value = (lanes[start + i] ^ count) >>> 0;
+            output.writeUInt32LE(value, 4 * (offset + i));
+            answer = (value | 1) >>> 0;
+        }
+    }
+    probeWords(input, 20, 16, output, answer);
+}
+for (const count of [0, 1, 2, 3, 7, 8, 15, 16]) {
+    for (const start of new Set([0, 16 - count, 17 - count])) {
+        for (const offset of new Set([0, 16 - count, 17 - count])) {
+            for (const i of new Set([0, Math.max(0, count - 1), count])) testWindow(start, count, offset, i);
+        }
+    }
+}
+for (const high of [0x80000000, 0xffffffff]) {
+    testWindow(high, 1, 0, 0);
+    testWindow(1, high, 1, 0);
+    testWindow(0, 1, high, 0);
+    testWindow(0, 1, 0, high);
+    testWindow(16, 0, 16, high);
+}
+
+// A base check must evaluate both bounds exactly once, left to right. The
+// third marker is the RHS: only execute it after checking the destination.
+const probeBytes = probeWindows('byte_windows', 451);
+for (const n of [0, 1, 2, 3, 4]) {
+    for (const capacity of [1, 2, 3]) {
+        const output = Buffer.alloc(3);
+        output[0] = n >= 3 && capacity === 3 ? 27 : 6;
+        const valid = n === 4 && capacity === 3;
+        if (valid) output[2] = 116;
+        probeBytes(Buffer.from('test'), n, capacity, output, valid ? 116 ^ 66 : undefined);
+    }
+}
+
+// Record windows use the declared stride, not the field width. A bad enum
+// tag in the selected record must still trap before updating its destination.
+const probeRecords = probeWindows('record_windows', 349);
+for (const flag of [2, 5, 0, 6]) {
+    for (const value of [99, 0x80000000]) {
+        const input = wire(0, 0, 0, flag, value, 7);
+        const answer = flag === 2 ? value - 7 : flag === 5 ? value + 7 : undefined;
+        probeRecords(input, 2, 2, wire(0, 0, 0, 0, answer, 0), answer, 65);
+        probeRecords(input, 1, 2, Buffer.alloc(24));
+        if (answer !== undefined) probeRecords(input, 2, 1, Buffer.alloc(24));
+    }
+}
+
+const wordSource = readFileSync(windows, 'utf8');
+for (const [before, after, armStatus] of [
+    ['(window data 0 count)', '(window data 0)'],
+    ['(window data 0 count)', '(window data 0 count 0)'],
+    ['(window data 0 count)', '(window start 0 count)'],
+    ['(window data 0 count)', '(window data src count)'],
+    ['(window data 0 count)', '(window data 0 dst)'],
+    ['(window data 0 count)', '(window "abc" 0 count)'],
+    ['(window dst sink', '(window data sink'],
+    ['(window dst 0', '(window src 0'],
+    ['(checked-slices)', '', 7],
+]) {
+    const changed = wordSource.replace(before, after);
+    assert.notEqual(changed, wordSource);
+    windowRejections += rejectPortable(changed, 4, armStatus);
+}
+assert.deepEqual([windowCases, windowTraps, windowRejections], [55, 164, 18]);
+console.log(JSON.stringify({windowCases, windowTraps, windowRejections}));
