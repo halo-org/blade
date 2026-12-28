@@ -1,13 +1,13 @@
 (module Metrics
   (export main)
-  (import Timing Bytes Io FdIo)
+  (import Host NativeHost Bytes Io FdIo)
 
   (struct Cursor
     (data (slice u8)))
 
   (fn require ((ok bool) (reason (slice u8))) unit
     (uses linux (read reason))
-    (bounds (stack 256) (steps 400000000000))
+    (bounds (stack 200) (steps 335007449109))
 
     (when (not ok)
       (let _ (write-line 2 reason))
@@ -16,89 +16,127 @@
 
   (fn text ((s (slice u8))) unit
     (uses linux (read s))
-    (bounds (stack 320) (steps 600000000000))
+    (bounds (stack 232) (steps 502511173660))
 
     (require (write-str 1 s) "metrics: write failed")
     (return unit))
 
   (fn number ((n u64)) unit
     (uses linux)
-    (bounds (stack 320) (steps 600000000000))
+    (bounds (stack 248) (steps 502511174487))
 
     (require (write-u64 1 n) "metrics: write failed")
     (return unit))
 
-  (fn fixed ((n u64) (scale u64)) unit
+  (fn parts ((whole u64) (digits u64)) unit
     (uses linux)
-    (bounds (stack 480) (steps 2000000000000))
+    (bounds (stack 320) (steps 1005022348987))
 
     (let (mut fraction) (type (array u8 7)))
-    (let size (u64-to-dec fraction (+ scale (% n scale))))
+    (let size (u64-to-dec fraction digits))
     (set! (at fraction 0) 46)
-    (number (/ n scale))
+    (number whole)
     (text (window fraction 0 size))
     (return unit))
 
+  (fn fixed ((n u64) (scale u64)) unit
+    (uses linux)
+    (bounds (stack 352) (steps 1005022348998))
+
+    (return (parts (/ n scale) (+ scale (% n scale)))))
+
   (fn speedup ((reference u64) (elapsed u64)) unit
     (uses linux)
-    (bounds (stack 512) (steps 2500000000000))
+    (bounds (stack 400) (steps 1340029831152))
 
     (require (> elapsed 0) "metrics: zero interval")
-    (fixed (/ (+ (* reference 1000) (/ elapsed 2)) elapsed) 1000)
-    (return unit))
+    (let whole (/ reference elapsed))
+    (let remainder (% reference elapsed))
+    (let gap (- elapsed remainder))
+    (let (mut sum) (type u64 (/ elapsed 2)))
+    (let (mut fraction) (type u64 0))
+    (for i 0 1000
+      (invariant (<= i 1000) (<= fraction i))
+      (if (>= sum gap)
+        (body
+          (set! sum (- sum gap))
+          (set! fraction (+ fraction 1)))
+        (body
+          (set! sum (+ sum remainder)))))
+
+    (return (parts (+ whole (/ fraction 1000)) (+ 1000 (% fraction 1000)))))
 
   (fn unsigned ((s (slice u8))) u64
     (uses linux (read s))
-    (bounds (stack 384) (steps 500000000000))
+    (bounds (stack 280) (steps 335007450853))
 
     (let parsed (parse-u64-dec s))
     (require
       (and parsed.ok (or (== (len s) 1) (!= (at s 0) 48))) "metrics: invalid integer")
     (return parsed.value))
 
-  (fn median ((times (mut-slice u64))) u64
-    (uses (write times))
-    (bounds (stack 128) (steps 1000000000000))
+  (fn median ((times (slice u64))) u64
+    (uses (read times))
+    (bounds (stack 112) (steps 805312021))
 
     (let n (len times))
     (assert (> n 0))
-    (for i 1 n
-      (let sample (at times i))
-      (let (mut j) (type u64 i))
-      (while (and (> j 0) (> (at times (- j 1)) sample))
-        (decreases j)
-        (set! (at times j) (at times (- j 1)))
-        (set! j (- j 1)))
+    (assert (<= n 262144))
+    (when (== n 1) (return (at times 0)))
+    (let (mut high) (type u64 0))
+    (for half 0 2
+      (invariant (<= half 2))
+      (let rank (/ (- n half) 2))
+      (let (mut value) (type u64 0))
+      (for bit 0 64
+        (invariant (<= bit 64))
+        (let pivot (| value (<< (u64 1) (- 63 bit))))
+        (let (mut below) (type u64 0))
+        (for i 0 n
+          (invariant (<= i n) (<= below i))
+          (when (< (at times i) pivot) (set! below (+ below 1))))
 
-      (set! (at times j) sample))
+        (when (<= below rank) (set! value pivot)))
 
-    (let low (at times (/ (- n 1) 2)))
-    (let high (at times (/ n 2)))
-    (return (- high (/ (- high low) 2))))
+      (when (!= (% n 2) 0) (return value))
+      (if (== half 0)
+        (body
+          (set! high value))
+        (body
+          (set! high (- high (/ (- high value) 2))))))
+
+    (return high))
 
   (fn intervals ((paired bool) (millis bool)) unit
     (uses linux)
-    (bounds (stack 768) (heap 2097152) (steps 3000000000000000000))
+    (bounds (stack 600) (heap 2097152) (steps 351284960289369841))
 
     (let width (+ 1 (u64 paired)))
     (let first (* 2 width))
     (require (> (argc) first) "metrics: missing intervals")
-    (let n (/ (- (argc) first) width))
+    (let n (u64 (/ (- (argc) first) width)))
+    (require (<= n 262144) "metrics: too many intervals")
+    (assert (<= n 262144))
     (require (== (+ first (* n width)) (argc)) "metrics: missing timestamp")
-    (let times (view-as u64 (mmap (* n 8))))
+    (let storage (mmap 2097152))
+    (require (== (len storage) 2097152) "metrics: allocation failed")
+    (let times (view-as u64 (window storage 0 (* n 8))))
     (let (mut batch) (type u64 1))
     (when paired
       (require (== n (unsigned (argv 3))) "metrics: wrong sample count")
       (set! batch (unsigned (argv 2)))
       (require (> batch 0) "metrics: empty batch"))
     (for i 0 n
+      (invariant (<= i n))
       (let pos (+ first (* i width)))
       (let start (unsigned (argv pos)))
       (let (mut ns) (type u64 start))
       (when paired
         (let end (unsigned (argv (+ pos 1))))
         (require (> end start) "metrics: invalid interval")
-        (set! ns (/ (+ (- end start) (/ batch 2)) batch)))
+        (let duration (- end start))
+        (let rounded (>= (% duration batch) (- batch (/ batch 2))))
+        (set! ns (+ (/ duration batch) (u64 rounded))))
       (require (> ns 0) "metrics: zero interval")
       (set! (at times i) ns))
 
@@ -110,24 +148,34 @@
         (number elapsed)))
     (return unit))
 
-  (fn load ((buf (mut-slice u8))) (slice u8)
+  (fn read-input ((buf (mut-slice u8))) i64
     (uses linux (write buf))
-    (bounds (stack 512) (steps 1000000000000000))
+    (bounds (stack 96) (steps 104857617))
 
     (let (mut pos) (type u64 0))
-    (while (< pos (len buf))
-      (decreases (- (len buf) pos))
+    (for i 0 2097152
+      (invariant (<= i 2097152))
+      (when (== pos (len buf)) (return (i64 pos)))
       (let n (read 0 (window buf pos (- (len buf) pos))))
-      (require (>= n 0) "metrics: read failed")
-      (when (== n 0) (return (window buf 0 pos)))
+      (when (< n 0) (return n))
+      (when (== n 0) (return (i64 pos)))
       (set! pos (+ pos (u64 n))))
 
-    (require false "metrics: oversized input")
-    (return ""))
+    (return (i64 pos)))
+
+  (fn load ((buf (mut-slice u8))) (slice u8)
+    (uses linux (write buf))
+    (bounds (stack 256) (steps 670119755865))
+
+    (assert (<= (len buf) 2097152))
+    (let n (read-input buf))
+    (require (>= n 0) "metrics: read failed")
+    (require (< (u64 n) (len buf)) "metrics: oversized input")
+    (return (window buf 0 (u64 n))))
 
   (fn take ((cursor (ref Cursor)) (sep u8)) (slice u8)
     (uses linux (write cursor))
-    (bounds (stack 512) (steps 600000000000))
+    (bounds (stack 312) (steps 335009218655))
 
     (let data cursor.data)
     (let width (len data))
@@ -139,7 +187,7 @@
 
   (fn nanos ((ms (slice u8))) u64
     (uses linux (read ms))
-    (bounds (stack 768) (steps 2000000000000))
+    (bounds (stack 384) (steps 1340029799963))
 
     (let size (len ms))
     (require (and (>= size 8) (<= size 16)) "metrics: invalid time")
@@ -153,7 +201,7 @@
 
   (fn trial ((line (slice u8)) (name (slice u8)) (checksum (slice u8)) (gcc bool)) u64
     (uses linux (read line name checksum))
-    (bounds (stack 1280) (steps 10000000000000))
+    (bounds (stack 632) (steps 6867684824002))
 
     (let fields (Cursor line))
     (let row (ref fields))
@@ -184,11 +232,14 @@
 
   (fn measure ((samples (ref Cursor)) (times (mut-slice u64)) (gcc bool)) u64
     (uses linux (write samples times))
-    (bounds (stack 1536) (steps 5000000000000000000))
+    (bounds (stack 784) (steps 30874433363588658))
 
     (let name (argv 3))
     (let checksum (argv 4))
-    (for i 0 (len times)
+    (let n-times (len times))
+    (assert (<= n-times 4096))
+    (for i 0 n-times
+      (invariant (<= i n-times))
       (let record (take samples 0))
       (let n (- (len record) 1))
       (require
@@ -199,37 +250,45 @@
 
   (fn label ((name (slice u8))) unit
     (uses linux (read name))
-    (bounds (stack 512) (steps 1000000000000))
+    (bounds (stack 280) (steps 670014910245))
 
-    (require (> (len name) 0) "metrics: missing label")
-    (for i 0 (len name)
+    (let n (len name))
+    (require (> n 0) "metrics: missing label")
+    (let (mut valid) (type bool (< n 256)))
+    (let count (u64 (select valid n (u64 0))))
+    (assert (<= count 255))
+    (for i 0 count
+      (invariant (<= i count))
       (let c (at name i))
-      (require
-        (or
-          (and (>= c 97) (<= c 122))
-          (and (>= c 48) (<= c 57))
-          (== c 95)
-          (== c 43)
-          (== c 46)) "metrics: invalid label"))
+      (when
+        (not
+          (or
+            (and (>= c 97) (<= c 122))
+            (and (>= c 48) (<= c 57))
+            (== c 95)
+            (== c 43)
+            (== c 46)))
+        (set! valid false)))
 
-    (return unit))
+    (return (require valid "metrics: invalid label")))
 
   (fn digest ((hash (slice u8))) unit
     (uses linux (read hash))
-    (bounds (stack 512) (steps 1000000000000))
+    (bounds (stack 256) (steps 670014898803))
 
     (require (== (len hash) 16) "metrics: invalid checksum length")
+    (let (mut valid) (type bool true))
     (for i 0 16
+      (invariant (<= i 16))
       (let c (at hash i))
-      (require
-        (or (and (>= c 97) (<= c 102)) (and (>= c 48) (<= c 57)))
-        "metrics: invalid checksum"))
+      (when (not (or (and (>= c 97) (<= c 102)) (and (>= c 48) (<= c 57))))
+        (set! valid false)))
 
-    (return unit))
+    (return (require valid "metrics: invalid checksum")))
 
   (fn native () unit
     (uses linux)
-    (bounds (stack 2048) (heap 17179869184) (steps 11000000000000000000))
+    (bounds (stack 1160) (heap 2129920) (steps 61762937156486397))
 
     (let trials (unsigned (argv 6)))
     (let compare (equal-bytes (argv 7) "yes"))
@@ -241,9 +300,14 @@
     (label (argv 3))
     (digest (argv 4))
     (require (> (unsigned (argv 5)) 0) "metrics: invalid image size")
-    (let times (view-as u64 (mmap (* trials 8))))
-    (let data (mmap (* trials 512)))
-    (let samples (Cursor (load data)))
+    (assert (<= trials 4096))
+    (let storage (mmap 32768))
+    (let data (mmap 2097152))
+    (require
+      (and (== (len storage) 32768) (== (len data) 2097152))
+      "metrics: allocation failed")
+    (let times (view-as u64 (window storage 0 (* trials 8))))
+    (let samples (Cursor (load (window data 0 (* trials 512)))))
     (let elapsed (measure (ref samples) times false))
     (let (mut reference) (type u64 0))
     (when compare (set! reference (measure (ref samples) times true)))
@@ -266,27 +330,39 @@
     (text "\n")
     (return unit))
 
+  (fn field-width ((data (slice u8))) u64
+    (uses (read data))
+    (bounds (stack 32) (steps 5877))
+    (spec
+      (ensures (<= result 255)))
+
+    (for i 0 255
+      (invariant (<= i 255))
+      (when (or (== i (len data)) (== (at data i) 32)) (return i)))
+
+    (return 255))
+
   (fn next-field ((cursor (ref Cursor))) (slice u8)
     (uses (write cursor))
-    (bounds (stack 128) (steps 1600000))
+    (bounds (stack 120) (steps 5916))
 
     (let data cursor.data)
     (when (== (len data) 0) (return "-"))
-    (let n (find-byte data 32))
+    (let n (field-width data))
     (let next (+ n (u64 (< n (len data)))))
     (set! cursor.data (window data next (- (len data) next)))
     (return (window data 0 n)))
 
   (fn pad ((width u64) (size u64)) unit
     (uses linux)
-    (bounds (stack 448) (steps 700000000000))
+    (bounds (stack 272) (steps 502511173676))
 
     (when (> width size) (text (window "                        " 0 (- width size))))
     (return unit))
 
   (fn right ((width u64) (value (slice u8))) unit
     (uses linux (read value))
-    (bounds (stack 576) (steps 2100000000000))
+    (bounds (stack 304) (steps 1507533521010))
 
     (text " ")
     (pad width (len value))
@@ -300,7 +376,7 @@
 
   (fn ratio ((s (slice u8))) u64
     (uses linux (read s))
-    (bounds (stack 1024) (steps 2000000000000))
+    (bounds (stack 368) (steps 1005022350841))
 
     (require (and (>= (len s) 5) (<= (len s) 20)) "metrics: invalid ratio")
     (let dot (- (len s) 4))
@@ -322,7 +398,7 @@
 
   (fn validate-row ((line (slice u8)) (options Table) (counts (ref Counts))) unit
     (uses linux (read line) (write counts))
-    (bounds (stack 2048) (steps 20000000000000))
+    (bounds (stack 792) (steps 18760529742061))
 
     (let fields (Cursor line))
     (let row (ref fields))
@@ -335,7 +411,10 @@
     (let samples (next-field row))
     (let (mut width) 6)
     (let (mut actual) 1)
-    (for i 0 (len line)
+    (let columns-bytes (len line))
+    (assert (<= columns-bytes 255))
+    (for i 0 columns-bytes
+      (invariant (<= i columns-bytes))
       (when (== (at line i) 32) (set! actual (+ actual 1))))
 
     (let untimed (and (equal-bytes ms "-") (equal-bytes samples "-")))
@@ -345,20 +424,22 @@
     (let native-row (or (equal-bytes section "native") built refused))
     (require (or native-row (not options.compact)) "metrics: expected native row")
     (when (or built refused)
-      (let n (+ counts.passed counts.refused))
+      (let outcomes (u64 (+ counts.passed counts.refused)))
       (require
-        (and (== counts.summaries 0) (< n (len counts.checked)))
+        (and (== counts.summaries 0) (< outcomes (len counts.checked)))
         "metrics: unexpected outcome")
-      (for i 0 n
+      (assert (<= outcomes 7))
+      (for i 0 outcomes
+        (invariant (<= i outcomes))
         (require
           (not (equal-bytes (at counts.checked i name) name))
           "metrics: duplicate outcome"))
 
-      (set! (at counts.checked n) (Outcome name))
+      (set! (at counts.checked outcomes) (Outcome name))
       (when (> counts.raw 0)
         (require
           (and
-            (== counts.raw (+ n 1))
+            (== counts.raw (+ outcomes 1))
             (equal-bytes name counts.name)
             (or refused (equal-bytes hash counts.hash))) "metrics: unpaired result")))
     (when (equal-bytes section "native")
@@ -396,6 +477,7 @@
             (body
               (digest hash)))
           (for i 0 3
+            (invariant (<= i 3))
             (require
               (equal-bytes (next-field row) "-") "metrics: unexpected wasm metric"))
 
@@ -447,17 +529,23 @@
       (require
         (and (== actual width) (== (len row.data) 0)) "metrics: wrong column count")))
 
-  (fn validate ((data (slice u8)) (options Table)) unit
+  (fn validate ((data (slice u8)) (options Table)) u64
     (uses linux (read data))
-    (bounds (stack 3072) (steps 2000000000000000000))
+    (bounds (stack 1128) (steps 156431660191654120))
 
     (let (mut rows) (Cursor data))
     (let (mut checked) (type (array Outcome 8)))
     (let (mut counts) (Counts 0 0 0 0 "" "" checked))
-    (while (> (len rows.data) 0)
-      (decreases (len rows.data))
-      (validate-row (take (ref rows) 10) options (ref counts)))
+    (let (mut count) (type u64 0))
+    (let row-limit (u64 (+ 1 (/ (len data) 8))))
+    (assert (<= row-limit 8192))
+    (for i 0 row-limit
+      (invariant (<= i row-limit))
+      (when (> (len rows.data) 0)
+        (validate-row (take (ref rows) 10) options (ref counts))
+        (set! count (+ count 1))))
 
+    (require (== (len rows.data) 0) "metrics: too many rows")
     (let outcomes (+ counts.passed counts.refused))
     (require
       (or (== counts.raw 0) (== outcomes 0) (== counts.raw outcomes))
@@ -467,11 +555,11 @@
       (require
         (and (== counts.summaries 2) (== outcomes 8))
         "metrics: incomplete checked report"))
-    (return unit))
+    (return count))
 
   (fn table-row ((options Table) (line (slice u8)) (header bool)) unit
     (uses linux (read line))
-    (bounds (stack 1280) (steps 35000000000000))
+    (bounds (stack 528) (steps 18090408078669))
 
     (let fields (Cursor line))
     (let row (ref fields))
@@ -516,13 +604,14 @@
 
   (fn machine-row ((line (slice u8)) (cpu (slice u8)) (json bool) (header bool)) unit
     (uses linux (read line cpu))
-    (bounds (stack 896) (steps 90000000000000))
+    (bounds (stack 360) (steps 49748851445029))
 
     (let fields (Cursor line))
     (let keys (Cursor columns))
     (let fixed (starts-with line "self_compile "))
     (when json (text "\n  {"))
     (for i 0 12
+      (invariant (<= i 12))
       (let key (next-field (ref keys)))
       (let (mut value) (type (slice u8) key))
       (when (not header)
@@ -563,7 +652,7 @@
 
   (fn render () unit
     (uses linux)
-    (bounds (stack 4096) (heap 65536) (steps 3000000000000000000))
+    (bounds (stack 1400) (heap 65536) (steps 719103365742028376))
 
     (let format (argv 2))
     (let cpu (argv 3))
@@ -576,16 +665,19 @@
       (or (or json csv) (or compact (equal-bytes format "table")))
       "metrics: unknown format")
     (let input (mmap 65536))
+    (require (== (len input) 65536) "metrics: allocation failed")
     (let rows (Cursor (load input)))
     (require (> (len rows.data) 0) "metrics: empty report")
     (when (not (equal-bytes cpu "unpinned"))
       (let _ (unsigned cpu)))
     (for i 4 6
+      (invariant (<= i 6) (>= i 4))
       (require
         (or (equal-bytes (argv i) "yes") (equal-bytes (argv i) "no"))
         "metrics: invalid mode"))
 
-    (validate rows.data options)
+    (let count (u64 (validate rows.data options)))
+    (assert (<= count 8192))
     (when json (text "["))
     (when csv (machine-row "" cpu false true))
     (when (not (or csv json))
@@ -596,8 +688,8 @@
       (when compact
         (set! titles "- workload ELF-bytes Blade-ms checksum - - gcc-O3-ms speedup"))
       (table-row options titles true))
-    (while (> (len rows.data) 0)
-      (decreases (len rows.data))
+    (for index 0 count
+      (invariant (<= index count))
       (let line (take (ref rows) 10))
       (if (or csv json)
         (body
@@ -611,14 +703,16 @@
 
   (fn main () u64
     (uses linux)
-    (bounds (stack 16384) (heap 17181966336) (steps 15000000000000000000))
+    (bounds (stack 1488) (heap 6389760) (steps 1483440913604653694))
     (spec
       (ensures
         (<= result 1)
         (implies (and (== result 0) (== (argc) 1)) (printed-monotonic-ns))))
 
     (when (== (argc) 1)
-      (number (now))
+      (let timestamp (linux-ns))
+      (require (!= timestamp ClockFailed) "metrics: clock failed")
+      (number timestamp)
       (text "\n")
       (return 0))
     (let cmd (argv 1))

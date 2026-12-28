@@ -12,12 +12,13 @@ case ${1:-} in
     *)
         case $1 in /*) path=$1 ;; *) path=$caller/$1 ;; esac
         if [ -d "$path" ]; then bin=$path; label_dir=$1
-        else elf=$path; fi
+        elif [ -f "$path" ] && [ -r "$path" ]; then elf=$path
+        else printf 'Cannot read ELF: %s\n' "$1" >&2; exit 2; fi
         shift ;;
 esac
 case $#:${1:-} in 0:|1:--all) ;; *) help_page profile_size 1 >&2 ;; esac
 cc=$bin/blade_rel
-[ -x "$cc" ] || { echo "Run ./bootstrap.sh $label_dir first" >&2; exit 1; }
+[ -f "$cc" ] && [ -x "$cc" ] || { echo "Run ./bootstrap.sh $label_dir first" >&2; exit 1; }
 check_workspace "$bin/profile.XXXXXXXX"
 "$cc" build --nonfunc bench/elf_profile.blade -o "$d/profile"
 "$cc" verify "$d/profile"
