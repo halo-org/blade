@@ -2531,6 +2531,292 @@
         (emit-bytes o (window b i (- end i))))
       (set! i end)))
 
+  (struct WLink
+    (start u64)
+    (end u64)
+    (top u64)
+    (written u64)
+    (zero u64)
+    (caller u64)
+    (index u64)
+    (results u64)
+    (early bool)
+    (expand bool))
+
+  (fn index-calls ((c (ref Wasm)) (b (slice u8)) (links (mut-slice WLink))) bool
+    (uses (read c b) (write links))
+    (bounds (stack 328) (steps 1099511627776))
+
+    (let (mut p) (type u64 0))
+    (for j 0 c.count
+      (let d (ref (at links j)))
+      (let (mut n) (type u64 (at b p)))
+      (when (>= n 128) (set! n (+ (- n 128) (<< (u64 (at b (+ p 1))) 7))))
+      (set! p (after-immediate b p))
+      (set! d.end (+ p n))
+      (let arity (at c.procs j arity))
+      (set! d.top arity)
+      (when (!= (at b p) 0)
+        (set! d.top (+ arity (at b (+ p 1))))
+        (set! p (+ p 2)))
+      (when (> d.top 64) (return false))
+      (set! p (+ p 1))
+      (set! d.start p)
+      (let (mut levels) (type (array u8 64)))
+      (let (mut depth) (type u64 1))
+      (while (< p d.end)
+        (decreases (- d.end p))
+        (let op (at b p))
+        (when (== op WOp.SimdPrefix) (return false))
+        (when (== op WOp.Return) (set! d.early true))
+        (when (== op WOp.Call)
+          (let f (ref (at links (at b (+ p 1)))))
+          (set! f.caller (choose-word (== f.caller 0) (+ j 1) 65)))
+        (when (< (- op WOp.Block) 3)
+          (set! depth (+ depth 1))
+          (when (> depth 64) (return false)))
+        (when (or (== op WOp.End) (== op WOp.Else))
+          (for k arity d.top
+            (when (>= (at levels k) depth) (set! (at levels k) 0)))
+
+          (when (== op WOp.End) (set! depth (- depth 1))))
+        (when (< (- op WOp.LocalGet) 3)
+          (let k (at b (+ p 1)))
+          (when (>= k d.top) (return false))
+          (let bit (<< (u64 1) k))
+          (if (== op WOp.LocalGet)
+            (body
+              (when (and (>= k arity) (== (at levels k) 0))
+                (set! d.zero (| d.zero bit))))
+            (body
+              (set! d.written (| d.written bit))
+              (when (== (at levels k) 0) (set! (at levels k) (u8 depth))))))
+        (set! p (next-op b p))))
+
+    true)
+
+  (struct WCall
+    (base u64)
+    (arity u64)
+    (after u64)
+    (back1 u64)
+    (back2 u64)
+    (back3 u64)
+    (tail bool)
+    (block bool))
+
+  (fn bind-arguments
+    ((o (ref Buffer)) (b (slice u8)) (d WLink) (site WCall) (args (mut-slice u64))) u64
+    (uses (write o args) (read b d site))
+    (bounds (stack 312) (steps 134217728))
+
+    (let (mut p) (type u64 d.start))
+    (let call (- site.after 2))
+    (let fetch
+      (and
+        (== site.arity 2)
+        (or (== (at b site.back1) WOp.Load32) (== (at b site.back1) WOp.Load8))))
+    (let last (choose-word fetch site.back2 site.back1))
+    (let first
+      (choose-word (== site.arity 1) last (choose-word fetch site.back3 site.back2)))
+    (let gets
+      (and
+        (> first 0)
+        (!= site.arity 0)
+        (== (at b last) WOp.LocalGet)
+        (== (at b first) WOp.LocalGet)))
+    (let distinct
+      (or (== site.arity 1) fetch (!= (at b (+ first 1)) (at b (+ last 1)))))
+    (when gets (set! o.used (- o.used (- call first))))
+    (for i 0 site.arity
+      (let k (- site.arity (+ i 1)))
+      (let q (choose-word (== k 0) first last))
+      (let write (!= (& d.written (<< (u64 1) k)) 0))
+      (let src (at b (+ q 1)))
+      (let dead
+        (or site.tail
+          (and (== (at b site.after) WOp.LocalSet) (== (at b (+ site.after 1)) src))))
+      (let load (and fetch (== k 1)))
+      (if (and gets (not load) (or (not write) (and dead distinct)))
+        (body
+          (set! (at args k) src))
+        (body
+          (when gets
+            (local-get o src)
+            (when load (emit-bytes o (window b site.back1 (- call site.back1)))))
+          (set! (at args k) (+ site.base k))
+          (let tee
+            (and
+              (== k 0)
+              (not site.block)
+              (== (at b p) WOp.LocalGet)
+              (== (at b (+ p 1)) 0)))
+          (emit-immediate o (choose-word tee WOp.LocalTee WOp.LocalSet) (+ site.base k))
+          (when tee (set! p (+ p 2))))))
+
+    p)
+
+  (fn inline-body
+    ((o (ref Buffer)) (b (slice u8)) (links (slice WLink)) (id u64) (site WCall)) u64
+    (uses (write o) (read b links site))
+    (bounds (stack 552) (steps 4398046511104))
+
+    (let d (at links id))
+    (let (mut args) (type (array u64 2)))
+    (let (mut p) (type u64 (bind-arguments o b d site args)))
+    (for k site.arity d.top
+      (when (!= (& d.zero (<< (u64 1) k)) 0)
+        (const-word o 0)
+        (emit-immediate o WOp.LocalSet (+ site.base k))))
+
+    (when site.block
+      (emit-immediate o WOp.Block (choose-word (== d.results 0) EmptyBlock WordType)))
+    (let (mut depth) (type u64 0))
+    (while (< (+ p 1) d.end)
+      (decreases (- d.end p))
+      (let op (at b p))
+      (let q (next-op b p))
+      (when (< (- op WOp.Block) 3) (set! depth (+ depth 1)))
+      (when (== op WOp.End) (set! depth (- depth 1)))
+      (cond
+        (on (< (- op WOp.LocalGet) 3)
+          (body
+            (let k (at b (+ p 1)))
+            (let (mut slot) (type u64 (+ site.base k)))
+            (when (< k site.arity) (set! slot (at args k)))
+            (when
+              (and
+                (not site.block)
+                (== op WOp.LocalGet)
+                (== (+ q 1) d.end)
+                (== (at b site.after) WOp.LocalSet)
+                (== slot (at b (+ site.after 1))))
+              (return (+ site.after 2)))
+            (emit-immediate o op slot)))
+        (on (== op WOp.Call)
+          (body
+            (emit-immediate o op (at links (at b (+ p 1)) index))))
+        (on (and site.block (== op WOp.Return))
+          (body
+            (emit-immediate o WOp.Branch depth)))
+        (body
+          (emit-bytes o (window b p (- q p)))))
+      (set! p q))
+
+    (when site.block (byte o WOp.End))
+    site.after)
+
+  (fn rewrite-caller
+    ((c (ref Wasm)) (o (ref Buffer)) (b (slice u8)) (links (slice WLink)) (j u64)) unit
+    (uses (write o) (read c b links))
+    (bounds (stack 896) (steps 281474976710656))
+
+    (let d (at links j))
+    (let size (open-section o 0))
+    (let (mut p) (type u64 d.start))
+    (let (mut site) (type WCall))
+    (set! site.base d.top)
+    (let (mut peak) (type u64 d.top))
+    (while (< p d.end)
+      (decreases (- d.end p))
+      (let (mut q) (type u64 (next-op b p)))
+      (if (== (at b p) WOp.Call)
+        (body
+          (let id (at b (+ p 1)))
+          (let f (at links id))
+          (if f.expand
+            (body
+              (set! site.arity (at c.procs id arity))
+              (set! site.after q)
+              (set! site.tail (== (at c.procs j result) (at c.procs id result)))
+              (for i q d.end
+                (when (!= (at b i) WOp.End) (set! site.tail false)))
+
+              (set! site.block (and f.early (not site.tail)))
+              (set! q (inline-body o b links id site))
+              (when (> (+ f.top d.top) peak) (set! peak (+ f.top d.top))))
+            (body
+              (emit-immediate o WOp.Call f.index))))
+        (body
+          (emit-bytes o (window b p (- q p)))))
+      (set! site.back3 site.back2)
+      (set! site.back2 site.back1)
+      (set! site.back1 p)
+      (set! p q))
+
+    (let count (- peak (at c.procs j arity)))
+    (let locals (choose-word (== count 0) 0 (| LocalWordGroup (<< count 8))))
+    (close-section o size locals (choose-word (== count 0) 1 3)))
+
+  (fn inline-calls ((c (ref Wasm)) (start u64) (exports u64)) unit
+    (uses (write c))
+    (bounds (stack 6008) (steps 1125899906842624))
+
+    (let out c.out)
+    (let n (- out.used start))
+    (when (or (>= n 16384) (< c.count 2)) (return unit))
+    (let b (window out.data start n))
+    (let (mut links) (type (array WLink 64)))
+    (when (not (index-calls c b links)) (return unit))
+    (let (mut count) (type u64 0))
+    (let (mut keep) (type u64 exports))
+    (let (mut sig) (type (array u8 64)))
+    (let (mut types) (type u64 0))
+    (let (mut sink) (type Buffer (Buffer (view-as u8 c.strings) 0 false)))
+    (let o (ref sink))
+    (let ts (open-section o WSection.Types))
+    (for j 0 c.count
+      (let f (ref (at links j)))
+      (let d (at c.procs j))
+      (let caller (- f.caller 1))
+      (when
+        (and
+          (< caller c.count)
+          (> caller j)
+          (== (& keep (<< (u64 1) j)) 0)
+          (<= d.arity 2)
+          (< (+ f.top (at links caller top)) 127))
+        (set! f.expand true)
+        (set! keep (| keep (<< (u64 1) caller))))
+      (set! f.index count)
+      (set! f.results d.results)
+      (when (not f.expand)
+        (set! count (+ count 1))
+        (when (== (at sig d.sig) 0)
+          (set! types (+ types 1))
+          (set! (at sig d.sig) (u8 types))
+          (byte o FunctionType)
+          (word-types o d.arity)
+          (word-types o d.results))))
+
+    (when (== count c.count) (return unit))
+    (close-section o ts types 1)
+    (emit-immediate o WSection.Functions (+ count 1))
+    (byte o count)
+    (for j 0 c.count
+      (when (not (at links j expand)) (byte o (- (at sig (at c.procs j sig)) 1))))
+
+    (le o TwoPageMemory 5)
+    (let names (open-section o WSection.Exports))
+    (le o MemoryExport 8)
+    (byte o 0)
+    (let end (next-node c 2))
+    (for j 3 end
+      (let name (node-text c j))
+      (emit-immediate o BareLEB (len name))
+      (emit-bytes o name)
+      (emit-immediate o 0 (at links (lookup-name c true name) index)))
+
+    (close-section o names (- end 2) 1)
+    (let code (open-section o WSection.Code))
+    (for j 0 c.count
+      (when (not (at links j expand)) (rewrite-caller c o b links j)))
+
+    (close-section o code count 1)
+    (when (and (not o.error) (< (+ o.used 8) out.used))
+      (set! out.used 8)
+      (emit-bytes out (window o.data 0 o.used))))
+
   (fn encode-module ((c (ref Wasm))) u64
     (uses linux (write c))
     (bounds (stack 120936) (steps 144115188075855753))
@@ -2610,6 +2896,8 @@
       (close-section o size locals (choose-word (== count 0) 1 3)))
 
     (close-section o code function-count 1)
+    (when (and c.compact c.linear (not c.checked) (not o.error))
+      (inline-calls c (+ (after-immediate o.data code) 1) seen))
     (when (or (!= c.table 0) (!= bytes 0))
       (let data (open-section o WSection.Data))
       (le o WSeq.ActiveDataAtZero 4)

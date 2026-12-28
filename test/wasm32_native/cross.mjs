@@ -80,7 +80,7 @@ for (const random of [false, true]) {
 }
 console.log(JSON.stringify({cross_cases: cases, cross_bounds_traps: traps}));
 
-function portable(source, name, slices = false) {
+function portable(source, name, slices = false, linear = slices) {
     const arm = join(dir, name + '-arm64');
     const args = ['build', '--target=arm64', source];
     const stage0 = emit(join(dir, 'blade0'), args, arm);
@@ -90,7 +90,7 @@ function portable(source, name, slices = false) {
     rmSync(host, {force: true});
     execFileSync(simulator, slices ? [arm, host, '--slices'] : [arm, host]);
     const blob = compile(source, name);
-    const exports = factory(blob, slices ? ['memory', 'run'] : ['run'])();
+    const exports = factory(blob, linear ? ['memory', 'run'] : ['run'])();
     return {host, ...exports, bytes: blob.length};
 }
 
@@ -599,3 +599,64 @@ for (const [before, after, status] of [
 const weaveCases = windowCases - startCases, weaveTraps = windowTraps - startTraps;
 assert.deepEqual([weaveCases, weaveTraps, weaveRejections], [222, 162, 12]);
 console.log(JSON.stringify({weaveCases, weaveTraps, weaveRejections}));
+
+// Three private callees, including a loop with early exits and two mutable
+// parameters passed the same local. ARM64 keeps calls; compact Wasm inlines.
+const splices = portable(fixture('splices.blade'), 'splices', false, true);
+assert(splices.bytes <= 227, 'spliced helpers grew');
+const raw = Buffer.from(splices.memory.buffer);
+let spliceCases = 0;
+for (const start of [1, 1024, 65533]) {
+    for (const delta of [0, 4, 7, 1024]) {
+        for (const n of [0, 1, 2, 7, 8, 31, 64]) {
+            const end = start + delta, len = 8 * n;
+            raw.fill(0xa5);
+            for (let i = 0; i < n; ++i) {
+                raw.writeUInt32LE(((edges[i & 7] & ~7) | (i & 7)) >>> 0, start + 8 * i);
+                raw.writeUInt32LE((0x80000001 + i * 0x12345) >>> 0, start + 8 * i + 4);
+            }
+            const input = Buffer.concat([wire(start, n, end, len, end, n*4), raw.subarray(start, start+len)]);
+            const expected = Buffer.from(raw);
+            let x = 0x80000001;
+            for (let i = 0; i < n; ++i) {
+                const y = expected.readUInt32LE(start + 8*i);
+                const z = expected.readUInt32LE(start + 8*i + 4);
+                let acc = 0, t = x;
+                for (let j = 0; j < 4; ++j) {
+                    if ((y & 7) === j) { acc ^= y >>> 3; break; }
+                    acc += t << 31;
+                    t = y - (t >>> 5);
+                }
+                x = (x + ((z >>> 17) | (z << 15))) | (z << 7);
+                expected.writeUInt32LE((acc ^ x) >>> 0, end + 4*i);
+            }
+            const answer = (x - ((x & ((x >>> 11) | (x << 21))) << 3)) >>> 0;
+            compare(splices.host, input, Buffer.concat([wire(answer), expected.subarray(end, end+n*4)]));
+            assert.equal(splices.run(start, n, end) >>> 0, answer);
+            assert.deepEqual(raw, expected, 'linear memory outside explicit stores');
+            ++spliceCases;
+        }
+    }
+}
+assert.equal(spliceCases, 84);
+console.log(JSON.stringify({spliceCases, bytes: splices.bytes}));
+
+// A compact non-tail return branches to a typed block. Both validators
+// must check the value at the actual branch, not just at the final end.
+function resultBlock(body, valid) {
+    const header = Buffer.from('0061736d010000000105016000017f030201000707010372756e0000', 'hex');
+    const ops = Buffer.from('00027f' + body + '0b0b', 'hex');
+    const module = Buffer.concat([header, Buffer.from([10, ops.length + 2, 1, ops.length]), ops]);
+    assert.equal(WebAssembly.validate(module), valid, body);
+    writeFileSync(moduleFile, module);
+    assert.equal(spawnSync(validator, [moduleFile]).status, valid ? 0 : 1, body);
+}
+resultBlock('41070c00', true);
+for (const body of [
+    '0c00',             // missing result
+    '4107be0c00',       // f32 instead of i32
+    '41070d00',         // condition consumes the only word
+    '41070c02',         // no such label
+    '410704400c010b4101', // nothing carried from the inner frame
+    '41071a',           // empty fallthrough
+]) resultBlock(body, false);
