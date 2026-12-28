@@ -340,14 +340,26 @@ def quotient_cases(tmp, root):
     print(f'quotient_pairs={runs*len(probes)} counted_loop_runs={runs}')
 
 
+def register_profiles(tmp, root, name, body):
+    fixture = (ROOT / 'test/blade/codegen/register_homes.blade').read_text()
+    source, wide = tmp / (name + '.blade'), tmp / (name + '-wide.blade')
+    wide.write_text('''(module Wide (export) (import)
+      (fn unused () u64 (stack-fuel 1) (bounds (stack 32) (steps 8)) 0))''')
+    source.write_text(fixture[:fixture.index('(fn main ')] + body)
+    dev, rel = root / 'blade1', root / 'blade_rel'
+    for compiler, mode in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
+        for extra in ([], [wide]):
+            out = tmp / (name + '-' + mode + str(len(extra)))
+            run(compiler, mode, source, *extra, '-o', out)
+            for verifier in dev, rel:
+                run(verifier, 'verify', out)
+            yield out
+
+
 def register_cases(tmp, root):
     # Keep the original callees. Exercise the same mutable and immutable
     # bounds with register homes and with the stack-only calling convention.
-    fixture = (ROOT / 'test/blade/codegen/register_homes.blade').read_text()
-    source, wide = tmp / 'homes.blade', tmp / 'wide.blade'
-    wide.write_text('''(module Wide (export) (import)
-      (fn unused () u64 (stack-fuel 1) (bounds (stack 32) (steps 8)) 0))''')
-    source.write_text(fixture[:fixture.index('(fn main ')] + '''
+    body = '''
       (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
         (let (mut src) (type (array u64 384)))
         (let (mut dst) (type (array u64 384)))
@@ -364,7 +376,7 @@ def register_cases(tmp, root):
           (set! (at dst (+ p 3)) (limits x 2 3 4 5 6 7 8 9 limit))
           (set! (at dst (+ p 4)) (u64 (compare (i32 (at src (+ p 4))) (ref r))))
           (set! (at dst (+ p 5)) (forward x)))
-        (assert (== (write 1 dst) 3072)) 0))''')
+        (assert (== (write 1 dst) 3072)) 0))'''
     maximum = (1 << 64) - 1
     values = (0, 2**32 - 1, 2**32, 2**63, maximum - 44, maximum - 43, maximum - 1, maximum)
     low, high = -(2**31), 2**31 - 1
@@ -381,18 +393,79 @@ def register_cases(tmp, root):
                              sum(range(2, n + 4)), total if total >= limit else 0,
                              lo <= v < hi, 18)
         batches.append((data, expected))
-    dev, rel = root / 'blade1', root / 'blade_rel'
     rows = 0
-    for compiler, mode in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
-        for extra in ([], [wide]):
-            out = tmp / ('homes-' + mode + str(len(extra)))
-            run(compiler, mode, source, *extra, '-o', out)
-            for verifier in dev, rel:
-                run(verifier, 'verify', out)
-            for i, (data, expected) in enumerate(batches):
-                assert checked(out, data=data).stdout == expected, (mode, extra, i)
-                rows += 64
+    for out in register_profiles(tmp, root, 'homes', body):
+        for i, (data, expected) in enumerate(batches):
+            assert checked(out, data=data).stdout == expected, (out, i)
+            rows += 64
     print(f'register_home_rows={rows}')
+
+
+def operand_rows(tmp, root):
+    # Both operands update the same counter. Reversing a comparison in the
+    # instruction stream cannot reverse those effects. The nested call on
+    # the right also forces the left value to survive a call boundary.
+    body = '''
+      (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+        (let (mut src) (type (array u64 256)))
+        (let (mut dst) (type (array u64 512)))
+        (let (mut a) (type (array u8 384)))
+        (let (mut c) (type Counter))
+        (assert (== c.n 0))
+        (for i 0 384
+          (assert (== (at a i) 0))
+          (set! (at a i) (u8 (+ (* i 73) 17))))
+        (assert (== (read 0 src) 2048))
+        (for i 0 64
+          (let p (* i 4)) (let q (* i 8))
+          (set! c.n (at src p))
+          (let d (at src (+ p 1)))
+          (set! (at dst q) (u64 (< (tick (ref c)) (- (tick (ref c)) d))))
+          (set! (at dst (+ q 1)) (u64 (>= (tick (ref c)) (- (tick (ref c)) d))))
+          (set! (at dst (+ q 2)) (u64 (> (i32 (tick (ref c))) (i32 (- (tick (ref c)) d)))))
+          (set! (at dst (+ q 3)) (u64 (<= (i32 (tick (ref c))) (i32 (- (tick (ref c)) d)))))
+          (set! (at dst (+ q 4)) (- (tick (ref c)) (tick (ref c))))
+          (set! (at dst (+ q 5)) (narrow a (u32 (at src (+ p 2)))))
+          (set! (at dst (+ q 6)) (wide a (at src (+ p 3))))
+          (set! (at dst (+ q 7)) c.n))
+        (assert (== (write 1 dst) 4096)) 0))'''
+
+    def signed(x):
+        return (x + 2**31) % 2**32 - 2**31
+
+    mask = 2**64-1
+    octets = bytes((i*73+17) & 255 for i in range(384))
+    values = [(x+k) & mask for x in (0, 2**31, 2**32, 2**63) for k in range(-12, 4)]
+    batches = []
+    for d in (0, 1, 2, 2**31-1, 2**31, 2**32, 2**63, mask):
+        data, expected = bytearray(), bytearray()
+        for i, x in enumerate(values):
+            idx = 64*len(batches)+i
+            lo, hi = idx % 257 - 1, 127 + idx % 130
+            data += pack('<4Q', x, d, lo % 2**32, hi)
+            small = octets[lo+1]*256 + octets[lo+128]
+            large = octets[hi-127]*256 + octets[hi+127]
+            expected += pack('<8Q', ((x+1) & mask) < ((x+2-d) & mask),
+                             ((x+3) & mask) >= ((x+4-d) & mask),
+                             signed(x+5) > signed(x+6-d), signed(x+7) <= signed(x+8-d),
+                             mask, small, large, (x+10) & mask)
+        batches.append((data, expected))
+    rows = traps = 0
+    for out in register_profiles(tmp, root, 'ordered', body):
+        for data, expected in batches:
+            assert checked(out, data=data).stdout == expected, out
+            rows += 64
+        for item in (0, 63):
+            for col, bad in [(2, (256, 382, 383, 2**32-128, 2**32-2)),
+                             (3, (126, 257, 2**64-127, mask))]:
+                for value in bad:
+                    altered = bytearray(batches[0][0])
+                    at = (4*item+col)*8
+                    altered[at:at+8] = pack('<Q', value)
+                    assert not checked(out, data=altered, status=255).stdout
+                    traps += 1
+    assert (rows, traps) == (3072, 108)
+    print(f'ordered_operand_rows={rows} index_traps={traps}')
 
 
 def expression_cases(tmp, compiler):
@@ -813,6 +886,7 @@ def test_bootstrap(samples=1):
         encoding_cases(tmp, root)
         quotient_cases(tmp, root)
         register_cases(tmp, root)
+        operand_rows(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')

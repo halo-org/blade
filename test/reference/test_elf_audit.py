@@ -228,6 +228,54 @@ def segment_boundaries(tmp):
     print(f'page_rejections={rejected} data_mismatches=4')
 
 
+def load_pairs(tmp):
+    # A fourth mapping can be disjoint in file offsets but overlap an
+    # existing virtual page, or vice versa. Keep offset congruence valid
+    # in both cases. Swap the table order to test both interval directions.
+    path = tmp/'load-pairs'
+    page = 4096
+    accepted = rejected = 0
+
+    def layout(first, flags, off, va, memory):
+        data = multi_rx() + bytes(page)
+        struct.pack_into('<H', data, 56, 4)
+        header = struct.pack('<II6Q', 1, flags, off, va, 0, 1, memory, page)
+        if first:
+            data[64+56:64+4*56] = data[64:64+3*56]
+        at = 64 if first else 64+3*56
+        data[at:at+56] = header
+        path.write_bytes(data)
+        return data
+
+    for first in (False, True):
+        # A one-byte executable mapping immediately after the last RX
+        # range is legal. Moving into any of its six bytes is not.
+        data = layout(first, 5, 3*page+6, 0x405006, 1)
+        check_report(data, audit(path), 16)
+        accepted += 1
+        for byte in range(6):
+            layout(first, 5, 3*page+byte, 0x405000+byte, 1)
+            audit(path, error='elf')
+            rejected += 1
+        for byte in (0, 1, 6, 127, 2048, 4094, 4095):
+            off = 4*page+byte
+            # Only the zero-fill tail would overlap the first RX page.
+            data = layout(first, 6, off, 0x400000+byte, page-byte)
+            check_report(data, audit(path), 16)
+            accepted += 1
+            layout(first, 6, off, 0x400000+byte, page-byte+1)
+            audit(path, error='elf')
+            rejected += 1
+            # The active or unused portion of any RX page is reserved.
+            for va in (0x401000, 0x402000, 0x403000):
+                for flags in (4, 5, 6):
+                    layout(first, flags, off, va+byte, 1)
+                    audit(path, error='elf')
+                    rejected += 1
+    assert (accepted, rejected) == (16, 152)
+    print(f'load_pair_controls={accepted} load_pair_rejections={rejected}')
+
+
 def translation_pair(tmp):
     # Separate BTV1 witnesses carry an exact ELF copy, not the native
     # BLADETV1 footer understood by the independent structural verifier.
@@ -416,6 +464,7 @@ if __name__ == '__main__':
         exact, expected = fixtures()
         translation_pair(tmp)
         segment_boundaries(tmp)
+        load_pairs(tmp)
         compact_indices(tmp)
         integrity(tmp, seeds(tmp))
         print(f'native_peaks={exact + 3} stack_exact_pct={100*(exact+3)/(expected+3):.2f}')
