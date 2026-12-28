@@ -16,20 +16,42 @@ static void check(int ok, const char *what) {
         exit(1);
     }
 }
+static void record_rejection(const char *name, size_t length) {
+    ++rejected;
+    if (directory) {
+        char path[1024];
+        int size = snprintf(path,sizeof path,"%s/%s",directory,name);
+        check(size > 0 && (size_t)size < sizeof path,name);
+        FILE *f = fopen(path,"wbx");
+        check(f && fwrite(file,1,length,f) == length && !fclose(f),name);
+    }
+}
 static void control(const char *name) {
     Native out;
     check(audit_native(&image,&out) == !name,name ? name : "valid native control");
-    if (name) {
-        ++rejected;
-        if (directory) {
-            char path[1024];
-            int size = snprintf(path,sizeof path,"%s/%s",directory,name);
-            check(size > 0 && (size_t)size < sizeof path,name);
-            FILE *f = fopen(path,"wbx");
-            check(f && fwrite(file,1,image.length,f) == image.length && !fclose(f),name);
-        }
-    }
+    if (name) record_rejection(name,image.length);
 }
+
+/* Model a short read of a small compiler product at each byte after
+   the program header. The declared load covers the whole file, including
+   the frame table. No instruction or length field is rewritten. */
+static unsigned short_reads(const char *path, size_t length) {
+    const char *base = strrchr(path,'/');
+    base = base ? base+1 : path;
+    if (strcmp(base,"specialize.elf") && strcmp(base,"meter.elf") && strcmp(base,"loops.elf"))
+        return 0;
+    check(length > 120 && image.count == 1 && image.rx[0].size == length,base);
+    for (size_t n = 120; n < length; ++n) {
+        char name[64];
+        int size = snprintf(name,sizeof name,"incomplete-%s-%zu",base,n);
+        check(size > 0 && (size_t)size < sizeof name,base);
+        check(!parse(&image,file,n),name);
+        record_rejection(name,n);
+    }
+    check(parse(&image,file,length),base);
+    return (unsigned)(length-120);
+}
+
 static void change(const char *name, size_t at, const uint8_t *bytes, unsigned n) {
     uint8_t original[16];
     check(at >= 120 && at < image.length && n <= sizeof original && n <= image.length-at,name);
@@ -784,7 +806,7 @@ static void compact(size_t table, uint64_t peak) {
 int main(int argc, char **argv) {
     check(argc >= 44,"expected directory or -, compilers, examples, CT cases and benchmarks");
     if (strcmp(argv[1],"-")) directory = argv[1];
-    unsigned frames = 0, ops = 0, small = 0;
+    unsigned frames = 0, ops = 0, small = 0, incomplete = 0;
     for (int i = 2; i < argc; ++i) {
         FILE *f = fopen(argv[i],"rb");
         check(f != NULL,argv[i]);
@@ -801,14 +823,20 @@ int main(int argc, char **argv) {
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
         encoded(argv[i],table);
+        incomplete += short_reads(argv[i],n);
         Native again;
-        check(audit_native(&image,&again) && again.peak == out.peak,argv[i]);
+        check(audit_native(&image,&again) && again.peak == out.peak &&
+              again.frames == out.frames && again.entry == out.entry &&
+              again.calls == out.calls && again.branches == out.branches &&
+              again.instructions == out.instructions && again.compact == out.compact,argv[i]);
         frames += out.frames;
         ops += out.instructions;
         small += out.compact;
     }
     check(exercised == 16,"missing native instruction controls");
-    check(rejected >= 3000,"native structural coverage");
+    check(rejected >= 3000+incomplete,"native structural coverage");
+    check(incomplete >= 1000 && rejected >= 4500,"native short reads");
+    printf("native_short_reads=%u\n",incomplete);
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;
