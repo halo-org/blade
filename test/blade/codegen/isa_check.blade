@@ -131,10 +131,18 @@
     (let o (ref s.out))
     (let (mut want) (type u64 x))
     (when (== s.control group) (set! want (^ x 1)))
-    (imm o 11 want)
-    (byte o (+ 76 (>> reg 3)))
-    (byte o 57)
-    (byte o (+ 216 (& reg 7)))
+    (if (< (+ want 2147483648) 4294967296)
+      (body
+        (let small (< (+ want 128) 256))
+        (byte o (+ 72 (>> reg 3)))
+        (byte o (select small 0x83 0x81))
+        (byte o (+ 248 (& reg 7)))
+        (le o want (select small 1 4)))
+      (body
+        (imm o 11 want)
+        (byte o (+ 76 (>> reg 3)))
+        (byte o 57)
+        (byte o (+ 216 (& reg 7)))))
     (le o 0x850f 2)
     (disp o (+ s.fail (* 7 group)))
     (le o 0xc4ff49 3)
@@ -446,6 +454,121 @@
 
     (return unit))
 
+  (fn negate-if ((x u64) (negative bool)) u64
+    (bounds (stack 64) (steps 32))
+
+    (return (select negative (- 0 x) x)))
+
+  (fn quotient ((s (ref Suite)) (x u64) (y u64) (width u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 524288))
+
+    (let o (ref s.out))
+    (let sign (<< 1 (- width 1)))
+    (let mask (>> 0xffffffffffffffff (- 64 width)))
+    (let a (& x mask))
+    (let b (& y mask))
+    (when (or (== b 0) (and (== a sign) (== b mask))) (return unit))
+    (let left (& (negate-if a (>= a sign)) mask))
+    (let right (& (negate-if b (>= b sign)) mask))
+    (let q (& (negate-if (/ left right) (!= (>= a sign) (>= b sign))) mask))
+    (let r (& (negate-if (% left right) (>= a sign)) mask))
+    (let canary 0xdbe48631a7952cf0)
+    (imm o 0 x)
+    (imm o 2 canary)
+    (imm o 9 y)
+    (if (== width 8)
+      (body
+        (le o 0xf9f6419866 5)
+        (expect s 0 (| (& x 0xffffffffffff0000) (| q (<< r 8))) 1)
+        (expect s 2 canary 3))
+      (body
+        (when (== width 16) (byte o 0x66))
+        (when (== width 64) (byte o 0x48))
+        (byte o 0x99)
+        (when (== width 16) (byte o 0x66))
+        (byte o (select (== width 64) 0x49 0x41))
+        (le o 0xf9f7 2)
+        (let high (select (== width 16) 0xffffffffffff0000 0))
+        (expect s 0 (| (& x high) q) 1)
+        (expect s 2 (| (& canary high) r) 3)))
+    (return (expect s 9 y 11)))
+
+  (fn condition ((x u64) (y u64) (code u64)) u64
+    (bounds (stack 2048) (steps 16384))
+
+    (let diff (- x y))
+    (let test (>> code 1))
+    (let odd (& code 1))
+    (when (== test 0) (return (^ odd (>> (& (^ x y) (^ x diff)) 63))))
+    (when (== test 1) (return (^ odd (bit (< x y)))))
+    (when (== test 2) (return (^ odd (bit (== x y)))))
+    (when (== test 3) (return (^ odd (bit (<= x y)))))
+    (when (== test 4) (return (^ odd (>> diff 63))))
+    (when (== test 5) (return (^ odd (& (>> (szp diff) 2) 1))))
+    (let bias 0x8000000000000000)
+    (let a (^ x bias))
+    (let b (^ y bias))
+    (return (^ odd (bit (select (== test 6) (< a b) (<= a b))))))
+
+  (fn conditions ((s (ref Suite)) (x u64) (y u64) (kind u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 8388608))
+
+    (let o (ref s.out))
+    (imm o 8 x)
+    (imm o 9 y)
+    (for half 0 2
+      (le o 0xc8394d 3)
+      (let (mut packed) (type u64 0))
+      (for lane 0 8
+        (let code (+ (* 8 half) lane))
+        (le o (+ 0x45900f (<< code 8)) 3)
+        (byte o (+ 192 code))
+        (set! packed (| packed (<< (condition x y code) (* 8 lane)))))
+
+      (le o 0x558b4c 3)
+      (byte o (+ 192 (* 8 half)))
+      (expect s 10 packed 13))
+
+    (for code 0 16
+      (le o 0xc8394dc2894d 6)
+      (when (== kind 0) (byte o 0x66))
+      (byte o (select (== kind 2) 0x4d 0x45))
+      (le o (+ 0xd1400f (<< code 8)) 3)
+      (let take (== (condition x y code) 1))
+      (let value (select take y x))
+      (let (mut want) (type u64 value))
+      (when (== kind 0) (set! want (| (& x 0xffffffffffff0000) (& value 0xffff))))
+      (when (== kind 1) (set! want (& value 0xffffffff)))
+      (expect s 10 want 11))
+
+    (return unit))
+
+  (fn funnel ((s (ref Suite)) (x u64) (y u64) (width u64)) unit
+    (uses (write s))
+    (bounds (stack 16384) (steps 16777216))
+
+    (let o (ref s.out))
+    (let mask (>> 0xffffffffffffffff (- 64 width)))
+    (let a (& x mask))
+    (let b (& y mask))
+    (imm o 9 y)
+    (for n 0 64
+      (let shift (& n (- width 1)))
+      (let back (& (- width shift) (- width 1)))
+      (let other (select (== shift 0) (u64 0) b))
+      (for direction 0 2
+        (imm o 8 x)
+        (byte o (select (== width 64) 0x4d 0x45))
+        (le o (+ 0xc8a40f (<< direction 11)) 3)
+        (byte o (+ n 192))
+        (let left (| (<< a shift) (>> other back)))
+        (let right (| (>> a shift) (<< other back)))
+        (expect s 8 (& mask (select (== direction 0) left right)) 7)))
+
+    (return unit))
+
   (fn exercise ((s (ref Suite)) (pc (slice u64)) (xs (slice u64))) unit
     (uses (write s) (read pc xs))
     (bounds (stack 32768) (steps 99999999999))
@@ -454,12 +577,17 @@
     (for i 0 (len xs)
       (let x (at xs i))
       (let span (select (< i 16) (u64 16) (len xs)))
-      (shuffle-cases s x (at xs (% (+ i 7) span)))
+      (let hi (at xs (% (+ i 7) span)))
+      (shuffle-cases s x hi)
+      (funnel s x hi 32)
+      (funnel s x hi 64)
       (for index 0 128
         (bit-case s x index))
 
       (for j 0 (len xs)
+        (conditions s x (at xs j) (% (+ i j) 3))
         (for k 0 4
+          (quotient s x (at xs j) (<< 8 k))
           (for cin 0 2
             (carry-case s x (at xs j) (<< 8 k) false cin)
             (carry-case s x (at xs j) (<< 8 k) true cin))))
