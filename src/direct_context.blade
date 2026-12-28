@@ -744,30 +744,65 @@
 
     (at (view-as u64 (window bytes start 8)) 0))
 
+  (fn fold-word ((key u64) (word u64)) u64
+    (bounds (stack 16) (steps 7))
+
+    (return (+ (* key 33) word)))
+
   (fn long-key ((src (slice u8)) (start u64) (n u64)) u64
     (uses (read src))
-    (bounds (stack 144) (steps 8388624))
+    (bounds (stack 144) (steps 7340052))
 
     (let (mut key) (type u64 0))
     (let chunks (u64 (>> (- n 1) 3)))
     (assert (<= chunks 262143))
     (for j 0 chunks
       (invariant (<= j chunks))
-      (set! key (+ (* key 33) (load-u64-le src (+ start (* j 8))))))
+      (set! key (fold-word key (at (view-as u64 (window src start n)) j))))
 
-    (+ (* key 33) (load-u64-le src (- (+ start n) 8))))
+    (fold-word key (at (view-as u64 (window src (- (+ start n) 8) 8)) 0)))
+
+  (fn long-name ((n u64)) bool
+    (bounds (stack 16) (steps 5))
+    (spec
+      (ensures (== result (old (>= n 9)))))
+
+    (return (>= n 9)))
+
+  (fn name-slot ((hash u64)) u64
+    (bounds (stack 16) (steps 5))
+    (spec
+      (ensures (== result (old (>> hash 51)))))
+
+    (return (>> hash 51)))
+
+  (fn name-stride ((hash u64)) u64
+    (bounds (stack 24) (steps 9))
+    (spec
+      (ensures (== result (old (+ 0x2001 (& (>> hash 32) 0x1ffe))))))
+
+    (return (+ 0x2001 (& (>> hash 32) 0x1ffe))))
+
+  (fn process-name ((n u64) (key u64)) bool
+    (bounds (stack 24) (steps 13))
+    (spec
+      (ensures (== result (and (== n 4) (or (== key ArgcKeyLE) (== key ArgvKeyLE))))))
+
+    (return (and (== n 4) (or (== key ArgcKeyLE) (== key ArgvKeyLE)))))
 
   (fn intern ((c (ref Driver)) (i u64) (start u64) (n u64)) u64
     (uses (write c))
-    (bounds (stack 1128) (steps 4318053681210))
+    (bounds (stack 1128) (steps 4318052894806))
     (spec
       (ensures
         (implies (!= result 0) (equal (word c result) (window c.source start n)))))
 
     (let (mut key) (type u64 0))
-    (if (<= n 8)
+    (if (long-name n)
       (body
-        (if (and (> n 0) (<= (+ start 8) (len c.source)))
+        (set! key (long-key c.source start n)))
+      (body
+        (if (and (!= n 0) (<= (+ start 8) (len c.source)))
           (body
             (set! key
               (& (load-u64-le c.source start) (>> 0xffffffffffffffff (* (- 8 n) 8)))))
@@ -775,29 +810,26 @@
             (assert (<= n 8))
             (for j 0 n
               (invariant (<= j n))
-              (set! key (| key (<< (u64 (at c.source (+ start j))) (* j 8))))))))
-      (body
-        (set! key (long-key c.source start n))))
+              (set! key (| key (<< (u64 (at c.source (+ start j))) (* j 8)))))))))
     (let hash (* key 0x9e3779b97f4a7c15))
-    (let (mut slot) (type u64 (>> hash 51)))
+    (let stride (name-stride hash))
+    (let (mut slot) (type u64 (name-slot hash)))
     (for j 0 65536
-      (invariant (< slot 65536))
+      (invariant (< slot 65536) (<= j 65536))
       (let row (ref (at c.names slot)))
       (when (== row.id 0)
         (when (== i 0) (return 0))
         (set! row.id i)
         (set! row.size n)
         (set! row.key key)
-        (when (and (== n 4) (or (== key ArgcKeyLE) (== key ArgvKeyLE)))
-          (set! c.process-args true))
+        (when (process-name n key) (set! c.process-args true))
         (when (and (== n 4) (== key UnitKeyLE)) (set! c.unit-name i))
         (return i))
       (when (and (== key row.key) (== row.size n))
-        (when (<= n 8) (return row.id))
+        (when (not (long-name n)) (return row.id))
         (let previous (u64 (at c.nodes row.id start)))
         (when (equal (window c.source start n) (window c.source previous n))
           (return row.id)))
-      (let stride (| 0x2001 (& (>> hash 32) 0x1fff)))
       (set! slot (& (+ slot stride) 65535)))
 
     (die c i 10)
@@ -952,7 +984,7 @@
 
   (fn number ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1104) (steps 664729587342))
+    (bounds (stack 1104) (steps 664721198734))
     (spec
       (ensures
         (== result
@@ -977,12 +1009,8 @@
       (set! first (+ first 2)))
     (for i first end
       (invariant (<= i end))
-      (let (mut digit) (u64 (at src i)))
-      (if (> digit 57)
-        (body
-          (set! digit (- (| digit 32) 87)))
-        (body
-          (set! digit (- digit 48))))
+      (let (mut digit) (- (u64 (at src i)) 48))
+      (when (> digit 9) (set! digit (- (| digit 32) 39)))
       (when
         (and
           (>= value 0x1000000000000000)
@@ -1255,9 +1283,16 @@
     (when (== (kind c site) Tok.Field) (return (owner c site)))
     (return (lexical-owner c)))
 
+  (fn primitive-element ((t u64)) bool
+    (bounds (stack 24) (steps 6))
+    (spec
+      (ensures (== result (old (== t (u8 t))))))
+
+    (return (== t (u8 t))))
+
   (fn representation ((c (ref Driver)) (site u64) (ty u64)) unit
     (uses (read c))
-    (bounds (stack 760) (steps 156291090))
+    (bounds (stack 760) (steps 156291086))
     (spec
       (ensures
         (implies
@@ -1272,11 +1307,11 @@
                   (select (published c d) 0 (owner c d))) 0
                 (representation-owner c site)))))))
 
-    (let t (elem ty))
-    (when (< t 256) (return unit))
+    (let t (& ty 0xfffff))
+    (when (primitive-element t) (return unit))
     (let d (- t 256))
     (let (mut authority) (type u64 0))
-    (if (== (kind c d) Tok.Struct)
+    (if (== (at c.nodes d kind) Tok.Struct)
       (body
         (set! authority (record-authority c d)))
       (body
@@ -1289,15 +1324,15 @@
 
   (fn fresh-storage ((c (ref Driver)) (site u64) (ty u64)) unit
     (uses (read c))
-    (bounds (stack 816) (steps 307339133))
+    (bounds (stack 816) (steps 307339130))
     (spec
       (ensures
         (or
           (< (elem ty) 256)
           (one-of (at c.nodes (- (elem ty) 256) flat) 0 (lexical-owner c)))))
 
-    (let t (elem ty))
-    (when (< t 256) (return unit))
+    (let t (& ty 0xfffff))
+    (when (primitive-element t) (return unit))
     (representation c site ty)
     (let required (at c.nodes (- t 256) flat))
     (when (and (!= required 0) (!= required (lexical-owner c)))
@@ -1325,15 +1360,15 @@
 
   (fn payload-align ((c (ref Driver)) (ty u64)) u64
     (uses (read c))
-    (bounds (stack 1216) (steps 1994188762382))
+    (bounds (stack 1216) (steps 1994163596587))
     (spec
       (ensures (implies (descriptor ty) (one-of result 0 8))))
 
     (let t (elem ty))
     (when (or (== (shape ty) 1) (> (shape ty) 4)) (return 0))
-    (when (and (>= t 10) (and (< t 256) (!= t 13))) (return 0))
+    (when (and (>= t 10) (and (primitive-element t) (!= t 13))) (return 0))
     (when (descriptor ty) (return 8))
-    (when (>= t 256)
+    (when (not (primitive-element t))
       (when (!= (kind c (- t 256)) Tok.Struct) (return 0))
       (return (number c (- t 252))))
     (return (type-width c t)))
@@ -1401,7 +1436,7 @@
 
   (fn wrap-type ((c (ref Driver)) (id u64) (item u64)) u64
     (uses (read c))
-    (bounds (stack 1152) (steps 2658683468275))
+    (bounds (stack 1152) (steps 2658666691059))
 
     (let k (kind c id))
     (when (or (== item 0) (!= (shape item) 0)) (die c id 16))
@@ -1418,7 +1453,7 @@
 
   (fn resolve-type ((c (ref Driver)) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1208) (steps 4031935227103))
+    (bounds (stack 1208) (steps 4031918449887))
     (spec
       (ensures (and (<= (shape result) 5) (< (elem result) (+ 256 (len c.nodes))))))
 
@@ -1443,23 +1478,29 @@
     (when (!= (at c.nodes i kind) Tok.Name) (die c i 18))
     (return i))
 
-  (fn scalar-width ((c (ref Driver)) (t u64)) u64
-    (uses (read c))
-    (bounds (stack 1136) (steps 664729587417))
+  (fn primitive-width ((t u64)) u64
+    (bounds (stack 16) (steps 40))
+    (spec
+      (ensures (>= result 1) (<= result 8)))
 
-    (when (>= t 256)
-      (when (== (kind c (- t 256)) Tok.Enum) (return (>> (at c.pc (- t 256)) 8)))
-      (return (number c (- t 253))))
     (when (or (<= t ValueType.U8) (== t ValueType.I8)) (return 1))
     (when (or (== t ValueType.U16) (== t ValueType.I16)) (return 2))
     (when (or (== t ValueType.U32) (== t ValueType.I32) (== t Primitive.F32))
       (return 4))
     (return 8))
 
+  (fn scalar-width ((c (ref Driver)) (t u64)) u64
+    (uses (read c))
+    (bounds (stack 1136) (steps 664721198818))
+
+    (when (primitive-element t) (return (primitive-width t)))
+    (when (== (kind c (- t 256)) Tok.Enum) (return (>> (at c.pc (- t 256)) 8)))
+    (return (number c (- t 253))))
+
   (fn type-width ((c (ref Driver)) (t u64)) u64
     (stack-fuel 2)
     (uses (read c))
-    (bounds (stack 1176) (steps 1329459174924))
+    (bounds (stack 1176) (steps 1329442397726))
     (spec
       (ensures
         (all
@@ -1569,7 +1610,7 @@
 
   (fn field-id ((c (ref Driver)) (d u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 784) (steps 85844927043))
+    (bounds (stack 784) (steps 85844926994))
     (spec
       (ensures (and (< result (next c d)) (same c key result))))
 
@@ -1577,17 +1618,6 @@
     (let end (u64 (next c d)))
     (assert (<= end 262144))
     (let target (at c.symbol key))
-    (when
-      (and
-        (>= target f)
-        (< target end)
-        (not c.templates)
-        (not c.effects)
-        (== (at c.nodes d kind) Tok.Enum)
-        (== (at c.symbol target) target)
-        (== (at c.nodes target kind) Tok.Head)
-        (== (at c.nodes target end) (+ target 2)))
-      (return target))
     (for i f end
       (assert (<= i f))
       (when (== i f)
@@ -1623,7 +1653,7 @@
 
   (fn project-field ((c (ref Driver)) (site u64) (ty u64) (key u64)) u64
     (uses (read c))
-    (bounds (stack 840) (steps 86313013568))
+    (bounds (stack 840) (steps 86313013515))
     (spec
       (ensures
         (== result
@@ -1655,12 +1685,26 @@
     (probes u64)
     (offset u64))
 
+  (fn new-part ((start u64) (n u64) (key u64) (slot u64) (stride u64)) Part
+    (bounds (stack 80) (steps 10))
+    (spec
+      (ensures
+        (== result.start (old start))
+        (== result.size (old n))
+        (== result.key (old key))
+        (== result.offset 0)
+        (== result.probes 0)
+        (== result.slot (old slot))
+        (== result.stride (old stride))))
+
+    (return (Part start n key slot stride 0 0)))
+
   (fn part-key ((c (ref Driver)) (start u64) (n u64)) Part
     (uses (read c))
-    (bounds (stack 272) (steps 8388860))
+    (bounds (stack 272) (steps 7340308))
 
     (let (mut key) (type u64 0))
-    (if (>= n 9)
+    (if (long-name n)
       (body
         (set! key (long-key c.source start n)))
       (body
@@ -1669,7 +1713,7 @@
           (invariant (<= j n))
           (set! key (| key (<< (u64 (at c.source (+ start j))) (* j 8)))))))
     (let hash (* key 0x9e3779b97f4a7c15))
-    (Part start n key (>> hash 51) (| 0x2001 (& (>> hash 32) 0x1fff)) 0 0))
+    (new-part start n key (name-slot hash) (name-stride hash)))
 
   (const PendingPart u64 0xffffffffffffffff)
 
@@ -1700,7 +1744,7 @@
 
   (fn dotted-parts ((c (ref Driver)) (id u64) (scoring bool)) u64
     (uses (write c))
-    (bounds (stack 1248) (steps 60532297385876))
+    (bounds (stack 1248) (steps 56134351538068))
     (spec
       (ensures
         (implies
@@ -1735,7 +1779,7 @@
       (when (or (== pos n) (== (at text pos) 46))
         (when (not pending)
           (when (or (== start i) (and (== start 0) (== pos n))) (return 0))
-          (when (and (not scoring) (> start 0) (< pos n)) (return 0))
+          (when (and (not scoring) (!= start 0) (< pos n)) (return 0))
           (let size (- i start))
           (set! part (part-key c (+ (u64 (at c.nodes id start)) (- pos size)) size)))
         (let key (lookup-part c (ref part)))
@@ -1755,7 +1799,7 @@
 
   (fn constant-rhs ((c (ref Driver)) (id u64) (left u64)) u64
     (uses (write c))
-    (bounds (stack 1312) (steps 61369986388310))
+    (bounds (stack 1312) (steps 56972032151845))
     (spec
       (requires (numeric (u32 left)))
       (ensures
@@ -1798,7 +1842,7 @@
 
   (fn machine-policy ((c (ref Driver)) (d u64)) u64
     (uses (read c))
-    (bounds (stack 1184) (steps 997157295700))
+    (bounds (stack 1184) (steps 997148907092))
     (spec
       (ensures
         (implies
@@ -1860,7 +1904,7 @@
 
   (fn budget-heap ((c (ref Driver)) (budget u64)) u64
     (uses (read c))
-    (bounds (stack 1136) (steps 664729587367))
+    (bounds (stack 1136) (steps 664721198759))
     (spec
       (ensures
         (== result
