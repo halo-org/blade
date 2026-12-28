@@ -1,6 +1,7 @@
 (module ParserBench
   (export main)
-  (import NativeHost Host FdIo Csv Cbor Resp Http1 WebSocket Dns)
+  (import NativeHost Host FdIo Json Sexpr Buffered Utf8 Csv Cbor Resp Http1 WebSocket
+    Dns)
 
   (fn mix ((hash u64) (x u64)) u64
     (* (^ hash x) 1099511628211))
@@ -109,6 +110,74 @@
 
     hash)
 
+  (fn json ((wire (slice u8))) u64
+    (uses (read wire))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 4096
+      (let (mut r) (type JsonReader (json-reader)))
+      (let (mut e) (type JsonEvent))
+      (let (mut pos) (type u64 0))
+      (for j 0 22
+        (let v
+          (json-next (mut-ref r) (window wire pos (- (len wire) pos)) true (mut-ref e)))
+        (assert (and (> v JsonKind.More) (< v JsonKind.Done)))
+        (set! pos e.end)
+        (set! hash (mix hash (+ pos (* 256 (u64 v))))))
+
+      (assert (== pos (len wire)))
+      (assert (== (json-next (mut-ref r) "" true (mut-ref e)) JsonKind.Done)))
+
+    hash)
+
+  (fn expressions ((wire (slice u8))) u64
+    (uses (read wire))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 4096
+      (let (mut r) (type SexprReader (sexpr-reader 16 0)))
+      (let (mut e) (type SexprEvent))
+      (let (mut pos) (type u64 0))
+      (for j 0 15
+        (let v
+          (sexpr-next
+            (mut-ref r)
+            (window wire pos (- (len wire) pos)) true
+            (mut-ref e)))
+        (assert (and (> v SexprKind.More) (< v SexprKind.Done)))
+        (set! pos e.end)
+        (set! hash (mix hash (+ pos (* 256 (u64 v))))))
+
+      (assert (== pos (len wire)))
+      (assert (== (sexpr-next (mut-ref r) "" true (mut-ref e)) SexprKind.Done)))
+
+    hash)
+
+  (fn line-reads ((wire (slice u8))) u64
+    (uses (read wire))
+
+    (let (mut hash) (type u64 1))
+    (let (mut out) (type (array u8 128)))
+    (let (mut r) (type BufferedReader (reader (len wire))))
+    (for i 0 8192
+      (assert (commit-input (mut-ref r) wire (len wire)))
+      (let e (read-line (mut-ref r) wire out))
+      (assert (and (== e.stop ReadStop.Delimiter) (== e.count (len wire))))
+      (set! hash (mix hash (at out (% i e.count)))))
+
+    hash)
+
+  (fn unicode ((wire (slice u8))) u64
+    (uses (read wire))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 2048
+      (let n (count-scalars wire))
+      (assert (!= n InvalidCount))
+      (set! hash (mix hash (+ n (at wire (% i (len wire)))))))
+
+    hash)
+
   (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
     unit
     (uses linux (read label))
@@ -134,6 +203,19 @@
       (unpack buf
         "2025-07-12T10:15:23Z,34151,\"South East, Washington\",\"Read \"\"latest\"\" edition\",plan-yearly^\n"))
     (measure "csv" (* row 8192) (linux-ns) (csv (window buf 0 row)) 0x23b3f1b88a29ed9c)
+    (let doc
+      "{\"id\":1701,\"ok\":true,\"name\":\"regional delivery\",\"values\":[1,-2.3e4,0,null],\"tags\":{\"env\":\"dev\",\"port\":8080}}")
+    (measure "json" (* (len doc) 4096) (linux-ns) (json doc) 0x66cfb7c087afa001)
+    (let form
+      "(request (region \"South East\") (quantity 42) (shipping-code PLAN_YEARLY))")
+    (measure "sexpr"
+      (* (len form) 4096)
+      (linux-ns)
+      (expressions form) 0x4ecbac3c170b4001)
+    (measure "buffered"
+      (* row 8192)
+      (linux-ns)
+      (line-reads (window buf 0 row)) 0x5f742957c00390fd)
     (let n
       (unpack buf
         "GET /v2/orders/198?limit=15 HTTP/1.1^\nHost: store.example.org^\nAccept: application/json^\nUser-Agent: client/2.4^\nConnection: keep-alive^\n^\n"))
@@ -151,6 +233,10 @@
       (set! (at buf (+ pos 1)) 0x82)
       (set! (at buf (+ pos 2)) 0xac))
 
+    (measure "utf8"
+      (* 512 2048)
+      (linux-ns)
+      (unicode (window buf 6 512)) 0x538e537632fa4b49)
     (set! (at buf 2) 0x81)
     (set! (at buf 3) 126)
     (set! (at buf 4) 2)
