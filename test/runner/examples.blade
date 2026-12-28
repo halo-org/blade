@@ -394,7 +394,7 @@
           2 5)))
     (+ wc fizz meter))
 
-  (fn broker-stack
+  (fn profile-stack
     ((s (ref Launch)) (src Source) (i u64) (inputs (slice u8)) (peaks (slice u8))) unit
     (uses linux (write s) (read src inputs peaks))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -402,11 +402,11 @@
     (lower s src i "stack")
     (build-image s (args "build/blade1 --internal-dev --nonfunc" inputs) "@/small")
     (let status (invoke s "build/blade1 verify @/small" false))
-    (need (or (== status 0) (== status 8)) "broker dev stack check")
+    (need (or (== status 0) (== status 8)) "app dev stack check")
     (verify-both s "@/small" status)
     (let tuned (args "build/blade_rel --internal-release --nonfunc" inputs))
     (when (== status 8)
-      (require s (has s.errors "CFG peak requires") "broker dev stack refusal")
+      (require s (has s.errors "CFG peak requires") "app dev stack refusal")
       (compact-cut s peaks src i tuned))
     (build-image s tuned "@/small")
     (verify-both s "@/small" 8)
@@ -428,9 +428,12 @@
       (when (== (at src.nodes i kind) Tok.Fn)
         (price s src i inputs "steps" false)
         (price s src i inputs "steps" true)
-        (if (starts file "examples/mux_broker/")
+        (if
+          (or
+            (starts file "examples/mux_broker/")
+            (starts file "examples/job_scheduler/"))
           (body
-            (broker-stack s src i inputs peaks))
+            (profile-stack s src i inputs peaks))
           (body
             (price s src i inputs "stack" false)
             (compact-cut s peaks src i command)
@@ -891,6 +894,96 @@
       (set! count (+ count 21)))
 
     (+ count 5))
+
+  (fn denied-job ((s (ref Launch)) (input (slice u8))) unit
+    (uses linux (write s) (read input))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s "/bin/sh @/job-run @/scheduler @/job-key" input 1)
+    (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "rejected job batch"))
+
+  (fn job-scheduler ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/job_scheduler/linux.blade")
+    (let core "examples/job_scheduler/logic.blade")
+    (let service "examples/job_scheduler/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/job_scheduler/replay.blade"))
+    (app-audit s native "Scheduler" "" 24)
+    (app-audit s memory "Scheduler"
+      "SchedulerService.serve SchedulerReplay.matrix Scheduler.authorized Scheduler.dispatch Scheduler.execute-job Scheduler.finish Hmac.hmac-verify Scheduler.schedule Scheduler.wake Scheduler.take-job MemHost.mem-ns MemHost.mem-in MemHost.mem-out"
+      21)
+    (let (mut count) (app-budgets s "examples/job_scheduler" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/job_scheduler" entry native memory)))
+    (need (>= count 150) "missing scheduler budget controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let (mut status)" "(let _ (mmap 1)) (let (mut status)"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut timers)" "(let _ (argc)) (let (mut timers)"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Scheduler.dispatch: argc")
+    (let key "0123456789abcdef0123456789abcdef")
+    (let sample
+      (hex-bytes
+        "4a5130310707030311010002030a22000100010333020004020e440400000103e485f6aa95a8c14e6fd6aa2837306f70d0a084de302c9190da8363077052ec54"))
+    (let low
+      (hex-bytes
+        "4a5130310701030308070700010c04070700010c03070700010c07070700010c7a7251157ebcf9ba01a3b5772751d5683b5f1de92e816d93e11c5f392dd91cc2"))
+    (let cycle
+      (hex-bytes
+        "4a513031070703030c030002030f0d030001030f0e020004030f0f020003030f7e5162ea21086f2a85ba86b882c381d05ea15ff90aa3bb5dd5b29780d2013502"))
+    (let forbidden
+      (hex-bytes
+        "4a5130310701030311010002030a22000100010333020004020e4404000001037a6a0aebe8d8e1bfc240f92c4d6b5ed4aa794c16cfc1e64c0effa42225b9e179"))
+    (let tamper (join (window sample 0 8) (join "X" (rest sample 9))))
+    (store s "@/job-run" "exec \"$1\" 3<\"$2\"\n")
+    (let cmd "/bin/sh @/job-run @/scheduler @/job-key")
+    (let blocked "/bin/sh @/job-run @/blocked @/job-key")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/scheduler")
+      (store s "@/job-key" (window key 0 31))
+      (denied-job s sample)
+      (store s "@/job-key" (join key "x"))
+      (denied-job s sample)
+      (store s "@/job-key" (repeat-text "0" 32))
+      (denied-job s sample)
+      (store s "@/job-key" key)
+      (expect s cmd sample (hex-bytes "0402020522000101110002023301040244020500"))
+      (expect s cmd low (hex-bytes "0404000408000701040008010300090107000a01"))
+      (expect s cmd cycle (hex-bytes "0400040c0e0103030f0106030c0109030d010c03"))
+      (denied-job s "")
+      (denied-job s tamper)
+      (denied-job s forbidden)
+      (denied-job s (window sample 0 63))
+      (denied-job s (join sample "x"))
+      (closed-stream s cmd sample)
+      (blocked-adapter s cc native entry "(read 3 (window key used room))" blocked
+        sample "" "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked sample "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked sample "" "")
+      (validated s cc memory "@/scheduler-replay")
+      (quiet s "@/scheduler-replay" 0)
+      (replay-fault s cc memory core "take-job" "(< priority rank)"
+        "(<= priority rank)")
+      (replay-fault s cc memory core "execute-job" "(<< 1 (- attempt 1))"
+        "(<< 2 (- attempt 1))")
+      (replay-fault s cc memory core "execute-job" "(set! reason 1)" "(set! reason 2)")
+      (replay-fault s cc memory core "execute-job" "(at jobs (+ base 5))"
+        "(at jobs (+ base 2))")
+      (replay-fault s cc memory service "serve" "(sub64 now start)" "(sub64 now now)")
+      (set! count (+ count 23)))
+
+    (+ count 4))
 
   (fn board-faults ((s (ref Launch))) u64
     (uses linux (write s))
@@ -1792,6 +1885,8 @@
       "`81 02 48 69`|`82 03 61 62 63`|Replay exits silently on success")
     (prepare-guide s "dns_filter" 2
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
+    (prepare-guide s "job_scheduler" 3
+      "768 schedules|Replay exits silently with status 0|20-byte report")
     (prepare-guide s "mux_broker" 3
       "512 schedules|Replay exits silently with status 0|192 bytes")
     (prepare-guide s "noise_chat" 2
@@ -1829,6 +1924,8 @@
     (need
       (same (fetch s "@/run-dns_filter/build/dns-log") "DENY\nB\nDENY\n")
       "DNS guide trace")
+    (run-guide s "job_scheduler"
+      " 04 02 02 05 22 00 01 01 11 00 02 02 33 01 04 02\n 44 02 05 00\n")
     (run-guide s "mux_broker"
       " 0c 00 00 00 01 00 00 00 ad d6 04 94 0a 3e e1 8e\n f1 eb 0e 78 e8 67 cc 68 82 32 37 9a 5c 9a 79 25\n 4d e9 62 44\n")
     (run-guide s "noise_chat" "verified 4 messages\n")
@@ -1836,7 +1933,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    39)
+    42)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1866,6 +1963,7 @@
     (set! checks (+ checks (cap-gateway s)))
     (set! checks (+ checks (webhook-relay s)))
     (set! checks (+ checks (mux-broker s)))
+    (set! checks (+ checks (job-scheduler s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks
       (+ checks
