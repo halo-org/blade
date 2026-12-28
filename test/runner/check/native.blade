@@ -153,6 +153,66 @@
     (require s (same (load (path s "@/image")) image) "verification changed input")
     (return checked))
 
+  (const FrameCounts (slice u8) "1 2 3 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129")
+
+  (fn frame-source ((n u64) (entry u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 32768) (heap 16777216) (steps 18446744073709551615))
+
+    (let (mut src) (type (slice u8) "(module Frames (export main) (import)"))
+    (for i 0 n
+      (let name (select (== i entry) "main" (join "leaf" (number i))))
+      (let stack (number (+ 64 (* 8 (% (* 29 i) n)))))
+      (let value (number (+ 2 (* i 3) (select (== (% i 2) 0) 0 4294967296))))
+      (let signature (args " (fn" (args name "() u64 (bounds (stack")))
+      (let body-code (args (join stack ") (steps 16)) (return") (join value "))")))
+      (set! src (join src (args signature body-code))))
+
+    (return (join src ")")))
+
+  (fn frame-directories ((s (ref Launch)) (cc (slice u8))) u64
+    (uses linux (write s) (read cc))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut sizes) (Cursor FrameCounts))
+    (let (mut checks) (type u64 0))
+    (while (> (len sizes.data) 0)
+      (decreases (len sizes.data))
+      (let n (decimal (next-item (ref sizes))))
+      (let entry (/ n 2))
+      (store s "@/frames" (frame-source n entry))
+      (build-image s (args cc "--nonfunc @/frames") "@/layout")
+      (verify-both s "@/layout" 0)
+      (execute s "@/layout" (+ 2 (* 3 entry)))
+      (let image (fetch s "@/layout"))
+      (let count (at (view-as u64 (window image (- (len image) 16) 8)) 0))
+      (need (== count n) "directory length")
+      (let table (- (len image) (* 16 (+ n 1))))
+      (let stub (+ 132 (u64 (at (view-as u32 (window image 128 4)) 0))))
+      (need (== (+ stub 28) table) "directory offset")
+      (let rows (view-as u32 (window image table (* n 16))))
+      (let target (u32 (+ table (at (view-as u32 (window image (- table 4) 4)) 0))))
+      (need (== target (at rows (* 4 entry))) "entry frame relocation")
+      (let first (at rows 0))
+      (need (or (== first 168) (== first 198)) "directory origin")
+      (set! checks (+ checks 4))
+      (let (mut previous) (type u64 0))
+      (let (mut stack-index) (type u64 0))
+      (for i 0 n
+        (let row (* 4 i))
+        (let start (u64 (at rows row)))
+        (need (and (> start previous) (< start stub)) "function range")
+        (need (== (at rows (+ row 1)) 0) "leaf policy and cleanup")
+        (need
+          (and
+            (== (u64 (at rows (+ row 2))) (+ 64 (* 8 stack-index)))
+            (== (at rows (+ row 3)) 0)) "declared stack")
+        (set! previous start)
+        (set! stack-index (% (+ stack-index 29) n))
+        (set! checks (+ checks 3))))
+
+    (return checks))
+
   (fn units ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 786432) (heap 1073741824) (steps 18446744073709551615))
@@ -170,6 +230,7 @@
         (select
           (== i 0) "build/blade_rel --internal-dev"
           "build/blade_rel --internal-release"))
+      (set! checks (+ checks (frame-directories s cmd)))
       (build-image s
         (args cmd
           "src/lex.blade src/parse.blade src/check.blade src/mir.blade src/opt.blade src/x64.blade src/elf64.blade @/tval.blade test/blade/support.blade test/blade/codegen/tval_unit_controls.blade")
@@ -387,6 +448,18 @@
         (standard s (ref r) file)))
 
     (aggregates s (ref r))
+    (let (mut sizes) (Cursor FrameCounts))
+    (while (> (len sizes.data) 0)
+      (decreases (len sizes.data))
+      (let n (decimal (next-item (ref sizes))))
+      (for pos 0 (select (== n 1) 1 2)
+        (let entry (* pos (- n 1)))
+        (store s "@/frames" (frame-source n entry))
+        (sweep s (ref r) "frames" 0 "--nonfunc @/frames")
+        (let code (% (+ 2 (* 3 entry)) 256))
+        (execute s "@/dev" code)
+        (execute s "@/release" code)))
+
     (count-field "verify_sweep_cases=" (+ r.certified r.gaps))
     (count-field "certified_images=" (* 2 r.certified))
     (count-field "gap_cases=" r.gaps)
