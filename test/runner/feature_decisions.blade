@@ -139,7 +139,9 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
     (write-case s "@/budget" (bind (fixture c "budget") declarations "" ""))
-    (reject-tiers s c "@/budget" 4 reason)
+    (let header (join "error[E004]: " reason))
+    (reject-tiers s c "@/budget" 4 header)
+    (require s (exact-line s.errors header) header)
     (return (require s (has s.errors "required by this comptime constant") reason)))
 
   (fn fold-limit
@@ -153,9 +155,51 @@
 
     (write-case s "@/budget" (bind (fixture c "budget") good "" ""))
     (compare-tiers s c "@/budget" 42)
-    (execute s "build/blade_rel audit --strict @/budget" 0)
-    (claim s c (exact-line s.output "  ensures [proved] (== result 42)") limit)
+    (for i 0 2
+      (let cc (select (== i 0) dev release))
+      (execute s (args cc "audit --strict @/budget") 0)
+      (claim s c (exact-line s.output "  ensures [proved] (== result 42)") limit))
+
     (return (refused-fold s c bad (join "comptime " (join limit " limit exceeded")))))
+
+  (fn shared-limits ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let shared
+      "(const Seed u64 (comptime (body (for i 0 131065 0) 41)))\n(const Value u64 (comptime (body (for j 0 131067 0) (+ Seed 1))))")
+    (fold-limit s c shared (change-one shared "131067" "131068") "step")
+    (let left
+      "(module Left (export Seed) (import)\n  (const Seed u64 (comptime (body (for i 0 262138 0) 20))))\n")
+    (let right
+      "(module Right (export main) (import Left)\n  (const More u64 (comptime (body (for j 0 262138 0) 22)))\n  (fn main () u64 (+ Seed More)))\n")
+    (for i 0 2
+      (let first (== i 0))
+      (let files (select first "--nonfunc @/left @/right" "--nonfunc @/right @/left"))
+      (write-case s "@/left" left)
+      (write-case s "@/right" right)
+      (compare-tiers s c files 42)
+      (let file (select first "@/right" "@/left"))
+      (write-case s file (change-one (select first right left) "262138" "262139"))
+      (reject-tiers s c files 4 "error[E004]: comptime step limit exceeded")
+      (let location (path s (join file ":2:")))
+      (require s (exact-line s.errors (join "  --> " (join location "30"))) location)
+      (require s (exact-line s.errors (join "  ::: " (join location "20"))) location))
+
+    (let space
+      "(const Value u64 (comptime (body (let a (type (array u64 65536))) (let b (type (array u64 59008))) 42)))")
+    (fold-limit s c space (change-one space "59008" "59009") "storage")
+    (let buf (mmap 16384))
+    (let (mut n) (append buf 0 "(const Value u64 (comptime (body\n"))
+    (for i 0 1023
+      (set! n (append buf n "(let x"))
+      (set! n (append buf n (number i)))
+      (set! n (append buf n " 42)\n")))
+
+    (let bindings (window buf 0 n))
+    (fold-limit s c
+      (join bindings "x0)))")
+      (join bindings "(let extra 0) x0)))") "storage"))
 
   (fn limits ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
@@ -248,6 +292,7 @@
     (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
 
     (limits s c)
+    (shared-limits s c)
     (folded-inputs s c)
     (branches s c)
     (shifts s c)
