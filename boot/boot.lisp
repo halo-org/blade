@@ -597,7 +597,9 @@
       (spilled-as 'u64 (third x)) (byte 0x50) (spilled-as 'u64 (fourth x))
       ; mov rdx,rax; pop rcx; pop rax; pop rsi; sub rsi,rcx
       (le 0x485e5859c28948 7) (le 0xce29 2) (guard 0x82)
-      (le 0xd63948 3) (guard 0x82)
+      ; CMP changes flags but not the stack. If count exceeds the
+      ; remainder, JB keeps CF set and takes the preceding JB rel32.
+      (le 0xf572d63948 5) ; cmp rsi,rdx; jb -11
       (scale 0xc96b48 (width elem)) (le 0xc80148 3) (view-type base elem)))))
 (define byte-count (lambda (elem) (scale 0xd26b48 (width elem))))
 (install '(view-as) (lambda (x)
@@ -820,7 +822,16 @@
   (if (= op 'not) (if (null? (rest2 x)) (branch-on (second x) (not yes)) (fail "bad not arity" x))
     (if (assq op '((and) (or))) (short-circuit (fold-form x) yes (= op 'or))
       (jcc yes (condition x (assq op comparisons)))))))
-(define branch-on (lambda (x yes) (branch-op x yes (if (pair? x) (car x) #f))))
+; A bool occupies one byte even when its frame slot is a full word.
+; Compare that byte with zero, not one. Loads may see any nonzero value.
+(define test-name (lambda (x binding)
+  (if (if binding (if (= (car (cdr binding)) 'bool) (not (assq x builtins)) #f) #f)
+    (begin (offset2 0x7d80 (cdr (cdr binding))) (byte 0))
+    (test (expr x)))))
+(define branch-on (lambda (x yes)
+  (if (pair? x) (branch-op x yes (car x))
+    (begin (if (symbol? x) (test-name x (assq x env)) (test (expr x)))
+      (jump (if yes 0x850f 0x840f) 2)))))
 ; In value position materialize only the selected result. The short
 ; circuit skips the RHS entirely, including any side effects.
 (define logical (lambda (x skip end)
