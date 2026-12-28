@@ -1,7 +1,7 @@
 (module DirectStatic
   (export binding-at static-actual stage-operations OperationType operation-type
     inline-operations)
-  (import Check DirectContext Diag Lex Parse)
+  (import Check DirectContext Diag Lex Parse X64)
 
   (const Operation u32 0x02000000)
 
@@ -27,18 +27,21 @@
 
     (body
       (die-msg c id 4 "invalid static operation" message
-        "pass a scalar function or '(fn ((x u64)) (+ x 1))' matching the required signature")
+        "pass a pure function or '(fn (x) (+ x 1))' matching the required signature")
       (return unit)))
 
   (fn append (params (c (ref Driver)) (id u64) (tag u64) (end u64)) u64
     (uses linux (write c))
-    (bounds (stack 784) (steps 4294967296))
+    (bounds (stack 840) (steps 4294967296))
 
     (body
       (let pos c.count)
       (when (>= pos (len c.nodes))
         (body
           (reject c id "specialization exceeds node capacity")))
+      (let plan (sites c))
+      (let (mut blank) (type Site))
+      (set! (at plan pos) blank)
       (copy-token c pos id id end)
       (set! (at c.nodes pos kind) tag)
       (set! c.count (+ pos 1))
@@ -46,20 +49,29 @@
 
   (fn atom (params (c (ref Driver)) (id u64) (tag u64)) u64
     (uses linux (write c))
-    (bounds (stack 832) (steps 8589934592))
+    (bounds (stack 888) (steps 8589934592))
 
     (body
       (return (append c id tag (+ c.count 1)))))
 
   (fn binding-at (params (c (ref Driver)) (d u64) (site u64) (name u64)) u64
     (uses (read c))
-    (bounds (stack 160) (steps 4294967296))
+    (bounds (stack 160) (steps 8589934592))
     (spec
       (ensures (implies (!= result 0) (same c result name))))
 
     (body
-      (let (mut found) (type u64 (find-parameter c (+ d 2) name)))
-      (let (mut i) (type u64 (last-child c d)))
+      (let b (binding-in c (last-child c d) site name))
+      (when (!= b 0) (body (return b)))
+      (return (find-parameter c (+ d 2) name))))
+
+  (fn binding-in (params (c (ref Driver)) (start u64) (site u64) (name u64)) u64
+    (uses (read c))
+    (bounds (stack 104) (steps 4294967296))
+
+    (body
+      (let (mut found) (type u64 0))
+      (let (mut i) (type u64 start))
       (while (< i site)
         (decreases (- site i))
         (body
@@ -82,12 +94,184 @@
 
       (return found)))
 
-  (fn capture-type (params (c (ref Driver)) (d u64) (binder u64) (use u64)) u64
-    (uses linux (read c))
-    (bounds (stack 808) (steps 17592186044416))
+  (fn selector (params (c (ref Driver)) (i u64)) u64
+    (uses (read c))
+    (bounds (stack 152) (steps 4294967296))
 
     (body
-      (let ty (+ binder 1))
+      (let name (word c i))
+      (for j 0 (len name)
+        (body
+          (when (== (at name j) 46) (body (return j)))))
+
+      (return 0)))
+
+  (fn scalar-name (params (c (ref Driver)) (id u64) (name (slice u8))) u64
+    (uses linux (write c) (read name))
+    (bounds (stack 1272) (steps 562949953421312))
+
+    (body
+      (let i (atom c id Tok.Name))
+      (let (mut out) (type Buffer (Buffer c.source c.size false)))
+      (text (ref out) name)
+      (when out.error (body (reject c id "no room for inferred type")))
+      (let node (ref (at c.nodes i)))
+      (set! node.start c.size)
+      (set! node.size (len name))
+      (set! node.flat node.size)
+      (set! c.size out.used)
+      (set! (at c.symbol i) (intern c i node.start node.size))
+      (return i)))
+
+  (fn element-type (params (c (ref Driver)) (ty u64)) u64
+    (uses (read c))
+    (bounds (stack 64) (steps 256))
+
+    (body
+      (let k (kind c ty))
+      (when (or (== k Tok.Slice) (== k Tok.MutSlice) (== k Tok.Array) (== k Tok.Ref))
+        (body
+          (return (+ ty 1))))
+      (return ty)))
+
+  (fn value-type (params (c (ref Driver)) (d u64) (value u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1480) (steps 2251799813685248))
+
+    (body
+      (let (mut i) (type u64 value))
+      (let (mut indexed) (type bool false))
+      (let (mut field) (type u64 0))
+      (let (mut projection) (type u64 0))
+      (let (mut ty) (type u64 0))
+      (for step 0 256
+        (body
+          (let k (kind c i))
+          (cond
+            (on (== k Tok.Name)
+              (body
+                (let (mut name) (type u64 i))
+                (let dot (selector c i))
+                (when (!= dot 0)
+                  (body
+                    (set! name (split-name c i 0 dot))
+                    (set! field (split-name c i (+ dot 1) (len (word c i))))))
+                (let b (binding-at c d i name))
+                (when (== b 0)
+                  (body
+                    (let global (find-decl c name))
+                    (when (and (!= global 0) (== (kind c global) Tok.Const))
+                      (body
+                        (set! ty (+ global 2))))))
+                (when (!= b 0)
+                  (body
+                    (cond
+                      (on (or (== (kind c b) Tok.Head) (== (kind c (- b 1)) Tok.Var))
+                        (body
+                          (set! ty (+ b 1))))
+                      (on (== (kind c (- b 1)) Tok.Let) (body (set! i (+ b 1))))
+                      (on (== (kind c (- b 1)) Tok.For)
+                        (body
+                          (set! ty (scalar-name c i "u64"))))
+                      (body
+                        (return 0)))))
+                (when (and (== b 0) (== ty 0)) (body (return 0)))))
+            (on (== k Tok.Head)
+              (body
+                (when (!= (primitive-scalar c i ValueType.I64) 0) (body (return i)))
+                (let target (find-decl c i))
+                (cond
+                  (on (and (!= target 0) (== (kind c target) Tok.Fn))
+                    (body
+                      (set! ty (after-second c target))))
+                  (on (and (!= target 0) (== (kind c target) Tok.Struct))
+                    (body
+                      (set! ty (+ target 1))))
+                  (on (equal (word c i) "window") (body (set! i (+ i 1))))
+                  (body
+                    (return 0)))))
+            (on (== k Tok.Bytes)
+              (body
+                (let slice (append c i Tok.Slice (+ c.count 2)))
+                (let _ (scalar-name c i "u8"))
+                (set! ty slice)))
+            (on (== k Tok.Field)
+              (body
+                (set! projection i)
+                (set! i (+ i 1))))
+            (on (== k Tok.At)
+              (body
+                (set! indexed true)
+                (set! i (+ i 1))))
+            (on (== k Tok.Ref) (body (set! i (+ i 1))))
+            (on (or (== k Tok.Integer) (== k Tok.Len))
+              (body
+                (return (scalar-name c i "u64"))))
+            (on (or (== k Tok.True) (== k Tok.False) (comparison k))
+              (body
+                (return (scalar-name c i "bool"))))
+            (body
+              (return 0)))
+          (when (!= ty 0)
+            (body
+              (when (!= projection 0)
+                (body
+                  (while (== (kind c projection) Tok.Field)
+                    (decreases projection)
+                    (body
+                      (let decl (find-decl c (element-type c ty)))
+                      (when (or (== decl 0) (!= (kind c decl) Tok.Struct))
+                        (body
+                          (return 0)))
+                      (let key (next c (+ projection 1)))
+                      (set! ty (+ (project-field c projection (+ decl 256) key) 1))
+                      (set! projection (- projection 1))))
+
+                  (return ty)))
+              (when (!= field 0)
+                (body
+                  (let decl (find-decl c (element-type c ty)))
+                  (when (or (== decl 0) (!= (kind c decl) Tok.Struct))
+                    (body
+                      (return 0)))
+                  (return (+ (field-id c decl field) 1))))
+              (when indexed (body (return (element-type c ty))))
+              (return ty)))))
+
+      (return 0)))
+
+  (fn permitted-type (params (c (ref Driver)) (ty u64)) bool
+    (uses (read c))
+    (bounds (stack 928) (steps 70368744177664))
+
+    (body
+      (let base (element-type c ty))
+      (when
+        (and
+          (!= ty base)
+          (not
+            (or
+              (== (kind c ty) Tok.Slice)
+              (and (== (kind c ty) Tok.Ref) (not (exclusive-ref c ty))))))
+        (body
+          (return false)))
+      (when (!= (primitive-scalar c base ValueType.I64) 0) (body (return true)))
+      (when (!= (kind c base) Tok.Name) (body (return false)))
+      (let decl (find-decl c base))
+      (return
+        (and
+          (!= decl 0)
+          (or
+            (== (kind c decl) Tok.Struct)
+            (== (kind c decl) Tok.Enum)
+            (== (kind c decl) Tok.Type))))))
+
+  (fn capture-type (params (c (ref Driver)) (d u64) (binder u64) (use u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1568) (steps 4503599627370496))
+
+    (body
+      (let (mut ty) (type u64 (+ binder 1)))
       (for i (last-child c d) (next c d)
         (body
           (when
@@ -98,39 +282,41 @@
               (die-span2 c use
                 (+ i 1) 4 "invalid static operation"
                 "cannot capture a reassigned or borrowed binding"
-                "mutated or borrowed here"
-                "capture an immutable scalar copy instead")))))
+                "mutated or borrowed here" "capture an immutable copy instead")))))
 
       (let definition (at c.nodes (- binder 1)))
-      (let param
-        (or
-          (== (kind c binder) Tok.Head)
-          (and (== definition.kind Tok.Var) (== definition.flat ImmutableBinding))))
-      (when (not param)
+      (when (and (!= (kind c binder) Tok.Head) (!= definition.kind Tok.Const))
         (body
-          (when (or (!= definition.kind Tok.Let) (!= definition.flat ImmutableBinding))
-            (body
-              (die-span2 c use binder 4 "invalid static operation"
-                "only immutable scalar bindings can be captured"
-                "not an immutable binding"
-                "remove 'mut' or capture an immutable scalar copy")))
+          (when (== definition.kind Tok.For) (body (return (scalar-name c use "u64"))))
           (when
             (or
-              (== (kind c ty) Tok.Integer)
-              (== (kind c ty) Tok.True)
-              (== (kind c ty) Tok.False))
+              (and (!= definition.kind Tok.Let) (!= definition.kind Tok.Var))
+              (!= definition.flat ImmutableBinding))
             (body
-              (return ty)))))
-      (when
-        (or
-          (== (primitive-scalar c ty ValueType.I64) 0)
-          (and param (!= (kind c ty) Tok.Name))
-          (and (not param) (!= (kind c ty) Tok.Head)))
+              (die-span2 c use binder 4 "invalid static operation"
+                "only immutable bindings can be captured" "not an immutable binding"
+                "remove 'mut' or capture an immutable copy")))
+          (when (== definition.kind Tok.Let)
+            (body
+              (when (literal-capture c ty) (body (return ty)))
+              (when (== (kind c ty) Tok.Ref)
+                (body
+                  (return (reject-capture c use binder))))
+              (set! ty (value-type c d ty))))))
+      (when (or (== ty 0) (== (kind c ty) Tok.Ref) (not (permitted-type c ty)))
         (body
-          (die-span2 c use binder 4 "invalid static operation"
-            "capture requires a scalar parameter or an immutable scalar initializer"
-            "binding declared here" "bind the needed scalar before the function")))
+          (return (reject-capture c use binder))))
       (return ty)))
+
+  (fn reject-capture (params (c (ref Driver)) (i u64) (binder u64)) u64
+    (uses linux (read c))
+    (bounds (stack 752) (steps 17592186044416))
+
+    (body
+      (die-span2 c i binder 4 "invalid static operation"
+        "capture requires an immutable scalar, record or slice" "binding declared here"
+        "use a typed binding for the captured value")
+      (return 0)))
 
   (fn group-of (params (c (ref Driver)) (fn-id u64)) u64
     (uses (read c))
@@ -184,9 +370,68 @@
 
       (return (+ block 2))))
 
+  (fn split-name (params (c (ref Driver)) (i u64) (start u64) (end u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1208) (steps 562949953421312))
+
+    (body
+      (let part (atom c i Tok.Name))
+      (let node (ref (at c.nodes part)))
+      (set! node.start (+ node.start (u32 start)))
+      (set! node.size (- end start))
+      (set! (at c.symbol part) (intern c part node.start node.size))
+      (return part)))
+
+  (fn local-use (params (c (ref Driver)) (d u64) (op u64) (i u64)) unit
+    (uses linux (write c))
+    (bounds (stack 1760) (steps 9007199254740992))
+
+    (body
+      (let group (group-of c op))
+      (let expr (next c group))
+      (let plan (sites c))
+      (let slot (ref (at plan i)))
+      (let (mut name) (type u64 i))
+      (let dot (selector c i))
+      (when (!= dot 0)
+        (body
+          (set! name (split-name c i 0 dot))
+          (set! slot.target (split-name c i (+ dot 1) (len (word c i))))))
+      (let inner (binding-in c expr i name))
+      (when (!= inner 0)
+        (body
+          (set! slot.binder inner)
+          (return unit)))
+      (let arg (find-parameter c group name))
+      (when (!= arg 0)
+        (body
+          (set! slot.binder arg)
+          (return unit)))
+      (let (mut b) (type u64 (binding-at c d op name)))
+      (when (== b 0)
+        (body
+          (let global (find-decl c name))
+          (when (and (!= global 0) (== (kind c global) Tok.Enum)) (body (return unit)))
+          (when (or (== global 0) (!= (kind c global) Tok.Const))
+            (body
+              (reject c i "unbound capture in static operation")))
+          (set! b (+ global 1))))
+      (set! slot.binder b)
+      (for j expr i
+        (body
+          (when (and (== (at plan j binder) b) (!= (at plan j first) 0))
+            (body
+              (set! slot.first (at plan j first))
+              (set! slot.type-id (at plan j type-id))
+              (return unit)))))
+
+      (set! slot.first i)
+      (set! slot.type-id (capture-type c d b i))
+      (return unit)))
+
   (fn validate-local (params (c (ref Driver)) (d u64) (fn-id u64)) unit
     (uses linux (write c))
-    (bounds (stack 984) (steps 562949953421312))
+    (bounds (stack 1912) (steps 18014398509481984))
 
     (body
       (let group (group-of c fn-id))
@@ -194,51 +439,67 @@
       (when (or (!= (kind c group) Tok.Group) (!= (next c expr) (next c fn-id)))
         (body
           (reject c fn-id
-            "expected a scalar function with one expression and no assumed contracts")))
+            "expected a function with one expression and no assumed contracts")))
       (let (mut p) (type u64 (+ group 1)))
       (while (< p expr)
         (decreases (- expr p))
         (body
           (when
-            (or
-              (!= (find-parameter c group p) p)
-              (== (primitive-scalar c (+ p 1) ValueType.I64) 0)
-              (!= (kind c (+ p 1)) Tok.Name)
-              (unit-name c p))
+            (or (!= (find-parameter c group p) p) (unit-name c p) (!= (selector c p) 0))
             (body
-              (reject c p "expected unique scalar parameters")))
+              (reject c p "expected unique, simple parameter names")))
+          (when (and (== (kind c p) Tok.Head) (not (permitted-type c (+ p 1))))
+            (body
+              (reject c
+                (+ p 1)
+                "expected a scalar, record, slice or shared reference parameter")))
           (set! p (next c p))))
 
       (let plan (sites c))
-      (for i expr (next c fn-id)
+      (let (mut i) (type u64 expr))
+      (while (< i (next c fn-id))
+        (decreases (- (next c fn-id) i))
         (body
           (let k (kind c i))
-          (if (== k Tok.Name)
+          (let (mut follow) (type u64 (+ i 1)))
+          (cond
+            (on (or (== k Tok.Let) (== k Tok.Var))
+              (body
+                (when
+                  (or (== (at c.nodes i flat) MutableBinding) (>= (+ i 2) (next c i)))
+                  (body
+                    (reject c i "static operations require immutable bindings")))
+                (set! (at plan (+ i 1) binder) (+ i 1))
+                (set! follow (+ i 2))
+                (when (== k Tok.Var) (body (set! follow (next c follow))))))
+            (on (== k Tok.Name)
+              (body
+                (when (== (at plan i result) 0) (body (local-use c d fn-id i)))))
+            (on (or (== k Tok.On) (== k Tok.Case) (== k Tok.Field))
+              (body
+                (for label (next c (+ i 1)) (next c i)
+                  (body
+                    (set! (at plan label result) 1)))))
+            (on
+              (or
+                (scalar-token c i k)
+                (== k Tok.If)
+                (== k Tok.Body)
+                (== k Tok.Len)
+                (== k Tok.At)
+                (== k Tok.Bytes)
+                (and (== k Tok.Assert) (== (at c.nodes i flat) 0xffffffff)))
+              (body))
+            (on (== k Tok.Head)
+              (body
+                (let target (find-decl c i))
+                (when (or (== target 0) (!= (kind c target) Tok.Fn))
+                  (body
+                    (reject c i "expected a pure helper function")))
+                (set! (at plan target result) 2)))
             (body
-              (let arg (find-parameter c group i))
-              (if (!= arg 0)
-                (body
-                  (set! (at plan i binder) arg))
-                (body
-                  (let b (binding-at c d fn-id i))
-                  (when (== b 0)
-                    (body
-                      (reject c i "unbound capture in static operation")))
-                  (let ty (capture-type c d b i))
-                  (let slot (ref (at plan i)))
-                  (set! slot.binder b)
-                  (set! slot.type-id ty)
-                  (set! slot.first i)
-                  (for j expr i
-                    (body
-                      (when (== (at plan j binder) b)
-                        (body
-                          (set! slot.first (at plan j first)))))))))
-            (body
-              (when (not (scalar-token c i k))
-                (body
-                  (reject c i
-                    "static operations require a pure scalar expression")))))))
+              (reject c i "static operations require a pure expression")))
+          (set! i follow)))
 
       (return unit)))
 
@@ -262,7 +523,7 @@
 
   (fn operation-type (params (c (ref Driver)) (id u64)) OperationType
     (uses (write c))
-    (bounds (stack 176) (steps 2048))
+    (bounds (stack 192) (steps 2048))
     (spec
       (ensures
         (implies (!= result.group 0) (== (kind c result.group) Tok.Group))
@@ -272,16 +533,38 @@
       (let op (static-actual c id))
       (when (!= op 0)
         (body
-          (let group (group-of c op))
-          (when (== (kind c group) Tok.Group)
+          (when (== (kind c (group-of c op)) Tok.Group)
             (body
               (let plan (sites c))
-              (return (OperationType group (at plan (at c.symbol id) result)))))))
+              (let entry (at plan (at c.symbol id)))
+              (return (OperationType entry.type-id entry.result))))))
       (return (OperationType 0 0))))
+
+  (fn argument-type (params (c (ref Driver)) (t u64) (r u64) (formal u64)) u64
+    (uses linux (write c))
+    (bounds (stack 1608) (steps 4503599627370496))
+
+    (body
+      (let plan (sites c))
+      (let call-site (at plan r))
+      (let params-id (after-second c t))
+      (let (mut p) (type u64 (+ params-id 1)))
+      (let (mut arg) (type u64 (+ call-site.target 1)))
+      (while (< p (next c params-id))
+        (decreases (- (next c params-id) p))
+        (body
+          (when (same c formal (element-type c (+ p 1)))
+            (body
+              (let ty (value-type c call-site.binder arg))
+              (when (!= ty 0) (body (return (element-type c ty))))))
+          (set! arg (next c arg))
+          (set! p (next c p))))
+
+      (return 0)))
 
   (fn static-type (params (c (ref Driver)) (t u64) (r u64) (id u64) (ty u64)) u64
     (uses linux (write c))
-    (bounds (stack 800) (steps 35184372088832))
+    (bounds (stack 1688) (steps 9007199254740992))
 
     (body
       (for i (+ t 3) (after-second c t)
@@ -292,34 +575,47 @@
               (let dest (+ r (- i t)))
               (when (== (kind c dest) Tok.Generic)
                 (body
-                  (when (== ty 0) (body (reject c id "cannot infer type parameter")))
-                  (copy-token c dest ty ty (+ dest 1))
+                  (let (mut base) (type u64 ty))
+                  (when (== base 0) (body (set! base (argument-type c t r i))))
+                  (when (== base 0)
+                    (body
+                      (reject c id
+                        "cannot infer type parameter; annotate the operation parameters")))
+                  (copy-token c dest base base (+ dest 1))
                   (set! (at c.nodes dest kind) Tok.Name)))
               (return dest)))))
 
       (return id)))
 
-  (fn checked-parameter (params (c (ref Driver)) (required u64) (actual u64)) unit
-    (uses linux (read c))
-    (bounds (stack 760) (steps 34359738368))
+  (fn copy-type (params (c (ref Driver)) (shape u64) (base u64)) unit
+    (uses linux (write c))
+    (bounds (stack 928) (steps 34359738368))
 
     (body
-      (let ty (primitive-scalar c actual ValueType.I64))
+      (when (!= (element-type c shape) shape)
+        (body
+          (let _ (append c shape (kind c shape) (+ c.count 2)))))
+      (let _ (atom c base Tok.Name))
+      (return unit)))
+
+  (fn checked-parameter (params (c (ref Driver)) (required u64) (actual u64)) unit
+    (uses linux (read c))
+    (bounds (stack 1248) (steps 1125899906842624))
+
+    (body
       (when
         (or
           (!= (kind c actual) Tok.Name)
-          (== ty 0)
-          (!= (primitive-scalar c required ValueType.I64) ty))
+          (!= (resolve-type c required) (resolve-type c actual)))
         (body
           (die-span2 c actual required 4 "invalid static operation"
-            "operation parameter does not match the required scalar type"
-            "required type here"
+            "operation parameter does not match the required type" "required type here"
             "match the operation's parameter and result types exactly")))
       (return unit)))
 
   (fn resolve-operation (params (c (ref Driver)) (d u64) (arg u64)) u64
     (uses linux (write c))
-    (bounds (stack 1072) (steps 1125899906842624))
+    (bounds (stack 1968) (steps 36028797018963968))
 
     (body
       (when (== (kind c arg) Tok.Fn)
@@ -346,50 +642,82 @@
       (return fn-id)))
 
   (fn request-operation
-    (params (c (ref Driver)) (d u64) (t u64) (r u64) (f u64) (arg u64)) unit
+    (params (c (ref Driver)) (d u64) (t u64) (r u64) (f u64) (arg u64) (actual u64))
+    unit
     (uses linux (write c))
-    (bounds (stack 1208) (steps 2251799813685248))
+    (bounds (stack 2144) (steps 72057594037927936))
 
     (body
       (let op (resolve-operation c d arg))
       (let group (group-of c op))
-      (let actual (atom c arg Tok.Name))
+      (copy-token c actual arg arg (+ actual 1))
+      (set! (at c.nodes actual kind) Tok.Name)
       (let formal (+ f 2))
       (let (mut a) (type u64 (+ group 1)))
       (let (mut b) (type u64 (+ formal 1)))
+      (let (mut signature) (type u64 group))
+      (when (and (< a (next c group)) (== (kind c a) Tok.Name))
+        (body
+          (while (< b (next c formal))
+            (decreases (- (next c formal) b))
+            (body
+              (let _ (static-type c t r (element-type c (+ b 1)) 0))
+              (set! b (next c b))))
+
+          (set! b (+ formal 1))
+          (set! signature (append c group Tok.Group 0))))
       (while (< b (next c formal))
         (decreases (- (next c formal) b))
         (body
           (when (>= a (next c group))
             (body
               (reject c arg "operation has too few parameters")))
-          (let ty (static-type c t r (+ b 1) (+ a 1)))
-          (checked-parameter c ty (+ a 1))
+          (let shape (+ b 1))
+          (let required (element-type c shape))
+          (if (== signature group)
+            (body
+              (let actual-type (+ a 1))
+              (let base (element-type c actual-type))
+              (when
+                (or
+                  (!= (kind c actual-type) (kind c shape))
+                  (exclusive-ref c actual-type))
+                (body
+                  (reject c a
+                    "operation parameter shape does not match the required type")))
+              (checked-parameter c (static-type c t r required base) base))
+            (body
+              (let ty (static-type c t r required 0))
+              (let param (append c a Tok.Head 0))
+              (copy-type c shape ty)
+              (finish-form c param)))
           (set! a (next c a))
           (set! b (next c b))))
 
       (when (!= a (next c group))
         (body
           (reject c arg "operation has too many parameters")))
+      (when (!= signature group) (body (finish-form c signature)))
       (let result (static-type c t r b 0))
-      (when (== (primitive-scalar c result ValueType.I64) 0)
-        (body
-          (reject c result "expected scalar operation result")))
       (when (== (kind c group) Tok.Params)
         (body
           (checked-parameter c result a)
           (when (== (simple-function c op) 0) (body (return unit)))))
+      (when (== (primitive-scalar c result ValueType.I64) 0)
+        (body
+          (reject c result "expected scalar operation result")))
       (set! (at c.nodes actual flat) (| Operation (u32 op)))
       (when (== (kind c group) Tok.Group)
         (body
           (set! (at c.symbol actual) actual)
           (let plan (sites c))
+          (set! (at plan actual type-id) signature)
           (set! (at plan actual result) result)))
       (return unit)))
 
   (fn make-request (params (c (ref Driver)) (d u64) (id u64) (end u64) (t u64)) bool
     (uses linux (write c))
-    (bounds (stack 1392) (steps 4503599627370496))
+    (bounds (stack 2352) (steps 144115188075855872))
 
     (body
       (let params-id (after-second c t))
@@ -408,6 +736,18 @@
         (body
           (let _ (atom c i Tok.Generic))))
 
+      (let (mut slot) (type u64 c.count))
+      (let (mut g) (type u64 f))
+      (while (< g params-id)
+        (decreases (- params-id g))
+        (body
+          (let _ (atom c g Tok.Generic))
+          (set! g (next c g))))
+
+      (finish-form c r)
+      (let plan (sites c))
+      (set! (at plan r target) id)
+      (set! (at plan r binder) d)
       (let (mut p) (type u64 (+ params-id 1)))
       (let (mut arg) (type u64 (+ id 1)))
       (while (< p (next c params-id))
@@ -427,25 +767,24 @@
                 (+ t 1) 30 "missing static operation argument"
                 "expected a function or lambda" "generic function declared here"
                 "supply the required operations or call an explicit instance")))
-          (request-operation c d t r f arg)
+          (request-operation c d t r f arg slot)
+          (set! slot (+ slot 1))
           (set! f (next c f))
           (set! arg (next c arg))))
 
       (when (!= arg end) (body (reject c id "unexpected trailing argument")))
-      (finish-form c r)
       (for j (+ r 3) (next c r)
         (body
           (when (== (kind c j) Tok.Generic)
             (body
-              (reject c id "not all generic types were inferred")))))
+              (let _ (static-type c t r (+ t (- j r)) 0))))))
 
       (when (>= c.globals (len c.decl)) (body (reject c id "too many specializations")))
       (register-instance c r)
-      (let plan (sites c))
       (set! (at plan id target) name)
       (set! (at plan first stop) end)
       (set! (at plan first target) r)
-      (instance-size c r (- c.count r))
+      (instance-size c r (- (next c r) r))
       (return true)))
 
   (fn literal-capture (params (c (ref Driver)) (ty u64)) bool
@@ -456,9 +795,20 @@
       (let k (kind c ty))
       (return (or (== k Tok.Integer) (== k Tok.True) (== k Tok.False)))))
 
+  (fn check-scope (params (c (ref Driver)) (d u64) (site u64) (binder u64)) unit
+    (uses linux (read c))
+    (bounds (stack 784) (steps 34359738368))
+
+    (body
+      (let b (binding-at c d site binder))
+      (when (and (!= b binder) (or (!= b 0) (!= (kind c (- binder 1)) Tok.Const)))
+        (body
+          (reject c site "local function capture was shadowed")))
+      (return unit)))
+
   (fn captures (params (c (ref Driver)) (d u64) (request u64) (site u64)) unit
     (uses linux (write c))
-    (bounds (stack 976) (steps 562949953421312))
+    (bounds (stack 1080) (steps 562949953421312))
 
     (body
       (let plan (sites c))
@@ -477,20 +827,24 @@
                     (body
                       (if (== site 0)
                         (body
-                          (let parameter-id (append c i Tok.Head (+ c.count 2)))
+                          (let parameter-id (append c field-info.binder Tok.Head 0))
                           (set! (at c.symbol parameter-id) i)
-                          (let _ (atom c field-info.type-id Tok.Name)))
+                          (copy-type c field-info.type-id
+                            (element-type c field-info.type-id))
+                          (finish-form c parameter-id))
                         (body
-                          (when (!= (binding-at c d site i) field-info.binder)
+                          (let value (atom c field-info.binder Tok.Name))
+                          (if (== site request)
                             (body
-                              (reject c site "local function capture was shadowed")))
-                          (let _ (atom c i Tok.Name))))))))))))
+                              (set! (at c.symbol value) i))
+                            (body
+                              (check-scope c d site field-info.binder)))))))))))))
 
       (return unit)))
 
   (fn clone-value (params (c (ref Driver)) (id u64)) unit
     (uses linux (write c))
-    (bounds (stack 880) (steps 17592186044416))
+    (bounds (stack 936) (steps 17592186044416))
 
     (body
       (let plan (sites c))
@@ -535,6 +889,74 @@
               (same c (+ t 1) ty)))))
       (return (same c t ty))))
 
+  (fn parameter-use (params (c (ref Driver)) (group u64) (i u64)) u64
+    (uses (write c))
+    (bounds (stack 176) (steps 4294967296))
+
+    (body
+      (when (== (kind c group) Tok.Params) (body (return (find-parameter c group i))))
+      (let plan (sites c))
+      (let entry (at plan i))
+      (when (or (== entry.binder 0) (!= entry.first 0) (>= entry.binder i))
+        (body
+          (return 0)))
+      (return (find-parameter c group entry.binder))))
+
+  (fn emit-name
+    (params
+      (c (ref Driver))
+      (d u64)
+      (site u64)
+      (expr u64)
+      (i u64)
+      (group u64)
+      (direct bool)
+      (local-call bool)) unit
+    (uses linux (write c))
+    (bounds (stack 1056) (steps 70368744177664))
+
+    (body
+      (let plan (sites c))
+      (let item (at plan i))
+      (when (and (== (kind c group) Tok.Group) (== item.binder 0))
+        (body
+          (let _ (atom c i Tok.Name))
+          (return unit)))
+      (let field c.count)
+      (when (!= item.target 0)
+        (body
+          (let _ (append c i Tok.Field 0))))
+      (cond
+        (on (!= item.first 0)
+          (body
+            (if (literal-capture c item.type-id)
+              (body
+                (let _ (atom c item.type-id (kind c item.type-id))))
+              (body
+                (let ref-id (atom c item.binder Tok.Name))
+                (if local-call
+                  (body
+                    (check-scope c d site item.binder))
+                  (body
+                    (set! (at c.symbol ref-id) item.first)))))))
+        (on (>= item.binder expr)
+          (body
+            (let key (atom c item.binder Tok.Name))
+            (when (== item.binder i) (body (set! (at plan i result) key)))
+            (set! (at c.symbol key) (at plan item.binder result))))
+        (body
+          (let p (parameter-use c group i))
+          (if direct
+            (body
+              (clone-value c (at plan p target)))
+            (body
+              (set! (at c.symbol (atom c p Tok.Name)) (at plan p binder))))))
+      (when (!= item.target 0)
+        (body
+          (let _ (atom c item.target Tok.Name))
+          (finish-form c field)))
+      (return unit)))
+
   (fn direct-values (params (c (ref Driver)) (d u64) (group u64) (expr u64) (end u64))
     bool
     (uses (write c))
@@ -543,15 +965,27 @@
     (body
       (let plan (sites c))
       (let (mut expected) (type u64 (+ group 1)))
+      (when (and (< expected (next c group)) (== (kind c expected) Tok.Name))
+        (body
+          (return false)))
       (for i expr end
         (body
           (let k (kind c i))
-          (when (or (== k Tok.Div) (== k Tok.Rem) (== k Tok.And) (== k Tok.Or))
+          (when
+            (or
+              (== k Tok.Div)
+              (== k Tok.Rem)
+              (== k Tok.And)
+              (== k Tok.Or)
+              (== k Tok.If)
+              (== k Tok.Body)
+              (== k Tok.At)
+              (and (== k Tok.Head) (not (scalar-token c i k))))
             (body
               (return false)))
           (when (== k Tok.Name)
             (body
-              (let b (find-parameter c group i))
+              (let b (parameter-use c group i))
               (when (!= b 0)
                 (body
                   (when
@@ -566,7 +1000,7 @@
 
   (fn operation-result (params (c (ref Driver)) (group u64) (expr u64)) u64
     (uses (write c))
-    (bounds (stack 264) (steps 35184372088832))
+    (bounds (stack 288) (steps 35184372088832))
 
     (body
       (let plan (sites c))
@@ -583,11 +1017,16 @@
               (== k Tok.False))
             (body
               (return 1)))
+          (when (or (== k Tok.At) (== k Tok.Field) (== k Tok.Body) (== k Tok.If))
+            (body
+              (return 0)))
+          (when (== k Tok.Len) (body (return ValueType.U64)))
           (when (== k Tok.Head) (body (return (primitive-scalar c i ValueType.I64))))
           (when (== k Tok.Integer) (body (return 0)))
           (when (== k Tok.Name)
             (body
-              (let p (find-parameter c group i))
+              (when (!= (at plan i target) 0) (body (return 0)))
+              (let p (parameter-use c group i))
               (when (!= p 0) (body (return (primitive-scalar c (+ p 1) ValueType.I64))))
               (let ty (at plan i type-id))
               (when (or (== (kind c ty) Tok.True) (== (kind c ty) Tok.False))
@@ -598,13 +1037,19 @@
       (return 0)))
 
   (fn inline-expression
-    (params (c (ref Driver)) (d u64) (site u64) (end u64) (op u64) (result u64)) unit
+    (params
+      (c (ref Driver))
+      (d u64)
+      (site u64)
+      (end u64)
+      (op u64)
+      (result u64)
+      (group u64)) unit
     (uses linux (write c))
-    (bounds (stack 1136) (steps 4503599627370496))
+    (bounds (stack 1312) (steps 4503599627370496))
 
     (body
-      (let group (group-of c op))
-      (let (mut expr) (type u64 (next c group)))
+      (let (mut expr) (type u64 (next c (group-of c op))))
       (when (== (kind c group) Tok.Params) (body (set! expr (simple-function c op))))
       (when (== expr 0) (body (reject c op "non-scalar operation cannot be inlined")))
       (let plan (sites c))
@@ -645,7 +1090,11 @@
               (let local-id (atom c param Tok.Name))
               (set! (at c.symbol local-id) local-id)
               (set! (at plan param binder) local-id)
-              (let _ (atom c (+ param 1) Tok.Name))
+              (if (== (kind c param) Tok.Name)
+                (body
+                  (set! (at c.nodes binding kind) Tok.Let))
+                (body
+                  (copy-type c (+ param 1) (element-type c (+ param 1)))))
               (clone-value c (at plan param target))
               (finish-form c binding)
               (set! param (next c param))))))
@@ -662,30 +1111,13 @@
           (let source-kind (kind c i))
           (if (== source-kind Tok.Name)
             (body
-              (let p (find-parameter c group i))
-              (if (!= p 0)
-                (body
-                  (if direct
-                    (body
-                      (clone-value c (at plan p target)))
-                    (body
-                      (set! (at c.symbol (atom c i Tok.Name)) (at plan p binder)))))
-                (body
-                  (let item (at plan i))
-                  (if (literal-capture c item.type-id)
-                    (body
-                      (let _ (atom c item.type-id (kind c item.type-id))))
-                    (body
-                      (let ref-id (atom c i Tok.Name))
-                      (if (== result 0)
-                        (body
-                          (when (!= (binding-at c d site i) item.binder)
-                            (body
-                              (reject c site "local function capture was shadowed"))))
-                        (body
-                          (set! (at c.symbol ref-id) item.first))))))))
+              (emit-name c d site expr i group direct (== result 0)))
             (body
-              (let _ (append c i source-kind (next c i)))))
+              (if (is-head (u32 source-kind))
+                (body
+                  (let _ (append c i source-kind (next c i))))
+                (body
+                  (let _ (atom c i source-kind))))))
           (set! (at plan i stop) c.count)))
 
       (for i begin c.count
@@ -703,7 +1135,7 @@
 
   (fn transform (params (c (ref Driver)) (d u64) (r u64)) u64
     (uses linux (write c))
-    (bounds (stack 1360) (steps 18014398509481984))
+    (bounds (stack 1592) (steps 18014398509481984))
 
     (body
       (let plan (sites c))
@@ -724,11 +1156,14 @@
             (on (and (== k Tok.Head) (!= r 0) (!= (static-actual c i) 0))
               (body
                 (let op (static-actual c i))
-                (let (mut result) (type u64 (at plan (at c.symbol i) result)))
-                (when (== (kind c (group-of c op)) Tok.Params)
+                (let (mut group) (type u64 (group-of c op)))
+                (let (mut result) (type u64 (after-second c op)))
+                (when (== (kind c group) Tok.Group)
                   (body
-                    (set! result (after-second c op))))
-                (inline-expression c d i (next c i) op result)
+                    (let signature (operation-type c i))
+                    (set! group signature.group)
+                    (set! result signature.result)))
+                (inline-expression c d i (next c i) op result group)
                 (set! follow (next c i))))
             (on
               (and
@@ -737,7 +1172,9 @@
                 (!= item.target 0)
                 (== (kind c item.target) Tok.Fn))
               (body
-                (inline-expression c d i (next c i) item.target 0)
+                (inline-expression c d i
+                  (next c i) item.target 0
+                  (group-of c item.target))
                 (set! follow (next c i))))
             (body
               (let (mut end) (type u64 (+ c.count 1)))
@@ -759,7 +1196,17 @@
             (body
               (set! depth (- depth 1))
               (let open (at c.scratch depth))
-              (when (and (!= r 0) (== open (+ output 2))) (body (captures c d r 0)))
+              (when (!= r 0)
+                (body
+                  (when (== open (+ output 2)) (body (captures c d r 0)))
+                  (let tag (kind c open))
+                  (when (or (== tag Tok.Head) (== tag Tok.Call))
+                    (body
+                      (let key (at c.symbol (+ open (u64 (== tag Tok.Call)))))
+                      (when (and (> key 0) (== (kind c (- key 1)) Tok.Instance))
+                        (body
+                          (let helper (- key 1))
+                          (captures c d helper helper)))))))
               (finish-form c open)))))
 
       (when (!= depth 0) (body (reject c d "unbalanced static expansion")))
@@ -785,7 +1232,7 @@
 
   (fn local-declaration (params (c (ref Driver)) (d u64) (id u64)) unit
     (uses linux (write c))
-    (bounds (stack 1104) (steps 1125899906842624))
+    (bounds (stack 2032) (steps 36028797018963968))
 
     (body
       (let (mut parent) (type u64 0))
@@ -811,7 +1258,7 @@
 
   (fn stage-function (params (c (ref Driver)) (d u64)) u64
     (uses linux (write c))
-    (bounds (stack 1544) (steps 36028797018963968))
+    (bounds (stack 2504) (steps 288230376151711744))
 
     (body
       (let plan (sites c))
@@ -862,7 +1309,7 @@
 
   (fn stage-operations (params (c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 1688) (steps 72057594037927936))
+    (bounds (stack 2672) (steps 576460752303423488))
     (spec
       (ensures (>= c.globals (old c.globals)) (<= c.globals (len c.decl))))
 
@@ -879,13 +1326,22 @@
           (let d (at c.decl j))
           (when (== (kind c d) Tok.Fn)
             (body
-              (set! (at c.decl j) (stage-function c d))))))
+              (let concrete (stage-function c d))
+              (set! (at plan concrete first) d)
+              (set! (at c.decl j) concrete)))))
+
+      (for j 0 n
+        (body
+          (let d (at c.decl j))
+          (when (and (== (kind c d) Tok.Fn) (== (at plan (at plan d first) result) 2))
+            (body
+              (set! (at c.pc d) 2)))))
 
       (return unit)))
 
   (fn inline-operations (params (c (ref Driver)) (d u64) (r u64)) u64
     (uses linux (write c))
-    (bounds (stack 1416) (steps 36028797018963968))
+    (bounds (stack 1648) (steps 36028797018963968))
     (spec
       (ensures (or (== result d) (== result (old c.count))) (< result c.count)))
 

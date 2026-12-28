@@ -147,7 +147,7 @@ must declare it with `(open-record)`.
 
 ### Name a local comparison
 
-A local `fn` names a scalar expression. The
+A local `fn` names a pure expression. The
 [status board](examples/status_app/status.blade) uses one predicate to check two
 pairs of timestamps:
 
@@ -162,6 +162,23 @@ pairs of timestamps:
 The compiler substitutes these comparisons at their call sites. The
 [status tests](test/runner/status_app.blade) check that the executable is
 byte-for-byte identical to one built with the comparisons written out.
+
+You can also pass a local function or an anonymous function as a static
+argument. Import `Seq` to search the rows from the earlier example. The
+compiler infers the type of `r` from `rows` and the operation signature
+in `find-index`:
+
+```lisp
+(let target (u64 42))
+(let found (find-index rows (fn (r) (== r.count target))))
+```
+
+To give the type explicitly, write `(fn ((r Row)) (== r.count target))`.
+Both forms expand at compile time. Use `if`, `cond`, `match` or a `body`
+with immutable `let` bindings, and call pure helpers. Operations can read
+records, shared references and slices. They can capture immutable scalar,
+record and slice values. Use a typed binding if the compiler cannot infer a
+capture's type. You cannot store a function or return it as a value.
 
 ### Compute a constant during compilation
 
@@ -410,7 +427,7 @@ Exporting a struct does not expose its fields or constructor. Put
 [FramePlan](src/std/encoding/frames.blade).
 
 Import [Seq](src/std/collections/seq.blade) to specialize a loop with a
-scalar function. For example, `(count-if xs (fn ((x u8)) (> x cutoff)))`
+pure function. For example, `(count-if xs (fn (x) (> x cutoff)))`
 captures the threshold without a runtime callback. The
 [sequence example](test/blade/stdlib/std_seq.blade) combines a map and a
 fold in one pass. Audit the caller to see which contracts were proved
