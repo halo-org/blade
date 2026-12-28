@@ -1,0 +1,332 @@
+(module ProjectMutations
+  (export main)
+  (import Lex Parse Mutate Io FdIo)
+
+  (axiom child (nr 56) (args flags stack ptid ctid tls))
+
+  (axiom execute-file (nr 59) (args path argv env))
+
+  (axiom wait-child (nr 61) (args pid status options usage))
+
+  (axiom redirect (nr 33) (args from to))
+
+  (axiom timeout (nr 37) (args seconds))
+
+  (axiom process-id (nr 39) (args ignored))
+
+  (axiom mkdir (nr 83) (args path mode))
+
+  (axiom rmdir (nr 84) (args path))
+
+  (axiom unlink (nr 87) (args path))
+
+  (const CurrentDirectory u64 4294967196)
+
+  (const NotFound i64 0xfffffffffffffffe)
+
+  (const Failure u64 2)
+
+  (const ChildFailure u64 126)
+
+  (struct Address
+    (data (slice u8)))
+
+  (struct Command
+    (bytes (array u8 16384))
+    (offsets (array u64 72))
+    (count u64)
+    (used u64))
+
+  (fn fail (params (message (slice u8))) u64
+    (uses linux (read message))
+    (bounds (stack 512) (steps 1099511627776))
+
+    (body
+      (let _ (write-line 2 message))
+      (return Failure)))
+
+  (fn copy (params (dst (mut-slice u8)) (start u64) (text (slice u8))) u64
+    (bounds (stack 256) (steps 1048576))
+
+    (body
+      (let n (len text))
+      (assert (<= n 16384))
+      (for i 0 n
+        (body
+          (set! (at dst (+ start i)) (at text i))))
+
+      (return (+ start n))))
+
+  (fn push (params (cmd (mut-ref Command)) (arg (slice u8))) bool
+    (uses (write cmd) (read arg))
+    (bounds (stack 512) (steps 2097152))
+
+    (body
+      (when
+        (or
+          (>= (+ cmd.count 1) (len cmd.offsets))
+          (>= (+ cmd.used (len arg)) (len cmd.bytes)))
+        (body
+          (return false)))
+      (set! (at cmd.offsets cmd.count) cmd.used)
+      (set! cmd.count (+ cmd.count 1))
+      (let start cmd.used)
+      (let end (copy cmd.bytes start arg))
+      (set! (at cmd.bytes end) 0)
+      (set! cmd.used (+ end 1))
+      (return true)))
+
+  (fn sink (params) i64
+    (uses linux)
+    (bounds (stack 512) (steps 2097152))
+
+    (body
+      (let (mut null) (type (array u8 10)))
+      (let _ (copy null 0 "/dev/null"))
+      (return (openat CurrentDirectory null 2 0))))
+
+  (fn run (params (cmd (ref Command)) (quiet bool)) u64
+    (uses linux
+      (syscall child)
+      (syscall execute-file)
+      (syscall wait-child)
+      (syscall timeout)
+      (syscall redirect)
+      (read cmd))
+    (bounds (stack 4096) (steps 5000000))
+
+    (body
+      (let pid (i64 (syscall5 56 17 0 0 0 0)))
+      (when (< pid 0) (body (return ChildFailure)))
+      (when (== pid 0)
+        (body
+          (let _ (syscall1 37 10))
+          (let fd (sink))
+          (when
+            (and
+              (>= fd 0)
+              (== (syscall2 33 fd 0) 0)
+              (== (syscall2 33 fd 1) 1)
+              (or (not quiet) (== (syscall2 33 fd 2) 2)))
+            (body
+              (when (>= fd 3)
+                (body
+                  (let _ (close fd))))
+              (let (mut pointers) (type (array u64 72)))
+              (let first (Address cmd.bytes))
+              (let base (at (view-as u64 (ref-window (ref first))) 0))
+              (for i 0 cmd.count
+                (body
+                  (set! (at pointers i) (+ base (at cmd.offsets i)))))
+
+              (let _ (syscall3 59 base (ptr (view-as u8 pointers)) 0))))
+          (let _ (exit-group ChildFailure))))
+      (let (mut status) (type (array u32 1)))
+      (let done (i64 (syscall4 61 pid (ptr (view-as u8 status)) 0 0)))
+      (when (or (!= done pid) (!= (& (at status 0) 255) 0))
+        (body
+          (return ChildFailure)))
+      (return (>> (at status 0) 8))))
+
+  (fn create (params (dir (slice u8))) bool
+    (uses linux (syscall mkdir) (read dir))
+    (bounds (stack 256) (steps 64))
+
+    (body
+      (return (== (syscall2 83 (ptr dir) 448) 0))))
+
+  (fn remove-file (params (file (slice u8))) bool
+    (uses linux (syscall unlink) (read file))
+    (bounds (stack 256) (steps 64))
+
+    (body
+      (let rc (i64 (syscall1 87 (ptr file))))
+      (return (or (== rc 0) (== rc NotFound)))))
+
+  (fn remove-dir (params (dir (slice u8))) bool
+    (uses linux (syscall rmdir) (read dir))
+    (bounds (stack 256) (steps 64))
+
+    (body
+      (return (== (syscall1 84 (ptr dir)) 0))))
+
+  (fn load (params (file (slice u8)) (data (mut-slice u8))) u64
+    (uses linux (read file) (write data))
+    (bounds (stack 512) (steps 134217728))
+
+    (body
+      (let fd (openat CurrentDirectory file 0 0))
+      (when (< fd 0) (body (return 0)))
+      (let (mut size) (type u64 0))
+      (while (< size (len data))
+        (decreases (- (len data) size))
+        (body
+          (let n (read fd (window data size (- (len data) size))))
+          (when (<= n 0)
+            (body
+              (let code (close fd))
+              (when (or (< n 0) (!= code 0)) (body (return 0)))
+              (return size)))
+          (set! size (+ size (u64 n)))))
+
+      (let _ (close fd))
+      (return 0)))
+
+  (fn save (params (file (slice u8)) (bytes (slice u8))) bool
+    (uses linux (read file bytes))
+    (bounds (stack 512) (steps 1099511627776))
+
+    (body
+      (let fd (openat CurrentDirectory file 0x20241 384))
+      (when (< fd 0) (body (return false)))
+      (let ok (write-str (u64 fd) bytes))
+      (return (and (== (close fd) 0) ok))))
+
+  (fn report
+    (params (source (slice u8)) (site (ref Mutation)) (number u64) (result Verdict))
+    bool
+    (uses linux (read source site result))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (body
+      (let (mut line) (type (array u8 512)))
+      (let start
+        (if (== result Verdict.Survived)
+          (copy line 0 "(survived ")
+          (if (== result Verdict.ProofKilled)
+            (copy line 0 "(proof-killed ")
+            (if (== result Verdict.TestKilled)
+              (copy line 0 "(test-killed ")
+              (copy line 0 "(compile-rejected ")))))
+      (let n
+        (mutation-record 1 source site number true (window line start (- 510 start))))
+      (when (== n 0) (body (return false)))
+      (let end (copy line (- (+ start n) 1) ")\n"))
+      (return (write-str 1 (window line 0 end)))))
+
+  (fn summary (params (count u64) (survivors u64)) u64
+    (uses linux)
+    (bounds (stack 512) (steps 8796093022208))
+
+    (body
+      (when
+        (not
+          (and
+            (write-str 1 "(summary (mutants ")
+            (write-u64 1 count)
+            (write-str 1 ") (survived ")
+            (write-u64 1 survivors)
+            (write-line 1 "))")))
+        (body
+          (return (fail "cannot write summary"))))
+      (return (u64 (!= survivors 0)))))
+
+  (fn campaign
+    (params
+      (src (slice u8))
+      (image (slice u8))
+      (build (ref Command))
+      (test (ref Command))) u64
+    (uses linux (read src image build test))
+    (bounds (stack 131072) (heap 33558528) (steps 18446744073709551615))
+
+    (body
+      (let input (mmap 1048577))
+      (let size (load (argv 2) input))
+      (when (== size 0)
+        (body
+          (return (fail "cannot read source (expected 1 byte to 1 MiB)"))))
+      (let source (window input 0 size))
+      (let tokens (view-as Token (mmap 3145728)))
+      (let tree (view-as Node (mmap 5242880)))
+      (let spans (view-as SourceSpan (mmap 5242880)))
+      (let sites (view-as Mutation (mmap 12582912)))
+      (let mutant (mmap 2097152))
+      (when (or (!= (len mutant) 2097152) (== (len sites) 0))
+        (body
+          (return (fail "cannot allocate mutation buffers"))))
+      (let count (mutations source tokens tree spans sites))
+      (when (== count InvalidMutations)
+        (body
+          (return (fail "invalid source or mutation catalogue too large"))))
+      (when
+        (not (and (save src source) (== (run build false) 0) (== (run test false) 0)))
+        (body
+          (return (fail "original must build and pass before mutation"))))
+      (let (mut survivors) (type u64 0))
+      (for i 0 count
+        (body
+          (let site (ref (at sites i)))
+          (let n (emit-mutant source site mutant))
+          (when (not (and (> n 0) (remove-file image) (save src (window mutant 0 n))))
+            (body
+              (return (fail "cannot stage mutant"))))
+          (let built (run build true))
+          (let (mut tested) (type u64 0))
+          (when (== built 0) (body (set! tested (run test true))))
+          (let verdict (classify-mutation built tested))
+          (when (== verdict Verdict.Invalid)
+            (body
+              (let _ (write-str 2 "invalid build/test exit or timeout at mutation "))
+              (let _ (write-u64 2 (+ i 1)))
+              (return (fail ""))))
+          (when (== verdict Verdict.Survived) (body (set! survivors (+ survivors 1))))
+          (when (not (report source site (+ i 1) verdict))
+            (body
+              (return (fail "cannot write mutation report"))))))
+
+      (return (summary count survivors))))
+
+  (fn main (params) u64
+    (uses linux (syscall process-id))
+    (bounds (stack 262144) (heap 33558528) (steps 18446744073709551615))
+
+    (body
+      (when (or (< (argc) 4) (> (argc) 66))
+        (body
+          (return (fail "usage: blade-mutate COMPILER SOURCE TEST [DEPENDENCY...]"))))
+      (let (mut dir) (type (array u8 64)))
+      (let (mut source) (type (array u8 96)))
+      (let (mut image) (type (array u8 96)))
+      (let prefix (copy dir 0 ".blade-mutate-"))
+      (let pid (syscall1 39 0))
+      (let width (u64-to-dec (window dir prefix 20) pid))
+      (let name (window dir 0 (+ prefix width)))
+      (let n (copy source 0 name))
+      (let m (copy image 0 name))
+      (let a (copy source n "/mutant.blade"))
+      (let b (copy image m "/test"))
+      (let src (window source 0 a))
+      (let exe (window image 0 b))
+      (let (mut build) (type Command))
+      (let (mut test) (type Command))
+      (when
+        (not
+          (and
+            (push (mut-ref build) (argv 1))
+            (push (mut-ref build) "build")
+            (push (mut-ref build) src)
+            (push (mut-ref test) exe)))
+        (body
+          (return (fail "compiler path too long"))))
+      (for i 3 (argc)
+        (body
+          (let path (argv i))
+          (when
+            (or (== (len path) 0) (== (at path 0) 45) (not (push (mut-ref build) path)))
+            (body
+              (return (fail "expected explicit file paths (16 KiB combined limit)"))))))
+
+      (when (not (and (push (mut-ref build) "-o") (push (mut-ref build) exe)))
+        (body
+          (return (fail "arguments exceed 16 KiB"))))
+      (when (not (create dir))
+        (body
+          (return (fail "cannot create private mutation workspace"))))
+      (let result (campaign src exe (ref build) (ref test)))
+      (let clean-src (remove-file source))
+      (let clean-image (remove-file image))
+      (when (not (and (remove-dir dir) clean-src clean-image))
+        (body
+          (return (fail "cannot remove mutation workspace"))))
+      (return result))))

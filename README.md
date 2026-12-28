@@ -455,6 +455,33 @@ numbers, lines and columns start at one. `--all` adds byte edits. Ranges
 start at zero and exclude the end byte. `--index` prints only the changed
 module. Keep file order fixed. Change 11 alters the carriage return test.
 
+### Run a mutation campaign
+
+The [standalone runner](test/mutation/project.blade) tests changes to a
+single file. Only run it on trusted projects. It executes the original and
+each successfully built mutant with your permissions. This example uses
+the meter client as a test.
+
+```sh
+build/blade_rel build --std src/lex.blade src/parse.blade src/mutate.blade test/mutation/project.blade -o build/blade-mutate
+build/blade-mutate build/blade_rel examples/meter/meter.blade examples/meter/main.blade
+```
+
+Pass the compiler path, the file to mutate, a test with a `main` function
+and any additional source files. You can copy both binaries to another
+project. Run them from a writable directory. The runner checks that the
+original builds and passes, then stages each change in a private directory
+without editing the source. It emits one verdict per site in the order
+shown by `mutate --all`, then a summary.
+`(survived (mutation 2 ...))` means the test still passed. Use `--index 2`
+on the same source file to inspect the change.
+
+Tests should return zero for success and one for failure. An assertion
+failure also kills a mutant. The runner exits 0 if none survived, 1 if
+any survived and 2 on an error, including a failed baseline, unexpected
+test exit or child timeout (10 seconds). It does not compare printed
+output.
+
 Use [test.sh](test.sh) with `--mutations` for the compiler and standard
 library. A surviving change can reveal a missing test. For ByteRing and
 BTree, `--witness` searches for a short sequence that distinguishes a change
