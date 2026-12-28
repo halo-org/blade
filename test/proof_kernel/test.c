@@ -109,6 +109,48 @@ static void check_logic(void) {
     g.atoms--; REJECT(g,high);
 }
 
+/* In a chain of six implications, negating the conclusion fixes both
+   ends. Only a link at an exposed end is unit. Thus either end can be
+   peeled five times, and the last link must give a conflict. Enumerate
+   all 6! hint orders for every polarity of the seven propositions. */
+static void check_rup_orders(void) {
+    const uint8_t vars[] = {31, 1, 30, 15, 16, 7, 0};
+    Goal g = {.atoms=MAX, .hyps=6};
+    for (unsigned i=0; i<MAX; ++i) g.atom[i].op = PROP;
+    unsigned valid=0, invalid=0;
+    for (unsigned signs=0; signs<128; ++signs) {
+        uint8_t lits[7];
+        for (unsigned i=0; i<7; ++i) lits[i] = vars[i] | (signs & POS(i) ? NEG : 0);
+        for (unsigned i=0; i<6; ++i) {
+            uint32_t a=POS(vars[i]), b=POS(vars[i+1]);
+            uint32_t pos=(lits[i] & NEG ? a : 0) | (lits[i+1] & NEG ? 0 : b);
+            g.hyp[i] = (Clause){pos,(a | b) ^ pos};
+        }
+        uint32_t ends = POS(vars[0]) | POS(vars[6]);
+        g.goal = (Clause){(g.hyp[0].pos | g.hyp[5].pos) & ends,
+                          (g.hyp[0].neg | g.hyp[5].neg) & ends};
+        uint8_t proof[] = {HYP,0, HYP,0, HYP,0, HYP,0, HYP,0, HYP,0,
+                           RUP,6,2,lits[0]^NEG,lits[6]};
+        for (unsigned order=0; order<720; ++order) {
+            uint8_t links[] = {0,1,2,3,4,5};
+            unsigned rank=order;
+            int ok=1;
+            for (unsigned n=6; n; --n) {
+                unsigned k=rank%n;
+                rank /= n;
+                if (k && k+1<n) ok=0;
+                proof[2*(6-n)+1]=links[k];
+                if (k+1<n) memmove(links+k,links+k+1,n-k-1);
+            }
+            CHECK(VERIFY(g,proof) == (ok ? 7u : 0u));
+            if (ok) ++valid; else ++invalid;
+        }
+    }
+    CHECK(valid == 128*32 && invalid == 128*(720-32));
+    negatives += invalid;
+    printf("rup_orders_valid=%u rup_orders_invalid=%u\n",valid,invalid);
+}
+
 static void check_arithmetic(void) {
     Goal g = arithmetic;
     g.atom[2].linear[0] = -1; REJECT(g,bounds); /* equality is not strict */
@@ -311,6 +353,33 @@ static size_t check_trace(Trace f) {
     return steps;
 }
 
+/* Three difference bounds sum to -1, but relaxing the last one by a
+   single unit allows equality. Encode any subset of the edges as negated
+   reverse inequalities. Their integer complements must include the -1. */
+static void check_order_cycles(void) {
+    const int nodes[] = {0, TERMS-1, 1, 0};
+    const int cost[] = {INT32_MAX, INT32_MIN, 0};
+    for (unsigned signs=0; signs<8; ++signs) {
+        Circuit g = {.n=4, .nh=3};
+        int p[] = {CYCLE,2,3,4,0, CHAIN,5,2,2,3,3,4,4,0};
+        for (unsigned j=0; j<3; ++j) {
+            int id=j+2, x=nodes[j], y=nodes[j+1];
+            int neg=!!(signs & POS(j));
+            g.gate[id] = neg ? (Gate){G_DIFF,y,x,-1-cost[j]} : (Gate){G_DIFF,x,y,cost[j]};
+            p[1+j] = p[7+2*j] = g.hyp[j] = neg ? -id : id;
+        }
+        CHECK(check_trace((Trace){&g,p,COUNT(p)}) == 2);
+        Circuit bad=g;
+        bad.gate[4].k += signs & 4 ? -1 : 1;
+        FALSE_TRACE(bad,p);
+        bad=g;
+        bad.gate[3].x=2; /* edges no longer balance */
+        FALSE_TRACE(bad,p);
+        p[7] = -p[7]; /* wrong sign for the learned clause's first pivot */
+        FALSE_TRACE(g,p);
+    }
+}
+
 static void check_traces(void) {
     size_t goal_prefixes=prefixes;
     for (size_t i=0; i<COUNT(traces); ++i) check_trace(traces[i]);
@@ -422,6 +491,10 @@ int main(int argc, char **argv) {
     mutations();
     truth_tables();
     CHECK(negatives >= 142 && prefixes >= 313);
+    size_t before=negatives, cuts=prefixes;
+    check_rup_orders();
+    check_order_cycles();
+    CHECK(negatives == before + 128*(720-32) + 3*8 && prefixes == cuts + 8*14);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
