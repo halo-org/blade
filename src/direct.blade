@@ -3284,6 +3284,24 @@
       (when (not (fits c op "(u64 (at S P))" vars 0)) (body (return false)))
       (return (!= (checked-word-load c id (at vars 18) (at vars 15) 5 8) 0))))
 
+  (fn emit-imm (params (c (ref Driver)) (imm u64) (n u64)) unit
+    (uses (write c))
+    (bounds (stack 104) (steps 8192))
+
+    (body
+      (let o c.out)
+      (when (>= n 128)
+        (body
+          (le o (- imm 512) 3)
+          (return (le o n 4))))
+      (when (and (== n 0) (== imm 0xf88348)) (body (return (le o 0xc08548 3))))
+      (when (and (== n 1) c.inline-guards c.frame-ops)
+        (body
+          (when (== imm 0xc08348) (body (return (le o 0xc0ff48 3))))
+          (when (== imm 0xe88348) (body (return (le o 0xc8ff48 3))))))
+      (le o imm 3)
+      (return (byte o n))))
+
   (fn arith (params (c (ref Driver)) (id u64) (k u64) (flags bool)) u64
     (uses (write c))
     (bounds (stack 239144) (steps 288230376151711744))
@@ -3351,17 +3369,7 @@
               (return (cast-value o t))))
           (when (and (!= imm 0) (< n 0x80000000))
             (body
-              (if (>= n 128)
-                (body
-                  (le o (- imm 512) 3)
-                  (le o n 4))
-                (body
-                  (if (and (== n 0) (== alu 0x39))
-                    (body
-                      (le o 0xc08548 3))
-                    (body
-                      (le o imm 3)
-                      (byte o n)))))
+              (emit-imm c imm n)
               (set! immediate true)))
           (when
             (and (or (== k 8) (== k 13)) (and (< t 256) (< n (* 8 (type-width c t)))))
@@ -4302,6 +4310,71 @@
       (bind o normal)
       (return unit)))
 
+  (fn leaf-action (params (c (ref Driver)) (p u64) (ret u64) (t u64)) u64
+    (uses (write c))
+    (bounds (stack 1416) (steps 4503599627370496))
+
+    (body
+      (when (or (> t 9) (>= p ret) (!= (next c p) ret)) (body (return 0)))
+      (let d (- p 3))
+      (let block (last-child c d))
+      (let x (+ block 2))
+      (let end (next c d))
+      (when
+        (or
+          (> (+ x 1) end)
+          (> end (+ x 3))
+          (!= (kind c block) Tok.Body)
+          (!= (kind c (+ block 1)) Tok.Return)
+          (!= (next c x) end)
+          (unit-name c p)
+          (!= (machine-policy c d) 0)
+          (!= (machine-policy c c.current) 0))
+        (body
+          (return 0)))
+      (let ty (emission-type c (+ p 1)))
+      (when
+        (and
+          (== t 5)
+          (== ty t)
+          (== end (+ x 3))
+          (== (kind c (+ x 1)) Tok.Name)
+          (same c p (+ x 1))
+          (== (kind c (+ x 2)) Tok.Integer))
+        (body
+          (let k (kind c x))
+          (let op (imm8-op k (alu-op (opcode (u32 k)))))
+          (when (or (== op 0) (== op 0xf88348)) (body (return 0)))
+          (let n (number c (+ x 2)))
+          (when (< n 0x80000000) (body (return (| op (<< n 32)))))))
+      (when
+        (and
+          (== end (+ x 2))
+          (== (kind c x) Tok.Len)
+          (descriptor ty)
+          (== t 5)
+          (== (kind c (+ x 1)) Tok.Name)
+          (same c p (+ x 1)))
+        (body
+          (return (+ 8 1))))
+      (when
+        (or
+          (!= end (+ x 1))
+          (!= (kind c x) Tok.Name)
+          (> (shape ty) 1)
+          (< (elem ty) 256))
+        (body
+          (return 0)))
+      (let owner-id (- (elem ty) 256))
+      (when (!= (kind c owner-id) Tok.Struct) (body (return 0)))
+      (let keys (dotted-parts c x false))
+      (when (or (== keys 0) (!= (at c.symbol p) (u32 keys))) (body (return 0)))
+      (let field (field-id c owner-id (>> keys 32)))
+      (when (!= (emission-type c (+ field 1)) t) (body (return 0)))
+      (let off (number c (last-child c field)))
+      (when (>= off 128) (body (return 0)))
+      (return (+ off 1))))
+
   (fn invoke (params (c (ref Driver)) (d u64) (id u64) (arg u64) (end u64)) u64
     (uses (write c))
     (bounds (stack 239272) (steps 288230376151711744))
@@ -4328,7 +4401,6 @@
                 (+ off (& layout 255)))))
           (result-slot c id off)
           (return (+ parent 256))))
-      (let (mut x) (type u64 arg))
       (when (and (== (kind c d) Tok.Type) (!= (at c.symbol d) 0))
         (body
           (die-msg c id 23 "private record representation"
@@ -4344,15 +4416,15 @@
           (while (< f (next c d))
             (decreases (- (next c d) f))
             (body
-              (when (>= x end) (body (die-arity c id d 29 0 end)))
+              (when (>= arg end) (body (die-arity c id d 29 0 end)))
               (let dest (+ off (number c (last-child c f))))
               (let ft (emission-type c (+ f 1)))
-              (let _ (convert c ft (expression c x) x true))
-              (store c ft dest x)
+              (let _ (convert c ft (expression c arg) arg true))
+              (store c ft dest arg)
               (set! f (next c f))
-              (set! x (next c x))))
+              (set! arg (next c arg))))
 
-          (when (!= x end) (body (die-arity c id d 29 0 end)))
+          (when (!= arg end) (body (die-arity c id d 29 0 end)))
           (result-slot c id off)
           (return t)))
       (when (!= (kind c d) Tok.Fn)
@@ -4373,19 +4445,37 @@
               (rel o (checked-call c d) (at c.pc (+ d 2)))
               (return t)))))
       (let (mut p) (type u64 (+ d 3)))
+      (when
+        (and c.release (not c.trace) (not c.effects) (< arg end) (== (next c arg) end))
+        (body
+          (let action (leaf-action c p ret t))
+          (when (!= action 0)
+            (body
+              (let _ (convert c (emission-type c (+ p 1)) (expression c arg) arg false))
+              (if (> action 128)
+                (body
+                  (emit-imm c (u32 action) (>> action 32)))
+                (body
+                  (load-op o t)
+                  (if (== action 1)
+                    (body
+                      (byte o 0))
+                    (body
+                      (offset o 0 (- action 1))))))
+              (return t)))))
       (let (mut bytes) (type u64 0))
       (while (< p ret)
         (decreases (- ret p))
         (body
-          (when (>= x end) (body (die-arity c id d 31 0 end)))
-          (argument c x (emission-type c (+ p 1)))
+          (when (>= arg end) (body (die-arity c id d 31 0 end)))
+          (argument c arg (emission-type c (+ p 1)))
           (prefix-push c 1)
-          (set! x (next c x))
+          (set! arg (next c arg))
           (set! p (next c p))
           (set! bytes (+ bytes 8))))
 
       (prefix-pop c (>> bytes 3))
-      (when (!= x end) (body (die-arity c id d 32 0 end)))
+      (when (!= arg end) (body (die-arity c id d 32 0 end)))
       (when (aggregate t)
         (body
           (if (ends-in-return c (last-child c d))
