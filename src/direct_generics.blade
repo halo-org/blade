@@ -2,6 +2,13 @@
   (export record-align pending-layout formal infer-layout instantiate)
   (import DirectContext DirectStatic Check Diag Lex Parse X64)
 
+  (fn nominal-code ((code u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures (== result (!= code (u8 code)))))
+
+    (return (!= code (u8 code))))
+
   (fn record-align ((c (ref Driver)) (ty u64)) u64
     (uses (read c))
     (bounds (stack 1264) (steps 17592186044416))
@@ -10,7 +17,7 @@
 
     (when (== (shape ty) 1) (return 8))
     (let base (elem ty))
-    (when (and (>= base 256) (not (descriptor ty)))
+    (when (and (nominal-code base) (not (descriptor ty)))
       (let d (- base 256))
       (when (== (kind c d) Tok.Enum) (return (& (at c.pc d) 255))))
     (return (payload-align c ty)))
@@ -41,8 +48,8 @@
     (diag-write (word c i))
     (diag-write "')\n")
     (diag-node c i "invalid generic form here")
-    (when (!= sec 0) (diag-node-sec c sec "related generic template here"))
-    (when (> (len help) 0) (diag-help help))
+    (diag-node-sec c sec "related generic template here")
+    (when (!= (len help) 0) (diag-help help))
     (die-note-core c i)
     (let _ (exit-group 4))
     (return unit))
@@ -419,7 +426,7 @@
 
     (let automatic (== (at c.nodes (+ d 2) size) 0))
     (let (mut size) (type u64 0))
-    (let (mut align) (type u64 1))
+    (let (mut padding-mask) (type u64))
     (let first (u64 (members c d)))
     (let (mut f) (type u64 first))
     (let end (u64 (next c d)))
@@ -428,10 +435,10 @@
       (invariant (>= node first))
       (when (== node f)
         (let ty (resolve-type c (+ f 1)))
-        (let base (elem ty))
         (let a (record-align c ty))
-        (when (and (>= base 256) (and (!= (shape ty) 1) (not (descriptor ty))))
-          (let inner (- base 256))
+        (when
+          (and (nominal-code (elem ty)) (and (!= (shape ty) 1) (not (descriptor ty))))
+          (let inner (- (elem ty) 256))
           (when
             (or (pending-layout c inner) (and (== (kind c inner) Tok.Enum) (== a 0)))
             (return false)))
@@ -442,7 +449,7 @@
             (die-layout c d f "unsupported field alignment or duplicate field" 0 0 false
               "use a distinct name and a supported field type"))
           (generic-error c f))
-        (when (> a align) (set! align a))
+        (set! padding-mask (| padding-mask (- a 1)))
         (let pos (* a (/ (+ size (- a 1)) a)))
         (when (> w (- 65536 pos))
           (when automatic
@@ -457,7 +464,8 @@
         (set! size (+ pos w))
         (set! f (next c f))))
 
-    (let padded (* align (/ (+ size (- align 1)) align)))
+    (let align (+ padding-mask 1))
+    (let padded (* align (/ (+ size padding-mask) align)))
     (if automatic
       (body
         (set! (at c.nodes (+ d 3) flat) padded)
@@ -486,23 +494,22 @@
           (when (!= (at c.nodes t flat) Tok.Fn)
             (set! (at c.decl j) (clone-data c r t (at c.nodes t flat)))))))
 
-    (when (== first c.count) (return unit))
-    (bind-globals c)
-    (for check 0 declarations
-      (invariant (<= check declarations))
-      (when (>= (at c.decl check) first)
-        (let r (u64 (at c.symbol (at c.decl check))))
-        (let stop (u64 (- (next c r) r)))
-        (assert (<= stop 262144))
-        (for i 3 stop
-          (invariant (>= i 3))
-          (let ty (resolve-type c (+ r i)))
-          (when
-            (or
-              (and (< ty 256) (== (payload-align c ty) 0))
-              (and (>= ty 256) (!= (kind c (- ty 256)) Tok.Struct)))
-            (generic-error c (+ r i))))))
-
+    (when (!= first c.count)
+      (bind-globals c)
+      (for check 0 declarations
+        (invariant (<= check declarations))
+        (when (>= (at c.decl check) first)
+          (let r (u64 (at c.symbol (at c.decl check))))
+          (let stop (u64 (- (next c r) r)))
+          (assert (<= stop 262144))
+          (for i 3 stop
+            (invariant (>= i 3))
+            (let ty (resolve-type c (+ r i)))
+            (when
+              (or
+                (and (not (nominal-code ty)) (== (payload-align c ty) 0))
+                (and (nominal-code ty) (!= (kind c (- ty 256)) Tok.Struct)))
+              (generic-error c (+ r i)))))))
     (return unit))
 
   (fn helper-arguments
@@ -560,16 +567,22 @@
     (register-instance c q)
     (return (+ q 1)))
 
+  (fn variant-key ((tag (slice u8)) (root (slice u8))) (slice u8)
+    (uses (read tag root))
+    (bounds (stack 64) (steps 128))
+
+    (let skip (len root))
+    (return (window tag skip (- (len tag) skip))))
+
   (fn variant-name ((tag (slice u8)) (root (slice u8)) (key (slice u8))) bool
     (uses (read tag root key))
-    (bounds (stack 152) (steps 4294967296))
+    (bounds (stack 144) (steps 4294967296))
 
-    (let skip (+ (len root) 1))
-    (return (and (prefixed tag root) (equal (window tag skip (- (len tag) skip)) key))))
+    (return (and (prefixed tag root) (equal (variant-key tag root) key))))
 
   (fn specialized-variant ((c (ref Driver)) (t u64) (r u64) (id u64)) u64
     (uses (read c))
-    (bounds (stack 1200) (steps 1125899906842624))
+    (bounds (stack 1192) (steps 1125899906842624))
 
     (let name (word c id))
     (let first (u64 (+ t 3)))
@@ -581,9 +594,8 @@
       (when (== node f)
         (when (and (== (kind c f) Tok.Name) (prefixed name (word c f)))
           (let d (nominal-type c (argument-for c t r f)))
-          (when (!= d 0)
-            (let start (+ (len (word c f)) 1))
-            (let key (window name start (- (len name) start)))
+          (when (== (kind c d) Tok.Enum)
+            (let key (variant-key name (word c f)))
             (let initial (u64 (members c d)))
             (let (mut v) (type u64 initial))
             (let variants-end (u64 (next c d)))
@@ -601,7 +613,7 @@
     ((c (ref Driver)) (t u64) (r u64) (id u64) (first u64) (type-pos bool) (code bool))
     u64
     (uses linux (write c))
-    (bounds (stack 1288) (steps 9007199254740992))
+    (bounds (stack 1280) (steps 9007199254740992))
 
     (let k (kind c id))
     (when (and (!= k Tok.Name) (!= k Tok.Head)) (return id))
