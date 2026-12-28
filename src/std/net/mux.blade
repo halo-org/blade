@@ -77,7 +77,7 @@
 
   (fn mux-stream ((m (ref Multiplexer)) (id u8)) MuxStream
     (uses (read m))
-    (bounds (stack 80) (steps 41))
+    (bounds (stack 80) (steps 37))
     (spec
       (requires (> id 0) (<= id 16))
       (ensures
@@ -87,8 +87,8 @@
             (u64 (at m.rx (- id 1)))
             (at m.phase (- id 1))))))
 
-    (assert (and (> id 0) (<= id 16)))
-    (let i (- id 1))
+    (let i (sub64 id 1))
+    (assert (< i 16))
     (let tx (u64 (at m.tx i)))
     (let rx (u64 (at m.rx i)))
     (assert (<= tx 64))
@@ -137,17 +137,17 @@
     ((m (ref Multiplexer)) (kind u8) (id u8) (value u8) (sending bool) (commit bool))
     MuxStatus
     (uses (write m))
-    (bounds (stack 160) (steps 290))
+    (bounds (stack 160) (steps 282))
 
     (when (or (== kind Ping) (== kind Pong))
       (return (select (== id 0) MuxStatus.Accepted MuxStatus.Rejected)))
-    (when (or (== id 0) (> id 16)) (return MuxStatus.Rejected))
+    (let i (sub64 id 1))
+    (when (>= i 16) (return MuxStatus.Rejected))
     (when (and (== kind Syn) (!= (& id 1) (u8 (== m.odd sending))))
       (return MuxStatus.Rejected))
     (let (mut s) (type MuxStream (mux-stream m id)))
     (let status (advance (ref s) kind value sending))
     (when (and commit (== status MuxStatus.Accepted))
-      (let i (- id 1))
       (set! (at m.phase i) s.phase)
       (set! (at m.tx i) (u8 s.tx))
       (set! (at m.rx i) (u8 s.rx)))
@@ -161,7 +161,7 @@
       (data (slice u8))
       (out (mut-slice u8))) MuxAction
     (uses (read data) (write m out))
-    (bounds (stack 344) (steps 1226))
+    (bounds (stack 344) (steps 1478))
     (spec
       (ensures (mux-emitted (old m) m kind id value data out result)))
 
@@ -178,36 +178,47 @@
     (set! (at out 1) id)
     (set! (at out 2) value)
     (for i 0 size
+      (invariant (<= i size))
       (set! (at out (+ 3 i)) (at data i)))
 
     (return (MuxAction (+ 3 size) MuxStatus.Accepted kind id value)))
 
   (fn mux-step ((m (ref Multiplexer)) (src (slice u8))) MuxAction
     (uses (write m) (read src))
-    (bounds (stack 352) (steps 27229))
+    (bounds (stack 352) (steps 26981))
     (spec
       (ensures (mux-consumed (old m) m src result)))
 
     (when m.failed (return (MuxAction 0 MuxStatus.Failed 0 0 0)))
+    (let (mut stop) (type u64 2))
+    (when (> m.buffered 2) (set! stop (+ 2 (at m.inbox 2))))
     (for i 0 67
-      (invariant (<= i 67))
-      (when (== i (len src)) (return (MuxAction i MuxStatus.NeedInput 0 0 0)))
-      (set! (at m.inbox m.buffered) (at src i))
-      (let n (+ m.buffered 1))
-      (when (>= n 3)
+      (invariant (<= i 67) (<= i (len src)))
+      (let n (+ m.buffered i))
+      (when (== i (len src))
+        (assert (<= n 66))
+        (set! m.buffered n)
+        (return (MuxAction i MuxStatus.NeedInput 0 0 0)))
+      (set! (at m.inbox n) (at src i))
+      (when (== n stop)
         (let kind (at m.inbox 0))
         (let id (at m.inbox 1))
         (let value (at m.inbox 2))
-        (let complete (or (!= kind Data) (== n (+ 3 value))))
-        (when (or (== n 3) complete)
-          (when (!= (apply-frame m kind id value false complete) MuxStatus.Accepted)
-            (set! m.failed true)
-            (return (MuxAction (+ i 1) MuxStatus.Failed kind id value)))
-          (when complete
-            (set! m.buffered 0)
-            (return (MuxAction (+ i 1) MuxStatus.Accepted kind id value)))))
-      (assert (<= n 66))
-      (set! m.buffered n))
+        (let complete (or (!= kind Data) (!= n 2)))
+        (set! m.failed
+          (!= (apply-frame m kind id value false complete) MuxStatus.Accepted))
+        (when (or complete m.failed)
+          (if m.failed
+            (body
+              (assert (< n 67))
+              (set! m.buffered n))
+            (body
+              (set! m.buffered 0)))
+          (return
+            (MuxAction
+              (+ i 1)
+              (select m.failed MuxStatus.Failed MuxStatus.Accepted) kind id value)))
+        (set! stop (+ 2 value))))
 
     (return (MuxAction 67 MuxStatus.NeedInput 0 0 0)))
 
