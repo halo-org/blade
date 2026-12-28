@@ -467,6 +467,92 @@
     (need (== (len rows.data) 0) file)
     unit)
 
+  (fn lattice-model ((data (mut-slice u32)) (mode u64) (result (mut-slice u32)))
+    (slice u8)
+    (uses (write data result))
+    (bounds (stack 4096) (steps 1048576))
+
+    (let (mut base) (type u64 10))
+    (let (mut count) (type u64 8))
+    (for level 0 3
+      (let start (u64 (at data (+ 2 (* level 2)))))
+      (let width (u64 (at data (+ 3 (* level 2)))))
+      (when (> (+ start width) count) (return "bounds"))
+      (set! base (+ base (* 2 start)))
+      (set! count width))
+
+    (let strict (at data 8))
+    (let factor (<< (u64 1) (lane-shift mode)))
+    (let (mut state) (type u32 (^ (at data 0) (at data 1))))
+    (let (mut prior) (type u32 17))
+    (for i 0 count
+      (let index (+ base (* 2 i)))
+      (let key (at data index))
+      (let word (at data (+ index 1)))
+      (let code (% key 4))
+      (let (mut value) (type u32 17))
+      (when (and (== i strict) (!= code 1)) (return "tag"))
+      (when (== code 1)
+        (let payload-word (+ word (select (== i strict) prior (u32 0))))
+        (set! value (^ payload-word 0x80000001)))
+      (when (== code 2) (set! value (+ 257 (% word 256))))
+      (when (== code 3) (set! value (- (u32 0) key)))
+      (let next-key (^ key (+ (^ state prior) value)))
+      (let next-value (u32 (+ (u64 word) (* factor (u64 next-key)))))
+      (set! (at data index) next-key)
+      (set! (at data (+ index 1)) next-value)
+      (set! state (^ next-value (/ next-key 8)))
+      (set! prior value))
+
+    (let final (+ state prior))
+    (set! (at data 0) (^ final (at data 10)))
+    (set! (at data 1) (+ (at data 11) (* 2 (at data 0))))
+    (set! (at result 0) (^ final (at data 1)))
+    "ok")
+
+  (fn lattice-requests
+    ((s (ref Launch)) (totals (ref Totals)) (backend u64) (cmd (slice u8)) (mode u64))
+    unit
+    (uses linux (write s totals) (read cmd))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut header) (type (array u32 6)))
+    (set! (at header 0) 32768)
+    (set! (at header 1) 32776)
+    (set! (at header 2) 14)
+    (set! (at header 3) 120)
+    (set! (at header 4) 32768)
+    (set! (at header 5) 120)
+    (let file "test/blade/fuzz/lattice.cases")
+    (let (mut rows) (type Cursor (Cursor (load file))))
+    (for i 0 48
+      (let line (split (ref rows) 10))
+      (let (mut row) (type Cursor (Cursor line)))
+      (let (mut data) (type (array u32 30)))
+      (fill (view-as u8 data) (+ i (* 1025 mode)))
+      (for j 2 9
+        (set! (at data j) (decimal (next-item (ref row)))))
+
+      (let (mut tags) (type Cursor (Cursor "1 2 3 0 3 1 2 1")))
+      (for j 0 8
+        (let at-key (+ 10 (* 2 j)))
+        (let kind (u32 (decimal (next-item (ref tags)))))
+        (set! (at data at-key) (| (& (at data at-key) 0xfffffffc) kind)))
+
+      (set! (at data 11) 0xffffffff)
+      (set! (at data 13) 0x800000ff)
+      (set! (at data 21) 0)
+      (let packet (join (view-as u8 header) (view-as u8 data)))
+      (let (mut result) (type (array u32 1)))
+      (let outcome (lattice-model data mode result))
+      (need (same row.data outcome) line)
+      (let expected
+        (if (same outcome "ok") (join (view-as u8 result) (view-as u8 data)) ""))
+      (run-request s totals backend cmd packet expected (same outcome "tag")))
+
+    (need (== (len rows.data) 0) file)
+    unit)
+
   (fn kernel-requests
     ((s (ref Launch))
       (totals (ref Totals))
@@ -477,6 +563,7 @@
     (uses linux (write s totals) (read cmd name))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
 
+    (when (same name "lattice") (return (lattice-requests s totals backend cmd mode)))
     (when (same name "cascade") (return (cascade-requests s totals backend cmd mode)))
     (let lanes (same name "lanes"))
     (let (mut header) (type (array u32 6)))
@@ -549,12 +636,16 @@
       (let old (split (ref row) 124))
       (let src (replacement base old row.data))
       (save (path s "@/bad") (replacement src "(export run)" k.exports))
+      (let label
+        (join (select (< code 10) "error[E00" "error[E0") (join (number code) "]:")))
       (deny s totals (args "--nonfunc @/bad" driver) code reason)
+      (require s (has s.errors label) label)
       (save (path s "@/bad") src)
       (for j 0 2
         (let kind (select (== j 0) "arm64" "wasm32"))
         (reject s
           (args (join "build/blade_rel build --target=" kind) "@/bad") code reason)
+        (require s (has s.errors label) label)
         (require s (== (len s.output) 0) "unexpected target output")
         (set! totals.rejected (+ totals.rejected 1))))
 
@@ -579,6 +670,12 @@
         (let shift (join (number (lane-shift mode)) ")"))
         (set! src (replacement src "(<< n 1)" (join "(<< n " shift)))
         (set! src (replacement src "(>> n 1)" (join "(>> n " shift))))
+      (when (same k.name "lattice")
+        (let shift (join (number (lane-shift mode)) ")"))
+        (set! src (replacement src "(<< k 1)" (join "(<< k " shift)))
+        (when (>= mode 2)
+          (set! src (replacement src "(Flip 7 u32)" "(Flip 0x80000001 u32)"))
+          (set! src (replacement src "(Idle 0)" "(Idle 0xffffffff)"))))
       (when (same k.name "cascade")
         (let shift (join (number (lane-shift mode)) ")"))
         (set! src (replacement src "(rotate state 1)" (join "(rotate state " shift)))
@@ -629,6 +726,15 @@
         (== totals.verified 214)
         (== totals.rejected 512)
         (== totals.traps (select with-v8 864 720))) "generated feature check counts")
+    (kernel-checks s
+      (ref totals) node
+      (Kernel "lattice" "(export run Record peek)" 4 40))
+    (need
+      (and
+        (== totals.runs (select with-v8 1624 1364))
+        (== totals.verified 250)
+        (== totals.rejected 752)
+        (== totals.traps (select with-v8 1440 1200))) "nested record views")
     (count-field "feature_samples=" totals.samples)
     (count-field "feature_runs=" totals.runs)
     (count-field "feature_verified=" totals.verified)
