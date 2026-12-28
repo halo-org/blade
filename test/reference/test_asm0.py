@@ -138,12 +138,18 @@ def addressing(asm):
                 modrm = (0x40 if short else 0x80) | ((j & 7) << 3) | (i & 7)
                 sib = b'\x24' if i & 7 == 4 else b''
                 rex = 0x48 | (4 if j >= 8 else 0) | (1 if i >= 8 else 0)
-                for op, prefix, opcode in [(f'mov {reg},{mem}', rex, b'\x8b'),
-                                            (f'mov {mem},{reg}', rex, b'\x89'),
-                                            (f'movb {reg},{mem}', rex, b'\x0f\xb6'),
-                                            (f'movb {mem},{reg}', rex - 8, b'\x88')]:
-                    source.append(op)
-                    code.extend(bytes([prefix]) + opcode + bytes([modrm]) + sib + disp)
+                # Opcodes for the store and load directions. Unlike the
+                # ALU instructions, TEST has no direction bit.
+                for name, store, load in [('mov', 0x89, 0x8b), ('movb', 0x88, 0x0fb6),
+                                          ('add', 0x01, 0x03), ('or', 0x09, 0x0b),
+                                          ('and', 0x21, 0x23), ('sub', 0x29, 0x2b),
+                                          ('xor', 0x31, 0x33), ('cmp', 0x39, 0x3b),
+                                          ('test', 0x85, 0x85)]:
+                    suffix = bytes([modrm]) + sib + disp
+                    source.append(f'{name} {reg},{mem}')
+                    code.extend(bytes([rex]) + load.to_bytes(1 + (load > 255), 'big') + suffix)
+                    source.append(f'{name} {mem},{reg}')
+                    code.extend(bytes([rex - 8 if name == 'movb' else rex, store]) + suffix)
     assert run(asm, '\n'.join(source).encode()) == elf(code)
     print(f'asm0_memory_encodings={len(source)}')
 
@@ -168,6 +174,33 @@ def immediate_forms(asm):
                 code.extend(pack('b' if short else '<i', value))
     assert run(asm, ' '.join(source).encode()) == elf(code)
     print(f'asm0_immediate_encodings={len(source)}')
+
+
+def wide_moves(asm):
+    # A 32-bit destination clears the upper half. A sign-extended imm32
+    # and an exact 64-bit literal require different opcodes. Compare both
+    # spellings of each negative value with the same unsigned bit pattern.
+    source, code = [], bytearray()
+    values = {0, 1, -1}
+    for bit in (7, 8, 15, 16, 23, 24, 31, 32, 47, 48, 55, 56, 63):
+        for delta in (-1, 0, 1):
+            values.add((1 << bit) + delta)
+            values.add(max(-(1 << 63), -(1 << bit) + delta))
+    for i, reg in enumerate(REGS):
+        for value in sorted(values):
+            word = value % 2**64
+            if word < 2**32:
+                prefix = b'\x41' if i >= 8 else b''
+                insn = prefix + bytes([0xb8 + i % 8]) + pack('<I', word)
+            elif word >= 2**64 - 2**31:
+                insn = bytes([0x48 + i // 8, 0xc7, 0xc0 + i % 8]) + pack('<i', word - 2**64)
+            else:
+                insn = bytes([0x48 + i // 8, 0xb8 + i % 8]) + pack('<Q', word)
+            for literal in dict.fromkeys((str(value), hex(value), hex(word))):
+                source.append(f'mov {reg},{literal}')
+                code.extend(insn)
+    assert run(asm, '\n'.join(source).encode()) == elf(code)
+    print(f'asm0_wide_moves={len(source)}')
 
 
 def fixups(asm):
@@ -200,7 +233,11 @@ def fixups(asm):
 
 def malformed_operands(asm):
     cases = []
-    for reg in ('rax', 'rsp', 'rbp', 'r8', 'r12', 'r13', 'r15'):
+    for reg in REGS:
+        for op in ('mov', 'movb', 'test', 'and', 'xor', 'sub'):
+            cases.extend([f'{op} [{reg}],[rbx]', f'{op} r8,[{reg}+12', f'{op} [{reg}]'])
+        for op in ('inc', 'dec', 'neg', 'not', 'idiv'):
+            cases.append(f'{op} [{reg}]')
         for disp in ('+2147483648', '-2147483649', '+0x80000000', '-0x80000001',
                      '+', '-', '+0x', '+12q', '+r9', '*2'):
             cases.extend([f'mov r15,[{reg}{disp}]', f'movb [{reg}{disp}],rdx'])
@@ -305,6 +342,7 @@ if __name__ == '__main__':
         encodings(assembler)
         addressing(assembler)
         immediate_forms(assembler)
+        wide_moves(assembler)
         fixups(assembler)
         malformed_operands(assembler)
         boundaries(assembler)

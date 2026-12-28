@@ -1,5 +1,6 @@
 """Shared host checks for private seed builds and the native CLI."""
 from contextlib import contextmanager
+from itertools import permutations
 import os
 from pathlib import Path
 import re
@@ -158,8 +159,13 @@ def check_edits(exe, library, client):
     expected = {(library, 'return'): (b'(+ x 7)', b'0', 0),
                 (library, 'arithmetic'): (b'+', b'-', 23),
                 (client, 'return'): (b'(plus 30)', b'0', 0)}
-    work = library.parent
-    for order in ((library, client), (client, library)):
+    return edit_orders(exe, (library, client), expected)
+
+
+def edit_orders(exe, paths, expected):
+    work = paths[0].parent
+    count = 0
+    for order in permutations(paths):
         rows = forms(checked(exe, 'mutate', '--all', *order).stdout)
         seen = set()
         for n, row in enumerate(rows, 1):
@@ -173,7 +179,10 @@ def check_edits(exe, library, client):
             seen.add((path, op))
             data = path.read_bytes()
             keyword = b'return' if op == 'return' else b'+'
-            assert location == ('at', '2', str(data.splitlines()[1].index(keyword) + 1))
+            prefix = data[:data.index(keyword)]
+            line = prefix.count(b'\n') + 1
+            column = len(prefix.rsplit(b'\n', 1)[-1]) + 1
+            assert location == ('at', str(line), str(column)), row
             start, end = map(int, change[1:3])
             assert data[start:end] == before and change[3] == f'"{after.decode()}"'
             patched = data[:start] + after + data[end:]
@@ -187,7 +196,12 @@ def check_edits(exe, library, client):
             checked(exe, 'build', '--nonfunc', *inputs, '-o', image)
             checked(exe, 'verify', image)
             assert checked(image, status=status).stdout == b'', row
+            count += 1
         assert seen == expected.keys()
+        for index in ('0', str(len(rows) + 1)):
+            result = checked(exe, 'mutate', '--index', index, *order, status=1, error=None)
+            assert not result.stdout and result.stderr.startswith(b'error[E001]:'), index
+    return count
 
 
 def check_diagnostics(compilers, work):
@@ -207,6 +221,64 @@ def check_diagnostics(compilers, work):
             assert p.stderr.splitlines()[1].strip() == b'--> ' + where, p.stderr
             errors.append(p.stderr)
         assert len(set(errors)) == 1
+
+
+def check_chain(compilers, library):
+    # Put an adapter between the original caller and callee. Callers are
+    # direct edges, but affected modules are a transitive, ordered subset.
+    work = library.parent
+    adapter, root = work / 'lift ops.blade', work / 'root cli.blade'
+    prefix = (b'(module Lift (export bump) (import Ops)\r\n'
+              b' (fn bump ((x u64)) u64 (bounds (stack 192) (steps 128))\r\n'
+              b'    (return ')
+    adapter.write_bytes(prefix + b'(+ (plus x) 11))))\r\n')
+    root.write_bytes(b'(module Cli (export main) (import Lift)\n\n'
+                     b'  (fn main () u64 (bounds (stack 512) (steps 512)) (return (bump 30))))\n')
+    names = {library: ('module', 'Ops', ('export', 'plus')),
+             adapter: ('module', 'Lift', ('export', 'bump')),
+             root: ('module', 'Cli', ('export', 'main'))}
+    paths = tuple(names)
+    queries = edits = rejected = 0
+    for exe in compilers:
+        for order in permutations(paths):
+            for i, path in enumerate(paths):
+                _, module, (_, fn) = names[path]
+                target = f'{module}.{fn}'
+                incoming = [('Lift.bump',), ('Cli.main',), ()][i]
+                callers = checked(exe, 'inspect', '--callers', target, *order)
+                assert forms(callers.stdout) == [('callers', target, *incoming)]
+                for name in (module, target):
+                    affected = checked(exe, 'inspect', '--affected', name, *order)
+                    expected = [names[p] for p in order if p in paths[i:]]
+                    assert forms(affected.stdout) == [('affected', name, *expected)]
+                queries += 3
+        edits += edit_orders(exe, paths, {
+            (library, 'return'): (b'(+ x 7)', b'0', 11),
+            (library, 'arithmetic'): (b'+', b'-', 34),
+            (adapter, 'return'): (b'(+ (plus x) 11)', b'0', 0),
+            (adapter, 'arithmetic'): (b'+', b'-', 26),
+            (root, 'return'): (b'(bump 30)', b'0', 0)})
+
+    # The offending module moves, but its diagnostic and raw byte column
+    # must not vary with discovery order or the compiler used to build it.
+    out = work / 'refused'
+    for value, code, offset in [(b'123q', 3, 3), (b'0xGG', 3, 2), (b'01', 3, 0),
+                                (b'unknown', 12, 0), (b'18446744073709551616', 14, 0),
+                                (b'false', 21, 0), (b'(plus false)', 21, 6), (b'(plus)', 34, 1)]:
+        adapter.write_bytes(prefix + value + b')))\r\n')
+        where = f'{adapter}:3:{len(prefix.splitlines()[-1]) + 1 + offset}'.encode()
+        errors = set()
+        for order in permutations(paths):
+            for exe in compilers:
+                result = checked(exe, 'build', *order, '-o', out, status=code, error=None)
+                assert not result.stdout and not out.exists()
+                assert result.stderr.startswith(f'error[E{code:03}]:'.encode()), result.stderr
+                assert result.stderr.splitlines()[1].strip() == b'--> ' + where, result.stderr
+                errors.add(result.stderr)
+                rejected += 1
+        assert len(errors) == 1, errors
+    assert (queries, edits, rejected) == (108, 60, 96)
+    print(f'cli_chain_queries={queries} cli_chain_edits={edits} cli_chain_diagnostics={rejected}')
 
 
 def check_headers(cli):
@@ -253,6 +325,7 @@ def check_cli(cli):
         check_inspection(exe, library, client)
         check_edits(exe, library, client)
     check_diagnostics(compilers, work)
+    check_chain(compilers, library)
     check_headers(cli)
     print('native_cli: 2 compilers, 24 queries, 12 edits, 6 diagnostic and 8 header checks')
 
