@@ -70,13 +70,15 @@
       (ensures (<= result 2) (implies (!= result 0) (!= (old row) 0))))
 
     (when (== row 0) (return 0))
-    (let (mut i) (type u64 (+ row 1)))
-    (while (< i (next c row))
-      (decreases (- (next c row) i))
-      (when (and (== (kind c i) Tok.Head) (contains c i p))
-        (when (equal (word c i) "write") (return 2))
-        (when (equal (word c i) "read") (return 1)))
-      (set! i (next c i)))
+    (let (mut remaining) (type u32 (u32 (count-list c (+ row 1) (next c row)))))
+    (set! row (+ row 1))
+    (while (> remaining 0)
+      (decreases remaining)
+      (when (and (== (kind c row) Tok.Head) (contains c row p))
+        (when (equal (word c row) "write") (return 2))
+        (when (equal (word c row) "read") (return 1)))
+      (set! row (next c row))
+      (set! remaining (- remaining 1)))
 
     (return 0))
 
@@ -84,12 +86,12 @@
     (uses (read c))
     (bounds (stack 816) (steps 281474976710656))
 
-    (let row (slot c d Tok.Uses))
-    (when (== row 0) (return unit))
+    (set! d (slot c d Tok.Uses))
     (let (mut seen) (type bool false))
-    (let (mut i) (type u64 (+ row 1)))
-    (while (< i (next c row))
-      (decreases (- (next c row) i))
+    (let (mut i) (type u64 (+ d 1)))
+    (let (mut remaining) (type u32 (u32 (count-list c i (next c d)))))
+    (while (> remaining 0)
+      (decreases remaining)
       (let write (equal (word c i) "write"))
       (when (and (or write (equal (word c i) "read")) (contains c i p))
         (when
@@ -101,7 +103,8 @@
             "access row contradicts the declared loan mode" "parameter type here"
             "use 'read' for shared access and 'write' for exclusive access"))
         (set! seen true))
-      (set! i (next c i)))
+      (set! i (next c i))
+      (set! remaining (- remaining 1)))
 
     (return unit))
 
@@ -147,21 +150,26 @@
 
     (let row (slot c d Tok.Uses))
     (let (mut p) (type u64 (+ d 3)))
-    (let stop (after-second c d))
+    (let stop (u64 (after-second c d)))
     (let (mut inferred) false)
     (let (mut loans) false)
-    (while (< p stop)
-      (decreases (- stop p))
-      (let t (+ p 1))
-      (let k (kind c t))
-      (when (and (exclusive-ref c t) (not (handler-loan c t))) (return Boundary))
-      (when (or (== k Tok.Ref) (== k Tok.MutSlice)) (set! loans true))
-      (when
-        (and
-          (or (== k Tok.Ref) (== k Tok.MutSlice) (== k Tok.Slice))
-          (== (declared-mode c row p) LoanMode.None))
-        (set! inferred true))
-      (set! p (next c p)))
+    (assert (<= stop 262144))
+    (for node d stop
+      (invariant (>= node d))
+      (when (== node p)
+        (when (and (exclusive-ref c (+ p 1)) (not (handler-loan c (+ p 1))))
+          (return Boundary))
+        (when (or (== (kind c (+ p 1)) Tok.Ref) (== (kind c (+ p 1)) Tok.MutSlice))
+          (set! loans true))
+        (when
+          (and
+            (or
+              (== (kind c (+ p 1)) Tok.Ref)
+              (== (kind c (+ p 1)) Tok.MutSlice)
+              (== (kind c (+ p 1)) Tok.Slice))
+            (== (declared-mode c row p) LoanMode.None))
+          (set! inferred true))
+        (set! p (next c p))))
 
     (when (and (not loans) (== (kind c stop) Tok.Ref)) (return LoanBody))
     (when (not inferred) (return NoCheck))
@@ -345,51 +353,56 @@
 
   (fn path ((c (ref Driver)) (s (ref Loans)) (id u64)) Path
     (uses (write c) (read s))
-    (bounds (stack 2016) (steps 4503599627370496))
+    (bounds (stack 1912) (steps 4503599627370496))
 
-    (let (mut base) (type u64 id))
-    (while (and (< base (next c id)) (component c base))
-      (decreases (- (next c id) base))
-      (set! base (+ base 1)))
+    (let end (u64 (next c id)))
+    (assert (<= end 262144))
+    (let (mut base) (type u64 end))
+    (for node id end
+      (invariant (>= node id))
+      (when (and (== base end) (not (component c node))) (set! base node)))
 
-    (when (>= base (next c id)) (return (unknown)))
-    (let (mut x) (type Path (unknown)))
-    (when (== (kind c base) Tok.Bytes)
-      (set! x (root-path c base 0x200002 Storage.Shared)))
+    (when (== base end) (return (unknown)))
+    (let (mut x) (type Path))
+    (let (mut ty) (type u64 0))
+    (let (mut storage) Storage.Shared)
+    (when (== (kind c base) Tok.Bytes) (set! ty 0x200002))
     (when (== (kind c base) Tok.Name)
       (let text (word c base))
-      (let (mut n) (type u64 s.count))
-      (while (> n 0)
-        (decreases n)
+      (let total (u64 s.count))
+      (assert (<= total 256))
+      (for index 0 total
+        (invariant (<= index total))
+        (let n (- total index))
         (let b (ref (at s.items (- n 1))))
         (when
           (and
+            (== x.via 0)
             (>= id b.start)
             (< id b.stop)
             (or (same c base b.name) (prefixed text (word c b.name))))
           (set! x b.path)
           (set! x.via (u32 n))
           (let (mut start) (type u64 (+ 1 (len (word c b.name)))))
-          (for j start (+ 1 (len text))
+          (let stop (u64 (+ 1 (len text))))
+          (assert (<= stop 2097153))
+          (for j start stop
             (invariant (>= j start))
             (when (or (== j (len text)) (== (at text j) 46))
               (project c
                 (ref x) base
                 (intern c 0 (+ (u64 (at c.nodes base start)) start) (- j start)))
-              (set! start (+ j 1))))
-
-          (set! n 1))
-        (set! n (- n 1))))
+              (set! start (+ j 1)))))))
     (when (and (== x.bytes.root 0) (== (kind c base) Tok.Name))
       (let d (find-decl c base))
       (when (and (!= d 0) (== (kind c d) Tok.Const))
         (let t (resolve-type c (+ d 2)))
         (when (or (== (shape t) LoanShape.Slice) (value-aggregate t))
-          (set! x (root-path c d t Storage.Shared)))))
+          (set! ty t)
+          (set! x.bytes.root d))))
     (when (and (== x.bytes.root 0) (== (kind c base) Tok.Head))
       (let d (find-decl c base))
-      (let (mut ty) (type u64 0))
-      (let (mut storage) Storage.Local)
+      (set! storage Storage.Local)
       (cond
         (on (== d 0)
           (body
@@ -411,11 +424,15 @@
             (set! ty (resolve-type c (after-second c d)))
             (when (not (value-aggregate ty)) (set! ty 0))))
         (body
-          (when (== (kind c d) Tok.Struct) (set! ty (+ 256 d)))))
-      (when (!= ty 0) (set! x (root-path c base ty storage))))
+          (when (== (kind c d) Tok.Struct) (set! ty (+ 256 d))))))
+    (when (!= ty 0)
+      (when (== x.bytes.root 0) (set! x.bytes.root base))
+      (set! x (root-path c x.bytes.root ty storage)))
     (when (== x.bytes.root 0) (return x))
-    (while (> base id)
-      (decreases (- base id))
+    (let depth (u64 (- base id)))
+    (assert (<= depth 262144))
+    (for step 0 depth
+      (invariant (<= step depth))
       (set! base (- base 1))
       (let k (kind c base))
       (cond
@@ -494,12 +511,14 @@
     (uses (read s))
     (bounds (stack 48) (steps 32768))
 
-    (let (mut parent) (type u64 via))
-    (while (> parent i)
-      (decreases parent)
-      (when (== (- parent 1) i) (return true))
-      (let from (ref (at s.items (- parent 1))))
-      (set! parent from.path.via))
+    (let (mut links) (type u64 256))
+    (while (!= links 0)
+      (decreases links)
+      (when (<= via i) (return false))
+      (when (== (- via 1) i) (return true))
+      (let from (ref (at s.items (- via 1))))
+      (set! via from.path.via)
+      (set! links (- links 1)))
 
     (return false))
 
@@ -692,7 +711,7 @@
 
   (fn binding ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 2648) (steps 9007199254740992))
+    (bounds (stack 2544) (steps 9007199254740992))
 
     (let name (+ i 1))
     (let t (+ i 2))
@@ -745,7 +764,7 @@
 
   (fn memory-argument ((c (ref Driver)) (s (ref Loans)) (arg u64) (write bool)) Path
     (uses (write c) (read s))
-    (bounds (stack 2192) (steps 9007199254740992))
+    (bounds (stack 2088) (steps 9007199254740992))
 
     (let x (path c s arg))
     (when (or (== x.bytes.root 0) (== x.bytes.storage Storage.Unknown))
@@ -755,7 +774,7 @@
 
   (fn require-read-body ((c (ref Driver)) (s (ref Loans)) (d u64)) unit
     (uses (write c s))
-    (bounds (stack 88) (steps 281474976710656))
+    (bounds (stack 64) (steps 2055))
 
     (let caller (at c.pc s.fn-id))
     (when (not (or (== caller Boundary) (== caller SharedSlices) (== caller ReadBody)))
@@ -773,7 +792,7 @@
       (when
         (and
           (!= (& c.pure-roots (<< (u64 1) i)) 0)
-          (== (owner c d) (at c.files i root)))
+          (== (at c.module-id d) (at c.files i root)))
         (return unit)))
 
     (set! (at c.pc d) (+ Pending s.pending))
@@ -820,57 +839,68 @@
 
   (fn arguments ((c (ref Driver)) (s (ref Loans)) (d u64) (first u64) (end u64)) unit
     (uses (write c s))
-    (bounds (stack 2600) (steps 72057594037927936))
+    (bounds (stack 2552) (steps 72057594037927936))
 
-    (let ret (after-second c d))
+    (let ret (u64 (after-second c d)))
     (let (mut i) (type u64 first))
-    (let (mut p) (type u64 (+ d 3)))
-    (while (and (< p ret) (< i end))
-      (decreases (- ret p))
-      (let access-mode (mode c d p))
-      (when (!= access-mode LoanMode.None)
-        (let write (== access-mode LoanMode.Write))
-        (let x (memory-argument c s i write))
-        (when
-          (and write
-            (not (lasting-argument c s.fn-id p (ref x)))
-            (captures-input c d p (last-child c d) (next c d)))
-          (reject c i "stored slice could outlive its backing storage"))
-        (when (and (not write) (== (kind c (+ p 1)) Tok.Ref)) (require-read-body c s d))
-        (let (mut later) (type u64 (next c i)))
-        (let (mut formal) (type u64 (next c p)))
-        (while (and (< later end) (< formal ret))
-          (decreases (- end later))
-          (when (== (mode c d formal) LoanMode.None)
-            (for at-id later (next c later)
-              (invariant (>= at-id later))
+    (let params (u64 (+ d 3)))
+    (let (mut p) (type u64 params))
+    (assert (<= ret 262144))
+    (for node params ret
+      (invariant (>= node params))
+      (when (and (== node p) (< i end))
+        (let (mut access-mode) (mode c d p))
+        (when (!= access-mode LoanMode.None)
+          (let write (== access-mode LoanMode.Write))
+          (let x (memory-argument c s i write))
+          (when
+            (and write
+              (not (lasting-argument c s.fn-id p (ref x)))
+              (captures-input c d p (last-child c d) (next c d)))
+            (reject c i "stored slice could outlive its backing storage"))
+          (when (and (not write) (== (kind c (+ p 1)) Tok.Ref))
+            (require-read-body c s d))
+          (let later (u64 (next c i)))
+          (let (mut actual) (type u64 later))
+          (let (mut formal) (type u64 (next c p)))
+          (assert (<= end 262144))
+          (for at-id later end
+            (invariant (>= at-id later))
+            (when (< formal ret)
+              (when (== at-id actual) (set! access-mode (mode c d formal)))
               (when
-                (or
-                  (and write (mentioned c at-id x.bytes.root))
-                  (!= (target c at-id) 0))
-                (reject c at-id "evaluate this argument before taking the loan"))))
-          (set! later (next c later))
-          (set! formal (next c formal)))
+                (and
+                  (== access-mode LoanMode.None)
+                  (or
+                    (and write (mentioned c at-id x.bytes.root))
+                    (!= (target c at-id) 0)))
+                (reject c at-id "evaluate this argument before taking the loan"))
+              (when (== (+ at-id 1) (next c actual))
+                (set! actual (next c actual))
+                (set! formal (next c formal)))))
 
-        (let (mut j) (type u64 first))
-        (let (mut q) (type u64 (+ d 3)))
-        (while (< j i)
-          (decreases (- i j))
-          (let other (mode c d q))
-          (when (and (!= other LoanMode.None) (or write (== other LoanMode.Write)))
-            (let y (path c s j))
-            (when (not (distinct-paths c s.fn-id (ref x) (ref y)))
-              (conflict c i j (ref x) (ref y) true (== other LoanMode.Write))))
-          (set! j (next c j))
-          (set! q (next c q))))
-      (set! i (next c i))
-      (set! p (next c p)))
+          (let (mut j) (type u64 first))
+          (let (mut q) (type u64 params))
+          (let prior (u64 i))
+          (assert (<= prior 262144))
+          (for earlier first prior
+            (invariant (>= earlier first))
+            (when (== earlier j)
+              (let other (mode c d q))
+              (when (and (!= other LoanMode.None) (or write (== other LoanMode.Write)))
+                (let y (path c s j))
+                (when (not (distinct-paths c s.fn-id (ref x) (ref y)))
+                  (conflict c i j (ref x) (ref y) true (== other LoanMode.Write))))
+              (set! j (next c j))
+              (set! q (next c q)))))
+        (set! i (next c i))
+        (set! p (next c p))))
 
     (return unit))
 
   (fn witness ((c (ref Driver)) (s (ref Loans)) (i u64)) bool
     (uses (write c) (read s))
-    (bounds (stack 2376) (steps 36028797018963968))
+    (bounds (stack 2272) (steps 36028797018963968))
 
     (let end (u64 (next c i)))
     (assert (<= end 262144))
@@ -899,23 +929,27 @@
 
   (fn premises ((c (ref Driver)) (s (ref Loans)) (d u64)) unit
     (uses (write c) (read s))
-    (bounds (stack 2456) (steps 72057594037927936))
+    (bounds (stack 2384) (steps 72057594037927936))
 
     (let spec-id (slot c d Tok.Spec))
     (let pre (+ spec-id 1))
     (when (or (== spec-id 0) (!= (kind c pre) Tok.Requires)) (return unit))
-    (let (mut i) (type u64 (+ pre 1)))
-    (while (< i (next c pre))
-      (decreases (- (next c pre) i))
-      (when
-        (and
-          (== (kind c i) Tok.Head)
-          (equal (word c i) "disjoint")
-          (== (find-decl c i) 0))
-        (when (not (witness c s i))
-          (reject c i "disjoint requires independent loan parameters"))
-        (when (!= (len c.evidence) 0) (set! (at c.evidence i) 1)))
-      (set! i (next c i)))
+    (let first (u64 (+ pre 1)))
+    (let (mut i) (type u64 first))
+    (let stop (u64 (next c pre)))
+    (assert (<= stop 262144))
+    (for node first stop
+      (invariant (>= node first))
+      (when (== node i)
+        (when
+          (and
+            (== (kind c i) Tok.Head)
+            (equal (word c i) "disjoint")
+            (== (find-decl c i) 0))
+          (when (not (witness c s i))
+            (reject c i "disjoint requires independent loan parameters"))
+          (when (!= (len c.evidence) 0) (set! (at c.evidence i) 1)))
+        (set! i (next c i))))
 
     (return unit))
 
@@ -947,7 +981,7 @@
   (fn installs-slice ((c (ref Driver)) (s (ref Loans)) (assignment u64) (x (ref Path)))
     bool
     (uses (write c) (read s x))
-    (bounds (stack 2240) (steps 36028797018963968))
+    (bounds (stack 2136) (steps 36028797018963968))
 
     (let site (+ assignment 1))
     (let source (+ site 1))
@@ -977,7 +1011,7 @@
 
   (fn visit ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
-    (bounds (stack 3352) (steps 144115188075855872))
+    (bounds (stack 3304) (steps 144115188075855872))
 
     (let k (kind c i))
     (when (or (== k Tok.Let) (== k Tok.Var))
@@ -1017,13 +1051,17 @@
           (return unit)))
       (when (or (equal label "ptr") (equal label "view-as") (equal label "ref-window"))
         (reject c i "unchecked pointer conversion in a loan scope"))
-      (let (mut a) (type u64 (+ callee-name 1)))
-      (while (< a (next c i))
-        (decreases (- (next c i) a))
-        (let x (path c s a))
-        (when (and (alias-type x.ty) (!= x.via 0))
-          (reject c a "loan cannot be captured in an aggregate or intrinsic"))
-        (set! a (next c a))))
+      (let first (u64 (+ callee-name 1)))
+      (let (mut a) (type u64 first))
+      (let stop (u64 (next c i)))
+      (assert (<= stop 262144))
+      (for node first stop
+        (invariant (>= node first))
+        (when (== node a)
+          (let x (path c s a))
+          (when (and (alias-type x.ty) (!= x.via 0))
+            (reject c a "loan cannot be captured in an aggregate or intrinsic"))
+          (set! a (next c a)))))
     (when (and (== k Tok.Ref) (not (allowed-borrow c i)))
       (reject c i "loan cannot escape into a result or stored value"))
     (when (or (== k Tok.Set) (== k Tok.Put))
@@ -1092,7 +1130,7 @@
 
   (fn bind-bytes ((c (ref Driver)) (s (ref Loans)) (id u64)) unit
     (uses (write c s))
-    (bounds (stack 2216) (steps 9007199254740992))
+    (bounds (stack 2112) (steps 9007199254740992))
 
     (let source (+ id 4))
     (let (mut x) (path c s source))
@@ -1123,56 +1161,63 @@
     (uses (write c s))
     (bounds (stack 3600) (steps 288230376151711744))
 
-    (let body-id (last-child c d))
-    (let result-type (after-second c d))
+    (let result-type (u64 (after-second c d)))
     (let boundary (or (== (at c.pc d) Boundary) (== (at c.pc d) SharedSlices)))
     (set! s.count 0)
     (set! s.fn-id d)
     (set! s.strict (or boundary (== (at c.pc d) LoanBody) (== (at c.pc d) ReadBody)))
+    (let first (u64 (+ (last-child c d) 1)))
+    (let end (u64 (next c d)))
+    (assert (<= end 262144))
     (when (not s.strict)
-      (for i (+ body-id 1) (next c body-id)
-        (when (byte-view c i) (set! s.strict true))))
+      (for item first end
+        (invariant (>= item first))
+        (when (byte-view c item) (set! s.strict true))))
     (when
       (and
         (or s.strict (== (kind c result-type) Tok.Ref))
         (alias-type (resolve-type c result-type)))
       (reject c result-type "unproven lifetime of returned loan"))
-    (let (mut p) (type u64 (+ d 3)))
-    (while (< p result-type)
-      (decreases (- result-type p))
-      (let ty (resolve-type c (+ p 1)))
-      (let access-mode (mode c d p))
-      (when boundary (check-row c d p access-mode))
-      (let (mut x) (root-path c p ty (+ access-mode 1)))
-      (when
-        (and
-          (not boundary)
-          (== access-mode LoanMode.Write)
-          (not (handler-loan c (+ p 1))))
-        (set! x.bytes.storage Storage.Unknown))
-      (remember c s p (next c result-type) x false)
-      (set! p (next c p)))
+    (let params (u64 (+ d 3)))
+    (let (mut p) (type u64 params))
+    (assert (<= result-type 262144))
+    (for param params result-type
+      (invariant (>= param params))
+      (when (== param p)
+        (let ty (resolve-type c (+ p 1)))
+        (let access-mode (mode c d p))
+        (when boundary (check-row c d p access-mode))
+        (let (mut x) (root-path c p ty (+ access-mode 1)))
+        (when
+          (and
+            (not boundary)
+            (== access-mode LoanMode.Write)
+            (not (handler-loan c (+ p 1))))
+          (set! x.bytes.storage Storage.Unknown))
+        (remember c s p (next c result-type) x false)
+        (set! p (next c p))))
 
     (when boundary (premises c s d))
-    (let (mut i) (type u64 (+ body-id 1)))
-    (while (< i (next c body-id))
-      (decreases (- (next c body-id) i))
-      (let k (kind c i))
-      (cond
-        (on (or (== k Tok.Invariant) (== k Tok.Decreases) (== k Tok.By))
-          (body
-            (set! i (next c i))))
-        (on (byte-view c i)
-          (body
-            (bind-bytes c s i)
-            (set! i (next c i))))
-        (body
-          (visit c s i)
-          (if (== (kind c i) Tok.Var)
+    (let (mut i) (type u64 first))
+    (for node first end
+      (invariant (>= node first))
+      (when (== node i)
+        (let k (kind c i))
+        (cond
+          (on (or (== k Tok.Invariant) (== k Tok.Decreases) (== k Tok.By))
             (body
-              (set! i (next c (+ i 2))))
+              (set! i (next c i))))
+          (on (byte-view c i)
             (body
-              (set! i (+ i 1)))))))
+              (bind-bytes c s i)
+              (set! i (next c i))))
+          (body
+            (visit c s i)
+            (if (== (kind c i) Tok.Var)
+              (body
+                (set! i (next c (+ i 2))))
+              (body
+                (set! i (+ i 1))))))))
 
     (return unit))
 

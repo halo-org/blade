@@ -65,7 +65,7 @@
 
   (fn formal ((c (ref Driver)) (t u64) (name u64)) u64
     (uses (read c))
-    (bounds (stack 112) (steps 4294967296))
+    (bounds (stack 80) (steps 9961500))
     (spec
       (ensures
         (implies
@@ -73,12 +73,14 @@
           (and (< result (after-second c t)) (same c name (formal-name c result))))))
 
     (let (mut f) (type u64 (+ t 3)))
-    (let end (u64 (after-second c t)))
-    (assert (<= end 262144))
-    (for node f end
+    (let formals-end (u64 (at c.nodes (+ t 2) end)))
+    (assert (<= formals-end 262144))
+    (for node f formals-end
       (when (== node f)
-        (when (same c name (+ f (u64 (== (kind c f) Tok.Needs)))) (return f))
-        (set! f (next c f))))
+        (let head (ref (at c.nodes f)))
+        (let key (+ f (u64 (== head.kind Tok.Needs))))
+        (when (== (at c.symbol name) (at c.symbol key)) (return f))
+        (set! f head.end)))
 
     (return 0))
 
@@ -149,71 +151,89 @@
     (bounds (stack 760) (steps 281474976710656))
 
     (let (mut p) (type u64 (+ params-id 1)))
-    (while (< p (next c params-id))
-      (decreases (- (next c params-id) p))
+    (let (mut remaining) (type u32 (u32 (count-list c p (next c params-id)))))
+    (while (> remaining 0)
+      (decreases remaining)
       (when (!= (formal c t p) 0)
         (generic-fail c p
           (+ t 1) "parameter name shadows a generic type parameter"
           "rename the parameter so it does not shadow a type parameter"))
-      (let q (find-parameter c params-id p))
-      (when (!= q p)
-        (generic-fail c p q "duplicate parameter name in generic template"
+      (when (!= (find-parameter c params-id p) p)
+        (generic-fail c p
+          (find-parameter c params-id p) "duplicate parameter name in generic template"
           "use distinct parameter names"))
-      (set! p (next c p)))
+      (set! p (next c p))
+      (set! remaining (- remaining 1)))
 
     (return unit))
+
+  (fn check-formal ((c (ref Driver)) (t u64) (f u64)) unit
+    (uses linux (read c))
+    (bounds (stack 800) (steps 8589934592))
+
+    (let id (formal-name c f))
+    (when (or (same c id (+ t 1)) (!= f (formal c t id)) (!= (primitive (word c id)) 0))
+      (generic-error c id))
+    (return unit))
+
+  (fn signature-stop ((c (ref Driver)) (t u64) (params-id u64)) u64
+    (uses linux (read c))
+    (bounds (stack 800) (steps 562949953421312))
+
+    (when (!= (at c.nodes t flat) Tok.Fn) (return (next c t)))
+    (parameter-names c t params-id)
+    (return (next c (next c params-id))))
 
   (fn template-header ((c (ref Driver)) (t u64)) unit
     (uses linux (read c))
     (bounds (stack 1384) (steps 4503599627370496))
 
-    (let params-id (after-second c t))
+    (let params-id (u64 (after-second c t)))
     (when (!= (primitive (word c (+ t 1))) 0)
       (generic-fail c (+ t 1) 0 "generic template cannot use a primitive type name" ""))
     (let (mut f) (type u64 (+ t 3)))
-    (while (< f params-id)
-      (decreases (- params-id f))
-      (let id (formal-name c f))
-      (when
-        (or
-          (same c id (+ t 1))
-          (or (!= f (formal c t id)) (!= (primitive (word c id)) 0)))
-        (generic-error c id))
-      (when (== (kind c f) Tok.Needs)
-        (let args (+ f 2))
-        (parameter-names c t args)
-        (let (mut p) (type u64 (+ args 1)))
-        (while (< p (next c args))
-          (decreases (- (next c args) p))
-          (let _ (needed-type c t 0 (operation-base c (+ p 1)) false))
-          (set! p (next c p)))
+    (assert (<= params-id 262144))
+    (for node t params-id
+      (invariant (>= node t))
+      (when (== node f)
+        (check-formal c t f)
+        (when (== (kind c f) Tok.Needs)
+          (parameter-names c t (+ f 2))
+          (let (mut p) (type u64 (+ f 3)))
+          (let args-end (u64 (next c (+ f 2))))
+          (assert (<= args-end 262144))
+          (for arg f args-end
+            (invariant (>= arg f))
+            (when (== arg p)
+              (let _ (needed-type c t 0 (operation-base c (+ p 1)) false))
+              (set! p (next c p))))
 
-        (let _ (needed-type c t 0 (next c args) true)))
-      (set! f (next c f)))
+          (let _ (needed-type c t 0 args-end true)))
+        (set! f (next c f))))
 
-    (let fn-template (== (at c.nodes t flat) Tok.Fn))
     (let (mut start) (type u64 params-id))
-    (let (mut stop) (type u64 (next c t)))
+    (let end (u64 (next c t)))
+    (assert (<= end 262144))
     (when (== (kind c start) Tok.Inv) (set! start (next c start)))
-    (when fn-template
-      (parameter-names c t params-id)
-      (set! stop (next c (next c params-id))))
+    (let stop (u64 (signature-stop c t params-id)))
+    (assert (<= stop 262144))
     (for i start stop
       (invariant (>= i start))
       (when (== (kind c i) Tok.Name)
-        (let key (formal c t i))
-        (if (== key 0)
+        (set! f (formal c t i))
+        (if (== f 0)
           (body
             (let _ (resolve-type c i)))
           (body
-            (when (== (kind c key) Tok.Needs) (generic-error c i))))))
+            (when (== (kind c f) Tok.Needs) (generic-error c i))))))
 
-    (when (not fn-template) (return unit))
-    (for local (last-child c t) (next c t)
-      (let k (kind c local))
-      (when (or (== k 38) (or (== k 60) (== k Tok.For)))
-        (when (!= (formal c t (+ local 1)) 0) (generic-error c (+ local 1)))))
-
+    (when (== (at c.nodes t flat) Tok.Fn)
+      (let body-id (u64 (last-child c t)))
+      (for local body-id end
+        (invariant (>= local body-id))
+        (when
+          (or (== (kind c local) 38) (== (kind c local) 60) (== (kind c local) Tok.For))
+          (when (!= (formal c t (+ local 1)) 0) (generic-error c (+ local 1))))))
     (return unit))
 
   (fn check-operation ((c (ref Driver)) (t u64) (r u64) (f u64) (actual u64) (ct bool))
@@ -267,9 +287,11 @@
 
   (fn generated ((c (ref Driver)) (id u64) (k u32) (value u64)) unit
     (uses linux (write c))
-    (bounds (stack 1288) (steps 562949953421312))
+    (bounds (stack 1256) (steps 562949953421312))
 
-    (let (mut o) (type Buffer (Buffer c.source c.size false)))
+    (let (mut o) (type Buffer))
+    (set! o.data c.source)
+    (set! o.used c.size)
     (if (== k Tok.Integer)
       (body
         (show-count (ref o) "" value))
@@ -327,31 +349,35 @@
       (set! (at c.nodes (+ d 2) end) j)
       (set! (at c.nodes (+ d 3)) (Node Tok.Integer 0 0 (- j 1) 0))
       (set! (at c.nodes (+ d 4)) (Node Tok.Integer 0 0 j 0)))
-    (while (< f (next c t))
-      (decreases (- (next c t) f))
-      (let head (== (kind c f) Tok.Head))
-      (let offset (- j f))
-      (let stop (+ offset (next c f)))
-      (let limit (+ stop (u64 (and record head))))
-      (when (> limit (len c.nodes)) (generic-error c (+ r 1)))
-      (for i f (next c f)
-        (invariant (>= i f))
-        (let (mut id) (type u64 i))
-        (when (and (!= (kind c f) Tok.Inv) (== (kind c i) Tok.Name))
-          (let key (formal c t i))
-          (when (!= key 0) (set! id (+ r (- key t)))))
-        (copy-token c (+ i offset) i id (+ offset (next c i))))
+    (let end (u64 (next c t)))
+    (assert (<= end 262144))
+    (for node f end
+      (when (== node f)
+        (let head (== (kind c f) Tok.Head))
+        (let offset (- j f))
+        (let stop (+ offset (next c f)))
+        (let limit (+ stop (u64 (and record head))))
+        (when (> limit (len c.nodes)) (generic-error c (+ r 1)))
+        (let field-end (u64 (next c f)))
+        (assert (<= field-end 262144))
+        (for i f field-end
+          (invariant (>= i f))
+          (let (mut id) (type u64 i))
+          (when (and (!= (kind c f) Tok.Inv) (== (kind c i) Tok.Name))
+            (let key (formal c t i))
+            (when (!= key 0) (set! id (+ r (- key t)))))
+          (copy-token c (+ i offset) i id (+ offset (next c i))))
 
-      (when head
-        (if record
-          (body
-            (set! (at c.nodes stop) (Node Tok.Integer 0 0 limit 0))
-            (set! (at c.nodes j end) limit))
-          (body
-            (set! (at c.module-id j) (owner c r))
-            (generated c j Tok.Head (+ d 1)))))
-      (set! j limit)
-      (set! f (next c f)))
+        (when head
+          (if record
+            (body
+              (set! (at c.nodes stop) (Node Tok.Integer 0 0 limit 0))
+              (set! (at c.nodes j end) limit))
+            (body
+              (set! (at c.module-id j) (owner c r))
+              (generated c j Tok.Head (+ d 1)))))
+        (set! j limit)
+        (set! f (next c f))))
 
     (set! (at c.nodes d end) j)
     (set! c.count j)
@@ -368,36 +394,42 @@
     (let automatic (== (at c.nodes (+ d 2) size) 0))
     (let (mut size) (type u64 0))
     (let (mut align) (type u64 1))
-    (let (mut f) (type u64 (members c d)))
-    (while (< f (next c d))
-      (decreases (- (next c d) f))
-      (let ty (resolve-type c (+ f 1)))
-      (let base (elem ty))
-      (let a (record-align c ty))
-      (when (and (>= base 256) (and (!= (shape ty) 1) (not (descriptor ty))))
-        (let inner (- base 256))
-        (when (or (pending-layout c inner) (and (== (kind c inner) Tok.Enum) (== a 0)))
-          (return false)))
-      (let w (type-width c ty))
-      (when (or (or (== a 0) (> a 8)) (or (!= (& a (- a 1)) 0) (!= (field-id c d f) f)))
-        (when automatic
-          (die-layout c d f "unsupported field alignment or duplicate field" 0 0 false
-            "use a distinct name and a supported field type"))
-        (generic-error c f))
-      (when (> a align) (set! align a))
-      (let pos (* a (/ (+ size (- a 1)) a)))
-      (when (> w (- 65536 pos))
-        (when automatic
-          (die-layout c d f "struct exceeds 65536 bytes" (+ pos w) 65536 true ""))
-        (generic-error c f))
-      (let off (- (next c f) 1))
-      (if automatic
-        (body
-          (set! (at c.nodes off flat) pos))
-        (body
-          (when (== (at c.nodes off size) 0) (generated c off Tok.Integer pos))))
-      (set! size (+ pos w))
-      (set! f (next c f)))
+    (let first (u64 (members c d)))
+    (let (mut f) (type u64 first))
+    (let end (u64 (next c d)))
+    (assert (<= end 262144))
+    (for node first end
+      (invariant (>= node first))
+      (when (== node f)
+        (let ty (resolve-type c (+ f 1)))
+        (let base (elem ty))
+        (let a (record-align c ty))
+        (when (and (>= base 256) (and (!= (shape ty) 1) (not (descriptor ty))))
+          (let inner (- base 256))
+          (when
+            (or (pending-layout c inner) (and (== (kind c inner) Tok.Enum) (== a 0)))
+            (return false)))
+        (let w (type-width c ty))
+        (when
+          (or (or (== a 0) (> a 8)) (or (!= (& a (- a 1)) 0) (!= (field-id c d f) f)))
+          (when automatic
+            (die-layout c d f "unsupported field alignment or duplicate field" 0 0 false
+              "use a distinct name and a supported field type"))
+          (generic-error c f))
+        (when (> a align) (set! align a))
+        (let pos (* a (/ (+ size (- a 1)) a)))
+        (when (> w (- 65536 pos))
+          (when automatic
+            (die-layout c d f "struct exceeds 65536 bytes" (+ pos w) 65536 true ""))
+          (generic-error c f))
+        (let off (- (next c f) 1))
+        (if automatic
+          (body
+            (set! (at c.nodes off flat) pos))
+          (body
+            (when (== (at c.nodes off size) 0) (generated c off Tok.Integer pos))))
+        (set! size (+ pos w))
+        (set! f (next c f))))
 
     (let padded (* align (/ (+ size (- align 1)) align)))
     (if automatic
@@ -502,31 +534,40 @@
     (register-instance c q)
     (return (+ q 1)))
 
+  (fn variant-name ((tag (slice u8)) (root (slice u8)) (key (slice u8))) bool
+    (uses (read tag root key))
+    (bounds (stack 152) (steps 4294967296))
+
+    (let skip (+ (len root) 1))
+    (return (and (prefixed tag root) (equal (window tag skip (- (len tag) skip)) key))))
+
   (fn specialized-variant ((c (ref Driver)) (t u64) (r u64) (id u64)) u64
     (uses (read c))
     (bounds (stack 1200) (steps 1125899906842624))
 
     (let name (word c id))
-    (let (mut f) (+ t 3))
-    (let end (after-second c t))
-    (while (< f end)
-      (decreases (- end f))
-      (when (and (== (kind c f) Tok.Name) (prefixed name (word c f)))
-        (let d (nominal-type c (argument-for c t r f)))
-        (when (!= d 0)
-          (let root (word c (+ d 1)))
-          (let start (+ (len (word c f)) 1))
-          (let key (window name start (- (len name) start)))
-          (let skip (+ (len root) 1))
-          (let (mut v) (members c d))
-          (while (< v (next c d))
-            (decreases (- (next c d) v))
-            (let tag (word c v))
-            (when
-              (and (prefixed tag root) (equal (window tag skip (- (len tag) skip)) key))
-              (return v))
-            (set! v (next c v)))))
-      (set! f (next c f)))
+    (let first (u64 (+ t 3)))
+    (let (mut f) (type u64 first))
+    (let end (u64 (after-second c t)))
+    (assert (<= end 262144))
+    (for node first end
+      (invariant (>= node first))
+      (when (== node f)
+        (when (and (== (kind c f) Tok.Name) (prefixed name (word c f)))
+          (let d (nominal-type c (argument-for c t r f)))
+          (when (!= d 0)
+            (let start (+ (len (word c f)) 1))
+            (let key (window name start (- (len name) start)))
+            (let initial (u64 (members c d)))
+            (let (mut v) (type u64 initial))
+            (let variants-end (u64 (next c d)))
+            (assert (<= variants-end 262144))
+            (for item initial variants-end
+              (invariant (>= item initial))
+              (when (== item v)
+                (when (variant-name (word c item) (word c (+ d 1)) key) (return item))
+                (set! v (next c item))))))
+        (set! f (next c f))))
 
     (return id))
 
@@ -627,18 +668,20 @@
     (uses linux (read c))
     (bounds (stack 824) (steps 562949953421312))
 
-    (let uses-id (slot c d 59))
-    (when (== uses-id 0) (return unit))
-    (let (mut i) (type u64 (+ uses-id 1)))
-    (while (< i (next c uses-id))
-      (decreases (- (next c uses-id) i))
-      (when (or (!= (kind c i) Tok.Head) (not (equal (word c i) "read")))
-        (generic-fail c i 0
-          "pure generic operation may only declare '(read ...)' in '(uses ...)'" ""))
-      (for j (+ i 1) (next c i)
-        (when (== (find-parameter c (+ d 2) j) 0) (generic-error c j)))
-
-      (set! i (next c i)))
+    (let (mut i) (type u64 (slot c d Tok.Uses)))
+    (let end (u64 (next c i)))
+    (set! i (+ i 1))
+    (assert (<= end 262144))
+    (for j i end
+      (if (== j i)
+        (body
+          (when (or (!= (kind c i) Tok.Head) (not (equal (word c i) "read")))
+            (generic-fail c i 0
+              "pure generic operation may only declare '(read ...)' in '(uses ...)'"
+              ""))
+          (set! i (next c i)))
+        (body
+          (when (== (find-parameter c (+ d 2) j) 0) (generic-error c j)))))
 
     (return unit))
 
