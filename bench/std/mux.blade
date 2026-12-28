@@ -1,0 +1,135 @@
+(module MuxBench
+  (export main)
+  (import NativeHost Host FdIo Mux Frames Reactor Config)
+
+  (fn mix ((hash u64) (x u64)) u64
+    (* (^ hash x) 1099511628211))
+
+  (fn transfers ((data (slice u8))) u64
+    (uses (read data))
+
+    (let (mut client) (type Multiplexer (mux-new true)))
+    (let (mut server) (type Multiplexer (mux-new false)))
+    (let (mut wire) (type (array u8 67)))
+    (let a (ref client))
+    (let b (ref server))
+    (let (mut hash) (type u64 1))
+    (for j 0 8
+      (let id (+ 1 (* j 2)))
+      (let syn (mux-send a Syn (u8 id) 0 "" wire))
+      (let ack (mux-step b (window wire 0 syn.used)))
+      (assert (== ack.status MuxStatus.Accepted)))
+
+    (for i 0 65536
+      (let id (u8 (+ 1 (* 2 (& i 7)))))
+      (let sent (mux-send a Data id 64 data wire))
+      (assert (== sent.used 67))
+      (let split (% i 68))
+      (when (!= split 0)
+        (let head (mux-step b (window wire 0 split)))
+        (assert (== head.used split)))
+      (when (!= split 67)
+        (let tail (mux-step b (window wire split (- 67 split))))
+        (assert (== tail.status MuxStatus.Accepted)))
+      (let payload (mux-payload b))
+      (assert (== (len payload) 64))
+      (set! hash (mix hash (+ (at payload (& i 63)) id)))
+      (let grant (mux-send b WindowUpdate id 64 "" wire))
+      (let credit (mux-step a (window wire 0 grant.used)))
+      (assert (== credit.status MuxStatus.Accepted))
+      (set! hash (mix hash credit.value)))
+
+    hash)
+
+  (fn frames ((wire (slice u8))) u64
+    (uses (read wire))
+
+    (let (mut s) (type FrameState))
+    (let (mut hash) (type u64 1))
+    (for i 0 131072
+      (let split (& i 63))
+      (let head (frame-step (mut-ref s) FrameEvent.Input (window wire 0 split) 0))
+      (assert (== head.consumed split))
+      (let p
+        (frame-step (mut-ref s) FrameEvent.Input (window wire split (- 64 split)) 0))
+      (assert (== p.action FrameAction.Write))
+      (set! hash (mix hash (+ p.consumed (at s.data split))))
+      (let ack (frame-step (mut-ref s) FrameEvent.Sent "" p.end))
+      (assert (== ack.action FrameAction.Read)))
+
+    hash)
+
+  (fn echo ((wire (slice u8))) u64
+    (uses linux (read wire))
+
+    (let pair (reactor-pair))
+    (assert (< pair.server 0x80000000))
+    (let (mut s) (type FrameState))
+    (let (mut out) (type (array u8 64)))
+    (let (mut hash) (type u64 1))
+    (for i 0 8192
+      (assert (== (reactor-send pair.client wire) 64))
+      (let header (reactor-drive pair.server (mut-ref s) 64))
+      (assert (== header.consumed 1))
+      (let payload (reactor-drive pair.server (mut-ref s) 64))
+      (assert (== payload.action FrameAction.Write))
+      (let ack (reactor-drive pair.server (mut-ref s) 64))
+      (assert (== ack.action FrameAction.Read))
+      (assert (== (read pair.client out) 64))
+      (set! hash (mix hash (+ payload.consumed (at out (& i 63))))))
+
+    (assert (== (close pair.client) 0))
+    (assert (== (close pair.server) 0))
+    hash)
+
+  (fn configs ((src (slice u8))) u64
+    (uses (read src))
+
+    (let (mut entries) (type (array ConfigEntry 16)))
+    (let (mut pool) (type (array u8 512)))
+    (let (mut out) (type (array u8 512)))
+    (let (mut t) (type ConfigTable (config-init entries pool)))
+    (let (mut hash) (type u64 1))
+    (for i 0 8192
+      (assert (== (config-parse (ref t) src) 0))
+      (let pos (config-find (ref t) "service" "endpoint"))
+      (assert (< pos 16))
+      (let n (config-write (ref t) out))
+      (assert (and (> n 0) (<= n 512)))
+      (set! hash (mix hash (+ pos (at out (% i n))))))
+
+    hash)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+
+    (let stop (linux-ns))
+    (assert (and (!= stop ClockFailed) (> stop start)))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (assert (write-str 1 " ns="))
+    (assert (write-u64 1 (- stop start)))
+    (assert (write-str 1 " bytes-per-second="))
+    (assert (write-u64 1 (/ (* units 1000000000) (- stop start))))
+    (assert (write-line 1 ""))
+    (assert (== hash expected))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (== result 0)))
+
+    (let (mut wire) (type (array u8 64)))
+    (for i 0 64
+      (set! (at wire i) (u8 (+ 63 (* 97 i)))))
+
+    (measure "mux" (* 65536 64) (linux-ns) (transfers wire) 0xfc7b527a239e0001)
+    (measure "frames" (* 131072 64) (linux-ns) (frames wire) 0x806314fccbda0001)
+    (measure "reactor" (* 8192 64) (linux-ns) (echo wire) 0xe54f9dff5250001)
+    (let text
+      "# settings\n[service]\nname = \"frontend\"\nendpoint = \"https://example.org/v1/query?lang=en#search\"\nport = 9443\nretry = true\nwindow = 64\n[client]\nname = \"metrics\"\ntimeout = 1200\npriority = -7\nkeep_alive = false\n")
+    (measure "config" (* 8192 (len text)) (linux-ns) (configs text) 0x4ade557407389852)
+    0))
