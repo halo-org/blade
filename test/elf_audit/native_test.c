@@ -149,6 +149,44 @@ static void partial_slots(size_t table) {
     file[row+6] = 16;
     control(NULL);
 }
+/* Reuse the snapshot row's allocation and return convention. Temporary
+   slots sit below this frame and cannot pay for its locals or arguments.
+   The short ADD has a signed immediate, so sixteen words need imm32. */
+static void slot_pops(size_t table, int wide) {
+    unsigned before = rejected;
+    size_t row = table+2*16;
+    check(le(file+image.length-16,8) > 3,"snapshot row");
+    size_t start = le(file+row,4), end = le(file+row+16,4);
+    unsigned locals = wide ? 24 : 8, drop = wide ? 8 : 0;
+    uint8_t saved[28];
+    size_t body = start+(wide ? 8 : 11);
+    check(body+sizeof saved <= end && end < table && le(file+row+6,2)==drop &&
+          file[start+5]==(wide ? 0x83 : 0x81) &&
+          le(file+start+7,wide ? 1 : 4)==locals,"snapshot frame");
+    memcpy(saved,file+body,sizeof saved);
+    unsigned depths[] = {1,2,7,15,16,17};
+    for (unsigned i = 0; i < sizeof depths/sizeof *depths; ++i)
+    for (unsigned size = 1; size <= 4; size *= 4) {
+        unsigned words = depths[i], bytes = 8*words;
+        if (size == 1 && bytes > 127) continue;
+        memset(file+body,0x50,words);
+        size_t op = body+words, ret = op+3+size;
+        file[op] = 0x48; file[op+1] = size == 1 ? 0x83 : 0x81; file[op+2] = 0xc4;
+        file[ret] = 0xc9; file[ret+1] = wide ? 0xc2 : 0xc3;
+        if (wide) { file[ret+2] = drop; file[ret+3] = 0; }
+        replace(NULL,op+3,size,bytes);
+        unsigned wrong[] = {bytes-8,bytes-1,bytes+1,bytes+8};
+        for (unsigned j = 0; j < sizeof wrong/sizeof *wrong; ++j) {
+            char name[64];
+            snprintf(name,sizeof name,"slots-%d-%u-%u-%u",wide,words,size,wrong[j]);
+            replace(name,op+3,size,wrong[j]);
+        }
+    }
+    memcpy(file+body,saved,sizeof saved);
+    check(rejected-before == 40,"slot cleanup coverage");
+    control(NULL);
+}
+
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
@@ -254,6 +292,7 @@ static void encoded(const char *path, size_t table) {
         /* The immutable limit lives in a register. Rebinding the input in
            the second loop requires a distinct snapshot in the frame. */
         saved_left(table,"compact");
+        slot_pops(table,0);
         DAMAGE("narrow-index+1",2,0x61,0x41,0x8d,0x49,0x01);
         DAMAGE("wide-index-127",2,0x61,0x49,0x8d,0x49,0x81);
         DAMAGE("wide-index+127",2,0x61,0x49,0x8d,0x49,0x7f);
@@ -268,6 +307,7 @@ static void encoded(const char *path, size_t table) {
     } else if (!strcmp(file_name,"homes-wide.elf")) {
         saved_left(table,"wide");
         partial_slots(table);
+        slot_pops(table,1);
         DAMAGE("clear-array",2,0xa5,0x48,0x8d,0xbd,0xf8,0xfe,0xff,0xff,0x31);
         HOME(1,"wide-indexed",0x48,0x3b,0x45,0xe8,0x73);
         HOME(2,"wide-snapshot",0x48,0x3b,0x45,0xe8,0x73);
@@ -356,11 +396,48 @@ static void stack_joins(size_t start, size_t table) {
     }
     memcpy(body,saved,sizeof saved);
 }
+/* Two zero-local frames, with a variable number of argument words
+   still live at the call. Keep the callee's RET and table in agreement:
+   an excess cleanup consumes caller state, a short one leaves a word
+   live. A balanced call also needs the sum of both frames at its peak. */
+static void call_stack(size_t start, size_t next, size_t table) {
+    unsigned before = rejected;
+    size_t body = start+8, ret = table-28-2;
+    uint8_t saved[17];
+    check(le(file+image.length-16,8)==2 && body+sizeof saved <= next &&
+          le(file+start+4,4)==0x00ec8348 && le(file+next+4,4)==0x00ec8348 &&
+          le(file+table+22,2)==8 && le(file+ret-2,4)==0x0008c2c9,"call pair");
+    memcpy(saved,file+body,sizeof saved);
+    for (unsigned words = 2; words <= 10; ++words) {
+        char name[64];
+        size_t at = body+words;
+        memset(file+body,0x50,words);
+        file[at] = 0xe8;
+        for (unsigned k = 0; k < 4; ++k) file[at+1+k] = (next-at-5) >> (8*k);
+        file[at+5] = 0xc9; file[at+6] = 0xc3;
+        unsigned peak = 32+8*words;
+        file[ret] = file[table+22] = 8*words;
+        replace(NULL,table+8,8,peak);
+        snprintf(name,sizeof name,"call-bound-%u",words);
+        replace(name,table+8,8,peak-1);
+        snprintf(name,sizeof name,"call-short-%u",words);
+        file[ret] = file[table+22] = 8*(words-1);
+        replace(name,table+8,8,peak);
+        snprintf(name,sizeof name,"call-excess-%u",words);
+        file[ret] = file[table+22] = 8*(words+1);
+        replace(name,table+8,8,peak);
+    }
+    memcpy(file+body,saved,sizeof saved);
+    file[ret] = file[table+22] = 8;
+    check(rejected-before == 27,"call coverage");
+    control(NULL);
+}
 static void compact(size_t table, uint64_t peak) {
     size_t start = le(file+table,4), next = le(file+table+16,4);
     check(start == 198 && next >= start+24 && file[start+5] == 0x83,"compact entry");
     trailer(table);
     stack_joins(start,table);
+    call_stack(start,next,table);
     replace("magic",image.length-1,1,0);
     replace("count",image.length-16,8,UINT64_MAX);
     replace("row-overlap",table+16,4,start);

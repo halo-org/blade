@@ -1,5 +1,6 @@
 """Native stack witnesses and an independent ELF and manifest reader."""
 from hashlib import sha256
+from itertools import permutations
 from pathlib import Path
 import struct
 import sys
@@ -276,6 +277,62 @@ def load_pairs(tmp):
     print(f'load_pair_controls={accepted} load_pair_rejections={rejected}')
 
 
+def load_triples(tmp):
+    # Bracket an unreachable RX mapping with two data segments. An
+    # extra byte at either boundary collides with the next page, even
+    # when the mapped bytes themselves are disjoint. Try all PH orders.
+    page = 4096
+    path = tmp/'load-triples'
+    accepted = rejected = padding = 0
+    for offset in (0, 1, 17, 2048, 4094, 4095):
+        tail = page-offset
+        for extra in range(4):
+            # Flags, file offset, file length, in-memory length. At the
+            # low boundary only zero fill can run into the next page.
+            rx = 5*page+offset
+            length = tail+(extra >> 1)
+            loads = [(4, 4*page+offset, 1, tail+(extra & 1)),
+                     (5, rx, length, length), (6, 7*page+offset, 1, 1)]
+            headers, claimed = [], []
+            for i, (flags, pos, size, memory) in enumerate(loads):
+                va = 0x404000 + i*page + offset
+                claimed.append({byte//page for byte in range(va, va+memory)})
+                headers.append(struct.pack('<II6Q', 1, flags, pos, va, 0, size, memory, page))
+            distinct = sum(map(len, claimed)) == len(set.union(*claimed))
+            for order in permutations(headers):
+                data = multi_rx() + bytes(4*page)
+                struct.pack_into('<H', data, 56, 6)
+                data[64+3*56:64+6*56] = b''.join(order)
+                path.write_bytes(data)
+                if not distinct:
+                    audit(path, error='elf')
+                    rejected += 1
+                    continue
+                report = audit(path)
+                check_report(data, report, 16)
+                accepted += 1
+                if order != tuple(headers):
+                    continue
+                witness = tmp/f'triple-{offset}.bin'
+                report = audit(path, '--emit='+str(witness))
+                check_report(data, report, 16, witness)
+                # Editing page padding or file-only gaps preserves every RX
+                # row. An edit one byte inside RX changes its row. Both must
+                # invalidate the old witness, never the structural analysis.
+                for pos in sorted({rx-1, rx, rx+length-1, rx+length, 7*page-1}):
+                    changed = flipped(data, pos)
+                    path.write_bytes(changed)
+                    rows = audit(path)
+                    check_report(changed, rows, 16)
+                    assert (rows[1:] != report[1:]) == (rx <= pos < rx+length)
+                    audit(path, '--manifest='+str(witness), error='manifest-mismatch')
+                    padding += 1
+                path.write_bytes(data)
+                audit(path, '--manifest='+str(witness))
+    assert (accepted, rejected, padding) == (36, 108, 29)
+    print(f'load_triples={accepted} triple_rejections={rejected} padding_mismatches={padding}')
+
+
 def translation_pair(tmp):
     # Separate BTV1 witnesses carry an exact ELF copy, not the native
     # BLADETV1 footer understood by the independent structural verifier.
@@ -465,6 +522,7 @@ if __name__ == '__main__':
         translation_pair(tmp)
         segment_boundaries(tmp)
         load_pairs(tmp)
+        load_triples(tmp)
         compact_indices(tmp)
         integrity(tmp, seeds(tmp))
         print(f'native_peaks={exact + 3} stack_exact_pct={100*(exact+3)/(expected+3):.2f}')
