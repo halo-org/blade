@@ -468,6 +468,68 @@
 
     count)
 
+  (fn audit-pipe ((s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let sample (load "examples/audit_log/sample.token"))
+    (need (and (== (len sample) 485) (== (at sample 484) 10)) "audit token")
+    (let frame (join (hex-bytes "5901e4") (window sample 0 484)))
+    (expect s "@/audit" frame "0 7 42 3 6f6b\n")
+    (feed s "@/audit" (window frame 0 486) 1)
+    (require s (== (len s.output) 0) "incomplete audit record")
+    (feed s "@/audit" (join frame frame) 1)
+    (require s (== (len s.output) 0) "duplicate sequence published")
+    (let flip (select (== (at frame 450) 65) "B" "A"))
+    (let invalid (join (window frame 0 450) (join flip (rest frame 451))))
+    (feed s "@/audit" invalid 1)
+    (require s (== (len s.output) 0) "invalid signature published"))
+
+  (fn audit-log ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/audit_log/linux.blade")
+    (let replay "examples/audit_log/replay.blade")
+    (let core "examples/audit_log/audit.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (app-audit s native "Audit" "" 10)
+    (app-audit s memory "Audit"
+      "AuditService.serve Audit.verify-frame Audit.render Capability.token-verify Cbor.cbor-next Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
+      10)
+    (let (mut count) (app-budgets s "examples/audit_log" entry native memory))
+    (need (>= count 80) "missing audit cost controls")
+    (let command "build/blade_rel build --nonfunc")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (let alternate (changed memory core "@/bad.blade"))
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut envelope)" "(let _ (argc)) (let (mut envelope)"))
+    (reject s (args command alternate) 56 "pure: Audit.verify-frame: argc")
+    (store s "@/bad.blade" (changed (load core) "(assert (<= stamp t.last))" ""))
+    (reject s
+      (args "build/blade_rel build --invariants" alternate) 6
+      "Unproved VC: struct invariant commit-event:")
+    (store s "@/bad.blade"
+      (changed (load core) "(!= seq.arg status.next)" "(== seq.arg status.next)"))
+    (let (mut modes) (Cursor "dev tuned build"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/audit")
+      (audit-pipe s)
+      (validated s cc memory "@/replay")
+      (execute s "@/replay" 0)
+      (validated s cc alternate "@/mutant")
+      (execute s "@/mutant" 255)
+      (set! count (+ count 9)))
+
+    (+ count 5))
+
   (fn kv-linux ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -745,5 +807,6 @@
     (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
     (set! checks (+ checks 6 (meter s)))
     (need (>= checks 210) "example coverage")
+    (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (return (report-counts "example_checks" checks true))))

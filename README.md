@@ -29,6 +29,7 @@ replay the same logic with a console and clock in memory.
 
 | Example | Try it |
 | --- | --- |
+| [Signed audit log](examples/audit_log/README.md) | Verify a batch of signed CBOR records before printing it. |
 | [HTTP status board](examples/status_app/README.md) | Post a message, then read it as JSON and HTML. |
 | [RESP key-value service](examples/resp_kv/README.md) | Send several commands in one stream. |
 | [WebSocket relay](examples/ws_relay/README.md) | Echo a message and send a copy to a subscriber. |
