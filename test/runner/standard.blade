@@ -210,6 +210,49 @@
 
     (return unit))
 
+  (fn paired-import
+    ((s (ref Launch))
+      (explicit (slice u8))
+      (discovered (slice u8))
+      (status u64)
+      (label (slice u8))) unit
+    (uses linux (write s) (read explicit discovered label))
+    (bounds (stack 98304) (heap 33554432) (steps 18446744073709551615))
+
+    (build-image s explicit "@/explicit")
+    (build-image s discovered "@/discovered")
+    (need (same (load (path s "@/explicit")) (load (path s "@/discovered"))) label)
+    (return (verify-both s "@/discovered" status)))
+
+  (fn discovery-controls
+    ((s (ref Launch))
+      (file (slice u8))
+      (explicit (slice u8))
+      (discovered (slice u8))
+      (client (slice u8))
+      (raw bool)) u64
+    (uses linux (write s) (read file explicit discovered client))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (let wrong
+      (replacement
+        (replacement client "(assert " "(assert (not ") " (return 0)" ") (return 0)"))
+    (save (path s file) wrong)
+    (paired-import s explicit discovered 0 "negative import parity")
+    (execute s "@/discovered" 255)
+    (require s (== (len s.output) 0) "false import oracle")
+    (save (path s file) (replacement client "(stack 8192)" "(stack 8)"))
+    (if raw
+      (body
+        (paired-import s explicit discovered 8 "short stack parity")
+        (require s (has s.errors "CFG peak requires") "import stack"))
+      (body
+        (reject s explicit 8 "CFG peak requires")
+        (let diagnostic (join s.errors ""))
+        (reject s discovered 8 "CFG peak requires")
+        (require s (same diagnostic s.errors) "short stack diagnostics")))
+    (return 2))
+
   (fn discovery ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
@@ -239,6 +282,47 @@
       (join clients "Utf8 encoding/utf8 (assert (== (count-scalars \"text\") 4))|"))
     (set! clients
       (join clients "Bytes encoding/bytes (assert (== (find-byte \"abac\" 99) 3))|"))
+    (set! clients
+      (join clients "Csv encoding/csv (assert (== (csv-size \"a,b\" true) 7))|"))
+    (set! clients
+      (join clients
+        "Encoding encoding/encoding (let (mut out) (type (array u8 4))) (let ok (base64-encode \"a\" out)) (assert (and ok (== (at out 0) 89) (== (at out 3) 61)))|"))
+    (set! clients
+      (join clients
+        "Dns net/dns (assert (== (dns-match \"short query\" \"short reply\") 0))|"))
+    (set! clients
+      (join clients
+        "H2Frame net/h2frame (let r (h2-new false)) (assert (== (h2-status (ref r)) H2Status.More))|"))
+    (set! clients
+      (join clients
+        "Mux net/mux (let m (mux-new true)) (assert (and (== (mux-buffered (ref m)) 0) (not (mux-failed (ref m)))))|"))
+    (set! clients
+      (join clients
+        "NetAddr net/netaddr (let prefix (parse-cidr \"192.0.2.0/31\")) (let addr (parse-ip \"192.0.2.1\")) (assert (cidr-contains (ref prefix) (ref addr)))|"))
+    (set! clients
+      (join clients
+        "WebSocket net/websocket (let ws (ws-open true)) (assert (not (ws-closed (ref ws))))|"))
+    (set! clients
+      (join clients
+        "Sort collections/sort (let (mut data) (type (array u64 2))) (set! (at data 1) 0xffffffffffffffff) (assert (== (binary-search-u64 data 0xffffffffffffffff) 1))|"))
+    (set! clients
+      (join clients
+        "Checksum crypto/checksum (assert (== (crc32 \"123456789\") 0xcbf43926))|"))
+    (set! clients
+      (join clients
+        "Compress crypto/compress (let (mut out) (type (array u8 2))) (let r (decompress-block \"x\" out)) (assert (== r.status BlockStatus.Malformed))|"))
+    (set! clients
+      (join clients
+        "Sha512 crypto/sha512 (let (mut out) (type (array u8 48))) (let ok (sha384 \"abc\" out)) (assert (and ok (== (at out 0) 0xcb) (== (at out 47) 0xa7)))|"))
+    (set! clients
+      (join clients
+        "Ct core/ct (assert (== (ct_max_u64 0x8000000000000000 0x7fffffffffffffff) 0x8000000000000000))|"))
+    (set! clients
+      (join clients
+        "Uri net/uri (let (mut u) (type UriParts)) (assert (== (parse-uri \"//a:42?q\" (ref u)) 8))|"))
+    (set! clients
+      (join clients
+        "Resp encoding/resp (let (mut v) (type (array RespValue 1))) (set! (at v 0) (RespValue RespKind.Integer 0x7fffffffffffffff \"\")) (assert (== (resp-size v) 22))|"))
     (let (mut cases) (Cursor clients))
     (let file "@/import.blade")
     (let (mut controls) (type u64 0))
@@ -262,10 +346,7 @@
         (let explicit (args cc (args "--nonfunc" (args file lib))))
         (let discovered (args cc (args "--nonfunc --std" file)))
         (save (path s file) client)
-        (build-image s explicit "@/explicit")
-        (build-image s discovered "@/discovered")
-        (need (same (load (path s "@/explicit")) (load (path s "@/discovered"))) name)
-        (verify-both s "@/discovered" 0)
+        (paired-import s explicit discovered 0 name)
         (quiet s "@/discovered" 0)
         (reject s (args cc file) 4 missing)
         (require s (exact-line s.errors missing) name)
@@ -284,9 +365,11 @@
           (reject s discovered code reason)
           (require s (same diagnostic s.errors) name))
 
-        (set! controls (+ controls 3))))
+        (set! controls
+          (+ controls 3
+            (discovery-controls s file explicit discovered client (== tier 0))))))
 
-    (need (== controls 81) "stdlib import coverage")
+    (need (== controls (* 23 3 5)) "stdlib import coverage")
     (return controls))
 
   (fn standard ((s (ref Launch)) (strict bool)) unit
