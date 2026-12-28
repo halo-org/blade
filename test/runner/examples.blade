@@ -1252,6 +1252,83 @@
     (set! count (+ count (tuned-steps s "examples/http_proxy" entry native memory)))
     (+ count 4))
 
+  (fn quota-pipe ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let allowed (hex-bytes "03413131"))
+    (expect s "@/limit" (hex-bytes "042be282ac") allowed)
+    (let query (hex-bytes "023f61"))
+    (let full (repeat-text query 16))
+    (let missing (repeat-text (hex-bytes "034d3030") 16))
+    (expect s "@/limit" full missing)
+    (feed s "@/limit" (join full query) 1)
+    (require s (same s.output missing) "quota session limit")
+    (let (mut invalid) (Cursor "00 40 022b 022bff 033d3061"))
+    (while (> (len invalid.data) 0)
+      (decreases (len invalid.data))
+      (feed s "@/limit" (hex-bytes (next-item (ref invalid))) 1)
+      (require s
+        (and (== (len s.output) 0) (== (len s.errors) 0)) "invalid quota frame"))
+
+    (feed s "@/limit" (hex-bytes "022b61022bff") 1)
+    (require s (same s.output allowed) "only complete quota decisions")
+    9)
+
+  (fn rate-limiter ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/rate_limiter/linux.blade")
+    (let core "examples/rate_limiter/quota.blade")
+    (let service "examples/rate_limiter/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/rate_limiter/replay.blade"))
+    (app-audit s native "Quota" "" 19)
+    (app-audit s memory "Quota"
+      "QuotaService.serve Quota.decide Quota.granted Quota.advance ByteRings.ring-write ByteRings.ring-pop-byte Timers.schedule Timers.pop-expired Frames.frame-step Utf8.validate-utf8 MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns"
+      20)
+    (let (mut count) (app-budgets s "examples/rate_limiter" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/rate_limiter" entry native memory)))
+    (need (>= count 125) "missing quota cost controls")
+    (let build "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s (args build (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut table)" "(let _ (argc)) (let (mut table)"))
+    (reject s
+      (args build (changed memory core "@/bad.blade")) 56
+      "pure: Quota.open-accounts: argc")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/limit")
+      (set! count (+ count (quota-pipe s)))
+      (set! count (+ count (would-block s cc native entry (hex-bytes "022b61") "")))
+      (validated s cc memory "@/replay")
+      (quiet s "@/replay" 0)
+      (replay-fault s cc memory core "visit" "(- now (% elapsed Second))" "now")
+      (replay-fault s cc memory core "decide" "(+ now Window)" "(+ now Second)")
+      (replay-fault s cc memory core "valid-key" "(validate-utf8 key)"
+        "(validate-utf8 \"\")")
+      (replay-fault s cc memory core "locate" "(>= (- now t.seen) Idle)"
+        "(> (- now t.seen) Idle)")
+      (replay-fault s cc memory core "decide" "(select a.started a.last ClockFailed)"
+        "ClockFailed")
+      (replay-fault s cc memory core "decide" "(- t.tokens 1)" "(- t.tokens 0)")
+      (replay-fault s cc memory core "visit" "(> t.tokens limit)" "(< t.tokens limit)")
+      (replay-fault s cc memory core "decide" "(granted t.tokens t.recent)"
+        "(granted t.tokens 0)")
+      (replay-fault s cc memory service "read-part" "(i64 Again)"
+        "(i64 0xfffffffffffffff6)")
+      (replay-fault s cc memory service "serve" "(array u8 23)" "(array u8 8)")
+      (set! count (+ count 23)))
+
+    (+ count 4))
+
   (fn prepare-guide
     ((s (ref Launch)) (name (slice u8)) (blocks u64) (claims (slice u8))) unit
     (uses linux (write s) (read name claims))
@@ -1315,6 +1392,8 @@
     (prepare-guide s "resp_kv" 2 "`+PONG` followed by CRLF|exits silently on success")
     (prepare-guide s "raft_kv" 2
       "`-PENDING`|`:42`|`:7`|`G3:`, `C0+`, `S2+` and `G1:`|Replay exits silently with status 0|1,360 schedules")
+    (prepare-guide s "rate_limiter" 2
+      "`S10`, `A11` and `M00`|Replay exits silently with status 0|688 cases")
     (prepare-guide s "http_proxy" 2
       "HTTP/1.1 202 Accepted|484-byte|Replay exits silently with status 0")
     (prepare-guide s "ws_relay" 3
@@ -1344,6 +1423,7 @@
     (run-guide s "raft_kv" (join (raft-answers) trace))
     (need (same (fetch s "@/run-raft_kv/build/raft-trace") trace) "Raft guide trace")
     (run-guide s "http_proxy" (accepted))
+    (run-guide s "rate_limiter" " 03 53 31 30 03 41 31 31 03 4d 30 30\n")
     (run-guide s "ws_relay"
       (swap-all " 81 02 48 69\nHTTP/1.1 200 OK|Content-Length: 0|| 82 03 61 62 63\n" "|"
         crlf 3))
@@ -1353,7 +1433,7 @@
       "DNS guide trace")
     (run-guide s "noise_chat" "verified 4 messages\n")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
-    28)
+    30)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1382,5 +1462,10 @@
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks
-      (+ checks (noise-chat s) (raft-kv s) (http-proxy s) (example-guides s)))
+      (+ checks
+        (noise-chat s)
+        (raft-kv s)
+        (http-proxy s)
+        (rate-limiter s)
+        (example-guides s)))
     (return (report-counts "example_checks" checks true))))
