@@ -469,8 +469,9 @@
 
     count)
 
-  (fn audit-pipe ((s (ref Launch))) unit
-    (uses linux (write s))
+  (fn audit-pipe
+    ((s (ref Launch)) (cc (slice u8)) (files (slice u8)) (entry (slice u8))) u64
+    (uses linux (write s) (read cc files entry))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let sample (load "examples/audit_log/sample.token"))
@@ -481,10 +482,16 @@
     (require s (== (len s.output) 0) "incomplete audit record")
     (feed s "@/audit" (join frame frame) 1)
     (require s (== (len s.output) 0) "duplicate sequence published")
+    (for cut 1 4
+      (feed s "@/audit" (join frame (window frame 0 cut)) 1)
+      (require s
+        (and (== (len s.output) 0) (== (len s.errors) 0)) "partial audit envelope"))
+
     (let flip (select (== (at frame 450) 65) "B" "A"))
     (let invalid (join (window frame 0 450) (join flip (rest frame 451))))
     (feed s "@/audit" invalid 1)
-    (require s (== (len s.output) 0) "invalid signature published"))
+    (require s (== (len s.output) 0) "invalid signature published")
+    (+ 7 (would-block s cc files entry frame "")))
 
   (fn audit-log ((s (ref Launch))) u64
     (uses linux (write s))
@@ -494,14 +501,16 @@
     (let entry "examples/audit_log/linux.blade")
     (let replay "examples/audit_log/replay.blade")
     (let core "examples/audit_log/audit.blade")
+    (let service "examples/audit_log/service.blade")
     (let native (lookup groups entry))
     (let memory (lookup groups replay))
-    (app-audit s native "Audit" "" 10)
+    (app-audit s native "Audit" "" 12)
     (app-audit s memory "Audit"
       "AuditService.serve Audit.verify-frame Audit.render Capability.token-verify Cbor.cbor-next Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
-      10)
+      12)
     (let (mut count) (app-budgets s "examples/audit_log" entry native memory))
-    (need (>= count 80) "missing audit cost controls")
+    (set! count (+ count (tuned-steps s "examples/audit_log" entry native memory)))
+    (need (>= count 100) "missing audit cost controls")
     (let command "build/blade_rel build --nonfunc")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -522,12 +531,21 @@
       (decreases (len modes.data))
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/audit")
-      (audit-pipe s)
+      (set! count (+ count (audit-pipe s cc native entry)))
+      (replay-fault s cc memory service "receive" "(== used 487)" "(== used 486)")
+      (replay-fault s cc memory service "serve" "(== i 4)" "(== i 3)")
+      (replay-fault s cc memory service "send" "(== sent (len line))"
+        "(!= sent (len line))")
+      (replay-fault s cc memory core "commit-event" "(> detail.arg 32)"
+        "(> detail.arg 31)")
+      (replay-fault s cc memory core "render" "event.virtual-time" "event.seq")
+      (replay-fault s cc memory core "verify-frame" "(< now t.last)" "(<= now t.last)")
+      (set! count (+ count 12))
       (validated s cc memory "@/replay")
       (execute s "@/replay" 0)
       (validated s cc alternate "@/mutant")
       (execute s "@/mutant" 255)
-      (set! count (+ count 9)))
+      (set! count (+ count 5)))
 
     (+ count 5))
 
@@ -932,8 +950,9 @@
 
     (+ count 4))
 
-  (fn filter-linux ((s (ref Launch))) u64
-    (uses linux (write s))
+  (fn filter-linux
+    ((s (ref Launch)) (cc (slice u8)) (files (slice u8)) (entry (slice u8))) u64
+    (uses linux (write s) (read cc files entry))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let ask (hex-bytes "1312340100000100000000000001610000010001"))
@@ -953,13 +972,15 @@
     (require s (same s.errors "BAD\nA\nDENY\n") "retained DNS decisions")
     (expect s "@/filter" (hex-bytes "0a000001021234") "BAD\n")
     (require s (same s.errors "BAD\n") "short DNS header")
-    (feed s "@/filter" (join primary (window primary 0 23)) 1)
-    (require s (and (same s.output "A\n") (== (len s.errors) 0)) "partial frame")
+    (for cut 1 (len primary)
+      (feed s "@/filter" (join primary (window primary 0 cut)) 1)
+      (require s (and (same s.output "A\n") (== (len s.errors) 0)) "partial frame"))
+
     (feed s "@/filter" (repeat-text primary 9) 1)
     (require s
       (and (same s.output (repeat-text "A\n" 8)) (== (len s.errors) 0)) "ninth query")
     (closed-stream s "@/filter" primary)
-    15)
+    (+ 14 (- (len primary) 1) (would-block s cc files entry primary "A\n")))
 
   (fn dns-filter ((s (ref Launch))) u64
     (uses linux (write s))
@@ -974,10 +995,11 @@
     (let memory (lookup groups replay))
     (let closure
       "FilterService.serve Filter.decide Dns.dns-read-header Dns.dns-read-question NetAddr.parse-cidr NetAddr.route-put NetAddr.route-lookup Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
-    (app-audit s native "Filter" "" 8)
-    (app-audit s memory "Filter" closure 8)
+    (app-audit s native "Filter" "" 12)
+    (app-audit s memory "Filter" closure 12)
     (let (mut count) (app-budgets s "examples/dns_filter" entry native memory))
-    (need (>= count 92) "missing DNS filter cost controls")
+    (set! count (+ count (tuned-steps s "examples/dns_filter" entry native memory)))
+    (need (>= count 115) "missing DNS filter cost controls")
     (let command "build/blade_rel build --nonfunc --invariants")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -999,7 +1021,15 @@
       (decreases (len modes.data))
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/filter")
-      (set! count (+ count (filter-linux s)))
+      (set! count (+ count (filter-linux s cc native entry)))
+      (replay-fault s cc memory service "receive" "(== pos 0)" "(!= pos 0)")
+      (replay-fault s cc memory service "serve" "(== i 8)" "(== i 7)")
+      (replay-fault s cc memory service "history" "(> event.size 5)" "(> event.size 4)")
+      (replay-fault s cc memory service "serve" "(send verdict false)"
+        "(send verdict true)")
+      (replay-fault s cc memory core "question" "(== q.class 1)" "(== q.class 2)")
+      (replay-fault s cc memory core "configure" "10.23.0.0/16" "10.24.0.0/16")
+      (set! count (+ count 12))
       (validated s cc memory "@/replay")
       (quiet s "@/replay" 0)
       (validated s cc (changed memory core "@/cidr.blade") "@/mutant")
@@ -1024,8 +1054,32 @@
     (let _ (split (ref tail) 34))
     (hex-bytes (split (ref tail) 34)))
 
-  (fn chat-linux ((s (ref Launch)) (src (slice u8))) u64
-    (uses linux (write s) (read src))
+  (fn blocked-adapter
+    ((s (ref Launch))
+      (cc (slice u8))
+      (files (slice u8))
+      (entry (slice u8))
+      (operation (slice u8))
+      (cmd (slice u8))
+      (input (slice u8))
+      (output (slice u8))
+      (errors (slice u8))) unit
+    (uses linux (write s) (read cc files entry operation cmd input output errors))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (store s "@/blocked.blade"
+      (changed (load entry) operation "(i64 0xfffffffffffffff5)"))
+    (validated s cc (changed files entry "@/blocked.blade") "@/blocked")
+    (feed s cmd input 1)
+    (require s (and (same s.output output) (same s.errors errors)) operation))
+
+  (fn chat-linux
+    ((s (ref Launch))
+      (src (slice u8))
+      (cc (slice u8))
+      (files (slice u8))
+      (entry (slice u8))) u64
+    (uses linux (write s) (read src cc files entry))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let a (chat-bytes src "Initiator"))
@@ -1050,9 +1104,23 @@
     (feed s cmd (replace-bytes f 108 1 (hex-bytes "00")) 1)
     (require s
       (and (same s.output (window r 0 49)) (== (len s.errors) 0)) "modified record")
+    (feed s cmd (window f 0 125) 1)
+    (require s
+      (and (same s.output (window r 0 49)) (== (len s.errors) 0))
+      "partial first message")
+    (feed s cmd (window f 0 126) 1)
+    (require s
+      (and (same s.output (window r 0 77)) (same s.errors (window plain 0 4)))
+      "complete first message")
+    (let blocked "/bin/sh @/run-chat @/blocked @/setup")
+    (blocked-adapter s cc files entry "(read 3 (window local pos room))" blocked f ""
+      "")
+    (blocked-adapter s cc files entry "(read 0 buf)" blocked f "" "")
+    (blocked-adapter s cc files entry "(write 1 msg)" blocked f "" "")
+    (blocked-adapter s cc files entry "(write 2 msg)" blocked f (window r 0 77) "")
     (store s "@/setup" (repeat-text "I" 326))
     (quiet s cmd 1)
-    6)
+    12)
 
   (fn noise-chat ((s (ref Launch))) u64
     (uses linux (write s))
@@ -1066,10 +1134,10 @@
     (let service "examples/noise_chat/service.blade")
     (let native (lookup groups entry))
     (let memory (lookup groups replay))
-    (app-audit s native "Chat" "" 23)
+    (app-audit s native "Chat" "" 26)
     (app-audit s memory "Chat"
       "ChatReplay.read-part ChatReplay.write-part ChatReplay.clock-sample MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns"
-      25)
+      29)
     (let view (audit-pair s (args "audit" memory)))
     (let (mut rows) (Cursor (rest view (find view "pure Chat "))))
     (let pure-core (split (ref rows) 10))
@@ -1080,7 +1148,8 @@
       (and (has view "module Noise\n") (has view "module AeadStream\n"))
       "chat crypto adapters")
     (let (mut count) (app-budgets s "examples/noise_chat" entry native memory))
-    (need (>= count 216) "missing chat cost controls")
+    (set! count (+ count (tuned-steps s "examples/noise_chat" entry native memory)))
+    (need (>= count 270) "missing chat cost controls")
     (let command "build/blade_rel build --nonfunc --invariants")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -1108,7 +1177,18 @@
       (decreases (len modes.data))
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/chat")
-      (set! count (+ count (chat-linux s (load replay))))
+      (set! count (+ count (chat-linux s (load replay) cc native entry)))
+      (replay-fault s cc memory service "send" "(i64 Again)" "(i64 0xfffffffffffffff6)")
+      (replay-fault s cc memory service "receive" "(i64 Again)"
+        "(i64 0xfffffffffffffff6)")
+      (replay-fault s cc memory service "send" "(== pos (len data))"
+        "(!= pos (len data))")
+      (replay-fault s cc memory schedule "read-part" "(gap m 8 pos)" "(gap m 16 pos)")
+      (replay-fault s cc memory schedule "write-part" "(u64 32) (u64 16)"
+        "(u64 16) (u64 32)")
+      (replay-fault s cc memory schedule "gap" "(== (& m.faults Stall) 0)"
+        "(!= (& m.faults Stall) 0)")
+      (set! count (+ count 12))
       (validated s cc memory "@/replay")
       (quiet s "@/replay" 0)
       (let (mut edits) (Cursor "@/publish.blade @/clock.blade @/status.blade"))
@@ -1233,8 +1313,9 @@
     (feed s "@/proxy" input 1)
     (require s (and (== (len s.output) 0) (same s.errors "denied\n")) "proxy denial"))
 
-  (fn proxy-pipe ((s (ref Launch))) u64
-    (uses linux (write s))
+  (fn proxy-pipe
+    ((s (ref Launch)) (cc (slice u8)) (files (slice u8)) (entry (slice u8))) u64
+    (uses linux (write s) (read cc files entry))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
 
     (let request
@@ -1257,7 +1338,11 @@
 
     (denied s (join "192.0.3.0\n" request))
     (denied s (join "2001:db8:43::\n" request))
-    16)
+    (let valid (join "192.0.2.255\n" request))
+    (blocked-adapter s cc files entry "(read 0 buf)" "@/blocked" valid "" "denied\n")
+    (blocked-adapter s cc files entry "(write 1 msg)" "@/blocked" valid "" "denied\n")
+    (blocked-adapter s cc files entry "(write 2 msg)" "@/blocked" "" "" "")
+    19)
 
   (fn http-proxy ((s (ref Launch))) u64
     (uses linux (write s))
@@ -1271,10 +1356,11 @@
     (let memory (lookup groups "examples/http_proxy/replay.blade"))
     (let closure
       "ProxyService.serve Proxy.approved-size Proxy.forward Proxy.deliver Proxy.response-size Http1.http-read Http1.http-response NetAddr.parse-ip NetAddr.parse-cidr NetAddr.cidr-contains Capability.token-issue Capability.token-verify Utf8.validate-utf8 MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
-    (app-audit s native "Proxy" "" 24)
-    (app-audit s memory "Proxy" closure 24)
+    (app-audit s native "Proxy" "" 26)
+    (app-audit s memory "Proxy" closure 26)
     (let (mut count) (app-budgets s "examples/http_proxy" entry native memory))
-    (need (>= count 112) "missing HTTP proxy cost controls")
+    (set! count (+ count (tuned-steps s "examples/http_proxy" entry native memory)))
+    (need (>= count 140) "missing HTTP proxy cost controls")
     (let build "build/blade_rel build --nonfunc --invariants")
     (store s "@/bad.blade"
       (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
@@ -1299,7 +1385,17 @@
       (decreases (len modes.data))
       (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
       (validated s cc native "@/proxy")
-      (set! count (+ count (proxy-pipe s)))
+      (set! count (+ count (proxy-pipe s cc native entry)))
+      (replay-fault s cc memory service "receive" "(== retries 2)" "(== retries 1)")
+      (replay-fault s cc memory service "send" "(== retries 2)" "(== retries 1)")
+      (replay-fault s cc memory service "serve" "(send \"denied\\n\" true)"
+        "(send \"denied\\n\" false)")
+      (replay-fault s cc memory service "transfer" "(send reply false)"
+        "(send reply true)")
+      (replay-fault s cc memory core "response-size" "(== (at digits 1) 13)"
+        "(!= (at digits 1) 13)")
+      (replay-fault s cc memory core "request" "POST /audit" "POST /other")
+      (set! count (+ count 12))
       (validated s cc memory "@/replay")
       (quiet s "@/replay" 0)
       (validated s cc (changed memory core "@/range.blade") "@/mutant")
@@ -1316,7 +1412,6 @@
       (execute s "@/mutant" 255)
       (set! count (+ count 15)))
 
-    (set! count (+ count (tuned-steps s "examples/http_proxy" entry native memory)))
     (+ count 4))
 
   (fn quota-pipe ((s (ref Launch))) u64
@@ -1340,7 +1435,21 @@
 
     (feed s "@/limit" (hex-bytes "022b61022bff") 1)
     (require s (same s.output allowed) "only complete quota decisions")
-    9)
+    (let (mut record) (type (array u8 15)))
+    (set! (at record 1) 43)
+    (for size 1 14
+      (set! (at record 0) (u8 (+ size 1)))
+      (set! (at record (+ size 1)) 97)
+      (let frame (window record 0 (+ size 2)))
+      (if (<= size 12)
+        (body
+          (expect s "@/limit" frame allowed))
+        (body
+          (feed s "@/limit" frame 1)
+          (require s
+            (and (== (len s.output) 0) (== (len s.errors) 0)) "oversized quota key"))))
+
+    22)
 
   (fn rate-limiter ((s (ref Launch))) u64
     (uses linux (write s))
@@ -1355,7 +1464,7 @@
     (app-audit s native "Quota" "" 19)
     (app-audit s memory "Quota"
       "QuotaService.serve Quota.decide Quota.granted Quota.advance ByteRings.ring-write ByteRings.ring-pop-byte Timers.schedule Timers.pop-expired Frames.frame-step Utf8.validate-utf8 MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns"
-      20)
+      21)
     (let (mut count) (app-budgets s "examples/rate_limiter" entry native memory))
     (set! count (+ count (tuned-steps s "examples/rate_limiter" entry native memory)))
     (need (>= count 125) "missing quota cost controls")
@@ -1375,6 +1484,16 @@
       (validated s cc native "@/limit")
       (set! count (+ count (quota-pipe s)))
       (set! count (+ count (would-block s cc native entry (hex-bytes "022b61") "")))
+      (replay-fault s cc memory service "send" "(== retries 2)" "(== retries 1)")
+      (replay-fault s cc memory service "send" "(i64 Again)" "(i64 0xfffffffffffffff6)")
+      (replay-fault s cc memory service "serve" "(== i 16)" "(== i 15)")
+      (replay-fault s cc memory service "serve" "(!= last.action FrameAction.Closed)"
+        "(== last.action FrameAction.Closed)")
+      (replay-fault s cc memory core "decide" "(> digit 52)" "(> digit 51)")
+      (replay-fault s cc memory core "decide"
+        "(select (== t.recent 4) FullWindow EmptyBucket)"
+        "(select (== t.recent 4) EmptyBucket FullWindow)")
+      (set! count (+ count 12))
       (validated s cc memory "@/replay")
       (quiet s "@/replay" 0)
       (replay-fault s cc memory core "visit" "(- now (% elapsed Second))" "now")
