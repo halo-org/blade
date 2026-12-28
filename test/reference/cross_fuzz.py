@@ -195,23 +195,29 @@ def cascade_result(words):
     return pack('<17I', state, *out)
 
 
-def check_cascade(work, root, sim):
+def kernel_commands(work, root, sim, name, native=None):
     base = ROOT / 'test/blade/fuzz'
-    src = base / 'cascade.blade'
+    src = base / f'{name}.blade'
     commands = []
     for compiler, tier in NATIVE:
-        exe = work / f'cascade-{tier}'
-        checked(root / compiler, tier, '--nonfunc', src, base / 'run_cascade.blade', '-o', exe)
+        exe = work / f'{name}-{tier}'
+        checked(root / compiler, tier, '--nonfunc', native or src,
+                base / f'run_{name}.blade', '-o', exe)
         commands.append(('native', (exe,)))
     for target in ('arm64', 'wasm32'):
         checked(root / 'blade_rel', 'build', f'--target={target}', src, '-o', work / target)
-    arm = work / 'cascade-arm'
+    arm = work / f'{name}-arm'
     checked(sim, work / 'arm64', arm)
     commands.append(('arm64', (arm,)))
     node = which('node')
     if node:
         runner = ROOT / 'test/runner/fixtures/targets/target.mjs'
         commands.append(('wasm32', (node, runner, work / 'wasm32')))
+    return commands
+
+
+def check_cascade(work, root, sim):
+    commands = kernel_commands(work, root, sim, 'cascade')
     runs = traps = 0
     for shift in range(32):
         for outcome, words in cascade_rows(shift):
@@ -231,6 +237,86 @@ def check_cascade(work, root, sim):
                     target, outcome, shift, words)
     assert (runs, traps) == (64 * len(commands), 128 * len(commands))
     print(f'cascade_runs={runs} cascade_traps={traps}')
+
+
+def lattice_rows(seed):
+    words = [n & 0xffffffff for n in islice(splitmix(seed), 30)]
+    keys = [1, 0, 2, 3, 1, 3, 0, 1]
+    offset = seed % len(keys)
+    keys = keys[offset:] + keys[:offset]
+    words[10:26:2] = [(k & ~3) | tag for k, tag in zip(words[10:26:2], keys)]
+    words[2:8] = [0, 8] * 3
+    words[8] = keys.index(1)
+    yield 'ok', words
+    yield 'tag', [*words[:8], keys.index(seed % 2 * 2), *words[9:]]
+    # Tight suffixes, including a zero-length final window at the end.
+    x, y = seed % 4, (seed // 4) % 4
+    z = (seed // 2) % (9 - x - y)
+    n = 8 - x - y - z
+    sizes = [x, 8 - x, y, 8 - x - y, z, n]
+    yield 'ok', [*words[:2], *sizes, n, *words[9:]]
+    yield 'ok', [*words[:2], *sizes[:-2], z + n, 0, 0, *words[9:]]
+    for level in range(3):
+        bad = sizes.copy()
+        if seed & 1:
+            bad[2 * level:2 * level + 2] = [0xffffffff, 1]
+        else:
+            bad[2 * level + 1] += 1
+        yield 'bounds', [*words[:2], *bad, n, *words[9:]]
+
+
+def lattice_result(words):
+    mask = 0xffffffff
+    out = words.copy()
+    # Work with Python record indices, not byte offsets or slice aliases.
+    active = list(range(4, 12))
+    for pos in (2, 4, 6):
+        start, width = words[pos:pos + 2]
+        assert start + width <= len(active)
+        active = active[start:start + width]
+    state, carry = words[0] ^ words[1], 17
+    for i, record in enumerate(active):
+        j = 2 + 2 * record
+        key, value = words[j:j + 2]
+        tag = key & 3
+        payload = value
+        if i == words[8]:
+            assert tag == 1
+            payload = (value + carry) & mask
+        step = (17, payload ^ 0x80000001, 257 + (value & 255), -key)[tag] & mask
+        k = key ^ (((state ^ carry) + step) & mask)
+        v = (value + 2 * k) & mask
+        out[j:j + 2] = k, v
+        state, carry = v ^ (k >> 3), step
+    final = (state + carry) & mask
+    out[0] = out[10] ^ final
+    out[1] = (out[11] + 2 * out[0]) & mask
+    return pack('<31I', final ^ out[1], *out)
+
+
+def check_lattice(work, root, sim):
+    src = (ROOT / 'test/blade/fuzz/lattice.blade').read_text()
+    native = work / 'records.blade'
+    native.write_text(src.replace('(export run)', '(export run Record peek)'))
+    commands = kernel_commands(work, root, sim, 'lattice', native)
+    runs = traps = 0
+    for seed in range(32):
+        for outcome, words in lattice_rows(seed):
+            data = pack('<30I', *words)
+            header = pack('<6I', 32768, 32776, 14, 120, 32768, 120)
+            expected = lattice_result(words) if outcome == 'ok' else b''
+            for target, command in commands:
+                packet = data if target == 'native' else header + data
+                status = 0
+                if not expected:
+                    status = {'native': 255, 'arm64': 65 if outcome == 'tag' else 67,
+                              'wasm32': 67}[target]
+                actual = checked(*command, data=packet, status=status).stdout
+                assert actual == expected, (target, outcome, seed, words, actual.hex())
+                runs += status == 0
+                traps += status != 0
+    assert (runs, traps) == (96 * len(commands), 128 * len(commands))
+    print(f'lattice_runs={runs} lattice_traps={traps}')
 
 
 def check_neighbor(case, seed, root):
@@ -401,6 +487,7 @@ def check_cross_fuzz(tmp, root):
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
     check_lanes(work, root, sim)
     check_cascade(work, root, sim)
+    check_lattice(work, root, sim)
     check_reduction(work, root, 'flow', 1 << 19)
     check_reduction(work, root, 'spin', 1 << 20)
     check_reduction(work, root, 'division', 1 << 21)
