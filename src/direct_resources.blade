@@ -36,14 +36,22 @@
 
     unit)
 
+  (fn malformed-enum
+    ((c (ref Driver)) (d u64) (site u64) (msg (slice u8)) (help (slice u8))) unit
+    (uses linux (read c msg help))
+    (bounds (stack 776) (steps 536870912))
+
+    (let no-size (u64 0))
+    (return (die-layout c d site msg no-size no-size false help)))
+
   (fn check-union ((c (ref Driver)) (d u64)) bool
     (uses linux (write c))
     (bounds (stack 1344) (steps 1125899906842624))
 
     (let tag-type (primitive (word c (+ d 2))))
     (when (or (< tag-type ValueType.U8) (> tag-type ValueType.U32))
-      (die-layout c d
-        (+ d 2) "payload enum tag type must be u8, u16, or u32" 0 0 false
+      (malformed-enum c d
+        (+ d 2) "payload enum tag type must be u8, u16, or u32"
         "use 'u8', 'u16', or 'u32' as the enum backing tag type"))
     (let (mut align) (type u64 (type-width c tag-type)))
     (let (mut size) (type u64 0))
@@ -55,7 +63,7 @@
       (when (== visit v)
         (let code (number c (+ v 1)))
         (when (!= (kind c v) Tok.Head)
-          (die-layout c d v "invalid enum variant form" 0 0 false ""))
+          (malformed-enum c d v "invalid enum variant form" ""))
         (when (> code (maximum (u32 tag-type)))
           (die-layout c d
             (+ v 1) "variant tag exceeds tag type maximum" code
@@ -788,6 +796,13 @@
     (assert (== acc.loop 0))
     repeat)
 
+  (fn loop-charge ((n u64) (repeat u64)) LoopCharge
+    (bounds (stack 40) (steps 5))
+    (spec
+      (ensures (== result.trips n) (== result.repeat repeat)))
+
+    (return (LoopCharge n repeat)))
+
   (fn push-loop ((c (ref Driver)) (acc (ref Account)) (i u64) (repeat u64) (header u64))
     u64
     (uses linux (write c acc))
@@ -801,27 +816,55 @@
     (when (not (fits-cost 0 repeat n MaxCost))
       (reject-budget c acc n repeat Limit.Steps))
     (set! repeat (* repeat n))
-    (when (!= (len c.loops) 0) (set! (at c.loops i) (LoopCharge n repeat)))
+    (when (!= (len c.loops) 0) (set! (at c.loops i) (loop-charge n repeat)))
     (charge-cost c acc 0 header repeat)
     (set! acc.unguarded 0)
     repeat)
 
+  (fn fresh-account ((d u64) (limit u64)) Account
+    (bounds (stack 96) (steps 12))
+    (spec
+      (ensures
+        (== result.fn-id d)
+        (== result.allocated 0)
+        (== result.ticks 0)
+        (== result.space limit)
+        (== result.work limit)
+        (== result.depth 1)
+        (== result.loop 0)
+        (== result.unguarded 0)
+        (== result.waiting 0)))
+
+    (return (Account d 0 0 limit limit 1 0 0 0)))
+
+  (fn finish-account ((c (ref Driver)) (acc (ref Account)) (budget u64) (inferred bool))
+    bool
+    (uses linux (write c acc))
+    (bounds (stack 1200) (steps 2251799813685248))
+
+    (let d acc.fn-id)
+    (set! acc.loop 0)
+    (charge-cost c acc acc.allocated acc.ticks (- acc.depth 1))
+    (when (== acc.waiting 0)
+      (if inferred
+        (body
+          (set! (at c.values d) (ProofSpan acc.allocated acc.ticks 0 0)))
+        (body
+          (set! (at c.values d) (ProofSpan acc.space acc.work 0 0))))
+      (when (!= (len c.costs) 0) (record-cost c acc budget)))
+    (set! (at (view-as u32 c.calls) d) (u32 acc.waiting))
+    (return (== acc.waiting 0)))
+
   (fn account-fn ((c (ref Driver)) (d u64)) bool
     (uses linux (write c))
-    (bounds (stack 1968) (steps 72057594037927936))
+    (bounds (stack 1960) (steps 72057594037927936))
 
     (let budget (slot c d Tok.Bounds))
-    (let (mut acc) (type Account))
-    (set! acc.fn-id d)
-    (set! acc.depth 1)
+    (let (mut acc) (type Account (fresh-account d MaxCost)))
     (let inferred (or (== budget 0) (!= (& (at c.nodes d flat) 0x40000000) 0)))
-    (if inferred
-      (body
-        (set! acc.space MaxCost)
-        (set! acc.work MaxCost))
-      (body
-        (set! acc.space (budget-heap c budget))
-        (set! acc.work (number c (- (next c budget) 1)))))
+    (when (not inferred)
+      (set! acc.space (budget-heap c budget))
+      (set! acc.work (number c (- (next c budget) 1))))
     (let (mut repeat) (type u64 1))
     (let (mut i) (type u64 (last-child c d)))
     (let stop (u64 (next c d)))
@@ -848,17 +891,7 @@
               (account-call c (ref acc) i repeat))
             (set! i (+ i 1))))))
 
-    (set! acc.loop 0)
-    (charge-cost c (ref acc) acc.allocated acc.ticks (- acc.depth 1))
-    (when (== acc.waiting 0)
-      (if inferred
-        (body
-          (set! (at c.values d) (ProofSpan acc.allocated acc.ticks 0 0)))
-        (body
-          (set! (at c.values d) (ProofSpan acc.space acc.work 0 0))))
-      (when (!= (len c.costs) 0) (record-cost c (ref acc) budget)))
-    (set! (at (view-as u32 c.calls) d) (u32 acc.waiting))
-    (return (== acc.waiting 0)))
+    (return (finish-account c (ref acc) budget inferred)))
 
   (fn cost-changed ((c (ref Driver)) (d u64)) bool
     (uses (read c))
@@ -874,7 +907,7 @@
 
   (fn check-limits ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 2072) (steps 288230376151711744))
+    (bounds (stack 2064) (steps 288230376151711744))
     (spec
       (ensures (accounted-functions c.decl c.globals c.pc c.values)))
 
@@ -973,7 +1006,7 @@
     (let (mut t) (type u64))
     (let limit (u64 (+ (len w) 1)))
     (assert (<= limit 2097153))
-    (for i 0 limit
+    (for i start limit
       (invariant (<= i limit))
       (when (or (== i (len w)) (== (at w i) 46))
         (if (== start 0)
@@ -1041,6 +1074,12 @@
 
     unit)
 
+  (fn reject-layout ((c (ref Driver)) (d u64)) unit
+    (uses linux (read c))
+    (bounds (stack 976) (steps 4294967296))
+
+    (return (reject c (+ d 1) Limit.RecursiveType)))
+
   (fn check-types ((c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 51528) (steps 288230376151711744))
@@ -1091,10 +1130,17 @@
       (when (== pending 0)
         (when c.folding (fold-constants c))
         (return unit))
-      (when (not changed) (reject c (+ pending 1) Limit.RecursiveType)))
+      (when (not changed) (reject-layout c pending)))
 
-    (reject c (+ pending 1) Limit.RecursiveType)
+    (reject-layout c pending)
     (return unit))
+
+  (fn inline-record ((element u64) (form u64) (indirect bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (!= (>> element 8) 0) (!= form 1) (not indirect)))))
+
+    (return (and (!= (>> element 8) 0) (!= form 1) (not indirect))))
 
   (fn enum-ready ((c (ref Driver)) (variant u64) (stop u64)) bool
     (uses linux (write c))
@@ -1106,7 +1152,7 @@
       (when (== visit variant)
         (when (> (next c variant) (+ variant 2))
           (let ty (resolve-type c (+ variant 2)))
-          (when (and (>= (elem ty) 256) (and (!= (shape ty) 1) (not (descriptor ty))))
+          (when (inline-record (elem ty) (shape ty) (descriptor ty))
             (when (pending-layout c (- (elem ty) 256)) (return false))))
         (set! variant (next c variant))))
 
