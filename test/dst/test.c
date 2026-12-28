@@ -363,6 +363,98 @@ static void reordered_syncs(void)
     printf("wal_recovery_cuts=%u injected_prefix_losses=%u\n", cases, losses);
 }
 
+/* Keep the expected client and disk frontiers in the schedule itself.
+   Each disk consumes its own 1..4 ticks per turn on the shared clock.
+   Reboot a copy after EVERY event, including submissions and backoffs,
+   without clearing the pending work on the continuing path. */
+typedef struct {
+    Schedule schedule;
+    Event expected[2][STEPS];
+    unsigned ticks[REBOOT+1], now, losses;
+} Partition;
+
+static void turn(Partition *p, unsigned actor, unsigned faults, enum Outcome outcome,
+                 unsigned end, unsigned durable, unsigned ack, unsigned injected)
+{
+    static const uint32_t values[] = {0, UINT32_MAX, 0x80000000, 33, 44};
+    unsigned i = p->schedule.count, dt = p->ticks[actor];
+    CHECK(i+1 < STEPS && ack <= durable && durable <= end && end <= 4);
+    p->now += dt;
+    p->schedule.steps[i] = (Choice){actor, dt, faults, actor == WRITER ? values[end] : 0};
+    ++p->schedule.count;
+    Schedule cut = p->schedule;
+    cut.steps[cut.count++] = (Choice){REBOOT, 1, 0, 0};
+    for (unsigned bug = 0; bug < 2; ++bug) {
+        unsigned reported = bug ? injected : ack;
+        p->expected[bug][i] = (Event){p->now, outcome, {end, durable, reported, values[end]}};
+        p->expected[bug][i+1] = (Event){p->now+1, RECOVER,
+            {durable, durable, reported, values[durable]}};
+        enum Finding want = reported > durable ? LOST_PREFIX : HOLDS;
+        Trace t;
+        CHECK(run(WAL, bug, &cut, &t) == want && t.count == cut.count);
+        CHECK(!memcmp(t.events, p->expected[bug], t.count * sizeof(Event)));
+        p->losses += want == LOST_PREFIX;
+    }
+}
+
+static void partitions(void)
+{
+    unsigned cases = 0, losses = 0, cuts = 0;
+    for (unsigned a = SYNC_A; a <= SYNC_C; ++a)
+    for (unsigned b = SYNC_A; b <= SYNC_C; ++b) if (a != b)
+    for (unsigned blocked = 1; blocked < 7; ++blocked)
+    for (unsigned clocks = 0; clocks < 64; ++clocks)
+    for (unsigned delay = 0; delay < 2; ++delay) {
+        unsigned c = SYNC_A + SYNC_B + SYNC_C - a - b;
+        unsigned order[] = {a,b,c}, replies = 0;
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        turn(&p, WRITER, 0, APPEND, 1, 0, 0, 0);
+        for (unsigned i = 0; i < 3; ++i) {
+            p.ticks[order[i]] = 1 + ((clocks >> (2*i)) & 3);
+            turn(&p, order[i], 0, SYNC_START, 1, 0, 0, 0);
+        }
+        /* One or two disks are persistently cut off from the client,
+           not from storage. Heal in reverse order with no new write. */
+        for (unsigned i = 0; i < 3; ++i) {
+            bool missing = (blocked >> i) & 1;
+            replies += !missing;
+            turn(&p, order[i], missing ? DROP : 0, missing ? DROPPED : SYNCED,
+                 1, i >= 1, replies >= 2, replies >= 2);
+        }
+        for (unsigned i = 0; i < 3; ++i) if ((blocked >> i) & 1)
+            turn(&p, order[i], DROP, DROPPED, 1, 1, replies >= 2, replies >= 2);
+        for (unsigned i = 3; i; --i) if ((blocked >> (i-1)) & 1) {
+            ++replies;
+            turn(&p, order[i-1], 0, SYNCED, 1, 1, replies >= 2, replies >= 2);
+        }
+
+        /* B persists three before A persists two. The injected retry
+           can over-ack only after B replies and before C persists. */
+        turn(&p, WRITER, 0, APPEND, 2, 1, 1, 1);
+        turn(&p, a, 0, SYNC_START, 2, 1, 1, 1);
+        turn(&p, WRITER, 0, APPEND, 3, 1, 1, 1);
+        turn(&p, b, 0, SYNC_START, 3, 1, 1, 1);
+        turn(&p, c, 0, SYNC_START, 3, 1, 1, 1);
+        turn(&p, b, delay ? DROP : 0, delay ? DROPPED : SYNCED, 3, 1, 1, 1);
+        turn(&p, a, IO_ERROR, IO_FAILED, 3, 1, 1, 1);
+        if (p.ticks[a] == 1) turn(&p, a, 0, BACKOFF, 3, 1, 1, 1);
+        turn(&p, a, 0, SYNCED, 3, 2, delay ? 1 : 2, delay ? 1 : 3);
+        if (delay) turn(&p, b, 0, SYNCED, 3, 2, 2, 3);
+        turn(&p, c, DROP, DROPPED, 3, 3, 2, 3);
+        turn(&p, c, 0, SYNCED, 3, 3, 3, 3);
+        turn(&p, WRITER, 0, APPEND, 4, 3, 3, 3);
+        turn(&p, a, 0, SYNC_START, 4, 3, 3, 3);
+        turn(&p, REBOOT, 0, RECOVER, 3, 3, 3, 3);
+        turn(&p, a, 0, IDLE, 3, 3, 3, 3);
+        CHECK(p.losses == 1);
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    CHECK(cases == 4608 && losses == cases && cuts == 114048);
+    printf("wal_partitions=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
 /* Delay one or both stale intermediate lookups. A dependent root cannot
    publish while either branch is incomplete. The injected cache hit is
    visible at the link only after a separate write-back retry. */
@@ -499,6 +591,7 @@ int main(void)
     TEST(parallel_cache());
     TEST(retry_clocks());
     TEST(reordered_syncs());
+    TEST(partitions());
     TEST(cache_fan_in());
     TEST(regression(WAL));
     TEST(regression(CACHE));
