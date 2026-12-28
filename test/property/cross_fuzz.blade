@@ -34,9 +34,15 @@
 
   (const Stride u64 32768)
 
-  (const Features u64 16)
+  (const Copies u64 65536)
 
-  (const Full u64 65535)
+  (const Choices u64 131072)
+
+  (const Loans u64 262144)
+
+  (const Features u64 19)
+
+  (const Full u64 524287)
 
   (struct Recipe
     (parts u64)
@@ -323,12 +329,12 @@
       (let _ (write-line 2 ""))
       (let _ (exit-group 1))))
 
-  (fn canonical ((s (ref Launch))) unit
-    (uses linux (write s))
+  (fn canonical ((s (ref Launch)) (file (slice u8))) unit
+    (uses linux (write s) (read file))
     (bounds (stack 131072) (heap 4194304) (steps 2305843009213693952))
 
     (mark " fmt")
-    (execute s "build/blade_rel fmt @/case.blade" 0)
+    (execute s (args "build/blade_rel fmt" file) 0)
     (require s (and (> (len s.output) 0) (== (len s.errors) 0)) "format source")
     (let first (join s.output ""))
     (save (path s "@/formatted.blade") first)
@@ -336,6 +342,335 @@
     (execute s "build/blade_rel fmt @/formatted.blade" 0)
     (require s
       (and (same s.output first) (== (len s.errors) 0)) "non-idempotent format"))
+
+  (struct Transfer
+    (cap u64)
+    (start u64)
+    (n u64)
+    (base u64)
+    (input u64)
+    (output u64)
+    (salt u64))
+
+  (fn transfer ((seed u64)) Transfer
+    (bounds (stack 4096) (steps 1048576))
+
+    (let (mut random) (type Generator (Generator seed)))
+    (let g (ref random))
+    (let cap (gen-u64 g 1 16))
+    (let base (gen-u64 g 2 12))
+    (let start (gen-u64 g 0 (- cap 1)))
+    (let (mut n) (gen-u64 g 0 32))
+    (let edge (% seed 8))
+    (when (== edge 0) (set! n 0))
+    (when (== edge 1) (set! n 1))
+    (when (== edge 2) (set! n (- cap 1)))
+    (when (== edge 3) (set! n cap))
+    (when (== edge 4) (set! n (+ cap 1)))
+    (when (== edge 5) (set! n 32))
+    (Transfer cap start n base
+      (if (enabled seed 8) (- base 1) (u64 40))
+      (if (enabled seed 16) (+ base 1) (u64 76))
+      (gen-u64 g 0 255)))
+
+  (fn subwindow ((t (ref Text)) (offset u64) (n u64)) unit
+    (uses (write t))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (emit t "(window (window bytes ")
+    (digits t (- offset 1))
+    (emit t " 34) 1 ")
+    (digits t n)
+    (emit t ") "))
+
+  (fn windows ((t (ref Text)) (c Transfer)) unit
+    (uses (write t) (read c))
+    (bounds (stack 16384) (steps 8796093022208))
+
+    (emit t "(struct Ring (stamp u64) (buf (mut-slice u8))) ")
+    (emit t
+      "(fn scatter ((r (ref Ring)) (start u64) (src (slice u8)) (n u64)) unit (uses (write r) (read src)) ")
+    (emit t "(let (mut p) (type u64 start)) (for i 0 32 (when (== i n) (return unit)) ")
+    (emit t "(set! (at r.buf p) (at src i)) (set! p (+ p 1)) ")
+    (emit t "(when (== p (len r.buf)) (set! p 0))) unit) ")
+    (emit t
+      "(fn gather ((dst (mut-slice u8)) (r (ref Ring)) (start u64) (n u64)) unit (uses (write dst) (read r)) ")
+    (emit t "(let (mut p) (type u64 start)) (for i 0 32 (when (== i n) (return unit)) ")
+    (emit t "(set! (at dst i) (at r.buf p)) (set! p (+ p 1)) ")
+    (emit t "(when (== p (len r.buf)) (set! p 0))) unit) ")
+    (emit t
+      "(fn copies () unit (uses linux) (let (mut bytes) (type (array u8 112))) (for i 0 112 (set! (at bytes i) (u8 (^ i ")
+    (digits t c.salt)
+    (emit t
+      ")))) (let parent (window bytes 1 34)) (let (mut ring) (Ring 179 (window parent ")
+    (digits t (- c.base 1))
+    (emit t " ")
+    (digits t c.cap)
+    (emit t "))) (assert (== (len (window ring.buf (len ring.buf) 0)) 0)) ")
+    (emit t
+      "(when (> (argc) 1) (let bad (window ring.buf (len ring.buf) 1)) (let _ (write 1 bad))) ")
+    (emit t "(scatter (ref ring) ")
+    (digits t c.start)
+    (emit t " ")
+    (subwindow t c.input c.n)
+    (digits t c.n)
+    (emit t ") (gather ")
+    (subwindow t c.output c.n)
+    (emit t "(ref ring) ")
+    (digits t (- (- c.cap c.start) 1))
+    (emit t " ")
+    (digits t c.n)
+    (emit t ") (assert (== ring.stamp 179)) (let _ (write 1 bytes)) unit) "))
+
+  (fn model-copies ((data (mut-slice u8)) (c Transfer)) unit
+    (uses (write data) (read c))
+    (bounds (stack 4096) (steps 1048576))
+
+    (for i 0 112
+      (set! (at data i) (^ i c.salt)))
+
+    (for i 0 c.n
+      (let index (+ c.base (% (+ c.start i) c.cap)))
+      (set! (at data index) (at data (+ c.input i))))
+
+    (for i 0 c.n
+      (let index (+ c.base (% (+ (- (- c.cap c.start) 1) i) c.cap)))
+      (set! (at data (+ c.output i)) (at data index))))
+
+  (fn scalar ((kind u64)) (slice u8)
+    (bounds (stack 128) (steps 512))
+
+    (cond
+      (on (== kind 0) "bool")
+      (on (== kind 1) "u8")
+      (on (== kind 2) "u16")
+      (on (== kind 3) "u32")
+      (on (== kind 4) "u64")
+      (on (== kind 5) "i8")
+      (on (== kind 6) "i16")
+      (on (== kind 7) "i32")
+      "i64"))
+
+  (fn sign-bit ((kind u64)) u64
+    (bounds (stack 128) (steps 512))
+
+    (when (== kind 0) (return 1))
+    (<< (u64 1) (- (<< 8 (% (- kind 1) 4)) 1)))
+
+  (fn sample ((seed u64) (i u64)) u64
+    (bounds (stack 1024) (steps 1048576))
+
+    (when (== i 0) (return 0))
+    (when (== i 1) (return 1))
+    (when (== i 2) (return (sign-bit (% seed 9))))
+    (when (== i 3) (return (sign-bit (% (/ seed 9) 9))))
+    (when (== i 4) (return 0xffffffffffffffff))
+    (let (mut random) (type Generator (Generator seed)))
+    (next-u64 (ref random)))
+
+  (fn choices ((t (ref Text)) (seed u64)) unit
+    (uses (write t))
+    (bounds (stack 16384) (steps 8796093022208))
+
+    (let value (scalar (% seed 9)))
+    (let error (scalar (% (/ seed 9) 9)))
+    (emit t "(instance Maybe Option ")
+    (emit t value)
+    (emit t ") (instance Outcome Result ")
+    (emit t value)
+    (emit t " ")
+    (emit t error)
+    (emit t ") (instance present is-some Maybe) (instance absent is-none Maybe) ")
+    (emit t "(instance accepted is-ok Outcome) (instance rejected is-err Outcome) ")
+    (emit t "(instance take-value unwrap-or Maybe ")
+    (emit t value)
+    (emit t ") (instance ok-value value-or Outcome ")
+    (emit t value)
+    (emit t
+      ") (fn choices () unit (uses linux) (let (mut samples) (type (array u64 6))) (let (mut out) (type (array u64 36))) ")
+    (for i 0 6
+      (emit t "(set! (at samples ")
+      (digits t i)
+      (emit t ") ")
+      (digits t (sample seed i))
+      (emit t ") "))
+
+    (emit t "(for i 0 6 (let raw (at samples i)) (let p (* i 6)) (let x (")
+    (emit t value)
+    (emit t " raw)) (let y (")
+    (emit t value)
+    (emit t " (^ raw 0xffffffffffffffff))) (let err (")
+    (emit t error)
+    (emit t
+      " raw)) (let full (Maybe.Some x)) (let empty (Maybe.None)) (let good (Outcome.Ok x)) (let bad (Outcome.Err err)) ")
+    (emit t "(assert (and (present full) (not (absent full)))) ")
+    (emit t "(assert (and (absent empty) (not (present empty)))) ")
+    (emit t "(assert (and (accepted good) (not (rejected good)))) ")
+    (emit t "(assert (and (rejected bad) (not (accepted bad)))) ")
+    (emit t
+      "(set! (at out p) (u64 (take-value full y))) (set! (at out (+ p 1)) (u64 (take-value empty y))) ")
+    (emit t
+      "(set! (at out (+ p 2)) (u64 (ok-value good y))) (set! (at out (+ p 3)) (u64 (ok-value bad y))) ")
+    (emit t
+      "(let (mut choice) full) (when (!= (& i 1) 0) (set! choice empty)) (match choice ")
+    (emit t "(case (Maybe.Some v) (match good (case (Outcome.Ok n) (assert (== n v)) ")
+    (emit t "(set! (at out (+ p 4)) (u64 n))) (case _ (assert false)))) ")
+    (emit t
+      "(case Maybe.None (let fallback (u64 y)) (set! (at out (+ p 4)) fallback))) ")
+    (emit t
+      "(match bad (case (Outcome.Err n) (let bits (u64 n)) (set! (at out (+ p 5)) bits)) (case _ (assert false)))) ")
+    (emit t "(let _ (write 1 (view-as u8 out))) unit) "))
+
+  (fn widen ((kind u64) (raw u64)) u64
+    (bounds (stack 1024) (steps 4096))
+
+    (when (== kind 0) (return (u64 (!= raw 0))))
+    (let sign (sign-bit kind))
+    (let mask (| sign (- sign 1)))
+    (when (and (> kind 4) (enabled raw sign))
+      (return (| raw (^ mask 0xffffffffffffffff))))
+    (& raw mask))
+
+  (fn model-choices ((out (mut-slice u64)) (seed u64)) unit
+    (uses (write out))
+    (bounds (stack 8192) (steps 1073741824))
+
+    (for i 0 6
+      (let raw (sample seed i))
+      (let x (widen (% seed 9) raw))
+      (let y (widen (% seed 9) (^ raw 0xffffffffffffffff)))
+      (let p (* i 6))
+      (set! (at out p) x)
+      (set! (at out (+ p 1)) y)
+      (set! (at out (+ p 2)) x)
+      (set! (at out (+ p 3)) y)
+      (set! (at out (+ p 4)) (if (enabled i 1) y x))
+      (set! (at out (+ p 5)) (widen (% (/ seed 9) 9) raw))))
+
+  (fn cell ((t (ref Text)) (index u64) (right bool)) unit
+    (uses (write t))
+    (bounds (stack 8192) (steps 1099511627776))
+
+    (emit t "(at pairs ")
+    (digits t index)
+    (emit t (if right " right)" " left)")))
+
+  (fn loans ((t (ref Text)) (seed u64) (alias bool)) unit
+    (uses (write t))
+    (bounds (stack 16384) (steps 8796093022208))
+
+    (let index (% seed 7))
+    (let right (enabled seed 8))
+    (let sibling (enabled seed 16))
+    (let src (if sibling index (+ index 1)))
+    (let side (if sibling (not right) right))
+    (let exclusive (enabled seed 32))
+    (emit t
+      "(struct Cell (n u64)) (struct Pair (left Cell) (right Cell)) (fn copy ((dst (mut-ref Cell)) (src (")
+    (emit t (if exclusive "mut-ref" "ref"))
+    (emit t
+      " Cell))) unit (set! dst.n src.n)) (fn loans () unit (let (mut pairs) (type (array Pair 8))) (set! ")
+    (cell t src side)
+    (emit t " (Cell 37)) (copy (mut-ref ")
+    (cell t index right)
+    (emit t (if exclusive ") (mut-ref " ") (ref "))
+    (cell t (if alias index src) (if alias right side))
+    (emit t ")) (let result ")
+    (cell t index right)
+    (emit t ") (assert (== result.n 37))) "))
+
+  (fn feature-source ((seed u64) (mask u64) (alias bool)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (emit t "(module Features (export main) (import Option Result) (checked-slices) ")
+    (when (enabled mask Copies) (windows t (transfer seed)))
+    (when (enabled mask Choices) (choices t seed))
+    (when (enabled mask Loans) (loans t seed alias))
+    (emit t "(fn main () u64 (uses linux) (bounds (stack 640) (heap 0) (steps 5500)) ")
+    (emit t "(spec (ensures (== result 0))) ")
+    (when (enabled mask Copies) (emit t "(copies) "))
+    (when (enabled mask Choices) (emit t "(choices) "))
+    (when (enabled mask Loans) (emit t "(loans) "))
+    (emit t "0))")
+    (window t.data 0 t.used))
+
+  (fn feature-model ((seed u64) (mask u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 400) (steps 1099511627776))
+
+    (let data (mmap 400))
+    (let (mut n) 0)
+    (when (enabled mask Copies)
+      (model-copies data (transfer seed))
+      (set! n 112))
+    (when (enabled mask Choices)
+      (model-choices (view-as u64 (window data n 288)) seed)
+      (set! n (+ n 288)))
+    (window data 0 n))
+
+  (fn feature-files ((s (ref Launch)) (seed u64) (mask u64)) unit
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 4194304) (steps 18446744073709551615))
+
+    (save (path s "@/features.blade") (feature-source seed mask false))
+    (when (enabled mask Loans)
+      (save (path s "@/alias.blade") (feature-source seed mask true))))
+
+  (fn feature-trial ((s (ref Launch)) (seed u64) (mask u64)) unit
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (when (not (enabled mask (| Copies Choices Loans))) (return unit))
+    (feature-files s seed mask)
+    (mark " features")
+    (canonical s "@/features.blade")
+    (let expected (feature-model seed mask))
+    (for tier 0 3
+      (let mode
+        (cond
+          (on (== tier 0) "build/blade1 --internal-dev --std")
+          (on (== tier 1) "build/blade_rel --internal-release --std")
+          "build/blade_rel build --nonfunc --std"))
+      (mark " ")
+      (mark mode)
+      (remove (path s "@/features"))
+      (let source (if (== tier 1) "@/formatted.blade" "@/features.blade"))
+      (quiet s (args mode (args source "-o @/features")))
+      (compare-image s "@/features" expected)
+      (mark " inner bound")
+      (when (enabled mask Copies)
+        (execute s "@/features trap" 255)
+        (require s (and (== (len s.output) 0) (== (len s.errors) 0)) "window trap"))
+      (mark " alias")
+      (when (enabled mask Loans)
+        (execute s (args mode "@/alias.blade -o @/denied") 24)
+        (require s (has s.errors "overlapping call loans") "alias accepted")
+        (no-output s (path s "@/denied"))))
+
+    (mark " audit")
+    (let audit "audit --strict --nonfunc --std @/features.blade")
+    (let summary
+      (if (enabled mask Choices)
+        "proved_clauses=9 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"
+        "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"))
+    (execute s (args dev audit) 0)
+    (require s
+      (and (exact-line s.output summary) (== (len s.errors) 0)) "feature audit")
+    (let first (join s.output ""))
+    (execute s (args release audit) 0)
+    (require s (and (same first s.output) (== (len s.errors) 0)) "feature audit parity")
+    (when (enabled mask Loans)
+      (mark " alias audit")
+      (for i 0 2
+        (let compiler (if (== i 0) dev release))
+        (execute s (args compiler "audit --strict --nonfunc --std @/alias.blade") 24)
+        (require s
+          (and
+            (has s.errors "overlapping call loans")
+            (has s.errors "exclusive loan here")) "missed exclusive overlap"))))
 
   (fn trial ((s (ref Launch)) (seed u64) (mask u64)) unit
     (uses linux (write s))
@@ -348,7 +683,7 @@
       (mark (if (== edit 0) "initial:" "\nedit:"))
       (let c (recipe seed mask edit))
       (when (!= edit 0) (save file (generate c edit)))
-      (canonical s)
+      (canonical s "@/case.blade")
       (let expected (reference c))
       (for tier 0 2
         (mark (if (== tier 0) " dev" " release"))
@@ -366,7 +701,8 @@
     (mark " quit")
     (exchange s peer "(quit)\n" "")
     (close-peer s peer 0)
-    (require s (== (len s.errors) 0) "session diagnostic"))
+    (require s (== (len s.errors) 0) "session diagnostic")
+    (feature-trial s seed mask))
 
   (fn hex ((value u64)) (slice u8)
     (uses linux)
@@ -420,6 +756,7 @@
           (save (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
           (let _ (write-line 2 source)))
 
+        (when (enabled mask (| Copies Choices Loans)) (feature-files s run.seed mask))
         (let _ (exit-group 1))))
 
     (need false "incomplete reduction"))
