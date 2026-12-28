@@ -73,6 +73,20 @@
 
     (return true))
 
+  (fn missing-caller ((k u64) (mark u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Requires) (== mark Evidence.Missing)))))
+
+    (return (and (== k Tok.Requires) (== mark Evidence.Missing))))
+
+  (fn unchecked-invariant ((k u64) (strict bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Inv) (not strict)))))
+
+    (return (and (== k Tok.Inv) (not strict))))
+
   (fn send-output ((c (ref Driver))) u64
     (uses linux (read c))
     (bounds (stack 736) (steps 2147483648))
@@ -92,9 +106,9 @@
     (let mark (at c.evidence gap))
     (let (mut note) (type (slice u8) "no replayable proof for this clause"))
     (when (== mark Evidence.Partial) (set! note "proved at some sites but not all"))
-    (when (and (== k Tok.Requires) (== mark Evidence.Missing))
+    (when (missing-caller k mark)
       (set! note "no caller evidence; include a caller in the audit"))
-    (when (and (== k Tok.Inv) (not c.strict))
+    (when (unchecked-invariant k c.strict)
       (set! note "audit does not check preservation; use 'build --invariants'"))
     (if (and (== k Tok.Inv) (== (kind c gap) Tok.Struct))
       (body
@@ -332,6 +346,16 @@
 
     (return (or (== k Blocker.ConstantTime) (== k Blocker.ConstantTimePolicy))))
 
+  (fn function-blocker ((code u64) (index u64) (count u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures
+        (== result
+          (and (>= code Blocker.ControlFlow) (<= code Blocker.Stack) (< index count)))))
+
+    (return
+      (and (>= code Blocker.ControlFlow) (<= code Blocker.Stack) (< index count))))
+
   (fn profile-blocker ((c (ref Driver)) (info (slice u64)) (count u64)) unit
     (uses (write c) (read info))
     (bounds (stack 296) (steps 34359738368))
@@ -366,7 +390,7 @@
       (on (!= code Blocker.Accepted) (body (show-count o "native-audit " code)))
       (body
         (text o c.release-gate)))
-    (when (and (>= code Blocker.ControlFlow) (<= code Blocker.Stack) (< index count))
+    (when (function-blocker code index count)
       (byte o Punctuation.Space)
       (cost-name c (at c.scratch index)))
     (return (byte o Punctuation.Close)))
@@ -396,6 +420,13 @@
         (when (> depth peak) (set! peak depth))))
 
     (return peak))
+
+  (fn literal-endpoints ((first u64) (stop u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== first Tok.Integer) (== stop Tok.Integer)))))
+
+    (return (and (== first Tok.Integer) (== stop Tok.Integer))))
 
   (fn profile-frame
     ((c (ref Driver)) (d u64) (frame u64) (limit u64) (peak (ref StackPeak))) unit
@@ -435,8 +466,7 @@
         (if
           (and
             (== loop-kind Tok.For)
-            (== (kind c start) Tok.Integer)
-            (== (kind c (+ start 1)) Tok.Integer))
+            (literal-endpoints (kind c start) (kind c (+ start 1))))
           (body
             (let first (number c start))
             (let stop (number c (+ start 1)))
@@ -510,6 +540,42 @@
 
     (return (or (== k Tok.Ne) (or (== k Tok.Lt) (== k Tok.Gt)))))
 
+  (fn logical-pair ((k u64) (implies bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (== k Tok.And) (== k Tok.Or) implies))))
+
+    (return (or (== k Tok.And) (== k Tok.Or) implies)))
+
+  (fn known-pair ((x u64) (y u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (!= x Truth.Unknown) (!= y Truth.Unknown)))))
+
+    (return (and (!= x Truth.Unknown) (!= y Truth.Unknown))))
+
+  (fn integer-relation ((k u64) (left u64) (right u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures
+        (== result
+          (or
+            (and (== k Tok.Ne) (!= left right))
+            (and (== k Tok.Lt) (< left right))
+            (and (== k Tok.Le) (<= left right))
+            (and (== k Tok.Eq) (== left right))
+            (and (== k Tok.Gt) (> left right))
+            (and (== k Tok.Ge) (>= left right))))))
+
+    (return
+      (or
+        (and (== k Tok.Ne) (!= left right))
+        (and (== k Tok.Lt) (< left right))
+        (and (== k Tok.Le) (<= left right))
+        (and (== k Tok.Eq) (== left right))
+        (and (== k Tok.Gt) (> left right))
+        (and (== k Tok.Ge) (>= left right)))))
+
   (fn truth ((c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 1232) (steps 4398046511104))
@@ -519,48 +585,57 @@
     (let end (next c i))
     (when (== k Tok.False) (return Truth.False))
     (when (== k Tok.True) (return Truth.True))
-    (when (>= a end) (return Truth.Unknown))
-    (let (mut x) (type u64 (at c.pc a)))
-    (when (and (== k Tok.Not) (!= x Truth.Unknown)) (return (- TruthPairSum x)))
-    (let b (next c a))
-    (when (or (>= b end) (!= (next c b) end)) (return Truth.Unknown))
-    (let y (at c.pc b))
-    (let implies (and (== k Tok.Head) (equal (word c i) "implies")))
-    (when (or (== k Tok.And) (== k Tok.Or) implies)
-      (when (and implies (equivalent c a b)) (return Truth.True))
-      (when (not implies)
-        (when
-          (or
-            (and (== (kind c a) Tok.Not) (equivalent c (+ a 1) b))
-            (and (== (kind c b) Tok.Not) (equivalent c a (+ b 1))))
-          (if (== k Tok.And)
-            (body
-              (return Truth.False))
-            (body
-              (return Truth.True)))))
-      (when (and implies (!= x Truth.Unknown)) (set! x (- TruthPairSum x)))
-      (let (mut decisive) (type u64 Truth.True))
-      (when (== k Tok.And) (set! decisive Truth.False))
-      (when (or (== x decisive) (== y decisive)) (return decisive))
-      (when (== x y) (return x)))
-    (when (comparison k)
-      (when (equivalent c a b)
-        (when (irreflexive k) (return Truth.False))
-        (return Truth.True))
-      (when (and (== (kind c a) Tok.Integer) (== (kind c b) Tok.Integer))
-        (let left (number c a))
-        (let right (number c b))
-        (when (and (== k Tok.Ne) (!= left right)) (return Truth.True))
-        (when (and (== k Tok.Lt) (< left right)) (return Truth.True))
-        (when (and (== k Tok.Le) (<= left right)) (return Truth.True))
-        (when (and (== k Tok.Eq) (== left right)) (return Truth.True))
-        (when (and (== k Tok.Gt) (> left right)) (return Truth.True))
-        (when (and (== k Tok.Ge) (>= left right)) (return Truth.True))
-        (return Truth.False))
-      (when (and (!= x Truth.Unknown) (!= y Truth.Unknown))
-        (when (== k Tok.Eq) (return (+ 1 (u64 (== x y)))))
-        (when (== k Tok.Ne) (return (+ 1 (u64 (!= x y)))))))
+    (when (< a end)
+      (let (mut x) (type u64 (at c.pc a)))
+      (when (and (== k Tok.Not) (!= x Truth.Unknown)) (return (- TruthPairSum x)))
+      (let b (next c a))
+      (when (and (< b end) (== (next c b) end))
+        (let y (at c.pc b))
+        (let implies (and (== k Tok.Head) (equal (word c i) "implies")))
+        (when (logical-pair k implies)
+          (when (and implies (equivalent c a b)) (return Truth.True))
+          (when (not implies)
+            (when
+              (or
+                (and (== (kind c a) Tok.Not) (equivalent c (+ a 1) b))
+                (and (== (kind c b) Tok.Not) (equivalent c a (+ b 1))))
+              (if (== k Tok.And)
+                (body
+                  (return Truth.False))
+                (body
+                  (return Truth.True)))))
+          (when (and implies (!= x Truth.Unknown)) (set! x (- TruthPairSum x)))
+          (let (mut decisive) (type u64 Truth.True))
+          (when (== k Tok.And) (set! decisive Truth.False))
+          (when (or (== x decisive) (== y decisive)) (return decisive))
+          (when (== x y) (return x)))
+        (when (comparison k)
+          (when (equivalent c a b)
+            (when (irreflexive k) (return Truth.False))
+            (return Truth.True))
+          (when (and (== (kind c a) Tok.Integer) (== (kind c b) Tok.Integer))
+            (let left (number c a))
+            (let right (number c b))
+            (when (integer-relation k left right) (return Truth.True))
+            (return Truth.False))
+          (when (known-pair x y)
+            (when (== k Tok.Eq) (return (+ 1 (u64 (== x y)))))
+            (when (== k Tok.Ne) (return (+ 1 (u64 (!= x y)))))))))
     (return Truth.Unknown))
+
+  (fn oversized-tree ((span u64) (header u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures (== result (or (> span 256) (> span (* 4 header))))))
+
+    (return (or (> span 256) (> span (* 4 header)))))
+
+  (fn oversized-text ((bytes u64) (header-bytes u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures (== result (or (> bytes 2048) (> bytes (* 5 header-bytes))))))
+
+    (return (or (> bytes 2048) (> bytes (* 5 header-bytes)))))
 
   (fn contract ((c (ref Driver)) (d u64)) bool
     (uses linux (write c))
@@ -575,7 +650,7 @@
           "add a non-trivial '(spec (ensures ...))' contract (waivers are not permitted)")))
     (let end (u64 (next c i)))
     (let span (u64 (- end i)))
-    (when (or (> span 256) (> span (* 4 (- i d))))
+    (when (oversized-tree span (- i d))
       (return
         (invalid c subject i "contract on " " exceeds maximum AST size for audit"
           "specification too large"
@@ -590,7 +665,7 @@
         (set! header-bytes (+ (+ header-bytes 1) (at c.nodes h flat)))
         (set! h (next c h))))
 
-    (when (or (> bytes 2048) (> bytes (* 5 header-bytes)))
+    (when (oversized-text bytes header-bytes)
       (return
         (invalid c subject i "contract on " " exceeds maximum text size for audit"
           "specification text too large"
@@ -711,6 +786,37 @@
 
     (return (or (== k Tok.Params) (== k Tok.Group))))
 
+  (fn fold-wrapper ((k u64) (flat u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures
+        (== result
+          (and (== flat FoldPrefix) (and (!= k Tok.Layout) (!= k Tok.Integer))))))
+
+    (return (and (== flat FoldPrefix) (and (!= k Tok.Layout) (!= k Tok.Integer)))))
+
+  (fn pattern-binder ((k u64) (flat u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures
+        (== result (and (== k Tok.Head) (== (& flat 0xff000000) PatternBinder)))))
+
+    (return (and (== k Tok.Head) (== (& flat 0xff000000) PatternBinder))))
+
+  (fn folded-table ((k u64) (flat u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Comptime) (>= flat FoldedTable)))))
+
+    (return (and (== k Tok.Comptime) (>= flat FoldedTable))))
+
+  (fn opaque-head ((k u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (== k Tok.Comptime) (== k Tok.Meta)))))
+
+    (return (or (== k Tok.Comptime) (== k Tok.Meta))))
+
   (fn compact ((c (ref Driver)) (d u64)) unit
     (uses (write c))
     (bounds (stack 5512) (steps 140737488355328))
@@ -730,16 +836,14 @@
     (let (mut space) (type bool false))
     (let end (u64 (next c d)))
     (assert (<= end 262144))
-    (for cursor i end
+    (for cursor d end
+      (invariant (>= cursor d))
       (assert (<= cursor i))
       (when (== i cursor)
         (let k (kind c i))
         (if (and (!= i d) (hidden c i))
           (body
-            (if
-              (and
-                (== (at c.nodes i flat) FoldPrefix)
-                (and (!= k Tok.Layout) (!= k Tok.Integer)))
+            (if (fold-wrapper k (at c.nodes i flat))
               (body
                 (set! i (+ i 1)))
               (body
@@ -776,12 +880,7 @@
               (set! depth (+ depth 1)))
             (when space
               (cond
-                (on
-                  (and
-                    (== k Tok.Head)
-                    (== (& (at c.nodes i flat) 0xff000000) PatternBinder))
-                  (body
-                    (text o "_")))
+                (on (pattern-binder k (at c.nodes i flat)) (body (text o "_")))
                 (on (== k Tok.Meta)
                   (body
                     (let last (- (next c i) 1))
@@ -794,14 +893,12 @@
                     (text o ")")))
                 (on (== k Tok.True) (body (text o "true")))
                 (on (== k Tok.False) (body (text o "false")))
-                (on (and (== k Tok.Comptime) (>= (at c.nodes i flat) FoldedTable))
-                  (body
-                    (table-format c d i)))
+                (on (folded-table k (at c.nodes i flat)) (body (table-format c d i)))
                 (body
                   (text o (word c i)))))
             (when (and record (== i (+ d 1)) (== (at c.nodes i flat) OpenRecordName))
               (text o " (open-record)"))
-            (if (or (not (is-head k)) (== k Tok.Comptime) (== k Tok.Meta))
+            (if (or (not (is-head k)) (opaque-head k))
               (body
                 (set! i (next c i)))
               (body
