@@ -499,8 +499,8 @@ def mutation_cases(work, compiler, files):
         assert not checked(out, status=result).stdout
         variant.unlink()
         out.unlink()
-    for flag, rows in [('--list', listed), ('--all', patches)]:
-        assert checked(*command, flag, *files[:2]).stdout == ''.join(rows).encode()
+    assert checked(*command, *files[:2]).stdout == ''.join(listed).encode()
+    assert checked(*command, '--all', *files[:2]).stdout == ''.join(patches).encode()
     bad = checked(*command, '--index', '7', *files[:2], status=1, error=None)
     assert not bad.stdout and bad.stderr.startswith(b"error[E001]: mutation index out of range: '7'\n")
 

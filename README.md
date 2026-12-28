@@ -326,7 +326,7 @@ correctly but treats a carriage return as part of a word.
 `1 1 10`.
 
 To see possible changes without running tests, use
-`build/blade_rel mutate --list examples/wc.blade`. Each record gives a
+`build/blade_rel mutate examples/wc.blade`. Each record gives a
 mutation number, file number, line, column and kind. Numbers start at one.
 `--all` adds byte edits. Ranges start at zero and exclude the end byte.
 `--index N` prints the formatted module with change `N`, not the other
@@ -334,7 +334,7 @@ input files. Keep the same file order when selecting a change.
 
 For ByteRing and BTree, use `./test.sh --witness` to search for a short
 sequence that distinguishes a mutant from the original. To select a mutation
-or replay its witness, use its number from `mutate --list` and a hex seed:
+or replay its witness, use its number from `mutate` and a hex seed:
 
 ```sh
 ./test.sh --witness bytering 55
@@ -381,10 +381,16 @@ to measure simulation steps per second.
 
 ## Work with modules
 
-Run `build/blade_rel --help` for all commands. Use `fmt` to print canonical
-source. Never redirect it over the input. Use `check` for syntax and purity.
-Pure code can update buffers but cannot perform external I/O. A native
-program must export one `main` taking no arguments and returning `u64`.
+Run `build/blade_rel --help` for all commands. Put the command before
+its options. Use `fmt` to print canonical source. Never redirect it over
+the input. Use `check` for syntax and purity. Pure code can update buffers
+but cannot perform external I/O. A native program must export one `main`
+taking no arguments and returning `u64`.
+
+To select sources from a manifest, use `--manifest FILE --row NAME`.
+Rows can share a target but have different flags or build modes.
+Use `--all-rows` instead of `--row NAME` with `check` or `audit` to process
+every row in declaration order.
 
 `inspect` prints one S-expression per module without resolving imports or
 proving contracts. To query a declaration, name it as `Module.name` and
