@@ -645,6 +645,87 @@ static void restart_barriers(void)
     printf("restart_barriers=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
 }
 
+static const unsigned permutations[][3] = {
+    {0,1,2}, {0,2,1}, {1,0,2}, {1,2,0}, {2,0,1}, {2,1,0}
+};
+
+/* A crash cancels two outstanding syncs and replaces the second record.
+   Submit distinct cutoffs after recovery, then finish in the opposite
+   order. A lost completion persists the cutoff without advancing the
+   reply. The injected retry instead reports the live four-record tail. */
+static void reordered_epochs(void)
+{
+    unsigned cases = 0, cuts = 0, losses = 0;
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned clocks = 0; clocks < 16; ++clocks)
+    for (unsigned drops = 0; drops < 64; ++drops) {
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        unsigned disk[3], stored[3] = {0}, replies[3] = {0}, injected[3] = {1,1,1};
+        for (unsigned i = 0; i < 3; ++i) disk[i] = SYNC_A + permutations[submit][i];
+        p.ticks[disk[0]] = 1;
+        p.ticks[disk[1]] = 1 + (clocks & 3);
+        p.ticks[disk[2]] = 1 + (clocks >> 2);
+        turn(&p, WRITER, 0, APPEND, 1, 0, 0, 0);
+        turn(&p, disk[0], 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, disk[1], 0, SYNC_START, 1, 0, 0, 0);
+        turn(&p, WRITER, 0, APPEND, 2, 0, 0, 0);
+        turn(&p, disk[2], 0, SYNC_START, 2, 0, 0, 0);
+        turn(&p, disk[2], IO_ERROR | DROP, IO_FAILED, 2, 0, 0, 0);
+        if (p.ticks[disk[2]] == 1) turn(&p, disk[2], DROP, BACKOFF, 2, 0, 0, 0);
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned j = permutations[finish][i];
+            bool lost = drops & (1u << j);
+            stored[j] = j == 2 ? 2 : 1;
+            if (!lost) replies[j] = stored[j];
+            turn(&p, disk[j], lost ? DROP : 0, lost ? DROPPED : SYNCED,
+                 2, votes(stored), votes(replies), votes(replies));
+        }
+        unsigned old = votes(replies);
+        for (unsigned i = 0; i < 2; ++i) {
+            turn(&p, disk[i], 0, SYNC_START, 2, 1, old, old);
+            turn(&p, disk[i], IO_ERROR, IO_FAILED, 2, 1, old, old);
+        }
+        turn(&p, REBOOT, 0, RECOVER, 1, 1, old, old);
+        p.replaced = true;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned ack = i ? 1 : old;
+            turn(&p, WRITER, 0, APPEND, i+2, 1, ack, ack);
+            turn(&p, disk[i], 0, SYNC_START, i+2, 1, 1, 1);
+            turn(&p, disk[i], IO_ERROR | DROP, IO_FAILED, i+2, 1, 1, 1);
+            if (p.ticks[disk[i]] == 1) turn(&p, disk[i], 0, BACKOFF, i+2, 1, 1, 1);
+            stored[i] = replies[i] = 1;
+        }
+        turn(&p, WRITER, OOM | IO_ERROR, NO_MEMORY, 4, 1, 1, 1);
+        unsigned delivered = 0, exposed = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            unsigned j = permutations[finish][2-i];
+            bool lost = drops & (8u << j);
+            stored[j] = j+2;
+            if (!lost) {
+                replies[j] = j+2;
+                injected[j] = 4;
+                ++delivered;
+            }
+            exposed += delivered >= 2;
+            turn(&p, disk[j], lost ? DROP : 0, lost ? DROPPED : SYNCED,
+                 4, votes(stored), votes(replies), votes(injected));
+        }
+        /* A final silent completion repairs the majority before reboot. */
+        unsigned ack = votes(replies), bad = votes(injected);
+        turn(&p, disk[1], 0, SYNC_START, 4, 3, ack, bad);
+        turn(&p, disk[1], DROP, DROPPED, 4, 4, ack, bad);
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, ack, bad);
+        turn(&p, disk[0], 0, IDLE, 4, 4, 4, 4);
+        CHECK(p.losses == exposed + (delivered >= 2));
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    CHECK(cases == 36864 && cuts == 1207296 && losses == 46080);
+    printf("reordered_epochs=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
 /* Delay one or both stale intermediate lookups. A dependent root cannot
    publish while either branch is incomplete. The injected cache hit is
    visible at the link only after a separate write-back retry. */
@@ -953,6 +1034,96 @@ static void publication_barriers(void)
     printf("publication_schedules=%u events=%u stale=%u masked=%u\n", cases, events, stale, masked);
 }
 
+/* A hit completes a slot on lookup. Replaying a fixed schedule must
+   therefore make all its later build and publication turns idle. */
+static void after_lookup(CachePlan *p, unsigned id, bool hit, unsigned cost,
+                         unsigned faults, enum Outcome want)
+{
+    if (hit) cache_step(p, id, faults, IDLE, cost, 0);
+    else cache_step(p, id, faults, want, want == PUBLISH ? cost : 0,
+                    want == NO_MEMORY ? 0 : cost);
+}
+
+/* Retry a stale leaf feeding two parents. An injected hit at module 2
+   loses one unit at both 5 and 6. A retry at 5 can hide its own loss;
+   an unrelated stale hit at 4 can introduce another. Vary verification
+   and publication orders independently across the three parent slots. */
+static void retry_fanout(void)
+{
+    _Static_assert(STEPS >= 12+3*11+6, "fanout trace capacity");
+    unsigned cases = 0, stale = 0, events = 0, missing[4] = {0};
+    for (unsigned build = 0; build < 6; ++build)
+    for (unsigned write = 0; write < 6; ++write)
+    for (unsigned mask = 0; mask < 2048; ++mask) {
+        CachePlan plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            CachePlan *p = &plans[bug];
+            cache_step(p, 0, 0, CACHE_MISS, 0, 0);
+            cache_step(p, 1, 0, CACHE_HIT, 7, 0);
+            cache_step(p, 0, DROP, VERIFY, 0, 3);
+            cache_step(p, 0, 0, PUBLISH, 3, 3);
+            cache_step(p, 3, 0, CACHE_HIT, 13, 0);
+            cache_step(p, 2, IO_ERROR | DROP, IO_FAILED, 0, 0);
+            cache_step(p, 2, OOM, BACKOFF, 0, 0);
+            cache_step(p, 2, 0, bug ? CACHE_HIT : CACHE_MISS, bug ? 10 : 0, 0);
+            after_lookup(p, 2, bug, 11-bug, OOM, NO_MEMORY);
+            after_lookup(p, 2, bug, 11-bug, 0, VERIFY);
+            after_lookup(p, 2, bug, 11-bug, 0, PUBLISH);
+            cache_step(p, 7, IO_ERROR, IDLE, 0, 0);
+
+            bool hit[] = {bug && (mask & 1), !bug || (mask & 2), bug && (mask & 4)};
+            unsigned cost[] = {15-hit[0], 23+hit[1], 28-bug};
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[build][i], id = 4+j;
+                if (mask & (1u << j)) {
+                    cache_step(p, id, IO_ERROR, IO_FAILED, 0, 0);
+                    cache_step(p, id, DROP, BACKOFF, 0, 0);
+                } else cache_step(p, id, DROP, DROPPED, 0, 0);
+                cache_step(p, id, 0, hit[j] ? CACHE_HIT : CACHE_MISS, hit[j] ? cost[j] : 0, 0);
+                if (mask & (8u << j)) after_lookup(p, id, hit[j], cost[j], OOM, NO_MEMORY);
+                after_lookup(p, id, hit[j], cost[j], IO_ERROR | DROP, VERIFY);
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[build][2-i];
+                after_lookup(p, 4+j, hit[j], cost[j], IO_ERROR | OOM, IO_FAILED);
+                after_lookup(p, 4+j, hit[j], cost[j], DROP, BACKOFF);
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[write][i];
+                if (mask & 512) {
+                    after_lookup(p, 4+j, hit[j], cost[j], IO_ERROR, IO_FAILED);
+                    after_lookup(p, 4+j, hit[j], cost[j], OOM, BACKOFF);
+                }
+                if (mask & (64u << j)) after_lookup(p, 4+j, hit[j], cost[j], DROP, DROPPED);
+                after_lookup(p, 4+j, hit[j], cost[j], 0, PUBLISH);
+            }
+            if (mask & 1024) {
+                cache_step(p, 7, IO_ERROR, IO_FAILED, 0, 0);
+                cache_step(p, 7, 0, BACKOFF, 0, 0);
+            }
+            bool fresh = !bug || (mask & 1024);
+            unsigned root = fresh ? 76 : 9+cost[0]+cost[1]+cost[2];
+            cache_step(p, 7, 0, fresh ? CACHE_HIT : CACHE_MISS, fresh ? root : 0, 0);
+            after_lookup(p, 7, fresh, root, OOM, NO_MEMORY);
+            after_lookup(p, 7, fresh, root, 0, VERIFY);
+            after_lookup(p, 7, fresh, root, 0, PUBLISH);
+            Trace t;
+            CHECK(run(CACHE, bug, &p->s, &t) == (fresh ? HOLDS : STALE_PROOF));
+            CHECK(t.count == p->s.count && p->done == 255);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, p->expected+i, sizeof(Event)));
+            events += t.count;
+            stale += !fresh;
+            ++missing[76-root];
+        }
+        CHECK(!memcmp(&plans[0].s, &plans[1].s, sizeof(Schedule)));
+        ++cases;
+    }
+    CHECK(cases == 73728 && events == 6266880 && stale == cases/2);
+    CHECK(missing[1] == stale/4 && missing[2] == stale/2 && missing[3] == stale/4);
+    printf("retry_fanout=%u events=%u stale=%u masked=%u\n", cases, events, stale, cases-stale);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -1034,10 +1205,12 @@ int main(void)
     TEST(replace_tail());
     TEST(overlapping_retries());
     TEST(restart_barriers());
+    TEST(reordered_epochs());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
     TEST(publication_barriers());
+    TEST(retry_fanout());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());

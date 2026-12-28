@@ -550,6 +550,49 @@ def coverage_manifest(tmp):
     return mismatches
 
 
+def partition_manifest(tmp):
+    # The same set of bytes can be covered by different adjacent regions.
+    # Keep the payload, endpoints, lengths in aggregate and register policy
+    # fixed. Each partition must match its own manifest and only its own.
+    path, trusted, candidate = tmp/'partition', tmp/'partition.bin', tmp/'split.bin'
+    data = multi_rx()
+    path.write_bytes(data)
+    span = 48
+    starts = [0] + [2**n-span//2 for n in (8, 16, 24, 32, 48, 63)] + [2**64-1-span]
+    header_bytes = struct.calcsize('<8sQQ32sHHII')
+    baseline, replay = '--manifest='+str(trusted), '--manifest='+str(candidate)
+    mismatches = 0
+    for lo in starts:
+        hi = lo + span
+
+        def flags(offset):
+            return ('--secrets=rdi,rsi', f'--memory={lo:#x}:{offset}',
+                    f'--memory={lo+offset}:{span-offset:#x}')
+
+        mid = lo + span//2
+        policy = flags(span//2)
+        lines = audit(path, *policy, '--emit='+str(trusted))
+        check_report(data, lines, 16, trusted, 192, [(lo, mid), (mid, hi)])
+        original = trusted.read_bytes()
+        for offset in range(1, span):
+            if lo+offset == mid:
+                continue
+            split = flags(offset)
+            changed = bytearray(original)
+            struct.pack_into('<QQ', changed, header_bytes+8, lo+offset, lo+offset)
+            candidate.write_bytes(changed)
+            assert 'trust=matched' in audit(path, *split, replay)[0]
+            audit(path, *split, baseline, error='manifest-mismatch')
+            audit(path, *policy, replay, error='manifest-mismatch')
+            mismatches += 2
+        assert trusted.read_bytes() == original
+        assert 'trust=matched' in audit(path, *policy, baseline)[0]
+        trusted.unlink()
+    assert mismatches == 736
+    print(f'partition_mismatches={mismatches}')
+    return mismatches
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -672,6 +715,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 6*6*15
     rejected += coverage_manifest(tmp)
+    assert attempts == rejected
+    attempts += 8*46*2
+    rejected += partition_manifest(tmp)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 

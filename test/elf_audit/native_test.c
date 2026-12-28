@@ -284,16 +284,74 @@ static void paired_contracts(size_t table, const char *sample, unsigned minimum)
     control(NULL);
 }
 
+/* Keep the instruction bytes and frame starts fixed. Move the middle
+   frame's spare capacity and one required word to its two neighbours.
+   First check that both larger ceilings are acceptable without the cut.
+   Separately rotate three distinct cleanup declarations in both orders:
+   this preserves the entire multiset, not just the number of bytes. */
+static void three_frame_contracts(size_t table, const char *sample, unsigned minimum) {
+    unsigned count = le(file+image.length-16,8), before = rejected, triples = 0;
+    check(count >= 3,sample);
+    for (unsigned i = 0; i+2 < count; ++i) {
+        size_t first = table+16*i, middle = first+16, last = middle+16;
+        uint64_t base = frame_minimum(table,le(file+middle,4),sample);
+        uint64_t bound = le(file+middle+8,8);
+        uint64_t left = le(file+first+8,8), right = le(file+last+8,8);
+        check(base >= 16 && base <= bound,sample);
+        uint64_t extra = bound-(base-8), share = extra/2;
+        check(left <= UINT64_MAX-share && right <= UINT64_MAX-(extra-share),sample);
+        uint8_t saved[48];
+        memcpy(saved,file+first,sizeof saved);
+        for (unsigned k = 0; k < 8; ++k) {
+            file[first+8+k] = (left+share) >> (8*k);
+            file[last+8+k] = (right+(extra-share)) >> (8*k);
+        }
+        control(NULL);
+        char name[64];
+        snprintf(name,sizeof name,"%s-split-stack-%u",sample,i);
+        replace(name,middle+8,8,base-8);
+        memcpy(file+first,saved,sizeof saved);
+
+        /* Skip repeated cleanup sizes rather than testing an unchanged
+           row or rediscovering a two-frame swap. */
+        unsigned j = i+1, k;
+        const uint8_t *a = file+first+6;
+        while (j < count && !memcmp(a,file+table+16*j+6,2)) ++j;
+        if (j == count) continue;
+        const uint8_t *b = file+table+16*j+6;
+        for (k = j+1; k < count; ++k) {
+            const uint8_t *c = file+table+16*k+6;
+            if (memcmp(c,a,2) && memcmp(c,b,2)) break;
+        }
+        if (k == count) continue;
+        size_t slots[] = {first+6,table+16*j+6,table+16*k+6};
+        uint8_t drop[3][2];
+        for (unsigned n = 0; n < 3; ++n) memcpy(drop[n],file+slots[n],2);
+        for (unsigned rotation = 1; rotation <= 2; ++rotation) {
+            for (unsigned n = 0; n < 3; ++n)
+                memcpy(file+slots[n],drop[(n+rotation)%3],2);
+            snprintf(name,sizeof name,"%s-rotate-cleanup-%u-%u",sample,i,rotation);
+            control(name);
+        }
+        for (unsigned n = 0; n < 3; ++n) memcpy(file+slots[n],drop[n],2);
+        ++triples;
+    }
+    check(triples >= minimum && rejected-before == count-2+2*triples,sample);
+    control(NULL);
+}
+
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
     if (!strcmp(file_name,"json.elf")) {
         transposed_bounds(table,"json",20);
         paired_contracts(table,"json",30);
+        three_frame_contracts(table,"json",40);
     }
     if (!strcmp(file_name,"status.elf")) {
         transposed_bounds(table,"status",60);
         paired_contracts(table,"status",95);
+        three_frame_contracts(table,"status",120);
     }
     if (!strcmp(file_name,"ct-crypto-rel-build.elf")) {
         DAMAGE("not-rsp",2,0xd4,0x48,0xf7,0xd0);
@@ -654,7 +712,7 @@ int main(int argc, char **argv) {
         small += out.compact;
     }
     check(exercised == 16,"missing native instruction controls");
-    check(rejected >= 1000,"native structural coverage");
+    check(rejected >= 1500,"native structural coverage");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;
