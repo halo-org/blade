@@ -35,7 +35,7 @@
 
   (fn lookup (params (fs (slice Proc)) (node u64)) u64
     (uses (read fs))
-    (bounds (stack 48) (steps 1024))
+    (bounds (stack 40) (steps 1875))
     (spec
       (requires (<= (len fs) 64))
       (ensures
@@ -44,9 +44,11 @@
         (no-match-before fs node result)))
 
     (body
-      (for i 0 (len fs)
+      (assert (<= (len fs) 64))
+      (for i 0 64
         (invariant (<= i (len fs)))
         (body
+          (when (== i (len fs)) (body (return i)))
           (when (== node (at fs i node)) (body (return i)))))
 
       (return (len fs))))
@@ -68,7 +70,7 @@
 
   (fn first-edge (params (code (slice Inst)) (end u64) (target u64)) u64
     (uses (read code))
-    (bounds (stack 96) (steps 32768))
+    (bounds (stack 96) (steps 13584))
     (spec
       (requires (<= end (len code)) (<= end 257))
       (ensures
@@ -79,6 +81,7 @@
         (first-incoming-or-none code end target result)))
 
     (body
+      (assert (<= end 257))
       (for j 1 end
         (invariant (<= j end))
         (body
@@ -88,7 +91,7 @@
 
   (fn inline-small (params (fs (slice Proc)) (p (ref Proc)) (i u64)) unit
     (uses (read fs) (write p))
-    (bounds (stack 160) (steps 2048))
+    (bounds (stack 160) (steps 2089))
     (spec
       (requires
         (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end))
@@ -124,9 +127,22 @@
       (set! t.b (at p.code (+ t.b 1) a))
       (return unit)))
 
+  (fn shift-index (params (factor u64)) u64
+    (bounds (stack 32) (steps 890))
+    (spec
+      (requires (> factor 0) (== (& factor (- factor 1)) 0))
+      (ensures (< result 64) (== (<< (u64 1) result) factor)))
+
+    (body
+      (for shift 0 63
+        (body
+          (when (== (>> factor shift) 1) (body (return shift)))))
+
+      (return 63)))
+
   (fn simplify (params (p (ref Proc)) (i u64)) unit
     (uses (write p))
-    (bounds (stack 152) (steps 65536))
+    (bounds (stack 184) (steps 10533))
     (spec
       (requires
         (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end))
@@ -163,15 +179,11 @@
               (and (== step.op Opcode.Multiply) (== b.op Opcode.Literal))
               (and (> factor 0) (== (& factor (- factor 1)) 0)))
             (body
-              (let (mut shift) (type u64 0))
-              (while (> (>> factor shift) 1)
-                (decreases (- 63 shift))
-                (body
-                  (set! shift (+ shift 1))))
-
               (set! step.op ShiftImmediate)
-              (set! step.imm shift)))))
-      (for j (+ step.block 1) i
+              (set! step.imm (shift-index factor))))))
+      (let first (+ step.block 1))
+      (assert (<= i 256))
+      (for j first i
         (invariant (<= j i))
         (body
           (let prior (ref (at plan j)))
@@ -187,16 +199,16 @@
 
   (fn mark (params (plan (mut-slice Step)) (id u64) (use u64)) bool
     (uses (write plan))
-    (bounds (stack 48) (steps 41))
+    (bounds (stack 56) (steps 41))
     (spec
       (requires (< id (len plan)))
       (ensures (or (== id 0) (live-representative plan id))))
 
     (body
       (when (== id 0) (body (return false)))
-      (let root (at plan id root))
-      (let s (ref (at plan root)))
-      (let again (and (> root use) (not s.live)))
+      (let value (ref (at plan id)))
+      (let s (ref (at plan value.root)))
+      (let again (and (> value.root use) (not s.live)))
       (set! s.live true)
       (when (> use s.last) (body (set! s.last use)))
       (return again)))
@@ -205,7 +217,7 @@
 
   (fn demand (params (p (ref Proc))) unit
     (uses (write p))
-    (bounds (stack 192) (steps 83886080))
+    (bounds (stack 216) (steps 44877364))
     (spec
       (requires
         (and p.verified (<= p.end (len p.code)) (Mir.well_formed_ssa p.code p.end)))
@@ -213,16 +225,16 @@
 
     (body
       (let end (u64 p.end))
+      (assert (<= end 257))
       (let (mut header) (type u64 end))
       (for pass 0 end
         (invariant (<= pass end))
         (body
           (let (mut again) (type bool false))
-          (let (mut i) (type u64 end))
-          (while (> i 1)
-            (decreases i)
+          (for offset 1 end
+            (invariant (<= offset end))
             (body
-              (set! i (- i 1))
+              (let i (- end offset))
               (let s (ref (at p.plan i)))
               (let op s.op)
               (when (and (== op Opcode.Jump) (< s.a header)) (body (set! header s.a)))
@@ -246,6 +258,7 @@
                   (when (== op Opcode.Invoke)
                     (body
                       (let args (u64 s.aux))
+                      (assert (<= args 6))
                       (for j 0 args
                         (invariant (<= j args))
                         (body
@@ -258,7 +271,7 @@
 
   (fn optimize (params (fs (slice Proc)) (p (ref Proc)) (release bool)) bool
     (uses (read fs) (write p))
-    (bounds (stack 392) (steps 134217728))
+    (bounds (stack 416) (steps 48149620))
     (spec
       (requires
         (<= (len fs) 64)
@@ -278,8 +291,9 @@
             (<= p.end (min 257 (len p.plan)))))))
 
     (body
-      (let count (- (u64 p.end) 1))
-      (when (or (not p.verified) (or (== count 0) (> count 256))) (body (return false)))
+      (let count (u64 (- p.end 1)))
+      (when (> count 256) (body (return false)))
+      (when (or (not p.verified) (== count 0)) (body (return false)))
       (when (or (>= count (len p.code)) (>= count (len p.plan))) (body (return false)))
       (set! p.release release)
       (set! p.flow false)
