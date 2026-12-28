@@ -286,6 +286,142 @@ static void retry_clocks(void)
     printf("fault_clock_cases=%u\n", cases);
 }
 
+/* Recover after each prefix of three out-of-order completions. Disk i
+   submitted exactly i+1 records. Count votes for each prefix directly,
+   keeping durable bytes separate from notifications that reached us. */
+static unsigned votes(const unsigned lengths[3])
+{
+    for (unsigned n = 3; n; --n) {
+        unsigned count = 0;
+        for (unsigned i = 0; i < 3; ++i) count += lengths[i] >= n;
+        if (count >= 2) return n;
+    }
+    return 0;
+}
+
+static unsigned completion_order(const unsigned order[3], unsigned failed,
+                                 unsigned dropped, unsigned delay)
+{
+    static const uint32_t last[] = {0, UINT32_MAX, 0, 0x80000000};
+    Schedule s = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        s.steps[s.count++] = (Choice){WRITER, 1, 0, last[i+1]};
+        s.steps[s.count++] = (Choice){SYNC_A+i, 1, 0, 0};
+    }
+    unsigned durable[3] = {0}, reported[2][3] = {{0}}, losses = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned disk = order[i], actor = SYNC_A+disk;
+        bool retry = (failed >> disk) & 1, drop = (dropped >> disk) & 1;
+        unsigned start = s.count;
+        if (retry) {
+            s.steps[s.count++] = (Choice){actor, 1, IO_ERROR | DROP, 0};
+            if (delay == 1) s.steps[s.count++] = (Choice){actor, 1, 0, 0};
+        }
+        s.steps[s.count++] = (Choice){actor, delay, drop ? DROP : 0, 0};
+        durable[disk] = disk+1;
+        if (!drop) {
+            reported[0][disk] = disk+1;
+            reported[1][disk] = retry ? 3 : disk+1;
+        }
+        unsigned prefix = votes(durable), now = 0;
+        for (unsigned k = 0; k < s.count; ++k) now += s.steps[k].ticks;
+        Schedule cut = s;
+        cut.steps[cut.count++] = (Choice){REBOOT, 1, 0, 0};
+        for (unsigned inject = 0; inject < 2; ++inject) {
+            unsigned ack = votes(reported[inject]);
+            CHECK(inject || ack <= prefix);
+            Trace t;
+            enum Finding expected = ack > prefix ? LOST_PREFIX : HOLDS;
+            CHECK(run(WAL, inject, &cut, &t) == expected && t.count == cut.count);
+            losses += expected == LOST_PREFIX;
+            if (retry) CHECK(t.events[start].outcome == IO_FAILED);
+            if (retry && delay == 1) CHECK(t.events[start+1].outcome == BACKOFF);
+            Event done = {now, drop ? DROPPED : SYNCED, {3, prefix, ack, last[3]}};
+            Event boot = {now+1, RECOVER, {prefix, prefix, ack, last[prefix]}};
+            CHECK(!memcmp(t.events+s.count-1, &done, sizeof done));
+            CHECK(!memcmp(t.events+s.count, &boot, sizeof boot));
+        }
+    }
+    return losses;
+}
+
+static void reordered_syncs(void)
+{
+    unsigned cases = 0, losses = 0;
+    for (unsigned a = 0; a < 3; ++a) {
+        for (unsigned b = 0; b < 3; ++b) {
+            if (a == b) continue;
+            const unsigned order[] = {a, b, 3-a-b};
+            for (unsigned masks = 0; masks < 64; ++masks)
+                for (unsigned delay = 1; delay <= 4; ++delay) {
+                    losses += completion_order(order, masks & 7, masks >> 3, delay);
+                    cases += 3;
+                }
+        }
+    }
+    CHECK(cases == 4608 && losses == 576);
+    printf("wal_recovery_cuts=%u injected_prefix_losses=%u\n", cases, losses);
+}
+
+/* Delay one or both stale intermediate lookups. A dependent root cannot
+   publish while either branch is incomplete. The injected cache hit is
+   visible at the link only after a separate write-back retry. */
+static void cache_join(unsigned first, unsigned mask, unsigned delay)
+{
+    Schedule s = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned turns = i % 2 ? 1 : 3;
+        for (unsigned j = 0; j < turns; ++j) s.steps[s.count++] = (Choice){i, 1, 0, 0};
+    }
+    s.steps[s.count++] = (Choice){5, 1, 0, 0};
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned actor = i ? 10-first : first;
+        if (mask & (1u << i))
+            s.steps[s.count++] = (Choice){actor, 1, IO_ERROR, 0};
+        s.steps[s.count++] = (Choice){7, 1, IO_ERROR, 0};
+        s.steps[s.count++] = (Choice){actor, delay, DROP, 0};
+        s.steps[s.count++] = (Choice){actor, 1, 0, 0};
+        s.steps[s.count++] = (Choice){actor, 1, OOM, 0};
+        s.steps[s.count++] = (Choice){actor, 1, 0, 0};
+        s.steps[s.count++] = (Choice){actor, 1, 0, 0};
+    }
+    unsigned root = s.count;
+    const unsigned faults[] = {0, OOM, 0, IO_ERROR, DROP, DROP, 0};
+    for (unsigned i = 0; i < sizeof faults / sizeof *faults; ++i)
+        s.steps[s.count++] = (Choice){7, 1, faults[i], 0};
+    Trace t;
+    CHECK(run(CACHE, false, &s, &t) == HOLDS && t.count == s.count);
+    unsigned done = 0;
+    for (unsigned i = 0; i < s.count; ++i) {
+        check_certificate(s.steps[i].actor, done, t.events[i]);
+        done = t.events[i].state[0];
+    }
+    CHECK(done == 255 && t.events[root].outcome == CACHE_HIT);
+    CHECK(run(CACHE, true, &s, &t) == (mask ? STALE_PROOF : HOLDS));
+    CHECK(t.count == s.count);
+    if (mask) {
+        const unsigned expected[] = {CACHE_MISS, NO_MEMORY, VERIFY,
+                                      IO_FAILED, BACKOFF, DROPPED, PUBLISH};
+        for (unsigned i = 0; i < t.count-root; ++i)
+            CHECK(t.events[root+i].outcome == expected[i]);
+    }
+    Event last = t.events[t.count-1];
+    unsigned stale = (mask & 1) + (mask >> 1);
+    CHECK(last.state[0] == 255 && last.state[1] == 76 - stale);
+}
+
+static void cache_fan_in(void)
+{
+    unsigned cases = 0;
+    for (unsigned mask = 0; mask < 4; ++mask)
+        for (unsigned delay = 1; delay <= 4; ++delay)
+            for (unsigned first = 4; first <= 6; first += 2) {
+                cache_join(first, mask, delay);
+                ++cases;
+            }
+    printf("cache_fan_in=%u\n", cases);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -362,6 +498,8 @@ int main(void)
     TEST(retry_quorum());
     TEST(parallel_cache());
     TEST(retry_clocks());
+    TEST(reordered_syncs());
+    TEST(cache_fan_in());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
