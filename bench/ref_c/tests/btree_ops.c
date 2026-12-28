@@ -58,6 +58,13 @@ static void command(enum operation op, uint32_t key, uint32_t expected) {
     found[words++] = after;
 }
 
+static void finish_trace(void) {
+    check(!root, "trace root did not collapse");
+    feed(&words, sizeof words);
+    feed(queries, words * sizeof *queries);
+    complete(found, words * sizeof *found);
+}
+
 static void trace(uint32_t n, unsigned mode) {
     words = used = 0;
     root = alloc_node();
@@ -87,10 +94,46 @@ static void trace(uint32_t n, unsigned mode) {
             check(validate(root, 0, UINT32_MAX, 1, &h) == n - j - 1, "trace repair count");
         }
     }
-    check(!root, "trace root did not collapse");
-    feed(&words, sizeof words);
-    feed(queries, words * sizeof *queries);
-    observe(found, words * sizeof *found);
+    finish_trace();
+}
+
+/* Interleave splits, merges and reinsertions. An endpoint stays live
+   until the end so an empty reference set never needs a fresh root. */
+static void churn(unsigned n, unsigned mode) {
+    unsigned char present[1024] = {0};
+    uint64_t seed = 8 * n + mode;
+    uint32_t anchor = mode % 2 ? UINT32_MAX - 1 : 1;
+    uint32_t stride = (UINT32_MAX - 2) / (n + 1);
+    check(n <= sizeof present && stride > 1, "key domain");
+    words = used = 0;
+    root = alloc_node();
+    command(add, anchor, 0);
+    unsigned live = 1;
+    for (unsigned step = 0; step < 12 * n; ++step) {
+        unsigned i = random64(&seed) % n;
+        uint32_t key = (i + 1) * stride;
+        /* Alternate growth and contraction. A separate bitmap models
+           membership even on duplicate inserts and absent deletes. */
+        enum operation op = (step / n) % 2 ? drop : add;
+        unsigned choice = random64(&seed) % 8;
+        if (choice == 0) op = probe;
+        else if (choice <= 2) op = op == add ? drop : add;
+        command(op, key, present[i] ? key : 0);
+        live -= present[i];
+        if (op != probe) present[i] = op == add;
+        live += present[i];
+        if (step % 64 == 0) {
+            int height = 0;
+            check(validate(root, 0, UINT32_MAX, 1, &height) == live, "churn size");
+        }
+    }
+    for (unsigned j = 0; j < n; ++j) {
+        unsigned i = mode < 2 ? j : n - 1 - j;
+        uint32_t key = (i + 1) * stride;
+        command(drop, key, present[i] ? key : 0);
+    }
+    command(drop, anchor, anchor);
+    finish_trace();
 }
 
 int main(int argc, char **argv) {
@@ -112,9 +155,13 @@ int main(int argc, char **argv) {
     feed(removes, sizeof removes);
     run();
     check(!root && !memcmp(found, queries, sizeof found), "B-tree ordered workload");
-    observe(found, sizeof found);
+    complete(found, sizeof found);
     const uint32_t sizes[] = {1, 7, 8, 14, 15, 16, 17, 31, 32, 127, 128, 129, 1024, 4096, 8192};
     for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i)
         for (unsigned mode = 0; mode < 3; ++mode) trace(sizes[i], mode);
+    const unsigned domains[] = {15, 16, 17, 31, 32, 33, 127, 128, 129, 255, 256, 257,
+                                511, 512, 513, 1024};
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
+        for (unsigned mode = 0; mode < 4; ++mode) churn(domains[i], mode);
     finish_cases();
 }

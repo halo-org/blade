@@ -8,6 +8,13 @@ static void vector(const char *msg, const char *expected) {
     check(!strcmp(hex, expected), "SHA-256 test vector");
 }
 
+static void message(const uint8_t *msg, uint32_t n) {
+    feed(&n, sizeof n);
+    feed(msg, n);
+    sha256(digest, msg, n);
+    complete(digest, sizeof digest);
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     vector("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -52,7 +59,7 @@ int main(int argc, char **argv) {
     feed(input, span);
     feed(input + size - span, span);
     run();
-    observe(digest, sizeof digest);
+    complete(digest, sizeof digest);
     /* Compare all eight words for binary messages at every possible
        padding offset, with non-aligned starts in the C implementation. */
     const uint32_t longer[] = {511, 512, 513, 4095, 4096, 4097, 8191, 8192, 8193};
@@ -64,11 +71,13 @@ int main(int argc, char **argv) {
                 uint8_t patterns[] = {0, 255, 'a', (uint8_t)j, (uint8_t)random64(&seed)};
                 msg[j] = patterns[mode];
             }
-            feed(&n, sizeof n);
-            feed(msg, n);
-            sha256(digest, msg, n);
-            observe(digest, sizeof digest);
+            message(msg, n);
         }
     }
+    /* Sweep every prefix length at aligned and unaligned addresses. */
+    const unsigned starts[] = {0, 1, 31, 63};
+    for (unsigned j = 0; j < 1024 + 63; ++j) input[j] = (uint8_t)random64(&seed);
+    for (unsigned i = 0; i < sizeof starts / sizeof *starts; ++i)
+        for (uint32_t n = 1; n <= 1024; ++n) message(input + starts[i], n);
     finish_cases();
 }

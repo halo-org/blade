@@ -18,7 +18,7 @@ static void exercise(clause *f, int n, int possible) {
         check(!states[0].used, "conflict did not unwind");
         for (int i = 0; i < variables; ++i) check(states[0].value[i] == -1, "stale decision");
     }
-    observe(states[0].value, sizeof states[0].value);
+    complete(states[0].value, sizeof states[0].value);
 }
 
 /* Once x0 and x1 are chosen, every losing pair forces x2. An implication
@@ -42,6 +42,40 @@ static void chain(clause *f, int end, int winner, int rotation) {
     exercise(f, n, winner < 4);
     if (winner < 4)
         check(states[0].value[0] + 2 * states[0].value[1] == winner, "SAT decision pair");
+}
+
+/* Bit m represents assignment m on five variables. Compute the complete
+   truth table without the solver's literal test, then reverse the clause
+   order and complement every variable. Models must correspond under NOT. */
+static void truth_table(clause *f, int n, uint64_t *seed) {
+    static const uint32_t ones[] = {0xaaaaaaaa, 0xcccccccc, 0xf0f0f0f0,
+                                    0xff00ff00, 0xffff0000};
+    clause reverse[64];
+    uint32_t models = UINT32_MAX;
+    for (int j = 0; j < n; ++j) {
+        unsigned seen = 0;
+        uint32_t row = 0;
+        for (int k = 0; k < 3; ++k) {
+            unsigned var;
+            do var = random64(seed) % 5; while (seen & (1u << var));
+            seen |= 1u << var;
+            int sign = random64(seed) & 1;
+            row |= sign ? ones[var] : ~ones[var];
+            f[j].lit[k] = 2 * (int)var + sign;
+            reverse[n - j - 1].lit[2 - k] = f[j].lit[k] ^ 1;
+        }
+        models &= row;
+    }
+    for (int invert = 0; invert < 2; ++invert) {
+        if (invert) memcpy(f, reverse, (size_t)n * sizeof *f);
+        exercise(f, n, models != 0);
+        if (models) {
+            unsigned index = 0;
+            for (int k = 0; k < 5; ++k)
+                index |= (unsigned)(states[0].value[k] ^ invert) << k;
+            check(index < 32 && (models & (UINT32_C(1) << index)), "SAT table witness");
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -83,5 +117,6 @@ int main(int argc, char **argv) {
         for (int rotation = 0; rotation < 3; ++rotation)
             for (int winner = 0; winner <= 4; ++winner)
                 chain(f, widths[i], winner, rotation);
+    for (int i = 0; i < 512; ++i) truth_table(f, 1 + i % 64, &seed);
     finish_cases();
 }

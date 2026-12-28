@@ -20,7 +20,7 @@ static void exercise(size_t bytes) {
             check(ast[n.next].start >= n.end, "overlapping siblings");
         }
     }
-    observe(ast, (used + 1) * sizeof *ast);
+    complete(ast, (used + 1) * sizeof *ast);
 }
 
 /* Keep malformed cases in separate processes. The C parser reports the
@@ -33,6 +33,10 @@ static void malformed(const char *name) {
     if (!strcmp(name, "string")) text = "(x) \"still open";
     if (!strcmp(name, "escape")) text = "\"trailing\\";
     if (!strcmp(name, "quote")) text = "\"escaped\\\"";
+    if (!strcmp(name, "extra")) text = "(a(b)c)\"()\")";
+    if (!strcmp(name, "hidden")) text = "()(\";\" ; )\n";
+    if (!strcmp(name, "nested")) text = "(a(\"inside ( ; )";
+    if (!strcmp(name, "slash")) text = "()\"line\\\n;still inside";
     check(text != NULL, "unknown error case");
     memset(source, ' ', size);
     memcpy(source + size - strlen(text), text, strlen(text));
@@ -60,6 +64,31 @@ static void boundaries(void) {
         check(size - p + strlen(comment) <= 1024, "forest exceeds suffix");
         exercise(1024);
         check(used == depth + 33 && ast[depth ? 1 : used].end == size, "EOF forest");
+    }
+}
+
+/* The atom abuts a string. Neither the punctuation inside that string
+   nor the quote and closes in the comment may split the sibling chain. */
+static void siblings(void) {
+    const unsigned widths[] = {1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 511};
+    const char tail[] = "\";()\"\t;\"))\nx";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        unsigned n = widths[depth - 1];
+        size_t start = size - (2 * depth + n + sizeof tail - 1);
+        check(start >= size - 1024, "long atom exceeds suffix");
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + start, '(', depth);
+        memset(source + start + depth, 'a', n);
+        memcpy(source + start + depth + n, tail, sizeof tail - 1);
+        memset(source + size - depth, ')', depth);
+        exercise(1024);
+        unsigned first = depth + 1;
+        check(used == depth + 3 && ast[depth].first == first, "sibling count");
+        check(ast[first].end - ast[first].start == n && ast[first].next == first + 1,
+              "long atom");
+        check(ast[first + 1].start == ast[first].end && ast[first + 1].next == used,
+              "adjacent string");
+        check(ast[used].start == size - depth - 1 && !ast[used].next, "last child");
     }
 }
 
@@ -107,5 +136,6 @@ int main(int argc, char **argv) {
     exercise(size);
     check(used > 16 && ast[used].start == size - 4 && ast[used].end == size, "last atom");
     boundaries();
+    siblings();
     finish_cases();
 }

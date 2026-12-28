@@ -54,6 +54,7 @@ build() {
 # Malformed inputs use separate processes because the reference stops at
 # its first diagnostic. Require that exact error, not just a nonzero exit.
 reject() {
+    malformed=$((malformed + 1))
     case $name in
         sexpr_parse) bytes=10485760; expected=0 ;; # reader must remain reset
         mini_compile) bytes=1200000; expected=255 ;; # failed IR assertion
@@ -95,6 +96,7 @@ bad_row() {
 }
 
 matrix_row() {
+    total=0 malformed=0
     printf '%s -O3 %s\n' "$compiler" "$*"
     # Some Linux distributions ship Clang without compiler-rt. Probe the
     # link first and use the system sanitizer libraries if necessary.
@@ -107,20 +109,32 @@ matrix_row() {
     for name in $workloads; do
         printf '  %s: ' "$name"
         build "$@" "$src/tests/$name.c"
-        "$d/check" "$d/input" >"$d/result"
+        # The binary result has no markers. Keep the complete record
+        # count on stderr and fail on any other diagnostic.
+        "$d/check" "$d/input" >"$d/result" 2>"$d/count" || {
+            cat "$d/count" >&2
+            exit 1
+        }
+        records=$(cat "$d/count")
+        case $records in
+            ''|0*|*[!0-9]*) cat "$d/count" >&2; exit 1 ;;
+        esac
         test -s "$d/input"
         test -s "$d/result"
         # Run each native driver once. Require byte-identical fixtures from
         # every later C build before reusing its native result.
         if [ -f "$d/$name.in" ]; then
             cmp "$d/$name.in" "$d/input"
+            cmp "$d/$name.count" "$d/count"
         else
             mv "$d/input" "$d/$name.in"
+            mv "$d/count" "$d/$name.count"
             "$d/$name.dev" <"$d/$name.in" >"$d/dev.out"
             "$d/$name.release" <"$d/$name.in" >"$d/$name.out"
             cmp "$d/dev.out" "$d/$name.out"
         fi
         cmp "$d/$name.out" "$d/result"
+        total=$((total + records))
         case $name in
             sexpr_parse)
                 reject close 'unexpected close'
@@ -128,17 +142,31 @@ matrix_row() {
                 reject depth 'unclosed list'
                 reject string 'unclosed string'
                 reject escape 'unclosed string'
-                reject quote 'unclosed string' ;;
+                reject quote 'unclosed string'
+                reject extra 'unexpected close'
+                reject hidden 'unclosed list'
+                reject nested 'unclosed string'
+                reject slash 'unclosed string' ;;
             mini_compile)
                 reject branch 'invalid opcode'
                 reject spill 'invalid register'
                 reject overflow 'immediate overflow'
                 reject operand 'invalid register'
-                reject newline 'expected newline' ;;
+                reject newline 'expected newline'
+                reject trailing 'trailing IR'
+                reject crlf 'expected newline'
+                reject missing 'missing immediate'
+                reject negative 'missing immediate'
+                reject padded 'immediate overflow'
+                reject comma 'missing second operand'
+                reject tab 'invalid instruction'
+                reject truncated 'invalid instruction'
+                reject prefix 'invalid register' ;;
         esac
         build "$@" "$src/main.c" "$src/$name.c"
         "$d/check" >"$d/sum"
         cmp "$d/$name.expected" "$d/sum"
+        printf '%s cases, ' "$records"
         cat "$d/sum"
         if [ "$name" = mini_compile ]; then
             # Exercise the scoreboard calling convention, including the
@@ -161,6 +189,9 @@ matrix_row() {
             bad_row 'invalid format' "$name" gcc-O3 0 --unknown
         fi
     done
+    printf 'differential_cases=%s malformed=%s\n' "$total" "$malformed"
+    test "$total" -ge 39099
+    test "$malformed" -ge 24
 }
 
 # Default to the complete matrix. For a targeted run, for example:

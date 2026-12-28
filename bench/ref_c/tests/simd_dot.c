@@ -15,7 +15,7 @@ static void exercise(float expected) {
     run();
     check(result == expected, "ordered dot result");
     uint64_t bits = checksum();
-    observe(&bits, sizeof bits);
+    complete(&bits, sizeof bits);
 }
 
 int main(int argc, char **argv) {
@@ -75,5 +75,21 @@ int main(int argc, char **argv) {
     a[lanes - 1] = FLT_MIN;
     b[lanes - 1] = 0.5f;
     exercise(FLT_MIN / 2);
+    /* Separate the final lane fold from the accumulation in each lane.
+       The unit rounds away only if it comes between the two large terms.
+       Straddle each pair of adjacent eight-lane vectors. */
+    memset(a, 0, prefix * sizeof *a);
+    for (int boundary = 8; boundary < lanes; boundary += 8) {
+        int i = boundary - 2;
+        b[i] = b[i + 1] = b[i + 2] = 1;
+        a[i] = 0x1p24f;
+        a[i + 1] = 1;
+        a[i + 2] = -0x1p24f;
+        exercise(0);
+        a[i + 1] = -0x1p24f;
+        a[i + 2] = 1;
+        exercise(1);
+        a[i] = a[i + 1] = a[i + 2] = 0;
+    }
     finish_cases();
 }
