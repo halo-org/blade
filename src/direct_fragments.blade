@@ -133,14 +133,13 @@
 
     (let log c.string-log)
     (let start (+ (at log 0) 1))
-    (when (> (+ start (len events)) (len log)) (return false))
-    (let n (<< (u64 1) StringPoolBits))
-    (when (> (len events) n) (return false))
-    (let saved (window c.values (+ n 1) n))
+    (let count (len events))
+    (when (> (+ start count) (len log)) (return false))
+    (when (> count 8192) (return false))
+    (let saved (window c.values (+ (<< (u64 1) StringPoolBits) 1) count))
     (let (mut undo) (type u64 0))
-    (let o c.out)
-    (for i 0 (len events)
-      (invariant (<= i (len events)))
+    (for i 0 count
+      (invariant (<= i count))
       (let event (+ (at events i) (<< shift 32)))
       (set! (at log (+ start i)) event)
       (let id (restore-node c event))
@@ -149,27 +148,27 @@
       (let row (ref (at c.values bucket)))
       (let shared (and (!= row.lo 0) (equal literal (word c row.lo))))
       (when (!= (u64 shared) (& (>> event 24) 1))
-        (while (> undo 0)
-          (decreases undo)
+        (for j 0 count
+          (invariant (<= j count))
+          (when (== undo 0) (return false))
           (set! undo (- undo 1))
           (let before (ref (at saved undo)))
           (set! (at c.values before.root lo) before.lo)
           (set! (at c.values before.root hi) before.hi))
 
         (return false))
-      (let p (+ (>> event 32) 1))
       (if shared
         (body
-          (patch o p row.hi 4))
+          (patch c.out (+ (>> event 32) 1) row.hi 4))
         (body
           (set! (at saved undo lo) row.lo)
           (set! (at saved undo hi) row.hi)
           (set! (at saved undo root) bucket)
           (set! undo (+ undo 1))
           (set! row.lo id)
-          (set! row.hi (read-le o p 4)))))
+          (set! row.hi (read-le c.out (+ (>> event 32) 1) 4)))))
 
-    (set! (at log 0) (- (+ start (len events)) 1))
+    (set! (at log 0) (- (+ start count) 1))
     (return true))
 
   (fn move-sites ((c (ref Driver)) (src (slice u32)) (base u64) (shift u64)) unit
@@ -180,6 +179,7 @@
       (ensures (rebased-sites c.relocs c.sites src base shift)))
 
     (let count (len src))
+    (assert (<= count 262144))
     (let dst (window (view-as u32 c.relocs) c.sites count))
     (when (== shift 0)
       (copy-snapshot (view-as u8 dst) (view-as u8 src) (* 4 count))
@@ -241,11 +241,13 @@
       (when (not (replay-strings c log shift))
         (set! o.used (- o.used size))
         (return false)))
+    (assert (<= stop 4096))
     (for j start stop
       (let d (at c.decl j))
       (when (== (kind c d) Tok.Fn)
         (set! (at c.pc d) (+ (at a.pcs (+ lo.globals (- j start))) shift))))
 
+    (assert (<= links 65536))
     (for j 0 links
       (invariant (<= j links))
       (let f (at a.calls (+ lo.links j)))
@@ -286,6 +288,7 @@
         (view-as u8 c.string-log)
         (* (+ last.strings 1) 8))
       (let links (u64 last.links))
+      (assert (<= links 65536))
       (for j 0 links
         (invariant (<= j links))
         (set!
@@ -293,6 +296,7 @@
           (Fixup (at c.calls j atpc) (node-handle c (at c.calls j dest)))))
 
       (let declarations (u64 last.globals))
+      (assert (<= declarations 4096))
       (for j 0 declarations
         (invariant (<= j declarations))
         (set! (at a.pcs j) (at c.pc (at c.decl j)))))
@@ -316,23 +320,18 @@
       (ensures (== result (outside-relocations sites pc))))
 
     (let (mut lo) (type u64 0))
-    (let (mut hi) (type u64 (len sites)))
-    (while (< lo hi)
-      (decreases (- hi lo))
-      (let mid (>> (+ lo hi) 1))
-      (if (<= (>> (at sites mid) 4) pc)
-        (body
-          (set! lo (+ mid 1)))
-        (body
-          (set! hi mid))))
+    (for depth 0 19
+      (invariant (<= depth 19))
+      (let candidate (| lo (<< (u64 1) (- 18 depth))))
+      (when (and (<= candidate (len sites)) (<= (>> (at sites (- candidate 1)) 4) pc))
+        (set! lo candidate)))
 
     (when (== lo 0) (return true))
     (let site (at sites (- lo 1)))
-    (let tag (& site 15))
     (let (mut width) (type u64 5))
-    (when (== tag 6) (set! width 6))
-    (when (== tag 7) (set! width 8))
-    (when (== tag 11) (set! width 11))
+    (when (== (& site 15) 6) (set! width 6))
+    (when (== (& site 15) 7) (set! width 8))
+    (when (== (& site 15) 11) (set! width 11))
     (return (>= (- pc (>> site 4)) width)))
 
   (fn patch-runs
@@ -346,9 +345,13 @@
     (let src (view-as u64 (window c.out.data 0 c.out.used)))
     (let old (view-as u64 linked))
     (let count (len src))
+    (assert (<= count 131072))
     (let stop (* count 8))
-    (let tail (- c.out.used stop))
-    (when (not (same-bytes (window c.out.data stop tail) (window linked stop tail)))
+    (when
+      (not
+        (same-bytes
+          (window c.out.data stop (- c.out.used stop))
+          (window linked stop (- c.out.used stop))))
       (return false))
     (let sites (window (view-as u32 c.relocs) 0 c.sites))
     (let (mut changed) (type u64 0))
@@ -357,7 +360,9 @@
       (when (!= (at src i) (at old i))
         (set! changed (+ changed 1))
         (when (> changed 512) (return false))
-        (for j (* i 8) (* (+ i 1) 8)
+        (for byte 0 8
+          (invariant (<= byte 8))
+          (let j (+ (* i 8) byte))
           (when (!= (at c.out.data j) (at linked j))
             (when (not (copied-byte sites j)) (return false))
             (set! (at relaxed (- j (at cuts (>> j 2)))) (at c.out.data j))))
@@ -393,6 +398,7 @@
         (set! o.used (at mapping 2))
         (copy-snapshot (window o.data 0 o.used) relaxed o.used)
         (let declarations (u64 c.globals))
+        (assert (<= declarations 4096))
         (for j 0 declarations
           (invariant (<= j declarations))
           (let d (at c.decl j))
@@ -418,7 +424,7 @@
 
   (fn transfer-layouts ((c (ref Driver)) (state (mut-slice u64)) (load bool)) bool
     (uses (write c state))
-    (bounds (stack 120) (steps 34359738368))
+    (bounds (stack 112) (steps 34359738368))
     (spec
       (requires (== (len state) 16384) (unchanged-type-declarations c))
       (ensures (implies result (record-layout-facts c.nodes c.pc state))))
@@ -426,24 +432,28 @@
     (when (and load (== (at state 0) 0)) (return false))
     (let (mut p) (type u64 1))
     (let declarations (u64 c.globals))
+    (assert (<= declarations 4096))
     (for j 0 declarations
       (invariant (<= j declarations))
       (let d (at c.decl j))
-      (let k (kind c d))
+      (let k (at c.nodes d kind))
       (when (or (== k Tok.Struct) (== k Tok.Enum) (== k Tok.Type))
-        (when (> (+ p 1 (- (u64 (at c.nodes d end)) d)) (len state)) (return false))
+        (let size (u64 (- (u64 (at c.nodes d end)) d)))
+        (when (> (+ p 1 size) (len state)) (return false))
+        (assert (<= size 16384))
         (if load
           (body
             (set! (at c.pc d) (at state p)))
           (body
             (set! (at state p) (at c.pc d))))
         (set! p (+ p 1))
-        (for i d (u64 (at c.nodes d end))
+        (for i 0 size
+          (invariant (<= i size))
           (if load
             (body
-              (set! (at c.nodes i flat) (at state p)))
+              (set! (at c.nodes (+ (u64 d) i) flat) (at state p)))
             (body
-              (set! (at state p) (at c.nodes i flat))))
+              (set! (at state p) (at c.nodes (+ (u64 d) i) flat))))
           (set! p (+ p 1)))))
 
     (set! (at state 0) p)
