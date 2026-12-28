@@ -41,7 +41,21 @@
     (Or 114)
     (ShiftLeft 116)
     (ShiftRightU 118)
-    (RotateRight 120))
+    (RotateRight 120)
+    (AddF32 0x92)
+    (F32ToBits 0xbc)
+    (BitsToF32 0xbe)
+    (BulkPrefix 0xfc)
+    (SimdPrefix 0xfd))
+
+  (enum WSeq u64
+    (TrapAbove 0x0b0040044b)
+    (BytesToWords 0x760241)
+    (StoreAlignedWord 0x0236)
+    (LoadAlignedWord 0x0228)
+    (OrOneEqual 0x46720141)
+    (ReturnEnd 0x0b0f)
+    (ActiveDataAtZero 0x0b004100))
 
   (enum WSection u8
     (Types 1)
@@ -121,25 +135,32 @@
     (answers (array u8 32)))
 
   (fn choose-word (params (test bool) (yes u64) (no u64)) u64
-    (bounds (stack 16) (steps 8))
+    (bounds (stack 16) (steps 7))
 
     (body
       (when test (body (return yes)))
-      (return no)))
+      no))
 
   (fn node-kind (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
-    (bounds (stack 24) (steps 6))
+    (bounds (stack 24) (steps 5))
 
     (body
-      (return (at c.nodes i kind))))
+      (at c.nodes i kind)))
+
+  (fn node-mark (params (c (ref Wasm)) (i u64)) u32
+    (uses (read c))
+    (bounds (stack 24) (steps 5))
+
+    (body
+      (at c.nodes i flat)))
 
   (fn next-node (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
-    (bounds (stack 24) (steps 6))
+    (bounds (stack 24) (steps 5))
 
     (body
-      (return (at c.nodes i end))))
+      (at c.nodes i end)))
 
   (fn final-node (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
@@ -153,37 +174,30 @@
         (body
           (set! p (next-node c p))))
 
-      (return p)))
+      p))
 
   (fn node-text (params (c (ref Wasm)) (i u64)) (slice u8)
     (uses (read c))
-    (bounds (stack 64) (steps 12))
+    (bounds (stack 64) (steps 11))
 
     (body
       (let n (ref (at c.nodes i)))
-      (return (window c.source n.start n.size))))
+      (window c.source n.start n.size)))
 
   (fn spelled (params (c (ref Wasm)) (i u64) (s (slice u8))) bool
     (uses (read c s))
-    (bounds (stack 152) (steps 33554432))
+    (bounds (stack 120) (steps 33554456))
 
     (body
-      (let a (node-text c i))
-      (when (!= (len a) (len s)) (body (return false)))
-      (for j 0 (len s)
-        (invariant (<= j (len s)))
-        (body
-          (when (!= (at a j) (at s j)) (body (return false)))))
-
-      (return true)))
+      (equal-bytes (node-text c i) s)))
 
   (fn input-path (params) (slice u8)
     (uses linux)
-    (bounds (stack 40) (steps 11))
+    (bounds (stack 40) (steps 10))
 
     (body
       (when (>= (argc) 4) (body (return (argv 3))))
-      (return "<wasm32>")))
+      "<wasm32>"))
 
   (const ParseError u64 3)
 
@@ -193,7 +207,7 @@
 
   (fn require-portable (params (c (ref Wasm)) (i u64) (ok bool)) unit
     (uses linux (read c))
-    (bounds (stack 568) (steps 536875427))
+    (bounds (stack 568) (steps 536875423))
 
     (body
       (when ok (body (return unit)))
@@ -210,8 +224,7 @@
         (u64 n.size) "rejected by wasm32 backend")
       (diag-help
         "freestanding wasm32 Core supports u32, bool, explicit u8 casts, unit results, and slices without Linux syscalls")
-      (let _ (exit-group PortableError))
-      (return unit)))
+      (let _ (exit-group PortableError))))
 
   (fn literal-word (params (c (ref Wasm)) (i u64)) u64
     (uses linux (read c))
@@ -219,12 +232,12 @@
 
     (body
       (require-portable c i (== (node-kind c i) Tok.Integer))
-      (when (== (at c.nodes i size) 0) (body (return (at c.nodes i flat))))
+      (when (== (at c.nodes i size) 0) (body (return (node-mark c i))))
       (let s (node-text c i))
       (when (and (> (len s) 2) (== (at s 1) 120))
         (body
           (return (parse-digits c i (window s 2 (- (len s) 2)) 16))))
-      (return (parse-digits c i s 10))))
+      (parse-digits c i s 10)))
 
   (fn parse-digits (params (c (ref Wasm)) (i u64) (s (slice u8)) (base u64)) u64
     (uses linux (read c s))
@@ -240,7 +253,7 @@
           (set! n (+ (* n base) digit))
           (require-portable c i (<= n 4294967295))))
 
-      (return n)))
+      n))
 
   (const BareLEB u64 256)
 
@@ -266,19 +279,33 @@
           (byte output (| 128 (^ sign remaining)))
           (set! remaining (>> remaining 7))))
 
-      (return (byte output (& LebPayloadMask (^ sign remaining))))))
+      (byte output (& LebPayloadMask (^ sign remaining)))))
+
+  (fn local-get (params (o (ref Buffer)) (value u64)) unit
+    (uses (write o))
+    (bounds (stack 136) (steps 2056))
+
+    (body
+      (emit-immediate o WOp.LocalGet value)))
+
+  (fn const-word (params (o (ref Buffer)) (value u64)) unit
+    (uses (write o))
+    (bounds (stack 136) (steps 2056))
+
+    (body
+      (emit-immediate o WOp.Const32 value)))
 
   (const SectionReservation u64 2)
 
   (fn open-section (params (output (ref Buffer)) (section u64)) u64
     (uses (write output))
-    (bounds (stack 104) (steps 556))
+    (bounds (stack 104) (steps 555))
 
     (body
       (when (!= section 0) (body (byte output section)))
       (let size-offset output.used)
       (le output 0 SectionReservation)
-      (return size-offset)))
+      size-offset))
 
   (fn close-section
     (params (output (ref Buffer)) (size-offset u64) (prefix u64) (width u64)) unit
@@ -303,12 +330,11 @@
       (set! output.used size-offset)
       (emit-immediate output BareLEB n)
       (le output prefix width)
-      (set! output.used (+ end extra))
-      (return unit)))
+      (set! output.used (+ end extra))))
 
   (fn source-type (params (c (ref Wasm)) (t u64)) u64
     (uses linux (read c))
-    (bounds (stack 712) (steps 71605180658))
+    (bounds (stack 712) (steps 71605180775))
 
     (body
       (let k (node-kind c t))
@@ -334,11 +360,11 @@
             (body
               (return (+ RecordSlices (* d 2) (u64 (== k Tok.MutSlice))))))))
       (let code (choose-word (== k Tok.MutSlice) WType.MutBytes WType.Bytes))
-      (return (+ code (u64 (== (element-width c (+ t 1)) 4))))))
+      (+ code (u64 (== (element-width c (+ t 1)) 4)))))
 
   (fn find-declaration (params (c (ref Wasm)) (owner u64) (name (slice u8))) u64
     (uses (read c name))
-    (bounds (stack 216) (steps 34359738368))
+    (bounds (stack 184) (steps 34359738368))
 
     (body
       (let root (== owner 0))
@@ -354,11 +380,11 @@
           (when (and candidate (spelled c (+ i (u64 root)) name)) (body (return i)))
           (set! i (next-node c i))))
 
-      (return 0)))
+      0))
 
   (fn element-width (params (c (ref Wasm)) (t u64)) u64
     (uses linux (read c))
-    (bounds (stack 608) (steps 1140859750))
+    (bounds (stack 608) (steps 1140859788))
     (spec
       (ensures (>= result 1) (<= result 4)))
 
@@ -366,11 +392,11 @@
       (require-portable c t (== (node-kind c t) Tok.Name))
       (when (spelled c t "u8") (body (return 1)))
       (require-portable c t (spelled c t "u32"))
-      (return 4)))
+      4))
 
   (fn lookup-name (params (c (ref Wasm)) (proc bool) (s (slice u8))) u64
     (uses (read c s))
-    (bounds (stack 216) (steps 4294967296))
+    (bounds (stack 184) (steps 4294967296))
 
     (body
       (let count (choose-word proc c.count c.top))
@@ -387,38 +413,38 @@
               (set! name (at c.slots j name))))
           (when (and (!= name 0) (spelled c name s)) (body (return j)))))
 
-      (return count)))
+      count))
 
   (fn bind-slot (params (c (ref Wasm)) (i u64) (ty u64)) u64
     (uses linux (write c))
-    (bounds (stack 664) (steps 5939148128))
+    (bounds (stack 664) (steps 5402272709))
 
     (body
       (let j c.top)
-      (require-portable c i (< j 127))
-      (require-portable c i (not (same-binding c c.table i)))
+      (require-portable c i (and (< j 127) (not (same-binding c c.table i))))
       (require-portable c i
         (or (!= (node-kind c i) Tok.Head) (== (lookup-name c false (node-text c i)) j)))
       (set! (at c.slots j) (WSlot i ty 0 0 0 false 255))
       (set! c.top (+ j 1))
       (when (> c.top c.peak) (body (set! c.peak c.top)))
-      (return j)))
+      j))
 
   (fn unused-slot (params (c (ref Wasm)) (i u64) (end u64) (source u64)) bool
     (uses (read c))
-    (bounds (stack 264) (steps 2199023255552))
+    (bounds (stack 232) (steps 2199023255552))
 
     (body
       (when (<= end i) (body (return false)))
       (for p (+ i 1) end
         (body
-          (when (or (== source 0) (== (node-kind c (- p 1)) Tok.Set))
+          (when
+            (and
+              (or (== source 0) (== (node-kind c (- p 1)) Tok.Set))
+              (or (same-binding c p i) (same-binding c p source)))
             (body
-              (when (or (same-binding c p i) (same-binding c p source))
-                (body
-                  (return false)))))))
+              (return false)))))
 
-      (return true)))
+      true))
 
   (fn only-pushes (params (c (ref Wasm)) (bytes (slice u8)) (start u64)) bool
     (uses (read c bytes))
@@ -440,9 +466,9 @@
               (set! immediate (or get (== opcode WOp.Const32)))
               (let compare (< (- opcode WOp.EqZero) 11))
               (let integer (or (< (- opcode WOp.Add) 3) (< (- opcode WOp.And) 8)))
-              (when (not (or immediate (or compare integer))) (body (return false)))))))
+              (when (not (or immediate compare integer)) (body (return false)))))))
 
-      (return (not immediate))))
+      (not immediate)))
 
   (fn reverse-bytes (params (bytes (mut-slice u8)) (lo u64) (hi u64)) unit
     (uses (write bytes))
@@ -455,17 +481,15 @@
           (let q (- (- hi 1) i))
           (let b (at bytes p))
           (set! (at bytes p) (at bytes q))
-          (set! (at bytes q) b)))
-
-      (return unit)))
+          (set! (at bytes q) b)))))
 
   (fn read-slot (params (c (ref Wasm)) (i u64) (j u64)) unit
     (uses (write c))
-    (bounds (stack 504) (steps 4398046511104))
+    (bounds (stack 472) (steps 4398046511104))
 
     (body
       (let o c.out)
-      (when c.elaborated (body (return (emit-immediate o WOp.LocalGet j))))
+      (when c.elaborated (body (return (local-get o j))))
       (when o.error (body (return unit)))
       (let bytes o.data)
       (let cur c.start)
@@ -513,25 +537,21 @@
               (return unit)))))
       (when (and (== p 0) (< slot.source 127))
         (body
-          (return (emit-immediate o WOp.LocalGet slot.source))))
+          (return (local-get o slot.source))))
       (let prev (ref (at c.slots (- c.top 1))))
       (let copy (and (== prev.source j) (not prev.read-back)))
       (let adjacent (and (== cur end) (== prev.pending end)))
-      (when (and (and copy adjacent) (> end c.barrier))
+      (when (and copy adjacent (> end c.barrier))
         (body
           (set! (at bytes (- end 2)) WOp.LocalTee)
           (set! prev.read-back true)
           (set! c.start prev.start)
           (return unit)))
-      (return (emit-immediate o WOp.LocalGet j))))
-
-  (const TrapAbove u64 0x0b0040044b)
-
-  (const TrapAtOrAbove u64 0x0b0040044f)
+      (local-get o j)))
 
   (fn emit-parameters (params (c (ref Wasm)) (i u64) (emit bool)) u64
     (uses linux (write c))
-    (bounds (stack 840) (steps 137438953472))
+    (bounds (stack 864) (steps 137438953472))
 
     (body
       (let o c.out)
@@ -547,9 +567,7 @@
           (let j (bind-slot c p ty))
           (when (> ty WType.Word) (body (set! c.memory true)))
           (let pair (and c.checked (or (>= ty RecordSlices) (< (- ty WType.Bytes) 4))))
-          (when (and c.elaborated (< (- ty WType.Bytes) 4))
-            (body
-              (require-portable c p pair)))
+          (require-portable c p (or (not c.elaborated) (>= (- ty WType.Bytes) 4) pair))
           (when pair
             (body
               (let _ (bind-slot c 0 WType.Word))))
@@ -559,35 +577,35 @@
               (when (not pair)
                 (body
                   (set! size (literal-word c (+ (- ty RecordBase) 3)))))
-              (emit-immediate o WOp.LocalGet j)
-              (emit-immediate o WOp.Const32 (- InitialBytes size))
-              (le o TrapAbove 5)
+              (local-get o j)
+              (const-word o (- InitialBytes size))
+              (le o WSeq.TrapAbove 5)
               (when pair
                 (body
-                  (emit-immediate o WOp.LocalGet (+ j 1))
-                  (emit-immediate o WOp.Const32 InitialBytes)
-                  (emit-immediate o WOp.LocalGet j)
+                  (local-get o (+ j 1))
+                  (const-word o InitialBytes)
+                  (local-get o j)
                   (byte o WOp.Subtract)
                   (if (>= ty RecordSlices)
                     (body
                       (let width (literal-word c (+ 3 (>> (- ty RecordSlices) 1))))
                       (require-portable c p (!= width 0))
-                      (emit-immediate o WOp.Const32 width)
+                      (const-word o width)
                       (byte o WOp.DivideU))
                     (body
-                      (when (== (& ty 1) 1) (body (le o 0x760241 3)))))
-                  (le o TrapAbove 5)))))
+                      (when (== (& ty 1) 1) (body (le o WSeq.BytesToWords 3)))))
+                  (le o WSeq.TrapAbove 5)))))
           (set! p (next-node c p))))
 
-      (return c.top)))
+      c.top))
 
   (fn same-binding (params (c (ref Wasm)) (i u64) (key u64)) bool
     (uses (read c))
-    (bounds (stack 208) (steps 33554471))
+    (bounds (stack 176) (steps 33554492))
 
     (body
       (when (or (== key 0) (!= (node-kind c i) Tok.Name)) (body (return false)))
-      (return (spelled c i (node-text c key)))))
+      (spelled c i (node-text c key))))
 
   (fn place-slot (params (c (ref Wasm)) (i u64)) u64
     (uses linux (write c))
@@ -621,7 +639,7 @@
       (let (mut f) (type u64 (find-declaration c owner key)))
       (when (and explicit c.elaborated)
         (body
-          (let mark (at c.nodes (+ i 2) flat))
+          (let mark (node-mark c (+ i 2)))
           (when (== (& mark 0xff000000) PatternField)
             (body
               (set! f (+ owner 5))
@@ -629,8 +647,8 @@
               (set! f (+ f (* 3 (& mark 4095))))
               (require-portable c i (< f (next-node c owner)))))))
       (require-portable c i (!= f 0))
-      (emit-immediate c.out WOp.LocalGet j)
-      (return (+ FieldBase f))))
+      (local-get c.out j)
+      (+ FieldBase f)))
 
   (fn field-access (params (c (ref Wasm)) (place u64) (store bool)) unit
     (uses linux (write c))
@@ -638,10 +656,9 @@
 
     (body
       (let f (- place FieldBase))
-      (return
-        (emit-memory-access c.out
-          (element-width c (+ f 1))
-          (literal-word c (+ f 2)) store))))
+      (emit-memory-access c.out
+        (element-width c (+ f 1))
+        (literal-word c (+ f 2)) store)))
 
   (const ReadBase u64 11)
 
@@ -651,7 +668,7 @@
 
   (fn emit-value (params (c (ref Wasm)) (i u64) (expected u64)) u64
     (uses linux (write c))
-    (bounds (stack 904) (steps 8796093022208))
+    (bounds (stack 920) (steps 8796093022208))
 
     (body
       (let o c.out)
@@ -661,20 +678,16 @@
         (body
           (require-portable c i (and c.checked (or read (== expected WType.Bytes))))
           (let text (ref (at c.strings i)))
-          (when (not length) (body (emit-immediate o WOp.Const32 text.start)))
-          (when (or length (== expected WType.Bytes))
-            (body
-              (emit-immediate o WOp.Const32 text.size)))
+          (when (not length) (body (const-word o text.start)))
+          (when (or length (== expected WType.Bytes)) (body (const-word o text.size)))
           (return 1)))
       (when (same-binding c i c.table)
         (body
           (let bytes (== c.width 1))
           (let ty (choose-word bytes WType.Bytes WType.Words))
           (require-portable c i (or read (and c.checked (== expected ty))))
-          (when (or (== expected ty) (and bytes (not length)))
-            (body
-              (emit-immediate o WOp.Const32 0)))
-          (when (!= expected ReadBase) (body (emit-immediate o WOp.Const32 c.words)))
+          (when (or (== expected ty) (and bytes (not length))) (body (const-word o 0)))
+          (when (!= expected ReadBase) (body (const-word o c.words)))
           (return (u64 bytes))))
       (let j (place-slot c i))
       (when (>= j FieldBase)
@@ -685,15 +698,14 @@
       (let ty (at c.slots j ty))
       (when (or read (== expected WriteBase))
         (body
-          (when (>= ty RecordSlices)
-            (body
-              (require-portable c i (or read (== (& ty 1) 1)))
-              (emit-immediate o WOp.LocalGet (+ j (u64 length)))
-              (return ty)))
+          (let record (>= ty RecordSlices))
+          (let odd (== (& ty 1) 1))
           (require-portable c i
-            (and (< (- ty WType.Bytes) 4) (or read (>= ty WType.MutBytes))))
-          (emit-immediate o WOp.LocalGet (+ j (u64 length)))
-          (return (choose-word (== (& ty 1) 0) 1 4))))
+            (or
+              (and record (or read odd))
+              (and (< (- ty WType.Bytes) 4) (or read (>= ty WType.MutBytes)))))
+          (local-get o (+ j (u64 length)))
+          (return (choose-word record ty (choose-word odd 4 1)))))
       (require-portable c i
         (or
           (== ty expected)
@@ -702,19 +714,19 @@
       (read-slot c i j)
       (when (and c.checked (or (>= ty RecordSlices) (< (- ty WType.Bytes) 4)))
         (body
-          (emit-immediate o WOp.LocalGet (+ j 1))))
-      (return 0)))
+          (local-get o (+ j 1))))
+      0))
 
   (fn emit-memory-access
     (params (output (ref Buffer)) (width u64) (offset u64) (store bool)) unit
     (uses (write output))
-    (bounds (stack 152) (steps 2611))
+    (bounds (stack 168) (steps 2607))
 
     (body
       (let byte-op (choose-word store WOp.Store8 WOp.Load8))
-      (let word-op (choose-word store 0x0236 0x0228))
+      (let word-op (choose-word store WSeq.StoreAlignedWord WSeq.LoadAlignedWord))
       (le output (choose-word (== width 1) byte-op word-op) 2)
-      (return (emit-immediate output BareLEB offset))))
+      (emit-immediate output BareLEB offset)))
 
   (const WordOps (slice u8) "GpqljknItMFKOvsr")
 
@@ -742,101 +754,108 @@
               (set! row (+ p 1))))))
 
       (require-portable c key false)
-      (return 0)))
+      0))
 
   (const IdentityCast u64 0x0011)
 
+  (const MemorySignature u64 0x91)
+
+  (const CopyOpcode u64 0xfc0a)
+
   (fn emit-intrinsic (params (output (ref Buffer)) (encoding u64) (offset u64)) unit
     (uses (write output))
-    (bounds (stack 144) (steps 6758))
+    (bounds (stack 184) (steps 6764))
 
     (body
       (let opcode (>> encoding 16))
       (when (== encoding IdentityCast) (body (return unit)))
-      (when (== opcode WOp.And) (body (emit-immediate output WOp.Const32 255)))
+      (when (== opcode WOp.And) (body (const-word output 255)))
       (if (> opcode 255)
         (body
           (emit-immediate output (>> opcode 8) (& opcode 255)))
         (body
           (byte output opcode)))
-      (when (== (& encoding 0xff0) 0x910) (body (emit-immediate output 0 offset)))
-      (when (== (>> opcode 8) 0xfc)
+      (when (== (& (>> encoding 4) 255) MemorySignature)
         (body
-          (le output 0 (choose-word (== opcode 0xfc0a) 2 1))))
-      (return unit)))
+          (emit-immediate output 0 offset)))
+      (when (== (>> opcode 8) WOp.BulkPrefix)
+        (body
+          (le output 0 (choose-word (== opcode CopyOpcode) 2 1))))))
 
   (fn literal-arguments (params (c (ref Wasm)) (p u64)) bool
     (uses (read c))
-    (bounds (stack 56) (steps 27))
+    (bounds (stack 56) (steps 24))
 
     (body
-      (return
-        (and (== (node-kind c p) Tok.Integer) (== (node-kind c (+ p 1)) Tok.Integer)))))
+      (and (== (node-kind c p) Tok.Integer) (== (node-kind c (+ p 1)) Tok.Integer))))
 
   (fn zero-literal (params (c (ref Wasm)) (i u64)) bool
     (uses linux (read c))
-    (bounds (stack 784) (steps 2147483674))
+    (bounds (stack 784) (steps 2147483672))
 
     (body
       (let k (node-kind c i))
-      (return
-        (or (== k Tok.False) (and (== k Tok.Integer) (== (literal-word c i) 0))))))
+      (or (== k Tok.False) (and (== k Tok.Integer) (== (literal-word c i) 0)))))
 
   (fn emit-constant (params (output (ref Buffer)) (opcode u64) (value u64) (low bool))
     unit
     (uses (write output))
-    (bounds (stack 152) (steps 6307))
+    (bounds (stack 184) (steps 6321))
 
     (body
       (let n (choose-word low (u32 (- (& (+ value 64) 255) 64)) value))
-      (when (== opcode 0) (body (return (emit-immediate output WOp.Const32 n))))
-      (when (or (== n 64) (or (== n 8192) (or (== n 1048576) (== n 134217728))))
+      (when (== opcode 0) (body (return (const-word output n))))
+      (when (or (== n 64) (== n 8192) (== n 1048576) (== n 134217728))
         (body
           (let sum (< (- opcode WOp.Add) 2))
-          (when (or sum (or (== opcode WOp.LessU) (== opcode WOp.GreaterEqualU)))
+          (when (or sum (== opcode WOp.LessU) (== opcode WOp.GreaterEqualU))
             (body
-              (emit-immediate output WOp.Const32
-                (choose-word sum (- 4294967296 n) (- n 1)))
+              (const-word output (choose-word sum (- 4294967296 n) (- n 1)))
               (return (byte output (^ opcode (choose-word sum 1 4))))))))
-      (emit-immediate output WOp.Const32 n)
-      (return (byte output opcode))))
+      (const-word output n)
+      (byte output opcode)))
+
+  (fn tag-equal (params (o (ref Buffer)) (tag u64) (index u64)) unit
+    (uses (write o))
+    (bounds (stack 168) (steps 8192))
+
+    (body
+      (local-get o tag)
+      (const-word o (+ index 1))
+      (byte o WOp.Equal)))
 
   (fn emit-tags (params (output (ref Buffer)) (tag u64) (mask u64) (normal bool)) unit
     (uses (write output))
-    (bounds (stack 160) (steps 1099511627776))
+    (bounds (stack 240) (steps 1099511627776))
 
     (body
       (when (and normal (== mask 1))
         (body
-          (emit-immediate output WOp.Const32 1)
-          (emit-immediate output WOp.LocalGet tag)
-          (return (le output 0x46720141 4))))
+          (const-word output 1)
+          (local-get output tag)
+          (return (le output WSeq.OrOneEqual 4))))
       (let (mut any) (type bool normal))
       (when normal
         (body
-          (emit-immediate output WOp.LocalGet tag)
+          (local-get output tag)
           (byte output WOp.EqZero)))
       (for j 0 32
         (body
           (when (!= (& mask (<< (u64 1) j)) 0)
             (body
-              (emit-immediate output WOp.LocalGet tag)
-              (emit-immediate output WOp.Const32 (+ j 1))
-              (byte output WOp.Equal)
+              (tag-equal output tag j)
               (when any (body (byte output WOp.Or)))
-              (set! any true)))))
-
-      (return unit)))
+              (set! any true)))))))
 
   (const TrapIfZero u64 0x0b00400445)
 
   (fn dispatch-effect (params (c (ref Wasm)) (id u64)) unit
     (uses linux (write c))
-    (bounds (stack 776) (steps 35184372088832))
+    (bounds (stack 784) (steps 35184372088832))
 
     (body
       (let f (ref (at c.procs id)))
-      (let mask (at c.nodes f.node flat))
+      (let mask (node-mark c f.node))
       (let propagate (& mask c.exits))
       (let o c.out)
       (let tag (bind-slot c 0 WType.Word))
@@ -849,32 +868,29 @@
         (body
           (emit-tags o tag propagate false)
           (emit-immediate o WOp.If EmptyBlock)
-          (emit-immediate o WOp.LocalGet payload)
-          (emit-immediate o WOp.LocalGet tag)
-          (le o 0x0b0f 2)))
+          (local-get o payload)
+          (local-get o tag)
+          (le o WSeq.ReturnEnd 2)))
       (for j 0 32
         (body
           (when (!= (& (^ mask propagate) (u32 (<< (u64 1) j))) 0)
             (body
               (let level (at c.labels j))
               (require-portable c f.node (and (!= level 0) (<= level c.level)))
-              (emit-immediate o WOp.LocalGet tag)
-              (emit-immediate o WOp.Const32 (+ j 1))
-              (byte o WOp.Equal)
+              (tag-equal o tag j)
               (emit-immediate o WOp.If EmptyBlock)
-              (emit-immediate o WOp.LocalGet payload)
+              (local-get o payload)
               (emit-immediate o WOp.LocalSet (at c.answers j))
               (emit-immediate o WOp.Branch (+ 1 (- c.level level)))
               (byte o WOp.End)))))
 
-      (when (!= f.result WType.Unit) (body (emit-immediate o WOp.LocalGet payload)))
+      (when (!= f.result WType.Unit) (body (local-get o payload)))
       (set! c.top tag)
-      (set! c.barrier o.used)
-      (return unit)))
+      (set! c.barrier o.used)))
 
   (fn constant-value (params (c (ref Wasm)) (i u64)) u64
     (uses (read c))
-    (bounds (stack 280) (steps 4398046511104))
+    (bounds (stack 248) (steps 4398046511104))
 
     (body
       (when (< (lookup-name c false (node-text c i)) c.top) (body (return 0)))
@@ -891,12 +907,22 @@
               (return (+ d 3))))
           (set! d (next-node c d))))
 
-      (return 0)))
+      0))
+
+  (const WordsToBytes u64 0x740241)
+
+  (const TrapAtOrAbove u64 0x0b0040044f)
+
+  (const TrueElse u64 0x050141)
+
+  (const ElseFalse u64 0x004105)
+
+  (const DoubleEqZero u64 0x4545)
 
   (fn emit-expression (params (c (ref Wasm)) (i u64) (want u64)) unit
     (stack-fuel 4)
     (uses linux (write c))
-    (bounds (stack 76976) (steps 2251799813685248))
+    (bounds (stack 76992) (steps 2251799813685248))
 
     (body
       (let o c.out)
@@ -909,9 +935,9 @@
           (while (< (next-node c a) end)
             (decreases (- end a))
             (body
-              (require-portable c a (== (node-kind c a) Tok.Var))
               (require-portable c a
                 (and
+                  (== (node-kind c a) Tok.Var)
                   (< (+ a 3) (next-node c a))
                   (== (source-type c (+ a 2)) WType.Word)))
               (emit-expression c (+ a 3) WType.Word)
@@ -931,7 +957,7 @@
       (when (== k Tok.Handle)
         (body
           (require-portable c i c.elaborated)
-          (let j (- (at c.nodes i flat) 1))
+          (let j (- (node-mark c i) 1))
           (let answer (bind-slot c 0 WType.Word))
           (set! c.level (+ c.level 1))
           (set! (at c.labels j) c.level)
@@ -940,7 +966,7 @@
           (emit-expression c a want)
           (when (!= want WType.Unit) (body (emit-immediate o WOp.LocalSet answer)))
           (byte o WOp.End)
-          (when (!= want WType.Unit) (body (emit-immediate o WOp.LocalGet answer)))
+          (when (!= want WType.Unit) (body (local-get o answer)))
           (set! c.level (- c.level 1))
           (set! (at c.labels j) 0)
           (set! c.top answer)
@@ -949,11 +975,10 @@
       (let (mut expected)
         (type u64 (choose-word (== want WType.LowByte) WType.Word want)))
       (let store (or (== k Tok.Set) (== k Tok.Put)))
-      (let place (choose-word (== k Tok.Set) a i))
+      (let place (+ i (u64 (== k Tok.Set))))
       (let indexed
         (and (== (node-kind c place) Tok.Field) (== (node-kind c (+ place 1)) Tok.At)))
-      (when
-        (or (and (== k Tok.Field) (not indexed)) (or (== k Tok.Name) (== k Tok.Bytes)))
+      (when (or (and (== k Tok.Field) (not indexed)) (== k Tok.Name) (== k Tok.Bytes))
         (body
           (let _ (emit-value c i expected))
           (return unit)))
@@ -975,15 +1000,19 @@
               (require-portable c key (== expected (& code 15)))))
           (let (mut sig) (type u64 (& (>> code 4) 4095)))
           (when
-            (and (== (& sig 255) 0x91) (and (< (+ p 1) end) (literal-arguments c p)))
+            (and
+              (== (& sig 255) MemorySignature)
+              (< (+ p 1) end)
+              (literal-arguments c p))
             (body
-              (let (mut base) (type u64 (literal-word c p)))
+              (let base (literal-word c p))
               (set! offset (literal-word c (+ p 1)))
-              (when (and (< base 63) (>= offset 128))
+              (if (and (< base 63) (>= offset 128))
                 (body
                   (set! offset (- offset (- 63 base)))
-                  (set! base 63)))
-              (emit-immediate o WOp.Const32 base)
+                  (const-word o 63))
+                (body
+                  (const-word o base)))
               (set! sig (>> sig 8))
               (set! p (+ p 2))))
           (while (< p end)
@@ -1020,23 +1049,21 @@
           (return (emit-constant o 0 (literal-word c i) (== want WType.LowByte)))))
       (when (or (== k Tok.False) (== k Tok.True))
         (body
-          (return (emit-immediate o WOp.Const32 (u64 (== k Tok.True))))))
+          (return (const-word o (u64 (== k Tok.True))))))
       (require-portable c i (< a end))
-      (when (== k Tok.Set) (body (set! a (+ a 1))))
-      (when indexed (body (set! a (+ a 1))))
+      (set! a (+ place 1 (u64 indexed)))
       (let b (next-node c a))
       (when (or (== k Tok.At) indexed store)
         (body
           (let (mut width)
             (type u64 (emit-value c a (choose-word store WriteBase ReadBase))))
           (require-portable c i (== (or indexed address) (>= width RecordSlices)))
-          (if
-            (and (not c.elaborated) (and (!= width 0) (== (node-kind c b) Tok.Integer)))
+          (if (and (not c.elaborated) (!= width 0) (== (node-kind c b) Tok.Integer))
             (body
               (set! offset (literal-word c b))
               (when c.checked
                 (body
-                  (emit-immediate o WOp.Const32 offset)
+                  (const-word o offset)
                   (let _ (emit-value c a Length))
                   (le o TrapAtOrAbove 5)))
               (set! offset (* width offset))
@@ -1050,7 +1077,7 @@
                   (let _ (emit-value c a Length))
                   (le o TrapAtOrAbove 5)
                   (set! c.top (- c.top 1))
-                  (emit-immediate o WOp.LocalGet c.top)))
+                  (local-get o c.top)))
               (if (or indexed address)
                 (body
                   (let d (>> (- width RecordSlices) 1))
@@ -1062,12 +1089,12 @@
                       (require-portable c place (!= f 0))
                       (set! offset (literal-word c (+ f 2)))
                       (set! width (element-width c (+ f 1)))))
-                  (emit-immediate o WOp.Const32 (literal-word c (+ d 3)))
+                  (const-word o (literal-word c (+ d 3)))
                   (byte o WOp.Multiply))
                 (body
                   (when (and (!= width 1) (not (same-binding c b c.scaled)))
                     (body
-                      (le o 0x740241 3)))))
+                      (le o WordsToBytes 3)))))
               (when (!= width 0) (body (byte o WOp.Add)))))
           (when address (body (return unit)))
           (when store
@@ -1085,7 +1112,7 @@
       (when
         (and
           (== want WType.LowByte)
-          (or (< (- k Tok.Band) 4) (or (== k Tok.Xor) (== k Tok.Bor))))
+          (or (< (- k Tok.Band) 4) (== k Tok.Xor) (== k Tok.Bor)))
         (body
           (set! expected WType.LowByte)))
       (emit-expression c a expected)
@@ -1095,9 +1122,9 @@
           (emit-immediate o WOp.If WordType)
           (set! c.level (+ c.level 1))
           (set! c.barrier o.used)
-          (when (== k Tok.Or) (body (le o 0x050141 3)))
+          (when (== k Tok.Or) (body (le o TrueElse 3)))
           (emit-expression c b WType.Word)
-          (when (== k Tok.And) (body (le o 0x004105 3)))
+          (when (== k Tok.And) (body (le o ElseFalse 3)))
           (set! c.level (- c.level 1))
           (return (byte o WOp.End))))
       (require-portable c i (or (== k Tok.Bor) (< k Tok.And)))
@@ -1105,17 +1132,17 @@
       (when (and (== k Tok.Shl) (same-binding c a c.scaled)) (body (return unit)))
       (when (and (< (- opcode WOp.Equal) 2) (zero-literal c b))
         (body
-          (return (le o 0x4545 (choose-word (== opcode WOp.NotEqual) 2 1)))))
+          (return (le o DoubleEqZero (choose-word (== opcode WOp.NotEqual) 2 1)))))
       (when (== (node-kind c b) Tok.Integer)
         (body
           (return
             (emit-constant o opcode (literal-word c b) (== expected WType.LowByte)))))
       (emit-expression c b expected)
-      (return (byte o opcode))))
+      (byte o opcode)))
 
   (fn pointer-type (params (c (ref Wasm)) (binder u64) (value u64)) u64
     (uses (read c))
-    (bounds (stack 328) (steps 4398046511104))
+    (bounds (stack 296) (steps 4398046511104))
 
     (body
       (let loan (== (node-kind c value) Tok.Ref))
@@ -1128,16 +1155,16 @@
       (let ty (at c.slots j ty))
       (when (< ty RecordBase) (body (return 0)))
       (when (< ty RecordSlices) (body (return ty)))
-      (let tag (& (at c.nodes binder flat) 0xff000000))
+      (let tag (& (node-mark c binder) 0xff000000))
       (when (and indexed (or loan (== tag PatternBinder)))
         (body
           (return (+ RecordBase (>> (- ty RecordSlices) 1)))))
-      (return 0)))
+      0))
 
   (fn emit-statement (params (c (ref Wasm)) (i u64) (outer bool) (tail bool) (end u64))
     unit
     (uses linux (write c))
-    (bounds (stack 77136) (steps 9007199254740992))
+    (bounds (stack 77152) (steps 9007199254740992))
 
     (body
       (let o c.out)
@@ -1154,7 +1181,7 @@
           (let (mut empty) (type bool (== c.result WType.Unit)))
           (when (== k Tok.Escape)
             (body
-              (let bits (at c.nodes i flat))
+              (let bits (node-mark c i))
               (set! tag (& bits 255))
               (set! empty (> bits 255))
               (require-portable c i (!= (& c.exits (u32 (<< (u64 1) (- tag 1)))) 0))))
@@ -1164,10 +1191,10 @@
                 (body
                   (require-portable c a c.elaborated)
                   (emit-expression c a WType.Unit)))
-              (when (!= c.exits 0) (body (emit-immediate o WOp.Const32 0))))
+              (when (!= c.exits 0) (body (const-word o 0))))
             (body
               (emit-expression c a WType.Word)))
-          (when (!= c.exits 0) (body (emit-immediate o WOp.Const32 tag)))
+          (when (!= c.exits 0) (body (const-word o tag)))
           (when (not tail) (body (byte o WOp.Return)))
           (return unit)))
       (when
@@ -1194,9 +1221,11 @@
               (field-access c j true)
               (set! c.barrier o.used)
               (return unit)))
-          (let binding (at c.slots j name))
-          (require-portable c a (!= (at c.nodes (- binding 1) flat) ImmutableBinding))
-          (require-portable c a (== (at c.slots j ty) 1))))
+          (let dest (ref (at c.slots j)))
+          (require-portable c a
+            (and
+              (!= (node-mark c (- dest.name 1)) ImmutableBinding)
+              (== dest.ty WType.Word)))))
       (let (mut local-type) (type u64 WType.Word))
       (when (and c.elaborated (== k Tok.Let))
         (body
@@ -1205,12 +1234,12 @@
       (when (== k Tok.Var)
         (body
           (set! local-type (source-type c value))
-          (when (!= local-type WType.Word)
-            (body
-              (require-portable c value
-                (and c.elaborated
-                  (>= local-type RecordBase)
-                  (< local-type RecordSlices)))))
+          (require-portable c value
+            (or
+              (== local-type WType.Word)
+              (and c.elaborated
+                (>= local-type RecordBase)
+                (< local-type RecordSlices))))
           (set! value (next-node c value))))
       (when (>= local-type RecordBase)
         (body
@@ -1225,7 +1254,7 @@
           (return unit)))
       (if empty
         (body
-          (emit-immediate o WOp.Const32 0))
+          (const-word o 0))
         (body
           (emit-expression c value WType.Word)))
       (when (not update) (body (set! j (bind-slot c a WType.Word))))
@@ -1235,9 +1264,9 @@
       (when
         (and
           (not c.elaborated)
-          (and
-            (not o.error)
-            (and (== (+ c.start 2) o.used) (== (at o.data c.start) WOp.LocalGet))))
+          (not o.error)
+          (== (+ c.start 2) o.used)
+          (== (at o.data c.start) WOp.LocalGet))
         (body
           (set! slot.source (at o.data (+ c.start 1)))
           (when (unused-slot c a slot.scope (at c.slots slot.source name))
@@ -1247,8 +1276,7 @@
       (emit-immediate o WOp.LocalSet j)
       (set! slot.pending (u32 o.used))
       (set! slot.start (u32 c.start))
-      (set! slot.read-back false)
-      (return unit)))
+      (set! slot.read-back false)))
 
   (fn loop-stride (params (c (ref Wasm)) (i u64) (limit u64)) u64
     (uses linux (read c))
@@ -1279,11 +1307,11 @@
               (set! stride step)))))
 
       (when (or (== stride 0) (> (* limit stride) 4294967295)) (body (return 1)))
-      (return stride)))
+      stride))
 
   (fn emit-guards (params (c (ref Wasm)) (i u64) (loop bool) (result bool)) u64
     (uses linux (write c))
-    (bounds (stack 77048) (steps 9007199254740992))
+    (bounds (stack 77064) (steps 9007199254740992))
 
     (body
       (let end (next-node c i))
@@ -1300,12 +1328,16 @@
           (set! p (next-node c p))
           (set! depth (+ depth 1))))
 
-      (return depth)))
+      depth))
+
+  (const IfLessU u64 0x400449)
+
+  (const ZeroPair u64 0x00410041)
 
   (fn emit-block (params (c (ref Wasm)) (id u64) (outer bool)) unit
     (stack-fuel 3)
     (uses linux (write c))
-    (bounds (stack 122384) (steps 36028797018963968))
+    (bounds (stack 122400) (steps 36028797018963968))
 
     (body
       (let o c.out)
@@ -1330,9 +1362,11 @@
             (on (or (== k Tok.If) (== k Tok.When))
               (body
                 (set! returned
-                  (and
-                    (and (== c.exits 0) (and outer (== c.result WType.Word)))
-                    (and (== k Tok.If) (== after end))))
+                  (and outer
+                    (== c.exits 0)
+                    (== c.result WType.Word)
+                    (== k Tok.If)
+                    (== after end)))
                 (let _ (emit-guards c a false returned))
                 (emit-block c (next-node c a) returned)
                 (when (== k Tok.If)
@@ -1364,7 +1398,7 @@
                         (emit-expression c start WType.Word)))
                     (when (and (not fresh) (!= step 1))
                       (body
-                        (emit-immediate o WOp.Const32 (* step (literal-word c start)))))
+                        (const-word o (* step (literal-word c start)))))
                     (when (== limit 0)
                       (body
                         (emit-expression c bound WType.Word)
@@ -1379,13 +1413,13 @@
                 (when (== k Tok.While) (body (set! depth (emit-guards c a true false))))
                 (when (and (== k Tok.For) (== limit 0))
                   (body
-                    (emit-immediate o WOp.LocalGet j)
-                    (emit-immediate o WOp.LocalGet (+ j 1))
-                    (le o 0x400449 3)))
+                    (local-get o j)
+                    (local-get o (+ j 1))
+                    (le o IfLessU 3)))
                 (emit-block c (final-node c i) false)
                 (when (== k Tok.For)
                   (body
-                    (emit-immediate o WOp.LocalGet j)
+                    (local-get o j)
                     (emit-constant o WOp.Add step false)
                     (emit-immediate o
                       (choose-word (== limit 0) WOp.LocalSet WOp.LocalTee) j)
@@ -1412,17 +1446,16 @@
 
       (when (and outer (not returned))
         (body
-          (when (!= c.exits 0) (body (le o 0x00410041 4)))
+          (when (!= c.exits 0) (body (le o ZeroPair 4)))
           (when (and (== c.exits 0) (== c.result WType.Word))
             (body
               (require-portable c id c.elaborated)
-              (emit-immediate o WOp.Const32 0)))))
-      (set! c.top saved)
-      (return unit)))
+              (const-word o 0)))))
+      (set! c.top saved)))
 
   (fn declare-item (params (c (ref Wasm)) (i u64)) unit
     (uses linux (write c))
-    (bounds (stack 1168) (steps 562949953421312))
+    (bounds (stack 1160) (steps 562949953421312))
 
     (body
       (let k (node-kind c i))
@@ -1433,9 +1466,10 @@
           (when (and c.elaborated (== (node-kind c t) Tok.Name))
             (body
               (let tag (node-kind c (+ t 1)))
-              (require-portable c t (== (source-type c t) WType.Word))
               (require-portable c t
-                (or (== tag Tok.Integer) (== tag Tok.True) (== tag Tok.False)))
+                (and
+                  (== (source-type c t) WType.Word)
+                  (or (== tag Tok.Integer) (== tag Tok.True) (== tag Tok.False))))
               (return unit)))
           (require-portable c i (and (== c.table 0) (== (node-kind c t) Tok.Array)))
           (set! c.width (element-width c (+ t 1)))
@@ -1460,8 +1494,11 @@
           (require-portable c i (== (find-declaration c 0 (node-text c (+ i 1))) i))
           (let size (literal-word c (+ i 3)))
           (let align (literal-word c (+ i 4)))
-          (require-portable c i (or (== align 1) (== align 4)))
-          (require-portable c i (and (<= size InitialBytes) (== (% size align) 0)))
+          (require-portable c i
+            (and
+              (or (== align 1) (== align 4))
+              (<= size InitialBytes)
+              (== (% size align) 0)))
           (let (mut cursor) (type u64 0))
           (let (mut f) (type u64 (+ i 5)))
           (when
@@ -1474,10 +1511,15 @@
               (require-portable c f (== (node-kind c f) Tok.Head))
               (let width (element-width c (+ f 1)))
               (let offset (literal-word c (+ f 2)))
-              (require-portable c f (and (<= width align) (== (% offset width) 0)))
-              (require-portable c f (and (<= cursor offset) (<= (+ offset width) size)))
-              (set! cursor (+ offset width))
-              (require-portable c f (== f (find-declaration c i (node-text c f))))
+              (let limit (+ offset width))
+              (require-portable c f
+                (and
+                  (<= width align)
+                  (== (% offset width) 0)
+                  (<= cursor offset)
+                  (<= limit size)
+                  (== f (find-declaration c i (node-text c f)))))
+              (set! cursor limit)
               (set! f (next-node c f))))
 
           (return unit)))
@@ -1490,7 +1532,7 @@
       (let result (source-type c ret))
       (require-portable c ret (<= result WType.Word))
       (let arity (emit-parameters c i false))
-      (let pair (and c.elaborated (!= (at c.nodes i flat) 0)))
+      (let pair (and c.elaborated (!= (node-mark c i) 0)))
       (let results (choose-word pair 2 result))
       (set!
         (at c.procs n)
@@ -1506,19 +1548,29 @@
               (return unit)))))
 
       (set! c.types (+ 1 c.types))
-      (let o c.out)
-      (emit-immediate o FunctionType arity)
-      (for k 0 arity
-        (invariant (<= k arity))
-        (body
-          (byte o WordType)))
+      (byte c.out FunctionType)
+      (word-types c.out arity)
+      (word-types c.out results)))
 
-      (byte o results)
-      (for j 0 results
-        (body
-          (byte o WordType)))
+  (fn emit-bytes (params (o (ref Buffer)) (s (slice u8))) unit
+    (uses (write o) (read s))
+    (bounds (stack 80) (steps 67108864))
 
-      (return unit)))
+    (body
+      (for k 0 (len s)
+        (invariant (<= k (len s)))
+        (body
+          (byte o (at s k))))))
+
+  (fn word-types (params (o (ref Buffer)) (n u64)) unit
+    (uses (write o))
+    (bounds (stack 80) (steps 8192))
+
+    (body
+      (byte o n)
+      (for j 0 n
+        (body
+          (byte o WordType)))))
 
   (fn scan-bodies (params (c (ref Wasm)) (emit bool)) u64
     (uses linux (write c))
@@ -1535,7 +1587,7 @@
             (body
               (let k (node-kind c i))
               (when (== k Tok.For) (body (set! n (+ n 2))))
-              (when (or (or (== k Tok.Let) (== k Tok.Var)) (== k Tok.Set))
+              (when (or (== k Tok.Let) (== k Tok.Var) (== k Tok.Set))
                 (body
                   (set! n (+ n 1))))
               (when (and c.checked (== k Tok.Bytes))
@@ -1561,7 +1613,7 @@
 
           (set! d.spare (and (not c.checked) (<= n 127)))))
 
-      (return data-size)))
+      data-size))
 
   (const MagicAndVersion u64 0x016d736100)
 
@@ -1571,7 +1623,7 @@
 
   (const LocalWordGroup u64 0x7f0001)
 
-  (fn encode-module
+  (fn wasm-checked
     (params
       (source (slice u8))
       (nodes (slice Node))
@@ -1579,9 +1631,10 @@
       (o (ref Buffer))
       (elaborated bool)) u64
     (uses linux (read source nodes) (write work o))
-    (bounds (stack 123176) (steps 144115188075855872))
+    (bounds (stack 123208) (steps 144115188075855808))
     (spec
-      (ensures (<= result 9)))
+      (requires (<= (len nodes) 65536) (>= (len work) 792576) (== o.used 0))
+      (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
 
     (body
       (let (mut state) (type Wasm))
@@ -1593,27 +1646,30 @@
       (set! c.nodes nodes)
       (set! c.source source)
       (set! c.out o)
+      (encode-module c)))
+
+  (fn encode-module (params (c (ref Wasm))) u64
+    (uses linux (write c))
+    (bounds (stack 122728) (steps 144115188075855760))
+    (spec
+      (ensures (<= result 9)))
+
+    (body
+      (let o c.out)
       (let imports (next-node c 2))
-      (let (mut i) (type u64 (next-node c imports)))
-      (require-portable c imports (== i (+ imports 1)))
+      (let (mut i) (type u64 (+ imports 1)))
+      (require-portable c imports (== i (next-node c imports)))
       (let end (next-node c 0))
-      (let (mut attribute) (type u64 i))
-      (while (< attribute end)
-        (decreases (- end attribute))
+      (let (mut attr) (type u64 i))
+      (while (< attr end)
+        (decreases (- end attr))
         (body
-          (when (== (node-kind c attribute) Tok.Meta)
+          (when (== (node-kind c attr) Tok.Meta)
             (body
-              (let checked (spelled c (+ attribute 1) "checked-slices"))
-              (let linear (spelled c (+ attribute 1) "linear-memory"))
-              (when (or checked linear)
-                (body
-                  (require-portable c attribute
-                    (and
-                      (== (next-node c attribute) (+ attribute 3))
-                      (== (node-kind c (+ attribute 2)) Tok.True)))
-                  (when checked (body (set! c.checked true)))
-                  (when linear (body (set! c.linear true)))))))
-          (set! attribute (next-node c attribute))))
+              (let key (+ attr 1))
+              (when (spelled c key "checked-slices") (body (set! c.checked true)))
+              (when (spelled c key "linear-memory") (body (set! c.linear true)))))
+          (set! attr (next-node c attr))))
 
       (set! c.memory c.linear)
       (le o MagicAndVersion 8)
@@ -1648,17 +1704,15 @@
         (body
           (let export-name (node-text c j))
           (let id (lookup-name c true export-name))
-          (require-portable c j (< id function-count))
-          (require-portable c j (< (at c.procs id results) 2))
-          (require-portable c j (== (& seen (<< 1 id)) 0))
-          (require-portable c j (not (and c.memory (spelled c j "memory"))))
+          (require-portable c j
+            (and
+              (< id function-count)
+              (< (at c.procs id results) 2)
+              (== (& seen (<< 1 id)) 0)
+              (not (and c.memory (spelled c j "memory")))))
           (set! seen (| seen (<< 1 id)))
           (emit-immediate o BareLEB (len export-name))
-          (for k 0 (len export-name)
-            (invariant (<= k (len export-name)))
-            (body
-              (byte o (at export-name k))))
-
+          (emit-bytes o export-name)
           (emit-immediate o 0 id)))
 
       (close-section o names (+ (- imports 3) (u64 c.memory)) 1)
@@ -1668,7 +1722,7 @@
         (body
           (let procedure (ref (at c.procs j)))
           (set! c.result procedure.result)
-          (when c.elaborated (body (set! c.exits (at c.nodes procedure.node flat))))
+          (when c.elaborated (body (set! c.exits (node-mark c procedure.node))))
           (let size (open-section o 0))
           (let _ (emit-parameters c procedure.node true))
           (set! c.spare (and (not c.elaborated) procedure.spare))
@@ -1682,7 +1736,7 @@
       (when (or (!= c.table 0) (!= bytes 0))
         (body
           (let data (open-section o WSection.Data))
-          (le o 0x0b004100 4)
+          (le o WSeq.ActiveDataAtZero 4)
           (let pad (& (- 4 (& bytes 3)) 3))
           (emit-immediate o BareLEB (+ bytes pad))
           (when (!= c.table 0)
@@ -1691,9 +1745,7 @@
               (if (== (node-kind c values) Tok.Comptime)
                 (body
                   (let start (u64 (at c.nodes values start)))
-                  (for j 0 (* c.words c.width)
-                    (body
-                      (byte o (at c.source (+ start j))))))
+                  (emit-bytes o (window c.source start (* c.words c.width))))
                 (body
                   (for j 0 c.words
                     (invariant (<= j c.words))
@@ -1704,46 +1756,54 @@
           (close-section o data 1 1)))
       (when o.error
         (body
-          (if elaborated
+          (if c.elaborated
             (body
               (diag-header CapacityError "portable module exceeds output capacity"))
             (body
               (diag-header CapacityError "wasm32 output exceeds 2 MiB buffer")))
           (return CapacityError)))
-      (return 0)))
-
-  (fn wasm-checked
-    (params
-      (source (slice u8))
-      (nodes (slice Node))
-      (work (mut-slice u8))
-      (o (ref Buffer))) u64
-    (uses linux (read source nodes) (write work o))
-    (bounds (stack 123232) (steps 144115188075855880))
-    (spec
-      (requires (<= (len nodes) 65536) (>= (len work) 792576) (== o.used 0))
-      (ensures (implies (== result 0) (and (not o.error) (<= o.used (len o.data))))))
-
-    (body
-      (return (encode-module source nodes work o true))))
+      0))
 
   (fn portable-tree
     (params
       (path (slice u8))
       (src (slice u8))
+      (tokens (mut-slice Token))
       (nodes (mut-slice Node))
-      (n u64)
-      (scratch (mut-slice u32))) u64
-    (uses linux (read path src) (write nodes scratch))
-    (bounds (stack 2456) (steps 1127549174284318))
+      (target-error u64)) u64
+    (uses linux (read path src) (write tokens nodes))
+    (bounds (stack 20376) (steps 2605706192617554))
     (spec
-      (ensures (<= result n)))
+      (requires (disjoint src tokens nodes))
+      (ensures
+        (or
+          (== result 0)
+          (== result ParseError)
+          (== result target-error)
+          (== result CapacityError))))
 
     (body
-      (when (not (explicit-bounds path src (window nodes 0 n))) (body (return 0)))
-      (when (!= (normalize path src nodes n scratch) n) (body (return 0)))
+      (let count (lex src tokens))
+      (when (== count 0)
+        (body
+          (explain-lex path src)
+          (return ParseError)))
+      (let input (window tokens 0 count))
+      (let n (parse input nodes))
+      (when (== n 0)
+        (body
+          (explain-parse path src input count)
+          (return ParseError)))
+      (let tree (window nodes 0 n))
+      (when (not (validate-attributes path src tree target-error))
+        (body
+          (return target-error)))
+      (when (not (explicit-bounds path src tree)) (body (return CapacityError)))
+      (when (!= (normalize path src nodes n (view-as u32 tokens)) n)
+        (body
+          (return CapacityError)))
       (layout-records src nodes)
-      (return n)))
+      0))
 
   (fn layout-records (params (source (slice u8)) (nodes (mut-slice Node))) unit
     (uses linux (read source) (write nodes))
@@ -1779,13 +1839,11 @@
                   (set! size (+ size width))))
 
               (set! (at nodes (+ i 3) flat) (* align (/ (+ size (- align 1)) align)))
-              (set! (at nodes (+ i 4) flat) align)))))
-
-      (return unit)))
+              (set! (at nodes (+ i 4) flat) align)))))))
 
   (fn wasm-build (params (source (slice u8)) (o (ref Buffer))) u64
     (uses linux (read source) (write o) (trust Arena.mmap))
-    (bounds (stack 123520) (heap 2105344) (steps 146720894268473534))
+    (bounds (stack 123456) (heap 2105344) (steps 146720894268473434))
     (spec
       (requires (<= (len source) 1048576) (== o.used 0) (<= (len o.data) 2097152))
       (ensures
@@ -1794,32 +1852,13 @@
           (all (not o.error) (<= o.used (len o.data)) (wasm32-module source o)))))
 
     (body
-      (let work (mmap 792576))
-      (let nodes (view-as Node (mmap 1310720)))
-      (when (or (== (len work) 0) (== (len nodes) 0)) (body (return CapacityError)))
+      (let work (mmap 2105344))
+      (when (== (len work) 0) (body (return CapacityError)))
+      (let nodes (view-as Node (window work 792576 1310720)))
       (let tokens (view-as Token (window work 6144 786432)))
-      (let count (lex source tokens))
-      (when (== count 0)
-        (body
-          (explain-lex (input-path) source)
-          (return ParseError)))
-      (let (mut node-count) (type u64 (parse (window tokens 0 count) nodes)))
-      (when (== node-count 0)
-        (body
-          (explain-parse (input-path) source (window tokens 0 count) count)
-          (return ParseError)))
-      (when
-        (not
-          (validate-attributes
-            (input-path) source
-            (window nodes 0 node-count) PortableError))
-        (body
-          (return PortableError)))
-      (when
-        (!=
-          (portable-tree (input-path) source nodes node-count (view-as u32 tokens))
-          node-count)
-        (body
-          (return CapacityError)))
-      (set! node-count (at nodes 0 end))
-      (return (encode-module source (window nodes 0 node-count) work o false)))))
+      (let code (portable-tree (input-path) source tokens nodes PortableError))
+      (when (!= code 0) (body (return code)))
+      (let node-count (at nodes 0 end))
+      (wasm-checked source
+        (window nodes 0 node-count)
+        (window work 0 792576) o false))))
