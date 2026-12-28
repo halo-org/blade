@@ -20,10 +20,10 @@ typedef struct {
 _Static_assert(sizeof(Query) == 424, "unexpected query layout");
 enum { EXTENT, PROJECTION, GUARD, IDENTITY, INDEXED, MODES };
 enum { PARAMETER=1, LITERAL=2, BLOCK=23, POSTCONDITION=29 };
-enum { BOOL=1, U8, U16, U32, U64 };
+enum { BOOL=1, U8, U16, U32, U64, I8, I16, I32, I64 };
 enum { GATE=2, EVALUATE, CYCLE, EQUALITY, CONFLICT, DIRECT=9 };
-enum { POST=9, RETURN_POST=12, ACCUMULATOR=18, RESIDUAL, BIT_BOUND };
-enum { ADD=3, SUB, SHL=8, SHR, AND, OR, XOR, EQ, NE, LT, LE, GT, GE };
+enum { NONZERO=3, SHIFT, POST=9, RETURN_POST=12, ACCUMULATOR=18, RESIDUAL, BIT_BOUND };
+enum { ADD=3, SUB, DIV=6, REM, SHL=8, SHR, AND, OR, XOR, EQ, NE, LT, LE, GT, GE };
 #define LENGTH(a) (sizeof(a)/sizeof((a)[0]))
 static FILE *input, *output;
 static unsigned counts[MODES][2], forged[MODES];
@@ -68,6 +68,36 @@ static void extents(void) {
         Query q = {.extents={rows[i],rows[j]}};
         emit(&q, separate(rows[i],rows[j]));
     }
+}
+
+/* Model every nonempty pair of byte windows in a two-row frame by
+   marking the bytes they occupy. Moving the frame against the last
+   representable endpoint must not change any alias decision. */
+static void byte_windows(void) {
+    typedef uint8_t Frame[2][4];
+    unsigned good=counts[EXTENT][1], bad=counts[EXTENT][0];
+    for (unsigned high=0; high<2; ++high) for (Word storage=1; storage<=3; ++storage) {
+        Word base=high ? UINT64_MAX-sizeof(Frame) : 0;
+        Extent windows[36];
+        unsigned mask[36], n=0;
+        for (unsigned i=0; i<sizeof(Frame); ++i) {
+            unsigned occupied=0;
+            for (unsigned j=i; j<sizeof(Frame); ++j) {
+                occupied |= 1u<<j;
+                windows[n]=(Extent){7,storage,base+sizeof(Frame),base+i,base+j+1};
+                mask[n++]=occupied;
+            }
+        }
+        if (n!=LENGTH(windows)) exit(2);
+        for (unsigned i=0; i<n; ++i) for (unsigned j=0; j<n; ++j) {
+            Query q={.extents={windows[i],windows[j]}};
+            emit(&q,!(mask[i] & mask[j]));
+        }
+    }
+    /* Two ordered disjoint windows either touch (three endpoints)
+       or leave a gap (four endpoints), chosen among nine boundaries. */
+    if (counts[EXTENT][1]-good!=6*2*(84+126) ||
+        counts[EXTENT][0]-bad!=6*(36*36-2*(84+126))) exit(2);
 }
 
 static void field_pairs(const Extent *parts, size_t n) {
@@ -299,6 +329,65 @@ static void edges(void) {
     }
 }
 
+/* Nonzero is a claim about the divisor, not the sign of the quotient.
+   A signed literal is interpreted in the destination width. Cast with
+   the corresponding C unsigned type to check the exact low bits without
+   ever performing a potentially undefined division or shift. */
+static int nonzero(unsigned type, Word bits) {
+    switch (type) {
+    case U8:  return bits && bits<=UINT8_MAX;
+    case U16: return bits && bits<=UINT16_MAX;
+    case U32: return bits && bits<=UINT32_MAX;
+    case I8:  return (uint8_t)bits!=0;
+    case I16: return (uint16_t)bits!=0;
+    case I32: return (uint32_t)bits!=0;
+    case I64: case U64: return bits!=0;
+    default: exit(2);
+    }
+}
+
+static void operand_guard(unsigned type, unsigned op, Word bits, int ok) {
+    unsigned kind=op==DIV || op==REM ? NONZERO : SHIFT;
+    Query q={.mode=PROJECTION,.id=1,.length=5,.count=4,.cert={DIRECT,1,4,kind}};
+    q.code[1].op=BLOCK;
+    q.code[2]=(Inst){PARAMETER,type,0,0,0};
+    q.code[3]=(Inst){LITERAL,type,0,(uint32_t)bits,(uint32_t)(bits>>32)};
+    q.code[4]=(Inst){op,type,0,2,3};
+    q.claims[1]=(Claim){kind,4,1,2,3};
+    emit(&q,ok);
+    if (!ok) return;
+    FORGE(code[2].type,BOOL); FORGE(code[3].type,BOOL); FORGE(code[4].type,BOOL);
+    FORGE(code[3].op,PARAMETER); FORGE(code[4].op,SUB);
+    FORGE(claims[1].b,2); FORGE(code[4].b,2);
+    FORGE(cert[3],kind==NONZERO ? SHIFT : NONZERO);
+}
+
+static void operand_guards(void) {
+    unsigned good=counts[PROJECTION][1], bad=counts[PROJECTION][0];
+    for (unsigned type=U8; type<=I64; ++type) {
+        unsigned width=8u<<((type-U8)%4);
+        for (unsigned op=DIV; op<=REM; ++op) {
+            operand_guard(type,op,0,0);
+            operand_guard(type,op,UINT64_MAX,nonzero(type,UINT64_MAX));
+            for (unsigned bit=0; bit<64; ++bit) {
+                Word one=UINT64_C(1)<<bit;
+                operand_guard(type,op,one,nonzero(type,one));
+                operand_guard(type,op,~one,nonzero(type,~one));
+            }
+        }
+        /* Signed shifts have no direct unsigned-shift proof. In particular
+           neither a truncated high word nor a hardware-masked count may
+           turn an out-of-range operand into a valid shift certificate. */
+        for (unsigned op=SHL; op<=SHR; ++op) for (unsigned n=0; n<=width+1; ++n) {
+            operand_guard(type,op,n,type<=U64 && n<width);
+            operand_guard(type,op,(UINT64_C(1)<<32)+n,0);
+        }
+    }
+    unsigned accepted=counts[PROJECTION][1]-good, rejected=counts[PROJECTION][0]-bad;
+    if (accepted!=1370 || rejected!=12694) exit(2);
+    printf("operand_guard_accept=%u operand_guard_reject=%u\n",accepted,rejected);
+}
+
 /* A widened indexed load may return every value of its element type. */
 static void indexed(void) {
     const Word maxima[] = {UINT8_MAX, UINT16_MAX, UINT32_MAX};
@@ -430,11 +519,13 @@ int main(int argc, char **argv) {
     extents();
     fields();
     array_frames();
+    byte_windows();
     projections();
     edges();
     indexed();
     wide_indexed();
     shift_limits();
+    operand_guards();
     identities();
     for (unsigned test = EQ; test <= GE; ++test) for (unsigned claim = EQ; claim <= GE; ++claim) {
         guard(test,claim,0);
@@ -453,6 +544,6 @@ int main(int argc, char **argv) {
         putchar('\n');
         if (!counts[i][1] || counts[i][0] <= forged[i] || (i != EXTENT && !forged[i])) return 1;
     }
-    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11447 + 3*2*26*26 &&
+    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11447 + 3*2*26*26 + 6*36*36 &&
              counts[GUARD][1] == 42 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 19);
 }
