@@ -456,6 +456,12 @@ The second reports `open-effect` because `Console` has no handler here.
 exclusive access. `--effects` shows declared capabilities and inferred
 reads and writes for the function and its reachable callees.
 
+Each gap in `--why-unproved` lists the clause kind, reason and expression.
+For a conjunction, only the unproved parts appear. For example,
+`(ensures (uninterpreted-predicate ready) (ready x))` identifies a
+predicate the checker cannot interpret. A missing proof does not mean
+the clause is false.
+
 Use `--affected Module` to follow imports back to dependent modules.
 `--affected Module.name` accepts a function, generic function or constant.
 It follows calls and constant uses back through private helpers to exports.
