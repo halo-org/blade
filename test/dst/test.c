@@ -193,6 +193,99 @@ static void parallel_cache(void)
     }
 }
 
+/* Probe lookup and write-back with every simultaneous fault, before, at
+   and after the retry deadline. A dropped lookup is still pending. An OOM
+   only matters during the intervening build, which performs no I/O. */
+static void cache_retry(unsigned ticks, unsigned faults)
+{
+    Schedule s = {0};
+    Trace expected = {0};
+    unsigned now = 0;
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        enum Outcome success = phase ? PUBLISH : CACHE_MISS;
+        const enum Outcome probe[] = {success, IO_FAILED, DROPPED, IO_FAILED};
+        unsigned work = phase ? 3 : 0;
+        unsigned deadline = now + 3;
+        s.steps[s.count++] = (Choice){0, 1, IO_ERROR | DROP, 0};
+        expected.events[expected.count++] = (Event){++now, IO_FAILED, {0, 0, work, deadline}};
+        s.steps[s.count++] = (Choice){0, ticks, faults, 0};
+        now += ticks;
+        enum Outcome result = ticks == 1 ? BACKOFF : probe[faults & (IO_ERROR | DROP)];
+        if (result == IO_FAILED) deadline = now + 2;
+        if (result != success) {
+            expected.events[expected.count++] = (Event){now, result, {0, 0, work, deadline}};
+            s.steps[s.count++] = (Choice){0, 2, 0, 0};
+            now += 2;
+        }
+        if (phase) {
+            expected.events[expected.count++] = (Event){now, PUBLISH, {1, 3, 3, deadline}};
+            break;
+        }
+        expected.events[expected.count++] = (Event){now, CACHE_MISS, {0}};
+        s.steps[s.count++] = (Choice){0, 1, faults, 0};
+        if (faults & OOM) {
+            expected.events[expected.count++] = (Event){++now, NO_MEMORY, {0}};
+            s.steps[s.count++] = (Choice){0, 1, 0, 0};
+        }
+        expected.events[expected.count++] = (Event){++now, VERIFY, {0, 0, 3, 0}};
+    }
+    CHECK(s.count == expected.count);
+    /* Every replay starts from the same empty clock, even after a longer
+       prefix published its certificate. Do not compare unused tail bytes. */
+    for (;;) {
+        Trace t;
+        CHECK(run(CACHE, false, &s, &t) == HOLDS && t.count == s.count);
+        CHECK(!memcmp(t.events, expected.events, t.count * sizeof(Event)));
+        if (!s.count) break;
+        --s.count;
+    }
+}
+
+/* Crash with a dropped quorum reply, a later uncommitted value, and a
+   third disk waiting to retry that value. Recovery must cancel the retry
+   and repair all three disks before the replacement write is accepted. */
+static void crash_retry(unsigned slow, unsigned fast, unsigned ticks)
+{
+    unsigned third = SYNC_A + SYNC_B + SYNC_C - slow - fast;
+    Schedule s = {16, {
+        {WRITER, 1, 0, UINT32_MAX}, {slow, 1, 0, 0}, {fast, 1, 0, 0},
+        {slow, 1, DROP, 0}, {fast, 1, 0, 0}, {WRITER, 1, 0, 99},
+        {third, 1, 0, 0}, {third, 1, IO_ERROR, 0}, {REBOOT, ticks, 0, 0},
+        {third, 1, 0, 0}, {WRITER, 1, 0, 17}, {third, 1, 0, 0},
+        {third, 1, 0, 0}, {slow, 1, 0, 0}, {slow, 1, 0, 0}, {REBOOT, 1, 0, 0}
+    }};
+    Trace a, b;
+    CHECK(run(WAL, false, &s, &a) == HOLDS && a.count == s.count);
+    CHECK(run(WAL, true, &s, &b) == HOLDS && b.count == a.count);
+    CHECK(!memcmp(a.events, b.events, a.count * sizeof(Event)));
+    CHECK(a.events[4].state[1] == 1 && a.events[4].state[2] == 0);
+    CHECK(a.events[7].outcome == IO_FAILED && a.events[7].state[3] == 99);
+    Event restore = a.events[8], idle = a.events[9], last = a.events[15];
+    CHECK(restore.now == 8 + ticks && restore.outcome == RECOVER);
+    CHECK(restore.state[0] == 1 && restore.state[2] == 0 && restore.state[3] == UINT32_MAX);
+    CHECK(idle.outcome == IDLE && idle.state[1] == 1 && idle.state[2] == 1);
+    CHECK(last.now == 15 + ticks && last.outcome == RECOVER);
+    CHECK(last.state[0] == 2 && last.state[1] == 2 && last.state[2] == 2 && last.state[3] == 17);
+}
+
+static void retry_clocks(void)
+{
+    unsigned cases = 0;
+    for (unsigned ticks = 1; ticks <= 4; ++ticks) {
+        for (unsigned faults = 0; faults < 8; ++faults) {
+            cache_retry(ticks, faults);
+            ++cases;
+        }
+        for (unsigned a = SYNC_A; a <= SYNC_C; ++a)
+            for (unsigned b = SYNC_A; b <= SYNC_C; ++b)
+                if (a != b) {
+                    crash_retry(a, b, ticks);
+                    ++cases;
+                }
+    }
+    printf("fault_clock_cases=%u\n", cases);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -268,6 +361,7 @@ int main(void)
     TEST(replication());
     TEST(retry_quorum());
     TEST(parallel_cache());
+    TEST(retry_clocks());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());
