@@ -74,6 +74,70 @@ def flow(seed, value, error):
     return pack('<40Q', *words)
 
 
+def lane_result(words, shift):
+    # Independent scalar model: the first two words are the exclusive
+    # destination, followed by the entire checked slice, including gaps.
+    lo, hi, start, size, *cells, strict = words
+    mask = (1 << 32) - 1
+    carry = hi >> 31
+    for i in range(start, start + size):
+        word = cells[i]
+        if i - start == strict:
+            assert word and word % 2 == 0
+            lo = word
+        if not word:
+            lo, hi = hi, lo
+        elif word & 1:
+            lo -= word >> shift
+            hi ^= word << shift
+        else:
+            lo += word << shift
+            hi ^= word >> shift
+        hi &= mask
+        lo &= mask
+        cells[i] = (lo ^ (hi << 1)) & mask
+    lo ^= carry
+    hi = (hi + 2 * lo) & mask
+    return pack('<14I', hi ^ (lo >> 31), lo, hi, start, size, *cells, strict)
+
+
+def check_lanes(work, root):
+    # Sweep every immediate, including the two endpoints. The freestanding
+    # simulator takes the same six metadata words as the Wasm32 runner.
+    base = ROOT / 'test/blade/fuzz'
+    template = (base / 'lanes.blade').read_text()
+    src, sim = work / 'lanes.blade', work / 'sim'
+    checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
+    header = pack('<6I', 32768, 32776, 11, 52, 32768, 52)
+    for shift in range(32):
+        prog = template.replace(' n 1)', f' n {shift})').replace(' n 31)', f' n {shift})')
+        assert all(prog.count(f'({op} n {shift})') == 2 for op in ('<<', '>>'))
+        src.write_text(prog)
+        image, arm = work / 'image', work / 'arm'
+        checked(root / 'blade_rel', 'build', '--target=arm64', src, '-o', image)
+        checked(sim, image, arm)
+        src.write_text(prog.replace('(export run)', '(export run Pair)'))
+        dev, rel = work / 'dev', work / 'rel'
+        for compiler, tier, exe in (('blade1', '--internal-dev', dev), ('blade_rel', 'build', rel)):
+            checked(root / compiler, tier, '--nonfunc', src, base / 'run_lanes.blade', '-o', exe)
+        rng = splitmix(shift)
+        for index in range(8):
+            words = [next(rng) & 0xffffffff for _ in range(13)]
+            start = shift % (8 - index)
+            words[2:4] = [start, 8 - start]
+            words[12] = index
+            slot = 4 + start + index
+            words[4 + start] = 0
+            words[slot] = (words[slot] & ~1) or 2
+            expected = lane_result(words, shift)
+            for exe, prefix, trap in ((arm, header, 65), (dev, b'', 255), (rel, b'', 255)):
+                data = prefix + pack('<13I', *words)
+                assert checked(exe, data=data).stdout == expected, (exe, shift, index)
+                bad = bytearray(data)
+                bad[len(prefix) + 4 * slot] |= 1
+                assert not checked(exe, data=bad, status=trap).stdout
+
+
 def check_literals(case, source, kind, root):
     # An explicit narrowing cast is legal. A payload literal must fit as is.
     limit = 1 << (int(kind[1:]) - kind.startswith('i'))
@@ -144,6 +208,7 @@ def check_cross_fuzz(tmp, root):
         offset = (seed % 7) * 16 + (seed & 8)
         region = f'pairs bytes [{offset}, {offset + 8})'
         assert f'{region} and {region}'.encode() in conflict.stderr, (seed, conflict.stderr)
+    check_lanes(work, root)
     check_reduction(work, root)
     print(f'cross_feature_seeds={len(seeds)}')
 
