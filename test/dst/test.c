@@ -286,12 +286,11 @@ static void retry_clocks(void)
     printf("fault_clock_cases=%u\n", cases);
 }
 
-/* Recover after each prefix of three out-of-order completions. Disk i
-   submitted exactly i+1 records. Count votes for each prefix directly,
-   keeping durable bytes separate from notifications that reached us. */
+/* Count votes for each prefix of up to four records directly, keeping
+   durable bytes separate from notifications that reached us. */
 static unsigned votes(const unsigned lengths[3])
 {
-    for (unsigned n = 3; n; --n) {
+    for (unsigned n = 4; n; --n) {
         unsigned count = 0;
         for (unsigned i = 0; i < 3; ++i) count += lengths[i] >= n;
         if (count >= 2) return n;
@@ -299,6 +298,8 @@ static unsigned votes(const unsigned lengths[3])
     return 0;
 }
 
+/* Recover after each prefix of three out-of-order completions. Disk i
+   submitted exactly i+1 records. */
 static unsigned completion_order(const unsigned order[3], unsigned failed,
                                  unsigned dropped, unsigned delay)
 {
@@ -515,6 +516,72 @@ static void replace_tail(void)
     printf("wal_replacements=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
 }
 
+/* A and B each retry a different snapshot while C has a third. Before
+   either retry completes the writer appends a fourth record. The faulty
+   retry can now acknowledge a prefix that not even one disk contains.
+   Supersede both stalled replies with fresh submissions before reboot. */
+static void overlapping_retries(void)
+{
+    unsigned cases = 0, losses = 0, cuts = 0;
+    for (unsigned a = SYNC_A; a <= SYNC_C; ++a)
+    for (unsigned b = SYNC_A; b <= SYNC_C; ++b) if (a != b)
+    for (unsigned drops = 0; drops < 32; ++drops)
+    for (unsigned clocks = 0; clocks < 64; ++clocks) {
+        unsigned c = SYNC_A + SYNC_B + SYNC_C - a - b;
+        Partition p = {.ticks = {[WRITER]=1, [REBOOT]=1}};
+        p.ticks[a] = 1 + (clocks & 3);
+        p.ticks[b] = 1 + ((clocks >> 2) & 3);
+        p.ticks[c] = 1 + (clocks >> 4);
+        unsigned actors[] = {a, b, c};
+        for (unsigned i = 0; i < 3; ++i) {
+            turn(&p, WRITER, 0, APPEND, i+1, 0, 0, 0);
+            turn(&p, actors[i], 0, SYNC_START, i+1, 0, 0, 0);
+        }
+        turn(&p, a, IO_ERROR, IO_FAILED, 3, 0, 0, 0);
+        if (p.ticks[a] == 1) turn(&p, a, DROP, BACKOFF, 3, 0, 0, 0);
+        turn(&p, a, IO_ERROR | DROP, IO_FAILED, 3, 0, 0, 0);
+        turn(&p, b, IO_ERROR, IO_FAILED, 3, 0, 0, 0);
+        turn(&p, WRITER, 0, APPEND, 4, 0, 0, 0);
+
+        /* Each completion advances one disk. A dropped notification
+           leaves that disk's last visible reply intact. */
+        const unsigned order[] = {2, 0, 1, 1, 0}, disk[] = {3, 1, 2, 4, 4};
+        unsigned durable[3] = {0}, replies[3] = {0}, injected[3] = {0};
+        unsigned ack = 0, bad = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            if (i == 3) {
+                turn(&p, a, 0, SYNC_START, 4, 2, ack, bad);
+                turn(&p, b, 0, SYNC_START, 4, 2, ack, bad);
+            }
+            unsigned id = order[i];
+            bool drop = (drops >> i) & 1;
+            durable[id] = disk[i];
+            if (!drop) {
+                replies[id] = disk[i];
+                injected[id] = id == 2 ? 3 : 4;
+            }
+            ack = votes(replies);
+            bad = votes(injected);
+            turn(&p, actors[id], drop ? DROP : 0, drop ? DROPPED : SYNCED,
+                 4, votes(durable), ack, bad);
+        }
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, ack, bad);
+        turn(&p, c, 0, IDLE, 4, 4, 4, 4);
+        turn(&p, REBOOT, 0, RECOVER, 4, 4, 4, 4);
+        /* The first pair can over-ack once. A majority remains exposed
+           across both fresh submissions. At durable length three only
+           two replies for four can still lose data. */
+        unsigned delivered = !(drops & 1) + !(drops & 2) + !(drops & 4);
+        unsigned both = !(drops & 2) && (drops & 12) != 12;
+        CHECK(p.losses == !(drops & 3) + 3u * (delivered >= 2) + both);
+        losses += p.losses;
+        cuts += p.schedule.count;
+        ++cases;
+    }
+    CHECK(cases == 12288 && cuts == 248832 && losses == 26112);
+    printf("wal_overlap=%u recovery_points=%u injected_losses=%u\n", cases, cuts, losses);
+}
+
 /* Delay one or both stale intermediate lookups. A dependent root cannot
    publish while either branch is incomplete. The injected cache hit is
    visible at the link only after a separate write-back retry. */
@@ -653,6 +720,7 @@ int main(void)
     TEST(reordered_syncs());
     TEST(partitions());
     TEST(replace_tail());
+    TEST(overlapping_retries());
     TEST(cache_fan_in());
     TEST(regression(WAL));
     TEST(regression(CACHE));

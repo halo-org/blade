@@ -519,6 +519,57 @@ def arithmetic_rows(tmp, root):
     print(f'signed_division_shift_rows={rows} arithmetic_traps={traps}')
 
 
+def double_word_rows(tmp, root):
+    # The high word may wrap while combining the high limbs or while
+    # carrying or borrowing one from the low limbs. Use one Python
+    # integer per double-width value, not the emitted overflow predicates.
+    rows = 0
+    for width in (8, 16, 32, 64):
+        body = f"""
+          (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+            (let (mut src) (type (array u64 256)))
+            (let (mut dst) (type (array u64 384)))
+            (assert (== (read 0 src) 2048))
+            (for i 0 64
+              (let p (* i 4)) (let q (* i 6))
+              (let a (u{width} (at src p)))
+              (let b (u{width} (at src (+ p 1))))
+              (let x (u{width} (at src (+ p 2))))
+              (let y (u{width} (at src (+ p 3))))
+              (let sum (+ a x)) (let high (+ b y))
+              (let upper (+ high (u{width} (< sum a))))
+              (let diff (- a x)) (let high-diff (- b y))
+              (let top (- high-diff (u{width} (> diff a))))
+              (set! (at dst q) sum)
+              (set! (at dst (+ q 1)) upper)
+              (set! (at dst (+ q 2)) (u64 (or (< high b) (< upper high))))
+              (set! (at dst (+ q 3)) diff)
+              (set! (at dst (+ q 4)) top)
+              (set! (at dst (+ q 5)) (u64 (or (> high-diff b) (> top high-diff)))))
+            (assert (== (write 1 dst) 3072)) 0))"""
+        half = 1 << (width-1)
+        mask = 2*half-1
+        values = (0, 1, 2, half-1, half, half+1, mask-1, mask)
+        batches = []
+        for a, b in product(values, repeat=2):
+            left = (b << width) | a
+            data, expected = bytearray(), bytearray()
+            for x, y in product(values, repeat=2):
+                right = (y << width) | x
+                data += pack('<4Q', a, b, x, y)
+                total, diff = left+right, left-right
+                expected += pack('<6Q', total & mask, (total >> width) & mask,
+                                 total >> (2*width), diff & mask,
+                                 (diff >> width) & mask, diff < 0)
+            batches.append((data, expected))
+        for out in register_profiles(tmp, root, f'limbs{width}', body):
+            for i, (data, expected) in enumerate(batches):
+                assert checked(out, data=data).stdout == expected, (out, i)
+                rows += 64
+    assert rows == 98304
+    print(f'double_word_rows={rows}')
+
+
 def expression_cases(tmp, compiler):
     # Run only after the seed-only fixed points. The C model neither reads
     # the Blade source nor supplies any artifact to bootstrap.sh.
@@ -941,6 +992,7 @@ def test_bootstrap(samples=1):
         register_cases(tmp, root)
         operand_rows(tmp, root)
         arithmetic_rows(tmp, root)
+        double_word_rows(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')

@@ -312,6 +312,74 @@ static void check_scaled_post(void) {
     printf("scaled_posts=%zu scaled_rejected=%zu\n",2*valid,negatives-before);
 }
 
+/* For either sign of each objective coefficient the minimum over a box
+   lies at a corner. Enumerate the corners independently of the three
+   bounds chosen by the certificate. Moving the minimum by one turns
+   that corner into a counterexample. */
+static void check_box_posts(void) {
+    const int32_t boxes[][3][2]={
+        {{-1,1},{0,127},{-259,0}},
+        {{INT32_MIN/512,INT32_MIN/1024},{11,19},{INT32_MAX/1024,INT32_MAX/512}}
+    };
+    const int weight[]={2,127,255};
+    size_t valid=0, before=negatives;
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=x+1; y<=2*DIM; ++y)
+    for (unsigned z=y+1; z<=2*DIM; ++z)
+    for (size_t box=0; box<COUNT(boxes); ++box)
+    for (unsigned signs=0; signs<8; ++signs)
+    for (unsigned neg=0; neg<16; ++neg) {
+        unsigned axis[]={x,y,z};
+        Goal g={.atoms=7,.hyps=6,.goal={64,0}};
+        uint8_t p[]={HYP,0,HYP,2,HYP,4,FARKAS,6,3,2,127,255};
+        for (unsigned k=0; k<3; ++k) {
+            int upper=(signs>>k)&1;
+            p[2*k+1]+=upper;
+            g.atom[6].linear[axis[k]]=upper ? -weight[k] : weight[k];
+            for (unsigned end=0; end<2; ++end) {
+                unsigned id=2*k+end;
+                int scale=end ? -1 : 1;
+                g.hyp[id].pos=POS(id);
+                g.atom[id].linear[0]=-scale*boxes[box][k][end];
+                g.atom[id].linear[axis[k]]=scale;
+            }
+        }
+        int32_t minimum=INT32_MAX;
+        for (unsigned corner=0; corner<8; ++corner) {
+            int32_t sum=0;
+            for (unsigned k=0; k<3; ++k)
+                sum+=g.atom[6].linear[axis[k]]*boxes[box][k][(corner>>k)&1];
+            if (sum<minimum) minimum=sum;
+        }
+        g.atom[6].linear[0]=-minimum;
+        for (unsigned i=0; i<7; ++i) {
+            g.atom[i].op=GE;
+            if (!(neg & POS(i/2))) continue;
+            Clause *c=i==6 ? &g.goal : &g.hyp[i];
+            *c=(Clause){0,POS(i)};
+            for (unsigned j=0; j<=2*DIM; ++j) g.atom[i].linear[j]*=-1;
+            --g.atom[i].linear[0];
+        }
+        if (neg & 8) p[7]|=NEG;
+        CHECK(VERIFY(g,p)==4);
+        ++valid;
+        for (unsigned k=0; k<3; ++k) {
+            BAD_FIELDS(g,p,EDIT(p[2*k+1],p[2*k+1]^1),EDIT(p[9+k],weight[k]-1));
+            /* Widen just the selected face. One step out from the old
+               minimizing corner now meets every premise but not the post. */
+            int32_t *face=&g.atom[p[2*k+1]].linear[0];
+            int delta=(neg & POS(k)) ? -1 : 1;
+            *face+=delta;
+            REJECT(g,p);
+            *face-=delta;
+        }
+        g.atom[6].linear[0]+=(neg & 8) ? 1 : -1;
+        REJECT(g,p);
+    }
+    CHECK(valid==5120 && negatives-before==10*valid);
+    printf("box_posts=%zu box_rejected=%zu\n",valid,negatives-before);
+}
+
 /* Substitute a list into the tail on both sides of the length rule.
    The other list and the head element are independent of that binder. */
 static void check_length_instances(void) {
@@ -465,6 +533,31 @@ static void check_inverse_words(void) {
     CHECK(negatives-before==2*COUNT(values)*64);
 }
 
+/* (x << 1) - x = x modulo 2^64. The shifted-out bit and the borrow
+   are identical at every position, including the final flag. Only
+   tuples 00 and 11 may occur, and each is reachable. */
+static void check_shift_borrow(void) {
+    Goal g={.words=5,.atoms=2,.word={VAR(0),{.op=CONST},WORD(XOR,0,1),
+            WORD(DOUBLE,0,0),WORD(SUB,3,2)},.atom={ATOM(WORD_EQ,4,0),ATOM(FLAG_EQ,3,4)}};
+    size_t before=negatives;
+    for (unsigned id=0; id<2; ++id) {
+        g.goal.pos=POS(id);
+        g.word[1].constant=0;
+        for (unsigned mask=0; mask<256; ++mask) {
+            uint8_t p[]={BLAST,id,mask};
+            if (mask==9) CHECK(VERIFY(g,p)==1);
+            else REJECT(g,p);
+        }
+        /* x=0 witnesses both failed claims for each nonzero subtrahend. */
+        const uint8_t p[]={BLAST,id,9};
+        for (unsigned i=0; i<64; ++i) {
+            g.word[1].constant=UINT64_C(1)<<i;
+            REJECT(g,p);
+        }
+    }
+    CHECK(negatives-before==2*(255+64));
+}
+
 /* Exercise bytecode dispatch and index checks against known false goals.
    A countermodel for the first has P,Q,R,S,T all true. For the second,
    x=y=0 satisfies the weakened assumptions. */
@@ -540,6 +633,49 @@ static void check_learned_rup(void) {
         }
     }
     CHECK(negatives-before==32*(5+11));
+}
+
+/* Learn !A or E and !B or E from two separate forks. With each learned
+   clause false, its first two premises are units and the third is binary.
+   The same holds for the final three hints under !E. Only the binary
+   clause cannot start a hint list. Check every order at all three sites. */
+static void check_joined_rup(void) {
+    const Clause rows[]={{4,1},{8,1},{64,12},{16,2},{32,2},{64,48},{3,0}};
+    const uint8_t order[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    Goal g={.atoms=7,.hyps=7};
+    size_t valid=0, before=negatives;
+    for (unsigned sign=0; sign<128; ++sign) {
+        for (unsigned i=0; i<7; ++i) {
+            unsigned flip=sign & (rows[i].pos | rows[i].neg);
+            g.hyp[i]=(Clause){rows[i].pos ^ flip,rows[i].neg ^ flip};
+            g.atom[i].op=PROP;
+        }
+        g.goal=(Clause){64 & ~sign,64 & sign};
+        uint8_t e=sign & 64 ? NEG|6 : 6;
+        for (unsigned a=0; a<6; ++a)
+        for (unsigned b=0; b<6; ++b)
+        for (unsigned c=0; c<6; ++c) {
+            /* Do not count permutations of unreachable later proofs. */
+            if (order[a][0]==2 && (b || c)) continue;
+            if (order[b][0]==2 && c) continue;
+            uint8_t p[]={HYP,0,HYP,0,HYP,0,RUP,3,2,sign & 1 ? 0 : NEG,e,SAVE,
+                         HYP,0,HYP,0,HYP,0,RUP,3,2,sign & 2 ? 1 : NEG|1,e,SAVE,
+                         LOAD,0,LOAD,1,HYP,6,RUP,3,1,e};
+            for (unsigned i=0; i<3; ++i) {
+                p[1+2*i]=order[a][i];
+                p[13+2*i]=3+order[b][i];
+                unsigned hint=order[c][i];
+                p[24+2*i]=hint==2 ? HYP : LOAD;
+                p[25+2*i]=hint==2 ? 6 : hint;
+            }
+            if (order[a][0]==2 || order[b][0]==2 || order[c][0]==2) REJECT(g,p);
+            else { CHECK(VERIFY(g,p)==14); ++valid; }
+            if (!a && !b && !c)
+                BAD_FIELDS(g,p,EDIT(p[25],1),EDIT(p[27],0),EDIT(p[27],2),EDIT(p[29],5));
+        }
+    }
+    CHECK(valid==128*64 && negatives-before==128*(2 + 4*2 + 16*2 + 4));
+    printf("joined_rup=%zu joined_rejected=%zu\n",valid,negatives-before);
 }
 
 /* A or B, A => C, B => D, C => E, D => E, E => F. Start with the
@@ -855,7 +991,10 @@ int main(int argc, char **argv) {
     check_scaled_post();
     check_length_instances();
     check_frame_reads();
-    CHECK(negatives >= 205774);
+    check_joined_rup();
+    check_shift_borrow();
+    check_box_posts();
+    CHECK(negatives >= 263500);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

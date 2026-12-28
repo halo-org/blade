@@ -249,6 +249,30 @@ static void shift_limits(void) {
         counts[PROJECTION][0]-rejected != 479+forged[PROJECTION]-edits) exit(2);
 }
 
+/* Split each width at odd bit positions. The disjoint low and high
+   fields attain the full-width OR/XOR bound. Raising either limit by
+   one overflows the sum used to bound these operations. */
+static void split_fields(void) {
+    unsigned good=counts[PROJECTION][1], bad=counts[PROJECTION][0];
+    unsigned edits=forged[PROJECTION];
+    for (unsigned width=8; width<=64; width*=2) {
+        Word mask=UINT64_MAX>>(64-width), top=UINT64_C(1)<<(width-1);
+        for (unsigned n=1; n<width; n+=2) {
+            Word bit=UINT64_C(1)<<(n-1), low=bit*2-1, high=mask^low;
+            for (unsigned op=OR; op<=XOR; ++op) {
+                projection(BIT_BOUND,op,high,low,mask,width);
+                projection(BIT_BOUND,op,high,low,mask-1,width);
+                projection(BIT_BOUND,op,high,low+1,mask,width);
+            }
+            projection(BIT_BOUND,SHL,bit,width-n,top,width);
+            projection(BIT_BOUND,SHL,bit,width-n,top-1,width);
+            projection(BIT_BOUND,SHL,bit,width-n+1,mask,width);
+        }
+    }
+    if (counts[PROJECTION][1]-good!=180 || forged[PROJECTION]-edits<6660 ||
+        counts[PROJECTION][0]-bad!=360+forged[PROJECTION]-edits) exit(2);
+}
+
 static void projections(void) {
     const Word points[] = {0,1,2,UINT64_MAX-1,UINT64_MAX};
     for (size_t i = 0; i < LENGTH(points); ++i)
@@ -525,6 +549,7 @@ int main(int argc, char **argv) {
     indexed();
     wide_indexed();
     shift_limits();
+    split_fields();
     operand_guards();
     identities();
     for (unsigned test = EQ; test <= GE; ++test) for (unsigned claim = EQ; claim <= GE; ++claim) {
