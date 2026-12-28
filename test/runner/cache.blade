@@ -941,6 +941,92 @@
     (equal t inputs (sources dir "" "") "unexpected sidecar")
     (need (== entries (len (directory-data dir))) "hidden sidecar"))
 
+  (fn interval ((template (slice u8)) (low u64) (high u64)) (slice u8)
+    (uses linux (read template))
+    (bounds (stack 65536) (heap 8388608) (steps 1152921504606846976))
+
+    (return
+      (replacement
+        (replacement template "$lower" (number low)) "$upper"
+        (number high))))
+
+  (fn endpoints ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let template (load "test/blade/cache/interval.in"))
+    (let start t.controls)
+    (let successes t.checks)
+    (directory (path s "@/limits"))
+    (simple s "@/summary" "Summary" "main" "Lower Upper Fixed"
+      "(+ (low) (high) (fixed))")
+    (simple s "@/fixed" "Fixed" "fixed" "" "11")
+    (for i 0 12
+      (let minimum (* 7 i))
+      (let maximum (+ minimum 1 (% i 5)))
+      (let status (+ 11 minimum maximum))
+      (let contract (interval template minimum maximum))
+      (write-file s "@/contract" contract)
+      (simple s "@/low" "Lower" "low" "Limits"
+        (join "(inside " (join (number minimum) ")")))
+      (simple s "@/high" "Upper" "high" "Limits"
+        (join "(inside " (join (number maximum) ")")))
+      (let lower (read-file s "@/low"))
+      (let forward (== (& i 1) 0))
+      (let order
+        (select forward "@/summary @/low @/high @/fixed @/contract"
+          "@/contract @/fixed @/high @/low @/summary"))
+      (let cold (args (select forward dev release) (args "build" order)))
+      (let warm
+        (args (select forward release dev) (args "build --cache=@/limits" order)))
+      (build-image s cold "@/reference")
+      (let hits (u64 (!= i 0)))
+      (build s t warm (- 5 hits) hits)
+      (when (> hits 0)
+        (require s
+          (exact-line s.errors (path s "cache hit: @/fixed")) "fixed dependency"))
+      (verify-both s image 0)
+      (compare s t "@/reference")
+      (run s t status)
+      (let iface (read-file s "@/limits/Limits.biface"))
+      (let cert (read-file s "@/limits/Limits.bproof"))
+      (for edit 0 4
+        (cond
+          (on (== edit 0)
+            (body
+              (write-file s "@/contract" (interval template (+ minimum 1) maximum))))
+          (on (== edit 1)
+            (body
+              (write-file s "@/contract" (interval template minimum (- maximum 1)))))
+          (on (== edit 2)
+            (body
+              (write-file s "@/contract"
+                (replacement contract "(return x)" "(return (+ x 1))"))))
+          (body
+            (simple s "@/low" "Lower" "low" "Limits"
+              (join "(inside " (join (number (+ maximum 1)) ")")))))
+        (let reason
+          (select
+            (== edit 2) "ensures inside"
+            (select (== edit 1) "requires high" "requires low")))
+        (reject s cold 6 reason)
+        (let report (join s.errors ""))
+        (reject s warm 6 reason)
+        (require s (same report s.errors) "cached contract diagnostic")
+        (set! t.controls (+ t.controls 1))
+        (equal t iface
+          (read-file s "@/limits/Limits.biface") "failed provider interface")
+        (equal t cert (read-file s "@/limits/Limits.bproof") "failed provider proof")
+        (write-file s "@/contract" contract)
+        (write-file s "@/low" lower)
+        (build s t warm 0 5)
+        (compare s t "@/reference")
+        (run s t status)))
+
+    (need
+      (and (== (- t.controls start) 48) (== (- t.checks successes) 336))
+      "cache endpoint coverage"))
+
   (fn cache-suite ((s (ref Launch)) (timed bool)) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -968,6 +1054,7 @@
     (need
       (and (== t.controls 195) (== t.checks (select timed (u64 1405) (u64 545))))
       "proof cache coverage")
+    (endpoints s t)
     (metric "cache_checks=" t.checks)
     (metric " cache_controls=" t.controls)
     (let _ (write 1 "\n"))
