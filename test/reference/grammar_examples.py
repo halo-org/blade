@@ -159,7 +159,11 @@ def execute(fn, *args, trace=None):
     if sorting:
         assert all(expr(e) for e in form[-3][1][1:]), 'precondition'
     try:
-        block(form[-1])
+        body = form[-1]
+        tail = body[-1]
+        if isinstance(tail, str) or tail[0] != 'return':
+            body = (*body[:-1], ('return', tail))
+        block(body)
     except Return as value:
         if sorting:
             assert all(expr(e) for e in form[-3][2][1:]), 'postcondition'
