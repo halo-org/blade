@@ -38,7 +38,8 @@ mutation_groups='mutations self6_constants self6_ct-layout self6_ct-input self6_
                  mutate_checksum mutate_blake2s mutate_sha256 mutate_chacha20 mutate_trace mutate_fd_io
                  mutate_sha512 mutate_hmac mutate_hkdf mutate_kdf mutate_aead_stream mutate_ed25519-1
                  mutate_ed25519-2 mutate_x25519 mutate_noise-1 mutate_noise-2 mutate_noise-3 mutate_noise-4
-                 mutate_reactor mutate_consensus mutate_host_mem mutate_host_data'
+                 mutate_reactor mutate_consensus mutate_host_mem mutate_host_data
+                 mutate_io mutate_buffered mutate_generators mutate_console'
 case $#:${1:-} in
     0:) groups='common cli_checks resources checksums' ;;
     1:--parity-cold) groups=parity_cold ;;
