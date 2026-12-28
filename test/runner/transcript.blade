@@ -84,6 +84,114 @@
     (bad-command s t 53 (args "audit --status" steps))
     (return unit))
 
+  (fn block-reports ((s (ref Launch)) (t (ref Tally)) (bound (slice u8))) unit
+    (uses linux (write s t) (read bound))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let before t.checks)
+    (let (mut rows) (Cursor (load "test/runner/fixtures/blocks.reports")))
+    (let tuned (same bound "40"))
+    (let peak (select tuned "40" "32"))
+    (let spare (select (same bound "39") "7" "0"))
+    (let stack
+      (join "(bound "
+        (join bound (join ") (peak " (join peak (join ") (spare " (join spare ")")))))))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let header (split (ref rows) 10))
+      (need (starts header "::") header)
+      (let cmd (args (rest header 2) "@/blocks"))
+      (let (mut expected) (type (slice u8) (section (ref rows))))
+      (when (has expected "stack 40")
+        (set! expected (replacement expected "stack 40" (args "stack" bound))))
+      (when (same header "::cost")
+        (set! expected (replacement expected "(bound 40) (peak 40) (spare 0)" stack)))
+      (query-both s cmd expected)
+      (add-checks t 2)
+      (when (has cmd "--status")
+        (query-both s (replacement cmd "--status" "--strict") expected)
+        (add-checks t 2)))
+
+    (let blocked
+      (join "(profile wide) (blocked stack-budget (bound "
+        (join bound ") (peak 40) Blocks.reserve)")))
+    (for i 0 2
+      (let name (select (== i 0) "Blocks.reserve" "Blocks.main"))
+      (let cmd (args "inspect --why-slow" (args name "@/blocks")))
+      (execute s (args dev cmd) 0)
+      (require s (== (len s.errors) 0) cmd)
+      (require s (has s.output (select tuned "(profile tuned compact)" blocked)) name)
+      (require s
+        (has s.output
+          (select
+            (== i 0) stack
+            "(loop-depth 2) (loop (at 409) (trips 2)) (loop (at 426) (trips 3))")) cmd)
+      (exact-output s (args release cmd) (join s.output ""))
+      (add-checks t 2))
+
+    (for i 0 2
+      (let image (select (== i 0) "@/blocks-dev" "@/blocks-rel"))
+      (let cc (select (== i 0) dev release))
+      (build-image s (args cc "build --nonfunc @/blocks") image)
+      (verify-both s image 0)
+      (execute s image 42)
+      (add-checks t 4))
+
+    (same-file s "@/blocks-dev" "@/blocks-rel")
+    (add-checks t 1)
+    (return (need (== (- t.checks before) 29) "block report coverage")))
+
+  (fn block-limits ((s (ref Launch)) (t (ref Tally))) unit
+    (uses linux (write s t))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (let src (load "test/blade/nonfunc/blocks.blade"))
+    (let (mut sizes) (Cursor "40 39 32"))
+    (for i 0 3
+      (let bound (next-item (ref sizes)))
+      (write-file s "@/blocks" (replacement src "stack 40" (args "stack" bound)))
+      (block-reports s t bound))
+
+    (let reserve
+      (replacement (replacement src "heap 7" "heap 8") "steps 12" "steps 13"))
+    (let charged
+      (replacement (replacement reserve "heap 42" "heap 48") "steps 168" "steps 174"))
+    (write-file s "@/blocks" charged)
+    (query-both s "cost @/blocks" (load "test/runner/fixtures/blocks.cost"))
+    (audit s t 0 "--nonfunc @/blocks")
+    (line s "  bounds [proved] (heap 48)")
+    (line s "  bounds [proved] (steps 174)")
+    (add-checks t 6)
+    (let before t.controls)
+    (let (mut rows) (Cursor (load "test/runner/fixtures/blocks.cases")))
+    (while (> (len rows.data) 0)
+      (decreases (len rows.data))
+      (let (mut row) (Cursor (split (ref rows) 10)))
+      (let variant (split (ref row) 124))
+      (need (or (same variant "charged") (same variant "exact")) variant)
+      (let base (select (same variant "charged") charged src))
+      (let old-text (split (ref row) 124))
+      (let new-text (split (ref row) 124))
+      (let status (decimal (split (ref row) 124)))
+      (let site (join "@/blocks:" (split (ref row) 124)))
+      (let note (join "  = note: " row.data))
+      (write-file s "@/blocks" (replacement base old-text new-text))
+      (let (mut modes)
+        (Cursor
+          "cost|audit --status --nonfunc|audit --strict --nonfunc|build --nonfunc"))
+      (for i 0 4
+        (let mode (split (ref modes) 124))
+        (let cmd (args mode (select (== i 3) "@/blocks -o @/no-blocks" "@/blocks")))
+        (bad-command s t status cmd)
+        (stderr-has s site)
+        (require s (exact-line s.errors note) note)
+        (let errors (join s.errors ""))
+        (fail-quiet s t status (args dev cmd))
+        (require s (same s.errors errors) cmd)
+        (no-output s (path s "@/no-blocks"))))
+
+    (return (need (== (- t.controls before) 80) "block limit controls")))
+
   (fn report-cases ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -397,6 +505,7 @@
 
     (report-cases s t)
     (resource-errors s t)
+    (block-limits s t)
     (cursors s t)
     (literals s t)
     (return (defaults s t))))
