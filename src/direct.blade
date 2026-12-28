@@ -7723,6 +7723,46 @@
       (set! c.memo memo)
       (return emitted)))
 
+  (fn start-report (params (c (ref Driver)) (marks (mut-slice u8))) unit
+    (uses (write c marks))
+    (bounds (stack 80) (steps 8388608))
+    (spec
+      (requires (<= c.count (len marks)))
+      (ensures (== (len c.evidence) c.count)))
+
+    (body
+      (set! c.evidence (window marks 0 c.count))
+      (for i 0 c.count
+        (body
+          (set! (at marks i) 0)))
+
+      (return unit)))
+
+  (fn finish-audit
+    (params (c (ref Driver)) (report bool) (manifest bool) (verified bool)) u64
+    (uses linux (write c))
+    (bounds (stack 6008) (steps 432345566375055744))
+
+    (body
+      (let o c.out)
+      (when report (body (emit-clauses c verified)))
+      (let report-end o.used)
+      (for i 0 c.count
+        (body
+          (set! (at c.pc i) 0)))
+
+      (let (mut m) (type u64 1))
+      (while (and (< m c.count) (== (kind c m) Tok.Module))
+        (decreases (- c.count m))
+        (body
+          (when (not (public-view c m))
+            (body
+              (let _ (exit-group 4))))
+          (set! m (next c m))))
+
+      (when (and report (not manifest)) (body (set! o.used report-end)))
+      (return (send-output c))))
+
   (fn inspect-row
     (params
       (c (ref Driver))
@@ -7733,7 +7773,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (read table) (write c tokens marks p))
-    (bounds (stack 264648) (steps 2131680369521505562))
+    (bounds (stack 264584) (steps 2131680369529894042))
 
     (body
       (let o c.out)
@@ -7753,12 +7793,7 @@
             (body
               (set! (at original j) (at c.decl j))))))
       (when (not (prepare-modules c tokens true)) (body (return 4)))
-      (when report
-        (body
-          (set! c.evidence (window marks 0 c.count))
-          (for i 0 c.count
-            (body
-              (set! (at marks i) 0)))))
+      (when report (body (start-report c marks)))
       (let checked (window inspection 0 (len c.decl)))
       (when (not (assemble c checked (window c.relocs 0 0)))
         (body
@@ -7802,23 +7837,7 @@
                               (text o (word c (+ d 1)))))))
 
                       (byte o 10)))))))
-          (when report (body (emit-clauses c)))
-          (let report-end o.used)
-          (for i 0 c.count
-            (body
-              (set! (at c.pc i) 0)))
-
-          (let (mut m) (type u64 1))
-          (while (and (< m c.count) (== (kind c m) Tok.Module))
-            (decreases (- c.count m))
-            (body
-              (when (not (public-view c m))
-                (body
-                  (let _ (exit-group 4))))
-              (set! m (next c m))))
-
-          (when (and report (== p.count 0)) (body (set! o.used report-end)))
-          (return (send-output c))))
+          (return (finish-audit c report (!= p.count 0) false))))
       (return 0)))
 
   (struct Portable (open-record)
@@ -8566,20 +8585,22 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 305120) (heap 60829696) (steps 17778242292542268052))
+    (bounds (stack 305160) (heap 60829696) (steps 17778242292609376342))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (body
+      (let (mut first) (type u64 (- (argc) n)))
+      (let resources (and (== first 4) (equal mode "audit")))
       (let costing (equal mode "cost"))
       (let profiling (and (equal mode "inspect") (equal (argv 2) "--why-slow")))
-      (let inspect (and source-only (not costing) (not profiling)))
+      (let inspect (and source-only (not (or costing profiling resources))))
       (let worker (equal mode "session"))
-      (let checked (or worker profiling costing (equal mode "build")))
+      (let checked (or worker profiling costing resources (equal mode "build")))
       (let (mut state) (type Driver))
       (let c (ref state))
-      (set! c.strict costing)
+      (set! c.strict (or costing resources))
       (set! c.trace (equal mode "trace"))
       (set! c.release (or checked (equal mode "--internal-release") c.trace))
       (set! c.syntax-only (or (equal mode "core") (equal mode "fmt")))
@@ -8594,9 +8615,9 @@
       (when (!= (len view.source) 0)
         (body
           (return (portable-view c tokens table view))))
-      (let (mut first) (type u64 (- (argc) n)))
       (let query (equal mode "inspect"))
-      (let report (or (== first 3) (and query (equal (argv 2) "--why-unproved"))))
+      (let report
+        (or resources (== first 3) (and query (equal (argv 2) "--why-unproved"))))
       (set! c.strict-audit (and report (equal (argv 2) "--strict")))
       (let (mut stop) (type u64 (argc)))
       (when (not source-only)
@@ -8768,9 +8789,12 @@
       (when worker (body (return (serve state tokens table first stop memory))))
       (when (not (load-inputs c tokens table p first count)) (body (return 3)))
       (when c.caching (body (set! c.memo (window c.memo 0 c.file-count))))
-      (when c.templates (body (instantiate c)))
+      (when c.templates (body (inspect-instances c resources)))
       (when (not (prepare-modules c tokens false)) (body (return 4)))
       (when (and c.release (not c.trace)) (body (select-profile c)))
+      (when resources
+        (body
+          (start-report c (window (view-as u8 tokens) 1572864 262144))))
       (when profiling
         (body
           (set! c.vector-paths (window (view-as u8 tokens) 1572864 262144))))
@@ -8830,6 +8854,7 @@
                   (return 8)))
               (let (mut path) (type (slice u8) "<cost>"))
               (when profiling (body (set! path "<why-slow>")))
+              (when resources (body (set! path "<audit>")))
               (when (not source-only) (body (set! path (argv (+ n 1)))))
               (explain-verify path (window info 0 4))
               (when (and (>= reason 7) (<= reason 10))
@@ -8851,6 +8876,11 @@
                   (argv 3) peaks
                   (window fallback 0 6)
                   (read-le o (- o.used 16) 8)))))
+          (when resources
+            (body
+              (set! o.used 0)
+              (when manifest (body (show-row p o)))
+              (return (finish-audit c true manifest true))))
           (when costing (body (return (cost-report c peaks))))))
       (when c.caching
         (body
@@ -8864,7 +8894,7 @@
       (table (ref Predictor))
       (first u64)) u64
     (uses linux (read table) (write c tokens))
-    (bounds (stack 265120) (steps 2305843009213693952))
+    (bounds (stack 265056) (steps 2305843009213693952))
 
     (body
       (let o c.out)
