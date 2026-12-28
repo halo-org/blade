@@ -354,6 +354,17 @@ def extensions(vm, temp):
          b'(const n u64 0xffffffffffffffff) 1234567890123456\n'
          b'(1234567890123456)\n1234567890123456\n((a 4660 123456789012345 1234567890123456))\n'
          b'(@1234567890123456)\n#t\n(a 1)\n#f\n#t\n')
+    # Direct and higher-order addition share the same tagged operand check.
+    check("""
+        (define add (lambda (x y) (+ x y)))
+        (define apply (lambda (f x y) (f x y)))
+        (print (add 4611686018427387903 -4611686018427387904))
+        (print (+ 7 (apply + -6 41)))
+    """, b'-1\n42\n')
+    errors(vm, source, {
+        'wrong type': ['((lambda (f) (f 1 #f)) +)', '((lambda (x y) (+ x y)) 1 nil)'],
+        'arithmetic error': ['((lambda (f) (f -4611686018427387904 -1)) +)'],
+    })
     # Check every width, including the bytes on either side of the store.
     value = -0x123456789abcdef
     for width in range(9):
