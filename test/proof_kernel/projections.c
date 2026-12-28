@@ -244,6 +244,22 @@ static void indexed(void) {
     }
 }
 
+/* A change in the upper word must still be visible when all low words
+   agree. Keep the three links of the LE chain independently essential. */
+static void wide_indexed(void) {
+    const Word unit = UINT64_C(1) << 32;
+    const Word mid[] = {unit, UINT64_C(1)<<63, UINT64_MAX-unit};
+    for (size_t i=0; i<LENGTH(mid); ++i) {
+        Word m=mid[i], lo=m-unit, hi=m+unit;
+        projection(RETURN_POST,LE,lo,m,m,hi);
+        projection(RETURN_POST,LE,hi,m,m,hi);
+        projection(RETURN_POST,LE,lo,hi,m,hi);
+        projection(RETURN_POST,LE,lo,m,m,lo);
+        projection(RETURN_POST,EQ,m,m,m,m);
+        projection(RETURN_POST,EQ,m,m,hi,m);
+    }
+}
+
 static void corrupt_post(Query q) {
     unsigned site = q.claims[1].site;
     FORGE(claims[1].site,site-1); FORGE(claims[1].path,2);
@@ -296,8 +312,11 @@ static int relation(unsigned op, Word x, Word y) {
 static void guard(unsigned test, unsigned claim, Word constant) {
     Word y = constant ? constant : 1;
     int ok = 1;
-    for (Word x = y-1; x <= y+1; ++x)
+    /* y+1 can be UINT64_MAX. Do not increment the operand past it. */
+    for (unsigned i = 0; i < 3; ++i) {
+        Word x = y-1+i;
         ok &= relation(test,x,y) ^ relation(claim,x,y);
+    }
     Query q = {.mode=GUARD, .length=8, .id=1, .count=24,
                .cert={GATE,6,1,0, GATE,6,2,0, 0,0,0,0, 0,0,0,0,
                       CONFLICT,8,0,0, CONFLICT,0,0,0}};
@@ -339,11 +358,16 @@ int main(int argc, char **argv) {
     projections();
     edges();
     indexed();
+    wide_indexed();
     identities();
     for (unsigned test = EQ; test <= GE; ++test) for (unsigned claim = EQ; claim <= GE; ++claim) {
         guard(test,claim,0);
         guard(test,claim,4096);
+        guard(test,claim,UINT32_MAX);
         guard(test,claim,UINT64_C(1) << 32);
+        guard(test,claim,(UINT64_C(1) << 32) + 1);
+        guard(test,claim,UINT64_C(1) << 63);
+        guard(test,claim,UINT64_MAX-1);
     }
     if (fclose(input) || fclose(output)) return 2;
     const char *names[] = {"extent","direct","guard","identity","indexed"};
@@ -354,5 +378,5 @@ int main(int argc, char **argv) {
         if (!counts[i][1] || counts[i][0] <= forged[i] || (i != EXTENT && !forged[i])) return 1;
     }
     return !(counts[EXTENT][0] + counts[EXTENT][1] == 11231 &&
-             counts[GUARD][1] == 18 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 12);
+             counts[GUARD][1] == 42 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 18);
 }
