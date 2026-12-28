@@ -231,6 +231,56 @@ def shared_returns(vm, directory):
         check('(when (== x 0) (return 0)) ' + '(let _ 0) ' * n + '(return 0)', 0, suffix)
 
 
+def crossing_branches(vm, directory):
+    source, image = directory / 'cross.blade', directory / 'cross'
+
+    def check(body, fallback, status):
+        source.write_text(f"""(module Cross (export main) (import)
+            (fn choose ((x u64)) u64 (uses) (bounds (stack 256) (steps 8192))
+              {body} (return {fallback}))
+            (fn main () u64 (uses) (bounds (stack 512) (steps 32768))
+              (return (+ (choose 0) (choose 1) (choose 2)))))""")
+        compile_program(vm, [source], image)
+        assert run(image, status=status) == b''
+        return image.read_bytes().rsplit(bytes.fromhex('55 48 89 e5 48 81 ec'), 1)[1][4:]
+
+    # The first JE crosses the second JNE. Shortening JNE moves JE's
+    # destination, not its source. An embedded address freezes both sites,
+    # but a completed inner loop moves intact with the enclosing body.
+    for padding, left, right in [
+            ('(let _ 0)' * 59, '74 07', '75 7e'),
+            ('(let _ 0)' * 60, '74 0b', '0f 85 80 00 00 00'),
+            ('(let _ "fixed")', '0f 84 0b 00 00 00', '0f 85'),
+            ('(for j 0 x (let _ j))', '74 07', '75 2a')]:
+        body = f'(when (or (== x 0) (== x 1)) {padding} (return 5))'
+        code = check(body, 1, 11)
+        assert code.startswith(bytes.fromhex(f'48 83 7d 10 00 {left} 48 83 7d 10 01 {right}'))
+
+    # The second zero return is exactly -128 bytes away after shortening.
+    # One extra byte needs a new epilogue. A crossing OR must still take
+    # the body on either match, not fall through to the nonzero fallback.
+    for padding, edge in [('(let _ 0)' * 55 + '(let _ 256)', '74 80'),
+                          ('(let _ 0)' * 58, '75 06 31 c0 c9 c2 08 00')]:
+        body = f'(when (== x 0) (return 0)) {padding} (when (== x 1) (return 0))'
+        assert bytes.fromhex('48 83 7d 10 01 ' + edge) in check(body, 1, 1)
+    body = '(when (== x 0) (return 0)) (when (or (== x 1) (== x 3)) (return 0))'
+    assert bytes.fromhex('74 07 48 83 7d 10 03 75 02 eb ea') in check(body, 1, 1)
+
+    arm = '(when (== x 0) (return 0)) (when (== x 1) {})'
+    plain = check(arm.format('(return 0)'), 1, 1)
+    assert check(arm.format('(assert true) (return 0) (assert true)'), 1, 1) == plain
+
+    # Each shortened exit moves the backedge but not the loop head.
+    # Exercise both displacement widths for each loop form.
+    for n, exit_op, back in [(54, '73 72', 'eb 84'), (55, '73 77', 'e9 7f ff ff ff')]:
+        padding = '(let _ 0)' * n
+        body = f'(let (mut i) (type u64 0)) (while (< i x) {padding} (set! i (+ i 1)))'
+        for code in (check(body, 'i', 3), check(f'(for i 0 x {padding})', 'x', 3)):
+            assert bytes.fromhex('48 8b 45 f8 48 3b 45') in code
+            assert bytes.fromhex(exit_op) + bytes.fromhex('31 c0') * n + bytes.fromhex(
+                '48 ff 45 f8 ' + back) in code
+
+
 def main(directory):
     vm = build(directory)
     read_exe(vm)
@@ -253,6 +303,7 @@ def main(directory):
     guards(vm, directory)
     shared_guards(vm, directory)
     shared_returns(vm, directory)
+    crossing_branches(vm, directory)
     frame_tests(vm, directory)
     frame_arithmetic(vm, directory)
     windows = directory / 'windows.blade'
