@@ -7,6 +7,7 @@
 #include "numbers.h"
 #include "draws.h"
 #include "sequences.h"
+#include "octets.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -432,6 +433,19 @@ static void sequences_cases(void) {
     check(seq_indexed(data, 4, 1) == 19 && seq_select(data, 4, 1, 5) == 11, "sequence folds");
 }
 
+static void octets_cases(void) {
+    uint32_t x;
+    check(read_scalar(TEXT("!\xf4\x8f\xbf\xbf"), 1, &x) == 4 && x == 0x10ffff, "largest scalar");
+    check(!read_scalar(TEXT("\xf4\x90\x80\x80"), 0, &x) && !x, "scalar above limit");
+    check(!read_scalar(TEXT("\xed\xa0\x80"), 0, &x) && !x, "surrogate");
+    check(!read_scalar(TEXT("\xe0\x9f\xbf"), 0, &x) && !x, "overlong encoding");
+    check(!read_scalar(TEXT("\xc2"), 0, &x) && !x, "short scalar");
+    check(compare_bytes(TEXT("abc"), TEXT("a")) == 2, "prefix length difference");
+    check(affix(TEXT("abc"), TEXT("bc"), 1) && !affix(TEXT("abc"), TEXT("bc"), 0), "suffix");
+    uint8_t dst[3] = {1, 2, 3};
+    check(!copy_bytes(dst, 2, TEXT("abc")) && dst[0] == 1, "short copy leaves output alone");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -453,4 +467,5 @@ void test_kernels(void) {
     numbers_cases();
     draws_cases();
     sequences_cases();
+    octets_cases();
 }

@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 189 workloads once without pinning or printing
+The first command checks 204 workloads once without pinning or printing
 times. The second also measures performance on CPU 5 using `taskset`. Set
 `CPU` to another allowed CPU number if needed. Pinning must succeed.
 
@@ -57,6 +57,7 @@ on fixed inputs from collapsing into one operation.
 | [numbers](numbers.blade) | Integer parsing, overflow boundaries, formatting, short buffers and round trips |
 | [draws](draws.blade) | Seeded generation of integers, byte slices, sorted samples, actions and chunk plans |
 | [sequences](sequences.blade) | Sequence searches, predicates, extrema, folds, mapping, filtering and ordering |
+| [octets](octets.blade) | Short hex and Base64 inputs, padding errors, UTF-8 scalar boundaries and byte operations |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -109,6 +110,10 @@ reader handles the client preface, SETTINGS and split DATA and HEADERS
 frames. The control writer checks stream continuity and credit overflow.
 CIDR parsing uses the system `inet_pton` for the address and C code for
 prefix masking and route lookup.
+
+The integer reader accepts mixed-case hex. The byte decoder accepts only
+lowercase hex. `hex-short` and `base64-short` each count a complete encode
+and decode of 0 to 64 bytes as one operation.
 
 The [rate limiter](../../../examples/rate_limiter/quota.blade) handles
 two tenants at 125 ms intervals. The C reference tracks each tenant's
