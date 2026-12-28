@@ -62,6 +62,10 @@
 ; Shared exits are pairs of sites. Update both unresolved jumps and call
 ; fixups in the moved suffix; neither list visits older positions.
 (define pending nil) (define frozen 0)
+; A return can target a nearby epilogue in the same function. Zero
+; returns can also share the preceding XOR. Both sites move with the
+; suffix when a branch shrinks. A function cannot reach PC 0 by rel8.
+(define ret-pc 0) (define zero-pc 0)
 (define freeze (lambda () (set! pending nil) (set! frozen pc)))
 (define jump (lambda (op n)
   (le op (+ n 4)) (set! pending (cons (- pc 4) pending)) pending))
@@ -75,6 +79,8 @@
   (store-le! image (- (+ p 2) n)
     (+ (if (= cc 0xe9) 0xeb (- cc 16)) (* 256 (- pc (+ p 4)))) 2)
   (set! pc (bytes-copy! image (- (+ p 4) n) (bytes-slice image (+ p 4) pc)))
+  (if (> zero-pc p) (set! zero-pc (- zero-pc n)) nil)
+  (if (> ret-pc p) (set! ret-pc (- ret-pc n)) nil)
   (slide pending p n) (slide-calls calls p n) (set! held #f) (set! bool-end #f)))
 (define compact (lambda (p cc)
   (shorten p cc (if (= cc 0xe9) 3 4)))) ; jmp shrinks by 3, Jcc by 4
@@ -1049,11 +1055,24 @@
 (define cleanup (lambda (n)
   (set! epilogue (if (if (> n 0) (<= n 65535) #f)
     (pair (+ 0xc2c9 (* n 65536)) 4) '(0xc3c9 2)))))
+; A pending site between the two instructions could change the
+; displacement. Otherwise any shortening moves both or neither.
+(define finish-return (lambda ()
+  (if (if (< (- pc ret-pc) 127) (if (null? pending) #t (< (car pending) ret-pc)) #f)
+    (le (+ 0xeb (* 256 (- ret-pc (+ pc 2)))) 2)
+    (begin (set! ret-pc pc) (packed epilogue)))))
+(define return-zero (lambda ()
+  (if (if (< (- pc zero-pc) 127) (if (null? pending) #t (< (car pending) zero-pc)) #f)
+    (le (+ 0xeb (* 256 (- zero-pc (+ pc 2)))) 2)
+    (begin (set! zero-pc pc) (le 0xc031 2) (finish-return)))))
 (define return-value (lambda (x)
-  (typed result-type x)
-  (if (if (pair? result-type) (aggregate result-type) #f)
-    (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
-  (packed epilogue)))
+  (if (if (= x 'unit) (= result-type 'unit)
+        (if (= x 'false) (= result-type 'bool) (if (= x 0) (= result-type 'u64) #f)))
+    (return-zero)
+    (begin (typed result-type x)
+      (if (if (pair? result-type) (aggregate result-type) #f)
+        (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
+      (finish-return)))))
 (define else-body (lambda (x no end) (rel no) (block (fourth x)) (rel end)))
 (define branch-body (lambda (x no)
   (if (= (car x) 'when) (begin (sequence (cdr (cdr x))) (rel no))
@@ -1144,13 +1163,14 @@
     (begin (set! base (params (cdr xs) base))
       (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
 (define emit-body (lambda (result size)
-  (if (body (cdr result) #f #t) nil (begin (le 0xc031 2) (packed epilogue)))
+  (if (body (cdr result) #f #t) nil (return-zero))
   (patch size frame-size)
   ; Only the signature is needed for later calls. Drop the lowered body
   ; so a collection does not copy it along with the remaining syntax.
   (set-cdr! result nil)))
 (define emit-function (lambda (item d)
   (set! active (car item)) (set! env nil) (set! frame-size 0) (set! bounds-site #f)
+  (set! ret-pc 0) (set! zero-pc 0)
   (set! addresses (bind item pc addresses))
   (set! d (cdr (cdr d))) ; skip the function head and name
   (set! result-type (car (cdr d)))
