@@ -1,4 +1,6 @@
 #include "reference.h"
+#include "wire.h"
+#include "collections.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -65,8 +67,126 @@ static void crypto(void) {
           !memcmp(expected, tag, 16), "chacha20-poly1305 vector");
 }
 
+static void frames(void) {
+    uint8_t wire[256], part[256], data[127], out[127];
+    const char *get = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    uint64_t hash = 1;
+    check(http_read((const uint8_t *)get, strlen(get), &hash) &&
+          hash == fold(fold(fold(1, 16), 12), 2), "HTTP lines");
+    check(!http_read(TEXT("GET / HTTP/1.1\r\n\r\n"), &hash), "missing Host");
+    const char *chunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    size_t n = http_write(wire, sizeof wire, 1, 1, TEXT("abc"));
+    check(n == strlen(chunk) && !memcmp(wire, chunk, n), "chunked response");
+    check(!http_write(wire, n - 1, 1, 1, TEXT("abc")), "short HTTP buffer");
+
+    for (unsigned i = 0; i < sizeof data; ++i) data[i] = 'a' + i%26;
+    n = ws_write(wire, sizeof wire, 0, 0, 0x01020304, data, sizeof data);
+    check(n == sizeof data + 8 && wire[1] == 254 && wire[8] == ('a' ^ 1), "masked frame");
+    for (size_t split = 0; split <= n; ++split) {
+        check(ws_write(part, split, 0, 0, 0x01020304, data, sizeof data) == split &&
+              ws_write(part + split, n - split, split, 0, 0x01020304, data, sizeof data) == n - split &&
+              !memcmp(part, wire, n), "WebSocket write resumption");
+    }
+    wire[0] = 0x81;
+    check(ws_text(wire, n, 1, out, sizeof out) == sizeof data && !memcmp(out, data, sizeof data),
+          "WebSocket text decode");
+    check(!ws_text(wire, n - 1, 1, out, sizeof out) && !ws_text(wire, n, 0, out, sizeof out),
+          "WebSocket length and mask");
+    wire[8] = 0xff;
+    check(!ws_text(wire, n, 1, out, sizeof out), "WebSocket malformed UTF-8");
+
+    struct h2 r = {0};
+    n = h2_write(wire, sizeof wire, 0, 0, NULL, 0);
+    check(n == 33 && h2_read(&r, wire, n, out, sizeof out) == 1, "HTTP/2 preface");
+    n = h2_write(wire, sizeof wire, 3, 0, data, sizeof data);
+    check(n == sizeof data + 9, "HTTP/2 data");
+    for (size_t i = 1; i < n; ++i) {
+        memset(out, 0, sizeof out);
+        check(h2_read(&r, wire, i, out, sizeof out) == 0 &&
+              h2_read(&r, wire + i, n - i, out, sizeof out) == 1 &&
+              !memcmp(data, out, sizeof data), "HTTP/2 data reassembly");
+        check(!h2_credit(&r, 126, 127) && h2_credit(&r, 127, 127), "HTTP/2 window");
+    }
+    wire[5] |= 128;
+    check(h2_read(&r, wire, n, out, sizeof out) < 0, "HTTP/2 invalid stream");
+}
+
+static void routing(void) {
+    struct route routes[3] = {0};
+    struct address ip;
+    check(parse_network("0.0.0.0/0", &routes[0].network) &&
+          parse_network("10.0.9.19/16", &routes[1].network) &&
+          parse_network("10.0.9.255/24", &routes[2].network), "IPv4 networks");
+    for (unsigned i = 0; i < 3; ++i) routes[i].value = i + 1;
+    check(parse_network("10.0.9.1/32", &ip) && lookup(routes, 3, ip).value == 3,
+          "longest matching prefix");
+    check(parse_network("::ffff:192.0.2.1/120", &ip) && ip.hi == 0 &&
+          ip.lo == UINT64_C(0xffffc0000200) && !lookup(routes, 3, ip).value, "IPv6 network");
+    check(parse_network("ffff::/0", &ip) && !ip.hi && !ip.lo, "IPv6 default");
+    check(!parse_network("::/129", &ip) && !parse_network("192.0.2.1/33", &ip), "CIDR widths");
+    struct dns_answer a;
+    const uint8_t record[] = {1,'x',0,0,1,0,1,0,1,2,3,0,4,203,0,113,1};
+    check(dns_read(record, sizeof record, &a) && a.size == 3 && a.owner[1] == 'x' &&
+          a.ttl == 0x10203 && a.address[2] == 113, "A record");
+    for (size_t i = 0; i < sizeof record; ++i) check(!dns_read(record, i, &a), "short A record");
+}
+
+static void documents(void) {
+    check(cbor_valid(TEXT("\xa1\x61x\x82\x01\x18\x20")), "nested CBOR");
+    check(!cbor_valid(TEXT("\x81")) && !cbor_valid(TEXT("\x18\x17")) &&
+          !cbor_valid(TEXT("\x61\xff")) && !cbor_valid(TEXT("\x00\x01")), "malformed CBOR");
+    uint8_t out[128];
+    const char *html = "<a href=\"a&amp;b&quot;&#39;\">&lt;&gt;&amp;\"</a>";
+    size_t n = html_link("a&b\"'", TEXT("<>&\""), out, sizeof out);
+    check(n == strlen(html) && !memcmp(html, out, n), "HTML text vs attributes");
+    check(!html_link("a&b\"'", TEXT("<>&\""), out, n - 1), "short HTML buffer");
+    struct uri u;
+    check(uri_path("https://x:80/a/.././b%7E?q", &u) && u.port == 80 && u.used == 5 &&
+          !memcmp(u.encoded, "%2Fb~", 5) && u.length == 3 && !memcmp(u.decoded, "/b~", 3), "URI path");
+    check(!uri_path("https://x:80/%2f", &u) && !uri_path("https://x:80/%", &u), "bad path escape");
+}
+
+static void collections(void) {
+    struct tree t;
+    tree_init(&t);
+    struct entry row, all[128];
+    for (unsigned i = 0; i < 128; ++i) check(tree_insert(&t, (struct entry){i, i+10}), "tree fill");
+    check(!tree_insert(&t, (struct entry){128, 1}) && tree_insert(&t, (struct entry){16, 7}) &&
+          tree_find(&t, 16, &row) && row.value == 7, "upsert at capacity");
+    for (unsigned i = 0; i < 128; ++i) {
+        unsigned key = (i*31) & 127;
+        check(tree_remove(&t, key) && !tree_remove(&t, key), "tree erase");
+        size_t n = tree_range(&t, 0, 127, all, 128);
+        check(n == 127 - i, "tree range size");
+        for (size_t j = 0; j < n; ++j) {
+            check(all[j].key != key && (!j || all[j].key > all[j-1].key), "tree order");
+            check(all[j].value == (all[j].key == 16 ? 7 : all[j].key + 10), "tree values");
+        }
+    }
+    check(!tree_lower_bound(&t, 0, &row), "empty tree");
+    uint8_t buf[3], out[3];
+    struct byte_ring q = {buf, 3, 0, 0};
+    check(ring_push(&q, 42) && ring_pop(&q) == 42 && ring_pop(&q) == -1, "pop empty");
+    check(ring_write(&q, TEXT("abc")) && !ring_push(&q, 1) && ring_peek(&q, 2) == 'c' &&
+          ring_read(&q, out, 3) && !memcmp(out, "abc", 3), "wrapped ring");
+    struct timers timers;
+    timers_init(&timers);
+    uint64_t a = schedule(&timers, 5, 1), tag;
+    check(a && schedule(&timers, 5, 2) && cancel_timer(&timers, a) &&
+          schedule(&timers, 5, 3) && !cancel_timer(&timers, a), "stale timer handle");
+    check(!pop_due(&timers, 4, &tag) && pop_due(&timers, 5, &tag) && tag == 2 &&
+          pop_due(&timers, 5, &tag) && tag == 3 && !pop_due(&timers, 5, &tag), "stable timers");
+    uint64_t mask = UINT64_MAX;
+    check(slab_alloc(&mask) == 64 && slab_free(&mask, 63) && !slab_free(&mask, 63) &&
+          slab_alloc(&mask) == 63, "last slab page");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
     crypto();
+    frames();
+    routing();
+    documents();
+    collections();
 }

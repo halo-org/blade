@@ -31,14 +31,19 @@ check_workspace 'build/stdlib.XXXXXXXX'
 src=bench/ref_c/stdlib
 # Keep the driver and kernels separate. Drop the unused 64 MiB canonical
 # benchmark input from the translation unit that shares its SHA-256 code.
-gcc -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
+if ! gcc -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
     -Wl,--gc-sections "$src/main.c" "$src/codecs.c" "$src/crypto.c" "$src/parsers.c" \
-    "$src/tests.c" -o "$d/gcc"
+    "$src/bench_wire.c" "$src/frames.c" "$src/routing.c" "$src/text.c" \
+    "$src/bench_collections.c" "$src/collections.c" "$src/bench_public.c" \
+    "$src/tests.c" -lcrypto -o "$d/gcc"; then
+    die 'C reference build failed. Check GCC and the OpenSSL development headers and libcrypto.'
+fi
 build_control "$bin/blade_rel" "$d/report" "$src/report.blade"
-for suite in parsers crypto_encode crypto; do
+suites='parsers crypto_encode crypto http_ws net_routing codecs collections_extra suite uri_timer pk_crypto'
+for suite in $suites; do
     "$bin/blade_rel" build --std "bench/std/$suite.blade" -o "$d/$suite"
 done
-for suite in report parsers crypto_encode crypto; do
+for suite in report $suites; do
     "$bin/blade1" verify "$d/$suite"
     "$bin/blade_rel" verify "$d/$suite"
 done

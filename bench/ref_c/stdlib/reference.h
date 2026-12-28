@@ -14,6 +14,12 @@ size_t pack(const uint8_t *s, size_t n, uint8_t *out, size_t capacity);
 size_t unpack(const uint8_t *s, size_t n, uint8_t *out, size_t capacity);
 void init_tables(void);
 void test_kernels(void);
+void measure(const char *name, uint64_t units, uint64_t start, uint64_t hash, uint64_t expected);
+void emit_sample(const char *name, uint64_t units, uint64_t elapsed,
+                 uint64_t hash, uint64_t expected);
+void bench_wire(void);
+void bench_collections(void);
+void bench_public(void);
 typedef uint64_t sum_fn(const uint8_t *s, size_t n);
 sum_fn crc32_ieee, crc32c, adler32, fnv1a64;
 typedef int codec(const uint8_t *s, size_t n, uint8_t *out, size_t size);
