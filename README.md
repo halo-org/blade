@@ -243,6 +243,7 @@ exceeded limits stop compilation, even for unused constants.
 
 ```sh
 build/blade_rel audit --strict --std=LinuxHost examples/wc.blade
+build/blade_rel audit --strict --nonfunc --std=LinuxHost examples/wc.blade
 build/blade_rel cost --std=LinuxHost examples/wc.blade
 build/blade_rel verify build/wc
 ```
@@ -291,11 +292,23 @@ not the lifetime of the process. There is no request limit. Send `(quit)`
 or close stdin to stop. An error ends the session with a nonzero exit
 status.
 
-**Resources.** `audit` leaves bounds unproved. `build --nonfunc` checks stack,
-heap and steps, rejecting unknown costs. Heap counts bytes requested, not
-live storage. Steps count work, including calls, not time. This build also
+**Resources.** `build --nonfunc` checks stack, heap and steps, rejecting
+unknown costs. Heap counts bytes requested, not live storage. Steps count
+work, including calls, not time. This build also
 checks struct invariants like the [meter's limit](examples/meter/meter.blade)
 of 100 ticks.
+
+To check bounds alongside contracts, use `audit --status --nonfunc` or
+`audit --strict --nonfunc`. Both run the same checks as `build --nonfunc`
+without writing an executable. Supply a complete native program with an
+exported `main`. A failed resource check stops the audit before it prints
+a report.
+
+The report marks checked limits `[proved]` and counts them in `proved_bounds`,
+separately from functional clauses. For generated effect handlers, the
+compiler infers heap and step costs instead of checking the inherited
+limits. These limits stay `[unproved]`. Without `--nonfunc`,
+all bounds stay `[unproved]`.
 
 Omit `bounds` on a native function to infer all three limits. This enables
 resource checks for the whole build. Explicit limits are ceilings. For
@@ -417,7 +430,8 @@ taking no arguments and returning `u64`.
 To select sources from a manifest, use `--manifest FILE --row NAME`.
 Rows can share a target but have different flags or build modes.
 Use `--all-rows` instead of `--row NAME` with `check` or `audit` to process
-every row in declaration order.
+every row in declaration order. With `audit --status --nonfunc` or
+`audit --strict --nonfunc`, select one x86-64 Linux release row instead.
 
 `inspect` prints one S-expression per module without resolving imports or
 proving contracts. To query a declaration, name it as `Module.name` and
