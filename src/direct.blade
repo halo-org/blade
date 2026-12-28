@@ -7090,9 +7090,27 @@
       (when checked (body (return 3)))
       (return 1)))
 
-  (fn emit-core (params (c (ref Driver)) (checking bool)) bool
+  (fn emit-functions (params (c (ref Driver)) (first u64) (stop u64)) bool
     (uses linux (write c))
-    (bounds (stack 245752) (steps 648518346341351424))
+    (bounds (stack 245688) (steps 612489549322387456))
+
+    (body
+      (let o c.out)
+      (for j first stop
+        (invariant (<= j c.globals))
+        (body
+          (let d (u64 (at c.decl j)))
+          (when (== (at c.nodes d kind) Tok.Fn)
+            (body
+              (function c d)
+              (when (and c.tuned (not o.error)) (body (emit-cold c)))))
+          (when o.error (body (return false)))))
+
+      (return true)))
+
+  (fn emit-core (params (c (ref Driver)) (checking bool) (pages (mut-slice u8))) bool
+    (uses linux (write c pages))
+    (bounds (stack 246568) (steps 648518346341351424))
 
     (body
       (let o c.out)
@@ -7116,16 +7134,11 @@
       (when (pool-strings c)
         (body
           (reset-pool (window c.values 1 (<< 1 StringPoolBits)) (not c.effects))))
-      (for j 0 c.globals
-        (invariant (<= j c.globals))
+      (if (and (!= (len c.tapes) 0) (not c.tuned) (!= (len pages) 0))
         (body
-          (let d (u64 (at c.decl j)))
-          (when (== (at c.nodes d kind) Tok.Fn)
-            (body
-              (function c d)
-              (when (and c.tuned (not o.error)) (body (emit-cold c)))))
-          (when o.error (body (return false)))))
-
+          (when (not (emit-fragments c pages)) (body (return false))))
+        (body
+          (when (not (emit-functions c 0 c.globals)) (body (return false)))))
       (when checking (body (return (not o.error))))
       (for i 0 c.links
         (invariant (<= i c.links))
@@ -7143,8 +7156,9 @@
       (patch o 104 o.used 8)
       (return (not o.error))))
 
-  (fn assemble (params (c (ref Driver)) (checked (mut-slice u64))) bool
-    (uses linux (write c checked))
+  (fn assemble
+    (params (c (ref Driver)) (checked (mut-slice u64)) (pages (mut-slice u8))) bool
+    (uses linux (write c checked pages))
     (bounds (stack 264208) (steps 1224979098644774912))
 
     (body
@@ -7205,11 +7219,11 @@
               (when (== (at c.nodes d flat) 0x40000001) (body (set! (at c.decl j) 0)))))
 
           (set! c.entry (fx-entry c root))))
-      (return (emit-core c checking))))
+      (return (emit-core c checking pages))))
 
   (fn emit-wide (params (c (ref Driver))) bool
     (uses linux (write c))
-    (bounds (stack 245904) (steps 720575940379279360))
+    (bounds (stack 246744) (steps 720575940379279360))
     (spec
       (requires c.tuned (== (len c.relocs) 1048576))
       (ensures (not c.tuned)))
@@ -7232,7 +7246,7 @@
 
       (let memo c.memo)
       (set! c.memo (window memo 0 0))
-      (let emitted (emit-core c false))
+      (let emitted (emit-core c false (window c.relocs 0 0)))
       (set! c.memo memo)
       (return emitted)))
 
@@ -7246,7 +7260,7 @@
       (report bool)
       (first u64)) u64
     (uses linux (read table) (write c tokens marks p))
-    (bounds (stack 264624) (steps 2131680369521505306))
+    (bounds (stack 264648) (steps 2131680369521505562))
 
     (body
       (let o c.out)
@@ -7273,7 +7287,7 @@
             (body
               (set! (at marks i) 0)))))
       (let checked (window inspection 0 (len c.decl)))
-      (when (not (assemble c checked))
+      (when (not (assemble c checked (window c.relocs 0 0)))
         (body
           (when o.error
             (body
@@ -7402,7 +7416,7 @@
       (table (ref Predictor))
       (view (ref Portable))) u64
     (uses linux (read table) (write c tokens view))
-    (bounds (stack 264592) (steps 2305843009213693952))
+    (bounds (stack 264616) (steps 2305843009213693952))
 
     (body
       (set! c.buffered true)
@@ -7445,7 +7459,9 @@
 
       (when c.templates (body (instantiate c)))
       (when (not (prepare-modules c tokens false)) (body (return 4)))
-      (when (not (assemble c (window c.scratch 0 4096))) (body (return 4)))
+      (when (not (assemble c (window c.scratch 0 4096) (window c.relocs 0 0)))
+        (body
+          (return 4)))
       (for j 0 c.globals
         (body
           (let d (at c.decl j))
@@ -7517,6 +7533,12 @@
     (count u64)
     (peak u64)
     (marker u64)
+    (globals u64)
+    (entry u64)
+    (unit-name u64)
+    (exclusive u64)
+    (process-args bool)
+    (matches bool)
     (effects bool)
     (folding bool)
     (same bool))
@@ -7527,9 +7549,13 @@
     (fresh (mut-slice Node))
     (tapes (mut-slice ProofTape))
     (trees (mut-slice SavedTree))
+    (pages (mut-slice u8))
+    (profile u64)
     (moving bool)
+    (indexed bool)
+    (retained u64)
     (prior-count u64)
-    (budget u64)
+    (audited bool)
     (seen bool)
     (changed bool))
 
@@ -7553,13 +7579,173 @@
 
       (return unit)))
 
-  (fn reset-workspace (params (c (ref Driver)) (count u64)) unit
-    (uses (write c))
-    (bounds (stack 1280) (steps 1099511627776))
+  (struct Fragment
+    (end u64)
+    (globals u64)
+    (links u64)
+    (sites u64)
+    (strings u64))
+
+  (struct PooledString
+    (bucket u32)
+    (node u32)
+    (address u32))
+
+  (fn new-strings (params (c (ref Driver)) (first u64)) bool
+    (uses (read c))
+    (bounds (stack 72) (steps 33554432))
 
     (body
-      (erase-bytes (view-as u8 c.names))
-      (erase-bytes (view-as u8 (window c.symbol 0 count)))
+      (let sites (view-as u32 c.relocs))
+      (for j first c.sites
+        (body
+          (when (== (& (at sites j) 15) 7) (body (return true)))))
+
+      (return false)))
+
+  (fn emit-fragments (params (c (ref Driver)) (pages (mut-slice u8))) bool
+    (uses linux (write c pages))
+    (bounds (stack 246464) (steps 630503947831869440))
+
+    (body
+      (let code (window pages 0 1048576))
+      (let sites (window pages 1048576 1048576))
+      (let calls (view-as Fixup (window pages 2097152 1048576)))
+      (let pcs (view-as u64 (window pages 3145728 32768)))
+      (let frames (view-as Fragment (window pages 3178496 4096)))
+      (let strings (view-as PooledString (window pages 3182592 487424)))
+      (let o c.out)
+      (let (mut i) (type u64 0))
+      (let (mut start) (type u64 0))
+      (let (mut entries) (type u64 0))
+      (while (and (< i c.file-count) (at c.tapes i reuse) (!= (at frames i end) 0))
+        (decreases (- c.file-count i))
+        (body
+          (set! i (+ i 1))))
+
+      (when (!= i 0)
+        (body
+          (let prefix (at frames (- i 1)))
+          (set! start prefix.globals)
+          (set! entries prefix.strings)
+          (copy-snapshot o.data code prefix.end)
+          (set! o.used prefix.end)
+          (copy-snapshot c.relocs sites (* prefix.sites 4))
+          (set! c.sites prefix.sites)
+          (for j 0 start
+            (body
+              (let d (at c.decl j))
+              (when (== (kind c d) Tok.Fn) (body (set! (at c.pc d) (at pcs j))))))
+
+          (for j 0 prefix.links
+            (body
+              (let f (at calls j))
+              (let root (at c.files (>> f.dest 32) root))
+              (set! (at c.calls j) (Fixup f.atpc (+ root (u32 f.dest))))))
+
+          (set! c.links prefix.links)
+          (for j 0 entries
+            (body
+              (let item (at strings j))
+              (let row (ref (at c.values item.bucket)))
+              (set! row.lo item.node)
+              (set! row.hi item.address)))))
+      (let (mut storable) (type bool true))
+      (let (mut saved) (type u64 0))
+      (for file i c.file-count
+        (body
+          (let tape (ref (at c.tapes file)))
+          (when tape.reuse
+            (body
+              (set! tape.used tape.emission)
+              (set! tape.boundary tape.emission)
+              (set! tape.reuse false)))
+          (set! tape.emission tape.used)
+          (let begin o.used)
+          (let link c.links)
+          (let last-site c.sites)
+          (let root (at c.files file root))
+          (let (mut end) (type u64 start))
+          (while (and (< end c.globals) (== (owner c (at c.decl end)) root))
+            (decreases (- c.globals end))
+            (body
+              (set! end (+ end 1))))
+
+          (when (not (emit-functions c start end)) (body (return false)))
+          (let frame (ref (at frames file)))
+          (set! frame.end 0)
+          (when (or (> o.used (len code)) (not tape.complete))
+            (body
+              (set! storable false)))
+          (when (and storable (new-strings c last-site))
+            (body
+              (for bucket 1 (+ 1 (<< (u64 1) StringPoolBits))
+                (body
+                  (let row (ref (at c.values bucket)))
+                  (when (and (!= row.lo 0) (>= row.hi (+ 0x400000 begin)))
+                    (body
+                      (if (< entries (len strings))
+                        (body
+                          (set!
+                            (at strings entries)
+                            (PooledString (u32 bucket) (u32 row.lo) (u32 row.hi)))
+                          (set! entries (+ entries 1)))
+                        (body
+                          (set! storable false)))))))))
+          (when storable
+            (body
+              (set! saved (+ file 1))
+              (for j link c.links
+                (body
+                  (let f (at c.calls j))
+                  (let m (owner c f.dest))
+                  (let dest (| (- f.dest m) (<< (u64 (at c.visibility m)) 32)))
+                  (set! (at calls j) (Fixup f.atpc dest))))
+
+              (for j start end
+                (body
+                  (set! (at pcs j) (at c.pc (at c.decl j)))))
+
+              (set!
+                (at frames file)
+                (Fragment o.used end c.links (u64 c.sites) entries))))
+          (set! start end)))
+
+      (when (!= saved 0)
+        (body
+          (let prefix (at frames (- saved 1)))
+          (copy-snapshot code o.data prefix.end)
+          (copy-snapshot sites c.relocs (* prefix.sites 4))))
+      (return (== start c.globals))))
+
+  (fn reset-workspace (params (c (ref Driver)) (r (ref Revision))) unit
+    (uses (write c r))
+    (bounds (stack 1320) (steps 1099511627776))
+
+    (body
+      (let count r.prior-count)
+      (let (mut cut) (type u64 0))
+      (set! r.retained 0)
+      (when r.indexed
+        (body
+          (while (and (< r.retained (len r.trees)) (at r.trees r.retained same))
+            (decreases (- (len r.trees) r.retained))
+            (body
+              (let tree (ref (at r.trees r.retained)))
+              (set! cut (+ tree.root tree.count))
+              (set! r.retained (+ r.retained 1))))))
+      (when (< cut 4096)
+        (body
+          (set! cut 0)
+          (set! r.retained 0)))
+      (if (== cut 0)
+        (body
+          (erase-bytes (view-as u8 c.names)))
+        (body
+          (for i 0 (len c.names)
+            (body
+              (when (>= (at c.names i id) cut) (body (set! (at c.names i id) 0)))))))
+      (erase-bytes (view-as u8 (window c.symbol cut (- count cut))))
       (erase-bytes (view-as u8 (window c.binding 0 count)))
       (erase-bytes (view-as u8 (window c.pc 0 count)))
       (erase-bytes (view-as u8 (window c.values 0 count)))
@@ -7664,7 +7850,7 @@
       (table (ref Predictor))
       (r (ref Revision))) bool
     (uses linux (read table) (write c tokens r))
-    (bounds (stack 20696) (steps 4503599627370496))
+    (bounds (stack 20720) (steps 4503599627370496))
 
     (body
       (let idx c.file-count)
@@ -7683,7 +7869,22 @@
           (copy-snapshot (view-as u8 (window c.nodes start tree.count)) old (len old))
           (set! c.count (+ start tree.count))
           (set! c.size row.end)
-          (set! c.file-count (+ idx 1)))
+          (set! c.file-count (+ idx 1))
+          (when (< idx r.retained)
+            (body
+              (for i start c.count
+                (body
+                  (let node (ref (at c.nodes i)))
+                  (set! node.start (+ base node.start))
+                  (set! node.end (+ start node.end))))
+
+              (set! c.globals tree.globals)
+              (set! c.entry tree.entry)
+              (set! c.unit-name tree.unit-name)
+              (set! c.process-args tree.process-args)
+              (set! c.exclusive-modules tree.exclusive)
+              (set! c.matches tree.matches)
+              (return true))))
         (body
           (let effects c.effects)
           (let folding c.folding)
@@ -7719,17 +7920,14 @@
             (view-as u8 (window dst start size)) local-tree
             (len local-tree))))
       (index-module c start base)
-      (return (declare-file c start))))
-
-  (const SessionSteps u64 17400000000000000000)
-
-  (const RequestSteps u64 576500000000000000)
-
-  (const RevisionSteps u64 1820000000000000000)
-
-  (const TuneSteps u64 576460752303423488)
-
-  (const ExtraSteps u64 720575940379279360)
+      (when (not (declare-file c start)) (body (return false)))
+      (set! tree.globals c.globals)
+      (set! tree.entry c.entry)
+      (set! tree.unit-name c.unit-name)
+      (set! tree.process-args c.process-args)
+      (set! tree.exclusive c.exclusive-modules)
+      (set! tree.matches c.matches)
+      (return true)))
 
   (fn rebuild
     (params
@@ -7740,7 +7938,7 @@
       (count u64)
       (work (mut-slice u8))) u64
     (uses linux (read table) (write c r tokens work))
-    (bounds (stack 264496) (steps 4035225266123964416))
+    (bounds (stack 264528) (steps 4035225266123964416))
 
     (body
       (set! c.out.used 0)
@@ -7757,6 +7955,7 @@
           (set! r.fresh old)
           (set! r.moving false)))
       (set! r.seen true)
+      (set! r.indexed (not (or c.effects c.templates c.folding)))
       (when c.templates (body (instantiate c)))
       (when (not (prepare-modules c tokens false)) (body (return 4)))
       (select-profile c)
@@ -7774,40 +7973,74 @@
             (body
               (set! (at r.tapes i complete) false))))
         (body
+          (let profile
+            (+
+              (u64 (cache-profile c true))
+              (* 16 (u64 c.matches))
+              (* 32 (u64 c.process-args))))
           (let (mut dirty) (type u64 0))
           (for i 0 count
             (body
-              (when (not (at r.trees i same))
+              (set! (at r.tapes i archive) (not c.tuned))
+              (when (or (!= r.profile profile) (not (at r.trees i same)))
                 (body
                   (set! dirty (| dirty (<< (u64 1) i)))))))
 
+          (set! r.profile profile)
           (set! c.tapes r.tapes)
           (begin-tapes c.tapes c.import-masks dirty)))
-      (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
+      (set! (at (view-as u64 c.relocs) 0) 0)
+      (when (not (assemble c (window c.scratch 0 0) r.pages)) (body (return 4)))
       (let o c.out)
-      (when c.tuned
+      (set! r.audited (and c.tuned (audit-native (window o.data 0 o.used) work)))
+      (when (and c.tuned (not r.audited))
         (body
-          (when (< r.budget TuneSteps) (body (return 10)))
-          (set! r.budget (- r.budget TuneSteps))
-          (when (not (audit-native (window o.data 0 o.used) work))
-            (body
-              (when (< r.budget ExtraSteps) (body (return 10)))
-              (set! r.budget (- r.budget ExtraSteps))
-              (when (not (emit-wide c)) (body (return 4)))))))
+          (when (not (emit-wide c)) (body (return 4)))))
       (when c.inferred
         (body
-          (when (< r.budget ExtraSteps) (body (return 10)))
-          (set! r.budget (- r.budget ExtraSteps))
+          (set! r.audited false)
           (let peaks (view-as StackPeak (window (view-as u8 c.values) 2424832 65536)))
           (when (not (infer-stacks c work peaks)) (body (return 8)))))
       (return 0)))
 
-  (fn restart-session (params) u64
-    (uses linux (trust Session.linux-io))
-    (bounds (stack 112) (steps 536870912))
+  (fn publish-revision
+    (params
+      (c (ref Driver))
+      (r (ref Revision))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (first u64)
+      (stop u64)
+      (work (mut-slice u8))) u64
+    (uses linux (trust Session.linux-io) (read table) (write c r tokens work))
+    (bounds (stack 264672) (steps 4611691516790833288))
 
     (body
-      (when (!= (write-all 1 "(restart)\n") 0) (body (return 2)))
+      (let o c.out)
+      (when (not (refresh-inputs c r first stop)) (body (return 3)))
+      (let (mut reply) (type (slice u8) "(ok unchanged)\n"))
+      (when r.changed
+        (body
+          (set! reply "(ok rebuilt)\n")
+          (when r.seen (body (reset-workspace c r)))
+          (let status (rebuild c r tokens table (- stop first) work))
+          (when (!= status 0) (body (return status)))
+          (set! r.prior-count c.count)
+          (let (mut spill) (type u64 (+ 1 (<< 1 StringPoolBits))))
+          (when (> o.used 65536) (body (set! spill 32768)))
+          (when (< c.count spill) (body (set! r.prior-count spill)))
+          (when (or c.inferred c.templates c.effects c.folding)
+            (body
+              (set! r.prior-count (len c.values))))))
+      (when
+        (not
+          (or (and r.changed r.audited) (audit-native (window o.data 0 o.used) work)))
+        (body
+          (diag-header 8 "session native verification failed")
+          (return 8)))
+      (let err (save (argv (+ stop 1)) o 493 "could not write output file"))
+      (when (!= err 0) (body (return err)))
+      (when (!= (write-all 1 reply) 0) (body (return 2)))
       (return 0)))
 
   (fn serve
@@ -7819,7 +8052,7 @@
       (stop u64)
       (memory (mut-slice u8))) u64
     (uses linux (trust Session.linux-io) (read table) (write tokens memory seed))
-    (bounds (stack 265848) (heap 0) (steps 17500000000000000000))
+    (bounds (stack 265976) (heap 0) (steps 4611691521085810204))
 
     (body
       (let (mut prior) (type Revision))
@@ -7827,20 +8060,18 @@
       (set! r.source (window memory 0 2097152))
       (set! r.prior (view-as Node (window memory 2097152 5242880)))
       (set! r.fresh (view-as Node (window memory 7340032 5242880)))
-      (set! r.trees (view-as SavedTree (window memory 12582912 4096)))
       (let count (- stop first))
-      (set! r.tapes (window (view-as ProofTape (window memory 15015936 4096)) 0 count))
-      (let storage (view-as u64 (window memory 15020032 16777216)))
-      (let capacity (/ (len storage) 64))
+      (set! r.trees (window (view-as SavedTree (window memory 12582912 8192)) 0 count))
+      (set! r.tapes (window (view-as ProofTape (window memory 15020032 4096)) 0 count))
+      (set! r.pages (window memory 15024128 3670016))
+      (let storage (view-as u64 (window memory 18694144 14860288)))
+      (let capacity (/ (len storage) count))
       (for i 0 count
         (body
           (set! (at r.tapes i words) (window storage (* i capacity) capacity))))
 
-      (let work (window memory 12587008 2424832))
-      (let o seed.out)
-      (let output (argv (+ stop 1)))
-      (set! r.budget SessionSteps)
-      (for request 0 32
+      (let work (window memory 12591104 2424832))
+      (while true
         (body
           (let cmd (read-command))
           (when (== cmd 0) (body (return 0)))
@@ -7848,37 +8079,11 @@
             (body
               (explain-cli "expected (build) or (quit) followed by a newline")
               (return 1)))
-          (when (< r.budget RequestSteps) (body (return (restart-session))))
           (let (mut state) (type Driver seed))
-          (let c (ref state))
-          (when (not (refresh-inputs c r first stop)) (body (return 3)))
-          (set! r.budget (- r.budget RequestSteps))
-          (let (mut reply) (type (slice u8) "(ok unchanged)\n"))
-          (when r.changed
-            (body
-              (when (< r.budget RevisionSteps) (body (return (restart-session))))
-              (set! r.budget (- r.budget RevisionSteps))
-              (set! reply "(ok rebuilt)\n")
-              (when r.seen (body (reset-workspace c r.prior-count)))
-              (let status (rebuild c r tokens table count work))
-              (when (== status 10) (body (return (restart-session))))
-              (when (!= status 0) (body (return status)))
-              (set! r.prior-count c.count)
-              (let (mut spill) (type u64 (+ 1 (<< 1 StringPoolBits))))
-              (when (> o.used 65536) (body (set! spill 32768)))
-              (when (< c.count spill) (body (set! r.prior-count spill)))
-              (when (or c.inferred c.templates c.effects c.folding)
-                (body
-                  (set! r.prior-count (len c.values))))))
-          (when (not (audit-native (window o.data 0 o.used) work))
-            (body
-              (diag-header 8 "session native verification failed")
-              (return 8)))
-          (let err (save output o 493 "could not write output file"))
-          (when (!= err 0) (body (return err)))
-          (when (!= (write-all 1 reply) 0) (body (return 2)))))
+          (let status (publish-revision (ref state) r tokens table first stop work))
+          (when (!= status 0) (body (return status)))))
 
-      (return 9)))
+      (return 0)))
 
   (fn build-core
     (params
@@ -7889,7 +8094,7 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 304496) (heap 60829696) (steps 17778242292540465977))
+    (bounds (stack 304640) (heap 60829696) (steps 17778242292540468061))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
@@ -8118,7 +8323,9 @@
           (index-visibility c
             (window (view-as u8 tokens) 0 262144)
             (view-as u64 (window (view-as u8 tokens) 1310720 512)))))
-      (when (not (assemble c (window c.scratch 0 0))) (body (return 4)))
+      (when (not (assemble c (window c.scratch 0 0) (window c.relocs 0 0)))
+        (body
+          (return 4)))
       (when (or checked c.inferred)
         (body
           (let workspace (view-as u8 c.values))
@@ -8184,7 +8391,7 @@
       (table (ref Predictor))
       (first u64)) u64
     (uses linux (read table) (write c tokens))
-    (bounds (stack 265096) (steps 2305843009213693952))
+    (bounds (stack 265120) (steps 2305843009213693952))
 
     (body
       (let o c.out)
