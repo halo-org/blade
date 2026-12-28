@@ -95,6 +95,31 @@
       (when (!= (at t 3 outcome) 10) (body (return false)))
       (return (== (at t 4 outcome) 3))))
 
+  (fn delayed-retry
+    (params (s (mut-slice Choice)) (tmp (mut-slice Choice)) (m (ref Machine))) unit
+    (uses (write s tmp m))
+    (bounds (stack 16384) (steps 20000000000000))
+
+    (body
+      (set! (at s 0) (Choice 0 1 0 41))
+      (set! (at s 1) (Choice 1 1 0 0))
+      (set! (at s 2) (Choice 1 1 1 0))
+      (set! (at s 3) (Choice 0 1 0 42))
+      (set! (at s 4) (Choice 1 4 0 0))
+      (set! (at s 5) (Choice 2 1 0 0))
+      (set! (at s 6) (Choice 2 1 0 0))
+      (set! (at s 7) (Choice 4 1 0 0))
+      (let schedule (window s 0 8))
+      (assert (== (run schedule false m) 0))
+      (assert (== (at m.events 7 ack) 1))
+      (assert (== (run schedule true m) 8))
+      (assert (== (at m.events 7 durable) 1))
+      (assert (== (at m.events 7 ack) 2))
+      (assert (== (shrink schedule tmp m) 8))
+      (assert (== (at s 4 ticks) 1))
+      (assert (minimal schedule tmp m))
+      (return unit)))
+
   (fn same (params (a (slice u64)) (b (slice u64))) bool
     (uses (read a) (read b))
     (bounds (stack 256) (steps 65536))
@@ -213,9 +238,11 @@
 
       (return true)))
 
-  (fn replay (params (text (slice u8)) (s (mut-slice Choice)) (m (ref Machine))) u64
+  (fn replay
+    (params (text (slice u8)) (s (mut-slice Choice)) (m (ref Machine)) (minimize bool))
+    u64
     (uses linux (read text) (write s) (write m))
-    (bounds (stack 8192) (steps 20000000))
+    (bounds (stack 16384) (steps 20000000000000))
 
     (body
       (when (or (== (len text) 0) (> (len text) 20)) (body (return 2)))
@@ -232,6 +259,15 @@
       (when (!= (run s false m) 0) (body (return 41)))
       (let (mut n) (type u64 (run s true m)))
       (when (> n 64) (body (return 42)))
+      (when minimize
+        (body
+          (when (== n 0) (body (return 3)))
+          (let (mut tmp) (type (array Choice 64)))
+          (set! n (shrink (window s 0 n) tmp m))
+          (when (or (== n 0) (> n 64)) (body (return 44)))
+          (let small (window s 0 n))
+          (when (not (minimal small tmp m)) (body (return 45)))
+          (when (!= (run small true m) n) (body (return 46)))))
       (when (== n 0) (body (set! n 64)))
       (when (not (emit s m.events n)) (body (return 43)))
       (return 0)))
@@ -252,9 +288,14 @@
           (when (equal (argv 1) "bench") (body (return (bench s (ref m)))))))
       (when (== (argc) 3)
         (body
-          (when (equal (argv 1) "replay") (body (return (replay (argv 2) s (ref m)))))))
+          (let minimize (equal (argv 1) "shrink"))
+          (when (or minimize (equal (argv 1) "replay"))
+            (body
+              (return (replay (argv 2) s (ref m) minimize))))))
       (when (!= (argc) 1) (body (return 2)))
       (when (not (ownership)) (body (return 3)))
       (when (not (replication s (ref m))) (body (return 4)))
       (let tmp (view-as Choice (mmap 2048)))
+      (when (!= (len tmp) 64) (body (return 1)))
+      (delayed-retry s tmp (ref m))
       (return (check-seeds s tmp (ref m))))))
