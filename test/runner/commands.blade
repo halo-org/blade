@@ -739,6 +739,93 @@
 
     (return unit))
 
+  (fn graph-part ((index u64) (file bool)) (slice u8)
+    (bounds (stack 512) (steps 512))
+
+    (when (== index 0) (return (select file "@/root" "(module Root (export main))")))
+    (when (== index 1) (return (select file "@/inc" "(module Inc (export next))")))
+    (when (== index 2)
+      (return (select file "@/twice" "(module Twice (export double))")))
+    (return (select file "@/seed" "(module Seed (export get))")))
+
+  (fn graph-order
+    ((s (ref Launch)) (t (ref Tally)) (cc (slice u8)) (a u64) (b u64) (c u64)) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let d (- 6 (+ a b c)))
+    (let files
+      (args
+        (args (graph-part a true) (graph-part b true))
+        (args (graph-part c true) (graph-part d true))))
+    (let exports
+      (args
+        (args (graph-part a false) (graph-part b false))
+        (args (graph-part c false) (graph-part d false))))
+    (let inspect (args cc "inspect"))
+    (let left (< (find files "@/inc") (find files "@/twice")))
+    (let callers (select left "Inc.next Twice.double" "Twice.double Inc.next"))
+    (exact-output s
+      (args inspect (args "--callers Seed.get" files))
+      (join "(callers Seed.get " (join callers ")\n")))
+    (for k 0 2
+      (let seed (select (== k 0) "Seed" "Seed.get"))
+      (exact-output s
+        (args inspect (args "--affected" (args seed files)))
+        (join (args "(affected" (args seed exports)) ")\n"))
+      (let branch (select (== k 0) "Inc.next" "Twice.double"))
+      (let earlier (< (find files (graph-part (+ k 1) true)) (find files "@/root")))
+      (let root (graph-part 0 false))
+      (let node (graph-part (+ 1 k) false))
+      (let pair (select earlier (args node root) (args root node)))
+      (exact-output s
+        (args inspect (args "--affected" (args branch files)))
+        (join (args "(affected" (args branch pair)) ")\n")))
+
+    (add-checks t 5)
+    (quiet s (args cc (args "check" files)) 0)
+    (quiet s (args cc (args "core" files)) 0)
+    (add-checks t 2)
+    (let inputs (args "--nonfunc" files))
+    (execute s (args cc (args "audit --status" inputs)) 0)
+    (require s
+      (and
+        (== (len s.errors) 0)
+        (has s.output
+          "proved_clauses=3 unproved_clauses=1 unproved_export_clauses=1 proved_bounds=8 unproved_bounds=0\n"))
+      "reordered audit summary")
+    (let report (join s.output ""))
+    (add-checks t 1)
+    (execute s (args cc (args "audit --strict" inputs)) 6)
+    (require s (same report s.output) "reordered strict audit evidence")
+    (require s
+      (same s.errors (path s (read-file s "@/unproved.err")))
+      "reordered strict audit location")
+    (set! t.controls (+ t.controls 1))
+    (for i 0 2
+      (let mode (select (== i 0) "--internal-dev" "build"))
+      (build-image s (args cc (args mode inputs)) "@/diamond")
+      (quiet s (args cc "verify @/diamond") 0)
+      (quiet s "@/diamond" 124)
+      (add-checks t 2))
+
+    (build-image s (args cc (args "--internal-release" inputs)) "@/raw-diamond")
+    (same-file s "@/diamond" "@/raw-diamond")
+    (add-checks t 1)
+    unit)
+
+  (fn graph-orders ((s (ref Launch)) (t (ref Tally)) (cc (slice u8))) unit
+    (uses linux (write s t) (read cc))
+    (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
+
+    (let before t.checks)
+    (for a 0 4
+      (for b 0 4
+        (for c 0 4
+          (when (and (!= a b) (!= b c) (!= a c)) (graph-order s t cc a b c)))))
+
+    (return (need (== (- t.checks before) (* 24 13)) "diamond input order coverage")))
+
   (fn cli-workflows ((s (ref Launch)) (t (ref Tally))) unit
     (uses linux (write s t))
     (bounds (stack 327680) (heap 2147483648) (steps 18446744073709551615))
@@ -749,6 +836,7 @@
       (format-roundtrips s t cc)
       (module-roundtrips s t cc)
       (workflow-reports s t cc)
+      (graph-orders s t cc)
       (workflow-errors s t cc)
       (cache-workflow s t cc (select (== tier 0) "@/flow-dev/" "@/flow-rel/")))
 
