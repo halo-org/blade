@@ -347,6 +347,56 @@ static int check(unsigned index, Sequence *s, const uint8_t *data)
     return x.defined == STATUS;
 }
 
+/* R13 needs a displacement even for +0; R12 is a real SIB index only
+   with REX.X. Keep a copy of each intermediate for the operand oracle. */
+static void indexed_edges(uint64_t base)
+{
+    static const int disp[] = {-129, -128, -1, 0, 127, 128};
+    static const int imm[] = {INT32_MIN, -129, -128, 127, 128, INT32_MAX};
+    static const int count[] = {0, 1, 31, 32, 63, 64, 65, 255};
+    uint8_t data[PAGE];
+    memset(data, 0xa5, sizeof data);
+    initial.gpr[R13] = base + 512;
+    initial.gpr[R12] = 3;
+    initial.gpr[R10] = 0;
+    for (unsigned w = 8; w <= 32; w *= 2) {
+        uint64_t sign = UINT64_C(1) << (w - 1);
+        for (unsigned i = 0; i < LENGTH(disp); ++i) {
+            unsigned scale = 1u << (i % 4);
+            size_t off = 512 + 3 * scale + disp[i];
+            for (unsigned j = 0; j < LENGTH(imm); ++j) {
+                uint64_t raw = sign - (j & 1), value = (raw ^ sign) - sign;
+                memcpy(data + off, &raw, w / 8);
+                for (unsigned k = 0; k < LENGTH(count); ++k) {
+                    Sequence seq = {0}, *s = &seq;
+                    XCode out = x_init(s->code, sizeof s->code, NULL, 0), *c = &out;
+                    XRM address = xs(X_R13, X_R12, scale, disp[i]);
+                    PUT(MOVSX, x_extend(c, 1, 64, X_R8, w, address));
+                    unsigned bytes = (w == 32 ? 4 : 5) +
+                                     (disp[i] >= -128 && disp[i] < 128 ? 1 : 4);
+                    if (c->n != bytes) fail(i, s, "SIB displacement size");
+                    PUT(MOV, x_alu(c, X_MOV, 64, X_R9, xr(X_R8), 0));
+                    bytes = c->n;
+                    PUT(ADD, x_imm(c, X_ADD, 64, xr(X_R9), imm[j]));
+                    if (c->n - bytes != (imm[j] >= -128 && imm[j] < 128 ? 4u : 7u))
+                        fail(j, s, "sign-extended immediate size");
+                    PUT(MOV, x_alu(c, X_MOV, 64, X_R11, xr(X_R9), 0));
+                    PUT(SAR, x_shift(c, X_SAR, 64, xr(X_R11), count[k]));
+                    PUT(ADC, x_imm(c, X_ADC, 64, xr(X_R10), 0));
+                    s->n = c->n;
+                    uint64_t sum = value + imm[j], n = count[k] % 64;
+                    uint64_t shifted = sum >> 63 ? ~(~sum >> n) : sum >> n;
+                    uint64_t carry = n ? (sum >> (n - 1)) & 1 : sum < value;
+                    if (!check(0, s, data) || actual.gpr[R8] != value ||
+                        actual.gpr[R9] != sum || actual.gpr[R11] != shifted ||
+                        actual.gpr[R10] != carry)
+                        fail(k, s, "indexed extension / add / sar / adc");
+                }
+            }
+        }
+    }
+}
+
 /* Additional fixed, bounded inputs. Do not advance the random suite's seed. */
 static void fixed_cases(uint64_t base)
 {
@@ -410,6 +460,7 @@ static void differential(unsigned count)
     pages[0] = READ | WRITE;
     pages[1] = READ | EXEC;
     fixed_cases(base);
+    indexed_edges(base);
     for (unsigned i = 0; i < count; ++i) {
         Sequence seq = {0};
         uint8_t data[PAGE];
