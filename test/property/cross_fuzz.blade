@@ -42,9 +42,11 @@
 
   (const Flow u64 524288)
 
-  (const Features u64 20)
+  (const Spin u64 1048576)
 
-  (const Full u64 1048575)
+  (const Features u64 21)
+
+  (const Full u64 2097151)
 
   (struct Recipe
     (parts u64)
@@ -718,6 +720,72 @@
 
     (view-as u8 words))
 
+  (fn spin-source ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (let shift (% seed 64))
+    (emit t "(module Spin (export main) (import) (checked-slices) ")
+    (emit t "(struct Cell (n u64)) (struct Pair (left Cell) (right Cell)) ")
+    (emit t "(struct Frame (low Pair) (mid Pair) (high Pair) (value Pair)) ")
+    (emit t "(fn step ((p (mut-ref Pair)) (q (mut-ref Cell))) Pair ")
+    (emit t "(let a p.left) (let b p.right) (let x (+ a.n (<< q.n ")
+    (digits t shift)
+    (emit t "))) (let y (- b.n (>> x ")
+    (digits t (- 63 shift))
+    (emit t "))) (set! p.left (Cell x)) (set! p.right (Cell y)) ")
+    (emit t "(set! q.n (^ q.n x y)) (Pair (Cell (^ q.n y)) (Cell (^ x y)))) ")
+    (emit t "(fn apply ((raw u64)) Frame (let (mut pairs) (type (array Pair 3))) ")
+    (emit t "(set! (at pairs 0) (Pair (Cell 37) (Cell raw))) ")
+    (emit t "(set! (at pairs 1) (Pair (Cell (^ raw ")
+    (digits t seed)
+    (emit t ")) (Cell (- 0xffffffffffffffff raw)))) ")
+    (emit t "(set! (at pairs 2) (Pair (Cell raw) (Cell 83))) ")
+    (emit t "(let ret (step (mut-ref (at pairs 1)) (mut-ref (at pairs ")
+    (emit t (if (enabled seed 64) "2 left" "0 right"))
+    (emit t ")))) (Frame (at pairs 0) (at pairs 1) (at pairs 2) ret)) ")
+    (emit t
+      "(fn main () u64 (uses linux) (bounds (stack 2048) (heap 0) (steps 16384)) ")
+    (emit t "(spec (ensures (== result 0))) (let (mut words) (type (array u64 12))) ")
+    (for i 0 12
+      (emit t "(set! (at words ")
+      (digits t i)
+      (emit t ") ")
+      (digits t (boundary seed i))
+      (emit t ") "))
+
+    (emit t "(let (mut frames) (type (array Frame 12))) ")
+    (emit t "(for i 0 12 (set! (at frames i) (apply (at words i)))) ")
+    (emit t "(let data (window (view-as u8 frames) (if (> (argc) 1) 1 0) 768)) ")
+    (emit t "(assert (== (write 1 data) 768)) 0))")
+    (window t.data 0 t.used))
+
+  (fn spin-model ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 8192) (heap 768) (steps 1073741824))
+
+    (let data (view-as u64 (mmap 768)))
+    (let factor (<< (u64 1) (% seed 64)))
+    (let divisor (<< (u64 1) (- 63 (% seed 64))))
+    (for i 0 12
+      (let raw (boundary seed i))
+      (let x (+ (^ raw seed) (* raw factor)))
+      (let y (- 0xffffffffffffffff (+ raw (/ x divisor))))
+      (let changed (^ raw x y))
+      (let frame (window data (* i 8) 8))
+      (set! (at frame 0) 37)
+      (set! (at frame 1) (if (enabled seed 64) raw changed))
+      (set! (at frame 2) x)
+      (set! (at frame 3) y)
+      (set! (at frame 4) (if (enabled seed 64) changed raw))
+      (set! (at frame 5) 83)
+      (set! (at frame 6) (^ raw x))
+      (set! (at frame 7) (^ x y)))
+
+    (view-as u8 data))
+
   (fn feature-audit ((s (ref Launch)) (file (slice u8)) (with-choices bool)) unit
     (uses linux (write s) (read file))
     (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
@@ -736,27 +804,29 @@
     (require s
       (and (same first s.output) (== (len s.errors) 0)) "feature audit parity"))
 
-  (fn flow-trial ((s (ref Launch)) (seed u64)) unit
+  (fn aggregate-trial ((s (ref Launch)) (seed u64) (spin bool)) unit
     (uses linux (write s))
     (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
 
-    (mark " flow")
-    (save (path s "@/flow.blade") (flow-source seed))
-    (canonical s "@/flow.blade")
-    (let expected (flow-model seed))
+    (mark (if spin " spin" " flow"))
+    (let file (if spin "@/spin.blade" "@/flow.blade"))
+    (let image (if spin "@/spin" "@/flow"))
+    (save (path s file) (if spin (spin-source seed) (flow-source seed)))
+    (canonical s file)
+    (let expected (if spin (spin-model seed) (flow-model seed)))
     (for tier 0 3
       (let mode (feature-mode tier))
       (mark " ")
       (mark mode)
-      (remove (path s "@/flow"))
-      (let source (if (== tier 1) "@/formatted.blade" "@/flow.blade"))
-      (quiet s (args mode (args source "-o @/flow")))
-      (compare-image s "@/flow" expected)
-      (execute s "@/flow trap" 255)
+      (remove (path s image))
+      (let source (if (== tier 1) "@/formatted.blade" file))
+      (quiet s (args mode (args source (args "-o" image))))
+      (compare-image s image expected)
+      (execute s (args image "trap") 255)
       (require s
-        (and (== (len s.output) 0) (== (len s.errors) 0)) "returned window trap"))
+        (and (== (len s.output) 0) (== (len s.errors) 0)) "aggregate window trap"))
 
-    (feature-audit s "@/flow.blade" false))
+    (feature-audit s file false))
 
   (fn feature-trial ((s (ref Launch)) (seed u64) (mask u64)) unit
     (uses linux (write s))
@@ -827,7 +897,8 @@
     (close-peer s peer 0)
     (require s (== (len s.errors) 0) "session diagnostic")
     (feature-trial s seed mask)
-    (when (enabled mask Flow) (flow-trial s seed)))
+    (when (enabled mask Flow) (aggregate-trial s seed false))
+    (when (enabled mask Spin) (aggregate-trial s seed true)))
 
   (fn hex ((value u64)) (slice u8)
     (uses linux)
@@ -855,6 +926,8 @@
     (uses (read log))
     (bounds (stack 4096) (steps 1099511627776))
 
+    (let spin (find log " spin"))
+    (when (< spin (len log)) (return (rest log spin)))
     (let flow (find log " flow"))
     (when (< flow (len log)) (return (rest log flow)))
     log)
@@ -890,6 +963,7 @@
           (save (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
           (let _ (write-line 2 source)))
 
+        (when (enabled mask Spin) (save (path s "@/spin.blade") (spin-source run.seed)))
         (when (enabled mask Flow) (save (path s "@/flow.blade") (flow-source run.seed)))
         (when (enabled mask (| Copies Choices Loans)) (feature-files s run.seed mask))
         (let _ (exit-group 1))))
