@@ -262,10 +262,14 @@
     (AllocateFrame 0xd10003ff)
     (ReleaseFrame 0x910003ff)
     (StoreStackPair 0xa90003e0)
+    (PushStackPair 0xa98003e0)
+    (PopStackPair 0xa8c003e0)
     (StoreStackDoubleword 0xf90003e0)
     (StoreStackVector 0x3d8003e0)
     (StoreStackWord 0xb90003e0)
     (CompareWordImmediate 0x7100001f)
+    (ConditionalCompareEqual 0x7a400806)
+    (ConditionalCompareGreater 0x7a400802)
     (CompareWideRegister 0xeb00001f)
     (SkipTrapConditional 0x54000040)
     (BoundsTrap 0xd4200020)
@@ -707,6 +711,61 @@
 
   (const OrSelect u64 0x1b72)
 
+  (const WasmLessEqualU u64 77)
+
+  (fn compare-chain ((a (ref AState)) (op u64) (end u64)) bool
+    (uses (write a))
+    (bounds (stack 568) (steps 266240))
+
+    (when (or (>= (- op WOp.Equal) 10) (< a.top 2) (>= (+ a.cur 4) end)) (return false))
+    (when (or (!= (at a.ir a.cur) WOp.LocalGet) (>= (at a.ir (+ a.cur 1)) 128))
+      (return false))
+    (let i (- a.top 2))
+    (let left (at a.values i))
+    (let rhs (- (at a.values (+ i 1)) A64Imm))
+    (let home (at a.homes (at a.ir (+ a.cur 1))))
+    (when (or (>= left 31) (>= rhs 4096) (== home 0)) (return false))
+    (let cmp (+ AOp.CompareWordImmediate (<< left 5) (<< rhs 10)))
+    (let cc (- (u64 (at Conditions (- op WOp.EqZero))) 48))
+    (when (== (>> (ir-word a) 16) OrSelect)
+      (put-word a cmp)
+      (put-word a (+ AOp.ConditionalCompareGreater (<< home 5) (<< (^ cc 1) 12)))
+      (set! a.cur (+ a.cur 3))
+      (set! a.branch (+ AOp.BranchConditional 1))
+      (set! a.predicate 0)
+      (set! a.top (+ i 1))
+      (return true))
+    (when (or (>= (+ a.cur 9) end) (> (+ a.top 1) (select-word a.leaf 8 12)))
+      (return false))
+    (let tail (window a.ir (+ a.cur 2) 7))
+    (let start (at tail 1))
+    (let span (at tail 4))
+    (let test (at tail 5))
+    (let join (at tail 6))
+    (when
+      (or
+        (!= (at tail 0) WOp.Const32)
+        (>= start 64)
+        (!= (at tail 2) WOp.Subtract)
+        (!= (at tail 3) WOp.Const32)
+        (>= span 32)
+        (and (!= test WOp.Equal) (!= test WasmLessEqualU))
+        (and (!= join WOp.Or) (!= join WOp.And)))
+      (return false))
+    (let either (== join WOp.Or))
+    (let code
+      (select-word either AOp.ConditionalCompareEqual AOp.ConditionalCompareGreater))
+    (let scratch (+ i 1))
+    (put-word a (+ AOp.SubtractImmediate scratch (<< home 5) (<< (u64 start) 10)))
+    (put-word a cmp)
+    (put-word a (+ code (<< scratch 5) (<< (^ cc (u64 either)) 12) (<< (u64 span) 16)))
+    (set! a.cur (+ a.cur 9))
+    (set! a.top (+ i 1))
+    (set! a.predicate (u8 a.top))
+    (let inverse (select-word (== test WOp.Equal) 1 8))
+    (put-word a (+ AOp.SetCondition (<< inverse 12) (result-register a i)))
+    true)
+
   (fn predicate-code ((a (ref AState)) (i u64) (next u64)) u64
     (uses (write a))
     (bounds (stack 152) (steps 512))
@@ -802,20 +861,35 @@
     (slice u8)
     "0b000000 4b000000 1b007c00 00000000 1ac00800 00000000 00000000 0a000000 2a000000 4a000000 1ac02000 00000000 1ac02400 00000000 1ac02c00")
 
+  (fn frame-edge ((a (ref AState)) (restore bool) (paired bool)) u64
+    (uses (read a))
+    (bounds (stack 72) (steps 128))
+
+    (when (not paired)
+      (when restore (return (+ AOp.ReleaseFrame (<< a.frame 10))))
+      (return (+ AOp.AllocateFrame (<< a.frame 10))))
+    (let offset (>> a.frame 3))
+    (let regs (+ (u64 (at a.saves 0)) (<< (u64 (at a.saves 1)) 10)))
+    (when restore (return (+ AOp.PopStackPair regs (<< offset 15))))
+    (+ AOp.PushStackPair regs (<< (- 128 offset) 15)))
+
   (fn save-registers ((a (ref AState)) (restore bool)) unit
     (uses (write a))
     (bounds (stack 200) (steps 65536))
 
+    (when (== a.frame 0) (return unit))
     (let load (<< (u64 restore) 22))
-    (let n a.saved)
-    (for pair 0 (/ n 2)
+    (let paired (and (>= a.saved 2) (< a.frame 512)))
+    (when (not restore) (put-word a (frame-edge a false paired)))
+    (for pair (u64 paired) (/ a.saved 2)
       (let i (* pair 2))
       (let regs (+ (u64 (at a.saves i)) (<< (u64 (at a.saves (+ i 1))) 10)))
       (put-word a (+ (+ (+ AOp.StoreStackPair load) regs) (<< i 15))))
 
-    (when (!= (% n 2) 0)
-      (let last (at a.saves (- n 1)))
-      (put-word a (+ (+ (+ AOp.StoreStackDoubleword load) last) (<< (- n 1) 10)))))
+    (when (!= (% a.saved 2) 0)
+      (let last (at a.saves (- a.saved 1)))
+      (put-word a (+ (+ (+ AOp.StoreStackDoubleword load) last) (<< (- a.saved 1) 10))))
+    (when restore (put-word a (frame-edge a true paired))))
 
   (fn emit-results ((a (ref AState))) unit
     (uses (write a))
@@ -1080,7 +1154,7 @@
 
   (fn begin-frame ((a (ref AState)) (id u64) (params-n u64) (count u64)) unit
     (uses (write a))
-    (bounds (stack 384) (steps 1048576))
+    (bounds (stack 376) (steps 1048576))
 
     (for i 0 params-n
       (when (and (== id a.entry) (!= (& a.align-mask (u8 (<< 1 i))) 0))
@@ -1102,7 +1176,6 @@
     (when (!= (len a.space) 0)
       (set! (at a.space (+ 4096 id)) a.frame)
       (set! (at a.space (+ 4160 id)) a.frame))
-    (when (!= frame 0) (put-word a (+ AOp.AllocateFrame (<< a.frame 10))))
     (save-registers a false)
     (for i 0 count
       (when (>= (at a.scores i) A64Imm)
@@ -1123,7 +1196,7 @@
 
   (fn lower-body ((a (ref AState)) (id u64)) unit
     (uses (write a))
-    (bounds (stack 992) (steps 17592186044416))
+    (bounds (stack 984) (steps 17592186044416))
 
     (let size (leb32 a false))
     (let end (+ a.cur size))
@@ -1166,7 +1239,8 @@
                 (for j (- a.top 3) (- a.top 1)
                   (when (== (at a.values j) (at a.choices i))
                     (set! (at a.values j) (at a.preloads i)))))))
-          (when (not (shifted-op a wasm-op)) (arm-op a wasm-op))))
+          (when (not (or (compare-chain a wasm-op end) (shifted-op a wasm-op)))
+            (arm-op a wasm-op))))
       (when (== wasm-op WOp.LocalGet)
         (let start (- a.cur 2))
         (when (reverse-pair (window a.ir start (- end start)))
@@ -1186,7 +1260,6 @@
     (when (!= a.top 0) (emit-results a))
     (set! (at a.epilogues id) a.out.used)
     (save-registers a true)
-    (when (!= a.frame 0) (put-word a (+ AOp.ReleaseFrame (<< a.frame 10))))
     (put-word a AOp.ReturnLink))
 
   (fn store-table ((a (ref AState)) (words u64)) unit
@@ -1309,7 +1382,7 @@
 
   (fn emit-linear ((ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 13480) (steps 36028797018963968))
+    (bounds (stack 13472) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
