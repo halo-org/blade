@@ -138,13 +138,22 @@ def check_programs(vm, temp):
         (print cyc) (gc) (print cyc)
     ''', '(a 123 xyz #f)\n#t\n(quote foo)\n(new-symbol)\n'
          '#t\n#t\n#t\n#t\n#t\n#f\nA\n#(#<cycle>)\n#(#<cycle>)\n')
+    # Both indirect cycles return through the same printer. A second
+    # traversal must revisit unmarked nodes, even after collection.
+    check('''(define v (vector 2)) (define p (cons 'head v))
+        (vector-set! v 0 p) (vector-set! v 1 v)
+        (print v) (gc) (print p) (print v)
+        (print (length v)) (print (bytes-len "abc"))
+        (print (emit-byte 90))''',
+          '#((head . #<cycle>) #<cycle>)\n(head . #(#<cycle> #<cycle>))\n'
+          '#((head . #<cycle>) #<cycle>)\n2\n3\nZ#t\n')
     original, copy = temp / 'original', temp / 'copy'
     for data in (bytes(range(256)), b''):
         original.write_bytes(data)
         copy.unlink(missing_ok=True)
         check('''(print (argv 0)) (define data (read-file (argv 1)))
-            (print (length data)) (gc) (write-file (argv 2) data)''',
-              f'{source}\n{len(data)}\n', original, copy)
+            (print (length data)) (gc) (print (write-file (argv 2) data))''',
+              f'{source}\n{len(data)}\n#t\n', original, copy)
         assert copy.read_bytes() == data
     programs, outputs = zip(*arithmetic_cases())
     check('\n'.join(programs), '\n'.join(outputs) + '\n')
