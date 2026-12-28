@@ -35,23 +35,63 @@
 
 ; One flat RX ELF segment. Positions include the 120-byte ELF header.
 (define image #f) (define pc 0) (define trap 0)
-(define le (lambda (n width) (set! pc (store-le! image pc n width))))
-(define byte (lambda (n) (set! pc (store-le! image pc n 1))))
+; Keep the live image small during collection. A primitive write uses at
+; most eight bytes. Grow geometrically, with the same 4 MiB upper bound.
+(define limit (- 1048576 8))
+(define grow (lambda (n)
+  (if (> (+ pc n) (length image))
+    (if (= (length image) 4194304) (error "image too large")
+      (let ((next (make-bytes (* 2 (length image)))))
+        (bytes-copy! next 0 image) (set! image next)
+        (set! limit (- (length next) 8)) (grow n))) nil)))
+(define le (lambda (n width)
+  (if (> pc limit) (grow width) nil) (set! pc (store-le! image pc n width))))
+(define byte (lambda (n) (if (> pc limit) (grow 1) nil) (set! pc (store-le! image pc n 1))))
 (define emit (lambda (xs) (each byte xs)))
-(define dword (lambda (n) (set! pc (store-le! image pc n 4))))
+(define dword (lambda (n) (if (> pc limit) (grow 4) nil) (set! pc (store-le! image pc n 4))))
 (define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
-(define rel (lambda (p dest)
-  (if (pair? p) (begin (rel (car p) dest) (rel (cdr p) dest))
-    (store-le! image p (- dest (+ p 4)) 4))))
-; Write the one- or two-byte branch opcode and its zero rel32 together.
-(define jump (lambda (op n) (set! pc (store-le! image pc op (+ n 4))) (- pc 4)))
-; Guard destinations precede the branch, so pack the signed offset directly.
+; Open forward jumps form a stack. Shorten them inside out, moving
+; already resolved branches with their targets. A crossing edge freezes
+; earlier sites, as do backedges and inline string addresses.
+; A site is the pending-list cell holding the first byte of the rel32.
+; Shared exits are pairs of sites. Update both unresolved jumps and call
+; fixups in the moved suffix; neither list visits older positions.
+(define pending nil) (define frozen 0)
+(define freeze (lambda () (set! pending nil) (set! frozen pc)))
+(define jump (lambda (op n)
+  (le op (+ n 4)) (set! pending (cons (- pc 4) pending)) pending))
+(define slide (lambda (xs p n)
+  (if (if (pair? xs) (> (car xs) p) #f)
+    (begin (set-car! xs (- (car xs) n)) (slide (cdr xs) p n)) nil)))
+(define slide-calls (lambda (xs p n)
+  (if (if (pair? xs) (> (car (car xs)) p) #f)
+    (begin (set-car! (car xs) (- (car (car xs)) n)) (slide-calls (cdr xs) p n)) nil)))
+(define shorten (lambda (p cc n)
+  (store-le! image (- (+ p 2) n)
+    (+ (if (= cc 0xe9) 0xeb (- cc 16)) (* 256 (- pc (+ p 4)))) 2)
+  (set! pc (bytes-copy! image (- (+ p 4) n) (bytes-slice image (+ p 4) pc)))
+  (slide pending p n) (slide-calls calls p n) (set! held #f) (set! bool-end #f)))
+(define compact (lambda (p cc)
+  (shorten p cc (if (= cc 0xe9) 3 4)))) ; jmp shrinks by 3, Jcc by 4
+(define fix (lambda (p site)
+  (if (if (>= p frozen) (< (- pc (+ p 4)) 128) #f)
+    (begin (compact p (bytes-ref image (- p 1)))
+      (if (= site pending) (set! pending (cdr site)) (freeze)))
+    (begin (patch p (- pc (+ p 4))) (freeze)))))
+(define rel (lambda (p)
+  (if (pair? (car p)) (begin (rel (cdr p)) (rel (car p))) (fix (car p) p))))
+(define back (lambda (top)
+  (if (< (- pc top) 127) (le (+ 0xeb (* 256 (- top (+ pc 2)))) 2)
+    (le (+ 0xe9 (* 256 (- top (+ pc 5)))) 5)) (freeze)))
+; Traps use the same deferred rel32 fixups as calls.
+(define trap-target #f)
 (define guard (lambda (cc)
-  (le (+ (+ 15 (* cc 256)) (* 65536 (- trap (+ pc 6)))) 6)))
+  (le (+ 15 (* cc 256)) 6) (set! calls (bind (- pc 4) trap-target calls))))
 (define literal (lambda (n)
   (if (= n 0) (le 0xc031 2)
-    (if (< n 4294967296) (le (+ 0xb8 (* n 256)) 5) (begin (le 0xb848 2) (le n 8)))) 'literal))
+    (if (if (< n 256) (> n 0) #f) (le (+ 0xb0c031 (* n 0x1000000)) 4) ; xor eax,eax; mov al,n
+      (if (< n 4294967296) (le (+ 0xb8 (* n 256)) 5) (begin (le 0xb848 2) (le n 8))))) 'literal))
 (define wide-value (lambda (s)
   (if (= (bytes-ref s 2) 120) (wide-words s 3 16 0 0) (wide-words s 1 10 0 0))))
 (define wide (lambda (words)
@@ -120,7 +160,10 @@
           (if (assq key (exports m))
             (insert public (qualify (second m) key) item) nil)
           (if (= (car d) 'fn)
-            (begin (set! functions (cons item functions))
+            (begin
+              ; After checking uses only the signature and body survive.
+              (set-cdr! (rest3 d) (cons (last d) nil))
+              (set! functions (cons item functions))
               (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)) nil))
       (rest2 (rest2 m)))
     (insert modules (second m) names))))
@@ -163,7 +206,8 @@
 (define find-name (lambda (key) (resolve-slot key (vector-ref resolutions (symbol-slot key)))))
 (define restore-module (lambda (saved value) (set! active saved) value))
 (define in-module (lambda (m f) (restore-module active (begin (set! active m) (f)))))
-(define ref-call (lambda (item) (set! calls (bind (jump 0xe8 1) item calls))))
+(define ref-call (lambda (item)
+  (le 0xe8 5) (set! calls (bind (- pc 4) item calls))))
 
 ; Scalars travel in RAX. Aggregate expressions yield an address. Array and
 ; record storage is inline, slices are {address, count}.
@@ -176,7 +220,7 @@
   (if (pair? t) (assq (car t) '((slice) (mut-slice) (array) (struct) (enum))) #f)))
 (define signed (lambda (t) (assq t '((i8) (i16) (i32) (i64)))))
 (define canonical-item (lambda (item)
-  (if (= (second item) 'type)
+  (if (= (car (cdr item)) 'type)
     (in-module (car item) (lambda () (canonical (third (cdr item))))) (cdr item))))
 (define named-type (lambda (key binding)
   (if binding (canonical-item (cdr binding)) (fail "unknown declaration" key))))
@@ -254,7 +298,7 @@
             (if p (second p) (width (third t)))) (fail "bad type" t)))))))))
 
 ; Opcode tables store little-endian bits and byte count.
-(define packed (lambda (p) (le (car p) (second p))))
+(define packed (lambda (p) (le (car p) (car (cdr p)))))
 ; A load also records the place value of its final ModRM byte.
 (define load-ops '((u8 0xb60f 3 65536) (bool 0xb60f 3 65536) (i8 0xbe0f48 4 0x1000000)
   (u16 0xb70f 3 65536) (i16 0xbf0f48 4 0x1000000) (u32 0x8b 2 256) (f32 0x8b 2 256)
@@ -263,7 +307,7 @@
   (if op (if (= (second op) 0x8b) (le 0xc089 2) ; mov eax,eax
     (le (+ (second op) (* 0xc0 (fourth op))) (third op))) nil))) ; ModRM register form
 ; Only skip a bool cast when the current RAX is already 0 or 1.
-; PC advances monotonically. Even bool loads may be arbitrary bytes.
+; Shortening a branch invalidates the marker. Even bool loads may be arbitrary bytes.
 (define bool-end #f)
 (define test (lambda (t) (if (assq t load-ops) (le 0xc085 2) (le 0xc08548 3)) t))
 (define cast (lambda (t)
@@ -309,12 +353,13 @@
 (define offset (lambda (op n)
   (set! op (+ op (* n 0x1000000)))
   (if (if (< n 128) (>= n -128) #f)
-    (set! pc (store-le! image pc op 4))
-    (set! pc (store-le! image pc (+ op 0x400000) 7)))))
-(define push-slot (lambda (n)
+    (begin (if (> pc limit) (grow 4) nil) (set! pc (store-le! image pc op 4)))
+    (le (+ op 0x400000) 7))))
+(define offset2 (lambda (op n)
+  (set! op (+ op (* n 65536)))
   (if (if (< n 128) (>= n -128) #f)
-    (set! pc (store-le! image pc (+ 0x75ff (* n 65536)) 3))
-    (set! pc (store-le! image pc (+ 0xb5ff (* n 65536)) 6)))))
+    (begin (if (> pc limit) (grow 3) nil) (set! pc (store-le! image pc op 3)))
+    (le (+ op 0x4000) 6))))
 (define frame (lambda (n) (offset 0x458d48 n)))
 ; Zero short blocks directly. For 12 bytes, clear a word and its
 ; four-byte tail. A 16-byte block needs only the first vector store.
@@ -330,7 +375,7 @@
     (frame off)
     (clear-block size (assq size clear-ops))
     off)))
-; A fresh word binding leaves its value in RAX. Invalidate on loop entry as well as emission.
+; A fresh word binding leaves its value in RAX. Reset on code motion or loop entry.
 (define held #f) (define held-offset 0)
 ; A local is always a simple name. Cache only checked symbols, not slots.
 (define simple-names (vector 1024))
@@ -391,9 +436,20 @@
 (define field-slot (lambda (x value t f)
   (read-field value (checked-field t (car f) (car (cdr f)) x) (car (cdr f)))))
 (define field-at (lambda (x value t name)
-  (if (= (head t) 'struct) (field-slot x value t (lookup name (fields t)))
+  (if (if (pair? t) (= (car t) 'struct) #f) (field-slot x value t (lookup name (fields t)))
     (fail "field of non-struct" x))))
-(define field (lambda (x value) (field-at x value (effective (expr (second x))) (third x))))
+; Inline record locals already have a known frame displacement. Fold the
+; field offset into the slot, without materializing a base address first.
+(define local-field (lambda (x value t off f)
+  (slot value (checked-field t (car f) (car (cdr f)) x) (+ off (car (cdr f))))))
+(define field-value (lambda (x value entry)
+  (if (if entry (not (assq (car (cdr x)) builtins)) #f)
+    (begin (set! entry (cdr entry))
+      (if (if (< (cdr entry) 0) (= (head (car entry)) 'struct) #f)
+        (local-field x value (car entry) (cdr entry) (lookup (third x) (fields (car entry))))
+        (field-at x value (effective (slot #t (car entry) (cdr entry))) (third x))))
+    (field-at x value (effective (expr (car (cdr x)))) (third x)))))
+(define field (lambda (x value) (field-value x value (assq (car (cdr x)) env))))
 
 (define ops (vector 1024))
 (define install (lambda (keys f) (each (lambda (key) (insert ops key f)) keys)))
@@ -419,6 +475,7 @@
 (define indexed (lambda (n)
   (emit-index n (assq n '((2 0x41048d48) (4 0x81048d48) (8 0xc1048d48))))))
 ; Locals and small literals (including scalar tags) need only RAX.
+; Comparisons can also use a numeric result directly as imm8.
 ; Spill the captured base and count before any general index expression.
 (define index-int (lambda (n t) n))
 (define index-operand (lambda (i)
@@ -441,7 +498,7 @@
 (define read-indexed (lambda (t op)
   (if op (packed (cdr op)) (begin (indexed (width t)) (load t))) t))
 (define select-indexed (lambda (x value t)
-  (if (null? (rest3 x))
+  (if (null? (cdr (cdr (cdr x))))
     (if value (read-indexed t (assq t indexed-loads)) (begin (indexed (width t)) t))
     (begin (indexed (width t)) (field-at x value t (fourth x))))))
 (define indexed-place (lambda (x value)
@@ -499,15 +556,23 @@
   (if (= t from) (if (= t 'bool) (cast t) t)
     (if (if (pair? t) (aggregate t) #f)
       (convert-block t from) (begin (untag from) (cast t))))))
-; The jump spans a 16-byte descriptor and a NUL-terminated string.
-; Its displacement is known, so use rel8 when possible and skip fixups.
-(define emit-string (lambda (s addr)
+; Pool read-only strings as in the release compiler. Length and outer
+; bytes pick a slot, but only a full byte comparison permits reuse.
+(define strings (vector 8192))
+(define emit-string (lambda (s key addr) (freeze)
+  (vector-set! strings key (cons s addr))
   (le (+ addr 16) 8) (le (length s) 8)
-  (set! pc (bytes-copy! image pc s)) (byte 0) (literal addr) '(slice u8)))
-(define string-value (lambda (s)
-  (let ((n (+ 17 (length s))))
-    (if (< n 128) (le (+ 0xeb (* 256 n)) 2) (le (+ 0xe9 (* 256 n)) 5)))
-  (emit-string s (+ pc 0x400000))))
+  (grow (length s)) (set! pc (bytes-copy! image pc s)) (byte 0) addr))
+(define intern-string (lambda (s key hit)
+  (if (if (pair? hit) (bytes-eq? s (car hit)) #f) (cdr hit)
+    (begin (set! hit (+ 17 (length s)))
+      (if (< hit 128) (le (+ 0xeb (* 256 hit)) 2) (le (+ 0xe9 (* 256 hit)) 5))
+      (emit-string s key (+ pc 0x400000))))))
+(define string-key (lambda (s n)
+  (if (= n 0) 0 (% (+ (* n 131) (+ (bytes-ref s 0) (* 7 (bytes-ref s (- n 1))))) 8192))))
+(define string-slot (lambda (s key) (intern-string s key (vector-ref strings key))))
+(define string-address (lambda (s) (string-slot s (string-key s (length s)))))
+(define string-value (lambda (s) (literal (string-address s)) '(slice u8)))
 (define write-value (lambda (t x) (byte 0x50) (typed t x) (store t)))
 (define fill-array (lambda (xs elem at left)
   (if (null? xs) nil
@@ -577,7 +642,7 @@
   (if (signed t)
     (begin ; INT64_MIN / -1 cannot be represented by idiv.
       (le 0xfff98348 4)
-      (let ((ok (jump 0x850f 2))) (le 0xdaf748c28948 6) (guard 0x80) (rel ok pc))
+      (let ((ok (jump 0x850f 2))) (le 0xdaf748c28948 6) (guard 0x80) (rel ok))
       (le 0xf9f7489948 5))
     (le 0xf1f748d231 5))
   (if (= op '%) (le 0xd08948 3) nil)))
@@ -598,6 +663,7 @@
 ; e.g. a literal on the left still needs the RHS width and signedness.
 (define small-int (lambda (t x) (if (small x) (if (= t 'bool) #f (assq t widths)) #f)))
 (define push-small (lambda (n t) (le (+ 0x6a (* n 256)) 2) t))
+(define push-int (lambda (n) (le (+ 0x68 (* n 256)) 5)))
 (define emit-int (lambda (n t emit) (if (small-int t n) (emit n t) #f)))
 (define emit-enum (lambda (t name emit)
   (if (assq t unions) #f (emit-int (car (lookup name (rest3 t))) (third t) emit))))
@@ -609,58 +675,75 @@
   (if (= (bytes-ref s 0) 64) #f (emit-tag (member-form x s) emit))))
 (define emit-name (lambda (x p emit)
   (if p (emit-constant (rest2 p) emit) (emit-dotted x (symbol->bytes x) emit))))
-; Only full words qualify for a frame operand: narrower locals need
-; extension. Arguments go on the stack, arithmetic inputs in RCX;
-; comparisons can consume the frame word directly.
-(define named-operand (lambda (x b t emit)
-  (if (assq x builtins) #f
+; Consume word locals in place for comparisons or as RCX operands.
+; Every other right operand goes through normal expression lowering.
+(define named-operand (lambda (x b emit)
+  (if (assq x builtins) (emit (if (= x 'true) 1 0) (if (= x 'unit) 'unit 'bool))
     (if b
       (begin (set! b (cdr b))
-        (if (if (word? t) (word? (car b)) #f)
-          (begin (if (= emit push-small) (push-slot (cdr b))
-            (offset (if (= emit compare-int) 0x453b48 0x4d8b48) (cdr b))) (car b)) #f))
-      (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
-        (emit-name x (find-name x) emit) #f)))))
-(define simple-operand (lambda (t x emit)
-  (if (symbol? x) (named-operand x (assq x env) t emit)
-    (if (if (= emit push-small) (small-int t x) (immediate-int? x)) (emit x t) #f))))
-; Both paths leave RAX=left, RCX=right. Only spill the left when necessary.
+        (if (word? (car b))
+          (begin (offset (if (= emit compare-int) 0x453b48 0x4d8b48) (cdr b)) (car b)) #f))
+      (emit-name x (find-name x) emit)))))
+(define simple-operand (lambda (x emit)
+  (if (symbol? x) (named-operand x (assq x env) emit)
+    (if (immediate-int? x) (emit x 'literal) #f))))
+; Complex RHS evaluation can clobber every scratch register. Recover the
+; saved left in RCX for symmetric arithmetic, or compare RCX against RAX.
 (define literal-rhs (lambda (n t) (le (+ 0xb9 (* n 256)) 5) t)) ; mov ecx,imm32
-(define rhs (lambda (a b t)
+(define rhs (lambda (a b t restore)
   (if t nil
-    (begin (byte 0x50) (set! t (untag (expr b))) (le 0x58c18948 4))) ; mov rcx,rax; pop rax
+    (begin (byte 0x50) (set! t (untag (expr b)))
+      (if restore (le 0x58c18948 4) (byte 0x59)))) ; mov rcx,rax; pop rax or just pop rcx
   (if (= a 'literal) t a)))
-(define inputs (lambda (a b) (rhs a b (simple-operand 'literal b literal-rhs))))
-(define compare (lambda (t) (le 0xc83948 3) t))
+(define inputs (lambda (op a b)
+  (rhs a b (simple-operand b literal-rhs) (not (assq op '((+) (*) (&) (|) (^)))))))
+(define reverse-compare (lambda (t) (le 0xc13948 3) t)) ; cmp rcx,rax
 (define compare-int (lambda (n t)
   (if (if (= n 0) (not (signed t)) #f) 'zero
     (begin (immediate 0xf88348 0x3d48 n) t)))) ; cmp rax,imm8 or imm32
 (define compare-type (lambda (t b operand)
   (if (= operand 'zero) (test t)
     (if operand
-      (if (= t 'literal) operand t) (compare (rhs t b operand))))))
-(define compare-cc (lambda (op t b operand)
-  (if (signed (compare-type t b operand)) (third op) (car (cdr op)))))
+      (if (= t 'literal) operand t) (reverse-compare (rhs t b operand #f))))))
 (define cmp (lambda (op t b)
-  (compare-cc op t b (if (= b 0) 'zero (simple-operand 'literal b compare-int)))))
+  (if (signed (if (= b 0) (test t) (compare-type t b (simple-operand b compare-int))))
+    (third op) (car (cdr op)))))
 (define fold-list (lambda (k acc args fuel)
   (if (null? args) acc
     (if (= fuel 0) (error "fold too deep")
       (fold-list k (cons k (pair acc (car args))) (cdr args) (- fuel 1))))))
 (define fold-form (lambda (x)
-  (if (null? (rest3 x)) x (fold-list (car x) (second x) (rest2 x) 256))))
+  (if (null? (cdr (cdr (cdr x)))) x (fold-list (car x) (car (cdr x)) (cdr (cdr x)) 256))))
 ; AND shares false exits, OR true exits. Pair shared fixups for rel;
 ; patch other short-circuit exits just past the RHS.
-(define merge-exits (lambda (a b shared) (if shared (cons a b) (begin (rel a pc) b))))
+(define merge-exits (lambda (a b shared) (if shared (cons a b) (begin (rel a) b))))
 (define short-circuit (lambda (x yes skip)
   (merge-exits (branch-on (second x) skip) (branch-on (third x) yes) (= yes skip))))
 ; Convert SETcc to Jcc and invert the low condition bit for a false exit.
 (define jcc (lambda (yes cc)
   (jump (+ 15 (* 256 (- cc (if yes 16 (if (= (% cc 2) 0) 15 17))))) 2)))
+; Compare frame scalars in place. The sign-extended imm8 has the
+; same value for either signedness, so the left type still selects CC.
+(define frame-condition (lambda (op t off b)
+  (if (word? t) (offset 0x7d8348 off)
+    (if (assq t '((u8) (i8) (bool))) (offset2 0x7d80 off) (offset2 0x7d83 off)))
+  (byte b) (if (signed t) (third op) (car (cdr op)))))
+(define compare-local (lambda (op t off b n)
+  (if (number? n) (frame-condition op t off n) (cmp op (slot #t t off) b))))
+(define local-condition (lambda (op a b entry)
+  (if (if entry (not (assq a builtins)) #f)
+    (begin (set! entry (cdr entry))
+      (if (if (word? (car entry)) #t (assq (car entry) '((u8) (bool) (u32) (i8) (i32))))
+        (compare-local op (car entry) (cdr entry) b (index-operand b))
+        (cmp op (untag (slot #t (car entry) (cdr entry))) b)))
+    (cmp op (untag (expr a)) b))))
 (define condition (lambda (x op)
   (if op
-    (if (null? (rest3 x))
-      (begin (set! x (cdr x)) (cmp op (untag (expr (car x))) (car (cdr x))))
+    (if (null? (cdr (cdr (cdr x))))
+      (begin (set! x (cdr x))
+        (if (symbol? (car x))
+          (local-condition op (car x) (car (cdr x)) (assq (car x) env))
+          (cmp op (untag (expr (car x))) (car (cdr x)))))
       (fail "bad comparison arity" x))
     (begin (test (expr x)) 0x95))))
 (define branch-op (lambda (x yes op)
@@ -668,10 +751,14 @@
     (if (assq op '((and) (or))) (short-circuit (fold-form x) yes (= op 'or))
       (jcc yes (condition x (assq op comparisons)))))))
 (define branch-on (lambda (x yes) (branch-op x yes (if (pair? x) (car x) #f))))
-(install '(and or) (lambda (x) (set! x (fold-form x))
-  (expr (second x)) (cast 'bool) (le 0xc085 2)
-  (let ((end (jump (if (= (car x) 'and) 0x840f 0x850f) 2)))
-    (expr (third x)) (cast 'bool) (rel end pc) 'bool)))
+; In value position materialize only the selected result. The short
+; circuit skips the RHS entirely, including any side effects.
+(define logical (lambda (x skip end)
+  (expr (third x)) (cast 'bool)
+  (le (if skip 0x04eb 0x02eb) 2) ; skip xor eax,eax and optional mov al,1
+  (rel end) (literal (if skip 1 0)) (set! bool-end pc) 'bool))
+(define logic (lambda (x skip) (logical x skip (branch-on (car (cdr x)) skip))))
+(install '(and or) (lambda (x) (logic (fold-form x) (= (car x) 'or))))
 
 ; Stack ABI: source-order pushes; aggregate results use a final hidden
 ; caller-owned destination. Callees may recurse or reference later modules.
@@ -682,22 +769,40 @@
   (set! item (cdr item))
   (set-car! (rest3 item) (canonical (fourth item)))
   (each param-type (cdr (third item)))))
+; Match each actual once. A whole word on the frame needs no conversion
+; or intermediate accumulator, but a narrower local must be extended.
+; Aggregate parameters, unlike local aggregates, already hold pointers.
+(define arg-slot (lambda (t from off)
+  (if (if (word? t) (word? from)
+        (if (> off 0) (if (slice? t) (slice? from) (if (= t from) (aggregate t) #f)) #f))
+    (offset2 0x75ff off) (begin (convert t (slot #t from off)) (byte 0x50))) #t))
+(define name-arg (lambda (t x b)
+  (if (assq x builtins) (if (assq t widths) (push-small (if (= x 'true) 1 0) t) #f)
+    (if b (arg-slot t (car (cdr b)) (cdr (cdr b)))
+      (if (if (word? t) #t (assq t '((u8) (u16) (u32) (i8) (i16) (i32))))
+        (emit-name x (find-name x) push-small) #f)))))
+(define push-arg (lambda (t x)
+  (if (if (symbol? x) (name-arg t x (assq x env))
+        (if (number? x)
+          (if (small-int t x) (push-small x t)
+            (if (if (immediate-int? x) (fits-literal t x) #f) (begin (push-int x) #t) #f))
+          (if (if (bytes? x) (slice? t) #f) (begin (push-int (string-address x)) #t) #f)))
+    nil (begin (typed t x) (byte 0x50)))))
 (define push-args (lambda (params xs n)
   (if (null? params) (if (null? xs) n (error "too many arguments"))
     (begin (if (null? xs) (error "missing argument") nil)
-      (if (simple-operand (second (car params)) (car xs) push-small) nil
-        (begin (typed (second (car params)) (car xs)) (byte 0x50)))
+      (push-arg (car (cdr (car params))) (car xs))
       (push-args (cdr params) (cdr xs) (+ 8 n))))))
+(define init-field (lambda (t f x base)
+  (frame (+ base (third f))) (write-value (checked-field t (car (cdr f)) (third f) f) x)))
 (define init-fields (lambda (t fields xs base)
   (if (null? fields) (if (null? xs) nil (error "too many fields"))
-    (let ((f (car fields)))
+    (begin
       (if (null? xs) (error "missing field") nil)
-      (frame (+ base (third f)))
-      (write-value (checked-field t (second f) (third f) f) (car xs))
+      (init-field t (car fields) (car xs) base)
       (init-fields t (cdr fields) (cdr xs) base)))))
-(define construct (lambda (t xs)
-  (let ((off (cleared (width t))))
-    (init-fields t (fields t) xs off) (frame off) t)))
+(define construct-at (lambda (t xs off) (init-fields t (fields t) xs off) (frame off) t))
+(define construct (lambda (t xs) (construct-at t xs (cleared (width t)))))
 (define invoke (lambda (item t n)
   (if (if (pair? t) (aggregate t) #f)
     (begin (frame (reserve (width t))) (byte 0x50) (set! n (+ n 8))) nil)
@@ -707,7 +812,7 @@
   (if (= t 'bool) (set! bool-end pc) nil) t))
 (define application (lambda (x item d)
   (if (= (car d) 'fn)
-    (begin (set! d (rest2 d))
+    (begin (set! d (cdr (cdr d)))
       (invoke item (car (cdr d)) (push-args (cdr (car d)) (cdr x) 0)))
     (if (= (car d) 'struct) (construct d (cdr x))
       (if (= (car d) 'enum) (tag-value (cons 'tag (cons d x)))
@@ -785,13 +890,13 @@
       (begin
         (le (+ (if (= op '<<) 0xe0c148 (if (signed t) 0xf8c148 0xe8c148)) (* b 0x1000000)) 4)
         (cast t))
-      (arithmetic op (inputs t b) (assq op math-ops))))))
+      (arithmetic op (inputs op t b) (assq op math-ops))))))
 (define binary (lambda (op t b)
   (math op t b (if (immediate-int? b) (assq op immediate-ops) #f))))
 (install '(+ - * / % & | ^ << >>) (lambda (x)
-  (if (null? (rest3 x)) nil
+  (if (null? (cdr (cdr (cdr x)))) nil
     (if (member (car x) '(+ * & | ^)) (set! x (fold-form x)) (fail "invalid binary arity" x)))
-  (binary (car x) (untag (expr (second x))) (third x))))
+  (binary (car x) (untag (expr (car (cdr x)))) (car (cdr (cdr x))))))
 (install '(== != < <= > >=) (lambda (x) (flag (condition x (assq (car x) comparisons)))))
 (install '(not) (lambda (x)
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
@@ -839,7 +944,9 @@
     (offset 0x458948 off)) off))
 (define save (lambda (t) (save-at t (reserve (width t)))))
 (define bind-value (lambda (key t)
-  (set! held-offset (save t)) (local key t held-offset) (set! held pc)))
+  (set! held-offset (save t)) (local key t held-offset)
+  ; An aggregate leaves its address, not its first field, in RAX.
+  (set! held (if (aggregate t) #f pc))))
 (define statements nil)
 (define stmt (lambda (k f) (set! statements (bind k f statements))))
 (define typed-local (lambda (key t init)
@@ -849,7 +956,7 @@
     (typed-local (if (= (head key) 'mut) (second key) key) (canonical (second v)) (rest2 v))
     (if (= key '_) (expr v)
       (bind-value (if (= (head key) 'mut) (second key) key) (expr v))))))
-(stmt 'let (lambda (x) (let-value (second x) (third x))))
+(stmt 'let (lambda (x) (set! x (cdr x)) (let-value (car x) (car (cdr x)))))
 (install '(handle) no-effects) (stmt 'escape no-effects)
 (define increment? (lambda (k x)
   (if (pair? x) (if (= (car x) '+) (if (= (second x) k) (= (third x) 1) #f) #f) #f)))
@@ -859,7 +966,8 @@
     (if (if b (not (aggregate (second b))) #f)
       (begin (typed (second b) x) (offset 0x458948 (rest2 b)))
       (write-value (address k) x)))))
-(stmt 'set! (lambda (x) (assign (second x) (third x) (if (symbol? (second x)) (assq (second x) env) #f))))
+(stmt 'set! (lambda (x) (set! x (cdr x))
+  (assign (car x) (car (cdr x)) (if (symbol? (car x)) (assq (car x) env) #f))))
 ; LEAVE; RET or LEAVE; RET imm16. Count the hidden result pointer too.
 (define epilogue #f)
 (define cleanup (lambda (n)
@@ -870,40 +978,44 @@
   (if (aggregate result-type)
     (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
   (packed epilogue)))
-(stmt 'return (lambda (x) (return-value (second x))))
-(define else-body (lambda (x no end) (rel no pc) (block (fourth x)) (rel end pc)))
+(stmt 'return (lambda (x) (return-value (car (cdr x)))))
+(define else-body (lambda (x no end) (rel no) (block (fourth x)) (rel end)))
 (define branch-body (lambda (x no)
-  (block (third x))
-  (if (= (car x) 'when) (rel no pc) (else-body x no (jump 0xe9 1)))))
-(define branch (lambda (x) (branch-body x (branch-on (second x) #f))))
+  (block (car (cdr (cdr x))))
+  (if (= (car x) 'when) (rel no) (else-body x no (jump 0xe9 1)))))
+(define branch (lambda (x) (branch-body x (branch-on (car (cdr x)) #f))))
 (stmt 'if branch) (stmt 'when branch)
 (stmt 'while (lambda (x) (set! held #f)
   (let ((top pc) (end (branch-on (second x) #f)))
-    (block (last x)) (rel (jump 0xe9 1) top) (rel end pc))))
+    (block (last x)) (back top) (rel end))))
 (define save-bound (lambda (x) (typed 'u64 x) (save 'u64)))
 (stmt 'for (lambda (x)
   (let ((saved env) (idx (save-bound (third x))) (limit (save-bound (fourth x))) (top pc))
     (local (second x) 'u64 idx) (offset 0x458b48 idx) (offset 0x453b48 limit)
     (let ((end (jump 0x830f 2)))
-      (block (last x)) (offset 0x45ff48 idx) (rel (jump 0xe9 1) top) (rel end pc))
+      (block (last x)) (offset 0x45ff48 idx) (back top) (rel end))
     (set! env saved))))
+; cond requires a bool even though when accepts integer conditions.
+; Boolean operators and comparisons can branch without a SETcc round trip.
+(define choice-test (lambda (x)
+  (if (if (pair? x) (if (assq (car x) comparisons) #t (assq (car x) '((and) (or) (not)))) #f)
+    (branch-on x #f)
+    (if (= (expr x) 'bool) (begin (le 0xc085 2) (jump 0x840f 2)) (error "expected bool")))))
 (define choices (lambda (arms)
   (let ((arm (car arms)))
     (if (null? (cdr arms)) (block arm)
       (begin
         (if (if (= (car arm) 'on) (= (count arm) 3) #f) nil (error "expected on"))
-        (if (= (expr (second arm)) 'bool) nil (error "expected bool"))
-        (le 0xc08548 3)
-        (let ((no (jump 0x840f 2)))
+        (let ((no (choice-test (second arm))))
           (block (third arm))
-          (let ((end (jump 0xe9 1))) (rel no pc) (choices (cdr arms)) (rel end pc))))))))
+          (let ((end (jump 0xe9 1))) (rel no) (choices (cdr arms)) (rel end))))))))
 (stmt 'cond (lambda (x)
   (if (null? (rest2 x)) (error "missing fallback") (choices (cdr x)))))
 ; Snapshot into $match (unnameable in S1). Keep explicit is/payload guards
 ; and trap invalid tags even for exhaustive matches.
 (define cases (lambda (vs arms seen)
   (if (null? arms)
-    (if (= (count seen) (count vs)) (rel (jump 0xe9 1) trap) (error "non-exhaustive match"))
+    (if (= (count seen) (count vs)) (back trap) (error "non-exhaustive match"))
     (let ((arm (car arms)) (saved env))
       (if (= (car arm) 'case) nil (error "expected case"))
       (let ((v (lookup (second arm) vs)) (args (pair '$match (second arm))))
@@ -913,8 +1025,8 @@
           (if (null? (cdr v)) nil
             (bind-value (third arm) (variant (cons 'payload args))))
           (block (last arm)) (set! env saved)
-          (let ((end (jump 0xe9 1))) (rel no pc)
-            (cases vs (cdr arms) (cons (second arm) seen)) (rel end pc))))))))
+          (let ((end (jump 0xe9 1))) (rel no)
+            (cases vs (cdr arms) (cons (second arm) seen)) (rel end))))))))
 (stmt 'match (lambda (x)
   (let ((saved env) (t (expr (second x))))
     (if (= (head t) 'enum) nil (error "expected enum"))
@@ -943,7 +1055,7 @@
     (begin (set! base (params (cdr xs) base))
       (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
 (define emit-body (lambda (d size)
-  (if (lower-block (last d) #t) nil (begin (le 0xc031 2) (packed epilogue)))
+  (if (lower-block (car (cdr (rest3 d))) #t) nil (begin (le 0xc031 2) (packed epilogue)))
   (patch size frame-size)
   ; Only the signature is needed for later calls. Drop the lowered body
   ; so a collection does not copy it along with the remaining syntax.
@@ -963,7 +1075,8 @@
     (if (= arity 1) (le 0x50c8ff48078b49 7) nil) ; argc - 1
     (if (= arity 2) (emit '(0x41 255 0x37 0x49 0x8d 0x47 8 0x50)) nil))
   (ref-call entry) (le 0xc789 2) (sys 231)
-  (set! trap pc) (byte 0xbf) (dword 255) (sys 231)))
+  (set! trap pc) (set! trap-target (cons pc nil))
+  (byte 0xbf) (dword 255) (sys 231)))
 (define command (lambda (i) (let ((arg (argv i)))
   (if arg (cons arg (command (+ i 1))) nil))))
 (define output #f)
@@ -981,13 +1094,13 @@
 (each (lambda (p)
   (let ((t (car p)))
     (if (= (car t) 'enum) (layout-enum t) (explicit-record t)))) owners)
-(set! image (make-bytes 4194304))
+(set! image (make-bytes (+ limit 8)))
 (startup)
 (each signature functions)
 (each function functions)
 ; All bodies have been lowered. Replace each function item's module with
 ; its final address so forward and backward calls patch in constant time.
 (each (lambda (a) (set-car! (car a) (cdr a))) addresses)
-(each (lambda (p) (rel (car p) (car (cdr p)))) calls)
+(each (lambda (p) (store-le! image (car p) (- (car (cdr p)) (+ 4 (car p))) 4)) calls)
 (patch 96 pc) (patch 104 pc)
 (write-file output (bytes-slice image 0 pc))
