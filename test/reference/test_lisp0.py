@@ -175,6 +175,33 @@ def check_programs(vm, temp):
     check_emit(vm, temp)
 
 
+def check_tags(vm, temp):
+    source = temp / 'tags.lisp'
+    check = program_checker(vm, source)
+    # Exercise the same predicates through direct opcodes, fused local
+    # tests and first-class primitives. Neither large nor small fixnums
+    # are pointers even when their payload looks like an arena address.
+    values = [('nil', None), ('#t', None), ('+', None), ('(lambda () 0)', None),
+              ('0', 'number'), ('256', 'number'), ('-4611686018427387904', 'number'),
+              ('0x1400000', 'number'), ("'s", 'symbol'), ('""', 'bytes'),
+              ('(vector 1)', 'vector'), ("'(1)", 'pair'), ('(cons 1 2)', 'pair')]
+    for kind in ('pair', 'number', 'symbol', 'bytes', 'vector'):
+        program = [f'(define probe (lambda (x op) (print ({kind}? x)) (print (op x))))']
+        expected = []
+        for value, tag in values:
+            program.append(f'(print ({kind}? {value})) (probe {value} {kind}?)')
+            expected.append(('#t\n' if tag == kind else '#f\n') * 3)
+        check('\n'.join(program), ''.join(expected))
+    errors(vm, source, {'wrong type': [
+        f'({op} {value}{arg})' for value, tag in values if tag != 'pair'
+        for op, arg in [('car', ''), ('cdr', ''), ('set-car!', ' 0'), ('set-cdr!', ' 1')]]})
+    # Each escape consumes exactly two digits, including the zero byte.
+    digits = ''.join(f'\\x{i:02X}\\x{255-i:02x}' for i in range(256))
+    payload = bytes(n for i in range(256) for n in (i, 255-i))
+    check(f'(print "{digits}Z")', payload + b'Z\n')
+    errors(vm, source, {'invalid syntax': [r'"\x"', r'"\x0"', r'"\xfg"', r'"\xG1"']})
+
+
 def check_tail_frames(vm, temp):
     # Grow a one-argument frame over the source, then shrink it to just
     # the closure. At arity 255 the move must copy 256 full-width words.
@@ -502,7 +529,7 @@ def test(temp):
     ns = median_ns(11, vm, build, temp)
     print(f'bootstrap_hex0_asm0_lisp0_ms={ns / 1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
-    assert vm.stat().st_size < 6850
+    assert vm.stat().st_size < 6750
     asm = SOURCE.read_bytes()
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
@@ -511,6 +538,7 @@ def test(temp):
     for exe in (vm, tiny):
         read_exe(exe)
         check_programs(exe, temp)
+        check_tags(exe, temp)
         check_tail_frames(exe, temp)
         check_read_file(exe, temp)
         extensions(exe, temp)
