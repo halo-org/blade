@@ -55,40 +55,58 @@
 (define dword (lambda (n) (if (> pc limit) (slow-le n 4) (set! pc (store-le! image pc n 4)))))
 (define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
-; Open forward jumps form a stack. Shorten them inside out, moving
-; already resolved branches with their targets. A crossing edge freezes
-; earlier sites, as do backedges and inline string addresses.
-; A site is the pending-list cell holding the first byte of the rel32.
-; Shared exits are pairs of sites. Update both unresolved jumps and call
-; fixups in the moved suffix; neither list visits older positions.
-(define pending nil) (define frozen 0)
+; Open forward jumps form a stack, newest first. Each slot holds the
+; position of the rel32 or, once its target is known, (target . position).
+; Delay crossing jumps until the intervening branches are resolved so
+; their final displacements can be shortened from the inside out.
+(define pending nil) (define frozen 0) (define targets nil)
 ; A return can target a nearby epilogue in the same function. Zero
 ; returns can also share the preceding XOR. Both sites move with the
 ; suffix when a branch shrinks. A function cannot reach PC 0 by rel8.
 (define ret-pc 0) (define zero-pc 0)
-(define freeze (lambda () (set! pending nil) (set! frozen pc)))
+; External targets and inline data require stable positions. Commit the
+; known targets now, before discarding the stack of movable jumps.
+(define flush (lambda (xs)
+  (if (pair? xs)
+    (begin
+      (if (pair? (car xs))
+        (patch (cdr (car xs)) (- (car (car xs)) (+ 4 (cdr (car xs))))) nil)
+      (flush (cdr xs))) nil)))
+(define freeze (lambda ()
+  (if (pair? targets) (begin (flush pending) (set! targets nil)) nil)
+  (set! pending nil) (set! frozen pc)))
 (define jump (lambda (op n)
   (le op (+ n 4)) (set! pending (cons (- pc 4) pending)) pending))
+; The open jumps themselves precede the one shrinking. Their resolved
+; targets and the call sites are both newest first, so only visit the
+; entries inside the moved suffix. A settled target is never read again.
 (define slide (lambda (xs p n)
-  (if (if (pair? xs) (> (car xs) p) #f)
-    (begin (set-car! xs (- (car xs) n)) (slide (cdr xs) p n)) nil)))
-(define slide-calls (lambda (xs p n)
   (if (if (pair? xs) (> (car (car xs)) p) #f)
-    (begin (set-car! (car xs) (- (car (car xs)) n)) (slide-calls (cdr xs) p n)) nil)))
-(define shorten (lambda (p cc n)
+    (begin (set-car! (car xs) (- (car (car xs)) n)) (slide (cdr xs) p n)) nil)))
+(define shorten (lambda (p cc n delta)
   (store-le! image (- (+ p 2) n)
-    (+ (if (= cc 0xe9) 0xeb (- cc 16)) (* 256 (- pc (+ p 4)))) 2)
+    (+ (if (= cc 0xe9) 0xeb (- cc 16)) (* 256 delta)) 2)
   (set! pc (bytes-copy! image (- (+ p 4) n) (bytes-slice image (+ p 4) pc)))
   (if (> zero-pc p) (set! zero-pc (- zero-pc n)) nil)
   (if (> ret-pc p) (set! ret-pc (- ret-pc n)) nil)
-  (slide pending p n) (slide-calls calls p n) (set! held #f) (set! bool-end #f)))
-(define compact (lambda (p cc)
-  (shorten p cc (if (= cc 0xe9) 3 4)))) ; jmp shrinks by 3, Jcc by 4
+  (if (pair? targets) (slide targets p n) nil)
+  (slide calls p n) (set! held #f) (set! bool-end #f)))
+(define compact (lambda (p cc delta)
+  (shorten p cc (if (= cc 0xe9) 3 4) delta))) ; jmp shrinks by 3, Jcc by 4
+; Even a short crossing jump may precede a long suffix. Bound each
+; temporary byte copy to 512 bytes independently of the target distance.
+(define settle (lambda (p delta)
+  (set! pending (cdr pending))
+  (if (if (< delta 128) (<= (- pc (+ p 4)) 512) #f)
+    (compact p (bytes-ref image (- p 1)) delta) (patch p delta))
+  (if (pair? targets)
+    (if (null? pending) (set! targets nil)
+      (if (pair? (car pending))
+        (settle (cdr (car pending)) (- (car (car pending)) (+ (cdr (car pending)) 4))) nil)) nil)))
 (define fix (lambda (p site)
-  (if (if (>= p frozen) (< (- pc (+ p 4)) 128) #f)
-    (begin (compact p (bytes-ref image (- p 1)))
-      (if (= site pending) (set! pending (cdr site)) (freeze)))
-    (begin (patch p (- pc (+ p 4))) (freeze)))))
+  (if (= site pending) (settle p (- pc (+ p 4)))
+    (if (< p frozen) (begin (patch p (- pc (+ p 4))) (freeze))
+      (begin (set-car! site (cons pc p)) (set! targets (cons (car site) targets)))))))
 (define rel (lambda (p)
   (if (pair? (car p)) (begin (rel (cdr p)) (rel (car p))) (fix (car p) p))))
 (define back (lambda (top)
@@ -98,7 +116,7 @@
 (define trap-target #f)
 ; A taken JAE keeps CF clear, so it can branch back to another JAE
 ; that targets the trap. Remember the rel32 fixup, not its position:
-; slide-calls updates it when a preceding branch shrinks. Do not cross
+; slide updates it when a preceding branch shrinks. Do not cross
 ; an open jump that could still shrink between the two sites.
 (define bounds-site #f)
 (define nearby (lambda (site)
@@ -188,23 +206,21 @@
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
   (each prepare-decl (rest2 (rest2 m)))))
+(define register-item (lambda (m names d key item)
+  (if (fetch names key) (fail "duplicate declaration" key) nil)
+  (insert names key item)
+  (if (assq (car d) '((struct) (enum))) (set! owners (bind d m owners)) nil)
+  (if (assq key (exports m)) (insert public (qualify (car (cdr m)) key) item) nil)
+  (if (= (car d) 'fn)
+    (begin (set! functions (cons item functions))
+      (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)))
 (define register-module (lambda (m)
   (if (fetch modules (second m)) (fail "duplicate module" (second m)) nil)
   (index-exports (exports m))
   (let ((names (vector 1024)))
     (each (lambda (d)
       (if (assq (car d) '((fn) (const) (struct) (enum) (type)))
-        (let ((key (second d)) (item (cons m d)))
-          (if (fetch names key) (fail "duplicate declaration" key) nil)
-          (insert names key item)
-          (if (assq (car d) '((struct) (enum))) (set! owners (bind d m owners)) nil)
-          (if (assq key (exports m))
-            (insert public (qualify (second m) key) item) nil)
-          (if (= (car d) 'fn)
-            (begin
-              (set! functions (cons item functions))
-              (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)) nil))
-      (rest2 (rest2 m)))
+        (register-item m names d (car (cdr d)) (cons m d)) nil)) (rest2 (rest2 m)))
     (insert modules (second m) names))))
 ; Lisp0 lowers let to a call that boxes the enclosing frame. Pass temporary
 ; results to named helpers instead on hot lookup and lowering paths.
@@ -513,9 +529,9 @@
   (if (= (head t) 'array) (begin (byte 0xba) (dword (third t)))
     (if (slice? t) (le 0x008b4808508b48 7) (fail "not an array or slice" t)))
   (second t)))
-(define descriptor (lambda (elem)
-  (let ((off (reserve 16)))
-    (offset 0x458948 off) (offset 0x558948 (+ off 8)) (frame off) (pair 'mut-slice elem))))
+(define descriptor-at (lambda (elem off)
+  (offset 0x458948 off) (offset 0x558948 (+ off 8)) (frame off) (pair 'mut-slice elem)))
+(define descriptor (lambda (elem) (descriptor-at elem (reserve 16))))
 (define scale (lambda (short size)
   (if (= size 1) nil (immediate short (- short 0x200) size)))) ; IMUL r,r,imm8 or imm32
 ; Save length then base. Both must be captured before evaluating the index.
@@ -1076,30 +1092,71 @@
   (if (if (< (- pc zero-pc) 127) (if (null? pending) #t (< (car pending) zero-pc)) #f)
     (le (+ 0xeb (* 256 (- zero-pc (+ pc 2)))) 2)
     (begin (set! zero-pc pc) (le 0xc031 2) (finish-return)))))
+(define zero-result (lambda (x)
+  (if (= x 'unit) (= result-type 'unit)
+    (if (= x 'false) (= result-type 'bool) (if (= x 0) (= result-type 'u64) #f)))))
 (define return-value (lambda (x)
-  (if (if (= x 'unit) (= result-type 'unit)
-        (if (= x 'false) (= result-type 'bool) (if (= x 0) (= result-type 'u64) #f)))
+  (if (zero-result x)
     (return-zero)
     (begin (typed result-type x)
       (if (if (pair? result-type) (aggregate result-type) #f)
         (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
       (finish-return)))))
 (define else-body (lambda (x no end) (rel no) (block (fourth x)) (rel end)))
-(define branch-body (lambda (x no)
-  (if (= (car x) 'when) (begin (sequence (cdr (cdr x))) (rel no))
+; A lone zero return can branch directly to a preceding zero epilogue.
+; Save the open jumps before emitting the test. None may intervene
+; between the epilogue and the branch, or shortening could move just
+; the branch. A single exit can save four more bytes by inverting Jcc.
+(define erased-statements '((spec) (proof) (invariant) (decreases) (assert) (by)))
+(define zero-arm (lambda (xs seen)
+  (if (null? xs) seen
+    (if (pair? (car xs))
+      (if (= (car (car xs)) 'return)
+        (if (if seen #f (zero-result (car (cdr (car xs))))) (zero-arm (cdr xs) #t) #f)
+        (if (assq (car (car xs)) erased-statements) (zero-arm (cdr xs) seen) #f)) #f))))
+; For a compound test, keep all short-circuit destinations. Resolve
+; its exits before fixing the final distance to the old epilogue.
+(define jump-zero (lambda (no)
+  (le 0xeb 2) (rel no) (store-le! image (- pc 1) (- zero-pc pc) 1)))
+; Invert the low condition bit while changing 0F 8x to 7x. The end
+; of this two-byte instruction is four bytes before the current PC.
+(define reuse-zero (lambda (cc)
+  (set! pending (cdr pending)) (set! pc (- pc 4))
+  (store-le! image (- pc 2)
+    (+ (- cc (if (= (% cc 2) 0) 15 17)) (* 256 (- zero-pc pc))) 2)))
+(define when-body (lambda (xs outer no direct)
+  (if (if (<= (- pc zero-pc) (if direct 132 126))
+        (if (if (null? outer) #t (< (car outer) zero-pc)) (zero-arm xs #f) #f) #f)
+    (if direct (reuse-zero (bytes-ref image (- pc 5))) (jump-zero no))
+    (begin (sequence xs) (rel no)))))
+(define branch-body (lambda (x outer no)
+  (if (= (car x) 'when)
+    (when-body (cdr (cdr x)) outer no (if (= no pending) (null? targets) #f))
     (begin (block (third x)) (else-body x no (jump 0xe9 1))))))
-(define branch (lambda (x) (branch-body x (branch-on (car (cdr x)) #f))))
+(define branch (lambda (x) (branch-body x pending (branch-on (car (cdr x)) #f))))
 (stmt 'if branch)
-(stmt 'while (lambda (x) (set! held #f)
-  (let ((top pc) (end (branch-on (second x) #f)))
-    (sequence (rest2 x)) (back top) (rel end))))
+; Reserve the backedge first. Resolving the exit can shorten the loop
+; but cannot move its head or make a short backedge too long. Every
+; remaining open jump precedes the head, so it moves both ends together.
+(define close-loop (lambda (top end n)
+  (le (if (= n 1) 0xeb 0xe9) (+ n 1))
+  (rel end) (store-le! image (- pc n) (- top pc) n)))
+(define loop-end (lambda (top end)
+  (close-loop top end (if (< (- pc top) 127) 1 4))))
+; Capture loop positions as arguments without boxing the enclosing frame.
+(define while-body (lambda (x top end)
+  (sequence (cdr (cdr x))) (loop-end top end)))
+(stmt 'while (lambda (x)
+  (set! held #f) (while-body x pc (branch-on (car (cdr x)) #f))))
 (define save-bound (lambda (x) (typed 'u64 x) (save 'u64)))
+(define for-body (lambda (xs idx top end)
+  (sequence xs) (offset 0x45ff48 idx) (loop-end top end)))
+(define for-test (lambda (x idx limit top)
+  (local (car x) 'u64 idx) (offset 0x458b48 idx) (offset 0x453b48 limit)
+  (for-body (cdr (cdr (cdr x))) idx top (jump 0x830f 2))))
 (stmt 'for (lambda (x)
-  (let ((saved env) (idx (save-bound (third x))) (limit (save-bound (fourth x))) (top pc))
-    (local (second x) 'u64 idx) (offset 0x458b48 idx) (offset 0x453b48 limit)
-    (let ((end (jump 0x830f 2)))
-      (sequence (rest2 (rest2 x))) (offset 0x45ff48 idx) (back top) (rel end))
-    (set! env saved))))
+  (set! x (cdr x))
+  (restore-env env (for-test x (save-bound (car (cdr x))) (save-bound (car (cdr (cdr x)))) pc))))
 ; cond requires a bool even though when accepts integer conditions.
 ; Boolean operators and comparisons can branch without a SETcc round trip.
 (define choice-test (lambda (x)
@@ -1142,7 +1199,7 @@
 ; Only an unrecognized statement can be a final expression. Ignore erased
 ; forms when testing for a final return.
 (define other-statement (lambda (x prev tail k)
-  (if (assq k '((spec) (proof) (invariant) (decreases) (assert) (by))) prev
+  (if (assq k erased-statements) prev
     (if tail (begin (return-value x) 'return)
       (if (if k (assq (expr x) '((unit) (never))) (= x 'unit)) 'unit (fail "unused call result" k))))))
 ; The four frequent forms account for most statements. Branch on a
