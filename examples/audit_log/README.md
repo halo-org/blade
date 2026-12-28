@@ -1,8 +1,12 @@
 # Verify a signed audit log
 
-Send one to four records to the verifier and close standard input. It
-prints the records only after the whole batch passes verification. Run
-these commands from the repository root after building the compiler.
+Send one to four records on standard input, then close it. The verifier
+prints nothing until the whole batch passes. Use the sample key only for
+this demonstration.
+
+From the repository root, run `./bootstrap.sh build` once before trying
+these commands. `blade_rel verify` checks the executable. Running the
+executable checks the signed records.
 
 ```sh
 log=examples/audit_log
@@ -20,7 +24,8 @@ The output is `0 7 42 3 6f6b`. The fields are the sequence number,
 event time, actor, action and detail bytes. The detail is lowercase hex
 so arbitrary bytes cannot add lines to the report.
 
-Try a duplicate sequence number. The verifier prints nothing and exits
+In the same shell, send the sample twice. Both records have sequence
+number zero, so the verifier prints nothing and exits
 with status 1, even though the first record passed.
 
 ```sh
@@ -29,9 +34,10 @@ with status 1, even though the first record passed.
 
 ## What a record means
 
-Each frame is a CBOR byte string. The three bytes `59 01 e4` in hex
-introduce a 484-byte [capability token](../../src/std/encoding/token.blade).
-The newline in the sample file is not part of the frame. The verifier
+Each frame is a 487-byte CBOR byte string including its header. The three
+bytes `59 01 e4` in hex introduce a 484-byte
+[capability token](../../src/std/encoding/token.blade). The sample command
+omits the final newline of [sample.token](sample.token). The verifier
 checks the Ed25519 signature, target `[7, 12, 1]` and validity interval
 `issued <= now < expires` before decoding the signed payload.
 
@@ -49,13 +55,12 @@ regressing clock, or an invalid record rejects the batch. The service
 retries short writes. If output fails, a prefix may already have been
 written. Check the exit status before using the report.
 
-This is a local demonstration. The replay publishes the signing seed.
-Do not use the sample key for trust. Times are monotonic nanoseconds,
-not wall-clock timestamps. Sequence numbers reset on each invocation.
-The verifier cannot detect replay across runs or a missing suffix of
-whole records.
+The replay includes the signing seed, so anyone can sign records with
+this key. Times are monotonic nanoseconds, not wall-clock timestamps.
+Sequence numbers reset on each invocation. The verifier cannot detect
+replay across runs or a missing suffix of whole records.
 
-## Replay with no operating system calls
+## Replay in memory
 
 ```sh
 log=examples/audit_log
