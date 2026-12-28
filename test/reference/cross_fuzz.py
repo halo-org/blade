@@ -319,6 +319,24 @@ def check_lattice(work, root, sim):
     print(f'lattice_runs={runs} lattice_traps={traps}')
 
 
+def ribbon(seed):
+    words = [next(splitmix(seed + i)) for i in range(16)]
+    count = 1 + seed % 8
+    # Collapse the three base adjustments to one index into the original.
+    start = 1 + sum(seed // radix % 3 for radix in (8, 24, 72))
+    prior = seed ^ 37
+    for i in range(count):
+        x = words[start + i] ^ prior
+        kind = (i + seed // 16) % 4
+        signed = (x & 0x7fff) - (x & 0x8000)
+        step = (x ^ 37, -signed, (x & 255) * 257, (1 << 63) + 1)[kind]
+        if i == count // 2:
+            step = (step + prior) ^ 37
+        prior = step & MASK
+        words[start + i] = (words[start + i] + prior) & MASK
+    return pack('<16Q', *words)
+
+
 def tandem(seed):
     words = [next(splitmix(seed + i)) for i in range(16)]
     cells = [words[i:i + 2] for i in range(0, len(words), 2)]
@@ -482,7 +500,7 @@ def check_reduction(work, root, name, mask):
         assert provider.read_bytes() == (work / 'seed-2a/move.blade').read_bytes()
     else:
         assert not (work / directory / 'move.blade').exists()
-    for other in {'features', 'flow', 'spin', 'division', 'orbit', 'tandem'} - {name}:
+    for other in {'features', 'flow', 'spin', 'division', 'orbit', 'tandem', 'ribbon'} - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
 
@@ -499,7 +517,7 @@ def check_cross_fuzz(tmp, root):
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', 'ffffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', '1ffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -518,7 +536,8 @@ def check_cross_fuzz(tmp, root):
         actual = checked(case / 'spin').stdout
         assert actual == expected, (seed, actual.hex(), expected.hex())
         assert not checked(case / 'spin', 'trap', status=255).stdout
-        for name, model, traps in (('division', division, 4), ('orbit', orbit, 3)):
+        for name, model, traps in (('division', division, 4), ('orbit', orbit, 3),
+                                   ('ribbon', ribbon, 6)):
             assert checked(case / name).stdout == model(seed), (name, seed)
             for n in range(1, traps + 1):
                 assert not checked(case / name, *(['trap'] * n), status=255).stdout
@@ -544,6 +563,7 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'division', 1 << 21)
     check_reduction(work, root, 'orbit', 1 << 22)
     check_reduction(work, root, 'tandem', 1 << 23)
+    check_reduction(work, root, 'ribbon', 1 << 24)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
