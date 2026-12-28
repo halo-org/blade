@@ -7,93 +7,97 @@
     (bounds (stack 1408) (steps 1125899906842624))
 
     (let (mut deps) (type (array u64 64)))
-    (let (mut root) (type u64 1))
     (let files (u64 c.file-count))
     (assert (<= files 64))
     (for source 0 files
       (invariant (<= source files))
-      (let imports (after-second c root))
-      (let (mut mask) (type u64 0))
-      (for j (+ imports 1) (next c imports)
-        (let name (word c j))
+      (let imports (after-second c (at c.files source root)))
+      (let first (+ imports 1))
+      (let stop (u64 (next c imports)))
+      (assert (<= stop 262144))
+      (for j first stop
         (let (mut edge) (type u64 0))
         (for k 0 files
           (invariant (<= k files))
-          (when (equal name (word c (+ (at c.files k root) 1)))
+          (when (equal (word c j) (word c (+ (at c.files k root) 1)))
             (set! edge (<< (u64 1) k))))
 
         (when (== edge 0)
-          (diag-header-item 4 "missing provider for imported module " name "")
+          (diag-header-item 4 "missing provider for imported module " (word c j) "")
           (diag-node c j
             "no provider selected for this module in the current manifest row")
           (diag-help "add a matching '(source ...)' entry in the manifest")
           (return false))
-        (set! mask (| mask edge)))
-
-      (set! (at deps source) mask)
-      (set! root (next c root)))
+        (set! (at deps source) (| (at deps source) edge))))
 
     (let (mut ready) (type u64 0))
     (let (mut left) (type u64 files))
-    (while (!= left 0)
-      (decreases left)
-      (let before ready)
+    (for pass 0 files
+      (invariant (<= pass files))
       (for i 0 files
         (invariant (<= i files))
-        (let bit (<< (u64 1) i))
-        (when (and (== (& bit ready) 0) (== (& (at deps i) ready) (at deps i)))
-          (set! ready (| ready bit))
-          (set! left (- left 1))))
+        (when
+          (and (== (& (<< (u64 1) i) ready) 0) (== (& (at deps i) ready) (at deps i)))
+          (set! ready (| ready (<< (u64 1) i)))
+          (set! left (- left 1)))))
 
-      (when (== before ready)
-        (diag-write "Cyclic module imports\n")
-        (diag-header 4 "cyclic module imports detected")
-        (diag-write "  = note: modules involved in cycle: ")
-        (let (mut shown) (type u64 0))
-        (for ci 0 files
-          (invariant (<= ci files))
-          (when (== (& ready (<< (u64 1) ci)) 0)
-            (when (> shown 0) (diag-write ", "))
-            (diag-write "'")
-            (diag-write (word c (+ (at c.files ci root) 1)))
-            (diag-write "'")
-            (set! shown (+ shown 1))))
+    (when (!= left 0)
+      (diag-write "Cyclic module imports\n")
+      (diag-header 4 "cyclic module imports detected")
+      (diag-write "  = note: modules involved in cycle: ")
+      (let (mut shown) (type u64 0))
+      (for ci 0 files
+        (invariant (<= ci files))
+        (when (== (& ready (<< (u64 1) ci)) 0)
+          (when (> shown 0) (diag-write ", "))
+          (diag-write "'")
+          (diag-write (word c (+ (at c.files ci root) 1)))
+          (diag-write "'")
+          (set! shown (+ shown 1))))
 
-        (diag-write "\n")
-        (diag-help "break the import cycle among these modules")
-        (return false)))
-
+      (diag-write "\n")
+      (diag-help "break the import cycle among these modules")
+      (return false))
     (return true))
 
   (fn std-file ((files (slice Provider)) (name (slice u8))) (slice u8)
     (uses (read files name))
     (bounds (stack 96) (steps 1099511627776))
 
-    (for i 0 (len files)
+    (let size (len files))
+    (assert (<= size 64))
+    (for i 0 size
       (invariant (<= i (len files)))
-      (let file (ref (at files i)))
-      (when (equal file.name name) (return file.path)))
+      (when (equal (at files i name) name) (return (at files i path))))
 
     (return ""))
 
-  (fn missing ((c (ref Driver)) (cursor u64)) u64
+  (fn missing ((c (ref Driver)) (i u64)) u64
     (uses (read c))
-    (bounds (stack 120) (steps 70368744177664))
+    (bounds (stack 112) (steps 70368744177664))
 
-    (let (mut i) (type u64 cursor))
     (when (== i 0) (set! i 1))
-    (while (< i c.count)
-      (decreases (- c.count i))
-      (if (== (kind c i) Tok.Module)
-        (body
-          (set! i (+ (after-second c i) 1)))
-        (body
-          (if (== (kind c i) Tok.Name)
-            (body
-              (when (== (find-module c i 0) 0) (return i))
-              (set! i (+ i 1)))
-            (body
-              (set! i (next c i)))))))
+    (let nodes (u64 c.count))
+    (assert (<= nodes 262144))
+    (for step i nodes
+      (assert (<= step i))
+      (when (== i step)
+        (if (== (at c.nodes i kind) Tok.Module)
+          (body
+            (set! i (+ (after-second c i) 1)))
+          (body
+            (if (== (at c.nodes i kind) Tok.Name)
+              (body
+                (let files (u64 c.file-count))
+                (assert (<= files 64))
+                (for j 0 files
+                  (invariant (<= j files))
+                  (when (== (at c.symbol step) (at c.symbol (+ (at c.files j root) 1)))
+                    (set! i (+ step 1))))
+
+                (when (== i step) (return i)))
+              (body
+                (set! i (at c.nodes i end))))))))
 
     (return 0))
 
@@ -117,8 +121,8 @@
 
     (let (mut cursor) (type u64 0))
     (for i 0 65
-      (let (mut path) (type (slice u8) ""))
-      (let (mut expected) (type (slice u8) ""))
+      (let (mut path) "")
+      (let (mut expected) "LinuxHost")
       (if (< i count)
         (body
           (if (== p.count 0)
@@ -130,14 +134,12 @@
           (when (== c.std 0) (return (or (== p.count 0) (closed-row c))))
           (if (and (== i count) (> c.std 1))
             (body
-              (set! expected "LinuxHost")
               (when (== c.std 3) (set! expected "Replay")))
             (body
               (set! cursor (missing c cursor))
               (when (== cursor 0)
-                (when (not (closed-row c))
-                  (let _ (exit-group 4)))
-                (return true))
+                (when (closed-row c) (return true))
+                (let _ (exit-group 4)))
               (set! expected (word c cursor))))
           (when (== i 64)
             (diag-header 9 "more than 64 modules after --std expansion")
@@ -181,7 +183,9 @@
           (diag-node c (+ root 1) "module name does not match manifest '(source ...)'")
           (return false))
         (when c.web
-          (for j root c.count
+          (let nodes (u64 c.count))
+          (assert (<= nodes 262144))
+          (for j root nodes
             (when (and (== (kind c j) Tok.Name) (equal (word c j) "linux"))
               (diag-write "Linux capability unavailable on wasm32\n")
               (return false)))))
@@ -189,16 +193,15 @@
         (let row (ref (at c.memo i)))
         (set! row.root root)
         (set! row.path path)
-        (let name (ref (at c.nodes (+ root 1))))
-        (set! row.name-start (- name.start (u32 start)))
-        (set! row.name-size name.size)
+        (set! row.name-start (- (at c.nodes (+ root 1) start) (u32 start)))
+        (set! row.name-size (at c.nodes (+ root 1) size))
         (set! row.src (window c.source start (- c.size start)))))
 
     (return false))
 
   (fn show-row ((p (ref Plan)) (o (ref Buffer))) unit
     (uses (read p) (write o))
-    (bounds (stack 200) (steps 281474976710656))
+    (bounds (stack 192) (steps 281474976710656))
     (spec
       (ensures
         (or o.error
@@ -207,10 +210,12 @@
             (appended-providers o p.row p.selected p.count)))))
 
     (text o "row")
-    (for i (+ p.row 1) (at p.tree p.row end)
+    (let first (+ p.row 1))
+    (let end (u64 (at p.tree p.row end)))
+    (assert (<= end 16384))
+    (for i first end
       (byte o 32)
-      (let node (at p.tree i))
-      (text o (window p.source node.start node.size)))
+      (text o (window p.source (at p.tree i start) (at p.tree i size))))
 
     (byte o 10)
     (let providers (u64 p.count))
@@ -228,15 +233,18 @@
 
   (fn clear-row ((c (ref Driver))) unit
     (uses (write c))
-    (bounds (stack 192) (steps 4294967296))
+    (bounds (stack 112) (steps 4294967296))
     (spec
       (ensures
         (== c.out.used 0)
         (forall i 0 c.count
           (and (== (at c.symbol i) 0) (== (at c.binding i) 0) (== (at c.pc i) 0)))))
 
-    (for i 0 (len c.names)
-      (set! (at c.names i id) 0))
+    (let names (len c.names))
+    (assert (<= names 65536))
+    (for slot 0 names
+      (invariant (<= slot names))
+      (set! (at c.names slot id) 0))
 
     (let nodes (u64 c.count))
     (assert (<= nodes 262144))
@@ -245,7 +253,7 @@
       (set! (at c.symbol i) 0)
       (set! (at c.binding i) 0)
       (set! (at c.pc i) 0)
-      (set! (at c.values i) (span-record 0 0 0 0)))
+      (set! (at c.values i) (ProofSpan 0 0 0 0)))
 
     (set! c.out.used 0)
     (return unit))
@@ -272,24 +280,42 @@
     (uses linux (read s))
     (bounds (stack 120) (steps 1048576))
 
-    (when (== pos (len s)) (return (write-line "    <end of exports>")))
+    (when (== pos (len s)) (return (diag-write "    <end of exports>\n")))
     (let (mut start) (type u64 pos))
-    (while (and (> start 0) (< (- pos start) 60) (!= (at s (- start 1)) 10))
-      (invariant (<= start pos))
-      (decreases start)
-      (set! start (- start 1)))
+    (for before 0 60
+      (invariant (<= start pos) (<= before 60))
+      (when (and (> start 0) (!= (at s (- start 1)) 10)) (set! start (- start 1))))
 
     (let (mut end) (type u64 pos))
-    (while (and (< end (len s)) (< (- end start) 120) (!= (at s end) 10))
-      (decreases (- (len s) end))
-      (set! end (+ end 1)))
+    (let (mut width) (type u64 (- pos start)))
+    (while (< width 120)
+      (decreases (- 120 width))
+      (when (and (< end (len s)) (!= (at s end) 10)) (set! end (+ end 1)))
+      (set! width (+ width 1)))
 
     (diag-write "    ")
-    (write-line (window s start (- end start)))
-    (for i start (+ pos 4)
-      (diag-write " "))
+    (diag-write (window s start (- end start)))
+    (diag-write "\n")
+    (for i 0 64
+      (invariant (<= i 64))
+      (when (< i (+ 4 (- pos start))) (diag-write " ")))
 
-    (return (write-line "^")))
+    (return (diag-write "^\n")))
+
+  (fn shared-prefix ((header (slice u8)) (previous (slice u8))) u64
+    (uses (read header previous))
+    (bounds (stack 48) (steps 104857620))
+    (spec
+      (ensures (<= result (len header))))
+
+    (let size (len header))
+    (assert (<= size 4194304))
+    (for pos 0 size
+      (invariant (<= pos size))
+      (when (or (>= pos (len previous)) (!= (at header pos) (at previous pos)))
+        (return pos)))
+
+    size)
 
   (fn compatible-exports ((c (ref Driver)) (p (ref Plan)) (m u64)) bool
     (uses linux (write c p))
@@ -300,8 +326,6 @@
         (not c.signature)
         (implies result (matches-provider-digest c m (old p.headers) p.headers))))
 
-    (let o c.out)
-    (let name (word c (+ m 1)))
     (let (mut path) (type (slice u8) ""))
     (set! c.signature true)
     (let files (u64 c.file-count))
@@ -310,53 +334,51 @@
       (invariant (<= i files))
       (when (== (at c.files i root) m)
         (set! path (at c.files i path))
-        (when (!= (at c.files i marker) 0) (text o "(pure)"))))
+        (when (!= (at c.files i marker) 0) (text c.out "(pure)"))))
 
-    (for i (+ m 3) (after-second c m)
-      (compact c (resolve c i)))
+    (let exports (u64 (- (after-second c m) (+ m 3))))
+    (assert (<= exports 262144))
+    (for i 0 exports
+      (invariant (<= i exports))
+      (compact c (resolve c (+ m 3 i))))
 
     (set! c.signature false)
-    (let header (window o.data 0 o.used))
-    (set! o.used 0)
-    (let j (provider-index p.files name))
+    (let header (window c.out.data 0 c.out.used))
+    (set! c.out.used 0)
+    (let bytes (len header))
+    (assert (<= bytes 4194304))
+    (let j (provider-index p.files (word c (+ m 1))))
     (let (mut prior) (type ProviderHeader))
-    (when (and (not o.error) (< j (len p.files)))
+    (when (and (not c.out.error) (< j (len p.files)))
       (let base (* j 33))
-      (let saved (window p.headers (+ base 1) 32))
-      (let spare (- (len p.headers) (* 33 (len p.files))))
-      (let stride (* 8 (/ spare (* 8 (len p.files)))))
+      (let stride
+        (* 8 (/ (- (len p.headers) (* 33 (len p.files))) (* 8 (len p.files)))))
       (let slot (window p.headers (- (len p.headers) (* (+ j 1) stride)) stride))
-      (let records (view-as ProviderHeader slot))
       (when (== (at p.headers base) 0)
-        (sha256 header saved)
+        (sha256 header (window p.headers (+ base 1) 32))
         (set! (at p.headers base) 1)
         (when (<= (+ 32 (len header)) stride)
-          (let dst (window slot 32 (len header)))
-          (for i 0 (len header)
-            (set! (at dst i) (at header i)))
+          (for i 0 bytes
+            (invariant (<= i bytes))
+            (set! (at slot (+ 32 i)) (at header i)))
 
-          (set! (at records 0) (ProviderHeader path dst))
+          (set!
+            (at (view-as ProviderHeader slot) 0)
+            (ProviderHeader path (window slot 32 bytes)))
           (set! (at p.headers base) 2))
         (return true))
       (let (mut current) (type (array u8 32)))
       (sha256 header current)
-      (when (equal saved current) (return true))
-      (when (== (at p.headers base) 2) (set! prior (at records 0))))
+      (when (equal (window p.headers (+ base 1) 32) current) (return true))
+      (when (== (at p.headers base) 2)
+        (set! prior (at (view-as ProviderHeader slot) 0))))
     (diag-write "Incompatible provider exports: ")
-    (write-line name)
-    (diag-header-item 4 "provider " name
-      " has inconsistent exports across manifest rows")
+    (write-line (word c (+ m 1)))
+    (diag-header-item 4 "provider "
+      (word c (+ m 1)) " has inconsistent exports across manifest rows")
     (diag-node c (+ m 1) "incompatible public signature in this manifest row")
     (when (and (!= (len prior.path) 0) (!= (len path) 0))
-      (let (mut pos) (type u64 0))
-      (while
-        (and
-          (< pos (len header))
-          (< pos (len prior.text))
-          (== (at header pos) (at prior.text pos)))
-        (decreases (- (len header) pos))
-        (set! pos (+ pos 1)))
-
+      (let pos (shared-prefix header prior.text))
       (diag-write "  = expected signature from ")
       (write-line prior.path)
       (signature-excerpt prior.text pos)
