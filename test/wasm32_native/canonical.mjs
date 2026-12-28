@@ -109,8 +109,8 @@ function edges(name, wasm) {
 }
 
 const byteLimits = {
-    quicksort: 281, sha256: 898, byte_scan: 161, sexpr_parse: 398,
-    btree_ops: 1068, simd_dot: 188, sat_tiny: 676, mini_compile: 429,
+    quicksort: 281, sha256: 895, byte_scan: 161, sexpr_parse: 397,
+    btree_ops: 1067, simd_dot: 188, sat_tiny: 675, mini_compile: 429,
 };
 
 function check(name) {
@@ -190,7 +190,7 @@ const rows = names.map(check);
 const sum = field => rows.reduce((total, row) => total+row[field], 0);
 const summary = {v8_checksums:names.length, smaller_than_Oz:names.length,
     stage0_dev_release_equal:true, bytes:sum('bytes'), clang_Oz_bytes:sum('clang_Oz_bytes')};
-if (!only.length) assert(summary.bytes <= 4099, 'canonical modules grew');
+if (!only.length) assert(summary.bytes <= 4093, 'canonical modules grew');
 if (compare) {
     Object.assign(summary, {v8:process.versions.v8, trials, warmups_per_chunk:warmups,
         clang_O3_bytes:sum('clang_O3_bytes'),

@@ -271,6 +271,31 @@ const changedIndex = example('changed-index', linearProgram(
 assert.equal(changedIndex.run(0), 3);
 assert.equal(changedIndex.run(1), 3);
 
+// Inverting an inner test must retain signedness. A branch to the end
+// of the outer arm is not a branch to its else.
+let tailCases = 0;
+const limits = [0, 1, 63, 64, 0x7fffffff, 0x80000000, 0xfffffffe, 0xffffffff];
+for (const [op, test] of [
+    ['==', (x, y) => x === y], ['!=', (x, y) => x !== y],
+    ['<', (x, y) => x < y], ['<=', (x, y) => x <= y],
+    ['>', (x, y) => x > y], ['>=', (x, y) => x >= y],
+    ['signed-lt', (x, y) => (x | 0) < (y | 0)],
+    ['signed-gt', (x, y) => (x | 0) > (y | 0)],
+]) {
+    const {run} = example('tail-guard', '(module Test (export run) (import) (linear-memory) ' +
+        '(fn run ((x u32) (y u32) (take u32)) u32 ' + prefix +
+        ' (let (mut value) (type u32 3)) (if (== take 1)' +
+        ' (body (when (' + op + ' x y) (set! value 7)))' +
+        ' (body (set! value 11))) (return value)))');
+    for (const x of limits) for (const y of limits) {
+        assert.equal(run(x, y, 0), 11);
+        assert.equal(run(x, y, 1), test(x, y) ? 7 : 3);
+        tailCases += 2;
+    }
+}
+assert.equal(tailCases, 1024);
+console.log('tail_guard_cases=' + tailCases);
+
 // A conditional add/sub followed by a read may consume a comparison,
 // not a raw word. Negating the one-byte -64 immediate needs two bytes.
 let conditionalCases = 0;
