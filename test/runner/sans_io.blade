@@ -1,6 +1,6 @@
 (module ClosureCases
   (export run-sans_io)
-  (import Process NativeTest LibraryCases Fixtures Workspace Trials)
+  (import Process NativeTest LibraryCases Fixtures Workspace Trials BootFiles)
 
   (struct Counts
     (checks u64)
@@ -262,6 +262,93 @@
     (formatted
       (changed renamed "(import)" "(import Leaf)") "||0|(assert (== (submit) 0))|"))
 
+  (fn routes ((s (ref Launch)) (north (slice u8)) (south (slice u8)) (mask u64)) unit
+    (uses linux (write s) (read north south))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (store s "@/north"
+      (select (== (& mask 1) 0) north (changed north "(submit)" "(live)")))
+    (store s "@/south"
+      (select (== (& mask 2) 0) south (changed south "(submit)" "(live)"))))
+
+  (fn switches
+    ((s (ref Launch))
+      (counts (ref Counts))
+      (files (slice u8))
+      (leaf (slice u8))
+      (expected (slice u8))) unit
+    (uses linux (write s counts) (read files leaf expected))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let north (fetch s "@/north"))
+    (let south (fetch s "@/south"))
+    (let module-text (changed leaf "(export submit)" "(export submit live)"))
+    (let branch
+      "(fn live () u64 $1 (bounds (stack 128) (steps 18)) (spec (ensures (== result 0))) (let _ $2) (return 0))")
+    (let start counts.controls)
+    (for pass 0 2
+      (let defined (== pass 1))
+      (let dir
+        (join
+          (select defined "@/declared" "@/inferred")
+          (select (== (find files "@/root") 0) "-first" "-last")))
+      (directory (path s dir))
+      (let cached (args (join "build --cache=" dir) files))
+      (let live (formatted branch (select defined "(uses linux)|(argc)" "|(argc)")))
+      (let op (select defined "linux" "argc"))
+      (let reason (join "Leaf.live: " op))
+      (store s "@/leaf" (formatted module-text (join live "||0||")))
+      (build-image s (args dev cached) "@/closed")
+      (require s (== (prefix-lines s.errors "cache miss: ") 4) "closed cold cache")
+      (verify-both s "@/closed" 0)
+      (quiet s "@/closed" 0)
+      (execute s (args "build/blade_rel audit --strict" files) 0)
+      (require s (exact-line s.output expected) "unreachable live route")
+      (set! counts.checks (+ counts.checks 5))
+      (for mask 1 4
+        (routes s north south mask)
+        (all-phases s counts files reason)
+        (let (mut first) (type (slice u8) ""))
+        (for tier 0 2
+          (let cc (select (== tier 0) dev release))
+          (failure s counts
+            (args (args cc cached) "-o @/bad") 56
+            (join "pure: " reason))
+          (require s
+            (and
+              (exact-line s.errors (join "pure: " reason))
+              (exact-line s.errors
+                (join "error[E056]: pure module boundary violated by '" (join op "'")))
+              (has s.errors (path s "--> @/leaf:"))
+              (has s.errors (path s "::: @/root:")))
+            "cached route through live provider")
+          (when (== tier 0) (set! first (join s.errors "")))
+          (require s (same s.errors first) "cached closure diagnostics"))
+
+        (routes s north south 0)
+        (assemble s (args release cached))
+        (require s
+          (and
+            (== (prefix-lines s.errors "cache hit: ") 4)
+            (== (prefix-lines s.errors "cache miss: ") 0))
+          "rejected route changed cache")
+        (same-file s "@/closed" "@/app")
+        (quiet s "@/app" 0)
+        (set! counts.checks (+ counts.checks 3))))
+
+    (need (== (- counts.controls start) 36) "cached route controls")
+    (routes s north south 3)
+    (let safe (formatted branch "|0"))
+    (store s "@/leaf" (formatted module-text (join safe "||0||")))
+    (execute s (args "build/blade_rel audit --strict" files) 0)
+    (let direct (changed expected "Leaf.forward Leaf.submit" "Leaf.live"))
+    (require s (exact-line s.output direct) "alternate pure route")
+    (assemble s (args "build/blade_rel build" files))
+    (verify-both s "@/app" 0)
+    (quiet s "@/app" 0)
+    (set! counts.checks (+ counts.checks 4))
+    (routes s north south 0))
+
   (fn diamond ((s (ref Launch)) (counts (ref Counts)) (probe (slice u8))) unit
     (uses linux (write s counts) (read probe))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -329,7 +416,8 @@
               (has s.errors (path s "--> @/leaf:"))
               (has s.errors (path s "::: @/root:"))) "diamond boundary")))
 
-      (need (== (- counts.controls start) 28) "diamond edit coverage"))
+      (need (== (- counts.controls start) 28) "diamond edit coverage")
+      (switches s counts files leaf expected))
 
     (return unit))
 
