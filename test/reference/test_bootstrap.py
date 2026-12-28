@@ -547,13 +547,13 @@ def witness_cases(work, root):
     fifo = (ring + 'witness seed=0x2 observation=10 original=0 mutant=1 model=0 '
             'initial=empty,capacity:3 trace: push 1 push 0 read 2\n'
             'replay: ./test.sh --witness bytering 55 --replay 2\n')
-    tree = (f'fast: SURVIVED 201 src/std/collections/btree.blade:{location(btree, start)}:'
+    tree = (f'fast: SURVIVED 204 src/std/collections/btree.blade:{location(btree, start)}:'
             'constant 0 -> 1\n'
             'witness seed=0x2 observation=389 original=7 mutant=8 model=7 initial=empty trace: '
             'put 11=0 put 6=0 put 12=0 put 10=0 put 4=0 put 2=0 put 3=0 put 9=0 put 8=0 '
             'put 13=0 put 7=0 put 1=0 put 16=0 put 5=0 put 14=0 put 0=0 remove 0 put 7=0\n'
-            'replay: ./test.sh --witness btree 201 --replay 2\n')
-    for model, index, expected in [('bytering', '55', fifo), ('btree', '201', tree)]:
+            'replay: ./test.sh --witness btree 204 --replay 2\n')
+    for model, index, expected in [('bytering', '55', fifo), ('btree', '204', tree)]:
         check(model, f'{model} {index}', expected)
         check(model + '-replay', f'{model} {index} --replay 2', expected)
         src = ROOT / 'src/std/collections' / f'{model}.blade'
