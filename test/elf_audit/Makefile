@@ -79,7 +79,8 @@ CT_MODULES := $(addprefix ../../,$(shell cut -d'|' -f1 ../runner/ct.modules))
 CT_CASES := public core sha hmac hkdf chacha crypto
 CT_IMAGES := $(foreach c,$(CT_CASES),$(addprefix $(BUILD)/ct-$(c)-,dev.elf rel.elf dev-build.elf rel-build.elf))
 CHECKED := btree_ops byte_scan mini_compile quicksort sat_tiny sexpr_parse sha256 simd_dot
-CODEGEN := $(BUILD)/indices.elf $(BUILD)/loops.elf $(BUILD)/loops-wide.elf
+CODEGEN := $(BUILD)/indices.elf $(BUILD)/loops.elf $(BUILD)/loops-wide.elf \
+           $(BUILD)/homes.elf $(BUILD)/homes-wide.elf $(BUILD)/guards.elf $(BUILD)/routes.elf
 NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) \
                  $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN)
 APP := ../../examples/status_app
@@ -103,6 +104,11 @@ native-images: | $(BUILD)
 	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/counted_loops.blade -o $(BUILD)/loops.elf
 	echo '(module Wide (export) (import) (fn unused () u64 (stack-fuel 1) (bounds (stack 32) (steps 8)) (return 0)))' >$(BUILD)/wide.blade
 	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/counted_loops.blade $(BUILD)/wide.blade -o $(BUILD)/loops-wide.elf
+	$(COMPILER)/blade_rel build ../blade/codegen/register_homes.blade -o $(BUILD)/homes.elf
+	$(COMPILER)/blade_rel build ../blade/codegen/register_homes.blade $(BUILD)/wide.blade -o $(BUILD)/homes-wide.elf
+	$(COMPILER)/blade_rel build --nonfunc ../blade/codegen/index_guards.blade -o $(BUILD)/guards.elf
+	sed 's/(export run)/(export run Meter)/' ../blade/fuzz/routes.blade >$(BUILD)/routes.blade
+	$(COMPILER)/blade_rel build --nonfunc $(BUILD)/routes.blade ../blade/fuzz/run_routes.blade -o $(BUILD)/routes.elf
 	@set -e; ct() { name=$(BUILD)/ct-$$1; shift; \
 	    $(COMPILER)/blade1 --internal-dev "$$@" -o $$name-dev.elf; \
 	    $(COMPILER)/blade_rel --internal-release "$$@" -o $$name-rel.elf; \

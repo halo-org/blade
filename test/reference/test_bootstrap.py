@@ -340,6 +340,61 @@ def quotient_cases(tmp, root):
     print(f'quotient_pairs={runs*len(probes)} counted_loop_runs={runs}')
 
 
+def register_cases(tmp, root):
+    # Keep the original callees. Exercise the same mutable and immutable
+    # bounds with register homes and with the stack-only calling convention.
+    fixture = (ROOT / 'test/blade/codegen/register_homes.blade').read_text()
+    source, wide = tmp / 'homes.blade', tmp / 'wide.blade'
+    wide.write_text('''(module Wide (export) (import)
+      (fn unused () u64 (stack-fuel 1) (bounds (stack 32) (steps 8)) 0))''')
+    source.write_text(fixture[:fixture.index('(fn main ')] + '''
+      (fn main () u64 (uses linux) (bounds (stack 16384) (steps 1125899906842624))
+        (let (mut src) (type (array u64 384)))
+        (let (mut dst) (type (array u64 384)))
+        (assert (== (read 0 src) 3072))
+        (for i 0 64
+          (let p (* i 6))
+          (let n (at src p))
+          (let x (at src (+ p 1)))
+          (let limit (at src (+ p 2)))
+          (let r (Range (i32 (at src (+ p 3))) (i32 (at src (+ p 5)))))
+          (set! (at dst p) (indexed (u32 n)))
+          (set! (at dst (+ p 1)) (snapshot n))
+          (set! (at dst (+ p 2)) (dispatch n))
+          (set! (at dst (+ p 3)) (limits x 2 3 4 5 6 7 8 9 limit))
+          (set! (at dst (+ p 4)) (u64 (compare (i32 (at src (+ p 4))) (ref r))))
+          (set! (at dst (+ p 5)) (forward x)))
+        (assert (== (write 1 dst) 3072)) 0))''')
+    maximum = (1 << 64) - 1
+    values = (0, 2**32 - 1, 2**32, 2**63, maximum - 44, maximum - 43, maximum - 1, maximum)
+    low, high = -(2**31), 2**31 - 1
+    intervals = ((low, low, high), (low, -1, high), (low, high, high), (-1, -2, 0),
+                 (-1, -1, 0), (-1, 0, 0), (0, 0, 1), (high, 0, low))
+    batches = []
+    for n, delta in product((0, 1, 2, 7, 31, 127, 128, 255), (-1, 0, 1)):
+        data, expected = bytearray(), bytearray()
+        for x, (lo, v, hi) in product(values, intervals):
+            total = (x + 44) & maximum
+            limit = (total + delta) & maximum
+            data += pack('<QQQqqq', n, x, limit, lo, v, hi)
+            expected += pack('<6Q', sum(range(3, n + 2)), sum(range(2, n + 2)),
+                             sum(range(2, n + 4)), total if total >= limit else 0,
+                             lo <= v < hi, 18)
+        batches.append((data, expected))
+    dev, rel = root / 'blade1', root / 'blade_rel'
+    rows = 0
+    for compiler, mode in ((dev, '--internal-dev'), (rel, 'build'), (rel, '--internal-release')):
+        for extra in ([], [wide]):
+            out = tmp / ('homes-' + mode + str(len(extra)))
+            run(compiler, mode, source, *extra, '-o', out)
+            for verifier in dev, rel:
+                run(verifier, 'verify', out)
+            for i, (data, expected) in enumerate(batches):
+                assert checked(out, data=data).stdout == expected, (mode, extra, i)
+                rows += 64
+    print(f'register_home_rows={rows}')
+
+
 def expression_cases(tmp, compiler):
     # Run only after the seed-only fixed points. The C model neither reads
     # the Blade source nor supplies any artifact to bootstrap.sh.
@@ -757,6 +812,7 @@ def test_bootstrap(samples=1):
             check_windows(probe)
         encoding_cases(tmp, root)
         quotient_cases(tmp, root)
+        register_cases(tmp, root)
         agent_cli_cases(tmp, root)
         check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')

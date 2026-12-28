@@ -182,6 +182,52 @@ def multi_rx():
     return data
 
 
+def segment_boundaries(tmp):
+    # Add a non-executable data page and a stack declaration to the three
+    # RX segments. Data changes alter the file witness but not any RX row.
+    path, manifest = tmp/'pages', tmp/'pages.bin'
+    data = multi_rx()
+    page, limit = len(data), 1 << 47
+    data += bytes(4096)
+    struct.pack_into('<H', data, 56, 5)
+    rw = 64 + 3*56
+    stack = rw + 56
+    struct.pack_into('<II6Q', data, rw, 1, 6, page, limit-4096, 0, 4096, 4096, 4096)
+    struct.pack_into('<II', data, stack, 0x6474e551, 6)
+    path.write_bytes(data)
+    report = audit(path, '--emit='+str(manifest))
+    check_report(data, report, 16, manifest)
+    match = '--manifest='+str(manifest)
+    for pos in (page, page+1, page+2048, len(data)-1):
+        changed = flipped(data, pos)
+        path.write_bytes(changed)
+        rows = audit(path)
+        check_report(changed, rows, 16)
+        assert rows[1:] == report[1:]
+        audit(path, match, error='manifest-mismatch')
+    rejected = 0
+    for off, fmt, value in [(24,'Q',limit-4096), (rw+4,'I',7), (rw+8,'Q',page+1),
+                            (rw+16,'Q',0x403000), (rw+16,'Q',limit), (rw+32,'Q',4097),
+                            (rw+40,'Q',4095), (rw+40,'Q',4097), (rw+48,'Q',4095),
+                            (stack,'I',2), (stack,'I',3), (stack+4,'I',7)]:
+        bad = data.copy()
+        struct.pack_into('<'+fmt, bad, off, value)
+        path.write_bytes(bad)
+        audit(path, error='elf')
+        rejected += 1
+    # A load in unused bytes of the last RX page still aliases that page.
+    for gap in (6, 7, 2048, 4095):
+        bad = data.copy()
+        struct.pack_into('<II6Q', bad, rw, 1, 6, page+gap, 0x403000+gap, 0, 1, 1, 4096)
+        path.write_bytes(bad)
+        audit(path, error='elf')
+        rejected += 1
+    path.write_bytes(data)
+    audit(path, match)
+    assert rejected == 16
+    print(f'page_rejections={rejected} data_mismatches=4')
+
+
 def translation_pair(tmp):
     # Separate BTV1 witnesses carry an exact ELF copy, not the native
     # BLADETV1 footer understood by the independent structural verifier.
@@ -357,10 +403,19 @@ def integrity(tmp, seed_rejections):
 
 
 if __name__ == '__main__':
-    AUDIT, BUILD = (Path(arg).resolve() for arg in sys.argv[1:])
+    if len(sys.argv) == 1:
+        BUILD = ROOT / 'build/elf_audit'
+        AUDIT = BUILD / 'gcc'
+        if not AUDIT.exists():
+            raise SystemExit('Run make -C test/elf_audit check to build the tools and fixtures')
+    elif len(sys.argv) == 3:
+        AUDIT, BUILD = (Path(arg).resolve() for arg in sys.argv[1:])
+    else:
+        raise SystemExit('usage: test_elf_audit.py [AUDITOR BUILD]')
     with workspace(BUILD) as tmp:
         exact, expected = fixtures()
         translation_pair(tmp)
+        segment_boundaries(tmp)
         compact_indices(tmp)
         integrity(tmp, seeds(tmp))
         print(f'native_peaks={exact + 3} stack_exact_pct={100*(exact+3)/(expected+3):.2f}')
