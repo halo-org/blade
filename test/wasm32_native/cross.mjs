@@ -667,6 +667,57 @@ for (const x of [0, 1, 0x11223344, 0x3fffffff, 0x017fff80, 0x1555aaaa]) {
 assert.equal(reverseCases, 180);
 console.log(JSON.stringify({reverseCases, bytes: reverse.bytes}));
 
+// The inner and outer selects both have loop-invariant wide literals. A
+// remainder, nonzero memory offset or ordinary call can destroy scratch
+// registers. The tail and second helpers are not unary reversals of arg 0.
+const choiceSource = readFileSync(fixture('choices.blade'), 'utf8');
+const swapped = x => wire(x).readUInt32BE();
+let choiceCases = 0, choiceRejects = 0;
+for (const [name, operand, transform] of [
+    ['leaf', 'x', x => x],
+    ['remainder', '(% x 7)', x => x % 7],
+    ['offset', '(+ x (load32 p 4))', x => x + swapped(x) + 7],
+    ['caller', '(tail x)', x => swapped(x) + 7],
+]) {
+    writeFileSync(file, choiceSource.replace('(^ y x)', '(^ y ' + operand + ')'));
+    const choices = portable(file, 'choices-' + name, false, true);
+    const data = Buffer.from(choices.memory.buffer);
+    for (const x of [0, 1, 31, 32, 33, 0x11223344, 0x3ffffffc, 0x3fffffff]) {
+        for (const n of [0, 1, 2, 3, 4, 7, 16]) {
+            for (const out of [1, 4096, data.length - 16]) {
+                let y = 0;
+                for (let k = n; k; --k) {
+                    const add = !(k & 1) ? 0xfedcba98 : k === 3 ? 0x76543210 : out;
+                    y = ((y ^ transform(x)) + add) >>> 0;
+                }
+                const words = wire(swapped(x), swapped(x) + 7, swapped(n), swapped(x + n) + n);
+                compare(choices.host, wire(x, n, out, 0, out, 16), Buffer.concat([wire(y), words]));
+                data.fill(0xa5);
+                const expected = Buffer.from(data);
+                words.copy(expected, out);
+                assert.equal(choices.run(x, n, out) >>> 0, y, name);
+                assert.deepEqual(data, expected, name);
+                ++choiceCases;
+            }
+        }
+    }
+}
+for (const [before, after] of [
+    ['(swap x)', '(swap x n)'],
+    ['(swap x)', '(swap)'],
+    ['(rotr32 x 24)', '(rotr32 x)'],
+    ['(rotr32 x 8)', '(rotr32 y 8)'],
+    ['(mix x n out)', '(mix x n)'],
+    ['(select 0x76543210 p (== n 3))', '(select 0x76543210 p)'],
+    ['0xfedcba98', '0x100000001'],
+]) {
+    const changed = choiceSource.replace(before, after);
+    assert.notEqual(changed, choiceSource);
+    choiceRejects += rejectPortable(changed, 4);
+}
+assert.deepEqual([choiceCases, choiceRejects], [672, 14]);
+console.log(JSON.stringify({choiceCases, choiceRejects}));
+
 // Nested disjunctions can select a previous predicate, but arithmetic
 // consumes that fact. Store the answers separately so errors cannot cancel.
 const predicateFile = fixture('predicates.blade');
