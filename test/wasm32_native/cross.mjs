@@ -548,3 +548,54 @@ for (const [before, after] of [
     writeFileSync(moduleFile, changed);
     assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
 }
+
+// Each iteration passes a pair and a returned tagged value into another
+// pair-returning call. A late window trap must preserve all earlier stores.
+const weave = fixture('weave.blade'), woven = join(dir, 'weave-native');
+emit(compiler, ['build', '--nonfunc', weave, fixture('native/weave_main.blade')], woven);
+execFileSync(compiler, ['verify', woven]);
+const probeWeave = probeWindows('weave', 654, woven);
+const startCases = windowCases, startTraps = windowTraps;
+for (const n of [0, 1, 2, 5, 15, 16, 17, 0xffffffff]) {
+    for (const offset of [0, 15, 16, 0xffffffff]) {
+        for (const cut of [0, 1, 14, 0xffffffff]) {
+            for (const initial of [0, 0x80000000, 0xffffffff]) {
+                const input = wire(n, offset, cut, initial, ...lanes);
+                const output = Buffer.alloc(64);
+                let left = initial, right = 23, done = 0;
+                if (n <= 16) {
+                    for (; done < n; ++done) {
+                        const x = lanes[done === cut ? offset : done];
+                        if (x === undefined) break;
+                        if (x & 1) {
+                            const mix = x ^ (left >>> 3);
+                            [left, right] = [right ^ (mix >>> 1), left ^ ((mix & 255) << 7)];
+                        } else {
+                            [left, right] = [right, left];
+                        }
+                        output.writeUInt32LE(left >>> 0, done * 4);
+                    }
+                }
+                const answer = done === n ? (left ^ (right >>> 31)) >>> 0 : undefined;
+                probeWeave(input, 20, 16, output, answer);
+            }
+        }
+    }
+}
+const weaveSource = readFileSync(weave, 'utf8');
+let weaveRejections = 0;
+for (const [before, after, status] of [
+    ['(classify state lane)', 'state', 21],
+    ['(Swap)', '(Swap x)', 34],
+    ['(case (Mix x)', '(case (Swap x)', 36],
+    ['(pick data offset)', '(pick data)', 31],
+    ['(window data start 1)', 'start', 21],
+    ['(set! state (advance state (classify state lane)))', '(set! state (classify state lane))', 21],
+]) {
+    const changed = weaveSource.replace(before, after);
+    assert.notEqual(changed, weaveSource);
+    weaveRejections += rejectPortable(changed, status);
+}
+const weaveCases = windowCases - startCases, weaveTraps = windowTraps - startTraps;
+assert.deepEqual([weaveCases, weaveTraps, weaveRejections], [222, 162, 12]);
+console.log(JSON.stringify({weaveCases, weaveTraps, weaveRejections}));
