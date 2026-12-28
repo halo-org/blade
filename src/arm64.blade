@@ -172,7 +172,11 @@
     (values (array u64 13))
     (homes (array u64 128))
     (scores (array u64 128))
-    (signatures (array u64 64))
+    (signatures (array u16 64))
+    (reversed (array bool 64))
+    (choices (array u64 2))
+    (preloads (array u8 2))
+    (base-free bool)
     (params-map (array u64 66))
     (pc (array u64 66))
     (epilogues (array u64 64))
@@ -895,7 +899,45 @@
     (when (< wasm-op WOp.AddF32) (set! destination (result-register a i)))
     (put-word a (+ (+ opcode pair) destination)))
 
+  (fn note-select ((a (ref AState)) (op u64)) unit
+    (uses (write a))
+    (bounds (stack 104) (steps 1024))
+
+    (let n a.top)
+    (set! a.top 0)
+    (when (or (== op WOp.Const32) (== op WOp.LocalGet))
+      (when (< n (len a.values))
+        (set! (at a.values n) (select-word (== op WOp.Const32) (+ A64Imm a.arg) 0))
+        (set! a.top (+ n 1)))
+      (return unit))
+    (let (mut inputs) (type u64 0))
+    (when (or (== op WOp.EqZero) (and a.memory (< op WOp.Store32))) (set! inputs 1))
+    (when (< (- op WOp.Equal) 51) (set! inputs 2))
+    (when (and (== op WOp.Select) (>= n 3))
+      (set! inputs 3)
+      (for i (- n 3) (- n 1)
+        (let value (at a.values i))
+        (when (and (!= value 0) (!= value (at a.choices 0)) (== (at a.choices 1) 0))
+          (set! (at a.choices (u64 (!= (at a.choices 0) 0))) value))))
+    (when (and (!= inputs 0) (>= n inputs))
+      (set! (at a.values (- n inputs)) 0)
+      (set! a.top (+ (- n inputs) 1)))
+    (return unit))
+
   (const LeafRegisters u64 0x11100e0b0a0908)
+
+  (fn reserve-choices ((a (ref AState)) (r u64) (free u64)) unit
+    (uses (write a))
+    (bounds (stack 56) (steps 1024))
+
+    (when (not a.leaf) (return unit))
+    (for i 0 2
+      (when (== (at a.choices i) 0) (return unit))
+      (let slot (+ r i))
+      (when
+        (or (== a.mask 0) (== a.mask WordMask) (!= (at a.choices i) (+ A64Imm a.mask)))
+        (when (< slot free) (set! (at a.preloads i) (u8 (>> LeafRegisters (* slot 8)))))
+        (when (and (== slot free) a.base-free) (set! (at a.preloads i) 12)))))
 
   (fn assign-locals ((a (ref AState)) (count u64) (end u64) (entry bool)) unit
     (uses (write a))
@@ -907,6 +949,12 @@
       (set! (at a.homes i) 0))
 
     (set! a.mask 0)
+    (set! a.top 0)
+    (set! a.base-free true)
+    (set! (at a.choices 0) 0)
+    (set! (at a.choices 1) 0)
+    (set! (at a.preloads 0) 0)
+    (set! (at a.preloads 1) 0)
     (set! a.leaf true)
     (let (mut depth) (type u64 0))
     (let (mut loops) (type u64 0))
@@ -915,6 +963,9 @@
       (let wasm-op (read-op a))
       (when (== wasm-op WOp.Call) (set! a.leaf false))
       (when (and a.memory (>= a.arg 4096)) (set! a.mask WordMask))
+      (when (or (== wasm-op WOp.RemainderU) (and a.memory (!= a.arg 0)))
+        (set! a.base-free false))
+      (when (and (> loops 0) a.leaf (== (at a.choices 1) 0)) (note-select a wasm-op))
       (when (and (and (== wasm-op WOp.Const32) (> loops 0)) (== a.mask 0))
         (when (< (- (at a.ir a.cur) WOp.And) 3) (set! a.mask a.arg)))
       (when (< (- wasm-op WOp.Block) 3)
@@ -953,7 +1004,7 @@
           (set! best score)
           (set! local i)))
 
-      (when (== best 0) (return unit))
+      (when (== best 0) (return (reserve-choices a r free)))
       (let (mut reg) (type u64 0))
       (if (< r free)
         (body
@@ -977,13 +1028,22 @@
     (put-word a (+ AOp.TestWord (<< x 5) (<< y 16)))
     (put-word a (+ AOp.SetEqual (result-register a i))))
 
+  (fn reverse-argument ((signature u64) (b (slice u8))) bool
+    (uses (read b))
+    (bounds (stack 152) (steps 1024))
+    (spec
+      (ensures
+        (implies result (== (old signature) 257))
+        (implies result (== (len (old b)) 24))))
+
+    (when (!= (len b) 24) (return false))
+    (when (!= signature 257) (return false))
+    (and (== (at b 1) 0) (== (at b 23) WOp.End) (reverse-pair b)))
+
   (fn reverse-word ((a (ref AState))) unit
     (uses (write a))
-    (bounds (stack 416) (steps 524288))
+    (bounds (stack 392) (steps 264000))
 
-    (let start (- a.cur 2))
-    (when (not (reverse-pair (window a.ir start (- (len a.ir) start)))) (return unit))
-    (set! a.cur (+ start 23))
     (let i (- a.top 1))
     (let source (operand-register a i))
     (put-word a (+ AOp.ReverseWord (<< source 5) (result-register a i))))
@@ -1018,20 +1078,10 @@
     (put-word a (+ code (<< y 16) (<< (& imm 31) 10) (<< x 5) result))
     true)
 
-  (fn lower-body ((a (ref AState)) (id u64)) unit
+  (fn begin-frame ((a (ref AState)) (id u64) (params-n u64) (count u64)) unit
     (uses (write a))
-    (bounds (stack 1056) (steps 17592186044416))
+    (bounds (stack 384) (steps 1048576))
 
-    (let size (leb32 a false))
-    (let end (+ a.cur size))
-    (let params-n (& (at a.params-map id) 255))
-    (let (mut count) (type u64 params-n))
-    (when (!= (pick-byte a) 0)
-      (set! count (+ count (pick-byte a)))
-      (let _ (pick-byte a)))
-    (set! (at a.pc id) a.out.used)
-    (assign-locals a count end (== id a.entry))
-    (when a.failed (return unit))
     (for i 0 params-n
       (when (and (== id a.entry) (!= (& a.align-mask (u8 (<< 1 i))) 0))
         (put-word a AOp.AlignmentMask)
@@ -1065,6 +1115,33 @@
 
     (when (or (not a.leaf) (== a.mask WordMask)) (set! a.mask 0))
     (when (!= a.mask 0) (to-register a 13 (+ A64Imm a.mask)))
+    (for i 0 2
+      (when (!= (at a.preloads i) 0)
+        (to-register a (at a.preloads i) (at a.choices i))))
+
+    (return unit))
+
+  (fn lower-body ((a (ref AState)) (id u64)) unit
+    (uses (write a))
+    (bounds (stack 992) (steps 17592186044416))
+
+    (let size (leb32 a false))
+    (let end (+ a.cur size))
+    (let params-n (& (at a.params-map id) 255))
+    (let (mut count) (type u64 params-n))
+    (when (!= (pick-byte a) 0)
+      (set! count (+ count (pick-byte a)))
+      (let _ (pick-byte a)))
+    (when (or (> end (len a.ir)) (>= a.cur end)) (return (fail-op a)))
+    (set! (at a.pc id) a.out.used)
+    (set!
+      (at a.reversed id)
+      (and
+        (!= id a.entry)
+        (reverse-argument (at a.params-map id) (window a.ir a.cur (- end a.cur)))))
+    (assign-locals a count end (== id a.entry))
+    (when a.failed (return unit))
+    (begin-frame a id params-n count)
     (set! a.exit-pc (at a.epilogues id))
     (set! a.base-reg 0)
     (set! a.top 0)
@@ -1075,12 +1152,26 @@
     (while (and (< (+ a.cur 1) end) (not a.failed))
       (decreases (- end a.cur))
       (let wasm-op (read-op a))
-      (if (and (== wasm-op WOp.And) (== (at a.ir a.cur) WOp.EqZero))
+      (cond
+        (on (and (== wasm-op WOp.Call) (< a.arg id) (at a.reversed a.arg))
+          (body
+            (reverse-word a)))
+        (on (and (== wasm-op WOp.And) (== (at a.ir a.cur) WOp.EqZero))
+          (body
+            (mask-test a)))
         (body
-          (mask-test a))
-        (body
+          (when (and (== wasm-op WOp.Select) (>= a.top 3))
+            (for i 0 2
+              (when (!= (at a.preloads i) 0)
+                (for j (- a.top 3) (- a.top 1)
+                  (when (== (at a.values j) (at a.choices i))
+                    (set! (at a.values j) (at a.preloads i)))))))
           (when (not (shifted-op a wasm-op)) (arm-op a wasm-op))))
-      (when (== wasm-op WOp.LocalGet) (reverse-word a))
+      (when (== wasm-op WOp.LocalGet)
+        (let start (- a.cur 2))
+        (when (reverse-pair (window a.ir start (- end start)))
+          (set! a.cur (+ start 23))
+          (reverse-word a)))
       (let depth a.top)
       (when
         (or
@@ -1182,7 +1273,7 @@
           (let result (pick-byte a))
           (when (> result 2) (return false))
           (set! a.cur (+ a.cur result))
-          (set! (at a.signatures i) (+ arity (<< result 8)))))
+          (set! (at a.signatures i) (u16 (+ arity (<< result 8))))))
       (when (== section WSection.Functions)
         (set! a.count n)
         (for i 0 n
@@ -1218,7 +1309,7 @@
 
   (fn emit-linear ((ir (slice u8)) (o (ref Buffer)) (abi (ref Entry))) bool
     (uses (read ir abi) (write o))
-    (bounds (stack 13840) (steps 36028797018963968))
+    (bounds (stack 13480) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
@@ -1379,7 +1470,7 @@
 
   (fn wasm-heights ((ir (slice u8)) (space (mut-slice u64))) bool
     (uses (read ir) (write space))
-    (bounds (stack 13200) (steps 36028797018963968))
+    (bounds (stack 12904) (steps 36028797018963968))
 
     (let (mut state) (type AState))
     (let a (ref state))
