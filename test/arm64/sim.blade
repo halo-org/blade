@@ -283,7 +283,7 @@
 
   (fn memory ((c (ref Code)) (w u64) (d u64) (n u64) (size u64)) unit
     (uses (write c))
-    (bounds (stack 232) (steps 6648))
+    (bounds (stack 232) (steps 5892))
 
     (let store (== (& w 0x400000) 0))
     (let (mut off) (type u64 (* size (& (>> w 10) 4095))))
@@ -580,9 +580,53 @@
 
     (return n))
 
+  (enum Pair u64
+    (None 0)
+    (Words 1)
+    (Stack 2)
+    (Push 3)
+    (Pop 4))
+
+  (fn pair-mode ((w u64) (n u64)) u64
+    (bounds (stack 40) (steps 75))
+
+    (when (!= n 31)
+      (when (== (& w 0xffe00000) 0x29000000) (return Pair.Words))
+      (return Pair.None))
+    (when (== (& w 0xffa00000) 0xa9000000) (return Pair.Stack))
+    (let units (& (>> w 15) 127))
+    (when (!= (& units 1) 0) (return Pair.None))
+    (let key (& w 0xffc00000))
+    (when (and (== key 0xa9800000) (> units 64)) (return Pair.Push))
+    (when (and (== key 0xa8c00000) (> units 0) (< units 64)) (return Pair.Pop))
+    (return Pair.None))
+
+  (fn adjust-sp ((c (ref Code)) (delta u64)) unit
+    (uses (write c))
+    (bounds (stack 192) (steps 1226))
+
+    (read-reg c 31 true false)
+    (emit c 0x808d48 3)
+    (emit c delta 4)
+    (return (write-reg c 31)))
+
+  (fn conditional-compare ((c (ref Code)) (w u64) (n u64) (imm u64) (nzcv u64)) bool
+    (uses (write c))
+    (bounds (stack 200) (steps 1125))
+
+    (let cc (& (>> w 12) 15))
+    (when
+      (or (== n 31) (and (!= nzcv 6) (!= nzcv 2)) (and (>= cc 4) (< cc 8)) (> cc 13))
+      (return false))
+    (read-reg c n false false)
+    (emit c (+ 0x570 (condition cc)) 2)
+    (emit c (+ 0xb8 (<< (+ imm (u64 (== nzcv 2))) 8)) 5)
+    (emit c (+ 0xf883 (<< imm 16)) 3)
+    (return true))
+
   (fn instruction ((c (ref Code)) (i u64) (w u64)) bool
     (uses (write c))
-    (bounds (stack 408) (steps 70390))
+    (bounds (stack 408) (steps 68724))
 
     (let d (& w 31))
     (let n (& (>> w 5) 31))
@@ -599,17 +643,20 @@
       (return true))
     (when (== w 0xd4000001) (return (supervisor c i)))
     (when (branch c i w d) (return true))
-    (let stack-pair (and (== n 31) (== (& w 0xffa00000) 0xa9000000)))
-    (let word-pair (and (!= n 31) (== (& w 0xffe00000) 0x29000000)))
-    (when (or stack-pair word-pair)
+    (when (== (& w 0xffe00c10) 0x7a400800) (return (conditional-compare c w n m d)))
+    (let mode (pair-mode w n))
+    (when (!= mode Pair.None)
       (let second (& (>> w 10) 31))
       (when (or (== d second) (or (== d 31) (== second 31))) (return false))
-      (let off (& (>> w 15) 63))
-      (let bytes (select stack-pair 8 4))
-      (let base (select stack-pair 0xf9000000 0xb9000000))
+      (let units (& (>> w 15) 127))
+      (let off (select (>= mode Pair.Push) (u64 0) units))
+      (let bytes (select (== mode Pair.Words) 4 8))
+      (let base (select (== mode Pair.Words) 0xb9000000 0xf9000000))
       (let single (+ (+ base (& w 0x400000)) (<< off 10)))
+      (when (== mode Pair.Push) (adjust-sp c (* 8 (- units 128))))
       (memory c single d n bytes)
       (memory c (+ single 1024) second n bytes)
+      (when (== mode Pair.Pop) (adjust-sp c (* 8 units)))
       (return true))
     (let (mut size) (type u64 (address-mode w)))
     (when (and (== n 15) (and (!= m 31) (== (& w 0x0120fc00) 0x00204800)))
@@ -654,7 +701,7 @@
 
   (fn main () u64
     (uses linux)
-    (bounds (stack 872) (heap 2359296) (steps 2316454096))
+    (bounds (stack 872) (heap 2359296) (steps 2261862419))
     (spec
       (requires (linux-argv))
       (ensures (<= result 9)))
