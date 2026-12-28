@@ -70,6 +70,15 @@ static void extents(void) {
     }
 }
 
+static void field_pairs(const Extent *parts, size_t n) {
+    for (size_t i = 0; i < n; ++i) for (size_t j = 0; j < n; ++j) {
+        Query q = {.extents={parts[i],parts[j]}};
+        emit(&q, separate(parts[i],parts[j]));
+        q.extents[1].root = 2;
+        emit(&q, parts[i].storage != 2);
+    }
+}
+
 /* The layout, including padding and element stride, comes from C, not
    from Blade. Exercise whole-record loans, nested fields, subwindows and
    adjacent array elements both locally and through argument roots. */
@@ -86,12 +95,18 @@ static void fields(void) {
             FIELD(rows[1]), FIELD(rows[1].tag), FIELD(rows[1].left), FIELD(rows[1].right)
         };
 #undef FIELD
-        for (size_t i = 0; i < LENGTH(parts); ++i) for (size_t j = 0; j < LENGTH(parts); ++j) {
-            Query q = {.extents={parts[i],parts[j]}};
-            emit(&q, separate(parts[i],parts[j]));
-            q.extents[1].root = 2;
-            emit(&q, storage != 2);
-        }
+        field_pairs(parts,LENGTH(parts));
+
+        /* The two words touch. A two-byte window crossing their common
+           endpoint overlaps each of them, but each byte alone touches
+           just one field. */
+        typedef struct { uint64_t left, right; } Pair;
+        const Word mid = offsetof(Pair,right), end = sizeof(Pair);
+        Extent pair[] = {
+            {1,storage,end,0,end}, {1,storage,end,0,mid}, {1,storage,end,mid,end},
+            {1,storage,end,mid-1,mid}, {1,storage,end,mid,mid+1}, {1,storage,end,mid-1,mid+1}
+        };
+        field_pairs(pair,LENGTH(pair));
     }
 }
 
@@ -267,6 +282,8 @@ static void indexed(void) {
 /* A change in the upper word must still be visible when all low words
    agree. Keep the three links of the LE chain independently essential. */
 static void wide_indexed(void) {
+    projection(RETURN_POST,EQ,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX);
+    projection(RETURN_POST,EQ,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT32_MAX);
     const Word unit = UINT64_C(1) << 32;
     const Word mid[] = {unit, UINT64_C(1)<<63, UINT64_MAX-unit};
     for (size_t i=0; i<LENGTH(mid); ++i) {
@@ -398,6 +415,6 @@ int main(int argc, char **argv) {
         putchar('\n');
         if (!counts[i][1] || counts[i][0] <= forged[i] || (i != EXTENT && !forged[i])) return 1;
     }
-    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11231 &&
-             counts[GUARD][1] == 42 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 18);
+    return !(counts[EXTENT][0] + counts[EXTENT][1] == 11447 &&
+             counts[GUARD][1] == 42 && counts[IDENTITY][1] == 10 && counts[INDEXED][1] == 19);
 }
