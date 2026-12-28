@@ -7011,6 +7011,96 @@
 
       (return n)))
 
+  (struct Inputs
+    (first u64)
+    (stop u64)
+    (manifest bool)
+    (directory (slice u8)))
+
+  (fn long-option (params (s (slice u8))) bool
+    (uses (read s))
+    (bounds (stack 32) (steps 128))
+
+    (body
+      (return (and (>= (len s) 2) (== (at s 0) 45) (== (at s 1) 45)))))
+
+  (fn input-options
+    (params
+      (c (ref Driver))
+      (inputs (ref Inputs))
+      (worker bool)
+      (query bool)
+      (costing bool)) bool
+    (uses linux (write c inputs))
+    (bounds (stack 368) (steps 34359738368))
+
+    (body
+      (let (mut first) (type u64 inputs.first))
+      (let stop inputs.stop)
+      (let (mut directory) (type (slice u8) ""))
+      (when (not c.syntax-only)
+        (body
+          (for option 0 2
+            (body
+              (when (< first stop)
+                (body
+                  (let flag (argv first))
+                  (if (equal flag "--std-dir")
+                    (body
+                      (when (!= (len directory) 0)
+                        (body
+                          (explain-cli "duplicate --std-dir")
+                          (return false)))
+                      (set! first (+ first 1))
+                      (when (< first stop) (body (set! directory (argv first))))
+                      (when (or (== (len directory) 0) (long-option directory))
+                        (body
+                          (explain-cli "expected a directory after --std-dir")
+                          (return false)))
+                      (set! first (+ first 1)))
+                    (body
+                      (when (== c.std 0)
+                        (body
+                          (when (equal flag "--std") (body (set! c.std 1)))
+                          (when (equal flag "--std=LinuxHost") (body (set! c.std 2)))
+                          (when (equal flag "--std=Replay") (body (set! c.std 3)))
+                          (when (!= c.std 0) (body (set! first (+ first 1))))))))))))
+
+          (when (and (== c.std 0) (!= (len directory) 0)) (body (set! c.std 1)))))
+      (when (>= first stop)
+        (body
+          (when (== first stop) (body (explain-cli "no input files specified")))
+          (return false)))
+      (let manifest (equal (argv first) "--manifest"))
+      (when (and manifest (!= c.std 0))
+        (body
+          (explain-cli "--std and --manifest are mutually exclusive")
+          (return false)))
+      (when (and worker (or manifest (!= c.std 0) c.caching))
+        (body
+          (explain-cli "session requires explicit files and no --cache")
+          (return false)))
+      (when (and query manifest)
+        (body
+          (explain-cli "semantic inspection expects source files, not a manifest")
+          (return false)))
+      (when (not manifest)
+        (body
+          (for i first stop
+            (body
+              (let flag (argv i))
+              (when
+                (or
+                  (long-option flag)
+                  (and (or query costing) (> (len flag) 0) (== (at flag 0) 45)))
+                (body
+                  (explain-cli-arg "unknown option " flag)
+                  (return false)))))))
+      (set! inputs.first first)
+      (set! inputs.manifest manifest)
+      (set! inputs.directory directory)
+      (return true)))
+
   (fn catalog-path (params (dir (slice u8)) (dst (mut-slice u8))) (slice u8)
     (uses (read dir) (write dst))
     (bounds (stack 120) (steps 2097152))
@@ -7786,48 +7876,52 @@
       (erase-bytes (view-as u8 (window c.values 0 count)))
       (return unit)))
 
-  (fn fresh-workspace (params (c (ref Driver))) (mut-slice Token)
-    (uses linux (trust Arena.mmap) (write c))
-    (bounds (stack 640) (heap 24240128) (steps 1099511627776))
+  (struct Workspace
+    (data (mut-slice u8))
+    (used u64))
+
+  (fn take-space (params (w (ref Workspace)) (size u64)) (mut-slice u8)
+    (uses (write w))
+    (bounds (stack 72) (steps 128))
+    (spec
+      (requires (<= w.used (len w.data)) (<= size (- (len w.data) w.used)))
+      (ensures
+        (== result (window w.data (old w.used) size))
+        (== w.used (+ (old w.used) size))))
 
     (body
-      (set! c.nodes (view-as Node (mmap 5242880)))
-      (set! c.module-id (view-as u32 (mmap 1048576)))
-      (set! c.symbol (view-as u32 (mmap 1048576)))
-      (set! c.binding (view-as u32 (mmap 1048576)))
-      (set! c.names (view-as NameKey (mmap 1048576)))
-      (set! c.decl (view-as u32 (mmap 16384)))
-      (set! c.pc (view-as u64 (mmap 2097152)))
-      (set! c.locals (view-as Local (mmap 32768)))
-      (set! c.proof-code (view-as Inst (mmap 216)))
-      (set! c.goals (view-as VC (mmap 100)))
-      (set! c.cert (view-as u64 (mmap 32768)))
-      (set! c.scratch (view-as u64 (mmap 32768)))
-      (set! c.values (view-as ProofSpan (mmap 8388608)))
-      (set! c.relocs (mmap 1048576))
-      (let tokens (view-as Token (mmap 3145728)))
-      (when
-        (or
-          (== (len tokens) 0)
-          (== (len c.relocs) 0)
-          (== (len c.files) 0)
-          (== (len c.values) 0)
-          (== (len c.out.data) 0)
-          (== (len c.source) 0)
-          (== (len c.nodes) 0)
-          (== (len c.module-id) 0)
-          (== (len c.symbol) 0)
-          (== (len c.binding) 0)
-          (== (len c.names) 0)
-          (== (len c.decl) 0)
-          (== (len c.pc) 0)
-          (== (len c.locals) 0)
-          (== (len c.proof-code) 0)
-          (== (len c.goals) 0)
-          (== (len c.cert) 0)
-          (== (len c.scratch) 0))
+      (let bytes (window w.data w.used size))
+      (set! w.used (+ w.used size))
+      (return bytes)))
+
+  (fn fresh-workspace (params (c (ref Driver))) (mut-slice Token)
+    (uses linux (trust Arena.mmap) (write c))
+    (bounds (stack 760) (heap 26337280) (steps 1099511627776))
+
+    (body
+      (let (mut workspace) (type Workspace))
+      (let w (ref workspace))
+      (set! w.data (mmap 26333500))
+      (when (or (!= (len w.data) 26333500) (== (len c.out.data) 0))
         (body
-          (return (window tokens 0 0))))
+          (return (view-as Token (window w.data 0 0)))))
+      (set! c.source (take-space w 2097152))
+      (set! c.files (view-as SourceFile (take-space w 4096)))
+      (set! c.nodes (view-as Node (take-space w 5242880)))
+      (set! c.module-id (view-as u32 (take-space w 1048576)))
+      (set! c.symbol (view-as u32 (take-space w 1048576)))
+      (set! c.binding (view-as u32 (take-space w 1048576)))
+      (set! c.names (view-as NameKey (take-space w 1048576)))
+      (set! c.decl (view-as u32 (take-space w 16384)))
+      (set! c.pc (view-as u64 (take-space w 2097152)))
+      (set! c.locals (view-as Local (take-space w 32768)))
+      (set! c.cert (view-as u64 (take-space w 32768)))
+      (set! c.scratch (view-as u64 (take-space w 32768)))
+      (set! c.values (view-as ProofSpan (take-space w 8388608)))
+      (set! c.relocs (take-space w 1048576))
+      (let tokens (view-as Token (take-space w 3145728)))
+      (set! c.proof-code (view-as Inst (take-space w 216)))
+      (set! c.goals (view-as VC (take-space w 100)))
       (set! c.calls (view-as Fixup (link-space tokens)))
       (return tokens)))
 
@@ -8120,6 +8214,116 @@
 
       (return 0)))
 
+  (fn read-plan
+    (params
+      (p (ref Plan))
+      (inputs (ref Inputs))
+      (tokens (mut-slice Token))
+      (table (ref Predictor))
+      (w (ref Workspace))
+      (source-only bool)
+      (inspect bool)) u64
+    (uses linux (write p tokens w) (read inputs table))
+    (bounds (stack 21656) (steps 864691128455135232))
+
+    (body
+      (let (mut spec) (type Driver))
+      (set! spec.source (take-space w 65536))
+      (set! spec.nodes (view-as Node (take-space w 327680)))
+      (if inputs.manifest
+        (body
+          (set! p.file (argv (+ inputs.first 1))))
+        (body
+          (set! p.file (catalog-path inputs.directory (take-space w 4096)))
+          (when (== (len p.file) 0)
+            (body
+              (explain-cli "--std-dir catalog path is too long")
+              (return 1)))))
+      (when (and (not source-only) (equal p.file (argv (+ inputs.stop 1))))
+        (body
+          (explain-cli-arg "output path must not match an input file: " p.file)
+          (return 1)))
+      (when (== 0 (ingest (ref spec) p.file tokens table false))
+        (body
+          (diag-write "Invalid manifest: ")
+          (write-line p.file)
+          (return 3)))
+      (set! p.source (window spec.source 0 spec.size))
+      (set! p.tree (window spec.nodes 0 spec.count))
+      (set! p.paths (take-space w 262144))
+      (set! p.files (view-as Provider (take-space w 2560)))
+      (when (not inputs.manifest)
+        (body
+          (plan-catalog p)
+          (return 0)))
+      (set! p.rows (view-as u64 (take-space w 64)))
+      (set! p.selected (view-as Provider (take-space w 2560)))
+      (set! p.headers (take-space w 2880))
+      (plan-rows p inputs.first inputs.stop inspect)
+      (return 0)))
+
+  (fn verify-output
+    (params
+      (c (ref Driver))
+      (n u64)
+      (source-only bool)
+      (profiling bool)
+      (costing bool)
+      (resources bool)) u64
+    (uses linux (write c))
+    (bounds (stack 198240) (steps 5764607523034234880))
+
+    (body
+      (let o c.out)
+      (let (mut space) (type Workspace (Workspace (view-as u8 c.values) 0)))
+      (let memory (take-space (ref space) 2424832))
+      (let peaks (view-as StackPeak (take-space (ref space) 65536)))
+      (let (mut fallback) (type (array u64 6)))
+      (let (mut image) (type (slice u8) (window o.data 0 o.used)))
+      (when (and c.tuned (not (audit-native image memory)))
+        (body
+          (when profiling
+            (body
+              (let _ (audit-diagnose image memory (window fallback 0 5)))
+              (when (!= (at fallback 4) 0)
+                (body
+                  (set! (at fallback 5) (read-le o (at fallback 4) 4))))))
+          (when (not (emit-wide c)) (body (return 4)))
+          (set! image (window o.data 0 o.used))))
+      (let measured
+        (or (not (or profiling costing c.inferred)) (infer-stacks c memory peaks)))
+      (when (not (and measured (audit-native image memory)))
+        (body
+          (let (mut info) (type (array u64 4)))
+          (let reason (audit-diagnose image memory info))
+          (when (== reason 0)
+            (body
+              (diag-header 8 "could not match stack peaks to emitted functions")
+              (return 8)))
+          (let (mut path) (type (slice u8) "<cost>"))
+          (when profiling (body (set! path "<why-slow>")))
+          (when resources (body (set! path "<audit>")))
+          (when (not source-only) (body (set! path (argv (+ n 1)))))
+          (explain-verify path info)
+          (when (and (>= reason 7) (<= reason 10))
+            (body
+              (let target-idx (at info 1))
+              (let (mut fi) (type u64 0))
+              (for di 0 c.globals
+                (body
+                  (let d (u64 (at c.decl di)))
+                  (when (== (kind c d) Tok.Fn)
+                    (body
+                      (when (== fi target-idx) (body (native-site c d reason)))
+                      (set! fi (+ fi 1))))))))
+          (return 8)))
+      (when profiling
+        (body
+          (return
+            (profile-report c (argv 3) peaks fallback (read-le o (- o.used 16) 8)))))
+      (when costing (body (return (cost-report c peaks))))
+      (return 0)))
+
   (fn build-core
     (params
       (n u64)
@@ -8128,16 +8332,19 @@
       (o (ref Buffer))
       (view (ref Portable))) u64
     (uses linux (read mode) (write o view) (trust Arena.mmap))
-    (bounds (stack 305208) (heap 60829696) (steps 17778242292609376351))
+    (bounds (stack 303688) (heap 60825600) (steps 17778242326969110975))
     (spec
       (requires (<= n 64) (== o.used 0) (<= (len view.source) 1048576))
       (ensures (implies (== result 0) (and (not o.error) (buffer-bounded o)))))
 
     (body
-      (let (mut first) (type u64 (- (argc) n)))
-      (let resources (and (== first 4) (equal mode "audit")))
+      (let (mut inputs) (type Inputs))
+      (set! inputs.first (- (argc) n))
+      (set! inputs.stop (argc))
+      (let query (equal mode "inspect"))
+      (let resources (and (== inputs.first 4) (equal mode "audit")))
       (let costing (equal mode "cost"))
-      (let profiling (and (equal mode "inspect") (equal (argv 2) "--why-slow")))
+      (let profiling (and query (equal (argv 2) "--why-slow")))
       (let inspect (and source-only (not (or costing profiling resources))))
       (let worker (equal mode "session"))
       (let checked (or worker profiling costing resources (equal mode "build")))
@@ -8147,10 +8354,8 @@
       (set! c.trace (equal mode "trace"))
       (set! c.release (or checked (equal mode "--internal-release") c.trace))
       (set! c.syntax-only (or (equal mode "core") (equal mode "fmt")))
-      (set! c.source (mmap 2097152))
       (set! c.out o)
       (set! c.count 1)
-      (set! c.files (view-as SourceFile (mmap 4096)))
       (let tokens (fresh-workspace c))
       (when (== (len tokens) 0) (body (return 9)))
       (let predictor (make-predictor))
@@ -8158,84 +8363,23 @@
       (when (!= (len view.source) 0)
         (body
           (return (portable-view c tokens table view))))
-      (let query (equal mode "inspect"))
       (let report
-        (or resources (== first 3) (and query (equal (argv 2) "--why-unproved"))))
+        (or resources
+          (== inputs.first 3)
+          (and query (equal (argv 2) "--why-unproved"))))
       (set! c.strict-audit (and report (equal (argv 2) "--strict")))
-      (let (mut stop) (type u64 (argc)))
       (when (not source-only)
         (body
-          (set! first (first-input c n))
-          (set! stop n)))
-      (let (mut directory) (type (slice u8) ""))
-      (when (not c.syntax-only)
-        (body
-          (for option 0 2
-            (body
-              (when (< first stop)
-                (body
-                  (let flag (argv first))
-                  (if (equal flag "--std-dir")
-                    (body
-                      (when (!= (len directory) 0)
-                        (body
-                          (explain-cli "duplicate --std-dir")
-                          (return 1)))
-                      (set! first (+ first 1))
-                      (when (< first stop) (body (set! directory (argv first))))
-                      (when
-                        (or
-                          (== (len directory) 0)
-                          (and
-                            (>= (len directory) 2)
-                            (equal (window directory 0 2) "--")))
-                        (body
-                          (explain-cli "expected a directory after --std-dir")
-                          (return 1)))
-                      (set! first (+ first 1)))
-                    (body
-                      (when (== c.std 0)
-                        (body
-                          (when (equal flag "--std") (body (set! c.std 1)))
-                          (when (equal flag "--std=LinuxHost") (body (set! c.std 2)))
-                          (when (equal flag "--std=Replay") (body (set! c.std 3)))
-                          (when (!= c.std 0) (body (set! first (+ first 1))))))))))))
-
-          (when (and (== c.std 0) (!= (len directory) 0)) (body (set! c.std 1)))
-          (when (and (!= c.std 0) (< first stop) (equal (argv first) "--manifest"))
-            (body
-              (explain-cli "--std and --manifest are mutually exclusive")
-              (return 1)))))
-      (when (>= first stop)
-        (body
-          (when (== first stop) (body (explain-cli "no input files specified")))
-          (return 1)))
-      (let manifest (equal (argv first) "--manifest"))
-      (when (and worker (or manifest (!= c.std 0) c.caching))
-        (body
-          (explain-cli "session requires explicit files and no --cache")
-          (return 1)))
-      (when (and query manifest)
-        (body
-          (explain-cli "semantic inspection expects source files, not a manifest")
-          (return 1)))
-      (when (not manifest)
-        (body
-          (for i first stop
-            (body
-              (let flag (argv i))
-              (when
-                (or
-                  (and (>= (len flag) 2) (equal (window flag 0 2) "--"))
-                  (and (or query costing) (> (len flag) 0) (== (at flag 0) 45)))
-                (body
-                  (explain-cli-arg "unknown option " flag)
-                  (return 1)))))))
+          (set! inputs.first (first-input c n))
+          (set! inputs.stop n)))
+      (when (not (input-options c (ref inputs) worker query costing)) (body (return 1)))
+      (let first inputs.first)
+      (let stop inputs.stop)
+      (let manifest inputs.manifest)
       (let (mut plan) (type Plan))
       (let p (ref plan))
       (let (mut count) (type u64 (- stop first)))
       (let (mut selection) (type (slice u8) ""))
-      (let (mut memory) (type (mut-slice u8)))
       (when (or manifest (!= c.std 0))
         (body
           (when (and manifest (< count 3))
@@ -8243,77 +8387,49 @@
               (explain-cli
                 "expected --manifest FILE --row NAME (check and audit also accept --all-rows)")
               (return 1)))
-          (set! memory (mmap 925696))
-          (when (< (len memory) 925696) (body (return 9)))
-          (let (mut spec) (type Driver))
-          (set! spec.source (window memory 0 65536))
-          (set! spec.nodes (view-as Node (window memory 65536 327680)))
-          (if manifest
+          (let (mut plan-storage) (type Workspace))
+          (let w (ref plan-storage))
+          (set! w.data (mmap 925568))
+          (when (!= (len w.data) 925568) (body (return 9)))
+          (let plan-code (read-plan p (ref inputs) tokens table w source-only inspect))
+          (when (!= plan-code 0) (body (return plan-code)))
+          (when manifest
             (body
-              (set! p.file (argv (+ first 1))))
-            (body
-              (set! p.file (catalog-path directory (window memory 663552 4096)))
-              (when (== (len p.file) 0)
+              (when inspect
                 (body
-                  (explain-cli "--std-dir catalog path is too long")
-                  (return 1)))))
-          (when (and (not source-only) (equal p.file (argv (+ stop 1))))
-            (body
-              (explain-cli-arg "output path must not match an input file: " p.file)
-              (return 1)))
-          (when (== 0 (ingest (ref spec) p.file tokens table false))
-            (body
-              (diag-write "Invalid manifest: ")
-              (write-line p.file)
-              (return 3)))
-          (set! p.source (window spec.source 0 spec.size))
-          (set! p.tree (window spec.nodes 0 spec.count))
-          (set! p.paths (window memory 393216 262144))
-          (set! p.files (view-as Provider (window memory 655424 2560)))
-          (when (not manifest) (body (plan-catalog p)))))
-      (when manifest
-        (body
-          (set! p.rows (view-as u64 (window memory 655360 64)))
-          (set! p.selected (view-as Provider (window memory 657984 2560)))
-          (set! p.headers (window memory 660672 2880))
-          (plan-rows p first stop inspect)
-          (when inspect
-            (body
-              (let (mut status) (type u64 0))
-              (for i p.start p.stop
-                (body
-                  (select-row p i true mode)
-                  (let (mut row) (type Driver state))
-                  (let code
-                    (inspect-row
-                      (ref row) p tokens table
-                      (window memory 663552 262144) report 0))
-                  (when (!= code 0)
+                  (let marks (take-space w 262144))
+                  (let (mut status) (type u64 0))
+                  (for i p.start p.stop
                     (body
-                      (when (!= code 6)
+                      (select-row p i true mode)
+                      (let (mut row) (type Driver state))
+                      (let code (inspect-row (ref row) p tokens table marks report 0))
+                      (when (!= code 0)
                         (body
-                          (diag-write "Manifest row: ")
-                          (write-line p.name)
-                          (return code)))
-                      (set! c.strict-audit false)
-                      (set! status code)))
-                  (when (< (+ i 1) p.stop) (body (clear-row (ref row))))))
+                          (when (!= code 6)
+                            (body
+                              (diag-write "Manifest row: ")
+                              (write-line p.name)
+                              (return code)))
+                          (set! c.strict-audit false)
+                          (set! status code)))
+                      (when (< (+ i 1) p.stop) (body (clear-row (ref row))))))
 
-              (return status)))
-          (select-row p p.start false mode)
-          (set! count p.count)
-          (when c.caching
-            (body
-              (let key (window memory 660544 68))
-              (sha256 p.source (window key 0 32))
-              (sha256 p.file (window key 32 32))
-              (set! (at key 64) 1)
-              (set! (at key 65) p.start)
-              (set! (at key 66) (u8 c.strict))
-              (set! (at key 67) (u8 c.invariants))
-              (let digest (window memory 660612 32))
-              (sha256 key digest)
-              (set! selection digest)))))
+                  (return status)))
+              (select-row p p.start false mode)
+              (set! count p.count)
+              (when c.caching
+                (body
+                  (let key (take-space w 68))
+                  (sha256 p.source (window key 0 32))
+                  (sha256 p.file (window key 32 32))
+                  (set! (at key 64) 1)
+                  (set! (at key 65) p.start)
+                  (set! (at key 66) (u8 c.strict))
+                  (set! (at key 67) (u8 c.invariants))
+                  (let digest (take-space w 32))
+                  (sha256 key digest)
+                  (set! selection digest)))))))
       (when c.caching
         (body
           (let slots (view-as CacheEntry (mmap 6144)))
@@ -8325,6 +8441,7 @@
             (body
               (return (inspect-row c p tokens table (view-as u8 tokens) report first))))
           (return (inspect-files c tokens table first))))
+      (let (mut memory) (type (mut-slice u8)))
       (when (or worker costing profiling c.caching)
         (body
           (set! memory (mmap 33554432))
@@ -8343,9 +8460,10 @@
           (set! c.profiles (view-as FrameProfile (window memory 0 4194304)))))
       (when costing
         (body
-          (set! c.costs (view-as FunctionCost (window memory 0 18874368)))
-          (set! c.charges (view-as CallCharge (window memory 18874368 8388608)))
-          (set! c.loops (view-as LoopCharge (window memory 27262976 4194304)))))
+          (let (mut parts) (type Workspace (Workspace memory 0)))
+          (set! c.costs (view-as FunctionCost (take-space (ref parts) 18874368)))
+          (set! c.charges (view-as CallCharge (take-space (ref parts) 8388608)))
+          (set! c.loops (view-as LoopCharge (take-space (ref parts) 4194304)))))
       (when c.caching
         (body
           (when
@@ -8368,63 +8486,13 @@
           (return 4)))
       (when (or checked c.inferred)
         (body
-          (let workspace (view-as u8 c.values))
-          (set! memory (window workspace 0 2424832))
-          (let peaks (view-as StackPeak (window workspace 2424832 65536)))
-          (let (mut fallback) (type (array u64 6)))
-          (when (and c.tuned (not (audit-native (window o.data 0 o.used) memory)))
-            (body
-              (when profiling
-                (body
-                  (let _
-                    (audit-diagnose
-                      (window o.data 0 o.used) memory
-                      (window fallback 0 5)))
-                  (when (!= (at fallback 4) 0)
-                    (body
-                      (set! (at fallback 5) (read-le o (at fallback 4) 4))))))
-              (when (not (emit-wide c)) (body (return 4)))))
-          (let measured
-            (or (not (or profiling costing c.inferred)) (infer-stacks c memory peaks)))
-          (let image (window o.data 0 o.used))
-          (when (not (and measured (audit-native image memory)))
-            (body
-              (let (mut info) (type (array u64 4)))
-              (let reason (audit-diagnose image memory (window info 0 4)))
-              (when (== reason 0)
-                (body
-                  (diag-header 8 "could not match stack peaks to emitted functions")
-                  (return 8)))
-              (let (mut path) (type (slice u8) "<cost>"))
-              (when profiling (body (set! path "<why-slow>")))
-              (when resources (body (set! path "<audit>")))
-              (when (not source-only) (body (set! path (argv (+ n 1)))))
-              (explain-verify path (window info 0 4))
-              (when (and (>= reason 7) (<= reason 10))
-                (body
-                  (let target-idx (at info 1))
-                  (let (mut fi) (type u64 0))
-                  (for di 0 c.globals
-                    (body
-                      (let d (u64 (at c.decl di)))
-                      (when (== (kind c d) Tok.Fn)
-                        (body
-                          (when (== fi target-idx) (body (native-site c d reason)))
-                          (set! fi (+ fi 1))))))))
-              (return 8)))
-          (when profiling
-            (body
-              (return
-                (profile-report c
-                  (argv 3) peaks
-                  (window fallback 0 6)
-                  (read-le o (- o.used 16) 8)))))
+          (let code (verify-output c n source-only profiling costing resources))
+          (when (or (!= code 0) profiling costing) (body (return code)))
           (when resources
             (body
               (set! o.used 0)
               (when manifest (body (show-row p o)))
-              (return (finish-audit c true manifest true))))
-          (when costing (body (return (cost-report c peaks))))))
+              (return (finish-audit c true manifest true))))))
       (when c.caching
         (body
           (when (not (cache-finish c.memo c.cache-dir)) (body (return 8)))))
