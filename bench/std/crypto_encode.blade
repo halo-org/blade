@@ -1,0 +1,129 @@
+(module CryptoEncodeBench
+  (export main)
+  (import NativeHost Host FdIo Compress Checksum Encoding)
+
+  (fn mix ((hash u64) (x u64)) u64
+    (* (^ hash x) 1099511628211))
+
+  (fn checksum ((raw (slice u8)) (kind u64)) u64
+    (uses (read raw))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 512
+      (let src (window raw 0 (- (len raw) (& i 31))))
+      (cond
+        (on (== kind 0) (body (set! hash (mix hash (crc32 src)))))
+        (on (== kind 1) (body (set! hash (mix hash (crc32c src)))))
+        (on (== kind 2) (body (set! hash (mix hash (adler32 src)))))
+        (body
+          (set! hash (mix hash (fnv1a64 src))))))
+
+    hash)
+
+  (fn convert ((src (slice u8)) (dst (mut-slice u8)) (kind u64)) u64
+    (uses (read src) (write dst))
+
+    (let (mut hash) (type u64 1))
+    (for i 0 96
+      (cond
+        (on (== kind 0) (body (assert (hex-encode src dst))))
+        (on (== kind 1) (body (assert (hex-decode src dst))))
+        (on (== kind 2) (body (assert (base64-encode src dst))))
+        (body
+          (assert (base64-decode src dst))))
+      (set! hash (mix hash (at dst (% (* i 431) (len dst))))))
+
+    hash)
+
+  (fn check ((raw (slice u8)) (out (slice u8))) unit
+    (uses (read raw out))
+
+    (assert (== (len raw) (len out)))
+    (assert (== (len raw) 16384))
+    (for i 0 16384
+      (assert (== (at raw i) (at out i))))
+
+    unit)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+
+    (let stop (linux-ns))
+    (assert (and (!= stop ClockFailed) (> stop start)))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (assert (write-str 1 " ns="))
+    (assert (write-u64 1 (- stop start)))
+    (assert (write-str 1 " bytes-per-second="))
+    (assert (write-u64 1 (/ (* units 1000000000) (- stop start))))
+    (assert (write-line 1 ""))
+    (assert (== hash expected))
+    unit)
+
+  (fn run () unit
+    (uses linux)
+
+    (let (mut raw) (type (array u8 16384)))
+    (let (mut out) (type (array u8 16384)))
+    (let (mut wire) (type (array u8 32768)))
+    (let (mut seed) (type u64 1))
+    (for i 0 8192
+      (set! seed (+ (* 1664525 seed) 1013904223))
+      (set! (at raw i) (u8 (>> seed 16)))
+      (set! (at raw (+ 8192 i)) (u8 (& i 63))))
+
+    (let (mut hash) (type u64 1))
+    (let (mut size) (type u64 0))
+    (let start (linux-ns))
+    (for i 0 192
+      (let block (compress-block raw wire))
+      (assert (== block.status BlockStatus.Ok))
+      (set! size block.size)
+      (set! hash (mix hash (+ size (at wire (% (* i 131) size))))))
+
+    (measure "lz77-pack" (* 192 16384) start hash 0x3eae5685e859e734)
+    (let compressed (window wire 0 size))
+    (set! hash 1)
+    (let unpack-start (linux-ns))
+    (for i 0 512
+      (let block (decompress-block compressed out))
+      (assert (and (== block.status BlockStatus.Ok) (== block.size (len out))))
+      (set! hash (mix hash (at out (% (* i 131) block.size)))))
+
+    (measure "lz77-unpack" (* 512 16384) unpack-start hash 0x8f7b169f9e69def5)
+    (check raw out)
+    (let bytes (- (* 512 16384) (* 256 31)))
+    (measure "crc32" bytes (linux-ns) (checksum raw 0) 0xac72fd7209af6f81)
+    (measure "crc32c" bytes (linux-ns) (checksum raw 1) 0x60e19ee5052b9f41)
+    (measure "adler32" bytes (linux-ns) (checksum raw 2) 0x636dbed61a1fe701)
+    (measure "fnv1a64" bytes (linux-ns) (checksum raw 3) 0x1f4a8a1655dd7701)
+    (measure "hex-encode"
+      (* 96 16384)
+      (linux-ns)
+      (convert raw wire 0) 0x7ab6efd20bd4cb2c)
+    (measure "hex-decode"
+      (* 96 32768)
+      (linux-ns)
+      (convert wire out 1) 0xb896b39bff8f7319)
+    (check raw out)
+    (let text (window wire 0 21848))
+    (measure "base64-encode"
+      (* 96 16384)
+      (linux-ns)
+      (convert raw text 2) 0x8b39126608ca1d8a)
+    (measure "base64-decode"
+      (* 96 21848)
+      (linux-ns)
+      (convert text out 3) 0xb896b39bff8f7319)
+    (check raw out)
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (spec
+      (ensures (== result 0)))
+
+    (run)
+    0))
