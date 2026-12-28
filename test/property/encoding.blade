@@ -1,0 +1,277 @@
+(module EncodingProperty
+  (export main)
+  (import Io Bytes Utf8 Generators)
+
+  (const Unsigned u64 0)
+
+  (const Signed u64 1)
+
+  (const Hex u64 2)
+
+  (fn parse (params (kind u64) (text (slice u8)) (ok bool) (value u64)) unit
+    (bounds (stack 416) (steps 6000))
+
+    (body
+      (if (== kind Signed)
+        (body
+          (let p (parse-i64-dec text))
+          (assert (== p.ok ok))
+          (assert (== (u64 p.value) value)))
+        (body
+          (let p (select (== kind Hex) (parse-u64-hex text) (parse-u64-dec text)))
+          (assert (== p.ok ok))
+          (assert (== p.value value))))
+      unit))
+
+  (fn format (params (kind u64) (value u64)) unit
+    (bounds (stack 800) (steps 250000))
+
+    (body
+      (let (mut digits) (type (array u8 22)))
+      (let negative (and (== kind Signed) (>= value 0x8000000000000000)))
+      (let magnitude (select negative (+ (^ value 0xffffffffffffffff) 1) value))
+      (let (mut n) (type u64 (u64 negative)))
+      (when negative (body (set! (at digits 0) 45)))
+      (let base (select (== kind Hex) (u64 16) (u64 10)))
+      (let (mut place)
+        (type u64 (select (== kind Hex) 0x1000000000000000 10000000000000000000)))
+      (for i 0 20
+        (body
+          (when (and (!= place 0) (or (>= magnitude place) (== place 1)))
+            (body
+              (let digit (% (/ magnitude place) base))
+              (set! (at digits n) (+ digit (select (< digit 10) 48 87)))
+              (set! n (+ n 1))))
+          (set! place (/ place base))))
+
+      (assert (<= n 20))
+      (let (mut guarded) (type (array u8 23)))
+      (for capacity 0 22
+        (body
+          (for j 0 23
+            (body
+              (set! (at guarded j) (+ 160 j))))
+
+          (let out (window guarded 1 capacity))
+          (let size
+            (select
+              (== kind Hex)
+              (u64-to-hex out value)
+              (select
+                (== kind Signed)
+                (i64-to-dec out (i64 value))
+                (u64-to-dec out value))))
+          (assert (== size (select (< capacity n) (u64 0) n)))
+          (assert (== (at guarded 0) 160))
+          (for j 0 22
+            (body
+              (let byte (select (< j size) (u64 (at digits j)) (+ 161 j)))
+              (assert (== byte (at guarded (+ j 1))))))
+
+          (when (== capacity n) (body (parse kind out true value)))))
+
+      (when (== kind Hex)
+        (body
+          (for i 0 16
+            (body
+              (when (and (< i n) (>= (at digits i) 97))
+                (body
+                  (set! (at digits i) (- (at digits i) 32))))))
+
+          (parse Hex (window digits 0 n) true value)))
+      (set! (at digits (- n 1)) 58)
+      (parse kind (window digits 0 n) false 0)
+      unit))
+
+  (fn numbers (params (value u64)) unit
+    (bounds (stack 864) (steps 760000))
+
+    (body
+      (for kind 0 3
+        (body
+          (format kind value)))
+
+      unit))
+
+  (fn integers (params) unit
+    (bounds (stack 1024) (steps 960000000))
+
+    (body
+      (let (mut g) (type Generator (Generator 12345)))
+      (for i 0 1024
+        (body
+          (numbers (next-u64 (ref g)))))
+
+      (for i 0 64
+        (body
+          (let power (<< (u64 1) i))
+          (numbers (- power 1))
+          (numbers power)))
+
+      (let (mut power) (type u64 1))
+      (for i 0 20
+        (body
+          (numbers (- power 1))
+          (numbers power)
+          (when (< i 19) (body (set! power (* power 10))))))
+
+      (numbers 0xffffffffffffffff)
+      (for kind 0 3
+        (body
+          (parse kind "" false 0)
+          (parse kind "+1" false 0)
+          (parse kind "-" false 0)
+          (parse kind "000000000000000000000" false 0)))
+
+      (parse Unsigned "18446744073709551616" false 0)
+      (parse Unsigned "-1" false 0)
+      (parse Signed "9223372036854775808" false 0)
+      (parse Signed "-9223372036854775809" false 0)
+      (parse Signed "-000" true 0)
+      (parse Signed "00000000000000000000" false 0)
+      (parse Hex "00000000000000000" false 0)
+      (parse Hex "0xF" false 0)
+      unit))
+
+  (fn legal (params (lead u64) (second u64)) bool
+    (bounds (stack 64) (steps 128))
+
+    (body
+      (when (< lead 128) (body (return true)))
+      (when (or (< lead 0xc2) (> lead 0xf4) (< second 0x80) (> second 0xbf))
+        (body
+          (return false)))
+      (when (== lead 0xe0) (body (return (>= second 0xa0))))
+      (when (== lead 0xed) (body (return (< second 0xa0))))
+      (when (== lead 0xf0) (body (return (>= second 0x90))))
+      (when (== lead 0xf4) (body (return (< second 0x90))))
+      true))
+
+  (fn unicode (params (lead u64) (second u64) (tail u8)) unit
+    (bounds (stack 576) (steps 5000000000000))
+
+    (body
+      (let (mut data) (type (array u8 6)))
+      (let n
+        (select (< lead 0xc0) 1 (select (< lead 0xe0) 2 (select (< lead 0xf0) 3 4))))
+      (let ok (legal lead second))
+      (set! (at data 0) 65)
+      (set! (at data 1) lead)
+      (set! (at data 2) second)
+      (set! (at data 3) tail)
+      (set! (at data 4) tail)
+      (let span (select (== n 1) 2 n))
+      (set! (at data (+ span 1)) 90)
+      (let text (window data 0 (+ span 2)))
+      (let decoded (decode-scalar text 1))
+      (assert (== decoded.width (select ok n 0)))
+      (let (mut value) (type u64 0))
+      (when ok
+        (body
+          (set! value
+            (% lead (select (== n 1) 128 (select (== n 2) 32 (select (== n 3) 16 8)))))
+          (for i 1 4
+            (body
+              (when (< i n)
+                (body
+                  (set! value (+ (* value 64) (% (at data (+ i 1)) 64)))))))
+
+          (when (> n 1)
+            (body
+              (let partial (window text 0 n))
+              (assert (not (validate-utf8 partial)))
+              (assert (== (count-scalars partial) InvalidCount))))))
+      (assert (== decoded.value value))
+      (let valid (and ok (or (> n 1) (< second 128))))
+      (let expected (select (== n 1) (u64 4) (u64 3)))
+      (assert (== (validate-utf8 text) valid))
+      (assert (== (count-scalars text) (select valid expected InvalidCount)))
+      unit))
+
+  (fn binary-word (params (out (mut-slice u8)) (code u64)) u64
+    (bounds (stack 96) (steps 256))
+
+    (body
+      (for i 0 4
+        (body
+          (let bits (>> code i))
+          (when (== bits 1) (body (return i)))
+          (set! (at out i) (* 255 (& bits 1)))))
+
+      4))
+
+  (fn compare-words (params (left u64) (right u64)) unit
+    (bounds (stack 512) (steps 16000000))
+
+    (body
+      (let (mut a) (type (array u8 4)))
+      (let (mut b) (type (array u8 4)))
+      (let m (binary-word a left))
+      (let n (binary-word b right))
+      (let x (window a 0 m))
+      (let y (window b 0 n))
+      (let (mut difference) (- (i64 m) (i64 n)))
+      (for k 0 4
+        (body
+          (let i (- 3 k))
+          (when (and (< i m) (< i n) (!= (at x i) (at y i)))
+            (body
+              (set! difference (- (i64 (at x i)) (i64 (at y i))))))))
+
+      (assert (== (compare-bytes x y) difference))
+      (assert (== (equal-bytes x y) (== left right)))
+      (let mask (- (<< (u64 1) n) 1))
+      (assert (== (starts-with x y) (and (>= m n) (== (& left mask) (& right mask)))))
+      (assert (== (ends-with x y) (and (>= m n) (== (>> left (- m n)) right))))
+      unit))
+
+  (fn storage (params (src u64) (dst u64) (size u64)) unit
+    (bounds (stack 4608) (steps 1300000))
+
+    (body
+      (let (mut data) (type (array u8 16)))
+      (for i 0 16
+        (body
+          (set! (at data i) i)))
+
+      (let out (window data dst 8))
+      (let n (copy-bytes out (window data src size)))
+      (assert (== n (select (> size 8) (u64 0) size)))
+      (for i 0 16
+        (body
+          (let in-range (and (>= i dst) (< i (+ dst n))))
+          (assert (== (at data i) (select in-range (+ src (- i dst)) i)))))
+
+      (assert (== (fill-bytes out 255) 8))
+      (for i 0 16
+        (body
+          (let filled (and (>= i dst) (< i (+ dst 8))))
+          (assert (== (at data i) (select filled (u64 255) i)))))
+
+      unit))
+
+  (fn main (params) u64
+    (bounds (stack 5104) (steps 700000000000000000))
+
+    (body
+      (integers)
+      (for pair 0 65536
+        (body
+          (unicode (/ pair 256) (% pair 256) 0x80)
+          (unicode (/ pair 256) (% pair 256) 0xbf)))
+
+      (for a 1 32
+        (body
+          (for b 1 32
+            (body
+              (compare-words a b)))))
+
+      (for src 0 8
+        (body
+          (for dst 0 9
+            (body
+              (for size 0 10
+                (body
+                  (storage src dst size)))))))
+
+      0)))
