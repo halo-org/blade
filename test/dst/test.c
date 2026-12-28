@@ -36,6 +36,28 @@ static void ownership(void)
 #undef BAD
 }
 
+/* Probe both endpoints at every cut of a full FIFO handoff, including
+   token 31. A token in transit must be unavailable to both actors. */
+static void ownership_cuts(void)
+{
+    Protocol p = {.actors = 2, .channels = 1, .owns = {UINT32_MAX, 0},
+                  .links = {{0, 1}}, .count = 2 * TOKENS + 1};
+    unsigned probes = 0;
+    for (unsigned cut = 0; cut < p.count; ++cut) {
+        for (unsigned i = 0; i < 2 * TOKENS; ++i)
+            p.code[i + (i >= cut)] = i < TOKENS ? (Action){SEND, 0, 0, i}
+                                                : (Action){RECEIVE, 1, 0, i - TOKENS};
+        for (unsigned actor = 0; actor < 2; ++actor) {
+            for (unsigned t = 0; t < TOKENS; ++t) {
+                p.code[cut] = (Action){USE, actor, 0, t};
+                CHECK(linear(&p) == (actor ? cut > TOKENS + t : cut <= t));
+                ++probes;
+            }
+        }
+    }
+    printf("ownership_probes=%u\n", probes);
+}
+
 static void trust(void)
 {
     Graph g = {
@@ -240,6 +262,7 @@ int main(void)
     unsigned passed = 0;
 #define TEST(expr) do { expr; ++passed; } while (0)
     TEST(ownership());
+    TEST(ownership_cuts());
     TEST(trust());
     TEST(invalid());
     TEST(replication());
