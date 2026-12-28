@@ -754,6 +754,78 @@ static void truth_tables(void) {
     printf("truth_table_checks=12288 res_accepted=128 rup_accepted=%u\n", accepted[2]);
 }
 
+/* Evaluate a signed inequality directly at a proposed counterexample. */
+static int satisfied(const Atom *a, const int *point, int negated) {
+    int64_t value=a->linear[0];
+    for (unsigned i=1; i<=2*DIM; ++i) value+=(int64_t)a->linear[i]*point[i];
+    return negated ? value<0 : value>=0;
+}
+
+/* Transfer a fixed amount between three counters. In coordinates measured
+   from their initial values, the weighted change is zero. A one-unit
+   relaxation of any initial or step bound breaks the invariant. */
+static void check_transfers(void) {
+    const int initial[]={-33011,1,4095};
+    const int scales[][DIM]={{1,2,3},{127,128,255}};
+    size_t valid=0, before=negatives;
+    for (size_t row=0; row<COUNT(scales); ++row)
+    for (unsigned x=0; x<DIM; ++x)
+    for (unsigned y=0; y<DIM; ++y) if (x!=y)
+    for (unsigned sign=0; sign<8; ++sign)
+    for (unsigned neg=0; neg<64; ++neg) {
+        const int *w=scales[row];
+        unsigned axis[]={x+1,y+1,4-x-y};
+        int point[2*DIM+1]={0};
+        Goal g={.atoms=8,.hyps=6,.split=3,.goal={POS(6),0},.next=7};
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,6,3,w[0],w[1],w[2],STEP,
+                     IH,HYP,3,HYP,4,HYP,5,FARKAS,7,4,1,w[0],w[1],w[2]};
+        for (unsigned i=0; i<8; ++i) g.atom[i].op=GE;
+        for (unsigned i=0; i<DIM; ++i) {
+            unsigned a=axis[i];
+            int direction=sign & POS(i) ? -1 : 1;
+            int change=w[(i+1)%DIM]-w[(i+2)%DIM];
+            point[a]=initial[i];
+            point[a+DIM]=initial[i]+direction*change;
+            g.atom[i].linear[a]=direction;
+            g.atom[i].linear[0]=-direction*initial[i];
+            g.atom[i+DIM].linear[a]=-direction;
+            g.atom[i+DIM].linear[a+DIM]=direction;
+            g.atom[i+DIM].linear[0]=-change;
+            g.atom[6].linear[a]=g.atom[7].linear[a+DIM]=direction*w[i];
+            g.atom[6].linear[0]-=direction*initial[i]*w[i];
+        }
+        g.atom[7].linear[0]=g.atom[6].linear[0];
+        for (unsigned i=0; i<6; ++i) {
+            g.hyp[i].pos=POS(i);
+            if (neg & POS(i)) {
+                g.hyp[i]=(Clause){0,POS(i)};
+                for (unsigned j=0; j<=2*DIM; ++j) g.atom[i].linear[j]*=-1;
+                --g.atom[i].linear[0];
+            }
+        }
+        CHECK(VERIFY(g,p)==10);
+        ++valid;
+        for (unsigned i=0; i<6; ++i) {
+            unsigned step=i/DIM, k=i%DIM, a=axis[k]+step*DIM;
+            int direction=sign & POS(k) ? -1 : 1;
+            int relax=g.hyp[i].neg ? -1 : 1;
+            g.atom[i].linear[0]+=relax;
+            point[a]-=direction;
+            for (unsigned j=step*DIM; j<(step+1)*DIM; ++j)
+                CHECK(satisfied(&g.atom[j],point,g.hyp[j].neg));
+            if (step) CHECK(satisfied(&g.atom[6],point,0));
+            CHECK(!satisfied(&g.atom[6+step],point,0));
+            REJECT(g,p);
+            point[a]+=direction;
+            g.atom[i].linear[0]-=relax;
+            BAD_FIELDS(g,p,EDIT(p[(step ? 24 : 9)+k],w[k]-1));
+        }
+        BAD_FIELDS(g,p,EDIT(g.split,2),EDIT(g.split,4),EDIT(p[23],2));
+    }
+    CHECK(valid==6144 && negatives-before==15*valid);
+    printf("transfer_proofs=%zu transfer_rejected=%zu\n",valid,negatives-before);
+}
+
 static void check_induction(void) {
     Goal g = assoc;
     BAD_FIELDS(g, associativity,
@@ -995,6 +1067,8 @@ int main(int argc, char **argv) {
     check_shift_borrow();
     check_box_posts();
     CHECK(negatives >= 263500);
+    check_transfers();
+    CHECK(negatives >= 355660);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

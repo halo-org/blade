@@ -461,12 +461,63 @@ static void call_stack(size_t start, size_t next, size_t table) {
     check(rejected-before == 27,"call coverage");
     control(NULL);
 }
+/* A caller retains temporary words across a call. Only the argument
+   words are consumed by the callee. Check the two stack contracts
+   independently even when either frame has a large local allocation. */
+static void live_slots(size_t start, size_t next, size_t table) {
+    const unsigned locals[][2] = {{8,0},{0,120},{120,8}};
+    size_t body = start+8, ret = table-30;
+    uint8_t saved[17], rows[32];
+    unsigned before = rejected;
+    check(body+sizeof saved <= next && !file[start+7] && !file[next+7] &&
+          file[ret] == 8 && file[table+22] == 8,"live slots fixture");
+    memcpy(saved,file+body,sizeof saved);
+    memcpy(rows,file+table,sizeof rows);
+    for (unsigned i = 0; i < sizeof locals/sizeof *locals; ++i)
+    for (unsigned keep = 1; keep <= 3; ++keep)
+    for (unsigned args = 1; args <= 4; ++args) {
+        unsigned pushed = keep+args;
+        size_t call = body+pushed, pop = call+5;
+        memset(file+body,0x50,pushed);
+        file[call] = 0xe8;
+        for (unsigned k = 0; k < 4; ++k) file[call+1+k] = (next-pop) >> (8*k);
+        memset(file+pop,0x58,keep);
+        file[pop+keep] = 0xc9; file[pop+keep+1] = 0xc3;
+        file[start+7] = locals[i][0];
+        file[next+7] = locals[i][1];
+        file[ret] = file[table+22] = 8*args;
+        uint64_t inner = 16+locals[i][1];
+        uint64_t outer = 16+locals[i][0]+8*pushed+inner;
+        for (unsigned k = 0; k < 8; ++k) {
+            file[table+8+k] = outer >> (8*k);
+            file[table+24+k] = inner >> (8*k);
+        }
+        control(NULL);
+        char name[64];
+        snprintf(name,sizeof name,"live-caller-%u-%u-%u",i,keep,args);
+        replace(name,table+8,8,outer-1);
+        snprintf(name,sizeof name,"live-callee-%u-%u-%u",i,keep,args);
+        replace(name,table+24,8,inner-1);
+        /* Spare caller slots can mask excessive argument cleanup at
+           the call itself. The final pop must then be unbalanced. */
+        snprintf(name,sizeof name,"live-drop-%u-%u-%u",i,keep,args);
+        file[ret] = 8*(args+1);
+        replace(name,table+22,2,8*(args+1));
+    }
+    file[start+7] = file[next+7] = 0;
+    file[ret] = 8;
+    memcpy(file+table,rows,sizeof rows);
+    memcpy(file+body,saved,sizeof saved);
+    check(rejected-before == 108,"live slots coverage");
+    control(NULL);
+}
 static void compact(size_t table, uint64_t peak) {
     size_t start = le(file+table,4), next = le(file+table+16,4);
     check(start == 198 && next >= start+24 && file[start+5] == 0x83,"compact entry");
     trailer(table);
     stack_joins(start,table);
     call_stack(start,next,table);
+    live_slots(start,next,table);
     replace("magic",image.length-1,1,0);
     replace("count",image.length-16,8,UINT64_MAX);
     replace("row-overlap",table+16,4,start);
