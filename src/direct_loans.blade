@@ -395,7 +395,7 @@
               (set! start (+ j 1)))))))
     (when (and (== x.bytes.root 0) (== (kind c base) Tok.Name))
       (let d (find-decl c base))
-      (when (and (!= d 0) (== (kind c d) Tok.Const))
+      (when (== (kind c d) Tok.Const)
         (let t (resolve-type c (+ d 2)))
         (when (or (== (shape t) LoanShape.Slice) (value-aggregate t))
           (set! ty t)
@@ -464,7 +464,7 @@
     (bounds (stack 240) (steps 1125899906842624))
 
     (let (mut last) (type u64 0))
-    (let (mut repeat) (type u64 0))
+    (let (mut repeat) (type u64 start))
     (assert (<= stop 262144))
     (for i start stop
       (invariant (>= i start))
@@ -477,16 +477,24 @@
 
     (return last))
 
+  (fn enclosing-body ((node (ref Node)) (name u64)) bool
+    (uses (read node))
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (and (== node.kind Tok.Body) (> node.end name)))))
+
+    (return (and (== node.kind Tok.Body) (> node.end name))))
+
   (fn set-lifetime ((c (ref Driver)) (d u64) (name u64) (b (ref Binding))) unit
     (uses (read c) (write b))
     (bounds (stack 320) (steps 1688849860263936))
 
     (set! b.stop (next c d))
-    (let first (last-child c d))
+    (let first (u64 (last-child c d)))
     (assert (<= name 262144))
     (for i first name
-      (when (and (== (kind c i) Tok.Body) (> (next c i) name))
-        (set! b.stop (next c i))))
+      (invariant (>= i first))
+      (when (enclosing-body (ref (at c.nodes i)) name) (set! b.stop (next c i))))
 
     (set! b.last 0)
     (when b.borrowed (set! b.last (live-to c name b.start b.stop)))
@@ -522,27 +530,34 @@
 
     (return false))
 
+  (fn unstable-binder ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.Set) (== k Tok.Ref) (== k Tok.For)))))
+
+    (return (or (== k Tok.Set) (== k Tok.Ref) (== k Tok.For))))
+
   (fn stable-index ((c (ref Driver)) (d u64) (a u64) (b u64) (wide bool)) bool
     (uses (read c))
     (bounds (stack 216) (steps 8796093022208))
 
-    (when (and (== (kind c a) Tok.Integer) (== (kind c b) Tok.Integer))
-      (return (and (!= (at c.nodes a size) 0) (equal (word c a) (word c b)))))
+    (when (== (kind c a) Tok.Integer)
+      (return
+        (and
+          (== (kind c b) Tok.Integer)
+          (!= (at c.nodes a size) 0)
+          (equal (word c a) (word c b)))))
     (when (or (not (value-name c a)) (not (value-name c b)) (not (same c a b)))
       (return false))
     (let (mut binder) (find-parameter c (+ d 2) a))
     (let end (u64 (next c d)))
     (assert (<= end 262144))
-    (let first (last-child c d))
+    (let first (u64 (last-child c d)))
     (for i first end
+      (invariant (>= i first))
       (when (and (== (at c.nodes i kind) Tok.Params) (contains c i a)) (return false))
       (when (and (< (+ i 1) (next c i)) (same c (+ i 1) a))
-        (when
-          (or
-            (== (at c.nodes i kind) Tok.Set)
-            (== (at c.nodes i kind) Tok.Ref)
-            (== (at c.nodes i kind) Tok.For))
-          (return false))
+        (when (unstable-binder (kind c i)) (return false))
         (when (or (== (at c.nodes i kind) Tok.Let) (== (at c.nodes i kind) Tok.Var))
           (when
             (or
@@ -601,8 +616,7 @@
     (when (separate x.bytes y.bytes) (return true))
     (return
       (and
-        (!= x.split 0)
-        (!= y.split 0)
+        (!= x.stride 0)
         (== x.bytes.root y.bytes.root)
         (!= x.bytes.storage Storage.Unknown)
         (== x.bytes.storage y.bytes.storage)
@@ -617,12 +631,11 @@
     (diag-write (word c x.bytes.root))
     (when x.payload (return (diag-write " (slice field payload)")))
     (when (not x.exact)
-      (when (!= x.split 0)
-        (let start x.split)
-        (when (or (== (kind c start) Tok.Integer) (== (kind c start) Tok.Name))
-          (diag-write " within window starting at ")
-          (diag-write (word c start))
-          (return unit)))
+      (let start x.split)
+      (when (or (== (kind c start) Tok.Integer) (== (kind c start) Tok.Name))
+        (diag-write " within window starting at ")
+        (diag-write (word c start))
+        (return unit))
       (return (diag-write " (unknown range)")))
     (when (== x.bytes.hi WordMax) (return (diag-write " (whole slice)")))
     (diag-write " bytes [")
@@ -705,9 +718,13 @@
     (return unit))
 
   (fn alias-type ((ty u64)) bool
-    (bounds (stack 64) (steps 256))
+    (bounds (stack 40) (steps 256))
+    (spec
+      (ensures
+        (== result
+          (and (>= (shape ty) LoanShape.Borrow) (<= (shape ty) LoanShape.MutSlice)))))
 
-    (return (or (== (shape ty) LoanShape.Borrow) (descriptor ty))))
+    (return (and (>= (shape ty) LoanShape.Borrow) (<= (shape ty) LoanShape.MutSlice))))
 
   (fn binding ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
@@ -717,7 +734,7 @@
     (let t (+ i 2))
     (let var-form (== (kind c i) Tok.Var))
     (let (mut init) (type u64 t))
-    (let (mut ty) (type u64 0))
+    (let (mut ty) (type u64))
     (when var-form
       (set! ty (resolve-type c t))
       (set! init (next c t))
@@ -746,13 +763,12 @@
           (when (alias-type y.ty)
             (reject c j "unknown loan provenance across a value branch")))))
     (when (and (not var-form) (not (alias-type x.ty)))
-      (when (and (!= x.bytes.root 0) (>= x.ty 256))
+      (when (>= x.ty 256)
         (let (mut local) (root-path c name x.ty Storage.Local))
         (set! local.writable (== (at c.nodes i flat) MutableBinding))
         (remember c s name (next c i) local false))
       (return unit))
-    (when (or (== x.bytes.storage Storage.Unknown) (== x.bytes.root 0))
-      (reject c init "unknown loan origin"))
+    (when (== x.bytes.storage Storage.Unknown) (reject c init "unknown loan origin"))
     (when var-form
       (let write (or (exclusive-ref c t) (== (kind c t) Tok.MutSlice)))
       (when (and write (not x.writable)) (reject c t "cannot upgrade a shared loan"))
@@ -767,7 +783,7 @@
     (bounds (stack 2088) (steps 9007199254740992))
 
     (let x (path c s arg))
-    (when (or (== x.bytes.root 0) (== x.bytes.storage Storage.Unknown))
+    (when (== x.bytes.storage Storage.Unknown)
       (reject c arg "unknown argument provenance"))
     (access c s arg x write)
     (return x))
@@ -810,7 +826,6 @@
         (let source (find-parameter c (+ d 2) (+ i 2)))
         (when
           (and
-            (!= source 0)
             (== (kind c (+ source 1)) Tok.MutSlice)
             (or (== source p) (prefixed (word c (+ i 1)) (word c p))))
           (return true))))
@@ -933,7 +948,7 @@
 
     (let spec-id (slot c d Tok.Spec))
     (let pre (+ spec-id 1))
-    (when (or (== spec-id 0) (!= (kind c pre) Tok.Requires)) (return unit))
+    (when (!= (kind c pre) Tok.Requires) (return unit))
     (let first (u64 (+ pre 1)))
     (let (mut i) (type u64 first))
     (let stop (u64 (next c pre)))
@@ -961,7 +976,7 @@
     (when (and (!= k Tok.Head) (!= k Tok.Call)) (return 0))
     (let id (+ i (u64 (== k Tok.Call))))
     (let d (resolve-key c id (at c.symbol id)))
-    (when (and (!= d 0) (== (kind c d) Tok.Fn)) (return d))
+    (when (== (kind c d) Tok.Fn) (return d))
     (return 0))
 
   (fn allowed-borrow ((c (ref Driver)) (i u64)) bool
@@ -1303,7 +1318,7 @@
         (set! level LoanCaller))
       (when (and calls (or (== k Tok.Head) (== k Tok.Call)))
         (let f (target c i))
-        (when (and (!= f 0) (== (at c.pc f) Boundary)) (set! level LoanCaller))))
+        (when (== (at c.pc f) Boundary) (set! level LoanCaller))))
 
     (return level))
 
@@ -1313,7 +1328,7 @@
     (spec
       (ensures (valid-borrow-boundaries c.nodes c.decl c.globals)))
 
-    (let (mut boundaries) (type u64 0))
+    (let (mut boundaries) (type u64))
     (let declarations (u64 c.globals))
     (assert (<= declarations 4096))
     (for j 0 declarations
