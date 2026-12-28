@@ -27,7 +27,7 @@
 
   (fn fail ((r (ref Rewrite)) (id u64) (reason (slice u8))) unit
     (uses linux (read r reason))
-    (bounds (stack 536) (steps 2199023255552))
+    (bounds (stack 536) (steps 75523246))
 
     (let node (at r.nodes id))
     (diag-header PatternError "invalid binding pattern")
@@ -37,13 +37,13 @@
 
   (fn kind ((r (ref Rewrite)) (i u64)) u32
     (uses (read r))
-    (bounds (stack 24) (steps 32))
+    (bounds (stack 24) (steps 7))
 
     (at r.nodes i kind))
 
   (fn end ((r (ref Rewrite)) (i u64)) u64
     (uses (read r))
-    (bounds (stack 24) (steps 32))
+    (bounds (stack 24) (steps 7))
     (spec
       (ensures (== result (at r.nodes i end)) (<= result 0xffffffff)))
 
@@ -51,7 +51,7 @@
 
   (fn append ((r (ref Rewrite)) (id u64) (tag u32) (stop u64) (mark u32)) unit
     (uses linux (write r))
-    (bounds (stack 624) (steps 4398046511104))
+    (bounds (stack 624) (steps 75523279))
 
     (when (>= r.used (len r.out)) (fail r id "pattern expansion exceeds node capacity"))
     (let node (at r.nodes id))
@@ -61,14 +61,14 @@
 
   (fn atom ((r (ref Rewrite)) (id u64) (mark u32)) unit
     (uses linux (write r))
-    (bounds (stack 680) (steps 8796093022208))
+    (bounds (stack 680) (steps 75523291))
 
     (append r id Tok.Name (+ r.used 1) mark)
     (return unit))
 
   (fn open ((r (ref Rewrite)) (id u64) (tag u32) (after u64)) unit
     (uses linux (write r))
-    (bounds (stack 696) (steps 8796093022208))
+    (bounds (stack 696) (steps 151046571))
 
     (when (>= r.depth 256) (fail r id "expanded pattern exceeds depth 256"))
     (set! (at r.scopes r.depth) (Scope (end r id) r.used after 0))
@@ -78,12 +78,13 @@
 
   (fn same-name ((r (ref Rewrite)) (i u64) (j u64)) bool
     (uses (read r))
-    (bounds (stack 80) (steps 4294967296))
+    (bounds (stack 80) (steps 27263015))
 
     (let left (ref (at r.nodes i)))
     (let right (ref (at r.nodes j)))
     (when (!= left.size right.size) (return false))
     (let size (u64 left.size))
+    (assert (<= size 1048576))
     (for k 0 size
       (invariant (<= k size))
       (when
@@ -98,46 +99,68 @@
 
   (fn ignored ((r (ref Rewrite)) (i u64)) bool
     (uses (read r))
-    (bounds (stack 56) (steps 64))
+    (bounds (stack 56) (steps 16))
 
     (let node (at r.nodes i))
     (and (== node.size 1) (== (at r.source node.start) DiscardName)))
 
-  (fn unique ((r (ref Rewrite)) (first u64) (i u64)) unit
-    (uses linux (read r))
-    (bounds (stack 640) (steps 4398046511104))
+  (fn simple-name ((r (ref Rewrite)) (i u64)) bool
+    (uses (read r))
+    (bounds (stack 64) (steps 44040218))
 
-    (when (ignored r i) (return unit))
-    (let node (at r.nodes i))
-    (for j node.start (+ node.start node.size)
-      (when (== (at r.source j) FieldSeparator)
-        (fail r i "pattern binders must be simple names")))
+    (let node (ref (at r.nodes i)))
+    (let size (u64 node.size))
+    (assert (<= size 2097152))
+    (for j 0 size
+      (invariant (<= j size))
+      (when (== (at r.source (+ (u64 node.start) j)) FieldSeparator) (return false)))
 
-    (for j first i
+    true)
+
+  (fn repeated ((r (ref Rewrite)) (first u64) (i u64)) bool
+    (uses (read r))
+    (bounds (stack 160) (steps 55834740758))
+
+    (let count (u64 (- i first)))
+    (assert (<= count 2048))
+    (for k 0 count
+      (invariant (<= k count))
+      (let j (+ first k))
       (let tag (kind r j))
       (when (and (or (== tag Tok.Head) (== tag Tok.Name)) (same-name r i j))
-        (fail r i "duplicate binder in product pattern")))
+        (return true)))
 
+    false)
+
+  (fn unique ((r (ref Rewrite)) (first u64) (i u64)) unit
+    (uses linux (read r))
+    (bounds (stack 576) (steps 56029827516))
+
+    (when (ignored r i) (return unit))
+    (when (not (simple-name r i)) (fail r i "pattern binders must be simple names"))
+    (when (repeated r first i) (fail r i "duplicate binder in product pattern"))
     (return unit))
 
   (fn branch ((r (ref Rewrite)) (i u64)) Branch
     (uses linux (read r))
-    (bounds (stack 624) (steps 4398046511104))
+    (bounds (stack 640) (steps 75672858))
 
-    (let stop (end r i))
+    (let count (u64 (- (end r i) (+ i 1))))
     (let (mut arity) (type u32 (u32 (== (kind r i) Tok.Head))))
     (let (mut empty) (type bool (or (== arity 0) (ignored r i))))
     (let (mut child) (type u64 (+ i 1)))
-    (while (< child stop)
-      (decreases (- stop child))
-      (set! arity (+ arity 1))
-      (when (or (!= (kind r child) Tok.Name) (not (ignored r child)))
-        (set! empty false))
-      (set! child (end r child)))
+    (assert (<= count 2048))
+    (for j 0 count
+      (invariant (<= j count))
+      (when (== child (+ i 1 j))
+        (set! arity (+ arity 1))
+        (when (or (!= (kind r child) Tok.Name) (not (ignored r child)))
+          (set! empty false))
+        (set! child (end r child))))
 
     (when (or (< arity 2) (> arity 1024))
       (fail r i "a product pattern needs 2 to 1024 components"))
-    (Branch stop arity 0 empty))
+    (Branch (end r i) arity 0 empty))
 
   (fn project
     ((r (ref Rewrite))
@@ -147,11 +170,12 @@
       (key u32)
       (path (slice Branch))) unit
     (uses linux (write r) (read path))
-    (bounds (stack 792) (steps 70368744177664))
+    (bounds (stack 792) (steps 39045549426))
 
     (let depth (len path))
     (when (> (+ r.depth depth 1) 256)
       (fail r name "expanded projection exceeds depth 256"))
+    (assert (<= depth 256))
     (let projection-end (+ r.used 3 (u64 mutable) (* depth 2)))
     (append r name Tok.Let projection-end 0)
     (when mutable (append r name Tok.Mut (+ r.used 2) 0))
@@ -170,71 +194,63 @@
 
     (return unit))
 
+  (fn ascend ((path (mut-slice Branch)) (depth u64) (i u64)) u64
+    (uses (write path))
+    (bounds (stack 72) (steps 11536))
+
+    (assert (<= depth 256))
+    (for j 0 depth
+      (invariant (<= j depth))
+      (let active (- depth j))
+      (when (< i (at path (- active 1) end)) (return active))
+      (when (> active 1)
+        (let parent (ref (at path (- active 2))))
+        (set! parent.index (+ parent.index 1))))
+
+    (return 0))
+
   (fn unpack ((r (ref Rewrite)) (pattern u64) (root u64) (key u32)) unit
     (uses linux (write r))
-    (bounds (stack 5056) (steps 140737488355328))
+    (bounds (stack 5064) (steps 195178792715492))
 
     (let (mut path) (type (array Branch 256)))
     (let (mut depth) (type u64 0))
-    (let stop (end r pattern))
-    (when (> (- stop pattern) 2048)
-      (fail r pattern "pattern exceeds binding workspace"))
+    (let count (u64 (- (end r pattern) pattern)))
+    (when (> count 2048) (fail r pattern "pattern exceeds binding workspace"))
+    (assert (<= count 2048))
     (let (mut i) (type u64 pattern))
-    (while (< i stop)
-      (decreases (- stop i))
-      (while (and (> depth 0) (>= i (at path (- depth 1) end)))
-        (decreases depth)
-        (set! depth (- depth 1))
-        (when (> depth 0)
-          (let parent (ref (at path (- depth 1))))
-          (set! parent.index (+ parent.index 1))))
-
-      (let tag (kind r i))
-      (let group (or (== tag Tok.Group) (== tag Tok.Head)))
-      (when group
-        (when (>= depth 256) (fail r i "pattern exceeds depth 256"))
-        (set! (at path depth) (branch r i))
-        (set! depth (+ depth 1)))
-      (when (!= tag Tok.Group)
-        (let mutable (== tag Tok.Mut))
-        (let name (+ i (u64 mutable)))
-        (unique r pattern name)
-        (let step (ref (at path (- depth 1))))
-        (when (and mutable (ignored r name))
-          (fail r name "cannot mutate a discarded binding"))
-        (when (or (not (ignored r name)) (and step.empty (== step.index 0)))
-          (project r name mutable root key (window path 0 depth)))
-        (set! step.index (+ step.index 1)))
-      (set! i (+ i 1 (u64 (== tag Tok.Mut)))))
-
-    (return unit))
-
-  (fn finish ((r (ref Rewrite)) (at-id u64)) unit
-    (uses linux (write r))
-    (bounds (stack 5120) (steps 281474976710656))
-
-    (while (and (> r.depth 0) (>= at-id (at r.scopes (- r.depth 1) end)))
-      (decreases r.depth)
-      (set! r.depth (- r.depth 1))
-      (let scope (at r.scopes r.depth))
-      (set! (at r.out scope.target end) r.used)
-      (when (!= scope.after 0)
-        (unpack r scope.after scope.after (| PatternUse scope.after))))
+    (for turn 0 count
+      (invariant (<= turn count))
+      (when (== i (+ pattern turn))
+        (set! depth (ascend path depth i))
+        (let tag (kind r i))
+        (when (or (== tag Tok.Group) (== tag Tok.Head))
+          (when (>= depth 256) (fail r i "pattern exceeds depth 256"))
+          (set! (at path depth) (branch r i))
+          (set! depth (+ depth 1)))
+        (when (!= tag Tok.Group)
+          (let name (+ i (u64 (== tag Tok.Mut))))
+          (unique r pattern name)
+          (let step (ref (at path (- depth 1))))
+          (when (and (== tag Tok.Mut) (ignored r name))
+            (fail r name "cannot mutate a discarded binding"))
+          (when (or (not (ignored r name)) (and step.empty (== step.index 0)))
+            (project r name (== tag Tok.Mut) root key (window path 0 depth)))
+          (set! step.index (+ step.index 1)))
+        (set! i (+ i 1 (u64 (== tag Tok.Mut))))))
 
     (return unit))
 
   (fn bind-product ((r (ref Rewrite)) (i u64)) u64
     (uses linux (write r))
-    (bounds (stack 5184) (steps 281474976710656))
+    (bounds (stack 5152) (steps 202325902799834))
 
     (let pattern (+ i 1))
-    (let initializer (end r pattern))
-    (let (mut direct) (type bool (== (kind r initializer) Tok.Name)))
+    (let initializer (u64 (end r pattern)))
+    (assert (<= initializer 262144))
+    (let (mut direct)
+      (type bool (and (== (kind r initializer) Tok.Name) (simple-name r initializer))))
     (when direct
-      (let value (at r.nodes initializer))
-      (for j value.start (+ value.start value.size)
-        (when (== (at r.source j) FieldSeparator) (set! direct false)))
-
       (for j pattern initializer
         (when (same-name r initializer j) (set! direct false))))
     (when direct
@@ -246,11 +262,12 @@
 
   (fn bind-payload ((r (ref Rewrite)) (i u64)) u64
     (uses linux (write r))
-    (bounds (stack 5176) (steps 281474976710656))
+    (bounds (stack 5184) (steps 215033778271807))
 
     (let variant (+ i 1))
     (let payload (+ variant 1))
-    (let value (end r variant))
+    (let value (u64 (end r variant)))
+    (assert (<= value 262144))
     (when (== (kind r variant) Tok.Or)
       (when (!= (end r value) (end r i))
         (fail r value "an 'or' pattern cannot bind a payload"))
@@ -285,16 +302,43 @@
 
   (fn group-params ((r (ref Rewrite)) (i u64)) bool
     (uses (read r))
-    (bounds (stack 72) (steps 4294967296))
+    (bounds (stack 88) (steps 12058661))
 
     (let (mut parameter) (type u64 (+ i 1)))
-    (let stop (end r i))
-    (while (< parameter stop)
-      (decreases (- stop parameter))
-      (when (== (kind r parameter) Tok.Group) (return true))
-      (set! parameter (end r parameter)))
+    (let count (u64 (- (end r i) parameter)))
+    (assert (<= count 262144))
+    (for j 0 count
+      (invariant (<= j count))
+      (when (== (+ i 1 j) parameter)
+        (when (== (kind r parameter) Tok.Group) (return true))
+        (set! parameter (end r parameter))))
 
     false)
+
+  (fn special ((r (ref Rewrite)) (i u64)) bool
+    (uses (read r))
+    (bounds (stack 136) (steps 12058729))
+
+    (let tag (kind r i))
+    (when (== tag Tok.Let)
+      (let binder (kind r (+ i 1)))
+      (return (or (== binder Tok.Head) (== binder Tok.Group))))
+    (when (== tag Tok.Case) (return (!= (kind r (+ i 1)) Tok.Name)))
+    (and (== tag Tok.Params) (group-params r i)))
+
+  (fn finish ((r (ref Rewrite)) (at-id u64)) unit
+    (uses linux (write r))
+    (bounds (stack 5128) (steps 281474976710656))
+
+    (while (and (> r.depth 0) (>= at-id (at r.scopes (- r.depth 1) end)))
+      (decreases r.depth)
+      (set! r.depth (- r.depth 1))
+      (let scope (at r.scopes r.depth))
+      (set! (at r.out scope.target end) r.used)
+      (when (!= scope.after 0)
+        (unpack r scope.after scope.after (| PatternUse scope.after))))
+
+    (return unit))
 
   (fn parameter-names ((r (ref Rewrite)) (i u64) (parameter u64)) unit
     (uses linux (read r))
@@ -363,7 +407,7 @@
 
   (fn bind-params ((r (ref Rewrite)) (i u64)) unit
     (uses linux (write r))
-    (bounds (stack 5128) (steps 281474976710656))
+    (bounds (stack 5136) (steps 281474976710656))
 
     (let (mut parameter) (type u64 (+ i 1)))
     (let stop (end r i))
@@ -375,17 +419,6 @@
       (set! parameter (end r parameter)))
 
     (return unit))
-
-  (fn special ((r (ref Rewrite)) (i u64)) bool
-    (uses (read r))
-    (bounds (stack 120) (steps 8589934592))
-
-    (let tag (kind r i))
-    (when (== tag Tok.Let)
-      (let binder (kind r (+ i 1)))
-      (return (or (== binder Tok.Head) (== binder Tok.Group))))
-    (when (== tag Tok.Case) (return (!= (kind r (+ i 1)) Tok.Name)))
-    (and (== tag Tok.Params) (group-params r i)))
 
   (fn rewrite ((r (ref Rewrite)) (i u64)) u64
     (uses linux (write r))
@@ -429,12 +462,10 @@
     (set! r.nodes (window tree 0 count))
     (set! r.out work)
     (let (mut needed) (type bool false))
+    (assert (<= count 262144))
     (for j 0 count
       (invariant (<= j count))
-      (let tag (at tree j kind))
-      (when
-        (and (or (== tag Tok.Let) (== tag Tok.Case) (== tag Tok.Params)) (special r j))
-        (set! needed true)))
+      (when (special r j) (set! needed true)))
 
     (when (not needed) (return count))
     (let (mut i) (type u64 0))
@@ -445,7 +476,10 @@
 
     (finish r count)
     (when (> r.used (len tree)) (fail r 0 "pattern expansion exceeds module capacity"))
-    (for j 0 r.used
+    (let used (u64 r.used))
+    (assert (<= used 262144))
+    (for j 0 used
+      (invariant (<= j used))
       (set! (at tree j) (at work j)))
 
     r.used))
