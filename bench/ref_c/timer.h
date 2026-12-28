@@ -25,6 +25,10 @@ static inline double median_ms(uint64_t samples[], int n) {
         }
         samples[j] = v;
     }
+    if (!samples[0] || samples[n - 1] > INT64_MAX) {
+        fprintf(stderr, "invalid timer interval\n");
+        exit(1);
+    }
     return samples[n / 2] / 1e6;
 }
 
