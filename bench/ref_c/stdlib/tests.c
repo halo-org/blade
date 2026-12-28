@@ -5,6 +5,7 @@
 #include "streams.h"
 #include "state.h"
 #include "numbers.h"
+#include "draws.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -404,6 +405,21 @@ static void numbers_cases(void) {
     check(write_number(out, 20, 0xabc, hexadecimal) == 3 && !memcmp(out, "abc", 3), "format hex");
 }
 
+static void draws_cases(void) {
+    uint64_t state = 0, actions[2], reference = 0;
+    check(draw(&state, 0, UINT64_MAX) == UINT64_C(0xe220a8397b1dcdaf), "full-width draw");
+    state = 0;
+    check(draw_signed(&state, INT64_MIN, INT64_MAX) == INT64_C(0x6220a8397b1dcdaf),
+          "full signed draw");
+    check(draw_signed(&state, INT64_MIN, INT64_MIN) == INT64_MIN, "singleton draw");
+    state = 0;
+    draw_actions(&state, actions, 2, 1, 0);
+    for (unsigned i = 0; i < 4; ++i) random64(&reference);
+    check(!actions[0] && !actions[1] && state == reference, "two draws per action");
+    uint8_t out[2] = {0, 42};
+    check(draw_slice(&state, out, 1, 1) == 1 && out[1] == 42, "generated slice boundary");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -423,4 +439,5 @@ void test_kernels(void) {
     exchange_cases();
     profile_cases();
     numbers_cases();
+    draws_cases();
 }
