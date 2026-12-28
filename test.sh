@@ -3,7 +3,8 @@
 set -efu
 export LC_ALL=C CDPATH=
 case $0 in */*) cd "${0%/*}" ;; esac
-mutation_groups='mutations self6_constants self6_limits-layout self6_limits-bounds self6_limits-loops
+mutation_groups='mutations self6_constants self6_ct-layout self6_ct-input self6_ct-arms self6_ct-nodes
+                 self6_limits-layout self6_limits-bounds self6_limits-loops
                  self6_limits-calls self6_limits-costs self6_limits-contracts
                  self2_lex-1 self2_lex-2 self2_lex-3 self2_lex-4 self2_parse-1 self2_parse-2
                  self2_parse-3 self2_parse-4 self2_parse-5 self2_parse-6 self2_parse-7 self2_check-1
