@@ -331,7 +331,7 @@ emit(compiler, ['build', '--nonfunc', windows, fixture('native/windows_main.blad
 execFileSync(compiler, ['verify', windowsExe]);
 const probeWords = probeWindows('windows', 652, windowsExe);
 const lanes = edges.concat([...edges].reverse());
-function testWindow(start, count, offset, i) {
+function testWindow(start, count, offset, i, probe = probeWords) {
     const input = wire(start, count, offset, i, ...lanes);
     const output = Buffer.alloc(64);
     let answer;
@@ -343,7 +343,7 @@ function testWindow(start, count, offset, i) {
             answer = (value | 1) >>> 0;
         }
     }
-    probeWords(input, 20, 16, output, answer);
+    probe(input, 20, 16, output, answer);
 }
 for (const count of [0, 1, 2, 3, 7, 8, 15, 16]) {
     for (const start of new Set([0, 16 - count, 17 - count])) {
@@ -404,3 +404,83 @@ for (const [before, after, armStatus] of [
 }
 assert.deepEqual([windowCases, windowTraps, windowRejections], [55, 164, 18]);
 console.log(JSON.stringify({windowCases, windowTraps, windowRejections}));
+
+// Both targets return the same two words, including through a nested call
+// with a live prefix. An invalid projection must still trap at the caller.
+const handoff = scalarTargets('handoff', 'handoff');
+assert(handoff.bytes <= 372, 'paired matches grew');
+const priorCases = payloadCases + windowCases, priorTraps = payloadTraps + windowTraps;
+for (const x of edges) {
+    for (const y of edges) {
+        for (let mode = 0; mode < 8; ++mode) {
+            const [a, b] = mode & 1 ? [y, x] : [x, y];
+            const [left, right, value] = mode & 2 ? [b ^ 7, a, b >>> 1] : [a ^ 17, b, 5];
+            const answer = mode & 4 ? (mode & 2 ? left ^ b : undefined) : left ^ value ^ right;
+            checkPayload(handoff, mode, x, y, answer);
+        }
+    }
+}
+
+const cutFile = fixture('returned_windows.blade'), cutExe = join(dir, 'cut-native');
+emit(compiler, ['build', '--nonfunc', cutFile, fixture('native/returned_windows_main.blade')], cutExe);
+execFileSync(compiler, ['verify', cutExe]);
+const probeCuts = probeWindows('returned_windows', 513, cutExe);
+for (const count of [0, 1, 7, 16]) {
+    for (const start of [0, 16 - count, 17 - count, 0xffffffff]) {
+        for (const dst of [0, 16 - count, 17 - count]) {
+            for (const index of [0, Math.max(0, count - 1), count, 0x80000000])
+                testWindow(start, count, dst, index, probeCuts);
+        }
+    }
+}
+const pairs = readFileSync(fixture('handoff.blade'), 'utf8');
+const cuts = readFileSync(cutFile, 'utf8');
+const wide = '(enum Wide u32 (Many 1 Pair)) ' +
+    '(fn broad ((n Pair)) Wide (bounds (stack 128) (steps 256)) (Many n)) ';
+let pairRejections = 0;
+for (const [text, before, after, status, armStatus] of [
+    [pairs, '(export run)', '(export run carry)', 4, 7],
+    [pairs, '(fn flip', wide + '(fn flip', 4],
+    [pairs, '(Pair p.second p.first)', '(Plain)', 21],
+    [pairs, '(Item p.second)', '(Pair p.second p.first)', 21],
+    [pairs, '(choose pair mode) Item', '(choose pair mode) Plain', 36],
+    [cuts, '(export run)', '(export run target)', 4, 7],
+    [cuts, '(checked-slices)', '', 4, 7],
+    [cuts, '(count u32)) (slice u32)', '(count u32)) (mut-slice u32)', 4],
+    [cuts, '(count u32)) (slice u32)', '(count u32)) (slice u8)', 4],
+    [cuts, '(span data 0 count)', '(span data 0)', 4],
+    [cuts, '(target dst sink', '(span dst sink', 4],
+    [cuts, '(window src start count)', 'start', 4],
+]) {
+    const changed = text.replace(before, after);
+    assert.notEqual(changed, text);
+    pairRejections += rejectPortable(changed, status, armStatus);
+}
+const pairCases = payloadCases + windowCases - priorCases, pairTraps = payloadTraps + windowTraps - priorTraps;
+assert.deepEqual([pairCases, pairTraps, pairRejections], [420, 284, 24]);
+console.log(JSON.stringify({pairCases, pairTraps, pairRejections}));
+
+// The first function returns (7, 13), the exported caller combines them.
+// A pair is legal on an internal edge but not in the public scalar ABI.
+const validator = join(dir, 'check-pairs');
+emit(compiler, ['build', fixture('validate_wasm.blade')], validator);
+const pairModule = '0061736d01000000' + '010a026000027f7f6000017f' + '0303020001' +
+    '0707010372756e0001' + '0a0e0206004107410d0b05001000730b';
+const moduleFile = join(dir, 'pair-control.wasm');
+const good = Buffer.from(pairModule, 'hex');
+assert.equal(factory(good, ['run'])().run(), 7 ^ 13);
+writeFileSync(moduleFile, good);
+execFileSync(validator, [moduleFile]);
+for (const [before, after] of [
+    ['6000027f7f', '6000037f7f'], // too many results
+    ['6000027f7f', '6000027f7e'], // non-word second lane
+    ['6e0001', '6e0000'],         // pair exposed at the boundary
+    ['4107410d', '41074545'],     // one word reaches the final end
+    ['4107410d', '41070f00'],     // one word reaches an early return
+    ['1000730b', '1000450b'],     // caller leaves a word behind
+]) {
+    const changed = pairModule.replace(before, after);
+    assert.notEqual(changed, pairModule);
+    writeFileSync(moduleFile, Buffer.from(changed, 'hex'));
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}
