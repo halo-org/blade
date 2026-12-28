@@ -19,6 +19,74 @@
     (compare-fed s "@/asm0" 0 src want)
     (return (install-image s "@/native" s.output)))
 
+  (fn simulators
+    ((s (ref Launch)) (guest (slice u8)) (input (slice u8)) (expected (slice u8))) u64
+    (uses linux (write s) (read guest input expected))
+    (bounds (stack 98304) (heap 1048576) (steps 1152921504606846976))
+
+    (save (path s "@/input") input)
+    (let suffix (args guest "@/input"))
+    (let stack (select (same guest "@/hex0") "stack=16392" "stack=40"))
+    (let output (join "output=" (number (len expected))))
+    (let (mut first) (type (slice u8) ""))
+    (for i 0 2
+      (execute s (args (select (== i 0) "@/sim-dev" "@/sim-rel") suffix) 0)
+      (require s
+        (and
+          (same s.output expected)
+          (exact-line s.errors "undefined=0")
+          (exact-line s.errors stack)
+          (exact-line s.errors output)
+          (== (prefix-lines s.errors "instructions=") 1)
+          (== (prefix-lines s.errors "touch=") 1)
+          (== (prefix-lines s.errors "ns=") 1)) guest)
+      (let stable (window s.errors 0 (find s.errors "\nns=")))
+      (if (== i 0)
+        (body
+          (set! first (join stable "")))
+        (body
+          (require s (same stable first) "simulator accounting"))))
+
+    (return 2))
+
+  (fn byte-domain ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
+
+    (let files "test/blade/bootstrap/verify_seed.blade -o")
+    (quiet s (args "build/blade1 --internal-dev" (args files "@/sim-dev")) 0)
+    (quiet s (args "build/blade_rel --internal-release" (args files "@/sim-rel")) 0)
+    (let (mut text) (type (array u8 4)))
+    (let _ (append text 0 "de04"))
+    (let (mut bytes) (type (array u8 2)))
+    (set! (at bytes 0) 222)
+    (let (mut elf) (type (array u8 121)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (let size (binary "7900000000000000"))
+    (let _ (append elf 96 size))
+    (let _ (append elf 104 size))
+    (let (mut checks) (type u64 0))
+    (let alphabet "0123456789abcdefABCDEF")
+    (for byte 0 256
+      (set! (at text 2) byte)
+      (let pos (find alphabet (window text 2 1)))
+      (let digit (< pos (len alphabet)))
+      (let comment (or (== byte 35) (== byte 59)))
+      (let valid (or digit comment))
+      (let high (select (< pos 16) pos (- pos 6)))
+      (set! (at bytes 1) (+ (* high 16) 4))
+      (let decoded (window bytes 0 (+ 1 (u64 digit))))
+      (compare-fed s "@/hex0" (select valid 0 1) text decoded)
+      (when valid (set! checks (+ checks (simulators s "@/hex0" text decoded))))
+      (let code (join "db " (join (number byte) "\n")))
+      (set! (at elf 120) byte)
+      (compare-fed s "@/asm0" 0 code elf)
+      (set! checks (+ checks (simulators s "@/asm0" code elf)))
+      (compare-fed s "@/asm0" 1 (join "db " (join (number (+ byte 256)) "\n")) ""))
+
+    (need (== checks 560) "seed simulator byte coverage")
+    (return checks))
+
   (fn seed ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 393216) (heap 67108864) (steps 18446744073709551615))
@@ -60,9 +128,11 @@
       (set! count (+ count 1)))
 
     (need (== count 35) "asm rejects")
-    (count-field "seed_checks=" (+ 19 count))
-    (count-field "hex0_checks=" 11)
-    (count-field "asm0_checks=" (+ 8 count))
+    (let simulated (byte-domain s))
+    (count-field "seed_checks=" (+ 19 count (* 256 3) simulated))
+    (count-field "seed_simulated=" simulated)
+    (count-field "hex0_checks=" (+ 11 256))
+    (count-field "asm0_checks=" (+ 8 count 512))
     (count-field "mnemonics=" 39)
     (return (count-field "native_runs=" 5)))
 
@@ -81,13 +151,45 @@
     (need (and (== (close 3) 0) (== (close 4) 0)) "close audit files")
     (return (join s.output "")))
 
+  (fn seed-fragments ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 98304) (heap 4194304) (steps 18446744073709551615))
+
+    (let (mut inputs) (Cursor "build/hex0 build/asm0 build/lisp0"))
+    (let fragment (path s "@/partial"))
+    (let (mut rejected) (type u64 0))
+    (for i 0 3
+      (let full (load (next-item (ref inputs))))
+      (let (mut sizes) (Cursor "0 1 15 16 63 64 119 120 121"))
+      (for j 0 12
+        (let (mut data) (type (slice u8) ""))
+        (cond
+          (on (== j 11) (body (set! data (join full (mmap 16385)))))
+          (on (== j 10) (body (set! data (join full "x"))))
+          (on (== j 9) (body (set! data (window full 0 (- (len full) 1)))))
+          (body
+            (set! data (window full 0 (decimal (next-item (ref sizes)))))))
+        (save fragment data)
+        (named (select (== i 0) fragment "build/hex0") 0)
+        (named (select (== i 1) fragment "build/asm0") 3)
+        (named (select (== i 2) fragment "build/lisp0") 4)
+        (quiet s "@/audit" (+ i 1))
+        (need (and (== (close 3) 0) (== (close 4) 0)) "close fragment inputs")
+        (set! rejected (+ rejected 1))))
+
+    (return rejected))
+
   (fn seed-elf ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 16777216) (steps 1152921504606846976))
 
     (let first (audit s "build/blade1 --internal-dev"))
+    (let a (seed-fragments s))
     (let other (audit s "build/blade_rel --internal-release"))
+    (let b (seed-fragments s))
     (let checked (audit s "build/blade_rel build"))
+    (let c (seed-fragments s))
+    (need (and (== a 36) (== b 36) (== c 36)) "seed ELF fragment checks")
     (need (and (same first other) (same first checked)) "seed ELF reports differ")
     (let (mut report-data) (type Cursor (Cursor first)))
     (let (mut keys)
@@ -102,4 +204,6 @@
     (need
       (== (next-field (ref report-data) "seed_elf_controls") 2967) "seed ELF controls")
     (end-fields report-data.data)
-    (return (need (== (write 1 first) (len first)) "audit report"))))
+    (let prefix (window first 0 (find first "seed_elf_controls=")))
+    (need (== (write 1 prefix) (len prefix)) "audit report")
+    (return (count-field "seed_elf_controls=" (+ 2967 a b c)))))
