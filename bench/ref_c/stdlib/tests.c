@@ -277,6 +277,76 @@ static void states(void) {
     check(b.used == 1 && b.commit == 1, "heartbeat commits follower");
 }
 
+static void access_cases(void) {
+    uint64_t words[] = {UINT64_MAX, UINT64_MAX ^ (UINT64_C(1) << 63)};
+    check(cardinality(words, 2) == 127 && first_free(words, 2) == 127,
+          "bitmap final vacancy");
+    check(!cardinality(words, 0) && !first_free(words, 0), "empty bitmap");
+    uint64_t keys[] = {1, 1, 2, UINT64_MAX};
+    check(!first_equal(keys, 4, 1) && first_equal(keys, 4, UINT64_MAX) == 3 &&
+          first_equal(keys, 4, 3) == 4, "first duplicate or end");
+    uint32_t runs[] = {2, 2, 2, 9, 9, 11};
+    check(!dedup(runs, 0) && dedup(runs, 6) == 3 && runs[0] == 2 &&
+          runs[1] == 9 && runs[2] == 11, "deduplicate runs");
+    check(find_slice(TEXT("aab"), "ab") == 1 && find_slice(TEXT("ab"), "abc") == 2 &&
+          !find_slice(TEXT(""), ""), "substring limits");
+    size_t start;
+    check(!trim_span(TEXT(" \t\r\n"), &start) && start == 4 &&
+          trim_span(TEXT("\va\fb "), &start) == 3 && start == 1, "trim only edges");
+}
+
+static void quota_cases(void) {
+    struct bucket b[2] = {0};
+    uint8_t reply[4];
+    check(!quota(b, 0, "=0north", 7, reply) && !quota(b, 0, "+other", 6, reply),
+          "quota invalid request");
+    check(quota(b, 0, "?south", 6, reply) && !memcmp(reply + 1, "M00", 3), "quota missing");
+    check(quota(b, 0, "=4north", 7, reply) && !memcmp(reply + 1, "S40", 3), "quota set");
+    for (unsigned i = 0; i < 4; ++i)
+        check(quota(b, 0, "+north", 6, reply) && reply[1] == 'A', "quota grant");
+    check(quota(b, 4999999999, "+north", 6, reply) && !memcmp(reply + 1, "W44", 3),
+          "quota window before expiration");
+    check(quota(b, 5000000000, "+north", 6, reply) && !memcmp(reply + 1, "A31", 3),
+          "quota simultaneous expiration");
+}
+
+static void boundary_cases(void) {
+    uint8_t packet[] = {[12] = 1, 'x', 0, 192, 12};
+    uint8_t labels[255], wire[64] = {0};
+    size_t size;
+    check(dns_expand(packet, sizeof packet, 15, labels, &size) == 2 &&
+          size == 3 && !memcmp(labels, packet + 12, 3), "DNS pointer");
+    check(!dns_question(labels, size, 28, wire, 6) && !wire[0] &&
+          dns_question(labels, size, 28, wire, 7) == 7 &&
+          !memcmp(wire, "\1x\0\0\34\0\1", 7), "DNS short and exact question");
+    packet[16] = 15;
+    check(!dns_expand(packet, sizeof packet, 15, labels, &size) &&
+          !dns_expand(packet, 16, 15, labels, &size), "DNS self reference and split pointer");
+    check(decode_uri("%00%aF+", wire, 3) == 3 && !wire[0] && wire[1] == 175 && wire[2] == '+' &&
+          decode_uri("X%G0", wire, 3) == SIZE_MAX && decode_uri("X%", wire, 3) == SIZE_MAX &&
+          decode_uri("X%01", wire, 1) == SIZE_MAX && !wire[0], "URI transactional decode");
+    check(!csv_quote(TEXT("\""), 1, wire, 5) && !wire[0] &&
+          csv_quote(TEXT("\""), 1, wire, 6) == 6 && !memcmp(wire, "\"\"\"\"\r\n", 6),
+          "CSV doubled quote");
+    static const char reply[] = "*3\r\n+ok\r\n:-7\r\n$6\r\nqueued\r\n";
+    check(!resp_array(-7, wire, 8) && resp_array(-7, wire, sizeof wire) == sizeof reply - 1 &&
+          !memcmp(wire, reply, sizeof reply - 1), "RESP signed integer");
+    check(!cbor_integer(0, 256, wire, 2) && !cbor_integer(2, 256, wire, 3) &&
+          cbor_integer(1, 256, wire, 3) == 3 && wire[0] == 0x39 && wire[1] == 1 && !wire[2],
+          "CBOR negative argument width");
+}
+
+static void checksum_splits(void) {
+    static const uint8_t data[] = "123456789";
+    size_t n = sizeof data - 1;
+    for (size_t pos = 0; pos <= n; ++pos) {
+        uint32_t first = crc32c_update(UINT32_MAX, data, pos);
+        check(~crc32c_update(first, data + pos, n - pos) == 0xe3069283, "CRC32C split");
+        uint32_t a = adler_update(1, data, pos);
+        check(adler_update(a, data + pos, n - pos) == 0x091e01de, "Adler-32 split");
+    }
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -289,4 +359,8 @@ void test_kernels(void) {
     split_frames();
     suite_cases();
     states();
+    access_cases();
+    quota_cases();
+    boundary_cases();
+    checksum_splits();
 }

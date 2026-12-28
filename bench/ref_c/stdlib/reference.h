@@ -24,6 +24,14 @@ void bench_protocols(void);
 void bench_suite(void);
 void bench_streams(void);
 void bench_state(void);
+void bench_access(void);
+void bench_boundaries(void);
+void bench_blocks(void);
+void bench_messages(void);
+uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
+uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
+void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
+                    const uint8_t *info, int len, uint8_t *out, size_t size);
 typedef uint64_t sum_fn(const uint8_t *s, size_t n);
 sum_fn crc32_ieee, crc32c, adler32, fnv1a64;
 typedef int codec(const uint8_t *s, size_t n, uint8_t *out, size_t size);
