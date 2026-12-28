@@ -70,7 +70,6 @@
     (bounds (stack 112) (heap 0) (steps 12))
     (spec
       (ensures
-        (initial-state result offset 0 measure)
         (== result.used (old offset))
         (== result.depth 0)
         (== result.measure (old measure))))
@@ -83,7 +82,7 @@
     (uses (write w))
     (bounds (stack 24) (heap 0) (steps 12))
     (spec
-      (ensures (initial-state w 0 0 measure)))
+      (ensures (and (== w.used 0) (== w.depth 0) (== w.measure (old measure)))))
 
     (body
       (set! w.used 0)
@@ -95,8 +94,13 @@
     (uses (write w))
     (bounds (stack 24) (heap 0) (steps 6))
     (spec
-      (requires (writer-state w))
-      (ensures (reset-cursor (old w) w 0)))
+      (requires (<= w.depth 32))
+      (ensures
+        (and
+          (== w.used 0)
+          (== w.depth (old w.depth))
+          (== w.measure (old w.measure))
+          (== w.tags (old w.tags)))))
 
     (body
       (set! w.used 0)
@@ -105,6 +109,11 @@
   (fn fail (params (status HtmlStatus) (used u64)) HtmlResult
     (uses (read status))
     (bounds (stack 48) (heap 0) (steps 6))
+    (spec
+      (ensures
+        (== result.used (old used))
+        (== result.required 0)
+        (== result.status (old status))))
 
     (body
       (return (HtmlResult status used 0))))
@@ -113,11 +122,11 @@
     (uses (read w))
     (bounds (stack 96) (heap 0) (steps 26))
     (spec
-      (requires (writer-state w))
+      (requires (<= w.depth 32))
       (ensures
-        (== result.used w.used)
+        (== result.used (old w.used))
         (== (== result.status HtmlStatus.Ok) (== w.depth 0))
-        (finish-count w result)))
+        (== result.required (select (== result.status HtmlStatus.Ok) w.used 0))))
 
     (body
       (when (> w.depth 32) (body (return (HtmlResult HtmlStatus.BadState w.used 0))))
@@ -127,6 +136,8 @@
   (fn ready (params (w (ref HtmlWriter)) (capacity u64)) bool
     (uses (read w))
     (bounds (stack 16) (heap 0) (steps 11))
+    (spec
+      (ensures (== result (and (<= w.depth 32) (or w.measure (<= w.used capacity))))))
 
     (body
       (return (and (<= w.depth 32) (or w.measure (<= w.used capacity))))))
@@ -471,14 +482,16 @@
   (fn escaped-size (params (s (slice u8)) (attr bool)) u64
     (uses (read s))
     (bounds (stack 152) (heap 0) (steps 741420))
+    (spec
+      (ensures (implies (!= result InvalidSize) (<= (len s) 4096))))
 
     (body
+      (let n (len s))
+      (when (> n 4096) (body (return InvalidSize)))
       (let (mut total) (type u64 0))
       (let (mut need) (type u64 0))
       (let (mut lo) (type u8 0x80))
       (let (mut hi) (type u8 0xbf))
-      (let n (len s))
-      (when (> n 4096) (body (return InvalidSize)))
       (for i 0 n
         (invariant (<= i n))
         (body
@@ -588,16 +601,27 @@
     (bounds (stack 904) (heap 0) (steps 16714341))
     (spec
       (requires
-        (writer-state w)
+        (<= w.depth 32)
         (disjoint w dst tag attrs)
         (stable-disjoint-values attrs w dst))
       (ensures
         (== result.used w.used)
         (implies
           (!= result.status HtmlStatus.Ok)
-          (and (== w (old w)) (== dst (old dst))))
+          (and
+            (== w (old w))
+            (== dst (old dst))
+            (implies
+              (== result.status HtmlStatus.Capacity)
+              (and (not w.measure) (> result.required (len dst))))))
         (implies w.measure (== dst (old dst)))
-        (html.open (old w) (old dst) tag attrs w dst result)))
+        (implies
+          (== result.status HtmlStatus.Ok)
+          (and
+            (== result.required w.used)
+            (>= w.used (old w.used))
+            (or w.measure (<= w.used (len dst)))
+            (== w.depth (+ (old w.depth) (u64 (not (html-void tag)))))))))
 
     (body
       (let p w.used)
@@ -647,14 +671,27 @@
     (uses (write w dst) (read s))
     (bounds (stack 304) (heap 0) (steps 1564880))
     (spec
-      (requires (writer-state w) (disjoint w dst s))
+      (requires (<= w.depth 32) (disjoint w dst s))
       (ensures
         (== result.used w.used)
         (implies
           (!= result.status HtmlStatus.Ok)
-          (and (== w (old w)) (== dst (old dst))))
+          (and
+            (== w (old w))
+            (== dst (old dst))
+            (implies
+              (== result.status HtmlStatus.Capacity)
+              (and (not w.measure) (> result.required (len dst))))))
         (implies w.measure (== dst (old dst)))
-        (html.text (old w) (old dst) s w dst result)))
+        (implies
+          (== result.status HtmlStatus.Ok)
+          (and
+            (== result.required w.used)
+            (>= w.used (old w.used))
+            (or w.measure (<= w.used (len dst)))
+            (and
+              (== w.depth (old w.depth))
+              (== w.used (+ (old w.used) (escaped-size s false))))))))
 
     (body
       (let p w.used)
@@ -675,14 +712,27 @@
     (uses (write w dst) (read tag))
     (bounds (stack 376) (heap 0) (steps 9906))
     (spec
-      (requires (writer-state w) (disjoint w dst tag))
+      (requires (<= w.depth 32) (disjoint w dst tag))
       (ensures
         (== result.used w.used)
         (implies
           (!= result.status HtmlStatus.Ok)
-          (and (== w (old w)) (== dst (old dst))))
+          (and
+            (== w (old w))
+            (== dst (old dst))
+            (implies
+              (== result.status HtmlStatus.Capacity)
+              (and (not w.measure) (> result.required (len dst))))))
         (implies w.measure (== dst (old dst)))
-        (html.close (old w) (old dst) tag w dst result)))
+        (implies
+          (== result.status HtmlStatus.Ok)
+          (and
+            (== result.required w.used)
+            (>= w.used (old w.used))
+            (or w.measure (<= w.used (len dst)))
+            (and
+              (== (+ w.depth 1) (old w.depth))
+              (== w.used (+ (old w.used) 3 (len tag))))))))
 
     (body
       (let p w.used)
