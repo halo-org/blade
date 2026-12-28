@@ -9,6 +9,7 @@ from statistics import median
 import subprocess
 from time import perf_counter_ns
 
+from cross_fuzz import check_cross_fuzz
 from native_cli import ROOT, checked, forms, read_exe, workspace
 
 SOURCES = sorted((ROOT / 'src').glob('*.blade'))
@@ -643,6 +644,7 @@ def test_bootstrap(samples=1):
         expression_cases(tmp, root / 'blade_rel')
         encoding_cases(tmp, root)
         agent_cli_cases(tmp, root)
+        check_cross_fuzz(tmp, root)
         print(f'modules={len(SOURCES)} samples={samples} cold_bootstrap_total_ms={median(cold):.3f}')
         for name in ('blade0', 'blade1', 'blade_rel'):
             image = images[name]
