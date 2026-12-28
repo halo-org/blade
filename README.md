@@ -194,23 +194,50 @@ compilation instead of filling it at startup:
       (for i 0 (len table)
         (body (set! (at table i) (u8 (* i i)))))
       table)))
+
+(enum Phase u8 (Idle 0) (Ready 1))
+(struct Slot (code u16) (state Phase))
+
+(fn make-slot (params (i u64)) Slot
+  (body
+    (let (mut r) (Slot 0 Phase.Idle))
+    (when (> i 0)
+      (body (set! r.code (u16 (* i 42))) (set! r.state Phase.Ready)))
+    r))
+
+(const Slots (array Slot 2)
+  (comptime
+    (body
+      (let (mut rows) (type (array Slot 2)))
+      (for i 0 (len rows) (body (set! (at rows i) (make-slot i))))
+      rows)))
 ```
 
 Read an entry with `(at Squares 7)`. It yields 49. The compiler emits the
 same immutable data as `(items 0 1 4 9 16 25 36 49)`. The `audit` command
 shows the values of exported constants.
 
-Use booleans, unsigned integers, fixed arrays of unsigned integers and
-previously computed scalar constants. You can change locals, branch and
-use `for`. Helpers must take and return scalars, without effects, attributes,
-proof clauses or recursion. The compiler checks even skipped calls. It
-never runs host code or reads files on behalf of the expression.
+Each slot stores a 16-bit value and an enum. Read the second value with
+`(at Slots 1 code)`. It yields 42. The compiler uses the runtime
+layout, including enum tags, payload alignment and zero-filled padding.
+For exported records, payload enums and record arrays, `audit` prints the
+little-endian bytes. Here it shows `(bytes-le 0 0 0 0 42 0 1 0)`.
+
+Use booleans, unsigned integers, records and enums. Fixed arrays can hold
+unsigned integers, records or enums. You can also refer to earlier folded
+constants. Omit an initializer only when zero is valid for every field,
+including enum tags. Helpers take and return values by copy. They can use
+local mutation, `for`, `if`, `cond`
+and `match`. References, slices, record invariants, effects, attributes,
+proof clauses and recursion are not supported. The compiler checks calls
+in skipped branches but evaluates only the selected branch. It never runs
+host code or reads files on behalf of the expression.
 
 Each module gets 1,048,576 steps, 256 active frames, 1 MiB of working
 storage and 64 KiB of results. Validation, expressions, calls and loop
-iterations consume steps. Zeroing arrays and copying results cost one
-step per byte. Traps, unsupported operations and exceeded limits stop
-compilation, even for unused constants.
+iterations consume steps. Zeroing storage and copying aggregate values
+or results cost one step per byte. Traps, unsupported operations and
+exceeded limits stop compilation, even for unused constants.
 
 ## What the checks establish
 

@@ -1,13 +1,14 @@
 (module Comptime
   (pure)
-  (export CtFrame CtLocal CtMachine CtFault CtSteps CtStorage CtStack CtOutput ce-eval)
+  (export CtType CtInfo CtOperand CtFrame CtLocal CtMachine CtFault CtSteps CtStorage
+    CtStack CtOutput aggregate size-of ce-eval)
   (import Lex Parse)
 
   (const CtSteps u64 1048576)
 
   (const CtStorage u64 1048576)
 
-  (const CtStack u64 51200)
+  (const CtStack u64 52224)
 
   (const CtOutput u64 65536)
 
@@ -19,7 +20,8 @@
     (U32 4)
     (U64 5)
     (Unit 10)
-    (Literal 11))
+    (Literal 11)
+    (Never 14))
 
   (enum CtPhase u64
     (Start 0)
@@ -56,7 +58,22 @@
     (value u64)
     (writable bool))
 
+  (enum CtOperand u64
+    (Projection 1)
+    (Tag 2)
+    (Constant 3)
+    (Record 6)
+    (Variant 7))
+
+  (struct CtInfo (open-record)
+    (ty u64)
+    (source u64)
+    (offset u64)
+    (parent u64))
+
   (struct CtMachine (open-record)
+    (info (mut-slice CtInfo))
+    (data (slice u8))
     (nodes (slice Node))
     (symbols (slice u32))
     (arguments (slice u64))
@@ -100,7 +117,7 @@
       (return
         (and
           (>= item 0x400002)
-          (<= item 0x400005)
+          (or (<= item 0x400005) (and (>= item 0x400100) (< item 0x500000)))
           (> (>> t 24) 0)
           (<= (>> t 24) 65536)))))
 
@@ -193,12 +210,134 @@
       (set! v.count (+ v.count 1))
       (return unit)))
 
-  (fn allocate (params (v (ref CtMachine)) (ty u64)) unit
-    (uses (write v))
-    (bounds (stack 80) (steps 67108864))
+  (fn aggregate (params (v (ref CtMachine)) (t u64)) bool
+    (uses (read v))
+    (bounds (stack 56) (steps 128))
+    (spec
+      (ensures (implies result (>= t 256))))
 
     (body
-      (let size (u64 (* (width (& ty 0xfffff)) (>> ty 24))))
+      (when (< t 256) (body (return false)))
+      (when (array-type t) (body (return true)))
+      (let d (- t 256))
+      (and
+        (< d (len v.info))
+        (or (== (at v.nodes d kind) Tok.Struct) (!= (at v.info d offset) 0)))))
+
+  (fn size-of (params (v (ref CtMachine)) (t u64)) u64
+    (uses (read v))
+    (bounds (stack 72) (steps 512))
+    (spec
+      (requires (supported-comptime-type v.info t))
+      (ensures (== result (packed-size v.info t))))
+
+    (body
+      (let item (& t 0xfffff))
+      (let (mut n) (type u64 1))
+      (when (array-type t) (body (set! n (>> t 24))))
+      (when (< item 256) (body (return (* n (width item)))))
+      (* n (at v.info (- item 256) ty))))
+
+  (fn copy-bytes
+    (params (v (ref CtMachine)) (external bool) (src u64) (dst u64) (n u64)) bool
+    (uses (write v))
+    (bounds (stack 80) (steps 134217728))
+
+    (body
+      (let (mut limit) (type u64 (len v.bytes)))
+      (when external (body (set! limit (len v.data))))
+      (when
+        (or
+          (> src limit)
+          (> n (- limit src))
+          (> dst (len v.bytes))
+          (> n (- (len v.bytes) dst)))
+        (body
+          (set! v.fault CtFault.Space)
+          (return false)))
+      (when (not (charge v n)) (body (return false)))
+      (assert (<= n 1048576))
+      (for i 0 n
+        (body
+          (if external
+            (body
+              (set! (at v.bytes (+ dst i)) (at v.data (+ src i))))
+            (body
+              (set! (at v.bytes (+ dst i)) (at v.bytes (+ src i)))))))
+
+      true))
+
+  (fn retain (params (v (ref CtMachine)) (start u64)) unit
+    (uses (write v))
+    (bounds (stack 152) (steps 268435456))
+
+    (body
+      (set! v.used start)
+      (when (not (aggregate v v.ty)) (body (return unit)))
+      (let n (size-of v v.ty))
+      (let src v.value)
+      (when (and (!= start v.value) (not (copy-bytes v false src start n)))
+        (body
+          (return unit)))
+      (set! v.value start)
+      (set! v.used (+ start n))
+      unit))
+
+  (fn read-word (params (v (ref CtMachine)) (pos u64) (size u64)) u64
+    (uses (read v))
+    (bounds (stack 64) (steps 2048))
+
+    (body
+      (assert (<= size 8))
+      (let (mut x) (type u64 0))
+      (for i 0 size
+        (body
+          (set! x (| x (<< (u64 (at v.bytes (+ pos i))) (* 8 i))))))
+
+      x))
+
+  (fn write-word (params (v (ref CtMachine)) (pos u64) (size u64) (x u64)) unit
+    (uses (write v))
+    (bounds (stack 48) (steps 2048))
+
+    (body
+      (assert (<= size 8))
+      (for i 0 size
+        (body
+          (set! (at v.bytes (+ pos i)) (u8 (>> x (* i 8))))))
+
+      unit))
+
+  (fn read-cell (params (v (ref CtMachine)) (pos u64) (ty u64)) unit
+    (uses (write v))
+    (bounds (stack 128) (steps 8192))
+
+    (body
+      (when (aggregate v ty) (body (return (finish v ty pos))))
+      (let x (read-word v pos (size-of v ty)))
+      (finish v ty x)))
+
+  (fn write-cell (params (v (ref CtMachine)) (pos u64) (ty u64)) unit
+    (uses (write v))
+    (bounds (stack 152) (steps 268435456))
+
+    (body
+      (when (not (fit v ty)) (body (return unit)))
+      (let n (size-of v ty))
+      (let src v.value)
+      (if (aggregate v ty)
+        (body
+          (let _ (copy-bytes v false src pos n)))
+        (body
+          (write-word v pos n src)))
+      unit))
+
+  (fn allocate (params (v (ref CtMachine)) (ty u64)) unit
+    (uses (write v))
+    (bounds (stack 128) (steps 134217728))
+
+    (body
+      (let size (u64 (size-of v ty)))
       (when (> size (- (len v.bytes) v.used))
         (body
           (set! v.fault CtFault.Space)
@@ -207,7 +346,7 @@
       (set! v.value v.used)
       (set! v.ty ty)
       (set! v.used (+ v.used size))
-      (assert (<= size 524288))
+      (assert (<= size 1048576))
       (for j 0 size
         (body
           (set! (at v.bytes (+ v.value j)) 0)))
@@ -216,7 +355,7 @@
 
   (fn local (params (v (ref CtMachine)) (frame-index u64) (typed bool)) unit
     (uses (write v))
-    (bounds (stack 264) (steps 134217728))
+    (bounds (stack 272) (steps 536870912))
 
     (body
       (let f (ref (at v.frames frame-index)))
@@ -235,7 +374,7 @@
               (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
               (push v init)
               (return unit)))
-          (if (array-type ty)
+          (if (aggregate v ty)
             (body
               (allocate v ty))
             (body
@@ -246,11 +385,14 @@
         (body
           (set! ty v.ty)
           (when (== ty CtType.Literal) (body (set! ty CtType.U64)))))
-      (when
-        (and (== (width ty) 0) (not (and (array-type ty) (== f.phase CtPhase.Start))))
+      (when (and (< ty 256) (== (width ty) 0))
         (body
           (set! v.fault CtFault.Type)
           (return unit)))
+      (when (>= ty 256)
+        (body
+          (let base-pos f.used)
+          (retain v base-pos)))
       (let flag (at v.nodes id flat))
       (let writable
         (or (== flag MutableBinding) (and typed (!= flag ImmutableBinding))))
@@ -258,73 +400,195 @@
       (finish v CtType.Unit 0)
       (return unit)))
 
+  (fn binding (params (v (ref CtMachine)) (id u64)) u64
+    (uses (read v))
+    (bounds (stack 88) (steps 262144))
+
+    (body
+      (when
+        (or
+          (== (at v.nodes id kind) Tok.Field)
+          (== (at v.arguments id) CtOperand.Projection))
+        (body
+          (return (lookup v (at v.info id source)))))
+      (lookup v id)))
+
   (fn element (params (v (ref CtMachine)) (frame-index u64) (write bool)) unit
     (uses (write v))
-    (bounds (stack 280) (steps 262144))
+    (bounds (stack 264) (steps 536870912))
 
     (body
       (let f (ref (at v.frames frame-index)))
       (let id f.id)
-      (let name (+ id 1))
-      (let index (+ id 2))
-      (when (or (!= (at v.nodes name kind) Tok.Name) (>= index (at v.nodes id end)))
-        (body
-          (set! v.fault CtFault.Type)
-          (return unit)))
-      (let slot (lookup v name))
-      (when (== slot 1024)
-        (body
-          (set! v.fault CtFault.Unknown)
-          (return unit)))
-      (let a (ref (at v.locals slot)))
-      (let t a.ty)
-      (when (or (not (array-type t)) (and write (not a.writable)))
-        (body
-          (set! v.fault CtFault.Type)
-          (return unit)))
+      (let base (+ id 1))
+      (let index (u64 (at v.nodes base end)))
       (when (== f.phase CtPhase.Start)
         (body
+          (when write
+            (body
+              (let slot (binding v base))
+              (when (or (== slot 1024) (not (at v.locals slot writable)))
+                (body
+                  (set! v.fault CtFault.Type)
+                  (return unit)))))
           (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-          (push v index)
-          (return unit)))
-      (let item (& t 0xfffff))
-      (let size (u64 (width item)))
-      (assert (<= size 8))
+          (return (push v base))))
       (when (== f.phase CtPhase.AfterFirst)
+        (body
+          (when (not (array-type v.ty))
+            (body
+              (set! v.fault CtFault.Type)
+              (return unit)))
+          (set! (at v.frames frame-index ty) v.ty)
+          (set! (at v.frames frame-index left) v.value)
+          (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
+          (return (push v index))))
+      (let item (& f.ty 0xfffff))
+      (when (== f.phase CtPhase.AfterSecond)
         (body
           (when
             (and (!= v.ty CtType.Literal) (or (< v.ty CtType.U8) (> v.ty CtType.U64)))
             (body
               (set! v.fault CtFault.Type)
               (return unit)))
-          (when (>= v.value (>> t 24))
+          (when (>= v.value (>> f.ty 24))
             (body
               (set! v.fault CtFault.Bounds)
               (return unit)))
-          (set! (at v.frames frame-index left) (+ a.value (* size v.value)))
-          (when write
+          (let pos (+ f.left (* (size-of v item) v.value)))
+          (when (not write)
             (body
-              (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
-              (let next-id (u64 (at v.nodes index end)))
-              (push v next-id)
-              (return unit)))))
+              (when (not (aggregate v item)) (body (set! v.used f.used)))
+              (return (read-cell v pos item))))
+          (set! (at v.frames frame-index left) pos)
+          (set! (at v.frames frame-index phase) CtPhase.NextIteration)
+          (let rhs (u64 (at v.nodes index end)))
+          (return (push v rhs))))
       (let pos f.left)
-      (if write
-        (body
-          (when (not (fit v item)) (body (return unit)))
-          (for i 0 size
-            (body
-              (set! (at v.bytes (+ pos i)) (u8 (>> v.value (* 8 i))))))
+      (write-cell v pos item)
+      (set! v.used f.used)
+      (finish v CtType.Unit 0)))
 
-          (finish v CtType.Unit 0))
-        (body
-          (let (mut value) (type u64 0))
-          (for i 0 size
-            (body
-              (set! value (| value (<< (u64 (at v.bytes (+ pos i))) (* 8 i))))))
+  (fn constructor (params (v (ref CtMachine)) (frame-index u64) (variant bool)) unit
+    (uses (write v))
+    (bounds (stack 288) (steps 536870912))
 
-          (finish v item value)))
-      (return unit)))
+    (body
+      (let f (ref (at v.frames frame-index)))
+      (let id f.id)
+      (let ty (at v.info id ty))
+      (let d (- ty 256))
+      (let begin f.used)
+      (when (== f.phase CtPhase.Start)
+        (body
+          (allocate v ty)
+          (when (!= v.fault CtFault.Ok) (body (return unit)))
+          (set! (at v.frames frame-index left) (+ d 5))
+          (when variant
+            (body
+              (let member (at v.info id source))
+              (let bytes (width (at v.info d source)))
+              (let tag (at v.info member offset))
+              (write-word v begin bytes tag)
+              (set! (at v.frames frame-index left) member)))))
+      (when (== f.phase CtPhase.AfterFirst)
+        (body
+          (let member f.left)
+          (let field-type (at v.info member ty))
+          (let (mut pos) (type u64 (at v.info member offset)))
+          (when variant (body (set! pos (at v.info d offset))))
+          (write-cell v (+ begin pos) field-type)
+          (when (!= v.fault CtFault.Ok) (body (return unit)))
+          (set! v.used (+ begin (at v.info d ty)))
+          (set! (at v.frames frame-index left) (at v.nodes member end))))
+      (let arg f.cursor)
+      (when (>= arg (at v.nodes id end)) (body (return (finish v ty begin))))
+      (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
+      (set! (at v.frames frame-index cursor) (at v.nodes arg end))
+      (push v arg)))
+
+  (fn projection (params (v (ref CtMachine)) (frame-index u64) (op u64)) unit
+    (uses (write v))
+    (bounds (stack 264) (steps 268435456))
+
+    (body
+      (let f (ref (at v.frames frame-index)))
+      (let id f.id)
+      (when (== f.phase CtPhase.Start)
+        (body
+          (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
+          (return (push v (+ id 1)))))
+      (let ty (at v.info id ty))
+      (let base v.value)
+      (when (not (aggregate v ty)) (body (set! v.used f.used)))
+      (when (== op Tok.Field)
+        (body
+          (let pos (+ base (at v.info id offset)))
+          (return (read-cell v pos ty))))
+      (let d (- v.ty 256))
+      (let pos (at v.info d offset))
+      (let (mut tag) (type u64 base))
+      (when (!= pos 0)
+        (body
+          (set! tag (read-word v base (width (at v.info d source))))))
+      (when (== op Tok.On)
+        (body
+          (let n (u64 (- (u64 (at v.nodes id end)) (+ id 2))))
+          (assert (<= n 262144))
+          (for i 0 n
+            (body
+              (when (not (charge v 1)) (body (return unit)))
+              (let member (at v.info (+ id 2 i) source))
+              (when (or (== member 0) (== tag (at v.info member offset)))
+                (body
+                  (return (finish v CtType.Bool 1))))))
+
+          (return (finish v CtType.Bool 0))))
+      (when (!= tag (at v.info (at v.info id source) offset))
+        (body
+          (set! v.fault CtFault.Trap)
+          (return unit)))
+      (read-cell v (+ base pos) ty)))
+
+  (fn input (params (v (ref CtMachine)) (id u64) (arg u64)) unit
+    (uses (write v))
+    (bounds (stack 288) (steps 268435456))
+
+    (body
+      (when (== arg CtOperand.Tag)
+        (body
+          (let t (at v.info id ty))
+          (let x (at v.info id offset))
+          (return (finish v t x))))
+      (when (== arg CtOperand.Constant)
+        (body
+          (let t (at v.info id ty))
+          (let src (at v.info id offset))
+          (let dst v.used)
+          (let n (size-of v t))
+          (when (not (copy-bytes v true src dst n)) (body (return unit)))
+          (when (aggregate v t) (body (set! v.used (+ dst n))))
+          (return (read-cell v dst t))))
+      (let index (binding v id))
+      (when (< index 1024)
+        (body
+          (let slot (ref (at v.locals index)))
+          (let t slot.ty)
+          (let x slot.value)
+          (when (== arg CtOperand.Projection)
+            (body
+              (let field-ty (at v.info id ty))
+              (let pos (+ x (at v.info id offset)))
+              (return (read-cell v pos field-ty))))
+          (return (finish v t x))))
+      (when (>= arg 256)
+        (body
+          (let d (- arg 256))
+          (let t (at v.arguments d))
+          (let x (at v.arguments (+ d 3)))
+          (return (finish v t x))))
+      (set! v.fault CtFault.Unknown)
+      unit))
 
   (fn arithmetic (params (v (ref CtMachine)) (operator u64) (ty u64) (a u64) (b u64))
     unit
@@ -403,6 +667,14 @@
             (body
               (set! v.fault CtFault.Type)
               (return unit)))))
+      (when (and (>= ty 256) (== ty v.ty) (not (aggregate v ty)))
+        (body
+          (when (== operator Tok.Eq)
+            (body
+              (return (finish v CtType.Bool (u64 (== a b))))))
+          (when (== operator Tok.Ne)
+            (body
+              (return (finish v CtType.Bool (u64 (!= a b))))))))
       (when (or (and (!= ty CtType.Literal) (== (width ty) 0)) (not (fit v ty)))
         (body
           (set! v.fault CtFault.Type)
@@ -433,7 +705,7 @@
             (body
               (set! v.ty CtType.Unit)
               (set! v.value 0)))
-          (when (not (array-type v.ty)) (body (set! v.used f.used)))
+          (when (not (aggregate v v.ty)) (body (set! v.used f.used)))
           (set! v.depth frame-index)
           (return unit)))
       (set! (at v.frames frame-index cursor) (at v.nodes child end))
@@ -441,7 +713,7 @@
 
   (fn decision (params (v (ref CtMachine)) (frame-index u64) (conditional bool)) unit
     (uses (write v))
-    (bounds (stack 176) (steps 2048))
+    (bounds (stack 184) (steps 4096))
 
     (body
       (let f (ref (at v.frames frame-index)))
@@ -463,6 +735,12 @@
               (set! branch (at v.nodes branch end))))
           (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
           (return (push v branch))))
+      (when (and conditional (== v.ty CtType.Literal) (< f.id (len v.info)))
+        (body
+          (let t (at v.info f.id ty))
+          (when (and (>= t CtType.U8) (<= t CtType.U64))
+            (body
+              (let _ (fit v t))))))
       (set! v.depth frame-index)
       (return unit)))
 
@@ -503,31 +781,46 @@
 
   (fn store (params (v (ref CtMachine)) (frame-index u64)) unit
     (uses (write v))
-    (bounds (stack 184) (steps 262144))
+    (bounds (stack 264) (steps 1073741824))
 
     (body
       (let f (ref (at v.frames frame-index)))
       (let id (+ f.id 1))
-      (when (== f.phase CtPhase.Start)
-        (body
-          (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
-          (return (push v (+ id 1)))))
-      (let slot (lookup v id))
+      (let slot (binding v id))
       (when (== slot 1024)
         (body
           (set! v.fault CtFault.Unknown)
           (return unit)))
-      (let local-ty (at v.locals slot ty))
-      (when
-        (or
-          (not (at v.locals slot writable))
-          (== (width local-ty) 0)
-          (not (fit v local-ty)))
+      (when (not (at v.locals slot writable))
         (body
           (set! v.fault CtFault.Type)
           (return unit)))
-      (set! (at v.locals slot value) v.value)
-      (return (finish v CtType.Unit 0))))
+      (let indexed (== (at v.nodes id kind) Tok.Field))
+      (when (and indexed (== f.phase CtPhase.Start))
+        (body
+          (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
+          (return (push v (+ id 1)))))
+      (when (!= f.phase CtPhase.AfterSecond)
+        (body
+          (let rhs (at v.nodes id end))
+          (set! (at v.frames frame-index left) v.value)
+          (set! (at v.frames frame-index phase) CtPhase.AfterSecond)
+          (return (push v rhs))))
+      (let local-ty (at v.locals slot ty))
+      (let (mut pos) (type u64 (at v.locals slot value)))
+      (cond
+        (on (or indexed (== (at v.arguments id) CtOperand.Projection))
+          (body
+            (when indexed (body (set! pos f.left)))
+            (let ty (at v.info id ty))
+            (let offset (at v.info id offset))
+            (write-cell v (+ pos offset) ty)))
+        (on (aggregate v local-ty) (body (write-cell v pos local-ty)))
+        (body
+          (when (not (fit v local-ty)) (body (return unit)))
+          (set! (at v.locals slot value) v.value)))
+      (set! v.used f.used)
+      (finish v CtType.Unit 0)))
 
   (fn unary (params (v (ref CtMachine)) (frame-index u64) (operator u64)) unit
     (uses (write v))
@@ -567,7 +860,10 @@
           (== operator Tok.Head)
           (>= t CtType.U8)
           (<= t CtType.U64)
-          (or (== ty CtType.Literal) (!= (width ty) 0)))
+          (or
+            (== ty CtType.Literal)
+            (!= (width ty) 0)
+            (and (>= ty 256) (not (aggregate v ty)))))
         (body
           (return (finish v t (& x (mask t))))))
       (set! v.fault CtFault.Type)
@@ -575,7 +871,7 @@
 
   (fn invoke (params (v (ref CtMachine)) (frame-index u64) (d u64)) unit
     (uses (write v))
-    (bounds (stack 280) (steps 262144))
+    (bounds (stack 328) (steps 1073741824))
 
     (body
       (let f (ref (at v.frames frame-index)))
@@ -588,7 +884,8 @@
           (set! v.returning false)
           (set! v.base f.base)
           (set! v.count f.count)
-          (set! v.used f.used)
+          (let base-pos f.used)
+          (retain v base-pos)
           (set! v.depth frame-index)
           (return unit)))
       (when (== f.phase CtPhase.Start)
@@ -603,6 +900,8 @@
             (body
               (set! v.fault CtFault.Space)
               (return unit)))
+          (let mark f.ty)
+          (when (>= t 256) (body (retain v mark)))
           (set! (at v.locals v.count) (CtLocal 0 t v.value false))
           (set! v.count (+ v.count 1))
           (set! (at v.frames frame-index left) (at v.nodes f.left end))))
@@ -612,6 +911,8 @@
             (body
               (set! v.fault CtFault.Type)
               (return unit)))
+          (set! (at v.frames frame-index ty) v.used)
+          (set! (at v.frames frame-index ty) v.used)
           (let arg f.cursor)
           (set! (at v.frames frame-index cursor) (at v.nodes arg end))
           (set! (at v.frames frame-index phase) CtPhase.AfterFirst)
@@ -636,7 +937,7 @@
 
   (fn step (params (v (ref CtMachine))) unit
     (uses (write v))
-    (bounds (stack 408) (steps 268435456))
+    (bounds (stack 400) (steps 8589934592))
 
     (body
       (let frame-index (- v.depth 1))
@@ -661,23 +962,16 @@
       (when (or (== operator Tok.True) (== operator Tok.False))
         (body
           (return (finish v CtType.Bool (u64 (== operator Tok.True))))))
-      (when (== operator Tok.Name)
+      (when (== operator Tok.Name) (body (return (input v id arg))))
+      (when
+        (and
+          (== operator Tok.Head)
+          (or (== arg CtOperand.Record) (== arg CtOperand.Variant)))
         (body
-          (let index (lookup v id))
-          (when (< index 1024)
-            (body
-              (let slot (ref (at v.locals index)))
-              (let t slot.ty)
-              (let x slot.value)
-              (return (finish v t x))))
-          (when (>= arg 256)
-            (body
-              (let d (- arg 256))
-              (let t (at v.arguments d))
-              (let x (at v.arguments (+ d 3)))
-              (return (finish v t x))))
-          (set! v.fault CtFault.Unknown)
-          (return unit)))
+          (return (constructor v frame-index (== arg CtOperand.Variant)))))
+      (when (or (== operator Tok.Field) (== operator Tok.On) (== operator Tok.Case))
+        (body
+          (return (projection v frame-index operator))))
       (when (or (<= operator Tok.And) (== operator Tok.Or) (== operator Tok.Bor))
         (body
           (return (binary v frame-index operator))))
@@ -707,7 +1001,7 @@
 
   (fn ce-eval (params (v (ref CtMachine)) (root u64) (ty u64)) bool
     (uses (write v))
-    (bounds (stack 448) (steps 4503599627370496))
+    (bounds (stack 440) (steps 36028797018963968))
     (spec
       (requires (checked-comptime-input v root ty))
       (ensures
@@ -734,8 +1028,7 @@
           (when (== v.depth 0)
             (body
               (when (not (fit v ty)) (body (return false)))
-              (when
-                (and (array-type ty) (> (* (width (& ty 0xfffff)) (>> ty 24)) CtOutput))
+              (when (and (aggregate v ty) (> (size-of v ty) CtOutput))
                 (body
                   (set! v.fault CtFault.Output)
                   (return false)))
