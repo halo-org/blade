@@ -430,10 +430,15 @@ For an editor or build worker, keep one compiler process open. Send one
 printf '(build)\n(build)\n(quit)\n' | build/blade_rel session examples/meter/*.blade -o build/counter
 ```
 
-The replies are `(ok rebuilt)` and `(ok unchanged)`. An edit invalidates proofs
-in the changed module and all its importers. Even with unchanged inputs
-the compiler checks the machine code and writes the executable from memory.
-It never reads the old output or writes cache files.
+The replies are `(ok rebuilt)` and `(ok unchanged)`. The compiler rechecks
+edited modules. It can reuse an importer's code and replay its proofs when
+an edit preserves the module's interface. The interface includes contracts
+and simple return expressions that callers can inline. A matching hash is
+not enough. The compiler also compares the relevant syntax and source text.
+
+Even with unchanged inputs, the compiler checks the machine code and writes
+the executable from memory. It never reads the old output or writes cache
+files.
 
 Keep file names, output and flags fixed. Use explicit files with optional
 `--nonfunc` or `--invariants`, not `--std`, `--manifest` or `--cache=DIR`.
