@@ -28,6 +28,7 @@ void bench_access(void);
 void bench_boundaries(void);
 void bench_blocks(void);
 void bench_messages(void);
+void bench_elections(void);
 void bench_pressure(void);
 void bench_exchange(void);
 void bench_profiles(void);
