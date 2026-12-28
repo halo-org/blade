@@ -1246,6 +1246,187 @@ static void check_signed_chains(void) {
     printf("signed_chains=%zu signed_chains_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Two equalities feed four guarded reads. Both argument pairs must be
+   established before the inner application can justify the outer one.
+   Keep term 5 unrelated, even if both function symbols coincide. */
+static void check_guarded_applications(void) {
+    size_t valid=0, before=negatives;
+    for (unsigned signs=0; signs<16; ++signs)
+    for (unsigned sides=0; sides<16; ++sides)
+    for (unsigned layout=0; layout<4; ++layout)
+    for (unsigned symbols=0; symbols<4; ++symbols) {
+        int f=symbols & 1 ? 255 : 1, h=symbols & 2 ? 255 : 1;
+        Circuit g={.n=8,.nt=TERMS,.nh=7,.hyp={2,3,[6]=-8},
+                   .gate={[2]={G_EQ,1,2,0},{G_EQ,3,4,0},[8]={G_EQ,TERMS-1,TERMS,0}}};
+        int p[]={EXPLAIN,8,MERGE,2,MERGE,3,READ,6,0,READ,7,0,READ,8,0,READ,9,0,
+                 SAME_FN,10,11,SAME_FN,TERMS-1,TERMS,0,
+                 CHAIN,9,2,2,3,3,0,4,0,5,0,6,0,7,-8,8,0};
+        for (int i=0; i<4; ++i) {
+            int guard=signs & POS(i) ? -(4+i) : 4+i, side=sides & POS(i) ? 1 : -1;
+            g.term[6+i]=(Term){0,side>0 ? i+1 : 5,side<0 ? i+1 : 5,guard};
+            p[8+i*3]=side;
+            p[31+i*2]=g.hyp[2+i]=side*guard;
+        }
+        for (int i=0; i<2; ++i) {
+            int x=6+i, y=8+i, z=10+i;
+            g.term[z]=layout & 1 ? (Term){f,y,x,0} : (Term){f,x,y,0};
+            g.term[TERMS-1+i]=layout & 2 ? (Term){h,x,z,0} : (Term){h,z,x,0};
+        }
+        CHECK(check_trace((Trace){&g,p,COUNT(p)})==2);
+        ++valid;
+        for (int i=0; i<4; ++i) {
+            Term *read=&g.term[6+i], saved=*read;
+            read->x=read->y=5; FALSE_TRACE(g,p);
+            *read=saved;
+            read->guard*=-1; FALSE_TRACE(g,p); *read=saved;
+            p[8+i*3]*=-1; FALSE_TRACE(g,p); p[8+i*3]*=-1;
+            g.hyp[2+i]*=-1; FALSE_TRACE(g,p); g.hyp[2+i]*=-1;
+            Term *app=&g.term[i<2 ? 10+i : TERMS-3+i];
+            saved=*app;
+            app->f=17; FALSE_TRACE(g,p); *app=saved;
+            app->x=5; FALSE_TRACE(g,p); *app=saved;
+            app->y=5; FALSE_TRACE(g,p); *app=saved;
+        }
+        for (int i=0; i<2; ++i) {
+            p[3+2*i]=3-i; FALSE_TRACE(g,p); p[3+2*i]=2+i;
+            p[28+2*i]=3-i; FALSE_TRACE(g,p); p[28+2*i]=2+i;
+        }
+    }
+    CHECK(valid==4096 && negatives-before==32*valid);
+    printf("guarded_apps=%zu guarded_apps_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Resolve two independently learned difference clauses on an unassumed
+   comparison. Its positive and negative branches each close at cost -1.
+   Split a bound into two extreme weights without narrowing their sum. */
+static void check_split_cycles(void) {
+    const int nodes[]={0,1,2,TERMS-2,TERMS-1};
+    const int bounds[]={INT32_MIN,-1,0,INT32_MAX};
+    size_t valid=0, before=negatives;
+    for (unsigned a=0; a<COUNT(nodes); ++a)
+    for (unsigned b=0; b<COUNT(nodes); ++b) if (b!=a)
+    for (unsigned c=0; c<COUNT(nodes); ++c) if (c!=a && c!=b)
+    for (unsigned d=0; d<COUNT(nodes); ++d) if (d!=a && d!=b && d!=c)
+    for (unsigned signs=0; signs<16; ++signs)
+    for (unsigned row=0; row<COUNT(bounds); ++row) {
+        int k=bounds[row], pivot=k<0 ? INT32_MIN : INT32_MAX;
+        int path[]={nodes[b],nodes[c],nodes[a],nodes[d],nodes[b]};
+        int cost[]={-1-pivot,pivot-k,pivot,k-pivot};
+        Circuit g={.n=6,.nh=4,.gate={[2]={G_DIFF,nodes[a],nodes[b],k}}};
+        int p[]={CYCLE,2,0,0,0,CYCLE,-2,0,0,0,CHAIN,6,2,7,0,2,0,3,0,4,0,5,0};
+        for (int i=0; i<4; ++i) {
+            int id=3+i, neg=!!(signs & POS(i));
+            g.gate[id]=neg ? (Gate){G_DIFF,path[i+1],path[i],-1-cost[i]}
+                           : (Gate){G_DIFF,path[i],path[i+1],cost[i]};
+            p[(i<2 ? 2 : 5)+i]=p[14+i*2]=g.hyp[i]=neg ? -id : id;
+        }
+        CHECK(check_trace((Trace){&g,p,COUNT(p)})==3);
+        ++valid;
+        for (int i=0; i<4; ++i) {
+            Gate *edge=&g.gate[3+i];
+            int x=edge->x;
+            edge->x=edge->y; FALSE_TRACE(g,p); edge->x=x;
+            p[14+i*2]*=-1; FALSE_TRACE(g,p); p[14+i*2]*=-1;
+            p[15+i*2]=2+(i+1)%4; FALSE_TRACE(g,p); p[15+i*2]=2+i;
+        }
+        /* Misidentify either parent, invert the pivot, or use the clause
+           under construction. None may read stale state from a prior run. */
+        p[11]=7; FALSE_TRACE(g,p); p[11]=6;
+        p[12]=-2; FALSE_TRACE(g,p); p[12]=2;
+        p[13]=6; FALSE_TRACE(g,p); p[13]=8; FALSE_TRACE(g,p);
+    }
+    CHECK(valid==7680 && negatives-before==16*valid);
+    printf("split_cycles=%zu split_cycles_rejected=%zu\n",valid,negatives-before);
+}
+
+/* At the object limit, instantiate the head and both tails of
+   cat(cons(h,x),y)=cons(h,cat(x,y)). The replacement tails themselves
+   contain h. A later head substitution must update every shared use. */
+static void check_shared_binders(void) {
+    const unsigned order[][3]={{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    size_t valid=0, before=negatives;
+    for (unsigned x=0; x<6; ++x)
+    for (unsigned y=0; y<6; ++y) if (y!=x)
+    for (unsigned u=0; u<6; ++u) if (u!=x && u!=y)
+    for (unsigned v=0; v<6; ++v) if (v!=x && v!=y && v!=u)
+    for (unsigned row=0; row<COUNT(order); ++row) {
+        Goal g={.objects=MAX,.atoms=4,.goal={POS(3),0}};
+        for (int i=0; i<MAX; ++i) g.obj[i].op=i<6 ? LIST : OBJ;
+        for (int h=0; h<2; ++h) {
+            g.obj[8+h]=(Object){CONS,6+h,u};
+            g.obj[10+h]=(Object){CONS,6+h,v};
+        }
+        uint8_t p[]={DEF,0,SAVE,LOAD,0,INST,1,0,0,SAVE,LOAD,1,INST,2,0,0,
+                     SAVE,LOAD,2,INST,3,0,0};
+        unsigned formal[]={6,x,y}, changed=0;
+        for (unsigned step=0; step<=3; ++step) {
+            unsigned head=changed & 1, base=16+4*step;
+            unsigned first=changed & 2 ? 8+head : x, second=changed & 4 ? 10+head : y;
+            g.obj[base]=(Object){CONS,6+head,first};
+            g.obj[base+1]=(Object){CAT,second,base};
+            g.obj[base+2]=(Object){CAT,second,first};
+            g.obj[base+3]=(Object){CONS,6+head,base+2};
+            g.atom[step]=(Atom)E(base+1,base+3);
+            if (step==3) break;
+            unsigned which=order[row][step];
+            p[7+7*step]=formal[which];
+            p[8+7*step]=which ? 6+2*which+head : 7;
+            changed|=POS(which);
+        }
+        CHECK(VERIFY(g,p)==10);
+        ++valid;
+        for (unsigned step=0; step<3; ++step) {
+            unsigned off=7*step, root=23+4*step;
+            BAD_FIELDS(g,p,EDIT(p[4+off],step+1),EDIT(p[6+off],step),
+                       EDIT(p[7+off],MAX-1),EDIT(p[8+off],p[7+off]==6 ? 5 : 7),
+                       EDIT(g.atom[step+1].b,root-4),EDIT(g.obj[root].symbol,13-g.obj[root].symbol));
+        }
+    }
+    CHECK(valid==2160 && negatives-before==18*valid);
+    printf("shared_binders=%zu shared_binders_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Model each link of a tagged hash chain as an opaque unary function.
+   Only forward congruence is needed: equal inputs and equal tags give
+   equal outputs. The final symmetry uses the highest legal atom bit.
+   Poisoned and stale saved facts must never stand in for the prior link. */
+static void check_tagged_chains(void) {
+    enum { links=MAX/2-1 };
+    size_t before=negatives, cuts=prefixes;
+    for (unsigned tag=0; tag<256; ++tag) {
+        Goal g={.objects=MAX,.atoms=MAX,.hyps=1,.hyp={{1,0}},.goal={POS(MAX-1),0},
+                .obj={{.op=OBJ},{.op=OBJ}},.atom={E(0,1),E(1,0)}};
+        uint8_t p[4+5*links]={HYP,0};
+        for (unsigned i=0; i<links; ++i) {
+            unsigned left=2*i+2, right=left+1;
+            uint8_t symbol=(uint8_t)(tag+17*i);
+            g.obj[left]=(Object){APP,symbol,left-2};
+            g.obj[right]=(Object){APP,symbol,right-2};
+            g.atom[left]=(Atom)E(left,right);
+            g.atom[right]=(Atom)E(right,left);
+            uint8_t step[]={SAVE,LOAD,i,CONG,left};
+            memcpy(p+2+5*i,step,sizeof step);
+        }
+        p[sizeof p-2]=SYM;
+        p[sizeof p-1]=MAX-1;
+        CHECK(VERIFY(g,p)==2+3*links);
+        for (unsigned i=0; i<links; ++i) {
+            unsigned left=2*i+2, right=left+1, off=2+5*i;
+            BAD_FIELDS(g,p,EDIT(g.obj[right].symbol,g.obj[left].symbol^1),
+                       EDIT(g.obj[right].arg,left-2),EDIT(g.obj[left].arg,right-2),
+                       EDIT(p[off+2],i+1),EDIT(p[off+4],right));
+            if (i) BAD_FIELDS(g,p,EDIT(p[off+2],i-1));
+        }
+        for (size_t n=0; n<sizeof p; ++n) {
+            CHECK(!check_goal(&g,p,n,&arena));
+            ++prefixes;
+        }
+        CHECK(VERIFY(g,p)==2+3*links);
+    }
+    CHECK(negatives-before==256*(6*links-1) && prefixes-cuts==256*(4+5*links));
+    printf("tagged_chains=256 links=%d tagged_chains_rejected=%zu\n",links,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -1298,6 +1479,11 @@ int main(int argc, char **argv) {
     check_joined_bounds();
     check_signed_chains();
     CHECK(negatives >= 630668);
+    check_guarded_applications();
+    check_split_cycles();
+    check_shared_binders();
+    check_tagged_chains();
+    CHECK(negatives >= 946284);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
