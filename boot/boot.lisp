@@ -281,7 +281,11 @@
       (begin (le 0x486f0ff3 4) (byte (- n 16)) ; movdqu xmm1,[rax+tail]
         (le 0x077f0ff3006f0ff3 8)
         (le 0x4f7f0ff3 4) (byte (- n 16))) ; movdqu [rdi+tail],xmm1
-      (begin (le 0xb9c68948 4) (dword n) (le 0xa4f3 2))))))
+      (if (= n 12) ; qword and dword, both loaded before either store
+        (begin (le 0x08508b088b48 6) (le 0x0857890f8948 6))
+        (if (= n 4) (le 0x0f89088b 4) ; mov ecx,[rax]; mov [rdi],ecx
+          (if (= n 8) (le 0x0f8948088b48 6)
+            (begin (le 0xb9c68948 4) (dword n) (le 0xa4f3 2)))))))))
 (define store (lambda (t)
   (byte 0x5f) ; pop destination
   (if (aggregate t) (copy-bytes (width t))
@@ -294,9 +298,12 @@
 (define small (lambda (n) (if (number? n) (if (< n 128) (>= n 0) #f) #f)))
 ; Sign-extended arithmetic immediates must stay nonnegative at 32 bits.
 (define immediate-int? (lambda (n) (if (number? n) (if (>= n 0) (< n 2147483648) #f) #f)))
+; The accumulator form omits ModRM and takes just two opcode bytes
+; before imm32. Other instructions keep their three-byte opcode.
 (define immediate (lambda (short full n)
   (if (if (< n 128) (>= n -128) #f)
-    (le (+ short (* n 0x1000000)) 4) (le (+ full (* n 0x1000000)) 7))))
+    (le (+ short (* n 0x1000000)) 4)
+    (if (< full 65536) (le (+ full (* n 65536)) 6) (le (+ full (* n 0x1000000)) 7)))))
 ; Frame and field loads dominate emission. Pack the displacement once;
 ; changing ModRM from mod=01 to mod=10 selects disp32 instead of disp8.
 (define offset (lambda (op n)
@@ -309,16 +316,20 @@
     (set! pc (store-le! image pc (+ 0x75ff (* n 65536)) 3))
     (set! pc (store-le! image pc (+ 0xb5ff (* n 65536)) 6)))))
 (define frame (lambda (n) (offset 0x458d48 n)))
+; Zero short blocks directly. For 12 bytes, clear a word and its
+; four-byte tail. A 16-byte block needs only the first vector store.
+(define clear-ops '((4 0x0889c931 4) (8 0x088948c931 5) (12 0x084889088948c931 8)))
+(define clear-block (lambda (n scalar)
+  (if scalar (packed (cdr scalar))
+    (if (short-block n)
+      (begin (le 0x007f0ff3c0ef0f66 8) ; pxor xmm0,xmm0; movdqu [rax],xmm0
+        (if (= n 16) nil (begin (le 0x407f0ff3 4) (byte (- n 16)))))
+      (begin (le 0xb9c031c78948 6) (dword n) (le 0xaaf3 2))))))
 (define cleared (lambda (size)
   (let ((off (reserve size)))
     (frame off)
-    (if (short-block size)
-      (begin (le 0xc0ef0f66 4) (le 0x007f0ff3 4) ; pxor xmm0,xmm0; movdqu [rax],xmm0
-        (le 0x407f0ff3 4) (byte (- size 16)))
-      ; Zero one dword or qword in place without setting up REP STOSB.
-      (if (= size 4) (le 0xc7 6) ; mov dword [rax],0
-        (if (= size 8) (le 0xc748 7) ; mov qword [rax],0
-          (begin (le 0xb9c031c78948 6) (dword size) (le 0xaaf3 2))))) off)))
+    (clear-block size (assq size clear-ops))
+    off)))
 ; A fresh word binding leaves its value in RAX. Invalidate on loop entry as well as emission.
 (define held #f) (define held-offset 0)
 ; A local is always a simple name. Cache only checked symbols, not slots.
@@ -348,7 +359,9 @@
       (frame off))) t))
 (define effective (lambda (t)
   (if (if (pair? t) (assq (car t) references) #f) (car (cdr t)) t)))
-(define add-offset (lambda (n) (if (= n 0) nil (immediate 0xc08348 0xc08148 n))))
+(define add-offset (lambda (n)
+  (if (= n 0) nil (if (= n 1) (le 0xc0ff48 3) ; inc rax
+    (if (= n -1) (le 0xc8ff48 3) (immediate 0xc08348 0x0548 n))))))
 ; inv belongs to the contract, not the record's runtime layout.
 (define fields (lambda (t)
   (set! t (rest3 t)) (if (= (head (car t)) 'inv) (cdr t) t)))
@@ -486,13 +499,15 @@
   (if (= t from) (if (= t 'bool) (cast t) t)
     (if (if (pair? t) (aggregate t) #f)
       (convert-block t from) (begin (untag from) (cast t))))))
-; Jump past a read-only descriptor and its NUL-terminated contents.
-(define emit-string (lambda (s skip addr)
+; The jump spans a 16-byte descriptor and a NUL-terminated string.
+; Its displacement is known, so use rel8 when possible and skip fixups.
+(define emit-string (lambda (s addr)
   (le (+ addr 16) 8) (le (length s) 8)
-  (set! pc (bytes-copy! image pc s)) (byte 0)
-  (rel skip pc) (literal addr) '(slice u8)))
-; Arguments evaluate left to right: capture the address after the jump.
-(define string-value (lambda (s) (emit-string s (jump 0xe9 1) (+ pc 0x400000))))
+  (set! pc (bytes-copy! image pc s)) (byte 0) (literal addr) '(slice u8)))
+(define string-value (lambda (s)
+  (let ((n (+ 17 (length s))))
+    (if (< n 128) (le (+ 0xeb (* 256 n)) 2) (le (+ 0xe9 (* 256 n)) 5)))
+  (emit-string s (+ pc 0x400000))))
 (define write-value (lambda (t x) (byte 0x50) (typed t x) (store t)))
 (define fill-array (lambda (xs elem at left)
   (if (null? xs) nil
@@ -619,7 +634,7 @@
 (define compare (lambda (t) (le 0xc83948 3) t))
 (define compare-int (lambda (n t)
   (if (if (= n 0) (not (signed t)) #f) 'zero
-    (begin (immediate 0xf88348 0xf88148 n) t)))) ; cmp rax,imm8 or imm32
+    (begin (immediate 0xf88348 0x3d48 n) t)))) ; cmp rax,imm8 or imm32
 (define compare-type (lambda (t b operand)
   (if (= operand 'zero) (test t)
     (if operand
@@ -687,8 +702,8 @@
   (if (if (pair? t) (aggregate t) #f)
     (begin (frame (reserve (width t))) (byte 0x50) (set! n (+ n 8))) nil)
   (ref-call item)
-  ; RCX is caller-clobbered. Up to three POPs beat ADD rsp,imm8 in size.
-  (if (< n 32) (le 0x595959 (/ n 8)) (immediate 0xc48348 0xc48148 n))
+  ; RET imm16 discards the arguments unless their total exceeds 16 bits.
+  (if (> n 65535) (immediate 0xc48348 0xc48148 n) nil)
   (if (= t 'bool) (set! bool-end pc) nil) t))
 (define application (lambda (x item d)
   (if (= (car d) 'fn)
@@ -757,19 +772,26 @@
   (descriptor 'u8)))
 
 ; Reuse field offsets and array scales for arithmetic immediates.
-(define math (lambda (op t b)
-  (if (if (immediate-int? b) (assq op '((+) (-) (*))) #f)
-    (begin (if (= op '*) (scale 0xc06b48 b) (add-offset (if (= op '+) b (- 0 b)))) (cast t))
+(define immediate-ops '((+) (-) (*) (& 0xe08348 0x2548) (| 0xc88348 0x0d48) (^ 0xf08348 0x3548)))
+(define math (lambda (op t b entry)
+  (if entry
+    (begin
+      (if (null? (cdr entry))
+        (if (= op '*) (scale 0xc06b48 b) (add-offset (if (= op '+) b (- 0 b))))
+        (immediate (second entry) (third entry) b))
+      (cast t))
     ; Use SHL/SAR/SHR imm8 only when the literal is within the operand width.
     (if (if (small b) (if (assq op '((<<) (>>))) (< b (* 8 (width t))) #f) #f)
       (begin
         (le (+ (if (= op '<<) 0xe0c148 (if (signed t) 0xf8c148 0xe8c148)) (* b 0x1000000)) 4)
         (cast t))
       (arithmetic op (inputs t b) (assq op math-ops))))))
+(define binary (lambda (op t b)
+  (math op t b (if (immediate-int? b) (assq op immediate-ops) #f))))
 (install '(+ - * / % & | ^ << >>) (lambda (x)
   (if (null? (rest3 x)) nil
     (if (member (car x) '(+ * & | ^)) (set! x (fold-form x)) (fail "invalid binary arity" x)))
-  (math (car x) (untag (expr (second x))) (third x))))
+  (binary (car x) (untag (expr (second x))) (third x))))
 (install '(== != < <= > >=) (lambda (x) (flag (condition x (assq (car x) comparisons)))))
 (install '(not) (lambda (x)
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
@@ -838,11 +860,16 @@
       (begin (typed (second b) x) (offset 0x458948 (rest2 b)))
       (write-value (address k) x)))))
 (stmt 'set! (lambda (x) (assign (second x) (third x) (if (symbol? (second x)) (assq (second x) env) #f))))
+; LEAVE; RET or LEAVE; RET imm16. Count the hidden result pointer too.
+(define epilogue #f)
+(define cleanup (lambda (n)
+  (set! epilogue (if (if (> n 0) (<= n 65535) #f)
+    (pair (+ 0xc2c9 (* n 65536)) 4) '(0xc3c9 2)))))
 (define return-value (lambda (x)
   (typed result-type x)
   (if (aggregate result-type)
     (begin (le 0x1075ff 3) (store result-type) (le 0x10458b48 4)) nil)
-  (le 0xc3c9 2)))
+  (packed epilogue)))
 (stmt 'return (lambda (x) (return-value (second x))))
 (define else-body (lambda (x no end) (rel no pc) (block (fourth x)) (rel end pc)))
 (define branch-body (lambda (x no)
@@ -916,7 +943,7 @@
     (begin (set! base (params (cdr xs) base))
       (local (car (car xs)) (second (car xs)) base) (+ 8 base)))))
 (define emit-body (lambda (d size)
-  (if (lower-block (last d) #t) nil (le 0xc3c9c031 4))
+  (if (lower-block (last d) #t) nil (begin (le 0xc031 2) (packed epilogue)))
   (patch size frame-size)
   ; Only the signature is needed for later calls. Drop the lowered body
   ; so a collection does not copy it along with the remaining syntax.
@@ -925,7 +952,7 @@
   (set! active (car item)) (set! env nil) (set! frame-size 0)
   (set! addresses (bind item pc addresses))
   (set! result-type (fourth d))
-  (params (cdr (third d)) (if (aggregate result-type) 24 16))
+  (cleanup (- (params (cdr (third d)) (if (aggregate result-type) 24 16)) 16))
   (le 0xec8148e5894855 7) (emit-body d (hole))))
 (define function (lambda (item) (emit-function item (cdr item))))
 (define startup (lambda ()
