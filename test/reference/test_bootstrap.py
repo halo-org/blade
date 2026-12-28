@@ -449,7 +449,7 @@ def query_cases(compiler, files):
         assert not checked(compiler, 'inspect', '--' + flag, 'Gauge.invalid', *files,
                            status=4, error=error).stdout
 
-    templates = ('count-if find-index any all fold map-into filter-into rfind-index '
+    templates = ('count-if find-index any all fold fold-indexed zip-fold map-into filter-into rfind-index '
                  'fold-filter filter-map-fold min-index-by max-index-by partition-by is-sorted-by binary-search-by dedup-sorted-by sort-by').split()
     expected = ['export fn App.main', '  ensures [unproved] (known-score result)',
                 'private fn Gauge.bump', 'private fn Gauge.total', 'export fn Gauge.score',
