@@ -78,6 +78,12 @@ def check_programs(vm, temp):
     source = temp / 'in.lisp'
     check = program_checker(vm, source)
     check('', '')
+    # Alternate decimal and hex after a full-width token. Whitespace,
+    # comments and the string escape must not leave stale high bits.
+    check(r'''(print (read-all-from-bytes
+        "0x3fffffffffffffff ; skip 0xff\n(-42 0XfF (123 0xAb)) ; eof"))
+        (print (bytes-ref "\xFF" 0))''',
+        '(4611686018427387903 (-42 255 (123 171)))\n255\n')
     check('''; comment
         (print (if #f missing 1)) (print (if #t 42 (/ 1 0)))
         (print '(() a -3 #f #t)) (print (cons 2 3))
@@ -215,6 +221,12 @@ def check_errors(vm, small, temp):
     # A literal is static and can be larger than the tiny semispace.
     token = '9' * 4200
     program_checker(small, source)(f'(print (read-s1 "{token}"))', f'(@{token})\n')
+    # The fatal path adds a prefix. Lisp's error writes raw bytes instead.
+    # Both end with one newline and exit 1, even after a successful write.
+    source.write_text(r'(error "raw\x00\xff")')
+    assert checked(vm, source, status=1, error=b'raw\0\xff\n').stdout == b''
+    source.write_text('(print 0x12g)')
+    assert checked(vm, source, status=1, error=b'lisp0: invalid syntax\n').stdout == b''
     reject(vm, 'need program')
     reject(vm, 'file error', temp / 'absent')
     source.write_bytes(b' ' * (4194304 + 1))
@@ -455,7 +467,7 @@ def test(temp):
     ns = median_ns(11, vm, build, temp)
     print(f'bootstrap_hex0_asm0_lisp0_ms={ns / 1e6:.6f}')
     print(f'lisp0_binary_bytes={vm.stat().st_size}')
-    assert vm.stat().st_size <= 10240
+    assert vm.stat().st_size < 7200
     asm = SOURCE.read_bytes()
     print(f'lisp0_asm_lines={len(asm.splitlines())}')
     size = b'16777216  # bytes per semispace'
