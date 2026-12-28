@@ -19,7 +19,7 @@ check_workspace() {
     interrupted=0
     trap 'interrupted=1' HUP INT TERM
     d=$(trap '' HUP INT TERM; umask 077; mktemp -d "$@") || exit $?
-    trap 'trap "" HUP INT TERM; rm -rf "$d" || exit 1' 0
+    trap 'trap "" HUP INT TERM; wait; rm -rf "$d" || exit 1' 0
     trap 'exit 1' HUP INT TERM
     [ "$interrupted" -eq 0 ] || exit 1
 }
