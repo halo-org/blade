@@ -265,6 +265,80 @@ static void check_translated_intervals(void) {
     printf("affine_valid=%zu affine_invalid=%zu\n",valid,negatives-before);
 }
 
+/* x >= t, y >= 2x + 3, z >= y - 5 imply 105(z - 2t + 2) >= 0.
+   The point (t,2t+3,2t-2) attains equality. Check both directions of
+   the one-unit target edit, even when the target itself is negated. */
+static void check_scaled_post(void) {
+    const int32_t limits[]={INT32_MIN/256,0,INT32_MAX/256};
+    size_t before=negatives, valid=0;
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=1; y<=2*DIM; ++y) if (y!=x)
+    for (unsigned z=1; z<=2*DIM; ++z) if (z!=x && z!=y)
+    for (size_t i=0; i<COUNT(limits); ++i)
+    for (unsigned signs=0; signs<16; ++signs) {
+        int32_t t=limits[i];
+        Goal g={.atoms=4,.hyps=3,.hyp={{1,0},{2,0},{4,0}},.goal={8,0},
+                .atom={GE(-2*t),GE(-9),GE(25),GE(105*(2-2*t))}};
+        g.atom[0].linear[x]=2;
+        g.atom[1].linear[x]=-6;
+        g.atom[1].linear[y]=3;
+        g.atom[2].linear[y]=-5;
+        g.atom[2].linear[z]=5;
+        g.atom[3].linear[z]=105;
+        for (unsigned k=0; k<4; ++k) if (signs & POS(k)) {
+            Clause *c=k==3 ? &g.goal : &g.hyp[k];
+            *c=(Clause){0,POS(k)};
+            for (unsigned j=0; j<=2*DIM; ++j) g.atom[k].linear[j]*=-1;
+            --g.atom[k].linear[0];
+        }
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,signs & 8 ? NEG|3 : 3,3,105,35,21};
+        CHECK(VERIFY(g,p)==4);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[9],104),EDIT(p[10],34),EDIT(p[11],20));
+        /* A free coordinate must not vanish from any premise or the post. */
+        unsigned free_axis=1;
+        while (free_axis==x || free_axis==y || free_axis==z) ++free_axis;
+        for (unsigned k=0; k<4; ++k) {
+            g.atom[k].linear[free_axis]=1;
+            REJECT(g,p);
+            g.atom[k].linear[free_axis]=0;
+        }
+        int delta=signs & 8 ? -1 : 1;
+        g.atom[3].linear[0]-=delta; REJECT(g,p);
+        g.atom[3].linear[0]+=2*delta;
+        CHECK(VERIFY(g,p)==4);
+    }
+    CHECK(valid==5760 && negatives-before==8*valid);
+    printf("scaled_posts=%zu scaled_rejected=%zu\n",2*valid,negatives-before);
+}
+
+/* Substitute a list into the tail on both sides of the length rule.
+   The other list and the head element are independent of that binder. */
+static void check_length_instances(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned formal=0; formal<5; ++formal)
+    for (unsigned actual=0; actual<5; ++actual) if (actual!=formal)
+    for (unsigned other=0; other<5; ++other) if (other!=formal && other!=actual) {
+        Goal g={.objects=17,.atoms=2,.goal={2,0},.atom={E(9,11),E(14,16)}};
+        for (unsigned i=0; i<5; ++i) g.obj[i].op=LIST;
+        g.obj[5].op=g.obj[6].op=OBJ;
+        for (unsigned i=7; i<=12; i+=5) {
+            g.obj[i]=(Object){CAT,other,i==7 ? formal : actual};
+            g.obj[i+1]=(Object){CONS,5,i};
+            g.obj[i+2]=(Object){LEN,0,i+1};
+            g.obj[i+3]=(Object){LEN,0,i};
+            g.obj[i+4]=(Object){SUCC,0,i+3};
+        }
+        uint8_t p[]={DEF,0,INST,1,formal,actual};
+        CHECK(VERIFY(g,p)==2);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[4],other),EDIT(p[5],other),EDIT(p[5],5),
+                   EDIT(g.obj[12].symbol,actual),EDIT(g.obj[13].symbol,6),
+                   EDIT(g.obj[13].arg,7),EDIT(g.obj[15].arg,7),EDIT(g.obj[16].arg,10));
+    }
+    CHECK(valid==60 && negatives-before==8*valid);
+}
+
 /* Instantiate x in a DAG of repeated x+x or xs++xs expressions. Each
    incoming edge must target the same substituted child, even on a node
    that is shared at every level. Keep all edited terms well sorted. */
@@ -422,6 +496,52 @@ static int holds(Clause c, unsigned model) {
     return (c.pos & model) || (c.neg & ~model);
 }
 
+/* Prove A => D once, then use it together with E => A and E => !D to
+   derive !E. Both saved slots must be loaded in order. Every premise
+   literal is essential: exhibit a model of the altered set with E true. */
+static void check_learned_rup(void) {
+    const unsigned id[]={31,0,16,15,7};
+    const Clause chain[]={{2,1},{4,1},{8,6},{1,16},{0,24}};
+    size_t before=negatives;
+    Goal g={.atoms=MAX,.hyps=5};
+    for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+    for (unsigned sign=0; sign<32; ++sign) {
+        uint8_t lit[5];
+        uint32_t models[32]={0};
+        for (unsigned i=0; i<5; ++i) {
+            lit[i]=id[i] | (sign & POS(i) ? NEG : 0);
+            for (unsigned m=0; m<32; ++m) if (m & POS(i)) models[m] |= POS(id[i]);
+        }
+        for (unsigned i=0; i<5; ++i) {
+            unsigned used=chain[i].pos | chain[i].neg;
+            g.hyp[i]=(Clause){models[chain[i].pos ^ (sign & used)],
+                              models[chain[i].neg ^ (sign & used)]};
+        }
+        g.goal=(Clause){models[sign & 16],models[~sign & 16]};
+        uint8_t p[]={HYP,3,SAVE,HYP,0,HYP,1,HYP,2,RUP,3,2,lit[0]^NEG,lit[3],SAVE,
+                     LOAD,0,LOAD,1,HYP,4,RUP,3,1,lit[4]^NEG};
+        CHECK(VERIFY(g,p)==11);
+        BAD_FIELDS(g,p,EDIT(p[16],1),EDIT(p[18],0),EDIT(p[18],2),
+                   EDIT(p[12],lit[0]),EDIT(p[13],lit[3]^NEG));
+        for (unsigned i=0; i<5; ++i) for (unsigned j=0; j<5; ++j) {
+            uint32_t b=POS(id[j]);
+            Clause saved=g.hyp[i];
+            if (!(b & (saved.pos | saved.neg))) continue;
+            g.hyp[i]=(Clause){saved.pos ^ b,saved.neg ^ b};
+            int witness=0;
+            for (unsigned m=0; m<32; ++m) {
+                int valid=!holds(g.goal,models[m]);
+                for (unsigned k=0; k<5; ++k) valid &= holds(g.hyp[k],models[m]);
+                witness |= valid;
+            }
+            CHECK(witness);
+            REJECT(g,p);
+            g.hyp[i]=saved;
+        }
+    }
+    CHECK(negatives-before==32*(5+11));
+}
+
 /* A or B, A => C, B => D, C => E, D => E, E => F. Start with the
    32 models of !F. Under a unit hint exactly half the live models
    survive. The final hint must remove the last one. This uses whole
@@ -551,6 +671,36 @@ static size_t check_trace(Trace f) {
         bad[j]=f.data[j];
     }
     return steps;
+}
+
+/* Four nested reads select the original cell (term 2) instead of an
+   unrelated value (term 1). Vary the signs of the stored guards and
+   which side preserves the old cell independently at each write. */
+static void check_frame_reads(void) {
+    size_t before=negatives;
+    for (unsigned signs=0; signs<16; ++signs)
+    for (unsigned left=0; left<16; ++left) {
+        Circuit g={.n=6,.nt=6,.nh=5,.gate={[6]={G_EQ,2,6,0}},.hyp={[4]=-6}};
+        int p[]={EXPLAIN,6,READ,3,0,READ,4,0,READ,5,0,READ,6,0,0,
+                 CHAIN,7,0,2,0,3,0,4,0,5,-6,6,0};
+        for (int j=0; j<4; ++j) {
+            int guard=signs & POS(j) ? -(j+2) : j+2;
+            int side=left & POS(j) ? 1 : -1;
+            g.term[j+3]=(Term){0,side>0 ? j+2 : 1,side<0 ? j+2 : 1,guard};
+            p[4+3*j]=side;
+            p[17+2*j]=g.hyp[j]=side*guard;
+        }
+        CHECK(refute(&g,p,COUNT(p),&replay)==2);
+        for (int j=0; j<4; ++j) {
+            Circuit bad=g;
+            bad.term[j+3].x=bad.term[j+3].y=1; FALSE_TRACE(bad,p);
+            bad=g; bad.term[j+3].guard*=-1; FALSE_TRACE(bad,p);
+            bad=g; bad.hyp[j]*=-1; FALSE_TRACE(bad,p);
+            p[4+3*j]*=-1; FALSE_TRACE(g,p);
+            p[4+3*j]*=-1;
+        }
+    }
+    CHECK(negatives-before==16*16*4*4);
 }
 
 /* Three difference bounds sum to -1, but relaxing the last one by a
@@ -701,7 +851,11 @@ int main(int argc, char **argv) {
     check_diamond();
     check_translated_intervals();
     check_inverse_words();
-    CHECK(negatives >= 154606);
+    check_learned_rup();
+    check_scaled_post();
+    check_length_instances();
+    check_frame_reads();
+    CHECK(negatives >= 205774);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
