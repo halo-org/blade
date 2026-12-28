@@ -108,14 +108,20 @@
 
     (return unit))
 
+  (fn scalar-code ((code u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures (== result (== code (u8 code)))))
+
+    (return (== code (u8 code))))
+
   (fn mode ((c (ref Driver)) (d u64) (p u64)) u64
     (uses (read c))
     (bounds (stack 1248) (steps 562949953421312))
 
     (let t (+ p 1))
     (when (== (parameter-access c p) LoanMode.Write) (return LoanMode.Write))
-    (when (and (== (kind c t) Tok.Name) (< (resolve-type c t) 256))
-      (return LoanMode.None))
+    (when (and (== (kind c t) Tok.Name) (scalar-code (resolve-type c t))) (return 0))
     (when (== (declared-mode c (slot c d Tok.Uses) p) LoanMode.Write)
       (return LoanMode.Write))
     (return LoanMode.Read))
@@ -142,6 +148,13 @@
 
     (return (and c.effects (== (at c.flow i) 1))))
 
+  (fn loan-parameter ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.Ref) (== k Tok.MutSlice)))))
+
+    (return (or (== k Tok.Ref) (== k Tok.MutSlice))))
+
   (fn signature ((c (ref Driver)) (d u64)) u64
     (uses (read c))
     (bounds (stack 240) (steps 281474976710656))
@@ -159,20 +172,16 @@
       (when (== node p)
         (when (and (exclusive-ref c (+ p 1)) (not (handler-loan c (+ p 1))))
           (return Boundary))
-        (when (or (== (kind c (+ p 1)) Tok.Ref) (== (kind c (+ p 1)) Tok.MutSlice))
-          (set! loans true))
+        (when (loan-parameter (kind c (+ p 1))) (set! loans true))
         (when
           (and
-            (or
-              (== (kind c (+ p 1)) Tok.Ref)
-              (== (kind c (+ p 1)) Tok.MutSlice)
-              (== (kind c (+ p 1)) Tok.Slice))
+            (or (loan-parameter (kind c (+ p 1))) (== (kind c (+ p 1)) Tok.Slice))
             (== (declared-mode c row p) LoanMode.None))
           (set! inferred true))
         (set! p (next c p))))
 
     (when (and (not loans) (== (kind c stop) Tok.Ref)) (return LoanBody))
-    (when (not inferred) (return NoCheck))
+    (when (not inferred) (return 0))
     (when loans (return Boundary))
     (return SharedSlices))
 
@@ -228,9 +237,19 @@
         (!= storage Storage.Shared) true false)))
 
   (fn unknown () Path
-    (bounds (stack 136) (steps 64))
+    (bounds (stack 88) (steps 64))
+    (spec
+      (ensures
+        (== result.via 0)
+        (== result.split 0)
+        (== result.stride 0)
+        (== result.ty 0)
+        (== result.writable false)
+        (== result.exact false)
+        (== result.payload false)))
 
-    (return (Path (Extent 0 Storage.Unknown 0 0 0) 0 0 0 0 false false false)))
+    (let (mut x) (type Path))
+    (return x))
 
   (fn narrow ((x (ref Path)) (start u64) (size u64)) unit
     (uses (write x))
@@ -249,7 +268,7 @@
     (uses (write c x))
     (bounds (stack 1264) (steps 1125899906842624))
 
-    (when (or (< (elem x.ty) 256) (> (shape x.ty) LoanShape.Borrow) (== key 0))
+    (when (or (scalar-code (elem x.ty)) (> (shape x.ty) LoanShape.Borrow) (== key 0))
       (reject c id "unresolved borrowed field"))
     (let d (- (elem x.ty) 256))
     (when (!= (kind c d) Tok.Struct) (reject c id "not a record loan"))
@@ -306,6 +325,13 @@
         (when x.writable (set! x.ty (+ MutSliceTag (elem ty))))))
     (return unit))
 
+  (fn projection ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.Ref) (== k Tok.At) (== k Tok.Field)))))
+
+    (return (or (== k Tok.Ref) (== k Tok.At) (== k Tok.Field))))
+
   (fn component ((c (ref Driver)) (i u64)) bool
     (uses (read c))
     (bounds (stack 936) (steps 35184372088832))
@@ -313,9 +339,7 @@
     (let k (kind c i))
     (return
       (or
-        (== k Tok.Ref)
-        (== k Tok.At)
-        (== k Tok.Field)
+        (projection k)
         (and (== k Tok.Head) (equal (word c i) "window") (== (find-decl c i) 0)))))
 
   (fn value-aggregate ((ty u64)) bool
@@ -459,6 +483,13 @@
         (== (kind c i) Tok.Name)
         (or (same c i name) (prefixed (word c i) (word c name))))))
 
+  (fn loop-form ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.For) (== k Tok.While)))))
+
+    (return (or (== k Tok.For) (== k Tok.While))))
+
   (fn live-to ((c (ref Driver)) (name u64) (start u64) (stop u64)) u64
     (uses (read c))
     (bounds (stack 240) (steps 1125899906842624))
@@ -469,8 +500,7 @@
     (for i start stop
       (invariant (>= i start))
       (let k (kind c i))
-      (when (and (>= i repeat) (or (== k Tok.For) (== k Tok.While)))
-        (set! repeat (next c i)))
+      (when (and (>= i repeat) (loop-form k)) (set! repeat (next c i)))
       (when (mentioned c i name)
         (set! last i)
         (when (> repeat i) (set! last repeat))))
@@ -530,6 +560,13 @@
 
     (return false))
 
+  (fn binding-form ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.Let) (== k Tok.Var)))))
+
+    (return (or (== k Tok.Let) (== k Tok.Var))))
+
   (fn unstable-binder ((k u64)) bool
     (bounds (stack 16) (steps 64))
     (spec
@@ -558,7 +595,7 @@
       (when (and (== (at c.nodes i kind) Tok.Params) (contains c i a)) (return false))
       (when (and (< (+ i 1) (next c i)) (same c (+ i 1) a))
         (when (unstable-binder (kind c i)) (return false))
-        (when (or (== (at c.nodes i kind) Tok.Let) (== (at c.nodes i kind) Tok.Var))
+        (when (binding-form (at c.nodes i kind))
           (when
             (or
               (!= binder 0)
@@ -610,7 +647,7 @@
         (and
           (!= x.payload y.payload)
           (== x.bytes.root y.bytes.root)
-          (< (elem metadata) 256)
+          (scalar-code (elem metadata))
           (<= (shape metadata) LoanShape.Borrow)
           (separate x.bytes y.bytes))))
     (when (separate x.bytes y.bytes) (return true))
@@ -726,6 +763,15 @@
 
     (return (and (>= (shape ty) LoanShape.Borrow) (<= (shape ty) LoanShape.MutSlice))))
 
+  (fn value-branch ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures
+        (== result
+          (or (== k Tok.If) (== k Tok.Body) (== k Tok.Match) (== k Tok.Cond)))))
+
+    (return (or (== k Tok.If) (== k Tok.Body) (== k Tok.Match) (== k Tok.Cond))))
+
   (fn binding ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
     (bounds (stack 2544) (steps 9007199254740992))
@@ -754,16 +800,12 @@
           (and
             (== (kind c j) Tok.Name)
             (!= (kind c (- j 1)) Tok.Len)
-            (or
-              (== (kind c init) Tok.If)
-              (== (kind c init) Tok.Body)
-              (== (kind c init) Tok.Match)
-              (== (kind c init) Tok.Cond)))
+            (value-branch (kind c init)))
           (let y (path c s j))
           (when (alias-type y.ty)
             (reject c j "unknown loan provenance across a value branch")))))
     (when (and (not var-form) (not (alias-type x.ty)))
-      (when (>= x.ty 256)
+      (when (not (scalar-code x.ty))
         (let (mut local) (root-path c name x.ty Storage.Local))
         (set! local.writable (== (at c.nodes i flat) MutableBinding))
         (remember c s name (next c i) local false))
@@ -850,7 +892,7 @@
       (invariant (>= q first))
       (when (== (kind c q) Tok.Ref) (return false)))
 
-    (< (resolve-type c result) 256))
+    (scalar-code (resolve-type c result)))
 
   (fn arguments ((c (ref Driver)) (s (ref Loans)) (d u64) (first u64) (end u64)) unit
     (uses (write c s))
@@ -968,12 +1010,19 @@
 
     (return unit))
 
+  (fn call-form ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.Head) (== k Tok.Call)))))
+
+    (return (or (== k Tok.Head) (== k Tok.Call))))
+
   (fn target ((c (ref Driver)) (i u64)) u64
     (uses (read c))
     (bounds (stack 904) (steps 35184372088832))
 
     (let k (kind c i))
-    (when (and (!= k Tok.Head) (!= k Tok.Call)) (return 0))
+    (when (not (call-form k)) (return 0))
     (let id (+ i (u64 (== k Tok.Call))))
     (let d (resolve-key c id (at c.symbol id)))
     (when (== (kind c d) Tok.Fn) (return d))
@@ -989,7 +1038,7 @@
       (let at-id (- i (+ j 1)))
       (when (> (next c at-id) i)
         (let k (kind c at-id))
-        (return (or (== k Tok.Let) (== k Tok.Var) (!= (target c at-id) 0)))))
+        (return (or (binding-form k) (!= (target c at-id) 0)))))
 
     (return false))
 
@@ -1024,12 +1073,19 @@
     (access c s source y true)
     true)
 
+  (fn store-form ((k u64)) bool
+    (bounds (stack 16) (steps 64))
+    (spec
+      (ensures (== result (or (== k Tok.Set) (== k Tok.Put)))))
+
+    (return (or (== k Tok.Set) (== k Tok.Put))))
+
   (fn visit ((c (ref Driver)) (s (ref Loans)) (i u64)) unit
     (uses (write c s))
     (bounds (stack 3304) (steps 144115188075855872))
 
     (let k (kind c i))
-    (when (or (== k Tok.Let) (== k Tok.Var))
+    (when (binding-form k)
       (when (not (discard-binding c i)) (binding c s i))
       (return unit))
     (let d (target c i))
@@ -1039,7 +1095,7 @@
       (when (or s.strict (== (at c.pc d) Boundary))
         (arguments c s d (+ (+ i 1) (u64 (== k Tok.Call))) (next c i)))
       (return unit))
-    (when (and s.strict (or (== k Tok.Head) (== k Tok.Call)) (not (component c i)))
+    (when (and s.strict (call-form k) (not (component c i)))
       (let callee-name (+ i (u64 (== k Tok.Call))))
       (let label (word c callee-name))
       (when
@@ -1079,7 +1135,7 @@
           (set! a (next c a)))))
     (when (and (== k Tok.Ref) (not (allowed-borrow c i)))
       (reject c i "loan cannot escape into a result or stored value"))
-    (when (or (== k Tok.Set) (== k Tok.Put))
+    (when (store-form k)
       (let site (+ i 1))
       (let (mut x) (path c s site))
       (when
@@ -1107,8 +1163,7 @@
       (when
         (or
           (component c prior)
-          (== (kind c prior) Tok.Let)
-          (== (kind c prior) Tok.Var)
+          (binding-form (kind c prior))
           (== (kind c prior) Tok.Put)
           (== (kind c prior) Tok.Call))
         (return unit))
@@ -1269,10 +1324,7 @@
     (assert (<= end 262144))
     (for use later end
       (invariant (>= use later))
-      (when
-        (and
-          (or (== (kind c use) Tok.Put) (== (kind c use) Tok.Set))
-          (same c (+ use 1) (+ i 1)))
+      (when (and (store-form (kind c use)) (same c (+ use 1) (+ i 1)))
         (return (== (kind c use) Tok.Put))))
 
     (return false))
@@ -1289,7 +1341,7 @@
       (let self (<< (u64 1) index))
       (set! calls (!= (& boundaries (| self (at c.import-masks index))) 0))
       (when (and (not local-windows) (not calls) (== (& c.exclusive-modules self) 0))
-        (return NoCheck)))
+        (return 0)))
     (let (mut level) (type u64 NoCheck))
     (let result-type (u64 (at c.nodes (+ d 2) end)))
     (let stop (u64 (at c.nodes d end)))
@@ -1304,10 +1356,7 @@
               (set! level LoanCaller))
             (body
               (return LoanBody))))
-        (when
-          (and inferred
-            (or (== (kind c (- i 2)) Tok.Let) (== (kind c (- i 2)) Tok.Var)))
-          (set! level LoanCaller)))
+        (when (and inferred (binding-form (kind c (- i 2)))) (set! level LoanCaller)))
       (when
         (and local-windows
           (== level NoCheck)
@@ -1316,7 +1365,7 @@
             (and (== k Tok.Var) (== (kind c (+ i 2)) Tok.MutSlice)))
           (writes-local-window c d i))
         (set! level LoanCaller))
-      (when (and calls (or (== k Tok.Head) (== k Tok.Call)))
+      (when (and calls (call-form k))
         (let f (target c i))
         (when (== (at c.pc f) Boundary) (set! level LoanCaller))))
 
