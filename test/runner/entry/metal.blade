@@ -4,9 +4,9 @@
 
   (const GuestBytes u64 24576)
 
-  (const ArchitectureOffset u64 196)
+  (const PairCount u64 5)
 
-  (const ChecksumOffset u64 204)
+  (const BudgetChecks u64 5)
 
   (const WrongSize u64 3)
 
@@ -28,11 +28,11 @@
 
   (const ImageControls u64 8)
 
-  (const ImplementationControls u64 15)
+  (const ImplementationControls u64 19)
 
   (const EditBytes u64 3)
 
-  (const EditCount u64 58)
+  (const EditCount u64 100)
 
   (const PurityFailure u64 56)
 
@@ -87,7 +87,12 @@
       (require session (has session.output (join "(axiom " (join name " "))) name)
       (set! trust (join trust (join " Metal." name))))
 
-    (require session (exact-line session.output trust) trust))
+    (require session (exact-line session.output trust) trust)
+    (execute session (args "@/bin/blade_rel audit --status --nonfunc" files) 0)
+    (require session
+      (exact-line session.output
+        "proved_clauses=29 unproved_clauses=7 unproved_export_clauses=7 proved_bounds=33 unproved_bounds=0")
+      "guest proof coverage"))
 
   (fn hosts ((session (ref Launch)) (files (slice u8))) (slice u8)
     (uses linux (write session) (read files))
@@ -115,28 +120,95 @@
 
     (return image))
 
-  (fn tight ((session (ref Launch)) (tree Source) (index u64) (command (slice u8))) unit
-    (uses linux (write session) (read tree command))
+  (fn proof-control
+    ((s (ref Launch))
+      (src Source)
+      (scope (slice u8))
+      (before (slice u8))
+      (after (slice u8))
+      (reason (slice u8))) unit
+    (uses linux (write s) (read src scope before after reason))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
+    (let owner (spelling src 1))
+    (let files
+      (select
+        (same owner "ImageFixture") "@/bad.blade"
+        (select
+          (same owner "Metal")
+          (args core-file "@/bad.blade")
+          (args "@/bad.blade" adapter))))
+    (save (path s "@/bad.blade") (edit-source src scope before after))
+    (let strict (== (find reason "Unproved VC:") 0))
+    (execute s (args "@/bin/blade_rel audit --status" files) (select strict 6 0))
+    (if strict
+      (body
+        (require s (has s.errors reason) scope))
+      (body
+        (require s (exact-line s.output reason) scope)))
+    (return unit))
+
+  (fn proofs ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let core (source core-file))
+    (let host (source adapter))
+    (let length "  ensures [unproved] (implies result (== (len b) Size))")
+    (proof-control s core "valid-pages" "(for i 1 512" "(for i 0 512"
+      "Unproved VC: invariant entry valid-pages: >=")
+    (proof-control s core "inspect-image" "(!= (len b) Size)" "(< (len b) Size)" length)
+    (proof-control s core "inspect-image" "(for i 58 257" "(for i 58 258"
+      "  invariant [unproved] (<= i 257)")
+    (proof-control s core "inspect-image" "(for i 257 512" "(for i 257 513"
+      "  invariant [unproved] (<= i 512)")
+    (proof-control s core "inspect-image" "(for i 523 1024" "(for i 523 1025"
+      "  invariant [unproved] (<= i 1024)")
+    (proof-control s host "verify-image" "(!= (len b) Size)" "(> (len b) Size)" length)
+    (proof-control s host "receive" "(return 2)" "(return 1)"
+      "Unproved VC: ensures receive: ==")
+    (proof-control s host "fill-image" "(when (< fd 0) (return 2))"
+      "(when (< fd 0) (return 1))" "Unproved VC: ensures fill-image: ==")
+    (proof-control s host "main" "(>= sent size)" "(>= sent (+ size 2))"
+      "  invariant [unproved] (<= sent size)")
+    (let decoder (source fixture))
+    (let failure "Unproved VC: invariant step inspect: <=")
+    (proof-control s decoder "inspect" "(for field 0 4" "(for field 0 5" failure)
+    (proof-control s decoder "inspect" "(for i 0 2" "(for i 0 3" failure)
+    (proof-control s decoder "inspect" "(for i 0 4" "(for i 0 5" failure)
+    (proof-control s decoder "inspect" "(for i 0 6" "(for i 0 7" failure)
+    (return 13))
+
+  (fn tight ((session (ref Launch)) (tree Source) (index u64) (files (slice u8))) unit
+    (uses linux (write session) (read tree files))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (let name (spelling tree (+ index 1)))
     (lower session tree index "steps")
-    (reject session command StepBudgetFailure
-      (args "steps budget:" (spelling tree (+ index 1))))
+    (for mode 0 3
+      (let compiler (select (== mode 0) checked (select (== mode 1) raw baseline)))
+      (reject session
+        (args compiler files) StepBudgetFailure
+        (args "steps budget:" name))
+      (require session (has session.errors "error[E053]:") name))
+
     (lower session tree index "stack")
-    (reject session command StackFailure "declared stack bound exceeded")
-    unit)
+    (reject session (args checked files) StackFailure "declared stack bound exceeded")
+    (require session (has session.errors "error[E008]:") name)
+    (build-image session (args baseline files) "@/small")
+    (execute session "@/bin/blade_rel verify @/small" StackFailure)
+    (require session (has session.errors "declared stack bound exceeded") name))
 
   (fn limits ((session (ref Launch)) (tree Source) (files (slice u8))) u64
     (uses linux (write session) (read tree files))
     (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
 
-    (let command (args checked files))
     (let (mut count) 0)
     (for index 0 (len tree.nodes)
       (let node (at tree.nodes index))
       (when (== node.kind Tok.Fn)
-        (tight session tree index command)
-        (set! count (+ count 2))))
+        (tight session tree index files)
+        (set! count (+ count BudgetChecks))))
 
     (need (> count 0) "no budget tests")
     (return count))
@@ -149,19 +221,20 @@
     (let host (source adapter))
     (let short-core (args "@/short.blade" adapter))
     (let short-host (args core-file "@/short.blade"))
-    (lower session core (function-id core "emit") "stack")
-    (build-image session (args baseline short-core) "@/small")
-    (execute session "@/bin/blade_rel verify @/small" StackFailure)
-    (require session (has session.errors "declared stack bound exceeded") "short stack")
     (let entry (function-id host "main"))
     (lower session host entry "heap")
-    (reject session (args raw short-host) HeapBudgetFailure "heap budget: main")
-    (require session (exact-line session.errors "heap budget: main") "short heap")
-    (lower session host entry "steps")
-    (reject session (args raw short-host) StepBudgetFailure "steps budget: main")
+    (for mode 0 3
+      (let compiler (select (== mode 0) checked (select (== mode 1) raw baseline)))
+      (reject session (args compiler short-host) HeapBudgetFailure "heap budget: main")
+      (require session (exact-line session.errors "heap budget: main") "short heap"))
+
     (let core-controls (limits session core short-core))
     (let host-controls (limits session host short-host))
-    (return (+ 3 core-controls host-controls)))
+    (let probe (source (path session "@/probe.blade")))
+    (let capture (source (path session "@/capture.blade")))
+    (let probe-controls (limits session probe short-host))
+    (let capture-controls (limits session capture short-host))
+    (return (+ 3 core-controls host-controls probe-controls capture-controls)))
 
   (fn canaries ((session (ref Launch)) (core (slice u8))) unit
     (uses linux (write session) (read core))
@@ -253,9 +326,7 @@
       (quiet session (args host guest) 0)
       (canaries session variant)
       (let tree (source file))
-      (tight session tree
-        (function-id tree name)
-        (args checked (args "@/short.blade" adapter)))
+      (tight session tree (function-id tree name) (args "@/short.blade" adapter))
       (set! count (+ count 1)))
 
     (need (== count 2) "missing implementation swap")
@@ -282,13 +353,33 @@
         (let expected (join session.output ""))
         (capture session "@/broken.blade" expected)
         (reject-image session InvalidGuest)
-        (when (same scope "code64")
+        (when (or (same scope "code64") (same scope "headers"))
           (feed session "@/bin/image-fixture" expected 255)
           (feed session "@/fixture-rel" expected 255))
         (set! count (+ count 1))))
 
     (need (== count ImplementationControls) "missing guest implementation control")
     (return count))
+
+  (fn alter ((s (ref Launch)) (image (slice u8)) (edits (slice u8)) (index u64)) u64
+    (uses linux (write s) (read image edits))
+    (bounds (stack 131072) (heap 134217728) (steps 18446744073709551615))
+
+    (let start (* EditBytes index))
+    (let offset (+ (<< (u64 (at edits start)) 8) (at edits (+ start 1))))
+    (let value (at edits (+ start 2)))
+    (feed s (args "@/bin/image-fixture" (args (number offset) (number value))) image 0)
+    (require s (not (same s.output image)) "unchanged guest edit")
+    (return offset))
+
+  (fn reject-header ((s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let image (join s.output ""))
+    (reject-image s InvalidGuest)
+    (feed s "@/bin/image-fixture" image 255)
+    (feed s "@/fixture-rel" image 255))
 
   (fn alterations ((session (ref Launch)) (image (slice u8))) u64
     (uses linux (write session) (read image))
@@ -299,31 +390,29 @@
     (feed session (args "@/bin/image-fixture" (number (+ GuestBytes 1))) image 0)
     (reject-image session WrongSize)
     (let edits (binary (load "test/runner/entry/metal.cases")))
-    (need (== (len edits) (* EditCount EditBytes)) "guest edits")
+    (need (== (len edits) (* (+ EditCount (* 2 PairCount)) EditBytes)) "guest edits")
     (for index 0 EditCount
-      (let edit-start (* EditBytes index))
-      (let image-offset
-        (+ (<< (u64 (at edits edit-start)) 8) (at edits (+ edit-start 1))))
-      (let value (at edits (+ edit-start 2)))
-      (feed session
-        (args "@/bin/image-fixture" (args (number image-offset) (number value))) image
-        0)
-      (require session (not (same session.output image)) "unchanged guest edit")
-      (reject-image session InvalidGuest))
+      (let offset (alter session image edits index))
+      (if (or (< offset 176) (and (>= offset 192) (< offset 232)))
+        (body
+          (reject-header session))
+        (body
+          (reject-image session InvalidGuest))))
 
-    (feed session
-      (args "@/bin/image-fixture" (args (number ArchitectureOffset) "1")) image 0)
-    (feed session
-      (args "@/bin/image-fixture" (args (number ChecksumOffset) "1"))
-      (join session.output "") 0)
-    (reject-image session InvalidGuest)
+    (for i 0 PairCount
+      (let index (+ EditCount (* 2 i)))
+      (let first (alter session image edits index))
+      (let second (alter session (join session.output "") edits (+ index 1)))
+      (need (!= first second) "duplicate compound edit offset")
+      (reject-header session))
+
     (let (mut operands) (Cursor "204 524 542 630 800 18480"))
     (for index 0 OperandControls
       (feed session
         (args "@/bin/image-fixture" (args (next-item (ref operands)) "255")) image 0)
       (feed session "@/bin/image-fixture" (join session.output "") 255))
 
-    (return (+ EditCount 2 1)))
+    (return (+ EditCount 2 PairCount)))
 
   (fn image-checks ((session (ref Launch))) unit
     (uses linux (write session))
@@ -334,7 +423,8 @@
     (let image (hosts session files))
     (fixtures session "test/runner/entry/metal.sources")
     (let swaps (implementations session image))
-    (let controls (+ (budgets session) (* 2 swaps)))
+    (let controls (+ (budgets session) (* BudgetChecks swaps)))
+    (let checks (proofs session))
     (probes session image)
     (let rejected (alterations session image))
     (let faults (writer-faults session image))
@@ -346,9 +436,10 @@
     (metric " host_audits=" HostAudits)
     (metric " guest_controls=" OperandControls)
     (metric " budget_controls=" controls)
+    (metric " proof_controls=" checks)
     (metric " image_controls=" ImageControls)
     (metric " swaps=" swaps)
     (metric " implementation_controls=" faults)
     (count-field " checks="
       (+ PagingEntries IdtGates GuestAxioms rejected HostAudits OperandControls controls
-        ImageControls swaps faults))))
+        ImageControls swaps faults checks))))
