@@ -484,6 +484,115 @@
     (need (== checks 175) "checked outcome shapes")
     (return checks))
 
+  (fn rendered-ratio
+    ((s (ref Launch))
+      (image (slice u8))
+      (format (slice u8))
+      (cpu (slice u8))
+      (section (slice u8))
+      (reference (slice u8))
+      (speedup (slice u8))
+      (row (slice u8))) unit
+    (uses linux (write s) (read image format cpu section reference speedup row))
+    (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
+
+    (let narrow (same format "native"))
+    (let json (same format "json"))
+    (let mode (select narrow "yes no" "yes yes"))
+    (let render (args image (args "render" (args format cpu))))
+    (let cmd (args render mode))
+    (feed s cmd row 0)
+    (require s (== (len s.errors) 0) cmd)
+    (let (mut data) (Cursor s.output))
+    (let header (split (ref data) 10))
+    (let record (split (ref data) 10))
+    (let fields "score.test+01 74 0.000016 0123456789abcdef")
+    (let tail (args reference speedup))
+    (if narrow
+      (body
+        (need
+          (same
+            (compact header) "workload ELF-bytes Blade-ms checksum gcc-O3-ms speedup")
+          header)
+        (need (same (compact record) (args fields (join tail "x"))) record))
+      (body
+        (let expected
+          (args
+            (args section fields)
+            (args "5" (args cpu (args "- -" (args tail "-"))))))
+        (if (same format "table")
+          (body
+            (need
+              (same
+                (compact header)
+                "section name count bytes ms checksum samples gcc-O3-ms speedup clang-Oz-bytes")
+              header)
+            (table-fields record expected))
+          (body
+            (need (same header (select json "[" columns)) header)
+            (machine record expected json true)))))
+    (need (same data.data (select json "]\n" "")) format)
+    (metric-error s cmd (replacement row "74 0.000016" "74 0.000015") "wrong speedup")
+    (return (metric-error s (args render "no no") row "wrong column count")))
+
+  (fn ratio-cases ((s (ref Launch)) (image (slice u8))) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
+
+    (let zero (hex-bytes "00"))
+    (let sample (join "score.test+01 ms=0.000016 0123456789abcdef\n" zero))
+    (let prefix "score.test+01,gcc-O3,10,items/s,0123456789abcdef,")
+    (let suffix (join ",1.0,456,0\n" zero))
+    (let half
+      "0.063 0.125 0.188 0.250 0.313 0.375 0.438 0.500 0.563 0.625 0.688 0.750 0.813 0.875 0.938 1.000")
+    (let full
+      "1.063 1.125 1.188 1.250 1.313 1.375 1.438 1.500 1.563 1.625 1.688 1.750 1.813 1.875 1.938 2.000")
+    (let (mut ratios) (Cursor (args half full)))
+    (let (mut checks) (type u64 0))
+    (let (mut controls) (type u64 0))
+    (for n 1 33
+      (let reference (join (select (< n 10) "0.00000" "0.0000") (number n)))
+      (let ratio (next-item (ref ratios)))
+      (let gcc (join prefix (join reference suffix)))
+      (let section (select (== (& n 2) 0) "native" "native_build"))
+      (let cpu (select (== (& n 1) 0) "unpinned" "0"))
+      (let options (args section "score.test+01 0123456789abcdef 74 1 yes"))
+      (let cmd (args image (args "native" options)))
+      (let pair (join sample gcc))
+      (feed s cmd pair 0)
+      (let values
+        (args "score.test+01 74 0.000016 0123456789abcdef 5 -" (args reference ratio)))
+      (let row (join s.output ""))
+      (require s
+        (and (same row (args section (join values "\n"))) (== (len s.errors) 0)) values)
+      (let edit (% n 4))
+      (let bad
+        (cond
+          (on (== edit 0) (replacement pair "gcc-O3" "gcc-O2"))
+          (on (== edit 1) (replacement pair "score.test+01," "score.test+02,"))
+          (on (== edit 2) (replacement pair ",456,0" ",456,1"))
+          (replacement pair "ms=" "ns=")))
+      (let reason
+        (cond
+          (on (== edit 0) "wrong reference")
+          (on (== edit 1) "wrong workload")
+          (on (== edit 2) "invalid reference")
+          "missing time"))
+      (metric-error s cmd bad reason)
+      (set! checks (+ checks 1))
+      (set! controls (+ controls 1))
+      (let (mut formats) (Cursor "native table json csv"))
+      (for i 0 4
+        (rendered-ratio s image
+          (next-item (ref formats)) cpu section reference ratio row)
+        (set! checks (+ checks 1))
+        (set! controls (+ controls 2))))
+
+    (need
+      (and (== (len ratios.data) 0) (== checks 160) (== controls 288))
+      "native ratio pipeline")
+    (return (+ checks controls)))
+
   (fn metric-cases ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 327680) (heap 536870912) (steps 18446744073709551615))
@@ -503,7 +612,7 @@
     (let (mut checks) (type u64 0))
     (for i 0 2
       (let image (select (== i 0) "@/metrics-dev" "@/metrics"))
-      (set! checks (+ checks (arithmetic s image)))
+      (set! checks (+ checks (arithmetic s image) (ratio-cases s image)))
       (let (mut formats) (Cursor "json csv table"))
       (for j 0 3
         (let format (next-item (ref formats)))
