@@ -110,9 +110,11 @@ function trap(call, memory) {
 // Exercise the generic emitter outside the benchmark source shapes, including
 // a body and code section crossing the two-byte LEB size boundary.
 const sample = join(dir, 'sample.blade');
-function example(name, source) {
+function example(name, source, maxBytes = Infinity) {
     writeFileSync(sample, source);
-    return load(compile(sample, name));
+    const bytes = compile(sample, name);
+    assert(bytes.length <= maxBytes, name + ' grew');
+    return load(bytes);
 }
 const prefix = '(uses) (bounds (stack 4096) (heap 0) (steps 1000000))';
 const fixture = body => '(module Test (export run) (import) (fn run ((p u32)) u32 ' + prefix + ' ' + body + '))';
@@ -478,3 +480,46 @@ const firstRead = example('early-fault', linearProgram(
 assert.throws(() => firstRead.run(-1), WebAssembly.RuntimeError);
 assert.equal(new Uint32Array(firstRead.memory.buffer)[0], 0);
 console.log('deferred_read_cases=11');
+
+// Rebuild exports and calls in declaration order. The inlined helper
+// has a mutable first argument and conditional zero-initialized locals;
+// the caller still needs the original argument after the call.
+const joined = example('joined', '(module Test (export run shared) (import) (linear-memory) ' +
+    '(fn bump ((x u32) (y u32)) u32 ' + prefix +
+    ' (let (mut z) (type u32 0)) (when (& y 1) (set! z 9))' +
+    ' (set! x (+ x z)) (when (& y 2) (return (shared x))) (return x))' +
+    '(fn shared ((x u32)) u32 ' + prefix + ' (return (^ x 63)))' +
+    '(fn run ((x u32) (n u32) (base u32)) u32 ' + prefix +
+    ' (let (mut value) (type u32 0))' +
+    ' (while (!= n 0) (set! value (+ value (bump x n))) (set! n (- n 1)))' +
+    ' (return (+ base (+ value (shared x))))))', 154);
+for (const x of [0, 17, 0x7fffffff, 0xffffffff]) {
+    let expected = x ^ 63;
+    assert.equal(joined.shared(x), expected);
+    for (let n = 0; n < 16; ++n) {
+        if (n) expected += (x + (n & 1 ? 9 : 0)) ^ (n & 2 ? 63 : 0);
+        assert.equal(joined.run(x, n, 5), (expected + 5) | 0);
+    }
+}
+
+// Nested calls retain argument order, including side effects and a trap in
+// the second argument. The final store must wait for both values.
+const calls = example('calls', '(module Test (export run) (import) (linear-memory) ' +
+    '(fn first ((p u32)) u32 ' + prefix + ' (store8 0 0 17) (return p))' +
+    '(fn second ((p u32)) u32 ' + prefix + ' (store8 0 1 23) (return (load32 p 0)))' +
+    '(fn add ((x u32) (y u32)) u32 ' + prefix + ' (return (+ x y)))' +
+    '(fn run ((p u32)) u32 ' + prefix +
+    ' (let value (add (first p) (second p))) (store32 0 4 value) (return 0)))', 86);
+const contents = new Uint8Array(calls.memory.buffer);
+for (const p of [0, 131068, 131069, 0xffffffff]) {
+    contents.fill(0);
+    const expected = contents.slice();
+    expected.set([17, 23]);
+    if (p > 131068) assert.throws(() => calls.run(p), WebAssembly.RuntimeError);
+    else {
+        assert.equal(calls.run(p), 0);
+        new DataView(expected.buffer).setUint32(4, p || 0x1711, true);
+    }
+    assert.deepEqual(contents, expected);
+}
+console.log('single_caller_cases=68 single_caller_traps=2');
