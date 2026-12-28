@@ -765,6 +765,19 @@
     (when (not (value-name c id)) (return 0))
     (return (dotted-parts c id false)))
 
+  (fn zero-scalar ((c (ref Driver)) (v u64) (t u64)) bool
+    (uses (read c))
+    (bounds (stack 1136) (steps 4398046511104))
+    (spec
+      (ensures
+        (== result
+          (or
+            (and (== t 1) (== (kind c v) Tok.False))
+            (and (>= t 2) (<= t 9) (== (kind c v) Tok.Integer) (== (number c v) 0))))))
+
+    (when (== t 1) (return (== (kind c v) Tok.False)))
+    (return (and (>= t 2) (<= t 9) (== (kind c v) Tok.Integer) (== (number c v) 0))))
+
   (fn initialize ((c (ref Driver)) (id u64) (t u64) (init u64)) unit
     (uses (write c))
     (bounds (stack 1352) (steps 140737488355328))
@@ -2114,6 +2127,59 @@
     (byte o (+ 0xf8 (& r 7)))
     (return (le o n (+ 1 (* 3 (u64 (>= n 128)))))))
 
+  (fn slot-immediate ((o (ref Buffer)) (pos u64) (n u64)) unit
+    (uses (write o))
+    (bounds (stack 144) (steps 4096))
+
+    (byte o (+ 0x81 (* 2 (u64 (< n 128)))))
+    (offset o 0x3d pos)
+    (return (le o n (+ 1 (* 3 (u64 (>= n 128)))))))
+
+  (fn start-counter ((c (ref Driver)) (v u64) (r u64)) bool
+    (uses (write c))
+    (bounds (stack 1224) (steps 8796093022208))
+
+    (when (or (== r 0) (!= (machine-policy c c.current) 0)) (return false))
+    (when (zero-scalar c v ValueType.U64)
+      (reg-op c.out 0x31 r r)
+      (return true))
+    (when (not (value-name c v)) (return false))
+    (let src (scalar-home c v ValueType.U64))
+    (when (== src 0) (return false))
+    (mov c.out r src)
+    (return true))
+
+  (fn nonempty-range ((c (ref Driver)) (start u64) (bound u64)) bool
+    (uses (read c))
+    (bounds (stack 1216) (steps 8796093022208))
+    (spec
+      (ensures
+        (implies result
+          (and
+            (< bound 0x80000000)
+            (== (kind c start) Tok.Integer)
+            (< (number c start) bound)))))
+
+    (return
+      (and
+        (< bound 0x80000000)
+        (== (kind c start) Tok.Integer)
+        (< (number c start) bound)
+        (== (machine-policy c c.current) 0))))
+
+  (fn for-test ((c (ref Driver)) (r u64) (pos u64) (bound u64) (limit u64)) unit
+    (uses (write c))
+    (bounds (stack 200) (steps 65536))
+
+    (let o c.out)
+    (when (== r 0)
+      (when (and c.inline-guards c.frame-ops (< bound 0x80000000))
+        (byte o 0x48)
+        (return (slot-immediate o pos bound)))
+      (frame-op o 0x8b48 5 pos))
+    (when (< bound 0x80000000) (return (compare-immediate o r bound)))
+    (return (compare-limit o r limit)))
+
   (fn local-compare ((c (ref Driver)) (a u64) (b u64)) u64
     (uses (write c))
     (bounds (stack 1464) (steps 2251799813685248))
@@ -2158,9 +2224,7 @@
       (byte o n)
       (return t))
     (when (or (== t 5) (== t 9)) (byte o 0x48))
-    (byte o (+ 0x81 (* 2 (u64 (< n 128)))))
-    (offset o 0x3d slot.pos)
-    (le o n (+ 1 (* 3 (u64 (>= n 128)))))
+    (slot-immediate o slot.pos n)
     (return t))
 
   (fn narrow-operand ((c (ref Driver)) (id u64) (t u64)) unit
@@ -2324,6 +2388,31 @@
     (when signed (return 0xf8))
     (return 0xe8))
 
+  (fn power-divisor ((c (ref Driver)) (k u64) (t u64) (n u64)) bool
+    (uses (write c))
+    (bounds (stack 1232) (steps 8796093022208))
+
+    (when
+      (or
+        (not c.tuned)
+        (< t 2)
+        (> t 5)
+        (== n 0)
+        (!= (& n (- n 1)) 0)
+        (!= (machine-policy c c.current) 0))
+      (return false))
+    (when (== k Tok.Rem)
+      (when (> n 0x80000000) (return false))
+      (emit-imm c 0xe08348 (- n 1))
+      (return true))
+    (for count 0 64
+      (when (== (>> n count) 1)
+        (le c.out 0xe8c148 3)
+        (byte c.out count)
+        (return true)))
+
+    (return false))
+
   (fn arith ((c (ref Driver)) (id u64) (k u64) (flags bool)) u64
     (uses (write c))
     (bounds (stack 196336) (steps 288230376151711744))
@@ -2380,6 +2469,8 @@
         (and c.tuned (and (and (== t 8) (or (== k 1) (== k 6))) (or (== n 2) (== n 3))))
         (small-divisor o k n)
         (return (cast-value o t)))
+      (when (and (or (== k Tok.Div) (== k Tok.Rem)) (power-divisor c k t n))
+        (set! immediate true))
       (when (and (!= imm 0) (< n 0x80000000))
         (emit-imm c imm n)
         (set! immediate true))
@@ -3303,18 +3394,18 @@
       (let parent (variant-match c id false))
       (when (== parent 0) (die c id 12))
       (let v (field-id c parent id))
-      (let present (< (+ v 2) (next c v)))
-      (arity c id end (u64 present))
+      (arity c id end (u64 (< (+ v 2) (next c v))))
       (let layout (at c.pc parent))
       (let off (reserve c (>> layout 8)))
       (clear-object c off (>> layout 8))
-      (literal c (number c (+ v 1)))
-      (store c (primitive (word c (+ parent 2))) off 0)
-      (when present
-        (store-payload c
-          (resolve-type c (+ v 2))
-          (expression c arg) arg
-          (+ off (& layout 255))))
+      (when
+        (not (and c.inline-guards c.frame-ops (zero-scalar c (+ v 1) ValueType.U64)))
+        (literal c (number c (+ v 1)))
+        (store c (primitive (word c (+ parent 2))) off 0))
+      (when (< (+ v 2) (next c v))
+        (let t (resolve-type c (+ v 2)))
+        (when (not (and c.inline-guards c.frame-ops (zero-scalar c arg t)))
+          (store-payload c t (expression c arg) arg (+ off (& layout 255)))))
       (result-slot c id off)
       (return (+ parent 256)))
     (when (and (== (kind c d) Tok.Type) (!= (at c.symbol d) 0))
@@ -3333,8 +3424,9 @@
         (when (>= arg end) (die-arity c id d 29 0 end))
         (let dest (+ off (number c (last-child c f))))
         (let ft (emission-type c (+ f 1)))
-        (let _ (converted-value c arg ft true))
-        (store c ft dest arg)
+        (when (not (and c.inline-guards c.frame-ops (zero-scalar c arg ft)))
+          (let _ (converted-value c arg ft true))
+          (store c ft dest arg))
         (set! f (next c f))
         (set! arg (next c arg)))
 
@@ -5757,15 +5849,16 @@
       (let fast (loop-version c id))
       (let saved c.top)
       (let caller c.spills)
-      (let _ (expression c b))
       (let r (home c a))
-      (activate c r)
       (let (mut pos) (type u64 (<< r 32)))
-      (if (== r 0)
-        (body
-          (set! pos (stash c 5)))
-        (body
-          (mov o r 0)))
+      (when (not (start-counter c b r))
+        (let _ (expression c b))
+        (if (== r 0)
+          (body
+            (set! pos (stash c 5)))
+          (body
+            (mov o r 0))))
+      (activate c r)
       (let stop (next c b))
       (let (mut bound) (type u64 0x80000000))
       (when (and (or (!= r 0) (not c.tuned)) (== (kind c stop) Tok.Integer))
@@ -5789,13 +5882,15 @@
         (and c.tuned (!= limit 0) (== c.loop-id id) (== (machine-policy c c.current) 0))
         (set! edge (jump c 0xe9)))
       (let top o.used)
-      (when (== r 0) (frame-op o 0x8b48 5 pos))
-      (if (< bound 0x80000000)
-        (body
-          (compare-immediate o r bound))
-        (body
-          (when (== edge 0) (compare-limit o r limit))))
-      (when (== edge 0) (set! edge (jump c 0x830f)))
+      (when
+        (and
+          (== edge 0)
+          (not
+            (and
+              (or (!= r 0) (and c.inline-guards c.frame-ops))
+              (nonempty-range c b bound))))
+        (for-test c r pos bound limit)
+        (set! edge (jump c 0x830f)))
       (trace-point c id)
       (block c (last-child c id) 0 0)
       (set! c.loop-id 0)
@@ -5807,9 +5902,9 @@
           (step-reg o r true false 1)))
       (if (< edge top)
         (body
-          (bind o edge)
-          (compare-limit o r limit)
-          (rel o (jump c 0x820f) top))
+          (when (!= edge 0) (bind o edge))
+          (for-test c r pos bound limit)
+          (back-edge c top 0x820f))
         (body
           (back-edge c top 0xe9)
           (bind o edge)))
