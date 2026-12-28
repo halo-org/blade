@@ -1,6 +1,6 @@
 (module ErgonomicCases
   (export ergonomics)
-  (import Language Process NativeTest LibraryCases GenericCases)
+  (import Language Process NativeTest LibraryCases GenericCases BootFiles)
 
   (fn forms ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
@@ -249,6 +249,77 @@
     (write-case s "@/bad" (bind expression (bind "(^$1)" ones "" "") "" ""))
     (denied s c 9 "build/blade_rel build --target=wasm32 @/bad" "E009")
     (return (require s (has s.errors "exceeds node capacity") "node capacity")))
+
+  (fn line-program ((fields (slice u8)) (last (slice u8)) (result (slice u8)))
+    (slice u8)
+    (uses linux (read fields last result))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let head
+      "(module Alignment (export main) (import) (struct Line $1)\n  (fn main () u64\n    (let (mut t) (type Line))\n")
+    (let store "    (set! t.x 2) (set! (at t.z $2) 3) (set! t.y 5) (set! t.q 7)\n")
+    (let values
+      "    (let a (u64 t.x)) (let b (u64 (at t.z $2))) (let c (u64 t.y)) (let d (u64 t.q))\n")
+    (let tests
+      "    (assert (== (* a b c d) 210)) (assert (== (| a b c d) 7))\n    (assert (== (^ a b c d) 3)) (assert (== (& a b c d) 0))\n    $3))\n")
+    (return (bind (join (join head store) (join values tests)) fields last result)))
+
+  (fn aligned-line
+    ((s (ref Launch)) (c (ref Totals)) (word (slice u8)) (align u64) (length u64)) unit
+    (uses linux (write s c) (read word))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let offset (* (/ (+ length align) align) align))
+    (let tail (+ offset align))
+    (let size (+ tail align))
+    (let last (number (- length 1)))
+    (let bytes (bind "(array u8 $1)" (number length) "" ""))
+    (let inferred (bind "(x u8) (z $1) (y $2) (q u8)" bytes word ""))
+    (let header
+      (bind "(layout $1 $2) (x u8 0) (z $3 1)" (number size) (number align) bytes))
+    (let end (bind "(q u8 $1)" (number tail) "" ""))
+    (let fields (args header (bind "(y $1 $2) $3" word (number offset) end)))
+    (let result "(return (+ a b c d))")
+    (let explicit (line-program fields last result))
+    (write-case s "@/line.auto" (line-program inferred last result))
+    (write-case s "@/line.explicit" explicit)
+    (write-case s "@/line.tail" (line-program inferred last "(+ (+ (+ a b) c) d)"))
+    (let (mut modes) (Cursor "dev release build"))
+    (for k 0 3
+      (let command (compile-selector (next-item (ref modes))))
+      (compare-forms s c (args command "--nonfunc") "@/line."))
+
+    (compare-tiers s c "--nonfunc @/line.explicit" 17)
+    (let input "--nonfunc @/bad-line")
+    (let overlap (bind "(q u8 $1)" (number offset) "" ""))
+    (write-case s "@/bad-line" (change-one explicit end overlap))
+    (reject-tiers s c input 42 "field offset overlaps previous field")
+    (let outside (bind "(q u8 $1)" (number size) "" ""))
+    (write-case s "@/bad-line" (change-one explicit end outside))
+    (reject-tiers s c input 6 "Unproved VC: q")
+    (when (> align 1)
+      (let bad (bind "(layout $1 $2)" (number size) (number (/ align 2)) ""))
+      (let old (bind "(layout $1 $2)" (number size) (number align) ""))
+      (write-case s "@/bad-line" (change-one explicit old bad))
+      (reject-tiers s c input 42 "misaligned struct field"))
+    (write-case s "@/bad-line" (change-one explicit "(+ a b c d)" "(+ t.q t.x b c)"))
+    (reject-tiers s c input 28
+      "narrow integer operand, use explicit cast: expected 'u8', found 'u64'")
+    unit)
+
+  (fn aligned-lines ((s (ref Launch)) (c (ref Totals))) unit
+    (uses linux (write s c))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (let (mut widths) (Cursor "u8 u16 u32 u64"))
+    (for i 0 4
+      (let word (next-item (ref widths)))
+      (let (mut lengths) (Cursor "2 3 6 7 8"))
+      (for j 0 5
+        (let length (decimal (next-item (ref lengths))))
+        (aligned-line s c word (<< 1 i) length)))
+
+    unit)
 
   (fn invalid-layouts ((s (ref Launch)) (c (ref Totals))) unit
     (uses linux (write s c))
@@ -896,6 +967,7 @@
     (constants s c)
     (proofs s c)
     (invalid-layouts s c)
+    (aligned-lines s c)
     (wide-expressions s c)
     (loans s c)
     (mutator-loans s c)
