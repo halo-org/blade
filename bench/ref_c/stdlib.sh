@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+case $0 in */*) here=${0%/*} ;; *) here=. ;; esac
+. "$here/../metrics.sh"
+. "$here/../../test/blade/check_common.sh"
+check_root ../..
+usage() {
+    echo 'Usage: bench/ref_c/stdlib.sh [--check | --pairs N] [BUILD]'
+    echo 'Compare checked Blade stdlib workloads with gcc -O3.'
+    echo '--check runs one checksum pass without timing reports or taskset.'
+    echo 'Otherwise use CPU 5 (override with CPU), one warmup and N alternating'
+    echo 'pairs (1..101, default 21). Speedup = median(GCC ns / Blade ns).'
+}
+
+tool=stdlib cpu=${CPU:-5} pairs=21
+case ${1:-} in
+    --check) pairs=0; shift ;;
+    --pairs)
+        case ${2:-} in
+            [1-9]|[1-9][0-9]|100|101) pairs=$2; shift 2 ;;
+            *) die 'expected 1..101 pairs' ;;
+        esac ;;
+    -h|--help) usage; exit 0 ;;
+esac
+[ "$#" -le 1 ] || die 'try --help'
+bin=${1:-build}
+case $bin in -*) die 'try --help' ;; esac
+if [ ! -x "$bin/blade_rel" ] || [ ! -x "$bin/blade1" ]; then ./bootstrap.sh "$bin"; fi
+[ -d build ] || mkdir -p build
+check_workspace 'build/stdlib.XXXXXXXX'
+src=bench/ref_c/stdlib
+# Keep the driver and kernels separate. Drop the unused 64 MiB canonical
+# benchmark input from the translation unit that shares its SHA-256 code.
+gcc -std=c11 -Wall -Wextra -Werror -O3 -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections "$src/main.c" "$src/codecs.c" "$src/crypto.c" "$src/parsers.c" \
+    "$src/tests.c" -o "$d/gcc"
+build_control "$bin/blade_rel" "$d/report" "$src/report.blade"
+for suite in parsers crypto_encode crypto; do
+    "$bin/blade_rel" build --std "bench/std/$suite.blade" -o "$d/$suite"
+done
+for suite in report parsers crypto_encode crypto; do
+    "$bin/blade1" verify "$d/$suite"
+    "$bin/blade_rel" verify "$d/$suite"
+done
+if [ "$pairs" -gt 0 ]; then
+    [ "$cpu" != auto ] || die 'expected a CPU number'
+    pin_cpu
+fi
+"$d/report" "$d" "$pairs" "$cpu"
