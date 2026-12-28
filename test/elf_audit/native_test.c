@@ -214,9 +214,44 @@ static void frame_rows(size_t table, const char *profile) {
     control(NULL);
 }
 
+/* Transpose adjacent stack declarations without changing the code,
+   the frame boundaries or even the multiset of stack ceilings. Only
+   select pairs where one prologue alone disproves its new ceiling.
+   Raising the smaller bound in isolation must still be admissible. */
+static void transposed_bounds(size_t table, const char *sample, unsigned minimum) {
+    unsigned count = le(file+image.length-16,8), before = rejected;
+    uint64_t previous = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        size_t row = table+16*i, start = le(file+row,4);
+        check(start+11 <= table && file[start] == 0x55, sample);
+        unsigned opcode = file[start+5];
+        check(opcode == 0x81 || opcode == 0x83, sample);
+        uint64_t frame = 16+le(file+start+7,opcode == 0x81 ? 4 : 1);
+        uint64_t bound = le(file+row+8,8);
+        check(frame <= bound, sample);
+        if (i && (previous > bound || frame > le(file+row-8,8))) {
+            size_t high = previous > bound ? row-8 : row+8;
+            size_t low = previous > bound ? row+8 : row-8;
+            uint8_t saved[8];
+            memcpy(saved,file+low,8);
+            memcpy(file+low,file+high,8);
+            control(NULL);
+            char name[64];
+            snprintf(name,sizeof name,"%s-transpose-%u",sample,i);
+            change(name,high,saved,8);
+            memcpy(file+low,saved,8);
+        }
+        previous = frame;
+    }
+    check(rejected-before >= minimum,"adjacent stack contracts");
+    control(NULL);
+}
+
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
+    if (!strcmp(file_name,"json.elf")) transposed_bounds(table,"json",20);
+    if (!strcmp(file_name,"status.elf")) transposed_bounds(table,"status",60);
     if (!strcmp(file_name,"ct-crypto-rel-build.elf")) {
         DAMAGE("not-rsp",2,0xd4,0x48,0xf7,0xd0);
         DAMAGE("ror-ebp",1,0xcd,0xd3,0xc8);

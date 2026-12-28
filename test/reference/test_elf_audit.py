@@ -476,6 +476,40 @@ def register_manifest(tmp):
     return mismatches
 
 
+def range_manifest(tmp):
+    # Keep both digests correct while changing the reported extent of a
+    # wholly unreachable RX segment. Neither the segment length nor its
+    # sole coverage run may be borrowed from a different valid layout.
+    path, witness = tmp/'extent', tmp/'extent.bin'
+    lengths = (1, 6, 127, 128, 255, 256, 257, 4095, 4096)
+    mismatches = 0
+    for size in lengths:
+        data = multi_rx()
+        struct.pack_into('<QQ', data, 64+2*56+32, size, size)
+        path.write_bytes(data)
+        trusted = tmp/f'extent-{size}.bin'
+        report = audit(path, '--emit='+str(trusted))
+        assert check_report(data, report, 16, trusted) == [size+3, 17, 0]
+        original = trusted.read_bytes()
+        off, va, count, digest = list(executable(data))[-1]
+        tail = struct.pack('<QQQ32sBI', off, va, count, digest, 0, size)
+        assert count == size and original.endswith(tail)
+        match = '--manifest='+str(witness)
+        for other in lengths:
+            if other == size:
+                continue
+            for segment, run in ((size, other), (other, size)):
+                changed = struct.pack('<QQQ32sBI', off, va, segment, digest, 0, run)
+                witness.write_bytes(original[:-len(tail)] + changed)
+                audit(path, match, error='manifest-mismatch')
+                mismatches += 1
+        witness.write_bytes(original)
+        assert 'trust=matched' in audit(path, match)[0]
+    assert mismatches == 144
+    print(f'range_mismatches={mismatches}')
+    return mismatches
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -592,6 +626,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 15 + 15*14//2
     rejected += register_manifest(tmp)
+    assert attempts == rejected
+    attempts += 9*8*2
+    rejected += range_manifest(tmp)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
