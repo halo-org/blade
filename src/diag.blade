@@ -649,9 +649,25 @@
         (syntax-error path src i 1 "unterminated string literal"
           "add a closing '\"' before the end of the line"))))
 
+  (fn digit-error
+    (params
+      (path (slice u8))
+      (src (slice u8))
+      (pos u64)
+      (msg (slice u8))
+      (help (slice u8))) u64
+    (uses linux (read path src msg help))
+    (bounds (stack 528) (steps 671088640))
+
+    (body
+      (diag-header-item 3 msg (window src pos 1) "")
+      (diag-span path src pos 1 "unexpected here")
+      (diag-help help)
+      (return 0)))
+
   (fn scan-number (params (path (slice u8)) (src (slice u8)) (i u64) (end u64)) u64
     (uses linux (read path src))
-    (bounds (stack 624) (steps 939524096))
+    (bounds (stack 632) (steps 939524096))
 
     (body
       (let span (- end i))
@@ -678,9 +694,9 @@
               (when hex
                 (body
                   (return
-                    (syntax-error path src j 1 "invalid hexadecimal digit"
+                    (digit-error path src j "invalid hexadecimal digit "
                       "use 0-9, a-f or A-F"))))
-              (return (syntax-error path src j 1 "invalid decimal digit" "use 0-9"))))))
+              (return (digit-error path src j "invalid decimal digit " "use 0-9"))))))
 
       (return end)))
 
@@ -695,7 +711,7 @@
 
   (fn scan-atom (params (path (slice u8)) (src (slice u8)) (pos u64)) u64
     (uses linux (read path src))
-    (bounds (stack 760) (steps 1006632960))
+    (bounds (stack 768) (steps 1006632960))
 
     (body
       (let head (== (at src pos) 40))
@@ -761,7 +777,7 @@
 
   (fn explain-lex (params (path (slice u8)) (src (slice u8))) unit
     (uses linux (read path src))
-    (bounds (stack 824) (steps 1073741824))
+    (bounds (stack 832) (steps 1073741824))
     (spec
       (ensures (explained-lex path src)))
 
@@ -876,6 +892,35 @@
       (when (at has Tok.Close) (body (diag-write " or ')'")))
       (return (finish-line))))
 
+  (fn migration-hint (params (k u32) (expected (slice u32))) bool
+    (uses linux (read expected))
+    (bounds (stack 376) (steps 16384))
+
+    (body
+      (let (mut hint) (type (slice u8) ""))
+      (cond
+        (on (== k Tok.Call)
+          (body
+            (set! hint
+              "call directly with '(f args...)'; discard a result with '(let _ (f args...))'")))
+        (on (== k Tok.Var)
+          (body
+            (set! hint
+              "use '(let (mut x) (type T value))' or '(let (mut x) (type T))'")))
+        (on (== k Tok.Put) (body (set! hint "use '(set! (at buffer index) value)'")))
+        (on (== k Tok.Field)
+          (body
+            (set! hint "use 'record.member' or '(at records index member)'")))
+        (on (== k Tok.Meta)
+          (body
+            (set! hint
+              "write the attribute directly, for example '(ct)' or '(checked-slices)'")))
+        (body
+          (return false)))
+      (write-expected expected)
+      (diag-help hint)
+      (return true)))
+
   (fn explain-parse
     (params (path (slice u8)) (src (slice u8)) (tokens (slice Token)) (count u64)) unit
     (uses linux (read path src tokens))
@@ -936,28 +981,7 @@
             (let text (window src pos size))
             (diag-header-item 3 "syntax error: unexpected " text "")
             (diag-span path src pos size "unexpected here")
-            (when (== t.kind Tok.Call)
-              (body
-                (return
-                  (diag-help
-                    "call directly with '(f args...)'; discard a result with '(let _ (f args...))'"))))
-            (when (== t.kind Tok.Var)
-              (body
-                (return
-                  (diag-help
-                    "use '(let (mut x) (type T value))' or '(let (mut x) (type T))'"))))
-            (when (== t.kind Tok.Put)
-              (body
-                (return (diag-help "use '(set! (at buffer index) value)'"))))
-            (when (== t.kind Tok.Field)
-              (body
-                (return
-                  (diag-help "use 'record.member' or '(at records index member)'"))))
-            (when (== t.kind Tok.Meta)
-              (body
-                (return
-                  (diag-help
-                    "write the attribute directly, for example '(ct)' or '(checked-slices)'"))))
+            (when (migration-hint t.kind expected) (body (return unit)))
             (when
               (or (== t.kind Tok.Name) (or (== t.kind Tok.Head) (< t.kind Tok.Close)))
               (body
@@ -975,6 +999,12 @@
           (diag-secondary path src start (- (+ (u64 ot.start) ot.size) start) label)))
       (write-expected expected)
       (when at-eof (body (return (diag-help "complete the unclosed form shown above"))))
+      (when (== (at tokens idx kind) Tok.Close)
+        (body
+          (return (diag-help "insert the missing input before ')'"))))
+      (when (and (== exp-n 1) (== (at expected 0) Tok.Close))
+        (body
+          (return (diag-help "remove the extra input or close the form before it"))))
       (when (<= (len word) 1) (body (return unit)))
       (let (mut best-dist) (type u64 3))
       (let (mut best-k) (type u32 BadToken))
