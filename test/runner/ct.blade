@@ -431,6 +431,7 @@
       (program (slice u8))
       (swapped (slice u8))
       (expected (slice u8))
+      (dual bool)
       (first bool)) u64
     (uses linux (write s t) (read name gate channels program swapped expected))
     (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
@@ -463,10 +464,10 @@
         (save (path s target) operation)
         (canonical s target))
       (let options (args "--nonfunc" target))
-      (let left (projection-vector name channel "LEFT" left-picks))
-      (let right (projection-vector name channel "RIGHT" right-picks))
-      (let stripe (projection-vector name channel "STRIPE" stripe-picks))
-      (let ramp (projection-vector name channel "RAMP" ramp-picks))
+      (let left (projection-vector name channel "LEFT" left-picks dual))
+      (let right (projection-vector name channel "RIGHT" right-picks dual))
+      (let stripe (projection-vector name channel "STRIPE" stripe-picks dual))
+      (let ramp (projection-vector name channel "RAMP" ramp-picks dual))
       (set! pairs
         (+ pairs (positive-label s t (args options program) left right stripe ramp)))
       (negative-label s t (args options swapped) target)
@@ -504,34 +505,40 @@
       (canonical s control)
       (let program (args relay (args file dispatch)))
       (let swapped (args relay (args control dispatch)))
-      (let n (channel-row s t name gate channels program swapped "" (== count 0)))
+      (let n (channel-row s t name gate channels program swapped "" false (== count 0)))
       (set! pairs (+ pairs n))
       (set! count (+ count 1)))
 
     (need (== count 8) "CT projection count")
     (return pairs))
 
-  (fn handler-matrix ((s (ref Launch)) (t (ref Totals))) u64
+  (fn handler-matrix ((s (ref Launch)) (t (ref Totals)) (dual bool)) u64
     (uses linux (write s t))
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
 
     (let gate (load "test/blade/ct/ct_verify_gate.blade"))
     (let channels (load "test/blade/ct/channels.cases"))
-    (fixtures s "test/blade/ct/windows.sources")
+    (fixtures s
+      (select dual "test/blade/ct/pairs.sources" "test/blade/ct/windows.sources"))
     (let modules
-      "src/std/core/ct.blade src/std/crypto/sha256.blade @/ct_verify_handler.blade")
+      (select dual
+        "src/std/core/ct.blade src/std/crypto/blake2s.blade @/ct_verify_handler.blade @/ct_verify_pair.blade"
+        "src/std/core/ct.blade src/std/crypto/sha256.blade @/ct_verify_handler.blade"))
+    (when dual (canonical s "@/ct_verify_pair.blade"))
     (let windows "@/ct_verify_windows.blade")
     (canonical s windows)
     (canonical s "@/ct_verify_handler.blade")
     (canonical s "@/ct_verify_pick.blade")
     (let swap
       (substitute
-        (load (path s windows)) "(consume value width data)"
-        "(consume width value data)"))
+        (load (path s windows))
+        (select dual "(Publish.finish value width data)" "(consume value width data)")
+        (select dual "(Publish.finish width value data)" "(consume width value data)")))
     (save (path s control) swap)
     (canonical s control)
     (let template (load (path s "@/ct_verify_pick.blade")))
-    (let picks (load "test/blade/ct/picks.cases"))
+    (let picks
+      (load (select dual "test/blade/ct/pairs.cases" "test/blade/ct/picks.cases")))
     (let (mut cases) (Cursor picks))
     (need (== (len (split (ref cases) 64)) 0) "expected @pick and result vectors")
     (let (mut count) (type u64 0))
@@ -551,11 +558,12 @@
       (let program (args modules (args file windows)))
       (let swapped (args modules (args file control)))
       (let n
-        (channel-row s t name gate channels program swapped header.data (== count 0)))
+        (channel-row s t name gate channels program swapped header.data dual
+          (== count 0)))
       (set! pairs (+ pairs n))
       (set! count (+ count 1)))
 
-    (need (== count 11) "CT handler count")
+    (need (== count (select dual 13 11)) "CT handler count")
     (return pairs))
 
   (fn ct-suite ((s (ref Launch))) unit
@@ -592,17 +600,24 @@
         (== t.rejected 488)
         (== t.refused 442)
         (== projected 9120)) "CT projection coverage")
-    (let handled (handler-matrix s t))
+    (let handled (handler-matrix s t false))
     (need
       (and
         (== t.verified 1200)
         (== t.rejected 708)
         (== t.refused 662)
         (== handled 12540)) "CT handler coverage")
+    (let paired (handler-matrix s t true))
+    (need
+      (and
+        (== t.verified 1720)
+        (== t.rejected 968)
+        (== t.refused 922)
+        (== paired 14820)) "CT paired handler coverage")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
     (metric " ct_rejected_builds=" t.refused)
-    (metric " ct_label_trace_pairs=" (+ (+ pairs extra) (+ projected handled)))
+    (metric " ct_label_trace_pairs=" (+ (+ pairs extra) (+ projected handled paired)))
     (let _ (write 1 "\n"))
     (return unit)))
