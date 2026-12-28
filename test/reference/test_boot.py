@@ -165,6 +165,32 @@ def frame_arithmetic(vm, directory):
     assert grown.read_bytes() == image.read_bytes()
 
 
+def shared_returns(vm, directory):
+    source, image = directory / 'returns.blade', directory / 'returns'
+
+    def check(body, status, suffix):
+        source.write_text(f"""(module Returns (export main) (import)
+            (fn choose ((x u64)) u64 (uses) (bounds (stack 256) (steps 1024))
+              {body})
+            (fn main () u64 (uses) (bounds (stack 512) (steps 8192))
+              (return (+ (choose 0) (choose 1) (choose 2)))))""")
+        compile_program(vm, [source], image)
+        assert image.read_bytes().endswith(bytes.fromhex(suffix))
+        assert run(image, status=status) == b''
+
+    # Both sites move twice. The inner jump reuses XOR and the outer
+    # one must preserve 7 in RAX by landing directly on LEAVE.
+    check("""(when (< x 2) (when (== x 0) (return 0)) (return 0))
+             (return 7)""", 7, '31 c0 c9 c2 08 00 eb f8 31 c0 b0 07 eb f4')
+    # An open conditional separates the first two epilogues. Do not
+    # jump across it while the conditional could still shorten.
+    check("""(when (== x 0) (return 42)) (when (== x 1) (return 7))
+             (return 0)""", 49, '31 c0 b0 07 c9 c2 08 00 31 c0 eb f8')
+    # A six-byte zero return plus sixty two-byte literals reaches -128.
+    for n, suffix in [(60, 'eb 80'), (61, '31 c0 c9 c2 08 00')]:
+        check('(when (== x 0) (return 0)) ' + '(let _ 0) ' * n + '(return 0)', 0, suffix)
+
+
 def main(directory):
     vm = build(directory)
     read_exe(vm)
@@ -186,6 +212,7 @@ def main(directory):
     native(images, directory)
     guards(vm, directory)
     shared_guards(vm, directory)
+    shared_returns(vm, directory)
     frame_arithmetic(vm, directory)
     windows = directory / 'windows.blade'
     windows.write_text(WINDOW_SOURCE)
