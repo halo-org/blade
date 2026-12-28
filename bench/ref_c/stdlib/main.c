@@ -193,5 +193,6 @@ int main(void) {
     bench_numbers();
     bench_draws();
     bench_sequences();
+    bench_octets();
     return fflush(stdout) != 0;
 }
