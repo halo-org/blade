@@ -61,7 +61,7 @@ def negatives():
     yield function('(match n (case (or A 1) 0))')
     yield function('(match n (case (or A (Some x)) 0))')
     yield module('(fn f (params ((x y))) u64 (body x))')
-    for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x u64) x)', '(fn () x y)',
+    for bad in ['(fn x)', '(fn ((x)) 0)', '(fn (x (y u64)) x)', '(fn () x y)',
                 '(fn ((x u64)))', '(fn name (params) true)', '(())']:
         yield function(bad)
     yield module('(ct)')
@@ -157,6 +157,8 @@ def positives():
     yield module('(fn f (params ((x y) Pair) (((a _) (_ d)) Box)) u64 (body (+ a d x y)))')
     yield function('(fn zero () 0) (fn above ((x u8)) (> x 5)) (return (zero))')
     yield function('(fold n 0 (fn ((a u64) (x u8)) (+ a (u64 x))))')
+    yield function('(fold n 0 (fn (a x) (+ a (u64 x))))')
+    yield function('(fn large (r) (> r.id n)) (large n)')
     yield function('(fn f (  (x u64) ) (spec (ensures (== result x))) x) (f n)')
     yield module('(fn f (params) u64 (ct) (intrinsic sha256-block) (body 0))')
     yield module('(fn f (params) u64 (stack-fuel 1) (body 0))')
