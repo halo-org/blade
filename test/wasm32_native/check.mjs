@@ -596,3 +596,31 @@ for (const middle of ['', '(set! z 9)', '(store32 0 8 z)', '(set! x (+ x 1))',
     }
 }
 console.log('copy_barriers=80');
+
+// A deferred computation must not move a possible trap beyond the store.
+// A retained value must not hide a change to its inputs, even for a load
+// using both a base and a mutable index.
+for (const op of ['/', '%']) {
+    const {run, memory} = example('unsafe-divisor', linearProgram(
+        '(let x (' + op + ' p (- p 3))) (store32 0 0 19) (return (- (load32 0 0) x))'));
+    const data = new Uint32Array(memory.buffer);
+    data[0] = 42;
+    assert.throws(() => run(3), WebAssembly.RuntimeError);
+    assert.equal(data[0], 42);
+    assert.equal(run(5), op === '/' ? 17 : 18);
+    assert.equal(data[0], 19);
+}
+const address = example('index-change', linearProgram(
+    '(let (mut i) (type u32 (load32 p 0))) (let x (load32 (+ p (<< i 2)) 0)) ' +
+    '(set! i (+ i 1)) (store32 p 0 i) (return (- (load32 (+ p (<< i 2)) 0) x))'));
+const cells = new Uint32Array(address.memory.buffer);
+cells.set([1, 7, 29]);
+assert.equal(address.run(0), 22);
+assert.equal(cells[0], 2);
+cells[0] = cells.length;
+assert.throws(() => address.run(0), WebAssembly.RuntimeError);
+assert.equal(cells[0], cells.length);
+cells[0] = cells.length - 1;
+assert.throws(() => address.run(0), WebAssembly.RuntimeError);
+assert.equal(cells[0], cells.length);
+console.log('value_barriers=7');

@@ -1056,3 +1056,80 @@ for (const [before, after] of [
     assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
 }
 console.log(JSON.stringify({relayCases, relayTraps, relayRejections: 6}));
+
+// Close over both base and index when moving an address expression. The
+// second pair holds left under an independent load and total under a guard.
+// Subtraction, an intervening store and a conditional reassignment are barriers.
+const valueSource = readFileSync(fixture('values.blade'), 'utf8');
+let valueCases = 0, valueTraps = 0;
+for (const [name, source] of [
+    ['values', valueSource],
+    ['self-assignment', valueSource.replace('(let total (+ key left))',
+        '(let (mut total) (type u32 (+ key left)))').replace('(store32 out 8 total)',
+        '(set! total total) (store32 out 8 total)')],
+    ['difference', valueSource.replace('(+ key left)', '(- key left)')],
+    ['alias-store', valueSource.replace('(let x', '(store32 out 0 n) (let x')],
+    ['update-total', valueSource.replace('(let total (+ key left))',
+        '(let (mut total) (type u32 (+ key left)))').replace('(store32 out 4 right)',
+        '(store32 out 4 right) (set! total (^ total n))')],
+]) {
+    if (name !== 'values') assert.notEqual(source, valueSource);
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, source);
+    const {host, memory, run, bytes} = portable(file, name, false, true);
+    if (name === 'values') assert(bytes <= 219, 'scheduled expressions grew');
+    if (name === 'self-assignment')
+        assert.deepEqual(readFileSync(join(dir, name + '.wasm')), readFileSync(join(dir, 'values.wasm')));
+    const mem = Buffer.from(memory.buffer);
+    for (const [p, out] of [[5, 101], [127, 130], [1023, 1023], [131056, 131052]]) {
+        for (const seed of edges) {
+            for (const n of [0, 1, 2, 3, 9, 0x80000000, 0xffffffff]) {
+                const data = wire(seed, ~seed, 17 + seed, n ^ seed);
+                const input = Buffer.concat([wire(p, n, out, 16, out, 12), data]);
+                mem.fill(0);
+                data.copy(mem, p);
+                const expected = Buffer.from(mem);
+                const table = i => expected.readUInt32LE(p + (i & 3) * 4);
+                const a = table(n + 1), b = table(n + 2);
+                if (name === 'alias-store') expected.writeUInt32LE(n, out);
+                const x = table(a), y = table(b);
+                if (x !== (a & 1) && y !== (b & 1)) expected.writeUInt32LE((x + y) >>> 0, out);
+                const key = table(0), left = table(key), right = table(1);
+                let total = name === 'difference' ? key - left : key + left;
+                if (left > 17) {
+                    expected.writeUInt32LE(right, out + 4);
+                    if (name === 'update-total') total ^= n;
+                }
+                if (left > 17 && n === 9) {
+                    compare(host, input, Buffer.alloc(0), 65);
+                    assert.throws(() => run(p, n, out), WebAssembly.RuntimeError);
+                    ++valueTraps;
+                } else {
+                    expected.writeUInt32LE(total >>> 0, out + 8);
+                    const answer = (total + right) ^ x ^ y;
+                    compare(host, input, Buffer.concat([wire(answer), expected.subarray(out, out + 12)]));
+                    assert.equal(run(p, n, out), answer, name);
+                    ++valueCases;
+                }
+                assert.deepEqual(mem, expected, name + ': memory through guard');
+            }
+        }
+    }
+}
+assert.deepEqual([valueCases, valueTraps], [983, 137]);
+const valueHex = readFileSync(join(dir, 'values.wasm')).toString('hex');
+execFileSync(validator, [join(dir, 'values.wasm')]);
+for (const [before, after] of [
+    ['2204410371', '2104410371'], // consume the table index before the mask
+    ['2206200441', '227e200441'], // missing deferred destination
+    ['210920076a', '2109200792'], // non-integer operation after the swapped operands
+    ['220a200841', '210a200841'], // no value below the guard at the final add
+    ['470d00000b', '470d02000b'], // skip beyond the guard and function
+]) {
+    assert.equal(valueHex.split(before).length, 2);
+    const blob = Buffer.from(valueHex.replace(before, after), 'hex');
+    assert.equal(WebAssembly.validate(blob), false, before);
+    writeFileSync(moduleFile, blob);
+    assert.equal(spawnSync(validator, [moduleFile]).status, 1, before);
+}
+console.log(JSON.stringify({valueCases, valueTraps, valueRejections: 5}));
