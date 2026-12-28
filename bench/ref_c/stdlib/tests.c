@@ -6,6 +6,7 @@
 #include "state.h"
 #include "numbers.h"
 #include "draws.h"
+#include "sequences.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -420,6 +421,17 @@ static void draws_cases(void) {
     check(draw_slice(&state, out, 1, 1) == 1 && out[1] == 42, "generated slice boundary");
 }
 
+static void sequences_cases(void) {
+    uint32_t data[] = {6, 4, 4, 2}, out[4] = {0};
+    check(seq_rank(data, 4, 4) == 1 && seq_rank(data, 4, 3) == 3, "descending lower bound");
+    check(seq_find(data, 4, 4, 0) == 1 && seq_find(data, 4, 4, 1) == 2, "first and last");
+    check(!seq_any(data, 0, 6) && seq_all(data, 0, 0), "empty quantifiers");
+    check(seq_extreme(data, 4, 4, 0) == 1, "first tied minimum");
+    check(seq_filter(data, 4, out, 5) == 3 && !memcmp(out, data+1, 3*sizeof *out),
+          "stable filter");
+    check(seq_indexed(data, 4, 1) == 19 && seq_select(data, 4, 1, 5) == 11, "sequence folds");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -440,4 +452,5 @@ void test_kernels(void) {
     profile_cases();
     numbers_cases();
     draws_cases();
+    sequences_cases();
 }
