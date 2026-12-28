@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 178 workloads once without pinning or printing
+The first command checks 189 workloads once without pinning or printing
 times. The second also measures performance on CPU 5 using `taskset`. Set
 `CPU` to another allowed CPU number if needed. Pinning must succeed.
 
@@ -56,6 +56,7 @@ on fixed inputs from collapsing into one operation.
 | [elections](elections.blade) | Raft elections, delayed replies, log catch-up, replacement of uncommitted entries and rejection of conflicting commits |
 | [numbers](numbers.blade) | Integer parsing, overflow boundaries, formatting, short buffers and round trips |
 | [draws](draws.blade) | Seeded generation of integers, byte slices, sorted samples, actions and chunk plans |
+| [sequences](sequences.blade) | Sequence searches, predicates, extrema, folds, mapping, filtering and ordering |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
