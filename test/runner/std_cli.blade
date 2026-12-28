@@ -486,6 +486,98 @@
     (need (== count (newlines allowed)) "stale record allowlist")
     count)
 
+  (fn diamond ((s (ref Launch)) (cc (slice u8)) (override (slice u8))) u64
+    (uses linux (write s) (read cc override))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let left "std files/entry/left branch")
+    (let right "std files/entry/right branch")
+    (let common "std files/entry/shared file")
+    (let root
+      "(module Diamond (export main) (import $1) (fn main () u64 (bounds (stack 1024) (steps 1024)) (spec (ensures (== result 42))) (return (+ (left) (right)))))")
+    (let branch
+      "(module $1 (export $2) (import Common) (fn $2 () u64 (bounds (stack 128) (steps 64)) (spec (ensures (== result $3))) (return (leaf $4))))")
+    (save left (formatted branch "Left|left|9|8"))
+    (save right (formatted branch "Right|right|33|32"))
+    (let shared
+      "(module Common (export leaf) (import) (fn leaf ((x u64)) u64 (bounds (stack 64) (steps 5)) (spec (requires (<= x 32)) (ensures (== result (+ x 1)))) (return (+ x 1))))")
+    (save "supplied" shared)
+    (let std (args "--std-dir" (args override "diamond")))
+    (let compile "build --nonfunc")
+    (let auto (args compile std))
+    (let (mut orders) (Cursor "012 021 102 120 201 210"))
+    (let (mut checks) (type u64 0))
+    (while (> (len orders.data) 0)
+      (decreases (len orders.data))
+      (let order (next-item (ref orders)))
+      (let (mut catalog) (type (slice u8) "(module Std (export) (import)"))
+      (for i 0 3
+        (let id (at order i))
+        (let row
+          (cond
+            (on (== id 48) "(source Left \"entry/left branch\")")
+            (on (== id 49) "(source Right \"entry/right branch\")")
+            "(source Common \"entry/shared file\")"))
+        (set! catalog (args catalog row)))
+
+      (save "std files/catalog" (join catalog ")\n"))
+      (for reverse 0 2
+        (let forward (== reverse 0))
+        (let names (select forward "Left Right" "Right Left"))
+        (let paths
+          (args
+            (argument (select forward left right))
+            (argument (select forward right left))))
+        (let explicit (args "diamond" (args paths "supplied")))
+        (save "diamond" (formatted root names))
+        (save common shared)
+        (build-image s (args cc (args compile explicit)) "explicit")
+        (build-image s (args cc auto) "auto")
+        (same-file s "explicit" "auto")
+        (execute s (args cc "verify auto") 0)
+        (execute s "./auto" 42)
+        (let audit (args cc "audit --status"))
+        (execute s (args audit explicit) 0)
+        (let report (snapshot s.output))
+        (execute s (args audit std) 0)
+        (require s
+          (and
+            (same report s.output)
+            (== (exact-count report "export fn Common.leaf") 1)
+            (exact-line report
+              "proved_clauses=5 unproved_clauses=0 unproved_export_clauses=0 unproved_bounds=8"))
+          names)
+        (set! checks (+ checks 4))
+        (for failure 0 4
+          (let altered
+            (cond
+              (on (== failure 0) (changed shared "(steps 5)" "(steps 4)"))
+              (on (== failure 1) (changed shared "(return (+ x 1))" "(return x)"))
+              (on (== failure 2) (changed shared "(import)" "(import Left)"))
+              (changed shared "(module Common" "(module Other")))
+          (let code
+            (cond
+              (on (== failure 0) (u64 53))
+              (on (== failure 1) (u64 6))
+              (on (== failure 2) (u64 4))
+              (u64 3)))
+          (let why
+            (cond
+              (on (== failure 0) "steps budget: leaf")
+              (on (== failure 1) "Unproved VC: ensures leaf:")
+              (on (== failure 2) "cyclic module imports detected")
+              "wrong standard module in"))
+          (save common altered)
+          (expect s cc (args auto "-o image") code)
+          (require s (and (== (len s.output) 0) (has s.errors why)) why)
+          (build-image s (args cc (args auto "supplied")) "recovered")
+          (execute s "./recovered" 42)
+          (need (same altered (load common)) common)
+          (set! checks (+ checks 2)))))
+
+    (need (== checks 144) "diamond discovery coverage")
+    (return checks))
+
   (fn run-std_cli ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -497,6 +589,7 @@
     (let table (load "test/runner/std_cli.cases"))
     (let apps (load "test/runner/examples.cases"))
     (let base s.directory)
+    (let (mut diamonds) (type u64 0))
     (let (mut checks) (type u64 0))
     (for i 0 2
       (let compiler (select (== i 0) "blade1" "blade_rel"))
@@ -524,8 +617,9 @@
       (set! checks (+ checks (phase s cc cases "unrelated")))
       (set! checks (+ checks (help-example s cc)))
       (set! checks (+ checks (cache-tests s cc files)))
+      (set! diamonds (+ diamonds (diamond s cc override)))
       (enter root)
       (set! s.directory base))
 
     (need (>= checks 220) "std discovery controls")
-    (return (report-counts "std_cli_checks" (+ checks records) true))))
+    (return (report-counts "std_cli_checks" (+ checks records diamonds) true))))
