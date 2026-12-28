@@ -420,7 +420,7 @@ def query_cases(compiler, files):
         'affected Seq.count-if (module App (export main)) (module Gauge (export score)) '
         '(module Seq (export count-if))',
         'why-unproved Gauge.score',
-        'why-unproved App.main (ensures no-replayable-proof (known-score result))',
+        'why-unproved App.main (ensures (uninterpreted-predicate known-score) (known-score result))',
         'why-unproved Seq.count-if (not-verified template)',
     ]
     for query in queries:

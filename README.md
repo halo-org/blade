@@ -376,7 +376,8 @@ build/blade_rel inspect --why-slow App.app --std=LinuxHost examples/wc.blade
 - `--why-unproved` reports `open-effect` here because `Console` has no handler.
   Supply `--std=LinuxHost` to include it. For a `disjoint` requirement,
   `needs-mut-ref` means a write through a shared reference does not prove
-  exclusive access.
+  exclusive access. Each gap lists the clause kind, reason and expression
+  (showing only unproved conjuncts, such as `uninterpreted-predicate`).
 - `--why-slow` needs a complete program. It checks the native image without
   writing it. It reports generated code, stack peaks, vector paths and
   loops, not timings. A guarded path depends on CPU features at run time.
