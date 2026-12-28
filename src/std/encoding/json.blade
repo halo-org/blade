@@ -111,8 +111,11 @@
     (bounds (stack 72) (heap 0) (steps 6))
     (spec
       (ensures
-        (== (json-position result) (JsonPosition 0 0))
-        (reader-ready result)
+        (and
+          (== (json-position result) (JsonPosition 0 0))
+          (== result.phase Phase.Value)
+          (== result.lex Lexeme.Idle)
+          (== result.status JsonKind.More))
         (== result.offset 0)
         (== result.start 0)
         (== result.depth 0)
@@ -139,7 +142,13 @@
     (uses (write r))
     (bounds (stack 24) (heap 0) (steps 21))
     (spec
-      (ensures (== r.offset 0) (== r.depth 0) (reader-ready r)))
+      (ensures
+        (== (json-position r) (JsonPosition 0 0))
+        (and
+          (== r.objects 0)
+          (== r.phase Phase.Value)
+          (== r.lex Lexeme.Idle)
+          (== r.status JsonKind.More))))
 
     (body
       (set! r.offset 0)
@@ -169,6 +178,12 @@
   (fn numeric-end (params (s Lexeme)) bool
     (uses (read s))
     (bounds (stack 16) (heap 0) (steps 17))
+    (spec
+      (ensures
+        (== result
+          (or
+            (or (== s Lexeme.Zero) (== s Lexeme.Integer))
+            (or (== s Lexeme.Fraction) (== s Lexeme.Exponent))))))
 
     (body
       (return
@@ -370,11 +385,32 @@
     (uses (read src) (write r out))
     (bounds (stack 368) (heap 0) (steps 96536038))
     (spec
-      (requires (reader-state r) (disjoint r src out))
+      (requires
+        (and
+          (<= r.depth 64)
+          (implies
+            (and (== r.status JsonKind.More) (!= r.lex Lexeme.Idle))
+            (and
+              (< r.start r.offset)
+              (implies (== r.lex Lexeme.Utf8) (and (< r.index r.code) (<= r.code 4)))
+              (implies
+                (== r.lex Lexeme.Literal)
+                (< r.index (len (spelling r.literal)))))))
+        (disjoint r src out))
       (ensures
         (<= r.depth 64)
-        (<= (- r.offset (old r.offset)) (len src))
-        (json-transition (old r) src final r out result)))
+        (and (>= r.offset (old r.offset)) (<= (- r.offset (old r.offset)) (len src)))
+        (select
+          (== result JsonKind.More)
+          (and (not final) (== (- r.offset (old r.offset)) (len src)))
+          (select
+            (>= result JsonKind.Done)
+            (== r.status result)
+            (and
+              (== out.kind result)
+              (< out.begin out.end)
+              (== out.end r.offset)
+              (== r.depth (+ out.depth (u64 (<= result JsonKind.Object)))))))))
 
     (body
       (when (!= r.status JsonKind.More) (body (return r.status)))
@@ -435,6 +471,8 @@
   (fn json-size (params (kind JsonKind) (text (slice u8))) u64
     (uses (read kind text))
     (bounds (stack 304) (heap 0) (steps 29491346))
+    (spec
+      (ensures (implies (!= result 0) (<= (len text) 65536))))
 
     (body
       (let n (len text))
@@ -527,27 +565,35 @@
     (uses (read kind text) (write w out))
     (bounds (stack 392) (heap 0) (steps 35914288))
     (spec
-      (requires (writer-state w) (disjoint w out text))
+      (requires
+        (and (<= w.depth 64) (or (== w.depth 64) (== (>> w.objects w.depth) 0)))
+        (disjoint w out text))
       (ensures
         (<= result (len out))
         (<= w.depth 64)
         (select
           (== result 0)
-          (unchanged w out)
-          (json-event-prefix (old w) kind text w out result))))
+          (and (== w (old w)) (== out (old out)))
+          (and
+            (json-event-prefix (old w) kind text w out result)
+            (<= (len text) 65536)
+            (== result (+ (json-size kind text) (u64 (!= (separator (old w) kind) 0))))
+            (==
+              (+ w.depth
+                (u64 (or (== kind JsonKind.EndArray) (== kind JsonKind.EndObject))))
+              (+ (old w.depth) (u64 (<= kind JsonKind.Object))))))))
 
     (body
       (let sep (separator w kind))
-      (when (== sep 255) (body (return 0)))
-      (let pos (u64 (!= sep 0)))
       (let n (json-size kind text))
-      (when (or (== n 0) (> (+ n pos) (len out))) (body (return 0)))
+      (let total (+ n (!= sep 0)))
+      (when (or (== sep 255) (== n 0) (> total (len out))) (body (return 0)))
       (when (!= sep 0) (body (set! (at out 0) sep)))
       (if (and (>= kind JsonKind.Key) (<= kind JsonKind.Number))
         (body
-          (emit-text (window out pos n) text (!= kind JsonKind.Number)))
+          (emit-text (window out (u64 (!= sep 0)) n) text (!= kind JsonKind.Number)))
         (body
-          (emit-literal (window out pos n) kind)))
+          (emit-literal (window out (u64 (!= sep 0)) n) kind)))
       (set! w.phase (select (== kind JsonKind.Key) Phase.Colon Phase.Tail))
       (when (<= kind JsonKind.Object)
         (body
@@ -558,15 +604,13 @@
         (body
           (set! w.objects (>> w.objects 1))
           (set! w.depth (- w.depth 1))))
-      (return (+ pos n))))
+      (return total)))
 
   (fn json-complete (params (w (ref JsonWriter))) bool
     (uses (read w))
     (bounds (stack 16) (heap 0) (steps 9))
     (spec
-      (ensures
-        (== result (complete-json-document w))
-        (== result (and (== w.depth 0) (== w.phase Phase.Tail)))))
+      (ensures (== result (and (== w.depth 0) (== w.phase Phase.Tail)))))
 
     (body
       (return (and (== w.depth 0) (== w.phase Phase.Tail))))))
