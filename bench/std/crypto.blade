@@ -1,0 +1,158 @@
+(module CryptoBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Sha256 ChaCha20 Blake2s Checksum Compress)
+
+  (fn mix (params (hash u64) (word u64)) u64
+
+    (body
+      (* (^ hash word) 1099511628211)))
+
+  (fn report
+    (params (name (slice u8)) (passes u64) (start u64) (hash u64) (expected u64)) unit
+    (uses linux (read name))
+
+    (body
+      (let stop (linux-ns))
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (let ns (- stop start))
+      (assert (== hash expected))
+      (assert (write-str 1 "(workload "))
+      (assert (write-str 1 name))
+      (assert (write-str 1 " (checksum 0x"))
+      (assert (write-hex 1 hash))
+      (assert (write-str 1 ") (elapsed-ns "))
+      (assert (write-u64 1 ns))
+      (assert (write-str 1 ") (bytes-per-second "))
+      (assert (write-u64 1 (/ (* (* passes 16384) 1000000000) ns)))
+      (assert (write-line 1 "))"))
+      unit))
+
+  (fn lz (params (data (array u8 16384)) (repetitive bool)) unit
+    (uses linux (read data))
+
+    (body
+      (let (mut packed) (type (array u8 16514)))
+      (let (mut unpacked) (type (array u8 16384)))
+      (let (mut hash) (type u64 0))
+      (let start (linux-ns))
+      (for i 0 64
+        (body
+          (let res (compress-block data packed))
+          (assert (== res.status BlockStatus.Ok))
+          (set! hash (mix hash (+ res.size (at packed (% (* i 251) res.size)))))))
+
+      (report
+        (select repetitive "pack-repeated" "pack-random") 64 start hash
+        (select repetitive 0x8cf3648201c432eb 0x72d34714f90fe5b1))
+      (let encoded (compress-block data packed))
+      (assert (== encoded.status BlockStatus.Ok))
+      (let bytes (window packed 0 encoded.size))
+      (set! hash 0)
+      (let again (linux-ns))
+      (for i 0 128
+        (body
+          (let res (decompress-block bytes unpacked))
+          (assert (== res.status BlockStatus.Ok))
+          (set! hash (mix hash (+ res.size (at unpacked (* i 127)))))))
+
+      (report
+        (select repetitive "unpack-repeated" "unpack-random") 128 again hash
+        (select repetitive 0xf3f71f84cac0bc 0x249ec9ccded64f73))
+      (assert (equal-bytes data unpacked))
+      unit))
+
+  (fn stream
+    (params
+      (key (slice u8))
+      (nonce (slice u8))
+      (data (slice u8))
+      (cipher (mut-slice u8))) bool
+    (ct)
+    (uses (read key nonce data) (write cipher))
+
+    (body
+      (return (chacha20-xor key 1 nonce data cipher))))
+
+  (fn main (params) u64
+    (uses linux)
+
+    (body
+      (let (mut data) (type (array u8 16384)))
+      (let (mut out) (type (array u8 32)))
+      (let (mut key) (type (array u8 32)))
+      (let (mut nonce) (type (array u8 12)))
+      (let (mut mac) (type (array u8 16)))
+      (let (mut cipher) (type (array u8 16384)))
+      (let (mut seed) (type u64 42))
+      (for i 0 16384
+        (body
+          (set! seed (+ (* seed 1664525) 1013904223))
+          (set! (at data i) (u8 (>> seed 24)))))
+
+      (let (mut hash) (type u64 0))
+      (let sha (linux-ns))
+      (for i 0 32
+        (body
+          (set! (at data 0) (u8 i))
+          (digest data out)
+          (set! hash (mix hash (at out i)))))
+
+      (report "sha256" 32 sha hash 0xe61f45c7af40637a)
+      (set! hash 0)
+      (let blake (linux-ns))
+      (for i 0 32
+        (body
+          (set! (at data 0) (u8 i))
+          (assert (blake2s key data out))
+          (set! hash (mix hash (at out i)))))
+
+      (report "blake2s" 32 blake hash 0x1c2068582d49b50e)
+      (set! hash 0)
+      (let encrypted (linux-ns))
+      (for i 0 32
+        (body
+          (set! (at nonce 0) (u8 (+ i 32)))
+          (assert (stream key nonce data cipher))
+          (set! hash (mix hash (at cipher (* i 511))))))
+
+      (report "chacha20" 32 encrypted hash 0x6b511a4784e2d141)
+      (set! hash 0)
+      (let seal (linux-ns))
+      (for i 0 32
+        (body
+          (set! (at nonce 0) (u8 i))
+          (assert (aead-seal key nonce "test" data cipher mac))
+          (set! hash (mix hash (at mac (& i 15))))))
+
+      (report "chacha20-poly1305" 32 seal hash 0x75ca60b37e35061)
+      (set! hash 0)
+      (let ieee (linux-ns))
+      (for i 0 128
+        (body
+          (set! (at data 0) (u8 i))
+          (set! hash (mix hash (crc32 data)))))
+
+      (report "crc32" 128 ieee hash 0x533922c4563b3480)
+      (set! hash 0)
+      (let castagnoli (linux-ns))
+      (for i 0 128
+        (body
+          (set! (at data 0) (u8 i))
+          (set! hash (mix hash (crc32c data)))))
+
+      (report "crc32c" 128 castagnoli hash 0xaa206fcaf60e8a80)
+      (set! hash 0)
+      (let fnv (linux-ns))
+      (for i 0 256
+        (body
+          (set! (at data 0) (u8 i))
+          (set! hash (mix hash (fnv1a64 data)))))
+
+      (report "fnv1a64" 256 fnv hash 0xfef8e5ac0e986000)
+      (lz data false)
+      (for i 257 16384
+        (body
+          (set! (at data i) (at data (% i 257)))))
+
+      (lz data true)
+      0)))
