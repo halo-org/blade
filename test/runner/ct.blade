@@ -1,6 +1,6 @@
 (module CtCases
   (export ct-suite)
-  (import Process NativeTest Fixtures LibraryCases CryptoCases CryptoTrace)
+  (import Process NativeTest Fixtures Workspace LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
 
@@ -422,9 +422,62 @@
     (need (== (at row end) 10) site)
     (return (substitute source site (window row 0 end))))
 
+  (fn channel-row
+    ((s (ref Launch))
+      (t (ref Totals))
+      (name (slice u8))
+      (gate (slice u8))
+      (channels (slice u8))
+      (program (slice u8))
+      (swapped (slice u8))
+      (expected (slice u8))
+      (first bool)) u64
+    (uses linux (write s t) (read name gate channels program swapped expected))
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut header) (Cursor expected))
+    (let left-picks (hex-bytes (next-item (ref header))))
+    (let right-picks (hex-bytes (next-item (ref header))))
+    (let stripe-picks (hex-bytes (next-item (ref header))))
+    (let ramp-picks (hex-bytes (next-item (ref header))))
+    (need (== (len header.data) 0) name)
+    (when (> (len expected) 0)
+      (need
+        (and
+          (> (len left-picks) 0)
+          (> (len right-picks) 0)
+          (> (len stripe-picks) 0)
+          (> (len ramp-picks) 0)) name))
+    (let (mut pairs) (type u64 0))
+    (let (mut ops) (Cursor channels))
+    (need (== (len (split (ref ops) 64)) 0) "expected @channel")
+    (let (mut cells) (type u64 0))
+    (while (> (len ops.data) 0)
+      (decreases (len ops.data))
+      (let (mut body) (Cursor (split (ref ops) 64)))
+      (let channel (split (ref body) 10))
+      (need (== (exact-count channels (join "@" channel)) 1) channel)
+      (let target (join (join "@/gate-" channel) ".blade"))
+      (when first
+        (let operation (variant body.data gate "    (return (+ value limit))"))
+        (save (path s target) operation)
+        (canonical s target))
+      (let options (args "--nonfunc" target))
+      (let left (projection-vector name channel "LEFT" left-picks))
+      (let right (projection-vector name channel "RIGHT" right-picks))
+      (let stripe (projection-vector name channel "STRIPE" stripe-picks))
+      (let ramp (projection-vector name channel "RAMP" ramp-picks))
+      (set! pairs
+        (+ pairs (positive-label s t (args options program) left right stripe ramp)))
+      (negative-label s t (args options swapped) target)
+      (set! cells (+ cells 1)))
+
+    (need (== cells 10) name)
+    (return pairs))
+
   (fn projection-matrix ((s (ref Launch)) (t (ref Totals))) u64
     (uses linux (write s t))
-    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
 
     (let gate (load "test/blade/ct/ct_verify_gate.blade"))
     (let relay "test/blade/ct/ct_verify_relay.blade")
@@ -449,33 +502,60 @@
         (substitute source "(relay value width input)" "(relay width value input)"))
       (save (path s control) swap)
       (canonical s control)
-      (let (mut ops) (Cursor channels))
-      (need (== (len (split (ref ops) 64)) 0) "expected @channel")
-      (let (mut cells) (type u64 0))
-      (while (> (len ops.data) 0)
-        (decreases (len ops.data))
-        (let (mut body) (Cursor (split (ref ops) 64)))
-        (let channel (split (ref body) 10))
-        (need (== (exact-count channels (join "@" channel)) 1) channel)
-        (let target (join (join "@/gate-" channel) ".blade"))
-        (when (== count 0)
-          (let operation (variant body.data gate "    (return (+ value limit))"))
-          (save (path s target) operation)
-          (canonical s target))
-        (let options (args "--nonfunc" (args target relay)))
-        (let left (projection-vector name channel "LEFT"))
-        (let right (projection-vector name channel "RIGHT"))
-        (let stripe (projection-vector name channel "STRIPE"))
-        (let ramp (projection-vector name channel "RAMP"))
-        (let program (args options (args file dispatch)))
-        (set! pairs (+ pairs (positive-label s t program left right stripe ramp)))
-        (negative-label s t (args options (args control dispatch)) target)
-        (set! cells (+ cells 1)))
-
-      (need (== cells 10) name)
+      (let program (args relay (args file dispatch)))
+      (let swapped (args relay (args control dispatch)))
+      (let n (channel-row s t name gate channels program swapped "" (== count 0)))
+      (set! pairs (+ pairs n))
       (set! count (+ count 1)))
 
     (need (== count 8) "CT projection count")
+    (return pairs))
+
+  (fn handler-matrix ((s (ref Launch)) (t (ref Totals))) u64
+    (uses linux (write s t))
+    (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
+
+    (let gate (load "test/blade/ct/ct_verify_gate.blade"))
+    (let channels (load "test/blade/ct/channels.cases"))
+    (fixtures s "test/blade/ct/windows.sources")
+    (let modules
+      "src/std/core/ct.blade src/std/crypto/sha256.blade @/ct_verify_handler.blade")
+    (let windows "@/ct_verify_windows.blade")
+    (canonical s windows)
+    (canonical s "@/ct_verify_handler.blade")
+    (canonical s "@/ct_verify_pick.blade")
+    (let swap
+      (substitute
+        (load (path s windows)) "(consume value width data)"
+        "(consume width value data)"))
+    (save (path s control) swap)
+    (canonical s control)
+    (let template (load (path s "@/ct_verify_pick.blade")))
+    (let picks (load "test/blade/ct/picks.cases"))
+    (let (mut cases) (Cursor picks))
+    (need (== (len (split (ref cases) 64)) 0) "expected @pick and result vectors")
+    (let (mut count) (type u64 0))
+    (let (mut pairs) (type u64 0))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (Cursor (split (ref cases) 64)))
+      (let (mut header) (Cursor (split (ref row) 10)))
+      (let name (next-item (ref header)))
+      (need (== (prefix-lines picks (join (join "@" name) " ")) 1) name)
+      (need (> (len header.data) 0) name)
+      (let file (join (join "@/pick-" name) ".blade"))
+      (save
+        (path s file)
+        (variant row.data template "    (return (ct_select_u64 (& x 1) y x))"))
+      (canonical s file)
+      (let program (args modules (args file windows)))
+      (let swapped (args modules (args file control)))
+      (let n
+        (channel-row s t name gate channels program swapped header.data (== count 0)))
+      (set! pairs (+ pairs n))
+      (set! count (+ count 1)))
+
+    (need (== count 11) "CT handler count")
     (return pairs))
 
   (fn ct-suite ((s (ref Launch))) unit
@@ -512,10 +592,17 @@
         (== t.rejected 488)
         (== t.refused 442)
         (== projected 9120)) "CT projection coverage")
+    (let handled (handler-matrix s t))
+    (need
+      (and
+        (== t.verified 1200)
+        (== t.rejected 708)
+        (== t.refused 662)
+        (== handled 12540)) "CT handler coverage")
     (metric "ct_verified_images=" t.verified)
     (metric " ct_rejected_images=" t.rejected)
     (metric " crypto_modules=" t.modules)
     (metric " ct_rejected_builds=" t.refused)
-    (metric " ct_label_trace_pairs=" (+ (+ pairs extra) projected))
+    (metric " ct_label_trace_pairs=" (+ (+ pairs extra) (+ projected handled)))
     (let _ (write 1 "\n"))
     (return unit)))
