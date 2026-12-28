@@ -164,6 +164,13 @@
 
     (return (or (== k Tok.True) (== k Tok.False))))
 
+  (fn typed-binding ((name u64) (parent u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (== name Tok.Head) (== parent Tok.Var)))))
+
+    (return (or (== name Tok.Head) (== parent Tok.Var))))
+
   (fn value-type ((c (ref Driver)) (d u64) (value u64)) u64
     (uses linux (write c))
     (bounds (stack 1472) (steps 2251799813685248))
@@ -190,7 +197,7 @@
               (when (== (kind c global) Tok.Const) (set! ty (+ global 2))))
             (when (!= b 0)
               (cond
-                (on (or (== (kind c b) Tok.Head) (== (kind c (- b 1)) Tok.Var))
+                (on (typed-binding (kind c b) (kind c (- b 1)))
                   (body
                     (set! ty (+ b 1))))
                 (on (== (kind c (- b 1)) Tok.Let) (body (set! i (+ b 1))))
@@ -273,6 +280,15 @@
 
     (return (or (== k Tok.Set) (== k Tok.Ref))))
 
+  (fn immutable-definition ((k u64) (flat u64)) bool
+    (bounds (stack 24) (steps 16))
+    (spec
+      (ensures
+        (== result
+          (and (or (== k Tok.Let) (== k Tok.Var)) (== flat ImmutableBinding)))))
+
+    (return (and (or (== k Tok.Let) (== k Tok.Var)) (== flat ImmutableBinding))))
+
   (fn capture-type ((c (ref Driver)) (d u64) (binder u64) (use u64)) u64
     (uses linux (write c))
     (bounds (stack 1576) (steps 4503599627370496))
@@ -292,10 +308,7 @@
     (let definition (at c.nodes (- binder 1)))
     (when (and (!= (kind c binder) Tok.Head) (!= definition.kind Tok.Const))
       (when (== definition.kind Tok.For) (return (scalar-name c use "u64")))
-      (when
-        (or
-          (and (!= definition.kind Tok.Let) (!= definition.kind Tok.Var))
-          (!= definition.flat ImmutableBinding))
+      (when (not (immutable-definition definition.kind definition.flat))
         (die-span2 c use binder 4 "invalid static operation"
           "only immutable bindings can be captured" "not an immutable binding"
           "remove 'mut' or capture an immutable copy"))
@@ -487,6 +500,21 @@
 
     (return (or (== k Tok.Let) (== k Tok.Var))))
 
+  (fn local-value ((k u64)) bool
+    (bounds (stack 16) (steps 24))
+    (spec
+      (ensures
+        (== result
+          (or
+            (== k Tok.If)
+            (== k Tok.Body)
+            (== k Tok.Len)
+            (== k Tok.At)
+            (== k Tok.Bytes)))))
+
+    (return
+      (or (== k Tok.If) (== k Tok.Body) (== k Tok.Len) (== k Tok.At) (== k Tok.Bytes))))
+
   (fn validate-local ((c (ref Driver)) (d u64) (fn-id u64)) unit
     (uses linux (write c))
     (bounds (stack 1936) (steps 18014398509481984))
@@ -522,11 +550,7 @@
           (on
             (or
               (scalar-token c i k)
-              (== k Tok.If)
-              (== k Tok.Body)
-              (== k Tok.Len)
-              (== k Tok.At)
-              (== k Tok.Bytes)
+              (local-value k)
               (and (== k Tok.Assert) (== (at c.nodes i flat) 0xffffffff)))
             (body))
           (on (== k Tok.Head)
@@ -899,12 +923,19 @@
           (not indexed)
           (== (primitive (word c ty)) ValueType.U64)
           (> id (last-child c binder)))))
-    (when (and (!= (kind c b) Tok.Head) (!= (kind c binder) Tok.Var)) (return false))
+    (when (not (typed-binding (kind c b) (kind c binder))) (return false))
     (let t (+ b 1))
     (when indexed
       (let k (kind c t))
       (return (and (indexable k) (same c (+ t 1) ty))))
     (return (same c t ty)))
+
+  (fn parameter-candidate ((capture u64) (binder u64) (site u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== capture 0) (< binder site)))))
+
+    (return (and (== capture 0) (< binder site))))
 
   (fn parameter-use ((c (ref Driver)) (group u64) (i u64)) u64
     (uses (write c))
@@ -913,7 +944,7 @@
     (when (== (kind c group) Tok.Params) (return (find-parameter c group i)))
     (let plan (sites c))
     (let entry (at plan i))
-    (when (or (!= entry.first 0) (>= entry.binder i)) (return 0))
+    (when (not (parameter-candidate entry.first entry.binder i)) (return 0))
     (return (find-parameter c group entry.binder)))
 
   (fn emit-name
@@ -1088,6 +1119,20 @@
     (when (!= actual end) (reject c site "too many function arguments"))
     (return unit))
 
+  (fn result-mismatch ((expected u64) (inferred u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (!= inferred 0) (!= expected inferred)))))
+
+    (return (and (!= inferred 0) (!= expected inferred))))
+
+  (fn needs-block ((direct bool) (typed bool)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (or (not direct) typed))))
+
+    (return (or (not direct) typed)))
+
   (fn inline-expression
     ((c (ref Driver)) (d u64) (site u64) (end u64) (op u64) (result u64) (group u64))
     unit
@@ -1096,7 +1141,6 @@
 
     (let (mut expr) (type u64 (next c (group-of c op))))
     (when (== (kind c group) Tok.Params) (set! expr (simple-function c op)))
-    (when (== expr 0) (reject c op "non-scalar operation cannot be inlined"))
     (let plan (sites c))
     (bind-arguments c group site end)
     (let direct (direct-values c d group expr (next c expr)))
@@ -1104,13 +1148,13 @@
     (when (!= result 0)
       (let expected (primitive-scalar c result ValueType.I64))
       (let inferred (operation-result c group expr))
-      (when (and (!= inferred 0) (!= expected inferred))
+      (when (result-mismatch expected inferred)
         (die-span2 c expr result 4 "invalid static operation"
           "operation result type mismatch" "expected this result type"
           "return a scalar of the required type"))
       (set! typed (== inferred 0)))
     (let block c.count)
-    (when (or (not direct) typed)
+    (when (needs-block direct typed)
       (let _ (atom c site Tok.Body)))
     (when (not direct)
       (let (mut param) (type u64 (+ group 1)))
@@ -1156,13 +1200,13 @@
     (let limit (u64 c.count))
     (assert (<= limit 262144))
     (for i begin limit
-      (when (and (is-head (u32 (kind c i))) (< (next c i) begin))
+      (when (and (is-head (u32 (kind c i))) (<= (next c i) expr-end))
         (set! (at c.nodes i end) (at plan (- (next c i) 1) stop))))
 
     (when typed
       (finish-form c out)
       (let _ (atom c (+ out 1) Tok.Name)))
-    (when (or (not direct) typed) (finish-form c block))
+    (when (needs-block direct typed) (finish-form c block))
     (return unit))
 
   (fn call-form ((k u64)) bool
@@ -1276,6 +1320,14 @@
     (instance-size c d (- c.count output))
     (return output))
 
+  (fn named-local ((parent u64) (first u64) (tag u64) (name u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures
+        (== result (and (>= parent first) (== tag Tok.Body) (== name Tok.Name)))))
+
+    (return (and (>= parent first) (== tag Tok.Body) (== name Tok.Name))))
+
   (fn local-declaration ((c (ref Driver)) (d u64) (id u64)) unit
     (uses linux (write c))
     (bounds (stack 2064) (steps 36028797018963968))
@@ -1287,7 +1339,7 @@
       (when (> (next c i) id) (set! parent i)))
 
     (let name (+ id 1))
-    (when (or (== parent 0) (!= (kind c parent) Tok.Body) (!= (kind c name) Tok.Name))
+    (when (not (named-local parent first (kind c parent) (kind c name)))
       (reject c id "anonymous functions are only valid in a static argument slot"))
     (when
       (or
@@ -1299,6 +1351,13 @@
     (let plan (sites c))
     (set! (at plan id stop) (next c id))
     (return unit))
+
+  (fn generic-function ((k u64) (flat u64)) bool
+    (bounds (stack 16) (steps 16))
+    (spec
+      (ensures (== result (and (== k Tok.Generic) (== flat Tok.Fn)))))
+
+    (return (and (== k Tok.Generic) (== flat Tok.Fn))))
 
   (fn stage-function ((c (ref Driver)) (d u64)) u64
     (uses linux (write c))
@@ -1335,8 +1394,7 @@
                   (set! (at plan id target) (- b 1)))
                 (body
                   (let t (find-decl c id))
-                  (when
-                    (and (== (kind c t) Tok.Generic) (== (at c.nodes t flat) Tok.Fn))
+                  (when (generic-function (kind c t) (at c.nodes t flat))
                     (when (make-request c d id (next c i) t) (set! changed true))))))
             (set! i (+ i 1))))))
 
