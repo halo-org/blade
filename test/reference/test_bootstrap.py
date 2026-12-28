@@ -262,7 +262,7 @@ def encoding_cases(tmp, root):
         assert sites, (prefix, suffix)
         return sites
 
-    witness('483b4808 0f83', '488b00 488d0488')
+    witness('483b4808 0f83', '488b00 8b0488')
     witness('4889c1 58 5a 4839d1 0f83', '488d0488')
     witness('4889c1 58 5a 4839d1 0f83', '486bc90c 4801c8')
     for width, load in [(2, '0fb700'), (4, '8b00'), (8, '488b00')]:
