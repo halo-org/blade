@@ -1,0 +1,655 @@
+(module StatefulProperty
+  (export main)
+  (import Consensus Mux Frames H2Frame ByteRings Slab Ring Timers BTrees Generators
+    PropertyCli Io)
+
+  (struct Comparison
+    (expected u64)
+    (actual u64))
+
+  (fn follower ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut log) (type (array Entry 8)))
+    (let (mut matches) (type (array u64 3)))
+    (let (mut node) (type Replica (raft-init 3 log matches)))
+    (let (mut terms) (type (array u64 8)))
+    (let (mut values) (type (array u64 8)))
+    (let (mut term) (type u64 0))
+    (let (mut vote) (type u64 0))
+    (let (mut role) (type u64 Follower))
+    (let (mut used) (type u64 0))
+    (let (mut committed) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let op (& b 7))
+      (let source (+ 1 (u64 (>> b 7))))
+      (cond
+        (on (== op 0)
+          (body
+            (raft-restart (ref node))
+            (set! role Follower)))
+        (on (== op 1)
+          (body
+            (when (not (raft-timeout (ref node))) (return (Comparison 1 0)))
+            (set! term (+ term 1))
+            (set! vote 3)
+            (set! role Candidate)))
+        (body
+          (let stale (and (> term 0) (== (& b 48) 48)))
+          (let newer (and (not stale) (or (== term 0) (!= (& b 16) 0))))
+          (when newer
+            (set! term (+ term 1))
+            (set! vote 0)
+            (set! role Follower))
+          (let stamp (select stale (- term 1) term))
+          (let election (< op 4))
+          (let index (select (or election (== (& b 8) 0)) used committed))
+          (let prev (select (== index 0) (u64 0) (at terms (- index 1))))
+          (let end (+ index 1))
+          (let publish (!= (& b 64) 0))
+          (let message
+            (Message
+              (select election RequestVote AppendEntries) source 3 stamp index prev
+              stamp b
+              (select publish end committed) 0))
+          (let reply (raft-receive (ref node) message))
+          (let ok (and (not stale) (or (not election) (== vote 0) (== vote source))))
+          (when (!= reply.term term) (return (Comparison term reply.term)))
+          (when (!= reply.ok (u64 ok)) (return (Comparison (u64 ok) reply.ok)))
+          (when (!= reply.target source) (return (Comparison source reply.target)))
+          (when ok
+            (if election
+              (body
+                (set! vote source))
+              (body
+                (set! role Follower)
+                (when (!= reply.index end) (return (Comparison end reply.index)))
+                (when (or (== index used) (!= (at terms index) stamp))
+                  (set! (at terms index) stamp)
+                  (set! (at values index) b)
+                  (set! used end))
+                (when publish (set! committed end)))))))
+      (let status (raft-status (ref node)))
+      (when (!= term status.term) (return (Comparison term status.term)))
+      (when (!= vote status.vote) (return (Comparison vote status.vote)))
+      (when (!= role status.role) (return (Comparison role status.role)))
+      (when (!= used status.used) (return (Comparison used status.used)))
+      (when (!= committed status.commit) (return (Comparison committed status.commit)))
+      (for j 0 8
+        (let e (raft-entry (ref node) j))
+        (let expected (select (< j used) (at values j) (u64 0)))
+        (let epoch (select (< j used) (at terms j) (u64 0)))
+        (when (!= e.term epoch) (return (Comparison epoch e.term)))
+        (when (!= e.value expected) (return (Comparison expected e.value)))))
+
+    (Comparison 0 0))
+
+  (fn channel ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut tx) (type Multiplexer (mux-new true)))
+    (let (mut rx) (type Multiplexer (mux-new false)))
+    (let (mut wire) (type (array u8 67)))
+    (let (mut data) (type (array u8 64)))
+    (let start (mux-send (ref tx) Syn 1 0 "" wire))
+    (when (!= start.used 3) (return (Comparison 3 start.used)))
+    (let opened (mux-step (ref rx) (window wire 0 3)))
+    (when (!= opened.status MuxStatus.Accepted)
+      (return (Comparison 0 (u64 opened.status))))
+    (let (mut credit) (type u64 64))
+    (let (mut finished) (type bool false))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let fin (== (& b 31) 0))
+      (let update (and (not fin) (!= (& b 128) 0)))
+      (let amount (select fin (u64 0) (+ 1 (u64 (& b 63)))))
+      (let kind (select fin Fin (select update WindowUpdate Data)))
+      (let payload (select update (u64 0) amount))
+      (let short (== (& b 12) 4))
+      (let length (+ 3 payload))
+      (let limit (- length (u64 short)))
+      (let (mut expected) (type MuxStatus MuxStatus.Accepted))
+      (cond
+        (on (and (not update) finished) (body (set! expected MuxStatus.Rejected)))
+        (on (and update (> (+ credit amount) 64))
+          (body
+            (set! expected MuxStatus.Rejected)))
+        (on (and (not update) (> amount credit))
+          (body
+            (set! expected MuxStatus.Blocked)))
+        (on short (body (set! expected MuxStatus.NoSpace)))
+        (body))
+      (for j 0 64
+        (set! (at data j) (u8 (+ j b))))
+
+      (set! (at wire 0) 165)
+      (let src (window data 0 payload))
+      (let out (window wire 0 limit))
+      (let sent
+        (select update
+          (mux-send (ref rx) kind 1 (u8 amount) src out)
+          (mux-send (ref tx) kind 1 (u8 amount) src out)))
+      (when (!= expected sent.status)
+        (return (Comparison (u64 expected) (u64 sent.status))))
+      (if (== expected MuxStatus.Accepted)
+        (body
+          (when (!= sent.used length) (return (Comparison length sent.used)))
+          (let cut (+ 1 (% (u64 b) (- length 1))))
+          (let first (window wire 0 cut))
+          (let partial
+            (select update (mux-step (ref tx) first) (mux-step (ref rx) first)))
+          (when (!= partial.status MuxStatus.NeedInput)
+            (return (Comparison 1 (u64 partial.status))))
+          (let buffered (select update (mux-buffered (ref tx)) (mux-buffered (ref rx))))
+          (when (!= buffered cut) (return (Comparison cut buffered)))
+          (let tail (window wire cut (- length cut)))
+          (let final (select update (mux-step (ref tx) tail) (mux-step (ref rx) tail)))
+          (when (!= final.status MuxStatus.Accepted)
+            (return (Comparison 0 (u64 final.status))))
+          (when (!= final.kind kind) (return (Comparison kind final.kind)))
+          (when (!= final.used (len tail)) (return (Comparison (len tail) final.used)))
+          (when (> payload 0)
+            (let body (mux-payload (ref rx)))
+            (when (!= (len body) payload) (return (Comparison payload (len body))))
+            (for j 0 64
+              (when (and (< j payload) (!= (at body j) (at data j)))
+                (return (Comparison (at data j) (at body j))))))
+          (when fin (set! finished true))
+          (set! credit (select update (+ credit amount) (- credit amount))))
+        (body
+          (when (!= sent.used 0) (return (Comparison 0 sent.used)))
+          (when (!= (at wire 0) 165) (return (Comparison 165 (at wire 0))))))
+      (let a (mux-stream (ref tx) 1))
+      (let b-side (mux-stream (ref rx) 1))
+      (when (!= a.tx credit) (return (Comparison credit a.tx)))
+      (when (!= b-side.rx credit) (return (Comparison credit b-side.rx)))
+      (let local (select finished MuxPhase.HalfClosedLocal MuxPhase.Open))
+      (let remote (select finished MuxPhase.HalfClosedRemote MuxPhase.Open))
+      (when (!= a.phase local) (return (Comparison (u64 local) (u64 a.phase))))
+      (when (!= b-side.phase remote)
+        (return (Comparison (u64 remote) (u64 b-side.phase)))))
+
+    (Comparison 0 0))
+
+  (fn echo ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut frame) (type FrameState))
+    (let (mut source) (type (array u8 5)))
+    (set! (at source 0) 3)
+    (set! (at source 1) 165)
+    (set! (at source 2) 255)
+    (set! (at source 4) 85)
+    (let (mut read-count) (type u64 0))
+    (let (mut sent) (type u64 0))
+    (let (mut closed) (type bool false))
+    (let (mut state) (type FrameAction FrameAction.Read))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let width (u64 (% b 6)))
+      (let again (== (& b 7) 0))
+      (let eof (== (& b 7) 1))
+      (let writing (== state FrameAction.Write))
+      (let event
+        (select again FrameEvent.Again
+          (select eof FrameEvent.Eof
+            (select writing FrameEvent.Sent FrameEvent.Input))))
+      (let room (- 4 read-count))
+      (let taken (select (< width room) width room))
+      (let offered (select (and (== read-count 0) (== width 5)) (u64 5) taken))
+      (let ack (select (and (> (+ width sent) 4) (!= (& b 16) 0)) (- 4 sent) width))
+      (let plan
+        (frame-step (mut-ref frame) event (window source read-count offered) ack))
+      (let (mut consumed) (type u64 0))
+      (when (and (<= state FrameAction.Write) (not again))
+        (cond
+          (on eof
+            (body
+              (set! closed true)
+              (when (not writing)
+                (set! state
+                  (select
+                    (== read-count 0) FrameAction.Closed FrameAction.Malformed)))))
+          (on writing
+            (body
+              (set! sent (+ sent ack))
+              (when (> sent 4) (set! state FrameAction.Malformed))
+              (when (== sent 4)
+                (set! read-count 0)
+                (set! sent 0)
+                (set! state (select closed FrameAction.Closed FrameAction.Read)))))
+          (body
+            (set! consumed taken)
+            (set! read-count (+ read-count taken))
+            (when (== read-count 4) (set! state FrameAction.Write)))))
+      (when (!= plan.consumed consumed) (return (Comparison consumed plan.consumed)))
+      (when (!= state plan.action) (return (Comparison (u64 state) (u64 plan.action))))
+      (let read (== state FrameAction.Read))
+      (let active (<= state FrameAction.Write))
+      (let first (select active (select read read-count sent) (u64 0)))
+      (let end (select active (select (== read-count 0) (u64 1) (u64 4)) (u64 0)))
+      (when (!= plan.start first) (return (Comparison first plan.start)))
+      (when (!= plan.end end) (return (Comparison end plan.end)))
+      (for j 0 4
+        (when (and (< j read-count) (!= (at frame.data j) (at source j)))
+          (return (Comparison (at source j) (at frame.data j))))))
+
+    (Comparison 0 0))
+
+  (fn h2 ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut writer) (type H2State (h2-new false)))
+    (let (mut out) (type (array u8 18)))
+    (let settings (h2-write (ref writer) out 4 0 0 "" 0 0))
+    (when (!= settings 9) (return (Comparison 9 settings)))
+    (let (mut stream) (type u64 0))
+    (let (mut connection) (type u64 12))
+    (let (mut remaining) (type (array u64 2)))
+    (set! (at remaining 0) 7)
+    (set! (at remaining 1) 7)
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let side (u64 (>> b 7)))
+      (let id (+ 1 (* 2 side)))
+      (let credit (at remaining side))
+      (let data (== (& b 1) 0))
+      (let cont (and (not data) (!= (& b 2) 0)))
+      (let kind (select data (u8 0) (select cont (u8 9) (u8 1))))
+      (let done (!= (& b 4) 0))
+      (let flags (select done (u8 132) (u8 128)))
+      (let size (+ 1 (u64 (& (>> b 3) 7))))
+      (let body (window "abcdefgh" 0 size))
+      (let short (!= (& b 64) 0))
+      (let capacity (- (+ size 9) (u64 short)))
+      (let (mut expected) (type H2Status H2Status.Ok))
+      (cond
+        (on (or (!= cont (!= stream 0)) (and cont (!= id stream)))
+          (body
+            (set! expected H2Status.Protocol)))
+        (on (and data (or (> size credit) (> size connection)))
+          (body
+            (set! expected H2Status.FlowControl)))
+        (on short (body (set! expected H2Status.Space)))
+        (body))
+      (for j 0 18
+        (set! (at out j) 165))
+
+      (let written
+        (h2-write
+          (ref writer)
+          (window out 0 capacity) kind flags id body
+          (i64 connection)
+          (i64 credit)))
+      (let status (h2-status (ref writer)))
+      (when (!= status expected) (return (Comparison (u64 expected) (u64 status))))
+      (let event (h2-event (ref writer)))
+      (let local (and (== expected H2Status.FlowControl) (<= size connection)))
+      (when (!= event.stream-error local)
+        (return (Comparison (u64 local) (u64 event.stream-error))))
+      (let accepted (== expected H2Status.Ok))
+      (let length (select accepted (+ size 9) (u64 0)))
+      (when (!= written length) (return (Comparison length written)))
+      (when accepted
+        (if data
+          (body
+            (set! connection (- connection size))
+            (set! (at remaining side) (- credit size)))
+          (body
+            (set! stream (select done (u64 0) id))))
+        (when (!= connection (u64 event.connection))
+          (return (Comparison connection (u64 event.connection))))
+        (let wanted (at remaining side))
+        (when (!= wanted (u64 event.credit))
+          (return (Comparison wanted (u64 event.credit)))))
+      (when (!= event.continuation stream)
+        (return (Comparison stream event.continuation)))
+      (for j 0 18
+        (let wanted
+          (cond
+            (on (>= j length) (u64 165))
+            (on (== j 2) size)
+            (on (== j 3) (u64 kind))
+            (on (and (== j 4) (not data) done) (u64 4))
+            (on (== j 8) id)
+            (on (>= j 9) (+ 88 j))
+            (u64 0)))
+        (when (!= (at out j) wanted) (return (Comparison wanted (at out j))))))
+
+    (Comparison 0 0))
+
+  (fn bytes ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut backing) (type (array u8 7)))
+    (set! (at backing 0) 90)
+    (set! (at backing 6) 165)
+    (let (mut r) (type ByteRing (ring-init (window backing 1 5))))
+    (let (mut fifo) (type (array u8 5)))
+    (let (mut size) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let width (u64 (& b 7)))
+      (let op (>> b 5))
+      (let (mut io) (type (array u8 8)))
+      (if (< op 4)
+        (body
+          (for j 0 8
+            (set! (at io j) (u8 (+ j b))))
+
+          (let room (- 5 size))
+          (let wanted (select (< width room) width room))
+          (let put (ring-write (mut-ref r) (window io 0 width)))
+          (when (!= wanted put) (return (Comparison wanted put)))
+          (for j 0 5
+            (when (< j wanted) (set! (at fifo (+ size j)) (at io j))))
+
+          (set! size (+ size wanted)))
+        (body
+          (let request (select (== op 7) size width))
+          (let wanted (select (< request size) request size))
+          (let got
+            (cond
+              (on (== op 7) (ring-clear (mut-ref r)))
+              (on (== op 6) (ring-skip (mut-ref r) width))
+              (ring-read (mut-ref r) (window io 0 width))))
+          (when (!= wanted got) (return (Comparison wanted got)))
+          (for j 0 8
+            (let expected (select (and (< op 6) (< j wanted)) (at fifo j) (u8 0)))
+            (when (!= expected (at io j)) (return (Comparison expected (at io j)))))
+
+          (set! size (- size wanted))
+          (for j 0 5
+            (when (< j size) (set! (at fifo j) (at fifo (+ j wanted)))))))
+      (let count (ring-len (ref r)))
+      (when (!= count size) (return (Comparison size count)))
+      (for j 0 6
+        (let want (select (< j size) (u64 (at fifo j)) (u64 256)))
+        (let actual (ring-peek (ref r) j))
+        (when (!= want actual) (return (Comparison want actual)))))
+
+    (when (!= (at backing 0) 90) (return (Comparison 90 (at backing 0))))
+    (Comparison 165 (at backing 6)))
+
+  (fn pages ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut pool) (type Slab (slab_init)))
+    (let (mut pending) (type Ring (ring_init)))
+    (let (mut ids) (type (array u64 64)))
+    (let (mut busy) (type (array bool 64)))
+    (let (mut count) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let release (!= (& b 128) 0))
+      (let batch (u64 (+ 1 (% b 65))))
+      (assert (<= batch 65))
+      (for j 0 batch
+        (if release
+          (body
+            (let item (pop (mut-ref pending)))
+            (let ok (is item Value))
+            (when (!= ok (> count 0)) (return (Comparison (u64 (> count 0)) (u64 ok))))
+            (when ok
+              (let id (payload item Value))
+              (when (!= id (at ids 0)) (return (Comparison (at ids 0) id)))
+              (when (not (slab_free (mut-ref pool) id)) (return (Comparison 1 0)))
+              (when (slab_free (mut-ref pool) id) (return (Comparison 0 1)))
+              (set! (at busy id) false)
+              (set! count (- count 1))
+              (for k 0 63
+                (when (< k count) (set! (at ids k) (at ids (+ k 1)))))))
+          (body
+            (let page (slab_alloc (mut-ref pool)))
+            (let ok (is page Allocated))
+            (when (!= ok (< count 64))
+              (return (Comparison (u64 (< count 64)) (u64 ok))))
+            (if ok
+              (body
+                (let (mut hole) (type u64 64))
+                (for k 0 64
+                  (when (not (at busy (- 63 k))) (set! hole (- 63 k))))
+
+                (let id (payload page Allocated))
+                (when (!= id hole) (return (Comparison hole id)))
+                (when (not (push (mut-ref pending) id)) (return (Comparison 1 0)))
+                (set! (at busy hole) true)
+                (set! (at ids count) hole)
+                (set! count (+ count 1)))
+              (body
+                (when (push (mut-ref pending) 64) (return (Comparison 0 1))))))))
+
+      (let used (ring_len (ref pending)))
+      (when (!= used count) (return (Comparison count used)))
+      (let (mut mask) (type u64 0))
+      (for j 0 64
+        (when (at busy j) (set! mask (+ mask (<< (u64 1) j))))
+        (when (< j count)
+          (let actual (ring_at (ref pending) j))
+          (when (!= actual (at ids j)) (return (Comparison (at ids j) actual)))))
+
+      (let occupied (slab_bitmap (ref pool)))
+      (when (!= occupied mask) (return (Comparison mask occupied))))
+
+    (Comparison 0 0))
+
+  (fn alarms ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut q) (type TimerQueue (timer-init)))
+    (let (mut handles) (type (array u64 8)))
+    (let (mut active) (type (array bool 8)))
+    (let (mut size) (type u64 0))
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (when (and (>= b 128) (> i 0))
+        (let slot (% (u64 b) i))
+        (let expected (at active slot))
+        (let ok (cancel (mut-ref q) (at handles slot)))
+        (when (!= ok expected) (return (Comparison (u64 expected) (u64 ok))))
+        (when expected
+          (set! size (- size 1))
+          (set! (at active slot) false)))
+      (let deadline (u64 (& b 3)))
+      (let handle (schedule (mut-ref q) deadline (+ i 1)))
+      (when (== handle 0) (return (Comparison 1 0)))
+      (set! (at handles i) handle)
+      (set! (at active i) true)
+      (set! size (+ size 1))
+      (for j 0 8
+        (when (and (< j i) (not (at active j)) (cancel (mut-ref q) (at handles j)))
+          (return (Comparison 0 1))))
+
+      (let count (timer-len (ref q)))
+      (when (!= count size) (return (Comparison size count))))
+
+    (for due 0 4
+      (for i 0 n
+        (when (and (at active i) (== (& (at actions i) 3) due))
+          (let head (next-deadline (ref q)))
+          (when (not head.has) (return (Comparison 1 0)))
+          (when (!= head.deadline due) (return (Comparison due head.deadline)))
+          (let event (pop-expired (mut-ref q) due))
+          (when (not event.has) (return (Comparison 1 0)))
+          (when (!= event.tag (+ i 1)) (return (Comparison (+ i 1) event.tag)))
+          (when (cancel (mut-ref q) (at handles i)) (return (Comparison 0 1)))))
+
+      (let extra (pop-expired (mut-ref q) due))
+      (when extra.has (return (Comparison 0 1))))
+
+    (Comparison 0 (timer-len (ref q))))
+
+  (fn ordered ((actions (slice u8))) Comparison
+    (uses (read actions))
+
+    (let (mut pool) (type (array u64 560)))
+    (let (mut tree) (type BTree (btree-init pool)))
+    (let (mut model) (type (array u64 32)))
+    (for i 0 16
+      (let key (* 2 i))
+      (set! (at model key) (+ i 1))
+      (when (not (btree-insert (mut-ref tree) key (+ i 1))) (return (Comparison 1 0))))
+
+    (let n (len actions))
+    (assert (<= n 8))
+    (for i 0 n
+      (let b (at actions i))
+      (let key (u64 (& b 31)))
+      (if (== (& b 32) 0)
+        (body
+          (let value (+ 33 i))
+          (when (not (btree-insert (mut-ref tree) key value)) (return (Comparison 1 0)))
+          (set! (at model key) value))
+        (body
+          (let wanted (!= (at model key) 0))
+          (let removed (btree-remove (mut-ref tree) key))
+          (when (!= wanted removed) (return (Comparison (u64 wanted) (u64 removed))))
+          (set! (at model key) 0)))
+      (let (mut keys) (type (array u64 33)))
+      (let (mut values) (type (array u64 33)))
+      (let lo (select (== (& b 64) 0) (u64 0) key))
+      (let hi (select (== (& b 128) 0) (u64 31) key))
+      (let length (btree-range (ref tree) lo hi keys values))
+      (let (mut count) (type u64 0))
+      (let (mut size) (type u64 0))
+      (for j 0 32
+        (let value (at model j))
+        (let entry (btree-get (ref tree) j))
+        (when (!= entry.found (!= value 0))
+          (return (Comparison (u64 (!= value 0)) (u64 entry.found))))
+        (when (!= value entry.value) (return (Comparison value entry.value)))
+        (when (!= value 0)
+          (set! size (+ size 1))
+          (when (and (>= j lo) (<= j hi))
+            (when (!= j (at keys count)) (return (Comparison j (at keys count))))
+            (when (!= value (at values count))
+              (return (Comparison value (at values count))))
+            (set! count (+ count 1)))))
+
+      (when (!= count length) (return (Comparison count length)))
+      (when (!= (at values count) 0) (return (Comparison 0 (at values count))))
+      (let actual (btree-len (ref tree)))
+      (when (!= size actual) (return (Comparison size actual))))
+
+    (Comparison 0 0))
+
+  (fn compare ((trace (slice u8))) Comparison
+    (uses (read trace))
+
+    (when (< (len trace) 2) (return (Comparison 0 0)))
+    (let actions (window trace 1 (- (len trace) 1)))
+    (let model (& (at trace 0) 7))
+    (cond
+      (on (== model 0) (follower actions))
+      (on (== model 1) (channel actions))
+      (on (== model 2) (echo actions))
+      (on (== model 3) (h2 actions))
+      (on (== model 4) (bytes actions))
+      (on (== model 5) (pages actions))
+      (on (== model 6) (alarms actions))
+      (ordered actions)))
+
+  (fn shortest ((trace (slice u8)) (out (mut-slice u8))) u64
+    (uses (read trace) (write out))
+
+    (assert (== (len trace) 9))
+    (assert (== (len out) 9))
+    (let (mut candidate) (type (array u8 9)))
+    (let (mut best) (type u64 10))
+    (for mask 0 512
+      (let (mut n) (type u64 0))
+      (for i 0 9
+        (when (!= (& (>> mask i) 1) 0)
+          (set! (at candidate n) (at trace i))
+          (set! n (+ n 1))))
+
+      (when (< n best)
+        (let check (compare (window candidate 0 n)))
+        (when (!= check.expected check.actual)
+          (set! best n)
+          (for j 0 9
+            (when (< j n) (set! (at out j) (at candidate j)))))))
+
+    (assert (<= best 9))
+    best)
+
+  (fn report ((trace (slice u8)) (failure Comparison)) u64
+    (uses linux (read trace failure))
+
+    (let hex "0123456789abcdef")
+    (let (mut text) (type (array u8 18)))
+    (let n (len trace))
+    (assert (<= n 9))
+    (for i 0 n
+      (let b (at trace i))
+      (set! (at text (* i 2)) (at hex (>> b 4)))
+      (set! (at text (+ (* i 2) 1)) (at hex (& b 15))))
+
+    (report-text "error[E-PROPERTY]: stateful --hex ")
+    (report-text (window text 0 (* n 2)))
+    (report-number " expected=" failure.expected)
+    (report-number " actual=" failure.actual)
+    (report-text "\n")
+    1)
+
+  (fn replay ((text (slice u8))) u64
+    (uses linux (read text))
+
+    (let empty (and (== (len text) 1) (== (at text 0) 45)))
+    (let n (u64 (>> (len text) 1)))
+    (when (and (not empty) (or (== n 0) (!= (* n 2) (len text)))) (return 2))
+    (when (> n 9) (return 2))
+    (assert (<= n 9))
+    (let (mut raw) (type (array u8 9)))
+    (for i 0 n
+      (let byte (parse-u64-hex (window text (* i 2) 2)))
+      (when (not byte.ok) (return 2))
+      (set! (at raw i) (u8 byte.value)))
+
+    (let input (window raw 0 n))
+    (let check (compare input))
+    (when (== check.expected check.actual) (return 0))
+    (report input check))
+
+  (fn main () u64
+    (uses linux)
+
+    (when (and (== (argc) 3) (== (len (argv 1)) 5))
+      (let flag (argv 1))
+      (for i 0 5
+        (when (!= (at flag i) (at "--hex" i)) (return 2)))
+
+      (return (replay (argv 2))))
+    (let args (replay-args))
+    (when (not args.valid) (return 2))
+    (let (mut g) (type Generator (Generator (select args.single args.seed (u64 195)))))
+    (let (mut trace) (type (array u8 9)))
+    (let (mut witness) (type (array u8 9)))
+    (let (mut checked) (type u64 0))
+    (for seed 0 4096
+      (gen-bytes (ref g) trace)
+      (set! (at trace 0) (u8 (& seed 7)))
+      (let check (compare trace))
+      (when (!= check.expected check.actual)
+        (let n (shortest trace witness))
+        (let reduced (window witness 0 n))
+        (return (report reduced (compare reduced))))
+      (set! checked (+ checked 1)))
+
+    (report-number "" checked)
+    0))
