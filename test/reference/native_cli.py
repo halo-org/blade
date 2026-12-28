@@ -281,6 +281,93 @@ def check_chain(compilers, library):
     print(f'cli_chain_queries={queries} cli_chain_edits={edits} cli_chain_diagnostics={rejected}')
 
 
+def check_diamond(cli, compilers, library):
+    # Two siblings share a leaf. Both must appear as callers, while the
+    # root reached through both paths must appear only once in --affected.
+    work = library.parent
+    left, right, root = (work / f'{name} input.blade' for name in ('left', 'right', 'top'))
+    paths = (library, left, right, root)
+    exports = dict(zip(paths, [('Ops', 'plus'), ('Left', 'raisea'), ('Right', 'raiseb'),
+                               ('Top', 'main')], strict=True))
+    for path, n in [(left, 5), (right, 11)]:
+        module, fn = exports[path]
+        path.write_bytes(f'(module {module} (export {fn}) (import Ops)\r\n'
+                         f' (fn {fn} ((x u64)) u64 (bounds (stack 192) (steps 128))\r\n'
+                         f'    (return (+ (plus x) {n}))))\r\n'.encode())
+    root.write_bytes(b'(module Top (export main) (import Left Right)\r\n'
+                     b'  (fn main () u64 (bounds (stack 512) (steps 512))\r\n'
+                     b'    (return (+ (raisea 40) (raiseb 20)))))\r\n')
+    incoming = {library: {left, right}, left: {root}, right: {root}, root: set()}
+    names = {p: ('module', m, ('export', f)) for p, (m, f) in exports.items()}
+    edits = {
+        (library, 'return'): (b'(+ x 7)', b'0', 16),
+        (library, 'arithmetic'): (b'+', b'-', 62),
+        (left, 'return'): (b'(+ (plus x) 5)', b'0', 38),
+        (left, 'arithmetic'): (b'+', b'-', 80),
+        (right, 'return'): (b'(+ (plus x) 11)', b'0', 52),
+        (right, 'arithmetic'): (b'+', b'-', 68),
+        (root, 'return'): (b'(+ (raisea 40) (raiseb 20))', b'0', 0),
+        (root, 'arithmetic'): (b'+', b'-', 14),
+    }
+    queries = mutations = rejected = 0
+    image = work / 'diamond'
+    for exe in compilers:
+        for order in permutations(paths):
+            image.unlink(missing_ok=True)
+            checked(exe, 'build', '--nonfunc', *order, '-o', image)
+            assert checked(image, status=90).stdout == b''
+            for path, (module, fn) in exports.items():
+                target = f'{module}.{fn}'
+                direct = ['.'.join(exports[p]) for p in order if p in incoming[path]]
+                out = checked(exe, 'inspect', '--callers', target, *order).stdout
+                assert forms(out) == [('callers', target, *direct)], (order, out)
+                affected = {path, root} | incoming[path]
+                for name in (target, module):
+                    expected = [names[p] for p in order if p in affected]
+                    out = checked(exe, 'inspect', '--affected', name, *order).stdout
+                    assert forms(out) == [('affected', name, *expected)], (order, out)
+                queries += 3
+        mutations += edit_orders(exe, paths, edits)
+
+    # Every reported edit changes only the body and leaves the parsed
+    # public header byte-identical. A bound is part of the header instead.
+    for path in paths:
+        original = path.read_bytes()
+        baseline = cli.headers(path)
+        for op in ('arithmetic', 'return'):
+            before, after, _ = edits[path, op]
+            assert original.count(before) == 1
+            cli.input.write_bytes(original.replace(before, after))
+            assert cli.headers(cli.input) == baseline
+        cli.input.write_bytes(re.sub(rb'\(steps \d+\)', b'(steps 777)', original))
+        assert cli.headers(cli.input) != baseline
+
+    # Break the call to the second sibling. The name and expression errors
+    # start at different byte columns despite the shared CRLF line prefix.
+    original = root.read_bytes()
+    prefix, tail = original.split(b'(raiseb 20)')
+    image.unlink()
+    for text, code, offset in [(b'(unknown 20)', 12, 1), (b'(raiseb 2q)', 3, 9),
+                               (b'(raiseb false)', 21, 8), (b'(raiseb)', 31, 1)]:
+        root.write_bytes(prefix + text + tail)
+        line = prefix.count(b'\n') + 1
+        col = len(prefix.rsplit(b'\n', 1)[-1]) + offset + 1
+        where = f'--> {root}:{line}:{col}'.encode()
+        errors = set()
+        for exe in compilers:
+            for order in permutations(paths):
+                p = checked(exe, 'build', *order, '-o', image, status=code, error=None)
+                assert not p.stdout and not image.exists()
+                assert p.stderr.startswith(f'error[E{code:03}]:'.encode()), p.stderr
+                assert p.stderr.splitlines()[1].strip() == where, p.stderr
+                errors.add(p.stderr)
+                rejected += 1
+        assert len(errors) == 1
+    assert (queries, mutations, rejected) == (576, 384, 192)
+    print(f'cli_diamond_queries={queries} cli_diamond_edits={mutations} '
+          f'cli_diamond_diagnostics={rejected} cli_diamond_header_checks=12')
+
+
 def check_headers(cli):
     for path in sorted((ROOT / 'grammar/examples').glob('*.blade')):
         assert cli.headers(path)
@@ -326,6 +413,7 @@ def check_cli(cli):
         check_edits(exe, library, client)
     check_diagnostics(compilers, work)
     check_chain(compilers, library)
+    check_diamond(cli, compilers, library)
     check_headers(cli)
     print('native_cli: 2 compilers, 24 queries, 12 edits, 6 diagnostic and 8 header checks')
 

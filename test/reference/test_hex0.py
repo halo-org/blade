@@ -143,6 +143,22 @@ def stream_boundaries(exe):
             for tail in (b'\r7', b'\n', b'\n7\x00AF'):
                 compare(prefix + padding + tail)
     assert cases == 968
+    # The last byte before a read can change which bytes from the next
+    # block are significant. Test all 256 values with and without a
+    # pending nibble, both in ordinary text and inside a comment.
+    prefixes = (b' ', b'9', b'#', b'D;')
+    for prefix in prefixes:
+        pad = b' ' * (BLOCK - 1 - len(prefix)) + prefix
+        for value in range(256):
+            compare(pad + bytes([value]) + b'1;ignored\rF2#ignored\nC4')
+    # Exercise ordered transitions including two terminators, a second
+    # comment opener, or an error immediately after a comment ends.
+    alphabet = b'09aF#; \t\r\n\v\f!\x00\x80\xff'
+    for phase in (b'e3', b'e3A'):
+        for first in alphabet:
+            for second in alphabet:
+                compare(phase + bytes([first, second]) + b'B7\nCd;0\r5e')
+    assert cases == 2504
     print(f'hex_stream_pairs={cases}')
 
 

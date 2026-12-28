@@ -334,12 +334,47 @@ def check_kernel():
     print(f'kernel: empty derivation and {count} assumption/MP variations')
 
 
+def check_nested_implications():
+    # A, A->B, (A->B)->(B->C), C->D. Both the implication and its
+    # premise for the third MP are derived, in either topological order.
+    terms = [dict(tag=0, lhs=i, rhs=0) for i in range(4)]
+    terms += [dict(tag=1, lhs=a, rhs=b) for a, b in [(0, 1), (1, 2), (4, 5), (2, 3)]]
+    hypotheses = (0, 4, 6, 7)
+    flags = [i in hypotheses for i in range(len(terms))]
+    rules = {5: (6, 4), 1: (4, 0), 2: (5, 1), 3: (7, 2)}
+    goals = (*range(8), 65535)
+    count = 0
+    for order in permutations(hypotheses):
+        for middle in ((1, 5), (5, 1)):
+            claims = order + middle + (2, 3)
+            proof = [dict(rule=0, claim=i, major=65535, minor=65535) for i in order]
+            for claim in claims[4:]:
+                major, minor = rules[claim]
+                proof.append(dict(rule=1, claim=claim, major=claims.index(major),
+                                  minor=claims.index(minor)))
+            for end, expected in enumerate(claims, 1):
+                for goal in goals:
+                    assert execute('check', terms, flags, proof[:end], goal) == (goal == expected)
+                    count += 1
+            for row in range(4, 8):
+                for field in ('major', 'minor', 'claim'):
+                    for index in goals:
+                        altered = proof.copy()
+                        altered[row] = proof[row] | {field: index}
+                        ok = execute('check', terms, flags, altered, 3)
+                        assert ok == (index == proof[row][field]), (claims, row, field, index)
+                        count += 1
+    assert count == 8640
+    print(f'kernel_nested_implications={count}')
+
+
 def run():
     check_sort()
     check_sha()
     check_pool()
     check_elf()
     check_kernel()
+    check_nested_implications()
 
 
 if __name__ == '__main__':

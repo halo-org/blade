@@ -391,6 +391,54 @@ def nesting_edges(exe, grammars):
     print(f'nested_accepts={accepted} nested_rejections={rejected}')
 
 
+def continuation_spans(exe, grammars):
+    # The marker identifies the first incompatible lookahead, not the
+    # enclosing form. Keep the parent and all its siblings well formed.
+    pairs = [('(not n)', '(not n ~extra)'), ('(at data n)', '(at data~)'),
+             ('(if true n n)', '(if true n~)'), ('(if true n n)', '(if true n n ~extra)'),
+             ('(== n 0)', '(== n 0 ~1)'), ('(cond (on true n) n)', '(cond (on true n)~)')]
+    positions = [('(f ', ' n n)'), ('(f n ', ' n)'), ('(f n n ', ')'),
+                 ('(if true ', ' n)'), ('(if true n ', ')')]
+    shells = [('(not ', ')'), ('(at data ', ')'), ('(f 1 ', ' n)'), ('(if true ', ' n)')]
+    compilers = (exe.exe.parent / 'blade1', exe.exe)
+    valid = refused = 0
+    for depth in (0, 1, 4, 15, 31, 63, 127, 239):
+        for left, right in positions:
+            for level in range(depth):
+                begin, end = shells[level % len(shells)]
+                left, right = begin + left, right + end
+            for good, bad in pairs:
+                template = function(f'(let x\r\n   {left}LEAF{right}) (return x)')
+                source = template.replace('LEAF', good)
+                prefix, suffix = template.replace('LEAF', bad).split('~')
+                broken = prefix + suffix
+                line = prefix.count('\n') + 1
+                column = len(prefix.rsplit('\n', 1)[-1]) + 1
+                token = re.match(r'\)|\w+', suffix)[0]
+                expected = [f"error[E003]: syntax error: unexpected '{token}'",
+                            f'  --> {exe.input}:{line}:{column}']
+                scanned = tokens(source)
+                for mode, grammar in zip(('fmt', 'core'), grammars, strict=True):
+                    assert grammar.accepts(scanned) and not grammar.accepts(tokens(broken))
+                    exe.input.write_bytes(source.encode())
+                    outputs = [checked(cc, mode, exe.input).stdout for cc in compilers]
+                    assert outputs[0] == outputs[1]
+                    if mode == 'fmt':
+                        assert tokens(outputs[0].decode()) == scanned
+                    valid += len(compilers)
+                    exe.input.write_bytes(broken.encode())
+                    errors = []
+                    for cc in compilers:
+                        p = checked(cc, mode, exe.input, status=3, error=None)
+                        assert not p.stdout and p.stderr.decode().splitlines()[:2] == expected, (
+                            mode, depth, expected, p.stderr[:160])
+                        errors.append(p.stderr)
+                        refused += 1
+                    assert errors[0] == errors[1]
+    assert valid == refused == 960
+    print(f'continuation_native_accepts={valid} continuation_exact_errors={refused}')
+
+
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
@@ -401,6 +449,7 @@ def verify(exe, bench):
     check_machine(exe, full, core)
     lexical_boundaries(exe, (full, core))
     nesting_edges(exe, (full, core))
+    continuation_spans(exe, (full, core))
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
     bad, good = list(negatives()), list(positives())
