@@ -184,7 +184,7 @@ const rows = names.map(check);
 const sum = field => rows.reduce((total, row) => total+row[field], 0);
 const summary = {v8_checksums:names.length, smaller_than_Oz:names.length,
     stage0_dev_release_equal:true, bytes:sum('bytes'), clang_Oz_bytes:sum('clang_Oz_bytes')};
-if (!only.length) assert(summary.bytes <= 4251, 'canonical modules grew');
+if (!only.length) assert(summary.bytes <= 4199, 'canonical modules grew');
 if (compare) {
     Object.assign(summary, {v8:process.versions.v8, trials, warmups_per_chunk:warmups,
         clang_O3_bytes:sum('clang_O3_bytes'),
