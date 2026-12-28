@@ -693,6 +693,76 @@
 
     (+ count 5))
 
+  (fn webhook-rejected ((s (ref Launch)) (input (slice u8))) unit
+    (uses linux (write s) (read input))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s "@/webhook" input 1)
+    (require s
+      (and (== (len s.output) 0) (== (len s.errors) 0))
+      "webhook rejected before publication"))
+
+  (fn webhook-relay ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/webhook_relay/linux.blade")
+    (let core "examples/webhook_relay/logic.blade")
+    (let service "examples/webhook_relay/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/webhook_relay/replay.blade"))
+    (app-audit s native "Webhook" "" 16)
+    (app-audit s memory "Webhook"
+      "WebhookService.serve Webhook.stage Webhook.authenticate Webhook.decode WebhookReplay.matrix WebhookReplay.full-batch Ed25519.ed25519-verify Ed25519.ed25519-sign Cbor.cbor-next BTrees.btree-get BTrees.btree-insert MemHost.mem-in MemHost.mem-out MemHost.mem-ns"
+      16)
+    (let (mut count) (app-budgets s "examples/webhook_relay" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/webhook_relay" entry native memory)))
+    (need (>= count 105) "missing webhook cost controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut key)" "(let _ (argc)) (let (mut key)"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Webhook.authenticate: argc")
+    (let sample (load "examples/webhook_relay/sample.hex"))
+    (need (== (len sample) 354) "webhook pair")
+    (let first (window sample 0 177))
+    (let second (rest sample 177))
+    (let reply "ffffffff:2:deploy01\n00010000:1:status42\n")
+    (let flip (select (== (at sample 225) 48) "1" "0"))
+    (let altered (join (window sample 0 225) (join flip (rest sample 226))))
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/webhook")
+      (expect s "@/webhook" sample reply)
+      (expect s "@/webhook"
+        (join second first)
+        (join (rest reply 20) (window reply 0 20)))
+      (webhook-rejected s "")
+      (webhook-rejected s (join sample first))
+      (webhook-rejected s altered)
+      (webhook-rejected s (window sample 0 353))
+      (webhook-rejected s (join sample "x"))
+      (closed-stream s "@/webhook" sample)
+      (set! count (+ count (would-block s cc native entry sample "")))
+      (validated s cc memory "@/webhook-replay")
+      (quiet s "@/webhook-replay" 0)
+      (replay-fault s cc memory core "stage" "prior.found" "false")
+      (replay-fault s cc memory core "decode" "(item topic 0 2)" "(item topic 0 3)")
+      (replay-fault s cc memory core "authenticate" "(window raw 24 64)"
+        "(window raw 23 64)")
+      (replay-fault s cc memory service "serve" "(timely start now)" "(timely now now)")
+      (set! count (+ count 15)))
+
+    (+ count 5))
+
   (fn board-faults ((s (ref Launch))) u64
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -1588,6 +1658,8 @@
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
     (prepare-guide s "noise_chat" 2
       "verified 4 messages|Replay exits silently with status 0")
+    (prepare-guide s "webhook_relay" 3
+      "512 schedules|Replay exits silently with status 0|128 records")
     (prepare-guide s "cap_gateway" 3
       "576 combinations|Replay exits silently with status 0|40-byte response")
     (prepare-guide s "audit_log" 3
@@ -1621,9 +1693,10 @@
       "DNS guide trace")
     (run-guide s "noise_chat" "verified 4 messages\n")
     (run-guide s "audit_log" "0 7 42 3 6f6b\n")
+    (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    33)
+    36)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1651,6 +1724,7 @@
     (set! checks (+ checks (board-faults s)))
     (set! checks (+ checks (audit-log s)))
     (set! checks (+ checks (cap-gateway s)))
+    (set! checks (+ checks (webhook-relay s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks
       (+ checks
