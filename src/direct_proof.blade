@@ -4320,6 +4320,760 @@
 
       (return unit)))
 
+  (struct Affine
+    (base u64)
+    (offset u64)
+    (ty u64))
+
+  (struct Version
+    (symbol u64)
+    (value Affine))
+
+  (struct PathState
+    (top u64)
+    (edges u64)
+    (vertices u64))
+
+  (struct OrderFrame
+    (outer u64)
+    (control u64)
+    (snapshot PathState)
+    (taken bool))
+
+  (struct Linear
+    (frames (mut-slice OrderFrame))
+    (path PathState)
+    (vars (mut-slice Version))
+    (facts (mut-slice u64))
+    (marks (mut-slice u8))
+    (escaped (mut-slice u8))
+    (terms (mut-slice Affine))
+    (result Affine)
+    (stable bool)
+    (post bool)
+    (bad bool)
+    (route u64)
+    (bits u64))
+
+  (fn absent (params) Affine
+    (bounds (stack 48) (steps 16))
+
+    (body
+      (return (Affine 0 0 0))))
+
+  (fn fixed (params (n u64)) Affine
+    (bounds (stack 120) (steps 64))
+
+    (body
+      (when (>= n (>> OrderBias 1)) (body (return (absent))))
+      (return (Affine 0 n 11))))
+
+  (fn edge (params (x Affine) (y Affine) (strict bool)) u64
+    (bounds (stack 40) (steps 128))
+
+    (body
+      (return
+        (|
+          (<< x.base 56)
+          (| (<< y.base 48) (- (+ (+ OrderBias x.offset) (u64 strict)) y.offset))))))
+
+  (fn fact (params (s (ref Linear)) (x Affine) (y Affine) (strict bool)) unit
+    (uses (write s))
+    (bounds (stack 88) (steps 256))
+
+    (body
+      (when (and (!= x.ty 0) (!= y.ty 0) (< s.path.edges (len s.facts)))
+        (body
+          (set! (at s.facts s.path.edges) (edge x y strict))
+          (set! s.path.edges (+ s.path.edges 1))))
+      (return unit)))
+
+  (fn fresh (params (s (ref Linear)) (ty u64)) Affine
+    (uses (write s))
+    (bounds (stack 312) (steps 2048))
+
+    (body
+      (when (or (== ty 0) (>= s.path.vertices 256)) (body (return (absent))))
+      (let v (Affine s.path.vertices 0 ty))
+      (set! s.path.vertices (+ s.path.vertices 1))
+      (fact s (fixed 0) v false)
+      (fact s v (Affine 1 0 5) false)
+      (when (< ty 5) (body (fact s v (fixed (span-max ty)) false)))
+      (return v)))
+
+  (fn precedes
+    (params (c (ref Driver)) (s (ref Linear)) (x Affine) (y Affine) (strict bool)) bool
+    (uses (write c) (read s))
+    (bounds (stack 1416) (steps 41000000000000))
+
+    (body
+      (when (or (== x.ty 0) (== y.ty 0)) (body (return false)))
+      (let end
+        (order-path
+          (window s.facts 0 s.path.edges)
+          (edge x y strict) c.proof-code c.scratch))
+      (return (and (!= end 0) (try-replay c end)))))
+
+  (fn coerce-order (params (c (ref Driver)) (s (ref Linear)) (x Affine) (ty u64)) Affine
+    (uses (write c s))
+    (bounds (stack 1568) (steps 42000000000000))
+
+    (body
+      (when (or (== ty 0) (and (>= ty 6) (!= ty 12))) (body (return (absent))))
+      (when
+        (or
+          (== x.ty 0)
+          (!= (== ty 12) (== x.ty 12))
+          (and (< ty 5) (> x.ty ty) (not (precedes c s x (fixed (span-max ty)) false))))
+        (body
+          (return (fresh s ty))))
+      (return (Affine x.base x.offset ty))))
+
+  (fn version (params (s (ref Linear)) (key u64)) Affine
+    (uses (read s))
+    (bounds (stack 104) (steps 262144))
+
+    (body
+      (let (mut i) (type u64 s.path.top))
+      (while (> i 0)
+        (decreases i)
+        (body
+          (set! i (- i 1))
+          (when (== (at s.vars i symbol) key) (body (return (at s.vars i value))))))
+
+      (return (absent))))
+
+  (fn bind-version (params (s (ref Linear)) (key u64) (x Affine)) unit
+    (uses (write s))
+    (bounds (stack 64) (steps 128))
+
+    (body
+      (when (>= s.path.top (len s.vars))
+        (body
+          (set! s.bad true)
+          (return unit)))
+      (set! (at s.vars s.path.top) (Version key x))
+      (set! s.path.top (+ s.path.top 1))
+      (return unit)))
+
+  (fn linear-name (params (c (ref Driver)) (s (ref Linear)) (id u64)) Affine
+    (uses (read c s))
+    (bounds (stack 200) (steps 524288))
+
+    (body
+      (let key (at c.symbol id))
+      (when (or (== key c.unit-name) (>= key (len s.escaped)) (== (at s.escaped key) 1))
+        (body
+          (return (absent))))
+      (return (version s key))))
+
+  (fn shift-order
+    (params
+      (c (ref Driver))
+      (s (ref Linear))
+      (x Affine)
+      (n u64)
+      (add bool)
+      (claim bool)) Affine
+    (uses (write c s))
+    (bounds (stack 1864) (steps 44000000000000))
+
+    (body
+      (when (or (< x.ty 2) (> x.ty 5) (>= (+ x.offset n) (>> OrderBias 1)))
+        (body
+          (return (absent))))
+      (when add
+        (body
+          (let upper (Affine x.base (+ x.offset n) x.ty))
+          (let (mut max) (type Affine (Affine 1 0 5)))
+          (when (< x.ty 5) (body (set! max (fixed (span-max x.ty)))))
+          (when (precedes c s upper max false) (body (return upper)))
+          (when claim (body (return (absent))))
+          (let v (fresh s x.ty))
+          (fact s v upper false)
+          (return v)))
+      (when (<= n x.offset) (body (return (Affine x.base (- x.offset n) x.ty))))
+      (let safe (precedes c s (fixed n) x false))
+      (when (and claim (not safe)) (body (return (absent))))
+      (let v (fresh s x.ty))
+      (let plus (Affine v.base n v.ty))
+      (when safe (body (fact s plus x false)))
+      (fact s x plus false)
+      (return v)))
+
+  (fn affine-node (params (c (ref Driver)) (s (ref Linear)) (id u64) (claim bool))
+    Affine
+    (uses (write c s))
+    (bounds (stack 2320) (steps 9007199254740992))
+
+    (body
+      (let k (kind c id))
+      (when (== k Tok.Integer) (body (return (fixed (number c id)))))
+      (when (== k Tok.Name)
+        (body
+          (when (and claim (result-name c id)) (body (return s.result)))
+          (when (and claim s.post (== (find-parameter c (+ c.subject 2) id) 0))
+            (body
+              (return (absent))))
+          (return (linear-name c s id))))
+      (when (or (== k Tok.True) (== k Tok.False))
+        (body
+          (return (Affine 0 (u64 (== k Tok.True)) 1))))
+      (let a (+ id 1))
+      (when (>= a (next c id)) (body (return (absent))))
+      (let x (at s.terms a))
+      (when (== k Tok.Len)
+        (body
+          (when (== x.ty 12) (body (return (Affine x.base x.offset 5))))
+          (when (not claim) (body (return (fresh s 5))))))
+      (when (and (== k Tok.Head) (== (next c a) (next c id)))
+        (body
+          (let ty (primitive (word c id)))
+          (when (and (>= ty 2) (<= ty 5) (or (not claim) (inv-number x.ty) (== x.ty 1)))
+            (body
+              (return (coerce-order c s x ty))))))
+      (let b (next c a))
+      (when (and (< b (next c id)) (== (next c b) (next c id)))
+        (body
+          (let y (at s.terms b))
+          (when (and (or (== k Tok.Add) (== k Tok.Sub)) (inv-number y.ty) (== y.base 0))
+            (body
+              (return (shift-order c s x y.offset (== k Tok.Add) claim))))
+          (when (and (== k Tok.Add) (inv-number x.ty) (== x.base 0))
+            (body
+              (return (shift-order c s y x.offset true claim))))
+          (when
+            (and
+              (not claim)
+              (or
+                (== k Tok.Div)
+                (== k Tok.Shr)
+                (== k Tok.Add)
+                (== k Tok.Sub)
+                (== k Tok.Mul))
+              (>= x.ty 2)
+              (<= x.ty 5))
+            (body
+              (return (fresh s x.ty))))))
+      (return (absent))))
+
+  (fn affine (params (c (ref Driver)) (s (ref Linear)) (id u64) (claim bool)) Affine
+    (uses (write c s))
+    (bounds (stack 2416) (steps 18014398509481984))
+
+    (body
+      (let (mut i) (type u64 (next c id)))
+      (while (> i id)
+        (decreases (- i id))
+        (body
+          (set! i (- i 1))
+          (set! (at s.terms i) (affine-node c s i claim))))
+
+      (return (at s.terms id))))
+
+  (fn order-test
+    (params (c (ref Driver)) (s (ref Linear)) (id u64) (positive bool) (premise bool))
+    bool
+    (uses (write c s))
+    (bounds (stack 2616) (steps 36028797018963968))
+
+    (body
+      (when (not (comparison (kind c id))) (body (return false)))
+      (let (mut op) (type u64 (opcode (u32 (kind c id)))))
+      (let a (+ id 1))
+      (let b (next c a))
+      (when (or (>= b (next c id)) (!= (next c b) (next c id))) (body (return false)))
+      (let (mut left) (type Affine (affine c s a true)))
+      (let (mut right) (type Affine (affine c s b true)))
+      (when (or (not (inv-number left.ty)) (not (inv-number right.ty)))
+        (body
+          (return false)))
+      (when (and (!= left.ty right.ty) (!= left.ty 11) (!= right.ty 11))
+        (body
+          (return false)))
+      (when (not positive) (body (set! op (complement-relation op))))
+      (when (>= op 17)
+        (body
+          (let swap left)
+          (set! left right)
+          (set! right swap)
+          (set! op (reverse-relation op))))
+      (when premise
+        (body
+          (if (== op 14)
+            (body
+              (when (precedes c s left right false) (body (fact s left right true)))
+              (when (precedes c s right left false) (body (fact s right left true))))
+            (body
+              (fact s left right (== op 15))
+              (when (== op 13) (body (fact s right left false)))))
+          (return true)))
+      (when (== op 14)
+        (body
+          (return (or (precedes c s left right true) (precedes c s right left true)))))
+      (return
+        (and
+          (precedes c s left right (== op 15))
+          (or (!= op 13) (precedes c s right left false))))))
+
+  (fn guard-facts (params (c (ref Driver)) (s (ref Linear)) (id u64) (positive bool))
+    unit
+    (uses (write c s))
+    (bounds (stack 2688) (steps 72057594037927936))
+
+    (body
+      (let (mut i) (type u64 id))
+      (while (< i (next c id))
+        (decreases (- (next c id) i))
+        (body
+          (let k (kind c i))
+          (if (or (and positive (== k Tok.And)) (and (not positive) (== k Tok.Or)))
+            (body
+              (set! i (+ i 1)))
+            (body
+              (let _
+                (order-test c s
+                  (+ i (u64 (== k Tok.Not)))
+                  (!= positive (== k Tok.Not)) true))
+              (set! i (next c i))))))
+
+      (return unit)))
+
+  (fn forget-writes (params (c (ref Driver)) (s (ref Linear)) (block-id u64)) unit
+    (uses (read c) (write s))
+    (bounds (stack 456) (steps 1125899906842624))
+
+    (body
+      (for i (+ block-id 1) (next c block-id)
+        (body
+          (when (and (== (kind c i) Tok.Set) (== (kind c (+ i 1)) Tok.Name))
+            (body
+              (let v (linear-name c s (+ i 1)))
+              (when (!= v.ty 0)
+                (body
+                  (bind-version s (at c.symbol (+ i 1)) (fresh s v.ty))))))))
+
+      (return unit)))
+
+  (fn linear-statement (params (c (ref Driver)) (s (ref Linear)) (id u64) (step bool))
+    unit
+    (uses (write c s))
+    (bounds (stack 3008) (steps 108086391056891904))
+
+    (body
+      (let k (kind c id))
+      (let a (+ id 1))
+      (let b (next c a))
+      (when (and step (== k Tok.Assert)) (body (guard-facts c s a true)))
+      (when
+        (or (== k Tok.Let) (== k Tok.Var) (and (== k Tok.Set) (== (kind c a) Tok.Name)))
+        (body
+          (when (and (== k Tok.Let) (discard-binding c id)) (body (return unit)))
+          (let before (linear-name c s a))
+          (let (mut value) (type Affine))
+          (if (== k Tok.Var)
+            (body
+              (let init (next c b))
+              (let (mut v) (type Affine (fixed 0)))
+              (when (< init (next c id)) (body (set! v (affine c s init false))))
+              (set! value (coerce-order c s v (span-type c b))))
+            (body
+              (set! value (affine c s b false))
+              (when (== k Tok.Set)
+                (body
+                  (set! value (coerce-order c s value before.ty))))))
+          (when (and (== value.ty 12) (not s.stable)) (body (set! value (absent))))
+          (bind-version s (at c.symbol a) value)))
+      (return unit)))
+
+  (fn linear-result (params (c (ref Driver)) (s (ref Linear)) (id u64)) unit
+    (uses (write c s))
+    (bounds (stack 2808) (steps 144115188075855872))
+
+    (body
+      (let spec-id (slot c c.subject Tok.Spec))
+      (when (== spec-id 0) (body (return unit)))
+      (let post (last-child c spec-id))
+      (let (mut i) (type u64 (+ post 1)))
+      (let ty (span-type c (after-second c c.subject)))
+      (let value (affine c s id false))
+      (set! s.result (coerce-order c s value ty))
+      (set! s.post true)
+      (while (< i (next c post))
+        (decreases (- (next c post) i))
+        (body
+          (when (and (comparison (kind c i)) (!= (at c.evidence i) 1))
+            (body
+              (let ok (order-test c s i true false))
+              (set! (at s.marks i) (| (at s.marks i) (+ 1 (u8 (not ok)))))))
+          (set! i (next-conjunct c i))))
+
+      (set! s.result (absent))
+      (set! s.post false)
+      (return unit)))
+
+  (fn trace-iteration (params (c (ref Driver)) (s (ref Linear)) (block-id u64)) bool
+    (uses (write c s))
+    (bounds (stack 3112) (steps 126100789566373888))
+
+    (body
+      (let (mut id) (type u64 (+ block-id 1)))
+      (while (and (not s.bad) (< id (next c block-id)))
+        (decreases (- (next c block-id) id))
+        (body
+          (let k (kind c id))
+          (when (== k Tok.Return) (body (return true)))
+          (let (mut resume) (type u64 (next c id)))
+          (if (or (== k Tok.If) (== k Tok.When))
+            (body
+              (let test (+ id 1))
+              (let yes (next c test))
+              (let no (next c yes))
+              (if
+                (and
+                  (== k Tok.When)
+                  (< (+ yes 1) no)
+                  (== (kind c (+ yes 1)) Tok.Return))
+                (body
+                  (guard-facts c s test false))
+                (body
+                  (if (>= s.bits 5)
+                    (body
+                      (forget-writes c s id))
+                    (body
+                      (let positive (!= (& (>> s.route s.bits) 1) 0))
+                      (set! s.bits (+ s.bits 1))
+                      (guard-facts c s test positive)
+                      (when positive (body (set! resume (+ yes 1))))
+                      (when (and (not positive) (< no resume))
+                        (body
+                          (set! resume (+ no 1)))))))))
+            (body
+              (if (or (== k Tok.For) (== k Tok.While))
+                (body
+                  (forget-writes c s id))
+                (body
+                  (when (!= k Tok.Body) (body (linear-statement c s id true)))))))
+          (set! id resume)))
+
+      (return false)))
+
+  (fn loop-head (params (c (ref Driver)) (s (ref Linear)) (loop u64)) Affine
+    (uses (read c) (write s))
+    (bounds (stack 568) (steps 2251799813685248))
+
+    (body
+      (forget-writes c s (last-child c loop))
+      (when (== (kind c loop) Tok.While) (body (return (absent))))
+      (let v (fresh s 5))
+      (bind-version s (at c.symbol (+ loop 1)) v)
+      (return v)))
+
+  (fn take-step
+    (params
+      (c (ref Driver))
+      (s (ref Linear))
+      (loop u64)
+      (limit Affine)
+      (counter Affine)) unit
+    (uses (write c s))
+    (bounds (stack 2736) (steps 108086391056891904))
+
+    (body
+      (if (== (kind c loop) Tok.While)
+        (body
+          (guard-facts c s (+ loop 1) true))
+        (body
+          (fact s counter limit true)))
+      (return unit)))
+
+  (fn preserves-order
+    (params (c (ref Driver)) (s (ref Linear)) (loop u64) (limit Affine) (goal u64)) bool
+    (uses (write c s))
+    (bounds (stack 3296) (steps 144115188075855872))
+
+    (body
+      (let counter (loop-head c s loop))
+      (when (not (order-test c s goal true true)) (body (return false)))
+      (take-step c s loop limit counter)
+      (let snapshot s.path)
+      (let (mut route) (type u64 0))
+      (let (mut routes) (type u64 1))
+      (while (< route routes)
+        (decreases (- 32 route))
+        (body
+          (set! s.path snapshot)
+          (set! s.route route)
+          (set! s.bits 0)
+          (when (not (trace-iteration c s (last-child c loop)))
+            (body
+              (when (== (kind c loop) Tok.For)
+                (body
+                  (let next-counter (shift-order c s counter 1 true false))
+                  (bind-version s (at c.symbol (+ loop 1)) next-counter)))
+              (when (not (order-test c s goal true false)) (body (return false)))))
+          (let choices (<< (u64 1) s.bits))
+          (when (> choices routes) (body (set! routes choices)))
+          (set! route (+ route 1))))
+
+      (return true)))
+
+  (fn linear-loop-body (params (c (ref Driver)) (s (ref Linear)) (id u64)) Affine
+    (uses (write c s))
+    (bounds (stack 3640) (steps 288230376151711744))
+
+    (body
+      (let a (+ id 1))
+      (let counting (== (kind c id) Tok.For))
+      (let (mut inv) (type u64 (next c a)))
+      (let (mut limit) (type Affine))
+      (let (mut start) (type Affine))
+      (let loop-body (last-child c id))
+      (when counting
+        (body
+          (let stop (next c (+ a 1)))
+          (set! start (coerce-order c s (affine c s (+ a 1) false) 5))
+          (set! limit (coerce-order c s (affine c s stop false) 5))
+          (set! inv (next c stop))
+          (for j loop-body (next c id)
+            (body
+              (when (and (may-rebind (kind c j)) (same c a (+ j 1)))
+                (body
+                  (set! s.bad true)))))
+
+          (bind-version s (at c.symbol a) start)))
+      (let entry s.path)
+      (when (and (== (kind c inv) Tok.Invariant) (not s.bad))
+        (body
+          (let (mut i) (type u64 (+ inv 1)))
+          (while (< i (next c inv))
+            (decreases (- (next c inv) i))
+            (body
+              (when
+                (and
+                  (comparison (kind c i))
+                  (order-test c s i true false)
+                  (preserves-order c s id limit i))
+                (body
+                  (set! (at s.marks i) 1)))
+              (set! s.path entry)
+              (set! i (next-conjunct c i))))))
+      (let counter (loop-head c s id))
+      (when (== (kind c inv) Tok.Invariant)
+        (body
+          (let (mut i) (type u64 (+ inv 1)))
+          (while (< i (next c inv))
+            (decreases (- (next c inv) i))
+            (body
+              (when (== (at s.marks i) 1)
+                (body
+                  (let _ (order-test c s i true true))))
+              (set! i (next-conjunct c i))))))
+      (return limit)))
+
+  (fn linear-block (params (c (ref Driver)) (s (ref Linear)) (block-id u64)) bool
+    (uses (write c s))
+    (bounds (stack 3928) (steps 360287970189639680))
+
+    (body
+      (let (mut scope) (type u64 block-id))
+      (let (mut depth) (type u64 0))
+      (let (mut id) (type u64 (+ block-id 1)))
+      (let (mut done) (type bool false))
+      (while (and (not s.bad) (< id (next c block-id)))
+        (decreases (- (next c block-id) id))
+        (body
+          (let k (kind c id))
+          (let test (+ id 1))
+          (let loop (or (== k Tok.For) (== k Tok.While)))
+          (if (or loop (== k Tok.If) (== k Tok.When))
+            (body
+              (when (>= depth (len s.frames))
+                (body
+                  (set! s.bad true)
+                  (return false)))
+              (let frame (ref (at s.frames depth)))
+              (set! frame.outer scope)
+              (set! frame.control id)
+              (set! frame.taken false)
+              (set! depth (+ depth 1))
+              (if loop
+                (body
+                  (let limit (linear-loop-body c s id))
+                  (set! frame.snapshot s.path)
+                  (set! scope (last-child c id))
+                  (take-step c s id limit (linear-name c s test)))
+                (body
+                  (set! frame.snapshot s.path)
+                  (set! scope (next c test))
+                  (guard-facts c s test true)))
+              (set! id (+ scope 1)))
+            (body
+              (for j id (next c id)
+                (body
+                  (when (== (kind c j) Tok.Body) (body (set! s.bad true)))))
+
+              (if (== k Tok.Return)
+                (body
+                  (linear-result c s test)
+                  (set! id (next c scope))
+                  (set! done true))
+                (body
+                  (linear-statement c s id false)
+                  (set! id (next c id))))))
+          (while (and (> depth 0) (== id (next c scope)))
+            (decreases (+ depth (- (next c block-id) id)))
+            (body
+              (let frame (ref (at s.frames (- depth 1))))
+              (let parent frame.control)
+              (let tag (kind c parent))
+              (let a (+ parent 1))
+              (set! s.path frame.snapshot)
+              (if (< id (next c parent))
+                (body
+                  (set! frame.taken done)
+                  (set! done false)
+                  (guard-facts c s a false)
+                  (set! scope id)
+                  (set! id (+ id 1)))
+                (body
+                  (set! depth (- depth 1))
+                  (set! scope frame.outer)
+                  (if (or (== tag Tok.For) (== tag Tok.While))
+                    (body
+                      (set! done false)
+                      (if (== tag Tok.For)
+                        (body
+                          (bind-version s (at c.symbol a) (absent)))
+                        (body
+                          (guard-facts c s a false))))
+                    (body
+                      (let yes (next c a))
+                      (let both (== tag Tok.If))
+                      (let left (or frame.taken (and (not both) done)))
+                      (let right (and both done))
+                      (when (!= left right) (body (guard-facts c s a right)))
+                      (when (not left) (body (forget-writes c s yes)))
+                      (when (and both (not right))
+                        (body
+                          (forget-writes c s (next c yes))))
+                      (set! done (and left right))
+                      (when done (body (set! id (next c scope))))))))))))
+
+      (return done)))
+
+  (fn audit-orders (params (c (ref Driver)) (s (ref Linear)) (d u64)) unit
+    (uses (write c s))
+    (bounds (stack 4256) (steps 432345564227567616))
+
+    (body
+      (let block-id (last-child c d))
+      (let spec-id (slot c d Tok.Spec))
+      (let (mut needed) (type bool (!= spec-id 0)))
+      (for j block-id (next c d)
+        (body
+          (let k (kind c j))
+          (when (or (== k Tok.Escape) (== k Tok.Handle) (== k Tok.Case))
+            (body
+              (return unit)))
+          (when (or (== k Tok.If) (== k Tok.When) (== k Tok.While) (== k Tok.For))
+            (body
+              (let (mut end) (type u64 (next c (+ j 1))))
+              (when (== k Tok.For) (body (set! end (last-child c j))))
+              (for i (+ j 1) end
+                (body
+                  (when (== (kind c i) Tok.Body) (body (return unit)))))))
+          (when (== k Tok.Invariant) (body (set! needed true)))))
+
+      (when (not needed) (body (return unit)))
+      (set! s.path (PathState 0 0 2))
+      (set! s.stable (!= (& (at c.evidence d) PreservesLengths) 0))
+      (set! s.bad false)
+      (set! s.result (absent))
+      (set! c.subject d)
+      (fact s (fixed 0x3fffffffffff) (Affine 1 0 5) false)
+      (for j block-id (next c d)
+        (body
+          (let k (kind c j))
+          (when (or (== k Tok.Let) (== k Tok.Var) (== k Tok.For))
+            (body
+              (let key (at c.symbol (+ j 1)))
+              (when (< key (len s.escaped))
+                (body
+                  (if
+                    (or
+                      (!= (at s.escaped key) 0)
+                      (!= (find-parameter c (+ d 2) (+ j 1)) 0))
+                    (body
+                      (set! (at s.escaped key) 1))
+                    (body
+                      (set! (at s.escaped key) 2)))))))
+          (when
+            (or
+              (== k Tok.Ref)
+              (and (== k Tok.Set) (!= (find-parameter c (+ d 2) (+ j 1)) 0)))
+            (body
+              (let key (at c.symbol (+ j 1)))
+              (when (< key (len s.escaped)) (body (set! (at s.escaped key) 1)))))))
+
+      (let (mut p) (type u64 (+ d 3)))
+      (while (< p (after-second c d))
+        (decreases (- (after-second c d) p))
+        (body
+          (let ty (span-type c (+ p 1)))
+          (when (or (!= ty 12) s.stable)
+            (body
+              (bind-version s (at c.symbol p) (fresh s ty))))
+          (set! p (next c p))))
+
+      (when (has-pre c spec-id)
+        (body
+          (let (mut i) (type u64 (+ spec-id 2)))
+          (while (< i (next c (+ spec-id 1)))
+            (decreases (- (next c (+ spec-id 1)) i))
+            (body
+              (let _ (order-test c s i true true))
+              (set! i (next-conjunct c i))))))
+      (let total (linear-block c s block-id))
+      (for j (+ d 2) (next c d)
+        (body
+          (let k (kind c j))
+          (when (and (may-rebind k) (< (at c.symbol (+ j 1)) (len s.escaped)))
+            (body
+              (set! (at s.escaped (at c.symbol (+ j 1))) 0)))
+          (when (and (not s.bad) (or total (> j block-id)) (== (at s.marks j) 1))
+            (body
+              (set! (at c.evidence j) 1)))))
+
+      (return unit)))
+
+  (fn linear-audit (params (c (ref Driver))) unit
+    (uses (write c))
+    (bounds (stack 4648) (steps 504403158265495552))
+
+    (body
+      (when (or (< (len c.calls) 3075) (< (len c.relocs) (* 3 c.count)))
+        (body
+          (return unit)))
+      (let (mut state) (type Linear))
+      (set! state.frames (view-as OrderFrame (window c.calls 2304 771)))
+      (set! state.vars (view-as Version (window c.calls 0 2048)))
+      (set! state.facts (view-as u64 (window c.calls 2048 256)))
+      (set! state.marks (window c.relocs c.count c.count))
+      (set! state.escaped (window c.relocs (* 2 c.count) c.count))
+      (set! state.terms (view-as Affine c.values))
+      (for j 0 c.count
+        (body
+          (set! (at state.escaped j) 0)
+          (set! (at state.marks j) 0)))
+
+      (for j 0 c.globals
+        (body
+          (let d (at c.decl j))
+          (when (== (kind c d) Tok.Fn) (body (audit-orders c (ref state) d)))))
+
+      (return unit)))
+
   (fn preflight (params (c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 264088) (steps 576460752303423488))
@@ -4409,6 +5163,7 @@
             (body
               (let d (at c.decl j))
               (when (== (kind c d) Tok.Fn) (body (op-sites c d true)))))))
+      (when (!= (len c.evidence) 0) (body (linear-audit c)))
       (set! c.subject 0)
       (set! c.top 0)
       (set! c.strict-vc false)
