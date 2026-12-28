@@ -130,6 +130,46 @@ def shared_guards(vm, directory):
         run(image, status=42)
 
 
+def frame_tests(vm, directory):
+    source, image = directory / 'frame-tests.blade', directory / 'frame-tests'
+    source.write_text("""(module FrameTest (export main) (import)
+        (fn choose ((b bool)) u64 (uses) (bounds (stack 512) (steps 1024))
+          (let (mut gap) (type (array u64 20)))
+          (let wide (not b))
+          (when b (when (not wide) (return 15)))
+          (when wide (return 27))
+          (return 99))
+        (fn main () u64 (uses) (bounds (stack 1024) (steps 2048))
+          (let word (u64 256))
+          (when word (return (+ (choose true) (choose false))))
+          (return 1)))""")
+    compile_program(vm, [source], image)
+    run(image, status=42)
+    # Test the byte in place for either branch sense. The argument
+    # uses disp8 and the local beyond gap needs disp32. Bit 8
+    # of word must still affect the integer condition.
+    code = image.read_bytes()[149:]
+    assert bytes.fromhex('80 7d 10 00 74') in code
+    far = bytes.fromhex('80 bd') + struct.pack('<i', -168)
+    assert far + bytes.fromhex('00 75') in code
+    assert far + bytes.fromhex('00 74') in code
+
+
+def window_guards(image):
+    # Both windows check start and length at the same stack depth.
+    # The second JB must target the first JB, which jumps to the trap.
+    code = image.read_bytes()
+    prefix = bytes.fromhex('48 29 ce 0f 82')
+    assert code.count(prefix) == 2
+    pos = 149
+    for _ in range(2):
+        start = code.index(prefix, pos) + 3
+        assert start + 6 + struct.unpack_from('<i', code, start + 2)[0] == 137
+        pos = start + 6
+        assert code[pos:pos+4] == bytes.fromhex('48 39 d6 72')
+        assert pos + 5 + struct.unpack_from('b', code, pos + 4)[0] == start
+
+
 def frame_arithmetic(vm, directory):
     source, image = directory / 'arithmetic.blade', directory / 'arithmetic'
     # A parameter uses disp8. The local beyond gap needs disp32.
@@ -213,10 +253,12 @@ def main(directory):
     guards(vm, directory)
     shared_guards(vm, directory)
     shared_returns(vm, directory)
+    frame_tests(vm, directory)
     frame_arithmetic(vm, directory)
     windows = directory / 'windows.blade'
     windows.write_text(WINDOW_SOURCE)
     compile_program(vm, [windows], directory / 'windows-boot')
+    window_guards(directory / 'windows-boot')
     check_windows(directory / 'windows-boot')
     cold = []
     for i in range(9):
