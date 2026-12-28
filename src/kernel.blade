@@ -94,11 +94,14 @@
     (uses (read s))
     (bounds (stack 120) (steps 3000000))
     (spec
-      (requires (<= n (min (len s) 1024)) (clause_prefix s n) (< assumptions (<< 1 60)))
+      (requires
+        (<= n (min (len s) 1024))
+        (forall i 0 n (< (at s i) (<< 1 60)))
+        (< assumptions (<< 1 60)))
       (ensures
         (unit_consequence s n assumptions result)
         (<= result (<< 1 60))
-        (or (== result (<< 1 60)) (subset_bits assumptions result))))
+        (or (== result (<< 1 60)) (== (& assumptions result) assumptions))))
 
     (body
       (let (mut facts) (type u64 assumptions))
@@ -128,15 +131,26 @@
     (uses (read code) (read vcs))
     (bounds (stack 152) (steps 1000000))
     (spec
-      (requires (typed_mir code))
+      (requires
+        (and
+          (Mir.well_formed_ssa code (len code))
+          (forall i 1
+            (len code)
+            (and (> (at code i op) Opcode.Invalid) (<= (at code i op) CheckOp.Order)))))
       (ensures
         (implies result (<= (len code) 65536))
-        (implies result (all (> id 0) (< id (len vcs)) (anchored code vcs id)))))
+        (implies result (and (> id 0) (< id (len vcs))))
+        (implies result
+          (forall v
+            (window vcs id 1)
+            (and
+              (< v.site (len code))
+              (prior-pair v.path v.a v.site)
+              (== (at code v.path op) Opcode.Block)
+              (== (at code v.site a) v.a))))))
 
     (body
-      (when (or (not (prior-ref id (len vcs))) (> (len code) 65536))
-        (body
-          (return false)))
+      (when (or (<= id 0) (>= id (len vcs)) (> (len code) 65536)) (body (return false)))
       (let v (ref (at vcs id)))
       (let p v.path)
       (let end v.site)
@@ -264,7 +278,7 @@
     (uses (read code) (read vcs))
     (bounds (stack 440) (steps 8000000))
     (spec
-      (requires (anchored code vcs id))
+      (requires (valid-context code vcs id))
       (ensures (implies result (inductive_obligation code vcs id))))
 
     (body
@@ -497,9 +511,20 @@
     (uses (read code) (read vcs))
     (bounds (stack 728) (steps 16000000))
     (spec
-      (requires (anchored code vcs id))
+      (requires (valid-context code vcs id))
       (ensures
-        (implies result (and (valid_vc code vcs id) (direct-rule code (at vcs id))))))
+        (implies result
+          (and
+            (valid_vc code vcs id)
+            (implies
+              (== (at vcs id kind) Claim.Order)
+              (prove-order-path code (at vcs id site)))
+            (implies
+              (in-range (at vcs id kind) Claim.Initialization Claim.Decrease)
+              (prove-induction code vcs id))
+            (implies
+              (in-range (at vcs id kind) Claim.CallPrecondition Claim.BitBound)
+              (prove-interval code))))))
 
     (body
       (let v (ref (at vcs id)))
@@ -575,7 +600,14 @@
     (spec
       (requires (< i 31) (< i (len code)))
       (ensures
-        (difference_edge code i negative result)
+        (implies
+          (!= result 0)
+          (and
+            (in-range (at code i op) Opcode.Less Opcode.GreaterEqual)
+            (in-range
+              (& result 0xfffffffff)
+              (- 0x100000001 (^ (u64 negative) (& (at code i op) 1)))
+              (- 0x2ffffffff (^ (u64 negative) (& (at code i op) 1))))))
         (implies (!= result 0) (and (< (>> result 43) i) (< (& (>> result 36) 31) i)))))
 
     (body
@@ -814,7 +846,9 @@
     (uses (read code) (write s))
     (bounds (stack 464) (steps 34000000))
     (spec
-      (requires (trace-window code end s) (straight_line code path end))
+      (requires
+        (and (<= end 31) (< end (len code)) (>= (len s) 4096))
+        (straight_line code path end))
       (ensures
         (implies (!= result 0) (entailed_clause code path end result))
         (< result (<< 1 60))))
@@ -874,21 +908,45 @@
     (uses (read code) (read vcs) (read cert) (write s))
     (bounds (stack 944) (steps 34817341333))
     (spec
-      (requires (typed_mir code) (generated_vcs code vcs) (disjoint s code vcs cert))
+      (requires
+        (and
+          (Mir.well_formed_ssa code (len code))
+          (forall i 1
+            (len code)
+            (and (> (at code i op) Opcode.Invalid) (<= (at code i op) CheckOp.Order))))
+        (exists n 1
+          (+ (len vcs) 1)
+          (and
+            (Vcgen.all_obligations code (len code) vcs n)
+            (anchored-sites vcs n (len code))))
+        (disjoint s code vcs cert))
       (ensures
+        (implies result (and (>= (old count) 1) (<= (old count) 4096)))
+        (implies result (<= (old count) (len (old cert))))
+        (implies result (>= (len (old s)) 4096))
         (implies result
-          (all
+          (and
+            (valid-context code vcs id)
             (valid_vc code vcs id)
-            (> count 0)
             (== (% count 4) 0)
-            (<= count (min 4096 (len cert)))
-            (>= (len s) 4096)))
+            (implies
+              (== (at cert 0) Rule.Direct)
+              (and
+                (== count 4)
+                (== (at cert 1) id)
+                (== (at cert 2) (at vcs id site))
+                (== (at cert 3) (at vcs id kind))))))
         (unchanged code vcs cert)))
 
     (body
-      (let size (and (in-range count 1 4096) (== (% count 4) 0)))
-      (let fits (and (<= count (len cert)) (>= (len s) 4096)))
-      (when (not (and size (and fits (valid-context code vcs id))))
+      (let capacity (len cert))
+      (let room (len s))
+      (when
+        (or
+          (or (< count 1) (> count 4096) (!= (% count 4) 0))
+          (> count capacity)
+          (< room 4096)
+          (not (valid-context code vcs id)))
         (body
           (return false)))
       (let v (at vcs id))
