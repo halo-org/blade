@@ -119,6 +119,22 @@
     (set! (at c.pc i) (+ d 256))
     (return unit))
 
+  (fn analysis-frame ((id u64) (cursor u64) (base u64) (count u64) (end u64) (ty u64))
+    CtFrame
+    (bounds (stack 88) (steps 11))
+    (spec
+      (ensures
+        (== result.id id)
+        (== result.phase 0)
+        (== result.cursor cursor)
+        (== result.base base)
+        (== result.count count)
+        (== result.used 0)
+        (== result.left end)
+        (== result.ty ty)))
+
+    (return (CtFrame id 0 cursor base count 0 end ty)))
+
   (fn enter ((c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
     (uses (write c v))
     (bounds (stack 1400) (steps 72057594037927936))
@@ -175,7 +191,9 @@
       (return unit))
     (set! (at c.pc d) 128)
     (set! (at c.pc (+ d 2)) b)
-    (set! (at v.frames v.depth) (CtFrame d 0 b v.base v.count 0 (next c d) result-type))
+    (set!
+      (at v.frames v.depth)
+      (analysis-frame d b v.base v.count (next c d) result-type))
     (set! v.depth (+ v.depth 1))
     (set! v.base v.count)
     (let (mut p) (type u64 (+ d 3)))
@@ -248,6 +266,17 @@
 
     (return (or (== k Tok.Var) (== k Tok.Let) (== k Tok.For))))
 
+  (fn annotation ((parent u64)) CtInfo
+    (bounds (stack 56) (steps 7))
+    (spec
+      (ensures
+        (== result.ty 0)
+        (== result.source 0)
+        (== result.offset 0)
+        (== result.parent parent)))
+
+    (return (CtInfo 0 0 0 parent)))
+
   (fn annotate ((c (ref Driver)) (v (ref CtMachine)) (sp u64)) unit
     (uses (write c v))
     (bounds (stack 1704) (steps 144115188075855872))
@@ -277,7 +306,7 @@
       (when (and (label-form outer) (== i (next c (+ f.used 1))))
         (set! f.cursor (next c f.used))
         (return unit)))
-    (set! (at v.info i) (CtInfo 0 0 0 f.used))
+    (set! (at v.info i) (annotation f.used))
     (set! f.used i)
     (when (== k Tok.Body)
       (push-name v 0 f.left (next c i))
@@ -329,7 +358,7 @@
     (uses linux (write c v))
     (bounds (stack 1832) (steps 180143985094819840))
 
-    (set! (at v.frames 0) (CtFrame root 0 (+ root 1) 0 0 0 (next c root) 0))
+    (set! (at v.frames 0) (analysis-frame root (+ root 1) 0 0 (next c root) 0))
     (set! v.depth 1)
     (set! v.base 0)
     (set! v.count 0)
@@ -380,6 +409,14 @@
     (set! c.size out.used)
     (return (+ total size)))
 
+  (fn clear-slot ((c (ref Driver)) (info (mut-slice CtInfo)) (id u64) (empty u64)) unit
+    (uses (write c info))
+    (bounds (stack 128) (steps 512))
+
+    (when (!= (kind c id) Tok.Enum) (set! (at c.pc id) empty))
+    (set! (at info id) (annotation empty))
+    (return unit))
+
   (fn fold-constants ((c (ref Driver))) unit
     (uses linux (write c))
     (bounds (stack 51384) (steps 216172782113783808))
@@ -401,33 +438,34 @@
                     (== n.flat (+ FoldedTable n.start))
                     (<= (+ n.start n.size) c.size)))))))))
 
+    (let empty (u64 0))
     (let (mut machine) (type CtMachine))
-    (let (mut blank) (type CtInfo))
     (set! machine.nodes c.nodes)
-    (set! machine.info (view-as CtInfo c.values))
+    (let info (view-as CtInfo c.values))
+    (set! machine.info info)
     (set! machine.data c.source)
     (let nodes (u64 c.count))
     (assert (<= nodes 262144))
-    (for i 0 nodes
+    (for i empty nodes
       (invariant (<= i nodes))
-      (when (!= (kind c i) Tok.Enum) (set! (at c.pc i) 0))
-      (set! (at machine.info i) blank))
+      (clear-slot c info i empty))
 
     (set! machine.symbols c.symbol)
     (set! machine.arguments c.pc)
     (set! machine.bytes (window (view-as u8 c.calls) 0 (- CtStorage CtStack)))
     (let (mut module-id) (type u64 0))
-    (let (mut total) (type u64 0))
+    (let (mut total) (type u64))
     (let globals (u64 c.globals))
     (assert (<= globals 4096))
     (for j 0 globals
       (invariant (<= j globals))
-      (let d (u64 (at c.decl j)))
+      (let d (at c.decl j))
       (when (== (kind c d) Tok.Const)
         (let root (after-second c d))
         (when (== (kind c root) Tok.Comptime)
-          (when (!= module-id (owner c d))
-            (set! module-id (owner c d))
+          (let file (owner c d))
+          (when (!= module-id file)
+            (set! module-id file)
             (set! total 0)
             (set! machine.fuel CtSteps))
           (let ty (declared c (+ d 2)))
@@ -439,9 +477,8 @@
             (reject c root machine.site machine.fault))
           (set! total (materialize c (ref machine) root total)))))
 
-    (for reset 0 nodes
+    (for reset empty nodes
       (invariant (<= reset nodes))
-      (when (!= (kind c reset) Tok.Enum) (set! (at c.pc reset) 0))
-      (set! (at machine.info reset) blank))
+      (clear-slot c info reset empty))
 
     (return unit)))
