@@ -354,6 +354,24 @@ def crossing_branches(vm, directory):
                 '48 ff 45 f8 ' + back) in code
 
 
+def string_buckets(vm, directory):
+    # Equal lengths and identical endpoints force a shared literal bucket.
+    # Check the emitted bytes, including escaped quotes, not just lengths.
+    source, image = directory / 'strings.blade', directory / 'strings'
+    for n in (7, 8, 9, 15, 16, 17, 127, 128, 129):
+        strings = ['a' + c * (n-2) + 'z' for c in ('"', '\\', '\n')]
+        order = [0, 1, 0, 2, 1, 2, 0]
+        writes = []
+        for i in order:
+            text = strings[i].replace('\\', r'\\').replace('"', r'\"').replace('\n', r'\n')
+            writes.append(f'(let _ (write 1 "{text}"))')
+        source.write_text(f"""(module Strings (export main) (import)
+            (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+              {' '.join(writes)} (return 0)))""")
+        compile_program(vm, [source], image)
+        assert run(image) == ''.join(strings[i] for i in order).encode(), n
+
+
 def wide_literals(vm, directory):
     # read-s1 changes representation at 16 characters. Check each byte
     # independently when the decimal and hex spellings cross that edge.
@@ -402,6 +420,7 @@ def main(directory):
     shared_guards(vm, directory)
     shared_returns(vm, directory)
     crossing_branches(vm, directory)
+    string_buckets(vm, directory)
     wide_literals(vm, directory)
     frame_tests(vm, directory)
     frame_arithmetic(vm, directory)

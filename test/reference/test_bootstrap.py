@@ -1054,6 +1054,18 @@ def fixed_point_cases(tmp, root, images):
         bad.write_bytes(data[:-1])
         assert checked(*gate, *args, status=1, error=error).stdout == b''
 
+    # Compiler images can be word aligned. Exercise every short tail
+    # after the last full word, including a mismatch in the final byte.
+    left, right = tmp / 'left', tmp / 'right'
+    for n in range(1, 25):
+        data = bytes(range(n))
+        left.write_bytes(data)
+        right.write_bytes(data)
+        args = [left, right, left, right, right]
+        assert checked(*gate, *args).stdout == b'1\n'
+        right.write_bytes(data[:-1] + bytes([data[-1] ^ 128]))
+        assert checked(*gate, *args, status=1, error=b'blade1 and blade2 differ\n').stdout == b''
+
 
 def test_bootstrap(samples=1):
     assert samples > 0
