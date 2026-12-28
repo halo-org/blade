@@ -192,7 +192,7 @@ static int partition(Cursor *c) {
    an unrestricted BSF. The final group may overlap the preceding one. */
 static int prefix_search(Cursor *c) {
     if (!bytes(c,"8bbe") || read_n(c,4) > 65536 ||
-        !bytes(c,"81f100000080 660f6ec1 660f70c000 660f76c9 660f72f11f b8")) return 0;
+        !bytes(c,"81f1ffffff7f 660f6ec1 660f70c000 660f76c9 660f72d101 b8")) return 0;
     uint64_t stop = read_n(c,4);
     unsigned cap = 4, base = 0;
     while (cap < 31 && stop != (1u << cap)) ++cap;
@@ -204,7 +204,7 @@ static int prefix_search(Cursor *c) {
         uint64_t d = read_n(c,mod == 0x56 ? 1 : 4);
         if (!i) base = d;
         if (mod != (d < 128 ? 0x56u : 0x96u) || base > 65536 || d != base+offset*4 ||
-            !bytes(c,"660fefd1 660f6fd8 660f66da 0f50d3") ||
+            !bytes(c,"660fefd1 660f66d0 0f50d2") ||
             (i && (!bytes(c,"c1e2") || read_n(c,1) != offset)) || !bytes(c,"09d0")) return 0;
     }
     return bytes(c,"f7d0 0fbcc0 39f8 0f47c7 83f8") && read_n(c,1) == cap &&
