@@ -782,8 +782,10 @@
     (uses (write c))
     (bounds (stack 1352) (steps 140737488355328))
 
-    (let (mut r) (type u64 (home c id)))
-    (when (and (== r 0) c.tuned) (set! r (inherit-home c id)))
+    (let (mut r) (type u64 0))
+    (when c.tuned
+      (set! r (home c id))
+      (when (== r 0) (set! r (inherit-home c id))))
     (let o c.out)
     (let (mut pos) (type u64 0))
     (let zero (== init 0))
@@ -819,8 +821,9 @@
           (address o pos))
         (body
           (when zero (literal c 0))))
-      (mov o r 0))
-    (activate c r)
+      (mov o r 0)
+      (when (== (machine-policy c c.current) 0) (set! c.held-word (| (<< o.used 32) r)))
+      (activate c r))
     (local c id t (| pos (<< r 32)))
     (return unit))
 
@@ -837,6 +840,8 @@
     (let o c.out)
     (when (> pos 0xffffffff)
       (when (and (not value) (not (aggregate-value t))) (die c id 24))
+      (when (and value (== reg 0) (== c.held-word (| (<< o.used 32) (>> pos 32))))
+        (return t))
       (mov o (>> reg 3) (>> pos 32))
       (return t))
     (let base (+ 5 reg))
@@ -1910,12 +1915,18 @@
     (uses (write c))
     (bounds (stack 1344) (steps 4503599627370496))
 
-    (when (or (not c.tuned) (== (kind c b) Tok.Integer)) (return false))
+    (when (== (kind c b) Tok.Integer) (return false))
     (when
       (not
         (or
           (== k Tok.Ne)
           (== k Tok.Eq)
+          (and
+            (comparison k)
+            (value-name c a)
+            (value-name c b)
+            (!= (find-slot c a) 0)
+            (== (machine-policy c c.current) 0))
           (and (>= k Tok.Band) (<= k Tok.Add))
           (== k Tok.Xor)
           (== k Tok.Bor)))
@@ -2184,7 +2195,7 @@
     (uses (write c))
     (bounds (stack 1416) (steps 2251799813685248))
 
-    (let index (find-slot c a))
+    (let (mut index) (type u64 (find-slot c a)))
     (when (or (== index 0) (unit-name c a)) (return 0))
     (let slot (ref (at c.locals (- index 1))))
     (let t slot.ty)
@@ -2201,13 +2212,14 @@
         (let _ (location c (+ b 1) true))
         (le o 0x08483b48 4)
         (return t)))
-    (when c.tuned
-      (when (== r 0) (return 0))
+    (when (and c.tuned (!= r 0))
       (when (value-name c b)
-        (let rhs (scalar-home c b t))
-        (when (!= rhs 0)
-          (reg-op o 0x39 r rhs)
-          (return t))))
+        (set! index (find-slot c b))
+        (when (and (!= index 0) (== (at c.locals (- index 1) ty) t))
+          (let pos (at c.locals (- index 1) pos))
+          (when (or (> pos 0xffffffff) (== t ValueType.U64) (== t ValueType.I64))
+            (compare-limit o r pos)
+            (return t)))))
     (when (and c.inline-guards (== c.held-word (| (<< o.used 32) slot.pos))) (return 0))
     (let v (constant-rhs c b ValueType.U64))
     (when (!= (kind c v) Tok.Integer) (return 0))
@@ -2423,7 +2435,7 @@
     (when (and (and c.tuned (== k 4)) (cycle-code c id)) (return 8))
     (when (and (and c.tuned (== k 3)) (rounded-multiple c id)) (return 8))
     (when (and (and c.tuned (== k 1)) (saved-remainder c id)) (return 8))
-    (when (reversible c k a b)
+    (when (and c.tuned (reversible c k a b))
       (set! a b)
       (set! b (+ id 1)))
     (let o c.out)
@@ -2527,6 +2539,7 @@
             (restore-left c)))))
     (when (!= b rhs-token) (set! rhs t))
     (when (!= a (+ id 1))
+      (when (== alu 0x39) (set! op (u8 (reverse-relation op))))
       (let tmp t)
       (set! t rhs)
       (set! rhs tmp))
@@ -2610,6 +2623,8 @@
             (or (== t 5) (== t 9) (>= t 256))
             (<= pos 0xffffffff)
             (and (== slot.ty t) (or (not (aggregate-value t)) (< pos 1048576))))
+          (when (and c.inline-guards (== c.held-word (| (<< o.used 32) pos)))
+            (return (byte o 0x50)))
           (byte o 0xff)
           (offset o 0x35 pos)
           (return unit))))
@@ -4366,6 +4381,8 @@
         (when (and (not c.tuned) (or (not (aggregate-value t)) (>= slot.pos 1048576)))
           (let _ (converted-value c v t true))
           (store c t slot.pos v)
+          (when (and c.inline-guards c.frame-ops (== c.tags 0) (or (== t 5) (== t 9)))
+            (set! c.held-word (| (<< o.used 32) slot.pos)))
           (return unit))
         (when (and (!= r 0) (not (aggregate-value t)))
           (let _ (converted-value c v t false))
@@ -5874,8 +5891,16 @@
           (body
             (set! limit (loop-limit c id)))
           (body
-            (let _ (expression c stop))
-            (set! limit (stash c 5)))))
+            (when
+              (and c.tuned
+                (!= r 0)
+                (value-name c stop)
+                (not c.effects)
+                (== (machine-policy c c.current) 0))
+              (set! limit (stable-counter-limit c id stop)))
+            (when (== limit 0)
+              (let _ (expression c stop))
+              (set! limit (stash c 5))))))
       (local c a 5 pos)
       (let (mut edge) (type u64 0))
       (when
@@ -6086,6 +6111,7 @@
           (statement c i)
           (when
             (and (!= parent-loop 0) (== i (+ id 1)) (== (at c.nodes i kind) Tok.Let))
+            (set! c.held-word 0)
             (set! target c.out.used))
           (set! i (u64 (at c.nodes i end))))))
 
