@@ -128,8 +128,6 @@
 
   (const MaxDiagnosticText u64 2097152)
 
-  (const MaxRelatedSpans u64 64)
-
   (fn valid-span ((s (ref DiagnosticSpan))) bool
     (uses (read s))
     (bounds (stack 24) (steps 10))
@@ -181,6 +179,8 @@
     (bounds (stack 272) (steps 11349987038))
     (spec
       (ensures
+        (implies result (<= (len (old related)) 64))
+        (implies result (<= (len (old reason)) 2097152))
         (implies result (and (!= (old code) 0) (< (old code) 1000)))
         (implies result (attempted-sexp-record code primary related reason))))
 
@@ -188,9 +188,9 @@
       (or
         (== code 0)
         (>= code 1000)
-        (> (len reason) MaxDiagnosticText)
-        (not (valid-span primary))
-        (> (len related) MaxRelatedSpans))
+        (> (len reason) 2097152)
+        (> (len related) 64)
+        (not (valid-span primary)))
       (return false))
     (let count (len related))
     (assert (<= count 64))
@@ -664,9 +664,13 @@
       (complain issue Report.Syntax i PointWidth "unterminated string literal"
         "add a closing '\"' before the end of the line")))
 
-  (fn digit-stop ((src (slice u8)) (start u64) (end u64) (hex bool)) u64
+  (const DigitClass
+    (slice u8)
+    "2222222222222222222222222222222222222222222222220000000000222222211111122222222222222222222222222111111222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222")
+
+  (fn digit-stop ((src (slice u8)) (start u64) (end u64) (limit u64)) u64
     (uses (read src))
-    (bounds (stack 40) (steps 62914572))
+    (bounds (stack 40) (steps 60817430))
     (spec
       (requires (<= start end) (<= end (len src)) (<= end 2097152))
       (ensures
@@ -677,8 +681,9 @@
 
     (assert (<= end 2097152))
     (for j start end
+      (invariant (<= j 2097152) (<= j end) (<= start j))
       (let c (at src j))
-      (when (not (or (<= (- c 48) 9) (and hex (<= (- (| c 32) 97) 5)))) (return j)))
+      (when (> (at DigitClass c) limit) (return j)))
 
     (return end))
 
@@ -699,7 +704,7 @@
           (complain issue Report.Syntax i span "incomplete hexadecimal literal '0x'"
             "add a hex digit after '0x'")))
       (set! start (+ i 2)))
-    (let j (digit-stop src start end hex))
+    (let j (digit-stop src start end (+ 48 (u64 hex))))
     (when (< j end)
       (when hex
         (return
@@ -955,6 +960,14 @@
     (diag-help hint)
     (return true))
 
+  (fn has-spelling ((kind u32)) bool
+    (bounds (stack 16) (steps 13))
+    (spec
+      (ensures
+        (== result (or (== kind Tok.Name) (== kind Tok.Head) (< kind Tok.Close)))))
+
+    (return (or (== kind Tok.Name) (== kind Tok.Head) (< kind Tok.Close))))
+
   (fn explain-parse
     ((path (slice u8)) (src (slice u8)) (tokens (slice Token)) (count u64)) unit
     (uses linux (read path src tokens))
@@ -982,51 +995,50 @@
     (let expected (window info 5 exp-n))
     (let (mut label) (type (slice u8) "while parsing this form"))
     (let (mut word) (type (slice u8) ""))
-    (cond
-      (on at-eof
-        (body
-          (diag-header 3 "unexpected end of file")
-          (let eof (len src))
-          (diag-span path src eof PointWidth "expected more input")
-          (set! label "unclosed form started here")))
-      (on (< idx count)
-        (body
-          (let t (ref (at tokens idx)))
-          (let pos (u64 t.start))
-          (let size (u64 t.size))
-          (when (== reason 4)
-            (let _
-              (syntax-error path src pos size "unexpected closing ')'"
-                "remove the unmatched ')'"))
-            (return unit))
-          (when (== reason 5)
-            (let _
-              (syntax-error path src pos size "nesting exceeds 256 forms"
-                "split the expression into local bindings"))
-            (return unit))
-          (when (== reason 7)
-            (let _
-              (syntax-error path src pos size "unexpected tokens after top-level module"
-                "keep one module per source file"))
-            (return unit))
-          (let text (window src pos size))
-          (diag-header-item 3 "syntax error: unexpected " text "")
-          (diag-span path src pos size "unexpected here")
-          (when (migration-hint t.kind expected) (return unit))
-          (when (or (== t.kind Tok.Name) (or (== t.kind Tok.Head) (< t.kind Tok.Close)))
-            (set! word text))))
+    (let (mut closing) (type bool false))
+    (if at-eof
       (body
-        (diag-header 3 "syntax error: unexpected token")
-        (return (write-expected expected))))
-    (when (and (< open-idx count) (!= open-idx idx))
+        (diag-header 3 "unexpected end of file")
+        (diag-span path src (len src) PointWidth "expected more input")
+        (set! label "unclosed form started here"))
+      (body
+        (assert (< idx count))
+        (let t (ref (at tokens idx)))
+        (let pos (u64 t.start))
+        (let size (u64 t.size))
+        (when (== reason 4)
+          (let _
+            (syntax-error path src pos size "unexpected closing ')'"
+              "remove the unmatched ')'"))
+          (return unit))
+        (when (== reason 5)
+          (let _
+            (syntax-error path src pos size "nesting exceeds 256 forms"
+              "split the expression into local bindings"))
+          (return unit))
+        (when (== reason 7)
+          (let _
+            (syntax-error path src pos size "unexpected tokens after top-level module"
+              "keep one module per source file"))
+          (return unit))
+        (let text (window src pos size))
+        (diag-header-item 3 "syntax error: unexpected " text "")
+        (diag-span path src pos size "unexpected here")
+        (when (migration-hint t.kind expected) (return unit))
+        (if (has-spelling t.kind)
+          (body
+            (set! word text))
+          (body
+            (set! closing (== t.kind Tok.Close))))))
+    (when (and (!= open-idx 0xffffffff) (!= open-idx idx))
+      (assert (< open-idx count))
       (let ot (ref (at tokens open-idx)))
       (let (mut start) (type u64 (u64 ot.start)))
       (when (and (> start 0) (== (at src (- start 1)) 40)) (set! start (- start 1)))
       (diag-secondary path src start (- (+ (u64 ot.start) ot.size) start) label))
     (write-expected expected)
     (when at-eof (return (diag-help "complete the unclosed form shown above")))
-    (when (== (at tokens idx kind) Tok.Close)
-      (return (diag-help "insert the missing input before ')'")))
+    (when closing (return (diag-help "insert the missing input before ')'")))
     (when (and (== exp-n 1) (== (at expected 0) Tok.Close))
       (return (diag-help "remove the extra input or close the form before it")))
     (when (<= (len word) 1) (return unit))
