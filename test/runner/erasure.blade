@@ -61,29 +61,89 @@
     (when (same mode boot) (chmod-image output))
     (return (load output)))
 
-  (fn exercise ((s (ref Launch)) (command (slice u8))) unit
-    (uses linux (write s) (read command))
+  (struct Counts
+    (images u64)
+    (runs u64)
+    (controls u64))
+
+  (fn replay ((s (ref Launch)) (cmd (slice u8)) (first u64) (second u64) (text bool))
+    unit
+    (uses linux (write s) (read cmd))
     (bounds (stack 196608) (heap 8388608) (steps 288230376151711744))
 
-    (let text "(proof) (assert false)\n")
-    (compare-fed s command 42 "" (join text (binary "ff000103060a0f07")))
-    (return
-      (compare-fed s
-        (args command "extra") 43 ""
-        (join text (binary "ff000103060a0ffb")))))
+    (let line (select text "(proof) (assert true)\n" "(proof) (assert false)\n"))
+    (let a (select (== first 42) (join line (binary "ff000103060a0f07")) ""))
+    (let b (select (== second 43) (join line (binary "ff000103060a0ffb")) ""))
+    (compare-fed s cmd first "" a)
+    (compare-fed s (args cmd "extra") second "" b))
 
-  (fn compare-images ((s (ref Launch)) (mode (slice u8))) unit
-    (uses linux (write s) (read mode))
+  (fn edits ((s (ref Launch)) (mode (slice u8)) (reference (slice u8)) (c (ref Counts)))
+    unit
+    (uses linux (write s c) (read mode reference))
+    (bounds (stack 229376) (heap 134217728) (steps 18446744073709551615))
+
+    (let original (load fixture))
+    (let legacy (same mode boot))
+    (let start c.controls)
+    (let (mut cases) (Cursor (load "test/blade/language/erasure.cases")))
+    (while (> (len cases.data) 0)
+      (decreases (len cases.data))
+      (let (mut row) (Cursor (split (ref cases) 10)))
+      (let kind (split (ref row) 124))
+      (let first (decimal (split (ref row) 124)))
+      (let second (decimal (split (ref row) 124)))
+      (let old (split (ref row) 124))
+      (let proof (same kind "proof"))
+      (let evidence (same kind "evidence"))
+      (let guard (same kind "branch"))
+      (let text (same kind "text"))
+      (let erased (or evidence guard))
+      (need (or erased proof text (same kind "code")) kind)
+      (save (path s "@/edit") (replacement original old row.data))
+      (execute s (args project "erase @/edit") 0)
+      (save (path s "@/projected") s.output)
+      (let projected (build s mode "@/projected" "@/clean"))
+      (need (== (same reference projected) erased) old)
+      (replay s "@/clean"
+        (select erased (u64 42) first)
+        (select erased (u64 43) second) text)
+      (set! c.images (+ c.images 1))
+      (set! c.runs (+ c.runs 2))
+      (if (and (not legacy) (or proof evidence))
+        (body
+          (remove (path s "@/live"))
+          (execute s (args mode "@/edit -o @/live") (select proof 6 40))
+          (no-output s (path s "@/live"))
+          (let header
+            (select proof "Unproved VC: ensures balance: =="
+              "error[E040]: unsupported statement form 'by'"))
+          (require s (exact-line s.errors header) header))
+        (body
+          (let live (build s mode "@/edit" "@/live"))
+          (let skip (and legacy guard))
+          (need (== (same live projected) (or legacy (not guard))) old)
+          (replay s "@/live"
+            (select skip (u64 42) first)
+            (select skip (u64 43) second) text)
+          (set! c.images (+ c.images 1))
+          (set! c.runs (+ c.runs 2))))
+      (set! c.controls (+ c.controls 1)))
+
+    (need (== (- c.controls start) 8) "erasure edit coverage"))
+
+  (fn compare-images ((s (ref Launch)) (mode (slice u8)) (counts (ref Counts))) unit
+    (uses linux (write s counts) (read mode))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
 
     (let reference (build s mode fixture "@/annotated"))
-    (exercise s "@/annotated")
+    (replay s "@/annotated" 42 43 false)
+    (edits s mode reference counts)
     (let (mut pending) (type Cursor (Cursor heads)))
     (for i 0 9
       (let head (next-item (ref pending)))
       (let stripped (build s mode (join "@/" head) "@/stripped"))
       (need (same reference stripped) head)
-      (exercise s "@/stripped"))
+      (replay s "@/stripped" 42 43 false))
 
     (let legacy (same mode boot))
     (for i 0 2
@@ -120,9 +180,10 @@
     (bounds (stack 393216) (heap 1073741824) (steps 18446744073709551615))
 
     (generate-inputs s)
-    (compare-images s boot)
-    (compare-images s "build/blade1 --internal-dev")
-    (compare-images s "build/blade_rel --internal-release")
-    (count-field "erased_images=" (+ (* 3 10) 2))
-    (count-field "erasure_runs=" (+ (* 3 27) 4))
-    (return (count-field "erasure_controls=" (+ 3 2)))))
+    (let (mut counts) (Counts (+ (* 3 10) 2) (+ (* 3 27) 4) (+ 3 2)))
+    (compare-images s boot (ref counts))
+    (compare-images s "build/blade1 --internal-dev" (ref counts))
+    (compare-images s "build/blade_rel --internal-release" (ref counts))
+    (count-field "erased_images=" counts.images)
+    (count-field "erasure_runs=" counts.runs)
+    (return (count-field "erasure_controls=" counts.controls))))
