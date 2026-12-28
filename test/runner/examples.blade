@@ -630,6 +630,98 @@
 
     (+ count 4))
 
+  (fn filter-linux ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let ask (hex-bytes "1312340100000100000000000001610000010001"))
+    (let primary (join (hex-bytes "0a000001") ask))
+    (let peer (open-peer s "@/filter"))
+    (exchange s peer primary "A\n")
+    (exchange s peer (join (hex-bytes "0a1729ff") ask) "DENY\n")
+    (exchange s peer
+      (hex-bytes "0a172a0013123400000001000000000000016100001c0001") "B\n")
+    (exchange s peer (join (hex-bytes "0a172b00") ask) "DENY\n")
+    (exchange s peer (join (hex-bytes "0a172aff") ask) "B\n")
+    (exchange s peer
+      (hex-bytes "0a0000011312340100000100000000000040610000010001") "BAD\n")
+    (exchange s peer (join (hex-bytes "0affffff") ask) "A\n")
+    (exchange s peer (join (hex-bytes "c0000201") ask) "DENY\n")
+    (close-peer s peer 0)
+    (require s (same s.errors "BAD\nA\nDENY\n") "retained DNS decisions")
+    (expect s "@/filter" (hex-bytes "0a000001021234") "BAD\n")
+    (require s (same s.errors "BAD\n") "short DNS header")
+    (feed s "@/filter" (join primary (window primary 0 23)) 1)
+    (require s (and (same s.output "A\n") (== (len s.errors) 0)) "partial frame")
+    (feed s "@/filter" (repeat-text primary 9) 1)
+    (require s
+      (and (same s.output (repeat-text "A\n" 8)) (== (len s.errors) 0)) "ninth query")
+    (closed-stream s "@/filter" primary)
+    15)
+
+  (fn filter-image
+    ((s (ref Launch)) (mode (slice u8)) (files (slice u8)) (dest (slice u8))) unit
+    (uses linux (write s) (read mode files dest))
+    (bounds (stack 131072) (heap 33554432) (steps 18446744073709551615))
+
+    (let cc (args (compile-mode mode) "--invariants --nonfunc"))
+    (build-image s (args cc files) dest)
+    (when (not (same mode "tuned")) (verify-both s dest 0))
+    unit)
+
+  (fn dns-filter ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/dns_filter/linux.blade")
+    (let replay "examples/dns_filter/replay.blade")
+    (let core "examples/dns_filter/filter.blade")
+    (let service "examples/dns_filter/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups replay))
+    (let closure
+      "FilterService.serve Filter.decide Dns.dns-read-header Dns.dns-read-question NetAddr.parse-cidr NetAddr.route-put NetAddr.route-lookup Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns")
+    (app-audit s native "Filter" "" 8)
+    (app-audit s memory "Filter" closure 8)
+    (let (mut count) (app-budgets s "examples/dns_filter" entry native memory))
+    (need (>= count 92) "missing DNS filter cost controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let status" "(let _ (mmap 1)) (let status"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut ip)" "(let _ (argc)) (let (mut ip)"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56
+      "pure: Filter.classify: argc")
+    (store s "@/cidr.blade" (changed (load core) "10.23.42.0/24" "10.23.43.0/24"))
+    (store s "@/query.blade" (changed (load core) "(== q.kind 28)" "(== q.kind 27)"))
+    (store s "@/ring.blade"
+      (changed (load service) "(trace-init buf true)" "(trace-init buf false)"))
+    (store s "@/clock.blade"
+      (changed (load service) "(clock-error last now)" "(clock-error now now)"))
+    (let (mut modes) (Cursor "dev tuned build"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let mode (next-item (ref modes)))
+      (filter-image s mode native "@/filter")
+      (set! count (+ count (filter-linux s)))
+      (filter-image s mode memory "@/replay")
+      (quiet s "@/replay" 0)
+      (filter-image s mode (changed memory core "@/cidr.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (filter-image s mode (changed memory core "@/query.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (filter-image s mode (changed memory service "@/ring.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (filter-image s mode (changed memory service "@/clock.blade") "@/mutant")
+      (execute s "@/mutant" 255)
+      (set! count (+ count 11)))
+
+    (+ count 4))
+
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -653,5 +745,5 @@
     (mutate s "count-byte" bytes-file "test/mutation/lines.blade" "1\n" "3\n")
     (set! checks (+ checks 6 (meter s)))
     (need (>= checks 210) "example coverage")
-    (set! checks (+ checks (teaching s) (kv s) (relay s)))
+    (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (return (report-counts "example_checks" checks true))))
