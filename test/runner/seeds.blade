@@ -87,6 +87,96 @@
     (need (== checks 560) "seed simulator byte coverage")
     (return checks))
 
+  (fn word-domain ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut text) (type (array u8 4)))
+    (let _ (append text 0 "deA0"))
+    (let (mut bytes) (type (array u8 2)))
+    (set! (at bytes 0) 222)
+    (let alphabet "0123456789abcdefABCDEF")
+    (let (mut elf) (type (array u8 132)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (let size (binary "8400000000000000"))
+    (let _ (append elf 96 size))
+    (let _ (append elf 104 size))
+    (let _ (append elf 120 (binary "0000ff800000ff80000000ff")))
+    (let (mut checks) (type u64 0))
+    (for byte 0 256
+      (set! (at text 3) byte)
+      (let pos (find alphabet (window text 3 1)))
+      (let digit (< pos (len alphabet)))
+      (set! (at bytes 1) (+ 160 (select (< pos 16) pos (- pos 6))))
+      (let decoded (window bytes 0 (+ 1 (u64 digit))))
+      (compare-fed s "@/hex0" (select digit 0 1) text decoded)
+      (when digit (set! checks (+ checks (simulators s "@/hex0" text decoded))))
+      (let other (- 255 byte))
+      (let lo (+ 0x80ff0000 (* 256 other) byte))
+      (let hi (+ 0xff000000 (* 256 byte) other))
+      (let code (args "dd" (args (number lo) (args "dq" (number (+ (<< hi 32) lo))))))
+      (set! (at elf 120) byte)
+      (set! (at elf 121) other)
+      (set! (at elf 124) byte)
+      (set! (at elf 125) other)
+      (set! (at elf 128) other)
+      (set! (at elf 129) byte)
+      (compare-fed s "@/asm0" 0 code elf)
+      (set! checks (+ checks (simulators s "@/asm0" code elf)))
+      (compare-fed s "@/asm0" 1 (args "dd" (number (+ 4294967296 byte))) ""))
+
+    (need (== checks 556) "seed simulator word coverage")
+    (return checks))
+
+  (fn reject-image ((s (ref Launch)) (file (slice u8)) (i u64)) unit
+    (uses linux (write s) (read file))
+    (bounds (stack 98304) (heap 32768) (steps 1152921504606846976))
+
+    (named (select (== i 0) file "build/hex0") 0)
+    (named (select (== i 1) file "build/asm0") 3)
+    (named (select (== i 2) file "build/lisp0") 4)
+    (quiet s "@/audit" (+ i 1))
+    (need (and (== (close 3) 0) (== (close 4) 0)) "close fragment inputs")
+    (return unit))
+
+  (fn header-substitutions ((s (ref Launch)) (simulate bool)) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut inputs) (Cursor "build/hex0 build/asm0 build/lisp0"))
+    (let fragment (path s "@/header"))
+    (let (mut rejected) (type u64 0))
+    (let count (select simulate (u64 2) (u64 3)))
+    (for i 0 count
+      (let full (load (next-item (ref inputs))))
+      (let data (mmap (len full)))
+      (let _ (append data 0 full))
+      (let exhaustive (or simulate (== i 0)))
+      (for field 0 15
+        (let offset (* 8 field))
+        (let expected (window full offset 8))
+        (for j 0 (select exhaustive (u64 15) (u64 2))
+          (let other (select exhaustive j (% (+ field j 2) 15)))
+          (let candidate (window full (* 8 other) 8))
+          (when (not (same candidate expected))
+            (let _ (append data offset candidate))
+            (save fragment data)
+            (if simulate
+              (body
+                (quiet s "@/sim-dev @/header @/input" 3)
+                (quiet s "@/sim-rel @/header @/input" 3)
+                (set! rejected (+ rejected 2)))
+              (body
+                (reject-image s fragment i)
+                (set! rejected (+ rejected 1))))))
+
+        (let _ (append data offset expected))))
+
+    (need
+      (== rejected (select simulate (u64 800) (u64 260)))
+      "seed ELF header substitutions")
+    (return rejected))
+
   (fn seed ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 393216) (heap 67108864) (steps 18446744073709551615))
@@ -128,11 +218,13 @@
       (set! count (+ count 1)))
 
     (need (== count 35) "asm rejects")
-    (let simulated (byte-domain s))
-    (count-field "seed_checks=" (+ 19 count (* 256 3) simulated))
+    (let byte-checks (byte-domain s))
+    (let word-checks (word-domain s))
+    (let simulated (+ byte-checks word-checks (header-substitutions s true)))
+    (count-field "seed_checks=" (+ 19 count (* 256 6) simulated))
     (count-field "seed_simulated=" simulated)
-    (count-field "hex0_checks=" (+ 11 256))
-    (count-field "asm0_checks=" (+ 8 count 512))
+    (count-field "hex0_checks=" (+ 11 512))
+    (count-field "asm0_checks=" (+ 8 count 1024))
     (count-field "mnemonics=" 39)
     (return (count-field "native_runs=" 5)))
 
@@ -170,11 +262,7 @@
           (body
             (set! data (window full 0 (decimal (next-item (ref sizes)))))))
         (save fragment data)
-        (named (select (== i 0) fragment "build/hex0") 0)
-        (named (select (== i 1) fragment "build/asm0") 3)
-        (named (select (== i 2) fragment "build/lisp0") 4)
-        (quiet s "@/audit" (+ i 1))
-        (need (and (== (close 3) 0) (== (close 4) 0)) "close fragment inputs")
+        (reject-image s fragment i)
         (set! rejected (+ rejected 1))))
 
     (return rejected))
@@ -185,10 +273,13 @@
 
     (let first (audit s "build/blade1 --internal-dev"))
     (let a (seed-fragments s))
+    (let a-headers (header-substitutions s false))
     (let other (audit s "build/blade_rel --internal-release"))
     (let b (seed-fragments s))
+    (let b-headers (header-substitutions s false))
     (let checked (audit s "build/blade_rel build"))
     (let c (seed-fragments s))
+    (let c-headers (header-substitutions s false))
     (need (and (== a 36) (== b 36) (== c 36)) "seed ELF fragment checks")
     (need (and (same first other) (same first checked)) "seed ELF reports differ")
     (let (mut report-data) (type Cursor (Cursor first)))
@@ -206,4 +297,5 @@
     (end-fields report-data.data)
     (let prefix (window first 0 (find first "seed_elf_controls=")))
     (need (== (write 1 prefix) (len prefix)) "audit report")
-    (return (count-field "seed_elf_controls=" (+ 2967 a b c)))))
+    (return
+      (count-field "seed_elf_controls=" (+ 2967 a b c a-headers b-headers c-headers)))))
