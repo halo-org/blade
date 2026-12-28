@@ -234,3 +234,64 @@ int slab_free(uint64_t *mask, unsigned page) {
     *mask ^= UINT64_C(1) << page;
     return 1;
 }
+
+int word_push(struct word_ring *q, uint64_t value) {
+    if (q->size == 64) return 0;
+    q->data[(q->head + q->size) & 63] = value;
+    ++q->size;
+    return 1;
+}
+
+int word_pop(struct word_ring *q, uint64_t *value) {
+    if (!q->size) return 0;
+    *value = q->data[q->head];
+    q->head = (q->head + 1) & 63;
+    --q->size;
+    return 1;
+}
+
+enum { vacant, live, deleted, slots = 4096 };
+
+static size_t slot(const struct word_map *m, uint64_t key) {
+    size_t first = slots;
+    uint64_t start = key + 17*(key >> 32);
+    for (size_t i = 0; i < slots; ++i) {
+        size_t j = (start + i) & (slots - 1);
+        if (m->state[j] == live) {
+            if (m->keys[j] == key) return j;
+        } else {
+            if (first == slots) first = j;
+            if (m->state[j] == vacant) break;
+        }
+    }
+    return first;
+}
+
+int word_put(struct word_map *m, uint64_t key, uint64_t value) {
+    size_t i = slot(m, key);
+    if (i == slots) return 0;
+    m->state[i] = live;
+    m->keys[i] = key;
+    m->values[i] = value;
+    return 1;
+}
+
+int word_get(const struct word_map *m, uint64_t key, uint64_t *value) {
+    size_t i = slot(m, key);
+    if (i == slots || m->state[i] != live) return 0;
+    *value = m->values[i];
+    return 1;
+}
+
+int word_delete(struct word_map *m, uint64_t key) {
+    size_t i = slot(m, key);
+    if (i == slots || m->state[i] != live) return 0;
+    m->state[i] = deleted;
+    return 1;
+}
+
+uint64_t filter_sum(const uint32_t *data, size_t n, uint32_t limit, uint64_t total) {
+    for (size_t i = 0; i < n; ++i)
+        if (data[i] < limit) total += (uint32_t)(data[i]*3);
+    return total;
+}

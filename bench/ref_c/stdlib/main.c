@@ -177,5 +177,9 @@ int main(void) {
     bench_wire();
     bench_collections();
     bench_public();
+    bench_protocols();
+    bench_suite();
+    bench_streams();
+    bench_state();
     return fflush(stdout) != 0;
 }
