@@ -1,0 +1,125 @@
+(module AuditGate
+  (export run-check)
+  (import NativeTest Process RunnerTree BootFiles FdIo LibraryCases)
+
+  (fn grouped (params (n u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 8192) (heap 4096) (steps 36028797018963968))
+
+    (body
+      (let digits (number n))
+      (let out (mmap 26))
+      (let (mut pos) 0)
+      (for i 0 (len digits)
+        (body
+          (when (and (> i 0) (== (% (- (len digits) i) 3) 0))
+            (body
+              (set! pos (append out pos ","))))
+          (set! (at out pos) (at digits i))
+          (set! pos (+ pos 1))))
+
+      (window out 0 pos)))
+
+  (fn seeds (params (bin (slice u8)) (doc (slice u8))) unit
+    (uses linux (read bin doc))
+    (bounds (stack 32768) (heap 8388608) (steps 1152921504606846976))
+
+    (body
+      (let hex (len (load (join bin "/hex0"))))
+      (let asm (len (load (join bin "/asm0"))))
+      (let lisp (len (load (join bin "/lisp0"))))
+      (let sizes
+        (args (args "Seed bytes: hex0" (grouped hex)) (args "+ asm0" (grouped asm))))
+      (let total (args (args sizes "=") (grouped (+ hex asm))))
+      (let line (join total (join ". Lisp0: " (join (grouped lisp) " bytes."))))
+      (let text (load doc))
+      (need
+        (and (== (prefix-lines text "Seed bytes:") 1) (exact-line text line))
+        (join doc (join ": expected " line)))))
+
+  (fn inputs (params (first u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let (mut files) "")
+      (for i first (argc)
+        (body
+          (let file (argv i))
+          (need (not (has file "\n")) "newline in source path")
+          (if (== (target-type file) 4)
+            (body
+              (let list (ordered-sources file true ""))
+              (need (> (len list) 0) (join "no Blade files in " file))
+              (set! files (join files list)))
+            (body
+              (set! files (join files (join file "\n")))))))
+
+      files))
+
+  (fn compare-audits (params (bin (slice u8)) (command (slice u8))) (slice u8)
+    (uses linux (read bin command))
+    (bounds (stack 32768) (heap 134217728) (steps 1152921504606846976))
+
+    (body
+      (let view (capture-lines (join bin (join "/blade_rel\n" command))))
+      (need
+        (same view (capture-lines (join bin (join "/blade1\n" command))))
+        "audit reports differ")
+      view))
+
+  (fn audit-group (params (totals (ref AuditTotals)) (files (slice u8))) (slice u8)
+    (uses linux (write totals) (read files))
+    (bounds (stack 65536) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let bin (argv 2))
+      (let cc (join bin "/blade_rel\n"))
+      (need (> (len files) 0) "empty source group")
+      (let paths (window files 0 (- (len files) 1)))
+      (when (same (argv 4) "core")
+        (body
+          (let _ (capture-lines (join cc (join "check\n" paths))))
+          (let _ (capture-lines (join cc (join "core\n" paths))))))
+      (let (mut rows) (Cursor files))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let file (split (ref rows) 10))
+          (let formatted (capture-lines (join cc (join "fmt\n" file))))
+          (need (same formatted (load file)) (join "not canonical: " file))))
+
+      (let view (compare-audits bin (join "audit\n" paths)))
+      (check-view totals (argv 5) view)
+      (add-summary totals (compare-audits bin (join "audit\n--status\n" paths)))
+      view))
+
+  (fn run-check (params) unit
+    (uses linux)
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (body
+      (let (mut totals) (type AuditTotals))
+      (let (mut view) "")
+      (need (not (has (argv 2) "\n")) "newline in build path")
+      (if (== (argc) 6)
+        (body
+          (let root (argv 3))
+          (seeds (argv 2) (join root "/README.md"))
+          (let lib (join root "/src/std"))
+          (let compiler
+            (audit-group (ref totals) (ordered-sources (join root "/src") false "")))
+          (let std
+            (audit-group (ref totals) (ordered-sources lib true (join lib "/entry/"))))
+          (set! view (join compiler std)))
+        (body
+          (set! view (audit-group (ref totals) (inputs 6)))))
+      (let (mut keys) (Cursor AuditKeys))
+      (let (mut summary) "")
+      (for i 0 (len totals.counts)
+        (body
+          (let key (next-item (ref keys)))
+          (set! summary
+            (args summary (join key (join "=" (number (at totals.counts i))))))))
+
+      (need (and (write-line 2 summary) (write-str 1 view)) "cannot write audit"))))

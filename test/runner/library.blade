@@ -1,7 +1,8 @@
 (module LibraryCases
   (export proving library Source source spelling filename compile-mode check-sources
     build-image reject lower edit-source no-capabilities empty-heap metric calls
-    function-id verify-both compact-cut replace-function-body verify-witness audit-pair)
+    function-id verify-both compact-cut replace-function-body verify-witness audit-pair
+    AuditTotals AuditKeys UnprovedExports check-view add-summary)
   (import Process NativeTest Lex Parse Io Fixtures RunnerTree)
 
   (struct Suite
@@ -105,37 +106,77 @@
       (require session (same first session.output) "audit reports differ")
       (return first)))
 
-  (fn check-summary (params (status (slice u8))) unit
-    (uses linux (read status))
+  (const AuditKeys
+    (slice u8)
+    "proved_clauses unproved_clauses unproved_export_clauses unproved_bounds")
+
+  (const UnprovedExports u64 2)
+
+  (struct AuditTotals (open-record)
+    (counts (array u64 4))
+    (modules (slice u8)))
+
+  (fn check-view
+    (params (report (ref AuditTotals)) (external (slice u8)) (audit (slice u8))) unit
+    (uses linux (write report) (read external audit))
+    (bounds (stack 16384) (heap 16777216) (steps 1152921504606846976))
+
+    (body
+      (let (mut rows) (Cursor audit))
+      (while (> (len rows.data) 0)
+        (decreases (len rows.data))
+        (body
+          (let (mut row) (Cursor (split (ref rows) 10)))
+          (let tag (next-item (ref row)))
+          (let name (next-item (ref row)))
+          (when (same tag "module")
+            (body
+              (when (exact-line report.modules name)
+                (body
+                  (need false (join "duplicate module: " name))))
+              (set! report.modules (join report.modules (join name "\n")))))
+          (when (same tag "trust")
+            (body
+              (while (has row.data "(external ")
+                (decreases (len row.data))
+                (body
+                  (set! row.data
+                    (rest row.data (+ (find row.data "(external ") (len "(external "))))
+                  (let dep (split (ref row) 41))
+                  (when (not (has external (join " " (join dep " "))))
+                    (body
+                      (need false (join "missing import: " dep))))))))))
+
+      unit))
+
+  (fn add-summary (params (report (ref AuditTotals)) (status (slice u8))) unit
+    (uses linux (write report) (read status))
     (bounds (stack 8192) (steps 36028797018963968))
 
     (body
-      (let (mut data) (type Cursor (Cursor status)))
-      (let (mut seen) (type u64 0))
+      (let (mut data) (Cursor status))
+      (let (mut seen) false)
       (while (> (len data.data) 0)
         (decreases (len data.data))
         (body
-          (let (mut row) (type Cursor (Cursor (split (ref data) 10))))
+          (let (mut row) (Cursor (split (ref data) 10)))
           (when (== (find row.data "proved_clauses=") 0)
             (body
-              (let (mut keys)
-                (type Cursor
-                  (Cursor
-                    "proved_clauses unproved_clauses unproved_export_clauses unproved_bounds")))
-              (while (> (len keys.data) 0)
-                (decreases (len keys.data))
+              (need (not seen) "duplicate audit summary")
+              (set! seen true)
+              (let (mut keys) (Cursor AuditKeys))
+              (for i 0 (len report.counts)
                 (body
                   (need
                     (same (split (ref row) 61) (next-item (ref keys)))
                     "audit summary label")
-                  (let value (next-item (ref row)))
-                  (let _ (decimal value))
-                  (need (or (== (len value) 1) (!= (at value 0) 48)) value)))
+                  (let value
+                    (select (== (len keys.data) 0) row.data (next-item (ref row))))
+                  (let count (decimal value))
+                  (need (or (== (len value) 1) (!= (at value 0) 48)) value)
+                  (set! (at report.counts i) (+ (at report.counts i) count))))))))
 
-              (need (== (len row.data) 0) "extra audit field")
-              (set! seen (+ seen 1))))))
-
-      (return (need (== seen 1) "missing or duplicate audit summary"))))
+      (need seen "missing audit summary")))
 
   (fn check-sources (params (session (ref Launch)) (files (slice u8))) (slice u8)
     (uses linux (write session) (read files))
@@ -157,19 +198,9 @@
           (require session (same (load file) session.output) "noncanonical fixture")))
 
       (let audit (audit-pair session (args "audit" files)))
-      (let (mut rows) (type Cursor (Cursor audit)))
-      (while (> (len rows.data) 0)
-        (decreases (len rows.data))
-        (body
-          (let line (split (ref rows) 10))
-          (when (== (find line "trust ") 0)
-            (body
-              (require session (not (has line "(external ")) line)))
-          (when (== (find line "module ") 0)
-            (body
-              (require session (not (exact-line rows.data line)) line)))))
-
-      (check-summary (audit-pair session (args "audit --status" files)))
+      (let (mut totals) (type AuditTotals))
+      (check-view (ref totals) "" audit)
+      (add-summary (ref totals) (audit-pair session (args "audit --status" files)))
       (return audit)))
 
   (fn build-image
