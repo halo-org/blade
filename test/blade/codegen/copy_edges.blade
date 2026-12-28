@@ -51,6 +51,123 @@
 
       (return unit)))
 
+  (struct Storage
+    (stamp u64)
+    (buf (mut-slice u8)))
+
+  (fn scatter (params (r (ref Storage)) (start u64) (src (slice u8)) (n u64)) unit
+    (uses (write r) (read src))
+    (bounds (stack 128) (steps 4096))
+
+    (body
+      (let (mut p) (type u64 start))
+      (for i 0 32
+        (body
+          (when (== i n) (body (return unit)))
+          (set! (at r.buf p) (at src i))
+          (set! p (+ p 1))
+          (when (== p (len r.buf)) (body (set! p 0)))))
+
+      (return unit)))
+
+  (fn gather (params (dst (mut-slice u8)) (r (ref Storage)) (start u64) (n u64)) unit
+    (uses (write dst) (read r))
+    (bounds (stack 128) (steps 4096))
+
+    (body
+      (let (mut p) (type u64 start))
+      (for i 0 32
+        (body
+          (when (== i n) (body (return unit)))
+          (set! (at dst i) (at r.buf p))
+          (set! p (+ p 1))
+          (when (== p (len r.buf)) (body (set! p 0)))))
+
+      (return unit)))
+
+  (fn aliases (params (truncate bool)) unit
+    (bounds (stack 1024) (steps 65536))
+
+    (body
+      (let (mut data) (type (array u8 16)))
+      (let (mut storage) (type (array Storage 2)))
+      (set! (at storage 1) (Storage 0 (window data 4 8)))
+      (let r (ref (at storage 1)))
+      (let bytes (view-as u8 (window storage 0 2)))
+      (set! (at data 3) 9)
+      (scatter r 0 (window data 3 8) 8)
+      (assert (== (at data 11) 9))
+      (set! (at data 4) 17)
+      (gather (window data 5 8) r 0 8)
+      (assert (== (at data 12) 17))
+      (set! (at data 8) 31)
+      (scatter r 7 (window data 8 4) 4)
+      (assert (== (at data 6) 31))
+      (gather (window data 3 4) r 7 4)
+      (assert (== (at data 3) 31))
+      (scatter r 0 (window bytes 24 8) 8)
+      (assert (== (at data 5) 0))
+      (set! (at data 4) 127)
+      (gather (window bytes 24 8) r 0 8)
+      (assert (== r.stamp 127))
+      (set! (at data 4) 7)
+      (gather (window bytes 40 1) r 0 1)
+      (assert (== (len r.buf) 7))
+      (set! (at bytes 20) 73)
+      (scatter r 0 (window bytes 20 8) 4)
+      (assert (== (at data 4) 73))
+      (set! r.buf (window bytes 20 8))
+      (scatter r 0 "wxyz" 4)
+      (assert (== (at bytes 20) 119))
+      (set! (at storage 0) (Storage 0 data))
+      (set! r.buf (window bytes 16 8))
+      (set! (at data 0) (select truncate 0 6))
+      (set! (at data 1) 0)
+      (scatter r 0 (at storage 0 buf) 2)
+      (when truncate (body (return unit)))
+      (assert (== (len (at storage 0 buf)) 6))
+      (set! r.buf (window bytes 24 8))
+      (scatter r 6 "abcd" 4)
+      (assert (== (at bytes 24) 99))
+      (gather data r 7 3)
+      (assert (== (at data 0) 98))
+      (assert (== (at data 2) 100))
+      (return unit)))
+
+  (fn projected (params (src (slice u8))) unit
+    (uses (read src))
+    (bounds (stack 1024) (steps 4294967296))
+
+    (body
+      (let (mut buf) (type (array u8 34)))
+      (let (mut dst) (type (array u8 33)))
+      (for cap 1 33
+        (body
+          (let (mut ring) (type Storage (Storage 211 (window buf 1 cap))))
+          (let r (ref ring))
+          (set! (at buf 0) 89)
+          (set! (at buf (+ 1 cap)) 97)
+          (for start 0 cap
+            (body
+              (for n 0 33
+                (body
+                  (scatter r start src n)
+                  (set! (at dst n) 141)
+                  (gather dst r start n)
+                  (for i 0 n
+                    (body
+                      (let last (+ i (* cap (/ (- (- n 1) i) cap))))
+                      (let expected (at src last))
+                      (assert (== (at buf (+ 1 (% (+ start i) cap))) expected))
+                      (assert (== (at dst i) expected))))
+
+                  (assert (== (at dst n) 141))
+                  (assert (== (at buf 0) 89))
+                  (assert (== (at buf (+ 1 cap)) 97))
+                  (assert (== r.stamp 211))))))))
+
+      (return unit)))
+
   (fn main (params) u64
     (uses linux)
     (bounds (stack 4096) (steps 4294967296))
@@ -74,6 +191,47 @@
         (body
           (prefix buf "A" 2)
           (return 1)))
+      (let (mut out) (type (array u8 33)))
+      (let (mut ring) (type Storage (Storage 0 buf)))
+      (let r (ref ring))
+      (when (== (argc) 6)
+        (body
+          (scatter r 33 data 1)
+          (return 1)))
+      (when (== (argc) 7)
+        (body
+          (gather out r 0xffffffffffffffff 2)
+          (return 1)))
+      (when (== (argc) 8)
+        (body
+          (scatter r 32 "x" 2)
+          (return 1)))
+      (when (== (argc) 9)
+        (body
+          (gather (window out 0 1) r 32 2)
+          (return 1)))
+      (when (== (argc) 10)
+        (body
+          (aliases false)
+          (return 0)))
+      (when (== (argc) 11)
+        (body
+          (scatter r 32 data 2)
+          (assert (== (at buf 0) 49))
+          (gather out r 32 2)
+          (assert (== (at out 0) 48))
+          (assert (== (at out 1) 49))
+          (return 0)))
+      (when (== (argc) 12)
+        (body
+          (aliases true)
+          (return 1)))
+      (projected data)
+      (scatter r 1 data 33)
+      (assert (== (at buf 32) (at data 31)))
+      (gather out r 1 33)
+      (assert (== (at out 31) (at data 31)))
+      (scatter r 0xffffffffffffffff "" 0)
       (span buf "" 0)
       (fixed buf data)
       (span (window buf 1 32) (window buf 0 32) 32)
