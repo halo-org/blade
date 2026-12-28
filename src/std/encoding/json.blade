@@ -100,12 +100,15 @@
 
   (fn json-context (params (w (ref JsonWriter))) JsonContext
     (uses (read w))
-    (bounds (stack 48) (heap 0) (steps 7))
+    (bounds (stack 48) (heap 0) (steps 6))
     (spec
-      (ensures (== result (JsonContext w.depth w.objects (u8 w.phase)))))
+      (ensures
+        (== result.depth w.depth)
+        (== result.objects w.objects)
+        (== result (JsonContext w.depth w.objects w.phase))))
 
     (body
-      (return (JsonContext w.depth w.objects (u8 w.phase)))))
+      (return (JsonContext w.depth w.objects w.phase))))
 
   (fn json-reader (params) JsonReader
     (bounds (stack 72) (heap 0) (steps 6))
@@ -131,6 +134,7 @@
     (bounds (stack 48) (heap 0) (steps 6))
     (spec
       (ensures
+        (== result.phase Phase.Value)
         (== result (JsonWriter 0 0 Phase.Value))
         (== result.depth 0)
         (== result.objects 0)))
@@ -143,6 +147,8 @@
     (bounds (stack 24) (heap 0) (steps 21))
     (spec
       (ensures
+        (== r.offset 0)
+        (== r.depth 0)
         (== (json-position r) (JsonPosition 0 0))
         (and
           (== r.objects 0)
@@ -166,13 +172,13 @@
       (ensures (<= (len result) 5) (!= (len result) 2) (!= (len result) 3)))
 
     (body
+      (when (== kind JsonKind.True) (body (return "true")))
+      (when (== kind JsonKind.False) (body (return "false")))
+      (when (== kind JsonKind.Null) (body (return "null")))
       (when (== kind JsonKind.Array) (body (return "[")))
       (when (== kind JsonKind.Object) (body (return "{")))
       (when (== kind JsonKind.EndArray) (body (return "]")))
       (when (== kind JsonKind.EndObject) (body (return "}")))
-      (when (== kind JsonKind.True) (body (return "true")))
-      (when (== kind JsonKind.False) (body (return "false")))
-      (when (== kind JsonKind.Null) (body (return "null")))
       (return "")))
 
   (fn numeric-end (params (s Lexeme)) bool
@@ -193,10 +199,9 @@
 
   (fn numeric (params (s Lexeme) (b u8)) Lexeme
     (uses (read s))
-    (bounds (stack 40) (heap 0) (steps 120))
+    (bounds (stack 24) (heap 0) (steps 105))
 
     (body
-      (when (and (== s Lexeme.Idle) (== b 45)) (body (return Lexeme.Minus)))
       (when (and (>= b 48) (<= b 57))
         (body
           (when (== s Lexeme.Zero) (body (return Lexeme.Bad)))
@@ -204,12 +209,15 @@
           (when (>= s Lexeme.Dot) (body (return Lexeme.Fraction)))
           (when (and (== b 48) (!= s Lexeme.Integer)) (body (return Lexeme.Zero)))
           (return Lexeme.Integer)))
+      (when (and (== s Lexeme.Idle) (== b 45)) (body (return Lexeme.Minus)))
       (when (and (== s Lexeme.Exp) (or (== b 43) (== b 45)))
         (body
           (return Lexeme.Sign)))
-      (when (not (numeric-end s)) (body (return Lexeme.Bad)))
-      (when (and (== b 46) (< s Lexeme.Dot)) (body (return Lexeme.Dot)))
-      (when (and (== (| b 32) 101) (< s Lexeme.Exp)) (body (return Lexeme.Exp)))
+      (let integral (or (== s Lexeme.Zero) (== s Lexeme.Integer)))
+      (when (and integral (== b 46)) (body (return Lexeme.Dot)))
+      (when (and (or integral (== s Lexeme.Fraction)) (== (| b 32) 101))
+        (body
+          (return Lexeme.Exp)))
       (return Lexeme.Bad)))
 
   (fn hex-unit (params (r (ref JsonReader)) (b u8)) JsonKind
@@ -238,11 +246,10 @@
 
   (fn string-byte (params (r (ref JsonReader)) (b u8)) JsonKind
     (uses (write r))
-    (bounds (stack 256) (heap 0) (steps 658))
+    (bounds (stack 248) (heap 0) (steps 655))
 
     (body
-      (let s r.lex)
-      (when (== s Lexeme.Utf8)
+      (when (== r.lex Lexeme.Utf8)
         (body
           (when (!= (& b 192) 128) (body (return JsonKind.Invalid)))
           (set! (at r.raw r.index) b)
@@ -253,21 +260,23 @@
               (when (== decoded.width 0) (body (return JsonKind.Invalid)))
               (set! r.lex Lexeme.Quoted)))
           (return JsonKind.More)))
-      (when (or (== s Lexeme.Hex) (== s Lexeme.Low)) (body (return (hex-unit r b))))
-      (when (== s Lexeme.PairSlash)
+      (when (or (== r.lex Lexeme.Hex) (== r.lex Lexeme.Low))
+        (body
+          (return (hex-unit r b))))
+      (when (== r.lex Lexeme.PairSlash)
         (body
           (when (!= b 92) (body (return JsonKind.Invalid)))
           (set! r.lex Lexeme.PairU)
           (return JsonKind.More)))
-      (when (or (== s Lexeme.Escape) (== s Lexeme.PairU))
+      (when (or (== r.lex Lexeme.Escape) (== r.lex Lexeme.PairU))
         (body
           (when (== b 117)
             (body
               (set! r.index 0)
               (set! r.code 0)
-              (set! r.lex (select (== s Lexeme.PairU) Lexeme.Low Lexeme.Hex))
+              (set! r.lex (select (== r.lex Lexeme.PairU) Lexeme.Low Lexeme.Hex))
               (return JsonKind.More)))
-          (when (== s Lexeme.PairU) (body (return JsonKind.Invalid)))
+          (when (== r.lex Lexeme.PairU) (body (return JsonKind.Invalid)))
           (for i 0 8
             (invariant (<= i 8))
             (body
@@ -286,37 +295,21 @@
 
   (fn syntax-byte (params (r (ref JsonReader)) (b u8)) JsonKind
     (uses (write r))
-    (bounds (stack 48) (heap 0) (steps 210))
+    (bounds (stack 40) (heap 0) (steps 149))
 
     (body
-      (let p r.phase)
-      (let object (!= (& r.objects 1) 0))
-      (set! r.start r.offset)
       (when (or (== b 93) (== b 125))
         (body
+          (let object (!= (& r.objects 1) 0))
           (when (or (== r.depth 0) (!= object (== b 125)))
             (body
               (return JsonKind.Invalid)))
-          (let head (or (== p Phase.ArrayHead) (== p Phase.ObjectHead)))
-          (when (and (not head) (!= p Phase.Tail)) (body (return JsonKind.Invalid)))
+          (let head (or (== r.phase Phase.ArrayHead) (== r.phase Phase.ObjectHead)))
+          (when (and (not head) (!= r.phase Phase.Tail))
+            (body
+              (return JsonKind.Invalid)))
           (return (select object JsonKind.EndObject JsonKind.EndArray))))
-      (when (== p Phase.Tail)
-        (body
-          (when (or (== r.depth 0) (!= b 44)) (body (return JsonKind.Invalid)))
-          (set! r.phase (select object Phase.Key Phase.Value))
-          (return JsonKind.More)))
-      (when (== p Phase.Colon)
-        (body
-          (when (!= b 58) (body (return JsonKind.Invalid)))
-          (set! r.phase Phase.Value)
-          (return JsonKind.More)))
-      (when (== b 34)
-        (body
-          (set! r.lex Lexeme.Quoted)
-          (return JsonKind.More)))
-      (when (or (== p Phase.Key) (== p Phase.ObjectHead))
-        (body
-          (return JsonKind.Invalid)))
+      (when (>= r.phase Phase.ObjectHead) (body (return JsonKind.Invalid)))
       (when (or (== b 91) (== b 123))
         (body
           (when (>= r.depth 64) (body (return JsonKind.TooDeep)))
@@ -340,13 +333,15 @@
 
   (fn whitespace (params (b u8)) bool
     (bounds (stack 16) (heap 0) (steps 17))
+    (spec
+      (ensures (== result (or (== b 32) (== b 9) (== b 13) (== b 10)))))
 
     (body
       (return (or (== b 32) (== b 9) (== b 13) (== b 10)))))
 
   (fn scan (params (r (ref JsonReader)) (b u8)) JsonKind
     (uses (write r))
-    (bounds (stack 104) (heap 0) (steps 278))
+    (bounds (stack 80) (heap 0) (steps 260))
 
     (body
       (when (== r.lex Lexeme.Literal)
@@ -355,8 +350,10 @@
           (when (!= b (at word r.index)) (body (return JsonKind.Invalid)))
           (set! r.index (+ r.index 1))
           (return (select (== r.index (len word)) r.literal JsonKind.More))))
-      (let white (and (<= b 32) (whitespace b)))
-      (when (and (or white (== b 44) (== b 93) (== b 125)) (numeric-end r.lex))
+      (when
+        (and
+          (or (== b 44) (== b 93) (== b 125) (and (<= b 32) (whitespace b)))
+          (numeric-end r.lex))
         (body
           (return JsonKind.Number)))
       (set! r.lex (numeric r.lex b))
@@ -377,7 +374,7 @@
     (params (r (ref JsonReader)) (src (slice u8)) (final bool) (out (ref JsonEvent)))
     JsonKind
     (uses (read src) (write r out))
-    (bounds (stack 320) (heap 0) (steps 93193651))
+    (bounds (stack 320) (heap 0) (steps 88342666))
     (spec
       (requires
         (and
@@ -408,44 +405,58 @@
 
     (body
       (when (!= r.status JsonKind.More) (body (return r.status)))
-      (when (or (> (len src) 65536) (> (len src) (- 0xffffffffffffffff r.offset)))
+      (let n (len src))
+      (when (or (> n 65536) (> n (- 0xffffffffffffffff r.offset)))
         (body
           (set! r.status JsonKind.TooLong)
           (return r.status)))
-      (for i 0 65537
-        (invariant (<= i 65537))
+      (let (mut kind) (type JsonKind JsonKind.More))
+      (assert (<= n 65536))
+      (for i 0 n
+        (invariant (<= i 65536) (<= i (len src)) (<= n 65536))
         (body
-          (let (mut kind) (type JsonKind JsonKind.More))
-          (if (== i (len src))
-            (body
-              (when (not final) (body (return JsonKind.More)))
-              (set! kind (finish r)))
-            (body
-              (let b (at src i))
-              (cond
-                (on (== r.lex Lexeme.Idle)
+          (let b (at src i))
+          (cond
+            (on (and (== r.lex Lexeme.Quoted) (< b 128))
+              (body
+                (when (< b 32) (body (set! kind JsonKind.Invalid)))
+                (when (== b 34)
                   (body
-                    (when (not (and (<= b 32) (whitespace b)))
-                      (body
-                        (set! kind (syntax-byte r b))))))
-                (on (and (== r.lex Lexeme.Quoted) (< b 128))
+                    (set! kind
+                      (select
+                        (or (== r.phase Phase.Key) (== r.phase Phase.ObjectHead))
+                        JsonKind.Key JsonKind.String))))
+                (when (== b 92) (body (set! r.lex Lexeme.Escape)))))
+            (on (== r.lex Lexeme.Idle)
+              (body
+                (when (not (and (<= b 32) (whitespace b)))
                   (body
-                    (when (< b 32) (body (set! kind JsonKind.Invalid)))
-                    (when (== b 34)
+                    (cond
+                      (on (== r.phase Phase.Colon)
+                        (body
+                          (if (== b 58)
+                            (body
+                              (set! r.phase Phase.Value))
+                            (body
+                              (set! kind JsonKind.Invalid)))))
+                      (on (and (== b 34) (!= r.phase Phase.Tail))
+                        (body
+                          (set! r.start (+ r.offset i))
+                          (set! r.lex Lexeme.Quoted)))
+                      (on (and (== b 44) (== r.phase Phase.Tail) (!= r.depth 0))
+                        (body
+                          (set! r.phase
+                            (select (!= (& r.objects 1) 0) Phase.Key Phase.Value))))
                       (body
-                        (set! kind
-                          (select
-                            (or (== r.phase Phase.Key) (== r.phase Phase.ObjectHead))
-                            JsonKind.Key JsonKind.String))))
-                    (when (== b 92) (body (set! r.lex Lexeme.Escape)))))
-                (on (< r.lex Lexeme.Literal) (body (set! kind (string-byte r b))))
-                (body
-                  (set! kind (scan r b))))))
-          (if (== kind JsonKind.More)
+                        (set! r.start (+ r.offset i))
+                        (set! kind (syntax-byte r b))))))))
+            (on (< r.lex Lexeme.Literal) (body (set! kind (string-byte r b))))
             (body
-              (set! r.offset (+ r.offset 1)))
+              (set! kind (scan r b))))
+          (when (!= kind JsonKind.More)
             (body
-              (when (>= kind JsonKind.Done)
+              (set! r.offset (+ r.offset i))
+              (when (>= kind JsonKind.Invalid)
                 (body
                   (set! r.status kind)
                   (return kind)))
@@ -462,13 +473,26 @@
               (set! out.depth r.depth)
               (when (<= kind JsonKind.Object)
                 (body
-                  (let object (== kind JsonKind.Object))
-                  (set! r.phase (select object Phase.ObjectHead Phase.ArrayHead))
-                  (set! r.objects (| (<< r.objects 1) (u64 object)))
+                  (set! r.phase
+                    (select (== kind JsonKind.Object) Phase.ObjectHead Phase.ArrayHead))
+                  (set! r.objects (| (<< r.objects 1) (u64 (== kind JsonKind.Object))))
                   (set! r.depth (+ r.depth 1))))
               (return kind)))))
 
-      (return JsonKind.More)))
+      (set! r.offset (+ r.offset n))
+      (when (not final) (body (return JsonKind.More)))
+      (set! kind (finish r))
+      (when (!= kind JsonKind.Number)
+        (body
+          (set! r.status kind)
+          (return kind)))
+      (set! r.lex Lexeme.Idle)
+      (set! r.phase Phase.Tail)
+      (set! out.kind kind)
+      (set! out.begin r.start)
+      (set! out.end r.offset)
+      (set! out.depth r.depth)
+      (return kind)))
 
   (fn separator (params (w (ref JsonWriter)) (kind JsonKind)) u8
     (uses (read w kind))
@@ -490,7 +514,7 @@
 
   (fn json-size (params (kind JsonKind) (text (slice u8))) u64
     (uses (read kind text))
-    (bounds (stack 304) (heap 0) (steps 29491346))
+    (bounds (stack 304) (heap 0) (steps 29163672))
     (spec
       (ensures (implies (!= result 0) (<= (len text) 65536))))
 
@@ -501,7 +525,7 @@
         (body
           (let (mut s) (type Lexeme Lexeme.Idle))
           (for i 0 n
-            (invariant (<= i n))
+            (invariant (<= n 65536) (<= i n))
             (body
               (set! s (numeric s (at text i)))
               (when (== s Lexeme.Bad) (body (return 0)))))
@@ -513,15 +537,15 @@
       (let (mut size) (type u64 (+ 2 n)))
       (let (mut pos) (type u64 0))
       (for i 0 65536
-        (invariant (<= i 65536))
+        (invariant (<= pos n) (<= i 65536))
         (body
           (when (== pos n) (body (return size)))
           (let b (at text pos))
           (if (>= b 128)
             (body
               (let decoded (decode-scalar text pos))
-              (when (== decoded.width 0) (body (return 0)))
-              (set! pos (+ pos decoded.width)))
+              (set! pos (+ pos decoded.width))
+              (when (or (== decoded.width 0) (> pos n)) (body (return 0))))
             (body
               (set! size
                 (+ size (select (< b 32) 5 (select (or (== b 34) (== b 92)) 1 0))))
@@ -583,7 +607,7 @@
     (params (w (ref JsonWriter)) (out (mut-slice u8)) (kind JsonKind) (text (slice u8)))
     u64
     (uses (read kind text) (write w out))
-    (bounds (stack 392) (heap 0) (steps 35914288))
+    (bounds (stack 392) (heap 0) (steps 35586614))
     (spec
       (requires
         (and (<= w.depth 64) (or (== w.depth 64) (== (>> w.objects w.depth) 0)))
