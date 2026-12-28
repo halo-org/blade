@@ -55,16 +55,19 @@ def choices(seed, value, error):
     return result
 
 
-def flow(seed, value, error):
+def boundaries(seed, value, error):
     a, b = edge(value), edge(error)
-    raw = (0, 1, a - 1, a, a + 1, b - 1, b, b + 1,
-           2 * a - 1, 2 * b - 1, MASK, next(splitmix(seed)))
+    return (0, 1, a - 1, a, a + 1, b - 1, b, b + 1,
+            2 * a - 1, 2 * b - 1, MASK, next(splitmix(seed)))
+
+
+def flow(seed, value, error):
     # Each word goes through None/Err, Some/Err, then Some/Ok. Preserve
     # both canaries and all zero padding outside the returned subwindow.
     words = [37] + [0] * 38 + [83]
     pos = 1 + seed % 3
     state = seed
-    for word in raw:
+    for word in boundaries(seed, value, error):
         ok, err = widen(value, word), widen(error, word)
         for delta in (err, ok ^ err, ok):
             left = state + delta
@@ -72,6 +75,37 @@ def flow(seed, value, error):
             words[pos] = state
             pos += 1
     return pack('<40Q', *words)
+
+
+def spin(seed, value, error):
+    # Observe the exclusive neighbor on both sides of the middle pair,
+    # including the untouched canaries and the separate returned snapshot.
+    shift = seed % 64
+    out = bytearray()
+    for raw in boundaries(seed, value, error):
+        x = ((raw ^ seed) + (raw << shift)) & MASK
+        y = (~raw - (x >> (63 - shift))) & MASK
+        frame = [37, raw, x, y, raw, 83, x ^ raw, x ^ y]
+        frame[4 if seed & 64 else 1] ^= x ^ y
+        out += pack('<8Q', *frame)
+    return out
+
+
+def check_neighbor(case, seed, root):
+    # Move the adjacent loan one cell toward the pair. The two regions
+    # now overlap by exactly eight bytes, at the near endpoint.
+    source = (case / 'spin.blade').read_text()
+    old, new, start = ('2 left', '1 right', 24) if seed & 64 else ('0 right', '1 left', 16)
+    site = f'(mut-ref (at pairs {old}))'
+    assert source.count(site) == 1
+    path, image = case / 'contained.blade', case / 'contained'
+    path.write_text(source.replace(site, f'(mut-ref (at pairs {new}))'))
+    conflict = f'pairs bytes [{start}, {start + 8}) and pairs bytes [16, 32)'.encode()
+    for compiler, tier in (('blade1', '--internal-dev'), ('blade_rel', 'build')):
+        denied = checked(root / compiler, tier, '--nonfunc', path, '-o', image,
+                         cwd=ROOT, status=24, error=None)
+        assert not image.exists() and not denied.stdout
+        assert b'overlapping call loans' in denied.stderr and conflict in denied.stderr
 
 
 def lane_result(words, shift):
@@ -157,21 +191,24 @@ def check_literals(case, source, kind, root):
             assert f"enum payload literal out of range: expected '{kind}'".encode() in denial.stderr
 
 
-def check_reduction(work, root):
+def check_reduction(work, root, name, mask):
     # An error in the final image must not keep earlier, unrelated features
     # alive just because they produced progress messages before the failure.
     source = (ROOT / 'test/property/cross_fuzz.blade').read_text()
-    site = '(flow-model seed)'
+    site = f'({name}-model seed)'
     assert source.count(site) == 1
     stale = work / 'stale.blade'
-    stale.write_text(source.replace(site, '(flow-model (+ seed 1))'))
+    stale.write_text(source.replace(site, f'({name}-model (+ seed 1))'))
     checked(root / 'blade_rel', 'build', '--std', 'test/blade/support.blade',
             'test/runner/process.blade', stale, '-o', work / 'stale', cwd=ROOT)
-    result = checked('./stale', 'reduce', '--replay', '2a', cwd=work,
+    directory = f'reduce-{name}'
+    result = checked('./stale', directory, '--replay', '2a', cwd=work,
                      status=1, error=None, timeout=30)
-    assert b'minimal --trial 2a 80000' in result.stderr.splitlines(), result.stderr
-    assert (work / 'reduce/flow.blade').read_bytes() == (work / 'seed-2a/flow.blade').read_bytes()
-    assert not (work / 'reduce/features.blade').exists()
+    assert f'minimal --trial 2a {mask:x}'.encode() in result.stderr.splitlines(), result.stderr
+    file = f'{name}.blade'
+    assert (work / directory / file).read_bytes() == (work / 'seed-2a' / file).read_bytes()
+    for other in {'features', 'flow', 'spin'} - {name}:
+        assert not (work / directory / f'{other}.blade').exists()
 
 
 def check_cross_fuzz(tmp, root):
@@ -182,11 +219,11 @@ def check_cross_fuzz(tmp, root):
     checked(root / 'blade_rel', 'build', '--std', 'test/blade/support.blade',
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
-    # Every ordered pair of payload types plus a replay beyond the native sweep.
-    seeds = (*range(len(TYPES) ** 2), MASK)
+    # Cover every ordered payload pair and all 64 shifts on both sides.
+    seeds = (*range(128), MASK)
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', 'fffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', '1fffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -201,6 +238,11 @@ def check_cross_fuzz(tmp, root):
         actual = checked(case / 'flow').stdout
         assert actual == expected, (seed, value, error, actual.hex(), expected.hex())
         assert not checked(case / 'flow', 'trap', status=255).stdout
+        expected = spin(seed, value, error)
+        actual = checked(case / 'spin').stdout
+        assert actual == expected, (seed, actual.hex(), expected.hex())
+        assert not checked(case / 'spin', 'trap', status=255).stdout
+        check_neighbor(case, seed, root)
         if value == error and value not in ('bool', 'u64'):
             check_literals(case, source, value, root)
         conflict = checked(root / 'blade_rel', 'audit', '--strict', '--nonfunc', '--std',
@@ -209,7 +251,8 @@ def check_cross_fuzz(tmp, root):
         region = f'pairs bytes [{offset}, {offset + 8})'
         assert f'{region} and {region}'.encode() in conflict.stderr, (seed, conflict.stderr)
     check_lanes(work, root)
-    check_reduction(work, root)
+    check_reduction(work, root, 'flow', 1 << 19)
+    check_reduction(work, root, 'spin', 1 << 20)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
