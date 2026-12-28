@@ -226,7 +226,19 @@ for (const [lo, hi, shift, mixed] of [[0, 23, 3, false], [7, 11, 34, false],
 }
 assert.equal(example('mutating', fixture('(for i 0 5 (set! p (+ p (<< i 2))) ' +
     '(set! i (+ i 1))) (return p)')).run(0), 24);
-console.log('fresh_locals=true scaled_induction=true');
+// A local reused in a second iteration may contain a stale nonzero value.
+// Keep the reset if the guard, a partial arm, or a loop exit can read it.
+function initial(name, body, answer) {
+    const src = fixture('(let (mut s) (type u32 0)) (for i 0 2 ' +
+        '(let (mut x) (type u32 0)) ' + body + ' (set! s (+ s x))) (return s)');
+    assert.equal(example(name, src).run(1), answer);
+}
+initial('branches', '(if (== i 0) (body (set! x 7)) (body (set! x 2)))', 9);
+initial('partial', '(if (== i 0) (body (set! x 7)) (body (set! s (+ s 1))))', 8);
+initial('rhs', '(if (== i 0) (body (set! x 7)) (body (set! x (+ x 1))))', 8);
+initial('guard', '(if (== x 0) (body (set! x 7)) (body (set! x 2)))', 14);
+initial('skipped', '(while (!= p 0) (set! x 7) (set! p 0))', 7);
+console.log('fresh_locals=true scaled_induction=true overwritten_initializers=true');
 
 // Positive SLEB boundaries are one byte wider than their negatives.
 for (const n of [64, 8192, 1048576, 134217728]) {
