@@ -1,6 +1,6 @@
 """Native stack witnesses and an independent ELF and manifest reader."""
 from hashlib import sha256
-from itertools import combinations, permutations
+from itertools import combinations, permutations, product
 from pathlib import Path
 import struct
 import sys
@@ -510,6 +510,46 @@ def range_manifest(tmp):
     return mismatches
 
 
+def coverage_manifest(tmp):
+    # Shift the boundary between verified and assumed bytes in opposite
+    # directions in two segments. All digests, segment sizes, run tags and
+    # even the global verified and assumed byte counts remain correct.
+    path, witness = tmp/'coverage', tmp/'coverage.bin'
+    match = '--manifest='+str(witness)
+    sizes = (17, 55, 56, 255, 256, 4096)
+    row = struct.calcsize('<QQQ32s')
+    runs = struct.calcsize('<BIBI')
+    first = struct.calcsize('<8sQQ32sHHII') + row
+    second = first + runs + row
+    mismatches = 0
+    for left, right in product(sizes, repeat=2):
+        data = multi_rx()
+        for i, size in enumerate((left, right)):
+            struct.pack_into('<QQ', data, 64+56*i+32, size, size)
+        path.write_bytes(data)
+        trusted = tmp/f'coverage-{left}-{right}.bin'
+        report = audit(path, '--emit='+str(trusted))
+        assert check_report(data, report, 16, trusted) == [left+right+6-17, 17, 0]
+        original = trusted.read_bytes()
+        assert struct.unpack_from('<BIBI', original, first) == (1, 14, 0, left-14)
+        assert struct.unpack_from('<BIBI', original, second) == (1, 3, 0, right-3)
+        for checked_left in range(1, 17):
+            if checked_left == 14:
+                continue
+            checked_right = 17-checked_left
+            changed = bytearray(original)
+            struct.pack_into('<BIBI', changed, first, 1, checked_left, 0, left-checked_left)
+            struct.pack_into('<BIBI', changed, second, 1, checked_right, 0, right-checked_right)
+            witness.write_bytes(changed)
+            audit(path, match, error='manifest-mismatch')
+            mismatches += 1
+        witness.write_bytes(original)
+        assert 'trust=matched' in audit(path, match)[0]
+    assert mismatches == 540
+    print(f'coverage_mismatches={mismatches}')
+    return mismatches
+
+
 def integrity(tmp, seed_rejections):
     data = multi_rx()
     path, manifest = tmp/'multi', tmp/'trusted.bin'
@@ -629,6 +669,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 9*8*2
     rejected += range_manifest(tmp)
+    assert attempts == rejected
+    attempts += 6*6*15
+    rejected += coverage_manifest(tmp)
     assert attempts == rejected
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 

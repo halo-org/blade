@@ -187,6 +187,13 @@ static void slot_pops(size_t table, int wide) {
     control(NULL);
 }
 
+static uint64_t frame_minimum(size_t table, size_t start, const char *sample) {
+    check(start+11 <= table && file[start] == 0x55,sample);
+    unsigned opcode = file[start+5];
+    check(opcode == 0x81 || opcode == 0x83,sample);
+    return 16+le(file+start+7,opcode == 0x81 ? 4 : 1);
+}
+
 /* The same source has a register and a stack calling convention. Check
    the metadata for every frame, including the unused wide helper. The
    saved frame pointer and return address alone cost two words in
@@ -197,10 +204,8 @@ static void frame_rows(size_t table, const char *profile) {
     for (unsigned i = 0; i < count; ++i) {
         size_t row = table+16*i, start = le(file+row,4);
         unsigned drop = le(file+row+6,2);
-        check(start+11 <= table && file[start] == 0x55 && !(drop & 7),profile);
-        unsigned opcode = file[start+5];
-        check(opcode == 0x81 || opcode == 0x83,profile);
-        uint64_t minimum = 16+le(file+start+7,opcode == 0x81 ? 4 : 1);
+        check(!(drop & 7),profile);
+        uint64_t minimum = frame_minimum(table,start,profile);
         check(minimum <= le(file+row+8,8),profile);
         char name[64];
         snprintf(name,sizeof name,"%s-frame-start-%u",profile,i);
@@ -223,10 +228,7 @@ static void transposed_bounds(size_t table, const char *sample, unsigned minimum
     uint64_t previous = 0;
     for (unsigned i = 0; i < count; ++i) {
         size_t row = table+16*i, start = le(file+row,4);
-        check(start+11 <= table && file[start] == 0x55, sample);
-        unsigned opcode = file[start+5];
-        check(opcode == 0x81 || opcode == 0x83, sample);
-        uint64_t frame = 16+le(file+start+7,opcode == 0x81 ? 4 : 1);
+        uint64_t frame = frame_minimum(table,start,sample);
         uint64_t bound = le(file+row+8,8);
         check(frame <= bound, sample);
         if (i && (previous > bound || frame > le(file+row-8,8))) {
@@ -247,11 +249,52 @@ static void transposed_bounds(size_t table, const char *sample, unsigned minimum
     control(NULL);
 }
 
+/* Moving the spare bytes and one required byte to the next frame
+   preserves the total stack budget. The extra space is harmless on its
+   own. It cannot pay for the preceding frame's prologue. Also exchange
+   distinct, aligned cleanup sizes while preserving both frame starts. */
+static void paired_contracts(size_t table, const char *sample, unsigned minimum) {
+    unsigned count = le(file+image.length-16,8), before = rejected, swapped = 0;
+    for (unsigned i = 1; i < count; ++i) {
+        size_t row = table+16*(i-1), start = le(file+row,4);
+        uint64_t base = frame_minimum(table,start,sample);
+        uint64_t left = le(file+row+8,8), right = le(file+row+24,8);
+        check(base <= left && left <= UINT64_MAX-right,sample);
+        uint64_t raised = right+(left-base)+1;
+        uint8_t saved[8];
+        memcpy(saved,file+row+24,8);
+        for (unsigned k = 0; k < 8; ++k) file[row+24+k] = raised >> (8*k);
+        control(NULL);
+        char name[64];
+        snprintf(name,sizeof name,"%s-pooled-stack-%u",sample,i);
+        replace(name,row+8,8,base-1);
+        memcpy(file+row+24,saved,8);
+
+        unsigned a = le(file+row+6,2), b = le(file+row+22,2);
+        if (a == b) continue;
+        check(!((a|b) & 7),sample);
+        memcpy(saved,file+row+6,2);
+        memcpy(file+row+6,file+row+22,2);
+        snprintf(name,sizeof name,"%s-cleanup-pair-%u",sample,i);
+        change(name,row+22,saved,2);
+        memcpy(file+row+6,saved,2);
+        ++swapped;
+    }
+    check(swapped >= minimum && rejected-before == count-1+swapped,sample);
+    control(NULL);
+}
+
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
-    if (!strcmp(file_name,"json.elf")) transposed_bounds(table,"json",20);
-    if (!strcmp(file_name,"status.elf")) transposed_bounds(table,"status",60);
+    if (!strcmp(file_name,"json.elf")) {
+        transposed_bounds(table,"json",20);
+        paired_contracts(table,"json",30);
+    }
+    if (!strcmp(file_name,"status.elf")) {
+        transposed_bounds(table,"status",60);
+        paired_contracts(table,"status",95);
+    }
     if (!strcmp(file_name,"ct-crypto-rel-build.elf")) {
         DAMAGE("not-rsp",2,0xd4,0x48,0xf7,0xd0);
         DAMAGE("ror-ebp",1,0xcd,0xd3,0xc8);
@@ -611,6 +654,7 @@ int main(int argc, char **argv) {
         small += out.compact;
     }
     check(exercised == 16,"missing native instruction controls");
+    check(rejected >= 1000,"native structural coverage");
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);
     return 0;

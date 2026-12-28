@@ -1081,6 +1081,171 @@ static void check_clause_limit(void) {
     CHECK(copy_chain(CLAUSES-2,CLAUSES-2) == CLAUSES-3);
 }
 
+/* a=b, c=b, c=d and P(h(f(a))) entail P(h(f(d))). A saved a=c
+   connects the reversed edge to both function applications. Exercise
+   equal and distinct symbol IDs, including both byte endpoints. */
+static void check_nested_congruence(void) {
+    size_t before=negatives, valid=0;
+    for (unsigned a=0; a<8; ++a)
+    for (unsigned b=0; b<8; ++b) if (b!=a)
+    for (unsigned c=0; c<8; ++c) if (c!=a && c!=b)
+    for (unsigned d=0; d<8; ++d) if (d!=a && d!=b && d!=c)
+    for (unsigned symbols=0; symbols<4; ++symbols) {
+        unsigned f=symbols & 1 ? 255 : 0, h=symbols & 2 ? 255 : 0;
+        Goal g={.objects=12,.atoms=10,.hyps=4,.goal={POS(9),0},
+                .hyp={{1,0},{2,0},{16,0},{POS(8),0}},
+                .obj={[8]={APP,f,a},{APP,f,d},{APP,h,8},{APP,h,9}},
+                .atom={E(a,b),E(c,b),E(b,c),E(a,c),E(c,d),E(a,d),E(8,9),E(10,11),
+                       ATOM(PRED,17,10),ATOM(PRED,17,11)}};
+        for (unsigned i=0; i<8; ++i) g.obj[i].op=OBJ;
+        uint8_t p[]={HYP,0,HYP,1,SYM,2,TRANS,3,SAVE,LOAD,0,HYP,2,TRANS,5,
+                     CONG,6,CONG,7,HYP,3,SUBST,9};
+        CHECK(VERIFY(g,p)==12);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[3],0),EDIT(p[5],1),EDIT(p[10],1),EDIT(p[14],3),
+                   EDIT(g.atom[4].a,b),EDIT(g.atom[5].b,c),
+                   EDIT(g.obj[9].symbol,f^1),EDIT(g.obj[9].arg,b),
+                   EDIT(g.obj[11].symbol,h^1),EDIT(g.obj[11].arg,8),
+                   EDIT(g.atom[9].a,18),EDIT(g.atom[9].b,10));
+    }
+    CHECK(valid==6720 && negatives-before==12*valid);
+    printf("nested_congruence=%zu nested_congruence_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Apply two independent substitutions to S(x)+y=S(x+y) and its list
+   analogue. Either order gives the same goal, but its intermediate
+   equality must change both copies of exactly the selected variable. */
+static void check_two_binders(void) {
+    size_t valid=0, before=negatives;
+    for (unsigned x=0; x<6; ++x)
+    for (unsigned y=0; y<6; ++y) if (y!=x)
+    for (unsigned u=0; u<6; ++u) if (u!=x && u!=y)
+    for (unsigned v=0; v<6; ++v) if (v!=x && v!=y && v!=u)
+    for (unsigned list=0; list<2; ++list)
+    for (unsigned right=0; right<2; ++right) {
+        Goal g={.objects=20,.atoms=3,.goal={4,0},.atom={E(9,11),E(13,15),E(17,19)}};
+        for (unsigned i=0; i<6; ++i) g.obj[i].op=list ? LIST : NAT;
+        g.obj[6].op=g.obj[7].op=OBJ;
+        unsigned ctor=list ? CONS : SUCC, op=list ? CAT : PLUS;
+        for (unsigned step=0; step<3; ++step) {
+            unsigned first=step>right ? u : x, second=step>(1-right) ? v : y;
+            unsigned base=8+4*step;
+            g.obj[base]=(Object){ctor,6,first};
+            g.obj[base+1]=(Object){op,second,base};
+            g.obj[base+2]=(Object){op,second,first};
+            g.obj[base+3]=(Object){ctor,6,base+2};
+        }
+        uint8_t p[]={DEF,0,INST,1,right ? y : x,right ? v : u,
+                            INST,2,right ? x : y,right ? u : v};
+        CHECK(VERIFY(g,p)==3);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[3],2),EDIT(p[4],p[8]),EDIT(p[5],p[9]),EDIT(p[5],6),
+                   EDIT(p[7],1),EDIT(p[8],p[4]),EDIT(p[9],p[5]),EDIT(p[9],7),
+                   EDIT(g.obj[13].arg,8+right),EDIT(g.obj[15].arg,10),
+                   EDIT(g.obj[16].arg,x),EDIT(g.obj[17].symbol,y),
+                   EDIT(g.obj[18].arg,x),EDIT(g.obj[18].symbol,y));
+    }
+    CHECK(valid==1440 && negatives-before==14*valid);
+    printf("two_binders=%zu two_binders_rejected=%zu\n",valid,negatives-before);
+}
+
+/* x>=a, y>=b and z>=x+y+c imply a tight lower bound on
+   128x+65y+127z. Lowering x or y also lowers the attainable z.
+   Verify a concrete counterexample for each one-unit relaxation. */
+static void check_joined_bounds(void) {
+    const int rows[][3]={{-1,0,1},{4096,-65536,3},{INT32_MAX/256,INT32_MIN/256,-17}};
+    size_t valid=0, before=negatives;
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=1; y<=2*DIM; ++y) if (x!=y)
+    for (unsigned z=1; z<=2*DIM; ++z) if (z!=x && z!=y)
+    for (unsigned signs=0; signs<16; ++signs)
+    for (size_t row=0; row<COUNT(rows); ++row) {
+        int a=rows[row][0], b=rows[row][1], c=rows[row][2];
+        Goal g={.atoms=4,.hyps=3,.atom={GE(-a),GE(-b),GE(-c),GE(0)}};
+        g.atom[0].linear[x]=g.atom[1].linear[y]=g.atom[2].linear[z]=1;
+        g.atom[2].linear[x]=g.atom[2].linear[y]=-1;
+        g.atom[3].linear[x]=128;
+        g.atom[3].linear[y]=65;
+        g.atom[3].linear[z]=127;
+        g.atom[3].linear[0]=-128*a-65*b-127*(a+b+c);
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,3,3,255,192,127};
+        for (unsigned i=0; i<4; ++i) {
+            Clause *clause=i==3 ? &g.goal : &g.hyp[i];
+            if (signs & POS(i)) {
+                clause->neg=POS(i);
+                for (unsigned j=0; j<=2*DIM; ++j) g.atom[i].linear[j]*=-1;
+                --g.atom[i].linear[0];
+            } else clause->pos=POS(i);
+        }
+        if (g.goal.neg) p[7]|=NEG;
+        CHECK(VERIFY(g,p)==4);
+        ++valid;
+        for (unsigned i=0; i<4; ++i) {
+            int point[2*DIM+1]={0};
+            point[x]=a-(i==0);
+            point[y]=b-(i==1);
+            point[z]=point[x]+point[y]+c-(i==2);
+            int delta=i==3 ? -1 : 1;
+            if (signs & POS(i)) delta=-delta;
+            g.atom[i].linear[0]+=delta;
+            for (unsigned j=0; j<3; ++j) CHECK(satisfied(&g.atom[j],point,g.hyp[j].neg));
+            CHECK(!satisfied(&g.atom[3],point,g.goal.neg));
+            REJECT(g,p);
+            g.atom[i].linear[0]-=delta;
+        }
+        for (unsigned i=0; i<3; ++i)
+            BAD_FIELDS(g,p,EDIT(p[2*i+1],(i+1)%3),EDIT(p[9+i],p[9+i]-1));
+    }
+    CHECK(valid==5760 && negatives-before==10*valid);
+    printf("joined_bounds=%zu joined_bounds_rejected=%zu\n",valid,negatives-before);
+}
+
+/* The first two edges exceed INT32_MAX before the last two cancel
+   them to -1. The learned cycle must resolve with exactly the four
+   signed premises, including when the last legal term is an endpoint. */
+static void check_signed_chains(void) {
+    const int nodes[]={0,1,2,TERMS-2,TERMS-1};
+    const int costs[]={INT32_MAX,1,-1,INT32_MIN};
+    size_t valid=0, before=negatives, cuts=prefixes;
+    for (unsigned a=0; a<COUNT(nodes); ++a)
+    for (unsigned b=0; b<COUNT(nodes); ++b) if (b!=a)
+    for (unsigned c=0; c<COUNT(nodes); ++c) if (c!=a && c!=b)
+    for (unsigned d=0; d<COUNT(nodes); ++d) if (d!=a && d!=b && d!=c)
+    for (unsigned signs=0; signs<16; ++signs) {
+        int cycle[]={nodes[a],nodes[b],nodes[c],nodes[d],nodes[a]};
+        Circuit g={.n=5,.nh=4};
+        int p[]={CYCLE,2,3,4,5,0,CHAIN,6,2,2,3,3,4,4,5,5,0};
+        for (int i=0; i<4; ++i) {
+            int id=2+i, neg=!!(signs & POS(i));
+            g.gate[id]=neg ? (Gate){G_DIFF,cycle[i+1],cycle[i],-1-costs[i]}
+                           : (Gate){G_DIFF,cycle[i],cycle[i+1],costs[i]};
+            p[1+i]=p[8+2*i]=g.hyp[i]=neg ? -id : id;
+        }
+        CHECK(check_trace((Trace){&g,p,COUNT(p)})==2);
+        ++valid;
+        for (int i=0; i<4; ++i) {
+            Gate *edge=&g.gate[i+2];
+            int old=edge->x;
+            edge->x=edge->y;
+            FALSE_TRACE(g,p);
+            edge->x=old;
+            p[8+2*i]*=-1;
+            FALSE_TRACE(g,p);
+            p[8+2*i]*=-1;
+            p[9+2*i]=2+(i+1)%4;
+            FALSE_TRACE(g,p);
+            p[9+2*i]=2+i;
+            g.hyp[i]*=-1;
+            FALSE_TRACE(g,p);
+            g.hyp[i]*=-1;
+        }
+        g.gate[3].k+=signs & 2 ? -1 : 1;
+        FALSE_TRACE(g,p);
+    }
+    CHECK(valid==1920 && negatives-before==17*valid && prefixes-cuts==17*valid);
+    printf("signed_chains=%zu signed_chains_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -1128,6 +1293,11 @@ int main(int argc, char **argv) {
     CHECK(negatives >= 355660);
     check_resolution_tree();
     CHECK(negatives >= 439628);
+    check_nested_congruence();
+    check_two_binders();
+    check_joined_bounds();
+    check_signed_chains();
+    CHECK(negatives >= 630668);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
