@@ -1,9 +1,9 @@
 # Blade
 
 Blade is a statically typed systems Lisp for x86-64 Linux. Its compiler is
-written in Blade. It builds standalone executables without a C toolchain,
-external linker or garbage collector. You can check function contracts and
-resource limits, then verify the machine code without the source.
+written in Blade and builds standalone executables without a C toolchain,
+external linker or garbage collector. You can check contracts and resource
+limits at build time and repeat the machine-code checks without the source.
 
 ## Build a word counter
 
@@ -14,33 +14,41 @@ The bootstrap needs only POSIX `/bin/sh`, `mkdir` and `chmod`.
 ./bootstrap.sh build
 build/blade_rel build --nonfunc --std=LinuxHost examples/wc.blade -o build/wc
 printf 'red green\n' | build/wc
+build/blade_rel verify build/wc
 ```
 
-The output `1 2 10` means one newline, two words and ten bytes.
+The bootstrap builds the Release compiler, `blade_rel`. The next command
+uses it to build [wc.blade](examples/wc.blade) with resource checks enabled.
+The counter prints `1 2 10` for one newline, two words and ten bytes.
+`verify` checks the executable and exits silently on success. It does not
+check the word count.
 
 ## Choose an example
 
-The [meter](examples/meter/README.md) checks a counter's limit using shared
-and exclusive loans. It needs no I/O.
+Start with the [meter](examples/meter/README.md) to try shared and exclusive
+loans without I/O. For a larger program, choose one of these six services.
+Each separates protocol logic from I/O (Sans-I/O). Run it over Linux pipes,
+then replay the same logic with an in-memory console and clock. None of the
+examples needs a network connection.
 
-The following [examples](examples/) separate protocol logic from I/O
-(Sans-I/O). They use Linux pipes, not sockets. Each guide shows how to
-replay the same logic with a console and clock in memory.
-
-| Example | Try it |
+| Guide | Try it |
 | --- | --- |
-| [Signed audit log](examples/audit_log/README.md) | Verify a batch of signed CBOR records before printing it. |
 | [HTTP status board](examples/status_app/README.md) | Post a message, then read it as JSON and HTML. |
-| [RESP key-value service](examples/resp_kv/README.md) | Send several commands in one stream. |
-| [Replicated key-value store](examples/raft_kv/README.md) | Isolate a Raft leader and replace an uncommitted write. |
+| [RESP key-value service](examples/resp_kv/README.md) | Set and read a key in one stream. |
 | [WebSocket relay](examples/ws_relay/README.md) | Echo a message and send a copy to a subscriber. |
-| [DNS filter](examples/dns_filter/README.md) | Route a DNS question by client address. |
+| [DNS filter](examples/dns_filter/README.md) | Route the same question differently by client address. |
+| [Signed audit log](examples/audit_log/README.md) | Reject a whole batch of signed CBOR records on a duplicate. |
+| [Replicated key-value store](examples/raft_kv/README.md) | Isolate a Raft leader and replace an uncommitted write. |
+
+The [full test suite](test.sh) (`--full`) runs the
+[commands in all seven guides](test/runner/example.commands) and checks
+the output and exit status.
 
 ## Read a Blade program
 
-Each file defines one module. [wc.blade](examples/wc.blade) exports `app`
-and imports [Host](src/std/system/host.blade). The declaration `(uses Console)`
-requests console access. `--std=LinuxHost` supplies `main` and connects the
+Each file defines one module. The word counter exports `app` and imports
+[Host](src/std/system/host.blade). The declaration `(uses Console)` requests
+console access. `--std=LinuxHost` supplies `main` and connects the
 console to Linux. The [host tests](test/runner/host.blade) connect it to
 memory buffers instead to simulate short reads and failed writes.
 
@@ -70,8 +78,8 @@ true to one and false to zero, so `c.words` increases only on entering a
 word. Passing `c` by reference preserves `c.inside` across reads. A word
 spanning two buffers counts once.
 
-Run `./test.sh --cli` to check the [commands](test/runner/readme.commands)
-and [run these fragments together](test/runner/readme.template).
+Run `./test.sh --cli` to check the [CLI commands](test/runner/readme.commands)
+and run the [code snippets together](test/runner/readme.template).
 
 ### Update values
 
@@ -333,11 +341,14 @@ exceeded limits stop compilation, even for unused constants.
 
 ## What the checks establish
 
+Compare the word counter's contracts with its resource limits. The first
+command checks exported contracts. The second also checks bounds. The last
+shows how each function contributes to the cost.
+
 ```sh
 build/blade_rel audit --strict --std=LinuxHost examples/wc.blade
 build/blade_rel audit --strict --nonfunc --std=LinuxHost examples/wc.blade
 build/blade_rel cost --std=LinuxHost examples/wc.blade
-build/blade_rel verify build/wc
 ```
 
 ### Contracts
@@ -571,46 +582,65 @@ seed 32 exposes an injected bug. A restart loses acknowledged data. The
 
 ## Measure proof coverage and size
 
-Run the report after bootstrapping the current sources. Use `--check` to
-compare Dev and Release output, recount the report independently and test
-how the reporter handles bad input.
+Bootstrap the current sources before measuring them. The first command
+prints the report. The second checks it and prints only test counts.
 
 ```sh
 ./bench/check_report.sh build
 ./bench/check_report.sh --check build
 ```
 
-The first row gives executable sizes in bytes. `seed_bytes` counts only
-`hex0` and `asm0`. The profile rows show the size of each compiler and its
-five largest functions, including inline data.
+The [report driver](bench/report_driver.blade) checks that both compilers
+reproduce themselves byte for byte. With `--check` it also compares Dev and
+Release builds of the [reporter](bench/report.blade), independently recounts
+the rows and tests invalid inputs. Expect `report_rows=15 report_controls=16`.
 
-Read each coverage ratio as proved clauses out of total clauses.
-`audit=compiler` covers the compiler alone. `audit=src` includes the
-compiler and the standard library except [entry modules](src/std/entry/).
+### Read the audit rows
 
-- `export_clauses` combines exported `ensures`, `requires` and struct
-  invariants. Clauses under `open` count as unproved.
-- `clauses` adds private clauses and loop invariants. Each loop invariant
-  counts once, even in a private function.
+`audit=compiler` counts the compiler alone. `audit=src` includes that same
+compiler plus the standard library except [entry modules](src/std/entry/).
+Do not add the two rows together. Each ratio is proved clauses over total
+clauses, not a count of functions.
+
+- `export_clauses` combines `export_ensures`, `export_requires` and `export_inv`
+  (struct invariants). Clauses under `open` count as unproved.
+- `clauses` adds `private` and `loops`. Each loop invariant counts once in
+  `loops`, even in a private function.
 
 These counts come from `audit --status`, not `--strict`. They exclude
-uninstantiated templates and resource bounds. Use `--nonfunc` on a complete
-program to check its bounds.
+uninstantiated templates and resource bounds. The separate `unproved_bounds`
+count reflects that this audit did not check resources. Use `--nonfunc` on
+a complete program to check its bounds.
+
+### Read the size rows
+
+The first row lists executable sizes in bytes. `seed_bytes` counts only
+`hex0` and `asm0`. Compare `blade1_bytes` (Dev) and `blade_rel_bytes` (Release)
+with the corresponding `profile` rows. Each `total_bytes` includes 120 bytes
+of ELF headers, `code_bytes` and `trailer_bytes`. The five `tier` rows below
+each profile rank functions by size, including inline data. `max_declared_stack`
+is the largest declaration, not a measured stack peak.
 
 ## Measure performance
 
-Run `bench/scoreboard.sh --paired --samples 3` to time a cold bootstrap,
-self-compilation and verification. The runner then rotates three builds of
-each [native workload](bench/blade/checksums.txt) on one CPU. It compares
-raw Release (no final audit), checked Blade (`blade build`) and GCC (`-O3`).
-This command needs GCC, `taskset` and 800 MB of memory.
+Run `bench/scoreboard.sh --paired --samples 3` for a cold bootstrap, compiler
+timings and [native workloads](bench/blade/checksums.txt). This command
+needs GCC, `taskset` and 800 MB of memory.
+
+- `bootstrap` times one build from the seeds. The self-compilation and
+  verification rows show medians of three runs. The word counter row
+  averages 16 checked builds per sample, including process startup.
+- For each workload the runner rotates raw Release (no final audit),
+  checked Blade (`blade build`) and GCC (`-O3`) on one CPU. Compare `native`
+  with `native_build` to distinguish raw from checked output. A refused
+  build gets no timing.
 
 To compare just checked Blade and GCC with the compiler you built, run
-`bench/run_native.sh --checked --compare-c --trials 3`. Each trial checks
-the workload checksum and times five samples after a warmup. For each
-workload, both commands report the median of the trial medians. A speedup
-above one means Blade took less time. Use `--cpu ID` to select the same CPU
-across runs.
+`bench/run_native.sh --checked --compare-c --trials 3`. Both commands check
+workload checksums. Each trial times five samples after a warmup. The
+reported time is the median of the trial medians. Speedup is GCC time
+divided by Blade time, so a value above one favors Blade. Use `--cpu ID` to
+select the same CPU across runs.
 
 Run `test/blade/dst.sh` to check the replicated log and measure simulation
 steps per second. It reports the median of seven runs after a warmup.

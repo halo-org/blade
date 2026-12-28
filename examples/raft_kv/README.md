@@ -5,7 +5,8 @@ isolate it before the next write. Node 1 still considers itself the leader,
 but it cannot commit that write alone. Elect node 2 on the other side of
 the partition and bring node 1 up to date.
 
-Run from the repository root after building the compiler.
+From the repository root, run `./bootstrap.sh build` once before trying
+these commands.
 
 ```sh
 raft=examples/raft_kv
@@ -21,10 +22,17 @@ build/blade_rel verify build/raft
 cat build/raft-trace
 ```
 
-The isolated write returns `-PENDING`. Both reads on node 1 return `:42`
-before the partition heals. Node 3 already returns `:7`. After `SYNC 2`,
-node 1 also returns `:7`. Its uncommitted `99` has been replaced. The four
-trace lines are `G3:`, `C0+`, `S2+` and `G1:`.
+Read the replies on standard output in command order:
+
+1. Node 1 commits `42`. After `CUT 1`, its write of `99` returns `-PENDING`.
+   The local read still returns `:42`.
+2. Nodes 2 and 3 form a majority and commit `7`. Node 1 still returns `:42`,
+   while node 3 returns `:7`.
+3. `CUT 0` restores the links. `SYNC 2` replaces node 1's uncommitted `99`.
+   Its final read returns `:7`.
+
+The `cat` command shows the last four decisions from standard error:
+`G3:`, `C0+`, `S2+` and `G1:`.
 
 ## Commands and replies
 
@@ -50,9 +58,10 @@ is still isolated. Reads are local and can be stale.
 `PUT` and `SYNC` return `-FOLLOWER` if the target is not a leader. A node
 that finishes the rounds without leadership returns `-NOVOTE`. A pending
 write can still commit if the same leader later reaches a majority. Each
-replica has eight log slots. Overwriting a key also uses a slot. A ninth
-proposal returns `-FULL`. There is no disk storage, compaction, background
-timer or real network. Each run starts with empty logs.
+replica has eight log slots. Overwriting a key also uses a slot. A proposal
+on a leader with no free slots returns `-FULL`. There is no disk storage,
+compaction, background timer or real network. Each run starts with empty
+logs.
 
 The [service](service.blade) waits for EOF and rejects batches larger than
 512 bytes before sending any replies. It processes at most 32 commands.
@@ -62,7 +71,7 @@ the command, the node number and the first byte of the reply. A malformed
 command, a 33rd command, a failed or regressing clock or an I/O failure
 ends the run with status 1. Bytes already written remain visible.
 
-## Replay a partition without Linux I/O
+## Replay a partition in memory
 
 The [cluster](cluster.blade) uses the Raft message API and reads only the
 committed prefix of each log. The service uses `Console` and `Clock` and
@@ -71,6 +80,7 @@ with [memory handlers](replay.blade) to exercise the same code without
 reading the system clock or opening any files.
 
 ```sh
+raft=examples/raft_kv
 build/blade_rel build --invariants --nonfunc --std "$raft/replay.blade" \
   "$raft/cluster.blade" "$raft/service.blade" -o build/raft-replay
 build/blade_rel verify build/raft-replay

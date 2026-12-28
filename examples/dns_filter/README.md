@@ -5,13 +5,15 @@ prints one decision per packet. It does not open sockets, forward queries
 or generate DNS replies. The address comes from the input, not a trusted
 peer.
 
-Run from the repository root after building the compiler. This sends the
-same question for the A record of `a.` from four different addresses.
+From the repository root, run `./bootstrap.sh build` once before trying
+these commands. The example asks for the A record of `a.` from four
+addresses: `10.0.0.1`, `10.23.41.1`, `10.23.42.1` and `192.0.2.1`.
 
 ```sh
 dns=examples/dns_filter
 build/blade_rel build --invariants --nonfunc --std "$dns/linux.blade" \
   "$dns/filter.blade" "$dns/service.blade" -o build/dns-filter
+build/blade_rel verify build/dns-filter
 ask() {
   printf '\023\022\064\001\000\000\001\000\000\000\000\000\000'
   printf '\001a\000\000\001\000\001'
@@ -27,8 +29,9 @@ cat build/dns-log
 
 Standard output shows `A`, `DENY`, `B` and `DENY` on separate lines. At
 clean EOF the filter writes the last three decisions to standard error,
-oldest first. The 112-byte trace ring holds three events even for the
-longest decision. It overwrites older events as new packets arrive.
+oldest first. The `cat` command displays that trace: `DENY`, `B`, `DENY`.
+The 112-byte trace ring holds three events even for the longest decision.
+It overwrites older events as new packets arrive.
 
 ## Input and decisions
 
@@ -38,7 +41,8 @@ filter accepts one IN question of type A or AAAA, no other sections and
 no trailing bytes. Only the recursion desired flag may be set. Malformed
 or unsupported packets produce `BAD` and processing continues.
 
-For a valid query the longest matching client prefix wins.
+For a valid query the longest matching client prefix wins. The `A` and `B`
+outputs name routes, not DNS record types.
 
 | Client prefix | Decision |
 | --- | --- |
@@ -52,15 +56,17 @@ a failed or regressing clock or an I/O error ends the run with status 1.
 Bytes already written remain visible. The filter only drains the trace
 at a record boundary on EOF.
 
-## Replay without Linux I/O
+## Replay in memory
 
 The [service](service.blade) calls the [pure filter](filter.blade) and
 uses only `Console` and `Clock`. Replace the [Linux handlers](linux.blade)
 with [memory handlers](replay.blade) to run 1,728 deterministic schedules.
 
 ```sh
+dns=examples/dns_filter
 build/blade_rel build --invariants --nonfunc --std "$dns/replay.blade" \
   "$dns/filter.blade" "$dns/service.blade" -o build/dns-replay
+build/blade_rel verify build/dns-replay
 build/dns-replay
 ```
 
