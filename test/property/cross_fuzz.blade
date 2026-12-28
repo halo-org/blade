@@ -40,9 +40,11 @@
 
   (const Loans u64 262144)
 
-  (const Features u64 19)
+  (const Flow u64 524288)
 
-  (const Full u64 524287)
+  (const Features u64 20)
+
+  (const Full u64 1048575)
 
   (struct Recipe
     (parts u64)
@@ -619,6 +621,143 @@
     (when (enabled mask Loans)
       (save (path s "@/alias.blade") (feature-source seed mask true))))
 
+  (fn feature-mode ((tier u64)) (slice u8)
+    (bounds (stack 128) (steps 128))
+
+    (cond
+      (on (== tier 0) "build/blade1 --internal-dev --std")
+      (on (== tier 1) "build/blade_rel --internal-release --std")
+      "build/blade_rel build --nonfunc --std"))
+
+  (fn boundary ((seed u64) (i u64)) u64
+    (bounds (stack 2048) (steps 2097152))
+
+    (when (< i 2) (return i))
+    (let a (sign-bit (% seed 9)))
+    (let b (sign-bit (% (/ seed 9) 9)))
+    (when (< i 5) (return (- (+ a i) 3)))
+    (when (< i 8) (return (- (+ b i) 6)))
+    (when (== i 8) (return (- (* 2 a) 1)))
+    (when (== i 9) (return (- (* 2 b) 1)))
+    (when (== i 10) (return 0xffffffffffffffff))
+    (sample seed 5))
+
+  (fn flow-source ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 65536) (heap 8192) (steps 18446744073709551615))
+
+    (let (mut text) (Text (mmap 8192) 0))
+    (let t (ref text))
+    (let value (scalar (% seed 9)))
+    (let error (scalar (% (/ seed 9) 9)))
+    (emit t "(module Flow (export main) (import Option Result) (checked-slices) ")
+    (emit t "(instance Item Option ")
+    (emit t value)
+    (emit t ") (instance Reply Result ")
+    (emit t value)
+    (emit t " ")
+    (emit t error)
+    (emit t ") (struct Cell (n u64)) ")
+    (emit t "(fn mix ((a (mut-ref Cell)) (b (mut-ref Cell))) unit ")
+    (emit t "(set! a.n (+ a.n b.n)) (set! b.n (^ b.n (* a.n 17)))) ")
+    (emit t
+      "(fn combine ((x u64) (y u64)) u64 (let (mut a) (Cell x)) (let (mut b) (Cell y)) ")
+    (emit t "(mix (mut-ref a) (mut-ref b)) (+ a.n b.n)) ")
+    (emit t
+      "(fn span ((src (mut-slice u64)) (start u64)) (mut-slice u64) (uses (write src)) ")
+    (emit t "(return (window src start 36))) ")
+    (emit t "(fn main () u64 (uses linux) (bounds (stack 1024) (heap 0) (steps 8192)) ")
+    (emit t "(spec (ensures (== result 0))) (let (mut data) (type (array u64 40))) ")
+    (let offset (+ 1 (% seed 3)))
+    (for i 0 12
+      (emit t "(set! (at data ")
+      (digits t (+ offset (* i 3)))
+      (emit t ") ")
+      (digits t (boundary seed i))
+      (emit t ") "))
+
+    (emit t
+      "(set! (at data 0) 37) (set! (at data 39) 83) (let part (span (window data 1 38) (if (> (argc) 1) 3 ")
+    (digits t (- offset 1))
+    (emit t "))) (let (mut state) (type u64 ")
+    (digits t seed)
+    (emit t ")) (let (mut i) (type u64 0)) (while (< i 12) (decreases (- 12 i)) ")
+    (emit t "(let base (* i 3)) (let raw (at part base)) (for mode 0 3 ")
+    (emit t "(let option (cond (on (== mode 0) (Item.None)) (Item.Some (")
+    (emit t value)
+    (emit t " raw)))) (let reply (cond (on (== mode 2) (Reply.Ok (")
+    (emit t value)
+    (emit t " raw))) (Reply.Err (")
+    (emit t error)
+    (emit t " raw)))) (let bits (match option ")
+    (emit t
+      "(case Item.None (u64 (payload reply Reply.Err))) (case (Item.Some v) (match reply ")
+    (emit t "(case (Reply.Ok n) (u64 n)) (case (Reply.Err e) (^ (u64 v) (u64 e))))))) ")
+    (emit t
+      "(set! state (combine state bits)) (set! (at part (+ base mode)) state)) (set! i (+ i 1))) ")
+    (emit t "(assert (== (write 1 (view-as u8 data)) 320)) 0))")
+    (window t.data 0 t.used))
+
+  (fn flow-model ((seed u64)) (slice u8)
+    (uses linux)
+    (bounds (stack 8192) (heap 320) (steps 1073741824))
+
+    (let words (view-as u64 (mmap 320)))
+    (set! (at words 0) 37)
+    (set! (at words 39) 83)
+    (let (mut state) seed)
+    (for i 0 12
+      (let raw (boundary seed i))
+      (let x (widen (% seed 9) raw))
+      (let y (widen (% (/ seed 9) 9) raw))
+      (for mode 0 3
+        (let bits (if (== mode 0) y (if (== mode 1) (^ x y) x)))
+        (let sum (+ state bits))
+        (set! state (+ sum (^ bits (* 17 sum))))
+        (set! (at words (+ 1 (* 3 i) mode (% seed 3))) state)))
+
+    (view-as u8 words))
+
+  (fn feature-audit ((s (ref Launch)) (file (slice u8)) (with-choices bool)) unit
+    (uses linux (write s) (read file))
+    (bounds (stack 131072) (heap 4194304) (steps 1152921504606846976))
+
+    (mark " audit")
+    (let audit (args "audit --strict --nonfunc --std" file))
+    (let summary
+      (if with-choices
+        "proved_clauses=9 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"
+        "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"))
+    (execute s (args dev audit) 0)
+    (require s
+      (and (exact-line s.output summary) (== (len s.errors) 0)) "feature audit")
+    (let first (join s.output ""))
+    (execute s (args release audit) 0)
+    (require s
+      (and (same first s.output) (== (len s.errors) 0)) "feature audit parity"))
+
+  (fn flow-trial ((s (ref Launch)) (seed u64)) unit
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (mark " flow")
+    (save (path s "@/flow.blade") (flow-source seed))
+    (canonical s "@/flow.blade")
+    (let expected (flow-model seed))
+    (for tier 0 3
+      (let mode (feature-mode tier))
+      (mark " ")
+      (mark mode)
+      (remove (path s "@/flow"))
+      (let source (if (== tier 1) "@/formatted.blade" "@/flow.blade"))
+      (quiet s (args mode (args source "-o @/flow")))
+      (compare-image s "@/flow" expected)
+      (execute s "@/flow trap" 255)
+      (require s
+        (and (== (len s.output) 0) (== (len s.errors) 0)) "returned window trap"))
+
+    (feature-audit s "@/flow.blade" false))
+
   (fn feature-trial ((s (ref Launch)) (seed u64) (mask u64)) unit
     (uses linux (write s))
     (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
@@ -629,11 +768,7 @@
     (canonical s "@/features.blade")
     (let expected (feature-model seed mask))
     (for tier 0 3
-      (let mode
-        (cond
-          (on (== tier 0) "build/blade1 --internal-dev --std")
-          (on (== tier 1) "build/blade_rel --internal-release --std")
-          "build/blade_rel build --nonfunc --std"))
+      (let mode (feature-mode tier))
       (mark " ")
       (mark mode)
       (remove (path s "@/features"))
@@ -650,18 +785,7 @@
         (require s (has s.errors "overlapping call loans") "alias accepted")
         (no-output s (path s "@/denied"))))
 
-    (mark " audit")
-    (let audit "audit --strict --nonfunc --std @/features.blade")
-    (let summary
-      (if (enabled mask Choices)
-        "proved_clauses=9 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"
-        "proved_clauses=1 unproved_clauses=0 unproved_export_clauses=0 proved_bounds=3 unproved_bounds=0"))
-    (execute s (args dev audit) 0)
-    (require s
-      (and (exact-line s.output summary) (== (len s.errors) 0)) "feature audit")
-    (let first (join s.output ""))
-    (execute s (args release audit) 0)
-    (require s (and (same first s.output) (== (len s.errors) 0)) "feature audit parity")
+    (feature-audit s "@/features.blade" (enabled mask Choices))
     (when (enabled mask Loans)
       (mark " alias audit")
       (for i 0 2
@@ -702,7 +826,8 @@
     (exchange s peer "(quit)\n" "")
     (close-peer s peer 0)
     (require s (== (len s.errors) 0) "session diagnostic")
-    (feature-trial s seed mask))
+    (feature-trial s seed mask)
+    (when (enabled mask Flow) (flow-trial s seed)))
 
   (fn hex ((value u64)) (slice u8)
     (uses linux)
@@ -726,11 +851,19 @@
     (let command (args (argv 0) (args dir flags)))
     (!= (invoke s command false) 0))
 
+  (fn trial-phase ((log (slice u8))) (slice u8)
+    (uses (read log))
+    (bounds (stack 4096) (steps 1099511627776))
+
+    (let flow (find log " flow"))
+    (when (< flow (len log)) (return (rest log flow)))
+    log)
+
   (fn minimize ((s (ref Launch)) (run (ref Campaign))) unit
     (uses linux (write s run))
     (bounds (stack 262144) (heap 2147483648) (steps 18446744073709551615))
 
-    (let phase (join s.output ""))
+    (let phase (join (trial-phase s.output) ""))
     (let _ (write-str 2 "cross-fuzz --replay "))
     (let _ (write-line 2 (hex run.seed)))
     (let _ (write-line 2 phase))
@@ -742,12 +875,13 @@
         (let flag (<< 1 bit))
         (when (enabled mask flag)
           (let candidate (^ mask flag))
-          (when (and (attempt s run candidate) (same s.output phase))
+          (when (and (attempt s run candidate) (same (trial-phase s.output) phase))
             (set! mask candidate))))
 
       (when (== before mask)
         (need
-          (and (attempt s run mask) (same s.output phase)) "non-reproducible failure")
+          (and (attempt s run mask) (same (trial-phase s.output) phase))
+          "non-reproducible failure")
         (let _ (write-str 2 "minimal --trial "))
         (let _ (write-line 2 (args (hex run.seed) (hex mask))))
         (let _ (write-str 2 s.errors))
@@ -756,6 +890,7 @@
           (save (path s (if (== edit 0) "@/initial.blade" "@/edit.blade")) source)
           (let _ (write-line 2 source)))
 
+        (when (enabled mask Flow) (save (path s "@/flow.blade") (flow-source run.seed)))
         (when (enabled mask (| Copies Choices Loans)) (feature-files s run.seed mask))
         (let _ (exit-group 1))))
 
