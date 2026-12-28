@@ -65,14 +65,16 @@
 
   (fn valid-number ((c (ref Driver)) (v (ref CtMachine)) (ty u64) (n u64)) bool
     (uses (read c v))
-    (bounds (stack 120) (steps 17179869184))
+    (bounds (stack 144) (steps 17179869184))
 
     (when (<= ty CtType.U64) (return (and (>= ty CtType.U8) (<= n (maximum (u32 ty))))))
     (when (aggregate v ty) (return false))
     (let d (- ty 256))
     (let (mut member) (type u64 (members c d)))
-    (while (< member (next c d))
-      (decreases (- (next c d) member))
+    (let end (u64 (next c d)))
+    (assert (<= end 262144))
+    (for i member end
+      (when (>= member end) (return false))
       (when (== n (at v.info member offset)) (return true))
       (set! member (next c member)))
 
@@ -119,7 +121,7 @@
 
   (fn enter ((c (ref Driver)) (v (ref CtMachine)) (i u64)) unit
     (uses (write c v))
-    (bounds (stack 1552) (steps 72057594037927936))
+    (bounds (stack 1568) (steps 72057594037927936))
 
     (let cast (primitive-scalar c i ValueType.U64))
     (when (>= cast ValueType.U8)
@@ -158,7 +160,8 @@
     (when (>= v.depth 256)
       (set! v.fault CtFault.Depth)
       (return unit))
-    (let t (after-second c d))
+    (let t (u64 (after-second c d)))
+    (assert (<= t 262144))
     (let result-type (declared c t))
     (when (not (prepare-data c v result-type t))
       (set! v.fault CtFault.Type)
@@ -176,37 +179,67 @@
     (set! v.depth (+ v.depth 1))
     (set! v.base v.count)
     (let (mut p) (type u64 (+ d 3)))
-    (while (< p t)
-      (decreases (- t p))
-      (let ty (declared c (+ p 1)))
-      (when (not (prepare-data c v ty p))
-        (set! v.fault CtFault.Type)
-        (return unit))
-      (set! (at c.pc p) ty)
-      (set! (at v.info p ty) ty)
-      (push-name v p b (next c d))
-      (set! p (next c p)))
+    (for node p t
+      (assert (<= node p))
+      (when (== node p)
+        (let ty (declared c (+ p 1)))
+        (when (not (prepare-data c v ty p))
+          (set! v.fault CtFault.Type)
+          (return unit))
+        (set! (at c.pc p) ty)
+        (set! (at v.info p ty) ty)
+        (push-name v p b (next c d))
+        (set! p (next c p))))
 
     (return unit))
 
-  (fn annotate ((c (ref Driver)) (v (ref CtMachine)) (sp u64)) unit
+  (fn close-forms ((c (ref Driver)) (v (ref CtMachine)) (sp u64)) bool
     (uses (write c v))
-    (bounds (stack 1864) (steps 144115188075855872))
+    (bounds (stack 480) (steps 4503599627370496))
 
     (let f (ref (at v.frames sp)))
     (let i f.cursor)
-    (while (and (!= f.used 0) (>= i (next c f.used)))
-      (decreases f.used)
+    (let limit (u64 f.used))
+    (assert (<= limit 262144))
+    (for step 0 limit
+      (when (or (== f.used 0) (< i (next c f.used))) (return true))
       (let id f.used)
       (let result-type f.ty)
       (let ty (type-node c v id result-type))
       (when (== ty 0)
         (set! v.site id)
         (set! v.fault CtFault.Type)
-        (return unit))
+        (return false))
       (set! (at v.info id ty) ty)
       (set! f.used (at v.info id parent)))
 
+    (return true))
+
+  (fn expire-locals ((v (ref CtMachine)) (sp u64)) unit
+    (uses (write v))
+    (bounds (stack 104) (steps 40988))
+
+    (let f (ref (at v.frames sp)))
+    (let i f.cursor)
+    (let live (u64 v.count))
+    (assert (<= live 1024))
+    (let base v.base)
+    (for index base live
+      (when (< i (at v.locals (- v.count 1) value)) (return unit))
+      (let j (- v.count 1))
+      (let entry (ref (at v.locals j)))
+      (when (== entry.name 0) (set! f.left entry.ty))
+      (set! v.count j))
+
+    (return unit))
+
+  (fn annotate ((c (ref Driver)) (v (ref CtMachine)) (sp u64)) unit
+    (uses (write c v))
+    (bounds (stack 1824) (steps 144115188075855872))
+
+    (let f (ref (at v.frames sp)))
+    (let i f.cursor)
+    (when (not (close-forms c v sp)) (return unit))
     (when (>= i (next c f.id))
       (when (!= sp 0)
         (let b (at c.pc (+ f.id 2)))
@@ -220,13 +253,7 @@
       (set! v.depth sp)
       (return unit))
     (set! v.site i)
-    (while (and (> v.count v.base) (>= i (at v.locals (- v.count 1) value)))
-      (decreases v.count)
-      (let j (- v.count 1))
-      (let entry (ref (at v.locals j)))
-      (when (== entry.name 0) (set! f.left entry.ty))
-      (set! v.count j))
-
+    (expire-locals v sp)
     (let k (kind c i))
     (let a (+ i 1))
     (set! f.cursor a)
@@ -288,15 +315,18 @@
 
   (fn validate ((c (ref Driver)) (v (ref CtMachine)) (root u64)) unit
     (uses linux (write c v))
-    (bounds (stack 1968) (steps 180143985094819840))
+    (bounds (stack 1952) (steps 180143985094819840))
 
     (set! (at v.frames 0) (CtFrame root 0 (+ root 1) 0 0 0 (next c root) 0))
     (set! v.depth 1)
     (set! v.base 0)
     (set! v.count 0)
     (set! v.fault 0)
-    (while (and (!= v.depth 0) (> v.fuel 0))
-      (decreases v.fuel)
+    (let fuel (u64 v.fuel))
+    (assert (<= fuel 1048576))
+    (for step 0 fuel
+      (when (== v.depth 0) (return unit))
+      (when (== v.fuel 0) (reject c root root CtFault.Fuel))
       (set! v.fuel (- v.fuel 1))
       (annotate c v (- v.depth 1))
       (when (!= v.fault 0)
@@ -339,7 +369,7 @@
 
   (fn fold-constants ((c (ref Driver))) unit
     (uses linux (write c))
-    (bounds (stack 51544) (steps 216172782113783808))
+    (bounds (stack 51536) (steps 216172782113783808))
     (spec
       (ensures
         (forall d
@@ -363,6 +393,7 @@
     (set! machine.info (view-as CtInfo c.values))
     (set! machine.data c.source)
     (let nodes (u64 c.count))
+    (assert (<= nodes 262144))
     (for i 0 nodes
       (invariant (<= i nodes))
       (when (!= (kind c i) Tok.Enum) (set! (at c.pc i) 0))
@@ -373,7 +404,9 @@
     (set! machine.bytes (window (view-as u8 c.calls) 0 (- CtStorage CtStack)))
     (let (mut module-id) (type u64 0))
     (let (mut total) (type u64 0))
-    (for j 0 c.globals
+    (let globals (u64 c.globals))
+    (assert (<= globals 4096))
+    (for j 0 globals
       (let d (u64 (at c.decl j)))
       (when (== (kind c d) Tok.Const)
         (let root (after-second c d))
