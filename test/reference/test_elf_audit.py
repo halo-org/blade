@@ -593,6 +593,47 @@ def partition_manifest(tmp):
     return mismatches
 
 
+def shuffled_manifest(tmp):
+    # Swapping widths preserves the number and multiset of region sizes,
+    # both outer endpoints and the union. Swaps of non-neighbours also
+    # shift all intervening regions. Test each direction independently.
+    path = tmp/'shuffled'
+    data = multi_rx()
+    path.write_bytes(data)
+    widths = (1, 3, 9, 17)
+    span = sum(widths)
+    starts = [0] + [2**n-span//2 for n in (8, 16, 24, 32, 48, 63)] + [2**64-1-span]
+    mismatches = 0
+    for base in starts:
+        policies = {}
+        for order in permutations(widths):
+            lo = base
+            flags = ['--secrets=rdi,rsi']
+            regions = []
+            for width in order:
+                flags.append(f'--memory={lo:#x}:{width}')
+                regions.append((lo, lo+width))
+                lo += width
+            assert lo == base+span
+            witness = tmp/f'shuffled-{base}-{len(policies)}.bin'
+            report = audit(path, *flags, '--emit='+str(witness))
+            check_report(data, report, 16, witness, 192, regions)
+            own = '--manifest='+str(witness)
+            assert 'trust=matched' in audit(path, *flags, own)[0]
+            policies[order] = flags, own
+        assert len(policies) == 24
+        for order, (flags, _) in policies.items():
+            for i, j in combinations(range(4), 2):
+                swapped = list(order)
+                swapped[i], swapped[j] = swapped[j], swapped[i]
+                other = policies[tuple(swapped)][1]
+                audit(path, *flags, other, error='manifest-mismatch')
+                mismatches += 1
+    assert mismatches == 1152
+    print(f'shuffled_mismatches={mismatches}')
+    return mismatches
+
+
 def paired_policies(tmp):
     # Cross the low/high register mask boundary and slide one memory
     # interval by one byte. Neither the label count nor the length changes.
@@ -752,6 +793,9 @@ def integrity(tmp, seed_rejections):
     assert attempts == rejected
     attempts += 8*46*2
     rejected += partition_manifest(tmp)
+    assert attempts == rejected
+    attempts += 8*24*6
+    rejected += shuffled_manifest(tmp)
     assert attempts == rejected
     attempts += 7*8*4*3
     rejected += paired_policies(tmp)
