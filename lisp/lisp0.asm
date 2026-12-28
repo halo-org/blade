@@ -1810,25 +1810,25 @@
     cmp rcx, 1
     je Lno
     db 0xf6 db 0xc1 db 1  # test cl,1
-    db 0x74 db 59  # rel8 je bad_assq
+    db 0x74 db 59  # rel8 je bad_operand
     cmp rcx, 512
-    db 0x72 db 50  # rel8 jb bad_assq
+    db 0x72 db 50  # rel8 jb bad_operand
     db 0x80 db 0x79 db 0xff db 2  # cmp byte [rcx-1],PAIR
-    db 0x75 db 44  # rel8 jne bad_assq
+    db 0x75 db 44  # rel8 jne bad_operand
     mov rax, [rcx+7]
     mov rcx, [rcx+15]
     db 0xa8 db 1  # test al,1
-    db 0x74 db 32  # rel8 je bad_assq
+    db 0x74 db 32  # rel8 je bad_operand
     db 0x48 db 0x3d dd 512  # cmp rax,512
-    db 0x72 db 24  # rel8 jb bad_assq
+    db 0x72 db 24  # rel8 jb bad_operand
     db 0x80 db 0x78 db 0xff db 2  # cmp byte [rax-1],PAIR
-    db 0x75 db 18  # rel8 jne bad_assq
+    db 0x75 db 18  # rel8 jne bad_operand
     cmp r8, [rax+7]
     db 0x75 db 194  # rel8 jne assq_more
     db 0x41 db 0x80 db 0x3f db 12  # cmp byte [r15],RET
     je return_value
     db 0xeb db 165  # rel8 jmp store_result
-:bad_assq
+:bad_operand
     jmp type_error
 # (bytes-copy! dst offset src) returns offset+length. Aliasing is
 # harmless: an entire self-copy fits only at offset zero.
@@ -1842,7 +1842,7 @@
     db 0x48 db 0x8d db 0x70 db 7  # lea rsi,[rax+7]
     mov rax, [r13]
     shr rax, 1
-    jb type_error
+    db 0x72 db 213  # rel8 jb bad_operand
     db 0x48 db 0x8d db 0x7c db 7 db 7  # lea rdi,[rdi+rax+7]
     add rax, rcx
     cmp rax, rdx
