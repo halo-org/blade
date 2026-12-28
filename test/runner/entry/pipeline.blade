@@ -119,6 +119,73 @@
 
     (return unit))
 
+  (fn slot-checks ((s (ref Launch)) (cmd (slice u8)) (compiler (slice u8))) u64
+    (uses linux (write s) (read cmd compiler))
+    (bounds (stack 196608) (heap 67108864) (steps 18446744073709551615))
+
+    (let src
+      (args
+        (args
+          (args
+            (args "(module Slots (export main) (import)"
+              "(fn pack ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64)) u64")
+            (args "(bounds (stack 512) (steps 512))"
+              "(return (| (u64 (u8 a)) (<< (u64 (u8 b)) 8) (<< (u64 (u8 c)) 16) (<< (u64 (u8 d)) 24)"))
+          (args
+            (args
+              "(<< (u64 (u8 e)) 32) (<< (u64 (u8 f)) 40) (<< (u64 (u8 g)) 48) (<< (u64 (u8 h)) 56))))"
+              "(fn main () u64 (uses linux) (bounds (stack 4096) (steps 65536))")
+            (args "(let n (+ 240 (argc)))"
+              "(let a (+ n 1)) (let b (+ n 2)) (let c (+ n 3)) (let d (+ n 4))")))
+        (args
+          (args
+            (args "(let e (+ n 5)) (let f (+ n 6)) (let g (+ n 7)) (let h (+ n 8))"
+              "(let x (pack a b c d e f g h))")
+            (args "(let y (pack h g f e d c b a))"
+              "(let (mut output) (type (array u64 3)))"))
+          (args
+            (args "(set! (at output 0) x)" "(set! (at output 1) y)")
+            (args "(set! (at output 2) (pack y b d (pack c e g a f h d b) e g h x))"
+              "(return (u64 (write 1 (view-as u8 output))))))")))))
+    (let file (path s "@/slots.blade"))
+    (save file src)
+    (let build (args cmd "@/slots.blade"))
+    (build-image s build "@/slots")
+    (execute s (args compiler "verify @/slots") 0)
+    (let lanes "123456788765432182435781")
+    (let (mut invoke) (type (slice u8) "@/slots"))
+    (let (mut checks) (type u64 0))
+    (for n 1 25
+      (execute s invoke (len lanes))
+      (require s
+        (and (== (len s.output) (len lanes)) (== (len s.errors) 0)) "ABI output")
+      (for i 0 (len lanes)
+        (let lane (- (at lanes i) 48))
+        (require s
+          (== (at s.output i) (u8 (+ 240 n lane)))
+          "stack argument order and live registers")
+        (set! checks (+ checks 1)))
+
+      (set! invoke (args invoke "x")))
+
+    (let (mut edits)
+      (Cursor
+        "31|(pack y b d|(pack y b|32|f h d b)|f h d b g)|21|c e g a f|c e false a f|6|output 2|output 3"))
+    (for i 0 4
+      (let code (decimal (split (ref edits) 124)))
+      (let before (split (ref edits) 124))
+      (save file (replacement src before (split (ref edits) 124)))
+      (execute s (args build "-o @/rejected") code)
+      (no-output s (path s "@/rejected"))
+      (require s (== (len s.output) 0) "slot diagnostics on stdout"))
+
+    (need (== (len edits.data) 0) "ABI controls")
+    (save file (replacement src "stack 4096" "stack 8"))
+    (build-image s build "@/short-stack")
+    (execute s (args compiler "verify @/short-stack") 8)
+    (require s (has s.errors "declared stack bound exceeded") "ABI peak check")
+    (return checks))
+
   (fn pipeline-checks ((session (ref Launch))) unit
     (uses linux (write session))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -129,6 +196,7 @@
     (group-controls session)
     (pipeline-controls session)
     (let (mut total) 0)
+    (let (mut extra) 0)
     (for tier 0 2
       (let mode (select (== tier 0) "dev" "release"))
       (let compiler (select (== tier 0) "@/bin/blade1" "@/bin/blade_rel"))
@@ -143,7 +211,8 @@
         (write-str 1 (args (join mode ":") (join "std=" (number standard-count))))
         "pipeline report")
       (count-field " pipeline=" count)
-      (set! total (+ total standard-count count))
+      (set! total (+ total standard-count count (slot-checks session raw compiler)))
+      (set! extra (+ extra 5))
       (save (path session "@/input") "(module Broken")
       (denied session certified SyntaxFailure)
       (program session "missing")
@@ -165,4 +234,4 @@
       (execute session image 9))
 
     (need (write-str 1 (join "native checks=" (number total))) "pipeline report")
-    (count-field " controls=" ControlCount)))
+    (count-field " controls=" (+ ControlCount extra))))
