@@ -35,7 +35,7 @@
       (name (slice u8))
       (help (slice u8))) unit
     (uses linux (read p what name help))
-    (bounds (stack 520) (steps 1073741824))
+    (bounds (stack 520) (steps 75523447))
 
     (body
       (when (not bad) (body (return unit)))
@@ -61,7 +61,7 @@
 
   (fn word (params (p (ref Plan)) (i u64)) (slice u8)
     (uses (read p))
-    (bounds (stack 64) (steps 128))
+    (bounds (stack 64) (steps 12))
 
     (body
       (let node (ref (at p.tree i)))
@@ -69,21 +69,21 @@
 
   (fn kind (params (p (ref Plan)) (i u64)) u32
     (uses (read p))
-    (bounds (stack 24) (steps 64))
+    (bounds (stack 24) (steps 7))
 
     (body
       (return (at p.tree i kind))))
 
   (fn end (params (p (ref Plan)) (i u64)) u64
     (uses (read p))
-    (bounds (stack 24) (steps 64))
+    (bounds (stack 24) (steps 7))
 
     (body
       (return (at p.tree i end))))
 
   (fn cpu (params (name (slice u8))) (slice u8)
     (uses (read name))
-    (bounds (stack 80) (steps 33554432))
+    (bounds (stack 80) (steps 1672))
     (spec
       (ensures (<= (len result) 12)))
 
@@ -100,7 +100,7 @@
 
   (fn valid (params (feature (slice u8)) (argument (slice u8))) bool
     (uses (read feature argument))
-    (bounds (stack 128) (steps 67108864))
+    (bounds (stack 128) (steps 5004))
 
     (body
       (when (matches-word feature "target")
@@ -127,6 +127,28 @@
     (Mode 3)
     (Features 4))
 
+  (fn word-is (params (p (ref Plan)) (index u64) (text (slice u8))) bool
+    (uses (read p text))
+    (bounds (stack 160) (steps 1310765))
+    (spec
+      (requires
+        (< index (len p.tree))
+        (<= (len p.source) 65536)
+        (valid-manifest-span p index))
+      (ensures (== result (same-contents (word p index) text))))
+
+    (body
+      (let token (word p index))
+      (let size (len token))
+      (when (!= size (len text)) (body (return false)))
+      (assert (<= size 65536))
+      (for i 0 size
+        (invariant (<= i size))
+        (body
+          (when (!= (at token i) (at text i)) (body (return false)))))
+
+      (return true)))
+
   (fn row-has
     (params
       (p (ref Plan))
@@ -135,32 +157,30 @@
       (feature (slice u8))
       (argument (slice u8))) bool
     (uses (read p feature argument))
-    (bounds (stack 184) (steps 1099511627776))
+    (bounds (stack 256) (steps 10743423771))
 
     (body
-      (when (equal-bytes feature "target")
+      (when (matches-word feature "target")
         (body
-          (return (equal-bytes argument (word p (+ row RowField.Target))))))
-      (when (equal-bytes feature "mode")
+          (return (word-is p (+ row RowField.Target) argument))))
+      (when (matches-word feature "mode")
         (body
-          (return (equal-bytes argument (word p (+ row RowField.Mode))))))
-      (let (mut i) (type u64 (+ row RowField.Features)))
-      (while (< i stop)
-        (decreases (- stop i))
+          (return (word-is p (+ row RowField.Mode) argument))))
+      (let first (+ row RowField.Features))
+      (let pairs (u64 (>> (- stop first) 1)))
+      (assert (<= pairs 8192))
+      (for index 0 pairs
         (body
-          (when
-            (and
-              (equal-bytes (word p i) feature)
-              (equal-bytes (word p (+ i 1)) argument))
+          (let i (+ first (* 2 index)))
+          (when (and (matches-word (word p i) feature) (word-is p (+ i 1) argument))
             (body
-              (return true)))
-          (set! i (+ i 2))))
+              (return true)))))
 
       (return false)))
 
   (fn validate-row (params (p (ref Plan)) (i u64) (count u64)) unit
     (uses linux (read p))
-    (bounds (stack 872) (steps 281474976710656))
+    (bounds (stack 888) (steps 90047668525161))
 
     (body
       (let stop (end p i))
@@ -168,7 +188,7 @@
       (reject p
         (or
           (!= (kind p i) Tok.Head)
-          (or (not (equal-bytes head "row")) (< stop (+ i RowField.Features)))) i
+          (or (not (matches-word head "row")) (< stop (+ i RowField.Features)))) i
         "expected row NAME TARGET MODE" head
         "each row must be '(row NAME TARGET MODE ...)'")
       (for index 1 4
@@ -190,18 +210,21 @@
         (not (valid "mode" mode))
         (+ i RowField.Mode) "unknown mode" mode
         "valid modes are 'dev', 'release', and 'trace'")
+      (assert (<= count 8))
       (for j 0 count
         (invariant (<= j count))
         (body
           (reject p
-            (equal-bytes name (word p (+ (at p.rows j) RowField.Name)))
+            (word-is p (+ (at p.rows j) RowField.Name) name)
             (+ i RowField.Name) "duplicate row" name
             "each row in '(rows ...)' must have a unique name")))
 
-      (let (mut j) (type u64 (+ i RowField.Features)))
-      (while (< j stop)
-        (decreases (- stop j))
+      (let first (+ i RowField.Features))
+      (let pairs (u64 (>> (+ (- stop first) 1) 1)))
+      (assert (<= pairs 8192))
+      (for pair 0 pairs
         (body
+          (let j (+ first (* 2 pair)))
           (let feature (word p j))
           (reject p
             (or (!= (end p j) (+ j 2)) (!= (kind p (+ j 1)) Tok.Name)) j
@@ -211,32 +234,33 @@
           (reject p
             (not
               (or
-                (equal-bytes feature "flag")
-                (and (equal-bytes feature "cpu") (equal-bytes target (cpu argument)))))
+                (matches-word feature "flag")
+                (and (matches-word feature "cpu") (equal-bytes target (cpu argument)))))
             (+ j 1) "invalid flag or CPU" argument
             "valid CPUs are sse2/avx2/bmi2 (x86_64-linux), neon (arm64-linux), simd128 (wasm32)")
           (reject p
             (row-has p i j feature argument)
             (+ j 1) "duplicate row feature" argument
-            "remove the duplicate feature from this row")
-          (set! j (+ j 2))))
+            "remove the duplicate feature from this row")))
 
       (return unit)))
 
   (fn predicate (params (p (ref Plan)) (root u64)) u64
     (uses linux (write p))
-    (bounds (stack 776) (steps 288230376151711744))
+    (bounds (stack 808) (steps 1413111642128436))
     (spec
       (ensures (<= result 255)))
 
     (body
       (let rows (u64 (len p.rows)))
       (let all-rows (- (<< (u64 1) rows) 1))
-      (let (mut i) (type u64 (end p root)))
-      (while (> i root)
-        (decreases (- i root))
+      (assert (<= rows 8))
+      (let limit (end p root))
+      (let size (u64 (- limit root)))
+      (assert (<= size 16384))
+      (for reverse 0 size
         (body
-          (set! i (- i 1))
+          (let i (- limit (+ reverse 1)))
           (let node (ref (at p.tree i)))
           (let tag node.kind)
           (let feature (word p i))
@@ -260,7 +284,7 @@
                     (| packed (<< (u64 (row-has p r (end p r) feature argument)) j)))))
 
               (reject p
-                (and (== packed 256) (equal-bytes feature "flag")) first
+                (and (== packed 256) (matches-word feature "flag")) first
                 "undeclared flag" argument
                 "declare this flag in at least one row with '(flag NAME)'")))
           (when (< first stop)
@@ -306,7 +330,7 @@
     (params (resolved (mut-slice u8)) (directory (slice u8)) (path (slice u8)))
     (slice u8)
     (uses (write resolved) (read directory path))
-    (bounds (stack 112) (steps 33554432))
+    (bounds (stack 112) (steps 319485))
     (spec
       (requires (== (len resolved) 4096))
       (ensures (<= (len result) 21)))
@@ -318,6 +342,8 @@
       (when (or (== n 0) (or (>= size (len resolved)) (== (at path 0) PathSeparator)))
         (body
           (return "invalid relative path")))
+      (assert (<= prefix 4095))
+      (assert (<= n 4095))
       (for j 0 prefix
         (invariant (<= j prefix))
         (body
@@ -340,33 +366,51 @@
       (set! (at resolved size) 0)
       (return "")))
 
+  (fn directory-size (params (file (slice u8))) u64
+    (uses (read file))
+    (bounds (stack 64) (steps 86011))
+    (spec
+      (requires (< (len file) 4096))
+      (ensures (<= result (len file))))
+
+    (body
+      (let n (len file))
+      (assert (<= n 4095))
+      (for reverse 0 n
+        (body
+          (let after (- n reverse))
+          (when (== (at file (- after 1)) PathSeparator) (body (return after)))))
+
+      (return 0)))
+
   (fn sources (params (p (ref Plan)) (catalog bool) (all bool) (output (slice u8))) unit
     (uses linux (write p) (read output))
-    (bounds (stack 1280) (steps 576460752303423488))
+    (bounds (stack 1320) (steps 91853139996127254))
 
     (body
       (let file p.file)
-      (let (mut prefix) (type u64 (len file)))
-      (while (and (!= prefix 0) (!= (at file (- prefix 1)) PathSeparator))
-        (decreases prefix)
-        (body
-          (set! prefix (- prefix 1))))
-
+      (let prefix (directory-size file))
       (let directory (window file 0 prefix))
       (let (mut i) (type u64 4))
       (when (not catalog) (body (set! i (end p i))))
-      (let (mut count) (type u64 0))
       (let (mut offset) (type u64 0))
-      (while (< i (len p.tree))
-        (decreases (- (len p.tree) i))
+      (let slots (len p.files))
+      (assert (<= slots 64))
+      (for index 0 65
         (body
+          (let count (u64 index))
+          (when (== i (len p.tree))
+            (body
+              (reject p (== count 0) 0 "missing sources" file "")
+              (set! p.files (window p.files 0 count))
+              (return unit)))
           (let stop (end p i))
           (reject p
             (!= (kind p i) Tok.Meta) i "expected source"
             (word p i) "each provider needs a '(source ...)' declaration")
           (let key (+ i 1))
           (reject p
-            (not (equal-bytes (word p key) "source")) key "expected source"
+            (not (matches-word (word p key) "source")) key "expected source"
             (word p key)
             "only source entries may follow the rows declaration or appear in a catalog")
           (let name (+ i 2))
@@ -394,7 +438,7 @@
               (reject p
                 (!= after stop) after "invalid source declaration" file
                 "only one predicate may follow a source path")))
-          (reject p (>= count (len p.files)) 0 "too many sources" file "")
+          (reject p (>= count slots) 0 "too many sources" file "")
           (let f (ref (at p.files count)))
           (set! f.name (word p name))
           (let literal (word p path))
@@ -405,9 +449,10 @@
           (set! f.path (window resolved 0 (+ prefix (len relative))))
           (set! offset (+ offset (+ (len f.path) 1)))
           (reject p
-            (or (equal-bytes f.path file) (equal-bytes f.name (word p 1))) 0
-            "cyclic manifest" f.path "")
+            (or (equal-bytes f.path file) (word-is p 1 f.name)) 0 "cyclic manifest"
+            f.path "")
           (reject p (equal-bytes f.path output) 0 "output overwrites input" f.path "")
+          (assert (<= count 64))
           (for j 0 count
             (invariant (<= j count))
             (body
@@ -428,16 +473,13 @@
             (and all (== f.mask 0))
             (+ i 4) "uncovered source" f.path
             "predicate matches zero rows; update the predicate or add a matching row")
-          (set! count (+ count 1))
           (set! i stop)))
 
-      (reject p (== count 0) 0 "missing sources" file "")
-      (set! p.files (window p.files 0 count))
       (return unit)))
 
   (fn plan-catalog (params (p (ref Plan))) unit
     (uses linux (write p))
-    (bounds (stack 1328) (steps 720575940379279360))
+    (bounds (stack 1368) (steps 91853140071650755))
     (spec
       (requires (>= (len p.tree) 4) (>= (len p.paths) (* 4096 (len p.files))))
       (ensures (> (len p.files) 0) (<= (len p.files) (len (old p.files)))))
@@ -451,7 +493,7 @@
 
   (fn plan-rows (params (p (ref Plan)) (first u64) (limit u64) (inspect bool)) unit
     (uses linux (write p))
-    (bounds (stack 1552) (steps 720575940379279360))
+    (bounds (stack 1600) (steps 92573521959003947))
     (spec
       (requires (parsed-matrix p) (<= (+ first 3) limit) (<= limit (argc)))
       (ensures
@@ -464,9 +506,9 @@
         (== (kind p 2) Tok.Pure) 2 "manifest cannot declare '(pure)'" p.file
         "put the marker on a selected module, not the manifest")
       (let option (argv (+ first 2)))
-      (let all (and inspect (equal-bytes option "--all-rows")))
+      (let all (and inspect (matches-word option "--all-rows")))
       (reject p
-        (not (or all (equal-bytes option "--row"))) 0 "invalid selector" option
+        (not (or all (matches-word option "--row"))) 0 "invalid selector" option
         "use '--row NAME' or (with check/audit) '--all-rows'")
       (reject p
         (!= limit (+ first (- 4 (u64 all)))) 0 "invalid selector arguments" option "")
@@ -478,25 +520,28 @@
         (!= (kind p 4) Tok.Meta) 4 "expected rows"
         (word p 4) "a manifest must start with '(rows (row NAME TARGET MODE ...) ...)'")
       (reject p
-        (not (equal-bytes (word p 5) "rows")) 5 "expected rows"
+        (not (matches-word (word p 5) "rows")) 5 "expected rows"
         (word p 5) "a manifest must start with '(rows (row NAME TARGET MODE ...) ...)'")
       (let (mut key) (type (slice u8) ""))
       (when (not all) (body (set! key (argv (+ first 3)))))
       (let (mut count) (type u64 0))
       (let (mut i) (type u64 6))
-      (while (< i stop)
-        (decreases (- stop i))
+      (let slots (len p.rows))
+      (assert (<= slots 8))
+      (for index 0 slots
         (body
-          (reject p (>= count (len p.rows)) 0 "too many rows" p.file "")
-          (validate-row p i count)
-          (set! (at p.rows count) i)
-          (when (and (not all) (equal-bytes key (word p (+ i RowField.Name))))
+          (when (< i stop)
             (body
-              (set! p.start count)
-              (set! p.stop (+ count 1))))
-          (set! i (end p i))
-          (set! count (+ count 1))))
+              (validate-row p i count)
+              (set! (at p.rows count) i)
+              (when (and (not all) (word-is p (+ i RowField.Name) key))
+                (body
+                  (set! p.start count)
+                  (set! p.stop (+ count 1))))
+              (set! i (end p i))
+              (set! count (+ count 1))))))
 
+      (reject p (< i stop) 0 "too many rows" p.file "")
       (set! p.rows (window p.rows 0 count))
       (when all (body (set! p.stop count)))
       (reject p
@@ -511,7 +556,7 @@
   (fn select-row (params (p (ref Plan)) (index u64) (inspect bool) (command (slice u8)))
     unit
     (uses linux (write p) (read command))
-    (bounds (stack 720) (steps 281474976710656))
+    (bounds (stack 720) (steps 399862832022))
     (spec
       (requires (< index (len p.rows)) (valid-plan p))
       (ensures
@@ -527,25 +572,28 @@
       (when (not inspect)
         (body
           (reject p
-            (not (equal-bytes p.target "x86_64-linux"))
+            (not (matches-word p.target "x86_64-linux"))
             (+ row RowField.Target) "unsupported manifest build target" p.target
             "native manifest builds require target 'x86_64-linux'; use check/audit for other targets")
-          (if (or (equal-bytes command "build") (equal-bytes command "cost"))
+          (if (or (matches-word command "build") (matches-word command "cost"))
             (body
               (reject p
-                (not (equal-bytes p.mode "release"))
+                (not (matches-word p.mode "release"))
                 (+ row RowField.Mode) "build requires a release row" p.name
                 "select a release row or use 'blade trace' for a trace row"))
             (body
               (let (mut expected) (type (slice u8) "release"))
-              (when (equal-bytes command "trace") (body (set! expected "trace")))
-              (when (equal-bytes command "--internal-dev") (body (set! expected "dev")))
+              (when (matches-word command "trace") (body (set! expected "trace")))
+              (when (matches-word command "--internal-dev")
+                (body
+                  (set! expected "dev")))
               (reject p
                 (not (equal-bytes p.mode expected))
                 (+ row RowField.Mode) "mode conflicts with row" p.name
                 "match the build command to the selected manifest row mode")))))
       (set! p.count 0)
-      (let n (u64 (len p.files)))
+      (let n (len p.files))
+      (assert (<= n 64))
       (for i 0 n
         (invariant (<= i n))
         (body
@@ -553,6 +601,7 @@
           (when (!= (& file.mask (<< (u64 1) index)) 0)
             (body
               (let count (u64 p.count))
+              (assert (<= count 64))
               (for j 0 count
                 (invariant (<= j count))
                 (body
