@@ -319,6 +319,49 @@ def check_lattice(work, root, sim):
     print(f'lattice_runs={runs} lattice_traps={traps}')
 
 
+def tandem(seed):
+    words = [next(splitmix(seed + i)) for i in range(16)]
+    cells = [words[i:i + 2] for i in range(0, len(words), 2)]
+    first = seed % 8
+    second = (first + 1 + seed // 8 % 7) % 8
+    salt = seed
+    for dst, src in ((first, second), (second, first)):
+        a, b = cells[dst]
+        x, y = cells[src]
+        low = a ^ y ^ salt
+        high = (b | x) ^ low
+        salt = (low ^ high) & 255
+        cells[dst] = low, high
+    return pack('<17Q', *(word for cell in cells for word in cell), salt)
+
+
+def check_tandem(case, seed, root):
+    assert checked(case / 'tandem').stdout == tandem(seed), seed
+    assert not checked(case / 'tandem', 'trap', status=255).stdout
+    # Turn the first shared loan into an exact overlap. The second call
+    # deliberately exchanges the roles of these two disjoint cells.
+    dst = seed % 8
+    src = (dst + 1 + seed // 8 % 7) % 8
+
+    def shared(i):
+        side = ('left', 'right')[i % 2]
+        return f'(ref (at pairs {i // 2} {side}))'
+
+    src_text = (case / 'tandem.blade').read_text()
+    assert src_text.count(shared(src)) == src_text.count(shared(dst)) == 1
+    bad = case / 'overlap.blade'
+    bad.write_text(src_text.replace(shared(src), shared(dst)))
+    image = case / 'overlap'
+    region = f'pairs bytes [{16 * dst}, {16 * dst + 16})'
+    for compiler, tier in (NATIVE[0], NATIVE[2]):
+        denial = checked(root / compiler, tier, '--nonfunc', case / 'move.blade', bad,
+                         '-o', image, status=24, error=None)
+        assert not denial.stdout and not image.exists()
+        assert b'error[E024]: overlapping call loans' in denial.stderr
+        assert f'{region} and {region}'.encode() in denial.stderr, (seed, denial.stderr)
+    return dst, src, bool(seed & 64)
+
+
 def check_neighbor(case, seed, root):
     # Move the adjacent loan one cell toward the pair. The two regions
     # now overlap by exactly eight bytes, at the near endpoint.
@@ -434,7 +477,12 @@ def check_reduction(work, root, name, mask):
     assert f'minimal --trial 2a {mask:x}'.encode() in result.stderr.splitlines(), result.stderr
     file = f'{name}.blade'
     assert (work / directory / file).read_bytes() == (work / 'seed-2a' / file).read_bytes()
-    for other in {'features', 'flow', 'spin', 'division', 'orbit'} - {name}:
+    if name == 'tandem':
+        provider = work / directory / 'move.blade'
+        assert provider.read_bytes() == (work / 'seed-2a/move.blade').read_bytes()
+    else:
+        assert not (work / directory / 'move.blade').exists()
+    for other in {'features', 'flow', 'spin', 'division', 'orbit', 'tandem'} - {name}:
         assert not (work / directory / f'{other}.blade').exists()
 
 
@@ -447,10 +495,11 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(256), 1 << 63, MASK - 1, MASK)
+    seeds = (*range(448), 1 << 63, MASK - 1, MASK)
+    loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
-        checked('./cross', case.name, '--trial', f'{seed:x}', '7fffff', cwd=work)
+        checked('./cross', case.name, '--trial', f'{seed:x}', 'ffffff', cwd=work)
         value, error = TYPES[seed % 9], TYPES[(seed // 9) % 9]
         source = (case / 'features.blade').read_text()
         assert f'(instance Maybe Option {value})' in source
@@ -476,6 +525,7 @@ def check_cross_fuzz(tmp, root):
         if seed in (0, 1, 8, MASK):
             check_arithmetic_errors(case, root)
         check_neighbor(case, seed, root)
+        loans.add(check_tandem(case, seed, root))
         if value == error and value not in ('bool', 'u64'):
             check_literals(case, source, value, root)
         conflict = checked(root / 'blade_rel', 'audit', '--strict', '--nonfunc', '--std',
@@ -483,6 +533,7 @@ def check_cross_fuzz(tmp, root):
         offset = (seed % 7) * 16 + (seed & 8)
         region = f'pairs bytes [{offset}, {offset + 8})'
         assert f'{region} and {region}'.encode() in conflict.stderr, (seed, conflict.stderr)
+    assert len(loans) == 8 * 7 * 2  # Every disjoint pair in both argument orders.
     sim = work / 'sim'
     checked(root / 'blade_rel', '--internal-dev', ROOT / 'test/arm64/sim.blade', '-o', sim)
     check_lanes(work, root, sim)
@@ -492,6 +543,7 @@ def check_cross_fuzz(tmp, root):
     check_reduction(work, root, 'spin', 1 << 20)
     check_reduction(work, root, 'division', 1 << 21)
     check_reduction(work, root, 'orbit', 1 << 22)
+    check_reduction(work, root, 'tandem', 1 << 23)
     print(f'cross_feature_seeds={len(seeds)}')
 
 
