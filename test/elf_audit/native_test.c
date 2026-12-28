@@ -109,6 +109,46 @@ static void rotated(size_t table, const char *name, const uint8_t *cmp, unsigned
     home_exit(table,row,name,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
 #define DAMAGE(name,byte,value,...) \
     damage(table,name,byte,value,(const uint8_t[]){__VA_ARGS__},sizeof (uint8_t[]){__VA_ARGS__})
+/* The nested calls in register_homes pop their saved left operand into
+   RCX. Check both the pop and each reversed comparison's assertion edge. */
+static void saved_left(size_t table, const char *profile) {
+    const uint8_t cond[] = {0x86,0x87,0x8d,0x8c};
+    char name[64];
+    for (unsigned i = 0; i < sizeof cond; ++i) {
+        uint8_t witness[] = {0x59,0x48,0x39,0xc8,0x0f,cond[i]};
+        size_t pos = locate(le(witness,sizeof witness),sizeof witness,table);
+        snprintf(name,sizeof name,"%s-compare-pop-%u",profile,i);
+        replace(name,pos,1,0x5c);
+        snprintf(name,sizeof name,"%s-compare-edge-%u",profile,i);
+        trap_target(pos+sizeof witness,name);
+    }
+    const uint8_t ops[] = {0x01,0x21,0x09,0x31};
+    for (unsigned i = 0; i < sizeof ops; ++i) {
+        snprintf(name,sizeof name,"%s-saved-op-%u",profile,i);
+        DAMAGE(name,0,0x5c,0x59,0x48,ops[i],0xc8);
+    }
+    snprintf(name,sizeof name,"%s-saved-product",profile);
+    DAMAGE(name,0,0x5c,0x59,0x48,0x0f,0xaf,0xc1);
+    snprintf(name,sizeof name,"%s-clear-counter",profile);
+    DAMAGE(name,2,0x65,0x48,0x8d,0x7d,0xf8,0x31,0xc0,0x48,0xab);
+}
+
+/* A matching footer and RET adjustment still have to describe whole
+   slots. Use the single-exit, two-argument narrow function in wide mode. */
+static void partial_slots(size_t table) {
+    check(le(file+image.length-16,8) > 8,"narrow cleanup frame");
+    size_t row = table + 7*16, end = le(file+row+16,4);
+    check(le(file+row+6,2)==16 && end>=4 && end<table &&
+          le(file+end-4,4)==0x0010c2c9,"narrow two-word cleanup");
+    for (unsigned n = 1; n < 8; ++n) {
+        char name[64];
+        snprintf(name,sizeof name,"partial-slot-%u",n);
+        file[row+6] = 16+n;
+        replace(name,end-2,2,16+n);
+    }
+    file[row+6] = 16;
+    control(NULL);
+}
 static void encoded(const char *path, size_t table) {
     const char *file_name = strrchr(path,'/');
     file_name = file_name ? file_name+1 : path;
@@ -213,6 +253,11 @@ static void encoded(const char *path, size_t table) {
     } else if (!strcmp(file_name,"homes.elf")) {
         /* The immutable limit lives in a register. Rebinding the input in
            the second loop requires a distinct snapshot in the frame. */
+        saved_left(table,"compact");
+        DAMAGE("narrow-index+1",2,0x61,0x41,0x8d,0x49,0x01);
+        DAMAGE("wide-index-127",2,0x61,0x49,0x8d,0x49,0x81);
+        DAMAGE("wide-index+127",2,0x61,0x49,0x8d,0x49,0x7f);
+        DAMAGE("index+128",1,0xc4,0x81,0xc0,0x80,0,0,0,0x48,0x89);
         HOME(1,"indexed-exit",0x4d,0x39,0xec,0x0f,0x83);
         HOME(2,"snapshot-exit",0x4c,0x3b,0x6d,0xf8,0x0f,0x83);
         HOME(3,"limit-exit",0x4c,0x3b,0x45,0x10,0x0f,0x82);
@@ -221,6 +266,9 @@ static void encoded(const char *path, size_t table) {
         DAMAGE("dispatch-arg",3,0x58,0x48,0x89,0xc3,0x50,0xe8);
         DAMAGE("signed-field",2,0x20,0x48,0x63,0x00,0x4c,0x39,0xc0);
     } else if (!strcmp(file_name,"homes-wide.elf")) {
+        saved_left(table,"wide");
+        partial_slots(table);
+        DAMAGE("clear-array",2,0xa5,0x48,0x8d,0xbd,0xf8,0xfe,0xff,0xff,0x31);
         HOME(1,"wide-indexed",0x48,0x3b,0x45,0xe8,0x73);
         HOME(2,"wide-snapshot",0x48,0x3b,0x45,0xe8,0x73);
         HOME(3,"wide-limits",0x48,0x3b,0x45,0x10,0x72);
