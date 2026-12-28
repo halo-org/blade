@@ -93,10 +93,12 @@
   (fn valid-batch ((jobs (slice UringJob))) bool
     (uses (read jobs))
     (bounds (stack 88) (steps 624))
+    (spec
+      (ensures (implies result (<= (len jobs) 8))))
 
-    (let (mut previous) (type UringOp UringOp.Nop))
     (let count (len jobs))
     (when (> count 8) (return false))
+    (let (mut previous) (type UringOp UringOp.Nop))
     (for i 0 count
       (invariant (<= i count) (<= i 8))
       (let j (at jobs i))
@@ -208,6 +210,19 @@
 
     (return unit))
 
+  (fn fresh-sqe ((op UringOp) (fd u32) (token u64)) Sqe
+    (bounds (stack 88) (steps 9))
+    (spec
+      (ensures
+        (== result.op op)
+        (== result.fd fd)
+        (== result.address 0)
+        (== result.size 0)
+        (== result.flags 0)
+        (== result.token token)))
+
+    (return (Sqe op fd 0 0 0 token)))
+
   (fn stage ((sq (ref Sqe)) (src (slice u8)) (buf (mut-slice u8))) unit
     (uses (read src) (write sq buf))
     (bounds (stack 120) (steps 122995))
@@ -244,24 +259,26 @@
     (return unit))
 
   (fn batch
-    ((r (ref Ring)) (jobs (mut-slice UringJob)) (base u64) (data (mut-slice u8))) unit
+    ((r (ref Ring)) (jobs (mut-slice UringJob)) (base u64) (data (mut-slice u8))) bool
     (uses linux (write r jobs data))
-    (bounds (stack 424) (steps 1975881))
+    (bounds (stack 424) (steps 1976013))
+    (spec
+      (ensures (implies result (<= (len (old jobs)) 8))))
 
-    (let (mut ledger) (type Ledger))
-    (assert (valid-batch jobs))
     (let n (len jobs))
-    (assert (<= n 8))
+    (when (> n 8) (return false))
+    (assert (valid-batch jobs))
+    (let (mut ledger) (type Ledger))
     (let tail (at r.words r.sq-tail))
     (assert (== tail (at r.words r.sq-head)))
     (let head (at r.words r.cq-head))
     (assert (== head (at r.words r.cq-tail)))
     (for i 0 n
-      (invariant (<= i n))
+      (invariant (<= i n) (<= i 8))
       (assert (== (phase (ref ledger) i) SlotState.Free))
       (let slot (& (+ i tail) 7))
       (let j (ref (at jobs i)))
-      (let (mut sq) (Sqe j.op j.fd 0 0 0 (+ base i)))
+      (let (mut sq) (fresh-sqe j.op j.fd (+ base i)))
       (stage (ref sq) j.buf (window data (* i 8192) 8192))
       (set! (at r.sqes slot) sq)
       (set! (at r.words (+ r.sq-array slot)) slot)
@@ -269,25 +286,25 @@
 
     (set! (at r.words r.sq-tail) (u32 (+ n tail)))
     (submit r n head)
-    (for i 0 n
-      (invariant (<= i n))
-      (let cqe (at r.cqes (& (+ i head) 15)))
+    (for reap 0 n
+      (invariant (<= reap n) (<= reap 8))
+      (let cqe (at r.cqes (& (+ reap head) 15)))
       (assert (== (& cqe.flags 2) 0))
       (let slot (complete (ref ledger) cqe.token base n))
       (set! (at jobs slot result) cqe.result))
 
     (set! (at r.words r.cq-head) (u32 (+ n head)))
     (assert (== ledger.reaped n))
-    (for i 0 n
-      (invariant (<= i n))
-      (assert (== (phase (ref ledger) i) SlotState.Completed))
-      (let j (ref (at jobs i)))
+    (for retire 0 n
+      (invariant (<= retire n) (<= retire 8))
+      (assert (== (phase (ref ledger) retire) SlotState.Completed))
+      (let j (ref (at jobs retire)))
       (when (and (== j.op UringOp.Read) (> j.result 0))
-        (copy-slot (window data (* i 8192) (u64 j.result)) j.buf))
-      (transition (ref ledger) i SlotState.Free))
+        (copy-slot (window data (* retire 8192) (u64 j.result)) j.buf))
+      (transition (ref ledger) retire SlotState.Free))
 
     (assert (== ledger.phases 0))
-    (return unit))
+    (return true))
 
   (fn uring-run ((jobs (mut-slice UringJob)) (width u64)) u64
     (uses linux
@@ -330,10 +347,11 @@
     (for i 0 batches
       (invariant (<= i batches))
       (let start (* i width))
-      (batch
-        (ref ring)
-        (window jobs start (batch-size (- total start)))
-        (+ 1 start) data))
+      (assert
+        (batch
+          (ref ring)
+          (window jobs start (batch-size (- total start)))
+          (+ 1 start) data)))
 
     (assert (== (syscall2 11 b 4096) 0))
     (assert (== (syscall2 11 a 4096) 0))
