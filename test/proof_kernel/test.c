@@ -2072,38 +2072,41 @@ static void check_projection_order(void) {
 }
 
 /* Split u into complementary masks. Subtracting both pieces from 2u
-   leaves u. At every cut, the shifted-out bit equals the sum of the two
-   borrows, so the only possible carry tuples are 000, 011 and 101. */
+   leaves u. Conversely adding both to u must produce 2u, even on wrap.
+   At any cut the shifted-out bit is the sum of the two carries or
+   borrows, so the only possible tuples are 000, 011 and 101. */
 static void check_split_borrows(void) {
     size_t before=negatives, valid=0;
+    for (unsigned op=ADD; op<=SUB; ++op)
     for (unsigned lo=0; lo<64; ++lo)
     for (unsigned hi=lo; hi<64; ++hi)
     for (unsigned reverse=0; reverse<2; ++reverse) {
         uint64_t mask=(UINT64_MAX<<lo) & (UINT64_MAX>>(63-hi));
         if (reverse) mask=~mask;
-        Goal g={.words=12,.atoms=1,.goal={1,0},.atom={ATOM(WORD_EQ,11,4)},
+        Goal g={.words=12,.atoms=1,.goal={1,0},.atom={ATOM(WORD_EQ,11,op==ADD ? 9 : 4)},
             .word={VAR(0),VAR(1),WORD(XOR,0,1),WORD(AND,0,1),WORD(OR,2,3),
                    {.op=CONST,.constant=mask},{.op=CONST,.constant=~mask},
                    WORD(AND,4,5),WORD(AND,4,6),WORD(DOUBLE,4,0),
-                   WORD(SUB,9,7),WORD(SUB,10,8)}};
+                   WORD(op,op==ADD ? 4 : 9,7),WORD(op,10,8)}};
         const uint8_t p[]={BLAST,0,0x29};
         CHECK(VERIFY(g,p)==1);
         ++valid;
-        BAD(g,BLAST,0,0x2b); /* A shift without either borrow. */
-        BAD(g,BLAST,0,0xa9); /* Both borrows set. */
+        BAD(g,BLAST,0,0x2b); /* A shift without a matching carry or borrow. */
+        BAD(g,BLAST,0,0xa9); /* Both carries or borrows set. */
         if (mask & (UINT64_MAX>>1)) BAD(g,BLAST,0,0x21);
         if (~mask & (UINT64_MAX>>1)) BAD(g,BLAST,0,0x09);
         for (unsigned k=0; k<64; ++k) {
             uint64_t u=UINT64_C(1)<<k; /* x=y=u: omit or double-count this bit. */
             for (unsigned j=5; j<=6; ++j) {
                 g.word[j].constant^=u;
-                CHECK(u+u-(u&g.word[5].constant)-(u&g.word[6].constant)!=u);
+                uint64_t split=(u&g.word[5].constant)+(u&g.word[6].constant);
+                CHECK(op==ADD ? u+split!=u+u : u+u-split!=u);
                 REJECT(g,p);
                 g.word[j].constant^=u;
             }
         }
     }
-    CHECK(valid==4160 && negatives-before==132*valid-6);
+    CHECK(valid==8320 && negatives-before==132*valid-12);
     printf("split_borrows=%zu split_borrow_rejected=%zu\n",valid,negatives-before);
 }
 
@@ -2180,11 +2183,14 @@ static void check_projection_binders(void) {
     for (unsigned x=0; x<4; ++x)
     for (unsigned y=0; y<4; ++y) if (y!=x)
     for (unsigned z=0; z<4; ++z) if (z!=x && z!=y)
+    /* Two different list formals can project onto the same actual.
+       The second substitution must preserve the first one's result. */
+    for (unsigned shared=0; shared<2; ++shared)
     for (unsigned tag=0; tag<=255; ++tag)
     for (unsigned first=0; first<3; ++first)
     for (unsigned second=0; second<3; ++second) if (first!=second) {
         unsigned order[]={first,second,3-first-second};
-        unsigned arg[]={x,y,4}, actual[]={z,6-x-y-z,5};
+        unsigned arg[]={x,y,4}, actual[]={z,shared ? z : 6-x-y-z,5};
         Goal g={.objects=MAX,.atoms=7,.goal={POS(6),0},.atom={E(7,x),E(10,11),E(12,13)}};
         for (unsigned i=0; i<4; ++i) g.obj[i].op=LIST;
         g.obj[4].op=g.obj[5].op=OBJ;
@@ -2226,8 +2232,110 @@ static void check_projection_binders(void) {
                        EDIT(cell->symbol,cell->symbol^1),EDIT(cell->arg,9));
         }
     }
-    CHECK(valid==36864 && negatives-before==39*valid);
+    CHECK(valid==73728 && negatives-before==39*valid);
     printf("projection_binders=%zu projection_binder_rejected=%zu\n",valid,negatives-before);
+}
+
+/* Lift one saved equality along two independent paths. Both predicate
+   substitutions are required to discharge the final clause. Move the
+   fork between short and deep branches and vary each function label. */
+static void check_forked_congruence(void) {
+    enum { levels=13, left=14, right=16, target=18 };
+    const unsigned split[]={2,6,11};
+    size_t before=negatives, cuts=prefixes, valid=0;
+    for (unsigned labels=0; labels<POS(levels); ++labels)
+    for (unsigned row=0; row<COUNT(split); ++row) {
+        Goal g={.objects=2+2*levels,.atoms=target+1,.hyps=4,
+            .obj={{.op=OBJ},{.op=OBJ}}, .atom={E(0,1),[target]={.op=PROP}},
+            .hyp={{1,0},{POS(left),0},{POS(right),0},
+                  {POS(target),POS(left+1)|POS(right+1)}},.goal={POS(target),0}};
+        uint8_t p[3+2*levels+12+6]={HYP,0,SAVE};
+        unsigned n=3, start=0, lift[levels];
+        for (unsigned side=0; side<2; ++side) {
+            unsigned end=side ? levels : split[row], arg=0, pred=left+2*side;
+            p[n++]=LOAD; p[n++]=0;
+            for (unsigned i=start; i<end; ++i) {
+                unsigned symbol=labels & POS(i) ? 255 : 0, id=2+2*i;
+                g.obj[id]=(Object){APP,symbol,arg};
+                g.obj[id+1]=(Object){APP,symbol,arg+1};
+                g.atom[i+1]=(Atom)E(id,id+1);
+                lift[i]=n;
+                p[n++]=CONG; p[n++]=i+1;
+                arg=id;
+            }
+            g.atom[pred]=(Atom)ATOM(PRED,side,arg);
+            g.atom[pred+1]=(Atom)ATOM(PRED,side,arg+1);
+            p[n++]=HYP; p[n++]=side+1; p[n++]=SUBST; p[n++]=pred+1;
+            start=end;
+        }
+        uint8_t join[]={HYP,3,RES,right+1,RES,left+1};
+        CHECK(n+sizeof join==sizeof p);
+        memcpy(p+n,join,sizeof join);
+        CHECK(VERIFY(g,p)==levels+11);
+        ++valid;
+        for (unsigned i=0; i<levels; ++i) {
+            Object *l=&g.obj[2+2*i], *r=l+1;
+            BAD_FIELDS(g,p,EDIT(l->arg,r->arg),EDIT(r->arg,l->arg),
+                       EDIT(l->symbol,l->symbol^1),EDIT(p[lift[i]+1],i));
+        }
+        BAD_FIELDS(g,p,EDIT(p[4],1),EDIT(p[lift[split[row]]-1],1),
+                   EDIT(g.atom[left+1].a,1),EDIT(g.atom[right+1].a,0),
+                   EDIT(p[n+3],left+1),EDIT(p[n+5],right+1));
+        for (unsigned i=0; i<sizeof p; ++i) {
+            CHECK(!check_goal(&g,p,i,&arena));
+            ++prefixes;
+        }
+    }
+    CHECK(valid==24576 && negatives-before==(levels*4+6)*valid);
+    CHECK(prefixes-cuts==47*valid);
+    printf("congruence_forks=%zu fork_rejected=%zu fork_prefixes=%zu\n",
+           valid,negatives-before,prefixes-cuts);
+}
+
+/* Descend from the last Boolean variable through a chain of conjunctions.
+   On every link choose which CNF projection to resolve. The unused input
+   is an independent literal and cannot support the next resolution. */
+static void check_wide_chains(void) {
+    const int depths[]={8,17,32,63};
+    size_t before=negatives, cuts=prefixes, valid=0;
+    for (unsigned k=0; k<COUNT(depths); ++k)
+    for (unsigned phase=0; phase<4; ++phase) {
+        int depth=depths[k], base=BVARS-depth, first=3*depth+2;
+        Circuit g={.n=BVARS,.nh=2,.hyp={BVARS,-base}};
+        int trace[5*64];
+        for (int j=0; j<depth; ++j) {
+            int i=BVARS-j, right=(phase>>(j%2))&1, other=j+2;
+            if (j&1) other=-other;
+            g.gate[i]=(Gate){G_AND,right ? other : i-1,right ? i-1 : other,0};
+            int step[]={CHAIN,j ? first+1+j : first,-i,2+3*(i-base-1)+right,0};
+            memcpy(trace+5*j,step,sizeof step);
+        }
+        int end[]={CHAIN,first+1+depth,-base,first+1,0};
+        memcpy(trace+5*depth,end,sizeof end);
+        size_t n=5*(depth+1);
+        CHECK(refute(&g,trace,n,&replay)==(size_t)depth+1);
+        ++valid;
+        for (size_t i=0; i<n; ++i) {
+            CHECK(!refute(&g,trace,i,&replay));
+            ++prefixes;
+            int saved=trace[i];
+            trace[i]=INT32_MIN;
+            CHECK(!refute(&g,trace,n,&replay));
+            ++negatives;
+            trace[i]=saved;
+        }
+        for (int j=0; j<depth; ++j) {
+            int *id=trace+5*j+3, saved=*id;
+            *id+=((phase>>(j%2))&1) ? -1 : 1;
+            CHECK(!refute(&g,trace,n,&replay));
+            *id=saved;
+            ++negatives;
+        }
+        CHECK(refute(&g,trace,n,&replay)==(size_t)depth+1);
+    }
+    CHECK(valid==16 && prefixes-cuts==2480 && negatives-before==2960);
+    printf("wide_chains=%zu chain_rejected=%zu chain_prefixes=%zu\n",
+           valid,negatives-before,prefixes-cuts);
 }
 
 int main(int argc, char **argv) {
@@ -2305,6 +2413,9 @@ int main(int argc, char **argv) {
     check_split_borrows();
     check_rup_ladder();
     check_projection_binders();
+    check_forked_congruence();
+    check_wide_chains();
+    CHECK(negatives>=8500000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
