@@ -689,3 +689,27 @@ receiving end. All keys and messages are public test fixtures.
 Independent Python references reproduce all 80 checksums. They use
 libsodium for Ed25519, ChaCha20 and ChaCha20-Poly1305. Running the
 benchmarks does not require Python or libsodium.
+
+## Derived records and summaries
+
+Each module times eight cases. The operation count includes the checks on
+the derived record or summary. All keys and messages are public test
+fixtures.
+
+- `xview_beacons` counts signed broadcasts. A RESP bulk string carries
+  an Ed25519 signature followed by the channel, sequence number and
+  payload. The receiver checks the signature against the bytes read from
+  the frame. The bulk length crosses from two decimal digits to three.
+- `xview_cards` counts HTML previews of UTF-8 text. A byte limit can
+  fall inside a multibyte character. The writer escapes the longest
+  prefix of complete characters and wraps it in a span.
+- `xview_catalog` counts files. Each entry in the file manifest is the
+  SHA-256 digest of one page, including a short final page. The catalog
+  stores the BLAKE2s digest of the manifest in Base64. An empty file has
+  no pages.
+- `xview_census` counts batches of 128 observations. A ring and a hash
+  map track the number of distinct values and equal pairs in a sliding
+  window. Draining the ring must leave the map and the pair count empty.
+- `xview_deltas` counts batches of timestamps. The writer sorts each
+  batch and stores the gaps from the previous timestamp in a CBOR array,
+  starting at zero. The reader reconstructs every timestamp.
