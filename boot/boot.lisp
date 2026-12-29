@@ -74,8 +74,9 @@
 (define freeze (lambda ()
   (if (pair? targets) (begin (flush pending) (set! targets nil)) nil)
   (set! pending nil) (set! frozen pc)))
+; The reserved width includes the four-byte displacement.
 (define jump (lambda (op n)
-  (if (> pc limit) (slow-le op (+ n 4)) (set! pc (store-le! image pc op (+ n 4))))
+  (if (> pc limit) (slow-le op n) (set! pc (store-le! image pc op n)))
   (set! pending (cons (- pc 4) pending))))
 ; The open jumps themselves precede the one shrinking. Their resolved
 ; targets and the call sites are both newest first, so only visit the
@@ -94,11 +95,11 @@
   (if (pair? targets) (slide targets p cc) nil)
   (slide calls p cc) (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
 ; Even a short crossing jump may precede a long suffix. Bound each
-; temporary byte copy to 512 bytes independently of the target distance.
+; temporary byte copy to 512 bytes past the four-byte displacement.
 (define settle (lambda (p delta)
   (set! pending (cdr pending))
-  (if (if (< delta 128) (<= (- pc (+ p 4)) 512) #f)
-    (compact p (bytes-ref image (- p 1)) delta) (patch p delta))
+  (if (if (< delta 128) (<= (- pc p) 516) #f)
+    (compact p (bytes-ref image (- p 1)) delta) (store-le! image p delta 4))
   (if (pair? targets)
     (if (null? pending) (set! targets nil)
       (if (pair? (car pending))
@@ -805,14 +806,21 @@
 ; a two-byte opcode, so its frame form uses the wider load-at encoder.
 (define math-ops '((+ 0xc80148 3 0x450348) (- 0xc82948 3 0x452b48) (* 0xc1af0f48 4)
   (& 0xc82148 3 0x452348) (| 0xc80948 3 0x450b48) (^ 0xc83148 3 0x453348)))
-(define comparisons '((== 0x94 0x94) (!= 0x95 0x95) (< 0x92 0x9c) (<= 0x96 0x9e)
-  (> 0x97 0x9f) (>= 0x93 0x9d)))
+; Unsigned and signed conditions each carry the SETcc byte and the
+; little-endian Jcc opcodes for true and false exits, respectively.
+(define comparisons
+ '((== (0x94 0x840f 0x850f) (0x94 0x840f 0x850f))
+   (!= (0x95 0x850f 0x840f) (0x95 0x850f 0x840f))
+   (<  (0x92 0x820f 0x830f) (0x9c 0x8c0f 0x8d0f))
+   (<= (0x96 0x860f 0x870f) (0x9e 0x8e0f 0x8f0f))
+   (>  (0x97 0x870f 0x860f) (0x9f 0x8f0f 0x8e0f))
+   (>= (0x93 0x830f 0x820f) (0x9d 0x8d0f 0x8c0f))))
 (define divide (lambda (op t)
   (le 0xc98548 3) (guard 0x84)
   (if (signed t)
     (begin ; INT64_MIN / -1 cannot be represented by idiv.
       (le 0xfff98348 4)
-      (let ((ok (jump 0x850f 2))) (le 0xdaf748c28948 6) (guard 0x80) (rel ok))
+      (let ((ok (jump 0x850f 6))) (le 0xdaf748c28948 6) (guard 0x80) (rel ok))
       (le 0xf9f7489948 5))
     (le 0xf1f748d231 5))
   (if (= op '%) (le 0xd08948 3) nil)))
@@ -924,9 +932,9 @@
 (define merge-exits (lambda (a b shared) (if shared (cons a b) (begin (rel a) b))))
 (define short-circuit (lambda (x yes skip)
   (merge-exits (branch-on (car (cdr x)) skip) (branch-on (car (cdr (cdr x))) yes) (= yes skip))))
-; Convert SETcc to Jcc and invert the low condition bit for a false exit.
+; Branch directly without materializing the SETcc value.
 (define jcc (lambda (yes cc)
-  (jump (+ 15 (* 256 (- cc (if yes 16 (if (= (% cc 2) 0) 15 17))))) 2)))
+  (jump (if yes (car (cdr cc)) (car (cdr (cdr cc)))) 6)))
 ; Compare frame scalars in place. The sign-extended imm8 has the
 ; same value for either signedness, so the left type still selects CC.
 (define frame-condition (lambda (op t off b)
@@ -954,7 +962,7 @@
           (local-condition op (car x) (car (cdr x)) (assq (car x) env))
           (cmp op (untag (expr (car x))) (car (cdr x)))))
       (fail "bad comparison arity" x))
-    (begin (test (dispatch x (vector-ref ops (symbol-slot (car x))))) 0x95))))
+    (begin (test (dispatch x (vector-ref ops (symbol-slot (car x))))) '(0x95 0x850f 0x840f)))))
 ; A bool occupies one byte even when its frame slot is a full word.
 ; Compare that byte with zero, not one. Loads may see any nonzero value.
 (define test-name (lambda (x binding)
@@ -969,7 +977,7 @@
       (if (assq (car x) '((and) (or))) (short-circuit (fold-form x) yes (= (car x) 'or))
         (jcc yes (condition x (assq (car x) comparisons)))))
     (begin (if (symbol? x) (test-name x (assq x env)) (test (expr x)))
-      (jump (if yes 0x850f 0x840f) 2)))))
+      (jump (if yes 0x850f 0x840f) 6)))))
 ; In value position materialize only the selected result. The short
 ; circuit skips the RHS entirely, including any side effects.
 (define logical (lambda (x skip end)
@@ -1141,7 +1149,7 @@
     (if (assq (car x) '((+) (*) (&) (|) (^))) (set! x (fold-form x)) (fail "invalid binary arity" x)))
   (math (car x) (untag (expr (car (cdr x)))) (car (cdr (cdr x)))
     (if (immediate-int? (car (cdr (cdr x)))) (assq (car x) immediate-ops) #f))))
-(install '(== != < <= > >=) (lambda (x) (flag (condition x (assq (car x) comparisons)))))
+(install '(== != < <= > >=) (lambda (x) (flag (car (condition x (assq (car x) comparisons))))))
 (install '(not) (lambda (x)
   (if (null? (rest2 x)) nil (fail "bad not arity" x))
   (test (expr (second x))) (flag 0x94)))
@@ -1275,7 +1283,7 @@
       (rel no)))))
 (define when-arm (lambda (x outer no)
   (when-body (cdr (cdr x)) outer no (if (= no pending) (null? targets) #f))))
-(define then-body (lambda (x no) (block (third x)) (else-body x no (jump 0xe9 1))))
+(define then-body (lambda (x no) (block (third x)) (else-body x no (jump 0xe9 5))))
 (stmt 'if (lambda (x) (then-body x (branch-on (car (cdr x)) #f))))
 ; Reserve the backedge first. Resolving the exit can shorten the loop
 ; but cannot move its head or make a short backedge too long. Every
@@ -1303,7 +1311,7 @@
     (if (small limit) (begin (offset 0x7d8348 idx) (byte limit))
       (begin (offset 0x458b48 idx) (compare-int limit 'u64)))
     (begin (offset 0x458b48 idx) (offset 0x453b48 limit)))
-  (for-body (cdr (cdr (cdr x))) idx top (jump 0x830f 2))))
+  (for-body (cdr (cdr (cdr x))) idx top (jump 0x830f 6))))
 (stmt 'for (lambda (x)
   (set! x (cdr x))
   (restore-env env (for-test x (save-bound (car (cdr x))) (loop-bound (third x)) pc))))
@@ -1312,7 +1320,7 @@
 (define choice-test (lambda (x)
   (if (if (pair? x) (if (assq (car x) comparisons) #t (assq (car x) '((and) (or) (not)))) #f)
     (branch-on x #f)
-    (if (= (expr x) 'bool) (begin (le 0xc085 2) (jump 0x840f 2)) (error "expected bool")))))
+    (if (= (expr x) 'bool) (begin (le 0xc085 2) (jump 0x840f 6)) (error "expected bool")))))
 (define choices (lambda (arms)
   (let ((arm (car arms)))
     (if (null? (cdr arms)) (block arm)
@@ -1320,7 +1328,7 @@
         (if (if (= (car arm) 'on) (= (count arm) 3) #f) nil (error "expected on"))
         (let ((no (choice-test (second arm))))
           (block (third arm))
-          (let ((end (jump 0xe9 1))) (rel no) (choices (cdr arms)) (rel end))))))))
+          (let ((end (jump 0xe9 5))) (rel no) (choices (cdr arms)) (rel end))))))))
 (stmt 'cond (lambda (x)
   (if (null? (rest2 x)) (error "missing fallback") (choices (cdr x)))))
 ; Snapshot into $match (unnameable in S1). Keep explicit is/payload guards
@@ -1339,7 +1347,7 @@
             (if (null? (cdr v)) nil
               (bind-value (second p) (variant (cons 'payload args))))
             (sequence (rest2 arm)) (set! env saved)
-            (let ((end (jump 0xe9 1))) (rel no)
+            (let ((end (jump 0xe9 5))) (rel no)
               (cases vs (cdr arms) (cons key seen)) (rel end)))))))))
 (stmt 'match (lambda (x)
   (let ((saved env) (t (expr (second x))))
