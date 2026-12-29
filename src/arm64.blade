@@ -1478,6 +1478,82 @@
         (set! a.fill true)))
     (call-op a a.arg))
 
+  (fn stream-loop ((a (ref AState)) (start u64)) bool
+    (uses (write a))
+    (bounds (stack 368) (steps 65536))
+
+    (let w (view-as u32 (window a.out.data start (- a.out.used start))))
+    (let n (len w))
+    (when (or (< n 8) (> n 128)) (return false))
+    (let tail (window w (- n 5) 5))
+    (let back (at tail 4))
+    (let span (- 524288 (& (>> back 5) 524287)))
+    (when (or (!= (& back 0xff00001f) 0x54000001) (>= (+ span 2) n) (< span 5))
+      (return false))
+    (let prefix (u64 (- n (+ span 3))))
+    (let head (window w prefix 4))
+    (let seed (at head 0))
+    (let src (& (>> seed 5) 31))
+    (let dst (& (at tail 2) 31))
+    (let end (& seed 31))
+    (let count (& (>> seed 16) 31))
+    (let input (& (at head 2) 31))
+    (let output (& (at tail 0) 31))
+    (when
+      (or
+        (!= (& seed 0xffe0fc00) 0x0b000000)
+        (!= (at head 1) (+ AOp.Branch span))
+        (!= (at tail 3) (+ AOp.CompareWordRegister (<< src 5) (<< end 16)))
+        (!= (at head 2) (+ 0x386049e0 (<< src 16) input))
+        (!= (at tail 0) (+ 0x382049e0 (<< dst 16) output))
+        (!= (at tail 1) (+ 0x11000400 (* src 33)))
+        (!= (at tail 2) (+ 0x11000400 (* dst 33)))
+        (== input 31)
+        (== output 31))
+      (return false))
+    (let mask (| (<< 1 src) (<< 1 dst) (<< 1 count) (<< 1 end)))
+    (when
+      (or
+        (!= (+ (<< 1 src) (<< 1 dst) (<< 1 count) (<< 1 end)) mask)
+        (!= (& mask (| 0xc00080ff (<< 1 input) (<< 1 output))) 0))
+      (return false))
+    (for i 0 prefix
+      (invariant (<= i prefix))
+      (let op (at w i))
+      (when (and (!= (& op 0xffe0ffe0) AOp.MoveWord) (!= (& op 0x9f800000) 0x12800000))
+        (return false)))
+
+    (for i (+ prefix 3) (- n 5)
+      (let op (at w i))
+      (let group (& (>> op 25) 15))
+      (when
+        (or
+          (not
+            (or
+              (== group 5)
+              (< (- (& (>> op 24) 31) 17) 3)
+              (== (>> op 24) 0x1a)
+              (== (>> op 24) 0x7a)))
+          (!=
+            (& mask
+              (| (<< 1 (& op 31)) (<< 1 (& (>> op 5) 31)) (<< 1 (& (>> op 16) 31)))) 0))
+        (return false)))
+
+    (let length (u64 (- span 5)))
+    (for i 0 length
+      (invariant (<= i length))
+      (let j (- n (+ i 5)))
+      (set! (at w j) (at w (- j 1))))
+
+    (set! (at head 0) (+ 0x8b0001e0 (* src 65537)))
+    (set! (at head 1) (+ 0x8b0001e0 (* dst 65537)))
+    (set! (at head 2) (+ AOp.BranchZero (<< span 5) count))
+    (set! (at head 3) (+ 0x38401400 (<< src 5) input))
+    (set! (at tail 1) (+ 0x38001400 (<< dst 5) output))
+    (set! (at tail 2) (+ 0x71000400 (* count 33)))
+    (set! (at tail 3) (+ back 64))
+    true)
+
   (fn local-count ((a (ref AState)) (arity u64)) u64
     (uses (write a))
     (bounds (stack 72) (steps 128))
@@ -1561,6 +1637,14 @@
       (when (and (> depth 8) (== (at a.values (- depth 1)) 31)) (return (fail-op a))))
 
     (when (or (!= (pick-byte a) WOp.End) (!= a.depth 0)) (set! a.failed true))
+    (when
+      (and
+        (== a.frame 0)
+        (== a.top 1)
+        (>= (at a.values 0) A64Imm)
+        (not a.out.error)
+        (stream-loop a (at a.pc id)))
+      (set! a.out.used (- a.out.used 4)))
     (when (!= a.top 0) (emit-results a))
     (set! (at a.epilogues id) a.out.used)
     (save-registers a true)
