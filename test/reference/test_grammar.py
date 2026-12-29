@@ -1143,6 +1143,47 @@ def assertion_forms():
             yield from marked_forms(site, leaves)
 
 
+def conditional_forms():
+    # IF takes exactly three operands. After the alternative branch,
+    # a fourth operand may look like the next argument, the fallback
+    # of an enclosing COND or the second bound of a loop.
+    sites = tuple(function(site) for site in (
+        '(if FOCUS yes no)', '(if ready FOCUS no)', '(if ready yes FOCUS)',
+        '(cond (on FOCUS n) 0)', '(cond (on ok FOCUS) (on busy n) 0)',
+        '(cond (on ok n) FOCUS)', '(for i FOCUS end (step i)) n',
+        '(for i start FOCUS (invariant ok) (step i)) n',
+        '(at rows FOCUS name)', '(set! (at FOCUS n) x) n',
+        '(when FOCUS (commit n)) n', '(while FOCUS (decreases n) (step)) n',
+        '(return (body (log) FOCUS))', '(match FOCUS (case A 0) (case _ n))',
+        '(apply f FOCUS n)', '(handle FOCUS (with E (op next () T n)))'))
+    for value in nested_forms('(next n)', ('(if more FOCUS n)', '(if last n FOCUS)')):
+        leaves = (f'(if ok n {value}~)', f'(if ok (body n) (body (log) {value})~)',
+                  f'(if (test n) {value} (if retry n 0)~)',
+                  f'(if {value} (select n) (cond (on done 0) n)~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def show_forms():
+    # After a SHOW, a proof may end or continue with any kind of step.
+    # Inside SHOW, even a proof term ending in a nested body must be
+    # followed by a close. Test declared and local proofs alike.
+    proofs = ('(proof FOCUS)', '(proof (show ready) FOCUS (show done))',
+              '(proof (by init) FOCUS (assert ready))',
+              '(proof (assert ok) FOCUS (decreases n))',
+              '(proof (decreases n) FOCUS (by finish))')
+    sites = tuple(function(slots=proof) for proof in proofs)
+    sites += tuple(function(f'(let f (fn ((x T)) {proof} x)) (f n)') for proof in proofs)
+    for term in nested_forms('(ready n)', ('(and ok FOCUS)', '(not FOCUS)')):
+        leaves = (f'(show {term}~)', f'(show (old {term})~)',
+                  f'(show (if active {term} true)~)', f'(show (body (step) {term})~)',
+                  f'(show (== {term} (at facts n live))~)',
+                  f'(show (match x (case A true) (case _ {term}))~)',
+                  f'(show (handle {term} (with E (op test () T n)))~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1156,7 +1197,8 @@ def recovery_boundaries(cli, grammars):
                                      operation_forms(), proof_forms(),
                                      declaration_forms(), decreases_forms(), state_forms(),
                                      lambda_result_forms(), mutable_forms(), fallback_forms(),
-                                     update_forms(), initializer_forms(), assertion_forms()):
+                                     update_forms(), initializer_forms(), assertion_forms(),
+                                     conditional_forms(), show_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1210,7 +1252,8 @@ def recovery_boundaries(cli, grammars):
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
-                        + 256 + 384 + 256 + 320 + 640 + 512 + 512)
+                        + 256 + 384 + 256 + 320 + 640 + 512 + 512
+                        + 512 + 560)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
