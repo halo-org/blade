@@ -67,9 +67,9 @@
     (uses linux (write s))
     (bounds (stack 196608) (heap 8388608) (steps 18446744073709551615))
 
-    (build-image s
-      (args "build/blade_rel --internal-release"
-        (args middle (args emitter "test/blade/codegen/isa_check.blade"))) "@/generate")
+    (let inputs (args middle (args emitter "test/blade/codegen/isa_check.blade")))
+    (build-image s (args "build/blade_rel --internal-release" inputs) "@/generate")
+    (build-image s (args "build/blade1 --internal-dev" inputs) "@/dev-gen")
     (let (mut controls) (type u64 0))
     (for group 0 24
       (let image (select (== group 0) "@/native" "@/control"))
@@ -77,18 +77,16 @@
       (let option (select (== group 0) "" (number group)))
       (execute s (args "@/generate" (args image option)) 0)
       (require s (same s.output "163234\n") "ISA generation count")
+      (remove (path s "@/dev-image"))
+      (execute s (args "@/dev-gen @/dev-image" option) 0)
+      (require s (same s.output "163234\n") "ISA Dev generation count")
+      (same-image (path s image) (path s "@/dev-image"))
       (let bytes (image-size (path s image)))
       (need (and (> bytes 0) (<= bytes 4194304)) "ISA image limit")
       (executable s (path s image))
       (execute s image group)
       (when (> group 0) (set! controls (+ controls 1))))
 
-    (build-image s
-      (args "build/blade1 --internal-dev"
-        (args middle (args emitter "test/blade/codegen/isa_check.blade"))) "@/dev-gen")
-    (execute s "@/dev-gen @/dev-image" 0)
-    (require s (same s.output "163234\n") "ISA Dev generation count")
-    (same-image (path s "@/native") (path s "@/dev-image"))
     (need (== controls 23) "ISA negative controls")
     (count-field "checks=" 163234)
     (count-field "negative_controls=" controls)
@@ -110,12 +108,16 @@
 
     (canonical s "test/blade/compiler/diff_fuzz.blade")
     (build-image s "build/blade_rel build test/blade/compiler/diff_fuzz.blade" "@/gen")
+    (build-image s "build/blade1 --internal-dev test/blade/compiler/diff_fuzz.blade"
+      "@/dev-gen")
     (let (mut runs) (type u64 0))
     (let (mut verifications) (type u64 0))
     (let (mut functions) (type u64 0))
     (for batch 0 8
       (execute s (args "@/gen" (number batch)) 0)
       (save (path s "@/raw") s.output)
+      (execute s (args "@/dev-gen" (number batch)) 0)
+      (require s (same s.output (load (path s "@/raw"))) "generated batch parity")
       (execute s "build/blade_rel fmt @/raw" 0)
       (save (path s "@/batch") s.output)
       (canonical s "@/batch")
@@ -136,28 +138,22 @@
       (set! functions (+ functions declarations))
       (let (mut expected) (type (slice u8) ""))
       (for tier 0 4
-        (let command
+        (let mode
           (select
             (< tier 2)
-            (select (== tier 0) "build/blade1 --internal-dev" "build/blade_rel build")
-            (select
-              (== tier 2) "build/blade_rel --internal-release"
-              "build/blade_rel trace")))
+            (select (== tier 0) "--internal-dev" "build")
+            (select (== tier 2) "--internal-release" "trace")))
+        (let inputs (args mode "@/batch"))
         (let image (select (== tier 0) "@/dev" "@/other"))
-        (build-image s (args command "@/batch") image)
-        (cond
-          (on (< tier 2)
-            (body
-              (verify-both s image 0)
-              (set! verifications (+ verifications 2))))
-          (on (or (== tier 3) (< batch 3) (== batch 6))
-            (body
-              (execute s (args "build/blade_rel verify" image) 0)
-              (set! verifications (+ verifications 1))))
-          (body
-            (need
-              (not (same (load (path s "@/dev")) (load (path s image))))
-              "missing tuned changes")))
+        (build-image s (args dev inputs) "@/peer")
+        (build-image s (args release inputs) image)
+        (same-file s image "@/peer")
+        (verify-both s image 0)
+        (set! verifications (+ verifications 2))
+        (when (and (== tier 2) (>= batch 3) (!= batch 6))
+          (need
+            (not (same (load (path s "@/dev")) (load (path s image))))
+            "missing tuned changes"))
         (execute s image 0)
         (when (== tier 0) (set! expected (join s.output "")))
         (require s
@@ -199,8 +195,13 @@
               (save (path s (select (== controls 0) "@/a.blade" "@/b.blade")) s.output))
             (execute s "build/blade_rel audit --strict @/case" 0)
             (require s (has s.output "ensures [proved] (== result 0)") id)
-            (build-image s "build/blade_rel build --nonfunc @/case" "@/program")
-            (execute s "@/program" 0)))
+            (for tier 0 2
+              (let cmd
+                (select
+                  (== tier 0) "build/blade1 --internal-dev" "build/blade_rel build"))
+              (build-image s (args cmd "--nonfunc @/case") "@/program")
+              (verify-both s "@/program" 0)
+              (execute s "@/program" 0))))
         (on (< controls 8)
           (body
             (execute s "build/blade_rel audit --strict --manifest @/case --all-rows" 0)
@@ -216,9 +217,16 @@
             (canonical s "@/once")))
         (body
           (let code (select (or (same id "overflow") (same id "hex")) 14 3))
-          (execute s "build/blade_rel audit --strict @/case" code)
-          (execute s "build/blade_rel build --nonfunc @/case -o @/bad" code)
-          (no-output s (path s "@/bad"))))
+          (for phase 0 2
+            (let cmd
+              (select
+                (== phase 0) "audit --strict @/case" "build --nonfunc @/case -o @/bad"))
+            (execute s (args dev cmd) code)
+            (no-output s (path s "@/bad"))
+            (let diagnostic (join s.errors ""))
+            (execute s (args release cmd) code)
+            (require s (and (> (len diagnostic) 0) (same s.errors diagnostic)) id)
+            (no-output s (path s "@/bad")))))
       (set! controls (+ controls 1)))
 
     (return (count-field "frontend_fuzz_controls=" controls)))
