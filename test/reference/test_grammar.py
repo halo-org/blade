@@ -507,6 +507,22 @@ def continuation_spans(exe, grammars):
     return len(sources)
 
 
+def marked_forms(template, leaves):
+    left, right = template.split('FOCUS')
+    for leaf in leaves:
+        child, close = leaf.split('~')
+        yield left + '\r\n   ', child + '\n     ', close + right
+
+
+def continuations(sites, layers, leaves):
+    for depth in (0, 1, 2, 5, 12, 29, 61, 119):
+        inner = 'FOCUS'
+        for i in range(depth):
+            inner = layers[i % len(layers)].replace('FOCUS', inner)
+        for site in sites:
+            yield from marked_forms(site.replace('FOCUS', inner), leaves)
+
+
 def resumed_forms():
     # Mark a position after a complete child. Its close must have restored
     # the parent continuation, including the optional next match arm.
@@ -518,16 +534,52 @@ def resumed_forms():
              '(handle FOCUS (with E (op load () u64 n)))', '(fn ((x u64)) FOCUS)',
              '(body (let y FOCUS) y)')
     layers = ('(f 0 FOCUS n)', '(at data FOCUS)', '(not FOCUS)', '(if FOCUS n n)')
+    # Wrap the original sites from the outside, preserving the leaf's
+    # immediate parent even at the deepest nesting level.
     for depth in (0, 3, 8, 16, 32, 64, 128, 240):
         for site in sites:
-            outer = site
             for i in range(depth):
-                outer = layers[i % len(layers)].replace('FOCUS', outer)
-            template = function(f'(let value {outer}) (return value)')
-            left, right = template.split('FOCUS')
-            for leaf in leaves:
-                child, close = leaf.split('~')
-                yield left + '\r\n   ', child + '\n     ', close + right
+                site = layers[i % len(layers)].replace('FOCUS', site)
+            template = function(f'(let value {site}) (return value)')
+            yield from marked_forms(template, leaves)
+
+    # Resume at a size, another field or a sibling operation after a
+    # complete type. Include both sides of a generic needs signature.
+    sites = [module(decl) for decl in (
+        '(struct Box (generic T) (data FOCUS) (next T))',
+        '(enum Option (generic T) u8 (Some 1 FOCUS) (None 0))',
+        '(fn g (generic T (needs f ((x FOCUS)) T)) ((y T)) T y)',
+        '(fn g (generic T (needs f ((x T)) FOCUS) (needs h () T)) () T z)',
+        '(fn g (generic T) ((x FOCUS) (y T)) T y)',
+        '(effect E (op get ((x FOCUS)) T) (op put () unit))',
+        '(effect E (op get ((x T)) FOCUS (uses (read x))))')]
+    sites.append(function('(handle n (with E (state s) (op get () FOCUS (escape n))))'))
+    layers = ('(array FOCUS 7)', '(slice FOCUS)', '(mut-slice FOCUS)')
+    leaves = ('(ref T~)', '(mut-ref T~)', '(array (slice T) 31~)', '(slice (array T 2)~)')
+    yield from continuations(sites, layers, leaves)
+
+    # A writable binder is closed before the next pattern or the type
+    # annotation. Re-enter both tuple and headed destructuring.
+    sites = (function('(let (Pair FOCUS _) n) n'), function('(let ((mut a) FOCUS) n) n'),
+             function('(match n (case (Some FOCUS) n) (case _ 0))'),
+             module('(fn g (((Pair a FOCUS) Pair)) u64 a)'))
+    layers = ('(Pair _ FOCUS)', '((mut x) FOCUS)')
+    yield from continuations(sites, layers, ('(mut slot~)',))
+
+    # The same nested expressions can be followed by another contract,
+    # a proof step, a method or a loop body instead of another argument.
+    sites = (function(slots='(spec (requires FOCUS true) (ensures true))'),
+             function(slots='(spec (ensures true FOCUS)) (proof (by simp))'),
+             function(slots='(proof (show FOCUS) (by simp))'),
+             function('(for i 0 n (invariant true FOCUS) (decreases n) unit) n'),
+             function('(while true (decreases FOCUS) unit) n'),
+             function('(fn inner ((x T)) (spec (ensures FOCUS)) x) n'),
+             module('(struct Box (generic T) (inv FOCUS true) (data T))'),
+             module('(effect E (op load () T (spec (ensures FOCUS))) (op save () unit))'))
+    layers = ('(or false FOCUS)', '(if FOCUS true false)', '(f FOCUS n)')
+    leaves = ('(old (get n)~)', '(<= n (len data)~)', '(not (== n 0)~)',
+              '(if true (at data n) (old n)~)')
+    yield from continuations(sites, layers, leaves)
 
 
 def recovery_boundaries(cli, grammars):
@@ -566,7 +618,7 @@ def recovery_boundaries(cli, grammars):
                     assert f'  ::: {cli.input}:{line - 1}:4' in lines and note in lines, lines
                 elif mode == 'fmt':
                     assert tokens(results[0].stdout.decode()) == stream
-    assert len(seen) == 1152
+    assert len(seen) == 3 * (384 + 256 + 32 + 256)
     print(f'resumed_forms={len(seen) // 3} resumed_span_pairs={2 * len(seen) // 3}')
     return len(seen)
 
