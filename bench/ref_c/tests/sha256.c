@@ -105,5 +105,17 @@ int main(int argc, char **argv) {
         msg[n - 1 - n % 64] = 0x80;
         message(msg, n);
     }
+    /* Vary the starting address independently from the final partial
+       block. Keep binary messages distinct even at the same length. */
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        uint8_t *msg = input + offset;
+        for (unsigned tail = 0; tail < 64; ++tail) {
+            unsigned n = 64 + tail;
+            for (unsigned j = 0; j < n; ++j) msg[j] = (uint8_t)(j * 37 + offset);
+            msg[n - 2] = 0x80;
+            msg[n - 1] = 0;
+            message(msg, n);
+        }
+    }
     finish_cases();
 }

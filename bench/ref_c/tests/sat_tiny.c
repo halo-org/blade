@@ -156,6 +156,28 @@ static void overlap(clause *f) {
     }
 }
 
+/* Three triples share two leading variables. Whether the three local
+   assignments agree on those two bits completely determines feasibility. */
+static void triple(clause *f) {
+    const int last[] = {2, variables / 2, variables - 1};
+    for (int word = 0; word < 512; ++word) {
+        int n = 0, possible = 1;
+        for (int j = 0; j < 3; ++j) {
+            int chosen = (word >> (3 * j)) & 7;
+            possible &= (chosen & 3) == (word & 3);
+            for (int mask = 0; mask < 8; ++mask)
+                if (mask != chosen) f[n++] = forbid(mask, last[j]);
+        }
+        exercise(f, n, possible);
+        if (possible) {
+            const int *v = states[0].value;
+            check(v[0] + 2 * v[1] == (word & 3), "shared choices");
+            for (int j = 0; j < 3; ++j)
+                check(v[last[j]] == ((word >> (3 * j + 2)) & 1), "independent choice");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -199,5 +221,6 @@ int main(int argc, char **argv) {
     cube(f, 2);
     cube(f, variables - 1);
     overlap(f);
+    triple(f);
     finish_cases();
 }

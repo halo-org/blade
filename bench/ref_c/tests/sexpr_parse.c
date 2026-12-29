@@ -202,5 +202,20 @@ int main(int argc, char **argv) {
     siblings();
     binary_strings();
     reopen();
+    /* An escaped quote keeps the first close inside a string. The next
+       close is hidden in a comment until LF, not CR. A real atom must
+       still attach to the innermost list and end just before its close. */
+    const char resumed[] = "\"a\\\");\";ignored\r)\nlast";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - 2 * depth - (sizeof resumed - 1);
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + start, '(', depth);
+        memcpy(source + start + depth, resumed, sizeof resumed - 1);
+        memset(source + size - depth, ')', depth);
+        exercise(1024);
+        check(used == depth + 2 && ast[depth].first == depth + 1, "resumed string");
+        check(ast[depth + 1].next == used && ast[used].end == size - depth &&
+              ast[used].start == size - depth - 4, "resumed atom");
+    }
     finish_cases();
 }

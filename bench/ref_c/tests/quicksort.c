@@ -92,6 +92,23 @@ static void permutations(uint64_t keys[7], unsigned pos) {
     }
 }
 
+/* Exercise equal, low and high keys at all eight landmarks independently.
+   Move the pivot samples among duplicate runs near both insertion cutoffs. */
+static void landmarks(void) {
+    const unsigned widths[] = {14, 16, 20, 23};
+    const uint64_t values[] = {0x1234, UINT64_C(0x8000000000001234), UINT64_C(0xffffffff00001234)};
+    for (unsigned w = 0; w < sizeof widths / sizeof *widths; ++w) {
+        unsigned n = widths[w];
+        unsigned at[] = {0, 1, n / 4, n / 2 - 1, n / 2, n / 2 + 1, n - 2, n - 1};
+        for (unsigned word = 0; word < 6561; ++word) {
+            for (unsigned i = 0; i < n; ++i) data[i + 1] = values[i % 3];
+            unsigned digits = word;
+            for (unsigned j = 0; j < 8; ++j, digits /= 3) data[at[j] + 1] = values[digits % 3];
+            compare_range(n);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 42;
@@ -112,5 +129,6 @@ int main(int argc, char **argv) {
         compare_range(7);
     }
     cutoffs();
+    landmarks();
     finish_cases();
 }

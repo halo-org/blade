@@ -129,5 +129,19 @@ int main(int argc, char **argv) {
         a[middle + lanes - 1] -= FLT_TRUE_MIN;
         exercise(sign * (FLT_MIN - FLT_TRUE_MIN));
     }
+    /* A half-ulp added in the next window rounds down for an even low
+       bit and up for an odd one. Check the negative mirrors as well. */
+    memset(a + middle, 0, 128 * sizeof *a);
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int lane = 7; lane <= 24; lane += 17) {
+            b[lane] = b[middle + lane] = 1;
+            a[middle + lane] = sign * 0x1p-24f;
+            a[lane] = (float)sign;
+            exercise((float)sign);
+            a[lane] = sign * (1 + 0x1p-23f);
+            exercise(sign * (1 + 0x1p-22f));
+            a[lane] = a[middle + lane] = 0;
+        }
+    }
     finish_cases();
 }

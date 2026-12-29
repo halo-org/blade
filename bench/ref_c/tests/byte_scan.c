@@ -91,6 +91,19 @@ int main(int argc, char **argv) {
         for (unsigned j = 1; j <= 64; ++j) p[j] = (w / 8) | ((j % 2) << 7);
         p[65] = ')';
     }
+    /* Every ordered ASCII pair followed by its high-bit mirror, with
+       both guards included. The first byte slides through a cache line. */
+    enum { quartets = twins + runs * 128, quartet_count = 128 * 128 };
+    _Static_assert(quartets + 4095 + quartet_count * 128 <= size - block, "quartet windows");
+    for (unsigned w = 0; w < quartet_count; ++w) {
+        unsigned char *p = source + align + quartets + w * 128 + w % 64;
+        p[0] = '\n';
+        p[1] = w / 128;
+        p[2] = w % 128;
+        p[3] = p[2] | 128;
+        p[4] = p[1] | 128;
+        p[5] = ']';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -117,6 +130,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 64};
         feed(range, sizeof range);
         verify(align + twins + w * 128 + range[0], range[1] + 2);
+    }
+    for (unsigned w = 0; w < quartet_count; ++w) {
+        uint32_t range[] = {w % 64, 4};
+        feed(range, sizeof range);
+        verify(align + quartets + w * 128 + range[0], 6);
     }
     finish_cases();
 }

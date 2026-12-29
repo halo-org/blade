@@ -219,6 +219,25 @@ static void overwrite(uint32_t value) {
     returns(1 - (uint64_t)value, lines / 8);
 }
 
+/* A register written by one operation becomes the source for the
+   next. Rotate the pair across both banks and decode every return. */
+static void dependencies(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (int i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % (regs - 1), b = 1 + (i + 3) % (regs - 1);
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u 4294967295\nmov r%u %u\nmul r%u r%u\n"
+                         "xor r0 r%u\nsub r%u r%u\nmul r0 r%u\nret\n",
+                         x, a, b, y, a, b, a, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "dependency IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 + 3 + 3 + 4 + 1;
+    }
+    exercise(want);
+    uint64_t product = (uint64_t)UINT32_MAX * y;
+    returns((x ^ product) * (y - product), lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -298,5 +317,6 @@ int main(int argc, char **argv) {
     overwrite(INT32_MAX);
     overwrite(UINT32_C(1) << 31);
     overwrite(UINT32_MAX);
+    for (unsigned i = 0; i < 8; ++i) dependencies(edges[i], edges[i + 1]);
     finish_cases();
 }

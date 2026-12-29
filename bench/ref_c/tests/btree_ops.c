@@ -204,6 +204,30 @@ static void slide(unsigned n, unsigned grow_first) {
     finish_trace();
 }
 
+/* Exchange the two halves of each key pair one at a time. Rotate the
+   removal point and alternate whether the tree grows or shrinks first. */
+static void exchange(unsigned n, unsigned rotation) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 0; i < n; ++i) command(add, edge(2 * i), 0);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned pair = 2 * ((i + rotation) % n);
+        uint32_t old = edge(pair), next = edge(pair + 1);
+        if (i % 2) command(add, next, 0);
+        command(drop, old, old);
+        if (!(i % 2)) command(add, next, 0);
+        command(probe, old, 0);
+        command(probe, next, next);
+        int height = 0;
+        check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "exchange count");
+    }
+    for (unsigned i = n; i; --i) {
+        uint32_t key = edge(2 * i - 1);
+        command(drop, key, key);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -240,5 +264,8 @@ int main(int argc, char **argv) {
         slide(domains[i], 0);
         slide(domains[i], 1);
     }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i)
+        for (unsigned rotation = 0; rotation < 8; ++rotation)
+            exchange(domains[i], rotation);
     finish_cases();
 }
