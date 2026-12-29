@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 566 workloads in both Blade Dev and Release,
+The first command checks 597 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -87,6 +87,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [ports](ports.blade) | Local Mux sends, short frames, exhausted credit, ping, pong, half-close and reset |
 | [hostdata](hostdata.blade) | Path terminators, clipped prefix copies, all-or-nothing argument copies and log formatting |
 | [cborout](cborout.blade) | Preferred integer widths, byte strings, ASCII text and output retries after short writes |
+| [snapshots](snapshots.blade) | Running CRC-32, CRC-32C, Adler-32 and FNV-1a after each of eight updates |
+| [probes](probes.blade) | Generated dictionary operations across capacities, key strides and deletion patterns |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -141,6 +143,11 @@ CIDR parsing uses the system `inet_pton` for the address and C code for
 prefix masking and route lookup. The subnet rows use `inet_ntop` for
 address text. Their C table keeps longer prefixes first. A route value
 of zero is distinct from a missing route.
+
+The snapshot cases compare the checksum after each update, not just the
+final value. The C reference uses bitwise CRC calculations. The probe
+cases compare the Blade map against a compact list of live C entries.
+The reference has no probe sequence or deleted slots.
 
 The LZ77 block rows check the status, size and full destination buffer,
 including any prefix written before failure. The C RESP writer consumes

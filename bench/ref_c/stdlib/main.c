@@ -221,5 +221,7 @@ int main(void) {
     bench_ports();
     bench_hostdata();
     bench_cborout();
+    bench_snapshots();
+    bench_probes();
     return fflush(stdout) != 0;
 }
