@@ -6,19 +6,50 @@ static int compare(const void *lhs, const void *rhs) {
     return (a > b) - (a < b);
 }
 
+static void compare_window(uint32_t first, uint32_t n, uint32_t length) {
+    static uint64_t ref[count];
+    check(first <= length && n <= length - first && length <= count, "sort window");
+    uint32_t range[] = {first, n, length};
+    memcpy(ref, data, length * sizeof *ref);
+    feed(range, sizeof range);
+    feed(data, length * sizeof *data);
+    sort(data + first, n);
+    qsort(ref + first, n, sizeof *ref, compare);
+    check(!memcmp(ref, data, length * sizeof *ref), "whole sort window vs qsort");
+    complete(data, length * sizeof *data);
+}
+
 static void compare_range(uint32_t n) {
-    uint64_t ref[4096];
-    check(n <= 4096, "sort fixture too long");
     data[0] = UINT64_MAX;
     data[n + 1] = 0;
-    memcpy(ref, data + 1, n * sizeof *ref);
-    feed(&n, sizeof n);
-    feed(data, (n + 2) * sizeof *data);
-    sort(data + 1, n);
-    qsort(ref, n, sizeof *ref, compare);
-    check(!memcmp(ref, data + 1, n * sizeof *ref), "quicksort vs qsort");
-    check(data[0] == UINT64_MAX && !data[n + 1], "quicksort outside subrange");
-    complete(data, (n + 2) * sizeof *data);
+    compare_window(1, n, n + 2);
+}
+
+/* The first width below the partition threshold, then the first two
+   partitioned widths. Vary all ten runs independently, including equal
+   samples, and move the window through all eight cache-line positions. */
+static void cutoffs(void) {
+    for (uint32_t n = 15; n <= 17; ++n) {
+        for (unsigned mask = 0; mask < 1024; ++mask) {
+            unsigned first = mask % 8;
+            unsigned length = first + n + (mask / 8) % 8;
+            for (unsigned i = 0; i < length; ++i) data[i] = UINT64_MAX - i;
+            for (unsigned i = 0; i < n; ++i) {
+                unsigned bit = 10 * i / n;
+                data[first + i] = (mask >> bit) & 1 ? UINT64_MAX : INT64_MAX;
+            }
+            compare_window(first, n, length);
+        }
+    }
+    /* Empty slices include a one-past pointer and a nonempty suffix. */
+    for (unsigned i = 0; i <= 8; ++i) compare_window(i, 0, 8);
+    for (uint32_t n = 65535; n <= 65537; ++n) {
+        for (unsigned i = 0; i < n; ++i) data[i] = ((uint64_t)(i ^ 32768) << 32) | 1;
+        compare_window(0, n, n);
+    }
+    for (unsigned i = 0; i < count; ++i)
+        data[i] = (i % 9 ? UINT64_MAX : 0) ^ (i % 67);
+    compare_window(0, count, count);
 }
 
 static void exercise(uint32_t n, uint64_t *seed) {
@@ -78,5 +109,6 @@ int main(int argc, char **argv) {
             data[i] = UINT32_MAX | ((uint64_t)(digits % 3) << 62);
         compare_range(7);
     }
+    cutoffs();
     finish_cases();
 }
