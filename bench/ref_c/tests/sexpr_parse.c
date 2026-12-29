@@ -37,6 +37,12 @@ static void malformed(const char *name) {
     if (!strcmp(name, "hidden")) text = "()(\";\" ; )\n";
     if (!strcmp(name, "nested")) text = "(a(\"inside ( ; )";
     if (!strcmp(name, "slash")) text = "()\"line\\\n;still inside";
+    if (!strcmp(name, "late")) text = "(ok); (\n(()) ; hidden\n)";
+    if (!strcmp(name, "no-lf")) text = "(();\r)";
+    if (!strcmp(name, "siblings")) text = "()atom\"text\"()\"";
+    if (!strcmp(name, "parens")) text = "(\"(;)\"; ))\n()";
+    if (!strcmp(name, "deep-quote")) text = "((((((((((((((((\"tail\\";
+    if (!strcmp(name, "odd")) text = "()\"\\\\\\\"";
     check(text != NULL, "unknown error case");
     memset(source, ' ', size);
     memcpy(source + size - strlen(text), text, strlen(text));
@@ -92,6 +98,33 @@ static void siblings(void) {
     }
 }
 
+/* All 256 byte values occur inside adjacent quoted siblings, including
+   embedded NUL and high bytes. Only quote and backslash need escaping. */
+static void binary_strings(void) {
+    for (unsigned depth = 0; depth <= 16; ++depth) {
+        size_t start = size - (2 * depth + 3 * 256 + 2), p = start;
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + p, '(', depth);
+        p += depth;
+        for (unsigned i = 0; i < 256; ++i) {
+            unsigned b = (i + depth) % 256;
+            source[p++] = '"';
+            if (b == '"' || b == '\\') source[p++] = '\\';
+            ((unsigned char *)source)[p++] = (unsigned char)b;
+            source[p++] = '"';
+        }
+        check(p + depth == size, "quoted suffix size");
+        memset(source + p, ')', depth);
+        exercise(1024);
+        check(used == depth + 256 && ast[depth].first == depth + 1, "quoted children");
+        for (unsigned i = 0; i < 256; ++i) {
+            node n = ast[depth + i + 1];
+            check(n.next == (i == 255 ? 0 : depth + i + 2), "quoted links");
+            check((unsigned char)source[n.end - 2] == (i + depth) % 256, "quoted byte");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -135,7 +168,16 @@ int main(int argc, char **argv) {
     memcpy(source + size - 4, "last", 4);
     exercise(size);
     check(used > 16 && ast[used].start == size - 4 && ast[used].end == size, "last atom");
+    /* Start and finish inside a single token with no padding to stop it. */
+    memset(source, 'a', size);
+    exercise(size);
+    check(used == 1 && !ast[1].start && ast[1].end == size, "full-width atom");
+    memset(source, '\\', size);
+    source[0] = source[size - 1] = '"';
+    exercise(size);
+    check(used == 1 && !ast[1].start && ast[1].end == size, "full-width string");
     boundaries();
     siblings();
+    binary_strings();
     finish_cases();
 }
