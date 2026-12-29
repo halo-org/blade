@@ -1066,6 +1066,26 @@ def fixed_point_cases(tmp, root, images):
         right.write_bytes(data[:-1] + bytes([data[-1] ^ 128]))
         assert checked(*gate, *args, status=1, error=b'blade1 and blade2 differ\n').stdout == b''
 
+    # Dev and Release must each reproduce themselves, not each other.
+    # Try every assignment of two distinct images to the five inputs and
+    # check which mismatch is reported first when several disagree.
+    for a, b in ((b'', b'\0'), (bytes(range(8)), bytes(range(8)) + b'\0'),
+                 (b'\xff' * 16, b'\xff' * 8 + b'\x7f' + b'\xff' * 7)):
+        left.write_bytes(a)
+        right.write_bytes(b)
+        for args in product((left, right), repeat=5):
+            dev, dev2, release, release0, release2 = args
+            if dev != dev2:
+                error = b'blade1 and blade2 differ\n'
+            elif release != release0:
+                error = b'blade_rel and blade_rel0 differ\n'
+            elif release != release2:
+                error = b'blade_rel and blade_rel2 differ\n'
+            else:
+                assert checked(*gate, *args).stdout == b'1\n'
+                continue
+            assert checked(*gate, *args, status=1, error=error).stdout == b''
+
 
 def test_bootstrap(samples=1):
     assert samples > 0
