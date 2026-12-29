@@ -194,10 +194,10 @@ static void slot_pops(size_t table, int wide) {
     size_t start = le(file+row,4), end = le(file+row+16,4);
     unsigned locals = wide ? 24 : 8, drop = wide ? 8 : 0;
     uint8_t saved[28];
-    size_t body = start+(wide ? 8 : 11);
+    size_t body = start+8;
     check(body+sizeof saved <= end && end < table && le(file+row+6,2)==drop &&
-          file[start+5]==(wide ? 0x83 : 0x81) &&
-          le(file+start+7,wide ? 1 : 4)==locals,"snapshot frame");
+          file[start+5]==0x83 &&
+          le(file+start+7,1)==locals,"snapshot frame");
     memcpy(saved,file+body,sizeof saved);
     unsigned depths[] = {1,2,7,15,16,17};
     for (unsigned i = 0; i < sizeof depths/sizeof *depths; ++i)
