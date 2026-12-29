@@ -341,6 +341,33 @@ static void hollow(unsigned n, unsigned reverse) {
     finish_trace();
 }
 
+/* Replace each key with one of its immediate neighbors. Keep the
+   size fixed across pairs of operations and reverse the final drain. */
+static void migrate(unsigned n, int descending) {
+    words = used = 0;
+    root = alloc_node();
+    uint32_t base = (UINT32_C(1) << 31) - 2 * n;
+    for (unsigned i = 0; i < n; ++i) command(add, base + 4 * i, 0);
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? n - i - 1 : i;
+        uint32_t key = base + 4 * j;
+        uint32_t neighbor = j % 2 ? key - 1 : key + 1;
+        command(add, neighbor, 0);
+        command(drop, key, key);
+        command(probe, neighbor, neighbor);
+        command(probe, key, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == n, "migrated keys");
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? i : n - i - 1;
+        uint32_t key = base + 4 * j;
+        uint32_t neighbor = j % 2 ? key - 1 : key + 1;
+        command(drop, neighbor, neighbor);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -397,6 +424,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         hollow(domains[i], 0);
         hollow(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        migrate(domains[i], 0);
+        migrate(domains[i], 1);
     }
     finish_cases();
 }

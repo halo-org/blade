@@ -191,6 +191,25 @@ int main(int argc, char **argv) {
         p[6] = p[1] | 128;
         p[7] = 255;
     }
+    /* Cross every byte pair at a word boundary. Compare the same pair
+       with both high bits flipped, then reverse it at the next boundary. */
+    enum { reflected = flank + brackets * 32 };
+    _Static_assert(reflected + 4095 + pairs * 32 <= size - block, "reflected pairs");
+    for (unsigned w = 0; w < pairs; ++w) {
+        unsigned char *p = source + align + reflected + w * 32 + 6;
+        p[0] = 128;
+        p[1] = w >> 8;
+        p[2] = w & 255;
+        p[3] = hits[w & 15];
+        p[4] = p[1] ^ 128;
+        p[5] = p[2] ^ 128;
+        p[6] = hits[w >> 12];
+        p[7] = 0;
+        p[8] = 255;
+        p[9] = p[2];
+        p[10] = p[1];
+        p[11] = 127;
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -252,6 +271,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {13, 6};
         feed(range, sizeof range);
         verify(align + flank + w * 32 + range[0], 8);
+    }
+    for (unsigned w = 0; w < pairs; ++w) {
+        uint32_t range[] = {6, 10};
+        feed(range, sizeof range);
+        verify(align + reflected + w * 32 + range[0], 12);
     }
     finish_cases();
 }

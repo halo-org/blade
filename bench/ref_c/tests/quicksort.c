@@ -193,5 +193,19 @@ int main(int argc, char **argv) {
         }
         compare_range(21);
     }
+    /* Each adjacent pair straddles an unsigned comparison boundary.
+       Reverse pairs independently, then repeat with identical high halves
+       so the low half alone must decide which member comes first. */
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        uint64_t bit = UINT64_C(1) << (pass ? 31 : 63);
+        for (unsigned word = 0; word < 65536; ++word) {
+            for (unsigned i = 0; i < 16; ++i) {
+                unsigned flip = (word >> i) & 1;
+                data[1 + 2 * i + flip] = bit - 1 - i;
+                data[2 + 2 * i - flip] = bit + i;
+            }
+            compare_range(32);
+        }
+    }
     finish_cases();
 }

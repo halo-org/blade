@@ -347,6 +347,24 @@ static void squares(uint32_t x, uint32_t y) {
     returns(((uint64_t)x * x - (uint64_t)y * y) ^ y, lines / 8);
 }
 
+/* Square three registers in place before the two subtractions. The
+   independent result 2xy includes wraparound in the full-width case. */
+static void cross_term(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r0 r%u\nmul r0 r0\n"
+                         "mul r%u r%u\nmul r%u r%u\nsub r0 r%u\nsub r0 r%u\nret\n",
+                         x, a, y, b, x, a, a, a, b, b, a, b);
+        check(n > 0 && (size_t)n < sizeof source - pos, "cross term IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 3 * 3 + 3 * 4 + 1;
+    }
+    exercise(want);
+    returns(UINT64_C(2) * x * y, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -451,5 +469,9 @@ int main(int argc, char **argv) {
     squares(UINT32_MAX, 65537);
     squares(INT32_MAX, UINT32_C(1) << 31);
     squares(UINT32_MAX, UINT32_MAX);
+    cross_term(0, UINT32_MAX);
+    cross_term(UINT32_MAX, 65537);
+    cross_term(INT32_MAX, UINT32_C(1) << 31);
+    cross_term(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }
