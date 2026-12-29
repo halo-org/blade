@@ -826,3 +826,28 @@ reading the record.
 Independent Python references reproduce all 40 checksums. They compare
 SHA-256 output with libsodium. The benchmarks do not require Python or
 libsodium.
+
+## Grouping and reconstruction
+
+Each module times eight cases. One operation processes the entire batch
+or packet, including the checks on the result.
+
+- `yflow_anagrams` counts batches of eight-letter words. A sorted copy
+  supplies a key for each word. A map counts prior occurrences of that
+  key to find the number of anagram pairs.
+- `yflow_crawl` counts breadth-first searches. A ring holds pending
+  vertices and a bitmap suppresses repeated visits. The checksum covers
+  visit order, distance to each vertex and the maximum and total distance.
+- `yflow_defrag` counts page compactions. A bitmap selects live pages.
+  The reader follows the relocation table in reverse page order and
+  compares each page with its original bytes.
+- `yflow_edits` counts batches of B-tree updates. Each edit saves its key
+  and previous value. After undoing a suffix of the edits, the reader
+  checks every key against a map built from the retained prefix.
+- `yflow_fragments` counts packet reassemblies. Fragments arrive in
+  reverse order starting at a rotating offset. The receiver compares a
+  duplicate with the first copy and checks the length and bytes of the
+  completed packet. The checksum includes each fragment's CRC-32.
+
+Independent Python references reproduce all 40 checksums. The benchmarks
+do not require Python.
