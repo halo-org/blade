@@ -7,7 +7,7 @@ check_root ../..
 usage() {
     echo 'Usage: bench/ref_c/stdlib.sh [--check | --pairs N] [BUILD]'
     echo 'Compare checked Blade stdlib workloads with gcc -O3.'
-    echo '--check runs one checksum pass without timing reports or taskset.'
+    echo '--check runs Dev and Release checksum passes without timing reports or taskset.'
     echo 'For --check only, CC selects the C compiler and SANITIZE=1 enables ASan/UBSan.'
     echo 'Otherwise use CPU 5 (override with CPU), one warmup and N alternating'
     echo 'pairs (1..101, default 21). Speedup = median(GCC ns / Blade ns).'
@@ -69,25 +69,45 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_fields.c" "$src/fields.c" \
     "$src/bench_paths.c" "$src/paths.c" \
     "$src/bench_indices.c" "$src/indices.c" \
+    "$src/bench_dispatch.c" "$src/dispatch.c" \
+    "$src/bench_subnets.c" "$src/subnets.c" \
+    "$src/bench_queues.c" "$src/queues.c" \
+    "$src/bench_records.c" "$src/records.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
 build_control "$bin/blade_rel" "$d/report" "$src/report.blade"
 suites='parsers crypto_encode crypto http_ws net_routing codecs collections_extra suite uri_timer pk_crypto protocols mux'
-for suite in $suites; do
-    "$bin/blade_rel" build --std "bench/std/$suite.blade" -o "$d/$suite"
-done
-"$bin/blade_rel" build --std examples/rate_limiter/quota.blade "$src/metrics.blade" "$src/access.blade" -o "$d/access"
-edges='boundaries blocks messages profiles exchange pressure elections numbers draws sequences octets buffers fields paths indices'
-for suite in $edges; do
-    "$bin/blade_rel" build --std "$src/metrics.blade" "$src/$suite.blade" -o "$d/$suite"
-done
-for suite in report $suites access $edges; do
-    "$bin/blade1" verify "$d/$suite"
-    "$bin/blade_rel" verify "$d/$suite"
-done
-if [ "$pairs" -gt 0 ]; then
+edges='boundaries blocks messages profiles exchange pressure elections numbers draws sequences octets buffers fields paths indices dispatch subnets queues records'
+
+build_suites() {
+    target=$1; shift
+    for suite in $suites; do
+        "$@" --std "bench/std/$suite.blade" -o "$target/$suite"
+    done
+    "$@" --std examples/rate_limiter/quota.blade "$src/metrics.blade" "$src/access.blade" -o "$target/access"
+    for suite in $edges; do
+        "$@" --std "$src/metrics.blade" "$src/$suite.blade" -o "$target/$suite"
+    done
+    for suite in $suites access $edges; do
+        "$bin/blade1" verify "$target/$suite"
+        "$bin/blade_rel" verify "$target/$suite"
+    done
+}
+
+"$bin/blade1" verify "$d/report"
+"$bin/blade_rel" verify "$d/report"
+build_suites "$d" "$bin/blade_rel" build
+if [ "$pairs" -eq 0 ]; then
+    mkdir "$d/dev"
+    ln "$d/gcc" "$d/dev/gcc"
+    build_suites "$d/dev" "$bin/blade1" --internal-dev
+    release=$("$d/report" "$d" 0 "$cpu")
+    dev=$("$d/report" "$d/dev" 0 "$cpu")
+    [ "$dev" = "$release" ] || die 'Dev and Release checksums differ'
+    printf '%s\n' "$release"
+else
     [ "$cpu" != auto ] || die 'expected a CPU number'
     pin_cpu
+    "$d/report" "$d" "$pairs" "$cpu"
 fi
-"$d/report" "$d" "$pairs" "$cpu"

@@ -198,5 +198,9 @@ int main(void) {
     bench_fields();
     bench_paths();
     bench_indices();
+    bench_dispatch();
+    bench_subnets();
+    bench_queues();
+    bench_records();
     return fflush(stdout) != 0;
 }
