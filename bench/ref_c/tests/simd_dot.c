@@ -265,5 +265,19 @@ int main(int argc, char **argv) {
         b[12] = 0x1.4p-22f;
         exercise(sign * 2 * FLT_TRUE_MIN);
     }
+    /* In lane order the first two terms cancel before a second
+       maximum magnitude enters the sum. Combining alternate lanes
+       first would instead overflow, even though the result is finite. */
+    a[12] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        for (int start = 0; start <= lanes - 4; start += lanes - 4) {
+            for (int j = 0; j < 4; ++j) {
+                a[start + j] = (j % 2 ? -sign : sign) * FLT_MAX;
+                b[start + j] = j == 3 ? 0.5f : 1;
+            }
+            exercise(sign * (FLT_MAX * 0.5f));
+            for (int j = 0; j < 4; ++j) a[start + j] = 0;
+        }
+    }
     finish_cases();
 }

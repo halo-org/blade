@@ -249,6 +249,21 @@ int main(int argc, char **argv) {
             p[j + 2] = (w >> j) & 1 ? hits[j] : misses[j];
         p[18] = ')';
     }
+    /* Alternate all four classes with their unclassified high-bit
+       twins. Stop one byte short of two words, replacing the final
+       miss with a classified guard outside the scan. */
+    const char delimiters[] = "\f];\"";
+    enum { gaps = tails + patterns * 32 };
+    _Static_assert(gaps + 4095 + patterns * 32 <= size - block, "separated classes");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + gaps + w * 32 + 7;
+        p[0] = ']';
+        for (unsigned j = 0; j < 8; ++j) {
+            unsigned char hit = delimiters[(w >> (2 * j)) & 3];
+            p[2 * j + 1] = hit;
+            p[2 * j + 2] = j == 7 ? ':' : hit | 128;
+        }
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -330,6 +345,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {13, 17};
         feed(range, sizeof range);
         verify(align + tails + w * 32 + 13, 19);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {7, 15};
+        feed(range, sizeof range);
+        verify(align + gaps + w * 32 + 7, 17);
     }
     finish_cases();
 }
