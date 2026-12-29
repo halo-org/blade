@@ -41,6 +41,76 @@
 
     count)
 
+  (fn validator-case
+    ((s (ref Launch))
+      (good (slice u8))
+      (body-bytes (slice u8))
+      (memory bool)
+      (accepted bool)) unit
+    (uses linux (write s) (read good body-bytes))
+    (bounds (stack 131072) (heap 33554432) (steps 4611686018427387904))
+
+    (let exports (hex-bytes "0503010002070e0201660000066d656d6f72790200"))
+    (let head (select memory (join (window good 0 19) exports) (window good 0 26)))
+    (let n (len body-bytes))
+    (need (< n 125) "single-byte code section size")
+    (let (mut sizes) (type (array u8 4)))
+    (set! (at sizes 0) 10)
+    (set! (at sizes 2) 1)
+    (set! (at sizes 1) (u8 (+ n 3)))
+    (set! (at sizes 3) (u8 (+ n 1)))
+    (let code (join body-bytes (hex-bytes "0b")))
+    (save (path s "@/module") (join head (join sizes code)))
+    (for i 0 2
+      (let validator (select (== i 0) "@/validate" "@/validate-dev"))
+      (execute s (args validator "@/module") (u64 (not accepted)))
+      (require s (and (== (len s.output) 0) (== (len s.errors) 0)) validator))
+
+    (return unit))
+
+  (fn validate-limits ((s (ref Launch)) (good (slice u8)) (accepted bool)) u64
+    (uses linux (write s) (read good))
+    (bounds (stack 196608) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut count) (type u64 0))
+    (for n 1 128
+      (let (mut group) (type (array u8 3)))
+      (set! (at group 0) 1)
+      (set! (at group 2) 127)
+      (set! (at group 1) (u8 n))
+      (for op 32 35
+        (let (mut access) (type (array u8 2)))
+        (set! (at access 0) (u8 op))
+        (set! (at access 1) (u8 (- n (u64 accepted))))
+        (let value (hex-bytes "4101"))
+        (let before (select (== op 32) "" value))
+        (let after (select (== op 33) value ""))
+        (validator-case s good
+          (join group (join before (join access after))) false accepted)
+        (set! count (+ count 1))))
+
+    (let (mut offsets) (Cursor "00 7f 8001 ff7f 808001 ffffffff0f"))
+    (for i 0 6
+      (let offset (hex-bytes (next-item (ref offsets))))
+      (let (mut ops) (Cursor "40 45 54 58"))
+      (for j 0 4
+        (let op (decimal (next-item (ref ops))))
+        (let store (>= op 54))
+        (let natural (select (or (== op 40) (== op 54)) (u64 2) (u64 0)))
+        (let prefix (hex-bytes (select store "0041004101" "004100")))
+        (let suffix (select store (hex-bytes "4100") ""))
+        (for align 0 4
+          (let (mut access) (type (array u8 2)))
+          (set! (at access 0) (u8 op))
+          (set! (at access 1) (u8 align))
+          (let code (join prefix (join access (join offset suffix))))
+          (when (or (not accepted) (<= align natural))
+            (validator-case s good code (or accepted (> align natural)) accepted)
+            (set! count (+ count 1))))))
+
+    (need (== count (select accepted 429 477)) "Wasm local and memory limits")
+    (return count))
+
   (fn wasm-suite ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
@@ -100,6 +170,9 @@
     (need
       (and (== canonical-integers 18) (== invalid-integers 16)) "signed LEB boundaries")
     (set! controls (+ controls invalid-integers))
+    (build-image s (args "build/blade1 --internal-dev" validator) "@/validate-dev")
+    (set! checks (+ checks (validate-limits s good true)))
+    (set! controls (+ controls (validate-limits s good false)))
     (metric "wasm_pure_checks=" (+ checks 1 canonical-integers))
     (metric " wasm_pure_controls=" controls)
     (let _ (write 1 "\n"))
