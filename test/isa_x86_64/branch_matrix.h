@@ -4,10 +4,11 @@
 #include "enc/x64.h"
 #include <stdlib.h>
 
-/* Use the same indexed operands for both flag consumers. The CPU, model
+/* Use the same indexed operands for each flag consumer. The CPU, model
    and objdump each see exactly the same instruction encodings. */
 enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPERANDS,
-       CARRY_CASES = 2 * INDEXED_OPERANDS, FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
+       CARRY_CASES = 2 * INDEXED_OPERANDS, PARTIAL_CASES = 2 * INDEXED_OPERANDS,
+       FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
     uint8_t code[32];
     unsigned reg, index, scale, width, cc, edge, next, move, size;
@@ -65,6 +66,22 @@ static void encode_carry(IndexedCase *b, unsigned n)
     XRM slot = xs(b->reg, b->index, b->scale, b->disp);
     x_imm(&c, n & 1 ? X_SBB : X_ADC, b->width, slot, b->imm);
     b->next = c.n;
+    x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* INC and DEC replace the arithmetic flags except for CF, which flows
+   from CMP to SETcc. Both arithmetic instructions address the same word. */
+static void encode_partial(IndexedCase *b, unsigned n)
+{
+    indexed_operands(b, n / 2);
+    XCode c = x_init(b->code, sizeof b->code, NULL, 0);
+    XRM slot = xs(b->reg, b->index, b->scale, b->disp);
+    x_imm(&c, X_CMP, b->width, slot, b->imm);
+    b->next = c.n;
+    x_unary(&c, n & 1 ? X_DEC : X_INC, b->width, slot);
+    b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
     if (!x_link(&c)) abort();
     b->size = c.n;
