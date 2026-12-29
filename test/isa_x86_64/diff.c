@@ -1277,6 +1277,55 @@ static unsigned updated_selects(uint64_t base)
     return tested;
 }
 
+/* BTS leaves only the pre-update bit in CF for CMOVB/CMOVAE. Check
+   both the write and the read independently of the model, then compare
+   the full machine state after CMP has replaced the undefined flags. */
+static unsigned shifted_bits(uint64_t base)
+{
+    uint8_t data[PAGE], want[PAGE];
+    memset(data, 0x6b, PAGE);
+    unsigned tested = 0, taken[2] = {0};
+    for (unsigned i = 0; i < SHIFT_BIT_CASES; ++i) {
+        IndexedCase b;
+        encode_shift_bit(&b, i);
+        Sequence seq = {.n = b.size};
+        memcpy(seq.code, b.code, b.size);
+        seq.expected[0] = (b.shift == X_SHL ? SHL : b.shift == X_SHR ? SHR : SAR) + 1;
+        seq.expected[b.next] = BTS + 1;
+        seq.expected[b.move] = CMOVCC + 1;
+        seq.expected[b.compare] = CMP + 1;
+        initial.gpr[b.reg] = base + 512;
+        initial.gpr[b.index] = 19;
+        unsigned off = 512 + 19 * b.scale + b.disp;
+        uint64_t mask = UINT64_MAX >> (64 - b.width);
+        uint64_t bit = UINT64_C(1) << (b.bit % b.width);
+        unsigned n = b.count & (b.width == 64 ? 63 : 31);
+        for (unsigned inverse = 0; inverse < 2; ++inverse) {
+            uint64_t a = (UINT64_C(0xa50f6996a50f6996) ^ (inverse ? mask : 0)) & mask;
+            uint64_t z = a >> n;
+            if (b.shift == X_SHL) z = (a << n) & mask;
+            if (b.shift == X_SAR && (a >> (b.width - 1))) z = mask ^ ((a ^ mask) >> n);
+            unsigned take = !!(z & bit) ^ (b.cc & 1);
+            z |= bit;
+            uint64_t old = UINT64_C(0x769e08ab9315f2c4);
+            uint64_t selected = take ? (old & ~mask) | z : old;
+            if (b.width == 32) selected &= mask;
+            initial.gpr[R15] = old;
+            initial.gpr[RDX] = old;
+            initial.rflags = 0x202 | (inverse ? STATUS : 0);
+            memcpy(data + off, &a, b.width / 8);
+            memcpy(want, data, PAGE);
+            memcpy(want + off, &z, b.width / 8);
+            if (!check(0, &seq, data) || memcmp(arena, want, PAGE) ||
+                actual.gpr[R15] != selected) fail(tested, &seq, "shifted bit select");
+            taken[b.cc & 1] += take;
+            ++tested;
+        }
+    }
+    if (!taken[0] || !taken[1] || taken[0] + taken[1] != tested / 2) abort();
+    return tested;
+}
+
 static void differential(unsigned count)
 {
     uint64_t base = (uintptr_t)arena;
@@ -1329,7 +1378,10 @@ static void differential(unsigned count)
     if (partial != 2 * PARTIAL_CASES) abort();
     unsigned updated = updated_selects(base);
     if (updated != 2 * SELECT_CASES) abort();
-    extended += updates + partial + updated;
+    unsigned shifts = shifted_bits(base);
+    if (shifts != 2 * SHIFT_BIT_CASES) abort();
+    extended += updates + partial + updated + shifts;
+    printf("shifted_bit_sequences=%u\n", shifts);
     printf("updated_select_sequences=%u\n", updated);
     printf("partial_flag_sequences=%u\n", partial);
     printf("indexed_carries=%u\n", updates);

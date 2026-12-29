@@ -9,9 +9,11 @@
 enum { INDEXED_OPERANDS = 8 * 4 * 4 * 8 * 8 * 16, BRANCH_CASES = 2 * INDEXED_OPERANDS,
        CARRY_CASES = 2 * INDEXED_OPERANDS, PARTIAL_CASES = 2 * INDEXED_OPERANDS,
        SELECT_CASES = 3 * INDEXED_OPERANDS,
+       SHIFT_BIT_CASES = 8 * 4 * 3 * 8 * 9 * 8 * 3 * 2,
        FLAG_SLOT = 1024, FALLTHROUGH = 0x13572468 };
 typedef struct {
-    uint8_t code[32];
+    uint8_t code[40];
+    unsigned count, bit, shift, compare;
     unsigned reg, index, scale, width, cc, edge, next, move, size;
     int disp;
     int64_t imm;
@@ -101,6 +103,43 @@ static void encode_select(IndexedCase *b, unsigned n)
     x_cmov(&c, b->cc, b->width, n & 2 ? X_R15 : X_DX, slot);
     b->move = c.n;
     x_set(&c, b->cc, xs(b->reg, b->index, b->scale, b->disp + FLAG_SLOT));
+    if (!x_link(&c)) abort();
+    b->size = c.n;
+}
+
+/* Shift a SIB word and set one bit. The carry selects the updated
+   word through a different address form. The fixture ends exactly
+   two pages above the data base, including the final flag-defining CMP. */
+static void encode_shift_bit(IndexedCase *b, unsigned n)
+{
+    static const unsigned counts[] = {0,1,7,15,16,31,32,63,255};
+    static const unsigned bits[] = {0,1,7,15,16,31,63,255};
+    static const unsigned shifts[] = {X_SHL,X_SHR,X_SAR};
+    unsigned cc = 2 + n % 2;
+    n /= 2;
+    b->shift = shifts[n % 3];
+    n /= 3;
+    b->bit = bits[n % 8];
+    n /= 8;
+    b->count = counts[n % 9];
+    n /= 9;
+    /* Skip the byte group in each scale, and the immediate/cc axes. */
+    unsigned group = n / 8;
+    indexed_operands(b, ((group + 1 + group / 3) * 8 + n % 8) * 8 * 16);
+    b->cc = cc;
+    XFix fix;
+    XLabel end = {0};
+    XCode c = x_init(b->code, sizeof b->code, &fix, 1);
+    XRM slot = xs(b->reg, b->index, b->scale, b->disp);
+    int offset = 512 + 19 * (int)b->scale + b->disp;
+    x_shift(&c, b->shift, b->width, slot, b->count);
+    b->next = c.n;
+    x_bts(&c, b->width, slot, b->bit);
+    b->move = c.n;
+    x_cmov(&c, cc, b->width, X_R15, xip(&end, offset - 2 * PAGE));
+    b->compare = c.n;
+    x_alu(&c, X_CMP, 64, X_DX, xr(X_R15), 1);
+    x_bind(&c, &end);
     if (!x_link(&c)) abort();
     b->size = c.n;
 }
