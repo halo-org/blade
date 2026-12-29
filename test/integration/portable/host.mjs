@@ -91,6 +91,20 @@ for (const n of [0, 1, 255, 256, 257, 4095, 4096, 4097, 32767, 32768]) {
     }
 }
 
+// A filter invocation sees one block, not a streaming decoder. Split
+// across every byte of a scalar and try both fragments before the whole
+// block on the same instance, alternating the direction of adjacency.
+for (const hex of ['00c2807f', '41e0a08042', '41ed9fbf42', '41eda08042',
+                   '41f090808042', '41f48fbfbf42', '41f490808042', 'efbbbfc080']) {
+    const block = Buffer.from(hex, 'hex');
+    for (let cut = 0; cut <= block.length; ++cut) {
+        const left = block.subarray(0, cut), right = block.subarray(cut);
+        check(edge, dst - left.length, dst, 0x80, left, reference(left));
+        check(edge, dst + width, dst, 0xc2, right, reference(right));
+        check(edge, end - block.length, src, 0xff, block, reference(block));
+    }
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);

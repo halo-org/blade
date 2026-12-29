@@ -102,6 +102,25 @@ for (const sample of ['#1ab', '#BAD!', '#7Bf\n', '#a0B090', '#ffFfFf\n', '#12\r\
         simulate(input, src, dst, line, code);
     }
 }
+// Reuse the same tail slot without clearing it between increments.
+// A prefix that happens to be a valid short color must not inspect
+// stale bytes from the longer line immediately before it.
+for (const text of ['#0aF930', '#FACEdb', '#BAD!00', '#0012g7', '#AAABBB']) {
+    const data = Buffer.from(text + String.fromCharCode(10));
+    const src = bytes.length - data.length, dst = src - 8;
+    data.copy(bytes, src);
+    for (const n of [8, 4, 7, 3, 5, 0, 6, 1, 2, 8]) {
+        const prefix = data.subarray(0, n);
+        const line = Buffer.from(reference(prefix));
+        const code = Number(line[0] === 33);
+        const expected = Buffer.from(bytes.subarray(p));
+        line.copy(expected, dst - p);
+        assert.equal(run(src, n, dst), code);
+        assert.deepEqual(bytes.subarray(p), expected);
+        ++v8;
+        simulate(prefix, src, dst, line, code);
+    }
+}
 // Invalid ranges must trap before touching either input or output. The same
 // instance must still accept a line ending exactly at the memory boundary.
 let traps = 0;
