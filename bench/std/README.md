@@ -1115,3 +1115,33 @@ Independent Python references reproduce all 40 checksums. They apply
 reservations directly, search each window, enumerate row spans and
 traverse the trees recursively. Running the benchmarks does not require
 Python.
+
+## Spiral images and sample encodings
+
+Each row times 64 blocks. The last two numbers in the label give the
+block length and the encoding parameter. For images they give the
+height and width. The checksum folds a SHA-512 digest of each encoded
+block. Decoding checks are part of the timed operation.
+
+- `ysignal_coils` visits a rectangular image clockwise, one ring at a
+  time. The reader calculates each pixel's offset from its distance to
+  the nearest edge. Single rows and columns have no return leg.
+- `ysignal_holes` drops samples below a cutoff. A bitmap precedes the
+  remaining nonzero bytes. The reader checks that no padding bit names
+  an absent position and that it consumes exactly the stored bytes.
+- `ysignal_lifts` splits each pair into a base and a difference modulo
+  256. The base adds half the unsigned difference, rounded down, to the
+  first value. Each round acts only on the bases, including any unpaired
+  final value. The inverse visits the rounds in reverse order.
+- `ysignal_moves` encodes symbols as their current positions in an
+  alphabet of the given size. The encoder moves each symbol to the
+  front. The reader updates a table of positions instead, and checks
+  the symbol at each rank and the final order.
+- `ysignal_octets` packs fixed-width unsigned values, low bits first.
+  One input may finish two output bytes. The reader uses individual bit
+  offsets to check each value, including fields that cross byte boundaries.
+
+Independent Python checks use matrix rotation for the spiral, timestamps
+for the alphabet order and one integer for the packed bit stream. Both
+hashlib and libsodium verify the digests. Neither is needed to run the
+benchmarks.
