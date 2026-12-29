@@ -284,3 +284,44 @@ Independent Python calculations reproduce the 88 rows using `hashlib`,
 sets, ordered deadlines and a queue of serialized trace events. Protocol
 references use packed frame headers and expected state transitions. The
 benchmarks do not require Python at run time.
+
+## Wire formats and collections
+
+Each `workunit_` program checks its results in both timed and `--check`
+mode. The operation counts include the following work:
+
+- `workunit_btrees` counts range scans, reshape cycles and sparse lookups.
+  A cycle removes 96 of 128 entries, scans the remaining keys, reinserts
+  the removed keys in reverse order and scans the full tree again.
+- `workunit_cbor` counts items. It splits an encoded integer or byte
+  string just before the last byte and resumes the reader. Nested arrays
+  and maps check the 32-level depth limit and duplicate-key rejection.
+- `workunit_csv` counts fields. It resumes a reader at every output
+  capacity below 256 bytes and writes quoted fields with exact or short
+  buffers. The symbol cases try every byte between two letters.
+- `workunit_dns` counts pointer chains and questions. Each chain reads
+  the root and 17 successive compressed names. Questions exercise both
+  ends of the legal pointer range and all six incomplete prefixes.
+- `workunit_html` counts title attributes, two-part text writes and
+  nested documents. Resetting the output buffer between writes must
+  preserve the stack of open tags.
+- `workunit_keys` counts Ed25519 signing and verification round trips
+  and two-party X25519 exchanges. All key material is deterministic
+  test data, not suitable for use outside the benchmark.
+- `workunit_lists` counts S-expressions converted to JSON arrays. The
+  writer retries after a zero-capacity output window. A separate JSON
+  reader checks each array and each numeric or string token.
+- `workunit_lz` counts LZ77 blocks. It compresses every prefix through
+  512 bytes and a full 8,448-byte block. Constructed matches test all
+  lengths from 4 to 131 bytes, including overlapping copies.
+- `workunit_resp` counts RESP3 integers, maps and nested aggregates. It
+  checks split decimal input, length-prefixed binary values in maps,
+  and the depth limit on arrays and sets.
+- `workunit_websocket` counts mask operations, two-fragment binary
+  messages and control frames. The message cases compare partial writes
+  from clients and servers, including empty first or last fragments.
+
+Independent Python calculations reproduce all 84 checksums using sorted
+maps, byte strings, `csv`, `html`, `json`, wire-format encoders and a
+reference LZ77 encoder. The key cases use libsodium through Python's
+`ctypes`. Running these programs does not require Python or libsodium.
