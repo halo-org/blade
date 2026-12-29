@@ -1255,6 +1255,77 @@
     (trap s r 65 (wire "64 0 1073741765 0 0 0"))
     (return unit))
 
+  (fn wide-copies ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module Move (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (memory-copy out p n) (memory-copy 192 out n) (memory-copy 320 192 n) (return n)))\n"
+      count-mode)
+    (let image (load (path s arm-image)))
+    (need
+      (same (window image 220 8) (hex-bytes "234862f8034822f8"))
+      "descending indexed doubleword copy")
+    (need
+      (same (window image 268 8) (hex-bytes "238440f8038400f8"))
+      "post-index doubleword copy")
+    (let bytes "abcdefghijklmnop")
+    (output s (wire "64 0 65 0 320 0") (wire "0"))
+    (require s (same s.errors "50") "zero-trip copy after borrow")
+    (output s (join (wire "64 7 65 16 320 7") bytes) (join (wire "7") "abcdefg"))
+    (require s (same s.errors "134") "no wide access below eight bytes")
+    (output s (join (wire "64 8 65 16 320 8") bytes) (join (wire "8") "abcdefgh"))
+    (require s (same s.errors "62") "one unaligned doubleword without tail")
+    (output s (join (wire "65 9 64 16 320 9") bytes) (join (wire "9") "abcdefghi"))
+    (output s
+      (join (wire "64 15 65 16 320 15") bytes)
+      (join (wire "15") "abcdefghijklmno"))
+    (require s (same s.errors "146") "backward overlap with seven-byte tail")
+    (output s
+      (join (wire "65 15 64 16 320 15") bytes)
+      (join (wire "15") "abcdefghijklmno"))
+    (require s (same s.errors "146") "forward overlap with seven-byte tail")
+    (output s (join (wire "64 16 64 16 320 16") bytes) (join (wire "16") bytes))
+    (trap s r 65 (wire "1073741817 8 64 0 0 0"))
+    (trap s r 65 (wire "64 8 1073741817 0 0 0"))
+    (reject-words s r 220 "214862f8 23486278 235862f8 234862b8 234c62f8 03482278")
+    (reject-words s r 268 "218440f8 e38740f8 3f8440f8 238c40f8 234440f8 008400f8")
+    (return unit))
+
+  (fn fused-ops ((s (ref Launch)) (r (ref Score))) unit
+    (uses linux (write s r))
+    (bounds (stack 229376) (heap 268435456) (steps 18446744073709551615))
+
+    (guest s
+      "(module Scaled (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (return (+ p (* n out)))))\n"
+      count-mode)
+    (need
+      (same (window (load (path s arm-image)) 136 4) (hex-bytes "20210a1b"))
+      "MADD w0, w9, w10, w8")
+    (output s (wire "1 2 3 0 0 0") (wire "7"))
+    (require s (same s.errors "6") "fused multiply-add")
+    (output s (wire "9 4294967295 19 0 0 0") (wire "4294967286"))
+    (reject-words s r 136 "3f210a1b e0230a1b 20211f1b 20210a9b 20212a1b")
+    (guest s
+      "(module Classify (export run) (import) (linear-memory) (fn run ((p u32) (n u32) (out u32)) u32 (uses) (bounds (stack 128) (heap 0) (steps 65536)) (let end (+ p n)) (while (!= p end) (decreases (- end p)) (let c (load8 p 0)) (let mask (== (& (- c 87) 0xffffffef) 0)) (let first (| (== c 31) (<= (- c 17) 3))) (let group (| (<= (- c 46) 1) mask)) (let tag (| (== c 25) (<= (- c 36) 1))) (store8 out 0 (select 8 (| (select 2 first group) (<< tag 4)) (== c 4))) (set! p (+ p 1)) (set! out (+ out 1))) (return 19)))\n"
+      count-mode)
+    (let image (load (path s arm-image)))
+    (need (same (window image 132 4) (hex-bytes "ea41228b")) "fused output pointer")
+    (need
+      (same (window image 160 12) (hex-bytes "7f010d6ae213911ac8013037"))
+      "TST / CSEL / TBNZ before low predicates")
+    (let bytes (hex-bytes "001114191f24252e2f3a4057670480ff"))
+    (let wanted (join (wire "19") (hex-bytes "00010110011010020200000202080000")))
+    (output s (wire "1073741824 0 80 0 0 0") (wire "19"))
+    (require s (same s.errors "10") "empty split stream")
+    (output s (join (wire "64 16 80 16 80 16") bytes) wanted)
+    (require s
+      (same s.errors "285") "masked high tags 87 and 103 bypass low predicates")
+    (output s (join (wire "64 16 64 16 64 16") bytes) wanted)
+    (trap s r 65 (wire "1073741824 1 80 0 0 0"))
+    (reject-words s r 168 "df013037 c80130b7 c8013437 c801303f")
+    (return unit))
+
   (fn simulator ((s (ref Launch)) (r (ref Score))) unit
     (uses linux (write s r))
     (bounds (stack 262144) (heap 268435456) (steps 18446744073709551615))
@@ -1280,6 +1351,8 @@
     (logical-masks s r)
     (byte-streams s)
     (tag-streams s r)
+    (wide-copies s r)
+    (fused-ops s r)
     (bulk-tails s r)
     (byte-writeback s r)
     (negative-comparisons s r)
@@ -1597,7 +1670,7 @@
     (simulator s (ref rejected))
     (filters s (ref rejected))
     (checked s (ref rejected))
-    (need (== rejected.checks 351) "ARM64 negative controls")
+    (need (== rejected.checks 375) "ARM64 negative controls")
     (metric "arm64_checksums=" (workloads s))
     (metric " arm64_rejections=" rejected.checks)
     (let _ (write 1 "\n"))
