@@ -244,6 +244,42 @@ def check_diagnostics(compilers, work):
     print(f'native_cli_page_diagnostics={count}')
 
 
+def check_arity_spans(compilers, work):
+    # Changing the source order must not swap the call and declaration
+    # spans. Fuse the call head across a CRLF, vary both line numbers
+    # and check the full underline of each identifier independently.
+    library, client = work / 'arity ops.blade', work / 'arity call.blade'
+    out = work / 'arity output'
+    cases = 0
+    for n in (1, 7, 8, 9, 15, 16, 17, 31, 32, 33):
+        name = 'f' + 'x' * (n - 1)
+        lib_line, call_line = n + 1, 40 - n
+        library.write_text(f'(module Ops (export {name}) (import)' + '\r\n' * (lib_line - 1) +
+                           f'  (fn {name} ((x u64)) u64 (return x)))')
+        for count in (0, 2, 5):
+            client.write_text('(module Cli (export main) (import Ops) (fn main () u64 (return (' +
+                              '\r\n' * (call_line - 1) + '    ' + name + ' 1' * count + '))))')
+            errors = set()
+            for exe in compilers:
+                for order in ((library, client), (client, library)):
+                    p = checked(exe, 'build', *order, '-o', out, status=34, error=None)
+                    assert not p.stdout and not out.exists()
+                    errors.add(p.stderr)
+                    cases += 1
+            assert len(errors) == 1
+            lines = errors.pop().decode().splitlines()
+            assert lines[0] == (f"error[E034]: wrong number of arguments in call to '{name}': "
+                                f'expected 1, found {count}'), lines
+            assert lines[1] == f'  --> {client}:{call_line}:5'
+            assert f'  ::: {library}:{lib_line}:7' in lines
+            assert any(line.endswith('|     ' + '^' * n + ' mismatched argument count here')
+                       for line in lines), lines
+            assert any(line.endswith('|       ' + '-' * n + ' declaration expects a different count')
+                       for line in lines), lines
+    assert cases == 120
+    print(f'native_cli_arity_spans={cases}')
+
+
 def check_chain(compilers, library):
     # Put an adapter between the original caller and callee. Callers are
     # direct edges, but affected modules are a transitive, ordered subset.
@@ -575,6 +611,7 @@ def check_cli(cli):
         check_inspection(exe, library, client)
         check_edits(exe, library, client)
     check_diagnostics(compilers, work)
+    check_arity_spans(compilers, work)
     check_chain(compilers, library)
     check_diamond(cli, compilers, library)
     check_graphs(compilers, work)
