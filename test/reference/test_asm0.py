@@ -478,6 +478,45 @@ def signed_arithmetic(asm):
     assert run(program, b'') == b''
 
 
+def arithmetic_flags(asm):
+    # Compare carry and signed overflow before inspecting the result.
+    # For two-operand IMUL both flags indicate signed truncation; zero
+    # and sign are undefined, so only test them for ADD and SUB.
+    edges = (-2**63, -2**63 + 1, -2**32, -1, 0, 1, 2**32, 2**63 - 1)
+    mask = 2**64 - 1
+    lines = []
+    for dst, src in zip(REGS, reversed(REGS), strict=True):
+        if 'rsp' in (dst, src):
+            continue
+        for x in edges:
+            for y in edges:
+                for op, value in (('add', x + y), ('sub', x - y), ('imul', x * y)):
+                    overflow = not -2**63 <= value < 2**63
+                    low = value & mask
+                    carry = overflow
+                    if op == 'add':
+                        carry = (x & mask) + (y & mask) > mask
+                    elif op == 'sub':
+                        carry = (x & mask) < (y & mask)
+                    check = [f'mov {dst},{x} mov {src},{y} {op} {dst},{src}']
+                    if overflow:
+                        label = f'overflow_{len(lines)}'
+                        check.append(f'jo {label} jmp fail :{label}')
+                    else:
+                        check.append('jo fail')
+                    check.append('jae fail' if carry else 'jb fail')
+                    if op != 'imul':
+                        check.append('jne fail' if not low else 'je fail')
+                        check.append('jns fail' if low >> 63 else 'js fail')
+                    check.append(f'mov {src},{low:#x} cmp {dst},{src} jne fail')
+                    lines.append(' '.join(check))
+    assert len(lines) == 2688
+    source = '\n'.join(lines) + '\nmov rdi,0 jmp done :fail mov rdi,1 :done mov rax,60 syscall'
+    program = write_exe(asm.parent / 'flags', run(asm, source.encode()))
+    assert run(program, b'') == b''
+    print(f'asm0_native_flags={len(lines)}')
+
+
 def division_results(asm):
     # IDIV truncates toward zero. Check both output registers against
     # Python integers before multiplying back and adding the remainder.
@@ -576,6 +615,7 @@ if __name__ == '__main__':
         malformed_operands(assembler)
         boundaries(assembler)
         signed_arithmetic(assembler)
+        arithmetic_flags(assembler)
         division_results(assembler)
         shift_results(assembler)
         benchmark(assembler, fibonacci(assembler))

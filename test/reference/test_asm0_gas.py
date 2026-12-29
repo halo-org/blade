@@ -189,7 +189,7 @@ def alu_operands():
                         yield line, line
 
 
-def extreme_bytes():
+def extreme_displacements():
     # Hold the upper 24 bits at either signed endpoint. Even a low byte
     # that could stand alone as a short displacement must use disp32 here.
     for high in (-2**31, 2**31 - 256):
@@ -200,6 +200,9 @@ def extreme_bytes():
             for j, base in enumerate(REGS):
                 seed, gas = f'[{base}{disp:+#x}]', f'[{base}{disp:+}]'
                 for i, reg in enumerate(REGS):
+                    for op in ('mov', 'add', 'sub'):
+                        yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
+                        yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
                     yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
                     rex = 'rex ' if i < 4 and j < 8 else ''
                     yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
@@ -365,6 +368,25 @@ def arithmetic_chains():
             yield f'jmp {here}', f'{{disp32}} jmp {here}'
 
 
+def variable_cells():
+    # Forward and backward links cross changes in SIB, displacement size
+    # and implicit shift counts. Use the same target for Jcc and RIP but
+    # different instruction ends when resolving their displacements.
+    jumps = 'jo jb jae je jne jbe ja js jns jl jge jle jg'.split()
+    for k, disp in enumerate((-2**31, -129, -128, -1, 1, 127, 128, 2**31 - 1)):
+        for i, reg in enumerate(REGS):
+            for j, base in enumerate(REGS):
+                cell = 256 * k + 16 * i + j
+                target = f'cell_{2047 - cell}'
+                mem = f'[{base}{disp:+}]'
+                yield f':cell_{cell} add {reg},{mem}', f'cell_{cell}: add {reg},{mem}'
+                branch = f'{jumps[cell % len(jumps)]} {target}'
+                yield branch, '{disp32} ' + branch
+                yield f'sar {reg},{cell % 64}', f'sar {reg},{cell % 64}'
+                yield f'lea {base},{target}', f'lea {base},[rip+{target}]'
+                yield f'call cell_{cell ^ 3}', f'call cell_{cell ^ 3}'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -476,6 +498,16 @@ def outside_seed():
                 for disp in (-129, -128, 127, 128):
                     mem = f'[{base}+{index}*{scale}{disp:+}]'
                     yield f'mov {reg},{mem}' if disp < 0 else f'xor {mem},{reg}'
+                # Valid SIB addressing with one implicit operand or an
+                # extra immediate. Vary both register bank and width.
+                disp = (-129, -128, 127, 128)[(i + j + k) % 4]
+                mem = f'[{base}+{index}*{scale}{disp:+}]'
+                size = ('byte', 'word', 'dword', 'qword')[(i + k) % 4]
+                op = ('mul', 'div', 'imul', 'idiv')[(j + k) % 4]
+                yield f'{op} {size} ptr {mem}'
+                yield f'cmovne {reg},{mem}'
+                yield f'shrd {mem},{reg},cl'
+                yield f'imul {reg},{mem},{disp}'
 
 
 def rejected(asm):
@@ -496,7 +528,10 @@ def rejected(asm):
                  f'cmovne {reg},byte ptr [r12]', f'bt word ptr [{reg}],r15',
                  f'shr qword ptr [{reg}],dl', f'movzx {reg},qword ptr [r13]',
                  f'idiv {reg},127', f'imul {reg},dword ptr [r13],127',
-                 f'div qword ptr [{reg}+r9*3]', f'cmova {reg},r9d']
+                 f'div qword ptr [{reg}+r9*3]', f'cmova {reg},r9d',
+                 f'shrd {reg},r9,dl', f'cmovb {reg},word ptr [r13+r12*8]',
+                 f'imul {reg},byte ptr [r12],3', f'mul qword ptr [{reg}+r10*7]',
+                 f'lea {reg},[rip+r10*2]', f'mov {reg},[rip+r12]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -531,8 +566,8 @@ def differential(asm):
     assert sib == 404672, sib
     alu = cross_independent(asm, alu_operands())
     assert alu == 768832, alu
-    extreme = cross_independent(asm, extreme_bytes())
-    assert extreme == 260096, extreme
+    extreme = cross_independent(asm, extreme_displacements())
+    assert extreme == 1040384, extreme
     lanes = cross_independent(asm, move_lanes())
     assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
@@ -551,12 +586,15 @@ def differential(asm):
     assert shifts == 3072, shifts
     arithmetic = cross_check(asm, arithmetic_chains())
     assert arithmetic == 1536, arithmetic
+    variable = cross_check(asm, variable_cells())
+    assert variable == 10240, variable
+    relative = fixups + chains + nested + strided + shifts + arithmetic + variable
     unsupported, malformed = rejected(asm)
-    assert (unsupported, malformed) == (10832, 273)
+    assert (unsupported, malformed) == (14672, 315)
     total = len(batch) + 6 + extra + edges + disp8 + sib
     total += alu + extreme + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
-          f'{fixups + chains + nested + strided + shifts + arithmetic} branch, data and RIP-relative lines, '
+          f'{relative} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 
 
