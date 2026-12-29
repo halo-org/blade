@@ -279,5 +279,7 @@ int main(void) {
     bench_fileviews();
     bench_zipweights();
     bench_objectkeys();
+    bench_argviews();
+    bench_clocksteps();
     return fflush(stdout) != 0;
 }

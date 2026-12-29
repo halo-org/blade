@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,489 workloads in both Blade Dev and Release,
+The first command checks 1,521 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -145,6 +145,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [fileviews](fileviews.blade) | Memory file lookups with a final-byte mismatch, a shared zero byte and clipped reads at the path limit |
 | [zipweights](zipweights.blade) | Mixed-width dot products on staggered byte windows, split at every prefix and resumed with wrapping sums |
 | [objectkeys](objectkeys.blade) | Escaped JSON member names, missing comma and colon capacity, premature object closes and exact retries |
+| [argviews](argviews.blade) | Memory argument tables with empty and absent entries, overlapping sources and reused destination windows |
+| [clocksteps](clocksteps.blade) | Fake host and virtual clocks at different saturation limits, zero steps and the clock failure sentinel |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
