@@ -264,6 +264,21 @@ int main(int argc, char **argv) {
             p[2 * j + 2] = j == 7 ? ':' : hit | 128;
         }
     }
+    /* Exhaust two independent eight-lane hit masks, separated by
+       seven unclassified high bytes. At every alignment the second
+       mask starts one lane earlier in its word than the first. */
+    enum { split = gaps + patterns * 32 };
+    _Static_assert(split + 4095 + patterns * 32 <= size - block, "split masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + split + w * 32 + w % 8;
+        p[0] = '{';
+        for (unsigned j = 0; j < 8; ++j) {
+            p[j + 1] = (w >> j) & 1 ? hits[j] : 0;
+            p[j + 16] = (w >> (j + 8)) & 1 ? hits[j + 8] : 0;
+        }
+        for (unsigned j = 0; j < 7; ++j) p[j + 9] = hits[j] | 128;
+        p[24] = '}';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -350,6 +365,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {7, 15};
         feed(range, sizeof range);
         verify(align + gaps + w * 32 + 7, 17);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 8, 23};
+        feed(range, sizeof range);
+        verify(align + split + w * 32 + range[0], 25);
     }
     finish_cases();
 }

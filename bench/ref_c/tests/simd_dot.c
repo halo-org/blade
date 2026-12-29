@@ -279,5 +279,17 @@ int main(int argc, char **argv) {
             for (int j = 0; j < 4; ++j) a[start + j] = 0;
         }
     }
+    /* Add a half-ulp to an even or odd mantissa and cancel the
+       original in the same lane. A neighboring lane contributes one
+       after that cancellation, not before it. */
+    b[2] = b[middle + 2] = b[count - lanes + 2] = b[3] = 1;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[middle + 2] = a[3] = (float)sign;
+        for (int odd = 0; odd < 2; ++odd) {
+            a[2] = sign * (0x1p24f + 2 * odd);
+            a[count - lanes + 2] = -a[2];
+            exercise((float)(sign * (1 + 2 * odd)));
+        }
+    }
     finish_cases();
 }

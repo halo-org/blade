@@ -489,6 +489,31 @@ static void corners(clause *f) {
     }
 }
 
+/* Each triple fixes a different pair of private variables but
+   shares variable zero. Its three requested values must agree. */
+static void spokes(clause *f) {
+    for (int word = 0; word < 512; ++word) {
+        int rows[] = {word & 7, (word >> 3) & 7, word >> 6};
+        int n = 0;
+        for (int mask = 0; mask < 8; ++mask) {
+            for (int i = 0; i < 3; ++i) {
+                if (mask == rows[i]) continue;
+                clause c = forbid(mask, i == 2 ? variables - 1 : 2 * i + 2);
+                c.lit[1] += 4 * i;
+                f[n++] = c;
+            }
+        }
+        int possible = rows[0] % 2 == rows[1] % 2 && rows[1] % 2 == rows[2] % 2;
+        exercise(f, n, possible);
+        if (possible) {
+            const int *v = states[0].value;
+            check(v[0] + 2 * v[1] + 4 * v[2] == rows[0] &&
+                  v[0] + 2 * v[3] + 4 * v[4] == rows[1] &&
+                  v[0] + 2 * v[5] + 4 * v[variables - 1] == rows[2], "shared hub");
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -544,5 +569,6 @@ int main(int argc, char **argv) {
     shifted(f);
     sliding(f);
     corners(f);
+    spokes(f);
     finish_cases();
 }

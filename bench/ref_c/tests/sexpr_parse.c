@@ -432,5 +432,26 @@ int main(int argc, char **argv) {
                   "adjacent quoted spans");
         }
     }
+    /* A semicolon ends the atom without a separator. Skip an unmatched
+       quote and close in each comment, then resume at an empty list. */
+    const char part[] = "x;\")\n()";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof part - 1, start = size - n * width - 2;
+        memset(source + size - 1024, '\n', 1024);
+        source[start] = '(';
+        for (unsigned i = 0; i < n; ++i) memcpy(source + start + 1 + i * width, part, width);
+        source[size - 1] = ')';
+        exercise(1024);
+        check(used == 1 + 2 * n && ast[1].first == 2, "comment siblings");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned atom = 2 * i + 2;
+            check(ast[atom].end == start + i * width + 2 && ast[atom].next == atom + 1,
+                  "atom before comment");
+            node list = ast[atom + 1];
+            check(!list.first && list.end == start + (i + 1) * width + 1 &&
+                  list.start + 2 == list.end && list.next == (i + 1 == n ? 0 : atom + 2),
+                  "list after comment");
+        }
+    }
     finish_cases();
 }
