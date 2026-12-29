@@ -36,24 +36,28 @@
 
 ; One flat RX ELF segment. Positions include the 120-byte ELF header.
 (define image #f) (define pc 0) (define trap 0)
-; Keep the live image small during collection. A primitive write uses at
-; most eight bytes. Grow geometrically, with the same 4 MiB upper bound.
+; Keep the live image small during collection. Grow geometrically up
+; to 4 MiB. A primitive store takes up to eight bytes. Short templates
+; can take three more for the full prologue. Longer sequences use
+; copy-code directly.
 (define limit (- 1048576 8))
+(define code-limit (- limit 3))
 (define grow (lambda (n)
   (if (> (+ pc n) (length image))
     (if (= (length image) 4194304) (error "image too large")
       (let ((next (make-bytes (* 2 (length image)))))
         (bytes-copy! next 0 image) (set! image next)
-        (set! limit (- (length next) 8)) (grow n))) nil)))
+        (set! limit (- (length next) 8)) (set! code-limit (- limit 3)) (grow n))) nil)))
 ; Keep the fast store in tail position. A separate growth check would
 ; make Lisp0 load and discard a result even when the write fits.
 (define slow-le (lambda (n width) (grow width) (set! pc (store-le! image pc n width))))
 (define le (lambda (n width)
   (if (> pc limit) (slow-le n width) (set! pc (store-le! image pc n width)))))
 (define byte (lambda (n) (if (> pc limit) (slow-le n 1) (set! pc (store-le! image pc n 1)))))
-(define emit (lambda (xs) (each byte xs)))
+(define copy-code (lambda (s) (grow (length s)) (set! pc (bytes-copy! image pc s))))
+(define code (lambda (s)
+  (if (> pc code-limit) (copy-code s) (set! pc (bytes-copy! image pc s)))))
 (define dword (lambda (n) (if (> pc limit) (slow-le n 4) (set! pc (store-le! image pc n 4)))))
-(define hole (lambda () (dword 0) (- pc 4)))
 (define patch (lambda (pos n) (store-le! image pos n 4)))
 ; Record the end PC of each rel32 instruction, the base of its
 ; displacement. A pending jump holds this PC, or (target . end) when
@@ -154,9 +158,11 @@
 (define wide (lambda (words)
   (le 0xb848 2) (dword (cdr words)) (dword (car words)) 'literal))
 (define header (lambda ()
-  (emit '(127 69 76 70 2 1 1 0)) (le 0 8)
-  (emit '(2 0 62 0 1 0 0 0)) (le 0x400078 8) (le 64 8) (le 0 8) (dword 0)
-  (emit '(64 0 56 0 1 0 0 0 0 0 0 0)) (dword 1) (dword 5) (le 0 8)
+  ; ELF64 ident, executable type, x86-64 machine and version.
+  (le 0x010102464c457f 8) (le 0 8) (le 0x1003e0002 8) (le 0x400078 8) (le 64 8)
+  (le 0 8) (dword 0)
+  (le 0x000100380040 8) (dword 0) ; 64-byte header, one 56-byte program header
+  (le 0x500000001 8) (le 0 8) ; PT_LOAD, RX
   (le 0x400000 8) (le 0x400000 8) (le 0 8) (le 0 8) (le 4096 8)))
 
 ; Private names shadow imports. Exports also support Module.name.
@@ -1158,21 +1164,24 @@
 ; The two-argument I/O forms take their byte count from a slice or array.
 (define syscalls '((read 0 3) (write 1 3) (openat 257 4) (close 3 1)
   (mmap 9 6) (munmap 11 2) (exit_group 231 1) (exit-group 231 1)))
-(define sys (lambda (nr) (byte 0xb8) (dword nr) (le 0x050f 2)))
+; mov eax,nr and syscall
+(define sys (lambda (nr) (le (+ 0x050f00000000b8 (* nr 256)) 7)))
 (define sys-args (lambda (xs regs)
   (if (null? xs) nil
     (begin (pointer (spilled (car xs))) (byte 0x50)
-      (sys-args (cdr xs) (cdr regs)) (emit (car regs))))))
+      (sys-args (cdr xs) (cdr regs)) (code (car regs))))))
 (define mapping (lambda (size)
   (expr size)
-  (emit '(0x48 0x89 0xc6 0x31 0xff 0xba 3 0 0 0 0x41 0xba 34 0 0 0
-          0x49 0xc7 0xc0 255 255 255 255 0x45 0x31 0xc9))
+  ; Anonymous private mapping. Pass length in RSI and request read/write.
+  (copy-code
+    "\x48\x89\xc6\x31\xff\xba\x03\x00\x00\x00\x41\xba\x22\x00\x00\x00\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9")
   (sys 9)
-  (emit '(0x48 0x89 0xf2 0x48 0x85 0xc0 0x79 4 0x31 0xc0 0x31 0xd2))
+  ; Keep the length on success or return an empty descriptor on error.
+  (copy-code "\x48\x89\xf2\x48\x85\xc0\x79\x04\x31\xc0\x31\xd2")
   (descriptor 'u8)))
 (define syscall (lambda (op args n nr arity)
   (if (= n arity)
-    (begin (sys-args args '((0x5f) (0x5e) (0x5a) (0x41 0x5a) (0x41 0x58) (0x41 0x59))) (sys nr) 'i64)
+    (begin (sys-args args '("\x5f" "\x5e" "\x5a" "\x41\x5a" "\x41\x58" "\x41\x59")) (sys nr) 'i64)
     (if (if (= n 2) (assq op '((read) (write))) #f)
       (begin (expr (car args)) (byte 0x50) (byte-count (unpack (spilled (second args))))
         (le 0x5fc68948 4) (sys nr) 'i64)
@@ -1185,8 +1194,8 @@
 (install '(argv) (lambda (x)
   (expr (second x))
   (le 0x073b49 3) (guard 0x83) ; argc at [r15]
-  (emit '(0x49 0x8b 0x44 0xc7 8 0x48 0xc7 0xc2 255 255 255 255
-          0x48 255 0xc2 0x80 0x3c 0x10 0 0x75 0xf7))
+  ; Load argv[index] and count bytes before the first NUL.
+  (copy-code "\x49\x8b\x44\xc7\x08\x48\xc7\xc2\xff\xff\xff\xff\x48\xff\xc2\x80\x3c\x10\x00\x75\xf7")
   (descriptor 'u8)))
 
 ; Reuse field offsets and array scales for arithmetic immediates.
@@ -1500,7 +1509,8 @@
   (set-car! item pc) (check-params env) (cleanup (car d))
   (set! d (cdr (cdr d))) ; skip the function head and name
   (set! result-type (car (cdr d)))
-  (le 0xec8148e5894855 7) (emit-body (cdr d) (hole))))
+  ; push rbp, mov rbp,rsp, sub rsp,imm32. Patch the final four bytes.
+  (code "\x55\x48\x89\xe5\x48\x81\xec\x00\x00\x00\x00") (emit-body (cdr d) (- pc 4))))
 (define function (lambda (item) (emit-function item (cdr item))))
 (define startup (lambda ()
   (if (not entry) (error "missing main") nil)
@@ -1508,7 +1518,7 @@
   (let ((arity (count (third (cdr entry)))))
     (if (> arity 2) (error "main arity") nil)
     (if (= arity 1) (le 0x50c8ff48078b49 7) nil) ; argc - 1
-    (if (= arity 2) (emit '(0x41 255 0x37 0x49 0x8d 0x47 8 0x50)) nil))
+    (if (= arity 2) (copy-code "\x41\xff\x37\x49\x8d\x47\x08\x50") nil))
   (le 0xe8 5) (set! calls (cons pc (cons entry calls))) (le 0xc789 2) (sys 231)
   (set! trap pc) (set! trap-target (cons pc nil))
   (byte 0xbf) (dword 255) (sys 231)))
