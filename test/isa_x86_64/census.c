@@ -279,6 +279,7 @@ static void indexed_instruction(IndexedCase *b, unsigned start, unsigned end,
         assert(d.cc == b->cc && d.bits == 8 && d.sib);
         assert(d.displacement == (uint64_t)(b->disp + FLAG_SLOT));
     } else if (op != MOV) {
+        if (op == CMOVCC) assert(d.cc == b->cc);
         assert(d.bits == b->width && d.sib && d.displacement == (uint64_t)b->disp);
     }
     for (unsigned k = 0; k < d.length; ++k) {
@@ -312,6 +313,13 @@ static void indexed_stream(FILE *out)
         indexed_instruction(&b, b.move, b.size, SETCC);
         assert(fwrite(b.code, 1, b.size, out) == b.size);
     }
+    for (unsigned i = 0; i < SELECT_CASES; ++i) {
+        encode_select(&b, i);
+        indexed_instruction(&b, 0, b.next, i & 1 ? SUB : ADD);
+        indexed_instruction(&b, b.next, b.move, CMOVCC);
+        indexed_instruction(&b, b.move, b.size, SETCC);
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
 }
 
 /* Check sign extension as printed by objdump, not just immediate width.
@@ -338,7 +346,8 @@ static void compare(const char *path, const char *listing)
 {
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
-    static uint8_t flat[LIMIT + (BRANCH_CASES + CARRY_CASES) * sizeof(((IndexedCase *)0)->code)];
+    enum { templates = BRANCH_CASES + CARRY_CASES + PARTIAL_CASES + SELECT_CASES };
+    static uint8_t flat[LIMIT + templates * sizeof(((IndexedCase *)0)->code)];
     unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
     unsigned addresses = 0, immediates = 0;
@@ -361,7 +370,8 @@ static void compare(const char *path, const char *listing)
                 fprintf(stderr, "address mismatch at flat offset %#x: %s", pc, line);
                 exit(1);
             }
-            if ((d.op == CMP || d.op == ADC || d.op == SBB) && d.sib)
+            if (d.sib && (d.op == CMP || d.op == ADC || d.op == SBB ||
+                          d.op == ADD || d.op == SUB))
                 immediates += immediate(flat + pc, d, line);
             ++addresses;
         }
@@ -401,12 +411,14 @@ int main(int argc, char **argv)
     assert(span127 && span128);
     unsigned original = instructions;
     indexed_stream(out);
-    assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES + 3 * PARTIAL_CASES);
+    assert(instructions == original + 3 * BRANCH_CASES + 2 * CARRY_CASES +
+                           3 * PARTIAL_CASES + 3 * SELECT_CASES);
     assert(!fclose(out));
     unsigned families = 0, rex = 0, longest = 0;
     for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
     for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
     for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("updated_select_templates=%u\n", SELECT_CASES);
     printf("partial_flag_templates=%u\n", PARTIAL_CASES);
     printf("carry_templates=%u\n", CARRY_CASES);
     printf("image_instructions=%u branch_templates=%u\n", original, BRANCH_CASES);
