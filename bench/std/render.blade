@@ -1,0 +1,219 @@
+(module RenderBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Config Html Sexpr)
+
+  (fn mix ((hash u64) (x u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ hash x) 1099511628211))
+
+  (fn canonical () u64
+    (bounds (stack 5216) (heap 0) (steps 44602276323374))
+
+    (let (mut entries) (type (array ConfigEntry 4)))
+    (let (mut pool) (type (array u8 128)))
+    (let (mut t) (type ConfigTable (config-init entries pool)))
+    (let (mut out) (type (array u8 128)))
+    (let source "# settings\n[server]\nport = 443\nflag = true\n[log]\nlevel = -2\n")
+    (let expected "[server]\nport=443\nflag=true\n[log]\nlevel=-2")
+    (let (mut h) (type u64 1))
+    (for i 0 4096
+      (assert (== (config-parse (ref t) source) 0))
+      (let n (config-write (ref t) out))
+      (assert (equal-bytes (window out 0 n) expected))
+      (assert (== (config-parse (ref t) (window out 0 n)) 0))
+      (assert (== (config-find (ref t) "log" "level") 2))
+      (assert (== (at entries 0 bits) 443))
+      (assert (== (at entries 1 bits) 1))
+      (assert (== (at entries 2 bits) 0xfffffffffffffffe))
+      (set! h (mix h (at out (% i n)))))
+
+    h)
+
+  (fn recover () u64
+    (bounds (stack 1392) (heap 0) (steps 44387805974563))
+
+    (let (mut entries) (type (array ConfigEntry 4)))
+    (let (mut pool) (type (array u8 128)))
+    (let (mut t) (type ConfigTable (config-init entries pool)))
+    (let (mut h) (type u64 1))
+    (for i 0 4096
+      (let bad (config-parse (ref t) "[node]\nid=41\nid=42"))
+      (assert (== bad 2))
+      (let empty (config-usage (ref t)))
+      (assert (and (== empty.entries 0) (== empty.text-bytes 0)))
+      (assert (== (config-parse (ref t) "[node]\nid=41\n[peer]\nid=42") 0))
+      (let pos (config-find (ref t) (select (== (% i 2) 0) "node" "peer") "id"))
+      (assert (== pos (% i 2)))
+      (assert (== (at entries pos bits) (+ pos 41)))
+      (set! h (mix (mix h bad) (at entries pos bits))))
+
+    h)
+
+  (fn link () u64
+    (bounds (stack 1856) (heap 0) (steps 11140803991603))
+
+    (let (mut entries) (type (array ConfigEntry 4)))
+    (let (mut pool) (type (array u8 128)))
+    (let (mut t) (type ConfigTable (config-init entries pool)))
+    (let (mut attrs) (type (array HtmlAttr 1)))
+    (let (mut out) (type (array u8 128)))
+    (let src "[link]\nurl=\"https://example.org/?a=1&b=2\"\nlabel=\"<next> & back\"")
+    (let expected
+      "<a href=\"https://example.org/?a=1&amp;b=2\">&lt;next&gt; &amp; back</a>")
+    (let (mut h) (type u64 1))
+    (for i 0 2048
+      (assert (== (config-parse (ref t) src) 0))
+      (let url (config-find (ref t) "link" "url"))
+      (let label (config-find (ref t) "link" "label"))
+      (assert (and (== url 0) (== label 1)))
+      (set! (at attrs 0) (HtmlAttr "href" (at entries url text)))
+      (let (mut w) (type HtmlWriter (html-writer false 0)))
+      (let a (html-open (ref w) out "a" attrs))
+      (let b (html-text (ref w) out (at entries label text)))
+      (let c (html-close (ref w) out "a"))
+      (assert (and (== a.status HtmlStatus.Ok) (== b.status HtmlStatus.Ok)))
+      (assert (== c.status HtmlStatus.Ok))
+      (assert (equal-bytes (window out 0 c.used) expected))
+      (set! h (mix h (at out (% i c.used)))))
+
+    h)
+
+  (fn quoted () u64
+    (bounds (stack 712) (heap 0) (steps 604965953559))
+
+    (let src "\"A < B & C > D\"")
+    (let expected "A &lt; B &amp; C &gt; D")
+    (let (mut out) (type (array u8 32)))
+    (let (mut h) (type u64 1))
+    (for i 0 8192
+      (let (mut r) (type SexprReader (sexpr-reader 4 0)))
+      (let (mut e) (type SexprEvent))
+      (let split (% i (+ 1 (len src))))
+      (let start (sexpr-next (mut-ref r) (window src 0 split) false (mut-ref e)))
+      (assert (== start SexprKind.More))
+      (let p (sexpr-position (ref r)))
+      (assert (== p.offset split))
+      (let end
+        (sexpr-next
+          (mut-ref r)
+          (window src split (- (len src) split)) true
+          (mut-ref e)))
+      (assert (== end SexprKind.String))
+      (assert (and (== e.begin 0) (== e.end (len src))))
+      (let (mut w) (type HtmlWriter (html-writer false 0)))
+      (let body (html-text (mut-ref w) out (window src (+ e.begin 1) (- e.end 2))))
+      (assert (== body.status HtmlStatus.Ok))
+      (assert (equal-bytes (window out 0 body.used) expected))
+      (assert (== (sexpr-next (mut-ref r) "" true (mut-ref e)) SexprKind.Done))
+      (set! h (mix (mix h p.offset) (at out (% i body.used)))))
+
+    h)
+
+  (fn depth-limit () u64
+    (bounds (stack 416) (heap 0) (steps 2558506700833))
+
+    (let src "((((((((entry))))))))")
+    (let (mut h) (type u64 1))
+    (let (mut r) (type SexprReader (sexpr-reader 8 0)))
+    (let (mut e) (type SexprEvent))
+    (for i 0 4096
+      (let limit (+ 1 (% i 7)))
+      (sexpr-init (mut-ref r) limit)
+      (for j 0 8
+        (when (< j limit)
+          (let v
+            (sexpr-next (mut-ref r) (window src j (- (len src) j)) true (mut-ref e)))
+          (assert (and (== v SexprKind.Open) (== e.depth j)))))
+
+      (let v
+        (sexpr-next
+          (mut-ref r)
+          (window src limit (- (len src) limit)) true
+          (mut-ref e)))
+      (assert (== v SexprKind.TooDeep))
+      (let p (sexpr-position (ref r)))
+      (assert (== p.depth limit))
+      (sexpr-init (mut-ref r) 8)
+      (let (mut pos) (type u64 0))
+      (for j 0 17
+        (let kind
+          (sexpr-next (mut-ref r) (window src pos (- (len src) pos)) true (mut-ref e)))
+        (let want
+          (select
+            (< j 8) SexprKind.Open
+            (select (== j 8) SexprKind.Atom SexprKind.Close)))
+        (assert (== kind want))
+        (assert (== e.depth (select (<= j 8) j (- 16 j))))
+        (set! pos e.end))
+
+      (assert (== pos (len src)))
+      (assert (== (sexpr-next (mut-ref r) "" true (mut-ref e)) SexprKind.Done))
+      (set! h (mix (mix h p.depth) pos)))
+
+    h)
+
+  (fn exact-fit () u64
+    (bounds (stack 1496) (heap 0) (steps 80417019935))
+
+    (let (mut out) (type (array u8 64)))
+    (let (mut attrs) (type (array HtmlAttr 1)))
+    (set! (at attrs 0) (HtmlAttr "title" "A \"quote\" & B"))
+    (let expected "<span title=\"A &quot;quote&quot; &amp; B\">&lt;1&gt;</span>")
+    (let (mut h) (type u64 1))
+    (for i 0 2048
+      (let (mut w) (type HtmlWriter (html-writer true 0)))
+      (let a (html-open (ref w) out "span" attrs))
+      (let b (html-text (ref w) out "<1>"))
+      (let c (html-close (ref w) out "span"))
+      (assert (and (== a.status HtmlStatus.Ok) (== b.status HtmlStatus.Ok)))
+      (assert (and (== c.status HtmlStatus.Ok) (== c.used (len expected))))
+      (html-init (ref w) false)
+      (let start (html-open (ref w) out "span" attrs))
+      (let content (html-text (ref w) out "<1>"))
+      (assert (and (== start.used a.used) (== content.used b.used)))
+      (let short (html-close (ref w) (window out 0 (- c.used 1)) "span"))
+      (assert (and (== short.status HtmlStatus.Capacity) (== short.required c.used)))
+      (let retry (html-close (ref w) (window out 0 short.required) "span"))
+      (assert (== retry.status HtmlStatus.Ok))
+      (let end (html-finish (ref w)))
+      (assert (== end.status HtmlStatus.Ok))
+      (assert (equal-bytes (window out 0 end.used) expected))
+      (set! h (mix (mix h short.used) (at out (% i end.used)))))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 5272) (heap 0) (steps 112419979987789))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "config-canonical" 4096 (linux-ns) (canonical) 0xb5a7b15646cbfc6e)
+    (measure "config-recover" 4096 (linux-ns) (recover) 0xcd0be9474fe4e001)
+    (measure "config-link" 2048 (linux-ns) (link) 0x441ab2a3692b0fad)
+    (measure "sexpr-quoted" 8192 (linux-ns) (quoted) 0x776168142024626c)
+    (measure "sexpr-depth-limit" 4096 (linux-ns) (depth-limit) 0x6b236785bd3b07a4)
+    (measure "html-exact-fit" 2048 (linux-ns) (exact-fit) 0xe99003b2143b6f21)
+    0))

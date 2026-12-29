@@ -1,0 +1,215 @@
+(module RecordsBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Hmac Hkdf Kdf Blake2s X25519 ChaCha20 AeadStream)
+
+  (fn mix ((hash u64) (x u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ hash x) 1099511628211))
+
+  (const Master (slice u8) "0123456789abcdef0123456789abcdef")
+
+  (const Peer (slice u8) "fedcba9876543210fedcba9876543210")
+
+  (fn absorb ((hash u64) (bytes (slice u8))) u64
+    (uses (read bytes))
+    (bounds (stack 88) (heap 0) (steps 5340))
+
+    (let (mut h) (type u64 hash))
+    (let n (len bytes))
+    (assert (<= n 280))
+    (for i 0 n
+      (set! h (mix h (at bytes i))))
+
+    h)
+
+  (fn derive ((salt (slice u8)) (out (mut-slice u8))) bool
+    (ct)
+    (uses (read salt) (write out))
+    (bounds (stack 2312) (heap 0) (steps 99075835002884))
+
+    (return (pbkdf2-hmac-sha256 "benchmark" salt 64 out)))
+
+  (fn sample ((data (mut-slice u8))) bool
+    (ct)
+    (uses (write data))
+    (bounds (stack 960) (heap 0) (steps 36339718291543))
+
+    (let (mut zeros) (type (array u8 256)))
+    (return (chacha20-xor Peer 1 "record-input" zeros data)))
+
+  (fn ledger () u64
+    (bounds (stack 824) (heap 0) (steps 63833247078877206))
+
+    (let (mut h) (type u64 1))
+    (let (mut block) (type (array u8 96)))
+    (let (mut tag) (type (array u8 32)))
+    (for i 0 2048
+      (for j 0 32
+        (set! (at block j) (at tag j)))
+
+      (for j 0 64
+        (set! (at block (+ 32 j)) (u8 (+ i j))))
+
+      (assert (blake2s Master block tag))
+      (set! h (absorb h tag)))
+
+    h)
+
+  (fn agree () u64
+    (bounds (stack 3168) (heap 0) (steps 1936960373))
+
+    (let (mut h) (type u64 1))
+    (let (mut scalar) (type (array u8 32)))
+    (let (mut a) (type (array u8 32)))
+    (let (mut b) (type (array u8 32)))
+    (let (mut x) (type (array u8 32)))
+    (let (mut y) (type (array u8 32)))
+    (let (mut keys) (type (array u8 64)))
+    (x25519-base Peer b)
+    (for i 0 8
+      (assert (hkdf-sha256 Peer Master (window Master 0 (+ 1 i)) scalar))
+      (x25519-base scalar a)
+      (x25519 scalar b x)
+      (x25519 Peer a y)
+      (assert (equal-bytes x y))
+      (assert (hkdf-sha256 a x "keys" keys))
+      (set! h (absorb h keys)))
+
+    h)
+
+  (fn directions () u64
+    (bounds (stack 3256) (heap 0) (steps 302757412033800736))
+
+    (let (mut h) (type u64 1))
+    (let (mut keys) (type (array u8 128)))
+    (let (mut send) (type (array u8 64)))
+    (let (mut receive) (type (array u8 64)))
+    (let (mut context) (type (array u8 2)))
+    (for i 0 512
+      (set! (at context 0) (u8 i))
+      (set! (at context 1) (u8 (>> i 8)))
+      (assert (hkdf-sha512 Master Peer context keys))
+      (assert (hmac-sha512 (window keys 0 64) "request" send))
+      (assert (hmac-sha512 (window keys 64 64) send receive))
+      (set! h (absorb (absorb h send) receive)))
+
+    h)
+
+  (fn derive-mac () u64
+    (bounds (stack 2536) (heap 0) (steps 1585214403035014))
+
+    (let (mut h) (type u64 1))
+    (let (mut key) (type (array u8 48)))
+    (let (mut tag) (type (array u8 32)))
+    (for i 0 16
+      (assert (derive (window Peer 0 (+ i 16)) key))
+      (hmac-sha256 key "manifest" tag)
+      (assert (== (hmac-verify key "manifest" tag) 1))
+      (set! h (absorb h tag)))
+
+    h)
+
+  (fn chunk-tags () u64
+    (bounds (stack 1544) (heap 0) (steps 31916690283965984))
+
+    (let (mut h) (type u64 1))
+    (let (mut chunk) (type (array u8 256)))
+    (let (mut digest) (type (array u8 32)))
+    (let (mut tag) (type (array u8 32)))
+    (for j 0 256
+      (set! (at chunk j) (u8 j)))
+
+    (for i 0 1024
+      (let n (% i 257))
+      (assert (blake2s "" (window chunk 0 n) digest))
+      (hmac-sha256 Master digest tag)
+      (assert (== (hmac-verify-128 Master digest (window tag 0 16)) 1))
+      (set! h (absorb h (window tag 0 16))))
+
+    h)
+
+  (fn batch () u64
+    (bounds (stack 3320) (heap 0) (steps 74481480816775991))
+
+    (let (mut h) (type u64 1))
+    (let (mut tx) (type (array u8 45)))
+    (let (mut rx) (type (array u8 45)))
+    (let (mut input) (type (array u8 256)))
+    (let (mut output) (type (array u8 256)))
+    (let (mut wire) (type (array u8 280)))
+    (assert (sample input))
+    (assert (stream-init tx Master Peer true))
+    (assert (stream-init rx Master Peer false))
+    (for i 0 514
+      (let n (% (* i 127) 257))
+      (let size (+ n 24))
+      (assert (stream-seal tx (window input 0 n) (== i 513) (window wire 0 size)))
+      (assert (stream-open rx (window wire 0 size) (window output 0 n)))
+      (assert (equal-bytes (window input 0 n) (window output 0 n)))
+      (set! h (absorb h (window wire 0 size))))
+
+    (assert (stream-finish tx))
+    (assert (stream-finish rx))
+    h)
+
+  (fn rekey () u64
+    (bounds (stack 2624) (heap 0) (steps 18538893284788901))
+
+    (let (mut h) (type u64 1))
+    (let (mut tx) (type (array u8 45)))
+    (let (mut rx) (type (array u8 45)))
+    (let (mut salt) (type (array u8 32)))
+    (let (mut wire) (type (array u8 56)))
+    (let (mut output) (type (array u8 32)))
+    (for i 0 128
+      (set! (at salt 0) (u8 i))
+      (assert (stream-init tx Master salt true))
+      (assert (stream-init rx Master salt false))
+      (assert (stream-seal tx Peer true wire))
+      (assert (stream-open rx wire output))
+      (assert (equal-bytes Peer output))
+      (assert (stream-finish tx))
+      (assert (stream-finish rx))
+      (for j 0 45
+        (assert (and (== (at tx j) 0) (== (at rx j) 0))))
+
+      (set! h (absorb h wire)))
+
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 3376) (heap 0) (steps 493123492575751504))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "blake2s-ledger" 2048 (linux-ns) (ledger) 0x7bdae7eca4ec48ba)
+    (measure "x25519-agree" 8 (linux-ns) (agree) 0x9c3e5062c819ff71)
+    (measure "hkdf-directions" 512 (linux-ns) (directions) 0x2c5a6a30f8b9a85a)
+    (measure "pbkdf2-derive-mac" 16 (linux-ns) (derive-mac) 0x9967d9f4b27a812e)
+    (measure "hmac-chunk-tags" 1024 (linux-ns) (chunk-tags) 0x60aaff489825daed)
+    (measure "stream-batch" 514 (linux-ns) (batch) 0x5c57c9bc35e55e57)
+    (measure "stream-rekey" 128 (linux-ns) (rekey) 0x1f14aef21877e5c3)
+    0))

@@ -1,0 +1,195 @@
+(module StreamsBench
+  (export main)
+  (import NativeHost Host FdIo Bytes Buffered Frames Reactor)
+
+  (fn mix ((hash u64) (x u64)) u64
+    (bounds (stack 24) (heap 0) (steps 7))
+
+    (* (^ hash x) 1099511628211))
+
+  (fn decimal () u64
+    (bounds (stack 464) (heap 0) (steps 3097255982))
+
+    (let (mut buf) (type (array u8 7)))
+    (let (mut w) (type BufferedWriter (writer 7)))
+    (let (mut h) (type u64 1))
+    (for i 0 8192
+      (let value (- 0xffffffffffffffff i))
+      (let (mut check) (type u64 0))
+      (for part 0 3
+        (let p (write-u64-dec (mut-ref w) buf value (* part 7)))
+        (let n (u64 (pending-count (ref w))))
+        (assert (== n (select (== part 2) 6 7)))
+        (assert (== p.next (+ (* part 7) n)))
+        (assert (== p.complete (== part 2)))
+        (assert (<= n 7))
+        (for j 0 n
+          (let c (at buf j))
+          (assert (and (>= c 48) (<= c 57)))
+          (set! check (+ (* check 10) (- c 48)))
+          (set! h (mix h c)))
+
+        (assert (consume-output (mut-ref w) buf n)))
+
+      (assert (== check value)))
+
+    h)
+
+  (fn compact () u64
+    (bounds (stack 312) (heap 0) (steps 102665814065))
+
+    (let (mut buf) (type (array u8 16)))
+    (let (mut w) (type BufferedWriter (writer 16)))
+    (let text "0123456789abcdefghijklmnopqrstuv")
+    (let (mut h) (type u64 1))
+    (for i 0 32768
+      (let first (+ 1 (% i 15)))
+      (assert (== (write-slice (mut-ref w) buf text) 16))
+      (assert (not (write-byte (mut-ref w) buf 0)))
+      (assert (consume-output (mut-ref w) buf first))
+      (assert (== (write-slice (mut-ref w) buf (window text 16 16)) first))
+      (assert (equal-bytes buf (window text first 16)))
+      (set! h (mix (mix h (at buf 0)) (at buf 15)))
+      (assert (consume-output (mut-ref w) buf 16)))
+
+    h)
+
+  (fn split-lines () u64
+    (bounds (stack 472) (heap 0) (steps 61747707953))
+
+    (let data "id:127\naccepted\n")
+    (let (mut buf) (type (array u8 16)))
+    (let (mut r) (type BufferedReader (reader 16)))
+    (let (mut h) (type u64 1))
+    (for i 0 16384
+      (assert (commit-input (mut-ref r) data 16))
+      (let first (+ 1 (% i 6)))
+      (let a (read-line (mut-ref r) data (window buf 0 first)))
+      (assert (and (== a.stop ReadStop.Full) (== a.count first)))
+      (assert (not (commit-input (mut-ref r) data 16)))
+      (let b (read-line (mut-ref r) data (window buf first (- 16 first))))
+      (assert (and (== b.stop ReadStop.Delimiter) (== b.count (- 7 first))))
+      (let c (read-until (mut-ref r) data (window buf 7 9) 10))
+      (assert (and (== c.stop ReadStop.Delimiter) (== c.count 9)))
+      (assert (== (read-byte (mut-ref r) data) NoByte))
+      (assert (equal-bytes buf data))
+      (set! h (mix (mix h b.count) (at buf first))))
+
+    h)
+
+  (fn backpressure () u64
+    (bounds (stack 568) (heap 0) (steps 300941329))
+
+    (let (mut h) (type u64 1))
+    (let (mut wire) (type (array u8 64)))
+    (for i 0 16384
+      (let (mut s) (type FrameState))
+      (let n (+ 1 (% i 63)))
+      (let split (+ 1 (% (* 17 i) n)))
+      (set! (at wire 0) (u8 n))
+      (set! (at wire n) (u8 i))
+      (let p (frame-step (mut-ref s) FrameEvent.Input wire 0))
+      (assert (and (== p.action FrameAction.Write) (== p.consumed (+ n 1))))
+      (let first (frame-step (mut-ref s) FrameEvent.Sent "" split))
+      (assert (== first.start split))
+      (let paused (frame-step (mut-ref s) FrameEvent.Again "" 0))
+      (assert (and (== paused.start split) (== paused.end (+ n 1))))
+      (let eof (frame-step (mut-ref s) FrameEvent.Eof "" 0))
+      (assert (== eof.action FrameAction.Write))
+      (assert (== (at s.data n) (u8 i)))
+      (set! h (mix (mix h paused.start) (at s.data n)))
+      (let last (frame-step (mut-ref s) FrameEvent.Sent "" (- eof.end split)))
+      (assert (== last.action FrameAction.Closed)))
+
+    h)
+
+  (fn short-read () u64
+    (bounds (stack 512) (heap 0) (steps 180453397))
+
+    (let (mut h) (type u64 1))
+    (let (mut wire) (type (array u8 64)))
+    (set! (at wire 0) 63)
+    (for i 0 16384
+      (let (mut s) (type FrameState))
+      (let n (+ 1 (% i 63)))
+      (let p (frame-step (mut-ref s) FrameEvent.Input (window wire 0 n) 0))
+      (assert (and (== p.action FrameAction.Read) (== p.start n)))
+      (let eof (frame-step (mut-ref s) FrameEvent.Eof "" 0))
+      (assert (== eof.action FrameAction.Malformed))
+      (let late (frame-step (mut-ref s) FrameEvent.Input wire 0))
+      (assert (and (== late.action FrameAction.Malformed) (== late.consumed 0)))
+      (set! h (mix h (- p.end p.start))))
+
+    h)
+
+  (fn ready-echo () u64
+    (uses linux)
+    (bounds (stack 944) (heap 0) (steps 5997486230))
+
+    (let pair (reactor-pair))
+    (let ep (reactor-open))
+    (assert (and (< pair.server 0x80000000) (< ep 0x80000000)))
+    (assert (== (reactor-watch ep pair.server 17 FrameAction.Read true) 0))
+    (let (mut s) (type FrameState))
+    (let (mut wire) (type (array u8 16)))
+    (let (mut out) (type (array u8 16)))
+    (set! (at wire 0) 15)
+    (let (mut h) (type u64 1))
+    (for i 0 2048
+      (set! (at wire 15) (u8 i))
+      (assert (== (reactor-send pair.client wire) 16))
+      (assert (== (reactor-poll ep 0) 17))
+      (let header (reactor-drive pair.server (mut-ref s) 16))
+      (assert (== header.consumed 1))
+      (let payload (reactor-drive pair.server (mut-ref s) 16))
+      (assert (== payload.action FrameAction.Write))
+      (assert (== (reactor-watch ep pair.server 23 FrameAction.Write false) 0))
+      (assert (== (reactor-poll ep 0) 23))
+      (let chunk (reactor-drive pair.server (mut-ref s) 8))
+      (assert (== chunk.start 8))
+      (let done (reactor-drive pair.server (mut-ref s) 8))
+      (assert (== done.action FrameAction.Read))
+      (assert (== (reactor-watch ep pair.server 17 FrameAction.Read false) 0))
+      (assert (== (read pair.client out) 16))
+      (assert (equal-bytes wire out))
+      (set! h (mix h (at out 15))))
+
+    (assert (== (close pair.client) 0))
+    (assert (== (close pair.server) 0))
+    (assert (== (close ep) 0))
+    h)
+
+  (fn measure ((label (slice u8)) (units u64) (start u64) (hash u64) (expected u64))
+    unit
+    (uses linux (read label))
+    (bounds (stack 256) (heap 0) (steps 1507533523319))
+
+    (let stop (linux-ns))
+    (assert (== hash expected))
+    (assert (write-str 1 label))
+    (assert (write-str 1 " checksum=0x"))
+    (assert (write-hex 1 hash))
+    (when (== (argc) 1)
+      (assert (and (!= stop ClockFailed) (> stop start)))
+      (assert (write-str 1 " ns="))
+      (assert (write-u64 1 (- stop start)))
+      (assert (write-str 1 " ops-per-second="))
+      (assert (write-u64 1 (/ (* units 1000000000) (- stop start)))))
+    (assert (write-line 1 ""))
+    unit)
+
+  (fn main () u64
+    (uses linux)
+    (bounds (stack 1000) (heap 0) (steps 9219193682878))
+    (spec
+      (ensures (== result 0)))
+
+    (when (and (!= (argc) 1) (not (and (== (argc) 2) (equal-bytes (argv 1) "--check"))))
+      (let _ (exit-group 1)))
+    (measure "io-decimal" 8192 (linux-ns) (decimal) 0x669fbea60c6db4d9)
+    (measure "io-compact" 32768 (linux-ns) (compact) 0x73f0c9b235a209f1)
+    (measure "io-split-lines" 16384 (linux-ns) (split-lines) 0x8afb0e41a166996a)
+    (measure "io-backpressure" 16384 (linux-ns) (backpressure) 0x8de926bae705c1f7)
+    (measure "io-short-read" 16384 (linux-ns) (short-read) 0x9bf434286515211d)
+    (measure "io-ready-echo" 2048 (linux-ns) (ready-echo) 0x3fee6154dddcb801)
+    0))
