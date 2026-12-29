@@ -93,7 +93,12 @@
     (Text 56)
     (Truncated 57)
     (Overlong 58)
-    (InvalidText 59))
+    (InvalidText 59)
+    (EmptyInput 60)
+    (EmptyKeys 61)
+    (HalfSignature 62)
+    (LateWrite 63)
+    (TamperStart 64))
 
   (fn issue ((mode u64) (seed (slice u8)) (manifest (slice u8)) (token (mut-slice u8)))
     unit
@@ -122,7 +127,7 @@
 
   (fn sign ((mode u64) (wire (mut-slice u8))) unit
     (uses (write wire))
-    (bounds (stack 5040) (heap 0) (steps 13646188806522))
+    (bounds (stack 4992) (heap 0) (steps 6823094408560))
 
     (let (mut manifest) (type (array u8 80)))
     (for i 0 80
@@ -131,21 +136,17 @@
 
     (let (mut signature) (type (array u8 64)))
     (let (mut token) (type (array u8 484)))
-    (let publisher "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR")
-    (let issuer "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")
-    (if (== mode Case.WrongSigner)
-      (body
-        (assert (ed25519-sign issuer manifest signature)))
-      (body
-        (assert (ed25519-sign publisher manifest signature))))
+    (let seeds "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")
+    (assert
+      (ed25519-sign
+        (window seeds (select (== mode Case.WrongSigner) 32 0) 32) manifest signature))
     (when (== mode Case.UnsignedChange)
       (set! (at wire 8) 1)
       (set! (at manifest 8) 1))
-    (if (or (== mode Case.WrongAuthority) (== mode Case.SharedKey))
-      (body
-        (issue mode publisher manifest token))
-      (body
-        (issue mode issuer manifest token)))
+    (issue mode
+      (window seeds
+        (select (or (== mode Case.WrongAuthority) (== mode Case.SharedKey)) 0 32) 32)
+      manifest token)
     (for j 0 64
       (invariant (<= j 64))
       (set! (at wire (+ 80 j)) (at signature j)))
@@ -186,11 +187,11 @@
 
   (fn prepare ((mode u64) (wire (mut-slice u8)) (reply (mut-slice u8))) unit
     (uses (write wire reply))
-    (bounds (stack 5192) (heap 0) (steps 14783411866166))
+    (bounds (stack 5144) (heap 0) (steps 7960317468229))
 
     (request-vector (window wire 0 692))
     (response-vector reply)
-    (when (>= mode Case.Text)
+    (when (and (>= mode Case.Text) (<= mode Case.InvalidText))
       (set! (at wire 7) 1)
       (set! (at reply 7) 1))
     (when (== mode Case.Text)
@@ -206,7 +207,7 @@
       (set! (at wire 12) 64)
       (set! (at reply 6) 64)
       (set! (at wire 207) 255))
-    (when (or (== mode Case.Full) (>= mode Case.Text))
+    (when (or (== mode Case.Full) (and (>= mode Case.Text) (<= mode Case.InvalidText)))
       (let (mut digest) (type (array u8 64)))
       (assert (sha512 (window wire 144 (at wire 12)) digest))
       (for i 0 64
@@ -229,8 +230,9 @@
         (and (>= mode Case.Expired) (<= mode Case.ShortGrant))
         (and (>= mode Case.WrongMagic) (<= mode Case.UnsignedChange))
         (== mode Case.LongGrant)
-        (>= mode Case.Text))
+        (and (>= mode Case.Text) (<= mode Case.InvalidText)))
       (sign mode wire))
+    (when (== mode Case.TamperStart) (set! (at wire 80) (^ (at wire 80) 1)))
     (when (== mode Case.TamperSignature) (set! (at wire 143) (^ (at wire 143) 1)))
     (when (== mode Case.CorruptPayload) (set! (at wire 159) (^ (at wire 159) 1)))
     (when (== mode Case.Padding) (set! (at wire 160) 1))
@@ -258,7 +260,7 @@
 
   (fn run ((m (ref Memory)) (keys (ref Memory)) (clock (ref Timer))) u64
     (uses (write m keys clock))
-    (bounds (stack 7000) (heap 0) (steps 4571346701395))
+    (bounds (stack 7000) (heap 0) (steps 4571346701353))
 
     (handle (serve)
       (with Console (state m)
@@ -299,7 +301,7 @@
     ((mode u64) (chunk u64) (setup (slice u8)) (wire (slice u8)) (expected (slice u8)))
     unit
     (uses (read setup wire expected))
-    (bounds (stack 7600) (heap 0) (steps 4571348539338))
+    (bounds (stack 7600) (heap 0) (steps 4571348539324))
 
     (let (mut out) (type (array u8 74)))
     (let (mut err) (type (array u8 1)))
@@ -314,13 +316,27 @@
         (== mode Case.Slow) 8000000001
         (select (== mode Case.Deadline) 8000000000 0)))
     (let (mut timer) (type Timer (Timer (FakeClock start step) mode 0)))
-    (let input-size (size 692 (== mode Case.ShortInput) (== mode Case.LongInput)))
-    (let setup-size (size 72 (== mode Case.ShortKeys) (== mode Case.LongKeys)))
+    (let input-size
+      (select
+        (== mode Case.EmptyInput)
+        (u64 0)
+        (select
+          (== mode Case.HalfSignature)
+          (u64 112)
+          (size 692 (== mode Case.ShortInput) (== mode Case.LongInput)))))
+    (let setup-size
+      (select
+        (== mode Case.EmptyKeys)
+        (u64 0)
+        (size 72 (== mode Case.ShortKeys) (== mode Case.LongKeys))))
     (let room
       (select
         (== mode Case.ZeroRoom)
         (u64 0)
-        (select (== mode Case.ShortOutput) (+ 2 chunk) (u64 72))))
+        (select
+          (== mode Case.ShortOutput)
+          (+ 2 chunk)
+          (select (== mode Case.LateWrite) (u64 71) (u64 72)))))
     (let flags
       (select
         (== mode Case.ReadError)
@@ -347,7 +363,8 @@
     (let read-all (and valid (== keys.ip 72) (!= mode Case.ReadError)))
     (assert (== io.ip (select read-all input-size (u64 0))))
     (assert (== timer.calls (select (== io.ip 692) 2 1)))
-    (let written (select (or ok (== mode Case.ShortOutput)) room (u64 0)))
+    (let written
+      (select (or ok (== mode Case.ShortOutput) (== mode Case.LateWrite)) room (u64 0)))
     (assert (== io.opos written))
     (assert (== (at out 0) 165))
     (assert (== (ct_eq_bytes (window out 1 written) (window expected 0 written)) 1))
@@ -358,7 +375,7 @@
     unit)
 
   (fn matrix ((mode u64)) unit
-    (bounds (stack 8608) (heap 0) (steps 87925020150550))
+    (bounds (stack 8608) (heap 0) (steps 81101925752440))
 
     (let (mut wire) (type (array u8 693)))
     (let (mut setup) (type (array u8 73)))
@@ -366,7 +383,7 @@
     (setup-case mode setup)
     (prepare mode wire reply)
     (for chunk 1 17
-      (invariant (<= chunk 17))
+      (invariant (>= chunk 1) (<= chunk 17))
       (schedule mode chunk setup wire reply))
 
     unit)
@@ -381,7 +398,7 @@
       (floor u64)
       (expected (slice u8))) unit
     (uses (write policy journal reply) (read keys wire expected))
-    (bounds (stack 5800) (heap 0) (steps 4571347887657))
+    (bounds (stack 5800) (heap 0) (steps 4571347887608))
 
     (assert (== (verify-update policy journal keys wire 23 23 reply) ok))
     (assert (== policy.floor floor))
@@ -393,7 +410,7 @@
     unit)
 
   (fn chain () unit
-    (bounds (stack 7384) (heap 0) (steps 59291939475195))
+    (bounds (stack 7384) (heap 0) (steps 45645750678921))
 
     (let (mut setup) (type (array u8 72)))
     (let (mut wire) (type (array u8 692)))
@@ -464,7 +481,7 @@
     unit)
 
   (fn main () u64
-    (bounds (stack 8640) (heap 0) (steps 5334793148508929))
+    (bounds (stack 8640) (heap 0) (steps 5317270924588270))
     (spec
       (ensures (== result 0)))
 
@@ -473,4 +490,9 @@
       (invariant (<= mode 60))
       (matrix mode))
 
+    (matrix Case.EmptyInput)
+    (matrix Case.EmptyKeys)
+    (matrix Case.HalfSignature)
+    (matrix Case.LateWrite)
+    (matrix Case.TamperStart)
     0))

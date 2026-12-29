@@ -152,6 +152,8 @@ After each transition it checks all 256 owner IDs for every resource
 at the current tick and the next 32 ticks. It also tests overlapping
 quorums, conflicting signed histories, expiry, revocation, stale writes
 and forged signatures. [LeaseService](service.blade) runs through
-640 schedules with in-memory handlers, including short reads, failed
-writes and truncated frames. These are bounded tests, not a proof about
-arbitrary distributed executions.
+640 schedules pairing 40 cases with 16 transfer sizes. Five boundary
+cases at the same transfer sizes bring the total to 720. They cover
+one-key setups, records missing a quorum signature, writes that stop
+after 170 of 171 bytes, zero epochs and zero tokens. These are bounded
+tests, not a proof about arbitrary distributed executions.
