@@ -370,3 +370,48 @@ Independent Python calculations reproduce the 80 checksums. They use
 strings for the wire formats, `ipaddress` for route selection and the
 standard Python codecs and path functions for text. Neither Python nor
 libsodium is required to run the benchmarks.
+
+## End-to-end wire formats
+
+Each `workwire_` module runs eight cases. Times include validation and
+the checksum fold. All keys, nonces and message contents are **public
+test fixtures only**.
+
+- `workwire_archive` counts LZ77 blocks. It expands a literal followed
+  by a match, encodes the result as a CBOR byte string, validates the
+  encoding and hashes the whole CBOR item with SHA-512.
+- `workwire_bulk` counts single-field CSV rows inside RESP bulk values.
+  The receiver checks the outer length and recovers every prefix of a
+  field containing quotes, commas, carriage returns or line feeds.
+- `workwire_chain` counts signed capability tokens. Each batch starts
+  with a zero digest. The next payload carries the SHA-256 digest of
+  the previous token's Base64 text. The verifier accepts a token just
+  before expiry and checks that rejection at expiry clears the output.
+- `workwire_courier` counts WebSocket text frames carrying Base64 data.
+  Both client and server cases split the final byte from the rest of
+  the frame and decode the recovered text back to the original bytes.
+- `workwire_envelopes` counts ChaCha20-Poly1305 records. A four-byte
+  header identifies the domain, sequence number and message length.
+  The benchmark uses it as the HKDF salt and as authenticated data.
+  It checks both a successful open and a changed-domain rejection.
+- `workwire_journal` counts attempts to record trace events. Every third
+  attempt drains one event. The receiver chains the retained payloads
+  with keyed BLAKE2s and includes sequence numbers and event kinds in
+  the checksum. The ring either rejects or evicts on overflow.
+- `workwire_leases` counts batches of 64 slab pages. The first 32 timer
+  expirations immediately recycle their pages. Each expiration must
+  agree with a B-tree ordered by deadline and insertion number.
+- `workwire_links` counts Mux messages sent in split HTTP/2 DATA frames
+  across one, two, four or eight streams. After receiving a message the
+  peer restores the sender's credit with a window update.
+- `workwire_markup` counts S-expressions. List boundaries open and close
+  HTML elements. Atoms include characters that need escaping. The writer
+  resets its output buffer after each token without losing nesting state.
+- `workwire_routes` counts DNS A records. The reader expands a compressed
+  owner name and selects a URI path by longest IPv4 prefix match. The
+  checksum includes the prefix length, printed IP and normalized path.
+
+Independent Python references reproduce the 80 checksums using byte
+strings, priority queues, standard codecs and hash functions. The
+Ed25519 and ChaCha20-Poly1305 reference operations use libsodium.
+The benchmarks need neither Python nor libsodium at runtime.
