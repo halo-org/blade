@@ -9,10 +9,32 @@ static void exercise(clause *f, int n, int possible) {
     int verdict = solve(&states[0], f);
     check(verdict == possible, "SAT vs enumeration");
     observe(&verdict, sizeof verdict);
+    /* Every occurrence must appear once in the list for its literal.
+       Strictly descending indices rule out cycles and duplicates. */
+    int occurrences = 0;
+    for (int lit = 0; lit < variables * 2; ++lit) {
+        int prior = 3 * clauses;
+        for (int k = states[0].head[lit]; k != -1; k = states[0].next[k]) {
+            check(k >= 0 && k < prior && f[k / 3].lit[k % 3] == lit, "SAT occurrence");
+            prior = k;
+            ++occurrences;
+        }
+    }
+    check(occurrences == clauses * 3, "SAT occurrence count");
+    observe(states[0].head, sizeof states[0].head);
+    observe(states[0].next, sizeof states[0].next);
+    observe(states[0].bias, sizeof states[0].bias);
     if (verdict) {
         for (int j = 0; j < clauses; ++j)
             check(satisfied(states[0].value, f[j]), "SAT witness");
         check(states[0].used == variables, "incomplete SAT trail");
+        int seen[variables] = {0};
+        for (int j = 0; j < variables; ++j) {
+            int lit = states[0].trail[j];
+            check(lit >= 0 && lit < variables * 2 && !seen[lit / 2], "SAT trail order");
+            check(states[0].value[lit / 2] == lit % 2, "SAT trail assignment");
+            seen[lit / 2] = 1;
+        }
         observe(states[0].trail, sizeof states[0].trail);
     } else {
         check(!states[0].used, "conflict did not unwind");
@@ -78,6 +100,41 @@ static void truth_table(clause *f, int n, uint64_t *seed) {
     }
 }
 
+/* One clause excludes exactly one assignment to the three chosen
+   variables. A distant third variable exercises the last head slots.
+   The two leading variables keep even a contradiction cheap to unwind. */
+static clause forbid(int mask, int last) {
+    clause c = {{1 - (mask & 1), 3 - (mask >> 1 & 1), 2 * last + 1 - (mask >> 2)}};
+    return c;
+}
+
+static void cube(clause *f, int last) {
+    for (int excluded = 1; excluded < 256; ++excluded) {
+        int n = 0;
+        for (int mask = 0; mask < 8; ++mask)
+            if (excluded & (1 << mask)) f[n++] = forbid(mask, last);
+        exercise(f, n, excluded != 255);
+        if (excluded != 255) {
+            const int *v = states[0].value;
+            int witness = v[0] + 2 * v[1] + 4 * v[last];
+            check(!(excluded & (1 << witness)), "SAT excluded witness");
+        }
+    }
+    /* Put the only conflicting clause at either end of the occurrence
+       lists, or in the middle. Restore it and check solver reuse. */
+    const int sites[] = {0, clauses / 2, clauses - 1};
+    for (int winner = 0; winner < 8; ++winner) {
+        for (int i = 0; i < clauses; ++i) f[i] = forbid((winner + 1 + i % 7) % 8, last);
+        for (unsigned j = 0; j < sizeof sites / sizeof *sites; ++j) {
+            clause saved = f[sites[j]];
+            f[sites[j]] = forbid(winner, last);
+            exercise(f, clauses, 0);
+            f[sites[j]] = saved;
+            exercise(f, clauses, 1);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -118,5 +175,7 @@ int main(int argc, char **argv) {
             for (int winner = 0; winner <= 4; ++winner)
                 chain(f, widths[i], winner, rotation);
     for (int i = 0; i < 512; ++i) truth_table(f, 1 + i % 64, &seed);
+    cube(f, 2);
+    cube(f, variables - 1);
     finish_cases();
 }
