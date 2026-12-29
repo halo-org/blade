@@ -578,6 +578,119 @@
     (need (== checks 144) "diamond discovery coverage")
     (return checks))
 
+  (fn graph-inputs ((order (slice u8))) (slice u8)
+    (uses linux (read order))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let (mut files) (type (slice u8) "graph-root"))
+    (for i 0 (len order)
+      (let name (window order i 1))
+      (set! files (args files (argument (join "std files/entry/module " name)))))
+
+    (return files))
+
+  (fn graph-reports
+    ((s (ref Launch)) (cc (slice u8)) (manual (slice u8)) (auto (slice u8))) unit
+    (uses linux (write s) (read cc manual auto))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (for i 0 2
+      (let command (args cc (select (== i 0) "audit --status" "cost")))
+      (execute s (args command manual) 0)
+      (let expected (snapshot s.output))
+      (execute s (args command auto) 0)
+      (let mark (select (== i 0) "export fn" "(cost"))
+      (require s (and (same expected s.output) (== (len s.errors) 0)) auto)
+      (let (mut names)
+        (Cursor "A.alpha B.beta C.lower D.center E.upper F.shared G.one"))
+      (for q 0 7
+        (let name (next-item (ref names)))
+        (need (== (lines expected (args mark name)) 1) name)))
+
+    (return unit))
+
+  (fn discovery-graph ((s (ref Launch)) (cc (slice u8)) (override (slice u8))) u64
+    (uses linux (write s) (read cc override))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let node
+      "(module $1 (export $2) (import $3) (fn $2 () u64 (bounds (stack 1024) (steps $6)) (spec (ensures (== result $4))) (return $5)))")
+    (let leaf
+      "(module G (export one) (import) (fn one () u64 (bounds (stack 16) (steps 4)) (spec (ensures (== result 1))) (return 1)))")
+    (let target "std files/entry/module G")
+    (save "supplied-G" leaf)
+    (save "std files/entry/module F" (formatted node "F|shared|G|2|(+ 1 (one))|9"))
+    (save "std files/entry/module C" (formatted node "C|lower|F|4|(+ 2 (shared))|14"))
+    (save "std files/entry/module D" (formatted node "D|center|F|6|(+ 4 (shared))|14"))
+    (save "std files/entry/module E" (formatted node "E|upper|F|26|(+ 24 (shared))|14"))
+    (let opt (args "--std-dir" (args override "graph-root")))
+    (let build (args cc "build --nonfunc"))
+    (let (mut catalogs) (Cursor "ABCDEFG GFEDCBA DAGBFEC"))
+    (let (mut checks) (type u64 0))
+    (for pass 0 3
+      (let ids (next-item (ref catalogs)))
+      (let (mut cat)
+        (type
+          (slice u8) "(module Std (export) (import) (source Unused \"entry/absent\")"))
+      (for i 0 7
+        (let id (window ids i 1))
+        (set! cat (args cat (formatted "(source $1 \"entry/module $1\")" id))))
+
+      (save "std files/catalog" (join cat ")\n"))
+      (for flags 0 8
+        (let left-first (== (& flags 1) 0))
+        (let cd (== (& flags 2) 0))
+        (let de (== (& flags 4) 0))
+        (let root (select left-first "A B" "B A"))
+        (save "graph-root"
+          (formatted node (join "Graph|main|" (join root "|42|(+ (alpha) (beta))|80"))))
+        (save "std files/entry/module A"
+          (formatted node
+            (select cd "A|alpha|C D|10|(+ (lower) (center))|34"
+              "A|alpha|D C|10|(+ (lower) (center))|34")))
+        (save "std files/entry/module B"
+          (formatted node
+            (select de "B|beta|D E|32|(+ (center) (upper))|34"
+              "B|beta|E D|32|(+ (center) (upper))|34")))
+        (save target leaf)
+        (let order
+          (select left-first
+            (select cd "ABCDEFG" "ABDCEFG")
+            (select de "BADECFG" "BAEDCFG")))
+        (let explicit (graph-inputs order))
+        (build-image s (args build explicit) "specified")
+        (build-image s (args build opt) "discovered")
+        (same-file s "specified" "discovered")
+        (execute s (args cc "verify discovered") 0)
+        (execute s "./discovered" 42)
+        (graph-reports s cc explicit opt)
+        (set! checks (+ checks 5))
+        (let fault (% (+ flags pass) 4))
+        (let altered
+          (cond
+            (on (== fault 0) (changed leaf "(import)" "(import D)"))
+            (on (== fault 1) (changed leaf "(import)" "(import Absent)"))
+            (on (== fault 2) (changed leaf "(return 1)" "(return 3)"))
+            (changed leaf "(module G" "(module Other")))
+        (let code (select (< fault 2) (u64 4) (select (== fault 2) (u64 6) (u64 3))))
+        (let reason
+          (cond
+            (on (== fault 0) "cyclic module imports detected")
+            (on (== fault 1) "no provider for imported module 'Absent'")
+            (on (== fault 2) "Unproved VC: ensures one:")
+            "wrong standard module in"))
+        (save target altered)
+        (execute s (args build (args opt "-o discovered")) code)
+        (require s (and (== (len s.output) 0) (has s.errors reason)) reason)
+        (same-file s "specified" "discovered")
+        (build-image s (args build (args opt "supplied-G")) "recovered")
+        (execute s "./recovered" 42)
+        (need (same (load target) altered) "explicit leaf override")
+        (set! checks (+ checks 4))))
+
+    (need (== checks 216) "four-hop std graph")
+    (return checks))
+
   (fn run-std_cli ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
@@ -618,6 +731,7 @@
       (set! checks (+ checks (help-example s cc)))
       (set! checks (+ checks (cache-tests s cc files)))
       (set! diamonds (+ diamonds (diamond s cc override)))
+      (set! diamonds (+ diamonds (discovery-graph s cc override)))
       (enter root)
       (set! s.directory base))
 
