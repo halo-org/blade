@@ -221,6 +221,21 @@ int main(int argc, char **argv) {
             p[j + 1] = (w >> j) & 1 ? hits[j] : hits[j] | 128;
         p[17] = 254;
     }
+    /* Split every eight-lane sequence of the four nonzero classes
+       over a 16-byte boundary. Repeat it with the high bits set so
+       the next eight lanes must all have class zero. */
+    const char classes[] = " (:\"";
+    enum { tags = stripes + pairs * 32, patterns = 1 << 16 };
+    _Static_assert(tags + 4095 + patterns * 32 <= size - block, "class patterns");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + tags + w * 32 + 11;
+        p[0] = 253;
+        p[17] = 252;
+        for (unsigned j = 0; j < 8; ++j) {
+            p[j + 1] = classes[(w >> (2 * j)) & 3];
+            p[j + 9] = p[j + 1] | 128;
+        }
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -292,6 +307,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {7, 16};
         feed(range, sizeof range);
         verify(align + stripes + w * 32 + 7, 18);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {11, 16};
+        feed(range, sizeof range);
+        verify(align + tags + w * 32 + 11, 18);
     }
     finish_cases();
 }

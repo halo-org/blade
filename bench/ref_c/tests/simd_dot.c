@@ -245,5 +245,15 @@ int main(int argc, char **argv) {
             a[middle + lane] = 0;
         }
     }
+    /* Subtract the two largest distinct finite magnitudes. The
+       difference is exactly one ulp, halved if both inputs are scaled. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[7] = sign * FLT_MAX;
+        a[middle + 7] = -sign * 0x1.fffffcp127f;
+        b[7] = b[middle + 7] = 1;
+        exercise(sign * 0x1p104f);
+        b[7] = b[middle + 7] = 0.5f;
+        exercise(sign * 0x1p103f);
+    }
     finish_cases();
 }
