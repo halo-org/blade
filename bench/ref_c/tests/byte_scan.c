@@ -104,6 +104,21 @@ int main(int argc, char **argv) {
         p[4] = p[1] | 128;
         p[5] = ']';
     }
+    /* Sweep a classified byte, an arbitrary neighbor and their high-bit
+       toggles across every word boundary. Include both outside guards. */
+    enum { ribbons = quartets + quartet_count * 128, ribbon_count = 16 * 256 * 8 };
+    _Static_assert(sizeof hits == 17 && ribbons + 4095 + ribbon_count * 64 <= size - block,
+                   "ribbon windows");
+    for (unsigned w = 0; w < ribbon_count; ++w) {
+        unsigned char *p = source + align + ribbons + w * 64 + w % 8;
+        memset(p, 'a', 18);
+        p[0] = ':';
+        p[7] = hits[w / 2048];
+        p[8] = (w / 8) % 256;
+        p[9] = p[7] ^ 128;
+        p[10] = p[8] ^ 128;
+        p[17] = ' ';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -135,6 +150,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 64, 4};
         feed(range, sizeof range);
         verify(align + quartets + w * 128 + range[0], 6);
+    }
+    for (unsigned w = 0; w < ribbon_count; ++w) {
+        uint32_t range[] = {w % 8, 16};
+        feed(range, sizeof range);
+        verify(align + ribbons + w * 64 + range[0], 18);
     }
     finish_cases();
 }

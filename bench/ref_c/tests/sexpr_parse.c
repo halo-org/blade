@@ -217,5 +217,22 @@ int main(int argc, char **argv) {
         check(ast[depth + 1].next == used && ast[used].end == size - depth &&
               ast[used].start == size - depth - 4, "resumed atom");
     }
+    /* At each close, attach a fresh atom one level higher. A comment
+       hides a fake close and quote just before each new sibling. */
+    const char sibling[] = ";)\"\r\nx)";
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        size_t start = size - depth * sizeof sibling;
+        memset(source + size - 1024, '\n', 1024);
+        memset(source + start, '(', depth);
+        for (unsigned i = 0; i < depth; ++i)
+            memcpy(source + start + depth + i * (sizeof sibling - 1), sibling, sizeof sibling - 1);
+        exercise(1024);
+        check(used == 2 * depth && ast[depth].first == depth + 1, "closing count");
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned atom = depth + 1 + i;
+            check(ast[atom].end + 1 == ast[depth - i].end && !ast[atom].next, "closing extent");
+            if (i) check(ast[depth - i + 1].next == atom, "closing sibling");
+        }
+    }
     finish_cases();
 }

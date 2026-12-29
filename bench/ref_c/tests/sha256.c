@@ -117,5 +117,17 @@ int main(int argc, char **argv) {
             message(msg, n);
         }
     }
+    /* Exercise every possible final byte just before the padding and
+       length field, including short messages and complete blocks. */
+    const unsigned lengths[] = {1, 55, 56, 63, 64, 65};
+    for (unsigned i = 0; i < sizeof lengths / sizeof *lengths; ++i) {
+        unsigned n = lengths[i];
+        for (unsigned last = 0; last < 256; ++last) {
+            uint8_t *msg = input + last % 64;
+            for (unsigned j = 0; j < n - 1; ++j) msg[j] = (uint8_t)j;
+            msg[n - 1] = (uint8_t)last;
+            message(msg, n);
+        }
+    }
     finish_cases();
 }

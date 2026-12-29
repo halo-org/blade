@@ -143,5 +143,18 @@ int main(int argc, char **argv) {
             a[lane] = a[middle + lane] = 0;
         }
     }
+    /* Two opposite maximum finite contributions cancel in one lane.
+       Only a tiny term that follows the cancellation can survive it. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        int last = count - 1;
+        b[lanes - 1] = b[middle + lanes - 1] = b[last] = 1;
+        a[lanes - 1] = sign * FLT_MAX;
+        a[middle + lanes - 1] = -sign * FLT_MAX;
+        a[last] = sign * FLT_TRUE_MIN;
+        exercise(sign * FLT_TRUE_MIN);
+        a[middle + lanes - 1] = sign * FLT_TRUE_MIN;
+        a[last] = -sign * FLT_MAX;
+        exercise(0);
+    }
     finish_cases();
 }

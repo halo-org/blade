@@ -178,6 +178,27 @@ static void triple(clause *f) {
     }
 }
 
+/* Each side independently allows a subset of the four assignments to
+   x0 and x1. Forbid both extensions of every omitted choice, once with
+   a nearby guard and once with the last variable. */
+static void intersections(clause *f) {
+    for (unsigned a = 0; a < 15; ++a) {
+        for (unsigned b = 0; b < 15; ++b) {
+            int n = 0;
+            for (int mask = 0; mask < 8; ++mask) {
+                unsigned bit = 1u << (mask % 4);
+                if (!(a & bit)) f[n++] = forbid(mask, 2);
+                if (!(b & bit)) f[n++] = forbid(mask, variables - 1);
+            }
+            exercise(f, n, (a & b) != 0);
+            if (a & b) {
+                const int *v = states[0].value;
+                check((a & b) & (1u << (v[0] + 2 * v[1])), "SAT intersection witness");
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -222,5 +243,6 @@ int main(int argc, char **argv) {
     cube(f, variables - 1);
     overlap(f);
     triple(f);
+    intersections(f);
     finish_cases();
 }

@@ -238,6 +238,22 @@ static void dependencies(uint32_t x, uint32_t y) {
     returns((x ^ product) * (y - product), lines / 8);
 }
 
+/* Subtract into a temporary, then consume it in reverse operand order.
+   Every group returns x * (y - x) with unsigned 64-bit wraparound. */
+static void reversed_pair(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (int i = 0; i < lines / 5; ++i) {
+        unsigned r = 1 + i % (regs - 1);
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nsub r%u r0\nmul r0 r%u\nret\n", x, r, y, r, r);
+        check(n > 0 && (size_t)n < sizeof source - pos, "reverse pair overflow");
+        pos += (size_t)n;
+        want += 5 + (r < 5 ? 5 : 6) + 3 + 4 + 1;
+    }
+    exercise(want);
+    returns(x * (y - (uint64_t)x), lines / 5);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -318,5 +334,9 @@ int main(int argc, char **argv) {
     overwrite(UINT32_C(1) << 31);
     overwrite(UINT32_MAX);
     for (unsigned i = 0; i < 8; ++i) dependencies(edges[i], edges[i + 1]);
+    reversed_pair(1, UINT32_MAX);
+    reversed_pair(UINT32_MAX, 0);
+    reversed_pair(INT32_MAX, UINT32_C(1) << 31);
+    reversed_pair(UINT32_C(1) << 31, INT32_MAX);
     finish_cases();
 }
