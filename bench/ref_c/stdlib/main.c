@@ -271,5 +271,7 @@ int main(void) {
     bench_keyblocks();
     bench_logtails();
     bench_srvwindows();
+    bench_pageorder();
+    bench_nestcuts();
     return fflush(stdout) != 0;
 }

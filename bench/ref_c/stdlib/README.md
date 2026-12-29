@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,361 workloads in both Blade Dev and Release,
+The first command checks 1,393 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -137,6 +137,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [keyblocks](keyblocks.blade) | PBKDF2-HMAC-SHA256 with binary inputs, salt padding transitions and partial output blocks |
 | [logtails](logtails.blade) | Atomic log appends with used prefixes, invalid tags, short buffers and exact fits |
 | [srvwindows](srvwindows.blade) | DNS SRV owner expansion, truncated records, full-width fields and output window retries |
+| [pageorder](pageorder.blade) | Timed slab leases, lowest-page reuse and interleaved expirations across generations |
+| [nestcuts](nestcuts.blade) | Split JSON literals in nested arrays, mismatched or missing closes and depth overflow |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -526,6 +528,18 @@ is an uncompressed label. The C reference copies the name and record
 body separately. The checksum includes both the compressed read length
 and the expanded write length, the numeric fields and every output
 byte before and after a retry with exact capacity.
+
+Each lease holds a slab page until its timer fires. Starting with all
+64 pages in use, the driver expires a batch and renews those pages in
+allocation order. C sorts by deadline and insertion order. The checksum
+tracks the generation of each page, the deadline and the occupancy mask
+through the last expiry.
+
+The JSON split falls inside a four-byte literal. The C model predicts
+cursor positions and event spans from the shape of the document. At
+depth 64, a sibling object exceeds the depth limit. A mismatched brace
+and an absent closing bracket instead produce syntax errors. A final
+empty read checks that the terminal status persists.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
