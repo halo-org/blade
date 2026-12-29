@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,873 workloads in both Blade Dev and Release,
+The first command checks 1,905 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -169,6 +169,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [pathstack](pathstack.blade) | Path normalization with mixed literal and escaped parents, current directories and unreserved bytes |
 | [wraplines](wraplines.blade) | Base64 with fixed column limits, partial final lines and one or two padding characters |
 | [schedslots](schedslots.blade) | Common meeting starts across two bitmap words, overlapping reservations and the final legal start |
+| [beacons](beacons.blade) | Nearest beacons on a square grid, including corner sources and ties at the greatest distance |
+| [medians](medians.blade) | Lower medians, tied scores and total absolute deviations across moving windows |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -701,6 +703,17 @@ shifts the busy bitmap back by each offset in the meeting and blocks
 starts that would cross the end of the day. C scans for consecutive
 idle ticks. The checksum includes occupied ticks, the number of valid
 starts, the first start or 128 if none exists, and every valid start.
+
+Each grid operation places up to eight beacons. Blade starts a single
+breadth-first search from all the beacons, marking each cell as it
+enters the queue. C computes Manhattan distances to each beacon. The
+checksum includes the distance of every cell in row order, the greatest
+distance and the number of cells that far away.
+
+Each median operation covers 24 windows. Blade sorts a copy of each
+window. C tracks a sliding histogram and takes the lowest score at
+which the cumulative count reaches half the window size. Both record
+the score, its frequency and the sum of absolute differences from it.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

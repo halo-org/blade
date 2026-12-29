@@ -303,5 +303,7 @@ int main(void) {
     bench_pathstack();
     bench_wraplines();
     bench_schedslots();
+    bench_beacons();
+    bench_medians();
     return fflush(stdout) != 0;
 }
