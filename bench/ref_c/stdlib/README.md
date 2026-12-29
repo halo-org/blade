@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,841 workloads in both Blade Dev and Release,
+The first command checks 1,873 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -167,6 +167,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [livekeys](livekeys.blade) | Sliding key frequencies, final-copy eviction and peak distinct counts |
 | [bytestuff](bytestuff.blade) | Zero-free framing with adjacent zero bytes, trailing empty blocks and 253-byte runs |
 | [pathstack](pathstack.blade) | Path normalization with mixed literal and escaped parents, current directories and unreserved bytes |
+| [wraplines](wraplines.blade) | Base64 with fixed column limits, partial final lines and one or two padding characters |
+| [schedslots](schedslots.blade) | Common meeting starts across two bitmap words, overlapping reservations and the final legal start |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -687,6 +689,18 @@ by a parent, a current directory or an escaped tilde. A parent can be
 literal or partially escaped. Blade normalizes the whole path. C stores
 output offsets on a stack and restores the last one on a parent. The
 checksum covers both the original path and the normalized path.
+
+The Base64 writer ends every line with CRLF, including the last line.
+The column limit is a multiple of four so a quartet never straddles a
+break. Blade removes the breaks before decoding. C reads six bits at
+a time from the wrapped text. Both verify the decoded bytes and fold
+them into the checksum after the complete wrapped text.
+
+Each calendar contributes six reservations to a 128-tick day. Blade
+shifts the busy bitmap back by each offset in the meeting and blocks
+starts that would cross the end of the day. C scans for consecutive
+idle ticks. The checksum includes occupied ticks, the number of valid
+starts, the first start or 128 if none exists, and every valid start.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
