@@ -220,9 +220,77 @@
 
     (return (join src ")")))
 
-  (fn frame-directories ((s (ref Launch)) (cc (slice u8))) u64
+  (fn frame-directory ((s (ref Launch)) (cc (slice u8)) (n u64) (kind u64) (entry u64))
+    u64
     (uses linux (write s) (read cc))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
+
+    (let (mut checks) (type u64 0))
+    (let arguments (!= kind 0))
+    (let wide (== kind 2))
+    (store s "@/frames" (frame-source n entry kind))
+    (build-image s (args cc "--nonfunc @/frames") "@/layout")
+    (verify-both s "@/layout" 0)
+    (execute s "@/layout"
+      (select arguments (argument-result entry n wide) (% (+ 2 (* 3 entry)) 256)))
+    (let image (fetch s "@/layout"))
+    (let count (at (view-as u64 (window image (- (len image) 16) 8)) 0))
+    (need (== count n) "directory length")
+    (let table (- (len image) (* 16 (+ n 1))))
+    (let stub (+ 132 (u64 (at (view-as u32 (window image 128 4)) 0))))
+    (need (== (+ stub 28) table) "directory offset")
+    (let rows (view-as u32 (window image table (* n 16))))
+    (let target (u32 (+ table (at (view-as u32 (window image (- table 4) 4)) 0))))
+    (need (== target (at rows (* 4 entry))) "entry frame relocation")
+    (let first (at rows 0))
+    (need (or (== first 168) (== first 198)) "directory origin")
+    (set! checks (+ checks 4))
+    (let (mut previous) (type u64 0))
+    (let (mut stack-index) (type u64 0))
+    (for i 0 n
+      (let row (* 4 i))
+      (let start (u64 (at rows row)))
+      (need (and (> start previous) (< start stub)) "function range")
+      (let arity
+        (select
+          (and arguments (!= i entry))
+          (+ (u64 (at ArgumentCounts (% i 8))) (select wide 8 0))
+          (u64 0)))
+      (need
+        (== (u64 (at rows (+ row 1))) (<< (* arity 8) 16)) "frame policy and cleanup")
+      (need
+        (and
+          (==
+            (u64 (at rows (+ row 2)))
+            (+ (select arguments 2048 64) (* 8 stack-index)))
+          (== (at rows (+ row 3)) 0)) "declared stack")
+      (set! previous start)
+      (set! stack-index (% (+ stack-index 29) n))
+      (set! checks (+ checks 3)))
+
+    (let row-start (+ table (* 16 entry)))
+    (let (mut invalid) (type (array u32 1)))
+    (for k 0 3
+      (let delta (select (== k 0) 0 (select (== k 1) 4 6)))
+      (set!
+        (at invalid 0)
+        (select (== k 0) (+ target 1) (select (== k 1) (u32 7) (u32 8))))
+      (let width (select (== k 0) 4 2))
+      (let patch (window (view-as u8 invalid) 0 width))
+      (store s "@/moved" (replace-bytes image (+ row-start delta) width patch))
+      (execute s "build/blade1 verify @/moved" 8)
+      (require s
+        (and (== (len s.output) 0) (has s.errors "error[E008]:")) "entry metadata")
+      (let message (join s.errors ""))
+      (execute s "build/blade_rel verify @/moved" 8)
+      (require s (and (== (len s.output) 0) (same s.errors message)) "metadata parity")
+      (set! checks (+ checks 2)))
+
+    (return checks))
+
+  (fn frame-directories ((s (ref Launch)) (cc (slice u8))) u64
+    (uses linux (write s) (read cc))
+    (bounds (stack 327680) (heap 1073741824) (steps 18446744073709551615))
 
     (let (mut sizes) (Cursor FrameCounts))
     (let (mut checks) (type u64 0))
@@ -230,49 +298,9 @@
       (decreases (len sizes.data))
       (let n (decimal (next-item (ref sizes))))
       (for kind 0 (select (== n 1) 1 3)
-        (let arguments (!= kind 0))
-        (let wide (== kind 2))
-        (let entry (/ n 2))
-        (store s "@/frames" (frame-source n entry kind))
-        (build-image s (args cc "--nonfunc @/frames") "@/layout")
-        (verify-both s "@/layout" 0)
-        (execute s "@/layout"
-          (select arguments (argument-result entry n wide) (+ 2 (* 3 entry))))
-        (let image (fetch s "@/layout"))
-        (let count (at (view-as u64 (window image (- (len image) 16) 8)) 0))
-        (need (== count n) "directory length")
-        (let table (- (len image) (* 16 (+ n 1))))
-        (let stub (+ 132 (u64 (at (view-as u32 (window image 128 4)) 0))))
-        (need (== (+ stub 28) table) "directory offset")
-        (let rows (view-as u32 (window image table (* n 16))))
-        (let target (u32 (+ table (at (view-as u32 (window image (- table 4) 4)) 0))))
-        (need (== target (at rows (* 4 entry))) "entry frame relocation")
-        (let first (at rows 0))
-        (need (or (== first 168) (== first 198)) "directory origin")
-        (set! checks (+ checks 4))
-        (let (mut previous) (type u64 0))
-        (let (mut stack-index) (type u64 0))
-        (for i 0 n
-          (let row (* 4 i))
-          (let start (u64 (at rows row)))
-          (need (and (> start previous) (< start stub)) "function range")
-          (let arity
-            (select
-              (and arguments (!= i entry))
-              (+ (u64 (at ArgumentCounts (% i 8))) (select wide 8 0))
-              (u64 0)))
-          (need
-            (== (u64 (at rows (+ row 1))) (<< (* arity 8) 16))
-            "frame policy and cleanup")
-          (need
-            (and
-              (==
-                (u64 (at rows (+ row 2)))
-                (+ (select arguments 2048 64) (* 8 stack-index)))
-              (== (at rows (+ row 3)) 0)) "declared stack")
-          (set! previous start)
-          (set! stack-index (% (+ stack-index 29) n))
-          (set! checks (+ checks 3)))))
+        (set! checks (+ checks (frame-directory s cc n kind (/ n 2))))
+        (when (> n 1) (set! checks (+ checks (frame-directory s cc n kind 0))))
+        (when (> n 2) (set! checks (+ checks (frame-directory s cc n kind (- n 1)))))))
 
     (return checks))
 

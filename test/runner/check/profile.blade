@@ -272,7 +272,11 @@
     (let file (path s "@/bad"))
     (save file input)
     (need (same input (load file)) file)
+    (execute s "@/profile-dev @/bad --all" 3)
+    (require s (== (len s.output) 0) "invalid Dev profile output")
+    (let diagnostic (snapshot s.errors))
     (execute s "@/profile @/bad" 3)
+    (require s (same diagnostic s.errors) "invalid profile parity")
     (return (require s (== (len s.output) 0) "invalid profile output")))
 
   (fn striped-rows ((s (ref Launch)) (image (slice u8)) (n u64) (table u64) (wide u64))
@@ -378,6 +382,59 @@
     (require s (same s.output (window all 0 shown)) "default profile tie cutoff")
     (return n))
 
+  (fn profile-prefix ((s (ref Launch)) (image (slice u8)) (start u64) (size u64)) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let (mut byte) (type (array u8 1)))
+    (for i 0 size
+      (let offset (+ start i))
+      (set! (at byte 0) (^ (at image offset) (u8 (<< 1 (% i 8)))))
+      (invalid s (replace-bytes image offset 1 byte)))
+
+    (return size))
+
+  (fn profile-peaks ((s (ref Launch)) (image (slice u8))) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
+
+    (let size (len image))
+    (let table (- size 64))
+    (let stub (- table 28))
+    (let first (little image table 4))
+    (let (mut stack) (type (array u64 1)))
+    (let (mut values)
+      (Cursor "511 512 513 65535 65536 65537 4294967295 4294967296 4294967297"))
+    (let (mut checked) (type u64 0))
+    (while (> (len values.data) 0)
+      (decreases (len values.data))
+      (let limit (decimal (next-item (ref values))))
+      (set! (at stack 0) limit)
+      (let peak (select (< limit 512) (u64 512) limit))
+      (for slot 0 2
+        (let offset (+ table (* slot 16) 8))
+        (store s "@/peak" (replace-bytes image offset 8 (view-as u8 stack)))
+        (execute s "@/profile-dev @/peak --all" 0)
+        (let expected (snapshot s.output))
+        (execute s "@/profile @/peak --all" 0)
+        (require s (same expected s.output) "profile peak parity")
+        (let (mut rows) (Cursor s.output))
+        (summary (heading (ref rows)) size 3 (- stub first) peak)
+        (for index 0 3
+          (let row (read-row (ref rows)))
+          (let id (select (== index 0) (u64 3) index))
+          (let original (select (== index 0) (u64 512) (+ 48 (* index 16))))
+          (let wanted (select (== id (+ slot 1)) limit original))
+          (need
+            (and (== row.id id) (== row.stack-size wanted) (== row.rank (+ index 1)))
+            "profile peak order")
+          (set! checked (+ checked 1)))
+
+        (end-fields rows.data)))
+
+    (need (== checked 54) "profile peak coverage")
+    (return checked))
+
   (fn frame-controls ((s (ref Launch)) (image (slice u8))) u64
     (uses linux (write s) (read image))
     (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
@@ -388,6 +445,11 @@
     (let zero (hex-bytes "00000000"))
     (invalid s (replace-bytes image (- table 4) 4 zero))
     (let (mut checked) (type u64 1))
+    (set! checked
+      (+ checked
+        (profile-prefix s image 0 132)
+        (profile-prefix s image (- table 28) 24)
+        (profile-prefix s image (- (len image) 16) 16)))
     (for i 0 n
       (let row (+ table (* 16 i)))
       (let (mut address) (type (slice u8) zero))
@@ -396,7 +458,14 @@
       (invalid s (replace-bytes image (+ row 4) 2 (hex-bytes "0500")))
       (invalid s (replace-bytes image (+ row 6) 2 (hex-bytes "0100")))
       (invalid s (window image 0 (+ row 15)))
-      (set! checked (+ checked 4)))
+      (set! checked (+ checked 4))
+      (let (mut bad-fields)
+        (Cursor "0600 0700 0900 ff00 0001 ffff 0700 0900 0720 0920 1020 f8ff"))
+      (for k 0 12
+        (let field (hex-bytes (next-item (ref bad-fields))))
+        (let offset (+ row (select (< k 6) 4 6)))
+        (invalid s (replace-bytes image offset 2 field))
+        (set! checked (+ checked 1))))
 
     (return checked))
 
@@ -409,9 +478,13 @@
     (fixtures s "test/runner/check/profile.sources")
     (build-image s (args "build/blade_rel build --nonfunc" file) "@/profile")
     (execute s "build/blade_rel verify @/profile" 0)
+    (build-image s (args "build/blade1 --internal-dev --nonfunc" file) "@/profile-dev")
+    (verify-both s "@/profile-dev" 0)
     (sample s "--internal-dev" 198)
+    (let wide-peaks (profile-peaks s (fetch s "@/elf")))
     (let wide (frame-controls s (fetch s "@/elf")))
     (sample s "build" 168)
+    (let compact-peaks (profile-peaks s (fetch s "@/elf")))
     (let compact (frame-controls s (fetch s "@/elf")))
     (sample s "--internal-release" 168)
     (let previous (compiler s))
@@ -421,14 +494,16 @@
     (for tier 0 2
       (let cc
         (select (== tier 0) "build/blade_rel --internal-dev" "build/blade_rel build"))
-      (let (mut sizes) (Cursor "1 2 19 20 21 31 32 33 63 64 65 127 128 129"))
+      (let (mut sizes)
+        (Cursor "1 2 19 20 21 31 32 33 63 64 65 127 128 129 255 256 257"))
       (while (> (len sizes.data) 0)
         (decreases (len sizes.data))
         (let n (decimal (next-item (ref sizes))))
         (for order 0 (select (< n 3) 2 6)
           (set! tied (+ tied (tied-rows s n cc order))))))
 
-    (count-field "profile_rows=" (+ previous compiler-rows workload-rows tied))
+    (count-field "profile_rows="
+      (+ previous compiler-rows workload-rows tied wide-peaks compact-peaks))
     (let data (fetch s "@/elf"))
     (let size (len data))
     (invalid s (load file))
