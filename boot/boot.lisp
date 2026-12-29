@@ -102,7 +102,10 @@
   (if (>= zero-pc p) (set! zero-pc (- zero-pc cc)) nil)
   (if (>= ret-pc p) (set! ret-pc (- ret-pc cc)) nil)
   (if (pair? targets) (slide-targets targets p cc) nil)
-  (slide-calls calls p cc) (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
+  ; Check the newest site here. Skip the walk if no call moved.
+  (if (> (car calls) p)
+    (begin (set-car! calls (- (car calls) cc)) (slide-calls (cdr (cdr calls)) p cc)) nil)
+  (set! descriptor-end #f) (set! held #f) (set! bool-end #f)))
 ; Even a short crossing jump may precede a long suffix. Bound each
 ; temporary byte copy to 512 bytes past the four-byte displacement.
 (define settle (lambda (p delta)
@@ -225,13 +228,16 @@
           (if (= k 'meta) (error "unexpected meta") xs)))))))
 ; Discard ghost clauses as each module arrives. This keeps them out of
 ; the live set if the reader collects before processing a later file.
-(define prepare-decl (lambda (d)
+(define prepare-decls (lambda (d xs)
   (if (= (car d) 'fn)
     (begin
-      (set! d (cdr d))
-      (if (= (head (car (cdr d))) 'generic) (fail "generic declarations require Direct" (car d)) nil)
+      (set! d (cdr d)) ; name, parameters, result, clauses and body
+      (if (if (pair? (car (cdr d)))
+            (= (car (car (cdr d))) 'generic) (= (car (cdr d)) 'generic))
+        (fail "generic declarations require Direct" (car d)) nil)
       (set! d (cdr (cdr d))) (set-cdr! d (implementation (cdr d) #f)))
-    (prepare-other d (car d)))))
+    (prepare-other d (car d)))
+  (if (pair? xs) (prepare-decls (car xs) (cdr xs)) nil)))
 (define prepare-other (lambda (d k)
   (if (if (= k 'struct) (= (head (third d)) 'open-record) #f)
     (set-cdr! (cdr d) (cdr (rest2 d))) nil)
@@ -247,7 +253,8 @@
   (if (= (head (third m)) 'export) nil (error "expected export"))
   (if (= (head (fourth m)) 'import) nil (error "expected import"))
   (if (= (car m) 'module) nil (error "expected module"))
-  (each prepare-decl (rest2 (rest2 m)))))
+  (set! m (rest2 (rest2 m)))
+  (if (pair? m) (prepare-decls (car m) (cdr m)) nil)))
 (define expose (lambda (name key item bucket)
   (if (if bucket (set! bucket (assq name (cdr bucket))) #f)
     (begin (set-cdr! bucket item) (insert public (qualify name key) item)) nil)))
@@ -262,15 +269,21 @@
   (if (= (car d) 'fn)
     (begin (set! functions (cons item functions))
       (if (= key 'main) (if entry (error "duplicate main") (set! entry item)) nil)) nil)))
+; Carry the module through the declaration walk instead of capturing it
+; in a callback. Register in source order, prepending each function.
+(define register-items (lambda (m xs)
+  (if (pair? xs)
+    (begin
+      (if (assq (car (car xs)) '((fn) (const) (struct) (enum) (type)))
+        (register-item m (car xs) (car (cdr (car xs))) (cons m (car xs))
+          (% (symbol-slot (car (cdr (car xs)))) private-slots)) nil)
+      (register-items m (cdr xs))) nil)))
 (define register-module (lambda (m)
   (if (fetch modules (second m)) (fail "duplicate module" (second m)) nil)
   (index-exports (exports m) (second m))
   ; Keep private names on the module, and only exports in the import index.
   (set-car! m (vector private-slots))
-  (each (lambda (d)
-    (if (assq (car d) '((fn) (const) (struct) (enum) (type)))
-      (register-item m d (car (cdr d)) (cons m d) (% (symbol-slot (car (cdr d))) private-slots))
-      nil)) (rest2 (rest2 m)))
+  (register-items m (rest2 (rest2 m)))
   (insert modules (second m) #t)))
 ; Search providers in import order, not registration order. Until a full
 ; traversal succeeds, check each module before consulting its binding.
@@ -684,7 +697,7 @@
       (fail "field of non-struct" (field-form x))))))
 ; Entry is the local type and frame displacement, if present.
 (define field (lambda (x value entry)
-  (if (if entry (if builtin-local (not (assq (car (cdr x)) builtins)) #t) #f)
+  (if (if builtin-local (if (assq (car (cdr x)) builtins) #f entry) entry)
     (if (if (pair? (car entry)) (assq (car (car entry)) references) #f)
       (begin
         (if (if (= pc held) (= held-offset (cdr entry)) #f) nil (offset 0x458b48 (cdr entry)))
@@ -1202,7 +1215,7 @@
     (if (if (= pc held) (= held-offset off) #f) (cmp op t n) (frame-condition op t off n))
     (cmp op (slot #t t off) b))))
 (define local-condition (lambda (op a b entry)
-  (if (if entry (if builtin-local (not (assq a builtins)) #t) #f)
+  (if (if builtin-local (if (assq a builtins) #f entry) entry)
     (begin (set! entry (cdr entry))
       (if (if (pair? (car entry)) (assq (car (car entry)) references)
             (assq (car entry) '((u64) (u8) (bool) (u32) (i8) (i32) (i64) (literal) (linux))))
@@ -1254,10 +1267,14 @@
       (set-car! (cdr (car xs)) (canonical (car (cdr (car xs)))))
       (set! base (param-types (cdr xs) base))
       (set-cdr! (cdr (car xs)) base) (+ base 8)))))
-(define signature (lambda (item)
-  (set! active (car item))
-  ; Replace fn with the argument byte count, including the hidden pointer.
-  (set-car! (cdr item) (signature-size (cdr (cdr (cdr item)))))))
+; Replace fn with the argument byte count, including the hidden pointer.
+; Resolve every signature before emitting the first function.
+(define signatures (lambda (xs)
+  (if (pair? xs)
+    (begin
+      (set! active (car (car xs)))
+      (set-car! (cdr (car xs)) (signature-size (cdr (cdr (cdr (car xs))))))
+      (signatures (cdr xs))) nil)))
 (define signature-size (lambda (sig)
   (set-car! (cdr sig) (canonical (car (cdr sig))))
   (if (if (pair? (car sig)) (= (car (car sig)) 'params) (= (car sig) 'params))
@@ -1306,15 +1323,17 @@
       (set! pc (store-le! (if (> pc limit) (grow 1) image) pc 0x50 1))))))
 ; Dispatch handles empty argument lists. Consume one actual per
 ; iteration, checking the formals before and after the last push.
+; Pass the next symbol's binding directly. Even when a local has
+; the same name, a builtin takes precedence over the frame slot.
 (define push-args (lambda (params xs b)
   (if (pair? params)
     (begin
-      (if (if (symbol? (car xs))
-            (set! b (if (if builtin-local (assq (car xs) builtins) #f) #f
-              (assq (car xs) env))) #f)
+      (if (if builtin-local (if (assq (car xs) builtins) #f b) b)
         (arg-slot (car (cdr (car params))) (car (cdr b)) (cdr (cdr b)))
         (other-arg (car (cdr (car params))) (car xs) bounds-site))
-      (if (pair? (cdr xs)) (push-args (cdr params) (cdr xs) #f)
+      (if (pair? (cdr xs))
+        (push-args (cdr params) (cdr xs)
+          (if (symbol? (car (cdr xs))) (assq (car (cdr xs)) env) #f))
         (if (pair? (cdr params)) (error "missing argument") nil)))
     (error "too many arguments"))))
 (define init-field (lambda (f x base)
@@ -1341,7 +1360,7 @@
         (typed (canonical (car item)) (car (cdr item)))))
     (fail "expected constant" (third item)))))
 (define identifier (lambda (x t b)
-  (if (if b (if builtin-local (not (assq x builtins)) #t) #f)
+  (if (if builtin-local (if (assq x builtins) #f b) b)
     (if (= (car (cdr b)) 'u64)
       ; Identifier always requests a value, never the slot address.
       (begin
@@ -1471,7 +1490,9 @@
         (cached-name (car x) 0)))
       (if (if p (number? (car (cdr p))) #f)
         (begin
-          (if (pair? (cdr x)) (push-args (car (cdr (cdr (cdr p)))) (cdr x) #f)
+          (if (pair? (cdr x))
+            (push-args (car (cdr (cdr (cdr p)))) (cdr x)
+              (if (symbol? (car (cdr x))) (assq (car (cdr x)) env) #f))
             (if (pair? (car (cdr (cdr (cdr p))))) (error "missing argument") nil))
           (set! x (car (cdr (cdr (cdr (cdr p))))))
           (if (if (pair? x) (assq (car x) aggregates) #f)
@@ -1730,18 +1751,20 @@
 (define check-params (lambda (xs)
   (if (null? xs) nil (begin (check-params (cdr xs)) (check-entry (car (car xs)))))))
 (define prologue "\x55\x48\x89\xe5\x48\x81\xec\x00\x00\x00\x00")
-(define emit-function (lambda (item d)
-  (set! active (car item)) (set! env (car (cdr (cdr d))))
+; Startup requires a main function, so this list is nonempty. Carry the
+; current declaration alongside the list of items, as in prepare-decls.
+(define emit-functions (lambda (xs d)
+  (set! active (car (car xs))) (set! env (car (cdr (cdr d))))
   (set! frame-offset 0) (set! bounds-site #f)
   (set! ret-pc 0) (set! zero-pc 0)
   ; Imports use the export index, so calls can share this address slot.
-  (set-car! item pc) (check-params env) (cleanup (car d))
+  (set-car! (car xs) pc) (check-params env) (cleanup (car d))
   (set! d (cdr (cdr d))) ; skip the function head and name
   (set! result-type (car (cdr d)))
   ; push rbp, mov rbp,rsp, sub rsp,imm32. Patch the final four bytes.
   (set! pc (bytes-copy! (if (> pc code-limit) (grow (length prologue)) image) pc prologue))
-  (emit-body (cdr d) (- pc 4))))
-(define function (lambda (item) (emit-function item (cdr item))))
+  (emit-body (cdr d) (- pc 4))
+  (if (pair? (cdr xs)) (emit-functions (cdr xs) (cdr (car (cdr xs)))) nil)))
 (define startup (lambda ()
   (if (not entry) (error "missing main") nil)
   (header) (le 0xe78949 3) ; preserve initial Linux rsp in r15
@@ -1777,8 +1800,8 @@
 (set! inferred nil)
 (set! image (make-bytes (+ limit 8)))
 (startup)
-(each signature functions)
-(each function functions)
+(signatures functions)
+(emit-functions functions (cdr (car functions)))
 (define patch-calls (lambda (xs)
   (if (pair? xs)
     (begin (store-le! image (- (car xs) 4) (- (car (car (cdr xs))) (car xs)) 4)
