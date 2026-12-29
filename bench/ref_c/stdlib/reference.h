@@ -37,6 +37,7 @@ void bench_numbers(void);
 void bench_draws(void);
 void bench_sequences(void);
 void bench_octets(void);
+void bench_buffers(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,
