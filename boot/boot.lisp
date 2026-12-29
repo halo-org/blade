@@ -204,15 +204,19 @@
 ; Discard ghost clauses as each module arrives. This keeps them out of
 ; the live set if the reader collects before processing a later file.
 (define prepare-decl (lambda (d)
-  (if (if (= (car d) 'struct) (= (head (third d)) 'open-record) #f)
-    (set-cdr! (cdr d) (cdr (rest2 d))) nil)
-  (if (= (car d) 'meta) (error "unexpected meta") nil)
-  (if (= (car d) 'effect) (no-effects d) nil)
-  (if (= (car d) 'pure) (error "misplaced (pure)") nil)
-  (if (if (assq (car d) '((fn) (struct) (enum))) (= (head (third d)) 'generic) (= (car d) 'instance))
-    (fail "generic declarations require Direct" (second d)) nil)
   (if (= (car d) 'fn)
-    (begin (set! d (cdr (cdr (cdr d)))) (set-cdr! d (implementation (cdr d)))) nil)))
+    (begin
+      (if (= (head (third d)) 'generic) (fail "generic declarations require Direct" (second d)) nil)
+      (set! d (cdr (cdr (cdr d)))) (set-cdr! d (implementation (cdr d))))
+    (prepare-other d (car d)))))
+(define prepare-other (lambda (d k)
+  (if (if (= k 'struct) (= (head (third d)) 'open-record) #f)
+    (set-cdr! (cdr d) (cdr (rest2 d))) nil)
+  (if (= k 'meta) (error "unexpected meta") nil)
+  (if (= k 'effect) (no-effects d) nil)
+  (if (= k 'pure) (error "misplaced (pure)") nil)
+  (if (if (assq k '((struct) (enum))) (= (head (third d)) 'generic) (= k 'instance))
+    (fail "generic declarations require Direct" (second d)) nil)))
 (define prepare-module (lambda (m)
   (module-header m)
   (if (= (head (third m)) 'export) nil (error "expected export"))
@@ -497,14 +501,16 @@
 ; binding. Keep this conservative flag across scopes and modules.
 (define builtins '((true) (false) (unit)))
 (define builtin-local #f)
-; Cache checked names, not slots.
+; Cache checked names, not slots. Scan backwards so a local comparison
+; against zero ends the scan without reloading the length each time.
 (define simple-names (vector 1024))
 (define simple-name (lambda (s i)
-  (if (= i (length s)) nil
-    (if (= (bytes-ref s i) 46) (fail "dotted local binding" s) (simple-name s (+ i 1))))))
+  (if (< i 0) nil
+    (if (= (bytes-ref s i) 46) (fail "dotted local binding" s) (simple-name s (- i 1))))))
+(define check-name (lambda (s) (simple-name s (- (length s) 1))))
 (define check-entry (lambda (key)
   (if (= key (vector-ref simple-names (symbol-slot key))) nil
-    (begin (simple-name (symbol->bytes key) 0)
+    (begin (check-name (symbol->bytes key))
       (if (assq key builtins) (set! builtin-local #t) nil)
       (vector-set! simple-names (symbol-slot key) key)))))
 (define local (lambda (key t off)
@@ -1079,8 +1085,8 @@
     (if (pair? xs)
       (begin
         (if (if (symbol? (car xs))
-              (if (set! b (assq (car xs) env))
-                (if builtin-local (not (assq (car xs) builtins)) #t) #f) #f)
+              (if (if builtin-local (assq (car xs) builtins) #f) #f
+                (set! b (assq (car xs) env))) #f)
           (arg-slot (car (cdr (car params))) (car (cdr b)) (cdr (cdr b)))
           (other-arg (car (cdr (car params))) (car xs)))
         (push-args (cdr params) (cdr xs) #f))
