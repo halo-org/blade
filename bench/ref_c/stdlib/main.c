@@ -283,5 +283,7 @@ int main(void) {
     bench_clocksteps();
     bench_fusedmaps();
     bench_hexfields();
+    bench_utfstrides();
+    bench_configout();
     return fflush(stdout) != 0;
 }

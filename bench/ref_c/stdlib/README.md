@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,553 workloads in both Blade Dev and Release,
+The first command checks 1,585 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -149,6 +149,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [clocksteps](clocksteps.blade) | Fake host and virtual clocks at different saturation limits, zero steps and the clock failure sentinel |
 | [fusedmaps](fusedmaps.blade) | Fused filtering, squaring and ordered folds from sparse matches to a full slice |
 | [hexfields](hexfields.blade) | Optional hexadecimal fields at every prefix with mixed case, invalid bytes, excess width and fallback to the last valid value |
+| [utfstrides](utfstrides.blade) | UTF-8 scalar counts across repeated ASCII runs with one- to four-byte separators, partial tails and a damaged final byte |
+| [configout](configout.blade) | Configuration rewrites with scoped booleans, padded numbers and quoted strings in short and exact output windows |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
