@@ -660,7 +660,7 @@ steps per second. It reports the median of seven runs after a warmup.
 Dev and Release must each reproduce themselves byte for byte. This checks
 reproducibility, not correctness.
 
-Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,741 bytes.
+Seed bytes: hex0 257 + asm0 1,268 = 1,525. Lisp0: 6,679 bytes.
 
 [check.sh](check.sh) checks formatting, imports, seed sizes and agreement
 between Dev and Release audits. Run [test.sh](test.sh) with `--full` for
