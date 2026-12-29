@@ -169,6 +169,43 @@
 
     (return cases))
 
+  (fn refill () u64
+    (uses linux)
+    (bounds (stack 1024) (steps 50000000000000))
+
+    (let (mut full) (type Slab (slab_init)))
+    (for i 0 64
+      (assert (== (payload (slab_alloc (mut-ref full)) Allocated) i)))
+
+    (let (mut cases) (type u64 0))
+    (for a 0 62
+      (let (mut digest) (type u64 0))
+      (for b (+ a 1) 63
+        (for c (+ b 1) 64
+          (let (mut copy) (type Slab full))
+          (let slab (mut-ref copy))
+          (assert (slab_free slab b))
+          (assert (slab_free slab c))
+          (assert (slab_free slab a))
+          (let mask (^ Max (| (<< 1 a) (<< 1 b) (<< 1 c))))
+          (assert (== (slab_bitmap slab) mask))
+          (assert (not (slab_free slab b)))
+          (assert (== (payload (slab_alloc slab) Allocated) a))
+          (assert (== (payload (slab_alloc slab) Allocated) b))
+          (assert (slab_free slab a))
+          (let pair (slab_bitmap slab))
+          (assert (== pair (| mask (<< 1 b))))
+          (assert (== (payload (slab_alloc slab) Allocated) a))
+          (assert (== (payload (slab_alloc slab) Allocated) c))
+          (assert (is (slab_alloc slab) Full))
+          (assert (and (== (slab_bitmap slab) Max) (== (slab_bitmap (ref full)) Max)))
+          (set! digest (+ (* 31 digest) mask pair))
+          (set! cases (+ cases 1))))
+
+      (assert (write-hex 1 digest)))
+
+    (return cases))
+
   (fn wide-key ((n u32)) u64
     (bounds (stack 64) (steps 32))
 
@@ -428,6 +465,49 @@
     (assert (write-hex 1 digest))
     (return (* digits 256)))
 
+  (fn suffixes ((prefix (slice u8)) (style u64) (limit u64) (slack u64) (negative bool))
+    u64
+    (uses linux (read prefix))
+    (bounds (stack 2048) (steps 100000000000000))
+
+    (let (mut storage) (type (array u8 22)))
+    (let n (len prefix))
+    (assert (<= n 18))
+    (let token (window storage 1 (+ n 2)))
+    (set! (at storage 0) 57)
+    (set! (at storage (+ n 3)) 48)
+    (for i 0 n
+      (set! (at token i) (at prefix i)))
+
+    (let (mut accepted) (type u64 0))
+    (let (mut cases) (type u64 0))
+    (for high 0 256
+      (let left (nibble high))
+      (let (mut digest) (type u64 0))
+      (set! (at token n) high)
+      (for low 0 256
+        (set! (at token (+ n 1)) low)
+        (let right (nibble low))
+        (let pair (+ (* 10 left) right))
+        (let ok (and (< left 10) (< right 10) (<= pair slack)))
+        (let (mut expected) (type u64 0))
+        (when ok
+          (let magnitude (- limit (- slack pair)))
+          (set! expected (select negative (sub64 0 magnitude) magnitude)))
+        (let parsed (decode token style))
+        (assert (and (== parsed.ok ok) (== parsed.value expected)))
+        (assert (and (== (at token n) high) (== (at token (+ n 1)) low)))
+        (set! accepted (+ accepted (u64 parsed.ok)))
+        (set! digest (+ (* digest 31) parsed.value))
+        (set! cases (+ cases 1)))
+
+      (assert (write-hex 1 digest)))
+
+    (assert (== accepted (+ slack 1)))
+    (assert (== (ct_eq_bytes (window token 0 n) prefix) 1))
+    (assert (and (== (at storage 0) 57) (== (at storage (+ n 3)) 48)))
+    (return cases))
+
   (struct DigestBox
     (left u8)
     (data (array u8 32))
@@ -507,7 +587,7 @@
 
   (fn packets ((cases u64)) unit
     (uses linux)
-    (bounds (stack 250000) (steps 40000000000000000))
+    (bounds (stack 250000) (steps 50000000000000000))
 
     (let (mut data) (type (array u8 65536)))
     (let (mut seed) (type u64 1979))
@@ -526,10 +606,19 @@
             (window data 0 (& (>> seed 16) 127)) i))
         (body
           (let offset (- i RandomPackets))
-          (packet-case
-            (window data 1 (+ 57 offset))
-            (window data 3 (at Fragments offset))
-            (window data 5 (at Fragments (- 15 offset))) i))))
+          (if (< offset 16)
+            (body
+              (packet-case
+                (window data 1 (+ 57 offset))
+                (window data 3 (at Fragments offset))
+                (window data 5 (at Fragments (- 15 offset))) i))
+            (body
+              (let pos (- offset 16))
+              (let size (at Lengths (+ 5 (& pos 7))))
+              (packet-case
+                (window data (+ pos 1) (+ 63 (/ pos 8)))
+                (window data (+ pos 2) size)
+                (window data (+ pos 3) (at Fragments (& (- 31 pos) 15))) i))))))
 
     (set! seed 1979)
     (for i 0 65536
@@ -565,13 +654,18 @@
     (let turns 16384)
     (let sorts 48)
     (let values (+ RandomValues (* 21 12)))
-    (let records (+ RandomPackets 16))
+    (let records (+ RandomPackets 16 (* 4 8)))
     (let queues (* 64 65))
     (let holes (* 64 64))
+    (let triples (/ (* 64 63 62) 6))
     (let pairs (* 256 256))
     (let edits (* 256 (+ 20 19 19 16)))
     (assert
-      (write-u64 1 (+ (+ turns sorts) (+ values records) queues holes pairs edits)))
+      (write-u64 1
+        (+
+          (+ turns sorts)
+          (+ values records) queues holes triples pairs edits
+          (* 3 pairs))))
     (assert (write-line 1 ""))
     (let (mut start) (type u64 (now)))
     (schedule turns)
@@ -587,7 +681,11 @@
     (rate " packets/s=" records start)
     (assert (== (rotations) queues))
     (assert (== (reuse) holes))
+    (assert (== (refill) triples))
     (assert (== (byte-pairs) pairs))
+    (assert (== (suffixes "184467440737095516" 0 Max 15 false) pairs))
+    (assert (== (suffixes "92233720368547758" 1 0x7fffffffffffffff 7 false) pairs))
+    (assert (== (suffixes "-92233720368547758" 1 0x8000000000000000 8 true) pairs))
     (let unsigned (extrema "18446744073709551615" 0 Max 107))
     (let signed (extrema "9223372036854775807" 1 0x7fffffffffffffff 108))
     (let negative (extrema "-9223372036854775808" 1 0x8000000000000000 108))
