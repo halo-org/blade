@@ -1,6 +1,6 @@
 (module Dst
-  (export Choice Event Replica Machine generate run shrink minimal Action Channel
-    linear)
+  (export Choice Event Replica Machine generate run shrink minimal Action Channel linear
+    wal-history)
   (import)
 
   (const Turns u64 64)
@@ -233,6 +233,58 @@
       (when (not intact) (return (+ i 1))))
 
     (return 0))
+
+  (fn wal-history ((choices (slice Choice)) (events (slice Event))) bool
+    (uses (read choices events))
+    (bounds (stack 1536) (steps 262144))
+
+    (when (or (> (len choices) Turns) (!= (len choices) (len events))) (return false))
+    (let (mut values) (type (array u64 65)))
+    (let (mut clock) (type u64 0))
+    (let (mut durable) (type u64 0))
+    (let (mut ack) (type u64 0))
+    (let (mut end) (type u64 0))
+    (for i 0 (len choices)
+      (let c (at choices i))
+      (let e (at events i))
+      (set! clock (+ clock c.ticks))
+      (when (or (!= e.now clock) (< e.ack ack) (< e.durable durable)) (return false))
+      (when (or (> e.ack e.durable) (> e.durable e.end)) (return false))
+      (when (or (== c.actor Writer) (== c.actor Reboot))
+        (when (or (!= e.ack ack) (!= e.durable durable)) (return false)))
+      (cond
+        (on (== c.actor Writer)
+          (body
+            (when (== c.faults 0)
+              (set! end (+ end 1))
+              (set! (at values end) c.value))
+            (let expected
+              (cond
+                (on (!= (& c.faults Drop) 0) Dropped)
+                (on (!= (& c.faults Oom) 0) NoMemory)
+                (on (!= (& c.faults IoError) 0) Failed)
+                Append))
+            (when (!= e.outcome expected) (return false))))
+        (on (== c.actor Reboot)
+          (body
+            (when (!= e.outcome Recover) (return false))
+            (set! end durable)))
+        (body
+          (when
+            (not
+              (or
+                (== e.outcome Idle)
+                (== e.outcome Start)
+                (== e.outcome Synced)
+                (== e.outcome Failed)
+                (== e.outcome Backoff)
+                (== e.outcome Dropped)))
+            (return false))))
+      (when (or (!= e.end end) (!= e.last (at values end))) (return false))
+      (set! ack e.ack)
+      (set! durable e.durable))
+
+    (return true))
 
   (fn witness ((s (slice Choice)) (m (ref Machine))) bool
     (uses (read s) (write m))

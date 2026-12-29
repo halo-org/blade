@@ -117,6 +117,107 @@
     (assert (minimal schedule tmp m))
     (return unit))
 
+  (fn crash-cut ((s (mut-slice Choice)) (m (ref Machine)) (cut u64) (inject bool)) unit
+    (uses (write s m))
+    (bounds (stack 8192) (steps 16777216))
+
+    (let faults (at s 4 faults))
+    (let completed (== (& faults 1) 0))
+    (let replied (== (& faults 3) 0))
+    (let pair (>= cut 7))
+    (let all (== cut 9))
+    (let durable (select all (u64 2) (u64 (and pair completed))))
+    (let ack
+      (select (or all (and pair replied inject)) (u64 2) (u64 (and pair replied))))
+    (let saved (at s cut))
+    (set! (at s cut) (Choice 4 1 0 0))
+    (let result (run (window s 0 (+ cut 1)) inject m))
+    (set! (at s cut) saved)
+    (assert (== result (select (> ack durable) (+ cut 1) (u64 0))))
+    (let e (at m.events cut))
+    (assert
+      (and (== e.outcome 4) (== e.end durable) (== e.durable durable) (== e.ack ack)))
+    (let last (select all (u64 0xffffffff) (* durable 41)))
+    (assert (== e.last last))
+    (for i 0 3
+      (let d (at m.disks i))
+      (assert
+        (and
+          (== d.durable durable)
+          (== d.reported durable)
+          (== d.retry 0)
+          (== d.cutoff 0)))
+      (let base (* 64 (+ i 1)))
+      (when (> durable 0) (assert (== (at m.logs base) 41)))
+      (when all (assert (== (at m.logs (+ base 1)) 0xffffffff))))
+
+    (return unit))
+
+  (fn crash-matrix ((s (mut-slice Choice)) (m (ref Machine))) unit
+    (uses (write s m))
+    (bounds (stack 16384) (steps 137438953472))
+
+    (set! (at s 0) (Choice 0 1 0 41))
+    (set! (at s 3) (Choice 0 1 0 0xffffffff))
+    (set! (at s 9) (Choice 4 1 0 0))
+    (for a 1 4
+      (for b 1 4
+        (when (!= a b)
+          (let c (- 6 (+ a b)))
+          (set! (at s 1) (Choice a 1 0 0))
+          (set! (at s 2) (Choice a 1 1 0))
+          (set! (at s 5) (Choice b 1 0 0))
+          (set! (at s 6) (Choice b 1 0 0))
+          (set! (at s 7) (Choice c 1 0 0))
+          (set! (at s 8) (Choice c 1 0 0))
+          (for faults 0 8
+            (for delay 1 5
+              (set! (at s 4) (Choice a delay faults 0))
+              (for cut 0 10
+                (crash-cut s m cut false)
+                (crash-cut s m cut true)))))))
+
+    (return unit))
+
+  (fn ownership-ring () unit
+    (bounds (stack 12288) (steps 1099511627776))
+
+    (let (mut initial) (type (array u64 8)))
+    (let (mut links) (type (array Channel 16)))
+    (let (mut code) (type (array Action 128)))
+    (let (mut tmp) (type (array u64 552)))
+    (for i 0 16
+      (set! (at links i) (Channel (% i 8) (% (+ i 1) 8))))
+
+    (for base 0 8
+      (set! (at initial base) 0xffffffff)
+      (for shift 0 32
+        (for leg 0 2
+          (let src (% (+ base leg) 8))
+          (let dest (% (+ src 1) 8))
+          (let link (+ src (* leg 8)))
+          (for i 0 32
+            (let pos (+ (* leg 64) i))
+            (let token (% (+ i (* shift (+ leg 1))) 32))
+            (set! (at code pos) (Action 1 src link token))
+            (set! (at code (+ 32 pos)) (Action 2 dest link token))))
+
+        (assert (linear initial links code tmp))
+        (assert (not (linear initial links code (window tmp 0 551))))
+        (assert (not (linear initial links (window code 0 127) tmp)))
+        (for leg 0 2
+          (let i (+ (* leg 64) 32 shift))
+          (let expected (at code i))
+          (set!
+            (at code i)
+            (Action 2 expected.actor expected.channel (^ expected.token 1)))
+          (assert (not (linear initial links code tmp)))
+          (set! (at code i) expected)))
+
+      (set! (at initial base) 0))
+
+    (return unit))
+
   (fn same ((a (slice u64)) (b (slice u64))) bool
     (uses (read a) (read b))
     (bounds (stack 256) (steps 65536))
@@ -154,6 +255,15 @@
       (when (not (same (view-as u64 s) (view-as u64 tmp))) (return 13))
       (when (!= (run s false m) 0) (return 14))
       (when (!= (run tmp false (ref repeat)) 0) (return 15))
+      (assert (wal-history s t))
+      (when (< seed 64)
+        (let fields (view-as u64 t))
+        (for i 0 6
+          (let index (+ (* seed 6) i))
+          (let prior (at fields index))
+          (set! (at fields index) 0xffffffffffffffff)
+          (assert (not (wal-history s t)))
+          (set! (at fields index) prior)))
       (when (not (same (view-as u64 t) (view-as u64 other))) (return 16))
       (let events m.events)
       (let (mut clock) (type u64 0))
@@ -270,4 +380,6 @@
     (let tmp (view-as Choice (mmap 2048)))
     (when (!= (len tmp) 64) (return 1))
     (delayed-retry s tmp (ref m))
+    (crash-matrix s (ref m))
+    (ownership-ring)
     (return (check-seeds s tmp (ref m)))))
