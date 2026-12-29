@@ -1,7 +1,63 @@
 (module BootChecks
   (export boot-check)
   (import UnitCases FrontendChecks SyntaxCases ContractCases StrictCorpus GrammarChecks
-    Erasure LispBoot SeedSimulation Process NativeTest Seeds)
+    Erasure LispBoot SeedSimulation Process NativeTest Seeds BootFiles Language
+    LibraryCases)
+
+  (const block-source (slice u8) "test/boot/blocks.blade")
+
+  (fn block-inputs ((s (ref Launch)) (image (slice u8))) u64
+    (uses linux (write s) (read image))
+    (bounds (stack 262144) (heap 268435456) (steps 1152921504606846976))
+
+    (compare-fed s image 0 "" "")
+    (compare-fed s image 0 (mmap 512) "")
+    (let (mut input) (type (array u8 261)))
+    (let (mut output) (type (array u8 256)))
+    (let _ (append input 0 (binary "0180ff00ff")))
+    (set! (at output 0) 127)
+    (let (mut cases) 2)
+    (for n 0 256
+      (set! (at input 3) n)
+      (let prefix (window output 0 (+ n 1)))
+      (compare-fed s image 0 (window input 0 (+ n 5)) prefix)
+      (compare-fed s image 2 (window input 0 (+ n 6)) prefix)
+      (set! cases (+ cases 2))
+      (when (> n 0)
+        (compare-fed s image 3 (window input 0 (+ n 4)) (window output 0 1))
+        (set! cases (+ cases 1)))
+      (when (< n 255)
+        (set! (at input (+ 5 n)) n)
+        (set! (at output (+ 1 n)) (- 255 n))))
+
+    (return cases))
+
+  (fn stage-blocks ((s (ref Launch))) unit
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let boot "build/lisp0 boot/boot.lisp")
+    (compile-case s (args boot block-source) "@/blocks")
+    (execute s
+      (args "build/lisp0 test/blade/bootstrap/lisp0_check.lisp erase" block-source) 0)
+    (save (path s "@/stripped") s.output)
+    (compile-case s (args boot "@/stripped") "@/bare")
+    (equal-files s "@/blocks" "@/bare")
+    (let (mut runs) (block-inputs s "@/blocks"))
+    (for tier 0 2
+      (let mode (select (== tier 0) "--internal-dev" "--internal-release"))
+      (let (mut stages) (Cursor "build/blade0 build/blade1 build/blade2"))
+      (for stage 0 3
+        (let compiler (next-item (ref stages)))
+        (let image (select (== stage 0) "@/first" "@/rebuilt"))
+        (compile-case s (args compiler (args mode block-source)) image)
+        (verify-both s image 0)
+        (when (!= stage 0) (equal-files s "@/first" image))
+        (set! runs (+ runs (block-inputs s image)))))
+
+    (compile-case s (args "build/blade_rel build --nonfunc" block-source) "@/checked")
+    (equal-files s "@/first" "@/checked")
+    (return (count-field "block_runs=" runs)))
 
   (fn boot-check ((s (ref Launch)) (name (slice u8))) bool
     (uses linux (write s) (read name))
@@ -21,6 +77,7 @@
       (return true))
     (when (same name "lisp_boot")
       (lisp-boot s)
+      (stage-blocks s)
       (return true))
     (when (same name "boot_erasure")
       (check-erasure s)
