@@ -1,7 +1,8 @@
-/* Inspect only the fixed-address, single-RX Blade and Lisp0 artifacts.
-   Do not execute the input. Keep the code spans for a second, independent
-   check of every boundary and mnemonic with GNU objdump. */
+/* Inspect fixed-address Blade and Lisp0 artifacts without executing them.
+   Pair these code spans with the indexed branch matrix for an independent
+   check of boundaries, mnemonics and operands with GNU objdump. */
 #include "model/x86.h"
+#include "branch_matrix.h"
 
 #include <assert.h>
 #include <elf.h>
@@ -265,15 +266,59 @@ static int address(Instruction d, const char *line)
     return end != p && *end == ']' && disp == d.displacement;
 }
 
+static void branch_stream(FILE *out)
+{
+    for (unsigned i = 0; i < BRANCH_CASES; ++i) {
+        IndexedBranch b;
+        encode_branch(&b, i);
+        unsigned start[] = {0, b.jump, b.move, b.size};
+        enum X86Op op[] = {CMP, JCC, MOV};
+        for (unsigned j = 0; j < 3; ++j) {
+            const uint8_t *p = b.code + start[j];
+            Instruction d;
+            assert(x86_decode(p, b.size - start[j], &d) == STEP);
+            assert(d.op == op[j] && d.length == start[j + 1] - start[j]);
+            if (!j) assert(d.bits == b.width && d.sib && d.displacement == (uint64_t)b.disp);
+            if (j == 1) assert(d.relative && d.cc == b.cc && d.displacement == b.size - b.move);
+            for (unsigned k = 0; k < d.length; ++k) {
+                Instruction partial;
+                assert(x86_decode(p, k, &partial) == PAGE_FAULT);
+                ++cuts;
+            }
+            count(p, d);
+        }
+        assert(fwrite(b.code, 1, b.size, out) == b.size);
+    }
+}
+
+/* Check sign extension as printed by objdump, not just immediate width.
+   Only the 83 form and 64-bit operand size need implicit high bytes. */
+static int immediate(const uint8_t *p, Instruction d, const char *line)
+{
+    unsigned k = *p == 0x66;
+    if ((p[k] & 0xf0) == 0x40) ++k;
+    if (p[k] != 0x80 && p[k] != 0x81 && p[k] != 0x83) return 0;
+    unsigned bytes = p[k] == 0x81 ? (d.bits == 16 ? 2 : 4) : 1;
+    uint64_t raw = 0, top = UINT64_C(1) << (8 * bytes - 1);
+    memcpy(&raw, p + d.length - bytes, bytes);
+    uint64_t mask = UINT64_MAX >> (64 - d.bits);
+    uint64_t value = ((raw ^ top) - top) & mask;
+    const char *arg = strstr(line, "],");
+    char *end;
+    assert(arg && strtoull(arg + 2, &end, 0) == value && end != arg + 2 && *end == '\n');
+    return 1;
+}
+
 /* The flat stream has no embedded data. A wrong model length will no
    longer land on objdump's next address, even for the last instruction. */
 static void compare(const char *path, const char *listing)
 {
     FILE *in = fopen(path, "rb"), *text = fopen(listing, "r");
     assert(in && text);
-    unsigned n = fread(file, 1, LIMIT, in), pc = 0, checked = 0;
+    static uint8_t flat[LIMIT + BRANCH_CASES * sizeof(((IndexedBranch *)0)->code)];
+    unsigned n = fread(flat, 1, sizeof flat, in), pc = 0, checked = 0;
     assert(n && feof(in) && !ferror(in) && !fclose(in));
-    unsigned addresses = 0;
+    unsigned addresses = 0, immediates = 0;
     char line[512], word[32], arg[32];
     while (fgets(line, sizeof line, text)) {
         unsigned offset;
@@ -284,7 +329,7 @@ static void compare(const char *path, const char *listing)
         const char *op = prefix ? arg : word;
         Instruction d;
         assert(!prefix || fields == 3);
-        if (offset != pc || x86_decode(file + pc, n - pc, &d) != STEP || !mnemonic(d, op)) {
+        if (offset != pc || x86_decode(flat + pc, n - pc, &d) != STEP || !mnemonic(d, op)) {
             fprintf(stderr, "objdump mismatch at flat offset %#x: %s", pc, line);
             exit(1);
         }
@@ -293,6 +338,7 @@ static void compare(const char *path, const char *listing)
                 fprintf(stderr, "address mismatch at flat offset %#x: %s", pc, line);
                 exit(1);
             }
+            if (d.op == CMP && d.sib) immediates += immediate(flat + pc, d, line);
             ++addresses;
         }
         pc += d.length;
@@ -305,6 +351,7 @@ static void compare(const char *path, const char *listing)
         ++checked;
     }
     assert(!ferror(text) && !fclose(text) && pc == n);
+    printf("objdump_immediates=%u\n", immediates);
     printf("objdump_agreements=%u bytes=%u addresses=%u\n", checked, pc, addresses);
 }
 
@@ -319,17 +366,24 @@ int main(int argc, char **argv)
     FILE *out = fopen(argv[1], "wb");
     assert(out);
     for (int i = 2; i < argc; ++i) collect(argv[i], i == 2, out);
-    assert(!fclose(out));
-    unsigned families = 0, rex = 0, longest = 0;
-    for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
-    for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
-    for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
-    assert(prefixes[0x66] && prefixes[0xf2] && prefixes[0xf3] && rex);
+    /* Synthetic sequences must not satisfy image coverage requirements. */
+    unsigned image_rex = 0;
+    for (unsigned i = 0x40; i <= 0x4f; ++i) image_rex += prefixes[i];
+    assert(prefixes[0x66] && prefixes[0xf2] && prefixes[0xf3] && image_rex);
     assert(prefixes[0xc4] && prefixes[0xc5] && prefixes[0x62]);
     assert(hits[SYSCALL] && hits[JCC] && calls && returns && indirect);
     assert(hits[SHA256RNDS2] && hits[VPCOMPRESSQ] && hits[SCASB]);
     for (unsigned i = 0; i < 4; ++i) assert(modes[i] && scales[i]);
     assert(span127 && span128);
+    unsigned original = instructions;
+    branch_stream(out);
+    assert(instructions == original + 3 * BRANCH_CASES);
+    assert(!fclose(out));
+    unsigned families = 0, rex = 0, longest = 0;
+    for (unsigned i = 0; i < OP_COUNT; ++i) families += !!hits[i];
+    for (unsigned i = 0x40; i <= 0x4f; ++i) rex += prefixes[i];
+    for (unsigned i = 1; i < 16; ++i) if (width[i]) longest = i;
+    printf("image_instructions=%u branch_templates=%u\n", original, BRANCH_CASES);
     printf("lea_disp127=%u lea_disp128=%u\n", span127, span128);
     printf("modrm=%u/%u/%u/%u sib_scales=%u/%u/%u/%u\n",
            modes[0], modes[1], modes[2], modes[3], scales[0], scales[1], scales[2], scales[3]);
