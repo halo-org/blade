@@ -78,6 +78,8 @@
 #include "pathstack.h"
 #include "wraplines.h"
 #include "schedslots.h"
+#include "beacons.h"
+#include "medians.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -1278,6 +1280,20 @@ static void schedslots_cases(void) {
           "no shared interval long enough");
 }
 
+static void beacons_cases(void) {
+    check(beacons_sample(1, 0, 3, 1) == UINT64_C(0x8bcda6e1ca1409e6),
+          "corner beacon");
+    check(beacons_sample(1, 42, 8, 8) == UINT64_C(0x89a97ca93a7b91eb),
+          "eight sources on a full grid");
+}
+
+static void medians_cases(void) {
+    check(medians_sample(1, 6, 2, 127) == UINT64_C(0xe0f66cddba3bc5e8),
+          "lower median of two scores");
+    check(medians_sample(1, 9, 33, 1) == UINT64_C(0xfa02329191f12ac9),
+          "constant median and zero deviation");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1373,4 +1389,6 @@ void test_kernels(void) {
     pathstack_cases();
     wraplines_cases();
     schedslots_cases();
+    beacons_cases();
+    medians_cases();
 }
