@@ -503,3 +503,52 @@ test fixtures only**.
 Independent Python references reproduce all 80 checksums. They use
 libsodium for Ed25519, X25519, ChaCha20 and ChaCha20-Poly1305. The
 benchmarks do not need Python or libsodium at runtime.
+
+## Log pipelines
+
+Each `xlog_` module runs eight cases. Rates include the receiver's checks.
+The keys, salts, nonces and low iteration counts are **public test
+fixtures only**.
+
+- `xlog_events` counts trace events. The reader drains groups of three,
+  puts each payload in a RESP bulk string and sends it on the actor's
+  HTTP/2 stream. Two reads must recover the original payload.
+- `xlog_expiry` counts batches of 64 timers. A B-tree maps timer tags
+  to slab pages. The benchmark cancels 32 timers before reusing their
+  pages. Deadlines that saturate the clock must expire in insertion
+  order.
+- `xlog_grants` counts signed capability tokens. Each token after the
+  first includes the SHA-512 digest of the previous token's Base64 text.
+  After Ed25519 verification, a B-tree records the new serial number
+  and drops the previous one.
+- `xlog_ledger` counts encrypted records. PBKDF2 derives a stream master
+  key and a separate BLAKE2s key. Each record after the first carries
+  the keyed digest of its predecessor. Both ends must finish the
+  ChaCha20-Poly1305 stream after the final record.
+- `xlog_links` counts CSV rows. Two reads recover a quoted field. The
+  writer uses the field as HTML link text and percent-encodes it as a
+  query parameter in the link target.
+- `xlog_manifests` counts configuration files. Each file stores an LZ77
+  block as a Base64 query parameter in a relative URI. The reader checks
+  the canonical configuration, decodes the URI, restores the block and
+  hashes the original bytes with SHA-384.
+- `xlog_relay` counts Mux messages on one to eight streams. A blocked
+  write triggers a credit update before retry. Masked WebSocket frames
+  carry the messages to a receiver that splits each Mux input in two.
+- `xlog_replay` counts batches of 32 queued writes. Two Raft replicas
+  exchange leader and follower roles partway through the batch. The new
+  follower replays the committed log into a B-tree and reads the latest
+  value for each key in order.
+- `xlog_routes` counts DNS A records with compressed owner names. A CIDR
+  check and the record's lifetime select a live or archive URI. The
+  writer normalizes the path and posts the address over HTTP/1.1.
+- `xlog_sessions` counts request and receipt pairs. A Noise KK handshake
+  establishes a fresh session every 16 requests. The receiver returns
+  the SHA-256 digest of each request over the reverse encrypted channel.
+- `xlog_trees` counts S-expressions nested up to 32 levels deep. One
+  traversal writes both definite-length CBOR arrays and JSON arrays.
+  The checksum includes both encodings.
+
+Independent Python references reproduce all 88 checksums. They use
+libsodium for X25519, Ed25519, ChaCha20 and ChaCha20-Poly1305. Running
+the benchmarks requires neither Python nor libsodium.
