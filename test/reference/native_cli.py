@@ -422,6 +422,94 @@ def check_graphs(compilers, work):
     print(f'cli_graph_queries={queries} cli_graph_builds={builds}')
 
 
+def check_contract_graph(compilers, work):
+    # An unused import affects module queries but not function queries.
+    # A private helper is a direct caller, and two calls are still one edge.
+    cases = {
+        'Leaf': [('seed', 128, 64, '7', 7), ('spare', 128, 64, '11', 11)],
+        'Lift': [('inc', 256, 192, '(+ (seed) 1)', 8), ('value', 384, 480, '(+ (inc) (inc))', 16)],
+        'More': [('unused', 128, 64, '1', 1)],
+        'Root': [('main', 512, 640, '(+ (value) 9)', 25)],
+    }
+    imports = {'Leaf': '', 'Lift': 'Leaf', 'More': 'Leaf', 'Root': 'Lift More'}
+    paths, reports, exports = {}, {}, {}
+    for module, functions in cases.items():
+        names = tuple(f[0] for f in functions if f[0] != 'inc')
+        exports[module] = ('module', module, ('export', *names))
+        source = f"(module {module} (export {' '.join(names)}) (import {imports[module]})"
+        lines = []
+        for fn, stack, steps, expr, answer in functions:
+            source += (f'\r\n (fn {fn} () u64 (bounds (stack {stack}) (steps {steps})) '
+                       f'(spec (ensures (== result {answer}))) {expr})')
+            visibility = 'export' if fn in names else 'private'
+            lines += [f'{visibility} fn {module}.{fn}', f'  bounds [proved] (stack {stack})',
+                      f'  bounds [proved] (steps {steps})', f'  ensures [proved] (== result {answer})']
+        paths[module] = work / f'contract {module}.blade'
+        paths[module].write_bytes((source + ')\r\n').encode())
+        reports[module] = '\n'.join(lines) + '\n'
+
+    affected = {'Leaf': set(cases), 'Leaf.seed': {'Leaf', 'Lift', 'Root'}, 'Leaf.spare': {'Leaf'},
+                'More': {'More', 'Root'}, 'More.unused': {'More'}, 'Lift.inc': {'Lift', 'Root'}}
+    callers = {'Lift.inc': ('Lift.value',), 'Leaf.seed': ('Lift.inc',), 'More.unused': ()}
+    summary = ('proved_clauses=6 unproved_clauses=0 unproved_export_clauses=0 '
+               'proved_bounds=12 unproved_bounds=0\n')
+    image = work / 'contract graph'
+    damaged = work / 'truncated graph'
+    queries = audits = verified = rejected = 0
+    for order in permutations(cases):
+        files = [paths[m] for m in order]
+        report = ''.join(reports[m] for m in order) + summary
+        for compiler in compilers:
+            for target, modules in affected.items():
+                visible = exports
+                if target.startswith('Leaf.'):
+                    # Only the queried export of Leaf is affected.
+                    fn = target.split('.')[1]
+                    visible = exports | {'Leaf': ('module', 'Leaf', ('export', fn))}
+                expected = [visible[m] for m in order if m in modules]
+                out = checked(compiler, 'inspect', '--affected', target, *files)
+                assert forms(out.stdout) == [('affected', target, *expected)], out.stdout
+                queries += 1
+            for target, direct in callers.items():
+                out = checked(compiler, 'inspect', '--callers', target, *files)
+                assert forms(out.stdout) == [('callers', target, *direct)], out.stdout
+                queries += 1
+            for flag in ('--status', '--strict'):
+                out = checked(compiler, 'audit', flag, '--nonfunc', *files)
+                assert out.stdout == report.encode(), out.stdout
+                audits += 1
+            image.unlink(missing_ok=True)
+            checked(compiler, 'build', '--nonfunc', *files, '-o', image)
+            assert not checked(image, status=25).stdout
+            damaged.write_bytes(image.read_bytes()[:-1])
+            for verifier in compilers:
+                assert not checked(verifier, 'verify', image).stdout
+                p = checked(verifier, 'verify', damaged, status=8, error=None)
+                assert not p.stdout and p.stderr.startswith(b'error[E008]:') and b'BLADETV1' in p.stderr
+                verified += 1
+
+        # Even an uncalled export has proof obligations. Neither audit
+        # mode nor checked build may silently ignore its false postcondition.
+        path = paths['Leaf']
+        original = path.read_bytes()
+        path.write_bytes(original.replace(b'result 11', b'result 12'))
+        image.unlink()
+        column = original.splitlines()[2].index(b'==') + 1
+        for compiler in compilers:
+            for cmd in [('audit', '--status', '--nonfunc', *files),
+                        ('audit', '--strict', '--nonfunc', *files),
+                        ('build', '--nonfunc', *files, '-o', image)]:
+                p = checked(compiler, *cmd, status=6, error=None)
+                assert not p.stdout and not image.exists()
+                assert p.stderr.decode().splitlines()[:2] == [
+                    'Unproved VC: ensures spare: ==', f'  --> {path}:3:{column}'], p.stderr
+                rejected += 1
+        path.write_bytes(original)
+    assert (queries, audits, verified, rejected) == (432, 96, 96, 144)
+    print(f'contract_queries={queries} exact_audits={audits} verify_pairs={verified} '
+          f'false_contract_rejections={rejected}')
+
+
 def check_headers(cli):
     for path in sorted((ROOT / 'grammar/examples').glob('*.blade')):
         assert cli.headers(path)
@@ -469,6 +557,7 @@ def check_cli(cli):
     check_chain(compilers, library)
     check_diamond(cli, compilers, library)
     check_graphs(compilers, work)
+    check_contract_graph(compilers, work)
     check_headers(cli)
     print('native_cli: 2 compilers, 24 queries, 12 edits, 6 diagnostic and 8 header checks')
 
