@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 785 workloads in both Blade Dev and Release,
+The first command checks 817 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -101,6 +101,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [rangefills](rangefills.blade) | B-tree deletion, partial refill with shifted keys and asymmetric output limits on inclusive ranges |
 | [renewals](renewals.blade) | Full timer queues, stale handles after replacement, early polls and insertion order on deadline ties |
 | [pointers](pointers.blade) | DNS suffix expansion across the offset high byte, 16-hop limit and 255-byte name ceiling |
+| [backrefs](backrefs.blade) | Consecutive LZ77 matches, overlapping suffixes, two-byte distances and short or malformed blocks |
+| [continuations](continuations.blade) | Partial client and server WebSocket writes, interleaved pings and binary message reassembly |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -140,6 +142,18 @@ fresh replicas. A short AEAD operation seals and opens one record.
 `noise-first` times only the initiator's first flight. `noise-kk` includes
 both participants, both flights and a 32-byte request and echo. The
 altered reply and record cases stop at the failed authentication check.
+
+The slab and tree references use flat tables. The timer reference scans
+for the first minimum in insertion order, so a replacement loses its old
+place on a tie. Each DNS operation expands every prefix of a pointer
+chain. The reference prepends labels to an uncompressed suffix instead
+of following the pointers.
+
+The LZ77 reference maps bytes from two consecutive matches back to their
+literal positions. For WebSocket, C hashes each frame directly while Blade
+resumes partial writes and checks the reassembled message. Both hash
+the wire bytes, including any ping between fragments. The rates compare
+these workloads, not identical implementations of the codecs.
 
 The generator rows use the same SplitMix64 seed and include the final
 state in each checksum. One operation produces an integer, a tag and ID
