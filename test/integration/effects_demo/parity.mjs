@@ -231,4 +231,27 @@ for (const args of [[p, 98305, out], [p, 0, bytes.length - 7], [p, 7, -1],
         }
     }
 }
+// Keep both the old and the next result live at the page break.
+// A checked-slice trap must not publish even a prefix when room is
+// short. Retry immediately with a shifted destination, alternating a
+// valid expansion with a first-digit or terminator escape.
+for (let room = 0; room < 8; ++room) {
+    const src = p + room;
+    for (const text of ['#F20', '#0g1', '#00fba1', '#0000f7!', '#00f']) {
+        const input = Buffer.from(text);
+        input.copy(bytes, src);
+        const before = Buffer.from(bytes);
+        assert.throws(() => run(src, input.length, bytes.length - room), WebAssembly.RuntimeError);
+        assert.deepEqual(bytes, before);
+        ++traps;
+        const dst = out - room;
+        const line = Buffer.from(reference(input));
+        const code = Number(line[0] === 33);
+        line.copy(before, dst);
+        assert.equal(run(src, input.length, dst), code);
+        assert.deepEqual(bytes.subarray(p), before.subarray(p));
+        simulate(input, src, dst, line, code);
+        ++v8;
+    }
+}
 console.log('effects_demo_v8=' + v8 + ' effects_demo_parity=' + parity + ' effects_demo_traps=' + traps);

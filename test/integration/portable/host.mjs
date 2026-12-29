@@ -176,6 +176,44 @@ for (const hex of ['00e0a080ff', '61ed9fbf62', '7ff0908080', '80f4908080']) {
     }
 }
 
+// A late load fault leaves a previously published checksum or verdict
+// in place. Shorten only the request, not the resident scalar, then
+// replay all its prefixes into neighboring slots across the page.
+for (const hex of ['30c280', '7fe0a080', '61ed9fbf', '61f0908080', '61f48fbfbf']) {
+    const block = Buffer.from(hex, 'hex');
+    const at = end - block.length;
+    const bytes = Buffer.from(edge.memory.buffer);
+    block.copy(bytes, at);
+    const want = Buffer.from(bytes.subarray(src));
+    for (let n = 0; n <= block.length; ++n) {
+        const out = dst - (n % (width + 1));
+        assert.throws(() => edge.run(at, block.length + 1, out), WebAssembly.RuntimeError);
+        assert.deepEqual(bytes.subarray(src), want);
+        reference(block.subarray(0, n)).copy(want, out - src);
+        assert.equal(edge.run(at, n, out), width);
+        assert.deepEqual(bytes.subarray(src), want);
+    }
+}
+
+// Linear memory checks individual stores. A short destination can
+// contain the leading bytes of the Adler result before its next store
+// traps. Retry from the same unaligned source without clearing that tail.
+for (let room = 0; room < width; ++room) {
+    const block = Buffer.from('6162f090808063', 'hex');
+    const at = dst - room - 1;
+    const bytes = Buffer.from(edge.memory.buffer);
+    block.copy(bytes, at);
+    bytes.fill(0x5a, end - width);
+    const want = Buffer.from(bytes.subarray(src));
+    const digest = reference(block);
+    digest.copy(want, end - room - src, 0, room);
+    assert.throws(() => edge.run(at, block.length, end - room), WebAssembly.RuntimeError);
+    assert.deepEqual(bytes.subarray(src), want);
+    digest.copy(want, end - width - src);
+    assert.equal(edge.run(at, block.length, end - width), width);
+    assert.deepEqual(bytes.subarray(src), want);
+}
+
 const input = Buffer.alloc(dst - src);
 for (;;) {
     const n = readSync(process.stdin.fd, input, 0, input.length);
