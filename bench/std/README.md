@@ -84,3 +84,51 @@ use OpenSSL Ed25519 signatures over the domain and padded binary body.
 The record checks use Python's `hashlib` and `hmac`, plus libsodium for
 X25519 and ChaCha20-Poly1305. These tools are not required to run the
 benchmarks.
+
+## Combined workflows
+
+Each `workflow_` program has eight workloads with zero heap bounds.
+All keys, seeds, ephemeral inputs and nonce sequences are public
+**test fixtures only**. Do not use them in real sessions.
+
+- `workflow_archive` compresses LZ77 blocks and signs a CBOR manifest with
+  Ed25519. The manifest records the original length, the CRC32 of the
+  compressed block and the Adler32 and SHA-512 of the original bytes.
+  The reader retries all 66 incomplete prefixes of the encoded digest.
+  The restore path verifies the signature, checks the fields and compares
+  the decompressed bytes with the input.
+- `workflow_codecs` checks truncated UTF-8, malformed inputs and recovery
+  after a reader reset. It reloads canonical configuration text, validates
+  a UTF-8 value and writes a quoted JSON string. Both JSON and S-expression
+  readers accept that string. It then passes through CSV and RESP without
+  losing the quotes or comma.
+- `workflow_consensus` rotates the Raft leader across three replicas. The
+  term and leader ID in each committed entry select a capability lease.
+  The benchmark checks expiry, escapes the verified label as HTML and
+  frames it with a buffered writer. A local socket pair exercises partial
+  reactor reads and writes. A buffered reader checks the reply.
+- `workflow_journal` pairs slab page numbers in a FIFO with bytes in a
+  byte ring. It replays 64 trace records into a B+ tree and checks the
+  last write to each of 32 keys. The drain path compares timer expiry
+  with sorted deadlines and removes each expired key.
+- `workflow_mux` normalizes URI paths and assigns streams by IPv4 prefix.
+  It splits a length-prefixed frame, a Mux message and an HTTP/2 DATA
+  frame at different boundaries. The relay keeps both Mux streams open
+  but starts fresh HTTP/2 state for each transfer. Other cases check
+  credit exhaustion, reset, half-close and early EOF.
+- `workflow_transport` combines X25519 agreement, HKDF, BLAKE2s and HMAC.
+  It checks byte carries in ChaCha20-Poly1305 nonces and sequence fields
+  in authenticated stream headers. To rotate Noise KK keys it closes the
+  old session and performs a fresh handshake. The duplex case interleaves
+  two independent sessions in both directions.
+
+These programs use the checksum formula above. The reference rows record
+matching Dev and Release results after checks on bytes, state transitions
+and round trips. They are regression checks, not independent cryptographic
+vectors. Timings include those checks.
+
+Throughput usually counts outer loop iterations. A journal case is one
+batch. `archive-recover` counts a complete truncation sweep as one case.
+`lease-handover` and `lease-heartbeat` count log entries.
+`channel-transcript` counts tags, `channel-carries` counts packets and
+`channel-duplex` counts messages across both sessions and directions.
