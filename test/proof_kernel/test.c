@@ -2717,6 +2717,108 @@ static void check_cancelling_products(void) {
     printf("wide_products=%zu products_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Two entry facts feed seven unrolled loop iterations and one exit.
+   Each phi has its own guard and two incoming edges. The checker must
+   join complementary branches even if both saved facts have the same
+   sign. Use all 32 atoms: 17 states followed by 15 independent guards. */
+static void check_phi_feedback(void) {
+    enum { states=17, start=6, span=13 };
+    size_t before=negatives, valid=0, models=0;
+    for (unsigned signs=0; signs<32768; ++signs) {
+        uint32_t truth=3u | (signs<<2), last=POS(states-1);
+        Goal g={.atoms=MAX,.hyps=MAX,.hyp={{1,0},{2,0}},
+                .goal={last&truth,last&~truth}};
+        uint8_t p[start+(states-2)*span-1]={HYP,0,SAVE,HYP,1,SAVE};
+        unsigned n=start;
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        for (unsigned i=2; i<states; ++i) {
+            unsigned head=i-i%2, row=2*i-2;
+            uint32_t result=POS(i), guard=POS(i+15);
+            for (unsigned arm=0; arm<2; ++arm) {
+                unsigned prev=head-2+arm;
+                uint32_t source=POS(prev);
+                g.hyp[row+arm]=(Clause){
+                    (result&truth)|(source&~truth)|(arm ? 0 : guard),
+                    (result&~truth)|(source&truth)|(arm ? guard : 0)};
+                p[n++]=LOAD; p[n++]=prev;
+            }
+            p[n++]=HYP; p[n++]=row;
+            p[n++]=HYP; p[n++]=row+1;
+            p[n++]=RUP; p[n++]=4; p[n++]=1;
+            p[n++]=i | (result&truth ? 0 : NEG);
+            if (i+1<states) p[n++]=SAVE;
+        }
+        CHECK(n==sizeof p && VERIFY(g,p)==93);
+        ++valid;
+        /* Select the changed edge, falsify its result, then route both
+           successors through that state. All later states can be false. */
+        for (unsigned row=0; row<MAX; ++row) {
+            unsigned state=row<2 ? row : 1+row/2;
+            unsigned next=state-state%2+2;
+            uint32_t later=(POS(states)-1)&~(POS(next)-1);
+            uint32_t witness=truth^POS(state)^later;
+            if (row>=2 && row%2) witness|=POS(state+15);
+            if (state%2)
+                for (unsigned j=next; j<next+2 && j<states; ++j) witness|=POS(j+15);
+            CHECK(!holds(g.goal,witness));
+            Clause h=g.hyp[row];
+            for (uint32_t m=h.pos|h.neg; m; m&=m-1) {
+                uint32_t flip=m&-m;
+                g.hyp[row]=(Clause){h.pos^flip,h.neg^flip};
+                for (unsigned k=0; k<MAX; ++k) CHECK(holds(g.hyp[k],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[row]=h;
+            }
+        }
+        /* An aliased load or duplicated edge leaves one path open. */
+        for (unsigned j=start; j<sizeof p; j+=span) {
+            BAD_FIELDS(g,p,EDIT(p[j+1],p[j+3]),EDIT(p[j+3],p[j+1]),
+                       EDIT(p[j+5],p[j+7]),EDIT(p[j+7],p[j+5]));
+        }
+        CHECK(VERIFY(g,p)==93);
+    }
+    CHECK(valid==32768 && models==92*valid && negatives-before==152*valid);
+    printf("phi_loops=%zu phi_models=%zu phi_rejected=%zu\n",valid,models,negatives-before);
+}
+
+/* Negating the first inequality gives 2^31 * (x-1) >= 0. The second
+   cancels all but one unit of that coefficient. The invariant is tight
+   at (1,0,1) and after swapping the lower bounds on x and y. */
+static void check_swapped_bounds(void) {
+    size_t before=negatives, valid=0;
+    for (int a=1; a<=255; ++a)
+    for (int b=1; b<=255; ++b) if (a!=b) {
+        Goal g={.atoms=8,.hyps=6,.split=3,.next=7,.goal={8,0},
+            .hyp={{0,1},{2,0},{4,0},{16,0},{32,0},{64,0}},
+            .atom={GE(INT32_MAX,INT32_MIN),GE(INT32_MAX,-INT32_MAX,1),
+                   GE(1,0,0,-1),GE(b-a,a,a,-b),
+                   GE(0,0,-1,0,1),GE(0,-1,0,0,0,1),GE(0,0,0,1,0,0,-1),
+                   GE(b-a,0,0,0,a,a,-b)}};
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,3,3,a,a,b,STEP,
+                     IH,HYP,3,HYP,4,HYP,5,FARKAS,7,4,1,a,a,b};
+        CHECK(VERIFY(g,p)==10);
+        ++valid;
+        BAD_FIELDS(g,p,EDIT(p[9],b),EDIT(p[11],a),EDIT(p[15],4),EDIT(p[17],3),
+                   EDIT(p[23],2),EDIT(p[24],b),EDIT(p[26],a));
+        --g.atom[0].linear[0]; REJECT(g,p);
+        ++g.atom[0].linear[0];
+        /* Reusing the other incoming coordinate breaks conservation,
+           even though the outgoing coordinates have equal weights. */
+        for (unsigned i=1; i<=2; ++i) {
+            Atom *step=&g.atom[3+i];
+            step->linear[3-i]=0;
+            step->linear[i]=-1;
+            REJECT(g,p);
+            step->linear[i]=0;
+            step->linear[3-i]=-1;
+        }
+        CHECK(VERIFY(g,p)==10);
+    }
+    CHECK(valid==255*254 && negatives-before==10*valid);
+    printf("swap_bounds=%zu swap_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2801,7 +2903,9 @@ int main(int argc, char **argv) {
     check_mixed_corners();
     check_triple_layers();
     check_cancelling_products();
-    CHECK(negatives>=32000000);
+    check_phi_feedback();
+    check_swapped_bounds();
+    CHECK(negatives>=38000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
