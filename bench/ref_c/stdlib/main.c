@@ -247,5 +247,7 @@ int main(void) {
     bench_resends();
     bench_drains();
     bench_splitcrc();
+    bench_segments();
+    bench_intersect();
     return fflush(stdout) != 0;
 }
