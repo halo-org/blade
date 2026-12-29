@@ -1176,3 +1176,35 @@ Independent Python references use direct rank counts, a recursive block
 planner, a subsequence table, individual ring cells and a fresh histogram
 per window. Both hashlib and libsodium check the digests. Running the
 benchmarks does not require these tools.
+
+## Pixel filters and neighborhood counts
+
+Each row times 64 grayscale tiles. The last two numbers in the label
+are the height and width in pixels. Both range from 1 to 16. One
+operation generates a tile, transforms it and folds the SHA-512 digest
+of the result into the checksum.
+
+- `ytile_bayer` applies an 8 by 8 Bayer threshold pattern. The filter
+  builds each threshold from three pairs of coordinate bits. It packs
+  each row into bytes with the leftmost pixel in the low bit and zeros
+  in the unused high bits.
+- `ytile_contacts` uses the high three bits of each pixel as its level.
+  It counts unordered pairs of levels across horizontal and vertical
+  edges, including pairs of equal levels. The result stores the upper
+  triangle of the count table as little-endian 16-bit values.
+- `ytile_distances` marks pixels below 18 and the position given by the
+  tile number modulo its size. Forward and backward scans compute the
+  distance in horizontal and vertical steps to the nearest mark. A byte
+  count checks that exactly the marked positions have zero distance.
+- `ytile_edges` applies a Sobel filter in two passes. The filter repeats
+  border pixels and sums the magnitudes of the horizontal and vertical
+  responses. It divides that sum by eight and rounds ties up.
+- `ytile_enlarge` inserts a pixel between neighbors on each axis. The
+  horizontal pass keeps twice the interpolated value so the vertical
+  pass can round once, with ties up. The reader checks that every
+  original pixel survives at its doubled coordinates.
+
+Independent Python references build the threshold matrix recursively,
+count edges in both orientations, search all marks, apply both Sobel
+kernels directly and average the contributing pixels. Both hashlib and
+libsodium check the digests. Neither is needed to run the benchmarks.
