@@ -225,5 +225,7 @@ int main(void) {
     bench_probes();
     bench_spans();
     bench_readings();
+    bench_partitions();
+    bench_pumps();
     return fflush(stdout) != 0;
 }
