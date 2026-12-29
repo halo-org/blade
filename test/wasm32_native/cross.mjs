@@ -967,8 +967,9 @@ console.log(JSON.stringify({gateCases, gateTraps, gateRejections: 4}));
 
 // A compact non-tail return branches to a typed block. Both validators
 // must check the value at the actual branch, not just at the final end.
-function resultBlock(body, valid) {
-    const header = Buffer.from('0061736d010000000105016000017f030201000707010372756e0000', 'hex');
+function resultBlock(body, valid, memory = false) {
+    const exports = memory ? '0503010002071002066d656d6f727902000372756e0000' : '0707010372756e0000';
+    const header = Buffer.from('0061736d010000000105016000017f03020100' + exports, 'hex');
     const ops = Buffer.from('00027f' + body + '0b0b', 'hex');
     const module = Buffer.concat([header, Buffer.from([10, ops.length + 2, 1, ops.length]), ops]);
     assert.equal(WebAssembly.validate(module), valid, body);
@@ -984,6 +985,28 @@ for (const body of [
     '410704400c010b4101', // nothing carried from the inner frame
     '41071a',           // empty fallthrough
 ]) resultBlock(body, false);
+
+// The condition pops first. A taken br_if carries a word to the block
+// or function, while fallthrough keeps the same word for the addition.
+resultBlock('410741000d0041016a', true);
+resultBlock('410741010d0141016a', true);
+resultBlock('41070d00410d', false); // missing value, valid fallthrough
+resultBlock('410741000d001a', false); // missing fallthrough result
+resultBlock('41074101044041000d010b', false); // value below the inner frame
+
+// Use a supported i64.load rather than an unsupported i64.const. The
+// unbranched i64 comparison is valid; neither branch operand may be i64.
+resultBlock('4100290000410029000054', true, true);
+resultBlock('410029000041010d00410029000054', false, true);
+resultBlock('410741002900000d00', false, true);
+
+// The first function returns two words. One word remains after popping
+// the condition; the second word on fallthrough arrives too late.
+const shortPair = Buffer.from(pairModule.replace('0a0e0206004107410d',
+    '0a12020a00410741010d00410d'), 'hex');
+assert.equal(WebAssembly.validate(shortPair), false);
+writeFileSync(moduleFile, shortPair);
+assert.equal(spawnSync(validator, [moduleFile]).status, 1);
 
 // Forward the copies through a commutative tree, never through subtraction
 // or a tee which writes the other operand. record exits both from outside
