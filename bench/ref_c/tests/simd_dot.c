@@ -3,17 +3,19 @@
 #include <float.h>
 #include <math.h>
 
-enum { prefix = 10000, suffix = 97 };
+enum { prefix = 10000, middle = count / 2 - 64, suffix = 97 };
 _Static_assert(sizeof(float) == 4, "f32 inputs");
 
 static void exercise(float expected) {
-    /* The entire gap between these windows is zero on both sides. */
+    /* All inputs between these three windows remain zero. */
     feed(a, prefix * sizeof *a);
     feed(b, prefix * sizeof *b);
+    feed(a + middle, 128 * sizeof *a);
+    feed(b + middle, 128 * sizeof *b);
     feed(a + count - suffix, suffix * sizeof *a);
     feed(b + count - suffix, suffix * sizeof *b);
     run();
-    check(result == expected, "ordered dot result");
+    check(!memcmp(&result, &expected, sizeof result), "ordered dot result bits");
     uint64_t bits = checksum();
     complete(&bits, sizeof bits);
 }
@@ -91,5 +93,29 @@ int main(int argc, char **argv) {
         exercise(1);
         a[i] = a[i + 1] = a[i + 2] = 0;
     }
+    /* The same lane reappears far from either end. Check which contribution
+       rounds away without depending on fused multiply-add behavior. */
+    const int offsets[] = {0, 7, 16, 31};
+    for (unsigned i = 0; i < sizeof offsets / sizeof *offsets; ++i) {
+        int first = offsets[i], center = middle + first, last = count - lanes + first;
+        b[first] = b[center] = b[last] = 1;
+        a[first] = 0x1p24f;
+        a[center] = 1;
+        a[last] = -0x1p24f;
+        exercise(0);
+        a[center] = -0x1p24f;
+        a[last] = 1;
+        exercise(1);
+        a[first] = a[center] = a[last] = 0;
+    }
+    /* Ties on opposite sides of zero must round to the even significand.
+       Adding the negative zero product to a +0 lane still yields +0. */
+    a[middle + 63] = FLT_TRUE_MIN;
+    b[middle + 63] = -0.5f;
+    exercise(0);
+    b[middle + 63] = 1.5f;
+    exercise(2 * FLT_TRUE_MIN);
+    b[middle + 63] = -1.5f;
+    exercise(-2 * FLT_TRUE_MIN);
     finish_cases();
 }

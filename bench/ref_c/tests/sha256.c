@@ -9,7 +9,9 @@ static void vector(const char *msg, const char *expected) {
 }
 
 static void message(const uint8_t *msg, uint32_t n) {
-    feed(&n, sizeof n);
+    uint32_t range[] = {(uint32_t)(msg - input), n};
+    check(range[0] < 64, "message offset");
+    feed(range, sizeof range);
     feed(msg, n);
     sha256(digest, msg, n);
     complete(digest, sizeof digest);
@@ -79,5 +81,20 @@ int main(int argc, char **argv) {
     for (unsigned j = 0; j < 1024 + 63; ++j) input[j] = (uint8_t)random64(&seed);
     for (unsigned i = 0; i < sizeof starts / sizeof *starts; ++i)
         for (uint32_t n = 1; n <= 1024; ++n) message(input + starts[i], n);
+    /* Cross the length-field cliff and block boundary at every possible
+       starting alignment, including the transition over a page. */
+    const unsigned blocks[] = {4, 63, 255};
+    const unsigned tails[] = {0, 55, 56, 63, 64, 65};
+    for (unsigned i = 0; i < 16512; ++i) input[i] = (uint8_t)random64(&seed);
+    for (unsigned offset = 0; offset < 64; ++offset)
+        for (unsigned b = 0; b < sizeof blocks / sizeof *blocks; ++b)
+            for (unsigned j = 0; j < sizeof tails / sizeof *tails; ++j)
+                message(input + offset, 64 * blocks[b] + tails[j]);
+    /* Replay the known-answer messages, including the million-byte case,
+       through the native adapter as well as the standalone C check. */
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        memset(input + i, 'a', cases[i].n);
+        message(input + i, (uint32_t)cases[i].n);
+    }
     finish_cases();
 }

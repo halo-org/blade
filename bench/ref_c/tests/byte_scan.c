@@ -61,6 +61,26 @@ int main(int argc, char **argv) {
         p[33] = (unsigned char)(w / 64);
         p[34] = misses[w % (sizeof misses - 1)];
     }
+    /* Place each ordered byte pair across a 64-byte boundary rather
+       than on its even side. Keep distinct guards on both sides. */
+    enum { pairs = 256 * 256, seam = base + probes * 256,
+           pages = seam + pairs * 128, spans = 3 * 64 };
+    _Static_assert(pages % 4096 == 0 && pages + 4095 + spans * 12288 <= size - block,
+                   "page windows overlap");
+    size_t align = (4096 - (uintptr_t)source % 4096) % 4096;
+    for (unsigned w = 0; w < pairs; ++w) {
+        unsigned char *p = source + align + seam + w * 128 + 62;
+        p[0] = ' ';
+        p[1] = w >> 8;
+        p[2] = w & 255;
+        p[3] = ';';
+    }
+    for (unsigned w = 0; w < spans; ++w) {
+        unsigned char *p = source + align + pages + w * 12288 + 4095 - w % 64;
+        unsigned n = 4095 + w / 64;
+        for (unsigned j = 0; j < n + 2; ++j) p[j] = (unsigned char)(j * 127 + w);
+        p[0] = p[n + 1] = '"';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -72,6 +92,16 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 64, 65};
         feed(range, sizeof range);
         verify(base + w * 256 + range[0], range[1] + 2);
+    }
+    for (unsigned w = 0; w < pairs; ++w) {
+        uint32_t range[] = {62, 2};
+        feed(range, sizeof range);
+        verify(align + seam + w * 128 + 62, 4);
+    }
+    for (unsigned w = 0; w < spans; ++w) {
+        uint32_t range[] = {4095 - w % 64, 4095 + w / 64};
+        feed(range, sizeof range);
+        verify(align + pages + w * 12288 + range[0], range[1] + 2);
     }
     finish_cases();
 }
