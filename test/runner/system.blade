@@ -279,6 +279,96 @@
     (need (== count 1024) "mapped IP and CIDR pairs")
     (return count))
 
+  (fn route-orders ((s (ref Launch)) (p (ref Plan)) (suite (slice u8))) u64
+    (uses linux (write s p) (read suite))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (let start (find suite "  (fn main "))
+    (let entry
+      "(fn main () u64 (bounds (stack 4096) (steps 4294967296)) (spec (ensures (== result 0))) (let (mut keys) (type (array Address 6))) (let (mut probes) (type (array Address 6)))")
+    (let setup
+      "(for rank 0 720 (let (mut slots) (type (array Route 6))) (let (mut table) (type RouteTable (routes-init slots))) (let t (ref table)) (let (mut order) (type (array u64 6))) (for i 0 6 (set! (at order i) i))")
+    (let shuffle
+      "(let (mut code) (type u64 rank)) (for i 0 6 (let n (- 6 i)) (let j (% code n)) (set! code (/ code n)) (let id (at order j)) (set! (at order j) (at order (- n 1)))")
+    (let insert
+      "(let key (at keys id)) (assert (route-put t (ref key) (+ id 1))) (assert (== (route-count t) (+ i 1)))) (let extra (at probes 0)) (assert (not (route-put t (ref extra) 123)))")
+    (let check
+      "(for i 0 6 (let ip (at probes i)) (let key (at keys i)) (let hit (route-lookup t (ref ip))) (assert (== hit.value (+ i 1))) (same (ref hit.prefix) (ref key))")
+    (let replace
+      "(let (mut alias) (type Address (Address ip.family key.bits ip.hi ip.lo))) (assert (route-put t (ref alias) (+ 31 i))) (assert (== (route-count t) 6)) (let next (route-lookup t (ref ip))) (assert (== next.value (+ 31 i))) (same (ref next.prefix) (ref key)))) (return 0)))")
+    (let run (args setup (args shuffle (args insert (args check replace)))))
+    (for family 0 2
+      (let mapped (== family 1))
+      (let stem (select mapped "::ffff:" ""))
+      (let (mut bits) (Cursor "0 8 9 17 25 32"))
+      (let (mut ips)
+        (Cursor
+          "11.0.0.1 10.127.255.254 10.135.127.255 10.135.200.127 10.135.200.136 10.135.200.135"))
+      (let (mut program) (join (window suite 0 start) entry))
+      (for i 0 6
+        (let width (+ (decimal (next-item (ref bits))) (select mapped 96 0)))
+        (let key (join stem (join "10.135.200.135/" (digits-of width))))
+        (let address (join stem (next-item (ref ips))))
+        (let values (join (digits-of i) (join "|" (join key (join "|" address)))))
+        (let line
+          "(set! (at keys $1) (parse-cidr \"$2\")) (set! (at probes $1) (parse-ip \"$3\"))")
+        (set! program (args program (formatted line values))))
+
+      (check-prefixes s p (args program run)))
+
+    (return (* 2 (* 720 12))))
+
+  (fn fixture-cuts
+    ((s (ref Launch)) (p (ref Plan)) (file (slice u8)) (names (slice u8))) unit
+    (uses linux (write s p) (read file names))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let src (source file))
+    (let closure (changed p.primary file "@/short.blade"))
+    (let rows (audit-pair s (args "cost" p.primary)))
+    (let (mut list) (Cursor names))
+    (let command (args "build/blade_rel build --nonfunc" closure))
+    (while (> (len list.data) 0)
+      (decreases (len list.data))
+      (let fn-name (next-item (ref list)))
+      (let id (function-id src fn-name))
+      (let label (join (spelling src 1) (join "." fn-name)))
+      (let index (find rows (args "(cost" (args label "(frame"))))
+      (need (< index (len rows)) label)
+      (let (mut rest-rows) (Cursor (rest rows index)))
+      (let line (split (ref rest-rows) 10))
+      (let prefix "(steps (bound ")
+      (let offset (find line prefix))
+      (need (< offset (len line)) label)
+      (let (mut steps) (Cursor (rest line (+ offset (len prefix)))))
+      (let declared (split (ref steps) 41))
+      (need (== (find steps.data " (charged ") 0) label)
+      (set! steps.data (rest steps.data 10))
+      (let charged (decimal (split (ref steps) 41)))
+      (need (and (> charged 1) (<= charged (decimal declared))) label)
+      (let old (join "(steps " (join declared ")")))
+      (for delta 0 2
+        (let replacement (join "(steps " (join (digits-of (- charged delta)) ")")))
+        (store s "@/short.blade" (edit-source src fn-name old replacement))
+        (for tier 0 2
+          (let cc
+            (select
+              (== tier 0)
+              (args "build/blade1 --internal-dev --nonfunc" closure) command))
+          (if (== delta 0)
+            (body
+              (build-image s cc "@/at-charge")
+              (verify-both s "@/at-charge" 0))
+            (body
+              (reject s cc 53 (args "steps budget:" fn-name))))))
+
+      (lower s src id "stack")
+      (compact-cut s rows src id command)
+      (reject s command 8 "declared stack bound exceeded")
+      (set! p.edges (+ p.edges 3)))
+
+    (return unit))
+
   (fn routing ((s (ref Launch)) (p (ref Plan)) (src Source) (audit (slice u8))) unit
     (uses linux (write s p) (read src audit))
     (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
@@ -316,7 +406,10 @@
     (metric "netaddr_vectors=" (+ vectors more))
     (metric " netaddr_malformed=" (+ bad more))
     (metric " netaddr_roundtrips=512 netaddr_containment=" (+ (* 33 32) (* 129 128)))
-    (metric " netaddr_lpm=162 netaddr_audits=" p.audits)
+    (metric " netaddr_lpm=" (+ 162 (route-orders s p data)))
+    (metric " netaddr_audits=" p.audits)
+    (fixture-cuts s p suite
+      "same vector vectors bad malformed round-trip differential flipped prefixes routes boundaries main")
     (return unit))
 
   (fn replay ((s (ref Launch)) (p (ref Plan)) (tier (slice u8))) unit
@@ -410,6 +503,48 @@
 
     (need (and (== (- p.edges controls) 20) (== (- p.live live) 20480)) "epoll tokens"))
 
+  (fn rewatch ((s (ref Launch)) (p (ref Plan))) unit
+    (uses linux (write s p))
+    (bounds (stack 524288) (heap 536870912) (steps 18446744073709551615))
+
+    (let header
+      "(module Rewatch (export main) (import Frames Reactor) (fn main () u64 (uses linux) (bounds (stack 4096) (steps 1048576)) (spec (ensures (== result 0)))")
+    (let start
+      "(let ep (reactor-open)) (assert (< ep 0x80000000)) (let pair (reactor-pair)) (let fd pair.server) (assert (< fd 0x80000000)) (let (mut data) (type (array u8 1)))")
+    (let loop
+      "(for i 0 32 (let token (u32 (<< (u64 1) i))) (let next (u32 (^ 0xffffffff (u64 token)))) (assert (and (!= token 0) (!= next 0)))")
+    (let missing
+      "(assert (== (reactor-watch ep fd token FrameAction.Read false) 0xfffffffffffffffe)) (assert (== (reactor-watch ep fd token FrameAction.Closed false) 0xfffffffffffffffe))")
+    (let register
+      "(assert (== (reactor-watch ep fd token FrameAction.Read true) 0)) (assert (== (reactor-watch ep fd next FrameAction.Read true) 0xffffffffffffffef)) (assert (== (reactor-poll ep 0) 0))")
+    (let ready
+      "(set! (at data 0) (u8 i)) (assert (== (reactor-send pair.client data) 1)) (assert (== (reactor-poll ep 0) token)) (assert (== (reactor-watch ep fd next FrameAction.Read false) 0)) (assert (== (reactor-poll ep 0) next))")
+    (let remove-watch
+      "(assert (== (reactor-watch ep fd token FrameAction.Closed false) 0)) (assert (== (reactor-poll ep 0) 0))")
+    (let replay-watch
+      "(assert (== (reactor-watch ep fd token FrameAction.Read true) 0)) (assert (== (reactor-poll ep 0) token)) (assert (== (read fd data) 1)) (assert (== (at data 0) i)) (assert (== (reactor-poll ep 0) 0))")
+    (let finish
+      "(assert (== (close fd) 0)) (assert (== (close pair.client) 0)) (assert (== (close ep) 0)) (return 0)))")
+    (let setup (args (args header start) (args loop (args missing register))))
+    (let cycle (args (args ready remove-watch) (args replay-watch remove-watch)))
+    (let valid (args setup (args cycle (join ") " finish))))
+    (let stale (changed valid "(reactor-poll ep 0) next" "(reactor-poll ep 0) token"))
+    (let files "src/std/encoding/frames.blade src/std/system/reactor.blade @/watch")
+    (for tier 0 2
+      (let mode (select (== tier 0) "dev" "release"))
+      (let cmd (args (compile-mode mode) (args "--invariants" files)))
+      (for fault 0 2
+        (store s "@/watch" (select (== fault 0) valid stale))
+        (build-image s cmd "@/cycle")
+        (check-image s p mode "@/cycle" p.probe)
+        (execute s "@/cycle" (select (== fault 0) 0 255))
+        (require s (== (len s.output) 0) "epoll watch lifecycle"))
+
+      (set! p.live (+ p.live 32))
+      (set! p.edges (+ p.edges 97)))
+
+    (return unit))
+
   (fn epoll ((s (ref Launch)) (p (ref Plan)) (src Source)) unit
     (uses linux (write s p) (read src))
     (bounds (stack 262144) (heap 536870912) (steps 18446744073709551615))
@@ -467,6 +602,8 @@
     (set! p.controls (+ p.controls 1))
     (need (and (== p.runs 256) (== p.edges 14)) "async replay coverage")
     (watch-tokens s p)
+    (rewatch s p)
+    (fixture-cuts s p "test/blade/stdlib/async_corpus.blade" "requests")
     (metric "async_replays=" p.runs)
     (metric " async_audits=" p.audits)
     (metric " async_live_bytes=" p.live)
@@ -609,6 +746,50 @@
 
     (return unit))
 
+  (fn batch-widths ((s (ref Launch)) (p (ref Plan)) (src Source)) unit
+    (uses linux (write s p) (read src))
+    (bounds (stack 524288) (heap 268435456) (steps 18446744073709551615))
+
+    (let base (window src.data 0 (find src.data "  (fn order ")))
+    (let entry
+      "(fn main () u64 (bounds (stack 131072) (steps 2147483648)) (spec (ensures (== result 0))) (let (mut jobs) (type (array UringJob 9)))")
+    (let limits
+      "(let (mut count) (type u64 0)) (let (mut valid) (type u64 0)) (let (mut limit) (type u64 1)) (for n 0 9 (for rank 0 6561 (when (< rank limit) (let (mut code) (type u64 rank))")
+    (let decode
+      "(let (mut polls) (type u64 0)) (let (mut cancels) (type u64 0)) (for i 0 8 (when (< i n) (let digit (% code 3)) (set! code (/ code 3))")
+    (let bits
+      "(when (== digit 1) (set! polls (| polls (<< 1 i)))) (when (== digit 2) (set! cancels (| cancels (<< 1 i))))")
+    (let ops
+      "(let op (cond (on (== digit 1) UringOp.PollIn) (on (== digit 2) UringOp.Cancel) UringOp.Nop)) (set! (at jobs i op) op)))")
+    (let check
+      "(let accepted (valid-batch (window jobs 0 n))) (assert (== accepted (== (<< polls 1) cancels))) (when accepted (set! valid (+ valid 1))) (set! count (+ count 1)))) (set! limit (* limit 3)))")
+    (let totals
+      "(assert (and (== count 9841) (== valid 88))) (for i 0 9 (set! (at jobs i op) UringOp.Nop)) (assert (not (valid-batch jobs)))")
+    (let width
+      "(let (mut data) (type (array u8 8193))) (for pos 0 8 (for side 0 2 (let op (select (== side 0) UringOp.Read UringOp.Write))")
+    (let check-width
+      "(for n 8191 8194 (set! (at jobs pos) (UringJob op 0 (window data 0 n) 0)) (assert (== (valid-batch (window jobs 0 8)) (< n 8193)))) (set! (at jobs pos op) UringOp.Nop))) (return 0)))")
+    (let first (args (args entry limits) (args decode bits)))
+    (let last (args (args ops check) (args totals (args width check-width))))
+    (let program (join base (args first last)))
+    (let before p.edges)
+    (let positive p.runs)
+    (let (mut modes) (Cursor p.modes))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let tier (next-item (ref modes)))
+      (let cmd (args (compile-mode tier) "--nonfunc --invariants @/widths"))
+      (store s "@/widths" program)
+      (build-image s cmd "@/width")
+      (check-image s p tier "@/width" 0)
+      (execute s "@/width" 0)
+      (set! p.runs (+ p.runs 88 32))
+      (set! p.edges (+ p.edges 9753 17)))
+
+    (need
+      (and (== (- p.runs positive) 360) (== (- p.edges before) 29310))
+      "batch length matrix"))
+
   (fn ownership ((s (ref Launch)) (p (ref Plan))) unit
     (uses linux (write s p))
     (bounds (stack 262144) (heap 33554432) (steps 18446744073709551615))
@@ -716,6 +897,7 @@
         (ownership s p)
         (slot-cases s p pure)
         (batch-cases s p pure)
+        (batch-widths s p pure)
         (edited-controls s p pure)
         (uring s p)
         (set! key "uring"))
