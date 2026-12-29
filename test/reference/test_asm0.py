@@ -240,6 +240,28 @@ def relative_fields(asm):
     print(f'asm0_relative_fields={count}')
 
 
+def aligned_fields(asm):
+    # The four-byte references, SIB displacement and eight-byte immediate
+    # must survive every split across a page, including before the first
+    # byte and after the last. The final call targets the start of the pad.
+    block = (b'lea r15,tail jne tail mov r10,[r12-129] '
+             b'mov r11,0x80ff007f01020304 :tail call head ret')
+    encoded = bytes.fromhex('4c8d3d 18000000 0f85 12000000 4d8b9424 7fffffff '
+                            '49bb 040302017f00ff80 e8')
+    assert len(encoded) == 32
+    count = 0
+    for edge in (4096, 16384, 65536):
+        for offset, width in ((3, 4), (9, 4), (17, 4), (23, 8), (32, 4)):
+            for split in range(width + 1):
+                pad = b'A' * (edge - len(elf(b'')) - offset - split)
+                source = b':head "' + pad + b'" ' + block
+                code = pad + encoded + pack('<i', -len(pad) - 36) + b'\xc3'
+                assert run(asm, source) == elf(code), (edge, offset, split)
+                count += 1
+    assert count == 87
+    print(f'asm0_aligned_fields={count}')
+
+
 def wide_moves(asm):
     # A 32-bit destination clears the upper half. A sign-extended imm32
     # and an exact 64-bit literal require different opcodes. Compare both
@@ -494,6 +516,7 @@ if __name__ == '__main__':
         immediate_forms(assembler)
         unary_and_product(assembler)
         relative_fields(assembler)
+        aligned_fields(assembler)
         wide_moves(assembler)
         data_fields(assembler)
         fixups(assembler)

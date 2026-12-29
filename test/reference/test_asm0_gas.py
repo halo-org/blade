@@ -146,6 +146,45 @@ def displacement_bytes():
                 yield f'movb {mem},{reg}', f'{rex}mov {mem},{LOW[i]}'
 
 
+def sib_fields():
+    # RSP and R12 need a no-index SIB even when the displacement is zero.
+    # Cross each remaining signed byte with the ALU direction bits, then
+    # test the same low bytes under two distinct upper-word patterns.
+    for base in ('rsp', 'r12'):
+        for i, reg in enumerate(REGS):
+            for high in (0, 0x7f8000, -0x808100):
+                for low in range(-128, 128):
+                    if not high and low in (-128, -127, -125, -2, -1, 0, 1, 2, 125, 126, 127):
+                        continue  # Already exercised by the operand matrices.
+                    disp = high + low
+                    seed = f'[{base}{disp:+#x}]'
+                    gas = f'[{base}{disp:+}]'
+                    for op in (*ALU, 'test'):
+                        yield f'{op} {reg},{seed}', f'{op} {reg},{gas}'
+                        yield f'{op} {seed},{reg}', f'{op} {gas},{reg}'
+                    if high:
+                        yield f'mov {reg},{seed}', f'mov {reg},{gas}'
+                        yield f'mov {seed},{reg}', f'mov {gas},{reg}'
+                        yield f'movb {reg},{seed}', f'movzx {reg},byte ptr {gas}'
+                        rex = 'rex ' if i < 4 and base == 'rsp' else ''
+                        yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
+
+
+def move_lanes():
+    # Walk a changed byte through every lane of two nonuniform constants.
+    # A write to a 32-bit register zeroes its high half. Every 64-bit
+    # pattern here needs a full movabs even after replacing its top byte.
+    for width, pattern in ((4, 0x7f80fe01), (8, 0xa5c3ff00807f01fe)):
+        for shift in range(0, 8 * width, 8):
+            for byte in range(256):
+                value = (pattern & ~(255 << shift)) | (byte << shift)
+                if value == pattern:
+                    continue
+                for i, reg in enumerate(REGS):
+                    target = f'mov {DWORD[i]}' if width == 4 else f'movabs {reg}'
+                    yield f'mov {reg},{value:#x}', f'{target},{value}'
+
+
 def signed_words():
     # Vary every byte of a disp32 against a nonzero background. Pass that
     # same signed word through the immediate encoder in a different radix.
@@ -245,6 +284,23 @@ def nested_chains():
             yield f'jge {target}', f'{{disp32}} jge {target}'
 
 
+def strided_fixups():
+    # A fixed 128-byte cell leaves no opportunity to hide a PC-relative
+    # off-by-one behind variable instruction widths. Interleave links to
+    # the same cell, immediate neighbors and targets across 32/64 KiB.
+    jumps = ('jo', 'jns', 'jb', 'jae', 'je', 'jne', 'jl', 'jg')
+    for i in range(640):
+        yield f':cell_{i} call cell_{639-i}', f'cell_{i}: call cell_{639-i}'
+        for j, delta in enumerate((0, 1, -1, 255, -256, 511, -512, 513)):
+            target = f'cell_{(i + delta) % 640}'
+            reg = REGS[(i + j) % len(REGS)]
+            jump = jumps[(i + j) % len(jumps)]
+            yield f'lea {reg},{target}', f'lea {reg},[rip+{target}]'
+            yield f'{jump} {target}', f'{{disp32}} {jump} {target}'
+        # 5 + 8 * (7 + 6) + 19 = 128.
+        yield '"' + 'p' * 19 + '"', '.fill 19, 1, 112'
+
+
 def branches():
     # GAS normally relaxes short branches. Force rel32 at and on either
     # side of the rel8 boundary; also compare unforced long branches below.
@@ -319,6 +375,18 @@ def outside_seed():
             yield f'cmov{cc} {reg}, {REGS[15 - i]}'
             yield f'set{cc} {LOW[i]}'
 
+    # Explicit indices and scales are outside the seed dialect. Exercise
+    # every real base/index pair including R12 as an index (unlike RSP).
+    for i, base in enumerate(REGS):
+        for j, index in enumerate(REGS):
+            if index == 'rsp':
+                continue
+            for k, scale in enumerate((1, 2, 4, 8)):
+                reg = REGS[(i + j + k) % 16]
+                for disp in (-129, -128, 127, 128):
+                    mem = f'[{base}+{index}*{scale}{disp:+}]'
+                    yield f'mov {reg},{mem}' if disp < 0 else f'xor {mem},{reg}'
+
 
 def rejected(asm):
     lines = list(outside_seed())
@@ -333,7 +401,8 @@ def rejected(asm):
         cases = [f'mov [{reg}], [{reg}]', f'mov {reg}, [{reg}+r9*3]',
                  f'neg {reg}, 7', f'shr {reg}, r8', f'test {reg},', f'add {reg}, [rsp',
                  f'xor {reg},[{reg}+]', f'test [{reg}-],r9', f'sar {reg},256',
-                 f'cmp {reg},[r12+r9*16]']
+                 f'cmp {reg},[r12+r9*16]', f'mov r9,[{reg}+rsp*2-128]',
+                 f'mov [r12+{reg}*5+127],r8', f'lea r15,[{reg}+r8*8+]']
         for value in (-2**31 - 1, 2**31):
             cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
             cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
@@ -364,6 +433,10 @@ def differential(asm):
     assert edges == 73728, edges
     disp8 = cross_independent(asm, displacement_bytes())
     assert disp8 == 250880, disp8
+    sib = cross_independent(asm, sib_fields())
+    assert sib == 404672, sib
+    lanes = cross_independent(asm, move_lanes())
+    assert lanes == 48960, lanes
     words = cross_independent(asm, signed_words())
     assert words == 49152, words
     immediates = cross_independent(asm, immediate_bytes())
@@ -374,10 +447,13 @@ def differential(asm):
     assert chains == 4871, chains
     nested = cross_check(asm, nested_chains())
     assert nested == 3174, nested
+    strided = cross_check(asm, strided_fixups())
+    assert strided == 11520, strided
     unsupported, malformed = rejected(asm)
-    total = len(batch) + 6 + extra + edges + disp8 + words + immediates
+    assert (unsupported, malformed) == (4880, 217)
+    total = len(batch) + 6 + extra + edges + disp8 + sib + lanes + words + immediates
     print(f'GNU as: exact seed match, {total} instructions, '
-          f'{fixups + chains + nested} branch, data and RIP-relative lines, '
+          f'{fixups + chains + nested + strided} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 
 
