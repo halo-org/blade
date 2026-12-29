@@ -16,6 +16,10 @@
 #include "subnets.h"
 #include "queues.h"
 #include "records.h"
+#include "respout.h"
+#include "h2out.h"
+#include "socketout.h"
+#include "journals.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -585,6 +589,91 @@ static void record_cases(void) {
     check(!expand_record(src, sizeof src, 15, out, sizeof out, &n), "truncated text segment");
 }
 
+static void lzblock_cases(void) {
+    uint8_t raw[129], wire[133];
+    for (unsigned i = 0; i < sizeof raw; ++i) raw[i] = i;
+    check(pack(raw, sizeof raw, wire, sizeof wire) == 133 && wire[2] == 127 &&
+          !memcmp(wire+3, raw, 128) && wire[131] == 0 && wire[132] == 128,
+          "split literal run");
+    memset(wire, 0xcc, sizeof wire);
+    check(!pack(raw, sizeof raw, wire, 132) && wire[131] == 0xcc && wire[132] == 0xcc,
+          "no partial literal tag");
+    const uint8_t repeat[] = {10,0,1,'A','Z',132,2,0,0};
+    check(unpack(repeat, 8, raw, 10) == 10 && !memcmp(raw, "AZAZAZAZAZ", 10),
+          "two-byte overlapping match");
+    check(unpack(repeat, 9, raw, 10) == SIZE_MAX, "trailing block tag");
+}
+
+static void reply_cases(void) {
+    struct reply_atom tree[] = {{'%',1,NULL,0}, {'+',0,TEXT("k")}, {'~',2,NULL,0},
+                                {'#',1,NULL,0}, {'$',0,TEXT("A\0B")}};
+    const char expected[] = "%1\r\n+k\r\n~2\r\n#t\r\n$3\r\nA\0B\r\n";
+    size_t n = sizeof expected-1;
+    uint8_t out[64] = {0};
+    check(format_reply(tree, 5, out, n-1) == n && out[0] == 0, "short RESP output");
+    check(format_reply(tree, 4, out, n) == 0 && out[0] == 0, "incomplete RESP set");
+    check(format_reply(tree, 5, out, n) == n && !memcmp(out, expected, n), "RESP map");
+    tree[3].value = 2;
+    check(!format_reply(tree, 5, out, n), "invalid RESP truth value");
+    struct reply_atom low = {':',INT64_MIN,NULL,0};
+    check(format_reply(&low, 1, out, 64) == 23 &&
+          !memcmp(out, ":-9223372036854775808\r\n", 23), "minimum RESP integer");
+}
+
+static void h2out_cases(void) {
+    struct h2_sender s = {.client=1, .last=INT32_MAX};
+    uint8_t out[64] = {0};
+    check(send_frame(&s, out, 32, 4, 0, 0, NULL, 0, 0, 0).status == 17 &&
+          !s.started && !out[0], "preface must fit");
+    check(send_frame(&s, out, 33, 4, 0, 0, NULL, 0, 0, 0).bytes == 33 &&
+          !memcmp(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) && out[27] == 4,
+          "HTTP/2 preface and settings");
+    check(send_frame(&s, out, 64, 0, 1, 1, TEXT("abc"), 4, 2).status == 3,
+          "insufficient stream credit");
+    check(send_frame(&s, out, 64, 1, 0, 1, TEXT("x"), 0, 0).bytes == 10 && s.pending == 1,
+          "begin field section");
+    check(send_frame(&s, out, 64, 6, 0, 0, TEXT("12345678"), 0, 0).status == 1 && s.pending == 1,
+          "no interleaved ping");
+    check(send_frame(&s, out, 64, 9, 255, 1, TEXT("y"), 0, 0).bytes == 10 && !s.pending &&
+          out[4] == 4 && out[9] == 'y', "end field section and ignore unknown flags");
+}
+
+static void socketout_cases(void) {
+    struct socket_sender s = {0};
+    uint8_t out[8];
+    check(queue_socket(&s, 2, 1, TEXT("AB"), 0x01020304), "queue socket frame");
+    check(flush_socket(&s, out, 3) == 3 && s.pending == 5 &&
+          !queue_socket(&s, 9, 1, NULL, 0, 0), "blocked midway through mask key");
+    check(flush_socket(&s, out+3, 5) == 5 && !s.pending &&
+          !memcmp(out, "\x82\x82\x01\x02\x03\x04@@", 8), "masked frame");
+    check(!queue_socket(&s, 1, 1, TEXT("\xf4\x90\x80\x80"), 0), "invalid text scalar");
+    s.server = 1;
+    check(!queue_socket(&s, 8, 1, TEXT("\x03\xf2"), 0), "server close code 1010");
+    s.server = 0;
+    check(queue_socket(&s, 8, 1, TEXT("\x03\xf2"), 0) && flush_socket(&s, out, 8) == 8 &&
+          !queue_socket(&s, 2, 1, NULL, 0, 0), "client close precludes more data");
+}
+
+static void journal_cases(void) {
+    struct journal q = {.capacity=64};
+    struct log_event e = {.kind=77};
+    uint8_t payload[32] = {1,2,3};
+    check(journal_push(&q, 7, 9, 11, NULL, 0) && journal_push(&q, 8, 9, 12, NULL, 0),
+          "two empty trace records");
+    check(!journal_push(&q, 9, 9, 13, payload, 32) && q.first == 0 && q.next == 2,
+          "non-overwriting queue stays full");
+    q.overwrite = 1;
+    check(journal_push(&q, 9, 9, 13, payload, 32) && q.first == 2 && q.used == 64,
+          "discard two events for one");
+    q.data[0] ^= 1;
+    check(!journal_decode(q.data, q.used, &e) && e.kind == 77, "bad trace checksum");
+    q.data[0] ^= 1;
+    check(journal_pop(&q, &e) && e.seq == 2 && e.tick == 13 && e.actor == 9 && e.kind == 9 &&
+          e.size == 32 && !memcmp(e.payload, payload, 32), "trace payload survives eviction");
+    q.first = q.next = UINT64_MAX;
+    check(!journal_push(&q, 0, 0, 0, NULL, 0), "trace has no next sequence number");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -615,4 +704,9 @@ void test_kernels(void) {
     subnet_cases();
     queue_cases();
     record_cases();
+    lzblock_cases();
+    reply_cases();
+    h2out_cases();
+    socketout_cases();
+    journal_cases();
 }

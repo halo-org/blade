@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 308 workloads in both Blade Dev and Release,
+The first command checks 373 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -68,6 +68,11 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [subnets](subnets.blade) | IPv4 and IPv6 containment, CIDR text round trips, short outputs, prefix replacement and longest matches |
 | [queues](queues.blade) | Byte ring skips and lookahead, clock saturation, timer cancellation, reuse and expiry |
 | [records](records.blade) | DNS record expansion and re-encoding for A, AAAA, TXT, CNAME and SRV |
+| [lzblocks](lzblocks.blade) | LZ77 literal and match limits, short buffers, overlapping copies and malformed blocks |
+| [respout](respout.blade) | RESP tree sizes and writes, nested maps and sets, nullable values, signed extremes and short outputs |
+| [h2out](h2out.blade) | HTTP/2 prefaces, padding, flow control, priority, push promises, GOAWAY order and extension frames |
+| [socketout](socketout.blade) | WebSocket frame writes, split masks, binary continuations, close frames and UTF-8 errors |
+| [journals](journals.blade) | Trace queue eviction, wraparound, sequence limits, frame checksums and decoding |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -122,6 +127,22 @@ CIDR parsing uses the system `inet_pton` for the address and C code for
 prefix masking and route lookup. The subnet rows use `inet_ntop` for
 address text. Their C table keeps longer prefixes first. A route value
 of zero is distinct from a missing route.
+
+The LZ77 block rows check the status, size and full destination buffer,
+including any prefix written before failure. The C RESP writer consumes
+one tree in preorder and stages up to 128 bytes. It reports the required
+size even when the destination is too short.
+
+The HTTP/2 writer starts a new connection per operation. Its SETTINGS
+payloads are empty or set the concurrent stream limit. The WebSocket
+reference stages a frame before copying it out in up to two writes.
+It fragments binary messages only. The checksums include write progress
+and the contents of the output buffer.
+
+The C trace model compacts the queue after each removal instead of
+wrapping the stored bytes. Each queue operation tries six appends and
+then drains the queue. The decoder rows each check one frame. The bad
+version case recomputes the checksum to isolate the version check.
 
 The DNS record rows start with a compressed owner name. They check the
 wire length consumed and the entire output buffer, including bytes beyond
