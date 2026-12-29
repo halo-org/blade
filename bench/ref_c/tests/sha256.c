@@ -163,5 +163,17 @@ int main(int argc, char **argv) {
         for (unsigned j = 0; j < sizeof lengths4 / sizeof *lengths4; ++j)
             message(input + offset, lengths4[j]);
     }
+    /* The native adapter starts at byte 64 plus the offset. End the
+       message at a page boundary or an eight-byte distance from it,
+       then step one byte in either direction at every alignment. */
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        uint8_t *msg = input + offset;
+        unsigned end = 4096 - 64 - offset;
+        for (unsigned j = 0; j <= end; ++j) msg[j] = (uint8_t)(j + j / 64);
+        for (unsigned j = 0; j < 3; ++j) {
+            message(msg, end - 9 + j);
+            message(msg, end - 1 + j);
+        }
+    }
     finish_cases();
 }

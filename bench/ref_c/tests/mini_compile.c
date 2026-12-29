@@ -329,6 +329,24 @@ static void recover(uint32_t x, uint32_t y, uint32_t z) {
     returns((z ^ ((uint64_t)x + y)) * (0 - (uint64_t)x), lines / 8);
 }
 
+/* Translate the factored difference of squares, then reuse the second
+   input after the product. Check against separate wide squares. */
+static void squares(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r0 r%u\n"
+                         "sub r%u r%u\nmul r0 r%u\nxor r0 r%u\nret\n",
+                         x, a, y, b, x, a, b, a, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "squares IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 3 * 3 + 4 + 1;
+    }
+    exercise(want);
+    returns(((uint64_t)x * x - (uint64_t)y * y) ^ y, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -429,5 +447,9 @@ int main(int argc, char **argv) {
     recover(UINT32_MAX, UINT32_MAX, 1);
     recover(65537, UINT32_C(1) << 31, UINT32_MAX);
     recover(UINT32_C(1) << 31, 3, INT32_MAX);
+    squares(0, UINT32_MAX);
+    squares(UINT32_MAX, 65537);
+    squares(INT32_MAX, UINT32_C(1) << 31);
+    squares(UINT32_MAX, UINT32_MAX);
     finish_cases();
 }

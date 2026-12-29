@@ -321,6 +321,36 @@ static void tables(clause *f) {
     }
 }
 
+/* Compose two truth tables. The second table reads x0 and the first
+   result, not the original x1. Check each requested output by enumerating
+   the four possible inputs independently of the clause encoding. */
+static void compose(clause *f) {
+    for (int a = 0; a < 16; ++a) {
+        for (int b = 0; b < 16; ++b) {
+            for (int want = 0; want < 2; ++want) {
+                int n = 0, possible = 0;
+                for (int pair = 0; pair < 4; ++pair) {
+                    int first = (a >> pair) & 1;
+                    int index = (pair & 1) + 2 * first;
+                    if (((b >> index) & 1) == want) possible = 1;
+                    f[n++] = forbid(pair + 4 * (1 - first), 2);
+                    clause second = forbid(pair + 4 * (1 - ((b >> pair) & 1)), variables - 1);
+                    second.lit[1] += 2;
+                    f[n++] = second;
+                    f[n++] = forbid(pair + 4 * (1 - want), variables - 1);
+                }
+                exercise(f, n, possible);
+                if (possible) {
+                    const int *v = states[0].value;
+                    int first = (a >> (v[0] + 2 * v[1])) & 1;
+                    check(v[2] == first && v[variables - 1] == want, "composed outputs");
+                    check(((b >> (v[0] + 2 * first)) & 1) == want, "composed witness");
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -370,5 +400,6 @@ int main(int argc, char **argv) {
     triangle(f);
     ring(f);
     tables(f);
+    compose(f);
     finish_cases();
 }

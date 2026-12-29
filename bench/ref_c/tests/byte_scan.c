@@ -176,6 +176,21 @@ int main(int argc, char **argv) {
         p[8] = w >> 8;
         p[16] = w & 255;
     }
+    /* Bracket each byte with every ordered pair of delimiters. Place
+       the last delimiter before the reversed copy on a word boundary. */
+    enum { flank = borders + pairs * 32, brackets = 16 * 256 * 16 };
+    _Static_assert(flank + 4095 + brackets * 32 <= size - block, "delimiter pairs");
+    for (unsigned w = 0; w < brackets; ++w) {
+        unsigned char *p = source + align + flank + w * 32 + 13;
+        p[0] = 0;
+        p[1] = hits[w >> 12];
+        p[2] = (w >> 4) & 255;
+        p[3] = hits[w & 15];
+        p[4] = p[3] | 128;
+        p[5] = p[2] ^ 128;
+        p[6] = p[1] | 128;
+        p[7] = 255;
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -232,6 +247,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 16};
         feed(range, sizeof range);
         verify(align + borders + w * 32 + range[0], 18);
+    }
+    for (unsigned w = 0; w < brackets; ++w) {
+        uint32_t range[] = {13, 6};
+        feed(range, sizeof range);
+        verify(align + flank + w * 32 + range[0], 8);
     }
     finish_cases();
 }

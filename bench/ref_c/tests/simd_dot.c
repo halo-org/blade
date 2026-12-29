@@ -206,5 +206,18 @@ int main(int argc, char **argv) {
             exercise(sign * (2 * FLT_MIN + rounded[i] * FLT_TRUE_MIN));
         }
     }
+    /* The spacing just below 2^24 is half the spacing above it.
+       A three-quarter adjustment survives only toward zero. Cancel
+       the large contribution in the last window to expose the residue. */
+    a[8] = a[count - lanes + 8] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        b[16] = b[middle + 16] = b[count - lanes + 16] = 1;
+        a[16] = sign * 0x1p24f;
+        a[count - lanes + 16] = -a[16];
+        a[middle + 16] = sign * 0.75f;
+        exercise(0);
+        a[middle + 16] = -sign * 0.75f;
+        exercise((float)-sign);
+    }
     finish_cases();
 }
