@@ -431,7 +431,8 @@
         (if
           (or
             (starts file "examples/mux_broker/")
-            (starts file "examples/job_scheduler/"))
+            (starts file "examples/job_scheduler/")
+            (starts file "examples/policy_router/"))
           (body
             (profile-stack s src i inputs peaks))
           (body
@@ -982,6 +983,113 @@
         "(at jobs (+ base 2))")
       (replay-fault s cc memory service "serve" "(sub64 now start)" "(sub64 now now)")
       (set! count (+ count 23)))
+
+    (+ count 4))
+
+  (fn policy-pipe
+    ((s (ref Launch))
+      (input (slice u8))
+      (status u64)
+      (reply (slice u8))
+      (audit (slice u8))) unit
+    (uses linux (write s) (read input reply audit))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (feed s "/bin/sh @/route-run @/router @/route-key" input status)
+    (require s
+      (and (same s.output reply) (same s.errors audit)) "policy response and receipt"))
+
+  (fn policy-router ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 524288) (heap 1073741824) (steps 18446744073709551615))
+
+    (let groups "test/runner/project.groups")
+    (let entry "examples/policy_router/linux.blade")
+    (let core "examples/policy_router/logic.blade")
+    (let service "examples/policy_router/service.blade")
+    (let native (lookup groups entry))
+    (let memory (lookup groups "examples/policy_router/replay.blade"))
+    (app-audit s native "Policy" "" 25)
+    (app-audit s memory "Policy"
+      "PolicyService.serve PolicyReplay.matrix Policy.decide Policy.request Policy.authorize Hmac.hmac-verify Http1.http-read Http1.http-response NetAddr.parse-ip NetAddr.parse-cidr NetAddr.route-lookup Trace.trace-record Trace.trace-pop MemHost.mem-in MemHost.mem-out MemHost.mem-err MemHost.mem-ns"
+      29)
+    (let (mut count) (app-budgets s "examples/policy_router" entry native memory))
+    (set! count (+ count (tuned-steps s "examples/policy_router" entry native memory)))
+    (need (>= count 160) "missing policy budget controls")
+    (let command "build/blade_rel build --nonfunc --invariants")
+    (store s "@/bad.blade"
+      (changed (load entry) "(let (mut status)" "(let _ (mmap 1)) (let (mut status)"))
+    (reject s
+      (args command (changed native entry "@/bad.blade")) 52 "heap budget: main")
+    (store s "@/bad.blade"
+      (changed (load core) "(let (mut storage)" "(let _ (argc)) (let (mut storage)"))
+    (reject s
+      (args command (changed memory core "@/bad.blade")) 56 "pure: Policy.decide: argc")
+    (let crlf (hex-bytes "0d0a"))
+    (let post
+      (swap-all "POST /route HTTP/1.1|Host: router|Content-Length: 80||" "|" crlf 4))
+    (let ok (swap-all "HTTP/1.1 200 OK|Content-Length: 3||" "|" crlf 3))
+    (let denied (swap-all "HTTP/1.1 403 Forbidden|Content-Length: 3||NO\n" "|" crlf 3))
+    (let key "0123456789abcdef0123456789abcdef")
+    (let v4
+      (join post
+        (hex-bytes
+          "50523031070101030b3139322e302e322e31323700000000000000000000000000000000000000000000000000000000af939d40d5bcc873525282f6d92098dae40d337f7baf54adc1a158cb09692cda")))
+    (let v6
+      (join post
+        (hex-bytes
+          "50523031070801030d323030313a6462383a313a3a3100000000000000000000000000000000000000000000000000009cdda5d13854d2d9a6615aac7ce2560f829cc1fac980b4ab1402d024d5cd507d")))
+    (let wrong-tier
+      (join post
+        (hex-bytes
+          "50523031070401030d323030313a6462383a313a3a3100000000000000000000000000000000000000000000000000001ea9c6b5d2fd6783c3eafa389b55501076e741b4843df76365ae83f27e84e673")))
+    (let blocked-host
+      (join post
+        (hex-bytes
+          "50523031071f02030b3139322e302e322e32353500000000000000000000000000000000000000000000000000000000d2ad101735b3183dad1a710ef403c55239fabf2b1a17b7bdfd3d141a94f0e288")))
+    (let tampered (join (window v4 0 137) "X"))
+    (let malformed (join (changed post "/route" "/other") (rest v4 58)))
+    (store s "@/route-run" "exec \"$1\" 3<\"$2\"\n")
+    (let blocked "/bin/sh @/route-run @/blocked @/route-key")
+    (let (mut modes) (Cursor "dev build tuned"))
+    (while (> (len modes.data) 0)
+      (decreases (len modes.data))
+      (let cc (args (compile-mode (next-item (ref modes))) "--invariants --nonfunc"))
+      (validated s cc native "@/router")
+      (store s "@/route-key" (window key 0 31))
+      (policy-pipe s v4 1 "" "")
+      (store s "@/route-key" (join key "x"))
+      (policy-pipe s v4 1 "" "")
+      (store s "@/route-key" (repeat-text "0" 32))
+      (policy-pipe s v4 1 denied "H+\nK-\nNO\n")
+      (store s "@/route-key" key)
+      (policy-pipe s v4 0 (join ok "A4\n") "H+\nK+\nA4\n")
+      (policy-pipe s v6 0 (join ok "B6\n") "H+\nK+\nB6\n")
+      (policy-pipe s wrong-tier 1 denied "H+\nK+\nNO\n")
+      (policy-pipe s blocked-host 1 denied "H+\nK+\nNO\n")
+      (policy-pipe s tampered 1 denied "H+\nK-\nNO\n")
+      (policy-pipe s malformed 1 denied "H-\nK-\nNO\n")
+      (policy-pipe s "" 1 "" "")
+      (policy-pipe s (window v4 0 137) 1 "" "")
+      (policy-pipe s (join v4 "x") 1 "" "")
+      (closed-stream s "/bin/sh @/route-run @/router @/route-key" v4)
+      (blocked-adapter s cc native entry "(read 3 (window key used room))" blocked v4 ""
+        "")
+      (blocked-adapter s cc native entry "(read 0 buf)" blocked v4 "" "")
+      (blocked-adapter s cc native entry "(write 2 msg)" blocked v4 "" "")
+      (blocked-adapter s cc native entry "(write 1 msg)" blocked v4 "" "H+\nK+\nA4\n")
+      (validated s cc memory "@/router-replay")
+      (quiet s "@/router-replay" 0)
+      (replay-fault s cc memory core "authentic" "(window token 0 48)"
+        "(window token 0 47)")
+      (replay-fault s cc memory core "route" "192.0.2.128/25\" 2" "192.0.2.128/25\" 1")
+      (replay-fault s cc memory core "route" "2001:db8:1::/128\" 0"
+        "2001:db8:1::/128\" 8")
+      (replay-fault s cc memory core "record-route" "\"B4\"" "\"A4\"")
+      (replay-fault s cc memory core "authorize" "(!= (at claim 4) 7)"
+        "(!= (at claim 4) 8)")
+      (replay-fault s cc memory service "serve" "(sub64 now start)" "(sub64 now now)")
+      (set! count (+ count 26)))
 
     (+ count 4))
 
@@ -1887,6 +1995,8 @@
       "`A`, `DENY`, `B` and `DENY`|last three decisions to standard error|Replay exits silently with status 0")
     (prepare-guide s "job_scheduler" 3
       "768 schedules|Replay exits silently with status 0|20-byte report")
+    (prepare-guide s "policy_router" 3
+      "1,152 schedules|Replay exits silently with status 0|HMAC-SHA256|HTTP/1.1 403 Forbidden")
     (prepare-guide s "mux_broker" 3
       "512 schedules|Replay exits silently with status 0|192 bytes")
     (prepare-guide s "noise_chat" 2
@@ -1926,6 +2036,16 @@
       "DNS guide trace")
     (run-guide s "job_scheduler"
       " 04 02 02 05 22 00 01 01 11 00 02 02 33 01 04 02\n 44 02 05 00\n")
+    (run-guide s "policy_router"
+      (swap-all
+        "HTTP/1.1 200 OK|Content-Length: 3||A4\nHTTP/1.1 403 Forbidden|Content-Length: 3||NO\n"
+        "|" crlf 6))
+    (need
+      (same (fetch s "@/run-policy_router/build/receipt") "H+\nK+\nA4\n")
+      "allow receipt")
+    (need
+      (same (fetch s "@/run-policy_router/build/rejection") "H+\nK-\nNO\n")
+      "deny receipt")
     (run-guide s "mux_broker"
       " 0c 00 00 00 01 00 00 00 ad d6 04 94 0a 3e e1 8e\n f1 eb 0e 78 e8 67 cc 68 82 32 37 9a 5c 9a 79 25\n 4d e9 62 44\n")
     (run-guide s "noise_chat" "verified 4 messages\n")
@@ -1933,7 +2053,7 @@
     (run-guide s "webhook_relay" "ffffffff:2:deploy01\n00010000:1:status42\n")
     (run-guide s "cap_gateway"
       " 00 00 00 04 00 00 00 00 00 00 00 00 04 01 00 00\n 00 00 00 00 01 01 04 00 00 00 01 88 00 00 03 00\n 01 00 00 00 01 6f 6b 0a\n")
-    42)
+    46)
 
   (fn run-examples ((s (ref Launch))) unit
     (uses linux (write s))
@@ -1964,6 +2084,7 @@
     (set! checks (+ checks (webhook-relay s)))
     (set! checks (+ checks (mux-broker s)))
     (set! checks (+ checks (job-scheduler s)))
+    (set! checks (+ checks (policy-router s)))
     (set! checks (+ checks (teaching s) (kv s) (relay s) (dns-filter s)))
     (set! checks
       (+ checks
