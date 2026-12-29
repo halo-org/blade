@@ -443,7 +443,8 @@ def check_spans(exe, grammars, cases):
                     f'  --> {exe.input}:{line}:{column}']
         scanned = tokens(source)
         for mode, grammar in zip(('fmt', 'core'), grammars, strict=True):
-            assert grammar.accepts(scanned) and not grammar.accepts(tokens(broken))
+            assert grammar.accepts(scanned)
+            assert grammar.first_error(tokens(broken)) == len(tokens(prefix)), broken
             exe.input.write_bytes(source.encode())
             outputs = [checked(cc, mode, exe.input).stdout for cc in compilers]
             assert outputs[0] == outputs[1]
@@ -471,6 +472,89 @@ def continuation_spans(exe, grammars):
     print(f'type_native_accepts={valid} type_exact_errors={refused}')
 
 
+def checked_spans(cli, grammars, source):
+    # Insert an illegal sibling or stop just before each close. Locate the
+    # containing form from the original source, independently of the two
+    # native parsers and of the prediction table's continuation stack.
+    # Separate consecutive openers so a bare group has its own span.
+    source = re.sub(r'\((?=\()', '( ', source)
+
+    def location(pos):
+        line = source.count('\n', 0, pos) + 1
+        col = pos - source.rfind('\n', 0, pos)
+        return f'{cli.input}:{line}:{col}'
+
+    opened = []
+    count = 0
+    stream = [m for m in TOKEN.finditer(source) if not m[0].isspace()]
+    for i, token in enumerate(stream):
+        if token[0].startswith('('):
+            opened.append(token)
+        if token[0] != ')':
+            continue
+        parent = opened.pop()
+        prefix = source[:token.start()] + '\r\n  '
+        line = prefix.count('\n') + 1
+        for eof in (False, True):
+            if eof and parent[0] == '(' and stream[i-1] == parent:
+                # At EOF a bare '(' has no lookahead to fuse or classify.
+                continue
+            if eof:
+                broken = prefix
+                reason, column = 'unexpected end of file', 3
+            else:
+                broken = prefix + '(  import)' + source[token.start():]
+                reason, column = "syntax error: unexpected 'import'", 6
+            scanned = tokens(broken)
+            assert all(g.first_error(scanned) == i for g in grammars), (i, broken)
+            cli.input.write_bytes(broken.encode())
+            errors = set()
+            for compiler in (cli.exe.parent / 'blade1', cli.exe):
+                result = checked(compiler, 'fmt', cli.input, status=3, error=None)
+                assert not result.stdout
+                errors.add(result.stderr)
+            assert len(errors) == 1
+            lines = errors.pop().decode().splitlines()
+            assert lines[:2] == [f'error[E003]: {reason}', f'  --> {cli.input}:{line}:{column}'], lines
+            assert f'  ::: {location(parent.start())}' in lines, (parent, lines)
+            assert any(s.startswith('  = note: expected ') for s in lines), lines
+            count += 1
+    assert not opened
+    return count
+
+
+def checked_corpus(cli, grammars):
+    directory = grammar_examples.CHECKED
+    manifest = directory / 'digits.manifest'
+    paths = sorted(directory.glob('*.blade')) + sorted(directory.glob('*.fixture')) + [manifest]
+    cli.canonical(paths, core=False)
+    cli.run('check', '--manifest', manifest, '--all-rows')
+    spans = 0
+    image = cli.exe.parent / 'checked-example'
+    for path in paths:
+        source = path.read_text()
+        assert all(g.accepts(tokens(source)) for g in grammars), path
+        spans += checked_spans(cli, grammars, source)
+        if path == manifest:
+            cli.run('core', manifest, expected=4)
+            continue
+        cli.run('core', path)
+        image.unlink(missing_ok=True)
+        checked(cli.exe, 'build', '--nonfunc', path, '-o', image)
+        if path.suffix == '.fixture':
+            direct = image.read_bytes()
+            image.unlink()
+            checked(cli.exe, 'build', '--nonfunc', '--manifest', manifest,
+                    '--row', path.stem, '-o', image)
+            assert image.read_bytes() == direct, path
+        for compiler in (cli.exe.parent / 'blade1', cli.exe):
+            checked(compiler, 'verify', image)
+        assert not checked(image).stdout
+    assert spans >= 1000, spans
+    print(f'checked_files={len(paths)} checked_span_pairs={spans}')
+    return len(paths) + spans
+
+
 def verify(exe, bench):
     full = predict.Grammar('blade.ebnf')
     core = predict.Grammar('blade_core.ebnf')
@@ -482,6 +566,7 @@ def verify(exe, bench):
     lexical_boundaries(exe, (full, core))
     nesting_edges(exe, (full, core))
     continuation_spans(exe, (full, core))
+    corpus_tests = checked_corpus(exe, (full, core))
     assert len(FILES) == 5
     print(f'grammar_productions={full.count} core_productions={core.count} LL1_conflicts=0')
     bad, good = list(negatives()), list(positives())
@@ -569,9 +654,10 @@ def verify(exe, bench):
     assert audit.count('(fn ')==audit.count('(spec')==6 and '(axiom put8 ' in audit
     assert not any(t in audit for t in ['(proof','(body','(invariant'])
     assert exe.text('audit', data=function(slots=SPEC)) == exe.text('audit', data=function(slots=SPEC+PROOF))
-    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)} '
+    print(f'negative_rejections={len(bad)} tests_passed={len(bad)+len(good)+len(FILES)+corpus_tests} '
           f'spec_audit_lines={len(audit.splitlines())}')
     grammar_examples.run()
+    grammar_examples.check_examples(exe)
     if bench:
         ns = median_ns(11, None, exe.canonical, FILES, core=False)
         print(f'total_tokens_5_progs={total} native_fmt_5_files_ms={ns / 1e6:.3f}')

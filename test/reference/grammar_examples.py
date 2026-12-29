@@ -7,9 +7,10 @@ from operator import add, eq, le, lt, mul, ne, or_, sub, and_, not_, rshift, xor
 from random import Random
 import struct
 
-from native_cli import ROOT, forms, header
+from native_cli import Blade, ROOT, checked, forms, header, workspace
 
 FILES = sorted((ROOT / 'grammar/examples').glob('*.blade'))
+CHECKED = ROOT / 'grammar/examples/checked'
 functions = {}
 for path in FILES:
     module, = forms(path.read_bytes())
@@ -395,6 +396,83 @@ def check_nested_implications():
     print(f'kernel_nested_implications={count}')
 
 
+def vectors(name):
+    # Derive expected answers outside the compiler. Replace only main in
+    # private copies, so the actual example declarations perform the work.
+    if name == 'pixels':
+        for byte in range(256):
+            yield f'(assert (== (popcount 8 {byte}) {byte.bit_count()}))'
+        for level, visible in product(range(16), range(2)):
+            selected = level if visible else 15 - level
+            pair = f'(Swatch (Layers {level} {15 - level}) {visible})'
+            yield f'(assert (== (duplicate (render {pair})) {17 * selected}))'
+    elif name == 'samples':
+        edges = (0, 1, 8, 9, 10, 11, 2**32, 2**63, 2**64 - 1)
+        for a, b in product(edges, repeat=2):
+            bucket = 1 if a == b else 2 if abs(a - b) < 10 else 3
+            yield f'(assert (== (bucket (Reading.Ready (Range {a} {b}))) {bucket}))'
+    elif name == 'words':
+        for used in range(5):
+            yield f'(let (mut c{used}) (type Cursor (Cursor {used})))'
+            yield f'(let (mut w{used}) (type (array u16 4)))'
+            yield f'(let ok{used} (append (mut-ref c{used}) w{used} 65535))'
+            yield f'(assert (== ok{used} {str(used < 4).lower()}))'
+            yield f'(assert (== c{used}.used {min(used + 1, 4)}))'
+            for i in range(4):
+                yield f'(assert (== (at w{used} {i}) {65535 if i == used else 0}))'
+    else:
+        assert name in ('table', 'stream')
+        for i, chars in enumerate(product('/059:', repeat=3)):
+            text = ''.join(chars)
+            value = sum(map(int, text)) if text.isdigit() else 255
+            if name == 'table':
+                yield f'(assert (== (sum "{text}") {value}))'
+            else:
+                # An escape preserves the last digit before the first
+                # invalid byte, not any digit later in the input.
+                last = 99
+                for ch in text:
+                    if not ch.isdigit():
+                        break
+                    last = ord(ch)
+                yield f'(let (mut r{i}) (type Reader (Reader 99)))'
+                yield f'(assert (== (parse "{text}" (mut-ref r{i})) {value}))'
+                yield f'(assert (== r{i}.last {last}))'
+
+
+def check_examples(cli):
+    work = cli.exe.parent
+    image = work / 'example'
+    count = batches = 0
+    for name in ('pixels', 'samples', 'words', 'table', 'stream'):
+        suffix = 'fixture' if name in ('table', 'stream') else 'blade'
+        path = CHECKED / f'{name}.{suffix}'
+        prefix, original = path.read_text().split('(fn main ()')
+        assert original.strip().endswith('))')
+        steps = list(vectors(name))
+        # A batch holds the entire words test or 16 complete stream probes.
+        size = 48
+        for start in range(0, len(steps), size):
+            body = ' '.join(steps[start:start + size])
+            probe = prefix + '(fn main () u64 (bounds (stack 65536) (steps 1048576)) '
+            cli.input.write_text(probe + body + ' 0))')
+            image.unlink(missing_ok=True)
+            checked(cli.exe, 'build', '--nonfunc', cli.input, '-o', image)
+            for compiler in (work / 'blade1', cli.exe):
+                checked(compiler, 'verify', image)
+            assert not checked(image).stdout
+            # Reverse one oracle answer to ensure a mismatch reaches the
+            # executable's trap rather than disappearing with the spec.
+            cli.input.write_text(probe + body.replace('(assert (==', '(assert (!=', 1) + ' 0))')
+            image.unlink()
+            checked(cli.exe, 'build', '--nonfunc', cli.input, '-o', image)
+            assert not checked(image, status=255).stdout
+            batches += 1
+        count += sum(step.startswith('(assert ') for step in steps)
+    assert count == 774, count
+    print(f'checked_example_assertions={count} verified_images={batches} mismatch_traps={batches}')
+
+
 def run():
     check_sort()
     check_sha()
@@ -407,3 +485,5 @@ def run():
 
 if __name__ == '__main__':
     run()
+    with workspace() as tmp:
+        check_examples(Blade(tmp))

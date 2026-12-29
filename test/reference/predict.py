@@ -112,19 +112,23 @@ class Grammar:
             pending = rhs + pending[1:]
         return pending[1:] if pending and pending[0] == token else None
 
-    def accepts(self, tokens):
+    def first_error(self, tokens):
+        """Index of the first invalid token, len(tokens) at early EOF, or None."""
         pending = ('module',)
-        for text in tokens:
+        for i, text in enumerate(tokens):
             t = self.literal.get(text)
             if t is None:
                 matches = [n for n, regex in self.lexical.items() if regex.fullmatch(text)]
                 if len(matches) != 1:
-                    return False
+                    return i
                 t = matches[0]
             pending = self.advance(pending, t)
             if pending is None:
-                return False
-        return not pending
+                return i
+        return len(tokens) if pending else None
+
+    def accepts(self, tokens):
+        return self.first_error(tokens) is None
 
     def machine(self):
         # A fused head begins a visibly nested list. Pre-expand predictions
@@ -356,32 +360,26 @@ def check_continuations(grammar, valid):
     edits.difference_update(valid)
     accepted = 0
     for stream in edits:
-        expected = grammar.accepts(stream)
-        assert (error_at(stream) is None) == expected, stream
-        accepted += expected
+        expected = grammar.first_error(stream)
+        assert error_at(stream) == expected, (stream, expected)
+        accepted += expected is None
     assert 0 < accepted < len(edits)
     print(f'continuation_edit_accepts={accepted} continuation_edit_rejects={len(edits) - accepted}')
 
     # Compare the first missing action as well as final acceptance. A bad
     # resume can reject a valid sibling or defer a failure until EOF.
-    symbols = dict(zip(witness_words(grammar), grammar.terms, strict=True))
     group_cases = {edit for stream in valid for edit in group_edits(stream)}
     group_cases.difference_update(valid, edits)
     complete = premature = missing = 0
     for stream in group_cases:
-        pending = ('module',)
-        for i, word in enumerate(stream):
-            pending = grammar.advance(pending, symbols[word])
-            if pending is None:
-                expected = i
-                missing += 1
-                break
-        else:
-            expected = len(stream) if pending else None
-            complete += not pending
-            premature += bool(pending)
+        expected = grammar.first_error(stream)
         assert error_at(stream) == expected, (stream, expected)
-        assert grammar.accepts(stream) == (expected is None), stream
+        if expected is None:
+            complete += 1
+        elif expected == len(stream):
+            premature += 1
+        else:
+            missing += 1
     assert complete and premature and missing
     print(f'continuation_group_accepts={complete} continuation_group_eof={premature} '
           f'continuation_group_rejects={missing}')
