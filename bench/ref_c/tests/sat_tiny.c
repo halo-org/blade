@@ -135,6 +135,27 @@ static void cube(clause *f, int last) {
     }
 }
 
+/* Two unique three-variable models overlap at variables zero and one.
+   The third bits remain independent even when they differ. */
+static void overlap(clause *f) {
+    for (int a = 0; a < 8; ++a) {
+        for (int b = 0; b < 8; ++b) {
+            int n = 0;
+            for (int mask = 0; mask < 8; ++mask) {
+                if (mask != a) f[n++] = forbid(mask, 2);
+                if (mask != b) f[n++] = forbid(mask, variables - 1);
+            }
+            int possible = (a & 3) == (b & 3);
+            exercise(f, n, possible);
+            if (possible) {
+                const int *v = states[0].value;
+                check(v[0] + 2 * v[1] == (a & 3) && v[2] == a / 4 &&
+                      v[variables - 1] == b / 4, "SAT overlapping models");
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     uint64_t seed = 7;
@@ -177,5 +198,6 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 512; ++i) truth_table(f, 1 + i % 64, &seed);
     cube(f, 2);
     cube(f, variables - 1);
+    overlap(f);
     finish_cases();
 }

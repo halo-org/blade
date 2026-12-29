@@ -201,6 +201,24 @@ static void malformed(const char *name) {
     run();
 }
 
+/* A 32-bit immediate move must discard the nonzero upper half of a
+   previous product. Read the overwritten value before clearing it. */
+static void overwrite(uint32_t value) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 8; ++i) {
+        unsigned r = 1 + i % (regs - 1);
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r%u 4294967295\nmul r%u r%u\nmov r%u %u\nmov r0 1\n"
+                         "sub r0 r%u\nxor r%u r%u\nadd r0 r%u\nret\n",
+                         r, r, r, r, value, r, r, r, r);
+        check(n > 0 && (size_t)n < sizeof source - pos, "overwrite IR overflow");
+        pos += (size_t)n;
+        want += 2 * (r < 5 ? 5 : 6) + 4 + 5 + 3 * 3 + 1;
+    }
+    exercise(want);
+    returns(1 - (uint64_t)value, lines / 8);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -276,5 +294,9 @@ int main(int argc, char **argv) {
     self_operand("sub", 0);
     self_operand("mul", (uint64_t)UINT32_MAX * UINT32_MAX);
     self_operand("xor", 0);
+    overwrite(0);
+    overwrite(INT32_MAX);
+    overwrite(UINT32_C(1) << 31);
+    overwrite(UINT32_MAX);
     finish_cases();
 }

@@ -96,5 +96,14 @@ int main(int argc, char **argv) {
         memset(input + i, 'a', cases[i].n);
         message(input + i, (uint32_t)cases[i].n);
     }
+    /* The bit length carries into a third byte at 8192 bytes. Check
+       every tail on both sides with binary, padding-like final bytes. */
+    for (uint32_t n = 8192 - 64; n < 8192 + 64; ++n) {
+        uint8_t *msg = input + n % 64;
+        memset(msg, 0xff, n);
+        memset(msg + n - 64, 0, 64);
+        msg[n - 1 - n % 64] = 0x80;
+        message(msg, n);
+    }
     finish_cases();
 }
