@@ -390,6 +390,90 @@
     (require s (same s.output (window all 0 shown)) "default profile tie cutoff")
     (return n))
 
+  (fn triad-rows ((s (ref Launch)) (cc (slice u8)) (n u64) (phase u64)) u64
+    (uses linux (write s) (read cc))
+    (bounds (stack 393216) (heap 134217728) (steps 18446744073709551615))
+
+    (let src (mmap 65536))
+    (let (mut end) (append src 0 "(module Triad (export main) (import)"))
+    (for i 0 n
+      (let name (select (== i (/ n 2)) "main" (join "leaf" (number i))))
+      (let kind (% (+ phase i) 3))
+      (let signature (select (== kind 2) "() u64 (uses linux)" "() u64"))
+      (let stack (number (+ 512 (* 8 (- n (+ i 1))))))
+      (let value
+        (select
+          (== kind 2) "(if (== (argc) 1) 3 4)"
+          (select (== kind 0) "3" "4294967299")))
+      (let limits (join " (bounds (stack " (join stack ") (steps 64)) (return ")))
+      (let prefix (args " (fn" (args name signature)))
+      (set! end (append src (append src end prefix) limits))
+      (set! end (append src (append src end value) "))")))
+
+    (save (path s "@/triad") (window src 0 (append src end ")")))
+    (build-image s (args cc "--nonfunc @/triad") "@/tiers")
+    (verify-both s "@/tiers" 0)
+    (quiet s "@/tiers" 3)
+    (let image (fetch s "@/tiers"))
+    (let table (- (len image) (* 16 (+ n 1))))
+    (let first (little image table 4))
+    (let (mut width) (type (array u64 3)))
+    (let (mut step) (type u64 0))
+    (for i 0 3
+      (let row (+ table (* 16 i)))
+      (let span (- (little image (+ row 16) 4) (little image row 4)))
+      (set! (at width (% (+ i phase) 3)) span)
+      (set! step (+ step span)))
+
+    (need
+      (and
+        (> (at width 2) (at width 1))
+        (> (at width 1) (at width 0))
+        (> (at width 0) 0)) "three distinct frame sizes")
+    (let (mut span) (type u64 (* step (/ n 3))))
+    (for i 0 (% n 3)
+      (set! span (+ span (at width (% (+ i phase) 3)))))
+
+    (need (== (+ first span 28) table) "triad frame span")
+    (execute s "@/profile @/tiers --all" 0)
+    (let all (join s.output ""))
+    (let (mut rows) (Cursor all))
+    (let peak (+ 512 (* (- n 1) 8)))
+    (summary (heading (ref rows)) (len image) n span peak)
+    (let (mut rank) (type u64 0))
+    (let (mut shown) (type u64 (len all)))
+    (for group 0 3
+      (let target (- 2 group))
+      (let lane (% (- (+ 3 target) phase) 3))
+      (let (mut start) (type u64 first))
+      (for i 0 lane
+        (set! start (+ start (at width (% (+ i phase) 3)))))
+
+      (for cycle 0 (/ (- (+ n 2) lane) 3)
+        (when (== rank 20) (set! shown (- (len all) (len rows.data))))
+        (let row (read-row (ref rows)))
+        (let index (+ (* cycle 3) lane))
+        (set! rank (+ rank 1))
+        (need
+          (and
+            (== row.rank rank)
+            (== row.id (+ index 1))
+            (== row.size (at width target))
+            (== row.start (+ start (* cycle step)))
+            (== row.stack-size (- peak (* index 8))))
+          "three-way size and source order")))
+
+    (need (== rank n) "triad row count")
+    (end-fields rows.data)
+    (execute s "@/profile-dev @/tiers --all" 0)
+    (require s (same s.output all) "triad profile hosts")
+    (for tier 0 2
+      (let tool (select (== tier 0) "@/profile-dev" "@/profile"))
+      (execute s (args tool "@/tiers") 0)
+      (require s (same s.output (window all 0 shown)) "triad profile cutoff"))
+
+    (return rank))
+
   (fn profile-prefix ((s (ref Launch)) (image (slice u8)) (start u64) (size u64)) u64
     (uses linux (write s) (read image))
     (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
@@ -499,9 +583,17 @@
     (let compiler-rows (fresh-frames s true))
     (let workload-rows (fresh-frames s false))
     (let (mut tied) (type u64 0))
+    (let (mut triads) (type u64 0))
     (for tier 0 2
       (let cc
         (select (== tier 0) "build/blade_rel --internal-dev" "build/blade_rel build"))
+      (let (mut counts) (Cursor "6 7 10 20 21 42 43 85"))
+      (for i 0 8
+        (let edge (* 3 (decimal (next-item (ref counts)))))
+        (for size (- edge 1) (+ edge 2)
+          (for phase 0 3
+            (set! triads (+ triads (triad-rows s cc size phase))))))
+
       (let (mut sizes)
         (Cursor "1 2 19 20 21 31 32 33 63 64 65 127 128 129 255 256 257"))
       (while (> (len sizes.data) 0)
@@ -511,8 +603,9 @@
           (set! tied (+ tied (tied-rows s n cc order))))))
 
     (need (== tied 30012) "profile tie and stripe coverage")
+    (need (== triads 12636) "profile triad coverage")
     (count-field "profile_rows="
-      (+ previous compiler-rows workload-rows tied wide-peaks compact-peaks))
+      (+ previous compiler-rows workload-rows tied triads wide-peaks compact-peaks))
     (let data (fetch s "@/elf"))
     (let size (len data))
     (invalid s (load file))
