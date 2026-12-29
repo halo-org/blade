@@ -2615,6 +2615,108 @@ static void check_mixed_corners(void) {
     printf("mixed_corners=%zu corner_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Ten layers of three facts, followed by one conclusion. Every fact
+   requires all three facts in the previous layer. Rotate the witnesses
+   independently of placement in the atom mask, including its top bit. */
+static void check_triple_layers(void) {
+    enum { width=3, rows=31, start=9, span=13 };
+    size_t before=negatives, valid=0, models=0;
+    for (unsigned stride=1; stride<16; stride+=2)
+    for (unsigned signs=0; signs<4096; ++signs) {
+        Goal g={.atoms=MAX,.hyps=rows};
+        uint32_t bits[rows], positive=0, affected=0;
+        uint8_t p[start+span*(rows-width)-1];
+        unsigned n=0;
+        for (unsigned i=0; i<MAX; ++i) g.atom[i].op=PROP;
+        for (unsigned i=0; i<rows; ++i) {
+            unsigned atom=(stride*i+signs/128)%MAX;
+            bits[i]=POS(atom);
+            if (signs & POS(i%12)) positive|=bits[i];
+            uint32_t deps=0;
+            if (i<width) {
+                p[n++]=HYP; p[n++]=i;
+            } else {
+                unsigned base=i-i%width-width;
+                for (unsigned j=0; j<width; ++j) {
+                    unsigned k=base+(i+j+signs)%width;
+                    deps|=bits[k];
+                    p[n++]=LOAD; p[n++]=k;
+                }
+                p[n++]=HYP; p[n++]=i;
+                p[n++]=RUP; p[n++]=4; p[n++]=1;
+                p[n++]=atom | (positive&bits[i] ? 0 : NEG);
+            }
+            if (i+1<rows) p[n++]=SAVE;
+            g.hyp[i]=(Clause){(bits[i]&positive)|(deps&~positive),
+                              (bits[i]&~positive)|(deps&positive)};
+        }
+        uint32_t last=bits[rows-1];
+        g.goal=(Clause){last&positive,last&~positive};
+        CHECK(n==sizeof p && VERIFY(g,p)==173);
+        ++valid;
+        /* Changing a single literal admits a countermodel. Invert this
+           row's result and all later layers, but not its siblings. */
+        for (unsigned i=rows; i--;) {
+            uint32_t witness=positive^affected^bits[i];
+            CHECK(!holds(g.goal,witness));
+            Clause row=g.hyp[i];
+            for (uint32_t mask=row.pos|row.neg; mask; mask&=mask-1) {
+                uint32_t change=mask&-mask;
+                g.hyp[i]=(Clause){row.pos^change,row.neg^change};
+                for (unsigned j=0; j<rows; ++j) CHECK(holds(g.hyp[j],witness));
+                REJECT(g,p);
+                ++models;
+                g.hyp[i]=row;
+            }
+            if (i%width==0)
+                for (unsigned k=i; k<i+width && k<rows; ++k) affected|=bits[k];
+        }
+        /* All three saved slots are necessary even when the same
+           hypothesis supplied valid evidence for a sibling. */
+        for (unsigned i=width; i<rows; ++i) {
+            unsigned j=start+span*(i-width);
+            BAD_FIELDS(g,p,EDIT(p[j+1],p[j+3]),EDIT(p[j+3],p[j+5]),
+                       EDIT(p[j+5],p[j+1]),EDIT(p[j+7],i-1));
+        }
+        CHECK(VERIFY(g,p)==173);
+    }
+    CHECK(valid==32768 && models==115*valid && negatives-before==227*valid);
+    printf("triple_dags=%zu triple_models=%zu triple_rejected=%zu\n",
+           valid,models,negatives-before);
+}
+
+/* The first two rows force y >= 1. Their weighted constants and
+   x-coefficients cancel only after products wider than 32 bits. The
+   point (1,1,0) attains equality for every pair of positive weights. */
+static void check_cancelling_products(void) {
+    size_t before=negatives, valid=0;
+    for (int a=1; a<=255; ++a)
+    for (int b=1; b<=255; ++b) {
+        if (a==b) continue;
+        Goal g={.atoms=4,.hyps=3,.goal={8,0},.hyp={{1,0},{2,0},{4,0}},
+            .atom={GE(INT32_MIN,INT32_MAX,1),GE(INT32_MAX,-INT32_MAX),
+                   GE(0,0,0,-1),GE(-a,0,a,-b)}};
+        uint8_t p[]={HYP,0,HYP,1,HYP,2,FARKAS,3,3,a,a,b};
+        CHECK(VERIFY(g,p)==4);
+        ++valid;
+        /* Swapping the rows preserves the proof only if the matching
+           weights move with them. */
+        for (unsigned i=0; i<2; ++i) {
+            p[2*i+1]=2; p[5]=i;
+            REJECT(g,p);
+            p[9+i]=b; p[11]=a;
+            CHECK(VERIFY(g,p)==4);
+            p[2*i+1]=i; p[5]=2;
+            REJECT(g,p);
+            p[9+i]=a; p[11]=b;
+        }
+        --g.atom[3].linear[0];
+        REJECT(g,p);
+    }
+    CHECK(valid==255*254 && negatives-before==5*valid);
+    printf("wide_products=%zu products_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -2697,7 +2799,9 @@ int main(int argc, char **argv) {
     check_signed_trees();
     check_shared_windows();
     check_mixed_corners();
-    CHECK(negatives>=24000000);
+    check_triple_layers();
+    check_cancelling_products();
+    CHECK(negatives>=32000000);
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }
