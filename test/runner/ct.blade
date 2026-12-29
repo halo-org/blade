@@ -1,5 +1,5 @@
 (module CtCases
-  (export ct-suite verify-cell verify-replay)
+  (export ct-suite verify-cell verify-replay verify-vectors)
   (import Process NativeTest Fixtures Workspace LibraryCases CryptoCases CryptoTrace)
 
   (const entry (slice u8) "test/blade/ct/ct_verify_entry.blade")
@@ -806,24 +806,34 @@
     (need (== (len rows.data) 0) "carrier input count")
     (return pairs))
 
-  (fn record-vectors ((s (ref Launch)) (t (ref Totals))) u64
-    (uses linux (write s t))
+  (const batch-first (slice u8) "@/a @/b @/c")
+
+  (const batch-last (slice u8) "@/d @/e @/f @/g")
+
+  (fn batch-output ((s (ref Launch)) (job (slice u8))) Cursor
+    (uses linux (write s) (read job))
+    (bounds (stack 98304) (heap 6291456) (steps 18446744073709551615))
+
+    (let group (args "@/cell-runner @" job))
+    (return
+      (Cursor (paired-output s (args group batch-first) (args group batch-last)))))
+
+  (fn verify-vectors ((s (ref Launch))) unit
+    (uses linux (write s))
     (bounds (stack 262144) (heap 1073741824) (steps 18446744073709551615))
 
+    (let (mut totals) (type Totals))
+    (let t (ref totals))
     (let file "test/blade/ct/ct_verify_records.blade")
     (check-metadata file)
     (let source (load file))
     (let options (args "--nonfunc --std" control))
-    (let sizes "0 1 11 12 13 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129")
+    (let sizes (load (path s "@/lengths")))
     (let (mut lengths) (Cursor sizes))
-    (let (mut last) (type u64 0))
     (let (mut count) (type u64 0))
-    (while (> (len lengths.data) 0)
-      (decreases (len lengths.data))
+    (for i 0 3
       (let label (next-item (ref lengths)))
-      (let n (decimal label))
-      (need (or (and (== count 0) (== n 0)) (> n last)) label)
-      (set! last n)
+      (need (> (len label) 0) "missing CT record length")
       (let base (substitute source "Size u64 65" (args "Size u64" label)))
       (for edge 0 2
         (let value (select (== edge 0) "Edge u64 0" "Edge u64 255"))
@@ -842,6 +852,48 @@
 
         (set! count (+ count 1))))
 
+    (need (and (== (len lengths.data) 0) (== t.rejected 0) (== t.refused 0)) sizes)
+    (metric (join sizes " ") t.verified)
+    (metric " " count)
+    (let _ (write 1 "\n"))
+    (return unit))
+
+  (fn record-vectors ((s (ref Launch)) (t (ref Totals))) u64
+    (uses linux (write s t))
+    (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
+
+    (let sizes "0 1 11 12 13 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129")
+    (let (mut lengths) (Cursor sizes))
+    (let (mut dirs) (Cursor (args batch-first batch-last)))
+    (for i 0 7
+      (let lane (next-item (ref dirs)))
+      (let a (next-item (ref lengths)))
+      (let b (next-item (ref lengths)))
+      (let c (next-item (ref lengths)))
+      (save (path s (join lane "/lengths")) (args a (args b c))))
+
+    (need (== (len lengths.data) 0) "extra CT record lengths")
+    (let (mut reports) (batch-output s "vectors"))
+    (set! lengths.data sizes)
+    (let (mut last) (type u64 0))
+    (let (mut count) (type u64 0))
+    (for i 0 7
+      (let (mut row) (Cursor (split (ref reports) 10)))
+      (for j 0 3
+        (let label (next-item (ref row)))
+        (need (same (next-item (ref lengths)) label) "CT record length order")
+        (let n (decimal label))
+        (need (or (and (== i 0) (== j 0) (== n 0)) (> n last)) label)
+        (set! last n))
+
+      (let verified (decimal (next-item (ref row))))
+      (let records (decimal (next-item (ref row))))
+      (need
+        (and (== verified 24) (== records 6) (== (len row.data) 0)) "CT record batch")
+      (set! t.verified (+ t.verified verified))
+      (set! count (+ count records)))
+
+    (need (== (len reports.data) 0) "unexpected CT record report")
     (return count))
 
   (fn replay-answers ((answers (slice u8)) (file (slice u8)) (sizes (slice u8))) unit
@@ -952,9 +1004,7 @@
     (uses linux (write s) (read names))
     (bounds (stack 131072) (heap 8388608) (steps 18446744073709551615))
 
-    (let first "@/a @/b @/c")
-    (let last "@/d @/e @/f @/g")
-    (let (mut dirs) (Cursor (args first last)))
+    (let (mut dirs) (Cursor (args batch-first batch-last)))
     (let (mut tasks) (Cursor names))
     (for i 0 7
       (let lane (next-item (ref dirs)))
@@ -963,8 +1013,7 @@
       (save (path s (join lane "/replay")) family))
 
     (need (== (len tasks.data) 0) names)
-    (let group "@/cell-runner @ replay")
-    (return (Cursor (paired-output s (args group first) (args group last)))))
+    (return (batch-output s "replay")))
 
   (fn replay-report ((t (ref Totals)) (reports (ref Cursor)) (name (slice u8))) u64
     (uses linux (write t reports) (read name))
