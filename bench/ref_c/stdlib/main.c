@@ -235,5 +235,7 @@ int main(void) {
     bench_rangefills();
     bench_renewals();
     bench_pointers();
+    bench_backrefs();
+    bench_continuations();
     return fflush(stdout) != 0;
 }

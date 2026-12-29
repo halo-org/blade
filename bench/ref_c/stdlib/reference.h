@@ -78,6 +78,8 @@ void bench_vacancies(void);
 void bench_rangefills(void);
 void bench_renewals(void);
 void bench_pointers(void);
+void bench_backrefs(void);
+void bench_continuations(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

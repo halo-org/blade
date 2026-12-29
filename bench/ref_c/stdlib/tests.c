@@ -40,6 +40,8 @@
 #include "rangefills.h"
 #include "renewals.h"
 #include "pointers.h"
+#include "backrefs.h"
+#include "continuations.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -967,6 +969,27 @@ static void pointers_cases(void) {
     check(pointers_sample(1, 0, 1, 17) == fold(sixteen, 0), "DNS pointer limit");
 }
 
+static void backrefs_cases(void) {
+    uint64_t h = fold(1, 37);
+    for (unsigned j = 0; j < 37; ++j) h = fold(h, 99);
+    check(backrefs_sample(1, 99, 1, 4) == h, "two overlapping runs of one byte");
+    h = fold(1, 39);
+    for (unsigned j = 0; j < 39; ++j) h = fold(h, 37*(j < 7 ? j%3 : 0));
+    check(backrefs_sample(1, 0, 3, 4) == h, "second run repeats the last byte");
+}
+
+static void continuations_cases(void) {
+    const uint8_t plain[] = {2, 1, 0, 137, 1, '!', 128, 1, 37};
+    uint64_t h = 1;
+    for (unsigned j = 0; j < sizeof plain; ++j) h = fold(h, plain[j]);
+    check(continuations_sample(1, 0, 1, 1, 1) == h, "ping between server fragments");
+    const uint8_t masked[] = {2, 129, 17, 51, 85, 119, 17,
+                              128, 129, 255, 221, 187, 153, 218};
+    h = 1;
+    for (unsigned j = 0; j < sizeof masked; ++j) h = fold(h, masked[j]);
+    check(continuations_sample(1, 0, 1, 0, 0) == h, "client resets mask on continuation");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -1024,4 +1047,6 @@ void test_kernels(void) {
     rangefills_cases();
     renewals_cases();
     pointers_cases();
+    backrefs_cases();
+    continuations_cases();
 }
