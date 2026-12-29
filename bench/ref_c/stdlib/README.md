@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,969 workloads in both Blade Dev and Release,
+The first command checks 2,001 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -175,6 +175,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [deltapack](deltapack.blade) | Signed reading changes in one to four bytes, repeated readings and byte ring wraparound |
 | [reachsets](reachsets.blade) | Nonempty paths in directed graphs, including repeated edges, isolated vertices and cycles |
 | [jobpaths](jobpaths.blade) | Parallel job schedules with shared prerequisites, simultaneous completions and chains of dependent jobs |
+| [rimwalk](rimwalk.blade) | Circular elimination with different starting seats and wrapped strides |
+| [bagvalues](bagvalues.blade) | Single-use items, capacity limits and ties in the best attainable value |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -741,6 +743,18 @@ two earlier jobs. Blade clears prerequisite bits as timers expire and
 schedules each job when its last bit clears. C visits jobs in ID order
 and takes the later finish time of the prerequisites. Both record each
 start and finish time and the duration of the whole schedule.
+
+In each round a cursor skips live seats before removing one. The
+cursor resumes immediately after the removed seat. Blade marks the
+removed seats in a bitmap. C shifts the remaining seats together.
+The checksum covers the entire elimination order, including the last
+seat in the circle.
+
+Each item adds a positive weight and value. Blade scans capacities in
+descending order so it cannot take an item twice. C tracks the lowest
+weight for each attainable value instead. Both record the best value
+at every capacity, the first capacity that reaches the final value and
+the number of improvements. Blade counts those improvements in a bitmap.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
