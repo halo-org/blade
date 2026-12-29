@@ -1,9 +1,10 @@
 # Build and replay a Sans-I/O service
 
-Keep the protocol independent of the device. The caller supplies storage.
-The service requests operations through algebraic effects. A handler decides
-whether a read consumes standard input or a test buffer. Run the examples
-from the repository root after the [bootstrap](architecture.md).
+Run one protocol against a Linux pipe and an in-memory transcript. The
+service requests operations through algebraic effects. A handler decides
+whether a read consumes standard input or a test buffer. Both builds use
+the same driver and protocol logic. Start in the repository root after
+[bootstrapping](architecture.md).
 
 ## Trace a request through the status board
 
@@ -15,8 +16,9 @@ build/blade_rel verify build/status
 printf 'GET /status HTTP/1.1\r\nHost: demo\r\n\r\n' | build/status
 ```
 
-Expect HTTP 404 and process status zero. A new [board](../examples/status_app/README.md)
-has no message. The program waits for EOF and processes up to three HTTP/1.1
+Expect `HTTP/1.1 404 Not Found` and process status zero. The request
+succeeded but a new [board](../examples/status_app/README.md) has no
+message. The program waits for EOF and processes up to three HTTP/1.1
 requests in one batch. It does not listen on a socket.
 
 1. [LinuxHost.main](../src/std/entry/host_linux.blade) handles `Console`
@@ -37,8 +39,9 @@ requests in one batch. It does not listen on a socket.
    returned prefix.
 
 Replace the Linux entry with a [memory handler](../examples/status_app/replay.blade).
-This tests the same driver with short transfers, write errors and regressing
-ticks. The replay exits silently on success.
+This entry supplies its own `main`, so use `--std` without `=LinuxHost`.
+The replay tests short transfers, write errors and regressing ticks.
+It exits silently with status zero on success.
 
 ```sh
 board=examples/status_app
@@ -70,21 +73,22 @@ measure work, not elapsed time. For heap and steps, `charged` uses declared
 callee limits when present. `inferred` uses bodies instead. The budget must
 cover `charged` even when `inferred` is lower.
 
-The second command illustrates the difference between checking a budget
-and proving a response correct. The `status-transcript` term in the session
-contract is uninterpreted. Test the response bytes in replay rather than
-assuming that contract was [proved](verification.md).
+The second command reports `(uninterpreted-term status-transcript)`.
+Checking the budget does not prove the response correct. Use replay to
+check specific bytes and [audit](verification.md#read-an-audit) to find
+which parts of the contract have evidence.
 
-## Replay three batch services
+## Replay bounded batches
 
 Each replay provides its own `main` and handles `Console` and `Clock` in
-memory. Run all three in a subshell that stops at the first failure. Each
-replay exits silently with status zero on success.
+memory. Each build checks the resource limits. Each replay checks concrete
+transcripts and exits silently with status zero on success. The subshell
+stops at the first failure.
 
 ```sh
 (
   set -e
-  for name in cap_gateway webhook_relay mux_broker; do
+  for name in cap_gateway webhook_relay mux_broker job_scheduler policy_router; do
     dir=examples/$name
     build/blade_rel build --nonfunc --std "$dir/replay.blade" \
       "$dir/logic.blade" "$dir/service.blade" -o "build/$name-replay"
@@ -107,8 +111,23 @@ replay exits silently with status zero on success.
   stream order per publication. Discard the ring on failure. Seal the reply
   only after routing succeeds. The Linux adapter reads a separate local
   key on descriptor 3. Counters restart on every run.
+- [Job scheduler](../examples/job_scheduler/README.md). Validate four jobs
+  before dispatch. Retry blocked jobs and report completions followed by
+  dead letters. Dispatch computes a plan. It does not execute submitted
+  jobs. The [replay](../examples/job_scheduler/replay.blade) checks the
+  exact read deadline and a one-nanosecond overrun.
+- [Policy router](../examples/policy_router/README.md). Select the longest
+  matching IPv4 or IPv6 prefix and check the token's rights. The service
+  writes a receipt first. The [replay](../examples/policy_router/replay.blade)
+  checks both streams. An incomplete receipt prevents a response.
 
-These services sample the clock before and after reading. They reject
-intervals over five seconds but cannot interrupt a blocked read. A write
-failure can leave a prefix on the device. Check the exit status before
-using the output. The demonstration keys are public test data.
+All five sample the clock before and after reading. The first three allow
+five seconds. The scheduler and router use authenticated limits of one to
+eight seconds. The scheduler's dispatch ticks are separate from this clock.
+No timeout check can interrupt a blocked read. A write failure can leave
+an output prefix even after successful validation. Check the exit status
+before using the output. The demonstration keys are public test data.
+
+For a service that replies before EOF, follow the [RESP tutorial](tutorials.md).
+It shows how to check both a successful reply and the prefix retained on
+failure.
