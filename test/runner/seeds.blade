@@ -20,13 +20,16 @@
     (return (install-image s "@/native" s.output)))
 
   (fn simulators
-    ((s (ref Launch)) (guest (slice u8)) (input (slice u8)) (expected (slice u8))) u64
-    (uses linux (write s) (read guest input expected))
+    ((s (ref Launch))
+      (guest (slice u8))
+      (input (slice u8))
+      (expected (slice u8))
+      (expected-stack (slice u8))) u64
+    (uses linux (write s) (read guest input expected expected-stack))
     (bounds (stack 98304) (heap 1048576) (steps 1152921504606846976))
 
     (save (path s "@/input") input)
     (let suffix (args guest "@/input"))
-    (let stack (select (same guest "@/hex0") "stack=16392" "stack=40"))
     (let output (join "output=" (number (len expected))))
     (let (mut first) (type (slice u8) ""))
     (for i 0 2
@@ -35,7 +38,7 @@
         (and
           (same s.output expected)
           (exact-line s.errors "undefined=0")
-          (exact-line s.errors stack)
+          (exact-line s.errors expected-stack)
           (exact-line s.errors output)
           (== (prefix-lines s.errors "instructions=") 1)
           (== (prefix-lines s.errors "touch=") 1)
@@ -77,11 +80,12 @@
       (set! (at bytes 1) (+ (* high 16) 4))
       (let decoded (window bytes 0 (+ 1 (u64 digit))))
       (compare-fed s "@/hex0" (select valid 0 1) text decoded)
-      (when valid (set! checks (+ checks (simulators s "@/hex0" text decoded))))
+      (when valid
+        (set! checks (+ checks (simulators s "@/hex0" text decoded "stack=16392"))))
       (let code (join "db " (join (number byte) "\n")))
       (set! (at elf 120) byte)
       (compare-fed s "@/asm0" 0 code elf)
-      (set! checks (+ checks (simulators s "@/asm0" code elf)))
+      (set! checks (+ checks (simulators s "@/asm0" code elf "stack=40")))
       (compare-fed s "@/asm0" 1 (join "db " (join (number (+ byte 256)) "\n")) ""))
 
     (need (== checks 560) "seed simulator byte coverage")
@@ -110,7 +114,8 @@
       (set! (at bytes 1) (+ 160 (select (< pos 16) pos (- pos 6))))
       (let decoded (window bytes 0 (+ 1 (u64 digit))))
       (compare-fed s "@/hex0" (select digit 0 1) text decoded)
-      (when digit (set! checks (+ checks (simulators s "@/hex0" text decoded))))
+      (when digit
+        (set! checks (+ checks (simulators s "@/hex0" text decoded "stack=16392"))))
       (let other (- 255 byte))
       (let lo (+ 0x80ff0000 (* 256 other) byte))
       (let hi (+ 0xff000000 (* 256 byte) other))
@@ -122,7 +127,7 @@
       (set! (at elf 128) other)
       (set! (at elf 129) byte)
       (compare-fed s "@/asm0" 0 code elf)
-      (set! checks (+ checks (simulators s "@/asm0" code elf)))
+      (set! checks (+ checks (simulators s "@/asm0" code elf "stack=40")))
       (compare-fed s "@/asm0" 1 (args "dd" (number (+ 4294967296 byte))) ""))
 
     (need (== checks 556) "seed simulator word coverage")
@@ -146,7 +151,8 @@
             (compare-fed s "@/hex0" 1 text (window decoded 0 1)))
           (body
             (compare-fed s "@/hex0" 0 text decoded)
-            (set! simulated (+ simulated (simulators s "@/hex0" text decoded)))))))
+            (set! simulated
+              (+ simulated (simulators s "@/hex0" text decoded "stack=16392")))))))
 
     (need (== simulated 1016) "hex comment resumption")
     (return simulated))
@@ -191,10 +197,138 @@
         (set! (at sizes 1) offset)
         (let expected (window elf 0 offset))
         (compare-fed s "@/asm0" 0 code expected)
-        (set! simulated (+ simulated (simulators s "@/asm0" code expected)))))
+        (set! simulated
+          (+ simulated (simulators s "@/asm0" code expected "stack=40")))))
 
     (need (== simulated 256) "shift encoding simulation")
     (return simulated))
+
+  (fn digit-pairs ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 196608) (heap 33554432) (steps 18446744073709551615))
+
+    (let alphabet "0123456789abcdefABCDEF")
+    (let values (binary "000102030405060708090a0b0c0d0e0f0a0b0c0d0e0f"))
+    (let (mut src) (type (array u8 8)))
+    (let _ (append src 0 "0#F0\n0ca"))
+    (let (mut want) (type (array u8 2)))
+    (set! (at want 1) 0xca)
+    (let (mut checks) 0)
+    (for high 0 22
+      (set! (at src 0) (at alphabet high))
+      (for low 0 22
+        (set! (at src 5) (at alphabet low))
+        (set! (at want 0) (+ (* 16 (at values high)) (at values low)))
+        (compare-fed s "@/hex0" 0 src want)
+        (set! checks (+ checks 1))))
+
+    (need (== checks 484) "mixed-case hex pairs across comment")
+    checks)
+
+  (fn encoded
+    ((s (ref Launch)) (src (slice u8)) (elf (mut-slice u8)) (expected-stack (slice u8)))
+    u64
+    (uses linux (write s elf) (read src expected-stack))
+    (bounds (stack 196608) (heap 2097152) (steps 18446744073709551615))
+
+    (let sizes (view-as u64 (window elf 96 16)))
+    (set! (at sizes 0) (len elf))
+    (set! (at sizes 1) (len elf))
+    (compare-fed s "@/asm0" 0 src elf)
+    (+ 1 (simulators s "@/asm0" src elf expected-stack)))
+
+  (fn register-domain ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let names "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15")
+    (let opcodes (binary "0109212931398589"))
+    (let (mut dests) (Cursor names))
+    (let (mut elf) (type (array u8 148)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (let (mut checks) 0)
+    (for d 0 16
+      (let dest (next-item (ref dests)))
+      (let comma (join dest ","))
+      (let (mut sources) (Cursor names))
+      (for r 0 16
+        (let pair (join comma (next-item (ref sources))))
+        (let (mut operations) (Cursor "add or and sub xor cmp test mov imul"))
+        (let (mut code) "")
+        (for op 0 9
+          (let product (== op 8))
+          (let reg (select product d r))
+          (let rm (select product r d))
+          (let at-byte (+ 120 (* op 3)))
+          (set! (at elf at-byte) (+ 0x48 (* 4 (/ reg 8)) (/ rm 8)))
+          (if product
+            (body
+              (set! (at elf 145) 0x0f)
+              (set! (at elf 146) 0xaf))
+            (body
+              (set! (at elf (+ at-byte 1)) (at opcodes op))))
+          (let tail (+ at-byte 2 (u64 product)))
+          (set! (at elf tail) (+ 0xc0 (* 8 (% reg 8)) (% rm 8)))
+          (set! code (args code (args (next-item (ref operations)) pair))))
+
+        (set! checks (+ checks (encoded s code elf "stack=40"))))
+
+      (let (mut alu) (Cursor "add or and sub xor cmp test"))
+      (for op 0 7
+        (let instruction (args "ret" (args (next-item (ref alu)) comma)))
+        (compare-fed s "@/asm0" 1 (join instruction "2147483648") "")
+        (compare-fed s "@/asm0" 1 (join instruction "-2147483649") "")
+        (set! checks (+ checks 2)))
+
+      (for sign 0 2
+        (let limit (select (== sign 0) "+2147483648]" "-2147483649]"))
+        (let address (join "[" (join dest limit)))
+        (compare-fed s "@/asm0" 1 (join "mov r12," address) "")
+        (compare-fed s "@/asm0" 1 (join "movb " (join address ",r8")) "")
+        (set! checks (+ checks 2))))
+
+    (need (== checks (+ (* 16 16 3) (* 16 18))) "register pairs and signed limits")
+    checks)
+
+  (fn rel32 ((elf (mut-slice u8)) (pos u64) (target u64)) unit
+    (uses (write elf))
+    (bounds (stack 256) (steps 1024))
+
+    (let delta (- (+ target 0x100000000) (+ pos 4)))
+    (for i 0 4
+      (set! (at elf (+ pos i)) (u8 (>> delta (* 8 i))))))
+
+  (fn fixup-chains ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut elf) (type (array u8 422)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (let chain (binary "e900000000e8000000000f85000000004c8d2500000000"))
+    (let (mut pad) (type (array u8 256)))
+    (for i 0 256
+      (set! (at pad i) (+ 65 (% i 26))))
+
+    (let (mut checks) 0)
+    (for gap 0 256
+      (let text (window pad 0 gap))
+      (let forward ":lo jmp hi call hi jne hi lea r12,hi \"")
+      (let backward "\" :hi jmp lo call lo jne lo lea r12,lo")
+      (let code (join forward (join text backward)))
+      (let high (append elf (append elf 120 chain) text))
+      (let end (append elf high chain))
+      (for side 0 2
+        (let start (select (== side 0) (u64 120) high))
+        (let target (select (== side 0) high (u64 120)))
+        (rel32 elf (+ start 1) target)
+        (rel32 elf (+ start 6) target)
+        (rel32 elf (+ start 12) target)
+        (rel32 elf (+ start 19) target))
+
+      (set! checks (+ checks (encoded s code (window elf 0 end) "stack=48"))))
+
+    (need (== checks (* 256 3)) "forward and backward rel32 chains")
+    checks)
 
   (fn reject-image ((s (ref Launch)) (file (slice u8)) (i u64)) unit
     (uses linux (write s) (read file))
@@ -256,23 +390,28 @@
       (let original (load (next-item (ref inputs))))
       (let image (mmap (len original)))
       (let _ (append image 0 original))
+      (let masks (binary "010204081020408003060c183060c081"))
       (let dense (or simulate (== i 0)))
+      (let lanes (select simulate (u64 4) (select dense (u64 16) (u64 1))))
       (for index 0 (select dense 120 30)
         (let offset (select dense index (+ (* 8 (/ index 2)) (* 7 (% index 2)))))
         (let old (at original offset))
-        (set! (at image offset) (^ old (u8 (<< 1 (% offset 8)))))
-        (save file image)
-        (if simulate
-          (body
-            (quiet s "@/sim-dev @/bit @/input" 3)
-            (quiet s "@/sim-rel @/bit @/input" 3)
-            (set! rejected (+ rejected 2)))
-          (body
-            (reject-image s file i)
-            (set! rejected (+ rejected 1))))
-        (set! (at image offset) old)))
+        (for lane 0 lanes
+          (let shifted (% (+ offset (* lane 2)) 8))
+          (let mask (at masks (select (== lanes 16) lane shifted)))
+          (set! (at image offset) (^ old mask))
+          (save file image)
+          (if simulate
+            (body
+              (quiet s "@/sim-dev @/bit @/input" 3)
+              (quiet s "@/sim-rel @/bit @/input" 3)
+              (set! rejected (+ rejected 2)))
+            (body
+              (reject-image s file i)
+              (set! rejected (+ rejected 1))))
+          (set! (at image offset) old))))
 
-    (need (== rejected (select simulate 480 180)) "seed header bit coverage")
+    (need (== rejected (select simulate 1920 1980)) "seed header bit coverage")
     (return rejected))
 
   (fn seed ((s (ref Launch))) unit
@@ -324,10 +463,16 @@
         (shift-domain s)
         (header-substitutions s true)
         (header-bits s true)))
-    (count-field "seed_checks=" (+ 19 count (* 256 6) 512 176 simulated))
-    (count-field "seed_simulated=" simulated)
-    (count-field "hex0_checks=" (+ 11 512 512))
-    (count-field "asm0_checks=" (+ 8 count 1024 176))
+    (let digits (digit-pairs s))
+    (let register-checks (register-domain s))
+    (let labels (fixup-chains s))
+    (let new-simulations (* 2 256 2))
+    (count-field "seed_checks="
+      (+ 19 count (* 256 6) 512 176 simulated digits register-checks labels))
+    (count-field "seed_simulated=" (+ simulated new-simulations))
+    (count-field "hex0_checks=" (+ 11 512 512 digits))
+    (count-field "asm0_checks="
+      (+ 8 count 1024 176 (- (+ register-checks labels) new-simulations)))
     (count-field "mnemonics=" 39)
     (return (count-field "native_runs=" 5)))
 
