@@ -211,10 +211,9 @@
 
   (fn kind-is ((c (ref Wasm)) (i u64) (kind u32)) bool
     (uses (read c))
-    (bounds (stack 32) (steps 11))
+    (bounds (stack 24) (steps 7))
 
-    (let node (ref (at c.nodes i)))
-    (== node.kind kind))
+    (== (at c.nodes i kind) kind))
 
   (fn node-mark ((c (ref Wasm)) (i u64)) u64
     (uses (read c))
@@ -398,7 +397,7 @@
 
   (fn source-type ((c (ref Wasm)) (t u64)) u64
     (uses linux (read c))
-    (bounds (stack 880) (steps 209098793848))
+    (bounds (stack 880) (steps 209098793840))
 
     (let k (node-kind c t))
     (when (== k Tok.Ref)
@@ -462,16 +461,16 @@
 
   (fn element-width ((c (ref Wasm)) (t u64)) u64
     (uses linux (read c))
-    (bounds (stack 632) (steps 34552702483))
+    (bounds (stack 632) (steps 34552702479))
     (spec
       (ensures (>= result 1) (<= result 4)))
 
-    (when (== (node-kind c t) Tok.Name)
+    (let (mut d) (type u32))
+    (when (kind-is c t Tok.Name)
       (when (spelled c t "u8") (return 1))
-      (when (spelled c t "u32") (return 4)))
-    (let d (u32 (find-type c Tok.Enum (node-text c t))))
-    (require-portable c t
-      (and c.elaborated (== (node-kind c t) Tok.Name) (!= d 0) (not (has-data c d))))
+      (when (spelled c t "u32") (return 4))
+      (set! d (u32 (find-type c Tok.Enum (node-text c t)))))
+    (require-portable c t (and c.elaborated (!= d 0) (not (has-data c d))))
     (when (spelled c (+ (u64 d) 2) "u8") (return 1))
     4)
 
@@ -1424,7 +1423,7 @@
     (let op (node-kind c p))
     (let test (node-kind c (+ p 4)))
     (and
-      (or (== op Tok.Add) (== op Tok.Sub))
+      (< (- op Tok.Add) 2)
       (== (next-node c p) (+ p 3))
       (kind-is c (+ p 2) Tok.Integer)
       (kind-is c (+ p 3) Tok.Name)
@@ -1641,8 +1640,7 @@
     (require-portable c i (or address (== expected (u64 (not store)))))
     (when (== k Tok.Integer)
       (return (emit-constant o 0 (literal-word c i) (== want WType.LowByte))))
-    (when (or (== k Tok.False) (== k Tok.True))
-      (return (const-word o (u64 (== k Tok.True)))))
+    (when (< (- k Tok.False) 2) (return (const-word o (u64 (== k Tok.True)))))
     (require-portable c i (< a end))
     (set! a (+ place 1 (u64 indexed)))
     (let b (next-node c a))
@@ -2138,6 +2136,39 @@
     (when (!= i p) (return 0))
     (& op 0xffffff00ffffff00))
 
+  (fn join-zero ((c (ref Wasm)) (start u64) (prior u64) (i u64)) bool
+    (uses (write c))
+    (bounds (stack 168) (steps 2468))
+    (spec
+      (ensures (implies result (!= (old start) 0))))
+
+    (when (== start 0) (return false))
+    (let o c.out)
+    (when
+      (or o.error
+        (!= (+ prior 3) i)
+        (not (kind-is c prior Tok.Var))
+        (<= o.used start)
+        (== c.top 0))
+      (return false))
+    (let j (- c.top 1))
+    (let slot (ref (at c.slots j)))
+    (let item (+ (next-node c (+ i 1)) 1))
+    (when
+      (or
+        (!= (next-node c item) (next-node c i))
+        (not (kind-is c item Tok.Set))
+        (!= slot.name (+ prior 1))
+        (!= slot.pending o.used))
+      (return false))
+    (set! (at o.data (- start 1)) WordType)
+    (set! o.used (- o.used 2))
+    (le o ElseFalse 3)
+    (byte o WOp.End)
+    (emit-immediate o WOp.LocalSet j)
+    (set! slot.pending (u32 o.used))
+    true)
+
   (fn join-steps ((c (ref Wasm)) (start u64) (mid u64)) bool
     (uses (write c))
     (bounds (stack 304) (steps 17592186044416))
@@ -2272,8 +2303,9 @@
               (not
                 (and c.compact-memory
                   (not returned)
-                  (== k Tok.If)
-                  (join-steps c start mid)))
+                  (or
+                    (and (== k Tok.If) (join-steps c start mid))
+                    (and (== k Tok.When) (join-zero c start prior i)))))
               (byte o WOp.End))
             (set! c.barrier o.used)))
         (on (or (== k Tok.For) (== k Tok.While))
@@ -2412,7 +2444,7 @@
         (require-portable c t
           (and
             (== (source-type c t) WType.Word)
-            (or (== tag Tok.Integer) (== tag Tok.True) (== tag Tok.False))))
+            (or (== tag Tok.Integer) (< (- tag Tok.False) 2))))
         (return unit))
       (require-portable c i (and (== c.table 0) (kind-is c t Tok.Array)))
       (set! c.width (u8 (element-width c (+ t 1))))
@@ -3645,7 +3677,7 @@
     (bounds (stack 888) (steps 281474976710656))
 
     (let d (ref (at links j)))
-    (let size (open-section o 0))
+    (let start (+ (open-section o 0) SectionReservation))
     (let (mut p) d.start)
     (let (mut site) (type WCall))
     (set! site.base (u16 d.top))
@@ -3679,7 +3711,6 @@
       (set! site.back1 (u16 p))
       (set! p q))
 
-    (let start (+ size SectionReservation))
     (when (or o.error (not (trim-body o start d.results)))
       (set! o.error true)
       (return unit))
@@ -3693,6 +3724,7 @@
       (set! o.used start)
       (set! p 0)
       (let (mut safe) start)
+      (let (mut barrier) start)
       (let (mut depth) (type u64))
       (while (< p (len code))
         (decreases (- (len code) p))
@@ -3723,7 +3755,8 @@
                   (== (& reads bit) 0)
                   (and (== op WOp.LocalTee) (replaced code (+ p 2) index))))
               (when (and skip (== op WOp.LocalSet))
-                (when (<= depth 1) (set! o.used safe))
+                (when (<= depth 1)
+                  (set! o.used (choose-word (== depth 0) barrier safe)))
                 (when (!= depth 1) (byte o WOp.Drop)))
               (when (and (< spare arity) (>= index arity))
                 (set! index (u8 (choose-word (== index arity) spare (- index 1))))
@@ -3747,14 +3780,15 @@
               (set! depth (- depth 1)))
             (body
               (set! depth 0)
-              (set! safe o.used)))))
+              (set! barrier o.used)))))
 
       (for i 0 arity
         (invariant (<= i arity))
         (when (!= (& available (<< 1 i)) 0) (set! spare i))))
 
     (set! peak (- peak arity))
-    (close-section o size
+    (close-section o
+      (- start SectionReservation)
       (choose-word (== peak 0) 0 (| WSeq.LocalWordGroup (<< peak 8)))
       (choose-word (== peak 0) 1 3)))
 
