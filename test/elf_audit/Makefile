@@ -72,6 +72,8 @@ native-images: native-compiler
 endif
 NATIVE := native_test.c native.c image.c digest.c
 SAMPLES := specialize meter json status
+PROFILES := constants copy_edges
+PROFILE_IMAGES := $(foreach p,$(PROFILES),$(addprefix $(BUILD)/tier-$(p)-,dev.elf build.elf tuned.elf))
 CT := ../blade/ct/ct_verify
 CT_CORE := ../../src/std/core/ct.blade
 CRYPTO := ../../src/std/crypto
@@ -82,7 +84,7 @@ CHECKED := btree_ops byte_scan mini_compile quicksort sat_tiny sexpr_parse sha25
 CODEGEN := $(BUILD)/indices.elf $(BUILD)/loops.elf $(BUILD)/loops-wide.elf \
            $(BUILD)/homes.elf $(BUILD)/homes-wide.elf $(BUILD)/guards.elf $(BUILD)/routes.elf
 NATIVE_IMAGES := $(COMPILER)/blade_rel $(COMPILER)/blade1 $(SAMPLES:%=$(BUILD)/%.elf) \
-                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN)
+                 $(QUERY_IMAGES) $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES)
 APP := ../../examples/status_app
 STD := --std --std-dir ../../src/std
 
@@ -122,6 +124,12 @@ native-images: | $(BUILD)
 	    $(CRYPTO)/hkdf.blade $(CT)_hkdf.blade; \
 	ct chacha --nonfunc $(CRYPTO)/chacha20.blade $(CT)_chacha20.blade; \
 	ct crypto --nonfunc $(CT_MODULES) $(CT)_crypto.blade
+	@set -e; for p in $(PROFILES); do \
+	    src=../blade/codegen/$$p.blade; dest=$(BUILD)/tier-$$p; \
+	    $(COMPILER)/blade1 --internal-dev $$src -o $$dest-dev.elf; \
+	    $(COMPILER)/blade_rel build $$src -o $$dest-build.elf; \
+	    $(COMPILER)/blade_rel --internal-release $$src -o $$dest-tuned.elf; \
+	done
 	@set -e; for p in $(CHECKED); do \
 	    $(COMPILER)/blade_rel build $(BENCH)/$$p.blade $(BENCH)/native/$$p.blade \
 	        $(BENCH)/lib/*.blade -o $(BUILD)/bench-$$p.elf; \
@@ -147,7 +155,7 @@ native-check: native-images $(BUILD)/elf_audit $(BUILD)/native-gcc $(BUILD)/nati
 	    reject back-edge $$image; \
 	    reject options $$image --native --secrets=rdi; \
 	    reject options $$image --native --emit=$$dir/manifest; \
-	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN); do \
+	    for good in $(CT_IMAGES) $(CHECKED:%=$(BUILD)/bench-%.elf) $(CODEGEN) $(PROFILE_IMAGES); do \
 	        $$audit $$good --native | grep -q '^accepted native structural-only '; \
 	    done; \
 	    $(BUILD)/native-gcc $$dir $(NATIVE_IMAGES); \

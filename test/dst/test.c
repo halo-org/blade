@@ -1475,6 +1475,192 @@ static void independent_sources(void)
     printf("source_pairs=%u events=%u stale_links=%u\n", cases, events, cases-missing[0]);
 }
 
+/* Two epochs fill the entire schedule. Three snapshots cover distinct
+   lengths, so vote on their ranks instead of modelling the disk queues.
+   The first crash can retain none, one, or the middle prefix. The final
+   crash is exactly at STEPS and must still test the acknowledged prefix. */
+typedef struct {
+    Schedule s;
+    Event expected[STEPS];
+    unsigned now, end, durable, ack, tail[STEPS+1];
+} Journal;
+
+static void record(Journal *j, unsigned actor, unsigned ticks, unsigned faults,
+                   unsigned value, enum Outcome result)
+{
+    unsigned i = j->s.count++;
+    CHECK(i < STEPS);
+    j->s.steps[i] = (Choice){actor, ticks, faults, value};
+    j->now += ticks;
+    j->expected[i] = (Event){j->now, result,
+        {j->end, j->durable, j->ack, j->tail[j->end]}};
+}
+
+static void replay_epoch(Journal *j, const unsigned *disk, const unsigned *order,
+                         unsigned mid, unsigned faults, unsigned retry, bool last,
+                         bool inject)
+{
+    unsigned base = j->end, offset[] = {0, 1, mid, last ? 22u : 19u};
+    unsigned saved[3] = {0}, heard[3] = {0};
+    unsigned next = 1;
+    for (unsigned i = 1; i <= offset[3]; ++i) {
+        unsigned value = (last ? 0x80000000u : 0u) | i;
+        j->tail[++j->end] = value;
+        record(j, WRITER, 1, 0, value, APPEND);
+        if (i != offset[next]) continue;
+        unsigned id = next++ - 1;
+        record(j, SYNC_A + disk[id], 1, 0, 0, SYNC_START);
+        if (retry & (1u << id))
+            record(j, SYNC_A + disk[id], 1, IO_ERROR | DROP, 0, IO_FAILED);
+        else
+            record(j, WRITER, 1, DROP | OOM, UINT32_MAX, DROPPED);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned id = order[i];
+        unsigned mode = faults % 3;
+        faults /= 3;
+        if (mode != 2) saved[id] = id+1;
+        if (!mode) heard[id] = inject && (retry & (1u << id)) ? 3 : id+1;
+        j->durable = base + offset[votes(saved)];
+        j->ack = base + offset[votes(heard)];
+        record(j, SYNC_A + disk[id], 2, mode == 2 ? IO_ERROR : mode ? DROP : 0,
+               0, mode == 2 ? IO_FAILED : mode ? DROPPED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    if (!last) {
+        /* Recovery repairs even a disk still waiting on a failed sync. */
+        j->ack = j->durable;
+        for (unsigned i = 0; i < 3; ++i)
+            record(j, SYNC_A + disk[i], 1, IO_ERROR, 0, IDLE);
+    }
+}
+
+static void last_turn_recovery(void)
+{
+    _Static_assert(STEPS == 64, "two full replay epochs");
+    unsigned cases = 0, losses = 0, events = 0;
+    const unsigned mid[] = {2, 10, 18};
+    for (unsigned m = 0; m < 3; ++m)
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned first = 0; first < 27; ++first)
+    for (unsigned retry = 0; retry < 8; ++retry)
+    for (unsigned drops = 0; drops < 8; ++drops) {
+        unsigned second = (drops & 1) + 3*((drops >> 1) & 1) + 9*(drops >> 2);
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            replay_epoch(j, permutations[submit], permutations[finish], mid[m],
+                         first, 0, false, bug);
+            replay_epoch(j, permutations[finish], permutations[submit], mid[2-m],
+                         second, retry, true, bug);
+            enum Finding want = j->ack > j->durable ? LOST_PREFIX : HOLDS;
+            CHECK(bug || want == HOLDS);
+            Trace t;
+            CHECK(j->s.count == STEPS && run(WAL, bug, &j->s, &t) == want);
+            CHECK(t.count == STEPS);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(&t.events[i], &j->expected[i], sizeof(Event)));
+            events += t.count;
+            losses += want == LOST_PREFIX;
+        }
+        CHECK(!memcmp(&plans[0].s, &plans[1].s, sizeof(Schedule)));
+        ++cases;
+    }
+    CHECK(cases == 186624 && losses == cases/4 && events == 128*cases);
+    printf("last_turn_recoveries=%u events=%u injected_losses=%u\n", cases, events, losses);
+}
+
+/* Overlap the two stale source reads. A parent probes the cache before
+   either new certificate is published. That read can start a retry only
+   when the injected stale hit made its inputs visible too soon. The same
+   race at the linker can then mask all three incorrect parent keys. */
+static void early_cache_reads(void)
+{
+    _Static_assert(STEPS >= 2+4+3+6+1+4+3+1+6+4, "early cache read schedule");
+    unsigned cases = 0, events = 0, masked = 0, deficit[4] = {0};
+    for (unsigned first = 0; first < 2; ++first)
+    for (unsigned write = 0; write < 2; ++write)
+    for (unsigned probe = 0; probe < 6; ++probe)
+    for (unsigned publish = 0; publish < 6; ++publish)
+    for (unsigned reads = 0; reads < 4; ++reads)
+    for (unsigned errors = 0; errors < 8; ++errors)
+    for (unsigned drops = 0; drops < 4; ++drops) {
+        CachePlan plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            CachePlan *p = &plans[bug];
+            bool source[] = {bug && (reads & 1), bug && (reads & 2)};
+            unsigned cost[] = {3-source[0], 11-source[1]};
+            cache_step(p, 1, 0, CACHE_HIT, 7, 0);
+            cache_step(p, 3, 0, CACHE_HIT, 13, 0);
+            for (unsigned i = 0; i < 2; ++i) {
+                unsigned j = first ^ i;
+                bool retry = reads & (1u << j);
+                cache_step(p, 2*j, retry ? IO_ERROR : DROP, retry ? IO_FAILED : DROPPED, 0, 0);
+            }
+            /* The other read consumes exactly the backoff interval. */
+            for (unsigned i = 0; i < 2; ++i) {
+                unsigned j = first ^ i;
+                cache_step(p, 2*j, 0, source[j] ? CACHE_HIT : CACHE_MISS,
+                           source[j] ? cost[j] : 0, 0);
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[probe][i];
+                CHECK(start_lookup(p, 4+j, errors << 4) == source[j != 0]);
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                unsigned j = first ^ i;
+                after_lookup(p, 2*j, source[j], cost[j], OOM, NO_MEMORY);
+                after_lookup(p, 2*j, source[j], cost[j], 0, VERIFY);
+                after_lookup(p, 2*j, source[j], cost[j], IO_ERROR, IO_FAILED);
+            }
+            cache_step(p, 7, IO_ERROR, IDLE, 0, 0);
+            for (unsigned i = 0; i < 2; ++i) {
+                unsigned j = write ^ i;
+                if (drops & (1u << j)) after_lookup(p, 2*j, source[j], cost[j], DROP, DROPPED);
+                after_lookup(p, 2*j, source[j], cost[j], 0, PUBLISH);
+            }
+            bool hit[] = {source[0] && (errors & 1), !source[1] || (errors & 2),
+                          source[1] && (errors & 4)};
+            unsigned work[] = {15-source[0], 23+hit[1], 28-source[1]};
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[probe][2-i];
+                cache_step(p, 4+j, 0, hit[j] ? CACHE_HIT : CACHE_MISS, hit[j] ? work[j] : 0, 0);
+            }
+            bool early = hit[0] && hit[1] && hit[2];
+            CHECK(start_lookup(p, 7, 128) == early);
+            for (unsigned i = 0; i < 3; ++i) {
+                unsigned j = permutations[publish][i];
+                after_lookup(p, 4+j, hit[j], work[j], 0, VERIFY);
+                after_lookup(p, 4+j, hit[j], work[j], 0, PUBLISH);
+            }
+            unsigned fresh = 9 + work[0] + work[1] + work[2];
+            bool reused = early || fresh == 76;
+            unsigned root = reused ? 76 : fresh;
+            lookup_publish(p, 7, false, reused, root, false, false);
+            Trace t;
+            CHECK(run(CACHE, bug, &p->s, &t) == (root == 76 ? HOLDS : STALE_PROOF));
+            CHECK(t.count == p->s.count && p->done == 255);
+            for (unsigned i = 0; i < t.count; ++i)
+                CHECK(!memcmp(t.events+i, p->expected+i, sizeof(Event)));
+            CHECK(root >= 73 && root <= 76 && (bug || root == 76));
+            if (bug) ++deficit[76-root];
+            masked += early;
+            events += t.count;
+        }
+        CHECK(!memcmp(&plans[0].s, &plans[1].s, sizeof(Schedule)));
+        ++cases;
+    }
+    /* Across the 32 read/error combinations, eight never see a stale
+       source. Only both stale reads and all three early errors mask it. */
+    CHECK(cases == 18432 && masked == cases/32);
+    CHECK(deficit[0] == 9*cases/32 && deficit[1] == 12*cases/32);
+    CHECK(deficit[2] == 7*cases/32 && deficit[3] == 4*cases/32);
+    printf("early_reads=%u events=%u stale_roots=%u masked=%u\n",
+           cases, events, cases-deficit[0], masked);
+}
+
 static void regression(enum Workload w)
 {
     Schedule s;
@@ -1560,12 +1746,14 @@ int main(void)
     TEST(successive_recoveries());
     TEST(abandoned_pair());
     TEST(split_reports());
+    TEST(last_turn_recovery());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
     TEST(publication_barriers());
     TEST(retry_fanout());
     TEST(independent_sources());
+    TEST(early_cache_reads());
     TEST(regression(WAL));
     TEST(regression(CACHE));
     TEST(corpus());

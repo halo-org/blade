@@ -1731,6 +1731,163 @@ static void check_three_way_rup(void) {
     printf("three_way_rup=%zu three_way_rejected=%zu\n",valid,negatives-before);
 }
 
+/* Flipping the sign bit of either operand flips the result sign bit
+   for modular addition and subtraction. It need not preserve the final
+   carry or borrow. Only the low 63 carry transitions must agree. */
+static void check_sign_wrap(void) {
+    const uint64_t sign=UINT64_C(1)<<63;
+    size_t before=negatives, valid=0, flags=0;
+    for (unsigned op=ADD; op<=SUB; ++op)
+    for (unsigned right=0; right<2; ++right)
+    for (unsigned bit=0; bit<=64; ++bit)
+    for (unsigned invert=0; invert<2; ++invert) {
+        uint64_t c=bit==64 ? 0 : UINT64_C(1)<<bit;
+        if (invert) c=~c;
+        Goal g={.words=8,.atoms=2,.goal={1,0},
+            .word={VAR(0),{.op=CONST,.constant=c},{.op=CONST,.constant=sign},
+                   WORD(XOR,right,2),WORD(op,0,1),WORD(op,right ? 0 : 3,right ? 3 : 1),
+                   {.op=CONST,.constant=sign},WORD(XOR,4,6)},
+            .atom={ATOM(WORD_EQ,5,7),ATOM(FLAG_EQ,4,5)}};
+        const uint8_t equal[]={BLAST,0,9}, no_carry[]={BLAST,0,1}, flag[]={BLAST,1,c ? 9 : 1};
+        CHECK(VERIFY(g,equal)==1);
+        ++valid;
+        if (c & (sign-1)) REJECT(g,no_carry);
+        else CHECK(VERIFY(g,no_carry)==1);
+        for (unsigned i=0; i<64; ++i) {
+            g.word[6].constant=sign^(UINT64_C(1)<<i);
+            REJECT(g,equal);
+        }
+        g.word[6].constant=sign;
+        g.goal.pos=2;
+        if (right || c) REJECT(g,flag);
+        else { CHECK(VERIFY(g,flag)==1); ++flags; }
+    }
+    CHECK(valid==520 && flags==2 && negatives-before==66*valid-8-flags);
+    printf("sign_wrap=%zu sign_wrap_rejected=%zu\n",valid,negatives-before);
+}
+
+/* A four-object equality path contradicts the disequality of the
+   endpoints. Replay both associations, orient each edge independently
+   and use the top atom bit for the final resolution. */
+static void check_disequality(void) {
+    const unsigned ids[]={0,1,2,MAX-2,MAX-1};
+    size_t valid=0, before=negatives, cuts=prefixes, bytes=0;
+    for (unsigned a=0; a<COUNT(ids); ++a)
+    for (unsigned b=0; b<COUNT(ids); ++b) if (b!=a)
+    for (unsigned c=0; c<COUNT(ids); ++c) if (c!=a && c!=b)
+    for (unsigned d=0; d<COUNT(ids); ++d) if (d!=a && d!=b && d!=c)
+    for (unsigned signs=0; signs<16; ++signs)
+    for (unsigned right=0; right<2; ++right) {
+        unsigned node[]={ids[a],ids[b],ids[c],ids[d]};
+        Goal g={.objects=MAX,.atoms=MAX,.hyps=4,.hyp={[3]={0,POS(31)}}};
+        for (unsigned i=0; i<MAX; ++i) {
+            g.obj[i].op=OBJ;
+            g.atom[i].op=PROP;
+        }
+        uint8_t proof[36];
+        unsigned n=0, steps=13;
+        for (unsigned i=0; i<3; ++i) {
+            unsigned x=node[i], y=node[i+1];
+            g.hyp[i].pos=POS(i);
+            proof[n++]=HYP; proof[n++]=i;
+            if (signs & POS(i)) {
+                g.atom[i]=(Atom)E(y,x);
+                g.atom[i+3]=(Atom)E(x,y);
+                proof[n++]=SYM; proof[n++]=i+3;
+                ++steps;
+            } else g.atom[i]=(Atom)E(x,y);
+            proof[n++]=SAVE;
+        }
+        g.atom[6]=(Atom)E(node[right],node[right+2]);
+        g.atom[31]=(Atom)E(node[0],node[3]);
+        unsigned slot[3];
+        for (unsigned i=0; i<3; ++i) {
+            proof[n++]=LOAD;
+            slot[i]=n;
+            proof[n++]=i;
+            if (i==1+right) { proof[n++]=TRANS; proof[n++]=6; }
+        }
+        proof[n++]=TRANS; proof[n++]=31;
+        if (signs & 8) {
+            g.atom[7]=g.atom[31];
+            g.atom[31]=(Atom)E(node[3],node[0]);
+            proof[n-1]=7;
+            proof[n++]=SYM; proof[n++]=31;
+            ++steps;
+        }
+        proof[n++]=HYP; proof[n++]=3; proof[n++]=RES; proof[n++]=31;
+        CHECK(check_goal(&g,proof,n,&arena)==steps);
+        ++valid;
+        bytes+=n;
+        for (unsigned cut=0; cut<n; ++cut) {
+            CHECK(!check_goal(&g,proof,cut,&arena));
+            ++prefixes;
+        }
+        /* Object 3 is isolated from every path. Replacing any endpoint
+           disconnects the path, including when an edge was reversed. */
+        for (unsigned i=0; i<3; ++i) {
+            Edit edits[]={EDIT(g.atom[i].a,3),EDIT(g.atom[i].b,3),
+                          EDIT(proof[slot[i]],(i+1)%3),EDIT(proof[slot[i]],3),
+                          EDIT(proof[slot[i]],255)};
+            reject_edits((Fixture){&g,proof,n},edits,COUNT(edits));
+        }
+        Edit ends[]={EDIT(g.atom[31].a,3),EDIT(g.atom[31].b,MAX),
+                     EDIT(proof[n-3],4),EDIT(proof[n-3],255),
+                     EDIT(proof[n-1],30),EDIT(proof[n-1],MAX),EDIT(proof[n-1],255)};
+        reject_edits((Fixture){&g,proof,n},ends,COUNT(ends));
+        CHECK(check_goal(&g,proof,n,&arena)==steps);
+    }
+    CHECK(valid==3840 && negatives-before==22*valid && prefixes-cuts==bytes);
+    printf("disequality_paths=%zu disequality_rejected=%zu\n",valid,negatives-before);
+}
+
+/* x-y+INT32_MAX >= 0 and y-z+INT32_MIN >= 0 imply x-z >= 1.
+   Compose that saved strict bound with z >= x. Relaxing the second or
+   third premise by one admits equality. Negation uses -1-c, not -c. */
+static void check_strict_join(void) {
+    const unsigned weights[]={1,128,255};
+    size_t valid=0, before=negatives, cuts=prefixes;
+    for (unsigned x=1; x<=2*DIM; ++x)
+    for (unsigned y=1; y<=2*DIM; ++y) if (y!=x)
+    for (unsigned z=1; z<=2*DIM; ++z) if (z!=x && z!=y)
+    for (unsigned signs=0; signs<16; ++signs)
+    for (unsigned w=0; w<COUNT(weights); ++w) {
+        Goal g={.atoms=4,.hyps=3,.atom={GE(INT32_MAX),GE(INT32_MIN),GE(0),GE(-1)}};
+        unsigned from[]={x,y,z,x}, to[]={y,z,x,z};
+        for (unsigned i=0; i<4; ++i) {
+            int neg=!!(signs & POS(i));
+            int32_t *row=g.atom[i].linear;
+            row[from[i]]=neg ? -1 : 1;
+            row[to[i]]=neg ? 1 : -1;
+            if (neg) row[0]=-1-row[0];
+            if (i<3) g.hyp[i]=neg ? (Clause){0,POS(i)} : (Clause){POS(i),0};
+        }
+        uint8_t p[]={HYP,0,HYP,1,FARKAS,(signs & 8 ? NEG : 0)|3,2,1,1,
+                     SAVE,HYP,2,LOAD,0,FARKAS,FALSE,2,weights[w],weights[w]};
+        CHECK(VERIFY(g,p)==7);
+        ++valid;
+        for (unsigned cut=0; cut<sizeof p; ++cut) {
+            CHECK(!check_goal(&g,p,cut,&arena));
+            ++prefixes;
+        }
+        for (unsigned i=1; i<=2; ++i) {
+            int point[2*DIM+1]={0};
+            point[y]=INT32_MAX;
+            point[z]=i==1 ? 0 : -1;
+            int delta=g.hyp[i].neg ? -1 : 1;
+            g.atom[i].linear[0]+=delta;
+            for (unsigned j=0; j<3; ++j) CHECK(satisfied(&g.atom[j],point,g.hyp[j].neg));
+            REJECT(g,p);
+            g.atom[i].linear[0]-=delta;
+        }
+        BAD_FIELDS(g,p,EDIT(p[5],p[5]^NEG),EDIT(p[5],4),EDIT(p[6],3),
+                   EDIT(p[7],0),EDIT(p[8],255),EDIT(p[13],1),EDIT(p[16],3),
+                   EDIT(p[17],0),EDIT(p[18],weights[w]==1 ? 2 : weights[w]-1));
+    }
+    CHECK(valid==5760 && negatives-before==11*valid && prefixes-cuts==19*valid);
+    printf("strict_joins=%zu strict_joins_rejected=%zu\n",valid,negatives-before);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2) {
         FILE *f = fopen(argv[1], "wb");
@@ -1796,6 +1953,9 @@ int main(int argc, char **argv) {
     CHECK(negatives >= 1500000);
     check_three_coordinates();
     CHECK(negatives >= 1900000);
+    check_sign_wrap();
+    check_disequality();
+    check_strict_join();
     printf("attacks_rejected=%zu strict_prefixes_rejected=%zu\n", negatives, prefixes);
     return 0;
 }

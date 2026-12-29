@@ -32,24 +32,35 @@ static void control(const char *name) {
     if (name) record_rejection(name,image.length);
 }
 
-/* Model a short read of a small compiler product at each byte after
-   the program header. The declared load covers the whole file, including
-   the frame table. No instruction or length field is rewritten. */
-static unsigned short_reads(const char *path, size_t length) {
+/* Every proper prefix of the tiered compiler products is incomplete:
+   the single load includes the frame table and footer. Replay cuts at
+   header, row and footer boundaries through both command-line verifiers
+   as well. The older small samples replay every cut after the header. */
+static unsigned tier_images, tier_prefixes;
+static unsigned short_reads(const char *path, size_t length, size_t table) {
     const char *base = strrchr(path,'/');
     base = base ? base+1 : path;
-    if (strcmp(base,"specialize.elf") && strcmp(base,"meter.elf") && strcmp(base,"loops.elf"))
+    int tier = !strncmp(base,"tier-",5);
+    if (!tier && strcmp(base,"specialize.elf") && strcmp(base,"meter.elf") && strcmp(base,"loops.elf"))
         return 0;
     check(length > 120 && image.count == 1 && image.rx[0].size == length,base);
-    for (size_t n = 120; n < length; ++n) {
+    unsigned before = rejected;
+    if (tier) ++tier_images;
+    for (size_t n = tier ? 0 : 120; n < length; ++n) {
+        check(!parse(&image,file,n),base);
+        if (tier) {
+            ++tier_prefixes;
+            int header = n <= 1 || n == 63 || n == 64 || n == 119 || n == 120;
+            int frame = n >= table && ((n-table)%16 == 0 || (n-table)%16 == 15);
+            if (!header && !frame && n < length-16) continue;
+        }
         char name[64];
         int size = snprintf(name,sizeof name,"incomplete-%s-%zu",base,n);
         check(size > 0 && (size_t)size < sizeof name,base);
-        check(!parse(&image,file,n),name);
         record_rejection(name,n);
     }
     check(parse(&image,file,length),base);
-    return (unsigned)(length-120);
+    return rejected-before;
 }
 
 static void change(const char *name, size_t at, const uint8_t *bytes, unsigned n) {
@@ -823,7 +834,7 @@ int main(int argc, char **argv) {
         if (i == 2) compiler(table);
         if (i == 4) compact(table,out.peak);
         encoded(argv[i],table);
-        incomplete += short_reads(argv[i],n);
+        incomplete += short_reads(argv[i],n,table);
         Native again;
         check(audit_native(&image,&again) && again.peak == out.peak &&
               again.frames == out.frames && again.entry == out.entry &&
@@ -836,6 +847,8 @@ int main(int argc, char **argv) {
     check(exercised == 16,"missing native instruction controls");
     check(rejected >= 3000+incomplete,"native structural coverage");
     check(incomplete >= 1000 && rejected >= 4500,"native short reads");
+    check(tier_images == 6 && tier_prefixes >= 6*120,"tiered short reads");
+    printf("tier_images=%u tier_prefixes=%u\n",tier_images,tier_prefixes);
     printf("native_short_reads=%u\n",incomplete);
     printf("native_images=%d native_frames=%u native_ops=%u native_compact=%u native_rejected=%u%c",
            argc-2,frames,ops,small,rejected,10);

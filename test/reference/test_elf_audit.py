@@ -9,6 +9,8 @@ from native_cli import ROOT, checked, header, workspace
 from test_hex0 import bootstrap, write_exe
 
 POLICY = ('--secrets=rdi', '--memory=0x600000:8')
+REGISTERS = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
+LABEL_BITS = [i for i, reg in enumerate(REGISTERS) if reg != 'rsp']
 
 
 def audit(path, *args, error=None):
@@ -348,6 +350,36 @@ def translation_pair(tmp):
     audit(elf, '--native')
 
 
+def streamed_images(tmp):
+    # A pipe has no file length to consult. Read the compiler images
+    # through it as well as from disk, then stop at header, page and
+    # frame-table boundaries. None of the inputs are executed here.
+    dev, rel = BUILD/'compiler'/'blade1', BUILD/'compiler'/'blade_rel'
+    tuned = tmp/'copy-edges.elf'
+    checked(rel, '--internal-release', ROOT/'test/blade/codegen/copy_edges.blade', '-o', tuned)
+    incomplete = 0
+    for path in dev, rel, tuned:
+        for verifier in dev, rel:
+            checked(verifier, 'verify', path)
+        image = path.read_bytes()
+        frames, magic = struct.unpack_from('<Q8s', image, len(image)-16)
+        assert magic == b'BLADETV1' and frames > 1
+        table = len(image)-16*(frames+1)
+        assert table > 4097
+        line, = audit(path, '--native')
+        assert line.startswith(f'accepted native structural-only frames={frames} ')
+        cuts = [0, 1, 63, 64, 119, 120, 121, 4095, 4096, 4097,
+                table-1, table, table+1, len(image)-16, len(image)-1]
+        for n in cuts:
+            partial = checked(AUDIT, '/dev/stdin', '--native', data=image[:n], status=1)
+            assert partial.stdout == b'rejected elf\n', (path, n, partial.stdout)
+            incomplete += 1
+        full = checked(AUDIT, '/dev/stdin', '--native', data=image)
+        assert full.stdout == (line+'\n').encode()
+    assert incomplete == 45
+    print(f'streamed_images=3 stream_prefixes_rejected={incomplete}')
+
+
 def compact_indices(tmp):
     # The original source includes a half-word immediate store outside
     # the structural subset. Check the native footer and guard geometry
@@ -454,14 +486,12 @@ def register_manifest(tmp):
     data = multi_rx()
     path = tmp/'labels'
     path.write_bytes(data)
-    registers = 'rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15'.split()
-    allowed = [i for i, reg in enumerate(registers) if reg != 'rsp']
     mismatches = 0
     for size in (1, 2, 3):
-        for group in combinations(allowed, size):
+        for group in combinations(LABEL_BITS, size):
             mask = sum(1 << i for i in group)
             witness = tmp/f'labels-{mask}.bin'
-            names = [registers[i] for i in group]
+            names = [REGISTERS[i] for i in group]
             report = audit(path, '--secrets='+','.join(names), '--emit='+str(witness))
             check_report(data, report, 16, witness, mask)
             match = '--manifest='+str(witness)
@@ -475,6 +505,37 @@ def register_manifest(tmp):
                 mismatches += 1
     assert mismatches == 1590
     print(f'register_policy_mismatches={mismatches}')
+    return mismatches
+
+
+def dense_labels(tmp):
+    # Omit two of the 15 labelable registers. Replace one omission at
+    # a time: the register count, memory policy and image stay identical.
+    path = tmp/'dense-labels'
+    data = multi_rx()
+    path.write_bytes(data)
+    witnesses = {}
+    for omitted in combinations(LABEL_BITS, 2):
+        selected = [i for i in LABEL_BITS if i not in omitted]
+        mask = sum(1 << i for i in selected)
+        witness = tmp/f'dense-{mask}.bin'
+        labels = [REGISTERS[i] for i in selected]
+        flags = ('--secrets='+','.join(labels), '--memory=0x600000:8')
+        report = audit(path, *flags, '--emit='+str(witness))
+        check_report(data, report, 16, witness, mask, [(0x600000, 0x600008)])
+        match = '--manifest='+str(witness)
+        # Reordering and splitting labels is not a policy change.
+        split = ['--secrets='+name for name in reversed(labels)]
+        assert 'trust=matched' in audit(path, *split, flags[1], match)[0]
+        witnesses[omitted] = flags, match
+    mismatches = 0
+    for omitted, (flags, _) in witnesses.items():
+        for other, (_, manifest) in witnesses.items():
+            if len(set(omitted).intersection(other)) == 1:
+                audit(path, *flags, manifest, error='manifest-mismatch')
+                mismatches += 1
+    assert len(witnesses) == 105 and mismatches == 2730
+    print(f'dense_label_mismatches={mismatches}')
     return mismatches
 
 
@@ -787,6 +848,9 @@ def integrity(tmp, seed_rejections):
     attempts += 15 + 15*14 + 15*14*13//2
     rejected += register_manifest(tmp)
     assert attempts == rejected
+    attempts += 105*2*13
+    rejected += dense_labels(tmp)
+    assert attempts == rejected
     attempts += 9*8*2
     rejected += range_manifest(tmp)
     assert attempts == rejected
@@ -818,6 +882,7 @@ if __name__ == '__main__':
     with workspace(BUILD) as tmp:
         exact, expected = fixtures()
         translation_pair(tmp)
+        streamed_images(tmp)
         segment_boundaries(tmp)
         load_pairs(tmp)
         load_triples(tmp)
