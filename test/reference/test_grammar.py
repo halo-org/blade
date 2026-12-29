@@ -1102,6 +1102,47 @@ def update_forms():
             yield from marked_forms(site, leaves)
 
 
+def initializer_forms():
+    # TYPE accepts at most one initializer. A second value might fit
+    # its parent (argument, escape or proof), but not the marked form.
+    # Put TYPE inside itself with and without that optional argument.
+    sites = (function('(let x FOCUS) (use x)'), function('(append x FOCUS y)'),
+             function('(handle n (with Log (op get () T (escape FOCUS n))))'),
+             function('(match n (case (Some v) FOCUS v) (case None 0))'),
+             function('(for i FOCUS n (collect i)) n'),
+             function(slots='(proof (by rewrite FOCUS n) (by done))'),
+             module('(const table T (comptime FOCUS))'),
+             module('(struct View (inv (valid FOCUS) true) (cell T))'))
+    for ty in nested_forms('(ref io.Word)', ('(slice FOCUS)', '(array FOCUS 0x20)')):
+        leaves = tuple(f'(type {ty} {value}~)' for value in (
+            '(type T)', '(type T (copy n))', '(type (array T 2))',
+            '(type (slice T) (load n))', '(at cells n key)', '(body (read n) n)',
+            '(if ok (ref n) (ref x))', '(match x (case None n) (case (Some y) y))'))
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
+def assertion_forms():
+    # ASSERT is both a proof step and an item. After the same assertion,
+    # a proof may resume with SHOW or BY, while an item may be followed
+    # by a statement or another case. Neither may take another operand.
+    proofs = ('(proof FOCUS)', '(proof (decreases n) FOCUS (show ok))',
+              '(proof (by init) FOCUS)', '(proof (show ready) FOCUS (by done))')
+    sites = tuple(function(slots=proof) for proof in proofs)
+    sites += tuple(function(f'(apply (fn check ((x T)) {proof} x) n)') for proof in proofs)
+    sites += tuple(function(site) for site in (
+        'FOCUS (return n)', '(return (body FOCUS n))', '(when ready FOCUS) n',
+        '(for i 0 n (invariant ok) FOCUS (step i)) n',
+        '(while active (decreases n) (step) FOCUS) n',
+        '(match n (case A FOCUS) (case _ n))', '(fn check (x) (body FOCUS x)) n',
+        '(handle n (with E (op get () T FOCUS n) (op done () T n)))'))
+    for term in nested_forms('(ok n)', ('(not FOCUS)', '(or ready FOCUS)')):
+        leaves = (f'(assert {term}~)', f'(assert (and active {term})~)',
+                  f'(assert (== (old n) {term})~)', f'(assert (if ready {term} true)~)')
+        for site in sites:
+            yield from marked_forms(site, leaves)
+
+
 def recovery_boundaries(cli, grammars):
     machines = [predict.span_machine(g) for g in grammars]
     compilers = (cli.exe.parent / 'blade1', cli.exe)
@@ -1115,7 +1156,7 @@ def recovery_boundaries(cli, grammars):
                                      operation_forms(), proof_forms(),
                                      declaration_forms(), decreases_forms(), state_forms(),
                                      lambda_result_forms(), mutable_forms(), fallback_forms(),
-                                     update_forms()):
+                                     update_forms(), initializer_forms(), assertion_forms()):
         prefix = left + child
         # A parameter list can end the left context with a lone '('.
         # The lexer needs the child for lookahead at that delimiter.
@@ -1169,7 +1210,7 @@ def recovery_boundaries(cli, grammars):
     assert accepted == (384 + 256 + 32 + 256 + 256 + 64 + 256 + 128 + 320 + 256
                         + 384 + 320 + 352 + 448 + 432 + 432 + 384 + 384 + 512 + 384
                         + 384 + 256 + 320 + 256 + 256 + 384 + 256 + 256 + 384
-                        + 256 + 384 + 256 + 320 + 640)
+                        + 256 + 384 + 256 + 320 + 640 + 512 + 512)
     assert refused == 3 * accepted and len(seen) == accepted + refused
     print(f'resumed_forms={accepted} resumed_span_pairs={refused}')
     return len(seen)
