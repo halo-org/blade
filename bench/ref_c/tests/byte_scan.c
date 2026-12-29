@@ -279,6 +279,25 @@ int main(int argc, char **argv) {
         for (unsigned j = 0; j < 7; ++j) p[j + 9] = hits[j] | 128;
         p[24] = '}';
     }
+    /* A three-byte miss between masks shifts the second set of hits
+       across a word boundary. Complement high bits rather than using
+       NULs for the masked lanes. The two appearances of each ASCII
+       character must produce different flags when only one bit is set. */
+    enum { stagger = split + patterns * 32 };
+    _Static_assert(stagger + 4095 + patterns * 32 <= size - block, "staggered masks");
+    for (unsigned w = 0; w < patterns; ++w) {
+        unsigned char *p = source + align + stagger + w * 32 + w % 8;
+        p[0] = '[';
+        for (unsigned j = 0; j < 8; ++j) {
+            unsigned c = hits[(j + w) % 16];
+            p[1 + j] = (w >> j) & 1 ? c : c | 128;
+            p[12 + j] = (w >> (8 + j)) & 1 ? c : c | 128;
+        }
+        p[9] = 0;
+        p[10] = 255;
+        p[11] = 'A';
+        p[20] = ']';
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -370,6 +389,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 23};
         feed(range, sizeof range);
         verify(align + split + w * 32 + range[0], 25);
+    }
+    for (unsigned w = 0; w < patterns; ++w) {
+        uint32_t range[] = {w % 8, 19};
+        feed(range, sizeof range);
+        verify(align + stagger + w * 32 + range[0], 21);
     }
     finish_cases();
 }

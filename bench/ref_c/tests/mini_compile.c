@@ -457,6 +457,24 @@ static void restore(uint32_t x, uint32_t y, uint32_t z) {
     returns((uint64_t)x * x - (uint64_t)y * y + z, lines / 10);
 }
 
+/* Square a sum and a difference independently. The original y must
+   survive both self-products for the final subtraction. */
+static void square_gap(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (unsigned i = 0; i < lines / 10; ++i) {
+        unsigned a = 1 + i % 7, b = 1 + (i + 1 + i / 7 % 6) % 7;
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nmov r%u %u\nadd r0 r%u\nsub r%u r%u\n"
+                         "mul r0 r0\nmul r%u r%u\nsub r0 r%u\nsub r0 r%u\nret\n",
+                         x, a, y, b, x, a, b, a, b, b, b, a);
+        check(n > 0 && (size_t)n < sizeof source - pos, "square gap IR overflow");
+        pos += (size_t)n;
+        want += 5 + (a < 5 ? 5 : 6) + (b < 5 ? 5 : 6) + 4 * 3 + 2 * 4 + 1;
+    }
+    exercise(want);
+    returns(UINT64_C(4) * x * y - y, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -585,5 +603,9 @@ int main(int argc, char **argv) {
     restore(UINT32_MAX, 0, UINT32_MAX);
     restore(INT32_MAX, UINT32_C(1) << 31, 65537);
     restore(UINT32_MAX, UINT32_MAX, 0);
+    square_gap(0, UINT32_MAX);
+    square_gap(UINT32_MAX, UINT32_MAX);
+    square_gap(UINT32_C(1) << 31, 65537);
+    square_gap(INT32_MAX, UINT32_C(2147483649));
     finish_cases();
 }

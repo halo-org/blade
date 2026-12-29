@@ -503,6 +503,33 @@ static void interleave(unsigned n, int descending) {
     finish_trace();
 }
 
+/* Grow two sparse bands toward each other. Replace every high key
+   with its predecessor before deleting both bands in lockstep. */
+static void shift_high(unsigned n, int descending) {
+    words = used = 0;
+    root = alloc_node();
+    for (unsigned i = 0; i < n; ++i) {
+        command(add, 2 * i + 1, 0);
+        command(add, UINT32_MAX - 2 * i, 0);
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? i : n - 1 - i;
+        uint32_t key = UINT32_MAX - 2 * j;
+        command(drop, key, key);
+        command(add, key - 1, 0);
+        command(probe, key, 0);
+    }
+    int height = 0;
+    check(validate(root, 0, UINT64_C(1) << 32, 1, &height) == 2 * n, "shifted high band");
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = descending ? n - 1 - i : i;
+        uint32_t low = 2 * j + 1, high = UINT32_MAX - low;
+        command(drop, low, low);
+        command(drop, high, high);
+    }
+    finish_trace();
+}
+
 int main(int argc, char **argv) {
     begin_cases(argc, argv);
     drain(4096, 0);
@@ -583,6 +610,10 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
         interleave(domains[i], 0);
         interleave(domains[i], 1);
+    }
+    for (unsigned i = 0; i < sizeof domains / sizeof *domains; ++i) {
+        shift_high(domains[i], 0);
+        shift_high(domains[i], 1);
     }
     finish_cases();
 }

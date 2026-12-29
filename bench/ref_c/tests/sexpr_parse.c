@@ -453,5 +453,26 @@ int main(int argc, char **argv) {
                   "list after comment");
         }
     }
+    /* With no separating space, an empty list gives way to a string
+       containing a comment marker, an escaped quote and a close. */
+    const char adjacent[] = "()\";\\\")\"";
+    for (unsigned n = 1; n <= 16; ++n) {
+        size_t width = sizeof adjacent - 1, start = size - n * width - 2;
+        memset(source + size - 1024, '\n', 1024);
+        source[start] = '(';
+        for (unsigned i = 0; i < n; ++i)
+            memcpy(source + start + 1 + i * width, adjacent, width);
+        source[size - 1] = ')';
+        exercise(1024);
+        check(used == 1 + 2 * n && ast[1].first == 2, "quoted siblings");
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned id = 2 * i + 2;
+            node list = ast[id], string = ast[id + 1];
+            check(!list.first && list.start == start + 1 + i * width &&
+                  list.end == list.start + 2 && list.next == id + 1, "list before string");
+            check(!string.first && string.start == list.end && string.end == list.start + width &&
+                  string.next == (i + 1 == n ? 0 : id + 2), "escaped sibling");
+        }
+    }
     finish_cases();
 }
