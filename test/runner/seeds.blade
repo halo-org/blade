@@ -630,6 +630,137 @@
     (need (== rejected (select simulate 1920 1980)) "seed header bit coverage")
     (return rejected))
 
+  (fn crossed-labels ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let names "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15")
+    (let quote (binary "22"))
+    (let (mut pad) (type (array u8 256)))
+    (for i 0 256
+      (set! (at pad i) (+ 97 (% i 26))))
+
+    (let (mut elf) (type (array u8 416)))
+    (let _ (append elf 0 (window (load "build/hex0") 0 120)))
+    (let (mut checks) (type u64 0))
+    (for base 0 2
+      (let dest (select (== base 0) "[rsp+" "[r12+"))
+      (let src (select (== base 0) "[r12-" "[rsp-"))
+      (let (mut regs) (Cursor names))
+      (for r 0 16
+        (let reg (next-item (ref regs)))
+        (let field (* 8 (% r 8)))
+        (let rex (* 4 (/ r 8)))
+        (let first (args ":left call mid lea" (join reg ",right movb")))
+        (let load (args ":mid movb" (join reg (join "," src))))
+        (for i 0 32
+          (let distance (+ (select (< i 16) (u64 103) (u64 239)) (% i 16)))
+          (let text (window pad 0 distance))
+          (let store (join dest (join (number (- 2147483647 i)) (join "]," reg))))
+          (let read
+            (join load (join (number (- 2147483648 i)) "] jne left :right jmp mid")))
+          (let body-text (join quote (join text quote)))
+          (let code (args (args first store) (args body-text read)))
+          (let mid (append elf 140 text))
+          (let right (+ mid 15))
+          (set! (at elf 120) 0xe8)
+          (rel32 elf 121 mid)
+          (set! (at elf 125) (+ 0x48 rex))
+          (set! (at elf 126) 0x8d)
+          (set! (at elf 127) (+ field 5))
+          (rel32 elf 128 right)
+          (set! (at elf 132) (+ 0x40 rex base))
+          (set! (at elf 133) 0x88)
+          (set! (at elf 134) (+ field 0x84))
+          (set! (at elf 135) 0x24)
+          (set! (at elf mid) (+ 0x48 rex (- 1 base)))
+          (let _ (append elf (+ mid 1) (binary "0fb6")))
+          (set! (at elf (+ mid 3)) (+ field 0x84))
+          (set! (at elf (+ mid 4)) 0x24)
+          (for j 0 4
+            (set! (at elf (+ 136 j)) (u8 (>> (- 0x7fffffff i) (* 8 j))))
+            (set! (at elf (+ mid 5 j)) (u8 (>> (+ 0x80000000 i) (* 8 j)))))
+
+          (let _ (append elf (+ mid 9) (binary "0f85")))
+          (rel32 elf (+ mid 11) 120)
+          (set! (at elf right) 0xe9)
+          (rel32 elf (+ right 1) mid)
+          (set! checks
+            (+ checks (encoded s code (window elf 0 (+ right 5)) "stack=48"))))
+
+        (compare-fed s "@/asm0" 1
+          (args first (join dest (join "2147483648]," (args reg ":mid :right ret"))))
+          "")
+        (compare-fed s "@/asm0" 1 (args first (join load "2147483649] :right ret")) "")
+        (set! checks (+ checks 2))))
+
+    (need (== checks (* 2 16 (+ (* 32 3) 2))) "crossed SIB labels at signed limits")
+    checks)
+
+  (fn interrupted-pairs ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 262144) (heap 67108864) (steps 18446744073709551615))
+
+    (let upper "0123456789ABCDEF")
+    (let lower "0123456789abcdef")
+    (let (mut bytes) (type (array u8 2)))
+    (let (mut checks) (type u64 0))
+    (let skip (binary "23306600ff3b0a3b464623800d0a"))
+    (for i 0 256
+      (let hi (window upper (/ i 16) 1))
+      (let lo (window lower (% i 16) 1))
+      (let text (join hi (join skip (join lo (join lo (join skip hi))))))
+      (set! (at bytes 0) i)
+      (set! (at bytes 1) (+ (* 16 (% i 16)) (/ i 16)))
+      (compare-fed s "@/hex0" 0 text bytes)
+      (compare-fed s "@/hex0" 1 (join text (join hi ";unfinished")) bytes)
+      (compare-fed s "@/hex0" 1 (join text (join skip "!")) bytes)
+      (compare-fed s "@/hex0" 1 (join hi (join skip (join lo "?"))) (window bytes 0 1))
+      (set! checks (+ checks 4 (simulators s "@/hex0" text bytes "stack=16392"))))
+
+    (need (== checks (* 256 6)) "comments between rotated hex nibbles")
+    checks)
+
+  (fn coupled-fields ((s (ref Launch)) (simulate bool)) u64
+    (uses linux (write s))
+    (bounds (stack 131072) (heap 67108864) (steps 18446744073709551615))
+
+    (let (mut files) (Cursor "build/hex0 build/asm0 build/lisp0"))
+    (let file (path s "@/coupled"))
+    (let (mut checks) (type u64 0))
+    (for i 0 (select simulate 2 3)
+      (let original (load (next-item (ref files))))
+      (let image (mmap (len original)))
+      (let _ (append image 0 original))
+      (let header (view-as u64 (window image 0 120)))
+      (let base (at header 10))
+      (let size (at header 12))
+      (for bit 0 64
+        (let delta (<< (u64 1) bit))
+        (for mode 0 2
+          (if (== mode 0)
+            (body
+              (set! (at header 3) (+ base delta 120))
+              (set! (at header 10) (+ base delta))
+              (set! (at header 11) (+ base delta)))
+            (body
+              (set! (at header 12) (+ size delta))
+              (set! (at header 13) (+ size delta))))
+          (save file image)
+          (if simulate
+            (body
+              (quiet s "@/sim-dev @/coupled @/input" 3)
+              (quiet s "@/sim-rel @/coupled @/input" 3)
+              (set! checks (+ checks 2)))
+            (body
+              (reject-image s file i)
+              (set! checks (+ checks 1))))
+          (let _ (append image 0 (window original 0 120))))))
+
+    (need
+      (== checks (select simulate 512 384)) "relocated entry and matching ELF extents")
+    checks)
+
   (fn seed ((s (ref Launch))) unit
     (uses linux (write s))
     (bounds (stack 393216) (heap 67108864) (steps 18446744073709551615))
@@ -679,13 +810,20 @@
         (shift-domain s)
         (header-substitutions s true)
         (header-bits s true)
-        (header-crossings s true)))
+        (header-crossings s true)
+        (coupled-fields s true)))
     (let digits (digit-pairs s))
-    (let resumed (hex-resume s))
+    (let resumed (+ (hex-resume s) (interrupted-pairs s)))
     (let register-checks (register-domain s))
-    (let labels (+ (fixup-chains s) (addressing s) (conditionals s) (sib-fixups s)))
-    (let asm-simulations (+ (* 2 256 7) (* 2 2 16 32)))
-    (let hex-simulations (* 2 2 256))
+    (let labels
+      (+
+        (fixup-chains s)
+        (addressing s)
+        (conditionals s)
+        (sib-fixups s)
+        (crossed-labels s)))
+    (let asm-simulations (+ (* 2 256 7) (* 2 2 2 16 32)))
+    (let hex-simulations (* 2 3 256))
     (count-field "seed_checks="
       (+ 19 count (* 256 6) 512 176 simulated digits resumed register-checks labels))
     (count-field "seed_simulated=" (+ simulated asm-simulations hex-simulations))
@@ -744,21 +882,24 @@
       (+
         (header-substitutions s false)
         (header-bits s false)
-        (header-crossings s false)))
+        (header-crossings s false)
+        (coupled-fields s false)))
     (let other (audit s "build/blade_rel --internal-release"))
     (let b (seed-fragments s))
     (let b-headers
       (+
         (header-substitutions s false)
         (header-bits s false)
-        (header-crossings s false)))
+        (header-crossings s false)
+        (coupled-fields s false)))
     (let checked (audit s "build/blade_rel build"))
     (let c (seed-fragments s))
     (let c-headers
       (+
         (header-substitutions s false)
         (header-bits s false)
-        (header-crossings s false)))
+        (header-crossings s false)
+        (coupled-fields s false)))
     (need (and (== a 36) (== b 36) (== c 36)) "seed ELF fragment checks")
     (need (and (same first other) (same first checked)) "seed ELF reports differ")
     (let (mut report-data) (type Cursor (Cursor first)))
