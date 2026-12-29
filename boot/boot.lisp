@@ -1280,7 +1280,11 @@
         (if (pair? v) (dispatch v (vector-ref ops (symbol-slot (car v)))) (expr v)))))))
 (install '(handle) no-effects) (stmt 'escape no-effects)
 (define increment? (lambda (k x)
-  (if (pair? x) (if (= (car x) '+) (if (= (second x) k) (= (third x) 1) #f) #f) #f)))
+  ; A longer sum must still evaluate the remaining operands.
+  (if (pair? x)
+    (if (= (car x) '+)
+      (if (= (car (cdr x)) k)
+        (if (= (car (cdr (cdr x))) 1) (null? (cdr (cdr (cdr x)))) #f) #f) #f) #f)))
 (define assign (lambda (k x b)
   (if b (set! b (cdr b)) nil)
   (if (if b (if (increment? k x) (if (assq k builtins) #f (word? (car b))) #f) #f)
