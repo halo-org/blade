@@ -116,6 +116,8 @@ void bench_logtails(void);
 void bench_srvwindows(void);
 void bench_pageorder(void);
 void bench_nestcuts(void);
+void bench_dnsheads(void);
+void bench_dotquads(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

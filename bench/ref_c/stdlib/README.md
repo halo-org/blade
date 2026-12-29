@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 1,393 workloads in both Blade Dev and Release,
+The first command checks 1,425 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -139,6 +139,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [srvwindows](srvwindows.blade) | DNS SRV owner expansion, truncated records, full-width fields and output window retries |
 | [pageorder](pageorder.blade) | Timed slab leases, lowest-page reuse and interleaved expirations across generations |
 | [nestcuts](nestcuts.blade) | Split JSON literals in nested arrays, mismatched or missing closes and depth overflow |
+| [dnsheads](dnsheads.blade) | DNS header reads and rewrites at the 12-byte minimum and the 65,535-byte packet limit |
+| [dotquads](dotquads.blade) | Invalid three-byte decimal octets, IPv4 CIDR masking and membership after single-bit edits |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -540,6 +542,17 @@ cursor positions and event spans from the shape of the document. At
 depth 64, a sibling object exceeds the depth limit. A mismatched brace
 and an absent closing bracket instead produce syntax errors. A final
 empty read checks that the terminal status persists.
+
+The DNS header uses six network-order words. When the input length is
+outside 12 through 65,535, the reader must leave all six fields intact.
+The writer toggles two flags and rotates the four counts. The checksum
+includes the last visible byte of each window and the bytes after the
+header, even if the write failed.
+
+Each IPv4 address has four three-digit octets. The driver replaces one
+with a leading zero, an out-of-range value, a sign or a space. After
+restoring the address it tests a route against the original address and
+a copy with one bit changed. C checks the inclusive address interval.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
