@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 2,257 workloads in both Blade Dev and Release,
+The first command checks 2,353 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -193,6 +193,12 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [paircost](paircost.blade) | Minimum transport distance along a line in each direction |
 | [sharedruns](sharedruns.blade) | Longest common runs of bytes and their earliest offsets |
 | [hopcount](hopcount.blade) | Fewest forward jumps to each position, including blocked paths |
+| [dialgaps](dialgaps.blade) | Clockwise gaps between dial marks, including duplicates and tied maxima |
+| [sumspans](sumspans.blade) | Nonempty spans that reach a target sum, including runs of zeros |
+| [gridways](gridways.blade) | Path counts for right and down steps around blocked cells |
+| [ringlife](ringlife.blade) | Cell states and populations under four rules on a circular grid |
+| [movefront](movefront.blade) | Move-to-front ranks and final symbol order after repeated accesses |
+| [zigrows](zigrows.blade) | Zigzag byte reordering with incomplete final cycles |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -855,6 +861,39 @@ Blade finds the first reachable predecessor that can jump to the target.
 This gives the shortest path because distances never decrease. C tracks
 the end of each reachable prefix by jump count. The checksum records
 each limit and distance, using the input length for unreachable targets.
+
+The dial rows record the clockwise distance from each distinct mark to
+its successor, including the gap across zero. Blade sorts and removes
+duplicates. C scans an array of occupied ticks. Both record the largest
+gap, its lowest starting tick and the number of gaps of that size.
+
+For each end position, the sum rows count nonempty spans with a given
+sum. The values are nonnegative, so Blade can use two binary searches
+to count equal prefix sums. C keeps a frequency table. Both exclude the
+current prefix from the search so that a zero target never counts an
+empty span.
+
+The grid path rows start in the upper left corner and allow steps to
+the right or down. Blade checks a bitmap for walls and sums the counts
+from the cells above and to the left. C visits each possible path.
+Both record the wall mask and the number of paths to every cell.
+
+The cellular automaton uses the left, center and right bits as a
+three-bit index into the rule, with the left bit most significant.
+The two ends are neighbors. C updates one cell at a time from the
+previous state. Blade combines masks for each pattern the rule accepts.
+Both record the initial state and 16 updates, including the number of
+live cells at each step.
+
+The move-to-front rows start with symbols in ascending order. Blade
+finds each symbol and shifts the preceding bytes one place to the right
+with an overlapping copy. C updates a table of ranks instead. Both
+record each symbol and its rank before the move, then the final order.
+
+The zigzag rows distribute bytes down a column of rows and back up,
+visiting each end row once per cycle. Blade tags each byte with its row
+and filters the sequence by tag. C calculates the offsets of each visit
+directly. Both record the length and contents of each row in order.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

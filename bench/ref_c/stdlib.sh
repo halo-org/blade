@@ -198,6 +198,12 @@ if ! "$compiler" "$@" -std=c11 -pedantic -Wall -Wextra -Werror -O3 -ffunction-se
     "$src/bench_paircost.c" "$src/paircost.c" \
     "$src/bench_sharedruns.c" "$src/sharedruns.c" \
     "$src/bench_hopcount.c" "$src/hopcount.c" \
+    "$src/bench_dialgaps.c" "$src/dialgaps.c" \
+    "$src/bench_sumspans.c" "$src/sumspans.c" \
+    "$src/bench_gridways.c" "$src/gridways.c" \
+    "$src/bench_ringlife.c" "$src/ringlife.c" \
+    "$src/bench_movefront.c" "$src/movefront.c" \
+    "$src/bench_zigrows.c" "$src/zigrows.c" \
     "$src/tests.c" -lcrypto -o "$d/gcc"; then
     die 'C reference build failed. Check the C compiler and the OpenSSL development headers and libcrypto.'
 fi
@@ -254,6 +260,9 @@ edges="$edges mirrors alltokens"
 edges="$edges heatwait bracketmap"
 edges="$edges squaremap paircost"
 edges="$edges sharedruns hopcount"
+edges="$edges dialgaps sumspans"
+edges="$edges gridways ringlife"
+edges="$edges movefront zigrows"
 
 build_suites() {
     target=$1; shift
