@@ -930,3 +930,31 @@ complete graph, tree, row, image or text.
 Independent Python references reproduce all 40 checksums. They sum
 patches directly, enumerate repeated substrings and compare SHA-512
 output with libsodium. The benchmarks do not require Python or libsodium.
+
+## Ranked ballots, planning and sequence comparisons
+
+Each module times eight cases. One operation processes one input and
+checks the result. Each case uses 64 inputs.
+
+- `yorbit_ballots` counts ranked ballots until a candidate wins more
+  than half the votes. Each ballot ranks all candidates in cyclic order,
+  forward or backward. A bitmap excludes eliminated candidates. Ties
+  for the fewest votes eliminate the highest candidate ID first.
+- `yorbit_capacity` chooses a maximum-value subset of items that fits
+  a weight limit. A bitmap records improvements at each capacity.
+  Walking the bitmaps backward recovers the chosen items, their weight
+  and their value. Equal scores keep the earlier choice.
+- `yorbit_diffs` computes a longest common subsequence of two strings.
+  It checks that the reconstructed bytes occur in order in both inputs.
+  The checksum includes the insertion and deletion distance and the
+  CRC-32 of the common bytes.
+- `yorbit_forest` grows a minimum spanning tree from vertex zero.
+  Each edge must join a new vertex to the visited set. The checksum
+  includes the total cost and all edge weights in sorted order.
+- `yorbit_medians` adds samples to a B-tree and removes expired ones.
+  For each full window it finds the lower median and the sum of
+  absolute deviations from that median.
+
+Independent Python references reproduce all 40 checksums. They include
+an exact-weight planner and a spanning tree built by merging components
+in edge order. The benchmarks do not require Python.
