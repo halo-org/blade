@@ -624,8 +624,9 @@ def pivot_rows(seed):
     elif trial == 15:
         words[4], words[row] = slot, 0
         outcome = 'tag'
-    if seed >= 768:
-        words[4] |= 16
+    bank = seed // 768
+    words[4] |= bank << 4
+    if bank & 1:
         # The signed minimum divided by -1 traps only in the signed bank.
         if trial == 11:
             outcome = 'ok'
@@ -638,12 +639,12 @@ def pivot_result(words):
     assert start + count <= 8
     rows = [words[j:j + 3] for j in range(5, len(words), 3)]
     active = rows[start:start + count]
-    rolling = strict >= 16
+    bank = strict >> 4
     state = balance
     for i, (key, x, d) in enumerate(active):
         kind = key & 3
         sx = (x ^ 0x80000000) - 0x80000000
-        if rolling:
+        if bank & 1:
             if kind == 1:
                 x //= d
             elif kind == 2:
@@ -678,12 +679,18 @@ def pivot_result(words):
         prior = mirror[1]
         mirror[1] = ((prior ^ amount) + 2 * fee) & mask
         state = (prior ^ (amount + fee)) & mask
-        if rolling:
-            # Rotate only the word field. Codes and divisors stay in place.
+        if bank:
+            # Move only the word field. The two high banks fill the gap
+            # with the fee instead of wrapping the displaced values.
             snapshot = [r[1] for r in active]
-            step = 1 if key & 16 else -1
-            for j, row in enumerate(active):
-                row[1] = snapshot[(j + step) % count]
+            if bank == 1:
+                moved = snapshot[1:] + snapshot[:1] if key & 16 else snapshot[-1:] + snapshot[:-1]
+            else:
+                gap = (key >> 5) % (count + 1)
+                pad = [fee & mask] * gap
+                moved = snapshot[gap:] + pad if key & 16 else pad + snapshot[:count - gap]
+            for row, value in zip(active, moved, strict=True):
+                row[1] = value
     return pack('<30I', (state - calls) & mask, calls, balance, start, count, strict,
                 *(v for row in rows for v in row))
 
@@ -763,7 +770,7 @@ def check_carousel(work, root, sim):
 def check_pivot(work, root, sim):
     header = pack('<6I', 32768, 32776, 9, 116, 32768, 116)
     check_forwarding(work, root, sim, 'pivot', pivot_rows, pivot_result,
-                     29, header, (1008, 528), limit=1536)
+                     29, header, (2016, 1056), limit=3072)
 
 
 def checkpoint(seed):
@@ -1147,7 +1154,7 @@ def check_cross_fuzz(tmp, root):
             'test/runner/process.blade', 'test/property/cross_fuzz.blade',
             '-o', work / 'cross', cwd=ROOT)
     # Cover every ordered payload pair and all 64 shifts on both sides.
-    seeds = (*range(2048), 1 << 63, MASK - 1, MASK)
+    seeds = (*range(2560), 1 << 63, MASK - 1, MASK)
     loans = set()
     for seed in seeds:
         case = work / f'seed-{seed:x}'
