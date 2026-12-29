@@ -210,6 +210,17 @@ int main(int argc, char **argv) {
         p[10] = p[1];
         p[11] = 127;
     }
+    /* Exhaust hit masks across two full words. At each position
+       the miss differs from the corresponding hit only in bit seven. */
+    enum { stripes = reflected + pairs * 32 };
+    _Static_assert(stripes + 4095 + pairs * 32 <= size - block, "hit masks");
+    for (unsigned w = 0; w < pairs; ++w) {
+        unsigned char *p = source + align + stripes + w * 32 + 7;
+        p[0] = '@';
+        for (unsigned j = 0; j < 16; ++j)
+            p[j + 1] = (w >> j) & 1 ? hits[j] : hits[j] | 128;
+        p[17] = 254;
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -276,6 +287,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {6, 10};
         feed(range, sizeof range);
         verify(align + reflected + w * 32 + range[0], 12);
+    }
+    for (unsigned w = 0; w < pairs; ++w) {
+        uint32_t range[] = {7, 16};
+        feed(range, sizeof range);
+        verify(align + stripes + w * 32 + 7, 18);
     }
     finish_cases();
 }

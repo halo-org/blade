@@ -188,5 +188,12 @@ int main(int argc, char **argv) {
             msg[n - 1] = last;
         }
     }
+    /* Check every tail length after five full blocks at every offset.
+       Use a different repeated byte for each successive block. */
+    for (unsigned offset = 0; offset < 64; ++offset) {
+        uint8_t *msg = input + offset;
+        for (unsigned i = 0; i < 383; ++i) msg[i] = (uint8_t)(offset + i / 64);
+        for (unsigned tail = 0; tail < 64; ++tail) message(msg, 320 + tail);
+    }
     finish_cases();
 }

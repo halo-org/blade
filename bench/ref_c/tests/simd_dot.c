@@ -231,5 +231,19 @@ int main(int argc, char **argv) {
             exercise(delta * 0x1p-23f);
         }
     }
+    /* Two normal inputs produce a subnormal product just below the
+       smallest normal. Cancel it in the same lane or the adjacent one
+       to leave a single subnormal unit after the final reduction. */
+    a[31] = a[middle + 31] = a[count - 1] = 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        a[7] = sign * FLT_MIN;
+        b[7] = 1;
+        for (int lane = 7; lane <= 8; ++lane) {
+            a[middle + lane] = -sign * FLT_MIN;
+            b[middle + lane] = 1 - 0x1p-23f;
+            exercise(sign * FLT_TRUE_MIN);
+            a[middle + lane] = 0;
+        }
+    }
     finish_cases();
 }

@@ -355,5 +355,24 @@ int main(int argc, char **argv) {
             }
         }
     }
+    /* Surround the central child with two siblings at every level.
+       The left links advance during descent, the right links unwind
+       in reverse order. Only the innermost atom needs spaces. */
+    for (unsigned depth = 1; depth <= 16; ++depth) {
+        memset(source + size - 1024, '\n', 1024);
+        size_t start = size - 4 * depth - 3;
+        for (unsigned i = 0; i < depth; ++i) {
+            memcpy(source + start + 2 * i, "(a", 2);
+            memcpy(source + size - 2 * (i + 1), "b)", 2);
+        }
+        memcpy(source + start + 2 * depth, " z ", 3);
+        exercise(1024);
+        check(used == 3 * depth + 1, "sandwiched nodes");
+        for (unsigned i = 0; i < depth; ++i) {
+            unsigned left = 2 * i + 2, right = used - i;
+            check(ast[left - 1].first == left && ast[left].next == left + 1, "left link");
+            check(ast[left + 1].next == right && !ast[right].next, "right link");
+        }
+    }
     finish_cases();
 }

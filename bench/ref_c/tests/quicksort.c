@@ -207,5 +207,22 @@ int main(int argc, char **argv) {
             compare_range(32);
         }
     }
+    /* Pin both median samples at the sign boundary. Vary every
+       remaining key independently while moving the guarded window
+       through all eight starting positions in a cache line. */
+    const uint64_t pivot = UINT64_C(1) << 63;
+    for (unsigned word = 0; word < 131072; ++word) {
+        unsigned first = 1 + word % 8, bits = word;
+        for (unsigned i = 0; i < 31; ++i) data[i] = i < first ? UINT64_MAX : 0;
+        for (unsigned i = 0; i < 22; ++i) {
+            if (i == 0 || i == 6 || i == 11 || i == 16 || i == 21) {
+                data[first + i] = pivot;
+            } else {
+                data[first + i] = bits & 1 ? pivot + 1 : pivot - 1;
+                bits >>= 1;
+            }
+        }
+        compare_window(first, 22, 31);
+    }
     finish_cases();
 }
