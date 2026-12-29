@@ -2030,6 +2030,120 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     assert.deepEqual([ready - priorReady, beforeWrites, midWrites, afterWrites], [3552, 384, 128, 32]);
     console.log(JSON.stringify({carry_returns: ready - priorReady, carry_early: beforeWrites,
         carry_during: midWrites, carry_after: afterWrites}));
+
+    // A word divided by its successor is zero except at UINT32_MAX.
+    // A discarded load between those uses must still fault. A boolean
+    // numerator cannot wrap its successor, even if that load faults.
+    const beforeScalar = ready;
+    let scalarEarly = 0, scalarLate = 0;
+    for (const [tag, op, value] of [
+        ['sum', '+', (x, y) => x + y], ['diff', '-', (x, y) => x - y],
+        ['xor', '^', (x, y) => x ^ y], ['test', '<', (x, y) => Number(x < y)],
+    ]) {
+        const {run, heap} = exerciseTail('next-' + tag, op === '<' ? 68 : 71,
+            `(let v (u32 (${op} (at src 0) n)))
+    (let ignored (at dst 1))
+    (return (/ v (+ v 1)))`, (word, n) => {
+                if ((value(word, n) >>> 0) !== 0xffffffff) return 0;
+                ++scalarEarly;
+                return null;
+            });
+        heap.fill(0);
+        assert.throws(() => run(7, 0, heap.length - 7), WebAssembly.RuntimeError);
+        assert.deepEqual(heap, Buffer.alloc(heap.length));
+    }
+
+    // A positive effective shift erases the high copy of a comparison.
+    // A shift by zero, or a wider input, must still combine both copies.
+    for (const [tag, op, count, combine] of [
+        ['xor', '^', 31, (x, y) => x ^ y], ['minus', '-', 1, (x, y) => x - y],
+        ['or', '|', 7, (x, y) => x | y], ['plus', '+', 2, (x, y) => x + y],
+        ['zero', '^', 0, (x, y) => x ^ y], ['word', '^', 3, (x, y) => x ^ y],
+    ]) {
+        const op1 = tag === 'word' ? '+' : '<=';
+        exerciseTail('narrow-' + tag, tag === 'zero' || tag === 'word' ? 74 : 68,
+            `(let v (u32 (${op1} (at src 0) n)))
+    (set! (at dst 1) v)
+    (return (${op} v (>> v ${count})))`, (word, n, d, dest) => {
+                const v = tag === 'word' ? (word + n) >>> 0 : Number(word <= n);
+                dest.writeUInt32LE(v, 4);
+                return combine(v, v >>> count);
+            });
+    }
+
+    // The explicit trap intrinsic belongs to the linear-memory targets.
+    // Only a comparison is known to be one after its zero guard passes.
+    let kept = 0, rejected = 0;
+    for (const [tag, op, mask] of [['odd', '<', 13], ['even', '<', 42], ['word', '^', 13]]) {
+        const name = 'predicate-' + tag, file = join(dir, name + '.blade');
+        writeFileSync(file, `(module Predicate
+  (export run)
+  (import)
+  (linear-memory)
+  (fn run ((p u32) (n u32) (out u32)) u32
+    (uses)
+    (bounds (stack 256) (steps 8192))
+    (let v (u32 (${op} (load32 p 0) n)))
+    (when (== v 0) (trap))
+    (store32 out 4 7)
+    (return (+ v (^ v ${mask})))))`);
+        const {host, bytes, run, memory} = portable(file, name, false, true);
+        execFileSync(validator, [join(dir, name + '.wasm')]);
+        assert(bytes <= (op === '<' ? 73 : 81), name + ': guard grew');
+        const heap = Buffer.from(memory.buffer);
+        for (const x of edges) for (const y of edges) {
+            const v = op === '<' ? Number(x < y) : (x ^ y) >>> 0;
+            heap.fill(0xa5);
+            heap.writeUInt32LE(x, 7);
+            const after = Buffer.from(heap);
+            const input = wire(7, y, 17, 4, 21, 4, x);
+            if (!v) {
+                compare(host, input, Buffer.alloc(0), 65);
+                assert.throws(() => run(7, y, 17), WebAssembly.RuntimeError);
+                ++rejected;
+            } else {
+                const answer = (v + (v ^ mask)) >>> 0;
+                compare(host, input, wire(answer, 7));
+                assert.equal(run(7, y, 17) >>> 0, answer);
+                after.writeUInt32LE(7, 21);
+                ++kept;
+            }
+            assert.deepEqual(heap, after);
+        }
+    }
+    assert.deepEqual([kept, rejected], [112, 80]);
+
+    // A pure arm can be evaluated eagerly. Division on the untaken
+    // path cannot. A taken arm with a zero divisor traps before writing.
+    for (const [tag, op, evalArm] of [
+        ['mask', '^', (x, n) => x ^ n], ['sum', '+', (x, n) => x + n],
+        ['ratio', '/', (x, n) => Math.floor(x / n)],
+    ]) {
+        exerciseTail('conditional-' + tag, op === '/' ? 84 : 77,
+            `(let (mut v) (type u32))
+    (when (< (at src 1) 31) (set! v (${op} 37 n)))
+    (set! (at dst 0) v)
+    (return (- v 7))`, (word, n, d, dest) => {
+                if (d < 31 && op === '/' && !n) { ++scalarEarly; return null; }
+                const v = d < 31 ? evalArm(37, n) >>> 0 : 0;
+                dest.writeUInt32LE(v);
+                return v - 7;
+            });
+    }
+    for (const [tag, op] of [['sum', '+'], ['diff', '-']]) {
+        exerciseTail('late-next-' + tag, 98,
+            `(for i 0 2 (set! (at dst i) (+ (at src 0) (u32 i))))
+    (let v (${op} (at src 1) n))
+    (return (/ v (+ v 1)))`, (word, n, d, dest) => {
+                wire(word, word + 1).copy(dest);
+                if (((op === '+' ? d + n : d - n) >>> 0) !== 0xffffffff) return 0;
+                ++scalarLate;
+                return null;
+            });
+    }
+    assert.deepEqual([ready - beforeScalar, scalarEarly, scalarLate], [3744, 64, 32]);
+    console.log(JSON.stringify({scalar_returns: ready - beforeScalar, scalar_early: scalarEarly,
+        scalar_after: scalarLate, guarded_pairs: kept, guarded_traps: rejected}));
 }
 
 // Use checked slices to force the same out-of-range access on all three
@@ -2168,4 +2282,44 @@ console.log(JSON.stringify({scheduled, scheduleTraps, scheduleFaults, scheduleRe
     }
     assert.deepEqual([windowCases - prior, windowTraps - traps], [72, 128]);
     console.log(JSON.stringify({carry_bounds_returns: 72, carry_bounds_faults: 128}));
+}
+
+// The successor is a checked index here, not just a divisor. Preserve
+// both loop stores at a source fault and the third store at a late trap.
+{
+    const prior = windowCases, traps = windowTraps;
+    const name = 'successor-bounds';
+    const file = join(dir, name + '.blade');
+    writeFileSync(file, `(module ReturnedWindows
+  (export run)
+  (import)
+  (checked-slices)
+  (fn run ((src (slice u32)) (dst (mut-slice u32))) u32
+    (uses (read src) (write dst))
+    (bounds (stack 1024) (steps 8192))
+    (for i 0 2 (set! (at dst i) (^ (at src 2) (u32 i))))
+    (let v (+ 1 (at src 0)))
+    (set! (at dst 2) (at src v))
+    (return (at dst (+ 1 (at src 1))))))`);
+    const exe = join(dir, name + '-x64');
+    emit(compiler, ['build', '--nonfunc', file, fixture('native/returned_windows_main.blade')], exe);
+    execFileSync(compiler, ['verify', exe]);
+    const probe = probeWindows(name, 258, exe, file);
+    execFileSync(validator, [join(dir, name + '.wasm')]);
+    for (const word of edges) for (const base of [0, 18, 19, 0xffffffff]) {
+        for (const slot of [0, 1, 14, 15, 0xffffffff]) {
+            const input = wire(base, slot, word, 0, ...lanes);
+            const output = Buffer.alloc(64);
+            wire(word, word ^ 1).copy(output);
+            const index = (base + 1) >>> 0, at = (slot + 1) >>> 0;
+            let answer;
+            if (index < 20) {
+                output.writeUInt32LE(input.readUInt32LE(index * 4), 8);
+                if (at < 16) answer = output.readUInt32LE(at * 4);
+            }
+            probe(input, 20, 16, output, answer);
+        }
+    }
+    assert.deepEqual([windowCases - prior, windowTraps - traps], [96, 64]);
+    console.log(JSON.stringify({successor_bounds_returns: 96, successor_bounds_faults: 64}));
 }
