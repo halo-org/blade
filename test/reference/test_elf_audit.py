@@ -937,12 +937,9 @@ def streamed_manifest(tmp):
     return mismatches
 
 
-def native_pairs(tmp, sources, compiler, mode):
-    # The canonical single segment, bootstrap entry and frame directory
-    # are checked independently of the code. Toggle neighbouring bits in
-    # every byte, including the high/low pair across the byte boundary.
+def native_fixture(tmp, sources, compiler, mode):
     path = tmp/'subject'
-    checked(compiler, mode, '--nonfunc', *sources, '-o', path)
+    checked(compiler, mode, *sources, '-o', path)
     original = read_exe(path)
     frames, magic = struct.unpack_from('<Q8s', original, len(original)-16)
     table = len(original)-16*(frames+1)
@@ -952,6 +949,33 @@ def native_pairs(tmp, sources, compiler, mode):
     line, = audit(path, '--native')
     assert line.startswith(f'accepted native structural-only frames={frames} ')
     assert checked(AUDIT, '/dev/stdin', '--native', data=original).stdout == (line+'\n').encode()
+    return path, original, table, frames, line
+
+
+def frame_aliases(tmp, sources, compiler, mode):
+    # Cover all ordered pairs, including the first and last entries. Only
+    # the start offset changes; policy, cleanup and stack remain intact.
+    path, original, table, frames, line = native_fixture(tmp, sources, compiler, mode)
+    image = bytearray(original)
+    rows = range(table, len(original)-16, 16)
+    starts = [struct.unpack_from('<I', original, row)[0] for row in rows]
+    assert len(starts) == frames and starts == sorted(set(starts))
+    rejected = 0
+    for dst, src in permutations(rows, 2):
+        image[dst:dst+4] = original[src:src+4]
+        refusal = checked(AUDIT, '/dev/stdin', '--native', data=image, status=1)
+        assert refusal.stdout == b'offset=0 rejected native-structure\n'
+        image[dst:dst+4] = original[dst:dst+4]
+        rejected += 1
+    assert image == original and audit(path, '--native') == [line]
+    return frames*(frames-1), rejected
+
+
+def native_pairs(tmp, sources, compiler, mode):
+    # The canonical single segment, bootstrap entry and frame directory
+    # are checked independently of the code. Toggle neighbouring bits in
+    # every byte, including the high/low pair across the byte boundary.
+    path, original, table, _, line = native_fixture(tmp, ['--nonfunc', *sources], compiler, mode)
     image = bytearray(original)
     rejected = 0
     for block in (range(152), range(table-28, table), range(len(image)-16, len(image))):
@@ -986,6 +1010,13 @@ def independent_controls(tmp):
                [codegen/'index_guards.blade'], [codegen/'counted_loops.blade']]
     profiles = [('blade1', '--internal-dev'), ('blade_rel', 'build')]
     products = list(product(samples, profiles))
+    # The stack-fuel helper selects the wide ABI. Use a local copy so
+    # this check need not wait for the concurrent native image build.
+    wide = tmp/'wide.blade'
+    wide.write_text('(module Wide (export) (import) (fn unused () u64 (stack-fuel 1) '
+                    '(bounds (stack 32) (steps 8)) (return 0)))\n')
+    json = ['--nonfunc', '--std', '--std-dir', ROOT/'src/std', ROOT/'test/blade/stdlib/std_json.blade']
+    directories = [[codegen/'register_homes.blade'], json, [*json, wide]]
     with ThreadPoolExecutor(max_workers=10) as pool:
         checks = []
         for run, expected in cases:
@@ -997,11 +1028,24 @@ def independent_controls(tmp):
             directory.mkdir()
             result = pool.submit(native_pairs, directory, sources, BUILD/'compiler'/compiler, mode)
             checks.append((result, (152+28+16)*8))
+        aliases = []
+        for i, (sources, (compiler, mode)) in enumerate(product(directories, profiles)):
+            directory = tmp/f'frame-aliases-{i}'
+            directory.mkdir()
+            aliases.append(pool.submit(frame_aliases, directory, sources, BUILD/'compiler'/compiler, mode))
         attempts = rejected = 0
         for result, expected in checks:
             attempts += expected
             rejected += result.result()
             assert attempts == rejected
+        changes = 0
+        for future in aliases:
+            expected, count = future.result()
+            assert expected == count
+            attempts += expected
+            rejected += count
+            changes += count
+    print(f'frame_alias_images={len(aliases)} frame_start_aliases={changes}')
     print(f'native_pair_images={len(products)} pair_rejections={len(products)*196*8}')
     return attempts, rejected
 
@@ -1119,7 +1163,7 @@ def integrity(tmp, seed_rejections):
     total, changed = independent_controls(tmp)
     attempts += total
     rejected += changed
-    assert attempts == rejected and rejected >= 30000
+    assert attempts == rejected and rejected >= 45000
     print('tamper_caught=%d tamper_caught_pct=%.2f' % (rejected,100*rejected/attempts))
 
 

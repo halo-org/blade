@@ -603,6 +603,38 @@ static void tier_headers(const char *base, size_t table) {
     }
 }
 
+/* Keep every frame row in place, but give a pair of functions the same
+   entry offset. Both starts are genuine instruction boundaries. Neither
+   the earlier nor the later row may borrow the other's start. */
+static unsigned aliases;
+static void alias_starts(const char *base, size_t table, unsigned frames) {
+    Native out;
+    unsigned before = aliases;
+    for (unsigned gap = 1; gap <= 8 && gap < frames; ++gap) {
+        for (unsigned i = 0; i+gap < frames; ++i) {
+            uint8_t *pair[] = {file+table+16*i,file+table+16*(i+gap)};
+            check(le(pair[0],4) < le(pair[1],4),base);
+            for (unsigned side = 0; side < 2; ++side) {
+                uint8_t saved[4];
+                memcpy(saved,pair[side],4);
+                memcpy(pair[side],pair[1-side],4);
+                check(!audit_native(&image,&out),base);
+                if (gap == 1 && i+2 == frames) {
+                    char name[96];
+                    snprintf(name,sizeof name,"%s-alias-%u",base,side);
+                    save_image(name,image.length);
+                }
+                memcpy(pair[side],saved,4);
+                ++aliases;
+            }
+        }
+    }
+    unsigned reach = frames > 8 ? 8 : frames-1;
+    check(aliases-before == reach*(2*frames-reach-1),base);
+    rejected += aliases-before;
+    control(NULL);
+}
+
 /* A frame header is one start, two 16-bit ABI fields and a budget.
    Check reserved policy bits, the alignment and range of each cleanup,
    and displaced whole records. Preserve every byte outside the table.
@@ -663,6 +695,7 @@ static void tier_budgets(const char *base, size_t table, const Native *out, int 
     /* Linux and replay have different closures. Each gets its own set of
        Dev, checked and tuned budgets, without the wide helper variants. */
     directory_controls(base,table,out->frames);
+    alias_starts(base,table,out->frames);
     unsigned tier = package ? package_images++ % 3 : tier_images++ % TIERS;
     if (!tier) {
         common = out->frames;
@@ -1049,7 +1082,9 @@ int main(int argc, char **argv) {
     check(transferred == 75 && underfunded && underfunded < transferred,"tier transfers");
     check(package_images == 6 && package_rows >= 700 && package_transfers == 6,"package tiers");
     check(package_prefixes > 200000,"package short reads");
-    check(rejected >= 30000 && directory_rejected >= 20000 && reordered,"directory fields");
+    check(rejected >= 30000+aliases && directory_rejected >= 20000 && reordered,"directory fields");
+    check(aliases >= 15000 && rejected >= 45000,"frame start aliases");
+    printf("frame_start_aliases=%u\n",aliases);
     printf("directory_rejected=%u reordered_frames=%u\n",directory_rejected,reordered);
     printf("package_images=%u package_rows=%u package_transfers=%u package_prefixes=%u\n",
            package_images,package_rows,package_transfers,package_prefixes);
