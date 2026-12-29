@@ -902,3 +902,31 @@ list or batch, including the checks on the result.
 
 Independent Python references reproduce all 40 checksums. Running the
 benchmarks does not require Python.
+
+## Dependency levels, tree paths and byte sequences
+
+Each module times eight cases. One operation includes the checks on a
+complete graph, tree, row, image or text.
+
+- `ymesh_levels` schedules jobs in a directed acyclic graph. Each job
+  enters the queue when its last dependency clears. Its level is the
+  length of the longest path to it. Cases include no dependencies and
+  a graph where every job depends on all earlier jobs.
+- `ymesh_paths` builds a complete binary tree of SHA-512 digests. It
+  prefixes leaf data with `L` and each pair of child hashes with `B`.
+  The reader selects a leaf and reconstructs the root from that leaf
+  and its siblings along the path.
+- `ymesh_quotes` writes a CSV row, reads each field and writes the row
+  again in reverse column order. The fields can contain commas, quotes
+  and line breaks. The checksum includes the CRC-32 of both rows.
+- `ymesh_rects` computes the mean of each square patch in a grayscale
+  image from four entries in a table of cumulative sums. The reader
+  decodes the filtered pixels from Base64 and checks every byte.
+- `ymesh_suffixes` orders the suffixes of a text by byte comparison.
+  The longest prefix shared by adjacent suffixes identifies a longest
+  repeated substring. The reader finds its first two occurrences,
+  which can overlap. Ties go to the first substring in byte order.
+
+Independent Python references reproduce all 40 checksums. They sum
+patches directly, enumerate repeated substrings and compare SHA-512
+output with libsodium. The benchmarks do not require Python or libsodium.
