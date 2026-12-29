@@ -1404,12 +1404,160 @@
     (need (same name "mix") name)
     (return (stencil-blend raw (stencil-blend width raw 79) (+ width 13))))
 
+  (fn rank-combine ((x u64) (y u64) (tag u64)) u64
+    (bounds (stack 64) (steps 128))
+
+    (let larger (>= (% tag 16) 8))
+    (let chosen (select (== (> x y) larger) x y))
+    (return (% (+ y (^ (* 3 x) tag) (* chosen 17)) 65536)))
+
+  (fn rank-byte ((data (slice u8)) (i u64)) u64
+    (uses (read data))
+    (bounds (stack 64) (steps 128))
+
+    (let pos (/ (+ 7 (* 2 i (- (len data) 1))) 14))
+    (return (at data pos)))
+
+  (fn rank-value ((source (slice u8)) (data (slice u8))) u64
+    (uses linux (read source data))
+    (bounds (stack 2048) (steps 1099511627776))
+
+    (let n (len data))
+    (let mid (/ n 2))
+    (let (mut order) (type (array u64 8)))
+    (for i 0 8
+      (let key (% (^ (+ n (* 3 i)) (rank-byte data i)) 16))
+      (set! (at order i) (+ (* 8 key) i)))
+
+    (let (mut scores) (type (array u64 8)))
+    (let (mut weights) (type (array u64 8)))
+    (for i 0 8
+      (let (mut pos) (type u64 0))
+      (for j 0 8
+        (when (< (at order j) (at order i)) (set! pos (+ pos 1))))
+
+      (let a (rank-byte data i))
+      (let b (rank-byte data (- 7 i)))
+      (set! (at scores pos) (/ (at order i) 8))
+      (set! (at weights pos) (+ (* i 17) (* b 13) (* a 3))))
+
+    (when (same source "carrier-rank-floor")
+      (return (+ (at weights 0) (* (at scores 0) 11))))
+    (when (same source "carrier-rank-ceiling")
+      (return (^ (* 7 (at weights 7)) (at scores 7))))
+    (when (same source "carrier-rank-median")
+      (return (rank-combine (at weights 3) (at weights 4) (at scores 4))))
+    (when (same source "carrier-rank-quartile")
+      (let gap (- (at scores 6) (at scores 2)))
+      (return (+ (at weights 2) (* 3 (at weights 6)) (* gap 47))))
+    (when (same source "carrier-rank-pivot")
+      (let i (% mid 8))
+      (return (+ (at weights i) (* 53 (at scores i)))))
+    (when (same source "carrier-rank-trim")
+      (let (mut total) (type u64 n))
+      (for i 0 8
+        (set! total (+ total (at weights i))))
+
+      (return (- total (+ (at weights 0) (at weights 7)))))
+    (when (same source "carrier-rank-offset")
+      (let (mut total) (type u64 0))
+      (let (mut suffix) (type u64 0))
+      (for i 0 8
+        (set! suffix (+ suffix (at weights (- 7 i))))
+        (set! total (+ total suffix)))
+
+      (return total))
+    (when (same source "carrier-rank-spread")
+      (return
+        (+
+          (* 28561 mid)
+          (* 2197 (- (at scores 7) (at scores 0)))
+          (* 169 (- (at scores 6) (at scores 1)))
+          (* 13 (- (at scores 5) (at scores 2)))
+          (- (at scores 4) (at scores 3)))))
+    (when (same source "carrier-rank-zip")
+      (let (mut v) (type u64 n))
+      (for i 0 8
+        (set! v (rank-combine v (at weights i) (at scores i))))
+
+      (return v))
+    (when (same source "carrier-rank-fence")
+      (let k (% n 4))
+      (let a (at weights k))
+      (let b (at weights (- 7 k)))
+      (when (== (% (at scores k) 2) 0) (return (^ (* 7 b) a)))
+      (return (+ (* 5 b) a)))
+    (when (same source "carrier-rank-tail")
+      (let first (at weights 7))
+      (when (< n 8) (return first))
+      (let second (+ (* 5 (at weights 6)) first))
+      (return (^ second (select (< n 32) (u64 0) (* 23 (at weights 5))))))
+    (when (same source "carrier-rank-even")
+      (return
+        (+ 63125
+          (* 125 (at weights 0))
+          (* 25 (at weights 2))
+          (* 5 (at weights 4))
+          (at weights 6))))
+    (when (same source "carrier-rank-odd")
+      (let (mut v) (type u64 71))
+      (for i 0 8
+        (when (== (% i 2) 0) (set! v (^ (at weights (- 7 i)) (* v 11)))))
+
+      (return v))
+    (when (same source "carrier-rank-neighbor")
+      (let i (% n 7))
+      (let a (at weights i))
+      (let b (at weights (+ 1 i)))
+      (return (+ a b (* 18 (select (< a b) a b)))))
+    (when (same source "carrier-rank-twin")
+      (let x (rank-combine (at weights 0) (at weights 7) mid))
+      (let y (rank-combine (at weights 1) (at weights 6) n))
+      (return (^ y (* x 41))))
+    (when (same source "carrier-rank-weighted")
+      (let (mut total) (type u64 0))
+      (for i 0 8
+        (let weight (at weights i))
+        (set! total (+ total weight (* (at scores i) weight))))
+
+      (return total))
+    (need (same source "carrier-rank-clamp") source)
+    (let a (at weights 1))
+    (let b (at weights 6))
+    (let lo (select (< a b) a b))
+    (let hi (select (> a b) a b))
+    (let x (at weights (% mid 8)))
+    (let clipped (select (< x lo) lo (select (> x hi) hi x)))
+    (return (+ (at scores 3) (* clipped 37))))
+
+  (fn rank-transport ((name (slice u8)) (raw u64) (width u64)) u64
+    (uses linux (read name))
+    (bounds (stack 256) (steps 1099511627776))
+
+    (when (same name "carry")
+      (return (+ (* width 343) (* 49 raw) (* 7 (/ raw 8)) (/ raw 64))))
+    (when (same name "range")
+      (when (> width 48) (return (^ 141 (* raw 83))))
+      (when (< width 16) (return (^ (* width 61) raw)))
+      (return (+ width (* raw 13))))
+    (when (same name "latch")
+      (when (< (% raw 8) 4) (return (^ width (* raw 47))))
+      (return (+ 19 (* raw 29))))
+    (need (same name "merge") name)
+    (return (rank-combine (rank-combine raw 503 width) (+ 17 raw) (^ width raw))))
+
   (fn transported-value ((name (slice u8)) (data (slice u8))) u64
     (uses linux (read name data))
     (bounds (stack 2048) (steps 2199023255552))
 
     (let (mut parts) (Cursor name))
     (let source (split (ref parts) 46))
+    (when (has source "carrier-rank-")
+      (let pivot (u64 (at data (/ (len data) 3))))
+      (return
+        (rank-transport parts.data
+          (+ (rank-value source data) (* pivot 31))
+          (len data))))
     (when (has source "carrier-stencil-")
       (let last (u64 (at data (- (len data) 1))))
       (return
