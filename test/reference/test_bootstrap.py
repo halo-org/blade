@@ -13,6 +13,7 @@ from time import perf_counter_ns
 
 from cross_fuzz import check_cross_fuzz
 from native_cli import ROOT, checked, forms, read_exe, workspace
+from test_hex0 import bootstrap
 from window_cases import WINDOW_SOURCE, check_windows
 
 SOURCES = sorted((ROOT / 'src').glob('*.blade'))
@@ -1029,6 +1030,58 @@ def agent_cli_cases(tmp, root):
     print('session_tiers=2 mutation_edits=14 witness_replays=2 witness_controls=4')
 
 
+def replay_stages(tmp, root, images, env):
+    # Independently reconstruct the inputs to stage 0 rather than trusting
+    # only the agreement of two compilers produced by the same seed chain.
+    seeds = {name: read_exe(root / name) for name in ('hex0', 'asm0', 'lisp0')}
+    for name in ('hex0', 'asm0'):
+        source = ROOT / 'seed' / f'{name}.hex'
+        assert seeds[name] == bootstrap(source)
+        assert checked(root / 'hex0', data=source.read_bytes()).stdout == seeds[name]
+    asm = (ROOT / 'lisp/lisp0.asm').read_bytes()
+    assert checked(root / 'asm0', data=asm).stdout == seeds['lisp0']
+    work = tmp / 'stage replay'
+    work.mkdir()
+    stage0 = work / 'boot image'
+    run(root / 'lisp0', ROOT / 'boot/boot.lisp', *SOURCES, '-o', stage0, env=env)
+    assert read_exe(stage0) == images['blade0']
+
+    # Cross every producer with both profiles and every verifier. The
+    # direct boot image is executable but lacks a machine certificate.
+    # Only the self-hosted images should pass source-free verification.
+    builds = verified = refused = 0
+    damaged = work / 'truncated'
+    for producer in images:
+        compiler = root / producer
+        p = checked(compiler, 'verify', stage0, status=8, error=None)
+        assert not p.stdout and b'error[E008]:' in p.stderr and b'BLADETV1' in p.stderr
+        for mode, reference in [('dev', 'blade1'), ('release', 'blade_rel')]:
+            out = work / f'{producer} {mode}'
+            run(compiler, '--internal-' + mode, *SOURCES, '-o', out, env=env)
+            data = read_exe(out)
+            assert data == images[reference], (producer, mode)
+            builds += 1
+            damaged.write_bytes(data[:-1])
+            for verifier in images:
+                assert not checked(root / verifier, 'verify', out).stdout
+                verified += 1
+                p = checked(root / verifier, 'verify', damaged, status=8, error=None)
+                assert not p.stdout and b'error[E008]:' in p.stderr and b'BLADETV1' in p.stderr
+                refused += 1
+    assert (builds, verified, refused) == (12, 72, 72)
+
+    # Existing output directories take a different path through the shell
+    # driver. It must replace stale contents and restore execute bits.
+    for name in seeds | images:
+        path = work / name
+        path.write_bytes(b'incomplete previous build')
+        path.chmod(0o600)
+    run(ROOT / 'bootstrap.sh', work, env=env)
+    for name, data in (seeds | images).items():
+        assert read_exe(work / name) == read_exe(root / name) == data, name
+    print(f'stage_rebuilds={builds} stage_verify_pairs={verified} stale_images_restored=9')
+
+
 def fixed_point_cases(tmp, root, images):
     # Exercise the actual Lisp0 gate independently of the shell driver.
     # A mismatch in any input must suppress the success marker.
@@ -1118,6 +1171,7 @@ def test_bootstrap(samples=1):
                                          '-o', out, env=env))
                 assert read_exe(out) == images[name]
         fixed_point_cases(tmp, root, images)
+        replay_stages(tmp, root, images, env)
         run(root / 'blade_rel2', '--internal-dev', *SOURCES, '-o', tmp / 'roundtrip')
         assert read_exe(tmp / 'roundtrip') == images['blade1']
         for name in images:
