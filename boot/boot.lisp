@@ -291,12 +291,12 @@
 (define named-type (lambda (key binding)
   (if binding (canonical-item binding) (fail "unknown declaration" key))))
 (define canonical (lambda (t)
-  (if (= t 'bytes) '(slice u8)
-    (if (assq t widths) t
-      (if (pair? t)
-        (if (assq (car t) '((struct) (enum))) t
-          (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t)))))
-        (named-type t (find-name t)))))))
+  (if (pair? t)
+    (if (assq (car t) '((struct) (enum))) t
+      (cons (car t) (cons (canonical (car (cdr t))) (cdr (cdr t)))))
+    (if (= t 'u64) t
+      (if (= t 'bytes) '(slice u8)
+        (if (assq t widths) t (named-type t (find-name t))))))))
 (define member-type (lambda (t ft)
   (if (assq ft widths) ft (in-module (lookup t owners) (lambda () (canonical ft))))))
 (define larger (lambda (a b) (if (> a b) a b)))
@@ -305,6 +305,7 @@
 (define empty-enums nil)
 (define has-payload (lambda (vs)
   (if (null? vs) #f (if (null? (cdr (cdr (car vs)))) (has-payload (cdr vs)) #t))))
+(define payload-scalars '((u64) (u32) (bool) (u8) (u16) (i8) (i16) (i32) (i64) (f32)))
 (define payload-align (lambda (ty)
   (let ((t (if (= (head ty) 'array) (second ty) ty)))
     (if (= (head ty) 'array)
@@ -313,10 +314,15 @@
       (if (= (head t) 'struct)
         (let ((a (begin (arrange t) (third (third t)))))
           (if (assq a '((1) (2) (4) (8))) a (fail "bad struct alignment" t)))
-        (if (assq t '((u8) (u16) (u32) (u64) (i8) (i16) (i32) (i64) (bool) (f32))) (width t)
-          (fail "bad enum payload" t)))))))
+        (if (assq t payload-scalars) (width t) (fail "bad enum payload" t)))))))
 (define visiting nil)
+; A scalar aligns to its width. References and both slice descriptors
+; align to a word. Only compound layouts need to inspect the element.
 (define record-align (lambda (ty)
+  (if (pair? ty)
+    (if (assq (car ty) '((slice) (mut-slice) (ref) (mut-ref))) 8 (nested-align ty))
+    (if (assq ty payload-scalars) (width ty) (nested-align ty)))))
+(define nested-align (lambda (ty)
   (let ((t (if (= (head ty) 'array) (second ty) ty)))
     (if (assq (head t) references) 8
       (if (= (head t) 'enum)
@@ -361,8 +367,9 @@
       (if (> (+ a n) 1048576) (fail "oversized enum" t) nil)
       (set! unions (bind t (pair (* a (+ 1 (/ (+ n (- a 1)) a))) a) unions))) nil)))
 (define width (lambda (t)
-  (if (= t 'u64) 8 (if (symbol? t) (car (lookup t widths))
-    (if (assq (car t) references) 8 (if (assq (car t) slices) 16
+  (if (= t 'u64) 8 (if (symbol? t)
+    (if (= t 'u32) 4 (if (= t 'u8) 1 (if (= t 'bool) 1 (car (lookup t widths)))))
+    (if (assq (car t) slices) 16 (if (assq (car t) references) 8
       (if (= (car t) 'array) (* (width (second t)) (third t))
         (if (= (car t) 'struct) (begin (arrange t) (second (car (cdr (cdr t)))))
           (if (= (car t) 'enum) (let ((p (begin (layout-enum t) (assq t unions))))
@@ -503,8 +510,15 @@
 ; inv belongs to the contract, not the record's runtime layout.
 (define fields (lambda (t)
   (set! t (cdr (cdr (cdr t)))) (if (= (head (car t)) 'inv) (cdr t) t)))
+; A field starting at or beyond every earlier end cannot overlap any
+; of them. Explicit layouts can be out of order, so keep the intervals
+; for the uncommon case where the new field starts below that mark.
+(define check-overlap (lambda (f lo hi xs)
+  (if (pair? xs)
+    (if (if (< (car (car xs)) hi) (< lo (cdr (car xs))) #f)
+      (fail "overlapping fields" f) (check-overlap f lo hi (cdr xs))) nil)))
 (define explicit-record (lambda (t)
-  (let ((size (width t)) (a (payload-align t)) (names nil) (ranges nil))
+  (let ((size (width t)) (a (payload-align t)) (names nil) (ranges nil) (end 0))
     (if (null? (rest3 (third t))) nil (fail "bad layout" t))
     (if (if (> size 0) (if (<= size 65536) (= (% size a) 0) #f) #f) nil (fail "bad size" t))
     (each (lambda (f)
@@ -517,8 +531,8 @@
           (set-car! (cdr f) ty)
           (if (if (<= b a) (= (% lo b) 0) #f) nil (fail "bad alignment" f))
           (if (if (>= lo 0) (<= hi size) #f) nil (fail "field outside layout" f))
-          (each (lambda (p)
-            (if (if (< (car p) hi) (< lo (cdr p)) #f) (fail "overlapping fields" f) nil)) ranges)
+          (if (< lo end) (check-overlap f lo hi ranges) nil)
+          (if (> hi end) (set! end hi) nil)
           (set! ranges (cons (cons lo hi) ranges))
           (set-cdr! (cdr f) lo)))) (fields t)))))
 (define read-field (lambda (value ft off)
