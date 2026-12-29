@@ -1149,6 +1149,26 @@ def cold_seed_layouts(tmp, root, images, env):
     assert read_exe(out / 'asm0') == read_exe(root / 'asm0')
     assert not (out / 'lisp0').read_bytes() and not (out / 'blade0').exists()
     rejected += 1
+
+    # Keep the byte count valid but end in a different incomplete state
+    # each time. Reuse the failed output directory for a clean retry.
+    label = b'cold_seed_tail'
+    assert label not in original
+    for tail in (b':' + label + b' :' + label, b'jne ' + label, b'lea r13,',
+                 b'dq 18446744073709551616', b'"missing end', b':' + label):
+        body = full[:len(full) - len(tail) - 1] + b'\n' + tail
+        assert len(body) == len(full) and body.startswith(original)
+        lisp.write_bytes(body)
+        if tail == b':' + label:
+            run(driver, out, env=env)
+            for name in ('hex0', 'asm0', 'lisp0', *images):
+                assert read_exe(out / name) == read_exe(root / name), name
+        else:
+            assert not checked(driver, out, env=env, status=1).stdout
+            assert read_exe(out / 'asm0') == read_exe(root / 'asm0')
+            assert not (out / 'lisp0').read_bytes() and not (out / 'blade0').exists()
+            rejected += 1
+    assert rejected == 10
     print(f'cold_seed_rejections={rejected}')
 
 
