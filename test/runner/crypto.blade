@@ -1,5 +1,5 @@
 (module CryptoCases
-  (export crypto check-metadata)
+  (export crypto check-metadata protocol-controls)
   (import CryptoTrace Process NativeTest LibraryCases)
 
   (struct Campaign
@@ -880,6 +880,138 @@
     (return
       (Boundary "main" probe "0xcbf43926" "0xcbf43927" "0xe3069283" "0xe3069282")))
 
+  (fn offset-vectors ((name (slice u8))) Boundary
+    (uses linux (read name))
+    (bounds (stack 8192) (heap 131072) (steps 1152921504606846976))
+
+    (let (mut setup) (type (slice u8) ""))
+    (let (mut check) (type (slice u8) ""))
+    (let (mut width) (type (slice u8) "32"))
+    (cond
+      (on (same name "blake2s")
+        (body
+          (set! setup
+            "(let (mut data) (type (array u8 64))) (for i 0 64 (set! (at data i) i))")
+          (set! check
+            "(assert (blake2s \"\" data out)) (assert (matches out (u32s 0x56f34e8b 0x96557e90 0xc1f24b52 0xd0c89d51 0x086acf1b 0x00f634cf 0x1dde9233 0xb8eaaa3e)))")))
+      (on (same name "x25519")
+        (body
+          (set! setup "(let (mut scalar) (type (array u8 32))) (decode Alice scalar)")
+          (set! check "(x25519-base scalar out) (expect out AlicePublic)")))
+      (on (same name "ed25519")
+        (body
+          (set! width "64")
+          (set! check
+            "(assert (ed25519-sign Seed3 Message3 out)) (assert (== (ct_eq_bytes out Signature3) 1)) (assert (ed25519-verify Key3 Message3 out))")))
+      (on (same name "token")
+        (body
+          (set! width "484")
+          (set! setup
+            "(let (mut target) (type (array u64 3))) (let (mut msg) (type (array u8 256))) (for i 0 256 (set! (at msg i) i))")
+          (set! setup
+            (args setup
+              "(set! (at target 0) 0x0807060504030201) (set! (at target 1) 0x8182838485868788) (set! (at target 2) 0x1122334455667788)"))
+          (set! check
+            "(assert (token-issue \"0123456789abcdef0123456789abcdef\" target Start End msg out)) (assert (== (ct_eq_bytes out Known) 1))")))
+      (body
+        (return (Boundary "" "" "" "" "" ""))))
+    (let (mut probe)
+      (args setup "(let (mut buf) (type (array u8 501))) (for start 1 17 (let size"))
+    (set! probe (args probe (join width ") (let end (+ start size))")))
+    (set! probe
+      (args probe
+        "(set! (at buf (- start 1)) 97) (set! (at buf end) 239) (let out (window buf start size))"))
+    (set! probe (args probe check))
+    (set! probe
+      (args probe
+        "(assert (== (at buf (- start 1)) 97)) (assert (== (at buf end) 239)))"))
+    (Boundary "main" probe "(== (at buf (- start 1)) 97)" "(== (at buf (- start 1)) 98)"
+      "(== (at buf end) 239)" "(== (at buf end) 238)"))
+
+  (fn signed-digests () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 262144) (steps 1152921504606846976))
+
+    (let (mut probe)
+      "(let (mut target) (type (array u64 3))) (let seed \"0123456789abcdef0123456789abcdef\")")
+    (set! probe
+      (args probe
+        "(let (mut key) (type (array u8 32))) (assert (ed25519-public-key seed key))"))
+    (set! probe
+      (args probe
+        "(let (mut hash) (type (array u8 32))) (let (mut text) (type (array u8 484))) (let (mut out) (type (array u8 256)))"))
+    (set! probe
+      (args probe
+        "(let (mut frame) (type (array u8 379))) (for i 0 16 (set! (at frame i) (at \"BladeCap/Ed25519\" i)))"))
+    (set! probe
+      (args probe
+        "(let (mut data) (type (array u8 65))) (for i 0 65 (set! (at data i) i))"))
+    (set! probe
+      (args probe
+        "(for size 63 66 (assert (blake2s \"\" (window data 0 size) hash)) (set! (at target 0) size)"))
+    (set! probe
+      (args probe
+        "(assert (token-issue seed target 100 104 hash text)) (assert (base64-decode text (window frame 16 363)))"))
+    (set! probe
+      (args probe
+        "(assert (ed25519-verify key (window frame 0 315) (window frame 315 64)))"))
+    (set! probe
+      (args probe
+        "(assert (== (token-verify key target 103 text out) 32)) (assert (== (ct_eq_bytes (window out 0 32) hash) 1))"))
+    (set! probe
+      (args probe
+        "(assert (== (token-verify key target 104 text out) TokenInvalid)) (for i 0 256 (assert (== (at out i) 0))))"))
+    (Boundary "main" probe "103 text out) 32" "103 text out) 31"
+      "104 text out) TokenInvalid" "104 text out) 32"))
+
+  (fn transport-records () Boundary
+    (uses linux)
+    (bounds (stack 8192) (heap 262144) (steps 1152921504606846976))
+
+    (let (mut probe)
+      "(let (mut a) (type (array u8 193))) (let (mut b) (type (array u8 193))) (let (mut wire) (type (array u8 48)))")
+    (set! probe
+      (args probe
+        "(let (mut ap) (type (array u8 32))) (let (mut bp) (type (array u8 32))) (x25519-base Alice ap) (x25519-base Bob bp)"))
+    (set! probe
+      (args probe
+        "(assert (start a true bp Context 105)) (assert (start b false ap Context 114))"))
+    (set! probe
+      (args probe
+        "(assert (noise-first a wire)) (assert (noise-accept b wire)) (assert (noise-reply b wire)) (assert (noise-complete a wire))"))
+    (set! probe
+      (args probe
+        "(let (mut plain) (type (array u8 65))) (let (mut data) (type (array u8 81))) (let (mut out) (type (array u8 65)))"))
+    (set! probe
+      (args probe
+        "(let (mut received) (type (array u8 65))) (let (mut nonce) (type (array u8 12))) (for i 0 65 (set! (at plain i) (+ 1 (* i 73))))"))
+    (set! probe
+      (args probe
+        "(for n 0 66 (let packet (window data 0 (+ 16 n))) (let payload (window plain 0 n)) (let dst (window out 0 n))"))
+    (set! probe
+      (args probe "(assert (noise-seal a payload packet)) (set! (at nonce 4) n)"))
+    (set! probe
+      (args probe
+        "(assert (aead-open (window a 0 32) nonce \"\" (window packet 0 n) (window packet n 16) dst))"))
+    (set! probe
+      (args probe
+        "(assert (== (ct_eq_bytes dst payload) 1)) (let recv (window received 0 n)) (assert (noise-open b packet recv)) (assert (== (ct_eq_bytes payload recv) 1)))"))
+    (set! probe
+      (args probe
+        "(noise-close a) (noise-close b) (for i 0 193 (assert (== (at a i) 0)) (assert (== (at b i) 0)))"))
+    (Boundary "main" probe "dst payload) 1" "dst payload) 0" "payload recv) 1"
+      "payload recv) 0"))
+
+  (fn protocol-controls ((s (ref Launch))) u64
+    (uses linux (write s))
+    (bounds (stack 327680) (heap 134217728) (steps 18446744073709551615))
+
+    (let signed
+      (exercise-import s "Capability Ed25519 Encoding Blake2s Ct" (signed-digests)))
+    (let vectors (source "test/blade/stdlib/std_noise.blade"))
+    (let transport (exercise-boundary s "--std" vectors (transport-records)))
+    (return (+ signed transport)))
+
   (fn cross-module ((s (ref Launch)) (p (ref Campaign))) unit
     (uses linux (write s p))
     (bounds (stack 262144) (heap 134217728) (steps 18446744073709551615))
@@ -1009,6 +1141,7 @@
       (run-boundary s p (vector-case name))
       (run-boundary s p (edge-vectors name))
       (run-boundary s p (size-controls name))
+      (run-boundary s p (offset-vectors name))
       (when (same name "kdf") (cross-module s p)))
     (let (mut pairs) (type u64 0))
     (when (> p.pairs 0)
