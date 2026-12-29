@@ -239,5 +239,7 @@ int main(void) {
     bench_continuations();
     bench_scalarwalk();
     bench_recode();
+    bench_ranks();
+    bench_refills();
     return fflush(stdout) != 0;
 }
