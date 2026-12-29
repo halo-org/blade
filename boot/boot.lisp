@@ -198,16 +198,21 @@
     (if (null? (cdr (third m))) (set-cdr! (cdr m) (rest3 m))
       (error "expected (pure)")) nil)))
 (define no-effects (lambda (x) (error "effects require Direct")))
-(define capability (lambda (c)
-  (if (symbol? c) (if (assq c '((linux) (stdin) (stdout) (argv))) nil (no-effects c)) nil)))
+(define capabilities (lambda (xs)
+  (if (null? xs) nil
+    (begin
+      (if (symbol? (car xs))
+        (if (assq (car xs) '((linux) (stdin) (stdout) (argv))) nil (no-effects (car xs))) nil)
+      (capabilities (cdr xs))))))
 (define implementation (lambda (xs)
   (if (null? xs) (error "missing implementation")
     (clause xs (if (pair? (car xs)) (car (car xs)) (car xs))))))
 (define clause (lambda (xs k)
-  (if (= k 'uses)
-    (begin (each capability (cdr (car xs))) (implementation (cdr xs)))
-    (if (assq k '((ct) (intrinsic) (stack-fuel) (bounds) (spec) (proof))) (implementation (cdr xs))
-      (if (= k 'meta) (error "unexpected meta") xs)))))
+  (if (= k 'bounds) (implementation (cdr xs))
+    (if (= k 'uses)
+      (begin (capabilities (cdr (car xs))) (implementation (cdr xs)))
+      (if (assq k '((ct) (intrinsic) (stack-fuel) (spec) (proof))) (implementation (cdr xs))
+        (if (= k 'meta) (error "unexpected meta") xs))))))
 ; Discard ghost clauses as each module arrives. This keeps them out of
 ; the live set if the reader collects before processing a later file.
 (define prepare-decl (lambda (d)
