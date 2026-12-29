@@ -25,6 +25,7 @@
 #include "names.h"
 #include "addresses.h"
 #include "prefixes.h"
+#include "markup.h"
 
 #define TEXT(s) (const uint8_t *)(s), sizeof(s) - 1
 
@@ -754,6 +755,24 @@ static void prefixes_cases(void) {
           "zero-valued IPv6 default remains present");
 }
 
+static void markup_cases(void) {
+    struct mark_writer w = {0};
+    uint8_t out[32] = {0};
+    struct mark_attr attrs[] = {{"title", TEXT("\"'")}, {"title", TEXT("x")}};
+    check(mark_open(&w, out, sizeof out, "span", attrs, 2).code == mark_duplicate && !w.depth,
+          "duplicate attributes leave writer empty");
+    struct mark_result r = mark_open(&w, out, 7, "span", attrs, 1);
+    check(r.code == mark_space && r.required == 26 && !w.used && !out[0], "atomic short tag");
+    check(mark_open(&w, out, sizeof out, "span", attrs, 1).code == mark_ok &&
+          !memcmp(out, "<span title=\"&quot;&#39;\">", 26), "attribute quoting");
+    check(mark_finish(&w).code == mark_unclosed &&
+          mark_close(&w, out, sizeof out, "div").code == mark_mismatch, "unclosed tag");
+    w.used = 0;
+    check(mark_text(&w, out, 32, TEXT("<\"&")).used == 10 && !memcmp(out, "&lt;\"&amp;", 10) &&
+          mark_close(&w, out, 32, "span").used == 17 && mark_finish(&w).code == mark_ok,
+          "reset keeps open tag and text quotes");
+}
+
 void test_kernels(void) {
     parsers();
     codecs();
@@ -794,4 +813,5 @@ void test_kernels(void) {
     names_cases();
     addresses_cases();
     prefixes_cases();
+    markup_cases();
 }
