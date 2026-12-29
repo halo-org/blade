@@ -128,6 +128,26 @@ def boundary_operands():
                     yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
 
 
+def immediate_bytes():
+    # Repeat each low byte with different upper bytes in the same word.
+    # Only the true signed byte can use the short Group 1 encoding. Use
+    # different input radices and leave encoding selection to GNU as.
+    covered = {-2**31, -129, -128, -1, 0, 1, 127, 128, 2**31 - 1}
+    for base in (0, -65536, -2**31 + 128, 2**31 - 128):
+        for low in range(-128, 128):
+            value = base + low
+            if value in covered:
+                continue
+            for i, reg in enumerate(REGS):
+                target = DWORD[i] if value >= 0 else reg
+                yield f'mov {reg},{value:#x}', f'mov {target},{value}'
+                yield f'test {reg},{value:#x}', f'test {reg},{value}'
+                if i == 0 and base != 0:
+                    continue  # GAS uses the accumulator-only opcode.
+                for op in ALU:
+                    yield f'{op} {reg},{value:#x}', f'{op} {reg},{value}'
+
+
 def interleaved():
     # References to several live forward chains are resolved throughout
     # the block. Other users point back over already patched instructions.
@@ -190,6 +210,15 @@ def cross_check(asm, pairs):
     return len(source)
 
 
+def cross_independent(asm, pairs):
+    # Keep the input under asm0's 1 MiB limit. Never split a block of
+    # labels and references this way, only independent instructions.
+    count = 0
+    while block := list(islice(pairs, 16384)):
+        count += cross_check(asm, block)
+    return count
+
+
 def outside_seed():
     """Real x86 forms that asm0 deliberately does not accept."""
     for i, reg in enumerate(REGS):
@@ -248,22 +277,16 @@ def differential(asm):
         source = f':back {op} forward "' + 'x' * 128 + f'" :forward {op} back'
         reference = f'back: {op} forward\n.fill 128, 1, 120\nforward: {op} back'
         assert run(asm, source.encode()) == elf(assemble(directory, reference)), op
-    # Split only independent instructions. Each assembler invocation has
-    # a 1 MiB source limit. Keep all label definitions and uses together.
-    pairs = operands()
-    extra = 0
-    while block := list(islice(pairs, 16384)):
-        extra += cross_check(asm, block)
+    extra = cross_independent(asm, operands())
     assert extra == 87112, extra
-    pairs = boundary_operands()
-    edges = 0
-    while block := list(islice(pairs, 16384)):
-        edges += cross_check(asm, block)
+    edges = cross_independent(asm, boundary_operands())
     assert edges == 73728, edges
+    immediates = cross_independent(asm, immediate_bytes())
+    assert immediates == 125580, immediates
     fixups = cross_check(asm, branches()) + cross_check(asm, interleaved())
     assert fixups == 2899, fixups
     unsupported, malformed = rejected(asm)
-    print(f'GNU as: exact seed match, {len(batch) + 6 + extra + edges} instructions, '
+    print(f'GNU as: exact seed match, {len(batch) + 6 + extra + edges + immediates} instructions, '
           f'{fixups} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 

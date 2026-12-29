@@ -212,6 +212,13 @@ def check_sort():
             expected[lo:hi] = sorted(original[lo:hi])
             assert list(data) == expected
             count += 1
+    # Every pivot position around the signed boundary, bracketed by
+    # guards that must not participate in partitioning.
+    for seq in permutations((0, 1, 0x7fffffff, 0x80000000, 0xffffffff)):
+        data = array('I', [42, *seq, 17])
+        execute('quicksort', memoryview(data)[1:-1])
+        assert list(data) == [42, *sorted(seq), 17]
+        count += 1
     too_long = array('I', range(1025))
     try:
         execute('quicksort', memoryview(too_long))
@@ -271,9 +278,29 @@ def check_pool():
     print('slab: 5 exhaustion cycles and 2048 interleaved operations')
 
 
+def check_holes():
+    # Release two distinct pages in either order. The allocator must
+    # reuse the lower one first, then become full without losing a bit.
+    full = (1 << 64) - 1
+    pool = {'used': full}
+    count = 0
+    for first, second in permutations(range(64), 2):
+        execute('release', pool, first)
+        assert pool['used'] == full ^ (1 << first)
+        execute('release', pool, second)
+        assert pool['used'] == full ^ (1 << first) ^ (1 << second)
+        low, high = sorted((first, second))
+        assert execute('take', pool) == low and pool['used'] == full ^ (1 << high)
+        assert execute('take', pool) == high and pool['used'] == full
+        assert execute('take', pool) == 64 and pool['used'] == full
+        count += 1
+    assert count == 4032
+    print(f'slab_ordered_releases={count}')
+
+
 def check_elf():
     entries = (0x400078, 0x401000, 0x123456789abc, 2**32 - 1, 2**32, 2**63, 2**64 - 1)
-    carries = {2**bit + delta for bit in range(0, 64, 8) for delta in (-1, 0, 1)}
+    carries = {2**bit + delta for bit in range(64) for delta in (-1, 0, 1)}
     entries = sorted(carries.union(entries))
     for entry in entries:
         for fill in (0, 0x55, 0xff):
@@ -372,6 +399,7 @@ def run():
     check_sort()
     check_sha()
     check_pool()
+    check_holes()
     check_elf()
     check_kernel()
     check_nested_implications()

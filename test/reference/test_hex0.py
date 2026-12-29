@@ -159,6 +159,15 @@ def stream_boundaries(exe):
             for second in alphabet:
                 compare(phase + bytes([first, second]) + b'B7\nCd;0\r5e')
     assert cases == 2504
+    # Put each ordered pair of lexical classes across a file read, with
+    # a complete or partial byte carried into a comment or ordinary text.
+    # The suffix distinguishes a reset from a continued comment.
+    for state in (b'e3', b'e3A', b'e3#', b'e3A;'):
+        pad = b' ' * (BLOCK - 1 - len(state)) + state
+        for first in alphabet:
+            for second in alphabet:
+                compare(pad + bytes([first, second]) + b'7#x\rA6;0\n4c')
+    assert cases == 3528
     print(f'hex_stream_pairs={cases}')
 
 
@@ -196,16 +205,23 @@ def verify(exe):
     stream_boundaries(exe)
     io_errors(exe, b'ff')
 
-    # The kernel clips the first write, then returns EFBIG on the retry.
+    # At a partial write the kernel clips the output and the retry fails.
     def clip_write():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-        resource.setrlimit(resource.RLIMIT_FSIZE, (129, 129))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
 
     path = exe.with_suffix(".partial")
-    data = bytes(range(256))
-    with path.open("wb") as out:
-        checked(exe, data=data.hex().encode(), stdout=out, preexec_fn=clip_write, timeout=5, status=1)
-    assert path.read_bytes() == data[:129], 'lost prefix or failed to retry short write'
+    # Include the original 256-byte sample and cuts on either side of
+    # 8192 decoded bytes, the most a single 16 KiB read can produce.
+    for count in (256, BLOCK + 1):
+        data = (bytes(range(256)) * (count // 256 + 1))[:count]
+        for limit in (0, 1, 129, BLOCK // 2 - 1, BLOCK // 2, BLOCK // 2 + 1, count - 1, count):
+            if limit > count:
+                continue
+            with path.open('wb') as out:
+                checked(exe, data=data.hex().encode(), stdout=out, preexec_fn=clip_write,
+                        timeout=5, status=int(limit < count))
+            assert path.read_bytes() == data[:limit], (count, limit)
 
 
 def benchmark(exe, baseline=None):

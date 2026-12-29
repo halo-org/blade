@@ -57,6 +57,21 @@ WORD_SOURCE = '''(module Words (export main) (import) (checked-slices)
     (let pos (amount (len (argv 3))))
     (let size (amount (len (argv 4))))
     (let outer (window data base length))
+    (when (== (argc) 6)
+      (let (mut offset) (type u64 (len (argv 3))))
+      (let (mut count) (type u64 (len (argv 4))))
+      (when (== offset 80) (set! offset 0xffffffffffffffff))
+      (when (== count 80) (set! count 0xffffffffffffffff))
+      (let bytes (window (view-as u8 outer) offset count))
+      (when (> count 0)
+        (set! (at bytes 0) 33)
+        (let last (/ (- (+ offset count) 1) {width}))
+        (set! (at outer last) ({word} 0x1122334455667788))
+        (set! (at bytes (- count 1)) 63))
+      (let _ (write 1 bytes))
+      (let _ (write 1 (view-as u8 outer)))
+      (let _ (write 1 (view-as u8 data)))
+      (return (len bytes)))
     (let inner (window outer pos size))
     (when (> size 0)
       (set! (at inner 0) ({word} 0x1122334455667788))
@@ -115,6 +130,40 @@ def word_windows(image, width):
     return valid, trapped
 
 
+def byte_views(image, width):
+    # The parent is indexed in words but its child starts at any byte.
+    # A write through the final word can replace even the first byte
+    # of a short child. Observe all three views after the final mutation.
+    maximum = 2**64 - 1
+    valid = trapped = 0
+    parents = [(0, 9), (1, 8), (3, 3), (8, 1), (9, 0), (8, 2), (10, 0)]
+    for base, length in parents:
+        n = length * width
+        for pos in (*range(n + 2), maximum):
+            left = max(0, n - pos)
+            for size in sorted({0, 1, width - 1, width, width + 1, left, left + 1, maximum}):
+                args = ['x' * (80 if x == maximum else x) for x in (base, length, pos, size)]
+                if base + length > 9 or pos + size > n:
+                    assert checked(image, *args, 'bytes', status=255).stdout == b'', args
+                    trapped += 1
+                    continue
+                data = bytearray().join((0x1020304050607080 + i).to_bytes(8, 'little')[:width]
+                                        for i in range(9))
+                parent = memoryview(data)[base * width:(base + length) * width]
+                child = parent[pos:pos + size]
+                if size:
+                    child[0] = 33
+                    start = ((pos + size - 1) // width) * width
+                    parent[start:start + width] = bytes.fromhex('8877665544332211')[:width]
+                    child[-1] = 63
+                expected = bytes(child) + bytes(parent) + data
+                assert checked(image, *args, 'bytes', status=size).stdout == expected, args
+                valid += 1
+    expected_counts = {1: (78, 130), 2: (192, 211), 4: (458, 370), 8: (914, 650)}
+    assert (valid, trapped) == expected_counts[width], (width, valid, trapped)
+    return valid, trapped
+
+
 def compare_tiers(cli):
     work = cli.exe.parent
     source = work / 'windows.blade'
@@ -129,12 +178,14 @@ def compare_tiers(cli):
         check_windows(image)
     for width in (1, 2, 4, 8):
         word = f'u{8 * width}'
-        source.write_text(WORD_SOURCE.format(word=word))
+        source.write_text(WORD_SOURCE.format(word=word, width=width))
         for name, exe, mode in compilers:
             image = work / f'windows-{word}-{name}'
             checked(exe, mode, source, '-o', image)
             valid, trapped = word_windows(image, width)
             print(f'window_image={image.name} window_valid={valid} window_trapped={trapped}')
+            valid, trapped = byte_views(image, width)
+            print(f'byte_view={image.name} valid={valid} trapped={trapped}')
 
 
 if __name__ == '__main__':

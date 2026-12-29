@@ -368,6 +368,60 @@ def check_diamond(cli, compilers, library):
           f'cli_diamond_diagnostics={rejected} cli_diamond_header_checks=12')
 
 
+def check_graphs(compilers, work):
+    # The same files take turns as shared ancestors, disconnected leaves
+    # and intermediate nodes. File order determines only the result order.
+    graphs = [
+        ((), (), (0,), (1, 2), (2, 3), (3, 4)),
+        ((), (0,), (0,), (0,), (1, 2, 3), (0, 4)),
+        ((), (0,), (1,), (), (3,), (3, 4)),
+    ]
+    paths = [work / f'graph node {i}.blade' for i in range(6)]
+    mods = ['Leaf', 'East', 'West', 'North', 'South', 'Root']
+    functions = ['zero', 'one', 'two', 'three', 'four', 'main']
+    names = [('module', m, ('export', f)) for m, f in zip(mods, functions, strict=True)]
+    targets = [f'{m}.{f}' for m, f in zip(mods, functions, strict=True)]
+    image = work / 'graph result'
+    queries = builds = 0
+    for parents in graphs:
+        values, ancestors = [], []
+        for i, deps in enumerate(parents):
+            # Evaluate in dependency order, independent of CLI traversal.
+            values.append(i + 1 + sum(values[d] for d in deps))
+            ancestors.append({i}.union(*(ancestors[d] for d in deps)))
+            imports = ' '.join(mods[d] for d in deps)
+            calls = ' '.join(f'({functions[d]})' for d in deps)
+            expr = f'(+ {i + 1} {calls})' if deps else str(i + 1)
+            paths[i].write_text(
+                f'(module {mods[i]} (export {functions[i]}) (import {imports})\r\n'
+                f'  (fn {functions[i]} () u64 (bounds (stack {128 << i}) '
+                f'(steps {64 << (2 * i)})) (return {expr})))\r\n')
+        for direction in (1, -1):
+            for start in range(6):
+                order = [(start + direction * i) % 6 for i in range(6)]
+                inputs = [paths[i] for i in order]
+                images = []
+                for exe in compilers:
+                    image.unlink(missing_ok=True)
+                    checked(exe, 'build', '--nonfunc', *inputs, '-o', image)
+                    checked(exe, 'verify', image)
+                    assert not checked(image, status=values[-1]).stdout
+                    images.append(image.read_bytes())
+                    builds += 1
+                    for i, target in enumerate(targets):
+                        direct = [targets[j] for j in order if i in parents[j]]
+                        transitive = [names[j] for j in order if i in ancestors[j]]
+                        out = checked(exe, 'inspect', '--callers', target, *inputs)
+                        assert forms(out.stdout) == [('callers', target, *direct)], out.stdout
+                        for name in (target, mods[i]):
+                            out = checked(exe, 'inspect', '--affected', name, *inputs)
+                            assert forms(out.stdout) == [('affected', name, *transitive)], out.stdout
+                        queries += 3
+                assert images[0] == images[1], (parents, order)
+    assert (queries, builds) == (1296, 72)
+    print(f'cli_graph_queries={queries} cli_graph_builds={builds}')
+
+
 def check_headers(cli):
     for path in sorted((ROOT / 'grammar/examples').glob('*.blade')):
         assert cli.headers(path)
@@ -414,6 +468,7 @@ def check_cli(cli):
     check_diagnostics(compilers, work)
     check_chain(compilers, library)
     check_diamond(cli, compilers, library)
+    check_graphs(compilers, work)
     check_headers(cli)
     print('native_cli: 2 compilers, 24 queries, 12 edits, 6 diagnostic and 8 header checks')
 
