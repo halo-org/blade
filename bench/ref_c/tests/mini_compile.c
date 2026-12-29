@@ -254,6 +254,25 @@ static void reversed_pair(uint32_t x, uint32_t y) {
     returns(x * (y - (uint64_t)x), lines / 5);
 }
 
+/* Swap without scratch space. A reversed source and destination in
+   any XOR changes the following difference or its wrapped product. */
+static void swapped_pair(uint32_t x, uint32_t y) {
+    size_t pos = 0, want = 0;
+    for (int i = 0; i < lines / 10; ++i) {
+        unsigned r = 1 + i % (regs - 1);
+        int n = snprintf(source + pos, sizeof source - pos,
+                         "mov r0 %u\nmov r%u %u\nxor r0 r%u\nxor r%u r0\nxor r0 r%u\n"
+                         "sub r0 r%u\nmul r%u r0\nxor r0 r%u\nadd r0 r%u\nret\n",
+                         x, r, y, r, r, r, r, r, r, r);
+        check(n > 0 && (size_t)n < sizeof source - pos, "swap overflow");
+        pos += (size_t)n;
+        want += 5 + (r < 5 ? 5 : 6) + 6 * 3 + 4 + 1;
+    }
+    exercise(want);
+    uint64_t difference = (uint64_t)y - x, product = difference * x;
+    returns((difference ^ product) + product, lines / 10);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         begin_cases(2, argv);
@@ -338,5 +357,9 @@ int main(int argc, char **argv) {
     reversed_pair(UINT32_MAX, 0);
     reversed_pair(INT32_MAX, UINT32_C(1) << 31);
     reversed_pair(UINT32_C(1) << 31, INT32_MAX);
+    swapped_pair(0, UINT32_MAX);
+    swapped_pair(UINT32_MAX, 1);
+    swapped_pair(INT32_MAX, UINT32_C(1) << 31);
+    swapped_pair(UINT32_C(1) << 31, INT32_MAX);
     finish_cases();
 }

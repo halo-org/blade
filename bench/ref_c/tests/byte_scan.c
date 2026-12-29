@@ -119,6 +119,19 @@ int main(int argc, char **argv) {
         p[10] = p[8] ^ 128;
         p[17] = ' ';
     }
+    /* Place every three-delimiter sequence at each byte phase, then
+       mirror it with the high bits set. Neither guard is a delimiter. */
+    enum { groups = ribbons + ribbon_count * 64, triples = 16 * 16 * 16 * 8 };
+    _Static_assert(groups + 4095 + triples * 16 <= size - block, "delimiter windows");
+    for (unsigned w = 0; w < triples; ++w) {
+        unsigned char *p = source + align + groups + w * 16 + w % 8;
+        p[0] = 0;
+        p[7] = 255;
+        for (unsigned j = 0; j < 3; ++j) {
+            p[j + 1] = hits[(w >> (3 + 4 * j)) & 15];
+            p[6 - j] = p[j + 1] | 128;
+        }
+    }
     memset(flags, 0xff, sizeof flags);
     run();
     for (unsigned w = 0; w < windows; ++w) {
@@ -155,6 +168,11 @@ int main(int argc, char **argv) {
         uint32_t range[] = {w % 8, 16};
         feed(range, sizeof range);
         verify(align + ribbons + w * 64 + range[0], 18);
+    }
+    for (unsigned w = 0; w < triples; ++w) {
+        uint32_t range[] = {w % 8, 6};
+        feed(range, sizeof range);
+        verify(align + groups + w * 16 + range[0], 8);
     }
     finish_cases();
 }

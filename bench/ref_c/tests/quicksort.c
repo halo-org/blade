@@ -143,5 +143,15 @@ int main(int argc, char **argv) {
     uint64_t samples[] = {0, 1, UINT32_MAX, UINT64_C(1) << 32, INT64_MAX,
                           UINT64_C(1) << 63, UINT64_MAX - 1, UINT64_MAX};
     permutations(samples, 0, 8);
+    /* All eight-key words over a four-key alphabet. Compare both the
+       low bit and the unsigned sign bit independently in insertion sort. */
+    for (unsigned word = 0; word < 65536; ++word) {
+        for (unsigned i = 0; i < 8; ++i) {
+            unsigned digit = (word >> (2 * i)) & 3;
+            data[i + 1] = UINT64_C(0x1234567800000000) | ((uint64_t)(digit >> 1) << 63) |
+                          (digit & 1);
+        }
+        compare_range(8);
+    }
     finish_cases();
 }
