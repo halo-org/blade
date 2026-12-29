@@ -128,6 +128,23 @@ def boundary_operands():
                     yield f'movb {seed},{reg}', f'{rex}mov {gas},{LOW[i]}'
 
 
+def displacement_bytes():
+    # Complete the disp8 space for full-word loads and low-byte stores.
+    # This pairs every possible ModRM r/m and reg field with every disp8,
+    # including SIB bases and the low-byte registers that require REX.
+    covered = {-128, -127, -1, 0, 1, 126, 127, -2, 2, -125, 125}
+    for disp in range(-128, 128):
+        if disp in covered:  # operands and boundary_operands
+            continue
+        for j, base in enumerate(REGS):
+            mem = f'[{base}{disp:+}]'
+            for i, reg in enumerate(REGS):
+                load = f'mov {reg},{mem}'
+                yield load, load
+                rex = 'rex ' if i < 4 and j < 8 else ''
+                yield f'movb {mem},{reg}', f'{rex}mov {mem},{LOW[i]}'
+
+
 def immediate_bytes():
     # Repeat each low byte with different upper bytes in the same word.
     # Only the true signed byte can use the short Group 1 encoding. Use
@@ -168,6 +185,24 @@ def interleaved():
         if i in (0, 15, 31, 47, 62):
             gap = (i + 1) * 1024 + 1
             yield '"' + 'q' * gap + '"', f'.fill {gap}, 1, 113'
+
+
+def crossing_chains():
+    # Multiple live references to the same case-sensitive labels, resolved
+    # in reverse order. Cross 16-bit distances in both directions.
+    names = [f'tail_{suffix}' for suffix in ('a', 'A', 'a0', 'A0', 'aa', 'AA')]
+    for i in range(256):
+        yield f':back_{i} db {i}', f'back_{i}: .byte {i}'
+        for j, target in enumerate(names):
+            reg = REGS[(i + j) % 16]
+            yield f'lea {reg},{target}', f'lea {reg},[rip+{target}]'
+            yield f'jne {target}', f'{{disp32}} jne {target}'
+    yield '"' + 'X' * 65535 + '"', '.fill 65535, 1, 88'
+    for j, target in reversed(list(enumerate(names))):
+        yield f':{target} ret', f'{target}: ret'
+        for i in range(256):
+            line = f'call back_{(i * 31 + j) % 256}'
+            yield line, line
 
 
 def branches():
@@ -255,8 +290,14 @@ def rejected(asm):
     obj = asm.parent / 'bad.o'
     count = 0
     for reg in ('rax', 'rsp', 'rbp', 'r8', 'r12', 'r13', 'r15'):
-        for line in (f'mov [{reg}], [{reg}]', f'mov {reg}, [{reg}+r9*3]',
-                     f'neg {reg}, 7', f'shr {reg}, r8', f'test {reg},', f'add {reg}, [rsp'):
+        cases = [f'mov [{reg}], [{reg}]', f'mov {reg}, [{reg}+r9*3]',
+                 f'neg {reg}, 7', f'shr {reg}, r8', f'test {reg},', f'add {reg}, [rsp',
+                 f'xor {reg},[{reg}+]', f'test [{reg}-],r9', f'sar {reg},256',
+                 f'cmp {reg},[r12+r9*16]']
+        for value in (-2**31 - 1, 2**31):
+            cases.extend([f'mov r9,[{reg}{value:+}]', f'mov [{reg}{value:+}],r9'])
+            cases.extend(f'{op} {reg},{value}' for op in (*ALU, 'test'))
+        for line in cases:
             obj.unlink(missing_ok=True)
             source = f'.intel_syntax noprefix\n.text\nret\n{line}\n'.encode()
             result = checked('as', '--64', '-o', obj, data=source, status=1, error=None)
@@ -281,13 +322,17 @@ def differential(asm):
     assert extra == 87112, extra
     edges = cross_independent(asm, boundary_operands())
     assert edges == 73728, edges
+    disp8 = cross_independent(asm, displacement_bytes())
+    assert disp8 == 125440, disp8
     immediates = cross_independent(asm, immediate_bytes())
     assert immediates == 125580, immediates
     fixups = cross_check(asm, branches()) + cross_check(asm, interleaved())
     assert fixups == 2899, fixups
+    chains = cross_check(asm, crossing_chains())
+    assert chains == 4871, chains
     unsupported, malformed = rejected(asm)
-    print(f'GNU as: exact seed match, {len(batch) + 6 + extra + edges + immediates} instructions, '
-          f'{fixups} branch, data and RIP-relative lines, '
+    print(f'GNU as: exact seed match, {len(batch) + 6 + extra + edges + disp8 + immediates} instructions, '
+          f'{fixups + chains} branch, data and RIP-relative lines, '
           f'{unsupported} seed rejects, {malformed} shared rejects')
 
 
