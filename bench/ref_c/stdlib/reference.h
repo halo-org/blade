@@ -138,6 +138,8 @@ void bench_leasehits(void);
 void bench_activetags(void);
 void bench_timejoins(void);
 void bench_ticketmoves(void);
+void bench_runpairs(void);
+void bench_lineitems(void);
 uint32_t crc32c_update(uint32_t state, const uint8_t *s, size_t n);
 uint32_t adler_update(uint32_t state, const uint8_t *s, size_t n);
 void extract_expand(const uint8_t salt[32], const uint8_t *key, int n,

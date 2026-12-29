@@ -295,5 +295,7 @@ int main(void) {
     bench_activetags();
     bench_timejoins();
     bench_ticketmoves();
+    bench_runpairs();
+    bench_lineitems();
     return fflush(stdout) != 0;
 }
