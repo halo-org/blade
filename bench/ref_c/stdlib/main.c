@@ -231,5 +231,7 @@ int main(void) {
     bench_prefaces();
     bench_csvrows();
     bench_respin();
+    bench_vacancies();
+    bench_rangefills();
     return fflush(stdout) != 0;
 }
