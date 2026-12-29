@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 412 workloads in both Blade Dev and Release,
+The first command checks 425 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -76,6 +76,7 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [branches](branches.blade) | Ordered inserts, split thresholds, deletion, refills, lower bounds and scans after deletion |
 | [alarms](alarms.blade) | Interleaved scheduling, clock movement, cancellation, saturation and expiry |
 | [names](names.blade) | DNS name expansion and writing, invalid pointers, short buffers and response matching |
+| [addresses](addresses.blade) | URI references, IP literals, empty components, invalid authorities, query values and path normalization |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -198,6 +199,12 @@ The name rows write uncompressed labels after expansion. A compression
 pointer must refer to an earlier segment outside the header. The checksums
 cover the bytes consumed and the full destination, even on failure. The
 response rows match one question and fold case only for ASCII letters.
+
+The address rows parse every prefix of each URI fixture. They distinguish
+an absent component from an empty one. The C parser handles ASCII inputs
+shorter than 128 bytes and uses `inet_pton` for IPv6 literals. The query
+row also splits and decodes the values. The canonical path row normalizes
+the parsed path, not the whole URI.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`
