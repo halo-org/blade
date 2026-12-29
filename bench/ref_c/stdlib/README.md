@@ -5,7 +5,7 @@ Run from the repository root:
     bench/ref_c/stdlib.sh --check
     bench/ref_c/stdlib.sh --pairs 21
 
-The first command checks 881 workloads in both Blade Dev and Release,
+The first command checks 913 workloads in both Blade Dev and Release,
 without pinning or printing times. The second measures checked Release
 against GCC on CPU 5 using `taskset`. Set `CPU` to another allowed CPU
 number if needed. Pinning must succeed.
@@ -107,6 +107,8 @@ units keep repeated calls on fixed inputs from collapsing into one operation.
 | [recode](recode.blade) | Hex and Base64 digit corruption, discarded bits, length errors and destination clearing |
 | [ranks](ranks.blade) | Signed record keys, descending ties and both ends of the equal-key range across the insertion-sort cutoff |
 | [refills](refills.blade) | Multiword bitmap release strides, repeated releases, out-of-range bits and refilling the lowest free slot |
+| [duplex](duplex.blade) | Bidirectional Mux credit, split frames, half-close and reset from either endpoint |
+| [requests](requests.blade) | HTTP/1.1 request writing and segmented reads with fixed-length and chunked bodies |
 
 Each implementation checks its own expected checksums. The runner compares
 the hexadecimal strings and checks each reported rate against the elapsed
@@ -334,10 +336,10 @@ Each scalar cut scans every offset, including the end of the prefix. The
 checksum includes the input bytes, decoded values, widths and whole-prefix
 count. The C reference derives widths by counting leading one bits.
 
-Each recoding starts with an exact encode. A missing digit leaves the
-destination unchanged. Invalid symbols or padding bits clear only the
-requested output range. The checksum includes the supplied text and the
-entire 64-byte destination.
+Each recoding starts with canonical text. Dropping the last byte leaves
+the destination unchanged. Invalid symbols or nonzero padding bits clear
+only the requested output range. The checksum includes the supplied text
+and the entire 64-byte destination.
 
 Each rank operation sorts rows by signed key, then by descending row ID.
 For eight queries the C driver counts smaller and equal keys. Blade finds
@@ -346,6 +348,15 @@ both boundaries with a sentinel ID and two binary searches.
 Each bit refill starts with all slots occupied. It attempts 64 releases and
 64 first-free insertions. The C model keeps one byte per slot and moves its
 cursor only during refill.
+
+The duplex fixtures deliver accepted frames in two fragments. The checksum
+covers both peers after every attempted send. The C model tracks
+outstanding bytes in each direction and a shared close state.
+
+Request rows encode a POST with one Host header and one framing header.
+The byte limit per read ranges from 1 to 37. The C reference splits each
+header line and body separately to predict event kinds and consumed
+lengths.
 
 The C references for public keys, protocols, tokens, framed AEAD and the
 cryptographic rows in the boundary suites use OpenSSL. The `pk_crypto`

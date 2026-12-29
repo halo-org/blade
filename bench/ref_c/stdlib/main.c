@@ -241,5 +241,7 @@ int main(void) {
     bench_recode();
     bench_ranks();
     bench_refills();
+    bench_duplex();
+    bench_requests();
     return fflush(stdout) != 0;
 }
