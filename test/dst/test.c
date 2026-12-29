@@ -2314,6 +2314,110 @@ static void interrupted_renewals(void)
            cases, events, stops[0], stops[1], stops[2], stops[3]);
 }
 
+/* Replace exactly two of three expired snapshot flights. The first
+   replacement stalls in backoff while a fifth record arrives. An old
+   acknowledgment can then combine with a reply from either replacement.
+   A reboot must recover the median stored prefix, not the median reply. */
+static bool renew_pair(Journal *j, unsigned epoch, const unsigned *submit,
+                       const unsigned *finish, const unsigned *renew, unsigned race,
+                       unsigned drops, unsigned faults, unsigned turns, bool bug)
+{
+    unsigned base = j->end, tag = ((epoch+1) << 28) | (base << 8);
+    unsigned disk[3], saved[3] = {0}, heard[3] = {0};
+    for (unsigned k = 0; k < 3; ++k) {
+        disk[k] = SYNC_A + submit[k];
+        j->tail[++j->end] = tag+k+1;
+        record(j, WRITER, 1, 0, tag+k+1, APPEND);
+        record(j, disk[k], 1, 0, 0, SYNC_START);
+        record(j, disk[k], 1, IO_ERROR, 0, IO_FAILED);
+    }
+    for (unsigned i = 0; i <= 3; ++i) {
+        if (i == race) {
+            j->tail[++j->end] = tag+4;
+            record(j, WRITER, 1, 0, tag+4, APPEND);
+        }
+        if (i == 3) break;
+        unsigned k = finish[(epoch+i)%3];
+        bool lost = drops & (1u << k);
+        saved[k] = k+1;
+        if (!lost) heard[k] = bug ? j->end-base : saved[k];
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[k], 2, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+    }
+    unsigned first = renew[epoch], second = renew[(epoch+1)%3];
+    record(j, disk[first], 1, 0, 0, SYNC_START);
+    record(j, disk[second], 1, 0, 0, SYNC_START);
+    record(j, disk[first], 1, IO_ERROR, 0, IO_FAILED);
+    j->tail[++j->end] = tag+5;
+    record(j, WRITER, 1, 0, tag+5, APPEND);
+    if (turns >= 1) {
+        bool lost = faults & 1;
+        saved[first] = 4;
+        if (!lost) heard[first] = bug ? 5 : 4;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[first], 1, lost ? DROP : 0, 0, lost ? DROPPED : SYNCED);
+    }
+    if (turns == 2) {
+        bool failed = faults & 2;
+        if (!failed) saved[second] = heard[second] = 4;
+        j->durable = base + votes(saved);
+        j->ack = base + votes(heard);
+        record(j, disk[second], 1, failed ? IO_ERROR : 0, 0, failed ? IO_FAILED : SYNCED);
+    }
+    j->end = j->durable;
+    record(j, REBOOT, 1, 0, 0, RECOVER);
+    if (j->ack > j->end) return false;
+    /* Repair clears the second disk's flight, even after IO_FAILED. */
+    j->ack = j->end;
+    record(j, disk[second], 1, 0, 0, IDLE);
+    return true;
+}
+
+static void paired_renewals(void)
+{
+    _Static_assert(3*21 <= STEPS, "three paired renewals");
+    unsigned cases = 0, events = 0, stops[4] = {0};
+    for (unsigned submit = 0; submit < 6; ++submit)
+    for (unsigned finish = 0; finish < 6; ++finish)
+    for (unsigned renew = 0; renew < 6; ++renew)
+    for (unsigned race = 0; race < 4; ++race)
+    for (unsigned mask = 0; mask < 64; ++mask)
+    for (unsigned faults = 0; faults < 4; ++faults)
+    for (unsigned cut = 0; cut <= 2; ++cut) {
+        /* Drop the final reply from each disk whose previous two
+           delivery outcomes agreed. Rotate the pair on every reboot. */
+        unsigned drops[] = {mask&7, mask>>3, 7^(mask&7)^(mask>>3)};
+        Journal plans[2] = {0};
+        for (unsigned bug = 0; bug < 2; ++bug) {
+            Journal *j = &plans[bug];
+            unsigned stop = 0;
+            for (unsigned i = 0; i < 3; ++i)
+                if (!renew_pair(j, i, permutations[submit], permutations[finish],
+                                permutations[renew], race, drops[i], faults,
+                                i == 2 ? cut : 2, bug)) {
+                    stop = i+1;
+                    break;
+                }
+            CHECK(bug || !stop);
+            if (bug) ++stops[stop];
+            Trace t;
+            CHECK(run(WAL, bug, &plans[0].s, &t) == (stop ? LOST_PREFIX : HOLDS));
+            CHECK(t.count == j->s.count);
+            CHECK(t.count == (stop && stop < 3 ? 21*stop-1 : 61+cut-!!stop));
+            check_repairs(j, &t, bug);
+            events += t.count;
+        }
+        ++cases;
+    }
+    CHECK(cases == 663552 && events == 74899836);
+    CHECK(stops[0] == 304956 && stops[1] == 135936);
+    CHECK(stops[2] == 72432 && stops[3] == 150228);
+    printf("paired_renewals=%u events=%u surviving=%u losses=%u,%u,%u\n",
+           cases, events, stops[0], stops[1], stops[2], stops[3]);
+}
+
 /* Certificates and cache outcomes after source reads 0 and 2. */
 static void parent_inputs(CachePlan *p, bool bug, unsigned reads, bool *hit, unsigned *cost)
 {
@@ -2574,6 +2678,7 @@ int main(void)
     TEST(partition_healing());
     TEST(staggered_repairs());
     TEST(interrupted_renewals());
+    TEST(paired_renewals());
     TEST(cache_fan_in());
     TEST(cache_paths());
     TEST(cache_lookahead());
