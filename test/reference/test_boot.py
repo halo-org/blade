@@ -372,6 +372,42 @@ def string_buckets(vm, directory):
         assert run(image) == ''.join(strings[i] for i in order).encode(), n
 
 
+def literal_boundaries(vm, directory):
+    source, image = directory / 'pages.blade', directory / 'pages'
+    lengths = set()
+
+    def check(n):
+        text = ('0123456789abcdef' * (1 + n // 16))[:n]
+        source.write_text(f"""(module Pages (export main) (import)
+            (fn main () u64 (uses stdout) (bounds (stack 512) (steps 4096))
+              (let _ (write 1 "{text}")) (return 0)))""")
+        compile_program(vm, [source], image)
+        code = image.read_bytes()
+        payload = text.encode()
+        pos = code.index(payload)
+        assert code[pos + n] == 0 and run(image) == payload
+        assert struct.unpack_from('<QQ', code, pos - 16) == (0x400000 + pos, n)
+        # The jump must skip the descriptor, literal and trailing NUL.
+        skip = 16 + n + 1
+        jump = struct.pack('<Bb', 0xeb, skip) if skip < 128 else struct.pack('<Bi', 0xe9, skip)
+        assert code[:pos - 16].endswith(jump), (n, pos)
+        lengths.add(n)
+        return len(code), pos + n
+
+    # First cross the short-jump limit. Calibrate the long form using
+    # this build, then put the ELF end and the literal end independently
+    # on either side of page and length-field boundaries.
+    for n in (109, 110, 111):
+        check(n)
+    sizes = check(112)
+    for field, size in enumerate(sizes):
+        for edge in (4096, 8192, 16384, 65536):
+            for target in (edge - 1, edge, edge + 1):
+                assert check(target - size + 112)[field] == target
+    assert len(lengths) == 28
+    print(f'boot_literal_edges={len(lengths)}')
+
+
 def primitive_names(vm, directory):
     # read-s1 interns these names before Blade sees them. They must still
     # bind as ordinary Blade functions, independent of Lisp's arities.
@@ -446,6 +482,7 @@ def main(directory):
     shared_returns(vm, directory)
     crossing_branches(vm, directory)
     string_buckets(vm, directory)
+    literal_boundaries(vm, directory)
     primitive_names(vm, directory)
     wide_literals(vm, directory)
     frame_tests(vm, directory)
