@@ -619,3 +619,26 @@ conversions, including the checks on the result.
   parser recovers both fields.
 - `xstage_exports` reads UTF-8 text that mixes scalar values of all four
   encoded widths. Each export is a JSON array of decimal code points.
+- `xstage_followers` counts leadership changes. A third replica votes
+  for the new leader, who replaces an uncommitted entry and sends
+  the updated log to the former leader, which writes the committed terms
+  and values as CBOR and computes a CRC-32.
+- `xstage_gaps` counts batches of 64 timers. The scheduler cancels and
+  requeues some timers, checks that their old handles no longer work
+  and sends expirations to a ring in deadline order.
+- `xstage_handshakes` signs two X25519 public keys and a variable-length
+  context with Ed25519. Both peers compute the shared secret. The
+  benchmark checks agreement and uses the result to key a BLAKE2s digest
+  of the signature. This is a test fixture, not a protocol for deployment.
+- `xstage_messages` counts captured WebSocket frames. A client compresses
+  the message with LZ77, masks the frame and percent-encodes it for
+  replay. The reader reverses all three steps and compares the result
+  with the original message.
+- `xstage_shards` counts batches of placements. The first SHA-256 byte
+  selects a slot in a 64-bit occupancy map. On collision the allocator
+  takes the first free slot. A binary search in the sorted index must
+  agree with the rank of each occupied slot.
+
+Independent Python references reproduce all 80 checksums. They use
+libsodium for Ed25519 and X25519. Neither Python nor libsodium is needed
+to run the benchmarks.
