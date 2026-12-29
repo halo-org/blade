@@ -487,6 +487,97 @@
 
     (return stats))
 
+  (fn refill
+    ((code (slice Inst))
+      (goals (slice VC))
+      (cert (mut-slice u64))
+      (scratch (mut-slice u64))) Probes
+    (uses (read code goals) (write cert scratch))
+    (bounds (stack 32768) (steps 18446744073709551615))
+
+    (let (mut table) (type (array CacheEntry 64)))
+    (let (mut data) (type (array u8 12288)))
+    (let (mut proof) (type (array u64 4)))
+    (assert (== (solve code goals 1 cert scratch) 4))
+    (for j 0 4
+      (assert (< (at cert j) 256))
+      (set! (at proof j) (at cert j)))
+
+    (for i 0 64
+      (let start (+ 72 (% i 8)))
+      (let bytes (window data (* 192 i) (+ start 40 32)))
+      (set! (at table i root) (+ 17 (* 19 i)))
+      (set! (at table i index) start)
+      (set! (at table i records) bytes)
+      (set! (at bytes start) 4)
+      (set! (at bytes (+ start 1)) 128))
+
+    (let (mut stats) (type Probes))
+    (let sentinel 0x51deca5e)
+    (for width 2 65
+      (let rows (window table 0 width))
+      (for slot 0 width
+        (let peer (% (+ slot 1) width))
+        (for trial 0 257
+          (let clean (== trial 256))
+          (for round 0 3
+            (for side 0 2
+              (let current (select (== side 0) slot peer))
+              (let paused (select (== side 0) peer slot))
+              (let before (at rows paused index))
+              (let bytes (at rows current records))
+              (let start (+ 72 (% current 8)))
+              (let refill-at (+ start 34))
+              (let bit (% (+ trial (* 65 side)) 256))
+              (let bad (and (== round 0) (not clean)))
+              (let mask (select bad (<< (u64 1) (% bit 64)) (u64 0)))
+              (let wide (view-as u64 (window bytes (+ start 2) 32)))
+              (when (== round 0)
+                (for j 0 4
+                  (let flip (select (== j (/ bit 64)) mask (u64 0)))
+                  (set! (at wide j) (^ (at proof j) flip)))
+
+                (set! (at rows current index) start))
+              (when (== round 1)
+                (assert (== (at rows current index) refill-at))
+                (for j 0 6
+                  (set! (at bytes (+ refill-at j)) 255)))
+              (when (== round 2) (set! (at rows current index) refill-at))
+              (set! (at rows current hit) (!= round 1))
+              (for j 0 5
+                (set! (at cert j) sentinel))
+
+              (let root (at rows current root))
+              (let n (cache-search rows root code goals 1 cert scratch))
+              (assert (and (== n 4) (== (at cert 4) sentinel)))
+              (assert (== (at rows 0 last-row) current))
+              (assert (== (at rows paused index) before))
+              (let end (+ refill-at (select (== round 0) 0 6)))
+              (assert (== (at rows current index) end))
+              (when (== round 1)
+                (assert (== (at bytes refill-at) 4))
+                (assert (== (at bytes (+ refill-at 1)) 0))
+                (for j 0 4
+                  (assert (== (at bytes (+ refill-at 2 j)) (at proof j)))))
+              (for j 0 4
+                (let flip (select (== j (/ bit 64)) mask (u64 0)))
+                (assert (== (at cert j) (^ (at proof j) flip))))
+
+              (assert (== (verify code goals 1 cert n scratch) (not bad)))
+              (when bad (set! stats.flips (+ stats.flips 1)))
+              (when clean (set! stats.hits (+ stats.hits 1))))))
+
+        (for side 0 2
+          (let current (select (== side 0) slot peer))
+          (let root (at rows current root))
+          (set! (at cert 0) sentinel)
+          (assert (== (cache-search rows root code goals 1 cert scratch) 0))
+          (assert (== (at cert 0) sentinel))
+          (assert (== (at rows current index) (+ 112 (% current 8))))
+          (set! stats.rejects (+ stats.rejects 1)))))
+
+    (return stats))
+
   (fn reseal () u64
     (uses linux)
     (bounds (stack 4096) (steps 8589934592))
@@ -518,6 +609,7 @@
     (when (== (argc) 2)
       (let stream
         (cond
+          (on (same (argv 1) "refill") (refill code goals cert scratch))
           (on (same (argv 1) "mirror") (mirrored code goals cert scratch))
           (on (same (argv 1) "retry") (retry code goals cert scratch))
           (interleaved code goals cert scratch)))
